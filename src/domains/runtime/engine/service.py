@@ -1772,15 +1772,16 @@ _TASK_COLUMNS = (
 # which cannot import domains (check-arch R1), so it lives in kernel.task_states.
 from src.kernel.task_states import (  # noqa: E402
     ACTIVE_TASK_STATUSES,
+    SLOT_OCCUPYING_TASK_STATUSES,
     TERMINAL_TASK_STATUSES,
 )
 
 TASK_TERMINAL_STATUSES = TERMINAL_TASK_STATUSES
 TASK_ACTIVE_STATUSES = ACTIVE_TASK_STATUSES
 TASK_PENDING_SELF_REPORT = "pending_self_report"
-# 占用并发槽的任务状态：queued 尚未占槽，故不等于 ACTIVE_TASK_STATUSES。
-# 空槽判定（_real_active_count / _engines_free_slot_map）共用本集合，避免两处 SQL 漂移。
-_SLOT_OCCUPYING_STATUSES = ("running", "dispatched", "pending_self_report")
+# 占用并发槽的任务状态：queued 尚未占槽。空槽判定（_real_active_count /
+# _engines_free_slot_map）与面板在飞计数消费 kernel 的同一定义，避免 SQL 漂移。
+_SLOT_OCCUPYING_STATUSES = SLOT_OCCUPYING_TASK_STATUSES
 TASK_TIMEOUT_FAILED = "timeout_failed"
 # Issue #4412：阻塞类错误终态（401/403/缺配置）——与慢/排队区分，修复后人工重试。
 TASK_BLOCKED = "blocked"

@@ -777,6 +777,14 @@ jobs:
         # task_failed.detail 前缀」五族被改坏都不会变红（与 #4374/#4444 同一复审判据）。
         run: |
           python -m pytest -q tests/runtime/test_issue_6132_disk_capacity_errors.py
+      - name: Queue timeline / waiting-claim sweep regression (issue #4471)
+        # PR #3192 复审 Optional（F2）：本单新增两套回归此前只在本地跑过——本 workflow
+        # 为逐文件显式入口、无目录级全量 pytest 兜底，合入后「四时刻时间线派生 / 两段
+        # 等待超时（派发未认领 900s、认领未建会话 600s）/ 串行占槽豁免 / 幂等标记与
+        # 指标 / queue-triage 面板」被改坏都不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4471_queue_timeline.py \
+                            tests/runtime/test_issue_4471_waiting_claim.py
 
       - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
         # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只

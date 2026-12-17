@@ -2742,6 +2742,17 @@ async def sweep_tasks_loop() -> None:
                     log.info(f"Task sweeper: resolved {_rc} pending delivery recheck(s)")
             except Exception as e:
                 log.warning(f"Task sweeper pending delivery recheck failed: {e}")
+            # Issue #4471：等待段信号——「已派发未认领」(>900s) / 「已认领未建会话」(>600s)
+            # 只告警不判死（WAITING_CLAIM_FAIL_ENABLED 默认关）；同会话串行占槽只留痕。
+            try:
+                from src.domains.runtime.engine.waiting_claim import sweep_waiting_claim_once
+                _waiting = await _aio.to_thread(sweep_waiting_claim_once,
+                                                cursor_factory=_sweep_cursor,
+                                                commit=_commit)
+                if _waiting:
+                    log.info(f"Task sweeper: emitted {_waiting} waiting-claim signal(s)")
+            except Exception as e:
+                log.warning(f"Task sweeper waiting-claim sweep failed: {e}")
             _log_round("tasks", cleaned, time.time() - _t0)
         except Exception as e:
             log.warning(f"Task sweeper error: {e}")
@@ -2997,4 +3008,12 @@ def sweep_tasks_once() -> int:
             scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
     except Exception as e:
         log.warning(f"sweeper pending delivery recheck failed: {e}")
+    # Issue #4471：等待段信号（waiting_claim / claimed_no_session），只告警不判死。
+    try:
+        from src.domains.runtime.engine.waiting_claim import sweep_waiting_claim_once
+        _waiting = sweep_waiting_claim_once(cursor_factory=_sweep_cursor, commit=_commit)
+        if _waiting:
+            log.info(f"sweeper emitted {_waiting} waiting-claim signal(s)")
+    except Exception as e:
+        log.warning(f"sweeper waiting-claim sweep failed: {e}")
     return cleaned

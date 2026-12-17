@@ -3623,6 +3623,50 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             log.info(f"Event {seq}: terminal write with empty result, "
                                      f"backfilled default summary (#1503)")
                         cols = _events_columns(c)
+                        # Issue #4471：事件 started_at 校正——旧实现把「派发时刻」写进
+                        # started_at，而 duration 按任务真正启动时刻起算，两者不同源，
+                        # 排队段被误读为执行耗时（seq 114575：started_at=created_at、
+                        # duration=911s、实际排队 3956s）。终态收口时若任务侧有真实
+                        # started_at，且事件 started_at 仍为空/等于 created_at（= 从未
+                        # 被后续写入更新），则校正为任务启动时刻；已有独立 started_at 的
+                        # 历史行不动（新数据生效，不做历史回填）。
+                        _started_sql = ""
+                        _started_param: tuple = ()
+                        if _is_terminal and duration is not None and task_id \
+                                and "started_at" in cols:
+                            try:
+                                _ev_times = c.execute(
+                                    "SELECT started_at, created_at FROM events WHERE seq=?",
+                                    (seq,)).fetchone()
+                                _task_t = c.execute(
+                                    "SELECT started_at FROM agent_tasks WHERE id=?",
+                                    (task_id,)).fetchone()
+                                _task_started_at = (_task_t[0] if _task_t else "") or ""
+                                _ev_started = (_ev_times[0] if _ev_times else "") or ""
+                                _ev_created = (_ev_times[1] if _ev_times else "") or ""
+                                _needs_correction = False
+                                if _task_started_at:
+                                    # created_at 走 DDL 默认值（MySQL CST 墙钟 / SQLite UTC，
+                                    # 均无时区），started_at 走 datetime.now(utc).isoformat()
+                                    # （带 +00:00）；原始字符串等值永不成立，故归一后比较：
+                                    # 事件 started_at 与 created_at 同一时刻即视为「派发时刻」
+                                    # （容差覆盖秒级截断与微秒差），否则视为已独立记录，不动。
+                                    _needs_correction = not _ev_started
+                                    if not _needs_correction:
+                                        try:
+                                            from datetime import datetime as _dt_cls
+                                            _ev_ep = _dt_cls.fromisoformat(
+                                                normalize_event_time(_ev_started)).timestamp()
+                                            _created_ep = _dt_cls.fromisoformat(
+                                                normalize_event_time(_ev_created)).timestamp()
+                                            _needs_correction = abs(_ev_ep - _created_ep) <= 1.0  # noqa: E501  # 复审 F1/B2: 1.0s 容差 <undecided: 需要「events/agent_tasks 时间写入的秒级截断与时钟偏差实测」定值>——过大可能把独立记录误判为派发时刻, 过小漏校正
+                                        except (ValueError, TypeError):
+                                            _needs_correction = (_ev_started == _ev_created)
+                                if _needs_correction:
+                                    _started_sql = ", started_at=?"
+                                    _started_param = (_task_started_at,)
+                            except Exception as _se:  # noqa: BLE001 - 校正失败不阻断终态写
+                                log.debug(f"Event {seq}: started_at correction skipped: {_se}")
                         # Issue #2432: the node that failed is the event's own agent_type,
                         # read from the row selected above (arch layout keeps it in `row`).
                         if row:
@@ -3681,9 +3725,11 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         # 终态 UPDATE：锁内短写
                         c.execute(
                             "UPDATE events SET status=?, exit_code=?, duration=?, completed_at=?, "
-                            "result=?" + _failed_sql + _failure_sql + " WHERE seq=?" + _owner_sql,
+                            "result=?" + _started_sql + _failed_sql + _failure_sql
+                            + " WHERE seq=?" + _owner_sql,
                             (status, exit_code, duration, completed_at, result)
-                            + _failed_param + _failure_param + (seq,) + _owner_param)
+                            + _started_param + _failed_param + _failure_param
+                            + (seq,) + _owner_param)
                         _owner_ok = (not _owner_enforced) or c.rowcount > 0
                         if _owner_ok:
                             _sync_dispatch_receipt_cursor(

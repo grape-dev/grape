@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 464,
-  "min_endpoint_count": 417,
+  "endpoint_count": 465,
+  "min_endpoint_count": 418,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebase onto dev tip 8d935ef29 backfills 5 existing dev endpoints; preserves sandbox-kill 409/kill_pending/already_killed + idempotent credential delete semantic registration",
-  "source_commit": "9989a99f985694eb2ec96116e90c2e103d0c8c71"
+  "change_reason": "rebase onto dev tip 4888d782 (issue #4471, queue-triage endpoint retained)",
+  "source_commit": "unknown"
 }

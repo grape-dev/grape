@@ -899,6 +899,61 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "result": row[19] or "",
         "scene_id": (row[21] if len(row) > 21 else "") or "",
     }
+    # Issue #4471：排队时间线（enqueued / queue_baseline / session_created / task_started
+    # + queue_wait_seconds）。事件 started_at 与 duration 的双时钟问题由此在详情侧可解释；
+    # 历史行允许回退事件侧字段并用 estimated 标注，绝不把估算值伪装成实测值。
+    try:
+        from src.domains.runtime.engine.queue_timeline import build_timeline
+        _task_row = None
+        _first_msg = ""
+        with db_lock:
+            _cq = db.cursor()
+            try:
+                _cq.execute(
+                    "SELECT id, status, created_at, "
+                    "COALESCE(NULLIF(serial_wait_since,''),''), COALESCE(started_at,''), "
+                    "COALESCE(completed_at,''), COALESCE(runtime_session_id,'') "
+                    "FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC LIMIT 1",
+                    (seq,))
+                _task_row = _cq.fetchone()
+            except Exception:
+                # 旧库/精简 schema 无 serial_wait_since：按空串降级，基线回落 created_at
+                _cq.execute(
+                    "SELECT id, status, created_at, '', COALESCE(started_at,''), "
+                    "COALESCE(completed_at,''), COALESCE(runtime_session_id,'') "
+                    "FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC LIMIT 1",
+                    (seq,))
+                _task_row = _cq.fetchone()
+            if _task_row:
+                try:
+                    _msg_row = _cq.execute(
+                        "SELECT MIN(created_at) FROM task_messages WHERE task_id=?",
+                        (_task_row[0],)).fetchone()
+                    _first_msg = (_msg_row[0] if _msg_row else "") or ""
+                except Exception:  # noqa: BLE001 - 无子表/无消息按缺失降级
+                    _first_msg = ""
+        if _task_row:
+            result["queue_timeline"] = build_timeline(
+                created_at=_task_row[2], serial_wait_since=_task_row[3],
+                task_started_at=_task_row[4], completed_at=_task_row[5],
+                first_message_at=_first_msg,
+                event_started_at=row[17] or "", event_completed_at=row[18] or "",
+                duration=row[15])
+            result["queue_timeline"]["task_id"] = _task_row[0]
+            result["queue_timeline"]["task_status"] = _task_row[1] or ""
+        else:
+            # 管理/变更类事件无任务行：仅用事件侧字段给出可解释时间线（estimated=True）
+            result["queue_timeline"] = build_timeline(
+                event_started_at=row[17] or "", event_completed_at=row[18] or "",
+                duration=row[15])
+        # 平铺三项（Spec 验收：详情接口直接可读）
+        _qt = result["queue_timeline"] or {}
+        result["enqueued_at"] = _qt.get("enqueued_at", "")
+        result["task_started_at"] = _qt.get("task_started_at", "")
+        result["queue_wait_seconds"] = _qt.get("queue_wait_seconds")
+    except Exception as _qt_e:  # noqa: BLE001 - 展示增强不得影响详情读取
+        log.debug(f"event detail queue timeline skipped seq={seq}: {_qt_e!r}")
+        result["queue_timeline"] = None
     if _a2a_sha_echo:
         result["a2a_sha_authority"] = _a2a_sha_echo
     if _task_id_fallback is not None:

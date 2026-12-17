@@ -32696,6 +32696,118 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/queue-triage": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Queue triage: waiting tasks timeline + idle runtimes",
+        "description": "Issue #4471: makes the 'dispatched-but-unclaimed' segment observable. Returns waiting tasks (queued/dispatched, not yet started) with their four-point timeline (enqueued / queue baseline / session created / task started) and derived queue_wait_seconds, plus online-but-idle runtimes and the 'waiting while idle' correlation. Results are restricted to repositories visible to the caller; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_queue_triage",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "wait_threshold_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait Threshold Seconds"
+            }
+          },
+          {
+            "name": "no_session_timeout_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "No Session Timeout Seconds"
+            }
+          },
+          {
+            "name": "idle_threshold_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idle Threshold Seconds"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/alerts": {
       "get": {
         "tags": [
@@ -43588,6 +43700,7 @@
       "/api/obs/plugin-calls",
       "/api/obs/plugin-calls/summary",
       "/api/obs/plugin-coverage",
+      "/api/obs/queue-triage",
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/provision/upgrade",
@@ -43794,7 +43907,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 464,
+  "x-endpoint-count": 465,
   "x-groups": [
     "a2a",
     "agents",
@@ -43835,6 +43948,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9989a99f985694eb2ec96116e90c2e103d0c8c71",
-  "x-generated-at": "2026-12-16T17:22:30.026895+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-17T01:17:14.012932+00:00"
 }
