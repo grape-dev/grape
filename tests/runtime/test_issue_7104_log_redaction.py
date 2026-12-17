@@ -374,3 +374,56 @@ def test_keyname_rule_requires_eight_char_value():
     engine = RedactEngine(mask=True)
     assert engine.redact("secret=short").text == "secret=short"
     assert engine.redact("secret=abcdefgh").text == "secret=" + "*" * 8
+
+def test_platform_secret_values_skip_schema_and_doc_keys(tmp_path):
+    (tmp_path / "platforms").mkdir()
+    (tmp_path / "platforms" / "gitcode.json").write_text(json.dumps({
+        "_readme": ["token 说明：历史遗留"],
+        "_fields": {"legacy_token_symbol": "历史 token 取用函数名"},
+        "legacy_token_symbol": "get_user_token_with_refresh",
+        "client_secret": "REAL7104SECRETvalue",
+    }), encoding="utf-8")
+    values = lr.platform_secret_values(str(tmp_path))
+    assert "REAL7104SECRETvalue" in values
+    for noise in ("get_user_token_with_refresh", "历史 token 取用函数名", "token 说明：历史遗留"):
+        assert noise not in values
+
+
+def test_real_configs_collect_no_schema_values():
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    values = lr.platform_secret_values(os.path.join(repo_root, "configs"))
+    assert "get_user_token_with_refresh" not in values
+    assert "get_user_github_token_with_refresh" not in values
+    assert all(not any(ch.isspace() for ch in v) for v in values)
+
+
+@pytest.mark.parametrize("blob,secret_key,keeper", [
+    ({"password": "abcd1234", "x": 1}, "password", "x"),
+    ({"token": "abcd1234"}, "token", None),
+    ({"client_secret": "abcd1234", "k": 2}, "client_secret", "k"),
+])
+def test_mask_keeps_json_parseable(blob, secret_key, keeper):
+    out = RedactEngine(mask=True).redact(json.dumps(blob)).text
+    parsed = json.loads(out)
+    assert parsed[secret_key] != blob[secret_key]
+    if keeper is not None:
+        assert parsed[keeper] == blob[keeper]
+
+
+def test_write_side_tool_use_json_string_input_stays_parseable():
+    _make_task()
+    payload = {"tool": "fetch", "tool_call_id": "t1",
+               "input": json.dumps(_credential_input())}
+    service.report_messages(TASK_ID, [{"type": "tool_use", "data": payload}])
+
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT input_json FROM task_messages WHERE task_id=?",
+            (TASK_ID,)).fetchone()
+    assert row is not None
+    stored_input = row[0]
+    parsed = json.loads(stored_input)
+    assert "raw" not in parsed
+    assert parsed["client_secret"] == mask_secret_value(SECRET)
+    for secret in (SECRET, TOKEN_URL, API_KEY):
+        assert secret not in stored_input

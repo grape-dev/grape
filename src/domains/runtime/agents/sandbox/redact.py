@@ -13,9 +13,31 @@ _PLACEHOLDER = "[REDACTED]"
 _PLACEHOLDERS = frozenset({_PLACEHOLDER, "***REDACTED***"})
 _MAX_INPUT_LEN = 1_000_000
 
+# 数值五源（架构闸 B2）：来源=五源登记：<undecided: 需要短凭据明文暴露面与可辨认
+# 首尾的权衡测量>。长度保留掩码在首尾各留该宽度字符，值 12–16 时会露出 8 位明文。
+MASK_VISIBLE_CHARS = 4
+# 数值五源（架构闸 B2）：来源=五源登记：<undecided: 需要短凭据明文暴露面的泄漏度量>。
+# 短于该长度的凭据整段打星，不保留首尾。
+MIN_SECRET_LEN = 12
+# 数值五源（架构闸 B2）：来源=本项目已记录（Issue #7104 键名层口径：值 ≥8 位才掩码，
+# 避免把 `token: none` 一类普通词误伤）。
+MIN_VALUE_FOR_MASK = 8
+# 数值五源（架构闸 B2）：来源=本项目已记录（Issue #7104 精确值层口径：精确值 ≥4 位，
+# 更短的值做全局子串替换误伤面过大）。
+MIN_SECRET_VALUE_LEN = 4
+# 裸值区间停在引号与 JSON/分隔标点之前：值区间含引号会把 JSON 结构改写坏。
+_MASKED_VALUE_BODY = r'[^\s"\'`,;&|<>]'
+# 值区间不含引号：带引号的值用 lookbehind/ahead 只取内层，引号与标点留在原地，
+# 整串掩码后 JSON 仍可解析。两个分支共用同一最小长度。
+_MIN_VALUE_REPEAT = '{' + str(MIN_VALUE_FOR_MASK) + ',}'
+_MASKED_VALUE = (
+    r'(?P<v>(?<=["\'])[^"\'\n]' + _MIN_VALUE_REPEAT + r'(?=["\'])|'
+    + _MASKED_VALUE_BODY + _MIN_VALUE_REPEAT + r')'
+)
+
 
 def mask_secret_value(value: str) -> str:
-    """长度保留掩码：首尾各留 4 字符，中间等量星号。
+    """长度保留掩码：首尾各留 ``MASK_VISIBLE_CHARS`` 字符，中间等量星号。
 
     日志链路用它可以原位回显（前端按长度渲染、人工可辨认首尾）；
     非日志链路仍用占位串 ``[REDACTED]``。已是占位串的值原样返回，保证重复掩码不变形。
@@ -24,9 +46,10 @@ def mask_secret_value(value: str) -> str:
     if s.strip("\"'") in _PLACEHOLDERS:
         return s
     n = len(s)
-    if n < 12:
+    if n < MIN_SECRET_LEN:
         return "*" * n
-    return s[:4] + "*" * (n - 8) + s[-4:]
+    return (s[:MASK_VISIBLE_CHARS] + "*" * (n - 2 * MASK_VISIBLE_CHARS)
+            + s[-MASK_VISIBLE_CHARS:])
 
 
 def _is_placeholder(value: str) -> bool:
@@ -69,15 +92,15 @@ class _SensitivePatterns:
     DB_CONN: re.Pattern = re.compile(
         r'\b(?:postgres|postgresql|mysql|mongodb|redis)://[^\s:]+:[^\s@]+@[^\s]+')
     PASSWORD: re.Pattern = re.compile(
-        r'(?i)(?:password|passwd|pwd)["\s:=]+(\S{8,})')
+        r'(?i)(?:password|passwd|pwd)["\'\s:=]+' + _MASKED_VALUE)
     SSH_PATH: re.Pattern = re.compile(r'(?:~/\.ssh|/home/[^\s]+/\.ssh)/[^\s]+')
     # 凭据键名（同 _CREDENTIAL_KEY_ALT）：值 ≥8 位才掩码，避免把 `token: none`
     # 之类普通词误伤；键名与分隔符原样保留。
     CREDENTIAL_KV: re.Pattern = re.compile(
         r'(?i)(?<![A-Za-z0-9])'
         r'(?:' + _CREDENTIAL_KEY_ALT + r')'
-        r'(?P<sep>["\']?\s*[:=]\s*)'
-        r'(?P<v>"[^"\n]{8,}"|\'[^\'\n]{8,}\'|[^\s"\'`,;&|<>]{8,})')
+        r'(?P<sep>["\']?\s*[:=]\s*["\']?)'
+        + _MASKED_VALUE)
     # 预签名 query / Bearer / sshpass / 私钥块规则与 payload_guard 日志兜底同构。
     PRESIGNED_QUERY: re.Pattern = re.compile(
         r'(?i)(?P<pre>[?&](?:x-amz-signature|x-amz-credential|x-amz-security-token'
@@ -147,7 +170,7 @@ class RedactEngine:
                  mask: bool = False):
         # 构造后完全不可变——tuple 快照
         self._secret_values: tuple[str, ...] = tuple(
-            v for v in (secret_values or []) if v and len(v) >= 4)
+            v for v in (secret_values or []) if v and len(v) >= MIN_SECRET_VALUE_LEN)
         # mask=True：日志链路用长度保留掩码；默认占位串保持既有调用方语义不变
         self._mask = bool(mask)
         self._error_count = 0

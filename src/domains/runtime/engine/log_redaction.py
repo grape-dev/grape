@@ -19,6 +19,7 @@ import os
 import threading
 
 from src.domains.runtime.agents.sandbox.redact import (
+    MIN_SECRET_VALUE_LEN, MIN_VALUE_FOR_MASK,
     RedactEngine, is_credential_key, mask_secret_value,
 )
 
@@ -41,6 +42,25 @@ _SECRET_KEY_MARKERS = (
 )
 # URL/展示类键虽然含 token/secret 字样，但其值是公开端点，不进精确值集合。
 _NON_SECRET_KEY_SUFFIXES = ("url", "uri", "endpoint")
+# 平台卡里的下划线前缀键（_readme/_fields/_note）是文档键，值是说明文字或字段名，
+# 不是凭据；schema 词收尾的键（如 legacy_token_symbol）声明字段口径，值同样不是秘密。
+# 命中这些键即跳过整棵子树，否则文档串会被全局子串替换打成马赛克。
+_SCHEMA_KEY_SUFFIXES = frozenset({
+    "symbol", "field", "fields", "readme", "note", "notes",
+    "description", "doc", "docs",
+})
+
+
+def _is_schema_key(name: str) -> bool:
+    if name.startswith("_"):
+        return True
+    return name.rsplit("_", 1)[-1] in _SCHEMA_KEY_SUFFIXES
+
+
+def _looks_like_secret(value: str) -> bool:
+    """平台凭据是单个 token；含空白的值只可能是说明文本。"""
+    return bool(value) and not any(ch.isspace() for ch in value)
+
 
 _SECRETS_LOCK = threading.Lock()
 _SECRETS_CACHE: dict[str, tuple[str, ...]] = {}
@@ -50,8 +70,11 @@ def _collect_secret_values(obj, out: list[str]) -> None:
     if isinstance(obj, dict):
         for key, value in obj.items():
             name = str(key or "").strip().lower()
+            if _is_schema_key(name):
+                continue
             if isinstance(value, str):
-                if (value and len(value) >= 4
+                if (len(value) >= MIN_SECRET_VALUE_LEN
+                        and _looks_like_secret(value)
                         and not name.endswith(_NON_SECRET_KEY_SUFFIXES)
                         and any(m in name for m in _SECRET_KEY_MARKERS)):
                     out.append(value)
@@ -110,16 +133,34 @@ def redact_text(text, engine: RedactEngine) -> str:
     return engine.redact(text).text
 
 
+def _redact_embedded_json(text: str, engine: RedactEngine):
+    """字符串若是 JSON 对象/数组，解析后按键值递归掩码并重新序列化。
+
+    tool_use 的 input 常以 JSON 字符串上报，整串正则会把值区间连引号一起吃掉，
+    解析失败后 ``_normalize_message`` 会把结构降级成 ``{"raw": ...}``；先解析保住结构，
+    解析失败才交给整串正则兜底。占位串引擎只做提示词回显，不走结构化路径。
+    """
+    stripped = text.strip()
+    if engine.masking and stripped[:1] in ("{", "["):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, TypeError):
+            pass
+        else:
+            return json.dumps(redact_structure(parsed, engine), ensure_ascii=False)
+    return redact_text(text, engine)
+
+
 def redact_structure(value, engine: RedactEngine):
     """递归掩码结构里的字符串（dict/list 保形，键名不动）。"""
     if isinstance(value, str):
-        return redact_text(value, engine)
+        return _redact_embedded_json(value, engine)
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            # 结构体的键名不进入被掩码文本，需按凭据键名单独判定值（≥8 位才掩码）。
-            if (isinstance(v, str) and len(v) >= 8 and is_credential_key(k)
-                    and engine.masking):
+            # 结构体的键名不进入被掩码文本，需按凭据键名单独判定值（≥ 最小长度才掩码）。
+            if (isinstance(v, str) and len(v) >= MIN_VALUE_FOR_MASK
+                    and is_credential_key(k) and engine.masking):
                 out[k] = mask_secret_value(v)
             else:
                 out[k] = redact_structure(v, engine)
