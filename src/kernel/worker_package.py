@@ -708,7 +708,16 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "DBUtils>=3.0",
                # Issue #5329：QA 工位 make lint（F811 门禁）需要 ruff，随 worker venv 预置；
                # 版本带与 pyproject [dev]/[worker] 一致，基线受 ruff 规则版本影响。
-               "ruff>=0.6,<0.18"]
+               "ruff>=0.6,<0.18",
+               # Issue #5417：QA 会话复用 worker venv 跑门禁（make lint 尾段 / make test），
+               # pytest 及其 pytest.ini 直接依赖的两个插件（asyncio_mode / timeout）
+               # 缺一即 ModuleNotFoundError，读数上与「PR 真失败」不可区分。
+               "pytest>=7.4",
+               "pytest-asyncio>=0.23",
+               "pytest-timeout>=2.2",
+               # Issue #5417：requirements-worker.txt 按 D85 早已声明 SQLAlchemy 为 worker
+               # 必需（ORM 导入链），安装清单漏装属声明漂移；QA 复跑 tests/runtime 时缺它。
+               "sqlalchemy>=2.0"]
 
 # 非 PyPI 依赖 → wheel 的构建来源（pip download 无法触达；pip wheel 从 git 源构建）。
 # 纯 Python 包（py3-none-any）全平台通用，不需要进 WHEEL_PLATFORMS 矩阵。

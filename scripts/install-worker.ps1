@@ -543,7 +543,7 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
 # ships in the worker package; the task path also reaches the mgmt public face
 # (controller domain DB) so a missing pymysql fails the task stream on packed workers.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff")
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL
