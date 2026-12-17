@@ -135,3 +135,24 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 - D105 三条源码守卫（org 哨兵、user_id 列亲和、`_ensure_column` 口径）已于 2026-11-12 修绿；
   `org_id` 列在存量 MySQL 上仍是 INT，`org_id=''` 比较会被强制转 0，语义与 TEXT 哨兵一致，
   全量 TEXT 化留待单独的数据迁移轮次。
+
+## 基线已知失败清单（tests/runtime quarantine）
+
+`tests/runtime` 的既有失败记在 `configs/runtime_quarantine_baseline.json`，由
+`scripts/run_runtime_tests.py` 判定（`make test-runtime-baseline`）。判红条件只有两条：
+
+- 失败用例不在清单内 → 本次任务新增失败；
+- 清单内用例本次通过/消失 → 已修复项滞留清单，需收紧。
+
+清单**只允许减少**：`--update-quarantine` 以本次实测失败重建清单，条目数增加须显式带
+`--allow-increase`，并给新条目写清 `reason` 与 `tracking_issue`——清单是「已知道的债」，
+不是「允许新增的额度」。
+
+清单为空表示快照尚未落盘，此时脚本只采集不判定（摘要行 `"initialized":0`）。首次初始化：
+
+```bash
+python3 scripts/run_runtime_tests.py tests/runtime --update-quarantine --allow-increase
+```
+
+清单按 nodeid 记账，因此换执行环境（依赖版本、宿主能力）时失败集合会变；出现「新增/滞留」
+先核对差异是否来自环境，再按上面两条重新落盘，并在条目里更新原因。

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "generated_at": "",
+  "note": "tests/runtime 基线已知失败（Issue #5177）；条目只允许减少，新增需显式 --allow-increase。tests 为空表示快照尚未落盘：scripts/run_runtime_tests.py 在能跑通 tests/runtime 的环境执行 --update-quarantine 采集，落盘后门禁即按新增/滞留严格判定。",
+  "tests": []
+}
