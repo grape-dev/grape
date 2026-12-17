@@ -1062,3 +1062,25 @@ groups:
           summary: "nginx gateway cannot reach the local Alloy OTLP collector"
           description: "The gateway exporter has been unable to reach the local Alloy OTLP receiver for 5m. Verify Alloy is running and listening on :4318, and that Tempo :4317 is reachable from Alloy. Spans are dropped until connectivity returns. See Issue #6709."
 
+
+  # Issue #4515：小内存节点满负载先撞内存底、再拖死 node_exporter 抓取。
+  # 内存可用率与抓取耗时是节点级独立信号，不依赖 worker 自身心跳。
+  - name: grape-node-memory
+    rules:
+      - alert: GrapeNodeMemAvailableLow
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node {{ $labels.instance }} MemAvailable below 5%"
+          description: "Available memory on {{ $labels.instance }} stayed below 5% of MemTotal for 10 minutes. Check the worker concurrency (agent_runtimes.max_concurrent vs host MemTotal) and any OOM kills via `dmesg -T | grep -i -E 'oom|killed process'`. See Issue #4515."
+
+      - alert: GrapeNodeExporterScrapeSlow
+        expr: scrape_duration_seconds{job=~".*node.*"} >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node exporter scrape on {{ $labels.instance }} is slow ({{ $value }}s)"
+          description: "node_exporter scrape duration on {{ $labels.instance }} has been at or above 10s for 5 minutes, which usually means the host is thrashing under memory pressure and monitoring is about to lose the node (up=0). Free memory or lower worker concurrency. See Issue #4515."

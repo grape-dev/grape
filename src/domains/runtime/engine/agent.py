@@ -2445,6 +2445,7 @@ def _discover_local_runtimes() -> list[dict]:
     from src.domains.runtime.engine.registry import discover_runtimes
     from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
     out = []
     # Worker 的引擎发现由自身配置驱动，不接服务端 disable_recognize_local_engine
     # （Issue #6736）。
@@ -2525,7 +2526,7 @@ def _discover_local_runtimes() -> list[dict]:
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
                     "llm_provider": _llm_state, "model_alignment": _model_alignment,
-                    "model": _model})
+                    "model": _model, "max_concurrent": _resolve_max_concurrent()})
     return out
 
 
@@ -6784,7 +6785,8 @@ def main():
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
     poll = _env_float("RUNTIME_POLL_INTERVAL", 3)
     heartbeat = _env_float("RUNTIME_HEARTBEAT_INTERVAL", 15)
-    max_concurrent = _env_int("RUNTIME_MAX_CONCURRENT_TASKS", 20)
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_mc
+    max_concurrent = _resolve_mc()
 
     if not token:
         print("RUNTIME_TOKEN not set", file=sys.stderr)

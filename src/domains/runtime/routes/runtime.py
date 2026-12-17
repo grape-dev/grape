@@ -1180,6 +1180,14 @@ def _resolve_probe_fresh_window() -> int:
 
 
 
+def _positive_int(value) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
 def _parse_ri_platform(ri_raw) -> str:
     """[沙箱迁移] 从 runtime_info JSON 提取 platform（cloud_worker 注册的云引擎元数据，i7 移植）。"""
     try:
@@ -1513,6 +1521,23 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _apply_mc(c, rid, _ri_type, _ri_val)
             except Exception as _mc_e:
                 log.warning(f"register: derive max_concurrent failed for {name}: {_mc_e}")
+            # Issue #4515：worker 上报的并发上限落库。云引擎并发由 provider 容量派生，
+            # 本机内存推导不得覆盖；人工设置（source=manual）同样不被后续注册覆盖。
+            _reported_mc = _positive_int(rt.get("max_concurrent"))
+            if _reported_mc and _ri_type != "cloud":
+                try:
+                    _src_row = c.execute(
+                        "SELECT COALESCE(max_concurrent_source,'') FROM agent_runtimes WHERE id=?",
+                        (rid,)).fetchone()
+                    _src = str((_src_row or [""])[0] or "").strip().lower()
+                except Exception:
+                    _src = ""
+                if _src != "manual":
+                    try:
+                        c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?",
+                                  (_reported_mc, rid))
+                    except Exception as _mcw:
+                        log.warning(f"register: persist reported max_concurrent failed for {name}: {_mcw}")
             # Issue #3928：注册上报的后端能力落库（available 清熔断；unavailable
             # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 #1982 healthy 语义）。
             try:

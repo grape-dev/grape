@@ -619,11 +619,35 @@ if (Test-Path $EnvFile) {
     }
 }
 
+# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20），
+# RUNTIME_MAX_CONCURRENT_TASKS 显式设置（环境或旧 runtime.env）时沿用设置值。
+$MaxConcurrentOverride = $env:RUNTIME_MAX_CONCURRENT_TASKS
+if (-not $MaxConcurrentOverride -and (Test-Path $EnvFile)) {
+    $previousMax = Get-Content $EnvFile -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$' } |
+        Select-Object -First 1
+    if ($previousMax -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)') {
+        $MaxConcurrentOverride = $Matches[1]
+    }
+}
+if ($MaxConcurrentOverride -match '^\d+$' -and [int]$MaxConcurrentOverride -ge 1) {
+    $MaxConcurrent = [int]$MaxConcurrentOverride
+} else {
+    try {
+        $TotalMemoryBytes = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+        $MaxConcurrent = [math]::Floor($TotalMemoryBytes / 1.5GB)
+        if ($MaxConcurrent -lt 1) { $MaxConcurrent = 1 }
+        if ($MaxConcurrent -gt 20) { $MaxConcurrent = 20 }
+    } catch {
+        $MaxConcurrent = 20
+    }
+}
+
 $envContent = @"
 RUNTIME_TOKEN=$Token
 RUNTIME_SERVER_URL=$Server
 RUNTIME_DEVICE_NAME=$Device
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).

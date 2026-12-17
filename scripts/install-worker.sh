@@ -1086,6 +1086,31 @@ else
 fi
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
+# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20），
+# RUNTIME_MAX_CONCURRENT_TASKS 显式设置（环境或旧 runtime.env）时沿用设置值。
+_OLD_MAX_CONCURRENT=""
+if [ -f "$ENV_FILE" ]; then
+  _OLD_MAX_CONCURRENT="$(grep -m1 '^RUNTIME_MAX_CONCURRENT_TASKS=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+fi
+_derive_max_concurrent() {
+  _mc_override="${RUNTIME_MAX_CONCURRENT_TASKS:-${_OLD_MAX_CONCURRENT:-}}"
+  case "$_mc_override" in
+    ''|*[!0-9]*) ;;
+    *) [ "$_mc_override" -ge 1 ] && { printf '%s' "$_mc_override"; return 0; } ;;
+  esac
+  _mc_kb=""
+  if [ -r /proc/meminfo ]; then
+    _mc_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  fi
+  case "$_mc_kb" in
+    ''|*[!0-9]*) printf '20'; return 0 ;;
+  esac
+  _mc=$(( _mc_kb / 1572864 ))   # 1.5 GiB = 1572864 KiB
+  [ "$_mc" -lt 1 ] && _mc=1
+  [ "$_mc" -gt 20 ] && _mc=20
+  printf '%s' "$_mc"
+}
+MAX_CONCURRENT_TASKS="$(_derive_max_concurrent)"
 # 保留旧文件中「非本脚本管理」的所有行（重装/自动升级不应覆盖本地配置）：
 # ① 读出旧文件中除 6 个 RUNTIME_* 受管键之外的键值行 ② cat 覆盖受管键 ③ 追加回保留行
 # 事故（2026-11-10）：旧逻辑只保留 ^HERMES_CUSTOM，worker 自动升级后
@@ -1156,7 +1181,7 @@ else
 RUNTIME_TOKEN=$TOKEN
 RUNTIME_SERVER_URL=$SERVER
 RUNTIME_DEVICE_NAME=$DEVICE
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MAX_CONCURRENT_TASKS
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 EOF
