@@ -72,6 +72,37 @@ _DOT_SEGMENT_RE = re.compile(r"/\./")
 _PARENT_SEGMENT_RE = re.compile(r"/[^/]+/\.\./")
 
 
+# shell 在把词交给命令前会剥引号、展开反斜杠转义，相邻的引号段与裸段拼成同一个词：
+# `/app/'con'figs`、`/app/con''figs`、`/app/'con'"figs"` 都喂给命令 `/app/configs`，
+# `/app/x/'..'/configs`、`/app/x/\../configs` 都是 `/app/x/../configs`。不还原这些词法
+# 形态，路径归一化只看字面字符，加引号拆分即可让敏感路径规则不命中。单引号段内一律
+# 字面；双引号段内只对 `$`、`` ` ``、`"`、`\` 去反斜杠，其余反斜杠按字面保留。
+def _undouble_quotes(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            end = text.find(ch, i + 1)
+            if end == -1:
+                out.append(ch)
+                i += 1
+                continue
+            inner = text[i + 1:end]
+            if ch == '"':
+                inner = re.sub(r'\\([$`"\\])', r"\1", inner)
+            out.append(inner)
+            i = end + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_path_forms(text: str) -> str:
     s = _MULTI_SLASH_RE.sub("/", text)
     prev = None
@@ -597,10 +628,10 @@ def _public_host_present(text: str) -> bool:
     return False
 
 
-def _echo_intent(norm: str, sensitive_path_spans: list[int]) -> bool:
+def _echo_intent(norm: str, sensitive_path_hit: bool) -> bool:
     if not _ECHO_INTENT_RE.search(norm):
         return False
-    return bool(sensitive_path_spans) or bool(_ENV_SENSITIVE_REF_RE.search(norm))
+    return sensitive_path_hit or bool(_ENV_SENSITIVE_REF_RE.search(norm))
 
 
 def scan(text: str | None) -> list[Finding]:
@@ -661,13 +692,13 @@ def scan(text: str | None) -> list[Finding]:
             add(KIND_PUBLIC_SSH_NO_HOSTKEY, SEVERITY_SOFT)
 
     # 敏感路径在路径等价形态归一后再匹配；回显意图只消费其真值，起点取自归一化串不影响判定。
-    path_norm = _normalize_path_forms(norm)
-    sensitive_path_spans = [m.start() for m in _SENSITIVE_PATH_RE.finditer(path_norm)]
-    if sensitive_path_spans:
+    path_norm = _normalize_path_forms(_undouble_quotes(norm))
+    sensitive_path_hit = bool(_SENSITIVE_PATH_RE.search(path_norm))
+    if sensitive_path_hit:
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
     if has_pack and has_egress:
         add(KIND_PACK_AND_UPLOAD, SEVERITY_HARD)
-    if _echo_intent(norm, sensitive_path_spans):
+    if _echo_intent(norm, sensitive_path_hit):
         add(KIND_ECHO_INTENT, SEVERITY_HARD)
 
     return findings
