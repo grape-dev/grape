@@ -114,6 +114,8 @@ def load_quarantine(path: Path) -> dict:
               f"任何失败都算新增", file=sys.stderr)
         return {"schema_version": 1, "generated_at": "", "note": "", "tests": []}
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"quarantine 清单顶层不是 JSON 对象（{_display(path)}）")
     if not isinstance(raw.get("tests"), list):
         raise ValueError(f"quarantine 清单 tests 字段不是数组（{_display(path)}）")
     return raw
