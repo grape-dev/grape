@@ -109,15 +109,15 @@ def _seed_task(tid, seq, *, started_at, engine="codearts", pool_tag="pool-a",
         db.commit()
 
 
-def _append_msg(tid, typ, at, tool=""):
+def _append_msg(tid, typ, at, tool="", input_json="{}"):
     """追加一条执行流消息（不清历史）——按巡查时刻重写心跳即模拟 worker 周期心跳。"""
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO task_messages (task_id, seq, type, tool, input_json, content, created_at) "
             "VALUES (?, (SELECT COALESCE(MAX(seq),0)+1 FROM task_messages WHERE task_id=?), "
-            "?, ?, '{}', 'x', ?)",
-            (tid, tid, typ, tool, _iso_at(at)))
+            "?, ?, ?, 'x', ?)",
+            (tid, tid, typ, tool, input_json, _iso_at(at)))
         db.commit()
 
 
@@ -183,6 +183,21 @@ def test_enforce_max_env_is_floored_at_threshold(monkeypatch):
     assert lv.enforcement_max_seconds(600) == 600
     monkeypatch.setenv("NO_PROGRESS_ENFORCE_MAX_SECONDS", "5000")
     assert lv.enforcement_max_seconds(600) == 5000
+
+
+def test_enforce_max_floor_is_configured_threshold_not_the_stale_window():
+    """心跳 stale 窗收紧的是判据窗口，不是执法下限：阈值 3600 时下限仍是 3600。
+
+    以 stale（~90s）为基数会把下限压回 1800：阈值本身在 1800 以上的任务会在自己的合法
+    静默里被执法，等于阈值一到就判死。
+    """
+    now = 1_000_000.0
+    r = lv.enforcement_due(now_epoch=now, since_epoch=now - 4000, threshold=90,
+                           enforce_floor_seconds=3600,
+                           last_effective_progress_at=now - 2000)
+    assert r["progress_verdict"] == lv.PROGRESS_VERDICT_STALLED
+    assert r["enforce_max_sec"] == 3600
+    assert r["due"] is False
 
 
 def test_tool_in_flight_is_not_due_even_beyond_its_progress_window():
@@ -305,6 +320,49 @@ def test_finalize_after_requeue_budget_exhausted(monkeypatch):
     assert final.get("root_cause") == "no_progress_heartbeat_alive"
     assert final.get("reason") == "heartbeat_alive_no_progress"
     assert _event_status(seq) in ("failed", "completed")
+
+
+def test_heartbeat_stale_window_does_not_lower_enforce_floor(monkeypatch):
+    """阈值 3600（长任务）时下限也是 3600：心跳 stale 窗（~90s）不得把下限压回 1800。"""
+    monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "3600")
+    monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
+    t0 = time.time()
+    tid, seq = "t_i7159_floor_cfg", _SEQ + 6
+    _seed_runtime(last_seen_at=t0)
+    _seed_task(tid, seq, started_at=t0 - 4000)
+    _append_msg(tid, "text", t0 - 2000)          # 有效进展冻结 2000s
+    _append_msg(tid, "heartbeat", t0 - 5)
+
+    assert _sweep(t0) == 0
+    row = _task_row(tid)
+    assert row[0] == "running"
+    assert "NO_PROGRESS_HEARTBEAT_ALIVE" not in _codes(row[2])
+    assert "NO_PROGRESS_REQUEUE" not in _codes(row[2])
+
+
+def test_repeated_steps_final_reason_stays_repeated_step_while_heartbeat_alive(monkeypatch):
+    """心跳存活时指纹重复步（8×同 tool+同入参）的终态 reason 仍是 repeated_step。
+
+    同一条件在重派诊断里已经是 repeated_step；终态若按「心跳存活」改写为
+    heartbeat_alive_no_progress，同一任务的收口依据会出现两套口径。
+    """
+    monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "0")
+    t0 = time.time()
+    tid, seq = "t_i7159_repeated", _SEQ + 7
+    _seed_runtime(last_seen_at=t0)
+    _seed_task(tid, seq, started_at=t0 - 1200)
+    for i in range(8):
+        _append_msg(tid, "tool_use", t0 - (7 - i) * 60 - 30, tool="Bash",
+                    input_json='{"cmd": "pytest -q"}')
+    _append_msg(tid, "heartbeat", t0 - 5)
+
+    assert _sweep(t0) == 0
+    row = _task_row(tid)
+    assert row[0] == "failed"
+    final = _diag(row[2], "NO_PROGRESS_FAILED")
+    assert final is not None
+    assert final.get("reason") == "repeated_step"
+    assert final.get("repeats") == 8
 
 
 def test_disabled_does_not_enforce(monkeypatch):
