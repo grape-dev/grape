@@ -239,3 +239,90 @@ def test_standalone_pr_without_exit_alerts_individually():
     assert alerts[0]["kind"] == "pr_blocked"
     row = next(r for r in out["rows"] if r["pr"] == 3800)
     assert row["parent_pr"] == ""
+
+
+def test_long_stuck_pr_keeps_full_age_and_recurrence():
+    """只有 opened 事件的长期滞留 PR 仍在表内：年龄按首见算满，复发判定命中。"""
+    from src.domains.insight.observability import pr_family
+    _insert(3820, "pull_request_opened", {
+        "pr_number": 3820,
+        "base": {"ref": "dev"}, "head": {"ref": "feat/issue-3820"},
+        "mergeable": False, "approval_reviewers": [],
+        "mergeable_state": {"approval_reviewers_required_passed": False},
+    }, _iso(200 * 24), "#3820")
+    out = _patrol()
+    row = next(r for r in out["rows"] if r["pr"] == 3820)
+    assert round(row["age"]) == round(200 * 24)
+    assert "age_over_threshold" in row["blocking_codes"]
+    hit = pr_family.recurrence_check(USER, issue="#3820")
+    assert hit["create_new"] is False
+    assert hit["in_flight_prs"] == [3820]
+
+
+def test_scan_failure_surfaces_instead_of_empty_table(monkeypatch):
+    """取数失败不能被吞成健康空表：巡检上抛，路由 500。"""
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    from src.domains.insight.observability import pr_family
+    from src.domains.runtime import public as runtime_public
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("runtime db unavailable")
+
+    monkeypatch.setattr(runtime_public, "pr_lifecycle_rows_any", _boom)
+    with pytest.raises(RuntimeError):
+        pr_family.patrol(USER)
+    app.dependency_overrides[require_org_member] = lambda: USER
+    try:
+        with TestClient(app) as cli:
+            assert cli.get("/api/obs/pr-family").status_code == 500
+    finally:
+        app.dependency_overrides.pop(require_org_member, None)
+
+
+def test_lifecycle_scan_keeps_global_newest_across_chunks(monkeypatch):
+    """分块各自 LIMIT 后必须合并重排再截断：limit=2 时返回全局最新两条而非每块两条。"""
+    from src.domains.runtime import public as runtime_public
+    RK2 = "gitcode:org/prfam6727-second"
+    monkeypatch.setattr(runtime_public, "_PR_LIFECYCLE_KEY_CHUNK", 1)
+    _insert(3901, "pull_request_opened", {"pr_number": 3901}, _iso(5), "#3901")
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO events (repo_key, issue_id, event_type, payload, created_at)"
+                  " VALUES (?,?,?,?,?)",
+                  (RK2, "#3902", "pull_request_opened", json.dumps({"pr_number": 3902}), _iso(4)))
+        db.commit()
+    _insert(3903, "pull_request_opened", {"pr_number": 3903}, _iso(3), "#3903")
+    try:
+        rows = runtime_public.pr_lifecycle_rows_any([RK, RK2], limit=2)
+        assert [(r[0], len(r)) for r in rows] == [(RK, 5), (RK2, 5)]
+        assert [json.loads(r[3])["pr_number"] for r in rows] == [3903, 3902]
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM events WHERE repo_key=?", (RK2,))
+            db.commit()
+
+
+def test_promotion_requires_dev_base():
+    """晋升 = dev-* → dev：堆叠特性栈顶（base 非 dev）不单列，无子 PR 的同步 PR 单列。"""
+    _insert(3990, "pull_request_opened", {
+        "pr_number": 3990, "base": {"ref": "feat/stack"}, "head": {"ref": "feat/leaf"},
+        "mergeable": True, "approval_reviewers": ["r1"],
+        "mergeable_state": {"approval_reviewers_required_passed": True},
+    }, _iso(AGE_3451), "#3990")
+    _insert(3991, "pull_request_opened", {
+        "pr_number": 3991, "base": {"ref": "feat/leaf"}, "head": {"ref": "feat/leaf-2"},
+        "mergeable": True, "approval_reviewers": ["r1"],
+        "mergeable_state": {"approval_reviewers_required_passed": True},
+    }, _iso(AGE_3621), "#3991")
+    _insert(3992, "pull_request_opened", {
+        "pr_number": 3992, "base": {"ref": "dev"}, "head": {"ref": "dev-ljt"},
+        "mergeable": True, "approval_reviewers": ["r1"],
+        "mergeable_state": {"approval_reviewers_required_passed": True},
+    }, _iso(AGE_3621), "#3992")
+    out = _patrol()
+    assert [p["pr"] for p in out["promotions"]] == [3992]
+    row3991 = next(r for r in out["rows"] if r["pr"] == 3991)
+    assert row3991["parent_pr"] == 3990          # 堆叠关系仍标注
