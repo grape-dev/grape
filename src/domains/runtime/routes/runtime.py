@@ -1406,6 +1406,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _ri_val = rt.get("runtime_info") or "{}"
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
             _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
+            # 存量行是否已由 provider 托管；UPDATE 分支在回写前读取，INSERT 分支即 False。
+            _prior_cloud = False
             if row:
                 rid = row[0]
                 _row_desired_json = row[5] or "[]"
@@ -1417,6 +1419,19 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 # [2026-11-15 空壳修复] 云元数据三值定义已提升至 if row 分支外（本函数
                 # 上方），INSERT 分支同用——原只在 UPDATE try 内定义，新引擎行首插
                 # 落列默认 local/'{}'/''，M1 E2E 引擎 30 空壳根因。
+                # Issue #4515：下方会按本次奏报回写 provider/runtime_type，先把存量语义
+                # 读出来——已落 provider 或 runtime_type=cloud 的行由 provider 容量托管，
+                # 本机推导值不得改写。读失败按「可能是云引擎」处理：宁可本轮不写，
+                # 也不把云容量压成本机上限。
+                _prior_cloud = True
+                try:
+                    _pr = c.execute(
+                        "SELECT COALESCE(provider,''), COALESCE(runtime_type,'') "
+                        "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+                    _prior_cloud = bool((_pr[0] or "").strip()) or \
+                        str((_pr[1] or "")).strip().lower() == "cloud"
+                except Exception as _pre:
+                    log.warning(f"register: read stored runtime type failed for {name}: {_pre}")
                 try:
                     # [沙箱迁移 e1ab9a6bc] 注册回写 runtime_type/runtime_info/provider——
                     # 云引擎（cloud_worker）的平台/模板元数据；本地引擎保持 local/{} 零变化
@@ -1526,18 +1541,6 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # （source=manual）同样不被后续注册覆盖。
             _reported_mc = _positive_int(rt.get("max_concurrent"))
             if _reported_mc:
-                # 未升级/降级注册可能不带 runtime_info：历史行已落 provider 或
-                # runtime_type=cloud 时，本机推导值不得改写 provider 派生的容量。
-                # 读历史行失败按「可能是云引擎」处理——不写，避免把云容量压成本机上限。
-                _prior_cloud = True
-                try:
-                    _pr = c.execute(
-                        "SELECT COALESCE(provider,''), COALESCE(runtime_type,'') "
-                        "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
-                    _prior_cloud = bool((_pr[0] or "").strip()) or \
-                        str((_pr[1] or "")).strip().lower() == "cloud"
-                except Exception as _pre:
-                    log.warning(f"register: read stored runtime type failed for {name}: {_pre}")
                 if _ri_type != "cloud" and not _prior_cloud:
                     try:
                         _src_row = c.execute(
