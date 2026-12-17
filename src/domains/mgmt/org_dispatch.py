@@ -777,83 +777,6 @@ def _child_description(org_repo_key: str, org_issue_number, org_title: str,
     return "\n".join(lines)
 
 
-def _terminal_dispatches_pending_aggregate(c, limit: int = 200) -> list[int]:
-    """终态批次中尚未完成聚合触发的 dispatch id（幂等键 dispatch_id+terminal_status）。
-
-    除「从未抢占」外，也纳入「已抢占但事件 seq 仍为 0」的台账行：进程若在
-    收口/触发之间中断，下一次 sweep 可续做；重复执行仍由事件幂等键与评论
-    flag 去重。聚合评论实际发送失败（``comment:`` 前缀 error）的行也纳入补发，
-    避免组织 Issue 状态已归一但永久缺聚合评论。
-    """
-    placeholders = ",".join("?" * len(DISPATCH_TERMINAL))
-    c.execute(
-        "SELECT d.id FROM grape_t_org_dispatch d "
-        "LEFT JOIN grape_t_org_dispatch_aggregate a "
-        "  ON a.dispatch_id=d.id AND a.terminal_status=d.status "
-        f"WHERE d.status IN ({placeholders}) "
-        "AND (a.id IS NULL OR a.seq=0 "
-        "     OR (a.comment_posted=0 AND a.error LIKE 'comment:%')) "
-        "LIMIT ?",
-        (*DISPATCH_TERMINAL, max(1, int(limit))),
-    )
-    return [str(r[0] or "") for r in c.fetchall()]
-
-
-def _claim_terminal_aggregate(dispatch_id: str, terminal_status: str) -> bool:
-    """抢占 (dispatch_id, terminal_status) 幂等键；唯一索引保证只成功一次。
-
-    已存在但 ``seq=0``（抢占后进程中断，事件尚未落库）时允许续做：事件本身
-    仍受 ``org_agg:<dispatch_id>:<status>`` 幂等键保护，评论受 comment_posted
-    flag 保护，因此重复进入不会产生第二条事件/评论。聚合评论发送失败
-    （``comment:`` 前缀 error）时同样允许续做，只补评论、事件撞幂等键去重。
-    """
-    with db_lock:
-        c = db.cursor()
-        try:
-            c.execute(
-                "INSERT OR IGNORE INTO grape_t_org_dispatch_aggregate "
-                "(id, dispatch_id, terminal_status, status) VALUES (?,?,?,'pending')",
-                (uuid.uuid4().hex, str(dispatch_id), str(terminal_status)),
-            )
-            claimed = c.rowcount == 1
-            if not claimed:
-                row = c.execute(
-                    "SELECT seq, comment_posted, error FROM grape_t_org_dispatch_aggregate "
-                    "WHERE dispatch_id=? AND terminal_status=?",
-                    (str(dispatch_id), str(terminal_status)),
-                ).fetchone()
-                claimed = bool(row) and (
-                    int(row[0] or 0) <= 0
-                    or (int(row[1] or 0) == 0
-                        and str(row[2] or "").startswith("comment:"))
-                )
-            db.commit()
-        except Exception as exc:
-            db.rollback()
-            log.warning(f"org-dispatch: claim aggregate failed dispatch={dispatch_id} "
-                        f"status={terminal_status}: {exc}")
-            return False
-    return claimed
-
-
-def _update_aggregate_record(dispatch_id: str, terminal_status: str, **fields) -> None:
-    if not fields:
-        return
-    cols = ", ".join(f"{k}=?" for k in fields)
-    values = list(fields.values()) + [str(dispatch_id), str(terminal_status)]
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                f"UPDATE grape_t_org_dispatch_aggregate SET {cols}, updated_at=datetime('now') "
-                "WHERE dispatch_id=? AND terminal_status=?",
-                tuple(values),
-            )
-            db.commit()
-    except Exception as exc:
-        log.warning(f"org-dispatch: update aggregate record failed dispatch={dispatch_id}: {exc}")
-
-
 async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
                               org_title: str = "",
                               description: str, context: dict | str | None,
@@ -1952,7 +1875,10 @@ def _maybe_trigger_terminal_aggregate(dispatch_id: str, status: str) -> None:
         return
     record = {"status": "pending", "error": ""}
     try:
-        finalized = runtime_public.finalize_org_issue_aggregation(dispatch, targets, status)
+        # 全部目标都已 completed 是确定事实，不需要人工再点一次确认；只有部分
+        # needs_review/failed 时才把组织 Issue 归一到待确认。
+        finalized = runtime_public.finalize_org_issue_aggregation(
+            dispatch, targets, status, auto_finalize=True)
         record["comment_posted"] = 1 if finalized.get("comment_posted") else 0
         record["issue_status"] = str(finalized.get("issue_status") or "")
         action = str(finalized.get("action") or "finalized")
