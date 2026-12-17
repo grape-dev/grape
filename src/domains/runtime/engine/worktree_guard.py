@@ -27,8 +27,10 @@ Issue #2041（docs/issue-2041/plan.md）：worktree 删除/重置入口曾无条
   HEAD 不可解析（unborn/元数据损坏）不再早退放行，仍按工作区扫描判风险；扫描本身
   失败 → scan_failed=true 且一律判风险，不区分 HEAD 是否可解析（扫描失败不能
   用来证明「无内容可丢」）；
-- `archive_worktree_before_reset`：命中风险 → `git bundle create HEAD`（只打 HEAD
-  链，避免 `--all` 把整仓 refs 打包）+ `git bundle verify` + `git diff HEAD --binary`
+- `archive_worktree_before_reset`：命中风险 → `git bundle create HEAD --not --remotes`
+  （只打远端不可达的提交，已推送历史在父仓共享对象库里可取；无可打包提交时跳过
+  bundle，dirty/untracked 由补丁与快照保全）+ `git bundle verify` +
+  `git diff HEAD --binary`
   补丁（dirty 非空但 diff 失败/空输出 = tracked 改动未保全 → ok=False）+
   untracked 文件快照（跳过/拷贝失败 = 未保全 → ok=False）+ manifest/record
   （任一步失败 → ok=False，调用方拒绝重置）；scan_failed → dirty/untracked 清单
@@ -837,13 +839,18 @@ _SNAPSHOT_EXCLUDE_DIRS = frozenset({
     "target", "dist", "build",
 })
 _SNAPSHOT_EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".so", ".o", ".class")
-# 每个 issue 归档目录保留的快照份数（时间戳目录，按名字/时间淘汰旧档）。
-# 五源 = 项目实测（2026-11-24 事故复盘）：排除可重建目录前单份归档 57MB，
-# 排除后单份实测 ~1MB；即便回落到 57MB 量级，10 份 ≈ 0.6GB，相对工作区
-# 可用空间（事故处置后 23GB）留足两个数量级余量；同时覆盖「最近 10 次
-# 重置」的回滚排查窗口。调整请走 GRAPE_WORKTREE_ARCHIVE_KEEP（env 覆盖优先）。
+# 每个 issue 归档目录保留的快照份数（时间戳目录，按名字/时间淘汰旧档），只约束
+# 单个 issue 的回滚窗口；单仓总量由 _prune_archive_to_watermark 按体积水位收敛。
+# 份数不能代表体积：bundle 随未推送提交链变化、未跟踪快照随工作区变化（Issue
+# #4745）。调整请走 GRAPE_WORKTREE_ARCHIVE_KEEP（env 覆盖优先）。
 _ARCHIVE_KEEP_DEFAULT = 10
 _SNAPSHOT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]+$")
+
+# Issue #4745：单仓 archive 总量水位。默认 1024MB，并收敛到所在盘可用空间的比例
+# （小盘机器按比例更紧）；SWEEPER_BUNDLE_MAX_BYTES 显式设置时按覆盖值执行，与
+# sweeper 共用同一开关而不是另立第二套阈值。
+_ARCHIVE_MAX_DEFAULT_BYTES = 1024 * 1024 * 1024
+_ARCHIVE_MAX_FREE_RATIO = 0.05
 
 
 def _is_snapshot_excluded(rel: str) -> bool:
@@ -862,6 +869,90 @@ def _archive_keep_limit() -> int:
         return max(1, int(raw)) if raw else _ARCHIVE_KEEP_DEFAULT
     except ValueError:
         return _ARCHIVE_KEEP_DEFAULT
+
+
+def _archive_max_bytes(archive_root: str) -> int:
+    """单仓 archive 总量上限（字节）。显式 env 覆盖优先，否则默认值与可用空间比例取小。"""
+    raw = (os.environ.get("SWEEPER_BUNDLE_MAX_BYTES") or "").strip()
+    if raw:
+        try:
+            return max(0, int(float(raw)))
+        except ValueError:
+            pass
+    cap = _ARCHIVE_MAX_DEFAULT_BYTES
+    try:
+        free = shutil.disk_usage(archive_root).free
+        cap = min(cap, int(free * _ARCHIVE_MAX_FREE_RATIO))
+    except OSError:
+        pass
+    return max(0, cap)
+
+
+def _archive_dir_bytes(path: str) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                continue
+    return total
+
+
+def _safe_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _prune_archive_to_watermark(archive_root: str) -> tuple:
+    """按单仓 archive 总量水位淘汰最老快照；每个 issue 最新一份受保护。
+
+    Issue #4745：per-issue keep 计数约束不了「issue 数 × 单份体积」的总量，归档
+    完成后必须把整仓占用压回阈值，否则下一次 sweeper 到来前就可能撑满工作区盘。
+    返回 (淘汰份数, 失败份数, 剩余字节)；异常只告警，不影响归档结论。
+    """
+    try:
+        issue_names = sorted(os.listdir(archive_root))
+    except OSError:
+        return 0, 0, 0
+    entries = []
+    for name in issue_names:
+        issue_dir = os.path.join(archive_root, name)
+        if not os.path.isdir(issue_dir):
+            continue
+        snapshots = archive_snapshot_dirs(issue_dir)
+        if not snapshots:
+            continue
+        newest = max(snapshots, key=_safe_mtime)
+        for path in snapshots:
+            entries.append((_safe_mtime(path), path, path == newest))
+    if not entries:
+        return 0, 0, 0
+    sizes = {path: _archive_dir_bytes(path) for _ts, path, _k in entries}
+    total = sum(sizes.values())
+    max_bytes = _archive_max_bytes(archive_root)
+    if total <= max_bytes:
+        return 0, 0, total
+    pruned = failed = 0
+    for _ts, path, protected in sorted(entries, key=lambda e: e[0]):
+        if total <= max_bytes:
+            break
+        if protected:
+            continue
+        try:
+            shutil.rmtree(path)
+            total -= sizes[path]
+            pruned += 1
+        except Exception as e:  # noqa: BLE001 - 单份清理失败不阻断其余
+            failed += 1
+            log.warning(f"worktree reset guard: watermark prune failed {path}: {e}")
+    if pruned:
+        log.info(f"worktree reset guard: archive watermark pruned {pruned} snapshot(s) "
+                 f"under {archive_root} -> {total}B / {max_bytes}B")
+    return pruned, failed, total
+
 
 _REMOTE_PROBE_TIMEOUT = 60       # `ls-remote` 远端事实探测上限（网络抖动不影响保守判定）
 
@@ -1571,7 +1662,7 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     流程：collect_reset_risk → 无风险原样返回（零副作用，AC-c/AC-d）；
     scan_failed（工作区扫描失败/守卫异常）→ dirty/untracked 清单不可枚举、
     归档无从保全未提交内容 → 直接拒绝删除（不产「空归档」假保全）；有风险：
-    bundle create（仅 HEAD 链）→ bundle verify → dirty.patch（dirty 非空但
+    bundle create（远端不可达提交，空则跳过）→ bundle verify → dirty.patch（dirty 非空但
     diff 失败/空输出 = tracked 改动未保全 → ok=False）→ untracked 快照
     （逐文件，跳过/失败即「未保全」）→ manifest.json + {agent}-reset.json
     机器可读记录。任一步失败或存在未保全的未跟踪文件 → ok=False（调用方必须
@@ -1582,7 +1673,8 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     """
     from datetime import datetime, timezone
     import uuid
-    from src.domains.runtime.engine.repogit import _run_git, bundle_create, bundle_verify
+    from src.domains.runtime.engine.repogit import (
+        _run_git, bundle_create, bundle_verify, unpushed_commit_count)
 
     res = {"risk": False, "archived": False, "ok": True, "error": "",
            "archive_dir": "", "bundle_path": "", "record_path": "", "record": {},
@@ -1629,16 +1721,30 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         res["error"] = f"archive mkdir failed: {e}"
         return res
 
-    ok, err = bundle_create(wt_dir, bundle_path, token=token)
-    if not ok:
-        res["ok"] = False
-        res["error"] = f"bundle create failed: {err}"
-        return res
-    _chmod_private(bundle_path)
-    if not bundle_verify(wt_dir, bundle_path, token=token):
-        res["ok"] = False
-        res["error"] = "bundle verify failed"
-        return res
+    # Issue #4745：bundle 只打包远端引用不可达的提交。已推送历史在父仓共享对象库
+    # 里始终可取，重复打包整段历史会让每份归档等于仓库历史体积；没有可打包提交时
+    # 提交链无内容可保（dirty/untracked 另有补丁与快照保全），跳过而不产空 bundle
+    # （git 拒绝创建空 bundle）。rev-list 失败（None）按未知处理，退回全量 bundle。
+    unpushed = unpushed_commit_count(wt_dir, token=token)
+    bundle_created = False
+    bundle_scope = ""
+    if unpushed == 0:
+        res["bundle_skipped"] = "no_unpushed_commits"
+    else:
+        incremental = unpushed is not None
+        ok, err = bundle_create(wt_dir, bundle_path, token=token,
+                                exclude_remotes=incremental)
+        if not ok:
+            res["ok"] = False
+            res["error"] = f"bundle create failed: {err}"
+            return res
+        bundle_created = True
+        bundle_scope = "unpushed" if incremental else "head"
+        _chmod_private(bundle_path)
+        if not bundle_verify(wt_dir, bundle_path, token=token):
+            res["ok"] = False
+            res["error"] = "bundle verify failed"
+            return res
 
     # 未提交改动：bundle 只含已提交对象，`git diff HEAD --binary` 单独保全。
     # dirty 非空说明存在 tracked 未提交改动：diff 执行失败（None/非零返回码）
@@ -1679,6 +1785,8 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                                  bundle_path, dirty_patch, snap_files, snap_skipped,
                                  archived_at, reason, task_id,
                                  snap_excluded=snap_excluded)
+    record["bundle_created"] = bundle_created
+    record["bundle_scope"] = bundle_scope
     record["platform_assets"] = plat_entries
     record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
     # 归档时刻的基线指纹：恢复侧据此判断这份归档是否出自已被重建的基线。
@@ -1717,14 +1825,22 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
 
     res.update({"archived": True, "archive_dir": archive_dir,
                 "bundle_path": bundle_path, "record_path": record_path,
-                "record": record})
+                "record": record, "bundle_created": bundle_created,
+                "bundle_scope": bundle_scope})
     _record_bundle_archive_notice(
-        repo_key, issue_num, agent_type, task_id, bundle_path,
+        repo_key, issue_num, agent_type, task_id,
+        bundle_path if bundle_created else archive_dir,
         risk["unpushed_count"], len(risk["dirty"]), len(risk["untracked"]))
+    try:
+        _size_mb = (round(os.path.getsize(bundle_path) / (1024 * 1024), 1)
+                    if bundle_created else 0)
+    except OSError:
+        _size_mb = 0
     log.warning(
         f"worktree reset guard: archived {repo_key} issue={issue_num} "
         f"agent={agent_type} unpushed={risk['unpushed_count']} "
         f"dirty={len(risk['dirty'])} untracked={len(risk['untracked'])} "
+        f"size_mb={_size_mb} bundle={bundle_scope or 'skipped'} "
         f"reason={record['reset_reason']} -> {bundle_path}")
     return res
 
@@ -1741,7 +1857,8 @@ def archive_worktree_before_reset(wt_dir: str, repo_key: str, issue_num,
 
     - 失败（ok=False）：删除本次新建的 archive_dir（残档无保全价值，manifest 已
       记录失败原因），再执行该 issue 的保留裁剪；
-    - 成功：保留最新 N 份（GRAPE_WORKTREE_ARCHIVE_KEEP 可调）；
+    - 成功：保留最新 N 份（GRAPE_WORKTREE_ARCHIVE_KEEP 可调），再按单仓
+      archive 总量水位淘汰最老快照（每 issue 最新一份受保护）；
     - 裁剪异常只告警，不影响归档结论（保全语义优先）。
     """
     res = _archive_worktree_before_reset_impl(
@@ -1755,6 +1872,13 @@ def archive_worktree_before_reset(wt_dir: str, repo_key: str, issue_num,
                 res["discarded_archive_dir"] = _archive_dir
                 res["archive_dir"] = ""
             res["pruned"] = _prune_archive_snapshots(os.path.dirname(_archive_dir))
+            if res.get("ok"):
+                _wm_pruned, _wm_failed, _wm_total = _prune_archive_to_watermark(
+                    reset_archive_root(repo_key))
+                res["watermark_pruned"] = _wm_pruned
+                res["watermark_bytes"] = _wm_total
+                if _wm_failed:
+                    res["watermark_failed"] = _wm_failed
         except Exception as e:  # noqa: BLE001 - 清理失败不影响归档结论
             log.warning(f"worktree reset guard: archive cleanup failed {_archive_dir}: {e}")
     return res

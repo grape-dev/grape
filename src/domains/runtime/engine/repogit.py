@@ -11463,22 +11463,46 @@ _REV_PARSE_TIMEOUT = 15
 _LS_REMOTE_TIMEOUT = 30
 
 
-def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
+def bundle_create(wt_dir: str, bundle_path: str, token: str = "",
+                  exclude_remotes: bool = False) -> tuple:
     """Issue #2041：`git bundle create <path> HEAD` 封装（提交链归档）。
 
-    只打包 HEAD 可达提交：linked worktree 与主仓共享 refs，`--all` 会把其它 issue
-    分支与基线一并打包（归档体积≈整仓、sweeper 长时间阻塞），而恢复路径只需要
+    只打包 HEAD 链：linked worktree 与主仓共享 refs，`--all` 会把其它 issue 分支与
+    基线一并打包（归档体积≈整仓、sweeper 长时间阻塞），而恢复路径只需要
     `git fetch <bundle> && git reset --hard FETCH_HEAD` 对应的 HEAD 链。
+
+    ``exclude_remotes`` 追加 `--not --remotes`，只打包远端引用不可达的提交（Issue
+    #4745）：已推送历史在父仓共享对象库里始终可取，重复打包整段历史会让每份归档
+    等于仓库历史体积。调用方须先用 ``unpushed_commit_count`` 确认范围非空——空范围
+    git 拒绝产 bundle。
 
     返回 (ok, err)；token 经 `-c http.extraheader` 内联注入（不落盘、不进日志）。
     """
-    r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path, "HEAD"],
-                 token=token, timeout=_BUNDLE_CREATE_TIMEOUT)
+    args = ["-C", wt_dir, "bundle", "create", bundle_path, "HEAD"]
+    if exclude_remotes:
+        args += ["--not", "--remotes"]
+    r = _run_git(args, token=token, timeout=_BUNDLE_CREATE_TIMEOUT)
     if r is None:
         return False, "git exec failed"
     if r.returncode != 0:
         return False, (r.stderr or "")[:300]
     return True, ""
+
+
+def unpushed_commit_count(wt_dir: str, token: str = "") -> "int | None":
+    """HEAD 上远端引用不可达的提交数；命令失败返回 None（调用方按未知处理）。
+
+    Issue #4745：与 ``bundle_create(exclude_remotes=True)`` 同一范围，用它判定
+    bundle 是否非空，避免 `git bundle create` 因空范围失败。
+    """
+    r = _run_git(["-C", wt_dir, "rev-list", "--count", "HEAD", "--not", "--remotes"],
+                 token=token, timeout=_REV_PARSE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        return int((r.stdout or "0").strip() or 0)
+    except ValueError:
+        return None
 
 
 def bundle_verify(wt_dir: str, bundle_path: str, token: str = "") -> bool:
@@ -11509,20 +11533,20 @@ def fetch_from_bundle(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
 def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> str:
     """该 (repo, issue, agent) 最近一次归档的 bundle 路径；无归档返回 ""。
 
-    优先读机器可读重置记录（worktree_guard.reset_record_path）的 bundle_path；
-    记录缺失/已消费/路径被清理时，回退扫描 archive/{issue}/*/worktree.bundle，
-    取 mtime 最新者（归档目录命名带时间戳，扫描兜底兼容记录被删的情况）。
-    读取失败一律返回 ""（调用方继续按基线重建，不阻断建树）。
+    记录（``worktree_guard.reset_record_path``）存在时只认它指向的 bundle：Issue
+    #4745 起，无可打包提交的归档不再产 bundle，记录是「最近一次归档是否有提交
+    可恢复」的唯一事实；回落到扫描更旧的 bundle 会把已被 reset 丢弃的旧提交重新
+    回放进干净工作区。记录缺失时才扫描 ``archive/{issue}/*/worktree.bundle`` 取
+    mtime 最新者兜底。读取失败一律返回 ""（调用方继续按基线重建，不阻断建树）。
     """
     try:
         from src.domains.runtime.engine.worktree_guard import (
             BUNDLE_NAME, load_reset_record, reset_archive_root)
-        cands = []
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
-        if rec and rec.get("bundle_path"):
-            p = rec["bundle_path"]
-            if os.path.isfile(p):
-                cands.append((os.path.getmtime(p), p))
+        if rec:
+            p = str(rec.get("bundle_path") or "")
+            return p if p and os.path.isfile(p) else ""
+        cands = []
         if agent_type:
             root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
             if os.path.isdir(root):
