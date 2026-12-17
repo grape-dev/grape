@@ -75,6 +75,7 @@ temp/
 .codeartsdoer/AGENTS.md
 # Backup files
 *.bak
+*.bak-*
 
 # Duplicate skills (moved to skills/)
 .codeartsdoer/skills/
