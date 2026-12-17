@@ -345,10 +345,6 @@
             <span class="rtv-reissue-name"
               >{{ it.device_name || it.name || t('reissue.unnamed') }}</span
             >
-            <span class="rtv-reissue-meta"
-              >{{ t('reissue.rejected') }} {{ it.rejects_in_window }}</span
-            >
-            <span class="rtv-reissue-tip">{{ t('reissue.tip') }}</span>
           </div>
         </div>
         <div v-if="!devices.length" class="ts t2" style="padding: 12px">
@@ -4541,13 +4537,6 @@ onBeforeUnmount(function () {
 }
 .rtv-reissue-name {
   font-weight: 600;
-}
-.rtv-reissue-meta {
-  opacity: 0.75;
-}
-.rtv-reissue-tip {
-  opacity: 0.6;
-  font-size: 12px;
 }
 /* 卡片网格 */
 .rtv-grid {

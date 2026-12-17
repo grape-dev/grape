@@ -399,8 +399,6 @@
   },
   "reissue": {
     "title": "Re-issue required",
-    "unnamed": "(unnamed device)",
-    "rejected": "rejected in last hour",
-    "tip": "Re-issue and update the credential on that device"
+    "unnamed": "(unnamed device)"
   }
 }
