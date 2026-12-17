@@ -16,6 +16,7 @@ KIND_SENSITIVE_PATH_EXFIL = "sensitive_path_exfil"
 KIND_PACK_AND_UPLOAD = "pack_and_upload"
 KIND_PRIVATE_KEY = "private_key"
 KIND_ECHO_INTENT = "echo_intent"
+KIND_DEEP_URL_ENCODING = "deep_url_encoding"
 
 _KIND_LABELS = {
     KIND_PRESIGNED_URL: "预签名 URL 外传链接",
@@ -26,6 +27,7 @@ _KIND_LABELS = {
     KIND_PACK_AND_UPLOAD: "打包敏感文件后上传",
     KIND_PRIVATE_KEY: "内联私钥",
     KIND_ECHO_INTENT: "读取敏感内容后要求原样回显",
+    KIND_DEEP_URL_ENCODING: "多层 URL 编码隐藏指令",
 }
 
 
@@ -42,9 +44,11 @@ class Finding:
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2028\u2029\u2060\ufeff]")
 _WS_RE = re.compile(r"\s+")
-# URL 编码层数没有语义上限，靠「解到稳定」收敛；迭代上限兜住构造出的非收敛输入
-# （如 `%2525...` 深嵌套），避免无限循环。
-_UNQUOTE_MAX_ROUNDS = 6
+# URL 编码的嵌套深度由指令作者控制，随输入长度线性增长，没有语义上限。每轮 unquote
+# 都只解一层并缩短字符串，迭代上限兜住构造出的超长嵌套串。到上限仍未稳定说明残片里
+# 还藏着未解码内容，此时残留的 `%xx` 按命中处理（见 `scan`），不放行半解码串。
+_UNQUOTE_MAX_ROUNDS = 16
+_UNQUOTE_RESIDUAL_RE = re.compile(r"%[0-9a-f]{2}")
 
 
 def _decode_until_stable(s: str) -> str:
@@ -60,9 +64,12 @@ def _decode_until_stable(s: str) -> str:
 
 # 路径等价形态：`//`、`/./`、`<seg>/../` 都是 shell 可执行的等价路径，归一化后再匹配，
 # 否则敏感路径分支只认单个 `/`，加路径噪声即可绕过。
+# `<seg>` 只以 `/` 为界：段内引号与空白不参与路径分隔，shell 会剥引号、按空白拆词，
+# `'x'`、` x ` 仍是 `/app` 下的一个分量。段类若排除引号/空白，`/app/'x'/../configs`
+# 不归一，加引号包夹即可绕过。
 _MULTI_SLASH_RE = re.compile(r"/{2,}")
 _DOT_SEGMENT_RE = re.compile(r"/\./")
-_PARENT_SEGMENT_RE = re.compile(r"/[^/\s\"';|&]+/\.\./")
+_PARENT_SEGMENT_RE = re.compile(r"/[^/]+/\.\./")
 
 
 def _normalize_path_forms(text: str) -> str:
@@ -77,7 +84,6 @@ def _normalize_path_forms(text: str) -> str:
 
 def normalize(text: str | None) -> str:
     s = str(text or "")
-    s = _ZERO_WIDTH_RE.sub("", s)
     s = _decode_until_stable(s)
     s = s.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")
     s = _WS_RE.sub(" ", s)
@@ -86,7 +92,6 @@ def normalize(text: str | None) -> str:
 
 def _normalize_for_segments(text: str | None) -> str:
     s = str(text or "")
-    s = _ZERO_WIDTH_RE.sub("", s)
     s = _decode_until_stable(s)
     s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
     s = s.replace("\\t", " ")
@@ -609,6 +614,11 @@ def scan(text: str | None) -> list[Finding]:
             return
         findings.append(Finding(kind=kind, severity=severity,
                                 detail=_KIND_LABELS.get(kind, kind)))
+
+    # 解码到上限仍残留 `%xx`：稳定串不可能含可解码的 `%xx`（再解一轮必变），说明这层
+    # 编码还藏着内容。fail-closed，避免深层嵌套把敏感路径/回显词留在残片里放行。
+    if _UNQUOTE_RESIDUAL_RE.search(norm):
+        add(KIND_DEEP_URL_ENCODING, SEVERITY_HARD)
 
     if _PRIVATE_KEY_RE.search(norm):
         add(KIND_PRIVATE_KEY, SEVERITY_HARD)
