@@ -377,18 +377,29 @@ class TestTranslateCreateTable:
 class TestTextDefaultMode:
     """形态判定：MySQL 8.0.13 起表达式默认值；MariaDB 走字面量；更早版本只能剥除。"""
 
-    @pytest.mark.parametrize("server_info", ["8.0.46", "8.0.13", "9.1.0"])
+    @pytest.mark.parametrize("server_info", [
+        "8.0.46", "8.0.13", "9.1.0",
+        # 发行版打包串：后缀 0.22.04.4 不是版本号，不能被当成末段判定
+        "8.0.46-0ubuntu0.22.04.4", "8.0.36-0ubuntu0.22.04.1",
+    ])
     def test_mysql_supports_expression_defaults(self, server_info):
         assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_EXPRESSION
 
-    @pytest.mark.parametrize("server_info", ["8.0.12", "5.7.44"])
+    @pytest.mark.parametrize("server_info", ["8.0.12", "5.7.44", "5.7.44-0ubuntu0.18.04.1"])
     def test_mysql_before_8_0_13_strips(self, server_info):
         assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_STRIP
 
-    @pytest.mark.parametrize("server_info", ["10.11.6-MariaDB", "5.5.5-10.5.29-MariaDB"])
+    @pytest.mark.parametrize("server_info", [
+        "10.11.6-MariaDB", "5.5.5-10.5.29-MariaDB",
+        "5.5.5-10.11.6-MariaDB-0ubuntu0.22.04.1",
+    ])
     def test_mariadb_uses_literal_defaults(self, server_info):
-        # MariaDB 握手会带 5.5.5- 兼容伪装前缀，版本取最后一段
+        # MariaDB 握手会带 5.5.5- 兼容伪装前缀，剥掉后取首段
         assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_LITERAL
+
+    @pytest.mark.parametrize("server_info", ["5.5.5-10.1.48-MariaDB", "10.1.48-MariaDB"])
+    def test_mariadb_before_10_2_1_strips(self, server_info):
+        assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_STRIP
 
     def test_unknown_version_keeps_expression(self):
         # 拿不到版本时按现代默认，不能静默退化成剥除
