@@ -250,3 +250,78 @@ def test_index_present_uses_physical_table_in_schema_mode(monkeypatch):
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     assert mig._index_present(
         _db_with_index("agent_tasks").cursor(), mig.TABLE, mig.INDEX_NAME) is True
+
+
+def test_repo_set_cache_read_once_per_credential(tmp_path, monkeypatch):
+    """CS4-13 断言：注入 repo_set_cache 时，同凭据多引擎一轮只读一次绑定表。"""
+    import os, sys
+    ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+    sys.path.insert(0, ROOT)
+    from src.domains.runtime.engine import service as svc
+    from src.kernel.session_manager import db, db_lock
+
+    calls = {"n": 0}
+    _orig = svc._credential_repo_keys_locked
+
+    def _counting(c, cred_id):
+        calls["n"] += 1
+        return _orig(c, cred_id)
+
+    monkeypatch.setattr(svc, "_credential_repo_keys_locked", _counting)
+    cid = _mk_cred("cache-probe", owner_id="Acme/Cache", repo_key="gitcode:acme/cache")
+    rid = _mk_engine("cache-probe", cid)
+    cache = {}
+    with db_lock:
+        c = db.cursor()
+        # 两次判定共享同一 cache：第一次读一次落缓存，第二次命中不再读
+        assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/cache",
+                                    repo_set_cache=cache) is True
+        assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/cache",
+                                    repo_set_cache=cache) is True
+        # 无缓存路径仍走直查
+        assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/cache") is True
+    assert calls["n"] == 2, f"期望缓存命中后共直查 2 次(首读+无缓存路径), 实际 {calls['n']}"
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_tasks WHERE repo_key LIKE 'gitcode:acme/cache%'")
+        c.execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
+        c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
+        db.commit()
+
+
+def test_repo_set_cache_set_contract_no_fail_open(tmp_path, monkeypatch):
+    """CS5-16 回归：预解析链注入 set[str] 形态缓存时，不相关 repo_key 必须判 False，
+    不得因 list+set TypeError 被兜底吞成 fail-open。"""
+    import os, sys
+    ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+    sys.path.insert(0, ROOT)
+    from src.domains.runtime.engine import service as svc
+    from src.kernel.session_manager import db, db_lock
+
+    cid = _mk_cred("set-probe", owner_id="Acme/Set", repo_key="gitcode:acme/set")
+    rid = _mk_engine("set-probe", cid)
+    try:
+        # 生产预解析形态：set[str] 折叠裸名（含 owner 折叠兜底）
+        cache = {cid: {"acme/set", "acme/owner-fold"}}
+        with db_lock:
+            c = db.cursor()
+            # 相关 key：缓存命中即判 True（折叠尺子）
+            assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/set",
+                                        repo_set_cache=cache) is True
+            # 不相关 key：必须 False —— 这就是 QA 实测的 fail-open 缺口
+            assert svc._engine_scope_ok(c, rid, repo_key="gitcode:other/repo",
+                                        repo_set_cache=cache) is False
+        # 缓存未命中但 dict 存在：回退直查并回填
+        with db_lock:
+            c = db.cursor()
+            cache2 = {}
+            assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/set",
+                                       repo_set_cache=cache2) is True
+            assert cid in cache2 and "acme/set" in cache2[cid]
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
+            c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
+            db.commit()

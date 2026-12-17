@@ -461,8 +461,22 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
             _repo_norm = _fold(_frk(repo_key) or repo_key or "")
             if not _repo_norm:
                 return False
-            _cands = _claim_repo_set(
-                _owner, tuple([_cred_repo_key] + _credential_repo_keys_locked(c, _cred_id)))
+            # 归属集合走共享缓存（CS4-13 一轮只读一次绑定表）。缓存值契约与
+            # 预解析链 _repo_scope_names 一致：set[str]（折叠裸名，含 owner 折叠
+            # 兜底）——消费端一律先折叠再比对，兼容 list/set/生成器形态且绝不
+            # list+set 拼接（那会 TypeError 被兜底吞成 fail-open，CS5-16 实测形态）。
+            _cached = (repo_set_cache.get(_cred_id)
+                       if repo_set_cache is not None else None)
+            if _cached is not None:
+                _cands = set(_cached)
+            else:
+                _cands = _claim_repo_set(
+                    _owner, tuple([_cred_repo_key]
+                                  + _credential_repo_keys_locked(c, _cred_id)))
+                if repo_set_cache is not None:
+                    # 回填为已折叠 set（与预解析链同契约）；同一轮内后续引擎复用。
+                    repo_set_cache[_cred_id] = {_fold(_frk(_x) or _x or "")
+                                                for _x in _cands}
             _cand_norms = {_fold(_frk(_x) or _x or "") for _x in _cands}
             _cand_norms.discard("")
             if _repo_norm not in _cand_norms:
