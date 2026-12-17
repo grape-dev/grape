@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -320,3 +321,29 @@ class TestRealInvocation:
         else:
             assert proc.returncode == 0, proc.stderr
             assert "OK: F811 未新增" in proc.stdout
+
+    def test_real_clean_target_passes_against_matching_baseline(self, tmp_path):
+        """真实子进程的正向链路：命中数与基线相等 → rc=0 并报 OK。
+
+        清单路径由脚本自身位置决定（脚本目录的上一级 `configs/`），所以把脚本、公共模块与
+        基线一起搬进临时仓库根，用与仓库基线无关的 0 命中场景走通「未新增 → 通过」。
+        """
+        if not f811._ruff_available():
+            pytest.skip("ruff unavailable in this interpreter/PATH")
+        root = tmp_path / "repo"
+        (root / "scripts").mkdir(parents=True)
+        for name in ("check_f811.py", "ratchet_common.py"):
+            shutil.copy(os.path.join(_REPO, "scripts", name), root / "scripts" / name)
+        (root / "configs").mkdir()
+        (root / "configs" / "f811_baseline.json").write_text(
+            json.dumps({"total": 0, "items": []}), encoding="utf-8")
+        pkg = root / "pkg"
+        pkg.mkdir()
+        (pkg / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+        proc = subprocess.run(
+            [sys.executable, str(root / "scripts" / "check_f811.py"), str(pkg)],
+            cwd=str(root), capture_output=True, text=True, timeout=300,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "OK: F811 未新增" in proc.stdout
