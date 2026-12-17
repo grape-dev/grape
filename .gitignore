@@ -117,6 +117,8 @@ scripts/check_*.py
 !scripts/check_frontend_syntax_target.py
 # Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py
+# Issue #7250：表归属清单 ↔ information_schema 比对（验收口径，运维/CI 需复现）
+!scripts/check_table_ownership_residency.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
