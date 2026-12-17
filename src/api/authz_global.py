@@ -248,22 +248,39 @@ def _iter_route_specs(routes):
         yield getattr(route, "path", ""), getattr(route, "methods", None) or set()
 
 
+# 显式路由映射：只覆盖有真实页面/调用方、且启发式推导会错的高风险写入口。
+# 同路径不同 method 的能力必须在这里区分。
+_EXPLICIT_ROUTES: dict[tuple[str, str], tuple[str, str]] = {
+    ("/api/orgs/{org_id}", "PUT"): ("org.settings.write", "org"),
+    ("/api/orgs/{org_id}", "DELETE"): ("org.settings.delete", "org"),
+    ("/api/settings/credentials", "GET"): ("self.credential.read", "self"),
+    ("/api/settings/credentials", "PUT"): ("self.credential.write", "self"),
+    ("/api/settings/credentials/reveal", "POST"): ("self.credential.read", "self"),
+    ("/api/settings/oauth", "GET"): ("self.credential.read", "self"),
+    ("/api/settings/oauth", "PUT"): ("self.credential.write", "self"),
+    ("/api/settings/oauth-github", "GET"): ("self.credential.read", "self"),
+    ("/api/settings/oauth-github", "PUT"): ("self.credential.write", "self"),
+    ("/api/settings/notifications", "PUT"): ("self.notification.write", "self"),
+}
+
+
 def build_registry(app) -> list[Entry]:
     entries: list[Entry] = []
-    seen: set[tuple[str, tuple[str, ...], str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for path, methods in _iter_route_specs(app.routes):
         if not path.startswith("/api/") or _exempt(path):
             continue
-        derived = derive(path, next(iter(methods), "GET"))
-        if not derived:
-            continue
-        capability, scope_kind = derived
-        key = (path, tuple(sorted(methods)), capability)
-        if key in seen:
-            continue
-        seen.add(key)
-        regex, _, _ = compile_path(path)
-        entries.append(Entry(regex, {m.upper() for m in methods}, path, capability, scope_kind))
+        for method in sorted(m.upper() for m in methods):
+            derived = _EXPLICIT_ROUTES.get((path, method)) or derive(path, method)
+            if not derived:
+                continue
+            capability, scope_kind = derived
+            key = (path, method, capability)
+            if key in seen:
+                continue
+            seen.add(key)
+            regex, _, _ = compile_path(path)
+            entries.append(Entry(regex, {method}, path, capability, scope_kind))
     return entries
 
 
