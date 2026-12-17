@@ -21,6 +21,8 @@ from starlette.requests import ClientDisconnect
 
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+# Issue #4808：shell HTML 的 RUM 环境/版本注入（grape-env meta + data-version）
+from src.api.frontend_rum import apply_rum_env
 
 
 def _grape_version_script() -> str:
@@ -287,8 +289,8 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-    def _inject_email_configured(html: str) -> str:
-        """在 </head> 前注入邮箱/OAuth 配置状态 + i18n boost 翻译数据。"""
+    def _inject_email_configured(html: str, request_host: str = "") -> str:
+        """注入邮箱/OAuth 配置状态、i18n boost、功能开关与 RUM 环境/版本。"""
         from src.domains.mgmt.auth.providers import get_provider, list_providers
         from src.domains.mgmt.user.db import get_meta_value
         configured = _is_email_configured()
@@ -328,12 +330,14 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = apply_feature_flags(html)
         # 前端 RUM（Faro）：未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复
         html = apply_faro_toggle(html)
+        # Issue #4808：注入 RUM 环境/版本（faro.js 读 grape-env meta 与 data-version）
+        html = apply_rum_env(html, request_host)
         return html
 
-    def _serve_auth_page(filename: str) -> HTMLResponse:
+    def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
         with open(os.path.join(STATIC_DIR, filename), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request_host)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
     # 官网落地页优先（同 server_common._landing_file；未配置时行为不变）
@@ -362,10 +366,10 @@ document.documentElement.classList.remove('i18n-loading');})();
             full = os.path.join(full, "index.html")
         return full if os.path.isfile(full) else None
 
-    def _spa_response():
+    def _spa_response(request_host: str = ""):
         with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request_host)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
     # Issue #3743：双前缀兼容——同一处理器叠加两条路由键（禁止复制实现）。
@@ -459,26 +463,26 @@ document.documentElement.classList.remove('i18n-loading');})();
             })
 
     @_spa_get(app, "/")
-    async def serve_spa():
+    async def serve_spa(request: Request):
         _lf = _landing_file("index.html")
         if _lf:
             from fastapi.responses import FileResponse as _LFR
             return _LFR(_lf)
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
 
     @_spa_get(app, "/register")
-    async def serve_register():
+    async def serve_register(request: Request):
         """注册页面 — 独立 HTML。"""
-        return _serve_auth_page("register.html")
+        return _serve_auth_page("register.html", request.url.hostname or "")
 
     @_spa_get(app, "/forgot")
-    async def serve_forgot():
+    async def serve_forgot(request: Request):
         """忘记密码页面 — 独立 HTML。"""
-        return _serve_auth_page("forgot.html")
+        return _serve_auth_page("forgot.html", request.url.hostname or "")
 
     @_spa_get(app, "/en")
     @_spa_get(app, "/en/{path:path}")
-    async def serve_spa_en(path: str = ""):
+    async def serve_spa_en(request: Request, path: str = ""):
         """英文国际化路由——返回同一个 index.html。"""
         from fastapi import HTTPException
         if path.startswith("api/") or path.startswith("static/"):
@@ -488,15 +492,15 @@ document.documentElement.classList.remove('i18n-loading');})();
             from fastapi.responses import FileResponse as _LFR
             return _LFR(_lf)
         if path == "register":
-            return _serve_auth_page("register.html")
+            return _serve_auth_page("register.html", request.url.hostname or "")
         if path == "forgot":
-            return _serve_auth_page("forgot.html")
+            return _serve_auth_page("forgot.html", request.url.hostname or "")
         if path == "admin" or path.startswith("admin/"):
             _admin_html = os.path.join(STATIC_DIR, "admin.html")
             if os.path.isfile(_admin_html):
                 return FileResponse(_admin_html,
                                     headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
 
     # SPA catch-all 延迟注册（不拦截 /health /healthz 等系统端点）
     @_spa_get(app, "/admin", include_in_schema=False)
@@ -541,7 +545,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         return resp
 
     @_spa_get(app, "/{path:path}")
-    async def spa_catch_all(path: str):
+    async def spa_catch_all(request: Request, path: str):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
