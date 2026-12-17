@@ -30,5 +30,4 @@
 ## 验证
 - `python3 -m pytest tests/runtime/test_issue_7136_owner_guard_account_ownership.py \
    tests/runtime/test_issue_5403_owner_bot_disambiguation.py tests/runtime/test_issue_4087_repo_identity.py -q`
-- `make lint`、`python3 scripts/check-arch.py`
-- `scripts/standards_check.py --files/--diff`
+- `make lint`、`python3 scripts/check-arch.py`、`python3 scripts/check-secrets.py`
