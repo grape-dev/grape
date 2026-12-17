@@ -871,7 +871,7 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
 
 
 def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
-                         user_id: int = 0) -> dict:
+                         user_id: int = 0, viewer_name: str = "") -> dict:
     """计算单个场景的引擎在线状态（Issue #501：从 with-pipeline 抽出，按需探测）。
 
     语义与原 with-pipeline 内联版完全一致：
@@ -912,6 +912,9 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
 
     Issue #5512：绑定声明非空但解析不到任何实例时显式记入 ``unbound_nodes``，
     并计入 ``all_offline``——消除「engines=[] 却 all_offline=false」三态矛盾。
+
+    个人档（scope=user）引擎对非属主一律按不可用处理：认领侧只认属主本人任务，
+    别人看它在场景里可达会把「派不出去」误报成健康。
     """
     offline_nodes: list[str] = []
     unbound_nodes: list[str] = []
@@ -948,6 +951,27 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                     if _ci is not None and int(_ci) > 0:
                         _out.append(int(_ci))
             return _out
+
+        _scope_owner_cache: dict = {}
+
+        def _foreign_personal(_rid) -> bool:
+            if not viewer_name:
+                return False
+            try:
+                _hr = _rt_scenes.runtime_health_row(_rid)
+                if not _hr:
+                    return False
+                _cid = _hr[2] or 0
+                if _cid in _scope_owner_cache:
+                    _cs = _scope_owner_cache[_cid]
+                else:
+                    _cs = _rt_scenes.credential_scope_owner(_cid)
+                    _scope_owner_cache[_cid] = _cs
+                return (bool(_cs)
+                        and str(_cs[0] or "").strip().lower() == "user"
+                        and str(_cs[1] or "").strip() != str(viewer_name).strip())
+            except Exception:  # noqa: BLE001 - 归属读失败按可用处理（不放宽认领）
+                return False
 
         for n in (cfg_nodes or []):
             if not isinstance(n, dict):
@@ -991,10 +1015,11 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                     _c for _c in (_coerce_engine_id(x) for x in _eids)
                     if _c is not None and int(_c) > 0})
             _resolved_ids = _node_runtime_ids(_eids, _uids_clean)
-            _resolved_count = len(set(int(x) for x in _resolved_ids))
+            _visible_ids = [x for x in _resolved_ids if not _foreign_personal(x)]
+            _resolved_count = len(set(int(x) for x in _visible_ids))
             # Issue #3508：逐引擎结构化健康条目（单引擎异常隔离）
             _node_entries = []
-            for _rid in _resolved_ids:
+            for _rid in _visible_ids:
                 try:
                     _entry = _engine_health_entry(_rid, str(_tag))
                 except Exception as _ee:
@@ -1167,7 +1192,8 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     cfg_nodes = cfg.get("nodes") or []
     try:
         status = _scene_engine_status(scene_id, cfg_nodes, repo_key=repo_key,
-                                      user_id=(user or {}).get("id", 0) or 0)
+                                      user_id=(user or {}).get("id", 0) or 0,
+                                      viewer_name=(user or {}).get("username") or "")
     except Exception as _se:
         log.warning(f"engine-status: status compute failed scene={scene_id}: {_se}")
         return dict(_degraded)
@@ -4281,7 +4307,7 @@ def _scene_copy_allowed_engines(repo_key: str, username: str, org_id: str = ""):
                 continue
             _seen.add(_rid)
             # Issue #2265 / org_id 归一：公共引擎（''）平台共享，只隔离其它组织引擎
-            if not engine_visible_for_org(e, _filter_org):
+            if not engine_visible_for_org(e, _filter_org, viewer=username):
                 continue
             _ids_out.append(_rid)
         _cache[role] = _ids_out

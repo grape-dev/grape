@@ -113,7 +113,7 @@ def _safe_uid(value) -> tuple[int, str]:
 
 
 def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
-                  uid_resolver=None) -> bool:
+                  uid_resolver=None, explicit_set: bool = False) -> bool:
     scope = (scope or "global").strip().lower()
     owner_id = (owner_id or "").strip()
     owner_name = (owner_name or "").strip()
@@ -126,6 +126,9 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
         return bool(_owner_norm) and _owner_norm == _repo_norm
     if scope == "user":
         if not owner_name or not has_user_id(user_id):
+            return False
+        if not explicit_set:
+            # 广播池只用全局/仓库机器；个人机只能被场景显式选中。
             return False
         if uid_resolver is None:
             return False
@@ -244,10 +247,12 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     _tag_ids = {int(r[0]) for r in _cap_rows} | {int(r[0]) for r in _off_rows}
     _on_covering = [
         r for r in _cap_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of)]
+        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of,
+                         explicit_set=bool(_ids))]
     _off_covering = [
         r for r in _off_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of)]
+        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of,
+                         explicit_set=bool(_ids))]
     covering = len(_on_covering)
     broadcast_off = len(_off_covering)
     _reason = ""

@@ -32,7 +32,7 @@
         <div class="rv-dd">
           <button class="rv-dd-btn" @click="toggleOrgMenu">
             <span class="rv-org-ic">🏢</span>
-            <span class="lobby-org-name">{{ tOr('organizations.my_orgs', '我的组织') }}</span>
+            <span class="lobby-org-name">{{ spaceLabel }}</span>
             <svg
               width="10"
               height="10"
@@ -501,7 +501,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
@@ -538,6 +538,24 @@ const crNameRef = ref(null)
 // 需为 .project-list 栅格列数的整数倍，否则每页末行留孤卡半行空位。
 const REPO_PAGE_SIZE = 10
 const orgMenu = reactive({ open: false })
+// 仓库大厅是个人空间入口：头部只显示个人空间名，不挂上一个团队组织的名字。
+const spaceLabel = ref(tOr('organizations.personal_space', '个人空间'))
+function _refreshSpaceLabel() {
+  try {
+    const id = String(
+      (typeof localStorage !== 'undefined' && localStorage.getItem('current_org_id')) || ''
+    )
+    const orgs = (G.window && G.window.__orgsList) || []
+    const cur = orgs.find((o) => String(o.id) === id)
+    if (cur && cur.is_personal) {
+      spaceLabel.value = cur.name || tOr('organizations.personal_space', '个人空间')
+      return
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  spaceLabel.value = tOr('organizations.personal_space', '个人空间')
+}
 const userMenu = reactive({ open: false })
 const createModal = reactive({
   open: false,
@@ -1427,6 +1445,12 @@ function showTemplatesTab() {
 }
 
 onMounted(() => {
+  _refreshSpaceLabel()
+  try {
+    G.window.addEventListener('grape:lobby-space', _refreshSpaceLabel)
+  } catch (e) {
+    /* ignore */
+  }
   // renderRepoSelection contract (legacy): the projects list ALWAYS renders the projects tab,
   // regardless of the persisted sidebarTab — old code called renderSelectionShell('projects', ...) directly.
   activeTab.value =
@@ -1454,6 +1478,14 @@ onMounted(() => {
   }
   // Issue #6004：新建项目弹窗平台集合来源（绑定 ∪ PAT 可用），与仓库列表解耦
   if (typeof loadPlatformLinks === 'function') loadPlatformLinks()
+})
+
+onUnmounted(() => {
+  try {
+    G.window.removeEventListener('grape:lobby-space', _refreshSpaceLabel)
+  } catch (e) {
+    /* ignore */
+  }
 })
 
 defineExpose({

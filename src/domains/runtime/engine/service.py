@@ -393,8 +393,12 @@ def _session_serial_holder(c, task_id: str) -> str:
         return None
 
 
-def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0) -> bool:
+def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
+                     broadcast: bool = False) -> bool:
     """Issue #3635：repo/user scope 单一尺子（D105：user_id 走 has_user_id，禁止数值比较）。
+
+    user scope 只认「任务承接人 == 引擎属主」，且不参与广播池（广播只用全局/仓库机器）；
+    个人机只能通过场景显式选中它来使用。
 
     读不到凭据行 / 元数据查询异常 → 放行（与历史口径一致，不因凭据缺失误杀引擎）。
     Lock contract：调用方已持有 db_lock。
@@ -416,6 +420,9 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0) -> bool:
             if _repo_norm and (_frk(_owner) or "").strip() != _repo_norm:
                 return False
         elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
+            if broadcast:
+                # 广播池只用全局/仓库机器：个人机必须在场景里被显式选中才会被派发。
+                return False
             # user scope：引擎 owner_name 对应的 user_id 必须匹配 task.user_id
             from src.domains.mgmt import public as _mgmt_public_acc
             _engine_uid = _mgmt_public_acc.account_id_by_username_valid_any(
@@ -553,7 +560,8 @@ def _engine_facts_uncached(c, eid, pool_tag: str = "", repo_key: str = "", task_
         except Exception:
             return None
         _facts["scope_ok"] = _engine_scope_ok(
-            c, _facts["id"], repo_key=repo_key, task_user_id=task_user_id)
+            c, _facts["id"], repo_key=repo_key, task_user_id=task_user_id,
+            broadcast=require_broadcast)
     else:
         _facts["tag_ok"] = False
         _facts["scope_ok"] = False
@@ -5066,14 +5074,18 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
             f"ORDER BY t.created_at ASC LIMIT {int(limit)}"
         ), params
     if scope == "user":
-        uid = int(uid_hint or 0)
-        if not uid:
+        # 账号主键是 uuid 文本（历史 int 号兜底 0），统一按字符串比较。
+        uid = str(uid_hint or "").strip()
+        if not uid or uid == "0":
             from src.domains.mgmt import public as _mgmt_public_uid
-            uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
+            uid = str(_mgmt_public_uid.account_id_by_username_ci_any(
+                owner_name, cursor=cursor) or "")
         params.append(uid)
         return (
             "SELECT t.id FROM agent_tasks t "
             f"WHERE {_tag_match} AND t.status='queued'{ph_guard_t} AND t.user_id=? "
+            "AND (COALESCE(t.pool_engine_ids,'') NOT IN ('', '[]') "
+            "OR COALESCE(t.pool_engine_uids,'') NOT IN ('', '[]')) "
             f"AND {_session_serial_guard_sql('t', 'a2')} "
             f"ORDER BY t.created_at ASC LIMIT {int(limit)}"
         ), params
@@ -5145,12 +5157,16 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
         params.extend(_match_args)
         where += f" AND t.repo_key IN ({_match_ph})"
     elif scope == "user":
-        uid = int(uid_hint or 0)
-        if not uid:
+        # 账号主键是 uuid 文本（历史 int 号兜底 0），统一按字符串比较。
+        uid = str(uid_hint or "").strip()
+        if not uid or uid == "0":
             from src.domains.mgmt import public as _mgmt_public_uid
-            uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
+            uid = str(_mgmt_public_uid.account_id_by_username_ci_any(
+                owner_name, cursor=cursor) or "")
         params.append(uid)
-        where += " AND t.user_id=?"
+        where += (" AND t.user_id=?"
+                  " AND (COALESCE(t.pool_engine_ids,'') NOT IN ('', '[]')"
+                  " OR COALESCE(t.pool_engine_uids,'') NOT IN ('', '[]'))")
     # Issue #5400：容量预检回池退避——停放未到期的任务不参与本轮候选枚举
     # （必须在 SQL/枚举阶段过滤：停在队首的任务若留在候选窗口里，会反复占掉
     # _CLAIM_CANDIDATE_LIMIT 名额，把后面可认领的任务挤到窗口外）。
@@ -5280,16 +5296,16 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
                 _repos = []
     # user scope 的 username→uid 跨域解析在锁外做一次，bound 与 FIFO 路径共用
     # （审查 M-02：bound claim 原来在 db_lock 内做这次解析）。
-    _uid = 0
+    _uid = ""
     if scope == "user":
         try:
             from src.domains.mgmt import public as _mgmt_public_uid
             with _rt_read_ctx() as _uc:
-                _uid = int(_mgmt_public_uid.account_id_by_username_ci_any(
-                    owner_name, cursor=_uc) or 0)
+                _uid = str(_mgmt_public_uid.account_id_by_username_ci_any(
+                    owner_name, cursor=_uc) or "")
         except Exception as _ue:  # noqa: BLE001 - 解析失败按 uid=0 处理（认领不到 user 任务，不误认）
             log.debug(f"claim_by_tag: user scope uid resolve failed: {_ue}")
-            _uid = 0
+            _uid = ""
     # Lock contract：_table_columns 要求调用方持锁（PRAGMA/SHOW COLUMNS，仅首次查，之后进程内缓存）
     # 2026-12-01：缓存命中时不进锁（每次 claim 都白排一次队）；未命中才在锁内查一次。
     _cols_cached = _table_columns_if_cached("agent_tasks")

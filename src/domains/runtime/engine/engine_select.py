@@ -296,12 +296,8 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> boo
     if not owner:
         return False
     if scope == "user":
-        if not user_id:
-            return False
-        try:
-            return int(owner) != int(user_id)
-        except (TypeError, ValueError):
-            return owner != str(user_id)
+        # selector 即标签广播：只由全局/仓库机器承接；个人机必须显式选中。
+        return True
     if scope == "repo":
         if not repo_key:
             return False

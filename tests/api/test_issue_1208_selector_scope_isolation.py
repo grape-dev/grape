@@ -86,11 +86,13 @@ def test_foreign_user_engine_not_counted(scope_db):
     assert _reason(dropped, 1) == "scope"
 
 
-def test_own_user_engine_counted(scope_db):
+def test_user_engine_not_counted_in_selector_broadcast(scope_db):
+    """个人档不参与标签广播（selector）：只能通过场景显式选中使用。"""
     from src.domains.runtime.engine.engine_select import selector_candidate_engines
     _mk_engine(scope_db, 1, name="opencode", cred=11, scope="user", owner="57")
     matched, dropped = selector_candidate_engines(SEL, "issue", repo_key=REPO, user_id=57)
-    assert _ids(matched) == [1] and dropped == []
+    assert _ids(matched) == []
+    assert [d.get("reason") for d in dropped] == ["scope"]
 
 
 def test_other_repo_engine_not_counted(scope_db):
@@ -121,13 +123,14 @@ def test_local_and_global_engines_counted(scope_db):
     assert _ids(matched) == [1, 2]
 
 
-def test_missing_context_keeps_previous_behavior(scope_db):
-    """调用方没给 user_id / repo_key 时该维度不设限（宁放行不误杀）。"""
+def test_missing_context_still_excludes_user_engines(scope_db):
+    """个人档与上下文无关恒不进广播；没给 repo_key 时仓库档维持放行。"""
     from src.domains.runtime.engine.engine_select import selector_candidate_engines
     _mk_engine(scope_db, 1, name="opencode", cred=11, scope="user", owner="3")
     _mk_engine(scope_db, 2, name="opencode", cred=21, scope="repo", owner="gitcode:o/other")
-    matched, _dropped = selector_candidate_engines(SEL, "issue")
-    assert _ids(matched) == [1, 2]
+    matched, dropped = selector_candidate_engines(SEL, "issue")
+    assert _ids(matched) == [2]
+    assert [d.get("reason") for d in dropped if d.get("runtime_id") == 1] == ["scope"]
 
 
 def test_enqueue_gate_rejects_when_only_foreign_engines_match(scope_db):

@@ -4889,7 +4889,10 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
             # Issue #6073 F3：org 隔离判定移入 Python 侧 _org_key 过滤（不再让
             # SQLite TEXT '' / MySQL ''→0 的转换差异决定可见性）。语义不变：
             # 未归属哨兵族（''）与本人组织可见；他组织引擎不计数、不展示。
-            _all = [e for e in _all if _org_key(e) in ("", _org_self_key)]
+            # 个人/本机档跟人走：本查询已限定本人/本人凭据，组织维度不再挡住它们。
+            _all = [e for e in _all
+                    if e.get("scope") in ("user", "local")
+                    or _org_key(e) in ("", _org_self_key)]
             # needs_worker 判定：用户视角全部（global + 本人一切 scope）
             _user_visible = _all
             if _rk:
