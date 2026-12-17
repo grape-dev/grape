@@ -492,6 +492,7 @@ def _org_repo_binding(org: dict, repo_key: str) -> dict | None:
             f"需先解除该组织的绑定后再升级"
         )
     clear_managed_repo_org_binding(repo_key, bound_org_id)
+    previous_webhook_id = _safe_int(binding.get("webhook_id"))
     log_audit(
         "org_repo_bind_reclaim",
         user_id=str(org.get("owner_id") or ""),
@@ -501,11 +502,14 @@ def _org_repo_binding(org: dict, repo_key: str) -> dict | None:
             "repo_key": repo_key,
             "previous_org": bound_org_id,
             "previous_org_exists": bool(owner),
+            # 归属回收会清零本地 hook 记录；记下旧值，重托管失败时可按审计恢复。
+            "previous_webhook_id": previous_webhook_id,
         },
     )
     log.info(
         f"org_provision reclaimed org repo residue org={org_id} repo={repo_key} "
-        f"previous_org={bound_org_id} previous_org_exists={bool(owner)}"
+        f"previous_org={bound_org_id} previous_org_exists={bool(owner)} "
+        f"previous_webhook_id={previous_webhook_id}"
     )
     binding = get_managed_repo_binding(repo_key)
     if binding and str(binding.get("org_id") or "") in ("", org_id):
