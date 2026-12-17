@@ -201,8 +201,7 @@ def test_sweep_isolates_per_task_exception(monkeypatch):
     """单任务探测抛异常只跳过该行并继续扫描其余任务（逐任务 try/except）。"""
     bad_repo = "gitcode:grape-dev/issue-6147-bad"
 
-    def _fake_probe(cursor, *, pool_tag, repo_key="", user_id=0,
-                    engine_ids=None, capacity_cache=None):
+    def _fake_probe(cursor, *, pool_tag, repo_key="", user_id=0, **_kw):
         if repo_key == bad_repo:
             raise RuntimeError("boom-6147")
         return qs.CandidateProbe(pool_tag=pool_tag, repo_key=repo_key,

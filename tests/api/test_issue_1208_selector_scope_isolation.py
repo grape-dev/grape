@@ -153,21 +153,25 @@ def test_user_owner_non_numeric_blocked(scope_db):
     assert _reason(dropped, 1) == "scope"
 
 
-def test_repo_owner_with_prefix_does_not_leak_cross_platform(scope_db):
-    """owner 自带平台前缀时，claim 的三候选拼出双前缀 → 跨平台同 owner/repo 认不到；
-    候选侧按同一候选集合判定，不得放宽（QA 架构守护 I-2）。"""
+def test_repo_owner_with_prefix_matches_claim_candidate_set(scope_db):
+    """owner 自带平台前缀：归属按裸仓名比，与 claim 候选集同尺
+    （_claim_repo_match 的候选覆盖全部平台前缀）——候选侧不得比认领侧更严。"""
     from src.domains.runtime.engine.engine_select import selector_candidate_engines
     _mk_engine(scope_db, 1, name="opencode", cred=21, scope="repo",
                owner="gitcode:o/r")
-    # 同平台：repo_key 与 owner 逐字相等 → 命中
+    # 同平台：命中
     matched, _dropped = selector_candidate_engines(SEL, "issue", repo_key="gitcode:o/r",
                                                    user_id=57)
     assert _ids(matched) == [1]
-    # 跨平台同路径：claim 不会认领 → 候选同样不得算命中
-    matched2, dropped2 = selector_candidate_engines(SEL, "issue", repo_key="github:o/r",
+    # 跨平台同路径：claim 的候选集同样认领 → 候选侧同口径命中
+    matched2, _dropped2 = selector_candidate_engines(SEL, "issue", repo_key="github:o/r",
+                                                     user_id=57)
+    assert _ids(matched2) == [1]
+    # 不同仓库仍在 scope 维度被排除
+    matched3, dropped3 = selector_candidate_engines(SEL, "issue", repo_key="github:o/other",
                                                     user_id=57)
-    assert _ids(matched2) == []
-    assert _reason(dropped2, 1) == "scope"
+    assert _ids(matched3) == []
+    assert _reason(dropped3, 1) == "scope"
 
 
 def test_credential_scope_wins_over_mirror_columns(scope_db):

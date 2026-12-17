@@ -10,6 +10,7 @@ import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.config import log
 from src.kernel.lock import (
     acquire_lock_with_retry,
@@ -421,13 +422,16 @@ def _credential_repo_keys_locked(c, credential_id: int) -> list:
 
 
 def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
-                     broadcast: bool = False) -> bool:
+                     broadcast: bool = False,
+                     repo_set_cache: dict | None = None) -> bool:
     """Issue #3635：repo/user scope 单一尺子（D105：user_id 走 has_user_id，禁止数值比较）。
 
     user scope 只认「任务承接人 == 引擎属主」，且不参与广播池（广播只用全局/仓库机器）；
     个人机只能通过场景显式选中它来使用。
 
     读不到凭据行 / 元数据查询异常 → 放行（与历史口径一致，不因凭据缺失误杀引擎）。
+    ``repo_set_cache`` 由调用方在一轮引擎遍历内共享（credential_id → 归属集合），
+    避免全引擎循环里同一凭据的绑定表被逐个引擎重读。
     Lock contract：调用方已持有 db_lock。
     """
     try:
@@ -2331,12 +2335,15 @@ def _disk_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
 
 
 def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
-                                   task_user_id: int = 0) -> bool:
+                                   task_user_id: int = 0,
+                                   repo_set_cache: dict | None = None) -> bool:
     """Issue #1208：selector 可达性 = 有引擎满足 selector 且物理可达（#259 同一把尺子）。
 
     尺子与 _check_pool_engines_reachable 完全一致：在线 + 心跳新鲜 + healthy +
     probe 正常 + 有 tag 能力 + scope 匹配；引擎集合按 selector 圈（不读名单列）。
     满槽不算不可达（Issue #306 同语义）。
+    ``repo_set_cache`` 透传给 _engine_scope_ok（调用轮共享，逐任务扫描方必须在任务
+    循环外建一次，锁内只查表）。
     Lock contract：调用方必须已持有 db_lock。
     """
     if not selector or not (selector.get("tags") or []):
@@ -2347,6 +2354,9 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
         c = db.cursor()
         c.execute("SELECT id, status, healthy, probe_status, last_seen_at, credential_id "
                   "FROM agent_runtimes")
+        # 一轮引擎遍历共享归属集合解析（credential_id → 集合），同一凭据不逐个引擎重读。
+        if repo_set_cache is None:
+            repo_set_cache = {}
         for rid, status, healthy, probe, last_seen, cred_id in c.fetchall():
             if (status or "") != "online":
                 continue
@@ -2378,7 +2388,8 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
                       "AND (tag=? OR tag='all') LIMIT 1", (rid, tag))
             if not c.fetchone():
                 continue
-            if not _engine_scope_ok(c, rid, repo_key=repo_key, task_user_id=task_user_id):
+            if not _engine_scope_ok(c, rid, repo_key=repo_key, task_user_id=task_user_id,
+                                    repo_set_cache=repo_set_cache):
                 continue
             return True
     except Exception as e:
@@ -2387,29 +2398,35 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
 
 
 def _selector_candidate_engine_ids(selector: dict, tag: str, repo_key: str = "",
-                                   task_user_id: int = 0) -> list:
+                                   task_user_id: int = 0,
+                                   repo_sets: dict | None = None) -> list:
     """selector 轨圈出的候选引擎 id 列表（``selector_candidate_engines`` 单一入口）。
 
     供 ``_classify_selector_unclaimed_reason`` 与 Issue #5470 容量宽限的释放速率统计
-    复用同一把尺子，避免两处重复调用导致漂移。Lock contract：调用方已持有 db_lock。
+    复用同一把尺子，避免两处重复调用导致漂移。``repo_sets`` 透传（调用轮共享缓存）。
+    Lock contract：调用方已持有 db_lock。
     """
     from src.domains.runtime.engine.engine_select import selector_candidate_engines
     _matched, _ = selector_candidate_engines(
-        selector, tag or "", repo_key=repo_key, user_id=task_user_id)
+        selector, tag or "", repo_key=repo_key, user_id=task_user_id,
+        repo_sets=repo_sets)
     return [m.get("runtime_id") for m in _matched if m.get("runtime_id")]
 
 
 def _classify_selector_unclaimed_reason(c, selector: dict, tag: str, repo_key: str = "",
-                                        task_user_id: int = 0) -> str:
+                                        task_user_id: int = 0,
+                                        repo_sets: dict | None = None) -> str:
     """Issue #5360：selector 轨复用 id 轨 ``_classify_unclaimed_reason`` 同一把尺子。
 
     先按 selector 圈出候选引擎（selector/role/健康/scope/能力与认领同尺），再交给
     ``_classify_unclaimed_reason`` 分类；调用方仅对 ``unclaimed`` 给宽限，
     all_busy / capability_mismatch / physically_unreachable 保持既有口径立即判死。
+    ``repo_sets`` 透传（调用轮共享缓存）。
     Lock contract：调用方已持有 db_lock。
     """
     _ids = _selector_candidate_engine_ids(
-        selector, tag or "", repo_key=repo_key, task_user_id=task_user_id)
+        selector, tag or "", repo_key=repo_key, task_user_id=task_user_id,
+        repo_sets=repo_sets)
     return _classify_unclaimed_reason(
         c, _ids, tag or "", repo_key=repo_key, task_user_id=task_user_id)
 
@@ -14097,6 +14114,19 @@ def _check_stale_queued_tasks():
                 f"（可达但无 claimer 领取），任务停止派发（Issue #3635 排队超时安全网）")
             # Issue #1208：selector 任务超时判死段（两池列为空，按 pool_selector 圈池判定；
             # 文案分流走单函数现算——重派/重判不信旧结论）
+            # 归属集合在任务循环外解析一次：_iter_locked_rows 的循环体在 db_lock 持有期内
+            # 逐任务执行，缓存若随任务新建就是按任务重读绑定表（锁内 IO 随任务数叠加，
+            # queue_starve 的 repo_keys_cache 同款轮级缓存形态）。
+            _sel_repo_sets: dict = {}
+            try:
+                from src.domains.runtime.engine.engine_select import (
+                    _all_engines_snapshot as _aes_snap, _repo_scope_names as _rsn_names)
+                for _m in _aes_snap():
+                    if (_m.get("credential_id") or 0) and (_m.get("scope") or "").strip().lower() == "repo":
+                        _rsn_names(_m.get("credential_id"), _m.get("owner_id"), _sel_repo_sets)
+            except Exception as _e_rs:  # noqa: BLE001 - 预解析失败退回逐任务自建（单任务语义不变）
+                log.warning(f"_check_stale_queued_tasks: repo set presolve failed: {_e_rs}")
+                _sel_repo_sets = {}
             try:
                 for _row_sel in _iter_locked_rows(_ids_selector, _fetch_selector_row):
                     (tid, psel, task_tag, task_repo, task_uid,
@@ -14119,12 +14149,13 @@ def _check_stale_queued_tasks():
                     _reason = ""
                     try:
                         _reason = _sefr(_sel, task_tag or "", repo_key=task_repo or "",
-                                        user_id=task_uid or 0)
+                                        user_id=task_uid or 0, repo_sets=_sel_repo_sets)
                     except Exception as _re:
                         log.warning(f"_check_stale_queued_tasks: selector reason failed for {tid}: {_re}")
                     try:
                         _reachable = _check_pool_selector_reachable(
-                            _sel, task_tag or "", repo_key=task_repo or "", task_user_id=task_uid or 0)
+                            _sel, task_tag or "", repo_key=task_repo or "", task_user_id=task_uid or 0,
+                            repo_set_cache=_sel_repo_sets)
                     except Exception as _rc:
                         log.warning(f"_check_stale_queued_tasks: selector reachable check failed for {tid}: {_rc}")
                         _reachable = False
@@ -14148,7 +14179,7 @@ def _check_stale_queued_tasks():
                             try:
                                 _sel_bucket = _classify_selector_unclaimed_reason(
                                     c, _sel, task_tag or "", repo_key=task_repo or "",
-                                    task_user_id=task_uid or 0)
+                                    task_user_id=task_uid or 0, repo_sets=_sel_repo_sets)
                             except Exception as _bs:
                                 log.warning(f"_check_stale_queued_tasks: selector bucket "
                                             f"failed for {tid}: {_bs}")
@@ -14162,7 +14193,7 @@ def _check_stale_queued_tasks():
                                 try:
                                     _sel_ids = _selector_candidate_engine_ids(
                                         _sel, task_tag or "", repo_key=task_repo or "",
-                                        task_user_id=task_uid or 0)
+                                        task_user_id=task_uid or 0, repo_sets=_sel_repo_sets)
                                     _skip, _sel_note = _evaluate_all_busy_grace(
                                         c, tid, _sel_ids, "selector", task_tag or "")
                                 except Exception as _ab:

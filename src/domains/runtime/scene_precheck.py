@@ -280,10 +280,15 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
 
 def _ownership_problem(rows: list[dict], repo_key: str,
                        names: set[str], uids: set[str]) -> dict | None:
+    from src.kernel.db_errors import DB_ERRORS
     from src.kernel.repo_key import from_repo_key
-    current_repo = (from_repo_key(repo_key or "") or "").strip()
+    current_repo = (from_repo_key(repo_key or "") or "").strip().lower()
     names_lower = {n.lower() for n in names if n}
     uid_set = {u for u in uids if u}
+    # Issue #5237：repo 档归属 = 凭据绑定集合 ∪ 主仓库，判据归一在
+    # runtime.public.credential_repo_set（与保存/派发/探测同一事实源）；
+    # 按凭据缓存，同一凭据的多个引擎只读一次。
+    _repo_sets: dict[int, set] = {}
     for row in rows:
         scope = row.get("scope") or ""
         owner = row.get("owner_id") or ""
@@ -297,9 +302,24 @@ def _ownership_problem(rows: list[dict], repo_key: str,
             return {"engine_id": row["runtime_id"], "reason": "user",
                     "owner": owner or owner_name}
         elif scope == "repo":
-            owner_norm = (from_repo_key(owner) or "").strip()
-            if owner_norm and current_repo and owner_norm != current_repo:
-                return {"engine_id": row["runtime_id"], "reason": "repo", "owner": owner_norm}
+            _cred_id = int(row.get("credential_id") or 0)
+            _own = _repo_sets.get(_cred_id)
+            if _own is None:
+                try:
+                    from src.domains.runtime.public import credential_repo_set as _crs
+                    _own = _crs(_cred_id) if _cred_id else set()
+                except DB_ERRORS as _e:
+                    # 绑定表读故障 → 退回主仓库单值（fail-closed 误拒面不变），错误级留痕。
+                    log.error(f"scene_precheck: repo set resolve failed cred={_cred_id}: {_e}")
+                    _own = set()
+                _owner_norm = (from_repo_key(owner) or "").strip().lower()
+                if _owner_norm:
+                    _own.add(_owner_norm)
+                if _cred_id:
+                    _repo_sets[_cred_id] = _own
+            if _own and current_repo and current_repo not in _own:
+                return {"engine_id": row["runtime_id"], "reason": "repo",
+                        "owner": ", ".join(sorted(_own))}
     return None
 
 def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,

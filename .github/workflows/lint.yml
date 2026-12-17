@@ -258,6 +258,11 @@ jobs:
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数（与 #4246/#4468 同口径）。
         run: |
           python -m pytest -q tests/mgmt/test_issue_5515_scene_missing_plugins.py
+      - name: Multi-repo credential regression (issue #5237)
+        # 凭据多仓绑定的读取与展示口径（设备行 repo_keys、场景保存归属集合、
+        # 作用域弹窗读写、认领集合匹配）集中在本套件；CI 显式清单制下不登记即无守卫。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5237_credential_multi_repo.py
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。

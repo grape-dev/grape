@@ -3252,6 +3252,21 @@ def credential_repo_keys(credential_id: int) -> list[str]:
     return keys
 
 
+def credential_repo_set(credential_id: int) -> set[str]:
+    """repo 档归属集合（裸仓名小写）：绑定集合 ∪ 主仓库，归属判定的唯一归一入口。
+
+    读失败不吞：保存/派发/探测侧回退主仓库单值、建单预检侧 fail-closed，
+    两侧口径不同，在这里吞掉只会把库故障静默成误拒。
+    """
+    from src.kernel.repo_key import from_repo_key as _frk
+    out: set[str] = set()
+    for key in credential_repo_keys(credential_id):
+        name = (_frk(key) or "").strip().lower()
+        if name:
+            out.add(name)
+    return out
+
+
 def credential_repo_map(credential_ids=None) -> dict[int, list[str]]:
     """批量取绑定集合（credential_id → [repo_key]），避免逐条 N+1。
 

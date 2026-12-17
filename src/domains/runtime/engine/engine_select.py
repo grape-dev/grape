@@ -25,8 +25,9 @@ from datetime import datetime, timezone
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.kernel.config import CONFIG_DIR, log
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.session_manager import db
-from src.kernel.repo_key import repo_key_in_params
+from src.kernel.repo_key import from_repo_key, repo_key_in_params
 from src.kernel.org_scope import normalize_org_id
 from src.domains.runtime.engine.agent_tags import load_engine_tags
 
@@ -267,7 +268,38 @@ def _all_engines_snapshot() -> list:
     return out
 
 
-def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> bool:
+def _repo_scope_names(credential_id: int, owner_id: str,
+                      cache: dict | None = None) -> set:
+    """repo 档归属集合（裸仓名小写）：凭据绑定集合 ∪ 主仓库。
+
+    归属归一只有 ``runtime.public.credential_repo_set`` 一个出口：任一处自行拼平台
+    前缀候选，同一台引擎在不同消费面（候选/派发/认领/保存/预检）就会得出不同结论。
+
+    读故障退回主仓库单值（留 error 级痕迹）：绑定面读不到时 claim 同样只认主仓库，
+    此处放宽会把「候选命中、永远认领不到」的引擎算成命中。
+
+    ``cache``：调用轮的 ``{credential_id: set}``，同轮多成员共享，绑定表每个凭据只读一次。
+    """
+    cid = int(credential_id or 0)
+    if cache is not None and cid in cache:
+        return cache[cid]
+    own: set = set()
+    if cid:
+        try:
+            from src.domains.runtime.public import credential_repo_set
+            own = set(credential_repo_set(cid) or ())
+        except DB_ERRORS as e:
+            log.error(f"_repo_scope_names: binding set read failed cred={cid}: {e}")
+    primary = (from_repo_key(owner_id or "") or "").strip().lower()
+    if primary:
+        own.add(primary)
+    if cache is not None:
+        cache[cid] = own
+    return own
+
+
+def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
+                           repo_sets: dict | None = None) -> bool:
     """Issue #1208：claim 第 ⑥ 级 scope 隔离在候选集里的同尺判定（2026-11-19）。
 
     背景：selector 候选/命中预览此前对所有档位引擎一律放行（仅 SRE 收紧 global），
@@ -282,10 +314,10 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> boo
     - global → 不设限（可认领任意仓库的池任务）；
     - user → selector 即标签广播，个人机一律不参与（个人机只能由任务的显式引擎
       集合选中）；owner 匹配不是 selector 的放行条件；
-    - repo → repo_key 必须落在 claim_by_tag 同款三精确候选集（owner_id /
-      gitcode:owner_id / github:owner_id）内——不做去前缀归一，避免跨平台同
-      owner/repo 被放宽成「候选命中、claim 永远认不到」。
-    上下文缺失（user_id=0 / repo_key 空）或 owner_id 未落库时该维度不设限：调用方
+    - repo → 当前仓库必须落在凭据归属集合（绑定集合 ∪ 主仓库，按裸仓名比）内，
+      与 claim_by_tag 的 ``_claim_repo_set`` 同一事实源；归一在
+      ``_repo_scope_names``：本函数不再自行拼平台前缀候选。
+    上下文缺失（user_id=0 / repo_key 空）或归属集合为空时该维度不设限：调用方
     没给上下文就无法判定，宁放行不误杀（与既有 fail-open 容错口径一致）。
     """
     if (m.get("credential_id") or 0) == 0:
@@ -294,24 +326,22 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> boo
     if scope == "global":
         return False
     owner = str(m.get("owner_id") or "").strip()
-    if not owner:
-        return False
     if scope == "user":
         # selector 即标签广播：只由全局/仓库机器承接；个人机必须显式选中。
         return True
     if scope == "repo":
         if not repo_key:
             return False
-        # 与 claim_by_tag 的 repo 档 SQL 逐字同源（service.py 2090 起：owner_id /
-        # gitcode:owner_id / github:owner_id 三精确候选）。去前缀归一比较会在
-        # 「owner 自带平台前缀」「跨平台同 owner/repo」两种形态下比 claim 宽松
-        # （QA 架构守护 I-2 指出的 fail-open 残留），故此处按三候选集合判定。
-        return repo_key not in (owner, f"gitcode:{owner}", f"github:{owner}")
+        own = _repo_scope_names(m.get("credential_id"), owner, repo_sets)
+        if not own:
+            return False
+        return (from_repo_key(repo_key) or "").strip().lower() not in own
     return False
 
 
 def selector_candidate_engines(selector: dict, agent_type: str,
-                               repo_key: str = "", user_id: int = 0) -> tuple:
+                               repo_key: str = "", user_id: int = 0,
+                               repo_sets: dict | None = None) -> tuple:
     """Issue #1208 入队即时校验（§2.3 步骤 2）：selector 候选集 + 分层排除原因。
 
     判定顺序即语义（对齐 claim 六层守卫，正交勿合并）：
@@ -320,10 +350,24 @@ def selector_candidate_engines(selector: dict, agent_type: str,
     返回 (matched, dropped)：matched 为通过全部过滤的引擎列表；
     dropped 为 [{"runtime_id", "name", "reason"}]，reason ∈ selector/role/offline/stale/scope，
     供命中预览分层标注与配置死/瞬时死分流判定复用。
+
+    ``repo_sets``：调用轮持有的归属集合缓存（credential_id → 裸仓名集合）。持有
+    db_lock 的逐任务扫描（stale sweeper / 可达性遍历）必须传入任务循环外建好的缓存，
+    否则每个任务重建一次缓存 = 按任务重读绑定表（锁内 IO 随任务数叠加）。缺省 None
+    时本调用自建（单次调用语义不变）。
     """
     members = _all_engines_snapshot()
     if not selector or not (selector.get("tags") or []):
         return [], []
+    # 归属集合按凭据预解（锁外读一次，锁内只查表）：同轮 repo 档成员共享，
+    # 绑定表读取次数由引擎数降为凭据数。repo_key 为空时 scope 档判定不消费
+    # 集合（_selector_scope_blocks 直接放行），预解即纯浪费——跳过。
+    if repo_sets is None:
+        repo_sets = {}
+    if repo_key:
+        for m in members:
+            if (m.get("credential_id") or 0) and (m.get("scope") or "").strip().lower() == "repo":
+                _repo_scope_names(m.get("credential_id"), m.get("owner_id"), repo_sets)
     db, lock = _db()
     matched, dropped = [], []
     with lock:
@@ -346,7 +390,8 @@ def selector_candidate_engines(selector: dict, agent_type: str,
                 continue
             # 第 ⑥ 级 scope 隔离（claim_by_tag 同尺）：别人的 user 档引擎、别的仓库的
             # repo 档引擎永远认领不到本场景任务，不能算命中（徽章/入队门禁同源）。
-            if _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id):
+            if _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id,
+                                      repo_sets=repo_sets):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "scope"})
                 continue
             # 能力行匹配（claim 第 1 级同款：精确 tag OR 'all'；tags 已含平铺行）
@@ -358,16 +403,19 @@ def selector_candidate_engines(selector: dict, agent_type: str,
 
 
 def selector_enqueue_failure_reason(selector: dict, agent_type: str,
-                                    repo_key: str = "", user_id: int = 0) -> str:
+                                    repo_key: str = "", user_id: int = 0,
+                                    repo_sets: dict | None = None) -> str:
     """Issue #1208 入队 fail-closed 文案分流（单函数封装留切换余地，§2.3 步骤 3）。
 
     - 命中 ≥1（健康候选存在）→ ""（可入队，非失败）；
     - 配置死（引擎从来没带过该标签，写错永远不会好）→「无引擎满足标签 X——去改场景」；
     - 瞬时死（命中引擎当前均不在线，可能正在重启）→「稍后 redispatch 重试」（不下死刑结论）。
     redispatch 重派时重新校验（对齐 _fresh_server_url 的"重派不信旧判断"模式）。
+    ``repo_sets`` 透传给 selector_candidate_engines（调用轮共享的归属集合缓存）。
     """
     matched, dropped = selector_candidate_engines(selector, agent_type,
-                                                  repo_key=repo_key, user_id=user_id)
+                                                  repo_key=repo_key, user_id=user_id,
+                                                  repo_sets=repo_sets)
     if matched:
         return ""
     tags = ", ".join(str(t) for t in ((selector or {}).get("tags") or []))
@@ -651,15 +699,19 @@ def _db():
     from src.kernel.session_manager import db, db_lock
     return db, db_lock
 
-def _member_scope(m: dict, repo: str) -> str:
-    """成员档位：repo（仓库级专属）/ global（远端全局）/ local（本机直连）。"""
+def _member_scope(m: dict, repo: str, repo_sets: dict | None = None) -> str:
+    """成员档位：repo（仓库级专属）/ global（远端全局）/ local（本机直连）。
+
+    repo 档按凭据归属集合判（绑定集合 ∪ 主仓库），与 ``_default_priority`` 同尺：
+    只比主仓库会把多仓凭据的引擎在绑定次仓压到 global 档，与优先级/候选/认领分裂。
+    ``repo_sets`` 为调用轮共享缓存，同一凭据的绑定表只读一次。
+    """
     cid = m.get("credential_id") or 0
     if cid == 0:
         return "local"                       # 本机直连（默认视为全局，但归 local 档位最后兜底）
-    if m.get("scope") == "repo":
-        from src.kernel.repo_key import from_repo_key
-        oid = from_repo_key(m.get("owner_id") or "")
-        if oid and oid == repo:
+    if (m.get("scope") or "").strip().lower() == "repo":
+        current = (from_repo_key(repo or "") or "").strip().lower()
+        if current and current in _repo_scope_names(cid, m.get("owner_id"), repo_sets):
             return "repo"
     return "global"
 
@@ -907,8 +959,9 @@ def _repo_user_id(repo_key: str, issue_creator: str = "") -> int:
     except Exception:
         return 0
 
-def _engine_scope_info(runtime_id: int) -> tuple[str, str]:
-    """返回引擎行档位 (scope, owner_id)：本机直连（credential_id=0）→ local；失败返回 ('global', '')。"""
+def _engine_scope_info(runtime_id: int) -> tuple[str, str, int]:
+    """返回引擎行档位 (scope, owner_id, credential_id)：本机直连（credential_id=0）→ local；
+    读失败返回 ('global', '', 0)。"""
     db, lock = _db()
     with lock:
         try:
@@ -919,19 +972,26 @@ def _engine_scope_info(runtime_id: int) -> tuple[str, str]:
                 (runtime_id,))
             row = c.fetchone()
         except Exception:
-            return "global", ""
+            return "global", "", 0
     if not row:
-        return "global", ""
-    if (row[2] or 0) == 0:
-        return "local", ""
-    return row[3] or row[0] or "global", row[4] or row[1] or ""
+        return "global", "", 0
+    _cid = int(row[2] or 0)
+    if _cid == 0:
+        return "local", "", 0
+    return row[3] or row[0] or "global", row[4] or row[1] or "", _cid
 
-def _default_priority(runtime_id: int, repo: str, cfg: dict) -> int:
-    """按档位派生默认优先级：repo=10 / global=50 / local=local_priority。"""
-    scope, owner_id = _engine_scope_info(runtime_id)
-    from src.kernel.repo_key import from_repo_key
-    if scope == "repo" and from_repo_key(owner_id or "") == repo:
-        return _PRIO_REPO
+def _default_priority(runtime_id: int, repo: str, cfg: dict,
+                      repo_sets: dict | None = None) -> int:
+    """按档位派生默认优先级：repo=10 / global=50 / local=local_priority。
+
+    repo 档的「本仓」按凭据归属集合判（绑定集合 ∪ 主仓库）：多仓凭据的引擎在
+    绑定次仓里同样是仓库级优先——只比主仓库会把它压到全局档，与归属判定分裂。
+    """
+    scope, owner_id, credential_id = _engine_scope_info(runtime_id)
+    if scope == "repo":
+        _current = (from_repo_key(repo or "") or "").strip().lower()
+        if _current and _current in _repo_scope_names(credential_id, owner_id, repo_sets):
+            return _PRIO_REPO
     return int(cfg.get("local_priority", _PRIO_LOCAL)) if scope == "local" else _PRIO_GLOBAL
 
 def _fetch_engine_rows(select_template: str, params: tuple, caller: str) -> list:
@@ -956,8 +1016,13 @@ def _fetch_engine_rows(select_template: str, params: tuple, caller: str) -> list
                 return []
 
 
-def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
-    """按 runtime_id 列表查引擎详情（含 scope/priority），供 pick_engine 多引擎选择。"""
+def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict,
+                    repo_sets: dict | None = None) -> list[dict]:
+    """按 runtime_id 列表查引擎详情（含 scope/priority），供 pick_engine 多引擎选择。
+
+    ``repo_sets``：调用链共享的归属集合缓存（凭据 → 裸仓名集合）。派发侧同一次选择
+    先用它算 priority，选择链再用它判档位，共享后绑定表按凭据只读一次。
+    """
     if not engine_ids:
         return []
     placeholders = ",".join("?" * len(engine_ids))
@@ -965,7 +1030,7 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
         " r.scope, r.owner_id, "
         " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), "
-        " {bc} "
+        " {bc}, COALESCE(rc.scope, ''), COALESCE(rc.owner_id, '') "
         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
         f"WHERE r.id IN ({placeholders})",
         tuple(engine_ids),
@@ -973,6 +1038,8 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
     members = []
     # 开关判定复用调用方已加载的 cfg（热路径不重复读配置文件）
     _hide_local = disable_recognize_local_engine(cfg)
+    # 归属集合按凭据在循环外缓存：同凭据多引擎只读一次绑定表
+    _repo_sets: dict = {} if repo_sets is None else repo_sets
     for r in rows:
         rid = r[0]
         # Issue #5294：场景唯一绑定本机引擎时，此处在候选组装阶段即剔除该行，
@@ -982,8 +1049,11 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
         members.append({
             "runtime_id": rid, "name": r[1] or "", "status": r[2] or "offline", "healthy": bool(r[3]),
             "installed": bool(r[4]), "credential_id": r[5] or 0, "last_seen_at": r[6] or "",
-            "scope": r[7] or "global", "owner_id": r[8] or "", "device_name": r[9] or "",
-            "owner_name": r[10] or "", "priority": _default_priority(rid, repo, cfg),
+            # 档位读凭据行，镜像列仅兜底：set_credential_repos 只同步主仓库，
+            # 换主仓后 agent_runtimes 的镜像会滞后于凭据真实档位。
+            "scope": r[12] or r[7] or "global", "owner_id": r[13] or r[8] or "",
+            "device_name": r[9] or "",
+            "owner_name": r[10] or "", "priority": _default_priority(rid, repo, cfg, _repo_sets),
             "broadcast_enabled": r[11] if len(r) > 11 else 1,
         })
     return members
@@ -1007,7 +1077,7 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
         " r.scope, r.owner_id, LOWER(r.engine_uid), "
         " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), COALESCE(r.role_tags, ''), "
-        " {bc} "
+        " {bc}, COALESCE(rc.scope, ''), COALESCE(rc.owner_id, '') "
         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
         f"WHERE LOWER(r.engine_uid) IN ({placeholders})",
         tuple(norm),
@@ -1020,7 +1090,9 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
         members.append({
             "runtime_id": r[0], "name": r[1] or "", "status": r[2] or "offline", "healthy": bool(r[3]),
             "installed": bool(r[4]), "credential_id": r[5] or 0, "last_seen_at": r[6] or "",
-            "scope": r[7] or "global", "owner_id": r[8] or "", "engine_uid": r[9] or "",
+            # 档位读凭据行，镜像列仅兜底（与 _engines_by_ids 同口径）
+            "scope": r[14] or r[7] or "global", "owner_id": r[15] or r[8] or "",
+            "engine_uid": r[9] or "",
             "device_name": r[10] or "",
             "owner_name": r[11] or "", "priority": 0, "role_tags": r[12] or "",
             "broadcast_enabled": r[13] if len(r) > 13 else 1,
@@ -1753,7 +1825,8 @@ def resolve_directive_engine(engine_config, repo_key: str, agent_type: str = "")
 def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
                              agent_type: str, scene_id: str,
                              *, advance: bool = True,
-                             log_members: list[dict] | None = None
+                             log_members: list[dict] | None = None,
+                             repo_sets: dict | None = None
                              ) -> tuple[int | None, str]:
     """Issue #3584：从已加载（含 load）的候选成员中选出 runtime_id——档位 → 健康过滤 →
     档内最小负载 + seq 轮转（所有角色统一走通用选择链，Issue #3396 已删除 SRE 特例）。
@@ -1768,6 +1841,8 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
     repo = _norm_repo(repo_key)
     if log_members is None:
         log_members = members
+    if repo_sets is None:
+        repo_sets = {}
 
     def _log_zero_dispatch(result: str, reason: str, selected=None) -> None:
         _decision_log("pick_engine", repo_key=repo_key, agent_type=agent_type,
@@ -1784,7 +1859,7 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
             [m.get("credential_id") or 0 for m in members]) or {}
 
     for scope in cfg.get("scopes") or ["repo", "global", "local"]:
-        cand = _apply_filters([m for m in members if _member_scope(m, repo) == scope], cfg)
+        cand = _apply_filters([m for m in members if _member_scope(m, repo, repo_sets) == scope], cfg)
         if not cand:
             continue
         # Issue #134: 健康度过滤增强层——在候选机器筛选阶段过滤低健康分引擎
@@ -1891,18 +1966,21 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
     # 每候选过滤原因（被过滤成员也可见），选择集 members 仅在其内进行。
     # engine_ids 为空时保持空列表，使 fallback 日志也能拿到已加载候选（AC4）。
     all_members: list[dict] = []
+    # 绑定集合缓存跨候选组装与选择链共享：档位/优先级/选择都读同一份归属集合
+    repo_sets: dict = {}
     if engine_uids:
         # uid 池路径（#1208 D11）：uids 为权威，先解析候选再判角色/健康
         all_members = _attach_loads(dedupe_engines(_engines_by_uids(engine_uids, repo, cfg)))
     elif engine_ids:
         # 多引擎选择：查引擎详情，按优先级 + 负载选健康引擎
-        all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg)))
+        all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg, repo_sets)))
     if engine_uids or engine_ids:
         members = _filter_by_tags(all_members, agent_type)
         if members:
             rid, _scope = _select_rid_from_members(members, cfg, repo_key,
                                                    agent_type, scene_id,
-                                                   log_members=all_members)
+                                                   log_members=all_members,
+                                                   repo_sets=repo_sets)
             if rid is not None:
                 return rid
             return None     # 集合存在但无健康成员 → engine_unavailable
@@ -2995,12 +3073,13 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
     out["bound_engine_ids"] = list(engine_ids or [])
     out["bound_engine_uids"] = list(engine_uids or [])
     members: list[dict] = []
+    repo_sets: dict = {}
     if engine_uids:
         members = _attach_loads(dedupe_engines(_engines_by_uids(list(engine_uids), repo, cfg)))
         # uid 为权威形态：bound_engine_ids 回填解析出的 runtime_id，便于与 engine-status 互证
         out["bound_engine_ids"] = [m.get("runtime_id") for m in members if m.get("runtime_id")]
     elif engine_ids:
-        members = _attach_loads(dedupe_engines(_engines_by_ids(list(engine_ids), repo, cfg)))
+        members = _attach_loads(dedupe_engines(_engines_by_ids(list(engine_ids), repo, cfg, repo_sets)))
     if members:
         for m in members:
             out["candidates"].append({
@@ -3024,7 +3103,7 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
     if members:
         sel_rid, sel_scope = _select_rid_from_members(
             _filter_by_tags(members, agent_type), cfg, repo_key, agent_type, scene_id,
-            advance=False, log_members=members)
+            advance=False, log_members=members, repo_sets=repo_sets)
         out["selected"] = sel_rid
         out["selected_scope"] = sel_scope
         out["selected_is_diagnostic"] = out["mode"] != "legacy"
