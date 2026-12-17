@@ -539,7 +539,7 @@ const crNameRef = ref(null)
 const REPO_PAGE_SIZE = 10
 const orgMenu = reactive({ open: false })
 // 仓库大厅是个人空间入口：头部只显示个人空间名，不挂上一个团队组织的名字。
-const spaceLabel = ref(tOr('organizations.personal_space', '个人空间'))
+const spaceLabel = ref(t('organizations.detail.personal_space'))
 function _refreshSpaceLabel() {
   try {
     const id = String(
@@ -548,13 +548,13 @@ function _refreshSpaceLabel() {
     const orgs = (G.window && G.window.__orgsList) || []
     const cur = orgs.find((o) => String(o.id) === id)
     if (cur && cur.is_personal) {
-      spaceLabel.value = cur.name || tOr('organizations.personal_space', '个人空间')
+      spaceLabel.value = cur.name || t('organizations.detail.personal_space')
       return
     }
   } catch (e) {
     /* ignore */
   }
-  spaceLabel.value = tOr('organizations.personal_space', '个人空间')
+  spaceLabel.value = t('organizations.detail.personal_space')
 }
 const userMenu = reactive({ open: false })
 const createModal = reactive({
