@@ -911,8 +911,29 @@ def _opaque_token_sensitive(tok: str) -> bool:
     return bool(_SENSITIVE_PATH_RE.search(_OPAQUE_SYNTAX_RE.sub("", tok)))
 
 
+_OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
+# printf 的转换符在运行期被对应参数替换，静态拼接前先剥掉，才能看见 `%s` 两侧的路径段。
+_PRINTF_CONVERSION_RE = re.compile(
+    r"%[-+ #0*0-9]*(?:\.[*0-9]+)?[hlLjzt]*[A-Za-z%]")
+
+
+def _output_candidate_text(inner: str, drop_command: bool) -> str:
+    # 命令体里除命令名外的每个非选项 token 都可能是输出的一部分，不按参数位置取舍：
+    # 格式串之外的字面段、引号包裹段都参与拼接。选项不产生输出，printf 转换符被参数
+    # 替换，两者剥掉后直接相连即可还原 `echo -n '/app' '/configs'` 拼出的 `/app/configs`。
+    tokens = inner.split()[1:] if drop_command else inner.split()
+    pieces: list[str] = []
+    for raw in tokens:
+        token = raw.replace("'", "").replace('"', "")
+        token = _PRINTF_CONVERSION_RE.sub("", token)
+        for part in token.split():
+            if part and not _OUTPUT_OPTION_RE.match(part):
+                pieces.append(part)
+    return "".join(pieces)
+
+
 def _substitution_output(span: str) -> str:
-    # 命令替换 `$(cmd args)` / `` `cmd args` `` 里首词是命令本身，参数最接近其输出；
+    # 命令替换 `$(cmd args)` / `` `cmd args` `` 的体不可静态求值但字面段可拼接；
     # 参数展开的默认值（`${x:-v}` / `${x:=v}` / `${x:+v}`）同样可能成为输出。两者都按
     # 输出候选参与拼接判定；其余展开与裸变量内容不可知，按空串处理（同一词内的敏感根
     # 已由 `_opaque_token_sensitive` 单独判定）。
@@ -923,11 +944,10 @@ def _substitution_output(span: str) -> str:
     elif span.startswith("${"):
         inner = span[2:-1] if span.endswith("}") else span[2:]
         default = re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?::?[-=+?])(.*)$", inner, re.DOTALL)
-        return default.group(1) if default else ""
+        return _output_candidate_text(default.group(1), False) if default else ""
     else:
         return ""
-    parts = inner.split()
-    return " ".join(parts[1:]) if len(parts) > 1 else ""
+    return _output_candidate_text(inner, True)
 
 
 def _opaque_output_candidate(tok: str) -> str:
