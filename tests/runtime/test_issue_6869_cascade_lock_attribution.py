@@ -110,7 +110,7 @@ def test_is_db_lock_error_classifies_only_lock_waits():
 
 
 def test_lock_wait_retries_under_budget_and_converges(monkeypatch):
-    """计次重试设为 1：仅靠锁类预算重试，第 3 次成功收敛且无补偿文案。"""
+    """计次重试预算不足时，锁类失败靠独立的锁预算重试收敛，事件不落补偿文案。"""
     _insert_event(68690, status="running")
     _insert_task("task-6869-a", 68690, status="running")
     real = service._cascade_event_terminal
@@ -126,7 +126,7 @@ def test_lock_wait_retries_under_budget_and_converges(monkeypatch):
     monkeypatch.setattr(service, "_cascade_event_terminal", _flaky)
     service.update_task_status("task-6869-a", "completed", exit_code=0,
                                result_text="Agent 结论：锁重试后成功")
-    assert calls["n"] == 3, "锁类失败必须在独立预算内重试（计次明天赋为 1）"
+    assert calls["n"] == 3, "锁类失败必须在独立锁预算内重试（计次重试预算为 1）"
     assert _task("task-6869-a")[0] == "completed"
     row = _event(68690)
     assert row[0] == "completed"
@@ -203,7 +203,7 @@ def test_sweeper_entry_keeps_attribution_and_is_not_sourceless():
 
 
 def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(monkeypatch, caplog):
-    """四桶互斥；构建 sha 不可得时报 build_unknown 且文案不含「未部署」。"""
+    """各桶互斥；构建 sha 不可得时报 build_unknown 且文案不含「未部署」。"""
     import src.api.db_setup as _db_setup
 
     monkeypatch.setattr(_db_setup, "get_min_code_version", lambda: "")
@@ -361,7 +361,7 @@ def test_converge_accepts_error_code_only_attribution():
 
 
 def test_phase_persist_attempts_once_inside_lock():
-    """§6：锁内归因写只允许一次尝试，锁类异常直接返回 False，重试交给锁外。"""
+    """锁内归因写只允许一次尝试，锁类异常直接返回 False，重试交给锁外。"""
     from pymysql.err import OperationalError
 
     class _LockCursor:
@@ -400,7 +400,7 @@ def test_phase_persist_deferred_retries_lock_class_outside_lock(monkeypatch):
 
 
 def test_attribution_persisted_after_db_lock_released(monkeypatch):
-    """锁内归因写失败 → 提交并释放 db_lock 后由锁外独立事务补写（§6 单次持锁不增长）。"""
+    """锁内归因写失败 → 提交并释放 db_lock 后由锁外独立事务补写（单次持锁不增长）。"""
     _insert_event(68705, status="running")
     _insert_task("task-6869-h", 68705, status="running")
     depth = {"n": 0, "deferred_depth": None}

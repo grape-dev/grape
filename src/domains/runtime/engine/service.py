@@ -6243,7 +6243,7 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
     ``lock_aborted`` 已有显式未收敛归因（任务已终态、事件终态写被行锁打断），
     不是「原始回报丢失」。无源补偿再按部署结论落入且仅落入其中一桶——
     ``deploy_lag`` 是构建落后于期望、``build_unknown`` 是无法判定，只有前者允许
-    「修复未部署」措辞；四桶互斥，不再把同一批 seq 重复计入两桶。
+    「修复未部署」措辞；各桶互斥，同一批 seq 只计入其所属的一桶。
     """
     _hours = max(1, int(window_hours or CASCADE_AUDIT_WINDOW_HOURS))
     _cutoff = (datetime.now(timezone.utc) - timedelta(hours=_hours)).isoformat()
@@ -6292,7 +6292,7 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
         _SOURCELESS_ALERTED_SEQS.update(_seqs)
     _deploy = build_deploy_state()
     _state = _deploy.get("state") or "build_unknown"
-    # 四桶互斥：未被锁类打断的无源补偿按部署结论归入其中一桶。只有 deploy_lag
+    # 各桶互斥：未被锁类打断的无源补偿按部署结论只归入一桶。只有 deploy_lag
     # 能说明「修复未部署」（构建落后于期望），build_unknown 是判不了，deployed
     # 下仍无源才是收敛路径的真回归。
     _unattributed = len(_seqs)
@@ -6552,7 +6552,7 @@ def _cascade_retry_decision(event_seq, attempt: int, lock_deadline: float,
 
 
 def _cascade_retry_sleep(event_seq, attempt: int, delay: float, *, what: str) -> None:
-    """锁外退避（Issue #6869 §6）：调用方已回滚并释放 db_lock / 事件行锁。"""
+    """锁外退避（Issue #6869）：调用方已回滚并释放 db_lock / 事件行锁。"""
     log.warning(f"{what}: seq={event_seq} cascade not converged (attempt {attempt}), "
                 f"retry in {delay:.2f}s")
     if delay > 0:
@@ -6622,7 +6622,7 @@ def _write_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool
 
 
 def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
-    """锁内单次尝试写入归因（Issue #6869 §6：单次持锁时长不增加）。
+    """锁内单次尝试写入归因（Issue #6869：单次持锁时长不增加）。
 
     调用方持有 db_lock 与事件行锁；每次 UPDATE 都可能等满
     ``innodb_lock_wait_timeout``，锁内重试会把一次持锁成倍拉长且不受墙钟预算约束。

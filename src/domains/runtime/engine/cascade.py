@@ -106,7 +106,7 @@ def lock_retry_total_seconds() -> float:
 
 
 def lock_retry_delay(attempt: int) -> float:
-    """锁类第 ``attempt`` 次重试前的退避秒数（指数增长，封顶 ``LOCK_RETRY_MAX``）。"""
+    """锁类第 ``attempt`` 次重试前的退避秒数（指数增长，封顶 ``CASCADE_LOCK_RETRY_MAX_SECONDS``）。"""
     try:
         _exp = min(20, max(0, int(attempt) - 1))
         _raw = _env_float("CASCADE_LOCK_RETRY_BASE_SECONDS",
