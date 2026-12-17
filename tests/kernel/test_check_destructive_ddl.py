@@ -6,6 +6,7 @@
 import importlib.util
 import os
 import subprocess
+import sys
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _SCRIPT = os.path.join(_REPO, "scripts", "check-destructive-ddl.py")
@@ -148,6 +149,22 @@ class TestBaseResolution:
         """--base-source 标注来源，供调用方声明 pr_metadata/default_branch。"""
         assert cdd._resolve_base(["x", "--base", "origin/dev", "--base-source", "pr_metadata"]) == (
             "origin/dev", "pr_metadata")
+
+    def test_option_value_is_not_positional_base(self, monkeypatch):
+        """选项值不得被当作位置 base：`--base-source pr_metadata` 无 --base 时应走探测。"""
+        monkeypatch.delenv("GRAPE_PR_DIFF", raising=False)
+        monkeypatch.delenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", raising=False)
+        monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+        base, _source = cdd._resolve_base(["x", "--base-source", "pr_metadata"])
+        assert base != "pr_metadata"
+
+    def test_missing_option_value_exits_2(self):
+        """--base / --base-source 缺值或空值 → 退出码 2，不回退默认分支静默放行。"""
+        for extra in (["--base"], ["--base", ""], ["--base-source"]):
+            proc = subprocess.run([sys.executable, _SCRIPT, *extra],
+                                  capture_output=True, text=True)
+            assert proc.returncode == 2, (extra, proc.stdout, proc.stderr)
+            assert "default_branch" not in proc.stdout
 
     def test_reports_base_and_commit_count(self, monkeypatch, capsys):
         """回显实际使用的 base、来源与 diff 变更集提交数，便于复核审查范围。"""

@@ -11,7 +11,8 @@ _cleanup 声明块内——即满足以下任一：
 打包内容，不在本次整改范围）。
 
 base 解析（#6575）：
-  1. 显式入参 `--base <ref/sha>`（或首个位置参数）；`--base-source` 标注来源标签；
+  1. 显式入参 `--base <ref/sha>`（或唯一位置参数）；`--base-source` 标注来源标签；
+     选项缺值/空值属用法错误，argparse 直接退出码 2，不回退默认分支；
   2. `GRAPE_PR_DIFF`——被审 PR 的 base sha；
   3. CI 目标分支环境变量 CI_MERGE_REQUEST_TARGET_BRANCH_NAME / GITHUB_BASE_REF；
   4. 仓库默认分支（origin/HEAD 指向，缺失时探测 origin/dev|main|master）。
@@ -19,7 +20,7 @@ base 解析（#6575）：
   base 不可解析（无显式入参、无上述环境变量、默认分支探测失败，或所有候选引用
   均不存在）→ **FAIL（退出码 2）**，不允许 fail-open 放行（否则非法 DDL 静默通过 CI）。
 
-用法：
+用法（选项缺值直接以退出码 2 结束，不当作「未给 base」回退默认分支）：
   python3 scripts/check-destructive-ddl.py                 # 自动探测 base
   python3 scripts/check-destructive-ddl.py --base origin/dev
                                                            # 显式指定 base
@@ -29,6 +30,7 @@ base 解析（#6575）：
 pre-commit 接入（仓库暂无 .pre-commit-config.yaml，本地 hook 手动安装）：
   ln -sf ../../scripts/check-destructive-ddl.py .git/hooks/pre-commit
 """
+import argparse
 import glob
 import io
 import os
@@ -181,34 +183,36 @@ def _detect_base():
     return _repo_default_branch(), "default_branch"
 
 
-def _explicit_base(argv):
-    """显式基线：`--base <ref>` / `--base=<ref>`，否则首个位置参数（旧用法）。
+def _parse_args(argv):
+    """命令行解析：`--base` 优先，位置参数为旧写法。
 
-    返回 (base, source)：`--base-source` 可覆盖来源标签，缺省 `cli`。
+    用 argparse 而非手写扫描：手写扫描不跳过选项值（`--base-source pr_metadata`
+    的 `pr_metadata` 会被当成位置 base），选项缺值时也静默回退默认分支。argparse
+    对缺值/空值直接退出码 2，与「base 不可解析 → FAIL」一致。
     """
-    args = list(argv[1:])
-    base = ""
-    source = "cli"
-    for i, arg in enumerate(args):
-        if arg == "--base":
-            base = args[i + 1].strip() if i + 1 < len(args) else ""
-        elif arg.startswith("--base="):
-            base = arg.split("=", 1)[1].strip()
-        elif arg == "--base-source":
-            source = args[i + 1].strip() if i + 1 < len(args) else source
-        elif arg.startswith("--base-source="):
-            source = arg.split("=", 1)[1].strip()
-    if not base:
-        positional = [a for a in args if not a.startswith("-")]
-        base = positional[0].strip() if positional else ""
-    return base, source
+    parser = argparse.ArgumentParser(
+        prog="check-destructive-ddl",
+        description="检查 diff 新增的破坏性 DDL（DROP/RENAME/MODIFY COLUMN、"
+                    "DROP/RENAME/TRUNCATE TABLE）是否经 _destructive_ddl/cleanup 收口。")
+    parser.add_argument("base_ref", nargs="?", default="",
+                        help="diff 基线（旧位置参数写法，等价 --base）")
+    parser.add_argument("--base", default=None,
+                        help="diff 基线：分支名 / 远端引用 / SHA")
+    parser.add_argument("--base-source", default=None,
+                        help="基线来源标签（cli / pr_metadata / default_branch，回显用）")
+    args = parser.parse_args(argv[1:])
+    for flag, val in (("--base", args.base), ("--base-source", args.base_source)):
+        if val is not None and not val.strip():
+            parser.error(f"argument {flag}: 值为空")
+    return args
 
 
 def _resolve_base(argv):
     """返回 (base, source)；显式入参优先，缺省自动探测。"""
-    base, source = _explicit_base(argv)
+    args = _parse_args(argv)
+    base = (args.base or args.base_ref or "").strip()
     if base:
-        return base, source
+        return base, (args.base_source or "cli").strip()
     return _detect_base()
 
 
