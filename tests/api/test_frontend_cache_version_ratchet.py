@@ -23,7 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'all-views.css': '245',
         'api.js': '46',
-        'app.css': '15',
+        'app.css': '16',
         'app.js': '359',
         'auth.css': '1',
         'auto-recovery.js': '2',
@@ -157,7 +157,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('245', 'e51b89c88435d1de')
+ALL_VIEWS = ('245', '06f320a16490d697')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -179,7 +179,7 @@ def _all_views_sources() -> list:
 def _all_views_fingerprint() -> str:
     h = hashlib.sha1()
     for s in _all_views_sources():
-        h.update(str(s.relative_to(APP)).encode())
+        h.update(s.relative_to(APP).as_posix().encode())
         h.update(b"\0")
         h.update(s.read_bytes())
         h.update(b"\0")
