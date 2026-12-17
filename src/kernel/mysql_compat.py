@@ -620,24 +620,27 @@ def _translate_create_table(sql: str) -> str:
         c = _COL_INT_PK_AUTOINC_RE.sub(
             lambda mm: f"{mm.group(1)}{mm.group(2)} INT AUTO_INCREMENT PRIMARY KEY", c
         )
-        # TEXT NOT NULL DEFAULT 'x' / TEXT DEFAULT 'x' → 剥除字面量 DEFAULT（G4 根修）
-        # MySQL TEXT 系列列不接受字面量 DEFAULT（1101），包成表达式 DEFAULT ('')
-        # 在部分版本下仍 1064（drill4 实锤）→ 直接剥除，默认 NULL，应用层 ``or ''`` 兜底；
-        # 带括号的表达式 DEFAULT 保留（test_text_expression_default_kept）。
+        # TEXT NOT NULL DEFAULT 'x' / TEXT DEFAULT 'x' → DEFAULT ('x') 表达式默认值
+        # MySQL 8.0.13 前 TEXT 系列列不接受字面量 DEFAULT（1101），直接剥除会留下
+        # 「NOT NULL 且无默认值」的列——严格模式下省略该列的 INSERT 报 1364（Issue #6679
+        # install-pool 500 根因）。表达式形式与 ALTER ADD/MODIFY 路径同一口径，
+        # 保留默认值语义，省略列也不再 1364。带括号的表达式 DEFAULT 已保留，不重复处理。
         if _COL_TEXT_DEFAULT_RE.search(c) or _COL_TEXT_DEFAULT2_RE.search(c):
             if re.match(r"^[`\"\w]+\s+(?:MEDIUMTEXT|LONGTEXT|TEXT)\b", c, re.I) and "PRIMARY KEY" not in c.upper():
+                _m = _COL_TEXT_DEFAULT_RE.search(c) or _COL_TEXT_DEFAULT2_RE.search(c)
                 type_m = re.match(r"^[`\"\w]+\s+(MEDIUMTEXT|LONGTEXT|TEXT)\b", c, re.I)
                 col_type = type_m.group(1).upper() if type_m else "TEXT"
                 name_m = re.match(r"^(\s*)([`\"\w]+)", c)
                 not_null = " NOT NULL" if re.search(r"\bNOT\s+NULL\b", c, re.I) else ""
-                c = f"{name_m.group(1)}{name_m.group(2)} {col_type}{not_null}"
-        # TEXT [NOT NULL] DEFAULT <数字>（D105 UUID 化哨兵）→ 同上剥除
+                c = f"{name_m.group(1)}{name_m.group(2)} {col_type}{not_null} DEFAULT ('{_m.group(3)}')"
+        # TEXT [NOT NULL] DEFAULT <数字>（D105 UUID 化哨兵）→ DEFAULT (<n>) 表达式默认值
         # （实弹：yaw 四进程 MySQL 8.0.43 冷启动，session_api_tokens/user_feedback/
         #  org_member 等 8 表建表全败于 TEXT DEFAULT 0 直传 → 表静默缺失 → 运行时 1146）
+        # 同上一口径：保留默认值而非剥除，避免「NOT NULL 无默认值」再次触发 1364。
         if _COL_TEXT_DEFAULT_NUM_RE.search(c) and "PRIMARY KEY" not in c.upper():
             _m = _COL_TEXT_DEFAULT_NUM_RE.search(c)
-            # group(3)=「类型 + 可选 NOT NULL + DEFAULT 」——剥 DEFAULT 尾即保留类型与 NOT NULL
-            c = f"{_m.group(1)}{_m.group(2)} {_m.group(3).split('DEFAULT')[0].rstrip()}"
+            # group(3)=「类型 + 可选 NOT NULL + DEFAULT 」，group(4)=数字 → DEFAULT (<n>)
+            c = f"{_m.group(1)}{_m.group(2)} {_m.group(3).split('DEFAULT')[0].rstrip()} DEFAULT ({_m.group(4)})"
         # datetime('now') → CAST(NOW() AS CHAR)（字符串语义与 SQLite 一致，且避免 % 占位冲突）
         c = _COL_DATETIME_DEFAULT_RE.sub("CAST(NOW() AS CHAR)", c)
         out.append(c)
