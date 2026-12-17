@@ -4883,7 +4883,9 @@ def list_events(owner: str, repo: str,
     if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
         if _tok_repo and not any(same_repo_key(_tok_repo, _k) for _k in _cand):
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
+            # Issue #7405：与 issues 四个读入口共用同一 reason 原语（可判别终态）。
+            from src.api.event_scope_reason import deny_fields
+            raise HTTPException(status_code=403, detail=deny_fields(repo_key))
 
     from src.api.deps import check_repo_access
     check_repo_access(user, repo_key)
