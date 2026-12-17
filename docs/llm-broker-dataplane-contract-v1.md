@@ -118,9 +118,10 @@ keyring 轮换使在途票据全失效（可接受——票据 TTL ≤ 任务时
 | 客户端中断 client_aborted | ❌ | ✅（半途而废的流——引擎侧会缺这条 usage） |
 
 两行同表幂共存（dedup_key=`{task_id}:b{node}:{seq}`，broker 侧 seq 按请求序排；
-`node` 为数据面节点标识——`GRAPE_BROKER_NODE` env，缺省回落 `<mode>@<hostname>`。
-seq 是进程内计数，node 维度隔离 embedded 与 external 两进程的 seq 空间，
-否则同 task 两套 seq 重叠即互相覆盖；node 为空的事件按旧键 `{task_id}:b{seq}` 幂等）。
+`node` 为数据面节点标识——`GRAPE_BROKER_NODE` env，缺省回落 `<mode>@<hostname>`，
+且**恒带进程实例尾段 `@b<启动时刻>`**（seq 是进程内计数、重启归 1，无实例段的同
+task 同 node 行会跨重启撞键互相覆盖）。实例段同时隔离 embedded 与 external 两
+进程的 seq 空间；node 为空的事件按旧键 `{task_id}:b{seq}` 幂等）。
 
 ### 7.2 上报接口（v1 定稿，2026-12-06）
 
