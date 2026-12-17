@@ -877,6 +877,18 @@ def has_completed_task(repo_key: str, issue_id: str, agent_type: str) -> bool:
         return c.fetchone() is not None
 
 
+def latest_agent_task_status(repo_key: str, issue_id: str, agent_type: str) -> str:
+    """某 Issue 指定 agent_type 的最新任务状态；无任务返回空串。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT status FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "AND agent_type=? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (repo_key, str(issue_id), str(agent_type)),
+        )
+        row = c.fetchone()
+    return str(row[0] or "") if row else ""
+
+
 def latest_task_result(repo_key: str, issue_id: str) -> str:
     """某 Issue 最新 agent_task 的 result_text（只读，用于 PR 证据兜底）。"""
     with _any_cursor() as c:

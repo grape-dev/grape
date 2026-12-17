@@ -183,13 +183,25 @@ def _target_done_when(t: dict) -> str:
     return raw if raw in DONE_WHEN_CHOICES else DONE_WHEN_ISSUE_DONE
 
 
+_SRE_FAILED_STATES = ("failed", "cancelled")
+
+
+def _sre_failure_note(status: str) -> str:
+    """SRE 节点失败的展示文案；只做展示，不参与收口判定。"""
+    state = str(status or "").strip().lower()
+    if state in _SRE_FAILED_STATES:
+        return f"sre_failed: 子任务 SRE 节点状态 {state}，不影响父需求收口"
+    return ""
+
+
 def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
                          task_status: str, merged: bool,
                          sre_skipped: bool = False,
                          task_agent_type: str = "",
                          pr_number: int = 0,
                          timeout: bool = False,
-                         qa_completed: bool = False) -> tuple[str, str]:
+                         qa_completed: bool = False,
+                         sre_status: str = "") -> tuple[str, str]:
     """按 done_when + 证据把子任务状态归一到 target 结果。
 
     返回 ``(status, error)``；status 为空串表示仍在途。纯函数，便于单测与回归。
@@ -235,14 +247,15 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
         return "failed", "timeout: 超过单目标最长执行时间"
     if sre_skipped:
         # QA 已交棒给 SRE：SRE 成败不阻塞父收口
+        sre_note = _sre_failure_note(sre_status)
         if stage in ("sre", "deploy"):
-            return "completed", ""
+            return "completed", sre_note
         # 最新任务可能已是 SRE；QA 完成证据不能只看 latest（否则 SRE 先跑就永不收口）
         if qa_completed:
-            return "completed", ""
+            return "completed", sre_note
         if task_agent_type == "qa":
             if task_status == "completed":
-                return "completed", ""
+                return "completed", sre_note
             if task_status in ("queued", "running", "started", "active"):
                 return "", ""
             # QA failed/cancelled：交人工，不伪装成功
@@ -790,7 +803,7 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
     import asyncio
     resolved = await asyncio.to_thread(
         _resolve_target_scene_detail, repo_key, requested_scene,
-        user=actor_user, skip_terminal_sre=True,
+        user=actor_user, skip_terminal_sre=False,
         precheck_cache=scene_cache)
     scene_id = str(resolved.get("scene_id") or "")
     sre_skipped = _scene_ends_with_sre(repo_key, scene_id)
@@ -833,10 +846,10 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         "scene_id": scene_id,
         "is_subtask_mode": 0,
         "org_context_snapshot_id": str(snapshot_id or ""),
-        # 预检容忍末尾 SRE（部署由组织级负责），但不再写执行跳过标记：
-        # 子场景 SRE 照常跑；父收口只按 QA 判定（sre_skipped 仅入 target 行）。
+        # 子场景 SRE 照常跑（也照常预检）：父收口只按 QA 判定，SRE 成败只做展示，
+        # 不写任何跳过标记。
         "skip_terminal_sre": False,
-        "precheck_skip_terminal_sre": bool(sre_skipped),
+        "precheck_skip_terminal_sre": False,
     }
     _, owner, _ = parse_repo_key(repo_key)
     internal_user = {
@@ -1441,6 +1454,24 @@ def _target_timed_out(t: dict, cutoff: str) -> bool:
     return bool(base) and base <= cutoff
 
 
+def _latest_sre_status(repo_key: str, issue_number) -> str:
+    """子 Issue 最近一次 SRE/部署任务状态；SRE 节点由场景决定，两种命名都查。"""
+    number = native_issue_number(issue_number)
+    if not number:
+        return ""
+    for agent_type in ("sre", "deploy"):
+        try:
+            status = runtime_public.latest_agent_task_status(
+                repo_key, f"#{number}", agent_type) or ""
+        except Exception as exc:  # noqa: BLE001 - 读不到按无任务处理
+            log.warning(f"org-dispatch: read sre status failed {repo_key}"
+                        f"#{number}: {exc}")
+            status = ""
+        if status:
+            return status
+    return ""
+
+
 def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
     """单个 target 的跨域证据（issue / 任务 / QA / PR），锁外只读。
 
@@ -1460,6 +1491,7 @@ def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
         "task_agent_type": "",
         "task_seq": 0,
         "qa_done": False,
+        "sre_status": "",
         "merged": False,
         "pr_number": int(t.get("pr_number") or 0),
         "last_progress": "",
@@ -1481,6 +1513,7 @@ def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
         except Exception as exc:
             log.warning(f"org-dispatch: read qa completion failed {repo_key}"
                         f"#{issue_number}: {exc}")
+        ev["sre_status"] = _latest_sre_status(repo_key, issue_number)
     merged, pr_seen = _pr_evidence(repo_key, issue_number, since_seq=attempt_seq)
     ev["merged"] = bool(merged)
     ev["pr_number"] = ev["pr_number"] or int(pr_seen or 0)
@@ -1539,6 +1572,7 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
         "task_seq": task_seq, "pr_number": pr_number,
         "merged": bool(ev["merged"]), "timeout": timed_out,
         "qa_completed": bool(ev["qa_done"]),
+        "sre_status": str(ev.get("sre_status") or ""),
         "a2a_seq": a2a_seq,
         "attempt": int(t.get("attempt_no") or 1), "retry_count": retry_count,
     }
@@ -1588,7 +1622,8 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
         task_status=task_status, merged=bool(ev["merged"]),
         sre_skipped=bool(int(t.get("sre_skipped") or 0)),
         task_agent_type=task_agent_type, pr_number=pr_number,
-        timeout=timed_out, qa_completed=bool(ev["qa_done"]))
+        timeout=timed_out, qa_completed=bool(ev["qa_done"]),
+        sre_status=str(ev.get("sre_status") or ""))
     failure_class = ""
     outcome = ""
     next_attempt_seq = attempt_seq
@@ -1751,6 +1786,18 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
         targets = _get_target_rows(c, dispatch_id)
         cutoff = _target_timeout_cutoff(c)
     recoverable = [t for t in targets if _target_recoverable(t)]
+    # SRE 可能在父需求收口之后才失败：已 completed 且末段 SRE 由场景执行的目标
+    # 补一次 SRE 任务状态检查，失败时把结论回写到需求（状态不变，只刷新展示）。
+    for t in targets:
+        if str(t.get("status") or "") != "completed":
+            continue
+        if not bool(int(t.get("sre_skipped") or 0)):
+            continue
+        sre_state = _latest_sre_status(
+            str(t.get("repo_key") or ""), t.get("child_issue_number"))
+        note = _sre_failure_note(sre_state)
+        if note and note != str(t.get("error") or ""):
+            recoverable.append(t)
     # 批量读：同仓库的子 Issue 一次查询，避免按目标数放大的跨域往返
     numbers_by_repo: dict[str, set] = {}
     for t in recoverable:

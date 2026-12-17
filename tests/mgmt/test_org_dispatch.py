@@ -2242,3 +2242,22 @@ def test_org_entry_scene_is_never_a_target_pipeline(monkeypatch):
     resolved = org_dispatch_scene.resolve_target_scene_detail("gitcode:a/b")
     assert resolved["scene_id"] == ""
     assert any("org entry scene" in w for w in resolved["warnings"])
+
+
+def test_sre_failure_is_reported_but_never_blocks_closure():
+    """SRE 失败只回显结论，父需求收口仍 completed。"""
+    from src.domains.mgmt import org_dispatch
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="failed", merged=False, sre_skipped=True,
+        sre_status="failed")
+    assert status == "completed"
+    assert error.startswith("sre_failed:")
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="completed", merged=False, sre_skipped=True,
+        sre_status="completed")
+    assert status == "completed"
+    assert error == ""

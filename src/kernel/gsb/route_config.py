@@ -489,7 +489,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "engine_cap_tag_exists", "engine_health_ok", "event_routing_payload", "event_seq_page",
         "explain_named_query", "finalize_org_issue_aggregation", "get_issue_skip_terminal_sre", "get_issue_task_digests",
         "get_latest_task_digest", "has_completed_task", "invalidate_clone_identity", "issue_brief_many",
-        "issue_card_batch", "issue_statuses_by_numbers", "latest_task_messages", "latest_task_meta",
+        "issue_card_batch", "issue_statuses_by_numbers", "latest_agent_task_status", "latest_task_messages", "latest_task_meta",
         "latest_task_progress_rows_any", "latest_task_result", "machine_health_capacity_reader", "named_query_sql",
         "platform_card_overrides_meta_key", "platform_gates_workflow_write", "plugin_coverage_engine_rows_any", "pool_capability_snapshot",
         "precheck_scene", "probe_blocks_backend", "proxy_clone_url", "query_engines_status",
