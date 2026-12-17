@@ -5397,11 +5397,31 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None
         await asyncio.sleep(interval)
 
 
+# Issue #7186：空转时把 claim 节奏放慢到该上限 = 业务允许的最坏领取延迟（Spec R4：30s）。
+# 服务端 hold 已把一轮阻塞到 30s；无 hold（多引擎/关闭/旧服务端立即返回）时客户端退避
+# 也按此节律起步——两者都让 60s 空转窗口只发出 2 次请求，相对 3s 轮询基线（20 次）降 10 倍。
+CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
+
+
+def _claim_wait_seconds_env() -> float:
+    # 默认 30s 与退避上限同值：hold 到期即达到空转节流节律；0 关闭 hold，退回客户端退避。
+    try:
+        return max(0.0, float(os.environ.get("RUNTIME_CLAIM_WAIT_SECONDS", "30")))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def _claim_idle_interval(active: bool, poll_interval: float) -> float:
+    """空转轮次后的目标间隔：有任务/满载回到 poll_interval，否则直接到上限。"""
+    floor = max(float(poll_interval or 0), 0.0)
+    return floor if active else max(floor, CLAIM_IDLE_BACKOFF_MAX_SECONDS)
+
+
 async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_concurrent,
                     engine_by_rid: dict | None = None, installed=None, device_name="",
                     _test_execute=None, _test_active=None, _test_active_tasks=None,
                     _test_active_task_objs=None, _execute_fn=None,
-                    _test_active_run_tokens=None):
+                    _test_active_run_tokens=None, claim_wait_seconds: float | None = None):
     # tid → 认领时的 started_at（执行代次 / run_token）。服务端每次回炉 + 重新派发都会刷新
     active_sessions = _test_active if _test_active is not None else set()
     active_tasks = _test_active_tasks if _test_active_tasks is not None else {}
@@ -5422,6 +5442,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
     # 初值回拨一个间隔，让「首次满载」当轮就出日志（含父子等待提示），之后按间隔节流。
     _capacity_warn_at = -_empty_ids_warn_interval_s
+    if claim_wait_seconds is None:
+        claim_wait_seconds = _claim_wait_seconds_env()
+    claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
 
     async def _purge_active_task(tid: str) -> None:
         _obj = active_task_objs.get(tid)
@@ -5576,6 +5599,16 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         random.shuffle(_shuffled_rids)
         # Issue #4082：本轮任一次 id_missing → 本轮结束后强制重注册（退避，见下方）
         _reregister_due = False
+        # Issue #7186：本轮耗时决定尾部还要不要补睡——服务端 hold 已消耗的时间不重复等待。
+        _round_t0 = asyncio.get_running_loop().time()
+        _claimed_any = False
+        # 满载跳过 claim 不是空转：退避会吃掉刚空出的并发槽，故与领取成功同样重置退避。
+        _capacity_skipped = False
+        # 多引擎串行 claim 时逐个 hold 会把整轮拉长到 N×hold（排后面的引擎最坏等 N×hold）；
+        # 单引擎多 tag 时逐 tag 再叠加 legacy claim 同样会 (N_tags+1)×hold。因此每轮只
+        # 保留一份 hold 预算，且只用在所有 tag 非阻塞探测之后（真有任务时立即返回，
+        # 无任务时才阻塞一次），领取延迟不超过一个轮询周期。
+        _round_claim_wait = claim_wait_seconds if len(runtime_ids) <= 1 else 0.0
         for rid in _shuffled_rids:
             try:
                 _claim_resp = None
@@ -5604,6 +5637,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 # 就是悬空。闸门放在探活之后：满载期间仍逐轮上报 tag/健康，避免调度侧
                 # 以探活新鲜度误判本引擎不健康。节流日志避免每轮 poll 刷屏。
                 if not _has_free_slot(engine_by_rid.get(rid, "")):
+                    _capacity_skipped = True
                     if now - _capacity_warn_at >= _empty_ids_warn_interval_s:
                         _capacity_warn_at = now
                         log.info(
@@ -5613,9 +5647,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     continue
                 if _db_tags:
                     for _tag in _db_tags:
+                        # tag 探测保持非阻塞：逐 tag hold 会把一轮拉长到 N_tags×hold。
                         _resp = await client.claim_by_tag(rid, _tag,
                                                           supports_obs_url=_OBS_SUPPORT,
-                                                          prefer_fallback=_OBS_FALLBACK)
+                                                          prefer_fallback=_OBS_FALLBACK,
+                                                          wait_seconds=0.0)
                         if _resp and _resp.get("task"):
                             _claim_resp = _resp
                             break
@@ -5623,8 +5659,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         if _resp and _resp.get("scan_request") and not _claim_resp:
                             _claim_resp = _resp
                 if not _claim_resp or not _claim_resp.get("task"):
+                    # 全部 tag 均无任务时才用掉本轮唯一的 hold 预算。
+                    _legacy_wait = (_round_claim_wait
+                                    if not (_claim_resp and _claim_resp.get("scan_request"))
+                                    else 0.0)
                     _legacy_resp = await client.claim(rid, supports_obs_url=_OBS_SUPPORT,
-                                              prefer_fallback=_OBS_FALLBACK)
+                                              prefer_fallback=_OBS_FALLBACK,
+                                              wait_seconds=_legacy_wait)
                     if _legacy_resp and _legacy_resp.get("task"):
                         _claim_resp = _legacy_resp
                     elif _legacy_resp and _legacy_resp.get("scan_request") and not _claim_resp:
@@ -5661,6 +5702,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             task = (_claim_resp or {}).get("task") if _claim_resp else None
             if not task:
                 continue
+            _claimed_any = True
             tid = task.get("id", "")
             e = engine_by_rid.get(rid, "")
             if tid in active_tasks:
@@ -6476,7 +6518,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        await asyncio.sleep(poll_interval + random.uniform(0, poll_interval * 0.3))
+        # Issue #7186：有任务/满载立即回到下一轮；空转则放到空转节律，扣掉本轮 claim
+        # 已阻塞的时长（hold 生效时不再叠加 sleep）。
+        _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
+        _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
+        _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
+        if _idle_sleep > 0:
+            await asyncio.sleep(_idle_sleep + random.uniform(0, poll_interval * 0.3))
 
 
 def _read_local_worker_version() -> str:

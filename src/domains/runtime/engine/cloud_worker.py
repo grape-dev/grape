@@ -216,6 +216,10 @@ def _load_config() -> dict:
     config["server_url"] = os.environ.get("CLOUD_WORKER_SERVER_URL", "http://127.0.0.1:3000")
     config["device_name"] = os.environ.get("CLOUD_WORKER_DEVICE_NAME", "")
     config["poll_interval"] = float(os.environ.get("CLOUD_WORKER_POLL_INTERVAL", "3"))
+    # Issue #7186：claim 长轮询 hold 秒数（0=关闭，退回客户端退避），默认与
+    # RUNTIME_CLAIM_WAIT_SECONDS 一致。
+    config["claim_wait_seconds"] = float(
+        os.environ.get("CLOUD_WORKER_CLAIM_WAIT_SECONDS", "30"))
     config["heartbeat_interval"] = float(os.environ.get("CLOUD_WORKER_HEARTBEAT_INTERVAL", "15"))
     config["max_concurrent"] = int(os.environ.get("CLOUD_WORKER_MAX_CONCURRENT", "20"))
     config["tags"] = ["all"]
@@ -2589,6 +2593,7 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
             device_name=device_name,
             # 注入云沙箱执行函数（tracked 版：登记活跃任务集，收割线程据此排除在跑任务）
             _execute_fn=_cloud_execute_task_tracked,
+            claim_wait_seconds=config.get("claim_wait_seconds", 0.0),
         )
     except CredentialRevokedError as _revoked:
         # claim(共享 run_loop 已落一次)/心跳/任务执行期的 401 从这里穿出。先落终态

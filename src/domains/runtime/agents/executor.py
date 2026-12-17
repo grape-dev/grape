@@ -4061,10 +4061,10 @@ _dispatch_execution = dispatch_execution
 async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
                                    session_id="", label="", max_exec_seconds=600,
                                    use_session_id=""):
-    """异步桥接：在线程池中消费 dispatch_execution 同步生成器，逐事件 yield。
+    """异步桥接：后台线程跑 dispatch_execution 同步生成器，事件经队列回到事件循环。
 
-    和 agent.py 的 _stream_runtime_async 同理——同步生成器的 readline() 阻塞
-    移到后台线程，事件循环持续调度 claim/heartbeat。
+    同步生成器的 readline() 阻塞移到后台线程，事件循环持续调度 claim/heartbeat；
+    消费端 await 队列，任务取消即传播到本生成器，不靠超时轮询。
 
     Args:
         sandbox: 已 __enter__ 的 CloudSandbox 实例
@@ -4079,11 +4079,23 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
     Yields:
         tuple[str, Any]: 事件类型 + 数据
     """
-    import queue as _queue
-    import threading as _threading
     import asyncio
-    q: _queue.Queue = _queue.Queue(maxsize=256)
+    import threading as _threading
+
+    class _ProducerClosed(Exception):
+        """消费端已退出，生产者不必再投递事件。"""
+
+    _loop = asyncio.get_running_loop()
+    # 生产者线程 → 事件循环的事件桥。put 经 run_coroutine_threadsafe 阻塞回压，消费端
+    # await 队列即可随任务取消，不占默认线程池、也无超时节律可轮询。
+    q: "asyncio.Queue" = asyncio.Queue(maxsize=256)
     sentinel = object()
+    _closed = _threading.Event()
+
+    def _put(item) -> None:
+        if _closed.is_set():
+            raise _ProducerClosed
+        asyncio.run_coroutine_threadsafe(q.put(item), _loop).result(timeout=30)
 
     def _produce():
         try:
@@ -4093,21 +4105,31 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
                 max_exec_seconds=max_exec_seconds,
                 use_session_id=use_session_id,
             ):
-                q.put(evt, timeout=30)  # 阻塞 put，30s 超时（不 busy-wait）
+                _put(evt)
+        except _ProducerClosed:
+            pass
         except Exception as e:
             log.warning(f"dispatch_execution producer error: {e}")
-            q.put(("error", str(e)))
+            try:
+                _put(("error", str(e)))
+            except Exception:
+                pass
         finally:
-            q.put(sentinel)
+            try:
+                _put(sentinel)
+            except Exception:
+                pass
 
     _t = _threading.Thread(target=_produce, daemon=True)
     _t.start()
-    while True:
-        try:
-            evt = q.get_nowait()
-        except _queue.Empty:
-            await asyncio.sleep(0.05)  # 50ms 轮询
-            continue
-        if evt is sentinel:
-            break
-        yield evt
+    try:
+        while True:
+            evt = await q.get()
+            if evt is sentinel:
+                break
+            yield evt
+    finally:
+        # 消费端提前退出：排空队列，唤醒阻塞在回压 put 上的生产者，下一条事件即退出。
+        _closed.set()
+        while not q.empty():
+            q.get_nowait()
