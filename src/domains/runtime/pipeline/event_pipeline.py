@@ -10462,39 +10462,25 @@ def get_prompt_context(repo_key: str) -> str:
     return f"\n\n[Event History]\n{summary}\n"
 
 
-def _direct_repull_skill(skill_dir: str, skill_name: str, primary, meta: dict,
-                         mat: dict) -> dict:
+def _direct_repull_skill(skill_dir: str, skill_name: str, meta: dict, mat: dict) -> dict:
     """direct 侧按注册源重拉绑定技能（Issue #6695）。
 
-    取包通道就是本函数已在用的同一来源解析（``primary``：OBS zip / 注册目录 /
-    官方目录），不新增通道。``primary`` 解析不出 zip 时（存量行 ``skill_id=0`` 只带
-    ``_skill_obs_key``，本次取包瞬时失败）仍按那把键再代拉一次——键在手上说明注册源
-    里有它，取不到属瞬时，不能记成绑定非法。拉到即重新物化；拉不到则返回可重试
-    原因码，供失败归类判为派发错误（换引擎/worker 重派）而非任务内容错误。
+    取包通道取自本次物化解析出的注册源证据（``meta``：注册表 ``file_path`` 键 / 存量行
+    的 ``_skill_obs_key`` / 注册目录），不新增通道，也不再重跑一遍来源解析——同一把 OBS
+    键在一次门禁里只取一次包，重拉的这一次就是它的重试。取包瞬时失败返回可重试原因码，
+    供失败归类判为派发错误（换引擎/worker 重派）；只有连注册源记录都没有才判绑定非法。
     """
-    from src.domains.runtime.engine.skill_materialize import repull_registered_skill
+    from src.domains.runtime.engine.skill_materialize import (
+        build_repull_fetch, repull_registered_skill)
+    from src.domains.runtime.storage import get_skill_zip_bytes
     meta = meta or {}
-    kind, payload = ("", "")
-    try:
-        kind, payload = primary()
-    except Exception as _e:
-        log.warning(f"direct skill re-pull source resolve failed for {skill_name}: {_e}")
-    _obs_key = str(meta.get("obs_key") or "")
-
-    def _fetch_zip():
-        if kind == "zip" and payload:
-            return payload
-        if _obs_key:
-            from src.domains.runtime.storage import get_skill_zip_bytes
-            return get_skill_zip_bytes(_obs_key)
-        return None
-
     _out = repull_registered_skill(
         skill_dir, skill_name,
         skill_id=int(meta.get("skill_id") or 0),
         scope=str(meta.get("scope") or ""),
-        fetch_zip=_fetch_zip if (_obs_key or (kind == "zip" and payload)) else None,
-        source_dir=payload if kind == "dir" and payload else "",
+        fetch_zip=build_repull_fetch(obs_key=str(meta.get("obs_key") or ""),
+                                     fetch_key=get_skill_zip_bytes),
+        source_dir=str(meta.get("source_dir") or ""),
         meta=mat if isinstance(mat, dict) else {}, stage="direct")
     log.warning(f"direct skill re-pull {skill_name}: status={_out.get('status')} "
                 f"source={_out.get('source') or '-'} attempts={_out.get('attempts')} "
@@ -10626,6 +10612,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     _okey = _sk.get("file_path") or ""
                     if _okey:
                         # OBS 技能：zip 根 = {skill_name}/，原子解压到 ws/.skills/
+                        # 键同时记进 meta：物化没落地时重拉要用同一把键（不再解析一次
+                        # 来源，避免同一把键在一次门禁里被取两次包）。
+                        _primary_meta["obs_key"] = str(_okey)
                         from src.domains.runtime.storage import get_skill_zip_bytes
                         _zip = get_skill_zip_bytes(_okey)
                         if _zip:
@@ -10634,6 +10623,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     _full = get_skill_path(_skill_id)
                     if _full and os.path.exists(_full):
                         _skill_local = os.path.dirname(_full)
+                        _primary_meta["source_dir"] = _skill_local
             else:
                 # Issue #3914 C：direct evt 只带任务行的 __obs_key__（存量行 skill_id=0）
                 # 时复用既有 OBS 取包通道（get_skill_zip_bytes，与 worker 同源），
@@ -10703,8 +10693,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             # 物化，缺失结论不再成立；拉不到则原因码留给一致性门禁与失败归类，
             # 由派发侧换引擎/worker 重派，而不是记一次任务内容错误。
             if _mat.get("status") == "degraded":
-                _rp = _direct_repull_skill(skill_dir, skill_name, _skill_primary,
-                                           _primary_meta, _mat)
+                _rp = _direct_repull_skill(skill_dir, skill_name, _primary_meta, _mat)
                 evt["_skill_repull"] = _rp
                 if _rp.get("status") == "ok":
                     _mat = dict(_mat)
@@ -10761,7 +10750,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
         try:
             from src.domains.runtime.engine.skill_materialize import (
                 verify_skill_execution_consistency, SKILL_CONSISTENCY_KEY,
-                SKILL_REPULL_CAUSE as _REPULL_CAUSE)
+                apply_repull_verdict)
             # Issue #3914 D：与 worker 侧同口径——本次物化走了明示回退（#617 官方检查器）
             # 时把替身技能名传给门禁（declared_fallback），否则门禁会按「本地缓存残留」拒绝，
             # 而 worker 侧同样场景是靠 task["skill_fallback"] 放行的（口径不一致 → QA 断链）。
@@ -10781,13 +10770,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_origin=str(evt.get("_skill_origin") or ""))
             # Issue #6695：注册源在、本轮没落地 → 判定带上可重试原因码，拒执行文案
             # 才能被失败归类认成派发错误（换引擎/worker 重派）；绑定非法不带码。
-            _rp = evt.get("_skill_repull") or {}
-            if _sv.get("ok") is False and str(_rp.get("cause") or "") == _REPULL_CAUSE:
-                _sv = dict(_sv)
-                _sv["cause"] = _REPULL_CAUSE
-                _sv["reason"] = (f"{_sv.get('reason') or ''} | re-pull: "
-                                 f"{_rp.get('detail') or _rp.get('status')} "
-                                 f"(attempts={_rp.get('attempts') or 0})")
+            _sv = apply_repull_verdict(_sv, evt.get("_skill_repull"))
             evt[SKILL_CONSISTENCY_KEY] = _sv
             # Issue #6862：判定事实按 worker 门禁同一条日志行留痕（来源含
             # materialized/rematerialized 与等待重试次数），双路径对外只此一口径。

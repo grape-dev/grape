@@ -3891,14 +3891,16 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
     内收口。重拉轨迹一并落进任务 errors——换引擎或换 worker 之后，逐轮的
     尝试次数与结果仍需可反查。
     """
-    from src.domains.runtime.engine.skill_materialize import repull_registered_skill
+    from src.domains.runtime.engine.skill_materialize import (
+        build_repull_fetch, repull_registered_skill, split_obs_reference)
     _name = (task.get("skill") or "").strip()
     _obs_url = str(task.get("skill_obs_url") or "")
     _obs_key = ""
     try:
         for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
-            if isinstance(_f, dict) and _f.get("__obs_key__"):
-                _obs_key = str(_f["__obs_key__"])
+            _body, _key = split_obs_reference(_f)
+            if _key:
+                _obs_key = _key
                 break
     except Exception as _fe:
         log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
@@ -3909,19 +3911,13 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
     if _path and not os.path.isdir(_path):
         _path = ""
 
-    def _fetch():
-        if _obs_url:
-            _raw = _fetch_skill_zip(_obs_url, task_id=_task_id)
-            if _raw:
-                return _raw
-        if _obs_key:
-            return _fetch_skill_zip_by_key(_obs_key, task_id=_task_id)
-        return None
-
     _out = repull_registered_skill(
         skill_dir, _name, skill_id=int(task.get("skill_id") or 0),
         scope=str(task.get("skill_scope") or task.get("scope") or ""),
-        fetch_zip=_fetch if (_obs_url or _obs_key) else None,
+        fetch_zip=build_repull_fetch(
+            zip_url=_obs_url, obs_key=_obs_key,
+            fetch_url=lambda _u: _fetch_skill_zip(_u, task_id=_task_id),
+            fetch_key=lambda _k: _fetch_skill_zip_by_key(_k, task_id=_task_id)),
         source_dir=_path, meta=task.get("_skill_materialize_meta") or {},
         stage="consistency_gate")
     try:
@@ -3950,7 +3946,8 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                                   engine_name: str = "") -> dict | None:
     try:
         from src.domains.runtime.engine.skill_materialize import (verify_skill_execution_consistency,
-                                                   skill_mismatch_error)
+                                                   skill_mismatch_error,
+                                                   apply_repull_verdict)
         from src.domains.runtime.engine.task_log_stream import build_skill_source_message
         # 双源互校：task["skill"]（绑定基准权威源）vs env GRAPE_BOUND_SKILL（下发镜像）
         _bound_task = (task.get("skill") or "").strip()
@@ -4052,15 +4049,7 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                 except Exception as _rme2:
                     log.warning(f"task {tid}: skill source log report failed: {_rme2}")
             if not _sv.get("ok"):
-                from src.domains.runtime.engine.skill_materialize import (
-                    SKILL_REPULL_CAUSE as _REPULL_CAUSE)
-                _sv_deny = dict(_sv)
-                if str(_repull.get("cause") or "") == _REPULL_CAUSE:
-                    _sv_deny["cause"] = _REPULL_CAUSE
-                    _sv_deny["reason"] = (f"{_sv.get('reason') or ''} | re-pull: "
-                                          f"{_repull.get('detail') or _repull.get('status')} "
-                                          f"(attempts={_repull.get('attempts') or 0})")
-                _err = skill_mismatch_error(_sv_deny)
+                _err = skill_mismatch_error(apply_repull_verdict(_sv, _repull))
                 log.error(f"[skill] task {tid} refused to execute: {_err}")
                 try:
                     _res.dispose()

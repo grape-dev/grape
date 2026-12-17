@@ -381,6 +381,50 @@ def reset_skill_repull_window() -> None:
     with _repull_guard:
         _repull_history.clear()
 
+
+def build_repull_fetch(*, zip_bytes=None, zip_url: str = "", obs_key: str = "",
+                       fetch_url=None, fetch_key=None):
+    """装配本轮已下发的取包通道为一个 fetch 闭包（Issue #6695）。
+
+    通道顺序固定：在手 zip → 预签名 URL → OBS 键代拉。三者皆无返回 ``None``——调用方
+    据此说明本轮无从取包，``repull_registered_skill`` 只判绑定是否成立。``fetch_url`` /
+    ``fetch_key`` 是两侧各自的传输（worker 侧引擎取包、direct 侧服务端取包），通道优先级
+    与「有没有通道」的判定只在这里写一份：两处各写一份时，改一侧漏一侧不会有任何报错。
+    """
+    if not zip_bytes and not (zip_url and callable(fetch_url)) \
+            and not (obs_key and callable(fetch_key)):
+        return None
+
+    def _fetch():
+        if zip_bytes:
+            return zip_bytes
+        if zip_url and callable(fetch_url):
+            raw = fetch_url(zip_url)
+            if raw:
+                return raw
+        if obs_key and callable(fetch_key):
+            return fetch_key(obs_key)
+        return None
+    return _fetch
+
+
+def apply_repull_verdict(sv: dict, repull: dict | None) -> dict:
+    """把重拉结论并进一致性判定（worker 门禁与 direct 门禁同一实现，Issue #6695）。
+
+    ``cause == SKILL_REPULL_CAUSE`` 表示「注册源在、本轮没落地」：判定必须带上该原因码，
+    拒执行文案才会被失败归类认成可重派派发错误（换引擎/worker 重派）；绑定非法不挂码，
+    保持 Issue #887 拒执行终态。返回新 dict，不改调用方持有的判定。
+    """
+    out = dict(sv or {})
+    rp = repull if isinstance(repull, dict) else {}
+    if out.get("ok") is False and str(rp.get("cause") or "") == SKILL_REPULL_CAUSE:
+        out["cause"] = SKILL_REPULL_CAUSE
+        out["reason"] = (f"{out.get('reason') or ''} | re-pull: "
+                         f"{rp.get('detail') or rp.get('status')} "
+                         f"(attempts={rp.get('attempts') or 0})")
+    return out
+
+
 def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
                               fetch_zip=None, source_dir: str = "",
                               meta: dict | None = None) -> tuple:
