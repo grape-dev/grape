@@ -6,6 +6,7 @@
 """
 import json
 import os
+import stat
 import sys
 
 import pytest
@@ -93,6 +94,39 @@ def test_read_then_write_round_trips_non_utf8_bytes(tmp_path):
     target.write_bytes(original)
     file_bytes.write_text_exact(str(target), file_bytes.read_text_exact(str(target)))
     assert target.read_bytes() == original
+
+
+def test_new_file_gets_the_mode_a_plain_open_would_give(tmp_path):
+    """新建文件不得因 mkstemp 的 0600 而收紧成调用方打不开的权限。"""
+    written = tmp_path / "via_service.txt"
+    file_bytes.write_text_exact(str(written), "x")
+    plain = tmp_path / "via_open.txt"
+    with open(plain, "w", encoding="utf-8"):
+        pass
+    assert stat.S_IMODE(written.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+
+
+def test_write_through_a_symlink_rewrites_the_target(tmp_path):
+    """替换链接本身会让「写 link」变成改 link，目标内容反而不动。"""
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"old\n")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    receipt = file_bytes.write_text_exact(str(link), "new\n")
+    assert link.is_symlink()
+    assert target.read_bytes() == b"new\n"
+    assert receipt.change == file_bytes.CHANGE_CONTENT
+
+
+def test_write_keeps_the_file_hard_links(tmp_path):
+    """原子替换换掉 inode 会把同一文件的其它名字解绑。"""
+    first = tmp_path / "first.txt"
+    first.write_bytes(b"old\n")
+    second = tmp_path / "second.txt"
+    os.link(first, second)
+    file_bytes.write_text_exact(str(first), "new\n")
+    assert second.read_bytes() == b"new\n"
+    assert os.stat(first).st_ino == os.stat(second).st_ino
 
 
 # ── 客户端契约：声明 fs 能力即按同一字节口径服务 ──────────────────────

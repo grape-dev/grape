@@ -65,21 +65,46 @@ def _read_bytes(path: str) -> bytes | None:
         return None
 
 
+def _new_file_mode() -> int:
+    """Permission bits a plain ``open()`` would give a new file.
+
+    ``os.umask`` is the only way to read the process mask; it is restored
+    immediately, so the value is the one a create in this process would see.
+    """
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def _atomic_write_bytes(path: str, data: bytes) -> None:
-    """Write ``data`` beside ``path`` and rename over it, keeping the old mode."""
-    directory = os.path.dirname(path) or "."
+    """Write ``data`` to the file ``path`` names, keeping that file's identity.
+
+    ``path`` is resolved before the rename: replacing a symlink's own entry
+    would leave the link pointing at the old target, so the caller would read
+    back untouched content. An existing file keeps its mode; a new one gets
+    what ``open()`` would create. A file with other hard links is rewritten in
+    place, since replacing it would detach every other name of the same inode.
+    """
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target) or "."
     os.makedirs(directory, exist_ok=True)
     try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
+        info = os.stat(target)
     except OSError:
-        mode = None
+        mode, linked = _new_file_mode(), False
+    else:
+        mode, linked = stat.S_IMODE(info.st_mode), info.st_nlink > 1
+    if linked:
+        with open(target, "r+b") as f:
+            f.write(data)
+            f.truncate()
+        return
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".fs-write-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        if mode is not None:
-            os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)

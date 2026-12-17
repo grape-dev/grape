@@ -19,7 +19,9 @@
   （去掉尾部空白后相同）/ `content`（内容不同）。
 - `write_text_exact(path, content)`：
   1. 读旧字节，与新字节相同则直接返回 `identical`，不重写（不抖 mtime）；
-  2. 同目录临时文件写入 → 继承旧文件权限 → `os.replace` 原子替换；
+  2. 入参路径 `realpath` 解析后，同目录临时文件写入 → 沿用目标文件权限（目标不存在时按
+     `0666 & ~umask`，即 `open()` 新建成什么就是什么）→ `os.replace` 原子替换；
+     有其它硬链接的文件就地重写，避免替换 inode 把同一文件的其它名字解绑；
   3. 读回逐字节比对，不一致抛 `FileByteMismatch`。
 - `read_text_exact(path)`：二进制读 + `surrogateescape` 解码。
 
@@ -52,5 +54,10 @@ ACP 客户端（`acp_client.py`）新增 `_serve_fs_read_text_file` / `_serve_fs
 - 服务三态：写入无尾随换行 / 带尾随换行 / 仅追加换行 / 完全相同 / 内容变更；
 - 回执与磁盘一致：`bytesWritten` 等于落盘字节数，`identical` 不改写文件；
 - 读回写回字节一致（含 0x80 等非 UTF-8 字节）；
-- ACP 契约矩阵：对 `_HwcloudACPSimpleClient`、`_AishellACPClient` 两个声明了 fs 能力的客户端
-  逐条验证上述三态，锁住「声明能力即按同一字节口径服务」。
+- 落盘不改文件身份：新建文件权限等同 `open()`、经符号链接写入落在目标上、硬链接不断链；
+- ACP 契约矩阵：从各 `*_acp.py` 的 `initialize` 能力声明派生被测客户端（当前 hwcloud / aishell），
+  逐条验证上述三态；并断言「声明了 fs 能力就必须覆盖两个 handler」，锁住「声明能力即按同一
+  字节口径服务」。
+
+CI 入口：`.github/workflows/lint.yml` 的 `Issue #7181 file service byte semantics / fs capability
+regression` 步骤逐文件登记本套件与 `tests/runtime/test_hwcloud_acp.py`（该 workflow 无目录级兜底）。
