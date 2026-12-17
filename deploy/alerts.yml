@@ -855,6 +855,19 @@ groups:
           summary: "POST /webhook/gitcode is returning 5xx"
           description: "The webhook ingress is returning 5xx. Check `API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` ERROR logs and the grape_t_webhook_inbox row's last_error/attempts for the failed delivery; upstream retries keep the event (final consumed guarantee unchanged). See Issue #4458."
 
+      # Issue #6795：技能 scope 查询 fail-closed（policy=deny）持续非零 —— DB 抖动期
+      # 派发 valid_targets 塌缩/A2A 批量 409 的计数器化信号（此前仅 WARNING 刷屏）。
+      # 派发入口对 db_lock 锁超时已降级放行（policy=allow 计数可观测降级流量），
+      # deny 条目 = 非瞬时故障（连接损坏/缺表等）仍在阻断派发，需人工介入。
+      - alert: GrapeSceneSkillScopeDbErrorHigh
+        expr: sum(rate(grape_scene_skill_scope_db_error_total{policy="deny"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "scene_skill_scope lookups failing closed (db_error policy=deny)"
+          description: "scene_skill_scope lookups are failing and being denied for more than 0 per second over 5 minutes, so dispatch valid_targets may be collapsing (A2A 409s). Transient db_lock timeouts are already degraded to allow by the dispatch entry (Issue #6795); a sustained deny stream means a non-transient DB failure (corrupt connection, missing table) or an entry without the transient degrade channel. Check `scene_skill_scope: lookup failed (policy=deny ...)` WARNING logs and the db_lock hold metrics; as a last-resort ops fallback, GRAPE_SCENE_SCOPE_ON_ERROR=allow degrades all entries process-wide. See Issue #6795."
+
       # Issue #4458 A 组：启动/退出配对缺失（boot 维度；运行中的进程不参与比较）。
       # 口径修正（#2328 审查 Required-2）：旧口径 `increase(start[1h]) > increase(exit[1h])`
       # 对「仍在运行、尚未退出」的进程天然成立（start=1 / exit=0），长期误报。
