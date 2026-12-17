@@ -1139,8 +1139,10 @@ _REPO_404_STATE_MAX = max(1, int(os.environ.get("GRAPE_REPO_404_STATE_MAX", "409
 _repo_404_state: dict = {}
 # bot 账号名单进程内缓存 TTL（秒，默认 60）。
 _REPO_BOT_NAMES_CACHE_TTL_S = float(os.environ.get("GRAPE_REPO_BOT_NAMES_CACHE_TTL_S", "60"))
-# owner 账号事实里「不能证明归属」那档（不可判定 / 该账号名下无此仓）的缓存 TTL（秒，默认 10）：
-# 一次上游超时或抖动就能翻转这两种结论，长缓存会让守卫在窗口内误拦或静默放行。
+# owner 账号事实里「不能证明归属」那档（不可判定 / 该账号名下无此仓）的缓存 TTL（秒）。
+# <undecided: 需要负证据命中率与陈旧容忍度测量后再冻结；当前 10s 仅为暂定值，登记见
+# docs/issue-7136/spec.md「待决策数值」>。一次上游超时或抖动就能翻转这两种结论，长缓存会
+# 让守卫在窗口内误拦或静默放行，所以本值只作上界暂定、由 env 覆盖。
 _OWNER_FACT_NEGATIVE_TTL_S = float(os.environ.get("GRAPE_OWNER_FACT_NEGATIVE_TTL_S", "10"))
 _bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
 
