@@ -143,7 +143,10 @@ class TokenManager:
     def issue(self, task_id: str, backend_name: str) -> str:
         """签发 HMAC token（纯本地），返回明文。
 
-        executor.py 在 task 启动时调用，token 通过 env GRAPE_PROXY_TOKEN 传给 Agent。
+        建箱链（cloud_worker 经 local_services/worker_services）在建箱前调用；
+        票据写入沙箱 env `_LLM_API_KEY`（tkh1 形态），`_LLM_BASE_URL` 由
+        rebase_broker_url 同步改写为中转 URL——沙箱内引擎拿到的是 65min
+        到期即废的票据，真实 key 不进沙箱。
         失败 raise TokenIssueError——不返回空字符串（避免静默失败）。
 
         票行停写（阶段 3 C4，2026-12-16）：不再 upsert grape_t_task_proxy_tokens——

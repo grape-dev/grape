@@ -179,11 +179,13 @@ def ctrl_resolve(task_id: str, request: Request):
                             content={"detail": f"control-plane ticket {reason}"})
 
     # 吊销状态（阶段 3 C3：失效名单为权威）。名单表归 runtime 域，本端点跑在
-    # worker，session_manager.db 即该库；ensure_table 幂等建表（失败直接抛——
-    # 查询失败按 miss+502 处置，不存在「名单缺表回落票行」的路径）。
+    # worker，session_manager.db 即该库。建表只在迁移/启动路径（MIGRATION 已注册
+    # db_setup 首跑建表）——热路径不发 DDL：缓存未命中即一次 resolve，每请求
+    # CREATE+commit 在 SQLite 下取写锁与 is_revoked 读串行、MySQL 下一次 DDL 往返，
+    # resolve p95 会被无关建表开销主导。缺表按查询失败处置（miss+502，不存在
+    # 「名单缺表回落票行」的路径）。
     from src.domains.runtime import llm_broker_revocations as _rev
     try:
-        _rev.ensure_table()
         if _rev.is_revoked(task_id):
             _audit(request, task_id, "revoked", ticket, status=200)
             return {"ok": False, "revoked": True,
@@ -269,6 +271,6 @@ async def ctrl_usage(request: Request):
     from src.domains.insight.public import record_broker_usage
     import asyncio as _asyncio
     # meter 落库含归属反查 + DB 写入（同步）：在 worker 事件循环上直跑会阻塞
-    # 同进程其它异步请求（QA 第 8 轮 CS4-09）——挪线程池，观测永不反压转发。
+    # 同进程其它异步请求（meter 落库含归属反查+DB 写入，必须离场事件循环）——挪线程池，观测永不反压转发。
     written = await _asyncio.to_thread(record_broker_usage, task_id, events)
     return {"ok": True, "written": written}

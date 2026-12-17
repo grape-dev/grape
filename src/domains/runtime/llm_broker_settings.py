@@ -77,7 +77,11 @@ def ensure_path_column(conn=None) -> bool:
     from src.api import db_setup as ds
 
     if conn is None:
-        conn, _lock = _conn()
+        conn, lock = _conn()
+        with lock:
+            c = conn.cursor()
+            return ds._ensure_column(c, TABLE, "dataplane_path",
+                                     "TEXT NOT NULL DEFAULT ''", strict=True)
     c = conn.cursor()
     return ds._ensure_column(c, TABLE, "dataplane_path",
                              "TEXT NOT NULL DEFAULT ''", strict=True)
@@ -89,9 +93,18 @@ def drop_probe_column(conn=None) -> bool:
     列随 /_internal/info 探测链下线而成死数据（代码已零读写）；
     存量库删列，新库 DDL 不含。SQLite 无 DROP COLUMN 的老版本走
     重建路径——此处只发标准 ALTER，方言失败由 db_setup 迁移层重试。
+
+    无 conn 时必须在 `_conn()` 返回的域锁内执行（owner 连接是进程内
+    单例，无锁并发 commit 会把他线程未提交事务一并提交）。
     """
     if conn is None:
-        conn, _lock = _conn()
+        conn, lock = _conn()
+        with lock:
+            return _drop_probe_column_locked(conn)
+    return _drop_probe_column_locked(conn)
+
+
+def _drop_probe_column_locked(conn) -> bool:
     c = conn.cursor()
     try:
         c.execute(f"ALTER TABLE {TABLE} DROP COLUMN dataplane_probe")
@@ -140,21 +153,29 @@ def _conn():
 
 
 def ensure_table(conn=None) -> bool:
-    """建表 + 种入默认行（幂等）。返回 True=本次新建。"""
+    """建表 + 种入默认行（幂等）。返回 True=本次新建。
+
+    无 conn 时整段（判存 + DDL + 种入 + commit）必须在 `_conn()` 的
+    域锁内——owner 连接是进程内单例，无锁并发 commit 会把他线程
+    未提交事务一并提交（update_settings 先 ensure_table 再取锁，
+    正是无锁路径的热点入口）。
+    """
     from src.api import db_setup as ds
+
+    def _do(c, conn) -> bool:
+        created = False
+        if not ds._table_present(c, TABLE):
+            c.execute(DDL)
+            created = True
+        c.execute(SEED_SQL, (ROW_ID,))
+        conn.commit()
+        return created
 
     if conn is None:
         conn, lock = _conn()
-    else:
-        lock = None
-    c = conn.cursor()
-    created = False
-    if not ds._table_present(c, TABLE):
-        c.execute(DDL)
-        created = True
-    c.execute(SEED_SQL, (ROW_ID,))
-    conn.commit()
-    return created
+        with lock:
+            return _do(conn.cursor(), conn)
+    return _do(conn.cursor(), conn)
 
 
 def verify_table(conn=None) -> None:

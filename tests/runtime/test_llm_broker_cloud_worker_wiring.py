@@ -167,7 +167,7 @@ def test_worker_rebase_predicate_on_ticket_shape_not_env_flag():
 
 
 def test_worker_is_ticket_import_precedes_fail_closed_branch():
-    """QA 第 7 轮（CS3-01 整改回归）：is_ticket 的导入必须在 broker fail-closed
+    """is_ticket 的导入必须在 broker fail-closed
     防御分支**之前**无条件执行——rebase 分支内的条件导入让「_LLM_BASE_URL 为空
     + flag on + raw key」路径在防御分支引用 _is_ticket 时 UnboundLocalError，
     绕过预期的 fail-closed 错误语义。"""
@@ -201,7 +201,7 @@ def test_llm_broker_log_url_stays_out_of_realtime_detail():
 
 
 def test_llm_proxy_remediation_anchors():
-    """QA 第 1 轮整改钉面（2026-12-17，架构守护/坏味道双轨）：
+    """钉面（架构守护/坏味道双轨）：
     meter 分桶投递线程化、try-acquire fast-fail、吊销按主键查、死分支清除、
     client_aborted 真实检测——源级锚，防形态回退。"""
     import inspect
@@ -232,7 +232,7 @@ def test_llm_proxy_remediation_anchors():
 
 
 def test_pyroscope_dependency_declared_and_importable():
-    """A13 第四项（QA 第 4 轮）：pyroscope-io 必须进依赖清单且可导入——
+    """pyroscope-io 必须进依赖清单且可导入——
     只有接线代码、依赖不声明时，部署 venv 缺包被 WARN 吞掉，
     profile 项实际为空且不可见。"""
     import subprocess, sys, pathlib
@@ -255,7 +255,7 @@ def test_pyroscope_dependency_declared_and_importable():
 
 
 def test_ticket_prefix_version_bump_keeps_worker_recognition(monkeypatch):
-    """QA 第 5 轮 F2（REQ-D14 gate）：票据前缀判定单一权威。
+    """票据前缀判定单一权威（REQ-D14 gate）。
 
     token 模块改版本前缀（tkh1→tkh2）后，worker 侧判定必须自动跟随——
     字面量二次实现会把新票误判成原始 key（fail-closed 拒建箱、
@@ -368,3 +368,48 @@ def test_revocations_write_side_is_app_utc():
                  if "revoked_at <" in l]
     assert sql_lines and all("datetime(" not in l for l in sql_lines), \
         "purge 判定 SQL 不得含 SQLite 私有 datetime 变体（B1）"
+
+
+def test_ctrl_audit_purge_lock_is_per_batch():
+    """行为级：审计清理（broker_ctrl_audit.purge_old_rows）锁必须按批持有——
+    整轮持锁会在积压库首次清理期间长持 insight 域锁，meter/控制面审计写入
+    全部排队（与 revocations.purge_old_rows 的按批口径一致）。"""
+    import sqlite3
+    import threading
+    from src.domains.insight.observability import broker_ctrl_audit as audit
+
+    class _CountingLock:
+        def __init__(self):
+            self._l = threading.Lock()
+            self.acquires = 0
+        def acquire(self, *a, **kw):
+            self.acquires += 1
+            return self._l.acquire(*a, **kw)
+        def release(self):
+            return self._l.release()
+        def __enter__(self):
+            self.acquire()
+            return self._l
+        def __exit__(self, *exc):
+            self._l.release()
+
+    import time as _time
+    from src.domains.insight.schema_ddl import _OBS_BROKER_CTRL_DDL
+    conn = sqlite3.connect(":memory:")
+    conn.execute(_OBS_BROKER_CTRL_DDL)
+    ins = f"INSERT INTO {audit.TABLE} (id, task_id, ts) VALUES (?,?,?)"
+    conn.execute(ins, ("a", "t", _time.strftime("%Y-%m-%d %H:%M:%S",
+                                                 _time.localtime(_time.time() - 40 * 86400))))
+    conn.execute(ins, ("b", "t", _time.strftime("%Y-%m-%d %H:%M:%S",
+                                                 _time.localtime(_time.time() - 39 * 86400))))
+    conn.commit()
+
+    lock = _CountingLock()
+    import unittest.mock as _mock
+    with _mock.patch("src.kernel.owner_db.db_pair", return_value=(conn, lock)):
+        deleted = audit.purge_old_rows(keep_days=30, batch=1)
+    assert deleted == 2, "40d/39d 两行都超期（keep_days=30）"
+    # 按批持有：batch=1 → 删除批 2 次 + 收尾空批 1 次 = 3 次 acquire；
+    # 若整轮持锁只有 1 次——正是要防的形态
+    assert lock.acquires == 3, \
+        f"锁必须按批持有：batch=1 两行应 acquire 3 次，实际 {lock.acquires}"

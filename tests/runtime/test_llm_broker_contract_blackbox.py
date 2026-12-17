@@ -102,7 +102,7 @@ app = FastAPI()
 async def upstream(path: str, request: Request):
     body = await request.body()
     if b'"trigger_error"' in body:
-        # 429 带服务端退避提示头（契约 §5 透传钉面，QA 第 10 轮 CS8-02）：
+        # 429 带服务端退避提示头（契约 §5 透传钉面）：
         # Retry-After/Cache-Control 必须穿过数据面到达引擎侧 SDK。
         return JSONResponse(
             status_code=429,

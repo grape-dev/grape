@@ -157,10 +157,13 @@ def purge_old_rows(keep_days: int = KEEP_DAYS, batch: int = 5000) -> int:
     # T 形态与空格串比较时 ' ' < 'T'，边界日会整日提前删除。
     cut = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - keep_days * 86400))
     deleted = 0
-    with lock:
-        c = conn.cursor()
-        while True:
-            # id 排序兜底同刻多行；ts 前缀一致性由写入侧 _now_iso 保证（本地时间 ISO，与下方 localtime cutoff 同口径）
+    # 锁按批持有（与 llm_broker_revocations.purge_old_rows 同口径）：整轮持锁会让
+    # 积压库首次清理期间 insight 域锁长持，record_broker_usage/控制面审计写入全部
+    # 排队——meter 上报被清理拖住。
+    c = conn.cursor()
+    while True:
+        # id 排序兜底同刻多行；ts 前缀一致性由写入侧 _now_iso 保证（本地时间 ISO，与下方 localtime cutoff 同口径）
+        with lock:
             c.execute(
                 f"SELECT id FROM {TABLE} WHERE ts < ? AND ts != '' ORDER BY ts, id LIMIT ?",
                 (cut, int(batch)))
@@ -171,7 +174,7 @@ def purge_old_rows(keep_days: int = KEEP_DAYS, batch: int = 5000) -> int:
                 f"DELETE FROM {TABLE} WHERE id = ?",
                 [(r[0],) for r in rows])
             conn.commit()
-            deleted += len(rows)
+        deleted += len(rows)
     if deleted:
         log.info(f"llm-broker ctrl audit purged rows={deleted} keep_days={keep_days}")
     return deleted

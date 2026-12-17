@@ -1171,7 +1171,7 @@ function saveBroker() {
     return
   }
   // 路径校验前移到置位之前：置位后再早退不会经过 .finally 复位，
-  // 保存/探测/重载按钮会永久 disabled（QA 第 8 轮 CS3-08）。
+  // 保存/探测/重载按钮会永久 disabled。
   const path = brokerForm.dataplane_path.trim()
   if (mode === 'external' && path && !/^\/[A-Za-z0-9-]{1,32}$/.test(path)) {
     brokerErr.value = t('broker.err_path')

@@ -393,7 +393,7 @@ def _flush_pending_for_tests() -> int:
     return n
 
 
-# 契约 §5 响应头透传（成功流与错误分支共用，QA 第 10 轮 CS8-02 收敛）：
+# 契约 §5 响应头透传（成功流与错误分支共用，单一 helper 防两分支再分叉）：
 # cache-control / retry-after（如有）随响应回传——上游 429 的 Retry-After 必须
 # 到达引擎侧 SDK，客户端退避不能丢服务端给出的等待提示。其余上游头不透传
 # （hop-by-hop 与 content-length/encoding 由响应包装层重算）。
@@ -637,6 +637,13 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
     # 租户配额：全局信号量只保证本进程不被拖垮，不防止单任务占满（spec §5.3 P0.5-4）。
     cur = _TASK_STREAMS.get(task_id, 0)
     if cur >= _PER_TASK_STREAMS:
+        # gauge 与信号量同进同出：inc 在配额判定之前，拒绝路径必须同步 dec，
+        # 否则每次 429 让 active_streams 永久 +1（看板单调虚高，容量规划失真）。
+        if _gauge is not None:
+            try:
+                _gauge.ACTIVE_STREAMS.dec()
+            except Exception:  # pragma: no cover
+                pass
         _SEMAPHORE.release()
         return JSONResponse(status_code=429,
                             content={"detail": "too many concurrent streams for task",

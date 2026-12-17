@@ -333,7 +333,7 @@ def test_broker_insert_legacy_event_without_node_keeps_old_key(monkeypatch):
 def test_meter_node_prefers_env_then_mode_hostname(monkeypatch):
     """节点维度来源：GRAPE_BROKER_NODE 优先；缺省回落 <mode>@<hostname>；
     尾段恒带进程实例位 @b<boot>（重启后 seq 从 1 起，无实例位的同 node 同 seq
-    行会撞 dedup 键互相覆盖——QA 第 2 轮 CS7-10）。"""
+    行会撞 dedup 键互相覆盖）。"""
     from src.domains.runtime.routes import llm_proxy
 
     monkeypatch.setenv("GRAPE_BROKER_NODE", "grape-8090")

@@ -167,3 +167,41 @@ def test_broker_node_header_reflects_env(monkeypatch):
     assert lp._broker_node_header() == {}
     monkeypatch.setenv("GRAPE_BROKER_NODE", "broker-1")
     assert lp._broker_node_header() == {"X-Broker-Node": "broker-1"}
+
+
+async def test_per_task_quota_429_returns_gauge_to_baseline(monkeypatch):
+    """行为级：配额 429 路径必须同步 dec ACTIVE_STREAMS。
+
+    gauge 的 inc 在租户配额判定之前——拒绝分支若只归还信号量不减 gauge，
+    每次超限 429 都让 active_streams 永久 +1（看板单调虚高，容量规划失真）。
+    断言：连续 N 次 429 后 gauge 读数回到基线。"""
+    import asyncio
+
+    monkeypatch.setattr(lp, "verify_proxy_token", lambda token: ("t_g", "api.deepseek.com"))
+    monkeypatch.setattr(lp, "_PER_TASK_STREAMS", 1)
+    lp._TASK_STREAMS.clear()
+    lp._TASK_STREAMS["t_g"] = 1  # 已占满 → 走 429 拒绝分支
+
+    class _Gauge:
+        def __init__(self):
+            self.ACTIVE_STREAMS = self
+            self.v = 0
+        def inc(self, *_a):
+            self.v += 1
+        def dec(self, *_a):
+            self.v -= 1
+
+    _g = _Gauge()
+    monkeypatch.setattr(lp, "_metrics", lambda: _g)
+    # 全局信号量需可获取（gauge inc 只发生在拿到全局名额之后）
+    monkeypatch.setattr(lp, "_SEMAPHORE", asyncio.Semaphore(4))
+
+    app = _quota_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        for _ in range(3):
+            r = await c.post("/api/llm-proxy/t1/t_g/chat/completions",
+                             headers={"Authorization": "Bearer tkh1.fake"}, json={})
+            assert r.status_code == 429
+    assert _g.v == 0, \
+        f"配额 429 后 gauge 必须回基线（实际 {_g.v}）——拒绝路径漏 dec 会单调虚高"
+    lp._TASK_STREAMS.clear()

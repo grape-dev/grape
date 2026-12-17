@@ -84,7 +84,10 @@ def ensure_table_migration() -> bool:
     from src.kernel.session_manager import db, db_lock
 
     conn = ds._migration_conn("runtime", default=db)
-    with (db_lock if conn is db else nullcontext()):
+    # owner 域连接也必须持锁（进程内单例连接的互斥使用——按域锁持有，
+    # 不按「conn 是不是进程主库」判定，否则域连接侧无锁并发 commit）
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
         c = conn.cursor()
         c.execute(DDL)
         conn.commit()
@@ -99,7 +102,8 @@ def verify_table_migration() -> None:
     from src.kernel.session_manager import db, db_lock
 
     conn = ds._migration_conn("runtime", default=db)
-    with (db_lock if conn is db else nullcontext()):
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
         _check_table(conn.cursor())
 
 

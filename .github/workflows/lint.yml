@@ -1730,6 +1730,7 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
                             tests/deploy/test_issue_6849_waf_alert.py
 
+<<<<<<< HEAD
       - name: "Auto-bound pool exhaustion fail-closed regression (issue #6990)"
         # Issue #6990：auto 绑定全灭的兜底降级/广播路径收口为带逐引擎归因的失败，
         # #653/#5512/#5935/#6719 四套件断言面同步反转（auto 空池拒绝入队、不再降级
@@ -1742,6 +1743,9 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_6719_explicit_pool_broadcast.py
 
       # llm-broker 契约/守卫套件（本地全绿但 CI 零注册不可见——
+=======
+      # llm-broker 契约/守卫套件（防「本地全绿但 CI 零注册」复发：套件必须逐文件登记——
+>>>>>>> 77aebd24af (fix(llm-broker): round-15 full-re-audit remediation (squash fallout, R1-R4 + S1-S3))
       # 本 job 逐文件列举无全量兜底，未登记即不可见。登记后 PR 描述计数可复算）。
       - name: LLM broker contract and guard suites (pytest)
         run: |

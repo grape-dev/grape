@@ -138,9 +138,9 @@ Content-Type: application/json
 **明确不收**：token 数、cost、model（归引擎行；bytes→token 估算留给 insight 聚合层并标注估算口径）。
 
 **数据面行为**：
-- 批量攒批：`GRAPE_LLM_BROKER_USAGE_BATCH`（默认 20 条）/ 5s / 进程退出三条件 flush；
+- 批量攒批：满批（`GRAPE_LLM_BROKER_USAGE_BATCH`，默认 20 条）或 5s 定时即 flush；投递线程为 daemon，**进程退出不保证尾批投递**（未满批的尾批丢弃并计数）；
 - 投递失败即**丢弃并计数**（`grape_llm_proxy_meter_dropped_total`）——观测数据不配无界内存、不重排、不退避重试（重试会让重启后的批与新批撞 seq 空间）；
-- **embedded 形态**：不经 HTTP——进程内经 insight 的 public 跨域面调 `record_usage`（仓内 runtime→insight 跨域调用的既定姿势；三库分主机部署时 worker 进程需配 insight 域 DSN）。两档最终落库同一条路径，传输形态差异在 §6 形态差异表既定范围。
+- **embedded 形态**：不经 HTTP——进程内经 insight 的 public 跨域面调 `record_broker_usage`（仓内 runtime→insight 跨域调用的既定姿势；三库分主机部署时 worker 进程需配 insight 域 DSN）。两档最终落库同一条路径，传输形态差异在 §6 形态差异表既定范围。
 
 **落库**：obs_llm_usage 增列（domain/status/upstream_ms/stream_bytes/client_aborted，引擎行为 NULL）+ `source=llm_broker`；加列走正规 migration。v1 只落数据不含对账告警；v2（insight 聚合层）启用对账——引擎漏报检测（broker 有行而引擎无行）、流量归因、429/401 分布看板。
 
