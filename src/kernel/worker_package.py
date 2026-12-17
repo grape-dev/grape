@@ -715,11 +715,12 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "pytest>=7.4",
                "pytest-asyncio>=0.23",
                "pytest-timeout>=2.2",
-               # Issue #5417：requirements-worker.txt 按 D85 早已声明 SQLAlchemy 为 worker
-               # 必需（ORM 导入链），安装清单漏装属声明漂移；QA 复跑 tests/runtime 时缺它。
+               # Issue #5417：D85 把 SQLAlchemy 列为 worker 必需（ORM 导入链）。本清单与
+               # requirements-worker.txt、pyproject [worker] 同步声明；缺它 QA 复跑
+               # tests/runtime 即 ModuleNotFoundError。
                "sqlalchemy>=2.0"]
 
-# 非 PyPI 依赖 → wheel 的构建来源（pip download 无法触达；pip wheel 从 git 源构建）。
+# git 源 wheel 的构建来源（部分出口 pip download 不可达；pip wheel 从 git 源构建）。
 # 纯 Python 包（py3-none-any）全平台通用，不需要进 WHEEL_PLATFORMS 矩阵。
 _GIT_WHEEL_SOURCES: dict[str, str] = {
     "devbox-sdk":
@@ -829,7 +830,7 @@ def _pip_download_wheels(dest: str, platform_args: list[str], py_version: str) -
 
 
 def _build_local_wheel_git(dest: str) -> bool:
-    """非 PyPI/不可达依赖（_GIT_WHEEL_SOURCES）的 git 源 wheel 兜底构建。
+    """出口撞反爬墙时不可达的依赖（_GIT_WHEEL_SOURCES）的 git 源 wheel 兜底构建。
 
     devbox-sdk 已在 PyPI（0.1.0，官方文档 python -m pip install devbox-sdk），
     但部分部署出口会撞 pypi.org 的 Client Challenge 反爬墙（12-02 本机实测：
@@ -920,7 +921,7 @@ def _ensure_wheels(py_version: str = "") -> str:
             log.info(f"worker_package: wheels ready for {label}")
         else:
             log.warning(f"worker_package: wheels download failed for {label} (install side will fall back online)")
-    # 非 PyPI 依赖（devbox-sdk）：git 源构建 wheel（py3-none-any，一次覆盖全平台）
+    # git 源兜底（devbox-sdk）：PyPI 不可达时构建 wheel（py3-none-any，一次覆盖全平台）
     _build_local_wheel_git(WHEELS_DIR)
     # 下载后完备性校验：缺失项硬告警（此前 pip download 失败完全静默，只在
     # 离线安装端爆雷）。缺失仍写 marker 防每次全量重试，但告警留痕可发现。

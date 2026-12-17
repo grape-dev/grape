@@ -94,9 +94,10 @@ worker = [
     # domain DB — a missing pymysql fails the task stream on every packed worker.
     "pymysql>=1.1",
     "DBUtils>=3.0",
-    # Issue #5417（声明漂移）：src 已含 devbox 沙箱后端，两份安装清单与 offline wheel
-    # 清单都含 devbox-sdk，只有本 extra 漏声明 —— 声明点之间漂移会让同源守卫恒红。
-    # wheel 由 worker_package._GIT_WHEEL_SOURCES 的 git 源构建，不在 PyPI。
+    # Issue #5417：devbox 沙箱后端依赖。本 extra 与两份安装清单、offline wheel 清单
+    # 同源声明 devbox-sdk；任一处缺失，声明漂移守卫即转红。
+    # PyPI 有 0.1.0；wheel 亦可由 worker_package._GIT_WHEEL_SOURCES 的 git 源构建，
+    # 出口撞反爬墙时兜底。
     "devbox-sdk>=0.1",
     # Issue #5329：QA 工位走 make lint（scripts/check_f811.py 的 F811 门禁）时需要 ruff；
     # QA 会话复用 worker venv，故把 ruff 随 worker 依赖预置，避免 QA 环境因缺工具恒红。
@@ -109,8 +110,8 @@ worker = [
     "pytest>=7.4",
     "pytest-asyncio>=0.23",
     "pytest-timeout>=2.2",
-    # Issue #5417：requirements-worker.txt 早已按 D85 声明 SQLAlchemy 为 worker 必需（ORM 导入链），
-    # 安装清单一直漏装 —— 同一份声明在两条安装路径上漂移，QA 复跑 tests/runtime 时报 sqlalchemy 缺失。
+    # Issue #5417：D85 把 SQLAlchemy 列为 worker 必需（ORM 导入链）；本 extra 与
+    # requirements-worker.txt、安装清单同步声明，缺它 QA 复跑 tests/runtime 即报缺失。
     "sqlalchemy>=2.0",
 ]
 # Development / testing

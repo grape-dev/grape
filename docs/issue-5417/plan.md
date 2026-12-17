@@ -12,7 +12,7 @@
 
 2. **显式降级（可观测侧）**：新增 `scripts/check_gate_env.py`：
    - 探测门禁工具链 import（pytest / pytest_asyncio / pytest_timeout / ruff）；
-   - 以当前解释器执行 `import src.api.main`（与 `make lint` 首行同口径），失败时解析
+   - 以门禁同一解释器执行 `import src.api.main`（探测即门禁的导入检查，lint 不再重复导入），失败时解析
      `No module named 'x'` 取顶层模块名；
    - 每个缺失项给出声明来源（`pyproject.toml` 的 dependencies / optional-dependencies.<extra>
      或 worker 安装清单），未声明则标注 undeclared；
@@ -25,7 +25,7 @@
 | 决策 | 选项 | 选择 | 理由 |
 |------|------|------|------|
 | 依赖落地 | 每次审查在工作树建 `.venv` 装 `.[dev]` vs worker venv 预置工具链 | worker venv 预置 | QA 复用 worker venv；每树建 venv 需网络与分钟级安装，离线 worker 不可用；#5329 已确立该机制 |
-| 探测口径 | 维护一份门禁依赖常量清单 vs 直接跑门禁首行导入 | 直接跑首行导入 | 常量清单会与 pyproject 漂移；导入失败是同一判据 |
+| 探测口径 | 维护一份门禁依赖常量清单 vs 直接跑导入检查 | 直接跑导入检查 | 常量清单会与 pyproject 漂移；导入失败是同一判据 |
 | 缺失时行为 | 跳过/静默 vs 显式清单 + 非零退出 | 显式清单 + 退出码 3 | REQ-D15 要求区分「PR 真失败」与「环境无法执行」 |
 
 ## 验证

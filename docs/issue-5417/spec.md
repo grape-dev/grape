@@ -25,8 +25,11 @@
 - worker 依赖装配补齐门禁工具链：pytest / pytest-asyncio / pytest-timeout / SQLAlchemy，
   同步五处声明点（`pyproject.toml [worker]`、`worker_package.WORKER_DEPS`、
   `install-worker.sh`、`install-worker.ps1`、`requirements-worker.txt`）与 `install-pull.sh`。
+- 同源对齐 devbox-sdk 的声明漂移：`pyproject.toml [worker]`、`requirements-worker.txt`、
+  `install-worker.ps1` 三处补齐，与 Python 侧 `WORKER_DEPS` 一致。
 - 门禁前置探测：`scripts/check_gate_env.py` 在 `make lint` / `make test` 之前运行，
-  逐项列出缺失模块 + 声明来源，退出码 3 表示环境缺失。
+  逐项列出缺失模块 + 声明来源，退出码 3 表示环境缺失；非缺模块的导入失败（SyntaxError /
+  NameError 等）单列为「导入链失败（非环境缺失）」保留错误末行，归 PR 代码而非环境。
 
 ### Out of Scope
 
