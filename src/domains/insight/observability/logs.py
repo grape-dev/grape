@@ -123,7 +123,15 @@ _TASK_RES = (
     re.compile(r"\btask[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
 )
 
-_RUNTIME_RE = re.compile(r"\b(?:runtime_id|runtime|engine_id)[=:]\s*(\d{1,10})\b")
+# 裸 `runtime=` 在现网日志里既指引擎主键（`claim_by_tag: runtime=17590 ...`、`Task enqueued: ... runtime=1(<实例名>)`），
+# 也指版本号/耗时（`runtime=3.12`、`runtime: 1.5s`）。带小数或时间单位的数字不是主键：
+# 落进 runtime_id 列会让 `?runtime_id=` 误命中，心跳里还会压掉 `engine:<实例名>` 解析出的主键。
+_RUNTIME_RE = re.compile(
+    r"\b(?:runtime_id|engine_id|runtime)[=:]\s*(\d{1,10})(?![\d.])"
+    r"(?!\s*(?:us|µs|ns|ms|s|sec|secs|second|seconds|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days)\b)",
+    re.IGNORECASE,
+)
 
 def extract_context(msg: str) -> Tuple[str, str]:
     """从日志正文里抽 (task_id, repo_key)。
@@ -148,7 +156,7 @@ def extract_context(msg: str) -> Tuple[str, str]:
 
 
 def extract_runtime_id(msg: str) -> int:
-    """从日志正文里抽引擎 id（`runtime_id=` / `runtime=` / `engine_id=`）；抽不到返回 0。"""
+    """从日志正文里抽引擎 id（`runtime_id=` / `engine_id=` / 裸 `runtime=` 的数字形态）；抽不到返回 0。"""
     if not msg:
         return 0
     m = _RUNTIME_RE.search(msg)

@@ -6,7 +6,7 @@
 |---|---|---|
 | 心跳通道把 `runtime_id` 写死 0 | `runtime.py` `_heartbeat_impl` 的 `log_lines` 落库段 | 逐行解析引擎实例名 / 数字 id 得 `runtime_id`；解析不到时，本次心跳只带一个 runtime id 就用它，否则留空 |
 | 正文形态漏抽 `task_id` | `logs.extract_context` | 在 `[task t_x]` 之外补 `task_id=` / `task=` 两种现网形态 |
-| 数字引擎 id 散在正文里 | `logs` 新增 `extract_runtime_id` | 识别 `runtime_id=` / `runtime=` / `engine_id=` 的数字值，入库前补齐 |
+| 数字引擎 id 散在正文里 | `logs` 新增 `extract_runtime_id` | 识别 `runtime_id=` / `engine_id=` / 裸 `runtime=` 的数字值，入库前补齐；带小数或时间单位的数字（`runtime=3.12`、`runtime: 1.5s`）不是主键，不抽 |
 | 查询无 `runtime_id` 过滤 | `logs.query` + `/api/obs/logs` | 加 `runtime_id` 参数，`runtime_id>0` 时才进 WHERE |
 | 空串 vs 未知混同 | `logs.query` items 组装 | `task_id` 空串 → `None`；`runtime_id` 0 → `None` |
 | 偏移量时间不可比 | `logs.query` since/until | 已由 #6936 的 `time_window.resolve_window` 在 WHERE 前归一；本单只补回归用例，不另起第二套归一 |

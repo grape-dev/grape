@@ -2031,7 +2031,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         # 同时落 obs_log（跨机可见、按仓库过滤的用户面日志）——
         # worker 侧无需改动：它本来就在心跳里上报最近 WARNING+ 日志行。
         # task_id 由 logs.ingest 从正文里抽取（`[task t_x]` / `task_id=t_x` 等），repo_key 同源；
-        # runtime_id 正文里不一定有：先认 `engine_id=`/`runtime_id=`，再按 `[Agent:..|engine:<实例名>]`
+        # runtime_id 正文里不一定有：先认键名形态（`runtime_id=`/`engine_id=`/裸 `runtime=<id>`，
+        # 版本号/耗时的 `runtime=3.12` 不算，见 logs.extract_runtime_id），再按 `[Agent:..|engine:<实例名>]`
         # 里的实例名解析（双名匹配见 engine.instances.resolve_instance_id）。解析不到时才退到
         # 「本次心跳只带一个 runtime id 就用它」，多引擎且解析不到留空——不猜，免得日志挂错引擎。
         try:
