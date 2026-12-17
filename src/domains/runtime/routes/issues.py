@@ -1,4 +1,4 @@
-﻿"""Issues 路由：以 Issue 为中心对外整体开放（阶段 + 事件 + pipeline）。
+"""Issues 路由：以 Issue 为中心对外整体开放（阶段 + 事件 + pipeline）。
 
 与 /api/tasks、/api/events 不同，本路由按 「Issue 视角」聚合：
 - issue 基本信息 + pipeline 阶段（issue_state.stage/owner_agent/scene）+ 任务中心状态（tasks.status）
@@ -4581,7 +4581,7 @@ def list_repo_issues(owner: str, repo: str,
             })
     _org_id = user.get("org_id", 0)
     _is_personal = is_org_personal(_org_id) if _org_id else True
-    _filter_org_id = 0 if _is_personal else _org_id
+    _filter_org_id = 0
     repo_keys = _repo_keys_of(owner, repo)
     # Issue #926 性能补丁（2026-11-04 压测）：repo 可能同时映射 gitcode/github 两个 key
     # （镜像仓），而 `repo_key IN (a,b)` 会让排序退化成"两个分支各自有序再归并"——
