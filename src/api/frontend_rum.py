@@ -24,7 +24,8 @@ import os
 import re
 from functools import lru_cache
 from html import escape as _html_escape
-from urllib.parse import urlsplit
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from src.kernel import security_config
 
@@ -91,14 +92,36 @@ def _declares_engine_repo(dist) -> bool:
     return bool(_ENGINE_REPO_RE.search(url.strip()))
 
 
+def _is_editable_engine_install(dist) -> bool:
+    """可编辑安装（``pip install -e .``）的 ``direct_url.json`` 归属证据。
+
+    该形态的 files 只有 ``__editable__.grape-*.pth`` 与 dist-info，清单判据必然落空；
+    ``dir_info.editable`` 为真时取 ``url`` 的本地路径，路径下存在本仓独有载体即认本仓
+    （``grape-cli`` 的可编辑安装不命中）。镜像 ``COPY pyproject.toml`` + ``pip install -e``
+    的顺序保证载体在随后 ``COPY . .`` 落入同一目录，运行时判据成立。
+    """
+    try:
+        raw = dist.read_text("direct_url.json")
+        info = json.loads(raw) if raw else {}
+        if not info.get("dir_info", {}).get("editable"):
+            return False
+        path = unquote(urlsplit(info.get("url") or "").path)
+        if not path:
+            return False
+        root = Path(path)
+        return any((root / marker).exists() for marker in _ENGINE_ONLY_PATHS)
+    except Exception:
+        return False
+
+
 def _is_engine_distribution(dist) -> bool:
     """该 ``grape`` 分发是否就是本仓引擎，而非同名的其它制品。
 
     同名分发可以完全无关（实测某环境 ``grape`` 0.3.3 来自 ``grape-dev/grape-cli``，
     文件清单里的 ``src/cli.py`` 与本仓 ``src/`` 包重名）；把它的版本号报成发布版本，
     看板会按无关数字归因且无告警，与「没有版本就是 dev」等价。归属只认本仓独有的
-    载体（本模块自身或 ``src/kernel/``），或 ``direct_url.json`` 指向本仓仓库；
-    两者都不成立时调用方回落 ``unknown``。
+    载体（本模块自身或 ``src/kernel/``）、指向本仓仓库的 ``direct_url.json``、或
+    落在本仓根上的可编辑安装；三者都不成立时调用方回落 ``unknown``。
     """
     try:
         files = [str(p).replace("\\", "/") for p in (dist.files or ())]
@@ -108,6 +131,8 @@ def _is_engine_distribution(dist) -> bool:
                     return True
     except Exception:
         pass
+    if _is_editable_engine_install(dist):
+        return True
     return _declares_engine_repo(dist)
 
 
