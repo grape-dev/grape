@@ -11152,7 +11152,6 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
         return
 
     _vod_skill = _vod_node.get("skill", "vod")
-    log.info(f"VOD recommend: redispatch VOD with skill={_vod_skill} for {issue_id}")
 
     # 构建 evt 给 _redispatch_vod_after_recommend（prompt_builder 需要 payload 字段）
     _issue_num = str(issue_id).lstrip("#")
@@ -11172,7 +11171,8 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
     except Exception:
         pass
     from src.domains.runtime.pipeline.event_pipeline import _redispatch_vod_after_recommend
-    _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, _evt, _runtime_id)
+    _role = _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, _evt, _runtime_id)
+    log.info(f"VOD recommend: redispatch role={_role or 'vod'} for {issue_id}")
 
 
 def _fetch_issue_comments(repo_key: str, repo: str, issue_num: str, token: str) -> list:

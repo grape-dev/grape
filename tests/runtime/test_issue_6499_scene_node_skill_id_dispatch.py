@@ -18,6 +18,7 @@ import pytest  # noqa: E402
 
 import src.api.event_store as event_store  # noqa: E402
 import src.api.issues_center as issues_center  # noqa: E402
+import src.api.pipeline_config as pipeline_config  # noqa: E402
 import src.api.session_store as session_store  # noqa: E402
 import src.domains.mgmt.public as mgmt_public  # noqa: E402
 import src.domains.runtime.engine.engine_select as engine_select  # noqa: E402
@@ -38,6 +39,10 @@ def stubs(monkeypatch):
     monkeypatch.setattr(engine_select, "engine_name", lambda *a, **kw: "opencode")
     monkeypatch.setattr(session_store, "get_issue_scene",
                         lambda *a, **kw: (SCENE, 107))
+    # 重派按场景入口角色取节点技能（Issue #7382），入口节点须指向本用例的技能。
+    monkeypatch.setattr(pipeline_config, "get_pipeline_config",
+                        lambda *a, **kw: {"nodes": [
+                            {"id": "vod", "tag": "vod", "skill": SKILL}]})
     monkeypatch.setattr(issues_center, "_get_issue_title", lambda *a, **kw: "t")
     monkeypatch.setattr(ep, "_a2a_actor_for", lambda *a, **kw: "actor")
     monkeypatch.setattr(ep, "_scene_pool_gate",
