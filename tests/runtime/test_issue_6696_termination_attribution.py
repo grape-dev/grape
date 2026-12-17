@@ -156,6 +156,8 @@ def test_failure_info_surfaces_attribution():
     assert info["termination_source"] == "silent_timeout_sigterm"
     assert info["termination_signal"] == "SIGTERM"
     assert info["recoverable"] is True
+    # 环境可恢复标记不得升级成自动重派结论：retryable 与 suggested_action 同源。
+    assert not (info.get("retryable") and info.get("suggested_action") == "manual_intervention")
     assert info["worker_context"]["worker_version"] == "git-abc123"
     assert "termination_source=silent_timeout_sigterm" in info["message"]
     parsed = parse_failure_info(json.dumps(info))

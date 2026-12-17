@@ -10563,7 +10563,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             if retry_transient_task(task_id, exit_code, "",
                                     result_text=result_text or "",
-                                    delivery_out=_dv_transient):
+                                    delivery_out=_dv_transient,
+                                    error_frames=task_errors):
                 log.info(f"Task {task_id}: transient failure scheduled for retry, "
                          f"skip terminal write (exit={exit_code})")
                 return
@@ -12815,7 +12816,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
                            or bool(_ssr_tr.parse_setup_reason(_error_text)))
         if not _is_setup_error:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
-            if retry_transient_task(task_id, exit_code, _error_text):
+            if retry_transient_task(task_id, exit_code, _error_text,
+                                    error_frames=task_errors):
                 log.info(f"Task {task_id}: transient failure scheduled for retry, "
                          f"skip fail_task (exit={exit_code})")
                 return

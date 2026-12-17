@@ -1750,7 +1750,8 @@ if (_delivery_ctx or _pr_num) else "",
             _err_txt = " ".join(str(e) for e in (_exec_done_errors or [])) + " " + str(_exec_done_stderr or "")
             if retry_transient_task(task_id, exit_code, _err_txt, has_output=has_output,
                                     tool_uses=tool_uses, result_text=result_text or "",
-                                    delivery_out=_dv_transient):
+                                    delivery_out=_dv_transient,
+                                    error_frames=_exec_done_error_frames):
                 log.info(f"Exec agent: seq={seq} transient retry scheduled, skip terminal write")
                 return
         except Exception as _e:
