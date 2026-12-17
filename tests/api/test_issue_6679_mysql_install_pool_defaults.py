@@ -1,0 +1,114 @@
+"""Issue #6679 的 MySQL 真库门禁用例（需 GRAPE_GATE_TEST=1 且可连 MySQL 才跑）。
+
+根因：`mysql_compat._translate_create_table` 剥除了 TEXT 字面量 DEFAULT 却保留
+NOT NULL，MySQL 严格模式下省略该列的 INSERT 报 1364 → 安装机池添加安装机 500。
+本用例在 MySQL 上冷建两张表的真实 schema，验证：
+
+1. `platform/last_install_at/last_error/last_server_url` 与
+   `failure_reason/log_excerpt/dispatched_at/finished_at` 翻译后仍带默认值；
+2. 省略这些列的 INSERT（SQLite 时代写法）在 MySQL 上不再 1364；
+3. install.py 显式补列后的 INSERT 同样可落库。
+
+本机演练（conftest 会清空 DEVOPS_DB_* 防误连生产库，故用独立变量名）：
+    GRAPE_GATE_TEST=1 GRAPE_MYSQL_HOST=<host> GRAPE_MYSQL_USER=root \\
+    GRAPE_MYSQL_PASSWORD=<pw> python -m pytest tests/api/test_issue_6679_mysql_install_pool_defaults.py -q
+"""
+from __future__ import annotations
+
+import os
+
+import pytest
+
+_GRAPE_GATE_TEST = os.environ.get("GRAPE_GATE_TEST", "") == "1"
+
+pytestmark = pytest.mark.skipif(
+    not _GRAPE_GATE_TEST,
+    reason="MySQL 演练用例：需 GRAPE_GATE_TEST=1（CI 默认无 MySQL）")
+
+
+def _connect(db=None):
+    import pymysql
+
+    return pymysql.connect(
+        host=os.environ.get("GRAPE_MYSQL_HOST", "127.0.0.1"),
+        port=int(os.environ.get("GRAPE_MYSQL_PORT", "3306")),
+        user=os.environ.get("GRAPE_MYSQL_USER", "root"),
+        password=os.environ.get("GRAPE_MYSQL_PASSWORD", "") or None,
+        database=db, charset="utf8mb4", autocommit=True)
+
+
+@pytest.fixture()
+def scratch_db():
+    name = os.environ.get("GRAPE_GATE_TEST_DB", "grape_gate_test") + "_i6679"
+    root = _connect()
+    with root.cursor() as c:
+        c.execute(f"DROP DATABASE IF EXISTS {name}")
+        c.execute(f"CREATE DATABASE {name}")
+    root.close()
+
+    from src.domains.mgmt.schema_ddl import _INSTALL_HOSTS_DDL, _INSTALL_RECORDS_DDL
+    from src.kernel.mysql_compat import translate_sql
+
+    conn = _connect(name)
+    with conn.cursor() as c:
+        c.execute("SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+        c.execute(translate_sql(_INSTALL_HOSTS_DDL))
+        c.execute(translate_sql(_INSTALL_RECORDS_DDL))
+    yield conn
+    conn.close()
+
+
+def _column_defaults(conn, table):
+    with conn.cursor() as c:
+        c.execute(
+            "SELECT COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
+        return {row[0]: (row[1], row[2]) for row in c.fetchall()}
+
+
+def test_install_host_text_columns_have_defaults(scratch_db):
+    cols = _column_defaults(scratch_db, "grape_t_install_hosts")
+    for col in ("platform", "last_install_at", "last_error", "last_server_url"):
+        default, nullable = cols[col]
+        assert nullable == "NO", (col, cols[col])
+        assert default is not None, (col, cols[col])
+
+
+def test_install_records_text_columns_have_defaults(scratch_db):
+    cols = _column_defaults(scratch_db, "grape_t_install_records")
+    for col in ("failure_reason", "log_excerpt", "dispatched_at", "finished_at"):
+        default, nullable = cols[col]
+        assert nullable == "NO", (col, cols[col])
+        assert default is not None, (col, cols[col])
+
+
+def test_host_insert_omitting_defaulted_columns_succeeds(scratch_db):
+    """省略列的 INSERT（修复前 install.py 的写法）在严格模式下不再 1364。"""
+    with scratch_db.cursor() as c:
+        c.execute(
+            "INSERT INTO grape_t_install_hosts (id, name, credential_id, max_instances) "
+            "VALUES ('h1', 'host-1', 0, 1)")
+        c.execute("SELECT platform, last_install_at, last_error, last_server_url "
+                  "FROM grape_t_install_hosts WHERE id='h1'")
+        assert c.fetchone() == ("devbox", "", "", "")
+
+
+def test_host_insert_with_explicit_columns_succeeds(scratch_db):
+    with scratch_db.cursor() as c:
+        c.execute(
+            "INSERT INTO grape_t_install_hosts "
+            "(id, name, credential_id, max_instances, platform, "
+            "last_install_at, last_error, last_server_url) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            ("h2", "host-2", 0, 1, "devbox", "", "", ""))
+
+
+def test_record_insert_omitting_defaulted_columns_succeeds(scratch_db):
+    with scratch_db.cursor() as c:
+        c.execute(
+            "INSERT INTO grape_t_install_records "
+            "(id, owner_name, host_id, credential_id, token_cipher, device_name, status) "
+            "VALUES ('r1','o', 'h1', 0, 'x', 'dev', 'pending')")
+        c.execute("SELECT failure_reason, log_excerpt, dispatched_at, finished_at "
+                  "FROM grape_t_install_records WHERE id='r1'")
+        assert c.fetchone() == ("", "", "", "")
