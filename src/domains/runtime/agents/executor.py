@@ -4061,10 +4061,10 @@ _dispatch_execution = dispatch_execution
 async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
                                    session_id="", label="", max_exec_seconds=600,
                                    use_session_id=""):
-    """异步桥接：在线程池中消费 dispatch_execution 同步生成器，逐事件 yield。
+    """异步桥接：后台线程跑 dispatch_execution 同步生成器，事件经队列回到事件循环。
 
-    和 agent.py 的 _stream_runtime_async 同理——同步生成器的 readline() 阻塞
-    移到后台线程，事件循环持续调度 claim/heartbeat。
+    同步生成器的 readline() 阻塞移到后台线程，事件循环持续调度 claim/heartbeat；
+    消费端 await 队列，任务取消即传播到本生成器，不靠超时轮询。
 
     Args:
         sandbox: 已 __enter__ 的 CloudSandbox 实例
@@ -4079,17 +4079,23 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
     Yields:
         tuple[str, Any]: 事件类型 + 数据
     """
-    import queue as _queue
-    import threading as _threading
     import asyncio
-    from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
-    q: _queue.Queue = _queue.Queue(maxsize=256)
+    import threading as _threading
+
+    class _ProducerClosed(Exception):
+        """消费端已退出，生产者不必再投递事件。"""
+
+    _loop = asyncio.get_running_loop()
+    # 生产者线程 → 事件循环的事件桥。put 经 run_coroutine_threadsafe 阻塞回压，消费端
+    # await 队列即可随任务取消，不占默认线程池、也无超时节律可轮询。
+    q: "asyncio.Queue" = asyncio.Queue(maxsize=256)
     sentinel = object()
-    # 阻塞 get 用独立单线程执行器：把每个活跃流的等待线程与 claim 的
-    # asyncio.to_thread 默认池隔离，避免 max_concurrent 高时挤占 claim 的 DB 工作。
-    _consumer_pool = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="dispatch-q")
-    # 超时只决定回到循环检查父任务取消/健康状态的节律，不影响事件到达后的即时性。
-    _GET_TIMEOUT_SECONDS = 1.0
+    _closed = _threading.Event()
+
+    def _put(item) -> None:
+        if _closed.is_set():
+            raise _ProducerClosed
+        asyncio.run_coroutine_threadsafe(q.put(item), _loop).result(timeout=30)
 
     def _produce():
         try:
@@ -4099,26 +4105,31 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
                 max_exec_seconds=max_exec_seconds,
                 use_session_id=use_session_id,
             ):
-                q.put(evt, timeout=30)  # 阻塞 put，30s 超时（不 busy-wait）
+                _put(evt)
+        except _ProducerClosed:
+            pass
         except Exception as e:
             log.warning(f"dispatch_execution producer error: {e}")
-            q.put(("error", str(e)))
+            try:
+                _put(("error", str(e)))
+            except Exception:
+                pass
         finally:
-            q.put(sentinel)
+            try:
+                _put(sentinel)
+            except Exception:
+                pass
 
     _t = _threading.Thread(target=_produce, daemon=True)
     _t.start()
-    _loop = asyncio.get_running_loop()
     try:
         while True:
-            # 队列阻塞等待；超时后回到循环检查父任务是否已取消。
-            try:
-                evt = await _loop.run_in_executor(
-                    _consumer_pool, q.get, True, _GET_TIMEOUT_SECONDS)
-            except _queue.Empty:
-                continue
+            evt = await q.get()
             if evt is sentinel:
                 break
             yield evt
     finally:
-        _consumer_pool.shutdown(wait=False)
+        # 消费端提前退出：排空队列，唤醒阻塞在回压 put 上的生产者，下一条事件即退出。
+        _closed.set()
+        while not q.empty():
+            q.get_nowait()

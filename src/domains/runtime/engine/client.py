@@ -19,10 +19,11 @@ log = logging.getLogger("devops-bot")
 _DEFAULT_RETRY_JITTER = 0.2
 _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
-# Issue #7186：长轮询请求超时相对 hold 的余量；连接建立上限（短连接不随 long-poll 拉长）。
-# 10s 余量覆盖服务端 recheck 尾延迟与 db_lock 排队；<undecided: 单轮 hold 尾延迟分布实测>。
-_CLAIM_TIMEOUT_GRACE_SECONDS = 10.0
+# Issue #7186：长轮询请求总超时 = hold + 余量；连接建立上限（短连接不随 long-poll 拉长）。
+# 余量取连接建立上限（_ensure_session/_heartbeat_session 的 connect=10）：hold 到期后
+# 服务端还须完成最后一次队列查询并回包，一次往返按一个建连上限计。
 _CONNECT_TIMEOUT_CAP_SECONDS = 10.0
+_CLAIM_TIMEOUT_GRACE_SECONDS = _CONNECT_TIMEOUT_CAP_SECONDS
 
 
 def _timeout_kwargs(request_timeout: float | None) -> dict:

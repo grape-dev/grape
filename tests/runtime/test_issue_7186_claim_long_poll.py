@@ -1,10 +1,11 @@
 """Issue #7186：claim 长轮询、云沙箱工作区复用、队列阻塞消费的行为守卫。
 
 - R1：空转窗口内 claim 请求数受控，wait_seconds 缺省 0 兼容旧 worker；
-- R2：同一 repo 增量 fetch 更新既有工作区，origin 不符时重建；
-- R3：队列消费走阻塞 get，无忙轮询。
+- R2：同一 repo 增量 fetch 更新既有工作区，origin 不符时重建，未推送提交保留；
+- R3：队列消费走事件循环直连，取消即传播。
 """
 import asyncio
+import gc
 import os
 import subprocess
 
@@ -201,6 +202,12 @@ def _git(cwd, *args):
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
+def _git_out(cwd, *args):
+    proc = subprocess.run(["git", *args], cwd=cwd, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
 def _seed_bare_repo(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
@@ -362,18 +369,44 @@ def test_same_repo_clone_is_serialized():
     assert peak == 1, "同 repo 的 clone 必须串行"
 
 
-def test_repo_clone_lock_is_stable_and_bounded():
+def test_repo_clone_lock_is_stable_and_reclaimed():
     assert devbox_mod._repo_clone_lock("gitcode:o/r") is \
         devbox_mod._repo_clone_lock("gitcode:o/r"), "同一 repo_key 必须复用同一把锁"
-    locks = {id(devbox_mod._repo_clone_lock(f"gitcode:o/r{i}")) for i in range(1000)}
-    assert len(locks) <= devbox_mod._REPO_CLONE_LOCK_BUCKETS, "锁对象数量必须有界"
+    for i in range(1000):
+        devbox_mod._repo_clone_lock(f"gitcode:o/r{i}")
+    gc.collect()
+    assert len(devbox_mod._REPO_CLONE_LOCKS) < 1000, "无引用的锁条目必须被回收"
+
+
+def test_unpushed_local_commit_is_kept(tmp_path):
+    bare = _seed_bare_repo(tmp_path)
+    box = _LocalRepoBox(str(bare), tmp_path / "work" / "repo", tmp_path / "home")
+    box._clone_repo()
+    readme = os.path.join(box._REPO_DIR, "README.md")
+    with open(readme, "w", encoding="utf-8") as fh:
+        fh.write("local commit\n")
+    _git(box._REPO_DIR, "commit", "-q", "-am", "local")
+    local_head = _git_out(box._REPO_DIR, "rev-parse", "HEAD")
+
+    src = tmp_path / "src"
+    (src / "README.md").write_text("remote\n", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "remote")
+    _git(src, "push", "-q", str(bare), "main")
+
+    box.commands.clear()
+    box._clone_repo()
+    assert _git_out(box._REPO_DIR, "rev-parse", "HEAD") == local_head, \
+        "已提交未推送的本地提交必须保留"
+    joined = "\n".join(box.commands)
+    assert " fetch --depth 1 --prune " not in joined, "存在未推送提交时不得切换分支"
+    assert "rm -rf " not in joined
 
 
 # ---------------------------------------------------------------------------
-# R3 · 队列阻塞消费，无 sleep 忙轮询
+# R3 · 队列消费走事件循环直连，取消即传播
 # ---------------------------------------------------------------------------
 
-def test_dispatch_async_uses_blocking_get(monkeypatch):
+def test_dispatch_async_streams_events_in_order(monkeypatch):
     def _fake_dispatch(*args, **kwargs):
         yield ("text", "a")
         yield ("done", {"exit_code": 0, "text": "ok"})
@@ -387,27 +420,29 @@ def test_dispatch_async_uses_blocking_get(monkeypatch):
             events.append(evt)
         return events
 
-    events = asyncio.run(_run())
-    assert events == [("text", "a"), ("done", {"exit_code": 0, "text": "ok"})]
+    assert asyncio.run(_run()) == [("text", "a"), ("done", {"exit_code": 0, "text": "ok"})]
 
-    import queue as queue_mod
-    get_calls = []
-    _orig_get = queue_mod.Queue.get
 
-    def _recording_get(self, block=True, timeout=None):
-        get_calls.append((block, timeout))
-        return _orig_get(self, block=block, timeout=timeout)
+def test_dispatch_async_close_does_not_wait_for_poll_timeout(monkeypatch):
+    import threading
+    import time
 
-    monkeypatch.setattr(queue_mod.Queue, "get", _recording_get)
+    def _slow_dispatch(*args, **kwargs):
+        yield ("text", "a")
+        time.sleep(5)
+        yield ("done", {})
 
-    async def _run_recorded():
-        result = []
-        async for evt in executor_mod.dispatch_execution_async(
-                object(), object(), "prompt", "/tmp", {}):
-            result.append(evt)
-        return result
+    monkeypatch.setattr(executor_mod, "dispatch_execution", _slow_dispatch)
 
-    asyncio.run(_run_recorded())
-    assert get_calls, "消费路径必须走阻塞 get"
-    assert all(block is True and timeout is not None for block, timeout in get_calls), \
-        "队列消费必须是阻塞 get(timeout=)，不能是 get_nowait 忙轮询"
+    async def _run():
+        agen = executor_mod.dispatch_execution_async(
+            object(), object(), "prompt", "/tmp", {})
+        first = await agen.__anext__()
+        _t0 = time.monotonic()
+        await agen.aclose()
+        return first, time.monotonic() - _t0
+
+    first, close_seconds = asyncio.run(_run())
+    assert first == ("text", "a")
+    assert close_seconds < 1.0, "消费端退出必须立即返回，不等生产者的阻塞 put 或轮询超时"
+    assert not any(t.name.startswith("dispatch-q") for t in threading.enumerate())

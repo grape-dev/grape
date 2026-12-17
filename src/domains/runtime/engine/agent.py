@@ -5397,9 +5397,9 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None
         await asyncio.sleep(interval)
 
 
-# Issue #7186：空转时把 claim 节奏放慢到该上限。服务端 hold 已把一轮阻塞到 30s；
-# 无 hold（多引擎/关闭/旧服务端立即返回）时客户端退避也按此节律起步——两者都让
-# 60s 空转窗口只发出 2 次请求，相对 3s 轮询基线（20 次）下降 10 倍。
+# Issue #7186：空转时把 claim 节奏放慢到该上限 = 业务允许的最坏领取延迟（Spec R4：30s）。
+# 服务端 hold 已把一轮阻塞到 30s；无 hold（多引擎/关闭/旧服务端立即返回）时客户端退避
+# 也按此节律起步——两者都让 60s 空转窗口只发出 2 次请求，相对 3s 轮询基线（20 次）降 10 倍。
 CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
 
 

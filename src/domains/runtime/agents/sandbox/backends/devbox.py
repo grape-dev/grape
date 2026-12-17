@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 import time
-import zlib
+import weakref
 from typing import Any, Callable, Iterator
 
 from ..types import (
@@ -22,13 +22,12 @@ from .api import TransportError, TransportTimeout, TransportClosed, coerce_provi
 log = logging.getLogger(__name__)
 
 # Issue #7186：同 repo 的工作区更新/克隆串行化——两个任务在同一工作区互踩的代价
-# 高于少量排队。固定分桶避免长驻 worker 的锁表随 repo 数无界增长；哈希碰撞只导致
-# 不同 repo 偶发排队，不影响正确性。
-_REPO_CLONE_LOCK_BUCKETS = 64
-_REPO_CLONE_LOCKS = tuple(threading.Lock() for _ in range(_REPO_CLONE_LOCK_BUCKETS))
+# 高于少量排队。锁按 repo_key 弱引用持有：有等待者的 key 复用同一把锁，队列排空后
+# 条目随最后一个引用消失，长驻 worker 的锁表不随处理过的 repo 数增长。
+_REPO_CLONE_LOCKS: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+    weakref.WeakValueDictionary())
+_REPO_CLONE_LOCKS_GUARD = threading.Lock()
 
-# 分支切换沿用浅克隆的首任务路径量级；<undecided: 大仓库 checkout 耗时分布实测>。
-_CHECKOUT_TIMEOUT_SECONDS = 60
 _GIT_ASKPASS_SCRIPT = (
     '#!/bin/sh\ncase "$1" in\nUsername*) echo "$GIT_BOT_USERNAME";; \n'
     'Password*) echo "$GIT_BOT_TOKEN";; \nesac\n'
@@ -36,7 +35,12 @@ _GIT_ASKPASS_SCRIPT = (
 
 
 def _repo_clone_lock(key: str) -> threading.Lock:
-    return _REPO_CLONE_LOCKS[zlib.crc32(key.encode("utf-8")) % _REPO_CLONE_LOCK_BUCKETS]
+    with _REPO_CLONE_LOCKS_GUARD:
+        lock = _REPO_CLONE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_CLONE_LOCKS[key] = lock
+        return lock
 
 
 class DevBoxSandbox(CloudSandboxBase):
@@ -313,8 +317,10 @@ class DevBoxSandbox(CloudSandboxBase):
 
         reset --hard 只能在工作树干净时执行：接管/回连同一沙箱时，工作区可能带
         agent 未提交的成果，抹掉即不可逆。无目标分支时也不更新——空 refspec 的
-        fetch 加 reset FETCH_HEAD 会落到远端默认分支，非本任务分支。这两种情况
-        都保留现有工作区（kept），由调用方记录并继续。
+        fetch 加 reset FETCH_HEAD 会落到远端默认分支，非本任务分支。干净工作树
+        但本地分支领先任一远端分支时同样不更新——checkout -B 会把那些已提交未
+        推送的成果移出分支指针，沙箱收尾后只剩 reflog。以上都保留现有工作区
+        （kept），由调用方记录并继续。
         """
         import shlex as _shlex
         if not self._work_branch:
@@ -326,6 +332,12 @@ class DevBoxSandbox(CloudSandboxBase):
         if _st_ec != 0 or _st_out.strip():
             log.warning("[devbox] workspace has local changes; keep it without update "
                         "to preserve uncommitted work")
+            return "kept"
+        _ahead_ec, _ahead_out = self.run_cmd(
+            f"git -C {_repo} rev-list --count HEAD --not --remotes 2>/dev/null", timeout=30)
+        if _ahead_ec != 0 or _ahead_out.strip() not in ("", "0"):
+            log.warning("[devbox] workspace has unpushed commits; keep it without update "
+                        "to preserve them")
             return "kept"
         if not self._workspace_origin_matches():
             # 固定工作区跨 repo 复用：origin 指向别的仓库时，同名分支会拉进旧仓库内容。
@@ -351,7 +363,8 @@ class DevBoxSandbox(CloudSandboxBase):
 
         浅克隆必须带 --depth 1，缺了会把全部历史拉回来（比重建还慢）。
         checkout -B 已把分支与工作树重置到 FETCH_HEAD，无需再 reset。
-        调用方保证工作树干净。返回 False 表示 fetch/切换失败，由调用方决定回退。
+        调用方保证工作树干净且本地分支不领先远端。返回 False 表示 fetch/切换失败，
+        由调用方决定回退。
         """
         import shlex as _shlex
         _repo = _shlex.quote(self._REPO_DIR)
@@ -369,7 +382,9 @@ class DevBoxSandbox(CloudSandboxBase):
         _co_ec, _co_out = self.run_cmd(
             f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_repo} "
             f"checkout -B {_branch} FETCH_HEAD 2>&1",
-            timeout=_CHECKOUT_TIMEOUT_SECONDS, envs=_envs,
+            # 切换紧接 fetch，沿用同一份 git 窗口（git_limits 单一事实源）：单列一个更短的
+            # 上限在大仓库上会先超时，随后落到调用方的清理重建路径，同一沙箱反复重建。
+            timeout=resolve_clone_timeout(), envs=_envs,
         )
         if _co_ec != 0:
             log.warning(f"[devbox] git checkout failed exit={_co_ec} output={_co_out[:200]}")
