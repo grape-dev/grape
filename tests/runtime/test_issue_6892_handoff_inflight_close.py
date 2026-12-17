@@ -352,3 +352,31 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
         assert len(blocked) == 3, results
         inflight = _inflight_issue_nodes("310")
         assert len(inflight) == 1, inflight
+
+
+class TestGuardedOkDispatch(A2AGuardTestBase):
+    """门禁放行（kind=ok）时 value 是事件 seq（int），须按 seq 而非 dict 消费。"""
+
+    def setup_method(self, method):
+        _clean_6892()
+
+    def teardown_method(self, method):
+        _clean_6892()
+        super().teardown_method()
+
+    def test_guarded_ok_path_dispatches_event(self, monkeypatch):
+        _patch_engine_ok(monkeypatch)
+        client = self._setup()
+        _seed_issue("320", SOURCE_SCENE)
+        _seed_scene(SOURCE_SCENE, [{"id": "issue", "skill": "implementation"}])
+
+        resp = client.post("/api/a2a", json={
+            "agent": "issue",
+            "payload": {"repository": REPO_FULL, "account": "owner/repo",
+                        "issue_number": "320",
+                        "context": "guarded ok path"}})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data.get("handoff_result") == "ok", data
+        assert int(data.get("seq") or 0) > 0, data
+        assert _inflight_issue_nodes("320"), "门禁放行必须落事件并派发"
