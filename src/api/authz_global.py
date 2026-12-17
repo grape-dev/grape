@@ -427,6 +427,10 @@ def install(app) -> None:
 
             user = get_current_user_or_api_key_or_admin(request)
             subject, actor, credential = subject_for(user)
+            # worker/session token 的仓库范围由 session_repo_scope 校验；其
+            # agent:<session_key> 主体不在 authz 主体表中，不能交给全局 PEP 判。
+            if str(user.get("auth_type") or "") == "session_token":
+                return await call_next(request)
             scope = _scope(entry, params, user)
             if not scope:
                 return await call_next(request)
