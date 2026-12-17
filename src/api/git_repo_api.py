@@ -2612,16 +2612,15 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # 子串（排障/既有断言可读），状态码与 error_code 语义零变更（#549/#558/#4351）。
         # #6026 账号安全拦截已自带 action/retryable，不再叠加 token_resolve recovery。
         if e.status_code in (401, 403) and not _security_blocked:
+            # 恢复指引**只有一条生成路径**：auth_failure_recovery 按 credential_source 分流
+            # （403×user → 「补本人账号的仓库读权限 / 换绑有权限的本人账号」；401×user 由下面
+            # 的既有分支复用 message），不再在本层单独覆盖 recovery（#7347 复审 CS1-18）。
+            # provider 前缀统一取用户可见的平台名，与 token_error 的文案口径同源。
+            from src.domains.runtime.vcs.token_error import platform_display_name
             _auth_fields = auth_failure_fields(
-                e.status_code, e.message or str(e), provider_name=provider,
+                e.status_code, e.message or str(e),
+                provider_name=platform_display_name(provider),
                 credential_source=_cred_source)
-            if (e.status_code == 403 and _cred_source == "user"
-                    and _auth_fields.get("failure_layer") == CredentialFailureLayer.TOKEN_RESOLVE.value):
-                # 403×user 处置是「补本人账号的仓库读权限 / 换绑有权限的本人账号」，与 401 的
-                # 「重新登录」不是一句话；文案由 token_error 与 401 生成器共用同一来源（#7347）。
-                # 只在解析层覆盖：通道层（vcs_proxy）拒绝换用户凭据无益，指引不能换成用户文案。
-                from src.domains.runtime.vcs.token_error import user_token_permission_denied_msg
-                _auth_fields["recovery"] = user_token_permission_denied_msg(provider)
             _detail.update(_auth_fields)
             if e.status_code == 401 and _cred_source == "user":
                 # 用户本人凭据 401 的处置是重新登录/绑定本人账号（#4411）；token_resolve

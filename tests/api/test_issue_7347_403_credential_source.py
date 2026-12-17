@@ -98,3 +98,35 @@ def test_401_user_credential_keeps_login_recovery(monkeypatch):
     assert detail["recovery"] == detail["message"]
     assert "登录已失效" in detail["message"]
     assert "无读权限" not in detail["message"], "401 是登录失效，不是权限不足"
+
+
+def test_recovery_has_single_generator_and_display_prefix(monkeypatch):
+    """CS1-18（#7347 复审）：恢复指引只有一条生成路径，前缀统一为用户可见平台名。
+
+    此前 403×user 的 recovery 先由 ``auth_failure_fields`` 生成、又被
+    ``user_token_permission_denied_msg`` 覆盖，两条路径各自拼前缀（provider 原文 vs
+    平台显示名），日后必然分叉。现在 401/403 的 recovery 一律由
+    ``auth_failure_recovery`` 产出，前缀为平台显示名。
+    """
+    from src.kernel.credential_errors import (
+        CredentialFailureLayer, auth_failure_recovery)
+    from src.domains.runtime.vcs import token_error as te
+
+    assert not hasattr(te, "user_token_permission_denied_msg"), \
+        "并行的第二个文案生成器必须删掉，避免两处口径分叉"
+
+    _wire_upstream(monkeypatch, 403, "UN_KNOW 403 Forbidden - Unauthorized access")
+    with pytest.raises(HTTPException) as ei:
+        _call(gra._IdentToken("user_pat", _IDENT, "user"))
+    user_detail = ei.value.detail
+    assert user_detail["recovery"] == auth_failure_recovery(
+        CredentialFailureLayer.TOKEN_RESOLVE.value, "Gitee", credential_source="user")
+
+    _wire_upstream(monkeypatch, 403, "403 Forbidden - Unauthorized access")
+    with pytest.raises(HTTPException) as ei2:
+        _call(gra._IdentToken("bot_tok", _IDENT, "bot"))
+    bot_detail = ei2.value.detail
+    assert bot_detail["recovery"] == auth_failure_recovery(
+        CredentialFailureLayer.TOKEN_RESOLVE.value, "Gitee")
+    assert bot_detail["recovery"].startswith("Gitee: "), \
+        "前缀必须是平台显示名，不是 provider 原文（gitee:）"

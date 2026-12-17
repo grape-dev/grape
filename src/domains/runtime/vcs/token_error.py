@@ -26,22 +26,6 @@ def user_token_invalid_msg(provider: str) -> str:
     return f"您的 {_name} 登录已失效，请重新绑定/登录 {_name} 后重试"
 
 
-def user_token_permission_denied_msg(provider: str) -> str:
-    """用户本人凭据被上游 403 拒绝（Issue #7347）。
-
-    与 `user_token_invalid_msg` 分开：401 是登录失效（重新登录/绑定）；403 是身份有效但
-    对目标仓无权限（补成员/读权限，或换绑有权限的本人账号）。403 套用「登录已失效」会把
-    人带向重新登录，而重新登录并不能补上仓库读权限。文案正文仍取自
-    `credential_errors.TOKEN_RESOLVE_RECOVERY_BY_SOURCE["user"]`，平台名在此拼装，
-    与失败层恢复指引同源。
-    """
-    from src.kernel.credential_errors import (
-        CredentialFailureLayer, auth_failure_recovery)
-    return auth_failure_recovery(
-        CredentialFailureLayer.TOKEN_RESOLVE.value, platform_display_name(provider),
-        credential_source="user")
-
-
 def bot_token_missing_msg(provider: str) -> str:
     _name = platform_display_name(provider)
     return f"仓库 {_name} Bot Token 未配置" if _name else "仓库 Bot Token 未配置"
