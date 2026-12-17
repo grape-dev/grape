@@ -350,3 +350,111 @@ def test_github_pat_still_resolved_first_but_marked(monkeypatch):
     tok = deps.get_user_token_for("bob", user_id="7", provider="github")
     assert str(tok) == _PAT                      # 解析结果与改动前一致
     assert getattr(tok, "credential_kind", "") == "pat"
+
+
+# ---------- ⑥ 回落单入口（架构守护 A8）与指标（架构守护 A13） ----------
+
+def test_fallback_records_metrics_ok_and_failed(monkeypatch):
+    """A13：命中与失败各记一次计数——静默兜底必须在 /metrics 上可观测。"""
+    from src.kernel import pat_fallback_metrics as pfm
+    seen: list[str] = []
+    monkeypatch.setattr(pfm, "record", lambda outcome: seen.append(outcome))
+
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    assert seen == ["ok"]
+
+    seen.clear()
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(404, '{}')])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    assert seen == ["failed"]
+
+
+def test_fallback_metric_is_registered_and_scrapable():
+    """A13：收集器注册后 /metrics 上能看到 ok / failed 两条序列。"""
+    from prometheus_client import CollectorRegistry, generate_latest
+    from src.kernel import pat_fallback_metrics as pfm
+
+    reg = CollectorRegistry()
+    assert pfm.install(reg) is True
+    assert pfm.install(reg) is False, "同一 registry 重复 install 必须幂等"
+    pfm.record("ok")
+    pfm.record("failed")
+    text = generate_latest(reg).decode()
+    assert 'grape_pat_403_oauth_fallback_total{outcome="ok"}' in text
+    assert 'grape_pat_403_oauth_fallback_total{outcome="failed"}' in text
+
+
+def test_form_channel_goes_through_shared_fallback_entry(monkeypatch):
+    """守架构守护 A8「回落单一入口」：form 通道不再自带一份回落实现。
+
+    注意本用例断言的是**结构约束**（共享入口的存在与其被复用），不是用户可见行为回归；
+    用户可见行为由 `test_form_channel_rebuilt_error_keeps_upstream_headers` 与
+    `test_req_retry_failure_keeps_error_identical_to_plain_token` 等用例覆盖。
+    """
+    from src.domains.mgmt.public import gitcode_req_form
+
+    monkeypatch.setattr(rm, "retry_pat_scope_403",
+                        lambda method, url, token, resp, send: {"from_shared_entry": True})
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    out = gitcode_req_form("POST", "https://gitcode.com/api/v5/repos/o/r/labels",
+                           _pat_token(), {"name": "bug"})
+    assert out == {"from_shared_entry": True}
+    assert len(fake.calls) == 1, "共享入口负责重试，通道本身不再二次发请求"
+
+
+def test_form_channel_rebuilt_error_keeps_upstream_headers(monkeypatch):
+    """A8：form 侧重抛的原始 403 必须和 JSON 侧一样带上响应头（request-id 留证）。"""
+    from src.domains.mgmt.public import gitcode_req_form
+
+    first = _Resp(403, _ACCESS_DENIED)
+    first.headers = {"X-Request-Id": "rid-7347"}
+    fake = _FakeRequests([first, _Resp(444, '{}')])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        gitcode_req_form("POST", "https://gitcode.com/api/v5/repos/o/r/labels",
+                         _pat_token(), {"name": "bug"})
+    assert ei.value.status_code == 403
+    assert "UN_KNOW" in str(ei.value.message)
+    assert (ei.value.headers or {}).get("X-Request-Id") == "rid-7347"
+
+
+def test_shared_entry_is_the_only_judgement_site(monkeypatch):
+    """守架构守护 A8「回落单一入口」：判据只在共享入口调用一次。
+
+    同上：这是结构约束用例（spy 统计判据调用次数），共享入口签名或内部布局调整时它可能
+    需要同步更新，不应被读成行为回归信号。
+    """
+    from src.domains.mgmt.public import gitcode_req_form
+
+    hits: list[int] = []
+    _orig = rm.pat_403_fallback_token
+
+    def _spy(token, status_code, message):
+        hits.append(status_code)
+        return _orig(token, status_code, message)
+
+    monkeypatch.setattr(rm, "pat_403_fallback_token", _spy)
+
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(201, '{"id":1}', {"id": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    gitcode_req_form("POST", "https://gitcode.com/api/v5/repos/o/r/labels",
+                     _pat_token(), {"name": "bug"})
+
+    assert hits == [403, 403], "每个通道各判一次，判据实现只有一份"
+
+
+def test_guard_chinese_unauthorized_requires_403_marker(monkeypatch):
+    """CS3-08：裸「未授权」不算匿名签名，必须同时带 403 才回落（避免误判真实权限不足）。"""
+    from src.domains.mgmt.user.repo_manager import pat_403_fallback_token
+
+    assert pat_403_fallback_token(_pat_token(), 403, "未授权，请联系管理员开通权限") == ""
+    assert pat_403_fallback_token(_pat_token(), 403, "403 未授权访问") == _OAUTH

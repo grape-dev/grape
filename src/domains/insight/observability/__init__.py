@@ -242,6 +242,13 @@ _install_user_attribution_metrics(registry)
 from src.kernel.credential_health_metrics import install as _install_credential_health_metrics
 
 _install_credential_health_metrics(registry)
+# Issue #7347（架构守护 A13）：PAT 403 → 同用户 OAuth 回落指标
+# （grape_pat_403_oauth_fallback_total{outcome}）。该回落是静默兜底——命中时错误码不变、
+# 换凭据再打一次上游、成功即把 403 吞成 200；审计行走异步队列且会丢最旧、只能到用户级，
+# 既有 credential_health 计数器又不覆盖 vcs 读路径，于是「是否真在生效」在 /metrics 上不可见。
+from src.kernel.pat_fallback_metrics import install as _install_pat_fallback_metrics
+
+_install_pat_fallback_metrics(registry)
 # Issue #6849：CloudWAF 拦截环境阻断指标（grape_waf_blocked_total{status,source}）——
 # 418 此前被上报降级层当批次级失败拆批后静默 dropped，/metrics 上没有该失败类别；
 # 收集器定义在 kernel，这里注册进本模块 registry，deploy/alerts.yml 的

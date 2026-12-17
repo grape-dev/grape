@@ -112,6 +112,9 @@ def test_recovery_has_single_generator_and_display_prefix(monkeypatch):
         CredentialFailureLayer, auth_failure_recovery)
     from src.domains.runtime.vcs import token_error as te
 
+    # 设计约束守卫（不是公共契约）：本断言守的是「不得复活并行的第二个文案生成器」，
+    # 用户可见的正确性由紧接其后的两条 recovery 逐字等值断言保证；若将来确有别的用途需要
+    # 同名函数，改这一条即可。
     assert not hasattr(te, "user_token_permission_denied_msg"), \
         "并行的第二个文案生成器必须删掉，避免两处口径分叉"
 

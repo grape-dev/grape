@@ -979,12 +979,21 @@ class UserToken(str):
 
 
 def _resolve_oauth_token(username: str, user_id: str, provider: str) -> str:
-    """登录域 OAuth 令牌的**唯一**取用入口（含临近过期预刷新）。
+    """登录域 OAuth 令牌**带预刷新判定**的取用入口（``get_user_token_for`` 的唯一实现）。
 
     Issue #7347 复审 CS1-11：PAT 的 403 备用令牌与常规取用必须同一口径——早前 PAT 分支
     里直调 ``_get_oauth_token_from_identity``（只读库里的值，跳过预刷新判断），与 OAuth
-    分支形成了两处「怎么取 OAuth 令牌」的实现。现收敛为一处：常规取用、PAT 403 回落、
-    以及后续任何需要「这个用户的登录令牌」的地方，都只是本函数的结果。
+    分支形成了两处「怎么取 OAuth 令牌」的实现。现在这两处合并为本函数：正常取用与
+    PAT 403 回落都只调它。
+
+    CS2-05 复审（表述收窄）：本函数**不是**全仓「唯一」的登录令牌读取点，历史上还有两处
+    刻意保留的例外，改动它们会动到既有契约，因此按原样说明而不硬并入：
+
+    - ``get_user_github_token``：GitHub 专用遗留符号，语义是「只读 external_identities，
+      不做预刷新、不回落凭据域 PAT」（D32 契约），需要预刷新时走 ``get_user_token_for``；
+    - ``_legacy_token_resolver``：由平台卡的 ``legacy_token_symbol`` 声明的遗留符号，
+      语义与 arch 基线一致——库里已有 token 且无 refresh_token 时直接返回，其余委托
+      ``get_user_token_for``。
     """
     import time as _time
     user_id = str(user_id or "").strip()

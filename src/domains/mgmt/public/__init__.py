@@ -8268,22 +8268,15 @@ def gitcode_req_form(method: str, url: str, token: str, data):
         headers["Authorization"] = f"Bearer {token}"
     resp = _impl._requests.request(method, url, data=data, headers=headers, timeout=30)
     if resp.status_code >= 400:
-        # Issue #7347：与 JSON 通道同口径——凭据域 PAT 无仓库作用域 403 时用同用户 OAuth 重试一次。
-        _alt = _impl.pat_403_fallback_token(token, resp.status_code, resp.text)
-        if _alt:
-            try:
-                _data = gitcode_req_form(method, url, _alt, data)
-            except Exception as _fe:  # noqa: BLE001 - 回落失败保持原 403 语义
-                # CS3-05 复审：form 通道的回落失败也要留痕，否则网络类异常会被吞成首个 403。
-                log.warning(f"pat_403_fallback_failed channel=form path={url.split('?', 1)[0]} "
-                            f"err={type(_fe).__name__} "
-                            f"status={getattr(_fe, 'status_code', '')} "
-                            f"user={getattr(token, 'user_id', '') or '-'}")
-                _impl._audit_pat_scope_fallback(token, url, ok=False)
-                raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
-            _impl._audit_pat_scope_fallback(token, url, ok=True)
-            return _data
-        raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
+        # Issue #7347：与 JSON 通道**同一个**回落入口（架构守护 A8）——判据、留痕、审计、
+        # 指标、异常重建都在 retry_pat_scope_403 里，这里只传本通道的发送回调。
+        _retried = _impl.retry_pat_scope_403(
+            method, url, token, resp,
+            lambda _t: gitcode_req_form(method, url, _t, data))
+        if _retried is not None:
+            return _retried
+        raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                    headers=getattr(resp, "headers", None))
     return resp.json() if resp.text.strip() else {}
 
 # ── 共享依赖层原语：token 刷新 / 凭据探测 / 组织上下文（2026-11-18）─────────
