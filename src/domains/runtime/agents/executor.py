@@ -762,6 +762,24 @@ class _StderrTailBuffer:
         return joined[-self.max_bytes:] if len(joined) > self.max_bytes else joined
 
 
+STDERR_LOG_HEAD_CHARS = 120
+STDERR_LOG_TAIL_CHARS = 800
+
+
+def stderr_log_excerpt(text: str, head: int = STDERR_LOG_HEAD_CHARS,
+                       tail: int = STDERR_LOG_TAIL_CHARS) -> str:
+    """失败日志保留 stderr 首尾：usage 头与真正的报错行同屏可见。
+
+    只取前 N 字符时，yargs 类引擎「Usage…」占满头部，末尾的
+    `Unknown argument: -…` 被切掉，失败归因看不到根因。超过 head+tail
+    时中间省略并标注删除量，避免日志体积无界。
+    """
+    s = text or ""
+    if len(s) <= head + tail:
+        return s
+    return f"{s[:head]}…[{len(s) - head - tail} chars omitted]…{s[-tail:]}"
+
+
 def _push_log_tail(tail: list, line: str):
     """维护引擎 stdout 遗言尾部缓冲：末 50 行 / 累计 4KB 截断。"""
     if not line:
@@ -2855,7 +2873,7 @@ def _run_once_terminal(_ctx, _completion_self_report=None, _diag=None, _exit_att
     # issue #416：stderr 尾巴（末尾 ≥2000B，崩溃栈在末尾），不再保头 500B
     stderr_output = _stderr_tail.text()
 
-    log.info(f"{label}{backend.name} done: exit={proc.returncode} text_len={len(full_text)} stderr={stderr_output[:120]!r}")
+    log.info(f"{label}{backend.name} done: exit={proc.returncode} text_len={len(full_text)} stderr={stderr_log_excerpt(stderr_output)!r}")
     _untrack_proc(proc)
 
     # codearts 方案E2: 杀掉 per-task codearts serve 子进程，释放内存

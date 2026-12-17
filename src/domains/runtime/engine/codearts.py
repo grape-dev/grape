@@ -201,6 +201,10 @@ class CodeArtsRuntime(AgentRuntime):
         if model:
             args.extend(["--model", model])
         if prompt:
+            # codearts 用 yargs 解析 argv，prompt 首字符为 `-` 时会被当作未知选项
+            # 打印 usage 后 exit=1。`--` 让其后 token 全部按位置参数处理；既有
+            # --format/--auto/--model 仍在它之前。
+            args.append("--")
             args.append(prompt)
         return args
 

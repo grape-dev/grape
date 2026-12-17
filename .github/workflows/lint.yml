@@ -839,6 +839,11 @@ jobs:
         # wrapper 把 prompt 拼进命令行会被 shell 引号吞掉/截断；本套件钉住 stdin 通道。
         run: |
           python -m pytest -q tests/runtime/test_issue_6738_opencode_wrapper_stdin.py
+      - name: "codearts argv prompt after -- terminator (issue #7086)"
+        # codearts 走 argv 直传，prompt 首字符 '-' 会被 yargs 当选项致 exit=1；
+        # 本套件钉住 `--` 终止符位置与 stderr 首尾保留（CI 逐文件白名单，无目录兜底）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7086_codearts_argv_dash_prompt.py
       - name: "Autopilot skill candidates SQL assembly (issue #6274)"
         # public 侧 SQL 拼装被改坏时会抛 unknown column；本套件是唯一命中面，
         # 未登记则 CI 零复算（架构守护 3.0 曾靠它抓到 조건 列表误插的 B1）。
