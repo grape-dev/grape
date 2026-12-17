@@ -212,7 +212,8 @@ def im_outbound_retry(out_track_id: str,
     """手动重发（#2261 C）：failed/expired → pending（消费者 ≤1s 接力重投）。"""
     from src.domains.runtime.public import outbox_get_row, outbox_requeue_for_retry
     row = outbox_get_row(out_track_id)
-    if not row:
+    visible = _visible_installation_ids(user)
+    if not row or str(row.get("installation_id") or "") not in visible:
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "outbox 行不存在", "out_track_id": out_track_id})
     if row.get("status") not in ("failed", "expired"):
@@ -264,9 +265,12 @@ def im_installations(
     lease_owners = _lease_connected_owners()
     connected = set(local_connected) | set(lease_owners)
     health_map = _channel_health_map()
+    visible = _visible_installation_ids(user)
     out = []
     for r in rows or []:
         inst_id, ctype, scope, owner, repo_key, config, status, updated = r
+        if str(inst_id or "") not in visible:
+            continue
         scope = str(scope or "user")
         if scope == "user":
             if uid and str(owner or "") not in ("", uid):
