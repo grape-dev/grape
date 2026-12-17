@@ -606,10 +606,9 @@ const DEFAULTS = {
   fail_engine: '执行引擎',
   fail_legacy_hint: '该事件为历史事件，未记录结构化失败原因；可查看下方处理记录与日志排查。',
   fail_actions: '建议操作',
-  fail_retryable_hint: '该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。',
-  fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。',
-  btn_fail_retry: '重试',
-  btn_contact_human: '联系人工',
+  fail_retryable_hint: '该失败为上游瞬时抖动（可重试），可在状态行点「重新派发」后再执行，无需修改代码或凭据。',
+  fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效；请点「一键反馈」上报，会连同任务与引擎上下文一并提交。',
+  btn_contact_human: '一键反馈',
   log_copy: '复制',
   log_copy_title: '复制日志',
   log_copied: '已复制',
@@ -1074,14 +1073,10 @@ const failReasonText = computed(() => {
       esc(t('fail_legacy_hint')) +
       '</div>'
   }
-  const retryLabel =
-    fi && fi.retryable === true ? t('btn_redispatch') : t('btn_fail_retry')
   html +=
     '<div style="margin-top:8px"><b>' +
     esc(t('fail_actions')) +
-    '：</b> <button class="bt bt-o bt-s" data-ev-act="failretry">' +
-    esc(retryLabel) +
-    '</button> <button class="bt bt-o bt-s" style="margin-left:4px" data-ev-act="failfeedback">' +
+    '：</b> <button class="bt bt-o bt-s" data-ev-act="failfeedback">' +
     esc(t('btn_contact_human')) +
     '</button></div>'
   html += '</div>'
@@ -1212,7 +1207,6 @@ function onInfoClick(ev) {
   else if (act === 'tasklog') openTaskLog(data.value.task.task_id, 'seq#' + data.value.seq)
   else if (act === 'inlinelog') openInlineLog(data.value.seq, 'seq#' + data.value.seq)
   else if (act === 'failtoggle') failExpanded.value = !failExpanded.value // Issue #494：失败原因展开/收起
-  else if (act === 'failretry') ((redispatch.open = true), (redispatch.seq = data.value.seq))
   else if (act === 'failfeedback') openFeedback()
 }
 // ── 折叠区块 ──
