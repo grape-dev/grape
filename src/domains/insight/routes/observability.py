@@ -157,7 +157,7 @@ def obs_alert_rule_threshold(
 def obs_alert_rule_notify(
     rule_id: int,
     channels: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
