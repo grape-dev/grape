@@ -27,6 +27,13 @@ log = logging.getLogger(__name__)
 _REPO_CLONE_LOCK_BUCKETS = 64
 _REPO_CLONE_LOCKS = tuple(threading.Lock() for _ in range(_REPO_CLONE_LOCK_BUCKETS))
 
+# 分支切换沿用浅克隆的首任务路径量级；<undecided: 大仓库 checkout 耗时分布实测>。
+_CHECKOUT_TIMEOUT_SECONDS = 60
+_GIT_ASKPASS_SCRIPT = (
+    '#!/bin/sh\ncase "$1" in\nUsername*) echo "$GIT_BOT_USERNAME";; \n'
+    'Password*) echo "$GIT_BOT_TOKEN";; \nesac\n'
+)
+
 
 def _repo_clone_lock(key: str) -> threading.Lock:
     return _REPO_CLONE_LOCKS[zlib.crc32(key.encode("utf-8")) % _REPO_CLONE_LOCK_BUCKETS]
@@ -262,6 +269,11 @@ class DevBoxSandbox(CloudSandboxBase):
         with _lock:
             self._clone_repo_locked()
 
+    def _ensure_git_askpass(self) -> None:
+        """fetch 与 clone 共用一份 askpass；接管/回连时 /tmp 可能已无此脚本。"""
+        self._sandbox.files.write("/tmp/_git_askpass.sh", _GIT_ASKPASS_SCRIPT)
+        self.run_cmd("chmod +x /tmp/_git_askpass.sh", timeout=5)
+
     def _clone_repo_locked(self) -> None:
         import shlex as _shlex
         # 已有工作区（接管/回连同一沙箱）走增量更新，避免重建整棵历史。
@@ -275,10 +287,7 @@ class DevBoxSandbox(CloudSandboxBase):
         # 写 GIT_ASKPASS 脚本——git 调用时从环境变量读用户名与 token（都不落脚本/命令行）
         # 用户名不能写死 "bot"：gitee 的 clone_auth=basic_password 要求真实账号名，
         # 由 executor 经 clone_endpoint.clone_username 派生后传进来（GIT_BOT_USERNAME）。
-        _askpass_script = '#!/bin/sh\ncase "$1" in\nUsername*) echo "$GIT_BOT_USERNAME";; \nPassword*) echo "$GIT_BOT_TOKEN";; \nesac\n'
-        self._sandbox.files.write("/tmp/_git_askpass.sh", _askpass_script)
-        # P1-1 修复：走 run_cmd（background=True + 重连），不走 cmds.run
-        self.run_cmd("chmod +x /tmp/_git_askpass.sh", timeout=5)
+        self._ensure_git_askpass()
         self.run_cmd(
             'git config --global user.name "Grape Bot" && '
             'git config --global user.email "bot@grape.local"',
@@ -318,6 +327,7 @@ class DevBoxSandbox(CloudSandboxBase):
             log.warning("[devbox] workspace has local changes; keep it without update "
                         "to preserve uncommitted work")
             return "kept"
+        self._ensure_git_askpass()
         if self._fetch_repo():
             log.info(f"[devbox] repo updated via shallow fetch at {self._REPO_DIR}")
             return "updated"
@@ -346,7 +356,7 @@ class DevBoxSandbox(CloudSandboxBase):
         _co_ec, _co_out = self.run_cmd(
             f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_repo} "
             f"checkout -B {_branch} FETCH_HEAD 2>&1",
-            timeout=60, envs=_envs,
+            timeout=_CHECKOUT_TIMEOUT_SECONDS, envs=_envs,
         )
         if _co_ec != 0:
             log.warning(f"[devbox] git checkout failed exit={_co_ec} output={_co_out[:200]}")

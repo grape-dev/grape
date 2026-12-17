@@ -20,6 +20,7 @@ _DEFAULT_RETRY_JITTER = 0.2
 _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
 # Issue #7186：长轮询请求超时相对 hold 的余量；连接建立上限（短连接不随 long-poll 拉长）。
+# 10s 余量覆盖服务端 recheck 尾延迟与 db_lock 排队；<undecided: 单轮 hold 尾延迟分布实测>。
 _CLAIM_TIMEOUT_GRACE_SECONDS = 10.0
 _CONNECT_TIMEOUT_CAP_SECONDS = 10.0
 

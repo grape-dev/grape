@@ -5398,11 +5398,14 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None
 
 
 # Issue #7186：空转退避上限。服务端支持 wait_seconds 时一轮 claim 已阻塞到 hold 到期，
-# 本轮耗时会吃掉退避；服务端不支持（立即返回空）时退避逐步放大到此上限，避免 3s 空转。
+# 本轮耗时会吃掉退避；服务端不支持（立即返回空）时退避逐步放大到此上限。
+# 30s 是 Spec R4 的约束解：60s 空转窗口内请求数相对 3s 轮询基线（20 次）下降 ≥10 倍。
 CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
 
 
 def _claim_wait_seconds_env() -> float:
+    # 默认 30s 与 CLAIM_IDLE_BACKOFF_MAX_SECONDS 同值：hold 与退避共同把空转请求
+    # 压到每分钟 2 次以内；0 关闭 hold，退回客户端退避。
     try:
         return max(0.0, float(os.environ.get("RUNTIME_CLAIM_WAIT_SECONDS", "30")))
     except (TypeError, ValueError):
@@ -5602,6 +5605,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         # Issue #7186：本轮耗时决定尾部还要不要补睡——服务端 hold 已消耗的时间不重复等待。
         _round_t0 = asyncio.get_running_loop().time()
         _claimed_any = False
+        # 满载跳过 claim 不是空转：退避会吃掉刚空出的并发槽，故与领取成功同样重置退避。
+        _capacity_skipped = False
         # 多引擎串行 claim 时逐个 hold 会把整轮拉长到 N×hold（排后面的引擎最坏等 N×hold）；
         # 单引擎多 tag 时逐 tag 再叠加 legacy claim 同样会 (N_tags+1)×hold。因此每轮只
         # 保留一份 hold 预算，且只用在所有 tag 非阻塞探测之后（真有任务时立即返回，
@@ -5635,6 +5640,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 # 就是悬空。闸门放在探活之后：满载期间仍逐轮上报 tag/健康，避免调度侧
                 # 以探活新鲜度误判本引擎不健康。节流日志避免每轮 poll 刷屏。
                 if not _has_free_slot(engine_by_rid.get(rid, "")):
+                    _capacity_skipped = True
                     if now - _capacity_warn_at >= _empty_ids_warn_interval_s:
                         _capacity_warn_at = now
                         log.info(
@@ -6516,7 +6522,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
         # Issue #7186：有任务立即回到下一轮；空转按退避放大，扣掉本轮 claim 已经阻塞的时长。
-        if _claimed_any:
+        if _claimed_any or _capacity_skipped:
             _idle_backoff = float(poll_interval or 0)
         else:
             _idle_backoff = _next_claim_idle_backoff(_idle_backoff, poll_interval)
