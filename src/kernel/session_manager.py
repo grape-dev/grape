@@ -349,8 +349,26 @@ except Exception:
 _schema_bootstrapped = False
 
 
+def _ensure_distributed_locks_schema() -> None:
+    """启动自检兜底：守卫依赖的 distributed_locks 在 worker 本地库也必须存在。
+
+    Issue #7196：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这张表 ——
+    守卫经 `src.kernel.lock` 抢锁时 `no such table` 后只能 fail-open。这里复用
+    runtime 域的唯一 ensure（DDL 亦单一来源），DDL 落在调用方本地库；失败只记
+    ERROR + 修复指引，不阻断启动（缺表时守卫仍按既有 fail-open 语义运行）。
+    """
+    try:
+        state = _im.ensure_distributed_locks_schema(db)
+        log.info(f"schema self-check: distributed_locks {state}")
+    except Exception as e:  # noqa: BLE001 - 自检失败不得阻断启动
+        log.error(
+            "schema self-check: distributed_locks 未就位"
+            f"（{e.__class__.__name__}: {e}）；分支守卫的租约/漂移校验会 fail-open，"
+            "请重装/升级 worker 发行包或手工执行迁移 202612170004 后重试")
+
+
 def _bootstrap_domain_schema(*_hook_args) -> None:
-    """按本进程所属域引导会话 / 群绑 / 用户映射三张表。
+    """按本进程所属域引导会话 / 群绑 / 用户映射与守卫依赖的锁表。
 
     建表、旧表改名、兼容列补齐语句只在 owner 域（runtime / mgmt public）各一份，
     这里经 kernel 端口调用，kernel 不 import domains。
@@ -367,6 +385,7 @@ def _bootstrap_domain_schema(*_hook_args) -> None:
     if _proc_dom in (None, "", "runtime"):
         _im.ensure_chat_session_schema(db)
         _im.ensure_repo_im_binding_schema(db)
+        _ensure_distributed_locks_schema()
     if _proc_dom in (None, "", "mgmt"):
         _accounts.ensure_user_mapping_schema(db)
     db.commit()

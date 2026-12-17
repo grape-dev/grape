@@ -216,6 +216,17 @@ FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
 BRANCH_GUARD_DEGRADED_AUDIT_EVENT = "branch_guard_degraded_push"
 
+# ===================== Issue #7196：fail-open 放行的结构化告警 =====================
+# 守卫自身异常时放行推送（fail-open）本身不能改：push 通道不能被守卫自身缺陷阻断。
+# 但放行必须可归因 —— 只留一句「已放行」时，「库缺表 / 依赖未装配 / 普通运行时异常」
+# 三类现场无法区分，守卫静默失效无从发现。这里把原因码、异常类型、脱敏后的错误信息
+# 与放行结果固定成同一套字段，任务日志与审计链（事件流既有通道）各写一份。
+REASON_CODE_SCHEMA_MISSING = "schema-missing"
+REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
+REASON_CODE_RUNTIME_ERROR = "runtime-error"
+ALLOW_RESULT_ALLOWED = "allowed"
+BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT = "branch_guard_fail_open"
+
 
 def _dependency_reason_code(port_name: str) -> str:
     """依赖故障原因码：显著区分「指定 port 未绑定」与「依赖整体不可用」。"""
@@ -1809,19 +1820,94 @@ def _missing_hook_deps() -> list:
     return missing
 
 
-def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）") -> None:
+def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
+               *, reason_code: str = "", exc: Exception | None = None) -> None:
     """守卫自身异常/依赖缺失：放行本次 push，stderr 只给可读中文结论 + 修复指引。
+
+    Issue #7196：放行不再是静默事实 —— 结构化告警（`reason_code` / `exception_type` /
+    `error_message`（脱敏）/ `fail_open=true` / `allow_result=allowed`）同时写任务日志
+    与事件流既有通道；同一异常每次 push 只出一条（钩子是单次进程，聚合口径不变）。
 
     原始 ``reason`` 仅写日志（任务日志/debug）便于定位，不再原样写入 stderr
     （Issue #2923 AC2/AC3：缺 lock/session_manager 或模块加载失败时也不泄漏
     ImportError 原文）；Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
     """
-    sys.stderr.write(f"\n[branch-guard] WARNING {user_hint}；如需跳过本钩子可加 --no-verify\n")
+    alert = _fail_open_alert(reason, reason_code=reason_code, exc=exc)
+    exc_field = (f"，exception_type={alert['exception_type']}"
+                 if alert["exception_type"] else "")
+    sys.stderr.write(
+        f"\n[branch-guard] WARNING {user_hint}"
+        f"；reason_code={alert['reason_code']}{exc_field}"
+        "；如需跳过本钩子可加 --no-verify\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
     try:
-        log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
+        log.warning(f"branch guard fail-open "
+                    f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
+                    f"；修复指引: {HOOK_REPAIR_HINT}")
     except Exception:
-        return
+        _safe_debug("branch guard fail-open log write failed")
+    _audit_fail_open(alert)
+
+
+def _fail_open_alert(reason: str, *, reason_code: str = "",
+                     exc: Exception | None = None) -> dict:
+    """fail-open 结构化告警体：原因码 + 异常类型 + 脱敏错误信息 + 放行结果。"""
+    code = reason_code or _fail_open_reason_code(exc)
+    return {
+        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
+        "source": "pre_push_branch_guard",
+        "reason_code": code,
+        "exception_type": exc.__class__.__name__ if exc is not None else "",
+        "error_message": _redact_fail_open(reason),
+        "fail_open": True,
+        "allow_result": ALLOW_RESULT_ALLOWED,
+    }
+
+
+def _fail_open_reason_code(exc: Exception | None) -> str:
+    """异常 → 原因码：缺表/缺列（schema-missing）、依赖不可用、其它运行时异常。
+
+    ``no such table: distributed_locks``（本 Issue 的现场）走第一个分支，与
+    「kernel port 未绑定 / 依赖模块缺失」及普通运行时异常可区分检索。
+    """
+    if exc is not None:
+        if _is_missing_schema(exc):
+            return REASON_CODE_SCHEMA_MISSING
+        if _unverified_port_name(exc):
+            return REASON_CODE_DEPENDENCY_UNAVAILABLE
+    return REASON_CODE_RUNTIME_ERROR
+
+
+def _is_missing_schema(exc: Exception) -> bool:
+    """缺表/缺列判定；分类器本身不可用时按「不是 schema 类」处理。"""
+    try:
+        from src.kernel.db_errors import missing_schema
+        return bool(missing_schema(exc))
+    except Exception as e:  # noqa: BLE001 - 分类器不可用不影响放行判定
+        _safe_debug(f"branch guard missing_schema classifier unavailable: "
+                    f"{e.__class__.__name__}: {e}")
+        return False
+
+
+def _redact_fail_open(message: str) -> str:
+    """告警里的错误信息脱敏（凭据形态掩码）；脱敏器不可用时宁可留空也不原样落盘。"""
+    try:
+        from src.domains.runtime.engine.payload_guard import redact
+        return redact(str(message or ""))
+    except Exception:  # noqa: BLE001 - 脱敏不可用 → 不写原文
+        return ""
+
+
+def _audit_fail_open(alert: dict) -> None:
+    """fail-open 放行写事件流（审计链）既有通道；写不了只留 debug，不阻断 push。"""
+    try:
+        from src.domains.mgmt import public as mgmt_public
+        mgmt_public.log_audit(
+            BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT, user_id="0", operator_id="0",
+            detail=alert)
+    except Exception as e:
+        _safe_debug(f"branch guard fail-open audit write failed: "
+                    f"{e.__class__.__name__}: {e}")
 
 
 def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
@@ -2029,7 +2115,8 @@ def hook_main(argv: list | None = None) -> int:
                         f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法校验（kernel port {port_name!r} "
                         f"未绑定），已按 {UNVERIFIED_ALLOW_ENV}=1 且安全前提"
                         f"（{decision['safety_reason']}）显式放行（受控降级）；分支租约/漂移校验失效，"
-                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}")
+                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}",
+                        reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE, exc=e)
                     rc = 0
                 else:
                     # Issue #5986/#6075：进程内装配重试 + 只读降级校验兜底。
@@ -2059,7 +2146,7 @@ def hook_main(argv: list | None = None) -> int:
             else:
                 _fail_open(
                     f"branch guard runtime error {e.__class__.__name__}: {e}",
-                    "分支守卫运行异常，推送已放行（fail-open）")
+                    "分支守卫运行异常，推送已放行（fail-open）", exc=e)
                 rc = 0
     finally:
         _guard_issue_sink.reset(token)
@@ -2165,7 +2252,8 @@ def _hook_main(argv: list | None = None) -> int:
     if missing:
         _fail_open(
             "branch guard dependency missing: " + "; ".join(missing),
-            "分支守卫依赖缺失，推送已放行（fail-open）")
+            "分支守卫依赖缺失，推送已放行（fail-open）",
+            reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE)
         return 0
 
     held: list[str] = []
