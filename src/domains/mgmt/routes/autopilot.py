@@ -86,6 +86,14 @@ def _reject_missing_task_repo_key(user: dict, task_id: int) -> None:
         "message": "任务缺少仓库归属，禁止操作",
     })
 
+def _reject_blank_repo_key() -> None:
+    """repo_key 为空串/纯空白时拒绝为 400（Issue #7395，create/update 共用）。"""
+    raise HTTPException(status_code=400, detail={
+        "code": 400,
+        "error_code": "REPO_KEY_REQUIRED",
+        "message": "repo_key 不能为空",
+    })
+
 def _check_task_access(user: dict, task_id: int) -> dict:
     """校验 task 归属并返回 task dict（含 repo_key）。"""
     with db_lock:
@@ -111,7 +119,11 @@ def _check_exec_access(user: dict, exec_id: int) -> dict:
         c = db.cursor()
         _t = c.execute("SELECT repo_key FROM autopilot_tasks WHERE id=?",
                        (int(_ex[1]),)).fetchone()
-    row = (int(_ex[0]), int(_ex[1]), (_t[0] if _t else ""))
+    if not _t:
+        # 任务行已删除：执行记录失去归属来源，与 task 不存在同口径返回 404，
+        # 不能误报成「任务缺仓库归属」的 409。
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+    row = (int(_ex[0]), int(_ex[1]), _t[0])
     repo_key = (row[2] or "").strip()
     if not repo_key:
         _reject_missing_task_repo_key(user, row[1])
@@ -639,24 +651,19 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     # Issue #7395：repo_key 必填。缺省/None 由 pydantic 校验成 422（带 REPO_KEY_REQUIRED），
     # 空串/纯空白在路由层拒绝为 400——两者都先于任何仓库解析，避免空键跳过归属校验。
     if not body.repo_key.strip():
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "error_code": "REPO_KEY_REQUIRED",
-            "message": "repo_key 不能为空",
+        _reject_blank_repo_key()
+    from src.domains.mgmt.user.db import get_managed_repos
+    _user_repos = [r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))]
+    _rk_fixed, _cands = pick_requested_repo_key(body.repo_key, _user_repos)
+    if not _rk_fixed and _cands:
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "error_code": "REPO_PLATFORM_AMBIGUOUS",
+            "message": "同名仓库在多个平台都有托管，请先选择具体平台再建任务",
+            "candidates": _cands,
         })
-    if body.repo_key:
-        from src.domains.mgmt.user.db import get_managed_repos
-        _user_repos = [r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))]
-        _rk_fixed, _cands = pick_requested_repo_key(body.repo_key, _user_repos)
-        if not _rk_fixed and _cands:
-            raise HTTPException(status_code=409, detail={
-                "code": 409,
-                "error_code": "REPO_PLATFORM_AMBIGUOUS",
-                "message": "同名仓库在多个平台都有托管，请先选择具体平台再建任务",
-                "candidates": _cands,
-            })
-        body.repo_key = _rk_fixed
-        check_repo_access(user, body.repo_key)
+    body.repo_key = _rk_fixed
+    check_repo_access(user, body.repo_key)
     # Issue #1011 姊妹字段：uids 与 ids 双非空拒绝（两字段不同时非空）
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     # Issue #486: 服务端校验 engine_runtime_ids 归属（与 #277 引擎可见性口径一致）
@@ -703,11 +710,7 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
     task = _check_task_access(user, task_id)
     # Issue #7395：禁止把任务的 repo_key 清空（清空即失去归属校验）。
     if body.repo_key is not None and not body.repo_key.strip():
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "error_code": "REPO_KEY_REQUIRED",
-            "message": "repo_key 不能为空",
-        })
+        _reject_blank_repo_key()
     # 如果要改 repo_key，校验新仓库归属
     if body.repo_key:
         check_repo_access(user, body.repo_key)

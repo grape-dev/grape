@@ -169,6 +169,15 @@ def test_check_exec_access_rejects_empty_repo_key(temp_db, monkeypatch):
     assert ei.value.detail["error_code"] == "TASK_REPO_KEY_MISSING"
 
 
+def test_check_exec_access_deleted_task_is_404(temp_db, monkeypatch):
+    monkeypatch.setattr(ap._rt_ap, "read_one_any",
+                        lambda *a, **k: (11, 999), raising=True)
+    user = {"id": _UID, "username": "issue7395_user"}
+    with pytest.raises(HTTPException) as ei:
+        ap._check_exec_access(user, 11)
+    assert ei.value.status_code == 404
+
+
 def test_check_task_access_allows_valid_repo_key(temp_db):
     temp_db.execute("INSERT INTO autopilot_tasks (name, repo_key) VALUES ('i7395_ok', ?)",
                     (_REPO,))
