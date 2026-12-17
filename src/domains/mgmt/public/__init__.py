@@ -7827,10 +7827,9 @@ def get_global_bot_account_identity(provider: str, username: str) -> Any:
     返回 ``{username, id, type, verified, id_source}``：
     - ``id``：凭据 ``GET /user`` 的账号 id（登记记录本身不存 id，来源标 ``id_source
       = "credential"``——id 属于凭据账号，登记名与凭据账号同名时才成立）；
-    - ``type``：**只取平台上报的账号类型**，不合成。Issue #5403 曾用「登记 bot 名 ==
-      凭据 login」直接合成 ``type="bot"/verified=True``；该等值恒真（平台 bot 名保存
-      token 时就是由 ``login`` 派生），据此判 bot 等于按用户名判 bot（#7136 回归根因），
-      故此处不再产出 bot 结论——归属判定在消费侧按账号 id 做；
+    - ``type``：**只取平台上报的账号类型**，不合成。登记名由凭据 ``login`` 派生，因此
+      「登记名 == 凭据 login」恒真、不含任何 bot 事实；按名字产出 bot 结论等于按用户名
+      判 bot。归属判定在消费侧按账号 id 做；
     - ``verified``：登记名与凭据账号同名（登记有效），**不是**「确认是 bot」；
     - 登记名与凭据账号不同名 → ``{username, type: "user", verified: False}``，不回填
       对方账号 id（记录不得混用两个账号的 id）；

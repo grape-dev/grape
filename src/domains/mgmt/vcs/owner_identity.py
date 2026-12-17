@@ -8,7 +8,7 @@
 
 本模块只回答事实，不做拦截判断（判据在 `src/kernel/repo_key.py`）：
 - 仓库元数据 `GET /repos/{owner}/{repo}` 可读 → 该仓库确实在这个 owner 名下
-  （`owns_repo=True`，`id` 取 `owner.id` / GitLab `namespace.id`）；
+  （`owns_repo=True`，`id` 取响应里的 `owner.id`，缺 `owner` 时回落 `namespace.id`）；
 - 干净 404 → 该 owner 名下没有这个仓库（`owns_repo=False`），此时才回落
   `GET /users/{owner}` 取账号 id/type——只为让调用方能在「owner 段就是平台 bot 账号」时
   给出可执行的 400，而不是把拼错的仓名也算成 bot 误拦；
@@ -28,10 +28,13 @@ PROBE_TIMEOUT_SECONDS = 5
 
 
 def _owner_fact_from_repo_info(info: dict) -> "tuple[str, str]":
-    """仓库元数据 → (owner 账号 id, 账号 type)。github 系取 owner，GitLab 取 namespace。
+    """仓库元数据 → (owner 账号 id, 账号 type)。
 
-    两处字段都可缺席（Gitee/GitCode 部分响应、老版本 GitLab），缺席按空串返回——
-    调用方据 `owns_repo` 放行，不因缺 id 把事实降级成「不可判定」。
+    键选择是「`owner` 优先、缺省回落 `namespace`」：两处字段都可能缺席（Gitee/GitCode
+    部分响应、老版本 GitLab），缺席按空串返回，调用方据 `owns_repo` 放行，不因缺 id 把
+    事实降级成「不可判定」。该 id 目前只作事实记录、不参与归属判定（`owns_repo=True`
+    已在 `src/kernel/repo_key.py` 先放行）；若后续让 id 参与判定，需先按平台方言取键
+    （GitLab 组项目要取 `namespace.id`，其 `owner.id` 是创建者个人账号）。
     """
     if not isinstance(info, dict):
         return "", ""

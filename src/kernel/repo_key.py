@@ -566,8 +566,8 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
 
     归属事实由 ``owner_id`` / ``owner_owns_repo`` 传入（调用方经
     ``mgmt.public.get_owner_account_identity`` 解析）。拒绝需要**正向证据**：所有权
-    ``owner_owns_repo`` 显式为 ``False`` 且两侧账号 id 相同；事实缺失一律放行——Issue
-    #7136：同名属主的唯一证据曾是「登记名 == bot 凭据 login」，而该等值恒真。
+    ``owner_owns_repo`` 显式为 ``False`` 且两侧账号 id 相同；事实缺失一律放行。名字等值
+    不构成证据：平台登记名由凭据 ``login`` 派生，该等值恒真，据此判 bot 会误杀同名属主。
 
     GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
     其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
