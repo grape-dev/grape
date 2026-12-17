@@ -1131,6 +1131,15 @@ def _pool_generation(domain: str) -> int:
         return _pool_gen.get(domain, 0)
 
 
+def pool_generation(domain: str) -> int:
+    """该域当前的池代次（``reset_domain`` 换库/重连时递增）。
+
+    按连接失效的进程级缓存（如场景列集合）用它做键的一部分：代次是进程级取值，
+    不随工作线程的本地连接变化，避免进程级单槽缓存被线程本地连接反复覆盖。
+    """
+    return _pool_generation(domain)
+
+
 def _pool_bump_generation(domains) -> None:
     """让这些域的池在**所有线程**失效（仅有线程本地清池做不到跨线程）。"""
     with _lock:

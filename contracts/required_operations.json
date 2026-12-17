@@ -976,6 +976,16 @@
         "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试",
         "since": "2.3.1rc1",
         "pr": "#3671"
+      },
+      {
+        "operationId": "a2a_handoff",
+        "field": "状态门拒绝返回与 skipped 枚举",
+        "was": "issue_closed 走 rc=1 文本错误、task_cancelled 走 JSON skipped，两种口径并存；skipped 未登记取值原样透传",
+        "now": "issue_closed / task_cancelled / issue_closed_prematurely 统一为 HTTP 200 + {ok:false,skipped:<reason>}；skipped 收敛为封闭枚举（src/kernel/a2a_skip_contract.py + 契约 skipped.enum），未登记取值按失败信封收口（HTTP 500 + handoff_result=failed + retryable=true，原始值转存 detail.skipped_raw）",
+        "reason": "#6871 状态门拒绝是幂等的「无需派发」结论，不是故障；调用方须能按 skipped 归类，未知取值不得冒充跳过静默丢单",
+        "migration": "调用方按 skipped 枚举归类「无需派发/排队」，不再对 issue_closed 文本或退出码判失败；日志中的 Error: a2a handoff failed: issue_closed 不再产生",
+        "since": "2.3.1rc1",
+        "pr": "#3837"
       }
     ]
   }

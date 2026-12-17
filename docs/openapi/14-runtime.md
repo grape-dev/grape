@@ -90,6 +90,18 @@
 | 出参 | 该凭据全部引擎实例的 agent_tasks 聚合 |
 | 返回 | 200 |
 
+### GET /api/runtime/credentials/{cid}/worker-instances — 凭据下的活跃 Worker 实例
+
+> scope：user_only
+
+| Path | `{cid}` int |
+| 出参 | `{credential_id, credential_uid, credential_name, count, active_instances[]}`；`active_instances[]` 含 `instance_key`、`device_name`、`host_name`、`workdir`、`pid`、`first_seen_at`、`last_seen_at`、`lease_expires_at` |
+| 返回 | 200 / 403（凭据对调用方不可见）/ 404（凭据不存在） |
+
+同一凭据被多个 Worker 进程共用时，注册与心跳会互相覆盖设备名与引擎列；本端点读出仍持租约的实例，
+运维与派发侧据此定位共用的主机/工作目录/pid。从未注册过（无 uid）的凭据返回 `count=0`。
+该端点仅服务控制台与派发侧 HTTP 消费，不纳入 grape CLI 开放能力（同 `POST /api/scenes/{scene_id}/custom-env/detect` 口径）。
+
 ### POST /api/runtime/runtimes/{runtime_id}/refresh-skills — 重新扫描引擎技能
 
 > scope：user_only

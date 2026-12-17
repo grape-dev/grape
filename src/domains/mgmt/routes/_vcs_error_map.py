@@ -30,9 +30,22 @@ from fastapi import HTTPException
 from src.api.oauth_token import sanitize_upstream_error
 from src.kernel.config import log
 
-# 见模块 docstring：两种上游报文形态
-_UPSTREAM_FAILED_CODE_RE = re.compile(r"failed \((\d{3})\)")
-_UPSTREAM_HTTP_CODE_RE = re.compile(r"HTTP (\d{3})")
+# 复审 CS5-11：上游状态码与四类结果语义的判定实现下沉到 `mgmt/user/upstream_error.py`
+# ——数据层（user.webhook_alignment）也要用同一判据，留在本模块会让 user 反向依赖
+# HTTP 适配层。这里按旧名字 re-export，既有调用方与用例的 import 路径不变。
+from src.domains.mgmt.user.upstream_error import (
+    RESULT_CREDENTIAL_REJECTED,
+    RESULT_HOST_STATUS as _RESULT_HOST_STATUS,
+    RESULT_MESSAGES as _RESULT_MESSAGES,
+    RESULT_NO_ADMIN,
+    RESULT_REPO_DELETED,
+    RESULT_REPO_MOVED,
+    UPSTREAM_FAILED_CODE_RE as _UPSTREAM_FAILED_CODE_RE,
+    UPSTREAM_HTTP_CODE_RE as _UPSTREAM_HTTP_CODE_RE,
+    as_int as _as_int,
+    classify_repo_failure,
+    upstream_status_code,
+)
 
 # 通用文案（不含上游原文/内部 URL）
 _MESSAGE_REPO_NOT_FOUND = "仓库不存在或无权访问"
@@ -178,43 +191,12 @@ def upstream_error_message(detail) -> str:
     return message.strip()[:300]
 
 
-def _as_int(value) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
 def _error_text(err_or_data) -> str:
     """错误对象 -> 用于匹配的文本（dict 拼接 error/detail）。"""
     if isinstance(err_or_data, dict):
         return " ".join(
             str(err_or_data.get(k) or "") for k in ("error", "detail"))
     return str(err_or_data or "")
-
-
-def upstream_status_code(err_or_data) -> int:
-    """提取上游 HTTP 状态码；非 HTTP 错误（超时/网络/无码）返回 0。
-
-    状态码字段优先（VcsApiClient 错误 dict 自带 `status_code`），再按
-    ``failed (404)``（repos 形态）/ ``HTTP 404``（scenes 形态）双正则兜底。
-
-    Args:
-        err_or_data: 上游异常（Exception）或 `VcsApiClient` 错误 dict。
-    """
-    if isinstance(err_or_data, dict):
-        code = _as_int(err_or_data.get("status_code"))
-        if code:
-            return code
-        # dict 只用 error 文本兜底：detail 是上游全文，其中数字可能被误判成状态码
-        text = str(err_or_data.get("error") or "")
-    else:
-        text = str(err_or_data or "")
-    for pattern in (_UPSTREAM_FAILED_CODE_RE, _UPSTREAM_HTTP_CODE_RE):
-        match = pattern.search(text)
-        if match:
-            return _as_int(match.group(1))
-    return 0
 
 
 def host_permission_detail(stage: str, message: str = "", upstream_status: int = 0,
@@ -560,3 +542,7 @@ def map_upstream_error(status_code, detail="", *, stage: str = "vcs", message: s
     return HTTPException(status_code=502, detail=host_502_detail(
         stage, _detail_with_status(code, detail), message=message,
         host_status=host_status, missing=missing, step=step, retry_hint=retry_hint))
+
+# ── Issue #7037 D4：四类结果语义的实现见 `mgmt/user/upstream_error.py`（复审 CS5-11）──
+# `RESULT_*` / `classify_repo_failure` 由文件头的 import 从该模块 re-export，
+# 本模块不再重复定义，避免 routes 与 user 两份判据分叉。

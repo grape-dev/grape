@@ -128,7 +128,7 @@ def test_abort_happy_path_discloses_redispatched(client, monkeypatch):
 
     monkeypatch.setattr(
         events_mod, "redispatch_event_internal",
-        lambda seq, user: {"status": "redispatched", "task_id": "t_new_1", "event_seq": seq})
+        lambda seq, user, **kw: {"status": "redispatched", "task_id": "t_new_1", "event_seq": seq})
 
     res = svc.abort_takeover(session_id=sid, user=USER, reason="回归-成功路径")
     assert res["ok"] and res["status"] == "aborted"
@@ -143,7 +143,7 @@ def test_abort_redispatch_failure_disclosed_top_level(client, monkeypatch):
     _seed()
     sid = _start(client).json()["takeover_id"]
 
-    def _boom(seq, user):
+    def _boom(seq, user, **kw):
         raise HTTPException(status_code=409, detail={"code": 409, "message": "已重新派发过，请 30s 后再试"})
 
     monkeypatch.setattr(events_mod, "redispatch_event_internal", _boom)

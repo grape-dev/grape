@@ -267,8 +267,10 @@ class TestRedoEndToEnd:
             # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200.
             assert r.status_code == 200, r.text
             body = r.json()
-            assert body.get("skipped") == "duplicate_key", r.text
-            assert str(body.get("reason") or "").startswith("duplicate_key"), r.text
+            # Issue #6531：已登记/进行中按幂等成功返回，不再以失败码表达。
+            assert body.get("dedup_kind") == "duplicate_key", r.text
+            assert body.get("already_dispatched") is True, r.text
+            assert body.get("handoff_result") == "ok", r.text
             assert (body.get("original_event") or {}).get("seq") == source, r.text
         finally:
             os.environ.pop("DEVOPS_EXECUTION_MODE", None)

@@ -25,7 +25,7 @@
     ],
     "local_acp_deep_check": true
   },
-  "model_config_path": "~/.hermes/config.yaml",
+  
   "usage_retry": true,
   "device_known": true,
   "capabilities": {

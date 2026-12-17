@@ -38,7 +38,7 @@ create_provider 端口。✅（修前 gitee 绑定用户 user_repos 零 gitee �
    provider 无关用户 token；502 文案走卡 name。
 
 验证：新增 `tests/mgmt/test_repos_platform_driven.py`（7 例：卡 URL/鉴权派生、gitee 判定、
-传输集合/域名、探活打对平台、未知平台不判定）；`tests/insight/test_probe_github_hooks_404.py`
+传输集合/域名、探活打对平台、未知平台不判定）；`tests/mgmt/test_probe_github_hooks_404.py`
 适配新签名与新鉴权（断言口径不变）。15 文件大集对照基线：**本分支 36 红 vs 基线 40 红，
 零新增红，4 条基线预存红转绿**（d30 gitee hint、s62 gitee fetch、s62 gitcode parity、
 s62 repo_platform_token_gitee）。

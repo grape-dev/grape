@@ -419,14 +419,51 @@ def require_no_session_token(user: dict = Depends(get_current_user_or_api_key)) 
     session_token（tk_）与 takeover（tko_）都没有 user_scope → 403；API Key / JWT / internal 放行。
     保留函数名是为了不动 30+ 处既有 import 与路由签名。
     """
-    from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE, has_capability
+    from src.api.auth_caps import (USER_SCOPE, USER_SCOPE_MESSAGE,
+                                   capability_required_detail, has_capability)
     if not has_capability(user, USER_SCOPE):
-        raise HTTPException(status_code=403, detail={"code": 403,
-                                                     "error_code": "CAPABILITY_REQUIRED",
-                                                     "capability": USER_SCOPE,
-                                                     "auth_type": str(user.get("auth_type") or ""),
-                                                     "message": USER_SCOPE_MESSAGE})
+        raise HTTPException(status_code=403, detail=capability_required_detail(
+            USER_SCOPE, user, USER_SCOPE_MESSAGE))
     return user
+
+
+def require_knowledge_entry_writer(user: dict = Depends(get_current_user_or_api_key)) -> dict:
+    """知识条目写入鉴权（Issue #5974）：用户通道或任务会话的动作级 scope。
+
+    - 用户（JWT / grape_ API Key / internal）：沿用 `user_scope`（仓库成员校验仍在端点内）；
+    - 任务会话（tk_）：只认动作级 `knowledge:write`，端点再校验本任务 repo/scene 绑定；
+    - 接管会话（tko_）与未知类型：两者都没有，fail-closed。
+    """
+    from src.api.auth_caps import (KNOWLEDGE_WRITE, USER_SCOPE,
+                                   capability_required_detail, has_capability,
+                                   has_scope)
+
+    # knowledge:write 只对 worker 会话（tk_）生效，与端点内 `is_worker_session` 的身份
+    # 分支同一判据：否则未来给 tko_ 登记该 scope 时，端点会把接管会话误走用户成员分支。
+    if has_capability(user, USER_SCOPE) or (
+            is_worker_session(user) and has_scope(user, KNOWLEDGE_WRITE)):
+        return user
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        KNOWLEDGE_WRITE, user,
+        "需要 user_scope（用户凭据）或 knowledge:write（绑定本任务仓库的会话凭据）"))
+
+
+def require_runtime_read(user: dict = Depends(get_current_user_or_api_key)) -> dict:
+    """运行域任务/健康只读端点鉴权：user_scope 身份 + worker 会话（tk_）。
+
+    Issue #6770：定时巡检在 worker 会话下需要任务粒度视图。session_token（tk_）
+    原本被 user_scope 闸门拒绝 → 整链 403。这里放行 worker 会话，路由侧再用
+    `ensure_session_runtime_read` 把其视图收窄到**会话自身任务所在的 runtime**；
+    API Key / JWT / internal 保持账户级可见性不变；接管会话（tko_）既无 user_scope
+    也无 agent_self，仍拒绝。
+    """
+    from src.api.auth_caps import (USER_SCOPE, USER_SCOPE_MESSAGE,
+                                   capability_required_detail, has_capability,
+                                   is_worker_session)
+    if is_worker_session(user) or has_capability(user, USER_SCOPE):
+        return user
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        USER_SCOPE, user, USER_SCOPE_MESSAGE))
 
 
 def require_no_session_token_or_admin(

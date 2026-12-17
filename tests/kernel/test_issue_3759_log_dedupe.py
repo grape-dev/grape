@@ -105,3 +105,14 @@ def test_invalid_window_falls_back_to_default(monkeypatch):
     assert d.window_seconds == 60.0
     d2 = WindowDeduper("bad")  # type: ignore[arg-type]
     assert d2.window_seconds == 60.0
+
+
+def test_max_keys_bounds_state_and_evicts_oldest():
+    clock = _Clock()
+    d = WindowDeduper(60, clock=clock, max_keys=2)
+    d.note("a")
+    clock.advance(1)
+    d.note("b")
+    clock.advance(1)
+    d.note("c")
+    assert d.active_keys() == ["b", "c"]

@@ -134,6 +134,10 @@ from src.kernel.issue_create_metrics import install as _install_issue_create_met
 # outcome=promoted|probe_failed）——「状态变更型投递被提级为创建」与
 # 「卡片探针失败导致提级不生效」此前都只能 grep 日志，这里变成可巡检的计数器。
 from src.kernel.issue_entry_metrics import install as _install_issue_entry_metrics
+# Issue #6814：caller 级 issue 读永久失败指标（grape_issue_read_caller_fail_total{repo_key,
+# status_code,operation}）。个人仓/跨组织仓 403 24h 4,561 条、窗口内 0 成功，此前只有
+# 窗口去重日志，无法按仓/状态/操作聚合；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.issue_read_caller_metrics import install as _install_issue_read_caller_metrics
 # Issue #6536：业务 API 注入守护探测指标（grape_business_api_probe_total{outcome,source} /
 # grape_business_api_guard_fallback_total{reason}），让守护是否命中成功路径可巡检。
 # 收集器定义在 kernel，这里注册进本模块 registry。
@@ -142,6 +146,9 @@ from src.kernel.business_api_probe_metrics import install as _install_business_a
 # 此前 sandbox-status 422 只被吞成 WARNING，一个窗口无人发现；收集器定义在 kernel，
 # 这里注册进本模块 registry。
 from src.kernel.sandbox_status_metrics import install as _install_sandbox_status_metrics
+# Issue #4809：云沙箱孤儿 / 任务状态错位 / 槽位泄漏三计数器。silent timeout 后终态
+# 上报丢失导致僵尸沙箱占死唯一并发槽，#metrics 需可查；收集器定义在 kernel，这里注册。
+from src.kernel.sandbox_orphan_metrics import install as _install_sandbox_orphan_metrics
 # db_lock 的等待/持锁直方图与持有者 gauge（owner = 归一化请求路径）。
 # 与 lock_instrument 的慢锁计数器互补：这里看「等了多久、谁在持」，那里看「临界区在哪」。
 from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
@@ -195,8 +202,10 @@ _install_create_task_metrics(registry)
 _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)
+_install_issue_read_caller_metrics(registry)
 _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
+_install_sandbox_orphan_metrics(registry)
 _install_issue_card_metrics(registry)
 # 交接校验（handoff guard）：自报完成的判定结果 + 巡检告警投递结果——
 # 两段能力都是「静默兜底」，不接指标就只能翻日志才知道是否真的在生效。
@@ -215,6 +224,26 @@ _install_provider_empty_metrics(registry)
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)
+# Issue #6125：需求归属解析指标（grape_user_attribution_total{outcome,provider,repo}）——
+# 「归因两跳全 miss → user_id 永久落 0」此前只有一行进程 WARNING，没有命中/未命中比例
+# 就没有告警；用户名不进 label（无界基数），明细落日志与待认领台账
+# `grape_t_user_attribution_pending`。deploy/alerts.yml 的两条归属告警以此为源。
+from src.kernel.user_attribution_metrics import install as _install_user_attribution_metrics
+
+_install_user_attribution_metrics(registry)
+# Issue #6677：推送凭据健康状态指标（grape_credential_health_total{provider,health}）——
+# 「凭据过期/撤权」此前只有逐仓 UI 徽标与 INFO 日志，无法聚合与告警；用户名与令牌
+# 不进 label。deploy/alerts.yml 的 GrapeCredentialHealthDegraded 以此为源。
+from src.kernel.credential_health_metrics import install as _install_credential_health_metrics
+
+_install_credential_health_metrics(registry)
+# Issue #6849：CloudWAF 拦截环境阻断指标（grape_waf_blocked_total{status,source}）——
+# 418 此前被上报降级层当批次级失败拆批后静默 dropped，/metrics 上没有该失败类别；
+# 收集器定义在 kernel，这里注册进本模块 registry，deploy/alerts.yml 的
+# GrapeWafBlockedBurst 以此为源。
+from src.kernel.waf_blocked_metrics import install as _install_waf_blocked_metrics
+
+_install_waf_blocked_metrics(registry)
 # Issue #3740：RepoBotToken 历史列回落 counter。降噪后日志不再承担全量计数，
 # 回落规模与仓库分布由 grape_repo_bot_legacy_fallback_total{provider,repo} 兜底。
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability
@@ -943,6 +972,43 @@ NO_PROGRESS_SCAN_FAILURES = Counter(
 )
 
 
+# Issue #6792：停摆重派次数与成功率。
+# 计数按是否换引擎打标签；成功率是「重派后已达终态 completed 的比例」，由
+# no_progress_policy 周期性刷新（聚合查询有成本，不按扫描逐次写）。
+NO_PROGRESS_REDISPATCH_TOTAL_METRIC = "grape_runtime_no_progress_redispatch_total"
+
+NO_PROGRESS_REDISPATCH_TOTAL = Counter(
+    NO_PROGRESS_REDISPATCH_TOTAL_METRIC,
+    "No-progress tasks re-dispatched after a stall, labelled by whether the engine switched.",
+    ["engine_switched"],
+    registry=registry,
+)
+
+NO_PROGRESS_REDISPATCH_SUCCESS_RATIO_METRIC = \
+    "grape_runtime_no_progress_redispatch_success_ratio"
+
+NO_PROGRESS_REDISPATCH_SUCCESS_RATIO = Gauge(
+    NO_PROGRESS_REDISPATCH_SUCCESS_RATIO_METRIC,
+    "Share of re-dispatched no-progress tasks that later reached status=completed.",
+    registry=registry,
+)
+
+
+def record_no_progress_redispatch(engine_switched: bool = False) -> None:
+    """记录一次停摆重派（engine_switched 反映本轮是否换到另一台引擎）。"""
+    NO_PROGRESS_REDISPATCH_TOTAL.labels(
+        engine_switched="1" if engine_switched else "0").inc()
+
+
+def set_no_progress_redispatch_success_ratio(ratio) -> None:
+    """刷新重派成功率（非数值/负数归 0）。"""
+    try:
+        value = max(0.0, float(ratio))
+    except (TypeError, ValueError):
+        value = 0.0
+    NO_PROGRESS_REDISPATCH_SUCCESS_RATIO.set(value)
+
+
 # ===== env_extra 存量明文行（Issue #3770）=====
 # 读侧/迁移命中的存量明文凭据行按 outcome 计数：healed（就地自愈成功，UPDATE 真改行）、
 # heal_skipped（rowcount=0：行已被并发加密/删除/覆盖，按收敛处理）、report_only（report
@@ -1068,9 +1134,26 @@ RUNTIME_ENV_CONTRACT_MISSING = Counter(
 )
 
 
-def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
-                                        var: str = ""):
-    """记一次契约变量缺失（维度缺省归 unknown；名字不在契约内也照记，不丢数）。"""
+# Issue #5030（PR 架构复审 F1）：「不适用」与「真缺失」必须可区分。分级后
+# GRAPE_ISSUE_ID / GRAPE_WORK_BRANCH 的「结构性不适用」只打 debug、退出 missing 计数；
+# 若没有等价计数，生产日志等级 ≥ INFO 时 debug 不入 Loki，真缺失被误降级时监控上与
+# 不适用完全同形。独立 Counter 让「不适用」可聚合、可与 missing 对比观测。
+RUNTIME_ENV_CONTRACT_NOT_APPLICABLE_METRIC = "grape_runtime_env_contract_not_applicable_total"
+
+RUNTIME_ENV_CONTRACT_NOT_APPLICABLE = Counter(
+    RUNTIME_ENV_CONTRACT_NOT_APPLICABLE_METRIC,
+    "Runtime env contract variables judged structurally not applicable (PR pseudo card / "
+    "repo without scene branch), by backend / agent_type / variable name. Compare with "
+    "grape_runtime_env_contract_missing_total: a sudden rise here can indicate a real "
+    "lookup failure being graded as not applicable.",
+    ["backend", "agent_type", "var"],
+    registry=registry,
+)
+
+
+def _runtime_env_contract_labels(backend: str = "", agent_type: str = "",
+                                 var: str = "") -> tuple:
+    """契约指标三元组的标签规范化（缺失/不适用两个 Counter 共用，防口径漂移）。"""
     # 标签值截断（B2 五源 = 规范/契约）：Prometheus 标签值无长度上限，但每个唯一值都是
     # 一条独立时间序列；这里取「够放已知取值 + 留前缀余量」的长度——
     # · 40：backend / agent_type 为短枚举（backend ≤10、agent_type ≤12，实测见
@@ -1081,7 +1164,21 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
     b = (backend or "").strip().lower()[:40] or "unknown"
     a = (agent_type or "").strip().lower()[:40] or "unknown"
     v = (var or "").strip().upper()[:48] or "UNKNOWN"
-    RUNTIME_ENV_CONTRACT_MISSING.labels(backend=b, agent_type=a, var=v).inc()
+    return b, a, v
+
+
+def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
+                                        var: str = ""):
+    """记一次契约变量缺失（维度缺省归 unknown；名字不在契约内也照记，不丢数）。"""
+    RUNTIME_ENV_CONTRACT_MISSING.labels(
+        *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
+
+
+def record_runtime_env_contract_not_applicable(backend: str = "", agent_type: str = "",
+                                               var: str = ""):
+    """记一次契约变量「结构性不适用」（与 missing 同标签口径，便于对比观测）。"""
+    RUNTIME_ENV_CONTRACT_NOT_APPLICABLE.labels(
+        *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
 
 
 # ===== 认证就绪标记发布（Issue #6562）=====

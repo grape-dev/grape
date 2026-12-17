@@ -123,7 +123,7 @@ python3 -m pytest tests/api/test_openapi.py        # 仅剩基线既有失败 ta
 
 ## 后续（本次不做）
 
-1. 第二批只读：`runtime_tasks_list`、`runtime_credential_tasks`、`runtime_cloud_sandboxes`、
+1. 第二批只读：`runtime_credential_tasks`、`runtime_cloud_sandboxes`、
    `settings_sandbox_*`、`sandbox_audit_*`、`task_logs_*` —— SRE 排障需要，但贴平台资产/凭据台账，
    需逐条确认返回体无明文后再放。
 2. CLI：`grape_cli/registry.py` 的 `_UNLOCK_HINTS["user_only"]`（"set GRAPE_CLI_MODE=ALL to use"）

@@ -21,7 +21,7 @@ from fastapi import HTTPException
 
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
-from src.kernel.repo_key import from_repo_key, parse_repo_key, to_repo_key
+from src.kernel.repo_key import from_repo_key, parse_repo_key, repo_key_casefold, to_repo_key
 from src.kernel.session_manager import db, db_lock
 # Issue #4412（QA 第二轮）：任务终态词汇单源（含 blocked）——mgmt 侧子任务
 # task_terminal 判定不再留字面量副本，blocked 子任务终态不漏认。
@@ -548,6 +548,20 @@ def get_dispatch_detail(org_id: str, dispatch_id: str) -> dict:
     return payload
 
 
+def get_dispatch_creator(org_id: str, dispatch_id: str) -> str:
+    """批次创建者 user id（归属事实，供取消/重试的创建者豁免判定）。
+
+    返回空串表示「无所属组织批次」或「批次未记录创建者」——两种情况调用方都
+    不得放开创建者豁免，只能按管理员侧权限判定（历史批次无归属事实可依）。
+    """
+    with db_lock:
+        c = db.cursor()
+        d = _get_dispatch_row(c, str(dispatch_id))
+    if not d or str(d["org_id"] or "") != str(org_id):
+        return ""
+    return str(d["created_by"] or "")
+
+
 def get_dispatch_snapshot(dispatch_id: str) -> dict:
     """只读快照（dispatch + targets），供聚合收口/引擎终态钩子复用。"""
     with db_lock:
@@ -562,7 +576,7 @@ def get_dispatch_snapshot(dispatch_id: str) -> dict:
 
 
 def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
-                    org_issue_number: str = "") -> dict:
+                    org_issue_number: str = "", org_repo_key: str = "") -> dict:
     limit = max(1, min(int(limit or 50), 200))
     offset = max(0, int(offset or 0))
     where = "org_id=?"
@@ -570,6 +584,13 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
     if str(org_issue_number or "").strip():
         where += " AND org_issue_number=?"
         params.append(str(org_issue_number).strip())
+    # 需求详情按「当前仓库 + 当前 issue」双键定位批次：同一组织下不同关联仓库
+    # 常有相同的 issue_number，只按编号查会把别仓批次串到本仓需求上。
+    # 比较走 repo_key_casefold（与仓库判定的同一口径），精确串匹配会让大小写/前缀
+    # 写法差异过滤成 0 条，把有效批次静默显示成「暂无派发记录」。
+    if str(org_repo_key or "").strip():
+        where += " AND LOWER(org_repo_key)=?"
+        params.append(repo_key_casefold(str(org_repo_key).strip()))
     with db_lock:
         c = db.cursor()
         c.execute(f"SELECT COUNT(*) FROM grape_t_org_dispatch WHERE {where}", tuple(params))

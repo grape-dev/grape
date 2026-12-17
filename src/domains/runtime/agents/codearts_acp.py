@@ -128,6 +128,11 @@ def _custom_provider_keys() -> str:
 def codearts_acp_capable(cli_path: str) -> bool:
     if not cli_path:
         return False
+    from src.domains.runtime.engine.os_adapter import is_gui_desktop_host
+    if is_gui_desktop_host("codearts", cli_path):
+        # 桌面宿主执行 `acp --help` 只会拉起 GUI 窗口（Issue #6736），能力未知
+        # 即不可用；在 spawn 前返回，不进候选缓存。
+        return False
 
     def _judge(returncode: int, out: str, tail: str) -> tuple[bool, str]:
         if returncode != 0:
@@ -282,6 +287,9 @@ class CodeArtsACPBackend:
         env = os.environ.copy()
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
+        # 技能目录与 legacy engine/codearts.py get_env 对齐（ACP 子进程同要挂技能）
+        from src.kernel.config import SKILLS_DIR
+        env.setdefault("DEVOPS_SKILLS_DIR", SKILLS_DIR)
         # quirk 1：ACP 进程级 AK/SK 存在性门禁（真值由凭据注入链覆盖，dummy 保底过闸）
         env.setdefault("CODEARTS_CLI_AK", "dummy")
         env.setdefault("CODEARTS_CLI_SK", "dummy")

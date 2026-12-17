@@ -132,8 +132,11 @@ def record_reject(provider, reason) -> None:
             pass
 
 
-#: 对齐/对账结果枚举（label 限枚举形态，未知值折到 other）
-ALIGNMENT_OUTCOMES = ("aligned", "pending", "rebuilt", "cleared", "failed", "cooled")
+#: 对齐/对账结果枚举（label 限枚举形态，未知值折到 other）。
+#: 终态（需管理员授权 / 仓库迁移 / 仓库删除 / 凭据被拒）单独成 label：本单的核心
+#: 就是「落终态、不再重试」，折进 other 后面板上分不出停在哪一步。
+ALIGNMENT_OUTCOMES = ("aligned", "pending", "rebuilt", "cleared", "failed", "cooled",
+                      "admin_required", "repo_moved", "repo_deleted", "credential_denied")
 
 
 def record_alignment(provider, outcome) -> None:

@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 
 
 def emit(event: dict):
@@ -34,13 +35,28 @@ def convert_event(raw: dict) -> dict | None:
         return {"type": etype, "raw": True}
 
 
-def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
+def _feed_stdin(proc: subprocess.Popen, payload: bytes, engine_name: str):
+    # 写入线程：prompt 可能大于管道缓冲，子进程也可能先产出 stdout 再读取
+    # stdin；在读取循环外同步写入会双方互等。写入端以子进程关闭管道收尾。
+    try:
+        if proc.stdin is None:
+            return
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        proc.stdin.close()
+    except (BrokenPipeError, OSError) as exc:
+        sys.stderr.write(f"[{engine_name}_wrapper] stdin write failed: {exc}\n")
+
+
+def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str,
+             stdin_text: str | None = None
              ) -> tuple[int, str, str]:
     _cwd = os.path.expanduser(cwd) if cwd else None
 
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE if stdin_text is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=_cwd if _cwd and os.path.isdir(_cwd) else None,
@@ -50,6 +66,13 @@ def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
     except FileNotFoundError:
         sys.stderr.write(f"[{engine_name}_wrapper] {cmd[0]} not found\n")
         sys.exit(127)
+
+    _feeder = None
+    if stdin_text is not None:
+        _feeder = threading.Thread(
+            target=_feed_stdin, args=(proc, stdin_text.encode("utf-8"), engine_name),
+            daemon=True)
+        _feeder.start()
 
     _session_id = ""
     try:
@@ -80,6 +103,8 @@ def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
             except Exception:
                 pass
         proc.wait()
+        if _feeder is not None:
+            _feeder.join(timeout=5)
         emit({"type": "done", "exit_code": 1, "session_id": _session_id,
               "errors": [f"timeout after {timeout}s"]})
         sys.exit(1)
@@ -90,6 +115,9 @@ def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
             _stderr_text = proc.stderr.read().decode("utf-8", errors="replace")[:2000]
     except Exception:
         pass
+
+    if _feeder is not None:
+        _feeder.join(timeout=5)
 
     return (_exit_code, _stderr_text, _session_id)
 

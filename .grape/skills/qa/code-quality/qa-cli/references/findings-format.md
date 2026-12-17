@@ -9,7 +9,7 @@
 | `severity` | 是 | `Critical`（阻断）/ `Required`（必须修复）/ `Optional`（建议）/ `Nit`（可选） |
 | `dimension` | 是 | 对应五维之一：任务理解 / 受控执行 / 变更验证 / 可靠交付 / 经验沉淀 |
 | `evidence_state` | 是 | `observed`（已观察）/ `unobserved`（未观察，需写明原因） |
-| `evidence` | 是 | 证据来源：文件路径、行号、会话记录条目；unobserved 写"未获得证据：<原因>" |
+| `evidence` | 是 | 证据来源：文件路径、行号、会话记录条目；unobserved 写"未获得证据：{原因}" |
 | `impact` | 是 | 影响：风险、成本、用户/业务后果，尽量量化 |
 | `expected` | 是 | 预期输出：修复后应达到的状态 |
 | `scope` | 是 | 修复范围：最小 owner、改动边界（哪些文件/资产） |

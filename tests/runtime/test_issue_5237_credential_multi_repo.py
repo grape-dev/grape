@@ -101,15 +101,20 @@ def _mk_cred(name_suffix, scope="repo", owner_id="", owner_name="alice",
     return cid
 
 
-def _mk_engine(name_suffix, credential_id):
+def _mk_engine(name_suffix, credential_id, tags=("chat",)):
+    import datetime as _dt
+    _fresh = _dt.datetime.now(_dt.timezone.utc).isoformat()
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT INTO agent_runtimes (name, status, credential_id, healthy, installed) "
-            "VALUES (?,?,?,?,?)",
-            (_PREFIX + name_suffix, "online", int(credential_id), 1, 1),
+            "INSERT INTO agent_runtimes (name, status, credential_id, healthy, installed, last_seen_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (_PREFIX + name_suffix, "online", int(credential_id), 1, 1, _fresh),
         )
         rid = int(c.lastrowid)
+        for t in tags:
+            c.execute("INSERT OR IGNORE INTO engine_capabilities (runtime_id, tag, enabled) VALUES (?,?,1)",
+                      (rid, t))
         db.commit()
     return rid
 
@@ -436,3 +441,90 @@ def test_update_credential_repos_requires_repo_scope_and_active():
         update_credential_repos(str(revoked_cid), CredReposBody(repo_keys=["acme/a"]),
                                 user=owner)
     assert ei.value.status_code == 400
+
+
+# ---- 可见性口径对齐（「能否打开仓库」= user_repos 行存在，不看 is_join）----
+
+def _seed_user_row_join(uid, repo, is_join):
+    """补一条 user_repos 行，join 值由参数控制（模拟 /repos/sync 写入的未 join 缓存行）。"""
+    key = repo if ":" in repo else "gitcode:" + repo
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, is_join) VALUES (?,?,?)",
+                  (uid, key, int(is_join)))
+        db.commit()
+
+
+def test_repo_visible_but_not_joined_is_bindable():
+    """user_repos 有行、is_join=0（= 侧边栏可见、能打开的仓）→ 绑定应放行。
+
+    此前 _assert_caller_owns_repos 走 user_repo_keys_by_username（is_join=1），
+    对这类仓 403——绑定门禁严于打开仓库口径，见 get_managed_repos（行存在即可）。
+    """
+    user = _seed_user("bind-nj", ["acme/own"])
+    # acme/other：列表可见（有行）但未 join（is_join=0）
+    _seed_user_row_join(user["id"], "acme/other", is_join=0)
+    cid = _mk_cred("nj", scope="user", owner_name=user["username"])
+
+    out = change_credential_scope(str(cid), CredScopeBody(scope="repo", repo_key="acme/other"), user=user)
+    assert out["scope"] == "repo"
+    assert out["repo_keys"] == ["acme/other"]
+
+
+def test_repo_without_any_row_is_still_rejected():
+    """user_repos 无行（用户从没在 VCS 侧见过该仓）→ 仍 403。"""
+    user = _seed_user("bind-no-row", ["acme/own"])
+    cid = _mk_cred("no-row", scope="user", owner_name=user["username"])
+    with pytest.raises(HTTPException) as ei:
+        change_credential_scope(str(cid), CredScopeBody(scope="repo", repo_key="acme/ghost"), user=user)
+    assert ei.value.status_code == 403
+
+
+def test_query_engines_empty_repo_includes_visible_not_joined():
+    """空 repo_key 回退：候选=用户可见仓（行存在）上的引擎，不看 is_join。
+
+    空仓上下文（个人工作台 chat/场景复制）下，用户自己凭据绑在「可见但未 join」
+    仓的引擎应进候选；此前 user_repo_keys_by_username（is_join=1）口径把它漏掉。
+    user_id 直传（真实入口 resolve_chat_engine 的 repo 档已带 user_id）；可见集合走行存在口径。
+    """
+    # 用户有 acme/own（is_join=1）与 acme/other（行存在、is_join=0）
+    user = _seed_user("sel-nj", ["acme/own"])
+    _seed_user_row_join(user["id"], "acme/other", is_join=0)
+    # 凭据绑在 acme/other（绑定门禁对齐后可行），引擎行挂该凭据
+    cid = _mk_cred("sel-nj", scope="repo", owner_id="acme/other",
+                   repo_key="gitcode:acme/other", owner_name=user["username"])
+    rtp.set_credential_repos(cid, ["acme/other"], scope="repo")
+    rid = _mk_engine("sel-nj", cid)
+
+    ids = [e["runtime_id"] for e in query_engines(
+        "", "repo", username=user["username"], user_id=user["id"])]
+    assert rid in ids, "可见未 join 仓的引擎应进空 repo_key 候选"
+
+
+def test_query_engines_empty_repo_still_excludes_strangers():
+    """空 repo_key 回退仍排除用户从未见过的仓（无 user_repos 行）——fail-closed 不变。"""
+    user = _seed_user("sel-no", ["acme/own"])
+    stranger = _seed_user("sel-str", ["acme/x"])
+    cid = _mk_cred("sel-str", scope="repo", owner_id="acme/x",
+                   repo_key="gitcode:acme/x", owner_name=stranger["username"])
+    rtp.set_credential_repos(cid, ["acme/x"], scope="repo")
+    rid = _mk_engine("sel-str", cid)
+
+    ids = [e["runtime_id"] for e in query_engines(
+        "", "repo", username=user["username"], user_id=user["id"])]
+    assert rid not in ids, "不可见仓的引擎仍不得进候选"
+
+
+def test_chat_default_via_resolve_chat_engine_visible_not_joined():
+    """QA C1 回归：经真实入口 resolve_chat_engine（空 repo_key）——可见未 join 仓的
+    仓库级引擎应被选中（而非落全局档）。改动前 repo 档不带 user_id，候选恒空。"""
+    user = _seed_user("chat-nj", ["acme/own"])
+    _seed_user_row_join(user["id"], "acme/other", is_join=0)
+    cid = _mk_cred("chat-nj", scope="repo", owner_id="acme/other",
+                   repo_key="gitcode:acme/other", owner_name=user["username"])
+    rtp.set_credential_repos(cid, ["acme/other"], scope="repo")
+    rid = _mk_engine("chat-nj", cid)
+
+    from src.domains.runtime.engine.engine_select import resolve_chat_engine
+    got = resolve_chat_engine(user["id"], user["username"], "", "chat")
+    assert got == rid, "空 repo_key 经 chat 真实入口应选中可见未 join 仓的引擎"

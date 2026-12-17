@@ -264,9 +264,12 @@ class TestDedupAndGuardSkipResponses:
                 REPO, 2555, "coding", "scene-1", "duplicate_key",
                 {"seq": 42, "status": "completed"})
         data = json.loads(resp.body)
-        assert data["ok"] is False
-        assert data["skipped"] == "duplicate_key"
-        assert data["reason"] == "duplicate_key:42"
+        # Issue #6531：duplicate_key 已改判幂等成功（ok=true/已派发），
+        # 定位字段 existing_seq/status 保持不变，供旧消费方归因。
+        assert data["ok"] is True
+        assert data["handoff_result"] == "ok"
+        assert data["already_dispatched"] is True
+        assert data["dedup_kind"] == "duplicate_key"
         assert data["detail"]["existing_seq"] == 42
         assert data["detail"]["status"] == "completed"
 

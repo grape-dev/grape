@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - worker 无 web 框架
 
 from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
+from src.kernel.log_dedupe import WindowDeduper
+from src.kernel.task_states import TERMINAL_TASK_STATUSES
 
 
 # PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
@@ -416,7 +418,8 @@ def _active_window_s() -> int:
         return 1800
 
 
-_SANDBOX_TERMINAL_TASK_STATES = ("completed", "failed", "cancelled", "timeout_failed")
+# 任务终态词表由 kernel 单一来源派生（与 kernel 判据同源，含 blocked）
+_SANDBOX_TERMINAL_TASK_STATES = frozenset(TERMINAL_TASK_STATUSES)
 
 
 def _cloud_sandbox_open_rows(provider_ids) -> tuple[list[dict[str, Any]], str]:
@@ -1591,6 +1594,12 @@ def set_repo_im_notifications(auto_impl_enabled: int, notify_enabled: int) -> in
         c.execute("UPDATE repo_im_group_binding SET auto_impl_enabled=?, notify_enabled=?",
                   (int(auto_impl_enabled), int(notify_enabled)))
         return int(c.rowcount or 0)
+
+
+def notify_repo_group(repo_key: str, kind: str, text: str, **kwargs):
+    """向仓库 IM 群推送一条通知（Issue #7037：跨域调用走本契约口）。"""
+    from src.domains.runtime.im.notify import notify_repo_group as _impl
+    return _impl(repo_key, kind, text, **kwargs)
 
 
 _ACTION_FILTER_WRITABLE = {"allow", "actor", "require_changes", "block_changes",
@@ -2932,7 +2941,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "inflight_task_count_any",
            "runtime_heartbeat_alive_any",
            "cancel_issue_core", "cancel_task", "cancel_direct_task", "run_pipeline",
-           "run_git", "clone_auth_scheme_for", "storage_save_bytes", "storage_delete_object"]
+           "run_git", "clone_auth_scheme_for", "storage_save_bytes", "storage_delete_object","local_engine_recognition_disabled", "readonly_sandbox_audit_events", "readonly_external_api_audit_events", "AuditQueryError",]
 
 
 # ---------- N13：跨域写补偿应用端点（幂等分发） ----------
@@ -3807,6 +3816,11 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_meta_row": (
         "SELECT skill_name, scope, owner_id, agent_type, category_id, "
         "cat_l1_id, cat_l2_id, tags FROM skill WHERE id=? AND is_active=1"),
+    # Issue #6776：批量概览重新生成的一次取数（列序与脚本 candidate_from_row 对齐）
+    "skill_overview_candidates": (
+        "SELECT id, skill_name, scope, owner_id, description, summary, intro_override, "
+        "tags, custom_vars, cat_l1_id, cat_l2_id, agent_type, skill_path FROM skill "
+        "WHERE is_active=1 ORDER BY scope, agent_type, skill_name"),
     "skill_created_by": "SELECT created_by FROM skill WHERE id=? AND is_active=1",
     "skill_name_path": "SELECT skill_name, skill_path FROM skill WHERE id=? AND is_active=1",
     "skill_repo_full_row": (
@@ -4108,6 +4122,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT summary, download_count, created_at, updated_at, created_by, updated_by "
         "FROM skill WHERE id=?"),
     "skill_summary_update": "UPDATE skill SET summary=?, updated_at=datetime('now') WHERE id=?",
+    # Issue #6776：批量概览重新生成——单条 UPDATE 写整组概览字段，生成成功才调用，
+    # 调用方传入未变化字段的现值，故未变化列不产生实际改动。
+    "skill_overview_update": (
+        "UPDATE skill SET description=?, summary=?, cat_l1_id=?, cat_l2_id=?, tags=?, "
+        "intro_override=?, custom_vars=?, updated_at=datetime('now') WHERE id=?"),
     "skill_meta_patch_update": (
         "UPDATE skill SET description=?, agent_type=?, category_id=?, cat_l1_id=?, "
         "cat_l2_id=?, tags=?, summary=?, display_name=?, updated_by=?, "
@@ -4435,6 +4454,16 @@ _ANY_QUERIES: dict[str, str] = {
     # 列名与 WHERE 逐字照抄原直发句，只按主键覆写 updated_at。
     "takeover_touch_updated_at": (
         "UPDATE takeover_sessions SET updated_at=? WHERE id=?"),
+    # ── 归属回填（Issue #6125）──────────────────────────────────────────────
+    # `issue.user_id` 在归因 miss 时落 0；该登录名后续解析成功时由 mgmt 台账
+    # （`grape_t_user_attribution_pending`）驱动 `backfill_issue_user_id_by_login` 回填。
+    # 谓词用「NULL / 空串 / '0' 哨兵」三种字符串比较，**不用 `user_id=0`**：MySQL 对
+    # VARCHAR 列与整数比较会隐式转数字，任何非数字 user_id 都会命中（把真实归属写成 0）。
+    "issue_unattributed_by_login": (
+        "SELECT id FROM issue "
+        "WHERE repo_key=? AND (user_id IS NULL OR user_id='' OR user_id='0') "
+        "AND (LOWER(assignee)=LOWER(?) OR LOWER(created_by)=LOWER(?)) "
+        "ORDER BY id LIMIT ?"),
 }
 
 
@@ -5060,12 +5089,88 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
     return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
 
 
+# Issue #5271：失败留痕按 task_id 时间窗限频。pipeline_status / stall_observe 会秒级
+# 重复观测同一失败，未限频时 WARNING 淹没真实告警。限频只压缩「同一 task 同一窗口」的
+# 重复噪声：不同 task 仍各自留痕，成功一次即清空该 task 的节流项。
+#
+# 数值来源（五源闸门；登记与定案证据见 docs/issue-5271/pending-values.md）：
+#   窗口 600.0：业务要求来自 #5271「失败留痕保留 + task_id 维度限频」；窗口长度本身无
+#     实测 → <undecided: 需要生产同 task 失败速率与可接受告警延迟测量来收敛>
+#   上限 1024：节流表内存有界的工作值 → <undecided: 需要并发失败 task 基数与单进程
+#     内存预算测量来收敛>
+# 二者均可由 GRAPE_LATEST_MSG_WARN_WINDOW（秒）/ GRAPE_LATEST_MSG_WARN_MAX_KEYS 覆盖，
+# 测量到位后按实测收敛默认值。
+_LATEST_MSG_WARN_WINDOW_DEFAULT = 600.0  # <undecided: pending-values>
+_LATEST_MSG_WARN_MAX_KEYS_DEFAULT = 1024  # <undecided: pending-values>
+# 节流表必须有界的硬顶：env 给出有限但巨大的值（如 1e308）时按硬顶收敛，
+# 否则「运维误配不关闭限频」会退化为近乎无界增长。
+_LATEST_MSG_WARN_MAX_KEYS_CEILING = 65536
+# 按 task_id 固定窗口去重复用 kernel 单源 `WindowDeduper`（窗口滚动 + reset + 有界淘汰）。
+# 单例随环境覆盖的窗口/上限变化重建；`clock` 动态读 `_now`，测试可替换时钟。
+_now = time.monotonic
+_latest_msg_warn_deduper: WindowDeduper | None = None
+_latest_msg_warn_deduper_limits: tuple[float, int] | None = None
+
+
+def _positive_env(name: str, default, convert):
+    """读取正数 env 覆盖；非数值/非有限/溢出/非正一律回退默认（运维误配不关闭限频）。"""
+    import math
+    import os as _os
+    try:
+        v = convert(_os.environ.get(name, ""))
+        finite = math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if finite and v > 0 else default
+
+
+def _latest_msg_warn_window_s() -> float:
+    return _positive_env("GRAPE_LATEST_MSG_WARN_WINDOW",
+                         _LATEST_MSG_WARN_WINDOW_DEFAULT, float)
+
+
+def _latest_msg_warn_max_keys() -> int:
+    max_keys = _positive_env("GRAPE_LATEST_MSG_WARN_MAX_KEYS",
+                             _LATEST_MSG_WARN_MAX_KEYS_DEFAULT,
+                             lambda s: int(float(s)))
+    return min(max_keys, _LATEST_MSG_WARN_MAX_KEYS_CEILING)
+
+
+def _latest_msg_warn_deduper_for(window: float, max_keys: int) -> WindowDeduper:
+    global _latest_msg_warn_deduper, _latest_msg_warn_deduper_limits
+    limits = (window, max_keys)
+    if _latest_msg_warn_deduper is None or _latest_msg_warn_deduper_limits != limits:
+        _latest_msg_warn_deduper = WindowDeduper(
+            window_seconds=window, clock=lambda: _now(), max_keys=max_keys)
+        _latest_msg_warn_deduper_limits = limits
+    return _latest_msg_warn_deduper
+
+
+def _warn_latest_task_messages(task_id: str, exc: BaseException) -> None:
+    """按 task_id 限频的失败留痕（Issue #5271；异常文本保留原样便于定位）。"""
+    deduper = _latest_msg_warn_deduper_for(
+        _latest_msg_warn_window_s(), _latest_msg_warn_max_keys())
+    if not deduper.note(task_id).emit_full:
+        return
+    log.warning(f"latest_task_messages: query failed task={task_id}: {exc} "
+                f"{db_registry.conn_facts('runtime')}")
+
+
+def _clear_latest_task_messages_warn(task_id: str) -> None:
+    """读取成功后清空该 task 的告警节流项（下一次故障立即留痕）。"""
+    if _latest_msg_warn_deduper is not None:
+        _latest_msg_warn_deduper.reset(task_id)
+
+
 def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
     """Issue #4412：只读任务消息流（seq 升序；含 content 供错误流兜底观测）。
 
     API/可观测性读侧的 public 单源——调用方（api/pipeline_status、engine/
     stall_observe）不得再各自持有 engine 私有查询。task_id 为空 / 查询失败
     由调用方降级为 []。
+
+    Issue #5271：失败留痕按 task_id 时间窗限频，避免秒级重复观测把同一失败刷成
+    告警洪峰；读取成功即清空该 task 的节流项，恢复后的再次故障照常留痕。
     """
     if not task_id:
         return []
@@ -5084,8 +5189,9 @@ def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
     except Exception as exc:
         # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）对 [] 只是
         # 降级，外层 try 捕获不到这里的 return，静默返回等于丢可观测性。
-        log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
+        _warn_latest_task_messages(task_id, exc)
         return []
+    _clear_latest_task_messages_warn(task_id)
     out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
             "created_at": r[4], "seq": r[5]} for r in rows]
     out.reverse()
@@ -5125,6 +5231,87 @@ def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
                 sql, params = _issue_vcs_in_stmt(name, part)
                 cur = c.execute(sql, params)
                 total += int(getattr(cur, "rowcount", 0) or 0)
+    return total
+
+
+# ── 归属回填（Issue #6125）──────────────────────────────────────────────────
+# `issue.user_id` 在归因 miss 时落 0；该登录名后续解析成功时由 mgmt 台账
+# （`grape_t_user_attribution_pending`）驱动本原语回填历史归属。写留在本域（issue 归
+# runtime），调用方只传 (repo_key, login, user_id, limit) —— 三库拓扑不会 1146。
+# 读候选用上方 `_ANY_QUERIES` 的 `issue_unattributed_by_login`；写语句是随批大小生成
+# 占位符的单条 `UPDATE ... WHERE id IN (...)`（无法静态登记），谓词与旧逐行语句逐字一致。
+
+
+def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,
+                                    limit: int = 100, max_pages: int = 10) -> int:
+    """回填该仓库下「assignee/created_by = login 且 user_id 为空/0」的需求行归属。
+
+    ``limit`` / ``max_pages`` 数值来源见 docs/issue-6125/pending-values.md
+    （`<undecided>`：缺积压规模实测）。
+
+    Issue #6125：归因 miss 期间建卡的 `issue` 行 user_id 落 0（个人看板与 scope=user 派发
+    口径失真）。登录名后续解析成功时，mgmt 台账驱动本原语把历史行回填成权威 user_id。
+
+    Issue #6126 范围标注：**历史数据回填属另立单**（#6126 明确不做回填）——本原语为
+    #6125 既有承载，#6126 验收不覆盖回填行为；保留实现供回填专项单复用。
+
+    - 候选锁外读（`read_all_any`），写走本域 `_any_tx`（短事务，单库拓扑才持 db_lock）；
+    - 分页 ≤ `limit`（默认 100）/批，最多 `max_pages` 批，避免单仓历史行拖死事件线程；
+    - 已归属行不会被覆盖（UPDATE 带同样的空/0 谓词，天然幂等）。
+    返回实际回填行数。
+    """
+    rk = str(repo_key or "").strip()
+    login_s, uid = str(login or "").strip(), str(user_id or "").strip()
+    if not rk or not login_s or uid in ("", "0"):
+        return 0
+    size = max(1, min(int(limit or 100), 500))
+    total = 0
+    for _ in range(max(1, int(max_pages or 1))):
+        try:
+            rows = read_all_any("issue_unattributed_by_login",
+                                (rk, login_s, login_s, size))
+        except Exception as exc:  # noqa: BLE001 - 回填失败只留痕，不影响解析结果
+            log.warning(f"attribution backfill candidates failed (repo={rk!r}, login={login_s!r}): {exc}")
+            return total
+        ids = [r[0] for r in (rows or []) if r and r[0] is not None]
+        if not ids:
+            return total
+        try:
+            # CS4-13：单批 UPDATE（IN 列表），不再逐行 execute —— 同批 ≤size 行，
+            # 占位符按行数生成、值全部参数绑定；谓词与原逐行语句一致（只认空/0 行）。
+            marks = ",".join("?" for _ in ids)
+            sql = ("UPDATE issue SET user_id=? WHERE id IN (" + marks + ") "
+                   "AND (user_id IS NULL OR user_id='' OR user_id='0')")
+            with _any_tx() as c:
+                cur = c.execute(sql, (uid, *ids))
+                _changed = int(getattr(cur, "rowcount", 0) or 0)
+                total += _changed
+            # C3（平台复审惯例同 issue_status_failed_backfill）：批量改写需求归属是
+            # 系统态写操作，必须可从审计链路回溯「何时、依据哪次解析、把哪些需求判给
+            # 该用户」；审计失败显式 ERROR，不再静默降级为 warning。
+            if _changed:
+                try:
+                    from src.domains.mgmt.public import log_audit
+                    log_audit(
+                        "issue_user_id_backfill",
+                        user_id=uid,
+                        detail={
+                            "repo_key": str(rk or ""),
+                            "login": str(login_s or ""),
+                            "user_id": str(uid),
+                            "updated": int(_changed),
+                            "source": "runtime_public_backfill_issue_user_id_by_login",
+                        },
+                    )
+                except Exception as _au:  # noqa: BLE001 - 审计失败必须可见
+                    log.error(
+                        f"attribution backfill audit failed (repo={rk!r}, login={login_s!r}): {_au}"
+                    )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"attribution backfill write failed (repo={rk!r}, login={login_s!r}): {exc}")
+            return total
+        if len(ids) < size:
+            return total
     return total
 
 
@@ -6970,12 +7157,15 @@ def dashboard_runtime_rows(org_id=None) -> list[tuple]:
     末列 `installed`（Issue #4228）：本机直连引擎的可用性判据以
     ``installed && healthy`` 表达（见 ``engine_health_ok``），面板汇总与明细
     同源派生需要该列；远端行该列无意义，取值不参与远端判定。
+
+    其后的 `probe_reason`（Issue #6758）：最近一次探活失败分类，由心跳落库；
+    本机直连引擎的探活结果走内存，该列对其无意义。
     """
     sql = ("SELECT ar.id, ar.name, ar.credential_id, ar.status, ar.last_seen_at, ar.provider, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent, ar.version, rc.name AS rc_name, "
            "rc.device_name, rc.status AS cred_status, rc.id AS cred_pk, ar.host_name, "
            "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id, "
-           "ar.installed "
+           "ar.installed, ar.probe_reason "
            "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON ar.credential_id = rc.id")
     params: list = []
     if org_id:
@@ -10254,6 +10444,55 @@ def refresh_whitelist_cache() -> None:
     _WhitelistCache.get().refresh()
 
 
+# ── 沙箱审计只读查询面（mgmt 管理面跨进程消费）────────────────────────────
+# 管理进程不初始化沙箱组件（init_sandbox_components 会建 runtime 属主表），只按写侧
+# 发布的路径事实读 JSONL。失败分类在这里定型，调用方不必知道 runtime 内部异常类型。
+
+
+class AuditQueryError(Exception):
+    """只读审计查询失败。
+
+    reason 区分两种「查不到」的原因——二者都与「该任务无审计事件」不同：
+    - path_unpublished：写侧未发布路径事实（读写两侧不在同一文件系统）；
+    - log_unreadable：事实中的路径不可达或内容不可读。
+    """
+
+    def __init__(self, reason: str, message: str, path: str = ""):
+        super().__init__(message)
+        self.reason = reason
+        self.path = path
+
+
+def readonly_sandbox_audit_events(task_id: str) -> list[dict]:
+    """只读查询沙箱审计记录（不建目录、不生成密钥、不起写线程）。"""
+    from src.domains.runtime.agents.sandbox.bootstrap import get_readonly_sandbox_audit as _impl
+
+    return _readonly_audit_events(_impl, task_id)
+
+
+def readonly_external_api_audit_events(task_id: str) -> list[dict]:
+    """只读查询外部 API 审计记录。"""
+    from src.domains.runtime.agents.sandbox.bootstrap import (
+        get_readonly_external_api_audit as _impl,
+    )
+
+    return _readonly_audit_events(_impl, task_id)
+
+
+def _readonly_audit_events(get_audit, task_id: str) -> list[dict]:
+    from src.domains.runtime.agents.sandbox.audit import AuditLogUnreadable
+    from src.domains.runtime.agents.sandbox.bootstrap import AuditPathUnpublished
+
+    try:
+        audit = get_audit()
+    except (AuditPathUnpublished, OSError) as e:
+        raise AuditQueryError("path_unpublished", str(e))
+    try:
+        return audit.get_events_by_task(task_id)
+    except AuditLogUnreadable as e:
+        raise AuditQueryError("log_unreadable", str(e), getattr(audit, "path", ""))
+
+
 def is_plugin_mode() -> bool:
     """当前管线模式是否为 plugin（plugin/legacy 二选一）。"""
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _impl
@@ -10290,12 +10529,18 @@ def cancel_direct_task(seq: int) -> bool:
 
 
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
-                 repo_key_override: str = "", replay: bool = False) -> dict:
-    """事件处理管道入口（内部触发场景复用，Issue #2118 重试路径）。"""
+                 repo_key_override: str = "", replay: bool = False,
+                 defer_rate_limited: bool = False) -> dict:
+    """事件处理管道入口（内部触发场景复用，Issue #2118 重试路径）。
+
+    ``defer_rate_limited`` 原样透传实现层：收件箱消费侧按签名探测该参数来决定
+    「限流命中是延后还是丢弃」，门面少透一个参数就会让延后静默退回丢弃。
+    """
     from src.domains.runtime.pipeline.event_pipeline import run_pipeline as _impl
 
     return _impl(raw_body, headers, account=account,
-                 repo_key_override=repo_key_override, replay=replay)
+                 repo_key_override=repo_key_override, replay=replay,
+                 defer_rate_limited=defer_rate_limited)
 
 
 def run_git(args: list, token: str = "", timeout: int = 900,
@@ -10571,3 +10816,12 @@ def machine_health_capacity_reader(specs: list) -> dict:
             "provider_uid": str(_uid.get(pid) or ""),
         }
     return out
+
+def local_engine_recognition_disabled() -> bool:
+    """本机引擎识别开关（``disable_recognize_local_engine``）的 public 契约。
+
+    Issue #6614 复审（R3）：mgmt 需要该判定但不得直连 ``runtime.engine.engine_select``
+    内部模块；实现留在 runtime 侧，调用方只依赖本函数名。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    return bool(disable_recognize_local_engine())

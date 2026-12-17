@@ -75,7 +75,8 @@ codearts CLI（ACP child, stdout session/update）
 - 阈值 = 任务生效的 `no_progress_timeout_sec`（默认 600s，per-skill/per-repo/任务 env 可覆盖），
   不新增第二把尺子；
 - 豁免上限 = `max(阈值 × 3, env NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS)`，默认 1800s @600s 阈值；
-  低于阈值不接受（否则等同关闭豁免）。
+  低于阈值不接受。上限只影响任务侧 `reasoning_idle`/`reasoning_held` 诊断与事件侧回收，
+  不关闭任务侧 `reasoning_active` 豁免。
 
 ### 2.2.1 数值登记（架构守护 B2 五源闸门）
 
@@ -87,9 +88,10 @@ codearts CLI（ACP child, stdout session/update）
   215s 处流中断、831s 时被判死；生产尚未观测到 >1800s 的健康 reasoning-only 连续输出
   （empirical：仅此一条轨迹入库）。
 - Calculation：`3 × 600s 阈值 = 1800s` ≥ 观测到的最长健康 reasoning 段（215s）的 8 倍余量；
-  同时 < 2× no_progress 超时重派上限叠加窗，保证豁免不会把重派周期拖穿。
-- Risk if set lower（×2=1200s）：健康长推理被判 `reasoning_idle_exhausted` 提前重派，重派
-  又重启推理 → 白耗引擎调用；
+  同时 < 2× no_progress 超时重派上限叠加窗，保证事件侧豁免不会把重派周期拖穿
+  （任务侧 reasoning 流式即不重派，不受该周期约束）。
+- Risk if set lower（×2=1200s）：任务侧更早从 `reasoning_idle` 转 `reasoning_held` 诊断
+  （#6726 起不重派），事件侧更早回收 reasoning-only 执行，长推理事件可能被提前回收；
 - Risk if set higher（×5=3000s）：模型流真中断时事件侧最长挂 50 分钟才回收，僵尸事件堆积。
 - Confidence：**provisional**——<undecided: 需 reasoning-only 任务 p95 实测分布替换为实测档位；
   env `NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS` 提供整体抬升/规整出口。
@@ -107,9 +109,12 @@ codearts CLI（ACP child, stdout session/update）
 
 ### 2.3 消费方
 
-- 任务侧 `scheduler._sweep_no_progress_tasks`：`progress` → 跳过；`reasoning_idle` → 写一次
-  `NO_PROGRESS_REASONING_IDLE` 诊断；`stalled` → 原重派/收口路径，诊断追加四类时间戳与
-  `progress_verdict` / `stall_kind`（**追加式**，既有 `silent_sec`/`threshold`/`reason` 键不变）。
+- 任务侧 `scheduler._sweep_no_progress_tasks`：`progress` 且未命中重复步 → 跳过；
+  `reasoning_active=true` 为唯一豁免 → 写一次 `NO_PROGRESS_REASONING_IDLE`（窗内）或
+  `NO_PROGRESS_REASONING_HELD`（超上限）诊断，不重派/不耗尽/不判死，收口交给任务总时长预算
+  （`progress` 命中重复步时同样只诊断）；其余（`stalled` 且无 reasoning 流，或 `progress`
+  命中重复步但无 reasoning 流）→ 原重派/收口路径，诊断追加四类时间戳与 `progress_verdict` /
+  `stall_kind`（**追加式**，既有 `silent_sec`/`threshold`/`reason` 键不变）。
 - 事件侧 `cleanup._pending_self_report_live_seqs`：由「最新一条消息 < 窗口」改为同一
   `classify_progress`（阈值取活跃窗）。语义变化：reasoning-only 执行由「无限豁免」变为
   「有界豁免」，超上限后事件可回收。
@@ -134,7 +139,7 @@ codearts CLI（ACP child, stdout session/update）
 | 决策 | 选项 | 选择 | 理由 |
 |------|------|------|------|
 | 判死依据 | 最后活动 / 最后有效进展 | 最后有效进展 | 最后活动无法区分 reasoning 空转与卡死（本单成因） |
-| reasoning | 计入进展 / 单独信号 | 单独信号 + 有界豁免 | 保留可观测性，但不无限推迟判死 |
+| reasoning | 计入进展 / 单独信号 | 单独信号（流式即存活） | 保留可观测性；任务侧不重派，收口交给任务总时长预算（#6726），事件侧仍有界豁免 |
 | 阈值来源 | 新增配置 / 复用现有 | 复用 `no_progress_timeout_sec` + `PENDING_STREAM_ACTIVE_WINDOW_SECONDS` | 避免 #1071「两处各写一份」再分叉 |
 | 判定实现位置 | sweeper 各自实现 / liveness 单点 | `liveness.classify_progress` | 任务侧 + 事件侧 + worker 探针共用同一函数 |
 | 健康分 | 参与计分 / 仅透出 | 仅透出 | 计分影响派发过滤，改语义风险高 |
@@ -143,10 +148,10 @@ codearts CLI（ACP child, stdout session/update）
 
 | 风险 | 缓解 |
 |------|------|
-| 放宽后真实卡死检出变慢 | 双重判据：有效进展超窗与指纹重复（#3741）并列，豁免带上限；回放用例验证检出时延 |
+| 放宽后真实卡死检出变慢 | 双重判据：有效进展超窗与指纹重复（#3741）并列；指纹重复步在 reasoning 仍流式时让位任务总时长预算，无 reasoning 流时仍按重派上限收口；回放用例验证检出时延 |
 | 事件类型分类不准 | 只把明确产生副作用/产出的动作计为进展；`TestProgressTimestamps` 覆盖各类型 |
 | 两侧判据再分叉 | 判定函数单一（`classify_progress`），窗口单一（`liveness`），调用方不得写 `< window` |
-| 回滚 | `no_progress_enabled=false` 恢复「只诊断不动任务」；豁免上限 env 可调低至阈值（等于关闭豁免） |
+| 回滚 | `no_progress_enabled=false` 恢复「只诊断不动任务」；豁免上限 env 可调低至阈值（任务侧 `reasoning_active` 仍免重派、诊断转 `reasoning_held`，事件侧更早回收） |
 
 ## 4. 测试
 
@@ -155,8 +160,8 @@ codearts CLI（ACP child, stdout session/update）
 - `TestClassifyProgress`：三态 + 四种 stalled 细分 + 豁免上限（env 覆盖、低于阈值下限）；
 - `TestProgressTimestamps`：四类时间戳、reasoning/step_* 不计入进展、事件分类单一来源；
 - `TestStreamActive`：窗口边界；
-- `TestSweepJudge`：真静默仍重派 / 持续 reasoning 不重派 / 超豁免重派 / 工具心跳即进展 /
-  关闭开关时只留 DISABLED；
+- `TestSweepJudge`：真静默仍重派 / 持续 reasoning 不重派 / 超豁免转 HELD 不重派 /
+  工具心跳即进展 / 关闭开关时只留 DISABLED；
 - `TestReplay151404`：轨迹回放（真静默 → `stream_silent`；反事实持续 reasoning → 不重派）；
 - `TestEventSideSharesJudge`：事件侧四态；
 - `TestProgressProbe`：worker 侧三态与日志。

@@ -49,8 +49,14 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 BASELINE = REPO / "configs" / "db_lock_external_io_baseline.json"
 
-# 锁实体名（无条件认定为全局 db_lock）
-LOCK_NAMES = {"db_lock", "_db_lock"}
+# 锁实体名（无条件认定为全局 db_lock 或其同源互斥锁）
+# Issue #6865：把「锁内不得做外部 IO」从 db_lock 扩到仓库级/构建级/A2A drain 锁——
+# `_repo_lock(base)` 是带参上下文管理器（with 的 context_expr 是 Call），
+# `_build_lock` / `_crossproc_lock` 是构建互斥，`_A2A_DRAIN_LOCK` 是 A2A 排空互斥。
+LOCK_NAMES = {
+    "db_lock", "_db_lock",
+    "_repo_lock", "_build_lock", "_crossproc_lock", "_A2A_DRAIN_LOCK",
+}
 # 惯用的远程客户端变量名（`def f(client)` 这类入参没有"工厂赋值"可供绑定识别）
 IO_VAR_NAMES = frozenset({"client", "_client", "vcs", "_vcs", "vcs_client"})
 
@@ -182,6 +188,10 @@ class _Scanner(ast.NodeVisitor):
             return node.id in self.lock_aliases
         if isinstance(node, ast.Attribute):
             return node.attr in self.lock_aliases
+        # 带参上下文管理器形态：`with _repo_lock(base):` / `with _crossproc_lock():`
+        # 的 context_expr 是 Call，锁名在被调用函数上。
+        if isinstance(node, ast.Call):
+            return self._is_lock_expr(node.func)
         return False
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
