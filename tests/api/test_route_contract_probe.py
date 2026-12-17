@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import subprocess
@@ -8,15 +9,20 @@ from pathlib import Path
 
 import pytest
 
+from src.kernel.runtime_claim_hint import V1_CLAIM_ROUTES
+
 PROBE = Path(__file__).resolve().parents[2] / "scripts" / "probe" / "route_contract_probe.py"
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 
-CLAIM_PATHS = (
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim",
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim-bound",
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag/{tag}",
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag-bound/{tag}",
-)
+CLAIM_PATHS = V1_CLAIM_ROUTES
+
+
+def test_claim_routes_share_single_source_with_mgmt_fallback():
+    spec = importlib.util.spec_from_file_location("route_contract_probe", PROBE)
+    assert spec and spec.loader
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    assert tuple(probe.CLAIM_ROUTES) == tuple(V1_CLAIM_ROUTES)
 
 
 def _run(args, env_extra):

@@ -8,6 +8,13 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.kernel.runtime_claim_hint import V1_CLAIM_ROUTES  # noqa: E402
 
 DEFAULT_PORTS = {"mgmt": 8081, "event": 8082, "worker": 8083, "insight": 8084}
 DEFAULT_CONF = "/etc/nginx/conf.d/grape.conf"
@@ -20,12 +27,7 @@ UPSTREAM_ROLE = {
     "grape_worker": "worker", "grape_insight": "insight",
 }
 
-CLAIM_ROUTES = (
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim",
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim-bound",
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag/{tag}",
-    "/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag-bound/{tag}",
-)
+CLAIM_ROUTES = V1_CLAIM_ROUTES
 CLAIM_ROLE = "worker"
 
 
