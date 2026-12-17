@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """tests/runtime 既有失败的机读基线（quarantine 清单）。
 
-`tests/runtime` 有一批与运行态/环境相关的既有失败，`make lint` 又不跑这批用例，于是
-门禁层分不清「基线本来就红」与「本任务引入的失败」：要么整支拒跑，要么在 CI 里常驻
-红、被当成噪声忽略。
+`tests/runtime` 有一批与运行态/环境相关的既有失败，`make lint` 不跑这批用例。清单把
+基线已知失败钉成快照，门禁据此区分「基线既有失败」与「本任务引入的失败」，不必整支
+拒跑，也不会在 CI 里常驻红被当成噪声。
 
 本脚本把既有失败记进 `configs/runtime_quarantine_baseline.json`（与
 `configs/*_baseline.json` 同款命名），再按本次实测与清单的关系判定：
@@ -20,9 +20,10 @@
 `--update-quarantine` 以本次实测失败重建清单，新增键须显式 `--allow-increase`：条目总数
 相等不代表清单没变（一处修复配一处新增），按总数判定等于放行全新失败。
 
-清单为空时门禁按「只采集不判定」运行（摘要行 `"initialized":0` 且 stderr 明示）：空清单下
-每处失败都会被算成「新增」，判红等于把整支套件的现状算在本任务头上。落盘快照后转入
-严格判定，新增与滞留一律 exit 1。
+清单为空时只跳过「新增/滞留」判定（摘要行 `"initialized":0` 且 stderr 明示）：空清单下
+每处失败都会被算成「新增」，判红等于把整支套件的现状算在本任务头上。收集期错误与清单
+不可解析与清单内容无关，空清单下同样 fail-closed。落盘快照后转入严格判定，新增与滞留
+一律 exit 1。
 
 输出末行固定为可机读摘要：`RUNTIME-QUARANTINE-RESULT {"known":n,"new":n,"stale":n,"passed":n,"errors":n,"unobserved":n,"initialized":0|1}`。
 
@@ -32,8 +33,8 @@
     python3 scripts/run_runtime_tests.py --update-quarantine    # 以本次实测失败重建清单
     python3 scripts/run_runtime_tests.py --update-quarantine --allow-increase  # 显式扩容
 
-退出码：0 = 无新增失败且清单无滞留（或清单尚未初始化）；1 = 新增失败 / 清单过期 / 收集期错误 /
-执行失败（fail-closed）。
+退出码：0 = 无新增失败且清单无滞留（清单未初始化时还要求无收集期错误）；1 = 新增失败 /
+清单过期 / 收集期错误 / 执行失败（fail-closed）。
 """
 from __future__ import annotations
 
@@ -213,9 +214,10 @@ def main() -> int:
 
     # 空清单 = 还没人跑过 --update-quarantine 落盘基线快照。此时「新增失败」与「基线既有失败」
     # 无法区分，硬判红等于把整支 tests/runtime 的现状当成本任务引入；只报采集结果并要求初始化。
+    # 收集期错误与清单内容无关（模块导入失败说明环境缺依赖），空清单下同样判红。
     initialized = bool(known)
     if not initialized:
-        print(f"⚠️ {NAME}: quarantine 清单未初始化（0 条）→ 本次只采集不判定："
+        print(f"⚠️ {NAME}: quarantine 清单未初始化（0 条）→ 本次跳过新增/滞留判定："
               f"在能跑通 tests/runtime 的环境执行 --update-quarantine 落盘快照后本门禁才生效；"
               f"当前实测失败 {len(failed)} 处", file=sys.stderr)
 
@@ -243,7 +245,7 @@ def main() -> int:
         "initialized": 1 if initialized else 0,
     }, ensure_ascii=False, separators=(",", ":")))
     if not initialized:
-        return 0
+        return 1 if errors else 0
     return 1 if (new or stale or errors) else 0
 
 

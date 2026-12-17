@@ -1,7 +1,8 @@
 """Issue #5177：`scripts/run_runtime_tests.py` 的失败分类口径。
 
 替身只替换「跑 pytest」这一步（写出 junit xml），分类、退出码与摘要行都走脚本真实实现：
-已知失败不判红、新增失败判红、清单滞留判红、收集期错误判红、空清单只采集不判定。
+已知失败不判红、新增失败判红、清单滞留判红、收集期错误判红（空清单下同样判红）、
+空清单只跳过新增/滞留判定。
 """
 from __future__ import annotations
 
@@ -108,6 +109,14 @@ class TestMain:
         summary = [ln for ln in capsys.readouterr().out.splitlines()
                    if ln.startswith(runner.SUMMARY_PREFIX)]
         assert summary and json.loads(summary[-1].split(" ", 1)[1])["initialized"] == 0
+
+    def test_uninitialized_manifest_still_fails_on_collection_error(self, monkeypatch, tmp_path):
+        """空清单只跳过新增/滞留判定：收集期错误与环境缺依赖相关，不能跟着一起变绿。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("", "tests/runtime/test_c.py", "error")]))
+        manifest = _quarantine(tmp_path, [])
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "tests/runtime"])
+        assert rc == 1
 
     def test_update_refuses_increase_without_allow(self, monkeypatch, tmp_path):
         monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(

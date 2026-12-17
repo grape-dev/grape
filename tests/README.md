@@ -155,7 +155,8 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 不是「允许新增的额度」。判定按新增集合而非条目总数：一处修复配一处新增会让总数不变，
 却已放行全新失败。
 
-清单为空表示快照尚未落盘，此时脚本只采集不判定（摘要行 `"initialized":0`）。首次初始化：
+清单为空表示快照尚未落盘，此时脚本只跳过「新增/滞留」判定（摘要行 `"initialized":0`）；
+收集期错误不依赖清单内容，空清单下同样 exit 1。首次初始化：
 
 ```bash
 python3 scripts/run_runtime_tests.py tests/runtime --update-quarantine --allow-increase

@@ -1642,12 +1642,12 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
                             tests/deploy/test_issue_6849_waf_alert.py
 
-  # Issue #5177：`tests/runtime` 的既有失败此前在门禁层不可区分——`make lint` 不跑这批
-  # 用例，CI 里只登记了零散文件，于是「基线本来就红」与「本任务引入」混在一起。本 job
-  # 用 configs/runtime_quarantine_baseline.json 把基线已知失败钉成清单：失败条目不在清单
-  # （新增）、清单条目已修复（滞留）都判红，基线红不再常驻。
+  # Issue #5177：`tests/runtime` 的既有失败按清单口径判定——`make lint` 不跑这批用例，
+  # CI 里只登记了零散文件。本 job 用 configs/runtime_quarantine_baseline.json 把基线已知
+  # 失败钉成清单：失败条目不在清单（新增）、清单条目已修复（滞留）都判红，基线红不再常驻。
   # 整支套件规模大（万级用例），故独立成 job、与 20 分钟的 lint job 分开计时；
-  # 清单未初始化（tests 为空）时脚本只采集不判定，先把基线快照落盘再转为严格判定。
+  # 清单未初始化（tests 为空）时脚本跳过新增/滞留判定、只采集，收集期错误仍判红；
+  # 落盘基线快照后转为严格判定。
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 120
