@@ -318,7 +318,8 @@ class TestTranslateCreateTable:
 
     def test_text_default_numeric_literal_becomes_expression(self):
         out = mc.translate_sql("CREATE TABLE t (user_id TEXT DEFAULT 0, seq INT)")
-        assert "user_id TEXT DEFAULT (0)" in out.split(",")[0], out
+        # 数字哨兵按字符串给值：TEXT 列存的是字符串，DEFAULT (0) 的类型不匹配会被拒
+        assert "user_id TEXT DEFAULT ('0')" in out.split(",")[0], out
         assert "seq INT" in out, out
 
     def test_mediumtext_default_json_becomes_expression(self):
@@ -368,6 +369,76 @@ class TestTranslateCreateTable:
         out = mc.translate_sql("CREATE TABLE t (payload TEXT DEFAULT '{}', id INT)")
         assert "payload TEXT DEFAULT ('{}')" in out, out  # 字面量 DEFAULT 转表达式
         assert "id INT" in out, out
+
+
+# ====== TEXT 默认值形态（服务端版本分流） ======
+
+
+class TestTextDefaultMode:
+    """形态判定：MySQL 8.0.13 起表达式默认值；MariaDB 走字面量；更早版本只能剥除。"""
+
+    @pytest.mark.parametrize("server_info", ["8.0.46", "8.0.13", "9.1.0"])
+    def test_mysql_supports_expression_defaults(self, server_info):
+        assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_EXPRESSION
+
+    @pytest.mark.parametrize("server_info", ["8.0.12", "5.7.44"])
+    def test_mysql_before_8_0_13_strips(self, server_info):
+        assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_STRIP
+
+    @pytest.mark.parametrize("server_info", ["10.11.6-MariaDB", "5.5.5-10.5.29-MariaDB"])
+    def test_mariadb_uses_literal_defaults(self, server_info):
+        # MariaDB 握手会带 5.5.5- 兼容伪装前缀，版本取最后一段
+        assert mc.text_default_mode_for(server_info) == mc._TEXT_DEFAULT_LITERAL
+
+    def test_unknown_version_keeps_expression(self):
+        # 拿不到版本时按现代默认，不能静默退化成剥除
+        assert mc.text_default_mode_for("") == mc._TEXT_DEFAULT_EXPRESSION
+        assert mc.text_default_mode_for("unknown") == mc._TEXT_DEFAULT_EXPRESSION
+
+
+class TestTextDefaultTranslation:
+    """同一列定义在三种形态下的产出（translate_sql 按握手登记的形态分流）。"""
+
+    _DDL = ("CREATE TABLE t (a TEXT NOT NULL DEFAULT 'x', b TEXT DEFAULT 0, "
+            "c MEDIUMTEXT DEFAULT '{}', created_at TEXT DEFAULT (datetime('now')))")
+
+    @pytest.fixture(autouse=True)
+    def _restore_mode(self, monkeypatch):
+        monkeypatch.setattr(mc, "_TEXT_DEFAULT_MODE", mc._TEXT_DEFAULT_EXPRESSION)
+
+    def test_expression_mode(self):
+        out = mc.translate_sql(self._DDL)
+        assert "a TEXT NOT NULL DEFAULT ('x')" in out, out
+        assert "b TEXT DEFAULT ('0')" in out, out
+        assert "c MEDIUMTEXT DEFAULT ('{}')" in out, out
+        assert "created_at TEXT DEFAULT (CAST(NOW() AS CHAR))" in out, out
+
+    def test_literal_mode(self, monkeypatch):
+        monkeypatch.setattr(mc, "_TEXT_DEFAULT_MODE", mc._TEXT_DEFAULT_LITERAL)
+        out = mc.translate_sql(self._DDL)
+        assert "a TEXT NOT NULL DEFAULT 'x'" in out, out
+        assert "b TEXT DEFAULT '0'" in out, out          # 数字哨兵按字符串给值
+        assert "c MEDIUMTEXT DEFAULT '{}'" in out, out
+        assert "DEFAULT (" not in out.split("created_at")[0], out
+
+    def test_strip_mode_keeps_type_and_not_null(self, monkeypatch):
+        monkeypatch.setattr(mc, "_TEXT_DEFAULT_MODE", mc._TEXT_DEFAULT_STRIP)
+        out = mc.translate_sql(self._DDL)
+        assert "a TEXT NOT NULL" in out and "a TEXT NOT NULL DEFAULT" not in out, out
+        assert "b TEXT," in out, out
+        # 括号表达式默认值不经剥除路径（翻译后是 CAST(NOW() AS CHAR)）
+        assert "created_at TEXT DEFAULT (CAST(NOW() AS CHAR))" in out, out
+
+    @pytest.mark.parametrize("mode,expected", [
+        (mc._TEXT_DEFAULT_EXPRESSION, "x TEXT NOT NULL DEFAULT ('')"),
+        (mc._TEXT_DEFAULT_LITERAL, "x TEXT NOT NULL DEFAULT ''"),
+        (mc._TEXT_DEFAULT_STRIP, "x TEXT NOT NULL"),
+    ])
+    def test_alter_add_column_follows_mode(self, monkeypatch, mode, expected):
+        monkeypatch.setattr(mc, "_TEXT_DEFAULT_MODE", mode)
+        out = mc.translate_sql("ALTER TABLE t ADD COLUMN x TEXT NOT NULL DEFAULT ''")
+        assert expected in out, out
+        assert "DEFAULT '' DEFAULT" not in out, out
 
 
 # ====== 辅助函数 ======

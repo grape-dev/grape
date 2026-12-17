@@ -181,6 +181,12 @@ def _pymysql_connect(**kwargs):
     """PooledDB creator：建连 + 打开 keepalive（池内每条连接都走这里）。"""
     conn = pymysql.connect(**kwargs)
     _enable_tcp_keepalive(conn)
+    # 服务端版本决定 TEXT 默认值的表达形态（见 text_default_mode）：池里每条连接都会
+    # 走这里，所以迁移/建表任何入口都拿得到真实版本，不依赖调用方先探测。
+    try:
+        set_server_version(conn.get_server_info())
+    except Exception as e:  # noqa: BLE001 - 版本读不到时保留现代默认形态
+        log.debug(f"mysql_compat: read server version failed: {e}")
     return conn
 
 # ====== 配置读取 ======
@@ -301,21 +307,80 @@ _CONCAT_RE = re.compile(r"'gitcode:'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
 # 只有左操作数是字符串字面量时才翻译，真正的逻辑 OR 写法不受影响。
 _LIT_CONCAT_RE = re.compile(r"'((?:[^'\\]|\\.)*)'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
 
+# ── TEXT 默认值的服务端表达形态 ─────────────────────────────────────────────
+# 三种形态：
+#   expression —— DEFAULT ('x') 表达式默认值：MySQL 8.0.13 起支持 TEXT/BLOB 的表达式
+#                 默认值；
+#   literal    —— DEFAULT 'x' 字面量：MariaDB 10.2.1+ 接受 TEXT 列的字面量默认值，
+#                 表达式形态在部分 MariaDB 版本上不被识别，故 MariaDB 一律走字面量；
+#   strip      —— 剥除 DEFAULT 只留类型与 NOT NULL：更早的 MySQL/MariaDB 两者皆拒
+#                 （1101/1064）。该回退留下「NOT NULL 且无默认值」的列，省略该列的
+#                 INSERT 在严格模式下 1364（d105 MySQL 演练实测：8.0.13 前的表达式包装
+#                 形态仍 1064，最终以剥除 DEFAULT 通过）——低版本靠 INSERT 显式补列
+#                 （如 routes/install.py）兜底，不靠列默认值。
+_TEXT_DEFAULT_EXPRESSION = "expression"
+_TEXT_DEFAULT_LITERAL = "literal"
+_TEXT_DEFAULT_STRIP = "strip"
+_TEXT_DEFAULT_MARIADB_SINCE = (10, 2, 1)
+_TEXT_DEFAULT_MYSQL_SINCE = (8, 0, 13)
+# 握手信息拿不到时的形态：现代默认（8.0.13+ 是当前部署基线）
+_TEXT_DEFAULT_MODE = _TEXT_DEFAULT_EXPRESSION
+
+
+def text_default_mode_for(server_info: str) -> str:
+    """按服务端版本字符串判定 TEXT 默认值形态（握手拿不到/不可解析 → expression）。"""
+    info = (server_info or "").strip()
+    versions = re.findall(r"(\d+)\.(\d+)\.(\d+)", info)
+    if not versions:
+        return _TEXT_DEFAULT_EXPRESSION
+    # MariaDB 握手形如 "5.5.5-10.11.6-MariaDB"（前导 5.5.5 是兼容伪装），取最后一段
+    ver = tuple(int(p) for p in versions[-1])
+    if "mariadb" in info.lower():
+        return _TEXT_DEFAULT_LITERAL if ver >= _TEXT_DEFAULT_MARIADB_SINCE else _TEXT_DEFAULT_STRIP
+    return _TEXT_DEFAULT_EXPRESSION if ver >= _TEXT_DEFAULT_MYSQL_SINCE else _TEXT_DEFAULT_STRIP
+
+
+def text_default_mode() -> str:
+    """当前连接的服务端 TEXT 默认值形态（由 set_server_version 在握手后写入）。"""
+    return _TEXT_DEFAULT_MODE
+
+
+def text_default_supported() -> bool:
+    """当前服务端能否给 TEXT 列设默认值（strip 形态不能：该版本两种形态皆拒）。"""
+    return _TEXT_DEFAULT_MODE != _TEXT_DEFAULT_STRIP
+
+
+def set_server_version(server_info: str) -> None:
+    """握手后登记服务端版本 → 决定 TEXT 默认值形态（每连接一次，幂等）。"""
+    global _TEXT_DEFAULT_MODE
+    mode = text_default_mode_for(server_info)
+    if mode == _TEXT_DEFAULT_MODE:
+        return
+    _TEXT_DEFAULT_MODE = mode
+    log.warning(f"mysql_compat: server '{server_info}' → TEXT 默认值形态={mode}"
+                "（该版本不支持表达式默认值；低版本依赖 INSERT 显式补列）")
+
+
+def _text_default_clause(literal: "str | None", number: "str | None") -> str:
+    """字面量/数字默认值按当前形态生成的列子句（strip 形态返回空串，即无默认值）。"""
+    mode = text_default_mode()
+    if mode == _TEXT_DEFAULT_STRIP:
+        return ""
+    # 数字哨兵（D105 DEFAULT 0）在任何形态下都按字符串给值：TEXT 列存的是字符串
+    value = f"'{literal}'" if literal is not None else f"'{number}'"
+    return f" DEFAULT ({value})" if mode == _TEXT_DEFAULT_EXPRESSION else f" DEFAULT {value}"
+
+
 # CREATE TABLE 语句中的列行级翻译
 _COL_TEXT_PK_RE = re.compile(r"^(\s*)([`\"\w]+)\s+TEXT(\s+NOT\s+NULL)?\s+PRIMARY\s+KEY\b", re.I)
-# TEXT 系列列（TEXT/MEDIUMTEXT/LONGTEXT）DEFAULT 字面量 → 表达式（MySQL 8.0.13 前不允许 DEFAULT 字面量）
+
+# TEXT 系列列（TEXT/MEDIUMTEXT/LONGTEXT）的 DEFAULT：字面量（'x'）或数字哨兵（0，D105
+# user_id 族列 INTEGER→TEXT 后保留的「无归属」哨兵）。MySQL 拒绝 TEXT 列的字面量默认值
+# （1101），可用的表达形态随服务端版本而变，故这里只解析「列 + 可选 NOT NULL + 默认值」，
+# 形态选择交给 text_default_mode()（见该函数注释与常量表）。
 _COL_TEXT_DEFAULT_RE = re.compile(
-    r"^(\s*)([`\"\w]+)\s+(?:MEDIUMTEXT|LONGTEXT|TEXT)\s+NOT\s+NULL\s+DEFAULT\s+'((?:[^'\\]|\\.)*)'(?=[,\s)]|$)", re.I
-)
-_COL_TEXT_DEFAULT2_RE = re.compile(
-    r"^(\s*)([`\"\w]+)\s+(?:MEDIUMTEXT|LONGTEXT|TEXT)\s+DEFAULT\s+'((?:[^'\\]|\\.)*)'(?=[,\s)]|$)", re.I
-)
-# D105 UUID 化：user_id 族列 INTEGER→TEXT 后保留数字哨兵 DEFAULT（0=无归属）。
-# SQLite 容忍 TEXT DEFAULT <数字>；MySQL 1101 拒绝——转表达式默认值 DEFAULT (<n>)（8.0.13+）。
-# 实弹：yaw 四进程 MySQL 8.0.43 冷启动，session_api_tokens/user_feedback/org_member 等
-# 8 表建表全败于此形态（catch 吞成 warning → 表静默缺失 → 运行时 1146）。
-_COL_TEXT_DEFAULT_NUM_RE = re.compile(
-    r"^(\s*)([`\"\w]+)\s+((?:MEDIUMTEXT|LONGTEXT|TEXT)\s+(?:NOT\s+NULL\s+)?DEFAULT\s+)(-?\d+)(?=[,\s)]|$)", re.I
+    r"^(\s*)([`\"\w]+)\s+((?:MEDIUMTEXT|LONGTEXT|TEXT))(\s+NOT\s+NULL)?\s+DEFAULT\s+"
+    r"(?:'((?:[^'\\]|\\.)*)'|(-?\d+))(?=[,\s)]|$)", re.I
 )
 _COL_INT_PK_AUTOINC_RE = re.compile(
     r"^(\s*)([`\"\w]+)\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", re.I
@@ -620,27 +685,14 @@ def _translate_create_table(sql: str) -> str:
         c = _COL_INT_PK_AUTOINC_RE.sub(
             lambda mm: f"{mm.group(1)}{mm.group(2)} INT AUTO_INCREMENT PRIMARY KEY", c
         )
-        # TEXT NOT NULL DEFAULT 'x' / TEXT DEFAULT 'x' → DEFAULT ('x') 表达式默认值
-        # MySQL 8.0.13 前 TEXT 系列列不接受字面量 DEFAULT（1101），直接剥除会留下
-        # 「NOT NULL 且无默认值」的列——严格模式下省略该列的 INSERT 报 1364（Issue #6679
-        # install-pool 500 根因）。表达式形式与 ALTER ADD/MODIFY 路径同一口径，
-        # 保留默认值语义，省略列也不再 1364。带括号的表达式 DEFAULT 已保留，不重复处理。
-        if _COL_TEXT_DEFAULT_RE.search(c) or _COL_TEXT_DEFAULT2_RE.search(c):
-            if re.match(r"^[`\"\w]+\s+(?:MEDIUMTEXT|LONGTEXT|TEXT)\b", c, re.I) and "PRIMARY KEY" not in c.upper():
-                _m = _COL_TEXT_DEFAULT_RE.search(c) or _COL_TEXT_DEFAULT2_RE.search(c)
-                type_m = re.match(r"^[`\"\w]+\s+(MEDIUMTEXT|LONGTEXT|TEXT)\b", c, re.I)
-                col_type = type_m.group(1).upper() if type_m else "TEXT"
-                name_m = re.match(r"^(\s*)([`\"\w]+)", c)
-                not_null = " NOT NULL" if re.search(r"\bNOT\s+NULL\b", c, re.I) else ""
-                c = f"{name_m.group(1)}{name_m.group(2)} {col_type}{not_null} DEFAULT ('{_m.group(3)}')"
-        # TEXT [NOT NULL] DEFAULT <数字>（D105 UUID 化哨兵）→ DEFAULT (<n>) 表达式默认值
-        # （实弹：yaw 四进程 MySQL 8.0.43 冷启动，session_api_tokens/user_feedback/
-        #  org_member 等 8 表建表全败于 TEXT DEFAULT 0 直传 → 表静默缺失 → 运行时 1146）
-        # 同上一口径：保留默认值而非剥除，避免「NOT NULL 无默认值」再次触发 1364。
-        if _COL_TEXT_DEFAULT_NUM_RE.search(c) and "PRIMARY KEY" not in c.upper():
-            _m = _COL_TEXT_DEFAULT_NUM_RE.search(c)
-            # group(3)=「类型 + 可选 NOT NULL + DEFAULT 」，group(4)=数字 → DEFAULT (<n>)
-            c = f"{_m.group(1)}{_m.group(2)} {_m.group(3).split('DEFAULT')[0].rstrip()} DEFAULT ({_m.group(4)})"
+        # TEXT [NOT NULL] DEFAULT <字面量|数字> → 按服务端形态给默认值（见 text_default_mode）
+        # 剥除默认值只在服务端两边都不接受该形态时发生：那会留下「NOT NULL 且无默认值」的
+        # 列，严格模式下省略该列的 INSERT 报 1364（Issue #6679 install-pool 500 根因）。
+        # 已带括号的表达式 DEFAULT（如 CAST(NOW() AS CHAR)）不匹配本正则，原样保留。
+        _m = _COL_TEXT_DEFAULT_RE.match(c)
+        if _m and "PRIMARY KEY" not in c.upper():
+            c = (f"{_m.group(1)}{_m.group(2)} {_m.group(3)}{_m.group(4) or ''}"
+                 f"{_text_default_clause(_m.group(5), _m.group(6))}")
         # datetime('now') → CAST(NOW() AS CHAR)（字符串语义与 SQLite 一致，且避免 % 占位冲突）
         c = _COL_DATETIME_DEFAULT_RE.sub("CAST(NOW() AS CHAR)", c)
         out.append(c)
@@ -724,20 +776,25 @@ def translate_sql(sql: str) -> str:
     # agent_runtimes.binary 列是 MySQL 保留字 → 反引号（仅 CREATE/ALTER 语句中的列定义）
     if re.match(r"^\s*(CREATE\s+TABLE|ALTER\s+TABLE)", sql, re.I):
         sql = re.sub(r"(?<![`\w])binary(?![`\w])", "`binary`", sql, flags=re.I)
-    # ALTER TABLE ... ADD COLUMN <col> TEXT [NOT NULL] DEFAULT '<lit>' → DEFAULT ('<lit>')
-    # （MySQL 8.0.13 前 TEXT 列不允许 DEFAULT 字面量，报 1101；CREATE TABLE 已在
-    #   _translate_create_table 处理，ADD COLUMN 走不到那里——实测 db_setup _ensure_column
-    #   补列 knowledge_files/subscribe_events 时 1101 失败被 except 吞掉，列缺失）
+    # ALTER TABLE ... ADD COLUMN / MODIFY <col> TEXT 族 DEFAULT '<lit>' → 按服务端形态给默认值
+    # （与 CREATE TABLE 同口径，见 text_default_mode）：
+    #   MySQL 8.0.13 前 TEXT 列拒绝字面量 DEFAULT（1101），8.0.13 起才接受表达式形态；
+    #   MariaDB 10.2.1 起接受字面量，更早版本两者皆拒 → 剥除 DEFAULT。
+    #   ADD/MODIFY 走不到 _translate_create_table，必须在此单独翻译：db_setup _ensure_column
+    #   补列 knowledge_files/subscribe_events 时 1101 失败会被 except 吞掉 → 列静默缺失）。
     if re.match(r"^\s*ALTER\s+TABLE", sql, re.I):
+        def _alter_text_default(mm):
+            return f"{mm.group(1)}{_text_default_clause(mm.group(2), None)}"
+
         sql = re.sub(
-            r"(\bADD\s+COLUMN\s+[`\"\w]+\s+TEXT(?:\s+NOT\s+NULL)?\s+DEFAULT\s+)'((?:[^'\\]|\\.)*)'",
-            lambda mm: f"{mm.group(1)}('{mm.group(2)}')", sql, flags=re.I)
-        # MODIFY [COLUMN] <col> TEXT|MEDIUMTEXT|LONGTEXT ... DEFAULT '<lit>' → DEFAULT ('<lit>')
+            r"(\bADD\s+COLUMN\s+[`\"\w]+\s+TEXT(?:\s+NOT\s+NULL)?)\s+DEFAULT\s+'((?:[^'\\]|\\.)*)'",
+            _alter_text_default, sql, flags=re.I)
+        # MODIFY [COLUMN] <col> TEXT|MEDIUMTEXT|LONGTEXT ... DEFAULT '<lit>'
         # （obs-skill-storage-design.md §4：skill_files 升 MEDIUMTEXT 走 MODIFY，同样受
-        #   MySQL 8.0.13 前 TEXT 系列列不允许 DEFAULT 字面量限制）
+        #   TEXT 列默认值的版本限制）
         sql = re.sub(
-            r"(\bMODIFY\s+(?:COLUMN\s+)?[`\w]+\s+(?:TEXT|MEDIUMTEXT|LONGTEXT)(?:\s+NOT\s+NULL)?\s+DEFAULT\s+)'((?:[^'\\]|\\.)*)'",
-            lambda mm: f"{mm.group(1)}('{mm.group(2)}')", sql, flags=re.I)
+            r"(\bMODIFY\s+(?:COLUMN\s+)?[`\w]+\s+(?:TEXT|MEDIUMTEXT|LONGTEXT)(?:\s+NOT\s+NULL)?)\s+DEFAULT\s+'((?:[^'\\]|\\.)*)'",
+            _alter_text_default, sql, flags=re.I)
     # MySQL 1093：DELETE/UPDATE 目标表不能出现在子查询的 FROM 中 → 用派生表包装
     # 模式：DELETE FROM <tbl> WHERE ... NOT IN (SELECT ... FROM <tbl> ...)
     m = re.match(r"^\s*DELETE\s+FROM\s+([`\"\w]+)\b([\s\S]*)$", sql, re.I)
