@@ -202,7 +202,8 @@ def test_untracked_archived_then_cleanup_allowed(repo):
     assert rec and rec["worktree_reset"] is True
     assert rec["reset_reason"] == "sweep_done_issue"
     assert rec["archived_at"]
-    assert os.path.isfile(rec["bundle_path"]), "bundle 必须落盘"
+    assert rec["bundle_created"] is False, "无未推送提交不得产 bundle"
+    assert not os.path.isfile(rec["bundle_path"])
     assert rec["untracked"] == ["packages/newpkg/a.py"]
     assert rec["untracked_snapshot"] == ["packages/newpkg/a.py"]
     archive_dir = os.path.dirname(rec["bundle_path"])
@@ -253,10 +254,12 @@ def test_dirty_tracked_archives_patch(repo):
 def test_archive_bundle_failure_refuses_cleanup(repo, monkeypatch):
     """归档失败（bundle create）→ 拒绝删除，worktree 保留、无记录。"""
     wt = _wt(repo)
+    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_create",
-                        lambda wt_dir, path, token="": (False, "disk full"))
+                        lambda wt_dir, path, token="", exclude_remotes=False:
+                        (False, "disk full"))
     assert repogit.cleanup_issue_worktree(repo, "coding", "7") is False
     assert os.path.isdir(wt), "归档失败必须保留 worktree"
     assert wg.load_reset_record(repo, "7", "coding") is None
@@ -265,6 +268,7 @@ def test_archive_bundle_failure_refuses_cleanup(repo, monkeypatch):
 def test_bundle_verify_failure_refuses_cleanup(repo, monkeypatch):
     """bundle 生成但 verify 失败（不可信归档）→ 拒绝删除。"""
     wt = _wt(repo)
+    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_verify",
@@ -397,10 +401,12 @@ def test_guard_issue_workdir_removal_archives_then_allows(repo, ws):
 def test_guard_issue_workdir_removal_refuses_on_archive_failure(repo, ws, monkeypatch):
     """僵尸路径归档失败 → 拒绝删除。"""
     wt = _wt(repo, "22")
+    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_create",
-                        lambda wt_dir, path, token="": (False, "io error"))
+                        lambda wt_dir, path, token="", exclude_remotes=False:
+                        (False, "io error"))
     assert wg.guard_issue_workdir_removal(wt, reason="zombie_ttl") is False
     assert os.path.isdir(wt)
 
@@ -635,6 +641,7 @@ def test_unparsable_git_dir_kept(repo, ws):
 def test_archive_dir_and_artifacts_private(repo):
     """归档目录 0700、bundle/快照 0600（未跟踪文件可能含凭据类内容）。"""
     wt = _wt(repo, "35")
+    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "secret.env"), "w", encoding="utf-8") as f:
         f.write("TOKEN=placeholder\n")
     assert repogit.cleanup_issue_worktree(repo, "coding", "35") is True
