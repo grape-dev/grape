@@ -1099,13 +1099,15 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
 # route-level default is env-tunable
 # (GRAPE_INSTALL_HOST_DEFAULT_MAX_INSTANCES in routes/install.py).
 INSTALL_HOST_DEFAULT_MAX_INSTANCES = 1
+#: 机器池平台的默认值：DDL 默认值与 routes/install.py 显式 INSERT 共用（单源）。
+INSTALL_HOST_DEFAULT_PLATFORM = "devbox"
 _INSTALL_HOSTS_DDL = f"""
 CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
     id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增——同 patrol_findings 等新表硬性要求）
     name               TEXT NOT NULL DEFAULT '',
     credential_id      INTEGER NOT NULL DEFAULT 0,  -- uid-guard: allow machine-pool local FK to runtime_credentials.id (same column convention as agent_runtimes.credential_id; not a cross-process uid carrier)
     max_instances      INTEGER NOT NULL DEFAULT {INSTALL_HOST_DEFAULT_MAX_INSTANCES},
-    platform           TEXT NOT NULL DEFAULT 'devbox',
+    platform           TEXT NOT NULL DEFAULT '{INSTALL_HOST_DEFAULT_PLATFORM}',
     enabled            INTEGER NOT NULL DEFAULT 1,
     current_instances  INTEGER NOT NULL DEFAULT 0,
     last_install_at    TEXT NOT NULL DEFAULT '',
