@@ -528,7 +528,7 @@ def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engin
     conds: list[str] = []
     args: list = [start_lo, start_hi]
     for col, values, drop_falsy in (("repo_key", repo_keys, False),
-                                     ("engine_id", engine_ids, True)):
+                                    ("engine_id", engine_ids, True)):
         vals = [v for v in (values or []) if v is not None]
         if drop_falsy:
             vals = [v for v in vals if v]
