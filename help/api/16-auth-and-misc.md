@@ -370,6 +370,8 @@
 > scope：`dual`
 
 `path`（必填）为快照 manifest 相对路径，返回该文件的正文与读取状态（`missing`/`reason`）。
+该端点是组织成员的内部读取口，暂未在 grape CLI 开放对应命令；CLI 侧读取整批
+`/context`（其出参已含 `files_meta`）。
 参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`：
 `403 ORG_DISPATCH_FORBIDDEN`（不可见）、`404 ORG_DISPATCH_CONTEXT_FILE_NOT_FOUND`
 （批次或文件不存在）、`410 ORG_CONTEXT_SNAPSHOT_UNAVAILABLE`（快照未生成）。

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.kernel.bulk_read import SQL_IN_TERMS
 from src.kernel.user_ids import has_user_id, norm_uid
 
 REASON_NO_TAG_CAPABILITY = "no_tag_capability"
@@ -19,10 +20,6 @@ REASON_BROADCAST_DISABLED = "broadcast_disabled"
 REASON_ALL_BUSY = "all_busy"
 # 软阈值告警 / 硬阈值取消的原因码
 REASON_WAIT_WARN = "queue_wait_warn"
-
-# SQL IN 绑参分片：SQLite 旧版 SQLITE_MAX_VARIABLE_NUMBER 默认 999、MySQL 单语句
-# 65535 占位符，取 999 的 1/5 给驱动差异留余量。
-_SQL_IN_TERMS = 200
 
 REASON_WAIT_TIMEOUT = "queue_wait_timeout"
 
@@ -587,10 +584,11 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                 return _v if isinstance(_v, list) else []
 
             _uid_to_rid: dict[str, int] = {}
+            _uid_resolve_failed = False
             _all_uids = sorted({str(_u) for _row in (rows or [])
                                 for _u in _load_list(_row[8]) if str(_u or "").strip()})
-            for _start in range(0, len(_all_uids), _SQL_IN_TERMS):
-                _chunk = _all_uids[_start:_start + _SQL_IN_TERMS]
+            for _start in range(0, len(_all_uids), SQL_IN_TERMS):
+                _chunk = _all_uids[_start:_start + SQL_IN_TERMS]
                 try:
                     _uid_rows = c.execute(
                         "SELECT engine_uid, id FROM agent_runtimes WHERE engine_uid IN "
@@ -598,8 +596,9 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                     for _u, _rid in _uid_rows or []:
                         if _rid is not None:
                             _uid_to_rid[str(_u)] = int(_rid)
-                except Exception as _ue:  # noqa: BLE001 - 解析失败退回空 id 集合
-                    log.debug(f"queue_starve: engine uid resolve failed: {_ue}")
+                except Exception as _ue:  # noqa: BLE001 - 解析失败按未知处理
+                    _uid_resolve_failed = True
+                    log.warning(f"queue_starve: engine uid resolve failed: {_ue}")
             for (tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors,
                  _peids, _puids) in (rows or []):
                 # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
@@ -608,6 +607,9 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                 # Issue #6719：显式集合任务只探测集合成员，与 900s 安全网/入队闸门同源；
                 # 认领侧把 pool_engine_uids 也算显式选中，这里必须同样解析，否则
                 # 只填 uid 的任务会被当成广播任务探测到错误的候选集。
+                if _uid_resolve_failed and _load_list(_puids):
+                    # 集合成员未知时不能按「无候选」判饥饿：本轮跳过该任务。
+                    continue
                 _engine_ids = _load_list(_peids) + [
                     _uid_to_rid[str(_u)] for _u in _load_list(_puids)
                     if str(_u) in _uid_to_rid]

@@ -487,10 +487,9 @@ def _org_repo_binding(org: dict, repo_key: str) -> dict | None:
     owner = get_org(bound_org_id)
     if owner and not owner.get("is_personal"):
         owner_label = str(owner.get("name") or bound_org_id)
-        raise RuntimeError(
-            f"REPO_ALREADY_BOUND: 仓库 {repo_key} 已归属组织「{owner_label}」，"
-            f"需先解除该组织的绑定后再升级"
-        )
+        # 稳定码 + 结构化字段：文案由前端按 organizations.errors.repo_already_bound
+        # 渲染，避免在错误载荷里写死某一语言。
+        raise RuntimeError(f"REPO_ALREADY_BOUND:owner={owner_label}")
     clear_managed_repo_org_binding(repo_key, bound_org_id)
     previous_webhook_id = _safe_int(binding.get("webhook_id"))
     log_audit(

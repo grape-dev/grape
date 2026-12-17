@@ -585,3 +585,62 @@ def test_analysis_windows_defaults_and_override(monkeypatch):
     monkeypatch.setenv("GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", "1200")
     assert org_repo_map._window_seconds(
         "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", 900) == 1200
+
+
+def test_analysis_engine_ready_distinguishes_unknown_from_empty(monkeypatch):
+    """探针把聚合失败吞成空 dict：空聚合按未知（None），不按「确证 0 台」展示。"""
+    from src.domains.mgmt import org_repo_map
+    from src.domains.runtime import public as runtime_public
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential", lambda: {})
+    assert org_repo_map.analysis_engine_ready() is None
+
+    def _boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential", _boom)
+    assert org_repo_map.analysis_engine_ready() is None
+
+    # credential_id=0 是本机直连引擎，在线即算可用。
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential",
+                        lambda: {0: 1})
+    assert org_repo_map.analysis_engine_ready() is True
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential",
+                        lambda: {5: 0})
+    assert org_repo_map.analysis_engine_ready() is False
+
+
+def test_analysis_execution_states_chunks_repo_keys(monkeypatch):
+    """执行事实按组织批量取，IN 列表超过单批上限时按 SQL_IN_TERMS 分片。"""
+    from contextlib import contextmanager
+
+    import src.kernel.bulk_read as bulk
+    from src.domains.mgmt import org_repo_map
+    from src.domains.mgmt.user import org_db as org_db_module
+
+    batches: list[int] = []
+
+    class _Cursor:
+        def execute(self, sql, params=()):
+            batches.append(len(params))
+            return self
+
+        def fetchall(self):
+            return []
+
+    @contextmanager
+    def _reader(domain=""):
+        yield _Cursor()
+
+    monkeypatch.setattr(bulk, "reader", _reader)
+    monkeypatch.setattr(org_db_module, "get_org",
+                        lambda _org_id: {"org_repo_key": "gitcode:o/org-repo"})
+
+    keys = [f"gitcode:o/repo-{i}" for i in range(org_repo_map.SQL_IN_TERMS + 1)]
+    states = org_repo_map.analysis_execution_states("org-1", keys)
+
+    assert states is not None
+    assert set(states.values()) == {"none"}
+    # 每批参数 = IN 的 key + skill_name，按 SQL_IN_TERMS 切片。
+    assert batches == [org_repo_map.SQL_IN_TERMS + 1, 2]

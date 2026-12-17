@@ -1118,17 +1118,18 @@ def _scene_nodes_signature(cfg_nodes: list) -> tuple:
 
 
 def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = "",
-                                user_id: int = 0) -> dict:
+                                user_id: int = 0, viewer_name: str = "") -> dict:
     """带 TTL 的场景引擎状态探测（列表批量场景用；按需单场景仍走实时探测）。"""
     key = (str(repo_key or ""), str(scene_id or ""), int(user_id or 0),
-           _scene_nodes_signature(cfg_nodes))
+           str(viewer_name or ""), _scene_nodes_signature(cfg_nodes))
     now = time.time()
     with _scene_health_cache_lock:
         hit = _scene_health_cache.get(key)
         if hit and now - hit[0] < _SCENE_HEALTH_CACHE_TTL:
             return hit[1]
     status = _scene_engine_status(
-        scene_id, cfg_nodes, repo_key=repo_key, user_id=user_id)
+        scene_id, cfg_nodes, repo_key=repo_key, user_id=user_id,
+        viewer_name=viewer_name)
     with _scene_health_cache_lock:
         _scene_health_cache[key] = (now, status)
         if len(_scene_health_cache) > _SCENE_HEALTH_CACHE_MAX_ENTRIES:
@@ -1508,7 +1509,8 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
             try:
                 _st = _scene_engine_status_cached(
                     str(s["id"]), _nodes, repo_key=repo_key,
-                    user_id=int(user.get("id", 0) or 0))
+                    user_id=int(user.get("id", 0) or 0),
+                    viewer_name=(user or {}).get("username") or "")
                 _health = {
                     "all_offline": bool(_st.get("all_offline")),
                     "offline_nodes": _st.get("offline_nodes") or [],

@@ -25,6 +25,7 @@ from src.domains.mgmt.user.org_db import (
     list_org_repos,
 )
 from src.kernel.config import log
+from src.kernel.bulk_read import SQL_IN_TERMS
 from src.kernel.repo_key import parse_repo_key, workspace_repo_dir
 from src.domains.mgmt.org_repo_map_present import (
     _core_functions, _core_responsibilities, _other_capabilities,
@@ -237,11 +238,6 @@ ANALYSIS_HEARTBEAT_STALE_SECONDS = _window_seconds(
 ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", ANALYSIS_DISPATCH_GRACE_SECONDS)
 
-# SQL IN 绑参分片：SQLite 旧版 SQLITE_MAX_VARIABLE_NUMBER 默认 999、MySQL 单语句
-# 65535 占位符，取 999 的 1/5 给驱动差异留余量。
-_SQL_IN_TERMS = 200
-
-
 def analysis_engine_ready() -> bool | None:
     """分析任务只能由已配置凭据的在线引擎认领；探测故障返回 None（未知）。"""
     try:
@@ -251,7 +247,8 @@ def analysis_engine_ready() -> bool | None:
         if not counts:
             # 原语把聚合失败吞成空 dict，与「确证 0 台」不可区分，按未知处理。
             return None
-        return any(int(v or 0) > 0 for k, v in counts.items() if int(k or 0) > 0)
+        # credential_id=0 是本机直连引擎，也在线；只按在线数判活，不按凭据号过滤。
+        return any(int(v or 0) > 0 for v in counts.values())
     except Exception as exc:  # noqa: BLE001 - 探测失败与「确有引擎」必须区分
         log.warning(f"analysis engine probe failed: {exc}")
         return None
@@ -323,8 +320,8 @@ def analysis_execution_states(org_id: str, repo_keys) -> dict[str, str] | None:
         resolved = {k: (k or default_key) for k in keys}
         wanted = sorted({v for v in resolved.values() if v})
         tasks_by_key: dict[str, list[int]] = {}
-        for start in range(0, len(wanted), _SQL_IN_TERMS):
-            chunk = wanted[start:start + _SQL_IN_TERMS]
+        for start in range(0, len(wanted), SQL_IN_TERMS):
+            chunk = wanted[start:start + SQL_IN_TERMS]
             marks = ",".join("?" * len(chunk))
             with reader("mgmt") as c:
                 rows = c.execute(

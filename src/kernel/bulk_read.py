@@ -29,6 +29,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import Iterator
 
+# SQL IN 绑参分片：SQLite 旧版 SQLITE_MAX_VARIABLE_NUMBER 默认 999、MySQL 单语句
+# 65535 占位符，取 999 的 1/5 给驱动差异留余量。
+SQL_IN_TERMS = 200
+
 
 @contextmanager
 def reader(domain: str = "") -> Iterator:

@@ -3347,7 +3347,8 @@ def count_online_engines_by_credential() -> dict[int, int]:
     供 mgmt 域管理台吊销面板展示「吊销会影响多少在线引擎」。跨域取数必须走
     本 public 原语（A11：mgmt 路由不得直开 runtime 域连接）；读路径用锁外
     只读连接 `read_cursor_for`（单库拓扑下不占进程级 db_lock，避免管理台
-    刷新列表与写路径串行）。聚合失败时返回空 dict，调用方按 0 展示。
+    刷新列表与写路径串行）。聚合失败返回空 dict；空 dict 与「确证 0 台」不可
+    区分，调用方需自行决定口径。
     """
     counts: dict[int, int] = {}
     try:

@@ -93,7 +93,7 @@
           class="org__hint org__hint--err"
         >
           <strong>{{ t('detail.provision_failed_title') }}</strong>
-          <p>{{ detail.provision_error || t('detail.provision_failed_fallback') }}</p>
+          <p>{{ detail.provision_error ? _provisionErrText(detail.provision_error) : t('detail.provision_failed_fallback') }}</p>
           <AGButton
             v-if="detail.role === 'owner' || detail.role === 'admin'"
             size="sm"
@@ -1603,8 +1603,18 @@ function _waitProvision(orgId, cb) {
 }
 
 function _upgradeErrText(msg) {
-  if (msg) return t('detail.upgrade_failed', { msg: msg })
-  return t('detail.upgrade_failed_fallback')
+  if (!msg) return t('detail.upgrade_failed_fallback')
+  const localized = _provisionErrText(msg)
+  if (localized !== msg) return localized
+  return t('detail.upgrade_failed', { msg: msg })
+}
+
+// provision_error 是稳定码（可带 key=value 结构化字段）；已知码走语言包，
+// 其余原样展示便于排障。
+function _provisionErrText(msg) {
+  const code = String(msg || '').split(':', 1)[0].trim()
+  if (code === 'REPO_ALREADY_BOUND') return t('errors.repo_already_bound')
+  return String(msg || '')
 }
 
 function retryProvision() {
