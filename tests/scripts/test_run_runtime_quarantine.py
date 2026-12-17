@@ -138,6 +138,17 @@ class TestMain:
         rows = json.loads(manifest.read_text(encoding="utf-8"))["tests"]
         assert [r["nodeid"] for r in rows] == ["tests.runtime.test_a::test_new"]
 
+    def test_update_refuses_snapshot_on_collection_error(self, monkeypatch, tmp_path):
+        """`--update-quarantine` 是首次落盘唯一入口：缺依赖的采集不完整，不能当成功快照落盘。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("", "tests/runtime/test_c.py", "error")]))
+        manifest = _quarantine(tmp_path, [])
+        before = manifest.read_text(encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "--update-quarantine",
+                                 "--allow-increase", "tests/runtime"])
+        assert rc == 1
+        assert manifest.read_text(encoding="utf-8") == before
+
     def test_update_refuses_swap_keeping_entry_count(self, monkeypatch, tmp_path):
         """等数替换（旧失败修好 + 新失败出现）条目总数不变，仍须 --allow-increase。
 

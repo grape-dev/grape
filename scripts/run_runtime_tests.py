@@ -18,7 +18,8 @@
 `--update-quarantine` 删除。
 
 `--update-quarantine` 以本次实测失败重建清单，新增键须显式 `--allow-increase`：条目总数
-相等不代表清单没变（一处修复配一处新增），按总数判定等于放行全新失败。
+相等不代表清单没变（一处修复配一处新增），按总数判定等于放行全新失败。收集期错误下不重建
+清单并 exit 1——缺依赖的采集不完整，不能当快照。
 
 清单为空时只跳过「新增/滞留」判定（摘要行 `"initialized":0` 且 stderr 明示）：空清单下
 每处失败都会被算成「新增」，判红等于把整支套件的现状算在本任务头上。收集期错误与清单
@@ -188,6 +189,18 @@ def main() -> int:
     unobserved = len(known - observed)
 
     if args.update:
+        # 缺依赖的采集不完整：落盘会把整支未收集到的用例当成「不存在」，快照失去基线意义。
+        if errors:
+            print(f"✗ {NAME}: {len(errors)} 处收集期错误（模块无法导入 = 环境缺依赖）→ "
+                  f"拒绝以不完整采集重建清单", file=sys.stderr)
+            for name in errors[:40]:
+                print(f"  ! {name}", file=sys.stderr)
+            print(SUMMARY_PREFIX + " " + json.dumps({
+                "known": len(failed) - len(new), "new": len(new),
+                "stale": len(stale), "passed": passed, "errors": len(errors),
+                "unobserved": unobserved,
+            }, ensure_ascii=False, separators=(",", ":")))
+            return 1
         try:
             ratchet_common.guard_update_items(NAME, set(new), args.allow_increase)
         except ratchet_common.BaselineIncreaseRefused as exc:

@@ -156,7 +156,8 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 却已放行全新失败。
 
 清单为空表示快照尚未落盘，此时脚本只跳过「新增/滞留」判定（摘要行 `"initialized":0`）；
-收集期错误不依赖清单内容，空清单下同样 exit 1。首次初始化：
+收集期错误不依赖清单内容，空清单下同样 exit 1。`--update-quarantine` 在收集期错误下同样
+exit 1 且不落盘——缺依赖的采集不完整，不能当成快照。首次初始化：
 
 ```bash
 python3 scripts/run_runtime_tests.py tests/runtime --update-quarantine --allow-increase
