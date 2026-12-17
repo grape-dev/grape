@@ -6,7 +6,8 @@
 
 本脚本把 undefined name 计数钉成基线：基线计数与实测不等（上升或下降）都失败并报「需刷新基线」
 —— 只比「不高于基线」时，基线陈旧会把新增违规伪装成通过，把已修掉的存量伪装成正常。
-棘轮只往下走：`--update` 不得抬升基线，抬升须显式 `--allow-increase`。
+棘轮只往下走：`--update` 不得抬升基线，抬升须显式 `--allow-increase`；基线文件不可解析时
+`--update` 以空基线（0）重建——校验路径对损坏基线 fail-closed，恢复入口必须可达。
 优先用 ruff（快），其次 pyflakes；两者都不可用时**跳过并明确打印**（不让工具缺失伪装成全绿）。
 
 用法：
@@ -81,7 +82,11 @@ def main() -> int:
 
     baseline = load_baseline()
     if baseline is None:
-        return 1
+        if "--update" not in sys.argv:
+            return 1
+        # 基线不可信任只能废弃重建：--update 按空基线（0）落盘，当前计数非 0 仍须 --allow-increase。
+        print(f"⚠️ {NAME}: 基线不可解析 → --update 以空基线（0）重建", file=sys.stderr)
+        baseline = 0
 
     if "--update" in sys.argv:
         try:
