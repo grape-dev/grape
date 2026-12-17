@@ -44063,8 +44063,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "416b07521",
-  "x-generated-at": "2026-12-17T07:43:49.354388+00:00",
-  "change_reason": "rebase onto dev 0b846251 (issue #7186 queue long-poll, i18n events)",
-  "updated_at": "2026-12-17T07:44:18.830434+00:00"
+  "x-source-commit": "4c2723d86",
+  "x-generated-at": "2026-12-17T08:56:33.797602+00:00",
+  "change_reason": "rebase onto dev 2c2c7fac (docker deploy, owner identity)",
+  "updated_at": "2026-12-17T08:57:07.299001+00:00"
 }
