@@ -1471,17 +1471,21 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
 
 
 def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
-    """6h 兜底回扫：把「峰值 > 1k/10min 且台账无事故记录」的窗口补建档。
+    """6h 兜底回扫：把「5xx 合计 > 1k/10min 且台账无事故记录」的窗口补建档。
 
-    只在本小时无新告警族时被调用方执行；同事故（同去重键）台账已存在则跳过。
+    判定按窗口桶跨上游求和（与联合段同口径）：单上游不过千、多上游合计过千同样
+    成事故；同桶只建一条台账，首个上游取桶内计数最大者、仅作标签。规则停用
+    （无启用行）时整段跳过，不建档。同事故（同去重键）台账已存在则跳过建档。
     """
     now = now or _now()
     out: Dict[str, Any] = {"window_start": "", "peak_bucket": "",
                             "lock_over_total": 0, "hits": 0, "created": 0, "skipped": 0}
     from src.domains.insight.observability import metric_rollup as _mr
-    from src.kernel.owner_db import db_pair
     out["window_start"] = _mr._iso(now - timedelta(seconds=_mr.FALLBACK_LOOKBACK_SEC))
     rule = _joint_rule_row()
+    if not rule:
+        return out
+    from src.kernel.owner_db import db_pair
     try:
         db, db_lock = db_pair("insight")
     except Exception as e:
@@ -1491,16 +1495,26 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
         with db_lock:
             c = db.cursor()
             http_rows = _mr.http_5xx_windows(now - timedelta(seconds=_mr.FALLBACK_LOOKBACK_SEC), now)
-            peaks = [r for r in http_rows if int(r.get("cnt") or 0) > _policy.JOINT_HTTP_5XX_THRESHOLD]
+            by_bucket: Dict[str, list] = {}
+            for r in http_rows:
+                by_bucket.setdefault(str(r.get("bucket") or ""), []).append(r)
+            peaks = []
+            for bucket, rows in by_bucket.items():
+                total = sum(int(r.get("cnt") or 0) for r in rows)
+                if total <= _policy.JOINT_HTTP_5XX_THRESHOLD:
+                    continue
+                head = max(rows, key=lambda r: (int(r.get("cnt") or 0), str(r.get("service") or "")))
+                peaks.append({"bucket": bucket, "total": total,
+                              "first_upstream": str(head.get("service") or "")})
+            peaks.sort(key=lambda p: p["bucket"])
             out["hits"] = len(peaks)
             if peaks:
-                best = max(peaks, key=lambda r: int(r.get("cnt") or 0))
-                out["peak_bucket"] = best.get("bucket") or ""
+                out["peak_bucket"] = max(peaks, key=lambda p: p["total"])["bucket"]
             now_iso = _iso(now)
             import uuid as _uuid
-            for r in peaks:
-                bucket = str(r.get("bucket") or "")
-                service = str(r.get("service") or "")
+            for p in peaks:
+                bucket = p["bucket"]
+                service = p["first_upstream"]
                 dedup = _policy.joint_dedup_key(bucket, service)
                 _led = _joint_ledger_row(c, dedup)
                 if _led:
@@ -1517,14 +1531,15 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                 dt = _dt(bucket)
                 lock_rows = _mr.lock_hold_windows(dt, dt) if dt else []
                 lock_over = sum(int(x.get("holds_over_threshold") or 0) for x in lock_rows)
+                lock_p99 = max((float(x.get("lock_hold_p99") or 0) for x in lock_rows), default=0.0)
                 out["lock_over_total"] += lock_over
                 dim = _joint_dim_key(bucket, service)
                 c.execute("SELECT id FROM obs_alert_events WHERE rule_id=? AND dim_key=?"
                           " AND status='firing' ORDER BY id DESC LIMIT 1",
-                          (int(rule["id"]) if rule else 0, dim))
+                          (int(rule["id"]), dim))
                 row = c.fetchone()
                 ev_id = 0
-                if not row and rule:
+                if not row:
                     c.execute(
                         "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity,"
                         " status, source, metric, value, threshold, dim_key, repo_key,"
@@ -1532,7 +1547,7 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                         "?,?,?,?,?,?,?)",
                         (int(rule["id"]), JOINT_RULE_NAME, rule.get("level") or "platform",
                          rule.get("severity") or "critical", "db_lock_5xx_joint",
-                         float(r.get("cnt") or 0), float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                         float(p["total"]), float(_policy.JOINT_HTTP_5XX_THRESHOLD),
                          dim, "", now_iso, now_iso))
                     ev_id = int(c.lastrowid or 0)
                 else:
@@ -1542,8 +1557,8 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                     " first_upstream, http_5xx, lock_over, lock_p99, event_id, linked_issue,"
                     " replay_count, source, created_at, updated_at)"
                     " VALUES (?,?,?,?,?,?,?,?,?,0,'fallback',?,?)",
-                    (_uuid.uuid4().hex, dedup, bucket, service, int(r.get("cnt") or 0),
-                     int(lock_over), 0.0, int(ev_id or 0), link, now_iso, now_iso))
+                    (_uuid.uuid4().hex, dedup, bucket, service, int(p["total"]),
+                     int(lock_over), round(lock_p99, 3), int(ev_id or 0), link, now_iso, now_iso))
                 out["created"] += 1
             db.commit()
     except Exception as e:
