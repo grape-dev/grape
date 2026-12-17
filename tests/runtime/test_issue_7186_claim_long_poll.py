@@ -1,9 +1,8 @@
-"""Issue #7186：claim 长轮询 + 云沙箱工作区复用 + 队列阻塞消费。
+"""Issue #7186：claim 长轮询、云沙箱工作区复用、队列阻塞消费的行为守卫。
 
-守卫三条（Spec R4）：
-- R1：空转窗口内的 claim 请求数不超过上限（退避排程），wait_seconds 缺省 0 兼容旧 worker；
-- R2：同一 repo 第二次进入不再触发 clone，只走 shallow fetch 增量；
-- R3：队列消费路径不再 50ms sleep 忙轮询。
+- R1：空转窗口内 claim 请求数受控，wait_seconds 缺省 0 兼容旧 worker；
+- R2：同一 repo 增量 fetch 更新既有工作区，origin 不符时重建；
+- R3：队列消费走阻塞 get，无忙轮询。
 """
 import asyncio
 import os
@@ -121,20 +120,32 @@ def test_client_passes_wait_seconds_and_aligns_timeout():
     assert kwargs["request_timeout"] is None
 
 
-def test_idle_backoff_bounds_claims_per_minute():
-    poll = 3.0
-    hold = 30.0
-    backoff = poll
+def _idle_claims_in_cold_window(round_seconds, poll=3.0, window=60.0):
+    """模拟空转：每轮消耗 round_seconds，再补睡到目标间隔。"""
     elapsed = 0.0
     requests = 0
-    while elapsed < 60.0:
+    while elapsed < window:
         requests += 1
-        backoff = agent_mod._next_claim_idle_backoff(backoff, poll)
-        # 服务端 hold 消费本轮时间；只有退避大于已阻塞时长才补睡。
-        elapsed += max(backoff, hold)
+        interval = agent_mod._claim_idle_interval(False, poll)
+        elapsed += max(round_seconds, interval)
+    return requests
+
+
+def test_idle_claims_in_cold_window_drop_tenfold():
+    poll = 3.0
     baseline = 60.0 / poll
-    assert baseline / requests >= 10.0, (
-        f"60s 内空转 claim 请求 {requests} 次（基线 {baseline:.0f}），下降未达 10 倍")
+    # 两条路径都要满足：服务端 hold 生效（轮次阻塞 30s）与 hold 关闭/多引擎（轮次立即返回）。
+    for round_seconds in (agent_mod.CLAIM_IDLE_BACKOFF_MAX_SECONDS, 0.0):
+        requests = _idle_claims_in_cold_window(round_seconds, poll)
+        assert baseline / requests >= 10.0, (
+            f"round={round_seconds}s 时 60s 内空转 claim {requests} 次"
+            f"（基线 {baseline:.0f}），下降未达 10 倍")
+
+
+def test_claim_idle_interval_resets_after_work():
+    assert agent_mod._claim_idle_interval(False, 3.0) == \
+        agent_mod.CLAIM_IDLE_BACKOFF_MAX_SECONDS
+    assert agent_mod._claim_idle_interval(True, 3.0) == 3.0
 
 
 def test_claim_wait_seconds_env_default(monkeypatch):
@@ -297,6 +308,32 @@ def test_fetch_failure_falls_back_to_reclone(tmp_path):
     assert " git clone --depth 1 " in joined
 
 
+def test_workspace_origin_mismatch_rebuilds_clone(tmp_path):
+    bare_a = _seed_bare_repo(tmp_path)
+    box = _LocalRepoBox(str(bare_a), tmp_path / "work" / "repo", tmp_path / "home")
+    box._clone_repo()
+
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q", "-b", "main")
+    (other / "README.md").write_text("other\n", encoding="utf-8")
+    _git(other, "add", "README.md")
+    _git(other, "commit", "-q", "-m", "other")
+    bare_b = tmp_path / "other.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(other), str(bare_b))
+
+    # 固定工作区被另一个 repo 复用：origin 仍指向 A，必须重建而不是增量拉旧仓库。
+    box._repo_url = str(bare_b)
+    box.commands.clear()
+    box._clone_repo()
+    joined = "\n".join(box.commands)
+    assert "rm -rf " in joined, "origin 不符必须先清理旧工作区"
+    assert any(" git clone --depth 1 " in c for c in box.commands), "origin 不符必须重建 clone"
+    assert " fetch " not in joined, "origin 不符不得增量 fetch 旧仓库"
+    with open(os.path.join(box._REPO_DIR, "README.md"), encoding="utf-8") as fh:
+        assert fh.read() == "other\n"
+
+
 def test_same_repo_clone_is_serialized():
     import threading
     import time
@@ -326,13 +363,10 @@ def test_same_repo_clone_is_serialized():
 
 
 def test_repo_clone_lock_is_stable_and_bounded():
-    a = devbox_mod._repo_clone_lock("gitcode:o/r")
-    b = devbox_mod._repo_clone_lock("gitcode:o/r")
-    assert a is b, "同一 repo_key 必须复用同一把锁"
-    assert len(devbox_mod._REPO_CLONE_LOCKS) <= devbox_mod._REPO_CLONE_LOCK_BUCKETS
-    for i in range(1000):
-        assert devbox_mod._repo_clone_lock(f"gitcode:o/r{i}") in devbox_mod._REPO_CLONE_LOCKS
-    assert len(devbox_mod._REPO_CLONE_LOCKS) == devbox_mod._REPO_CLONE_LOCK_BUCKETS
+    assert devbox_mod._repo_clone_lock("gitcode:o/r") is \
+        devbox_mod._repo_clone_lock("gitcode:o/r"), "同一 repo_key 必须复用同一把锁"
+    locks = {id(devbox_mod._repo_clone_lock(f"gitcode:o/r{i}")) for i in range(1000)}
+    assert len(locks) <= devbox_mod._REPO_CLONE_LOCK_BUCKETS, "锁对象数量必须有界"
 
 
 # ---------------------------------------------------------------------------

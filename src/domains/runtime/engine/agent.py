@@ -5397,26 +5397,24 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None
         await asyncio.sleep(interval)
 
 
-# Issue #7186：空转退避上限。服务端支持 wait_seconds 时一轮 claim 已阻塞到 hold 到期，
-# 本轮耗时会吃掉退避；服务端不支持（立即返回空）时退避逐步放大到此上限。
-# 30s 是 Spec R4 的约束解：60s 空转窗口内请求数相对 3s 轮询基线（20 次）下降 ≥10 倍。
+# Issue #7186：空转时把 claim 节奏放慢到该上限。服务端 hold 已把一轮阻塞到 30s；
+# 无 hold（多引擎/关闭/旧服务端立即返回）时客户端退避也按此节律起步——两者都让
+# 60s 空转窗口只发出 2 次请求，相对 3s 轮询基线（20 次）下降 10 倍。
 CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
 
 
 def _claim_wait_seconds_env() -> float:
-    # 默认 30s 与 CLAIM_IDLE_BACKOFF_MAX_SECONDS 同值：hold 与退避共同把空转请求
-    # 压到每分钟 2 次以内；0 关闭 hold，退回客户端退避。
+    # 默认 30s 与退避上限同值：hold 到期即达到空转节流节律；0 关闭 hold，退回客户端退避。
     try:
         return max(0.0, float(os.environ.get("RUNTIME_CLAIM_WAIT_SECONDS", "30")))
     except (TypeError, ValueError):
         return 30.0
 
 
-def _next_claim_idle_backoff(current: float, poll_interval: float) -> float:
-    """空转轮次后的下一轮退避：至少 poll_interval，按 2 倍放大，封顶 30s。"""
+def _claim_idle_interval(active: bool, poll_interval: float) -> float:
+    """空转轮次后的目标间隔：有任务/满载回到 poll_interval，否则直接到上限。"""
     floor = max(float(poll_interval or 0), 0.0)
-    grown = max(floor, float(current or 0) * 2)
-    return min(grown, max(CLAIM_IDLE_BACKOFF_MAX_SECONDS, floor))
+    return floor if active else max(floor, CLAIM_IDLE_BACKOFF_MAX_SECONDS)
 
 
 async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_concurrent,
@@ -5447,7 +5445,6 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     if claim_wait_seconds is None:
         claim_wait_seconds = _claim_wait_seconds_env()
     claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
-    _idle_backoff = float(poll_interval or 0)
 
     async def _purge_active_task(tid: str) -> None:
         _obj = active_task_objs.get(tid)
@@ -6521,13 +6518,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        # Issue #7186：有任务立即回到下一轮；空转按退避放大，扣掉本轮 claim 已经阻塞的时长。
-        if _claimed_any or _capacity_skipped:
-            _idle_backoff = float(poll_interval or 0)
-        else:
-            _idle_backoff = _next_claim_idle_backoff(_idle_backoff, poll_interval)
+        # Issue #7186：有任务/满载立即回到下一轮；空转则放到空转节律，扣掉本轮 claim
+        # 已阻塞的时长（hold 生效时不再叠加 sleep）。
+        _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
         _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
-        _idle_sleep = max(0.0, _idle_backoff - _idle_elapsed)
+        _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
         if _idle_sleep > 0:
             await asyncio.sleep(_idle_sleep + random.uniform(0, poll_interval * 0.3))
 

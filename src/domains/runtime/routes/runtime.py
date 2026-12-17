@@ -2261,8 +2261,7 @@ class RuntimeClaimBody(BaseModel):
 
 
 # Issue #7186：hold 期间按此周期重新查询队列，每次查询独立释放锁后再等待。
-# 3s 沿用 CLOUD_WORKER_POLL_INTERVAL 的既有轮询节奏（cloud_worker.py 默认值），
-# 空闲时 DB 查询频次与客户端轮询时代一致。
+# 3s 沿用 CLOUD_WORKER_POLL_INTERVAL 的既有轮询节奏（cloud_worker.py 默认值）。
 RUNTIME_CLAIM_HOLD_RECHECK_SECONDS = 3.0
 # hold 硬上限：在 worker 默认 hold（30s）之上留调参余量，同时远小于网关读超时 300s。
 # <undecided: 并发 hold 连接数与网关读超时的实测分布，用于收敛该上限>

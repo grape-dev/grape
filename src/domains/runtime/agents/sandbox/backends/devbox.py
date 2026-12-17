@@ -327,11 +327,24 @@ class DevBoxSandbox(CloudSandboxBase):
             log.warning("[devbox] workspace has local changes; keep it without update "
                         "to preserve uncommitted work")
             return "kept"
+        if not self._workspace_origin_matches():
+            # 固定工作区跨 repo 复用：origin 指向别的仓库时，同名分支会拉进旧仓库内容。
+            # 重建 clone 才能保证工作树属于当前 repo，不静默沿用旧 origin。
+            log.warning("[devbox] workspace origin differs from %s; rebuild clone", self._repo_url)
+            return "rebuild"
         self._ensure_git_askpass()
         if self._fetch_repo():
             log.info(f"[devbox] repo updated via shallow fetch at {self._REPO_DIR}")
             return "updated"
         return "rebuild"
+
+    def _workspace_origin_matches(self) -> bool:
+        """工作区 origin 与当前 repo_url 一致才允许增量 fetch。"""
+        import shlex as _shlex
+        _ec, _out = self.run_cmd(
+            f"git -C {_shlex.quote(self._REPO_DIR)} remote get-url origin 2>/dev/null",
+            timeout=10)
+        return _ec == 0 and _out.strip() == self._repo_url
 
     def _fetch_repo(self) -> bool:
         """浅克隆增量更新：fetch --depth 1 --prune 后切到远端分支。

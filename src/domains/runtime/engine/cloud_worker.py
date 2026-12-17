@@ -216,8 +216,8 @@ def _load_config() -> dict:
     config["server_url"] = os.environ.get("CLOUD_WORKER_SERVER_URL", "http://127.0.0.1:3000")
     config["device_name"] = os.environ.get("CLOUD_WORKER_DEVICE_NAME", "")
     config["poll_interval"] = float(os.environ.get("CLOUD_WORKER_POLL_INTERVAL", "3"))
-    # Issue #7186：claim 长轮询 hold 秒数（0=关闭，退回客户端退避）。
-    # 默认 30s 与 RUNTIME_CLAIM_WAIT_SECONDS 同源，满足 Spec R4 每分钟空转请求下降 ≥10 倍。
+    # Issue #7186：claim 长轮询 hold 秒数（0=关闭，退回客户端退避），默认与
+    # RUNTIME_CLAIM_WAIT_SECONDS 一致。
     config["claim_wait_seconds"] = float(
         os.environ.get("CLOUD_WORKER_CLAIM_WAIT_SECONDS", "30"))
     config["heartbeat_interval"] = float(os.environ.get("CLOUD_WORKER_HEARTBEAT_INTERVAL", "15"))
