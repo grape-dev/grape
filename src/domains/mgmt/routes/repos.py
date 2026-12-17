@@ -4444,7 +4444,9 @@ def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_
     Issue #3589：增量返回 ``bot_token_status``（ok / invalid / unknown），
     ``has_bot_token`` 保持原语义不变。
     """
+    from src.api.deps import check_repo_access as _check_repo_read
     repo_key = resolve_managed_repo_key(owner, repo_name)
+    _check_repo_read(user, repo_key)
     _has = bool(repo_has_bot_credential(repo_key))
     from src.domains.mgmt import repo_bot_status as _rbs
     return {
