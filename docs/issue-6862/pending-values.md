@@ -10,6 +10,14 @@
   预算 `_VERIFY_WAIT_DEFAULT = 3.0` 有 #6862 实测支撑；上界 30s 本身未经实测。
   <undecided: 需要最长物化耗时（OBS 拉取 / copytree / 原子改名）的 p99 分布，才能判断
   30s 是否覆盖长尾并收敛为实测值；在拿到分布前保留该误配上界，不作为默认可达预算>。
+- `_VERIFY_BACKOFF_MAX = _VERIFY_WAIT_MAX / 15`（`skill_materialize.py:653`）：
+  `GRAPE_SKILL_VERIFY_BACKOFF_SEC` 的误配保护上界（消费点 `verify_backoff_interval`，
+  `:675-678`），随 `_VERIFY_WAIT_MAX` 联动。除数 15 的语义：等满 30s 预算的退避轮数
+  上界（0.2 起步、逐轮倍增、封顶 0.5s 的序列实测 60 轮吃满 30s）取 15 轮为保守截断
+  ——保证 backoff 上界（30/15=2.0s）远大于 cap 0.5s（实际序列永不触及，上界只作误配
+  保护）且与 wait 上界保持一个数量级的差（「backoff 上界 < wait 上界」的结构性约束）。
+  推导为算术恒等式 + 序列语义，非实测值；wait 上界拿到 p99 收敛后按同一除数联动更新，
+  不再单挂 undecided。
 
 ## 已定案数值（登记备查）
 
