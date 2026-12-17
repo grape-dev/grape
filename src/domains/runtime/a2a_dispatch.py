@@ -4,7 +4,8 @@ from __future__ import annotations
 
 async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALREADY_TAKEN_OVER=None, A2A_ISSUE_CLOSED=None, A2A_ISSUE_STATUS_DRIFT=None, A2A_TARGET_LOOKUP_FAILED=None, A2A_TARGET_NOT_MANAGED=None, A2A_TASK_CANCELLED=None, A2A_TASK_FAILED=None, DISPATCHABLE_AGENTS=None, HANDOFF_RESULT_FAILED=None, HANDOFF_RESULT_PENDING_REVIEW=None, HANDOFF_RESULT_REJECTED=None, HTTPException=None, JSONResponse=None, REASON_NOT_IN_SCENE=None, _A2A_REPLAYABLE_STATUSES=None, _A2A_REPO_VERDICT_CODES=None, _A2A_SKIP_REASON_CODES=None, _A2A_TERMINAL_STATUSES=None, _CROSS_PIPELINE_HANDOFF_EXAMPLE=None, _CROSS_PIPELINE_SKIP_CONTRACT=None, _DEPLOY_TARGET_AGENTS=None, _REJECT_FORWARD_SKIP=None, _a2a_attach_compensation_notice=None, _a2a_close_skip_enum=None, _a2a_closed_issue_pending_review=None, _a2a_compensation_intent=None, _a2a_context_key=None, _a2a_event_store_failed_response=None, _a2a_guard_skip_response=None, _a2a_http_error=None, _a2a_idempotent_hit_response=None, _a2a_issue_cancelled=None, _a2a_issue_has_merged_pr=None, _a2a_issue_vcs_check=None, _a2a_lifecycle_hint=None, _a2a_manual_compensation=None, _a2a_pr_number=None, _a2a_qa_review_skip_response=None, _a2a_qa_verdict_skip_response=None, _a2a_register_repo=None, _a2a_repo_fallback_check=None, _a2a_resolve_replay_successor=None, _a2a_skip_binding_mismatch=None, _a2a_skip_reason=None, _a2a_skip_response=None, _a2a_source_event_seq=None, _a2a_stamp_degraded=None, _a2a_supersede_old_event=None, _a2a_target_failure=None, _a2a_target_repo_skip_response=None, _active_a2a_event_seqs=None, _advance_a2a_issue_stage=None, _attach_skipped_nodes=None, _augment_a2a_dispatch_response=None, _authorize_a2a=None, _cancel_superseded_queued_a2a=None, _collect_node_terminal_states=None, _compute_skipped_nodes=None, _copy_redispatch_markers=None, _cross_pipeline_handoff=None, _duplicate_a2a_skip_response=None, _enqueue_a2a_queued=None, _force_round_idempotency_key=None, _handoff_result_of=None, _has_active_a2a_event=None, _is_deploy_class=None, _is_legal_forward_skip=None, _is_valid_issue_number=None, _issue_exists_in_db=None, _issue_repo_mismatch=None, _node_id=None, _notify_skipped_nodes=None, _qa_verdict_dispatch_markers=None, _queued_a2a_response=None, _repo_key_to_repository=None, _resolve_a2a_current_stage=None, _resolve_a2a_repo_scope=None, _resolve_cross_repo_issue_number=None, _runtime_db=None, _scene_node_check=None, is_jwt_or_api_key=None, json=None, log=None, native_issue_number=None, os=None, qa_review_gate_markers=None, resolve_actor_account=None, run_a2a_dispatch=None, **_extra):
     """Agent-to-Agent 业务派发体：搬自路由层，路由层仅保留解析/鉴权/委托。"""
-    from src.domains.mgmt.user.db import SkillDispatchBindingError as _SkillBindingError
+    from src.domains.mgmt.public import skill_dispatch_binding_error as _skill_binding_error_type
+    _SkillBindingError = _skill_binding_error_type()
     agent_name = body.agent or ""
     payload = body.payload or {}
     # Issue #4429：请求级 workspace_strict（body 顶层优先，payload 兼容；非法值保持默认）。
@@ -1650,7 +1651,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                         _skill_source = _res.get("skill_source") or ""
                         log.info(f"A2A: issue scene skill override: {agent_name}={skill_name} sid={skill_id} (scene={_a2a_issue_scene})")
             except Exception as _oe:
-                from src.domains.mgmt.user.db import SkillDispatchBindingError as _SDE
+                from src.domains.mgmt.public import skill_dispatch_binding_error as _sde_type
+                _SDE = _sde_type()
                 if isinstance(_oe, _SDE):
                     # Issue #6820：name/skill_id 错档必须阻断派发，不能降级到错包继续入队。
                     raise
@@ -1696,7 +1698,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             if not skill_name:
                 # Legacy fallback: agent-skill-mapping.json
                 try:
-                    _defaults_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "configs", "agent-skill-mapping.json")
+                    # 保持解析到不存在的 src/configs：legacy 默认技能回退须维持未命中，
+                    # 纯搬移不复活该回退（否则同一请求会静默换装技能）。
+                    _defaults_path = os.path.join(os.path.dirname(__file__), "..", "..", "configs", "agent-skill-mapping.json")
                     if os.path.exists(_defaults_path):
                         with open(_defaults_path, "r", encoding="utf-8") as _f:
                             _defaults = json.load(_f)
