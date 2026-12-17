@@ -918,27 +918,114 @@ def _opaque_token_sensitive(tok: str) -> bool:
 
 
 _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
-# printf 的转换符在运行期被对应参数替换，静态拼接前先剥掉，才能看见 `%s` 两侧的路径段。
+# 第 n 个转换符由第 n 个实参替换。按位插值才能还原 `printf '%s/configs' /app` 的
+# `/app/configs`：把实参一律追加在格式串字面段之后会得到 `/configs/app`。
 _PRINTF_CONVERSION_RE = re.compile(
-    r"%[-+ #0*0-9]*(?:\.[*0-9]+)?[hlLjzt]*[A-Za-z%]")
+    r"%[-+ #0*0-9]*(?:\.[*0-9]+)?[hlLjzt]*([A-Za-z%])")
+# 这些命令不改变实参语义，只是包住真正的输出命令；命令名决定输出语义
+# （printf 按位插值、echo -e 解码转义），所以先跳过它们。
+_OUTPUT_WRAPPERS = frozenset({
+    "sudo", "env", "command", "nohup", "time", "nice", "exec", "stdbuf",
+    "ionice", "setsid",
+})
 
 
-def _output_candidate_text(inner: str, drop_command: bool) -> str:
-    # 命令体里除命令名外的每个非选项 token 都可能是输出的一部分，不按参数位置取舍：
-    # 格式串之外的字面段、引号包裹段都参与拼接。选项不产生输出，printf 转换符被参数
-    # 替换，两者剥掉后直接相连即可还原 `echo -n '/app' '/configs'` 拼出的 `/app/configs`。
-    tokens = inner.split()[1:] if drop_command else inner.split()
+def _command_basename(tok: str) -> str:
+    return _undouble_quotes(tok).strip().rsplit("/", 1)[-1]
+
+
+def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
+    i = 0
+    while i < len(tokens) and _command_basename(tokens[i]) in _OUTPUT_WRAPPERS:
+        i += 1
+        while i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+            i += 1
+    if i >= len(tokens):
+        return "", []
+    return _command_basename(tokens[i]), tokens[i + 1:]
+
+
+def _printf_output(args: list[str]) -> str:
+    # printf 先消费格式串（`-v var` 的目标变量不产生输出），再按转换符位置逐个取实参；
+    # `%b` 的实参由 printf 解码转义，格式串自身也解码转义。实参多于转换符时 printf
+    # 复用格式串继续消费，重建也照此进行，避免剩余实参被静默丢掉。
+    words = [_undouble_quotes(raw) for raw in args]
+    idx = 0
+    while idx < len(words):
+        if words[idx] == "--":
+            idx += 1
+        elif words[idx] == "-v":
+            idx += 2
+        else:
+            break
+    fmt = words[idx] if idx < len(words) else ""
+    rest = words[idx + 1:]
     pieces: list[str] = []
-    for raw in tokens:
-        token = raw.replace("'", "").replace('"', "")
-        token = _PRINTF_CONVERSION_RE.sub("", token)
-        # 命令内建的 `\xHH` / `\ooo` / `%b` 转义在输出前已由 echo/printf 解码，静态拼接
-        # 必须按同样语义还原，否则 `$(printf '\x2fapp')` 的候选仍是转义串，运行期却是 `/app`。
-        token = _decode_ansi_c(token)
-        for part in token.split():
+    ai = 0
+    while True:
+        consumed = False
+        pos = 0
+        for m in _PRINTF_CONVERSION_RE.finditer(fmt):
+            pieces.append(_decode_ansi_c(fmt[pos:m.start()]))
+            pos = m.end()
+            conv = m.group(1)
+            if conv == "%":
+                pieces.append("%")
+                continue
+            consumed = True
+            arg = rest[ai] if ai < len(rest) else ""
+            ai += 1
+            if conv == "b":
+                pieces.append(_decode_ansi_c(arg))
+            elif conv == "c":
+                pieces.append(arg[:1])
+            else:
+                pieces.append(arg)
+        pieces.append(_decode_ansi_c(fmt[pos:]))
+        if not consumed or ai >= len(rest):
+            break
+    return "".join(pieces)
+
+
+def _echo_output(args: list[str]) -> str:
+    # 只有 `-e`（bash 内建）在输出前解码 `\xHH` / `\ooo`；不带 `-e` 时运行期输出字面
+    # 转义串，静态解码会把 `echo '\x2fapp'` 误判成 `/app`。
+    decode = False
+    idx = 0
+    while idx < len(args) and re.fullmatch(r"-[neE]+", args[idx]):
+        flags = args[idx][1:]
+        if "e" in flags:
+            decode = True
+        if "E" in flags:
+            decode = False
+        idx += 1
+    pieces: list[str] = []
+    for raw in args[idx:]:
+        word = _undouble_quotes(raw)
+        pieces.append(_decode_ansi_c(word) if decode else word)
+    return "".join(pieces)
+
+
+def _literal_output(args: list[str]) -> str:
+    # 其余命令不做内建解码：`cat` 之类输出的是字面转义文本，替它解码即误报。
+    pieces: list[str] = []
+    for raw in args:
+        for part in _undouble_quotes(raw).split():
             if part and not _OUTPUT_OPTION_RE.match(part):
                 pieces.append(part)
     return "".join(pieces)
+
+
+def _output_candidate_text(inner: str, drop_command: bool) -> str:
+    # 命令体按命令语义重建输出候选：printf 按转换符位置插值实参、echo -e 解码内建转义、
+    # 其余命令只做 shell 词法还原。选项不产生输出，跳过；引号段参与拼接。
+    tokens = _shell_word_tokens(inner)
+    command, args = _split_command(tokens) if drop_command else ("", tokens)
+    if command == "printf":
+        return _printf_output(args)
+    if command == "echo":
+        return _echo_output(args)
+    return _literal_output(args)
 
 
 def _substitution_output(span: str) -> str:
