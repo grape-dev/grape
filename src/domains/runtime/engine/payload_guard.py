@@ -936,7 +936,8 @@ def _opaque_token_sensitive(tok: str) -> bool:
     # 构造符号后是 `/app/configs`；同一词内的多个构造夹着 `..` 时，重建输出候选才不会
     # 把敏感根折叠掉。构造折叠只用于兜底判定，不改变原词。
     return (_sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", tok))
-            or _constructed_path_hit(_opaque_output_candidate(tok)))
+            or any(_constructed_path_hit(c)
+                   for c in _opaque_output_candidates(tok)))
 
 
 _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
@@ -948,7 +949,7 @@ _PRINTF_CONVERSION_RE = re.compile(
 # （printf 按位插值、echo -e 解码转义），所以先跳过它们。
 _OUTPUT_WRAPPERS = frozenset({
     "sudo", "env", "command", "nohup", "time", "nice", "exec", "stdbuf",
-    "ionice", "setsid",
+    "ionice", "setsid", "timeout", "xargs",
 })
 
 # 前置变量赋值是 shell 语法的一部分：`FOO=1 echo ...` 里的命令名是 `echo`，赋值
@@ -967,6 +968,8 @@ _WRAPPER_OPTIONS = {
     "exec": ({"c", "l"}, {"a"}),
     "stdbuf": (set(), {"i", "o", "e"}),
     "ionice": ({"t"}, {"c", "n", "p", "P", "u"}),
+    "timeout": (set(), {"k", "s"}),
+    "xargs": ({"0", "r", "t", "x"}, {"i", "I", "l", "L", "n", "P", "s", "a", "d", "E"}),
 }
 _WRAPPER_LONG_ARG_OPTIONS = {
     "env": {"unset", "chdir", "split-string"},
@@ -977,6 +980,9 @@ _WRAPPER_LONG_ARG_OPTIONS = {
     "exec": {"a"},
     "stdbuf": {"input", "output", "error"},
     "ionice": {"class", "classdata", "pid", "pgid", "uid"},
+    "timeout": {"kill-after", "signal"},
+    "xargs": {"arg-file", "delimiter", "eof", "max-args", "max-chars",
+              "max-lines", "max-procs", "replace"},
 }
 
 
@@ -1025,6 +1031,8 @@ def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
         wrapper = _command_basename(tokens[i])
         i = _skip_assignments(tokens, i + 1)
         i = _skip_wrapper_options(tokens, i, wrapper)
+        if wrapper == "timeout" and i < len(tokens):
+            i += 1  # timeout 的时长位置参数
         i = _skip_assignments(tokens, i)
     if i >= len(tokens):
         return "", []
@@ -1033,8 +1041,9 @@ def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
 
 def _printf_output(args: list[str]) -> str:
     # printf 先消费格式串（`-v var` 的目标变量不产生输出），再按转换符位置逐个取实参；
-    # `%b` 的实参由 printf 解码转义，格式串自身也解码转义。实参多于转换符时 printf
-    # 复用格式串继续消费，重建也照此进行，避免剩余实参被静默丢掉。
+    # 转换符里的每个 `*` 先消费一个宽度/精度实参，再取被格式化的值。`%b` 的实参由
+    # printf 解码转义，格式串自身也解码转义。实参多于转换符时 printf 复用格式串继续
+    # 消费，重建也照此进行，避免剩余实参被静默丢掉。
     words = [_undouble_quotes(raw) for raw in args]
     idx = 0
     while idx < len(words):
@@ -1054,17 +1063,29 @@ def _printf_output(args: list[str]) -> str:
         for m in _PRINTF_CONVERSION_RE.finditer(fmt):
             pieces.append(_decode_ansi_c(fmt[pos:m.start()]))
             pos = m.end()
+            spec = m.group(0)
             conv = m.group(1)
             if conv == "%":
                 pieces.append("%")
                 continue
             consumed = True
+            precision = None
+            has_prec_star = bool(re.search(r"\.\*", spec))
+            if has_prec_star:
+                prec_arg = rest[ai] if ai < len(rest) else ""
+                ai += 1
+                if re.fullmatch(r"\d+", prec_arg):
+                    precision = int(prec_arg)
+            for _star in range(spec.count("*") - (1 if has_prec_star else 0)):
+                ai += 1  # 宽度实参只影响填充，不改变内容
             arg = rest[ai] if ai < len(rest) else ""
             ai += 1
             if conv == "b":
                 pieces.append(_decode_ansi_c(arg))
             elif conv == "c":
                 pieces.append(arg[:1])
+            elif conv == "s" and precision is not None:
+                pieces.append(arg[:precision])
             else:
                 pieces.append(arg)
         pieces.append(_decode_ansi_c(fmt[pos:]))
@@ -1102,15 +1123,21 @@ def _literal_output(args: list[str]) -> str:
     return "".join(pieces)
 
 
-def _output_candidate_text(inner: str, drop_command: bool) -> str:
+def _output_candidate_text(inner: str, drop_command: bool,
+                           _depth: int = 0) -> str:
     # 命令体按命令语义重建输出候选：printf 按转换符位置插值实参、echo -e 解码内建转义、
-    # 其余命令只做 shell 词法还原。选项不产生输出，跳过；引号段参与拼接。
+    # 解释器 `-c` 内联脚本递归重建，其余命令只做 shell 词法还原。选项不产生输出，
+    # 跳过；引号段参与拼接。
     tokens = _shell_word_tokens(inner)
     command, args = _split_command(tokens) if drop_command else ("", tokens)
     if command == "printf":
         return _printf_output(args)
     if command == "echo":
         return _echo_output(args)
+    if _depth < 4:
+        script = _inline_script(command, args)
+        if script:
+            return _output_candidate_text(script, True, _depth + 1)
     return _literal_output(args)
 
 
@@ -1132,32 +1159,88 @@ def _substitution_output(span: str) -> str:
     return _output_candidate_text(inner, True)
 
 
-def _opaque_output_candidate(tok: str) -> str:
-    # 把 token 内的构造替换为其输出候选，保留字面段：`$(echo /app)/conf` → `/app/conf`。
-    spans = _opaque_spans(tok)
-    if not spans:
-        return tok
+_BRACE_RE = re.compile(r"\{([^{}]*)\}")
+
+
+def _brace_alternatives(body: str) -> list[str] | None:
+    if "," in body:
+        return body.split(",")
+    m = re.fullmatch(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?", body)
+    if not m:
+        return None
+    start, end = int(m.group(1)), int(m.group(2))
+    step = int(m.group(3) or (1 if end >= start else -1))
+    if step == 0 or (end >= start and step < 0) or (end < start and step > 0):
+        return None
+    return [str(v) for v in range(start, end + (1 if step > 0 else -1), step)]
+
+
+def _brace_expand(text: str, _limit: int = 256) -> list[str]:
+    # brace 展开在命令执行前拼出多个等价词：`/etc/{grape,foo}` 的两个候选都要参与
+    # 敏感路径判定，不能把大括号当成普通字面段漏过去。
+    m = _BRACE_RE.search(text)
+    if not m:
+        return [text]
+    alternatives = _brace_alternatives(m.group(1))
+    if alternatives is None:
+        return [text]
     out: list[str] = []
-    last = 0
-    for start, end in spans:
-        out.append(tok[last:start])
-        out.append(_substitution_output(tok[start:end]))
-        last = end
-    out.append(tok[last:])
-    return "".join(out)
+    for alt in alternatives:
+        for item in _brace_expand(text[:m.start()] + alt + text[m.end():], _limit):
+            out.append(item)
+            if len(out) >= _limit:
+                return out
+    return out
+
+
+def _opaque_output_candidates(tok: str) -> list[str]:
+    # 字面片段按 shell 语义还原引号/反斜杠后再拼接，构造输出内容本身不还原：
+    # `$(echo /app)'/'configs` 在运行期是 `/app/configs`，保留引号会让规则看不到路径。
+    out: list[str] = []
+    for expanded in _brace_expand(tok):
+        spans = _opaque_spans(expanded)
+        if not spans:
+            out.append(_undouble_quotes(expanded))
+            continue
+        parts: list[str] = []
+        last = 0
+        for start, end in spans:
+            parts.append(_undouble_quotes(expanded[last:start]))
+            parts.append(_substitution_output(expanded[start:end]))
+            last = end
+        parts.append(_undouble_quotes(expanded[last:]))
+        out.append("".join(parts))
+    return out
 
 
 def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
     # 敏感根、路径段与分隔段各落在一个被空白分开的构造或字面 token 时，运行期拼接后
     # 仍是一条等价路径：`$(echo /app) /./ $(echo /configs)`。逐 token 判定看不到完整
     # 路径；固定窗口会漏掉夹在构造之间的字面段（`/./`、`<seg>/../`）与多段拆分，故拼接
-    # 全部候选后交给同一敏感路径入口归一判定（fail-closed）。
+    # 全部候选后交给同一敏感路径入口归一判定（fail-closed）。brace 展开的多个候选
+    # 按组合拼接，任一组合暴露敏感路径即命中。
     if not any(_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok)
                for tok in tokens):
         return False
-    joined = "".join(_opaque_output_candidate(tok) for tok in tokens)
-    return (_constructed_path_hit(joined)
-            or _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined)))
+    candidates = [_opaque_output_candidates(tok) for tok in tokens]
+    joined_forms: list[str] = []
+    if all(len(c) == 1 for c in candidates):
+        joined_forms = ["".join(c[0] for c in candidates)]
+    else:
+        def _combine(idx: int, prefix: str) -> None:
+            if len(joined_forms) >= 256:
+                return
+            if idx == len(candidates):
+                joined_forms.append(prefix)
+                return
+            for part in candidates[idx]:
+                _combine(idx + 1, prefix + part)
+                if len(joined_forms) >= 256:
+                    return
+        _combine(0, "")
+    return any(_constructed_path_hit(joined)
+               or _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined))
+               for joined in joined_forms)
 
 
 def _opaque_sensitive_path(norm: str) -> bool:
