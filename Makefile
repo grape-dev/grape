@@ -20,7 +20,7 @@ TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight gate-env
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -38,6 +38,7 @@ install-all: ## Install with all optional dependencies (mysql, obs, im, dev)
 install-worker: ## Install worker-only dependencies
 	$(PYTHON) -m pip install -e ".[worker]"
 
+.PHONY: gate-env
 gate-env: ## Probe gate toolchain + repo import chain; exit 3 when the machine cannot run the gates (Issue #5417)
 	@$(TEST_PYTHON) scripts/check_gate_env.py
 
