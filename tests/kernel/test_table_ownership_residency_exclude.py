@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 
 import pytest
@@ -126,3 +127,72 @@ def test_critical_sample_table_cannot_be_exempted_by_mistake(monkeypatch, tmp_pa
     finally:
         table_ownership.reload_manifest()
         shutil.copyfile(_MANIFEST, target) if False else None
+
+
+@pytest.fixture()
+def three_dbs(monkeypatch):
+    """三库拓扑（三个 DSN 都在）：自检会逐域抽样，告警去重是进程级状态，用例前后清空。"""
+    for dom in ("MGMT", "RUNTIME", "INSIGHT"):
+        monkeypatch.setenv(f"GRAPE_DSN_{dom}", f"mysql://u:***@db-host:3307/grape_test_{dom.lower()}")  # secrets-check: allow (dummy DSN, placeholder password)
+    monkeypatch.setenv("GRAPE_PROCESS_ROLE", "event")
+    table_ownership.reload_manifest()
+    db_registry.reset_residency_warnings()
+    yield
+    db_registry.reset_residency_warnings()
+    table_ownership.reload_manifest()
+
+
+def test_admin_ai_tables_keep_their_ownership_but_leave_the_sample():
+    """#7250 的 admin 两表：表结构在独立仓，本仓补建只会复制 schema → 保留归属、退出抽样。"""
+    m = _manifest()
+    for name in ("admin_ai_chat_message", "admin_agent_alert"):
+        assert m["tables"].get(name) == "mgmt", f"{name} 的归属不能丢（否则跨域守卫静默）"
+        assert name in set(m["_residency_sample_exclude"]["tables"])
+        assert name in m["_provenance"]["tables"], "豁免必须有外部写入方取证，否则等于静音探针"
+
+
+def test_startup_sample_skips_admin_ai_tables(three_dbs, monkeypatch):
+    """mgmt 域抽样不再对这两张表报「不在 DSN 库」（此前每次启动各 20 条）。"""
+    missing = {"admin_ai_chat_message", "admin_agent_alert"}
+    monkeypatch.setattr(db_registry, "new_connection",
+                        lambda dom, autocommit=True: _fake_conn(missing))
+    problems = db_registry.warn_domain_table_residency("mgmt")
+    assert not any("admin_ai_chat_message" in p or "admin_agent_alert" in p for p in problems), problems
+
+
+def test_repeated_call_warns_once_but_returns_full_problems(three_dbs, monkeypatch, caplog):
+    """同进程同域同表只 log 一次（四入口各调一次不该产生四份日志）；problems 仍返回全量。"""
+    monkeypatch.setattr(db_registry, "new_connection",
+                        lambda dom, autocommit=True: _fake_conn({"grape_t_merge_gate_log"}))
+    with caplog.at_level(logging.WARNING):
+        first = db_registry.warn_domain_table_residency("insight")
+        second = db_registry.warn_domain_table_residency("insight")
+    hits = [r for r in caplog.records if "grape_t_merge_gate_log" in r.getMessage()]
+    assert len(hits) == 1, [r.getMessage() for r in caplog.records]
+    assert any("grape_t_merge_gate_log" in p for p in first), first
+    assert any("grape_t_merge_gate_log" in p for p in second), "problems 必须保持全量，调用方口径不变"
+
+
+def test_warning_points_external_writer_tables_at_the_exempt_list(three_dbs, monkeypatch, tmp_path):
+    """_provenance 登记的外部写入方表真被抽样到时，告警要指向豁免名单而不是「补迁移」。"""
+    manifest = json.loads(_MANIFEST.read_text(encoding="utf-8"))
+    manifest["_residency_sample_exclude"]["tables"] = [
+        t for t in manifest["_residency_sample_exclude"]["tables"] if t != "grape_t_guard_check"]
+    target = tmp_path / "table_ownership.json"
+    target.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(table_ownership, "_MANIFEST", target)
+    table_ownership.reload_manifest()
+    monkeypatch.setattr(db_registry, "new_connection",
+                        lambda dom, autocommit=True: _fake_conn({"grape_t_guard_check"}))
+    problems = db_registry.warn_domain_table_residency("insight")
+    hit = [p for p in problems if "grape_t_guard_check" in p]
+    assert hit and "_residency_sample_exclude" in hit[0], problems
+
+
+def test_warning_points_unprovenanced_missing_tables_at_missing_migrations(three_dbs, monkeypatch):
+    """没有外部写入方取证的真缺表，告警要指向本仓迁移缺失（否则运维会去登记豁免）。"""
+    monkeypatch.setattr(db_registry, "new_connection",
+                        lambda dom, autocommit=True: _fake_conn({"grape_t_merge_gate_log"}))
+    problems = db_registry.warn_domain_table_residency("insight")
+    hit = [p for p in problems if "grape_t_merge_gate_log" in p]
+    assert hit and "迁移缺失" in hit[0], problems
