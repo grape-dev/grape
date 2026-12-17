@@ -471,7 +471,7 @@ __all__ += ["list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", 
             "clear_repo_credential_value", "any_repo_credential", "repo_keys_sharing_value",
             "repo_keys_with_nonempty_credential",
             "list_repo_credentials_with_nonempty_value", "update_repo_credential_values",
-            "list_repo_credentials_without_id", "list_usage_detail_window"]
+            "list_repo_credentials_without_id", "list_usage_detail_window", "USAGE_DETAIL_COLS"]
 
 
 # ---------- 观测表聚合（obs_llm_usage 归 insight）----------
@@ -501,13 +501,16 @@ def aggregate_llm_usage(engine_ids: list[int]) -> list[tuple]:
 #   ① 本域明细窗口读（本函数）；② runtime public `task_issue_ids()` 批量取映射；
 #   ③ 调用方在 Python 内连接补 issue_id（缺失即 LEFT JOIN 的 NULL 侧）。
 #
-# 列序与原宽 SQL 的 `u.*` 侧逐字一致（task_id..cost_usd）；`?` 占位符，双方言同一文本。
+# 列序即 `USAGE_DETAIL_COLS`（读方按同一常量取键名，不在别处重排）；`?` 占位符，双方言同一文本。
 # 首列 `id` 是分页游标（PK，插入序单调）：LIMIT 只是页大小，截断顺序由 ORDER BY 定死。
 
-_USAGE_DETAIL_SQL = (
-    "SELECT id, task_id, agent_type, engine_id, repo_key, run_kind, run_id, created_at, "
-    "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, "
-    "cost_usd FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
+USAGE_DETAIL_COLS: tuple[str, ...] = (
+    "id", "task_id", "agent_type", "engine_id", "repo_key", "run_kind", "run_id", "created_at",
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
+    "cost_usd")
+
+_USAGE_DETAIL_SQL = ("SELECT " + ", ".join(USAGE_DETAIL_COLS) +
+                     " FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
 
 
 def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engine_ids=None,
