@@ -1207,8 +1207,12 @@ def _runtime_label_head(label: str) -> tuple:
 
 
 def _runtime_agent_type(label: str) -> str:
-    """从执行标签解析 agent_type（低基数维度）。失败归 ``unknown``。"""
-    return _runtime_label_head(label)[1]
+    """从执行标签解析 agent_type（低基数维度）。失败归 ``unknown``。
+
+    Issue #7005：标签尾部的 ``]`` 一并剥掉（``[Agent:coding]`` 解析出
+    ``coding]`` 会让按 agent_type 的域分级判据永远 miss）。
+    """
+    return _runtime_label_head(label)[1].strip("]").strip()
 
 
 def _record_contract_missing(missing: list, backend_name: str, label: str,
@@ -1519,28 +1523,42 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         except Exception as exc:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
+    _agent_type = _runtime_agent_type(label)
+    # Issue #7005：双缺失支的域分级与补齐/覆盖两支共用同一份 agent_type 解析，
+    # 不在两处分别实现（同一判据多处实现即语义分叉）。
     if _issue_ctx:
         if _declared_wb and not _injected_wb:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
                         f"using declared scene baseline '{_declared_wb}' instead of repo default "
                         f"branch (backend={backend_name or '-'})")
             env["GRAPE_WORK_BRANCH"] = _declared_wb
+            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
         elif _declared_wb and _injected_wb != _declared_wb:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
                         f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
                         f"using declared scene baseline (backend={backend_name or '-'})")
             env["GRAPE_WORK_BRANCH"] = _declared_wb
+            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
         elif not _declared_wb and not _injected_wb:
-            log.warning(f"{label}runtime env contract: no declared scene baseline and no "
-                        f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo default "
-                        f"branch (backend={backend_name or '-'})")
+            # 双缺失不再静默回落：实际分支落点写入结构化字段供下游（技能/事件摘要/
+            # 观测）追溯；coding/qa 是基线敏感域（默认分支上提交会误改主干），保留
+            # WARNING；vod/spec 等无基线需求域降级 info，消除每任务一条的噪声。
+            env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
+            _fallback_note = (f"{label}runtime env contract: no declared scene baseline and no "
+                             f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
+                             f"default branch (work_branch_source=repo_default, "
+                             f"backend={backend_name or '-'})")
+            if _agent_type in ("coding", "qa"):
+                log.warning(_fallback_note)
+            else:
+                log.info(_fallback_note)
     elif _declared_wb and not _injected_wb:
         # 非 Issue 域任务（autopilot/chat）沿用原场景回退，缺失不告警噪声。
         env["GRAPE_WORK_BRANCH"] = _declared_wb
+        env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
     # Issue #4363 / #4819：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
     # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
     # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
-    _agent_type = _runtime_agent_type(label)
     _is_chat_context = ((event_type or "").strip().lower() == "chat"
                         or _agent_type == "chat"
                         or _runtime_label_kind(label) == "chat")
