@@ -1807,6 +1807,14 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     for rt in visible_runtimes:
         rt["page_type"] = _engine_type_of(rt)
     total_runtimes = len(visible_runtimes)
+    # Issue #7375：「需重新签发」待办——墓碑命中且近窗口仍有拒绝活动（风暴未收口）的
+    # 已吊销凭据。列表主响应的增量键，派生观测失败 → 空表（不影响引擎列表）。
+    needs_reissue: list = []
+    try:
+        from src.domains.insight.public import runtime_credential_reissue_todos as _reissue
+        needs_reissue = _reissue()
+    except Exception as _re_e:  # noqa: BLE001 - 待办缺失不影响列表主响应
+        log.debug(f"agent-runtimes reissue todos skipped: {_re_e}")
     if page_size and page_size > 0:
         _page = max(page, 1)
         _offset = (_page - 1) * page_size
@@ -1816,12 +1824,14 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 "total": total_runtimes, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-                "facets": facets, "health_stats": health_stats}
+                "facets": facets, "health_stats": health_stats,
+                "needs_reissue": needs_reissue}
     _attach_engine_models(visible_runtimes)  # Issue #865：附加配置模型/最近使用模型
     return {"runtimes": visible_runtimes, "devices": devices, "total": total_runtimes,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-            "facets": facets, "health_stats": health_stats}
+            "facets": facets, "health_stats": health_stats,
+            "needs_reissue": needs_reissue}
 
 def _engine_type_of(rt: dict) -> str:
     """从引擎名派生类型标签（[B6 尾] 判定单源迁移至 instances.page_type_of_instance，
@@ -3299,6 +3309,14 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
         # [次序修复 12-02] purge 会删掉凭据行：owner 先捕获，供沙箱级联里 relay Key
         # 回收反查 AK/SK 用（凭据行删除后反查必空）。
         _row_owner_name = (_row[0] or "") if _row else ""
+        # [Issue #7375] 墓碑快照同样必须在删行前捕获（token_hash/name/device_name）：
+        # 吊销=物理删除，行没了 401 归因即断链；读取失败（跨域 lib 不可用等）只降级
+        # 不阻断——墓碑是观测，吊销是主链路。
+        _revoke_tb_fields = None
+        try:
+            _revoke_tb_fields = _rt.read_one_any("runtime_credential_revoke_fields", (cid,))
+        except Exception as _tbf_e:  # noqa: BLE001
+            log.warning(f"revoke {cid}: tombstone snapshot fields unreadable: {_tbf_e}")
         # [沙箱迁移 i7] cred_type 归运行域：具名查询取凭据形态（沙箱 409 门禁/吊销文案用）
         _cred_type = "worker"
         try:
@@ -3374,6 +3392,19 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
                 else:
                     log.info(f"revoke gate: active-count check failed for cred {cid} "
                              f"(zombie-row/judgement path, fail-open): {_gate_e}")
+        # [Issue #7375] 删行前写 insight 墓碑（best-effort）：hash 快照落库后，401
+        # not_found 反查 → diag=revoked_deleted 带出凭据/设备，残留 worker 的 burst
+        # 告警同 hash 24h 跨 master 只一条；失败仅告警，绝不阻断吊销。
+        if _revoke_tb_fields and (_revoke_tb_fields[0] or ""):
+            try:
+                from src.domains.insight.public import write_tombstone as _write_tb
+                if _write_tb(cid, _revoke_tb_fields[0],
+                             name=_revoke_tb_fields[1] or "",
+                             device_name=_revoke_tb_fields[2] or "",
+                             owner_name=_revoke_tb_fields[3] or ""):
+                    log.info(f"revoke {cid}: credential tombstone recorded")
+            except Exception as _tb_e:  # noqa: BLE001 - 墓碑失败不阻断吊销
+                log.warning(f"revoke {cid}: tombstone write failed (non-blocking): {_tb_e}")
         # P3-5f-2：吊销是安全动作，必须**立刻**生效（token 不能有窗口期）→ 同步直连组合原语，
         # 不排队等排水。runtime 半区（会话摘绑 + 能力 + 引擎行 + 凭据行）一次事务完成；
         # mgmt 半区（场景 nodes_json 悬空引用）由本函数收尾提交。

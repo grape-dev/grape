@@ -396,5 +396,11 @@
     "max_sandboxes": "Concurrent sandbox limit",
     "max_sandboxes_ph": "1-20",
     "max_sandboxes_desc": "Max simultaneously live sandbox instances for this credential (default 10, range 1-20); the runtime pool scales and reclaims against this cap"
+  },
+  "reissue": {
+    "title": "Re-issue required",
+    "unnamed": "(unnamed device)",
+    "rejected": "rejected in last hour",
+    "tip": "Credential revoked but a worker still retries with it — re-issue and update the credential on that device"
   }
 }

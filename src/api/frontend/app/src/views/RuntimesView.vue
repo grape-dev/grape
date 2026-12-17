@@ -333,6 +333,26 @@
 
       <!-- Workers 卡片网格 -->
       <template v-else>
+        <!-- Issue #7375：已吊销凭据仍有拒绝风暴 → 「需重新签发」待办 -->
+        <div v-if="needsReissue.length" class="rtv-reissue">
+          <div class="rtv-reissue-title">{{ t('reissue.title') }}</div>
+          <div
+            v-for="it in needsReissue"
+            :key="it.credential_id"
+            class="rtv-reissue-row"
+          >
+            <span class="rtv-reissue-dot">!</span>
+            <span class="rtv-reissue-name"
+              >{{ it.device_name || it.name || t('reissue.unnamed') }}</span
+            >
+            <span class="rtv-reissue-meta"
+              >credential_id={{ it.credential_id }} · hash={{ it.hash8 }} ·
+              {{ t('reissue.rejected') }}
+              {{ it.rejects_in_window }}</span
+            >
+            <span class="rtv-reissue-tip">{{ t('reissue.tip') }}</span>
+          </div>
+        </div>
         <div v-if="!devices.length" class="ts t2" style="padding: 12px">
           {{ t('empty.no_workers') }}
         </div>
@@ -1750,6 +1770,8 @@ const loaded = ref(false)
 const loadError = ref('')
 const runtimes = ref([])
 const devices = ref([])
+// Issue #7375：墓碑命中且仍有拒绝风暴的已吊销凭据（需重新签发待办）
+const needsReissue = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
 // Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
@@ -2296,6 +2318,7 @@ function loadRuntimesData() {
     .then(function (d) {
       if (G.window._currentView !== 'runtimes') return
       rtTotal.value = d.total || 0
+      needsReissue.value = d.needs_reissue || []
       rtHealthStats.value = d.health_stats || null
       rtFacets.value = d.facets || null
       runtimes.value = (d && d.runtimes) || []
@@ -2605,6 +2628,7 @@ function refreshRuntimes() {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []
             rtTotal.value = d.total || 0
+            needsReissue.value = d.needs_reissue || []
             rebuildEngineIndex()
           })
           .catch(function () {})
@@ -4486,6 +4510,46 @@ onBeforeUnmount(function () {
   height: 7px;
   border-radius: 50%;
   display: inline-block;
+}
+/* Issue #7375：「需重新签发」待办条 */
+.rtv-reissue {
+  border: 1px solid var(--r, #e5484d);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.rtv-reissue-title {
+  font-weight: 600;
+  color: var(--r, #e5484d);
+}
+.rtv-reissue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: 13px;
+}
+.rtv-reissue-dot {
+  color: #fff;
+  background: var(--r, #e5484d);
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+}
+.rtv-reissue-name {
+  font-weight: 600;
+}
+.rtv-reissue-meta {
+  opacity: 0.75;
+}
+.rtv-reissue-tip {
+  opacity: 0.6;
+  font-size: 12px;
 }
 /* 卡片网格 */
 .rtv-grid {

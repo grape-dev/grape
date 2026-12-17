@@ -396,5 +396,11 @@
     "max_sandboxes": "沙箱实例并发数上限",
     "max_sandboxes_ph": "1-20",
     "max_sandboxes_desc": "该凭据下同时存活的沙箱实例上限（默认 10，范围 1-20）；运行期按此扩容与回收"
+  },
+  "reissue": {
+    "title": "需重新签发",
+    "unnamed": "（未命名设备）",
+    "rejected": "近 1 小时被拒",
+    "tip": "凭据已吊销且仍有 worker 在用旧凭据重试——请为该设备重新签发并更新其凭据"
   }
 }
