@@ -52,6 +52,14 @@ DEFAULT_IDLE_THRESHOLD_SECONDS = 900
 
 SIGNAL_MARKER = "waiting_claim_signal_at="
 SERIAL_MARKER = "waiting_serialized_session="
+
+#: 候选 SQL 的「无既有留痕」谓词: 已出过信号或已判串行的行不再进扫描候选集
+#: (占满 LIMIT 窗口会让更新的等待任务饿死, 见扫描循环内注释)。errors 为 NULL/空
+#: 的行通过 COALESCE 兜成空串后不命中两个 marker, 双后端通用。
+SIGNAL_MARKER_COND = (
+    "COALESCE(errors,'') NOT LIKE '%" + SIGNAL_MARKER + "%'"
+    " AND COALESCE(errors,'') NOT LIKE '%" + SERIAL_MARKER + "%'"
+)
 _MAX_ERRORS_TEXT = 8000
 
 
@@ -163,7 +171,7 @@ def _holder_changed(errors_text: str, holder: str) -> bool:
         return True
     tail = errors_text[idx + len(marker):]
     end = len(tail)
-    for sep in ("，", "(", "（", ";", ";"):
+    for sep in ("，", "（", "；", ";", "("):
         _e = tail.find(sep)
         if _e >= 0:
             end = min(end, _e)
@@ -196,10 +204,6 @@ def _mark_serial(cursor, task_id: str, holder: str, commit=None,
     if not row:
         return False
     errors = row[0] or ""
-    if SERIAL_MARKER in errors and not holder_changed:
-        if reset_baseline:
-            _refresh_serial_baseline(cursor, task_id, _now, commit=commit)
-        return False
     _note = (f"{SERIAL_MARKER}{holder}（同会话已有 dispatched/running 兄弟占槽，"
              f"排队/等待合法，兄弟终态后重新计时；Issue #4471/#3635）")
     new = _append_diag(errors, _note)
@@ -368,19 +372,20 @@ def sweep_waiting_claim_once(*, cursor_factory=None, commit=None,
         with factory() as c:
             cols = _has_column(c, "agent_tasks", "serial_wait_since")
             serial_sel = "serial_wait_since" if cols else "''"
-            # LIMIT 封顶单轮候选行数（无独立 DSN 时整轮持 db_lock, 见模块头注释）;
-            # ORDER BY created_at 让最老任务优先, 超出部分下一轮再扫。
+            # LIMIT 封顶单轮候选行数（无独立 DSN 时整轮持 db_lock, 见模块头注释）。
+            # 排除已出过信号/已留痕的行: 它们本轮无事可做, 留在候选集只会占满 LIMIT
+            # 窗口让更新的等待任务饿死。排除后 LIMIT 内全部是「待判定」行, 每轮进度
+            # 有保证; ORDER BY created_at 让最老任务优先。
             sql = ("SELECT id, status, created_at, " + serial_sel + ", started_at, "
                    "runtime_session_id, agent_type, repo_key, "
                    "runtime_id, event_seq, errors FROM agent_tasks "
                    "WHERE status IN ('queued','dispatched') "
-                   "AND (started_at IS NULL OR started_at='') ")
+                   "AND (started_at IS NULL OR started_at='') "
+                   "AND (" + SIGNAL_MARKER_COND + ") ")
             params: tuple = ()
             if ids:
                 sql += f" AND id IN ({','.join('?' * len(ids))})"
                 params = tuple(ids)
-            # LIMIT 封顶单轮候选行数（无独立 DSN 时整轮持 db_lock, 见模块头注释）;
-            # ORDER BY created_at 让最老任务优先, 超出部分下一轮再扫。
             sql += " ORDER BY created_at LIMIT " + str(sweep_limit())
             try:
                 rows = c.execute(sql, params).fetchall()

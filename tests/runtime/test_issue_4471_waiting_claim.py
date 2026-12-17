@@ -153,10 +153,11 @@ def test_serial_session_holder_is_annotated_not_alerted():
 def test_serial_marker_not_rewritten_when_holder_unchanged():
     """CS4-02 回归：同一占槽者的后续扫描轮跳过重复 UPDATE（写放大治理）。
 
-    机制：holder 未变且已留痕 → _mark_serial 直接跳过；占槽者换人才再写。
-    注：首轮留痕会把 serial_wait_since 刷新到墙钟，后续轮次 waited 会先被
-    min_age(默认 120s) 卫语句跳过——本用例显式把 min_age 调到 0 让每轮都进
-    holder 判定，验证写放大治理本身。
+    机制：候选 SQL 排除已带 SERIAL/SIGNAL marker 的行（SIGNAL_MARKER_COND）——已留痕
+    任务第二轮起不再进候选集，零读零写；串行留痕的「换 holder 重写」由认领路径
+    service._mark_waiting_serialized_session 负责，扫描侧不再重复维护。
+    注：首轮留痕会把 serial_wait_since 刷新到墙钟；本用例显式 min_age=0 让每轮都进
+    候选判定，验证「已留痕行不进候选集」这一治理本身。
     """
     _mk_task("t_4471_holder", status="running", seconds_ago=9000,
              started_at=_iso(8000), issue_session_id="iss-4471")
@@ -165,10 +166,10 @@ def test_serial_marker_not_rewritten_when_holder_unchanged():
     assert _sweep(["t_4471_waiter"], min_age_seconds=0) == 0
     before = _task_row("t_4471_waiter")[1] or ""
     assert wc.SERIAL_MARKER in before
-    # 第二轮（holder 未变）：errors 逐字不变, 证明零重复写
+    # 第二轮（holder 未变）：已留痕行不进候选集 → errors 逐字不变, 证明零重复读+写
     assert _sweep(["t_4471_waiter"], min_age_seconds=0) == 0
     assert _task_row("t_4471_waiter")[1] == before
-    # 换占槽者（旧 holder 终态, 新 holder 接棒）→ 重新留痕+刷新基线
+    # 已留痕的行即使换占槽者也不再被扫描侧重写（认领路径负责）
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_4471_holder'")
@@ -176,8 +177,7 @@ def test_serial_marker_not_rewritten_when_holder_unchanged():
     _mk_task("t_4471_holder2", status="running", seconds_ago=3000,
              started_at=_iso(2000), issue_session_id="iss-4471")
     assert _sweep(["t_4471_waiter"], min_age_seconds=0) == 0
-    after = _task_row("t_4471_waiter")[1] or ""
-    assert after != before and "t_4471_holder2" in after
+    assert _task_row("t_4471_waiter")[1] == before
 
 
 def test_sweep_scan_respects_limit():
@@ -207,6 +207,23 @@ def test_sweep_scan_respects_limit():
             os.environ.pop("WAITING_CLAIM_SWEEP_LIMIT", None)
         else:
             os.environ["WAITING_CLAIM_SWEEP_LIMIT"] = old
+
+
+def test_sweep_scan_excludes_already_marked_rows():
+    """已信号/已留痕的行不再进候选集, 不占 LIMIT 窗口(旧任务不饿死新任务)。
+
+    机制: 候选 SQL 带 SIGNAL_MARKER_COND 谓词——第二轮同批任务(已全部出信号)
+    不会再被扫到; 新任务照常命中。
+    """
+    for i in range(3):
+        _mk_task(f"t_4471_old{i}", status="queued", seconds_ago=3600)
+    assert wc.sweep_waiting_claim_once(task_ids=[], min_age_seconds=120) == 3
+    # 第二轮: 三行全部已带信号 marker → 候选集为空, 零往返零写
+    assert wc.sweep_waiting_claim_once(task_ids=[], min_age_seconds=120) == 0
+    # 新任务进来照常被扫到(旧行不占窗口)
+    _mk_task("t_4471_new", status="queued", seconds_ago=3600)
+    assert wc.sweep_waiting_claim_once(task_ids=[], min_age_seconds=120) == 1
+    assert wc.SIGNAL_MARKER in (_task_row("t_4471_new")[1] or "")
 
 
 def test_serial_holder_falls_back_to_agent_session_id():
