@@ -972,22 +972,15 @@ def _opaque_output_candidate(tok: str) -> str:
 
 
 def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
-    # 敏感根与后续路径段各落一个被空白分开的构造时，运行期两段输出拼成一条路径：
-    # `$(echo /app) $(echo /configs)`。逐 token 判定看不到完整路径，按相邻窗口拼接后的
-    # 输出候选复用同一敏感路径表判定（fail-closed）。
-    candidates = [_opaque_output_candidate(tok) for tok in tokens]
-    opaque = [bool(_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok))
-              for tok in tokens]
-    n = len(tokens)
-    for i in range(n):
-        if not opaque[i]:
-            continue
-        for lo in (max(0, i - 1), i):
-            for hi in (i + 1, i + 2):
-                joined = "".join(candidates[lo:hi])
-                if _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined)):
-                    return True
-    return False
+    # 敏感根、路径段与分隔段各落在一个被空白分开的构造或字面 token 时，运行期拼接后
+    # 仍是一条等价路径：`$(echo /app) /./ $(echo /configs)`。逐 token 判定看不到完整
+    # 路径；固定窗口会漏掉夹在构造之间的字面段（`/./`、`<seg>/../`）与多段拆分，故拼接
+    # 全部候选后交给同一敏感路径入口归一判定（fail-closed）。
+    if not any(_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok)
+               for tok in tokens):
+        return False
+    joined = "".join(_opaque_output_candidate(tok) for tok in tokens)
+    return _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined))
 
 
 def _opaque_sensitive_path(norm: str) -> bool:
