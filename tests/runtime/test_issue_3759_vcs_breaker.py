@@ -264,7 +264,7 @@ class TestCredentialDecoupling:
         st = br.note_permanent_failure(RK, 403, operation="issues/62", now=T0)
         assert probe_calls == [RK]
         assert st["vcs_status"] == br.VCS_STATUS_UNREACHABLE
-        assert not st.get("vcs_unreachable_disabled")
+        assert st["vcs_fail_count"] < br.unreachable_disable_threshold()
         assert br.repo_unreachable(RK) is True
 
     def test_platform_403_with_uncertain_probe_keeps_ledger_untouched(self, store, monkeypatch):

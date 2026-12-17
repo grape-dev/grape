@@ -174,7 +174,8 @@ class TestUnreachableLedger:
         now = T0
         seen = []
         for _ in range(3):
-            st = br.note_permanent_failure(RK, 403, now=now, reason="project_not_found")
+            st = br.note_permanent_failure(RK, 403, now=now,
+                                           archive_reason="project_not_found")
             assert st["vcs_status"] == br.VCS_STATUS_UNREACHABLE
             seen.append(st["vcs_fail_count"])
             nxt = datetime.fromisoformat(st["vcs_next_probe_at"])
@@ -201,7 +202,9 @@ class TestUnreachableLedger:
                 nxt = st.get("vcs_next_probe_at") or ""
                 now = (datetime.fromisoformat(nxt) + timedelta(seconds=1)
                        if nxt else now + timedelta(hours=1))
-        assert st["vcs_unreachable_disabled"] is True
+        # 停用态由 fail_count 派生：计数到阈值 + 探测时点清空 = 不再放行
+        assert st["vcs_fail_count"] >= br.unreachable_disable_threshold()
+        assert st["vcs_next_probe_at"] == ""
         alerts = [r for r in caplog.records if "DISABLED" in r.getMessage()]
         assert len(alerts) == 1
         # 停用后不再放行任何上游读，也不再重复告警
@@ -210,21 +213,65 @@ class TestUnreachableLedger:
         alerts = [r for r in caplog.records if "DISABLED" in r.getMessage()]
         assert len(alerts) == 1
 
-    def test_recovery_clears_disable_and_rearms_alert(self, store, monkeypatch, caplog):
-        _probe(monkeypatch, "missing")
+    def test_recovery_clears_disable_and_rearms_alert(self, store, monkeypatch):
         store[RK] = {"vcs_status": br.VCS_STATUS_UNREACHABLE,
-                     "vcs_unreachable_disabled": True, "vcs_fail_count": 5}
+                     "vcs_fail_count": br.unreachable_disable_threshold()}
         assert br.repo_unreachable(RK, fresh=True) is True
+        assert br.allow_read(RK, now=T0)[0] is False      # 停用态不放行
         assert br.note_recovery(RK, operation="issue_read") is True
         assert br.repo_unreachable(RK, fresh=True) is False
         assert br.allow_read(RK, now=T0)[0] is True
+
+    def test_probe_exists_clears_unreachable_ledger(self, store, monkeypatch):
+        # 仓库恢复但凭据仍 403：探测 exists 必须清账，reason 不能停在终态 repo_unavailable
+        store[RK] = {"vcs_status": br.VCS_STATUS_UNREACHABLE,
+                     "vcs_probe_result": "missing",
+                     "vcs_last_error_code": "403",
+                     "vcs_fail_count": 2,
+                     "vcs_next_probe_at": (T0 - timedelta(hours=1)).isoformat()}
+        br._UNREACHABLE_ALERTED.add(RK)                   # 已告警过的仓
+        _probe(monkeypatch, "exists")
+        br.note_permanent_failure(RK, 403, now=T0)
+        assert store[RK]["vcs_status"] == br.VCS_STATUS_OK
+        assert int(store[RK]["vcs_fail_count"]) == 0
+        assert store[RK]["vcs_next_probe_at"] == ""
+        assert store[RK]["vcs_probe_result"] == "exists"
+        assert br.repo_unreachable(RK, fresh=True) is False
+        assert br.allow_read(RK, now=T0)[0] is True
+        assert RK not in br._UNREACHABLE_ALERTED          # 重新武装停用告警
 
     def test_404_behaviour_unchanged(self, store, monkeypatch):
         # 既有 404 死仓链路（#6608/#6632）语义不变：仍落 vcs_missing
         _probe(monkeypatch, "missing")
         st = br.note_permanent_failure(RK, 404)
         assert st["vcs_status"] == br.VCS_STATUS_MISSING
-        assert not st.get("vcs_unreachable_disabled")
+        assert st["vcs_fail_count"] == 1
+
+    def test_ledger_writes_only_existing_vcs_columns(self, store, monkeypatch):
+        """仓级台账只写 managed_repos 已有的 VCS 列：未知列会让整次更新被丢弃。"""
+        from src.domains.mgmt.public import _VCS_HEALTH_COLUMNS
+
+        seen: list[dict] = []
+
+        def _write(repo_key, fields):
+            seen.append(dict(fields))
+            store[repo_key] = {**store.get(repo_key, {}), **fields}
+            return True
+
+        monkeypatch.setattr(br, "_write_state_db", _write)
+        _probe(monkeypatch, "missing")
+        now = T0
+        for _ in range(br.unreachable_disable_threshold()):
+            st = br.note_permanent_failure(RK, 403, now=now)
+            nxt = st.get("vcs_next_probe_at") or ""
+            now = (datetime.fromisoformat(nxt) + timedelta(seconds=1)
+                   if nxt else now + timedelta(hours=1))
+        br.note_recovery(RK)
+        br.reset(RK)
+        br.note_permanent_failure(RK, 404)
+        written = {k for fields in seen for k in fields}
+        assert written, "未捕获台账写入"
+        assert not written - set(_VCS_HEALTH_COLUMNS), sorted(written - set(_VCS_HEALTH_COLUMNS))
 
 
 # ───────────────── 任务超阈值收敛 ─────────────────
@@ -253,7 +300,7 @@ class TestTaskConvergence:
 
     def _ledger_unreachable(self, store):
         store[RK] = {"vcs_status": br.VCS_STATUS_UNREACHABLE,
-                     "vcs_unreachable_reason": "project_not_found"}
+                     "vcs_probe_result": "missing"}
 
     def test_warn_mode_only_alerts(self, task_row, store, monkeypatch, caplog):
         self._ledger_unreachable(store)
@@ -270,9 +317,18 @@ class TestTaskConvergence:
         self._ledger_unreachable(store)
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.pipeline_failure_notify as notify
+        from src.kernel.session_manager import db, db_lock
         calls = {"fail": [], "notify": [], "receipt": []}
-        monkeypatch.setattr(svc, "fail_task",
-                            lambda tid, err, **kw: calls["fail"].append((tid, kw)))
+
+        def _fail(tid, err, **kw):
+            # 与真实 fail_task 同口径：只落终态，不做别的
+            calls["fail"].append((tid, kw))
+            with db_lock:
+                c = db.cursor()
+                c.execute("UPDATE agent_tasks SET status='failed' WHERE id=?", (tid,))
+                db.commit()
+
+        monkeypatch.setattr(svc, "fail_task", _fail)
         monkeypatch.setattr(notify, "notify_node_failure",
                             lambda *a, **kw: calls["notify"].append(a) or {"notified": True})
         monkeypatch.setattr(notify, "record_terminal_receipt",
@@ -282,6 +338,37 @@ class TestTaskConvergence:
         assert calls["fail"] and calls["fail"][0][0] == self.TASK_ID
         assert calls["fail"][0][1]["error_code"] == "REPO_UNREACHABLE"
         assert calls["notify"] and calls["receipt"]
+
+    def test_unterminated_task_is_not_counted_or_notified(self, task_row, store, monkeypatch):
+        """fail_task 未落终态（回队/取消/接管早退）时不得计数，也不得发失败通知。"""
+        self._ledger_unreachable(store)
+        import src.domains.runtime.engine.service as svc
+        import src.domains.runtime.pipeline_failure_notify as notify
+        calls = {"fail": [], "notify": [], "receipt": []}
+        monkeypatch.setattr(svc, "fail_task",
+                            lambda *a, **kw: calls["fail"].append(a))
+        monkeypatch.setattr(notify, "notify_node_failure",
+                            lambda *a, **kw: calls["notify"].append(a) or {})
+        monkeypatch.setattr(notify, "record_terminal_receipt",
+                            lambda *a, **kw: calls["receipt"].append(a) or 1)
+        out = conv.sweep_unreachable_repo_tasks_once(enforce=True)
+        assert out["candidates"] >= 1
+        assert out["failed"] == 0
+        assert calls["notify"] == [] and calls["receipt"] == []
+
+    def test_queued_task_is_not_converged(self, task_row, store, monkeypatch):
+        """queued 是待执行状态：fail_task 对其早退，选中它只会得到假终态。"""
+        self._ledger_unreachable(store)
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_tasks SET status='queued' WHERE id=?", (self.TASK_ID,))
+            db.commit()
+        import src.domains.runtime.engine.service as svc
+        called = []
+        monkeypatch.setattr(svc, "fail_task", lambda *a, **kw: called.append(a))
+        out = conv.sweep_unreachable_repo_tasks_once(enforce=True)
+        assert out["candidates"] == 0 and called == []
 
     def test_terminal_task_is_not_selected(self, task_row, store, monkeypatch):
         # 幂等：已终态任务不再匹配（重复执行不会二次改状态/二次通知）
