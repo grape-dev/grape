@@ -27,9 +27,17 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-DOMAINS = ("mgmt", "runtime", "insight")
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = REPO / "configs" / "table_ownership.json"
+
+#: 域集合单一来源是 src/kernel/table_ownership._VALID_DOMAINS（导入失败时才用本地字面量，
+#: 保持脚本在无 src 环境下可独立运行）；域漂移时两处不会各改各的。
+try:
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from src.kernel.table_ownership import _VALID_DOMAINS as DOMAINS
+except Exception:  # noqa: BLE001 - 无 src 环境（单独拷脚本）时退回本地字面量
+    DOMAINS = ("mgmt", "runtime", "insight")
 
 #: 豁免来源 → 结论里的原因文案。顺序即优先级（先命中先归因）。
 _EXEMPT_SOURCES = (

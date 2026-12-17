@@ -246,8 +246,8 @@ def reset_residency_warnings() -> None:
         _warned_residency.clear()
 
 
-def _warn_residency_once(domain: str, table: str, msg: str) -> None:
-    key = (domain, table)
+def _warn_residency_once(domain: str, subject: str, msg: str) -> None:
+    key = (domain, subject)
     with _lock:
         if key in _warned_residency:
             return
@@ -255,12 +255,18 @@ def _warn_residency_once(domain: str, table: str, msg: str) -> None:
     log.warning(msg)
 
 
-def _residency_hint(table: str, external_writers: set[str]) -> str:
-    """缺席表的处置提示：外部写入方表登记豁免，其余是本仓迁移缺失——两者处置相反。"""
-    if table in external_writers:
-        return ("写入方在本仓之外：应登记 configs/table_ownership.json 的 "
-                "_residency_sample_exclude（保留归属、退出启动抽样）")
-    return "本仓应有 DDL 而迁移缺失：补对应域的迁移"
+def _residency_hint(table: str, excluded: set[str]) -> str:
+    """缺席表的处置提示：豁免名单内/外两类缺席的运维处置相反。
+
+    豁免名单（`_residency_sample_exclude`）是「外部写入方表」的唯一显式登记；
+    不在名单里的缺席，要么本仓迁移缺失，要么是未登记的外部写入方表——
+    两个方向都给出，运维按 provenance 取证后择一收口。
+    """
+    if table in excluded:
+        return ("外部写入方表已登记 _residency_sample_exclude（本次缺席属预期，"
+                "确认 _provenance 取证仍然成立即可）")
+    return ("本仓应有 DDL 而迁移缺失：补对应域的迁移；"
+            "若写入方在本仓之外，则取证登记 _residency_sample_exclude")
 
 
 def warn_domain_table_residency(role: str = "") -> list[str]:
@@ -276,9 +282,10 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
     与 assert_role_database 的分工：后者 fail-fast 校验「本进程主库」；
     本函数只 WARNING 校验「跨域 DSN 的表归属」，不阻断启动（应急可先跑）。
 
-    缺席的分类：`_provenance` 登记的外部写入方表提示登记 `_residency_sample_exclude`，
-    其余提示本仓迁移缺失——两者运维处置相反。同进程同 (域, 表) 只 log 一次，
-    但 `problems` 仍返回全量，调用方口径不变。
+    缺席的分类：豁免名单（`_residency_sample_exclude`）内/外的缺席给出相反的处置提示——
+    名单内是外部写入方表的预期缺席，名单外是本仓迁移缺失或未登记的外部写入方。
+    同进程同 (域, 对象) 只 log 一次——DSN 解析失败与连接失败按错误类型并入键，
+    先出现的一类不会静默掉另一类；`problems` 仍返回全量，调用方口径不变。
     """
     problems: list[str] = []
     if not lib_enabled():
@@ -286,7 +293,6 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
     try:
         from src.kernel import table_ownership
         owners = table_ownership.owner_map()
-        external_writers = table_ownership.external_writer_tables()
     except Exception as e:  # noqa: BLE001 - 自检失败不阻断启动
         msg = f"[db-guard] 域表归属自检失败：无法加载 table_ownership 清单：{e}"
         log.warning(msg)
@@ -300,7 +306,7 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
             db_name = str(parse_dsn(dsn).get("database") or "")
         except Exception as e:  # noqa: BLE001
             msg = f"[db-guard] {dom} 域 DSN 解析失败（GRAPE_DSN_{dom.upper()} 配置错误？）：{e}"
-            _warn_residency_once(dom, "", msg)
+            _warn_residency_once(dom, "dsn-parse-error", msg)
             problems.append(msg)
             continue
         tables = sorted(t for t, o in owners.items() if o == dom)
@@ -325,7 +331,7 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
                         msg = (f"[db-guard] 域表归属错配：{dom} 域关键表 {t} 不在 "
                                f"DSN 库 {db_name}（GRAPE_DSN_{dom.upper()} 指向的库缺表，"
                                f"按域路由的读写必然 1146）——"
-                               f"{_residency_hint(t, external_writers)}")
+                               f"{_residency_hint(t, excluded)}")
                         _warn_residency_once(dom, t, msg)
                         problems.append(msg)
             finally:
@@ -335,7 +341,7 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
                     pass
         except Exception as e:  # noqa: BLE001 - 自检失败不阻断启动
             msg = f"[db-guard] {dom} 域表归属自检连接失败（domain={dom}）：{e}"
-            _warn_residency_once(dom, "", msg)
+            _warn_residency_once(dom, "connect-error", msg)
             problems.append(msg)
     role_dom = ROLE_DOMAIN.get((role or "").strip().lower())
     if role_dom and role_dom != "mgmt" and not dsn_of("mgmt"):
