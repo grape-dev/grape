@@ -2,10 +2,10 @@
 
 | # | 任务 | 落点 | 状态 |
 |---|------|------|------|
-| 1 | 拒绝日志按 `(task_id, credential_id, reason)` 窗口聚合、有界淘汰、收尾计数行 | `src/domains/runtime/task_access.py` | 待办 |
-| 2 | ops 错误日志按消息指纹分组 + 深读因子 | `src/domains/insight/routes/dashboard.py` | 待办 |
-| 3 | 聚合行为测试（折叠、窗口翻转、异键不折叠、稀疏不翻倍、有界淘汰、指标逐次计数） | `tests/runtime/test_issue_5291_deny_log_aggregation.py` | 待办 |
-| 4 | 端到端测试（洪泛折叠为一行、窗口外告警可见、出参字段） | `tests/insight/test_issue_5291_ops_error_log_grouping.py` | 待办 |
+| 1 | 拒绝日志按 `(task_id, credential_id, reason)` 窗口聚合、有界淘汰、收尾计数行 | `src/domains/runtime/task_access.py` | 已完成 |
+| 2 | ops 错误日志按消息指纹分组 + 深读因子 | `src/domains/insight/routes/dashboard.py` | 已完成 |
+| 3 | 聚合行为测试（折叠、窗口翻转、异键不折叠、稀疏不翻倍、有界淘汰、指标逐次计数） | `tests/runtime/test_issue_5291_deny_log_aggregation.py` | 已完成 |
+| 4 | 端到端测试（洪泛折叠为一行、窗口外告警可见、出参字段） | `tests/insight/test_issue_5291_ops_error_log_grouping.py` | 已完成 |
 
 ## 验收映射
 
