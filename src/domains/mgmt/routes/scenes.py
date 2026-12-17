@@ -219,6 +219,20 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
         pass
     return ""
 
+def _require_scene_repo_read(user: dict, repo_key: str) -> None:
+    if not repo_key:
+        return
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+
+
+def _require_scene_repo_write(user: dict, repo_key: str) -> None:
+    if not repo_key:
+        return
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.update")
+
+
 def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
     """场景 scene_id 在 repo_key 下是否存在有效 DB 行（Issue #568 二级解析触发判据）。"""
     if not scene_id:
@@ -478,6 +492,7 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
     """
     from src.api.pipeline_config import get_scenes, _count_scenes_from_db
     repo_key = _resolve_scene_repo_key(repo, user)
+    _require_scene_repo_read(user, repo_key)
     # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 None/int——规范化
     if not isinstance(page, int) or page < 1:
         page = None
@@ -531,6 +546,7 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     from src.api.pipeline_config import get_scenes, get_pipeline_config, _count_scenes_from_db
     from src.kernel.repo_key import to_repo_key
     repo_key = _resolve_scene_repo_key(repo, user)
+    _require_scene_repo_read(user, repo_key)
     # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 int/None——规范化
     if not isinstance(page, int) or page < 1:
         page = None
@@ -3372,6 +3388,7 @@ def get_scene_detail(scene_id: str, repo: str = "",
     """
     from src.api.pipeline_config import get_pipeline_config
     repo_key = _resolve_scene_repo_key(repo, user)
+    _require_scene_repo_read(user, repo_key)
     _issue_ctx = _resolve_issue_scene_context(repo, repo_key, user, issue_number)
     if scene_id in ("auto", "current", "issue") and _issue_ctx.get("effective_scene_id"):
         # auto/current/issue：直接取 Issue 生效场景（无需预先知道 scene_id）
@@ -4088,6 +4105,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库级场景需要先选择仓库"})
 
+    _require_scene_repo_write(user, repo_key)
+
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
     _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
@@ -4676,6 +4695,8 @@ def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), 
                 repo_key = _resolve_repo_key(f"{_repo.get('owner','')}/{_repo.get('name','')}")
         except Exception:
             pass
+
+    _require_scene_repo_write(user, repo_key)
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
