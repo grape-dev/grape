@@ -8,7 +8,8 @@
 
 本模块只回答事实，不做拦截判断（判据在 `src/kernel/repo_key.py`）：
 - 仓库元数据 `GET /repos/{owner}/{repo}` 可读 → 该仓库确实在这个 owner 名下
-  （`owns_repo=True`，`id` 取响应里的 `owner.id`，缺 `owner` 时回落 `namespace.id`）；
+  （`owns_repo=True`，`id`/`type` 按平台方言取键：GitLab 取 `namespace`（组项目里
+  `owner` 是创建者个人），其余取 `owner`，方言键缺席回落另一处）；
 - 干净 404 → 该 owner 名下没有这个仓库（`owns_repo=False`），此时才回落
   `GET /users/{owner}` 取账号 id/type——只为让调用方能在「owner 段就是平台 bot 账号」时
   给出可执行的 400，而不是把拼错的仓名也算成 bot 误拦；
@@ -45,8 +46,6 @@ def _owner_fact_from_repo_info(info: dict, provider: str = "") -> "tuple[str, st
         if isinstance(_v, dict) and _v:
             raw = _v
             break
-    if not isinstance(raw, dict):
-        return "", ""
     oid = str(raw.get("id") or "").strip()
     otype = str(raw.get("type") or raw.get("kind") or "").strip().lower()
     return oid, otype
