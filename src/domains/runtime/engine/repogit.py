@@ -4290,6 +4290,23 @@ def target_repo_writable_block(target_repos: list, agent_type: str, issue_num,
     return None, worktrees
 
 
+def linked_worktrees_env_value(worktrees: list, target_worktrees: list = None) -> str:
+    """序列化 GRAPE_LINKED_WORKTREES：目标实现仓 + 去重后的普通关联仓。
+
+    ``target_worktrees`` 由前置预检产出，目标仓 worktree 供 prompt 的「目标实现仓」
+    段引用，必须出现在 env 中；``worktrees`` 排除已在预检目录中的项，目标仓不重复。
+    两个入口（worker / direct）共用本函数。
+    """
+    target_entries = [
+        {"repo_key": w["repo_key"], "branch": w.get("branch") or "", "dir": w.get("worktree_dir") or ""}
+        for w in (target_worktrees or [])]
+    preflight_dirs = {w.get("worktree_dir") for w in (target_worktrees or [])}
+    ordinary_entries = [
+        {"repo_key": w["repo_key"], "branch": w.get("branch") or "", "dir": w.get("worktree_dir") or ""}
+        for w in (worktrees or []) if w.get("worktree_dir") not in preflight_dirs]
+    return json.dumps(target_entries + ordinary_entries, ensure_ascii=False)
+
+
 def ensure_linked_repo_worktrees(linked_repos: list, agent_type: str, issue_num,
                                   token: str = "", env: dict = None,
                                   task_id: str = "", pr_number="") -> list:

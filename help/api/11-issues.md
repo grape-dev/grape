@@ -165,6 +165,11 @@ Issue 对象字段：
 > 已托管仓库不受影响：台账确无该 Issue 时仍按下方「404 语义区分」返回
 > `issue_not_found`（含 `Retry-After` 头）。`grape git-repo issues *` 直连链路行为不变。
 
+> **`body` / `task_description`（Issue #7048）**：`Issue` 字段新增 `body` 与 `task_description`，
+> 均取台账 `issue.task_description`（关闭单同样返回，不再因缺带 title 的事件而退化为空正文）。
+> VCS 兜底补建分支取远端 Issue 的 `body`/`description`；`issue_state` 过渡期兜底表无这两列，
+> 命中该兜底行时 `body=""`。
+
 > **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
 > 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
@@ -339,8 +344,19 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status"}` |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
 | 返回 | 200；404 需求不存在；401 |
+
+> **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
+> `agent_tasks.issue_id=#pr_<pr_num>_<scene>` 精确命中请求 scene 的任务态；该键无任务行
+> 才按 PR 号前缀回退到该 PR 的任一 scene，前缀为字面锚定的 `#pr|<pr_num>|_*`（ESCAPE '|'，
+> `_` 不作通配，避免 `#pr_12_*` 命中 `#pr_123_*`）。响应 200 且
+> `source="fallback"`、`fallback_reason="issue_ledger_missing"`；`task_status`/
+> `task_issue_id`（实际命中的任务键，用于识别是否回退到其它 scene）/`status_source`/
+> `status_updated_at`/`status_conflict` 为任务行的读时投影（口径同 `events detail`）。
+> 回退分支无台账行，`title`/`stage` 为空串。
+> 数字入参是内部卡片主键，缺台账行时无法映射 Issue 编号，仍 404（不把主键当编号，避免返回同号其它 Issue）；
+> 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
 
@@ -473,7 +489,11 @@ Issue 对象字段：
 ### POST /api/issues/{issue_id}/pending-review — Agent 提交阶段审核点（等用户双态·待审核）
 
 > 与 `awaiting-input` 对称：`awaiting_input`=「我要你的输入/澄清」，`pending_review`=「我交付这个决策点，请你审核/拍板」。
-> **任意 devops agent**（vod/issue/coding/qa/sre）可在**任意阶段**显式将 issue 置为待审核，不改 stage。
+> **devops 流水线 Agent**（`agent_type` ∈ `DISPATCHABLE_AGENTS`）在
+> 仓库作用域、`review:decide` 动作 scope、owner 门禁均通过后，可显式将 issue 置为待审核，不改 stage。
+> **owner 门禁**：`issue.owner_agent` 为具体 devops Agent 时，仅该 owner 的会话可置位（`vod` 作为
+> 历史哨兵不拦）；非 owner 会话（如 qa 对该节点）调用返回 403 `review_owner_mismatch`，需由 Issue
+> 流水线把节点 owner 推进后再重试。
 > CLI：`grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out`（operation_id=`issues_pending-review`）。
 
 > **`--issue_id` 接受纯数字内部 id，或 PR 订阅伪 id（Issue #5246，PR-only 场景）**：数字 id 取值来自
@@ -513,13 +533,24 @@ Issue 对象字段：
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
 | Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
 | 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
-| 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
+| 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 越权（带 `error_code` + `next_step`，见下）；404 |
 
-> 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：
+> 鉴权：`agent_type∈DISPATCHABLE_AGENTS` 且 `issue.repo_key == token.repo_key`；
+> `issue.owner_agent` 为具体 devops Agent 时仅该 owner 会话可置位（`vod` 哨兵不拦）。效果：
 > `active/processing/awaiting_input → pending_review` 原子迁移（`changed` 可观测）、审核点写入任务会话、
 > 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
 > 用户评论（非 bot）会自动恢复为 processing。
->
+> **403 `error_code` 与 `next_step`（Issue #7056，常见码非穷举）**：
+> - `takeover_review_only`：接管 token（`tko_`）不能置位；改用任务会话（`tk_`）。
+> - `repo_session_required`：非会话 token；改用 Agent 任务会话。
+> - `review_scope_denied`：缺 `review:decide` 动作 scope；改用已登记该 scope 的会话 token。
+> - `agent_not_devops`：`agent_type` 不在 devops 白名单；改用流水线 Agent 会话。
+> - `repo_scope_missing`：会话 token 未绑定仓库作用域；改用已绑定目标仓库的任务会话。
+> - `repo_scope_mismatch`：会话与目标 Issue 不同仓；改用同仓会话（detail 带 `expected_repository`/`actual_repository`）。
+> - `takeover_issue_mismatch`：接管 token 绑定的 Issue 与目标不同；对该 Issue 用其自身的接管会话（detail 带 `expected_issue_number`/`actual_issue_number`）。
+> - `review_owner_mismatch`：当前节点 owner 是其它 Agent；由 owner 会话调用，或先由 Issue 流水线推进 owner（detail 带 `expected_agent`/`actual_agent`）。
+> - `pr_review_requires_pr_subscription`：PR 维度审核点仅限 PR 订阅任务会话；改用该 PR 的订阅任务会话，或对真实 Issue 用数字 `issue_id` 调用。
+> - `pr_ticket_scope_mismatch`：会话任务属于另一 PR；改用属于目标 PR 的订阅任务会话（detail 带 `pr_number`/`session_pr_number`）。
 > **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
 > 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
 > 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
@@ -782,6 +813,11 @@ Issue 对象字段：
 > 已托管仓库不受影响：台账确无该 Issue 时仍按下方「404 语义区分」返回
 > `issue_not_found`（含 `Retry-After` 头）。`grape git-repo issues *` 直连链路行为不变。
 
+> **`body` / `task_description`（Issue #7048）**：`Issue` 字段新增 `body` 与 `task_description`，
+> 均取台账 `issue.task_description`（关闭单同样返回，不再因缺带 title 的事件而退化为空正文）。
+> VCS 兜底补建分支取远端 Issue 的 `body`/`description`；`issue_state` 过渡期兜底表无这两列，
+> 命中该兜底行时 `body=""`。
+
 > **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
 > 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
@@ -956,8 +992,19 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status"}` |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
 | 返回 | 200；404 需求不存在；401 |
+
+> **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
+> `agent_tasks.issue_id=#pr_<pr_num>_<scene>` 精确命中请求 scene 的任务态；该键无任务行
+> 才按 PR 号前缀回退到该 PR 的任一 scene，前缀为字面锚定的 `#pr|<pr_num>|_*`（ESCAPE '|'，
+> `_` 不作通配，避免 `#pr_12_*` 命中 `#pr_123_*`）。响应 200 且
+> `source="fallback"`、`fallback_reason="issue_ledger_missing"`；`task_status`/
+> `task_issue_id`（实际命中的任务键，用于识别是否回退到其它 scene）/`status_source`/
+> `status_updated_at`/`status_conflict` 为任务行的读时投影（口径同 `events detail`）。
+> 回退分支无台账行，`title`/`stage` 为空串。
+> 数字入参是内部卡片主键，缺台账行时无法映射 Issue 编号，仍 404（不把主键当编号，避免返回同号其它 Issue）；
+> 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
 
@@ -1125,7 +1172,11 @@ Issue 对象字段：
 ### POST /api/issues/{issue_id}/pending-review — Agent 提交阶段审核点（等用户双态·待审核）
 
 > 与 `awaiting-input` 对称：`awaiting_input`=「我要你的输入/澄清」，`pending_review`=「我交付这个决策点，请你审核/拍板」。
-> **任意 devops agent**（vod/issue/coding/qa/sre）可在**任意阶段**显式将 issue 置为待审核，不改 stage。
+> **devops 流水线 Agent**（`agent_type` ∈ `DISPATCHABLE_AGENTS`）在
+> 仓库作用域、`review:decide` 动作 scope、owner 门禁均通过后，可显式将 issue 置为待审核，不改 stage。
+> **owner 门禁**：`issue.owner_agent` 为具体 devops Agent 时，仅该 owner 的会话可置位（`vod` 作为
+> 历史哨兵不拦）；非 owner 会话（如 qa 对该节点）调用返回 403 `review_owner_mismatch`，需由 Issue
+> 流水线把节点 owner 推进后再重试。
 > CLI：`grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out`（operation_id=`issues_pending-review`）。
 
 > **`--issue_id` 接受纯数字内部 id，或 PR 订阅伪 id（Issue #5246，PR-only 场景）**：数字 id 取值来自
@@ -1165,13 +1216,24 @@ Issue 对象字段：
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
 | Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
 | 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
-| 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
+| 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 越权（带 `error_code` + `next_step`，见下）；404 |
 
-> 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：
+> 鉴权：`agent_type∈DISPATCHABLE_AGENTS` 且 `issue.repo_key == token.repo_key`；
+> `issue.owner_agent` 为具体 devops Agent 时仅该 owner 会话可置位（`vod` 哨兵不拦）。效果：
 > `active/processing/awaiting_input → pending_review` 原子迁移（`changed` 可观测）、审核点写入任务会话、
 > 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
 > 用户评论（非 bot）会自动恢复为 processing。
->
+> **403 `error_code` 与 `next_step`（Issue #7056，常见码非穷举）**：
+> - `takeover_review_only`：接管 token（`tko_`）不能置位；改用任务会话（`tk_`）。
+> - `repo_session_required`：非会话 token；改用 Agent 任务会话。
+> - `review_scope_denied`：缺 `review:decide` 动作 scope；改用已登记该 scope 的会话 token。
+> - `agent_not_devops`：`agent_type` 不在 devops 白名单；改用流水线 Agent 会话。
+> - `repo_scope_missing`：会话 token 未绑定仓库作用域；改用已绑定目标仓库的任务会话。
+> - `repo_scope_mismatch`：会话与目标 Issue 不同仓；改用同仓会话（detail 带 `expected_repository`/`actual_repository`）。
+> - `takeover_issue_mismatch`：接管 token 绑定的 Issue 与目标不同；对该 Issue 用其自身的接管会话（detail 带 `expected_issue_number`/`actual_issue_number`）。
+> - `review_owner_mismatch`：当前节点 owner 是其它 Agent；由 owner 会话调用，或先由 Issue 流水线推进 owner（detail 带 `expected_agent`/`actual_agent`）。
+> - `pr_review_requires_pr_subscription`：PR 维度审核点仅限 PR 订阅任务会话；改用该 PR 的订阅任务会话，或对真实 Issue 用数字 `issue_id` 调用。
+> - `pr_ticket_scope_mismatch`：会话任务属于另一 PR；改用属于目标 PR 的订阅任务会话（detail 带 `pr_number`/`session_pr_number`）。
 > **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
 > 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
 > 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；

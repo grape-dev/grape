@@ -123,8 +123,8 @@ class TestResolvePrIssueIdSelfRef:
         result = resolve_pr_issue_id(payload)
         assert result == "#300"
 
-    def test_pr_with_linked_issues_list(self):
-        """PR payload.issues 列表 → 正常提取关联 Issue 编号"""
+    def test_pr_with_linked_issues_list_not_evidence(self):
+        """Issue #6944：payload.issues 混有正文背景引用，单一候选也不采用"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         payload = {
             "object_attributes": {
@@ -135,7 +135,7 @@ class TestResolvePrIssueIdSelfRef:
             "issues": [{"number": 1762}],
         }
         result = resolve_pr_issue_id(payload)
-        assert result == "#1762"
+        assert result == ""
 
     def test_pr_branch_issue_n(self):
         """PR 分支名 issue-224 → 解析为 #224"""

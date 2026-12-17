@@ -934,6 +934,8 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #4996：目标实现仓库建树/可写性在技能物化前探测；失败走任务失败，
     # 降级交付方式是 Issue 评论内联补丁。
+    # 目标仓为空时关联仓去重仍会读取本变量，故先绑定为空列表（Issue #6692）。
+    _target_wts = []
     try:
         from src.domains.runtime.engine import repogit as _rg_target
         _targets = _rg_target.target_linked_repos_from_env(env_extra)
@@ -1151,14 +1153,16 @@ if (_delivery_ctx or _pr_num) else "",
                     token=repo_gitcode_token, env=env_extra, task_id=task_id,
                     pr_number=_pr_num)
                 if _wt_list_dr:
-                    _preflight_dirs_dr = {w.get("worktree_dir") for w in (_target_wts or [])}
-                    env_extra["GRAPE_LINKED_WORKTREES"] = _json_lr_dr.dumps(
-                        [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list_dr if w.get("worktree_dir") not in _preflight_dirs_dr],
-                        ensure_ascii=False)
+                    env_extra["GRAPE_LINKED_WORKTREES"] = repogit.linked_worktrees_env_value(
+                        _wt_list_dr, _target_wts)
                     log.info(f"Exec agent: linked repos: {len(_wt_list_dr)} worktrees initialized for issue={_gnum_lr} agent={agent_type}")
     except Exception as e:
-        log.warning(f"Exec agent: linked repos worktree init failed: {e}")
+        log.error(f"Exec agent: linked repos worktree init failed: "
+                  f"code=LINKED_WORKTREES_INJECT_FAILED repo_key={repo_key} "
+                  f"agent_type={agent_type} issue_number={issue_id or ''} reason={e}")
+        from src.domains.runtime.engine.transient_retry import record_linked_worktrees_inject_failed
+        record_linked_worktrees_inject_failed(
+            task_id, repo_key, agent_type, e, issue_number=issue_id or "")
 
     # Issue-45 M2：direct 会话签发会话级临时 token（session_key=task_id 或 d_{seq}）
     # Issue #2267：会话 token 必须携带任务归属用户 id（此前固定 0，

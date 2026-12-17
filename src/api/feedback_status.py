@@ -306,7 +306,7 @@ def sync_external_feedback_statuses(limit: int = 200) -> int:
 def sync_feedback_statuses(limit: int = 200) -> int:
     """联动同步：user_feedback.status ← 关联 issue 的 (stage, status)。
 
-    范围：已转换（issue_url 非空）且带内部 issue_id 的反馈；
+    范围：带内部 issue_id 的反馈（`issue_url` 只用于外部支路，内部联动不需要）；
     规则（Issue #5216）：自动推导状态可升可降 —— 关联 Issue 回到非终态时把自动
     resolved/in_progress 回退；admin 手工 resolved/closed 不被覆盖（handler_name 非空）。
     返回更新条数。由 feedback reconcile 周期调用（#673），#22 通知机制复用本函数同一口径。

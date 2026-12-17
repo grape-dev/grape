@@ -155,6 +155,9 @@ EXPECTED_PUBLIC = {
     "agents_detail": ("get", "/api/agents/{name}/{owner}/{repo}"),
     "agents_update": ("put", "/api/agents/{name}/{owner}/{repo}"),
     "auth_beta_eligibility": ("get", "/api/auth/beta-eligibility"),
+    # [基址刷新 2026-12-16] beta-apply 身份预填只读端点（实现已带 operation_id/
+    # summary/security，基线重定时同步纳入）——补录以对齐 live OpenAPI，消除登记缺口。
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "auth_logout": ("post", "/api/auth/logout"),
     "auth_profile": ("get", "/api/auth/profile"),
     "bind_provider_api_auth_bind__provider__get": ("get", "/api/auth/bind/{provider}"),

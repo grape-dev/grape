@@ -2417,14 +2417,15 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             # 先回收 seq：后续排队/派发段若再抛异常，兜底也能把事件置 failed。
             if isinstance(_guard_result, int):
                 seq = _guard_result
+            _guard_dict = _guard_result if isinstance(_guard_result, dict) else {}
             _guard_mutex_reason = (
-                str(_guard_result.get("mutex_reason") or "")
-                if isinstance(_guard_result, dict) else "")
+                str(_guard_dict.get("mutex_reason") or "")
+                if isinstance(_guard_dict, dict) else "")
             if (_guard_kind == "cross_channel_active" and _queue
                     and _guard_mutex_reason != ISSUE_NODE_INFLIGHT_REASON):
                 # Issue #5119 P2：显式 queue=true 时不硬拒跨通道冲突，落 queued 行，
                 # 等持守卫的前序终态后由 drain 补派（避免合法 handoff 断链）。
-                _holder_seq = int((_guard_result or {}).get("seq") or 0)
+                _holder_seq = int(_guard_dict.get("seq") or 0)
                 if _holder_seq > 0:
                     # Issue #6540：qa 复审排队时须随队列 payload 透传复审门禁标记，
                     # 否则 drain 补派后丢失 rectification_source 审计留痕。
@@ -2583,7 +2584,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(
                 _dispatch_result, agent_name, _event_anchor, source_seq=_source_seq,
-                skipped_nodes=_skipped_nodes), _compensation_info), _a2a_degraded)
+                skipped_nodes=_skipped_nodes, qa_gate=_qa_dispatch_gate),
+            _compensation_info), _a2a_degraded)
     except _SkillBindingError as _sbe:
         # Issue #6820 A：错档在任务入队前拒绝，返回可重试结构化信封，不落普通 failed。
         log.warning(f"A2A: skill dispatch binding mismatch rejected before enqueue: {_sbe}")

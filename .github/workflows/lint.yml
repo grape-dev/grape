@@ -1729,3 +1729,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
                             tests/deploy/test_issue_6849_waf_alert.py
+
+      - name: "Auto-bound pool exhaustion fail-closed regression (issue #6990)"
+        # Issue #6990：auto 绑定全灭的兜底降级/广播路径收口为带逐引擎归因的失败，
+        # #653/#5512/#5935/#6719 四套件断言面同步反转（auto 空池拒绝入队、不再降级
+        # 全局池、不再释放 stuck binding、广播关闭/满载按来源无关失败）。各套件分进程
+        # 运行，避免 #653 建设的引擎行污染后续 probe 候选计数（同进程混跑会红）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_653_engine_binding.py
+          python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+          python -m pytest -q tests/runtime/test_issue_5935_broadcast_judgement.py
+          python -m pytest -q tests/runtime/test_issue_6719_explicit_pool_broadcast.py

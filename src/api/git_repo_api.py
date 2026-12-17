@@ -671,6 +671,13 @@ class CommentBody(BaseModel):
                     "false=返回 404 + error_code=VCS_ISSUE_MISSING",
         examples=[True],
     )
+    allow_merged_fallback: bool = Field(
+        True,
+        title="Allow merged-PR comment fallback to the linked Issue",
+        description="PR 已合入/关闭导致上游 405 时，true（默认）=改投唯一关联 Issue 评论流并返回 "
+                    "degraded=true；false=返回 422 + error_code=pr_comment_channel_closed（fail-closed opt-in）",
+        examples=[True],
+    )
     # Issue #4844：受控跨仓入口（源仓任务会话向目标仓既有 Issue 追加留痕）。
     cross_link: bool = Field(False, title="Controlled cross-repo link",
                              description=_CROSS_LINK_FIELD_DESC, examples=[True])
@@ -5559,16 +5566,21 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
         # Issue #5204：**先**用远端 tip 重解析 head.sha，再算 merge_readiness——
         # 否则 merge_readiness 仍基于旧 head 快照（QA 指出的顺序缺陷）。
         try:
+            from src.domains.runtime.vcs.pr_resync import (
+                apply_head_sync, mark_head_unresolved)
             _ctx = _pull_head_context(owner, repo, number, _token, p, detail=_detail)
             if _ctx and not _ctx.get("unknown"):
-                from src.domains.runtime.vcs.pr_resync import apply_head_sync
                 _detail = apply_head_sync(_detail, _ctx.get("remote_sha", ""),
                                           _ctx.get("head_ref", ""),
                                           bool(_ctx.get("branch_exists")))
                 if _detail.get("head_sha_refreshed"):
                     _detail = _refresh_mergeable_after_head_sync(
                         owner, repo, number, _token, p, _detail, _ctx)
+            else:
+                # AC-1：tip 不可解析（unknown/None）时同样落未同步标记，不静默返回旧 sha。
+                _detail = mark_head_unresolved(_detail)
         except Exception as _e:  # noqa: BLE001 - 重解析失败不阻断取回
+            _detail = mark_head_unresolved(_detail)
             log.warning(f"pulls get head resync skipped {owner}/{repo}#{number}: {_e}")
         # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
         from src.api.merge_readiness import evaluate_merge_readiness
@@ -5913,11 +5925,14 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     _first = _failures[0]
     _reviewed_head = str((_first.get("info") or {}).get("reviewed_head") or "").strip()
     _verdict_source = str((_first.get("info") or {}).get("verdict_source") or "")
+    _hit_terms = [str(_h) for _h in ((_first.get("info") or {}).get("hit_terms") or [])]
+    _hit_text = f", hit: {', '.join(_hit_terms)}" if _hit_terms else ""
     record_gate_log(repo_key, number, "pre_merge_qa", "blocked",
                     {"qa_failed": {"issue": _first["issue"],
                                    "event_seq": _first["info"].get("event_seq"),
                                    "status": _first["info"].get("status"),
                                    "verdict_source": _verdict_source,
+                                   "hit_terms": _hit_terms,
                                    "reviewed_head": _reviewed_head,
                                    "current_head": _current_head},
                      "qa_failed_issues": [f["issue"] for f in _failures]})
@@ -5929,13 +5944,14 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
         "message": (f"merge blocked by QA gate (Issue #1739): latest qa conclusion "
                     f"is fail for issue(s) {_all_ids} "
                     f"(seq={_first['info'].get('event_seq')}, "
-                    f"source={_verdict_source or '-'}); {_sha_text}; "
+                    f"source={_verdict_source or '-'}{_hit_text}); {_sha_text}; "
                     f"fix and re-run qa before merge. reason: "
                     f"{(_first['info'].get('reason') or '')[:200]}"),
         "reason": "qa_gate_fail",
         "issue_number": _first["issue"],
         "seq": _first["info"].get("event_seq"),
         "verdict_source": _verdict_source,
+        "hit_terms": _hit_terms,
         "reviewed_head": _reviewed_head,
         "current_head": _current_head,
         "stale": False,
@@ -5945,6 +5961,7 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                  "event_seq": _first["info"].get("event_seq"),
                  "status": _first["info"].get("status"),
                  "verdict_source": _verdict_source,
+                 "hit_terms": _hit_terms,
                  "reviewed_head": _reviewed_head,
                  "current_head": _current_head}})
 
@@ -6334,13 +6351,72 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
     return ordered[(page - 1) * _per_page: page * _per_page]
 
 
+def _pr_comment_channel_closed_detail(number: int, *, linked_number: int | None,
+                                      lookup_status: int | None, lookup_err: Exception | None,
+                                      fallback_requested: bool) -> dict:
+    """422 detail for an upstream 405 on a PR comment.
+
+    ``linked_issue_status`` distinguishes ``resolved`` / ``none`` / ``lookup_failed`` so the
+    caller knows whether a linked Issue exists even when the channel is closed.
+    ``fallback_requested`` True means the automatic fallback was asked for but could not be
+    completed, so the specific ``pr_comment_*`` code becomes the primary code; False means the
+    caller opted into fail-closed (``allow_merged_fallback=false``), the primary code stays
+    ``pr_comment_channel_closed`` and the cause travels in ``linked_issue_error_code``.
+    """
+    detail = {
+        "code": 422,
+        "upstream_status": 405,
+        "degraded": False,
+        "comment_target": {"used": False, "target_object": "pull_request", "number": number},
+    }
+    if lookup_err is not None:
+        status, code = "lookup_failed", "pr_comment_linked_issue_unresolved"
+        detail["lookup_status"] = lookup_status
+        detail["message"] = (f"PR #{number} comment returned 405 (PR merged/closed); "
+                             "PR comment NOT written. PR detail fetch failed, so the linked "
+                             "Issue could not be resolved.")
+        detail["next_step"] = ("Retry once PR detail is available, or open the PR page to find "
+                               "the linked Issue and comment there.")
+    elif linked_number is None:
+        status, code = "none", "pr_comment_no_linked_issue"
+        detail["message"] = (f"PR #{number} comment returned 405 (PR merged/closed); "
+                             "PR comment NOT written. No unambiguous linked Issue was found; "
+                             "/issues/{number}/comments is not a valid redirect because PR and "
+                             "Issue number spaces are independent.")
+        detail["next_step"] = ("Record the conclusion outside the closed PR channel (e.g. task "
+                               "result); there is no linked Issue that can receive this comment.")
+    else:
+        status, code = "resolved", "pr_comment_channel_closed"
+        detail["linked_issue"] = linked_number
+        detail["comment_target"]["suggested_issue"] = linked_number
+        detail["message"] = (f"PR #{number} comment returned 405 (PR merged/closed); "
+                             f"PR comment NOT written. Linked Issue #{linked_number} can still "
+                             "receive the comment.")
+        if fallback_requested:
+            detail["next_step"] = f"Comment on linked Issue #{linked_number} directly."
+        else:
+            detail["next_step"] = (f"Comment on linked Issue #{linked_number}, or retry with "
+                                   "allow_merged_fallback=true to restore the automatic fallback "
+                                   "(degraded=true / comment_target).")
+    detail["linked_issue_status"] = status
+    detail["linked_issue_error_code"] = code
+    detail["error_code"] = code if fallback_requested else "pr_comment_channel_closed"
+    detail["reason"] = detail["error_code"]
+    return detail
+
+
 @router.post("/{owner}/{repo}/pulls/{number}/comments", operation_id="gitrepo_pulls_comments_create", summary="Create PR comment",
              description="Creates a PR comment (body required). Issue #585: the GitHub provider routes this through "
                          "POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because "
                          "GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires "
                          "commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. "
-                         "Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the "
-                         "PR's linked Issue comments channel. Issue #6615: the fallback resolves the "
+                         "Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the "
+                         "PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); "
+                         "pass allow_merged_fallback=false to fail closed with 422 + "
+                         "error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the "
+                         "linked Issue number when resolvable). With the default (true) the response "
+                         "carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. "
+                         "Issue #6615: the fallback resolves the "
                          "unique linked Issue from the structured signals the provider returns "
                          "(issues/inner_issue_nums when present) and the issue-N source branch, "
                          "plus title #N minus the PR's own number, and never uses the PR number or "
@@ -6397,44 +6473,42 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
             # self number, same口径 as pending-merge scan), then write to the unique linked
             # Issue; no link or ambiguous -> fail-closed, never use PR number as Issue number.
             # Issue #6584: track cross-object fallback in _target_scope + _fallback_info.
+            # Issue #7056 A14: the fallback is on by default (backward compatible).
+            # Pass allow_merged_fallback=false to fail closed with 422 + the closed
+            # PR comment channel (and the linked Issue that can still take the comment)
+            # instead of silently writing to another object.
             _linked_number, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
                 p, owner, repo, number, _token)
+            if not body.allow_merged_fallback:
+                log.warning(f"Issue #7056 PR comment 405 closed-channel fail-closed "
+                            f"{owner}/{repo}#{number} linked_issue={_linked_number} "
+                            f"lookup_status={_lookup_status} "
+                            f"lookup_failed={_lookup_err is not None}")
+                raise HTTPException(status_code=422, detail=_pr_comment_channel_closed_detail(
+                    number, linked_number=_linked_number, lookup_status=_lookup_status,
+                    lookup_err=_lookup_err, fallback_requested=False))
             if _lookup_err is not None:
                 log.warning(f"PR comment 405 fallback aborted: pulls get failed "
                             f"pr={number} lookup_status={_lookup_status}")
-                raise HTTPException(status_code=422, detail={
-                    "code": 422,
-                    "error_code": "pr_comment_linked_issue_unresolved",
-                    "reason": "pr_comment_linked_issue_unresolved",
-                    "upstream_status": 405,
-                    "lookup_status": _lookup_status,
-                    "message": (f"PR #{number} comment returned 405 (likely merged, "
-                                f"not reviewable), and PR detail fetch failed; "
-                                f"fail-closed, no comment written. "
-                                f"Please comment on the linked Issue directly."),
-                }) from _lookup_err
+                raise HTTPException(status_code=422, detail=_pr_comment_channel_closed_detail(
+                    number, linked_number=None, lookup_status=_lookup_status,
+                    lookup_err=_lookup_err, fallback_requested=True)) from _lookup_err
             if _linked_number is None:
                 log.warning(f"PR comment 405 fallback aborted: no unambiguous "
                             f"linked issue pr={number}")
-                raise HTTPException(status_code=422, detail={
-                    "code": 422,
-                    "error_code": "pr_comment_no_linked_issue",
-                    "reason": "pr_comment_no_linked_issue",
-                    "upstream_status": 405,
-                    "message": (f"PR #{number} comment returned 405 (likely merged, "
-                                f"not reviewable), and no unambiguous linked Issue "
-                                f"found; body #N is reference text only, fallback to "
-                                f"/issues/{{number}}/comments forbidden (PR and Issue "
-                                f"number spaces are independent, may write to unrelated "
-                                f"Issue). Please comment on the linked Issue directly."),
-                })
+                raise HTTPException(status_code=422, detail=_pr_comment_channel_closed_detail(
+                    number, linked_number=None, lookup_status=None,
+                    lookup_err=None, fallback_requested=True))
             _fallback_path = f"/issues/{_linked_number}/comments"
             _ledger_issue = str(_linked_number)
             _readback_number = _linked_number
             _target_scope = "issues"
+            # Issue #7056：405 回退的跨对象写入必须打 degraded 标记（含原因），
+            # 调用方据 degraded=true + comment_target.used=true 判断「写到了关联 Issue」。
             _fallback_info = {"used": True, "from": "pull_request", "to": "issue",
                               "target_object": "issue", "number": _linked_number,
-                              "http_status": 405, "cross_issue": True}
+                              "http_status": 405, "cross_issue": True,
+                              "degraded": True, "reason": "pr_merged_405"}
             log.warning(f"Issue #754/#6584 PR comment 405 on {_comments_path} "
                         f"-> fallback to {_fallback_path} "
                         f"(pr={number} linked_issue={_linked_number})")
@@ -6466,7 +6540,11 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
             _target_object, _readback_number, _comment_id,
             fallback=_fallback_info, upstream=resp))
     if _fallback_info.get("used"):
-        resp = {**resp, "comment_target": _fallback_info}
+        # Issue #7056：405 回退的跨对象写入必须可被调用方区分——顶层 degraded
+        # 与 comment_target 同时给出；显式 allow_merged_fallback=false 时同一入口
+        # 返回 422、不写任何对象。
+        resp = {**resp, "comment_target": _fallback_info, "degraded": True,
+                "degraded_reason": "pr_merged_405"}
     # Issue #453 台账（S29-G1，网关 PR 端点族补全）：PR 评论入账——系统内部发 PR 评论
     # 走 event_pipeline 裸 urllib 路径（已入账），此网关端点原先漏账，仅剩外部 API 调用者
     # 的理论路径无台账防线。回流按 note_hook_pr 评论 ID 对账；系统内部 QA 回帖 PR 的

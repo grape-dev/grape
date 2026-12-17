@@ -267,17 +267,30 @@ def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "
 
     只有合成补偿且原始证据缺失才算命中：已回填真实结论、或 failure_info 带
     ``original_report_missing=False`` 且含原始错误，都不属于修复未生效。
+
+    事件已带 ``cascade_converge`` 归因（终态写被行锁打断、任务终态已提交）时，
+    原始回报并未丢失，只是收敛未完成；它不能与「真·无源回报」同桶，否则锁等待
+    复发会被持续误报成「修复未部署」。
     """
     if (cascade_reason or "").strip() != REASON_SYNTHESIZED:
         return False
     _info = failure_info if isinstance(failure_info, dict) else {}
     if _info:
+        if (_info.get("error_code") == ERROR_CODE_CASCADE_CONVERGE
+                or _info.get("phase") == FAILURE_PHASE_CASCADE_CONVERGE):
+            return False
         if _info.get("original_report_missing") is True:
             return True
         if (_info.get("error_type") or _info.get("message")
                 or _info.get("stack_summary")):
             return False
     _t = (result_text or "").strip()
+    # Only cascade_converge gets the text-based exemption: its original report
+    # wasn't lost, just convergence incomplete.  stalled / no_progress_hang
+    # carry a real reason and must fall through to the original-error / notice
+    # checks below, not be blanket-exempted (Issue CS3-08).
+    if "｜未收敛原因=cascade_converge" in _t:
+        return False
     if "｜原始错误=" in _t and "｜原始错误=缺失" not in _t:
         return False
     return _t.startswith(CASCADE_NOTICE) or _t.startswith(CASCADE_CAUSE_NOTICE)

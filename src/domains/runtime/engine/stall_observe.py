@@ -77,6 +77,11 @@ _WORKSPACE_RE = re.compile(
     r"\b(?:workspace_unavailable|worktree[\s_-]?(?:failed|unavailable)"
     r"|worktree_credential|git dir not found)\b",
     re.IGNORECASE)
+# Issue #7006：阻塞归因要能定位「首个失败平台调用」——从错误文本里取出会话 token
+# 失效码与触发它的 grape 子命令，写入 blocked_reason 供平台侧直接排障。
+_PLATFORM_TOKEN_CODE_RE = re.compile(
+    r"\b(TOKEN_REVOKED_OR_TASK_FINISHED|SNAPSHOT_EXPIRED|MISSING_TOKEN|TOKEN_REVOKED)\b")
+_CLI_COMMAND_RE = re.compile(r"\bgrape\s+([a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*)?)")
 
 # 错误文本压缩上限（结构化原因只保留可读要点，完整原文仍在 result_text/errors）
 # B2 数值来源：对齐既有错误展示通道的单条预算（页面/IM 通知单条约 300 字符，
@@ -104,8 +109,14 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
     except Exception as e:  # noqa: BLE001 - 分类失败走既有判定
         log.debug(f"stall_observe: account security classify skipped: {e}")
     if not kind:
+        # Issue #7006：平台会话 token 失效码（SNAPSHOT_EXPIRED 等）本身即凭据失效，
+        # 不应要求同时带 HTTP 401/unauthorized 才归因——现场首个失败调用常只回错误码。
+        # 但错误码文本里没有 HTTP 状态，不得据此合成 401（编造归因）；http_status
+        # 保持 0，detail 只写实际出现的错误码/子命令。
         if _HTTP_401_RE.search(text) or _CREDENTIAL_RE.search(text):
             kind, http_status = BLOCK_KIND_CREDENTIAL, 401
+        elif _PLATFORM_TOKEN_CODE_RE.search(text):
+            kind = BLOCK_KIND_CREDENTIAL
         elif _HTTP_403_RE.search(text) or _PERMISSION_RE.search(text):
             kind, http_status = BLOCK_KIND_PERMISSION, 403
         elif _WORKSPACE_RE.search(text):
@@ -129,6 +140,22 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         "retryable": False,
         "detected_at": _iso_now(),
     }
+    # Issue #7006：首个失败平台调用的归因（HTTP 状态 + 平台错误码 + CLI 子命令）。
+    _code_m = _PLATFORM_TOKEN_CODE_RE.search(text)
+    if _code_m:
+        reason["platform_error_code"] = _code_m.group(1)
+    _cli_m = _CLI_COMMAND_RE.search(text)
+    if _cli_m:
+        reason["cli_command"] = "grape " + _cli_m.group(1)
+    _detail_parts = []
+    if http_status:
+        _detail_parts.append(f"HTTP {http_status}")
+    if reason.get("platform_error_code"):
+        _detail_parts.append(str(reason["platform_error_code"]))
+    if reason.get("cli_command"):
+        _detail_parts.append(str(reason["cli_command"]))
+    if _detail_parts:
+        reason["detail"] = " / ".join(_detail_parts)
     if "prompt is empty" in text:
         _ps = re.search(r"prompt_source=([A-Za-z_]+)", text)
         if _ps:
@@ -150,7 +177,8 @@ def build_blocked_notification_text(reason: Dict[str, Any], *, repo_key: str = "
         f"- 类型：{reason.get('kind')}（{reason.get('error_code')}）\n"
         f"- 阶段：{reason.get('phase') or 'unknown'} · 引擎：{reason.get('engine') or 'unknown'}\n"
         f"- 原因：{reason.get('message') or ''}\n"
-        f"- 修复指引：{reason.get('fix_hint') or ''}\n"
+        + (f"- 失败调用：{reason.get('detail')}\n" if reason.get("detail") else "")
+        + f"- 修复指引：{reason.get('fix_hint') or ''}\n"
         f"- 修复后可在 Issue 事件上「重置并重试」，将保留 Issue/PR/输入与历史 attempt。"
     )
 
@@ -871,7 +899,10 @@ def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
                 agent_type=str(t.get("agent_type") or ""),
                 event_type=EVENT_TYPE_BLOCKED,
                 summary=f"任务阻塞：{reason.get('error_code')} · {reason.get('message')}",
-                result=text, payload={"blocked_reason": reason, "task_id": tid},
+                result=text,
+                payload={"blocked_reason": reason, "task_id": tid,
+                         "reason": str(reason.get("detail") or reason.get("message") or ""),
+                         "detail": str(reason.get("detail") or "")},
                 idempotency_key=f"blocked:{tid or repo_key}:"
                                 f"{reason.get('error_code')}:{episode}")
         dispatch_observability_notification(
@@ -1103,7 +1134,9 @@ def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
         summary=(f"疑似阻塞（运行中）：{reason.get('error_code')} · "
                  f"{reason.get('message')}"),
         result=text,
-        payload={"blocked_reason": reason, "task_id": tid, "task_status": "running"},
+        payload={"blocked_reason": reason, "task_id": tid, "task_status": "running",
+                 "reason": str(reason.get("detail") or reason.get("message") or ""),
+                 "detail": str(reason.get("detail") or "")},
         idempotency_key=f"blocked-hint:{episode}",
         status="running")
     if wrote and wrote > 0:

@@ -47,6 +47,61 @@ ALL_PR_EVENTS = {
     PR_OPENED, PR_UPDATED, PR_CLOSED, PR_MERGED, PR_REVIEW, PR_COMMENT,
 }
 
+# 事件标题的唯一来源：标题缺失时按 event_type 单点映射，避免各调用点各拼一份
+# 产生语义漂移（Issue #7048）。键覆盖一个事件从创建到终态可能出现的类型。
+EVENT_TYPE_TITLES = {
+    ISSUE_OPENED: "Issue 创建",
+    ISSUE_UPDATED: "Issue 更新",
+    ISSUE_CLOSED: "Issue 关闭",
+    ISSUE_REOPENED: "Issue 重新打开",
+    ISSUE_ASSIGNED: "Issue 指派",
+    ISSUE_LABELED: "Issue 标签变更",
+    ISSUE_COMMENT: "Issue 评论",
+    PR_OPENED: "PR 创建",
+    PR_UPDATED: "PR 更新",
+    PR_CLOSED: "PR 关闭",
+    PR_MERGED: "PR 合并",
+    PR_REVIEW: "PR 评审",
+    PR_COMMENT: "PR 评论",
+    PUSH: "代码推送",
+    TAG_CREATED: "标签创建",
+    RELEASE_CREATED: "发布创建",
+    BUILD_START: "构建开始",
+    BUILD_FAILURE: "构建失败",
+    DEPLOY_START: "部署开始",
+    DEPLOY_FINISH: "部署完成",
+    "a2a_event": "A2A 派发",
+    "cross_scene_handoff": "跨流水线交接",
+    "runtime_blocked": "运行时阻塞",
+    "event_skipped": "事件跳过",
+    SKILL_RESOLVE_FAILED: "技能解析失败",
+}
+
+# 失败回执文案（pipeline_failure_notify）只属于运行时阻塞类事件；带这两段文字的
+# 标题出现在 a2a_event 上即为误用，由事件类型映射纠正（Issue #7048）。
+_FAILURE_RECEIPT_MARKERS = ("流水线节点执行失败", "流水线节点失败但存在未消费产出")
+
+
+def event_type_title(event_type) -> str:
+    """event_type → 展示标题的唯一映射；未知类型回退事件类型本身。"""
+    et = str(event_type or "").strip()
+    return EVENT_TYPE_TITLES.get(et, et)
+
+
+def resolve_event_title(event_type, title) -> str:
+    """读侧标题出口：优先落库标题，缺失或与事件类型语义矛盾时按类型映射。
+
+    矛盾判定只覆盖一条已知误用：a2a_event 携带失败回执文案。其余落库标题原样
+    透传，不改写历史事件的人工/上游标题。
+    """
+    et = str(event_type or "").strip()
+    text = str(title or "").strip()
+    if text and not (et == "a2a_event"
+                     and any(m in text for m in _FAILURE_RECEIPT_MARKERS)):
+        return text
+    return event_type_title(et)
+
+
 CHANGES_KEY_MAP = {
     "description": "description",
     "title": "title",

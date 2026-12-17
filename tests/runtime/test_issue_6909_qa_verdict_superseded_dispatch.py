@@ -108,6 +108,35 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert payload["_qa_verdict"] == "fail", payload
         assert payload["_qa_verdict_head_sha"] == HEAD, payload
 
+    def test_new_pass_with_mustfix_overrides_old_pass(self, monkeypatch):
+        """新结论为 pass + 未闭环必修（pass_with_mustfix）同样覆盖旧 pass（#6939）。
+
+        覆盖判定原先只接受 pass/fail；#6939 把「pass + 未闭环 Required」归一为
+        pass_with_mustfix，若不放行，旧 pass 仍按 head 对齐阻断整改派发。
+        """
+        client = self._setup()
+        self._patch_live_head(monkeypatch)
+        old_pass = self._seed_qa_pass()
+        new_mustfix = self._seed_qa(
+            "QA verdict=pass。仍 2 项 Required 未修复：A 模块断言、B 模块边界。",
+            issue="6")
+
+        resp = client.post("/api/a2a", json=self._body(
+            context="按新一轮必修整改"))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data.get("skipped") not in (
+            "qa_verdict_head_aligned", "qa_verdict_duplicate"), data
+        assert data["seq"] > 0, data
+
+        payload = self._latest_coding_payload()
+        assert "覆盖前次 pass" in payload["context"], payload
+        assert f"旧 pass seq={old_pass}" in payload["context"], payload
+        assert "Required 2 项" in payload["context"], payload
+        assert payload["_qa_verdict_seq"] == new_mustfix, payload
+        assert payload["_qa_verdict"] == "pass_with_mustfix", payload
+        assert payload["_qa_verdict_head_sha"] == HEAD, payload
+
     def test_without_new_conclusion_still_blocks(self, monkeypatch):
         """无新结论时行为不变：仍以 qa_verdict_head_aligned 拒绝。"""
         client = self._setup()

@@ -265,7 +265,7 @@ class TestEarlyIssueResolution:
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        assert resolve_issue_id(payload) == "#6000"  # issues 列表最大（背景引用）
+        assert resolve_issue_id(payload) == ""  # Issue #6944：issues 列表不作证据
         assert _resolve_pre_issue_id("pull_request_opened", payload, self._REPO) == "#5468"
 
     def test_title_signal_beats_issues_background_ref(self):
@@ -352,8 +352,8 @@ class TestPrEntityPayloadResolvesAsPrEvenForA2A:
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        # 旧口径会把评论 id 当 Issue：resolve_issue_id 取 issues 最大
-        assert resolve_issue_id(payload) == "#6000"
+        # Issue #6944：issues 列表不作证据，也不能把评论 id 当 Issue
+        assert resolve_issue_id(payload) == ""
         assert _resolve_pre_issue_id("a2a_event", payload, self._REPO) == "#5468"
 
     def test_background_issues_payload_on_a2a_uses_pr_resolution(self):
@@ -365,7 +365,7 @@ class TestPrEntityPayloadResolvesAsPrEvenForA2A:
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        assert resolve_issue_id(payload) == "#6000"
+        assert resolve_issue_id(payload) == ""
         assert _resolve_pre_issue_id("a2a_event", payload, self._REPO) == "#5468"
 
     def test_extract_pr_number_ignores_polluted_note_pr_number(self):

@@ -148,6 +148,29 @@ class TestCreateWithoutDispatch:
         assert _stage() == "vod"
         assert len(PIPELINE_CALLS) == 1
 
+    @_fresh
+    def test_false_card_keeps_description_and_creator(self):
+        _create({"trigger_pipeline": False})
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT title, task_description, created_by FROM issue "
+                "WHERE repo_key=? AND issue_number=?", (REPO, 200)).fetchone()
+        assert row[0] == "Issue6715 Test Task"
+        assert row[1] == "Test description"
+        assert row[2] == "tester"
+
+    @_fresh
+    def test_false_card_creator_not_overwritten_by_assignee(self):
+        _create({"trigger_pipeline": False, "assignee": "alice"})
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT created_by, assignee FROM issue "
+                "WHERE repo_key=? AND issue_number=?", (REPO, 200)).fetchone()
+        assert row[0] == "tester"
+        assert row[1] == "alice"
+
 
 class TestIssueOpenedEchoSuppressed:
     @_fresh

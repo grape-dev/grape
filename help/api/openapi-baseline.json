@@ -6411,7 +6411,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the PR's linked Issue comments channel. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); pass allow_merged_fallback=false to fail closed with 422 + error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the linked Issue number when resolvable). With the default (true) the response carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -22789,7 +22789,7 @@
           "issues"
         ],
         "summary": "Agent declares issue pending_review (阶段审核点)",
-        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。",
+        "description": "devops 流水线 Agent（agent_type ∈ DISPATCHABLE_AGENTS）在仓库作用域 + review 动作 scope + owner 门禁通过后显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；越权 403 附带 error_code（常见码：review_scope_denied/repo_session_required/repo_scope_missing/repo_scope_mismatch/takeover_review_only/takeover_issue_mismatch/review_owner_mismatch/agent_not_devops/pr_review_requires_pr_subscription/pr_ticket_scope_mismatch，非穷举）与可执行 next_step；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。",
         "operationId": "issues_pending-review",
         "parameters": [
           {
@@ -23718,7 +23718,7 @@
           "issues"
         ],
         "summary": "Create issue (unified entry)",
-        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
+        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
         "operationId": "issues_create",
         "parameters": [
           {
@@ -23746,10 +23746,81 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": true,
-                "title": "Body"
+                "title": "Body",
+                "properties": {
+                  "repo_key": {
+                    "type": "string",
+                    "description": "Repository key; defaults to {owner}/{repo} with the managed/user prefix resolved."
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Issue title."
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "Issue description; persists as the issue body."
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "Equivalent to `description`; either one persists as the issue body (description wins when both are set)."
+                  },
+                  "assignee": {
+                    "type": "string",
+                    "description": "Assignee username."
+                  },
+                  "scene_id": {
+                    "type": "string",
+                    "description": "Scene id to bind the pipeline."
+                  },
+                  "scene_name": {
+                    "type": "string",
+                    "description": "Scene name; wins over the registry name when set."
+                  },
+                  "is_subtask_mode": {
+                    "type": "integer",
+                    "description": "1 creates the ticket in subtask mode."
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Attachment references copied onto the issue."
+                  },
+                  "trigger_pipeline": {
+                    "type": "boolean",
+                    "description": "Default true; false creates the ticket without starting the pipeline (stage=created)."
+                  },
+                  "pr_intervention": {
+                    "type": "object",
+                    "description": "Marks an intervention-created ticket; context completeness is enforced and the same (PR, failed event) reuses the existing ticket.",
+                    "properties": {
+                      "pr_number": {
+                        "type": "integer"
+                      },
+                      "event_seq": {
+                        "type": "integer"
+                      },
+                      "action": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "string"
+                      },
+                      "acceptance": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              },
+              "example": {
+                "title": "Add per-route retry budget to the gateway",
+                "description": "Under load the gateway retries every upstream error; document the retry budget and enforce it per route."
               }
             }
-          }
+          },
+          "required": false
         },
         "responses": {
           "200": {
@@ -37076,6 +37147,15 @@
               true
             ]
           },
+          "allow_merged_fallback": {
+            "type": "boolean",
+            "title": "Allow merged-PR comment fallback to the linked Issue",
+            "description": "PR 已合入/关闭导致上游 405 时，true（默认）=改投唯一关联 Issue 评论流并返回 degraded=true；false=返回 422 + error_code=pr_comment_channel_closed（fail-closed opt-in）",
+            "default": true,
+            "examples": [
+              true
+            ]
+          },
           "cross_link": {
             "type": "boolean",
             "title": "Controlled cross-repo link",
@@ -42114,6 +42194,11 @@
             "title": "Issue Summary",
             "default": ""
           },
+          "verdict": {
+            "type": "string",
+            "title": "Verdict",
+            "default": ""
+          },
           "issue_number": {
             "type": "integer",
             "title": "Issue Number",
@@ -44063,8 +44148,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "4c2723d86",
+"x-source-commit": "4c2723d86",
   "x-generated-at": "2026-12-17T08:56:33.797602+00:00",
-  "change_reason": "rebase onto dev 2c2c7fac (docker deploy, owner identity)",
+  "change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
   "updated_at": "2026-12-17T08:57:07.299001+00:00"
 }

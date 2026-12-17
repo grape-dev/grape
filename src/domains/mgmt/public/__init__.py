@@ -676,6 +676,28 @@ def repo_issue_url(repo_key: str, issue_number) -> str:
     return _impl(repo_key, issue_number)
 
 
+# Single-source component sets for official-feedback routing (Issue #7025).
+# Both feedback_routes_to_official() and feedback_pending_rows SQL derive from
+# these constants; adding a new official scope/kind only requires changing here.
+_OFFICIAL_FEEDBACK_SCOPES = ("official",)
+_OFFICIAL_FEEDBACK_KINDS = ("cli", "platform")
+
+
+def feedback_routes_to_official(source, skill_scope, feedback_kind) -> bool:
+    """反馈是否按「官方技能仓」路由（唯一判定口径）。
+
+    官方技能 / CLI / 平台（项目自身组件）反馈一律进官方技能仓，与反馈所属仓库无关；
+    其余（repo/user 技能类、source='user'）按反馈所属仓库路由。官方支路的 issue_url
+    由转换器建出官方单后回写，不能预填当前任务 Issue —— 建单写链接、待转换互斥与
+    只读回填都据此判定，避免各处口径分叉。
+    """
+    is_user = (source or "agent") == "user"
+    scope = (skill_scope or "").lower()
+    kind = (feedback_kind or "").lower()
+    return (not is_user) and (scope in _OFFICIAL_FEEDBACK_SCOPES
+                              or kind in _OFFICIAL_FEEDBACK_KINDS)
+
+
 def get_dispatch_aggregate_comment(dispatch_id: str, terminal_status: str,
                                    revision: int = 0) -> int:
     """组织下派聚合评论是否已写（按 revision；0=取最新 revision）。"""
@@ -2233,6 +2255,12 @@ def _any_tx():
 # 方言（`?`），自有 DSN → mgmt 连接；单库 / 视图期 / 测试 → 进程主库，同一份 SQL
 # 两条连接都能执行，调用方不需要（也不允许）再留兜底 SQL。
 
+# Official-feedback routing SQL fragments, derived from the same constants as
+# feedback_routes_to_official() (Issue #7025).
+_official_scope_clause = " OR ".join(
+    f"LOWER(COALESCE(skill_scope,''))='{_s}'" for _s in _OFFICIAL_FEEDBACK_SCOPES)
+_official_kind_list = ",".join(f"'{_k}'" for _k in _OFFICIAL_FEEDBACK_KINDS)
+
 _ANY_QUERIES: dict[str, str] = {
     # D109 平台对象模型（四表归 mgmt 域）：runtime 读平台卡、写 bot 巡检状态都走本域
     # 原语，不再各自用 ORM 直连自己的库（拆库后那是另一份空/陈旧副本）。
@@ -2869,8 +2897,9 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_external_mark_status": (
         "UPDATE user_feedback SET status=? WHERE id=? AND is_deleted=0"),
     "feedback_internal_sync_page": (
+        # 内部联动以 `issue_id` 为唯一关联键，`issue_url` 非其必要条件（后者只服务外部支路）。
         "SELECT f.id, f.status, f.issue_id, f.handler_name FROM user_feedback f "
-        "WHERE f.issue_url!='' AND f.issue_id IS NOT NULL AND f.is_deleted=0 "
+        "WHERE f.issue_id IS NOT NULL AND f.is_deleted=0 "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
     # 内部联动原语句没有任何 is_deleted 守卫（已转换行的回写不看软删标记），照抄。
     "feedback_internal_set_status": "UPDATE user_feedback SET status=? WHERE id=?",
@@ -2879,14 +2908,23 @@ _ANY_QUERIES: dict[str, str] = {
     # api 进程库没有 user_feedback（视图 0 → 1146），待转换队列恒空、转换器整体停摆。
     # 列序（16 列，末列为 Issue #3731 的连续失败轮次）/ 谓词 / ORDER BY / LIMIT
     # 逐字照抄；只用 `?` 占位符。
-    # 入选口径照抄：未转换（issue_url='')、未软删，且 source='agent' 或
-    # source='user' 且带仓库上下文（repo_key 非空，Issue #673）—— 不额外加过滤。
+    # 入选口径：未转换（issue_url='')、未软删，且 source='agent' 或 source='user'
+    # 且带仓库上下文（repo_key 非空，Issue #673）。
+    # 内部 issue_id 与待建单互斥：已挂单的行其内部 Issue 就是转换目标，不得再建单，
+    # 否则「既有 Issue 已关闭 + 同标题无开放单」会给同一反馈另开重复单。官方支路
+    # （feedback_routes_to_official）例外——其转换目标是官方技能仓的新单，内部 issue_id
+    # 只是任务归属，不构成「已挂单」，仍需入队建官方单。
+    # 官方路由组件集合由 _OFFICIAL_FEEDBACK_SCOPES / _OFFICIAL_FEEDBACK_KINDS 单源驱动，
+    # 与 feedback_routes_to_official() 同口径（Issue #7025）。
     "feedback_pending_rows": (
         "SELECT id, repo_key, task_id, agent_type, skill_name, skill_scope, "
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
         "source, username, convert_fail_count "
         "FROM user_feedback WHERE issue_url='' AND is_deleted=0 "
         "AND COALESCE(conversion_state,'')='' "
+        "AND ((issue_id IS NULL OR issue_id=0) "
+        f"     OR (source='agent' AND ({_official_scope_clause} "
+        f"         OR LOWER(COALESCE(feedback_kind,'')) IN ({_official_kind_list})))) "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
         "ORDER BY id LIMIT ?"),
     # 回写守卫 `issue_url=''` 逐字保留：已转换行不被二次覆盖（重放 / 并发安全）。
@@ -7071,9 +7109,13 @@ def feedback_pending_conversions(limit: int) -> list[tuple]:
     description, fail_summary, event_seq, issue_id, issue_number, feedback_kind,
     source, username)`（调用方按下标解包）。
 
-    入选口径逐字照抄原语句：`issue_url=''`（未转换）、`is_deleted=0`，且
-    `source='agent'` 或 `source='user'` 且 `COALESCE(repo_key,'')!=''`（Issue #673：
-    纯意见类用户反馈无仓库上下文，跳过不转换）。**不按 status / username 过滤**，
+    入选口径逐字照抄原语句：`issue_url=''`（未转换）、`is_deleted=0`、未挂内部
+    `issue_id`（已挂单的行其内部 Issue 即转换目标，不参与建单），且 `source='agent'`
+    或 `source='user'` 且 `COALESCE(repo_key,'')!=''`（Issue #673：纯意见类用户反馈
+    无仓库上下文，跳过不转换）。官方支路例外（`feedback_routes_to_official`）：
+    `source='agent'` 且 `skill_scope='official'` 或 `feedback_kind ∈ {cli, platform}`
+    的转换目标是官方技能仓的新单，内部 `issue_id` 只是任务归属，即使带内部
+    `issue_id` 仍入队建官方单。**不按 status / username 过滤**，
     也不加 agent_type 过滤。`limit` 直接进 SQL 的 `LIMIT ?`（不在这里截断；
     `0` 取空、负值与 SQLite 口径一致 = 不设上限，保持与原语句同义）。
     """

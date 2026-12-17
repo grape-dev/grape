@@ -151,7 +151,9 @@ def _install_redispatch_harness(monkeypatch, *, binding=("vod-cli", 2753, "sc-vo
                         lambda *a, **k: binding)
     monkeypatch.setattr(ev, "_rebuild_refreshed_prompt",
                         lambda *a, **k: "prompt vod-cli")
-    monkeypatch.setattr(ev, "_reissue_task_session_token", lambda tid: "tk")
+    monkeypatch.setattr(svc, "reissue_task_session_token",
+                        lambda tid, **kw: {"ok": True, "token": "tk",
+                                     "snapshot": "reissued", "reason": ""})
     monkeypatch.setattr(ev, "_mark_reissue_success", lambda seq: None)
     captured = {}
 
