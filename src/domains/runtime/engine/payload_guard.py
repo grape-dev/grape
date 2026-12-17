@@ -77,11 +77,16 @@ _PARENT_SEGMENT_RE = re.compile(r"/[^/]+/\.\./")
 # `/app/x/'..'/configs`、`/app/x/\../configs` 都是 `/app/x/../configs`。不还原这些词法
 # 形态，路径归一化只看字面字符，加引号拆分即可让敏感路径规则不命中。单引号段内一律
 # 字面；双引号段内只对 `$`、`` ` ``、`"`、`\` 去反斜杠，其余反斜杠按字面保留。
+# `$'...'`（ANSI-C）与 `$"..."`（本地化）是 shell 的引用前缀：`$` 不进入词本身，内容
+# 仍按引号规则还原，`/app/$'conf'igs`、`/app/$"configs"` 都喂给命令 `/app/configs`。
 def _undouble_quotes(text: str) -> str:
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
+        if ch == "$" and i + 1 < n and text[i + 1] in ("'", '"'):
+            i += 1
+            continue
         if ch == "\\" and i + 1 < n:
             out.append(text[i + 1])
             i += 2
