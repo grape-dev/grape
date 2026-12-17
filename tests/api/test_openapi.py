@@ -317,6 +317,9 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
+    # Issue #6727：错误族 PR 滞留巡检（只读）+ 建单前复发判定
+    "obs_pr_family": ("get", "/api/obs/pr-family"),
+    "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
     # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),

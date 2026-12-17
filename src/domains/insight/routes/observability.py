@@ -460,6 +460,70 @@ def obs_events(
         log.warning(f"obs/events failed user={user.get('id')}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "events failed"})
 
+
+@router.get(
+    "/pr-family",
+    operation_id="obs_pr_family",
+    summary="Error-family PR patrol (read-only)",
+    description=(
+        "Issue #6727: read-only patrol correlating error-family issue -> fix PR -> "
+        "promotion PR (dev-* -> dev). Returns a fixed-column table "
+        "(issue/pr/base/head/age/blocking_codes/parent_pr/needs_action_by), promotion PRs "
+        "singled out, and alert rows where only the parent PR escalates (children are "
+        "annotated blocked-on-parent). Idempotent, no write side effects. Scope restricted "
+        "to the caller's visible repositories; an out-of-scope ?repo returns 404."
+    ),
+)
+def obs_pr_family(
+    repo: str = "",
+    age_hours: float = 0,
+    promotion_age_hours: float = 0,
+    user: dict = Depends(require_org_member),
+):
+    """错误族 PR 滞留巡检（只读）。age 阈值缺省取环境配置（默认 24h）。"""
+    from src.domains.insight.observability import pr_family
+    from src.domains.insight.observability.overview import RepoNotVisible
+
+    try:
+        return pr_family.patrol(
+            user, repo=repo,
+            age_hours=age_hours if age_hours > 0 else None,
+            promotion_age_hours=promotion_age_hours if promotion_age_hours > 0 else None)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/pr-family failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "pr-family failed"})
+
+
+@router.get(
+    "/pr-family/recurrence",
+    operation_id="obs_pr_family_recurrence",
+    summary="Error-family recurrence check before filing an issue (read-only)",
+    description=(
+        "Issue #6727: read-only pre-filing check. Given an existing family issue and its "
+        "repository, returns the existing issue number plus in-flight (not yet merged) PR "
+        "numbers with create_new=false — backfill the existing issue instead of filing a "
+        "new one. Reuses the patrol's in-flight PR query; no write side effects."
+    ),
+)
+def obs_pr_family_recurrence(
+    repo: str = "",
+    issue: str = "",
+    user: dict = Depends(require_org_member),
+):
+    """建单前复发判定（只读）：存量单在途 PR 未合入 → 不新建。"""
+    from src.domains.insight.observability import pr_family
+    from src.domains.insight.observability.overview import RepoNotVisible
+
+    try:
+        return pr_family.recurrence_check(user, repo=repo, issue=issue)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/pr-family/recurrence failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "recurrence failed"})
+
 @router.get(
     "/events/failed-result-gap",
     operation_id="obs_events_failed_result_gap",
