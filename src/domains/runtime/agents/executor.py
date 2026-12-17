@@ -4103,10 +4103,10 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
     _t = _threading.Thread(target=_produce, daemon=True)
     _t.start()
     while True:
+        # Issue #7186：阻塞等待队列，超时只在外部取消检查的节律上醒来，不再 50ms 忙轮询。
         try:
-            evt = q.get_nowait()
+            evt = await asyncio.to_thread(q.get, True, 1.0)
         except _queue.Empty:
-            await asyncio.sleep(0.05)  # 50ms 轮询
             continue
         if evt is sentinel:
             break
