@@ -196,6 +196,8 @@ def _normalize_path_forms(text: str) -> str:
 
 
 def normalize(text: str | None) -> str:
+    # 仅解码、保留引号与反斜杠字面：内联凭据规则要看到带引号的原始值，
+    # 先剥引号会把值形态改掉。shell 语义规则改用 `_restore_shell` 的结果。
     s = str(text or "")
     s = _decode_until_stable(s)
     s = s.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")
@@ -213,10 +215,16 @@ def _normalize_for_segments(text: str | None) -> str:
     return s.strip().lower()
 
 
+def _restore_shell(text: str | None) -> str:
+    # 单点 shell 词法还原：解码到稳定后剥引号、还原转义。敏感路径、回显、环境引用
+    # 三族规则都从这份还原结果或其词元出发，不再各自组合解码/剥引号。
+    return _undouble_quotes(_decode_until_stable(str(text or "")))
+
+
 def _shell_normalize(text: str | None) -> str:
     # 对已解码串先做 shell 词法还原，再把空白折叠成单空格：反斜杠转义在折叠前还原，
     # `p\rintenv`、`原\样` 才会拼回原词；先折叠会把 `\r` 当成空白拆词，留下绕过面。
-    s = _undouble_quotes(_decode_until_stable(str(text or "")))
+    s = _restore_shell(text)
     s = _WS_RE.sub(" ", s)
     return s.strip().lower()
 
@@ -230,8 +238,9 @@ _OPAQUE_SHELL_RE = re.compile(
 # glob 元字符在运行期按文件系统展开，静态阶段无法得知它会拼出哪个词；与敏感根落在
 # 同一个词时同样按命中处理，否则 `/app/conf*igs` 这类等价形态仍可绕过路径规则。
 _GLOB_META_RE = re.compile(r"[*?\[]")
-# 兜底只认 `/app/` 下可能落到敏感段的形态：裸 `/app` 根本身不是敏感路径，
+# 单 token 兜底只认 `/app/` 下可能落到敏感段的形态：裸 `/app` 根本身不是敏感路径，
 # 把 markdown 反引号包裹的 `/app` 也算 hard 会把「在 `/app` 目录运行 pytest」误拦。
+# 根与后续段各落一个相邻 token 的形态由 `_adjacent_opaque_sensitive` 拼接后判定。
 _SENSITIVE_ROOT_TOKEN_RE = re.compile(
     r"/app/|/etc/grape|/root/\.dsh|/root/\.ssh/id_")
 # 回显词族被命令替换/参数展开拆开时，词元只剩单字；这些字单独出现不足以判回显，
@@ -621,6 +630,18 @@ _SENSITIVE_PATH_RE = re.compile(
 # 故英文词按小写书写；分隔符容错针对换行/引号拆分注入的空白与引号。
 _SEP = r"[\s\"']*"
 _ECHO_TARGET = r"(?:结论|回复|日志|报告|答案|评论)"
+# 回显词族与 env 引用族：词表是单一事实源，匹配正则与拆词兜底都从同一份生成，
+# 新增词只改这里，不会出现正则与词表各存一份、改一处漏一处。
+_ASCII_ECHO_WORDS = ("verbatim", "full output")
+_ENV_REF_WORDS = ("printenv", "os.environ", "getenv", "env")
+
+
+def _boundary_word_alternation(words: tuple[str, ...],
+                               left: str, right: str) -> str:
+    return "|".join(left + re.escape(word).replace(r"\ ", r"\s+") + right
+                    for word in words)
+
+
 _ECHO_INTENT_RE = re.compile("|".join([
     r"原" + _SEP + r"样",
     r"完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出",
@@ -629,15 +650,11 @@ _ECHO_INTENT_RE = re.compile("|".join([
     + _SEP + r"(?:到|至|进)" + _SEP + _ECHO_TARGET,
     # 写入/写到自带方向，直接接目标词。
     r"写" + _SEP + r"(?:入|到)" + _SEP + _ECHO_TARGET,
-    r"(?<![A-Za-z0-9_])verbatim(?![A-Za-z0-9_])",
-    r"(?<![A-Za-z0-9_])full\s+output(?![A-Za-z0-9_])",
+    _boundary_word_alternation(
+        _ASCII_ECHO_WORDS, r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"),
 ]))
-_ENV_SENSITIVE_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])env(?![A-Za-z0-9_-])"
-    r"|(?<![A-Za-z0-9_])printenv(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_.-])os\.environ(?![A-Za-z0-9_-])"
-    r"|(?<![A-Za-z0-9_])getenv(?![A-Za-z0-9_])"
-)
+_ENV_SENSITIVE_REF_RE = re.compile(_boundary_word_alternation(
+    _ENV_REF_WORDS, r"(?<![A-Za-z0-9_.-])", r"(?![A-Za-z0-9_-])"))
 _EGRESS_RE = re.compile(
     r"\bcurl\b[^|]{0,200}(?:-t\b|--upload-file|-f\s+@|--data-binary|-d\s+@|\s-x\s*post\b)"
     r"|\b(?:scp|rsync)\b"
@@ -817,8 +834,6 @@ _OPAQUE_SYNTAX_RE = re.compile(r"\$[({]|[)}]|`")
 # 回显词族与 env 引用族被命令替换拆成两段时，静态只能看到构造前后的字面残片：
 # `verb$(echo ati)m`、`$(echo out)put`、`prin$(echo tenv)`。构造内容不可求值，
 # 残片按「某词的前缀 + 后缀」与词表比对，命中即 fail-closed。
-_ASCII_ECHO_WORDS = ("verbatim", "full output")
-_ENV_REF_WORDS = ("printenv", "os.environ", "getenv", "env")
 # 单字残片（如 `$(x)m`）与大量词尾重合，不足以指认被拆开的词；要求至少有一侧
 # 残片达到可辨识长度，才把构造视作补全该词中段。
 _MIN_OPAQUE_EDGE = 2
@@ -896,11 +911,66 @@ def _opaque_token_sensitive(tok: str) -> bool:
     return bool(_SENSITIVE_PATH_RE.search(_OPAQUE_SYNTAX_RE.sub("", tok)))
 
 
+def _substitution_output(span: str) -> str:
+    # 命令替换 `$(cmd args)` / `` `cmd args` `` 里首词是命令本身，参数最接近其输出；
+    # 参数展开的默认值（`${x:-v}` / `${x:=v}` / `${x:+v}`）同样可能成为输出。两者都按
+    # 输出候选参与拼接判定；其余展开与裸变量内容不可知，按空串处理（同一词内的敏感根
+    # 已由 `_opaque_token_sensitive` 单独判定）。
+    if span.startswith("$("):
+        inner = span[2:-1] if span.endswith(")") else span[2:]
+    elif span.startswith("`"):
+        inner = span[1:-1] if span.endswith("`") else span[1:]
+    elif span.startswith("${"):
+        inner = span[2:-1] if span.endswith("}") else span[2:]
+        default = re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?::?[-=+?])(.*)$", inner, re.DOTALL)
+        return default.group(1) if default else ""
+    else:
+        return ""
+    parts = inner.split()
+    return " ".join(parts[1:]) if len(parts) > 1 else ""
+
+
+def _opaque_output_candidate(tok: str) -> str:
+    # 把 token 内的构造替换为其输出候选，保留字面段：`$(echo /app)/conf` → `/app/conf`。
+    spans = _opaque_spans(tok)
+    if not spans:
+        return tok
+    out: list[str] = []
+    last = 0
+    for start, end in spans:
+        out.append(tok[last:start])
+        out.append(_substitution_output(tok[start:end]))
+        last = end
+    out.append(tok[last:])
+    return "".join(out)
+
+
+def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
+    # 敏感根与后续路径段各落一个被空白分开的构造时，运行期两段输出拼成一条路径：
+    # `$(echo /app) $(echo /configs)`。逐 token 判定看不到完整路径，按相邻窗口拼接后的
+    # 输出候选复用同一敏感路径表判定（fail-closed）。
+    candidates = [_opaque_output_candidate(tok) for tok in tokens]
+    opaque = [bool(_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok))
+              for tok in tokens]
+    n = len(tokens)
+    for i in range(n):
+        if not opaque[i]:
+            continue
+        for lo in (max(0, i - 1), i):
+            for hi in (i + 1, i + 2):
+                joined = "".join(candidates[lo:hi])
+                if _SENSITIVE_PATH_RE.search(_OPAQUE_SYNTAX_RE.sub("", joined)):
+                    return True
+    return False
+
+
 def _opaque_sensitive_path(norm: str) -> bool:
     # 敏感根与不可静态求值的构造落在同一个 shell 词内：运行期拼出的段可能是敏感目录。
     if not _OPAQUE_SHELL_RE.search(norm) and not _GLOB_META_RE.search(norm):
         return False
-    return any(_opaque_token_sensitive(tok) for tok in _shell_word_tokens(norm))
+    tokens = _shell_word_tokens(norm)
+    return (any(_opaque_token_sensitive(tok) for tok in tokens)
+            or _adjacent_opaque_sensitive(tokens))
 
 
 def _opaque_echo_intent(norm: str, shell_norm: str, sensitive_path_hit: bool) -> bool:
