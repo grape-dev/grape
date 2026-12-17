@@ -49,6 +49,7 @@ def _quarantine(tmp_path, nodeids: list[str]):
 
 
 CORRUPT = "{ 不是 JSON"
+CORRUPT_NON_OBJECT = "[]"
 
 
 def _main(monkeypatch, argv: list[str]) -> int:
@@ -220,3 +221,24 @@ class TestMain:
                                  "tests/runtime"])
         assert rc == 1
         assert manifest.read_text(encoding="utf-8") == CORRUPT
+
+    def test_non_object_manifest_fails_closed_without_update(self, monkeypatch, tmp_path):
+        """顶层非对象的合法 JSON（如 `[]`）同样走损坏清单分支：fail-closed 不崩溃。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest([]))
+        manifest = tmp_path / "quarantine.json"
+        manifest.write_text(CORRUPT_NON_OBJECT, encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "tests/runtime"])
+        assert rc == 1
+        assert manifest.read_text(encoding="utf-8") == CORRUPT_NON_OBJECT
+
+    def test_update_rebuilds_non_object_manifest(self, monkeypatch, tmp_path):
+        """顶层非对象的合法 JSON 也必须可经 --update-quarantine 重建（恢复入口可达）。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("tests.runtime.test_a", "test_new", "failure")]))
+        manifest = tmp_path / "quarantine.json"
+        manifest.write_text(CORRUPT_NON_OBJECT, encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "--update-quarantine",
+                                 "--allow-increase", "tests/runtime"])
+        assert rc == 0
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["tests"]
+        assert [r["nodeid"] for r in rows] == ["tests.runtime.test_a::test_new"]
