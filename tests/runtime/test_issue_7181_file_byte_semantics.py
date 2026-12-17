@@ -4,6 +4,8 @@
 （hwcloud / aishell）经 JSON-RPC 的实际落盘结果——引擎“补末尾换行”的整改
 依赖这条路径不改写字节。
 """
+import ast
+import importlib
 import json
 import os
 import stat
@@ -15,8 +17,52 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import src.domains.runtime.engine.registry  # noqa: E402,F401  先触发，绕开 agents 包循环导入
 from src.domains.runtime.agents import file_bytes  # noqa: E402
-from src.domains.runtime.agents.aishell_acp import _AishellACPClient  # noqa: E402
-from src.domains.runtime.agents.hwcloud_acp import _HwcloudACPSimpleClient  # noqa: E402
+
+_AGENTS_DIR = os.path.dirname(os.path.abspath(file_bytes.__file__))
+#: ACP 客户端基类：声明了 fs 能力的模块必须由继承它们的一类实际服务。
+_CLIENT_BASES = {"_ACPSimpleClient", "_ACPSimpleClientBase"}
+
+
+def _declares_fs(tree):
+    """initialize 载荷是否声明了 ``fs`` 下的 ``readTextFile`` / ``writeTextFile``。"""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if not (isinstance(key, ast.Constant) and key.value == "fs"):
+                continue
+            if not isinstance(value, ast.Dict):
+                continue
+            declared = {k.value for k in value.keys if isinstance(k, ast.Constant)}
+            if {"readTextFile", "writeTextFile"} <= declared:
+                return True
+    return False
+
+
+def _fs_clients():
+    """(模块名, 客户端类)：从能力声明派生，新增声明者自动进矩阵。"""
+    found = []
+    for filename in sorted(os.listdir(_AGENTS_DIR)):
+        if not filename.endswith("_acp.py"):
+            continue
+        module_name = f"src.domains.runtime.agents.{filename[:-3]}"
+        with open(os.path.join(_AGENTS_DIR, filename), encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=filename)
+        if not _declares_fs(tree):
+            continue
+        module = importlib.import_module(module_name)
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            bases = {getattr(b, "id", getattr(b, "attr", "")) for b in node.bases}
+            client = getattr(module, node.name, None)
+            if bases & _CLIENT_BASES and client is not None:
+                found.append((module_name, client))
+    return found
+
+
+_DECLARED = _fs_clients()
+_CLIENTS = [client for _, client in _DECLARED]
 
 
 class _FakeStdin:
@@ -28,9 +74,6 @@ class _FakeStdin:
 
     def flush(self):
         pass
-
-
-_CLIENTS = [_HwcloudACPSimpleClient, _AishellACPClient]
 
 
 def _make_client(cls):
@@ -127,6 +170,16 @@ def test_write_keeps_the_file_hard_links(tmp_path):
     file_bytes.write_text_exact(str(first), "new\n")
     assert second.read_bytes() == b"new\n"
     assert os.stat(first).st_ino == os.stat(second).st_ino
+
+
+def test_declared_fs_capability_has_a_serving_client():
+    """声明了 fs 能力却没有 handler 的客户端会回 -32601（aishell 的实际形态）。"""
+    assert _DECLARED, "没有任何模块声明 fs 能力——守卫面为空"
+    for module_name, client in _DECLARED:
+        for method in ("_fs_read_text_file", "_fs_write_text_file"):
+            assert method in vars(client), (
+                f"{module_name}:{client.__name__} 声明了 fs 能力，但没有覆盖 {method}"
+                "——继承基类会回 -32601")
 
 
 # ── 客户端契约：声明 fs 能力即按同一字节口径服务 ──────────────────────
