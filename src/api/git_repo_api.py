@@ -5310,6 +5310,52 @@ def _pull_base_ref(detail: dict) -> str:
     return str(detail.get("target_branch") or detail.get("base_ref") or "").strip()
 
 
+def _pull_head_repo(detail: dict, owner: str, repo: str) -> "tuple[str, str]":
+    """解析 PR head 分支所属仓库的 (owner, repo)；缺失时回落 base 仓（同仓 PR）。
+
+    跨 fork PR 的 head 分支名常与 base 仓某个分支同名（``dev`` → ``dev`` 这种是常态）。
+    拿 base 仓解析 head 分支 tip 命中的是 base 仓那条同名分支，会把 recorded head.sha
+    改写成 base tip（``head_stale_reason=head_sha_mismatch``），pulls files 也随之走
+    base...base 的 compare 变成 0 变更——审查侧一致性锚点随即判「被审 head 与现场不一致」
+    而拒绝出结论。head tip 必须在 PR 自己的 head 仓解析，只有 provider 没给 head 仓信息
+    或 head 仓就是 base 仓（同仓 PR）时才回落 base。
+    """
+    head = detail.get("head")
+    if not isinstance(head, dict):
+        return owner, repo
+    head_repo = head.get("repo")
+    if not isinstance(head_repo, dict):
+        return owner, repo
+    candidates = [
+        head_repo.get("full_name"),
+        head_repo.get("path_with_namespace"),
+    ]
+    namespace = head_repo.get("namespace")
+    ns_path = ""
+    if isinstance(namespace, dict):
+        ns_path = str(namespace.get("full_path") or namespace.get("path") or "").strip()
+    elif isinstance(namespace, str):
+        ns_path = namespace.strip()
+    name = str(head_repo.get("path") or head_repo.get("name") or "").strip()
+    if ns_path and name:
+        candidates.append(f"{ns_path}/{name}")
+    owner_obj = head_repo.get("owner")
+    if isinstance(owner_obj, dict) and name:
+        owner_login = str(owner_obj.get("login") or owner_obj.get("username")
+                          or owner_obj.get("path") or "").strip()
+        if owner_login:
+            candidates.append(f"{owner_login}/{name}")
+    for raw in candidates:
+        full = str(raw or "").strip().strip("/")
+        if not full or "/" not in full:
+            continue
+        head_owner, head_name = full.rsplit("/", 1)
+        head_owner, head_name = head_owner.strip(), head_name.strip()
+        if head_owner and head_name:
+            return head_owner, head_name
+    return owner, repo
+
+
 def _branch_tip_single(owner: str, repo: str, ref: str, token: str, p: str, repo_key: str):
     """按分支名精确取 tip（`/branches/{ref}`），返回 dict 或 None。
 
@@ -5455,14 +5501,17 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
     head_ref, recorded_sha = _pull_head_value(d)
     if not head_ref:
         return None
-    tip = _provider_branch_tip(owner, repo, head_ref, token, p)
+    head_owner, head_name = _pull_head_repo(d, owner, repo)
+    tip = _provider_branch_tip(head_owner, head_name, head_ref, token, p)
     if tip is None:
         return {"head_ref": head_ref, "base_ref": _pull_base_ref(d),
+                "head_repo": f"{head_owner}/{head_name}",
                 "recorded_sha": recorded_sha, "remote_sha": "",
                 "branch_exists": True, "unknown": True, "stale": {}}
     stale = head_sync_fields(recorded_sha, tip.get("sha", ""), head_ref,
                              bool(tip.get("exists")))
     ctx = {"head_ref": head_ref, "base_ref": _pull_base_ref(d),
+           "head_repo": f"{head_owner}/{head_name}",
            "recorded_sha": recorded_sha, "remote_sha": str(tip.get("sha") or ""),
            "branch_exists": bool(tip.get("exists")), "unknown": False,
            "stale": stale, "source": tip.get("source", "")}

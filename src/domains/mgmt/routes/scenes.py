@@ -5461,6 +5461,12 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
             "WHERE scene_id=? AND repo_key=? AND is_active=1",
             (_j.dumps(opts, ensure_ascii=False), now, scene_id, repo_key))
         db.commit()
+    # 写路径立即失效场景缓存（含该仓库的 PR 订阅批量键），避免派发在 TTL 窗口内读旧值。
+    try:
+        from src.api.pipeline_config import invalidate_scene_cache
+        invalidate_scene_cache(scene_id, repo_key)
+    except Exception as _e:
+        log.warning(f"merge_preset_custom_fields: invalidate_scene_cache failed: {_e}")
     if appended:
         log.info(f"merge_preset_custom_fields: scene={scene_id} repo={repo_key} appended={appended}")
 
@@ -6134,6 +6140,12 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 
     log.info(f"Advanced options saved: scene={scene_id} repo={repo_key} work_branch={body.work_branch} linked_repos={len(_linked_repos)}")
+    # 写路径立即失效场景缓存（含该仓库的 PR 订阅批量键），避免派发在 TTL 窗口内按旧 work_branch 匹配。
+    try:
+        from src.api.pipeline_config import invalidate_scene_cache
+        invalidate_scene_cache(scene_id, repo_key)
+    except Exception as _e:
+        log.warning(f"save_advanced_options: invalidate_scene_cache failed: {_e}")
     # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，PUT 全量覆盖语义）
     _audit_scene_linked_repos_set("advanced_options", scene_id, repo_key, _linked_repos, user)
     return {"message": "高级选项已保存"}

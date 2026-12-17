@@ -82,8 +82,8 @@ def _feishu(ws) -> FeishuChannel:
         cfg, FeishuSender(reply_text=None, reply_card=None),
         endpoint_fetcher=_endpoint,
         ws_connect=lambda url, **kw: ws,
-        seen_loader=lambda app: set(),
-        seen_persist=lambda app, mid: None,
+        seen_check=lambda app, mid: True,
+        seen_flush=lambda app: 0,
         seen_cleanup=lambda app: None,
         ping_interval=9999,
     )

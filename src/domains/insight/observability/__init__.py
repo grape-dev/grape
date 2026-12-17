@@ -170,6 +170,9 @@ from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
 # （同 #4219 的教训）。install 前 record 是 no-op，worker 包不带 prometheus_client 也能 import。
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
+# Issue #7100 R3：IM seen-message 批量落库结果（grape_im_seen_flush_total{outcome}）。
+# 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
+from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
@@ -191,6 +194,8 @@ _install_chat_queue_metrics(registry)
 _install_beta_apply_metrics(registry)
 # Issue #4362/#4385：runs 反查端点 + PR 审查去重守卫（架构闸 B-4）。
 _install_runs_dedupe_metrics(registry)
+# Issue #7100 R3：IM 去重批量落库结果。
+_install_im_seen_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
