@@ -43934,8 +43934,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "2c8c3e3f1",
-  "x-generated-at": "2026-12-17T03:16:58.368927+00:00",
-  "change_reason": "PR #4063: sync baseline source_commit after org dispatch fixes",
-  "updated_at": "2026-12-17T03:16:58.374222+00:00"
+  "x-source-commit": "700d5e7d7",
+  "x-generated-at": "2026-12-17T03:31:50.134806+00:00",
+  "change_reason": "PR #4063: sync baseline source_commit after SRE reporting change",
+  "updated_at": "2026-12-17T03:31:50.138601+00:00"
 }

@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "PR #4063: sync baseline source_commit after org dispatch fixes",
-  "source_commit": "2c8c3e3f1"
+  "change_reason": "PR #4063: sync baseline source_commit after SRE reporting change",
+  "source_commit": "700d5e7d7"
 }
