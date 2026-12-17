@@ -20,6 +20,20 @@ from .api import TransportError, TransportTimeout, TransportClosed, coerce_provi
 
 log = logging.getLogger(__name__)
 
+# Issue #7186：同 repo 的工作区更新/克隆串行化——两个任务在同一工作区互踩的代价
+# 高于少量排队；进程内锁按 repo_key 分桶，跨沙箱实例同样生效。
+_REPO_CLONE_LOCKS: dict[str, threading.Lock] = {}
+_REPO_CLONE_LOCKS_GUARD = threading.Lock()
+
+
+def _repo_clone_lock(key: str) -> threading.Lock:
+    with _REPO_CLONE_LOCKS_GUARD:
+        lock = _REPO_CLONE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_CLONE_LOCKS[key] = lock
+        return lock
+
 
 class DevBoxSandbox(CloudSandboxBase):
 
@@ -247,12 +261,20 @@ class DevBoxSandbox(CloudSandboxBase):
     def _clone_repo(self) -> None:
         if not self._sandbox or not self._repo_url or not self._bot_token:
             return
+        _lock = _repo_clone_lock(getattr(self, "repo_key", "") or self._repo_url or self._REPO_DIR)
+        with _lock:
+            self._clone_repo_locked()
+
+    def _clone_repo_locked(self) -> None:
         import shlex as _shlex
-        # 幂等检查——已 clone 则跳过
+        # 已有工作区（接管/回连同一沙箱）走增量更新，避免重建整棵历史。
         _ec, _out = self.run_cmd(f"test -d {self._REPO_DIR}/.git && echo exists", timeout=5)
-        if "exists" in _out:
-            log.info(f"[devbox] repo already cloned at {self._REPO_DIR}, skip")
+        if "exists" in _out and self._fetch_repo(_shlex):
+            log.info(f"[devbox] repo updated via shallow fetch at {self._REPO_DIR}")
             return
+        if "exists" in _out:
+            # fetch 失败（远端分支删除/浅历史损坏）→ 清理后按首任务路径重 clone。
+            self.run_cmd(f"rm -rf {_shlex.quote(self._REPO_DIR)}", timeout=30)
         # 写 GIT_ASKPASS 脚本——git 调用时从环境变量读用户名与 token（都不落脚本/命令行）
         # 用户名不能写死 "bot"：gitee 的 clone_auth=basic_password 要求真实账号名，
         # 由 executor 经 clone_endpoint.clone_username 派生后传进来（GIT_BOT_USERNAME）。
@@ -279,6 +301,42 @@ class DevBoxSandbox(CloudSandboxBase):
             log.error(f"[devbox] git clone failed exit={_clone_ec} output={_clone_out[:200]}")
             raise RuntimeError(f"git clone failed (exit={_clone_ec}): {_clone_out[:200]}")
         log.info(f"[devbox] repo cloned for {self._sandbox_id}")
+
+    def _fetch_repo(self, _shlex) -> bool:
+        """浅克隆增量更新：fetch --depth 1 --prune 后硬切到远端分支。
+
+        浅克隆必须带 --depth 1，缺了会把全部历史拉回来（比重建还慢）。
+        返回 False 表示 fetch/切换失败，由调用方回退到重 clone。
+        """
+        _branch = _shlex.quote(self._work_branch) if self._work_branch else ""
+        _envs = {"GIT_BOT_TOKEN": self._bot_token,
+                 "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot"}
+        _fetch_ec, _fetch_out = self.run_cmd(
+            f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_shlex.quote(self._REPO_DIR)} "
+            f"fetch --depth 1 --prune origin {_branch} 2>&1",
+            timeout=resolve_clone_timeout(), envs=_envs,
+        )
+        if _fetch_ec != 0:
+            log.warning(f"[devbox] git fetch failed exit={_fetch_ec} output={_fetch_out[:200]}")
+            return False
+        if self._work_branch:
+            _co_ec, _co_out = self.run_cmd(
+                f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_shlex.quote(self._REPO_DIR)} "
+                f"checkout -B {_branch} FETCH_HEAD 2>&1",
+                timeout=60, envs=_envs,
+            )
+            if _co_ec != 0:
+                log.warning(f"[devbox] git checkout failed exit={_co_ec} output={_co_out[:200]}")
+                return False
+        _rs_ec, _rs_out = self.run_cmd(
+            f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_shlex.quote(self._REPO_DIR)} "
+            f"reset --hard FETCH_HEAD 2>&1",
+            timeout=60, envs=_envs,
+        )
+        if _rs_ec != 0:
+            log.warning(f"[devbox] git reset failed exit={_rs_ec} output={_rs_out[:200]}")
+            return False
+        return True
 
 
 
