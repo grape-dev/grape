@@ -50,6 +50,10 @@ from src.kernel.task_states import ACTIVE_TASK_STATUSES  # noqa: E402
 # 的未完成事务（架构守护 3.0 B1：撕裂事务 / sqlite 下写丢）。
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
 
+# 同因计数归一与指数退避的实现只有 failure_accounting 一处：autopilot 执行记账与
+# 卡片节点重派共用它，本模块只委托，不另存一份算数。
+from src.domains.runtime.engine import failure_accounting as _failure_accounting  # noqa: E402
+
 # Issue #3897：失败 exec 的 cause 里 agent 输出尾行截断长度（单行日志可读、可 grep）
 _SCHEDULER_INTERVAL = 60
 
@@ -190,8 +194,8 @@ from src.domains.runtime.engine.service import (
 _BUSY_RETRY_BUDGET = 3
 _BUSY_RETRY_DELAYS = (1, 2, 4)
 _BUSY_RETRY_JITTER_RATIO = 0.2
-_BACKOFF_CAP_SECONDS = 1800
-_BACKOFF_MIN_BASE_SECONDS = 60
+_BACKOFF_CAP_SECONDS = _failure_accounting.DEFAULT_BACKOFF_CAP_SECONDS
+_BACKOFF_MIN_BASE_SECONDS = _failure_accounting.DEFAULT_BACKOFF_BASE_SECONDS
 _CIRCUIT_THRESHOLD = 3
 _CIRCUIT_MIN_OFFLINE_SECONDS = 300
 _OFFLINE_LOG_FINGERPRINT = "all offline (Issue #259)"
@@ -1528,10 +1532,12 @@ def _cron_period_seconds(cron_expr: str) -> int:
 
 
 def _compute_backoff_next_run(cron_expr: str, consecutive_failures, now=None) -> str:
+    # 退避计算委托 failure_accounting（唯一实现）；基数仍是 cron 周期，封顶同常量。
+    # 计数缺省按 1 计（与既有口径一致：无计数时也要推开一个基数周期）。
     _now = now if now is not None else _scheduler_now()
-    n = max(int(consecutive_failures or 1), 1)
-    base = _cron_period_seconds(cron_expr)
-    delay = min(base * (2 ** (n - 1)), _BACKOFF_CAP_SECONDS)
+    delay = _failure_accounting.compute_backoff_seconds(
+        max(int(consecutive_failures or 1), 1),
+        _cron_period_seconds(cron_expr), _BACKOFF_CAP_SECONDS)
     return (_now + timedelta(seconds=delay)).isoformat()
 
 
@@ -1892,10 +1898,14 @@ def _alert_task_failure(task: dict, exec_id: int, error_code: str, error: str,
 
 
 def _next_consecutive(task: dict, error_code: str) -> int:
-    """同因失败计数归一：与上次 last_error_code 同因则 +1，否则重新从 1 起。"""
-    prev_code = task.get("last_error_code") or ""
-    prev_n = int(task.get("consecutive_failures") or 0)
-    return (prev_n + 1) if prev_code == error_code else 1
+    """同因失败计数归一：与上次 last_error_code 同因则 +1，否则重新从 1 起。
+
+    计算委托 ``failure_accounting.next_consecutive``（与卡片节点重派共用唯一实现）。
+    """
+    return _failure_accounting.next_consecutive(
+        task.get("last_error_code") or "",
+        task.get("consecutive_failures") or 0,
+        error_code)
 
 
 def _record_failure_state(task: dict, error_code: str, consecutive: int, offline_since: str,
