@@ -2279,6 +2279,8 @@ def _issue_repo_mismatch(repo_key: str, issue_number) -> str:
 
     仅作为「仓库不匹配」的正向证据：本仓无该编号、**同 provider** 他仓存在才返回
     他仓 repo_key；调用方须先确认本仓不存在再调用（新单未同步/跨仓回填不误拒）。
+    反查不可用时上抛 ``IssueRepoLookupError``（不伪造「无他仓同号」）：本函数的
+    单个调用点按 try 包裹处理，异常即视作无正向证据，照常放行交办。
     """
     from src.domains.runtime.a2a_repo_scope import IssueRepoScope
     return IssueRepoScope(repo_key).other_repo_with_issue(issue_number)

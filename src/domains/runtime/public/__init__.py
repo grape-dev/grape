@@ -3705,6 +3705,12 @@ _ANY_QUERIES: dict[str, str] = {
     # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
     'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
+    # 同 provider 他仓同号 Issue 的归属反查（A2A 跨仓访问守卫）。前缀相等用 substr，
+    # 不用 LIKE：provider 允许下划线，而 `_` 是 LIKE 的单字符通配 → `LIKE 'a_b:%'`
+    # 会误命中 `aXb:...`。issue 表归本域，跨域调用方只能经此读口，不得直连本域库。
+    'issue_other_repo_by_number': (
+        'SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? '
+        'AND substr(repo_key, 1, ?) = ? LIMIT 1'),
     'autopilot_execution_brief': 'SELECT id, task_id FROM autopilot_executions WHERE id=?',
     'autopilot_execution_findings': (
         'SELECT task_id, findings_json FROM autopilot_executions WHERE id=?'),

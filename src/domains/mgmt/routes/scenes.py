@@ -393,8 +393,16 @@ def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
                     from src.api.session_store import get_issue_bound_scene
                     _other = IssueRepoScope(_bound_repo).other_repo_with_issue(_issue_id)
                     _bound_here = bool(get_issue_bound_scene(_bound_repo, _issue_id)[0])
-                except Exception:
-                    _other, _bound_here = "", True
+                except Exception as exc:
+                    # 归属反查不可用 ≠「本仓无同号单」：访问控制不得随数据库错误放行，
+                    # 保守拒绝并落 ERROR；degraded 字段让调用方可与「真越权」区分。
+                    log.error(f"scenes: cross-repo guard degraded issue={_issue_id} "
+                              f"repo_key={_bound_repo}: {exc}")
+                    raise _scene_error(
+                        "scene_forbidden",
+                        f"Issue {_issue_id} 归属校验暂不可用，已保守拒绝",
+                        issue=_issue_id, repo_key=_bound_repo,
+                        degraded="issue_repo_lookup_failed") from exc
                 if _other and not _bound_here:
                     raise _scene_error(
                         "scene_forbidden",
