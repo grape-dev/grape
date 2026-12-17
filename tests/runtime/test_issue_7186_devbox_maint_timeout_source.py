@@ -60,6 +60,7 @@ def test_devbox_maint_invalid_env_cold_import_no_nameerror(monkeypatch, tmp_path
     repo_root = pathlib.Path(m.__file__).resolve().parents[5]
     code = ("import src.domains.runtime.agents.sandbox.backends.devbox as m; "
             "assert m._MAINT_DNS_FIX_TIMEOUT == 10; print('ok')")
+    env["PYTHONPATH"] = str(repo_root)
     r = subprocess.run([sys.executable, "-c", code], env=env,
                        cwd=str(repo_root), capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, f"cold import failed: {r.stderr[-400:]}"
