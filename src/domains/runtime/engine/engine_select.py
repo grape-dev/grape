@@ -280,7 +280,8 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> boo
     判定与 claim 同尺（agent_runtimes 的 scope/owner_id 是凭据的镜像列）：
     - credential_id=0（本机直连）→ 不设限（claim 侧不查凭据 scope）；
     - global → 不设限（可认领任意仓库的池任务）；
-    - user → owner_id 必须等于请求 user_id（claim 侧 t.user_id = owner 账号）；
+    - user → selector 即标签广播，个人机一律不参与（个人机只能由任务的显式引擎
+      集合选中）；owner 匹配不是 selector 的放行条件；
     - repo → repo_key 必须落在 claim_by_tag 同款三精确候选集（owner_id /
       gitcode:owner_id / github:owner_id）内——不做去前缀归一，避免跨平台同
       owner/repo 被放宽成「候选命中、claim 永远认不到」。

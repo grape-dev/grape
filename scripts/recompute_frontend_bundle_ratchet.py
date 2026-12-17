@@ -9,6 +9,8 @@
 3. 以写入后的真实树重写 `FROZEN` 与 `SHIPPED`（健康树上两表逐字段相同）。
 
 落键前提，不满足即不写文件并非 0 退出：
+- 前端源（app/src 与 shell）必须已提交：`git status --porcelain` 干净。冻结表
+  要由提交树算出——工作区里未提交的源状态冻进去，换台机器复算就必红；
 - 产物 manifest 的 `build_commit` 等于当前 HEAD——键必须由当前源码的产物算出；
 - 源指纹相对 FROZEN 已变、页面键却没动，且这些源改动尚未提交——产物没吸收改动，
   此时落键等于把棘轮由红改绿，破坏「源变则键必变」。源改动提交后再重建时键仍不变，
@@ -164,6 +166,10 @@ def _uncommitted_sources() -> bool:
 
 def main(argv=None) -> int:
     dry = "--dry-run" in (argv if argv is not None else sys.argv[1:])
+    if not dry and _uncommitted_sources():
+        print("前端源有未提交改动：先提交，再构建并重算冻结值")
+        print("冻结表必须由提交树算出，否则换台机器复算必红")
+        return 1
     if not VIEWJS.is_dir() or not any(VIEWJS.glob("*.js")):
         print(f"产物目录缺失或为空: {VIEWJS}")
         print("先构建：cd src/api/frontend/app && npm ci && npm run build")

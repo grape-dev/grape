@@ -110,6 +110,7 @@
     "repo_map_failed": "Repository map operation failed: {msg}",
     "analysis_no_engine": "No execution engine available: online workers have no credential configured, so nobody claims analysis tasks",
     "analysis_stalled": "The analysis task finished without writing results back; trigger the analysis again",
+    "personal_space": "Personal space",
     "upgrade_title": "Upgrade to a full organization",
     "upgrade_hint": "This organization was created before organization repositories existed. Upgrading provisions an organization repository, scene, branches, and repository-map analysis without deleting members, linked repositories, or history.",
     "upgrade_button": "One-click upgrade",
