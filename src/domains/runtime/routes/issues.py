@@ -4579,6 +4579,9 @@ def list_repo_issues(owner: str, repo: str,
                 "message": "session token 只能访问其绑定仓库",
                 "session_repo": _session_repo, "target_repo": f"{owner}/{repo}",
             })
+    from src.api.authz_pep_guard import guard_repo
+    # 仓库列表是仓库级读，必须按仓库成员判定；不能依赖请求头组织过滤。
+    guard_repo(user, "repo.issue.read", owner, repo, fail_closed=True)
     _org_id = user.get("org_id", 0)
     _is_personal = is_org_personal(_org_id) if _org_id else True
     _filter_org_id = 0

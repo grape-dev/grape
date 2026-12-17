@@ -84,9 +84,11 @@ def _resolve_org_id(owner: str, repo: str) -> str:
         return ""
 
 
-def guard_repo(user: dict | None, capability: str, owner: str, repo: str) -> dict:
+def guard_repo(user: dict | None, capability: str, owner: str, repo: str, *,
+               fail_closed: bool = False) -> dict:
     org_id = _resolve_org_id(owner, repo)
-    return _authorize(user, capability, f"org:{org_id or owner}/repo:{repo}")
+    return _authorize(user, capability, f"org:{org_id or owner}/repo:{repo}",
+                      fail_closed=fail_closed)
 
 
 def guard_scope(user: dict | None, capability: str, scope: str, *,
