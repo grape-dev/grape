@@ -1175,7 +1175,6 @@ const TASK_DEFAULTS = {
   'board.retry': '重试',
   'board.session_expired': '登录已失效，请重新登录',
   'board.relogin': '重新登录',
-  'dispatch.sre_failed': 'SRE 节点状态 {state}，不影响父需求收口',
   view_mine: '我的需求',
   view_repo_all: '仓库全部',
   view_list: '列表',
