@@ -11471,10 +11471,9 @@ def bundle_create(wt_dir: str, bundle_path: str, token: str = "",
     基线一并打包（归档体积≈整仓、sweeper 长时间阻塞），而恢复路径只需要
     `git fetch <bundle> && git reset --hard FETCH_HEAD` 对应的 HEAD 链。
 
-    ``exclude_remotes`` 追加 `--not --remotes`，只打包远端引用不可达的提交（Issue
-    #4745）：已推送历史在父仓共享对象库里始终可取，重复打包整段历史会让每份归档
-    等于仓库历史体积。调用方须先用 ``unpushed_commit_count`` 确认范围非空——空范围
-    git 拒绝产 bundle。
+    ``exclude_remotes`` 追加 `--not --remotes`，只打包远端引用不可达的提交：已推送
+    历史在父仓共享对象库里始终可取，重复打包整段历史会让每份归档随仓库历史增长。
+    调用方须先用 ``unpushed_commits`` 确认范围非空——空范围 git 拒绝产 bundle。
 
     返回 (ok, err)；token 经 `-c http.extraheader` 内联注入（不落盘、不进日志）。
     """
@@ -11489,20 +11488,19 @@ def bundle_create(wt_dir: str, bundle_path: str, token: str = "",
     return True, ""
 
 
-def unpushed_commit_count(wt_dir: str, token: str = "") -> "int | None":
-    """HEAD 上远端引用不可达的提交数；命令失败返回 None（调用方按未知处理）。
+def unpushed_commits(wt_dir: str, token: str = "", limit: int = 0) -> "list | None":
+    """HEAD 上远端引用不可达的提交 SHA（新→旧）；命令失败返回 None。
 
-    Issue #4745：与 ``bundle_create(exclude_remotes=True)`` 同一范围，用它判定
-    bundle 是否非空，避免 `git bundle create` 因空范围失败。
+    范围与 ``bundle_create(exclude_remotes=True)`` 一致，是「哪些提交只在本地、
+    bundle 才需要保全」的唯一事实来源。``limit`` 截断返回条数（仅用于展示），
+    计数场景传 0 取全量。
     """
-    r = _run_git(["-C", wt_dir, "rev-list", "--count", "HEAD", "--not", "--remotes"],
+    r = _run_git(["-C", wt_dir, "rev-list", "HEAD", "--not", "--remotes"],
                  token=token, timeout=_REV_PARSE_TIMEOUT)
     if r is None or r.returncode != 0:
         return None
-    try:
-        return int((r.stdout or "0").strip() or 0)
-    except ValueError:
-        return None
+    shas = [s for s in (r.stdout or "").split() if s]
+    return shas[:limit] if limit else shas
 
 
 def bundle_verify(wt_dir: str, bundle_path: str, token: str = "") -> bool:
@@ -11533,11 +11531,11 @@ def fetch_from_bundle(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
 def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> str:
     """该 (repo, issue, agent) 最近一次归档的 bundle 路径；无归档返回 ""。
 
-    记录（``worktree_guard.reset_record_path``）存在时只认它指向的 bundle：Issue
-    #4745 起，无可打包提交的归档不再产 bundle，记录是「最近一次归档是否有提交
-    可恢复」的唯一事实；回落到扫描更旧的 bundle 会把已被 reset 丢弃的旧提交重新
-    回放进干净工作区。记录缺失时才扫描 ``archive/{issue}/*/worktree.bundle`` 取
-    mtime 最新者兜底。读取失败一律返回 ""（调用方继续按基线重建，不阻断建树）。
+    记录（``worktree_guard.reset_record_path``）存在时只认它指向的 bundle：无可打
+    包提交的归档不产 bundle，记录是「最近一次归档是否有提交可恢复」的唯一事实；
+    回落到扫描更旧的 bundle 会把已被 reset 丢弃的旧提交重新回放进干净工作区。
+    记录缺失时才扫描 ``archive/{issue}/*/worktree.bundle`` 取 mtime 最新者兜底。
+    读取失败一律返回 ""（调用方继续按基线重建，不阻断建树）。
     """
     try:
         from src.domains.runtime.engine.worktree_guard import (

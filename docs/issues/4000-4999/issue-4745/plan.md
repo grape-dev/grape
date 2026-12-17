@@ -9,12 +9,13 @@
 
 ## 方案
 - `bundle_create` 增加 `exclude_remotes`：`HEAD --not --remotes`，只打包远端不可达
-  提交。`unpushed_commit_count` 判定范围为空时跳过 bundle（dirty/untracked 已由
-  `dirty.patch` 与快照保全），记录 `bundle_created=false`。
+  提交。`unpushed_commits` 判定范围为空时跳过 bundle（dirty/untracked 已由
+  `dirty.patch` 与快照保全），记录 `bundle_created=false`；该结果同时作为记录的
+  `unpushed_count`，使记录与 bundle 范围一致。
 - `worktree_guard` 归档成功后调用 `_prune_archive_to_watermark`：扫描单仓 archive
   根下所有 issue 快照，按 mtime 最老优先删除，直到总量 ≤ 阈值；每个 issue 最新
-  快照受保护。阈值 = 显式 `SWEEPER_BUNDLE_MAX_BYTES` 覆盖，或默认
-  `min(1024MB, 可用空间 5%)`。
+  快照受保护。阈值 = `min(显式 SWEEPER_BUNDLE_MAX_BYTES 或默认 1024MB,
+  可用空间 5%)`，env 设得再大也受可用空间约束。
 - `latest_archived_bundle` 优先且仅信任 reset record：record 指向的 bundle 不存在
   时返回空，避免脏改动归档后回落到更旧的 bundle 重放旧提交。
 

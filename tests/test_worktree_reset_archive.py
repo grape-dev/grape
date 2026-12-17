@@ -203,10 +203,10 @@ def test_untracked_archived_then_cleanup_allowed(repo):
     assert rec["reset_reason"] == "sweep_done_issue"
     assert rec["archived_at"]
     assert rec["bundle_created"] is False, "无未推送提交不得产 bundle"
-    assert not os.path.isfile(rec["bundle_path"])
+    assert not rec["bundle_path"]
     assert rec["untracked"] == ["packages/newpkg/a.py"]
     assert rec["untracked_snapshot"] == ["packages/newpkg/a.py"]
-    archive_dir = os.path.dirname(rec["bundle_path"])
+    archive_dir = rec["archive_dir"]
     snap = os.path.join(archive_dir, "untracked", "packages", "newpkg", "a.py")
     assert os.path.isfile(snap) and open(snap, encoding="utf-8").read() == "impl\n"
     assert os.path.isfile(os.path.join(archive_dir, wg.MANIFEST_NAME))
@@ -547,7 +547,7 @@ def test_mark_consumed_keeps_archive_manifest(repo):
         f.write("x\n")
     assert repogit.cleanup_issue_worktree(repo, "coding", "30") is True
     rec = wg.load_reset_record(repo, "30", "coding")
-    manifest = os.path.join(os.path.dirname(rec["bundle_path"]), wg.MANIFEST_NAME)
+    manifest = os.path.join(rec["archive_dir"], wg.MANIFEST_NAME)
     before = json.load(open(manifest, encoding="utf-8"))
     assert wg.mark_reset_record_consumed(repo, "30", "coding", task_id="t_x") is True
     after = json.load(open(manifest, encoding="utf-8"))
@@ -777,7 +777,7 @@ def test_archive_tree_dirs_private(repo):
     assert repogit.cleanup_issue_worktree(repo, "coding", "40") is True
     rec = wg.load_reset_record(repo, "40", "coding")
     assert rec
-    leaf = os.path.dirname(rec["bundle_path"])           # {archive}/{issue}/{stamp}
+    leaf = rec["archive_dir"]                            # {archive}/{issue}/{stamp}
     issue_dir = os.path.dirname(leaf)                    # {archive}/{issue}
     archive_root = wg.reset_archive_root(repo)           # {repo}/.grape/archive
     for d, name in ((leaf, "归档叶子"), (issue_dir, "issue 目录"),

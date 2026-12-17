@@ -841,14 +841,14 @@ _SNAPSHOT_EXCLUDE_DIRS = frozenset({
 _SNAPSHOT_EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".so", ".o", ".class")
 # 每个 issue 归档目录保留的快照份数（时间戳目录，按名字/时间淘汰旧档），只约束
 # 单个 issue 的回滚窗口；单仓总量由 _prune_archive_to_watermark 按体积水位收敛。
-# 份数不能代表体积：bundle 随未推送提交链变化、未跟踪快照随工作区变化（Issue
-# #4745）。调整请走 GRAPE_WORKTREE_ARCHIVE_KEEP（env 覆盖优先）。
+# 份数不能代表体积：bundle 随未推送提交链变化、未跟踪快照随工作区变化。调整请走
+# GRAPE_WORKTREE_ARCHIVE_KEEP（env 覆盖优先）。
 _ARCHIVE_KEEP_DEFAULT = 10
 _SNAPSHOT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]+$")
 
-# Issue #4745：单仓 archive 总量水位。默认 1024MB，并收敛到所在盘可用空间的比例
-# （小盘机器按比例更紧）；SWEEPER_BUNDLE_MAX_BYTES 显式设置时按覆盖值执行，与
-# sweeper 共用同一开关而不是另立第二套阈值。
+# 单仓 archive 总量基线；有效阈值再与所在盘可用空间的 _ARCHIVE_MAX_FREE_RATIO
+# 取小，使小盘机器自动收紧。SWEEPER_BUNDLE_MAX_BYTES 设置时替换该基线（仍受可用
+# 空间比例约束），与 sweeper 复用同一开关。
 _ARCHIVE_MAX_DEFAULT_BYTES = 1024 * 1024 * 1024
 _ARCHIVE_MAX_FREE_RATIO = 0.05
 
@@ -872,14 +872,15 @@ def _archive_keep_limit() -> int:
 
 
 def _archive_max_bytes(archive_root: str) -> int:
-    """单仓 archive 总量上限（字节）。显式 env 覆盖优先，否则默认值与可用空间比例取小。"""
+    """单仓 archive 总量上限（字节）：基线（env 覆盖或 _ARCHIVE_MAX_DEFAULT_BYTES）
+    与可用空间的 _ARCHIVE_MAX_FREE_RATIO 取小。env 值再大也受盘空间约束。"""
+    cap = _ARCHIVE_MAX_DEFAULT_BYTES
     raw = (os.environ.get("SWEEPER_BUNDLE_MAX_BYTES") or "").strip()
     if raw:
         try:
-            return max(0, int(float(raw)))
+            cap = max(0, int(float(raw)))
         except ValueError:
             pass
-    cap = _ARCHIVE_MAX_DEFAULT_BYTES
     try:
         free = shutil.disk_usage(archive_root).free
         cap = min(cap, int(free * _ARCHIVE_MAX_FREE_RATIO))
@@ -909,9 +910,10 @@ def _safe_mtime(path: str) -> float:
 def _prune_archive_to_watermark(archive_root: str) -> tuple:
     """按单仓 archive 总量水位淘汰最老快照；每个 issue 最新一份受保护。
 
-    Issue #4745：per-issue keep 计数约束不了「issue 数 × 单份体积」的总量，归档
-    完成后必须把整仓占用压回阈值，否则下一次 sweeper 到来前就可能撑满工作区盘。
-    返回 (淘汰份数, 失败份数, 剩余字节)；异常只告警，不影响归档结论。
+    per-issue keep 计数约束不了「issue 数 × 单份体积」的总量，归档完成后必须把整
+    仓占用压回阈值，否则下一次 sweeper 到来前就可能撑满工作区盘。受保护快照自身
+    超限时无法再删，只告警。返回 (淘汰份数, 失败份数, 剩余字节)；异常只告警，不影
+    响归档结论。
     """
     try:
         issue_names = sorted(os.listdir(archive_root))
@@ -951,6 +953,10 @@ def _prune_archive_to_watermark(archive_root: str) -> tuple:
     if pruned:
         log.info(f"worktree reset guard: archive watermark pruned {pruned} snapshot(s) "
                  f"under {archive_root} -> {total}B / {max_bytes}B")
+    elif total > max_bytes:
+        log.warning(f"worktree reset guard: archive over watermark but no prunable "
+                    f"snapshot (newest per issue protected) under {archive_root}: "
+                    f"{total}B / {max_bytes}B")
     return pruned, failed, total
 
 
@@ -1575,17 +1581,38 @@ def _archive_base_identity(wt_dir: str, base_branch: str = "",
     return "", "", ""
 
 
+def _reset_recovery(record: dict) -> str:
+    """按记录实际存在的归档物给出恢复命令；无归档物返回空串。"""
+    bundle = str(record.get("bundle_path") or "")
+    if bundle:
+        return f"git fetch {bundle} && git reset --hard FETCH_HEAD"
+    patch = str(record.get("dirty_patch") or "")
+    if patch:
+        return f"git apply --3way {patch}"
+    if record.get("untracked_snapshot"):
+        return (f"cp -a {record.get('archive_dir') or '?'}/untracked/."
+                f" {record.get('worktree_dir') or '<worktree>'}/")
+    return ""
+
+
 def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
                         bundle_path: str, dirty_patch: str,
                         snap_files: list, snap_skipped: list, archived_at: str,
                         reason: str, task_id: str,
-                        snap_excluded: "list | None" = None) -> dict:
-    """归档 manifest / 机器可读记录（同一份内容，落两处）。"""
+                        snap_excluded: "list | None" = None,
+                        bundle_created: bool = True,
+                        bundle_scope: str = "") -> dict:
+    """归档 manifest / 机器可读记录（同一份内容，落两处）。
+
+    ``bundle_created=False`` 时不写 bundle 路径——该次归档未产 bundle，记录不能
+    宣告一个不存在的文件；恢复指向 dirty.patch / untracked 快照这些实际产物。
+    """
+    bundle_path = bundle_path if bundle_created else ""
     try:
         bundle_size = os.path.getsize(bundle_path) if bundle_path else 0
     except Exception:
         bundle_size = 0
-    return {
+    record = {
         "worktree_reset": True,
         "archive_complete": not snap_skipped,
         "lost_commits": risk["lost_commits"],
@@ -1597,6 +1624,8 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
         "untracked_excluded": list(snap_excluded or []),
         "untracked_overflow": risk.get("untracked_overflow", 0),
         "bundle_path": bundle_path,
+        "bundle_created": bool(bundle_created),
+        "bundle_scope": bundle_scope if bundle_created else "",
         "bundle_size": bundle_size,
         "dirty_patch": dirty_patch,
         "archived_at": archived_at,
@@ -1611,46 +1640,55 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
         "remote_head": risk.get("remote_head", ""),
         "task_id": task_id or "",
         "worker": os.environ.get("HOSTNAME", ""),
-        "recovery": f"git fetch {bundle_path} && git reset --hard FETCH_HEAD",
+        "recovery": "",
     }
+    record["recovery"] = _reset_recovery(record)
+    return record
 
 
 def _record_bundle_archive_notice(repo_key: str, issue_num, agent_type: str,
-                                  task_id: str, bundle_path: str,
+                                  task_id: str, archive_dir: str,
+                                  bundle_created: bool, bundle_path: str,
                                   unpushed_count: int, dirty_count: int,
                                   untracked_count: int) -> None:
-    """把 `worktree.bundle` 归档写成可查询事件。
+    """把一次归档写成可查询事件。
 
     repush 消费的是 bundle，而不是单独补丁；只留 WARN 会让「归档恢复」在 Issue
-    事件详情里找不到证据。无未推送提交且无 dirty/untracked 时不产生事件。
+    事件详情里找不到证据。无未推送提交且无 dirty/untracked 时不产生事件；
+    未产 bundle 时事件记录归档目录，artifact 不冒称 `worktree.bundle`。
     """
     if not repo_key or not str(issue_num or "").strip():
         return
-    if max(int(unpushed_count or 0), int(dirty_count or 0),
-           int(untracked_count or 0)) <= 0:
+    if not bundle_created and max(int(unpushed_count or 0),
+                                  int(dirty_count or 0),
+                                  int(untracked_count or 0)) <= 0:
         return
+    path = bundle_path if bundle_created else archive_dir
+    artifact = "worktree.bundle" if bundle_created else "worktree.archive"
+    label = "bundle" if bundle_created else "changes"
     try:
         from src.api.event_store import append_event
         append_event(
             repo_key=repo_key, event_type="workspace_archive",
-            title=f"worktree bundle archive: issue #{issue_num} {agent_type or ''}".strip(),
+            title=f"worktree archive {label}: issue #{issue_num} {agent_type or ''}".strip(),
             issue_id=f"#{str(issue_num).lstrip('#')}",
             agent_type=agent_type or "", source="runtime",
-            summary=(f"worktree bundle archived: unpushed={int(unpushed_count or 0)} "
+            summary=(f"worktree archived: unpushed={int(unpushed_count or 0)} "
                      f"dirty={int(dirty_count or 0)} "
-                     f"untracked={int(untracked_count or 0)} path={bundle_path}"),
-            payload={"archive_path": bundle_path, "artifact": "worktree.bundle",
+                     f"untracked={int(untracked_count or 0)} path={path}"),
+            payload={"archive_path": path, "archive_dir": archive_dir,
+                     "artifact": artifact, "bundle_created": bool(bundle_created),
                      "unpushed_count": int(unpushed_count or 0),
                      "dirty_count": int(dirty_count or 0),
                      "untracked_count": int(untracked_count or 0),
                      "task_id": str(task_id or ""),
                      "agent_type": agent_type or ""},
-            idempotency_key=(f"workspace-bundle-archive:{repo_key}:"
+            idempotency_key=(f"workspace-archive:{repo_key}:"
                              f"{str(issue_num).lstrip('#')}:{agent_type or ''}:"
-                             f"{task_id or '-'}:{bundle_path}"),
+                             f"{task_id or '-'}:{path}"),
         )
     except Exception as e:  # noqa: BLE001 - 事件记录失败不阻断归档
-        log.warning(f"worktree bundle archive notice failed {bundle_path}: {e}")
+        log.warning(f"worktree archive notice failed {path}: {e}")
 
 
 def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
@@ -1674,7 +1712,7 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     from datetime import datetime, timezone
     import uuid
     from src.domains.runtime.engine.repogit import (
-        _run_git, bundle_create, bundle_verify, unpushed_commit_count)
+        _run_git, bundle_create, bundle_verify, unpushed_commits)
 
     res = {"risk": False, "archived": False, "ok": True, "error": "",
            "archive_dir": "", "bundle_path": "", "record_path": "", "record": {},
@@ -1721,11 +1759,17 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         res["error"] = f"archive mkdir failed: {e}"
         return res
 
-    # Issue #4745：bundle 只打包远端引用不可达的提交。已推送历史在父仓共享对象库
-    # 里始终可取，重复打包整段历史会让每份归档等于仓库历史体积；没有可打包提交时
-    # 提交链无内容可保（dirty/untracked 另有补丁与快照保全），跳过而不产空 bundle
-    # （git 拒绝创建空 bundle）。rev-list 失败（None）按未知处理，退回全量 bundle。
-    unpushed = unpushed_commit_count(wt_dir, token=token)
+    # bundle 只打包远端引用不可达的提交：已推送历史在父仓共享对象库始终可取，重复
+    # 打包整段历史会让每份归档随仓库历史增长；没有可打包提交时提交链无内容可保
+    # （dirty/untracked 另有补丁与快照保全），跳过而不产空 bundle（git 拒绝空
+    # bundle）。rev-list 失败（None）按未知处理，退回全量 bundle。同一份
+    # unpushed_commits 结果同时写进记录，保证 unpushed_count 与 bundle 范围一致。
+    _unpushed = unpushed_commits(wt_dir, token=token)
+    unpushed = None if _unpushed is None else len(_unpushed)
+    if unpushed is not None:
+        risk = dict(risk)
+        risk["unpushed_count"] = unpushed
+        risk["lost_commits"] = _unpushed[:_MAX_LOST_COMMITS] if unpushed else []
     bundle_created = False
     bundle_scope = ""
     if unpushed == 0:
@@ -1784,9 +1828,9 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     record = _build_reset_record(risk, repo_key, issue_num, agent_type,
                                  bundle_path, dirty_patch, snap_files, snap_skipped,
                                  archived_at, reason, task_id,
-                                 snap_excluded=snap_excluded)
-    record["bundle_created"] = bundle_created
-    record["bundle_scope"] = bundle_scope
+                                 snap_excluded=snap_excluded,
+                                 bundle_created=bundle_created,
+                                 bundle_scope=bundle_scope)
     record["platform_assets"] = plat_entries
     record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
     # 归档时刻的基线指纹：恢复侧据此判断这份归档是否出自已被重建的基线。
@@ -1798,6 +1842,7 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     # Issue #6372：恢复侧据此定位 untracked 快照目录（旧记录无此字段时回退
     # bundle_path/dirty_patch 的同级目录）。
     record["archive_dir"] = archive_dir
+    record["recovery"] = _reset_recovery(record)
     manifest_path = os.path.join(archive_dir, MANIFEST_NAME)
     if not _atomic_json_write(manifest_path, record):
         res["ok"] = False
@@ -1824,12 +1869,12 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         return res
 
     res.update({"archived": True, "archive_dir": archive_dir,
-                "bundle_path": bundle_path, "record_path": record_path,
+                "bundle_path": record["bundle_path"], "record_path": record_path,
                 "record": record, "bundle_created": bundle_created,
                 "bundle_scope": bundle_scope})
     _record_bundle_archive_notice(
-        repo_key, issue_num, agent_type, task_id,
-        bundle_path if bundle_created else archive_dir,
+        repo_key, issue_num, agent_type, task_id, archive_dir,
+        bundle_created, record["bundle_path"],
         risk["unpushed_count"], len(risk["dirty"]), len(risk["untracked"]))
     try:
         _size_mb = (round(os.path.getsize(bundle_path) / (1024 * 1024), 1)
@@ -1841,7 +1886,7 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         f"agent={agent_type} unpushed={risk['unpushed_count']} "
         f"dirty={len(risk['dirty'])} untracked={len(risk['untracked'])} "
         f"size_mb={_size_mb} bundle={bundle_scope or 'skipped'} "
-        f"reason={record['reset_reason']} -> {bundle_path}")
+        f"reason={record['reset_reason']} -> {record['bundle_path'] or archive_dir}")
     return res
 
 
@@ -3007,7 +3052,8 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
         env["GRAPE_WORKTREE_RESET"] = "true"
         env["GRAPE_WORKTREE_RESET_INFO"] = json.dumps(record, ensure_ascii=False)
         fields = {k: record.get(k) for k in
-                  ("worktree_reset", "lost_commits", "bundle_path", "archived_at",
+                  ("worktree_reset", "lost_commits", "bundle_path", "bundle_created",
+                   "bundle_scope", "archived_at",
                    "reset_reason", "unpushed_count", "auto_restored",
                    "auto_restored_head", "auto_restored_source",
                    "dirty", "untracked", "untracked_snapshot",
@@ -3037,18 +3083,41 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
                 + "\n"
             )
         else:
+            _bundle_created = bool(record.get("bundle_created",
+                                              bool(record.get("bundle_path"))))
+            _archive_dir = (record.get("archive_dir")
+                            or os.path.dirname(str(record.get("bundle_path") or ""))
+                            or "?")
+            _recover = []
+            if record.get("dirty_patch"):
+                _recover.append(f"git apply --3way {record.get('dirty_patch')}")
+            if record.get("untracked_snapshot"):
+                _recover.append(f"restore untracked files from {_archive_dir}")
+            if _bundle_created:
+                _archived_line = (
+                    f"Unpushed work was archived to: {record.get('bundle_path', '?')} "
+                    f"(unpushed commits: {record.get('unpushed_count', '?')}). "
+                    "Otherwise recover with: git fetch <bundle_path> && "
+                    "git reset --hard FETCH_HEAD ONLY IF the current worktree has no "
+                    "local changes of this run; never run reset --hard while this run "
+                    "has uncommitted or untracked work - keep the current implementation "
+                    "and rebuild on top of it instead. ")
+            else:
+                _archived_line = (
+                    "No commits unreachable from a remote required a bundle, so none was "
+                    f"archived (unpushed commits: {record.get('unpushed_count', '?')}); "
+                    f"archived uncommitted work lives under: {_archive_dir}. "
+                    + (("Recover it with: " + "; ".join(_recover) + ". ")
+                       if _recover else
+                       "The previous local commits are already reachable from a remote; "
+                       "verify with `git log` / `git status` instead of fetching a bundle. "))
             block = (
                 "\n\n[grape runtime] NOTE: the worktree for this issue was reset at "
                 f"{record.get('archived_at', '?')} (reason: {record.get('reset_reason', '?')}). "
                 "Do NOT assume the previous local implementation is still in the worktree. "
-                f"Unpushed work was archived to: {record.get('bundle_path', '?')} "
-                f"(unpushed commits: {record.get('unpushed_count', '?')}). "
-                "If the previous round committed locally and only the push was blocked, "
+                + _archived_line
+                + "If the previous round committed locally and only the push was blocked, "
                 f"retry the push first: {_push_retry}. "
-                "Otherwise recover with: git fetch <bundle_path> && git reset --hard FETCH_HEAD "
-                "ONLY IF the current worktree has no local changes of this run; never "
-                "run reset --hard while this run has uncommitted or untracked work - "
-                "keep the current implementation and rebuild on top of it instead. "
                 "(env GRAPE_WORKTREE_RESET_INFO carries the full machine-readable record; "
                 "this notice is delivered once per reset record.) "
                 "Machine-readable context: "
