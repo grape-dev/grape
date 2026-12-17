@@ -175,8 +175,14 @@ services:
     ports:
       - "80:80"
     volumes:
-      # 四进程分流配置（upstream 指向 compose 服务名）
-      - ./nginx-grape-compose.conf:/etc/nginx/conf.d/grape.conf:ro
+      # 四进程分流配置（upstream 指向 compose 服务名）。
+      # 挂载目标故意取 `default.conf`：nginx:alpine 镜像自带 /etc/nginx/conf.d/default.conf
+      # （欢迎页，listen 80 + server_name localhost）。若按原名挂成 grape.conf，则
+      # conf.d/*.conf 按字母序 include，default.conf(d) 排在 grape.conf(g) 之前成为
+      # 「默认 server」，把 listen 80 的请求全劫走 → 访问首页只吐 nginx 欢迎页、
+      # 且健康检查 wget /api/health 落在 default.conf 上 404 → 容器永远 unhealthy。
+      # 用 default.conf 覆盖欢迎页后，grape 分流配置是唯一 server 块，诉求/探活才走得通。
+      - ./nginx-grape-compose.conf:/etc/nginx/conf.d/default.conf:ro
       # Issue #3847：grape.conf 内 include 的公共片段必须一并挂进容器，否则 nginx
       # 启动即 [emerg] open() failed（include 路径相对 prefix /etc/nginx 解析）。
       # 只能逐个挂载 .inc：整目录挂载会把 nginx-grape*.conf 一并纳入 conf.d/*.conf

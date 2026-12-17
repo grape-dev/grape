@@ -235,7 +235,7 @@ class TestTC63DockerCompose:
         d = self._compose()
         s = d["services"]["nginx"]
         assert "80:80" in s["ports"]
-        assert "./nginx-grape-compose.conf:/etc/nginx/conf.d/grape.conf:ro" in s["volumes"]
+        assert "./nginx-grape-compose.conf:/etc/nginx/conf.d/default.conf:ro" in s["volumes"]
         assert set(s["depends_on"]) == {
             "grape-server", "grape-event-server", "grape-worker-server", "grape-insight-server",
         }
