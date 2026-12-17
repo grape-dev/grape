@@ -4,9 +4,13 @@ import os
 
 import logging
 
+import math
+
 import re
 
 import shutil
+
+import time
 
 import uuid
 
@@ -621,9 +625,123 @@ def _scan_materialized_skills(skill_dir: str) -> list:
 # 消除跨 ~500 行的魔法字符串隐式耦合；缺失时调用方显式降级放行 + 告警）。
 SKILL_CONSISTENCY_KEY = "_skill_consistency"
 
+# Issue #6862：绑定技能落盘与判定可见性之间有窗口——物化（OBS 解压 / copytree）与
+# 执行前校验并行时，校验读到的是物化前的目录快照，于是「绑定未物化 + 缓存持有异名
+# 技能」被判成立而整单拒跑，随后技能又落盘（事后工位两者并存）。判定前先做有界等待，
+# 把窗口内的竞态收敛为「等到即通过」；上限内等不到才按真异常拒跑。
+VERIFY_WAIT_ENV = "GRAPE_SKILL_VERIFY_WAIT_SEC"
+VERIFY_BACKOFF_ENV = "GRAPE_SKILL_VERIFY_BACKOFF_SEC"
+_VERIFY_WAIT_DEFAULT = 3.0
+_VERIFY_BACKOFF_DEFAULT = 0.2
+# 误配保护：等待预算留 30s 上限，避免把执行前校验拖成分钟级阻塞。
+_VERIFY_WAIT_MAX = 30.0
+_VERIFY_BACKOFF_MAX = 2.0
+
+def _verify_env_float(name: str, default: float, upper: float | None = None) -> float:
+    try:
+        _v = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        _v = float(default)
+    # NaN/inf 能通过 float() 但会让 deadline 比较恒 False → 等待循环永不退出；按误配回落默认。
+    if not math.isfinite(_v):
+        _v = float(default)
+    if _v < 0:
+        _v = 0.0
+    if upper is not None and _v > upper:
+        _v = upper
+    return _v
+
+def verify_wait_budget() -> float:
+    return _verify_env_float(VERIFY_WAIT_ENV, _VERIFY_WAIT_DEFAULT, _VERIFY_WAIT_MAX)
+
+def verify_backoff_interval() -> float:
+    return max(0.02, _verify_env_float(VERIFY_BACKOFF_ENV, _VERIFY_BACKOFF_DEFAULT,
+                                      _VERIFY_BACKOFF_MAX))
+
+def _skills_dir_signature(skill_dir: str) -> str:
+    """技能根目录当前条目指纹；等待期间指纹变化 = 物化确实在推进（失败类别据此区分）。"""
+    try:
+        return ",".join(sorted(os.listdir(skill_dir)))
+    except Exception:
+        return ""
+
+def _wait_for_bound_skill(skill_dir: str, bound: str,
+                          budget: float | None = None) -> dict:
+    """有界等待 ``<skill_dir>/<bound>/SKILL.md`` 出现。
+
+    budget 为 None 时取 ``GRAPE_SKILL_VERIFY_WAIT_SEC``（默认 3s）；每轮按
+    ``GRAPE_SKILL_VERIFY_BACKOFF_SEC`` 起始间隔倍增重探（上限 0.5s），不越过 deadline。
+    返回 found/attempts（重探次数，正常路径不等待即 0）/waited_sec/progressed。
+
+    等待是阻塞自旋，只在「绑定未落盘」这条异常路径上发生，耗时以 budget 为上界：调用方
+    可能是 worker 的事件循环，正常路径（绑定已落盘）一次都不进入这里。
+    """
+    _budget = verify_wait_budget() if budget is None else max(0.0, float(budget))
+    out = {"found": os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")),
+           "attempts": 0, "waited_sec": 0.0, "progressed": False}
+    if out["found"] or _budget <= 0:
+        return out
+    _t0 = time.monotonic()
+    _deadline = _t0 + _budget
+    _interval = verify_backoff_interval()
+    _sig = _skills_dir_signature(skill_dir)
+    while True:
+        _remaining = _deadline - time.monotonic()
+        if _remaining <= 0:
+            break
+        time.sleep(min(_interval, _remaining))
+        out["attempts"] += 1
+        if os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")):
+            out["found"] = True
+            break
+        _sig_now = _skills_dir_signature(skill_dir)
+        if _sig_now != _sig:
+            out["progressed"] = True
+            _sig = _sig_now
+        _interval = min(_interval * 2, 0.5)
+    out["waited_sec"] = round(time.monotonic() - _t0, 3)
+    return out
+
+def _with_skill_diagnostics(sv: dict, skill_dir: str, bound: str,
+                            progressed: bool = False,
+                            elsewhere: bool = False) -> dict:
+    """补拒跑现场事实：期望目录绝对路径 / 实际目录内容 / 判定时刻 / 失败类别。
+
+    类别只陈述可观测的时序事实，不推断原因：等待期间目录指纹有推进 → ``materializing``
+    （物化在跑但未落完）；目录已持有其它技能而全程无变化 → ``materialized_elsewhere``
+    （绑定技能的落点在别处）；都没有 → ``not_materialized``（始终没有落盘动作）。
+    """
+    from datetime import datetime, timezone
+    sv["expected_dir"] = os.path.abspath(os.path.join(skill_dir, bound))
+    sv["contents"] = _scan_materialized_skills(skill_dir)
+    sv["checked_at"] = datetime.now(timezone.utc).isoformat()
+    if progressed:
+        sv["category"] = "materializing"
+    elif elsewhere or sv["contents"]:
+        sv["category"] = "materialized_elsewhere"
+    else:
+        sv["category"] = "not_materialized"
+    return sv
+
 def skill_mismatch_error(sv: dict) -> str:
     _reason = (sv or {}).get("reason") or "skill consistency check failed"
-    return f"[skill_mismatch] {_reason}"
+    msg = f"[skill_mismatch] {_reason}"
+    # Issue #6862：拒跑现场自重述 reason 的对象名升级为可定位事实——期望目录（绝对路径）
+    # /实际目录内容/失败类别/判定时刻/等待重探次数；缺字段时保持原样，不虚构。
+    _diag: list = []
+    if (sv or {}).get("expected_dir"):
+        _diag.append(f"expected_dir={sv['expected_dir']}")
+    if "contents" in (sv or {}):
+        _diag.append(f"actual_contents=[{', '.join(sv.get('contents') or [])}]")
+    if (sv or {}).get("category"):
+        _diag.append(f"category={sv['category']}")
+    if (sv or {}).get("checked_at"):
+        _diag.append(f"checked_at={sv['checked_at']}")
+    if (sv or {}).get("retries"):
+        _diag.append(f"retries={sv['retries']}")
+    if not _diag:
+        return msg
+    return msg + "\n  " + " ".join(_diag)
 
 def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                              skill_fallback: dict | None = None,
@@ -634,7 +752,8 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
     if _origin not in ("context_named", "explicit"):
         _origin = ""
     result = {"ok": True, "bound": bound, "actual": bound,
-              "source": _origin or "bound", "reason": "", "local_cache": []}
+              "source": _origin or "bound", "reason": "", "local_cache": [],
+              "retries": 0, "waited_sec": 0.0}
     if not bound:
         result.update({"actual": "", "source": "unbound",
                        "reason": "no bound skill; engine local cache may apply as fallback"})
@@ -648,6 +767,18 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
         _chk = check_skill_consistency(bound, _fb_name, declared=True)
         result.update({"actual": _fb_name, "source": "declared_fallback",
                        "ok": _chk["ok"], "reason": _chk["detail"]})
+        return result
+    # Issue #6862：绑定未落盘且无明示回退时，先在预算内等它落盘（物化在跑、判定先到）。
+    # 明示回退已成立的分支不等——那场景绑定技能本就不该出现，等待只会白拖。
+    _wait = _wait_for_bound_skill(skill_dir, bound)
+    result["retries"] = _wait["attempts"]
+    result["waited_sec"] = _wait["waited_sec"]
+    if _wait["found"]:
+        # 最终来源就是「物化完成」，与判前即已落盘的 bound/origin 语义区分开：这条
+        # 结论本身要告诉下游本次是通过等待窗口内的落盘才通过的。
+        result.update({"source": "materialized",
+                       "reason": (f"bound skill materialized after bounded wait "
+                                  f"({_wait['attempts']} retries, {_wait['waited_sec']}s)")})
         return result
     # 引擎原生缓存（extra_scan_dirs）：绑定同名技能存在 → 引擎按绑定名加载，内容一致
     _extra = [d for d in (extra_scan_dirs or []) if d and os.path.isdir(d)]
@@ -664,7 +795,8 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   f"refusing execution to prevent silent wrong-skill run "
                                   f"(Issue #887)"),
                        "local_cache": _others})
-        return result
+        return _with_skill_diagnostics(result, skill_dir, bound,
+                                       progressed=_wait["progressed"])
     if os.path.isfile(os.path.join(skill_dir, bound, FALLBACK_FILENAME)):
         result.update({"source": "degraded_recovery",
                        "reason": ("bound skill not materialized; FALLBACK.md instructs "
@@ -688,11 +820,13 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   f"[{', '.join(_extra_others[:5])}]; refusing execution "
                                   f"to prevent silent wrong-skill run (Issue #887)"),
                        "local_cache": _extra_others[:10]})
-        return result
+        return _with_skill_diagnostics(result, skill_dir, bound,
+                                       progressed=_wait["progressed"], elsewhere=True)
     result.update({"source": "missing",
                    "reason": "bound skill not materialized and no local cache content; "
                              "prompt instructs authoritative fetch"})
-    return result
+    return _with_skill_diagnostics(result, skill_dir, bound,
+                                   progressed=_wait["progressed"])
 
 def verify_skill_execution_consistency(skill_name: str, skill_dir: str,
                                        skill_fallback: dict | None = None,

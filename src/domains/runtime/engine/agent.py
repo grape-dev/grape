@@ -3954,7 +3954,24 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                             log.warning(f"[skill] task {tid}: self-heal failed for '{_b}': {_hr}")
                 except Exception as _he:  # noqa: BLE001
                     log.warning(f"[skill] task {tid}: self-heal attempt raised: {_he}")
-            if not _healed:
+            if _healed:
+                # Issue #6862：自愈后重判定——来源与重试次数以重物化后的事实为准，
+                # 不让失败判定（ok=False）留在任务日志与拒跑诊断里。
+                _sv = verify_skill_execution_consistency(
+                    task.get("skill") or "", skill_dir, task.get("skill_fallback") or None,
+                    extra_scan_dirs=_extra_dirs,
+                    skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
+                _sv["source"] = "rematerialized"
+                _sv["retries"] = int(_sv.get("retries") or 0) + 1
+                try:
+                    await client.report_messages(tid, [build_skill_source_message(
+                        _sv.get("bound", ""), _sv.get("actual", ""), _sv.get("source", ""),
+                        ok=_sv.get("ok", True), reason=_sv.get("reason", ""),
+                        source_info=_mm.get("source") or None,
+                        drift=_mm.get("drift") or None)])
+                except Exception as _rme2:
+                    log.warning(f"task {tid}: skill source log report failed: {_rme2}")
+            if not _sv.get("ok"):
                 _err = skill_mismatch_error(_sv)
                 log.error(f"[skill] task {tid} refused to execute: {_err}")
                 try:
