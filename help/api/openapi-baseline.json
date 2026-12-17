@@ -44053,8 +44053,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "20d630cf2",
-  "x-generated-at": "2026-12-17T06:30:36.417609+00:00",
-  "change_reason": "rebase onto dev tip 2ba5e7e8 (queue-triage + pr-note dedupe); org context snapshot endpoints retained",
-  "updated_at": "2026-12-17T06:31:05.019476+00:00"
+  "x-source-commit": "0ea7440f1",
+  "x-generated-at": "2026-12-17T07:09:52.786412+00:00",
+  "change_reason": "regenerate all three contract artifacts at the same head after the rebase",
+  "updated_at": "2026-12-17T07:10:20.968474+00:00"
 }
