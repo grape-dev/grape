@@ -1,7 +1,9 @@
 """事件作用域 403 的可判别原因（Issue #7405）。
 
-四个读入口（detail / events / pipeline / status）的 403 都从这里取 reason，
-避免各写一份判定而漂移——reason 只增判别字段，不放宽任何既有拒绝。
+凡是会话 token 越出允许集而被拒绝的读入口，其 403 reason 都从这里派生
+（issues 组的 detail/events/pipeline/status、PR 诊断与处置、仓级事件列表），
+避免各写一份判定而漂移。reason 只描述拒绝的原因，不决定放行——放行判据与
+fail-closed 由各入口自己持有的作用域出口负责。
 
 三分支：
 
@@ -118,7 +120,7 @@ def derive_deny_reason(repo_key: str) -> str:
 
 
 def deny_fields(repo_key: str, *, message: str = "") -> dict:
-    """403 detail 的判别字段（四入口共用，字段名与 git-repo 层 ``_deny_detail`` 对齐）。"""
+    """403 detail 的判别字段（各读入口共用，字段名与 git-repo 层 ``_deny_detail`` 对齐）。"""
     bare = repo_of(repo_key) or str(repo_key or "")
     reason = derive_deny_reason(repo_key)
     _msg = message or _MESSAGES.get(reason) or "会话 token 无权访问该仓库事件"
