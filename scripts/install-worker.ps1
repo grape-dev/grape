@@ -619,11 +619,47 @@ if (Test-Path $EnvFile) {
     }
 }
 
+# >>> mc-derive-ps1:begin（tests/deploy/check_issue_4515_ps1_derive.ps1 抽取本段执行，勿改标记）
 # Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
 # 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
 # 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
 # 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
 $LegacyMaxConcurrentDefault = 20
+$MaxConcurrentCap = 20
+function Resolve-WorkerMaxConcurrent {
+    # 输出「并发值 + 来源（explicit|derived）」，判据与 install-worker.sh 的
+    # _derive_max_concurrent 同口径。TotalMemoryBytes 为 0 = 读不到宿主内存，回退上限。
+    param(
+        [string]$EnvValue = $null,
+        [string]$OldValue = $null,
+        [string]$OldSource = $null,
+        [long]$TotalMemoryBytes = 0
+    )
+    $max = $null
+    $envNum = 0L
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
+        $max = $envNum
+    } else {
+        $oldNum = 0L
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
+                -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
+            $max = $oldNum
+        }
+    }
+    if ($null -ne $max) {
+        return [pscustomobject]@{ Value = $max; Source = 'explicit' }
+    }
+    if ($TotalMemoryBytes -gt 0) {
+        $max = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        if ($max -lt 1) { $max = 1 }
+        if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+    } else {
+        $max = $MaxConcurrentCap
+    }
+    return [pscustomobject]@{ Value = $max; Source = 'derived' }
+}
+# <<< mc-derive-ps1:end
+
 $OldMaxValue = $null
 $OldMaxSource = $null
 if (Test-Path $EnvFile) {
@@ -632,28 +668,18 @@ if (Test-Path $EnvFile) {
         if (-not $OldMaxSource -and $line -match '^RUNTIME_MAX_CONCURRENT_SOURCE=(\w+)\s*$') { $OldMaxSource = $Matches[1] }
     }
 }
-$MaxConcurrent = $null
-$envMax = $env:RUNTIME_MAX_CONCURRENT_TASKS
-if ($envMax -match '^\d+$' -and [int]$envMax -ge 1) {
-    $MaxConcurrent = [int]$envMax
-} elseif ($OldMaxValue -match '^\d+$' -and [int]$OldMaxValue -ge 1 `
-        -and ($OldMaxSource -eq 'explicit' -or ((-not $OldMaxSource) -and [int]$OldMaxValue -ne $LegacyMaxConcurrentDefault))) {
-    $MaxConcurrent = [int]$OldMaxValue
+$TotalMemoryBytes = 0
+try {
+    $TotalMemoryBytes = [long](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+} catch {
+    $TotalMemoryBytes = 0
 }
-$MaxConcurrentSource = 'explicit'
-if ($null -eq $MaxConcurrent) {
-    $MaxConcurrentSource = 'derived'
-    try {
-        $TotalMemoryBytes = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
-        $MaxConcurrent = [math]::Floor($TotalMemoryBytes / 1.5GB)
-        if ($MaxConcurrent -lt 1) { $MaxConcurrent = 1 }
-        if ($MaxConcurrent -gt 20) { $MaxConcurrent = 20 }
-    } catch {
-        $MaxConcurrent = 20
-    }
-    if ($OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
-        Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
-    }
+$mc = Resolve-WorkerMaxConcurrent -EnvValue $env:RUNTIME_MAX_CONCURRENT_TASKS -OldValue $OldMaxValue `
+    -OldSource $OldMaxSource -TotalMemoryBytes $TotalMemoryBytes
+$MaxConcurrent = $mc.Value
+$MaxConcurrentSource = $mc.Source
+if ($MaxConcurrentSource -eq 'derived' -and $OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
+    Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
 }
 
 $envContent = @"

@@ -1,11 +1,13 @@
 """Issue #4515：部署侧契约——安装器按内存推导并发（含旧默认迁移）、cgroup 上限、节点预警。"""
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 import pytest
+import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -17,6 +19,7 @@ from src.domains.runtime.engine.concurrency import (  # noqa: E402
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 SH = os.path.join(ROOT, "scripts", "install-worker.sh")
 PS1 = os.path.join(ROOT, "scripts", "install-worker.ps1")
+PS1_CHECK = os.path.join(ROOT, "tests", "deploy", "check_issue_4515_ps1_derive.ps1")
 UNIT = os.path.join(ROOT, "deploy", "systemd", "grape-worker-server.service")
 ALERTS = os.path.join(ROOT, "deploy", "alerts.yml")
 
@@ -89,11 +92,18 @@ class TestInstallScriptDerivation:
     def test_env_override_wins(self):
         assert _sh_resolve(mem_kb=8 * GIB_KIB, old_value=20, env_value=3) == "3 explicit"
 
-    def test_ps1_applies_the_same_legacy_default_rule(self):
-        text = _read(PS1)
-        assert "$LegacyMaxConcurrentDefault = 20" in text
-        assert "$OldMaxSource -eq 'explicit'" in text
-        assert "RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource" in text
+    def test_ps1_derivation_runs_the_same_cases(self):
+        """ps1 推导段在 PowerShell 里实跑（与 shell 同一组场景）。
+
+        ps1 无法 import 引擎模块，行为只能从真实安装脚本里抽段执行；pwsh 不可用的
+        环境跳过（Windows CI job 仍会跑同一份 harness），不得用子串断言替代。
+        """
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        if not pwsh:
+            pytest.skip("pwsh 不可用：ps1 推导行为用例由 Windows CI step 执行同一 harness")
+        r = subprocess.run([pwsh, "-NoProfile", "-File", PS1_CHECK],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
 
 
 class TestDerivationConstantsMatchEngineModule:
@@ -107,6 +117,7 @@ class TestDerivationConstantsMatchEngineModule:
     def test_ps1_constants(self):
         text = _read(PS1)
         assert f"$LegacyMaxConcurrentDefault = {MAX_CONCURRENT_CAP}" in text
+        assert f"$MaxConcurrentCap = {MAX_CONCURRENT_CAP}" in text
         assert f"{BYTES_PER_SLOT / 1024 ** 3:g}GB" in text
 
 
@@ -125,9 +136,24 @@ class TestWorkerMemoryBoundaries:
 
 
 class TestNodeAlerts:
-    def test_node_alerts_present(self):
-        text = _read(ALERTS)
-        assert "alert: GrapeNodeMemAvailableLow" in text
-        assert "alert: GrapeNodeExporterScrapeSlow" in text
-        assert "node_memory_MemAvailable_bytes" in text
-        assert "scrape_duration_seconds" in text
+    """按 yaml 规则逐条断言：改阈值/时长/严重级都必须让用例变红。"""
+
+    @staticmethod
+    def _rules():
+        doc = yaml.safe_load(_read(ALERTS))
+        return {rule["alert"]: rule for group in doc.get("groups", [])
+                for rule in group.get("rules", []) if rule.get("alert")}
+
+    def test_mem_available_low_rule(self):
+        rule = self._rules()["GrapeNodeMemAvailableLow"]
+        assert "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes" in rule["expr"]
+        assert "< 0.05" in rule["expr"]
+        assert rule["for"] == "10m"
+        assert rule["labels"]["severity"] == "warning"
+
+    def test_node_exporter_scrape_slow_rule(self):
+        rule = self._rules()["GrapeNodeExporterScrapeSlow"]
+        assert "scrape_duration_seconds" in rule["expr"]
+        assert ">= 10" in rule["expr"]
+        assert rule["for"] == "5m"
+        assert rule["labels"]["severity"] == "warning"

@@ -1644,9 +1644,11 @@ jobs:
 
       - name: "Worker concurrency derived from host memory (issue #4515)"
         # 本 workflow 逐文件列举 pytest step、无目录兜底：并发推导边界、旧安装器写死
-        # 的 20 在升级/重装时是否被按内存重推、注册落库（manual 优先、云引擎不覆盖）、
-        # 安装器与引擎模块的槽宽/上限同值、安装器 unit 的 cgroup 上限——任一回归都
-        # 只在开发者本机变红，而本单救援的正是存量小内存节点。
+        # 的 20 在升级/重装时是否被按内存重推、注册落库（manual 优先、云引擎容量不被
+        # 本机推导值改写）、安装器与引擎模块的槽宽/上限同值、安装器 unit 的 cgroup
+        # 上限与两条节点告警规则——任一回归都只在开发者本机变红，而本单救援的正是
+        # 存量小内存节点。ps1 侧推导在 windows-smoke job 实跑（同一份推导段）；
+        # 升级子进程不携带继承并发值的守卫在 test_worker_auto_upgrade.py（本 job 已登记）。
         run: |
           python -m pytest -q tests/runtime/test_issue_4515_concurrency.py \
                             tests/runtime/test_issue_4515_register_max_concurrent.py \
