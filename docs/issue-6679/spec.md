@@ -59,5 +59,5 @@ SQLite 接受字面量默认值，故单库不受影响，仅 MySQL fresh 3DB �
 - [x] 排队一次安装任务不报 1364；
 - [x] 存量库（旧翻译建表）升级后省列 INSERT 不报 1364（迁移回填）；
 - [x] SQLite 单库零回归；
-- [x] MySQL fresh-schema / 存量升级门禁用例（8.0.46 实跑 8 passed）；
-- [x] 版本分流覆盖 MySQL 8.0.46 与判定级旧版本/MariaDB 矩阵（实例级旧版演练未备）。
+- [x] MySQL fresh-schema / 存量升级门禁用例（8.0.46 实跑 8 passed；发行版串解析修复后本会话无 MySQL 实例，未复跑）；
+- [x] 版本分流覆盖 MySQL 8.0.46 与判定级旧版本/MariaDB 矩阵（含 Ubuntu 发行版版本串；实例级旧版演练未备）。

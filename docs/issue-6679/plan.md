@@ -56,8 +56,10 @@ DEFAULT 通过）；MariaDB 10.2.1 起接受字面量形态。形态由握手版
 ## 5. 测试
 
 - `tests/kernel/test_mysql_compat.py`：三种形态的翻译矩阵（expression/literal/strip）、
-  版本判定矩阵（8.0.46/8.0.13/8.0.12/5.7.44/MariaDB 10.11.6/10.1.48/未知）、
-  `ALTER ADD COLUMN` 同口径、数字哨兵按字符串给值。
+  版本判定矩阵（8.0.46/8.0.13/8.0.12/5.7.44/MariaDB 10.11.6/10.1.48/未知，另含
+  `8.0.46-0ubuntu0.22.04.4`、`8.0.36-0ubuntu0.22.04.1` 等发行版版本串）、
+  `ALTER ADD COLUMN` 同口径、数字哨兵按字符串给值。版本号只取字符串首段（MariaDB 先剥
+  `5.5.5-` 兼容前缀），避免把发行版后缀里的 `0.22.04` 当成版本号。
 - `tests/api/test_issue_6679_mysql_install_pool_defaults.py`（`GRAPE_GATE_TEST=1`）：
   fresh 建表带默认值 + 省略/显式列 INSERT；存量库（strip 形态建表）复现 1364 → 自检报漂移
   → 迁移回填 → 省列 INSERT 成功 → 二次运行幂等。
@@ -70,7 +72,9 @@ DEFAULT 通过）；MariaDB 10.2.1 起接受字面量形态。形态由握手版
 - 存量库：strip 形态建表 → 省列 INSERT 1364 → 自检报出 14 列 → 迁移回填 → 省列 INSERT
   成功且 `platform='devbox'` → 自检为空。
 - 门禁用例：`GRAPE_GATE_TEST=1 ... pytest tests/api/test_issue_6679_mysql_install_pool_defaults.py`
-  → 8 passed。
+  → 8 passed @ 8.0.46。发行版版本串 `8.0.46-0ubuntu0.22.04.4` 曾被旧解析误判为 strip，
+  修复后单测矩阵判定为 expression，`translate_sql` 复现为
+  `x TEXT NOT NULL DEFAULT ('a')`、`y TEXT DEFAULT ('0')`；本会话无 MySQL 实例，门禁未复跑。
 
 ## 7. 残余风险
 
