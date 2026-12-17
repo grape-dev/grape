@@ -95,3 +95,34 @@ def test_entries_keep_their_original_fields(ops_client):
         assert e["component"] == "devops-bot"
         assert e["source"] == "主控"
         assert "count" not in e, "非同组重复的单条告警不该被加计数"
+
+
+def test_group_cap_keeps_unique_alerts_visible(tmp_path, monkeypatch):
+    """组数封顶后仍返回每条唯一告警：封顶限的是分组状态，不是告警条数。"""
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    import src.kernel.config as _cfg
+    from src.domains.insight.routes import dashboard as dash
+
+    # 消息必须逐条不同——指纹会把数字折叠成占位符，用字母后缀保唯一
+    unique = ["unique alarm " + chr(97 + i % 26) + chr(97 + (i // 26) % 26)
+              + chr(97 + (i // 676) % 26) for i in range(dash._ERRLOG_MAX_GROUPS + 50)]
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    with open(logs / "devops-bot.log", "w", encoding="utf-8") as f:
+        for i, msg in enumerate(unique):
+            f.write(json.dumps({"ts": f"2026-12-02T03:{i // 60:02d}:{i % 60:02d}.000Z",
+                                "level": "ERROR", "component": "devops-bot",
+                                "message": msg, "request_id": "-"}) + "\n")
+
+    monkeypatch.setattr(_cfg, "LOG_DIR", str(logs))
+    app.dependency_overrides[require_org_member] = lambda: {
+        "id": 5291, "username": "ops-user", "org_id": 0, "org_role": "owner"}
+    try:
+        body = TestClient(app).get("/api/dashboard/ops/error-logs",
+                                   params={"limit": len(unique)}).json()
+    finally:
+        app.dependency_overrides.pop(require_org_member, None)
+
+    assert body["count"] == len(unique), (body["count"], len(unique))
+    assert {e["message"] for e in body["entries"]} == set(unique)
