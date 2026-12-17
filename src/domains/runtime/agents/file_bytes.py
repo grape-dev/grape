@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import os
 import stat
-import tempfile
 
 #: Tail characters that a write may change without changing the content a
 #: reader sees; anything outside this set counts as a content change.
@@ -65,15 +64,21 @@ def _read_bytes(path: str) -> bytes | None:
         return None
 
 
-def _new_file_mode() -> int:
-    """Permission bits a plain ``open()`` would give a new file.
+def _open_temp(directory: str) -> tuple[int, str]:
+    """Create a fresh temp file whose mode the kernel derives from the umask.
 
-    ``os.umask`` is the only way to read the process mask; it is restored
-    immediately, so the value is the one a create in this process would see.
+    ``O_CREAT|O_EXCL`` lets the kernel apply the process umask to ``0o666``, so
+    a new file lands on the same bits a plain ``open()`` would give it without
+    reading or writing the process-wide mask. ``O_EXCL`` makes a guessed name
+    fail rather than reuse a path a symlink already occupies.
     """
-    mask = os.umask(0)
-    os.umask(mask)
-    return 0o666 & ~mask
+    while True:
+        name = os.path.join(directory, f".fs-write-{os.urandom(8).hex()}.tmp")
+        try:
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        except FileExistsError:
+            continue
+        return fd, name
 
 
 def _atomic_write_bytes(path: str, data: bytes) -> None:
@@ -91,19 +96,23 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
     try:
         info = os.stat(target)
     except OSError:
-        mode, linked = _new_file_mode(), False
+        mode, linked = None, False
     else:
         mode, linked = stat.S_IMODE(info.st_mode), info.st_nlink > 1
     if linked:
+        # The inode is shared, so it must be edited rather than replaced; a
+        # crash mid-write leaves the file partially updated and there is no
+        # way to swap in new bytes without detaching the other names.
         with open(target, "r+b") as f:
             f.write(data)
             f.truncate()
         return
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".fs-write-", suffix=".tmp")
+    fd, tmp = _open_temp(directory)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        os.chmod(tmp, mode)
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
         with contextlib.suppress(OSError):
