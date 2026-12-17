@@ -1924,7 +1924,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
 
     # PR 订阅场景提示
     if evt.get("_pr_sub_scene_id"):
-        parts.append(f"\n{PR_REVIEW_TASK_TITLE}\nThis task comes from a PR subscription scene:"
+        parts.append(f"\n{PR_REVIEW_TASK_TITLE}\n{PR_SUB_PROMPT_CONTRIBUTION}:"
                      f" the PR has no linked Issue. Review the changes of PR #{number} and"
                      f" post the result as a PR comment.")
 
