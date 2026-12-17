@@ -1503,7 +1503,9 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                 total = sum(int(r.get("cnt") or 0) for r in rows)
                 if total <= _policy.JOINT_HTTP_5XX_THRESHOLD:
                     continue
-                head = max(rows, key=lambda r: (int(r.get("cnt") or 0), str(r.get("service") or "")))
+                # 首个上游取桶内计数最大者、并列取上游名升序首行：与联合段同一排序，
+                # 两段才对同一事故算出同一去重键
+                head = min(rows, key=lambda r: (-int(r.get("cnt") or 0), str(r.get("service") or "")))
                 peaks.append({"bucket": bucket, "total": total,
                               "first_upstream": str(head.get("service") or "")})
             peaks.sort(key=lambda p: p["bucket"])
