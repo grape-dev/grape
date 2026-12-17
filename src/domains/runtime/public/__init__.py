@@ -10597,9 +10597,11 @@ def backend_registered(name: str) -> bool:
 # 依赖方向改为 外域 → runtime.public；实现仍只有 runtime.im 一份。
 # 转发体一律函数内 import：runtime.im.* 在加载期会反向引用别域 public，顶层 import 成环。
 #
-# 注：grape_t_channel_installation 归属 mgmt（configs/table_ownership.json），但该表实际
-# 落在 IM 共享域库（GRAPE_IM_DB_NAME 钉库），只有 engine_wiring 的连接解析知道目标库，
-# 因此这里暴露 im_db_connection() 让 mgmt 用同一连接做同库读写，不另起连接猜测库名。
+# 注：grape_t_channel_installation 归属 mgmt（configs/table_ownership.json）。钉库分支
+# （GRAPE_IM_DB_NAME）已删除：engine_wiring 的读/写统一走 mgmt public 的
+# installation_*_any 原语族（连接与拓扑判定单点在 mgmt _any_cursor），写路径经
+# cross_write W2 通道提交幂等意图；im_db_connection() 仅供 IM 域自身连接
+# （游标/outbox 等）。
 
 
 def im_db_connection():

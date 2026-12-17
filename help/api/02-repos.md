@@ -105,6 +105,7 @@
 
 | 出参 | `{"full_name", "webhook_id", "host_warning", "message"}` |
 | 返回 | 200；托管失败不中断，返回 host_warning |
+| 返回（限流，Issue #6160） | **429**，`detail={code:429, error_code:"RATE_LIMITED", retryable:true, retry_after:<秒，默认取上游 Retry-After 原值>, message, host_status, step}`，响应头带 `Retry-After`；文案「操作过于频繁，请 N 分钟后重试」|
 
 ---
 
@@ -171,6 +172,7 @@
 | Path | `{owner}` `{repo}` |
 | 出参 | `{"ok": true, ...}` |
 | 返回 | 200；未托管 404 |
+| 返回（限流，Issue #6160） | **429**（bot 维护者/权限查询限流），`error_code=RATE_LIMITED` + `retryable` + `retry_after`，响应头 `Retry-After`；webhook 查/建阶段限流则返回 `{status:"error", step:"query_webhook"|"create_webhook", retryable:true, retry_after}` |
 
 ---
 
@@ -302,3 +304,24 @@
 | Provider | 由认证 token 的 `repo_key` 前缀派生（gitcode:/github:），不传 provider 参数 |
 | 出参 | `{workspace: "<本地路径>", clone_url: "https://gitcode.com/{owner}/{repo}.git"}` |
 | 返回 | 200 |
+
+
+---
+
+### PUT /api/repos/favorite — 收藏项目（operationId: repos_favorite_add）
+
+> scope：user_only（`grape_` API Key / Web JWT；会话 `tk_` → 403）。账号级偏好写。
+
+| 入参 | `repo_key`（query，`<provider>:<owner>/<repo>`，须为当前用户可见仓库） |
+| 出参 | `{"repo_key": str, "is_favorite": true, "favorite_at": str}` |
+| 返回 | 200（幂等：重复收藏保持原 favorite_at，排序稳定）；400 参数非法；401 / 403（含 `tk_` 会话 token）；404 REPO_NOT_VISIBLE |
+
+---
+
+### DELETE /api/repos/favorite — 取消收藏（operationId: repos_favorite_remove）
+
+> scope：user_only（`grape_` API Key / Web JWT；会话 `tk_` → 403）。账号级偏好写。
+
+| 入参 | `repo_key`（query；上游仓库已消失的既有收藏仍可移除） |
+| 出参 | `{"repo_key": str, "is_favorite": false, "favorite_at": ...}` |
+| 返回 | 200（幂等：未收藏时为 no-op 成功）；400 / 401 / 403 / 404 |
