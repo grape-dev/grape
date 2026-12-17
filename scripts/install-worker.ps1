@@ -619,20 +619,30 @@ if (Test-Path $EnvFile) {
     }
 }
 
-# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20），
-# RUNTIME_MAX_CONCURRENT_TASKS 显式设置（环境或旧 runtime.env）时沿用设置值。
-$MaxConcurrentOverride = $env:RUNTIME_MAX_CONCURRENT_TASKS
-if (-not $MaxConcurrentOverride -and (Test-Path $EnvFile)) {
-    $previousMax = Get-Content $EnvFile -ErrorAction SilentlyContinue |
-        Where-Object { $_ -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$' } |
-        Select-Object -First 1
-    if ($previousMax -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)') {
-        $MaxConcurrentOverride = $Matches[1]
+# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
+# 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
+# 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
+# 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
+$LegacyMaxConcurrentDefault = 20
+$OldMaxValue = $null
+$OldMaxSource = $null
+if (Test-Path $EnvFile) {
+    foreach ($line in (Get-Content $EnvFile -ErrorAction SilentlyContinue)) {
+        if (-not $OldMaxValue -and $line -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$') { $OldMaxValue = $Matches[1] }
+        if (-not $OldMaxSource -and $line -match '^RUNTIME_MAX_CONCURRENT_SOURCE=(\w+)\s*$') { $OldMaxSource = $Matches[1] }
     }
 }
-if ($MaxConcurrentOverride -match '^\d+$' -and [int]$MaxConcurrentOverride -ge 1) {
-    $MaxConcurrent = [int]$MaxConcurrentOverride
-} else {
+$MaxConcurrent = $null
+$envMax = $env:RUNTIME_MAX_CONCURRENT_TASKS
+if ($envMax -match '^\d+$' -and [int]$envMax -ge 1) {
+    $MaxConcurrent = [int]$envMax
+} elseif ($OldMaxValue -match '^\d+$' -and [int]$OldMaxValue -ge 1 `
+        -and ($OldMaxSource -eq 'explicit' -or ((-not $OldMaxSource) -and [int]$OldMaxValue -ne $LegacyMaxConcurrentDefault))) {
+    $MaxConcurrent = [int]$OldMaxValue
+}
+$MaxConcurrentSource = 'explicit'
+if ($null -eq $MaxConcurrent) {
+    $MaxConcurrentSource = 'derived'
     try {
         $TotalMemoryBytes = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
         $MaxConcurrent = [math]::Floor($TotalMemoryBytes / 1.5GB)
@@ -641,6 +651,9 @@ if ($MaxConcurrentOverride -match '^\d+$' -and [int]$MaxConcurrentOverride -ge 1
     } catch {
         $MaxConcurrent = 20
     }
+    if ($OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
+        Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+    }
 }
 
 $envContent = @"
@@ -648,6 +661,7 @@ RUNTIME_TOKEN=$Token
 RUNTIME_SERVER_URL=$Server
 RUNTIME_DEVICE_NAME=$Device
 RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent
+RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).

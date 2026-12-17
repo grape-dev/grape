@@ -1086,31 +1086,59 @@ else
 fi
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
-# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20），
-# RUNTIME_MAX_CONCURRENT_TASKS 显式设置（环境或旧 runtime.env）时沿用设置值。
+# >>> mc-derive:begin（tests/deploy/test_issue_4515_deploy_config.py 抽取本段执行，勿改标记）
+# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
+# 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
+# 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
+# 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
+_MC_LEGACY_DEFAULT=20
+_MC_BYTES_PER_SLOT_KB=1572864          # 1.5 GiB，与 engine/concurrency.py 的 BYTES_PER_SLOT 同值
+_MC_MEMINFO="${_MC_MEMINFO:-/proc/meminfo}"
+_MC_SOURCE_KEY=RUNTIME_MAX_CONCURRENT_SOURCE
 _OLD_MAX_CONCURRENT=""
-if [ -f "$ENV_FILE" ]; then
+_OLD_MC_SOURCE=""
+if [ -f "${ENV_FILE:-/nonexistent}" ]; then
   _OLD_MAX_CONCURRENT="$(grep -m1 '^RUNTIME_MAX_CONCURRENT_TASKS=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+  _OLD_MC_SOURCE="$(grep -m1 "^${_MC_SOURCE_KEY}=" "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
 fi
 _derive_max_concurrent() {
-  _mc_override="${RUNTIME_MAX_CONCURRENT_TASKS:-${_OLD_MAX_CONCURRENT:-}}"
-  case "$_mc_override" in
+  # 输出「<并发> <来源>」，来源 ∈ explicit|derived
+  _mc_env="$(printf '%s' "${RUNTIME_MAX_CONCURRENT_TASKS:-}" | tr -d '[:space:]')"
+  _mc_old="$(printf '%s' "${_OLD_MAX_CONCURRENT:-}" | tr -d '[:space:]')"
+  _mc_old_src="$(printf '%s' "${_OLD_MC_SOURCE:-}" | tr -d '[:space:]')"
+  case "$_mc_env" in
     ''|*[!0-9]*) ;;
-    *) [ "$_mc_override" -ge 1 ] && { printf '%s' "$_mc_override"; return 0; } ;;
+    *) if [ "$_mc_env" -ge 1 ] 2>/dev/null; then printf '%s explicit' "$_mc_env"; return 0; fi ;;
+  esac
+  case "$_mc_old" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$_mc_old_src" = 'explicit' ] \
+         || { [ -z "$_mc_old_src" ] && [ "$_mc_old" -ne "$_MC_LEGACY_DEFAULT" ]; }; then
+        if [ "$_mc_old" -ge 1 ] 2>/dev/null; then printf '%s explicit' "$_mc_old"; return 0; fi
+      fi
+      ;;
   esac
   _mc_kb=""
-  if [ -r /proc/meminfo ]; then
-    _mc_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  if [ -r "$_MC_MEMINFO" ]; then
+    _mc_kb="$(awk '/^MemTotal:/ {print $2; exit}' "$_MC_MEMINFO" 2>/dev/null || true)"
   fi
   case "$_mc_kb" in
-    ''|*[!0-9]*) printf '20'; return 0 ;;
+    ''|*[!0-9]*) printf '%s derived' "$_MC_LEGACY_DEFAULT"; return 0 ;;
   esac
-  _mc=$(( _mc_kb / 1572864 ))   # 1.5 GiB = 1572864 KiB
+  _mc=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
   [ "$_mc" -lt 1 ] && _mc=1
-  [ "$_mc" -gt 20 ] && _mc=20
-  printf '%s' "$_mc"
+  [ "$_mc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc="$_MC_LEGACY_DEFAULT"
+  printf '%s derived' "$_mc"
 }
-MAX_CONCURRENT_TASKS="$(_derive_max_concurrent)"
+# <<< mc-derive:end
+_MC_RESOLVED="$(_derive_max_concurrent)"
+MAX_CONCURRENT_TASKS="${_MC_RESOLVED%% *}"
+MAX_CONCURRENT_SOURCE="${_MC_RESOLVED#* }"
+if [ "$MAX_CONCURRENT_SOURCE" = 'derived' ] && [ -n "$_OLD_MAX_CONCURRENT" ] \
+   && [ "$_OLD_MAX_CONCURRENT" != "$MAX_CONCURRENT_TASKS" ]; then
+  log "Issue #4515: runtime.env max concurrent $_OLD_MAX_CONCURRENT -> $MAX_CONCURRENT_TASKS (derived from host MemTotal; export RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+fi
 # 保留旧文件中「非本脚本管理」的所有行（重装/自动升级不应覆盖本地配置）：
 # ① 读出旧文件中除 6 个 RUNTIME_* 受管键之外的键值行 ② cat 覆盖受管键 ③ 追加回保留行
 # 事故（2026-11-10）：旧逻辑只保留 ^HERMES_CUSTOM，worker 自动升级后
@@ -1119,7 +1147,7 @@ MAX_CONCURRENT_TASKS="$(_derive_max_concurrent)"
 umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
-_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR)='
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR)='
 # [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
@@ -1182,6 +1210,7 @@ RUNTIME_TOKEN=$TOKEN
 RUNTIME_SERVER_URL=$SERVER
 RUNTIME_DEVICE_NAME=$DEVICE
 RUNTIME_MAX_CONCURRENT_TASKS=$MAX_CONCURRENT_TASKS
+RUNTIME_MAX_CONCURRENT_SOURCE=$MAX_CONCURRENT_SOURCE
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 EOF
@@ -1653,6 +1682,11 @@ Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/sbin:/usr/lo
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
 UnsetEnvironment=PYTHONHOME PYTHONPATH
+# Issue #4515：内存压力止于业务 cgroup，不靠 global OOM 随机杀进程。用百分比随宿主
+# 内存伸缩（7.4G 节点 MemoryMax≈5.5G）；固定值在小内存节点上会大于 MemTotal，等于没有约束。
+MemoryAccounting=yes
+MemoryHigh=70%
+MemoryMax=75%
 EnvironmentFile=$ENV_FILE
 ${_UNIT_FACT_ENV}
 
