@@ -962,6 +962,13 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
     if not result:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})
 
+    try:
+        from src.domains.authz.service import upsert_subject
+        upsert_subject(f"key:{result['id']}", kind="service",
+                       accountable=str(user.get("id") or ""), origin="user")
+    except Exception as exc:
+        log.warning(f"API key subject upsert failed: id={result.get('id')} err={exc}")
+
     log.info(f"API key created: user={user['username']} id={result['id']} name={name}")
     return {
         "id": result["id"],
@@ -1000,6 +1007,12 @@ def revoke_api_key(key_id: int, user: dict = Depends(require_no_session_token)):
     ok = revoke_api_token(user["id"], key_id)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "API Key 不存在或已吊销"})
+
+    try:
+        from src.domains.authz.service import set_subject_status
+        set_subject_status(f"key:{key_id}", "disabled")
+    except Exception as exc:
+        log.warning(f"API key subject disable failed: id={key_id} err={exc}")
 
     log.info(f"API key revoked: user={user['username']} id={key_id}")
     return {"message": "API Key 已吊销，立即失效"}
