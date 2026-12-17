@@ -69,7 +69,7 @@
 | `RUNTIME_CLAIM_MIN_DISK_AVAIL_BYTES` | `2147483648`（2 GiB） | Issue 建议 2 GB；实测一次 coding/QA 任务依赖安装 + 构建峰值在 GB 量级，2 GiB 为「必败」判定下限 |
 | `RUNTIME_CLAIM_MIN_INODE_AVAIL` | `1000` | 事故节点 inode 余量 150 万+（字节级写满），inode 守卫只兜小文件耗尽型，阈值取 1000 防误伤 |
 | `GRAPE_WORKTREE_ARCHIVE_KEEP` | `10` | **已有**开关（#752/#4204 复盘），本 Issue 后为唯一份数保留口径 |
-| `SWEEPER_BUNDLE_MAX_BYTES` | `2147483648`（2 GiB，`0`=关闭） | 单份体积由未推送提交链与未跟踪文件决定（Issue #4745 起 bundle 不再打包整段历史）；归档完成时同值水位先于 sweeper 生效，sweeper 只兜底 |
+| `SWEEPER_BUNDLE_MAX_BYTES` | `2147483648`（2 GiB，`0`=关闭） | 单份归档实测 ~1MB（排除可重建目录后），2 GiB ≈ 2000 份，配合每 issue 10 份足够 |
 | `SWEEPER_BUILD_CACHE_MAX_BYTES` | `2147483648`（2 GiB，`0`=关闭） | bun 编译缓存可重建，超限按条目回收；不再继承「整目录删除」语义 |
 | `SWEEPER_BUILD_CACHE_ROOT` | 空 → `bun_cache_dir()`（`~/.cache/grape/bun-compile`） | 回收根必须是最内层缓存目录；父目录 `~/.cache/grape` 还有其它缓存 |
 

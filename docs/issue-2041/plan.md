@@ -36,7 +36,7 @@
 | 决策点 | 选择 | 理由 |
 |---|---|---|
 | 归档载体 | git bundle（+ 补丁/文件快照）而非 refs/grape-backup | ref 与 worktree 同仓，删除时一并消失不可靠；bundle 独立文件可复制、可 verify、可 fetch |
-| bundle 打包范围 | `git bundle create <path> HEAD --not --remotes`（仅远端不可达提交；Issue #4745） | linked worktree 与主仓共享 refs，`--all` 会把其它 issue 分支与基线一并打包；已推送历史在父仓共享对象库里可取，再次打包只会让每份归档等于仓库历史体积。恢复路径只需 HEAD 链 |
+| bundle 打包范围 | `git bundle create <path> HEAD`（仅 HEAD 链） | linked worktree 与主仓共享 refs，`--all` 会把其它 issue 分支与基线一并打包（体积≈整仓、sweeper 长时间阻塞）；恢复路径只需 HEAD 链 |
 | 未推送判定口径 | 远端分支 SHA 优先（`ls-remote`），本地 ref 链仅兜底 | 平台 push 用 `HEAD:refs/heads/<branch>` 不带 `-u`，worktree 分支 upstream 仍是基线分支；用 `@{upstream}..HEAD` 会把「已推送且干净」误判为有未推送内容，每轮 sweep 都产整仓 bundle 并误注入（与 `remove_issue_worktree_if_pushed` 的 `ls-remote` 口径一致） |
 | 阻断粒度 | 归档成功才放行；失败拒绝删除 | 保清理流程连续性；失败硬阻断才不丢数据（守卫自身异常同判失败） |
 | HEAD 不可解析 | 不早退放行，仍扫 porcelain 判风险；扫描失败则判风险 | 空仓/元数据损坏时原实现 risk=False 直接删除，与同文件「守卫异常视为风险」口径不一致 |
