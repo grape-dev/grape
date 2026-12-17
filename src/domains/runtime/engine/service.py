@@ -6170,27 +6170,55 @@ def _sha_from_code_version(version: str) -> str:
     return ""
 
 
-def build_deploy_state() -> dict:
-    """构建版本核验（Issue #6869）：当前构建可定位的 commit 与期望版本是否一致。
+def _version_key(version: str) -> tuple:
+    """版本串的数值点分键（``g-2026.12.01-abc123`` → ``(2026, 12, 1)``）。
 
-    期望版本由部署侧注入 ``GRAPE_EXPECTED_CODE_VERSION``（与 ``min_code_version``
-    同形）；未注入、或任一侧只有指纹时无法比较，一律报 ``build_unknown``。
+    无数值段的形态（``fp-<指纹>``）返回空元组：指纹无法映射到 commit 先后，
+    不能用来判定「是否已部署」。
+    """
+    return tuple(int(p) for p in str(version or "").replace("-", ".").split(".")
+                 if p.isdigit())
+
+
+def _expected_code_version() -> str:
+    """集群期望版本（部署结论的比较基准）。
+
+    优先显式覆盖 ``GRAPE_EXPECTED_CODE_VERSION``；未注入时取部署脚本在全部集群
+    升级完成后写入的 ``meta.min_code_version``（与 DB 同源，多节点读到同一值）。
+    """
+    _env = (os.environ.get("GRAPE_EXPECTED_CODE_VERSION") or "").strip()
+    if _env:
+        return _env
+    try:
+        from src.api.db_setup import get_min_code_version
+        return str(get_min_code_version() or "").strip()
+    except Exception:  # noqa: BLE001 - 期望版本读取失败按缺失处理，不阻断巡检
+        return ""
+
+
+def build_deploy_state() -> dict:
+    """当前构建相对集群期望版本是否落后（Issue #6869）。
+
+    只按版本串的数值点分前缀比较先后：``deploy_lag`` 仅在「构建版本 < 期望版本」
+    成立——构建比期望新（本地热修/预发）不是「修复未部署」。任一侧缺失或只有
+    指纹时无法定序，报 ``build_unknown``，不猜「未部署」。
     """
     try:
         from src.api.code_version import current_code_version
         _ver = str(current_code_version() or "")
     except Exception:  # noqa: BLE001 - 版本探测失败按缺失处理，不阻断巡检
         _ver = ""
-    _sha = _sha_from_code_version(_ver)
-    _expected = (os.environ.get("GRAPE_EXPECTED_CODE_VERSION") or "").strip()
-    _expected_sha = _sha_from_code_version(_expected)
-    if not _sha or not _expected or not _expected_sha:
+    _expected = _expected_code_version()
+    _ver_key = _version_key(_ver)
+    _expected_key = _version_key(_expected)
+    if not _ver_key or not _expected_key:
         _state = "build_unknown"
-    elif _sha == _expected_sha or _expected == _ver:
-        _state = "deployed"
-    else:
+    elif _ver_key < _expected_key:
         _state = "deploy_lag"
-    return {"state": _state, "version": _ver, "sha": _sha, "expected": _expected}
+    else:
+        _state = "deployed"
+    return {"state": _state, "version": _ver, "sha": _sha_from_code_version(_ver),
+            "expected": _expected}
 
 
 def _deploy_state_hint(deploy: dict) -> str:
@@ -6213,9 +6241,9 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
 
     分桶（Issue #6869）：``unattributed`` 是真正无源的补偿（回归信号）；
     ``lock_aborted`` 已有显式未收敛归因（任务已终态、事件终态写被行锁打断），
-    不是「原始回报丢失」；``deploy_lag`` / ``build_unknown`` 是构建版本核验结论。
-    三类原因必须分别输出——把锁类打断或构建信息不可得报成「修复未部署」，会把
-    排查引向错误方向（生产自检曾因此连续误报）。
+    不是「原始回报丢失」。无源补偿再按部署结论落入且仅落入其中一桶——
+    ``deploy_lag`` 是构建落后于期望、``build_unknown`` 是无法判定，只有前者允许
+    「修复未部署」措辞；四桶互斥，不再把同一批 seq 重复计入两桶。
     """
     _hours = max(1, int(window_hours or CASCADE_AUDIT_WINDOW_HOURS))
     _cutoff = (datetime.now(timezone.utc) - timedelta(hours=_hours)).isoformat()
@@ -6264,11 +6292,15 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
         _SOURCELESS_ALERTED_SEQS.update(_seqs)
     _deploy = build_deploy_state()
     _state = _deploy.get("state") or "build_unknown"
+    # 四桶互斥：未被锁类打断的无源补偿按部署结论归入其中一桶。只有 deploy_lag
+    # 能说明「修复未部署」（构建落后于期望），build_unknown 是判不了，deployed
+    # 下仍无源才是收敛路径的真回归。
+    _unattributed = len(_seqs)
     _buckets = {
-        "unattributed": len(_seqs),
+        "unattributed": _unattributed if _state == "deployed" else 0,
         "lock_aborted": len(_lock_aborted),
-        "deploy_lag": len(_seqs) if _state == "deploy_lag" else 0,
-        "build_unknown": len(_seqs) if _state == "build_unknown" else 0,
+        "deploy_lag": _unattributed if _state == "deploy_lag" else 0,
+        "build_unknown": _unattributed if _state == "build_unknown" else 0,
     }
     if _new_seqs:
         log.error(
@@ -6519,6 +6551,14 @@ def _cascade_retry_decision(event_seq, attempt: int, lock_deadline: float,
     return attempt < attempts, _cascade.atomic_retry_delay(attempt), lock_deadline
 
 
+def _cascade_retry_sleep(event_seq, attempt: int, delay: float, *, what: str) -> None:
+    """锁外退避（Issue #6869 §6）：调用方已回滚并释放 db_lock / 事件行锁。"""
+    log.warning(f"{what}: seq={event_seq} cascade not converged (attempt {attempt}), "
+                f"retry in {delay:.2f}s")
+    if delay > 0:
+        time.sleep(delay)
+
+
 def _cascade_clear_failure(event_seq) -> None:
     """收敛成功/无需收敛 → 清空该 seq 的失败退避状态。"""
     try:
@@ -6553,56 +6593,100 @@ def _event_needs_convergence(cursor, event_seq) -> bool:
         return True
 
 
-def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
-    """把同事务收敛未完成阶段写入 events.failure_info（Issue #5166 AC4）。
+def _write_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
+    """单次写入 ``phase=cascade_converge`` 归因；``failure_info`` 列不存在返回 False。
 
-    重试耗尽后任务终态仍需提交（否则 worker 回报整体丢失、最终被超时判死），
-    但必须让 sweeper / 看板能区分「级联写失败」与「原始回报丢失」：这里落
-    ``phase=cascade_converge`` 与机器可读 ``error_code``，后续收敛路径保留该阶段。
-
-    Issue #6869：调用方持有 db_lock 与事件行锁，所以重试**不 sleep**（锁内等待只会
-    把争用放大）；行锁类失败在同一持锁窗口内立即重试有限次，最终失败升为
-    ``obs_failed{stage=cascade_failure_phase}`` 结构化告警——归因丢失本身就是故障，
-    不能只留一行 warning 让 24h 窗口去猜。
+    异常向上抛给调用方分流：锁类失败可在锁外重试，恒定失败（缺列/错配）不能。
     """
-    _attempts = max(1, _cascade.atomic_retry_attempts())
+    from src.api.event_store import _events_column_exists
+    if not _events_column_exists(cursor, "failure_info"):
+        return False
+    from src.domains.runtime.agents.failure_info import (
+        build_failure_info, failure_info_json, parse_failure_info)
+    row = cursor.execute("SELECT failure_info FROM events WHERE seq=?",
+                         (event_seq,)).fetchone()
+    _prev = parse_failure_info(row[0] if row else None)
+    _info = build_failure_info(
+        error_type="CascadeConvergeError",
+        phase=_cascade.FAILURE_PHASE_CASCADE_CONVERGE,
+        message=(reason or "task terminal committed but event terminal cascade failed"),
+        exit_code=_prev.get("exit_code"),
+        error_code=_cascade.ERROR_CODE_CASCADE_CONVERGE)
+    # 保留既有终态三元组，避免归因写入抹掉 finish_reason/terminal/stalled。
+    for _key in ("finish_reason", "terminal", "stalled"):
+        if _key in _prev:
+            _info[_key] = _prev[_key]
+    cursor.execute("UPDATE events SET failure_info=? WHERE seq=?",
+                   (failure_info_json(_info), event_seq))
+    return True
+
+
+def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
+    """锁内单次尝试写入归因（Issue #6869 §6：单次持锁时长不增加）。
+
+    调用方持有 db_lock 与事件行锁；每次 UPDATE 都可能等满
+    ``innodb_lock_wait_timeout``，锁内重试会把一次持锁成倍拉长且不受墙钟预算约束。
+    行锁类失败在此只记 warning，由调用方提交后走
+    :func:`_persist_cascade_failure_phase_deferred` 在锁外独立事务重试。
+    """
+    try:
+        _ok = _write_cascade_failure_phase(cursor, event_seq, reason=reason)
+    except Exception as _e:  # noqa: BLE001 - 归因写入失败不得拆掉终态提交
+        log.warning(f"_persist_cascade_failure_phase: failed for seq={event_seq}: {_e}")
+        return False
+    if not _ok:
+        _cascade_metrics.observe_failed("unknown_column", stage="cascade_failure_phase")
+        log.warning(f"_persist_cascade_failure_phase: no failure_info column for "
+                    f"seq={event_seq}; attribution not persisted")
+    return _ok
+
+
+def _persist_cascade_failure_phase_deferred(event_seq, *, reason: str = "") -> bool:
+    """锁外补写归因：每次尝试一个独立短事务，按锁类墙钟预算退避后重试。
+
+    调用方的终态事务已提交、db_lock 已释放；补写只占自己的短临界区，退避 sleep
+    在锁外，不延长任何一次持锁。写失败只影响归因字段，不影响任务终态。最终失败
+    升为结构化告警——归因丢失本身就是故障。
+    """
+    _deadline = time.monotonic() + _cascade.lock_retry_total_seconds()
+    _attempt = 0
     _last: BaseException | None = None
-    for _attempt in range(1, _attempts + 1):
-        try:
-            from src.api.event_store import _events_column_exists
-            if not _events_column_exists(cursor, "failure_info"):
-                _cascade_metrics.observe_failed("unknown_column",
-                                               stage="cascade_failure_phase")
-                log.warning(f"_persist_cascade_failure_phase: no failure_info column "
-                            f"for seq={event_seq}; attribution not persisted")
-                return False
-            from src.domains.runtime.agents.failure_info import (
-                build_failure_info, failure_info_json, parse_failure_info)
-            row = cursor.execute("SELECT failure_info FROM events WHERE seq=?",
-                                 (event_seq,)).fetchone()
-            _prev = parse_failure_info(row[0] if row else None)
-            _info = build_failure_info(
-                error_type="CascadeConvergeError",
-                phase=_cascade.FAILURE_PHASE_CASCADE_CONVERGE,
-                message=(reason or "task terminal committed but event terminal cascade failed"),
-                exit_code=_prev.get("exit_code"),
-                error_code=_cascade.ERROR_CODE_CASCADE_CONVERGE)
-            # 保留既有终态三元组，避免归因写入抹掉 finish_reason/terminal/stalled。
-            for _key in ("finish_reason", "terminal", "stalled"):
-                if _key in _prev:
-                    _info[_key] = _prev[_key]
-            cursor.execute("UPDATE events SET failure_info=? WHERE seq=?",
-                           (failure_info_json(_info), event_seq))
-            return True
-        except Exception as _e:  # noqa: BLE001 - 归因写入失败不得拆掉终态提交
-            _last = _e
-            if _attempt < _attempts and _cascade.is_db_lock_error(_e):
-                continue
+    while True:
+        _attempt += 1
+        _exc: BaseException | None = None
+        _ok = False
+        with db_lock:
+            _c = _rt_db.cursor()
+            try:
+                _ok = _write_cascade_failure_phase(_c, event_seq, reason=reason)
+                _rt_db.commit()
+            except Exception as _e:  # noqa: BLE001 - 交由下方按锁类分流
+                _exc = _e
+                try:
+                    _rt_db.rollback()
+                except Exception:  # noqa: BLE001 - 回滚失败不掩盖首个异常
+                    pass
+        if _exc is None:
+            if _ok:
+                return True
+            _cascade_metrics.observe_failed("unknown_column",
+                                            stage="cascade_failure_phase")
+            log.warning(f"_persist_cascade_failure_phase: no failure_info column for "
+                        f"seq={event_seq}; attribution not persisted")
+            return False
+        _last = _exc
+        if not _cascade.is_db_lock_error(_exc):
             break
+        _delay = _cascade.lock_retry_delay(_attempt)
+        if (time.monotonic() + _delay >= _deadline
+                or _attempt >= _cascade.lock_retry_attempts()):
+            break
+        time.sleep(_delay)
     _reason = _cascade_metrics.classify_failure(_last)
     _cascade_metrics.observe_failed(_reason, stage="cascade_failure_phase")
-    log.error(f"_persist_cascade_failure_phase: failed for seq={event_seq} "
-              f"after {_attempt} attempt(s) | reason={_reason} | error={_last}")
+    log.error(f"_persist_cascade_failure_phase: still failing for seq={event_seq} "
+              f"after {_attempt} attempt(s) outside the terminal transaction | "
+              f"reason={_reason} | error={_last}")
     return False
 
 
@@ -6817,19 +6901,26 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         # 事件身上已带 phase=cascade_converge（#5166）；后续收敛若不带它，
         # 结果文案退化成「原始回报丢失」，与真·无源回报混在一起无法分桶。
         _prev_phase = ""
+        _prev_error_code = ""
         if not _real:
             try:
                 from src.domains.runtime.agents.failure_info import parse_failure_info
                 _pf_row = cursor.execute(
                     "SELECT failure_info FROM events WHERE seq=?",
                     (event_seq,)).fetchone()
-                _prev_phase = str(parse_failure_info(
-                    _pf_row[0] if _pf_row else None).get("phase", "") or "")
+                _prev_info = parse_failure_info(_pf_row[0] if _pf_row else None) or {}
+                _prev_phase = str(_prev_info.get("phase", "") or "")
+                _prev_error_code = str(_prev_info.get("error_code", "") or "")
             except Exception:  # noqa: BLE001 - 归因补读失败不阻断收敛
                 _prev_phase = ""
-        _prev_unconverged = _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+                _prev_error_code = ""
+        # 机器码是 phase 之外的独立证据：只落 error_code 的事件同样要进自证分支。
+        _prev_unconverged = (
+            _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+            or _prev_error_code == _cascade.ERROR_CODE_CASCADE_CONVERGE)
         _comp_reason = (failure_phase
-                        or (_prev_phase if _prev_unconverged else "")
+                        or (_cascade.FAILURE_PHASE_CASCADE_CONVERGE
+                            if _prev_unconverged else "")
                         or (str(_orig_stall.get("reason") or ERROR_KIND_NO_PROGRESS_HANG)
                             if _orig_stall.get("stalled") else ""))
         if (not _comp_reason and not _real and _orig_missing
@@ -7239,6 +7330,7 @@ def converge_event_to_task(task_id: str) -> dict:
     _after_row = None
     _retry_exhausted = False
     _lock_deadline = 0.0
+    _phase_pending_reason = ""
     _attempt = 0
     while True:
         _attempt += 1
@@ -7284,12 +7376,13 @@ def converge_event_to_task(task_id: str) -> dict:
                 if _retry:
                     _rollback = True
                 else:
-                    if not _persist_cascade_failure_phase(
-                            c, _seq,
-                            reason=(f"task={task_id} terminal={_task_status} but event "
-                                    f"terminal cascade failed after {_attempt} attempts")):
-                        log.warning(f"converge_event_to_task: failure_phase attribution "
-                                    f"not persisted for seq={_seq}")
+                    _phase_reason = (
+                        f"task={task_id} terminal={_task_status} but event "
+                        f"terminal cascade failed after {_attempt} attempts")
+                    if not _persist_cascade_failure_phase(c, _seq,
+                                                          reason=_phase_reason):
+                        # 锁内只许一次尝试；失败交给提交后的锁外独立事务补写。
+                        _phase_pending_reason = _phase_reason
                     _retry_exhausted = True
             if _rollback:
                 db.rollback()
@@ -7305,9 +7398,9 @@ def converge_event_to_task(task_id: str) -> dict:
                     _after_row = None
                 break
         # 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
-        log.warning(f"converge_event_to_task: seq={_seq} cascade not converged "
-                    f"(attempt {_attempt}), rolled back, retry in {_retry_delay:.2f}s")
-        time.sleep(_retry_delay)
+        _cascade_retry_sleep(_seq, _attempt, _retry_delay, what="converge_event_to_task")
+    if _phase_pending_reason:
+        _persist_cascade_failure_phase_deferred(_seq, reason=_phase_pending_reason)
     _after = (_after_row[0] if _after_row else before)
     # Issue #1667：直接 SQL 收敛终态后补挂排队 drain（旁路兜底）
     if converged:
@@ -7698,6 +7791,7 @@ def _update_task_status_once(task_id, status, **kw):
     _cascaded_seq = 0
     _cascade_retry_exhausted = False
     _cascade_lock_deadline = 0.0
+    _cascade_phase_pending_reason = ""
     row = None
     _attempt = 0
     while True:
@@ -7895,12 +7989,13 @@ def _update_task_status_once(task_id, status, **kw):
                 if _retry:
                     _rollback = True
                 else:
-                    if not _persist_cascade_failure_phase(
-                            c, _event_seq,
-                            reason=(f"task={task_id} terminal={status} but event terminal "
-                                    f"cascade failed after {_attempt} attempts")):
-                        log.warning(f"update_task_status: failure_phase attribution not "
-                                    f"persisted for event {_event_seq} (task {task_id})")
+                    _phase_reason = (
+                        f"task={task_id} terminal={status} but event terminal "
+                        f"cascade failed after {_attempt} attempts")
+                    if not _persist_cascade_failure_phase(c, _event_seq,
+                                                          reason=_phase_reason):
+                        # 锁内只许一次尝试；失败交给提交后的锁外独立事务补写。
+                        _cascade_phase_pending_reason = _phase_reason
                     _cascade_retry_exhausted = True
             if _rollback:
                 _rt_db.rollback()
@@ -7908,10 +8003,11 @@ def _update_task_status_once(task_id, status, **kw):
                 _rt_db.commit()
                 break
         # 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
-        log.warning(
-            f"update_task_status: task {task_id} terminal convergence not atomic "
-            f"(attempt {_attempt}), rolled back, retry in {_retry_delay:.2f}s")
-        time.sleep(_retry_delay)
+        _cascade_retry_sleep(_event_seq or 0, _attempt, _retry_delay,
+                             what=f"update_task_status task={task_id}")
+    if _cascade_phase_pending_reason:
+        _persist_cascade_failure_phase_deferred(
+            _event_seq, reason=_cascade_phase_pending_reason)
     if _cascade_retry_exhausted:
         log.error(f"update_task_status: terminal convergence retries exhausted for task "
                   f"{task_id} (event still active); committed task {status} with "

@@ -202,8 +202,13 @@ def test_sweeper_entry_keeps_attribution_and_is_not_sourceless():
         result_text=row[1], cascade_reason=row[2], failure_info=info) is False
 
 
-def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(caplog):
-    """四桶分列；构建 sha 不可得时报 build_unknown 且文案不含「未部署」。"""
+def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(monkeypatch, caplog):
+    """四桶互斥；构建 sha 不可得时报 build_unknown 且文案不含「未部署」。"""
+    import src.api.db_setup as _db_setup
+
+    monkeypatch.setattr(_db_setup, "get_min_code_version", lambda: "")
+    monkeypatch.setattr("src.api.code_version.current_code_version",
+                        lambda: "fp-f20f9ce9a775")
     now = datetime.now(timezone.utc).isoformat()
     _insert_event(68694, status="failed", completed_at=now,
                   cascade_reason=cascade.REASON_SYNTHESIZED,
@@ -226,14 +231,61 @@ def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(cap
 
     caplog.set_level("DEBUG")
     out = service.audit_sourceless_cascade_compensations(window_hours=24)
-    assert out["buckets"]["unattributed"] == 1
+    # 互斥分桶：未被锁类打断的无源补偿只落在 build_unknown 桶，不再重复计 unattributed。
+    assert out["buckets"]["unattributed"] == 0
     assert out["buckets"]["lock_aborted"] == 1
     assert out["buckets"]["deploy_lag"] == 0
     assert out["buckets"]["build_unknown"] == 1
+    assert (out["buckets"]["unattributed"] + out["buckets"]["lock_aborted"]
+            + out["buckets"]["deploy_lag"] + out["buckets"]["build_unknown"]
+            == out["sourceless"] + out["buckets"]["lock_aborted"])
     assert 68694 in out["seqs"] and 68695 not in out["seqs"]
     text = caplog.text
     assert "未部署" not in text, "构建信息缺失时不得声称未部署"
-    assert "unattributed=1" in text and "lock_aborted=1" in text
+    assert "build_unknown=1" in text and "unattributed=0" in text
+
+
+def test_audit_deploy_lag_comes_from_cluster_expected_version(monkeypatch, caplog):
+    """端到端：期望版本取部署侧写入的 meta.min_code_version，落后才报 deploy_lag。"""
+    import src.api.db_setup as _db_setup
+
+    now = datetime.now(timezone.utc).isoformat()
+    _insert_event(68698, status="failed", completed_at=now,
+                  cascade_reason=cascade.REASON_SYNTHESIZED,
+                  result=f"{cascade.CASCADE_NOTICE}｜补偿路径=sweeper",
+                  failure_info=json.dumps({"original_report_missing": True}))
+    monkeypatch.setattr("src.api.code_version.current_code_version",
+                        lambda: "g-2026.12.01-abc123def456")
+    monkeypatch.setattr(_db_setup, "get_min_code_version", lambda: "2026.12.10")
+
+    caplog.set_level("DEBUG")
+    out = service.audit_sourceless_cascade_compensations(window_hours=24)
+    assert out["build"]["state"] == "deploy_lag"
+    assert out["build"]["expected"] == "2026.12.10"
+    assert out["buckets"]["deploy_lag"] == 1
+    assert out["buckets"]["unattributed"] == 0
+    assert "未部署" in caplog.text
+
+
+def test_audit_build_newer_than_expected_is_not_deploy_lag(monkeypatch, caplog):
+    """构建比期望新（热修/预发）不是「修复未部署」：按版本先后定序而非相等比较。"""
+    import src.api.db_setup as _db_setup
+
+    now = datetime.now(timezone.utc).isoformat()
+    _insert_event(68699, status="failed", completed_at=now,
+                  cascade_reason=cascade.REASON_SYNTHESIZED,
+                  result=f"{cascade.CASCADE_NOTICE}｜补偿路径=sweeper",
+                  failure_info=json.dumps({"original_report_missing": True}))
+    monkeypatch.setattr("src.api.code_version.current_code_version",
+                        lambda: "g-2026.12.20-abc123def456")
+    monkeypatch.setattr(_db_setup, "get_min_code_version", lambda: "2026.12.10")
+
+    caplog.set_level("DEBUG")
+    out = service.audit_sourceless_cascade_compensations(window_hours=24)
+    assert out["build"]["state"] == "deployed"
+    assert out["buckets"]["unattributed"] == 1
+    assert out["buckets"]["deploy_lag"] == 0
+    assert "未部署" not in caplog.text
 
 
 def test_deploy_state_hint_only_claims_undeployed_for_deploy_lag():
@@ -288,3 +340,100 @@ def test_lock_retry_sleeps_outside_db_and_event_locks(monkeypatch):
     assert depth["n"] == 0
     assert depth["slept_inside"] == 0
     assert _event(68697)[0] == "completed"
+
+
+def test_converge_accepts_error_code_only_attribution():
+    """只落 error_code=cascade_converge 的事件同样进自证分支（phase 可能被旧版本抹掉）。"""
+    _insert_event(68702, status="running", failure_info=json.dumps({
+        "error_code": cascade.ERROR_CODE_CASCADE_CONVERGE,
+        "original_report_missing": True,
+    }))
+    _insert_task("task-6869-g", 68702, status="completed", exit_code=0)
+    res = service.converge_event_to_task("task-6869-g")
+    assert res["status"] == "converged"
+    row = _event(68702)
+    assert f"{cascade.UNCONVERGED_REASON_MARKER}{cascade.FAILURE_PHASE_CASCADE_CONVERGE}" in row[1]
+    info = _failure_info(row[4])
+    assert info.get("phase") == cascade.FAILURE_PHASE_CASCADE_CONVERGE
+    assert info.get("original_report_missing") is False
+    assert cascade.is_sourceless_compensation(
+        result_text=row[1], cascade_reason=row[2], failure_info=info) is False
+
+
+def test_phase_persist_attempts_once_inside_lock():
+    """§6：锁内归因写只允许一次尝试，锁类异常直接返回 False，重试交给锁外。"""
+    from pymysql.err import OperationalError
+
+    class _LockCursor:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, *args, **kwargs):
+            self.calls += 1
+            raise OperationalError(1205, "Lock wait timeout exceeded")
+
+    c = _LockCursor()
+    assert service._persist_cascade_failure_phase(c, 68703, reason="in-lock") is False
+    assert c.calls == 1, "锁内不得重试（每次 UPDATE 都可能等满锁等待超时）"
+
+
+def test_phase_persist_deferred_retries_lock_class_outside_lock(monkeypatch):
+    """锁外独立事务按墙钟预算重试锁类失败，最终落库归因。"""
+    from pymysql.err import OperationalError
+
+    _insert_event(68704, status="running")
+    real = service._write_cascade_failure_phase
+    calls = {"n": 0}
+
+    def _flaky(cursor, event_seq, *, reason=""):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise OperationalError(1205, "Lock wait timeout exceeded")
+        return real(cursor, event_seq, reason=reason)
+
+    monkeypatch.setattr(service, "_write_cascade_failure_phase", _flaky)
+    assert service._persist_cascade_failure_phase_deferred(68704, reason="post-lock") is True
+    assert calls["n"] == 3
+    info = _failure_info(_event(68704)[4])
+    assert info.get("phase") == cascade.FAILURE_PHASE_CASCADE_CONVERGE
+    assert info.get("error_code") == cascade.ERROR_CODE_CASCADE_CONVERGE
+
+
+def test_attribution_persisted_after_db_lock_released(monkeypatch):
+    """锁内归因写失败 → 提交并释放 db_lock 后由锁外独立事务补写（§6 单次持锁不增长）。"""
+    _insert_event(68705, status="running")
+    _insert_task("task-6869-h", 68705, status="running")
+    depth = {"n": 0, "deferred_depth": None}
+
+    class _ProbeLock:
+        def __enter__(self):
+            depth["n"] += 1
+            return self
+
+        def __exit__(self, *exc):
+            depth["n"] -= 1
+            return False
+
+    monkeypatch.setattr(service, "db_lock", _ProbeLock())
+
+    def _always_lock(cursor, event_seq, status, **kw):
+        _lock_failure(event_seq, kw.get("task_status") or status)
+        return False
+
+    monkeypatch.setattr(service, "_cascade_event_terminal", _always_lock)
+    monkeypatch.setattr(service, "_persist_cascade_failure_phase",
+                        lambda cursor, seq, **kw: False)
+    real_deferred = service._persist_cascade_failure_phase_deferred
+
+    def _probe_deferred(seq, **kw):
+        depth["deferred_depth"] = depth["n"]
+        return real_deferred(seq, **kw)
+
+    monkeypatch.setattr(service, "_persist_cascade_failure_phase_deferred",
+                        _probe_deferred)
+    service.update_task_status("task-6869-h", "completed", exit_code=0,
+                               result_text="Agent 结论：终态已提交")
+    assert depth["deferred_depth"] == 0, "补写必须在 db_lock 之外"
+    info = _failure_info(_event(68705)[4])
+    assert info.get("phase") == cascade.FAILURE_PHASE_CASCADE_CONVERGE
+    assert info.get("error_code") == cascade.ERROR_CODE_CASCADE_CONVERGE
