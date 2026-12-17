@@ -4,6 +4,25 @@ import logging
 import os
 import threading
 import time
+
+# [B2 数值来源登记 · Issue #7186 闸二条件] devbox 维护命令超时秒数——命名常量替代裸字面量。
+# 来源：沿用 devbox 沙箱启动维护链（bash 检查/DNS 修复/公网探测/env 探针等）的历史实测值
+# （15/5/10/15）；环境变量可覆盖（与 agent.py _ACP_PROBE_TIMEOUT 同惯例，5~300s 合法窗）。
+def _maint_timeout(raw_env: str, default: float) -> float:
+    raw = (os.environ.get(raw_env) or '').strip()
+    try:
+        val = float(raw) if raw else default
+        if 5 <= val <= 300:
+            return val
+        log.warning(f"{raw_env}={raw!r} out of 5~300s, using default {default}s")
+    except ValueError:
+        log.warning(f"{raw_env}={raw!r} not numeric, using default {default}s")
+    return default
+
+_MAINT_CMD_TIMEOUT = _maint_timeout("DEVBOX_MAINT_CMD_TIMEOUT", 15)
+_MAINT_BASH_CHECK_TIMEOUT = _maint_timeout("DEVBOX_MAINT_BASH_CHECK_TIMEOUT", 5)
+_MAINT_DNS_FIX_TIMEOUT = _maint_timeout("DEVBOX_MAINT_DNS_FIX_TIMEOUT", 10)
+_MAINT_NET_PROBE_TIMEOUT = _maint_timeout("DEVBOX_MAINT_NET_PROBE_TIMEOUT", 15)
 import weakref
 from typing import Any, Callable, Iterator
 
@@ -141,7 +160,7 @@ class DevBoxSandbox(CloudSandboxBase):
             return
         cmds = self._sandbox.commands
 
-        def _safe_run(cmd: str, timeout: float = 15, check: bool = False):
+        def _safe_run(cmd: str, timeout: float = _MAINT_CMD_TIMEOUT, check: bool = False):
             handle = cmds.run(cmd, background=True, timeout=timeout)
             try:
                 return handle.wait(check=check)
@@ -153,12 +172,14 @@ class DevBoxSandbox(CloudSandboxBase):
                     handle._events = None
                 return handle.wait(check=check)
 
-        _bash_check = _safe_run("test -x /bin/bash && echo ok || echo missing", timeout=5)
+        _bash_check = _safe_run("test -x /bin/bash && echo ok || echo missing",
+                                 timeout=_MAINT_BASH_CHECK_TIMEOUT)
         if "ok" not in (getattr(_bash_check, 'stdout', '') or ""):
             log.warning(f"[devbox] /bin/bash missing or not executable, creating wrapper")
             try:
                 self._sandbox.files.write("/tmp/bash_wrapper", "#!/bin/sh\nexec /bin/sh \"$@\"\n")
-                _safe_run("cp /tmp/bash_wrapper /bin/bash && chmod +x /bin/bash", timeout=5)
+                _safe_run("cp /tmp/bash_wrapper /bin/bash && chmod +x /bin/bash",
+                          timeout=_MAINT_BASH_CHECK_TIMEOUT)
             except Exception as _be:
                 log.warning(f"[devbox] create /bin/bash wrapper failed: {_be}")
 
@@ -168,25 +189,28 @@ class DevBoxSandbox(CloudSandboxBase):
             'echo "nameserver 223.5.5.5" > /etc/resolv.conf && '
             'echo "nameserver 119.29.29.29" >> /etc/resolv.conf && '
             'echo "nameserver 8.8.8.8" >> /etc/resolv.conf',
-            timeout=10,
+            timeout=_MAINT_DNS_FIX_TIMEOUT,
         )
         r = _safe_run(
             "curl -s --connect-timeout 5 -o /dev/null -w '%{http_code}' https://pypi.tuna.tsinghua.edu.cn/simple/ ",
-            timeout=15,
+            timeout=_MAINT_NET_PROBE_TIMEOUT,
         )
         if "200" not in (getattr(r, 'stdout', '') or ""):
             raise RuntimeError(f"devbox sandbox public network unreachable: {getattr(r, 'stdout', '')}")
         log.info(f"[devbox] DNS fixed, public network OK for {self._sandbox_id}")
 
-        r = _safe_run("which python3 2>/dev/null || which python 2>/dev/null", timeout=5)
+        r = _safe_run("which python3 2>/dev/null || which python 2>/dev/null",
+                        timeout=_MAINT_BASH_CHECK_TIMEOUT)
         _py = (getattr(r, 'stdout', '') or '').strip() or 'python3'
-        r = _safe_run(f"{_py} --version 2>&1", timeout=5)
+        r = _safe_run(f"{_py} --version 2>&1",
+                       timeout=_MAINT_BASH_CHECK_TIMEOUT)
         _py_ver = (getattr(r, 'stdout', '') or getattr(r, 'stderr', '') or '').strip()
         if not _py_ver:
             raise RuntimeError("Python not found in devbox sandbox (tried python3/python)")
         log.info(f"[devbox] Python detected: {_py} ({_py_ver})")
 
-        r = _safe_run("df -m --output=avail /tmp | tail -1", timeout=5)
+        r = _safe_run("df -m --output=avail /tmp | tail -1",
+                       timeout=_MAINT_BASH_CHECK_TIMEOUT)
         _avail_mb = 0
         try:
             _avail_mb = int((getattr(r, 'stdout', '') or '0').strip())
@@ -224,7 +248,7 @@ class DevBoxSandbox(CloudSandboxBase):
         self._sandbox.files.write(path, content)
 
     def get_home(self) -> str:
-        r = self._sandbox.commands.run("echo $HOME", timeout=5, background=True, check=False).wait(check=False)
+        r = self._sandbox.commands.run("echo $HOME", timeout=_MAINT_BASH_CHECK_TIMEOUT, background=True, check=False).wait(check=False)
         return getattr(r, "stdout", "").strip() or "/root"
 
     def upload_skill(self, obs_url: str) -> None:
