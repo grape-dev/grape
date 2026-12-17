@@ -2410,7 +2410,16 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             # Issue #6892：Issue 级在途互斥命中时，queue=true 不得入队——入队会再落
             # 一个 queued issue 节点，同单在途数变 2（原双节点缺陷在排队下重现）。
             # 直接走下方拒绝分支，待旧节点终态后由调用方重派。
-            _guard_mutex_reason = str((_guard_result or {}).get("mutex_reason") or "")
+            # Issue #6892 回归：append_guarded_a2a_event 的返回契约是 (kind, value)
+            # —— kind=ok 时 value 是事件 seq（int），只有拒绝类 kind 才是 dict。
+            # 此处一律按 dict 取 mutex_reason 会在正常落库路径抛 AttributeError，
+            # 使每个走门禁落库的 /api/a2a 请求必崩，且事件停在 running 僵尸。
+            # 先回收 seq：后续排队/派发段若再抛异常，兜底也能把事件置 failed。
+            if isinstance(_guard_result, int):
+                seq = _guard_result
+            _guard_mutex_reason = (
+                str(_guard_result.get("mutex_reason") or "")
+                if isinstance(_guard_result, dict) else "")
             if (_guard_kind == "cross_channel_active" and _queue
                     and _guard_mutex_reason != ISSUE_NODE_INFLIGHT_REASON):
                 # Issue #5119 P2：显式 queue=true 时不硬拒跨通道冲突，落 queued 行，
