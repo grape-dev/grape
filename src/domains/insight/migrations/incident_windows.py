@@ -1,13 +1,12 @@
-"""建事故观测两张表（迁移 202612150001，Issue #6809）。
+"""建事故观测两张表（迁移 202612170003，Issue #6809）。
 
 背景：db_lock 长持有采样与网关 5xx 计数此前只活在日志里，12-14 23:53 起的事故
 （10min 峰值 7,100 条 5xx、claim 单次持锁 365s）全程零告警零建单。本迁移补
 窗口桶聚合表与事故台账表；只存聚合值，不落原始采样（风暴期写入自放大）。
 
 归属：两张表都归 insight 域（写路径 ``metric_rollup.py`` / ``alerts.py`` 同域读写），
-故 ``domains=("insight",)``。取号 202612150001：源内已登记号最大值为
-202612130001，本号在源内与各库台账均未占用（同号异名会被台账判「已执行」而
-永久跳过，见 #3759 取号口径）。
+故 ``domains=("insight",)``。迁移号 202612170003 为取号时的空闲号；同号异名会被
+台账判「已执行」而永久跳过（见 #3759 取号口径），故本号不得改作他用。
 
 幂等：``CREATE TABLE IF NOT EXISTS``；新装库口径由 ``db_setup._NEW_TABLES``
 登记同一批 DDL 常量保证（两侧引用同一常量，不各写一份）。
@@ -47,7 +46,7 @@ def ensure_incident_tables() -> None:
         c.execute(_OBS_INCIDENT_WINDOWS_DDL)
         c.execute(_OBS_INCIDENT_ISSUES_DDL)
         db.commit()
-    log.info("202612150001 事故观测表就绪：grape_t_obs_incident_windows / "
+    log.info("202612170003 事故观测表就绪：grape_t_obs_incident_windows / "
              "grape_t_obs_incident_issues")
 
 
@@ -63,6 +62,6 @@ def verify_incident_tables() -> None:
                 missing.append(name)
     if missing:
         raise RuntimeError(
-            f"202612150001 post_check 未收敛：缺表 {', '.join(missing)}（不盖章，下次启动重试）"
+            f"202612170003 post_check 未收敛：缺表 {', '.join(missing)}（不盖章，下次启动重试）"
         )
-    log.info("202612150001 post_check 通过：事故观测两张表在位")
+    log.info("202612170003 post_check 通过：事故观测两张表在位")

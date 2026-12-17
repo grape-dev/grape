@@ -761,7 +761,7 @@ _NEW_TABLES.extend([
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 # 事故观测两张表（Issue #6809）：窗口桶聚合 + 事故台账，归 insight 域；
-# 存量库由注册式迁移 202612150001 补建（同批 DDL 常量）。
+# 存量库由注册式迁移 202612170003 补建（同批 DDL 常量）。
 _NEW_TABLES.extend([
     ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
     ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
