@@ -119,7 +119,7 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 @router.post("/subjects/upsert")
 def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.grant", _org(req.org_id))
+        guard_scope(user, "org.member.grant", _org(req.org_id), fail_closed=True)
         return authz_local.upsert_subject(req.external_ref, req.kind)
 
     return _run(run)
@@ -133,14 +133,41 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
     在多仓库/多组织上的不同能力会互相覆盖。
     """
     def run():
-        guard_scope(user, "org.member.grant", _org(req.org_id))
+        # API Key 权限是用户自助配置：只允许本人 JWT，且只能操作自己的 Key。
+        # 不能用 org.member.grant，否则没有组织权限的用户无法管理自己的 Key；
+        # 也不能用 API Key 自身调用，否则 Key 可以给自己扩权。
+        if str(user.get("auth_type") or "") != "jwt":
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "API_KEY_MANAGEMENT_REQUIRES_JWT",
+                "message": "API Key 权限只能由已登录用户本人配置",
+            })
+        uid = str(user.get("id") or "")
+        from src.api.db_setup import db, db_lock
+        with db_lock:
+            owner_row = db.execute(
+                "SELECT user_id FROM api_tokens WHERE id=? AND revoked=0", (token_id,)
+            ).fetchone()
+        if not owner_row or str(owner_row[0]) != uid:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "API_KEY_NOT_OWNED",
+                "message": "只能配置自己的 API Key",
+            })
         ref = f"key:{token_id}"
+        caps = [str(c) for c in (req.capabilities or []) if str(c)]
+        # 委托上限：Key 的能力不得超过所有者本人在同 scope 的能力。
+        for cap in caps:
+            eff = authz_local.get_effective(subject=f"grape:{uid}", capability=cap, scope=req.scope)
+            if not eff.get("allow"):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "CAPABILITY_EXCEEDS_OWNER",
+                    "message": f"不能授予自己不具备的能力: {cap}",
+                    "capability": cap, "scope": req.scope,
+                })
         import hashlib
 
         suffix = hashlib.sha1(str(req.scope or "").encode("utf-8")).hexdigest()[:10]
         code = f"key-{token_id}-{suffix}"
         legacy_code = f"key-{token_id}"
-        caps = [str(c) for c in (req.capabilities or []) if str(c)]
         authz_local.upsert_subject(ref, "service")
         if not caps:
             for bundle in (code, legacy_code):
@@ -239,7 +266,7 @@ def role_capabilities(role_id: str, org_id: str = "",
 def role_upsert(role_id: str, req: BundleUpsert,
                 user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.role.grant", _org(req.org_id))
+        guard_scope(user, "org.role.grant", _org(req.org_id), fail_closed=True)
         return authz_local.upsert_role(role_id, req.org_id, req.selector, req.capabilities)
 
     return _run(run)
@@ -249,7 +276,7 @@ def role_upsert(role_id: str, req: BundleUpsert,
 def role_delete(role_id: str, org_id: str = "",
                 user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.role.grant", _org(org_id))
+        guard_scope(user, "org.role.grant", _org(org_id), fail_closed=True)
         return authz_local.delete_role(role_id, org_id)
 
     return _run(run)
@@ -421,7 +448,7 @@ def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
 @router.post("/bindings")
 def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.grant", req.scope)
+        guard_scope(user, "org.member.grant", req.scope, fail_closed=True)
         if req.op == "revoke":
             return authz_local.revoke(subject=req.subject, bundle=req.bundle,
                                     scope=req.scope, org_id=req.org_id)
@@ -460,7 +487,7 @@ def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 @router.put("/org-default")
 def org_default_put(req: OrgDefault, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.settings.write", _org(req.org_id))
+        guard_scope(user, "org.settings.write", _org(req.org_id), fail_closed=True)
         return authz_local.set_org_default(req.org_id, req.mode)
 
     return _run(run)

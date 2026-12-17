@@ -33,13 +33,21 @@ def subject_for(user: dict | None) -> tuple[str, str | None, dict]:
     return f"grape:{uid}", None, {"kind": "jwt", "tier": "write"}
 
 
-def _authorize(user: dict | None, capability: str, scope: str) -> dict:
+def _authorize(user: dict | None, capability: str, scope: str, *,
+               fail_closed: bool = False) -> dict:
     subject, actor, credential = subject_for(user)
     try:
-        ok, res = authz_pep.authorize(
-            subject=subject, capability=capability, scope=scope,
-            actor=actor, credential=credential,
-        )
+        if fail_closed:
+            res = authz_pep.check(
+                subject=subject, capability=capability, scope=scope,
+                actor=actor, credential=credential,
+            )
+            ok = bool(res.get("allow"))
+        else:
+            ok, res = authz_pep.authorize(
+                subject=subject, capability=capability, scope=scope,
+                actor=actor, credential=credential,
+            )
     except AuthzUnavailable as exc:
         raise HTTPException(
             status_code=503,
@@ -81,5 +89,6 @@ def guard_repo(user: dict | None, capability: str, owner: str, repo: str) -> dic
     return _authorize(user, capability, f"org:{org_id or owner}/repo:{repo}")
 
 
-def guard_scope(user: dict | None, capability: str, scope: str) -> dict:
-    return _authorize(user, capability, scope)
+def guard_scope(user: dict | None, capability: str, scope: str, *,
+                fail_closed: bool = False) -> dict:
+    return _authorize(user, capability, scope, fail_closed=fail_closed)

@@ -32,6 +32,7 @@ def test_bff_config_routes_end_to_end(client):
     from src.api import authz_local
 
     authz_local.upsert_subject("grape:9")
+    authz_local.grant(subject="grape:9", bundle="org-owner", scope="org:acme")
     authz_local.grant(subject="grape:9", bundle="repo-admin", scope="org:acme/repo:A")
 
     roles = client.get("/api/authz/roles", params={"org_id": "acme"})
@@ -44,7 +45,7 @@ def test_bff_config_routes_end_to_end(client):
     assert push["name_zh"] == "推送代码"
 
     bindings = client.get("/api/authz/bindings", params={"subject_ref": "grape:9"})
-    assert bindings.json()["items"][0]["bundle_code"] == "repo-admin"
+    assert any(x["bundle_code"] == "repo-admin" for x in bindings.json()["items"])
 
     put = client.put("/api/authz/org-default", json={"org_id": "acme", "mode": "none"})
     assert put.status_code == 200
