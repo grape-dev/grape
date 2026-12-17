@@ -152,8 +152,7 @@ def unreachable_reason(st: dict) -> str:
     探测确认仓库不存在 → ``repo_not_found``；探测结论缺失时按上游状态码归因。
     台账没有独立的原因列（``managed_repos`` 的可写 VCS 列固定）。
     """
-    status = (st or {}).get("vcs_status")
-    if status not in (VCS_STATUS_MISSING, VCS_STATUS_UNREACHABLE):
+    if not _short_circuited(st):
         return ""
     if str((st or {}).get("vcs_probe_result") or "") == "missing":
         return "repo_not_found"
