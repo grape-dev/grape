@@ -73,7 +73,7 @@ def resolve_dataplane_path(s_: dict) -> str:
 
 
 def ensure_path_column(conn=None) -> bool:
-    """给存量表补 dataplane_path 列（幂等；迁移 202612140005 用）。"""
+    """给存量表补 dataplane_path 列（幂等；迁移 202612170006 用）。"""
     from src.api import db_setup as ds
 
     if conn is None:
@@ -88,7 +88,7 @@ def ensure_path_column(conn=None) -> bool:
 
 
 def drop_probe_column(conn=None) -> bool:
-    """删除 dataplane_probe 列（幂等；迁移 202612140006 用）。
+    """删除 dataplane_probe 列（幂等；迁移 202612170007 用）。
 
     列随 /_internal/info 探测链下线而成死数据（代码已零读写）；
     存量库删列，新库 DDL 不含。SQLite 无 DROP COLUMN 的老版本走
@@ -130,7 +130,7 @@ def verify_probe_column_dropped(conn=None) -> None:
 def _check_probe_dropped(c, table_columns) -> None:
     cols = table_columns(c, TABLE)
     if "dataplane_probe" in cols:
-        raise RuntimeError("202612140006 post_check 未收敛："
+        raise RuntimeError("202612170007 post_check 未收敛："
                             f"{TABLE} 仍含 dataplane_probe 列（不盖章，下次启动重试）")
 
 
@@ -147,7 +147,7 @@ def verify_path_column(conn=None) -> None:
 
 def _check_path_column(c, table_columns) -> None:
     if "dataplane_path" not in table_columns(c, TABLE):
-        raise RuntimeError("202612140005 post_check 未收敛："
+        raise RuntimeError("202612170006 post_check 未收敛："
                             f"{TABLE} 缺 dataplane_path 列（不盖章，下次启动重试）")
 
 

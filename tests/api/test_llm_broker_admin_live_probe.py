@@ -221,3 +221,16 @@ def test_all_gateway_confs_carry_broker_blocks():
             f"{rel} 缺 /llm-gw/_internal 挡板"
         assert "location ~ ^/llm-gw/metrics$ { return 404; }" in text, \
             f"{rel} 缺 /llm-gw/metrics 挡板"
+        # 上游可解析校验：静态主机名的 proxy_pass 必须命中本文件 upstream 块
+        # （nginx 启动期解析 DNS，未定义上游=网关容器重启循环）；变量形式豁免
+        # 但必须带 resolver（请求期解析，缺服务时 502 可见失败而非启动失败）
+        import re as _re
+        ups = set(_re.findall(r"^\s*upstream\s+(\S+)\s*\{", text, _re.M))
+        for host in _re.findall(r"proxy_pass\s+http://([A-Za-z_][\w.-]*)(?::\d+)?\s*;", text):
+            if host in ("127.0.0.1", "localhost") or _re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+                continue
+            assert host in ups, \
+                f"{rel} proxy_pass 指向未定义上游 {host}（nginx 启动即失败）"
+        if _re.search(r"proxy_pass\s+\$\w+", text):
+            assert "resolver " in text, \
+                f"{rel} 变量形式 proxy_pass 缺 resolver（无法请求期解析）"

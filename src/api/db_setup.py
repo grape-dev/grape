@@ -15456,7 +15456,7 @@ from src.domains.runtime.llm_broker_settings import (  # noqa: E402
     verify_path_column as _post_llm_broker_path_verify,
 )
 register_migration(
-    version="202612140005",
+    version="202612170006",
     name="llm-broker-dataplane-path-column",
     kind="safe",
     domains=("runtime",),
@@ -15469,7 +15469,7 @@ from src.domains.runtime.llm_broker_settings import (  # noqa: E402
     verify_probe_column_dropped as _post_llm_broker_probe_drop_verify,
 )
 register_migration(
-    version="202612140006",
+    version="202612170007",
     name="llm-broker-dataplane-probe-column-drop",
     kind="safe",
     domains=("runtime",),
