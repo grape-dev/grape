@@ -23,12 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'all-views.css': '245',
         'api.js': '46',
-<<<<<<< HEAD
-        'app.css': '16',
-=======
-        'app.css': '15',
->>>>>>> 3ff1aa40e9 (fix: #7105 align app.js cache ratchet with merged dev snapshot)
-        'app.js': '359',
+        'app.css': '16',        'app.js': '359',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -193,12 +188,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-<<<<<<< HEAD
 APP_JS = ('359', '246b28350ac50db4')
-=======
-APP_JS = ('359', '0b1c37945a65e71e')
->>>>>>> 3ff1aa40e9 (fix: #7105 align app.js cache ratchet with merged dev snapshot)
-
 
 def _app_js_fingerprint() -> str:
     import hashlib

@@ -1123,7 +1123,6 @@ def _substitution_output(span: str) -> str:
     return _output_candidate_text(inner, True)
 
 
-_BRACE_RE = re.compile(r"\{([^{}]*)\}")
 # brace 展开候选的上界：单组候选数与多组组合数都限制在此。达到或超过上界即视为
 # 不可静态求值（fail-closed）——既避免按载荷作者给的区间/组合数物化拖垮 worker，
 # 也避免截断后漏掉上限之外的敏感候选。
@@ -1153,6 +1152,51 @@ def _brace_alternatives(body: str) -> list[str] | None:
     return [str(v) for v in range(start, end + (1 if step > 0 else -1), step)]
 
 
+def _find_brace_group(text: str) -> tuple[int, int, list[str]] | None:
+    # 返回第一个可展开 brace 组的 (start, end, alternatives)。`${...}` 参数展开整段
+    # 跨过——它内部的 `{` 属于变量语法（`${x:-{a,b}}`），不是 brace 组，把它当组会
+    # 让组后的真实 brace 组漏展开；不是列表/区间的 `{...}` 也按字面跨过，继续找其后
+    # 的组。两者都跳过而非停在这里，否则载荷先出现一个不可展开组或其前的参数展开时，
+    # 后续组永不展开，运行期拼出的敏感路径漏判。
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            depth = 0
+            j = i + 1  # 指向 `${` 的 `{`
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+            i = j
+            continue
+        if ch == "{":
+            j = text.find("}", i + 1)
+            if j == -1 or "{" in text[i + 1:j]:
+                # 无闭合或含嵌套组：更内层的组仍可能可展开，跳过这个 `{` 继续扫描。
+                i += 1
+                continue
+            alternatives = _brace_alternatives(text[i + 1:j])
+            if alternatives is not None:
+                return (i, j + 1, alternatives)
+            i = j + 1
+            continue
+        i += 1
+    return None
+
+
 def _brace_expand(text: str) -> list[str] | None:
     # brace 展开在命令执行前拼出多个等价词：`/etc/{grape,foo}` 的两个候选都要参与
     # 敏感路径判定，不能把大括号当成普通字面段漏过去。用显式栈展开而不是按组递归，
@@ -1163,22 +1207,16 @@ def _brace_expand(text: str) -> list[str] | None:
     pending = [text]
     while pending:
         current = pending.pop()
-        m = _BRACE_RE.search(current)
-        if not m:
+        group = _find_brace_group(current)
+        if group is None:
             out.append(current)
             if len(out) > _MAX_BRACE_CANDIDATES:
                 return None
             continue
-        alternatives = _brace_alternatives(m.group(1))
-        if alternatives is None:
-            # 不是区间/列表：大括号按字面保留，不再展开其后的组。
-            out.append(current)
-            if len(out) > _MAX_BRACE_CANDIDATES:
-                return None
-            continue
+        start, end, alternatives = group
         if not alternatives or len(alternatives) > _MAX_BRACE_CANDIDATES:
             return None
-        head, tail = current[:m.start()], current[m.end():]
+        head, tail = current[:start], current[end:]
         for alt in reversed(alternatives):
             pending.append(head + alt + tail)
         if len(pending) > _MAX_BRACE_CANDIDATES:
