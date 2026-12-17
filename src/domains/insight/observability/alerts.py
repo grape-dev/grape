@@ -1553,6 +1553,7 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
 
 def evaluate_rules() -> Dict[str, Any]:
     """求值一轮：返回 {fired, resolved, evaluated, skipped}。由进程内定时器每 30s 调用。"""
+    global _joint_fallback_last_hour
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     now = _now()

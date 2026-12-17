@@ -162,6 +162,7 @@ __all__ = [
 async def start_mgmt_tasks(app) -> dict:
     """Mgmt 进程定时任务/后台循环（设计 §5.1）。返回关闭句柄字典。"""
     h = {}
+    _start_http_5xx_report_task(h)
 
     # Issue #455：对外基址未配置告警——OAuth 回调/安装命令依赖 server_base_url
     try:
@@ -556,6 +557,14 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
     except Exception as _ws:
         log.warning(f"Webhook alignment scheduler stop failed: {_ws}")
 
+    _h5 = h.get("http_5xx_report_task")
+    if _h5:
+        _h5.cancel()
+        try:
+            await asyncio.wait_for(_h5, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
 
 # ===========================================================================
 # Event 进程（grape_event_server :38081）
@@ -566,14 +575,21 @@ class _LegacyIMRetired(Exception):
 
 
 def _start_http_5xx_report_task(h: dict) -> None:
-    """Issue #6809：把本进程的网关 5xx 计数周期上报到 insight 事故窗口表。
+    """Issue #6809：把本进程的 5xx 计数与 db_lock 长持有采样周期上报到 insight 事故窗口表。
 
-    mgmt/insight 进程靠各自的告警轮观测自身 5xx；worker/event 不自带告警轮，
-    若不上报则网关后端只有单进程的 5xx 进入窗口桶，去重键「首个上游」退化。
-    本循环只做「采样本进程计数器 → 落已闭合桶」，不读台账、不触发告警。
+    每个进程（mgmt / worker / event）只上报**自身**计数：三库拓扑下 insight 的告警轮
+    只在 insight 域进程里跑，其它进程若不上报，窗口桶就只剩单进程的 5xx，去重键
+    「首个命中上游」随之退化，持锁长持有也完全不入库。
+
+    本循环只做「采样本进程计数器 → 落已闭合桶」，不读台账、不触发告警；同时把
+    ``db_lock`` 看门狗采样接到 ``metric_rollup`` 的窗口累加器（注册幂等），使持锁
+    采样与本循环同一次 flush 落库。
     """
     try:
         from src.domains.insight.observability import metric_rollup as _mr
+        from src.kernel import db_lock_metrics as _dlm
+
+        _dlm.register_sample_sink(_mr.record_lock_hold_sample)
 
         async def _http_5xx_report_loop():
             while True:
