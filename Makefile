@@ -20,7 +20,7 @@ TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight gate-env
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -38,7 +38,10 @@ install-all: ## Install with all optional dependencies (mysql, obs, im, dev)
 install-worker: ## Install worker-only dependencies
 	$(PYTHON) -m pip install -e ".[worker]"
 
-test: ## Run pytest test suite
+gate-env: ## Probe gate toolchain + repo import chain; exit 3 when the machine cannot run the gates (Issue #5417)
+	@$(TEST_PYTHON) scripts/check_gate_env.py
+
+test: gate-env ## Run pytest test suite
 	$(PYTHON) -m pytest tests/ -v
 
 deploy-preflight: ## Verify gateway /api/runtime* upstream ownership (Issue #3764)
@@ -72,7 +75,7 @@ run: ## Start the API server (dev mode)
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
-lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
+lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
 	$(PYTHON) -c "import src.api.main; print('import OK')"
 	$(PYTHON) scripts/check_undefined_names.py
 	$(PYTHON) scripts/check_duplicate_defs.py
