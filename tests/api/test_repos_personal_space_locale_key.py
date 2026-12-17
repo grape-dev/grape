@@ -1,18 +1,20 @@
-"""ReposView 的个人空间标题必须是 zh/en 都能解析的词条，不能回退中文兜底。"""
+"""ReposView 的个人空间标题必须走可解析的 zh/en 词条，不再用中文兜底。"""
 import json
 from pathlib import Path
 
-SHELL = Path(__file__).resolve().parents[2] / "src" / "api" / "frontend" / "shell"
+ROOT = Path(__file__).resolve().parents[2]
+VIEW = ROOT / "src" / "api" / "frontend" / "app" / "src" / "views" / "ReposView.vue"
+LOCALES = ROOT / "src" / "api" / "frontend" / "shell" / "locales"
+KEY = "organizations.detail.personal_space"
 
 
-def test_personal_space_resolves_in_both_locales():
-    # organizations.json 的内容整体挂在 organizations.* 下，文件内路径从 detail 起。
-    key = "detail.personal_space"
+def test_personal_space_label_uses_a_resolvable_key():
+    src = VIEW.read_text(encoding="utf-8")
+    assert f"t('{KEY}')" in src, "ReposView 未使用 personal_space 的真实词条路径"
+    assert "tOr('organizations.personal_space'" not in src, (
+        "ReposView 又用了不存在的根级 key（会静默回退中文兜底）")
     for lang in ("zh", "en"):
         tree = json.loads(
-            (SHELL / "locales" / lang / "organizations.json").read_text(encoding="utf-8"))
-        node = tree
-        for part in key.split("."):
-            node = node[part]
-        assert isinstance(node, str) and node.strip(), f"{lang}: {key} 为空"
-        assert node != key, f"{lang}: {key} 未解析"
+            (LOCALES / lang / "organizations.json").read_text(encoding="utf-8"))
+        value = tree["detail"]["personal_space"]
+        assert isinstance(value, str) and value.strip(), f"{lang}: {KEY} 为空"

@@ -711,6 +711,18 @@ def list_credential_rows() -> list[tuple]:
         return [tuple(r) for r in c.fetchall()]
 
 
+def list_user_credential_rows(owner_name: str) -> list[tuple]:
+    """某属主的 scope='user' 凭据行（列序与 list_credential_rows 一致）。"""
+    owner = str(owner_name or "").strip()
+    if not owner:
+        return []
+    cols = ", ".join(_CRED_COLS)
+    with _any_cursor() as c:
+        c.execute(f"SELECT {cols} FROM runtime_credentials "
+                  "WHERE scope='user' AND owner_name=?", (owner,))
+        return [tuple(r) for r in c.fetchall()]
+
+
 def latest_task_for_event(event_seq: int) -> tuple | None:
     """事件对应的最近一条任务（id, status, runtime_id, exit_code, started_at,
     completed_at, result_text, skill）；无则 None。与 mgmt feedback 原查询同列序。"""

@@ -243,7 +243,10 @@ def analysis_engine_ready() -> bool | None:
     try:
         from src.domains.runtime import public as _rt
 
-        counts = _rt.count_online_engines_by_credential() or {}
+        counts = _rt.count_online_engines_by_credential()
+        if not counts:
+            # 原语把聚合失败吞成空 dict，与「确证 0 台」不可区分，按未知处理。
+            return None
         return any(int(v or 0) > 0 for k, v in counts.items() if int(k or 0) > 0)
     except Exception as exc:  # noqa: BLE001 - 探测失败与「确有引擎」必须区分
         log.warning(f"analysis engine probe failed: {exc}")

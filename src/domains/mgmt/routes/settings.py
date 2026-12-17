@@ -1963,7 +1963,7 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
         _own_present = True
     if include_owner and not _own_present:
         try:
-            _extra_rows = _rt.read_all_any("runtime_credentials_all")
+            _extra_rows = _rt.list_user_credential_rows(include_owner)
         except Exception as _e_own:  # noqa: BLE001 - 补读失败不阻断列表（退回旧可见性）
             log.debug(f"settings: own personal credentials read failed: {_e_own}")
             _extra_rows = []
