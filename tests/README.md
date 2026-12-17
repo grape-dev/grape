@@ -139,14 +139,21 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 ## 基线已知失败清单（tests/runtime quarantine）
 
 `tests/runtime` 的既有失败记在 `configs/runtime_quarantine_baseline.json`，由
-`scripts/run_runtime_tests.py` 判定（`make test-runtime-baseline`）。判红条件只有两条：
+`scripts/run_runtime_tests.py` 判定（`make test-runtime-baseline`）。判红（exit 1）的条件：
 
-- 失败用例不在清单内 → 本次任务新增失败；
-- 清单内用例本次通过/消失 → 已修复项滞留清单，需收紧。
+- 失败用例的键不在清单内 → 本次任务新增失败；
+- 清单内的键在本次收集范围内不再失败（通过/被跳过/消失）→ 已修复项滞留清单，需收紧；
+- 出现收集期错误（模块无法导入，junit 里没有可定位的用例键）→ 环境缺依赖，fail-closed 判红，不入清单；
+- 清单存在但不可解析（JSON 损坏、`tests` 不是数组）→ 同样 fail-closed 判红，需 `--update-quarantine` 刷新。
 
-清单**只允许减少**：`--update-quarantine` 以本次实测失败重建清单，条目数增加须显式带
+滞留只在本次收集到的键范围内判定：只跑子集时（`run_runtime_tests.py tests/runtime/im`），
+清单里没跑到的条目既不算滞留，也不会被 `--update-quarantine` 删除——摘要行与输出里的
+`unobserved` 给出这批条目的数量。
+
+清单**只允许减少**：`--update-quarantine` 以本次实测失败重建清单，新增条目须显式带
 `--allow-increase`，并给新条目写清 `reason` 与 `tracking_issue`——清单是「已知道的债」，
-不是「允许新增的额度」。
+不是「允许新增的额度」。判定按新增集合而非条目总数：一处修复配一处新增会让总数不变，
+却已放行全新失败。
 
 清单为空表示快照尚未落盘，此时脚本只采集不判定（摘要行 `"initialized":0`）。首次初始化：
 
@@ -154,5 +161,9 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 python3 scripts/run_runtime_tests.py tests/runtime --update-quarantine --allow-increase
 ```
 
-清单按 nodeid 记账，因此换执行环境（依赖版本、宿主能力）时失败集合会变；出现「新增/滞留」
-先核对差异是否来自环境，再按上面两条重新落盘，并在条目里更新原因。
+清单键由 pytest junitxml 的 `classname` 拼成 `<点号模块路径>::<用例名>`，例如
+`tests.runtime.test_a::test_b`——与 pytest CLI 的路径式 nodeid
+`tests/runtime/test_a.py::test_b` 不是同一写法；写清单时照抄脚本输出，不要手拼 CLI 形态的 nodeid。
+
+清单按键记账，因此换执行环境（依赖版本、宿主能力）时失败集合会变；出现「新增/滞留」
+先核对差异是否来自环境，再按上面的判红口径重新落盘，并在条目里更新原因。
