@@ -30,12 +30,12 @@ LOCALE_FINGERPRINT = '1b8dbfde3a1465e6'# 页面 → (当前 cacheVer, 历史下�
 # 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
+# 2026-12-17：#7105 events 词条（fail_*_hint / btn_contact_human）改动入库，四页同步抬档。
 CACHE_VER = {
     'index.html': ('228', '53'),
     'admin.html': ('20261217-8', '20261114-23'),
     'register.html': ('181', '45'),
     'forgot.html': ('181', '45'),}
-
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
     "index.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",
