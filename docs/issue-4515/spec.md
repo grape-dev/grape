@@ -27,6 +27,9 @@ worker 并发上限不再固定 20：安装/启动时按宿主机 `MemTotal` 推
 - 节点扩容 / swap。
 - 单任务引擎 RSS 优化。
 - 历史 OOM 事故单的关闭处置。
+- 非 root 安装（`nohup` 分支）与 Windows worker 的 cgroup 兜底：两者都没有可用的
+  systemd cgroup，并发上限仍按内存推导，但 `systemctl show -p MemoryMax` 验收只对
+  root + systemd 形态成立。
 
 ## 验收
 - 8G 以内节点默认并发 ≤ `MemTotal_GB // 1.5`；存量节点重装/自动升级后同样成立；

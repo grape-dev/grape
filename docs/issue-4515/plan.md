@@ -41,8 +41,13 @@
 ## 测试
 - 推导公式边界（1G/7.4G/8G/16G/32G/非法/显式覆盖），空值场景钉住具体推导值。
 - 安装器推导段按生产脚本执行：7.4G→4、8G→5、内存未知→20；旧文件 20 被重推、
-  `explicit` 标记与手工改过的非默认值被保留、环境变量优先。
+  `explicit` 标记与手工改过的非默认值被保留、环境变量优先。shell 段在 pytest 里跑，
+  ps1 段（`Resolve-WorkerMaxConcurrent`，按 `mc-derive-ps1` 标记抽取）在 windows-smoke
+  job 实跑同一组场景。
+- 升级路径：升级子进程 env 不得携带 worker 继承的并发值（否则安装器当成显式覆盖）。
 - 安装器/引擎模块的槽宽与上限同值（漂移即红）；安装器 unit 必带百分比 cgroup 上限；
   静态 unit 不再固定并发。
-- 注册落库：本地上报值写入；manual 来源不被覆盖；云引擎不被本机推导值覆盖。
-- 以上三个文件登记进 `.github/workflows/lint.yml`，合入后回归在 CI 变红。
+- 注册落库：本地上报值写入；manual 来源不被覆盖；云引擎（`runtime_type=cloud`）与已由
+  provider 托管的存量行不被本机推导值改写。
+- 三个 pytest 文件登记进 `.github/workflows/lint.yml`，ps1 行为脚本挂在
+  `.github/workflows/windows-smoke.yml`，合入后回归在 CI 变红。
