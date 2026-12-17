@@ -5052,6 +5052,15 @@ def verify_migration_targets(conn=None, domain: Optional[str] = None,
                 state_column_defaults_converged(conn=conn)
             except Exception as e:  # noqa: BLE001
                 failures.append(f"mgmt autopilot 状态列默认值后置校验失败: {e}")
+            try:
+                # Issue #6679：202612170001 空转盖章的库不会再跑 fn；这里按源 DDL 对比
+                # 实际列结构，让「NOT NULL 却无默认值」的漂移在启动日志暴露（省略列 INSERT 1364）。
+                from src.domains.mgmt.migrations.install_pool_text_defaults import (
+                    verify_install_pool_text_defaults,
+                )
+                verify_install_pool_text_defaults(conn=conn)
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"mgmt install-pool TEXT 默认值后置校验失败: {e}")
         if dom in ("", "runtime"):
             try:
                 from src.domains.runtime.migrations.skill_detail_tables import (
@@ -14773,6 +14782,25 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_install_pool_tables,
     post_check=_post_install_pool_tables,
+)
+
+# ===== [安装机池 TEXT 默认值回填 2026-12-17] Issue #6679 =====
+# 202612070004 建表时把 TEXT 字面量 DEFAULT 剥除（MySQL 版本限制），列变「NOT NULL 无
+# 默认值」→ 省略列的 INSERT 1364。新装库由现行翻译直接带默认值；存量库表已存在，
+# `CREATE TABLE IF NOT EXISTS` 是 no-op，只有这条迁移能补回默认值。
+# 版本号 202612170001：dev-liufei 上已登记的最大版本为 202612140001，按 #3759 取号口径
+# 取当日空闲号。
+from src.domains.mgmt.migrations.install_pool_text_defaults import (  # noqa: E402
+    ensure_install_pool_text_defaults as _fn_install_pool_text_defaults,
+    verify_install_pool_text_defaults as _post_install_pool_text_defaults,
+)
+register_migration(
+    version="202612170001",
+    name="install-pool-text-defaults",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_install_pool_text_defaults,
+    post_check=_post_install_pool_text_defaults,
 )
 
 # ===== [沙箱回连地址候选 2026-12-07] agent_tasks.sandbox_server_url =====
