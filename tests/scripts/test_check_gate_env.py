@@ -50,13 +50,13 @@ def test_undeclared_missing_module_is_labelled():
     assert item["declared_by"] == "undeclared"
 
 
-def test_non_module_import_error_still_reported_as_missing():
+def test_non_module_import_error_not_reported_as_missing():
     def _run(*a, **kw):
         return subprocess.CompletedProcess(a[0], 1, "", "RuntimeError: boom\n")
 
     report = gate.collect_report(find_spec=_ALL_PRESENT, run=_run)
-    assert report["ok"] is False
-    assert report["missing"][0]["error"].endswith("boom")
+    assert report["ok"] is True and report["missing"] == []
+    assert report["import_error"].endswith("boom")
 
 
 def test_ok_when_everything_present():
@@ -68,10 +68,20 @@ def test_main_exit_code_contract(monkeypatch, capsys):
     monkeypatch.setattr(gate, "collect_report", lambda *a, **kw: {"ok": False, "python": "x", "root": ".", "missing": [
         {"module": "pytest", "requirement": "pytest", "declared_by": "pyproject.toml [dev]",
          "used_by": "make test"},
-    ]})
+    ], "import_error": None})
     assert gate.main([]) == gate.MISSING_EXIT
     assert "环境缺失" in capsys.readouterr().out
 
     monkeypatch.setattr(gate, "collect_report", lambda *a, **kw: {
-        "ok": True, "python": "x", "root": ".", "missing": []})
+        "ok": True, "python": "x", "root": ".", "missing": [], "import_error": None})
     assert gate.main([]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_main_import_error_is_code_failure_not_environment(monkeypatch, capsys):
+    monkeypatch.setattr(gate, "collect_report", lambda *a, **kw: {
+        "ok": True, "python": "x", "root": ".", "missing": [],
+        "import_error": "RuntimeError: boom"})
+    assert gate.main([]) == 1
+    out = capsys.readouterr().out
+    assert "导入链失败（非环境缺失）" in out and "boom" in out

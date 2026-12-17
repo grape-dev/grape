@@ -9,10 +9,12 @@ QA 审查会话复用 worker venv（`start-worker.sh` 把 `$WORKER_DIR/.venv/bin
 本脚本在门禁前跑一次，把缺失项与**声明来源**一起列出：
 - 工具链项按 import 名探测（pytest-asyncio / pytest-timeout 由 pytest.ini 的
   `asyncio_mode` / `timeout` 直接依赖）；
-- 仓库导入链按 `make lint` 首行的同一口径实测 `import src.api.main`，失败时取
-  `No module named '<x>'` 的顶层模块名。
+- 仓库导入链按门禁同一解释器实测 `import src.api.main`（门禁前置，lint 不再重复导入）：缺模块时取
+  `No module named '<x>'` 的顶层模块名，其余导入失败单列为「导入链失败（非环境缺失）」，
+  保留错误末行——那种失败归 PR 代码，不冒充环境缺失。
 
-缺失即退出码 3（环境缺失），全部可用退出 0，门禁行为不变。
+缺模块/工具链退出码 3（环境缺失），导入链在代码上崩溃退出码 1，依赖齐全时静默退出 0
+（不改变门禁既有输出）。
 
 用法：
     python3 scripts/check_gate_env.py
@@ -23,7 +25,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import os
 import re
 import subprocess
 import sys
@@ -39,7 +40,7 @@ GATE_TOOLCHAIN = (
     ("ruff", "ruff", "scripts/check_f811.py 的 F811 门禁"),
 )
 
-#: 与 `make lint` 首行 `python3 -c "import src.api.main"` 同口径。
+#: 门禁前置导入检查：lint / test 都复用这一探测，不再各自重复 `import src.api.main`。
 APP_IMPORT = "src.api.main"
 
 MISSING_EXIT = 3
@@ -155,10 +156,10 @@ def _missing_toolchain(find_spec=importlib.util.find_spec) -> list[dict]:
 
 def _app_import_failure(run=subprocess.run, python: str = sys.executable,
                         root: Path = ROOT) -> dict | None:
-    """实测仓库导入链；返回缺失项（无缺失返回 None）。
+    """实测仓库导入链。
 
-    非 `No module named` 的导入失败也计环境缺失——它同样说明当前解释器跑不了门禁，
-    但保留原始末行便于区分「环境缺包」与「代码本身导入即崩」。
+    返回 None（成功）、`{"missing": {...}}`（缺模块，归环境缺失）或
+    `{"error": "..."}`（其余导入失败——导入链在 PR 代码上崩，不是环境缺包）。
     """
     proc = run([python, "-c", f"import {APP_IMPORT}"], cwd=str(root),
                capture_output=True, text=True)
@@ -167,44 +168,47 @@ def _app_import_failure(run=subprocess.run, python: str = sys.executable,
     stderr = proc.stderr or ""
     m = re.search(r"No module named '([^']+)'", stderr)
     if m:
-        return {"module": m.group(1).split(".")[0], "requirement": "",
-                "used_by": f"make lint: import {APP_IMPORT}"}
+        return {"missing": {"module": m.group(1).split(".")[0], "requirement": "",
+                            "used_by": f"make lint / make test: import {APP_IMPORT}"}}
     tail = [ln for ln in stderr.strip().splitlines() if ln.strip()]
-    return {"module": "", "requirement": "",
-            "used_by": f"make lint: import {APP_IMPORT}",
-            "error": tail[-1] if tail else f"import {APP_IMPORT} failed (rc={proc.returncode})"}
+    return {"error": tail[-1] if tail else f"import {APP_IMPORT} failed (rc={proc.returncode})"}
 
 
 def collect_report(root: Path = ROOT, find_spec=importlib.util.find_spec,
                    run=subprocess.run, python: str = sys.executable) -> dict:
     missing = _missing_toolchain(find_spec)
+    import_error = None
     app = _app_import_failure(run=run, python=python, root=root)
     if app:
-        missing.append(app)
+        if "missing" in app:
+            missing.append(app["missing"])
+        else:
+            import_error = app["error"]
     sources = _declaring_sources(root)
     for item in missing:
         declared = sources.get(_norm(item["module"])) if item["module"] else []
         item["declared_by"] = ", ".join(declared) if declared else "undeclared"
-    return {"ok": not missing, "python": python, "root": str(root), "missing": missing}
+    return {"ok": not missing, "python": python, "root": str(root),
+            "missing": missing, "import_error": import_error}
 
 
 def _print_human(report: dict) -> None:
-    if report["ok"]:
-        print(f"gate env OK: {len(GATE_TOOLCHAIN)} 项门禁工具链与 {APP_IMPORT} 导入链可用 "
-              f"({report['python']})")
-        return
-    print(f"环境缺失（gate env missing）：{len(report['missing'])} 项——本机跑不了门禁，"
-          "失败原因不是 PR 代码")
-    for item in report["missing"]:
-        name = item["module"] or "(import error)"
-        print(f"  - {name:20s} 声明来源={item['declared_by']:38s} 用途={item['used_by']}")
-        if item.get("error"):
-            print(f"    {'':20s} 错误={item['error']}")
-        elif item.get("requirement"):
-            print(f"    {'':20s} 需求={item['requirement']}")
-    print("处理：`make install-dev`（或 `pip install -e .[dev]`）补工具链；"
-          "worker 侧由 install-worker 的 WORKER_DEPS 预置（含 pytest / pytest-asyncio / "
-          "pytest-timeout / ruff / SQLAlchemy）。")
+    if report["missing"]:
+        print(f"环境缺失（gate env missing）：{len(report['missing'])} 项——本机跑不了门禁，"
+              "失败原因不是 PR 代码")
+        for item in report["missing"]:
+            name = item["module"] or "(import error)"
+            print(f"  - {name:20s} 声明来源={item['declared_by']:38s} 用途={item['used_by']}")
+            if item.get("requirement"):
+                print(f"    {'':20s} 需求={item['requirement']}")
+        print("处理：`make install-dev`（或 `pip install -e .[dev]`）补工具链；"
+              "worker 侧由 install-worker 的 WORKER_DEPS 预置（含 pytest / pytest-asyncio / "
+              "pytest-timeout / ruff / SQLAlchemy）。")
+    elif report.get("import_error"):
+        print(f"导入链失败（非环境缺失）：import {APP_IMPORT} 在本机崩了，归 PR 代码，"
+              "不是环境缺包")
+        print(f"  错误={report['import_error']}")
+    # 依赖齐全时静默：不向门禁输出添噪声
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,7 +221,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False))
     else:
         _print_human(report)
-    return 0 if report["ok"] else MISSING_EXIT
+    if report["missing"]:
+        return MISSING_EXIT
+    return 1 if report.get("import_error") else 0
 
 
 if __name__ == "__main__":

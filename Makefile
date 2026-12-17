@@ -12,11 +12,12 @@
 #   make clean   - remove build artifacts and caches
 #   make docker  - build and run via docker-compose (from deploy/)
 
-PYTHON ?= $(shell [ -x venv/bin/python ] && echo venv/bin/python || echo python3)
+# 解释器：优先仓库自带的 venv/，其次 .venv/，否则 python3。门禁探测、lint 首行与
+# make test 必须同一解释器——否则仅存在 .venv/ 时探测通过而 pytest 仍 ModuleNotFoundError。
+PYTHON ?= $(shell if [ -x venv/bin/python ]; then echo venv/bin/python; elif [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 PORT ?= 3000
 VENV ?= .venv
-# 测试解释器：优先仓库自带的 venv/ 或 .venv/（本仓库部署用 venv/），否则退回 PYTHON
-TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON))
+TEST_PYTHON ?= $(PYTHON)
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 
@@ -40,7 +41,7 @@ install-worker: ## Install worker-only dependencies
 
 .PHONY: gate-env
 gate-env: ## Probe gate toolchain + repo import chain; exit 3 when the machine cannot run the gates (Issue #5417)
-	@$(TEST_PYTHON) scripts/check_gate_env.py
+	@$(PYTHON) scripts/check_gate_env.py
 
 test: gate-env ## Run pytest test suite
 	$(PYTHON) -m pytest tests/ -v
@@ -77,7 +78,6 @@ sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
 lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
-	$(PYTHON) -c "import src.api.main; print('import OK')"
 	$(PYTHON) scripts/check_undefined_names.py
 	$(PYTHON) scripts/check_duplicate_defs.py
 	$(PYTHON) scripts/check_f811.py
