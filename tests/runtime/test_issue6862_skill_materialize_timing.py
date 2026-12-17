@@ -219,3 +219,30 @@ def test_worker_gate_wait_runs_off_event_loop(tmp_path, monkeypatch):
 
     assert asyncio.run(_run()) is None
     assert ticks[0] >= 5, f"event loop blocked during bounded wait (ticks={ticks[0]})"
+
+
+def test_mismatch_error_is_pure_and_only_wait_expiry_counts(tmp_path):
+    """CS5-16 回归：skill_mismatch_error 不再递增计数（纯格式化）；只有
+    等待预算耗尽（_wait_for_bound_skill 等满未落盘）才计 materialize timeout。"""
+    import time as _time
+    from prometheus_client import CollectorRegistry
+    from src.kernel import batch_fault_metrics as bfm
+    import src.domains.runtime.engine.skill_materialize as sm
+
+    saved, bfm._FAULT = bfm._FAULT, None
+    try:
+        reg = CollectorRegistry()
+        bfm.install(reg)
+        c = bfm._FAULT.labels(kind="skill_materialize_timeout", detail="wait_budget_expired")
+        b0 = c._value.get()
+        # ① 纯格式化：多种 category 的 sv 都不产生计数（差值为 0）
+        for cat in ("materializing", "materialized_elsewhere", "not_materialized"):
+            body = sm.skill_mismatch_error({"reason": "r", "category": cat})
+            assert body.startswith("[skill_mismatch]")
+        assert c._value.get() - b0 == 0
+        # ② 预算耗尽：等满 budget 仍未落盘 → 恰计一次 skill_materialize_timeout
+        out = sm._wait_for_bound_skill(str(tmp_path), "no_such_skill", budget=0.05)
+        assert out["found"] is False and out["attempts"] >= 1
+        assert c._value.get() - b0 == 1
+    finally:
+        bfm._FAULT = saved

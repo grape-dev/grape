@@ -40,6 +40,28 @@ def test_install_idempotent():
         bfm._FAULT = saved
 
 
+def test_fault_inc_accumulates_by_kind_and_detail():
+    """CS8-02：成功累计路径——kind/detail 标签精确归位、值单调累计。"""
+    saved, bfm._FAULT = bfm._FAULT, None
+    try:
+        reg = CollectorRegistry()
+        bfm.install(reg)
+        bfm.fault_inc("wrapper_identity_mismatch", detail="cjk")
+        bfm.fault_inc("wrapper_identity_mismatch", detail="cjk")
+        bfm.fault_inc("skill_materialize_timeout", detail="wait_budget_expired")
+        # 计数器初值不承诺从 0 起（注册器实现相关），按仓内惯例做差值断言
+        # （同 test_issue_3751 的 counter._value.get() 前后差）。
+        c1 = bfm._FAULT.labels(kind="wrapper_identity_mismatch", detail="cjk")
+        c2 = bfm._FAULT.labels(kind="skill_materialize_timeout", detail="wait_budget_expired")
+        b1, b2 = c1._value.get(), c2._value.get()
+        bfm.fault_inc("wrapper_identity_mismatch", detail="cjk")
+        bfm.fault_inc("wrapper_identity_mismatch", detail="cjk")
+        bfm.fault_inc("skill_materialize_timeout", detail="wait_budget_expired")
+        assert c1._value.get() - b1 == 2
+        assert c2._value.get() - b2 == 1
+    finally:
+        bfm._FAULT = saved
+
 def test_unknown_kind_not_counted():
     saved, bfm._FAULT = bfm._FAULT, None
     try:

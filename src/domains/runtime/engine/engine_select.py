@@ -2424,6 +2424,14 @@ def resolve_default_engine(repo_key: str, agent_type: str = "") -> int | None:
         return random.choice(cand)["runtime_id"]
     return None
 
+def _fold_col(col: str) -> str:
+    """仓库级凭据匹配的列表达式：MySQL 原列（*_ci collation 大小写不敏感），
+    SQLite 用 ``LOWER()`` 折叠。与认领侧 ``_claim_repo_key_expr`` 同口径
+    （service.py）；MySQL 上 ``LOWER()`` 包裹 rc.repo_key/owner_id 会使
+    既有索引失效（CS4-15）。"""
+    from src.kernel.session_manager import _is_mysql_backend
+    return col if _is_mysql_backend() else f"LOWER({col})"
+
 def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str = "",
                   user_id: int | str = 0, _raise_on_failure: bool = False) -> list[dict]:
     """返回某仓库在某档位的候选引擎：repo=仓库级；global=远端全局；local=本机直连。
@@ -2477,9 +2485,9 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
                         # 任一路即视为「属于当前仓库」，占位符与参数同源构造（S100/D75）。
                         # Issue #7246：两侧 LOWER 折叠，与认领 SQL 大小写同口径。
-                        f"AND (LOWER(rc.owner_id) IN ({_ph}) OR LOWER(rc.repo_key) IN ({_ph})"
+                        f"AND ({_fold_col("rc.owner_id")} IN ({_ph}) OR {_fold_col("rc.repo_key")} IN ({_ph})"
                         " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
-                        f" WHERE LOWER(repo_key) IN ({_ph}))) ORDER BY r.id",
+                        f" WHERE {_fold_col("repo_key")} IN ({_ph}))) ORDER BY r.id",
                         _fargs * 3)
                 else:
                     # 2026-11-20 用户裁定：「别人仓库的也不能用」。
@@ -2513,9 +2521,9 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             " COALESCE(rc.repo_key,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                            f"AND (LOWER(rc.owner_id) IN ({_ph2}) OR LOWER(rc.repo_key) IN ({_ph2})"
+                            f"AND ({_fold_col("rc.owner_id")} IN ({_ph2}) OR {_fold_col("rc.repo_key")} IN ({_ph2})"
                             " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
-                            f" WHERE LOWER(repo_key) IN ({_ph2}))) ORDER BY r.id",
+                            f" WHERE {_fold_col("repo_key")} IN ({_ph2}))) ORDER BY r.id",
                             tuple(_repo_cands) * 3)
             elif scope == "local":
                 # Issue #5294：开关开启后本机直连档零候选（引擎列表/场景候选/chat

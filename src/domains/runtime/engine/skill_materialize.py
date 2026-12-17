@@ -707,6 +707,12 @@ def _wait_for_bound_skill(skill_dir: str, bound: str,
     while True:
         _remaining = _deadline - time.monotonic()
         if _remaining <= 0:
+            # 只有真正「等满预算仍未落盘」才计 materialize timeout（CS5-16：
+            # 此前的计数在 skill_mismatch_error 格式化函数里，materializing/
+            # materialized_elsewhere/not_materialized 等非超时拒跑也会被计入，
+            # 指标语义与告警口径偏移）。
+            from src.kernel.batch_fault_metrics import fault_inc
+            fault_inc("skill_materialize_timeout", detail="wait_budget_expired")
             break
         time.sleep(min(_interval, _remaining))
         out["attempts"] += 1
@@ -743,9 +749,6 @@ def _with_skill_diagnostics(sv: dict, skill_dir: str, bound: str,
     return sv
 
 def skill_mismatch_error(sv: dict) -> str:
-    from src.kernel.batch_fault_metrics import fault_inc
-    fault_inc("skill_materialize_timeout",
-              detail=((sv or {}).get("category") or "unknown"))
     _reason = (sv or {}).get("reason") or "skill consistency check failed"
     msg = f"[skill_mismatch] {_reason}"
     # Issue #6862：拒跑现场自重述 reason 的对象名升级为可定位事实——期望目录（绝对路径）
