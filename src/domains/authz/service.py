@@ -1,4 +1,4 @@
-"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
+﻿"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
 
 对应 `permission-model-v2.md`：
 - 授予 = 绑定并集 ∪ 组织默认档 ∪ 系统授予；
@@ -99,6 +99,9 @@ CAP_LABELS_ZH: dict[str, str] = {
     "org.settings.write": "修改组织设置",
     "org.settings.delete": "删除组织",
     "org.repo.create": "在组织下建仓",
+    "org.repo.update": "修改组织仓库配置",
+    "org.repo.delete": "移除组织仓库",
+    "org.repo.transfer": "转移组织仓库",
     "org.audit.read": "查看组织审计",
     "platform.user.read": "查看平台用户",
     "platform.user.write": "管理平台用户",
@@ -1092,6 +1095,9 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("org.role.grant", "org", "role", "grant", 1, "jwt|key"),
     ("org.settings.write", "org", "settings", "write", 1, "jwt|key"),
     ("org.repo.create", "org", "repo", "create", 1, "jwt|key"),
+    ("org.repo.update", "org", "repo", "update", 1, "jwt|key"),
+    ("org.repo.delete", "org", "repo", "delete", 1, "jwt|key"),
+    ("org.repo.transfer", "org", "repo", "transfer", 1, "jwt|key"),
     ("org.audit.read", "org", "audit", "read", 0, "jwt|key"),
     ("org.settings.delete", "org", "settings", "delete", 1, "jwt"),
     ("platform.user.read", "platform", "user", "read", 0, "jwt|key"),
@@ -1160,7 +1166,7 @@ def seed_min() -> None:
         ("repo-viewer", ["repo.*.read"], []),
         ("repo-admin", ["repo.*"], []),
         ("org-member", ["org.member.read", "repo.*.read"], []),
-        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.create"], []),
+        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.*"], []),
         ("org-owner", ["org.*", "repo.*.read"], []),
         ("platform-admin", ["platform.*"], []),
         ("platform-operator", ["platform.audit.read", "platform.patrol.invoke"], []),

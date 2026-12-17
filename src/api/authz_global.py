@@ -253,6 +253,9 @@ def _iter_route_specs(routes):
 _EXPLICIT_ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("/api/orgs/{org_id}", "PUT"): ("org.settings.write", "org"),
     ("/api/orgs/{org_id}", "DELETE"): ("org.settings.delete", "org"),
+    ("/api/orgs/{org_id}/repos/{repo_key}/branch", "PUT"): ("org.repo.update", "org"),
+    ("/api/orgs/{org_id}/repos/{repo_key}/transfer", "POST"): ("org.repo.transfer", "org"),
+    ("/api/orgs/{org_id}/repos/{repo_key}", "DELETE"): ("org.repo.delete", "org"),
     ("/api/settings/credentials", "GET"): ("self.credential.read", "self"),
     ("/api/settings/credentials", "PUT"): ("self.credential.write", "self"),
     ("/api/settings/credentials/reveal", "POST"): ("self.credential.read", "self"),
@@ -365,7 +368,7 @@ def _log_coverage_summary(entries: list[Entry]) -> None:
 def _strict_write_modules() -> set[str]:
     """shadow 下仍需拦截的写模块；默认只覆盖业务写起步范围。"""
     raw = os.environ.get("GRAPE_AUTHZ_FAIL_CLOSED_WRITES",
-                         "repo.issue,repo.pull_request,repo.comment,org.settings")
+                         "repo.issue,repo.pull_request,repo.comment,org.settings,org.repo")
     return {m.strip() for m in raw.split(",") if m.strip()}
 
 
