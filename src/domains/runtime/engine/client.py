@@ -17,6 +17,9 @@ log = logging.getLogger("devops-bot")
 _DEFAULT_RETRY_JITTER = 0.2
 _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
+#: 401 响应体解析上限：撤销信号嵌在 detail 尾部，截断后无法解析；日志仍只取前段。
+_ERR_BODY_PARSE_LIMIT = 4096
+
 
 def _client_retry_jitter() -> float:
     raw = os.environ.get("GRAPE_CLIENT_RETRY_JITTER", "")
@@ -81,9 +84,8 @@ def _revoked_deleted_signal(text: str) -> tuple[bool, int]:
     兼容三种形态：FastAPI 401 的 `{"detail": {...}}` 包装、裸 detail dict、顶层
     `code` 字符串。任何解析失败 → (False, 0)（与旧版无信号行为一致）。
     """
-    import json as _json
     try:
-        _d = _json.loads(text) if text and str(text).strip().startswith("{") else None
+        _d = json.loads(text) if text and str(text).strip().startswith("{") else None
         if not isinstance(_d, dict):
             return False, 0
         _sig = (_d.get("detail") or {}) if isinstance(_d.get("detail"), dict) else _d
@@ -515,10 +517,10 @@ class RuntimeClient:
                             log.debug(f"runtime 404 body read failed: {_e}")
                         raise RuntimeGoneError(path, _404txt)
                     if resp.status == 401:
-                        txt = (await resp.text())[:200]
-                        log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt}")
-                        # Issue #7375：携带响应文本 → revoked_deleted 信号可解析，
-                        # 撤销（吊销=删除）场景 worker 立即 retire 不等 5 轮。
+                        txt = (await resp.text())[:_ERR_BODY_PARSE_LIMIT]
+                        log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt[:200]}")
+                        # Issue #7375：携带完整响应文本 → revoked_deleted 信号可解析，
+                        # 撤销（吊销=删除）场景 worker 立即 retire 不等 5 轮。日志只取前段。
                         raise CredentialRevokedError(path, txt)
                     if resp.status >= 400:
                         txt = (await resp.text())[:200]

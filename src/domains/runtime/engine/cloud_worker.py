@@ -2410,6 +2410,17 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
     # refresh 循环每 60s 轻量 list_templates 对比，发现新增 → set 探测唤醒事件。
     _last_platform_tids: dict = {}
 
+    def _retire_and_exit(message: str, note_reason: str, retire_reason: str) -> None:
+        """401 收口：log → 落终态 → 退役 unit → 退出。
+
+        whoami 与 refresh 两条入口共用：终态先落库，重启后由启动闸门零 HTTP 拦下；
+        unit 退场（disable --now）挡住 systemd 的 Restart 与开机 wants 软链。
+        """
+        log.error(message)
+        _note_credential_invalid(client, device_name, installed, reason=note_reason)
+        _retire_revoked_credential(retire_reason)
+        sys.exit(1)
+
     async def _template_refresh_loop():
         nonlocal _whoami_401_streak, _whoami_tick, _probe_fail_count
         _fail_streak = 0
@@ -2499,26 +2510,20 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         # Issue #7375：401 明示撤销（credential_revoked_deleted 信号）→
                         # 服务端已删行，立即落终态退役，不等 5 轮 streak。
                         if getattr(_we, "revoked_deleted", False):
-                            log.error(f"credential revoked-deleted (credential id="
-                                      f"{getattr(_we, 'credential_id', 0)}), retiring")
-                            _note_credential_invalid(client, device_name, installed,
-                                                     reason="revoked-deleted signal on whoami")
-                            _retire_revoked_credential("whoami 401 revoked-deleted signal")
-                            import sys as _sys
-                            _sys.exit(1)
+                            _retire_and_exit(
+                                f"credential revoked-deleted (credential id="
+                                f"{getattr(_we, 'credential_id', 0)}), retiring",
+                                "revoked-deleted signal on whoami",
+                                "whoami 401 revoked-deleted signal")
                         _whoami_401_streak += 1
                         log.warning(f"[whoami] auth failure streak={_whoami_401_streak}: {_we}")
                         # [N=5 用户裁定 2026-10-30] 401 是确定性证据(网络抖动产生超时/连接错误而非 401),
                         # 5 次(~75s)足够容错真 TLS hiccup 又不拖吊销判定
                         if _whoami_401_streak >= 5:
-                            log.error("credential revoked (whoami 401/403 x5), retiring")
                             # 先落终态再退役：重启后由启动闸门零 HTTP 拦下；unit 退场
                             # （disable --now）挡住 systemd 的 Restart + 开机 wants 软链。
-                            _note_credential_invalid(client, device_name, installed,
-                                                     reason="401/403 on whoami x5")
-                            _retire_revoked_credential("whoami 401/403 x5")
-                            import sys as _sys
-                            _sys.exit(1)
+                            _retire_and_exit("credential revoked (whoami 401/403 x5), retiring",
+                                             "401/403 on whoami x5", "whoami 401/403 x5")
                     except Exception as _we:
                         log.warning(f"[whoami] follow failed: {_we}")
                 # 新引擎加进心跳列表（原地 append，run_loop 共享此 list）——
@@ -2548,25 +2553,19 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
             except _CRE as _we_sig:
                 # Issue #7375：确定性撤销信号 → 立即落终态退役（同 whoami 路径口径）。
                 if getattr(_we_sig, "revoked_deleted", False):
-                    log.error(f"credential revoked-deleted (credential id="
-                              f"{getattr(_we_sig, 'credential_id', 0)}), retiring")
-                    _note_credential_invalid(client, device_name, installed,
-                                             reason="revoked-deleted signal on refresh")
-                    _retire_revoked_credential("refresh 401 revoked-deleted signal")
-                    import sys as _sys
-                    _sys.exit(1)
+                    _retire_and_exit(
+                        f"credential revoked-deleted (credential id="
+                        f"{getattr(_we_sig, 'credential_id', 0)}), retiring",
+                        "revoked-deleted signal on refresh",
+                        "refresh 401 revoked-deleted signal")
                 # [401 自杀修复] 凭据吊销: 每轮 refresh 直接计数(不占 5 周期 whoami 位),
                 # N=10 与 spec §6.3 心跳口径一致(~150s 判定)
                 _whoami_401_streak += 1
                 log.warning(f"[refresh] credential revoked streak={_whoami_401_streak}")
                 # [N=5 用户裁定 2026-10-30] 同 whoami 路径统一(原 10 偏保守——401 确定性证据无需长窗口)
                 if _whoami_401_streak >= 5:
-                    log.error("credential revoked (refresh 401 x5), retiring")
-                    _note_credential_invalid(client, device_name, installed,
-                                             reason="401 on template refresh x5")
-                    _retire_revoked_credential("refresh 401 x5")
-                    import sys as _sys
-                    _sys.exit(1)
+                    _retire_and_exit("credential revoked (refresh 401 x5), retiring",
+                                     "401 on template refresh x5", "refresh 401 x5")
             except Exception as e:
                 _fail_streak += 1
                 log.warning(f"template refresh failed (streak={_fail_streak}): {e}")
@@ -3187,8 +3186,7 @@ def main():
             await _whoami_follow_and_guard(client)
         except RuntimeError as _ge:
             log.error(f"startup guard failed: {_ge}")
-            import sys as _sys
-            _sys.exit(1)
+            sys.exit(1)
         except Exception as _we:
             log.warning(f"startup whoami follow failed: {_we}")
 
