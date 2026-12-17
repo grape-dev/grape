@@ -1306,6 +1306,16 @@ function repoMapStatus(item) {
   const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
   return aiToMap[ai] || String((item && item.status) || 'none')
 }
+// 后端 AI 失败以错误码落库（analysis_no_engine / analysis_stalled），这里映射到当前语言；
+// 存量行里的旧文案不认识 key，原样透传。
+const ANALYSIS_ERROR_KEYS = {
+  analysis_no_engine: 'detail.analysis_no_engine',
+  analysis_stalled: 'detail.analysis_stalled',
+}
+function analysisErrorText(raw) {
+  const code = String(raw || '')
+  return ANALYSIS_ERROR_KEYS[code] ? t(ANALYSIS_ERROR_KEYS[code]) : code
+}
 function repoMapItem(repo) {
   const key = String((repo && repo.repo_key) || '')
   const item = repoMap.value.find((x) => x.repo_key === key) || null
@@ -1315,7 +1325,7 @@ function repoMapItem(repo) {
   return {
     ...item,
     status: repoMapStatus(item),
-    error: ai === 'failed' ? (item.ai_error || item.error) : item.error,
+    error: ai === 'failed' ? analysisErrorText(item.ai_error || item.error) : analysisErrorText(item.error),
     analyzed_at: item.ai_analyzed_at || item.analyzed_at,
   }
 }
@@ -1837,7 +1847,7 @@ function changeLinkedRepoBranch(repo, value) {
       if (d && d.analysis_triggered) {
         G.app.showToast(ct('organizations.workbench.repos.branch_change_success'))
       } else {
-        const reason = String((d && d.analysis && d.analysis.reason) || '')
+        const reason = analysisErrorText((d && d.analysis && d.analysis.reason) || '')
         G.app.showToast(
           ct('organizations.workbench.repos.branch_change_pending', { reason: reason })
         )

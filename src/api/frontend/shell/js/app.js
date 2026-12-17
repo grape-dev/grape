@@ -2123,17 +2123,11 @@ function loadEngineMeta() {
     });
   }
   function _updateLobbyOrgName() {
-    // 延迟读取，等 switchOrg 写完 localStorage
+    // 大厅头部的空间名由 Vue 从组织上下文派生；壳层只保证组织列表就绪并通知刷新。
     setTimeout(function() {
       _fetchOrgs().then(function(orgs) {
         if (!orgs || orgs.length === 0) return;
-        var currentId = _ensureOrgContext(orgs);
-        var current = orgs.find(function(o) { return String(o.id) === String(currentId); });
-        var nameEl = document.getElementById('lobbyOrgName');
-        if (nameEl && current) {
-          nameEl.textContent = current.name;
-        }
-        // 大厅头部由 Vue 渲染：用事件让它按当前空间刷新标签（个人空间 → 个人空间名）。
+        _ensureOrgContext(orgs);
         try { window.dispatchEvent(new CustomEvent('grape:lobby-space')); } catch (e) {}
       }).catch(function() {});
     }, 200);

@@ -581,9 +581,15 @@ def dispatch_context_file_read(org_id: str, dispatch_id: str,
 
 
 def build_dispatch_context_bundle(org_id: str, dispatch_id: str) -> dict:
-    """CLI/API 读取入口：返回批次 + 快照 manifest + 快照正文（不可见/不存在返回 {}）。"""
+    """CLI/API 读取入口：返回批次 + 快照 manifest + 快照正文。
+
+    与 HTTP 端点同口径：只有不可见/不存在返回 {}；快照缺失由 degraded/warnings
+    表达，批次仍可读，否则同一份数据在 CLI 侧会变成「批次不存在」。
+    """
     bundle, status = dispatch_context_read(org_id, dispatch_id)
-    return bundle if status == DispatchContextStatus.OK else {}
+    if status in (DispatchContextStatus.NOT_FOUND, DispatchContextStatus.FORBIDDEN):
+        return {}
+    return bundle
 
 
 def _json_title(raw: str) -> str:

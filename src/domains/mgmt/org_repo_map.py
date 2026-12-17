@@ -204,10 +204,10 @@ def get_ai_status(org_id: str, repo_key: str) -> dict:
     return out
 
 
-NO_ENGINE_ANALYSIS_ERROR = (
-    "没有可用的执行引擎：在线 worker 未配置凭据，分析任务无人认领")
+# 落库/接口只携带错误码，文案由前端按当前语言映射（code -> i18n key）。
+NO_ENGINE_ANALYSIS_ERROR = "analysis_no_engine"
 
-ANALYSIS_STALLED_ERROR = "分析任务已结束但没有回写结果，请重新触发分析"
+ANALYSIS_STALLED_ERROR = "analysis_stalled"
 
 
 def _window_seconds(env_name: str, default: int) -> int:

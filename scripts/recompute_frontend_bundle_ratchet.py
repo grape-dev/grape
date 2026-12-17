@@ -63,6 +63,12 @@ def _load_ratchet():
     return mod
 
 
+def _write_lf(path: Path, text: str) -> None:
+    """按 LF 落盘：Windows 下 write_text 会写成 CRLF，整文件换行噪声会污染 diff。"""
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 def _write_page_keys(targets: dict) -> dict:
     """把壳页里每个 chunk 的 ?v= 替换为产物摘要；返回 {chunk: 写入的键}。"""
     pages = sorted(SHELL.glob("*.html"))
@@ -78,7 +84,7 @@ def _write_page_keys(targets: dict) -> dict:
         written[bundle] = key
     for page, text in texts.items():
         if text != page.read_text(encoding="utf-8"):
-            page.write_text(text, encoding="utf-8")
+            _write_lf(page, text)
     return written
 
 
@@ -91,7 +97,7 @@ def _write_inject_keys(entries: dict, inject_keys: dict) -> dict:
         text = entry.read_text(encoding="utf-8")
         new = LOOSE_INJECT_KEY.sub(lambda m: m.group(1) + inject_keys[bundle], text, count=1)
         if new != text:
-            entry.write_text(new, encoding="utf-8")
+            _write_lf(entry, new)
         written[bundle] = inject_keys[bundle]
     return written
 
@@ -121,7 +127,7 @@ def _rewrite_tables(actual: dict) -> None:
     _shipped = "\n".join(shipped_lines) + "\n"
     text = re.sub(r"FROZEN = \{.*?\}\n", lambda _m: _frozen, text, count=1, flags=re.S)
     text = re.sub(r"SHIPPED = \{.*?\}\n", lambda _m: _shipped, text, count=1, flags=re.S)
-    TEST_FILE.write_text(text, encoding="utf-8")
+    _write_lf(TEST_FILE, text)
 
 
 def _head_commit():

@@ -143,7 +143,9 @@ def _css_sources(names: list) -> set:
 def _sha(paths) -> str:
     h = hashlib.sha1()
     for s in sorted(paths):
-        h.update(str(s.relative_to(APP)).encode())
+        # 指纹必须跨平台一致：同一个检出在 Windows/Linux 上要给同一个值，
+        # 否则冻结表换台机器重算就整表判红。
+        h.update(s.relative_to(APP).as_posix().encode())
         h.update(b"\0")
         h.update(s.read_bytes())
         h.update(b"\0")
@@ -195,5 +197,5 @@ def bundles() -> dict[str, Bundle]:
         srcs = _sources_of(entry)
         css_sha = _sha(_css_sources(names)) if names else None
         out[bundle] = Bundle(ver, css_ver, _sha(srcs),
-                             sorted(str(s.relative_to(APP)) for s in srcs), css_sha)
+                             sorted(s.relative_to(APP).as_posix() for s in srcs), css_sha)
     return out

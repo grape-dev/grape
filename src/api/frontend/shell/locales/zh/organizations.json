@@ -108,6 +108,8 @@
     "repo_map_started": "已启动 {n} 个仓库的分析任务",
     "repo_map_one_done": "仓库地图已更新",
     "repo_map_failed": "仓库地图操作失败: {msg}",
+    "analysis_no_engine": "没有可用的执行引擎：在线 worker 未配置凭据，分析任务无人认领",
+    "analysis_stalled": "分析任务已结束但没有回写结果，请重新触发分析",
     "upgrade_title": "升级为完整组织",
     "upgrade_hint": "该组织创建于组织仓库能力上线前，尚未绑定组织仓库。升级后将自动补齐组织仓库、组织场景、分支和仓库地图分析；不会删除成员、关联仓库或历史数据。",
     "upgrade_button": "一键升级",
