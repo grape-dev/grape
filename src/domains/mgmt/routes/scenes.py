@@ -219,18 +219,34 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
         pass
     return ""
 
+def _is_api_key(user: dict) -> bool:
+    return str((user or {}).get("auth_type") or "") == "api_key"
+
+
 def _require_scene_repo_read(user: dict, repo_key: str) -> None:
     if not repo_key:
+        return
+    if _is_api_key(user):
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
+        owner, repo = split_owner_repo(repo_key)
+        guard_repo(user, "repo.scene.read", owner, repo, fail_closed=True)
         return
     from src.api.deps import check_repo_access
     check_repo_access(user, repo_key)
 
 
-def _require_scene_repo_write(user: dict, repo_key: str) -> None:
+def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo.scene.update") -> None:
     if not repo_key:
         return
+    if _is_api_key(user):
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
+        owner, repo = split_owner_repo(repo_key)
+        guard_repo(user, capability, owner, repo, fail_closed=True)
+        return
     from src.api.deps import check_repo_write_access
-    check_repo_write_access(user, repo_key, "repo.scene.update")
+    check_repo_write_access(user, repo_key, capability)
 
 
 def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
@@ -4105,7 +4121,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库级场景需要先选择仓库"})
 
-    _require_scene_repo_write(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.create")
 
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
@@ -4696,7 +4712,7 @@ def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), 
         except Exception:
             pass
 
-    _require_scene_repo_write(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.delete")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
