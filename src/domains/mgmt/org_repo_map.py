@@ -199,7 +199,7 @@ def get_ai_status(org_id: str, repo_key: str) -> dict:
     out = dict(zip(cols, row))
     _display_ai_meta(
         out, engine_ready=analysis_engine_ready(),
-        execution_live=analysis_execution_running(str(org_id)),
+        execution_state=analysis_execution_state(str(org_id), str(repo_key)),
         has_result=bool(out.get("has_result")))
     return out
 
@@ -230,6 +230,11 @@ ANALYSIS_DISPATCH_GRACE_SECONDS = _window_seconds(
 ANALYSIS_HEARTBEAT_STALE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480)
 
+# 任务还在队列里等机器（尚无执行记录）时的宽限：派发宽限只覆盖「已派发未起跑」，
+# 排队时长取决于负载，与派发→首条消息的 P95 不是同一口径。
+ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
+    "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", 900)
+
 
 def analysis_engine_ready() -> bool | None:
     """分析任务只能由已配置凭据的在线引擎认领；探测故障返回 None（未知）。"""
@@ -243,40 +248,49 @@ def analysis_engine_ready() -> bool | None:
         return None
 
 
-def analysis_execution_running(org_id: str) -> bool | None:
-    """组织分析任务当前是否有仍在心跳的执行；探测失败返回 None（未知）。"""
+def analysis_execution_state(org_id: str, repo_key: str = "") -> str | None:
+    """某仓分析任务的执行事实：live / dispatched / stale / none；探测失败 None。
+
+    台账按**仓库**记，执行信号也必须按仓库探：组织主仓的 autopilot task 不能
+    代表同组织其它仓库在跑（也不会把排队中的仓库说成执行中）。
+    """
     try:
         from src.domains.mgmt.user.org_db import get_org
         from src.domains.runtime import public as _rt
         from src.kernel.bulk_read import reader
 
         org = get_org(str(org_id)) or {}
-        org_repo_key = str(org.get("org_repo_key") or "")
-        if not org_repo_key:
-            return False
+        key = str(repo_key or "").strip() or str(org.get("org_repo_key") or "")
+        if not key:
+            return "none"
         # 读路径走免锁通道：锁内查询会与心跳/claim 的写路径串行。
         with reader("mgmt") as c:
-            row = c.execute(
-                "SELECT id FROM autopilot_tasks WHERE repo_key=? AND skill_name=? LIMIT 1",
-                (org_repo_key, "org-repo-analyzer"),
-            ).fetchone()
-        if not row:
-            return False
+            rows = c.execute(
+                "SELECT id FROM autopilot_tasks WHERE repo_key=? AND skill_name=?",
+                (key, "org-repo-analyzer"),
+            ).fetchall()
+        task_ids = [int(r[0]) for r in rows]
+        if not task_ids:
+            return "none"
         # 执行记录可能停在 running，但它的 agent 任务已终结（进程被重启/杀掉）：
         # 只有消息仍在心跳窗口内才算「分析中」。
-        activity = _rt.autopilot_execution_activity([row[0]])
-        for exec_row in activity.get(int(row[0]), []):
-            agent_task_id = str(exec_row.get("agent_task_id") or "")
-            if agent_task_id:
-                if _heartbeat_fresh(str(exec_row.get("latest_message_at") or "")):
-                    return True
-                continue
-            # 尚无 agent 任务：仅派发宽限期内的执行算进行中。
-            if not _stalled_running(str(exec_row.get("created_at") or "")):
-                return True
-        return False
+        activity = _rt.autopilot_execution_activity(task_ids) or {}
+        states: list[str] = []
+        for exec_rows in activity.values():
+            for exec_row in exec_rows:
+                if not str(exec_row.get("agent_task_id") or ""):
+                    states.append("dispatched")
+                elif _heartbeat_fresh(str(exec_row.get("latest_message_at") or "")):
+                    states.append("live")
+                else:
+                    states.append("stale")
+        if "live" in states:
+            return "live"
+        if "dispatched" in states:
+            return "dispatched"
+        return "stale" if states else "none"
     except Exception as exc:  # noqa: BLE001 - 探测失败与「确实没在跑」必须区分
-        log.warning(f"analysis execution probe failed org={org_id}: {exc}")
+        log.warning(f"analysis execution probe failed org={org_id} repo={repo_key}: {exc}")
         return None
 
 
@@ -288,12 +302,12 @@ def _age_seconds(stamp: str) -> float:
     return (datetime.now(timezone.utc) - seen).total_seconds()
 
 
-def _stalled_running(updated_at: str) -> bool:
-    """running 超过派发宽限期仍未观测到执行中的任务 → 判为未回写。"""
+def _within_window(stamp: str, seconds: int) -> bool:
+    """时间戳是否仍在窗口内；不可解析时不判死（保持分析中）。"""
     try:
-        return _age_seconds(updated_at) > ANALYSIS_DISPATCH_GRACE_SECONDS
+        return _age_seconds(stamp) <= seconds
     except Exception:  # noqa: BLE001 - 时间格式不可解析时不判死
-        return False
+        return True
 
 
 def _heartbeat_fresh(stamp: str) -> bool:
@@ -337,11 +351,12 @@ def mark_ai_status(org_id: str, repo_key: str, status: str, *,
 
 
 def _display_ai_meta(meta: dict, *, engine_ready: bool | None,
-                     execution_live: bool | None,
+                     execution_state: str | None,
                      has_result: bool) -> None:
     """把台账状态投影成可见状态：running / succeeded / failed，不写库。
 
     读路径只做展示映射，不得写库：GET 上执行 UPDATE 会把只读复用放大成写。
+
     """
     status = str(meta.get("status") or "")
     if status not in ("queued", "running"):
@@ -355,13 +370,25 @@ def _display_ai_meta(meta: dict, *, engine_ready: bool | None,
         meta["status"] = "failed"
         meta["error"] = NO_ENGINE_ANALYSIS_ERROR
         return
-    if execution_live is None:
+    if execution_state is None:
         meta["status"] = "running"
         meta["execution_probe_degraded"] = True
         return
-    if execution_live or not _stalled_running(
-            meta.get("updated_at") or meta.get("analyzed_at")):
-        # 执行仍在跑，或刚触发、调度器还没落执行记录：都按分析中展示。
+    stamp = meta.get("updated_at") or meta.get("analyzed_at")
+    if execution_state == "live":
+        # 执行仍在心跳：分析中。
+        meta["status"] = "running"
+        meta["error"] = ""
+        return
+    if execution_state == "dispatched" and _within_window(
+            stamp, ANALYSIS_DISPATCH_GRACE_SECONDS):
+        # 已派发、调度器还没落 agent 任务：宽限内按分析中。
+        meta["status"] = "running"
+        meta["error"] = ""
+        return
+    if execution_state == "none" and _within_window(
+            stamp, ANALYSIS_QUEUE_GRACE_SECONDS):
+        # 还在队列里等机器：排队宽限内按分析中，超过才判停滞。
         meta["status"] = "running"
         meta["error"] = ""
         return
@@ -1302,10 +1329,10 @@ def _ai_status_map(org_id: str) -> dict[str, dict]:
                 log.debug(f"org_repo_map ai json parse failed org={org_id} repo={r[0]}: {exc}")
             out[str(r[0])] = meta
         engine_ready = analysis_engine_ready()
-        execution_live = analysis_execution_running(str(org_id))
         for repo_key, meta in out.items():
             _display_ai_meta(meta, engine_ready=engine_ready,
-                             execution_live=execution_live,
+                             execution_state=analysis_execution_state(
+                                 str(org_id), repo_key),
                              has_result=has_result.get(repo_key, False))
         return out
     except Exception as exc:  # noqa: BLE001 - 缺表/分库时退回纯地图视图

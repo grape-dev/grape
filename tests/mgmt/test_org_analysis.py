@@ -511,7 +511,7 @@ def test_stalled_running_shows_failed(monkeypatch):
                         lambda *a, **kw: written.append((a, kw)))
 
     meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
-    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=False,
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state="none",
                                   has_result=False)
 
     assert meta["status"] == "failed"
@@ -524,7 +524,7 @@ def test_running_with_stored_result_shows_succeeded(monkeypatch):
     from src.domains.mgmt import org_repo_map
 
     meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
-    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=False,
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state="none",
                                   has_result=True)
 
     assert meta["status"] == "succeeded"
@@ -536,7 +536,7 @@ def test_fresh_queued_shows_running_not_queued(monkeypatch):
 
     now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
     meta = {"status": "queued", "updated_at": now}
-    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=False,
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state="none",
                                   has_result=False)
 
     assert meta["status"] == "running"
@@ -547,7 +547,7 @@ def test_engine_probe_failure_is_unknown_not_available():
     from src.domains.mgmt import org_repo_map
 
     meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
-    org_repo_map._display_ai_meta(meta, engine_ready=None, execution_live=False,
+    org_repo_map._display_ai_meta(meta, engine_ready=None, execution_state="none",
                                   has_result=False)
 
     assert meta["status"] == "running"
@@ -559,7 +559,7 @@ def test_execution_probe_failure_is_unknown_not_stalled():
     from src.domains.mgmt import org_repo_map
 
     meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
-    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=None,
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state=None,
                                   has_result=False)
 
     assert meta["status"] == "running"
@@ -572,6 +572,7 @@ def test_analysis_windows_defaults_and_override(monkeypatch):
 
     assert org_repo_map.ANALYSIS_DISPATCH_GRACE_SECONDS == 60
     assert org_repo_map.ANALYSIS_HEARTBEAT_STALE_SECONDS == 480
+    assert org_repo_map.ANALYSIS_QUEUE_GRACE_SECONDS == 900
 
     monkeypatch.setenv("GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", "90")
     assert org_repo_map._window_seconds(
@@ -580,3 +581,7 @@ def test_analysis_windows_defaults_and_override(monkeypatch):
     monkeypatch.setenv("GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", "abc")
     assert org_repo_map._window_seconds(
         "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480) == 480
+
+    monkeypatch.setenv("GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", "1200")
+    assert org_repo_map._window_seconds(
+        "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", 900) == 1200

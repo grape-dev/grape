@@ -1,4 +1,4 @@
-"""autopilot_execution_activity 与 analysis_execution_running 的取数口径。
+"""autopilot_execution_activity 与 analysis_execution_state 的取数口径。
 
 「分析中」的判定依赖执行台账的状态集、消息新鲜度与批量取数；口径写错会让在跑的
 仓库显示成 failed，且不会有其它用例变红。
@@ -69,12 +69,28 @@ class _FakeCursor:
     def execute(self, _sql, _args):
         return self
 
-    def fetchone(self):
-        return (self.task_id,)
+    def fetchall(self):
+        return [(self.task_id,)]
+
+
+class _KeyedCursor:
+    """只在 repo_key 命中时返回任务行，用来证明探测按仓库取数。"""
+
+    def __init__(self, key, task_id):
+        self.key = key
+        self.task_id = task_id
+        self.hit = False
+
+    def execute(self, _sql, args):
+        self.hit = str(args[0] or "") == self.key
+        return self
+
+    def fetchall(self):
+        return [(self.task_id,)] if self.hit else []
 
 
 def _patch_ctx(monkeypatch, activity):
-    # analysis_execution_running 在函数内 import get_org / reader，补丁落在模块属性上。
+    # analysis_execution_state 在函数内 import get_org / reader，补丁落在模块属性上。
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org", lambda _id: {
         "id": "org-1", "org_repo_key": "owner/org-repo"})
 
@@ -92,12 +108,12 @@ def test_analysis_running_follows_heartbeat(monkeypatch):
                   "latest_message_at": org_repo_map.datetime.now(
                       org_repo_map.timezone.utc).isoformat()}]}
     _patch_ctx(monkeypatch, fresh)
-    assert org_repo_map.analysis_execution_running("org-1") is True
+    assert org_repo_map.analysis_execution_state("org-1") == "live"
 
     stale = {7: [{"agent_task_id": "t_live", "created_at": "",
                   "latest_message_at": "2020-01-01T00:00:00+00:00"}]}
     _patch_ctx(monkeypatch, stale)
-    assert org_repo_map.analysis_execution_running("org-1") is False
+    assert org_repo_map.analysis_execution_state("org-1") == "stale"
 
 
 def test_probe_failure_reports_unknown(monkeypatch):
@@ -114,4 +130,23 @@ def test_probe_failure_reports_unknown(monkeypatch):
         raise RuntimeError("runtime ledger unavailable")
 
     monkeypatch.setattr(PUB, "autopilot_execution_activity", _boom)
-    assert org_repo_map.analysis_execution_running("org-1") is None
+    assert org_repo_map.analysis_execution_state("org-1") is None
+
+
+def test_execution_state_probes_per_repo(monkeypatch):
+    """执行信号按仓库探：组织主仓在跑不代表同组织其它仓库在跑。"""
+    monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org", lambda _id: {
+        "id": "org-1", "org_repo_key": "owner/org-repo"})
+
+    @contextmanager
+    def _reader(_domain):
+        yield _KeyedCursor("owner/org-repo", 7)
+
+    monkeypatch.setattr("src.kernel.bulk_read.reader", _reader)
+    monkeypatch.setattr(PUB, "autopilot_execution_activity",
+                        lambda ids: {7: [{"agent_task_id": "t_live", "created_at": "",
+                                          "latest_message_at": org_repo_map.datetime.now(
+                                              org_repo_map.timezone.utc).isoformat()}]})
+    assert org_repo_map.analysis_execution_state(
+        "org-1", "owner/other-repo") == "none"
+    assert org_repo_map.analysis_execution_state("org-1") == "live"
