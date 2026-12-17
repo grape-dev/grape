@@ -601,6 +601,14 @@ def _select_model_option(session_new_result) -> str:
 
 class _AishellACPClient(_ACPSimpleClient):
 
+    # initialize 已声明 fs.readTextFile / fs.writeTextFile，handler 必须真的服务——
+    # 继承基类会让声明的能力返回 -32601，引擎侧的读写工具直接失败。
+    def _fs_read_text_file(self, raw: dict, req_id):
+        self._serve_fs_read_text_file(raw.get("params") or {}, req_id)
+
+    def _fs_write_text_file(self, raw: dict, req_id):
+        self._serve_fs_write_text_file(raw.get("params") or {}, req_id)
+
     def _handle_notification(self, raw: dict):
         method = raw.get("method", "")
         if method not in ("session/update", "session/notification"):
