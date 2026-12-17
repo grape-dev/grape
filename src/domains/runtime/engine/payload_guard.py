@@ -48,7 +48,7 @@ def normalize(text: str | None) -> str:
     s = str(text or "")
     s = _ZERO_WIDTH_RE.sub("", s)
     for _ in range(2):
-        decoded = unquote(s)
+        decoded = _ZERO_WIDTH_RE.sub("", unquote(s))
         if decoded == s:
             break
         s = decoded
@@ -61,7 +61,7 @@ def _normalize_for_segments(text: str | None) -> str:
     s = str(text or "")
     s = _ZERO_WIDTH_RE.sub("", s)
     for _ in range(2):
-        decoded = unquote(s)
+        decoded = _ZERO_WIDTH_RE.sub("", unquote(s))
         if decoded == s:
             break
         s = decoded
