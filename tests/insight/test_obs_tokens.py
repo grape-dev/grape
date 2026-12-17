@@ -105,20 +105,27 @@ def test_fetch_scope_repos_pages_full_window():
 
 
 def test_window_of_accepts_day_suffix():
-    """1d 与 24h 同窗口；纯小时数直折算（不靠异常回退碰巧等价）。"""
-    assert T.window_of("1d", NOW) == T.window_of("24h", NOW)
+    """`<n>d` × 24 折算成小时：2d 与 48h 同窗口；`<n>h` 与纯小时数直折算。"""
+    assert T.window_of("2d", NOW) == T.window_of("48h", NOW)
     assert T.window_of("2h", NOW)[0] == NOW - timedelta(hours=2)
     assert T.window_of("25h", NOW)[0] == NOW - timedelta(hours=25)
     assert T.window_of("48h", NOW)[0] == NOW - timedelta(hours=48)
 
 
-def test_engine_task_totals_same_source():
-    """无 --repo（global）时 engines 与 tasks 汇总同源：total/rows 相等。"""
-    for i in range(3):
-        _mk(f"t_tok_eq{i}", engine_id=(i % 2) + 1, minutes_ago=30)
+def test_totals_group_sums_match_window():
+    """引擎/任务聚合与逐行求和同值：分组合计 = 窗口合计，任务数按 task_id 去重。"""
+    _mk("t_tok_agg1", engine_id=1, inp=100, out=50, cache_r=10, cache_w=5, reason=7)
+    _mk("t_tok_agg2", engine_id=1, inp=1, out=1, cache_r=0, cache_w=0, reason=2)
+    _mk("t_tok_agg3", engine_id=2, inp=200, out=20, cache_r=0, cache_w=0, reason=999)
     e = T.engine_totals(global_scope=True, range_str="1h", now=NOW)
+    by_id = {g["engine_id"]: g for g in e["engines"]}
+    assert e["rows"] == 3, e
+    assert e["total"]["total"] == 387 and e["total"]["reasoning"] == 1008, e["total"]
+    assert by_id[1]["total"] == 167 and by_id[2]["total"] == 220, by_id
+    assert by_id[1]["tasks"] == 2, by_id
+    assert round(sum(g["total"] for g in e["engines"]), 3) == e["total"]["total"], e
     t = T.task_totals(global_scope=True, range_str="1h", now=NOW)
-    assert e["total"]["total"] == t["total"]["total"] and e["rows"] == t["rows"] == 3, (e, t)
+    assert t["rows"] == 3 and t["total"]["total"] == e["total"]["total"], t["total"]
 
 
 def test_stage_grouping_one_issue_two_stages():
