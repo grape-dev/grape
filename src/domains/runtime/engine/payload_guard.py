@@ -952,10 +952,13 @@ def _opaque_token_sensitive(tok: str) -> bool:
         return True
     # 命令替换可能自己吐出敏感根，后面的字面段再拼接：`$(echo /app)/configs` 去掉
     # 构造符号后是 `/app/configs`；同一词内的多个构造夹着 `..` 时，重建输出候选才不会
-    # 把敏感根折叠掉。构造折叠只用于兜底判定，不改变原词。
+    # 把敏感根折叠掉。构造折叠只用于兜底判定，不改变原词。候选超过上界（None）时
+    # 无法枚举，fail-closed 按命中处理。
+    candidates = _opaque_output_candidates(tok)
+    if candidates is None:
+        return True
     return (_sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", tok))
-            or any(_constructed_path_hit(c)
-                   for c in _opaque_output_candidates(tok)))
+            or any(_constructed_path_hit(c) for c in candidates))
 
 
 _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
@@ -963,6 +966,12 @@ _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
 # `/app/configs`：把实参一律追加在格式串字面段之后会得到 `/configs/app`。
 _PRINTF_CONVERSION_RE = re.compile(
     r"%[-+ #0*0-9]*(?:\.[*0-9]+)?[hlLjzt]*([A-Za-z%])")
+# 输出内容能按运行期语义还原的转换符：`s` 取实参（精度截断）、`b` 解码转义、`c` 取首字符、
+# `%` 是字面百分号。其余数值/浮点转换的输出是派生结果，用实参字面替它建模会产生错误候选，
+# 按不可静态求值处理。
+_PRINTF_MODELED_CONVERSIONS = frozenset("sbc%")
+
+
 def _command_basename(tok: str) -> str:
     return _undouble_quotes(tok).strip().rsplit("/", 1)[-1]
 
@@ -981,7 +990,7 @@ def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
 
 def _printf_output(args: list[str]) -> str:
     # printf 先消费格式串（`-v var` 的目标变量不产生输出），再按转换符位置逐个取实参；
-    # 转换符里的每个 `*` 先消费一个宽度/精度实参，再取被格式化的值。`%b` 的实参由
+    # 转换符先消费宽度星号、再消费精度星号，最后取被格式化的值。`%b` 的实参由
     # printf 解码转义，格式串自身也解码转义。实参多于转换符时 printf 复用格式串继续
     # 消费，重建也照此进行，避免剩余实参被静默丢掉。
     words = [_undouble_quotes(raw) for raw in args]
@@ -997,6 +1006,7 @@ def _printf_output(args: list[str]) -> str:
     rest = words[idx + 1:]
     pieces: list[str] = []
     ai = 0
+    faithful = True
     while True:
         consumed = False
         pos = 0
@@ -1009,18 +1019,29 @@ def _printf_output(args: list[str]) -> str:
                 pieces.append("%")
                 continue
             consumed = True
-            precision = None
-            has_prec_star = bool(re.search(r"\.\*", spec))
-            if has_prec_star:
-                prec_arg = rest[ai] if ai < len(rest) else ""
-                ai += 1
-                if re.fullmatch(r"\d+", prec_arg):
-                    precision = int(prec_arg)
-            for _star in range(spec.count("*") - (1 if has_prec_star else 0)):
+            # printf 先消费宽度星号，再消费精度星号，最后才取被格式化的值。顺序与
+            # 运行期相反会让后续实参整体错位（`%*.*s%s` 会把值截成空并吞掉末段）。
+            head, dot, tail = spec.partition(".")
+            for _star in range(head.count("*")):
                 ai += 1  # 宽度实参只影响填充，不改变内容
+            precision = None
+            if dot:
+                prec = re.match(r"\*|(\d+)", tail)
+                if prec and prec.group(0) == "*":
+                    prec_arg = rest[ai] if ai < len(rest) else ""
+                    ai += 1
+                    if re.fullmatch(r"\d+", prec_arg):
+                        precision = int(prec_arg)
+                    else:
+                        faithful = False  # 精度实参不可解析时运行期按 0 截断
+                elif prec:
+                    precision = int(prec.group(1))
             arg = rest[ai] if ai < len(rest) else ""
             ai += 1
-            if conv == "b":
+            if conv not in _PRINTF_MODELED_CONVERSIONS:
+                faithful = False
+                pieces.append(arg)
+            elif conv == "b":
                 pieces.append(_decode_ansi_c(arg))
             elif conv == "c":
                 pieces.append(arg[:1])
@@ -1031,6 +1052,9 @@ def _printf_output(args: list[str]) -> str:
         pieces.append(_decode_ansi_c(fmt[pos:]))
         if not consumed or ai >= len(rest):
             break
+    if not faithful:
+        # 无法忠实建模时按不可静态求值处理：保留格式字面段与全部实参，敏感片段仍可见。
+        return "".join(pieces) + "".join(_decode_ansi_c(w) for w in rest)
     return "".join(pieces)
 
 
@@ -1100,6 +1124,10 @@ def _substitution_output(span: str) -> str:
 
 
 _BRACE_RE = re.compile(r"\{([^{}]*)\}")
+# brace 展开候选的上界：单组候选数与多组组合数都限制在此。达到或超过上界即视为
+# 不可静态求值（fail-closed）——既避免按载荷作者给的区间/组合数物化拖垮 worker，
+# 也避免截断后漏掉上限之外的敏感候选。
+_MAX_BRACE_CANDIDATES = 256
 
 
 def _brace_alternatives(body: str) -> list[str] | None:
@@ -1112,32 +1140,44 @@ def _brace_alternatives(body: str) -> list[str] | None:
     step = int(m.group(3) or (1 if end >= start else -1))
     if step == 0 or (end >= start and step < 0) or (end < start and step > 0):
         return None
+    count = (end - start) // step + 1
+    if count > _MAX_BRACE_CANDIDATES:
+        return []  # 空表代表超限：先算元素数，不物化区间
     return [str(v) for v in range(start, end + (1 if step > 0 else -1), step)]
 
 
-def _brace_expand(text: str, _limit: int = 256) -> list[str]:
+def _brace_expand(text: str) -> list[str] | None:
     # brace 展开在命令执行前拼出多个等价词：`/etc/{grape,foo}` 的两个候选都要参与
-    # 敏感路径判定，不能把大括号当成普通字面段漏过去。
+    # 敏感路径判定，不能把大括号当成普通字面段漏过去。超过候选上界返回 None，
+    # 由调用方按不可静态求值 fail-closed 处理，而不是保留被截断的部分候选集。
     m = _BRACE_RE.search(text)
     if not m:
         return [text]
     alternatives = _brace_alternatives(m.group(1))
     if alternatives is None:
         return [text]
+    if not alternatives or len(alternatives) > _MAX_BRACE_CANDIDATES:
+        return None
     out: list[str] = []
     for alt in alternatives:
-        for item in _brace_expand(text[:m.start()] + alt + text[m.end():], _limit):
+        expanded = _brace_expand(text[:m.start()] + alt + text[m.end():])
+        if expanded is None:
+            return None
+        for item in expanded:
             out.append(item)
-            if len(out) >= _limit:
-                return out
+            if len(out) > _MAX_BRACE_CANDIDATES:
+                return None
     return out
 
 
-def _opaque_output_candidates(tok: str) -> list[str]:
+def _opaque_output_candidates(tok: str) -> list[str] | None:
     # 字面片段按 shell 语义还原引号/反斜杠后再拼接，构造输出内容本身不还原：
     # `$(echo /app)'/'configs` 在运行期是 `/app/configs`，保留引号会让规则看不到路径。
+    expanded_forms = _brace_expand(tok)
+    if expanded_forms is None:
+        return None
     out: list[str] = []
-    for expanded in _brace_expand(tok):
+    for expanded in expanded_forms:
         spans = _opaque_spans(expanded)
         if not spans:
             out.append(_undouble_quotes(expanded))
@@ -1158,25 +1198,29 @@ def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
     # 仍是一条等价路径：`$(echo /app) /./ $(echo /configs)`。逐 token 判定看不到完整
     # 路径；固定窗口会漏掉夹在构造之间的字面段（`/./`、`<seg>/../`）与多段拆分，故拼接
     # 全部候选后交给同一敏感路径入口归一判定（fail-closed）。brace 展开的多个候选
-    # 按组合拼接，任一组合暴露敏感路径即命中。
+    # 按组合拼接，任一组合暴露敏感路径即命中；组合数超限则不再截断枚举，直接按命中处理。
     if not any(_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok)
                for tok in tokens):
         return False
     candidates = [_opaque_output_candidates(tok) for tok in tokens]
+    if any(c is None for c in candidates):
+        return True  # 单 token 候选超限，无法枚举组合，fail-closed
+    total = 1
+    for parts in candidates:
+        total *= len(parts)
+        if total > _MAX_BRACE_CANDIDATES:
+            # 组合数超限即按命中处理：截断会丢掉上限之后的组合（第 301 项可能是敏感路径）。
+            return True
     joined_forms: list[str] = []
     if all(len(c) == 1 for c in candidates):
         joined_forms = ["".join(c[0] for c in candidates)]
     else:
         def _combine(idx: int, prefix: str) -> None:
-            if len(joined_forms) >= 256:
-                return
             if idx == len(candidates):
                 joined_forms.append(prefix)
                 return
             for part in candidates[idx]:
                 _combine(idx + 1, prefix + part)
-                if len(joined_forms) >= 256:
-                    return
         _combine(0, "")
     return any(_constructed_path_hit(joined)
                or _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined))
