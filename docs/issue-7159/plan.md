@@ -2,52 +2,55 @@
 
 ## 判据：`liveness.enforcement_due`（唯一入口）
 
-`classify_progress` 继续给出「stalled / reasoning_idle / progress」三态，新增的
-`enforcement_due` 只回答「心跳豁免到期没有」——不另立阈值入口：
+`classify_progress` 继续给出进展三态（含 `tool_running`/`reasoning_idle` 两类豁免），
+新增的 `enforcement_due` 只回答「心跳豁免到期没有」，不另立阈值入口：
 
 ```
-enforcement_due(...) = classify_progress(...) ∪ { due, trigger, observed_stall_streak }
+enforcement_due(...) = classify_progress(...) ∪ { due, trigger, enforce_max_sec }
 ```
 
-到期条件（三者取合）：
+到期条件：
 
 | 条件 | 语义 | 缺省 |
 |---|---|---|
-| `progress_verdict == stalled` | 前提：判据已判死；`reasoning_idle`（豁免窗内的真长推理）不算 | — |
-| 连续 `N` 次巡查判 stalled | 单次 stalled 可能只是采样落点 | `NO_PROGRESS_ENFORCE_STREAK`=3 |
-| 距最后一次有效进展 ≥ 执法硬上限 | 心跳存活也不能无限期无进展的兜底 | `NO_PROGRESS_ENFORCE_MAX_SECONDS`=`max(阈值, 1800)` |
+| `progress_verdict == stalled` | 前提：判据已判死；`tool_running`（长命令在飞）、`reasoning_idle`（豁免窗内的真长推理）一律不到期 | — |
+| 距最后一次有效进展 ≥ 执法下限 | 唯一的时间判据 | `NO_PROGRESS_ENFORCE_MAX_SECONDS`=`max(阈值, 1800)`，env 覆盖但结果不低于阈值 |
 
-为什么硬上限不复用 `reasoning_exemption_max`：后者只约束 reasoning 空转（`reasoning_active`
-为真才生效），心跳存活的 `engine_heartbeat_without_progress` 根本走不到它。硬上限是独立
-一档，且始终 ≥ 进展阈值，避免「阈值还没到就执法」。
+**执法下限只认时间，不认巡查次数。** 巡查次数衡量的是扫描周期（60s 一轮），不是任务的
+静默时长：按次数累加会在阈值后两轮（600s+120s=720s）就回炉，远早于任何能覆盖分钟级长
+命令的边界，把仍在合法静默里的长构建打死。长命令的保护落在 `tool_running`：工具有
+`tool_use` 无回执、在飞上限（4×阈值）内不进 `stalled`，本就不到期。
 
-为什么默认 1800s 而不取 3×阈值：`#6049` 的既有口径（心跳存活的长构建不误杀）要求心跳
-存活的静默期有天级别的量级，3×短阈值（60s→180s）会把 15 分钟的长构建打死。
-1800s 与 reasoning 豁免默认值同档，`#6679`（2h+）远在窗外。
+为什么默认 1800s：云沙箱/opencode 分支的工具在飞期间没有任何新进展，健康静默在生产里
+是分钟量级；1800s 与 `#6705` 的豁免窗同档，`#6679`（2h+）远在窗外。该值为策略上界
+（provisional），等长命令墙钟分布实测后再收紧。
 
 ## 任务侧（`scheduler._sweep_no_progress_tasks`）
 
-- 执法门改为「心跳缺失 → 立即执法（原口径）；心跳存活 → 由 `enforcement_due` 决定」
-  （`src/domains/runtime/engine/scheduler.py` 心跳双轨判活段）。心跳缺失路径的行为完全
-  不变，`#6049`/`#2793` 等既有用例的语义保持。
-- 进度判断本身也换成 `enforcement_due`（内含 `classify_progress`），判据只调一次：
-  `progress_verdict`/`stall_kind` 仍是权威判死结论，`due`/`trigger` 是执法门输入。
-- 连续计数落在 `agent_tasks.errors` 诊断槽（`error_code=NO_PROGRESS_STALLED`），
-  **就地替换**同名条目（不占额外槽位），`_record_stall_streak` 负责读改写；
-  进度恢复时删除该条目，「残留计数把一次新停摆直接判成到期限」的坑由此堵住。
-- 回炉（`_requeue_no_progress`）时清掉该条目：新一轮执行从 0 起算，硬上限按新的
-  有效进展重新计时；动作本身仍复用既有 CAS（`started_at` 代次）+ `_finalize_no_progress`，
-  没有第二条回收路径。
-- 诊断新增 `enforce_trigger`/`stall_streak`/`heartbeat_alive`/`task_heartbeat_age`：
+- 判据入口换成 `enforcement_due`（内含 `classify_progress`，`progress_verdict`/`stall_kind`
+  仍是权威判死结论），`tool_open_since` 一路透传，`tool_running` 因此不会被当成 stalled。
+- 执法门：心跳缺失 → 立即执法（原口径不变）；心跳存活 → 只在 `due` 时进场。
+- 进场后先跑**确认轮次**（`error_code=NO_PROGRESS_HEARTBEAT_ALIVE`，每轮一条诊断，轮次
+  上限 = 重派上限），轮次用尽再交公共层 `stall_disposition` 裁决：仍在 reasoning 流式 →
+  hold；重派预算未尽 → 重派（保留 `pool_tag`/`pool_agent_type`，CAS 幂等）；
+  预算用尽 → 收口 `failed(reason=heartbeat_alive_no_progress)`。
+- 回炉时清掉确认轮次条目：新一轮执行从 0 起算，硬上限按新的有效进展重新计时；不清理
+  会让新执行的第一次巡查直接判成「轮次用尽」。
+- 诊断带 `enforce_trigger`/`heartbeat_alive`/`task_heartbeat_age`/`enforce_max_sec`：
   「心跳在、进展没了」是回收依据，必须可事后核对，不能只看 `reason=no_activity` 猜。
+- 与 `#6705` 的关系：收口口径（根因 `no_progress_heartbeat_alive`、reason
+  `heartbeat_alive_no_progress`）不变，中间从「确认轮次后直接收口」改为「先重派、预算用尽
+  才收口」——这是 Issue #7159 要求的能力（回收并按 idempotency 重派，而不是一次判死）。
 
 ## 事件侧（`cleanup._pending_self_report_live_seqs`）
 
 - 同一判据入口：未判 stalled → 活跃；判 stalled 后心跳存活只在**判据未到期**时豁免。
-- 连续计数不从任务侧继承：本侧面对的是 `pending_self_report`（执行权在 worker，可能正在
-  重启），拿运行期旧计数直接判死会重演 `#1071`「活着却被判死」；本侧只认硬上限。
-- `sweep_stuck_events_once` 的 `running` 事件由任务侧执法经
-  `update_task_status` 的同事务级联收敛（`#5166`），事件侧不另写第二套判死逻辑。
+- 在飞起点由同一次消息扫描的首条工具行给出（与 `task_activity` 的合并口径一致），长命令
+  的事件侧不会被按无效进展时长判死。
+- 确认轮次不跨侧继承：本侧面对的是 `pending_self_report`（执行权在 worker，可能正在
+  重启），拿运行期旧计数直接判死会重演 `#1071`「活着却被判死」；本侧只认时间下限。
+- `sweep_stuck_events_once` 的 `running` 事件由任务侧执法经 `update_task_status` 的同事务
+  级联收敛（`#5166`），事件侧不另写第二套判死逻辑。
 
 ## `task_stuck` 告警/时间线
 
@@ -65,5 +68,7 @@ enforcement_due(...) = classify_progress(...) ∪ { due, trigger, observed_stall
 ## 测试 seam
 
 复用既有 seam：对真实 `scheduler._sweep_no_progress_tasks` /
-`cleanup._pending_self_report_live_seqs` 打真实测试库，不桩判据。新增
-`tests/runtime/test_issue_7159_stall_enforcement.py`。
+`cleanup._pending_self_report_live_seqs` 打真实测试库，不桩判据；时间用 `now_epoch` 推进，
+心跳按巡查时刻重写（等价 worker 的周期心跳）。新增
+`tests/runtime/test_issue_7159_stall_enforcement.py`，其中长构建用例覆盖「下限之前一轮都
+不执法、下限之后确认轮次→重派」。

@@ -228,6 +228,75 @@ def tool_in_flight_max(threshold_seconds: float) -> float:
     return float(max(_env_cap, base))
 
 
+# ===================== Issue #7159：心跳存活零进展的执法到期 =====================
+# classify_progress 回答「有没有进展」；本段回答「心跳豁免什么时候到期」。两者分开是
+# 因为心跳只证明执行流活着（见 KNOWN_EVENT_TYPES 注释）：心跳存活、有效进展冻结的任务
+# 会一直判 stalled，却没有任何一方回收，可以永久 running。
+# 到期只由**时间下限**给出，不按巡查次数累加：次数衡量的是扫描周期，不是任务的静默
+# 时长——用次数提前执法会在阈值后一两轮就回炉，把仍在合法静默里的长构建、长工具误杀。
+# 1800s 是策略上界：短于它就无法覆盖分钟级长命令（cloud sandbox/opencode 分支的工具在飞
+# 期间没有任何新进展）；该值 provenance 为 provisional，等长命令墙钟分布实测后再收紧。
+_DEFAULT_ENFORCE_MAX_SECONDS = 1800
+
+
+def enforcement_max_seconds(threshold) -> float:
+    """心跳存活时「零有效进展」的执法时间下限（自最后一次有效进展起算）。
+
+    env `NO_PROGRESS_ENFORCE_MAX_SECONDS` 覆盖默认值，但结果不低于进展阈值本身——下限
+    低于阈值等于阈值一到就执法，与 blanket 判死无差别。
+    """
+    try:
+        base = float(threshold)
+    except (TypeError, ValueError):
+        base = float(progress_stall_window_seconds())
+    if base <= 0:
+        base = float(progress_stall_window_seconds())
+    _env_cap = _env_int("NO_PROGRESS_ENFORCE_MAX_SECONDS",
+                        int(max(base, float(_DEFAULT_ENFORCE_MAX_SECONDS))))
+    return float(max(_env_cap, base))
+
+
+ENFORCE_TRIGGER_MAX_SECONDS = "enforce_max_seconds"
+
+
+def enforcement_due(*, now_epoch, since_epoch=None, threshold=None,
+                    last_activity_at=None, last_tool_call_at=None,
+                    last_reasoning_at=None, last_effective_progress_at=None,
+                    tool_open_since=None, exemption_max_seconds=None) -> dict:
+    """「心跳存活但零有效进展」的执法到期判据（任务侧与事件侧唯一入口）。
+
+    两个 sweeper 原先用「心跳仍新鲜」直接豁免执法，于是心跳存活、有效进展冻结的任务
+    可以永久 running。本函数不另立阈值，只回答「豁免到期没有」：
+
+    - 进展判据仍由 ``classify_progress`` 单点给出。未判 ``stalled`` 一律不到期：
+      ``tool_running``（工具在飞、引擎在等命令）与 ``reasoning_idle``（豁免窗内的真长
+      推理）都落在这一支，长命令与长推理因此不误杀。
+    - 判 ``stalled`` 后，只有距最后一次有效进展达到 ``enforcement_max_seconds`` 才到期；
+      连续巡查次数不参与判定（见上段注释）。
+
+    返回值里的 ``due`` / ``trigger`` / ``enforce_max_sec`` 是执法门输入，其余字段就是
+    ``classify_progress`` 的结论，调用方不必再调一次判据。
+    """
+    prog = classify_progress(
+        now_epoch=now_epoch, since_epoch=since_epoch, threshold=threshold,
+        last_activity_at=last_activity_at,
+        last_tool_call_at=last_tool_call_at,
+        last_reasoning_at=last_reasoning_at,
+        last_effective_progress_at=last_effective_progress_at,
+        tool_open_since=tool_open_since,
+        exemption_max_seconds=exemption_max_seconds)
+    _ceiling = enforcement_max_seconds(prog["progress_window_sec"])
+    out = dict(prog)
+    out.update({"due": False, "trigger": "", "enforce_max_sec": _ceiling})
+    if prog["progress_verdict"] != PROGRESS_VERDICT_STALLED:
+        return out
+    _eff = prog["last_effective_progress_sec"]
+    if _eff is not None and float(_eff) >= _ceiling:
+        out["due"] = True
+        out["trigger"] = ENFORCE_TRIGGER_MAX_SECONDS
+    return out
+
+
 def classify_event(evt_type: str) -> str:
     _t = str(evt_type or "").strip().lower()
     if _t in TOOL_CALL_EVENT_TYPES:

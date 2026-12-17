@@ -803,7 +803,7 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _e is None:
                     continue
                 _d = stamps.setdefault(tid, {})
-                if len(_d) >= 4:
+                if len(_d) >= 5:
                     continue
                 _kind = _lv.classify_event(mtype)
                 if _kind == "unknown":
@@ -812,6 +812,12 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _kind == "tool_call":
                     _d.setdefault("last_tool_call_at", float(_e))
                     _d.setdefault("last_effective_progress_at", float(_e))
+                    # 行按 id DESC 首见即最新一条工具行：只有它是在飞 tool_use 时才存在
+                    # 在飞起点，更早的 tool_use 已被回执覆盖（见 task_activity.open_tool_epoch）。
+                    if "tool_open_since" not in _d:
+                        _d["tool_open_since"] = (
+                            float(_e) if str(mtype or "").strip().lower()
+                            in _lv.TOOL_USE_EVENT_TYPES else None)
                 elif _kind == "progress":
                     _d.setdefault("last_effective_progress_at", float(_e))
                 elif _kind == "reasoning":
@@ -823,22 +829,28 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
         _d = stamps.get(tid) or {}
         if not _d:
             continue
-        _verdict = _lv.classify_progress(
+        # Issue #7159：执法到期判据与任务侧同源（liveness.enforcement_due）——未判
+        # stalled（含工具在飞、reasoning 豁免窗内的真长推理）一律算活跃；判 stalled 后
+        # 心跳存活只在**判据未到期**时豁免，不再是无条件豁免。
+        # 确认轮次不跨侧继承：本侧面对的是 pending_self_report（执行权在 worker，可能
+        # 正在重启），拿运行期旧计数直接判死会重演 #1071「活着却被判死」，故只认时间下限。
+        _judge = _lv.enforcement_due(
             now_epoch=now_ts, since_epoch=since,
             threshold=_lv.progress_stall_window_seconds(),
             last_activity_at=_d.get("last_activity_at"),
             last_tool_call_at=_d.get("last_tool_call_at"),
             last_reasoning_at=_d.get("last_reasoning_at"),
-            last_effective_progress_at=_d.get("last_effective_progress_at"))
-        if _verdict["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
+            last_effective_progress_at=_d.get("last_effective_progress_at"),
+            tool_open_since=_d.get("tool_open_since"))
+        if _judge["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
             out.add(seq)
             continue
         # 双轨判活（与任务侧 scheduler #6049/#5165 同口径）：无有效进展但心跳仍在
-        # stale 窗口内（3× 心跳周期，timeout_policy 单一来源）→ 进程还活着，豁免；
-        # 心跳也停了（或从未有过）→ 判死照旧回收。
+        # stale 窗口内（3× 心跳周期，timeout_policy 单一来源）→ 进程还活着，豁免到判据
+        # 到期为止；心跳也停了（或从未有过）→ 判死照旧回收。
         _hb = hb_latest.get(tid)
         _hb_alive = _hb is not None and (now_ts - _hb) <= _hb_stale_window()
-        if _hb_alive:
+        if _hb_alive and not _judge["due"]:
             out.add(seq)
     return out
 
