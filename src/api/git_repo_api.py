@@ -52,6 +52,10 @@ from src.kernel.credential_errors import (
     auth_failure_fields,
 )
 from src.kernel.config import log
+from src.kernel.pat_fallback_notice import (
+    reset_notice as _reset_credential_notice,
+    take_notice as _take_credential_notice,
+)
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
 from src.domains.insight.observability.logs import redact as _redact_credentials
@@ -4804,7 +4808,17 @@ def _comments_envelope_schema() -> dict:
             "per_page": {"type": "integer"},
             "has_more": {"type": "boolean"},
             "truncated": {"type": "boolean",
-                          "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"}}},
+                          "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"},
+            # Issue #7347：仅在本次请求发生过「PAT 403 → 登录授权救回」时出现一次，
+            # 字段与 403 失败体的归因字段同名同义；缺省不出现（消费方按 key 取值不受影响）。
+            "credential_source": {"type": "string",
+                                  "description": "本次原本使用的凭据域（user=用户本人凭据）"},
+            "credential_used": {"type": "string",
+                                "description": "实际生效的凭据域（oauth=同账号登录授权）"},
+            "provider": {"type": "string"},
+            "repo_key": {"type": "string"},
+            "recovery": {"type": "string",
+                         "description": "给人看的一句话，agent 原样转述即可，勿改写归因"}}},
         {"type": "array", "items": {}},
     ]}}}}}}
 
@@ -4892,6 +4906,7 @@ def list_issue_comments(owner: str, repo: str, number: int | str,
     - per_page=0 → 显式全量（逃生口）；超 100 夹取 100（不 400，防流水线中断）
     - shape=array → 顶层数组全量（兼容期，既有 `jq '.[]'` 消费方零回归）
     """
+    _reset_credential_notice()      # #7347：请求入口清空，防线程复用时上一请求的提示串场
     items, truncated = _fetch_all_issue_comments(owner, repo, number,
                                                  _repo_token(owner, repo, user, p), p)
     if shape == "array":
@@ -4899,13 +4914,19 @@ def list_issue_comments(owner: str, repo: str, number: int | str,
     page = max(1, int(page))
     per_page = max(0, min(int(per_page), _COMMENTS_FETCH_PER_PAGE))
     total = len(items)
+    # Issue #7347：本次请求若发生过「PAT 403 → 登录授权救回」，在信封上带一次提示。
+    # 字段与 403 失败体的归因字段同名同义（agent 无需记两套）；缺省不出现，
+    # 按 key 取值的调用方零影响；同一「用户+仓库」TTL 内只给一次。
+    _notice = _take_credential_notice((user or {}).get("id"), p, f"{p}:{owner}/{repo}")
     if per_page <= 0:
-        return {"comments": items, "total": total, "page": 1, "per_page": 0,
-                "has_more": False, "truncated": truncated}
+        _payload = {"comments": items, "total": total, "page": 1, "per_page": 0,
+                    "has_more": False, "truncated": truncated}
+        return {**_payload, **_notice} if _notice else _payload
     window = items[(page - 1) * per_page: page * per_page]
     has_more = (page - 1) * per_page + len(window) < total
-    return {"comments": window, "total": total, "page": page, "per_page": per_page,
-            "has_more": has_more, "truncated": truncated}
+    _payload = {"comments": window, "total": total, "page": page, "per_page": per_page,
+                "has_more": has_more, "truncated": truncated}
+    return {**_payload, **_notice} if _notice else _payload
 
 
 def _comment_id_candidates(comment: dict) -> "set[str]":

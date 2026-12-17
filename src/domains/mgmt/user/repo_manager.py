@@ -482,6 +482,14 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
                                headers=getattr(resp, "headers", None))
     _audit_pat_scope_fallback(token, url, ok=True)
     _record_fallback_metric(ok=True)
+    # Issue #7347：救回来的同时把「本次用了备用凭据」带上去，端点据此给用户一次提示——
+    # 否则静默兜底会让用户永远不知道要修那条 PAT。只记「谁」，仓库/平台由端点按自己的
+    # owner/repo 补全（URL 里的 owner-only 形态拼不出可信 repo_key，见 _repo_key_from_api_url）。
+    try:
+        from src.kernel.pat_fallback_notice import record_notice as _notice
+        _notice(getattr(token, "user_id", ""))
+    except Exception as e:  # noqa: BLE001 - 提示失败不影响救回本身
+        log.debug(f"pat_403_fallback notice skipped: {e}")
     return _data
 
 
