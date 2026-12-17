@@ -5602,8 +5602,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         # Issue #7186：本轮耗时决定尾部还要不要补睡——服务端 hold 已消耗的时间不重复等待。
         _round_t0 = asyncio.get_running_loop().time()
         _claimed_any = False
-        # 多引擎串行 claim 时逐个 hold 会把整轮拉长到 N×hold（排后面的引擎最坏等 N×hold），
-        # 因此只在单引擎时启用服务端 hold；多引擎用尾部的客户端退避把总请求降到同一量级。
+        # 多引擎串行 claim 时逐个 hold 会把整轮拉长到 N×hold（排后面的引擎最坏等 N×hold）；
+        # 单引擎多 tag 时逐 tag 再叠加 legacy claim 同样会 (N_tags+1)×hold。因此每轮只
+        # 保留一份 hold 预算，且只用在所有 tag 非阻塞探测之后（真有任务时立即返回，
+        # 无任务时才阻塞一次），领取延迟不超过一个轮询周期。
         _round_claim_wait = claim_wait_seconds if len(runtime_ids) <= 1 else 0.0
         for rid in _shuffled_rids:
             try:
@@ -5642,10 +5644,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     continue
                 if _db_tags:
                     for _tag in _db_tags:
+                        # tag 探测保持非阻塞：逐 tag hold 会把一轮拉长到 N_tags×hold。
                         _resp = await client.claim_by_tag(rid, _tag,
                                                           supports_obs_url=_OBS_SUPPORT,
                                                           prefer_fallback=_OBS_FALLBACK,
-                                                          wait_seconds=_round_claim_wait)
+                                                          wait_seconds=0.0)
                         if _resp and _resp.get("task"):
                             _claim_resp = _resp
                             break
@@ -5653,9 +5656,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         if _resp and _resp.get("scan_request") and not _claim_resp:
                             _claim_resp = _resp
                 if not _claim_resp or not _claim_resp.get("task"):
+                    # 全部 tag 均无任务时才用掉本轮唯一的 hold 预算。
+                    _legacy_wait = (_round_claim_wait
+                                    if not (_claim_resp and _claim_resp.get("scan_request"))
+                                    else 0.0)
                     _legacy_resp = await client.claim(rid, supports_obs_url=_OBS_SUPPORT,
                                               prefer_fallback=_OBS_FALLBACK,
-                                              wait_seconds=_round_claim_wait)
+                                              wait_seconds=_legacy_wait)
                     if _legacy_resp and _legacy_resp.get("task"):
                         _claim_resp = _legacy_resp
                     elif _legacy_resp and _legacy_resp.get("scan_request") and not _claim_resp:

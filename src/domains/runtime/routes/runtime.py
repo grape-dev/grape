@@ -2260,8 +2260,8 @@ class RuntimeClaimBody(BaseModel):
         return self
 
 
-# Issue #7186：hold 期间按此周期重新查询队列（释放任何锁后再等待）。
-# 3s 与旧的空轮询周期同量级，DB 查询频次不增；HTTP 空转请求数降到 1/10。
+# Issue #7186：hold 期间按此周期重新查询队列，每次查询独立释放锁后再等待。
+# 该周期决定空闲时 DB 查询与队列轮询的间隔。
 RUNTIME_CLAIM_HOLD_RECHECK_SECONDS = 3.0
 RUNTIME_CLAIM_MAX_WAIT_SECONDS = 60.0
 

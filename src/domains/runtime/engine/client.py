@@ -19,6 +19,20 @@ log = logging.getLogger("devops-bot")
 _DEFAULT_RETRY_JITTER = 0.2
 _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
+# Issue #7186：长轮询请求超时相对 hold 的余量；连接建立上限（短连接不随 long-poll 拉长）。
+_CLAIM_TIMEOUT_GRACE_SECONDS = 10.0
+_CONNECT_TIMEOUT_CAP_SECONDS = 10.0
+
+
+def _timeout_kwargs(request_timeout: float | None) -> dict:
+    """构造 aiohttp 超时 kwarg；未指定时返回空 dict 沿用会话默认。"""
+    if not request_timeout:
+        return {}
+    return {"timeout": aiohttp.ClientTimeout(
+        total=request_timeout,
+        connect=min(_CONNECT_TIMEOUT_CAP_SECONDS, request_timeout),
+        sock_read=request_timeout)}
+
 
 def _client_retry_jitter() -> float:
     raw = os.environ.get("GRAPE_CLIENT_RETRY_JITTER", "")
@@ -315,11 +329,7 @@ class RuntimeClient:
                 await self._ensure_session()
                 _sess = self._session
             headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
-            _req_kwargs = {}
-            if request_timeout:
-                _req_kwargs["timeout"] = aiohttp.ClientTimeout(
-                    total=request_timeout, connect=min(10.0, request_timeout),
-                    sock_read=request_timeout)
+            _req_kwargs = _timeout_kwargs(request_timeout)
             try:
                 async with _sess.request(method, self.base + path, json=body, headers=headers,
                                          **_req_kwargs) as resp:
@@ -473,11 +483,7 @@ class RuntimeClient:
                 await self._ensure_session()
                 _sess = self._session
             headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
-            _req_kwargs = {}
-            if request_timeout:
-                _req_kwargs["timeout"] = aiohttp.ClientTimeout(
-                    total=request_timeout, connect=min(10.0, request_timeout),
-                    sock_read=request_timeout)
+            _req_kwargs = _timeout_kwargs(request_timeout)
             try:
                 async with _sess.request(method, self.base + path, json=body, headers=headers,
                                          **_req_kwargs) as resp:
@@ -882,7 +888,7 @@ class RuntimeClient:
             wait = float(wait_seconds or 0)
         except (TypeError, ValueError):
             return None
-        return wait + 10.0 if wait > 0 else None
+        return wait + _CLAIM_TIMEOUT_GRACE_SECONDS if wait > 0 else None
 
     async def claim(self, runtime_id: int, supports_obs_url: bool = False,
                     prefer_fallback: bool = False, wait_seconds: float = 0.0) -> dict | None:

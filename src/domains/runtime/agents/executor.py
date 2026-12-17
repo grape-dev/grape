@@ -4082,8 +4082,14 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
     import queue as _queue
     import threading as _threading
     import asyncio
+    from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
     q: _queue.Queue = _queue.Queue(maxsize=256)
     sentinel = object()
+    # 阻塞 get 用独立单线程执行器：把每个活跃流的等待线程与 claim 的
+    # asyncio.to_thread 默认池隔离，避免 max_concurrent 高时挤占 claim 的 DB 工作。
+    _consumer_pool = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="dispatch-q")
+    # 超时只决定回到循环检查父任务取消/健康状态的节律，不影响事件到达后的即时性。
+    _GET_TIMEOUT_SECONDS = 1.0
 
     def _produce():
         try:
@@ -4102,12 +4108,17 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
 
     _t = _threading.Thread(target=_produce, daemon=True)
     _t.start()
-    while True:
-        # Issue #7186：阻塞等待队列，超时只在外部取消检查的节律上醒来，不再 50ms 忙轮询。
-        try:
-            evt = await asyncio.to_thread(q.get, True, 1.0)
-        except _queue.Empty:
-            continue
-        if evt is sentinel:
-            break
-        yield evt
+    _loop = asyncio.get_running_loop()
+    try:
+        while True:
+            # 队列阻塞等待；超时后回到循环检查父任务是否已取消。
+            try:
+                evt = await _loop.run_in_executor(
+                    _consumer_pool, q.get, True, _GET_TIMEOUT_SECONDS)
+            except _queue.Empty:
+                continue
+            if evt is sentinel:
+                break
+            yield evt
+    finally:
+        _consumer_pool.shutdown(wait=False)

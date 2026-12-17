@@ -123,14 +123,18 @@ def test_client_passes_wait_seconds_and_aligns_timeout():
 
 def test_idle_backoff_bounds_claims_per_minute():
     poll = 3.0
+    hold = 30.0
     backoff = poll
     elapsed = 0.0
     requests = 0
     while elapsed < 60.0:
         requests += 1
         backoff = agent_mod._next_claim_idle_backoff(backoff, poll)
-        elapsed += backoff
-    assert requests <= 6, f"60s 内空转 claim 请求 {requests} 次，未达到下降 10 倍"
+        # 服务端 hold 消费本轮时间；只有退避大于已阻塞时长才补睡。
+        elapsed += max(backoff, hold)
+    baseline = 60.0 / poll
+    assert baseline / requests >= 10.0, (
+        f"60s 内空转 claim 请求 {requests} 次（基线 {baseline:.0f}），下降未达 10 倍")
 
 
 def test_claim_wait_seconds_env_default(monkeypatch):
@@ -212,12 +216,123 @@ def test_second_task_fetches_instead_of_cloning(tmp_path):
     assert not any(" git clone " in c for c in box.commands), "第二次任务不应再 clone"
 
 
-def test_repo_clone_lock_is_stable_per_key():
+def test_second_task_updates_shallow_history(tmp_path):
+    bare = _seed_bare_repo(tmp_path)
+    box = _LocalRepoBox(str(bare), tmp_path / "work" / "repo", tmp_path / "home")
+    box._clone_repo()
+    with open(os.path.join(box._REPO_DIR, "README.md"), encoding="utf-8") as fh:
+        assert fh.read() == "first\n"
+
+    src = tmp_path / "src"
+    (src / "README.md").write_text("second\n", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "second")
+    _git(src, "push", "-q", str(bare), "main")
+
+    box.commands.clear()
+    box._clone_repo()
+    with open(os.path.join(box._REPO_DIR, "README.md"), encoding="utf-8") as fh:
+        assert fh.read() == "second\n"
+    assert any(" fetch --depth 1 --prune " in c for c in box.commands)
+    assert not any(" git clone " in c for c in box.commands)
+
+
+def test_dirty_workspace_is_kept_not_reset(tmp_path):
+    bare = _seed_bare_repo(tmp_path)
+    box = _LocalRepoBox(str(bare), tmp_path / "work" / "repo", tmp_path / "home")
+    box._clone_repo()
+    tracked = os.path.join(box._REPO_DIR, "README.md")
+    (tmp_path / "src" / "README.md").write_text("remote\n", encoding="utf-8")
+    _git(tmp_path / "src", "commit", "-q", "-am", "remote")
+    _git(tmp_path / "src", "push", "-q", str(bare), "main")
+    with open(tracked, "w", encoding="utf-8") as fh:
+        fh.write("local work\n")
+
+    box.commands.clear()
+    box._clone_repo()
+    with open(tracked, encoding="utf-8") as fh:
+        assert fh.read() == "local work\n", "未提交改动必须保留"
+    joined = "\n".join(box.commands)
+    assert " reset --hard " not in joined
+    assert "rm -rf " not in joined
+    assert " fetch --depth 1 --prune " not in joined
+
+
+def test_no_work_branch_keeps_workspace(tmp_path):
+    bare = _seed_bare_repo(tmp_path)
+    box = _LocalRepoBox(str(bare), tmp_path / "work" / "repo", tmp_path / "home")
+    box._clone_repo()
+    box._work_branch = ""
+
+    box.commands.clear()
+    box._clone_repo()
+    assert os.path.isdir(os.path.join(box._REPO_DIR, ".git"))
+    joined = "\n".join(box.commands)
+    assert " fetch " not in joined, "无目标分支不得空 refspec fetch"
+    assert " reset --hard " not in joined
+    assert "rm -rf " not in joined
+
+
+class _FailingFetchBox(_LocalRepoBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._failed_once = False
+
+    def run_cmd(self, cmd, timeout=60, envs=None):
+        if " fetch --depth 1 --prune " in cmd and not self._failed_once:
+            self._failed_once = True
+            self.commands.append(cmd)
+            return 1, "fetch failed"
+        return super().run_cmd(cmd, timeout=timeout, envs=envs)
+
+
+def test_fetch_failure_falls_back_to_reclone(tmp_path):
+    bare = _seed_bare_repo(tmp_path)
+    box = _FailingFetchBox(str(bare), tmp_path / "work" / "repo", tmp_path / "home")
+    box._clone_repo()
+    box.commands.clear()
+    box._clone_repo()
+    joined = "\n".join(box.commands)
+    assert " fetch --depth 1 --prune " in joined
+    assert "rm -rf " in joined, "干净工作树 fetch 失败后才允许清理重建"
+    assert " git clone --depth 1 " in joined
+
+
+def test_same_repo_clone_is_serialized():
+    import threading
+    import time
+
+    box = _LocalRepoBox("/no/such/repo", "/no/such/dir", "/tmp")
+    box.repo_key = "test-serial-7186"
+    active = 0
+    peak = 0
+    counter_lock = threading.Lock()
+
+    def _locked():
+        nonlocal active, peak
+        with counter_lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with counter_lock:
+            active -= 1
+
+    box._clone_repo_locked = _locked  # type: ignore[method-assign]
+    threads = [threading.Thread(target=box._clone_repo) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert peak == 1, "同 repo 的 clone 必须串行"
+
+
+def test_repo_clone_lock_is_stable_and_bounded():
     a = devbox_mod._repo_clone_lock("gitcode:o/r")
     b = devbox_mod._repo_clone_lock("gitcode:o/r")
-    c = devbox_mod._repo_clone_lock("gitcode:o/other")
-    assert a is b
-    assert a is not c
+    assert a is b, "同一 repo_key 必须复用同一把锁"
+    assert len(devbox_mod._REPO_CLONE_LOCKS) <= devbox_mod._REPO_CLONE_LOCK_BUCKETS
+    for i in range(1000):
+        assert devbox_mod._repo_clone_lock(f"gitcode:o/r{i}") in devbox_mod._REPO_CLONE_LOCKS
+    assert len(devbox_mod._REPO_CLONE_LOCKS) == devbox_mod._REPO_CLONE_LOCK_BUCKETS
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +356,24 @@ def test_dispatch_async_uses_blocking_get(monkeypatch):
     events = asyncio.run(_run())
     assert events == [("text", "a"), ("done", {"exit_code": 0, "text": "ok"})]
 
-    import inspect
-    source = inspect.getsource(executor_mod.dispatch_execution_async)
-    assert "asyncio.sleep(0.05)" not in source
-    assert "get_nowait" not in source
+    import queue as queue_mod
+    get_calls = []
+    _orig_get = queue_mod.Queue.get
+
+    def _recording_get(self, block=True, timeout=None):
+        get_calls.append((block, timeout))
+        return _orig_get(self, block=block, timeout=timeout)
+
+    monkeypatch.setattr(queue_mod.Queue, "get", _recording_get)
+
+    async def _run_recorded():
+        result = []
+        async for evt in executor_mod.dispatch_execution_async(
+                object(), object(), "prompt", "/tmp", {}):
+            result.append(evt)
+        return result
+
+    asyncio.run(_run_recorded())
+    assert get_calls, "消费路径必须走阻塞 get"
+    assert all(block is True and timeout is not None for block, timeout in get_calls), \
+        "队列消费必须是阻塞 get(timeout=)，不能是 get_nowait 忙轮询"
