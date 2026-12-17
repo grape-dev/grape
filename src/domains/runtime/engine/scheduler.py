@@ -4037,7 +4037,10 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     last_reasoning_at=_ts.get("last_reasoning_at"),
                     last_effective_progress_at=_ts.get("last_effective_progress_at"),
                     tool_open_since=_ts.get("tool_open_since"),
-                    exemption_max_seconds=lv.reasoning_exemption_max(_eff_threshold))
+                    exemption_max_seconds=lv.reasoning_exemption_max(_eff_threshold),
+                    # 执法下限以配置阈值为基数：_eff_threshold 被心跳 stale 窗收紧到心跳
+                    # 周期量级，下限低于阈值等于阈值一到就执法（长任务在自己的合法静默里判死）。
+                    enforce_floor_seconds=threshold)
                 # Issue #4902 组合关系：stall_verdict = 心跳判据（heartbeat_missing）
                 # + classify_progress 的有效进展判据（no_progress），同一份时间戳；
                 # 仅用于诊断的 stall_reason/heartbeat_age 与 legacy 兼容窗口判定。
@@ -4212,10 +4215,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 heartbeat_alive=_heartbeat_alive,
                 runtime_heartbeat_age=_stall.get("heartbeat_age"),
                 heartbeat_window=_eff_threshold)
-            _hb_alive_final = (_final_root_cause
+            _hb_alive_final = (repeated is None
+                               and _final_root_cause
                                == _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE)
             # 心跳存活零进展的终态 reason 与 #6705 的诊断口径保持一致，根因仍可区分
-            # timeout / engine_death / worker_death / heartbeat_alive。
+            # timeout / engine_death / worker_death / heartbeat_alive。指纹重复步（#3741）
+            # 的收口依据是重复本身：心跳同时存活也不改写成 heartbeat_alive_no_progress，
+            # 否则同一条件在重派诊断里是 repeated_step、终态却是心跳口径。
             _final_reason = ("heartbeat_alive_no_progress" if _hb_alive_final
                              else _no_progress_reason(repeated, no_activity, _stall))
             if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_EXHAUSTED"

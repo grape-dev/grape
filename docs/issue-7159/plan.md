@@ -14,7 +14,7 @@ enforcement_due(...) = classify_progress(...) ∪ { due, trigger, enforce_max_se
 | 条件 | 语义 | 缺省 |
 |---|---|---|
 | `progress_verdict == stalled` | 前提：判据已判死；`tool_running`（长命令在飞）、`reasoning_idle`（豁免窗内的真长推理）一律不到期 | — |
-| 距最后一次有效进展 ≥ 执法下限 | 唯一的时间判据 | `NO_PROGRESS_ENFORCE_MAX_SECONDS`=`max(阈值, 1800)`，env 覆盖但结果不低于阈值 |
+| 距最后一次有效进展 ≥ 执法下限 | 唯一的时间判据 | `NO_PROGRESS_ENFORCE_MAX_SECONDS`=`max(阈值, 1800)`，env 覆盖但结果不低于阈值（阈值取任务配置的 progress 阈值，不取被心跳 stale 窗收紧后的判据窗口） |
 
 **执法下限只认时间，不认巡查次数。** 巡查次数衡量的是扫描周期（60s 一轮），不是任务的
 静默时长：按次数累加会在阈值后两轮（600s+120s=720s）就回炉，远早于任何能覆盖分钟级长
@@ -31,7 +31,9 @@ enforcement_due(...) = classify_progress(...) ∪ { due, trigger, enforce_max_se
   仍是权威判死结论），`tool_open_since` 一路透传，`tool_running` 因此不会被当成 stalled。
 - 执法门：心跳缺失 → 立即执法（原口径不变）；心跳存活 → 只在 `due` 时进场。
 - 进场后先跑**确认轮次**（`error_code=NO_PROGRESS_HEARTBEAT_ALIVE`，每轮一条诊断，轮次
-  上限 = 重派上限），轮次用尽再交公共层 `stall_disposition` 裁决：仍在 reasoning 流式 →
+  上限 `max(1, 重派上限)`：至少一次复核，单次巡查的瞬时判据不足以收口——即使
+  `no_progress_retries=0` 也先留一轮诊断，下一轮再裁决），轮次用尽再交公共层
+  `stall_disposition` 裁决：仍在 reasoning 流式 →
   hold；重派预算未尽 → 重派（保留 `pool_tag`/`pool_agent_type`，CAS 幂等）；
   预算用尽 → 收口 `failed(reason=heartbeat_alive_no_progress)`。
 - 回炉时清掉确认轮次条目：新一轮执行从 0 起算，硬上限按新的有效进展重新计时；不清理
@@ -41,6 +43,9 @@ enforcement_due(...) = classify_progress(...) ∪ { due, trigger, enforce_max_se
 - 与 `#6705` 的关系：收口口径（根因 `no_progress_heartbeat_alive`、reason
   `heartbeat_alive_no_progress`）不变，中间从「确认轮次后直接收口」改为「先重派、预算用尽
   才收口」——这是 Issue #7159 要求的能力（回收并按 idempotency 重派，而不是一次判死）。
+- reason 按收口依据分层：指纹重复步（`#3741`）仍是 `repeated_step`，即使心跳同时存活也不
+  改写成 `heartbeat_alive_no_progress`——与同条件重派诊断的 reason 保持同一口径；
+  只有 `repeated` 为空时才用心跳存活 reason。
 
 ## 事件侧（`cleanup._pending_self_report_live_seqs`）
 

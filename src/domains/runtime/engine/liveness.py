@@ -242,7 +242,8 @@ _DEFAULT_ENFORCE_MAX_SECONDS = 1800
 def enforcement_max_seconds(threshold) -> float:
     """心跳存活时「零有效进展」的执法时间下限（自最后一次有效进展起算）。
 
-    env `NO_PROGRESS_ENFORCE_MAX_SECONDS` 覆盖默认值，但结果不低于进展阈值本身——下限
+    ``threshold`` 是任务生效的进展阈值（配置值，不是被心跳 stale 窗收紧后的判据窗口）。
+    env `NO_PROGRESS_ENFORCE_MAX_SECONDS` 覆盖默认值，但结果不低于阈值本身——下限
     低于阈值等于阈值一到就执法，与 blanket 判死无差别。
     """
     try:
@@ -262,7 +263,8 @@ ENFORCE_TRIGGER_MAX_SECONDS = "enforce_max_seconds"
 def enforcement_due(*, now_epoch, since_epoch=None, threshold=None,
                     last_activity_at=None, last_tool_call_at=None,
                     last_reasoning_at=None, last_effective_progress_at=None,
-                    tool_open_since=None, exemption_max_seconds=None) -> dict:
+                    tool_open_since=None, exemption_max_seconds=None,
+                    enforce_floor_seconds=None) -> dict:
     """「心跳存活但零有效进展」的执法到期判据（任务侧与事件侧唯一入口）。
 
     两个 sweeper 原先用「心跳仍新鲜」直接豁免执法，于是心跳存活、有效进展冻结的任务
@@ -273,6 +275,10 @@ def enforcement_due(*, now_epoch, since_epoch=None, threshold=None,
       推理）都落在这一支，长命令与长推理因此不误杀。
     - 判 ``stalled`` 后，只有距最后一次有效进展达到 ``enforcement_max_seconds`` 才到期；
       连续巡查次数不参与判定（见上段注释）。
+    - ``threshold`` 是判据窗口，心跳 stale 窗会把它收紧到心跳周期量级；
+      ``enforce_floor_seconds`` 是任务实际生效的进展阈值（未被 stale 窗收紧的那个），
+      执法下限以它为基数——下限低于阈值，阈值一到就执法，与 blanket 判死无差别。
+      缺省退回 ``threshold``（事件侧两侧同值，无需区分）。
 
     返回值里的 ``due`` / ``trigger`` / ``enforce_max_sec`` 是执法门输入，其余字段就是
     ``classify_progress`` 的结论，调用方不必再调一次判据。
@@ -285,7 +291,9 @@ def enforcement_due(*, now_epoch, since_epoch=None, threshold=None,
         last_effective_progress_at=last_effective_progress_at,
         tool_open_since=tool_open_since,
         exemption_max_seconds=exemption_max_seconds)
-    _ceiling = enforcement_max_seconds(prog["progress_window_sec"])
+    _floor = (prog["progress_window_sec"] if enforce_floor_seconds is None
+              else enforce_floor_seconds)
+    _ceiling = enforcement_max_seconds(_floor)
     out = dict(prog)
     out.update({"due": False, "trigger": "", "enforce_max_sec": _ceiling})
     if prog["progress_verdict"] != PROGRESS_VERDICT_STALLED:
