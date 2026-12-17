@@ -730,6 +730,11 @@ def _scene_nodes_for_issue(repo_key: str, issue_id: str):
             return None
         from src.api.pipeline_config import get_pipeline_config
         config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
+        # C1(架构守护 round-10): fallback/scene_id 不符 = 请求的场景未解析到,
+        # mgmt 兜底的 default 节点不得当作真实绑定语义(mgmt 侧 :1897 口径)——
+        # 否则幽灵/停用场景会把五个 agent 全标「dispatchable」。
+        if config.get("fallback") or str(config.get("scene_id") or "") != str(scene_id):
+            return None
         nodes = [n for n in (config.get("nodes") or [])
                  if isinstance(n, dict) and n.get("enabled", True)]
     except Exception as e:

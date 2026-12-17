@@ -30,6 +30,7 @@ def org_scene(monkeypatch):
                         lambda repo_key, issue_id="": "org_scene_1")
     monkeypatch.setattr(pc, "get_pipeline_config",
                         lambda scene_id, repo_key="", use_cache=True: {
+                            "scene_id": scene_id,
                             "nodes": [
                                 {"id": "org_vod", "tag": "vod", "enabled": True},
                                 {"tag": "qa", "enabled": True},
@@ -80,3 +81,32 @@ def test_registry_ttl_env_guards(monkeypatch):
     assert pb._registry_load_ttl() == 120.0
     monkeypatch.delenv("GRAPE_AGENT_REGISTRY_TTL", raising=False)
     assert pb._registry_load_ttl() == 60.0
+
+
+def test_fallback_scene_not_treated_as_real(bound_ports, monkeypatch):
+    """C1(架构守护 round-10): 幽灵场景走 mgmt 兜底(fallback=True 或 scene_id
+    不符)时必须判「未解析到」——不得把兜底 default 节点当真实绑定,否则五 agent
+    全标 dispatchable、按 routing rule 硬交办必被拒。"""
+    import src.api.session_store as ss
+    import src.api.pipeline_config as pc
+    monkeypatch.setattr(ss, "resolve_scene_id",
+                        lambda repo_key, issue_id="": "ghost-scene-xyz")
+    monkeypatch.setattr(pc, "get_pipeline_config",
+                        lambda scene_id, repo_key="", use_cache=True: {
+                            "fallback": True, "fallback_source": "pipelines.json",
+                            "scene_id": "default",
+                            "nodes": [{"tag": t, "enabled": True}
+                                      for t in ("vod", "issue", "coding", "qa", "sre")]})
+    assert pb._scene_nodes_for_issue("gitcode:org/repo", "1") is None
+    # scene_id 不符(无 fallback 标记的同型分支)同样拦截
+    monkeypatch.setattr(pc, "get_pipeline_config",
+                        lambda scene_id, repo_key="", use_cache=True: {
+                            "scene_id": "some-other-scene",
+                            "nodes": [{"tag": "qa", "enabled": True}]})
+    assert pb._scene_nodes_for_issue("gitcode:org/repo", "1") is None
+    # 真命中(fallback=False 且 scene_id 一致)才给可达集
+    monkeypatch.setattr(pc, "get_pipeline_config",
+                        lambda scene_id, repo_key="", use_cache=True: {
+                            "scene_id": "ghost-scene-xyz",
+                            "nodes": [{"tag": "qa", "enabled": True}]})
+    assert pb._scene_nodes_for_issue("gitcode:org/repo", "1") == {"qa"}
