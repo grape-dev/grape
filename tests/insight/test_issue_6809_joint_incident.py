@@ -6,7 +6,8 @@
 2. 同窗口二次回放：只累计 replay，不产生第二条告警、不新建台账行；
 3. AND 语义：单侧条件（仅 5xx 高 / 仅锁长持有）不触发联合告警；
 4. p95/p99 与注入样本序列回归一致（同 owner 序列）；
-5. 6h 兜底：无台账的 5xx 峰值窗口补建档 1 条，重复轮次跳过；
+5. 6h 兜底：按 10min 桶跨上游合计过千才建档（同桶只一条，首个上游仅作标签），
+   无台账的峰值窗口补建档 1 条、重复轮次跳过，规则停用时不建档；
 6. 看门狗采样 sink：结构化样本含 owner/held_s/depth/service，sink 异常不外抛；
 7. 覆盖 issue 回填：登记链接后同族窗口的台账 linked_issue 回填、告警 detail 附链接，
    兜底建档同口径；未登记不伪造链接。
@@ -108,6 +109,20 @@ def _fabricate_bucket(bucket_start, *, http_5xx=0, lock_samples=(), owner="bg:cl
 
 def _ten_min(dt):
     return mr.floor_ten_min(dt)
+
+
+def _fabricate_multi(bucket_start, counts, lock_samples=()):
+    """同桶多上游 5xx（每个上游各一行窗口桶）。"""
+    for upstream, cnt in counts.items():
+        mr.observe_http_5xx_total(0, now=bucket_start + timedelta(seconds=1), upstream=upstream)
+        mr.observe_http_5xx_total(cnt, now=bucket_start + timedelta(seconds=90),
+                                  upstream=upstream)
+    for held in lock_samples:
+        mr.record_lock_hold_sample({
+            "owner": "bg:claim#0", "rid": "r-1", "held_s": held, "depth": 1,
+            "service": "worker", "ts": (bucket_start + timedelta(seconds=5)).isoformat(),
+        })
+    mr.flush_closed_windows(now=bucket_start + timedelta(minutes=15))
 
 
 # ---------------------------------------------------------------- 用例
@@ -240,6 +255,53 @@ def test_fallback_6h_creates_once_then_skips():
     stats2 = al.fallback_scan_6h(now=now)
     assert stats2["created"] == 0 and stats2["skipped"] == 1
     assert len(_ledger_rows()) == 1
+
+
+def test_fallback_6h_sums_upstreams_within_bucket():
+    """6h 兜底按桶跨上游合计判定：单上游皆不过千、合计过千仍要建档（一条）。"""
+    _setup()
+    now = _now_utc()
+    past = _ten_min(now) - timedelta(hours=3)
+    _fabricate_multi(past, {"worker": 600, "mgmt": 500}, lock_samples=[365.0, 200.0, 150.0])
+    stats = al.fallback_scan_6h(now=now)
+    assert stats["hits"] == 1 and stats["created"] == 1, stats
+    rows = _ledger_rows()
+    assert len(rows) == 1
+    assert rows[0]["http_5xx"] == 1100
+    assert rows[0]["first_upstream"] == "worker"      # 桶内计数最大的上游，仅作标签
+    assert rows[0]["dedup_key"] == policy.joint_dedup_key(mr._iso(past), "worker")
+    assert len(_events()) == 1 and _events()[0]["dim_key"] == al._joint_dim_key(
+        mr._iso(past), "worker")
+
+
+def test_fallback_6h_multi_upstream_over_threshold_single_ledger():
+    """同桶多个上游各自过千：合计建档一条，不按上游重复建台账。"""
+    _setup()
+    now = _now_utc()
+    past = _ten_min(now) - timedelta(hours=3)
+    _fabricate_multi(past, {"worker": 1200, "mgmt": 1300}, lock_samples=[365.0, 200.0, 150.0])
+    stats = al.fallback_scan_6h(now=now)
+    assert stats["hits"] == 1 and stats["created"] == 1, stats
+    rows = _ledger_rows()
+    assert len(rows) == 1
+    assert rows[0]["http_5xx"] == 2500 and rows[0]["first_upstream"] == "mgmt"
+    assert len(_events()) == 1
+
+
+def test_fallback_6h_skips_when_rule_disabled():
+    """规则停用：兜底不建档、不建事件（与规则停用语义对齐）。"""
+    _setup()
+    _set_rule(enabled=0)
+    try:
+        now = _now_utc()
+        past = _ten_min(now) - timedelta(hours=3)
+        _fabricate_bucket(past, http_5xx=1500, lock_samples=[365.0, 200.0, 150.0])
+        stats = al.fallback_scan_6h(now=now)
+        assert stats["created"] == 0, stats
+        assert _ledger_rows() == [] and _events() == []
+    finally:
+        # seed 只插不改，停用不会因下一轮 seed 复位，需在本用例内还原
+        _set_rule(enabled=1)
 
 
 def test_watchdog_sample_sink_structure_and_isolation():
