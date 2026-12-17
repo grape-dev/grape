@@ -1,4 +1,4 @@
-﻿"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
+"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
 
 启动时扫描 mgmt 路由，按路径族推导能力码与作用域；请求进入时先认证，
 再按 `GRAPE_AUTHZ_GLOBAL`（off/shadow/enforce）调用 authz。默认 off。
@@ -261,6 +261,19 @@ _EXPLICIT_ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("/api/settings/oauth-github", "GET"): ("self.credential.read", "self"),
     ("/api/settings/oauth-github", "PUT"): ("self.credential.write", "self"),
     ("/api/settings/notifications", "PUT"): ("self.notification.write", "self"),
+    ("/api/settings/agent-runtimes", "GET"): ("self.runtime.read", "self"),
+    ("/api/settings/runtime-devices", "GET"): ("self.runtime.read", "self"),
+    ("/api/settings/backend-agents", "GET"): ("self.runtime.read", "self"),
+    ("/api/settings/agent-runtimes/{rid}", "GET"): ("self.runtime.read", "self"),
+    ("/api/settings/agent-runtimes/{rid}/tags", "GET"): ("self.runtime.read", "self"),
+    ("/api/settings/agent-runtimes/{rid}/desired-plugins", "PUT"): ("self.runtime.write", "self"),
+    ("/api/settings/agent-runtimes/{rid}/health-reset", "POST"): ("self.runtime.write", "self"),
+    ("/api/settings/agent-runtimes/{rid}/readd", "POST"): ("self.runtime.write", "self"),
+    ("/api/settings/agent-runtimes/refresh", "POST"): ("self.runtime.write", "self"),
+    ("/api/settings/backend-agents/refresh", "POST"): ("self.runtime.write", "self"),
+    ("/api/settings/agent-runtimes/{rid}/tags", "POST"): ("self.runtime.write", "self"),
+    ("/api/settings/agent-runtimes/{rid}/tags/{tag}", "PUT"): ("self.runtime.write", "self"),
+    ("/api/settings/agent-runtimes/{rid}/tags/{tag}", "DELETE"): ("self.runtime.write", "self"),
 }
 
 
