@@ -1,4 +1,4 @@
-﻿"""可观测性（Observability）API —— 面向用户的观测接口。
+"""可观测性（Observability）API —— 面向用户的观测接口。
 
 设计：docs/weekly-07/observability-redesign-design.md（§5.3 可见性边界）
        docs/weekly-07/observability-overview-page-design.md
@@ -116,7 +116,7 @@ def obs_alert_silence(
 def obs_alert_rule_toggle(
     rule_id: int,
     enabled: bool = True,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     # 只允许操作 level='user' 的规则（平台级规则属 L2）
@@ -136,7 +136,7 @@ def obs_alert_rule_toggle(
 def obs_alert_rule_threshold(
     rule_id: int,
     threshold: float,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
