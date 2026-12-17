@@ -4,25 +4,6 @@ import logging
 import os
 import threading
 import time
-
-# [B2 数值来源登记 · Issue #7186 闸二条件] devbox 维护命令超时秒数——命名常量替代裸字面量。
-# 来源：沿用 devbox 沙箱启动维护链（bash 检查/DNS 修复/公网探测/env 探针等）的历史实测值
-# （15/5/10/15）；环境变量可覆盖（与 agent.py _ACP_PROBE_TIMEOUT 同惯例，5~300s 合法窗）。
-def _maint_timeout(raw_env: str, default: float) -> float:
-    raw = (os.environ.get(raw_env) or '').strip()
-    try:
-        val = float(raw) if raw else default
-        if 5 <= val <= 300:
-            return val
-        log.warning(f"{raw_env}={raw!r} out of 5~300s, using default {default}s")
-    except ValueError:
-        log.warning(f"{raw_env}={raw!r} not numeric, using default {default}s")
-    return default
-
-_MAINT_CMD_TIMEOUT = _maint_timeout("DEVBOX_MAINT_CMD_TIMEOUT", 15)
-_MAINT_BASH_CHECK_TIMEOUT = _maint_timeout("DEVBOX_MAINT_BASH_CHECK_TIMEOUT", 5)
-_MAINT_DNS_FIX_TIMEOUT = _maint_timeout("DEVBOX_MAINT_DNS_FIX_TIMEOUT", 10)
-_MAINT_NET_PROBE_TIMEOUT = _maint_timeout("DEVBOX_MAINT_NET_PROBE_TIMEOUT", 15)
 import weakref
 from typing import Any, Callable, Iterator
 
@@ -39,6 +20,28 @@ from .cloud_base import (
 from .api import TransportError, TransportTimeout, TransportClosed, coerce_provider_id  # noqa: F401
 
 log = logging.getLogger(__name__)
+
+# [B2 数值来源登记 · Issue #7186 闸二条件] devbox 维护命令超时秒数——命名常量替代裸字面量。
+# 来源：沿用 devbox 沙箱维护链（bash 检查/DNS 修复/公网探测/env 探针/工作区状态与刷新等）
+# 的历史实测值（15/5/10/15/30/10）；环境变量可覆盖（与 agent.py _ACP_PROBE_TIMEOUT 同惯例，
+# 5~600s 合法窗，30s 级维护命令与 10s 级探针同窗放宽）。
+def _maint_timeout(raw_env: str, default: float) -> float:
+    raw = (os.environ.get(raw_env) or '').strip()
+    try:
+        val = float(raw) if raw else default
+        if 5 <= val <= 600:
+            return val
+        log.warning(f"{raw_env}={raw!r} out of 5~600s, using default {default}s")
+    except ValueError:
+        log.warning(f"{raw_env}={raw!r} not numeric, using default {default}s")
+    return default
+
+_MAINT_CMD_TIMEOUT = _maint_timeout("DEVBOX_MAINT_CMD_TIMEOUT", 15)
+_MAINT_BASH_CHECK_TIMEOUT = _maint_timeout("DEVBOX_MAINT_BASH_CHECK_TIMEOUT", 5)
+_MAINT_DNS_FIX_TIMEOUT = _maint_timeout("DEVBOX_MAINT_DNS_FIX_TIMEOUT", 10)
+_MAINT_NET_PROBE_TIMEOUT = _maint_timeout("DEVBOX_MAINT_NET_PROBE_TIMEOUT", 15)
+_MAINT_GIT_OP_TIMEOUT = _maint_timeout("DEVBOX_MAINT_GIT_OP_TIMEOUT", 30)
+_MAINT_ORIGIN_CHECK_TIMEOUT = _maint_timeout("DEVBOX_MAINT_ORIGIN_CHECK_TIMEOUT", 10)
 
 # Issue #7186：同 repo 的工作区更新/克隆串行化——两个任务在同一工作区互踩的代价
 # 高于少量排队。锁按 repo_key 弱引用持有：有等待者的 key 复用同一把锁，队列排空后
@@ -311,7 +314,8 @@ class DevBoxSandbox(CloudSandboxBase):
             if _outcome != "rebuild":
                 return
             # fetch 在干净工作树上失败（远端分支删除/浅历史损坏）→ 清理后重 clone。
-            self.run_cmd(f"rm -rf {_shlex.quote(self._REPO_DIR)}", timeout=30)
+            self.run_cmd(f"rm -rf {_shlex.quote(self._REPO_DIR)}",
+                         timeout=_MAINT_GIT_OP_TIMEOUT)
         # 写 GIT_ASKPASS 脚本——git 调用时从环境变量读用户名与 token（都不落脚本/命令行）
         # 用户名不能写死 "bot"：gitee 的 clone_auth=basic_password 要求真实账号名，
         # 由 executor 经 clone_endpoint.clone_username 派生后传进来（GIT_BOT_USERNAME）。
@@ -352,13 +356,15 @@ class DevBoxSandbox(CloudSandboxBase):
             return "kept"
         _repo = _shlex.quote(self._REPO_DIR)
         _st_ec, _st_out = self.run_cmd(
-            f"git -C {_repo} status --porcelain 2>/dev/null", timeout=30)
+            f"git -C {_repo} status --porcelain 2>/dev/null",
+                             timeout=_MAINT_GIT_OP_TIMEOUT)
         if _st_ec != 0 or _st_out.strip():
             log.warning("[devbox] workspace has local changes; keep it without update "
                         "to preserve uncommitted work")
             return "kept"
         _ahead_ec, _ahead_out = self.run_cmd(
-            f"git -C {_repo} rev-list --count HEAD --not --remotes 2>/dev/null", timeout=30)
+            f"git -C {_repo} rev-list --count HEAD --not --remotes 2>/dev/null",
+                             timeout=_MAINT_GIT_OP_TIMEOUT)
         if _ahead_ec != 0 or _ahead_out.strip() not in ("", "0"):
             log.warning("[devbox] workspace has unpushed commits; keep it without update "
                         "to preserve them")
@@ -379,7 +385,7 @@ class DevBoxSandbox(CloudSandboxBase):
         import shlex as _shlex
         _ec, _out = self.run_cmd(
             f"git -C {_shlex.quote(self._REPO_DIR)} remote get-url origin 2>/dev/null",
-            timeout=10)
+            timeout=_MAINT_ORIGIN_CHECK_TIMEOUT)
         return _ec == 0 and _out.strip() == self._repo_url
 
     def _fetch_repo(self) -> bool:

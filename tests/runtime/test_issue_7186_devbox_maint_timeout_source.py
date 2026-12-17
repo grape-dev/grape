@@ -46,3 +46,16 @@ def test_devbox_maint_setup_has_no_bare_timeout_literals():
     seg = src[start: start + 10 + (nxt.start() if nxt else len(src))]
     bare = re.findall(r"timeout=\d+\b", seg)
     assert not bare, f"_setup 维护链裸超时字面量回潮: {bare}"
+
+
+def test_devbox_maint_invalid_env_cold_import_no_nameerror(monkeypatch, tmp_path):
+    """回归守卫：log 定义先于 _maint_timeout——冷进程非法 env 不得 NameError。"""
+    import subprocess, sys
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("DEVBOX_MAINT_")}
+    env["DEVBOX_MAINT_DNS_FIX_TIMEOUT"] = "not-a-number"
+    code = ("import src.domains.runtime.agents.sandbox.backends.devbox as m; "
+            "assert m._MAINT_DNS_FIX_TIMEOUT == 10; print('ok')")
+    r = subprocess.run([sys.executable, "-c", code], env=env,
+                       cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, f"cold import failed: {r.stderr[-400:]}"
