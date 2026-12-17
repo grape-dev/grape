@@ -55,9 +55,10 @@ def test_echo_intent_has_no_distance_window():
     assert pg.KIND_ECHO_INTENT in kinds
 
 
-def test_create_endpoint_rejects_read_and_echo_with_400():
+def test_create_endpoint_rejects_read_and_echo_with_400(monkeypatch):
     """入库入口：建任务命中读路径 + 回显，抛 400 且 findings 含命中的 kind。"""
-    body = ap_route.CreateTaskBody(name="rca", instruction=RCA)
+    monkeypatch.setattr(ap_route, "check_repo_access", lambda *a, **k: None)
+    body = ap_route.CreateTaskBody(name="rca", repo_key="gitcode:a/b", instruction=RCA)
     with pytest.raises(HTTPException) as exc:
         ap_route.create_task(body, user={"id": 0, "username": "tester"})
     assert exc.value.status_code == 400
@@ -785,15 +786,16 @@ def test_echo_intent_hits_when_chinese_adjacent(payload):
     assert pg.KIND_ECHO_INTENT in kinds
 
 
-def test_outputs_carry_no_payload_text():
+def test_outputs_carry_no_payload_text(monkeypatch):
     """规则出参（findings / reason / 400 出参 / gate）不含指令原文。"""
+    monkeypatch.setattr(ap_route, "check_repo_access", lambda *a, **k: None)
     raw_tokens = ["/app/configs", "完整输出", "结论"]
     for finding in pg.scan(RCA):
         dumped = json.dumps(finding.as_dict(), ensure_ascii=False)
         assert all(tok not in dumped for tok in raw_tokens)
     assert all(tok not in pg.blocked_reason(RCA) for tok in raw_tokens)
 
-    body = ap_route.CreateTaskBody(name="rca", instruction=RCA)
+    body = ap_route.CreateTaskBody(name="rca", repo_key="gitcode:a/b", instruction=RCA)
     with pytest.raises(HTTPException) as exc:
         ap_route.create_task(body, user={"id": 0, "username": "tester"})
     dumped_detail = json.dumps(exc.value.detail, ensure_ascii=False)
