@@ -489,7 +489,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "resolve_skills_by_names", "resolve_target_repo_any", "result_looks_like_question", "role_caps_inventory",
         "role_tag_domain", "runtime_credential_owner_name", "runtime_health_row", "runtime_org_id",
         "runtime_snapshot", "sanitize_storage_error_text", "serial_pr_block_metrics", "serial_pr_release_allowed",
-        "set_credential_repos", "set_issue_skip_terminal_sre", "sibling_issues_recent", "skill_created_by_map",
+        "set_credential_repos", "set_issue_skip_terminal_sre", "skill_created_by_map",
         "skill_ids_by_names", "skill_names_active_scoped", "skills_by_names_scoped", "stall_compute_progress_snapshot",
         "stall_effective_threshold", "stall_evaluate", "stall_observe_enabled", "stall_threshold_sec",
         "storage_error_diagnostics", "takeover_finish_requested_any", "task_event_seqs", "task_workspace_brief",
