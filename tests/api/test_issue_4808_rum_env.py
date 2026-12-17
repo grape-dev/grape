@@ -9,6 +9,8 @@ HTML 上：注入这段逻辑一旦从渲染链路上掉线，这里必红。
 """
 from pathlib import Path, PurePosixPath
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -152,6 +154,46 @@ def test_installed_version_rejects_same_name_distribution_with_src_top_level(
         top_level="src",
         direct_url='{"url": "https://gitcode.com/grape-dev/grape-cli.git",'
                    ' "vcs_info": {"vcs": "git", "commit_id": "48a08d1"}}',
+    )
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+    _no_version_env(monkeypatch)
+
+    assert frontend_rum.app_version() == "unknown"
+
+
+def _editable_direct_url(root: Path) -> str:
+    return json.dumps({"dir_info": {"editable": True},
+                       "url": root.as_uri()})
+
+
+def test_installed_version_accepts_editable_engine_install(
+        monkeypatch, clear_version_cache):
+    """``COPY pyproject.toml`` + ``pip install -e '.[all]'`` 的镜像形态：分发 files 只有
+    ``__editable__.grape-*.pth`` 与 dist-info，归属只能靠 direct_url 的可编辑本地路径
+    下存在本仓独有载体来认。"""
+    import importlib.metadata as metadata
+
+    dist = _FakeDistribution(
+        "2.2.0",
+        files=[PurePosixPath("__editable__.grape-2.2.0.pth"),
+               PurePosixPath("grape-2.2.0.dist-info/METADATA")],
+        direct_url=_editable_direct_url(ROOT),
+    )
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+    _no_version_env(monkeypatch)
+
+    assert frontend_rum.app_version() == "2.2.0"
+
+
+def test_installed_version_rejects_editable_install_of_other_repo(
+        monkeypatch, clear_version_cache, tmp_path):
+    """同名 CLI 仓也可编辑安装：本地路径下没有本仓独有载体，回落 ``unknown``。"""
+    import importlib.metadata as metadata
+
+    dist = _FakeDistribution(
+        "0.3.3",
+        files=[PurePosixPath("__editable__.grape-0.3.3.pth")],
+        direct_url=_editable_direct_url(tmp_path),
     )
     monkeypatch.setattr(metadata, "distribution", lambda name: dist)
     _no_version_env(monkeypatch)
