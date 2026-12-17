@@ -362,3 +362,58 @@ def test_register_incident_issue_unknown_dedup():
     _setup()
     assert al.register_incident_issue("no-such-bucket|no-such-upstream", ISSUE_LINK) == 0
     assert al.register_incident_issue("", ISSUE_LINK) == 0
+
+
+# ---------------------------------------------------------------- 上报链（QA 复审补齐）
+
+def test_mgmt_reporter_wires_lock_sink_and_flushes_hold_samples():
+    """mgmt 也跑同一条上报链：任务组启动即注册锁采样 sink，看门狗命中经 sink 进
+    窗口累加器，再由上报循环的 flush 落库（不直接调累加器接口）。
+
+    三库拓扑下 insight 的告警轮只在 insight 域进程里跑，mgmt 的观测与 flush 由本
+    循环承担；锁长持有采样同样只能由注册了 sink 的进程入库。
+    """
+    import asyncio
+    import types
+
+    from src.api import server_tasks as st
+
+    _clean()
+    dlm.clear_sample_sinks()
+    mr.reset_incident_accumulators()
+    dlm._STATE.clear()
+    app = types.SimpleNamespace(state=types.SimpleNamespace())
+
+    async def _run():
+        h = await st.start_mgmt_tasks(app)
+        try:
+            assert h.get("http_5xx_report_task") is not None, \
+                "mgmt 任务组应挂上 5xx/锁采样上报循环"
+        finally:
+            await st.stop_mgmt_tasks(app, h)
+
+    asyncio.run(_run())
+    assert mr.record_lock_hold_sample in dlm._SAMPLE_SINKS, \
+        "上报循环启动时应把看门狗采样接到窗口累加器"
+
+    tid = dlm.threading.get_ident()
+    try:
+        with dlm._STATE_GUARD:
+            dlm._STATE[tid] = {"owner": "bg:claim#0", "rid": "r-rep", "tid": tid,
+                               "since": dlm.time.perf_counter() - 400.0, "depth": 1}
+        dlm._WATCHDOG_REPORTED.clear()
+        assert dlm.watchdog_scan(), "看门狗应命中注入的长持有状态"
+        buckets = [v for k, v in mr._LOCK_BUCKETS.items() if k[1] == "bg:claim#0"]
+        assert buckets and any(v >= 400.0 for v in buckets[0]), \
+            "看门狗样本应经 sink 进入窗口累加器"
+        # 上报循环的执行体：把已闭合桶落库（时钟后移一轮，不跑真实 30s 循环）
+        later = _now_utc() + timedelta(minutes=15)
+        mr.sample_and_flush_http_5xx(now=later)
+        rows = mr.lock_hold_windows(later - timedelta(minutes=30), later)
+        assert any(r["owner"] == "bg:claim#0" and r["holds_over_threshold"] >= 1
+                   for r in rows), "锁长持有应作为 lock_hold 窗口桶落库"
+    finally:
+        dlm._STATE.clear()
+        with dlm._WATCHDOG_REPORTED_LOCK:
+            dlm._WATCHDOG_REPORTED.clear()
+        dlm.clear_sample_sinks()
