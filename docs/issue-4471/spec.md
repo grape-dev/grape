@@ -65,8 +65,12 @@
 - [ ] `DEFAULT_SWEEP_LIMIT = 200`（`WAITING_CLAIM_SWEEP_LIMIT` 可覆盖）：需要「单轮
   `db_lock` 持有期随候选行数（200/500/1000）实测」定值；参照 service.py 既有
   0.4~0.8s/任务、看门狗 5s 预算，本扫描单行为轻量读但无实测不声称对应。
-- [ ] queue-triage 分页默认 100 / 上限 500：需要「可见等待任务规模分布 + 面板 p95
+- [ ] queue-triage 分页默认 100 / 上限 500（`waiting_claim.TRIAGE_LIMIT_{DEFAULT,MAX}`，
+  路由与原语共用同一控制点）：需要「可见等待任务规模分布 + 面板 p95
   查询预算（100/500 行）实测」定值；过小丢等待任务、过大放大逐行 `serial_holder`
   查询延迟。显式参数可覆盖。
 - [ ] `event_store` `started_at` 校正容差 1.0s：需要「events/agent_tasks 时间写入的
   秒级截断与时钟偏差实测」定值；过大可能把独立记录误判为派发时刻，过小漏校正。
+- [ ] 可见仓库截断上界 200（`waiting_claim.REPO_KEYS_CAP`）：需要「可见仓库数量
+  分布 p95 实测」定值；超出截断对调用方显式回显（`repo_keys_truncated` /
+  `repo_keys_total`），不做静默漏仓。

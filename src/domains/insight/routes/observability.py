@@ -71,7 +71,7 @@ def obs_queue_triage(
     wait_threshold_seconds: int | None = None,
     no_session_timeout_seconds: int | None = None,
     idle_threshold_seconds: int | None = None,
-    limit: int = 100,
+    limit: int | None = None,
     user: dict = Depends(require_org_member),
 ):
     """排队体检：等待任务时间线 + 空闲引擎（runtime 空闲但任务排队）。
@@ -103,22 +103,33 @@ def obs_queue_triage(
             "generated_at": "", "wait_threshold_seconds": int(wait_threshold_seconds),
             "no_session_timeout_seconds": int(no_session_timeout_seconds),
             "idle_threshold_seconds": int(idle_threshold_seconds),
+            "repo_keys_truncated": False,
             "summary": {"waiting_total": 0, "breached_total": 0, "idle_runtimes": 0,
                         "waiting_while_idle": 0},
             "waiting": [], "idle_runtimes": [], "waiting_while_idle": [],
         }
     _org_id = str(user.get("org_id") or "")
     _is_personal = is_personal_scope(_org_id)
+    # 复审 F1/B2: 可见仓库截断上界具名常量(waiting_claim.REPO_KEYS_CAP,
+    # <undecided: 可见仓库数量分布 p95 实测定值>), 截断对调用方显式可见——
+    # 回显 repo_keys_truncated 与 repo_keys_total, 静默漏仓正是 #4471 要治的形态。
+    from src.domains.runtime.engine.waiting_claim import (
+        REPO_KEYS_CAP, TRIAGE_LIMIT_DEFAULT, TRIAGE_LIMIT_MAX)
+    _truncated = len(keys) > REPO_KEYS_CAP
+    _limit_val = max(1, min(int(limit or TRIAGE_LIMIT_DEFAULT), TRIAGE_LIMIT_MAX))
     try:
-        return _rt_public.queue_triage(
-            repo_keys=keys[:200],
+        resp = _rt_public.queue_triage(
+            repo_keys=keys[:REPO_KEYS_CAP],
             wait_threshold_seconds=int(wait_threshold_seconds),
             no_session_timeout_seconds=int(no_session_timeout_seconds),
             idle_threshold_seconds=int(idle_threshold_seconds),
-            limit=max(1, min(int(limit or 100), 500)),
+            limit=_limit_val,
             org_id=_org_id, personal_org=_is_personal,
             uname=str(user.get("username") or ""),
         )
+        resp["repo_keys_truncated"] = _truncated
+        resp["repo_keys_total"] = len(keys)
+        return resp
     except Exception as e:
         log.warning(f"obs/queue-triage failed user={user.get('id')} repo={repo!r}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "queue triage failed"})

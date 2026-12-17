@@ -53,6 +53,17 @@ DEFAULT_SWEEP_LIMIT = 200
 #: 与 900s/600s 同一批数值：同取 #3635/#5360 的 900s 量级；env 可覆盖。
 DEFAULT_IDLE_THRESHOLD_SECONDS = 900
 
+#: queue-triage 分页默认/上限（路由层与本原语共用同一控制点）。
+#: 保守初值 <undecided: 需要「可见等待任务规模分布 + 面板 p95 查询预算(100/500 行)
+#: 实测」定值>（复审 F1/B2 五源口径；同 docs/issue-4471/spec.md 待决策清单）。
+TRIAGE_LIMIT_DEFAULT = 100
+TRIAGE_LIMIT_MAX = 500
+
+#: 路由层可见仓库截断上界（`keys[:cap]`）。与 overview rollup 考虑范围(<=200)同量级
+#: 的保守初值 <undecided: 需要「可见仓库数量分布 p95 实测」定值>；截断对调用方
+#: 显式可见（响应回显 repo_keys_truncated, 见路由层）。
+REPO_KEYS_CAP = 200
+
 SIGNAL_MARKER = "waiting_claim_signal_at="
 SERIAL_MARKER = "waiting_serialized_session="
 

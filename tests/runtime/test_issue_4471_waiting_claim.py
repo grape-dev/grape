@@ -485,6 +485,43 @@ def test_queue_triage_empty_repo_keys_returns_empty():
     assert out["summary"]["waiting_total"] == 0
 
 
+def test_obs_queue_triage_route_echoes_repo_keys_truncation(monkeypatch):
+    """路由层截断可见回归(复审 F1/B2): 可见仓库超过 REPO_KEYS_CAP 时回显标记。
+
+    机制: obs_queue_triage 对超限 keys 截断到 REPO_KEYS_CAP 后调用原语, 响应带
+    repo_keys_truncated=True 与 repo_keys_total=原量; 未超限时 False。分页默认值
+    与上界同源于 waiting_claim.TRIAGE_LIMIT_{DEFAULT,MAX}。
+    """
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    from src.domains.insight.observability import overview as ovw
+    from src.domains.insight.observability.overview import _scope_keys
+    from src.domains.runtime.engine import waiting_claim as wc
+
+    user = {"id": "u-4471", "username": "u", "org_id": 0, "org_role": "owner"}
+    many = [f"gitcode:org/repo-{i}" for i in range(wc.REPO_KEYS_CAP + 3)]
+    app.dependency_overrides[require_org_member] = lambda: user
+    try:
+        # 路由在函数体内 from-import _scope_keys, 每次 call 时取 overview 模块属性
+        monkeypatch.setattr(ovw, "_scope_keys", lambda u, r: many)
+        with TestClient(app) as cli:
+            resp = cli.get("/api/obs/queue-triage")
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["repo_keys_truncated"] is True
+            assert body["repo_keys_total"] == wc.REPO_KEYS_CAP + 3
+        monkeypatch.setattr(ovw, "_scope_keys",
+                            lambda u, r: many[: wc.REPO_KEYS_CAP])
+        with TestClient(app) as cli:
+            body = cli.get("/api/obs/queue-triage").json()
+            assert body["repo_keys_truncated"] is False
+            assert body["repo_keys_total"] == wc.REPO_KEYS_CAP
+    finally:
+        app.dependency_overrides.pop(require_org_member, None)
+        monkeypatch.setattr(ovw, "_scope_keys", _scope_keys)
+
+
 def test_queue_triage_idle_runtime_visible_only_within_caller_credentials():
     """跨租户可见性：空 repo_key 的引擎只在凭据属于调用者时进入 idle_runtimes。"""
     now = datetime.now(timezone.utc).timestamp()
