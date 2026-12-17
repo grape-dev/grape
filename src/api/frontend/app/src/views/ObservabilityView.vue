@@ -2569,14 +2569,10 @@ const ovStaleText = computed(() =>
   ovStaleAt.value ? t('obs_stale_since', { time: ovStaleAt.value }) : t('obs_partial')
 )
 const ovKpiQueue = computed(() => kpiVal(ovKpis.value.queue_depth))
-const ovKpiTokens = computed(() => {
-  const v = ovKpis.value.tokens
-  return v === null || v === undefined ? '—' : Number(v).toLocaleString()
-})
-const ovScopeRepos = computed(() => {
-  const s = ovScope.value
-  return s && s.repos !== null && s.repos !== undefined ? s.repos : '—'
-})
+const ovKpiTokens = computed(() =>
+  kpiVal(ovKpis.value.tokens, (v) => Number(v).toLocaleString())
+)
+const ovScopeRepos = computed(() => kpiVal((ovScope.value || {}).repos))
 // 图表段 null（后端 degraded）或空数组（窗口内确实没有记录）都画空态，不画空坐标系
 function ovChartEmpty(name) {
   const v = (ovCharts.value || {})[name]
@@ -2995,8 +2991,9 @@ const opsRuntimes = computed(() => {
 })
 const opsFailedAt = ref('')
 const opsStale = computed(() => !!opsFailedAt.value || opsDegraded.value.length > 0)
-function kpiVal(v) {
-  return v === null || v === undefined ? '—' : v
+function kpiVal(v, fmt) {
+  if (v === null || v === undefined) return '—'
+  return fmt ? fmt(v) : v
 }
 const taskStats = computed(() => ((realOps.value || {}).tasks || {}).issue_stats || {})
 const sortedWorkers = computed(() =>
@@ -4483,7 +4480,8 @@ const ovKpiP95 = computed(() => {
 })
 const ovKpiEngines = computed(() => {
   const k = ovKpis.value
-  return k.engines_total ? k.engines_online + ' / ' + k.engines_total : '—'
+  if (k.engines_total === null || k.engines_total === undefined) return '—'
+  return k.engines_online + ' / ' + k.engines_total
 })
 
 // ═══ 生命周期 ═══
