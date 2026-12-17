@@ -77,6 +77,10 @@ def resolve_owner_account(provider: str, owner: str, repo: str = "",
     _owner = str(owner or "").strip()
     _repo = str(repo or "").strip()
     if not _provider or not _owner or not _repo:
+        # 漏传任一段都按不可判定放行；留痕，否则「调用方少传 repo」与「上游查不到」
+        # 同形，守卫静默失效且不可归因。
+        log.debug(f"owner account fact: missing required segment "
+                  f"(provider={_provider!r} owner={_owner!r} repo={_repo!r}) -> fail-open")
         return None
     _token = str(token or "")
     if not _token:
