@@ -3,7 +3,7 @@
 事故：GitCode 的 `name` 字段是展示名（中文/改名后与路径不一致）。元数据刷新把它
 写进 managed_repos.repo_name，探活拿它拼 `/repos/{owner}/{repo_name}` 得到 404；
 第二次"复核"用同一个坏路径换 bot token 再打一次，照样 404，于是「双信号确认删除」
-把好好的仓（HmosDevBPC/harmony-admin-platform 等三个）级联清理掉了。
+把好好的仓（<internal-org>/<internal-repo> 等三个）级联清理掉了。
 
 三条守卫：
 1. 元数据刷新只回写路径（full_name 的末段），不写展示名；
