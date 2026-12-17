@@ -62,6 +62,7 @@
 | `conclusion` | string | 否 | 结论（如「已按审查意见完成哪些修复，测试结果，待 QA 重新审查」） |
 | `artifacts` | string[] | 否 | 产出/标识（如 `["PR #N 评论", "commit xxxxxx"]`） |
 | `issue_summary` | string | 否 | 一句话摘要（如「已按审查意见修复 \| 修改摘要 \| 待重新审查」） |
+| `verdict` | string | 否 | qa 收尾的结构化裁断（`pass` / `fail` / `skipped`）：写入事件 `structured_output`，合入门禁按结构化值取权威 verdict；其它角色留空即不落该键 |
 
 > 结构化示例（agent 收尾 `grape tasks complete --json`）：
 > ```json

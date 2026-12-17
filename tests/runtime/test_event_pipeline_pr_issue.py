@@ -5,9 +5,9 @@
 "取第一个" 解析为 #274（正文背景引用的旧 issue），#274 场景无 sre 节点 →
 场景校验 not_in_scene 丢弃事件 → SRE 断链 71 分钟。
 
-修复要点（src/api/event_pipeline.py）：
-1. resolve_pr_issue_id 优先级重排：分支名 issue-N → PR 标题 #N → issues 取最大 → PR 详情 API 兜底（同规则）
-2. resolve_issue_id 的 issues 兜底段同改"取最大"
+修复要点（src/domains/runtime/pipeline/event_pipeline.py）：
+1. resolve_pr_issue_id 优先级重排：分支名 issue-N → PR 标题 #N → PR 详情 API 兜底
+2. Issue #6944：issues 列表混有正文背景引用，不再作为关联证据（原「取最大」回退移除）
 3. _resolve_event_issue_id 统一入口：一次解析存 evt["_resolved_issue_id"]，全链复用
 4. _norm_issue_id：##274 双井号拼接缺陷修复
 """
@@ -40,12 +40,12 @@ class TestIncidentReplay:
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         assert resolve_pr_issue_id(_pr_merged_payload()) == "#282"
 
-    def test_issues_list_disordered_still_max(self):
-        """多 issue 列表乱序 [#274,#282] → #282（不依赖列表顺序）"""
+    def test_issues_list_is_background_reference_only(self):
+        """无分支/标题信号时，issues 列表 [#274,#282] 视为背景引用 → 空串"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="some work", branch="feat/x",
                                issues=[{"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#282"
+        assert resolve_pr_issue_id(p) == ""
 
     def test_branch_wins_over_body_background_ref(self):
         """分支名 feat/issue-282 + issues 列表仅含背景引用 #274 → 分支强信号 #282"""
@@ -62,7 +62,7 @@ class TestIncidentReplay:
         assert resolve_pr_issue_id(p) == "#282"
 
 
-# ===== 2. 优先级：分支 > 标题 > issues 最大 =====
+# ===== 2. 优先级：分支 > 标题；issues 列表不作证据 =====
 
 class TestPriorityOrder:
     def test_branch_beats_title_and_issues(self):
@@ -82,35 +82,35 @@ class TestPriorityOrder:
         p = _pr_merged_payload(title="no ref here", branch="feat/x", issues=[])
         assert resolve_pr_issue_id(p) == ""
 
-    def test_title_self_reference_skipped(self):
-        """title 自引用（/pulls/N == PR 自身编号）跳过 → issues 最大兜底"""
+    def test_title_self_reference_skipped_without_other_signal(self):
+        """title 自引用（/pulls/N == PR 自身编号）跳过；issues 背景引用不兜底 → 空串"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
-        p = _pr_merged_payload(title=f"see /pulls/116", branch="feat/x",
+        p = _pr_merged_payload(title="see /pulls/116", branch="feat/x",
                                issues=[{"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#282"
+        assert resolve_pr_issue_id(p) == ""
 
     def test_issues_containing_pr_self_number_skipped(self):
-        """issues 列表混入 PR 自身编号（116）→ 跳过，取剩余最大 #282"""
+        """issues 列表混入 PR 自身编号（116）→ 全部按背景引用忽略 → 空串"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="work", branch="feat/x",
                                issues=[{"number": 116}, {"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#282"
+        assert resolve_pr_issue_id(p) == ""
 
 
-# ===== 3. resolve_issue_id 的 issues 兜底段"取最大" =====
+# ===== 3. resolve_issue_id 不再以 issues 列表兜底（Issue #6944） =====
 
-class TestResolveIssueIdMaxFallback:
-    def test_issues_fallback_takes_max(self):
+class TestResolveIssueIdIssuesFallbackRemoved:
+    def test_multiple_issues_are_not_evidence(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id
         p = {"object_attributes": {"iid": 116, "source_branch": "feat/x"},
              "issues": [{"number": 274}, {"number": 282}]}
-        assert resolve_issue_id(p) == "#282"
+        assert resolve_issue_id(p) == ""
 
-    def test_single_issue_unchanged(self):
+    def test_single_issues_entry_is_not_evidence(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id
         p = {"object_attributes": {"iid": 116, "source_branch": "feat/x"},
              "issues": [{"number": 23}]}
-        assert resolve_issue_id(p) == "#23"
+        assert resolve_issue_id(p) == ""
 
     def test_non_pr_event_object_attributes_first(self):
         """Issue 类事件 object_attributes 优先（Issue #89 行为不变）"""
@@ -158,9 +158,8 @@ class TestNormIssueId:
         assert _norm_issue_id("abc") == ""
 
     def test_number_field_already_hashed(self):
-        """payload issue.number 字段自带 # 前缀 → 不再拼出 ##274"""
+        """payload issue_number 字段自带 # 前缀 → 不再拼出 ##5"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id
-        assert resolve_issue_id({"issues": [{"number": "#274"}]}) == "#274"
         assert resolve_issue_id({"issue_number": "#5"}) == "#5"
 
 
@@ -227,31 +226,31 @@ class TestUnifiedEventResolution:
 # ===== 7. QA review fixes: robustness of exclude_num & evt.issue_id fallback =====
 
 class TestQaReviewFixes:
-    def test_max_issue_non_numeric_exclude_does_not_raise(self):
+    def test_sole_issue_non_numeric_exclude_does_not_raise(self):
         """Issue #528: exclude_num 非数字（non-numeric pr_number）时不抛 ValueError"""
-        from src.domains.runtime.pipeline.event_pipeline import _max_issue_from_issues
+        from src.domains.runtime.pipeline.event_pipeline import _sole_linked_issue
         issues = [{"number": "#282"}, {"number": "#274"}]
-        # 不抛异常，非数字 exclude 视为无效（不排除任何编号）
-        assert _max_issue_from_issues(issues, exclude_num="abc") == "#282"
-        assert _max_issue_from_issues(issues, exclude_num="#!28") == "#282"
-        assert _max_issue_from_issues(issues, exclude_num=None) == "#282"
-        assert _max_issue_from_issues(issues, exclude_num="") == "#282"
+        # 多候选 → 空串；非数字 exclude 视为无效，不抛异常
+        assert _sole_linked_issue(issues, exclude_num="abc") == ""
+        assert _sole_linked_issue(issues, exclude_num="#!28") == ""
+        assert _sole_linked_issue(issues, exclude_num=None) == ""
+        assert _sole_linked_issue(issues, exclude_num="") == ""
 
-    def test_max_issue_exclude_with_hash_and_spaces(self):
-        from src.domains.runtime.pipeline.event_pipeline import _max_issue_from_issues
+    def test_sole_issue_exclude_with_hash_and_spaces(self):
+        from src.domains.runtime.pipeline.event_pipeline import _sole_linked_issue
         issues = [{"number": "#282"}, {"number": "#274"}]
-        # 带前缀/空白的合法 exclude 仍正确排除
-        assert _max_issue_from_issues(issues, exclude_num=" #282 ") == "#274"
-        assert _max_issue_from_issues(issues, exclude_num="282") == "#274"
+        # 带前缀/空白的合法 exclude 正确排除后只剩唯一候选
+        assert _sole_linked_issue(issues, exclude_num=" #282 ") == "#274"
+        assert _sole_linked_issue(issues, exclude_num="282") == "#274"
 
     def test_resolve_pr_issue_id_non_numeric_pr_number(self):
-        """Issue #528 复合场景：pr_number 非数字 + issues 非空 → 不抛异常"""
+        """Issue #528 复合场景：pr_number 非数字 + issues 非空 → 不抛异常，背景引用不采用"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         payload = {
             "object_attributes": {"iid": "BUG-404", "title": "no ref", "source_branch": "feat/x"},
             "issues": [{"number": "#282"}, {"number": "#274"}],
         }
-        assert resolve_pr_issue_id(payload) == "#282"
+        assert resolve_pr_issue_id(payload) == ""
 
     def test_fallback_evt_issue_id_normalized(self):
         """QA review: evt["issue_id"] 兜底值统一过 _norm_issue_id（补 # 前缀）"""

@@ -32,6 +32,8 @@ from src.domains.runtime.engine.service import (
     _claim_candidates_fifo,
     _claim_repo_match,
     _claim_repo_set,
+    _credential_repo_keys_locked,
+    _engine_scope_ok,
 )
 
 
@@ -360,6 +362,56 @@ def test_claim_candidates_fifo_multi_repo_and_empty_set_is_safe():
         # 空集合必须返回空列表而非抛异常
         assert _claim_candidates_fifo(c, "coding", "repo", "", "alice", "", 10,
                                       repos=()) == []
+
+
+def test_engine_scope_ok_matches_claim_repo_set():
+    """owner_id 为空但 repo_key/绑定仓有值的存量行：放行面与认领同源放行。
+
+    认领侧候选 = owner_id ∪ 主仓库 repo_key ∪ 绑定集合（_claim_repo_set），这些行
+    认领侧可正常认领；_engine_scope_ok 若只看 owner 会把它们误判 scope_mismatch。
+    """
+    # 1) owner 空、主仓库 repo_key 有值
+    cid_key = _mk_cred("scope-key", scope="repo", owner_id="", owner_name="alice",
+                       repo_key="gitcode:acme/a")
+    rid_key = _mk_engine("scope-key", cid_key, tags=("coding",))
+    # 2) owner/repo_key 都空，仅绑定表有值
+    cid_bound = _mk_cred("scope-bound", scope="repo", owner_id="", owner_name="alice")
+    rid_bound = _mk_engine("scope-bound", cid_bound, tags=("coding",))
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_runtime_credential_repos "
+            "(id, credential_id, repo_key, seq) VALUES (?,?,?,0)",
+            (_PREFIX + "bind-scope", cid_bound, "gitcode:acme/b"))
+        db.commit()
+
+    with db_lock:
+        c = db.cursor()
+        assert _engine_scope_ok(c, rid_key, repo_key="gitcode:acme/a") is True
+        assert _engine_scope_ok(c, rid_bound, repo_key="acme/b") is True
+        assert _engine_scope_ok(c, rid_key, repo_key="acme/other") is False
+
+
+def test_credential_repo_keys_locked_degrades_on_mysql_error():
+    """MySQL 拓扑下绑定表读失败（1146 缺表等）须与 sqlite 同口径降级为空集合。
+
+    只捕 sqlite3.DatabaseError 时 pymysql 异常会冒泡到 ``_engine_scope_ok`` 外层
+    ``except Exception: return True``——repo scope 故障期从「候选不匹配即拒绝」
+    退化为「一律放行」。
+    """
+    _perr = pytest.importorskip("pymysql.err")
+    from src.kernel.db_errors import DB_ERRORS
+
+    if _perr.MySQLError not in DB_ERRORS:
+        pytest.skip("pymysql driver not part of DB_ERRORS in this environment")
+
+    class _BoomCursor:
+        def execute(self, *a, **k):
+            raise _perr.OperationalError(
+                1146,
+                "Table 'grape_runtime.grape_t_runtime_credential_repos' doesn't exist")
+
+    assert _credential_repo_keys_locked(_BoomCursor(), 1) == []
 
 
 # ── 8. 创建 / PUT /repos 授权矩阵 ──────────────────────────────────────────

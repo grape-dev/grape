@@ -4014,12 +4014,13 @@ def _load_event_payload(raw) -> dict:
 
 
 def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
-                               issue_number=None,
+                               issue_number=None, head_sha: str = "",
                                limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
     """同 (repo, PR[, issue]) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
 
     返回 ``{seq, status, result, summary, payload, structured, idempotency_key,
-    round, created_at, completed_at, exit_code, duration, failure_info}``。
+    round, created_at, completed_at, exit_code, duration, failure_info,
+    mustfix_unresolved, mustfix_summary}``。
     只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
     （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
 
@@ -4032,9 +4033,14 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
     Issue #6749：``pr_number`` 按数值归一，缺失/``"0"``/``0`` 表示 issue 级流程，
     直接返回 {}；传 ``issue_number`` 时只匹配同单事件（payload 缺 issue 维度时
     不收紧），避免"PR 0"把同仓所有 issue 级 QA 事件合成一个跨单合集。
+
+    Issue #6939：``head_sha`` 非空时只取实际被审 head 与之对齐的当轮结论；
+    返回的 ``mustfix_unresolved`` / ``mustfix_summary`` 复用 qa_gate 单一计数口径，
+    供派发门禁按 PR+head 读取必修状态。
     """
     _pr = _normalize_pr_number(pr_number)
     _issue = _normalize_issue_number(issue_number)
+    _head = str(head_sha or "").strip().lower()
     if not (repo_key and _pr):
         return {}
     try:
@@ -4067,7 +4073,13 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
     except Exception as e:
         log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
-    from src.domains.runtime.engine.qa_verdict_dispatch_guard import event_round
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        derive_reviewed_head_sha, event_round,
+    )
+    from src.kernel.sha_snapshot import same_commit
+    from src.api.qa_gate import (
+        count_unresolved_required, summarize_unresolved_required,
+    )
     for row in rows:
         payload = _load_event_payload(row[4])
         if _payload_pr_number(payload) != _pr:
@@ -4088,6 +4100,17 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
                 structured = parsed if isinstance(parsed, dict) else None
             except Exception:
                 structured = None
+        if _head:
+            _reviewed_head = derive_reviewed_head_sha(
+                payload, row[2] or "", row[3] or "")
+            if _reviewed_head and not same_commit(_reviewed_head, _head):
+                continue
+        _blob = row[2] or ""
+        if isinstance(structured, dict):
+            _concl = str(structured.get("conclusion") or "").strip()
+            if _concl:
+                _blob = _concl
+        _mustfix = count_unresolved_required(_blob)
         return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
                 "result": row[2] or "", "summary": row[3] or "",
                 "payload": payload, "structured": structured,
@@ -4095,7 +4118,10 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
                 "created_at": row[5] or "", "completed_at": row[6] or "",
                 "exit_code": row[8],
                 "duration": row[9],
-                "failure_info": parse_failure_info(row[10])}
+                "failure_info": parse_failure_info(row[10]),
+                "mustfix_unresolved": _mustfix,
+                "mustfix_summary": (summarize_unresolved_required(_blob)
+                                    if _mustfix else "")}
     return {}
 
 

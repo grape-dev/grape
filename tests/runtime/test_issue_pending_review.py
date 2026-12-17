@@ -147,6 +147,9 @@ class TestPendingReview:
         r = client.post(f"/api/issues/{cid}/pending-review",
                         headers=_session_headers(agent_type="chat"), json={"review_points": "x"})
         assert r.status_code == 403
+        detail = r.json()["detail"]
+        assert detail["error_code"] == "agent_not_devops"
+        assert detail["next_step"]
 
     def test_repo_mismatch_403(self):
         cid = _seed()
@@ -154,6 +157,20 @@ class TestPendingReview:
                         headers=_session_headers(repo_key="gitcode:org/other", agent_type="qa"),
                         json={"review_points": "x"})
         assert r.status_code == 403
+        detail = r.json()["detail"]
+        assert detail["error_code"] == "repo_scope_mismatch"
+        assert detail["next_step"]
+
+    def test_owner_mismatch_403_is_diagnosable(self):
+        """Issue #7056：非当前审核节点 owner 的 qa 调用返回带 error_code 与 next_step 的 403。"""
+        cid = _seed(owner_agent="coding")
+        r = client.post(f"/api/issues/{cid}/pending-review",
+                        headers=_session_headers(agent_type="qa"), json={"review_points": "x"})
+        assert r.status_code == 403
+        detail = r.json()["detail"]
+        assert detail["error_code"] == "review_owner_mismatch"
+        assert detail["next_step"]
+        assert detail["expected_agent"] == "coding"
 
     def test_non_session_403(self):
         cid = _seed()

@@ -234,6 +234,29 @@ def test_t10_structured_conclusion_preferred_over_narrative():
     d = json.loads(row[0])
     assert d["conclusion"] == "显式结论"
 
+def test_t19_verdict_receipt_persists_structured_verdict():
+    """Issue #6926：qa 完成回执可经真实 POST /api/tasks/complete 写入结构化 verdict，
+    供 qa_gate 作为权威取值（而非仅私有组装函数）。"""
+    _seed_task("running")
+    tok = _session_token()
+    r = _post_complete(tok, {"result_text": "审查通过", "conclusion": "审查通过",
+                            "verdict": "pass"})
+    assert r.status_code == 200
+    d = json.loads(_task_result_text())
+    assert d["verdict"] == "pass", d
+    assert d["conclusion"] == "审查通过"
+
+
+def test_t20_no_verdict_keeps_legacy_receipt_shape():
+    """未显式给出 verdict 时回执结构不变，不落 verdict 键（旧调用方零影响）。"""
+    _seed_task("running")
+    tok = _session_token()
+    r = _post_complete(tok, {"result_text": "已完成"})
+    assert r.status_code == 200
+    d = json.loads(_task_result_text())
+    assert "verdict" not in d, d
+
+
 def test_t11_body_task_id_matching_session_key_works():
     """Issue #3604：body.task_id 与会话 token 的 session_key 一致时正常工作（显式寻址）。"""
     _seed_task("running")

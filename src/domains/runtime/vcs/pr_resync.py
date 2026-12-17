@@ -200,11 +200,36 @@ def apply_head_sync(detail: dict, remote_sha: str, head_ref: str = "",
         return detail
     stale = dict(fields)
     detail["stale"] = stale
+    # 回源提示 + 未同步标记（Issue #7048 AC-1）：`not_resynced` 只在 sha **未**刷新时置真，
+    # 成功回源仅以 `head_sha_refreshed` 表达，二者互斥——否则消费方无法区分「已回源」
+    # 与「未回源」，会再做一次 ls-remote 抵消回源本身。
     if fields.get("head_stale_reason") == "head_sha_mismatch":
         head["sha"] = _clean(remote_sha)
         detail["head_sha_refreshed"] = True
         detail["head_sha_source"] = "remote_branch_tip"
         detail["recorded_head_sha"] = recorded
+        detail["resync_hint"] = (
+            "head.sha 与远端分支 tip 不一致，已按远端 tip 重解析；"
+            "如需 provider 侧 mergeable/commits 一并刷新，调用 pulls refresh。")
+    else:
+        detail["not_resynced"] = True
+        detail["resync_hint"] = (
+            "远端 head 分支不存在或无法解析，head.sha 为快照值；请核对分支后重试。")
+    return detail
+
+
+def mark_head_unresolved(detail: dict) -> dict:
+    """无法解析远端 head tip 时的显式未同步标记（Issue #7048 AC-1）。
+
+    与 ``apply_head_sync`` 的 branch_missing 分支同口径，供 tip 查询异常/详情不可取的
+    调用点在跳过回源时使用；无标注即等于静默返回旧快照。
+    """
+    if not isinstance(detail, dict):
+        return detail
+    detail["not_resynced"] = True
+    detail["resync_hint"] = (
+        "无法解析远端 head 分支 tip，head.sha 为快照值；请核对分支后重试，"
+        "或调用 pulls refresh。")
     return detail
 
 

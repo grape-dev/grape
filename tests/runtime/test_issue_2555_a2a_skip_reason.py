@@ -417,6 +417,13 @@ class TestSubscriptionEndpoint:
         assert data["skipped"] == "pr_subscription_a2a_disabled"
         assert data["reason"] and "PR 订阅" in data["reason"]
         assert data["detail"]["issue_number"] == 2555
+        # Issue #7056：禁用回执必须给出可执行降级动作（替代交办 / 人工步骤）。
+        assert data["degraded_actions"]
+        assert any("pulls comments create" in a for a in data["degraded_actions"])
+        # 替代交办必须由真实 Issue 流水线发起，不能把命令交给已被禁用的 PR 订阅会话。
+        assert any("真实 Issue" in a for a in data["degraded_actions"])
+        assert not any(a.lstrip().startswith("grape a2a handoff")
+                       for a in data["degraded_actions"])
 
     def test_sre_subscribed_has_reason(self):
         from unittest.mock import patch

@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebase onto dev 2c2c7fac (docker deploy, owner identity)",
+"change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
   "source_commit": "4c2723d86"
 }

@@ -4106,10 +4106,14 @@ def _resolve_user_chat_bot(bm, user_id: str):
 # 避免 UI/生命周期消费方把 "created" 误当归属节点展示（stage 与 owner 不复用同名值）。
 _STAGE_CREATED_OWNER = "pending_trigger"
 
-def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "") -> None:
+def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "",
+                              title: str = "", description: str = "",
+                              creator: str = "") -> None:
     """Issue #6715：上游建单号一落地就写 no-dispatch 标记，缩小回声抢先派发的窗口。
 
     卡片行尚未建档时先建最小行再写标记；后续 ensure_issue_task 幂等复用该行。
+    最小行携带建单已知的 title/description/creator——复用分支不回填 description、
+    created_by 仅在空值时补写，缺此三字段会使挂单卡片丢失描述并把创建人写成 assignee。
     失败仅告警——建档路径会再次写入，派发入口仍以标记读取结果为准。
     """
     from src.kernel.repo_key import to_repo_key, um_column_for_repo
@@ -4131,7 +4135,8 @@ def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "") -
         if _mark():
             return
         from src.domains.runtime.public import ensure_issue_card
-        ensure_issue_card(repo_key, _num, assignee or "", um_column_for_repo(repo_key))
+        ensure_issue_card(repo_key, _num, assignee or "", um_column_for_repo(repo_key),
+                          title=title, description=description, creator=creator)
         _mark()
     except Exception as _e:  # noqa: BLE001 - 标记早写失败由建档/派发路径兜底
         log.warning(f"persist no_dispatch failed for {repo_key}#{_num}: {_e}")
@@ -7157,7 +7162,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         # Issue #6715：号一落地先写 no-dispatch，避免 VCS 回声在后续建档/附件处理前抢跑。
         _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
         if _no_dispatch:
-            persist_issue_no_dispatch(repo_key, issue_num, assignee=assignee)
+            persist_issue_no_dispatch(repo_key, issue_num, assignee=assignee,
+                                      title=body.title.strip(),
+                                      description=body.description or "",
+                                      creator=_creator_login)
         # Issue #3250：把新标题写回查重索引，批量造单后续不必再翻页
         try:
             from src.domains.runtime.vcs.api_client import remember_open_issue_title
@@ -7574,22 +7582,71 @@ def _attach_delete(owner: str, repo: str, issue_number, filename: str) -> bool:
         return True
     return False
 
-def _attach_count(owner: str, repo: str, issue_number) -> int:
-    """Issue #926：仅统计附件数量（分页列表瘦身）。
+def _attach_filename(rel: str) -> str:
+    """前缀内相对 key → 附件文件名；目录占位（末段为空）返回空串。
 
-    与 _attach_list 同存储口径，但跳过 URL 预签名与元数据 dict 构造。
+    一条对象"算不算附件"只在这里判断：issue 级清单（`_attach_items`，前缀为
+    ``.../{issue_number}/``）与仓库级聚合（routes 的 `_issue_attachments_batch`，
+    前缀为 ``.../{owner}/{repo}/``）共用本判据，计数与清单条数因此不会漂移。
     """
-    from src.domains.runtime.storage import get_storage
-    storage = get_storage()
+    if not rel or rel.endswith("/"):
+        return ""
+    return rel.rsplit("/", 1)[-1]
+
+def _attach_items(owner: str, repo: str, issue_number, *,
+                  storage=_ATTACH_STORAGE_UNSET) -> list[dict]:
+    """附件原始条目（不签发 URL）：清单与计数的唯一查询入口。
+
+    过滤判据走 `_attach_filename`（OBS 目录占位不算），本地只认普通文件。
+    `_attach_list` 与 `_attach_count` 都经本函数，计数恒等于清单条数（Issue #7033）。
+    """
+    if storage is _ATTACH_STORAGE_UNSET:
+        from src.domains.runtime.storage import get_storage
+        storage = get_storage()
     if storage:
         prefix_key = _attach_obs_key(owner, repo, issue_number, "")
         items, _ = storage.list_objects_with_meta(prefix_key)
-        return sum(1 for item in items if item["key"].rsplit("/", 1)[-1])
+        result = []
+        for item in items:
+            fname = _attach_filename(item["key"])
+            if not fname:
+                continue
+            result.append({
+                "filename": fname,
+                "storage_key": item["key"],
+                "size": item.get("size", 0),
+                "local_path": "",
+            })
+        return result
     attach_dir = _attach_base_dir(owner, repo, issue_number)
+    result = []
     if os.path.isdir(attach_dir):
-        return sum(1 for f in os.listdir(attach_dir)
-                   if os.path.isfile(os.path.join(attach_dir, f)))
-    return 0
+        for fname in sorted(os.listdir(attach_dir)):
+            fpath = os.path.join(attach_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            result.append({
+                "filename": fname,
+                "storage_key": "",
+                "size": os.path.getsize(fpath),
+                "local_path": fpath,
+            })
+    return result
+
+def _attach_count(owner: str, repo: str, issue_number) -> int:
+    """Issue #926：仅统计附件数量（分页列表瘦身）。
+
+    复用 _attach_items：跳过 URL 预签名与元数据 dict 构造，但与清单同过滤条件。
+    """
+    return len(_attach_items(owner, repo, issue_number))
+
+def _attach_issue_dirs(issue_number) -> list[str]:
+    """某 issue 的附件目录集合（清单与计数的单一口径）。
+
+    建单时 pending 附件已迁移到 issue 目录（见建单迁移流程），已建单只看本单
+    目录——共享的 pending 目录不属于任何已建单，计入会把待归档附件算进本单。
+    """
+    return [str(issue_number)] if issue_number else ["pending"]
 
 def _attach_expires_at(expires: int) -> str:
     """附件签名 URL 过期时刻（UTC ISO8601）；expires<=0 视为永久链接 → 空串。
@@ -7619,46 +7676,21 @@ def _attach_list(owner: str, repo: str, issue_number, *,
     from src.domains.runtime.storage import get_storage
     storage = get_storage()
     _expires_at = _attach_expires_at(expires) if storage else ""
-    if storage:
-        prefix_key = _attach_obs_key(owner, repo, issue_number, "")
-        items, _ = storage.list_objects_with_meta(prefix_key)
-        result = []
-        for item in items:
-            fname = item["key"].rsplit("/", 1)[-1]
-            if not fname:
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            result.append({
-                "filename": fname,
-                "url": _attach_url(owner, repo, issue_number, fname,
-                                   expires=expires, storage=storage),
-                "size": item.get("size", 0),
-                "is_image": ext in _ATTACH_IMAGE_EXTS,
-                "expires_at": _expires_at,
-            })
-            if materialize_meta:
-                result[-1]["storage_key"] = item["key"]
-                result[-1]["local_path"] = ""
-        return result
-    # 本地降级（Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url）
-    attach_dir = _attach_base_dir(owner, repo, issue_number)
     result = []
-    if os.path.isdir(attach_dir):
-        for fname in sorted(os.listdir(attach_dir)):
-            fpath = os.path.join(attach_dir, fname)
-            if not os.path.isfile(fpath):
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            result.append({
-                "filename": fname,
-                "url": _attach_url(owner, repo, issue_number, fname, storage=None),
-                "size": os.path.getsize(fpath),
-                "is_image": ext in _ATTACH_IMAGE_EXTS,
-                "expires_at": "",  # 本地静态链接永久有效
-            })
-            if materialize_meta:
-                result[-1]["storage_key"] = ""
-                result[-1]["local_path"] = fpath
+    for item in _attach_items(owner, repo, issue_number, storage=storage):
+        fname = item["filename"]
+        ext = os.path.splitext(fname)[1].lower()
+        result.append({
+            "filename": fname,
+            "url": _attach_url(owner, repo, issue_number, fname,
+                               expires=expires, storage=storage),
+            "size": item["size"],
+            "is_image": ext in _ATTACH_IMAGE_EXTS,
+            "expires_at": _expires_at,
+        })
+        if materialize_meta:
+            result[-1]["storage_key"] = item["storage_key"]
+            result[-1]["local_path"] = item["local_path"]
     return result
 
 

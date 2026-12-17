@@ -69,6 +69,22 @@ _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
 # Issue #6075：钩子解析出的本次推送 refs，供顶层 PortNotBound 兜底做降级只读校验。
 _hook_refs_ctx: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_hook_refs", default=None)
+# Issue #7056：hook_main 的结果上下文——区分「真实校验通过」与「fail-open 跳过」，
+# 避免两者都只表现为 exit 0。checked=本次确有分支被判定；fail_open=走了放行兜底。
+_guard_outcome_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "branch_guard_outcome", default=None)
+
+
+def _mark_guard_fail_open() -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["fail_open"] = True
+
+
+def _mark_guard_checked() -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["checked"] = True
 
 
 def _safe_debug(message: str) -> None:
@@ -340,8 +356,11 @@ def _warn_lease_fallback(exc: Exception) -> None:
     """
     reason = f"branch lease lock module unavailable: {LEASE_LOCK_MODULE} " \
              f"({exc.__class__.__name__}: {exc})"
-    sys.stderr.write(f"\n[branch-guard] WARNING {reason}；本次按无租约放行（fail-open）\n")
+    sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
+                     f"reason=guard_lock_unavailable {reason}；"
+                     f"本次按无租约放行（fail-open）\n")
     sys.stderr.write(f"[branch-guard] WARNING 修复指引: {HOOK_REPAIR_HINT}\n")
+    _mark_guard_fail_open()
     try:
         log.warning(f"branch guard lease fallback (fail-open): {reason}；"
                     f"修复指引: {HOOK_REPAIR_HINT}")
@@ -1809,15 +1828,19 @@ def _missing_hook_deps() -> list:
     return missing
 
 
-def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）") -> None:
+def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
+               *, reason_code: str = "guard_error") -> None:
     """守卫自身异常/依赖缺失：放行本次 push，stderr 只给可读中文结论 + 修复指引。
 
     原始 ``reason`` 仅写日志（任务日志/debug）便于定位，不再原样写入 stderr
     （Issue #2923 AC2/AC3：缺 lock/session_manager 或模块加载失败时也不泄漏
     ImportError 原文）；Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
+    ``reason_code`` 为稳定原因码，写入 stderr 供机器判定（spec: guard=fail-open (skipped) reason=...）。
     """
-    sys.stderr.write(f"\n[branch-guard] WARNING {user_hint}；如需跳过本钩子可加 --no-verify\n")
+    sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
+                     f"reason={reason_code} {user_hint}；如需跳过本钩子可加 --no-verify\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
+    _mark_guard_fail_open()
     try:
         log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
     except Exception:
@@ -1972,11 +1995,15 @@ def _emit_fail_open_alert(repo_key: str, issues: list) -> None:
             stages.append(stage)
     if "pr_query" in stages:
         hint = "分支基线核验暂不可用，推送已放行（fail-open）"
+        reason = "pr_query"
     else:
         hint = "分支守卫降级运行，推送已放行（fail-open）"
+        reason = "guard_error"
+    _mark_guard_fail_open()
     _safe_debug(f"branch guard fail-open stages={stages} repo_key={repo_key}")
     try:
-        sys.stderr.write(f"[branch-guard] {hint}\n")
+        # Issue #7056：跳过路径使用独立标记，不复用 passed，便于调用方机器识别。
+        sys.stderr.write(f"[branch-guard] guard=fail-open (skipped) reason={reason} {hint}\n")
         sys.stderr.flush()
     except Exception:
         return
@@ -2009,8 +2036,10 @@ def hook_main(argv: list | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     repo_key = args[0] if len(args) > 0 else ""
     issues: list = []
+    outcome: dict = {}
     token = _guard_issue_sink.set(issues)
     refs_token = _hook_refs_ctx.set([])
+    outcome_token = _guard_outcome_ctx.set(outcome)
     try:
         try:
             rc = _hook_main(argv)
@@ -2029,7 +2058,8 @@ def hook_main(argv: list | None = None) -> int:
                         f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法校验（kernel port {port_name!r} "
                         f"未绑定），已按 {UNVERIFIED_ALLOW_ENV}=1 且安全前提"
                         f"（{decision['safety_reason']}）显式放行（受控降级）；分支租约/漂移校验失效，"
-                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}")
+                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}",
+                        reason_code=REASON_CODE_INFRA_PORT_UNBOUND)
                     rc = 0
                 else:
                     # Issue #5986/#6075：进程内装配重试 + 只读降级校验兜底。
@@ -2059,11 +2089,13 @@ def hook_main(argv: list | None = None) -> int:
             else:
                 _fail_open(
                     f"branch guard runtime error {e.__class__.__name__}: {e}",
-                    "分支守卫运行异常，推送已放行（fail-open）")
+                    "分支守卫运行异常，推送已放行（fail-open）",
+                    reason_code="guard_runtime_error")
                 rc = 0
     finally:
         _guard_issue_sink.reset(token)
         _hook_refs_ctx.reset(refs_token)
+        _guard_outcome_ctx.reset(outcome_token)
     # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加 fail-open 聚合告警；
     # 但守卫异常明细不能因此丢失（同一 push 里可能既有阻断分支又有守卫异常分支），
     # 此时降为一条 WARNING 日志留痕，不进 stderr 结论行。
@@ -2080,6 +2112,9 @@ def hook_main(argv: list | None = None) -> int:
                 # 日志通道故障而整体丢失。
                 sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
                                  f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
+    elif rc == 0 and outcome.get("checked") and not outcome.get("fail_open"):
+        # Issue #7056：真实完成校验才输出 passed；fail-open/跳过路径已由各自标记说明。
+        sys.stderr.write("[branch-guard] guard=passed\n")
     return rc
 
 
@@ -2158,6 +2193,7 @@ def _hook_main(argv: list | None = None) -> int:
         refs.append((pushed, local_sha, remote_sha))
     if not refs:
         return 0
+    _mark_guard_checked()
 
     # 依赖自检放在快路径（tag 推送/删分支/空 stdin）之后：#993 R8 的快路径不触发
     # config 链，自检的 import 开销只在确有分支要判定时才支付（Issue #2028 复审）。
@@ -2165,7 +2201,8 @@ def _hook_main(argv: list | None = None) -> int:
     if missing:
         _fail_open(
             "branch guard dependency missing: " + "; ".join(missing),
-            "分支守卫依赖缺失，推送已放行（fail-open）")
+            "分支守卫依赖缺失，推送已放行（fail-open）",
+            reason_code=REASON_CODE_INFRA_DEPENDENCY)
         return 0
 
     held: list[str] = []
@@ -2307,24 +2344,37 @@ def _block(log_message: str, user_message: str, code: str = "") -> None:
     sys.stderr.write(f"\n[branch-guard] {user_tag}{user_message}\n")
 
 
-def _warn(log_message: str, user_message: str) -> None:
-    """非阻断告警双通道：stderr 提示 + 任务日志，不改变放行判定（fail-open 提示用）。"""
+def _warn(log_message: str, user_message: str, *, fail_open: bool = True,
+          reason: str = "guard_degraded") -> None:
+    """非阻断告警双通道：stderr 提示 + 任务日志，不改变放行判定。
+
+    ``fail_open=True``：本次校验被跳过、以放行兜底收场，标记 fail-open。
+    ``fail_open=False``：本次告警不代表跳过校验、不计入 fail-open（后续校验无 fail-open 时仍输出 guard=passed）。
+    """
     with contextlib.suppress(Exception):
         log.warning(log_message)
-    sys.stderr.write(f"\n[branch-guard] WARNING {user_message}\n")
+    marker = (f"WARNING guard=fail-open (skipped) reason={reason} "
+              if fail_open else "WARNING ")
+    if fail_open:
+        _mark_guard_fail_open()
+    sys.stderr.write(f"\n[branch-guard] {marker}{user_message}\n")
 
 
 def _advise_workflow_scope_unknown(verdict: dict, repo_key: str, pushed: str) -> None:
-    """Issue #3386：workflow scope 未知时放行但不静默（Spec：fail-open 仅提示）。
+    """Issue #3386：workflow scope 未知时放行提示但不静默。
 
-    stderr / 任务日志双通道输出告警文案；判定为其它结果（含明确缺失已阻断）不做任何事。
+    workflow scope 未知是能力提示而非跳过校验：本函数不改变判定结果，仅经 stderr / 任务
+    日志双通道输出告警，因此不计入 fail-open（整轮校验无 fail-open 时仍输出 guard=passed）。
+    判定为其它结果（含明确缺失已阻断）不做任何事。
     """
     if not verdict or verdict.get("reason") != "workflow_scope_unknown":
         return
+    # workflow scope 未知不跳过任何校验，故不计入 fail-open；是否放行仍由后续 PR/漂移校验决定。
     _warn(f"workflow scope unknown push allowed {repo_key}:{pushed}",
           verdict.get("message") or
           "无法确认 GitHub Token 是否具备 workflow scope，本次放行；"
-          "若远端拒绝请改用勾选 workflow 的 classic PAT")
+          "若远端拒绝请改用勾选 workflow 的 classic PAT",
+          fail_open=False)
 
 
 if __name__ == "__main__":

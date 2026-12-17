@@ -510,6 +510,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 > ```
 > head 分支不存在时 `head_stale_reason=head_branch_missing`（不覆盖 sha）。远端 tip 与记录一致或无法判定时不附加 `stale`（向后兼容，不误标）。远端 tip 优先采用最近一次 push 事件记录（`GRAPE_PR_PUSH_TIP_TTL`，默认 300s），其次 branches / commits 查询。
 >
+> **Issue #7048（未同步标记与回源提示）**：head.sha **未**刷新时（分支缺失、tip 查询异常或无法解析）附加 `not_resynced=true` 与 `resync_hint`（提示核对分支或调用 `pulls refresh`）；成功按远端 tip 重解析时只以 `head_sha_refreshed=true` 表达，不置 `not_resynced`——两个标记互斥，消费方可据 `head_sha_refreshed` 判定「已回源」、据 `not_resynced` 判定「需回源」。
+>
 > `merge_readiness` 在 head.sha 重解析**之后**计算（不再基于旧快照）。provider 的 `mergeable`/`can_merge_check` 是平台内部字段、本地无法凭空重算：识别到 head 已重建后会重新读取一次 PR 详情，若 provider 已按新 tip 重解析（返回 head.sha == 远端 tip）则采纳其 `mergeable` 等字段并标记 `mergeable_source=provider_refreshed`；仍冻结旧快照时保留原值并标记 `mergeable_source=provider_snapshot_stale`（`stale` 块已显式告警，可改用 `pulls refresh`）。
 
 ### POST /api/git-repo/{owner}/{repo}/pulls/{number}/refresh
@@ -556,7 +558,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 ### GET/POST /api/git-repo/{owner}/{repo}/pulls/{number}/comments
 
 - **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`。Issue #3608：默认 `order=desc`（按时间倒序回读最新一页，`page=1` 即最新窗口）；显式 `order=asc` 保留旧升序透传行为（仅透传显式给定的分页参数）；环境变量 `GRAPE_PR_COMMENTS_ORDER_DEFAULT=asc` 可整体回切默认值（消费方过渡期通道，破坏性变更已登记 breaking_changes 第 4 条）
-- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`；PR 详情拉取失败、无法解析关联 Issue 时返回 **422** + `error_code=pr_comment_linked_issue_unresolved`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
+- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口可回退到关联 Issue 评论端点；Issue #7056 A14：该回退默认开启（`allow_merged_fallback` 默认 true，向后兼容）。默认行为：回退到关联 Issue 评论端点并返回 `degraded=true` / `degraded_reason=pr_merged_405` / `comment_target.used=true`；此时无法解析则返回 **422** + `error_code=pr_comment_no_linked_issue`（无唯一关联 Issue）或 `pr_comment_linked_issue_unresolved`（PR 详情拉取失败）。显式传 `allow_merged_fallback=false` 时改为 fail-closed：一律返回 **422** + `error_code=pr_comment_channel_closed`（body 明确「PR 评论未写入」），用 `linked_issue_status`（`resolved`/`none`/`lookup_failed`）与 `linked_issue_error_code` 区分原因：可解析唯一关联 Issue 时 `resolved` 并附 `linked_issue`（可改投的 Issue 号）；无唯一关联 Issue 时 `none` 且 `linked_issue_error_code=pr_comment_no_linked_issue`；PR 详情拉取失败时 `lookup_failed` 且 `linked_issue_error_code=pr_comment_linked_issue_unresolved`。PR 与 Issue 号段独立，不回退到同号 Issue。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 
 ### GET /api/git-repo/{owner}/{repo}/pulls/{number}/files

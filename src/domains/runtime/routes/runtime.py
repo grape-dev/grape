@@ -4072,6 +4072,15 @@ def _cwd_or_derived(cwd: str, repo_key: str, agent_type: str, issue_id: str, tas
         log.warning(f"cwd fallback failed (task={task_id}): {e}")
         return cwd
 
+
+def _takeover_context_not_found(issue_number: str) -> HTTPException:
+    """空态与越权共用同一 404：结构或文案一旦分叉，调用方即可据此判断他人任务是否存在。"""
+    return HTTPException(
+        status_code=404,
+        detail={"code": 404, "message": f"没有找到 Issue #{issue_number} 正在运行的任务"},
+    )
+
+
 @router.get("/issues/takeover-context", operation_id="runtime_takeover_context", summary="Takeover context for an issue", description="Returns the running task's full context (prompt, env_extra, messages) for interactive takeover in dsh-web.")
 def takeover_context(repo_key: str = Query(..., description="Repository key (e.g. gitcode:owner/repo)"),
                      issue_number: str = Query(..., description="Issue number (without #)"),
@@ -4089,7 +4098,8 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
     - 越权与任务不存在同形 404，不泄露任务存在性。
     """
     from src.kernel.session_manager import db, db_lock
-    _issue_id = f"#{issue_number.lstrip('#')}"
+    issue_number = issue_number.lstrip("#")
+    _issue_id = f"#{issue_number}"
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -4100,9 +4110,14 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
             (repo_key, _issue_id))
         row = c.fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail="not found")
+        raise _takeover_context_not_found(issue_number)
     task_id, status, agent_type, skill, prompt, env_extra, cwd, runtime_id, task_repo_key, task_issue_id = row
-    ensure_task_user_access(task_id, user)
+    try:
+        ensure_task_user_access(task_id, user)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise _takeover_context_not_found(issue_number) from None
+        raise
     messages = service.list_task_messages_recent(task_id, limit=200)
     # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
     # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：

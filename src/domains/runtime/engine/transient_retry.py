@@ -464,6 +464,15 @@ def _notify_retry(task_id, attempt: int, max_retries: int, error_class: str, rea
 
 TASK_ERROR_SLOTS = 5
 
+#: LINKED_WORKTREES_INJECT_FAILED 条目 reason 文本的存储截断长度（字符）。
+# 五源：① 代码默认 ② 环境变量（未接入）③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# 影响面：agent_tasks.errors 中注入失败原因的单条长度上界，决定截断后是否还够排障归因。
+# 回退路径：无 env 覆盖，改值须发版。
+# <undecided: 需要 LINKED_WORKTREES_INJECT_FAILED 原因文本长度分布 P99 与排障实际
+# 读取长度实测，才能把该值从 policy bound 收敛为实测上界；待决策项已在
+# docs/issue-6583/pending-values.md 登记>
+LINKED_WORKTREES_REASON_MAX_CHARS = 300
+
 
 def parse_task_errors(raw) -> list:
     if not raw:
@@ -499,6 +508,7 @@ def _prune_task_errors(entries, slots: int = TASK_ERROR_SLOTS) -> list:
 
 
 def _append_task_error(task_id, entry: dict):
+    """把一条瞬态错误追加到任务的 errors 日志。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
@@ -508,6 +518,25 @@ def _append_task_error(task_id, entry: dict):
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                   (json.dumps(_prune_task_errors(errs)), task_id))
         db.commit()
+
+
+def record_linked_worktrees_inject_failed(task_id, repo_key, agent_type, reason,
+                                          issue_number=""):
+    """记录一条 LINKED_WORKTREES_INJECT_FAILED 错误条目。
+
+    单一记录入口，避免 worker / direct 两处重复构造条目；结构化字段
+    ``error_code/repo_key/agent_type/issue_number/reason`` 与 ERROR 日志同源。
+    """
+    try:
+        if task_id:
+            _append_task_error(task_id, {
+                "error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                "repo_key": repo_key,
+                "agent_type": agent_type,
+                "issue_number": str(issue_number or ""),
+                "reason": str(reason)[:LINKED_WORKTREES_REASON_MAX_CHARS]})
+    except Exception as _le:
+        log.warning(f"linked repos error record failed: {_le}")
 
 
 def _is_model_config_alert(entry) -> bool:

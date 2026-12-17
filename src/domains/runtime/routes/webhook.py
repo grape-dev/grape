@@ -43,6 +43,7 @@ from src.api.pipeline_constants import (
     HANDOFF_RESULT_REJECTED,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
+    QA_VERDICT_PASS_WITH_MUSTFIX,
 )
 # Issue #3758：模块级导入 = 符号缺失时进程启动即失败（fail-fast）；
 # 不再在请求内 import 后被 except Exception 吞成静默 WARNING（#1841 失效根因）。
@@ -1086,7 +1087,8 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
 
 
 def _qa_verdict_dispatch_markers(gate: dict) -> dict:
-    """Issue #5034 R2：coding 派发幂等键维度，仅在真实「按 verdict 派发」时落库。
+    """Issue #5034 R2：coding 派发幂等键维度，仅在真实「按 verdict 派发」时落库，
+    即 ``verdict_fail_dispatch`` / ``qa_verdict_mustfix_unresolved`` / 新结论覆盖旧 pass。
 
     head_mismatch / live_head_unresolved 等 fail-open 分支的 verdict 并非本轮派发
     依据，写入会污染幂等键、后续可能误命中 dedupe。Issue #6909：新结论覆盖旧 pass
@@ -1095,12 +1097,16 @@ def _qa_verdict_dispatch_markers(gate: dict) -> dict:
     if not isinstance(gate, dict):
         return {}
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_VERDICT_MUSTFIX_UNRESOLVED,
         REASON_VERDICT_SUPERSEDED,
     )
+    # Issue #6939：必修未闭环放行同轮重试需按 verdict_seq 幂等，故一并落 markers；
+    # 干净 pass / fail 同轮语义保持不变。
     if str(gate.get("reason") or "") not in (
-            "verdict_fail_dispatch", REASON_VERDICT_SUPERSEDED):
+            "verdict_fail_dispatch", REASON_VERDICT_MUSTFIX_UNRESOLVED,
+            REASON_VERDICT_SUPERSEDED):
         return {}
-    if str(gate.get("verdict") or "") not in ("pass", "fail"):
+    if str(gate.get("verdict") or "") not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
         return {}
     try:
         verdict_seq = int(gate.get("verdict_seq") or 0)
@@ -1251,6 +1257,9 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     aligned / criterion），并说明 force 开关的用法与合规边界，取代「只有裸错误码」。
     """
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_VERDICT_MUSTFIX_DUPLICATE,
+    )
 
     kind = str((gate or {}).get("action") or "")
     gate_reason = str((gate or {}).get("reason") or "")
@@ -1264,6 +1273,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     _force_guide = _qa_verdict_force_guidance()
     _procedure_hint = _qa_verdict_procedure_hint()
     response_detail = None
+    criterion = ""
     # QA 复审：message/reason_code/retryable 属 _A2A_SKIP_RESERVED_KEYS，放 extra 会被
     # 过滤降级；infra 分支必须走关键字参数，才能透出可读文案与真实原因码。
     skip_message = ""
@@ -1286,17 +1296,25 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     _suggestions = _qa_verdict_suggestions(
         kind, gate_reason, pr_number, int((gate or {}).get("existing_seq") or 0))
     if kind == "dedupe":
-        reason = f"qa_verdict_duplicate:{verdict_seq}"
-        skipped = "qa_verdict_duplicate"
-        error_code = "A2A_QA_VERDICT_DUPLICATE"
+        _mustfix_dup = (gate_reason == REASON_VERDICT_MUSTFIX_DUPLICATE)
+        reason = (f"{REASON_VERDICT_MUSTFIX_DUPLICATE}:{verdict_seq}"
+                  if _mustfix_dup else f"qa_verdict_duplicate:{verdict_seq}")
+        skipped = (REASON_VERDICT_MUSTFIX_DUPLICATE if _mustfix_dup
+                   else "qa_verdict_duplicate")
+        error_code = ("A2A_QA_VERDICT_MUSTFIX_DUPLICATE" if _mustfix_dup
+                      else "A2A_QA_VERDICT_DUPLICATE")
         _existing = int((gate or {}).get("existing_seq") or 0)
         detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
                   f"verdict={gate.get('verdict') or ''} "
                   f"head={verdict_head[:12]} existing_seq={_existing} "
                   f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
-        criterion = ("同一轮 QA fail verdict（按 verdict_seq + head_sha）已派发过 "
-                     "coding 代码修复，幂等键 repo+pr+head_sha+verdict 命中；"
-                     "重复派发会被丢弃")
+        criterion = (
+            "同一轮含未闭环必修的 QA 结论（按 verdict_seq + head_sha）已派发过 "
+            "coding 修复，同轮幂等去重；新一轮结论或 head 变化后可再次派发"
+            if _mustfix_dup else
+            "同一轮 QA fail verdict（按 verdict_seq + head_sha）已派发过 "
+            "coding 代码修复，幂等键 repo+pr+head_sha+verdict 命中；"
+            "重复派发会被丢弃")
         extra = {"existing_seq": _existing,
                  "pr_number": str(pr_number or ""),
                  "verdict_seq": verdict_seq,
@@ -1306,6 +1324,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "pr_live_head": live_head,
                  "aligned": True,
                  "criterion": criterion,
+                 "mustfix_unresolved": int(gate.get("mustfix_unresolved") or 0),
+                 "mustfix_summary": str(gate.get("mustfix_summary") or ""),
                  "force": _force_guide,
                  "procedure_hint": _procedure_hint,
                  "conflict_reason": skipped,
@@ -1335,10 +1355,13 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                         "verdict; coding remediation was NOT dispatched, retry QA.")
         skip_reason_code = gate.get("infra_reason_code") or ""
         skip_retryable = True
+        criterion = ("QA 会话被基础设施中断（SIGHUP/sandbox_evict/exit_code=-1），"
+                     "并非审查结论；不派发 coding 整改，请重试 QA（retry_qa）")
         extra = {"existing_seq": 0,
                  "pr_number": str(pr_number or ""),
                  "verdict_seq": verdict_seq,
                  "verdict": QA_VERDICT_INFRA_ERROR,
+                 "criterion": criterion,
                  "infra_cause": gate.get("infra_cause") or "",
                  "infra_signal": gate.get("infra_signal") or "",
                  "duration": gate.get("infra_duration"),
@@ -1385,6 +1408,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}），"
                    f"仅越过派发去重门禁，不改 QA 结论、不修复真实 head 不一致，越界写审计留痕。")
         extra["error"] = message
+    # Issue #6939：拒绝响应统一给可读判据（conflict_reason/suggestion）已在各
+    # 分支构造 extra 时赋值；调用方无需解析裸 skipped 码即可判断冲突类别与恢复动作。
     record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
     try:
         detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
@@ -1859,6 +1884,23 @@ def _a2a_lifecycle_hint(code: str) -> str:
     return _A2A_LIFECYCLE_HINTS.get(str(code or ""), "")
 
 
+# Issue #7056：禁用类跳过不能只报原因——必须给出可执行的替代通道。PR 订阅任务只
+# 做审查、不参与流转，故替代动作是「结论回 PR 评论」或「从真实 Issue 流水线重发」。
+_A2A_DEGRADED_ACTIONS = {
+    "pr_subscription_a2a_disabled": [
+        "把审查结论写回 PR 评论（PR 订阅任务的合法输出通道）："
+        "grape git-repo pulls comments create --number <PR 号> "
+        "--json '{\"body\":\"[QA Agent] ...\"}'；"
+        "若返回 pr_comment_channel_closed，按 linked_issue 改投关联 Issue 评论。",
+        "确需流转后续节点时，由该 PR 关联的真实 Issue 流水线（或在真实 Issue 任务会话中的"
+        "Issue/QA Agent）发起交办；PR 订阅任务会话自身已被禁用，不能自行调用 "
+        "grape a2a handoff（同一会话会再次被拒）。",
+        "该 PR 无关联真实 Issue（PR-only 任务）时没有替代交办入口："
+        "请用户在 Issue 侧明确指示后，由 Issue 流水线派发对应节点。",
+    ],
+}
+
+
 _A2A_SKIP_RESERVED_KEYS = (
     "status", "seq", "agent", "ok", "skipped", "reason", "detail", "message",
     "handoff_result", "source_seq",
@@ -2111,6 +2153,10 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     if extra:
         content.update(
             {k: v for k, v in extra.items() if k not in _A2A_SKIP_RESERVED_KEYS})
+    # Issue #7056：禁用类跳过附带可执行降级动作（替代通道 / 人工步骤）。
+    _degraded_actions = _A2A_DEGRADED_ACTIONS.get(skipped)
+    if _degraded_actions:
+        content["degraded_actions"] = list(_degraded_actions)
     return JSONResponse(status_code=status_code, content=content)
 
 
@@ -2484,7 +2530,8 @@ def _a2a_close_skip_enum(content: dict, *, path: str = "") -> bool:
 
 
 def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
-                                   source_seq: int = 0, skipped_nodes=None):
+                                   source_seq: int = 0, skipped_nodes=None,
+                                   qa_gate: dict | None = None) -> dict:
     """Issue #1691：成功派发响应补 `event`（seq/status/agent/issue_id）。
 
     与幂等/排队响应口径一致，CLI 可直接读取下游派发状态，无需再猜 seq=0/ok 的语义。
@@ -2498,6 +2545,9 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
     Issue #6871：`run_a2a_dispatch` 直传的 `skipped` 同样落在封闭枚举内；未登记取值
     收口为失败并改以 HTTP 500 返回，不随 dict 的 200 静默外放。
     """
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_VERDICT_MUSTFIX_UNRESOLVED,
+    )
     if isinstance(result, dict):
         result.setdefault("source_seq", int(source_seq or 0))
         if _a2a_close_skip_enum(result, path="run_a2a_dispatch"):
@@ -2545,6 +2595,30 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
             result.setdefault("event", _a2a_event_payload(
                 dispatch_seq, "running", agent_name,
                 f"#{issue_number}" if issue_number else ""))
+    # Issue #6939：必修未闭环放行的成功响应同样携带可读判据，与拒绝侧
+    # conflict_reason/suggestion 对齐，调用方无需回查 QA 事件。
+    if (isinstance(result, dict) and isinstance(qa_gate, dict)
+            and str(qa_gate.get("reason") or "")
+            == REASON_VERDICT_MUSTFIX_UNRESOLVED):
+        _mustfix = int(qa_gate.get("mustfix_unresolved") or 0)
+        result.setdefault("conflict_reason", REASON_VERDICT_MUSTFIX_UNRESOLVED)
+        result.setdefault("qa_verdict", str(qa_gate.get("verdict") or ""))
+        result.setdefault("qa_verdict_seq", int(qa_gate.get("verdict_seq") or 0))
+        result.setdefault("qa_verdict_head_sha",
+                          str(qa_gate.get("verdict_head_sha") or ""))
+        result.setdefault("qa_round", int(qa_gate.get("verdict_round") or 0))
+        result.setdefault("mustfix_unresolved", _mustfix)
+        result.setdefault("mustfix_summary",
+                          str(qa_gate.get("mustfix_summary") or ""))
+        result.setdefault(
+            "suggestion",
+            [{
+                "action": "request_qa_review",
+                "params": {"agent": "qa"},
+                "description": (f"本轮 QA 仍有 {_mustfix} 项未闭环必修，"
+                                 "已放行 coding 修复；闭环后请重新发起 QA 复审"),
+                "expected_result": "QA 复审通过或继续标记 mustfix",
+            }])
     return result
 
 
@@ -5021,7 +5095,7 @@ def _resolve_cross_repo_issue_number(repo_key: str, issue_number, carried_contex
     1. 目标仓 issue 表已有该编号行 → 原样返回（正常同仓 A2A，零行为变化）；
     2. carried_context.target_issue_number（转交建单后显式回填）且目标仓存在 → 采用；
     3. 目标仓 issue 表反查 carried_context.source_issue_number == 传入编号 → 命中
-       （多命中取最大编号 = 最新落地单，与 _max_issue_from_issues 口径一致）；
+       （多命中取最大编号 = 最新落地单）；
     4. 均未命中 → 原样返回（unresolved，行为不变，交由方案 B 入口校验拦截）。
 
     返回 (resolved_number_str, via)，via ∈ {"kept","target_field","db_mapping","unresolved"}。

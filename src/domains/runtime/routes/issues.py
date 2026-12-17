@@ -358,18 +358,17 @@ def _require_pr_review_scope(pr_number: int, user: dict) -> None:
         return
     _scope = _session_pr_ticket(user)
     if not _scope:
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "message": "PR 维度审核点仅限 PR 订阅任务调用（会话任务 issue_id 非 pr_ 伪票据）",
-            "reason": "pr_review_requires_pr_subscription",
-        })
+        raise _review_forbidden(
+            "pr_review_requires_pr_subscription",
+            "PR 维度审核点仅限 PR 订阅任务调用（会话任务 issue_id 非 pr_ 伪票据）",
+            "PR 维度置位请使用该 PR 的订阅任务会话；真实 Issue 任务请用数字 issue_id "
+            "调用 pending-review。")
     if _scope[0] != int(pr_number):
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "message": f"跨 PR 越权：会话任务属于 PR #{_scope[0]}，不能写 PR #{int(pr_number)}",
-            "reason": "pr_ticket_scope_mismatch", "pr_number": int(pr_number),
-            "session_pr_number": _scope[0],
-        })
+        raise _review_forbidden(
+            "pr_ticket_scope_mismatch",
+            f"跨 PR 越权：会话任务属于 PR #{_scope[0]}，不能写 PR #{int(pr_number)}",
+            f"改用属于 PR #{int(pr_number)} 的订阅任务会话，或对 PR #{_scope[0]} 置位。",
+            pr_number=int(pr_number), session_pr_number=_scope[0])
 
 
 def _issue_group_key(repo_key: str, ident) -> str:
@@ -1553,7 +1552,8 @@ def _repo_keys_of(owner: str, repo: str) -> list[str]:
     return repo_key_candidates_ci(f"{owner}/{repo}")
 
 
-def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
+def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None,
+                     include_detail: bool = False) -> dict:
     """仓库内 issue number → issue 阶段摘要（stage/owner/scene/assignee/subtask）。
 
     Phase C1/C3：`issue` 单表为权威（已收编 + 停写 issue_state），直接读 issue 卡片行；
@@ -1561,6 +1561,9 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     numbers（Issue #542）：可选 issue_number 集合，非空时按集合收窄（列表页只富化返回集合）；
     None = 不收窄（保留异常路径旧的全量语义），空列表 = 明确没有任何编号（直接返回空，
     不放大成整仓查询——列表页筛不到卡片时曾因此整仓扫一遍 issue/事件）。
+    include_detail（Issue #7048）：仅详情出口需要 title/task_description；列表/events/pipeline
+    不读这两列，避免整段 task_description 读放大。该参数只覆盖权威 `issue` 单表；
+    `issue_state` 过渡期兜底表没有这两列，命中兜底行时详情仍退化为事件标题/空正文。
     """
     from src.kernel.session_manager import db, db_lock
     out = {}
@@ -1577,12 +1580,13 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     # 首个命中（覆盖写），与 `_task_status_map` 同一确定性取行口径——detail 的
     # internal_id 与 status 才能钉在同一行，pipeline 内嵌业务状态按同一主键回读。
     _order_sql, _order_params = _repo_key_priority_order(repo_keys)
+    _detail_cols = ", title, task_description" if include_detail else ""
     try:
         with runtime_read(_rt_db) as c:
             c.execute(
                 f"SELECT id, issue_number, stage, owner_agent, assignee, a2a_seq, scene_id, "
                 f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override, org_id, "
-                f"created_by "
+                f"created_by{_detail_cols} "
                 f"FROM issue WHERE repo_key IN ({placeholders}){_num_clause} "
                 f"ORDER BY {_order_sql}",
                 repo_keys + _num_params + _order_params)
@@ -1590,7 +1594,7 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
                 n = str(r[1])
                 if not n or n in out:
                     continue
-                out[n] = {
+                entry = {
                     "issue_id": f"#{n}", "internal_id": r[0], "stage": r[2], "owner_agent": r[3],
                     "assignee": r[4] or "", "a2a_seq": r[5],
                     "scene_id": r[6] or "", "parent_issue_id": r[7] or "",
@@ -1599,6 +1603,14 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
                     "org_id": str(r[11] or ""),
                     "created_by": r[12] or "",
                 }
+                if include_detail:
+                    # Issue #7048：详情标题/正文从权威 `issue` 行投影，关闭单不再因
+                    # 缺少带 title 的事件而退化为「Issue #N」/空正文。issue_state
+                    # issue_state 兜底表无 title/task_description 两列，命中兜底行时
+                    # 不补这两项。
+                    entry["title"] = r[13] or ""
+                    entry["task_description"] = r[14] or ""
+                out[n] = entry
     except Exception as e:
         log.warning(f"issues: load issue table failed: {e}")
     # 2. issue_state 兜底（无 issue 卡片行但仍有 issue_state 的过渡期数据）
@@ -2052,7 +2064,13 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
         # 别名——`id` = 内部需求卡片主键，`issue_number` = 平台 Issue 编号（原 number）。
         "id": stage.get("internal_id"),
         "issue_number": _native_num,
-        "title": title_map.get(number) or stage.get("issue_id") or f"Issue #{number}",
+        # Issue #7048：台账列优先，事件标题兜底——已关闭单往往没有带 title 的事件，
+        # 只靠 title_map 会把非空标题退化成 `Issue #N`。
+        "title": (stage.get("title") or title_map.get(number)
+                  or stage.get("issue_id") or f"Issue #{number}"),
+        # 正文来自台账 task_description；缺失时给空串（键恒存在，契约稳定）。
+        "body": stage.get("task_description") or "",
+        "task_description": stage.get("task_description") or "",
         # Issue #2111（#1214 移植）：枚举字段出口归一（or 兜 None/空串）——与 /mine 出口（_query_tasks
         # 空值归一 vod）同口径同值，消除 detail/mine 出口 stage 分歧（#1214 遗留）。
         "stage": stage.get("stage") or "vod",
@@ -2080,6 +2098,30 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
 _ATTACH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _ATTACH_LOCK = __import__("threading").Lock()
 _ATTACH_TTL = 15.0
+
+
+def _issue_attachment_targets(repo_keys: list[str]) -> list[tuple[str, str]]:
+    """候选 repo_key → 去重后的 (owner, repo) 附件存储前缀（保序）。
+
+    附件按 owner/repo 存储，与平台前缀无关；`_repo_keys_of` 给出的多平台别名会
+    映射到同一前缀，逐别名枚举会把同一批附件重复计入（Issue #7033：1 个附件被
+    5 个候选键数成 5）。不同大小写的 owner/repo 是不同的 OBS 前缀/本地目录，
+    不在此合并。
+    """
+    from src.kernel.repo_key import split_owner_repo
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for rk in repo_keys or []:
+        try:
+            owner, rname = split_owner_repo(rk)
+        except Exception as e:
+            log.warning(f"issues: attachments skip bad repo_key={rk}: {e}")
+            continue
+        if not owner or not rname or (owner, rname) in seen:
+            continue
+        seen.add((owner, rname))
+        out.append((owner, rname))
+    return out
 
 
 def _issue_attachments_batch(repo_keys: list[str]) -> dict[str, list[dict]]:
@@ -2110,18 +2152,15 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
     是需求中心列表接口慢的根因（#648 引入）。OBS/本地两种后端均走 storage 一次前缀枚举。
     返回 {issue_number_str: [ {filename,url,size,is_image}, ... ]}，无附件的编号不在 map 中。
     分页 cursor 循环拉全量（OBS 单次 max_keys=1000）。
+
+    Issue #7033：候选 repo_key 先经 `_issue_attachment_targets` 归并为唯一存储前缀，
+    多平台别名不再重复枚举同一批对象；附件判据走 `_attach_filename`，与清单接口同口径。
     """
     result: dict[str, list[dict]] = {}
-    for rk in repo_keys or []:
-        try:
-            from src.kernel.repo_key import split_owner_repo
-            owner, rname = split_owner_repo(rk)
-        except Exception as e:
-            log.warning(f"issues: attachments batch skip bad repo_key={rk}: {e}")
-            continue
+    for owner, rname in _issue_attachment_targets(repo_keys):
         try:
             from src.domains.runtime.storage import get_storage
-            from src.api.issues_center import _ATTACH_IMAGE_EXTS
+            from src.api.issues_center import _ATTACH_IMAGE_EXTS, _attach_filename
             import os as _os
             storage = get_storage()
             if storage:
@@ -2142,8 +2181,10 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                     rel = (item.get("key") or "")
                     if rel.startswith(_prefix):
                         rel = rel[len(_prefix):]
+                    if not _attach_filename(rel):
+                        continue
                     parts = rel.split("/", 1)
-                    if len(parts) != 2 or not parts[0] or not parts[1]:
+                    if len(parts) != 2 or not parts[0]:
                         continue
                     num, fname = parts
                     ext = _os.path.splitext(fname)[1].lower()
@@ -2174,7 +2215,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                                 "is_image": ext in _ATTACH_IMAGE_EXTS,
                             })
         except Exception as e:
-            log.warning(f"issues: attachments batch failed repo={rk}: {e}")
+            log.warning(f"issues: attachments batch failed repo={owner}/{rname}: {e}")
             continue
     return result
 
@@ -2182,19 +2223,17 @@ def _issue_attachments(repo_keys: list[str], issue_number) -> list[dict]:
     """Issue #648：聚合 issue 附件（复用 issues_center._attach_list，不新建存储）。
 
     只取已建单附件目录（str(issue_number)），pending 为建单前临时目录不入 issue 维度，
-    避免跨 issue 污染。按 repo_key 顺序探测，首个命中即返回；异常/无附件降级为空列表，
-    不阻塞详情/列表主流程。
+    避免跨 issue 污染。按去重后的存储前缀顺序探测，首个命中即返回；异常/无附件降级为
+    空列表，不阻塞详情/列表主流程。
     """
     if issue_number is None or str(issue_number).strip() == "":
         return []
     from src.api.issues_center import _attach_list
-    from src.kernel.repo_key import split_owner_repo
-    for rk in repo_keys or []:
+    for owner, rname in _issue_attachment_targets(repo_keys):
         try:
-            owner, rname = split_owner_repo(rk)
             atts = _attach_list(owner, rname, str(issue_number))
         except Exception as e:
-            log.warning(f"issues: list attachments failed repo={rk} #{issue_number}: {e}")
+            log.warning(f"issues: list attachments failed repo={owner}/{rname} #{issue_number}: {e}")
             continue
         if atts:
             return atts
@@ -2203,19 +2242,17 @@ def _issue_attachments(repo_keys: list[str], issue_number) -> list[dict]:
 def _issue_attachments_count(repo_keys: list[str], issue_number) -> int:
     """Issue #926：仅取附件数量（分页瘦身专用）。
 
-    与 _issue_attachments 同探测口径（按 repo_key 顺序，首个命中即返回），
+    与 _issue_attachments 同探测口径（去重后的存储前缀，首个命中即返回），
     但跳过 _attach_list 的 URL 预签名/元数据构造，深列表页 I/O 显著低于全量取清单。
     """
     if issue_number is None or str(issue_number).strip() == "":
         return 0
     from src.api.issues_center import _attach_count
-    from src.kernel.repo_key import split_owner_repo
-    for rk in repo_keys or []:
+    for owner, rname in _issue_attachment_targets(repo_keys):
         try:
-            owner, rname = split_owner_repo(rk)
             n = _attach_count(owner, rname, str(issue_number))
         except Exception as e:
-            log.warning(f"issues: count attachments failed repo={rk} #{issue_number}: {e}")
+            log.warning(f"issues: count attachments failed repo={owner}/{rname} #{issue_number}: {e}")
             continue
         if n:
             return n
@@ -2568,6 +2605,55 @@ def start_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作该需求"})
         return {"status": row[1]}
 
+
+def _issue_status_payload(*, issue_pk, status_text, repo_key, issue_number,
+                          title, completed_reason="", completed_at="", stage="",
+                          review_point=None, review_status="",
+                          task_status=None, task_issue_id="", status_source="",
+                          status_updated_at="", status_conflict=False,
+                          source="", fallback_reason="") -> dict:
+    """`issues status get` 唯一出口形状（Issue #7048）：主出口与缺台账回退共用一份构造。
+
+    规范键只能由显式形参写入，不接受 `**extra`——调用方散布的额外键曾能覆盖
+    ``status``/``title``/``repo_key`` 等字段，破坏唯一出参形状。回退分支独有字段
+    （``source``/``fallback_reason``/``task_status``/``task_issue_id`` 等）同样走
+    显式形参，主出口取默认值。
+    """
+    return {
+        "id": issue_pk, "status": status_text, "repo_key": repo_key,
+        "issue_number": issue_number, "title": title,
+        "completed_reason": completed_reason, "completed_at": completed_at,
+        "stage": stage,
+        "review_point": review_point or {"status": "", "references": ""},
+        "review_status": review_status,
+        "source": source, "fallback_reason": fallback_reason,
+        "task_status": task_status, "task_issue_id": task_issue_id,
+        "status_source": status_source,
+        "status_updated_at": status_updated_at, "status_conflict": status_conflict,
+    }
+
+
+def _fallback_pr_task(repo_key: str, pr_number: int, ref: str = ""):
+    """按 PR 票据取任务态，返回 ``(repo_key, task)``；无法唯一定位时返回 ``(None, None)``。
+
+    agent_tasks 对 PR 订阅任务落 ``#pr_<num>_<scene>``（见 event_pipeline 的订阅
+    派发）。优先用请求的完整伪 id（``ref``，可能带 scene）精确命中该 scene 的任务态；
+    仅当该键无任务行时才按 PR 号前缀回退到该 PR 的任一 scene。前缀用 ESCAPE '|'
+    锚定字面 PR 号，避免 ``#pr_12_%`` 的 ``_`` 通配误命中 ``#pr_123_*``。
+    会话 token 自带 repo_key；JWT/API Key（本端点 dual）没有该键时
+    直接返回 ``(None, None)`` 交由调用方 404——不做跨仓库反查，避免
+    ``issue_id IN (...) OR issue_id LIKE`` 在进程级 db_lock 内全表扫描（CS4-15）。
+    """
+    from src.domains.runtime.event_status import latest_issue_task_status
+    from src.kernel.session_manager import db_lock
+    _pr_num = int(pr_number)
+    issue_ref = str(ref or "").strip().lstrip("#") or f"pr_{_pr_num}"
+    if not repo_key:
+        return None, None
+    with db_lock:
+        return repo_key, latest_issue_task_status(_rt_db.cursor(), repo_key, issue_ref)
+
+
 @router.get("/{issue_id}/status", operation_id="issues_status_get", summary="Query issue status (polling)", description="Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand. Issue #5246: accepts either the numeric internal card id or a PR subscription pseudo id `#pr_<pr_num>_<scene_id>`.")
 def get_issue_status(issue_id: str,
                      user: dict = Depends(get_current_user_or_api_key),
@@ -2619,6 +2705,38 @@ def get_issue_status(issue_id: str,
             )
         row = c.fetchone()
     if not row:
+        # Issue #7048 AC-4：仅 PR 订阅伪 id 可回退到任务态——伪 id 的 PR 号是
+        # agent_tasks.issue_id（`#pr_<num>`）的真实键。数字入参是内部卡片主键，
+        # 缺台账行时无法映射到 Issue 编号；把它当编号去查会命中同号其它 Issue 的
+        # 状态（且会把主键同时当 id/issue_number 返回），故数字入参仍 404。
+        if _pr_info is not None:
+            _fb_repo, _fb_task = _fallback_pr_task(
+                str(user.get("repo_key") or ""), _pr_info["pr_number"],
+                _pr_info["issue_number"])
+            if _fb_task and (_fb_task.get("status") or "").strip():
+                from src.domains.runtime.event_status import compose_status_fields
+                from src.api.pipeline_status import derive_review_status
+                _fb_fields = compose_status_fields("", _fb_task)
+                _fb_out = _issue_status_payload(
+                    issue_pk=None,
+                    status_text=issue_status_text(_fb_task["status"]),
+                    repo_key=_fb_repo,
+                    issue_number=_pr_info["issue_number"],
+                    title="",
+                    review_status=derive_review_status("", _fb_task["status"]),
+                    task_status=_fb_fields.get("task_status"),
+                    task_issue_id=(_fb_task.get("issue_id") or "").lstrip("#"),
+                    status_source=_fb_fields.get("status_source"),
+                    status_updated_at=_fb_fields.get("status_updated_at"),
+                    status_conflict=False,
+                    source="fallback",
+                    fallback_reason="issue_ledger_missing",
+                )
+                if include_consistency:
+                    from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
+                    _fb_out["state_consistency"] = check_issue_state_consistency(
+                        _fb_repo, _pr_info["issue_number"])
+                return _fb_out
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     # Issue #4024：审核点态读回与置位/详情聚合同源（单一事实源 = 本行 status + stage）
     from src.api.pipeline_status import derive_review_status
@@ -2633,17 +2751,16 @@ def get_issue_status(issue_id: str,
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
     _in_place = ((row[1] or "") or "").strip() == "pending_review"
-    _out = {
-        "id": row[0], "status": issue_status_text(row[1]), "repo_key": row[2],
-        "issue_number": _native_issue_number(row[3]),
-        "title": row[4], "completed_reason": row[5] or "", "completed_at": row[6],
-        "review_point": {
+    _out = _issue_status_payload(
+        issue_pk=row[0], status_text=issue_status_text(row[1]), repo_key=row[2],
+        issue_number=_native_issue_number(row[3]), title=row[4],
+        completed_reason=row[5] or "", completed_at=row[6], stage=_stage,
+        review_point={
             "status": "pending_review" if _in_place else "",
             "references": ((row[7] or "") if _in_place else ""),
         },
-        "stage": _stage,
-        "review_status": derive_review_status(_stage, _status),
-    }
+        review_status=derive_review_status(_stage, _status),
+    )
     if include_consistency:
         from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
         _out["state_consistency"] = check_issue_state_consistency(
@@ -4221,9 +4338,22 @@ def _takeover_review_context(user: dict, cursor) -> dict:
             "issue_id": _r[3] or "", "agent_type": _r[4] or ""}
 
 
+def _review_forbidden(error_code: str, message: str, next_step: str,
+                      **extra) -> HTTPException:
+    """审核点 403 统一可诊断体：稳定 error_code + 可执行 next_step。
+
+    调用方（qa/coding）据此区分动作 scope 缺失、仓库作用域不匹配、接管 token
+    不适用、owner 不匹配等拒绝原因。
+    """
+    detail = {"code": 403, "error_code": error_code, "reason": error_code,
+              "message": message, "next_step": next_step}
+    detail.update(extra)
+    return HTTPException(status_code=403, detail=detail)
+
+
 def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool = False,
                           owner_gate_exempt_agents: tuple = ()) -> dict:
-    """待审核系列端点通用鉴权：仅 tk_ 会话；agent_type∈(devops 白名单 ∪ issue 绑定场景节点集)（Issue #655）；
+    """待审核系列端点通用鉴权：仅 tk_ 会话；agent_type∈DISPATCHABLE_AGENTS；
     issue.repo_key==token.repo_key；返回 issue 行。
 
     Issue #672：双路径解析——内部主键 miss（404）或 scope 不匹配（403，GitCode number 撞上
@@ -4240,16 +4370,22 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
     # （review-pass/reject）放行；其余共享调用点（pending-review 等）不开放。
     # S-2：判定走能力位 + 动作 scope，不再比 auth_type 字符串。
     if is_takeover_session(user) and not allow_takeover_review:
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "message": "仅会话 token（tk_）可调用（tko_ 能力仅覆盖 review-pass/reject 审核决策）"})
+        raise _review_forbidden(
+            "takeover_review_only",
+            "仅会话 token（tk_）可调用（tko_ 能力仅覆盖 review-pass/reject 审核决策）",
+            "待审核点置位请改用任务会话（tk_）调用 pending-review；接管 token 只用于 "
+            "review-pass / review-reject 审核决策。")
     if not has_capability(user, REPO_SESSION):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": "仅会话 token（tk_）或接管 token（tko_）可调用（Agent 执行期 / 端云接管）"})
+        raise _review_forbidden(
+            "repo_session_required",
+            "仅会话 token（tk_）或接管 token（tko_）可调用（Agent 执行期 / 端云接管）",
+            "使用 Agent 任务会话 token 调用；API Key / Web 登录不具备仓库会话能力。")
     if not has_scope(user, REVIEW_ACTION):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "error_code": "review_scope_denied",
-            "message": "会话 token 缺少 review:decide 动作 scope"})
+        raise _review_forbidden(
+            "review_scope_denied",
+            "会话 token 缺少 review:decide 动作 scope",
+            "改用具备 review:decide 动作 scope 的会话 token 调用 pending-review；"
+            "确认会话签发时已登记 REVIEW_ACTION。")
     if is_takeover_session(user):
         # Issue #4359：接管 token 的 review-pass/reject 扩权（fail-closed 三重校验）——
         # ① 自己名下 active 接管会话；② 会话仓库与目标 issue 同仓；③ 会话绑定的就是该 issue。
@@ -4272,9 +4408,10 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         # 白名单内——chat 等非 devops 会话不得承接 review 决策。
         _tko_agent = str(_tko.get("agent_type") or "") or (user.get("agent_type") or "")
         if _tko_agent not in _DEV_OPS_AGENTS:
-            raise HTTPException(status_code=403, detail={
-                "code": 403,
-                "message": f"接管会话 agent_type={_tko_agent} 不在本接口范围（devops agent）"})
+            raise _review_forbidden(
+                "agent_not_devops",
+                f"接管会话 agent_type={_tko_agent} 不在本接口范围（devops agent）",
+                f"使用 devops 流水线 Agent（{'/'.join(_DEV_OPS_AGENTS)}）的任务会话调用。")
         with _dl:
             c = _db.cursor()
             c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
@@ -4283,20 +4420,32 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         if not _r:
             raise HTTPException(status_code=404, detail={"code": 404, "message": f"需求不存在（issue_id={issue_id}）"})
         if to_repo_key(_tko_repo) != to_repo_key(_r[1] or ""):
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配（接管会话）"})
+            raise _review_forbidden(
+                "repo_scope_mismatch",
+                "仓库作用域不匹配（接管会话）",
+                "用与目标 Issue 同仓的接管会话调用；跨仓写入需要该仓的独立任务会话。",
+                expected_repository=to_repo_key(_r[1] or ""),
+                actual_repository=to_repo_key(_tko_repo))
         if _tko_issue and _tko_issue != str(_r[2] or "").lstrip("#").strip():
-            raise HTTPException(status_code=403, detail={
-                "code": 403,
-                "message": f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 #{str(_r[2] or '').lstrip('#').strip() or '?'}"})
+            raise _review_forbidden(
+                "takeover_issue_mismatch",
+                f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 "
+                f"#{str(_r[2] or '').lstrip('#').strip() or '?'}",
+                "接管 token 绑定的是另一条 Issue；请对该 Issue 使用其自身的接管会话。",
+                expected_issue_number=_tko_issue,
+                actual_issue_number=str(_r[2] or "").lstrip("#").strip())
         # 场景收口：review 决策只归当前 pending_review 节点 owner，不写死 qa；
         # owner_agent 为空/哨兵（pipeline 等）时保持兼容，不额外拦。
         _owner = str(_r[8] or "").strip().lower()
         # vod 是历史 pending_review 行常见的默认 owner（未真正 set_issue_stage），
         # 作为兼容哨兵；真实场景节点 owner 仍严格匹配。
         if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != _tko_agent:
-            raise HTTPException(status_code=403, detail={
-                "code": 403,
-                "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_tko_agent}"})
+            raise _review_forbidden(
+                "review_owner_mismatch",
+                f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_tko_agent}",
+                f"由当前节点 owner={_owner} 的会话调用，或先由 Issue 流水线把节点 owner "
+                f"推进到 {_tko_agent} 后重试。",
+                expected_agent=_owner, actual_agent=_tko_agent)
         return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2],
                 "assignee": _r[3], "user_id": _r[4], "title": _r[5], "status": _r[6],
                 "stage": _r[7], "owner_agent": _r[8] or "",
@@ -4304,10 +4453,16 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
                 "takeover": _tko}
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
+        raise _review_forbidden(
+            "agent_not_devops",
+            f"agent_type={_agent} 不在本接口范围（devops agent）",
+            f"使用 devops 流水线 Agent（{'/'.join(_DEV_OPS_AGENTS)}）的任务会话调用。")
     _repo = user.get("repo_key") or ""
     if not _repo:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
+        raise _review_forbidden(
+            "repo_scope_missing",
+            "会话 token 缺少仓库作用域",
+            "使用已绑定目标仓库的任务会话 token 调用。")
     with _dl:
         c = _rt_db.cursor()
         c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
@@ -4316,14 +4471,22 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
     if not _r:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     if _r[1] and to_repo_key(_r[1]) != to_repo_key(_repo):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
+        raise _review_forbidden(
+            "repo_scope_mismatch",
+            "仓库作用域不匹配",
+            "用与目标 Issue 同仓的任务会话调用；跨仓写入需要该仓的独立任务会话。",
+            expected_repository=to_repo_key(_r[1] or ""),
+            actual_repository=to_repo_key(_repo))
     _owner = str(_r[8] or "").strip().lower()
     _agent_l = str(_agent).strip().lower()
     if (_owner in _DEV_OPS_AGENTS and _owner != "vod"
             and _owner != _agent_l and _agent_l not in owner_gate_exempt_agents):
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_agent}"})
+        raise _review_forbidden(
+            "review_owner_mismatch",
+            f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_agent}",
+            f"由当前节点 owner={_owner} 的会话调用，或先由 Issue 流水线把节点 owner "
+            f"推进到 {_agent_l} 后重试。",
+            expected_agent=_owner, actual_agent=_agent_l)
     return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2], "assignee": _r[3] or "",
             "user_id": _r[4] or 0, "title": _r[5] or "", "status": _r[6] or "",
             "stage": _r[7] or "", "owner_agent": _r[8] or ""}
@@ -4390,18 +4553,24 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
 
     _repo = str(user.get("repo_key") or "")
     if not _repo:
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": "会话 token 缺少仓库作用域"})
+        raise _review_forbidden(
+            "repo_scope_missing",
+            "会话 token 缺少仓库作用域",
+            "使用已绑定目标仓库的任务会话 token 调用。")
     # Issue #6197：伪 id 分支与数字链路同口径鉴权（`_session_devops_issue`）——
     # 非 devops agent / 缺 review 动作 scope 不得借伪 id 绕过数字链路的 403。
     _agent = str(user.get("agent_type") or "").strip().lower()
     if _agent not in _DEV_OPS_AGENTS:
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
+        raise _review_forbidden(
+            "agent_not_devops",
+            f"agent_type={_agent} 不在本接口范围（devops agent）",
+            f"使用 devops 流水线 Agent（{'/'.join(_DEV_OPS_AGENTS)}）的任务会话调用。")
     if not has_scope(user, REVIEW_ACTION):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "error_code": "review_scope_denied",
-            "message": "会话 token 缺少 review:decide 动作 scope"})
+        raise _review_forbidden(
+            "review_scope_denied",
+            "会话 token 缺少 review:decide 动作 scope",
+            "改用具备 review:decide 动作 scope 的会话 token 调用 pending-review；"
+            "确认会话签发时已登记 REVIEW_ACTION。")
     if not _pr_subscription_event_exists(_repo, pr_info["pr_number"]):
         # Issue #6197 Spec 方案 2 × Issue #3593 并集口径：#6197 的存在性判定仍在最前
         # （防伪 id 造卡），但 404 响应体统一为 #3593 降级契约（reason=pr_subscription_not_found
@@ -4460,15 +4629,18 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
 @router.post("/{issue_id}/pending-review", operation_id="issues_pending-review",
              summary="Agent declares issue pending_review (阶段审核点)",
 
-             description="任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。")
+             description="devops 流水线 Agent（agent_type ∈ DISPATCHABLE_AGENTS）在仓库作用域 + review 动作 scope + owner 门禁通过后显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；越权 403 附带 error_code（常见码：review_scope_denied/repo_session_required/repo_scope_missing/repo_scope_mismatch/takeover_review_only/takeover_issue_mismatch/review_owner_mismatch/agent_not_devops/pr_review_requires_pr_subscription/pr_ticket_scope_mismatch，非穷举）与可执行 next_step；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。")
 async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
     """Agent 显式提交阶段审核点 → status=pending_review（不改 stage）。"""
     # tko_ 只承接 review 决策；不能反向把 issue 置为 pending_review（Issue #4359 边界）。
     if is_takeover_session(user):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": "接管 token 不能调用 pending-review（仅 review-pass/reject）"})
+        raise _review_forbidden(
+            "takeover_review_only",
+            "接管 token 不能调用 pending-review（仅 review-pass/reject）",
+            "待审核点置位请改用任务会话（tk_）调用 pending-review；接管 token 只用于 "
+            "review-pass / review-reject 审核决策。")
     from src.api.issues_center import _ensure_task_conversation
     from src.kernel.session_manager import db as _db, db_lock as _dl, add_message as _add
 
@@ -4479,8 +4651,11 @@ async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
     # (auth_caps AGENT_SELF) 只认 tk_ 会话——tko_ 接管不开放此端点（Issue #4359 的
     # 接管扩权仅覆盖 review-pass/reject 两个审核决策端点，不覆盖审核点置位）。
     if not is_worker_session(user):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": "仅会话 token（tk_）可调用（阶段审核点置位不开放接管 token）"})
+        raise _review_forbidden(
+            "repo_session_required",
+            "仅会话 token（tk_）可调用（阶段审核点置位不开放接管 token）",
+            "使用 Agent 任务会话 token 调用；API Key / Web 登录 / 接管 token 不具备"
+            "阶段审核点置位能力。")
     # Issue #5246：PR 订阅伪 id 走 PR-only 载体分支（无 issue 表行 → 先建最小卡片行）。
     _pr_info = _parse_pr_pseudo_issue_id(issue_id)
     if _pr_info is not None:
@@ -4956,7 +5131,10 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
         from src.api.issues_center import repair_issue_pending_attachment_links
         repair_issue_pending_attachment_links(repo_key, owner, rname, issue_number)
     attachments = []
-    for dir_name in (["pending", str(issue_number)] if issue_number else ["pending"]):
+    from src.api.issues_center import _attach_issue_dirs
+    # Issue #7033：目录集合与 attachments_count 同一口径（已建单只看本单目录），
+    # 两端条数因此严格相等。
+    for dir_name in _attach_issue_dirs(issue_number):
         attachments.extend(_attach_list(owner, rname, dir_name))
     return {"attachments": attachments}
 
@@ -5888,12 +6066,68 @@ def _save_intervention_ticket(repo_key: str, pr_number: int, event_seq: int,
     return _stored
 
 
-@router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.")
+# issues_create 运行时仍按自由 dict 解析（未知字段兼容），这里只补 openapi 声明字段与
+# 示例。CLI help 的字段清单取自 requestBody properties；Examples 行取自 grape-cli 包内的
+# examples.json（按 operationId 索引，独立仓），不读这里的 example。`body` 与 `description`
+# 等价，任一都落库为 Issue 正文——CLI 内置的 title+body 示例因此与契约一致且可用。
+_ISSUES_CREATE_BODY_PROPERTIES: dict = {
+    "repo_key": {"type": "string",
+                 "description": "Repository key; defaults to {owner}/{repo} with the managed/user prefix resolved."},
+    "title": {"type": "string", "description": "Issue title."},
+    "description": {"type": "string",
+                    "description": "Issue description; persists as the issue body."},
+    "body": {"type": "string",
+             "description": "Equivalent to `description`; either one persists as the issue body (description wins when both are set)."},
+    "assignee": {"type": "string", "description": "Assignee username."},
+    "scene_id": {"type": "string", "description": "Scene id to bind the pipeline."},
+    "scene_name": {"type": "string",
+                   "description": "Scene name; wins over the registry name when set."},
+    "is_subtask_mode": {"type": "integer",
+                        "description": "1 creates the ticket in subtask mode."},
+    "attachments": {"type": "array", "items": {"type": "string"},
+                    "description": "Attachment references copied onto the issue."},
+    "trigger_pipeline": {"type": "boolean",
+                         "description": "Default true; false creates the ticket without starting the pipeline (stage=created)."},
+    "pr_intervention": {
+        "type": "object",
+        "description": "Marks an intervention-created ticket; context completeness is enforced and the same (PR, failed event) reuses the existing ticket.",
+        "properties": {
+            "pr_number": {"type": "integer"},
+            "event_seq": {"type": "integer"},
+            "action": {"type": "string"},
+            "target": {"type": "string"},
+            "acceptance": {"type": "string"},
+        },
+    },
+}
+_ISSUES_CREATE_BODY_EXAMPLE: dict = {
+    "title": "Add per-route retry budget to the gateway",
+    "description": "Under load the gateway retries every upstream error; document the retry budget and enforce it per route.",
+}
+
+
+def _issues_create_openapi_extra() -> dict:
+    return {"requestBody": {"required": False, "content": {"application/json": {
+        "schema": {"type": "object", "additionalProperties": True,
+                   "properties": _ISSUES_CREATE_BODY_PROPERTIES},
+        "example": _ISSUES_CREATE_BODY_EXAMPLE,
+    }}}}
+
+
+def _issue_description_from_body(body: dict) -> str:
+    """`description` is canonical; `body` is the equivalent alias the shipped CLI example still sends."""
+    body = body or {}
+    return body.get("description", "") or body.get("body", "") or ""
+
+
+@router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.", openapi_extra=_issues_create_openapi_extra())
 async def create_issue(owner: str, repo: str, body: dict = None,
                        user: dict = Depends(require_org_member)):
     """创建 Issue（对外唯一创建入口）：建 GitCode Issue + 建档 + 触发 pipeline。
 
-    body: {repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?}
+    body: {repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?,
+           is_subtask_mode?, attachments?, trigger_pipeline?}
+    `description` 与 `body` 等价，任一落库为 Issue 正文（同时给定时 description 优先）。
     repo_key 可选（缺省按 {owner}/{repo} 拼）。返回 {ok, issue_number, task_id, created, ...}
     """
     from src.api.issues_center import TaskCreateBody, create_task_via_issue
@@ -5920,7 +6154,7 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         _body.get("trigger_pipeline"), "trigger_pipeline", True)
     # Issue #6789：介入建单上下文——先校验完整性、复用同事件已有介入单，再落上下文。
     _title = _body.get("title", "") or ""
-    _description = _body.get("description", "") or ""
+    _description = _issue_description_from_body(_body)
     _pr_ctx = _pr_intervention_context(_body)
     _pr_num = _pr_seq = 0
     _pr_action = ""
@@ -6070,7 +6304,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # 被 OOM kill。收窄后同一 SQL 从整仓 0.13s → 2 行 0.01s。
     # 传 None（编号为空/非法）时保持旧的全量语义，不改变异常路径行为。
     _nums = [num] if num else None
-    stage_map = _issue_stage_map(repo_keys, _nums)
+    stage_map = _issue_stage_map(repo_keys, _nums, include_detail=True)
     # Issue #4022：详情只取目标 Issue 的 status（收窄 + 同号行按 repo_keys 顺序首个命中）。
     status_map = _task_status_map(repo_keys, _nums)
     group_map = _group_events_by_issue(repo_keys, _nums)
@@ -6130,6 +6364,9 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "id": None,
             "issue_number": _fb_native_num,
             "title": (_vi.get("title") or f"Issue #{number}"),
+            # Issue #7048：VCS 兜底同样透出正文，关闭单/未落台账的单据不再是空正文。
+            "body": str(_vi.get("body") or _vi.get("description") or ""),
+            "task_description": str(_vi.get("body") or _vi.get("description") or ""),
             "stage": "vod",
             "task_status": "",
             "status": "",
@@ -6176,6 +6413,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 "id": None,
                 "issue_number": num,
                 "title": "",
+                "body": "",
+                "task_description": "",
                 "stage": "created",
                 "task_status": "pending",
                 "status": "pending",
@@ -6199,7 +6438,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
         raise _detail_404("issue_not_found" if _resolved["state"] == "missing" else "internal_sync_missing", number)
     if _resolved["synced"]:
         # 20261127：与首段同口径收窄（补建后只需重取目标编号的聚合）。
-        stage_map = _issue_stage_map(repo_keys, _nums)
+        stage_map = _issue_stage_map(repo_keys, _nums, include_detail=True)
         status_map = _task_status_map(repo_keys, _nums)
         group_map = _group_events_by_issue(repo_keys, _nums)
         title_map = _issue_title_map(repo_keys, _nums)

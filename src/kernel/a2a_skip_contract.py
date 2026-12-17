@@ -57,6 +57,7 @@ A2A_SKIP_REASONS = frozenset({
     "qa_verdict_duplicate",
     "qa_verdict_head_aligned",
     "qa_verdict_infra_error_retry",
+    "qa_verdict_mustfix_duplicate",
     "qa_review_same_head_duplicate",
     "qa_review_downstream_coding_active",
     # ── 目标实现仓能力 ──

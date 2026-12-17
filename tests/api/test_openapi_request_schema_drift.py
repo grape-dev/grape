@@ -39,6 +39,9 @@ REQUEST_MODELS = (
     # Issue #6778：workspace repush 请求体新增 `dry_run` 并收窄 `branch` 描述，两份契约
     # 副本必须同步再生——否则按契约生成的客户端不知道有 dry_run 预览能力。
     ("src.domains.runtime.routes.issues", "_WorkspaceRepushBody"),
+    # Issue #6926：qa 完成回执新增可选 `verdict`，写入 structured_output 供门禁取权威值。
+    # 契约副本漏该字段会让调用方按契约生成客户端时无法回传结构化 verdict。
+    ("src.domains.runtime.routes.tasks", "TaskSelfCompleteBody"),
 )
 
 

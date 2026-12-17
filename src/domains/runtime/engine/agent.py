@@ -4628,6 +4628,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #4996：目标实现仓建树/可写性必须在物化与 Agent 执行前完成；
     # 任一仓库不可写均 fail-closed，降级交付方式是 Issue 评论内联补丁。
+    # 目标仓为空时关联仓去重仍会读取本变量，故先绑定为空列表（Issue #6692）。
+    _target_worktrees = []
     try:
         _targets = repogit.target_linked_repos_from_env(env)
         if _targets:
@@ -4680,14 +4682,18 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                     token=_get_task_token(task), env=env, task_id=tid,
                     pr_number=env.get("PR_NUMBER", ""))
                 if _wt_list:
-                    _preflight_dirs = {w.get("worktree_dir") for w in (_target_worktrees or [])}
-                    env["GRAPE_LINKED_WORKTREES"] = _json_lr.dumps(
-                        [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list if w.get("worktree_dir") not in _preflight_dirs],
-                        ensure_ascii=False)
+                    env["GRAPE_LINKED_WORKTREES"] = repogit.linked_worktrees_env_value(
+                        _wt_list, _target_worktrees)
                     log.info(f"linked repos: {len(_wt_list)} worktrees initialized for issue={_num_lr} agent={task.get('agent_type','')}")
     except Exception as e:
-        log.warning(f"linked repos worktree init failed: {e}")
+        log.error(f"task {tid} linked repos worktree init failed: "
+                  f"code=LINKED_WORKTREES_INJECT_FAILED repo_key={task.get('repo_key','')} "
+                  f"agent_type={task.get('agent_type','')} "
+                  f"issue_number={task.get('issue_id') or ''} reason={e}")
+        from src.domains.runtime.engine.transient_retry import record_linked_worktrees_inject_failed
+        record_linked_worktrees_inject_failed(
+            tid, task.get("repo_key", ""), task.get("agent_type", ""), e,
+            issue_number=task.get("issue_id") or "")
     skill_dir = _os.path.join(cwd, ".skills")
     prompt = (task.get("prompt") or "").replace("{{SKILL_DIR}}", skill_dir)
     # Issue #1577 / 架构审查 M3：worker 端残留占位符按同一语义兜底——

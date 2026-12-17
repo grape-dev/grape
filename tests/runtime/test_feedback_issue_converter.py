@@ -21,18 +21,19 @@ import src.api.feedback_issue_converter as conv
 def _insert(source="agent", title="测试", skill_name="", skill_scope="",
             repo_key="gitcode:o/r", task_id="", is_deleted=0,
             issue_url="", description="desc", issue_id=None,
-            agent_type="coding", fail_summary="sum"):
+            agent_type="coding", fail_summary="sum", feedback_kind=""):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO user_feedback "
             "(user_id, username, category, title, description, repo_key, status, source, "
             "task_id, skill_id, skill_name, skill_scope, issue_url, issue_number, "
-            "converted_at, is_deleted, agent_type, fail_summary, event_seq) "
-            "VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,?,?,NULL,?,?,?,?)",
+            "converted_at, is_deleted, agent_type, fail_summary, event_seq, issue_id, "
+            "feedback_kind) "
+            "VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)",
             (0, "", "bug", title, description, repo_key, source,
              task_id, 0, skill_name, skill_scope, issue_url, "",
-             is_deleted, agent_type, fail_summary, issue_id))
+             is_deleted, agent_type, fail_summary, 0, issue_id, feedback_kind))
         db.commit()
         return c.lastrowid
 
@@ -189,6 +190,68 @@ class TestFeedbackIssueConverter:
             assert not m.called
         finally:
             _cleanup(fid)
+
+class TestLinkedIssueExcludedFromPending:
+    """Issue #7025：已带内部 issue_id 的行不再进建单队列（与内部联动口径互斥）。
+
+    否则反馈挂着的既有 Issue 已关闭、且同标题没有开放单时，转换器会给同一反馈
+    另开一张重复单。
+    """
+
+    def test_linked_row_not_converted_unlinked_still_converted(self):
+        linked = _insert(source="agent", title="已挂单", task_id="t-l1",
+                         skill_name="sk", skill_scope="repo", repo_key="gitcode:o/r",
+                         issue_id=4242)
+        unlinked = _insert(source="agent", title="待建单", task_id="t-l2",
+                           skill_name="sk", skill_scope="repo", repo_key="gitcode:o/r")
+        try:
+            with mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 61, "url": "u61"}) as m, \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_find_existing_open_issue", return_value=None):
+                conv.convert_pending_feedback(limit=10)
+            titles = [c[0][4] for c in m.call_args_list]
+            assert "已挂单" not in titles              # 既有 Issue 已关闭也不另建
+            assert "待建单" in titles
+            with db_lock:
+                row = db.execute("SELECT issue_url, issue_id FROM user_feedback WHERE id=?",
+                                 (linked,)).fetchone()
+            assert row[0] == "" and row[1] == 4242     # 原样保留，未被回写
+        finally:
+            _cleanup(linked, unlinked)
+
+    def test_official_linked_row_still_converted(self):
+        """官方支路即使带内部 issue_id 仍进队列建官方单（issue_id 只是任务归属）。
+
+        内部 issue_id 不是官方支路的转换目标，「已挂单」互斥不适用于官方技能/CLI/平台类。
+        """
+        official = _insert(source="agent", title="官方已挂单", task_id="t-o1",
+                           skill_name="grape-cli", skill_scope="official",
+                           repo_key="gitcode:o/r", issue_id=4242)
+        cli = _insert(source="agent", title="CLI平台类", task_id="t-o2",
+                      skill_name="sk", skill_scope="repo", repo_key="gitcode:o/r",
+                      issue_id=4242, feedback_kind="cli")
+        try:
+            with mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 71, "url": "u71"}) as m, \
+                 mock.patch.object(conv, "_official_skills_target",
+                                   return_value=("gitcode", "grape-dev", "grape-skills",
+                                                 "GB")), \
+                 mock.patch.object(conv, "_find_existing_open_issue", return_value=None):
+                conv.convert_pending_feedback(limit=10)
+            titles = [c[0][4] for c in m.call_args_list]
+            assert "官方已挂单" in titles
+            assert "CLI平台类" in titles
+            with db_lock:
+                rows = db.execute(
+                    "SELECT issue_url FROM user_feedback WHERE id IN (?,?)",
+                    (official, cli)).fetchall()
+            assert {r[0] for r in rows} == {"u71"}
+        finally:
+            _cleanup(official, cli)
+
 
 class TestFeedbackClaimAndTitleDedup:
     """占位（claim）+ 同标题开放单复用：治「先建单后盖章」导致的重复建单。"""

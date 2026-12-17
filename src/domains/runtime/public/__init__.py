@@ -3779,8 +3779,10 @@ _ANY_QUERIES: dict[str, str] = {
     'issue_card_ensure_insert_plain': (
         # Issue #4356/#4354：建档最小行显式写 stage（合成卡 synthetic/pr，真实卡 vod），
         # 由 ensure_issue_card 传参决定；此前不写该列 → 存量库无 DB 默认值 → 落 NULL。
-        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, stage, created_by) "
-        "VALUES (?,?,?,?,'active',?,?)"),
+        # Issue #6715：最小行携带建单已知的 title/task_description/created_by——ensure_issue_task
+        # 复用分支不回填 description、created_by 只在空值时补写，二者须在建行时落定。
+        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, stage, title, task_description, created_by) "
+        "VALUES (?,?,?,?,'active',?,?,?,?)"),
     'issue_state_legacy_row': 'SELECT id, stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override FROM issue_state WHERE repo_key=? AND issue_id=?',
     'issue_children_by_parent': 'SELECT issue_number, stage, owner_agent FROM issue WHERE repo_key=? AND parent_issue_id=? ORDER BY issue_number',
     'issue_release_children': "SELECT id, issue_number, title, status, stage, release_candidate_sha, release_target_env, release_evidence_ref, release_result, release_failure_reason, release_approved_by, release_approved_at, created_at, completed_at FROM issue WHERE repo_key=? AND parent_issue_number=? AND release_target_env != '' ORDER BY id DESC",
@@ -6272,8 +6274,14 @@ def trace_events_by_seq(seqs) -> list[dict[str, Any]]:
 
 
 def ensure_issue_card(repo_key: str, issue_number, assignee: str = "",
-                      um_column: str = "gitcode_user") -> bool:
+                      um_column: str = "gitcode_user",
+                      title: str = "", description: str = "",
+                      creator: str = "") -> bool:
     """issue 卡片行建档（幂等）：无行则建最小行（status='active'）。返回是否新建。
+
+    title/description/creator 为建单时已知的卡片字段；ensure_issue_task 复用分支
+    不回填 description、created_by 仅在空值时补写，故须在此一并落库。
+    creator 缺失时 created_by 回退 assignee（沿用既有最小行语义）。
 
     user_id 的解析归 **mgmt**（unified_user_mapping + grape_accounts 校验）：原来的
     `INSERT ... SELECT COALESCE((SELECT m.user_id ... EXISTS(账号表校验)))`
@@ -6291,8 +6299,10 @@ def ensure_issue_card(repo_key: str, issue_number, assignee: str = "",
     # Issue #4354：合成判定与 stage 取值走 kernel.issue_ident 单一来源（与建档
     # issues_center / routes.tasks 及迁移同源），此处不再内联复制判定。
     _stage = card_stage_for_new_issue(issue_number)
+    _created_by = (creator or "").strip() or assignee
     try:
-        exec_any("issue_card_ensure_insert_plain", (_uid, assignee, repo_key, issue_number, _stage, assignee))
+        exec_any("issue_card_ensure_insert_plain",
+                 (_uid, assignee, repo_key, issue_number, _stage, title, description, _created_by))
         return True
     except Exception:
         # 并发下唯一键冲突 → 行已由对端建好，等同"无行才建"的幂等语义

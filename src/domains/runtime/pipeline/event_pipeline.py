@@ -3092,13 +3092,12 @@ def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
                           evt_issue_id: str = "", api_token: str = "") -> str:
     """run_pipeline 早期 issue_id 解析（skipped 审计 + PR 订阅关联 Issue）。
 
-    PR 类事件只用 `resolve_pr_issue_id`（分支 issue-N > 标题 #N > issues 最大 >
-    PR 详情 API），**不用** `resolve_issue_id`：
+    PR 类事件只用 `resolve_pr_issue_id`（分支 issue-N > 标题 #N > 正文/commit 声明式
+    引用 > PR 详情 / 平台关联端点唯一命中），**不用** `resolve_issue_id`：
     - Issue #5468 A：Note Hook 的 `object_attributes.iid` 是评论自身 id，
       `resolve_issue_id` 会把它当 Issue 号（`_is_pr_payload` 对纯 note payload 判 False），
       误注入 ISSUE_NUMBER 并误建 Issue 卡片；
-    - Issue #5468 B：`resolve_issue_id` 只取 issues 列表最大，会把正文背景引用 Issue
-      当目标，与主路由 `resolve_pr_issue_id` 口径分叉。
+    - Issue #5468 B：PR 事件的 issues 列表混有正文背景引用，不能当闭环目标。
     Issue 类/其它事件保持 `resolve_issue_id` 语义。
 
     Issue #5468 复审：重派事件经 `_load_event` 重建后 event_type 恒为 `a2a_event`
@@ -3124,6 +3123,18 @@ def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
 # Issue #3593：PR 订阅伪票据 id（`#pr_<PR号>_<场景id>` 去 `#` 前缀后的形态）。
 # 命中即注入 GRAPE_PR_TICKET_ID（审核点载体标识），不注入 ISSUE_NUMBER/GRAPE_ISSUE_ID。
 _PR_TICKET_ENV_RE = re.compile(r"pr_\d+(?:_[A-Za-z0-9._-]+)?")
+
+
+def _mark_pr_issue_unlinked(env_extra: dict) -> None:
+    """Issue #6944：PR 无关联 Issue 时显式置空，并清掉可能残留的旧卡片 id。
+
+    区分「无关联」与「变量缺失」：`ISSUE_NUMBER=""` + `ISSUE_NUMBER_MISSING=1`，
+    并给出 `ISSUE_LINKED=0`，下游技能只按 pulls 回写。
+    """
+    env_extra["ISSUE_NUMBER"] = ""
+    env_extra["ISSUE_NUMBER_MISSING"] = "1"
+    env_extra["ISSUE_LINKED"] = "0"
+    env_extra.pop("GRAPE_ISSUE_ID", None)
 
 
 def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
@@ -3157,11 +3168,15 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
     ISSUE_NUMBER；无关联时显式 `ISSUE_NUMBER=""` + `ISSUE_NUMBER_MISSING=1`（区分
     「无关联」与「派发缺失」）。PR 号在 `_pr_sub_pr_number` 缺失时再由伪 issue_id
     （`pr_<PR号>_<scene>`）兜底解析，保证新旧派发都能拿到纯数字 PR_NUMBER。
+
+    Issue #6944：关联判定收紧后，普通 PR 事件与 PR 订阅同样在无关联时显式置空
+    （`ISSUE_LINKED=0`），不再保留任何旧值；ticket 载体与置空语义并行保留。
     """
     _payload = _as_payload_dict(evt.get("payload", {}))
     _event_type = str(evt.get("type", "") or evt.get("event_type", "") or "")
     _issue_num = str(evt.get("issue_id", "") or (_payload.get("issue_number", "") if isinstance(_payload, dict) else "") or "").lstrip("#")
     _pr_sub_ctx = _pr_sub_env_context(evt, _payload, _issue_num)
+    _is_pr_event = _pr_sub_ctx or _is_pr_entity_event(_event_type, _payload)
     # S75：ident 归一门槛（原 isdigit 把 gitee IK* 整族拒在 ISSUE_NUMBER 门外）——
     # 纯数字照旧数字路径；IK* 字符串 ident 走 ident 路径注入；PR 伪 id 仍不注入。
     # PR 订阅伪 id 场景：真实关联 Issue 走 `_pr_sub_linked_issue`（Issue #5468）。
@@ -3196,16 +3211,19 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
     elif _PR_TICKET_ENV_RE.fullmatch(_issue_num):
         # Issue #3593：PR 订阅场景（PR 无关联 Issue）没有需求卡片行——注入 PR 票据 id 作为
         # 可替代的审核点载体（非 CLI 调用可直接用；CLI 0.3.4 只收纯数字，改用 $PR_NUMBER）。
-        # 仍不注入 ISSUE_NUMBER/GRAPE_ISSUE_ID（Issue #528 口径），下游不会把 PR 号当 Issue。
+        # Issue #6944：该形态同样是无关联 PR，ISSUE_NUMBER 显式置空并标注，不再静默保留。
         env_extra["GRAPE_PR_TICKET_ID"] = _issue_num
-        log.info(f"Pipeline env: PR subscription ticket '{_issue_num}', inject GRAPE_PR_TICKET_ID")
-    elif _pr_sub_ctx:
-        # Issue #5468：无关联 Issue 显式置空并标注，避免与「变量缺失」混淆。
-        env_extra["ISSUE_NUMBER"] = ""
-        env_extra["ISSUE_NUMBER_MISSING"] = "1"
-        log.info(f"Pipeline env: PR subscription has no linked Issue "
-                 f"(issue_id='{_issue_num or '-'}', repo={repo_key}); "
-                 f"ISSUE_NUMBER explicitly empty (Issue #5468)")
+        if _is_pr_event:
+            _mark_pr_issue_unlinked(env_extra)
+        log.info(f"Pipeline env: PR subscription ticket '{_issue_num}', inject GRAPE_PR_TICKET_ID "
+                 f"(ISSUE_NUMBER explicitly empty, Issue #6944)")
+    elif _is_pr_event:
+        # Issue #5468/#6944：无关联 Issue 显式置空并标注，避免与「变量缺失」混淆；
+        # 普通 PR 事件与 PR 订阅同一口径，不保留旧值。
+        _mark_pr_issue_unlinked(env_extra)
+        log.info(f"Pipeline env: PR has no linked Issue "
+                 f"(issue_id='{_issue_num or '-'}', repo={repo_key}, pr_sub={_pr_sub_ctx}); "
+                 f"ISSUE_NUMBER explicitly empty (Issue #5468/#6944)")
     elif _issue_num:
         log.info(f"Pipeline env: non-numeric issue_id '{_issue_num}', skip ISSUE_NUMBER/GRAPE_ISSUE_ID injection (Issue #528)")
     _pr_num, _pr_source = _extract_pr_number(evt, _payload, _event_type)
@@ -3571,11 +3589,12 @@ def resolve_issue_id(payload: dict) -> str:
     """从事件 payload 提取 Issue 编号。
 
     注意：PR 事件不返回 PR 号（其 object_attributes.iid 是 PR 号，会误当 issue_id）；
-    PR 事件的真实关联 Issue 用 resolve_pr_issue_id（title/分支/issues 列表）。
+    PR 事件的真实关联 Issue 用 resolve_pr_issue_id（分支/标题/正文/关联端点）。
 
     Issue #89 修复：Issue Hook payload 可能含 issues 交叉引用键（父任务），
     旧逻辑先查 issues 列表 → 返回父任务编号而非当前 Issue。
-    修正：非 PR 事件优先查 object_attributes，issues 列表仅作 PR 事件兜底。
+    修正：非 PR 事件优先查 object_attributes。
+    Issue #6944：`issues` 列表混有正文背景引用，不再作为 Issue 号来源。
     """
     if not isinstance(payload, dict):
         return ""
@@ -3605,15 +3624,8 @@ def resolve_issue_id(payload: dict) -> str:
             num = obj.get("number") or obj.get("iid") or obj.get("noteable_iid") or ""
             if num:
                 return _norm_issue_id(num)
-    # PR payload 中显式关联的 issues 列表（GitCode pull_request_*）：
-    # Issue #680 —— 取编号最大（原取第一个，会误取正文背景引用的旧 issue）；
-    # 出口同过 _norm_issue_id（修 ##274 双井号拼接缺陷）
-    issues = payload.get("issues")
-    if isinstance(issues, list):
-        _max = _max_issue_from_issues(issues)
-        if _max:
-            return _max
     # PR 事件的 object_attributes 不查（其 iid 是 PR 号，会误当 issue_id）
+    # Issue #6944：issues 列表（混有正文背景引用）不再作为 Issue 号来源
     return ""
 
 
@@ -3630,19 +3642,65 @@ def _comment_issue_ident(payload: dict) -> str:
         return ""
 
 
+def _pr_body_commit_texts(obj: dict, pr_obj: dict, payload: dict) -> list:
+    """PR 正文与 commit message 文本（声明式关联引用的证据来源）。"""
+    texts = []
+    for source in (obj, pr_obj):
+        if not isinstance(source, dict):
+            continue
+        for key in ("description", "body"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                texts.append(value)
+    if isinstance(obj, dict) and isinstance(obj.get("last_commit"), dict):
+        last = obj["last_commit"]
+        for key in ("message", "title"):
+            value = last.get(key)
+            if isinstance(value, str) and value.strip():
+                texts.append(value)
+    commits = payload.get("commits") if isinstance(payload, dict) else None
+    if isinstance(commits, list):
+        for commit in commits:
+            if not isinstance(commit, dict):
+                continue
+            for key in ("message", "title"):
+                value = commit.get(key)
+                if isinstance(value, str) and value.strip():
+                    texts.append(value)
+    return texts
+
+
+def _declarative_issue_refs(texts, exclude_num: str = "") -> list:
+    """声明式关联引用（fixes/closes/关联 #N）中的唯一编号集合。
+
+    只看声明式写法：`参照/参见 #N` 这类背景引用不进入关联集合。
+    """
+    from src.domains.runtime.vcs.issue_ref_filter import extract_declarative_issue_nums
+
+    _excl = str(exclude_num or "").strip().lstrip("#")
+    _exclude_n = int(_excl) if _excl.isdigit() else None
+    refs = []
+    for text in texts or ():
+        for number in extract_declarative_issue_nums(str(text or "")):
+            if _exclude_n is not None and number == _exclude_n:
+                continue
+            norm = _norm_issue_id(number)
+            if norm and norm not in refs:
+                refs.append(norm)
+    return refs
+
+
 def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") -> str:
-    """从 PR 事件 payload 解析关联的 Issue 编号。
+    """从 PR 事件 payload 解析关联的 Issue 编号（只采用可确证信号）。
 
-    Issue #680 优先级重排（原 title → issues 第一个 → 分支 → API 会误取正文
-    背景引用的旧 issue，如 #274 而非闭环目标 #282）：
-    1. 分支名 issue-N（强信号：开发分支即闭环目标）
-    2. PR 标题 #N
-    3. issues 列表取编号最大（[#282, #274] → #282）
-    4. PR 详情 API 兜底（同规则：head.ref 分支 → title → issues 最大）
+    证据链（Issue #6944 收紧）：
+    1. 分支名 issue-N（开发分支即闭环目标）
+    2. PR 标题 #N（跳过 PR 自引用，Issue #252）
+    3. PR 正文/commit 声明式引用（唯一命中）
+    4. PR 详情 API：head.ref 分支 → title → 正文/commit 声明式引用
+    5. 平台关联端点 `pr_linked_issues`：仅唯一命中时采用
 
-    Issue #252: 当 issue 与 PR 编号相同时，通过 entity_type 区分——
-    从文本提取编号时检查 URL 路径：/pulls/N 是 PR 自引用（跳过），/issues/N 是关联 Issue（采用）；
-    issues 列表里混入 PR 自身编号时同样跳过。
+    issues 列表不作关联证据；多候选返回空。
     Issue #680: 出口统一过 _norm_issue_id（修 ##274 双井号拼接缺陷）。
     """
     import re
@@ -3652,8 +3710,10 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
         return ""
 
     # PR 自身编号（用于自引用检测）
-    obj = payload.get("object_attributes", {}) or {}
-    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
+    _obj = payload.get("object_attributes", {})
+    obj = _obj if isinstance(_obj, dict) else {}
+    _pr = payload.get("pull_request", {}) or payload.get("merge_request", {})
+    pr_obj = _pr if isinstance(_pr, dict) else {}
     _pr_self_num = str(obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "") or pr_obj.get("iid", "")).lstrip("#")
     # Issue #5468 A：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在 noteable_iid；
     # GitCode 的评论载荷连 noteable_iid 都不填，只剩 merge_request.iid 可用。
@@ -3673,6 +3733,8 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
         branch = pr_obj.get("source_branch", "")
     m = re.search(r'issue[-_](\d+)', str(branch))
     if m and m.group(1) != "0":
+        log.info(f"Pipeline: PR linked Issue from branch "
+                 f"repo={repo_key or '-'} pr_number={_pr_self_num or '-'} issue=#{m.group(1)}")
         return f"#{m.group(1)}"
 
     # 2. 从 object_attributes / pull_request 的 title 提取 #N
@@ -3683,15 +3745,32 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
         _issue_num = issue.lstrip("#")
         # Issue #252: 跳过 PR 自引用（编号==PR自身编号 + URL路径为 /pulls/）
         if not (_et == "pull_request" and _issue_num == _pr_self_num):
-            return _norm_issue_id(issue)
+            _normed = _norm_issue_id(issue)
+            log.info(f"Pipeline: PR linked Issue from title "
+                     f"repo={repo_key or '-'} pr_number={_pr_self_num or '-'} issue={_normed}")
+            return _normed
 
-    # 3. 从 payload.issues 关联列表提取（GitCode pull_request_*）：
-    # Issue #680 —— 取编号最大（原取第一个会误取背景引用的旧 issue），跳过 PR 自身编号
-    issue = _max_issue_from_issues(payload.get("issues"), exclude_num=_pr_self_num)
-    if issue:
-        return issue
+    # 3. 正文/commit 声明式引用（唯一命中才采用）
+    refs = _declarative_issue_refs(
+        _pr_body_commit_texts(obj, pr_obj, payload), exclude_num=_pr_self_num)
+    if len(refs) == 1:
+        log.info(f"Pipeline: PR linked Issue from body/commit reference "
+                 f"repo={repo_key or '-'} pr_number={_pr_self_num or '-'} issue={refs[0]}")
+        return refs[0]
+    if len(refs) > 1:
+        log.warning(f"Pipeline: PR body/commit has multiple Issue references, not adopted "
+                    f"(repo={repo_key or '-'} pr_number={_pr_self_num or '-'} "
+                    f"candidates={','.join(refs)} reason=multiple_candidates)")
 
-    # 4. 同步调 PR 详情 API（同规则：head.ref 分支 → title → issues 最大）
+    # payload.issues 只是正文背景引用（含被引用旧单），不参与关联判定，可观测即止
+    _payload_candidates = _linked_issue_candidates(
+        payload.get("issues"), exclude_num=_pr_self_num)
+    if _payload_candidates:
+        log.warning(f"Pipeline: PR payload issues are background references, not adopted "
+                    f"(repo={repo_key or '-'} pr_number={_pr_self_num or '-'} "
+                    f"candidates={','.join(_payload_candidates)} reason=background_reference)")
+
+    # 4. 同步调 PR 详情 API（同规则：head.ref 分支 → title → 正文 → 关联端点）
     # GitCode 的 MR 载荷把号放在 merge_request.iid，评论载荷 object_attributes 连
     # noteable_iid 都为空——缺这一档回退，API 兜底会因取不到 PR 号而完全不触发。
     pr_number = obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "") or pr_obj.get("iid", "")
@@ -3709,9 +3788,16 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
                 # api.github.com / gitcode.com/api/v5 双平台硬编码消除
                 from src.domains.runtime.vcs.api_client import create_client
                 _c = create_client(repo_key or repo_path, api_token)
-                data = _c.get_pr(pr_number)
+                try:
+                    data = _c.get_pr(pr_number)
+                except Exception as _detail_e:  # noqa: BLE001 - 详情失败仍尝试关联端点
+                    log.warning(f"Pipeline: PR detail fetch failed, fallback to linked endpoint "
+                                f"(repo={repo_key or repo_path} pr_number={_pr_self_num or pr_number} "
+                                f"error={_detail_e})")
+                    data = {}
                 if not isinstance(data, dict) or "error" in data:
-                    return ""
+                    # 详情取数失败不跳过关联端点：唯一关联信号可能只在该端点（Issue #6944）。
+                    data = {}
                 # 4.1 head.ref 分支名 issue-N（同规则优先）
                 head = data.get("head", {}) or {}
                 m = re.search(r'issue[-_](\d+)', str(head.get("ref", "")))
@@ -3725,17 +3811,40 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
                     _issue_num = issue.lstrip("#")
                     if not (_et == "pull_request" and _issue_num == _pr_self_num):
                         return _norm_issue_id(issue)
-                # 4.3 issues 列表取最大（GitHub API 无此字段，GitCode 有则同规则）
-                issue = _max_issue_from_issues(data.get("issues"), exclude_num=_pr_self_num)
-                if issue:
-                    return issue
-                # 4.4 平台关联端点：载荷 issues 为空、PR 详情也不回显关联，
-                # GitCode 的关联数据只在这条端点（/pulls/{n}/issues）。漏读会让
-                # 已关联 issue 的 PR 解析不出编号，推送事件进不了主流程。
-                issue = _max_issue_from_issues(
-                    _c.pr_linked_issues(pr_number), exclude_num=_pr_self_num)
-                if issue:
-                    return issue
+                # 4.3 正文/commit 声明式引用（唯一命中）
+                _detail_refs = _declarative_issue_refs(
+                    _pr_body_commit_texts(data, data, data),
+                    exclude_num=_pr_self_num)
+                if len(_detail_refs) == 1:
+                    return _detail_refs[0]
+                if len(_detail_refs) > 1:
+                    log.warning(f"Pipeline: PR detail body has multiple Issue references, "
+                                f"not adopted (repo={repo_key or repo_path} "
+                                f"pr_number={_pr_self_num or pr_number} "
+                                f"candidates={','.join(_detail_refs)} "
+                                f"reason=multiple_candidates)")
+                # 4.4 PR 详情 issues 同为背景引用，不参与关联判定
+                _detail_candidates = _linked_issue_candidates(
+                    data.get("issues"), exclude_num=_pr_self_num)
+                if _detail_candidates:
+                    log.warning(f"Pipeline: PR detail issues are background references, "
+                                f"not adopted (repo={repo_key or repo_path} "
+                                f"pr_number={_pr_self_num or pr_number} "
+                                f"candidates={','.join(_detail_candidates)} "
+                                f"reason=background_reference)")
+                # 4.5 平台关联端点：载荷/详情不回显关联时，关联数据只在这条端点
+                # （GitCode /pulls/{n}/issues）。仅唯一命中采用；多候选无法区分。
+                _linked_items = _c.pr_linked_issues(pr_number)
+                _linked = _linked_issue_candidates(
+                    _linked_items, exclude_num=_pr_self_num)
+                if len(_linked) == 1:
+                    return _linked[0]
+                if len(_linked) > 1:
+                    log.warning(f"Pipeline: PR linked-issue endpoint returns multiple "
+                                f"candidates, not adopted (repo={repo_key or repo_path} "
+                                f"pr_number={_pr_self_num or pr_number} "
+                                f"candidates={','.join(_linked)} "
+                                f"reason=multiple_candidates)")
             except Exception:
                 return ""
     return ""
@@ -6049,7 +6158,8 @@ def _stage_route(Repo=None, _act3=None, _al3=None, _allow_sre=None, _asg=None, _
     if event_type == "pull_request_merged" and agent_type == "sre":
         # 与 1606 行路由处一致的 PR 感知解析链：merge payload 的 object_attributes.iid
         # 是 PR 号，resolve_issue_id 会跳过（其 docstring 自警告此陷阱）→ 必须先用
-        # resolve_pr_issue_id（title #N / 分支 issue-N / issues 列表 / PR 详情 API 兜底）。
+        # resolve_pr_issue_id（title #N / 分支 issue-N / 正文/commit 声明式引用 /
+        # PR 详情与平台关联端点唯一命中）。
         try:
             from src.domains.mgmt.public import get_repo_token_with_refresh  # 跨域走 owner public
             _sre_api_token = get_repo_token_with_refresh(repo_key) or ""
@@ -6414,7 +6524,7 @@ def _stage_dispatch(_default_skill=None, _defaults=None, _defaults_path=None, _e
     # 4. 查找 Agent 配置（backend + skill），找不到则不处理
     payload = evt.get("payload", {})
     if event_type in PR_EVENT_TYPES:
-        # PR 类事件：仅用 resolve_pr_issue_id（title/分支/issues 列表/PR 详情 API）。
+        # PR 类事件：仅用 resolve_pr_issue_id（title/分支/正文/PR 详情/关联端点唯一命中）。
         # 不用 resolve_issue_id——GitCode MR payload 的 object_attributes.iid 是 PR 号，
         # 会误当 issue_id（_is_pr_payload 只识别带 pull_request/issues 键的 payload）；
         # Note Hook 的 iid 是评论 id（Issue #5468 A/B）。
@@ -7130,7 +7240,7 @@ def _stage_dispatch_3(COMMENT_DISPATCH_IDEMPOTENT_REASON=None, EXEC_MODE_DIRECT=
         log.info(f"Pipeline (plugin broadcast): engine_id=0 pool_tag={agent_type} pool_engine_ids={_pool_engine_ids} seq={seq}")
         if _be and seq > 0 and (skill_name or _is_scene_recommend):
             # local-claimer 设计：场景绑定 → 'scene'（#253 硬约束，全灭不降级）；
-            # 智能推荐的 opencode 限定是系统自动选择 → 'auto'（全灭可降级放行）
+            # 智能推荐的 opencode 限定是系统自动选择 → 'auto'（全灭时同样诚实失败）
             # Issue #3790：门禁上抛的来源优先（scene_missing 不得被改写为 scene）
             _pes = _pool_source or ("auto" if _is_scene_recommend else "scene")
             _enqueue_pipeline_task(repo_key, seq, agent_type, _be, skill_name, evt,
@@ -11688,40 +11798,46 @@ def _is_native_issue_ident(value) -> bool:
     供既有调用点与测试锚使用，禁止在此复制判据。"""
     return is_native_issue_ident(value)
 
-def _max_issue_from_issues(issues, exclude_num: str = "") -> str:
-    """Issue #680: issues 关联列表取编号最大（原"取第一个"会误取正文背景引用的旧 issue）。
+def _linked_issue_candidates(issues, exclude_num: str = "") -> list:
+    """issues 列表中的候选 Issue 编号（去重保序）。
 
-    GitCode pull_request_* payload 的 issues 列表同时含闭环目标与背景引用（如
-    [#282, #274]），第一个未必是闭环目标；编号最大者为最新闭环目标。
     exclude_num：PR 自身编号（issues 列表里可能混入 PR 号，跳过）。
     非数字的 exclude_num（Issue #528 已证实存在 non-numeric pr_number）安全跳过，不抛异常。
     """
     _excl = str(exclude_num or "").strip().lstrip("#")
     _exclude_n = int(_excl) if _excl.isdigit() else None
-    best = 0
+    out = []
     if isinstance(issues, list):
         for it in issues:
             if not isinstance(it, dict):
                 continue
-            norm = _norm_issue_id(it.get("number", it.get("iid", "")))
-            if not norm:
+            # GitCode Note Hook 的 number 可能显式为 null，需回退 iid（Issue #6570 同类）
+            norm = _norm_issue_id(it.get("number") or it.get("iid", ""))
+            if not norm or norm in out:
                 continue
-            n = int(norm.lstrip("#"))
-            if _exclude_n is not None and n == _exclude_n:
+            if _exclude_n is not None and int(norm.lstrip("#")) == _exclude_n:
                 continue
-            if n > best:
-                best = n
-    return f"#{best}" if best else ""
+            out.append(norm)
+    return out
+
+
+def _sole_linked_issue(issues, exclude_num: str = "") -> str:
+    """Issue #6944：候选唯一时才返回编号；零个或多个候选一律返回空串。
+
+    `issues` 列表混有正文背景引用，多候选无法区分闭环目标，不能按编号大小猜。
+    """
+    candidates = _linked_issue_candidates(issues, exclude_num=exclude_num)
+    return candidates[0] if len(candidates) == 1 else ""
 
 def _resolve_event_issue_id(evt: dict, repo_key: str, api_token: str = "") -> str:
     """Issue #680: 事件级 issue_id 统一解析入口（每事件只解析一次）。
 
     背景：原 7 处调用点各自调 resolve_pr_issue_id / resolve_issue_id，带 token
-    与不带 token 的口径分裂（issues 列表"取第一个"时不同调用点可能解析出不同
+    与不带 token 的口径分裂（旧 issues 列表启发式在不同调用点可能解析出不同
     issue），导致场景校验与 SRE 推进用的编号不一致。本入口把结果挂在
     evt["_resolved_issue_id"]，全链复用同一值：
 
-    - PR 类事件：resolve_pr_issue_id（分支 → 标题 → issues 最大 → PR 详情 API）→ resolve_issue_id 兜底
+    - PR 类事件：resolve_pr_issue_id（分支 → 标题 → 正文/commit → PR 详情/关联端点唯一命中）→ resolve_issue_id 兜底
     - Issue 类/其它事件：resolve_issue_id（object_attributes/issue_number 等）
     - 最终兜底 evt["issue_id"]（归一化层已解析的值）
 

@@ -3407,9 +3407,16 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "",
         if not _gate:
             return False
         from src.domains.runtime.engine.takeover import terminate_for_requeue_safe
-        terminate_for_requeue_safe(task_id, reason="no_progress_requeue",
-                                   actor="scheduler/no_progress",
-                                   expected_started_at=started_at)
+        _terminate_out = terminate_for_requeue_safe(
+            task_id, reason="no_progress_requeue",
+            actor="scheduler/no_progress",
+            expected_started_at=started_at)
+        # Issue #7006：重签失败必须可见——token_reissued=False 时记录快照清空结果，
+        # 供上游确认本次回炉后执行侧会自愈补签，或在不带废 token 起跑时由 runtime_blocked 归因。
+        if _terminate_out.get("token_reissued") is False:
+            log.warning(f"no_progress: task {task_id} requeue reissue failed; "
+                        f"token_snapshot={_terminate_out.get('token_snapshot') or 'unknown'}, "
+                        "next execution self-heals via env sync or fails fast")
         (_p_evt_seq, _p_errors, _p_rt_id, _p_pool_tag, _p_pool_agent_type, _p_agent_type,
          _p_repo_key, _p_issue_id, _p_skill, _p_skill_id, _p_skill_files, _p_cwd,
          _p_env_extra) = _snapshot
