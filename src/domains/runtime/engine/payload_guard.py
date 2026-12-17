@@ -222,6 +222,9 @@ def _shell_normalize(text: str | None) -> str:
 # 期拼出的内容不可知，出现在承载敏感词元的同一个 shell 词内即按命中处理（fail-closed）。
 _OPAQUE_SHELL_RE = re.compile(
     r"\$\(|`|\$\{|(?:\{[^{}\s]*,[^{}\s]*\}|\{[^{}\s]*\.\.[^{}\s]*\})")
+# glob 元字符在运行期按文件系统展开，静态阶段无法得知它会拼出哪个词；与敏感根落在
+# 同一个词时同样按命中处理，否则 `/app/conf*igs` 这类等价形态仍可绕过路径规则。
+_GLOB_META_RE = re.compile(r"[*?\[]")
 _SENSITIVE_ROOT_TOKEN_RE = re.compile(
     r"/app(?![A-Za-z0-9_])|/etc/grape|/root/\.dsh|/root/\.ssh/id_")
 # 回显词族被命令替换/参数展开拆开时，词元只剩单字；这些字单独出现不足以判回显，
@@ -734,9 +737,10 @@ def _echo_intent(norm: str, sensitive_path_hit: bool) -> bool:
 
 def _opaque_sensitive_path(norm: str) -> bool:
     # 敏感根与不可静态求值的构造落在同一个 shell 词内：运行期拼出的段可能是敏感目录。
-    if not _OPAQUE_SHELL_RE.search(norm):
+    if not _OPAQUE_SHELL_RE.search(norm) and not _GLOB_META_RE.search(norm):
         return False
-    return any(_SENSITIVE_ROOT_TOKEN_RE.search(tok) and _OPAQUE_SHELL_RE.search(tok)
+    return any(_SENSITIVE_ROOT_TOKEN_RE.search(tok)
+               and (_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok))
                for tok in norm.split())
 
 
