@@ -6,7 +6,8 @@
 #   & ([scriptblock]::Create((irm https://<grape主控>/api/runtime/install.ps1))) -Token <rta_...> -Server https://<grape主控>
 #
 # 流程：
-#   1. 从主控公开端点下载运行包 grape-worker.tar.gz（无需鉴权，包内无敏感信息）
+#   1. 从主控公开端点下载运行包 grape-worker.tar.gz（无需鉴权，包内无敏感信息；
+#      Issue #4428：请求 ?os=windows 取 Windows 变体，剥离 Linux 双架构 Python 运行时）
 #   2. 解压到用户目录（默认 $HOME\grape，-Dir 可改）
 #   3. 建 venv + 安装最小依赖
 #   4. 写入接入配置（凭据 token + 主系统地址）
@@ -197,7 +198,9 @@ if (-not $Py) {
 }
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
-$PkgUrl = "$Server/api/runtime/grape-worker.tar.gz"
+# Issue #4428：Windows 变体不含 python-<arch>/（Linux ELF 解释器在 Windows 不可用），
+# 下载体积显著下降，包内无 symlink 成员，避免 bsdtar 在 Windows 无符号链接特权下报错。
+$PkgUrl = "$Server/api/runtime/grape-worker.tar.gz?os=windows"
 $TmpPkg = Join-Path $env:TEMP "grape-worker-$(Get-Random).tar.gz"
 Log "Downloading package: $PkgUrl"
 try {

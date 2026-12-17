@@ -4423,13 +4423,18 @@ def runtime_install_latest(credential_id: int = Depends(_require_credential)):
 
 
 @router.get("/grape-worker.tar.gz")
-def runtime_worker_package_public():
+def runtime_worker_package_public(
+    os_name: str | None = Query(None, alias="os", description="目标平台，如 windows；缺省=linux 双架构"),
+    arch: str | None = Query(None, description="目标架构（可选，Linux 仍双架构捆绑）"),
+):
     """公开下发 Worker 绿色安装包 tar.gz（无需鉴权）。
 
     包内仅含 worker 运行代码（无任何敏感信息，凭据由安装命令 --token 注入），
     供「凭据申请页一键安装命令」直接 curl 下载：
       curl -fsSL <server>/api/runtime/grape-worker.tar.gz -o grape-worker.tar.gz
     首次请求动态打包 + 缓存（代码变更自动重建，见 src/worker_package.py）。
+    Issue #4428：``?os=windows`` 取 Windows 变体（剥离 Linux 双架构 Python 运行时），
+    无参保持 Linux 双架构原行为。
 
     并发限制：同时下载不超过 PKG_DOWNLOAD_MAX_CONCURRENT（默认 3），
     超出返回 429 让 worker 重试。
@@ -4444,9 +4449,9 @@ def runtime_worker_package_public():
         _pkg_download_count += 1
     try:
         from fastapi.responses import FileResponse, Response
-        from src.kernel.worker_package import build_package
+        from src.kernel.worker_package import build_package, normalize_variant
         try:
-            pkg = build_package()
+            pkg = build_package(platform=normalize_variant(os_name))
         except Exception as e:
             raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
         if not pkg or not os.path.isfile(pkg):
@@ -4469,16 +4474,21 @@ def runtime_worker_package_public():
 
 
 @router.get("/install/package")
-def runtime_install_package(credential_id: int = Depends(_require_credential)):
+def runtime_install_package(
+    credential_id: int = Depends(_require_credential),
+    os_name: str | None = Query(None, alias="os", description="目标平台，如 windows；缺省=linux 双架构"),
+    arch: str | None = Query(None, description="目标架构（可选，Linux 仍双架构捆绑）"),
+):
     """下发 Worker 安装包 tar.gz（rta_ 鉴权，首次请求动态打包 + 缓存）。
 
     见 worker-server-delivery-design.md §2.1。用法（安装脚本内部调用）：
       curl -fsSL -H "Authorization: Bearer <rta_...>" <server>/api/runtime/install/package
+    Issue #4428：``?os=windows`` 取 Windows 变体（剥离 Linux 双架构 Python 运行时）。
     """
     from fastapi.responses import FileResponse
-    from src.kernel.worker_package import build_package
+    from src.kernel.worker_package import build_package, normalize_variant
     try:
-        pkg = build_package()
+        pkg = build_package(platform=normalize_variant(os_name))
     except Exception as e:
         raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
     if not pkg or not os.path.isfile(pkg):

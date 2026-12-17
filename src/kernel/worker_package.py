@@ -189,8 +189,8 @@ def _crossproc_lock():
         os.close(_fd)
 
 
-def _cleanup_stale_tmp() -> None:
-    """删除非当前进程遗留的临时包（`<PKG_PATH>.tmp.<pid>`）。
+def _cleanup_stale_tmp(pkg_path: str = PKG_PATH) -> None:
+    """删除非当前进程遗留的临时包（`<pkg_path>.tmp.<pid>`）。
 
     构建异常（wheels 下载失败/磁盘满/进程被杀）可能在缓存目录留下临时文件；
     每次构建入口（已在跨进程锁内）顺带清理其它 pid 的残留，避免无限累积。
@@ -199,8 +199,8 @@ def _cleanup_stale_tmp() -> None:
         names = os.listdir(CACHE_DIR)
     except OSError:
         return
-    prefix = os.path.basename(f"{PKG_PATH}.tmp.")
-    keep = f"{PKG_PATH}.tmp.{os.getpid()}"
+    prefix = os.path.basename(f"{pkg_path}.tmp.")
+    keep = f"{pkg_path}.tmp.{os.getpid()}"
     for name in names:
         if not name.startswith(prefix):
             continue
@@ -948,16 +948,67 @@ def _wheels_fingerprint() -> str:
     return h.hexdigest()[:8]
 
 
+#: 安装包按目标平台裁剪的变体（Issue #4428）。Linux 默认变体保持双架构 Python
+#: 捆绑；Windows 变体剥离 python-<arch>/ 与由此产生的 symlink 成员（Windows 走
+#: 宿主 Python + wheels，Linux ELF 解释器不可用）。
+_VARIANT_DEFAULT = "linux"
+
+
+def normalize_variant(platform: str | None) -> str:
+    """把请求平台归一为打包变体（空/未知 → 默认 Linux 双架构）。"""
+    p = (platform or "").strip().lower()
+    if p in ("windows", "win", "win32", "win64", "win_amd64", "windows_amd64"):
+        return "windows"
+    return _VARIANT_DEFAULT
+
+
+def _bundles_pythons(variant: str) -> bool:
+    """该变体是否捆绑 Linux standalone Python（仅 Windows 变体剥离）。"""
+    return variant != "windows"
+
+
+def _variant_artifact(variant: str) -> tuple[str, str]:
+    """变体对应的缓存包与 VERSION 锚点。
+
+    默认 Linux 变体沿用既有的 PKG_PATH/VERSION_PATH（存量缓存与预热链路不变）；
+    其它变体各自独立文件，防止两个变体互相覆盖缓存。
+    """
+    if variant == _VARIANT_DEFAULT:
+        return PKG_PATH, VERSION_PATH
+    return (os.path.join(CACHE_DIR, f"grape-worker-{variant}.tar.gz"),
+            os.path.join(CACHE_DIR, f"VERSION-{variant}"))
+
+
+def _bundle_py_version(pythons: dict[str, str]) -> str:
+    """包内解释器版本（取最高，如 "3.12"）；无内置解释器返回空串（按构建机版本）。"""
+    import re as _re
+    _vers = []
+    for py_root in pythons.values():
+        _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
+        if _m:
+            _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
+    return ".".join(str(x) for x in max(_vers)) if _vers else ""
+
+
+def _package_version_for(variant: str, force: bool = False) -> str:
+    """按变体取包版本；默认变体走 ``package_version``（保持单参调用契约）。"""
+    if variant == _VARIANT_DEFAULT:
+        return package_version(force=force)
+    return package_version(force=force, variant=variant)
+
+
 _cached_package_version = ""
 _cached_package_version_ts = 0.0
 _PACKAGE_VERSION_TTL = float(os.environ.get("PACKAGE_VERSION_TTL", "60"))
 
 
-def package_version(force: bool = False) -> str:
+def package_version(force: bool = False, *, variant: str = _VARIANT_DEFAULT) -> str:
     """当前包版本：git commit/manifest 指纹 + wheels 指纹 + 内置 python 指纹。
 
     带 TTL 缓存：心跳高频调用（默认 15s 间隔），但版本变更频率远低于此，
     缓存 60s 可避免 95%+ 的重复 git 子进程 + manifest 扫描开销。
+    仅默认 Linux 变体使用 TTL 缓存；变体按各自内容独立成串（Windows 无 python
+    指纹，改由变体名区分，避免与 Linux 包互相命中缓存）。
 
     force=True 绕过 TTL 缓存强制重算：打包重建路径专用（QA R1）——
     _find_pythons() 可能刚补装了缺失架构，TTL 缓存窗口内会返回补装前的
@@ -966,7 +1017,8 @@ def package_version(force: bool = False) -> str:
     import time
     global _cached_package_version, _cached_package_version_ts
     _now = time.monotonic()
-    if not force and _cached_package_version and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
+    if variant == _VARIANT_DEFAULT and not force and _cached_package_version \
+            and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
         return _cached_package_version
     base = ""
     try:
@@ -982,10 +1034,14 @@ def package_version(force: bool = False) -> str:
     if not base:
         base = "h-" + _manifest_version()
     # 只用无副作用的扫描（心跳热路径不触发 uv 安装；安装补齐仅在 build_package 重建路径）
-    py = _pythons_fingerprint(_scan_pythons())
-    ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
-    _cached_package_version = ver
-    _cached_package_version_ts = _now
+    if _bundles_pythons(variant):
+        py = _pythons_fingerprint(_scan_pythons())
+        ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
+    else:
+        ver = f"{base}-w{_wheels_fingerprint()}-{variant}"
+    if variant == _VARIANT_DEFAULT:
+        _cached_package_version = ver
+        _cached_package_version_ts = _now
     return ver
 
 
@@ -1096,7 +1152,7 @@ def ensure_package_ready():
     threading.Thread(target=_build_async, daemon=True, name="worker-pkg-prebuild").start()
 
 
-def _cached_pkg_code_version() -> str:
+def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
     """读取缓存包内实际戳的 VERSION（读失败返回空串）。
 
     事故复盘（2026-10-15 / 2026-10-18）：升级窗口期旧进程在 TTL 缓存窗口内打包，
@@ -1107,7 +1163,7 @@ def _cached_pkg_code_version() -> str:
     """
     try:
         import gzip
-        with tarfile.open(PKG_PATH, "r:gz") as tar:
+        with tarfile.open(pkg_path, "r:gz") as tar:
             member = tar.extractfile("grape-worker/VERSION")
             if member is None:
                 return ""
@@ -1150,66 +1206,68 @@ def assert_worker_import_coverage(manifest=None) -> None:
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
 
 
-def build_package(*, validate_manifest: bool = True) -> str:
+def build_package(*, validate_manifest: bool = True, platform: str | None = None) -> str:
     """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
 
     ``validate_manifest``：Issue #4887 打包期导入冒烟是否启用。仅对默认
     ``MANIFEST`` 生效——调用方/测试临时替换为最小清单（如仅 ``pyproject.toml``）
     时不按默认清单校验，避免误伤既有最小包构建用例；需要显式关闭时传 False。
+
+    ``platform``：目标平台（Issue #4428）。空值保持默认 Linux 双架构包；
+    ``windows`` 变体剥离 python-<arch>/ 目录及其 symlink 成员（Windows 走宿主
+    Python + wheels），各变体独立缓存。``arch`` 仅用于选变体，Linux 仍双架构捆绑。
     """
+    variant = normalize_variant(platform)
+    bundles_py = _bundles_pythons(variant)
+    pkg_path, version_path = _variant_artifact(variant)
     with _build_lock, _crossproc_lock():
         # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
         if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
             assert_worker_import_coverage()
         os.makedirs(CACHE_DIR, exist_ok=True)
-        ver = package_version()
+        ver = _package_version_for(variant)
         cur = ""
         try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
+            with open(version_path, encoding="utf-8") as f:
                 cur = f.read().strip()
         except Exception:
             pass
-        if os.path.isfile(PKG_PATH) and cur == ver:
+        if os.path.isfile(pkg_path) and cur == ver:
             # 第二道防线：缓存记录虽匹配，但包内 VERSION 戳可能是升级窗口期
             # 旧进程打出的旧值（见 _cached_pkg_code_version 事故复盘）——不一致即废弃重建
-            _stamp = _cached_pkg_code_version()
+            _stamp = _cached_pkg_code_version(pkg_path)
             if _stamp and _stamp != _compute_worker_code_version():
                 log.warning(
                     f"worker_package: cached package stamp mismatch "
                     f"(pkg={_stamp}, code={_compute_worker_code_version()}), rebuilding"
                 )
             else:
-                return PKG_PATH
+                return pkg_path
 
         # 重建路径：先确保解释器就绪（可能现场 uv 补齐缺失架构），
         # 再强制重算版本（force=True 绕过 TTL 缓存，QA R1——_find_pythons 刚补装的
         # 架构不在缓存指纹里，必须重扫才能保证指纹与包内容一致）
-        pythons = _find_pythons()
-        ver = package_version(force=True)
+        pythons = _find_pythons() if bundles_py else {}
+        ver = _package_version_for(variant, force=True)
 
         # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断
-        tmp = f"{PKG_PATH}.tmp.{os.getpid()}"
-        _cleanup_stale_tmp()
+        tmp = f"{pkg_path}.tmp.{os.getpid()}"
+        _cleanup_stale_tmp(pkg_path)
         members: list = []  # ("arc", bytes) 小文件 / ("arc", path, "path") 大文件流式
         # 内置 Python>=3.10 standalone（按架构分目录，Issue #515；无则靠系统 Python）
         # 依赖 wheels：按 bundle python 版本下载（匹配离线安装）；无 bundle 时按构建机。
         # 多架构版本不一致时取最高版本（双架构通常 uv 同请求安装、版本一致）。
-        py_ver = ""
-        if pythons:
-            import re as _re
-            _vers = []
-            for py_root in pythons.values():
-                _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
-                if _m:
-                    _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
-            if _vers:
-                py_ver = ".".join(str(x) for x in max(_vers))
+        # Windows 变体不捆绑解释器，但仍按构建机的 standalone 版本选 wheels（与 Linux
+        # 变体共用 WHEELS_DIR，版本口径一致才不致反复全量重下）。
+        py_ver = _bundle_py_version(pythons if bundles_py else _scan_pythons())
         whl_dir = _ensure_wheels(py_ver)
         _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
         if pythons:
             log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
-        else:
+        elif bundles_py:
             log.warning("worker_package: no python to bundle (system python required on worker)")
+        else:
+            log.info(f"worker_package: {variant} variant bundles no python (host python + wheels)")
         try:
             with tarfile.open(tmp, "w:gz") as tar:
                 # MANIFEST 存在目录/文件重叠（如 src/domains/ 与 src/domains/runtime/engine/），
@@ -1281,7 +1339,7 @@ def build_package(*, validate_manifest: bool = True) -> str:
                         except Exception as e:
                             log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
                 _write_sha256sums(tar, members)
-            os.replace(tmp, PKG_PATH)
+            os.replace(tmp, pkg_path)
         except BaseException:
             # 构建失败/中断时清掉本次临时包，避免残留半截 gzip 污染缓存目录
             try:
@@ -1289,6 +1347,6 @@ def build_package(*, validate_manifest: bool = True) -> str:
             except OSError:
                 pass
             raise
-        with open(VERSION_PATH, "w", encoding="utf-8") as f:
+        with open(version_path, "w", encoding="utf-8") as f:
             f.write(ver)
-        return PKG_PATH
+        return pkg_path
