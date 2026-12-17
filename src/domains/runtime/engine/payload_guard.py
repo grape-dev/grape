@@ -1128,6 +1128,10 @@ _BRACE_RE = re.compile(r"\{([^{}]*)\}")
 # 不可静态求值（fail-closed）——既避免按载荷作者给的区间/组合数物化拖垮 worker，
 # 也避免截断后漏掉上限之外的敏感候选。
 _MAX_BRACE_CANDIDATES = 256
+# 数字区间端点的位数上界：int() 对超长 digit 串的转换会抛 ValueError，故在解析前
+# 先按位数拦截；超过一个 64 位整数宽度的端点不可能是可枚举区间，按不可静态求值
+# fail-closed（返回空表，由 _brace_expand 转成 None）。
+_MAX_BRACE_RANGE_DIGITS = 18
 
 
 def _brace_alternatives(body: str) -> list[str] | None:
@@ -1136,6 +1140,9 @@ def _brace_alternatives(body: str) -> list[str] | None:
     m = re.fullmatch(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?", body)
     if not m:
         return None
+    if any(g is not None and len(g.lstrip("-")) > _MAX_BRACE_RANGE_DIGITS
+           for g in m.groups()):
+        return []
     start, end = int(m.group(1)), int(m.group(2))
     step = int(m.group(3) or (1 if end >= start else -1))
     if step == 0 or (end >= start and step < 0) or (end < start and step > 0):
@@ -1148,25 +1155,34 @@ def _brace_alternatives(body: str) -> list[str] | None:
 
 def _brace_expand(text: str) -> list[str] | None:
     # brace 展开在命令执行前拼出多个等价词：`/etc/{grape,foo}` 的两个候选都要参与
-    # 敏感路径判定，不能把大括号当成普通字面段漏过去。超过候选上界返回 None，
-    # 由调用方按不可静态求值 fail-closed 处理，而不是保留被截断的部分候选集。
-    m = _BRACE_RE.search(text)
-    if not m:
-        return [text]
-    alternatives = _brace_alternatives(m.group(1))
-    if alternatives is None:
-        return [text]
-    if not alternatives or len(alternatives) > _MAX_BRACE_CANDIDATES:
-        return None
+    # 敏感路径判定，不能把大括号当成普通字面段漏过去。用显式栈展开而不是按组递归，
+    # 组数只增加迭代次数、不增加调用深度。待展开形超过候选上界即说明最终候选必然
+    # 超限，直接返回 None，由调用方按不可静态求值 fail-closed 处理，而不是保留被
+    # 截断的部分候选集。
     out: list[str] = []
-    for alt in alternatives:
-        expanded = _brace_expand(text[:m.start()] + alt + text[m.end():])
-        if expanded is None:
-            return None
-        for item in expanded:
-            out.append(item)
+    pending = [text]
+    while pending:
+        current = pending.pop()
+        m = _BRACE_RE.search(current)
+        if not m:
+            out.append(current)
             if len(out) > _MAX_BRACE_CANDIDATES:
                 return None
+            continue
+        alternatives = _brace_alternatives(m.group(1))
+        if alternatives is None:
+            # 不是区间/列表：大括号按字面保留，不再展开其后的组。
+            out.append(current)
+            if len(out) > _MAX_BRACE_CANDIDATES:
+                return None
+            continue
+        if not alternatives or len(alternatives) > _MAX_BRACE_CANDIDATES:
+            return None
+        head, tail = current[:m.start()], current[m.end():]
+        for alt in reversed(alternatives):
+            pending.append(head + alt + tail)
+        if len(pending) > _MAX_BRACE_CANDIDATES:
+            return None
     return out
 
 
@@ -1211,17 +1227,17 @@ def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
         if total > _MAX_BRACE_CANDIDATES:
             # 组合数超限即按命中处理：截断会丢掉上限之后的组合（第 301 项可能是敏感路径）。
             return True
-    joined_forms: list[str] = []
-    if all(len(c) == 1 for c in candidates):
-        joined_forms = ["".join(c[0] for c in candidates)]
-    else:
-        def _combine(idx: int, prefix: str) -> None:
-            if idx == len(candidates):
-                joined_forms.append(prefix)
-                return
-            for part in candidates[idx]:
-                _combine(idx + 1, prefix + part)
-        _combine(0, "")
+    # 逐 token 累积组合而不是按下标递归：token 数只增加迭代次数、不增加调用深度。
+    # total 已保证不超过上界，故组合表规模有界；单候选 token 直接追加到每个组合，
+    # 只有多候选 token 才复制列表，避免按最终长度反复整体拼接。
+    forms: list[list[str]] = [[]]
+    for parts in candidates:
+        if len(parts) == 1:
+            for form in forms:
+                form.append(parts[0])
+            continue
+        forms = [form + [part] for form in forms for part in parts]
+    joined_forms = ["".join(form) for form in forms]
     return any(_constructed_path_hit(joined)
                or _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined))
                for joined in joined_forms)
