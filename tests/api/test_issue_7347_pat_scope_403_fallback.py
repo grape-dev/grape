@@ -205,3 +205,87 @@ def test_form_channel_retries_once(monkeypatch):
     assert out == {"id": 1}
     assert len(fake.calls) == 2
     assert fake.calls[1].endswith(_OAUTH)
+
+
+# ---------- ④ 非 gitcode provider：行为零变化（机检守卫） ----------
+#
+# github / gitee / gitlab 各有独立传输层（repo_manager._github_req_with_headers /
+# providers/gitee.request / providers/gitlab.request），本次改动只接在 gitcode 的两个
+# 通道上。以下用例把「行为与改动前完全一致」钉成断言，而不是靠口头保证：
+#   - 备用令牌绝不被调用；
+#   - 403 错误体（status_code + detail 全字段）与传普通 str 令牌时逐字段相同；
+#   - provider 收到的 token 与普通 str 等值（str 子类对传输层完全透明）。
+
+_PROVIDERS = ("github", "gitee", "gitlab")
+
+
+def _capture_provider(monkeypatch, provider, status, message):
+    """替换 provider.request：记录收到的 token，并按指定上游错误抛出。"""
+    import src.api.git_repo_api as gra
+    mod = gra._provider_module(provider)
+    seen = {}
+
+    def _req(method, url, token, body=None):
+        seen["token"] = token
+        raise UpstreamAPIError(method, url, status, message)
+
+    monkeypatch.setattr(mod, "request", _req)
+    return seen
+
+
+def _call_and_capture_detail(gra, provider, token):
+    from fastapi import HTTPException
+    try:
+        gra._vcs_req(provider, "GET",
+                     f"https://{provider}.example/api/v5/repos/o/r/issues/8/comments",
+                     token)
+    except HTTPException as e:
+        return e.status_code, e.detail
+    raise AssertionError("expected HTTPException")
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+def test_non_gitcode_provider_403_unchanged_and_never_uses_fallback(monkeypatch, provider):
+    import src.api.git_repo_api as gra
+    calls = []
+    tok_with_alt = deps.UserToken(
+        _PAT, credential_kind="pat",
+        pat_fallback=lambda: (calls.append(1), _OAUTH)[1])
+
+    seen = _capture_provider(monkeypatch, provider, 403, _ACCESS_DENIED)
+    got_status, got_detail = _call_and_capture_detail(gra, provider, tok_with_alt)
+    assert calls == [], "非 gitcode provider 不得触发 OAuth 回落"
+    assert seen["token"] == _PAT
+    assert isinstance(seen["token"], str)
+
+    # 同一上游错误、普通 str 令牌 → 错误体必须逐字段相同
+    seen_plain = _capture_provider(monkeypatch, provider, 403, _ACCESS_DENIED)
+    plain_status, plain_detail = _call_and_capture_detail(gra, provider, _PAT)
+    assert seen_plain["token"] == _PAT
+    assert (got_status, got_detail) == (plain_status, plain_detail)
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+def test_non_gitcode_provider_token_is_str_transparent(monkeypatch, provider):
+    """传输层对令牌做的操作（拼接/quote/长度/相等/hash/编码）在 str 子类上结果一致。"""
+    import urllib.parse as _up
+    tok = deps.UserToken("a b/c+d", credential_kind="pat", pat_fallback=lambda: _OAUTH)
+    raw = "a b/c+d"
+    assert tok == raw and hash(tok) == hash(raw)
+    assert len(tok) == len(raw) and tok.encode() == raw.encode()
+    assert f"Bearer {tok}" == f"Bearer {raw}"
+    assert _up.quote(tok, safe="") == _up.quote(raw, safe="")
+    assert str(tok) == raw and tok.strip() == raw.strip()
+
+
+# ---------- ⑤ 解析入口：其它 provider 令牌仍按原优先级返回 ----------
+
+def test_github_pat_still_resolved_first_but_marked(monkeypatch):
+    """github 也走同一解析函数：优先级不变（PAT 先），只是多了随行标注，传输层不消费。"""
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_credential",
+                        lambda uid, provider, kind=None: {"token": _PAT})
+    monkeypatch.setattr(deps, "_get_oauth_token_from_identity",
+                        lambda username, provider: _OAUTH)
+    tok = deps.get_user_token_for("bob", user_id="7", provider="github")
+    assert str(tok) == _PAT                      # 解析结果与改动前一致
+    assert getattr(tok, "credential_kind", "") == "pat"
