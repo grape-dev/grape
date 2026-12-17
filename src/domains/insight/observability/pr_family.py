@@ -19,17 +19,17 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-
-from src.kernel.config import log
 
 #: 在途 PR 年龄告警阈值（小时）。
 DEFAULT_AGE_HOURS = 24.0
 #: 晋升 PR 单列告警阈值（小时）。
 DEFAULT_PROMOTION_AGE_HOURS = 24.0
-#: 生命周期扫描存在期（天）：比阈值长一个量级即可，覆盖「最顽固 PR」不掉出窗口。
-PRESENCE_DAYS = 30.0
+#: 晋升 PR 的合入目标（dev-* 同步分支 → dev）。
+PROMOTION_BASE = "dev"
+#: 晋升 PR 的 head 前缀（dev-* 同步分支）。
+PROMOTION_HEAD_PREFIX = "dev-"
 
 # 阻塞码（告警明细与表列共用；缺字段 → 不出现该码）。
 BLOCK_REVIEWERS = "reviewers_not_assigned"
@@ -168,14 +168,12 @@ def _blocking_codes(mergeable, approval_passed, reviewers,
 
 def _scan_open_prs(repo_keys: List[str], now: datetime,
                    threshold_hours: float) -> List[Dict[str, Any]]:
-    """在途 PR 内部行（含归并所需的全部内部字段；终态 PR 不进表）。"""
+    """在途 PR 内部行（含归并所需的全部内部字段；终态 PR 不进表）。
+
+    取数异常直接上抛：调用方据此返回 500，不能把「扫描坏了」降级成健康空表。
+    """
     from src.domains.runtime.public import pr_lifecycle_rows_any
-    since_day = (now - timedelta(days=PRESENCE_DAYS)).strftime("%Y-%m-%d")
-    try:
-        raw = pr_lifecycle_rows_any(repo_keys, since_day)
-    except Exception as e:
-        log.warning(f"pr_family lifecycle scan failed: {e}")
-        return []
+    raw = pr_lifecycle_rows_any(repo_keys)
 
     parsed: List[tuple] = []
     for repo_key, event_type, created_at, payload_raw, issue_id in raw:
@@ -264,6 +262,17 @@ def _attach_parents(rows: List[Dict[str, Any]]) -> None:
         parent["is_parent"] = True
 
 
+def _is_promotion(r: Dict[str, Any]) -> bool:
+    """晋升 PR：dev-* 同步分支合入 dev。
+
+    base 是判据：只凭「head 被其它在途 PR 当作 base」会把普通特性栈的栈顶也标成晋升；
+    补上 base=dev 后，无子 PR 的 dev-*→dev 同步 PR 仍能单列。
+    """
+    if str(r.get("base") or "").strip() != PROMOTION_BASE:
+        return False
+    return bool(r.get("is_parent")) or str(r.get("head") or "").startswith(PROMOTION_HEAD_PREFIX)
+
+
 def _display_row(r: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: r.get(k) for k in COLUMNS}
     out["parent_pr"] = r.get("parent_pr") or ""
@@ -276,8 +285,8 @@ def patrol(user: Dict[str, Any], repo: str = "",
            promotion_age_hours: Optional[float] = None) -> Dict[str, Any]:
     """错误族 PR 滞留巡检（只读）。返回 rows / promotions / alerts / columns。
 
-    rows：全部在途 PR（含父与子）；promotions：被其它在途 PR 当作 base 出口的
-    晋升 PR 单列；alerts：仅父 PR 一条升级告警 + 无父关系在途 PR 的逐 PR 告警。
+    rows：全部在途 PR（含父与子）；promotions：dev-* → dev 的晋升 PR 单列；
+    alerts：仅父 PR 一条升级告警 + 无父关系在途 PR 的逐 PR 告警。
     """
     from src.domains.insight.observability.alerts import pr_family_alert_rows
     from src.domains.insight.observability.overview import _scope_keys
@@ -288,10 +297,12 @@ def patrol(user: Dict[str, Any], repo: str = "",
             else promotion_age_threshold_hours())
     rows = _scan_open_prs(repo_keys, now, thr)
     _attach_parents(rows)
+    for r in rows:
+        r["is_promotion"] = _is_promotion(r)
     rows.sort(key=lambda r: (not r["is_parent"], -(r["age"] or 0.0), r["pr"], r["repo_key"]))
     alerts = pr_family_alert_rows(rows, age_threshold_hours=thr,
                                   promotion_threshold_hours=pthr)
-    promotions = [_display_row(r) for r in rows if r["is_parent"]]
+    promotions = [_display_row(r) for r in rows if r.get("is_promotion")]
     return {
         "rows": [_display_row(r) for r in rows],
         "promotions": promotions,

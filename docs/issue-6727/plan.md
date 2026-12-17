@@ -3,8 +3,9 @@
 ## 改动
 
 1. `src/domains/runtime/public/__init__.py`：新增 `pr_lifecycle_rows_any(repo_keys,
-   since_day, limit)` —— events 表 PR 生命周期行（任意拓扑游标，day 精度时间下界，
-   repo IN 分块）。这是唯一 SQL 落点，insight 侧不直查 events（表归 runtime 域）。
+   limit)` —— events 表 PR 生命周期行（任意拓扑游标，seq 倒序取全局最新 limit 条；
+   多块各自取 limit 后合并重排截断）。这是唯一 SQL 落点，insight 侧不直查 events
+   （表归 runtime 域）。不设存在期时间下界：长期滞留 PR 的最后事件可能远早于近期事件。
 2. `src/domains/insight/observability/pr_family.py`（新模块）：
    - payload 字段提取（base/head/mergeable/approval_reviewers/approval_reviewers_required_passed，
      顶层与 pull_request/merge_request/object_attributes 嵌套两处取）；
