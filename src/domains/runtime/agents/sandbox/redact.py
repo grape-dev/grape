@@ -19,20 +19,23 @@ MASK_VISIBLE_CHARS = 4
 # 数值五源（架构闸 B2）：来源=五源登记：<undecided: 需要短凭据明文暴露面的泄漏度量>。
 # 短于该长度的凭据整段打星，不保留首尾。
 MIN_SECRET_LEN = 12
-# 数值五源（架构闸 B2）：来源=本项目已记录（Issue #7104 键名层口径：值 ≥8 位才掩码，
-# 避免把 `token: none` 一类普通词误伤）。
+# 数值五源（架构闸 B2）：来源=本项目已记录（Issue #7104 结构化键名层口径：dict 值 ≥8 位
+# 才掩码，避免把 `token: none` 一类普通词误伤）。
 MIN_VALUE_FOR_MASK = 8
 # 数值五源（架构闸 B2）：来源=本项目已记录（Issue #7104 精确值层口径：精确值 ≥4 位，
 # 更短的值做全局子串替换误伤面过大）。
 MIN_SECRET_VALUE_LEN = 4
+# 键值对规则的值下限沿旧 payload_guard 口径（裸值 ≥3 位起掩）；带引号的值不设下限，
+# 否则 prompts 里 `client_secret="ab"` 一类短值原样回显。更短的值误伤面过大。
+MIN_KV_VALUE_LEN = 3
 # 裸值区间停在引号与 JSON/分隔标点之前：值区间含引号会把 JSON 结构改写坏。
 _MASKED_VALUE_BODY = r'[^\s"\'`,;&|<>]'
 # 值区间不含引号：带引号的值用 lookbehind/ahead 只取内层，引号与标点留在原地，
-# 整串掩码后 JSON 仍可解析。两个分支共用同一最小长度。
-_MIN_VALUE_REPEAT = '{' + str(MIN_VALUE_FOR_MASK) + ',}'
+# 整串掩码后 JSON 仍可解析。
+_MIN_KV_VALUE_REPEAT = '{' + str(MIN_KV_VALUE_LEN) + ',}'
 _MASKED_VALUE = (
-    r'(?P<v>(?<=["\'])[^"\'\n]' + _MIN_VALUE_REPEAT + r'(?=["\'])|'
-    + _MASKED_VALUE_BODY + _MIN_VALUE_REPEAT + r')'
+    r'(?P<v>(?<=["\'])[^"\'\n]+(?=["\'])|'
+    + _MASKED_VALUE_BODY + _MIN_KV_VALUE_REPEAT + r')'
 )
 
 
@@ -85,8 +88,10 @@ class _SensitivePatterns:
     HUAWEI_AK: re.Pattern = re.compile(r'\bHPUA[A-Z0-9]{16,20}\b')
     # 华为云等 env_extra 展开的 ak/sk 形态：前缀保留，值部分掩码。
     AKSK: re.Pattern = re.compile(r'\b(?:ak|sk)(?P<v>[a-z0-9]{16,})\b', re.IGNORECASE)
+    # 私钥块大小写不敏感：prompt 里小写 `-----begin … private key-----` 同样是私钥。
     PRIVATE_KEY: re.Pattern = re.compile(
-        r'-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----')
+        r'-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----',
+        re.IGNORECASE)
     JWT: re.Pattern = re.compile(
         r'\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b')
     DB_CONN: re.Pattern = re.compile(
@@ -114,7 +119,7 @@ class _SensitivePatterns:
         r'-----BEGIN\s+(?:[A-Z]+\s+)*PRIVATE\s+KEY-----'
         r'(?P<v>.*?)'
         r'-----END\s+(?:[A-Z]+\s+)*PRIVATE\s+KEY-----',
-        re.DOTALL)
+        re.DOTALL | re.IGNORECASE)
 
 
 _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
@@ -157,6 +162,14 @@ def _mask_match(m: re.Match) -> str:
             + whole[end - offset:])
 
 
+def _placeholder_match(m: re.Match, placeholder: str) -> str:
+    """用占位串替换命中值：键名与分隔符原样保留，便于读侧识别被掩码的字段。"""
+    start, end, _ = _match_span(m)
+    whole = m.group(0)
+    offset = m.start()
+    return whole[:start - offset] + placeholder + whole[end - offset:]
+
+
 @dataclass
 class RedactResult:
     text: str
@@ -167,12 +180,14 @@ class RedactResult:
 class RedactEngine:
 
     def __init__(self, secret_values: Sequence[str] | None = None,
-                 mask: bool = False):
+                 mask: bool = False, placeholder: str = _PLACEHOLDER):
         # 构造后完全不可变——tuple 快照
         self._secret_values: tuple[str, ...] = tuple(
             v for v in (secret_values or []) if v and len(v) >= MIN_SECRET_VALUE_LEN)
-        # mask=True：日志链路用长度保留掩码；默认占位串保持既有调用方语义不变
+        # mask=True：日志链路用长度保留掩码；默认占位串保持既有调用方语义不变。
+        # placeholder 允许旧调用方保留 `***REDACTED***` 形态，规则表仍只有一份。
         self._mask = bool(mask)
+        self._placeholder = placeholder or _PLACEHOLDER
         self._error_count = 0
         self._closed = False
 
@@ -208,7 +223,8 @@ class RedactEngine:
         for secret in secrets:
             if secret and secret in result_text:
                 count = result_text.count(secret)
-                replacement = mask_secret_value(secret) if self._mask else _PLACEHOLDER
+                replacement = (mask_secret_value(secret) if self._mask
+                               else self._placeholder)
                 result_text = result_text.replace(secret, replacement)
                 matches.append({
                     "type": "exact_value",
@@ -237,10 +253,17 @@ class RedactEngine:
                             "count": count,
                         })
                 else:
-                    found = pattern.findall(result_text)
-                    if found:
-                        count = len(found) if isinstance(found, list) else 1
-                        result_text = pattern.sub(_PLACEHOLDER, result_text)
+                    count = 0
+
+                    def _sub(m, _type=type_name):
+                        nonlocal count
+                        if _is_placeholder(_match_span(m)[2]):
+                            return m.group(0)
+                        count += 1
+                        return _placeholder_match(m, self._placeholder)
+
+                    result_text = pattern.sub(_sub, result_text)
+                    if count:
                         matches.append({
                             "type": type_name,
                             "confidence": confidence,
@@ -251,13 +274,13 @@ class RedactEngine:
                 log.error(
                     f"redact TypeError (fail-closed): pattern={type_name} "
                     f"input_len={len(text)} error={e}")
-                result_text = _PLACEHOLDER
+                result_text = self._placeholder
             except Exception as e:
                 self._error_count += 1
                 log.error(
                     f"redact error (fail-closed): pattern={type_name} "
                     f"input_len={len(text)} error={e}")
-                result_text = _PLACEHOLDER
+                result_text = self._placeholder
 
         return RedactResult(
             text=result_text,

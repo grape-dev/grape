@@ -370,10 +370,60 @@ def test_keyname_rules_mask_value_keep_length(text, secret):
     assert len(out) == len(text)
 
 
-def test_keyname_rule_requires_eight_char_value():
+def test_keyname_rule_floor_matches_legacy_payload_guard():
+    """键值规则值下限与旧 payload_guard 一致：裸值 ≥3 位起掩，2 位不误伤。"""
     engine = RedactEngine(mask=True)
-    assert engine.redact("secret=short").text == "secret=short"
-    assert engine.redact("secret=abcdefgh").text == "secret=" + "*" * 8
+    assert engine.redact("secret=ab").text == "secret=ab"
+    assert engine.redact("secret=abc").text == "secret=" + "*" * 3
+
+
+def test_info_endpoint_masks_short_values_and_lowercase_private_key():
+    """H1：/info 提示词回显不得漏掉 3–7 位值、任意长度引号值与小写私钥块。"""
+    u, token = _create_reader_token()
+    prompt = ("token=abc123 pw=abc123 client_secret=\"ab\"\n"
+              "-----begin rsa private key-----\n"
+              "MIIEsecretbody7104\n"
+              "-----end rsa private key-----")
+    _make_task(user_id=str(u["id"]), prompt=prompt)
+
+    r = _client().get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token))
+    assert r.status_code == 200
+    masked = r.json()["prompt"]
+    assert "abc123" not in masked
+    assert 'client_secret="ab"' not in masked
+    assert "MIIEsecretbody7104" not in masked
+    assert "[REDACTED]" in masked
+
+
+def test_unmatched_json_text_keeps_original_format():
+    """M1：无凭据命中的 JSON 文本不重排，缩进/长度不变。"""
+    text = json.dumps({"steps": ["a", "b"], "note": "中文说明"},
+                      indent=2, ensure_ascii=False)
+    out = lr.redact_message({"type": "text", "data": text}, RedactEngine(mask=True))
+    assert out["data"] == text
+
+
+def test_deeply_nested_json_message_is_not_dropped():
+    """CS3-08：1200 层嵌套 JSON 触顶 RecursionError 时回退整串正则，消息保留。"""
+    deep = "[" * 1200 + "]" * 1200
+    out = lr.redact_message({"type": "text", "data": deep}, RedactEngine(mask=True))
+    assert out["data"] == deep
+
+
+def test_write_side_keeps_batch_when_json_is_deeply_nested():
+    """CS3-08：单条深嵌套消息不得让写侧整批丢失。"""
+    _make_task()
+    deep = "[" * 1200 + "]" * 1200
+    service.report_messages(TASK_ID, [
+        {"type": "text", "data": deep},
+        {"type": "text", "data": "after-deep"},
+    ])
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT content FROM task_messages WHERE task_id=? ORDER BY seq",
+            (TASK_ID,)).fetchall()
+    assert len(rows) == 2
+    assert rows[1][0] == "after-deep"
 
 def test_platform_secret_values_skip_schema_and_doc_keys(tmp_path):
     (tmp_path / "platforms").mkdir()

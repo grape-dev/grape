@@ -144,10 +144,15 @@ def _redact_embedded_json(text: str, engine: RedactEngine):
     if engine.masking and stripped[:1] in ("{", "["):
         try:
             parsed = json.loads(stripped)
-        except (ValueError, TypeError):
-            pass
-        else:
-            return json.dumps(redact_structure(parsed, engine), ensure_ascii=False)
+            masked = redact_structure(parsed, engine)
+        except (ValueError, TypeError, RecursionError):
+            # 深嵌套 JSON 在解析或递归掩码时触顶：整串正则兜底，不能因单条消息
+            # 让写侧整批丢弃、SSE 生成器中断。
+            return redact_text(text, engine)
+        # 没有命中时保留原文本的缩进/转义/长度，避免把普通 JSON 日志压成单行。
+        if masked == parsed:
+            return text
+        return json.dumps(masked, ensure_ascii=False)
     return redact_text(text, engine)
 
 
