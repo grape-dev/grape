@@ -38022,8 +38022,7 @@
           },
           "repo_key": {
             "type": "string",
-            "title": "Repo Key",
-            "default": ""
+            "title": "Repo Key"
           },
           "instruction": {
             "type": "string",
@@ -38076,7 +38075,8 @@
         },
         "type": "object",
         "required": [
-          "name"
+          "name",
+          "repo_key"
         ],
         "title": "CreateTaskBody"
       },
