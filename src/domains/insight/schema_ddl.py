@@ -283,11 +283,12 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
 
 
 # ===== runtime 凭据撤销墓碑（Issue #7375）=====
-# 归 insight：吊销（=物理删除凭据行）前写一行 hash 快照，支撑两件删除后做不到的事——
-#   1) 401 not_found 反查归因：diag=revoked_deleted + 带出凭据/设备（撤销后不再恒 unknown）；
-#   2) 同 hash 跨 master 24h burst 聚合抑制：last_burst_alarm_at 行内 CAS 单赢家。
+# 归 insight：吊销（=物理删除凭据行）前取快照、删行后写一行 hash 快照，支撑删除后
+# 做不到的两件事——401 not_found 反查归因（diag=revoked_deleted + 凭据/设备），以及
+# 同 hash 跨 master burst 聚合抑制（last_burst_alarm_at 行内 CAS 单赢家）。
 # 只存 sha256 hash 族（token_hash 全量 hex + 派生 token_fp），绝不存明文 token（#860）。
-# 行增长有界（一次吊销一行，登录态低频动作），不做留存清理。
+# org_id / scope / owner_id / repo_key 是吊销时的可见性快照，「需重新签发」待办按
+# 调用方身份收窄后才下发。行增长有界（一次吊销一行），不做留存清理。
 _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_tombstones (
     id                 VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -297,6 +298,10 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_tombstones (
     name               TEXT NOT NULL DEFAULT '',
     device_name        TEXT NOT NULL DEFAULT '',
     owner_name         TEXT NOT NULL DEFAULT '',
+    org_id             TEXT NOT NULL DEFAULT '',
+    scope              TEXT NOT NULL DEFAULT '',
+    owner_id           TEXT NOT NULL DEFAULT '',
+    repo_key           TEXT NOT NULL DEFAULT '',
     revoked_at         TEXT NOT NULL DEFAULT '',
     last_burst_alarm_at TEXT NOT NULL DEFAULT '',
     UNIQUE (token_hash)

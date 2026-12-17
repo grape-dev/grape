@@ -1839,6 +1839,27 @@ def delete_runtime_credential(cid: str) -> int:
         return int(c.rowcount or 0)
 
 
+def runtime_credential_revoke_snapshot(cid: Any) -> dict[str, str] | None:
+    """吊销删行前的墓碑快照（token hash 族 + 设备/归属/租户可见性维度）。
+
+    调用方必须在删除前取快照、删除提交后再写墓碑：行已删除时反查不到，而先写墓碑
+    会在删行回滚时留下「活跃凭据的墓碑」。行不存在返回 None。
+    """
+    row = read_one_any("runtime_credential_revoke_fields", (int(cid or 0),))
+    if not row:
+        return None
+    return {
+        "token_hash": str(row[0] or ""),
+        "name": str(row[1] or ""),
+        "device_name": str(row[2] or ""),
+        "owner_name": str(row[3] or ""),
+        "org_id": str(row[4] or ""),
+        "scope": str(row[5] or ""),
+        "owner_id": str(row[6] or ""),
+        "repo_key": str(row[7] or ""),
+    }
+
+
 def credential_health_rows_any() -> list[tuple]:
     """全部未吊销凭据的 (name, status, last_seen_at)（任意拓扑）。
 
@@ -2883,6 +2904,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "credential_id_by_uid_any",
            "insert_runtime_credential", "rename_runtime_credential",
            "set_runtime_credential_scope", "delete_runtime_credential",
+            "runtime_credential_revoke_snapshot",
            "upsert_repo_credential", "clear_repo_credential",
            "ensure_device_credential", "touch_credential_metrics",
            # 本机指标上报的任意拓扑版（api/server_tasks.py insight 进程 15s 心跳）
@@ -3577,9 +3599,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, scope FROM runtime_credentials WHERE token_hash=? AND status='active'"),
     'runtime_credential_row_by_hash': (
         "SELECT id, name, device_name, status FROM runtime_credentials WHERE token_hash=?"),
-    # Issue #7375：吊销删行前的墓碑快照读（mgmt 吊销链捕获后写 insight 墓碑）。
+    # Issue #7375：吊销删行前的墓碑快照读（mgmt 吊销链 / install 删 host 捕获后写 insight 墓碑）。
+    # 租户维度（org_id/scope/owner_id/repo_key）随快照落库，「需重新签发」待办据此收窄。
     'runtime_credential_revoke_fields': (
-        "SELECT token_hash, name, device_name, owner_name FROM runtime_credentials WHERE id=?"),
+        "SELECT token_hash, name, device_name, owner_name, org_id, scope, owner_id, repo_key "
+        "FROM runtime_credentials WHERE id=?"),
     'runtime_credential_all_ids': "SELECT id FROM runtime_credentials",
     'runtime_credential_uid_by_id': "SELECT credential_uid FROM runtime_credentials WHERE id=?",
     'runtime_credential_status_seen_by_id':

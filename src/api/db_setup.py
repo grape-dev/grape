@@ -15374,3 +15374,20 @@ register_migration(
     fn=_fn_grape_t_obs_runtime_credential_tombstones_table,
     post_check=_postcheck_grape_t_obs_runtime_credential_tombstones_table,
 )
+
+# ===== Issue #7375：墓碑补租户可见性快照列 =====
+# 「需重新签发」待办必须按当前登录身份收窄，墓碑因此要记录吊销时的 org/scope/owner/
+# 仓库归属。新装库由 DDL 直接带列，存量库靠本条登记式迁移补列（幂等）。
+# 取号：本树既有最大号 202612170003 已占用，顺延取 202612180001。
+from src.domains.insight.public import (  # noqa: E402
+    ensure_runtime_credential_tombstone_scope_columns as _fn_tombstone_scope_columns,
+    verify_runtime_credential_tombstone_scope_columns as _post_tombstone_scope_columns,
+)
+register_migration(
+    version="202612180001",
+    name="issue7375-obs-runtime-credential-tombstones-scope-columns",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_tombstone_scope_columns,
+    post_check=_post_tombstone_scope_columns,
+)
