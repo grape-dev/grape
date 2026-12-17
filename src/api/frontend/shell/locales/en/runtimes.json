@@ -401,6 +401,6 @@
     "title": "Re-issue required",
     "unnamed": "(unnamed device)",
     "rejected": "rejected in last hour",
-    "tip": "Credential revoked but a worker still retries with it — re-issue and update the credential on that device"
+    "tip": "Re-issue and update the credential on that device"
   }
 }

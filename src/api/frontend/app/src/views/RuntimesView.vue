@@ -346,9 +346,7 @@
               >{{ it.device_name || it.name || t('reissue.unnamed') }}</span
             >
             <span class="rtv-reissue-meta"
-              >credential_id={{ it.credential_id }} · hash={{ it.hash8 }} ·
-              {{ t('reissue.rejected') }}
-              {{ it.rejects_in_window }}</span
+              >{{ t('reissue.rejected') }} {{ it.rejects_in_window }}</span
             >
             <span class="rtv-reissue-tip">{{ t('reissue.tip') }}</span>
           </div>
