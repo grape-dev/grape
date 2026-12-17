@@ -153,7 +153,7 @@ def test_serial_session_holder_is_annotated_not_alerted():
 def test_serial_marker_not_rewritten_when_holder_unchanged():
     """CS4-02 回归：同一占槽者的后续扫描轮跳过重复 UPDATE（写放大治理）。
 
-    机制：候选 SQL 排除已带 SERIAL/SIGNAL marker 的行（SIGNAL_MARKER_COND）——已留痕
+    机制：候选 SQL 排除已带 SERIAL/SIGNAL marker 的行（UNMARKED_ROWS_COND）——已留痕
     任务第二轮起不再进候选集，零读零写；串行留痕的「换 holder 重写」由认领路径
     service._mark_waiting_serialized_session 负责，扫描侧不再重复维护。
     注：首轮留痕会把 serial_wait_since 刷新到墙钟；本用例显式 min_age=0 让每轮都进
@@ -212,7 +212,7 @@ def test_sweep_scan_respects_limit():
 def test_sweep_scan_excludes_already_marked_rows():
     """已信号/已留痕的行不再进候选集, 不占 LIMIT 窗口(旧任务不饿死新任务)。
 
-    机制: 候选 SQL 带 SIGNAL_MARKER_COND 谓词——第二轮同批任务(已全部出信号)
+    机制: 候选 SQL 带 UNMARKED_ROWS_COND 谓词——第二轮同批任务(已全部出信号)
     不会再被扫到; 新任务照常命中。
     """
     for i in range(3):

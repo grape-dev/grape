@@ -104,6 +104,7 @@ def obs_queue_triage(
             "no_session_timeout_seconds": int(no_session_timeout_seconds),
             "idle_threshold_seconds": int(idle_threshold_seconds),
             "repo_keys_truncated": False,
+            "repo_keys_total": 0,
             "summary": {"waiting_total": 0, "breached_total": 0, "idle_runtimes": 0,
                         "waiting_while_idle": 0},
             "waiting": [], "idle_runtimes": [], "waiting_while_idle": [],

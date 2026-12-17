@@ -68,11 +68,13 @@ SIGNAL_MARKER = "waiting_claim_signal_at="
 SERIAL_MARKER = "waiting_serialized_session="
 
 #: 候选 SQL 的「无既有留痕」谓词: 已出过信号或已判串行的行不再进扫描候选集
-#: (占满 LIMIT 窗口会让更新的等待任务饿死, 见扫描循环内注释)。errors 为 NULL/空
-#: 的行通过 COALESCE 兜成空串后不命中两个 marker, 双后端通用。
-SIGNAL_MARKER_COND = (
-    "COALESCE(errors,'') NOT LIKE '%" + SIGNAL_MARKER + "%'"
-    " AND COALESCE(errors,'') NOT LIKE '%" + SERIAL_MARKER + "%'"
+#: (占满 LIMIT 窗口会让更新的等待任务饿死, 见扫描循环内注释)。双条件并列, 故名
+#: UNMARKED(既无 signal 也无 serial 痕)。INSTR 而非 LIKE——marker 本身含 ``_``,
+#: LIKE 的单字符通配会把等价变体也误命中。errors 为 NULL 的行经 COALESCE 兜成
+#: 空串后不命中, 双后端通用。
+UNMARKED_ROWS_COND = (
+    "INSTR(COALESCE(errors,''), '" + SIGNAL_MARKER + "') = 0"
+    " AND INSTR(COALESCE(errors,''), '" + SERIAL_MARKER + "') = 0"
 )
 _MAX_ERRORS_TEXT = 8000
 
@@ -173,40 +175,15 @@ def serial_holder(cursor, task_id: str) -> str | None:
     return _session_serial_holder(cursor, task_id)
 
 
-def _holder_changed(errors_text: str, holder: str) -> bool:
-    """占槽者是否相对上次留痕发生变化（或从未留痕）——决定是否值得再写一轮。
-
-    只认**最新一条** SERIAL 留痕里的 holder：历史轮次的旧 holder 名会一直残留在
-    errors 文本里，全文包含匹配会把「已换人」误判成「未变化」。
-    """
-    marker = SERIAL_MARKER
-    idx = errors_text.rfind(marker)
-    if idx < 0:
-        return True
-    tail = errors_text[idx + len(marker):]
-    end = len(tail)
-    for sep in ("，", "（", "；", ";", "("):
-        _e = tail.find(sep)
-        if _e >= 0:
-            end = min(end, _e)
-    return tail[:end].strip() != str(holder)
-
-
-def _mark_serial(cursor, task_id: str, holder: str, commit=None,
-                 reset_baseline: bool = True,
-                 holder_changed: bool = True) -> bool:
+def _mark_serial(cursor, task_id: str, holder: str, commit=None) -> bool:
     """同会话串行占槽留痕（不改状态、不发信号、不告警）。幂等。
 
-    ``reset_baseline=True`` 时把 queued 任务的 ``serial_wait_since`` 刷新到当前时刻，
-    与 service ``_mark_waiting_serialized_session`` 的 #3635 口径一致：兄弟终态后
-    **重新计时**，避免「合法串行等待数小时后兄弟一结束就立刻误报 900s 越界」。
-
-    ``holder_changed=False``（同一占槽者的后续扫描轮）时跳过基线刷新——每轮无条件
-    UPDATE 是纯写放大（CS4-02）：重新计时的语义只需要「基线不早于 holder 存在的
-    时间」，holder 未变时基线仍有效。
+    候选集已排除带 SERIAL 留痕的行（``UNMARKED_ROWS_COND``），走到这里的必然是
+    首次留痕：写 ``errors`` 标记并把 queued 任务的 ``serial_wait_since`` 刷新到
+    当前时刻（与 service ``_mark_waiting_serialized_session`` 的 #3635 口径一致：
+    兄弟终态后重新计时，避免合法串行等待数小时后兄弟一结束立刻误报 900s 越界）。
+    后续轮次该行不再进候选集，零重复读+写（CS4-02 写放大治理）。
     """
-    if not holder_changed:
-        return False
     _now = _now_iso()
     try:
         row = cursor.execute(
@@ -227,8 +204,7 @@ def _mark_serial(cursor, task_id: str, holder: str, commit=None,
             (new[:_MAX_ERRORS_TEXT], task_id))
         if cursor.rowcount <= 0:
             return False
-        if reset_baseline:
-            _refresh_serial_baseline(cursor, task_id, _now, commit=None)
+        _refresh_serial_baseline(cursor, task_id, _now, commit=None)
         _commit_cursor_scope(cursor, commit)
         return True
     except Exception as e:  # noqa: BLE001
@@ -250,10 +226,6 @@ def _refresh_serial_baseline(cursor, task_id: str, now_iso: str, commit=None) ->
     except Exception as e:  # noqa: BLE001 - 旧库缺列时跳过（基线回落 created_at）
         log.debug(f"waiting_claim: serial baseline refresh skipped for {task_id}: {e}")
         return False
-
-
-def _already_signaled(errors_text: str, phase: str) -> bool:
-    return f"{SIGNAL_MARKER}{phase}" in (errors_text or "")
 
 
 def _record_metric(phase: str, agent_type: str, repo_key: str) -> None:
@@ -395,7 +367,7 @@ def sweep_waiting_claim_once(*, cursor_factory=None, commit=None,
                    "runtime_id, event_seq, errors FROM agent_tasks "
                    "WHERE status IN ('queued','dispatched') "
                    "AND (started_at IS NULL OR started_at='') "
-                   "AND (" + SIGNAL_MARKER_COND + ") ")
+                   "AND (" + UNMARKED_ROWS_COND + ") ")
             params: tuple = ()
             if ids:
                 sql += f" AND id IN ({','.join('?' * len(ids))})"
@@ -425,15 +397,11 @@ def sweep_waiting_claim_once(*, cursor_factory=None, commit=None,
                     wait_timeout_seconds=_t, no_session_timeout_seconds=_ns,
                     serialized=bool(holder))
                 if phase == PHASE_SERIAL_SESSION:
-                    # CS4-02 写放大治理：只在该轮「首次留痕」或「占槽者变化」时落库,
-                    # 同一 holder 的后续轮次跳过 UPDATE(此前每轮都刷 serial_wait_since,
-                    # 长串行任务 × 扫描轮次 = 无界重复写, 且全部发生在 db_lock 持有期内)。
-                    _mark_serial(c, tid, holder, commit=commit,
-                                 holder_changed=_holder_changed(errors or "", holder))
+                    # 首次留痕: 候选集已排除带 marker 的行, 后续轮次零重复读+写
+                    # (CS4-02 写放大治理, 见 _mark_serial docstring)。
+                    _mark_serial(c, tid, holder, commit=commit)
                     continue
                 if not breached or phase not in (PHASE_WAITING_CLAIM, PHASE_CLAIMED_NO_SESSION):
-                    continue
-                if _already_signaled(errors or "", phase):
                     continue
                 _thr = _ns if phase == PHASE_CLAIMED_NO_SESSION else _t
                 text = signal_text(phase=phase, waited_seconds=waited,
