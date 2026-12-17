@@ -3659,7 +3659,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                                 normalize_event_time(_ev_started)).timestamp()
                                             _created_ep = _dt_cls.fromisoformat(
                                                 normalize_event_time(_ev_created)).timestamp()
-                                            _needs_correction = abs(_ev_ep - _created_ep) <= 1.0
+                                            _needs_correction = abs(_ev_ep - _created_ep) <= 1.0  # noqa: E501  # 复审 F1/B2: 1.0s 容差 <undecided: 需要「events/agent_tasks 时间写入的秒级截断与时钟偏差实测」定值>——过大可能把独立记录误判为派发时刻, 过小漏校正
                                         except (ValueError, TypeError):
                                             _needs_correction = (_ev_started == _ev_created)
                                 if _needs_correction:

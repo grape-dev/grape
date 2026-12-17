@@ -7974,6 +7974,9 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
         return out
 
     _ph = ",".join("?" * len(_keys))
+    # 复审 F1/B2: 100/500 为保守初值 <undecided: 需要「可见等待任务规模分布 +
+    # 面板 p95 查询预算(100/500 行)实测」定值>——过小丢等待任务、过大放大逐行
+    # serial_holder 查询延迟。显式参数可覆盖。
     _limit = max(1, min(int(limit or 100), 500))
 
     def _has_col(c, col: str) -> bool:

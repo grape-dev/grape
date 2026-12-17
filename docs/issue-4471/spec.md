@@ -59,3 +59,14 @@
 - [x] 事件终态后 `started_at` 与 `duration` 同源；详情接口返回排队三项。
 - [x] `GET /api/obs/queue-triage` 可查询「等待任务 + 空闲引擎 + waiting_while_idle」。
 - [x] 单元测试覆盖时间线、扫描器、阈值与串行分支。
+
+## 待决策清单（策略性初值，无五源，按复审 F1/B2 登记）
+
+- [ ] `DEFAULT_SWEEP_LIMIT = 200`（`WAITING_CLAIM_SWEEP_LIMIT` 可覆盖）：需要「单轮
+  `db_lock` 持有期随候选行数（200/500/1000）实测」定值；参照 service.py 既有
+  0.4~0.8s/任务、看门狗 5s 预算，本扫描单行为轻量读但无实测不声称对应。
+- [ ] queue-triage 分页默认 100 / 上限 500：需要「可见等待任务规模分布 + 面板 p95
+  查询预算（100/500 行）实测」定值；过小丢等待任务、过大放大逐行 `serial_holder`
+  查询延迟。显式参数可覆盖。
+- [ ] `event_store` `started_at` 校正容差 1.0s：需要「events/agent_tasks 时间写入的
+  秒级截断与时钟偏差实测」定值；过大可能把独立记录误判为派发时刻，过小漏校正。

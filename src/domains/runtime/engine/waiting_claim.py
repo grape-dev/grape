@@ -43,7 +43,10 @@ DEFAULT_MIN_AGE_SECONDS = 120
 
 #: 单轮候选行数上限。无独立 DSN 的部署形态下整轮扫描持 ``db_lock``（见
 #: ``cleanup._sweep_cursor``），队列堆积时无上限会让持锁时长随队列深度线性爬升、
-#: 挤压同一把锁上的认领路径。上限封顶单轮持锁，超出部分下一轮再扫（ oldest 优先）。
+#: 挤压同一把锁上的认领路径。上限封顶单轮持锁，超出部分下一轮再扫（oldest 优先）。
+#: 200 是保守初值 <undecided: 需要「单轮 db_lock 持有期随候选行数(200/500/1000)
+#: 实测」定值>（复审 F1/B2 五源口径；参照 service.py 单任务 0.4~0.8s / 看门狗 5s
+#: 预算, 本扫描单行为轻量读, 但无实测不声称对应）。env 可覆盖。
 DEFAULT_SWEEP_LIMIT = 200
 
 #: 空闲引擎判定阈值（``idle_runtimes`` / ``waiting_while_idle`` 的「空闲多久算 idle``）。
