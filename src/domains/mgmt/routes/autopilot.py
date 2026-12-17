@@ -823,11 +823,31 @@ def list_executions(
     # 如果指定了 task_id，校验归属
     if task_id is not None:
         _check_task_access(user, task_id)
+    # 未指定 task_id 时只聚合同一用户可见仓库的任务执行，不能全局直出。
+    _visible_ids: set[int] | None = None
+    if task_id is None:
+        with db_lock:
+            c = db.cursor()
+            _task_rows = c.execute("SELECT id, repo_key FROM autopilot_tasks").fetchall()
+        _by_repo: dict[str, set[int]] = {}
+        for _tid, _rk in _task_rows or []:
+            _by_repo.setdefault(str(_rk or ""), set()).add(int(_tid))
+        _visible_ids = set()
+        for _rk, _tids in _by_repo.items():
+            if not _rk:
+                _visible_ids.update(_tids)
+                continue
+            try:
+                check_repo_access(user, _rk)
+                _visible_ids.update(_tids)
+            except Exception:
+                continue
     # v3.0: autopilot_executions 不再有 issue_number 列（旧字段物理保留则兼容读取）
     # C2 口径：autopilot_executions 归运行域 —— 分页读整段走归属域原语（两条拓扑同一语句），
     # 连「迁移兼容列探测」也由归属域在本域连接上完成（原实现是在 mgmt 连接上探测运行域表，
     # 三库拓扑下恒探测为空）。repo_key_map 始终来自本域 autopilot_tasks。
-    _page = _rt_ap.list_autopilot_executions(task_id, status or "", limit, offset)
+    _page = _rt_ap.list_autopilot_executions(task_id, status or "", limit, offset,
+                                             task_ids=_visible_ids)
     _cols = ("id", "task_id", "status", "retry_count", "result", "error", "started_at",
              "completed_at", "created_at", "agent_type", "findings_json",
              "issue_number", "agent_task_id")
