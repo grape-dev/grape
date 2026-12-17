@@ -325,17 +325,24 @@ _TEXT_DEFAULT_MARIADB_SINCE = (10, 2, 1)
 _TEXT_DEFAULT_MYSQL_SINCE = (8, 0, 13)
 # 握手信息拿不到时的形态：现代默认（8.0.13+ 是当前部署基线）
 _TEXT_DEFAULT_MODE = _TEXT_DEFAULT_EXPRESSION
+# 版本号取字符串首段：发行版版本串会带后缀（如 "8.0.46-0ubuntu0.22.04.4"），
+# 后缀里还含 0.22.04 等 x.y.z 片段，取「全部匹配的最后一段」会被发行版号覆盖。
+_VERSION_HEAD_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+# MariaDB 握手形如 "5.5.5-10.11.6-MariaDB"，前导 5.5.5 是兼容伪装，先剥掉再取首段。
+_MARIADB_COMPAT_PREFIX = "5.5.5-"
 
 
 def text_default_mode_for(server_info: str) -> str:
     """按服务端版本字符串判定 TEXT 默认值形态（握手拿不到/不可解析 → expression）。"""
     info = (server_info or "").strip()
-    versions = re.findall(r"(\d+)\.(\d+)\.(\d+)", info)
-    if not versions:
+    is_mariadb = "mariadb" in info.lower()
+    if is_mariadb and info.startswith(_MARIADB_COMPAT_PREFIX):
+        info = info[len(_MARIADB_COMPAT_PREFIX):]
+    match = _VERSION_HEAD_RE.match(info)
+    if not match:
         return _TEXT_DEFAULT_EXPRESSION
-    # MariaDB 握手形如 "5.5.5-10.11.6-MariaDB"（前导 5.5.5 是兼容伪装），取最后一段
-    ver = tuple(int(p) for p in versions[-1])
-    if "mariadb" in info.lower():
+    ver = tuple(int(p) for p in match.groups())
+    if is_mariadb:
         return _TEXT_DEFAULT_LITERAL if ver >= _TEXT_DEFAULT_MARIADB_SINCE else _TEXT_DEFAULT_STRIP
     return _TEXT_DEFAULT_EXPRESSION if ver >= _TEXT_DEFAULT_MYSQL_SINCE else _TEXT_DEFAULT_STRIP
 
@@ -357,8 +364,12 @@ def set_server_version(server_info: str) -> None:
     if mode == _TEXT_DEFAULT_MODE:
         return
     _TEXT_DEFAULT_MODE = mode
-    log.warning(f"mysql_compat: server '{server_info}' → TEXT 默认值形态={mode}"
-                "（该版本不支持表达式默认值；低版本依赖 INSERT 显式补列）")
+    if mode == _TEXT_DEFAULT_LITERAL:
+        log.warning(f"mysql_compat: server '{server_info}' → TEXT 默认值形态={mode}"
+                    "（MariaDB 用字面量 DEFAULT 'x'，不产出表达式语法）")
+    elif mode == _TEXT_DEFAULT_STRIP:
+        log.warning(f"mysql_compat: server '{server_info}' → TEXT 默认值形态={mode}"
+                    "（该版本两种默认值形态皆拒；NOT NULL 列由 INSERT 显式补列兜底）")
 
 
 def _text_default_clause(literal: "str | None", number: "str | None") -> str:
