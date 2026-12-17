@@ -317,8 +317,9 @@ def test_revocations_purge_cutoff_is_app_side_utc(monkeypatch):
     assert rev.purge_old_rows(keep_days=7, batch=1) == 1, "8d 超期行必须被删"
     left = conn.execute(f"SELECT task_id FROM {rev.TABLE}").fetchall()
     assert left == [("fresh",)], "6d 行必须保留"
-    # 锁按批持有：batch=1 一行 → 删除批 1 次 + 收尾空批 1 次 = 2 次 acquire
-    assert lock.acquires == 2, f"锁必须按批持有（F5）：batch=1 一行应 acquire 2 次，实际 {lock.acquires}"
+    # 锁按批持有（下界断言防循环形状演进假红）：batch=1 一行至少 2 次 acquire
+    # （删除批 + 收尾空批）；整轮持锁只有 1 次——正是要防的形态
+    assert lock.acquires >= 2, f"锁必须按批持有（F5）：batch=1 一行应至少 acquire 2 次，实际 {lock.acquires}"
     assert rev.purge_old_rows(keep_days=7) == 0, "幂等：无超期行时零删除"
 
     # B1（第 6 轮）：purge 判定的 SQL 翻译后不得残留 SQLite 私有 datetime 变体

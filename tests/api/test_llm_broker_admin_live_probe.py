@@ -185,3 +185,31 @@ def test_probe_rejects_explicitly_empty_origin_draft(monkeypatch):
     # None（没带字段）→ 回落已保存（老行为兼容）
     out = adm.probe_llm_broker(body=None, user={})
     assert out["ok"] is True and out["url"] == "http://saved.example.com/llm-gw/healthz"
+
+
+def test_all_gateway_confs_carry_broker_blocks():
+    """钉面：五份网关配置（deploy/ 四份 + Docker 编排实际挂载的一份）必须
+    齐备 broker 两块——控制面 /api/runtime/llm-broker/ 404 挡板（凭据
+    oracle 只许环回）与数据面 /api/llm-proxy/ 转发（SSE 禁缓冲 + 空闲
+    语义超时）。Docker 拓扑漏配曾让数据面 404 + 控制面裸暴露（同为一次
+    实锤），逐份点名防「补了四份漏第五份」复发。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    confs = [
+        "deploy/nginx-grape.conf",
+        "deploy/nginx-grape-four-process.conf",
+        "deploy/nginx-grape-cluster.conf",
+        "deploy/nginx-grape-compose.conf",
+        "docker/nginx-site.conf",
+    ]
+    for rel in confs:
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "location /api/runtime/llm-broker/ {" in text, \
+            f"{rel} 缺控制面 404 挡板（/resolve 凭据 oracle 不得经公网网关）"
+        assert "location /api/llm-proxy/ {" in text, \
+            f"{rel} 缺数据面转发块（embedded 沙箱流量在该拓扑会 404）"
+        seg = text[text.index("location /api/llm-proxy/ {"):]
+        seg = seg[:seg.index("}")]
+        assert "proxy_buffering off" in seg and "600s" in seg, \
+            f"{rel} 数据面块缺 SSE 流控（禁缓冲 + 空闲语义超时）"

@@ -344,7 +344,7 @@
               <h2>{{ t('broker.status_title') }}</h2>
             </div>
             <div class="admv-broker-kv">
-              <div><span>{{ t('broker.kv_effective_mode') }}</span><b>{{ broker.mode || '—' }}</b></div>
+              <div><span>{{ t('broker.kv_effective_mode') }}</span><b>{{ broker.mode ? t('broker.mode_' + broker.mode) : '—' }}</b></div>
               <div><span>{{ t('broker.kv_url') }}</span><b>{{ savedFullEntry || '—' }}</b></div>
               <div><span>{{ t('broker.kv_version') }}</span><b>{{ broker.version || 0 }}</b></div>
               <div><span>{{ t('broker.kv_updated_by') }}</span><b>{{ broker.updated_by || '—' }}</b></div>
