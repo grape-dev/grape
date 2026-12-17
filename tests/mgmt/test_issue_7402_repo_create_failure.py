@@ -7,9 +7,10 @@ access log `status=502`），4xx/409/429/5xx/超时全折叠成同一个 502，�
 
 覆盖（seam = `create_new_repo` 的返回值 / `HTTPException` / 上游调用次数 / ERROR 日志行）：
 1. 结构化 ERROR 字段齐全（provider/owner/name/异常类型/upstream_status/attempt/duration_ms），
-   上游原文经脱敏后入日志；
-2. 4xx 同码透传、重名 409、401/403 权限、429、5xx、超时各自的 `error_code` 与 `retryable`；
-3. 429 与连接未建立至多 3 次调用（1+2），5xx 与超时 1 次；
+   上游原文经脱敏后入日志；共享映射的 WARNING 同样不得带凭据；
+2. 4xx 同码透传、重名 409（422 只在命中「已存在」文本时归冲突）、401/403 权限、429、5xx、
+   超时各自的 `error_code` 与 `retryable`；上游返回非仓信息 → 显式 502；
+3. 429 与连接未建立至多 3 次调用（1+2），5xx、超时与响应期断连 1 次；
 4. 同名预检命中 → 409 且建仓 0 次；预检自身失败 → 降级继续建仓。
 """
 
@@ -24,6 +25,7 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(
 import pytest  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
+from src.domains.mgmt.routes import _vcs_error_map  # noqa: E402
 from src.domains.mgmt.routes import repos as repos_mod  # noqa: E402
 from src.domains.mgmt.user.repo_manager import (  # noqa: E402
     UpstreamAPIError,
@@ -107,7 +109,8 @@ def _wire(monkeypatch, create_fn, *, precheck_info=None, lookup_error=None):
                         lambda username, user_id=0, provider="": "tok-user")
     monkeypatch.setattr("src.domains.mgmt.vcs.create_provider",
                         lambda provider="": _Provider(_create))
-    monkeypatch.setattr(repos_mod, "_repo_create_sleep", lambda seconds: slept.append(seconds))
+    monkeypatch.setattr(repos_mod, "_host_after_create_sleep",
+                        lambda seconds: slept.append(seconds))
     monkeypatch.setattr(repos_mod, "_fetch_and_cache", lambda *a, **kw: [])
     monkeypatch.setattr(repos_mod, "log", logger)
     monkeypatch.setattr("src.domains.runtime.public.VcsApiClient", _RepoLookup)
@@ -169,6 +172,26 @@ def test_upstream_message_is_redacted_before_logging(monkeypatch):
     assert "access_token=" not in line, f"ERROR 日志泄露 query 凭据: {line}"
 
 
+def test_shared_map_warning_does_not_leak_token(monkeypatch):
+    """共享映射的 WARNING 把 detail 原样打印——脱敏必须在交给它之前完成。"""
+
+    def _boom():
+        raise UpstreamAPIError("POST", UPSTREAM_URL, 500, '{"message":"internal error"}')
+
+    _wire(monkeypatch, _boom)
+    map_logger = _LogRecorder()
+    monkeypatch.setattr(_vcs_error_map, "log", map_logger)
+
+    with pytest.raises(HTTPException):
+        _call()
+
+    lines = [line for _lvl, line in map_logger.lines]
+    assert lines, "映射出口应留下 WARNING"
+    for line in lines:
+        assert TOKEN not in line, f"映射日志泄露 access_token: {line}"
+        assert "access_token=" not in line, f"映射日志泄露 query 凭据: {line}"
+
+
 # === 2. 分类语义 ===
 
 
@@ -220,6 +243,29 @@ def test_gitlab_err_dict_conflict_maps_409(monkeypatch):
     assert detail["error_code"] == "REPO_ALREADY_EXISTS"
     assert detail["retryable"] is False
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("body, expected", [
+    ('{"message":"path is invalid"}', 422),                      # 参数校验：同码透传
+    ('{"message":"path has already been taken"}', 409),          # 重名：命中文本才归冲突
+])
+def test_upstream_422_conflict_requires_already_exists_text(monkeypatch, body, expected):
+    """422 也承载参数/路径校验失败，不能无条件当成同名仓库。"""
+
+    def _boom():
+        raise UpstreamAPIError("POST", UPSTREAM_URL, 422, body)
+
+    _wire(monkeypatch, _boom)
+
+    with pytest.raises(HTTPException) as exc_info:
+        _call("gitlab")
+
+    assert exc_info.value.status_code == expected
+    detail = exc_info.value.detail
+    if expected == 409:
+        assert detail["error_code"] == "REPO_ALREADY_EXISTS"
+    else:
+        assert detail["message"] == "path is invalid"
 
 
 def test_timeout_maps_504_uncertain_without_retry(monkeypatch):
@@ -280,6 +326,39 @@ def test_connection_not_established_retries_with_fixed_backoff(monkeypatch):
     assert exc_info.value.status_code == 502
     assert exc_info.value.detail["error_code"] == "UPSTREAM_REPO_CREATE"
     assert exc_info.value.detail["retryable"] is True
+
+
+def test_response_phase_disconnect_does_not_retry(monkeypatch):
+    """响应期断连时请求已到达上游：可能已建仓，重试会多建一个仓库。"""
+
+    def _aborted():
+        raise RuntimeError(
+            "Cannot reach GitCode API: HTTPSConnectionPool(host='gitcode.com', port=443): "
+            "Max retries exceeded (Caused by ProtocolError('Connection aborted.', "
+            "RemoteDisconnected('Remote end closed connection without response')))")
+
+    calls, slept, _ = _wire(monkeypatch, _aborted)
+
+    with pytest.raises(HTTPException) as exc_info:
+        _call()
+
+    assert len(calls) == 1, "响应期断连可能已建仓，不得重试"
+    assert slept == []
+    assert exc_info.value.status_code == 502
+
+
+def test_non_dict_create_response_is_explicit_failure(monkeypatch):
+    """建仓返回非仓信息 = 上游契约破坏，必须显式失败，不得折算成空仓信息继续托管。"""
+
+    calls, _, _ = _wire(monkeypatch, lambda: ["unexpected"])
+
+    with pytest.raises(HTTPException) as exc_info:
+        _call()
+
+    assert exc_info.value.status_code == 502
+    detail = exc_info.value.detail
+    assert detail["error_code"] == "UPSTREAM_REPO_CREATE_INVALID_RESPONSE"
+    assert len(calls) == 1, "认不出响应时不能盲重试"
 
 
 # === 4. 建仓前同名预检 ===

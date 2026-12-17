@@ -2329,7 +2329,7 @@ _HOST_AFTER_CREATE_RETRYABLE = ("repo_not_found",)
 
 
 def _host_after_create_sleep(seconds: int) -> None:
-    """建仓托管重试间隔（独立函数便于测试注入，避免真实等待）。"""
+    """建仓后重试间隔（托管退避与建仓失败退避共用；独立函数便于测试注入）。"""
     time.sleep(seconds)
 
 
@@ -2338,26 +2338,33 @@ def _host_after_create_sleep(seconds: int) -> None:
 # 与连接未建立（请求没到达上游）。5xx 与超时可能已经落库，重试会把一次建仓变成两次。
 _REPO_CREATE_STAGE = "repo_create"
 _REPO_CREATE_RETRY_DELAYS = (1, 3)
-_REPO_CREATE_RETRY_KINDS = ("rate_limited", "connect")
+_REPO_CREATE_KIND_RATE_LIMITED = "rate_limited"
+_REPO_CREATE_KIND_TIMEOUT = "timeout"
+_REPO_CREATE_KIND_CONNECT = "connect"
+_REPO_CREATE_KIND_OTHER = "other"
+_REPO_CREATE_RETRY_KINDS = (_REPO_CREATE_KIND_RATE_LIMITED, _REPO_CREATE_KIND_CONNECT)
 # 429 的等待上限：上游 Retry-After 可能给到分钟级，路由请求不能挂那么久
 _REPO_CREATE_RATE_LIMIT_MAX_WAIT = 30
-# 上游用各自方言表达「同名已存在」：GitCode 409、GitLab 400/422 + 文本
-_REPO_CREATE_CONFLICT_ON = (409, 422)
+# 上游用各自方言表达「同名已存在」：GitCode 409、GitLab 400/422 + 文本。
+# 只有 409 无条件即冲突；422 也出现在参数/路径校验失败里，必须命中文本才算冲突。
+_REPO_CREATE_CONFLICT_ON = (409,)
 _REPO_CREATE_CONFLICT_MARKERS = ("already exists", "already been taken", "已存在", "已经存在")
 _REPO_CREATE_CONFLICT_MESSAGE = "同名仓库已存在"
-_REPO_CREATE_TIMEOUT_HINT = ("本次可能已建仓：请先确认同名仓库是否存在，再决定是否重建"
-                             "（建仓不幂等，直接重试可能产生第二个仓库）")
+# 结果不确定（超时 / 上游响应认不出）时的用户提示：建仓不幂等，先确认再重建
+_REPO_CREATE_UNCERTAIN_HINT = ("本次可能已建仓：请先确认同名仓库是否存在，再决定是否重建"
+                               "（建仓不幂等，直接重试可能产生第二个仓库）")
 _REPO_CREATE_TIMEOUT_MARKERS = ("timed out", "timeout")
-# 连接未建立 = 请求没到达上游：TCP 拒绝/重置、DNS 失败、连接池重试耗尽
-_REPO_CREATE_CONNECT_MARKERS = ("cannot reach", "failed to establish a new connection",
-                                "newconnectionerror", "connection refused",
-                                "connection aborted", "connection reset",
-                                "server disconnected", "name or service not known")
-
-
-def _repo_create_sleep(seconds: int) -> None:
-    """建仓失败重试间隔（独立函数便于测试注入，避免真实等待）。"""
-    time.sleep(seconds)
+# 连接未建立 = 请求没到达上游：TCP 拒绝、DNS 失败、建连失败。
+# 「Cannot reach ...」是 repo_manager 对所有 requests 异常的包装前缀，响应期断连同样
+# 带它，因此不能作判据——判据只取内层握手失败的特征。
+_REPO_CREATE_CONNECT_MARKERS = ("failed to establish a new connection", "newconnectionerror",
+                                "connection refused", "name or service not known",
+                                "nodename nor servname", "temporary failure in name resolution",
+                                "getaddrinfo")
+# 响应期断连（请求已到达上游）：上游可能已受理建仓，重试会多建一个仓库，按不确定态处理。
+_REPO_CREATE_INDETERMINATE_MARKERS = ("connection aborted", "connection reset",
+                                      "remote end closed", "remotedisconnected",
+                                      "server disconnected", "protocolerror", "badstatusline")
 
 
 def _repo_create_failure_text(err_or_dict) -> str:
@@ -2391,33 +2398,30 @@ def _repo_create_is_connect_failure(err_or_dict) -> bool:
 
     只在确认不是超时之后调用——`requests` 的 ConnectTimeout 同时继承
     ConnectionError 与 Timeout，先判连接会把「可能已受理」当成「未发出」。
+    类型同样不能作判据：响应期断连也是 ConnectionError，只看报文特征。
     """
-    try:
-        import requests as _requests
-        if isinstance(err_or_dict, _requests.exceptions.ConnectionError):
-            return True
-    except Exception:  # noqa: BLE001 - requests 缺失时按文本判据
-        pass
     if _upstream_status_code(err_or_dict):
         return False                    # 上游回了 HTTP 码 = 请求已达上游（429/5xx 另档处理）
     _text = _repo_create_failure_text(err_or_dict).lower()
+    if any(marker in _text for marker in _REPO_CREATE_INDETERMINATE_MARKERS):
+        return False                    # 响应期断连：连接已建立，上游可能已受理
     return any(marker in _text for marker in _REPO_CREATE_CONNECT_MARKERS)
 
 
 def _repo_create_failure_kind(err_or_dict) -> str:
-    """建仓失败归类：rate_limited / timeout / connect / other（决定是否重试）。"""
+    """建仓失败归类：限流 / 超时 / 连接未建立 / 其它（决定是否重试）。"""
     if _upstream_status_code(err_or_dict) == 429:
-        return "rate_limited"
+        return _REPO_CREATE_KIND_RATE_LIMITED
     if _repo_create_is_timeout(err_or_dict):
-        return "timeout"
+        return _REPO_CREATE_KIND_TIMEOUT
     if _repo_create_is_connect_failure(err_or_dict):
-        return "connect"
-    return "other"
+        return _REPO_CREATE_KIND_CONNECT
+    return _REPO_CREATE_KIND_OTHER
 
 
 def _repo_create_retry_delay(err_or_dict, kind: str, fallback: int) -> int:
     """一次重试的等待秒数：429 按上游 Retry-After（钳到 1..30），连接未建立按固定退避。"""
-    if kind != "rate_limited":
+    if kind != _REPO_CREATE_KIND_RATE_LIMITED:
         return fallback
     return min(_REPO_CREATE_RATE_LIMIT_MAX_WAIT,
                max(1, _upstream_retry_after(err_or_dict, default=1)))
@@ -2448,7 +2452,22 @@ def _repo_create_timeout_detail() -> dict:
         "message": "建仓请求超时，仓库可能已创建",
         "upstream": {"stage": _REPO_CREATE_STAGE, "status": 0, "retryable": True},
         "retryable": True,
-        "retry_hint": _REPO_CREATE_TIMEOUT_HINT,
+        "retry_hint": _REPO_CREATE_UNCERTAIN_HINT,
+    }
+
+
+def _repo_create_invalid_response_detail() -> dict:
+    """构建仓调用返回非仓信息的 502 detail：不当作建仓成功继续走托管。
+
+    契约破坏说明不了建仓是否已落库，因此按不确定态回给调用方（同超时口径）。
+    """
+    return {
+        "code": 502,
+        "error_code": "UPSTREAM_REPO_CREATE_INVALID_RESPONSE",
+        "message": "建仓接口返回了无法识别的响应",
+        "upstream": {"stage": _REPO_CREATE_STAGE, "status": None, "retryable": False},
+        "retryable": False,
+        "retry_hint": _REPO_CREATE_UNCERTAIN_HINT,
     }
 
 
@@ -2478,11 +2497,16 @@ def _log_repo_create_failure(provider: str, owner: str, name: str, path: str,
 def _map_repo_create_failure(err_or_dict, provider: str, owner: str, name: str) -> HTTPException:
     """建仓失败 → 语义化 HTTPException（复用 #3922 写路径单点映射，不另立分类）。
 
-    4xx 逐档透传、409/422 与「已存在」文本 → 409、401/403 → 403、5xx 与无码 → 502；
+    409 与「已存在」文本 → 409、401/403 → 403、其余 4xx 同码透传、5xx 与无码 → 502；
     同名冲突再补 `error_code=REPO_ALREADY_EXISTS`（共享映射的 409 分支只带 code/message）。
+
+    报文先经 `upstream_error_message()` 脱敏再交给共享映射：那边的 WARNING 把 detail
+    原样打印，而 query_token 平台的上游 URL 带 access_token，`str(exc)` 落日志等于把
+    凭据写进 Loki。状态码单独入参，脱敏不回退冲突/透传的判定。
     """
+    _detail = _vcs_error_map.upstream_error_message(err_or_dict)
     _mapped = _vcs_error_map.map_upstream_error(
-        _upstream_status_code(err_or_dict), err_or_dict,
+        _upstream_status_code(err_or_dict), _detail,
         stage=_REPO_CREATE_STAGE,
         conflict_on=_REPO_CREATE_CONFLICT_ON,
         conflict_markers=_REPO_CREATE_CONFLICT_MARKERS,
@@ -2532,16 +2556,23 @@ def _create_repo_via_provider(provider: str, api_token: str, *, name: str, descr
             _error = _repo_info          # GitLab 把上游拒绝吞成 err-dict，状态码只在文本里
         _duration_ms = (time.monotonic() - _t0) * 1000
         if _error is None:
+            if not isinstance(_repo_info, dict):
+                log.error("repo_create_invalid_response provider=%s owner=%s name=%s path=%s "
+                          "attempt=%s duration_ms=%.0f resp_type=%s",
+                          provider, owner or "-", name, path or name, _attempt, _duration_ms,
+                          type(_repo_info).__name__)
+                raise HTTPException(status_code=502, detail=_repo_create_invalid_response_detail())
             log.info(
                 "repo_create_ok provider=%s owner=%s name=%s path=%s attempt=%s duration_ms=%.0f",
                 provider, owner or "-", name, path or name, _attempt, _duration_ms)
-            return _repo_info if isinstance(_repo_info, dict) else {}
+            return _repo_info
         _kind = _repo_create_failure_kind(_error)
         _log_repo_create_failure(provider, owner, name, path, _error, _attempt, _duration_ms)
         if _kind in _REPO_CREATE_RETRY_KINDS and _attempt <= len(_delays):
-            _repo_create_sleep(_repo_create_retry_delay(_error, _kind, _delays[_attempt - 1]))
+            _host_after_create_sleep(
+                _repo_create_retry_delay(_error, _kind, _delays[_attempt - 1]))
             continue
-        if _kind == "timeout":
+        if _kind == _REPO_CREATE_KIND_TIMEOUT:
             raise HTTPException(status_code=504, detail=_repo_create_timeout_detail())
         raise _map_repo_create_failure(_error, provider, owner, name)
 
