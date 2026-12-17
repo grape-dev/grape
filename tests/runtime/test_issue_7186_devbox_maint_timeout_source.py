@@ -57,7 +57,7 @@ def test_devbox_maint_invalid_env_cold_import_no_nameerror(monkeypatch, tmp_path
     import pathlib
     repo_root = pathlib.Path(m_file).parents[5] if False else None
     import src.domains.runtime.agents.sandbox.backends.devbox as m
-    repo_root = pathlib.Path(m.__file__).resolve().parents[5]
+    repo_root = pathlib.Path(m.__file__).resolve().parents[6]
     code = ("import src.domains.runtime.agents.sandbox.backends.devbox as m; "
             "assert m._MAINT_DNS_FIX_TIMEOUT == 10; print('ok')")
     env["PYTHONPATH"] = str(repo_root)
