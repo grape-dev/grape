@@ -4492,8 +4492,18 @@ def _cached_repo_list(ttl: float = 5.0):
         def wrapper(*args, **kwargs):
             _u = kwargs.get("user") or {}
             _uid = (_u.get("id") if isinstance(_u, dict) else None) or ""
+            _org = (_u.get("org_id") if isinstance(_u, dict) else "") or ""
+            _owner = str(args[0]) if len(args) > 0 else ""
+            _repo = str(args[1]) if len(args) > 1 else ""
+            try:
+                from src.kernel.repo_key import current_request_provider
+                _provider = current_request_provider(f"{_owner}/{_repo}")
+            except Exception:
+                _provider = ""
             _key = (
                 _uid,
+                _org,
+                _provider,
                 tuple(str(a) for a in args),
                 tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "user")),
             )
