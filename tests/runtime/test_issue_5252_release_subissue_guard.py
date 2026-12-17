@@ -9,8 +9,8 @@ import inspect
 
 
 def _run_pipeline_source() -> str:
-    from src.domains.runtime.pipeline.event_pipeline import run_pipeline
-    return inspect.getsource(run_pipeline)
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    return (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
 
 
 def test_release_subissue_guard_precedes_stage_init():
@@ -26,4 +26,4 @@ def test_release_subissue_guard_uses_true_import_path():
     src = _run_pipeline_source()
     assert "from src.domains.runtime.issues_center import is_release_subissue" in src
     assert 'append_skipped_event(repo_key, event_type, "release_subissue"' in src
-    assert "return result" in src
+    assert "return _PIPELINE_STOP" in src

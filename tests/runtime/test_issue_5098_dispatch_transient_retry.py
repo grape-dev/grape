@@ -368,7 +368,7 @@ def test_legacy_pipeline_retry_resolution_precedes_none_early_return():
     import inspect
     from src.domains.runtime.pipeline import event_pipeline as ep
 
-    src = inspect.getsource(ep.run_pipeline)
+    src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
     _resolve_at = src.index("_resolve_transient_dispatch_retry_5098(")
     _none_at = src.index("if engine_id is None:")
     assert _resolve_at < _none_at, "重试解析被早退块挡住将导致单绑定引擎全不可达时不可达"
