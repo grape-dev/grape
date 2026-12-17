@@ -301,6 +301,33 @@ promtool check rules deploy/alerts.yml
 # 5m 率 >1% 时 GrapeRuntime502RateHigh 触发。
 ```
 
+## 生产启用 alerts.yml（rule_files）与必载 alertname 自检（Issue #6686）
+
+`deploy/alerts.yml` 里的告警只有被 Prometheus 真正加载才生效。曾出现 15 台 worker
+`/tmp` >85%（峰值 96.7%、tmpfs 占用即钉住物理内存）**完全无告警**：规则都在文件里，
+生产的 `prometheus.yml` 没配 `rule_files`。启用步骤：
+
+```bash
+promtool check rules deploy/alerts.yml        # 语法与表达式先过
+# prometheus.yml 里加 rule_files: [ /path/to/deploy/alerts.yml ]，然后
+kill -HUP <prometheus-pid>                     # 或 systemctl reload prometheus
+```
+
+加载是否真的生效，用必载 alertname 自检验证：`deploy/grafana/alerts/expected-alertnames.txt`
+登记生产必须可见的 alertname；`--check` 取 Prometheus `/api/v1/rules` ∪ Grafana
+provisioning alert-rules 的 alertname 并集与清单求差，缺失逐条打印并 exit 1，
+API 不可达同样 exit 1（fail-closed）：
+
+```bash
+GRAFANA_URL=http://<grafana-host>:3000 PROM_URL=http://<prom-host>:9090 \
+  bash deploy/grafana/import-dashboards.sh --check
+```
+
+清单里 Grafana 侧两条（`GrapeWorkerTmpUsageHigh`、`GrapeAlertRuleSetIncomplete`）由
+`deploy/grafana/import-dashboards.sh` 导入 provisioning 提供——前者是 `alerts.yml`
+未进生产加载路径前的 /tmp 兜底（进入加载路径后按登记的退出条件删除），后者是
+「规则组未被加载」的元告警。Grafana 侧地址/认证用 `GRAFANA_URL`/`GRAFANA_AUTH` 覆盖。
+
 ## 网关发布窗口优雅摘流（Issue #3847）
 
 发布/热加载窗口内曾出现网关对健康 upstream 的 502 风暴（10:12–10:14 共 1,173 次、

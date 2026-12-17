@@ -137,6 +137,98 @@
     "severity": "P1",
     "team": "sre"
    }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "GrapeWorkerTmpUsageHigh",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 600,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "max by (host)(grape_node_tmp_used_ratio)",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A > 0.85",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "10m",
+   "annotations": {
+    "summary": "Worker node /tmp (tmpfs) usage above 85% on {{ $labels.host }}",
+    "runbook": "PROVISIONED FALLBACK (Issue #6686): deploy/alerts.yml defines the same-series alerts (GrapeWorkerTmpUsageWarning/Critical at 0.8/0.9) but production Prometheus had not loaded it via rule_files, leaving 15 hosts >85% unalerted. This rule covers the gap; DELETE it once alerts.yml is loaded in production rule_files. /tmp is tmpfs, so its occupancy pins physical memory and amplifies OOM risk (#4445: 132 OOM kills in 24h on the same node batch). Act on {{ $labels.host }}: run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm grape_node_tmp_janitor_removed_items_total / _bytes_total are advancing. The series stops exporting hosts whose heartbeat last_seen_at is older than GRAPE_NODE_TMP_STALE_SECONDS, so a lost worker's stale reading cannot keep this alert firing."
+   },
+   "labels": {
+    "severity": "warning",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "GrapeAlertRuleSetIncomplete",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 600,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "sum(prometheus_rule_group_rules{rule_group=~\"grape-(business|gateway)\"}) or vector(0)",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A < 1",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "10m",
+   "annotations": {
+    "summary": "Mandatory alert rule set incomplete: deploy/alerts.yml rule groups are not loaded by Prometheus",
+    "runbook": "META-ALERT (Issue #6686): fires when the sum of prometheus_rule_group_rules for the deploy/alerts.yml rule groups (grape-business / grape-gateway) is 0 — either rule_files is not enabled in production prometheus.yml, or Prometheus self-scrape is missing so the load state cannot be proven (both mean the mandatory alert set cannot be trusted). Locate the per-alertname diff with `bash deploy/grafana/import-dashboards.sh --check` (diffs the union of Prometheus /api/v1/rules and Grafana provisioning alert-rules against deploy/grafana/alerts/expected-alertnames.txt). Fix the root cause: `promtool check rules deploy/alerts.yml`, add `rule_files: [/path/to/deploy/alerts.yml]` to prometheus.yml, then SIGHUP Prometheus. The provisioned fallback GrapeWorkerTmpUsageHigh can be removed once this alert stays green."
+   },
+   "labels": {
+    "severity": "warning",
+    "team": "sre"
+   }
   }
  ]
 }
