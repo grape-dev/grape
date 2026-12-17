@@ -50,6 +50,17 @@ def _token_ttl() -> int:
     return task_timeout + 300
 
 
+def shared_secret() -> bytes:
+    """数据面票据与控制面 ctrl 票共用的 HMAC 密钥（单点权威）。
+
+    派生公式（env 优先，缺省回落凭据签名钥派生）被两处消费：
+    token.py 签发/校验任务票、llm_broker_control 签发自证 ctrl 票——
+    两侧必须逐字一致，否则数据面自签 ctrl 票恒 401（症状伪装成凭据
+    故障），故收敛为本函数唯一实现，ctrl 侧 import 消费。
+    """
+    return _token_secret()
+
+
 def _token_secret() -> bytes:
     """HMAC 签名密钥：GRAPE_LLM_TOKEN_SECRET 优先，否则派生自凭据 keyring 当前签名钥。
 

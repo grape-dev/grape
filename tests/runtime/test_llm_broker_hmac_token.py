@@ -222,3 +222,21 @@ def test_revocations_module_roundtrip():
         # 清理共享库里的测试行（不残留给其他用例）
         rev.clear_task("task-r1")
     _ = _sdb  # session_manager 主库即本用例的落点（单库拓扑 route=local）
+
+
+def test_ctrl_secret_is_derived_from_single_authority(monkeypatch):
+    """同源守卫：控制面 ctrl 票密钥必须由 token.shared_secret() 单点派生。
+
+    数据面自签 ctrl 票与用户票据共用同一 HMAC 密钥；两侧公式（env 优先
+    回落凭据签名钥派生）一旦漂移，数据面自签的 ctrl 票恒验签失败（401
+    风暴，症状伪装成凭据故障）。本用例行为级钉住：同一 env 下两函数派生
+    结果逐字节一致。"""
+    from src.domains.runtime.agents.sandbox import token as tk
+    from src.domains.runtime.routes import llm_broker_control as ctrl
+
+    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "kx-local-qa-single-authority")
+    assert tk.shared_secret() == ctrl._ctrl_secret()
+
+    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
+    # 无 env 时走凭据签名钥派生路径——两侧仍须同派生（单点实现保证）
+    assert tk.shared_secret() == ctrl._ctrl_secret()

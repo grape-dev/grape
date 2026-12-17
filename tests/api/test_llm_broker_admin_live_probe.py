@@ -213,3 +213,11 @@ def test_all_gateway_confs_carry_broker_blocks():
         seg = seg[:seg.index("}")]
         assert "proxy_buffering off" in seg and "600s" in seg, \
             f"{rel} 数据面块缺 SSE 流控（禁缓冲 + 空闲语义超时）"
+        # external 形态入口：缺 /llm-gw/ 块时 external 票（/llm-gw/api/llm-proxy/t1/...）
+        # 在该拓扑静默 404——失败可见化由本块保证（无第五进程时 502 而非 404）
+        assert "location /llm-gw/ {" in text, \
+            f"{rel} 缺 external 数据面网关入口（/llm-gw/ 前缀剥离块）"
+        assert "location ~ ^/llm-gw/_internal { return 404; }" in text, \
+            f"{rel} 缺 /llm-gw/_internal 挡板"
+        assert "location ~ ^/llm-gw/metrics$ { return 404; }" in text, \
+            f"{rel} 缺 /llm-gw/metrics 挡板"

@@ -55,13 +55,12 @@ _USED_LOCK = threading.Lock()
 
 
 def _ctrl_secret() -> bytes:
-    """控制面⇄数据面内部票密钥（与用户票据同一 GRAPE_LLM_TOKEN_SECRET）。"""
-    env_secret = (os.environ.get("GRAPE_LLM_TOKEN_SECRET") or "").strip()
-    if env_secret:
-        return env_secret.encode()
-    from src.domains.mgmt.auth import credential_crypto as _cc
-    kid, key = _cc._ensure_signable_key()
-    return hashlib.sha256(f"llm-token:{kid}".encode() + key).digest()
+    """控制面⇄数据面内部票密钥（与用户票据同一 GRAPE_LLM_TOKEN_SECRET）。
+
+    派生公式单点权威在 token.shared_secret()——本侧 import 消费，
+    不得复制实现（两侧公式漂移=数据面自签 ctrl 票恒 401）。"""
+    from src.domains.runtime.agents.sandbox import token as _tk
+    return _tk.shared_secret()
 
 
 def _sign(task_id: str, exp: int, nonce: str) -> str:
