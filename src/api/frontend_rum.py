@@ -10,8 +10,8 @@
 ``security_config.is_production()``（``configs/security.json`` 的 ``env=production``，
 与生产安全门禁同一个开关）→ ``prod`` / ``dev``。
 
-判据不取 TCP 对端地址：生产页面经 nginx 进来时对端恒为 ``127.0.0.1``，按对端判会把
-生产流量整体标成 ``local``。也不按域名硬编码环境——域名一变即静默错标。
+判据依赖前置反代保真转发 ``Host``：反代若改写 Host，生产页面会被标成 ``dev``、本机访问
+漏判 ``local``。
 
 版本判据 ``GRAPE_VERSION`` > ``GIT_COMMIT`` > 本仓引擎分发版本 > ``unknown``，恒非空：
 前端只在拿不到值时回落 ``dev``，因此服务端必须给出真实值，``unknown`` 与 ``dev``
