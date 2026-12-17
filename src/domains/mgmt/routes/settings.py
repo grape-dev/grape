@@ -1,5 +1,6 @@
 """Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
 
+import copy
 import json
 
 import re
@@ -157,15 +158,18 @@ def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None
         except Exception:  # noqa: BLE001 - 无到期行即「平台不给信息」
             _exp = ""
     return repo_credential_health(
-        _exp, marked_expired=((_status or "") == "expired"), has_credential=_has)
+        _exp, marked_expired=((_status or "") == "expired"),
+        marked_denied=((_status or "") == "denied"), has_credential=_has)
 
 
 def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
     """Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内。
 
-    复用 `mgmt.public.user_repo_keys_by_username` + `repo_key.bare_matches`（与
-    提交审查意见同口径，不新增第二套成员判据）：任一目标仓不在调用方已加入的仓库
-    集合内即 403。跨项目/跨组织共享为 Issue 范围外。
+    可见集合取 get_user_repos：user_repos 行存在即可，不看 is_join，据此放行「列表
+    可见、能打开、但未 join」的仓库。get_managed_repos 另要求 JOIN managed_repos
+    命中，是这里的子集，不能作为绑定门禁的判据。派发侧候选查询按 credential 绑定
+    集合命中，不依赖 is_join。任一目标仓不在集合内即 403。跨项目/跨组织共享为
+    Issue 范围外。
     """
     from src.kernel.repo_key import bare_matches
 
@@ -173,8 +177,8 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
     visible_bare: list[str] = []
     if username:
         try:
-            from src.domains.mgmt.public import user_repo_keys_by_username
-            visible_bare = [from_repo_key(k) for k in (user_repo_keys_by_username(username) or []) if k]
+            from src.domains.mgmt.user import db as user_db
+            visible_bare = [from_repo_key(r["repo_key"]) for r in (user_db.get_user_repos(user["id"]) or [])]
         except Exception as _e_vis:  # noqa: BLE001 - 读不到可见集合时 fail-closed（下面 403）
             log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username}: {_e_vis}")
             visible_bare = []
@@ -724,9 +728,14 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
             #（凭据级能力三态显式声明；字符串形态向后兼容=未声明）
             _wf_declared = False
             _wf_write = False
+            # Issue #6677：对象形态额外接受可选的到期登记（manual=用户填的）。
+            _user_expires_at = ""
+            _user_expires_source = ""
             if isinstance(_raw_tok, dict):
                 _wf_declared = "workflows_write" in _raw_tok
                 _wf_write = bool(_raw_tok.get("workflows_write") or False)
+                _user_expires_at = str(_raw_tok.get("expires_at") or "").strip()
+                _user_expires_source = str(_raw_tok.get("expires_source") or "").strip()
                 _raw_tok = str(_raw_tok.get("token", "") or "")
             _tok = str(_raw_tok or "").strip()
             if not _p:
@@ -775,14 +784,20 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
                 # 凭据写进 B 账号」的半转移态，也就不再需要 409 与转移票据。
                 # 平台登录名来源 = 凭据域 config.login（list_platform_links 并集读）。
                 _pat_cfg = {"token": _tok, "login": _ext_login}
+                if _user_expires_at:
+                    # Issue #6677：用户显式填写的到期日只作提示，不参与失效判据。
+                    _pat_cfg["expires_at"] = _user_expires_at
+                    _pat_cfg["expires_source"] = _user_expires_source or "manual"
                 try:
                     _exp_meta = _provider.token_expiry(_tok) or {}
                 except Exception:  # noqa: BLE001 - 取不到到期信息不影响绑定
                     _exp_meta = {}
-                if _exp_meta.get("expires_at"):
+                if _exp_meta.get("expires_at") and not _user_expires_at:
                     # Issue #3580/PR#1854：PAT 到期时间落库（config_json，不加列）。
                     # 没有它只能等 401 才发现过期——那时智能体任务已经失败。
+                    # Issue #6677：上游返回的有效期来源记为 oauth（与 manual 区分）。
                     _pat_cfg["expires_at"] = str(_exp_meta["expires_at"])
+                    _pat_cfg["expires_source"] = "oauth"
                 if _wf_declared:
                     _pat_cfg["workflows_write"] = _wf_write  # 显式 False 也落库（三态）
                 if _p == "github":
@@ -1018,7 +1033,7 @@ def _credential_state_fields(repo_key: str) -> dict:
     try:
         from src.domains.mgmt.user.db import (
             managed_repo_credential_state, get_host_user_id,
-            credential_state_fields)
+            get_host_status, credential_state_fields)
         _st = managed_repo_credential_state(repo_key) or {}
     except Exception as e:
         from src.kernel.config import log as _log
@@ -1026,6 +1041,29 @@ def _credential_state_fields(repo_key: str) -> dict:
         return {}
     _fields = credential_state_fields(_st)
     _fields["host_user_id"] = str(get_host_user_id(repo_key) or "")
+    # Issue #7037 CS1-11：与列表/托管列表同一份投影，否则同一行在列表读空串、
+    # 在这里读 webhook_pending，同一条出参里 credential_complete=true 与
+    # host_status=webhook_pending 自相矛盾。终态在 compose 里优先返回，
+    # 「需管理员授权」仍会显性呈现。
+    # 观察项 1：列表路径是「compose + 叠加实测健康态」，设置页只做 compose 时，对一行
+    # 「库内 credential_expired 且凭据不齐备」的仓库，/repos/member 给 credential_expired、
+    # 这里给 credential_missing——同一行两个答案。补齐叠加，口径与列表一致。
+    # CS3-08：入参保留三态（None=判定不可用），不要用 bool() 把未知压成「不齐备」。
+    from src.domains.mgmt.user.host_status import (
+        apply_credential_health as _apply_host_health,
+        compose as _compose_host_status,
+    )
+    _health_val = ""
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_bulk
+        _health_val = (push_credential_health_bulk([repo_key]).get(repo_key) or {}
+                       ).get("push_credential_health") or ""
+    except Exception as _he:  # noqa: BLE001 - 健康投影失败按未知（不叠加）
+        from src.kernel.config import log as _log_h
+        _log_h.warning(f"settings: push credential health failed repo={repo_key}: {_he}")
+    _fields["host_status"] = _apply_host_health(
+        _compose_host_status(_st.get("complete"), str(get_host_status(repo_key) or "")),
+        _health_val)
     return _fields
 
 
@@ -1059,6 +1097,13 @@ def get_gitcode_repo_config(owner: str, repo: str,
     # R16.2.3: 返回仓库级 bot token 状态（Issue #4411：读口收敛到 _repo_credential_snapshot，
     # 健康状态与存在性必须同源，否则「有凭据」与「健康」两处会读出不同答案）
     _bot_token_status, _has_repo_bot_token = _repo_credential_snapshot(_rk)
+    # Issue #6677：推送凭据健康（valid/expiring_soon/expired/denied/unknown + 到期/校验时间）。
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_for_repo
+        _push_health = push_credential_health_for_repo(_rk)
+    except Exception as _phe:  # noqa: BLE001 - 投影失败按未知，不阻断设置页
+        log.warning(f"settings: push credential health failed ({_rk}): {_phe}")
+        _push_health = {}
 
     return {
         "devops_bot_token_exists": bool(bot_token),
@@ -1074,6 +1119,11 @@ def get_gitcode_repo_config(owner: str, repo: str,
         "bot_username": bot_username,
         # Issue #6425：托管凭据完整性（缺推送凭据时给出缺失项，前端据此展示补绑入口）
         **_credential_state_fields(_rk),
+        # Issue #6677：推送凭据健康投影（读取零上游调用）
+        "push_credential_health": _push_health.get("push_credential_health") or "",
+        "push_credential_source": _push_health.get("push_credential_source") or "",
+        "expires_at": _push_health.get("expires_at") or "",
+        "checked_at": _push_health.get("checked_at") or "",
     }
 
 class GitCodeRepoConfig(BaseModel):
@@ -1278,6 +1328,7 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
         from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
         _st = _recon(repo_key) or {}
         _response["is_hosted"] = bool(_st.get("complete"))
+        _response["credential_complete"] = bool(_st.get("complete"))
         _response["missing"] = _st.get("missing", [])
     except Exception as _re:
         _log.warning(f"settings: reconcile host status failed repo={repo_key}: {_re}")
@@ -3856,6 +3907,9 @@ class BetaApplyBody(BaseModel):
     surveyData: dict = {}
     # Issue #4481：系统邮件已配置时必须携带该邮箱的验证码（前端发码后回填）。
     code: str = ""
+    # Issue #6300 A 档：归属核验凭据（可选）——「验证我的账号」OAuth 回调签发，
+    # 验签+核对渠道/账号名一致后转发上游并带 verified 标记；未携带=未核验路径。
+    verifyToken: str = ""
 
 
 #: 限流类错误码：客户端该退避重试 → 429。其余错误码是「服务端/上游故障」→ 5xx。
@@ -4091,6 +4145,56 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
             "message": "该平台账号不存在，请检查后重试",
         })
 
+    # ── Issue #6300 A 档：归属核验凭据验签 ─────────────────────────────
+    # 「验证我的账号」签发的凭据在此验签：通过 → 转发上游带 verified=True；未携带
+    # → 未核验路径照常放行（C 档手填不取消）；验签失败/不一致 → 400 不转发
+    # 不烧验证码（凭据无效说明账号名被篡改过，这正是本单要拦的归属错位面）。
+    from src.domains.mgmt.auth.beta_apply_verify import verify_credential
+    verified = False
+    if (body.verifyToken or "").strip():
+        v_ok, v_reason = verify_credential(
+            (body.verifyToken or "").strip(),
+            account_type,
+            (body.accountName or "").strip())
+        if v_ok:
+            verified = True
+            ba_metrics.record_verify("accepted")
+            # 架构闸 C3：验签通过也要可审计（谁在何时用哪条凭据为哪个 login 过核验）
+            try:
+                from src.domains.mgmt.auth import audit as auth_audit
+                auth_audit.log_audit(
+                    "beta_apply_verify_accepted", user_id=0,
+                    detail={"result": "accepted", "provider": account_type,
+                            "login": auth_audit.mask_identifier(
+                                (body.accountName or "").strip())})
+            except Exception:  # noqa: BLE001 - 审计失败不影响提交链路
+                pass
+        else:
+            # reason 归一进指标枚举（expired/reused/…→invalid/mismatch*→mismatch）
+            # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
+            # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
+            _vr = "mismatch" if str(v_reason).startswith("mismatch") else (
+                v_reason if v_reason in ("expired", "reused") else "invalid")
+            ba_metrics.record_verify(_vr)
+            ba_metrics.record_submit("verify_invalid")
+            try:
+                from src.domains.mgmt.auth import audit as auth_audit
+                auth_audit.log_audit(
+                    "beta_apply_verify_accepted", user_id=0,
+                    detail={"result": "rejected", "reason": _vr,
+                            "provider": account_type,
+                            "login": auth_audit.mask_identifier(
+                                (body.accountName or "").strip())})
+            except Exception:  # noqa: BLE001 - 审计失败不影响提交链路
+                pass
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": "BETA_APPLY_VERIFY_INVALID",
+                "message": "账号核验凭据无效或不匹配，请重新验证账号",
+            })
+    else:
+        ba_metrics.record_verify("present")
+
     email = (body.email or "").lower().strip()
     email_configured = is_email_configured()
     if email_configured:
@@ -4123,6 +4227,10 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 "phone": body.phone,
                 "reason": reason,
                 "surveyData": body.surveyData,
+                # Issue #6300 D 档：审核侧区分已核验/未核验——上游 Admin Console
+                # 透传进申请记录；已核验按核验值回写白名单，未核验维持人工复核。
+                "verified": verified,
+                "verifiedProvider": account_type if verified else "",
             },
             timeout=10.0
         )
@@ -4161,10 +4269,15 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
         record_application(body.accountType, body.accountName, email,
                            email_verified=email_verified,
                            ip=get_client_ip(request))
+        # Issue #6300：转发成功后作废核验凭据（单次性锚点，同验证码消费口径）。
+        if verified:
+            from src.domains.mgmt.auth.beta_apply_verify import consume_credential
+            consume_credential((body.verifyToken or "").strip())
 
     payload.setdefault("success", forwarded_ok)
     payload["email_configured"] = bool(email_configured)
     payload["email_verified"] = email_verified
+    payload["verified"] = bool(verified)   # Issue #6300：归属核验结果透出
     ba_metrics.record_submit("ok" if forwarded_ok else "forward_failed")
     if not email_configured:
         payload.setdefault("email_verify_message", "当前未开启邮箱验证")
@@ -4271,7 +4384,16 @@ def list_vcs_platforms_public():
         })
     return {"platforms": out}
 
-def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
+# 展示字段陈旧无害。该端点四台合计实测约每 14 秒一次请求，取 20 倍余量；条目按引擎计、
+# 不按可见集合，所以分页/筛选各自命中同一份结果，跨用户共享。
+_RECENT_MODELS_TTL = 300.0
+# 在册引擎实测 125 个（单 owner 最多 118 个）；触顶整体清空后下一次请求全量聚合一次。
+_RECENT_MODELS_CACHE_MAX = 512
+_recent_models_cache: dict[int, tuple[float, list[dict]]] = {}
+_recent_models_cache_lock = threading.Lock()
+
+
+def _recent_models_by_runtime(runtime_ids: list[int | None]) -> dict[int, list[dict]]:
     """按 runtime_ids 批量聚合 obs_llm_usage 的最近实际使用模型（top N）。
 
     单条 GROUP BY（engine_id × model 维度一次查询，避免 N+1），
@@ -4279,34 +4401,74 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
     返回 {runtime_id: [{model, count, last_used_at}, ...]}；无用量/异常返回空 dict。
     安全约束（Issue #865 Spec）：仅聚合模型名字段，不取 base_url/api_key。
     """
-    ids = [int(rid) for rid in (runtime_ids or []) if rid]
+    ids = sorted({int(rid) for rid in (runtime_ids or []) if rid})
     if not ids:
         return {}
-    from src.kernel.session_manager import db, db_lock
+    # 引擎列表首屏每次都要这份聚合，而它是一条 GROUP BY 全表聚合的查询（生产实测
+    # 单条 484ms，占该端点进程内耗时的近七成）。「最近使用模型」是展示字段，
+    # _RECENT_MODELS_TTL 内的陈旧无害。缓存键取单个引擎 id：列表请求各自带一页的
+    # 引擎集合，用集合当键会让每页、每种筛选各 miss 一次。
+    _now = time.time()
     out: dict[int, list[dict]] = {}
+    _missing: list[int] = []
+    with _recent_models_cache_lock:
+        for _rid in ids:
+            _hit = _recent_models_cache.get(_rid)
+            if _hit is not None and _now - _hit[0] <= _RECENT_MODELS_TTL:
+                out[_rid] = copy.deepcopy(_hit[1])
+            else:
+                _missing.append(_rid)
+    if not _missing:
+        return out
+    from src.kernel.session_manager import db, db_lock
+    merged: dict[int, dict[str, dict]] = {}
     try:
         # obs_llm_usage 归 insight：聚合走该域原语（任意拓扑；只取模型名字段）
         from src.domains.insight import public as _insight_public  # noqa: PLC0415
         # 走 provider（GSB，mgmt → insight）；失败回落 insight 域原语
         try:
             from src.kernel.gsb.provider import get_service as _gs
-            _rows = _gs("insight").aggregate_llm_usage(ids)
+            _rows = _gs("insight").aggregate_llm_usage(_missing)
         except Exception as _ge:  # noqa: BLE001
             from src.kernel.config import log as _lg
             _lg.debug(f"settings: provider aggregate_llm_usage failed, fallback: {_ge}")
-            _rows = _insight_public.aggregate_llm_usage(ids)
+            _rows = _insight_public.aggregate_llm_usage(_missing)
         for eng_id, m_key, m_raw, cnt, last_used in _rows:
-                model = str(m_key or m_raw or "").strip()
-                if not model:
+                # 归一名（空/unknown 回落 raw，仍无效归一哨兵）与总览同一口径
+                # （insight.effective_model，Issue #6456）。
+                model = _insight_public.effective_model(m_key, m_raw)[:120]
+                if model == _insight_public.model_unknown():
+                    # 哨兵行不进「最近使用模型」：面板拿不到真名交前端
+                    # recent_models_empty 占位（zh/en i18n），后端不放展示文案。
                     continue
-                out.setdefault(int(eng_id or 0), []).append(
-                    {"model": model[:120], "count": int(cnt or 0), "last_used_at": last_used or ""})
+                # 归一名相同的分组行（SQL 按 model_key/model_raw 分组，('unknown','unknown')
+                # 与 ('','') 归一后同为哨兵）按归一名作 dict 键合并计数，避免 Top N 出现
+                # 重复模型名；合并键与存储值同为截断后的名字，同名超长名不会因截断拆出多行。
+                by_model = merged.setdefault(int(eng_id or 0), {})
+                row = by_model.get(model)
+                if row is None:
+                    by_model[model] = {"model": model, "count": int(cnt or 0),
+                                       "last_used_at": last_used or ""}
+                else:
+                    row["count"] += int(cnt or 0)
+                    if (last_used or "") > row["last_used_at"]:
+                        row["last_used_at"] = last_used or ""
     except Exception as e:
         log.warning(f"recent_models aggregation failed: {e}")
-        return {}
-    for rows in out.values():
-        rows.sort(key=lambda r: (-r["count"], r["last_used_at"]))
-        del rows[_RECENT_MODELS_TOP_N:]
+        return out
+    _fresh: dict[int, list[dict]] = {}
+    for eng_id, by_model in merged.items():
+        rows = sorted(by_model.values(), key=lambda r: (-r["count"], r["last_used_at"]))
+        _fresh[eng_id] = rows[:_RECENT_MODELS_TOP_N]
+    # 没有用量历史的引擎也落空结果，否则每页都会为同一批引擎重复聚合。
+    for _rid in _missing:
+        _fresh.setdefault(_rid, [])
+    with _recent_models_cache_lock:
+        if len(_recent_models_cache) + len(_fresh) > _RECENT_MODELS_CACHE_MAX:
+            _recent_models_cache.clear()
+        for _rid, _val in _fresh.items():
+            _recent_models_cache[_rid] = (_now, copy.deepcopy(_val))
+    out.update(_fresh)
     return out
 
 def _attach_engine_models(runtimes: list[dict]) -> None:
@@ -4418,6 +4580,29 @@ def _sb_cred_brief_map() -> dict:
     except Exception as e:
         log.warning(f"sandbox cred brief map unavailable: {e}")
         return {}
+
+
+def _sb_provider_ids_by_name(name: str) -> list[str]:
+    """provider 名 → grape_t_sandbox_provider_config.id 列表（id 为 UUIDv4 TEXT）。
+
+    provider 名的两种历史语义都兼容（与 GET /sandbox-providers 的 name 同源）：
+      · 凭据 brief 名（runtime_credentials.name，经 _sb_cred_brief_map）
+      · platform 字符串（老 key_file 时代的 provider 标识）
+    无匹配返回空列表——调用方按 WHERE 1=0 处理（GT-STT-03 空集互等语义）。
+    该表按 platform 标识、无 provider 列（grape#6666）；id 一律以字符串原样
+    传出，provider_id 列同为 TEXT，禁止对 UUID 主键做 int() 强转。
+    """
+    from src.kernel.bulk_read import reader
+    _sb_brief = _sb_cred_brief_map()
+    out: list[str] = []
+    with reader() as c:
+        c.execute("SELECT id, platform, runtime_credential_id FROM grape_t_sandbox_provider_config")
+        for r in c.fetchall():
+            b = _sb_brief.get(int(r[2] or 0)) if r[2] else None
+            nm = (b[0] if b else "") or ""
+            if nm == name or (r[1] or "") == name:
+                out.append(str(r[0]))
+    return out
 
 
 def _sb_cred_report_owner(cred_id: int, user) -> bool:
@@ -4536,8 +4721,15 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         else:
             # 前端用户：返回全部模板（管理界面需展示所有模板）
             if provider:
-                base_where = "WHERE provider=?"
-                base_params = [provider]
+                # [删 provider 列] 字符串筛选改 provider_id 解析（grape#6666）
+                _pids = _sb_provider_ids_by_name(provider)
+                if _pids:
+                    _ph = ",".join("?" * len(_pids))
+                    base_where = f"WHERE provider_id IN ({_ph})"
+                    base_params = _pids
+                else:
+                    base_where = "WHERE 1=0"
+                    base_params = []
             else:
                 base_where = ""
                 base_params = []
@@ -4635,7 +4827,7 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
             "engines, preinstalled, disk_size_mb, enabled, created_at, updated_at, created_by, updated_by) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             # 新建模板默认 enabled=1（用户显式创建即生效；启用/禁用走操作栏 toggle）
-            (tpl_id, body.name, _provider_name, body.provider_id, body.template_id, body.alias, body.description,
+            (tpl_id, body.name, body.provider_id, body.template_id, body.alias, body.description,
              "[]", body.preinstalled, body.disk_size_mb, 1,
              _now, _now, user.get("username", ""), user.get("username", "")))
         db.commit()
@@ -5356,7 +5548,8 @@ def update_provider_config(provider: str, body: dict, user: dict = Depends(requi
 
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT id, api_key_enc FROM grape_t_sandbox_provider_config WHERE provider=?", (provider,))
+        # [2026-12-12 修复] provider 参数是 platform 名；该表无 provider 列（grape#6666）
+        c.execute("SELECT id, api_key_enc FROM grape_t_sandbox_provider_config WHERE platform=?", (provider,))
         row = c.fetchone()
         # enabled 处理：传了值 → 覆盖；没传 → 保留 DB 旧值（UPDATE）/ 默认 1（INSERT）
         enabled_val = body.get("enabled")
@@ -5378,15 +5571,12 @@ def update_provider_config(provider: str, body: dict, user: dict = Depends(requi
                     (endpoint, api_key_enc, extra_json, user["username"], row[0]),
                 )
         else:
-            # 新增行
-            api_key_plain = body.get("api_key") or ""
-            api_key_enc = encrypt(api_key_plain) if api_key_plain else ""
-            from src.kernel.sandbox_uid import new_row_uid as _nru_pc
-            c.execute(
-                "INSERT INTO grape_t_sandbox_provider_config (id, endpoint, api_key_enc, extra_config, enabled, updated_by) "
-                "VALUES (?,?,?,?,?,?)",
-                (_nru_pc(), endpoint, api_key_enc, extra_json, 1 if enabled_val is None or enabled_val else 0, user["username"]),
-            )
+            # 新增行：runtime_credential_id 为 NOT NULL 且无默认，此处 body 无凭据可写。
+            # Provider 只能由平台凭据上报创建，故拒绝而不是落一行无凭据配置。
+            raise HTTPException(status_code=404, detail={
+                "code": 404,
+                "message": f"provider 配置不存在: {provider}；请先通过平台凭据创建 Provider 后再更新",
+            })
         db.commit()
     log.info(f"provider config updated: user={user['username']} provider={provider}")
     return {"provider": provider, "message": "配置已更新"}

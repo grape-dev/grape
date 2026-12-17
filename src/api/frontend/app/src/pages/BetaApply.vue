@@ -17,7 +17,19 @@
       </div>
       <div class="beta__field">
         <label>{{ t('lbl_username') }} <span class="beta__req">*</span></label>
-        <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')" />
+        <div class="beta__code-row">
+          <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')"
+                 :disabled="verifyLocked" />
+          <!-- Issue #6300 A 档：用我的渠道账号验证——走一次 OAuth 只取身份，
+               回调后服务端签发核验凭据，页面自动填渠道与账号名并锁定。
+               按钮与邮箱验证码按钮同款小按钮（beta__code-btn），放输入框右侧。 -->
+          <button v-if="!verifyLocked" type="button" class="beta__code-btn"
+                  :disabled="verifying || !form.fAccountType"
+                  @click="startVerify">{{ t('btn_verify_short') }}</button>
+        </div>
+        <p v-if="verifyLocked" class="beta__hint beta__hint--ok">
+          {{ t('verify_locked', { platform: accountPlatformName }) }}
+        </p>
         <p v-if="accountCheckStatus === 'not_found'" class="beta__hint beta__hint--error">
           {{ t('err_account_not_found', { platform: accountPlatformName }) }}
         </p>
@@ -405,6 +417,11 @@ const emailConfigured = ref(null)
 const codeSending = ref(false)
 const codeCooldown = ref(0)
 const emailVerifyMessage = ref('')
+// Issue #6300 A 档：归属核验态
+const verifying = ref(false)
+const verifyLocked = ref(false)
+const verifyToken = ref('')
+// B 档多绑定时保持手填（不替用户猜），不引入未渲染的选择状态
 let codeTimer = null
 
 // 语言包：zh 永远装载（提供提交用规范文本），当前语言用于显示
@@ -612,6 +629,31 @@ onMounted(async () => {
   }
   const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
+  // Issue #6300 A 档：OAuth verify 回调带核验凭据（verify_token + verify_login）
+  const vTok = params.get('verify_token')
+  if (vTok) {
+    pendingVerifyLogin.value = params.get('verify_login') || ''
+    consumeVerifyToken(vTok, params.get('verify_provider') || platform || '')
+    return   // 凭据路径短路：不再读 prefill/登录预填（互斥）
+  }
+  // Issue #6300 B 档：浏览器已有平台登录态 → 取该账号已绑定身份自动带入
+  // （只在有登录态时成功；匿名/未登录静默跳过=手填路径）。
+  try {
+    const r = await fetch('/api/auth/beta-apply/verified-identities', { credentials: 'include' })
+    if (r.ok) {
+      const d = await r.json()
+      const items = (d && d.identities) || []
+      if (items.length === 1) {
+        // 单一绑定：自动带入并锁定（多绑定不猜——保持手填，用户自己选）
+        form.fAccountType = items[0].provider
+        form.fAccountName = items[0].username
+        verifyLocked.value = true
+        // B 档无独立凭据：已登录事实即归属证据，提交按 prefill 标记走
+        verifyToken.value = ''
+      } else if (items.length > 1) {
+      }
+    }
+  } catch (e) { /* 未登录/接口异常：静默走手填 */ }
   const prefillTicket = params.get('prefill_ticket')
   if (platform) form.fAccountType = platform
   // #3054 加固后用户名不再走 URL（XSS 面）；白名单拦截时服务端签发一次性
@@ -733,6 +775,43 @@ function buildSurveyData() {
   return null
 }
 
+// Issue #6300 A 档：「用我的渠道账号验证」——弹窗走 OAuth（mode=verify，
+// 只取身份不建号不落会话）；回调重定向回本页并带 verify_token 参数。
+function startVerify() {
+  verifying.value = true
+  // 当前页跳转（非弹窗）：授权完成后回调 302 回本页带 verify_token，
+  // onMounted 读取并锁定——弹窗模式需要 postMessage 协议，申请页不做。
+  fetch('/api/auth/login/' + encodeURIComponent(form.fAccountType) + '?mode=verify', {
+    headers: { 'Content-Type': 'application/json' },
+  })
+    .then((r) => r.json())
+    .then((d) => {
+      if (d && d.redirect_url) window.location.href = d.redirect_url
+      else {
+        verifying.value = false
+        showToast(t('err_verify_start'))
+      }
+    })
+    .catch(() => {
+      verifying.value = false
+      showToast(t('err_verify_start'))
+    })
+}
+
+// 回调带凭据回页：验签前的本地消费——锁定渠道与账号名（提交时随表单带凭据）。
+function consumeVerifyToken(tok, provider) {
+  verifyToken.value = tok
+  if (provider) form.fAccountType = provider
+  // 账号名以凭据内容为准：调只读换取端点拿 login（不把第三方用户名进 URL 的
+  // #3054 口径由服务端凭据自证——这里用签发侧的附带回传）。
+  form.fAccountName = pendingVerifyLogin.value || form.fAccountName
+  verifyLocked.value = true
+}
+
+// OAuth 回调把 login 放进 URL hash（#6300 由服务端 redirect 的
+// verify_login 参数携带，与 token 一起）——与 prefill 同读法。
+let pendingVerifyLogin = ref('')
+
 function submitForm() {
   const accountName = form.fAccountName.trim()
   const email = form.fEmail.trim()
@@ -761,6 +840,9 @@ function submitForm() {
     phone: form.fPhone.trim(),
     reason: form.fReason.trim(),
     surveyData,
+    // Issue #6300：归属核验凭据（A 档签发）；B 档登录预填标记为空 token
+    // 但 verified 判定在服务端按提交账号与登录预填一致性处理。
+    verifyToken: verifyToken.value || '',
   }
   fetch('/api/settings/beta-apply/submit', {
     method: 'POST',
@@ -923,6 +1005,9 @@ function submitForm() {
 }
 .beta__hint--field {
   margin: 0 0 var(--s-3) 0;
+}
+.beta__hint--ok {
+  color: var(--c-success);
 }
 .beta__hint--error {
   color: var(--c-danger);

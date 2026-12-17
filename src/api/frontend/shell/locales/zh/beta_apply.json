@@ -110,5 +110,8 @@
   "err_account_not_found": "该 {platform} 账号不存在，请检查后重试",
   "err_username_not_found": "该平台账号不存在，请检查后重试",
   "account_check_unknown": "暂无法校验该账号，可直接提交",
-  "account_checking": "正在校验账号…"
+  "account_checking": "正在校验账号…",
+  "verify_locked": "已核验：{platform} 账号已锁定",
+  "err_verify_start": "无法发起账号验证，请稍后重试或手动填写",
+  "btn_verify_short": "自动回填"
 }

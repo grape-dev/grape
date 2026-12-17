@@ -14,6 +14,7 @@ import subprocess
 import pytest
 
 from src.domains.runtime.engine import repogit
+from src.domains.runtime.engine import task_timeout
 
 
 def _git(args, cwd):
@@ -44,8 +45,27 @@ def _patch(git_src, tmp_path, monkeypatch):
 
 
 class TestCloneTimeoutConfig:
-    def test_default_is_120s_and_shorter_than_watchdog(self):
-        assert repogit.git_clone_timeout({"repo_key": "gitcode:o/r"}) == 120.0
+    def test_default_is_shorter_than_watchdog(self):
+        assert (repogit.git_clone_timeout({"repo_key": "gitcode:o/r"})
+                == repogit.DEFAULT_GIT_CLONE_TIMEOUT)
+
+    def test_effective_window_stays_below_the_watchdog(self):
+        # 断言的是被测行为而不是配置算术：无论余量 env 调成多少，生效窗口都必须
+        # 短于任务侧生效阈值，否则看门狗先判死（配置算术相减不是保证）。
+        info = repogit.git_clone_timeout_info({"repo_key": "gitcode:o/r"})
+        threshold, _src = task_timeout.no_progress_timeout_sec(
+            {"repo_key": "gitcode:o/r"}, task_timeout.load_timeout_config())
+        assert info["effective"] < float(threshold)
+
+    def test_margin_env_override_is_honoured(self, monkeypatch):
+        # 余量按调用解析（不在导入期定格）：调大余量必须立刻压缩生效窗口。
+        monkeypatch.setenv("GRAPE_GIT_CLONE_WATCHDOG_MARGIN", "120")
+        info = repogit.git_clone_timeout_info({"repo_key": "gitcode:o/r"})
+        threshold, _src = task_timeout.no_progress_timeout_sec(
+            {"repo_key": "gitcode:o/r"}, task_timeout.load_timeout_config())
+        assert info["budget"] == pytest.approx(float(threshold) - 120.0)
+        assert info["effective"] == min(repogit.resolve_clone_timeout(), info["budget"])
+        assert info["effective"] < repogit.DEFAULT_GIT_CLONE_TIMEOUT
 
     def test_env_override(self, monkeypatch):
         monkeypatch.setenv(repogit.GRAPE_GIT_CLONE_TIMEOUT_ENV, "240")

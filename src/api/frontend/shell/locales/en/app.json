@@ -367,7 +367,11 @@
     "beta_form_send_code_failed": "Failed to send the code: ",
     "beta_form_email_code_hint": "Verify your email before submitting. After the account is created it becomes your account security email.",
     "beta_form_email_code_skipped": "Email verification is currently disabled, so you can submit directly.",
-    "beta_email_code_required": "Please enter the email verification code"
+    "beta_email_code_required": "Please enter the email verification code",
+    "beta_verify_short": "Autofill",
+    "beta_verify_locked": "Verified: account locked",
+    "beta_verify_need_platform": "Select a platform first",
+    "beta_verify_start_failed": "Could not start verification; fill manually"
   },
   "repo": {
     "select": "Select repository...",
@@ -385,7 +389,12 @@
     "no_match": "No matching repositories",
     "org_project": "Organization project",
     "provider_all": "All",
-    "search_clear": "Clear search"
+    "search_clear": "Clear search",
+    "pinned_group": "Pinned",
+    "pin": "Pin to top",
+    "unpin": "Unpin",
+    "pin_limit": "Pinned limit reached ({limit})",
+    "pin_failed": "Pin operation failed"
   },
   "toast": {
     "theme_switched_default": "Switched to Default theme",

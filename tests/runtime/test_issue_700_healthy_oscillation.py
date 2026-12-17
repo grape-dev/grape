@@ -90,10 +90,16 @@ def _do_register(runtimes: list, cid: int, device_name: str = "dev"):
 
 
 def _do_heartbeat(probe_results: dict, runtime_ids: list, cid: int):
-    """直接调用 runtime_heartbeat（同 test_issue_490 先例）。"""
+    """直接调用 runtime_heartbeat（绕过鉴权，传 credential_id=cid）。
+
+    async 端点必须真跑（asyncio.run）——只造协程不 await 会静默不写库，
+    「连败降 0」断言恒失真（#6187 登记 CI 时实测的基线红测根因）。
+    """
+    import asyncio
+
     from src.domains.runtime.routes.runtime import runtime_heartbeat, HeartbeatBody
     body = HeartbeatBody(runtime_ids=runtime_ids, probe_results=probe_results)
-    return runtime_heartbeat(body, _FakeRequest(), credential_id=cid)
+    return asyncio.run(runtime_heartbeat(body, _FakeRequest(), credential_id=cid))
 
 
 def _mk_engine(name: str, healthy: bool) -> dict:
@@ -523,13 +529,17 @@ class TestPyvenvScriptsDirFix:
 # ============================ 切片 7：register 守卫新鲜窗口 env 校验（#837 Suggested-1） ============================
 
 class TestProbeFreshWindowValidation:
-    """RUNTIME_PROBE_INTERVAL / RUNTIME_PROBE_FRESH_WINDOW 非法值不得静默失效守卫。"""
+    """RUNTIME_PROBE_INTERVAL / RUNTIME_PROBE_FRESH_WINDOW 非法值不得静默失效守卫。
+
+    Issue #6187（D）：探活间隔缺省 600s → 1800s，新鲜窗口缺省随之 1200s → 3600s
+    （窗口 = 2×间隔，缺省值单源在 engine/probe_defaults.py）。
+    """
 
     def test_default_window(self, monkeypatch):
         import src.domains.runtime.routes.runtime as rt
         monkeypatch.delenv("RUNTIME_PROBE_INTERVAL", raising=False)
         monkeypatch.delenv("RUNTIME_PROBE_FRESH_WINDOW", raising=False)
-        assert rt._resolve_probe_fresh_window() == 1200
+        assert rt._resolve_probe_fresh_window() == 3600  # Issue #6187：缺省间隔 1800s ×2
 
     def test_interval_override(self, monkeypatch):
         import src.domains.runtime.routes.runtime as rt
@@ -547,27 +557,27 @@ class TestProbeFreshWindowValidation:
         import src.domains.runtime.routes.runtime as rt
         monkeypatch.setenv("RUNTIME_PROBE_INTERVAL", "abc")
         monkeypatch.delenv("RUNTIME_PROBE_FRESH_WINDOW", raising=False)
-        assert rt._resolve_probe_fresh_window() == 1200
+        assert rt._resolve_probe_fresh_window() == 3600  # Issue #6187：缺省间隔 1800s ×2
 
     def test_interval_zero_falls_back(self, monkeypatch):
         import src.domains.runtime.routes.runtime as rt
         monkeypatch.setenv("RUNTIME_PROBE_INTERVAL", "0")
         monkeypatch.delenv("RUNTIME_PROBE_FRESH_WINDOW", raising=False)
-        assert rt._resolve_probe_fresh_window() == 1200
+        assert rt._resolve_probe_fresh_window() == 3600  # Issue #6187：缺省间隔 1800s ×2
 
     def test_fresh_window_zero_clamped(self, monkeypatch):
         """0/负数不再静默禁用守卫：钳制回退默认。"""
         import src.domains.runtime.routes.runtime as rt
         monkeypatch.delenv("RUNTIME_PROBE_INTERVAL", raising=False)
         monkeypatch.setenv("RUNTIME_PROBE_FRESH_WINDOW", "0")
-        assert rt._resolve_probe_fresh_window() == 1200
+        assert rt._resolve_probe_fresh_window() == 3600  # Issue #6187：缺省间隔 1800s ×2
         monkeypatch.setenv("RUNTIME_PROBE_FRESH_WINDOW", "-5")
-        assert rt._resolve_probe_fresh_window() == 1200
+        assert rt._resolve_probe_fresh_window() == 3600  # Issue #6187：缺省间隔 1800s ×2
 
     def test_fresh_window_garbage_falls_back(self, monkeypatch):
         import src.domains.runtime.routes.runtime as rt
         monkeypatch.setenv("RUNTIME_PROBE_FRESH_WINDOW", "abc")
-        assert rt._resolve_probe_fresh_window() == 1200
+        assert rt._resolve_probe_fresh_window() == 3600  # Issue #6187：缺省间隔 1800s ×2
 
     def test_zero_fresh_window_guard_still_works(self, monkeypatch):
         """集成：RUNTIME_PROBE_FRESH_WINDOW=0 时守卫仍生效（探活新鲜不降级）。"""

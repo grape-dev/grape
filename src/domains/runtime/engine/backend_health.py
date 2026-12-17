@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import socket
 import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
+from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.owner_db import owner_db
 from src.domains.runtime.engine.backend_capability import (
     BLOCKING_STATUSES,
@@ -39,6 +42,91 @@ CAPACITY_COOLDOWN_MAX_SECONDS = max(
 #: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
 #: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
+#: 认领后未建立会话的引擎短期黑名单前缀。与后端不可用区分只用于审计/冷却口径：
+#: 两者都经同一熔断字段（circuit_open_until）排除认领，跨主控共享且到期自动恢复。
+NO_SESSION_REASON_PREFIX = "no_session:"
+#: no-session 黑名单默认时长：引擎未起会话多为进程/拉起瞬态，短于后端熔断，
+#: 让它在窗口后重新参与调度，而不是长期被判不可用。
+NO_SESSION_COOLDOWN_SECONDS = max(
+    1, int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_SECONDS", "120")))
+NO_SESSION_COOLDOWN_MAX_SECONDS = max(
+    NO_SESSION_COOLDOWN_SECONDS,
+    int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_MAX_SECONDS", "600")))
+
+# Issue #6708：探活失败按 host+engine+reason 归因限流。冷却到期不等于需要再喊一次
+# ——同一原因在一个更宽的观察窗口内只完整告警一次，其余只累计计数；窗口内仍照常
+# 刷新状态/递增 strikes，摘流行为不变。
+PROBE_WARN_DEDUPE_SECONDS = max(
+    1.0, float(os.environ.get("PROBE_WARN_DEDUPE_SECONDS", "1800")))
+_PROBE_WARN_DEDUPER = WindowDeduper(PROBE_WARN_DEDUPE_SECONDS)
+_PROBE_REASON_LOCK = threading.Lock()
+_PROBE_REASON_COUNTS: dict[str, int] = {}
+_PROBE_REASON_SUPPRESSED = 0
+
+# ``eio`` 只按独立 token 匹配：裸子串会命中文案里恰好含 e/i/o 连写的无关片段
+# （引擎名、路径段等），误归 disk_io_error。
+_EIO_TOKEN_RE = re.compile(r"(^|[^a-z0-9])eio([^a-z0-9]|$)")
+
+
+def _host_id() -> str:
+    try:
+        return (socket.gethostname() or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def classify_probe_failure_reason(reason: str) -> str:
+    """把探活/执行失败文案归一为可归因 reason（容量类优先）。"""
+    text = str(reason or "").strip().lower()
+    if not text:
+        return "other"
+    if ("no space left" in text or "enospc" in text
+            or "errno 28" in text or "没有空间" in text):
+        return "enospc"
+    if ("disk quota" in text or "edquot" in text or "errno 122" in text):
+        return "edquot"
+    if ("disk i/o error" in text or "input/output error" in text
+            or "errno 5 " in text or "errno 5:" in text
+            or _EIO_TOKEN_RE.search(text)):
+        return "disk_io_error"
+    return "other"
+
+
+def probe_failure_metrics_snapshot() -> dict:
+    """按 reason 的探活失败计数（随心跳上报；结构化 metric 归因用）。"""
+    with _PROBE_REASON_LOCK:
+        counts = dict(_PROBE_REASON_COUNTS)
+        suppressed = int(_PROBE_REASON_SUPPRESSED)
+    counts["suppressed"] = suppressed
+    return {"probe_failure_reason_counts": json.dumps(counts, ensure_ascii=False, sort_keys=True)}
+
+
+def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
+                        reason: str, tail: str) -> bool:
+    """按 host+engine+reason 去重输出探活 WARNING；被折叠时只累计计数并返回 False。"""
+    global _PROBE_REASON_SUPPRESSED
+    reason_class = classify_probe_failure_reason(reason)
+    key = f"{_host_id()}|{engine or '-'}|{reason_class}"
+    with _PROBE_REASON_LOCK:
+        _PROBE_REASON_COUNTS[reason_class] = _PROBE_REASON_COUNTS.get(reason_class, 0) + 1
+    decision = _PROBE_WARN_DEDUPER.note(key)
+    if not decision.emit_full:
+        with _PROBE_REASON_LOCK:
+            _PROBE_REASON_SUPPRESSED += 1
+        log.info(
+            f"{event}_SUPPRESSED: runtime_id={runtime_id} engine={engine} "
+            f"reason_class={reason_class} folded={decision.folded} "
+            f"metric=grape_engine_probe_failure_total{{reason={reason_class}}}")
+        return False
+    if decision.folded:
+        log.warning(
+            f"{event}_FOLDED: {decision.folded} duplicate probe failure(s) suppressed "
+            f"in prior window (engine={engine} reason_class={reason_class})")
+    getattr(log, level)(
+        f"{event}: runtime_id={runtime_id} engine={engine} {tail} "
+        f"reason_class={reason_class} "
+        f"metric=grape_engine_probe_failure_total{{reason={reason_class}}}")
+    return True
 
 
 def _now_iso() -> str:
@@ -85,6 +173,15 @@ def _degraded_cooldown_seconds(strikes: int) -> int:
 
 def is_capacity_reason(reason: str) -> bool:
     return str(reason or "").strip().lower().startswith(CAPACITY_REASON_PREFIX)
+
+
+def is_no_session_reason(reason: str) -> bool:
+    return str(reason or "").strip().lower().startswith(NO_SESSION_REASON_PREFIX)
+
+
+def _no_session_cooldown_seconds(fail_count: int) -> int:
+    n = max(1, int(fail_count or 1))
+    return min(NO_SESSION_COOLDOWN_SECONDS * (2 ** (n - 1)), NO_SESSION_COOLDOWN_MAX_SECONDS)
 
 
 def _capacity_cooldown_seconds(fail_count: int) -> int:
@@ -160,12 +257,13 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                     "backend_checked_at=?, circuit_open_until=?, circuit_fail_count=?, "
                     "circuit_half_open=0 WHERE id=?",
                     (status, reason, checked_at, _until, _strikes, runtime_id))
-                log.warning(
-                    f"ENGINE_BACKEND_DEGRADED: runtime_id={runtime_id} engine={name} "
+                _emit_probe_warning(
+                    "warning", "ENGINE_BACKEND_DEGRADED", runtime_id, name, reason,
                     f"reason={str(reason)[:240]} strikes={_strikes} cooldown={_cooldown}s "
                     f"circuit_open_until={_until} (excluded from claiming until cooldown ends)")
                 _audit(c, runtime_id, name, "backend_degraded",
                        {"reason": str(reason)[:500], "strikes": _strikes,
+                        "reason_class": classify_probe_failure_reason(reason),
                         "cooldown_seconds": _cooldown, "circuit_open_until": _until})
             else:
                 # 已有冷却窗口在飞：只刷新原因，不重复计数/告警，也不缩短窗口
@@ -194,23 +292,78 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
     name, _prev_status, _prev_reason, _prev_checked, _until, fail_count, _half, _healthy = row
     fail_count = int(fail_count or 0) + 1
     # Issue #6132：容量类失败用独立冷却时长（仍是同一熔断/认领排除入口）。
-    cooldown = (_capacity_cooldown_seconds(fail_count) if is_capacity_reason(reason)
-                else _cooldown_seconds(fail_count))
+    # Issue #6670：no-session 用更短的黑名单窗口；到期即重新参与认领。
+    if is_capacity_reason(reason):
+        cooldown = _capacity_cooldown_seconds(fail_count)
+    elif is_no_session_reason(reason):
+        cooldown = _no_session_cooldown_seconds(fail_count)
+    else:
+        cooldown = _cooldown_seconds(fail_count)
     until = (datetime.now(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
     checked_at = _now_iso()
     c.execute(
         "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, backend_checked_at=?, "
         "healthy=0, circuit_open_until=?, circuit_fail_count=?, circuit_half_open=0 WHERE id=?",
         (STATUS_UNAVAILABLE, reason, checked_at, until, fail_count, runtime_id))
+    _kind = "no_session_blacklist" if is_no_session_reason(reason) else "backend_circuit_open"
     log.warning(
-        f"ENGINE_BACKEND_CIRCUIT_OPEN: runtime_id={runtime_id} engine={name} "
+        f"ENGINE_{_kind.upper()}: runtime_id={runtime_id} engine={name} "
         f"reason={str(reason)[:240]} fail_count={fail_count} cooldown={cooldown}s "
         f"circuit_open_until={until}")
-    _audit(c, runtime_id, name, "backend_circuit_open",
+    _audit(c, runtime_id, name, _kind,
            {"reason": str(reason)[:500], "fail_count": fail_count,
             "cooldown_seconds": cooldown, "circuit_open_until": until})
     return {"runtime_id": runtime_id, "fail_count": fail_count,
             "cooldown_seconds": cooldown, "circuit_open_until": until}
+
+
+def note_no_session_blacklist(cursor, runtime_id: int, detail: str = "") -> dict:
+    """在调用方事务内登记 no-session 短期黑名单（同事务提交，跨主控共享）。
+
+    ``cursor`` 必须是调用方（sweeper）已在用的连接：回队与拉黑在同一事务落地，
+    避免中间窗口被坏引擎再次认领。
+    """
+    if not runtime_id or int(runtime_id) <= 0:
+        return {}
+    return _open_circuit_in_tx(cursor, int(runtime_id),
+                               f"{NO_SESSION_REASON_PREFIX}{str(detail or '')[:240]}")
+
+
+def reap_expired_no_session_blacklist(cursor, now: float | None = None) -> int:
+    """把 TTL 到期的 no-session 黑名单整行清回可认领态（含 healthy 复位）。
+
+    ``_open_circuit_in_tx`` 拉黑时把 healthy 置 0。派发候选的 only_healthy 过滤器读
+    的是 healthy 列，单靠 circuit_open_until 到期只放行 ``claim_eligible``，不恢复
+    healthy 会让引擎永远进不了候选池（本机 credential_id=0 不上报心跳时尤甚）。到期
+    即清空熔断字段并置 healthy=1，引擎重新入池。
+    """
+    _now = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    try:
+        cursor.execute(
+            "SELECT id, circuit_open_until FROM agent_runtimes "
+            "WHERE backend_reason LIKE ? AND COALESCE(circuit_open_until,'')!=''",
+            (NO_SESSION_REASON_PREFIX + "%",))
+        rows = cursor.fetchall() or []
+    except Exception as e:  # noqa: BLE001 - 扫描失败不影响本轮清扫
+        log.debug(f"reap_expired_no_session_blacklist scan failed: {e}")
+        return 0
+    cleared = 0
+    for rid, until in rows:
+        until_ts = _ts(until)
+        if until_ts is None or until_ts > _now:
+            continue
+        try:
+            cursor.execute(
+                "UPDATE agent_runtimes SET backend_status=?, backend_reason='', "
+                "healthy=1, circuit_open_until='', circuit_fail_count=0, "
+                "circuit_half_open=0 WHERE id=? AND backend_reason LIKE ?",
+                (STATUS_AVAILABLE, rid, NO_SESSION_REASON_PREFIX + "%"))
+            cleared += 1
+            log.info(f"ENGINE_NO_SESSION_BLACKLIST_EXPIRED: runtime_id={rid} "
+                     f"(blacklist window elapsed, healthy restored)")
+        except Exception as e:  # noqa: BLE001 - 单行失败不阻断其余
+            log.debug(f"reap_expired_no_session_blacklist update rid={rid} failed: {e}")
+    return cleared
 
 
 def _db():
@@ -391,3 +544,11 @@ def reset_cross_engine_for_tests() -> None:
         _CROSS_ENGINE_SEEN.clear()
         _CROSS_ENGINE_TOTAL = 0
         _CROSS_ENGINE_SUPPRESSED = 0
+
+
+def reset_probe_warn_dedupe_for_tests() -> None:
+    global _PROBE_REASON_SUPPRESSED
+    _PROBE_WARN_DEDUPER.reset()
+    with _PROBE_REASON_LOCK:
+        _PROBE_REASON_COUNTS.clear()
+        _PROBE_REASON_SUPPRESSED = 0

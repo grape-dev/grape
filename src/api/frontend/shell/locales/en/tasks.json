@@ -6,6 +6,7 @@
   "searching": "Searching...",
   "load_failed": "Failed to load: {{msg}}",
   "deeplink_not_found": "Issue #{{n}} not found, returned to task list",
+  "back_target_unavailable": "No requirement found for this event, returned to the list",
   "detail_not_in_results": "This issue is not in the current filter results",
   "view_list": "List",
   "view_board": "Board",
@@ -21,6 +22,8 @@
   "filter": "Filter",
   "filter_status": "Status",
   "filter_creator": "Creator",
+  "filter_summary": "Filtered: {{text}}",
+  "filter_clear": "Clear filters",
   "confirm_done": "Confirm Done",
   "admin_confirm_done": "Admin Confirm Done",
   "admin_confirm_done_message": "Confirm this requirement as done with repository admin authority? The requirement and its pipeline will be finalized, and an audit log entry will be recorded.",
@@ -159,7 +162,6 @@
     "running": "Running",
     "completed": "Completed",
     "failed": "Failed",
-    "failed_passed": "Passed (failed earlier)",
     "cancelled": "Cancelled",
     "skipped": "Skipped"
   },
@@ -189,6 +191,7 @@
     "issue": "Issue",
     "status": "Status",
     "empty": "Not dispatched yet",
+    "no_records": "No dispatch records",
     "personal_hint": "Personal workspace has no organization dispatches"
   },
   "retry_badge": "Redispatched",

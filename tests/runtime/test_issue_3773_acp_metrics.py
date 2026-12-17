@@ -32,7 +32,15 @@ def rt_db(tmp_path, monkeypatch):
             acp_state_db_bytes_freed_total REAL DEFAULT 0,
             acp_resume_skipped_total INTEGER DEFAULT 0,
             tmp_janitor_removed_items_total INTEGER DEFAULT 0,
-            tmp_janitor_removed_bytes_total REAL DEFAULT 0
+            tmp_janitor_removed_bytes_total REAL DEFAULT 0,
+            opencode_state_db_bytes REAL DEFAULT 0,
+            opencode_state_db_wal_bytes REAL DEFAULT 0,
+            opencode_state_db_total_bytes REAL DEFAULT 0,
+            opencode_state_db_growth_bytes REAL DEFAULT 0,
+            opencode_state_db_cleanup_counts TEXT DEFAULT '',
+            opencode_state_db_bytes_freed_total REAL DEFAULT 0,
+            opencode_state_db_cleanup_failed_total INTEGER DEFAULT 0,
+            probe_failure_reason_counts TEXT DEFAULT ''
         );
         CREATE TABLE agent_runtimes (
             id INTEGER PRIMARY KEY, credential_id INTEGER, name TEXT,

@@ -10,6 +10,12 @@
 # 单机模式默认（SQLite + 表前缀，grape-data 卷共享）；
 # 集群模式把 DEVOPS_DB_BACKEND=mysql + DEVOPS_DB_* 写入 .env 后 up。
 #
+# 跨进程共享的文件必须落在同一个命名卷上（容器之间不共享可写层）：
+#   grape-data   SQLite 库 + 沙箱审计路径事实（<data>/state/sandbox-audit-paths.json）
+#   grape-audit  沙箱审计 JSONL 本身（默认 /var/log/grape/，写侧在 worker 进程，
+#                读侧在 mgmt 进程）。漏挂时写侧在容器本地盘 makedirs 成功，读侧
+#                父目录不存在，/admin/sandbox/audit/* 恒 503 log_unreadable。
+#
 # 用法：cd deploy && docker compose up -d && sleep 30 && docker compose ps
 #      健康检查：curl -s http://localhost/api/health
 services:
@@ -34,6 +40,8 @@ services:
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
+      - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
       - ../examples:/app/examples
@@ -73,6 +81,8 @@ services:
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
+      - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
@@ -108,6 +118,8 @@ services:
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
+      - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
@@ -140,6 +152,8 @@ services:
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
+      - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
@@ -182,3 +196,4 @@ services:
 
 volumes:
   grape-data:
+  grape-audit:

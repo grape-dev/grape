@@ -111,6 +111,24 @@ class TestIssueWorktree:
         assert os.path.isfile(os.path.join(wt, ".skills", "implementation", "SKILL.md")), "技能不应被覆盖"
         shutil.rmtree(wt, ignore_errors=True)
 
+    def test_worktree_core_askpass_uses_only_bot_token(self):
+        """Issue #6549：linked worktree 初始化后本地 core.askpass 指向脚本，
+        仅注入 BOT_GITCODE_TOKEN 时脚本即可回显凭据。"""
+        import subprocess
+        wt = repogit.ensure_issue_worktree("gitcode:owner/repo", "coding", "5")
+        common = _git(["rev-parse", "--git-common-dir"], wt).stdout.strip()
+        if not os.path.isabs(common):
+            common = os.path.normpath(os.path.join(wt, common))
+        r = _git(["config", "--get", "core.askpass"], wt)
+        configured = r.stdout.strip()
+        assert r.returncode == 0 and os.path.dirname(configured) == common, \
+            f"core.askpass 应位于 common git dir {common}，实际 {configured}"
+        assert os.access(configured, os.X_OK)
+        env = {"BOT_GITCODE_TOKEN": "tok-6549", "PATH": os.environ.get("PATH", "")}
+        out = subprocess.run([configured, "Password for 'https://gitcode.com':"],
+                             capture_output=True, text=True, env=env)
+        assert out.stdout.strip() == "tok-6549"
+
     def test_cleanup_removes_worktree(self):
         wt = repogit.ensure_issue_worktree("gitcode:owner/repo", "coding", "5")
         assert os.path.isdir(wt)

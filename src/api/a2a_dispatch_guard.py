@@ -43,6 +43,12 @@ A2A_ROOT_CAUSE_ANNOTATION_PREFIX = "[在途复核]"
 _ROOT_CAUSE_CACHE_TTL_SECONDS = int(os.getenv("A2A_ROOT_CAUSE_CACHE_TTL_SECONDS", "60"))
 _ROOT_CAUSE_CACHE = {}
 
+# Issue #6892：Issue 粒度在途互斥。目标为 issue 节点时，同单任意场景已有在途
+# issue 节点即拒绝新派发——否则跨流水线移交后旧节点悬挂 + 接收方再派发会形成同单
+# 双 issue 节点并行。旧节点终态后正常重派不受影响。
+ISSUE_NODE_INFLIGHT_REASON = "issue_node_inflight_mutex"
+_ISSUE_NODE_AGENT = "issue"
+
 # running/dispatched 视为活跃；queued 走 #1667 排队语义，不计入下游 running 判定。
 _ACTIVE_STATUS = ("running", "dispatched")
 # 仅 completed 计入时间窗去重；failed/cancelled/timeout 属失败/取消，应允许立即重试。
@@ -424,6 +430,8 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
       在窗口内已派发（含并发同键只有一路落库）；
     - ``("cross_channel_active", {...})``：Issue #5119 同 Issue 同阶段已有
       issue_updated/a2a 在跑事件持有阶段守卫，复用已有执行、不新建事件。
+      Issue #6892：目标为 issue 节点且同单任意场景存在在途 issue 节点时同样命中
+      该 kind（holding 由 ``event_skipped`` 的 ``issue_node_inflight_mutex`` 留痕）。
 
     Issue #4909：``fingerprint`` 非空时在落库前做台账原子占位
     （``UNIQUE(repo_key, fingerprint)``），成功后绑定本次事件 seq；落库失败释放
@@ -448,6 +456,38 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             window_seconds, include_same_context=True, exclude_seq=exclude_seq)
         if _same:
             return "duplicate_key", _same
+        # Issue #6892：Issue 粒度在途互斥。目标为 issue 节点时，同单任意场景已有
+        # 在途 issue 节点（running/dispatched/queued）即拒绝并结构化留痕；不占阶段
+        # 守卫、不落事件，待旧节点终态后正常重派。返回 cross_channel_active 形态，
+        # 复用既有 409 + existing_seq + queue 语义。
+        # 本查询是审计/补漏：真正的原子互斥由随后的 claim_stage_guard（同单同阶段
+        # 唯一约束）承担；此查询失败时 find_inflight_issue_node 返回 {} 放行，不误杀。
+        if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
+            from src.api.event_store import (
+                find_inflight_issue_node, make_stage_guard_holder)
+            _inflight_issue = find_inflight_issue_node(
+                repo_key, f"#{issue_number}", exclude_seq=exclude_seq) or {}
+            if _inflight_issue:
+                _holder = make_stage_guard_holder(
+                    repo_key, f"#{issue_number}", _ISSUE_NODE_AGENT,
+                    seq=_inflight_issue.get("seq") or 0,
+                    created_at=_inflight_issue.get("created_at", ""),
+                    event_type=_inflight_issue.get("event_type", ""),
+                    status=_inflight_issue.get("status", ""))
+                # Issue #6892：标记互斥来源，调用方据此对 Issue 级在途互斥拒绝排队
+                # （排队会再落一个在途 issue 节点）。issue_updated 持有阶段守卫属
+                # #5119 跨通道等待，保留其排队语义，不标记为不可排队。
+                if str(_inflight_issue.get("event_type") or "") != "issue_updated":
+                    _holder["mutex_reason"] = ISSUE_NODE_INFLIGHT_REASON
+                record_skip(
+                    repo_key, issue_number, _ISSUE_NODE_AGENT,
+                    ISSUE_NODE_INFLIGHT_REASON,
+                    detail=(f"target={target_agent} "
+                            f"held_by_seq={_holder['seq']} "
+                            f"status={_holder['status']} "
+                            f"event_type={_holder['event_type']} "
+                            f"scene={_inflight_issue.get('scene_id', '')}"))
+                return "cross_channel_active", _holder
         # Issue #5119：跨通道阶段在跑互斥。issue_updated 落库侧已抢占同一张
         # event_active_guard；a2a 通道此前无条件豁免，导致双通道可各起一个
         # runtime。这里与 issue_updated 共用 claim_stage_guard：抢不到即复用已有

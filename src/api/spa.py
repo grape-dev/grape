@@ -99,7 +99,11 @@ def install_spa_routes(app: FastAPI) -> None:
     # Vue refactor: static root moved to frontend/shell (phase 1); keep serving under /static
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），必须先于 /static 挂载
     # （Starlette 按注册顺序匹配，更长的前缀先命中）；其它资源仍走 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if not os.path.isdir(STATIC_DIR):
         return
@@ -112,8 +116,10 @@ def install_spa_routes(app: FastAPI) -> None:
 
     # Vue refactor (phase 1): serve new Vue app build output under /static-vue/
     # (approved Gate 0 option A). Temporary mount — removed when migration completes.
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR) and "static_vue" not in _mounted:
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    elif "static_vue" not in _mounted:
         class _VueSPAStaticFiles(StaticFiles):
             """StaticFiles with history-mode fallback: 只吞 404，其余异常必须上抛。
 

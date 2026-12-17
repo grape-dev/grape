@@ -630,6 +630,13 @@ from src.domains.mgmt.admin.routes import router as admin_router
 
 app.include_router(admin_router)
 
+# 沙箱管理后台（/admin/sandbox/*，含审计/告警查询）——与单体 main.py 同一 router。
+# 必须在 install_spa_routes 之前注册：FastAPI 按注册顺序匹配，本文件末尾的
+# /admin/{path:path} SPA 兜底会把这些端点吞成 admin.html 的 HTML 404（Issue #6618）。
+from src.domains.mgmt.routes import sandbox_admin
+
+app.include_router(sandbox_admin.router)
+
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo）
 from src.api.git_repo_api import router as git_repo_router
 from src.api.git_proxy import router as git_proxy_router

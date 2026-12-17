@@ -14,6 +14,7 @@
   },
   "probe": {
     "mode": "cli_run",
+    "timeout": 180,
     "command": [
       "codex",
       "exec",
@@ -24,7 +25,7 @@
       "hello"
     ]
   },
-  "model_config_path": "~/.codex/config.toml",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {

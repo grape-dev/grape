@@ -11,7 +11,7 @@ def main():
     if not prompt:
         sys.exit(1)
 
-    cwd = os.environ.get("GRAPE_TASK_CWD", "")
+    cwd = os.environ.get("GRAPE_TASK_CWD", "/home/user/repo")
     timeout = int(os.environ.get("GRAPE_TASK_TIMEOUT", "600"))
 
     codearts_bin = os.path.expanduser("~/.codeartsdoer/installers/codearts")

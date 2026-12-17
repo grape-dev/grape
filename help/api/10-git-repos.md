@@ -403,6 +403,11 @@ Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等
 | `auto_close_issues` | bool | 否 | true=合并后自动关闭关联 Issue |
 
 > 关联 Issue 的关闭由服务端按 provider 适配（gitcode 原生支持；github 自动在 body 追加 `Closes #N`）。
+> **正文 `#N` 会自动关联（Issue #4951）**：平台独立扫描 PR 正文把任意 `#N` 纳入 PR↔Issue
+> 关联集合，显式 `related_issue_nums` 不能约束这批正文引用。正文提及无关 Issue 时请改用
+> 无编号提法（如「另一在途需求」）；若平台仍产生了超出 `related_issue_nums` 的关联，
+> 返回体会带 `unexpected_related_issues` 告警。关闭集合只采纳显式 `related_issue_nums`
+> （或正文声明式 `Closes/修复/关联 #N`），正文顺带提及不会触发合入关闭。
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N`、正文主语 `Issue #N`、`related_issue_nums`
 > 必须包含当前会话任务 Issue；不一致返回 **409**（`ISSUE_ASSERT_MISMATCH`）且不产生线上写入。该断言无放行参数。
 
@@ -462,7 +467,20 @@ approval_reviewers_required_passed`；仅当
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N` / 正文主语 `Issue #N` 与当前会话任务
 > Issue 不一致 → **409**（`ISSUE_ASSERT_MISMATCH`），不产生线上写入。该断言无放行参数；确需更新其他 Issue/PR 时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
 
-**返回（200）**：更新后的 PR 对象。**错误**：409。
+> **归属判定（Issue #6383 / #6911）**：会话 token 只能改本任务 PR。任一信号成立即放行：
+> PR 显式关联任务 Issue（任务绑定或会话注入的 `ISSUE_NUMBER`）、台账 `origin_task` 为本会话
+> （本任务建的 PR）、head 分支为 `feat/issue-{n}`（仅会话仓）、任务 PR 绑定或会话注入的
+> `PR_NUMBER` 等于目标 PR（仅会话仓）、同会话已在同一仓写过该 PR（建/改/PR 评论入台账）。
+> PR 号与 Issue 号是两个独立号段：任务 PR 绑定与注入 `PR_NUMBER` 不带仓身份，只在目标仓就是
+> 会话仓时采信；跨仓同号不构成归属。
+>
+> 关联仓的 PR 没有可核验的 Issue 锚点（任务绑定/注入 `ISSUE_NUMBER` 都未命中，且 PR 号段写
+> 事件未命中）→ **403** `pr_ownership_no_task_context`，`detail.context.recognized` /
+> `detail.context.unrecognized` 列出已识别/未识别的来源字段（`task_binding`、
+> `task_pr_binding`、`session_issue_number`、`session_pr_number`、`session_pr_write`），
+> 用于定位注入链路断点。有 Issue 锚点但上游 PR 详情读不到 → **403** `pr_ownership_unverifiable`。
+
+**返回（200）**：更新后的 PR 对象。**错误**：403（越权/上下文缺失）、409。
 
 ### PUT /api/git-repo/{owner}/{repo}/pulls/{number}/merge
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）

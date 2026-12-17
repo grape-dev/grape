@@ -143,29 +143,40 @@ class TestFailureEnvelope:
         assert "queue=true" in data["message"]
         _assert_no_summary(data)
 
-    def test_active_dispatch_is_queueable_hint(self):
+    def test_active_dispatch_is_idempotent_success(self):
         resp = _a2a_guard_skip_response(
             REPO_KEY, ISSUE, "coding", "default", "active_dispatch",
             {"seq": 8, "status": "running"})
         data = _envelope_of(resp)
-        assert data["reason_code"] == "active_dispatch"
-        assert data["retryable"] is True
-        assert data["queue"] is True
+        # Issue #6531：已登记/进行中不再是失败——幂等成功、勿重试。
+        assert resp.status_code == 200, data
+        assert data["ok"] is True
+        assert data["handoff_result"] == "ok"
+        assert data["already_dispatched"] is True
+        assert data["idempotent"] is True
+        assert data["existing_seq"] == 8
+        assert data["existing_status"] == "running"
+        assert data["reason_code"] == "already_dispatched"
+        assert data["retryable"] is False
+        assert data["queue"] is False
+        assert "not" in data["message"].lower() and "retry" in data["message"].lower()
         _assert_no_summary(data)
 
-    def test_duplicate_key_is_retryable_not_queueable(self):
+    def test_duplicate_key_is_idempotent_success(self):
         resp = _a2a_guard_skip_response(
             REPO_KEY, ISSUE, "coding", "default", "duplicate_key",
             {"seq": 9, "status": "completed", "created_at": "2026-01-01 00:00:00"})
         data = _envelope_of(resp)
-        # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200;
-        # attribution stays via reason_code/retryable/queue.
+        # Issue #6531：窗口内重复派发 = 已派发幂等成功，不再以失败码表达。
         assert resp.status_code == 200
-        assert data["code"] == 200
-        assert data["reason_code"] == "duplicate_dispatch"
-        assert data["retryable"] is True
+        assert data["ok"] is True
+        assert data["handoff_result"] == "ok"
+        assert data["already_dispatched"] is True
+        assert data["existing_seq"] == 9
+        assert data["existing_status"] == "completed"
+        assert data["retryable"] is False
         assert data["queue"] is False
-        assert data["details"]["existing_seq"] == 9
+        assert "skipped" not in data
         _assert_no_summary(data)
 
     def test_cross_scene_duplicate_handoff_envelope(self):

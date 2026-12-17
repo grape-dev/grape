@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi.responses import JSONResponse
 from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job  # noqa: E402
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, Response
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
 from pydantic import BaseModel
 
@@ -59,6 +60,12 @@ _DEFAULT_WORK_BRANCH = "main"
 # org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
 _BRANCHES_MAX_PAGES = 20
 
+# Issue #6780：场景评论分页/长度口径与技能评论对齐（默认 20，上限 50，纯文本 ≤1000 字）。
+_SCENE_COMMENT_PAGE_DEFAULT = 20
+_SCENE_COMMENT_PAGE_MAX = 50
+_SCENE_COMMENT_MAX = 1000
+_SCENE_COMMENT_NAME_MAX = 128
+
 _branches_cache: dict = {}
 
 _branches_cache_lock = threading.Lock()
@@ -108,8 +115,8 @@ def _resolve_repo_key(repo: str) -> str:
                             _rks).fetchone()
             if row:
                 return row[0]
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning(f"_resolve_repo_key failed repo={repo}: {type(exc).__name__}: {exc}")
     return rk
 
 
@@ -1571,6 +1578,12 @@ class SceneWishRequest(BaseModel):
     contact: str = ""
 
 
+class SceneCommentRequest(BaseModel):
+    """场景评论入参（Issue #6780，纯文本）。"""
+
+    content: str = ""
+
+
 def _scene_id_or_4xx(raw) -> int:
     try:
         return int(raw)
@@ -1686,6 +1699,52 @@ def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
     return {"practice": practice}
 
 
+@router.get("/market/{market_id}/comments", operation_id="scenes_market_comments_list",
+            summary="List scene comments",
+            description="Paged user comments for a scene (newest first). Login not required.")
+def list_scene_comments(market_id: str,
+                        page: int = Query(default=1, ge=1),
+                        page_size: int = Query(default=20, ge=1, le=50),
+                        user: dict = Depends(get_current_user_or_api_key)):
+    """场景用户评论（Issue #6780）：默认最新在前，每页 20 条、上限 50。"""
+    from src.domains.mgmt.user.db import list_scene_comments as _list
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    page = max(1, int(page or 1))
+    page_size = min(_SCENE_COMMENT_PAGE_MAX,
+                    max(1, int(page_size or _SCENE_COMMENT_PAGE_DEFAULT)))
+    comments, total = _list(mid, page, page_size)
+    return {"comments": comments, "total": total, "page": page,
+            "page_size": page_size}
+
+
+@router.post("/market/{market_id}/comments", operation_id="scenes_market_comments_create",
+             summary="Post scene comment",
+             description="Posts a plain-text user comment (login required, max 1000 chars).")
+def create_scene_comment(market_id: str, payload: SceneCommentRequest,
+                         user: dict = Depends(require_no_session_token)):
+    """发表场景评论（Issue #6780）：纯文本，限 1000 字，写审计。"""
+    from src.domains.mgmt.user.db import create_scene_comment as _create
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    content = (payload.content or "").strip()
+    if not content:
+        raise _scene_bad_request("评论内容不能为空", "SCENE_COMMENT_EMPTY")
+    if len(content) > _SCENE_COMMENT_MAX:
+        raise _scene_bad_request(f"评论最多 {_SCENE_COMMENT_MAX} 字",
+                                 "SCENE_COMMENT_TOO_LONG")
+    name = (user.get("username") or user.get("display_name") or "用户")
+    comment = _create(mid, user.get("id") or "", str(name)[:_SCENE_COMMENT_NAME_MAX],
+                      content)
+    # C3 非查询操作审计：评论发布留痕（detail 只记标识与字数，不落评论原文）。
+    # 审计失败向上抛（与 skills.py:1607 skill_comment_posted 同口径），不得吞异常。
+    from src.domains.mgmt.auth import audit as auth_audit
+    auth_audit.log_audit("scene_comment_posted", operator_id=user.get("id") or 0,
+        detail={"scene_id": mid, "comment_id": comment["id"],
+                "chars": len(content)})
+    return {"comment": comment}
+
+
 @router.post("/market/{market_id}/reaction", operation_id="scenes_market_reaction",
              summary="Set scene reaction",
              description="One vote per user, up/down mutually exclusive; same vote cancels.")
@@ -1718,7 +1777,7 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
     from src.domains.mgmt.user.db import (is_scene_liked,
                              get_scene_repos, get_scene_category,
                              get_scene_reaction, get_scene_practice_count,
-                             get_scene_repo_count)
+                             get_scene_repo_count, get_scene_comment_count)
     from src.kernel.session_manager import db, db_lock
 
     try:
@@ -1856,6 +1915,7 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         "intro": intro,
         "reaction": get_scene_reaction(market_id, user.get("id", 0)),
         "practice_count": get_scene_practice_count(market_id, user.get("id", 0)),
+        "comment_count": get_scene_comment_count(market_id),
         "repo_count": get_scene_repo_count(market_id),
         "liked_by_me": is_scene_liked(user.get("id", 0), market_id),
         "skills": skills_detail,
@@ -2586,6 +2646,7 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
 @router.post("/branches/{owner}/{repo}", operation_id="scenes_branch_create", summary="Create repo branch", description="Creates a new branch in the repo. Optional provider/repo_key query param overrides platform detection (2026-10-24).")
 def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
                         provider: str = "", repo_key: str = "",
+                        force: bool = False,
                         user: dict = Depends(require_no_session_token)):
     """在仓库中创建新分支
 
@@ -2645,6 +2706,12 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
         })
 
     _rk = to_repo_key(f"{owner}/{repo}", provider=provider)
+    # Issue #7037 D2：建场景分支会写仓，凭据不完整先拒绝（管理员可 force）。
+    from src.domains.mgmt.user.repo_credential_guard import (
+        require_repo_credentials_complete as _require_repo_creds,
+    )
+    _require_repo_creds(_rk, "创建仓库分支", user,
+                        allow_incomplete_credentials=bool(force))
     # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
     if not token:
@@ -2772,7 +2839,7 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 '{body.name}' 已存在"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     # 架构守护 C3（第2轮）：市场模板是全仓共享配置，显式个人技能绑定同样必须留审计痕。
     _audit_scene_user_skill_bindings(body.nodes, repo_key, f"market:{market_id}", user)
@@ -4135,7 +4202,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 ID '{scene_id}' 已存在"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     log.info(f"Scene created: id={scene_id} repo={repo_key} by user={user.get('id')}")
     # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，与 scene_copy 同口径）
@@ -4465,7 +4532,7 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 ID '{new_scene_id}' 已存在"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     log.info(f"Scene copied: src={scene_id} new={new_scene_id} repo={repo_key} "
              f"by={username} creator={is_creator}")
@@ -6065,7 +6132,7 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     log.info(f"Advanced options saved: scene={scene_id} repo={repo_key} work_branch={body.work_branch} linked_repos={len(_linked_repos)}")
     # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，PUT 全量覆盖语义）

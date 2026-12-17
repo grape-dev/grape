@@ -316,6 +316,7 @@ CREATE TABLE IF NOT EXISTS issue (
     vcs_checked_at   TEXT DEFAULT NULL,
     org_context_snapshot_id TEXT NOT NULL DEFAULT '',  -- 组织快照 uuid（32 hex）
     skip_terminal_sre INTEGER NOT NULL DEFAULT 0,       -- 组织下派默认跳过末尾 SRE
+    no_dispatch      INTEGER NOT NULL DEFAULT 0,        -- Issue #6715：建单 trigger_pipeline=false 持久化，issue_opened 派发读此标记跳过
     created_at       TEXT DEFAULT (datetime('now')),
     completed_at     TEXT DEFAULT NULL
 )
@@ -358,7 +359,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     engine_uid         VARCHAR(36) DEFAULT NULL,  -- Issue #646: runtime_id 的 uid 引用（孤儿/历史置 NULL）
     engine_name_snapshot TEXT DEFAULT '',         -- Issue #646: 引擎展示名快照（引擎删除后历史可读）
     pool_engine_source TEXT DEFAULT '',           -- pool_engine_ids 来源：scene=用户场景绑定 / auto=自动选择 / directed=engine_config.runtime_id 定向锁定 / scene_missing=场景未在仓内 scene pool 登记（Issue #3790，与 agent_tasks 降级判别、事件 payload 共用，local-claimer 设计 + Issue #2791）
-    pool_explicit     INTEGER DEFAULT 0,          -- Issue #5978：1=pool_engine_ids 是用户显式圈定的引擎实例集合（场景绑定/定向/Chat 指定），0=无约束广播或系统自动选择；broadcast_enabled=0 的引擎仅可认领 explicit=1 的集合任务
+    pool_explicit     INTEGER DEFAULT 0,          -- Issue #5978：1=pool_engine_ids 是用户显式圈定的引擎实例集合（场景绑定/定向/Chat 指定），0=无约束广播或系统自动选择；仅记录集合来源，认领侧不读本列（集合非空即放行，见 #6719）
     engine_priorities  TEXT DEFAULT '',           -- Issue #3564：实例绑定优先级映射（JSON {"<engine_id>":1..9}，1 最高；空=未配置=旧行为）
     status            TEXT DEFAULT 'queued', -- queued/dispatched/running/pending_self_report/completed/failed/timeout_failed/cancelled（Issue #537 新增 pending_self_report 中间态 + timeout_failed 终态）
     session_retry_count INTEGER DEFAULT 0,   -- Issue #4346：session/new 超时「换引擎重试」专用计数（与 #403 瞬时重试共用的 attempts 解耦，历史 attempts 不再吞掉重试）
@@ -373,6 +374,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     created_at        TEXT DEFAULT (datetime('now')),
     serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：最近一次进入 queued 的 900s 硬窗口计时基线（占槽/回收/回炉/重派刷新，claim→running 清空；不改写 created_at 的 FIFO/年龄语义）
     no_session_redispatch_count INTEGER DEFAULT 0,  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
+    recovery_attempts INTEGER DEFAULT 0,  -- Issue #6670：no-session 与 no-progress 共享的恢复预算（两路重派共用，避免各自上限叠加提前判死）
     queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
     queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
     queue_long_alerted_at TEXT DEFAULT NULL,  -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
@@ -871,6 +873,24 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
 )
 """
 
+# Issue #2075：折叠承载 PR 合入后的终结登记表。
+# 与「合入后自动关闭」分表：同一 (repo, pr, issue) 可能同时存在普通待关闭登记，
+# 共用一张表会让 reason/status 互相覆盖。status 语义：
+# pending（已登记待终结）/ closing（认领执行中）/ notified（本地已终结、评论已发，
+# 只剩 VCS 关闭）/ closed（终态）/ failed（可重试）。
+_FOLDED_TERMINAL_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_folded_terminal (
+    repo_key     VARCHAR(255) NOT NULL DEFAULT '',
+    carrier_pr   BIGINT       NOT NULL DEFAULT 0,
+    issue_number VARCHAR(64)  NOT NULL DEFAULT '',
+    status       VARCHAR(16)  NOT NULL DEFAULT 'pending',
+    source       VARCHAR(32)  NOT NULL DEFAULT '',
+    created_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_key, carrier_pr, issue_number)
+)
+"""
+
 # Issue #6158：任务提交绑定（commit binding）权威读回表。
 #
 # 认领/建树成功后由 Worker 或控制端写入本任务对应的隔离工作区与提交三元组
@@ -887,5 +907,44 @@ CREATE TABLE IF NOT EXISTS grape_t_task_commit_bindings (
     base_ref     VARCHAR(255) DEFAULT '',
     created_at   VARCHAR(64)  DEFAULT '',
     updated_at   VARCHAR(64)  DEFAULT ''
+)
+"""
+
+# Issue #6789：PR 订阅失败「处置登记」表。
+# 只记录负责人对**某一条失败事件**的处置，不重写 events.status——原任务仍为 failed，
+# 失败统计保持真实；看板是否移出「失败待处置」由该 PR 是否仍有未处置失败事件决定。
+# 幂等键 (repo_key, pr_number, event_seq, actor)：同一负责人重复登记同一条失败只落一行。
+_PR_FAILURE_DISPOSITION_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_failure_disposition (
+    id         VARCHAR(64) PRIMARY KEY,
+    repo_key   VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number  BIGINT       NOT NULL DEFAULT 0,
+    event_seq  BIGINT       NOT NULL DEFAULT 0,
+    scene_id   VARCHAR(255) NOT NULL DEFAULT '',
+    action     VARCHAR(64)  NOT NULL DEFAULT '',
+    reason     TEXT         NOT NULL DEFAULT '',
+    evidence   TEXT         NOT NULL DEFAULT '',
+    actor      VARCHAR(128) NOT NULL DEFAULT '',
+    created_at VARCHAR(64)  NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (repo_key, pr_number, event_seq, actor)
+)
+"""
+
+# Issue #6789：介入建单票据表。
+# 「介入解决」选择补验/排查等动作需要建单时，按 (repo_key, pr_number, event_seq) 唯一
+# 复用已有介入单，重复点击/重试不重复建单；issue_number 指向实际创建的需求。
+# 与处置登记分表：建单幂等键是事件维度（谁点都一样），处置幂等键含处置人。
+_PR_INTERVENTION_TICKET_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
+    id           VARCHAR(64) PRIMARY KEY,
+    repo_key     VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number    BIGINT       NOT NULL DEFAULT 0,
+    event_seq    BIGINT       NOT NULL DEFAULT 0,
+    scene_id     VARCHAR(255) NOT NULL DEFAULT '',
+    action       VARCHAR(64)  NOT NULL DEFAULT '',
+    issue_number VARCHAR(64)  NOT NULL DEFAULT '',
+    actor        VARCHAR(128) NOT NULL DEFAULT '',
+    created_at   VARCHAR(64)  NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (repo_key, pr_number, event_seq)
 )
 """

@@ -50,15 +50,30 @@ grape commands | grep {关键词}    # 或对照 reference §4 全量清单
 - **命令一致性**：对照 `grape-cli-reference.md` §4 逐个核对。
 - **schema 字段一致性**：--json body 字段对照 §6（注意 PRCreateBody 用 `related_issue_nums`/`auto_close_issues`，非旧字段）。
 - **不存在能力一致性**：对照 §7。
-- **流程节点一致性（H6）**：用 Step 0 提取的 `flow_nodes` 对照被检查 skill——声明了 `pending-review` 须有审批步骤（pending-review → review-pass/review-reject）；`awaiting-input` 须有**平台化澄清**步骤（`issues awaiting-input` 置平台挂起，`--issue_id` 优先用 `$GRAPE_ISSUE_ID`；禁止技能内本地等待冒充）；`tasks notify` 可作任务分派通知（通用接口），但结果通知应走 `issues comments create`。
+- **流程节点一致性（H6）**：用 Step 0 提取的 `flow_nodes` 对照被检查 skill——声明了 `pending-review` 须有审批步骤（pending-review → review-pass/review-reject）；`awaiting-input` 须有**平台化澄清**步骤（`issues awaiting-input` 置平台挂起，`--issue_id` 优先用 `$GRAPE_ISSUE_ID`；禁止技能内本地等待冒充）；`tasks notify` 可作任务分派通知（通用接口），但结果通知应走 `grape git-repo issues comments create`。
 - **平台一致性（H6c）**：被检查 skill 必须具备平台交互必备件（Prerequisites `grape --version`/`refresh`/env `${VAR:+ok}` + 环境变量表含 `$GRAPE_SESSION_TOKEN` + 收尾 `grape tasks complete`）——纯工具型需求（git/cp/云 CLI）也不得放行，除非 Spec 显式豁免声明；无平台交互且无豁免 → ❌ Critical。
 - **A2A 可用性（J3b）**：A2A 步骤必须含 `resolvable` 与 `scope_check.ok` 判定，失败有降级分支；仅「scenes detail 命中」不合格。
 
-### Step 3.5 · 机器门禁（必做）
+### Step 3.5 · 机器门禁（必做，按**目标仓形态**探测入口）
+> ⚠️ 不先假设目标仓存在 `scripts/run-checks.sh`；按序探测、**命中即停**，无需先跑一步踩缺失。命令在**被检仓库根**执行。
 ```bash
-bash scripts/run-checks.sh 2>&1 | tail -30
+if [ -f scripts/run-checks.sh ]; then                       # ① 全量聚合入口
+  bash scripts/run-checks.sh 2>&1 | tail -30; rc=${PIPESTATUS[0]}; mode=run-checks
+elif [ -f scripts/check-all.sh ]; then                      # ② 仓内全量脚本（优先于组成门禁，非等价）
+  bash scripts/check-all.sh 2>&1 | tail -30; rc=${PIPESTATUS[0]}; mode=check-all
+else                                                        # ③ 组成门禁（存在即跑，最小下限）
+  rc=0; ran=0; mode=composed
+  if [ -f Makefile ] && grep -qE '^lint:' Makefile; then ran=1; make lint || rc=1
+  elif [ -f package.json ] && grep -qE '"lint"[[:space:]]*:' package.json; then ran=1; npm run lint || rc=1; fi
+  [ -f scripts/check-arch.py ] && { ran=1; python3 scripts/check-arch.py || rc=1; }
+  [ -f scripts/check-openapi-endpoints.py ] && { ran=1; python3 scripts/check-openapi-endpoints.py || rc=1; }
+  [ -d tests ] && { ran=1; python3 -m pytest tests -q || rc=1; }   # 相关 pytest
+  [ "$ran" -eq 0 ] && { mode=unobserved; rc=0; }            # ④ 仓库未声明机器门禁
+fi
+echo "gate mode=$mode rc=$rc"
 ```
-- 把 `SUMMARY run-checks rc=...` 写入检查报告；rc≠0 → 总体结论 ❌（不得只靠人工目测放行）。
+- **取证三态**（写入报告 `**门禁**` 字段，模板见 `references/checklist.md`）：①`SUMMARY run-checks rc=…`；②`check-all rc=…` + 末 20 行；③组成门禁逐条 `命令 → rc`；④`unobserved（仓库未声明机器门禁）`（须列出已探测路径与命令）。
+- `unobserved` **不得**改写成 ✅（未观察≠通过），也**不得**伪造 ❌；rc≠0（含组成门禁任一非零）→ 总体结论 ❌（不得只靠人工目测放行）。工具链缺失（`pytest`/`make`/`npm` 未装）记 `unobserved(toolchain-mismatch)`，不判 ❌。
 - 存量技能已在 baseline 冻结的命中可跳过；**新增/改造产物不得新增 baseline 条目**。
 
 ### Step 4 · 输出检查报告并发布评论（必做）
@@ -88,7 +103,7 @@ grape a2a handoff --json '{
 ```
 
 **情况 B — 全部通过 + `pull_request_merged`（PR 已合并）→ A2A 交办 sre agent**：
-> ⚠️ 前提：`run-checks rc=0` 且 PR 已贴 `SUMMARY`；缺失 → 不得交办 sre。
+> ⚠️ 前提：**门禁结论 rc=0**（有聚合入口时 `SUMMARY run-checks rc=0`；无则全部组成门禁 rc=0）且 PR 已贴对应证据；`unobserved`、rc≠0 或证据缺失 → **不得交办 sre**。
 ```bash
 grape a2a handoff --json '{
   "agent": "sre",

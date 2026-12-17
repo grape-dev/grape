@@ -30,6 +30,66 @@ groups:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
 
+      # Issue #6849：CloudWAF 内容拦截（HTTP 418）——此前被上报降级层拆批后静默 dropped，
+      # 任务「完成不充分却无人察觉」。计数落在主控落库路径（worker 侧不暴露 /metrics），
+      # source=messages 表示工具结果上报被拦。处置：用环境阻断占位里的 hint
+      # （server / x-waf-* / x-request-id）核对 CloudWAF 自定义规则，对平台自身 worker
+      # 的只读请求收敛或放通，并回报命中规则。
+      - alert: GrapeWafBlockedBurst
+        expr: sum by (status, source) (increase(grape_waf_blocked_total[5m])) >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CloudWAF blocked runtime reports (status={{ $labels.status }}, source={{ $labels.source }})"
+          description: "At least one runtime report was blocked by CloudWAF in the last 5 minutes (status={{ $labels.status }}, source={{ $labels.source }}). The blocked batch is surfaced as an environment_blocked placeholder in task_messages with the affected tool steps and WAF hints; the original content stays in the worker journal. Check CloudWAF custom rules for the platform's own read-only worker requests and report the matched rule id. See Issue #6849."
+
+      # Issue #4809：云沙箱孤儿（台账 open 但任务终态/缺失 + last_activity 超阈值）。
+      # silent timeout 后终态回报丢失 → 僵尸沙箱占死 provider 唯一并发槽，拖垮后续任务。
+      # 窗口取值推导：须覆盖一个以上扫描周期（SWEEPER_INTERVAL_SECONDS，默认 900s）
+      # 才能稳见单次增量；20m ≈ 1.3 × 900s 即按此式取值。运维改周期后窗口同步抬高
+      # （≥ 1.3 × 周期，向上取整到分钟）。
+      # <undecided: 最终值待扫描周期/评估间隔实测后定标>（登记于 docs/issue-4809/plan.md）。
+      - alert: GrapeOrphanSandboxRunning
+        expr: sum(increase(grape_orphan_sandbox_running_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orphan cloud sandbox detected"
+          description: "{{ $value }} orphan sandbox row(s) reclaimed in the last 20 minutes; provider slots were leaked until reclaim."
+
+      # Issue #4809：任务状态错位（沙箱已终态但任务仍非终态）——终态回报丢失证据。
+      - alert: GrapeTaskStateDesync
+        expr: sum(increase(grape_task_state_desync_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Task state desynced from sandbox terminal state"
+          description: "{{ $value }} task(s) converged by the reconcile sweeper in the last 20 minutes (terminal report was lost)."
+
+      # Issue #4809：回收后仍泄漏的 provider 槽位（杀箱失败，下轮重试）。
+      - alert: GrapeSandboxSlotLeaked
+        expr: sum(increase(grape_sandbox_slot_leaked_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cloud sandbox slot leaked after reclaim"
+          description: "{{ $value }} sandbox slot(s) still leaked after reclaim in the last 20 minutes; provider capacity may stay exhausted."
+
+      # Issue #4809 C3：对账 sweeper 自身失效（读/任务读/复核/写 任一段失败）。
+      # 与「本轮无孤儿」同形的静默失效会让僵尸箱一直占槽：动作计数不增长，只有这条能看见。
+      - alert: GrapeOrphanSweepSegmentFailing
+        expr: sum by (segment) (increase(grape_orphan_sweep_failure_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orphan reconcile sweeper segment failing ({{ $labels.segment }})"
+          description: "{{ $labels.segment }} segment of the orphan sweeper failed {{ $value }} time(s) in the last 20 minutes; the reconcile loop is not converging orphan sandboxes."
+
       # 全部 runtime 离线
       - alert: GrapeAllRuntimesOffline
         expr: grape_runtime_online{mode="local"} + grape_runtime_online{mode="remote"} == 0
@@ -344,6 +404,42 @@ groups:
         annotations:
           summary: "Webhook reject ratio > 5% (provider={{ $labels.provider }})"
           description: "{{ $value | humanizePercentage }} of {{ $labels.provider }} webhook deliveries were rejected over the last 15 minutes — events are being dropped for some repo. Compare grape_webhook_rejected_total by reason, then read grape-event logs 'Webhook rejected: token mismatch for repo=...' to find the repo and hook; delete or unify the stale duplicate hook on the platform side (keep the one whose id equals managed_hook). See Issue #3906."
+
+      # Issue #6125：归属解析 miss 比率（15m，provider 维度）。
+      # 现场（2026-12-06 生产 1h）：12 条 miss —— 普通用户 + 7 个 `gcw_*` 机器人账号 +
+      # 触发机器人自身；miss 前该函数只打一行进程 WARNING，没有分母就没有比率。
+      # 口径：分子 = `outcome="miss"` 的归因次数；分母 = 该 provider 全部归因次数
+      # （identity_hit / um_hit / bot_hit / miss / pending_claim 全计），与 #3906
+      # `GrapeWebhookRejectRatioHigh` 同构（increase 计窗口内条数，clamp_min(…,1) 防除零；
+      # 分母 ≥10 才判比率，低样本仓不放大）。`pending_claim` 说明台账回填在生效，
+      # 比率短期不降但归属已可追溯 —— 先看台账行再判断是否异常。
+      # 排查：`grape_user_attribution_total{outcome="miss"}` 看 provider/仓库分布 →
+      # grape-event 日志 `_get_user_id_by_gitcode: ... not found in unified_user_mapping`
+      # → 台账 `grape_t_user_attribution_pending`（provider/platform_login/repo_key/miss_count）。
+      - alert: GrapeUserAttributionMissRatioHigh
+        expr: |
+          sum by (provider) (increase(grape_user_attribution_total{outcome="miss"}[15m]))
+          / clamp_min(sum by (provider) (increase(grape_user_attribution_total[15m])), 1) > 0.05
+          and sum by (provider) (increase(grape_user_attribution_total[15m])) >= 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "User attribution miss ratio > 5% (provider={{ $labels.provider }})"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.provider }} issue/event attributions fell through both identity-domain and unified_user_mapping lookups over the last 15 minutes. Those issues carry user_id=0 (personal dashboards and scope=user dispatch lose the owner). Check grape_user_attribution_total{outcome=\"miss\"} by repo, then grape-event logs '_get_user_id_by_gitcode: ... not found in unified_user_mapping' and the pending ledger grape_t_user_attribution_pending (provider/platform_login/repo_key/miss_count). A login is claimed and back-filled automatically once it resolves. See Issue #6125."
+
+      # Issue #6125：单仓 miss burst（1m，repo 维度升级）。
+      # 与 #3750 `GrapeWebhookTokenMismatch` 同构：provider 维度比率看「整体口径是否变差」，
+      # 本规则看「某个仓在连续丢号」（例如某个 webhook 一直以未映射推送方身份投递）。
+      # repo 只在这里作为聚合维度出现，**用户名不进任何 label**（无界基数），明细落台账。
+      - alert: GrapeUserAttributionMissBurst
+        expr: sum by (repo) (increase(grape_user_attribution_total{outcome="miss"}[1m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "User attribution miss burst for {{ $labels.repo }} (>10/min)"
+          description: "More than 10 issue/event attributions per minute for repo {{ $labels.repo }} missed both the identity domain and unified_user_mapping for 5 minutes. Events are still processed but land with user_id=0. Look up the pending ledger rows for this repo (grape_t_user_attribution_pending, repo_key={{ $labels.repo }}) and the 'gcw_*' / bot actor names in grape-event logs; confirm the bot account is registered in grape_accounts (bot_hit path) and that platform logins are bound in external_identities. See Issue #6125."
 
       # Issue #4082：worker 标签探活连续失败（runtime 在线但拿不到标签 → 派发依据为空）
       # 语义：worker 以 host+reason 上报连续 N 次探活失败（N=RUNTIME_TAGS_PROBE_ALERT_AFTER，
@@ -856,6 +952,28 @@ groups:
           summary: "Task completed without handoff (compensation failed or disabled)"
           description: "At least one task in the last hour completed without handing off and the automatic compensation did not succeed (result=failed), found no managed identity (no_identity), or was switched off (disabled, meta handoff:auto_compensate=0). Successful compensation/idempotent hits are not counted here; use the in-app completed_no_handoff rule for repo-level attribution. See Issue #5484."
 
+      # Issue #6742：非幂等写读相位超时 → 写结果不可判定（不是普通读超时）。
+      # remote_timeout 只说明没读到响应；本指标说明请求可能已落库，需回读目标表对账。
+      - alert: GrapeGsbWriteAmbiguous
+        expr: sum(increase(gsb_write_ambiguous_total[10m])) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "GSB non-idempotent write result undeterminable"
+          description: "{{ $value }} non-idempotent GSB write(s) timed out in the read phase in the last 10 minutes; the request may already have been applied. Reconcile by reading the target row back. See Issue #6742."
+
+      # Issue #6742：写歧义跨 ≥2 实例 = 跨实例 brownout（区别于单实例劣化）。
+      - alert: GrapeGsbWriteAmbiguousBrownout
+        # 用 `gsb_instance` 而非 `instance`：默认 honor_labels:false 时应用侧 `instance`
+        # 会被重命名为 exported_instance，按 instance 分组就落到抓取目标而非 GSB 实例。
+        expr: count(count by (gsb_instance) (increase(gsb_write_ambiguous_total[10m])) > 0) > 1
+        for: 5m
+        labels:
+          severity: important
+        annotations:
+          summary: "GSB write ambiguity across multiple instances (brownout)"
+          description: "Ambiguous GSB writes hit at least two GSB instances in the last 10 minutes, indicating a cross-instance brownout rather than a single degraded instance. See Issue #6742."
+
 
   - name: grape-gateway
     rules:
@@ -913,3 +1031,47 @@ groups:
         annotations:
           summary: "Runtime credential rejections (reason={{ $labels.reason }}, >5/10m)"
           description: "More than 5 runtime API requests were rejected in 10 minutes because the provided rta_ credential was invalid or inactive (reason={{ $labels.reason }}), sustained for 5 minutes. Usually an unregistered / decommissioned worker keeps retrying with a revoked credential. Look up `grape_t_obs_runtime_credential_rejects` by (token_fp, ip, path) to identify the host and endpoint, then stop that worker and revoke/clean the stale credential. See Issue #3751."
+
+      # Issue #6677：推送凭据健康状态聚集（过期/撤权）。阈值
+      # <undecided: 缺凭据失效分布与告警信噪比实测>，先按「10 分钟内 >=3 次观测」占位；
+      # 维度 provider+health，用户名/令牌不进 label。
+      - alert: GrapeCredentialHealthDegraded
+        expr: sum by (provider, health) (increase(grape_credential_health_total{health=~"expired|denied"}[10m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Push credential health degraded ({{ $labels.provider }} / {{ $labels.health }})"
+          description: "{{ $value }} degraded push-credential observations in the last 10 minutes. Check managed_repos.host_status and user_credentials.health, then ask hosts to rebind the PAT."
+
+      # Issue #6709：网关 OTLP trace 导出失败（reason 固定三值枚举）。
+      # 指标由 deploy/alloy-config.alloy 从 nginx error.log 派生；异常时先确认 Alloy
+      # 在跑、4318 在听，再确认 nginx-grape-otel.conf 的 exporter endpoint 指向本机。
+      # 恢复判定：连续 1h 本组 expr 为 0，且 dropped spans 增量回落到 0。
+      - alert: GrapeNginxGatewayOtlpExportErrors
+        expr: sum by (reason) (increase(nginx_gateway_otlp_export_errors_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway OTLP export failures (reason={{ $labels.reason }})"
+          description: "In the last 5m the nginx gateway failed to export trace spans to the local Alloy OTLP receiver (reason={{ $labels.reason }}). connection_reset = peer reset an established connection; body_not_replayable = OTel HTTP client could not rewind the request body after a reset; collector_unreachable = Alloy/Tempo endpoint refused or timed out. Check the Alloy :4318 listener and the exporter endpoint in nginx-grape-otel.conf. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpDroppedSpans
+        expr: sum(increase(nginx_gateway_otlp_dropped_spans_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway dropped OTLP trace spans"
+          description: "{{ $value }} gateway entry spans were dropped because their OTLP export failed in the last 5m. Tempo entry traces are incomplete until the exporter path recovers. Recover = no OTLP ERROR for 1h and the dropped-span rate returns to 0. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpCollectorUnreachable
+        expr: sum(increase(nginx_gateway_otlp_export_errors_total{reason="collector_unreachable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "nginx gateway cannot reach the local Alloy OTLP collector"
+          description: "The gateway exporter has been unable to reach the local Alloy OTLP receiver for 5m. Verify Alloy is running and listening on :4318, and that Tempo :4317 is reachable from Alloy. Spans are dropped until connectivity returns. See Issue #6709."
+
