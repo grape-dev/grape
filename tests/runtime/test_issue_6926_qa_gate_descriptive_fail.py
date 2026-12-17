@@ -238,3 +238,12 @@ def test_structured_and_next_step_fail_paths_have_hit_terms():
         "completed", "need fix", structured={"next_step": "a2a_coding"})
     assert _next_step["verdict"] == "fail", _next_step
     assert _next_step["hit_terms"], _next_step
+
+
+def test_explicit_text_verdict_fail_has_hit_terms():
+    """显式 verdict=FAIL 的失败路径同样给出 hit_terms（spec:35 任一失败路径非空）。"""
+    from src.api.qa_gate import evaluate_qa_conclusion
+
+    _r = evaluate_qa_conclusion("completed", "审查完成，verdict=FAIL，需返工")
+    assert _r["verdict"] == "fail", _r
+    assert _r["hit_terms"], _r

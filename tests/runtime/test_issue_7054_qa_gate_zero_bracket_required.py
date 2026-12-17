@@ -121,6 +121,22 @@ def test_long_commit_subject_closed_bridge_is_pass():
     "0 项（Critical），无违规，需修复 2 项。审查通过。",
     "0 项（Critical），no issues, 2 fixes remaining",
     "0 项（Critical），无违规，remaining 2 fixes",
+    # Issue #7054 A14: 零项修复谓语后紧跟正项计数时，谓语属正项锚点，
+    # 不得被 _QA_ZERO_FIX_TAIL_RE 吞入零项段——否则正项计数失去谓语漏判。
+    "0 项（Critical）需修复 2 项",
+    "0 项（Required）需要修复 1 个",
+    "0 项（Critical）待修复 3 条",
+    # A14 English counting: _QA_POSITIVE_COUNT_FOLLOW_RE must also match
+    # English items/issues/fixes, not only Chinese 项/个/条.
+    "0 项（Critical）需修复 2 items",
+    "0 项（Required）需要修复 1 fix",
+    "0 项（Critical）待修复 3 issues",
+    # A14 colon forms: full-width/half-width colon between fix verb and count
+    # must not let _QA_ZERO_FIX_TAIL_RE swallow the verb as zero-residual.
+    "0 项（Critical）需修复：2 项",
+    "0 项（Critical）需修复: 2 项",
+    "0 项（Critical）需修复:2项",
+    "0 项（Required）需要修复：1 个",
 ])
 def test_zero_bracket_negation_does_not_swallow_quantified_fix(text):
     assert _classify(text) == "fail"
@@ -144,3 +160,24 @@ def test_zero_bracket_unresolved_residual_is_fail(text):
 ])
 def test_zero_bracket_zero_residual_is_pass(text):
     assert _classify(text) == "pass"
+
+
+# Issue #6692 C2: 零项计数段自带修复谓语（「0 项需修复」）属零残留语义，
+# 须随零项段剔除，否则残段命中硬失败词把真通过判成 fail（base 本判 pass）。
+@pytest.mark.parametrize("text", [
+    "Spec: 0 项需修复；结论：通过",
+    "Spec 0 项需要修复；结论：通过",
+    "Spec 0 项待修复；结论：通过",
+    "0 项（Critical）需修复；结论：通过",
+])
+def test_zero_item_own_fix_verb_is_pass(text):
+    assert _classify(text) == "pass"
+
+
+# Issue #6692 R1: 英文「N remaining fixes」语序同样属定量残项，否定剔除前须判 fail。
+@pytest.mark.parametrize("text", [
+    "0 项（Critical），2 remaining fixes",
+    "0 项（Critical），no issues, 2 left items",
+])
+def test_zero_bracket_english_n_remaining_fix_is_fail(text):
+    assert _classify(text) == "fail"

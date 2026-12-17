@@ -318,6 +318,13 @@
     "mustfix_summary": {
       "type": "string",
       "description": "Issue #6939: excerpt of the QA conclusions that still carry unresolved Critical/must-fix items, carried into the coding context and gate response."
+    },
+    "degraded_actions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Issue #7056: executable degraded actions attached to a disabled-skip response (alternative channel or manual step), so the caller can recover without parsing free text."
     }
   },
   "required": [

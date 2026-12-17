@@ -413,7 +413,17 @@ _QA_RESIDUAL_POSITIVE_RE = re.compile(
     r"阻塞|阻断|必修|必改|违规|缺陷)"
     # Issue #6692 复审：英文 remaining 语序同样属定量残项，否定剔除前须判 fail。
     r"|\b(?:remaining|left)\b\s*[1-9]\d*\s*(?:fix(?:es)?|items?|issues?)"
-    r"|\b[1-9]\d*\s+(?:fix(?:es)?|items?|issues?)\s+(?:remaining|left)\b",
+    r"|\b[1-9]\d*\s+(?:fix(?:es)?|items?|issues?)\s+(?:remaining|left)\b"
+    r"|\b[1-9]\d*\s+(?:remaining|left)\s+(?:fix(?:es)?|items?|issues?)\b",
+    re.IGNORECASE,
+)
+# 零项计数段后紧跟的修复谓语（「0 项需修复」）：N=0 时该动词属零残留语义，
+# 须随零项段一并剔除，否则残段落 `_QA_SUMMARY_HARD_RE` 把真通过判成 fail。
+_QA_ZERO_FIX_TAIL_RE = re.compile(r"\s*(?:需|需要|待)\s*修复")
+# 零项修复谓语后紧跟的正项计数（N≥1）：谓语属正项锚点，不得随零项段剔除。
+_QA_POSITIVE_COUNT_FOLLOW_RE = re.compile(
+    r"[\s：:]*[1-9]\d*\s*(?:项|个|条|items?|issues?|fix(?:es)?)"
+    r"|\s*(?:remaining|left)\s+[1-9]\d*\s*(?:fix(?:es)?|items?|issues?)",
     re.IGNORECASE,
 )
 # 子句分隔符：否定剔除按子句边界，避免「无违规，需修复」跨逗号连吃后句正项。
@@ -811,6 +821,11 @@ def _qa_summary_verdict(blob: str) -> tuple[str | None, list[str]]:
             # 无轴标签的"N 项需修复"汇总是明确失败项。
             return "fail", _qa_summary_segment_hits(blob, _count_text)
         if _count <= 0:
+            # 「0 项需修复」的修复谓语随零项段一并剔除，只对紧邻计数段的谓语生效，
+            # 分号/逗号后的「需修复 N 项」仍按定量残项判 fail（边界见模块常量）。
+            _tail = _QA_ZERO_FIX_TAIL_RE.match(blob, _end)
+            if _tail and not _QA_POSITIVE_COUNT_FOLLOW_RE.match(blob, _tail.end()):
+                _end = _tail.end()
             _zero_spans.append((_start, _end))
             continue
         _next = _events[_i + 1][0] if _i + 1 < len(_events) else len(blob)
@@ -1050,8 +1065,8 @@ def _qa_verdict_with_source(status: str, text: str,
     ``next_step`` 缺失/截断或与已判定的 verdict 语义冲突时一律以 verdict 为准，
     只记录告警，不改变结论。``conclusion_text`` 与 verdict 同源，供门评论正文引用，
     避免头体分别取值造成矛盾。``source`` 标记判定来源（status/explicit/structured/
-    text/skipped/next_step/unknown），供门禁文案与审计对账。``hit_terms`` 仅文本
-    失败语义命中时非空，供门禁回执给出失败词。
+    text/skipped/next_step/unknown），供门禁文案与审计对账。``hit_terms`` 在任一
+    判 fail 的路径上非空，供门禁回执给出失败词。
     """
     _st = (status or "").strip().lower()
     _raw = (text or "").strip()
@@ -1089,7 +1104,13 @@ def _qa_verdict_with_source(status: str, text: str,
         if _explicit and _explicit != _text_explicit:
             log.warning(f"qa gate: text verdict={_text_token} conflicts with "
                         f"structured verdict {_explicit}; explicit text wins")
-        return _verdict, _explicit_text, _source, []
+        # 显式失败同样须给定位片段（#6926 契约）：优先取文本失败词，无词时回落
+        # 显式 token，避免 409 回执在显式失败路径上 hit_terms 为空。
+        _explicit_hits: list[str] = []
+        if _verdict == "fail":
+            _, _text_hits = _classify_qa_text_detail(_blob) if _blob else ("unknown", [])
+            _explicit_hits = list(_text_hits) or [_text_token]
+        return _verdict, _explicit_text, _source, _explicit_hits
 
     _text_verdict, _hits = (_classify_qa_text_detail(_blob) if _blob
                             else ("unknown", []))
