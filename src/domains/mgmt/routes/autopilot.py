@@ -70,6 +70,22 @@ def _compute_next_run(cron_expr: str) -> str:
     except Exception:
         return ""
 
+def _reject_missing_task_repo_key(user: dict, task_id: int) -> None:
+    """任务行 repo_key 为空时显式拒绝并告警（Issue #7395）。
+
+    空 repo_key 意味着无法做「仓库可见」归属校验；旧实现跳过校验静默放行，
+    等于该任务对任意登录用户可操作。存量空值不迁移（用户拍板），但访问路径
+    一律按数据异常处理。
+    """
+    log.warning(
+        f"Autopilot: task {task_id} has empty repo_key, access denied "
+        f"user={user.get('username', '')} id={user.get('id', '')}")
+    raise HTTPException(status_code=409, detail={
+        "code": 409,
+        "error_code": "TASK_REPO_KEY_MISSING",
+        "message": "任务缺少仓库归属，禁止操作",
+    })
+
 def _check_task_access(user: dict, task_id: int) -> dict:
     """校验 task 归属并返回 task dict（含 repo_key）。"""
     with db_lock:
@@ -79,9 +95,10 @@ def _check_task_access(user: dict, task_id: int) -> dict:
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
-    task_repo_key = row[1] or ""
-    if task_repo_key:
-        check_repo_access(user, task_repo_key)
+    task_repo_key = (row[1] or "").strip()
+    if not task_repo_key:
+        _reject_missing_task_repo_key(user, task_id)
+    check_repo_access(user, task_repo_key)
     return {"id": row[0], "repo_key": task_repo_key}
 
 def _check_exec_access(user: dict, exec_id: int) -> dict:
@@ -95,9 +112,10 @@ def _check_exec_access(user: dict, exec_id: int) -> dict:
         _t = c.execute("SELECT repo_key FROM autopilot_tasks WHERE id=?",
                        (int(_ex[1]),)).fetchone()
     row = (int(_ex[0]), int(_ex[1]), (_t[0] if _t else ""))
-    repo_key = row[2] or ""
-    if repo_key:
-        check_repo_access(user, repo_key)
+    repo_key = (row[2] or "").strip()
+    if not repo_key:
+        _reject_missing_task_repo_key(user, row[1])
+    check_repo_access(user, repo_key)
     return {"id": row[0], "task_id": row[1], "repo_key": repo_key}
 
 def _validate_engine_runtime_ids(user: dict, repo_key: str, engine_ids: list) -> None:
@@ -376,7 +394,7 @@ def _row_to_task(row) -> dict:
 
 class CreateTaskBody(BaseModel):
     name: str
-    repo_key: str = ""
+    repo_key: str
     instruction: str = ""
     skill_name: str = ""
     cron: str = "0 9 * * *"
@@ -618,6 +636,14 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     # 不偷偷换平台）；裸 owner/repo → 唯一候选兜底；多候选 → 409 让用户先选平台。
     from src.kernel.repo_key import to_repo_key, from_repo_key
     from src.domains.mgmt.repo_key_resolve import pick_requested_repo_key
+    # Issue #7395：repo_key 必填。缺省/None 由 pydantic 校验成 422（带 REPO_KEY_REQUIRED），
+    # 空串/纯空白在路由层拒绝为 400——两者都先于任何仓库解析，避免空键跳过归属校验。
+    if not body.repo_key.strip():
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "REPO_KEY_REQUIRED",
+            "message": "repo_key 不能为空",
+        })
     if body.repo_key:
         from src.domains.mgmt.user.db import get_managed_repos
         _user_repos = [r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))]
@@ -675,6 +701,13 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
 def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user)):
     """更新自动化任务（部分更新）。"""
     task = _check_task_access(user, task_id)
+    # Issue #7395：禁止把任务的 repo_key 清空（清空即失去归属校验）。
+    if body.repo_key is not None and not body.repo_key.strip():
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "REPO_KEY_REQUIRED",
+            "message": "repo_key 不能为空",
+        })
     # 如果要改 repo_key，校验新仓库归属
     if body.repo_key:
         check_repo_access(user, body.repo_key)
