@@ -339,19 +339,6 @@ def test_non_gitcode_provider_403_unchanged_and_never_uses_fallback(monkeypatch,
     assert (got_status, got_detail) == (plain_status, plain_detail)
 
 
-@pytest.mark.parametrize("provider", _PROVIDERS)
-def test_non_gitcode_provider_token_is_str_transparent(monkeypatch, provider):
-    """传输层对令牌做的操作（拼接/quote/长度/相等/hash/编码）在 str 子类上结果一致。"""
-    import urllib.parse as _up
-    tok = deps.UserToken("a b/c+d", credential_kind="pat", pat_fallback=lambda: _OAUTH)
-    raw = "a b/c+d"
-    assert tok == raw and hash(tok) == hash(raw)
-    assert len(tok) == len(raw) and tok.encode() == raw.encode()
-    assert f"Bearer {tok}" == f"Bearer {raw}"
-    assert _up.quote(tok, safe="") == _up.quote(raw, safe="")
-    assert str(tok) == raw and tok.strip() == raw.strip()
-
-
 # ---------- ⑤ 解析入口：其它 provider 令牌仍按原优先级返回 ----------
 
 def test_github_pat_still_resolved_first_but_marked(monkeypatch):

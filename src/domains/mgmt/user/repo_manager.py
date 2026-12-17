@@ -344,21 +344,19 @@ def upstream_timeout_seconds(default: float = 25.0) -> float:
 _PAT_SCOPE_DENIED_HINTS = ("un_know", "unauthorized access", "未授权")
 
 
-def _repo_key_from_api_url(url: str) -> str:
-    """从上游 API URL 取 ``<provider>:<owner>/<repo>``（取不到就空串，仅用于审计字段）。"""
+def _repo_key_from_api_url(url: str, provider: str) -> str:
+    """从上游 API URL 取 ``<provider>:<owner>/<repo>``（取不到就空串，仅用于审计字段）。
+
+    CS1-18 复审：provider 由**调用方显式传入**，不再按主机名子串猜平台——回落只接在
+    GitCode 的两条通道上，猜出来的 github/gitee/gitlab 分支既不可达，也会把自建域名
+    （github.<corp>、自建 GitLab）错标成 gitcode。
+    """
     try:
         import re as _re
         m = _re.search(r"/repos/([^/]+)/([^/?#]+)", str(url or ""))
         if not m:
             return ""
-        host = "gitcode"
-        if "github.com" in url:
-            host = "github"
-        elif "gitee.com" in url:
-            host = "gitee"
-        elif "gitlab" in url:
-            host = "gitlab"
-        return f"{host}:{m.group(1)}/{m.group(2)}"
+        return f"{provider}:{m.group(1)}/{m.group(2)}"
     except Exception:  # noqa: BLE001 - 审计字段派生失败不影响主流程
         return ""
 
@@ -368,6 +366,11 @@ def _audit_pat_scope_fallback(token, url: str, ok: bool) -> None:
 
     用于事后盘点「谁还在用弱 PAT」：operation 区分 ok / failed，user_id 是凭据归属者，
     repo_key 是本次打到的仓库。走既有 credential_usage_log 异步队列，主流程零阻塞。
+
+    CS8-08 复审（隐性契约显式化）：本审计**只到用户级**——``credential_id`` 恒为空串，
+    因为取令牌的层（``get_user_token_for`` → ``get_credential``）只返回凭据内容、不返回
+    凭据行 id。同一用户有多条 PAT 时本审计无法指认是哪一条；要指认需把凭据行 id 与令牌
+    一起上移（与「凭据替换」决策同源），当前刻意不做，避免为此改动取令牌契约。
     """
     try:
         from src.kernel.persistence.credential_usage_log import log_usage
@@ -377,9 +380,9 @@ def _audit_pat_scope_fallback(token, url: str, ok: bool) -> None:
             credential_kind="user_credentials",
             executor_context="vcs_proxy",
             operation="pat_403_oauth_fallback_" + ("ok" if ok else "failed"),
-            repo_key=_repo_key_from_api_url(url))
-    except Exception:  # noqa: BLE001 - 审计失败不阻断业务（与 log_usage 自身语义一致）
-        pass
+            repo_key=_repo_key_from_api_url(url, "gitcode"))
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断业务（与 log_usage 自身语义一致）
+        log.debug(f"pat_403_fallback audit skipped: {e}")
 
 
 def pat_403_fallback_token(token, status_code, message) -> str:
@@ -417,14 +420,14 @@ def pat_403_fallback_token(token, status_code, message) -> str:
         from src.kernel.repo_archive import classify as _archive_classify
         if _archive_classify(403, text):
             return ""
-    except Exception:  # noqa: BLE001 - 分类器不可用不得成为重试的阻塞理由
-        pass
+    except Exception as e:  # noqa: BLE001 - 分类器不可用不得成为重试的阻塞理由
+        log.debug(f"pat_403_fallback: archive classify skipped: {e}")
     try:
         from src.kernel.account_security import is_account_security_blocked
         if is_account_security_blocked(403, text):
             return ""
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"pat_403_fallback: account security classify skipped: {e}")
     # 只认「这条令牌根本没被当作有权限的凭据」这一种 403 形态（上游把请求当匿名处理）。
     # 真实的仓库权限拒绝（需要维护者权限 / CH.xxx 业务码等）不重试——换令牌也不会过，
     # 只会多打一次上游并掩盖原始原因。
