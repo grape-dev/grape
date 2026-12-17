@@ -1,4 +1,4 @@
-"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
+﻿"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
 
 启动时扫描 mgmt 路由，按路径族推导能力码与作用域；请求进入时先认证，
 再按 `GRAPE_AUTHZ_GLOBAL`（off/shadow/enforce）调用 authz。默认 off。
@@ -352,7 +352,7 @@ def _log_coverage_summary(entries: list[Entry]) -> None:
 def _strict_write_modules() -> set[str]:
     """shadow 下仍需拦截的写模块；默认只覆盖业务写起步范围。"""
     raw = os.environ.get("GRAPE_AUTHZ_FAIL_CLOSED_WRITES",
-                         "repo.issue,repo.pull_request,repo.comment")
+                         "repo.issue,repo.pull_request,repo.comment,org.settings")
     return {m.strip() for m in raw.split(",") if m.strip()}
 
 
