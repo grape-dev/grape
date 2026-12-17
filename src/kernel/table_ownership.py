@@ -45,6 +45,10 @@ def _load_manifest() -> dict:
                   "residency_sample_exclude": {
                       str(n).strip().lower()
                       for n in ((data.get("_residency_sample_exclude") or {}).get("tables") or [])
+                      if str(n).strip()},
+                  "external_writers": {
+                      str(n).strip().lower()
+                      for n in ((data.get("_provenance") or {}).get("tables") or {})
                       if str(n).strip()}}
         _cache_mtime = mtime
         return _cache
@@ -133,6 +137,15 @@ def residency_sample_excluded() -> set[str]:
     适用对象：写入方在本仓之外、且在抽样环境里本来就不存在的表 —— 抽样只会产出误报。
     """
     return set(_load_manifest().get("residency_sample_exclude") or set())
+
+
+def external_writer_tables() -> set[str]:
+    """写入方在本仓之外的表（清单 `_provenance.tables` 逐条给出外部来源证据）。
+
+    启动自检据此区分两类缺席：这些表应当登记 `_residency_sample_exclude`（保留归属、退出抽样），
+    其余缺席才是「本仓应有 DDL 而迁移缺失」——两者的运维处置相反，文案不能混为一谈。
+    """
+    return set(_load_manifest().get("external_writers") or set())
 
 
 def reload_manifest() -> None:
