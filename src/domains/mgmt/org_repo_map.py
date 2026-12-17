@@ -231,7 +231,10 @@ ANALYSIS_HEARTBEAT_STALE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480)
 
 # 任务还在队列里等机器（尚无执行记录）时的宽限：派发宽限只覆盖「已派发未起跑」，
-# 排队时长取决于负载，与派发→首条消息的 P95 不是同一口径。
+# 排队时长取决于负载，与派发→首条消息的 P95 不是同一口径。900s 复用本项目已记录的
+# 排队饿死软阈值（src/domains/runtime/engine/queue_starve.py:DEFAULT_WARN_SECONDS）：
+# 分析页判死不得早于调度侧排队安全网，避免把合法长排队渲染成失败；可由
+# GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS 覆盖。
 ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", 900)
 
@@ -291,6 +294,62 @@ def analysis_execution_state(org_id: str, repo_key: str = "") -> str | None:
         return "stale" if states else "none"
     except Exception as exc:  # noqa: BLE001 - 探测失败与「确实没在跑」必须区分
         log.warning(f"analysis execution probe failed org={org_id} repo={repo_key}: {exc}")
+        return None
+
+
+def analysis_execution_states(org_id: str, repo_keys) -> dict[str, str] | None:
+    """一次取回多个仓库的执行事实（live/dispatched/stale/none）；探测失败 None。
+
+    与 ``analysis_execution_state`` 同口径，但台账与执行行按组织各取一次：
+    地图逐仓探测会变成每仓两条查询。
+    """
+    keys = [str(k or "").strip() for k in (repo_keys or [])]
+    keys = [k for k in dict.fromkeys(keys) if k]
+    if not keys:
+        return {}
+    try:
+        from src.domains.mgmt.user.org_db import get_org
+        from src.domains.runtime import public as _rt
+        from src.kernel.bulk_read import reader
+
+        org = get_org(str(org_id)) or {}
+        default_key = str(org.get("org_repo_key") or "")
+        resolved = {k: (k or default_key) for k in keys}
+        wanted = sorted({v for v in resolved.values() if v})
+        tasks_by_key: dict[str, list[int]] = {}
+        for start in range(0, len(wanted), 200):
+            chunk = wanted[start:start + 200]
+            marks = ",".join("?" * len(chunk))
+            with reader("mgmt") as c:
+                rows = c.execute(
+                    "SELECT id, repo_key FROM autopilot_tasks "
+                    f"WHERE repo_key IN ({marks}) AND skill_name=?",
+                    (*chunk, "org-repo-analyzer"),
+                ).fetchall()
+            for tid, rk in rows or []:
+                try:
+                    tasks_by_key.setdefault(str(rk or ""), []).append(int(tid))
+                except (TypeError, ValueError):
+                    continue
+        all_ids = sorted({tid for ids in tasks_by_key.values() for tid in ids})
+        activity = (_rt.autopilot_execution_activity(all_ids) or {}) if all_ids else {}
+        by_key: dict[str, str] = {}
+        for key in wanted:
+            states: list[str] = []
+            for tid in tasks_by_key.get(key) or []:
+                for exec_row in activity.get(tid) or []:
+                    if not str(exec_row.get("agent_task_id") or ""):
+                        states.append("dispatched")
+                    elif _heartbeat_fresh(str(exec_row.get("latest_message_at") or "")):
+                        states.append("live")
+                    else:
+                        states.append("stale")
+            by_key[key] = ("live" if "live" in states else
+                           "dispatched" if "dispatched" in states else
+                           "stale" if states else "none")
+        return {k: by_key.get(v, "none") for k, v in resolved.items()}
+    except Exception as exc:  # noqa: BLE001 - 探测失败与「确实没在跑」必须区分
+        log.warning(f"analysis execution probe failed org={org_id} repos={len(keys)}: {exc}")
         return None
 
 
@@ -1329,10 +1388,14 @@ def _ai_status_map(org_id: str) -> dict[str, dict]:
                 log.debug(f"org_repo_map ai json parse failed org={org_id} repo={r[0]}: {exc}")
             out[str(r[0])] = meta
         engine_ready = analysis_engine_ready()
-        for repo_key, meta in out.items():
+        # 只有 queued/running 需要执行事实；其余台账状态在 _display_ai_meta 直接返回。
+        pending = {repo_key: meta for repo_key, meta in out.items()
+                   if str(meta.get("status") or "").strip().lower() in ("queued", "running")}
+        states = analysis_execution_states(str(org_id), list(pending)) if pending else {}
+        for repo_key, meta in pending.items():
             _display_ai_meta(meta, engine_ready=engine_ready,
-                             execution_state=analysis_execution_state(
-                                 str(org_id), repo_key),
+                             execution_state=(None if states is None
+                                              else states.get(repo_key)),
                              has_result=has_result.get(repo_key, False))
         return out
     except Exception as exc:  # noqa: BLE001 - 缺表/分库时退回纯地图视图

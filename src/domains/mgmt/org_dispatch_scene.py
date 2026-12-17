@@ -21,6 +21,7 @@ from src.domains.mgmt.pipeline_config import (
     get_scenes,
     get_scenes_for_repos,
     scene_exists_in_repo,
+    scene_is_org_scoped,
 )
 from src.domains.mgmt.user.db import get_repo_scene
 from src.domains.mgmt.user.org_db import list_org_repos
@@ -202,14 +203,30 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
     scene_type = {str(s.get("id") or ""): str(s.get("scene_type") or "standard")
                   for s in scenes}
 
+    def _scene_is_org(scene_id: str) -> bool | None:
+        """场景是否为组织入口；目录缺行时按来源再判一次，判不了返回 None。"""
+        known = scene_type.get(scene_id)
+        if known is not None:
+            return str(known or "").strip().lower() == "org"
+        try:
+            return bool(scene_is_org_scoped(scene_id))
+        except Exception as exc:  # noqa: BLE001 - 判不了类型时按不可用处理
+            log.warning(f"org_dispatch_scene: scene type lookup failed {scene_id}: {exc}")
+            return None
+
     def _usable(scene_id: str) -> bool:
         nonlocal problems
         if not scene_exists_in_repo(scene_id, repo_key):
             warnings.append(f"scene not found in repo: {scene_id}")
             return False
         # 组织入口场景挂在组织仓库上；下派目标是仓库自己的编码线，子单跑组织场景
-        # 会绕回 org_vod→…→org_aggregate，永远收不了口。
-        if scene_type.get(scene_id) == "org":
+        # 会绕回 org_vod→…→org_aggregate，永远收不了口。目录读取失败时 scene_type
+        # 可能缺行，必须再按来源判一次，判不了按不可用，不能放组织场景进去。
+        _is_org = _scene_is_org(scene_id)
+        if _is_org is None:
+            warnings.append(f"scene type unresolved, treated as unusable: {scene_id}")
+            return False
+        if _is_org:
             warnings.append(
                 f"scene is an org entry scene, not a target pipeline: {scene_id}")
             return False
@@ -240,7 +257,7 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
                 "problems": problems}
 
     target_scenes = [s for s in scenes
-                     if scene_type.get(str(s.get("id") or "")) != "org"]
+                     if _scene_is_org(str(s.get("id") or "")) is False]
     if len(target_scenes) == 1:
         only_id = str(target_scenes[0].get("id") or "")
         if only_id and _usable(only_id):

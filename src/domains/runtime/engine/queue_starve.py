@@ -560,7 +560,8 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
     try:
         with factory() as c:
             _sql = ("SELECT id, pool_tag, pool_agent_type, repo_key, user_id, created_at, errors, "
-                    "pool_engine_ids FROM agent_tasks WHERE status='queued' AND runtime_id=0")
+                    "pool_engine_ids, pool_engine_uids FROM agent_tasks "
+                    "WHERE status='queued' AND runtime_id=0")
             _params: tuple = ()
             if _ids:
                 _sql += f" AND id IN ({','.join('?' * len(_ids))})"
@@ -572,16 +573,39 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                 return 0
             # 一轮扫描共享的容量事实缓存（引擎 id -> 是否有空槽）。
             _capacity_cache: dict = {}
+            # 显式 uid 集合解析成 runtime id（一轮一次，避免逐任务扫 agent_runtimes）。
+            def _load_list(_raw) -> list:
+                try:
+                    _v = json.loads(_raw) if _raw else []
+                except Exception:  # noqa: BLE001 - 脏值按空集合处理
+                    return []
+                return _v if isinstance(_v, list) else []
+
+            _uid_to_rid: dict[str, int] = {}
+            _all_uids = sorted({str(_u) for _row in (rows or [])
+                                for _u in _load_list(_row[8]) if str(_u or "").strip()})
+            for _start in range(0, len(_all_uids), 200):
+                _chunk = _all_uids[_start:_start + 200]
+                try:
+                    _uid_rows = c.execute(
+                        "SELECT engine_uid, id FROM agent_runtimes WHERE engine_uid IN "
+                        f"({','.join('?' * len(_chunk))})", tuple(_chunk)).fetchall()
+                    for _u, _rid in _uid_rows or []:
+                        if _rid is not None:
+                            _uid_to_rid[str(_u)] = int(_rid)
+                except Exception as _ue:  # noqa: BLE001 - 解析失败退回空 id 集合
+                    log.debug(f"queue_starve: engine uid resolve failed: {_ue}")
             for (tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors,
-                 _peids) in (rows or []):
+                 _peids, _puids) in (rows or []):
                 # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
                 # 否则仅 pool_agent_type 的任务入队通过后永远不会被龄期扫描。
                 _tag = (pool_tag or pool_agent_type or "").strip()
-                # Issue #6719：显式集合任务只探测集合成员，与 900s 安全网/入队闸门同源。
-                try:
-                    _engine_ids = json.loads(_peids) if _peids else []
-                except Exception:
-                    _engine_ids = []
+                # Issue #6719：显式集合任务只探测集合成员，与 900s 安全网/入队闸门同源；
+                # 认领侧把 pool_engine_uids 也算显式选中，这里必须同样解析，否则
+                # 只填 uid 的任务会被当成广播任务探测到错误的候选集。
+                _engine_ids = _load_list(_peids) + [
+                    _uid_to_rid[str(_u)] for _u in _load_list(_puids)
+                    if str(_u) in _uid_to_rid]
                 # Issue #6147：逐任务独立 try/except——单行脏数据（如 UUID user_id 的
                 # 历史裸 int()）只跳过该行并记结构化诊断，不得中断整轮龄期扫描。
                 try:

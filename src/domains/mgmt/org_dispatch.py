@@ -187,10 +187,14 @@ _SRE_FAILED_STATES = ("failed", "cancelled")
 
 
 def _sre_failure_note(status: str) -> str:
-    """SRE 节点失败的展示文案；只做展示，不参与收口判定。"""
+    """SRE 节点失败的展示码；只做展示，不参与收口判定。
+
+    返回 ``sre_failed:<state>``（稳定码），文案由前端按当前语言映射：此处回显
+    中文句子会让同一份 target.error 在英文界面里恒为中文。
+    """
     state = str(status or "").strip().lower()
     if state in _SRE_FAILED_STATES:
-        return f"sre_failed: 子任务 SRE 节点状态 {state}，不影响父需求收口"
+        return f"sre_failed:{state}"
     return ""
 
 
@@ -846,10 +850,10 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         "scene_id": scene_id,
         "is_subtask_mode": 0,
         "org_context_snapshot_id": str(snapshot_id or ""),
-        # 子场景 SRE 照常跑（也照常预检）：父收口只按 QA 判定，SRE 成败只做展示，
-        # 不写任何跳过标记。
+        # 预检放宽末尾 SRE（部署由组织级负责，节点可无引擎绑定），执行不跳过：
+        # 子场景 SRE 照常跑；父收口只按 QA 判定，SRE 成败只做展示。
         "skip_terminal_sre": False,
-        "precheck_skip_terminal_sre": False,
+        "precheck_skip_terminal_sre": bool(sre_skipped),
     }
     _, owner, _ = parse_repo_key(repo_key)
     internal_user = {

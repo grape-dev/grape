@@ -1920,7 +1920,6 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
     其他用户的凭据仍由 ``_visible_credential`` 按 owner 过滤。
     """
     _rt_lib = _creds_via_lib()
-    _rows_already_full = False
     if _rt_lib is not None:
         try:
             from src.kernel.gsb.provider import get_service as _gs_cr
@@ -1938,10 +1937,8 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
             else:
                 # runtime_credentials 归运行域：具名查询（任意拓扑）
                 rows = _rt.read_all_any("runtime_credentials_all")
-                _rows_already_full = True
-    # 非 lib 直读分支拿到的是全量，组织视图下的 include_owner 补读只会重复同一张表；
-    # lib/provider 读可能已按组织过滤，才需要补读本人个人档。
-    _own_backfill_needed = not _rows_already_full
+    # 两种取数都来自 list_credential_rows 的全表读（runtime_credentials），
+    # 本人个人档已在 rows 里；按组织再补读一次只会重复同一张表的全量扫描。
     cred_map = {}
     def _put_row(r) -> None:
         (cid, cname, cdev, cscope, cowner_id, cowner_name, cstatus, clast,
@@ -1955,9 +1952,17 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
 
     for r in rows:
         _put_row(r)
-    if include_owner and _own_backfill_needed:
+    # 首读已是全量，本人个人档通常就在 cred_map 里；只有取数被上游按组织过滤时
+    # 才补读一次，避免每次设置页调用都重复扫同一张全表。
+    if include_owner:
+        _own_present = any(
+            str(_rec.get("scope") or "") == "user"
+            and str(_rec.get("owner_name") or "").strip() == str(include_owner).strip()
+            for _rec in cred_map.values())
+    else:
+        _own_present = True
+    if include_owner and not _own_present:
         try:
-            # 组织视图下 provider/lib 读可能已按组织过滤；本人个人档按任何拓扑补读一次。
             _extra_rows = _rt.read_all_any("runtime_credentials_all")
         except Exception as _e_own:  # noqa: BLE001 - 补读失败不阻断列表（退回旧可见性）
             log.debug(f"settings: own personal credentials read failed: {_e_own}")
