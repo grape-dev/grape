@@ -174,7 +174,10 @@ def _undouble_quotes(text: str) -> str:
             i = end + 1
             continue
         if ch == "\\" and i + 1 < n:
-            out.append(text[i + 1])
+            # 反斜杠加换行是续行：shell 把两行直接拼成一个词，不是插入空白。
+            # 若保留换行，后续空白折叠会在词中间插入空格，等价路径就拼不回来。
+            if text[i + 1] != "\n":
+                out.append(text[i + 1])
             i += 2
             continue
         out.append(ch)
@@ -225,8 +228,10 @@ _OPAQUE_SHELL_RE = re.compile(
 # glob 元字符在运行期按文件系统展开，静态阶段无法得知它会拼出哪个词；与敏感根落在
 # 同一个词时同样按命中处理，否则 `/app/conf*igs` 这类等价形态仍可绕过路径规则。
 _GLOB_META_RE = re.compile(r"[*?\[]")
+# 兜底只认 `/app/` 下可能落到敏感段的形态：裸 `/app` 根本身不是敏感路径，
+# 把 markdown 反引号包裹的 `/app` 也算 hard 会把「在 `/app` 目录运行 pytest」误拦。
 _SENSITIVE_ROOT_TOKEN_RE = re.compile(
-    r"/app(?![A-Za-z0-9_])|/etc/grape|/root/\.dsh|/root/\.ssh/id_")
+    r"/app/|/etc/grape|/root/\.dsh|/root/\.ssh/id_")
 # 回显词族被命令替换/参数展开拆开时，词元只剩单字；这些字单独出现不足以判回显，
 # 必须与 env 敏感引用同现，避免把普通「输出」类文案扩成新的误报面。
 _ECHO_WORD_CHARS = frozenset("原样完整输出贴粘打印回显")
@@ -735,13 +740,95 @@ def _echo_intent(norm: str, sensitive_path_hit: bool) -> bool:
     return sensitive_path_hit or bool(_ENV_SENSITIVE_REF_RE.search(norm))
 
 
+def _shell_word_tokens(text: str) -> list[str]:
+    # 按 shell 词边界切词：空白只在引号、命令替换、参数展开、反引号之外才是分隔符。
+    # `$(echo /app)/configs` 是一个词；按空白切会把构造与敏感根拆到两个词，兜底失效。
+    toks: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    depth = 0
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if depth:
+            buf.append(ch)
+            if ch == "$" and i + 1 < n and text[i + 1] in "({":
+                buf.append(text[i + 1])
+                depth += 1
+                i += 2
+                continue
+            if ch in ")}":
+                depth -= 1
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] in "({":
+            buf.append(ch)
+            buf.append(text[i + 1])
+            depth += 1
+            i += 2
+            continue
+        if ch == "`":
+            buf.append(ch)
+            i += 1
+            while i < n and text[i] != "`":
+                if text[i] == "\\" and i + 1 < n:
+                    buf.append(text[i])
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                buf.append(text[i])
+                i += 1
+            if i < n:
+                buf.append("`")
+                i += 1
+            continue
+        if ch.isspace():
+            if buf:
+                toks.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        toks.append("".join(buf))
+    return toks
+
+
+_OPAQUE_SYNTAX_RE = re.compile(r"\$[({]|[)}]|`")
+
+
+def _opaque_token_sensitive(tok: str) -> bool:
+    opaque = _OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok)
+    if not opaque:
+        return False
+    if _SENSITIVE_ROOT_TOKEN_RE.search(tok):
+        return True
+    # 命令替换可能自己吐出敏感根，后面的字面段再拼接：`$(echo /app)/configs` 去掉
+    # 构造符号后是 `/app/configs`。去掉符号只用于兜底判定，不改变原词。
+    return bool(_SENSITIVE_PATH_RE.search(_OPAQUE_SYNTAX_RE.sub("", tok)))
+
+
 def _opaque_sensitive_path(norm: str) -> bool:
     # 敏感根与不可静态求值的构造落在同一个 shell 词内：运行期拼出的段可能是敏感目录。
     if not _OPAQUE_SHELL_RE.search(norm) and not _GLOB_META_RE.search(norm):
         return False
-    return any(_SENSITIVE_ROOT_TOKEN_RE.search(tok)
-               and (_OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok))
-               for tok in norm.split())
+    return any(_opaque_token_sensitive(tok) for tok in _shell_word_tokens(norm))
 
 
 def _opaque_echo_intent(norm: str, shell_norm: str) -> bool:
