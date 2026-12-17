@@ -844,6 +844,22 @@ jobs:
         # 本套件钉住 `--` 终止符位置与 stderr 首尾保留（CI 逐文件白名单，无目录兜底）。
         run: |
           python -m pytest -q tests/runtime/test_issue_7086_codearts_argv_dash_prompt.py
+      - name: "sandbox wrapper identity self-check (issue #7158)"
+        # 云链跑的是 worker 写入沙箱的那份 wrapper：未上报/指纹不一致即发布未覆盖，
+        # 本套件是唯一钉住该协议与「零误报」的面。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7158_wrapper_identity.py
+      - name: "dash-leading prompt argv normalization (issue #7158)"
+        # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
+        # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
+        # 与正文外泄在 CI 不红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7158_prompt_argv.py
+      - name: "cloud sandbox stdin capability contract (issue #7158)"
+        # stdin 交付只有能力位一处判据：基类复发乐观声明、或交付分支退回属性探测时，
+        # prompt 会静默丢失且只剩 CLI usage。本套件是唯一遍历后端的静态守卫面。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7158_sandbox_stdin_contract.py
       - name: "Autopilot skill candidates SQL assembly (issue #6274)"
         # public 侧 SQL 拼装被改坏时会抛 unknown column；本套件是唯一命中面，
         # 未登记则 CI 零复算（架构守护 3.0 曾靠它抓到 조건 列表误插的 B1）。
