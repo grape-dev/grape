@@ -704,7 +704,13 @@ def get_pipeline(owner: str, repo: str,
     repo_key = _rk_in if _rk_scoped else to_repo_key(_owner_repo)
 
     from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    if str(user.get("auth_type") or "") == "api_key":
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
+        _o, _r = split_owner_repo(repo_key)
+        guard_repo(user, "repo.pipeline.read", _o, _r, fail_closed=True)
+    else:
+        check_repo_access(user, repo_key)
 
     # 同时查各平台前缀的事件（用户可能切换了 provider）
     # S104/D78：候选集卡派生（合并重同步——weekly-10 版回退成写死
