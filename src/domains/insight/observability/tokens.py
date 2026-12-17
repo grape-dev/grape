@@ -158,9 +158,9 @@ def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None
            task_id: str = "", issue_id: str = "", limit: int = 20000) -> List[Dict[str, Any]]:
     """取窗口内明细（SQL 宽松窗口 ±1 天粗筛 + Python 精确窗口，见模块注释）。
 
-    宽松窗口行集可能远大于精确窗口：SQL 只按 `id` 键集分页取尽（LIMIT = 页大小），
-    不得在 SQL 侧截断——无序截断会先丢行再交 Python 精确裁剪，长窗口整个区间被截掉
-    后归零（#7175）。
+    宽松窗口行集可能远大于精确窗口，取数一律按 `id` 键集分页取尽：`LIMIT` 只是页大小，
+    `ORDER BY id` 使截断面确定。在 SQL 侧截断会先丢行再交 Python 精确裁剪，长窗口的
+    整个区间被截掉即归零。
 
     跨库 JOIN 已拆成两步（表各归其域，本进程不写外域 SQL）：
     ① 明细窗口读 → 本域 `insight_public.list_usage_detail_window()`；

@@ -87,7 +87,7 @@ def test_scope_empty_never_degrades():
 
 
 def test_fetch_pages_full_window():
-    """宽松窗口取数不得被 LIMIT 截断丢行（无 --repo 聚合归零根因）。"""
+    """宽松窗口取数按 id 键集分页取尽：LIMIT 只是页大小，窗口内的行不因页大小截断。"""
     for i in range(5):
         _mk(f"t_tok_pg{i}", engine_id=1, minutes_ago=30)
     start, end = NOW - timedelta(hours=1), NOW

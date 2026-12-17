@@ -514,14 +514,13 @@ def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engin
                              task_id: str = "", limit: int = 20000, after_id: int = 0) -> list[tuple]:
     """窗口内 LLM 用量明细（不含 issue_id，见本节头注释）。
 
-    过滤口径与原 `tokens._scope` 逐字一致：
+    过滤口径与 `tokens._scope` 一致：
     - `repo_keys` / `engine_ids` 两组谓词**OR** 连接并整体加括号；两组皆空 → 不过滤（L2）；
-    - `engine_ids` 里的假值（0/空串）丢弃（原实现 `[int(x) for x in ids if x]` 同口径），
-      `repo_keys` 保留调用方给出的全部候选（原实现只判 `if keys`，不逐项过滤）；
+    - `engine_ids` 里的假值（0/空串）丢弃，`repo_keys` 保留调用方给出的全部候选（不逐项过滤）；
     - `task_id` 非空 → 追加等值过滤；`after_id` 非零 → 键集游标 `id > ?`（AND，不并入
       repo/engine 的 OR 组），供调用方分页取尽窗口；
     - `limit` 恒附加（页大小）；末尾 `ORDER BY id ASC` 使截断面确定（无序截断会按存储顺序
-      丢弃任意行，见 #7175）。
+      丢弃任意行）。
     """
     conds: list[str] = []
     args: list = [start_lo, start_hi]
