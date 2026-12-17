@@ -7,7 +7,7 @@ try:
     from src.kernel import prompt_builder as _pb
 except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存量中文
     _pb = None
-from src.kernel.url_boundary import separate_bare_url_description 8d935ef299bc50f0bebde78e44ccd62f4507c912
+from src.kernel.url_boundary import separate_bare_url_description
 # Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
 # 不在本模块再维护一份字面量，避免双源漂移。
 from src.domains.runtime.developer_commands import command_action, parse_developer_command

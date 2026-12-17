@@ -172,6 +172,9 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
     Issue #1731：注入结果写审计日志（最终地址 + 命中来源分支，不含 token），
     便于运维定位基址错配。来源由 `_resolve_business_base` 显式返回，不再依赖
     线程内隐式通道。
+
+    Issue #6810：候选链全部失败时注入空 `GRAPE_SERVER_URL` 且带 degraded 标记，
+    并按候选链真实分支计入注入失败指标；空基址的派发拦截由派发侧闸门承担。
     """
     _fail: dict = {}
     business_url, business_source = _resolve_business_base(runtime_id, _fail)

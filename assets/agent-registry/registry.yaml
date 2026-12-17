@@ -32,12 +32,13 @@ agents:
     duty_en: deployment and operations wrap-up
     seek_en: builds, deployments, releases, rollbacks
 routing_rule: >-
-  交办统一走 grape a2a handoff(或 tasks complete 的 next_step),必带 issue_number;
+  交办统一走平台 A2A 路由(命令与校验脚本见对应 runbook),必带 issue_number;
   仅可交办标「可交办」的角色;标「本节点」的是你自己;标「本场景未配置」的角色本场景无法处理该类需求——
   如实告知用户并在结论中说明,请求人工介入,不发起 A2A。
 routing_rule_en: >-
-  Hand off via grape a2a handoff (or the tasks complete next_step), always carrying
-  issue_number; only route to agents marked "dispatchable"; the row marked
-  "this node" is you; an agent marked "not configured in this scene" means this
-  scene cannot handle such requests — honestly tell the user, state it in the
-  conclusion, and do NOT initiate A2A.
+  Hand off through the platform's A2A routing caliber (command and validation
+  script: see the matching runbook), always carrying issue_number; only route
+  to agents marked "dispatchable"; the row marked "this node" is you; an agent
+  marked "not configured in this scene" means this scene cannot handle such
+  requests — honestly tell the user, state it in the conclusion, and do NOT
+  initiate A2A.

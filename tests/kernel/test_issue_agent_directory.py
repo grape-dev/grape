@@ -48,7 +48,8 @@ def test_directory_content_comes_from_registry():
     assert set(agents.keys()) == set(AGENTS)
     p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type="coding")
     assert "hands-on implementation" in p  # coding duty text comes from registry
-    assert "grape a2a handoff" in p   # routing rule from registry
+    assert "A2A routing caliber" in p  # routing rule from registry (neutral, no CLI literal)
+    assert "a2a handoff" not in p  # prompt stays neutral per issue-219 design + TestNoCurlTemplates
 
 
 def test_registry_missing_degrades_silently(tmp_path, monkeypatch):
