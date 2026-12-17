@@ -144,7 +144,9 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 - 失败用例的键不在清单内 → 本次任务新增失败；
 - 清单内的键在本次收集范围内不再失败（通过/被跳过/消失）→ 已修复项滞留清单，需收紧；
 - 出现收集期错误（模块无法导入，junit 里没有可定位的用例键）→ 环境缺依赖，fail-closed 判红，不入清单；
-- 清单存在但不可解析（JSON 损坏、`tests` 不是数组）→ 同样 fail-closed 判红，需 `--update-quarantine` 刷新。
+- 清单存在但不可解析（JSON 损坏、`tests` 不是数组）→ 同样 fail-closed 判红；此时
+  `--update-quarantine` 以空清单重建（失败条目即新增，仍须 `--allow-increase`），
+  收集期错误下照样拒绝落盘。
 
 滞留只在本次收集到的键范围内判定：只跑子集时（`run_runtime_tests.py tests/runtime/im`），
 清单里没跑到的条目既不算滞留，也不会被 `--update-quarantine` 删除——摘要行与输出里的

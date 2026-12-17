@@ -48,6 +48,9 @@ def _quarantine(tmp_path, nodeids: list[str]):
     return path
 
 
+CORRUPT = "{ 不是 JSON"
+
+
 def _main(monkeypatch, argv: list[str]) -> int:
     monkeypatch.setattr(runner.sys, "argv", ["run_runtime_tests.py", *argv])
     return runner.main()
@@ -185,3 +188,35 @@ class TestMain:
         rows = json.loads(manifest.read_text(encoding="utf-8"))["tests"]
         assert [r["nodeid"] for r in rows] == ["tests.runtime.im.test_x::test_y",
                                                "tests.runtime.test_a::test_bad"]
+
+    def test_corrupt_manifest_fails_closed_without_update(self, monkeypatch, tmp_path):
+        """清单不可解析时校验路径 fail-closed：exit 1 且字节级不动。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest([]))
+        manifest = tmp_path / "quarantine.json"
+        manifest.write_text(CORRUPT, encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "tests/runtime"])
+        assert rc == 1
+        assert manifest.read_text(encoding="utf-8") == CORRUPT
+
+    def test_update_rebuilds_corrupt_manifest(self, monkeypatch, tmp_path):
+        """损坏清单 + --update-quarantine → 以空清单重建（报错指引的修复路径可达）。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("tests.runtime.test_a", "test_new", "failure")]))
+        manifest = tmp_path / "quarantine.json"
+        manifest.write_text(CORRUPT, encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "--update-quarantine",
+                                 "--allow-increase", "tests/runtime"])
+        assert rc == 0
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["tests"]
+        assert [r["nodeid"] for r in rows] == ["tests.runtime.test_a::test_new"]
+
+    def test_update_rebuild_of_corrupt_manifest_requires_allow(self, monkeypatch, tmp_path):
+        """空清单重建后失败条目就是新增：无 --allow-increase 拒绝且不落盘。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("tests.runtime.test_a", "test_new", "failure")]))
+        manifest = tmp_path / "quarantine.json"
+        manifest.write_text(CORRUPT, encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "--update-quarantine",
+                                 "tests/runtime"])
+        assert rc == 1
+        assert manifest.read_text(encoding="utf-8") == CORRUPT

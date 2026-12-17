@@ -19,7 +19,8 @@
 
 `--update-quarantine` 以本次实测失败重建清单，新增键须显式 `--allow-increase`：条目总数
 相等不代表清单没变（一处修复配一处新增），按总数判定等于放行全新失败。收集期错误下不重建
-清单并 exit 1——缺依赖的采集不完整，不能当快照。
+清单并 exit 1——缺依赖的采集不完整，不能当快照。清单不可解析时同样以空清单重建
+（校验路径对损坏清单 fail-closed，报错指引的恢复入口必须可达）。
 
 清单为空时只跳过「新增/滞留」判定（摘要行 `"initialized":0` 且 stderr 明示）：空清单下
 每处失败都会被算成「新增」，判红等于把整支套件的现状算在本任务头上。收集期错误与清单
@@ -172,8 +173,15 @@ def main() -> int:
         known = {str(row.get("nodeid")) for row in previous.get("tests") or []
                  if isinstance(row, dict) and row.get("nodeid")}
     except (ValueError, json.JSONDecodeError) as exc:
-        print(f"✗ {NAME}: {exc}；需刷新清单（--update-quarantine）", file=sys.stderr)
-        return 1
+        if not args.update:
+            print(f"✗ {NAME}: {exc}；需刷新清单（--update-quarantine）", file=sys.stderr)
+            return 1
+        # 清单不可信任只能废弃重建：--update-quarantine 以空清单落盘，失败条目即新增，
+        # 仍须 --allow-increase——校验路径对损坏清单 fail-closed，恢复入口必须可达。
+        print(f"⚠️ {NAME}: 清单不可解析（{exc}）→ --update-quarantine 以空清单重建"
+              f"（新增条目仍须 --allow-increase）", file=sys.stderr)
+        previous = {"schema_version": 1, "generated_at": "", "note": "", "tests": []}
+        known = set()
 
     xml_path = Path(tempfile.mkdtemp(prefix="runtime-quarantine-")) / "junit.xml"
     rc = _run_pytest(args.paths, extra, xml_path)
