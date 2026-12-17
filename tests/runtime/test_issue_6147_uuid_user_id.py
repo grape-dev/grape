@@ -134,12 +134,15 @@ def test_safe_uid_returns_int_and_raw_for_uuid():
 
 def test_scope_covers_user_scope_uses_string_match_for_uuid():
     """scope=user：UUID 走原始串匹配；不同 UUID 不覆盖；数字串与 int 仍按数值匹配。"""
+    # 个人档只在「显式选中引擎」的任务上覆盖；纯广播不覆盖（个人机不参与广播）。
     assert qs._scope_covers("user", "", OWNER_NAME, REPO, UUID_UID,
-                            lambda _n: UUID_UID) is True
+                            lambda _n: UUID_UID, explicit_set=False) is False
     assert qs._scope_covers("user", "", OWNER_NAME, REPO, UUID_UID,
-                            lambda _n: str(uuid4())) is False
+                            lambda _n: UUID_UID, explicit_set=True) is True
+    assert qs._scope_covers("user", "", OWNER_NAME, REPO, UUID_UID,
+                            lambda _n: str(uuid4()), explicit_set=True) is False
     assert qs._scope_covers("user", "", OWNER_NAME, REPO, "12345",
-                            lambda _n: 12345) is True
+                            lambda _n: 12345, explicit_set=True) is True
 
 
 # ── 2. 候选探测：UUID user_id 不抛错 ─────────────────────────────────────────
@@ -161,7 +164,8 @@ def test_probe_user_scope_engine_matches_uuid_account():
     _mk_cred("user", owner_name=OWNER_NAME)
     _mk_engine()
     _mk_cap()
-    probe = _probe(pool_tag=TAG, repo_key=REPO, user_id=uid)
+    # 显式选中该引擎的任务才计入覆盖（广播任务只用全局/仓库机器）。
+    probe = _probe(pool_tag=TAG, repo_key=REPO, user_id=uid, engine_ids=[RT_ID])
     assert probe.reason_code == "", f"UUID 账号应被 scope=user 覆盖，实际 {probe}"
     assert probe.scope_engines == 1
 
