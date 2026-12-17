@@ -119,6 +119,13 @@ def test_extract_context_from_worker_line():
     assert lg.extract_runtime_id("report runtime_id=17955 seq=1") == 17955
     assert lg.extract_runtime_id("engine_id:7 timeout") == 7
     assert lg.extract_runtime_id("no engine id here") == 0
+    # 裸 runtime= 仍是引擎主键的现网写法；但版本号/耗时同形，不能当主键落列
+    assert lg.extract_runtime_id("claim_by_tag: runtime=17590 has no verified executor") == 17590
+    assert lg.extract_runtime_id("runtime=1(opencode-worker-123249) skill=chat") == 1
+    assert lg.extract_runtime_id("boot runtime=3.12 python runtime_id=17955") == 17955
+    assert lg.extract_runtime_id("runtime=3.12 started") == 0
+    assert lg.extract_runtime_id("runtime: 1.5s elapsed") == 0
+    assert lg.extract_runtime_id("runtime=3.12s boot") == 0
 
 
 # ---------------------------------------------------------------- 入库
@@ -135,6 +142,15 @@ def test_ingest_only_warning_error_and_is_idempotent():
     # 重放同批：幂等
     assert lg.ingest(recs) == 0
     assert len(_rows(source=MARK + "s")) == 2, "重复上报不得重复落行"
+
+
+def test_ingest_keeps_version_like_runtime_token_out_of_column():
+    """`runtime=3.12` 是版本/耗时写的，不是引擎主键：落进列会让 `?runtime_id=` 误命中。"""
+    rec = {"ts": "2026-10-17T10:01:30+00:00", "level": "ERROR", "source": MARK + "v",
+           "msg": f"engine boot failed runtime=3.12 python=3.12 {MARK}"}
+    assert lg.ingest([rec]) == 1
+    row = _rows(source=MARK + "v")[0]
+    assert row["runtime_id"] == 0
 
 
 def test_ingest_redacts_and_extracts_context():
@@ -280,6 +296,10 @@ def test_heartbeat_log_lines_land_task_and_engine_keys():
                                      f" contract missing (seq=274016 task_id=t_beef00000001 …) {MARK}"},
                          {"ts": "2026-10-17T10:08:01+00:00", "level": "WARNING",
                           "message": f"[Agent:coding|repo:{REPO}|engine:{engine}] dns slow {MARK}"},
+                         # 正文里的 `runtime=3.12` 是版本号，不得压掉 engine:<实例名> 解析出的主键
+                         {"ts": "2026-10-17T10:08:02+00:00", "level": "WARNING",
+                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}]"
+                                     f" boot runtime=3.12 slow {MARK}"},
                      ]})
         assert r.status_code == 200, r.text
         user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
@@ -290,9 +310,11 @@ def test_heartbeat_log_lines_land_task_and_engine_keys():
             assert hit["total"] == 1, hit
             assert hit["items"][0]["runtime_id"] == rid
             by_rid = cli.get("/api/obs/logs", params={"runtime_id": rid}).json()
-            assert by_rid["total"] == 2, by_rid
+            assert by_rid["total"] == 3, by_rid
             keyless = [i for i in by_rid["items"] if "dns slow" in i["msg"]]
             assert keyless and keyless[0]["task_id"] is None, by_rid
+            version_line = [i for i in by_rid["items"] if "runtime=3.12" in i["msg"]]
+            assert version_line and version_line[0]["runtime_id"] == rid, by_rid
         finally:
             app.dependency_overrides.pop(require_org_member, None)
 
