@@ -271,6 +271,6 @@ async def ctrl_usage(request: Request):
     from src.domains.insight.public import record_broker_usage
     import asyncio as _asyncio
     # meter 落库含归属反查 + DB 写入（同步）：在 worker 事件循环上直跑会阻塞
-    # 同进程其它异步请求（meter 落库含归属反查+DB 写入，必须离场事件循环）——挪线程池，观测永不反压转发。
+    # 同进程其它异步请求——挪线程池，观测永不反压转发。
     written = await _asyncio.to_thread(record_broker_usage, task_id, events)
     return {"ok": True, "written": written}

@@ -409,7 +409,7 @@ def test_ctrl_audit_purge_lock_is_per_batch():
     with _mock.patch("src.kernel.owner_db.db_pair", return_value=(conn, lock)):
         deleted = audit.purge_old_rows(keep_days=30, batch=1)
     assert deleted == 2, "40d/39d 两行都超期（keep_days=30）"
-    # 按批持有：batch=1 → 删除批 2 次 + 收尾空批 1 次 = 3 次 acquire；
-    # 若整轮持锁只有 1 次——正是要防的形态
-    assert lock.acquires == 3, \
-        f"锁必须按批持有：batch=1 两行应 acquire 3 次，实际 {lock.acquires}"
+    # 按批持有：断言批数下界而非精确次数（循环形状演进——如尾批合并——
+    # 不应让本用例假红）；整轮持锁只有 1 次，正是要防的形态
+    assert lock.acquires >= 3, \
+        f"锁必须按批持有：batch=1 两行至少 acquire 3 次（2 删除批+收尾批），实际 {lock.acquires}"

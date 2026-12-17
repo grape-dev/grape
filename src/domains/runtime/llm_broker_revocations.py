@@ -78,8 +78,6 @@ def ensure_table_migration() -> bool:
     """迁移入口（db_setup 注册的 fn）：mgmt 进程统一执行迁移，取连接用
     `_migration_conn`（域有独立 DSN 切 owner 库，单库回落进程库）——与同域
     release_guard_cross_repo_columns 同款口径。"""
-    from contextlib import nullcontext
-
     from src.api import db_setup as ds
     from src.kernel.session_manager import db, db_lock
 
@@ -96,8 +94,6 @@ def ensure_table_migration() -> bool:
 
 def verify_table_migration() -> None:
     """迁移 post_check（与 ensure_table_migration 同连接口径）。"""
-    from contextlib import nullcontext
-
     from src.api import db_setup as ds
     from src.kernel.session_manager import db, db_lock
 

@@ -120,8 +120,14 @@ def verify_probe_column_dropped(conn=None) -> None:
     from src.kernel.ddl_safety import table_columns
 
     if conn is None:
-        conn, _lock = _conn()
-    c = conn.cursor()
+        conn, lock = _conn()
+        with lock:
+            _check_probe_dropped(conn.cursor(), table_columns)
+        return
+    _check_probe_dropped(conn.cursor(), table_columns)
+
+
+def _check_probe_dropped(c, table_columns) -> None:
     cols = table_columns(c, TABLE)
     if "dataplane_probe" in cols:
         raise RuntimeError("202612140006 post_check 未收敛："
@@ -132,8 +138,14 @@ def verify_path_column(conn=None) -> None:
     from src.kernel.ddl_safety import table_columns
 
     if conn is None:
-        conn, _lock = _conn()
-    c = conn.cursor()
+        conn, lock = _conn()
+        with lock:
+            _check_path_column(conn.cursor(), table_columns)
+        return
+    _check_path_column(conn.cursor(), table_columns)
+
+
+def _check_path_column(c, table_columns) -> None:
     if "dataplane_path" not in table_columns(c, TABLE):
         raise RuntimeError("202612140005 post_check 未收敛："
                             f"{TABLE} 缺 dataplane_path 列（不盖章，下次启动重试）")
@@ -182,8 +194,14 @@ def verify_table(conn=None) -> None:
     from src.api import db_setup as ds
 
     if conn is None:
-        conn, _lock = _conn()
-    c = conn.cursor()
+        conn, lock = _conn()
+        with lock:
+            _check_table_present(conn.cursor(), ds)
+        return
+    _check_table_present(conn.cursor(), ds)
+
+
+def _check_table_present(c, ds) -> None:
     if not ds._table_present(c, TABLE):
         raise RuntimeError(f"202612140003 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
     c.execute(f"SELECT COUNT(*) FROM {TABLE} WHERE id=?", (ROW_ID,))
