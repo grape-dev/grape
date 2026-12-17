@@ -89,10 +89,18 @@ def test_all_accounted_for_exits_zero():
     assert mod.exit_code(report) == 0
 
 
-def test_repo_manifest_exempts_the_four_issue_tables():
-    """仓库里的真实清单：#7250 四张表都必须是「豁免」而不是「未归类缺失」。"""
+def test_repo_manifest_exempts_the_issue_tables():
+    """仓库里的真实清单：#7250 全部缺席表（原 4 张 + QA 复审轮同源 admin 家族）都必须是「豁免」。"""
     manifest = mod.load_manifest(SCRIPT.parents[1] / "configs" / "table_ownership.json")
     reasons = mod.exempt_reasons(manifest)
     for name in ("grape_t_guard_check", "grape_t_guard_finding",
-                 "admin_ai_chat_message", "admin_agent_alert"):
+                 "admin_ai_chat_message", "admin_agent_alert",
+                 "admin_ai_chat_session", "admin_ai_history", "admin_ai_template",
+                 "admin_audit_log", "admin_users", "admin_roles",
+                 "admin_permission_menus", "admin_role_menu_rel"):
         assert name in reasons, f"{name} 缺席会被报成未归类缺失（清单漏登记豁免）"
+
+
+def test_domains_come_from_table_ownership_single_source():
+    """QA Standards：脚本域集合单一来源 = src/kernel/table_ownership._VALID_DOMAINS（不再双处维护）。"""
+    assert mod.DOMAINS == ("mgmt", "runtime", "insight")
