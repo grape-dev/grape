@@ -315,27 +315,32 @@ _OTHER_INTERPS = frozenset({"python", "python2", "python3", "pypy", "pypy3",
 # `command` / `busybox`，否则 `curl | command bash`、`curl | busybox sh` 仍放行。
 # 本清单是启动器词的单一事实源：agents/command_paths.py 从这里 import，供首命令词
 # 定位与后台启动器包装判定共用，新增启动器只改这一处。
-# `timeout` 不在此列——它的时长参数是无 `-` 前缀的位置参数，本模块的选项跳值机制
-# 覆盖不了，加入会把 `timeout 300 python3 x` 的命令词误判成 `300`；后台判定侧的
-# 包装集合在 command_paths 里单独补它，其带值选项见下方 `-k` / `-s` 条目。
+# `timeout` 的时长参数是无 `-` 前缀的位置参数，选项跳值机制覆盖不了，由下方
+# `_LAUNCHER_POSITIONAL_ARGS` 单独消费，否则会把 `timeout 300 python3 x` 的命令词
+# 误判成 `300`。
 _LAUNCHER_WORDS = frozenset({
     "sudo", "env", "nohup", "time", "nice", "setsid", "ionice", "exec", "xargs",
-    "command", "busybox", "stdbuf", "unbuffer", "flock", "builtin",
+    "command", "busybox", "stdbuf", "unbuffer", "flock", "builtin", "timeout",
 })
+#: 各启动器在命令词之前额外吃掉的位置参数个数：`timeout 300 cmd` / `timeout 5s cmd`
+#: 的时长参数不带 `-`。
+_LAUNCHER_POSITIONAL_ARGS = {"timeout": 1}
 _LAUNCHER_VALUE_OPTS = {
     "sudo": frozenset({"-u", "--user", "-g", "--group", "-p", "--prompt", "-c",
                        "--close-from", "-u", "-r", "--role", "-t", "--type",
-                       "-h", "--host", "-D", "--chdir", "-R", "--chroot"}),
+                       "-h", "--host", "-D", "--chdir", "-R", "--chroot",
+                       "-U", "--other-user", "-T", "--command-timeout"}),
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
     "nice": frozenset({"-n", "--adjustment"}),
-    "ionice": frozenset({"-c", "--class", "-n", "--classdata"}),
-    "xargs": frozenset({"-i", "-I", "-l", "-L", "-n", "-P", "-s", "-a", "-d", "-E"}),
+    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid",
+                         "-P", "--pgid", "-u", "--uid"}),
+    "xargs": frozenset({"-i", "-I", "-l", "-L", "-n", "-P", "-s", "-a", "-d", "-E",
+                        "--arg-file", "--delimiter", "--eof", "--max-args",
+                        "--max-chars", "--max-lines", "--max-procs", "--replace"}),
     "time": frozenset({"-f", "--format", "-o", "--output"}),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
     "exec": frozenset({"-a"}),
     "flock": frozenset({"-w", "-E", "-c"}),
-    # timeout 的带值选项：本模块自身不消费（timeout ∉ _LAUNCHER_WORDS），
-    # 供 command_paths 的后台判定侧跳过其取值。
     "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
 }
 _SUBST_FETCH_RE = re.compile(r"(?:\$\(|`)[^`)]*(?:curl|wget|fetch|aria2c)\b")
@@ -357,8 +362,11 @@ def _is_python(name: str) -> bool:
                                                   "pypy", "pypy3")
 
 
-def _segment_command_parts(seg: str):
-    toks = [t for t in seg.strip().split() if t]
+def _command_index(toks: list[str]) -> int:
+    """定位命令词的 token 下标，跳过前置赋值、启动器及其选项与位置参数。
+
+    单一事实源：字符串分段与 token 分段两条入口共用它，避免各自维护一套启动器表。
+    """
     i, n = 0, len(toks)
     while i < n and "=" in toks[i] and not toks[i].startswith("-"):
         i += 1
@@ -377,7 +385,17 @@ def _segment_command_parts(seg: str):
                 i += 1
                 continue
             break
-    if i >= n:
+        remaining = _LAUNCHER_POSITIONAL_ARGS.get(base, 0)
+        while remaining and i < n:
+            i += 1
+            remaining -= 1
+    return i
+
+
+def _segment_command_parts(seg: str):
+    toks = [t for t in seg.strip().split() if t]
+    i = _command_index(toks)
+    if i >= len(toks):
         return "", "", []
     return _basename(_unwrap_quotes(toks[i])), toks[i], toks[i + 1:]
 
@@ -945,95 +963,17 @@ _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
 # `/app/configs`：把实参一律追加在格式串字面段之后会得到 `/configs/app`。
 _PRINTF_CONVERSION_RE = re.compile(
     r"%[-+ #0*0-9]*(?:\.[*0-9]+)?[hlLjzt]*([A-Za-z%])")
-# 这些命令不改变实参语义，只是包住真正的输出命令；命令名决定输出语义
-# （printf 按位插值、echo -e 解码转义），所以先跳过它们。
-_OUTPUT_WRAPPERS = frozenset({
-    "sudo", "env", "command", "nohup", "time", "nice", "exec", "stdbuf",
-    "ionice", "setsid", "timeout", "xargs",
-})
-
-# 前置变量赋值是 shell 语法的一部分：`FOO=1 echo ...` 里的命令名是 `echo`，赋值
-# 不是命令。它可出现在命令名之前，也可夹杂在启动器与其选项之间（`env -i FOO=1 cmd`）。
-_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# 启动器自己的选项不产生输出，但必须按各自语义消费，否则选项（及其参数）会被当成
-# 命令名。每项（无参开关集合, 带参选项集合）；带参选项消费紧随 token 或簇内余下字符
-# （`-n5`）。`-n` 在 nice 带数值、在 sudo 只是开关——按启动器区分才不会把 `5` 当命令名。
-_WRAPPER_OPTIONS = {
-    "env": ({"i", "0"}, {"u", "C", "S"}),
-    "sudo": ({"n", "E", "H", "K", "S", "b", "e", "i", "l", "s", "v", "V", "k", "A"},
-             {"u", "g", "p", "C", "h", "r", "t", "U", "D", "R", "T"}),
-    "nice": (set(), {"n"}),
-    "command": ({"p", "v", "V"}, set()),
-    "time": ({"p"}, {"f", "o"}),
-    "exec": ({"c", "l"}, {"a"}),
-    "stdbuf": (set(), {"i", "o", "e"}),
-    "ionice": ({"t"}, {"c", "n", "p", "P", "u"}),
-    "timeout": (set(), {"k", "s"}),
-    "xargs": ({"0", "r", "t", "x"}, {"i", "I", "l", "L", "n", "P", "s", "a", "d", "E"}),
-}
-_WRAPPER_LONG_ARG_OPTIONS = {
-    "env": {"unset", "chdir", "split-string"},
-    "sudo": {"user", "group", "prompt", "close-from", "host", "role", "type",
-             "other-user", "chdir", "chroot", "command-timeout"},
-    "nice": {"adjustment"},
-    "time": {"format", "output"},
-    "exec": {"a"},
-    "stdbuf": {"input", "output", "error"},
-    "ionice": {"class", "classdata", "pid", "pgid", "uid"},
-    "timeout": {"kill-after", "signal"},
-    "xargs": {"arg-file", "delimiter", "eof", "max-args", "max-chars",
-              "max-lines", "max-procs", "replace"},
-}
-
-
 def _command_basename(tok: str) -> str:
     return _undouble_quotes(tok).strip().rsplit("/", 1)[-1]
 
 
-def _skip_assignments(tokens: list[str], i: int) -> int:
-    while i < len(tokens) and _ASSIGNMENT_RE.match(tokens[i]):
-        i += 1
-    return i
-
-
-def _skip_wrapper_options(tokens: list[str], i: int, wrapper: str) -> int:
-    _, with_arg = _WRAPPER_OPTIONS.get(wrapper, (set(), set()))
-    long_with_arg = _WRAPPER_LONG_ARG_OPTIONS.get(wrapper, set())
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--":
-            return i + 1
-        if tok == "-" or not tok.startswith("-"):
-            return i
-        if tok.startswith("--"):
-            name, has_eq = tok[2:].split("=", 1)[0], "=" in tok
-            i += 1
-            if not has_eq and name in long_with_arg:
-                i += 1
-            i = _skip_assignments(tokens, i)
-            continue
-        chars = tok[1:]
-        for pos, ch in enumerate(chars):
-            if ch not in with_arg:
-                continue
-            # 带参选项的实参跟在 token 内（`-n5`）则不再消费下一个 token
-            if pos + 1 == len(chars):
-                i += 1
-            break
-        i += 1
-        i = _skip_assignments(tokens, i)
-    return i
-
-
 def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
-    i = _skip_assignments(tokens, 0)
-    while i < len(tokens) and _command_basename(tokens[i]) in _OUTPUT_WRAPPERS:
-        wrapper = _command_basename(tokens[i])
-        i = _skip_assignments(tokens, i + 1)
-        i = _skip_wrapper_options(tokens, i, wrapper)
-        if wrapper == "timeout" and i < len(tokens):
-            i += 1  # timeout 的时长位置参数
-        i = _skip_assignments(tokens, i)
+    """定位决定输出语义的命令词，复用 `_command_index` 跳过启动器及其选项。
+
+    字符串分段与 token 分段两条入口因此共用同一张启动器表，不再各维护一套，
+    避免新增启动器（如 `timeout`）只在其中一侧生效。
+    """
+    i = _command_index(tokens)
     if i >= len(tokens):
         return "", []
     return _command_basename(tokens[i]), tokens[i + 1:]
