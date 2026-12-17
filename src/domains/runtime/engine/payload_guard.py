@@ -951,17 +951,81 @@ _OUTPUT_WRAPPERS = frozenset({
     "ionice", "setsid",
 })
 
+# 前置变量赋值是 shell 语法的一部分：`FOO=1 echo ...` 里的命令名是 `echo`，赋值
+# 不是命令。它可出现在命令名之前，也可夹杂在启动器与其选项之间（`env -i FOO=1 cmd`）。
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# 启动器自己的选项不产生输出，但必须按各自语义消费，否则选项（及其参数）会被当成
+# 命令名。每项（无参开关集合, 带参选项集合）；带参选项消费紧随 token 或簇内余下字符
+# （`-n5`）。`-n` 在 nice 带数值、在 sudo 只是开关——按启动器区分才不会把 `5` 当命令名。
+_WRAPPER_OPTIONS = {
+    "env": ({"i", "0"}, {"u", "C", "S"}),
+    "sudo": ({"n", "E", "H", "K", "S", "b", "e", "i", "l", "s", "v", "V", "k", "A"},
+             {"u", "g", "p", "C", "h", "r", "t", "U", "D", "R", "T"}),
+    "nice": (set(), {"n"}),
+    "command": ({"p", "v", "V"}, set()),
+    "time": ({"p"}, {"f", "o"}),
+    "exec": ({"c", "l"}, {"a"}),
+    "stdbuf": (set(), {"i", "o", "e"}),
+    "ionice": ({"t"}, {"c", "n", "p", "P", "u"}),
+}
+_WRAPPER_LONG_ARG_OPTIONS = {
+    "env": {"unset", "chdir", "split-string"},
+    "sudo": {"user", "group", "prompt", "close-from", "host", "role", "type",
+             "other-user", "chdir", "chroot", "command-timeout"},
+    "nice": {"adjustment"},
+    "time": {"format", "output"},
+    "exec": {"a"},
+    "stdbuf": {"input", "output", "error"},
+    "ionice": {"class", "classdata", "pid", "pgid", "uid"},
+}
+
 
 def _command_basename(tok: str) -> str:
     return _undouble_quotes(tok).strip().rsplit("/", 1)[-1]
 
 
-def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
-    i = 0
-    while i < len(tokens) and _command_basename(tokens[i]) in _OUTPUT_WRAPPERS:
+def _skip_assignments(tokens: list[str], i: int) -> int:
+    while i < len(tokens) and _ASSIGNMENT_RE.match(tokens[i]):
         i += 1
-        while i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+    return i
+
+
+def _skip_wrapper_options(tokens: list[str], i: int, wrapper: str) -> int:
+    flags, with_arg = _WRAPPER_OPTIONS.get(wrapper, (set(), set()))
+    long_with_arg = _WRAPPER_LONG_ARG_OPTIONS.get(wrapper, set())
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            return i + 1
+        if tok == "-" or not tok.startswith("-"):
+            return i
+        if tok.startswith("--"):
+            name, has_eq = tok[2:].split("=", 1)[0], "=" in tok
             i += 1
+            i = _skip_assignments(tokens, i)
+            if not has_eq and name in long_with_arg:
+                i += 1
+            continue
+        chars = tok[1:]
+        for pos, ch in enumerate(chars):
+            if ch not in with_arg:
+                continue
+            # 带参选项的实参跟在 token 内（`-n5`）则不再消费下一个 token
+            if pos + 1 == len(chars):
+                i += 1
+            break
+        i += 1
+        i = _skip_assignments(tokens, i)
+    return i
+
+
+def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
+    i = _skip_assignments(tokens, 0)
+    while i < len(tokens) and _command_basename(tokens[i]) in _OUTPUT_WRAPPERS:
+        wrapper = _command_basename(tokens[i])
+        i = _skip_assignments(tokens, i + 1)
+        i = _skip_wrapper_options(tokens, i, wrapper)
+        i = _skip_assignments(tokens, i)
     if i >= len(tokens):
         return "", []
     return _command_basename(tokens[i]), tokens[i + 1:]
