@@ -30,7 +30,9 @@ from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
 from src.api.time_utils import normalize_event_time
 from src.kernel.session_manager import db, db_lock
-from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
+from src.kernel.sandbox_states import (
+    ABNORMAL_TERMINAL_SANDBOX_STATES, KILL_RETRY_SANDBOX_STATES, LIVE_SANDBOX_STATES,
+)
 from src.domains.runtime.engine import service
 # Issue #3396：角色标签值域唯一来源 = engine_select.KNOWN_AGENT_ROLES（Issue #955 角色全集）。
 # 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
@@ -1015,6 +1017,12 @@ class HeartbeatBody(BaseModel):
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
+    # Issue #6887：进程 orphan 巡检最近一轮计数。None=本次心跳没上报，不覆盖旧值
+    # （同 #4445/#5370：最小在线态心跳不带指标，默认 0 会把巡检计数刷成 0）。
+    proc_orphan_removed_total: int | None = None
+    proc_orphan_kept_total: int | None = None
+    proc_orphan_escalated_total: int | None = None
+    proc_orphan_failed_total: int | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}
     # Issue #6759：续租活跃 Worker 实例（缺省=旧 worker，不续租）。
@@ -1287,9 +1295,15 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         from src.domains.runtime.engine.engine_select import merge_duplicate_engine_rows
         _rid_map = merge_duplicate_engine_rows(credential_id, c)
         for rt in body.runtimes or []:
-            name = (rt.get("name") or "").strip().lower()
-            if not name:
+            # Issue #7041：写侧归一——name 的引擎段取 engines meta 的 canonical/alias
+            # （AISHELL→hwcloud），display/uid 身份只落 display_name/engine_uid/
+            # instance_name。未命中 canonical/alias 时保留原值（fail-closed，不猜前缀）。
+            # _raw_name 保留原值：display_name 兜底与 upsert 的别名行匹配沿用旧键。
+            _raw_name = (rt.get("name") or "").strip().lower()
+            if not _raw_name:
                 continue
+            from src.domains.runtime.engine.instances import normalize_engine_name
+            name = normalize_engine_name(_raw_name)
             # CLI 同名防误识别（2026-11-10，QA #1190 I3 整改）：显式 installed 为假值
             # 的引擎（如经能力判别排除的非 dsh 版同名 aishell 工具）不建行、不点亮——
             # 旧循环会把它 UPDATE installed=1 status=online，假行成为派单黑洞（DevSpace
@@ -1307,8 +1321,9 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _cap0_reason = str(_cap0.get("reason") or "backend CLI not found / engine not installed")
                 _cap0_checked = str(_cap0.get("checked_at") or datetime.now(timezone.utc).isoformat())
                 _row0 = c.execute(
-                    "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name)=? "
-                    "ORDER BY id DESC LIMIT 1", (credential_id, name)).fetchone()
+                    "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name) IN (?,?) "
+                    "ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                    (credential_id, name, _raw_name, name)).fetchone()
                 if _row0:
                     _rid0 = _row0[0]
                     try:
@@ -1336,41 +1351,43 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # （UUIDv4 终身不变）时种子切 uid 公式（id/name 均不参与，表重建/
             # 库恢复零漂移）；仅 id 锚（老 worker）沿用 id 公式（过渡）。
             _anchor = cloud_anchor_from_runtime_info(rt)
+            # Issue #7041：uid 种子取归一后的 name（= 落库值），与 db_setup 的
+            # 646/1011 重派生（按库中 name 派生）同一输入。用归一前的 _raw_name
+            # 播种会让同一行在注册与重派生两路得到两个 uid，重派生期整轨 rebase。
             _engine_uid = derive_engine_uid(_cred_uid, name, cred_scope, owner_id, "",
                                              engine_type=_anchor[0],
                                              provider_id=_anchor[1],
                                              template_id=_anchor[2],
                                              provider_uid=_anchor[3],
                                              template_uid=_anchor[4])
-            _old_uid = ""
-            try:
-                c.execute("SELECT id, scope, owner_id, repo_key, org_id FROM agent_runtimes "
-                          "WHERE engine_uid=? LIMIT 1", (_engine_uid,))
-                row = c.fetchone()
-            except Exception:
-                row = None
-            if row is None and any(_anchor):
-                # 锚定过渡（双读兼容）：锚在场 + uid-first 未命中（存量行 uid 按旧键
-                # 含四段名派生，或库缺列）时，取 legacy 行存量旧键 uid 供改绑；
-                # 缺列/无行容错为 ''
-                try:
-                    _ou = c.execute("SELECT engine_uid FROM agent_runtimes "
-                                    "WHERE credential_id=? AND lower(name)=? "
-                                    "ORDER BY id DESC LIMIT 1",
-                                    (credential_id, name)).fetchone()
-                    _old_uid = (_ou[0] or "") if _ou else ""
-                except Exception:
-                    _old_uid = ""
+            # 注册的命中行始终由下方 (credential_id, lower(name)) 查询决定——按
+            # engine_uid 预查一次的行为已移除（其结果从未被消费，只是每注册多付一次
+            # 查询）；存量行 engine_uid 的比对走下方 _row_uid 单列读通道。
             # Issue #654：upsert 查找键收敛为 (credential_id, lower(name))——
             # scope/owner_id/org_id/repo_key 是凭据派生属性，命中既有行后原地同步，
             # 引擎 id 天然稳定（scope 往返切换不再 INSERT 新行 + id 全量变更）。
             # 多行历史脏数据时取 MAX(id)（与 scope 切换去重「保留最新行」口径一致，
             # 重复行已由上方 merge_duplicate_engine_rows 合并）。
 
+            # Issue #7041：归一后新旧名都可能命中同一逻辑引擎（存量 AISHELL 行 vs
+            # 本次 hwcloud）；先认 canonical 行，再回退原值行，避免归一改名后另插重复行。
             c.execute("SELECT id, scope, owner_id, repo_key, org_id, desired_plugins FROM agent_runtimes "
-                      "WHERE credential_id=? AND lower(name)=? ORDER BY id DESC LIMIT 1",
-                      (credential_id, name))
+                      "WHERE credential_id=? AND lower(name) IN (?,?) "
+                      "ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                      (credential_id, name, _raw_name, name))
             row = c.fetchone()
+            # Issue #868 / #7041：命中行的存量 engine_uid——与本次派生值不同说明
+            # 身份过了变换（锚定过渡，或归一改名让无锚引擎的种子变了），UPDATE 前
+            # 必须先按映射改绑引用轨道，否则池/能力/任务/消息引用落空成孤儿。
+            # 未迁移旧库（缺 engine_uid 列）读失败 → 无从比对，按空处理。
+            _row_uid = ""
+            if row:
+                try:
+                    _ou = c.execute("SELECT engine_uid FROM agent_runtimes WHERE id=?",
+                                    (row[0],)).fetchone()
+                    _row_uid = (_ou[0] or "") if _ou else ""
+                except Exception:
+                    _row_uid = ""
 
             # Issue #658：role_tags 显式声明（JSON 数组）；空列表不覆盖已有手工配置
             _role_tags_json = ""
@@ -1408,11 +1425,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     # 不覆盖既有值——同 #658 模式）。参数顺序：rid 必须最后（#865 基线
                     # 缺陷修复——占位符与参数错位会让整个 UPDATE 失败）。
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
                                rt.get("cli_path", ""), _ls_json, body.cli_version,
                                _engine_uid, _cred_uid,
                                _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1424,24 +1441,24 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     # 未迁移旧库（缺 uid 列）降级 legacy 更新（保留 #654/#658/#700 语义）
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
                                rt.get("cli_path", ""), _ls_json, body.cli_version)
                               + ((_role_tags_json,) if _role_tags_json else ())
                               + (( _model_name, datetime.now(timezone.utc).isoformat()) if _model_name else ())
                               + (rid,))
                 else:
-                    # Issue #868 锚定过渡（双读兼容）：legacy 命中行存量旧键 uid（含
-                    # 四段名派生）与新锚 uid 不一致 → 注册即改绑（引擎行 uid + 池/
-                    # 能力/任务/会话引用轨道整体 rebase，不留孤儿，改名/合流零漂移）
-                    if _old_uid and _old_uid != _engine_uid:
-                        _rb = rebase_engine_uid_references(c, _old_uid, _engine_uid)
+                    # Issue #868 锚定过渡 / Issue #7041 归一改名：命中行存量 uid 与
+                    # 本次派生值不一致 → 注册即按映射改绑（引擎行 uid + 池/能力/
+                    # 任务/会话引用轨道整体 rebase，不留孤儿，改名/合流零漂移）
+                    if _row_uid and _row_uid != _engine_uid:
+                        _rb = rebase_engine_uid_references(c, _row_uid, _engine_uid)
                         log.info("engine_change_event: " + json.dumps(
                             {"event": "engine_uid_anchor_rebased", "runtime_id": rid,
-                             "engine": name, "old_engine_uid": _old_uid,
+                             "engine": name, "old_engine_uid": _row_uid,
                              "new_engine_uid": _engine_uid, "report": _rb},
                             ensure_ascii=False))
 
@@ -1474,7 +1491,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         # cloud sandbox, got BwrapSandbox（M1 E2E 引擎 30 实证：
                         # INSERT 空壳，靠第二轮 UPDATE 或手工修才转 cloud）。
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name", name), name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1485,7 +1502,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     # 未迁移旧库（缺 uid 列）降级 legacy 插入（保留 #654/#658/#865 语义）
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name", name), name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
@@ -1739,6 +1756,18 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
+        # Issue #6887：进程 orphan 巡检计数同口径——只在携带时写（列由迁移 202612160006 补）。
+        for _po_col, _po_val in (("proc_orphan_removed_total",
+                                  body.proc_orphan_removed_total),
+                                 ("proc_orphan_kept_total",
+                                  body.proc_orphan_kept_total),
+                                 ("proc_orphan_escalated_total",
+                                  body.proc_orphan_escalated_total),
+                                 ("proc_orphan_failed_total",
+                                  body.proc_orphan_failed_total)):
+            if _po_val is not None:
+                _set.append(f"{_po_col}=?")
+                _vals.append(_po_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
         # Issue #6759：心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
@@ -1773,23 +1802,30 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # 运维据此区分鉴权过期/网络/模型响应慢，不必读被截断的错误串。
                     _preason = ((str(_pdata.get("reason") or "")
                                 if isinstance(_pdata, dict) else ""))[:32]
+                    # Issue #7041：注册写已把 name 收敛为 canonical，探针上报可能仍是
+                    # 别名（如 AISHELL）；匹配前按同一 descriptor 归一，canonical 与原值
+                    # 同时命中，避免别名上报时探活状态静默漏落库。
+                    from src.domains.runtime.engine.instances import normalize_engine_name
+                    _pname_raw = str(_pname or "").strip().lower()
+                    _pname_norm = normalize_engine_name(_pname_raw)
                     _prid_row = c.execute(
-                        "SELECT id FROM agent_runtimes WHERE name=? AND credential_id=?",
-                        (_pname, credential_id)).fetchone()
+                        "SELECT id FROM agent_runtimes WHERE lower(name) IN (?,?) AND credential_id=? "
+                        "ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                        (_pname_norm, _pname_raw, credential_id, _pname_norm)).fetchone()
                     _prid = _prid_row[0] if _prid_row else 0
                     # 取已存 probe_last：相同观测重放 → 幂等（仅刷新字段，不动计数/健康）
+                    # 读、写都锚定已解析的 _prid，同一观测只落一行，避免双拼写行被一并刷新。
                     _existing_last = c.execute(
-                        "SELECT probe_last FROM agent_runtimes WHERE name=? AND credential_id=?",
-                        (_pname, credential_id)).fetchone()
+                        "SELECT probe_last FROM agent_runtimes WHERE id=?",
+                        (_prid,)).fetchone()
                     _existing_last = (_existing_last[0] if _existing_last else "") or ""
                     if _plast and _plast == _existing_last:
                         # 相同观测重放：只刷新 probe_* 字段（值相同，幂等），不触碰 probe_fail_count / healthy
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
                             "probe_error=?, probe_reason=? "
-                            "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _preason,
-                             _pname, credential_id)
+                            "WHERE id=?",
+                            (_pstatus, _platency, _plast, _perror, _preason, _prid)
                         )
                         continue
                     # Issue #3928：新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
@@ -1816,9 +1852,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
                             "probe_error=?, probe_reason=?, "
                             "probe_fail_count=0, probe_spawn_fail_count=0, healthy=1 "
-                            "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _preason,
-                             _pname, credential_id)
+                            "WHERE id=?",
+                            (_pstatus, _platency, _plast, _perror, _preason, _prid)
                         )
                         # Issue #2133：连续 ok 计数 + 达 M 次且此前有告警/降级/解绑事实 → 自动加回场景 + 对账
                         if _prid:
@@ -1833,9 +1868,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             "probe_error=?, probe_reason=?, "
                             "probe_fail_count=probe_fail_count+1, probe_spawn_fail_count=0, "
                             "healthy=CASE WHEN probe_fail_count+1>=2 THEN 0 ELSE healthy END "
-                            "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _preason,
-                             _pname, credential_id)
+                            "WHERE id=?",
+                            (_pstatus, _platency, _plast, _perror, _preason, _prid)
                         )
                         if _pstatus == "model_unreachable":
                             log.warning(f"runtime probe model_unreachable: engine={_pname} "
@@ -1859,13 +1893,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             "probe_error=?, probe_reason=?, "
                             "probe_spawn_fail_count=probe_spawn_fail_count+1, "
                             "healthy=CASE WHEN probe_spawn_fail_count+1>=? THEN 0 ELSE healthy END "
-                            "WHERE name=? AND credential_id=?",
+                            "WHERE id=?",
                             (_pstatus, _platency, _plast, _perror, _preason,
-                             _PROBE_SPAWN_FAIL_TRIP, _pname, credential_id)
+                             _PROBE_SPAWN_FAIL_TRIP, _prid)
                         )
                         _sf = c.execute(
-                            "SELECT probe_spawn_fail_count FROM agent_runtimes WHERE name=? AND credential_id=?",
-                            (_pname, credential_id)).fetchone()
+                            "SELECT probe_spawn_fail_count FROM agent_runtimes WHERE id=?",
+                            (_prid,)).fetchone()
                         _sf_count = (_sf[0] or 0) if _sf else 0
                         if _sf_count >= _PROBE_SPAWN_FAIL_TRIP:
                             _sf_hint = (
@@ -1874,8 +1908,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                 "free memory, restart worker; engine re-enabled automatically on next ok probe")
                             c.execute(
                                 "UPDATE agent_runtimes SET probe_error=?, healthy=0 "
-                                "WHERE name=? AND credential_id=?",
-                                (_perror + _sf_hint, _pname, credential_id)
+                                "WHERE id=?",
+                                (_perror + _sf_hint, _prid)
                             )
                         log.warning(f"runtime probe spawn_failed (not counted as consecutive failure, "
                                     f"spawn_fail_count={_sf_count}/{_PROBE_SPAWN_FAIL_TRIP}): "
@@ -1891,9 +1925,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
                             "probe_error=?, probe_reason=? "
-                            "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _preason,
-                             _pname, credential_id)
+                            "WHERE id=?",
+                            (_pstatus, _platency, _plast, _perror, _preason, _prid)
                         )
                         if _prid:
                             try:
@@ -6172,7 +6205,13 @@ def runtime_sandbox_lifecycle_events(
 
 
 @router.delete("/cloud-sandboxes/{sandbox_id}", operation_id="runtime_cloud_sandbox_kill",
-               summary="Kill cloud sandbox", description="Force kill a cloud sandbox by sandbox_id.")
+               summary="Kill cloud sandbox",
+               description=("Kill a cloud sandbox by sandbox_id. Terminal sandbox "
+                            "states return 200 already_killed; kill_failed returns "
+                            "200 kill_pending (retry in progress); orphaned rows "
+                            "return 409 not_killable (no live sandbox to kill)."),
+               responses={200: {"description": "killed / already_killed / kill_pending"},
+                           409: {"description": "not_killable: sandbox row is orphaned, nothing to kill"}})
 def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_session_token)):
     """[沙箱迁移] 强杀云沙箱。BOLA 校验后调 provider.kill_sandbox。"""
     from src.api.deps import check_repo_access
@@ -6199,8 +6238,42 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     provider_name, state, sandbox_repo_key = _platform_key or row[0], row[1], row[2] or ""
     if sandbox_repo_key:
         check_repo_access(user, sandbox_repo_key)
-    if state in ("killed", "kill_failed"):
+    # kill 是「确保已停止」语义，按台账状态区分平台箱是否确定已销毁：
+    # - killed/lost：沙箱确定死亡（ABNORMAL_TERMINAL），台账已终结，再调平台只会把
+    #   终态改写掉 → 幂等回 200 already_killed。
+    # - kill_failed：本轮杀箱失败，平台箱可能仍活；重试由沙箱孤儿清扫每轮负责，路由
+    #   侧不重复发起 → 回 200 kill_pending 并保留 state 作为失败原因，不得与确定死亡
+    #   同状态，否则调用方无法区分「已经没了」和「没杀掉」。
+    # - stale：被同 task 新箱取代的历史行（吊销懒清扫/same-task 取代均不清 provider_id），
+    #   平台旧箱可能仍存活 → 继续走平台 kill。
+    # - orphaned：凭据吊销后 provider_id 已清零，平台箱可能仍活着却无凭据可调；台账行
+    #   保留即用户去平台手动清理的对账依据 → 回 409 可区分语义，不伪「已杀」。
+    # kill 是破坏性终态操作，幂等命中与实际生效都必须留结构化事件痕
+    # （engine_change_event 同风格，JSON 单行可检索），事后对账才有链路。
+    def _log_kill_event(status: str, extra: "dict | None" = None):
+        _ev = {"sandbox_id": sandbox_id, "status": status, "state": state,
+               "actor": str(user.get("id", ""))}
+        if extra:
+            _ev.update(extra)
+        log.info("sandbox_kill_event: " + json.dumps(_ev, ensure_ascii=False))
+
+    if state in ABNORMAL_TERMINAL_SANDBOX_STATES:
+        _log_kill_event("already_killed")
         return {"status": "already_killed", "state": state}
+    if state in KILL_RETRY_SANDBOX_STATES:
+        _log_kill_event("kill_pending")
+        return {
+            "status": "kill_pending",
+            "state": state,
+            "message": "previous kill attempt failed; retry is owned by the sandbox orphan sweep",
+        }
+    if state == "orphaned":
+        _log_kill_event("not_killable", {"reason": "provider credential revoked"})
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "status": "not_killable", "state": state,
+            "message": "provider credential revoked; platform sandbox cleanup is manual",
+            "reconciliation": "grape_t_cloud_sandboxes row preserved as orphaned",
+        })
     from src.domains.runtime.agents.sandbox.backends import default_registry
     registry = default_registry()
     factory = registry.get(provider_name)
@@ -6222,9 +6295,14 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
                     _updated = 0
                     log.warning(f"kill writeback to runtime failed for {sandbox_id}: {_e}")
                 if not _updated:
+                    # 平台箱已销毁、台账未回写：破坏性动作确已发生，此分支自证留痕，
+                    # 否则事后只剩 500 响应文本，事件链与孤儿清扫对不上账。
+                    _log_kill_event("killed_ledger_writeback_failed",
+                                    {"provider": provider_name})
                     _msg = (f"provider killed sandbox {sandbox_id} but ledger row "
                             f"update failed in runtime domain")
                     raise HTTPException(status_code=500, detail={"code": 500, "message": _msg})
+                _log_kill_event("killed", {"provider": provider_name})
                 return {"status": "killed"}
             # [Issue #4453 S-C5] 强杀失败必须回写台账：state='kill_failed' +
             # kill_attempts+1 + last_refresh_at 刷新。此前这里直接返回 kill_failed，
@@ -6237,12 +6315,16 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
             if not _written:
                 log.warning(f"kill_failed writeback missed ledger row for {sandbox_id} "
                             f"(runtime domain)")
+            _log_kill_event("kill_failed", {"kill_attempts_updated": bool(_written)})
             return {"status": "kill_failed",
                     "kill_attempts_updated": bool(_written)}
         raise HTTPException(status_code=500, detail={"code": 500, "message": "provider has no kill_sandbox method"})
     except HTTPException:
         raise
     except Exception as e:
+        # 平台调用抛错时箱是否已销毁未知，同属破坏性路径：留一条 kill_error 事件，
+        # 供事后按 sandbox_id 与平台侧对账（异常原文沿用既有 warning 的写法）。
+        _log_kill_event("kill_error", {"error": str(e)[:200]})
         log.warning(f"kill cloud sandbox {sandbox_id} failed: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 

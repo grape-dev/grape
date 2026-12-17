@@ -2908,7 +2908,8 @@ def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
 
 
 def _kill_stale_engine(task: dict, backend: str = "opencode"):
-    from src.domains.runtime.engine.os_adapter import is_windows, find_process_by_cwd, kill_process_tree
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, find_process_by_cwd, kill_process_tree, dir_within, proc_cwd)
     import subprocess, signal, time as _time
     cwd = _remap_cwd(task.get("cwd") or os.getcwd())
     patterns = {
@@ -2962,11 +2963,11 @@ def _kill_stale_engine(task: dict, backend: str = "opencode"):
                     continue
                 try:
                     pid = int(pid_str)
-                    proc_cwd = os.readlink(f"/proc/{pid}/cwd")
-                    if proc_cwd.startswith(cwd):
+                    proc_cwd_path = proc_cwd(pid)
+                    if proc_cwd_path and dir_within(proc_cwd_path, cwd):
                         pgid = os.getpgid(pid)
                         os.killpg(pgid, signal.SIGTERM)
-                        log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd}")
+                        log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd_path}")
                         killed_any = True
                         # 3s 后检查进程是否还在，SIGKILL 兜底
                         _time.sleep(0.1)
@@ -4995,6 +4996,13 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                         user_token = get_user_token_with_refresh(_acc["username"], user_id=_task_user_id) or ""
                 except Exception as e:
                     log.warning(f"chat user token resolve failed: {e}")
+        # Issue #6889：仓库自声明的 E2E/前端验收 env 在 worktree 就绪后合入任务 env
+        # （cwd 此时是最终工作区），并经放行清单透传到 agent 拉起的 webServer 子进程。
+        try:
+            from src.domains.runtime.engine.task_env_declaration import apply_declared_env
+            apply_declared_env(env, cwd, label=f"task {tid}: ")
+        except Exception as _decl_env_err:
+            log.warning(f"task {tid}: repo declared env skipped: {_decl_env_err}")
         async for evt_type, data in _stream_runtime_async(
             prompt, cwd, session_id=task.get("runtime_session_id") or "",
             event_type=task.get("event_type") or "",

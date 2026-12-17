@@ -5278,6 +5278,9 @@ def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
 
 
 # Issue #6874：派发前 open PR 预检的扫描上限。与待合入扫描同量级，命中即返回。
+# 五源：① 代码默认 ② 环境变量（未接入）③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# <undecided: 需要同 Issue 多 open PR 的实测分布，才能把扫描页数从 policy bound 收敛；
+# 待决策项已在 docs/issue-6813/pending-values.md 登记>
 _OPEN_PR_BASE_SCAN_MAX_PAGES = 4
 
 

@@ -1579,11 +1579,13 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             continue
         rt["instance_name"] = instance_name(rt["name"], cred["device_name"], cid)
         rt["worker_name"] = cred["name"]
-        # AIShell 显示名（2026-10-13）：出口统一转换 name/display_name，
-        # 前端读 rt.name 的所有位置一次生效；内部路由键（DB 行本身）不变
+        # AIShell 显示名（2026-10-13）：display_name 在此经 to_display 生效；name 只在本段
+        # 暂存展示形，供下方沙箱平台段读取复合名 platform（那里仍按原始冒号分段），最终
+        # name 由 canonical 归一覆盖——前端读 rt.name 得到的是 canonical 引擎键。
         from src.domains.runtime.public import to_display
-        rt["display_name"] = to_display(rt.get("display_name") or rt["name"])
-        rt["name"] = to_display(rt["name"])
+        _rt_name_raw = rt.get("name") or ""
+        rt["display_name"] = to_display(rt.get("display_name") or _rt_name_raw)
+        rt["name"] = to_display(_rt_name_raw)
         rt["worker_ip"] = cred["last_ip"]
         # 本机直连（cid=0）：owner/scope 取引擎自身 DB 值，不继承空凭据默认值
         if cid == 0:
@@ -1625,10 +1627,13 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         _ri_platform = (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
         _name_platform = ""
         _name_parts = (rt.get("name") or "").split(":")
-        # [B5] 引擎名白名单派生自 descriptor（sandbox_installable 引擎的箱内
-        # CLI 名；hwcloud 以别名 aishell 出现——原手抄元组即此口径）。
+        # [B5] 引擎名白名单派生自 descriptor（sandbox_installable 引擎的 canonical id
+        # 与箱内 CLI 名 aishell 两面）——写侧归一后复合名首段是 canonical，只认 CLI 名
+        # 会让 hwcloud:... 行漏判；比对前先把首段按同一 meta 归一到 canonical。
+        from src.domains.runtime.engine.instances import canonical_engine_exact as _canon_seg
         from src.domains.runtime.engine.descriptor import get_registry as _engine_reg
-        if _name_parts and _name_parts[0] in _engine_reg().sandbox_engine_names():
+        _name_engine = _canon_seg(_name_parts[0]) or _name_parts[0].strip().lower()
+        if _name_parts and _name_engine in _engine_reg().sandbox_engine_names():
             if len(_name_parts) >= 4:
                 _name_platform = _name_parts[2]
             elif len(_name_parts) == 3:
@@ -1681,6 +1686,14 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                           _rt.read_all_any("engine_cap_flags", (rt["id"],))]
         except Exception:
             rt["tags"] = []
+        # Issue #7041：出口归一（读时兜底，不回写库）——以 engines meta 的
+        # canonical/aliases 为唯一真值源，不用前缀推断、不看 page_type。
+        # 未命中时 engine 置空、name 保留原值（fail-closed）；复合名的 uid/身份段
+        # 只留在 instance_name/engine_uid，name 收敛为 canonical 引擎键。
+        from src.domains.runtime.engine.instances import canonical_engine_of_runtime
+        _rt_engine = canonical_engine_of_runtime(_rt_name_raw, rt.get("runtime_info"))
+        rt["engine"] = _rt_engine
+        rt["name"] = _rt_engine or _rt_name_raw
         visible_runtimes.append(rt)
 
     # 设备级视图（共享 helper，Issue #185 审查修复：消除重复代码）
@@ -2132,28 +2145,31 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         rt_owner = (rt.get("owner_id") or "").strip()
         if rt_owner and rt_owner not in valid_users:
             continue
-        # 健康态 + instance_name 派生（本机引擎 cid=0 用 host_name 作为 device_name）
-        rt["health"] = _runtime_health(rt, now)
-        _hn = rt.get("host_name") or _local_hostname or ""
-        rt["instance_name"] = instance_name(rt["name"], _hn, 0)
+        # 健康态 + instance_name 派生（本机引擎 cid=0 用 host_name 作为 device_name）。
+        # 独立 card dict：agent-runtimes 出口把同一批行对象同时传给设备视图，若此处直接
+        # 改写 rt 的 name/instance_name，会把已收敛的 canonical name 又还原成展示名。
+        _dev_rt = dict(rt)
+        _dev_rt["health"] = _runtime_health(_dev_rt, now)
+        _hn = _dev_rt.get("host_name") or _local_hostname or ""
+        _dev_rt["instance_name"] = instance_name(_dev_rt["name"], _hn, 0)
         from src.domains.runtime.public import to_display as _td
-        rt["name"] = _td(rt["name"])
+        _dev_rt["name"] = _td(_dev_rt["name"])
         target_device = next((d for d in devices
-                              if _mounts_to(0, rt.get("host_name"), d.get("device_name", ""))), None)
+                              if _mounts_to(0, _dev_rt.get("host_name"), d.get("device_name", ""))), None)
         if target_device:
             # Issue #473 范围筛选：本机引擎挂到已有主控机凭据设备时补充归属
             if not target_device.get("local_owner_id"):
                 target_device["local_owner_id"] = rt_owner
             target_device["runtimes"].append({
-                "id": rt["id"], "name": rt["name"], "version": rt.get("version", ""),
-                "healthy": rt.get("healthy", False), "installed": rt.get("installed", False),
-                "instance_name": rt.get("instance_name", rt.get("name", "")),
-                "health": rt.get("health", "offline"),
-                "local_skills": rt.get("local_skills", []),
-                "skill_scan_result": rt.get("skill_scan_result", []),
-                "agent_tags": rt.get("agent_tags", []),
-                "scene_tags": rt.get("scene_tags", ["default"]),
-                "alias": rt.get("alias", "")})
+                "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
+                "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
+                "health": _dev_rt.get("health", "offline"),
+                "local_skills": _dev_rt.get("local_skills", []),
+                "skill_scan_result": _dev_rt.get("skill_scan_result", []),
+                "agent_tags": _dev_rt.get("agent_tags", []),
+                "scene_tags": _dev_rt.get("scene_tags", ["default"]),
+                "alias": _dev_rt.get("alias", "")})
         else:
             _local_dev_key = "__local__"
             if _local_dev_key not in _device_by_name:
@@ -2169,15 +2185,15 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                 # 首个有主本机引擎补充归属（Issue #473 范围筛选判定用）
                 _device_by_name[_local_dev_key]["local_owner_id"] = rt_owner
             _device_by_name[_local_dev_key]["runtimes"].append({
-                "id": rt["id"], "name": rt["name"], "version": rt.get("version", ""),
-                "healthy": rt.get("healthy", False), "installed": rt.get("installed", False),
-                "instance_name": rt.get("instance_name", rt.get("name", "")),
-                "health": rt.get("health", "offline"),
-                "local_skills": rt.get("local_skills", []),
-                "skill_scan_result": rt.get("skill_scan_result", []),
-                "agent_tags": rt.get("agent_tags", []),
-                "scene_tags": rt.get("scene_tags", ["default"]),
-                "alias": rt.get("alias", "")})
+                "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
+                "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
+                "health": _dev_rt.get("health", "offline"),
+                "local_skills": _dev_rt.get("local_skills", []),
+                "skill_scan_result": _dev_rt.get("skill_scan_result", []),
+                "agent_tags": _dev_rt.get("agent_tags", []),
+                "scene_tags": _dev_rt.get("scene_tags", ["default"]),
+                "alias": _dev_rt.get("alias", "")})
 
     # 过滤空设备（无引擎且非 active 凭据）
     devices = [d for d in devices if d.get("runtimes") or (d.get("credential_id", 0) > 0 and d.get("credential_status") == "active")]
@@ -5763,17 +5779,32 @@ def toggle_repo_llm_credential(cred_id: str, body: dict, user: dict = Depends(re
 
 @router.delete("/llm-credentials/repo/{cred_id}", operation_id="settings_repo_llm_credential_delete")
 def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_session_token)):
-    """删除。仅仓库管理员。"""
+    """删除仓库共享 LLM 凭据。不存在即成功（删除天然幂等，不新建任何记录）。"""
     from src.kernel.session_manager import db, db_lock
+    _deleted, _repo_key = False, ""
     with db_lock:
         c = db.cursor()
         row = c.execute("SELECT repo_key FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,)).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
-        _require_repo_llm_admin(row[0], user)
-        c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
-        db.commit()
-    return {"message": "已删除"}
+            # 目标已不存在：等价于删除完成。管理员校验无从绑定仓库，且无记录可删/可写。
+            _deleted = False
+        else:
+            _require_repo_llm_admin(row[0], user)
+            _repo_key = row[0] or ""
+            c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
+            db.commit()
+            _deleted = True
+    # 破坏性写操作（实删与幂等命中）都必须留审计痕——同族 llm_credential_toggle /
+    # runtime_credential_revoked 口径；detail 只记 cred_id/repo_key/deleted，不落密钥。
+    # 审计失败不阻断主路径；锁外调用（log_audit 自取锁）。
+    try:
+        from src.domains.mgmt.auth import audit as _auth_audit
+        _auth_audit.log_audit(
+            "repo_llm_credential_deleted", user_id=user["id"],
+            detail={"cred_id": str(cred_id), "repo_key": _repo_key, "deleted": _deleted})
+    except Exception as _audit_e:
+        log.warning(f"repo llm credential delete audit failed: {_audit_e}")
+    return {"message": "已删除", "id": cred_id, "deleted": _deleted}
 
 
 @router.post("/llm-credentials", operation_id="settings_llm_credential_create", summary="Create LLM credential", description="Save LLM API key (encrypted). One credential per engine_type per user.")

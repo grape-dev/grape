@@ -707,6 +707,43 @@ groups:
           summary: "codearts per-task data dirs piled up ({{ $value }} dirs / bytes above threshold)"
           description: "More than 50 codearts per-task data directories (or more than 20GiB) are left under CODEARTS_TASKS_DIR for 15 minutes. Each active task holds a per-task cli-data dir (opencode.db, logs, checkpoints); leftovers usually mean tasks were killed/restarted/timed out and dispose never ran. Check `ls -1 /var/cache/codearts-tasks | wc -l` and `du -sh /var/cache/codearts-tasks`, confirm the sweeper is reclaiming (journalctl -u <worker> | grep 'codearts task dirs reclaimed'), and lower SWEEPER_CODEARTS_TASKS_TTL_DAYS only after verifying no queued/running task owns a directory (active task ids are exempt from the TTL sweep). See Issue #5370."
 
+      # Issue #6887：进程级 orphan 巡检（默认 on，在各 worker 工作区内 SIGTERM→宽限→SIGKILL）。
+      # 指标通路：worker 每轮巡检后把最近一轮计数经心跳落 runtime_credentials，控制面转
+      # grape_node_proc_orphan_*{host} 序列（同 #4445/#5370）。这些是「最近一轮」的 gauge，
+      # 不是累计量；一次异常轮次会保持到下一轮覆盖，故用 15m 去抖。阈值口径为策略性初值，
+      # 灰度实测后收敛：
+      #   failed_total > 0      → 有候选信号没能送出（权限/pid 竞态），回收实际失效；
+      #   escalated_total > 5   → 一轮内大量进程忽略 SIGTERM，被 SIGKILL 兜底，收尾不收敛；
+      #   removed_total >= 20   → 撞 SWEEPER_PROC_ORPHAN_MAX_PER_ROUND 单轮上限，孤儿积压未清。
+      # 排查：journalctl -u <worker> 搜 "proc-orphan"，逐个 cwd 核对；dry 观察期置
+      # SWEEPER_PROC_ORPHAN_MODE=dry（removed 仍报「本应回收」数）。
+      - alert: GrapeProcOrphanSignalFailed
+        expr: grape_node_proc_orphan_failed_total > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "orphan sweep could not signal processes on {{ $labels.host }}"
+          description: "Worker {{ $labels.host }} reported a non-zero proc_orphan_failed_total in its most recent orphan sweep for 15 minutes — at least one candidate received neither SIGTERM nor SIGKILL (permission, pid race or group-leader mismatch), so reclamation did not happen. Check journalctl -u <worker> for 'proc-orphan' warning lines with pid/cwd, verify the worker user owns those workspace processes, and re-run with SWEEPER_PROC_ORPHAN_MODE=dry to inspect would-be reclaims. See Issue #6887."
+
+      - alert: GrapeProcOrphanEscalationHigh
+        expr: grape_node_proc_orphan_escalated_total > 5  # <undecided: 灰度期 escalated/轮分布 P95; 校准须对照 cleanup._PROC_ORPHAN_MAX_PER_ROUND 口径>
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "many orphan processes needed SIGKILL on {{ $labels.host }}"
+          description: "Worker {{ $labels.host }} reported more than 5 process-tree escalations to SIGKILL in its most recent orphan sweep for 15 minutes — grace-period SIGTERM was ignored, so task teardown is not converging (data writes may be cut mid-flight). Check journalctl -u <worker> for 'proc-orphan' and the task cwd(s), confirm PROCESS_TERM_GRACE_SECONDS is long enough for the observed teardown, and inspect the engine/server children still holding ports. See Issue #6887."
+
+      - alert: GrapeProcOrphanRemovedAtCap
+        expr: grape_node_proc_orphan_removed_total >= 20  # <undecided: 灰度期 removed/轮分布 P95; 与 cleanup._PROC_ORPHAN_MAX_PER_ROUND=20 同源校准>
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "orphan sweep hit the per-round cap on {{ $labels.host }}"
+          description: "Worker {{ $labels.host }} reclaimed at the SWEEPER_PROC_ORPHAN_MAX_PER_ROUND cap (default 20) in its most recent orphan sweep for 15 minutes — orphan processes are accumulating faster than one round clears them, leaving workspace ports/CPU held across rounds. Check journalctl -u <worker> for 'proc-orphan' removed/kept/deferred counts, find which task workspaces are producing the backlog, and raise the cap or shorten teardown only after confirming the candidates are real task residue and not manual shells. See Issue #6887."
+
       - alert: GrapeHostTmpUsageCritical
         expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.9
         for: 5m

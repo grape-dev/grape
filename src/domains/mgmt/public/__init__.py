@@ -3153,9 +3153,14 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
         return list(c.fetchall() or [])
 
 
-def exec_any(name: str, params: tuple = ()) -> int:
-    """按具名查询执行写语句（任意拓扑，自提交），返回影响行数。"""
-    with _any_cursor(write=True) as c:
+def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
+    """按具名查询执行写语句（任意拓扑，自提交），返回影响行数。
+
+    commit=False（QA CS5-16）：单库/测试拓扑下在进程库连接上执行但**不自行提交**
+    ——写并入调用方事务（同一条连接），提交时机由调用方控制；自有 DSN 拓扑下
+    连接本就是 autocommit，该参数无效果。默认 True 与既有调用点语义不变。
+    """
+    with _any_cursor(write=commit) as c:
         cur = c.execute(_any_sql(name), params)
         return int(getattr(cur, "rowcount", 0) or 0)
 
@@ -5259,9 +5264,15 @@ def list_autopilot_engine_ids_nonempty() -> list[Any]:
     return read_all_any("autopilot_engine_ids_nonempty", ())
 
 
-def set_autopilot_engine_ids_any(task_id: int, engine_runtime_ids_json: str) -> int:
-    """回写任务的引擎列表 JSON（任意拓扑；与 `set_autopilot_engine_ids` 同语义）。"""
-    return exec_any("autopilot_engine_ids_set", (engine_runtime_ids_json, int(task_id)))
+def set_autopilot_engine_ids_any(task_id: int, engine_runtime_ids_json: str,
+                                commit: bool = True) -> int:
+    """回写任务的引擎列表 JSON（任意拓扑；与 `set_autopilot_engine_ids` 同语义）。
+
+    commit=False（QA CS5-16）：调用方事务内传入，写不自行提交（单库拓扑同连接
+    并入调用方事务）；默认 True 自提交不变。
+    """
+    return exec_any("autopilot_engine_ids_set", (engine_runtime_ids_json, int(task_id)),
+                    commit=commit)
 
 
 # ---------- 渠道租约（grape_t_channel_lease 归 mgmt；runtime 的 IM 主从选举用） ----------

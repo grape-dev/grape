@@ -155,6 +155,68 @@ jobs:
         # 凭据名/平台名顶替）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #6989 sandbox skill materialize + skills search scope (pytest)"
+        # 守卫不变式：SKILL.md 声明的 references 缺席、单文件写失败、缺 SKILL.md 都不得
+        # 计为物化成功；降级恢复命令必须实跑可用；skills search 覆盖 official/repo/user
+        # 三档且逐行过读授权。任一退化（判据放宽、授权 fail-open、越仓可见）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6989_skill_scope_materialize.py \
+            tests/api/test_issue_6989_skills_search_scope.py
+      - name: "Issue #7041 runtime name canonicalization regression (pytest)"
+        # QA REQ-D15：runtimes.name 归一（写侧/读侧/本机直连出口）套件此前只在本地跑，
+        # 显式清单制 CI 无入口；本机行 canonical name 被设备视图还原为展示名、alias
+        # 大小写分叉、探针名精确匹配漏落库都会静默回归。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7041_runtime_name_canonical.py
+      - name: "Issue #654 scope engine stability + engine_uid dead-query guard (pytest)"
+        # 守卫不变式：注册链路不得再执行结果被覆盖的 engine_uid 查询；scope 往返后引擎行
+        # id/capabilities/tags_user_set 保持；引擎行合并后被替换行的引用（场景节点、
+        # 自动化任务、agent backend）改指向存活行，且输出 engine_change_event 事件。
+        # 任一退化（死查询复现、能力回默认 50/'all'、引用悬空、事件缺失）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_654_scope_engine_stability.py
+      - name: "Issue #6889 task env declaration contract (pytest)"
+        # Guard: declared env channel rejects credential-shaped keys and hostile
+        # runtime control keys, with var-count/size caps enforced.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6889_task_env_declaration.py
+      - name: "Issue #7013 heredoc background misjudge (pytest)"
+        # Guard: data-plane vs shell-plane masking keeps quoted/heredoc & from
+        # being misjudged as background execution.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7013_heredoc_background.py
+      - name: "Kernel CLI paths regression (pytest)"
+        # Guard: CLI path canonicalization single-source regression.
+        run: |
+          python -m pytest -q tests/kernel/test_cli_paths.py
+      - name: "Skill materialize mgmt view (pytest)"
+        # Guard: skill materialization mgmt-side view suite.
+        run: |
+          python -m pytest -q tests/mgmt/test_skill_materialize.py
+      - name: "B5 whitelist dispatch (pytest)"
+        # Guard: b5 whitelist dispatch single-source regression.
+        run: |
+          python -m pytest -q tests/runtime/test_b5_whitelist_dispatch.py
+      - name: "Kernel git limits (pytest)"
+        # Guard: git protocol limit constants for push/fetch guards.
+        run: |
+          python -m pytest -q tests/kernel/test_git_limits.py
+      - name: "A2A skill selection (pytest)"
+        # Guard: skill-selection coupling on the a2a dispatch path.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6233_a2a_skill_selection.py
+      - name: "A2A dispatch skill binding alignment (pytest)"
+        # Guard: dispatch skill binding must stay aligned with materialization.
+        run: |
+          python -m pytest -q tests/runtime/test_a2a_dispatch_skill_binding_alignment.py
+      - name: "Knowledge sync pagination (pytest)"
+        # Guard: mgmt knowledge sync pass pagination.
+        run: |
+          python -m pytest -q tests/mgmt/test_knowledge_sync_pass_pagination.py
+      - name: "Recent models cache (pytest)"
+        # Guard: mgmt recent-models cache behavior.
+        run: |
+          python -m pytest -q tests/mgmt/test_recent_models_cache.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
@@ -259,6 +321,15 @@ jobs:
           # 显式清单制 CI 无入口会让「回退顶层 prometheus/insight 依赖」不被拦截
           # （PR #3055 QA F1）。同族 codearts 套件并入本步。
           python -m pytest -q tests/runtime/test_issue_6090_codearts_metrics.py
+      - name: Process tree / orphan sweep cleanup regression (issue #6887)
+        # PR #3848 QA Required F2：新增的三套回归此前只在本地跑，CI 显式清单制无入口
+        # （lint.yml 逐文件列举，改坏收尾/巡检/指标通路不会变红）。本步纳入：
+        # setsid 逃逸回收 + SIGTERM 升级、巡检 removed/kept 与上限、心跳写侧「携带才写」、
+        # 控制面按 host 采样 proc_orphan 系列。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6887_proc_cleanup.py
+          python -m pytest -q tests/api/test_issue_6887_proc_orphan_heartbeat.py \
+                            tests/insight/test_issue_6887_proc_orphan_metrics.py
       - name: Faro disconnect + global handler regression (issue #4248)
         # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
         # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。
@@ -1137,6 +1208,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6021_provider_check.py \
                             tests/runtime/test_issue_4346_session_guard.py
+      - name: "Terminal sandbox kill / shared credential delete idempotent semantics (issue #6994)"
+        # Issue #6994：三处「目标不存在/已终态」操作的 405→200 幂等语义只由本套件守护，
+        # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中——终态短路被撤销、
+        # 删除不存在的共享凭据重新 404、或方法约束被幂等化放宽，PR 上仍全绿。
+        # 与 PR 描述「测试」段同一命令，用例计数可在 CI 复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6994_idempotent_semantics.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest

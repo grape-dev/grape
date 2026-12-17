@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 459,
-  "min_endpoint_count": 413,
+  "endpoint_count": 464,
+  "min_endpoint_count": 417,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Add _WorkspaceRepushBody schema with dry_run field to contract baseline",
-  "source_commit": "013d86e5c8"
+  "change_reason": "rebase onto dev tip 8d935ef29 backfills 5 existing dev endpoints; preserves sandbox-kill 409/kill_pending/already_killed + idempotent credential delete semantic registration",
+  "source_commit": "9989a99f985694eb2ec96116e90c2e103d0c8c71"
 }
