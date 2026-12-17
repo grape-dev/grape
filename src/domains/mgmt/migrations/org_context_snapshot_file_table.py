@@ -1,4 +1,4 @@
-"""组织上下文快照正文表（迁移 202612160006，Issue #6570）。
+"""组织上下文快照正文表（迁移 202612170004，Issue #6570）。
 
 背景：``grape_t_org_context_snapshot`` 只存 manifest，正文落在建快照实例的本地
 ``WORKSPACE_DIR/context-snapshots/`` 下。downstream 在其它实例按 manifest 读取时，
@@ -34,7 +34,7 @@ def ensure_org_context_snapshot_file_table() -> None:
         c = db.cursor()
         c.execute(_ddl())
         db.commit()
-    log.info(f"202612160006: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
+    log.info(f"202612170004: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def verify_org_context_snapshot_file_table() -> None:
@@ -49,6 +49,6 @@ def verify_org_context_snapshot_file_table() -> None:
     missing = set(REQUIRED_COLUMNS) - cols
     if missing:
         raise RuntimeError(
-            f"202612160006 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
+            f"202612170004 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612160006 post_check 通过：{TABLE} 在位")
+    log.info(f"202612170004 post_check 通过：{TABLE} 在位")
