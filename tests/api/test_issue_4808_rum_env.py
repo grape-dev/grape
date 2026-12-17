@@ -93,13 +93,18 @@ def test_injection_is_idempotent():
 
 
 class _FakeDistribution:
-    def __init__(self, version, files=(), top_level=""):
+    def __init__(self, version, files=(), top_level="", direct_url=None):
         self.version = version
         self.files = list(files)
         self._top_level = top_level
+        self._direct_url = direct_url
 
     def read_text(self, name):
-        return self._top_level if name == "top_level.txt" else None
+        if name == "top_level.txt":
+            return self._top_level
+        if name == "direct_url.json":
+            return self._direct_url
+        return None
 
 
 @pytest.fixture()
@@ -134,3 +139,21 @@ def test_installed_version_uses_engine_distribution(
     _no_version_env(monkeypatch)
 
     assert frontend_rum.app_version() == "2.2.0"
+
+
+def test_installed_version_rejects_same_name_distribution_with_src_top_level(
+        monkeypatch, clear_version_cache):
+    """同名 CLI 分发也声明 ``top_level=src``，只认「含 src」会取到与部署无关的版本。"""
+    import importlib.metadata as metadata
+
+    dist = _FakeDistribution(
+        "0.3.3",
+        files=[PurePosixPath("bin/grape"), PurePosixPath("src/cli.py")],
+        top_level="src",
+        direct_url='{"url": "https://gitcode.com/grape-dev/grape-cli.git",'
+                   ' "vcs_info": {"vcs": "git", "commit_id": "48a08d1"}}',
+    )
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+    _no_version_env(monkeypatch)
+
+    assert frontend_rum.app_version() == "unknown"
