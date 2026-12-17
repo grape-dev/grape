@@ -480,11 +480,23 @@ def _cred_reject_metrics():
     return _CRED_REJECT_METRICS
 
 
-def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float | None = None) -> dict:
-    """滑动窗口计数 + 阈值聚合告警。
+def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float | None = None,
+                                  *, credential_id: int = 0, cred_hint: str = "",
+                                  device_name: str = "", engines: list | None = None,
+                                  runtime_ids: list | None = None,
+                                  candidate_engines: list | None = None,
+                                  token_hash: str = "") -> dict:
+    """滑动窗口计数 + 阈值聚合告警（双层抑制 + 归因字段，Issue #7375）。
 
     返回 `{"count_in_window": int, "burst_alarm": bool}`——`burst_alarm=True` 表示本次
-    恰好触发一条聚合 ERROR（每 (ip,hash8) 每窗口至多一条，抑制期内计数继续、不再出声）。
+    恰好触发一条聚合 ERROR。两层抑制：
+
+    - 第一层（既有）：per-master 进程内 (ip, hash8) 每窗口至多一条；
+    - 第二层（Issue #7375）：仅对墓碑命中 hash（diag=revoked_deleted）经 insight 墓碑表
+      `last_burst_alarm_at` 行内 CAS，同 hash 24h 全局一条（跨 master 单赢家）。
+      键空间有界：墓碑行只能由登录态 revoke 写入，公网 token 洪泛借不到这层键。
+
+    墓碑/抑制/指标任何失败都不得吞掉告警或改变 401（红线）：第二层异常按放行处理。
     """
     import time as _time
     _now = _time.time() if now_ts is None else float(now_ts)
@@ -517,10 +529,34 @@ def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float |
             _m.labels(ip_bucket=_ipb, hash_bucket=_hb, diag=_d).inc()
         except Exception as _me:
             log.debug(f"credential reject metric inc failed: {_me}")
+    if _due and diag == "revoked_deleted" and token_hash:
+        # 第二层持久抑制（Issue #7375）：三台 master 各自过内存窗口时的跨 master 去重。
+        # 失败按放行——观测层失明比偶发多一条更危险。
+        try:
+            from src.domains.insight.public import burst_alarm_accept as _burst_accept
+            if not _burst_accept(token_hash):
+                _due = False
+        except Exception as _se:  # noqa: BLE001 - 抑制失败不吞告警
+            log.debug(f"credential reject burst suppress skipped: {_se}")
     if _due:
+        # 归因字段（Issue #7375）：一条 ERROR 可定位到凭据与 worker，
+        # 不再只靠来源 IP 猜。
+        _attr = ""
+        if credential_id:
+            _attr += f" credential={credential_id}"
+        if device_name:
+            _attr += f" device_name={_log_safe(device_name, 80)}"
+        if runtime_ids:
+            _attr += f" runtime_ids={list(runtime_ids)}"
+        if engines:
+            _attr += f" engines={list(engines)}"
+        if cred_hint:
+            _attr += f" {_log_safe(cred_hint, 200)}"
+        if candidate_engines:
+            _attr += f" candidate_engines={candidate_engines}"
         log.error(
             f"runtime credential rejected burst: {_count} rejection(s) within {_window:.0f}s "
-            f"from ip={ip} hash={hash8} diag={diag} — likely a revoked/rotated credential "
+            f"from ip={ip} hash={hash8} diag={diag}{_attr} — likely a revoked/rotated credential "
             f"still retrying register/heartbeat on one worker; re-issue it on the console "
             f"(device/credential matched by hash prefix) or stop that worker")
     return {"count_in_window": _count, "burst_alarm": _due}
@@ -575,15 +611,25 @@ def _credential_row_by_hash(h: str):
         return c.fetchone()
 
 
-def _credential_reject_diag(row) -> tuple[str, str, list]:
+def _credential_reject_diag(row, tombstone: dict | None = None) -> tuple[str, str, list]:
     """由**已查出的**凭据行构造拒绝诊断：返回 (diag, cred_hint, candidate_engines)。
 
-    - 未命中（row=None）→ `diag=unknown`（token 抄错或凭据已被物理删除），不再回查一次。
+    - 未命中（row=None）→ 先反查 insight 墓碑（Issue #7375，调用方已完成查询并传入
+      `tombstone`）：命中 → `diag=revoked_deleted`，带出吊销时快照的凭据 id/name/
+      device_name——凭据被吊销（物理删除）与 token 抄错从此可分。无墓碑/查询失败 →
+      `diag=unknown`（token 抄错或从未签发）。
     - 命中非 active 行 → `diag=revoked`，带出凭据 id/name/device_name 与其引擎行
       （id+name，运维对表引擎）；命中的 status 其它值原样带出。
-    - 引擎行只在命中凭据时才查一次（未知 token 的洪泛不会额外打库）。
+    - 引擎行只在命中凭据时才查一次（未知 token 的洪泛不会额外打库）；
+      墓碑命中时引擎行已随吊销级联删除，不再回查。
     """
     if not row:
+        if tombstone:
+            _tb_id = int(tombstone.get("credential_id") or 0)
+            _hint = (f"cred id={_tb_id} name={tombstone.get('name')!r} "
+                     f"device={_log_safe(tombstone.get('device_name'), 80) or '-'} "
+                     f"status=deleted(revoked)")
+            return "revoked_deleted", _hint, []
         return "unknown", "", []
     try:
         _status = (row[3] or "").strip().lower() or "unknown"
@@ -601,22 +647,30 @@ def _credential_reject_diag(row) -> tuple[str, str, list]:
 
 
 def _credential_reject_fields(request: Request, token: str, hash8: str, row=None,
-                              diag_override: str | None = None) -> str:
+                              diag_override: str | None = None,
+                              token_hash: str = "",
+                              tombstone: dict | None = None) -> str:
     """拒绝留痕的 #3878 定位字段串（**不写日志**，由 `_reject_credential` 并入摘要）。
 
     顺带把本次拒绝计入 (ip, hash8) 滑动窗口与 Prometheus 计数——指标/告警独立于
     #4347 的日志节流，被摘要抑制掉的拒绝仍在计数里可见（burst 阈值照常出声）。
-    `row` 为 `_auth_credential` 已查出的凭据行（同一次查询复用，不重复打库）。
+    `row` 为 `_auth_credential` 已查出的凭据行（同一次查询复用，不重复打库）；
+    `tombstone` 为 row=None 时 insight 墓碑反查结果（Issue #7375，调用方查好传入，
+    diag=revoked_deleted 的唯一来源）；`token_hash` 供跨 master 24h 持久抑制层寻键。
     """
     ip = _client_ip(request)
     ua = (request.headers.get("User-Agent", "") or "")[:120]
     device_name, engines, runtime_ids = _request_body_fields(request)
     if diag_override is None:
-        diag, cred_hint, cand_engines = _credential_reject_diag(row)
+        diag, cred_hint, cand_engines = _credential_reject_diag(row, tombstone=tombstone)
     else:
         diag, cred_hint, cand_engines = diag_override, "", []
+    _cred_attr_id = int(row[0]) if row else int((tombstone or {}).get("credential_id") or 0)
     try:
-        _record_credential_rejection(ip, hash8, diag)
+        _record_credential_rejection(
+            ip, hash8, diag, credential_id=_cred_attr_id, cred_hint=cred_hint,
+            device_name=device_name, engines=engines, runtime_ids=runtime_ids,
+            candidate_engines=cand_engines, token_hash=token_hash)
     except Exception as _me:
         log.debug(f"credential reject metric/count skipped: {_me}")
     if diag_override == "bad_prefix":
@@ -656,7 +710,8 @@ def _credential_reject_fields(request: Request, token: str, hash8: str, row=None
 
 
 def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
-                       diag_override: str | None, detail_401: dict) -> NoReturn:
+                       diag_override: str | None, detail_401: dict,
+                       token_hash: str = "") -> NoReturn:
     """401 拒绝统一出口：Issue #4347 预算/封禁 + Issue #3878 定位字段与聚合告警。
 
     两条既有能力**合成一条 WARNING**：
@@ -670,15 +725,39 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
 
     `hash8` 由调用方给定（真实凭据取 sha256 前 8 位；非 `rta_` 前缀固定 `badprefix`，
     不拿任意字符串当聚合/指标标签，避免键空间无界）。
+
+    Issue #7375（撤销归因 + 收口信号，全部 best-effort、**401 语义不变**）：
+    - `row=None` 且带 `token_hash` 时先反查 insight 墓碑（吊销=物理删除，行没了但
+      hash 快照还在）：命中 → `diag=revoked_deleted`、日志/台账带出凭据与设备，
+      并在 `detail_401` 增嵌 `credential_signal`（code=credential_revoked_deleted +
+      credential_id）——`code:401` 与 message 原样保留，旧消费方零感知；
+      新版 worker 识别该信号后立即 retire（不等 5 轮）。
+    - 墓碑查询/写入任何失败都回落 unknown / 不加信号：观测缺位绝不改变 401 返回。
     """
+    _tombstone = None
+    if row is None and diag_override is None and token_hash:
+        # 一次查询两处消费（diag + detail 信号 + 台账归因）；锁外只读连接（insight 侧），
+        # 失败静默回落 unknown——红线：墓碑缺位不改变 401。
+        try:
+            from src.domains.insight.public import lookup_tombstone as _lookup_tb
+            _tombstone = _lookup_tb(token_hash)
+        except Exception as _te:  # noqa: BLE001
+            log.debug(f"credential reject tombstone lookup skipped: {_te}")
     if diag_override == "bad_prefix":
         reason = "bad_prefix"
     elif row is None:
         reason = "not_found"
     else:
         reason = "inactive"
-    credential_id = int(row[0]) if row else 0
-    credential_status = str(row[3] or "") if row else ""
+    credential_id = int(row[0]) if row else int((_tombstone or {}).get("credential_id") or 0)
+    credential_status = (str(row[3] or "") if row
+                         else ("deleted" if _tombstone else ""))
+    if _tombstone and isinstance(detail_401, dict) and "credential_signal" not in detail_401:
+        # 结构化撤销信号（Issue #7375）：增量键，不覆盖 code/message——旧 worker
+        # 不识别即忽略（5 轮兜底仍在），新版 worker 识别后立即 retire。
+        detail_401 = {**detail_401,
+                      "credential_signal": {"code": "credential_revoked_deleted",
+                                            "credential_id": credential_id}}
     method = (request.method or "").upper()
     ip_log = _client_ip(request)
     _path = request.url.path if request.url else ""
@@ -699,7 +778,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         _record = record_runtime_credential_reject
     except Exception as _ie:  # noqa: BLE001 - 诊断不可用不改变 401 语义
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
-    fields = _credential_reject_fields(request, token, hash8, row, diag_override)
+    fields = _credential_reject_fields(request, token, hash8, row, diag_override,
+                                       token_hash=token_hash, tombstone=_tombstone)
     # 预算摘要的凭据维度同样只用不可逆指纹（#860 / Issue #3751 验收）：
     # 明文前缀即使只有 10 字符也是凭据材料，429/封禁摘要不得重新落一份。
     outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
@@ -753,7 +833,8 @@ def _auth_credential(request: Request) -> int:
     # 凭据校验失败要留痕（Issue #3878：字段可对表定位 + 聚合告警，见 `_reject_credential`）。
     # 诊断复用上面这一行的查询结果，不再按 hash 重复查凭据行。
     _reject_credential(request, ip, token, row, h[:8], None,
-                       {"code": 401, "message": "runtime credential revoked or not found"})
+                       {"code": 401, "message": "runtime credential revoked or not found"},
+                       token_hash=h)
 
 
 @dataclass
@@ -818,7 +899,8 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
         # 供拒绝日志与台账填 cred_id/status（活跃路径零额外查询）。
         _diag_row = _credential_row_by_hash(h)
         _reject_credential(request, ip, token, _diag_row, h[:8], None,
-                           {"code": 401, "message": "runtime credential revoked or not found"})
+                           {"code": 401, "message": "runtime credential revoked or not found"},
+                           token_hash=h)
     _scope = (row[1] or "global").strip().lower()
     if _scope == "user" and row[5]:
         _owner_id = str(row[5])

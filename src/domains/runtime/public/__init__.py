@@ -3577,6 +3577,9 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, scope FROM runtime_credentials WHERE token_hash=? AND status='active'"),
     'runtime_credential_row_by_hash': (
         "SELECT id, name, device_name, status FROM runtime_credentials WHERE token_hash=?"),
+    # Issue #7375：吊销删行前的墓碑快照读（mgmt 吊销链捕获后写 insight 墓碑）。
+    'runtime_credential_revoke_fields': (
+        "SELECT token_hash, name, device_name, owner_name FROM runtime_credentials WHERE id=?"),
     'runtime_credential_all_ids': "SELECT id FROM runtime_credentials",
     'runtime_credential_uid_by_id': "SELECT credential_uid FROM runtime_credentials WHERE id=?",
     'runtime_credential_status_seen_by_id':
