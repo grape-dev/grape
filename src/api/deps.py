@@ -913,8 +913,20 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     无 VCS 协作关系也能读本组织仓库；写权限不由此推导，写端点走 `check_repo_write_access`。
     """
     auth_type = user.get("auth_type", "jwt")
-    if is_worker_or_api_key(user):
+    if auth_type == "session_token":
         return  # 作用域已限定
+    if auth_type == "api_key":
+        from src.api.authz_context import current_capability
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
+        capability = current_capability.get()
+        if not capability:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "PERMISSION_DENIED",
+                "message": "API Key 需要显式能力绑定才能访问仓库"})
+        owner, repo = split_owner_repo(repo_key)
+        guard_repo(user, capability, owner, repo, fail_closed=True)
+        return
     # ADR-2 注：takeover（tko_）**故意不在此列** → 走下面的真实 repo 校验。
     # 它带真实 user_id，managed_repos 可查；这样"接管 token 只能碰自己的仓库"由归属校验兜底，
     # 不需要额外的 admin 豁免（见设计文档 §5.6 / §13-4）。
@@ -962,7 +974,10 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
     if auth_type == "api_key":
         # API Key 的写权威只看 Key 自己的能力绑定，不继承所有者的人类仓库关系。
         if not capability:
-            return
+            from src.api.authz_context import current_capability
+            capability = current_capability.get()
+        if not capability:
+            raise _repo_write_denied("", rk, "API_KEY_CAPABILITY_REQUIRED")
         _allow, _reason = _repo_capability_grants(user, capability, rk)
         if _allow:
             return

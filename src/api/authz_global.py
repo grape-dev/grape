@@ -409,14 +409,23 @@ def install(app) -> None:
         entry, params = _match(entries, path, request.method)
         if not entry:
             return await call_next(request)
+
+        async def _next():
+            from src.api.authz_context import set_current, reset_current
+            token = set_current(entry.capability)
+            try:
+                return await call_next(request)
+            finally:
+                reset_current(token)
+
         if entry.capability not in KNOWN_CODES:
             if path not in logged:
                 logged.add(path)
                 log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
-            return await call_next(request)
+            return await _next()
         entry_mode = effective_mode(entry.capability)
         if entry_mode == "off":
-            return await call_next(request)
+            return await _next()
         # 业务写起步范围：shadow 下仍按 enforce 判定，避免 deny 后继续落库。
         if entry_mode == "shadow" and _is_strict_write(entry.capability, request.method):
             entry_mode = "enforce"
@@ -430,15 +439,15 @@ def install(app) -> None:
             # worker/session token 的仓库范围由 session_repo_scope 校验；其
             # agent:<session_key> 主体不在 authz 主体表中，不能交给全局 PEP 判。
             if str(user.get("auth_type") or "") == "session_token":
-                return await call_next(request)
+                return await _next()
             scope = _scope(entry, params, user)
             if not scope:
-                return await call_next(request)
+                return await _next()
         except HTTPException:
-            return await call_next(request)
+            return await _next()
         except Exception as exc:  # noqa: BLE001 —— 认证解析异常交给路由自己的 401
             log.warning(f"[AUTHZ_GLOBAL] auth resolve failed path={path}: {exc}")
-            return await call_next(request)
+            return await _next()
 
         try:
             res = authz_pep.check(subject=subject, capability=entry.capability,
@@ -449,14 +458,14 @@ def install(app) -> None:
                     "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
                                "message": str(exc)[:200]}})
             log.warning(f"[AUTHZ_GLOBAL] shadow unavailable path={path}: {exc}")
-            return await call_next(request)
+            return await _next()
         except Exception as exc:  # noqa: BLE001 —— shadow 不让判定故障影响业务
             log.warning(f"[AUTHZ_GLOBAL] {entry_mode} failed path={path}: {exc}")
             if entry_mode == "enforce":
                 return JSONResponse(status_code=503, content={
                     "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
                                "message": str(exc)[:200]}})
-            return await call_next(request)
+            return await _next()
 
         if entry_mode == "shadow":
             if not res.get("allow"):
@@ -464,11 +473,11 @@ def install(app) -> None:
                     f"[AUTHZ_GLOBAL] shadow deny subject={subject} "
                     f"cap={entry.capability} scope={scope} reason={res.get('reason')} path={path}"
                 )
-            return await call_next(request)
+            return await _next()
 
         if not res.get("allow"):
             return JSONResponse(status_code=403, content={
                 "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
                            "capability": entry.capability, "scope": scope,
                            "reason": res.get("reason") or "DENY"}})
-        return await call_next(request)
+        return await _next()
