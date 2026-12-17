@@ -4,7 +4,7 @@
 写入临时文件缓存，代码变更后失效重建。产物由 GET /api/runtime/install/package
 （rta_ 鉴权）下发。
 """
-import contextlib, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading
+import contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading
 
 try:
     import fcntl  # 跨进程构建锁（Windows 无 fcntl → 退化为进程内锁）
@@ -189,26 +189,272 @@ def _crossproc_lock():
         os.close(_fd)
 
 
-def _cleanup_stale_tmp() -> None:
-    """删除非当前进程遗留的临时包（`<PKG_PATH>.tmp.<pid>`）。
+def _snapshot_wheels(whl_dir: str, py_version: str = "") -> tuple[str, list[str]]:
+    """把当前 ``whl_dir`` 的 wheel 文件链接到本次构建私有快照目录。
 
-    构建异常（wheels 下载失败/磁盘满/进程被杀）可能在缓存目录留下临时文件；
-    每次构建入口（已在跨进程锁内）顺带清理其它 pid 的残留，避免无限累积。
+    返回 ``(快照路径, 未能快照的 wheel 清单)``。调用方必须在清单非空时**放弃本次
+    构建**：快照缺 wheel 后再把包原子替换进缓存，会让离线安装端 ``pip --no-index``
+    才暴露缺依赖，而缺的正是本次要装的包（SHA256SUMS 只覆盖已写入成员，拦不住）。
+    目录读取失败同样抛错（与 link/copy 失败同一 fail-closed 语义）：读不到不等于
+    目录为空，否则会产出零 wheel 的快照并被当作完整包缓存。
+
+    构建端整包 gzip 写在锁外，若直接读共享 ``WHEELS_DIR``，另一进程准备 wheels 时
+    的替换会让 tar 读到半截 wheel。快照用硬链接固定此刻的 inode（``os.replace``
+    只换目录项、不动旧 inode），tar 只读快照。
+
+    准备阶段是**非破坏性原子写入**（staging 目录 → 逐文件 ``os.replace``；只回收同
+    标签组内被更高版本取代的旧 wheel），故无需与准备互斥：快照任一时刻看到的文件
+    都完整。但并发回收会让本次列到的旧目录项在 link 前 ENOENT——此时把同组当前最高
+    版本补链进快照（``_snapshot_superseding_wheel``），依赖 wheel 与 grape-cli 一律
+    如此；补不到才记缺失。硬链接跨盘失败时退化为复制。
+
+    ``py_version`` 非空时，列到却在 link/copy 前消失、且本构建目标版本用不上的
+    wheel（``py_version`` 不兼容）视为并发回收，跳过不计缺失；目标版本需要却消失
+    且无法补链替代版本的 wheel 仍记缺失并 fail-closed。
+    """
+    snap = f"{whl_dir}.snap.{os.getpid()}.{threading.get_ident()}"
+    os.makedirs(snap, exist_ok=True)
+    try:
+        names = os.listdir(whl_dir)
+    except OSError as e:
+        # 读不到目录与「目录里没有 wheel」不是一回事：把它当空集合会让快照静默产出
+        # 零 wheel，缺成员的包仍被原子替换进缓存（离线端 pip --no-index 才暴露）。
+        shutil.rmtree(snap, ignore_errors=True)
+        raise RuntimeError(
+            f"worker_package: cannot snapshot wheels from {whl_dir}: {e}") from e
+    missing: list[str] = []
+    for f in names:
+        if not f.endswith(".whl"):
+            continue
+        src = os.path.join(whl_dir, f)
+        dst = os.path.join(snap, f)
+        try:
+            os.link(src, dst)
+            continue
+        except OSError as e:
+            link_err = e
+        try:
+            shutil.copy2(src, dst)
+        except OSError as copy_err:
+            # 目录项在 listdir 后被并发 promote 回收（ENOENT）：跨版本旧 wheel 或已
+            # 被同标签更高版本取代，属预期回收，跳过；否则是本构建目标版本需要的真
+            # 缺口，记为缺失并 fail-closed。
+            if link_err.errno == errno.ENOENT and copy_err.errno == errno.ENOENT:
+                if not _wheel_supports_python(f, py_version):
+                    continue
+                # 已被同标签更高版本取代：把当前最高版本补链进快照，而不是跳过。
+                # 跳过后快照没有该 wheel，而完备性只按「目录里已无同名文件」判不缺失，
+                # 缺依赖或 grape-cli 的包仍会原子替换进缓存。
+                if (_wheel_superseded(whl_dir, f)
+                        and _snapshot_superseding_wheel(whl_dir, snap, f)):
+                    continue
+            missing.append(f)
+    if missing:
+        log.warning(
+            f"worker_package: wheel snapshot incomplete, "
+            f"missing {len(missing)}: {', '.join(sorted(missing)[:10])}")
+    return snap, missing
+
+
+def _wheel_tag_key(whl_name: str):
+    """wheel 文件名 → ``(dist 基名, python 标签, abi 标签, 平台标签)``；结构不符返回 None。"""
+    parts = whl_name[:-4].split("-")
+    if len(parts) < 5:
+        return None
+    return (parts[0].lower(), parts[-3].lower(), parts[-2].lower(), parts[-1].lower())
+
+
+def _tag_group_wheels(whl_dir: str, key) -> list[str] | None:
+    """同 (dist, python, abi, 平台) 标签组的 wheel 目录项；列目录失败返回 None。"""
+    try:
+        names = os.listdir(whl_dir)
+    except OSError:
+        return None
+    return [f for f in names if f.endswith(".whl") and _wheel_tag_key(f) == key]
+
+
+def _highest_versioned(names: list[str], start_name: str,
+                       start_ver) -> tuple[str, tuple[int, ...] | None]:
+    """从 ``start_name``/``start_ver`` 起，取 ``names`` 中同组最高版本的目录项。"""
+    name, ver = start_name, start_ver
+    for other in names:
+        over = _wheel_version(other)
+        if over is not None and (ver is None or over > ver):
+            name, ver = other, over
+    return name, ver
+
+
+def _wheel_superseded(whl_dir: str, whl_name: str) -> bool:
+    """``whl_name`` 是否已被同 (py, abi, 平台) 标签下更高版本的 wheel 取代。
+
+    并发 promote 回收旧版本后，快照列到再 ``link`` 的目录项会 ENOENT；只有存在更高
+    版本替代时才视为预期回收，否则仍是本构建目标版本需要的真缺口。
+    """
+    key = _wheel_tag_key(whl_name)
+    ver = _wheel_version(whl_name)
+    if key is None or ver is None:
+        return False
+    names = _tag_group_wheels(whl_dir, key)
+    if not names:
+        return False
+    _, highest = _highest_versioned(names, whl_name, ver)
+    return highest is not None and highest > ver
+
+
+#: ``_snapshot_superseding_wheel`` 的「重新列目录补链同标签最高版本」重试上限。
+# 五源（数值登记）：
+#   Spec=并发 promote 后旧目录项可能已被回收，补链需吸收「目标又被更高版本取代」的
+#        二次窗口，且必须封顶避免活锁把构建挂死；
+#   推导=该二次窗口短暂，留 3 次「重列目录 → 补链」循环收敛；
+#   默认=3（纯常量，无 env 覆盖）；
+#   覆盖=无（改此值需同步本注释与上一条推导）；
+#   实测=<undecided: 并发回收窗口实测冲突率>。
+_SNAPSHOT_BACKFILL_MAX_ATTEMPTS = 3
+
+
+def _snapshot_superseding_wheel(whl_dir: str, snap_dir: str, whl_name: str,
+                                attempts: int = _SNAPSHOT_BACKFILL_MAX_ATTEMPTS) -> bool:
+    """把同标签组当前最高版本的 wheel 补链进快照，替代被并发回收的 ``whl_name``。
+
+    并发 promote 先 ``os.replace`` 新版本再删旧版本，故旧目录项 ENOENT 时同组更高
+    版本已在目录里；补链它，快照才保留一个本可用的 wheel（依赖或 grape-cli）。重列
+    目录可吸收「补链目标又被更新版本取代」的二次窗口，次数封顶避免活锁。返回是否
+    补链成功；找不到同组 wheel 或写不进快照时返回 False，交由调用方记缺失。
+    """
+    key = _wheel_tag_key(whl_name)
+    if key is None:
+        return False
+    for _ in range(attempts):
+        names = _tag_group_wheels(whl_dir, key)
+        if not names:
+            return False
+        name, _ver = _highest_versioned(names, whl_name, _wheel_version(whl_name))
+        dst = os.path.join(snap_dir, name)
+        if os.path.exists(dst):
+            return True
+        src = os.path.join(whl_dir, name)
+        try:
+            os.link(src, dst)
+            return True
+        except OSError:
+            pass
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _recycle_superseded_wheels(dest_dir: str) -> None:
+    """回收同一 ``(dist, py, abi, 平台)`` 组内被更高版本取代的旧 wheel。
+
+    同组只保留最高版本（同版本不同 build tag 的并存）：依赖每升级一次不再永久多留
+    一份同名旧版本（×平台），包体积只增不减的问题由此收敛。只删严格低版本的目录项，
+    并发构建的快照已用硬链接固定 inode 不受影响；快照若在 link 前看到被回收的旧目录
+    项，会补链同组当前最高版本（``_snapshot_superseding_wheel``）。
+
+    不同 Python/ABI/平台标签属不同组，永不互相删除：另一目标版本的构建可能正在用
+    它们（跨版本并发窗口）。目标版本的完备性由 ``_missing_dep_wheels`` 按版本/标签
+    校验，旧系列 wheel 不会冒充覆盖。
+    """
+    try:
+        names = [f for f in os.listdir(dest_dir) if f.endswith(".whl")]
+    except OSError:
+        return
+    groups: dict[tuple, list[tuple[tuple[int, ...], str]]] = {}
+    for f in names:
+        key = _wheel_tag_key(f)
+        ver = _wheel_version(f)
+        if key is None or ver is None:
+            continue
+        groups.setdefault(key, []).append((ver, f))
+    for entries in groups.values():
+        if len(entries) < 2:
+            continue
+        top = max(ver for ver, _ in entries)
+        for ver, f in entries:
+            if ver >= top:
+                continue
+            try:
+                os.remove(os.path.join(dest_dir, f))
+            except OSError as e:
+                log.warning(f"worker_package: drop superseded wheel {f} failed: {e}")
+
+
+def _promote_wheels(stage_dir: str, dest_dir: str, py_version: str = "") -> None:
+    """把 staging 目录里已下好的 wheel 逐文件原子写入 ``dest_dir``。
+
+    只做 ``os.replace``（同盘原子重命名），同名覆盖即可自愈陈旧内容；随后
+    ``_recycle_superseded_wheels`` 回收同组被更高版本取代的旧 wheel。``py_version``
+    仅为签名兼容保留，不再按它跨版本删除：并发构建的目标版本各不相同，删除对方
+    兼容的 wheel 会让其快照静默缺 wheel（C-2）；完备性由快照的版本校验把关。
+    """
+    try:
+        names = os.listdir(stage_dir)
+    except OSError:
+        return
+    for f in names:
+        if not f.endswith(".whl"):
+            continue
+        try:
+            os.replace(os.path.join(stage_dir, f), os.path.join(dest_dir, f))
+        except OSError as e:
+            log.warning(f"worker_package: promote wheel {f} failed: {e}")
+    _recycle_superseded_wheels(dest_dir)
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程是否仍存活（用于避免误删并发构建中的临时包）。"""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _cleanup_stale_tmp() -> None:
+    """删除**已退出进程**遗留的临时包、wheels 快照与下载 staging 目录。
+
+    构建异常（wheels 下载失败/磁盘满/进程被杀）可能在缓存目录留下临时文件。进程被
+    强杀时 staging 目录（``.stage.`` / ``.grape-stage.``）同样会残留，故一并回收。
+    构建重活已移到跨进程锁之外，同一进程的多个线程会并行写各自的
+    `tmp.<pid>.<thread>`；因此这里按文件名里的**首段 pid** 判存活，存活进程（含
+    本进程其它线程）正在写的临时包一律不删——否则会截断并发构建（与 79MB 坏包
+    事故同一失效面）。
     """
     try:
         names = os.listdir(CACHE_DIR)
     except OSError:
         return
-    prefix = os.path.basename(f"{PKG_PATH}.tmp.")
-    keep = f"{PKG_PATH}.tmp.{os.getpid()}"
+    prefixes = (
+        os.path.basename(f"{PKG_PATH}.tmp."),
+        os.path.basename(f"{WHEELS_DIR}.snap."),
+        os.path.basename(f"{WHEELS_DIR}.stage."),
+        os.path.basename(f"{WHEELS_DIR}.grape-stage."),
+    )
     for name in names:
-        if not name.startswith(prefix):
+        prefix = next((p for p in prefixes if name.startswith(p)), None)
+        if prefix is None:
             continue
         path = os.path.join(CACHE_DIR, name)
-        if path == keep:
+        try:
+            pid = int(name[len(prefix):].split(".", 1)[0])
+        except ValueError:
+            pid = 0
+        if _pid_alive(pid):
             continue
         try:
-            os.remove(path)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
         except OSError:
             pass
 
@@ -273,18 +519,27 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
 
 
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
+    """准备 grape-cli wheel（见 ``_ensure_grape_cli_wheel_impl``；非破坏性原子写入）。"""
+    return _ensure_grape_cli_wheel_impl(whl_dir)
+
+
+def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
     """把 grape-cli 构建成 wheel 放入 wheels/（离线随包安装）。
 
     - wheels/ 已含 `grape-*.whl` **且** `.grape-cli-built` 标记存在 → 跳过
       （标记证明该 wheel 是本进程构建的当前快照）；
-    - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），清掉旧 grape-*.whl（#896：
-      陈旧 wheel 缓存一旦过期永远过期——同文件名 pip wheel 报错、pip install
-      同版本号不重解压，缺 GRAPE_AUTH_FILE 的旧 CLI 随包下发永不自愈），
-      `pip wheel` 产出到 wheels/ 并写标记；
+    - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），`pip wheel` 产出到本次调用
+      私有的 staging 目录，再逐文件 ``os.replace`` 到 wheels/。**不删除**其它构建
+      正在读/快照的旧 grape wheel：同名覆盖即可自愈（#896 的同名陈旧 wheel 被新
+      内容替换；旧版本由 ``_recycle_superseded_wheels`` 同标签回收，快照侧对回收
+      后的 ENOENT 补链同组当前最高版本，不会丢 grape-cli wheel）；
     - 失败仅告警：安装侧回退在线（现状兜底，不影响包构建）。
     """
     marker = os.path.join(whl_dir, ".grape-cli-built")
-    have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
+    try:
+        have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
+    except OSError:
+        have = False
     if have and os.path.isfile(marker):
         return whl_dir
     src = os.path.join(CACHE_DIR, "grape-cli-src")
@@ -298,20 +553,19 @@ def _ensure_grape_cli_wheel(whl_dir: str) -> str:
                 _git_retry(["-C", src, "pull", "--ff-only"])
             except Exception:
                 pass  # 更新失败用已有缓存
-        # 重建前先清旧 grape-*.whl（#896）：陈旧 wheel（内容与远端 HEAD 不一致）
-        # 留在 wheels/ 会随包下发并骗过安装端版本判断，不允许存活。
-        # 删除失败仅告警不中断（占用等场景），由后续构建重试收敛。
-        for f in os.listdir(whl_dir):
-            if f.startswith("grape-") and f.endswith(".whl"):
-                try:
-                    os.remove(os.path.join(whl_dir, f))
-                except Exception as e:
-                    log.warning(f"worker_package: failed to remove stale grape wheel {f}: {e}")
-        subprocess.run(
-            [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", src,
-             "--no-deps", "-w", whl_dir],
-            check=True, capture_output=True, text=True, timeout=600,
-        )
+        # 先构建到私有 staging，再原子写入 wheels/（见函数 docstring）。
+        stage = f"{whl_dir}.grape-stage.{os.getpid()}.{threading.get_ident()}"
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, exist_ok=True)
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", src,
+                 "--no-deps", "-w", stage],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            _promote_wheels(stage, whl_dir)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
         with open(marker, "w", encoding="utf-8") as f:
             f.write("built")
         log.info(f"worker_package: grape-cli wheel built into {whl_dir}")
@@ -724,24 +978,148 @@ def _dep_base_name(dep: str) -> str:
     return base.replace("-", "_").replace(".", "_")
 
 
-def _missing_dep_wheels(whl_dir: str) -> list[str]:
-    """校验 wheels 目录覆盖 WORKER_DEPS 每个顶层依赖（至少一个同名 wheel），返回缺失清单。
+_SPEC_RE = re.compile(r"(>=|<=|==|!=|~=|<|>)\s*([0-9][0-9A-Za-z.*+-]*)")
 
-    覆盖两类静默缺口：
-    - 升级窗口期旧进程污染的缓存（marker 键与下载集合失配）；
-    - pip download 单次失败只告警不阻断（_pip_download_wheels 设计如此），
-      依赖缺失无任何硬信号，离线安装端才发现（那时已晚）。
+
+def _version_tuple(text: str) -> tuple[int, ...]:
+    """把版本串解析成可比较的整数元组（逐段取前导数字，遇非数字段即止）。
+
+    只服务于 ``WORKER_DEPS`` 的数值约束比对（如 ``>=42``、``<0.18``），不追求完整
+    PEP 440 预发布/本地版本语义——依赖清单本身只用这些简单比较符。
     """
+    out: list[int] = []
+    for seg in re.split(r"[.\-+]", text):
+        m = re.match(r"\d+", seg)
+        if not m:
+            break
+        out.append(int(m.group()))
+    return tuple(out)
+
+
+def _wheel_version(whl_name: str) -> tuple[int, ...] | None:
+    """wheel 文件名（``{dist}-{ver}-...whl``）解析出发布版本元组；解析不出返回 None。"""
+    parts = whl_name[:-4].split("-")
+    if len(parts) < 2:
+        return None
+    ver = _version_tuple(parts[1])
+    return ver or None
+
+
+def _wheel_satisfies_dep(whl_name: str, dep: str) -> bool:
+    """wheel 的发布版本是否满足依赖声明 ``dep`` 的版本约束。
+
+    ``_missing_dep_wheels`` 曾只比 dist 基名，依赖版本上调且新版本下载失败时，上一代
+    同名 wheel 让缺口告警消失，包内留下旧依赖。这里按无版本约束（无比较符）/全部
+    比较符逐一比对；解析不出版本或未知比较符时不误判缺口放大。
+    """
+    specs = _SPEC_RE.findall(dep)
+    if not specs:
+        return True
+    ver = _wheel_version(whl_name)
+    if ver is None:
+        return False
+    for op, target in specs:
+        tgt = _version_tuple(target)
+        if not tgt:
+            continue
+        if op == ">=" and not ver >= tgt:
+            return False
+        if op == ">" and not ver > tgt:
+            return False
+        if op == "<=" and not ver <= tgt:
+            return False
+        if op == "<" and not ver < tgt:
+            return False
+        if op == "==" and not ver == tgt:
+            return False
+        if op == "!=" and not ver != tgt:
+            return False
+        if op == "~=" and not ver >= tgt:
+            return False
+    return True
+
+
+def _wheel_supports_python(whl_name: str, py_version: str) -> bool:
+    """wheel 的 python/abi 标签是否适配目标 CPython 版本。
+
+    wheel 文件名形如 `{dist}-{ver}-{py}-{abi}-{plat}.whl`。目标版本为空（未知）时
+    不校验，保持旧口径。``py3``/``py312`` 纯 Python 标签按「<= 目标版本」判定（声明的
+    是运行所需的最低 Python）；``abi3`` 稳定 ABI 同理，故 ``cp37-abi3`` 能被
+    ``cp312`` 使用，而 ``cp311-cp311`` 不能——只按 dist 基名或平台标签校验会把后者
+    当成缺口已覆盖，旧版本 wheel 让缺口被下一次缓存命中固化。
+    """
+    if not py_version:
+        return True
+    parts = whl_name[:-4].split("-")
+    if len(parts) < 5:
+        return False
+    py_tag, abi_tag = parts[-3], parts[-2]
     try:
-        names = [f.lower() for f in os.listdir(whl_dir) if f.endswith(".whl")]
+        major_s, minor_s = py_version.split(".")[:2]
+        target = (int(major_s), int(minor_s))
+    except (ValueError, AttributeError):
+        return True
+
+    def _tag_version(tag: str, prefix: str) -> tuple[int, int] | None:
+        num = tag[len(prefix):].rstrip("m")
+        if not num.isdigit():
+            return None
+        if len(num) == 1:
+            return (int(num), 0)
+        return (int(num[0]), int(num[1:]))
+
+    for tag in py_tag.split("."):
+        if tag.startswith("py"):
+            ver = _tag_version(tag, "py")
+            if ver and ver[0] == target[0] and ver <= target:
+                return True
+        elif tag.startswith("cp"):
+            ver = _tag_version(tag, "cp")
+            if not ver:
+                continue
+            if abi_tag == "abi3":
+                if ver[0] == target[0] and ver <= target:
+                    return True
+            elif ver == target:
+                return True
+    return False
+
+
+def _list_wheel_names(whl_dir: str) -> list[str] | None:
+    """目录内 wheel 文件名（小写）；列目录失败返回 None（区别于空目录）。"""
+    try:
+        return [f.lower() for f in os.listdir(whl_dir) if f.endswith(".whl")]
     except Exception:
+        return None
+
+
+def _missing_dep_wheels_from_names(names: list[str] | None,
+                                   py_version: str = "") -> list[str]:
+    """按已列举的 wheel 文件名计算依赖缺口；``names is None`` 表示目录不可读。"""
+    if names is None:
         return list(WORKER_DEPS)
     missing = []
     for dep in WORKER_DEPS:
         base = _dep_base_name(dep)
-        if not any(n.startswith(base + "-") for n in names):
+        if not any(n.startswith(base + "-") and _wheel_supports_python(n, py_version)
+                   and _wheel_satisfies_dep(n, dep) for n in names):
             missing.append(dep)
     return missing
+
+
+def _missing_dep_wheels(whl_dir: str, py_version: str = "") -> list[str]:
+    """校验 wheels 目录覆盖 WORKER_DEPS 每个顶层依赖在目标 Python 版本下有 wheel。
+
+    覆盖三类静默缺口：
+    - 升级窗口期旧进程污染的缓存（marker 键与下载集合失配）；
+    - pip download 单次失败只告警不阻断（_pip_download_wheels 设计如此），
+      依赖缺失无任何硬信号，离线安装端才发现（那时已晚）；
+    - 同名依赖只留了**目标 Python 版本不兼容**的旧 wheel（cp311 之于 cp312），
+      基名/平台标签都像覆盖了，离线端才会发现装不上；
+    - 同名依赖只留了**不满足声明版本约束**的旧 wheel（如 ``pyyaml>=6.0`` 只剩
+      5.x），依赖上调后下载失败时缺口告警消失，包内固化旧依赖。
+    """
+    return _missing_dep_wheels_from_names(_list_wheel_names(whl_dir), py_version)
 
 
 def _wheel_supports_platform(whl_name: str, platform: str) -> bool:
@@ -757,13 +1135,14 @@ def _wheel_supports_platform(whl_name: str, platform: str) -> bool:
     return "any" in tags or platform in tags
 
 
-def _missing_platform_wheels(whl_dir: str) -> list[str]:
-    """按 WHEEL_PLATFORMS 矩阵校验每个依赖是否有该平台可用的 wheel，返回缺口清单。
+def _missing_platform_wheels(whl_dir: str, py_version: str = "") -> list[str]:
+    """按 WHEEL_PLATFORMS 矩阵校验每个依赖在目标 Python 版本下有该平台 wheel。
 
     基名存在 ≠ 平台可用：pyyaml 这类带 C 扩展的包，若目标 Python 版本没有
     win_amd64 wheel，`_missing_dep_wheels` 的基名校验会通过，Windows 离线装机却在
     `pip install --no-index` 时找不到可用 wheel（Issue #3874 审查建议）。
-    纯 Python wheel（`*-none-any.whl`）视为覆盖全部平台。
+    纯 Python wheel（`*-none-any.whl`）视为覆盖全部平台。平台之外还要求 python/abi
+    标签适配目标版本、版本满足依赖声明，避免旧版本同名 wheel 冒充覆盖。
     """
     labels = {plat: label for plat, label in WHEEL_PLATFORMS}
     try:
@@ -774,16 +1153,18 @@ def _missing_platform_wheels(whl_dir: str) -> list[str]:
     missing = []
     for dep in WORKER_DEPS:
         base = _dep_base_name(dep)
-        dep_wheels = [w for w in wheels if w.startswith(base + "-")]
+        dep_wheels = [w for w in wheels if w.startswith(base + "-")
+                      and _wheel_supports_python(w, py_version)
+                      and _wheel_satisfies_dep(w, dep)]
         for plat, label in labels.items():
             if not any(_wheel_supports_platform(w, plat) for w in dep_wheels):
                 missing.append(f"{base}[{label}]")
     return missing
 
 
-def _log_platform_wheel_gaps() -> None:
+def _log_platform_wheel_gaps(py_version: str = "") -> None:
     """告警形式记录平台 wheel 缺口（缺失平台离线安装会回退在线）。"""
-    gaps = _missing_platform_wheels(WHEELS_DIR)
+    gaps = _missing_platform_wheels(WHEELS_DIR, py_version)
     if gaps:
         log.warning(
             f"worker_package: bundled wheels lack platform coverage for {gaps}; "
@@ -861,6 +1242,11 @@ def _wheels_cache_key(py_version: str) -> str:
 
 
 def _ensure_wheels(py_version: str = "") -> str:
+    """准备依赖 wheels（见 ``_ensure_wheels_impl``；非破坏性原子写入）。"""
+    return _ensure_wheels_impl(py_version)
+
+
+def _ensure_wheels_impl(py_version: str = "") -> str:
     """按平台矩阵下载 worker 依赖 wheels 到缓存目录（多平台预置），返回目录。
 
     - 按 WHEEL_PLATFORMS 矩阵为每个平台各下载一份 wheels（linux x86_64 /
@@ -871,10 +1257,17 @@ def _ensure_wheels(py_version: str = "") -> str:
     - py_version 指定目标 Python 版本（与包内 bundle python 匹配）；为空则按
       当前解释器（构建机）版本；
     - 矩阵外平台（macOS/其他架构）或 Python 版本不匹配时安装端回退在线。
+
+    下载走本次调用私有的 staging 目录，再逐文件 ``os.replace`` 到 WHEELS_DIR
+    （``_promote_wheels``），只回收同标签组内被更高版本取代的旧 ``.whl``。这样并发
+    的准备/打包不会互相删掉对方刚拿到的 wheel：构建端任一时刻抓到的快照都是完整
+    集合，不再可能随包下发缺 grape-cli 或依赖 wheel 的包。跨 Python 版本/ABI/平台
+    的 wheel 保留给对应构建，目标版本的完备性由 ``_missing_dep_wheels`` 判定。
     """
     os.makedirs(WHEELS_DIR, exist_ok=True)
     marker = os.path.join(WHEELS_DIR, ".req-hash")
     cur = _wheels_cache_key(py_version)
+    dl_py = py_version or f"{sys.version_info.major}.{sys.version_info.minor}"
     old = ""
     try:
         old = open(marker, encoding="utf-8").read().strip()
@@ -883,48 +1276,50 @@ def _ensure_wheels(py_version: str = "") -> str:
     has_whl = any(f.endswith(".whl") for f in os.listdir(WHEELS_DIR))
     if cur == old and has_whl:
         # 完备性校验（第二道防线）：marker 命中但依赖 wheel 缺失（旧进程污染 /
-        # 下载静默失败）→ 缓存视为失效，走下方重下路径自愈
-        _missing = _missing_dep_wheels(WHEELS_DIR)
+        # 下载静默失败 / 只剩跨版本旧 wheel）→ 缓存视为失效，走下方重下路径自愈
+        _missing = _missing_dep_wheels(WHEELS_DIR, dl_py)
         if not _missing:
             # 平台覆盖第三道防线：基名齐全但目标平台无可用 wheel（如 pyyaml 缺
             # win_amd64）只告警不重下——重下拿不到同样结果，会每次全量重试。
-            _log_platform_wheel_gaps()
+            _log_platform_wheel_gaps(dl_py)
             return WHEELS_DIR
         log.warning(
             f"worker_package: wheels cache hit but missing dep wheels "
             f"{_missing}, redownloading (stale cache would break offline install)")
         cur = ""  # 使 marker 比对失效，落进重下逻辑
-    dl_py = py_version or f"{sys.version_info.major}.{sys.version_info.minor}"
     log.info(
         f"worker_package: downloading wheels for platforms "
         f"{[label for _, label in WHEEL_PLATFORMS]} (py={dl_py}, index={PIP_INDEX})"
     )
-    for f in os.listdir(WHEELS_DIR):
-        if f.endswith(".whl"):
-            try:
-                os.remove(os.path.join(WHEELS_DIR, f))
-            except Exception:
-                pass
-    for plat, label in WHEEL_PLATFORMS:
-        rc = _pip_download_wheels(WHEELS_DIR, ["--platform", plat], dl_py)
-        if rc == 0:
-            log.info(f"worker_package: wheels ready for {label}")
-        else:
-            log.warning(f"worker_package: wheels download failed for {label} (install side will fall back online)")
-    # 非 PyPI 依赖（devbox-sdk）：git 源构建 wheel（py3-none-any，一次覆盖全平台）
-    _build_local_wheel_git(WHEELS_DIR)
+    stage = f"{WHEELS_DIR}.stage.{os.getpid()}.{threading.get_ident()}"
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, exist_ok=True)
+    try:
+        for plat, label in WHEEL_PLATFORMS:
+            rc = _pip_download_wheels(stage, ["--platform", plat], dl_py)
+            if rc == 0:
+                log.info(f"worker_package: wheels ready for {label}")
+            else:
+                log.warning(f"worker_package: wheels download failed for {label} (install side will fall back online)")
+        # 非 PyPI 依赖（devbox-sdk）：git 源构建 wheel（py3-none-any，一次覆盖全平台）
+        _build_local_wheel_git(stage)
+        _promote_wheels(stage, WHEELS_DIR, dl_py)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     # 下载后完备性校验：缺失项硬告警（此前 pip download 失败完全静默，只在
-    # 离线安装端爆雷）。缺失仍写 marker 防每次全量重试，但告警留痕可发现。
-    _missing = _missing_dep_wheels(WHEELS_DIR)
+    # 离线安装端爆雷）。缺失仍写 marker 防每次全量重试，但告警留痕可发现；
+    # 跨版本旧 wheel 不再由 promote 删除（避免打断并发构建），目标版本缺 wheel 由
+    # _missing_dep_wheels 的版本/标签校验判定，下次命中据此重下。
+    _missing = _missing_dep_wheels(WHEELS_DIR, dl_py)
     if _missing:
         log.error(
             f"worker_package: wheels incomplete after download, missing deps: "
             f"{_missing} (offline installs of these will fall back online; "
             f"check PIP_INDEX={PIP_INDEX} reachability)")
     else:
-        # 基名齐全后补一层平台标签校验：pyyaml 等 C 扩展包缺 win_amd64 wheel 时
+        # 基名齐全后补一层平台/版本标签校验：pyyaml 等 C 扩展包缺 win_amd64 wheel 时
         # 基名校验通过、Windows 离线装机才暴露（Issue #3874 审查建议）。
-        _log_platform_wheel_gaps()
+        _log_platform_wheel_gaps(dl_py)
     with open(marker, "w", encoding="utf-8") as f:
         # heal 路径 cur 被置空仅为绕过短路；写 marker 一律写当前完整键——
         # 自愈成功后的下一次调用应命中短路，不再多一次全量重下（架构守护观察1）
@@ -1150,145 +1545,264 @@ def assert_worker_import_coverage(manifest=None) -> None:
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
 
 
+def _cache_is_current() -> bool:
+    """缓存包与其 VERSION 戳是否可用于当前代码版本（命中即可直接复用）。
+
+    第二道防线：缓存记录虽匹配，但包内 VERSION 戳可能是升级窗口期旧进程打出的
+    旧值（见 ``_cached_pkg_code_version`` 事故复盘）——不一致即判定失效并重建。
+    """
+    try:
+        with open(VERSION_PATH, encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        cur = ""
+    if not (os.path.isfile(PKG_PATH) and cur == package_version()):
+        return False
+    _stamp = _cached_pkg_code_version()
+    # 空戳 = 读包失败/无包，无法证明包内容与当前代码一致，不得复用；与提交阶段
+    # ``_cache_usable_cheap`` 同口径 fail-closed（``bool(stamp) and stamp == code``）。
+    _code = _compute_worker_code_version()
+    if not _stamp or _stamp != _code:
+        log.warning(
+            f"worker_package: cached package stamp mismatch "
+            f"(pkg={_stamp!r}, code={_code}), rebuilding"
+        )
+        return False
+    return True
+
+
+def _pkg_file_token(path: str):
+    """缓存包文件身份令牌 ``(st_dev, st_ino, st_size, st_mtime_ns)``；stat 失败返回 None。
+
+    锁外取包内戳时一并取此令牌，锁内重新 stat 比对：只有「将返回的 ``PKG_PATH`` 仍是
+    取戳时的那个文件」时，锁外读到的戳才能代表锁内现状（见 ``_cache_usable_cheap``）。
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _cache_usable_cheap(ver: str, code_ver: str, pkg_stamp: str, pkg_token=None) -> bool:
+    """提交阶段（短锁内）的缓存复核：只比文件与**预先读好**的指纹，不再起 git/解包。
+
+    ``ver`` / ``code_ver`` 在锁外算好，``pkg_stamp`` 是进锁前读到的包内 VERSION 戳，
+    ``pkg_token`` 是同一时刻 ``PKG_PATH`` 的文件身份令牌。锁内只做 ``VERSION_PATH``
+    文本比对、PKG 存在性检查与文件身份复核。旧实现锁内调 ``_cache_is_current`` 会
+    重跑 ``package_version``（可能起 git 子进程）并解压整个 gzip 包读 VERSION——把
+    并发构建重新串行化，与「锁内只复核/替换」的目标相反。
+
+    文件身份令牌不复核会留下 TOCTOU：取戳后、抢锁前另一进程把 ``PKG_PATH`` 换成包内
+    戳不同的包并写入相同 ``ver``，本线程会误判命中、返回对方的包并删掉自己刚构建的
+    产物。令牌不一致即视为未命中，交给调用方原子覆盖。
+    """
+    try:
+        with open(VERSION_PATH, encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        cur = ""
+    if not (os.path.isfile(PKG_PATH) and cur == ver):
+        return False
+    # 空戳 = 读包失败/无包，无法证明包内容与本次代码一致，不得复用；此时用自己的
+    # tmp 原子覆盖（包已构建完成，无需再解压复核），否则会把刚构建、自校验一致的
+    # 包删掉、换回一个无法验证代码/依赖指纹的旧包。
+    if not pkg_stamp or pkg_stamp != code_ver:
+        return False
+    if pkg_token is None or _pkg_file_token(PKG_PATH) != pkg_token:
+        return False
+    return True
+
+
+def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
+                       py_version: str) -> tuple[list[str], list[str]]:
+    """把快照相对共享 wheel 目录的依赖缺口分成两类。
+
+    返回 ``(lost, unavailable)``：``lost`` 是共享目录仍有、快照却缺的依赖——快照
+    期间被并发回收，必须 fail-closed；``unavailable`` 是共享目录本身就没有的依赖
+    ——沿用降级契约，由安装端在线兜底。每个目录只列举一次，两大类共用各自的那份
+    列举结果，不再为两类判定重复列目录；快照与共享目录仍是先后两次列举，两侧
+    之间没有原子一致视图。
+    """
+    snap_names = _list_wheel_names(whl_snap)
+    shared_names = _list_wheel_names(whl_dir)
+    snap_missing = set(_missing_dep_wheels_from_names(snap_names, py_version))
+    shared_missing = set(_missing_dep_wheels_from_names(shared_names, py_version))
+    return sorted(snap_missing - shared_missing), sorted(snap_missing & shared_missing)
+
+
 def build_package(*, validate_manifest: bool = True) -> str:
     """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
 
     ``validate_manifest``：Issue #4887 打包期导入冒烟是否启用。仅对默认
     ``MANIFEST`` 生效——调用方/测试临时替换为最小清单（如仅 ``pyproject.toml``）
     时不按默认清单校验，避免误伤既有最小包构建用例；需要显式关闭时传 False。
+
+    临界区边界：导入冒烟、解释器/wheel 准备、版本戳计算与整包 gzip 写都是可重入
+    重活，全部在锁外完成；``_build_lock`` + ``_crossproc_lock()`` 只保护
+    「缓存复核 → 原子替换 → 版本戳落盘」这一段短事务。跨进程互斥仍保证同一
+    ``PKG_PATH`` 的最终替换与戳写入串行，不会出现两进程交叉写 gzip 流。
     """
-    with _build_lock, _crossproc_lock():
-        # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
-        if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
-            assert_worker_import_coverage()
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        ver = package_version()
-        cur = ""
-        try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
-                cur = f.read().strip()
-        except Exception:
-            pass
-        if os.path.isfile(PKG_PATH) and cur == ver:
-            # 第二道防线：缓存记录虽匹配，但包内 VERSION 戳可能是升级窗口期
-            # 旧进程打出的旧值（见 _cached_pkg_code_version 事故复盘）——不一致即废弃重建
-            _stamp = _cached_pkg_code_version()
-            if _stamp and _stamp != _compute_worker_code_version():
-                log.warning(
-                    f"worker_package: cached package stamp mismatch "
-                    f"(pkg={_stamp}, code={_compute_worker_code_version()}), rebuilding"
-                )
-            else:
-                return PKG_PATH
-
-        # 重建路径：先确保解释器就绪（可能现场 uv 补齐缺失架构），
-        # 再强制重算版本（force=True 绕过 TTL 缓存，QA R1——_find_pythons 刚补装的
-        # 架构不在缓存指纹里，必须重扫才能保证指纹与包内容一致）
-        pythons = _find_pythons()
-        ver = package_version(force=True)
-
-        # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断
-        tmp = f"{PKG_PATH}.tmp.{os.getpid()}"
-        _cleanup_stale_tmp()
-        members: list = []  # ("arc", bytes) 小文件 / ("arc", path, "path") 大文件流式
-        # 内置 Python>=3.10 standalone（按架构分目录，Issue #515；无则靠系统 Python）
-        # 依赖 wheels：按 bundle python 版本下载（匹配离线安装）；无 bundle 时按构建机。
-        # 多架构版本不一致时取最高版本（双架构通常 uv 同请求安装、版本一致）。
-        py_ver = ""
-        if pythons:
-            import re as _re
-            _vers = []
-            for py_root in pythons.values():
-                _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
-                if _m:
-                    _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
-            if _vers:
-                py_ver = ".".join(str(x) for x in max(_vers))
-        whl_dir = _ensure_wheels(py_ver)
-        _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
-        if pythons:
-            log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
-        else:
-            log.warning("worker_package: no python to bundle (system python required on worker)")
-        try:
-            with tarfile.open(tmp, "w:gz") as tar:
-                # MANIFEST 存在目录/文件重叠（如 src/domains/ 与 src/domains/runtime/engine/），
-                # 按归档名去重，避免同一文件在包内出现两次（SHA256SUMS 校验与安装端解压都需要唯一名）。
-                _seen: set[str] = set()
-
-                def _add(arc: str, fp: str) -> None:
-                    if arc in _seen:
-                        return
-                    _seen.add(arc)
-                    tar.add(fp, arcname=f"grape-worker/{arc}", filter=_tar_filter)
-                    with open(fp, "rb") as fh:
-                        members.append((f"grape-worker/{arc}", fh.read()))
-
-                for item in MANIFEST:
-                    path = os.path.join(ROOT, item)
-                    if not os.path.exists(path):
-                        continue
-                    if os.path.isdir(path):
-                        for root, dirs, files in os.walk(path):
-                            # 与指纹侧同一口径：运行期状态目录/文件不进包（双主 data/ 内容不同会污染包内容）
-                            dirs[:] = [d for d in dirs if d not in _EXCLUDE_DIR_NAMES]
-                            for f in sorted(files):
-                                fp = os.path.join(root, f)
-                                if f.endswith(".pyc") or _is_runtime_state_file(root, f):
-                                    continue
-                                arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
-                                _add(arc, fp)
-                    else:
-                        arc = item.replace(os.sep, "/")
-                        _add(arc, path)
-                # legacy 入口 shim：包内补 src/runtime/*，让旧启动脚本
-                # （`-m src.runtime.agent` / `src.runtime.cloud_worker`）在只剩 canonical
-                # 代码的设备上仍能起来。MANIFEST 不列它（arch 守卫禁止），只在构建期注入。
-                for _arc, _fp in require_legacy_entry_members():
-                    _add(_arc, _fp)
-                # 包内 VERSION 文件写入代码版本（仅 git commit，不含 wheels/python 指纹）
-                # worker 端读此文件与主控 heartbeat 中的 latest_version 对比
-                # 打包路径强制重算（不走 TTL 缓存）：确保版本戳与包内代码一致
-                _code_ver = _compute_worker_code_version()
-                vdata = _code_ver.encode("utf-8")
-                info = tarfile.TarInfo("grape-worker/VERSION")
-                info.size = len(vdata)
-                tar.addfile(info, io.BytesIO(vdata))
-                # wheels 目录（离线依赖）
-                if os.path.isdir(whl_dir):
-                    for f in sorted(os.listdir(whl_dir)):
-                        if not f.endswith(".whl"):
-                            continue
-                        fp = os.path.join(whl_dir, f)
-                        try:
-                            tar.add(fp, arcname=f"grape-worker/wheels/{f}", filter=_tar_filter)
-                            with open(fp, "rb") as fh:
-                                members.append((f"grape-worker/wheels/{f}", fh.read()))
-                        except Exception as e:
-                            log.warning(f"worker_package: add wheel {f} failed: {e}")
-                # 内置 Python 解释器（按架构分目录 python-<arch>/，standalone 免编译；
-                # 含 python 可执行 + stdlib + libpython.so；install-worker.sh 按 uname -m 选目录）
-                for arch in sorted(pythons):
-                    py_root = pythons[arch]
-                    for r in _python_subset_entries(py_root):
-                        fp = os.path.join(py_root, r)
-                        arc = f"grape-worker/python-{arch}/{r}"
-                        try:
-                            tar.add(fp, arcname=arc, filter=_tar_filter)
-                            if os.path.isfile(fp) and not os.path.islink(fp):
-                                with open(fp, "rb") as fh:
-                                    members.append((arc, fh.read()))
-                        except Exception as e:
-                            log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
-                _write_sha256sums(tar, members)
-            os.replace(tmp, PKG_PATH)
-        except BaseException:
-            # 构建失败/中断时清掉本次临时包，避免残留半截 gzip 污染缓存目录
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-        with open(VERSION_PATH, "w", encoding="utf-8") as f:
-            f.write(ver)
+    # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
+    if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
+        assert_worker_import_coverage()
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    if _cache_is_current():
         return PKG_PATH
+
+    # 重建路径：先确保解释器就绪（可能现场 uv 补齐缺失架构），
+    # 再强制重算版本（force=True 绕过 TTL 缓存，QA R1——_find_pythons 刚补装的
+    # 架构不在缓存指纹里，必须重扫才能保证指纹与包内容一致）
+    pythons = _find_pythons()
+    ver = package_version(force=True)
+    # 包内代码戳（与包内 VERSION 同源）锁外先算好：打包写入与提交阶段复核共用，
+    # 避免提交阶段在锁内重算 manifest 指纹。
+    code_ver = _compute_worker_code_version()
+
+    # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断。
+    # 同进程也可能多线程并发 build（routes/runtime.py 允许并发），只带 pid 会让两个
+    # 线程写同一 tmp、互相 os.replace 半包，故再带线程标识。
+    tmp = f"{PKG_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+    members: list = []  # ("arc", bytes) 小文件 / ("arc", path, "path") 大文件流式
+    # 内置 Python>=3.10 standalone（按架构分目录，Issue #515；无则靠系统 Python）
+    # 依赖 wheels：按 bundle python 版本下载（匹配离线安装）；无 bundle 时按构建机。
+    # 多架构版本不一致时取最高版本（双架构通常 uv 同请求安装、版本一致）。
+    py_ver = ""
+    if pythons:
+        import re as _re
+        _vers = []
+        for py_root in pythons.values():
+            _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
+            if _m:
+                _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
+        if _vers:
+            py_ver = ".".join(str(x) for x in max(_vers))
+    whl_dir = _ensure_wheels(py_ver)
+    _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
+    # 构建端读 wheels 用私有快照：准备阶段 staging → os.replace 原子写入，仅同标签回收
+    # 被更高版本取代的旧 wheel。快照硬链接固定完整文件 inode；并发回收使旧目录项 ENOENT
+    # 时补链同组最高版本，故快照/包不会缺 grape-cli 或依赖 wheel。
+    whl_snap, _whl_missing = _snapshot_wheels(whl_dir, py_ver)
+    # _whl_missing 只统计 link/copy 失败；缓存本身缺依赖时为空，仅按它会静默打包缺
+    # 依赖的包（C-2）。两类缺口分开处理：并发回收丢掉的 wheel 必须 fail-closed，共享
+    # 缓存原本就没有的依赖维持降级（出包，安装端在线兜底），否则会把降级态反转成硬失败。
+    _whl_lost_deps, _whl_unavailable_deps = _snapshot_dep_gaps(whl_snap, whl_dir, py_ver)
+    if _whl_missing or _whl_lost_deps:
+        # 快照缺 wheel = 本包会缺依赖：放弃构建，绝不把缺 wheel 的包替换进缓存。
+        shutil.rmtree(whl_snap, ignore_errors=True)
+        _missing_all = sorted(set(_whl_missing) | set(_whl_lost_deps))
+        raise RuntimeError(
+            f"worker_package: wheel snapshot incomplete, missing "
+            f"{len(_missing_all)}: {', '.join(_missing_all[:10])}")
+    if _whl_unavailable_deps:
+        # 共享缓存本就没有这些依赖 wheel（PIP_INDEX 不可达/部分下载失败）：照常出包，
+        # 离线端缺的依赖回退在线安装，与 _ensure_wheels_impl 的降级口径一致。
+        log.error(
+            f"worker_package: wheels cache incomplete, missing deps: "
+            f"{_whl_unavailable_deps} (offline installs of these will fall back online)")
+    if pythons:
+        log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
+    else:
+        log.warning("worker_package: no python to bundle (system python required on worker)")
+    try:
+        # 整包 gzip 写是 >1s 级重活，全程在锁外，写到本进程独有的 tmp
+        with tarfile.open(tmp, "w:gz") as tar:
+            # MANIFEST 存在目录/文件重叠（如 src/domains/ 与 src/domains/runtime/engine/），
+            # 按归档名去重，避免同一文件在包内出现两次（SHA256SUMS 校验与安装端解压都需要唯一名）。
+            _seen: set[str] = set()
+
+            def _add(arc: str, fp: str) -> None:
+                if arc in _seen:
+                    return
+                _seen.add(arc)
+                tar.add(fp, arcname=f"grape-worker/{arc}", filter=_tar_filter)
+                with open(fp, "rb") as fh:
+                    members.append((f"grape-worker/{arc}", fh.read()))
+
+            for item in MANIFEST:
+                path = os.path.join(ROOT, item)
+                if not os.path.exists(path):
+                    continue
+                if os.path.isdir(path):
+                    for root, dirs, files in os.walk(path):
+                        # 与指纹侧同一口径：运行期状态目录/文件不进包（双主 data/ 内容不同会污染包内容）
+                        dirs[:] = [d for d in dirs if d not in _EXCLUDE_DIR_NAMES]
+                        for f in sorted(files):
+                            fp = os.path.join(root, f)
+                            if f.endswith(".pyc") or _is_runtime_state_file(root, f):
+                                continue
+                            arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+                            _add(arc, fp)
+                else:
+                    arc = item.replace(os.sep, "/")
+                    _add(arc, path)
+            # legacy 入口 shim：包内补 src/runtime/*，让旧启动脚本
+            # （`-m src.runtime.agent` / `src.runtime.cloud_worker`）在只剩 canonical
+            # 代码的设备上仍能起来。MANIFEST 不列它（arch 守卫禁止），只在构建期注入。
+            for _arc, _fp in require_legacy_entry_members():
+                _add(_arc, _fp)
+            # 包内 VERSION 文件写入代码版本（仅 git commit，不含 wheels/python 指纹）
+            # worker 端读此文件与主控 heartbeat 中的 latest_version 对比
+            # 打包路径强制重算（不走 TTL 缓存）：确保版本戳与包内代码一致
+            vdata = code_ver.encode("utf-8")
+            info = tarfile.TarInfo("grape-worker/VERSION")
+            info.size = len(vdata)
+            tar.addfile(info, io.BytesIO(vdata))
+            # wheels 目录（离线依赖）——读私有快照，不读会被并发准备的共享目录
+            if os.path.isdir(whl_snap):
+                for f in sorted(os.listdir(whl_snap)):
+                    if not f.endswith(".whl"):
+                        continue
+                    fp = os.path.join(whl_snap, f)
+                    try:
+                        tar.add(fp, arcname=f"grape-worker/wheels/{f}", filter=_tar_filter)
+                        with open(fp, "rb") as fh:
+                            members.append((f"grape-worker/wheels/{f}", fh.read()))
+                    except Exception as e:
+                        log.warning(f"worker_package: add wheel {f} failed: {e}")
+            # 内置 Python 解释器（按架构分目录 python-<arch>/，standalone 免编译；
+            # 含 python 可执行 + stdlib + libpython.so；install-worker.sh 按 uname -m 选目录）
+            for arch in sorted(pythons):
+                py_root = pythons[arch]
+                for r in _python_subset_entries(py_root):
+                    fp = os.path.join(py_root, r)
+                    arc = f"grape-worker/python-{arch}/{r}"
+                    try:
+                        tar.add(fp, arcname=arc, filter=_tar_filter)
+                        if os.path.isfile(fp) and not os.path.islink(fp):
+                            with open(fp, "rb") as fh:
+                                members.append((arc, fh.read()))
+                    except Exception as e:
+                        log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
+            _write_sha256sums(tar, members)
+        # 包内 VERSION 戳在锁外读好（解压整包的读，属重活）：锁内只做文件比对。
+        # 一并取 PKG 文件身份令牌，且取戳前后各取一次——取戳期间被并发替换则无法
+        # 证明戳描述的是当前文件，置为未命中（交给锁内原子覆盖）。
+        pkg_token = _pkg_file_token(PKG_PATH)
+        pkg_stamp = _cached_pkg_code_version()
+        if _pkg_file_token(PKG_PATH) != pkg_token:
+            pkg_token, pkg_stamp = None, ""
+        # 提交阶段（短锁）：清理死进程残留 → 便宜复核 → 原子替换 → 版本戳落盘
+        with _build_lock, _crossproc_lock():
+            _cleanup_stale_tmp()
+            if _cache_usable_cheap(ver, code_ver, pkg_stamp, pkg_token):
+                # 另一进程已产出可用同版本包：丢弃本进程 tmp，复用其产物
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return PKG_PATH
+            os.replace(tmp, PKG_PATH)
+            with open(VERSION_PATH, "w", encoding="utf-8") as f:
+                f.write(ver)
+        return PKG_PATH
+    except BaseException:
+        # 构建失败/中断时清掉本次临时包，避免残留半截 gzip 污染缓存目录
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    finally:
+        # 私有 wheels 快照随本次构建结束一并清理（含成功/失败/复用返回路径）
+        shutil.rmtree(whl_snap, ignore_errors=True)

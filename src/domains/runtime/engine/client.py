@@ -8,6 +8,7 @@ from src.domains.runtime.engine.runtime_id_guard import (
 )
 from src.kernel.env_values import env_int
 from src.kernel.sandbox_status_metrics import record_failure as _record_sandbox_status_failure
+from src.kernel.sandbox_orphan import terminal_ack_ok
 
 log = logging.getLogger("devops-bot")
 
@@ -69,9 +70,47 @@ class ReportBatchError(Exception):
         self.text = text
 
 
+class WafBlockedError(ReportBatchError):
+    """CloudWAF 内容拦截（HTTP 418，Issue #6849）。
+
+    与 413 的体量型失败不同：418 命中规则的是内容本身，拆批重发只会让每一半继续
+    命中同一规则。继承 ``ReportBatchError`` 让未适配的 except 分支沿用批次级失败
+    语义，上报主流程不会因新类型中断；降级层据类型改走「不拆批、显式占位」。
+    """
+
+    def __init__(self, status: int = 418, text: str = "", headers=None):
+        super().__init__(status, text)
+        self.headers = dict(headers or {})
+
+
 # Issue #975：4xx 中「非批次级失败」的状态码——已有专属语义（401 凭据吊销 /
-# 404 runtime gone / 408+429 可重试），不得进入 ReportBatchError 拆批降级分支
+# 404 runtime gone / 408+429 可重试），不得进入 ReportBatchError 拆批降级分支。
+# 418（CloudWAF 拦截）走 WafBlockedError 专用分支，同样不进拆批路径。
 NON_BATCH_4XX_STATUSES = (401, 404, 408, 429)
+
+# 418 的定位线索在响应头（WAF 标识 / 命中规则 / 请求号）。只保留白名单键并截断：
+# 响应头由入口侧构造，无选择地落库会给 task_messages 行放大出不受控的体量。
+_WAF_HINT_HEADERS = ("server", "via", "x-request-id")
+_WAF_HINT_HEADER_LIMIT = 6
+
+
+def _waf_hint_headers(resp) -> dict:
+    """提取 418 响应里的 WAF 命中线索头（白名单 + ``x-waf-*`` 前缀，截断）。"""
+    raw = getattr(resp, "headers", None)
+    if not raw:
+        return {}
+    try:
+        items = list(raw.items())
+    except Exception:  # noqa: BLE001 - 头不可枚举时不产生线索，不影响错误语义
+        return {}
+    out = {}
+    for key, value in items:
+        name = str(key).lower()
+        if name in _WAF_HINT_HEADERS or name.startswith("x-waf-"):
+            out[name] = str(value)[:120]
+            if len(out) >= _WAF_HINT_HEADER_LIMIT:
+                break
+    return out
 
 # Issue #5281：一手错误帧上报体量上限。复审 F5：上限之外必须留痕（截断标记/丢弃计数），
 # 否则事件详情看不出「证据被截短」，会把不完整的帧当成完整根因。
@@ -404,8 +443,10 @@ class RuntimeClient:
         _started = _monotonic()
         _budget = _client_retry_budget()
 
-        def _record(status: int, text: str):
+        def _record(status: int, text: str, headers: dict | None = None):
             _err = {"status": status, "text": text}
+            if headers:
+                _err["headers"] = headers
             self.last_http_error = _err
             if error_sink is not None:
                 error_sink.clear()
@@ -439,7 +480,8 @@ class RuntimeClient:
                         raise CredentialRevokedError(path)
                     if resp.status >= 400:
                         txt = (await resp.text())[:200]
-                        _record(resp.status, txt)
+                        _record(resp.status, txt,
+                                _waf_hint_headers(resp) if resp.status == 418 else None)
                         if resp.status == 410:
                             log.info(f"RuntimeClient {method} {path} -> 410 (task terminated): {txt}")
                         else:
@@ -479,16 +521,39 @@ class RuntimeClient:
                 delay = min(delay * 2, 64)
                 attempt += 1
 
+    def _worker_instance_identity(self) -> dict:
+        """Identity this Worker process reports to the server (Issue #6759).
+
+        A credential is shared by every Worker started with the same token; the
+        host + working-directory key lets the server tell those instances apart and
+        name them when they overwrite each other's device/engine registration.
+        """
+        cached = getattr(self, "_worker_instance_identity_cache", None)
+        if cached:
+            return cached
+        try:
+            from src.domains.runtime.engine.worker_instances import local_instance_identity
+            identity = local_instance_identity()
+        except Exception as _e:
+            log.debug(f"worker instance identity unavailable: {_e}")
+            return {}
+        self._worker_instance_identity_cache = identity
+        return identity
+
     async def register(self, runtimes: list[dict], device_name: str = "",
                        cli_version: str = "", local_skills: list[dict] | None = None,
                        provider: str = "") -> tuple[list[int], str]:
         payload = {"device_name": device_name, "cli_version": cli_version,
                    "runtimes": attach_env_visibility(runtimes)}
+        payload.update(self._worker_instance_identity())
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:
             payload["provider"] = provider
         data = await self._request("POST", "/api/runtime/register", payload)
+        for _conflict in ((data or {}).get("instance_conflicts") or []):
+            if isinstance(_conflict, dict) and _conflict.get("message"):
+                log.warning("worker_identity_conflict: " + str(_conflict["message"]))
         if not data:
             return [], ""
         _detail = [r for r in (data.get("runtimes") or []) if isinstance(r, dict)]
@@ -754,6 +819,7 @@ class RuntimeClient:
             return None
         runtime_ids = _valid_ids
         payload = {"runtime_ids": runtime_ids}
+        payload.update(self._worker_instance_identity())
         if log_lines:
             payload["log_lines"] = log_lines
         if metrics:
@@ -909,6 +975,12 @@ class RuntimeClient:
                 _status = _err.get("status") or 0
                 if _status == 410:
                     return None
+                # Issue #6849：418 = CloudWAF 内容拦截。拆批重发会让每一半继续命中
+                # 同一规则，交给降级层「不拆批、显式错误占位」处理，不得当批次级
+                # 4xx 进拆批路径。
+                if _status == 418:
+                    raise WafBlockedError(_status, _err.get("text") or "",
+                                          _err.get("headers") or {})
                 # 4xx 批次级失败（413 payload too large / 400 bad request 等）→ 显式抛错，
                 # 不得返回 {} 冒充成功（原缺陷根因，Issue #975）
                 if 400 <= _status < 500 and _status not in NON_BATCH_4XX_STATUSES:
@@ -954,6 +1026,8 @@ class RuntimeClient:
         # Issue #5281：task_errors 为引擎 turn/stream 级 error 帧（一手失败证据），
         # 服务端据此写 failure_info.message（优先于 result_text 进度叙述）；旧服务端
         # 忽略未知字段，兼容。
+        # Issue #4809：v2 也做业务回执核验——HTTP 200 但 status=error（写库异常）不得当 ack，
+        # 否则补报队列会提前出队 → 终态静默丢失。
         _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
@@ -966,18 +1040,20 @@ class RuntimeClient:
                  # Issue #5370：worker 侧「拒绝写 ∧ 无 git 改动」判定结果；旧服务端
                  # 忽略未知字段，向后兼容。
                  "write_denied": bool(write_denied)}, retries=1)
-            if status == 200:
+            if status == 200 and terminal_ack_ok(data):
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
+            # 200 但业务未确认落地 → 继续走 v1，由 v1 回执核验兜底
             # uid 失效（403 MISMATCH/404）→ 回退 v1 口径（按 runtime_id 归属，语义不丢）
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
+        data = await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
                                    {"result_text": result_text, "exit_code": exit_code,
                                     "session_id": session_id, "work_dir": work_dir,
                                     "engine": engine, "run_token": run_token,
                                     "task_errors": _errs,
                                     "write_denied": bool(write_denied)}, retries=4,
                                    error_sink=error_sink)
+        return data if terminal_ack_ok(data) else None
 
     async def fail(self, task_id: str, error: str, exit_code: int = -1, run_token: str = "",
                    engine_uid: str = "", error_sink: dict | None = None,
@@ -989,6 +1065,7 @@ class RuntimeClient:
         # 服务端回填 task_errors / failure_info；旧服务端忽略未知字段，兼容。
         # Issue #6445：无 assistant 文本的失败没有可读文案承载分类，error 帧随之透传
         # 结构化 error_kind，服务端据此判 provider 空响应恢复。
+        # Issue #4809：v2 业务回执核验（200 + status=error 不得当 ack）。
         _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
@@ -997,15 +1074,16 @@ class RuntimeClient:
                 {"error": error, "exit_code": exit_code, "run_token": run_token,
                  "engine_uid": _uid, "error_code": error_code or "",
                  "task_errors": _errs}, retries=1)
-            if status == 200:
+            if status == 200 and terminal_ack_ok(data):
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
+        data = await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
                                    {"error": error, "exit_code": exit_code, "run_token": run_token,
                                     "error_code": error_code or "",
                                     "task_errors": _errs}, retries=4,
                                    error_sink=error_sink)
+        return data if terminal_ack_ok(data) else None
 
     async def requeue(self, task_id: str, force: bool = False, run_token: str = "",
                       queue_wait: str = ""):

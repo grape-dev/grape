@@ -1,7 +1,7 @@
 {
   "issue": 5993,
   "initial_total": 57,
-  "total": 55,
+  "total": 56,
   "items": [
     "src/api/git_repo_api.py|equality|if card is not None and str(getattr(card, \"dialect\", \"\") or \"\") == \"gitlab\":",
     "src/api/git_repo_api.py|equality|② 卡方言同族（`card.dialect == \"gitlab\"`）——自建实例卡（gitlab-corp 等）走纯配卡",
@@ -57,6 +57,7 @@
     "src/kernel/repo_key.py|equality|path = \"merge_requests\" if _dialect_of(provider) == \"gitlab\" else \"pulls\"",
     "src/kernel/repo_key.py|equality|return bool(card is not None and getattr(card, \"dialect\", \"\") == \"gitlab\")",
     "src/kernel/repo_key.py|equality|seg = \"-/issues\" if _dialect_of(provider) == \"gitlab\" else \"issues\"",
-    "src/kernel/upstream_http.py|equality|allow_redirects = str(getattr(card, \"dialect\", \"\") or \"\") != \"gitlab\""
+    "src/kernel/upstream_http.py|equality|allow_redirects = str(getattr(card, \"dialect\", \"\") or \"\") != \"gitlab\"",
+    "src/domains/mgmt/user/webhook_alignment.py|dialect|if str((cfg or {}).get(\"webhook_dialect\") or \"\") != \"github_web\":"
   ]
 }

@@ -188,6 +188,10 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 // （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
 const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
 
+  // Issue #6765：无 hash 进入工作台默认落需求中心。需要显式落项目场景的入口
+  // （组织仓库 provisioning、仓库切换）各自 nav('dash')，不取默认视图。
+  function _defaultView() { return 'tasks'; }
+
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
   // _replaying: popstate 回放时禁止再次入栈；_histReady: 首个视图用 replaceState，
@@ -541,6 +545,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // 主题不一致），且每次重渲染 destroy+init 会把正在输入的搜索打断。这里沿用在
   // DashboardView 已验收的做法：select 之上放一个输入框，按名称子串过滤选项。
   var _sidebarReposAll = [];
+  // Issue #6687：置顶数量上限（前端限流提示，不改存储/端点；后端无该限制）。
+  // QA B2（Issue #6583）：当前为临时工作值，定案需产品/实测收敛。
+  // 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+  //   1. 取值来源：本批新增（Issue #6687 仓库置顶数量上限），非既有配置迁移
+  //   2. 上游约束：无——仅前端限流提示，后端无该限制，API 写入可绕过
+  //   3. 影响面：单账号置顶仓库数量的前端上限与 app.repo.pin_limit toast 文案
+  //   4. 回退路径：无 env 覆盖——改值须发版
+  //   5. 定案证据：<undecided: 需要置顶数量与用户使用分布实测来收敛上限
+  //      （上限过大侧栏列表拥挤/存储压力，过小限制正常使用）>
+  var _REPO_PIN_LIMIT = 10;  // <undecided: pending-values>
   var _sidebarReposQuery = '';
   var _sidebarProviders = [];       // Issue #5269：来源（gitcode/github/gitee...）多选筛选
   var _repoPickerOpen = false;
@@ -661,10 +675,27 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return _scopedRepoList(repos, ctx);
   }
 
-  // 仓库下拉统一渲染：关注组置顶 → 组织仓库 → 普通仓库按平台分组。
+  // 仓库下拉统一渲染：置顶区 → 组织仓库 → 普通仓库按平台分组。
   function _renderSidebarRepoOptions(repos) {
     _sidebarReposAll = (repos || []).slice();
     return _paintSidebarRepoOptions();
+  }
+
+  // Issue #6687：可见仓库拆成顶部置顶区（收藏项按 favorite_at 倒序）与分组区，两者互斥，
+  // 保证同一仓库只渲染一次（option value 唯一，sel.value 不歧义）。
+  function _partitionSidebarPinned(repos) {
+    var pinned = [];
+    var grouped = [];
+    (repos || []).forEach(function(r) {
+      if (r.is_favorite) pinned.push(r);
+      else grouped.push(r);
+    });
+    pinned.sort(function(a, b) {
+      var ta = String(a.favorite_at || ''), tb = String(b.favorite_at || '');
+      if (ta !== tb) return ta < tb ? 1 : -1;
+      return 0;
+    });
+    return { pinned: pinned, grouped: grouped };
   }
 
   function _paintSidebarRepoOptions(skipSelfHeal) {
@@ -689,28 +720,46 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     repos = _visible;
     var current = currentRepo();
+    // Issue #6687：收藏项独立成顶部「置顶」区（跨组织跨平台），按 favorite_at 倒序；
+    // 分组渲染只取非收藏项，保证同一仓库只出现一次（option value 唯一，sel.value 不歧义）。
+    var _splitPinned = _partitionSidebarPinned(repos);
+    var pinned = _splitPinned.pinned;
+    var grouped = _splitPinned.grouped;
     var orgRepos = [];
     var normal = [];
-    (repos || []).forEach(function(r) {
+    grouped.forEach(function(r) {
       var isOrg = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
       if (isOrg) orgRepos.push(r);
       else normal.push(r);
     });
-    // Issue #4962：关注项**不单独成组**（否则丢了 gitcode/github 的平台分组信息），
-    // 而是在各自分组内置顶：组内关注优先，关注组内按 favorite_at 倒序，其余保持默认顺序
-    //（Array.sort 稳定，所以非关注项相对顺序不变）。
-    var _favFirst = function(a, b) {
-      var fa = !!a.is_favorite, fb = !!b.is_favorite;
-      if (fa !== fb) return fa ? -1 : 1;
-      if (fa && fb) {
-        var ta = String(a.favorite_at || ''), tb = String(b.favorite_at || '');
-        if (ta !== tb) return ta < tb ? 1 : -1;
-      }
-      return 0;
-    };
-    orgRepos.sort(_favFirst);
-    normal.sort(_favFirst);
     var html = '';
+    if (pinned.length) {
+      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.pinned_group') || '置顶') + '">';
+      pinned.forEach(function(r) {
+        var _rkPin = r.repo_key || '';
+        var _valPin = _rkPin || r.full_name;
+        var selected = current &&
+          (String(current.repoKey || '') ? String(current.repoKey) === _rkPin
+                                         : current.fullName === r.full_name) ? ' selected' : '';
+        // 组织项目沿用分组内的匿名口径（组织名 / 组织项目），不暴露具体仓库名。
+        var _isOrgPin = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
+        var _labelPin;
+        if (_isOrgPin) {
+          var _ownerPin = String(r.full_name || '').split('/')[0] || '';
+          var _orgNamePin = String(r.org_name || '').trim();
+          var _prefixPin = _orgNamePin || _ownerPin;
+          _labelPin = _prefixPin
+            ? _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
+            : (I18N.t('app.repo.org_project') || '组织项目');
+        } else {
+          _labelPin = r.full_name;
+        }
+        html += '<option value="' + _escOpt(_valPin) + '"'
+          + (_rkPin ? ' data-rk="' + _escOpt(_rkPin) + '"' : '') + selected + '>'
+          + _escOpt('★ ' + _labelPin) + '</option>';
+      });
+      html += '</optgroup>';
+    }
     if (orgRepos.length) {
       html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织仓库') + '">';
       orgRepos.forEach(function(r) {
@@ -723,7 +772,6 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         var _orgLabel = _prefix
           ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
           : (I18N.t('app.repo.org_project') || '组织项目');
-        if (r.is_favorite) _orgLabel = '★ ' + _orgLabel;
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -755,7 +803,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
                                          : current.fullName === r.full_name) ? ' selected' : '';
         html += '<option value="' + _escOpt(_valOpt) + '"'
           + (_rkOpt ? ' data-rk="' + _escOpt(_rkOpt) + '"' : '') + selected + '>'
-          + _escOpt((r.is_favorite ? '★ ' : '') + r.full_name) + '</option>';
+          + _escOpt(r.full_name) + '</option>';
       });
       html += '</optgroup>';
     });
@@ -852,6 +900,19 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return (typeof window.platformIcon === 'function') ? window.platformIcon(p, 13) : '';
   }
 
+  // Issue #6687：下拉项右侧置顶开关按 repo_key 回查仓库对象（含 is_favorite/favorite_at）。
+  function _repoOfOptionValue(val) {
+    var v = String(val || '');
+    if (!v) return null;
+    var all = _sidebarReposAll || [];
+    for (var i = 0; i < all.length; i++) {
+      var r = all[i];
+      if (!r) continue;
+      if (String(r.repo_key || '') === v || String(r.full_name || '') === v) return r;
+    }
+    return null;
+  }
+
   function _renderRepoPickerList(sel) {
     var list = $('repoPickerList');
     if (!list || !sel) return;
@@ -865,10 +926,26 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var isAdd = v === '__add__';
       var icon = isAdd ? '' : _repoIconOfValue(v);
       var cls = 'sb-repoopt' + (isAdd ? ' sb-repoopt-add' : '') + (o.selected ? ' is-selected' : '');
-      return '<button type="button" class="' + cls + '" data-val="' + _escOpt(v)
+      // Issue #6687：项内置顶/取消入口——独立按钮，onclick 阻断冒泡，不触发 pickSidebarRepo 切仓。
+      var rec = isAdd ? null : _repoOfOptionValue(v);
+      var pinHtml = '';
+      if (rec && rec.repo_key) {
+        var fav = !!rec.is_favorite;
+        var pinTitle = fav ? (I18N.t('app.repo.unpin') || '取消置顶')
+                           : (I18N.t('app.repo.pin') || '置顶');
+        pinHtml = '<button type="button" class="sb-repoopt-pin' + (fav ? ' on' : '')
+          + '" data-rk="' + _escOpt(rec.repo_key) + '"'
+          + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
+          + ' aria-pressed="' + (fav ? 'true' : 'false') + '"'
+          + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
+          + (fav ? '★' : '☆') + '</button>';
+      }
+      return '<div class="sb-repoopt-row">'
+        + '<button type="button" class="' + cls + '" data-val="' + _escOpt(v)
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
-        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>';
+        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
+        + pinHtml + '</div>';
     }
     Array.prototype.forEach.call(sel.children || [], function(child) {
       if (child.tagName === 'OPTGROUP') {
@@ -1041,6 +1118,41 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     _paintSidebarRepoOptions();
   }
 
+  // Issue #6687：下拉项内置顶/取消。复用既有 PUT/DELETE /repos/favorite，
+  // 成功后就地同步仓库的 is_favorite/favorite_at 并重绘；失败提示且不回滚本地状态。
+  function toggleRepoPin(rk, ev) {
+    if (ev) ev.stopPropagation();
+    rk = String(rk || '');
+    if (!rk) return;
+    var repo = null;
+    var all = _sidebarReposAll || [];
+    for (var i = 0; i < all.length; i++) {
+      if (all[i] && String(all[i].repo_key || '') === rk) { repo = all[i]; break; }
+    }
+    if (!repo) return;
+    var next = !repo.is_favorite;
+    if (next) {
+      var favCount = 0;
+      for (var j = 0; j < all.length; j++) {
+        if (all[j] && all[j].is_favorite) favCount += 1;
+      }
+      if (favCount >= _REPO_PIN_LIMIT) {
+        showToast(I18N.t('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT })
+          || ('置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
+        return;
+      }
+    }
+    var url = '/repos/favorite?repo_key=' + encodeURIComponent(rk);
+    var req = next ? API.put(url) : API.del(url);
+    req.then(function (d) {
+      repo.is_favorite = (d && typeof d.is_favorite !== 'undefined') ? !!d.is_favorite : next;
+      repo.favorite_at = (repo.is_favorite && d && d.favorite_at) || '';
+      _paintSidebarRepoOptions();
+    }).catch(function (e) {
+      showToast((I18N.t('app.repo.pin_failed') || '置顶操作失败') + ': ' + errMsg(e));
+    });
+  }
+
   // ── 需求详情深链：/app/<owner>/<repo>/#tasks/<N>（区分仓库）──
   // hash 路由只带视图与参数（#tasks/12），仓库维度放在路径里；解析器见 js/deeplink.js。
   function _appPathCtx() {
@@ -1193,7 +1305,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     _applyAppPathRepo().then(function (hit) {
       const h = window.location.hash || '';
-      if (hit && h.length <= 1) { nav('dash'); return; }
+      if (hit && h.length <= 1) { nav(_defaultView()); return; }
       // 深链指名了仓库却没命中：多半是 boot 早于 token 落地 / 接口抖动（曾表现为
       // 「登录后第一次进 /app/owner/repo 掉回引导页，刷新一次才好」）。再试一次，
       // 仍失败才交给 _restoreNavAfterLogin —— 那里不会再用「未绑定」去夺路径。
@@ -1202,7 +1314,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           _applyAppPathRepo().then(function (hit2) {
             if (hit2) {
               const h2 = window.location.hash || '';
-              if (h2.length <= 1) { nav('dash'); return; }
+              if (h2.length <= 1) { nav(_defaultView()); return; }
             }
             _restoreNavAfterLogin();
             _resumeScenePollAfterLogin();
@@ -1460,11 +1572,13 @@ function loadEngineMeta() {
           nav(view, param, hashOpts);
         }
       } else {
-        nav('dash');
+        // 深链指向仓库维度视图但会话无 currentRepo：交给 nav() 的仓库守卫
+        // 先补默认仓库再落该视图，hash 直达（默认视图只作用于无 hash 入口）。
+        nav(view, param, hashOpts);
       }
     } else if (_appPathCtx() && !currentRepo()) {
-      // 深链仓库没解析出来（同上）：保留 URL，落在 dashboard，刷新/重登后可恢复
-      nav('dash');
+      // 深链仓库没解析出来（同上）：保留 URL，落在默认视图，刷新/重登后可恢复
+      nav(_defaultView());
     } else if (_hasVcsBinding()) {
       // 有仓库平台关系无 hash → 加载仓库列表（纯登录渠道绑定不算关系 → 走引导页）
       loadRepos();
@@ -1474,8 +1588,8 @@ function loadEngineMeta() {
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       goToRepos();
     } else if (currentRepo()) {
-      // 有绑定且有当前仓库 → dashboard
-      nav('dash');
+      // 有绑定且有当前仓库 → 默认视图
+      nav(_defaultView());
     } else {
       // 有绑定且无 hash/仓库/引导需求 → 停留当前视图（显式空分支：语义=无需路由）
     }
@@ -2158,7 +2272,7 @@ function loadEngineMeta() {
     }
     var repo = currentRepo();
     if (repo) {
-      nav('dash');
+      nav(_defaultView());
     } else {
       goToRepos();
     }
@@ -2584,7 +2698,7 @@ function loadEngineMeta() {
         _restored = true;
       }
     }
-    if (!_restored) nav('dash');
+    if (!_restored) nav(_defaultView());
   }
 
   // Issue #4931：把「无 currentRepo 时选中首个托管仓库」收敛为唯一实现。
@@ -2811,6 +2925,13 @@ function loadEngineMeta() {
     if (sel) _selectRepoOption(sel, _rk, _val);
     _updateRepoOrgBadge();
     _updateTbOrgName();
+    // Issue #7037：通知在跑的视图「当前仓库变了」。工作区顶部的「托管凭据未补全」
+    // 提示只在挂载时算一次，切仓后必须重算，否则新仓的提示不会出现、旧仓的提示不会消失。
+    try {
+      window.dispatchEvent(new CustomEvent('grape:repo-change', {
+        detail: { repoKey: _rk, fullName: _val }
+      }));
+    } catch (e) { /* 老浏览器无 CustomEvent：提示晚一次刷新，不影响切换 */ }
     nav('dash');
   }
 
@@ -3944,12 +4065,12 @@ function loadEngineMeta() {
             nav(view, parts[1] ? decodeURIComponent(parts[1]) : undefined,
               parts[2] ? { seq: decodeURIComponent(parts[2]) } : undefined);
           } else if (currentRepo()) {
-            nav('dash');
+            nav(_defaultView());
           } else {
             goToRepos();
           }
         } else if (currentRepo()) {
-          nav('dash');               // 回到入口：有仓库则默认 Dashboard
+          nav(_defaultView());
         } else {
           goToRepos();                                  // 无仓库则回到仓库选择
         }
@@ -4219,7 +4340,10 @@ function openBetaApply() {
           </div>
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_username')}</label>
-            <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+            <div style="display:flex;gap:8px;align-items:stretch">
+              <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_verify_short', '自动回填')}</button>
+            </div>
             <div id="betaAccountHint" style="font-size:11px;margin-top:4px"></div>
           </div>
           <div>
@@ -4360,6 +4484,10 @@ function openBetaApply() {
         <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${I18N.t('app.login.beta_form_submit')}</button>
       </div>`;
     document.body.appendChild(overlay);
+    
+    _baConsumeVerifyParams();
+    _baRestoreVerifyInModal();
+    _baHookVerifyMessage();
     // 注入缺失（非常规入口）时用接口对账一次，回填仍在打开状态的弹窗
     if (!(Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)) {
       API.get('/auth/providers').then(function(d) {
@@ -4734,7 +4862,93 @@ function openBetaApply() {
     });
     return vals;
   }
-  function submitBetaApply() {
+  // Issue #6300 A 档：登录页申请内测弹窗的「自动回填」——当前页跳转 OAuth（mode=verify），
+// 授权后回调 302 回站内（_build_redirect_url 指到 /static-vue/beta-apply，SPA 根承载）；
+// 回页参数存 sessionStorage，openBetaApply 打开弹窗时消费并锁定输入。
+var _baVerifyToken = '';
+
+var _baVerifyMsgHooked = false;
+function _baHookVerifyMessage() {
+  // 只挂一次：监听 oauth-popup-callback.html 中继页的 postMessage（action=verify），
+  // 弹窗授权完成后凭据直达当前弹窗，登录页不跳转、不卸载。
+  if (_baVerifyMsgHooked) return;
+  _baVerifyMsgHooked = true;
+  window.addEventListener('message', function(ev) {
+    if (!ev.origin || ev.origin !== window.location.origin) return;
+    var d = ev.data;
+    if (!d || d.type !== 'oauth_result' || d.action !== 'verify') return;
+    if (!d.success || !d.verify_token) return;
+    try {
+      sessionStorage.setItem('ba_verify_token', d.verify_token);
+      if (d.provider) sessionStorage.setItem('ba_verify_provider', d.provider);
+      if (d.external_login) sessionStorage.setItem('ba_verify_login', d.external_login);
+    } catch (e) {}
+    _baRestoreVerifyInModal();
+  });
+}
+
+function baVerifyAccount() {
+  var type = document.getElementById('betaPlatform').value;
+  if (!type) { showToast(I18N.t('app.login.beta_verify_need_platform', '请先选择平台')); return; }
+  _baHookVerifyMessage();
+  try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
+  // 弹窗授权（popup=true）：回调走中继页 postMessage 回本窗，当前页不动
+  API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify&popup=true').then(function(d) {
+    // 不带 noopener：中继页要用 window.opener.postMessage 回传凭据，
+    // noopener 会把 opener 置 null 导致回填静默失败（named window + 尺寸即可；
+    // 弹窗由中继页 self-close 兜底）。
+    if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
+      'width=520,height=640');
+    else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+  }).catch(function() {
+    showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+  });
+}
+
+function _baConsumeVerifyParams() {
+  // 回页 URL 带 verify_token（登录页/SPA 根落地时）：存 sessionStorage 供弹窗消费，
+  // 清 URL 参数防刷新重复消费。
+  var m = window.location.search.match(/[?&]verify_token=([^&]+)/);
+  if (!m) return;
+  try {
+    sessionStorage.setItem('ba_verify_token', m[1]);
+    var prov = window.location.search.match(/[?&]verify_provider=([^&]+)/);
+    if (prov) sessionStorage.setItem('ba_verify_provider', prov[1]);
+    var login = new URLSearchParams(window.location.search).get('verify_login');
+    if (login) sessionStorage.setItem('ba_verify_login', login);
+  } catch (e) {}
+  try { window.history.replaceState(null, '', window.location.pathname); } catch (e) {}
+}
+
+function _baRestoreVerifyInModal() {
+  // openBetaApply 渲染完弹窗后调用：凭据在 sessionStorage → 回填平台/账号名并锁定。
+  var tok = null, prov = null, login = null;
+  try {
+    tok = sessionStorage.getItem('ba_verify_token');
+    prov = sessionStorage.getItem('ba_verify_provider');
+    login = sessionStorage.getItem('ba_verify_login');
+  } catch (e) {}
+  if (!tok) return;
+  _baVerifyToken = tok;
+  var sel = document.getElementById('betaPlatform');
+  var inp = document.getElementById('betaAccountName');
+  if (!sel || !inp) return;  // 弹窗未开：保留 stash，openBetaApply 时再消费
+  if (prov && sel) { for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === prov) { sel.selectedIndex = i; break; } } }
+  if (inp && login) inp.value = login;
+  if (inp) inp.disabled = true;
+  if (sel) sel.disabled = true;
+  var btn = document.getElementById('betaVerifyBtn');
+  if (btn) btn.style.display = 'none';
+  var hint = document.getElementById('betaAccountHint');
+  if (hint) hint.innerHTML = I18N.t('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
+  try {
+    sessionStorage.removeItem('ba_verify_token');
+    sessionStorage.removeItem('ba_verify_provider');
+    sessionStorage.removeItem('ba_verify_login');
+  } catch (e) {}
+}
+
+function submitBetaApply() {
     var isZh = I18N.getLang() === 'zh';
     var accountType = document.getElementById('betaPlatform').value;
     var accountName = document.getElementById('betaAccountName').value.trim();
@@ -4785,7 +4999,8 @@ function openBetaApply() {
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
       code: _baEmailConfigured === false ? '' : emailCode,
-      identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey
+      identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey,
+      verifyToken: _baVerifyToken || ''
     }).then(function(d) {
       if (d.success) {
         _baSubmitting = false;
@@ -5547,12 +5762,12 @@ function openBetaApply() {
   function showPrompt(opts) {
     var o = opts || {};
     var box = showModal(
-      '<h3>' + (o.title || '') + '</h3>' +
+      '<h3>' + _esc(o.title || '') + '</h3>' +
       '<div class="srow" style="margin-top:12px"><input type="text" id="grapePromptInput" class="kb-input" placeholder="' +
-      (o.placeholder || '') + '" value="' + (o.value || '') + '"></div>' +
+      _esc(o.placeholder || '') + '" value="' + _esc(o.value || '') + '"></div>' +
       '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
-      '<button class="bt bt-o" id="grapePromptCancel">' + (o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
-      '<button class="bt bt-p" id="grapePromptOk">' + (o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
+      '<button class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
+      '<button class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
       '</div>',
       { closeOnOutside: true }
     );
@@ -5920,7 +6135,8 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  _baConsumeVerifyParams();
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

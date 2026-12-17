@@ -10,6 +10,8 @@
 
 import os
 
+import json
+
 import sys
 
 import pytest
@@ -61,6 +63,7 @@ EXPECTED_PUBLIC = {
     "issues_pending-review": ("post", "/api/issues/{issue_id}/pending-review"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
+    "issues_qa-conclusion": ("post", "/api/issues/{issue_id}/qa-conclusion"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
     "a2a_handoff": ("post", "/api/a2a"),
@@ -275,11 +278,14 @@ EXPECTED_PUBLIC = {
     "issues_pipeline_detail": ("get", "/api/issues/{issue_id}/pipeline"),
     "issues_production_release": ("post", "/api/issues/{issue_id}/production-release"),
     "issues_production_release_list": ("get", "/api/issues/{issue_id}/production-release"),
+    "issues_pr_diagnosis": ("get", "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis"),
+    "issues_pr_disposition": ("post", "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition"),
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
     "issues_resume": ("post", "/api/issues/{issue_id}/resume"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
     "issues_workspace_rebuild": ("post", "/api/issues/{issue_id}/workspace/rebuild"),
+    "issues_workspace_repush": ("post", "/api/issues/{issue_id}/workspace/repush"),
     "issues_workspace_reset": ("post", "/api/issues/{issue_id}/workspace/reset"),
     "issues_start": ("post", "/api/issues/{issue_id}/start"),
     "issues_status": ("put", "/api/issues/{issue_id}/status"),
@@ -388,6 +394,7 @@ EXPECTED_PUBLIC = {
     # Issue #5326：引擎级「是否参与广播」开关（同族 tags_set / max_concurrent_set 一并锁契约）
     "runtime_broadcast_set": ("put", "/api/runtime/runtimes/{runtime_id}/broadcast"),
     "runtime_credential_tasks": ("get", "/api/runtime/credentials/{cid}/tasks"),
+    "runtime_credential_worker_instances": ("get", "/api/runtime/credentials/{cid}/worker-instances"),
     "runtime_engine_onboarding": ("get", "/api/runtime/engine-onboarding"),
     "runtime_event_bus": ("get", "/api/runtime/admin/event-bus"),
     "runtime_machine_health": ("get", "/api/runtime/admin/machine-health"),
@@ -426,6 +433,8 @@ EXPECTED_PUBLIC = {
     "issues_terminal_disposition": ("post", "/api/issues/{issue_id}/terminal-disposition"),
     "scenes_tag_suggest": ("get", "/api/scenes/tag-suggest"),
     "scenes_market_categories": ("get", "/api/scenes/market/categories"),
+    "scenes_market_comments_list": ("get", "/api/scenes/market/{market_id}/comments"),
+    "scenes_market_comments_create": ("post", "/api/scenes/market/{market_id}/comments"),
     "scenes_market_create": ("post", "/api/scenes/market"),
     "scenes_market_delete": ("delete", "/api/scenes/market/{market_id}"),
     "scenes_market_detail": ("get", "/api/scenes/market/{market_id}"),
@@ -638,6 +647,15 @@ EXPECTED_PUBLIC = {
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
+    # 内测申请：校验已绑定身份的回显（GET，返回该账号已绑定的 VCS 身份列表）
+    "auth_beta_apply_verified_identities": (
+        "get", "/api/auth/beta-apply/verified-identities"),
+    # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
+    "repos_webhook_rebuild": ("post", "/api/repos/{owner}/{repo_name}/webhook/rebuild"),
+    "repos_webhook_secret_generate": ("post", "/api/repos/{owner}/{repo_name}/webhook/secret"),
+    "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
+    # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
+    "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约
@@ -770,7 +788,9 @@ def test_x_token_scope_consistency():
                     # Issue 状态只读轮询（CLI wait 用）保持 dual
                     "/api/issues/{issue_id}/status": "get",
                     # 意见反馈提交：Agent（tk_）自动反馈场景 → dual
-                    "/api/feedback": "post"}
+                    "/api/feedback": "post",
+                    # Issue #5974：用户凭据或持有 knowledge:write 的 tk_ 均可写（tko_ 按 scope 403）
+                    "/api/knowledge/entry": "post"}
     for path, method in dual_samples.items():
         assert s["paths"][path][method]["x-token-scope"] == "dual",             f"期望 dual: {method} {path}"
 
@@ -783,6 +803,32 @@ def test_x_token_scope_consistency():
                        "/api/repos/{owner}/{repo}/workspace": "get"}
     for path, method in session_samples.items():
         assert (method, path) in actual_session_only,             f"期望 session_only: {method} {path}"
+
+def test_knowledge_entry_scope_matches_committed_contract():
+    """Issue #5974：入仓契约副本的 x-token-scope 必须等于当前代码渲染值。
+
+    `src/api/frontend/shell/openapi.json` 入仓，是部署即用的静态回落
+    （`scripts/release_pack.py` 打进发布包），只会手改而漂移——钉住它。
+    `help/api/openapi.json` 是构建/启动期落盘的规范副本，`.gitignore` 排除且测试期
+    不刷新（`src/api/grape_server.py` 的 test 环境分支），清理过的 checkout 下不存在，
+    因此存在才比对。
+    """
+    rendered = _schema()["paths"]["/api/knowledge/entry"]["post"]["x-token-scope"]
+    # 用户凭据（user_scope）或持有 knowledge:write 的 tk_；tko_ 在依赖处按 scope 403
+    assert rendered == "dual", f"渲染值漂移: {rendered!r}"
+
+    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    copies = ("src/api/frontend/shell/openapi.json", "help/api/openapi.json")
+    for rel in copies:
+        path = os.path.join(root, rel)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            committed = json.load(f)["paths"]["/api/knowledge/entry"]["post"].get("x-token-scope")
+        assert committed == rendered, (
+            f"{rel} 的 x-token-scope={committed!r} 与代码渲染值 {rendered!r} 不一致"
+            f"（跑 scripts/regenerate_openapi.py 重新生成）"
+        )
 
 def _user():
     """创建临时测试账号，返回 (id, username)。

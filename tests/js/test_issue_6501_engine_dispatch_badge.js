@@ -82,7 +82,9 @@ check('中英语言包齐备（原因码文案 + 数值 detail）', () => {
 });
 
 check('i18n cacheVer 棘轮已更新', () => {
-  assert.ok(/__I18N_CACHE_VER__='179'/.test(INDEX));
-});
+  const m = /__I18N_CACHE_VER__\s*=\s*'(\d+)'/.exec(INDEX);
+  assert.ok(m, 'shell/index.html 应有 __I18N_CACHE_VER__');
+  assert.ok(parseInt(m[1], 10) >= 188,
+    '新增语言包词条应 bump cacheVer（当前 ' + m[1] + '）');});
 
 console.log('\n全部通过：' + passed + ' 项检查');

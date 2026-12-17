@@ -529,8 +529,10 @@ class TestTerminalReplay:
     def test_resume_route_wires_replay(self):
         import inspect
         from src.domains.runtime.routes import issues as iss
-        src = inspect.getsource(iss.resume_issue)
-        assert "replay_terminal_comments" in src
+        from src.domains.runtime import issue_resume
+        # 恢复主体在共用 core（评论 /resume 与卡片按钮同实现），端点只做归属校验与 to_thread。
+        assert "issue_resume_core" in inspect.getsource(iss.resume_issue)
+        assert "replay_terminal_comments" in inspect.getsource(issue_resume.issue_resume_core)
         # 派发入口对终态单评论落待补投事件
         from src.domains.runtime.pipeline import event_pipeline
         assert "issue_terminal_pending" in inspect.getsource(event_pipeline.run_pipeline)

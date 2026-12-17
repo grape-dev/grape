@@ -446,11 +446,11 @@
 
     <!-- ═══ 清空对话气泡确认 ═══ -->
     <Teleport to="body">
-      <div v-if="clearConv.open" class="chat-del-overlay" @click.self="clearConv.open = false">
-        <div class="chat-del-pop" :style="clearConv.pos">
+      <div v-if="clearConv.open" class="chat-del-overlay" @click.self="closeClearConv">
+        <div class="chat-del-pop" :class="{ show: clearConv.show }" :style="clearConv.pos">
           <div class="chat-del-title">{{ t('clear_conv_confirm') }}</div>
           <div class="chat-del-btns">
-            <button class="chat-del-cancel" @click="clearConv.open = false">
+            <button class="chat-del-cancel" @click="closeClearConv">
               {{ tc('cancel') }}
             </button>
             <button class="chat-del-ok" @click="doClearConv">{{ tc('confirm') }}</button>
@@ -461,13 +461,13 @@
 
     <!-- ═══ project 级知识删除二次确认 ═══ -->
     <Teleport to="body">
-      <div v-if="projectDel.open" class="chat-del-overlay" @click.self="projectDel.open = false">
-        <div class="chat-del-pop ev__centerpop">
+      <div v-if="projectDel.open" class="chat-del-overlay" @click.self="closeProjectDel">
+        <div class="chat-del-pop ev__centerpop" :class="{ show: projectDel.show }">
           <div class="chat-del-title" style="color: var(--r)">
             {{ t('knowledge_delete_confirm_project') }}
           </div>
           <div class="chat-del-btns">
-            <button class="chat-del-cancel" @click="projectDel.open = false">
+            <button class="chat-del-cancel" @click="closeProjectDel">
               {{ tc('cancel') }}
             </button>
             <button class="chat-del-ok" @click="confirmProjectDelete">{{ tc('confirm') }}</button>
@@ -484,6 +484,8 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } 
 import { createSessionPoller } from '../lib/pollGuard.js'
 // Issue #5415：repo_key 前缀剥离统一走前端唯一入口（与 Pipeline 同口径）
 import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
+import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
 import {
   STAGE_ORDER,
@@ -494,6 +496,7 @@ import {
   stageLabel,
   stageIndexOf,
 } from '../lib/stage-meta.js'
+import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
 
 const G = globalThis
 
@@ -692,8 +695,16 @@ const agentName = computed(() => {
   )
 })
 const backToTask = computed(() => G.window._eventFromTask && G.window._eventFromTask.taskId)
+// 「返回需求详情」打开事件所属 Issue 的具体详情，而不是回落需求列表。
+// PR 等非 Issue 事件解析为空号，保留原返回任务详情行为。
+const eventIssueNum = computed(() => eventIssueNumber(data.value))
 function goBackToTask() {
   const taskId = G.window._eventFromTask && G.window._eventFromTask.taskId
+  const issueNum = eventIssueNum.value
+  if (issueNum && G.window._backToTaskDetail) {
+    G.window._backToTaskDetail(taskId, issueNum, String(data.value.repo_key || ''))
+    return
+  }
   if (taskId && G.window._backToTaskDetail) G.window._backToTaskDetail(taskId)
 }
 
@@ -735,14 +746,7 @@ const issueUrl = computed(() => {
 
 // ── Issue #5415：阶段徽标 / 迷你进度条 / 流水线入口 ──
 const pipelineStage = computed(() => normalizeStage(data.value.agent_type))
-const pipelineIssueNum = computed(() => {
-  const raw = String(data.value.issue_id || '')
-  if (!raw || raw.startsWith('#pr_')) return ''
-  const m = raw.match(/(\d+)/)
-  if (!m) return ''
-  const num = Number(m[1])
-  return num > 0 ? m[1] : ''
-})
+const pipelineIssueNum = computed(() => parseIssueNumber(data.value.issue_id))
 const isPipelineEvent = computed(() => !!pipelineStage.value && !!pipelineIssueNum.value)
 const stageBadgeColor = computed(() => stageColor(pipelineStage.value))
 const stageBadgeLabel = computed(
@@ -883,7 +887,8 @@ const engineText = computed(() => {
   }
   return '<span style="color:var(--t3)">Engine:</span> ' + inner
 })
-// Issue #1255：引擎模型段——后端 engine_model 由 obs_llm_usage 聚合优先，缺失时给统一占位
+// Issue #1255 / #6456：引擎模型段——用量聚合优先；缺失时按后端 engine_model_state
+// 区分「还没采集」与「真的没有」，不再一律「模型未知」。
 function modelSegment(d) {
   if (!d || !d.engine_instance) return ''
   if (d.engine_model)
@@ -894,7 +899,29 @@ function modelSegment(d) {
       esc(d.engine_model) +
       '</b>'
     )
-  return ' · <span class="ts t3">' + esc(t('model_unknown') || '模型未知') + '</span>'
+  const st = d.engine_model_state || ''
+  const label = ' <span style="color:var(--t3)">' + esc(modelText('model', '模型')) + '</span> '
+  const kv = MODEL_STATE_KEYS[st] || MODEL_STATE_KEYS.unknown
+  // unknown 词条本身已含「模型」语义（模型未知/Model unknown），再拼前缀会渲染成「模型 模型未知」。
+  // 空串同样走拼接分支会得到同一结果：滚动升级窗口里后端尚未附 engine_model_state。
+  if (!st || st === 'unknown')
+    return ' ·<span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
+  return ' ·' + label + '<span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
+}
+// 模型段状态 -> (i18n key, 中文兜底) 的单源映射（与后端 model_state.py 的状态集对齐）
+const MODEL_STATE_KEYS = {
+  pending: ['model_pending', '待采集（任务结束后）'],
+  unsupported: ['model_unsupported', '不采集（该引擎无用量）'],
+  interrupted: ['model_interrupted', '未采集（任务未正常结束）'],
+  missing: ['model_missing', '未采集（用量缺失）'],
+  no_model: ['model_no_model', '已采集（缺模型名）'],
+  unknown: ['model_unknown', '未知']
+}
+
+// t() 缺键时回显键名（truthy），`t(k) || 中文` 兜不住——这里把回显当缺失
+function modelText(key, fallback) {
+  const v = t(key)
+  return v && v !== key ? v : fallback
 }
 const durationText = computed(() => {
   const d = data.value
@@ -1661,16 +1688,35 @@ function toggleConvFullscreen() {
 }
 
 // 清空对话
-const clearConv = reactive({ open: false, pos: {} })
+const clearConv = reactive({ open: false, show: false, ready: false, pos: {} })
+let clearConvReadyTimer = 0
 function askClearConv(ev) {
   clearConv.pos = {
     left: Math.min(ev.clientX, G.window.innerWidth - 240) + 'px',
     top: Math.min(ev.clientY + 10, G.window.innerHeight - 140) + 'px',
   }
   clearConv.open = true
+  clearConv.show = false
+  clearConv.ready = false
+  clearTimeout(clearConvReadyTimer)
+  nextTick(function () {
+    G.window.requestAnimationFrame(function () {
+      clearConv.show = true
+      clearConvReadyTimer = setTimeout(function () {
+        clearConv.ready = true
+      }, POPOVER_READY_DELAY_MS)
+    })
+  })
+}
+function closeClearConv() {
+  clearTimeout(clearConvReadyTimer)
+  clearConv.open = false
+  clearConv.show = false
+  clearConv.ready = false
 }
 function doClearConv() {
-  clearConv.open = false
+  if (!clearConv.ready) return
+  closeClearConv()
   const seq = data.value.seq
   G.API.del('/events/' + seq + '/chat')
     .then(function (d) {
@@ -1693,14 +1739,36 @@ function showKnowledgeDetail(scope) {
   knowledgeModal.scope = scope
   knowledgeModal.open = true
 }
-const projectDel = reactive({ open: false, scope: '' })
+const projectDel = reactive({ open: false, show: false, ready: false, scope: '' })
+let projectDelReadyTimer = 0
 function quickDeleteKnowledge(scope) {
-  if (scope === 'project') projectDel.open = true
-  else deleteKnowledge(scope)
+  if (scope === 'project') {
+    projectDel.scope = scope
+    projectDel.open = true
+    projectDel.show = false
+    projectDel.ready = false
+    clearTimeout(projectDelReadyTimer)
+    nextTick(function () {
+      G.window.requestAnimationFrame(function () {
+        projectDel.show = true
+        projectDelReadyTimer = setTimeout(function () {
+          projectDel.ready = true
+        }, POPOVER_READY_DELAY_MS)
+      })
+    })
+  } else deleteKnowledge(scope)
+}
+function closeProjectDel() {
+  clearTimeout(projectDelReadyTimer)
+  projectDel.open = false
+  projectDel.show = false
+  projectDel.ready = false
 }
 function confirmProjectDelete() {
-  projectDel.open = false
-  deleteKnowledge(projectDel.scope)
+  if (!projectDel.ready) return
+  const scope = projectDel.scope
+  closeProjectDel()
+  deleteKnowledge(scope)
 }
 function deleteKnowledge(scope) {
   knowledgeModal.open = false
@@ -2132,8 +2200,24 @@ function fmtTok(v) {
 // Issue #1255：执行模型 + 该任务真实 token 明细（主模型内联 ↑in ↓out，其余模型收成 +N 悬浮）。
 // 与老页 events.js 的 _tlLoadInfo 同口径；Vue 移植时整段丢失，实时日志只剩 CPU/MEM。
 function logModelSegment(info) {
-  if (!info.model)
-    return '🧠 <span style="color:var(--t3)">' + esc(t('model_unknown')) + '</span>'
+  if (!info.model) {
+    // Issue #6456：与事件详情同一状态机——running 是「待采集」，不是「未知」
+    const st = info.model_state || ''
+    const kv = MODEL_STATE_KEYS[st] || MODEL_STATE_KEYS.unknown
+    // unknown 词条本身已含「模型」语义，再拼前缀会渲染成「模型 模型未知」；
+    // 空串（后端未附 model_state）同属缺省，不得拼接。
+    if (!st || st === 'unknown')
+      return (
+        '🧠 <span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
+      )
+    return (
+      '🧠 <span style="color:var(--t3)">' +
+      esc(modelText('model', '模型')) +
+      ' ' +
+      esc(modelText(kv[0], kv[1])) +
+      '</span>'
+    )
+  }
   const ms = Array.isArray(info.models) ? info.models : []
   const top = ms.find(function (m) {
     return m && m.model === info.model
@@ -2512,6 +2596,8 @@ onBeforeUnmount(function () {
   if (convStreamAbort) convStreamAbort.abort()
   stopConvPoll()
   stopConvProgress()
+  clearTimeout(clearConvReadyTimer)
+  clearTimeout(projectDelReadyTimer)
 })
 
 onMounted(function () {
@@ -2676,7 +2762,7 @@ onMounted(function () {
 }
 .ev-arrow {
   font-size: 10px;
-  transition: transform 0.2s;
+  transition: transform var(--popover-ready-delay);
   display: inline-block;
 }
 .ev__arrowOpen {
@@ -3184,6 +3270,5 @@ onMounted(function () {
 .ev__centerpop {
   left: 50% !important;
   top: 50% !important;
-  transform: translate(-50%, -50%);
 }
 </style>

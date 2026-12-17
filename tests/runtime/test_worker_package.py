@@ -8,6 +8,13 @@ except ImportError:  # Python 3.10（pyproject requires-python 下限）无 toml
 
 import pytest
 
+
+def _dep_wheel_version(dep):
+    """给依赖声明造一个满足其 >= 下限（且低于 <上限）的 wheel 版本号。"""
+    m = re.search(r">=\s*([0-9]+(?:\.[0-9]+)*)", dep)
+    ver = m.group(1) if m else "1.0"
+    return ver if "." in ver else ver + ".0"
+
 @pytest.fixture(autouse=True)
 def _clean_pkg_cache(monkeypatch, tmp_path):
     """隔离包缓存到临时目录，避免污染 data/cache。"""
@@ -191,7 +198,7 @@ class TestEnsureWheelsMultiPlatform:
             # 每次下载都产出覆盖 WORKER_DEPS 全部依赖的 wheel（完备性校验口径）
             for dep in wp.WORKER_DEPS:
                 base = wp._dep_base_name(dep)
-                name = f"{base}-1.0-py3-none-any.whl"
+                name = f"{base}-{_dep_wheel_version(dep)}-py3-none-any.whl"
                 with open(os.path.join(dest, name), "w", encoding="utf-8") as f:
                     f.write("dummy")
             return 0
@@ -243,7 +250,7 @@ class TestEnsureWheelsMultiPlatform:
                 return 1  # win_amd64 失败
             os.makedirs(dest, exist_ok=True)
             for dep in wp.WORKER_DEPS:
-                name = f"{wp._dep_base_name(dep)}-1.0-py3-none-any.whl"
+                name = f"{wp._dep_base_name(dep)}-{_dep_wheel_version(dep)}-py3-none-any.whl"
                 with open(os.path.join(dest, name), "w", encoding="utf-8") as f:
                     f.write("dummy")
             return 0
@@ -526,10 +533,12 @@ class TestGrapeCliWheel:
         assert stale.read_text(encoding="utf-8") == "fresh-bytes", \
             "旧 grape wheel 应在重建前被清除，不允许陈旧产物存活"
 
-    def test_stale_wheel_removal_failure_logs_warning_and_continues(self, monkeypatch, tmp_path, caplog):
-        """删除旧 grape wheel 失败 → 记录 warning 且不中断构建（#896 审查意见）。"""
-        import logging
+    def test_rebuild_does_not_remove_shared_wheels(self, monkeypatch, tmp_path):
+        """重建 grape-cli wheel 不得删除共享目录里的旧 wheel（并发快照会丢失该 wheel）。
 
+        准备改为 staging → ``os.replace`` 的非破坏性原子写入后，同名旧 wheel 由新内容
+        覆盖自愈，不再有「先删后建」的空窗。
+        """
         import src.kernel.worker_package as wp
         from types import SimpleNamespace
 
@@ -544,11 +553,11 @@ class TestGrapeCliWheel:
         monkeypatch.setattr(wp, "CACHE_DIR", str(tmp_path))
         monkeypatch.setattr(wp, "_git", lambda *a, **k: None)
         monkeypatch.setattr(wp.subprocess, "run", _fake_run)
-        monkeypatch.setattr(wp.os, "remove", lambda p: (_ for _ in ()).throw(OSError("busy")))
-        with caplog.at_level(logging.WARNING, logger=wp.log.name):
-            wp._ensure_grape_cli_wheel(str(tmp_path))
-        assert any("failed to remove stale grape wheel" in r.message for r in caplog.records), \
-            "删除失败必须 log.warning，不允许静默吞掉"
+        monkeypatch.setattr(
+            wp.os, "remove",
+            lambda p: (_ for _ in ()).throw(AssertionError(f"rebuild removed {p}")))
+        wp._ensure_grape_cli_wheel(str(tmp_path))
+        assert stale.read_text(encoding="utf-8") == "fresh-bytes"
 
 
 class TestInstallEndpoints:

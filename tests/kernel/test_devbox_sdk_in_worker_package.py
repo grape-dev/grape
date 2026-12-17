@@ -34,7 +34,7 @@ class TestDevboxSdkInWorkerPackage:
 
     def test_build_loop_calls_git_wheel_builder(self):
         src = inspect.getsource(wp)
-        assert "_build_local_wheel_git(WHEELS_DIR)" in src, \
+        assert "_build_local_wheel_git(stage)" in src, \
             "wheels 全量重下路径必须调用 _build_local_wheel_git（否则 marker 失效重下后 devbox-sdk 仍缺）"
 
     def test_missing_dep_check_covers_devbox(self):

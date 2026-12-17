@@ -123,6 +123,7 @@ Issue 对象字段：
 | `assignee` | string | 否 | 责任人 GitCode 用户名，默认当前用户 |
 | `scene_id` | string | 否 | 关联场景 ID |
 | `is_subtask_mode` | int | 否 | 0/1 多任务模式 |
+| `pr_intervention` | object | 否 | Issue #6789 介入建单上下文：`pr_number`/`event_seq`/`round`/`failed_version`/`current_version`/`action`/`target`/`acceptance`，缺失轮次/版本返回 400；同 (PR, 失败事件) 已有介入单时复用不重复建单 |
 
 出参：
 
@@ -740,6 +741,7 @@ Issue 对象字段：
 | `assignee` | string | 否 | 责任人 GitCode 用户名，默认当前用户 |
 | `scene_id` | string | 否 | 关联场景 ID |
 | `is_subtask_mode` | int | 否 | 0/1 多任务模式 |
+| `pr_intervention` | object | 否 | Issue #6789 介入建单上下文：`pr_number`/`event_seq`/`round`/`failed_version`/`current_version`/`action`/`target`/`acceptance`，缺失轮次/版本返回 400；同 (PR, 失败事件) 已有介入单时复用不重复建单 |
 
 出参：
 
@@ -1260,3 +1262,49 @@ Issue 对象字段：
 ```json
 {"detail": {"code": 404, "message": "Not Found"}}
 ```
+---
+
+## GET /api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis — PR 失败诊断（只读）
+
+> scope（x-token-scope）：**read**（JWT / `tk_` 会话 token / `grape_` API Key）。
+> Issue #6789：进入「介入解决」时先只读诊断该 PR 订阅失败的事实，不产生任何写入。
+
+`pr_number` 为 PR 订阅伪卡片对应的真实 PR 编号；可选查询参数 `scene_id` 用于多场景消歧
+（同一 PR 有多场景事件时，选中该场景的失败轮次作为诊断对象），`event_seq` 指定具体失败轮次
+（优先于 `scene_id`，与 `failure_events[].seq` 对应；不传则取最新失败轮次），`intervention_issue`
+指定待补关联的介入单号（只读校验归属/办结并带出其最近结论与证据）。
+
+出参：`facts`（PR 状态、失败版本/当前版本及是否变化、失败轮次、原事件 seq、场景、任务是否实际启动、
+可读失败原因、是否已有补验/处置/介入单及其结论证据、未处置失败 seq 列表）、`unknown`（无法核实项，
+只含实际缺失的项）、`summary`（结构化诊断摘要对象：`code/pr_status/task_started/failure_rounds/has_undisposed`，
+前端通过 `pr_intervention.summary_*` i18n 键渲染显示文本）、
+`suggestions`（动作清单：`action/target/scene_id/creates_issue/dispatches/blocked/blocked_reason`，
+`action` 为稳定 code——前端通过 `pr_intervention.action_<code>` i18n 键渲染标签，服务端不发本地化文本）、
+`failure_events`（各失败轮次 seq/状态/原因/是否已处置）、`linked_intervention`（传入 `intervention_issue`
+时返回该单 `issue_number/status/conclusion/evidence`，校验不通过时为 `error`）、`evidence`。
+仅查看/退出不新建需求、不派工。
+PR 状态不可核实时不默认下派补验/排查；仅当 PR 仍开放且失败后无新提交（失败版本与当前 PR 版本一致）
+时才允许重试，已合入/已关闭/版本变化/状态不可核实均阻断对过期版本重派。
+
+---
+
+## POST /api/issues/{owner}/{repo}/pr/{pr_number}/disposition — 登记 PR 失败处置（幂等）
+
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> Issue #6789：负责人对**选定失败事件**登记处置，不重写 `events.status`（原任务仍为 failed）。
+
+请求体：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `event_seq` | int | ✅ | 被处置的失败事件 seq |
+| `action` | string | 否 | 处置动作，当前为 `mark_disposed` |
+| `reason` | string | ✅ | 处置原因 |
+| `evidence` | string | 否 | 证据链接/补验依据 |
+| `scene_id` | string | 否 | 失败事件所属场景（缺省按事件推导） |
+| `intervention_issue` | string | 否 | 补关联已办结但未自动关联的介入单号（须属于本 PR 且已办结，否则 400 拒绝） |
+
+幂等键 `(repo, pr_number, event_seq, actor)`：重复确认不重复落库。补关联只补写空票据：
+该事件已有自动关联的介入单时保留原单号、不覆盖追溯。当该 PR 无其他未处置失败时，
+卡片以独立的「已处置」态移出「失败待处置」，计数同步；原任务仍为 failed，不补记 QA 通过。
+历史仍可查原失败记录。无仓库权限的用户返回 403；写入失败返回 500 且保留待办。

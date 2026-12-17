@@ -21,70 +21,44 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'account-view.js': '75',
-        'agent-view.js': '56',
-        'all-views.css': '210',
+        'all-views.css': '241',
         'api.js': '46',
-        'app.css': '13',
-        'app.js': '353',
+        'app.css': '15',
+        'app.js': '357',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '87',
         'browser-check.js': '1',
-        'chat-view.js': '75',
-        'dashboard-view.js': '169',
         'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '81',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',        'faro.js': '9',
-        'feedback-dialog.js': '50',
         'host-status.js': '1',
-        'im-channel.js': '58',
-    'issues-view.js': '114',        'jquery.min.js': '1',
-        'knowledge-view.js': '49',
-        'login-view.js': '2',
         'marked.min.js': '1',
-        'my-feedback-detail.js': '54',
-        'my-feedback.js': '54',
         'oauth-buttons.js': '2',
-        'observability-view.js': '70',
-        'onboarding-view.js': '14',
-        'organizations.js': '95',
-        'pipeline.js': '64',
         'platform-icons.js': '2',
-        'plugins.js': '73',
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '88',
-        'runtimes-view.js': '121',
-        'sandbox-view.js': '20',
-        'scene-market.js': '76',
-        'skills-view.js': '110',
         'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
     },
     'admin.html': {
         'admin-view.css': '8',
-        'admin-view.js': '74',
         'pwd-blocklist.js': '3',
         'tokens.css': '3',
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '13',
+        'app.css': '15',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
-        'register-view.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '13',
+        'app.css': '15',
         'auth.css': '1',
         'auth.js': '8',
-        'forgot-view.js': '5',
         'pwd-blocklist.js': '3',
     },
 }
@@ -106,12 +80,18 @@ VENDOR = {
 }
 
 REF = re.compile(r"([A-Za-z_.\-/]+\.(?:js|css))\?v=(\d+)(?=[\"'])")
+# viewjs 的 `?v=` 是产物内容摘要（8 位十六进制，可含字母），不进 REF 的数字冻结：
+# 键与产物绑定由 scripts/verify_frontend_release.py 校验，源变则键变由
+# tests/api/test_frontend_bundle_source_ratchet.py 冻结。纯数字摘要会被 REF 误收，故跳过。
+VIEWJS_PREFIX = "/static-vue/viewjs/"
 
 
 def _scan(page: str) -> dict:
     html = (SHELL / page).read_text(encoding="utf-8")
     found = {}
     for mod, ver in REF.findall(html):
+        if mod.startswith(VIEWJS_PREFIX):
+            continue
         name = mod.rsplit("/", 1)[-1]
         found.setdefault(name, set()).add(ver)
     # 同一页面重复引用同一模块却给了两个版本 → 至少一个是错的
@@ -154,11 +134,15 @@ def test_register_and_forgot_agree():
             if reg.get(m) != fgt.get(m) and m not in VENDOR and m not in own}
     assert not diff, f"register/forgot 版本分叉: {diff}"
     # 各自的专属 chunk 必须真实注册（走 Vue 后页面不再是同构复制品）
+    # viewjs 键是产物摘要、不进 _scan，按页面文本直接断言引用在场/互斥。
     for page, chunks in PAGE_OWN_CHUNKS.items():
         other = "forgot.html" if page == "register.html" else "register.html"
+        mine = (SHELL / page).read_text(encoding="utf-8")
+        theirs = (SHELL / other).read_text(encoding="utf-8")
         for chunk in chunks:
-            assert chunk in _scan(page), f"{page} 缺少专属 view chunk {chunk}"
-            assert chunk not in _scan(other), f"{chunk} 不应出现在 {other} 上"
+            assert f"/static-vue/viewjs/{chunk}?v=" in mine, f"{page} 缺少专属 view chunk {chunk}"
+            assert f"/static-vue/viewjs/{chunk}?v=" not in theirs, (
+                f"{chunk} 不应出现在 {other} 上")
 
 
 # —— all-views.css「内容指纹 + 版本」绑定——
@@ -173,7 +157,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('210', '18d4f8bb07eaa02c')
+ALL_VIEWS = ('241', '2fa2845a58265e71')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -197,6 +181,28 @@ def _all_views_fingerprint() -> str:
         h.update(s.read_bytes())
         h.update(b"\0")
     return h.hexdigest()[:16]
+
+
+# app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
+# 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
+# 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
+APP_JS = ('357', 'edf5735dd526951e')
+
+
+def _app_js_fingerprint() -> str:
+    import hashlib
+    return hashlib.sha256((SHELL / "js" / "app.js").read_bytes()).hexdigest()[:16]
+
+
+def test_app_js_content_bound_to_version():
+    href = re.search(r"app\.js\?v=(\d+)", (SHELL / "index.html").read_text(encoding="utf-8"))
+    assert href, "index.html 未以 ?v= 引用 app.js"
+    actual = (href.group(1), _app_js_fingerprint())
+    assert actual == APP_JS, (
+        f"app.js 内容/版本与登记不符：页面 ?v={actual[0]} 指纹={actual[1]}，"
+        f"登记 ?v={APP_JS[0]} 指纹={APP_JS[1]}——改了 shell/js/app.js 就必须 bump "
+        f"index.html 的 app.js?v=，并同步更新本文件 APP_JS 与 FROZEN（同一次提交）"
+    )
 
 
 def test_all_views_css_content_bound_to_version():

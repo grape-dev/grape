@@ -54,6 +54,12 @@ from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITL
 # 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
 _PROGRESS_SOURCE_STATUSES = (
     "active", "processing", "awaiting_input", "pending_review", FAILED_ISSUE_STATUS)
+
+# 用户显式确认完成时可一并收敛的既有状态：可续期集合去掉失败态（与
+# terminal_disposition 的可关闭口径同源），避免调用方各自手写「只补 pending_review」
+# 而漏掉 awaiting_input，留下 status 不收敛、stage 被推进到 done 的错位。
+CONFIRMABLE_ISSUE_STATUSES = tuple(
+    s for s in RESUMABLE_ISSUE_STATUSES if s != FAILED_ISSUE_STATUS)
 _PROGRESS_SOURCE_SQL = ",".join(f"'{s}'" for s in _PROGRESS_SOURCE_STATUSES)
 # 末节点收口（finalize_issue_to_pending_review）来源：不含已在 pending_review 的单。
 _FINALIZE_SOURCE_STATUSES = tuple(
@@ -61,6 +67,11 @@ _FINALIZE_SOURCE_STATUSES = tuple(
 _FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
 # 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
 _ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
+# 待审核通知正文的显示截断点（不是持久化契约：events.result 落库不截断）。取值沿用
+# 仓库对事件摘要类字段的既有口径——`src/domains/runtime/event_store.py` 的
+# `mark_event_superseded` 把事件 `result` 摘要按 200 截（本项目既有记录）。目标渠道卡片
+# 的真实字数限额仍未取证，超长只在此截断并加省略号。
+_FINALIZE_REVIEW_SUMMARY_MAX_CHARS = 200
 # Issue #5304：从常规运行态单源派生，避免 "active"/"processing" 字面量在多处散落。
 # 仅收窄为 active/processing：awaiting_input 表示「等用户输入」，合并事件不得替用户
 # 消化澄清点；纳入会与 #1573「awaiting_input 不恢复、stage 仍推进」契约及 plan.md
@@ -219,6 +230,273 @@ class TaskCloseBody(BaseModel):
     repo_key: str = ""
     issue_number: int | str = 0
 
+# ===== 归属解析缓存（Issue #6125）=====
+# 归因是每条 webhook 的热路径，而 #6125 之前 um 两跳读**整段在 db_lock 临界区内**：
+# 未映射的高频推送方每条事件都在全局锁内往返。现在：
+#   · 读路径（身份域 / um 两跳）**全部在锁外**执行；
+#   · 进程内负缓存（TTL 60s）：同一 (provider, login, repo) 二次 miss 不再读库、不再写台账；
+#   · 进程内正缓存（TTL 300s）：命中结果直接复用（映射变更由认领/回填与 TTL 收敛）。
+# 缓存键是 (provider, login.lower(), repo_key)，不进任何 label（用户名无界基数）。
+# 缓存键必须带 repo_key：bot actor 归属与待认领台账都按仓判定，只用 (provider, login)
+# 会让某仓的 miss 在 TTL 内压掉另一仓的 bot 命中、并漏写该仓台账。
+#: TTL 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺 miss/hit 率与
+#: 「映射变更到必须收敛」的最长可接受时间实测，未测前仅作经验默认值）。
+_ATTRIBUTION_NEG_TTL_SEC = 60.0
+_ATTRIBUTION_POS_TTL_SEC = 300.0
+#: 缓存条目上限（防御：随机登录名噪声打满内存；超限整表清空，语义等价于全过期）
+#: 数值来源：限额类数值，当前仅有防御性经验默认值；实测（进程常驻内存增量 vs
+#: 登录名基数峰值）未定，故按 env 可覆盖，并在 docs/issue-6125/pending-values.md
+#: 登记为 <undecided>——未测前不把它当"最终值"。
+_ATTRIBUTION_CACHE_MAX = max(1, int(os.environ.get("GRAPE_ATTRIBUTION_CACHE_MAX", "4096")))
+_ATTRIBUTION_CACHE_LOCK = threading.Lock()
+_ATTRIBUTION_POS: dict[tuple, tuple] = {}   # key -> (expire_at, uid, outcome)
+_ATTRIBUTION_NEG: dict[tuple, float] = {}   # key -> expire_at
+
+
+def _attribution_cache_key(provider: str, login: str, repo_key: str = "") -> tuple:
+    return (str(provider or "").lower(), str(login or "").strip().lower(),
+            str(repo_key or "").strip().lower())
+
+
+def _attribution_cache_lookup(key: tuple) -> tuple[str, object, str]:
+    """返回 ('pos', uid, outcome) / ('neg', None, 'miss') / ('', None, '')。"""
+    now = time.monotonic()
+    with _ATTRIBUTION_CACHE_LOCK:
+        pos = _ATTRIBUTION_POS.get(key)
+        if pos is not None:
+            if pos[0] > now:
+                return "pos", pos[1], pos[2]
+            _ATTRIBUTION_POS.pop(key, None)
+        neg = _ATTRIBUTION_NEG.get(key)
+        if neg is not None:
+            if neg > now:
+                return "neg", None, "miss"
+            _ATTRIBUTION_NEG.pop(key, None)
+    return "", None, ""
+
+
+def _attribution_cache_store_hit(key: tuple, uid, outcome: str) -> None:
+    now = time.monotonic()
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_NEG.pop(key, None)
+        if len(_ATTRIBUTION_POS) >= _ATTRIBUTION_CACHE_MAX:
+            _ATTRIBUTION_POS.clear()
+        _ATTRIBUTION_POS[key] = (now + _ATTRIBUTION_POS_TTL_SEC, uid, outcome)
+
+
+def _attribution_cache_store_miss(key: tuple) -> None:
+    now = time.monotonic()
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_POS.pop(key, None)
+        if len(_ATTRIBUTION_NEG) >= _ATTRIBUTION_CACHE_MAX:
+            _ATTRIBUTION_NEG.clear()
+        _ATTRIBUTION_NEG[key] = now + _ATTRIBUTION_NEG_TTL_SEC
+
+
+def clear_attribution_cache() -> None:
+    """清空归属解析缓存（测试用；也可在映射/身份批量变更后用于立即收敛）。"""
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_POS.clear()
+        _ATTRIBUTION_NEG.clear()
+
+
+def _attribution_provider(repo_key: str) -> str:
+    """repo_key → provider（parse_repo_key 归一 + 小写口径；解析失败返回空串，不阻断归属）。
+
+    Issue #6126：provider 名大小写差异（如 `GitCode:owner/repo`）此前会让身份域
+    `external_identities.provider` 精确匹配与 um 列推导（`um_column_for_provider`
+    白名单小写键）**双双 miss**——归一后缓存键 / 指标 label / 两跳查找 / miss 日志
+    使用同一 provider 值（租户隔离按归一后的 provider 判定）。
+    """
+    try:
+        from src.kernel.repo_key import parse_repo_key
+
+        return (parse_repo_key(repo_key or "")[0] or "").strip().lower()
+    except Exception:  # noqa: BLE001 - provider 只用于缓存键/指标 label
+        return ""
+
+
+def _normalize_attribution_login(login: str) -> str:
+    """平台登录名归一（Issue #6126）：去首尾空白 + 大小写归一。
+
+    现有平台卡（gitcode / github）登录名域均按大小写不敏感口径处理
+    （`account_id_by_username_valid` / `account_id_by_platform_login` 同口径），
+    归一值同时用于：缓存键、身份域与 um 两跳查找、miss 日志、待认领台账。
+    原样值查询保留为兜底（Spec 风险表：归一化**仅扩大等价命中**，不改既有命中口径）。
+    """
+    return str(login or "").strip().lower()
+
+
+def _record_attribution(outcome: str, provider: str, repo_key: str) -> None:
+    """记一次归因结果（未安装指标时 no-op；绝不影响解析）。"""
+    try:
+        from src.kernel import user_attribution_metrics as _metrics
+
+        _metrics.record(outcome, provider, repo_key)
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"_get_user_id_by_gitcode: attribution metric skipped: {_e}")
+
+
+def _bot_actor_user_id(provider: str, login: str, repo_key: str):
+    """actor 是本仓库/平台 bot 或内部自动账号时返回其 grape 账号 id（宿主主体）。
+
+    bot 身份来源（Issue #6125，沿用 #3348/#4486 已确立口径）：
+    1. `managed_repos.bot_username`（仓库级 bot 配置）；
+    2. 平台 bot 行 / 全局 bot 名单（`get_global_bot_usernames_for`：
+       先取 `grape_t_repo_platforms.bot_username`，再回落 meta 名单）。
+    命中名单后按 `grape_accounts.username`（有效账号）反查 user_id —— 机器人账号自身
+    触发的事件不再落到 `user_id=0`。名单为空/不含该登录名 → None（继续 miss 链）。
+
+    Issue #6126：`gcw_*` 等内部自动登录名（GitCode OAuth 自动生成的平台
+    automation/Agent 身份，`owner_display.INTERNAL_LOGIN_PREFIXES` 同一规则）——
+    其**宿主主体**就是同名 grape 账号：名单未命中也先按账号域反查一次，
+    解析不到才落显式 unknown（miss 链 + 台账），不再静默 0。
+    """
+    _login = str(login or "").strip().lower()
+    if not _login:
+        return None
+    try:
+        from src.domains.mgmt import public as _mgmt
+        # #6126：内部自动登录名（gcw_*）→ 宿主主体（同名有效 grape 账号）
+        from src.domains.runtime.pipeline.owner_display import INTERNAL_LOGIN_PREFIXES
+        if _login.startswith(tuple(INTERNAL_LOGIN_PREFIXES)):
+            _uid = _mgmt.account_id_by_username_valid_any(_login)
+            if str(_uid or "").strip() not in ("", "0", "None"):
+                return _uid
+        _names: list[str] = []
+        if repo_key:
+            _repo_bot = _mgmt.repo_bot_username_any(repo_key)
+            if _repo_bot:
+                _names.append(_repo_bot)
+        try:
+            _names.extend(_mgmt.get_global_bot_usernames_for(provider) or [])
+        except Exception as _ge:  # noqa: BLE001 - 名单不可读时只走仓库级
+            log.debug(f"_get_user_id_by_gitcode: global bot names unavailable: {_ge}")
+        for _name in _names:
+            if not _name or str(_name).strip().lower() != _login:
+                continue
+            _uid = _mgmt.account_id_by_username_valid_any(_name)
+            if str(_uid or "").strip() not in ("", "0", "None"):
+                return _uid
+        return None
+    except Exception as _e:  # noqa: BLE001 - bot 解析失败按普通 miss 处理
+        log.warning(f"_get_user_id_by_gitcode: bot actor resolution failed "
+                    f"(user={login!r}, repo={repo_key!r}): {_e}")
+        return None
+
+
+def _claim_attribution_history(provider: str, login: str, repo_key: str, uid) -> None:
+    """解析成功 → 认领该登录名的待认领台账并回填历史归属（锁外，台账无行即返回）。
+
+    只在解析成功时触发（Spec：没有权威 user_id 就不猜归属）。第一次探针是主键前缀
+    `SELECT 1 ... LIMIT 1`，无台账行时成本等同一次索引读；命中才进入分页回填（≤100/批）。
+
+    Issue #6126 范围标注：**历史数据回填属另立单**（#6126 明确不做回填）；本调用为
+    #6125 既有承载，#6126 验收只覆盖「未映射 → 显式 unknown」与归一化/日志字段，
+    不覆盖回填行为本身。
+    """
+    try:
+        from src.domains.mgmt.public import (backfill_from_pending,
+                                             has_pending_attribution_any)
+
+        if not has_pending_attribution_any(provider, login):
+            return
+        _filled = backfill_from_pending(uid, provider, login)
+        _record_attribution("pending_claim", provider, repo_key)
+        log.info(f"_get_user_id_by_gitcode: pending attribution claimed "
+                 f"(user_id={uid}, login={login!r}, repo={repo_key!r}, backfilled={_filled})")
+    except Exception as _e:  # noqa: BLE001 - 回填失败不影响本次解析结果
+        log.warning(f"_get_user_id_by_gitcode: pending attribution claim failed "
+                    f"(login={login!r}, repo={repo_key!r}): {_e}")
+
+
+def _attribution_hit(key: tuple, uid, outcome: str, provider: str,
+                     repo_key: str, login: str):
+    """命中收尾：写正缓存 + 指标 + （必要时）认领回填。"""
+    _attribution_cache_store_hit(key, uid, outcome)
+    _record_attribution(outcome, provider, repo_key)
+    _claim_attribution_history(provider, login, repo_key, uid)
+    return uid
+
+
+def _attribution_identity_lookup(provider: str, norm: str, login: str):
+    """S51 身份优先归属：``external_identities`` 命中即权威（锁外读）。
+
+    #6126：先归一值后原样值（同一归一值口径，空白/大小写 miss 在此消解）。
+    返回命中 user_id；未命中返回 None；resolver 自身失败只留痕（回退 um 兜底行为不变）。
+    """
+    try:
+        from src.domains.mgmt.public import resolve_user_id_by_platform_login
+        for _probe in (norm, login) if norm != login else (norm,):
+            _uid = resolve_user_id_by_platform_login(provider, _probe)
+            if _uid:
+                return _uid
+    except Exception as _e:  # noqa: BLE001 - 回退 um 兜底行为不变
+        # D33/S53：不吞——resolver 自身 SQL 失败有内部 log，但 import 级失败
+        # 原先永久静默回退；留痕供排查
+        log.warning(f"_get_user_id_by_gitcode: identity-first resolution failed "
+                    f"(user={norm!r}, provider={provider!r}), falling back to um: {_e}")
+    return None
+
+
+def _attribution_um_lookup(provider: str, norm: str, login: str, repo_key: str):
+    """um 两跳（D32 优先链）：返回 ``(user_id | None, failed)``。
+
+    **锁外读**（#6125 根因之一是锁内往返；mgmt public 原语按拓扑自适应取连接，
+    单库拓扑内部自带短锁，写路径不受影响）。
+
+    ``failed=True`` 表示查询本身失败（#6126：真失败 ≠ 未映射）：调用方不落台账、
+    不进负缓存，只记 other 指标。
+    """
+    try:
+        from src.kernel.repo_key import um_column_for_provider
+        from src.domains.mgmt import public as _mgmt_public_um
+        # #6126：列由归一 provider 推导（provider 名大小写不再让 um 兜底被跳过）
+        _col = um_column_for_provider(provider)
+        # D39/S59：无 um 列平台（gitee 等）跳过兜底（不折叠查 gitcode_user，
+        # 跨平台同名误命中消除；身份优先已在前，此处兜底 miss）
+        if not _col:
+            log.warning(f"_get_user_id_by_gitcode: provider has no um column, skip um fallback "
+                        f"(user={norm!r}, provider={provider!r}, repo={repo_key!r})")
+            return None, False
+        # 优先链两跳都由 mgmt 域执行（列名经 owner 侧白名单校验）：
+        # ① 登录账号存在且启用 ② 任意映射行；谓词/列序与原 SQL 逐字一致。
+        # #6126：先归一值后原样值（两跳同值，身份域与 um 兜底口径一致）。
+        for _probe in (norm, login) if norm != login else (norm,):
+            _uid = _mgmt_public_um.mapping_user_id_preferring_account(_col, _probe)
+            if _uid is None:
+                _uid = _mgmt_public_um.mapping_user_id_by_column(_col, _probe)
+            if _uid is not None:
+                return _uid, False
+        return None, False
+    except Exception as e:  # noqa: BLE001 - 真失败要显式区分，不能当未映射
+        # issue #6126：um 查询异常按失败收口：不落待认领台账、不进负缓存
+        # （失败可能瞬时，重试语义保留），指标记 other（见 OUTCOMES 注释）。
+        _record_attribution("other", provider, repo_key)
+        log.warning(f"_get_user_id_by_gitcode: attribution query failed "
+                    f"(true failure, NOT recorded as unmapped): login='{norm}', "
+                    f"provider={provider!r}, repo={repo_key!r}: {e}")
+        return None, True
+
+
+def _attribution_record_miss(key: tuple, provider: str, norm: str, repo_key: str) -> None:
+    """全 miss 收尾：负缓存 + miss 指标 + 待认领台账 + 显式 unknown 日志。
+
+    返回值调用方仍落 ``None``（``user_id=0`` 兼容语义不变），这里只留痕/累计。
+    """
+    _attribution_cache_store_miss(key)
+    _record_attribution("miss", provider, repo_key)
+    try:
+        from src.domains.mgmt.public import upsert_attribution_pending
+        upsert_attribution_pending(provider, norm, repo_key)
+    except Exception as _e:  # noqa: BLE001 - 台账写失败不阻断事件
+        log.warning(f"_get_user_id_by_gitcode: pending ledger write failed "
+                    f"(user={norm!r}, repo={repo_key!r}): {_e}")
+    log.warning(f"_get_user_id_by_gitcode: gitcode_user='{norm}' not found in unified_user_mapping "
+                f"— explicit unknown (unmapped login, not a query failure; provider={provider!r}, "
+                f"repo={repo_key!r}); user_id will be 0, recorded in attribution_pending")
+
+
 def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None:
     """按平台用户名查 user_id（unified_user_mapping.user_id）。
 
@@ -232,46 +510,67 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
     M5/S51（D31）：身份优先——先按 external_identities（平台登录名权威域，
     协议无关）反查，命中即返回；未命中回退既有 um 名字域链（零危害：不迁
     数据不删表，注册名 ≠ 平台登录名错位在身份域天然消解）。
+
+    Issue #6125（miss 不再永久丢号）：
+    - 解析顺序不变（身份优先 → um 两跳），但**全部读在 db_lock 之外**（此前 um 段整段持锁）；
+    - 全 miss 前先做 bot actor 判定（仓库/平台 bot 名单 → 该 bot 账号的归属）；
+    - 仍 miss → 落「待认领台账」`grape_t_user_attribution_pending`（累计 miss，不自动建号、
+      不引入 NULL，`user_id=0` 的兼容语义不变）+ 负缓存 TTL + `grape_user_attribution_total`；
+    - 解析成功 → 若该登录名有台账行，认领并回填历史 `issue.user_id`（≤100/批）。
+
+    Issue #6126（复核 #6125：区分「未映射」与「真失败」+ 归一化查找）：
+    - provider 由 `parse_repo_key` 归一并小写；登录名 trim + 大小写归一（平台口径），
+      身份域与 um 两跳使用**同一归一值**（原样值保留为兜底——仅扩大等价命中）；
+    - um 查询异常 = **真失败**：不落台账、不进负缓存，指标记 other，日志带 provider +
+      归一化登录名 + repo_key——与「未映射」的显式 unknown（台账 + miss 指标）分开；
+    - `gcw_*` 内部自动登录名解析到宿主主体（同名有效 grape 账号），解析不到落显式 unknown；
+    - miss 日志含 provider + 归一化登录名 + repo_key；历史数据回填属另立单范围（本单不做）。
+
+    实现拆成三步（原 115 行长函数，CS1-01）：身份一跳 / um 两跳 / miss 收尾，
+    均以模块级 helper 承载，主函数只保留顺序与提前返回。
     """
     if not gitcode_user:
         return None
-    # S51 身份优先归属：external_identities 命中即权威
-    try:
-        from src.kernel.repo_key import parse_repo_key
-        from src.domains.mgmt.public import resolve_user_id_by_platform_login
-        _provider, _, _ = parse_repo_key(repo_key or "")
-        _uid = resolve_user_id_by_platform_login(_provider, gitcode_user)
-        if _uid:
-            return _uid
-    except Exception as _e:
-        # D33/S53：不吞——resolver 自身 SQL 失败有内部 log，但 import 级失败
-        # 原先永久静默回退；留痕供排查（回退 um 兜底行为不变）
-        log.warning(f"_get_user_id_by_gitcode: identity-first resolution failed "
-                    f"(user={gitcode_user!r}, repo={repo_key!r}), falling back to um: {_e}")
-    with db_lock:
-        try:
-            # FR-CQ-1: 提取为 um_column_for_repo 工具函数
-            from src.kernel.repo_key import um_column_for_repo
-            from src.domains.mgmt import public as _mgmt_public_um
-            _col = um_column_for_repo(repo_key)
-            # D39/S59：无 um 列平台（gitee 等）跳过兜底（不折叠查 gitcode_user，
-            # 跨平台同名误命中消除；身份优先已在前，此处兜底 miss）
-            if not _col:
-                log.warning(f"_get_user_id_by_gitcode: provider has no um column, skip um fallback "
-                            f"(user={gitcode_user!r}, repo={repo_key!r})")
-                return None
-            # 优先链两跳都由 mgmt 域执行（列名经 owner 侧白名单校验）：
-            # ① 登录账号存在且启用 ② 任意映射行；谓词/列序与原 SQL 逐字一致。
-            _uid = _mgmt_public_um.mapping_user_id_preferring_account(_col, gitcode_user)
-            if _uid is None:
-                _uid = _mgmt_public_um.mapping_user_id_by_column(_col, gitcode_user)
-            if _uid is not None:
-                return _uid
-            log.warning(f"_get_user_id_by_gitcode: gitcode_user='{gitcode_user}' not found in unified_user_mapping (user_id will be 0)")
-            return None
-        except Exception as e:
-            log.warning(f"_get_user_id_by_gitcode: query failed for '{gitcode_user}': {e}")
-            return None
+    _login = str(gitcode_user).strip()
+    if not _login:
+        return None
+    # Issue #6126：登录名归一（trim + 平台口径大小写）——缓存键 / 两跳查找 /
+    # miss 日志 / 待认领台账使用同一归一值；原样值仅在归一未命中时兜底（仅扩大等价命中）。
+    _norm = _normalize_attribution_login(_login)
+    _provider = _attribution_provider(repo_key)
+    _key = _attribution_cache_key(_provider, _norm, repo_key)
+
+    # ① 进程内缓存（正/负）：命中即返回，不再读库 —— 锁内往返在此之前恒为 0
+    _state, _cached_uid, _cached_outcome = _attribution_cache_lookup(_key)
+    if _state == "pos":
+        _record_attribution(_cached_outcome, _provider, repo_key)
+        return _cached_uid
+    if _state == "neg":
+        # 负缓存期内不读库、不写台账（Spec 风险表：唯一键 upsert 已累计过一次）
+        _record_attribution("miss", _provider, repo_key)
+        return None
+
+    # ② S51 身份优先归属：external_identities 命中即权威（锁外读）
+    _uid = _attribution_identity_lookup(_provider, _norm, _login)
+    if _uid:
+        return _attribution_hit(_key, _uid, "identity_hit", _provider, repo_key, _norm)
+
+    # ③ um 两跳（D32 优先链，锁外读）；真失败直接收口，不当「未映射」
+    _uid, _failed = _attribution_um_lookup(_provider, _norm, _login, repo_key)
+    if _uid is not None:
+        return _attribution_hit(_key, _uid, "um_hit", _provider, repo_key, _norm)
+    if _failed:
+        return None
+
+    # ④ bot actor：仓库/平台 bot 名单或 gcw_* 内部账号命中 → 宿主主体归属（不硬编码用户名）
+    _bot_uid = _bot_actor_user_id(_provider, _norm, repo_key)
+    if _bot_uid is not None:
+        return _attribution_hit(_key, _bot_uid, "bot_hit", _provider, repo_key, _norm)
+
+    # ⑤ 全 miss：显式 unknown（Issue #6126——未映射 ≠ 真失败，不静默 0）
+    _attribution_record_miss(_key, _provider, _norm, repo_key)
+    return None
+
 
 def _get_feishu_open_id(gitcode_user: str, repo_key: str = "") -> str:
     """按平台用户名查飞书 open_id。
@@ -511,7 +810,8 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                       sender: str = "",
                       org_id: str = "",
                       owner_user_id: str = "",
-                      creator: str = "") -> int | None:
+                      creator: str = "",
+                      no_dispatch: bool | None = None) -> int | None:
     """Issue 事件幂等建档（任务中心全覆盖，task-center-issue-coverage-design.md §3-A）。
 
     - assignee 优先 → 对应平台 user_id
@@ -520,6 +820,7 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
     - 最后降级 → 仓库 owner（+ warning 日志）
     - assignee/owner 未注册平台（无 unified_user_mapping）→ user_id=0 落库；
       任务中心 mine 查询 `user_id=? OR user_id=0` 展示（P2 拍板修订：展示，不隐藏）
+      （Issue #6125：miss 同时落「待认领台账」并在该登录名后续解析成功时回填归属）
     - 幂等：同一 issue 已存在 active/processing 任务则复用（2026-09-03 修复#15：不再按 assignee 区分，
       防止 webhook 回声导致同一 issue 产生两个不同 assignee 的任务）
     - Issue #805：creator（创建人 login）落库 created_by；复用路径仅空值回填（幂等不覆盖），
@@ -554,6 +855,11 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
     user_id = owner_user_id if str(owner_user_id or "") not in ("", "0") else (_get_user_id_by_gitcode(target, repo_key) if target else 0)
     if user_id is None:
         # 未注册平台用户 → user_id=0（保留原始 assignee 名字，不 fallback 到 owner）
+        # Issue #6125：_get_user_id_by_gitcode 已在 miss 时把 (provider, 归一化 login, repo)
+        # 写进 `grape_t_user_attribution_pending`（并在该登录名后续解析成功时认领）；
+        # Issue #6126：这里的 0 是「显式 unknown（未映射）」——真失败（查询异常）在
+        # 解析函数内部已按 other 收口，不与本分支混淆；mine 查询 `user_id=? OR user_id=0`
+        # 兼容语义不变（历史回填属另立单，本单不做）。
         user_id = 0
     # org 归属 = 仓库托管组织（repo 关联需求的唯一权威，issue-244-org-attribution-fix-design.md 方案 B）。
     # 不再信任调用方传入的任意 org_id（如请求上下文 user.org_id），杜绝 #244 式串货漂移；
@@ -646,6 +952,10 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                 c.execute(
                     "UPDATE issue SET created_by=? WHERE id=? AND (created_by IS NULL OR created_by='')",
                     (_creator_val, task_id))
+            # Issue #6715：挂单/直发意图以本次建档为准写回，防复用旧卡残留标记。
+            if no_dispatch is not None:
+                c.execute("UPDATE issue SET no_dispatch=? WHERE id=?",
+                          (1 if no_dispatch else 0, task_id))
             _rt_db.commit()
         else:
             if not title:
@@ -658,13 +968,13 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             # 不回退 assignee/target（责任人 ≠ 创建人），与 #805 创建人口径一致。
             _created_by_insert = (creator or "").strip() or (sender or "").strip()
             c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by, no_dispatch) "
+                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
                  _stage_for_new_card(repo_key, issue_number,
                                      str((_stage_info or {}).get("stage") or "").strip()),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
-                 _created_by_insert)
+                 _created_by_insert, 1 if no_dispatch else 0)
             )
             _rt_db.commit()
             task_id = c.lastrowid
@@ -1109,7 +1419,10 @@ def _resume_issue_rows(repo_key: str, issue_number: int, from_statuses: tuple,
             if new_stage:
                 _target_stage = new_stage
                 _target_owner = new_owner or _owner
-            elif fallback_pending_review_stage and _stage == "pending_review":
+            elif fallback_pending_review_stage and _stage in ("pending_review", "awaiting_input"):
+                # 等待澄清态（stage=awaiting_input）恢复后阶段必须回到 owner 节点：只翻 status 时
+                # 阶段仍停在 awaiting_input，而 _STAGE_EVENT_AGENT_MAP 没有该列，评论恢复后照旧
+                # no route 跳过。
                 _target_stage = _resume_stage(_owner)
             if _target_stage:
                 c.execute(
@@ -2380,22 +2693,20 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
         _leftover_ph = ",".join("?" for _ in _leftover)
         # 系统留痕（重派/停滞/阻塞）不是执行载体：与 pipeline_status 同口径排除，
         # 否则它会顶替原节点的真实终态（QA #5402 F-2）。
-        _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
-        _trace_ph = ",".join("?" for _ in _trace)
+        _scope_e, _scope_e_params = _event_scope_sql(_num_s, "e.")
+        _scope_e2, _scope_e2_params = _event_scope_sql(_num_s, "e2.")
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT agent_type, status, seq FROM events e WHERE repo_key=? "
-                "AND issue_id IN (?, ?) "
-                f"AND status NOT IN ({_leftover_ph}) "
-                f"AND event_type NOT IN ({_trace_ph}) "
-                "AND seq = (SELECT MAX(seq) FROM events e2 "
-                "WHERE e2.repo_key=e.repo_key AND e2.issue_id IN (?, ?) "
-                "AND e2.agent_type=e.agent_type "
-                f"AND e2.status NOT IN ({_leftover_ph}) "
-                f"AND e2.event_type NOT IN ({_trace_ph}))",
-                (repo_key, f"#{_num_s}", _num_s, *_leftover, *_trace,
-                 f"#{_num_s}", _num_s, *_leftover, *_trace))
+                f"{_scope_e}"
+                f"AND e.status NOT IN ({_leftover_ph}) "
+                "AND e.seq = (SELECT MAX(seq) FROM events e2 "
+                "WHERE e2.repo_key=e.repo_key AND e2.agent_type=e.agent_type "
+                f"{_scope_e2}"
+                f"AND e2.status NOT IN ({_leftover_ph}))",
+                (repo_key, *_scope_e_params, *_leftover,
+                 *_scope_e2_params, *_leftover))
             for _ag, _st, _seq in c.fetchall():
                 if _ag:
                     _st = _st or ""
@@ -2407,6 +2718,117 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
     except Exception as _e:
         log.warning(f"auto-finalize: latest event status query failed {repo_key}/{issue_id_tag}: {_e}")
         return out
+
+def _event_scope_sql(num_s: str, alias: str = "") -> tuple:
+    """``events`` 范围谓词的单一出处：``issue_id`` 双形态（带/不带 ``#``）+ 排除系统留痕。
+
+    返回 ``(sql, params)``：``sql`` 以 ``AND`` 起头可直接拼进已有 ``WHERE``；``alias``
+    传列前缀（``"e."`` / ``"e2."``），``params`` 按 ``?`` 的出现顺序排列。系统留痕
+    （重派/停滞/阻塞）不是执行载体，混进来会顶替原节点的真实终态。
+    """
+    _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
+    _ph = ",".join("?" for _ in _trace)
+    _sql = (f"AND {alias}issue_id IN (?, ?) "
+            f"AND {alias}event_type NOT IN ({_ph}) ")
+    return _sql, (f"#{num_s}", num_s, *_trace)
+
+
+def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -> tuple:
+    """把 stage 条件写成 ``pending_review``，返回 ``(landed, notify)`` 两个判据。
+
+    ``landed``：本次是否真的把 stage 写成 ``pending_review``（返回值与补偿动作依赖它）。
+    ``notify``：本次是否应发待审核通知。
+
+    判据与写入落在同一条语句里（``stage<>'pending_review'``），不先读后写，并发收口
+    不会各自读到旧 stage 各发一次。写入异常时 ``landed=False`` 而 ``notify=True``：
+    下一次收口因 stage 已离开末棒角色不会再走到这里，漏发无法补偿；重复投递只会在
+    *同一进程、90 秒窗口内*被通知侧 ``_DEDUPE`` 吸收，跨进程或超窗口不兜底——宁可
+    重发也不漏发。
+    """
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "UPDATE issue SET stage='pending_review', owner_agent=? "
+                "WHERE repo_key=? AND issue_number=? AND COALESCE(stage,'')<>'pending_review'",
+                (owner_agent, repo_key, issue_number))
+            _rt_db.commit()
+            _flipped = c.rowcount > 0
+            # 这条写入是「首次进入待审核」的权威判据，留痕不能指望 setter 代偿
+            # （setter 失败正是本判据要覆盖的场景）。
+            log.info(f"[im-notify] pending_review stage claim "
+                     f"{'flipped' if _flipped else 'already-pending'} "
+                     f"{repo_key}/#{issue_number}")
+            return _flipped, _flipped
+    except Exception as _e:  # noqa: BLE001 - 未落地但按已翻转处理，宁重发不漏发
+        log.warning(f"[im-notify] pending_review stage claim failed, "
+                    f"notify anyway {repo_key}/#{issue_number}: {_e}")
+        return False, True
+
+
+def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tuple:
+    """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
+
+    取该 Issue 末棒（``agent_type``）自己最新一条 completed 事件的结论：优先
+    ``structured_output.conclusion``，缺失时退回 ``result``；两条来源合成后统一在
+    ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 处截断并加省略号。PR 号取同一事件 payload
+    的 ``pull_request.number``。
+    任何解析失败一律降级为空串/空引用，兜底文案由调用方决定。
+
+    ``issue_number`` 保持平台原生形态（数字或 gitee 字符串 ident），编号归一走
+    ``_issue_num_or_ident``，不得再 ``int()`` 强转——ident 强转必抛且被吞，通知正文归空。
+    事件查询与 ``_issue_latest_event_status_by_agent`` 同口径：``issue_id`` 兼容带/不带
+    ``#`` 两种历史形态，并排除 ``SYSTEM_TRACE_EVENT_TYPES``（系统留痕不是执行载体）。
+    """
+    import json as _json
+    from src.api.session_store import _issue_num_or_ident
+    _summary, _refs = "", ""
+    _num = _issue_num_or_ident(issue_number)
+    if _num is None:
+        return _summary, _refs
+    _num_s = str(_num)
+    _scope_sql, _scope_params = _event_scope_sql(_num_s)
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT structured_output, result, payload FROM events "
+                "WHERE repo_key=? AND status='completed' "
+                f"{_scope_sql} AND agent_type=? "
+                "ORDER BY seq DESC LIMIT 1",
+                (repo_key, *_scope_params, agent_type))
+            _row = c.fetchone()
+    except Exception as _e:  # noqa: BLE001 - 通知正文失败不得影响收口
+        log.warning(f"[im-notify] finalize review summary read failed "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        return _summary, _refs
+    if not _row:
+        return _summary, _refs
+    try:
+        _so = _json.loads(_row[0] or "{}") if _row[0] else {}
+        if isinstance(_so, dict):
+            _summary = str(_so.get("conclusion") or "").strip()
+    except Exception as _e:  # noqa: BLE001 - 解析损坏只降级，但要留证
+        log.warning(f"[im-notify] review summary parse failed (structured_output) "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        _summary = ""
+    if not _summary:
+        _summary = str(_row[1] or "").strip()
+    if len(_summary) > _FINALIZE_REVIEW_SUMMARY_MAX_CHARS:
+        _summary = (_summary[: _FINALIZE_REVIEW_SUMMARY_MAX_CHARS - 1].rstrip() + "…")
+    try:
+        _pl = _json.loads(_row[2] or "{}") if _row[2] else {}
+        _pr = (_pl.get("pull_request") or {}).get("number") if isinstance(_pl, dict) else None
+        if _pr:
+            _refs = f"PR #{_pr}"
+    except Exception as _e:  # noqa: BLE001 - 解析损坏只降级，但要留证
+        log.warning(f"[im-notify] review summary parse failed (payload) "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        _refs = ""
+    # 角色 tag 是内部枚举，用户可见正文只给结论；标题与引导语由
+    # `_run_pending_review_notify` 承担，空正文时它回落「请审核确认交付结果」。
+    return _summary, _refs
+
 
 def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: str,
                                      source: str = "pipeline") -> str:
@@ -2513,6 +2935,10 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             from src.api.qa_gate import gate_or_annotate
             _qa_info = gate_or_annotate(repo_key, _num)
             if _qa_info.get("blocked"):
+                # 门禁只推进 stage、不改 status，「首次进入待审核」就是触达判据：
+                # 由 _claim_pending_review_stage 的条件写给出，不另做先读后写。
+                _claim_landed, _first_pending = _claim_pending_review_stage(
+                    repo_key, _num, agent_type)
                 _stage_ok = True
                 try:
                     from src.api.session_store import set_issue_stage
@@ -2530,6 +2956,24 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                 except Exception as _ie:
                     _stage_ok = False
                     log.warning(f"Issue #1963: pending_review staging unavailable: {_ie}")
+                # 同口径触达：门禁拦截后需求同样停在待审核列，首次翻转即调度一次；
+                # 通知失败只记日志，不改门禁返回值。
+                # 判据只认 claim 的翻转结果：setter 失败只影响返回值与日志，
+                # 否则 stage 已被 claim 写成 pending_review 而本次又不发，
+                # 下一次 claim 返回 False，这条通知就永久丢了。
+                if _first_pending:
+                    try:
+                        _schedule_pending_review_notify(
+                            repo_key, _num,
+                            "QA 门禁未通过，交付结果待人工判断（需求已转入待人工确认）", "")
+                        log.info(f"[im-notify] qa blocked → pending_review notify scheduled "
+                                 f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')})")
+                    except Exception as _ne:  # noqa: BLE001 - 通知失败不得影响门禁结论
+                        log.warning(f"[im-notify] qa blocked notify failed "
+                                    f"{repo_key}/{_tag}: {_ne}")
+                # 返回值只认真实写入：claim 命中（_claim_landed）时 setter 失败不代表
+                # 「未落库」；claim 异常时 stage 并未落地，仍按写入失败回报。
+                _stage_ok = _stage_ok or _claim_landed
                 log.info(f"Issue #1739: qa failed → pending_review "
                          f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')}, stage_ok={_stage_ok})")
                 return "qa_failed_blocked" if _stage_ok else "qa_failed_blocked_stage_error"
@@ -2561,6 +3005,19 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                 log.warning(f"finalize stage=pending_review retry failed {repo_key}/{_tag}: {_se2} "
                             f"(will be compensated on next event)")
         # done 通知已按用户裁定移除（2026-12-07）：全链完成不再发 IM 推送。
+        # 待审核触达：状态首次翻转到 pending_review 时，经显式 pending-review 端点同款
+        # 通道调度一次（_changed 即首次；重复置入在上面走 noop:pending_review 提前返回），
+        # 正文带末棒结论与 PR 引用。通知失败只记日志，不回滚收口。
+        try:
+            _rp, _refs = _finalize_review_summary(repo_key, _num, agent_type)
+            # 空正文时给一条事实而非引导语：卡片头的「请审核确认以下交付审核点」
+            # 已由包装器承担，正文再复述同一诉求只会占掉篇幅。
+            _schedule_pending_review_notify(repo_key, _num, _rp or "本次结论未能读取", _refs)
+            log.info(f"[im-notify] finalize→pending_review notify scheduled "
+                     f"{repo_key}/{_tag} (agent={agent_type})")
+        except Exception as _ne:  # noqa: BLE001 - 通知失败不得回滚收口
+            log.warning(f"[im-notify] finalize→pending_review schedule failed "
+                        f"{repo_key}/{_tag}: {_ne}")
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
@@ -3078,16 +3535,20 @@ def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
         return ""
 
 
-def _schedule_pending_review_notify(repo_key: str, issue_number: int,
+def _schedule_pending_review_notify(repo_key: str, issue_number: int | str,
                                     review_points: str, references: str = ""):
     """缺口 2（Issue #1211）：解析 issue 归属用户通知目标 → 调度 _run_pending_review_notify。
 
     复用显式 pending-review 端点同款链路（_resolve_issue_notify_targets + fire-and-forget），
-    best-effort：解析/调度失败仅日志。
+    best-effort：解析/调度失败仅日志。``issue_number`` 接受数字与 gitee 字符串 ident，
+    编号归一走 ``_issue_num_or_ident``。
     """
     try:
-        _num = int(issue_number or 0)
-        if not _num:
+        # gitee 字符串 ident 会流经末节点收口：编号归一走 _issue_num_or_ident，
+        # int() 强转对 ident 必抛并被此处 except 吞掉 → 待审核通知静默不发。
+        from src.api.session_store import _issue_num_or_ident
+        _num = _issue_num_or_ident(issue_number)
+        if _num is None:
             return
         targets = _resolve_issue_notify_targets(repo_key, _num)
         _fire_notify_coro(_run_pending_review_notify(
@@ -3661,6 +4122,58 @@ def _resolve_user_chat_bot(bm, user_id: str):
 # 避免 UI/生命周期消费方把 "created" 误当归属节点展示（stage 与 owner 不复用同名值）。
 _STAGE_CREATED_OWNER = "pending_trigger"
 
+def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "") -> None:
+    """Issue #6715：上游建单号一落地就写 no-dispatch 标记，缩小回声抢先派发的窗口。
+
+    卡片行尚未建档时先建最小行再写标记；后续 ensure_issue_task 幂等复用该行。
+    失败仅告警——建档路径会再次写入，派发入口仍以标记读取结果为准。
+    """
+    from src.kernel.repo_key import to_repo_key, um_column_for_repo
+    repo_key = to_repo_key(repo_key)
+    _num = str(issue_number or "").lstrip("#").strip()
+    if not _num:
+        return
+
+    def _mark() -> int:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("UPDATE issue SET no_dispatch=1 WHERE repo_key=? AND issue_number=?",
+                      (repo_key, _num))
+            _n = c.rowcount
+            _rt_db.commit()
+        return int(_n or 0)
+
+    try:
+        if _mark():
+            return
+        from src.domains.runtime.public import ensure_issue_card
+        ensure_issue_card(repo_key, _num, assignee or "", um_column_for_repo(repo_key))
+        _mark()
+    except Exception as _e:  # noqa: BLE001 - 标记早写失败由建档/派发路径兜底
+        log.warning(f"persist no_dispatch failed for {repo_key}#{_num}: {_e}")
+
+
+def is_issue_dispatch_suppressed(repo_key: str, issue_id) -> bool:
+    """Issue #6715：读建单持久化的 no-dispatch 标记（issue_opened 派发前判定）。
+
+    旧库缺列时按未抑制处理（False），不阻断派发——补列由注册式迁移收敛。
+    """
+    from src.kernel.repo_key import to_repo_key
+    _num = str(issue_id or "").lstrip("#").strip()
+    if not _num:
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT no_dispatch FROM issue WHERE repo_key=? AND issue_number=? "
+                      "ORDER BY id LIMIT 1", (to_repo_key(repo_key), _num))
+            row = c.fetchone()
+        return bool(row and int(row[0] or 0))
+    except Exception as _e:
+        log.debug(f"no_dispatch read skipped ({repo_key}#{_num}): {_e}")
+        return False
+
+
 class TaskCreateBody(BaseModel):
     repo_key: str = ""
     title: str = ""
@@ -3743,27 +4256,32 @@ def _cleanup_issue_attachments(repo_key: str, issue_number):
         log.warning(f"Attachment cleanup failed: {_e}")
 
 def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: str = "issue_comment",
-                       extra_statuses: tuple = (), skip_stage_if_no_change: bool = False):
+                       extra_statuses: tuple = (), skip_stage_if_no_change: bool = False,
+                       completed_reason: "str | None" = None, stage_agent: str = "user"):
     """Issue 评论确认完成 → 关闭该 issue 所有 active 任务 + stage=done
 
     ``extra_statuses``：在主路径状态（active/processing）之外额外允许收敛的状态，
     供终态载体单处置复用（awaiting_input/pending_review）。
     ``skip_stage_if_no_change``：无真实状态变更时不推进 stage，避免落成
     「status=awaiting_input + stage=done」的不一致（Issue #2816 审查）。
+    ``completed_reason``：结单原因；缺省沿用 ``confirmed_by``，供折叠终结等
+    非人工路径写入自己的终态语义。
+    ``stage_agent``：推进 stage 的 agent 名，沿用调用方身份而不固定写 ``user``。
     """
     statuses = ("active", "processing") + tuple(extra_statuses or ())
+    reason = confirmed_by if completed_reason is None else completed_reason
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
             "UPDATE issue SET status='completed', completed_reason=?, completed_at=datetime('now') "
             "WHERE repo_key=? AND issue_number=? AND status IN ("
             + ",".join("?" for _ in statuses) + ")",
-            (confirmed_by, repo_key, issue_number, *statuses))
+            (reason, repo_key, issue_number, *statuses))
         affected = c.rowcount
         _rt_db.commit()
     if affected or not skip_stage_if_no_change:
         from src.api.session_store import set_issue_stage
-        set_issue_stage(repo_key, f"#{issue_number}", "done", "user")
+        set_issue_stage(repo_key, f"#{issue_number}", "done", stage_agent)
     log.info(f"Issue #{issue_number} confirmed done by {confirmed_by} ({affected} tasks closed)")
     # done 通知已按用户裁定移除（2026-12-07）：结单回执不再发 IM 推送。
     # Issue #1748 补充：关闭后回收平台自动转存的评论媒体/编辑器图片（保留用户手工附件）
@@ -3882,12 +4400,16 @@ def cancel_issue_task(repo_key: str, issue_number: int):
     return affected
 
 def resume_issue_task(repo_key: str, issue_number: int):
-    """Issue 评论恢复任务"""
+    """会话内「恢复任务」状态收口（cancelled/failed → active）。
+
+    Issue 评论 ``/resume`` 与卡片恢复按钮已改为共用 ``issue_resume_core``（置
+    processing 并续派）；此处仅服务会话通道，不负责续派。
+    """
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
             "UPDATE issue SET status='active', completed_reason=NULL, completed_at=NULL "
-            "WHERE repo_key=? AND issue_number=? AND status='cancelled'",
+            "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
             (repo_key, issue_number))
         affected = c.rowcount
         _rt_db.commit()
@@ -4969,7 +5491,7 @@ def _allocate_preassigned_issue_number(repo_key: str) -> int:
 def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider: str,
                               preassigned_number: int, title: str, body_text: str,
                               assignee: str, creator: str, scene_id: str,
-                              scene_name: str) -> str:
+                              scene_name: str, trigger_pipeline: bool = True) -> str:
     """落 pending 补挂行，返回补挂 id（请求周期唯一本地副作用）。"""
     _ensure_external_sync_table()
     import uuid as _uuid
@@ -4980,11 +5502,12 @@ def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider:
         c.execute(
             f"INSERT INTO {_ISSUE_EXTERNAL_SYNC_TABLE} "
             "(id, repo_key, owner, repo, provider, preassigned_number, issue_number, "
-            " title, body, assignee, creator, scene_id, scene_name, status, attempts, "
-            " next_retry_at, last_error, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
+            " title, body, assignee, creator, scene_id, scene_name, trigger_pipeline, "
+            " status, attempts, next_retry_at, last_error, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
             (_id, repo_key, owner, repo, provider, preassigned_number, "",
              title, body_text, assignee, creator, scene_id, scene_name,
+             1 if trigger_pipeline else 0,
              _external_sync_stamp(_now), _external_sync_stamp(_now)),
         )
         _rt_db.commit()
@@ -5057,6 +5580,9 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
     _actual = _nnum(actual_number)
     _now = _external_sync_now() if now is None else now
     _repo_key = row["repo_key"]
+    # Issue #6715：补挂行携带建单派发意图；false → 建档写 no_dispatch=1、保持 stage=created、
+    # 跳过 run_pipeline，与请求周期建单的「不派发」语义一致。旧行缺列按派发处理。
+    _no_dispatch = not bool(int(row.get("trigger_pipeline", 1)))
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
@@ -5069,7 +5595,8 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
         ensure_issue_task(
             _repo_key, _actual, row.get("title") or "", row.get("body") or "",
             assignee=row.get("assignee") or "",
-            creator=row.get("creator") or "")
+            creator=row.get("creator") or "",
+            no_dispatch=_no_dispatch)
     except Exception as _e:
         log.warning(f"issue_external_sync: ensure_issue_task failed #{_actual}: {_e}")
     try:
@@ -5086,6 +5613,17 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
             set_issue_scene(_repo_key, f"#{_actual}", _scene)
         except Exception as _e:
             log.warning(f"issue_external_sync: set_issue_scene failed #{_actual}: {_e}")
+    if _no_dispatch:
+        # 建档默认落 vod，挂单必须显式钉在 created，等价于请求周期 trigger_pipeline=false。
+        try:
+            from src.api.session_store import set_issue_stage
+            set_issue_stage(_repo_key, f"#{_actual}", "created", _STAGE_CREATED_OWNER,
+                            assignee=row.get("assignee") or "")
+        except Exception as _e:
+            log.debug(f"issue_external_sync: set created stage failed #{_actual}: {_e}")
+        log.info(f"issue_external_sync: synced #{row.get('preassigned_number')} -> #{_actual} "
+                 f"repo={_repo_key} (trigger_pipeline=false, held at created)")
+        return
     try:
         from src.api.session_store import set_issue_stage
         set_issue_stage(_repo_key, f"#{_actual}", "vod", "vod",
@@ -5247,7 +5785,8 @@ def _begin_external_sync_degrade(*, repo_key: str, provider: str, owner: str,
     _sync_id = _insert_external_sync_row(
         repo_key=repo_key, owner=owner, repo=repo, provider=provider,
         preassigned_number=_pre, title=title, body_text=body_text,
-        assignee=assignee, creator=creator, scene_id=scene_id, scene_name=scene_name)
+        assignee=assignee, creator=creator, scene_id=scene_id, scene_name=scene_name,
+        trigger_pipeline=trigger_pipeline)
     _schedule_external_sync_tick(2.0)
     return {
         "ok": True,
@@ -5685,7 +6224,7 @@ def _rollback_pending_issue_trigger(repo_key: str, issue_num) -> bool:
         if _pending_trigger_event_count(repo_key, issue_num):
             return False
         c.execute(
-            "UPDATE issue SET stage='created', owner_agent=?, "
+            "UPDATE issue SET stage='created', owner_agent=?, no_dispatch=1, "
             f"status=CASE WHEN status IN ('cancelled','completed','{FAILED_ISSUE_STATUS}') "
             "THEN status ELSE 'active' END, "
             "updated_at=datetime('now') "
@@ -5730,7 +6269,8 @@ def _claim_pending_issue_created(repo_key: str, issue_num, issue_id: str):
                                                          "message": f"Issue #{issue_num} 已有流水线事件，不重复入链"})
         # 条件 UPDATE 认领：并发下仅一个请求能把 created 切到 vod；
         # status 并发取消窗口由 CAS 条件兜底（取消只改 status 不改 stage）
-        c.execute("UPDATE issue SET stage='vod', owner_agent='vod', updated_at=datetime('now') "
+        c.execute("UPDATE issue SET stage='vod', owner_agent='vod', no_dispatch=0, "
+                  "updated_at=datetime('now') "
                   "WHERE repo_key=? AND issue_number=? AND stage='created' "
                   "AND status NOT IN ('cancelled','completed')",
                   (repo_key, str(issue_num)))
@@ -6654,6 +7194,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         except Exception as _le:
             log.warning(f"outbound_ledger record (create issue) failed: {_le}")
         created = True
+        # Issue #6715：号一落地先写 no-dispatch，避免 VCS 回声在后续建档/附件处理前抢跑。
+        _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
+        if _no_dispatch:
+            persist_issue_no_dispatch(repo_key, issue_num, assignee=assignee)
         # Issue #3250：把新标题写回查重索引，批量造单后续不必再翻页
         try:
             from src.domains.runtime.vcs.api_client import remember_open_issue_title
@@ -6807,11 +7351,14 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.warning(f"Auto multi-task detection failed: {_e}")
 
     # 4) 按既有流程幂等建档（同 issue 任务 id 复用）；org 归属由 ensure_issue_task 统一以仓库为准
+    # Issue #6715：建单即持久化「不派发」意图，issue_opened 回声/派发入口据此跳过默认场景。
+    _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
     task_id = ensure_issue_task(repo_key, issue_num, body.title.strip(), body.description or "", assignee=assignee,
                                 subtask_mode=_auto_subtask_mode,
                                 owner_user_id=str(user.get("id") or ""),
                                 # Issue #3621：创建人身份落 created_by，供挂单后续首次触发复用
-                                creator=_creator_login)
+                                creator=_creator_login,
+                                no_dispatch=_no_dispatch)
     if not task_id:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "任务建档失败"})
     _snap_id = str(getattr(body, "org_context_snapshot_id", "") or "")
@@ -7772,8 +8319,7 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
     from src.api.pipeline_status import (
-        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED,
-        STATUS_FAILED_PASSED, STATUS_SKIPPED, passed_failure_indices)
+        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_SKIPPED)
 
     out: dict = {}
     if not keys:
@@ -7869,13 +8415,6 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
                     _row["raw_status"] = _raw_status
                     _row["takeover"] = True
                 _statuses.append(_row)
-        # Issue #6539：与 compute_node_statuses 同口径——更靠后阶段已实际推进时，
-        # 前置失败改标 failed_passed，避免卡片兜底帧把「失败但已继续」画成整条失败。
-        for _i in passed_failure_indices(
-                [r["status_num"] for r in _statuses],
-                [r.get("latest_seq") for r in _statuses]):
-            _statuses[_i]["status"] = "failed_passed"
-            _statuses[_i]["status_num"] = STATUS_FAILED_PASSED
         out[key] = _statuses
 
     return out

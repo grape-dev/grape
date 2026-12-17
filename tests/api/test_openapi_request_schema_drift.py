@@ -36,6 +36,9 @@ REQUEST_MODELS = (
     # #6174 复审：BotTokenBody 的 `bot_token` 改可空并新增 `requires_workflow_write`，
     # 两份契约副本必须同步再生——否则按契约填 `bot_token=""` 的调用会命中清除分支。
     ("src.domains.mgmt.routes.repos", "BotTokenBody"),
+    # Issue #6778：workspace repush 请求体新增 `dry_run` 并收窄 `branch` 描述，两份契约
+    # 副本必须同步再生——否则按契约生成的客户端不知道有 dry_run 预览能力。
+    ("src.domains.runtime.routes.issues", "_WorkspaceRepushBody"),
 )
 
 

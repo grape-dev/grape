@@ -18,22 +18,8 @@
         </div>
       </div>
       <div class="sm__body">
-        <!-- 子 Tab：场景作用域（官方市场 / 当前仓库已应用场景） -->
-        <div class="sm__subtab">
-          <div class="seg-bar sm__seg">
-            <a
-              :class="{ ac: activeScope === 'official' }"
-              @click="setMarketScope('official')"
-              >{{ tt('scene_scope_official') }}</a
-            >
-            <a :class="{ ac: activeScope === 'repo' }" @click="setMarketScope('repo')">{{
-              tt('scene_scope_repo')
-            }}</a>
-          </div>
-        </div>
-
         <!-- 精选场景 -->
-        <div v-if="activeScope === 'official' && featured.length" class="apple-card">
+        <div v-if="featured.length" class="apple-card">
           <div class="cd-h">
             <h2>🌟 {{ tt('featured_scenes') }}</h2>
           </div>
@@ -141,7 +127,7 @@
             </div>
           </div>
         </div>
-        <div v-if="activeScope === 'official'" class="sm__cta">
+        <div class="sm__cta">
           <span class="sm__cta-ic">✦</span>
           <div class="sm__cta-body">
             <div class="sm__cta-title">{{ tt('wish_cta_title') }}</div>
@@ -248,28 +234,12 @@
         </div>
 
         <template v-if="detailTab === 'ov'">
-          <!-- 场景介绍 -->
-          <template v-if="introSlots.length">
-            <div class="cd-h sm__sech">
-              <h2>{{ tt('scene_intro') }}</h2>
-            </div>
-            <div class="sm__flow-wrap">
-              <div class="sm__intro-block">
-                <div v-for="slot in introSlots" :key="slot.key" class="sm__intro-sec">
-                  <div class="sm__intro-h">{{ slot.title }}</div>
-                  <div class="sm__intro-text">{{ slot.text }}</div>
-                </div>
-              </div>
-            </div>
-          </template>
-
-        <!-- 执行流程 -->
-        <template v-if="detailSkills.length">
+          <!-- 执行流程 + 场景介绍 -->
           <div class="cd-h sm__sech">
             <h2>{{ tt('execution_flow') }}</h2>
           </div>
           <div class="sm__flow-wrap">
-            <div class="sm__flow-grid">
+            <div v-if="detailSkills.length" class="sm__flow-grid">
               <template v-for="(sk, i) in detailSkills" :key="'f' + i">
                 <div :class="['sm__fcard', { 'sm__fcard--del': sk.skill_deleted }]">
                   <div
@@ -305,9 +275,51 @@
                 <span v-if="i < detailSkills.length - 1" class="sm__farrow">→</span>
               </template>
             </div>
+            <div class="sm__intro-block">
+              <div v-for="slot in introSections" :key="slot.key" class="sm__intro-sec">
+                <div v-if="slot.title" class="sm__intro-h">{{ slot.title }}</div>
+                <div class="sm__intro-text">{{ slot.text }}</div>
+              </div>
+            </div>
           </div>
-        </template>
 
+          <!-- 用户评论 -->
+          <div class="cd-h sm__sech">
+            <h2>
+              {{ tt('user_comments') }}<span class="sm__count">{{ comments.total }}</span>
+            </h2>
+          </div>
+          <div class="sm__flow-wrap sm__comments">
+            <div class="sm__comment-form">
+              <textarea
+                v-model="commentDraft"
+                class="sm__ta"
+                rows="3"
+                maxlength="1000"
+                :placeholder="tt('comment_placeholder')"
+              ></textarea>
+              <div class="sm__comment-actions">
+                <span class="sm__hint">{{ commentDraft.length }}/1000</span>
+                <AGButton size="sm" :disabled="commentBusy" @click="submitComment">{{
+                  commentBusy ? tt('comment_submitting') : tt('comment_submit')
+                }}</AGButton>
+              </div>
+            </div>
+            <div v-if="!comments.comments.length" class="sm__prac-empty">
+              {{ tt('comment_empty') }}
+            </div>
+            <div v-for="c in comments.comments" :key="'cm-' + c.id" class="sm__comment">
+              <div class="sm__comment-head">
+                <b>{{ c.user_name || tt('anonymous') }}</b><span>{{ c.created_at }}</span>
+              </div>
+              <div class="sm__comment-body">{{ c.content }}</div>
+            </div>
+            <div v-if="comments.total > comments.comments.length" class="sm__more">
+              <AGButton size="sm" variant="plain" @click="loadMoreComments">{{
+                tt('load_more')
+              }}</AGButton>
+            </div>
+          </div>
         </template>
 
         <!-- 技能套件 -->
@@ -636,7 +648,7 @@ import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
 import { nextSceneName as pickSceneName } from '@/lib/scene-name'
-import { plainTextSummary } from '../lib/plainTextSummary.js'
+import { sceneSummary } from '../lib/plainTextSummary.js'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -650,13 +662,12 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
+  anonymous: '用户',
   scenes_tab: '场景',
   plugins_tab: '插件',
   skills_tab: '技能',
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
   market_intro_skill: '是单个 Agent 的能力包',
-  scene_scope_official: '场景市场',
-  scene_scope_repo: '仓库场景',
   featured_scenes: '精选场景',
   all_scenes: '全部场景',
   search_placeholder: '搜索场景名称或描述',
@@ -674,6 +685,27 @@ const keyDefaults = {
   error_param_missing: '场景参数缺失，已返回场景列表',
   error_scene_not_found: '场景不存在',
   execution_flow: '执行流程',
+  slot_scope: '适用范围',
+  slot_steps: '使用方法',
+  slot_review: '人工评审点',
+  slot_depends: '前置依赖',
+  slot_nodes: '节点职责说明',
+  slot_products: '产出说明',
+  intro_empty: '暂无说明',
+  scene_vars_title: '变量说明',
+  scene_var_default: '默认值：',
+  scene_var_optional: '可选',
+  scene_var_secret: '敏感',
+  scene_var_undescribed: '未提供说明',
+  scene_node_fallback: '处理节点',
+  user_comments: '用户评论',
+  comment_placeholder: '写下你的使用体验…',
+  comment_submit: '发表评论',
+  comment_submitting: '发表中...',
+  comment_empty: '暂无评论，来抢沙发',
+  comment_failed: '发表失败',
+  load_more: '加载更多',
+  login_required: '请先登录后再发表评论',
   featured_tag: '精选',
   repos_in_use: '仓库在用',
   apply_confirm_title: '确认覆盖应用',
@@ -798,21 +830,9 @@ const sort = ref('latest')
 const page = ref(1)
 const pageSize = ref(20)
 const listLoading = ref(false)
-// Issue #6092 C：场景市场增加「仓库场景」作用域，让已应用（scope=repo）场景及其
-// health.all_offline 徽标真正进入列表；官方模板无引擎绑定，仍按 official 读取。
-const activeScope = ref('official')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 function loadList() {
-  var scope = activeScope.value
-  var repo = currentRepoFullName()
-  if (scope === 'repo' && !repo) {
-    // 无当前仓库上下文时后端会 fail-closed 返回空，避免展示跨仓场景。
-    scenes.value = []
-    total.value = 0
-    listLoading.value = false
-    return
-  }
   listLoading.value = true
   let qs =
     '?sort=' +
@@ -821,9 +841,7 @@ function loadList() {
     page.value +
     '&page_size=' +
     pageSize.value +
-    '&scope=' +
-    scope
-  if (scope === 'repo') qs += '&repo=' + encodeURIComponent(repo)
+    '&scope=official'
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
   if (activeL1.value) qs += '&cat_l1_id=' + activeL1.value
   if (activeL2.value) qs += '&cat_l2_id=' + activeL2.value
@@ -842,14 +860,10 @@ function loadList() {
     })
 }
 function stale() {
-  return G.window._currentView !== 'scene-market:' + activeScope.value
+  return G.window._currentView !== 'scene-market:official'
 }
 
 function loadFeatured() {
-  if (activeScope.value !== 'official') {
-    featured.value = []
-    return
-  }
   G.API.get('/scenes/market?sort=latest&limit=4&featured_only=1&scope=official')
     .then(function (d) {
       if (!stale()) featured.value = d.scenes || []
@@ -876,30 +890,12 @@ function loadMarket() {
   total.value = 0
   featured.value = []
   listLoading.value = true
-  G.window._currentView = 'scene-market:' + activeScope.value
+  G.window._currentView = 'scene-market:official'
   loadCategories()
   loadFeatured()
   loadList()
 }
 
-function setMarketScope(scope) {
-  if (scope === activeScope.value) return
-  activeScope.value = scope
-  page.value = 1
-  activeL1.value = 0
-  activeL2.value = 0
-  featured.value = []
-  G.window._currentView = 'scene-market:' + scope
-  if (scope === 'repo' && !currentRepoFullName()) {
-    scenes.value = []
-    total.value = 0
-    listLoading.value = false
-    G.app.showToast(tf('toast.select_repo_first', '请先选择仓库'))
-    return
-  }
-  loadFeatured()
-  loadList()
-}
 function doSearch() {
   q.value = qDraft.value
   page.value = 1
@@ -958,29 +954,155 @@ const isOfficial = computed(
 )
 const detailSkills = computed(() => (detail.value && detail.value.skills) || [])
 
-// ── Issue #6577：详情页签 / 场景介绍 / 赞踩 / 实践 / 留言 ──
+// ── Issue #6577 / #6780：详情页签 / 场景介绍 / 赞踩 / 实践 / 留言 / 评论 ──
 const detailTab = ref('ov')
-const INTRO_SLOTS = [
-  ['scope', 'slot_scope'],
-  ['steps', 'slot_steps'],
-  ['review', 'slot_review'],
-  ['depends', 'slot_depends'],
-  ['products', 'slot_products'],
-]
-const introSlots = computed(function () {
-  var intro = (detail.value && detail.value.intro) || {}
-  var out = []
-  for (var i = 0; i < INTRO_SLOTS.length; i++) {
-    var key = INTRO_SLOTS[i][0]
-    var text = intro[key]
-    if (text) out.push({ key: key, title: tt(INTRO_SLOTS[i][1]), text: text })
-  }
-  return out
+
+const fullSummary = computed(function () {
+  var raw = (detail.value && (detail.value.market_description || detail.value.description)) || ''
+  return sceneSummary(raw, 0)
 })
 const bannerSummary = computed(function () {
-  var raw = (detail.value && (detail.value.market_description || detail.value.description)) || ''
-  return plainTextSummary(raw, 90)
+  return sceneSummary(fullSummary.value, 90)
 })
+// 变量来源 = scene_market.preset_custom_fields；敏感项不展示默认值。
+const sceneVariables = computed(function () {
+  var raw = (detail.value && detail.value.preset_custom_fields) || '[]'
+  var list = []
+  try {
+    list = typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch (e) {
+    list = []
+  }
+  if (!Array.isArray(list)) return []
+  return list
+    .map(function (f) {
+      if (!f || !f.name) return null
+      var secret = !!f.is_secret
+      var fallback = secret ? '' : (f.default_value || f.value || '')
+      return {
+        name: f.name,
+        description: f.description || '',
+        default: fallback,
+        secret: secret,
+      }
+    })
+    .filter(Boolean)
+})
+const variableText = computed(function () {
+  var rows = sceneVariables.value
+  if (!rows.length) return ''
+  var items = rows.map(function (v) {
+    var tail = v.default
+      ? '（' + tt('scene_var_default') + v.default + '）'
+      : '（' + tt('scene_var_optional') + '）'
+    var flag = v.secret ? ' · ' + tt('scene_var_secret') : ''
+    return v.name + flag + '：' + (v.description || tt('scene_var_undescribed')) + tail
+  })
+  return tt('scene_vars_title') + '：' + items.join('；')
+})
+const nodeDutyText = computed(function () {
+  var rows = detailSkills.value
+  if (!rows.length) return ''
+  return rows
+    .map(function (sk, i) {
+      var label = agentMeta(sk).label || skillName(sk) || tt('scene_node_fallback')
+      return i + 1 + '. ' + label + '：' + (sk.role_desc || tt('intro_empty'))
+    })
+    .join('\n')
+})
+const introSections = computed(function () {
+  var intro = (detail.value && detail.value.intro) || {}
+  var introText =
+    fullSummary.value +
+    '\n' +
+    tt('slot_scope') +
+    '：' +
+    (intro.scope || tt('intro_empty'))
+  var usageText = [intro.steps, variableText.value].filter(Boolean).join('\n')
+  var sections = [
+    { key: 'intro', title: tt('scene_intro'), text: introText },
+    { key: 'steps', title: tt('slot_steps'), text: usageText },
+    { key: 'review', title: tt('slot_review'), text: intro.review },
+    { key: 'nodes', title: tt('slot_nodes'), text: nodeDutyText.value },
+    { key: 'products', title: tt('slot_products'), text: intro.products },
+  ]
+  if (intro.depends) {
+    sections.push({ key: 'depends', title: tt('slot_depends'), text: intro.depends })
+  }
+  return sections.map(function (s) {
+    return { key: s.key, title: s.title, text: s.text || tt('intro_empty') }
+  })
+})
+
+const commentDraft = ref('')
+const commentBusy = ref(false)
+const comments = reactive({ comments: [], total: 0, page: 1, pageSize: 20 })
+function resetSceneComments() {
+  commentDraft.value = ''
+  comments.comments = []
+  comments.total = 0
+  comments.page = 1
+}
+function loadSceneComments(id, reset) {
+  if (!id) return
+  var page = reset ? 1 : comments.page + 1
+  G.API.get(
+    '/scenes/market/' +
+      encodeURIComponent(id) +
+      '/comments?page=' +
+      page +
+      '&page_size=' +
+      comments.pageSize
+  )
+    .then(function (r) {
+      if (String(detailId.value) !== String(id)) return
+      var list = r.comments || []
+      comments.comments = reset ? list : comments.comments.concat(list)
+      comments.total = r.total || 0
+      comments.page = page
+    })
+    .catch(function (e) {
+      console.warn('loadSceneComments failed for scene', id, e)
+      if (reset) G.app.showToast(tt('comment_load_failed'))
+    })
+}
+function loadMoreComments() {
+  loadSceneComments(detailId.value, false)
+}
+function submitComment() {
+  if (!detailId.value || commentBusy.value) return
+  var u
+  try {
+    u = JSON.parse(G.window.localStorage.getItem('user') || 'null')
+  } catch (e) {
+    u = null
+  }
+  if (!u) {
+    G.app.showToast(tt('login_required'))
+    if (G.app.showLogin) G.app.showLogin()
+    return
+  }
+  var content = (commentDraft.value || '').trim()
+  if (!content) return
+  commentBusy.value = true
+  G.API.post('/scenes/market/' + encodeURIComponent(detailId.value) + '/comments', {
+    content: content,
+  })
+    .then(function (r) {
+      commentBusy.value = false
+      commentDraft.value = ''
+      if (r && r.comment) {
+        comments.comments.unshift(r.comment)
+        comments.total += 1
+        if (detail.value) detail.value.comment_count = (detail.value.comment_count || 0) + 1
+      }
+    })
+    .catch(function (e) {
+      commentBusy.value = false
+      G.app.showToast((e && e.message) || tt('comment_failed'))
+    })
+}
+
 const reaction = computed(function () {
   return (detail.value && detail.value.reaction) || { mine: 0, up: 0, down: 0 }
 })
@@ -1118,6 +1240,7 @@ function openDetail(id) {
   detailTab.value = 'ov'
   practices.value = []
   practiceLoaded.value = false
+  resetSceneComments()
   loadDetailData(detailId.value)
 }
 // Issue #5002：卡片点击先校验场景对象，对齐 SkillsView.openScene 的 !s || !s.id 守卫。
@@ -1130,11 +1253,13 @@ function loadDetailData(id) {
   detailTab.value = 'ov'
   practices.value = []
   practiceLoaded.value = false
+  resetSceneComments()
   G.API.get('/scenes/market/' + id)
     .then(function (d) {
       if (G.window._currentView !== 'scene-detail') return
       detail.value = d
       detailLoading.value = false
+      loadSceneComments(id, true)
     })
     .catch(function (e) {
       if (G.window._currentView !== 'scene-detail') return
@@ -1719,9 +1844,6 @@ onMounted(function () {
 }
 .sm__body {
   text-align: left;
-}
-.sm__subtab {
-  margin-bottom: 20px;
 }
 .sm__count {
   font-size: 10px;
@@ -2526,6 +2648,14 @@ onMounted(function () {
   border: 1px solid var(--hairline, #e5e7eb);
   border-radius: 12px;
   background: var(--c, #fff);
+  margin-top: 12px;
+}
+.sm__intro-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--t1, #111827);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline, #e5e7eb);
 }
 .sm__intro-h {
   font-size: 12px;
@@ -2637,5 +2767,53 @@ onMounted(function () {
 .sm__ta:focus {
   border-color: var(--a-text);
   background: var(--c);
+}
+.sm__comments {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sm__comment-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sm__comment-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+.sm__hint {
+  font-size: 11px;
+  color: var(--t3);
+}
+.sm__comment {
+  padding: 10px 14px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  border-radius: 10px;
+  background: var(--c, #fff);
+}
+.sm__comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.sm__comment-head b {
+  font-size: 12px;
+  color: var(--t1, #111827);
+}
+.sm__comment-body {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--t2);
+  white-space: pre-line;
+}
+.sm__more {
+  display: flex;
+  justify-content: center;
 }
 </style>

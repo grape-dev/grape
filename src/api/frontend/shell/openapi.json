@@ -17089,7 +17089,7 @@
           "a2a"
         ],
         "summary": "Hand off to another agent (A2A)",
-        "description": "Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token.",
+        "description": "Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token. A status-gate rejection (issue_closed / task_cancelled / issue_closed_prematurely) returns HTTP 200 with ok=false and skipped=<reason>, the same envelope as other skipped handoffs; skipped is a closed enum documented in contracts/a2a_handoff_response.schema.json and an unregistered code is returned as a failure (HTTP 500, handoff_result=failed), never as a skipped success.",
         "operationId": "a2a_handoff",
         "requestBody": {
           "content": {
@@ -18117,6 +18117,143 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ScenePracticeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/market/{market_id}/comments": {
+      "get": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "List scene comments",
+        "description": "Paged user comments for a scene (newest first). Login not required.",
+        "operationId": "scenes_market_comments_list",
+        "parameters": [
+          {
+            "name": "market_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Market Id"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Page Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Post scene comment",
+        "description": "Posts a plain-text user comment (login required, max 1000 chars).",
+        "operationId": "scenes_market_comments_create",
+        "parameters": [
+          {
+            "name": "market_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Market Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneCommentRequest"
               }
             }
           }
@@ -20931,6 +21068,191 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "PR failure diagnosis (read-only)",
+        "description": "Issue #6789: read-only diagnosis for a PR subscription failure — PR state, failure rounds, original event/round, scene, whether the task actually started, readable failure reason, existing verification/disposition/intervention ticket. Unknown facts are marked in `unknown`; no write happens on read. `suggestions` lists actions with target/scene/creates_issue/dispatches and blocked reasons. Only repo-scoped readers.",
+        "operationId": "issues_pr_diagnosis",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "pr_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Pr Number"
+            }
+          },
+          {
+            "name": "scene_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 255,
+              "default": "",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "event_seq",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Event Seq"
+            }
+          },
+          {
+            "name": "intervention_issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "default": "",
+              "title": "Intervention Issue"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Register PR failure disposition (idempotent)",
+        "description": "Issue #6789: disposition of ONE failed event of a PR. `reason` is required; `evidence` optional. Idempotency key = (repo, PR, event_seq, actor) — repeated confirmation does not write twice. Does NOT rewrite events.status: the original task stays failed; the PR card leaves the failed board only when no undisposed failure remains. User-only; requires the caller to be a member of the repo.",
+        "operationId": "issues_pr_disposition",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "pr_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Pr Number"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_PrDispositionBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/issues/{issue_id}/start": {
       "post": {
         "tags": [
@@ -21236,6 +21558,85 @@
           },
           "409": {
             "description": "Workspace rebuild blocked (baseline unavailable)"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/{issue_id}/workspace/repush": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Repush archived worktree bundle (idempotent)",
+        "description": "Issue #6778: reads the latest worktree.bundle archive, fetches its unpushed commit chain, and creates/pushes the target branch (optionally opens an MR). Idempotent: when the remote branch already contains the head, returns already=true without pushing or opening a duplicate MR. Non-fast-forward updates are refused. Requires repository access; writes an admin_action audit event.",
+        "operationId": "issues_workspace_repush",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_WorkspaceRepushBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "No permission to access this repository"
+          },
+          "404": {
+            "description": "No archived bundle for the issue"
+          },
+          "409": {
+            "description": "Repush refused (non-fast-forward / VCS unreachable)"
           },
           "422": {
             "description": "Validation Error",
@@ -22168,6 +22569,69 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/issues/{issue_id}/qa-conclusion": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "QA/maintainer re-register or clear QA verdict",
+        "description": "Issue #6530：QA/SRE 对某个 Issue 重登记（pass/fail）或解除（clear）QA 结论，写入一条人工 QA 结论事件（含 actor/理由留痕），解除后 `pulls merge` 不再因旧 QA 结论返回 409。Session-only (tk_)，repo 匹配，agent_type ∈ {qa, sre}。",
+        "operationId": "issues_qa-conclusion",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_QaConclusionOverrideBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/issues/{issue_id}/clarify": {
       "post": {
         "tags": [
@@ -22422,7 +22886,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)?$",
+              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)?$",
               "default": "",
               "title": "Status"
             }
@@ -22639,7 +23103,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$",
+              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)$",
               "default": "",
               "title": "Status"
             }
@@ -22851,7 +23315,7 @@
           "issues"
         ],
         "summary": "Create issue (unified entry)",
-        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created).",
+        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
         "operationId": "issues_create",
         "parameters": [
           {
@@ -23339,7 +23803,7 @@
           "runtime"
         ],
         "summary": "Single runtime health detail",
-        "description": "Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability.",
+        "description": "Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability. Issue #6770: a worker session (tk_) reads only the runtime its own task runs on.",
         "operationId": "runtime_machine_health_detail",
         "parameters": [
           {
@@ -23383,7 +23847,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/admin/batch-recover": {
@@ -23776,7 +24240,7 @@
           "runtime"
         ],
         "summary": "List runtime tasks",
-        "description": "Tasks of a device (front-end device view).",
+        "description": "Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied.",
         "operationId": "runtime_tasks_list",
         "parameters": [
           {
@@ -23854,7 +24318,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/runtimes/{runtime_id}/sessions": {
@@ -23956,6 +24420,59 @@
               "type": "integer",
               "default": 50,
               "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/runtime/credentials/{cid}/worker-instances": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Active worker instances by credential",
+        "description": "Worker instances currently holding a lease under one credential (Issue #6759). Operators and dispatch read which hosts/workdirs/pids share the credential, so a same-credential identity conflict is visible without scanning Worker or server logs.",
+        "operationId": "runtime_credential_worker_instances",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cid"
             }
           }
         ],
@@ -25872,7 +26389,7 @@
           "knowledge"
         ],
         "summary": "Create knowledge entry",
-        "description": "Creates a knowledge entry from plain text (source=manual).",
+        "description": "Creates a knowledge entry from plain text. Credentials: user JWT / grape_ API Key / internal (user_scope, source=manual, repo membership checked), or a task session (tk_) holding the knowledge:write scope (source=agent, limited to the session's bound repo; out-of-scope repo/scene returns 403 with capability=repo_scope/scene_scope, missing scope returns 403 capability=knowledge:write).",
         "operationId": "knowledge_entry_create",
         "requestBody": {
           "content": {
@@ -25915,7 +26432,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/knowledge/{knowledge_id}": {
@@ -26036,7 +26553,7 @@
           "knowledge"
         ],
         "summary": "Delete knowledge entry",
-        "description": "Deletes a source=manual knowledge entry.",
+        "description": "Deletes a source=manual knowledge entry (creator only) or a source=agent entry (repository admin).",
         "operationId": "knowledge_delete",
         "parameters": [
           {
@@ -34691,7 +35208,13 @@
               }
             ],
             "title": "Pr Number",
-            "description": "Optional PR anchor; its base.sha is the first resolution source."
+            "description": "Optional PR anchor; its base.sha is the first resolution source. 0 / empty means 'no PR' (build card) and resolves via target branch."
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "description": "Optional execution task anchor. When set, the task's issue/event is used for backfill and the response reports runtime readiness (commit binding) separately from base-sha resolution.",
+            "default": ""
           },
           "target_branch": {
             "type": "string",
@@ -37875,6 +38398,31 @@
             "type": "object",
             "title": "Probe Results",
             "default": {}
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "device_name": {
+            "type": "string",
+            "title": "Device Name",
+            "default": ""
+          },
+          "host_name": {
+            "type": "string",
+            "title": "Host Name",
+            "default": ""
+          },
+          "workdir": {
+            "type": "string",
+            "title": "Workdir",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
           }
         },
         "type": "object",
@@ -38094,6 +38642,31 @@
             "type": "object",
             "title": "Probe Results",
             "default": {}
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "device_name": {
+            "type": "string",
+            "title": "Device Name",
+            "default": ""
+          },
+          "host_name": {
+            "type": "string",
+            "title": "Host Name",
+            "default": ""
+          },
+          "workdir": {
+            "type": "string",
+            "title": "Workdir",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
           },
           "engine_uids": {
             "items": {
@@ -39906,6 +40479,26 @@
             "type": "array",
             "title": "Local Skills",
             "default": []
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "host_name": {
+            "type": "string",
+            "title": "Host Name",
+            "default": ""
+          },
+          "workdir": {
+            "type": "string",
+            "title": "Workdir",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
           }
         },
         "type": "object",
@@ -40187,6 +40780,18 @@
         },
         "type": "object",
         "title": "SceneAdvancedOptionsRevealBody"
+      },
+      "SceneCommentRequest": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SceneCommentRequest",
+        "description": "场景评论入参（Issue #6780，纯文本）。"
       },
       "SceneDeployUrlBody": {
         "properties": {
@@ -41538,6 +42143,50 @@
         "type": "object",
         "title": "_IssueStatusBody"
       },
+      "_PrDispositionBody": {
+        "properties": {
+          "event_seq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Event Seq",
+            "description": "被处置的失败事件 seq（必填）",
+            "default": 0
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "description": "处置动作（mark_disposed）",
+            "default": "mark_disposed"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "description": "处置原因（handler 校验：空值返回 400）",
+            "default": ""
+          },
+          "evidence": {
+            "type": "string",
+            "title": "Evidence",
+            "description": "处置证据/补验链接（可选）",
+            "default": ""
+          },
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "description": "失败事件所属场景（可选，用于消歧）",
+            "default": ""
+          },
+          "intervention_issue": {
+            "type": "string",
+            "title": "Intervention Issue",
+            "description": "补关联已办结的介入单号（可选）",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_PrDispositionBody",
+        "description": "Issue #6789：处置登记请求体。reason 由 handler 校验必填，evidence 可选。"
+      },
       "_ProductionReleaseBody": {
         "properties": {
           "candidate_sha": {
@@ -41564,6 +42213,27 @@
         },
         "type": "object",
         "title": "_ProductionReleaseBody"
+      },
+      "_QaConclusionOverrideBody": {
+        "properties": {
+          "verdict": {
+            "type": "string",
+            "title": "Verdict",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "pr_number": {
+            "type": "integer",
+            "title": "Pr Number",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "_QaConclusionOverrideBody"
       },
       "_ReviewPassBody": {
         "properties": {
@@ -41602,6 +42272,54 @@
         "type": "object",
         "title": "_ReviewRejectBody"
       },
+      "_WorkspaceRepushBody": {
+        "properties": {
+          "agent": {
+            "type": "string",
+            "title": "Agent",
+            "description": "工作区角色（默认 coding）",
+            "default": "coding"
+          },
+          "pr_number": {
+            "type": "string",
+            "title": "Pr Number",
+            "description": "PR 维度工作区编号（可选，同 Issue 多 PR 隔离）",
+            "default": ""
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "description": "重建时重挂执行态租约的任务 id（可选，reset 忽略）",
+            "default": ""
+          },
+          "keep_archive": {
+            "type": "boolean",
+            "title": "Keep Archive",
+            "description": "保留该 Issue 的归档快照（默认清理，避免旧归档回放再次污染工作区）",
+            "default": false
+          },
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "description": "目标分支（可选，缺省取归档记录/feat/issue-N；仅接受 feat/* 或归档/Issue 分支）",
+            "default": ""
+          },
+          "open_mr": {
+            "type": "boolean",
+            "title": "Open Mr",
+            "description": "推送成功后是否创建 MR（可选）",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "只做分支/租约/fast-forward 判定，不落地推送（可选）",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "_WorkspaceRepushBody"
+      },
       "_WorkspaceResetBody": {
         "properties": {
           "agent": {
@@ -41621,6 +42339,12 @@
             "title": "Task Id",
             "description": "重建时重挂执行态租约的任务 id（可选，reset 忽略）",
             "default": ""
+          },
+          "keep_archive": {
+            "type": "boolean",
+            "title": "Keep Archive",
+            "description": "保留该 Issue 的归档快照（默认清理，避免旧归档回放再次污染工作区）",
+            "default": false
           }
         },
         "type": "object",
@@ -42320,8 +43044,12 @@
       "/api/devbox/credentials/status",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
+      "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/workspace/rebuild",
+      "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
+      "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
+      "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
       "/api/obs/plugin-calls",
       "/api/obs/plugin-calls/summary",
       "/api/obs/plugin-coverage",
@@ -42336,9 +43064,11 @@
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
       "/api/runtime/sandbox-lifecycle-events",
       "/api/scenes/market/wishes",
+      "/api/scenes/market/{market_id}/comments",
       "/api/scenes/market/{market_id}/practices",
       "/api/scenes/market/{market_id}/reaction",
       "/api/scenes/plugins/{agent_type}",
@@ -42515,7 +43245,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 453,
+  "x-endpoint-count": 459,
   "x-groups": [
     "a2a",
     "agents",
@@ -42556,6 +43286,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "76015ba84c",
-  "x-generated-at": "2026-12-12T16:47:33.424891+00:00"
+  "x-source-commit": "013d86e5c8",
+  "x-generated-at": "2026-12-15T04:33:21.264578+00:00"
 }

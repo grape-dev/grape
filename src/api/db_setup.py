@@ -83,6 +83,7 @@ from src.domains.mgmt.schema_ddl import (
 from src.domains.mgmt.scene_market_detail_schema import (
     _SCENE_PRACTICE_DDL,
     _SCENE_WISH_DDL,
+    _SCENE_COMMENT_DDL,
 )
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
@@ -128,8 +129,12 @@ from src.domains.runtime.schema_ddl import (
     _WEBHOOK_INBOX_DDL,
     # Issue #6102：pulls create 的「合入后自动关闭」待关闭登记表
     _PR_ISSUE_AUTO_CLOSE_DDL,
+    _FOLDED_TERMINAL_DDL,
     # Issue #6158：任务提交绑定（workspace_id + task_sha + head_ref/base_ref）权威读回表
     _AGENT_TASK_COMMIT_BINDINGS_DDL,
+    # Issue #6789：PR 订阅失败处置登记 + 介入建单票据（新装库首跑建表；存量库 IF NOT EXISTS 兼得）
+    _PR_FAILURE_DISPOSITION_DDL,
+    _PR_INTERVENTION_TICKET_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -472,6 +477,8 @@ CREATE TABLE IF NOT EXISTS bot_seen_messages (
     # Issue #6577：场景实践 / 市场留言（新装库首跑；存量库由 202612100003 建表）
     ("grape_t_scene_practice", _SCENE_PRACTICE_DDL),
     ("grape_t_scene_wish", _SCENE_WISH_DDL),
+    # Issue #6780：场景概览用户评论（新装库首跑；存量库由 202612140004 建表补序）
+    ("grape_t_scene_comment", _SCENE_COMMENT_DDL),
     ("scene_skill_ref", _SCENE_SKILL_REF_DDL),
     # 引擎绑定真实性同步：场景引擎解绑审计表
     ("scene_engine_detach_log", _SCENE_ENGINE_DETACH_LOG_DDL),
@@ -624,8 +631,12 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
     # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
     ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
+    ("grape_t_folded_terminal", _FOLDED_TERMINAL_DDL),
     # Issue #6158：任务提交绑定权威读回表
     ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
+    # Issue #6789：PR 失败处置登记 + 介入建单票据
+    ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
+    ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -1191,6 +1202,11 @@ def _create_indexes():
         # P2-B (Issue #357): Composite index for OR-pair queries (repo_key=? AND issue_id=?)
         # Eliminates full table scan in _batch_fetch_agent_statuses / _batch_fetch_pr_issue_keys
         "CREATE INDEX IF NOT EXISTS idx_events_repo_issue ON events(repo_key, issue_id)",
+        # Issue #7083：A2A 去重 / status 查询按 issue+agent+活跃态收敛。
+        "CREATE INDEX IF NOT EXISTS idx_events_repo_issue_agent_status "
+        "ON events(repo_key, issue_id, agent_type, status)",
+        # Issue #7083：去重账本回填按 created_at 范围扫描，避免全表扫描。
+        "CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at)",
         "CREATE INDEX IF NOT EXISTS idx_agent_sessions_repo ON devops_agent_session(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_event_route_config_repo ON event_route_config(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_bot_seen_messages_app_id ON bot_seen_messages(app_id)",
@@ -4741,6 +4757,15 @@ def _process_role() -> str:
     return ""
 
 
+def _skip_db_init() -> bool:
+    """`GRAPE_SKIP_DB_INIT` 置位 = 本进程不碰 schema（蓝实例、执行侧 agent）。
+
+    迁移入口与建表入口共用本谓词：判定只有一处，入口再多也不会各自漂移。
+    """
+    return (os.environ.get("GRAPE_SKIP_DB_INIT") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def current_migration_domain() -> str:
     """本进程负责的迁移域（只在三库分库模式下返回非空）。
 
@@ -5181,6 +5206,11 @@ def run_domain_migrations() -> None:
     runtime 表只由 event 进程跑（worker 与 event 共库，避免并发重复 DDL），
     insight 由 insight 进程跑；mgmt 仍走 init_database() 的常规路径。
     """
+    # 蓝绿部署：蓝实例置位时不碰 schema，pending 迁移由正式实例收敛。台账与
+    # verify_migration_targets 自身也落 DDL，必须先返回。
+    if _skip_db_init():
+        log.info("GRAPE_SKIP_DB_INIT 已置位：跳过域迁移（蓝实例不碰 schema，由正式实例收敛）")
+        return
     # Issue #3527：此处 owner 为空 → 直接 return，本进程未执行
     # 任何域迁移，文案与 run_pending_migrations 的「不筛域跑全量」区分。
     _warn_missing_migration_owner_if_multi_db("domain")
@@ -5900,8 +5930,8 @@ def init_database():
     既污染日志又把启动拖到几分钟，导致心跳迟迟不发、凭据被判失联。
     建表迁移只应由主控进程（mgmt/event/worker/insight）执行。
     """
-    if (os.environ.get("GRAPE_SKIP_DB_INIT") or "").strip().lower() in ("1", "true", "yes", "on"):
-        log.info("GRAPE_SKIP_DB_INIT=1：跳过 schema 初始化/迁移（执行侧 agent 不需要建表）")
+    if _skip_db_init():
+        log.info("GRAPE_SKIP_DB_INIT 已置位：跳过 schema 初始化/迁移（执行侧 agent 不需要建表）")
         return
 
     # kernel 端口绑定（装配层职责）：kernel 只依赖 src.kernel.ports，实现由本层注入。
@@ -9832,6 +9862,13 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
+# Issue #7083：PR 审查去重账本迁出 events.payload 为独立表（等值 + 时间窗查询），
+# 近窗口存量回填 + events(repo_key, issue_id, agent_type, status) 复合索引。
+# 同 #4385 注册式建表判例：存量库不跑 _create_tables，必须迁移建表建索引。
+from src.domains.runtime.migrations.ensure_pr_review_dedupe_keys_table import (
+    MIGRATION as _M_PR_REVIEW_DEDUPE_KEYS,
+)
+register_migration(**_M_PR_REVIEW_DEDUPE_KEYS)
 # Issue #5490：agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
 # plugin_install_requests 建表（存量库此前无该表，入队异常被吞 → 队列恒不可用）。
 from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
@@ -9878,6 +9915,20 @@ register_migration(
     fn=_fn_run_id_registry,
     post_check=_postcheck_run_id_registry,
 )
+# Issue #6759：同一凭据下活跃 Worker 实例与租约台账。register 逐实例登记并检测
+# 身份冲突，heartbeat 续租；注册式建表（同 #4385/#4913 判例，只进冻结老轨对存量库无效）。
+from src.domains.runtime.migrations.worker_instances_table import (
+    MIGRATION as _M_WORKER_INSTANCES,
+)
+register_migration(**_M_WORKER_INSTANCES)
+# Issue #4809：对账 sweeper 终态扫描复合索引 (state, last_refresh_at)。终态行无删除路径、
+# 随任务量单调累积，单列索引只能命中 state，下界过滤与 ORDER BY DESC 仍要回表排序；
+# 比较列被包裹（COALESCE(...) >= ?）会让索引进一步失效。取号：202612160002 已被本分支
+# issue6759-worker-instances-table 占用，顺延取 202612160003。
+from src.domains.runtime.migrations.cloud_sandboxes_state_refresh_index import (
+    MIGRATION as _M_CLOUD_SB_STATE_REFRESH_IDX,
+)
+register_migration(**_M_CLOUD_SB_STATE_REFRESH_IDX)
 def _fn_platform_webhook_declaration_columns() -> None:
     """F-C（Issue #5302）：webhook 五个声明位落平台行（唯一可写事实）。
 
@@ -13179,6 +13230,22 @@ register_migration(
     post_check=_post_scene_market_detail_v2,
 )
 
+# ===== Issue #6780：场景概览用户评论（202612140004）=====
+# 建 grape_t_scene_comment 并补 seq 列/消重/建序索引。新装库 DDL 已在 _NEW_TABLES，
+# 本条兜底存量库；202612140003 已盖章库不会重跑旧函数，故升版本收敛缺列库。
+from src.domains.mgmt.migrations.scene_comment_table import (
+    create_scene_comment_table as _fn_scene_comment_table,
+    verify_scene_comment_table as _post_scene_comment_table,
+)
+register_migration(
+    version="202612140004",
+    name="scene-comment-seq-index",
+    kind="safe",
+    fn=_fn_scene_comment_table,
+    domains=("mgmt",),
+    post_check=_post_scene_comment_table,
+)
+
 # ===== Issue #4040：agent_tasks.skill_allow_user 补列 =====
 # 入队时的 allow_user 口径必须随任务落库：claim 物化（_attach_skill_obs /
 # runtime_task_skill_zip）与物化门禁只能从任务行判断是否允许 user 档；缺列时
@@ -14627,6 +14694,56 @@ register_migration(
     post_check=_post_session_token_revoked_at,
 )
 
+# ===== Issue #6758：agent_runtimes 探活失败原因列（202612170001）=====
+# probe_deep 产出的 reason（startup/auth/network/model_timeout/budget_exhausted/
+# cli_error）此前在心跳消费处被丢弃，失败原因对运维不可见；本列让分类可查。
+from src.domains.runtime.migrations.probe_reason_column import (  # noqa: E402
+    add_probe_reason_column as _fn_probe_reason_column,
+    verify_probe_reason_column as _post_probe_reason_column,
+)
+register_migration(
+    version="202612170001",
+    name="issue6758-probe-reason-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_probe_reason_column,
+    post_check=_post_probe_reason_column,
+)
+
+# ===== Issue #6864：runtime_health_scores 零交付列补齐（202612150001）=====
+# zero_delivery_tasks 原先只登记在冻结老轨 ALTERS_SKILL_ENGINE_COLUMNS（Issue #6405），
+# 存量库永不执行 → 读侧每次 1054 + 现算风暴（40 分钟 69 次）。撤出老轨、改注册式迁移
+# （与 202611240006 同口径）；post_check 断言列在位才盖章。
+from src.domains.runtime.migrations.runtime_health_scores_zero_delivery_column import (  # noqa: E402
+    add_runtime_health_scores_zero_delivery_column as _fn_runtime_health_scores_zero_delivery_column,
+    verify_runtime_health_scores_zero_delivery_column as _post_runtime_health_scores_zero_delivery_column,
+)
+register_migration(
+    version="202612150001",
+    name="issue6864-zero-delivery-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_health_scores_zero_delivery_column,
+    post_check=_post_runtime_health_scores_zero_delivery_column,
+)
+
+# ===== Issue #6864：agent_tasks(repo_key, issue_id) 组合索引（202612150002）=====
+# 取消端点 UPDATE 按 repo_key+issue_id 过滤，但仓库维度索引全在老轨 _create_indexes()
+# （存量库不执行）→ status 单列大范围扫描 + Using temporary，单条持行锁 69–81s，
+# 把 complete 收口 PK 更新堵成 151s db_lock 持有（探活饿死）。与 202611240009 同型。
+from src.domains.runtime.migrations.agent_tasks_repo_issue_index import (  # noqa: E402
+    ensure_agent_tasks_repo_issue_index as _fn_agent_tasks_repo_issue_index,
+    verify_agent_tasks_repo_issue_index as _post_agent_tasks_repo_issue_index,
+)
+register_migration(
+    version="202612150002",
+    name="issue6864-agent-tasks-repo-issue-index",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_repo_issue_index,
+    post_check=_post_agent_tasks_repo_issue_index,
+)
+
 # ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040001）=====
 # chat_agent_session.plugins（会话默认插件）+ chat_messages.plugins（消息实际携带插件），
 # JSON 字符串数组、默认空。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
@@ -14732,6 +14849,36 @@ register_migration(
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
     post_check=_postcheck_create_pr_issue_auto_close_table,)
+
+# ===== Issue #2075：折叠承载 PR 合入后的终结登记表 =====
+def _fn_create_folded_terminal_table() -> None:
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    c.execute(_FOLDED_TERMINAL_DDL)
+    conn.commit()
+    log.info("Ensured table grape_t_folded_terminal (Issue #2075)")
+
+
+def _postcheck_create_folded_terminal_table() -> None:
+    """post_check：终结登记表在 runtime owner 库在位才盖章。"""
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    cursor = conn.cursor()
+    if not _table_present(cursor, "grape_t_folded_terminal"):
+        raise RuntimeError(
+            "grape_t_folded_terminal 缺失（建表迁移未生效，不盖章，下次启动重试）")
+
+
+register_migration(
+    version="202612140001",
+    name="issue2075-folded-terminal-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_folded_terminal_table,
+    post_check=_postcheck_create_folded_terminal_table,)
 # ===== Issue #5231：组织仓库清单枚举同步台账表（202612070002）=====
 # 组织关联后需按分页枚举组织命名空间下全部仓库并落 org_repo_map，同步状态
 # （拉取数/截断/失败原因/同步时间）要有落点，否则工作台只能给无原因空列表。
@@ -15002,6 +15149,24 @@ register_migration(
     post_check=_post_credential_repo_bindings,
 )
 
+# ===== Issue #6677：user_credentials 凭据健康列（202612120002）=====
+# 上游 401/403 回流需要「凭据级」状态承载（health / health_reason / checked_at）；
+# 列可空、存量不回填，新装库由 user/db.py::_CREDENTIALS_DDL 带列。已盖 legacy-stamp
+# 的存量库只跑注册式迁移，因此必须在本处登记。取号：本树既有最大号 202612100001，
+# 原取 202612110001，与 dev 批 agent-tasks-event-seq-domain 同号异名 → 顺延 202612120002。
+from src.domains.mgmt.migrations.user_credentials_health_columns import (  # noqa: E402
+    add_credential_health_columns as _fn_credential_health_columns,
+    verify_credential_health_columns as _post_credential_health_columns,
+)
+register_migration(
+    version="202612120002",
+    name="issue6677-user-credential-health-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_credential_health_columns,
+    post_check=_post_credential_health_columns,
+)
+
 # ===== Issue #4555：agent_tasks.attachments 附件派发清单（202612090002）=====
 # 派发 task payload 增加附件清单（复用 issues_center._attach_list 并补 expires_at），
 # worker/direct 据此物化到 {ws}/attachments/，prompt 引用真实本地路径、缺失降级签名 URL。
@@ -15046,6 +15211,24 @@ from src.domains.runtime.migrations.agent_tasks_event_seq_unmapped import (  # n
     add_agent_tasks_event_seq_unmapped as _fn_agent_tasks_event_seq_unmapped,
     verify_agent_tasks_event_seq_unmapped as _post_agent_tasks_event_seq_unmapped,
 )
+# ===== Issue #6125：归属待认领台账建表（202612160001）=====
+# 归属两跳全 miss 时把 (provider, platform_login, repo_key) 落台账，供认领/回填使用；
+# 新表只加进 _NEW_TABLES 对存量库无效，故必须登记本条迁移建表。
+# 取号：202612120001 被 dev 的 issue6562-env-visibility-columns 占用、202612140001 被 dev 的
+# issue2075-folded-terminal-table 占用（均同号异名），顺延至当前空闲号 202612160001。
+from src.domains.mgmt.migrations.user_attribution_pending import (  # noqa: E402
+    ensure_user_attribution_pending_thin as _fn_user_attribution_pending,
+    verify_user_attribution_pending_thin as _post_user_attribution_pending,
+)
+register_migration(
+    version="202612160001",
+    name="user-attribution-pending-ledger",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_user_attribution_pending,
+    post_check=_post_user_attribution_pending,
+)
+
 register_migration(
     version="202612100002",
     name="agent-tasks-event-seq-unmapped",
@@ -15069,3 +15252,97 @@ register_migration(
     domains=("runtime",),
     fn=_fn_channel_health_owner_last_ok,
     post_check=_post_channel_health_owner_last_ok,)
+# ===== Issue #6715：建单 trigger_pipeline=false 持久化 no-dispatch 标记（202612130002）=====
+# issue_opened 回声/派发入口读取 issue.no_dispatch，命中即跳过默认场景派发；
+# 挂单显式触发时清除。新装库由 runtime/schema_ddl._ISSUE_DDL 带列，存量库靠本条补列。
+from src.domains.runtime.migrations.issue_no_dispatch import (  # noqa: E402
+    add_issue_no_dispatch as _fn_issue_no_dispatch,
+    verify_issue_no_dispatch as _post_issue_no_dispatch,
+)
+register_migration(
+    version="202612130002",
+    name="issue6715-issue-no-dispatch-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_no_dispatch,
+    post_check=_post_issue_no_dispatch,)
+# ===== Issue #6715：补挂行持久化建单派发意图（202612130003）=====
+# 外部建单超时降级落的 pending 行携带 trigger_pipeline；补挂 finalize 读回该意图，
+# false → 建档写 no_dispatch=1、保持 stage=created、跳过 run_pipeline。新装库由
+# runtime/migrations/issue_external_sync._DDL 带列，存量库靠本条补列。
+from src.domains.runtime.migrations.issue_external_sync_no_dispatch import (  # noqa: E402
+    add_external_sync_trigger_pipeline as _fn_external_sync_trigger_pipeline,
+    verify_external_sync_trigger_pipeline as _post_external_sync_trigger_pipeline,
+)
+register_migration(
+    version="202612130003",
+    name="issue6715-external-sync-trigger-pipeline-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_external_sync_trigger_pipeline,
+    post_check=_post_external_sync_trigger_pipeline,)
+
+# ===== Issue #6670：agent_tasks.recovery_attempts 统一恢复预算（202612140002）=====
+# no-session 与 no-progress 两条重派路径共用同一计数，避免一方上限被另一方悄悄消耗。
+# 新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：202612130001 已被 issue6562-session-token-revoked-at 占用，202612140001 亦已占用，
+# 顺延取 202612140002，避免同号异名被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.agent_tasks_recovery_attempts import (  # noqa: E402
+    add_recovery_attempts_column as _fn_agent_tasks_recovery_attempts,
+    verify_recovery_attempts_column as _post_agent_tasks_recovery_attempts,
+)
+register_migration(
+    version="202612140002",
+    name="issue6670-agent-tasks-recovery-attempts",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_recovery_attempts,
+    post_check=_post_agent_tasks_recovery_attempts,
+)
+
+# ===== Issue #6789：PR 失败处置登记表 + 介入建单票据表（202612160004/0005）=====
+# 两张表 DDL 已在 _NEW_TABLES（新装库直接建），本条兜底存量库幂等补建。
+# 取号：202612160002/0003 已被 issue6759-worker-instances-table / issue4809-cloud-sandboxes-state-refresh-index 占用，顺延。
+from src.domains.runtime.migrations.pr_failure_disposition import (  # noqa: E402
+    create_pr_failure_disposition_table as _fn_pr_failure_disposition,
+    verify_pr_failure_disposition_table as _post_pr_failure_disposition,
+)
+register_migration(
+    version="202612160004",
+    name="issue6789-pr-failure-disposition-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_failure_disposition,
+    post_check=_post_pr_failure_disposition,
+)
+
+from src.domains.runtime.migrations.pr_intervention_ticket import (  # noqa: E402
+    create_pr_intervention_ticket_table as _fn_pr_intervention_ticket,
+    verify_pr_intervention_ticket_table as _post_pr_intervention_ticket,
+)
+register_migration(
+    version="202612160005",
+    name="issue6789-pr-intervention-ticket-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_intervention_ticket,
+    post_check=_post_pr_intervention_ticket,
+)
+
+# ===== Issue #6880：PR 评论双事件派发幂等台账（202612170002）=====
+# 同一 note 的 pull_request_updated（无 note id）与 note_hook_pr（带 note id）
+# 在派发层折叠为一次审查。新表只登记式迁移对存量库生效；仅进 _NEW_TABLES 无效。
+# 取号：本树既有最大号 202612170001 已占用，顺延取当前空闲的 202612170002，
+# 避免同号异名被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.pr_note_dispatch_dedupe import (  # noqa: E402
+    ensure_pr_note_dispatch_dedupe_table as _fn_pr_note_dispatch_dedupe,
+    verify_pr_note_dispatch_dedupe_table as _post_pr_note_dispatch_dedupe,
+)
+register_migration(
+    version="202612170002",
+    name="issue6880-pr-note-dispatch-dedupe-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_note_dispatch_dedupe,
+    post_check=_post_pr_note_dispatch_dedupe,
+)

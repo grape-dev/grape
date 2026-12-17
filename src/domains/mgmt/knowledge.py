@@ -25,7 +25,7 @@ import threading
 
 from datetime import datetime, timedelta
 
-from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.config import env_int, log, WORKSPACE_DIR
 
 from src.kernel.lock import acquire_lock, release_lock, renew_lock
 
@@ -37,11 +37,6 @@ _AGENT_NAME_MAP = {
     "vod": "VOD", "issue": "Issue", "coding": "Coding",
     "qa": "QA", "sre": "SRE", "chat": "Chat",
 }
-
-# 死链哨兵（Issue #6702）：本地文件已不存在的 knowledge 行在 sync 时把 obs_key
-# 置为该值，行随之移出 obs_key 为空的扫描集。所有读取 obs_key 的代码都必须把
-# 该值当作「无 OBS 对象」处理，不得当作真实 key 去读/删 OBS。
-OBS_KEY_NOT_FOUND = "__not_found__"
 
 def derive_knowledge_name(scope: str, agent_type: str = "",
                           issue_num: int = 0, file_path: str = "") -> str:
@@ -197,11 +192,39 @@ _knowledge_cache_lock = threading.Lock()
 
 KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最大缓存条数，可配置
 
-def _obs_key_or_empty(obs_key: str | None) -> str:
-    """哨兵不是可用的 OBS 对象键（Issue #6702），对外一律归空。"""
-    obs_key = obs_key or ""
-    return "" if obs_key == OBS_KEY_NOT_FOUND else obs_key
+_sync_not_found: set[int] = set()  # sync_loop 文件不存在的记录 ID（跳过重复处理）
 
+# 单轮同步的预算。时间预算是主闸：本函数的 meta 租期是 _SYNC_LOCK_TIMEOUT，一轮跑过租期
+# 另一实例就会判本轮已死并抢跑、重复写 OBS 与库，所以预算必须与租期同量纲且留余量。
+# 页数上限是防死循环的兜底：分页游标必须逐行推进，任何「跳过本行」的分支若绕过游标赋值，
+# 同一批 500 行会被无限重扫、每行每轮各进一次进程全局 db_lock（实测把 mgmt 锁占用推到
+# 100%，76 次/秒进锁、91.7% 线程采样停在本函数，全站页面一起排队）。
+#
+# 取值依据（本项目实测）：一轮 559 行 = 2 页、0.4 秒；待同步的就是这批文件名已不存在的
+# 存量记录，不随业务增长。故 400 页（20 万行）是现实积压的 300 倍余量；上界 2000 页仍在
+# 「一页数十毫秒」的量级内。时间预算取租期减 120 秒，上界为租期减 60 秒。
+_SYNC_LOCK_TIMEOUT = 600  # 一轮同步的租期：超过它另一实例可判定本轮已死并接手
+_SYNC_MAX_SECONDS = env_int(
+    "KNOWLEDGE_SYNC_MAX_SECONDS", _SYNC_LOCK_TIMEOUT - 120, minimum=1,
+    maximum=_SYNC_LOCK_TIMEOUT - 60,
+    why="单轮预算必须小于同步租期，否则另一实例会判本轮已死并抢跑、重复写 OBS 与库")
+_SYNC_MAX_PAGES = env_int(
+    "KNOWLEDGE_SYNC_MAX_PAGES", 400, minimum=1, maximum=2000,
+    why="防死循环兜底：分页游标漏推进时单轮多翻几页即收尾，不跨轮累积（每页 500 行）")
+# 跳过集只装文件名已不存在、无法同步的记录（实测存量数百行），取两个数量级余量；
+# 上界限单进程内存，避免运维把这道闸调到失去防护的量级。
+_SYNC_NOT_FOUND_MAX = env_int(
+    "KNOWLEDGE_SYNC_NOT_FOUND_MAX", 20000, minimum=100, maximum=200000,
+    why="跳过集是常驻内存集合，上界按单进程可接受增长量给出")
+# 每轮逐条打印 not-found 明细的条数上限，其余并入轮末汇总。为什么是 5：实测存量 559 条
+# not-found 全部落在同一个 repo_key 上（整批文件名丢失，不是散落），5 条明细已足够定位
+# 「哪一批、来自哪个 repo」，第 6 条起只是重复同一结论；而整轮逐条打印是 559 行日志。
+_SYNC_NOT_FOUND_LOG_SAMPLE = 5
+# 页内判截止的步长（行）。单行工作是 OBS 读 + OBS 写 + DB 更新，本机实测整轮 559 行 0.4 秒
+# （not-found 快速路径），即单行不足 1ms；即使按最慢的 OBS 上传数十毫秒估算，最坏越界
+# 63 行 < 3 秒，相对「时间预算比租期短 120 秒」的余量可忽略。取 64 而不是逐行，是为了
+# 把 time.time() 调用摊薄到可以忽略的量级。
+_SYNC_DEADLINE_CHECK_ROWS = 64
 
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
@@ -249,8 +272,6 @@ def read_entry_content(repo_key: str, obs_key: str, file_path: str, content_hash
     obs_key 非空走 OBS（优先 hash 缓存），否则走本地文件。失败返回空串。
     routes 层和 prompt_builder 都应调用此函数，不应跨层依赖 routes。
     """
-    if obs_key == OBS_KEY_NOT_FOUND:
-        obs_key = ""
     if obs_key:
         try:
             if content_hash:
@@ -321,31 +342,6 @@ def knowledge_storage_key(repo_key: str, scope: str, agent_type: str = "", issue
         return f"{prefix}/issues/{issue_num}/{agent_type or 'agent'}/knowledge.md"
     raise ValueError(f"unknown knowledge scope: {scope}")
 
-def knowledge_full_path(repo_key: str, file_path: str) -> str:
-    """把 DB 记录的 file_path 解析为本机绝对路径（sync pass 与存量回填脚本共用）。
-
-    file_path 有两种落库形态：相对 WORKSPACE_DIR（含 provider/owner/repo 前缀）或
-    相对仓库根。
-    """
-    from src.kernel.repo_key import workspace_repo_dir
-    ws_repo = workspace_repo_dir(repo_key)
-    ws_repo_rel = os.path.relpath(ws_repo, WORKSPACE_DIR).replace(os.sep, "/")
-    file_path = file_path or ""
-    if file_path.startswith(ws_repo_rel + "/"):
-        return os.path.join(WORKSPACE_DIR, file_path)
-    return os.path.join(ws_repo, file_path)
-
-
-def knowledge_repo_materialized(repo_key: str) -> bool:
-    """仓库根是否在本实例工作区。
-
-    各实例的 workspace 跟随运行用户家目录、互不共享：仓库根不在本机时，某个文件不
-    存在只能说明本机工作区没有它，看不出是「远端已物化」还是「文件已删除」。
-    """
-    from src.kernel.repo_key import workspace_repo_dir
-    return os.path.isdir(workspace_repo_dir(repo_key))
-
-
 def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: int) -> tuple[str, str]:
     """查 DB 拿 obs_key + content_hash（最新一条 accepted 记录）。
 
@@ -373,9 +369,6 @@ def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: 
         with db_lock:
             row = db.cursor().execute(sql, params).fetchone()
         if row:
-            # 死链哨兵行（Issue #6702）视同无 OBS 记录，调用方走本地文件兜底
-            if (row[0] or "") == OBS_KEY_NOT_FOUND:
-                return "", ""
             return (row[0] or "", row[1] or "")
     except Exception:
         pass
@@ -865,7 +858,7 @@ def agent_knowledge_files(repo_key: str, agent_type: str = "", issue_num: int = 
                 continue
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
-                files[file_path or ""] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
+                files[file_path or ""] = {"content": content, "obs_key": obs_key or ""}
         files = truncate_entries(files, repo_key)
     except Exception:
         # 向后兼容：ref 表不存在时回退到 read_knowledge 三级 scope（只查 agent 知识）
@@ -973,7 +966,7 @@ def member_files_pi(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
                 rel = rel.replace("\\", "/")
                 if rel.startswith("agent/"):
                     rel = "member/" + rel[len("agent/"):]
-                files[rel] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
+                files[rel] = {"content": content, "obs_key": obs_key or ""}
         files = truncate_entries(files, repo_key)
     except Exception:
         pass  # ref 表异常时 member 不注入（符合"没关联不注入"设计）
@@ -990,53 +983,56 @@ def _knowledge_sync_pass(storage):
     每个 repo 抢一次分布式锁（同步 DB 事务）、读文件、上传 OBS、INSERT/UPDATE，
     一跑就是 60~90 秒，期间同进程所有请求（含 /api/ping）一起排队。
     """
+    from src.kernel.repo_key import parse_repo_key, workspace_repo_dir
     from src.kernel.session_manager import db, db_lock
 
     _t0 = time.time()
-    _scanned = _synced = _failed = _dead_link = 0
+    _scanned = _synced = _failed = _not_found = 0
     cursor = 0
-    while True:
+    _deadline = _t0 + _SYNC_MAX_SECONDS
+    _stopped_at = ""
+    _pages_done = 0
+    for _page in range(_SYNC_MAX_PAGES):
+        if time.time() >= _deadline:
+            _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
+            break
         with db_lock:
             c = db.cursor()
             rows = c.execute(
                 "SELECT id, file_path, scope, repo_key, agent_type, issue_num "
-                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) "
-                "AND id>? ORDER BY id LIMIT 500",
+                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) AND id>? ORDER BY id LIMIT 500",
                 (cursor,)
             ).fetchall()
             _scanned += len(rows)
         if not rows:
             break
-        for row in rows:
+        _budget_hit = False
+        for _idx, row in enumerate(rows):
+            if _idx and _idx % _SYNC_DEADLINE_CHECK_ROWS == 0 and time.time() >= _deadline:
+                _budget_hit = True
+                break
             rid, file_path, scope, repo_key, agent_type, issue_num = row
-            # 游标先推进：本行路径上的任何 continue（仓库未物化 / 置哨兵 / 写库失败）
-            # 都不能让下一轮查询重新取回同一批行——否则整批失败时 pass 内是无退避紧循环。
             cursor = rid
+            if rid in _sync_not_found:
+                continue
             try:
                 # 兼容 file_path 格式：write_knowledge/builder 用 WORKSPACE_DIR 相对（含 provider 前缀），
                 # member 文档：用 file_path 生成
-                full_path = knowledge_full_path(repo_key, file_path)
+                from src.kernel.repo_key import workspace_repo_dir
+                _ws_repo = workspace_repo_dir(repo_key)
+                _ws_repo_rel = os.path.relpath(_ws_repo, WORKSPACE_DIR)
+                if file_path.startswith(_ws_repo_rel + "/"):
+                    full_path = os.path.join(WORKSPACE_DIR, file_path)
+                else:
+                    full_path = os.path.join(_ws_repo, file_path)
                 if not os.path.isfile(full_path):
-                    if not knowledge_repo_materialized(repo_key):
-                        # 本实例未物化该仓库：文件不在看不出是「远端已物化」还是「已删除」，
-                        # 置哨兵会永久移出扫描集且仓内无撤销路径，留给物化了该仓库的实例。
-                        log.debug(f"[knowledge] sync skip id={rid}: repo not materialized {full_path}")
-                        continue
-                    # 死链持久标记（Issue #6702）：obs_key 置哨兵后该行移出
-                    # obs_key 为空的扫描集，重启/多实例不再重放；写库失败才记 ERROR，
-                    # 成功只发一次 WARNING（下一轮扫描不再取回该行）。
-                    try:
-                        with db_lock:
-                            db.cursor().execute(
-                                "UPDATE agent_shared_knowledge SET obs_key=?, "
-                                "updated_at=datetime('now') WHERE id=?",
-                                (OBS_KEY_NOT_FOUND, rid))
-                            db.commit()
-                    except Exception as e:
-                        log.error(f"[knowledge] sync mark dead link failed id={rid}: {e}")
-                    else:
+                    if len(_sync_not_found) < _SYNC_NOT_FOUND_MAX:
+                        _sync_not_found.add(rid)
+                    _not_found += 1
+                    # 整批文件都不可达时逐条 ERROR 会刷出数百行，且每条都经
+                    # obs-log-writer 再进一次库；只留首批明细，其余并进轮末汇总。
+                    if _not_found <= _SYNC_NOT_FOUND_LOG_SAMPLE:
                         log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
-                        _dead_link += 1
                     continue
                 content = ""
                 with open(full_path, encoding="utf-8") as f:
@@ -1089,25 +1085,33 @@ def _knowledge_sync_pass(storage):
             except Exception as e:
                 _failed += 1
                 log.warning(f"[knowledge] sync failed id={rid}: {e}")
+        _pages_done += 1
+        if _budget_hit:
+            _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
+            break
         if len(rows) < 500:
             break
+    else:
+        _stopped_at = f"page cap {_SYNC_MAX_PAGES}"
+    if _stopped_at:
+        log.warning(f"[knowledge] sync pass stopped at {_stopped_at}; "
+                    "unprocessed rows stay selected by obs_key='' and continue next round")
     with db_lock:
         c3 = db.cursor()
         remaining = c3.execute(
-            "SELECT COUNT(*) FROM agent_shared_knowledge "
-            "WHERE (obs_key='' OR obs_key IS NULL)"
+            "SELECT COUNT(*) FROM agent_shared_knowledge WHERE obs_key='' OR obs_key IS NULL"
         ).fetchone()[0]
     if remaining == 0:
         log.info("[knowledge] sync complete, all data migrated to OBS")
         # 不 return——继续每小时检查新增的 obs_key 为空的记录
     # 补扫本地 project-info 基线文件（OBS 代码之前 onboard 的 repo 没有 DB baseline 记录）
     try:
-        _sync_baseline_files()
+        _sync_baseline_files(_deadline)
     except Exception as e:
         log.error(f"[knowledge] sync baseline files error: {e}")
     log.info(f"[knowledge] sync pass done in {time.time() - _t0:.1f}s "
-             f"scanned={_scanned} synced={_synced} failed={_failed} "
-             f"dead_link={_dead_link} remaining={remaining}")
+             f"pages={_pages_done} scanned={_scanned} synced={_synced} "
+             f"failed={_failed} not_found={_not_found} remaining={remaining}")
     # Issue #103：清理 7 天前的 failed 队列记录
     try:
         _cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1137,7 +1141,7 @@ async def knowledge_sync_loop():
         return
 
     SYNC_LOCK_KEY = "knowledge_sync_running"
-    SYNC_LOCK_TIMEOUT = 600  # 10 分钟超时（实例挂了自动恢复）
+    SYNC_LOCK_TIMEOUT = _SYNC_LOCK_TIMEOUT
 
     while True:
         # 并发保护：检查是否有其他实例正在执行
@@ -1166,8 +1170,11 @@ async def knowledge_sync_loop():
             await asyncio.to_thread(set_meta_value, SYNC_LOCK_KEY, "")
         await asyncio.sleep(3600)
 
-def _sync_baseline_files():
+def _sync_baseline_files(deadline: float | None = None):
     """扫描本地 project-info 目录，把缺失的 baseline 文件写入 OBS + DB。
+
+    deadline：本轮的绝对截止时刻（time.time() 口径）。基线补扫与分页补同步共用同一轮
+    预算——它逐 repo 抢锁并写 OBS，仓库多时同样能把一轮拖过同步租期。
 
     从 managed_repos 表获取项目列表，检查每个项目的 project-info 目录下
     3 个基线文件（project-graph.md / project-capabilities.md / .metadata.json）
@@ -1191,6 +1198,10 @@ def _sync_baseline_files():
         rows = db.cursor().execute("SELECT repo_key FROM managed_repos").fetchall()
 
     for (repo_key,) in rows:
+        if deadline is not None and time.time() >= deadline:
+            log.warning("[knowledge] baseline sync stopped at the pass deadline; "
+                        "remaining repos continue next round")
+            break
         # per-repo 锁：同 repo 串行，不同 repo 并行
         _repo_lock = f"project_info_build:{_hl.md5(repo_key.encode()).hexdigest()[:16]}"
         if not acquire_lock(_repo_lock, ttl=300):
