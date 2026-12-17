@@ -118,6 +118,8 @@ def obs_alert_rule_toggle(
     enabled: bool = True,
     user: dict = Depends(require_org_admin),
 ):
+    from src.kernel.config import log
+    log.warning(f"DEBUG obs alert toggle role={user.get('org_role')!r} org={user.get('org_id')!r}")
     from src.domains.insight.observability import alerts as alerts_mod
     # 只允许操作 level='user' 的规则（平台级规则属 L2）
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
