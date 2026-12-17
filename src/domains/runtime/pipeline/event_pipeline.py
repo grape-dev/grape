@@ -12680,12 +12680,10 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
             except Exception:  # noqa: BLE001
                 pass
             return ("missing", {})
-        # 401/403 等同为不可自愈的归属/权限错配，仍按「未知」返回（调用方 fail-open）；
-        # 台账只记「最近错误码/时间」供运维定位，不探测、不置仓库级 vcs_missing
-        # （403 只说明这一方凭据没有权限，不构成仓库不存在的事实）。
-        # Issue #7405：平台仓储凭据的 403 会再经 /repos 探测确认仓库是否不存在——
-        # 确认后才写仓级不可达台账（reason 取自归档特征），此后本仓读由熔断层短路，
-        # 403 分支不再每 30s 空转；探测不确定则保持调用方级 1h 键退避。
+        # 401/403 等同为不可自愈的归属/权限错配，仍按「未知」返回（调用方 fail-open）。
+        # 403 只说明这一方凭据没有权限，不构成「仓库不存在」的事实：先由 /repos 探测
+        # 确认仓库确实不存在才写仓级不可达台账，此后同仓读在熔断层短路（0 上游）；
+        # 探测不确定则只落调用方级 1h 键退避。归档特征只进告警文案。
         _code = d.get("status_code") if isinstance(d, dict) else None
         _text = ""
         if isinstance(d, dict):
@@ -12698,7 +12696,7 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         try:
             if _breaker.is_permanent_status(_code):
                 _breaker.note_permanent_failure(_rk, _code, operation="issue_read",
-                                                reason=_archive_reason)
+                                                archive_reason=_archive_reason)
         except Exception:  # noqa: BLE001
             pass
         return ("unknown", {})

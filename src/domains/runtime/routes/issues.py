@@ -6413,8 +6413,8 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                        seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
-    # Issue #7405：与 detail/events/status 共用同一会话作用域出口（此前本端点未过守卫，
-    # 同一 (token, target) 在不同入口得到不同 decision/reason）。
+    # Issue #7405：与 detail/events/status 共用同一会话作用域出口——同一
+    # (token, target) 在所有读入口得到同一 decision/reason。
     _enforce_session_repo_scope(user, repo_keys)
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)

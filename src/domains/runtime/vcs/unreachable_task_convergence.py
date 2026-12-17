@@ -7,10 +7,12 @@
 本模块按 ``started_at`` 阈值挑出「任务超时 ∧ 所属仓在不可达台账」的行：
 
 - warn 档（默认）：只按仓汇总告警，不改任何状态，可灰度观察误判面；
-- enforce 档：经 ``fail_task`` 置 failed（复用既有终态收敛与幂等保护），并对归属人
-  发一次失败通知 + 事件时间线留一条可见回执。
+- enforce 档：经 ``fail_task`` 置 failed（复用既有终态收敛与幂等保护），读回任务
+  状态确认已进 ``failed`` 后才计数并对归属人发一次失败通知 + 事件时间线留一条可见回执。
 
-已终态的任务不再匹配（查询只取 running/dispatched/queued），因此重复执行幂等。
+选行只取 ``dispatched`` / ``running``：``queued`` 是待执行状态，``fail_task`` 对其
+早退（回炉任务不得被判死），选中它只会得到「计数已加、状态未变」的假终态。
+已终态的任务不再匹配，因此重复执行幂等。
 阈值只认平台仓储凭据写入的仓级台账：调用方凭据看不到仓库不构成这里的判据。
 """
 from __future__ import annotations
@@ -27,7 +29,7 @@ DEFAULT_FAIL_HOURS = 24.0
 ENV_FAIL_HOURS = "GRAPE_UNREACHABLE_TASK_FAIL_HOURS"
 ENV_ENFORCE = "GRAPE_UNREACHABLE_TASK_ENFORCE"
 
-_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
+_ACTIVE_TASK_STATUSES = ("dispatched", "running")
 
 
 def fail_hours() -> float:
@@ -61,8 +63,8 @@ def _age_hours(raw, now_ts: float) -> float | None:
 
 
 def _reason_of(state: dict) -> str:
-    return str((state or {}).get("vcs_unreachable_reason")
-               or (state or {}).get("vcs_status") or "repo_unreachable")
+    from src.domains.runtime.vcs import issue_poll_breaker as breaker
+    return breaker.unreachable_reason(state) or "repo_unreachable"
 
 
 def sweep_unreachable_repo_tasks_once(*, now: float | None = None,
@@ -127,7 +129,7 @@ def sweep_unreachable_repo_tasks_once(*, now: float | None = None,
         out["warned"] = len(candidates)
         return out
 
-    from src.domains.runtime.engine.service import fail_task
+    from src.domains.runtime.engine.service import fail_task, get_task
     from src.domains.runtime.pipeline_failure_notify import (
         notify_node_failure, record_terminal_receipt)
     for tid, repo_key, issue_id, agent_type, event_seq, status, age in candidates:
@@ -136,10 +138,21 @@ def sweep_unreachable_repo_tasks_once(*, now: float | None = None,
                   f"{age:.1f}h，超过 {hours:g}h 阈值，平台收敛为 failed")
         try:
             fail_task(tid, reason, exit_code=-1, error_code="REPO_UNREACHABLE")
-            out["failed"] += 1
         except Exception as exc:  # noqa: BLE001 - 单任务失败不阻断整轮
             log.warning(f"unreachable-convergence: fail_task {tid} failed: {exc}")
             continue
+        # 只有真正进入 failed 的任务才计数并通知：fail_task 对已回队/已取消/已被
+        # 接管的任务早退，此时通知会对外呈现一个并不存在的终态。
+        try:
+            after = (get_task(tid) or {}).get("status")
+        except Exception as exc:  # noqa: BLE001 - 读回失败按未确认处理
+            log.warning(f"unreachable-convergence: task {tid} status unverified: {exc}")
+            continue
+        if after != "failed":
+            log.info(f"unreachable-convergence: task {tid} not failed "
+                     f"(status={after or '?'}), skipped")
+            continue
+        out["failed"] += 1
         try:
             record_terminal_receipt(repo_key, issue_id, agent_type,
                                     seq=int(event_seq or 0), kind="failed",

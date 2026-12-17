@@ -13,11 +13,12 @@ from src.kernel.repo_key import to_repo_key
 VCS_STATUS_OK = "ok"
 VCS_STATUS_MISSING = "vcs_missing"
 #: 平台仓储凭据读到的 403 + /repos 探测确认仓库不存在（归档/删除/改名/解绑）：
-#: 与 404/410 的 ``vcs_missing`` 共用同一台账与退避档位，reason 区分「读不到」的成因。
+#: 与 404/410 的 ``vcs_missing`` 共用同一台账、退避档位与短路闸；成因由
+#: ``vcs_probe_result`` 与 ``vcs_last_error_code`` 派生（见 ``unreachable_reason``）。
 VCS_STATUS_UNREACHABLE = "vcs_unreachable"
 
-#: 403 分支进入仓级负缓存后，达到该失败次数即停用订阅轮询（<1 关闭停用）。
-#: 与 300/900/3600 档位对齐：5 次 ≈ 4h 内收敛，避免「每 30s 一条 403」无限空转。
+#: 不可达仓的失败次数达该阈值即停用订阅轮询（<1 关闭停用）。
+#: 由 ``vcs_fail_count`` 派生，台账没有独立的停用列。
 UNREACHABLE_DISABLE_THRESHOLD = 5
 
 #: 退避档位（秒）：5min → 15min → 60min 封顶。封顶 1h 即验收项「≤1 次/小时」。
@@ -142,9 +143,22 @@ def repo_unreachable(repo_key: str, *, fresh: bool = False) -> bool:
     只读平台仓储凭据写入的台账：调用方凭据看不到仓库不构成这里的事实，
     因此读侧（reason 派生、任务收敛）只认这一份状态。
     """
-    st = state(repo_key, fresh=fresh)
-    return bool(st) and st.get("vcs_status") in (
-        VCS_STATUS_UNREACHABLE, VCS_STATUS_MISSING)
+    return _short_circuited(state(repo_key, fresh=fresh))
+
+
+def unreachable_reason(st: dict) -> str:
+    """台账上的不可达成因，从 ``vcs_probe_result`` 与 ``vcs_last_error_code`` 派生。
+
+    探测确认仓库不存在 → ``repo_not_found``；探测结论缺失时按上游状态码归因。
+    台账没有独立的原因列（``managed_repos`` 的可写 VCS 列固定）。
+    """
+    status = (st or {}).get("vcs_status")
+    if status not in (VCS_STATUS_MISSING, VCS_STATUS_UNREACHABLE):
+        return ""
+    if str((st or {}).get("vcs_probe_result") or "") == "missing":
+        return "repo_not_found"
+    code = str((st or {}).get("vcs_last_error_code") or "").strip()
+    return f"upstream_{code}" if code else "repo_unreachable"
 
 
 def is_permanent_status(status: Any) -> bool:
@@ -327,7 +341,7 @@ def probe_repo(repo_key: str, *, client=None) -> str:
 
 
 def _probe_due(st: dict, now: datetime) -> bool:
-    if st.get("vcs_status") in (VCS_STATUS_MISSING, VCS_STATUS_UNREACHABLE):
+    if _short_circuited(st):
         due_at = _parse_iso(st.get("vcs_next_probe_at"))
         return due_at is None or now >= due_at
     last_probe = _parse_iso(st.get("vcs_probe_at"))
@@ -344,8 +358,17 @@ def _short_circuited(st: dict) -> bool:
 
 
 def _disabled(st: dict) -> bool:
-    """停用态：失败次数达阈值后订阅轮询彻底停机，直到 ``reset`` / 读到 200。"""
-    return bool(st) and bool(st.get("vcs_unreachable_disabled"))
+    """停用态：不可达仓的失败次数达阈值后订阅轮询完全停机，直到 ``reset``。
+
+    由 ``vcs_fail_count`` 派生（台账没有停用列）：清零计数即解除停用，
+    因此 ``note_recovery`` / ``reset`` 不需要写额外字段。
+    """
+    if not st or st.get("vcs_status") != VCS_STATUS_UNREACHABLE:
+        return False
+    threshold = unreachable_disable_threshold()
+    if threshold < 1:
+        return False
+    return int(st.get("vcs_fail_count") or 0) >= threshold
 
 
 def blocked(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, dict]:
@@ -367,7 +390,8 @@ def allow_read(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, 
     if not _short_circuited(st):
         return True, st
     if _disabled(st):
-        # 停用后不再放行探测：每 30s 一次的 403 空转全部归零，恢复走 reset / 200 回写。
+        # 停用后不再放行探测：上游读归零。恢复只在 ``reset``——停用期间没有读，
+        # 也就没有「读到 200」或「探测 exists」的回写路径。
         return False, st
     due_at = _parse_iso(st.get("vcs_next_probe_at"))
     if due_at is None:
@@ -525,8 +549,9 @@ def note_caller_error(repo_key: str, status_code: Any, *,
     return state(rk)
 
 
-def _unreachable_alert_once(rk: str, st: dict, fail_count: int) -> None:
-    """停用汇总告警：同一停用周期只发一条（替代此前每条 403 一条的噪声）。"""
+def _unreachable_alert_once(rk: str, st: dict, fail_count: int,
+                            archive_reason: str = "") -> None:
+    """停用汇总告警：同一停用周期只发一条（``_UNREACHABLE_ALERTED`` 按仓去重）。"""
     with _CACHE_LOCK:
         if rk in _UNREACHABLE_ALERTED:
             return
@@ -534,19 +559,25 @@ def _unreachable_alert_once(rk: str, st: dict, fail_count: int) -> None:
     log.error(
         f"issue_poll_breaker: repo {rk} subscription polling DISABLED after "
         f"{fail_count} unreachable failure(s) (vcs_status={st.get('vcs_status')}, "
-        f"reason={st.get('vcs_unreachable_reason') or 'repo_not_found'}, "
-        f"since={st.get('vcs_unreachable_since') or '?'}, "
-        f"last_error={st.get('vcs_last_error_code') or '?'}); no further upstream "
-        f"reads for this repo until a manual reset or a successful read")
+        f"reason={unreachable_reason(st)}, "
+        f"archive={archive_reason or 'n/a'}, "
+        f"last_error={st.get('vcs_last_error_code') or '?'} at "
+        f"{st.get('vcs_last_error_at') or '?'}); no upstream read for this repo "
+        f"until a manual reset (issue_poll_breaker.reset)")
 
 
 def _note_repo_unreachable(rk: str, status_code: Any, *, operation: str = "",
-                          reason: str = "", now: Optional[datetime] = None) -> Optional[dict]:
-    """平台仓储凭据读到的 401/403 → 探测确认仓库不存在时才写仓级台账。
+                           archive_reason: str = "",
+                           now: Optional[datetime] = None) -> Optional[dict]:
+    """平台仓储凭据读到的 403 → 探测确认仓库不存在时才写仓级台账。
 
-    返回写入后的台账（已落不可达）；返回 ``None`` 表示**本次没有写仓级台账**
-    （探测未到点 / 探测不确定或仓库存在 / 已停用），调用方按原口径走调用方级退避。
-    403 本身只说明这一方凭据没有权限，不能单独构成「仓库不可达」的事实。
+    返回写入后的台账（已落不可达 / 已清账）；返回 ``None`` 表示**本次没有写仓级
+    台账**（探测未到点 / 探测不确定 / 已停用 / 探测确认仓库存在已清账），调用方按
+    原口径走调用方级键退避。403 本身只说明这一方凭据没有权限，不能单独构成
+    「仓库不可达」的事实。
+
+    ``archive_reason`` 是上游错误文本的归档特征（``repo_archive.classify``），只进
+    告警文案；台账的不可达成因由 ``unreachable_reason`` 从台账列派生。
     """
     _now_dt = _now(now)
     st = state(rk, fresh=True)
@@ -557,32 +588,46 @@ def _note_repo_unreachable(rk: str, status_code: Any, *, operation: str = "",
     if not _probe_due(st, _now_dt):
         return None
     result = probe_repo(rk)
+    if result == "exists":
+        if _short_circuited(st):
+            # 仓库仍在上游：403 只是这一方凭据没权限 → 按 404 分支同口径清仓级
+            # 不可达台账并重新武装停用告警，读侧恢复，退避只剩调用方级键退避。
+            _update_state(rk, {
+                "vcs_status": VCS_STATUS_OK,
+                "vcs_missing_since": "",
+                "vcs_last_error_code": "",
+                "vcs_next_probe_at": "",
+                "vcs_fail_count": 0,
+                "vcs_probe_result": result,
+                "vcs_probe_at": _iso(_now_dt),
+            })
+            with _CACHE_LOCK:
+                _UNREACHABLE_ALERTED.discard(rk)
+            log.info(f"issue_poll_breaker: repo {rk} probe=exists on {status_code}, "
+                     f"negative cache cleared; subscription reads resumed")
+        return None
     if result != "missing":
         log.debug(f"issue_poll_breaker: repo {rk} probe={result} on "
                   f"{status_code}, repo ledger untouched (not repo absence)")
         return None
     fail_count = int(st.get("vcs_fail_count") or 0) + 1
     threshold = unreachable_disable_threshold()
+    _disabling = threshold > 0 and fail_count >= threshold
     fields: dict[str, Any] = {
         "vcs_status": VCS_STATUS_UNREACHABLE,
-        "vcs_unreachable_reason": reason or "repo_not_found",
-        "vcs_unreachable_since": st.get("vcs_unreachable_since") or _iso(_now_dt),
         "vcs_last_error_code": str(status_code),
         "vcs_last_error_at": _iso(_now_dt),
         "vcs_fail_count": fail_count,
         "vcs_probe_result": result,
         "vcs_probe_at": _iso(_now_dt),
-        "vcs_next_probe_at": _iso(
+        # 停用态不再排探测时点：读侧永久短路，``_disabled`` 的 fail_count 判据
+        # 与这条空串一起构成「本轮不再放行」。
+        "vcs_next_probe_at": "" if _disabling else _iso(
             _now_dt + timedelta(seconds=backoff_seconds(fail_count))),
     }
-    _disabling = threshold > 0 and fail_count >= threshold
-    if _disabling:
-        fields["vcs_unreachable_disabled"] = True
-        # 停用后不再排探测时点：允许读侧永久短路（恢复走 reset / 读到 200）。
-        fields["vcs_next_probe_at"] = ""
     merged = _update_state(rk, fields)
     if _disabling:
-        _unreachable_alert_once(rk, merged, fail_count)
+        _unreachable_alert_once(rk, merged, fail_count, archive_reason)
     else:
         log.warning(
             f"issue_poll_breaker: repo {rk} marked {VCS_STATUS_UNREACHABLE} "
@@ -595,7 +640,7 @@ def _note_repo_unreachable(rk: str, status_code: Any, *, operation: str = "",
 def note_permanent_failure(repo_key: str, status_code: Any, *,
                            operation: str = "", now: Optional[datetime] = None,
                            credential: str = CREDENTIAL_REPO,
-                           reason: str = "") -> dict:
+                           archive_reason: str = "") -> dict:
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
@@ -605,7 +650,7 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
         # 级键退避，绝不把「这一方凭据无权限」当成仓库不存在。
         if credential == CREDENTIAL_REPO and _is_unreachable_status(status_code):
             _st = _note_repo_unreachable(rk, status_code, operation=operation,
-                                        reason=reason, now=now)
+                                        archive_reason=archive_reason, now=now)
             if _st is not None:
                 return _st
         return note_caller_error(rk, status_code, operation=operation, now=now)
@@ -639,9 +684,6 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
             # 仓库确实存在 → 只是这条 issue 不在上游：不熔断仓库，并清除既有熔断。
             fields["vcs_status"] = VCS_STATUS_OK
             fields["vcs_missing_since"] = ""
-            fields["vcs_unreachable_since"] = ""
-            fields["vcs_unreachable_reason"] = ""
-            fields["vcs_unreachable_disabled"] = False
             fields["vcs_next_probe_at"] = ""
         else:
             # 探测不确定（无 token/超时/401/403）：**不得**据此解除已确认的熔断
@@ -650,8 +692,6 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
             if _short_circuited(st):
                 fields["vcs_status"] = st.get("vcs_status")
                 fields["vcs_missing_since"] = st.get("vcs_missing_since") or _iso(_now_dt)
-                fields["vcs_unreachable_since"] = st.get("vcs_unreachable_since") or ""
-                fields["vcs_unreachable_reason"] = st.get("vcs_unreachable_reason") or ""
                 fields["vcs_next_probe_at"] = _iso(
                     _now_dt + timedelta(seconds=backoff_seconds(fail_count)))
                 log.info(f"issue_poll_breaker: repo {rk} probe=unknown during "
@@ -685,9 +725,6 @@ def note_recovery(repo_key: str, *, operation: str = "",
     _update_state(rk, {
         "vcs_status": VCS_STATUS_OK,
         "vcs_missing_since": "",
-        "vcs_unreachable_since": "",
-        "vcs_unreachable_reason": "",
-        "vcs_unreachable_disabled": False,
         "vcs_last_error_code": "",
         "vcs_next_probe_at": "",
         "vcs_fail_count": 0,
@@ -723,9 +760,6 @@ def reset(repo_key: str, *, reason: str = "ops_reset",
     _update_state(rk, {
         "vcs_status": VCS_STATUS_OK,
         "vcs_missing_since": "",
-        "vcs_unreachable_since": "",
-        "vcs_unreachable_reason": "",
-        "vcs_unreachable_disabled": False,
         "vcs_last_error_code": "",
         "vcs_last_error_at": "",
         "vcs_probe_result": "",
