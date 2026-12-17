@@ -194,10 +194,24 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
     problems: list[dict] = []
     precheck_cache = precheck_cache if precheck_cache is not None else {}
 
+    try:
+        scenes = get_scenes(repo_key=repo_key) or []
+    except Exception as exc:  # noqa: BLE001 - 查询失败按无场景处理
+        log.warning(f"org_dispatch_scene: get_scenes failed repo={repo_key}: {exc}")
+        scenes = []
+    scene_type = {str(s.get("id") or ""): str(s.get("scene_type") or "standard")
+                  for s in scenes}
+
     def _usable(scene_id: str) -> bool:
         nonlocal problems
         if not scene_exists_in_repo(scene_id, repo_key):
             warnings.append(f"scene not found in repo: {scene_id}")
+            return False
+        # 组织入口场景挂在组织仓库上；下派目标是仓库自己的编码线，子单跑组织场景
+        # 会绕回 org_vod→…→org_aggregate，永远收不了口。
+        if scene_type.get(scene_id) == "org":
+            warnings.append(
+                f"scene is an org entry scene, not a target pipeline: {scene_id}")
             return False
         pre = _precheck(scene_id, repo_key, user, precheck_cache,
                         skip_terminal_sre=skip_terminal_sre)
@@ -225,22 +239,19 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
                 "requested_scene_id": requested, "warnings": warnings,
                 "problems": problems}
 
-    try:
-        scenes = get_scenes(repo_key=repo_key) or []
-    except Exception as exc:  # noqa: BLE001 - 查询失败按无场景处理
-        log.warning(f"org_dispatch_scene: get_scenes failed repo={repo_key}: {exc}")
-        scenes = []
-    if len(scenes) == 1:
-        only_id = str(scenes[0].get("id") or "")
+    target_scenes = [s for s in scenes
+                     if scene_type.get(str(s.get("id") or "")) != "org"]
+    if len(target_scenes) == 1:
+        only_id = str(target_scenes[0].get("id") or "")
         if only_id and _usable(only_id):
             return {"scene_id": only_id, "source": "single",
                     "requested_scene_id": requested, "warnings": warnings,
                     "problems": problems}
-    elif len(scenes) > 1:
+    elif len(target_scenes) > 1:
         warnings.append(
-            f"ambiguous scene: repo has {len(scenes)} active scenes and no usable default")
+            f"ambiguous scene: repo has {len(target_scenes)} active scenes and no usable default")
 
-    if not scenes:
+    if not target_scenes:
         warnings.append("no active scene in repo")
     return {"scene_id": "", "source": "none", "requested_scene_id": requested,
             "warnings": warnings, "problems": problems}
