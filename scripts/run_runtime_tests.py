@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
 """tests/runtime 既有失败的机读基线（quarantine 清单）。
 
-背景（Issue #5177）：`tests/runtime` 有一批与运行态/环境相关的既有失败，`make lint` 又不跑
-这批用例，于是「基线本来就红」和「本任务引入的失败」在门禁层不可区分 —— 要么整支拒跑，
-要么放到 CI 里常驻红、被当成噪声忽略。
+`tests/runtime` 有一批与运行态/环境相关的既有失败，`make lint` 又不跑这批用例，于是
+门禁层分不清「基线本来就红」与「本任务引入的失败」：要么整支拒跑，要么在 CI 里常驻
+红、被当成噪声忽略。
 
-本脚本把既有失败记进 `configs/runtime_quarantine_baseline.json`（与 `configs/*_baseline.json`
-同款命名），按三个方向判定：
+本脚本把既有失败记进 `configs/runtime_quarantine_baseline.json`（与
+`configs/*_baseline.json` 同款命名），再按本次实测与清单的关系判定：
 
-- 失败 nodeid 在清单内 → 已知基线失败，不判红；
-- 失败 nodeid 不在清单内 → 本任务新增失败，exit 1 并逐条列出；
-- 清单内 nodeid 本次通过/消失 → 已修复项滞留清单，exit 1 报「需收紧 quarantine」。
+- 失败键在清单内 → 已知基线失败，不判红；
+- 失败键不在清单内 → 本任务新增失败，exit 1 并逐条列出；
+- 清单内的键在本次收集范围内不再失败 → 已修复项滞留清单，exit 1 报「需收紧 quarantine」；
+- 收集期错误（模块 import 失败，junit 里没有可定位的用例键）→ 不入清单，fail-closed 判红。
 
-最后一条是「只允许收紧」的另一半：清单不会因为一次 `--update-quarantine` 就永远停在旧快照。
-`--update-quarantine` 以本次实测失败重建清单，条目数增加需显式 `--allow-increase`。
+清单是「只允许收紧」的一侧：滞留条目必须移除，否则清单永远停在旧快照。滞留只在本次
+收集到的键范围内判定——只跑子集时，清单里没跑到的条目既不算滞留，也不会被
+`--update-quarantine` 删除。
+
+`--update-quarantine` 以本次实测失败重建清单，新增键须显式 `--allow-increase`：条目总数
+相等不代表清单没变（一处修复配一处新增），按总数判定等于放行全新失败。
 
 清单为空时门禁按「只采集不判定」运行（摘要行 `"initialized":0` 且 stderr 明示）：空清单下
-每处失败都会被算成「新增」，判红等于把整支套件的现状算在本任务头上。落盘一次快照后即转入
+每处失败都会被算成「新增」，判红等于把整支套件的现状算在本任务头上。落盘快照后转入
 严格判定，新增与滞留一律 exit 1。
 
-收集期错误（模块 import 失败，junit 里没有可定位的 nodeid）不入清单：那是环境缺依赖，
-不是「基线已知失败」，一律 fail-closed 报出。
-
-输出末行固定为可机读摘要：`RUNTIME-QUARANTINE-RESULT {"known":n,"new":n,"stale":n,"passed":n,"errors":n,"initialized":0|1}`。
+输出末行固定为可机读摘要：`RUNTIME-QUARANTINE-RESULT {"known":n,"new":n,"stale":n,"passed":n,"errors":n,"unobserved":n,"initialized":0|1}`。
 
 用法：
     python3 scripts/run_runtime_tests.py                        # 默认 tests/runtime
@@ -56,8 +58,13 @@ DEFAULT_PATHS = ["tests/runtime"]
 SUMMARY_PREFIX = "RUNTIME-QUARANTINE-RESULT"
 
 
-def _nodeid(case: ElementTree.Element) -> str:
-    """junit testcase → pytest nodeid（classname 已含模块路径与类名）。"""
+def _nodeid_key(case: ElementTree.Element) -> str:
+    """junit testcase → 清单键 `<classname>::<name>`。
+
+    junitxml 的 classname 是点号模块路径（`tests.runtime.test_a`），因此键形如
+    `tests.runtime.test_a::test_b`，与 pytest CLI 的路径式 nodeid
+    `tests/runtime/test_a.py::test_b` 不是同一写法：清单只能与 junit 产物互认。
+    """
     classname = (case.get("classname") or "").strip()
     name = (case.get("name") or "").strip()
     if classname:
@@ -65,24 +72,29 @@ def _nodeid(case: ElementTree.Element) -> str:
     return name
 
 
-def _parse_junit(xml_path: Path) -> tuple[set[str], list[str], int]:
-    """返回 (失败 nodeid 集合, 收集期错误标识, 通过用例数)。
+def _parse_junit(xml_path: Path) -> tuple[set[str], set[str], list[str], int]:
+    """返回 (失败键集合, 本次收集到的键集合, 收集期错误标识, 通过用例数)。
 
-    收集期错误的 junit testcase 只有文件路径（无 classname），无法作为可复跑的 nodeid。
+    收集期错误的 junit testcase 只有文件路径（无 classname），无法作为可复跑的键，单独列出。
+    收集到的键含失败、通过与被跳过用例：判定滞留要知道「本次跑到了哪些用例」。
     """
     tree = ElementTree.parse(xml_path)
     failed: set[str] = set()
+    observed: set[str] = set()
     errors: list[str] = []
     passed = 0
     for case in tree.iter("testcase"):
         broken = case.find("failure") is not None or case.find("error") is not None
         if broken and not (case.get("classname") or "").strip():
             errors.append((case.get("name") or "<unknown>").strip())
-        elif broken:
-            failed.add(_nodeid(case))
+            continue
+        key = _nodeid_key(case)
+        observed.add(key)
+        if broken:
+            failed.add(key)
         elif case.find("skipped") is None:
             passed += 1
-    return failed, errors, passed
+    return failed, observed, errors, passed
 
 
 def _display(path: Path) -> str:
@@ -104,12 +116,19 @@ def load_quarantine(path: Path) -> dict:
     return raw
 
 
-def write_quarantine(path: Path, failed: set[str], previous: dict) -> None:
-    """以本次实测失败重建清单；既有条目的 reason/tracking_issue/added_at 原样保留。"""
-    prev = {row.get("nodeid"): row for row in previous.get("tests") or [] if isinstance(row, dict)}
+def write_quarantine(path: Path, failed: set[str], observed: set[str],
+                     previous: dict) -> None:
+    """以本次实测失败重建清单；既有条目的 reason/tracking_issue/added_at 原样保留。
+
+    本次未收集到的条目原样保留：子集运行不能把清单里没跑到的用例当成已修复删掉。
+    """
+    prev: dict[str, dict] = {}
+    for row in previous.get("tests") or []:
+        if isinstance(row, dict) and row.get("nodeid"):
+            prev[str(row["nodeid"])] = row
     today = time.strftime("%Y-%m-%d")
     rows = []
-    for nodeid in sorted(failed):
+    for nodeid in sorted(failed | (set(prev) - observed)):
         old = prev.get(nodeid) or {}
         rows.append({
             "nodeid": nodeid,
@@ -161,18 +180,21 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
-    failed, errors, passed = _parse_junit(xml_path)
+    failed, observed, errors, passed = _parse_junit(xml_path)
     new = sorted(failed - known)
-    stale = sorted(known - failed)
+    # 只判本次收集到的键：子集运行没跑到的条目无从判定是否已修复，既不算滞留也不删。
+    stale = sorted((known & observed) - failed)
+    unobserved = len(known - observed)
 
     if args.update:
         try:
-            ratchet_common.guard_update(NAME, len(known), len(failed), args.allow_increase)
+            ratchet_common.guard_update_items(NAME, set(new), args.allow_increase)
         except ratchet_common.BaselineIncreaseRefused as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        write_quarantine(quarantine_path, failed, previous)
-        print(f"quarantine updated: {len(failed)} 条（{_display(quarantine_path)}）")
+        write_quarantine(quarantine_path, failed, observed, previous)
+        print(f"quarantine updated: {len(failed | (known - observed))} 条"
+              f"（{_display(quarantine_path)}）")
         for nodeid in new:
             print(f"  + {nodeid}")
         for nodeid in stale:
@@ -180,11 +202,14 @@ def main() -> int:
         print(SUMMARY_PREFIX + " " + json.dumps({
             "known": len(failed) - len(new), "new": len(new),
             "stale": len(stale), "passed": passed, "errors": len(errors),
+            "unobserved": unobserved,
         }, ensure_ascii=False, separators=(",", ":")))
         return 0
 
     print(f"runtime quarantine: 已知失败 {len(failed) - len(new)} / 新增 {len(new)} / "
           f"清单滞留 {len(stale)} / 通过 {passed}")
+    if unobserved:
+        print(f"清单中 {unobserved} 条不在本次收集范围内（子集运行）→ 不判滞留、不删条目")
 
     # 空清单 = 还没人跑过 --update-quarantine 落盘基线快照。此时「新增失败」与「基线既有失败」
     # 无法区分，硬判红等于把整支 tests/runtime 的现状当成本任务引入；只报采集结果并要求初始化。
@@ -200,7 +225,8 @@ def main() -> int:
         for nodeid in new[:40]:
             print(f"  ✗ {nodeid}", file=sys.stderr)
     if stale:
-        print(f"✗ {NAME}: 清单中 {len(stale)} 条已不再失败（已修复/改名）→ 需收紧 quarantine"
+        print(f"✗ {NAME}: 清单中 {len(stale)} 条在本次收集范围内已不再失败"
+              f"（已修复/被跳过/改名）→ 需收紧 quarantine"
               f"（--update-quarantine 移除已修复项）：", file=sys.stderr)
         for nodeid in stale[:40]:
             print(f"  ! {nodeid}", file=sys.stderr)
@@ -213,6 +239,7 @@ def main() -> int:
     print(SUMMARY_PREFIX + " " + json.dumps({
         "known": len(failed) - len(new), "new": len(new),
         "stale": len(stale), "passed": passed, "errors": len(errors),
+        "unobserved": unobserved,
         "initialized": 1 if initialized else 0,
     }, ensure_ascii=False, separators=(",", ":")))
     if not initialized:

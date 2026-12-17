@@ -61,8 +61,10 @@ class TestParseJunit:
             + _case("", "tests/runtime/test_c.py", "error")
             + _case("tests.runtime.test_a", "test_pass") + "</testsuite></testsuites>",
             encoding="utf-8")
-        failed, errors, passed = runner._parse_junit(xml)
+        failed, observed, errors, passed = runner._parse_junit(xml)
         assert failed == {"tests.runtime.test_a::test_bad"}
+        assert observed == {"tests.runtime.test_a::test_ok", "tests.runtime.test_a::test_bad",
+                            "tests.runtime.test_a::test_pass"}
         assert errors == ["tests/runtime/test_c.py"]
         assert passed == 1
 
@@ -126,3 +128,40 @@ class TestMain:
         assert rc == 0
         rows = json.loads(manifest.read_text(encoding="utf-8"))["tests"]
         assert [r["nodeid"] for r in rows] == ["tests.runtime.test_a::test_new"]
+
+    def test_update_refuses_swap_keeping_entry_count(self, monkeypatch, tmp_path):
+        """等数替换（旧失败修好 + 新失败出现）条目总数不变，仍须 --allow-increase。
+
+        按总数判定会把全新失败静默写进清单，与「清单只允许减少」相反。
+        """
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("tests.runtime.test_a", "test_old"),
+             _case("tests.runtime.test_a", "test_new", "failure")]))
+        manifest = _quarantine(tmp_path, ["tests.runtime.test_a::test_old"])
+        before = manifest.read_text(encoding="utf-8")
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "--update-quarantine",
+                                 "tests/runtime"])
+        assert rc == 1
+        assert manifest.read_text(encoding="utf-8") == before
+
+    def test_subset_run_does_not_flag_uncollected_entries(self, monkeypatch, tmp_path):
+        """只跑子集时，清单里没跑到的条目不算滞留（模块文档把子集运行列为用法）。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("tests.runtime.test_a", "test_bad", "failure")]))
+        manifest = _quarantine(tmp_path, ["tests.runtime.test_a::test_bad",
+                                          "tests.runtime.im.test_x::test_y"])
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "tests/runtime"])
+        assert rc == 0
+
+    def test_update_keeps_entries_outside_run_scope(self, monkeypatch, tmp_path):
+        """子集 --update-quarantine 不能把没跑到的条目当成已修复删掉。"""
+        monkeypatch.setattr(runner, "_run_pytest", _fake_pytest(
+            [_case("tests.runtime.test_a", "test_bad", "failure")]))
+        manifest = _quarantine(tmp_path, ["tests.runtime.test_a::test_bad",
+                                          "tests.runtime.im.test_x::test_y"])
+        rc = _main(monkeypatch, ["--quarantine", str(manifest), "--update-quarantine",
+                                 "tests/runtime"])
+        assert rc == 0
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["tests"]
+        assert [r["nodeid"] for r in rows] == ["tests.runtime.im.test_x::test_y",
+                                               "tests.runtime.test_a::test_bad"]
