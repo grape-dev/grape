@@ -9,6 +9,7 @@
         </h2>
         <div v-if="section === 'overview'" class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
+          <span v-if="ovStale" class="ts t3 obv-stale">{{ ovStaleText }}</span>
           <span class="stabs obv-rangbar">
             <a
               v-for="r in ['1h', '6h', '24h', '7d']"
@@ -56,7 +57,7 @@
       <div class="obv-content">
         <!-- 总览 -->
         <template v-if="section === 'overview'">
-          <div v-if="ovLoading" class="loading">{{ t('loading') }}</div>
+          <div v-if="ovLoading && !ovData" class="loading">{{ t('loading') }}</div>
           <div v-else-if="ovError" class="error">{{ ovError }}</div>
           <template v-else>
             <!-- SLO 卡 -->
@@ -71,7 +72,7 @@
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_queue') }}</div>
-                <div class="obv-kpi-v">{{ ovKpis.queue_depth || 0 }}</div>
+                <div class="obv-kpi-v">{{ ovKpiQueue }}</div>
               </div>
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_success') }}</div>
@@ -87,24 +88,27 @@
               </div>
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_tokens') }}</div>
-                <div class="obv-kpi-v">{{ (ovKpis.tokens || 0).toLocaleString() }}</div>
-                <div class="ts t3">{{ t('ov.scope') }}{{ (ovScope && ovScope.repos) || 0 }}</div>
+                <div class="obv-kpi-v">{{ ovKpiTokens }}</div>
+                <div class="ts t3">{{ t('ov.scope') }}{{ ovScopeRepos }}</div>
               </div>
             </div>
             <!-- 图表 -->
             <div class="obv-chartgrid">
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_outcome') }}</div>
-                <div :ref="(el) => setChartEl('chartOutcome', el)" class="obv-chart240"></div>
+                <div v-if="ovChartEmpty('task_outcome')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartOutcome', el)" class="obv-chart240"></div>
               </div>
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_model') }}</div>
-                <div :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
+                <div v-if="ovChartEmpty('model_share')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
               </div>
             </div>
             <div class="cd obv-chartbox">
               <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_token') }}</div>
-              <div :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
+              <div v-if="ovChartEmpty('token_trend')" class="obv-empty">{{ t('no_data') }}</div>
+              <div v-else :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
             </div>
           </template>
         </template>
@@ -2553,6 +2557,31 @@ function _obsVisibilityHandler() {
 G.window.stopObsAuto = stopAuto
 
 // ═══ 总览 ═══
+// 快照语义：一次成功之后，后续失败只标注 stale 时间，不清空卡片——
+// 刷新瞬间的 null 若直接渲染，卡片会在「有值」和「全 0」之间跳。
+const ovStaleAt = ref('')
+const ovDegraded = computed(() => {
+  const d = (ovData.value || {}).degraded
+  return Array.isArray(d) ? d : []
+})
+const ovStale = computed(() => !!ovStaleAt.value || ovDegraded.value.length > 0)
+const ovStaleText = computed(() =>
+  ovStaleAt.value ? t('obs_stale_since', { time: ovStaleAt.value }) : t('obs_partial')
+)
+const ovKpiQueue = computed(() => kpiVal(ovKpis.value.queue_depth))
+const ovKpiTokens = computed(() => {
+  const v = ovKpis.value.tokens
+  return v === null || v === undefined ? '—' : Number(v).toLocaleString()
+})
+const ovScopeRepos = computed(() => {
+  const s = ovScope.value
+  return s && s.repos !== null && s.repos !== undefined ? s.repos : '—'
+})
+// 图表段 null（后端 degraded）或空数组（窗口内确实没有记录）都画空态，不画空坐标系
+function ovChartEmpty(name) {
+  const v = (ovCharts.value || {})[name]
+  return v === null || v === undefined || (Array.isArray(v) && !v.length)
+}
 function loadOverview() {
   ovLoading.value = true
   ovError.value = ''
@@ -2571,15 +2600,23 @@ function loadOverview() {
   ])
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
-      const d = results[0] || {}
+      const d = results[0]
+      ovLoading.value = false
+      if (!d) {
+        // 整份 overview 失败：保留上一份有效快照，只抬 stale 时间；
+        // 一次都没成功过才交给页面级错误边界，避免「有数据的页面」被错误页顶掉。
+        ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+        if (!ovData.value) ovError.value = t('load_failed', { msg: 'overview' })
+        return
+      }
       // 横幅读 `ovData.alerts`：必须把第二份响应（/obs/alerts）接进来，
       // 否则首屏与定时刷新恒走"当前无告警"分支，只有点开面板后才正确（T1）。
       alertsCache = results[1] || null
+      ovStaleAt.value = ''
       ovData.value = Object.assign({}, d, { alerts: alertsCache })
       ovKpis.value = d.kpis || {}
       ovScope.value = d.scope || null
       ovCharts.value = d.charts || {}
-      ovLoading.value = false
       lastUpdate.value = new Date().toLocaleTimeString('zh-CN')
       loadSlo()
       // 图表渲染（nextTick 等 DOM 就位）
@@ -2589,7 +2626,8 @@ function loadOverview() {
     })
     .catch(function (e) {
       ovLoading.value = false
-      ovError.value = t('load_failed', { msg: e.message || e })
+      ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+      if (!ovData.value) ovError.value = t('load_failed', { msg: e.message || e })
     })
 }
 function renderOverviewCharts() {
@@ -2886,7 +2924,7 @@ function refreshObs(isAuto) {
   if (_repoKey !== lastOpsRepoKey) {
     lastOpsRepoKey = _repoKey
     workerPage.value = 0
-  }''
+  }
   if (!isAuto) {
     API()
       .get('/dashboard/ops/probe-now')
@@ -6248,6 +6286,67 @@ onBeforeUnmount(function () {
   background: var(--c);
   color: var(--t2);
   outline: none;
+}
+/* 卡片栅格随可用宽度收敛：固定 auto-fit 在 1280 以下会把 KPI 压成读不清的窄条 */
+.obv-empty {
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--t3);
+  font-size: 12px;
+}
+.obv-stale {
+  color: var(--o);
+}
+@media (max-width: 1440px) {
+  .obv-kpigrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1280px) {
+  .obv-chartgrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-kpirow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .obv-wkgrid {
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+}
+@media (max-width: 960px) {
+  .obv-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .obv-headtools {
+    flex-wrap: wrap;
+  }
+  .obv-bigtabs {
+    flex-wrap: wrap;
+  }
+  .obv-bigtabs a {
+    flex: 1 1 45%;
+  }
+  .obv-kpigrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .obv-kpirow {
+    grid-template-columns: 1fr;
+  }
+  .obv-wkgrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-content {
+    padding: 12px;
+  }
+}
+@media (max-width: 640px) {
+  .obv-kpigrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-bigtabs a {
+    flex: 1 1 100%;
+  }
 }
 @media (max-width: 1100px) {
   .eff-grid {

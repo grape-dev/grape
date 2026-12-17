@@ -34,6 +34,9 @@ router = APIRouter(prefix="/api/obs", tags=["observability"])
         "Aggregated overview for the Observability section (KPIs, task outcome trend, "
         "token usage trend, model share). Results are always restricted to the caller's "
         "visible repositories; an out-of-scope ?repo returns 404. "
+        "A section whose source could not be read in this request is named in `degraded` "
+        "and its aggregates are null instead of 0, so a failed read never renders as "
+        "\"nothing happened\". "
         "Platform infrastructure metrics (DB pools, host topology) are intentionally excluded."
     ),
 )
