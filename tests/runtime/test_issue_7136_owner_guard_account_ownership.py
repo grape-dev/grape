@@ -115,6 +115,23 @@ class TestOwnerFactResolution:
         fact, _log = self._resolve(info={"id": 1, "namespace": {"id": 77, "kind": "group"}})
         assert fact["owns_repo"] is True and fact["id"] == "77"
 
+    def test_gitlab_group_prefers_namespace_over_the_creator(self):
+        # GitLab 组项目同时带 owner（创建者个人）与 namespace（组）：归属取 namespace。
+        fact, _log = self._resolve(provider="gitlab", info={
+            "id": 1,
+            "owner": {"id": 123, "type": "User"},
+            "namespace": {"id": 77, "kind": "group"},
+        })
+        assert fact["id"] == "77", fact
+
+    def test_non_gitlab_platforms_keep_the_owner_key(self):
+        fact, _log = self._resolve(provider="gitcode", info={
+            "id": 1,
+            "owner": {"id": 123, "type": "User"},
+            "namespace": {"id": 77, "kind": "group"},
+        })
+        assert fact["id"] == "123", fact
+
     def test_clean_404_falls_back_to_the_account_endpoint(self):
         fact, _log = self._resolve(
             info={"error": "HTTP 404", "status_code": 404},

@@ -27,18 +27,24 @@ from src.kernel.config import log
 PROBE_TIMEOUT_SECONDS = 5
 
 
-def _owner_fact_from_repo_info(info: dict) -> "tuple[str, str]":
+def _owner_fact_from_repo_info(info: dict, provider: str = "") -> "tuple[str, str]":
     """仓库元数据 → (owner 账号 id, 账号 type)。
 
-    键选择是「`owner` 优先、缺省回落 `namespace`」：两处字段都可能缺席（Gitee/GitCode
-    部分响应、老版本 GitLab），缺席按空串返回，调用方据 `owns_repo` 放行，不因缺 id 把
-    事实降级成「不可判定」。该 id 目前只作事实记录、不参与归属判定（`owns_repo=True`
-    已在 `src/kernel/repo_key.py` 先放行）；若后续让 id 参与判定，需先按平台方言取键
-    （GitLab 组项目要取 `namespace.id`，其 `owner.id` 是创建者个人账号）。
+    键选择按平台方言：GitLab 的仓库归属是 `namespace`（组项目时 `owner` 是创建者个人
+    账号），其余平台取 `owner`。方言键缺席时回落另一处，仍缺席按空串返回，调用方据
+    `owns_repo` 放行，不因缺 id 把事实降级成「不可判定」。该 id 目前只作事实记录、
+    不参与归属判定（`owns_repo=True` 已在 `src/kernel/repo_key.py` 先放行）。
     """
     if not isinstance(info, dict):
         return "", ""
-    raw = info.get("owner") or info.get("namespace") or {}
+    _keys = ("namespace", "owner") if str(provider or "").strip().lower().startswith("gitlab") \
+        else ("owner", "namespace")
+    raw = {}
+    for _k in _keys:
+        _v = info.get(_k)
+        if isinstance(_v, dict) and _v:
+            raw = _v
+            break
     if not isinstance(raw, dict):
         return "", ""
     oid = str(raw.get("id") or "").strip()
@@ -109,7 +115,7 @@ def resolve_owner_account(provider: str, owner: str, repo: str = "",
                   f"type={type(info).__name__})")
         return None
     if not str(info.get("error") or "").strip():
-        oid, otype = _owner_fact_from_repo_info(info)
+        oid, otype = _owner_fact_from_repo_info(info, _provider)
         return {"username": _owner, "id": oid, "type": otype,
                 "owns_repo": True, "source": "repo_metadata"}
     if info.get("status_code") != 404:
