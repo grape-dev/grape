@@ -1641,3 +1641,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
                             tests/deploy/test_issue_6849_waf_alert.py
+
+      - name: "Worker concurrency derived from host memory (issue #4515)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底：并发推导边界、旧安装器写死
+        # 的 20 在升级/重装时是否被按内存重推、注册落库（manual 优先、云引擎不覆盖）、
+        # 安装器与引擎模块的槽宽/上限同值、安装器 unit 的 cgroup 上限——任一回归都
+        # 只在开发者本机变红，而本单救援的正是存量小内存节点。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4515_concurrency.py \
+                            tests/runtime/test_issue_4515_register_max_concurrent.py \
+                            tests/deploy/test_issue_4515_deploy_config.py

@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from src.domains.runtime.engine import concurrency  # noqa: E402
 from src.domains.runtime.engine.concurrency import (  # noqa: E402
     MAX_CONCURRENT_CAP,
     derive_max_concurrent,
@@ -42,5 +43,7 @@ class TestResolve:
         monkeypatch.setenv("RUNTIME_MAX_CONCURRENT_TASKS", "abc")
         assert resolve_max_concurrent() == derive_max_concurrent(host_mem_total_bytes())
 
-    def test_empty_env_falls_back_to_derivation(self):
-        assert resolve_max_concurrent("") >= 1
+    def test_empty_env_falls_back_to_derivation(self, monkeypatch):
+        monkeypatch.delenv("RUNTIME_MAX_CONCURRENT_TASKS", raising=False)
+        monkeypatch.setattr(concurrency, "host_mem_total_bytes", lambda: 8 * GIB)
+        assert resolve_max_concurrent("") == 5

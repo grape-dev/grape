@@ -1,9 +1,18 @@
-"""Issue #4515：部署配置断言——并发按内存推导 + 节点内存/抓取预警在位。"""
+"""Issue #4515：部署侧契约——安装器按内存推导并发（含旧默认迁移）、cgroup 上限、节点预警。"""
 import os
 import re
+import subprocess
 import sys
+import tempfile
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from src.domains.runtime.engine.concurrency import (  # noqa: E402
+    BYTES_PER_SLOT,
+    MAX_CONCURRENT_CAP,
+)
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 SH = os.path.join(ROOT, "scripts", "install-worker.sh")
@@ -11,36 +20,111 @@ PS1 = os.path.join(ROOT, "scripts", "install-worker.ps1")
 UNIT = os.path.join(ROOT, "deploy", "systemd", "grape-worker-server.service")
 ALERTS = os.path.join(ROOT, "deploy", "alerts.yml")
 
+KIB = 1024
+GIB_KIB = 1048576
+
 
 def _read(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
 
 
-class TestInstallScripts:
-    def test_sh_derives_from_memtotal(self):
-        text = _read(SH)
-        assert "_derive_max_concurrent()" in text
-        assert "/proc/meminfo" in text
-        assert "RUNTIME_MAX_CONCURRENT_TASKS=$MAX_CONCURRENT_TASKS" in text
+def _sh_derive_block():
+    """抽出安装器里的推导段（同一段代码即生产跑的代码，不另写一份实现）。"""
+    text = _read(SH)
+    m = re.search(r"^# >>> mc-derive:begin.*?^# <<< mc-derive:end\n", text, re.M | re.S)
+    assert m, "install-worker.sh 缺少 mc-derive 段（并发推导实现）"
+    return m.group(0)
 
-    def test_sh_keeps_explicit_override(self):
-        text = _read(SH)
-        assert "_OLD_MAX_CONCURRENT" in text
-        assert 'RUNTIME_MAX_CONCURRENT_TASKS:-${_OLD_MAX_CONCURRENT' in text
 
-    def test_ps1_derives_from_total_physical_memory(self):
+def _sh_resolve(*, mem_kb=None, old_value=None, old_source=None, env_value=None):
+    """在独立 shell 里跑安装器的推导段，返回「<并发> <来源>」。
+
+    mem_kb=None 表示 meminfo 不可读（走内存未知分支）。
+    """
+    block = _sh_derive_block()
+    with tempfile.TemporaryDirectory() as tmp:
+        env_file = os.path.join(tmp, "runtime.env")
+        meminfo = os.path.join(tmp, "meminfo")
+        if old_value is not None:
+            lines = [f"RUNTIME_MAX_CONCURRENT_TASKS={old_value}"]
+            if old_source is not None:
+                lines.append(f"RUNTIME_MAX_CONCURRENT_SOURCE={old_source}")
+            with open(env_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        else:
+            open(env_file, "w").close()
+        if mem_kb is not None:
+            with open(meminfo, "w", encoding="utf-8") as f:
+                f.write(f"MemTotal:       {mem_kb} kB\nMemAvailable:   {mem_kb} kB\n")
+        script = block + "\n_derive_max_concurrent\n"
+        env = {k: v for k, v in os.environ.items() if k != "RUNTIME_MAX_CONCURRENT_TASKS"}
+        env["ENV_FILE"] = env_file
+        env["_MC_MEMINFO"] = meminfo
+        if env_value is not None:
+            env["RUNTIME_MAX_CONCURRENT_TASKS"] = str(env_value)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+
+class TestInstallScriptDerivation:
+    @pytest.mark.parametrize("total_gib, expected", [(7.4, "4"), (8, "5"), (32, "20"), (1, "1")])
+    def test_derives_from_memtotal(self, total_gib, expected):
+        assert _sh_resolve(mem_kb=int(total_gib * GIB_KIB)) == f"{expected} derived"
+
+    def test_unknown_meminfo_falls_back_to_cap(self):
+        assert _sh_resolve(mem_kb=None) == f"{MAX_CONCURRENT_CAP} derived"
+
+    def test_legacy_default_20_is_replaced_by_derivation(self):
+        """旧安装器写死的 20 是旧默认，不是运维显式覆盖——升级/重装必须按内存重推。"""
+        assert _sh_resolve(mem_kb=8 * GIB_KIB, old_value=20) == "5 derived"
+
+    def test_explicit_marker_keeps_pinned_value(self):
+        assert _sh_resolve(mem_kb=8 * GIB_KIB, old_value=20, old_source="explicit") == "20 explicit"
+
+    def test_hand_edited_non_default_value_is_kept(self):
+        assert _sh_resolve(mem_kb=8 * GIB_KIB, old_value=6) == "6 explicit"
+
+    def test_env_override_wins(self):
+        assert _sh_resolve(mem_kb=8 * GIB_KIB, old_value=20, env_value=3) == "3 explicit"
+
+    def test_ps1_applies_the_same_legacy_default_rule(self):
         text = _read(PS1)
-        assert "Win32_ComputerSystem" in text
-        assert "TotalPhysicalMemory" in text
-        assert "RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent" in text
+        assert "$LegacyMaxConcurrentDefault = 20" in text
+        assert "$OldMaxSource -eq 'explicit'" in text
+        assert "RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource" in text
 
 
-class TestSystemdAndAlerts:
-    def test_cgroup_memory_limit_present(self):
+class TestDerivationConstantsMatchEngineModule:
+    """安装器（shell/pwsh 无法 import 引擎模块）与引擎的槽宽/上限必须同值，漂移即变红。"""
+
+    def test_sh_constants(self):
+        text = _read(SH)
+        assert f"_MC_BYTES_PER_SLOT_KB={BYTES_PER_SLOT // KIB}" in text
+        assert f"_MC_LEGACY_DEFAULT={MAX_CONCURRENT_CAP}" in text
+
+    def test_ps1_constants(self):
+        text = _read(PS1)
+        assert f"$LegacyMaxConcurrentDefault = {MAX_CONCURRENT_CAP}" in text
+        assert f"{BYTES_PER_SLOT / 1024 ** 3:g}GB" in text
+
+
+class TestWorkerMemoryBoundaries:
+    def test_installer_unit_caps_memory_by_percentage(self):
+        """安装器生成的 unit 必须带非 infinity 的 cgroup 上限，且随宿主内存伸缩。"""
+        text = _read(SH)
+        assert re.search(r"^MemoryAccounting=yes$", text, re.M)
+        assert re.search(r"^MemoryMax=\d+%$", text, re.M)
+        assert re.search(r"^MemoryHigh=\d+%$", text, re.M)
+
+    def test_static_unit_does_not_pin_concurrency(self):
+        """静态 unit 固定 20 会盖掉内存推导，等于在小内存节点上保留原缺陷。"""
         text = _read(UNIT)
-        assert re.search(r"^MemoryMax=\S+$", text, re.M), "MemoryMax 不得被移除"
+        assert "RUNTIME_MAX_CONCURRENT_TASKS" not in text
 
+
+class TestNodeAlerts:
     def test_node_alerts_present(self):
         text = _read(ALERTS)
         assert "alert: GrapeNodeMemAvailableLow" in text
