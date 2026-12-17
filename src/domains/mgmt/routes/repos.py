@@ -4446,7 +4446,13 @@ def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_
     """
     from src.api.deps import check_repo_access as _check_repo_read
     repo_key = resolve_managed_repo_key(owner, repo_name)
-    _check_repo_read(user, repo_key)
+    if str(user.get("auth_type") or "") == "api_key":
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
+        _o, _r = split_owner_repo(repo_key)
+        guard_repo(user, "repo.settings.read", _o, _r, fail_closed=True)
+    else:
+        _check_repo_read(user, repo_key)
     _has = bool(repo_has_bot_credential(repo_key))
     from src.domains.mgmt import repo_bot_status as _rbs
     return {
