@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS grape_t_llm_broker_settings (
 SEED_SQL = (
     "INSERT OR IGNORE INTO " + TABLE +
     " (id, mode, broker_url, dataplane_path, updated_by, updated_at, version) "
-    "VALUES (?, 'embedded', '', '', 'migration-202612140003', datetime('now'), 1)"
+    "VALUES (?, 'embedded', '', '', 'migration-202612170005', datetime('now'), 1)"
 )
 
 # 前缀合法形态：以 / 开头、段内仅 [A-Za-z0-9-]，长度 ≥2（如 /llm-gw、/llm-gw-r）。
@@ -203,11 +203,11 @@ def verify_table(conn=None) -> None:
 
 def _check_table_present(c, ds) -> None:
     if not ds._table_present(c, TABLE):
-        raise RuntimeError(f"202612140003 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
+        raise RuntimeError(f"202612170005 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
     c.execute(f"SELECT COUNT(*) FROM {TABLE} WHERE id=?", (ROW_ID,))
     if c.fetchone()[0] == 0:
-        raise RuntimeError(f"202612140003 post_check 未收敛：{TABLE} 缺默认行（不盖章）")
-    log.info(f"202612140003 post_check 通过：{TABLE} 在位")
+        raise RuntimeError(f"202612170005 post_check 未收敛：{TABLE} 缺默认行（不盖章）")
+    log.info(f"202612170005 post_check 通过：{TABLE} 在位")
 
 
 def invalidate_cache() -> None:
@@ -356,7 +356,7 @@ def resolve_target(server_url: str) -> "tuple[str, str, str]":
             broker_target_base as _env_target,
         )
         log.warning("llm-broker settings table missing — falling back to env "
-                    "(run migration 202612140003)")
+                    "(run migration 202612170005)")
         mode = _env_mode()
         if mode not in ("embedded", "external"):
             mode = "embedded"

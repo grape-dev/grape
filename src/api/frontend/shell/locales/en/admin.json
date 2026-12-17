@@ -723,7 +723,7 @@
     "secret_yes": "Configured",
     "secret_no": "Missing (dataplane cannot verify tickets)",
     "kv_cache": "Config cache",
-    "warn_missing_table": "Settings table missing: migrations were not applied, env vars are being used as a fallback. Run migration 202612140003 (llm-broker-settings-table).",
+    "warn_missing_table": "Settings table missing: migrations were not applied, env vars are being used as a fallback. Run migration 202612170005 (llm-broker-settings-table).",
     "warn_missing_row": "Settings table exists but has no default row: signing fails closed. Check that the migration finished.",
     "rollback_hint": "Rollback: switch back to In-process — no restart, effective for the next ticket; tickets already issued finish on their original entry.",
     "dataplane_desc_live": "Live values reported by the dataplane process itself; the entry path comes from the deployment config (the process cannot know it).",

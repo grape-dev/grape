@@ -15443,7 +15443,7 @@ from src.domains.runtime.llm_broker_settings import (  # noqa: E402
     DDL as _LLM_BROKER_SETTINGS_DDL,
 )
 register_migration(
-    version="202612140003",
+    version="202612170005",
     name="llm-broker-settings-table",
     kind="safe",
     domains=("runtime",),

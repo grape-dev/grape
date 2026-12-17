@@ -723,7 +723,7 @@
     "secret_yes": "已配置",
     "secret_no": "未配置（数据面无法验票）",
     "kv_cache": "配置缓存",
-    "warn_missing_table": "配置表不存在：升级迁移未执行，当前按环境变量兜底，请先跑迁移 202612140003（llm-broker-settings-table）。",
+    "warn_missing_table": "配置表不存在：升级迁移未执行，当前按环境变量兜底，请先跑迁移 202612170005（llm-broker-settings-table）。",
     "warn_missing_row": "配置表在但缺默认行：签票会 fail-closed 拒签，请检查迁移是否执行完整。",
     "rollback_hint": "事故回滚：切回「进程内」即可，零重启，下一张票生效；已发出的票仍按原入口走完。",
     "dataplane_desc_live": "以上为数据面进程自报的实时值；对外路径来自部署配置（进程无从得知）。",
