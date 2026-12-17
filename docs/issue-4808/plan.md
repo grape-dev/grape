@@ -21,6 +21,11 @@
 构建号次之（`otel.py` / `observability` 已在用 `GIT_COMMIT`），`pip install -e .` 的
 安装包版本是兜底的真实发布号；三者都取不到时为 `unknown`（区别于「未注入」的 `dev`）。
 
+兜底只取**本仓引擎分发**的版本：同名 `grape` 分发可能完全无关（CLI 仓的 `grape` 同样装
+`src/*.py`），把它的号报成发布版本会让看板按无关数字归因且无告警。归属判据 = 分发文件
+清单含本仓独有载体（`src/api/frontend_rum.py` 或 `src/kernel/`），或 `direct_url.json`
+指向 `grape-dev/grape`；都不成立回落 `unknown`。
+
 ## 决策 4：注入是幂等的，且不覆盖模板已有取值
 
 模板若已带同名 meta / `data-version`（部署侧手改），保持原样：显式配置优先于运行时判据，

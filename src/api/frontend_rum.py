@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from functools import lru_cache
@@ -72,22 +73,42 @@ def rum_environment(request_host: str = "") -> str:
     return "prod" if security_config.is_production() else "dev"
 
 
-def _is_engine_distribution(dist) -> bool:
-    """该 ``grape`` 分发是否就是本仓引擎（分发内含 ``src*`` 包）。
+#: 本仓引擎分发独有的载体：只有本仓的 ``src`` 包才含这些路径。同名 CLI 分发同样
+#: 声明 ``top_level=src``、同样装 ``src/*.py``，按「含 src」判归属会取到它的版本号。
+_ENGINE_ONLY_PATHS = ("src/api/frontend_rum.py", "src/kernel/")
 
-    同名分发可能来自其它制品（实测某环境 ``grape`` 0.3.3 只装了 ``bin/grape``，
-    与本仓无关）；不确认归属就取其版本，会把无关数字报成发布版本。
-    """
+#: ``direct_url.json`` 里的本仓仓库（``.../grape-dev/grape.git``；``grape-cli`` 不命中）
+_ENGINE_REPO_RE = re.compile(r"(?:^|[/:])grape-dev/grape(?:\.git)?/?$")
+
+
+def _declares_engine_repo(dist) -> bool:
+    """分发来源仓库是否为本仓（git 安装的 ``direct_url.json`` 归属证据）。"""
     try:
-        top_level = (dist.read_text("top_level.txt") or "").split()
-        if "src" in top_level:
-            return True
-        for path in dist.files or ():
-            if str(path).split("/", 1)[0] == "src":
-                return True
+        raw = dist.read_text("direct_url.json")
+        url = (json.loads(raw).get("url") or "") if raw else ""
     except Exception:
         return False
-    return False
+    return bool(_ENGINE_REPO_RE.search(url.strip()))
+
+
+def _is_engine_distribution(dist) -> bool:
+    """该 ``grape`` 分发是否就是本仓引擎，而非同名的其它制品。
+
+    同名分发可以完全无关（实测某环境 ``grape`` 0.3.3 来自 ``grape-dev/grape-cli``，
+    文件清单里的 ``src/cli.py`` 与本仓 ``src/`` 包重名）；把它的版本号报成发布版本，
+    看板会按无关数字归因且无告警，与「没有版本就是 dev」等价。归属只认本仓独有的
+    载体（本模块自身或 ``src/kernel/``），或 ``direct_url.json`` 指向本仓仓库；
+    两者都不成立时调用方回落 ``unknown``。
+    """
+    try:
+        files = [str(p).replace("\\", "/") for p in (dist.files or ())]
+        for path in files:
+            for marker in _ENGINE_ONLY_PATHS:
+                if path == marker or path.startswith(marker):
+                    return True
+    except Exception:
+        pass
+    return _declares_engine_repo(dist)
 
 
 @lru_cache(maxsize=1)

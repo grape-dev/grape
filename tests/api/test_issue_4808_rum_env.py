@@ -157,3 +157,14 @@ def test_installed_version_rejects_same_name_distribution_with_src_top_level(
     _no_version_env(monkeypatch)
 
     assert frontend_rum.app_version() == "unknown"
+
+
+@pytest.mark.parametrize("path", ["/", "/en", "/register", "/forgot", "/some/deep/route"])
+def test_every_shell_route_labels_loopback_request_local(client, monkeypatch, path):
+    """任一条壳体路由漏传请求主机名，该路由就会把本机访问报成 prod。"""
+    _set_env(monkeypatch, production=True)
+
+    resp = client.get(path, headers={"host": "localhost:38081"})
+
+    assert resp.status_code == 200
+    assert '<meta name="grape-env" content="local">' in resp.text
