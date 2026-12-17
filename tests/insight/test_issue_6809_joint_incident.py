@@ -288,6 +288,26 @@ def test_fallback_6h_multi_upstream_over_threshold_single_ledger():
     assert len(_events()) == 1
 
 
+def test_fallback_6h_tie_breaks_like_joint_and_dedups():
+    """同桶两上游计数相等：兜底首上游与联合段取同一行，联合段查得到台账不重复建档。"""
+    _setup()
+    now = _now_utc()
+    past = _ten_min(now) - timedelta(hours=3)
+    _fabricate_multi(past, {"worker": 700, "mgmt": 700}, lock_samples=[365.0, 200.0, 150.0])
+    stats = al.fallback_scan_6h(now=now)
+    assert stats["hits"] == 1 and stats["created"] == 1, stats
+    rows = _ledger_rows()
+    assert len(rows) == 1
+    # 并列计数按上游名升序取首行，与联合段同一排序，去重键才落同一事故
+    assert rows[0]["first_upstream"] == "mgmt"
+    assert rows[0]["dedup_key"] == policy.joint_dedup_key(mr._iso(past), "mgmt")
+    # 联合段对同一桶求值：命中同一去重键 → 只累计回放，不新建台账/事件
+    stats2, new_events = al.evaluate_joint_incident(now=past + timedelta(minutes=15))
+    assert stats2["hit"] is True and stats2["replay"] == 1, stats2
+    assert stats2["ledger_new"] == 0 and stats2["alert_new"] == 0 and not new_events
+    assert len(_ledger_rows()) == 1 and len(_events()) == 1
+
+
 def test_fallback_6h_skips_when_rule_disabled():
     """规则停用：兜底不建档、不建事件（与规则停用语义对齐）。"""
     _setup()
