@@ -292,6 +292,11 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "set_autopilot_dispatch_state_any", "set_credential_health_any", "upsert_host_failure", "user_can_access_repo",
         "user_can_manage_repo", "webhook_state", "workflow_probe_token", "workflow_token_scopes",
         "workflows_capability_for_credential",
+        # Issue #4087/#7136 守卫族：runtime 路由与 api 层经公共门面调用，静态镜像补齐
+        # （消除 test_public_primitives_registry_sync 的存量漂移；无新增导出）
+        "has_user_repo_row", "is_write_repo_agent", "repo_credential_guard_code",
+        "repo_credential_incomplete", "require_repo_credentials_complete",
+        "sandbox_provider_kill_config",
 
     ),
     "runtime": (
@@ -497,6 +502,12 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "storage_error_diagnostics", "takeover_finish_requested_any", "task_event_seqs", "task_workspace_brief",
         "tasks_created_at_by_repos", "terminal_fields", "terminal_text_of", "trigger_org_aggregate",
         "update_event_status", "username_for_token",
+        # Issue #4087/#7136 守卫族与观测原语：insight/mgmt 经 runtime.public 调用，
+        # 静态镜像补齐（消除 test_public_primitives_registry_sync 的存量漂移）
+        "alerts_task_waiting_claim", "idle_engine_threshold", "invalidate_scene_cache",
+        "local_engine_recognition_disabled", "notify_repo_group", "queue_triage",
+        "readonly_external_api_audit_events", "readonly_sandbox_audit_events",
+        "waiting_claim_thresholds",
 
     ),
     "insight": (
