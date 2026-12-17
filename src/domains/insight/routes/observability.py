@@ -1,4 +1,4 @@
-"""可观测性（Observability）API —— 面向用户的观测接口。
+﻿"""可观测性（Observability）API —— 面向用户的观测接口。
 
 设计：docs/weekly-07/observability-redesign-design.md（§5.3 可见性边界）
        docs/weekly-07/observability-overview-page-design.md
@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel
 
-from src.api.deps import require_org_member
+from src.api.deps import require_org_admin, require_org_member
 
 # 认证依赖走 owner 域 public（原 import runtime.routes.runtime 内部函数）
 from src.domains.runtime import public as _rt_auth
