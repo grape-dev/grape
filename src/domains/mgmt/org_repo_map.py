@@ -237,6 +237,10 @@ ANALYSIS_HEARTBEAT_STALE_SECONDS = _window_seconds(
 ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", ANALYSIS_DISPATCH_GRACE_SECONDS)
 
+# SQL IN 绑参分片：SQLite 旧版 SQLITE_MAX_VARIABLE_NUMBER 默认 999、MySQL 单语句
+# 65535 占位符，取 999 的 1/5 给驱动差异留余量。
+_SQL_IN_TERMS = 200
+
 
 def analysis_engine_ready() -> bool | None:
     """分析任务只能由已配置凭据的在线引擎认领；探测故障返回 None（未知）。"""
@@ -319,8 +323,8 @@ def analysis_execution_states(org_id: str, repo_keys) -> dict[str, str] | None:
         resolved = {k: (k or default_key) for k in keys}
         wanted = sorted({v for v in resolved.values() if v})
         tasks_by_key: dict[str, list[int]] = {}
-        for start in range(0, len(wanted), 200):
-            chunk = wanted[start:start + 200]
+        for start in range(0, len(wanted), _SQL_IN_TERMS):
+            chunk = wanted[start:start + _SQL_IN_TERMS]
             marks = ",".join("?" * len(chunk))
             with reader("mgmt") as c:
                 rows = c.execute(

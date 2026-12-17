@@ -19,6 +19,11 @@ REASON_BROADCAST_DISABLED = "broadcast_disabled"
 REASON_ALL_BUSY = "all_busy"
 # 软阈值告警 / 硬阈值取消的原因码
 REASON_WAIT_WARN = "queue_wait_warn"
+
+# SQL IN 绑参分片：SQLite 旧版 SQLITE_MAX_VARIABLE_NUMBER 默认 999、MySQL 单语句
+# 65535 占位符，取 999 的 1/5 给驱动差异留余量。
+_SQL_IN_TERMS = 200
+
 REASON_WAIT_TIMEOUT = "queue_wait_timeout"
 
 # 软阈值：超龄只告警（一条 WARN + 指标 +1），不改变任务状态。
@@ -584,8 +589,8 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
             _uid_to_rid: dict[str, int] = {}
             _all_uids = sorted({str(_u) for _row in (rows or [])
                                 for _u in _load_list(_row[8]) if str(_u or "").strip()})
-            for _start in range(0, len(_all_uids), 200):
-                _chunk = _all_uids[_start:_start + 200]
+            for _start in range(0, len(_all_uids), _SQL_IN_TERMS):
+                _chunk = _all_uids[_start:_start + _SQL_IN_TERMS]
                 try:
                     _uid_rows = c.execute(
                         "SELECT engine_uid, id FROM agent_runtimes WHERE engine_uid IN "
