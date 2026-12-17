@@ -195,6 +195,12 @@ def _normalize_path_forms(text: str) -> str:
     return s
 
 
+def _sensitive_path_hit(text: str) -> bool:
+    # 字面段与构造重建段共用同一入口：`//`、`./`、`<seg>/../` 在 shell 展开后仍是
+    # 等价路径，任何匹配都必须先归一，否则构造分支只认单个 `/`，加噪声即绕过。
+    return bool(_SENSITIVE_PATH_RE.search(_normalize_path_forms(text)))
+
+
 def normalize(text: str | None) -> str:
     # 仅解码、保留引号与反斜杠字面：内联凭据规则要看到带引号的原始值，
     # 先剥引号会把值形态改掉。shell 语义规则改用 `_restore_shell` 的结果。
@@ -908,7 +914,7 @@ def _opaque_token_sensitive(tok: str) -> bool:
         return True
     # 命令替换可能自己吐出敏感根，后面的字面段再拼接：`$(echo /app)/configs` 去掉
     # 构造符号后是 `/app/configs`。去掉符号只用于兜底判定，不改变原词。
-    return bool(_SENSITIVE_PATH_RE.search(_OPAQUE_SYNTAX_RE.sub("", tok)))
+    return _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", tok))
 
 
 _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
@@ -979,7 +985,7 @@ def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
         for lo in (max(0, i - 1), i):
             for hi in (i + 1, i + 2):
                 joined = "".join(candidates[lo:hi])
-                if _SENSITIVE_PATH_RE.search(_OPAQUE_SYNTAX_RE.sub("", joined)):
+                if _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined)):
                     return True
     return False
 
@@ -1080,7 +1086,7 @@ def scan(text: str | None) -> list[Finding]:
     # 敏感根/回显上下文按命中兜底。
     shell_norm = _shell_normalize(text)
     path_norm = _normalize_path_forms(shell_norm)
-    sensitive_path_hit = (bool(_SENSITIVE_PATH_RE.search(path_norm))
+    sensitive_path_hit = (_sensitive_path_hit(path_norm)
                          or _opaque_sensitive_path(norm))
     if sensitive_path_hit:
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
