@@ -43934,8 +43934,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "b89295d8c",
-  "x-generated-at": "2026-12-17T02:56:27.949951+00:00",
-  "change_reason": "PR #4063: re-baseline after merging dev (endpoint set sync)",
-  "updated_at": "2026-12-17T02:56:27.952727+00:00"
+  "x-source-commit": "92afa945a",
+  "x-generated-at": "2026-12-17T03:01:31.597364+00:00",
+  "change_reason": "PR #4063: sync baseline source_commit with the final commits",
+  "updated_at": "2026-12-17T03:01:31.601980+00:00"
 }
