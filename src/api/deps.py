@@ -951,13 +951,22 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
     `capability` 为空则只认关系行（调用方没有对应能力码时）。PDP 不可用 → 503：auth 故障
     不得降级成「放行」，也不得混成 403。
     """
-    if is_worker_or_api_key(user):
-        return  # 作用域已限定
+    auth_type = str(user.get("auth_type") or "")
+    if auth_type == "session_token":
+        return  # 会话 token 由 session_repo_scope 限定
     uid = str(user.get("id") or "")
     if not uid or not repo_key:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to write this repository"})
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(repo_key)
+    if auth_type == "api_key":
+        # API Key 的写权威只看 Key 自己的能力绑定，不继承所有者的人类仓库关系。
+        if not capability:
+            return
+        _allow, _reason = _repo_capability_grants(user, capability, rk)
+        if _allow:
+            return
+        raise _repo_write_denied(capability, rk, _reason)
     if _mgmt_pub.has_user_repo_relation(uid, rk):
         return
     if capability:
