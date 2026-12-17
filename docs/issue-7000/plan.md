@@ -33,8 +33,9 @@ worker，已覆盖这 4 条；由探针的模板矩阵用例锁定，不再各�
 替代入口。三条边界：不进 openapi（不新增 operationId）、不动既有 GET、不把 runtime 协议
 端点注册回 mgmt。
 
-worker 上游地址取 `GRAPE_WORKER_URL`，缺省 `http://127.0.0.1:8083`——与探针的生产端口
-口径和网关模板的 worker upstream 一致；部署改端口只需给环境变量。
+worker 上游地址取 `GRAPE_WORKER_URL`，缺省 `http://127.0.0.1:8083`（与路由契约探针的生产
+端口口径一致）。网关模板的 worker upstream 是本机测试端口（`38082`/`38083`），部署端口与
+缺省值不一致时用环境变量指定实际上游。
 
 ## 与相关单的边界
 

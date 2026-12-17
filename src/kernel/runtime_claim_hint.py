@@ -25,8 +25,9 @@ V1_CLAIM_ROUTES: tuple[str, ...] = (
 
 MGMT_RUNTIME_CLAIM_ERROR_CODE = "RUNTIME_CLAIM_NOT_ROUTED"
 
-# worker 进程的默认直连地址：与 deploy/nginx-grape*.conf 的 worker upstream 及
-# scripts/probe/route_contract_probe.py 的生产端口口径一致；部署改了端口用 GRAPE_WORKER_URL。
+# worker 进程的默认直连地址，取路由契约探针的生产端口口径（worker=8083）。
+# 网关模板 deploy/nginx-grape*.conf 的 worker upstream 是本机测试端口（38082/38083），
+# 与实际部署端口不一致时由 GRAPE_WORKER_URL 指定，缺省值只对得上生产口径。
 DEFAULT_WORKER_URL = "http://127.0.0.1:8083"
 
 
