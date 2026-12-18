@@ -5,7 +5,7 @@
 - 连接期失败的候选被摘除且后续调用不再请求它（TTL 到期先探测再放回）；
 - 全部候选读超时后单次调用总耗时 ≤ 总预算，单候选 ≤ 单候选上限；
 - 服务级熔断 open / 半开 / 闭合，打开期间保留原异常类型；
-- 候选全失败只输出一条事件级日志。
+- 候选全失败只输出一条事件级日志；候选全在摘除期内同样落一条，并抛末次传输失败的类型。
 """
 
 from __future__ import annotations
@@ -276,3 +276,27 @@ def test_candidates_exhausted_emits_single_event_log(monkeypatch, caplog):
     assert len(events) == 1
     assert "http://a:38084:ReadTimeout" in events[0]
     assert "http://b:38084:ConnectError" in events[0]
+
+
+def test_all_candidates_suppressed_raises_last_transport_error(monkeypatch, caplog):
+    """全部候选都在摘除期内：一次尝试都没有，仍要落事件级日志且不换成泛化异常。"""
+    # 环境候选与回退地址同为一台：摘除后它不能再以回退身份被追加回来。
+    monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://127.0.0.1:38084")
+    monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
+    http = _RecordingHTTP({"127.0.0.1:38084": httpx.ConnectError("refused")})
+
+    first = GsbClient("insight", caller_name="mgmt")
+    first._http = http
+    with pytest.raises(httpx.ConnectError):
+        first.get("/internal/dashboard/overview")
+
+    second = GsbClient("insight", caller_name="mgmt")   # 新实例，摘除表仍生效
+    second._http = http
+    with caplog.at_level(logging.ERROR, logger="devops-bot"):
+        with pytest.raises(httpx.ConnectError):
+            second.get("/internal/dashboard/overview")
+
+    assert len(http.calls) == 1           # 第二次一次都没打
+    events = [r.getMessage() for r in caplog.records if "GSB candidates suppressed" in r.getMessage()]
+    assert len(events) == 1
+    assert "http://127.0.0.1:38084:ConnectError" in events[0]

@@ -115,7 +115,8 @@ _RR_CURSOR: dict[str, int] = {}
 
 # 候选健康状态按 URL 记在模块级：摘除要跨调用生效（每个调用都是新客户端实例）。
 _CANDIDATE_LOCK = threading.Lock()
-_CANDIDATE_DOWN_UNTIL: dict[str, float] = {}
+# url → (摘除到期时刻, 末次连接期错误类型)：原因留着，全候选被摘除时要能落进事件级日志。
+_CANDIDATE_DOWN: dict[str, tuple[float, str]] = {}
 _FALLBACK_PROBE: dict[str, tuple[bool, float]] = {}
 
 # 熔断状态按 service 记在模块级，理由同上：客户端实例不承载跨调用的失败历史。
@@ -135,7 +136,7 @@ def reset_instance_cache(service: str | None = None) -> None:
 def reset_candidate_state() -> None:
     """清空候选健康表与熔断状态（测试/配置热更新用）。"""
     with _CANDIDATE_LOCK:
-        _CANDIDATE_DOWN_UNTIL.clear()
+        _CANDIDATE_DOWN.clear()
         _FALLBACK_PROBE.clear()
     with _BREAKER_LOCK:
         _BREAKER.clear()
@@ -159,31 +160,41 @@ def _probe_reachable(url: str, timeout: float | None = None) -> bool:
         return False
 
 
-def _mark_candidate_down(url: str) -> None:
+def _mark_candidate_down(url: str, err: str = "") -> None:
     if _CANDIDATE_TTL <= 0:
         return
     with _CANDIDATE_LOCK:
-        _CANDIDATE_DOWN_UNTIL[url] = time.time() + _CANDIDATE_TTL
+        _CANDIDATE_DOWN[url] = (time.time() + _CANDIDATE_TTL, err)
 
 
 def _mark_candidate_up(url: str) -> None:
     with _CANDIDATE_LOCK:
-        _CANDIDATE_DOWN_UNTIL.pop(url, None)
+        _CANDIDATE_DOWN.pop(url, None)
+
+
+def _candidate_unavailable_reason(url: str) -> str | None:
+    """候选不可用时返回原因（末次连接期错误类型）；可用时返回 None。
+
+    摘除期内直接跳过；TTL 到期先探测，仍不可达就续期。原因随摘除表一起留着，
+    否则全候选被摘除的调用只剩一句「没有候选」，看不到每个地址是怎么死的。
+    """
+    with _CANDIDATE_LOCK:
+        hit = _CANDIDATE_DOWN.get(url)
+    if not hit:
+        return None
+    until, err = hit
+    if until > time.time():
+        return err or "candidate_down"
+    if _probe_reachable(url):
+        _mark_candidate_up(url)
+        return None
+    reason = err or "probe_failed"
+    _mark_candidate_down(url, reason)
+    return reason
 
 
 def _candidate_usable(url: str) -> bool:
-    """摘除期内直接跳过；TTL 到期先探测，仍不可达就续期。"""
-    with _CANDIDATE_LOCK:
-        until = _CANDIDATE_DOWN_UNTIL.get(url, 0.0)
-    if until <= 0:
-        return True
-    if until > time.time():
-        return False
-    if _probe_reachable(url):
-        _mark_candidate_up(url)
-        return True
-    _mark_candidate_down(url)
-    return False
+    return _candidate_unavailable_reason(url) is None
 
 
 def _fallback_usable(url: str) -> bool:
@@ -206,6 +217,13 @@ def _breaker_enabled() -> bool:
     return os.environ.get(_BREAKER_ENV, "").strip().lower() not in ("0", "false", "off")
 
 
+def _breaker_state(service: str) -> dict:
+    """取服务熔断状态（不存在则建）。调用方需持 ``_BREAKER_LOCK``。"""
+    return _BREAKER.setdefault(
+        service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
+    )
+
+
 def _breaker_check(service: str) -> tuple[bool, Exception | None]:
     """熔断闸门：返回 (是否放行, 拒绝时要抛出的异常)。
 
@@ -216,9 +234,7 @@ def _breaker_check(service: str) -> tuple[bool, Exception | None]:
         return True, None
     now = time.monotonic()
     with _BREAKER_LOCK:
-        state = _BREAKER.setdefault(
-            service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
-        )
+        state = _breaker_state(service)
         if not state["opened_at"]:
             return True, None
         if now - state["opened_at"] < _BREAKER_COOLDOWN or state["probe"]:
@@ -229,23 +245,25 @@ def _breaker_check(service: str) -> tuple[bool, Exception | None]:
 
 def _breaker_on_success(service: str) -> None:
     with _BREAKER_LOCK:
-        state = _BREAKER.setdefault(
-            service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
-        )
-        state.update(failures=0, opened_at=0.0, probe=False, err=None)
+        _breaker_state(service).update(failures=0, opened_at=0.0, probe=False, err=None)
 
 
 def _breaker_on_failure(service: str, exc: Exception) -> None:
     with _BREAKER_LOCK:
-        state = _BREAKER.setdefault(
-            service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
-        )
+        state = _breaker_state(service)
         state["failures"] += 1
         state["err"] = exc
         state["probe"] = False
         if _breaker_enabled() and state["failures"] >= _BREAKER_THRESHOLD:
             # 打开或（半开失败后）重新计时：冷却从这次失败算起。
             state["opened_at"] = time.monotonic()
+
+
+def _breaker_last_error(service: str) -> Exception | None:
+    """最近一次传输失败的异常对象（没有经过任何尝试时据此还原错误类型）。"""
+    with _BREAKER_LOCK:
+        state = _BREAKER.get(service)
+        return state.get("err") if state else None
 
 
 def _breaker_error(service: str, err: Exception | None) -> Exception:
@@ -485,20 +503,46 @@ class GsbClient:
         return f"http://127.0.0.1:{port}"
 
     def _candidates(self) -> list[str]:
-        """候选地址，去重且保序：环境变量 → 注册表（按 LB 策略） → 本机回退。
+        return self._partition_candidates()[0]
+
+    def _suppressed_candidates(self, usable: list[str]) -> list[tuple[str, str]]:
+        """可用列表之外、被摘除或探测不通的候选及原因（事件级日志用）。"""
+        out: list[tuple[str, str]] = []
+        for url in (self._env_url(), *self._registry_urls(), self._fallback_url()):
+            if not url or url in usable or any(url == dead for dead, _ in out):
+                continue
+            out.append((url, _candidate_unavailable_reason(url) or "probe_failed"))
+        return out
+
+    def _partition_candidates(self) -> tuple[list[str], list[tuple[str, str]]]:
+        """候选拆两类：可轮转的地址，与被摘除/探测不通的地址（附原因）。
+
+        去重且保序：环境变量 → 注册表（按 LB 策略） → 本机回退。
 
         本机回退只为单进程 legacy 保留：已经有 env/注册表候选时，只有本机端口确实有人
         监听才参与轮转。四进程部署里 insight 不在本进程监听，无条件追加只会让每个请求
         都以一次 ConnectError 收尾，并把真实候选的超时预算摊薄。
+
+        被摘除的地址连同原因返回，供调用方在没有可尝试候选时落一条事件级日志——
+        只返回可用列表会让「全部候选都死了」和「没有配置候选」变得无法区分。
         """
-        candidates: list[str] = []
+        usable: list[str] = []
+        suppressed: list[tuple[str, str]] = []
         for url in (self._env_url(), *self._registry_urls()):
-            if url and url not in candidates and _candidate_usable(url):
-                candidates.append(url)
+            if not url or url in usable or any(url == dead for dead, _ in suppressed):
+                continue
+            reason = _candidate_unavailable_reason(url)
+            if reason is None:
+                usable.append(url)
+            else:
+                suppressed.append((url, reason))
         fallback = self._fallback_url()
-        if fallback not in candidates and (not candidates or _fallback_usable(fallback)):
-            candidates.append(fallback)
-        return candidates
+        if fallback not in usable and all(fallback != dead for dead, _ in suppressed):
+            if not usable or _fallback_usable(fallback):
+                usable.append(fallback)
+            else:
+                suppressed.append((fallback, "probe_failed"))
+        return usable, suppressed
 
     def _resolve_url(self) -> str:
         """解析服务地址（缓存 30s，仅用于展示/SSE；实际请求会逐个候选重试）。"""
@@ -580,8 +624,10 @@ class GsbClient:
 
         req_timeout = getattr(self._tls, "timeout", None)
         budget = _TOTAL_BUDGET if not req_timeout else min(_TOTAL_BUDGET, req_timeout)
-        deadline = time.monotonic() + budget
         candidates = self._candidates()
+        # 预算从第一次尝试开始计：候选选择（注册表查询、本机探测）不是远程调用，
+        # 算进去会把 per-method 的 250ms 削成 247ms，首试拿到的 timeout 就不再是配置值。
+        deadline = time.monotonic() + budget
         errors: list[tuple[str, str]] = []
         last_exc: Exception | None = None
         # 幂等读：按全部候选重放；非幂等写读超时不可重放（可能已落库）
@@ -663,7 +709,7 @@ class GsbClient:
                             pass
                         raise
                     if connect_phase:
-                        _mark_candidate_down(base)
+                        _mark_candidate_down(base, type(exc).__name__)
                     self._mark_failure(base)
                     errors.append((base, type(exc).__name__))
                     last_exc = exc
@@ -675,13 +721,24 @@ class GsbClient:
                 raise
             finally:
                 self._leave_inflight(base)
-        if errors:
+        if errors and last_exc is not None:
             # 一次调用一条：候选清单与各自错误类型，替代靠多条 WARNING 拼还原。
             log.error(
                 f"GSB candidates exhausted: service={self.service_name} method={method} "
                 f"path={path} candidates=[{', '.join(f'{url}:{err}' for url, err in errors)}]"
             )
-        raise last_exc if last_exc else RuntimeError(f"GSB request failed: {self.service_name}{path}")
+            raise last_exc
+        # 一次尝试都没有（候选在摘除期内）：事件级日志照落，否则这条调用在日志里
+        # 只剩上游看到的一次失败，看不到是哪个地址、因为什么被摘掉的。
+        suppressed = self._suppressed_candidates(candidates)
+        log.error(
+            f"GSB candidates suppressed: service={self.service_name} method={method} "
+            f"path={path} candidates=[{', '.join(f'{url}:{reason}' for url, reason in suppressed)}]"
+        )
+        last_exc = _breaker_last_error(self.service_name)
+        if last_exc is not None:
+            raise last_exc      # 与末次传输失败同类型：调用方靠类型区分超时/不可达
+        raise RuntimeError(f"GSB request failed: {self.service_name}{path}")
 
     @contextmanager
     def with_timeout(self, timeout_seconds: float | None):
