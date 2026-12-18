@@ -1,4 +1,4 @@
-"""Runtime API 路由。
+﻿"""Runtime API 路由。
 
 M2：任务状态轮询 / 取消（用户 token）。
 M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_ 凭据可过（D2 凭据隔离）。
@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, field_validator, model_validator
-from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+from src.api.deps import (require_jwt_only, require_no_session_token, require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
                            get_current_user_or_api_key)
 from src.api.auth_caps import is_worker_or_api_key
@@ -2015,7 +2015,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
-def event_bus_debug(user: dict = Depends(require_no_session_token)):
+def event_bus_debug(user: dict = Depends(require_jwt_only)):
     """Debug endpoint: show event bus history and listeners."""
     from src.api.event_bus import get_event_bus
     bus = get_event_bus()
@@ -2028,7 +2028,7 @@ def event_bus_debug(user: dict = Depends(require_no_session_token)):
 
 
 @router.get("/admin/machine-health", operation_id="runtime_machine_health", summary="Machine health overview", description="Machine health overview for all engines: {runtime_id, name, health_score, total_tasks, failed_tasks, consecutive_failures, failure_rate, health_abnormal, health_reason, last_failure_at, ...}. Issue #498: health_abnormal/health_reason expose the unified abnormality verdict (heartbeat_lost > consecutive_failures > low_score) with small-sample exemption and failure decay self-heal.")
-def machine_health_overview(user: dict = Depends(require_no_session_token)):
+def machine_health_overview(user: dict = Depends(require_jwt_only)):
     """获取所有引擎的机器健康度概览（供前端/运维查看）。
 
     返回 [{runtime_id, name, health_score, total_tasks, failed_tasks,
@@ -2180,7 +2180,7 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_no_sessi
 
 
 @router.post("/admin/batch-recover", operation_id="runtime_batch_recover", summary="Batch recover stale tasks")
-def batch_recover_stale_tasks_api(user: dict = Depends(require_no_session_token)):
+def batch_recover_stale_tasks_api(user: dict = Depends(require_jwt_only)):
     """Manually trigger batch stale task recovery (Phase 5)."""
     from src.domains.runtime.engine.service import batch_recover_stale_tasks
     result = batch_recover_stale_tasks()

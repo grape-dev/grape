@@ -1,4 +1,4 @@
-"""[DevBox 第四卡 12-02] AK/SK 自动换发沙箱凭据（设计：docs/devbox-docs/
+﻿"""[DevBox 第四卡 12-02] AK/SK 自动换发沙箱凭据（设计：docs/devbox-docs/
 2026-12-01-添加设备接华为DevBox沙箱-AKSK换发APIKey设计.md §4.2/4.6）。
 
 链路：读 AK/SK（同 devstage 读法）→ 先查上限（每用户 1 枚，零 relay 调用）→
@@ -16,7 +16,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from src.api.deps import require_org_member_or_admin
+from src.api.deps import require_jwt_only
 from src.kernel.config import log
 
 router = APIRouter(tags=["devbox"])
@@ -204,7 +204,7 @@ class DevBoxAutoCredBody(BaseModel):
                         "plus its id/name/scope for display. No secrets returned. "
                         "The UI uses this to show the existing credential instead "
                         "of the generation form.")
-def devbox_credential_status(user: dict = Depends(require_org_member_or_admin)):
+def devbox_credential_status(user: dict = Depends(require_jwt_only)):
     _relay_base()  # 404 门控与 POST 同口径（admin 未配置 relay 时第四卡不可见，此端点防御性兜底）
     owner = user.get("username") or ""
     # [二期 12-05] 第四卡一键安装门：池里有健康安装机才渲染一键安装主按钮，
@@ -242,7 +242,7 @@ def devbox_credential_status(user: dict = Depends(require_org_member_or_admin)):
                         "dispatched/succeeded/failed/aborted) plus failure_reason and "
                         "a log_excerpt tail when terminal. Owner-scoped: only the record's own user "
                         "can read it; no secrets returned.")
-def devbox_credentials_install_status(user: dict = Depends(require_org_member_or_admin)):
+def devbox_credentials_install_status(user: dict = Depends(require_jwt_only)):
     _relay_base()
     owner = user.get("username") or ""
     from src.kernel.session_manager import db, db_lock

@@ -1,4 +1,4 @@
-"""Issues 路由：以 Issue 为中心对外整体开放（阶段 + 事件 + pipeline）。
+﻿"""Issues 路由：以 Issue 为中心对外整体开放（阶段 + 事件 + pipeline）。
 
 与 /api/tasks、/api/events 不同，本路由按 「Issue 视角」聚合：
 - issue 基本信息 + pipeline 阶段（issue_state.stage/owner_agent/scene）+ 任务中心状态（tasks.status）
