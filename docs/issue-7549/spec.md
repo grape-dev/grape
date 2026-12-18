@@ -7,7 +7,7 @@
 
 ## 行为
 - 404/410 连续失败按 5min → 15min → 60min 退避；达到默认 3 次（`GRAPE_PR_MISSING_THRESHOLD` 可配）标 `pr_missing`，读取短路返回原状态码并带 `X-Grape-PR-Missing: 1` / `error_code=PR_MISSING`，轮询停止。
-- 重置/重绑入口沿用 `POST /api/repos/{owner}/{repo}/vcs-health/reset`（可选 `pr_number`），清理资源台账后恢复读取。
+- 重置/重绑入口沿用 `POST /api/repos/{owner}/{repo}/vcs-health/reset`（可选 `pr_number`），按仓库的平台候选键清理资源台账后恢复读取；清理失败在响应 `pr_ledger_reset.error` 暴露，不静默返回 `removed=0`。
 - 401/403/422 仍由 `issue_poll_breaker.note_caller_error(operation="issue_read")` 记凭据域退避，状态码原样透传。
 - 指标 `grape_pr_read_fail_total{repo_key,pr_number,operation,status_code}` 按实际上游 `/pulls/` 404/410 请求计数（短路不计）。
 
