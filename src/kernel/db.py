@@ -112,7 +112,8 @@ def _unified_topology_hint() -> bool:
 
     信号：
     - 显式 ``GRAPE_DB_TOPOLOGY=unified|split``（unified→True，split→False，覆盖自动检测）；
-    - 否则主连接库名 ∈ SCHEMAS 判定为统一拓扑。
+    - 否则主连接库名 ∈ SCHEMAS 判定为统一拓扑。库名取自 ``mysql_config()``，
+      与连接本身同源（``DEVOPS_DB_URL`` → ``DEVOPS_DB_*`` → ``configs/db-backend.json``）。
 
     领域分库拓扑（一进程一库一实例，库名如 ``grape_dev_mgmt`` / ``grape_mgmt_db``）
     两个信号都不命中——限定名指向的 schema 在本实例上不存在，开启 schema mode
@@ -120,12 +121,13 @@ def _unified_topology_hint() -> bool:
     """
     import os
     topo = os.environ.get("GRAPE_DB_TOPOLOGY", "").strip().lower()
-    if topo in ("unified", "1", "true", "yes", "on"):
+    if topo == "unified":
         return True
-    if topo in ("split", "domain-split", "0", "false", "no", "off"):
+    if topo == "split":
         return False
-    db_name = os.environ.get("DEVOPS_DB_NAME", "").strip()
-    return db_name in SCHEMAS
+    # 惰性 import：mysql_compat 的 execute 反向 import 本模块的 qualify_sql，模块级互引会成环。
+    from src.kernel.mysql_compat import mysql_config
+    return (mysql_config().get("database") or "").strip() in SCHEMAS
 
 
 def schema_mode_enabled() -> bool:
