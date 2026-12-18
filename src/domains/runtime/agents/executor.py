@@ -3300,15 +3300,22 @@ _ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED
 
 
 def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict:
-    """hermes ACP 进程环境：沙箱基础 env + 上下文变量 + **任意平台** VCS 凭据。
+    """hermes ACP 进程环境：沙箱基础 env + 上下文变量 + 长期 VCS 凭据。
 
     历史坑（2026-11-22）：这里曾把 VCS 凭据枚举成 BOT_GITCODE_TOKEN /
     BOT_GITHUB_TOKEN 两个键，后加的 gitee/gitlab 即便在 proc_env 里有值也会被裁掉，
     沙箱里 askpass 回声为空 → push 401。凭据键是平台知识，必须按谓词转发：
     任何 BOT_<PROVIDER>_TOKEN / USER_<PROVIDER>_TOKEN（含末级 BOT_TOKEN）都放行，
     新增平台不再改本文件。
+
+    长期凭据是否放行由 ``GRAPE_VCS_TOKEN_MODE`` 三态决定：``legacy`` / ``dual``
+    照常转发；``short`` 出口按 ``is_long_lived_vcs_token_env`` 剔除全部长期 VCS
+    凭据（含沙箱初值），git 操作改走 CLI 会话/短时券通道。
     """
-    from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
+    from src.domains.runtime.vcs.clone_endpoint import (
+        is_long_lived_vcs_token_env,
+        is_vcs_token_env,
+    )
     from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
     env = dict(sandbox_envs or {})
@@ -3354,7 +3361,7 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
                 env[_k] = _v
     else:
         # short 是出口不变量：sandbox_envs 初值可能自带命中键，同样剔除。
-        for _k in [k for k in env if is_vcs_token_env(k)]:
+        for _k in [k for k in env if is_long_lived_vcs_token_env(k)]:
             env.pop(_k, None)
     # 裁剪可观测（Issue #4427）：服务端已注入但未被放行的 REPO_*/GRAPE_*
     # 上下文键，每任务 WARNING 一次（仅键名 + 任务标签，不打印值）。
@@ -3369,17 +3376,20 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     return env
 
 
-def _build_cloud_sandbox_env(proc_env: dict, bot_token: str,
+def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
                              sandbox_creds: dict | None = None,
                              sandbox_envs: dict | None = None) -> dict:
     """云沙箱 NDJSON 执行环境（Issue #7455）。
 
     ``short`` 模式下必须与 ``_build_acp_envs`` 同口径：不携带任何长期 VCS 凭据，
     git 操作改走 CLI 会话/短时券通道。``_LLM_`` 前缀键始终过滤（防 API Key 泄漏）。
-    ``GIT_BOT_TOKEN`` 是 askpass helper 读取的键，不匹配 ``is_vcs_token_env``，
-    必须显式剔除，否则「short 不转发长期凭据」在云沙箱路径不成立。
+    长期凭据剔除与 ACP 出口共用 ``is_long_lived_vcs_token_env``，``GIT_BOT_TOKEN``
+    （askpass helper 读取）同样命中，不会在云沙箱路径漏掉。
+
+    ``sandbox_creds`` / ``sandbox_envs`` 为仅关键字参数：两者都是对初始环境的
+    覆盖层，按名传参避免相邻同类型 dict 的位置顺序歧义。``sandbox_envs`` 最后合并。
     """
-    from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
+    from src.domains.runtime.vcs.clone_endpoint import is_long_lived_vcs_token_env
     from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
     env = {k: v for k, v in (proc_env or {}).items() if not k.startswith("_LLM_")}
@@ -3388,7 +3398,7 @@ def _build_cloud_sandbox_env(proc_env: dict, bot_token: str,
     env.update(sandbox_creds or {})
     env.update(sandbox_envs or {})
     if resolve_vcs_token_mode(proc_env) == MODE_SHORT:
-        for _k in [k for k in env if is_vcs_token_env(k) or k == "GIT_BOT_TOKEN"]:
+        for _k in [k for k in env if is_long_lived_vcs_token_env(k)]:
             env.pop(_k, None)
     return env
 
