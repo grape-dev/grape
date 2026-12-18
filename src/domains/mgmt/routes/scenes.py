@@ -1,4 +1,4 @@
-﻿"""Scenes 路由：场景列表获取、CRUD、应用"""
+"""Scenes 路由：场景列表获取、CRUD、应用"""
 
 import json, os, re, threading, time
 from typing import Optional
@@ -2554,6 +2554,9 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
                     "message": "无法识别仓库所属平台：请通过 provider/repo_key 显式指定"})
     provider = _detected
 
+    from src.kernel.repo_key import to_repo_key as _to_rk
+    _require_scene_repo_read(user, _to_rk(f"{owner}/{repo}", provider=provider))
+
     # Issue #542：缓存命中直接返回（不穿透外部 API；响应附 cached 标记）
     _cache_key = _branches_cache_key(provider, owner, repo)
     if not refresh:
@@ -2641,6 +2644,9 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
             raise HTTPException(status_code=400, detail={"code": 400,
                     "message": "无法识别仓库所属平台：请通过 provider/repo_key 显式指定"})
     provider = _detected
+
+    from src.kernel.repo_key import to_repo_key as _to_rk
+    _require_scene_repo_write(user, _to_rk(f"{owner}/{repo}", provider=provider), "repo.scene.create")
 
     from src.domains.mgmt.user.db import get_repo_token_with_refresh
     from src.kernel.repo_key import to_repo_key

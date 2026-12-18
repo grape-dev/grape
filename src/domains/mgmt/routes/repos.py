@@ -1,4 +1,4 @@
-﻿"""仓库路由：列表、托管、移除、同步 + git 平台凭据/工作区（方案③ CLI 支撑）"""
+"""仓库路由：列表、托管、移除、同步 + git 平台凭据/工作区（方案③ CLI 支撑）"""
 import concurrent.futures
 import os
 import re
@@ -5616,6 +5616,8 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
     # （2026-11-14 实锤：gitee:<ACCOUNT>/... 的 project-info 返回 gitcode: 前缀 + 空基线）
     from src.domains.mgmt.user.db import resolve_managed_repo_key
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
+    from src.api.deps import check_repo_access as _check_repo_read
+    _check_repo_read(user, repo_key)
     if is_worker_session(user):
         # 场景化作用域（src/kernel/scene_policy.py）：PROJECT_INFO = repo_bound
         from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
@@ -6906,6 +6908,9 @@ def get_repo_workspace(owner: str, repo: str,
                        user: dict = Depends(get_current_user_or_api_key),
                        p: str = Depends(_repo_provider)):
     _o = _strip_provider_prefix(owner)
+    from src.api.deps import check_repo_access as _check_repo_read
+    from src.kernel.repo_key import to_repo_key as _to_repo_key
+    _check_repo_read(user, _to_repo_key(f"{_o}/{repo}", p))
     ws = os.path.join(WORKSPACE_DIR, _o, repo)
     _gh = _clone_host(p)
     resp = {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
