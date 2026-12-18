@@ -12,9 +12,12 @@
 #     storage:
 #       type: local
 #       local:
-#         rule_path: /loki/rules
+#         directory: /var/lib/loki/rules    # 规则存储目录：只扫 <directory>/<tenant>/ 下的文件
+#     rule_path: /var/lib/loki/scratch      # ruler 临时目录，不是规则存储位置
 #     ring: ...
-#   把本文件放入 Loki 的规则目录（或 `loki -config.file` 指向的 ruler 目录）后 reload。
+#   local storage 只从 <directory>/<tenant>/ 读取：拷贝到 /var/lib/loki/rules/<tenant>/grape.yml
+#   后 systemctl reload loki（或 SIGHUP）触发重扫；放根目录不会被加载。
+#   免登机下发走 ruler API：POST /loki/api/v1/rules/{namespace}（即时生效）。
 #   校验：`promtool check rules` 不适用于 LogQL，可用 `logcli` 手工跑 expr 验证。
 #
 # 阈值口径：0.5% = 发布窗口可容忍上限（与 scripts/deploy-drain.sh 的

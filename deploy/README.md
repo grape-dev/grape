@@ -315,18 +315,22 @@ kill -HUP <prometheus-pid>                     # 或 systemctl reload prometheus
 
 加载是否真的生效，用必载 alertname 自检验证：`deploy/grafana/alerts/expected-alertnames.txt`
 登记生产必须可见的 alertname；`--check` 取 Prometheus `/api/v1/rules` ∪ Grafana
-provisioning alert-rules 的 alertname 并集与清单求差，缺失逐条打印并 exit 1，
-API 不可达同样 exit 1（fail-closed）：
+provisioning alert-rules 的 alertname 并集与清单求差，另对 Loki ruler 与
+`expected-loki-alertnames.txt` 单独求差（见「日志类故障告警」），缺失逐条打印并 exit 1，
+任一 API 不可达同样 exit 1（fail-closed）：
 
 ```bash
 GRAFANA_URL=http://<grafana-host>:3000 PROM_URL=http://<prom-host>:9090 \
+LOKI_URL=http://<loki-host>:3100 \
   bash deploy/grafana/import-dashboards.sh --check
+# 多租户 Loki 用 LOKI_ORG_ID=<org> 注入 X-Scope-OrgID
 ```
 
 清单里 Grafana 侧两条（`GrapeWorkerTmpUsageHigh`、`GrapeAlertRuleSetIncomplete`）由
 `deploy/grafana/import-dashboards.sh` 导入 provisioning 提供——前者是 `alerts.yml`
 未进生产加载路径前的 /tmp 兜底（进入加载路径后按登记的退出条件删除），后者是
-「规则组未被加载」的元告警。Grafana 侧地址/认证用 `GRAFANA_URL`/`GRAFANA_AUTH` 覆盖。
+「规则组未被加载」的元告警。Grafana 侧地址/认证用 `GRAFANA_URL`/`GRAFANA_AUTH` 覆盖，
+Loki 侧用 `LOKI_URL`/`LOKI_ORG_ID` 覆盖（默认 `127.0.0.1:3100`）。
 
 ## 日志类故障告警（Issue #7415）
 
@@ -362,12 +366,19 @@ sum(count_over_time({job=~"grape-.*"} |= "release guard: task issue lookup fail-
 ### 下发
 
 ruler 未启用时这些规则一条都不会加载（与「生产启用 alerts.yml」同一类缺口：规则在文件里、
-没进加载路径）。ruler 的 `rule_path` 见 `deploy/loki-rules.yml` 头注释；把文件放进该目录后 reload：
+没进加载路径）。local storage 的 ruler 只从 `<storage.local.directory>/<tenant>/` 读取规则文件，
+直接放规则根目录不会被扫描；二选一下发（Loki 的规则端点只提供 GET 查询与
+`/loki/api/v1/rules` 管理，没有「rules/reload」这类触发重载的调用）：
 
 ```bash
-sudo cp deploy/loki-rules.yml /var/lib/loki/rules/grape.yml    # 路径按 ruler rule_path 实际值
-curl -s -X POST http://127.0.0.1:3100/prometheus/api/v1/rules/reload   # 或 systemctl reload loki
-curl -s http://127.0.0.1:3100/prometheus/api/v1/rules | grep -c Grape   # 规则已加载
+# 方式一：ruler API 写入（即时生效，免登 Loki 主机）
+curl -s -X POST --data-binary @deploy/loki-rules.yml \
+  -H "X-Scope-OrgID: <tenant>" http://<loki-host>:3100/loki/api/v1/rules/grape
+# 方式二：本地文件 + 重载（路径 = <storage.local.directory>/<tenant>/grape.yml）
+sudo install -D -o loki -g loki deploy/loki-rules.yml /var/lib/loki/rules/<tenant>/grape.yml
+sudo systemctl reload loki                      # 或 kill -HUP <loki-pid>；ruler 也会周期重扫
+# 确认已加载
+curl -s -H "X-Scope-OrgID: <tenant>" http://127.0.0.1:3100/prometheus/api/v1/rules | grep -c Grape
 ```
 
 ### 已加载自检（fail-closed）

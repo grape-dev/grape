@@ -12,8 +12,9 @@ bash deploy/grafana/import-dashboards.sh
 # 指向兄弟机
 GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh
 
-# 只查现状，不写
-GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh --check
+# 只查现状，不写（Loki ruler 必载自检同批执行：Loki 不可达会非 0，见下「必载 alertname 自检」）
+GRAFANA_URL=http://<sibling-host>:3000 LOKI_URL=http://<loki-host>:3100 \
+  bash deploy/grafana/import-dashboards.sh --check
 ```
 
 脚本做三件事，都是幂等的：
@@ -76,10 +77,14 @@ promtool check rules deploy/alerts.yml
 Prometheus `/api/v1/rules`（已加载告警规则的 alertname）∪ Grafana
 `/api/v1/provisioning/alert-rules`（规则 title）的**并集**与清单求差：缺失逐条打印并以
 非 0 退出；任一 API 不可达同样非 0（fail-closed —— 无法证明完整不得算通过）。
-Prometheus 地址用 `PROM_URL` 覆盖（默认 `127.0.0.1:9090`）：
+Loki ruler 的规则不在这个并集里（`expected-loki-alertnames.txt` 单独登记、单独求差，
+见 `deploy/README.md`「日志类故障告警」）。Prometheus 地址用 `PROM_URL` 覆盖（默认
+`127.0.0.1:9090`），Loki 地址用 `LOKI_URL` 覆盖（默认 `127.0.0.1:3100`），多租户用
+`LOKI_ORG_ID` 注入 `X-Scope-OrgID`：
 
 ```bash
 GRAFANA_URL=http://<grafana-host>:3000 PROM_URL=http://<prom-host>:9090 \
+LOKI_URL=http://<loki-host>:3100 \
   bash deploy/grafana/import-dashboards.sh --check
 ```
 
@@ -122,7 +127,9 @@ bash deploy/grafana/import-dashboards.sh
 仓库文件始终是「与环境无关的源」，环境差异只体现在运行时的映射参数上。
 
 `--check` 覆盖看板与规则两侧（只报存在/缺失，不比对内容），并做必载 alertname 清单自检
-（见「必载 alertname 自检」节；缺失或 API 不可达均非 0）；任何一项导入失败，脚本以非 0 退出，
+（Prometheus∪Grafana 并集对 `expected-alertnames.txt`、Loki ruler 对
+`expected-loki-alertnames.txt` 分别求差；缺失或任一 API 不可达均非 0，Loki 地址用
+`LOKI_URL`/`LOKI_ORG_ID` 覆盖）；任何一项导入失败，脚本以非 0 退出，
 不会在失败后照样打印「完成」。
 
 ## 新增看板的做法
