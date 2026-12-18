@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import src.api.git_repo_api as api
@@ -199,6 +201,7 @@ def test_issue_detail_untouched_without_fallback(monkeypatch):
 def test_issue_detail_non_dict_payload_untouched():
     assert api._attach_credential_notice([{"id": 1}], {"id": "u1"}, "gitcode", "o", "r") == [{"id": 1}]
 
+
 def test_seen_table_has_hard_bound():
     """去重记忆必须有硬上界：TTL 内灌满上限也不许无界增长。"""
     notice._clear_seen_for_tests()
@@ -207,3 +210,30 @@ def test_seen_table_has_hard_bound():
         notice.record_notice(f"u{i}")
         notice.take_notice(f"u{i}", "gitcode", f"gitcode:o/r{i}")
     assert len(notice._seen) <= cap
+
+def test_seen_eviction_drops_least_recently_notified(monkeypatch):
+    """淘汰必须按「最久未提醒」而不是「最早插入」：刷新过的键不能被先弹出。
+
+    否则刚提醒过的键会被淘汰，紧接着又提醒一次，TTL 去重等于失效。
+    """
+    notice._clear_seen_for_tests()
+    monkeypatch.setattr(notice, "_SEEN_MAX", 3)
+
+    def _take(tag, ts=None):
+        notice.record_notice(f"u{tag}")
+        return notice.take_notice(f"u{tag}", "gitcode", f"gitcode:o/r{tag}")
+
+    assert _take("a")                        # 三个键填满上限
+    assert _take("b")
+    assert _take("c")
+    # a 的 TTL 已过期，重新提醒后应移到末尾（最近提醒）
+    notice._seen["ua|gitcode|gitcode:o/ra"] = time.monotonic() - notice.NOTICE_TTL_SECONDS - 10
+    assert _take("a")
+
+    _take("d")                               # 触发淘汰：弹掉的应是 b（最久未提醒）
+    keys = list(notice._seen)
+    assert "ua|gitcode|gitcode:o/ra" in keys, "刚刷新过的键不能被先淘汰"
+    assert "ub|gitcode|gitcode:o/rb" not in keys
+    # TTL 内再次请求 a：去重仍有效，不再提醒
+    notice.record_notice("ua")
+    assert notice.take_notice("ua", "gitcode", "gitcode:o/ra") is None

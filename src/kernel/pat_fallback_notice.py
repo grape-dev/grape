@@ -31,9 +31,9 @@ NOTICE_RECOVERY_TEXT = ("本次使用你的登录授权读取；你配置的 PAT
 _current: ContextVar[dict | None] = ContextVar("grape_pat_fallback_notice", default=None)
 _seen: dict[str, float] = {}
 _lock = threading.Lock()
-#: 去重表硬上界。取值 <undecided: 需要「同时在线的 用户×仓库 去重键」基数测量>：
-#: 它只决定极端情况下提前淘汰谁（被淘汰的键可能再提醒一次），
-#: 不影响「TTL 内不重复」的语义，也不影响内存方向的正确性（恒定有界）。
+#: 去重表硬上界，取值 <undecided: 需要「同时在线的 用户×仓库 去重键」基数测量>
+#: （登记见 docs/issue-7347/pending-values.md）。它只决定极端情况下先淘汰谁，
+#: 不改变「TTL 内不重复」的语义，也不改变内存方向的正确性（恒定有界）。
 _SEEN_MAX = 5000
 
 
@@ -58,8 +58,8 @@ def _prune(now: float) -> None:
     for key, ts in list(_seen.items()):
         if now - ts >= NOTICE_TTL_SECONDS:
             _seen.pop(key, None)
-    # 插入顺序即最旧优先：dict 保持插入顺序，直接从头弹出，避免在锁内对整表排序
-    # （淘汰只影响「谁先被重新提醒」，TTL 内不重复的语义不变）。
+    # 头部即最久未提醒的键：``take_notice`` 刷新键时会先删再插，位置随最近一次提醒后移，
+    # 所以按插入顺序从头弹出 = 真正的 LRU 淘汰，且不必在锁内对整表排序。
     while len(_seen) > _SEEN_MAX:
         _seen.pop(next(iter(_seen)), None)
 
@@ -82,6 +82,9 @@ def take_notice(user_id, provider: str, repo_key: str) -> dict | None:
         last = _seen.get(key)
         if last is not None and now - last < NOTICE_TTL_SECONDS:
             return None
+        # 先删再插：刷新过的键要移到末尾，否则它停在头部会在下次淘汰时被先弹出，
+        # 于是 TTL 内又提醒一次（#7347 架构审查观察项）。
+        _seen.pop(key, None)
         _seen[key] = now
         _prune(now)
     return {
