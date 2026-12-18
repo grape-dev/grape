@@ -81,14 +81,26 @@ def _open_temp(directory: str) -> tuple[int, str]:
         return fd, name
 
 
+def _write_in_place(target: str, data: bytes) -> None:
+    """Overwrite the inode ``target`` names, truncating any longer tail."""
+    with open(target, "r+b") as f:
+        f.write(data)
+        f.truncate()
+
+
 def _atomic_write_bytes(path: str, data: bytes) -> None:
     """Write ``data`` to the file ``path`` names, keeping that file's identity.
 
     ``path`` is resolved before the rename: replacing a symlink's own entry
     would leave the link pointing at the old target, so the caller would read
-    back untouched content. An existing file keeps its mode; a new one gets
-    what ``open()`` would create. A file with other hard links is rewritten in
-    place, since replacing it would detach every other name of the same inode.
+    back untouched content. An existing file keeps its mode and owner; a new
+    one gets what ``open()`` would create. A file with other hard links is
+    rewritten in place, since replacing it would detach every other name of
+    the same inode.
+
+    The rename needs a writable directory: a read-only one cannot hold the
+    temp file, so an existing file is rewritten in place instead. Creating a
+    new file there still fails, since there is nowhere to put it.
     """
     target = os.path.realpath(path)
     directory = os.path.dirname(target) or "."
@@ -96,22 +108,36 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
     try:
         info = os.stat(target)
     except OSError:
-        mode, linked = None, False
+        mode = owner = None
+        linked = False
     else:
         mode, linked = stat.S_IMODE(info.st_mode), info.st_nlink > 1
+        owner = (info.st_uid, info.st_gid)
     if linked:
         # The inode is shared, so it must be edited rather than replaced; a
         # crash mid-write leaves the file partially updated and there is no
         # way to swap in new bytes without detaching the other names.
-        with open(target, "r+b") as f:
-            f.write(data)
-            f.truncate()
+        _write_in_place(target, data)
         return
-    fd, tmp = _open_temp(directory)
+    try:
+        fd, tmp = _open_temp(directory)
+    except PermissionError:
+        if mode is None:
+            raise
+        # The directory refuses new names but the existing inode is writable.
+        _write_in_place(target, data)
+        return
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         if mode is not None:
+            # The temp file carries the process's identity; the owner is
+            # restored first so that a privileged chown cannot strip setuid
+            # bits that the following chmod sets. A non-root chown may be
+            # refused, leaving the identity the process can change.
+            if hasattr(os, "chown"):
+                with contextlib.suppress(OSError):
+                    os.chown(tmp, owner[0], owner[1])
             os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:

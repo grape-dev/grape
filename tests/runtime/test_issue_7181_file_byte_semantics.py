@@ -8,8 +8,10 @@ import ast
 import importlib
 import json
 import os
+import shutil
 import stat
 import sys
+import tempfile
 
 import pytest
 
@@ -170,6 +172,64 @@ def test_write_keeps_the_file_hard_links(tmp_path):
     file_bytes.write_text_exact(str(first), "new\n")
     assert second.read_bytes() == b"new\n"
     assert os.stat(first).st_ino == os.stat(second).st_ino
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="platform has no os.chown")
+def test_atomic_write_keeps_the_existing_file_owner(tmp_path, monkeypatch):
+    """替换出的新 inode 属于进程自己；旧文件的属主/属组必须一并恢复。"""
+    target = tmp_path / "owned.txt"
+    target.write_bytes(b"old\n")
+    owner = (os.stat(target).st_uid, os.stat(target).st_gid)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chown(target, 1000, 1000)
+        owner = (1000, 1000)
+    requested = []
+    real_chown = os.chown
+    monkeypatch.setattr(
+        file_bytes.os, "chown",
+        lambda path, uid, gid: (requested.append((uid, gid)),
+                                real_chown(path, uid, gid))[1])
+    file_bytes.write_text_exact(str(target), "new\n")
+    assert requested == [owner]
+    landed = os.stat(target)
+    assert (landed.st_uid, landed.st_gid) == owner
+    assert target.read_bytes() == b"new\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork to drop privileges")
+def test_write_into_a_read_only_directory_edits_the_existing_file_in_place():
+    """0555 目录拒绝新名字，但已存在的文件仍可写——不得回归成失败。"""
+    directory = tempfile.mkdtemp(prefix="fs-readonly-")
+    try:
+        os.chmod(directory, 0o755)
+        target = os.path.join(directory, "file.txt")
+        with open(target, "wb") as f:
+            f.write(b"old\n")
+        os.chmod(target, 0o666)
+        os.chmod(directory, 0o555)
+
+        def write():
+            file_bytes.write_text_exact(target, "new\n")
+
+        if os.geteuid() == 0:
+            # root 无视目录写位；fork 后降权到 nobody 才走真实拒绝路径。
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setgid(65534)
+                    os.setuid(65534)
+                    write()
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+        else:
+            write()
+        with open(target, "rb") as f:
+            assert f.read() == b"new\n"
+    finally:
+        os.chmod(directory, 0o755)
+        shutil.rmtree(directory)
 
 
 def test_declared_fs_capability_has_a_serving_client():
