@@ -10466,8 +10466,8 @@ def _direct_repull_skill(skill_dir: str, skill_name: str, meta: dict, mat: dict)
     """direct 侧按注册源重拉绑定技能（Issue #6695）。
 
     取包通道取自本次物化解析出的注册源证据（``meta``：注册表 ``file_path`` 键 / 存量行
-    的 ``_skill_obs_key`` / 注册目录），不新增通道，也不再重跑一遍来源解析——同一把 OBS
-    键在一次门禁里只取一次包，重拉的这一次就是它的重试。取包瞬时失败返回可重试原因码，
+    的 ``_skill_obs_key`` / 注册目录），不新增通道，也不再重跑一遍来源解析——主物化取
+    一次包，重拉用同一把键再取一次：这次取包即它的重试。取包瞬时失败返回可重试原因码，
     供失败归类判为派发错误（换引擎/worker 重派）；只有连注册源记录都没有才判绑定非法。
     """
     from src.domains.runtime.engine.skill_materialize import (
