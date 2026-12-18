@@ -5,6 +5,11 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote
 
+from src.domains.runtime.engine import shell_lex
+
+# 实现只在 shell_lex；该别名供按私有名导入的调用方使用。
+_unwrap_quotes = shell_lex.unwrap_quotes
+
 SEVERITY_HARD = "hard"
 SEVERITY_SOFT = "soft"
 
@@ -63,109 +68,6 @@ _PARENT_SEGMENT_RE = re.compile(r"/[^/]+/\.\./")
 _PARENT_TOKEN_RE = re.compile(r"/\.\./")
 
 
-_ANSI_C_ESCAPE = {
-    "a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r",
-    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
-}
-
-
-def _decode_ansi_c(text: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch != "\\" or i + 1 >= n:
-            out.append(ch)
-            i += 1
-            continue
-        nx = text[i + 1]
-        if nx in _ANSI_C_ESCAPE:
-            out.append(_ANSI_C_ESCAPE[nx])
-            i += 2
-            continue
-        m = re.match(r"[0-9A-Fa-f]{1,2}", text[i + 2:]) if nx == "x" else None
-        if nx == "u":
-            m = re.match(r"[0-9A-Fa-f]{1,4}", text[i + 2:])
-        elif nx == "U":
-            m = re.match(r"[0-9A-Fa-f]{1,8}", text[i + 2:])
-        elif nx in "01234567":
-            m = re.match(r"[0-7]{1,3}", text[i + 1:])
-        if m:
-            base = 8 if nx in "01234567" else 16
-            offset = 1 if base == 8 else 2
-            try:
-                out.append(chr(int(m.group(0), base)))
-            except ValueError:
-                pass
-            i += offset + len(m.group(0))
-            continue
-        out.append(nx)
-        i += 2
-    return "".join(out)
-
-
-def _decode_double_quotes(text: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
-            if text[i + 1] != "\n":
-                out.append(text[i + 1])
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _find_closing_quote(text: str, start: int, quote: str, ansi: bool) -> int:
-    i, n = start, len(text)
-    while i < n:
-        if (ansi or quote == '"') and text[i] == "\\":
-            i += 2
-            continue
-        if text[i] == quote:
-            return i
-        i += 1
-    return -1
-
-
-def _undouble_quotes(text: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        ansi = False
-        if ch == "$" and i + 1 < n and text[i + 1] in ("'", '"'):
-            i += 1
-            ch = text[i]
-            ansi = ch == "'"
-        if ch in ("'", '"'):
-            end = _find_closing_quote(text, i + 1, ch, ansi)
-            if end == -1:
-                out.append(ch)
-                i += 1
-                continue
-            inner = text[i + 1:end]
-            if ansi:
-                out.append(_decode_ansi_c(inner))
-            elif ch == '"':
-                out.append(_decode_double_quotes(inner))
-            else:
-                out.append(inner)
-            i = end + 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            if text[i + 1] != "\n":
-                out.append(text[i + 1])
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 def _normalize_path_forms(text: str) -> str:
     s = _MULTI_SLASH_RE.sub("/", text)
     prev = None
@@ -214,7 +116,7 @@ def _normalize_for_segments(text: str | None) -> str:
 
 
 def _restore_shell(text: str | None) -> str:
-    return _undouble_quotes(_decode_until_stable(str(text or "")))
+    return shell_lex.undouble_quotes(_decode_until_stable(str(text or "")))
 
 
 def _shell_normalize(text: str | None) -> str:
@@ -304,13 +206,13 @@ def _command_index(toks: list[str]) -> int:
     while i < n and "=" in toks[i] and not toks[i].startswith("-"):
         i += 1
     while i < n:
-        base = _basename(_unwrap_quotes(toks[i]))
+        base = _basename(shell_lex.strip_quotes(toks[i]))
         if base not in _LAUNCHER_WORDS:
             break
         value_opts = _LAUNCHER_VALUE_OPTS.get(base, frozenset())
         i += 1
         while i < n:
-            tok = _unwrap_quotes(toks[i])
+            tok = shell_lex.strip_quotes(toks[i])
             if tok.startswith("-"):
                 i += 2 if tok in value_opts else 1
                 continue
@@ -326,11 +228,11 @@ def _command_index(toks: list[str]) -> int:
 
 
 def _segment_command_parts(seg: str):
-    toks = [t for t in seg.strip().split() if t]
+    toks = shell_lex.word_tokens(seg)
     i = _command_index(toks)
     if i >= len(toks):
         return "", "", []
-    return _basename(_unwrap_quotes(toks[i])), toks[i], toks[i + 1:]
+    return _basename(shell_lex.strip_quotes(toks[i])), toks[i], toks[i + 1:]
 
 
 def _segment_command(seg: str):
@@ -350,12 +252,8 @@ def _assigned_var(seg: str) -> str:
     return m.group(1) if m else ""
 
 
-def _strip_quotes(token: str) -> str:
-    return (token or "").strip("\"'").strip()
-
-
 def _same_file(candidate: str, written: str) -> bool:
-    cand, wrote = _strip_quotes(candidate), _strip_quotes(written)
+    cand, wrote = shell_lex.strip_quotes(candidate), shell_lex.strip_quotes(written)
     if not cand or not wrote:
         return False
     if cand == wrote:
@@ -366,58 +264,47 @@ def _same_file(candidate: str, written: str) -> bool:
 
 
 def _fetch_output_files(seg: str) -> list[str]:
-    toks = seg.split()
+    toks = shell_lex.word_tokens(seg)
     files: list[str] = []
     for i, raw in enumerate(toks):
-        tok = _strip_quotes(raw)
+        tok = shell_lex.strip_quotes(raw)
         if tok in ("-o", "--output", "-O", "--output-document") and i + 1 < len(toks):
-            files.append(_strip_quotes(toks[i + 1]))
+            files.append(shell_lex.strip_quotes(toks[i + 1]))
         elif tok.startswith("--output=") or tok.startswith("--output-document="):
-            files.append(_strip_quotes(tok.split("=", 1)[1]))
+            files.append(shell_lex.strip_quotes(tok.split("=", 1)[1]))
         elif tok.startswith("-o") and len(tok) > 2 and not tok.startswith("--"):
-            files.append(_strip_quotes(tok[2:]))
+            files.append(shell_lex.strip_quotes(tok[2:]))
         elif (re.fullmatch(r"-[a-z]*o", tok) or re.fullmatch(r"-[a-z]*O", tok)):
             if i + 1 < len(toks):
-                files.append(_strip_quotes(toks[i + 1]))
+                files.append(shell_lex.strip_quotes(toks[i + 1]))
     for m in re.finditer(r"(?:^|\s)>{1,2}\s*([^\s|;&]+)", seg):
-        files.append(_strip_quotes(m.group(1)))
+        files.append(shell_lex.strip_quotes(m.group(1)))
     return [f for f in files if f]
 
 
 def _tee_output_files(seg: str, args: list[str]) -> list[str]:
     files: list[str] = []
     for tok in args:
-        clean = _strip_quotes(tok)
+        clean = shell_lex.strip_quotes(tok)
         if clean and not clean.startswith("-"):
             files.append(clean)
     return files
 
 
-def _unwrap_quotes(text: str, max_layers: int = 3) -> str:
-    s = (text or "").strip()
-    for _ in range(max_layers):
-        if len(s) < 2 or s[0] not in "'\"" or s[-1] != s[0]:
-            break
-        quote = s[0]
-        s = s[1:-1].strip()
-        if quote == '"':
-            s = s.replace('\\"', '"').replace("\\'", "'").strip()
-    return s
-
-
 def _inline_script(cmd: str, args: list[str]) -> str:
     if cmd == "eval":
-        return _unwrap_quotes(" ".join(args))
+        return shell_lex.undouble_quotes(" ".join(args))
     if not _is_interp(cmd):
         return ""
     for i, tok in enumerate(args):
-        if tok == "--command" or re.fullmatch(r"-[a-z]*c[a-z]*", tok):
-            return _unwrap_quotes(" ".join(args[i + 1:]))
+        clean = shell_lex.strip_quotes(tok)
+        if clean == "--command" or re.fullmatch(r"-[a-z]*c[a-z]*", clean):
+            return shell_lex.undouble_quotes(" ".join(args[i + 1:]))
     return ""
 
 
 def _python_readonly(segs: list[str]) -> bool:
-    toks = [t.strip("\"'") for t in segs]
+    toks = [shell_lex.strip_quotes(t) for t in segs]
     if "-c" in toks:
         return False
     for i, tok in enumerate(toks):
@@ -428,54 +315,8 @@ def _python_readonly(segs: list[str]) -> bool:
     return False
 
 
-def _split_quoted_aware(text: str) -> list[tuple[str, str]] | None:
-    segs: list[tuple[str, str]] = []
-    sep = ""
-    buf: list[str] = []
-    quote = ""
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if quote:
-            buf.append(ch)
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                buf.append(text[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = ""
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch in "|;&\n":
-            j = i
-            while j < n and text[j] == ch:
-                j += 1
-            if ch == "|":
-                cur_sep = "||" if j - i >= 2 else "|"
-            elif ch == "&":
-                cur_sep = "&&" if j - i >= 2 else "&"
-            else:
-                cur_sep = ";"
-            segs.append((sep, "".join(buf)))
-            sep = cur_sep
-            buf = []
-            i = j
-            continue
-        buf.append(ch)
-        i += 1
-    if quote:
-        return None
-    segs.append((sep, "".join(buf)))
-    return segs
-
-
 def _split_segments(text: str) -> list[tuple[str, str]]:
-    segs = _split_quoted_aware(text)
+    segs = shell_lex.split_segments(text)
     if segs is None:
         parts = _SEG_SEP_RE.split(text)
         segs = []
@@ -539,8 +380,9 @@ def _remote_fetch_exec_structured(text: str, _depth: int = 0) -> bool:
         if _is_interp(cmd):
             if _is_python(cmd) and _python_readonly(args):
                 continue
-            operand = next((_strip_quotes(a) for a in args
-                            if not a.startswith("-")), "")
+            operand = next((clean for a in args
+                            if (clean := shell_lex.strip_quotes(a))
+                            and not clean.startswith("-")), "")
             if any(gs <= f["index"] < idx for f in fetches):
                 return True
             for fi, fpath in poisoned:
@@ -704,74 +546,6 @@ def _echo_intent(norm: str, sensitive_path_hit: bool) -> bool:
     return sensitive_path_hit or bool(_ENV_SENSITIVE_REF_RE.search(norm))
 
 
-def _shell_word_tokens(text: str) -> list[str]:
-    toks: list[str] = []
-    buf: list[str] = []
-    quote = ""
-    depth = 0
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if quote:
-            buf.append(ch)
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                buf.append(text[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = ""
-            i += 1
-            continue
-        if depth:
-            buf.append(ch)
-            if ch == "$" and i + 1 < n and text[i + 1] in "({":
-                buf.append(text[i + 1])
-                depth += 1
-                i += 2
-                continue
-            if ch in ")}":
-                depth -= 1
-            i += 1
-            continue
-        if ch in "'\"":
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and text[i + 1] in "({":
-            buf.append(ch)
-            buf.append(text[i + 1])
-            depth += 1
-            i += 2
-            continue
-        if ch == "`":
-            buf.append(ch)
-            i += 1
-            while i < n and text[i] != "`":
-                if text[i] == "\\" and i + 1 < n:
-                    buf.append(text[i])
-                    buf.append(text[i + 1])
-                    i += 2
-                    continue
-                buf.append(text[i])
-                i += 1
-            if i < n:
-                buf.append("`")
-                i += 1
-            continue
-        if ch.isspace():
-            if buf:
-                toks.append("".join(buf))
-                buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if buf:
-        toks.append("".join(buf))
-    return toks
-
-
 _OPAQUE_SYNTAX_RE = re.compile(r"\$[({]|[)}]|`")
 
 _MIN_OPAQUE_EDGE = 2
@@ -854,7 +628,7 @@ _PRINTF_MODELED_CONVERSIONS = frozenset("sbc%")
 
 
 def _command_basename(tok: str) -> str:
-    return _undouble_quotes(tok).strip().rsplit("/", 1)[-1]
+    return shell_lex.undouble_quotes(tok).strip().rsplit("/", 1)[-1]
 
 
 def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
@@ -865,7 +639,7 @@ def _split_command(tokens: list[str]) -> tuple[str, list[str]]:
 
 
 def _printf_output(args: list[str]) -> str:
-    words = [_undouble_quotes(raw) for raw in args]
+    words = [shell_lex.undouble_quotes(raw) for raw in args]
     idx = 0
     while idx < len(words):
         if words[idx] == "--":
@@ -883,7 +657,7 @@ def _printf_output(args: list[str]) -> str:
         consumed = False
         pos = 0
         for m in _PRINTF_CONVERSION_RE.finditer(fmt):
-            pieces.append(_decode_ansi_c(fmt[pos:m.start()]))
+            pieces.append(shell_lex.decode_ansi_c(fmt[pos:m.start()]))
             pos = m.end()
             spec = m.group(0)
             conv = m.group(1)
@@ -912,18 +686,18 @@ def _printf_output(args: list[str]) -> str:
                 faithful = False
                 pieces.append(arg)
             elif conv == "b":
-                pieces.append(_decode_ansi_c(arg))
+                pieces.append(shell_lex.decode_ansi_c(arg))
             elif conv == "c":
                 pieces.append(arg[:1])
             elif conv == "s" and precision is not None:
                 pieces.append(arg[:precision])
             else:
                 pieces.append(arg)
-        pieces.append(_decode_ansi_c(fmt[pos:]))
+        pieces.append(shell_lex.decode_ansi_c(fmt[pos:]))
         if not consumed or ai >= len(rest):
             break
     if not faithful:
-        return "".join(pieces) + "".join(_decode_ansi_c(w) for w in rest)
+        return "".join(pieces) + "".join(shell_lex.decode_ansi_c(w) for w in rest)
     return "".join(pieces)
 
 
@@ -939,15 +713,15 @@ def _echo_output(args: list[str]) -> str:
         idx += 1
     pieces: list[str] = []
     for raw in args[idx:]:
-        word = _undouble_quotes(raw)
-        pieces.append(_decode_ansi_c(word) if decode else word)
+        word = shell_lex.undouble_quotes(raw)
+        pieces.append(shell_lex.decode_ansi_c(word) if decode else word)
     return "".join(pieces)
 
 
 def _literal_output(args: list[str]) -> str:
     pieces: list[str] = []
     for raw in args:
-        for part in _undouble_quotes(raw).split():
+        for part in shell_lex.undouble_quotes(raw).split():
             if part and not _OUTPUT_OPTION_RE.match(part):
                 pieces.append(part)
     return "".join(pieces)
@@ -955,7 +729,7 @@ def _literal_output(args: list[str]) -> str:
 
 def _output_candidate_text(inner: str, drop_command: bool,
                            _depth: int = 0) -> str:
-    tokens = _shell_word_tokens(inner)
+    tokens = shell_lex.word_tokens(inner)
     command, args = _split_command(tokens) if drop_command else ("", tokens)
     if command == "printf":
         return _printf_output(args)
@@ -1074,15 +848,15 @@ def _opaque_output_candidates(tok: str) -> list[str] | None:
     for expanded in expanded_forms:
         spans = _opaque_spans(expanded)
         if not spans:
-            out.append(_undouble_quotes(expanded))
+            out.append(shell_lex.undouble_quotes(expanded))
             continue
         parts: list[str] = []
         last = 0
         for start, end in spans:
-            parts.append(_undouble_quotes(expanded[last:start]))
+            parts.append(shell_lex.undouble_quotes(expanded[last:start]))
             parts.append(_substitution_output(expanded[start:end]))
             last = end
-        parts.append(_undouble_quotes(expanded[last:]))
+        parts.append(shell_lex.undouble_quotes(expanded[last:]))
         out.append("".join(parts))
     return out
 
@@ -1115,7 +889,7 @@ def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
 def _opaque_sensitive_path(norm: str) -> bool:
     if not _OPAQUE_SHELL_RE.search(norm) and not _GLOB_META_RE.search(norm):
         return False
-    tokens = _shell_word_tokens(norm)
+    tokens = shell_lex.word_tokens(norm)
     return (any(_opaque_token_sensitive(tok) for tok in tokens)
             or _adjacent_opaque_sensitive(tokens))
 
@@ -1125,7 +899,7 @@ def _opaque_echo_intent(norm: str, shell_norm: str, sensitive_path_hit: bool) ->
         return False
     ref_hit = sensitive_path_hit or bool(_ENV_SENSITIVE_REF_RE.search(shell_norm))
     echo_hit = bool(_ECHO_INTENT_RE.search(shell_norm))
-    for tok in _shell_word_tokens(norm):
+    for tok in shell_lex.word_tokens(norm):
         if not _OPAQUE_SHELL_RE.search(tok):
             continue
         if any(c in tok for c in _ECHO_WORD_CHARS):
