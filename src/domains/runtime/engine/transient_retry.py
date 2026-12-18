@@ -689,7 +689,7 @@ def _do_requeue(task_id, expected_started_at=None):
                  datetime.now(timezone.utc).isoformat(),
                  json.dumps(_carried + [{
                      "error_code": "TRANSIENT_RETRY",
-                     "attempt": (attempts_hint or 0) + 1,
+                     "attempts": (attempts_hint or 0) + 1,
                      "retryable": True,
                      "suggested_action": ACTION_REDISPATCH,
                      "note": "prior-round errors archived to event agent_logs; "
@@ -921,7 +921,7 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         return False
 
     _append_task_error(task_id, {
-        "error_code": "TRANSIENT_RETRY", "attempt": _attempts + 1,
+        "error_code": "TRANSIENT_RETRY", "attempts": _attempts + 1,
         "max": retry_max(), "error_class": _cls["error_class"],
         "reason": _cls["reason"][:200],
         **failure_hints(_cls["error_class"])})
