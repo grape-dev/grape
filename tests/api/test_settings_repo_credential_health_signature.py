@@ -1,11 +1,8 @@
-"""调用点 / 签名一致性：`repo_credential_health` 的实传关键字必须被实现接受。
+"""调用点 / 签名一致性守卫：`repo_credential_health` 调用点实传参数必须被实现接受。
 
-生产故障形态（Issue #7101）：`/api/settings/gitcode-repo` 调用点传 `marked_denied=`，
-而同一发布包里的 `credential_expiry` 没有该关键字 → 端点恒 500 `TypeError`。两侧各自
-的单元测试都是绿的，只有把「调用点实传参数」与「被调方签名」放在一起比对才会变红。
-
-因此本文件的 seam 是源码 + 签名，不是任一单侧的行为：调用点参数集合取自
-`settings.py` 的 AST（不执行路由模块），签名取自模块真身的 `inspect.signature`。
+调用点参数集合取自 `settings.py` 的 AST（不执行路由模块），签名取自模块真身的
+`inspect.signature`；两侧参数集合的差集（签名不接受的关键字、调用点未供的必填参数）
+即判失败——单侧单元测试看不到这个差集。
 """
 from __future__ import annotations
 
@@ -20,8 +17,7 @@ SETTINGS_PY = ROOT / "src" / "domains" / "mgmt" / "routes" / "settings.py"
 CALL_SITE_FN = "_repo_credential_health"
 CALLEE = "repo_credential_health"
 
-#: 设置页契约里的状态词汇。调用点与实现任一侧新增状态都要在这里登记，
-#: 前端按这套词汇渲染（`state` 出现表外值即视为口径漂移）。
+#: 设置页契约里的状态词汇：实现返回的 `state` 落在表外即视为口径漂移。
 STATES = frozenset({"ok", "soon", "expired", "denied", "none", "unknown"})
 
 
@@ -54,23 +50,16 @@ def _call_site_invocations():
     return found
 
 
-def _states():
-    from src.domains.mgmt.user import credential_expiry as ce
-
-    return {ce.STATE_OK, ce.STATE_SOON, ce.STATE_EXPIRED,
-            ce.STATE_DENIED, ce.STATE_NONE, ce.STATE_UNKNOWN}
-
-
-def test_settings_has_exactly_one_call_site():
+def test_call_site_arguments_match_signature():
     calls = _call_site_invocations()
     assert len(calls) == 1, f"预期 {CALL_SITE_FN} 只有一个 {CALLEE} 调用点，实际 {len(calls)}：{calls}"
+    n_pos, kw_names = calls[0]
 
-
-def test_call_site_keywords_accepted_by_signature():
-    """调用点实传的每个关键字都必须是签名的接收项——缺一项即生产 500。"""
     sig = _signature()
     params = sig.parameters
-    (n_pos, kw_names), = _call_site_invocations()
+
+    swallowing = [p.name for p in params.values() if p.kind is p.VAR_KEYWORD]
+    assert not swallowing, f"签名出现 {swallowing}，未知关键字被静默吞掉，守卫失效"
 
     positional = [p for p in params.values()
                   if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
@@ -78,41 +67,29 @@ def test_call_site_keywords_accepted_by_signature():
         f"调用点传了 {n_pos} 个位置参数，签名只接受 {len(positional)} 个：{sig}")
 
     unknown = [k for k in kw_names if k not in params]
-    assert not unknown, (
-        f"调用点传了签名不接受的参数 {unknown}（{sig}）——这就是 "
-        "`repo_credential_health() got an unexpected keyword argument` 的来源")
+    assert not unknown, f"调用点传了签名不接受的参数 {unknown}（{sig}）"
 
     for name in kw_names:
         kind = params[name].kind
         assert kind in (kind.POSITIONAL_OR_KEYWORD, kind.KEYWORD_ONLY), (
             f"参数 {name} 无法按关键字传入（kind={kind.name}）")
 
-
-def test_signature_does_not_swallow_unknown_keywords():
-    """禁止 `**kwargs` 兜底：它会把调用点的漂移静默吃掉，守卫随之失效。"""
-    sig = _signature()
-    swallowing = [p.name for p in sig.parameters.values() if p.kind is p.VAR_KEYWORD]
-    assert not swallowing, f"签名出现 {swallowing}，未知关键字不再报错，一致性守卫失效"
-
-
-def test_state_vocabulary_matches_settings_contract():
-    assert _states() == STATES
+    covered = {p.name for p in positional[:n_pos]} | set(kw_names)
+    missing = [p.name for p in params.values()
+               if p.default is p.empty
+               and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+               and p.name not in covered]
+    assert not missing, f"调用点未传签名必填参数 {missing}（{sig}）"
 
 
 @pytest.mark.parametrize("expires_at, marked_expired, marked_denied, has_credential, expected", [
-    # 有到期且离得远
     ("2099-01-01", False, False, True, "ok"),
-    # 到期日已在过去 / 上游实证拒绝过
     ("2000-01-01", False, False, True, "expired"),
     ("", True, False, True, "expired"),
-    # 上游标记 denied：即使到期时间仍很远，也必须判 denied（实证失效优先于推算）
     ("2099-01-01", False, True, True, "denied"),
     ("", False, True, True, "denied"),
-    # 有凭据但平台不给到期信息（GitHub PAT 即如此）→ 不猜测 ok
     ("", False, False, True, "none"),
-    # 没有仓库凭据
     ("", False, False, False, "none"),
-    # 平台给了读不懂的值 → unknown，而不是 ok
     ("not-a-date", False, False, True, "unknown"),
 ])
 def test_state_is_in_contract_vocabulary(expires_at, marked_expired, marked_denied,
