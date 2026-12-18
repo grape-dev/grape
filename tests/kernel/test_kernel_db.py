@@ -119,6 +119,34 @@ def test_schema_mode_default_follows_topology(monkeypatch):
     assert kdb.schema_mode_enabled() is False
 
 
+def test_schema_mode_mysql_database_source(monkeypatch, tmp_path):
+    """库名取自连接本身（mysql_config）：DEVOPS_DB_URL 与 configs/db-backend.json 同样生效。"""
+    import json
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
+
+    # URL 接线：统一拓扑库名 → 开
+    monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
+    monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:***@127.0.0.1:3306/grape_mgmt")
+    assert kdb.schema_mode_enabled() is True
+    # 同一来源的领域分库库名 → 关
+    monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:***@127.0.0.1:3306/grape_dev_mgmt")
+    assert kdb.schema_mode_enabled() is False
+
+    # 配置文件接线（configs/db-backend.json）：无 env 库名/URL 时同样生效
+    from src.kernel import mysql_compat
+    cfg = tmp_path / "db-backend.json"
+    cfg.write_text(json.dumps({"backend": "mysql", "mysql": {"database": "grape_insight"}}), encoding="utf-8")
+    monkeypatch.delenv("DEVOPS_DB_URL", raising=False)
+    monkeypatch.setattr(mysql_compat, "_DB_BACKEND_CONFIG_PATH", str(cfg))
+    assert kdb.schema_mode_enabled() is True
+    cfg.write_text(json.dumps({"backend": "mysql", "mysql": {"database": "grape_insight_db"}}), encoding="utf-8")
+    assert kdb.schema_mode_enabled() is False
+
+
 def test_schema_mode_topology_explicit_overrides(monkeypatch):
     """GRAPE_DB_TOPOLOGY 显式声明覆盖自动检测；GRAPE_SCHEMA_MODE 最优先。"""
     from src.kernel import db as kdb
@@ -142,20 +170,87 @@ def test_schema_mode_topology_explicit_overrides(monkeypatch):
 
 
 def test_qualify_sql_bypassed_on_split_topology(monkeypatch):
-    """分库拓扑下 qualify_sql 不改写注册表表名——init_db DDL 保持裸名（无 grape_mgmt. 限定）。"""
-    from src.kernel import db as kdb
-    importlib.reload(kdb)
+    """分库拓扑下 init_db 下发的 DDL 为裸表名——经真实 MySQL 连接层捕获最终 SQL。
+
+    断言落在 mysql_compat 送到驱动的语句上（qualify_sql → translate_sql → 驱动），
+    只对 qualify_sql 直调属恒真：关闭态它本就恒等返回，init_db 下发路径坏掉也不会变红。
+    """
+    sent = []
+
+    class _RawCursor:
+        rowcount = 0
+        lastrowid = 0
+        description = None
+
+        def execute(self, sql, params=None):
+            sent.append(sql)
+            return self
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    class _RawConn:
+        def cursor(self):
+            return _RawCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def ping(self, *a, **kw):
+            return None
+
+        def close(self):
+            pass
+
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.delenv("DEVOPS_DB_URL", raising=False)
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
-    assert kdb.schema_mode_enabled() is False
-    sql = "CREATE TABLE IF NOT EXISTS user_credentials (id VARCHAR(191))"
-    assert kdb.qualify_sql(sql) == sql
+    monkeypatch.setenv("DB_POOL_DISABLED", "1")
+
+    from src.kernel import mysql_compat as mc
+    monkeypatch.setattr(mc, "_pymysql_connect", lambda **kw: _RawConn())
+    conn = mc.MySQLCompatDB(**mc.mysql_config())
+
+    # init_db 的迁移段与本次开关无关：只保留 DDL 下发路径，其余桩空
+    from src.kernel import table_ownership
+    monkeypatch.setattr(table_ownership, "should_skip", lambda *a, **kw: False)
+    from src.kernel import session_manager as sm
+    monkeypatch.setattr(sm, "db", conn)
     from src.domains.mgmt.user import db as user_db
-    ddl = user_db._CREDENTIALS_DDL
-    assert "grape_mgmt." not in kdb.qualify_sql(ddl)
-    assert "CREATE TABLE IF NOT EXISTS user_credentials" in kdb.qualify_sql(ddl)
+    monkeypatch.setattr(user_db, "db", conn)
+    monkeypatch.setattr(user_db, "_mg_db", conn)
+    monkeypatch.setattr(user_db, "_ensure_managed_repo_diagnostic_columns", lambda _db: None)
+    monkeypatch.setattr(user_db, "_migrate_repo_key_tables", lambda: None)
+    monkeypatch.setattr(user_db, "_cleanup_expired_oauth_states", lambda: None)
+    monkeypatch.setattr(user_db, "cleanup_expired_exchange_codes", lambda: None)
+    import src.domains.mgmt.user.legacy_column_migrations as lcm
+    import src.domains.mgmt.user.credentials_backfill_n1 as cbn
+    monkeypatch.setattr(lcm, "run", lambda: None)
+    monkeypatch.setattr(cbn, "run", lambda: None)
+
+    user_db.init_db()
+    ddl = [s for s in sent if s.lstrip().upper().startswith("CREATE TABLE IF NOT EXISTS USER_CREDENTIALS")]
+    assert ddl, f"init_db 未下发 user_credentials 建表语句，捕获到：{sent}"
+    assert all("grape_mgmt." not in s for s in sent)
+    assert "CREATE TABLE IF NOT EXISTS user_credentials" in ddl[0]
+
+    # 对照：同一路径开 schema mode 必须改写为限定名——证明捕获的是真实下发 SQL
+    sent.clear()
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+    user_db.init_db()
+    ddl = [s for s in sent if "user_credentials" in s and "CREATE TABLE" in s.upper()]
+    assert ddl and "grape_mgmt.user_credentials" in ddl[0]
 
 
 # ===== qualify_sql 改写安全面 =====
