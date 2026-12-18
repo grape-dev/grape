@@ -328,6 +328,71 @@ GRAFANA_URL=http://<grafana-host>:3000 PROM_URL=http://<prom-host>:9090 \
 未进生产加载路径前的 /tmp 兜底（进入加载路径后按登记的退出条件删除），后者是
 「规则组未被加载」的元告警。Grafana 侧地址/认证用 `GRAFANA_URL`/`GRAFANA_AUTH` 覆盖。
 
+## 日志类故障告警（Issue #7415）
+
+三类高频故障只有日志、没有指标可挂，原先全靠人工巡检：405 认领断链（≈12,041 次/小时）、
+1054 schema 漂移（≈1,055 条/小时）、release guard fail-open（≈625 条/小时）。
+`deploy/loki-rules.yml` 新增三条 Loki 规则（LogQL），由 **Loki ruler** 加载：
+
+| alert | 组 / severity | 阈值 | for |
+|---|---|---|---|
+| `GrapeRuntimeClaim4xxHigh` | grape-gateway / critical | > 60 次 / 10m | 10m |
+| `GrapeDbSchemaDrift1054Logs` | grape-lifecycle / warning | > 20 条 / 10m / 单 host | 10m |
+| `GrapeReleaseGuardFailOpenLogs` | grape-lifecycle / warning | > 0 条 / 10m | 5m |
+
+```logql
+# 认领链路 4xx-protocol（405 = 路由存在但方法被拒，claim 链断；422 = 派发前被拒）
+sum(count_over_time({job="nginx-access", status=~"405|422", path=~"/api/runtime/.*|/api/tasks/.*"}[10m])) > 60
+# MySQL 1054 schema 漂移（迁移未执行 → 读写侧恒失败），按实例聚合
+sum by (host) (count_over_time({job=~"grape-.*"} |= "Unknown column" |= "1054" [10m])) > 20
+# release guard 静默 fail-open（守卫禁用 = 门禁失效，PR 可能投到错的 Issue）
+sum(count_over_time({job=~"grape-.*"} |= "release guard: task issue lookup fail-open" [10m])) > 0
+```
+
+口径要点：
+
+- **4xx-protocol 只认 `405|422`**，path 限 `/api/runtime/`、`/api/tasks/`，选择子用 access.log 已解析出的
+  `status`/`path` label（`deploy/alloy-config.alloy` 把 `runtimes/<id>`、`tasks/<id>` 归一成 `<id>`，前缀不变）。
+  普通客户端 4xx（400/401/403/404）不计入；也不能用行过滤 `|~ " 405 "` —— combined 格式里
+  `bytes=405`、UA 含 `" 405 "` 的 2xx 会被算成 405。
+- **1054 按 `host` 聚合**：同一漂移在 30+ 安装实例各记一遍，`sum(...)` 会把实例数当倍数、阈值被稀释。
+  阈值按 `logcli` 实跑分布校准（校准命令见规则注释）。
+- **guard 窗口 10m**（原建议 30m）：修复后最多 10m 自动恢复，不因窗口残留反复 firing。
+
+### 下发
+
+ruler 未启用时这些规则一条都不会加载（与「生产启用 alerts.yml」同一类缺口：规则在文件里、
+没进加载路径）。ruler 的 `rule_path` 见 `deploy/loki-rules.yml` 头注释；把文件放进该目录后 reload：
+
+```bash
+sudo cp deploy/loki-rules.yml /var/lib/loki/rules/grape.yml    # 路径按 ruler rule_path 实际值
+curl -s -X POST http://127.0.0.1:3100/prometheus/api/v1/rules/reload   # 或 systemctl reload loki
+curl -s http://127.0.0.1:3100/prometheus/api/v1/rules | grep -c Grape   # 规则已加载
+```
+
+### 已加载自检（fail-closed）
+
+Loki 规则不进 Prometheus `/api/v1/rules`，也不进 Grafana provisioning —— 「生产启用 alerts.yml（rule_files）与必载 alertname 自检」
+的并集自检结构上证明不了它们已加载。`deploy/grafana/alerts/expected-loki-alertnames.txt` 单独登记这三个
+名字，`--check` 直接查 Loki ruler 并与该清单求差，缺名或 ruler 不可达都非 0 退出：
+
+```bash
+LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --check
+# 多租户部署用 LOKI_ORG_ID=<org> 注入 X-Scope-OrgID
+```
+
+### 405 规则的静音与到期条件
+
+`GrapeRuntimeClaim4xxHigh` 在 #7000/#6624 修复上线前**会长期 firing**（基线 ≈1.2 万次/小时）。
+合并后立刻对它在 Grafana 建 silence，**到期条件 = #7000、#6624 关闭且 405/422 计数观察 1 小时
+回落到阈值以下**；复查满足后删除 silence。不要调高阈值或长期静音 —— 那样等于把这条告警退回人工巡检。
+
+### db_lock 背景慢持有的唯一阈值真源
+
+`GrapeDbLockBackgroundSlowHoldLogs`（`deploy/loki-rules.yml`，grape-lifecycle 组）是本现象
+**唯一真源**，阈值/窗口只改这一处；aliyun 侧 loki-rules 的同名规则与它保持一致。不要为本现象
+另加第二条规则：同现象同阈值的两条规则只会产生重复告警。
+
 ## 网关发布窗口优雅摘流（Issue #3847）
 
 发布/热加载窗口内曾出现网关对健康 upstream 的 502 风暴（10:12–10:14 共 1,173 次、
