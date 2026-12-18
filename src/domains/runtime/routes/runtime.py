@@ -6036,12 +6036,17 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
             # 杀箱失去对象（CS7-10）。词表取 kernel 单一来源，新增状态自动覆盖。
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
+                # 首报可能漏 provider_id（旧 worker / 异步上报分支），后续续租必须能补写；
+                # 已有值不被覆盖，避免一次空上报把已知归属抹掉。
+                "provider_id=CASE WHEN (provider_id IS NULL OR provider_id='') AND ?!='' "
+                "THEN ? ELSE provider_id END, "
                 "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
                 "template_name=CASE WHEN template_name='' THEN ? ELSE template_name END, "
                 "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END, "
                 "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
                 f"WHERE sandbox_id=? AND state IN ({_ph_live})",
                 (body.provider, body.state, _now, body.agent_installed,
+                 body.provider_id or "", body.provider_id or "",
                  body.template_id, body.template_name, body.engine_type,
                  body.error or "", body.error or "", body.sandbox_id) + _live_states)
             _applied = int(getattr(c, "rowcount", 0) or 0) > 0
