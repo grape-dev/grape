@@ -764,6 +764,33 @@ def _persist_execution_agent_task_id(exec_id: int, task_id) -> None:
         log.warning(f"Autopilot exec {exec_id}: persist agent_task_id failed: {_at_e}")
 
 
+def _refuse_autopilot_skill_consistency(exec_id: int, task_id: str, sv: dict) -> str:
+    """Resolve a failed skill-consistency verdict on the autopilot direct face.
+
+    A verdict carrying the retryable re-pull cause is handed to the transient
+    dispatch channel (task requeued for another engine/worker), matching the
+    worker and direct-executor faces; anything else keeps the #887 fail-closed
+    terminal state.
+    """
+    from src.domains.runtime.engine.skill_materialize import (
+        SKILL_REPULL_CAUSE, skill_mismatch_error)
+    _sv_err = skill_mismatch_error(sv)
+    if str((sv or {}).get("cause") or "") == SKILL_REPULL_CAUSE:
+        try:
+            from src.domains.runtime.engine.transient_retry import retry_transient_task
+            if retry_transient_task(task_id, 1, _sv_err):
+                log.warning(f"Autopilot exec {exec_id}: skill materialize retryable "
+                            f"({SKILL_REPULL_CAUSE}); task requeued for another "
+                            f"engine/worker dispatch")
+                return "requeued"
+        except Exception as _re:
+            log.warning(f"Autopilot exec {exec_id}: skill re-pull retry dispatch "
+                        f"failed: {_re}")
+    log.error(f"Autopilot exec {exec_id}: skill consistency refused: {_sv_err}")
+    _finalize_autopilot_task(task_id, exec_id, 1, _sv_err)
+    return "failed"
+
+
 def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                               engine_id, backend, inst_name, ws, prompt,
                               repo_token, agent_display_name, env_extra, repository,
@@ -843,10 +870,10 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                 drift=_sk_mat.get("drift") or None)["data"]["text"]
             log.info(f"Autopilot exec {exec_id}: skill source {_src_line}")
             if _sv.get("ok") is False:
-                _sv_err = skill_mismatch_error(_sv)
-                log.error(f"Autopilot exec {exec_id}: skill consistency refused: {_sv_err}")
-                _finalize_autopilot_task(task_id, exec_id, 1, _sv_err)
-                _update_execution_result(exec_id, "failed", error=_sv_err)
+                _outcome = _refuse_autopilot_skill_consistency(exec_id, task_id, _sv)
+                _update_execution_result(
+                    exec_id, "skipped" if _outcome == "requeued" else "failed",
+                    error=skill_mismatch_error(_sv))
                 return
     except Exception as _sc_e:
         log.warning(f"Autopilot exec {exec_id}: skill consistency verify failed: {_sc_e}")

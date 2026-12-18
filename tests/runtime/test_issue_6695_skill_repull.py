@@ -195,3 +195,49 @@ def test_repull_trail_reaches_convergence_comment(tmp_path):
     assert "重派轨迹" in body
     assert "3/3 次" in body
     assert "重派预算已耗尽" in body
+
+
+def test_retry_trail_exhausted_derives_from_shared_code_set():
+    # 预算耗尽码集只有一个定义源：新增/改名耗尽码时，摘要判定与收敛文案必须同变。
+    from src.domains.runtime.engine.transient_retry import (
+        EXHAUSTED_ERROR_CODES, resolve_failure_retry_record)
+    for code in EXHAUSTED_ERROR_CODES:
+        rec = resolve_failure_retry_record([{
+            "error_code": code, "error_class": sm.SKILL_REPULL_CAUSE,
+            "attempts": 3, "max": 3}])
+        assert rec["exhausted"] is True
+    rec = resolve_failure_retry_record([{
+        "error_code": "TRANSIENT_RETRY", "error_class": sm.SKILL_REPULL_CAUSE,
+        "attempt": 1, "max": 3}])
+    assert rec["exhausted"] is False
+
+
+def test_autopilot_gate_requeues_retryable_cause(monkeypatch):
+    # autopilot 直发终态面同样消费 cause：可重派故障回队，不落 failed。
+    from src.domains.runtime.engine import scheduler, transient_retry
+    requeued, finalized = [], []
+    monkeypatch.setattr(transient_retry, "retry_transient_task",
+                        lambda tid, code, err: requeued.append(tid) or True)
+    monkeypatch.setattr(scheduler, "_finalize_autopilot_task",
+                        lambda *a, **k: finalized.append(a))
+    sv = {"ok": False, "cause": sm.SKILL_REPULL_CAUSE,
+          "bound": "registry-only-skill", "actual": "casegen-prep",
+          "reason": "skill not materialized"}
+    assert scheduler._refuse_autopilot_skill_consistency(7, "t-autopilot", sv) == "requeued"
+    assert requeued == ["t-autopilot"]
+    assert finalized == []
+
+
+def test_autopilot_gate_binding_invalid_stays_failed(monkeypatch):
+    # 绑定非法（无原因码）→ 保持 #887 拒执行终态，不重派。
+    from src.domains.runtime.engine import scheduler, transient_retry
+    requeued, finalized = [], []
+    monkeypatch.setattr(transient_retry, "retry_transient_task",
+                        lambda tid, code, err: requeued.append(tid) or True)
+    monkeypatch.setattr(scheduler, "_finalize_autopilot_task",
+                        lambda *a, **k: finalized.append(a))
+    sv = {"ok": False, "cause": "", "bound": "ghost-skill",
+          "reason": "skill not materialized"}
+    assert scheduler._refuse_autopilot_skill_consistency(8, "t-autopilot-bad", sv) == "failed"
+    assert requeued == []
+    assert finalized

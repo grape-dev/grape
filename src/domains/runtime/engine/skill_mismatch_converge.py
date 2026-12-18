@@ -111,8 +111,7 @@ def retry_trail(seq: int) -> dict:
     trail = resolve_failure_retry_record(parse_task_errors(_row[0] if _row else None))
     if not trail or trail.get("error_class") != SKILL_MATERIALIZE:
         return {}
-    trail["exhausted"] = trail.get("error_code") in ("TRANSIENT_RETRY_EXHAUSTED",
-                                                     "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")
+    trail["exhausted"] = bool(trail.get("exhausted"))
     return trail
 
 

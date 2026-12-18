@@ -89,10 +89,14 @@ MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 _RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE,
               SKILL_MATERIALIZE)
 
+#: 重派预算耗尽的记录码子集。终态摘要挑选记录与收敛文案判定「预算已耗尽」
+#: 必须同源，各写一份字面量会在码表变更时静默漂移。
+EXHAUSTED_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED",
+                         "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")
+
 #: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
 #: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
-SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
-                       "DISPATCH_TRANSIENT_RETRY_EXHAUSTED",
+SUMMARY_ERROR_CODES = (*EXHAUSTED_ERROR_CODES, "TRANSIENT_RETRY",
                        "CONFIG_ERROR", "QUOTA_EXHAUSTED")
 
 
@@ -102,8 +106,7 @@ def resolve_failure_retry_record(errors) -> dict:
     if not _recs:
         return {}
     _ex = next((e for e in _recs
-                if e.get("error_code") in ("TRANSIENT_RETRY_EXHAUSTED",
-                                           "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")),
+                if e.get("error_code") in EXHAUSTED_ERROR_CODES),
                _recs[-1])
     return {
         "error_class": _ex.get("error_class") or "",
@@ -111,6 +114,7 @@ def resolve_failure_retry_record(errors) -> dict:
         "max": _ex.get("max") or len(_recs),
         "reason": _ex.get("reason") or "",
         "error_code": _ex.get("error_code") or "",
+        "exhausted": _ex.get("error_code") in EXHAUSTED_ERROR_CODES,
     }
 
 _NON_TRANSIENT_RECORD_CODES = {
