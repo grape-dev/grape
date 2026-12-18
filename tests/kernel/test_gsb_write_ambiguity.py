@@ -57,7 +57,9 @@ class _RaisingHTTP:
 def _client(monkeypatch, http):
     client = GsbClient("runtime", caller_name="master")
     client._http = http
-    monkeypatch.setattr(client, "_candidates", lambda: ["http://a:38083", "http://b:38083"])
+    monkeypatch.setattr(
+        client, "_partition_candidates",
+        lambda: (["http://a:38083", "http://b:38083"], []))
     return client
 
 

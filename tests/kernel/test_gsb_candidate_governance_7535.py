@@ -231,6 +231,7 @@ def test_breaker_opens_and_fast_fails_with_same_exception_type(monkeypatch):
 def test_breaker_half_open_allows_one_probe_and_closes(monkeypatch):
     monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
     monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
+    monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)    # 隔离候选摘除：只看熔断三态
     state = {"fail": True}
 
     class _FlakyHTTP:
@@ -251,7 +252,7 @@ def test_breaker_half_open_allows_one_probe_and_closes(monkeypatch):
 
     state["fail"] = False
     assert client.get("/internal/runtimes") == {"ok": True}
-    assert client_mod._breaker_check("runtime") == (True, None)    # 已闭合
+    assert client_mod._breaker_check("runtime") == (True, None, False)    # 已闭合
 
 
 # ---------- 事件级日志 ----------
@@ -300,3 +301,116 @@ def test_all_candidates_suppressed_raises_last_transport_error(monkeypatch, capl
     events = [r.getMessage() for r in caplog.records if "GSB candidates suppressed" in r.getMessage()]
     assert len(events) == 1
     assert "http://127.0.0.1:38084:ConnectError" in events[0]
+
+
+def test_unreachable_fallback_stays_suppressed_after_configured_candidate_dropped(monkeypatch, caplog):
+    """已配置候选全被摘除后，不可达的本机回退不得重新进入轮转，且仍出现在事件级日志里。"""
+    monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://dead-host:38084")
+    monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
+    http = _RecordingHTTP({"dead-host": httpx.ConnectError("refused")})
+
+    first = GsbClient("insight", caller_name="mgmt")
+    first._http = http
+    with pytest.raises(httpx.ConnectError):
+        first.get("/internal/dashboard/overview")
+    assert http.calls == ["http://dead-host:38084/internal/dashboard/overview"]
+
+    second = GsbClient("insight", caller_name="mgmt")
+    second._http = http
+    with caplog.at_level(logging.ERROR, logger="devops-bot"):
+        with pytest.raises(httpx.ConnectError):
+            second.get("/internal/dashboard/overview")
+
+    assert len(http.calls) == 1
+    events = [r.getMessage() for r in caplog.records if "GSB candidates suppressed" in r.getMessage()]
+    assert len(events) == 1
+    assert "http://dead-host:38084:ConnectError" in events[0]
+    assert "http://127.0.0.1:38084:probe_failed" in events[0]
+
+
+def test_exhausted_log_lists_candidates_that_were_never_attempted(monkeypatch, caplog):
+    """混合路径：试过而失败的候选与被摘除的候选连同各自原因一并落进同一条日志。"""
+    monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://a:38084")
+    monkeypatch.setattr(
+        GsbClient, "_registry_urls",
+        lambda self: ["http://b:38084", "http://c:38084"],
+    )
+    monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
+    client_mod._mark_candidate_down("http://b:38084", "ConnectError")
+    http = _RecordingHTTP({
+        "a:38084": httpx.ReadTimeout("read timed out"),
+        "c:38084": httpx.ConnectError("refused"),
+    })
+    client = GsbClient("insight", caller_name="mgmt")
+    client._http = http
+
+    with caplog.at_level(logging.ERROR, logger="devops-bot"):
+        with pytest.raises(httpx.ConnectError):
+            client.get("/internal/dashboard/overview")
+
+    events = [r.getMessage() for r in caplog.records if "GSB candidates exhausted" in r.getMessage()]
+    assert len(events) == 1
+    assert "http://a:38084:ReadTimeout" in events[0]
+    assert "http://c:38084:ConnectError" in events[0]
+    assert "http://b:38084:ConnectError" in events[0]
+
+
+def test_half_open_probe_released_when_no_candidate_is_attempted(monkeypatch, caplog):
+    """半开试探取得后一次尝试都没发生：试探权必须交还，否则熔断此后永久拒绝。"""
+    monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
+    monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
+    monkeypatch.setenv("GRAPE_RUNTIME_URL", "http://dead:38083")
+    monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
+
+    class _DeadHTTP:
+        calls: list[str] = []
+
+        def request(self, method, url, headers=None, **kwargs):
+            self.calls.append(url)
+            raise httpx.ConnectError("connection refused")
+
+    http = _DeadHTTP()
+    client = GsbClient("runtime", caller_name="mgmt")
+    client._http = http
+    with pytest.raises(httpx.ConnectError):
+        client.get("/internal/runtimes")              # 打开熔断并摘除唯一候选
+    time.sleep(0.02)                                  # 冷却结束 → 下一次调用取得半开试探
+
+    with caplog.at_level(logging.ERROR, logger="devops-bot"):
+        with pytest.raises(httpx.ConnectError):        # 零次尝试，仍抛末次传输失败的类型
+            client.get("/internal/runtimes")
+    assert len(http.calls) == 1
+    assert client_mod._BREAKER["runtime"]["probe"] is False
+
+    time.sleep(0.02)
+    assert client_mod._breaker_check("runtime")[0] is True     # 冷却后仍可再试探，不再永久拒绝
+
+
+def test_half_open_probe_released_on_non_transport_error(monkeypatch):
+    """半开调用中途抛非传输异常：试探权同样交还，不留在 True。"""
+    monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
+    monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
+    monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)    # 候选不被摘除，半开后仍会被尝试
+    monkeypatch.setenv("GRAPE_RUNTIME_URL", "http://dead:38083")
+    monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
+
+    class _BrokenHTTP:
+        def __init__(self):
+            self.fail = True
+
+        def request(self, method, url, headers=None, **kwargs):
+            if self.fail:
+                raise httpx.ConnectError("connection refused")
+            raise ValueError("bad request building")
+
+    http = _BrokenHTTP()
+    client = GsbClient("runtime", caller_name="mgmt")
+    client._http = http
+    with pytest.raises(httpx.ConnectError):
+        client.get("/internal/runtimes")
+    time.sleep(0.02)                                  # 冷却结束 → 半开
+
+    http.fail = False
+    with pytest.raises(ValueError):
+        client.get("/internal/runtimes")
+    assert client_mod._BREAKER["runtime"]["probe"] is False

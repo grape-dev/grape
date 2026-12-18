@@ -224,28 +224,45 @@ def _breaker_state(service: str) -> dict:
     )
 
 
-def _breaker_check(service: str) -> tuple[bool, Exception | None]:
-    """熔断闸门：返回 (是否放行, 拒绝时要抛出的异常)。
+def _breaker_check(service: str) -> tuple[bool, Exception | None, bool]:
+    """熔断闸门：返回 (是否放行, 拒绝时要抛出的异常, 本次是否取得半开试探权)。
 
     半开状态只让一个调用穿过——试探失败必须重新进入冷却，否则四个实例同时试探
-    等于恢复了正常流量。
+    等于恢复了正常流量。取得试探权的调用必须在其出口结算（成功/失败钩子），
+    没有走到网络证据的出口交给 ``_breaker_abandon_probe`` 收回。
     """
     if not _breaker_enabled():
-        return True, None
+        return True, None, False
     now = time.monotonic()
     with _BREAKER_LOCK:
         state = _breaker_state(service)
         if not state["opened_at"]:
-            return True, None
+            return True, None, False
         if now - state["opened_at"] < _BREAKER_COOLDOWN or state["probe"]:
-            return False, state["err"]
+            return False, state["err"], False
         state["probe"] = True
-        return True, None
+        return True, None, True
 
 
 def _breaker_on_success(service: str) -> None:
     with _BREAKER_LOCK:
         _breaker_state(service).update(failures=0, opened_at=0.0, probe=False, err=None)
+
+
+def _breaker_abandon_probe(service: str) -> None:
+    """交还未被结算的半开试探权，并从此刻重新冷却。
+
+    试探权只在真正发出网络请求时才有结论：候选全被摘除（一次尝试都没有）或非传输
+    异常都说明这次没有可归因于服务的证据——既不记失败次数、也不覆盖末次错误类型，
+    但必须收回 probe，否则它恒为 True，冷却期后所有调用被拒到进程重启。
+    """
+    with _BREAKER_LOCK:
+        state = _BREAKER.get(service)
+        if not state or not state["probe"]:
+            return
+        state["probe"] = False
+        if state["opened_at"]:
+            state["opened_at"] = time.monotonic()
 
 
 def _breaker_on_failure(service: str, exc: Exception) -> None:
@@ -505,31 +522,23 @@ class GsbClient:
     def _candidates(self) -> list[str]:
         return self._partition_candidates()[0]
 
-    def _suppressed_candidates(self, usable: list[str]) -> list[tuple[str, str]]:
-        """可用列表之外、被摘除或探测不通的候选及原因（事件级日志用）。"""
-        out: list[tuple[str, str]] = []
-        for url in (self._env_url(), *self._registry_urls(), self._fallback_url()):
-            if not url or url in usable or any(url == dead for dead, _ in out):
-                continue
-            out.append((url, _candidate_unavailable_reason(url) or "probe_failed"))
-        return out
-
     def _partition_candidates(self) -> tuple[list[str], list[tuple[str, str]]]:
         """候选拆两类：可轮转的地址，与被摘除/探测不通的地址（附原因）。
 
         去重且保序：环境变量 → 注册表（按 LB 策略） → 本机回退。
 
-        本机回退只为单进程 legacy 保留：已经有 env/注册表候选时，只有本机端口确实有人
-        监听才参与轮转。四进程部署里 insight 不在本进程监听，无条件追加只会让每个请求
-        都以一次 ConnectError 收尾，并把真实候选的超时预算摊薄。
+        本机回退只为单进程 legacy 保留：只有完全没有 env/注册表候选时才无条件参与轮转；
+        一旦配置了候选，即使它们全被摘除也要求本机端口确实有人监听。否则不可达的回退会
+        重新进入轮转，让每个请求都以一次 ConnectError 收尾，并把真实候选的超时预算摊薄。
 
-        被摘除的地址连同原因返回，供调用方在没有可尝试候选时落一条事件级日志——
-        只返回可用列表会让「全部候选都死了」和「没有配置候选」变得无法区分。
+        被摘除的地址连同原因返回，供调用方在没有可尝试候选时落一条事件级日志——只返回
+        可用列表会让「全部候选都死了」和「没有配置候选」变得无法区分。
         """
         usable: list[str] = []
         suppressed: list[tuple[str, str]] = []
-        for url in (self._env_url(), *self._registry_urls()):
-            if not url or url in usable or any(url == dead for dead, _ in suppressed):
+        configured = [url for url in (self._env_url(), *self._registry_urls()) if url]
+        for url in configured:
+            if url in usable or any(url == dead for dead, _ in suppressed):
                 continue
             reason = _candidate_unavailable_reason(url)
             if reason is None:
@@ -538,7 +547,7 @@ class GsbClient:
                 suppressed.append((url, reason))
         fallback = self._fallback_url()
         if fallback not in usable and all(fallback != dead for dead, _ in suppressed):
-            if not usable or _fallback_usable(fallback):
+            if not configured or _fallback_usable(fallback):
                 usable.append(fallback)
             else:
                 suppressed.append((fallback, "probe_failed"))
@@ -618,23 +627,26 @@ class GsbClient:
         if not self._http:
             raise RuntimeError("httpx not available")
 
-        allowed, breaker_err = _breaker_check(self.service_name)
+        allowed, breaker_err, half_open = _breaker_check(self.service_name)
         if not allowed:
             raise _breaker_error(self.service_name, breaker_err)
 
         req_timeout = getattr(self._tls, "timeout", None)
         budget = _TOTAL_BUDGET if not req_timeout else min(_TOTAL_BUDGET, req_timeout)
-        candidates = self._candidates()
+        candidates, suppressed = self._partition_candidates()
         # 预算从第一次尝试开始计：候选选择（注册表查询、本机探测）不是远程调用，
-        # 算进去会把 per-method 的 250ms 削成 247ms，首试拿到的 timeout 就不再是配置值。
+        # 算进去会把 per-method 的首试 timeout 压到配置值以下。
         deadline = time.monotonic() + budget
         errors: list[tuple[str, str]] = []
         last_exc: Exception | None = None
         # 幂等读：按全部候选重放；非幂等写读超时不可重放（可能已落库）
         safe_to_replay = method in _IDEMPOTENT_METHODS or idempotent is True
         for idx, base in enumerate(candidates):
-            if not _candidate_usable(base):
-                continue        # 连接期失败摘除的地址：TTL 内不再空跑
+            reason = _candidate_unavailable_reason(base)
+            if reason is not None:
+                # 候选选择之后被并发调用摘除：不空跑，但仍要进事件级日志。
+                suppressed.append((base, reason))
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break           # 预算耗尽：不再切候选，按已记录的失败收口
@@ -718,23 +730,29 @@ class GsbClient:
                         f"err={type(exc).__name__}; trying next candidate"
                     )
                     continue
+                if half_open:
+                    _breaker_abandon_probe(self.service_name)
                 raise
             finally:
                 self._leave_inflight(base)
+        suppressed_txt = ', '.join(f'{url}:{reason}' for url, reason in suppressed)
         if errors and last_exc is not None:
-            # 一次调用一条：候选清单与各自错误类型，替代靠多条 WARNING 拼还原。
+            # 一次调用一条：试过的候选与没被试的候选连同各自原因一起落——混合路径下
+            # 「谁试了、谁被摘掉了」才是定位所需，只列前半段会把回退地址的失败藏起来。
             log.error(
                 f"GSB candidates exhausted: service={self.service_name} method={method} "
-                f"path={path} candidates=[{', '.join(f'{url}:{err}' for url, err in errors)}]"
+                f"path={path} candidates=[{', '.join(f'{url}:{err}' for url, err in errors)}] "
+                f"suppressed=[{suppressed_txt}]"
             )
             raise last_exc
         # 一次尝试都没有（候选在摘除期内）：事件级日志照落，否则这条调用在日志里
         # 只剩上游看到的一次失败，看不到是哪个地址、因为什么被摘掉的。
-        suppressed = self._suppressed_candidates(candidates)
         log.error(
             f"GSB candidates suppressed: service={self.service_name} method={method} "
-            f"path={path} candidates=[{', '.join(f'{url}:{reason}' for url, reason in suppressed)}]"
+            f"path={path} candidates=[{suppressed_txt}]"
         )
+        if half_open:
+            _breaker_abandon_probe(self.service_name)
         last_exc = _breaker_last_error(self.service_name)
         if last_exc is not None:
             raise last_exc      # 与末次传输失败同类型：调用方靠类型区分超时/不可达
