@@ -4024,7 +4024,8 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
             # 新一轮 claim 会重新下发取包通道；绑定非法则维持 Issue #887 拒执行。
             _repull: dict = {}
             if not _healed and _b and skill_dir:
-                _repull = _repull_bound_skill(task, skill_dir, tid, engine_name)
+                _repull = await asyncio.to_thread(
+                    _repull_bound_skill, task, skill_dir, tid, engine_name)
             if _healed or _repull.get("status") == "ok":
                 # Issue #6862：自愈/重拉后重判定——来源以重物化后的事实为准，不让失败判定
                 # （ok=False）留在任务日志与拒跑诊断里。retries 仍是首次判定的等待重探
