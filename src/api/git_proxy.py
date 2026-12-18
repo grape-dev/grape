@@ -73,11 +73,20 @@ def _basic_password(request: Request) -> str:
     return password.strip()
 
 
+def _record_vcs_auth_failure(channel: str, status_code) -> None:
+    try:
+        from src.kernel.vcs_token_metrics import record_auth_failure
+        record_auth_failure(channel, status_code)
+    except Exception:
+        pass
+
+
 def _user_from_token(token: str) -> dict:
     """tko_/tk_ → user dict（字段与 deps.get_current_user_or_api_key 对齐）。"""
     if token.startswith(TAKEOVER_TOKEN_PREFIX):
         info = verify_takeover_token(token)
         if not info:
+            _record_vcs_auth_failure("cli_session", 401)
             raise HTTPException(status_code=401, detail={
                 "code": 401, "error_code": "TAKEOVER_TOKEN_INVALID",
                 "message": "Invalid or expired takeover token"})
@@ -91,6 +100,7 @@ def _user_from_token(token: str) -> dict:
     if token.startswith(SESSION_TOKEN_PREFIX):
         info = verify_session_token(token)
         if not info:
+            _record_vcs_auth_failure("cli_session", 401)
             raise HTTPException(status_code=401, detail={
                 "code": 401, "error_code": "SESSION_TOKEN_INVALID",
                 "message": "Invalid or expired session token"})
@@ -101,6 +111,7 @@ def _user_from_token(token: str) -> dict:
             "session_key": info["session_key"], "repo_key": info["repo_key"],
             "agent_type": info["agent_type"],
         }
+    _record_vcs_auth_failure("cli_session", 401)
     raise HTTPException(status_code=401, detail={
         "code": 401, "error_code": "NOT_LOGGED_IN",
         "message": "Git proxy requires a tko_/tk_ session token in Basic Auth"})
@@ -110,13 +121,16 @@ def _grant_error(state: dict) -> HTTPException:
     """一次性券的鉴权层拒绝（Issue #4430）：TTL / 仓库绑定在代理处硬校验。"""
     status = str(state.get("status") or "")
     if status == "expired":
+        _record_vcs_auth_failure("askpass_short", 401)
         return HTTPException(status_code=401, detail={
             "code": 401, "error_code": "GIT_CREDENTIAL_EXPIRED",
             "message": "One-shot git credential expired (past expires_in); request a new one"})
     if status == "repo_mismatch":
+        _record_vcs_auth_failure("askpass_short", 403)
         return HTTPException(status_code=403, detail={
             "code": 403, "error_code": "GIT_CREDENTIAL_REPO_MISMATCH",
             "message": "One-shot git credential is bound to a different repository"})
+    _record_vcs_auth_failure("askpass_short", 401)
     return HTTPException(status_code=401, detail={
         "code": 401, "error_code": "GIT_CREDENTIAL_INVALID",
         "message": "Invalid or unknown one-shot git credential; request a new one"})
@@ -223,10 +237,13 @@ def _audit_access(user: dict, repo_key: str, request: Request, status: int) -> N
 async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Response:
     token = _basic_password(request)
     if not token:
+        _record_vcs_auth_failure("cli_session", 401)
         return JSONResponse(status_code=401, content={
             "code": 401, "error_code": "NOT_LOGGED_IN",
             "message": "Git proxy requires Basic Auth (username=tko, password=tko_)"},
             headers={"WWW-Authenticate": 'Basic realm="grape-git-proxy"'})
+    _auth_channel = ("askpass_short" if token.startswith(GIT_CREDENTIAL_PREFIX)
+                     else "cli_session")
 
     # Issue #4430：一次性代理券（gcred_）走同一代理，但身份与 TTL 以签发时落库的
     # grant 行为准：先用 grant 的仓库键解析 provider/owner/repo，再校验仓库绑定；
@@ -255,7 +272,12 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     # 会话仓不受影响（check_session_capability 只对关联仓判能力）；off 档整段跳过。
     if suffix == "git-receive-pack":
         from src.api.session_repo_scope import CAP_REPO_PUSH, check_session_capability
-        check_session_capability(user, repo_key, CAP_REPO_PUSH)
+        try:
+            check_session_capability(user, repo_key, CAP_REPO_PUSH)
+        except HTTPException as _scope_exc:
+            if _scope_exc.status_code == 403:
+                _record_vcs_auth_failure("cli_session", 403)
+            raise
 
     # S-4：finish 申请后只能读；push 必须等用户确认完成。
     # 只冻结 push；info/refs 与 upload-pack（clone/fetch）仍可读。
@@ -264,6 +286,7 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
             from src.domains.runtime import public as _rt_public
             _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
             if _rt_public.takeover_finish_requested_any(_task_id):
+                _record_vcs_auth_failure("cli_session", 403)
                 raise HTTPException(status_code=403, detail={
                     "code": 403, "error_code": "takeover_finish_pending_read_only",
                     "message": "接管已申请 finish，等待用户确认；确认前不能 push"})
@@ -273,7 +296,12 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
             log.warning("git_proxy finish check failed: %s", e)
 
     # 复用现有同仓 + active 校验；返回的 token 只用于服务端出站。
-    upstream_token = str(_repo_token(_owner, _repo, user, provider))
+    try:
+        upstream_token = str(_repo_token(_owner, _repo, user, provider))
+    except HTTPException as _rt_exc:
+        if _rt_exc.status_code in (401, 403):
+            _record_vcs_auth_failure(_auth_channel, _rt_exc.status_code)
+        raise
     base = clone_url(repo_key)
     url = f"{base}/{suffix}"
     if request.url.query:
@@ -302,6 +330,8 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层。
     # 仅对 >=400 的失败响应做判别（正常 push/pull 流式转发零额外开销）。
     if resp.status_code >= 400:
+        if resp.status_code in (401, 403):
+            _record_vcs_auth_failure(_auth_channel, resp.status_code)
         try:
             _err_body = await resp.aread()
         except Exception as e:  # noqa: BLE001 - 读取失败回退原流式语义

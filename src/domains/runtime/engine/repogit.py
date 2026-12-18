@@ -5545,6 +5545,12 @@ def _reflow_credential_use(repo_key: str, http_status) -> None:
     if not repo_key:
         return
     try:
+        if int(http_status) in (401, 403):
+            from src.kernel.vcs_token_metrics import record_auth_failure
+            record_auth_failure("legacy_env", http_status)
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"vcs token metric reflow skipped: {_e}")
+    try:
         from src.domains.mgmt.public import record_repo_credential_failure_any
         record_repo_credential_failure_any(repo_key, http_status)
     except Exception as _e:  # noqa: BLE001 - 状态回流失败不改变本次 git 结果

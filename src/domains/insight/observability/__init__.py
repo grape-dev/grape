@@ -275,6 +275,10 @@ from src.kernel.landed_sha_metrics import install as _install_landed_sha_metrics
 
 _install_landed_sha_metrics(registry)
 
+from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
+
+_install_vcs_token_metrics(registry)
+
 # Issue #4203：进程级内存指标（worker 主进程 + 引擎子进程 RSS + cgroup 限额）。
 # gauge 定义在 process_memory（install 模式，与 kernel metrics 一致），这里注册进
 # 本模块 registry；采样在 on_metrics_scrape 拉取时执行。

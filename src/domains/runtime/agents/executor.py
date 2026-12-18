@@ -3309,6 +3309,7 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     新增平台不再改本文件。
     """
     from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
+    from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
     env = dict(sandbox_envs or {})
     for _k in _ACP_PLAIN_ENV_KEYS:
@@ -3347,9 +3348,10 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     for _k in _ACP_CONTEXT_ENV_KEYS:
         if _k in proc_env:
             env[_k] = proc_env[_k]
-    for _k, _v in (proc_env or {}).items():
-        if is_vcs_token_env(_k):
-            env[_k] = _v
+    if resolve_vcs_token_mode(proc_env) != MODE_SHORT:
+        for _k, _v in (proc_env or {}).items():
+            if is_vcs_token_env(_k):
+                env[_k] = _v
     # 裁剪可观测（Issue #4427）：服务端已注入但未被放行的 REPO_*/GRAPE_*
     # 上下文键，每任务 WARNING 一次（仅键名 + 任务标签，不打印值）。
     _dropped = sorted(

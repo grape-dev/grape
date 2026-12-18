@@ -38,6 +38,7 @@ GIT_CREDENTIAL_KIND = "git_credential"
 #: （恰好 600s 视为已过期）；代理在到达上游前拒绝，故是服务端强制的 TTL，
 #: 不是客户端刷新提示。调用方（repos.py）只从本常量取值，不得另写一份。
 GIT_CREDENTIAL_TTL = 600
+GIT_CREDENTIAL_MAX_TTL = 15 * 60
 
 _MISSING = "missing"
 _NOT_GRANT = "not_grant"
@@ -65,9 +66,10 @@ def issue_git_credential(*, session_key: str, repo_key: str,
     # 任务终态吊销按 ``<前缀><原会话键>:`` 批量作废（auth_token.revoke_session_token）。
     ns_key = (f"{GIT_CREDENTIAL_SESSION_PREFIX}{session_key or '-'}:"
               f"{secrets.token_urlsafe(6)}")
+    effective_ttl = min(max(1, int(ttl)), GIT_CREDENTIAL_MAX_TTL)
     _tokens.session_token_insert(
         ns_key, repo_key, agent_type or "worker", user_id or 0,
-        _sha256(token), _now() + max(1, int(ttl)), kind=GIT_CREDENTIAL_KIND,
+        _sha256(token), _now() + effective_ttl, kind=GIT_CREDENTIAL_KIND,
     )
     return token
 
@@ -92,13 +94,19 @@ def inspect_git_credential(token: str, *, now: int | None = None) -> dict:
         return {"status": _UNKNOWN}
     if not row:
         return {"status": _UNKNOWN}
+    _ns = str(row[1] or "")
+    _orig = _ns
+    if _ns.startswith(GIT_CREDENTIAL_SESSION_PREFIX):
+        _orig = _ns[len(GIT_CREDENTIAL_SESSION_PREFIX):].rsplit(":", 1)[0] or _ns
     info = {
         "grant_id": row[0],
         "session_key": row[1],
+        "task_session_key": _orig,
         "repo_key": str(row[2] or ""),
         "agent_type": str(row[3] or ""),
         "user_id": row[4],
         "expires_at": int(row[5] or 0),
+        "purpose": GIT_CREDENTIAL_KIND,
     }
     if info["expires_at"] <= int(_now() if now is None else now):
         return {"status": _EXPIRED, "info": info}
