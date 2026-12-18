@@ -1000,7 +1000,9 @@ def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -
 
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
     from src.domains.runtime.engine import cascade as _cascade
-    from src.domains.runtime.engine.service import CASCADE_SKIPPED, _cascade_event_terminal
+    from src.domains.runtime.engine.service import (
+        CASCADE_SKIPPED, _cascade_event_terminal, _cascade_retry_decision,
+        _cascade_retry_sleep)
     fixed = 0
     failed_seqs: list = []
     with _sweep_cursor() as _c:
@@ -1050,38 +1052,57 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
     #    确实无法级联才写 _NO_TASK_TXT/_TIMEOUT_TXT。
     _bulk_seqs: list = []
     for s in failed_seqs:
-        try:
-            with _sweep_cursor() as _fc:
-                _fc.execute(
-                    "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
-                    "AND status IN ('completed','failed','cancelled') "
-                    "ORDER BY created_at ASC", (s,))
-                _rows = _fc.fetchall()
-                if _rows:
+        # Issue #6869：与 update_task_status / converge_event_to_task 同一口径——行锁类
+        # 失败按墙钟预算同轮再试；退避在游标（及其 db_lock）关闭之后 sleep，不延长持锁。
+        _attempt = 0
+        _lock_deadline = 0.0
+        while True:
+            _attempt += 1
+            # 级联结果：None = 写路径异常（已降级到 bulk），CASCADE_SKIPPED = 让位退避，
+            # True/False = 级联是否收敛（布尔语义不与哨兵混用）。
+            _outcome = None
+            try:
+                with _sweep_cursor() as _fc:
+                    _fc.execute(
+                        "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
+                        "AND status IN ('completed','failed','cancelled') "
+                        "ORDER BY created_at ASC", (s,))
+                    _rows = _fc.fetchall()
+                    if not _rows:
+                        _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
+                        fixed += _recover_one_stuck_event(
+                            _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
+                        break
                     # 任务已终态：只级联；级联再失败保留 running 下一轮重试，
                     # 绝不写兜底文案（completed/cancelled 被标 failed 即 #4303
                     # 一刀切事故的复现）。
                     # Issue #4350 复审 R2：#4303 的「换新游标同轮重试」必须穿透
                     # 主路径刚才写入的退避窗口，否则同一秒内必被 ≥60s 短路，
                     # 连接/游标级瞬时故障无法同轮恢复，恢复设计实际失效。
-                    _retry = _cascade_event_terminal(
+                    _outcome = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
                         task_id=_rows[-1][2], ignore_backoff=True,
                         triggered_by=_cascade.TRIGGER_SWEEPER)
-                    if _retry:
-                        fixed += 1
-                    else:
-                        # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
-                        # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
-                        log.debug(f"sweeper: cascade retry failed for terminal "
-                                  f"task of seq={s}, leave running for next round")
-                    continue
-                _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
-                fixed += _recover_one_stuck_event(
-                    _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
-        except Exception as _de:
-            log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
-            _bulk_seqs.append(s)
+                if _outcome is CASCADE_SKIPPED:
+                    # 退避让位：同事件仍有活跃主控，让位语义下重试无意义。
+                    log.debug(f"sweeper: seq={s} cascade skipped, retry next round")
+                    break
+                if _outcome:
+                    fixed += 1
+                    break
+            except Exception as _de:
+                log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
+                _bulk_seqs.append(s)
+                break
+            _can_retry, _retry_delay, _lock_deadline = _cascade_retry_decision(
+                s, _attempt, _lock_deadline, 1)
+            if not _can_retry:
+                # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
+                # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
+                log.debug(f"sweeper: cascade retry failed for terminal "
+                          f"task of seq={s}, leave running for next round")
+                break
+            _cascade_retry_sleep(s, _attempt, _retry_delay, what="sweeper")
     # ③ 最后手段 bulk：降级也失败的 seq 才整批 UPDATE（占位符绑定文案，
     #    不再 f-string 直拼 `result='{...}'`——文案含 ' 即崩），并显式告警；
     #    bulk 也失败则保留事件原状（下一轮巡检重试），不吞异常误标。

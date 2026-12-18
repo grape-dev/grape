@@ -37,7 +37,8 @@ SOURCELESS_METRIC = "grape_event_cascade_sourceless_compensation"
 #: 收敛失败原因（枚举）：未知列 / 无可写列 / 其它 DB 错误 / 未知
 FAIL_REASONS = ("unknown_column", "no_writable_columns", "db_error", "unknown")
 #: 失败阶段（枚举）：prepare（算终态/取真实结论）/ update（终态 UPDATE）/ guard（守卫释放）
-FAIL_STAGES = ("prepare", "update", "guard")
+#: / cascade_failure_phase（收敛归因写入 events.failure_info，Issue #6869）
+FAIL_STAGES = ("prepare", "update", "guard", "cascade_failure_phase")
 #: 裸游标类型标签（枚举）：pymysql 游标类名未知的一律归 other，控制基数
 RAW_CURSOR_TYPES = ("Cursor", "DictCursor", "SSCursor", "SSDictCursor", "other")
 
