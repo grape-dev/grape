@@ -349,7 +349,7 @@ def obs_trace_by_issue(
 )
 def obs_trace_stamp(user: dict = Depends(require_org_member)):
     from src.domains.insight.observability import trace as trace_mod
-    n = trace_mod.stamp_missing()
+    n = trace_mod.stamp_missing(trigger="manual", op="manual_stamp")
     return {"ok": True, "stamped": n}
 
 @router.get(

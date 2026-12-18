@@ -1085,11 +1085,34 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability log sink start failed: {e}")
 
-    # 追踪（§6.4）：给历史任务补 trace id（确定性生成，一次即可）
+    # 追踪（§6.4）：启动小批量 + 后台周期回填 trace id；GET trace 路径只读不再触发回填
     try:
         from src.domains.insight.observability import trace as _obs_trace
-        _nstamped = await asyncio.to_thread(_obs_trace.stamp_missing)
+        from src.domains.insight.observability import loops as _obs_loops
+
+        _nstamped = await asyncio.to_thread(_obs_trace.stamp_missing, trigger="startup")
         log.info(f"Observability trace stamp: {_nstamped} legacy task(s) backfilled")
+
+        _stamp_interval = float(os.environ.get("OBS_TRACE_STAMP_INTERVAL_SEC", "30") or 30)
+        if _stamp_interval <= 0:
+            _stamp_interval = 30
+
+        async def _obs_trace_stamp_loop():
+            while True:
+                try:
+                    from src.kernel.db_lock_metrics import background_owner
+                    with background_owner("obs_trace_stamp"):
+                        n = await asyncio.to_thread(_obs_trace.stamp_missing, trigger="background")
+                    _obs_loops.beat("obs_trace_stamp")
+                    if n:
+                        log.info(f"Observability trace background stamp: {n} task(s)")
+                except Exception as e:
+                    _obs_loops.fail("obs_trace_stamp", e)
+                    log.warning(f"Observability trace background stamp failed: {e}")
+                await asyncio.sleep(_stamp_interval)
+
+        h["obs_trace_stamp_task"] = asyncio.create_task(_obs_trace_stamp_loop())
+        log.info(f"Observability trace background stamp loop started ({_stamp_interval:g}s)")
     except Exception as e:
         log.warning(f"Observability trace stamp failed: {e}")
 
@@ -1113,7 +1136,7 @@ async def stop_insight_tasks(app, h: dict) -> None:
     继续对同一个库读写 → 后续用例成片假失败（真实踩到）。
     """
     for _k in ("obs_alert_loop_task", "obs_rollup_task", "obs_sample_task",
-               "server_metrics_task", "table_maintenance_task"):
+               "obs_trace_stamp_task", "server_metrics_task", "table_maintenance_task"):
         _t = h.get(_k)
         if _t:
             _t.cancel()
