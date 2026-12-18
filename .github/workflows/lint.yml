@@ -498,12 +498,7 @@ jobs:
                             tests/runtime/test_issue_detail_aggregate_narrowing.py \
                             tests/mgmt/test_template_source_precheck.py \
                             tests/mgmt/test_templates_gitlab_login.py \
-                            tests/runtime/test_issue887_skill_consistency.py \
-                            --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_carries_bound_skill_env \
-                            --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_bound_skill_env_empty_when_unbound \
-                            --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_overrides_spoofed_bound_skill_env
-        # 上述三条 #887 入队环境变量用例在 origin/weekly-13 基线即失败（本改动未触及
-        # enqueue 路径），deselect 以免把基线红灯带进全员 CI；基线修复后删掉即可。
+                            tests/runtime/test_issue887_skill_consistency.py
       - name: Prod hotfix backport 2 (webhook authority provider, host fail stage, readiness aggregate cache)
         # 生产热修上收第二批（2026-11-28）：两条改动此前只存在于部署树。
         # 1) webhook 权威地址按仓库自身平台重建，GitHub/Gitee 仓不再被拿 gitcode 路径比对误判 stale；
@@ -610,21 +605,11 @@ jobs:
         # 006 归 #4354 合成阶段回填、007 归 #4219 探活列），
         # 而两条迁移守护套件此前不在任何 CI step 内——撞号只能靠人工
         # 复核发现，同号会被版本台账判「已执行」而永久跳过（#2157/#4262 同形态）。
-        # 纳入后 R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结三条不变量在 PR 上可直接复算。
-        #
-        # 第八轮复审 Required：基线 tip 3a8d9d23 自身仍有三组历史撞号——
-        #   202611170031 / 202611170032 / 202611220005（历史并行线遗留）
-        # 导致 R1 版本号唯一的三条断言在基线 HEAD 上确定性失败（已用干净 worktree
-        # 复跑对照，失败清单与本 PR 工作树逐条一致），与本单
-        # 202611260008/202611260009 无关。为不让新门禁长期红着合入，这里暂时只
-        # deselect 该三条唯一性断言（其余断言仍全量执行）；基线把上述历史撞号改号后
-        # 请删掉下面三个 --deselect，恢复 R1 全量覆盖。
+        # 纳入后 R1 版本号唯一 / R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结
+        # 四条不变量在 PR 上可直接复算。
         run: |
           python -m pytest -q tests/api/test_migration_track_guard.py \
-                            tests/arch/test_migration_version_integrity.py \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
-                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+                            tests/arch/test_migration_version_integrity.py
       - name: Bounded db_lock wait / hold watchdog / external-io gate regression (issue #4295)
         # PR #2205 第 2 轮复审 Required：本单 46 例新增回归此前只在本地跑过——`make lint`
         # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「等锁封顶 →
@@ -805,10 +790,6 @@ jobs:
         # tool_call_id 002），旧号会被版本表判「已执行」永久跳过、DDL 永不执行。
         # 本步把撞号守卫（静态 AST + 运行时注册表）与实际跑登记式迁移的用例纳入 CI，
         # 任何分支同步再撞 base 号直接在 PR 上变红，无需等到合入后线上 Unknown column。
-        # 第九轮复审 I4：与 #3751 step 口径对齐——基线自身仍有三组历史撞号
-        # （202611170031 / 202611170032 / 202611220005），R1 唯一性三条断言在基线 HEAD
-        # 上确定性失败，与本单无关；本步同样 deselect 这三条（其余断言全量执行），
-        # 基线改号后两处一起删。
         run: |
           python -m pytest -q tests/api/test_migration_track_guard.py \
                             tests/arch/test_migration_version_integrity.py \
@@ -816,10 +797,7 @@ jobs:
                             tests/api/test_issue4374_node_disk_columns_migration.py \
                             tests/runtime/test_issue_4366_agent_logs_append.py \
                             tests/runtime/test_issue_4446_release_guard_cross_issue.py \
-                            tests/runtime/test_issue_3819_tool_finish_attribution.py \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
-                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+                            tests/runtime/test_issue_3819_tool_finish_attribution.py
 
       - name: Cross-line merge result health regression (issue #4459)
         # PR #2332 QA 复审 Required：合并结果里 #4356 issue.stage 回填与 #4326 契约完整性
