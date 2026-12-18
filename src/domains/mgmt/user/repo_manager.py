@@ -399,6 +399,27 @@ def _audit_pat_scope_fallback(token, url: str, ok: bool, write: bool = False) ->
         log.debug(f"pat_403_fallback audit skipped: {e}")
 
 
+def _note_unmatched(token, text: str) -> None:
+    """记一次「403 但报文不像匿名」的未命中（同一令牌对象只记一次）。
+
+    这不是错误：真实权限拒绝就该不重试。计量它只为回答「回落是不是已经不生效了」——
+    上游改文案时，ok/failed 会掉到 0 而本序列上涨。
+    """
+    try:
+        if getattr(token, "_pat_fb_unmatched", False):
+            return
+        token._pat_fb_unmatched = True
+    except Exception:  # noqa: BLE001 - 只读令牌打不了标记时照常计量
+        pass
+    try:
+        from src.kernel.pat_fallback_metrics import record as _record
+        _record("unmatched")
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"pat_403_fallback unmatched metric skipped: {e}")
+    log.debug(f"pat_403_fallback_unmatched user={getattr(token, 'user_id', '') or '-'} "
+              f"excerpt={(text or '')[:120]!r}")
+
+
 def pat_403_fallback_token(token, status_code, message) -> str:
     """Issue #7347：上游 403 且本次凭据是「凭据域 PAT」→ 返回同一用户的备用令牌。
 
@@ -445,13 +466,16 @@ def pat_403_fallback_token(token, status_code, message) -> str:
     # 只认「这条令牌根本没被当作有权限的凭据」这一种 403 形态（上游把请求当匿名处理）。
     # 真实的仓库权限拒绝（需要维护者权限 / CH.xxx 业务码等）不重试——换令牌也不会过，
     # 只会多打一次上游并掩盖原始原因。
+    getter = getattr(token, "pat_fallback", None)
+    if not callable(getter):
+        return ""
     _low = text.lower()
     _signature = any(_hint in _low for _hint in _PAT_SCOPE_DENIED_HINTS) or (
         any(_hint in text for _hint in _PAT_SCOPE_DENIED_WEAK_HINTS) and "403" in text)
     if not _signature:
-        return ""
-    getter = getattr(token, "pat_fallback", None)
-    if not callable(getter):
+        # 403 + 是 PAT + 有备用令牌，但报文不像「匿名」→ 按真实权限拒绝处理，不重试。
+        # 单独计量：上游哪天改文案，ok/failed 会归零而这条会涨，判据漂移才看得见。
+        _note_unmatched(token, text)
         return ""
     try:
         alt = str(getter() or "")
@@ -477,9 +501,16 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
         return None
     _path = str(url).split("?", 1)[0]
     _is_write = str(method).upper() != "GET"
-    log.warning(f"pat_403_fallback_oauth method={method} path={_path} status=403 "
-                f"write={1 if _is_write else 0} "
-                f"reason=pat_without_repo_scope user={getattr(token, 'user_id', '') or '-'}")
+    # 一次逻辑请求（如一次全量翻页 = 多个上游请求）只留一条 WARNING、一行审计、
+    # 一个「受影响请求」计数；每次回落仍各记一个 attempt 计数。
+    _first = _mark_first_fallback(token)
+    _line = (f"pat_403_fallback_oauth method={method} path={_path} status=403 "
+             f"write={1 if _is_write else 0} "
+             f"reason=pat_without_repo_scope user={getattr(token, 'user_id', '') or '-'}")
+    if _first:
+        log.warning(_line)
+    else:
+        log.debug(_line + " repeat=1")
     try:
         _data = send(_alt)
     except Exception as _fe:  # noqa: BLE001 - 回落只为「救回成功」
@@ -489,8 +520,9 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
                     f"write={1 if _is_write else 0} "
                     f"err={type(_fe).__name__} status={getattr(_fe, 'status_code', '')} "
                     f"user={getattr(token, 'user_id', '') or '-'}")
-        _audit_pat_scope_fallback(token, url, ok=False, write=_is_write)
-        _record_fallback_metric(ok=False)
+        if _first:
+            _audit_pat_scope_fallback(token, url, ok=False, write=_is_write)
+        _record_fallback_metric(ok=False, first=_first)
         _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
                                  headers=getattr(resp, "headers", None))
         # 写请求的「可能已落地」：首个 403 确实表示未被受理，但重试用的是另一条凭据，
@@ -504,8 +536,9 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
             _orig.retry_error = type(_fe).__name__
             _orig.retry_status = _fe_status if _fe_status is not None else 0
         raise _orig
-    _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
-    _record_fallback_metric(ok=True)
+    if _first:
+        _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
+    _record_fallback_metric(ok=True, first=_first)
     # Issue #7347：救回来的同时把「本次用了备用凭据」带上去，端点据此给用户一次提示——
     # 否则静默兜底会让用户永远不知道要修那条 PAT。只记「谁」，仓库/平台由端点按自己的
     # owner/repo 补全（URL 里的 owner-only 形态拼不出可信 repo_key，见 _repo_key_from_api_url）。
@@ -517,11 +550,37 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
     return _data
 
 
-def _record_fallback_metric(ok: bool) -> None:
-    """回落结果 → Prometheus 计数（A13：静默兜底必须可观测；失败不阻断）。"""
+def _mark_first_fallback(token) -> bool:
+    """本次是否为该令牌对象上的第一次回落（决定日志/审计是否落）。
+
+    令牌对象 ≈ 一次调用链（`get_user_token_for` 每次取值新建，翻页循环里复用同一个），
+    所以这是「按逻辑请求去重」的可用近似；拿不到可写令牌时按「每次都记」处理，
+    宁可多一条日志也不吞信号。
+    """
+    try:
+        if getattr(token, "_pat_fb_logged", False):
+            return False
+        token._pat_fb_logged = True
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _record_fallback_metric(ok: bool, first: bool = True) -> None:
+    """回落结果 → Prometheus 计数（A13：静默兜底必须可观测；失败不阻断）。
+
+    两个口径同时记：
+      - attempt（`_record`）：每次 HTTP 回落 +1，用于诊断放大倍数；
+      - logical request（`_record_request`）：同一令牌对象只 +1，用于告警。
+    只挂 attempt 口径的告警会被翻页放大，阈值失去意义。
+    """
+    _outcome = "ok" if ok else "failed"
     try:
         from src.kernel.pat_fallback_metrics import record as _record
-        _record("ok" if ok else "failed")
+        _record(_outcome)
+        if first:
+            from src.kernel.pat_fallback_metrics import record_request as _record_request
+            _record_request(_outcome)
     except Exception as e:  # noqa: BLE001
         log.debug(f"pat_403_fallback metric skipped: {e}")
 

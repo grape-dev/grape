@@ -31,10 +31,20 @@ log = logging.getLogger(__name__)
 
 METRIC = "grape_pat_403_oauth_fallback_total"
 
+#: 逻辑请求口径：同一令牌对象（= 一次调用链，如一次全量翻页）最多 +1。
+#: 翻页会让 METRIC 按 HTTP 次数放大，告警必须挂这一条，否则「5 次/10m」会被
+#: 单个用户的 3 页评论凑满（业界把这叫 attempt amplification：attempt 与
+#: logical call 是两层指标，见 OpenTelemetry http.request.resend_count）。
+REQUEST_METRIC = "grape_pat_403_oauth_fallback_request_total"
+
 OUTCOME_OK = "ok"
 OUTCOME_FAILED = "failed"
+#: 403 + 令牌是 PAT + 有备用令牌，但上游报文不像「匿名」→ 不重试。
+#: 上游改文案时该序列会涨而 ok/failed 不动，是判据漂移的唯一信号。
+OUTCOME_UNMATCHED = "unmatched"
 
-OUTCOMES = (OUTCOME_OK, OUTCOME_FAILED)
+OUTCOMES = (OUTCOME_OK, OUTCOME_FAILED, OUTCOME_UNMATCHED)
+REQUEST_OUTCOMES = (OUTCOME_OK, OUTCOME_FAILED)
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -59,19 +69,23 @@ def install(registry: Any) -> bool:
                 ("outcome",),
                 registry=registry,
             )
+            request_counter = Counter(
+                REQUEST_METRIC,
+                "PAT 403 -> OAuth fallback per logical request (Issue #7347)",
+                ("outcome",),
+                registry=registry,
+            )
         except ValueError as e:
             # 同进程重复注册同名 collector（测试里多次 install 不同 registry 之外的场景）
             log.debug(f"pat_fallback_metrics: register skipped: {e}")
             return False
-        _INSTALLS.append({"registry": registry, "counter": counter})
+        _INSTALLS.append({"registry": registry, "counter": counter,
+                          "request_counter": request_counter})
         return True
 
 
-def record(outcome: str) -> bool:
-    """记一次回落尝试（ok/failed）。未 install 或取值非法时 no-op 返回 False。"""
-    _outcome = str(outcome or "").strip().lower()
-    if _outcome not in OUTCOMES:
-        return False
+def _inc(field: str, outcome: str) -> bool:
+    """把一次观测打到指定计数器；未 install 或取值非法时 no-op。"""
     with _LOCK:
         installs = list(_INSTALLS)
     if not installs:
@@ -79,8 +93,24 @@ def record(outcome: str) -> bool:
     _hit = False
     for inst in installs:
         try:
-            inst["counter"].labels(outcome=_outcome).inc()
+            inst[field].labels(outcome=outcome).inc()
             _hit = True
         except Exception as e:  # noqa: BLE001 - 指标失败绝不阻断业务
             log.debug(f"pat_fallback_metrics: record failed: {e}")
     return _hit
+
+
+def record(outcome: str) -> bool:
+    """记一次回落尝试（ok/failed/unmatched）。attempt 口径，一次 HTTP 回落 +1。"""
+    _outcome = str(outcome or "").strip().lower()
+    if _outcome not in OUTCOMES:
+        return False
+    return _inc("counter", _outcome)
+
+
+def record_request(outcome: str) -> bool:
+    """记一次「受影响的逻辑请求」（ok/failed）。同一令牌对象只应调一次。"""
+    _outcome = str(outcome or "").strip().lower()
+    if _outcome not in REQUEST_OUTCOMES:
+        return False
+    return _inc("request_counter", _outcome)

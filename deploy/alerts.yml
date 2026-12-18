@@ -1079,7 +1079,10 @@ groups:
       # 明细在 WARNING 日志与 credential_usage_log。
       - alert: GrapePatOauthFallbackFailing
         # <undecided: 需要一周回落失败率基线> 占位值 5 次/10m、for 5m
-        expr: increase(grape_pat_403_oauth_fallback_total{outcome="failed"}[10m]) >= 5
+        # 用 logical-request 口径（同一令牌对象最多 +1），不用 attempt 口径：
+        # 一次全量翻页 = 多个上游请求，attempt 计数会被翻页放大，5 次/10m 会被
+        # 单个用户的一次读评论凑满。放大倍数看 grape_pat_403_oauth_fallback_total。
+        expr: increase(grape_pat_403_oauth_fallback_request_total{outcome="failed"}[10m]) >= 5
         for: "5m"  # <undecided: 同上，随基线一并回填>
         labels:
           severity: info

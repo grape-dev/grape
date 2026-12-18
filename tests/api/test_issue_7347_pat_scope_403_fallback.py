@@ -591,3 +591,56 @@ def test_read_fallback_audits_as_read(monkeypatch):
     rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", _pat_token())
     assert [s["executor_context"] for s in seen] == ["vcs_proxy"]
 
+# ---------- ⑦ 指标/日志/审计按逻辑请求去重（attempt vs logical call） ----------
+
+def _metric_value(text: str, name: str, **labels) -> float:
+    for ln in text.splitlines():
+        if ln.startswith(name + "{"):
+            if all(f'{k}="{v}"' in ln for k, v in labels.items()):
+                return float(ln.rsplit(" ", 1)[1])
+    return 0.0
+
+
+def test_metrics_separate_attempts_from_logical_requests(monkeypatch):
+    """3 页各回落一次：attempt 记 3，logical request 记 1（告警必须挂后者）。"""
+    from prometheus_client import CollectorRegistry, generate_latest
+    from src.kernel import pat_fallback_metrics as pfm
+
+    reg = CollectorRegistry()
+    assert pfm.install(reg) is True
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})] * 3)
+    monkeypatch.setattr(rm, "_requests", fake)
+    tok = _pat_token()
+    for _ in range(3):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", tok)
+
+    text = generate_latest(reg).decode()
+    assert _metric_value(text, "grape_pat_403_oauth_fallback_total", outcome="ok") == 3
+    assert _metric_value(text, "grape_pat_403_oauth_fallback_request_total", outcome="ok") == 1
+
+
+def test_audit_and_warning_once_per_token(monkeypatch):
+    """同一令牌对象翻 3 页：审计只落 1 行（改前 3 行）。"""
+    seen = _capture_audit(monkeypatch)
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})] * 3)
+    monkeypatch.setattr(rm, "_requests", fake)
+    tok = _pat_token()
+    for _ in range(3):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", tok)
+    assert len(seen) == 1
+
+
+def test_unmatched_403_is_counted_but_not_retried(monkeypatch):
+    """403 + PAT + 有备用令牌，但报文不像匿名（真实权限拒绝）→ 不重试，只记 unmatched。"""
+    from src.kernel import pat_fallback_metrics as pfm
+    seen: list[str] = []
+    monkeypatch.setattr(pfm, "record", lambda outcome: seen.append(outcome))
+    body = '{"error_message":"当前用户需要仓库维护者级权限"}'
+    fake = _FakeRequests([_Resp(403, body)])
+    monkeypatch.setattr(rm, "_requests", fake)
+
+    with pytest.raises(UpstreamAPIError):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    assert len(fake.calls) == 1          # 没有多打上游
+    assert seen == ["unmatched"]
+

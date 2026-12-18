@@ -45,10 +45,18 @@ def record_notice(user_id) -> None:
 
 
 def _prune(now: float) -> None:
+    """先清过期，再按最旧淘汰——保证字典有硬上界。
+
+    只清过期项是不够的：TTL 窗口内活跃键超过上限时一个都删不掉，记忆会无界增长。
+    淘汰最旧只影响「谁先被重新提醒」，不改变「TTL 内不重复」的语义。
+    """
     if len(_seen) <= _SEEN_MAX:
         return
     for key, ts in list(_seen.items()):
         if now - ts >= NOTICE_TTL_SECONDS:
+            _seen.pop(key, None)
+    if len(_seen) > _SEEN_MAX:
+        for key, _ts in sorted(_seen.items(), key=lambda kv: kv[1])[: len(_seen) - _SEEN_MAX]:
             _seen.pop(key, None)
 
 

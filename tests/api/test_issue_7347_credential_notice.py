@@ -199,3 +199,12 @@ def test_issue_detail_untouched_without_fallback(monkeypatch):
 def test_issue_detail_non_dict_payload_untouched():
     assert api._attach_credential_notice([{"id": 1}], {"id": "u1"}, "gitcode", "o", "r") == [{"id": 1}]
 
+def test_seen_table_has_hard_bound():
+    """去重记忆必须有硬上界：TTL 内灌满上限也不许无界增长。"""
+    notice._clear_seen_for_tests()
+    cap = notice._SEEN_MAX
+    for i in range(cap + 500):
+        notice.record_notice(f"u{i}")
+        notice.take_notice(f"u{i}", "gitcode", f"gitcode:o/r{i}")
+    assert len(notice._seen) <= cap
+
