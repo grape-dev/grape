@@ -108,12 +108,44 @@ def get_db_backend() -> str:
         return "sqlite"
 
 
+def _unified_topology_hint() -> bool:
+    """判断当前部署是否是「统一 Schema 拓扑」（一台 MySQL 实例上三 schema）。
+
+    两个信号（任一命中即统一拓扑）：
+    1. 显式 ``GRAPE_DB_TOPOLOGY=unified``——部署方声明，优先级最高；
+    2. 主连接库名 ∈ SCHEMAS（``grape_mgmt`` / ``grape_runtime`` / ``grape_insight``）——
+       统一拓扑的连接库按 #699 设计就落在这三个 schema 上。
+
+    领域分库拓扑（一进程一库一实例，库名如 ``grape_dev_mgmt`` / ``grape_mgmt_db``）
+    两个信号都不命中——这类拓扑下限定名指向的 schema 在本实例上不存在，
+    schema mode 开启必然 1142/1049。
+    """
+    import os
+    topo = os.environ.get("GRAPE_DB_TOPOLOGY", "").strip().lower()
+    if topo in ("unified", "1", "true", "yes", "on"):
+        return True
+    if topo in ("split", "domain-split", "0", "false", "no", "off"):
+        return False
+    # 自动检测：主连接库名是否就是注册 schema 名
+    db_name = os.environ.get("DEVOPS_DB_NAME", "").strip()
+    return db_name in SCHEMAS
+
+
 def schema_mode_enabled() -> bool:
-    """分 Schema 灰度开关。
+    """分 Schema 灰度开关（拓扑感知默认）。
 
     显式 GRAPE_SCHEMA_MODE 优先（1/true/on/yes 开启，0/false/off/no 关闭）；
-    未设置时按后端取默认：MySQL 需要 schema 限定，默认开启；SQLite 单机默认关闭
-    （前缀模式下 DDL 建前缀表，裸表引用会找不到；单机前缀无隔离收益）。
+    未设置时按「后端 + 拓扑」取默认：
+    - SQLite 单机默认关闭（前缀模式下 DDL 建前缀表，裸表引用会找不到；
+      单机前缀无隔离收益）；
+    - MySQL 且为统一 Schema 拓扑（``GRAPE_DB_TOPOLOGY=unified`` 或主连接库名
+      ∈ SCHEMAS）默认开启；
+    - MySQL 但为领域分库拓扑（一进程一库一实例，库名不在 SCHEMAS——如
+      ``grape_dev_*`` / ``*_db`` 命名）默认**关闭**：限定名指向的 schema 在
+      本实例不存在，开启即启动崩溃（CREATE 1142，2026-12-18 dev 实弹复现：
+      ``grape_dev_mgmt`` 用户对不存在的 ``grape_mgmt.user_credentials``
+      无 CREATE 权）。分库环境要启用分 Schema 需显式
+      ``GRAPE_SCHEMA_MODE=1`` + ``GRAPE_DB_TOPOLOGY=unified`` 并完成库收敛。
     """
     import os
     raw = os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower()
@@ -121,7 +153,9 @@ def schema_mode_enabled() -> bool:
         return True
     if raw in ("0", "false", "off", "no"):
         return False
-    return get_db_backend() == "mysql"
+    if get_db_backend() != "mysql":
+        return False
+    return _unified_topology_hint()
 
 
 def table(schema: str, table_name: str) -> str:
