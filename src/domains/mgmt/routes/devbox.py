@@ -1,4 +1,4 @@
-﻿"""[DevBox 第四卡 12-02] AK/SK 自动换发沙箱凭据（设计：docs/devbox-docs/
+"""[DevBox 第四卡 12-02] AK/SK 自动换发沙箱凭据（设计：docs/devbox-docs/
 2026-12-01-添加设备接华为DevBox沙箱-AKSK换发APIKey设计.md §4.2/4.6）。
 
 链路：读 AK/SK（同 devstage 读法）→ 先查上限（每用户 1 枚，零 relay 调用）→
@@ -292,7 +292,7 @@ def devbox_credentials_install_status(user: dict = Depends(require_jwt_only)):
              "first to regenerate. Relay keys are rolled back (deleted) if any "
              "step after minting fails.")
 def create_devbox_credential(body: DevBoxAutoCredBody,
-                             user: dict = Depends(require_org_member_or_admin)):
+                             user: dict = Depends(require_jwt_only)):
     _relay_base()  # 404 门控（admin 未配置）
     ak, sk = _get_ak_sk(user)
     owner = user.get("username") or ""
