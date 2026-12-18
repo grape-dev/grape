@@ -8620,10 +8620,26 @@ def devops_session_runtime_id(repo_key: str, agent_type: str) -> str:
 # - 清理只删「过期且非本实例 holder」的行。
 
 
-def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
-    """抢 per-key 分布式锁（任意拓扑）。`now` 由调用方取一次（秒），保证同一次调用内时间一致。"""
+def _lock_store_state():
+    from src.domains.runtime import lock_store
+    return lock_store
+
+
+def _run_with_lock_store(op):
+    """锁原语执行 + 主库只读时切 worker 本地可写降级库（Issue #7422）。"""
+    lock_store = _lock_store_state()
+    try:
+        return op(_any_tx)
+    except Exception as exc:  # noqa: BLE001 - 仅只读库异常走降级，其余原样上抛
+        if not lock_store.is_readonly_error(exc):
+            raise
+        lock_store.mark_degraded(str(exc), exc.__class__.__name__)
+        return op(lock_store.fallback_tx)
+
+
+def _acquire_lock_via(tx_factory, lock_key: str, holder: str, ttl: int, now: int) -> bool:
     params = (lock_key, holder, now, now + ttl, now, now)
-    with _any_tx() as c:
+    with tx_factory() as c:
         try:
             c.execute(_any_sql("lock_insert"), params)
         except Exception as exc:  # noqa: BLE001 - 主键冲突=已有锁，属协议分支
@@ -8648,22 +8664,55 @@ def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> 
         return False
 
 
+def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
+    """抢 per-key 分布式锁（任意拓扑）。`now` 由调用方取一次（秒），保证同一次调用内时间一致。
+
+    Issue #7422：主锁库只读时降级到 worker 本地可写库（仍走本原语、同一套 SQL 协议），
+    降级事实由 ``distributed_lock_store_state()`` 暴露，调用方必须显式标记原因码。
+    """
+    return _run_with_lock_store(
+        lambda tx: _acquire_lock_via(tx, lock_key, holder, ttl, now))
+
+
+def _release_lock_via(tx_factory, lock_key: str, holder: str) -> int:
+    with tx_factory() as c:
+        cur = c.execute(_any_sql("lock_release"), (lock_key, holder))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
 def release_distributed_lock(lock_key: str, holder: str) -> int:
     """释放锁（只删自己 holder 的行），返回删除行数。"""
-    return exec_any("lock_release", (lock_key, holder))
+    return _run_with_lock_store(lambda tx: _release_lock_via(tx, lock_key, holder))
 
 
-def renew_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
-    """续期锁（只续自己的）：UPDATE 后 SELECT 验 holder，返回是否仍持有。"""
-    with _any_tx() as c:
+def _renew_lock_via(tx_factory, lock_key: str, holder: str, ttl: int, now: int) -> bool:
+    with tx_factory() as c:
         c.execute(_any_sql("lock_renew"), (now + ttl, now, lock_key, holder))
         row = c.execute(_any_sql("lock_holder"), (lock_key,)).fetchone()
         return bool(row and row[0] == holder)
 
 
+def renew_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
+    """续期锁（只续自己的）：UPDATE 后 SELECT 验 holder，返回是否仍持有。"""
+    return _run_with_lock_store(
+        lambda tx: _renew_lock_via(tx, lock_key, holder, ttl, now))
+
+
+def _cleanup_locks_via(tx_factory, now: int, holder: str) -> int:
+    with tx_factory() as c:
+        cur = c.execute(_any_sql("lock_cleanup"), (now, holder))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
 def cleanup_expired_distributed_locks(now: int, holder: str) -> int:
     """清理过期且非本实例持有的锁，返回删除行数（防表膨胀兜底）。"""
-    return exec_any("lock_cleanup", (now, holder))
+    return _run_with_lock_store(
+        lambda tx: _cleanup_locks_via(tx, now, holder))
+
+
+def distributed_lock_store_state() -> dict:
+    """分布式锁库降级状态：``{degraded, path, reason}``（Issue #7422）。"""
+    return _lock_store_state().degraded_state()
 
 
 def lock_lease_status_any(lock_key: str) -> tuple | None:
