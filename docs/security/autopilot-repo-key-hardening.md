@@ -33,8 +33,8 @@
 
 ### 第一阶段（本单，`:ro` 灰度）
 
-- **挂载**：仅 `grape-worker-server`（`GRAPE_PROCESS_ROLE=worker`）的 configs 挂载改为 `../configs:/app/configs:ro`；`grape-server`（server）、`grape-event-server`（event）、`grape-insight-server`（insight）维持读写，行为不变。
-- **entrypoint 分流**：`deploy/hosted/entrypoint.sh` 以 `GRAPE_PROCESS_ROLE` 为唯一角色信号；worker 跳过写 `/app/configs` 的全部引导（`mkdir`、`server-config.json`、模板同步、`GRAPE_CONFIG_RAW_BASE` 种子下载）；非法值显式报错退出，不以 try/except 或 `|| true` 静默。
+- **挂载**：三套编排（`deploy/docker-compose.yml`、`compose.yaml`、`compose.dev.yaml`）的 worker 服务 configs 挂载统一改为只读（`../configs:/app/configs:ro` / `grape-configs:/app/configs:ro` / `grape-dev-configs:/app/configs:ro`）；各编排的 server/event/insight 维持读写，行为不变。
+- **entrypoint 分流**：`deploy/hosted/entrypoint.sh` 以 `GRAPE_PROCESS_ROLE` 为唯一角色信号；worker 跳过写 `/app/configs` 的全部引导（`mkdir`、`server-config.json`、模板同步、`GRAPE_CONFIG_RAW_BASE` 种子下载）；非法值显式报错退出，不以 try/except 或 `|| true` 静默。`docker/entrypoint.sh` 把 `/app/configs` 可写校验收口到 `mgmt` 角色，worker 等其它角色不再因只读挂载触发 `exit 5`。
 - **迁移要求（单容器托管）**：`deploy/Dockerfile` 的单容器 CMD 是 `src.api.main:app`（全路由），镜像以 `ENV GRAPE_PROCESS_ROLE=single` 给出默认角色；角色缺失时 entrypoint 也按 `single` 处理，Railway 等只注入 `RAILWAY_PUBLIC_DOMAIN`/`SERVER_BASE_URL` 的部署升级后可直接启动。`single` 只决定托管引导写 configs（同 server 侧），不改 main:app 的域/DDL/契约归属：kernel 域判定判不出域（与未设角色一致），`openapi_merge` 仍按 legacy 合并四进程契约。四服务 compose 的每个 service 仍显式声明 server|event|worker|insight，不依赖该默认值。
 - **观察期目标**：确认 worker 运行时对 configs 只读，无写入依赖；`server-config.json` 与种子文件在 worker 侧缺省即可用（服务器侧生成、镜像内置）。
 
@@ -42,5 +42,5 @@
 
 - 完全摘除 worker 的 configs 挂载，改为镜像内只读烘焙或由 API 下发，使 worker 容器内不再存在平台凭据文件。
 - **前置遗留**：`.dockerignore` 第 38–42 行仍把 `configs/oauth-providers.json` 与 `configs/platforms/{gitcode,gitee,github,gitlab}.json` 作为白名单打入镜像，因此「worker 与凭据同盘」在**镜像层**尚未消失；第一阶段只收口挂载面，镜像内只读烘焙 / API 下发归本阶段。
-- **拓扑边界（待维护者拍板）**：本单的 `:ro` 只落在 `deploy/docker-compose.yml`；`compose.yaml` 与 `compose.dev.yaml` 的 worker 仍以读写方式挂载 `grape-configs:/app/configs`，且 `docker/entrypoint.sh` 把 `/app/configs` 不可写判为致命 `exit 5`。若要纳入同一收口，须先按角色放宽该可写校验，再改两处挂载并同步文档；否则应显式认定不属本单并登记后续单，避免直接照搬 `:ro` 导致生产 worker 启动失败。
+- **遗留**：`.dockerignore` 第 38–42 行仍把 `configs/oauth-providers.json` 与 `configs/platforms/{gitcode,gitee,github,gitlab}.json` 作为白名单打入镜像，因此「worker 与凭据同盘」在**镜像层**尚未消失；第一阶段只收口挂载面与 entrypoint 角色门禁，镜像内只读烘焙 / API 下发归本阶段。
 - 独立 uid 与 `_build_acp_envs` / token 注入不在 C5 阶段一、二范围（4b 与第三阶段另单）。

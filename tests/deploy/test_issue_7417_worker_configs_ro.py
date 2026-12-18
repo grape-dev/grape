@@ -1,9 +1,11 @@
 """Issue #7417（C5 灰度阶段一）：worker 容器 configs 只读 + entrypoint 角色分流。
 
-平台凭据目录曾与 agent 执行环境同盘可写，worker 侧一次 cat 即得平台凭据。R2 只把
-worker 的 configs 挂载收窄为只读，R3 让 entrypoint 按 `GRAPE_PROCESS_ROLE` 跳过 worker
-的 configs 写盘（`mkdir`/`server-config.json`/模板同步/种子下载）。两处漏一处都会让只读
-挂载在启动期或运行期炸掉，所以同时钉住编排与脚本行为。
+平台凭据目录曾与 agent 执行环境同盘可写，worker 侧一次 cat 即得平台凭据。R2 把三套编排
+（`deploy/docker-compose.yml`、`compose.yaml`、`compose.dev.yaml`）的 worker configs 挂载
+收窄为只读，R3 让 entrypoint 按 `GRAPE_PROCESS_ROLE` 跳过 worker 的 configs 写盘
+（`mkdir`/`server-config.json`/模板同步/种子下载），`docker/entrypoint.sh` 的 `/app/configs`
+可写校验也按角色只保留在 `mgmt`。任一处漏改都会让只读挂载在启动期或运行期炸掉，所以同时
+钉住编排与脚本行为。
 
 entrypoint 用例把 configs/examples/data/HOME 全部指向临时目录后真实执行脚本；worker 路径
 一旦写入 configs 就会落在临时目录而被断言捕获。
