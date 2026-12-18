@@ -83,6 +83,14 @@ body{margin:0;display:flex;align-items:center;justify-content:center;height:100v
     result.state = params.get('state') || '';
     result.external_login = params.get('external_login') || '';
     result.external_name = params.get('external_name') || '';
+  } else if (params.get('verify_token')) {
+    // Issue #6300：申请内测弹窗的「自动回填」——凭据经 postMessage 回父窗口
+    // （不落 URL 历史，父窗口 sessionStorage 暂存），弹窗自动关闭。
+    result.action = 'verify';
+    result.success = true;
+    result.verify_token = params.get('verify_token') || '';
+    result.provider = params.get('verify_provider') || '';
+    result.external_login = params.get('verify_login') || '';  // params.get 已解码一层（后端单次编码），不再 safeDecode 二次解
   } else if (deleteOauthState) {
     result.action = 'delete';
     result.success = true;

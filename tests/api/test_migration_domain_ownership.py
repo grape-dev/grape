@@ -302,3 +302,27 @@ def test_prechecks_do_not_treat_ownership_inference_as_proof():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+def test_run_domain_migrations_honors_skip_db_init(monkeypatch):
+    """蓝实例置位时既不建台账也不跑迁移；未置位时照常进入本域迁移路径。"""
+    calls = []
+    monkeypatch.setattr(db_setup, "_ensure_migrations_ledger", lambda *a, **k: calls.append("ledger"))
+    monkeypatch.setattr(db_setup, "_run_migrations_with_conn", lambda *a, **k: calls.append("migrations"))
+    monkeypatch.setattr(db_setup, "_ensure_migration_session_lock_timeout", lambda *a, **k: None)
+    monkeypatch.setattr(db_setup, "_run_with_migrate_lock", lambda fn, *a, **k: fn())
+    monkeypatch.setattr(db_setup, "verify_migration_targets", lambda *a, **k: None)
+    monkeypatch.setattr(db_setup, "_warn_missing_migration_owner_if_multi_db", lambda *a, **k: None)
+    monkeypatch.setattr(db_setup, "_process_role", lambda: "event")
+    monkeypatch.setenv("GRAPE_DOMAIN_LIB", "1")
+    monkeypatch.setenv("GRAPE_MIGRATION_OWNER", "runtime")
+    db_setup.register_migration("299901010999", "t-skip-guard", "safe", lambda: None, domains=("runtime",))
+    try:
+        monkeypatch.setenv("GRAPE_SKIP_DB_INIT", "1")
+        db_setup.run_domain_migrations()
+        assert calls == []
+
+        monkeypatch.delenv("GRAPE_SKIP_DB_INIT", raising=False)
+        db_setup.run_domain_migrations()
+        assert calls[:1] == ["ledger"]
+    finally:
+        db_setup._MIGRATIONS[:] = [m for m in db_setup._MIGRATIONS if m.version != "299901010999"]

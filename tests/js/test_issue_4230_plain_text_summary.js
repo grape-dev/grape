@@ -93,7 +93,8 @@ function ok(cond, name) {
   ok(en.no_description === 'No description', '英文词条存在')
 
   const detail = fs.readFileSync(DETAIL, 'utf8')
-  ok(/\{\{\s*detail\.market_description \|\| detail\.description \|\| ''\s*\}\}/.test(detail), '详情页保持原有纯文本渲染（回归不变）')
+  ok(/sceneSummary\(fullSummary\.value, 90\)/.test(detail), '详情摘要改用书面化摘要工具（Issue #6780）')
+  ok(!/\{\{\s*detail\.market_description \|\| detail\.description \|\| ''\s*\}\}/.test(detail), '详情页不再直接插值原始 Markdown 字段')
 
   console.log('test_issue_4230_plain_text_summary: ' + pass + ' checks passed')
 })().catch((e) => {

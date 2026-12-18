@@ -65,6 +65,9 @@
           <a :class="{ act: view === 'gcred' }" @click="showGcred"
             ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
           >
+          <a :class="{ act: view === 'broker' }" @click="showBroker"
+            ><span class="ic">🔀</span><span>{{ t('nav.broker') }}</span></a
+          >
           <div class="grp">{{ t('nav.user_management') }}</div>
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
             ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
@@ -112,6 +115,7 @@
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
             <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
+            <b v-else-if="view === 'broker'">{{ t('broker.title') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
             <div class="search-wrap">
@@ -263,6 +267,101 @@
             </table>
             <p v-else class="admv-gcred-empty">{{ t('ih.list_empty') }}</p>
           </div>
+        </div>
+        <div v-if="view === 'broker'" class="ct admv-broker">
+          <p class="admv-broker-tip">{{ t('broker.tip') }}</p>
+
+          <div class="card">
+            <div class="card-h">
+              <h2>{{ t('broker.mode_title') }}<span class="tag">{{ t('broker.mode_tag') }}</span></h2>
+            </div>
+            <div class="admv-broker-modes">
+              <label
+                v-for="m in brokerModeOptions"
+                :key="m"
+                class="admv-broker-mode"
+                :class="{ act: brokerForm.mode === m }"
+              >
+                <input v-model="brokerForm.mode" type="radio" :value="m" />
+                <b>{{ t('broker.mode_' + m) }}</b>
+                <span>{{ t('broker.mode_' + m + '_hint') }}</span>
+              </label>
+            </div>
+            <div v-if="brokerForm.mode === 'external'" class="admv-broker-url">
+              <label>{{ t('broker.entry_lbl') }}</label>
+              <div class="admv-broker-entry">
+                <input
+                  v-model="brokerForm.broker_url"
+                  class="ipt"
+                  :placeholder="t('broker.url_ph')"
+                  @keydown.enter="saveBroker"
+                />
+                <input
+                  v-model="brokerForm.dataplane_path"
+                  class="ipt admv-broker-entry-path"
+                  :placeholder="t('broker.path_ph')"
+                  @keydown.enter="saveBroker"
+                />
+              </div>
+              <p class="admv-broker-hint">{{ t('broker.entry_hint') }}</p>
+              <p class="admv-broker-hint">
+                {{ t('broker.entry_preview') }}
+                <b>{{ (brokerForm.broker_url || '—') + (brokerForm.dataplane_path || '/llm-gw') }}</b>
+              </p>
+            </div>
+            <div class="admv-broker-actions">
+              <button class="btn" :disabled="brokerBusy || !brokerDirty" @click="saveBroker">
+                {{ t('broker.save') }}
+              </button>
+              <button
+                v-if="brokerForm.mode === 'external'"
+                class="btn btn-o"
+                :disabled="brokerBusy"
+                @click="probeBroker"
+              >
+                {{ t('broker.probe') }}
+              </button>
+              <button class="btn btn-o" :disabled="brokerBusy" @click="loadBroker">
+                {{ t('broker.reload') }}
+              </button>
+              <span v-if="brokerErr" class="admv-broker-err">{{ brokerErr }}</span>
+            </div>
+            <p v-if="brokerForm.mode === 'external'" class="admv-broker-hint">{{ t('broker.probe_draft_hint') }}</p>
+            <p
+              v-if="brokerProbe"
+              class="admv-broker-probe"
+              :class="{ ok: brokerProbe.ok }"
+            >
+              <b>{{ brokerProbe.ok ? t('broker.probe_ok') : t('broker.probe_fail') }}</b>
+              <span v-if="brokerProbe.url"> · {{ brokerProbe.url }}</span>
+              <span v-if="brokerProbe.status != null"> · HTTP {{ brokerProbe.status }}</span>
+              <span v-if="brokerProbe.reason"> · {{ brokerProbe.reason }}</span>
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <h2>{{ t('broker.status_title') }}</h2>
+            </div>
+            <div class="admv-broker-kv">
+              <div><span>{{ t('broker.kv_effective_mode') }}</span><b>{{ broker.mode ? t('broker.mode_' + broker.mode) : '—' }}</b></div>
+              <div><span>{{ t('broker.kv_url') }}</span><b>{{ savedFullEntry || '—' }}</b></div>
+              <div><span>{{ t('broker.kv_version') }}</span><b>{{ broker.version || 0 }}</b></div>
+              <div><span>{{ t('broker.kv_updated_by') }}</span><b>{{ broker.updated_by || '—' }}</b></div>
+              <div><span>{{ t('broker.kv_updated_at') }}</span><b>{{ broker.updated_at || '—' }}</b></div>
+              <div>
+                <span>{{ t('broker.kv_secret') }}</span>
+                <b :class="broker.secret_configured ? 'ok' : 'bad'">
+                  {{ broker.secret_configured ? t('broker.secret_yes') : t('broker.secret_no') }}
+                </b>
+              </div>
+              <div><span>{{ t('broker.kv_cache') }}</span><b>{{ broker.cache_ttl_seconds || 0 }}s</b></div>
+            </div>
+            <p v-if="broker.missing_table" class="admv-broker-err">{{ t('broker.warn_missing_table') }}</p>
+            <p v-else-if="broker.missing_row" class="admv-broker-err">{{ t('broker.warn_missing_row') }}</p>
+
+          </div>
+
         </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
@@ -673,7 +772,7 @@ function isPwdTooShort(p) {
 // migrated from legacy/js/admin.js. This page does NOT live in the app.js shell —
 // it is its own document (admin.html) with its own I18N namespace "admin.*".
 // Behavior-equivalent migration, no visual upgrades (visual debt tracked separately).
-import { reactive, ref, computed } from 'vue'
+import { reactive, ref, computed, watch } from 'vue'
 import AdminChannels from './AdminChannels.vue'
 import AdminPlatforms from './AdminPlatforms.vue'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
@@ -991,6 +1090,142 @@ function revokeGcred(r) {
       loadGcredList()
     })
     .catch((e) => { gcredErr.value = errMsg(e) })
+}
+
+// ---------- llm broker mode (阶段 1 P4) ----------
+// 形态的唯一权威是后端单行表（/api/admin/llm-broker），不是 env：
+// 这里只负责展示与提交，不在前端缓存任何"当前形态"判断。
+const brokerModeOptions = ['off', 'embedded', 'external']
+const broker = ref({})
+const brokerForm = reactive({ mode: 'embedded', broker_url: '', dataplane_path: '' })
+const brokerBusy = ref(false)
+const brokerErr = ref('')
+const brokerProbe = ref(null)
+const brokerLoaded = ref(false)
+// 生效状态卡的完整入口 = 已保存 origin + 已保存前缀（与签票链同源；不吃表单草稿——
+// 配置页保存后生效，状态卡只反映已落库的事实）
+// 生效状态卡的入口行（三态按已保存 mode）：
+// external → 已保存 origin+前缀（完整 URL）；embedded → 「每任务派生」的示意模式
+// （入口=任务自身 server_url + /api/llm-proxy/，非全局值，写不了具体 URL）；
+// off → 不转发。
+const savedFullEntry = computed(() => {
+  const b = broker.value || {}
+  const m = b.mode
+  if (m === 'off') return t('broker.entry_off')
+  if (m === 'embedded') return t('broker.entry_embedded')
+  const origin = (b.broker_url || '').trim()
+  if (!origin) return ''
+  const p = (b.dataplane_path || '').trim()
+  return origin.replace(/\/+$/, '') + (p || '/llm-gw')
+})
+
+const brokerDirty = computed(() => {
+  if (!brokerLoaded.value) return false
+  const cur = broker.value || {}
+  const modeChanged = brokerForm.mode !== (cur.mode || '')
+  const urlChanged =
+    brokerForm.mode === 'external' &&
+    brokerForm.broker_url.trim() !== (cur.broker_url || '')
+  const pathChanged =
+    brokerForm.mode === 'external' &&
+    brokerForm.dataplane_path.trim() !== (cur.dataplane_path || '')
+  return modeChanged || urlChanged || pathChanged
+})
+// 本块讲的是"这台机器上那个进程"，与形态无关；用状态标签回答"现在有没有在用"
+
+function showBroker() {
+  view.value = 'broker'
+  brokerProbe.value = null
+  brokerErr.value = ''
+  loadBroker()
+}
+
+// 探测结果只属于它被点击时那一刻的配置视图：切换形态（off/embedded 下探测
+// 无意义）或重新载入配置时，旧结果清掉，不留过期/不相关的红绿提示
+watch(() => brokerForm.mode, () => { brokerProbe.value = null })
+
+function loadBroker() {
+  brokerProbe.value = null
+  brokerErr.value = ''
+  api('/llm-broker')
+    .then((d) => {
+      broker.value = d || {}
+      brokerForm.mode = d.mode || 'embedded'
+      brokerForm.broker_url = d.broker_url || ''
+      brokerForm.dataplane_path = d.dataplane_path || ''
+      brokerLoaded.value = true
+    })
+    .catch((e) => {
+      brokerLoaded.value = false
+      brokerErr.value = errMsg(e)
+    })
+}
+
+function saveBroker() {
+  if (brokerBusy.value) return
+  const mode = brokerForm.mode
+  const url = brokerForm.broker_url.trim()
+  // 客户端只做"明显不合法"的拦截；真正校验仍在后端（唯一权威）
+  if (mode === 'external' && !/^https?:\/\//.test(url)) {
+    brokerErr.value = t('broker.err_url')
+    return
+  }
+  // 路径校验前移到置位之前：置位后再早退不会经过 .finally 复位，
+  // 保存/探测/重载按钮会永久 disabled。
+  const path = brokerForm.dataplane_path.trim()
+  if (mode === 'external' && path && !/^\/[A-Za-z0-9-]{1,32}$/.test(path)) {
+    brokerErr.value = t('broker.err_path')
+    return
+  }
+  brokerBusy.value = true
+  brokerErr.value = ''
+  api('/llm-broker', {
+    method: 'PUT',
+    body: {
+      mode,
+      // 非 external 传当前表单值（而非空串）——库保留 origin：从 external 切到
+      // embedded/off 再切回来时，origin 还在表单里，保存不用重填（后端对
+      // 非 external 的 broker_url 只规整存储不校验必填，空值才清空）
+      broker_url: mode === 'external' ? url : (brokerForm.broker_url.trim() || ''),
+      dataplane_path: mode === 'external' ? path : '',
+    },
+  })
+    .then((d) => {
+      const s = (d && d.settings) || {}
+      broker.value = Object.assign({}, broker.value, s)
+      brokerForm.mode = s.mode || mode
+      brokerForm.broker_url = s.broker_url || ''
+      brokerForm.dataplane_path = s.dataplane_path || ''
+      toast(t('broker.save_ok'), true)
+      loadBroker()
+    })
+    .catch((e) => {
+      brokerErr.value = errMsg(e)
+    })
+    .finally(() => {
+      brokerBusy.value = false
+    })
+}
+
+function probeBroker() {
+  if (brokerBusy.value) return
+  brokerBusy.value = true
+  brokerErr.value = ''
+  brokerProbe.value = null
+  // 探表单草稿（未保存的新配置）——先验通再保存，避免坏配置落生效行
+  const draft = brokerForm.mode === 'external'
+    ? { broker_url: brokerForm.broker_url.trim(), dataplane_path: brokerForm.dataplane_path.trim() }
+    : {}
+  api('/llm-broker/probe', { method: 'POST', body: draft })
+    .then((d) => {
+      brokerProbe.value = d || {}
+    })
+    .catch((e) => {
+      brokerErr.value = errMsg(e)
+    })
+    .finally(() => {
+      brokerBusy.value = false
+    })
 }
 
 function issueGcred() {
@@ -2278,4 +2513,42 @@ if (getToken()) {
 .admv-ih-toggle { cursor: pointer; text-decoration: underline dotted; }
 .admv-ih-toggle.off { color: var(--t3, #9ca3af); }
 .admv-gcred-empty { font-size: 13px; color: var(--t2, #86868b); margin: 0; }
+
+/* ===== LLM Broker 形态（阶段 1）===== */
+.admv-broker-tip { font-size: 13px; color: var(--t2, #86868b); margin: 0 0 18px; line-height: 1.6; }
+.admv-broker .card { margin-bottom: 18px; }
+.admv-broker-modes { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.admv-broker-mode {
+  flex: 1 1 200px; display: flex; flex-direction: column; gap: 4px;
+  padding: 12px 14px; border: 1px solid var(--auth-border, rgba(0,0,0,.1));
+  border-radius: 10px; cursor: pointer; transition: border-color .15s, background .15s;
+}
+.admv-broker-mode input { position: absolute; opacity: 0; pointer-events: none; }
+.admv-broker-mode b { font-size: 13.5px; }
+.admv-broker-mode span { font-size: 12px; color: var(--t2, #86868b); line-height: 1.5; }
+.admv-broker-mode.act {
+  border-color: var(--a, #2563eb); background: var(--auth-bg-surface, rgba(37,99,235,.05));
+}
+.admv-broker-url { margin-top: 14px; }
+.admv-broker-url label { display: block; font-size: 12px; color: var(--t2, #86868b); margin-bottom: 6px; }
+.admv-broker-url .ipt { width: 100%; }
+.admv-broker-entry { display: flex; gap: 8px; }
+.admv-broker-entry .ipt:first-child { flex: 1 1 auto; }
+.admv-broker-entry-path { flex: 0 0 120px; width: 120px; }
+.admv-broker-hint { font-size: 12px; color: var(--t2, #86868b); margin: 8px 0 0; line-height: 1.6; }
+.admv-broker-actions { display: flex; gap: 10px; align-items: center; margin-top: 18px; flex-wrap: wrap; }
+.admv-broker-err { font-size: 13px; color: var(--r, #dc2828); }
+.admv-broker-probe {
+  margin: 14px 0 0; padding: 10px 12px; border-radius: 8px; font-size: 13px;
+  background: rgba(220,40,40,.08); color: var(--r, #dc2828); word-break: break-all;
+}
+.admv-broker-probe.ok { background: rgba(22,163,74,.1); color: var(--g, #16a34a); }
+.admv-broker-kv { display: grid; grid-template-columns: 1fr; gap: 0 22px; }
+.admv-broker-sub { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--t-line, #e5e7eb); }
+.admv-broker-subh { display: flex; align-items: center; gap: 8px; margin: 14px 0 8px; font-size: 13px; }
+.admv-broker-kv > div { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding: 6px 0; border-bottom: 1px dashed var(--auth-border, rgba(0,0,0,.08)); }
+.admv-broker-kv span { color: var(--t2, #86868b); }
+.admv-broker-kv b { font-weight: 600; word-break: break-all; text-align: right; }
+.admv-broker-kv b.ok { color: var(--g, #16a34a); }
+.admv-broker-kv b.bad { color: var(--r, #dc2828); }
 </style>

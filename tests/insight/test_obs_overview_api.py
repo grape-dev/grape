@@ -271,3 +271,43 @@ def test_route_maps_out_of_scope_to_404_and_returns_json():
     finally:
         app.dependency_overrides.pop(require_org_member, None)
         _reset(uid)
+
+def test_issue_6742_build_overview_stale_reason(monkeypatch):
+    """Issue #6742：rollup 回退 live 时，写歧义把 stale 归到 event_write_failure。
+
+    走 build_overview 真实出口，而不是只测 helper——helper 通不保证 total 字段
+    真的落到 charts 上。
+    """
+    import src.domains.insight.observability.metric_rollup as mr
+    from src.kernel.gsb import metrics as gm
+
+    uid = 4242
+    _reset(uid)
+    _grant_repo(uid, "gitcode:org/mine")
+    user = {"id": uid, "username": "u4242", "org_id": 0}
+    monkeypatch.setattr(mr, "overview_trends", lambda *a, **k: None)
+
+    monkeypatch.setattr(gm, "write_ambiguous_snapshot",
+                        lambda window_seconds=None: {"total": 3, "instances": 2,
+                                                     "by_instance": {"a": 2, "b": 1}})
+    got = ov.build_overview(user, range_str="24h")
+    assert got["charts"]["source"] == "live"
+    assert got["charts"]["stale_reason"] == "event_write_failure"
+
+    monkeypatch.setattr(gm, "write_ambiguous_snapshot",
+                        lambda window_seconds=None: {"total": 0, "instances": 0,
+                                                     "by_instance": {}})
+    got = ov.build_overview(user, range_str="24h")
+    assert got["charts"]["stale_reason"] == "rollup_lag"
+    _reset(uid)
+
+
+def test_issue_6742_empty_scope_is_not_stale(monkeypatch):
+    """可见仓库为空是正常空结果，不能标 stale（否则空页面也报滞后）。"""
+    import src.domains.insight.observability.metric_rollup as mr
+
+    monkeypatch.setattr(mr, "overview_trends", lambda *a, **k: None)
+    user = {"id": 987654, "username": "nobody", "org_id": 0}
+    got = ov.build_overview(user, range_str="24h")
+    assert got["scope"]["repos"] == 0
+    assert "stale_reason" not in got["charts"]

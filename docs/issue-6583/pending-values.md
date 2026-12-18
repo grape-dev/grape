@@ -93,6 +93,74 @@
   （过深采集开销增大且高层进程名无归因价值，过浅漏掉升级/调度层信号）>。
   当前 8 为临时工作值。
 
+## MR !3729 B2 新增数值（Issue #6466）
+
+- `_SAMPLE_TTL_SECONDS = 900`（`src/domains/runtime/engine/child_activity.py`，
+  子进程活动采样缓存 TTL，无 env 覆盖，改值须发版）：
+  <undecided: 需要任务子进程活动采样结果在任务期内的有效时长实测来收敛 TTL
+  （过短→频繁全量 /proc 扫描开销，过长→陈旧快照误判活跃）>。
+  当前 900 为临时工作值。
+
+- `_SAMPLE_INTERVAL_SECONDS = 0.2`（同上文件，首次观测短间隔重采样等待，
+  env `CHILD_ACTIVITY_SAMPLE_SECONDS` 可覆盖）：
+  <undecided: 需要子进程 CPU tick 在短间隔内的增量分布实测来收敛采样间隔
+  （过短→tick 增量低于时钟分辨率误判无活动，过长→阻塞停摆判定线程）>。
+  当前 0.2 为临时工作值。
+
+- `_CACHE` 上限 4096（同上文件，子进程采样缓存的最大条目数，无 env 覆盖，
+  改值须发版）：
+  <undecided: 需要单任务子进程数与缓存键基数峰值测量来收敛上限
+  （过小→高频任务反复全量扫描，过大→缓存长期占用内存）>。
+  当前 4096 为临时工作值（2^12 常规档位）。
+
+## MR !3729 第 2 轮 B2 新增数值（既有常量五源补齐）
+
+- `_PID_START_SKEW_SECONDS = 120.0`（`src/domains/runtime/engine/run_engine_status.py`，
+  引擎存活判定 PID 时钟偏差阈值，无 env 覆盖，改值须发版）：
+  <undecided: 需要同一主机 PID 复用间隔与时钟抖动分布实测来收敛阈值
+  （过小→正常抖动误判引擎失联触发误重派，过大→pid 复用新进程误判存活漏掉重派）>。
+  当前 120.0 为临时工作值。
+
+- `_SUMMARY_MIN_BYTES = 64 * 1024`（`src/domains/runtime/engine/resource_stack.py`，
+  Issue #6260 摘要生成最小输出大小，无 env 覆盖，改值须发版）：
+  <undecided: 需要后台命令输出大小分布与关键行位置实测来收敛阈值
+  （过小→频繁摘要扫描开销，过大→小输出漏掉关键行）>。
+  当前 64KiB 为临时工作值。
+
+- `_SUMMARY_SCAN_BYTES = 256 * 1024`（同上文件，Issue #6260 摘要扫描窗口上限，
+  无 env 覆盖，改值须发版）：
+  <undecided: 需要后台命令输出尾部关键行分布实测来收敛窗口
+  （过小→关键行在扫描窗口外被漏掉，过大→单次扫描 IO 开销增大）>。
+  当前 256KiB 为临时工作值。
+
+- `_FOLD_LOCAL_SCAN_LIMIT = 200`（`src/domains/runtime/pr_issue_auto_close.py`，
+  Issue #2075 折叠候选本地反查上限，无 env 覆盖，改值须发版）：
+  窗口口径：SQL 内先按 `folded-into` 过滤再 `ORDER BY issue_number LIMIT`，上限只
+  作用于已命中行，非折叠行不挤占窗口；仅在单仓折叠候选本身超上限时截断并记 warning。
+  <undecided: 需要每仓折叠候选基数与反查耗时实测来收敛上限
+  （过小→候选漏检，过大→merge 事件扫描放大）>。
+  当前 200 为临时工作值。
+
+## MR !4023 B2 新增数值（Issue #6939/#6909）
+
+- `summarize_unresolved_required(max_len=300)`（`src/api/qa_gate.py`，
+  函数参数可覆盖，无 env 覆盖，改值须发版）：
+  <undecided: 需要 QA 结论含未闭环 Critical/Required 项数与句长分布实测来收敛
+  截断长度（过短→摘要截断丢关键必修项，过长→派发上下文膨胀）>。
+  当前 300 为临时工作值。
+
+- `LINKED_WORKTREES_REASON_MAX_CHARS = 300`（`src/domains/runtime/engine/transient_retry.py`，
+  LINKED_WORKTREES_INJECT_FAILED 诊断条目的 reason 存储截断长度，无 env 覆盖，改值须发版）：
+  <undecided: 需要 LINKED_WORKTREES_INJECT_FAILED 原因文本长度分布 P99 与排障实际
+  读取长度实测来收敛截断长度（过短→关键归因被截断，过长→agent_tasks.errors 单条膨胀）>。
+  当前 300 为临时工作值。
+
+- `_QA_CLOSED_BRIDGE_PAT` 上限 `{0,240}?`（`src/api/qa_gate.py`，
+  闭环承接语中间文本最大匹配字符数，无 env 覆盖，改值须发版）：
+  <undecided: 需要闭环承接语长度分布测量（含 commit subject 字数 P99）来收敛上限
+  （过短→含完整 commit subject 的合法闭环句被截断漏判 fail，过长→跨失败信号首字符误吞）>。
+  当前 240 为临时工作值（覆盖 git commit subject 常规上限 72 + 中文描述冗余）。
+
 ## 五源注释对照
 
 每条待决策数值在代码定义处均带五源注释块，结构为：

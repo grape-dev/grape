@@ -367,6 +367,7 @@ def test_invalid_target_rejected(client):
 
 
 def test_non_admin_forbidden(client):
+    """#3832：矩阵 create=allow(own_org)——成员可建批次，非成员仍不得建。"""
     api, state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -374,7 +375,9 @@ def test_non_admin_forbidden(client):
 
     assert add_org_member(org_id, MEMBER_UID, "member")
     state["role_uid"] = MEMBER_UID
+    assert _create(api, org_id, [TARGET_A]).status_code == 201
 
+    state["role_uid"] = OTHER_UID
     resp = _create(api, org_id, [TARGET_A])
     assert resp.status_code == 403, resp.text
     assert resp.json()["detail"]["error_code"] == "PERMISSION_DENIED"
@@ -1671,6 +1674,63 @@ def test_unexecutable_target_scene_falls_back_to_repo_default(client, monkeypatc
     assert calls[0]["scene_id"] == SCENE_A
 
 
+def test_list_dispatches_filters_by_source_repo():
+    """同一组织需求编号在多个关联仓库并存时，派发详情必须按来源仓库收敛。
+
+    需求详情按「当前 issue 编号 + 当前仓库」取批次；只按编号过滤会把另一仓库
+    的批次串到本仓需求上（Issue #6879）。
+    """
+    from src.domains.mgmt import org_dispatch
+
+    org_id = _seed_org()
+    other_repo = "gitcode:issue2112/svc-b"
+    cross_platform_repo = "github:issue2112/svc-a"
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_org_dispatch "
+            "(id, org_id, org_issue_number, org_repo_key, status, plan_json) "
+            "VALUES ('disp-repo-a', ?, ?, ?, 'completed', '{}')",
+            (str(org_id), str(ORG_ISSUE), TARGET_A),
+        )
+        c.execute(
+            "INSERT INTO grape_t_org_dispatch "
+            "(id, org_id, org_issue_number, org_repo_key, status, plan_json) "
+            "VALUES ('disp-repo-b', ?, ?, ?, 'completed', '{}')",
+            (str(org_id), str(ORG_ISSUE), other_repo),
+        )
+        c.execute(
+            "INSERT INTO grape_t_org_dispatch "
+            "(id, org_id, org_issue_number, org_repo_key, status, plan_json) "
+            "VALUES ('disp-repo-cross', ?, ?, ?, 'completed', '{}')",
+            (str(org_id), str(ORG_ISSUE), cross_platform_repo),
+        )
+        db.commit()
+
+    scoped_a = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE, org_repo_key=TARGET_A)
+    assert [i["id"] for i in scoped_a["items"]] == ["disp-repo-a"]
+
+    scoped_b = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE, org_repo_key=other_repo)
+    assert [i["id"] for i in scoped_b["items"]] == ["disp-repo-b"]
+
+    # 过滤走 repo_key_casefold：大小写/前缀写法差异不得过滤成 0 条（静默丢弃有效批次）。
+    mixed_case = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE,
+        org_repo_key="GitCode:Issue2112/Svc-A")
+    assert [i["id"] for i in mixed_case["items"]] == ["disp-repo-a"]
+
+    # 跨平台同名仓（owner/repo 相同、provider 不同）不得互相放行。
+    github_same_name = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE, org_repo_key=cross_platform_repo)
+    assert [i["id"] for i in github_same_name["items"]] == ["disp-repo-cross"]
+
+    unscoped = org_dispatch.list_dispatches(org_id, org_issue_number=ORG_ISSUE)
+    assert {i["id"] for i in unscoped["items"]} == {
+        "disp-repo-a", "disp-repo-b", "disp-repo-cross"}
+
+
 def test_lookup_org_issue_prefers_org_repo(monkeypatch):
     """关联仓库与组织仓库存在同名 issue_number 时，必须命中组织仓库。"""
     from src.domains.mgmt import org_dispatch
@@ -2100,7 +2160,8 @@ def test_needs_review_target_advances_to_completed_after_human_confirm(client, m
     d = api.get(f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
     assert d["targets"][0]["status"] == "completed", d
     assert d["status"] == "completed", d
-    assert _org_issue_status() == "pending_review"
+    # 全部 target completed 即确定收口，不再让人工点第二次确认。
+    assert _org_issue_status() == "completed"
 
 
 
@@ -2164,3 +2225,39 @@ def test_org_dispatch_skips_terminal_sre_without_copying_scene():
         "issue_done", issue_status="failed", stage="qa",
         task_status="failed", merged=False, sre_skipped=True)
     assert status == "", status
+
+
+def test_org_entry_scene_is_never_a_target_pipeline(monkeypatch):
+    """组织入口场景挂在组织仓库上，下派目标不能拿它当编码线。"""
+    from src.domains.mgmt import org_dispatch_scene
+
+    monkeypatch.setattr(org_dispatch_scene, "get_scenes",
+                        lambda repo_key="": [{"id": "custom-org-1",
+                                              "scene_type": "org"}])
+    monkeypatch.setattr(org_dispatch_scene, "get_repo_scene",
+                        lambda repo_key: "custom-org-1")
+    monkeypatch.setattr(org_dispatch_scene, "scene_exists_in_repo",
+                        lambda scene_id, repo_key: True)
+
+    resolved = org_dispatch_scene.resolve_target_scene_detail("gitcode:a/b")
+    assert resolved["scene_id"] == ""
+    assert any("org entry scene" in w for w in resolved["warnings"])
+
+
+def test_sre_failure_is_reported_but_never_blocks_closure():
+    """SRE 失败只回显结论，父需求收口仍 completed。"""
+    from src.domains.mgmt import org_dispatch
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="failed", merged=False, sre_skipped=True,
+        sre_status="failed")
+    assert status == "completed"
+    assert error.startswith("sre_failed:")
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="completed", merged=False, sre_skipped=True,
+        sre_status="completed")
+    assert status == "completed"
+    assert error == ""

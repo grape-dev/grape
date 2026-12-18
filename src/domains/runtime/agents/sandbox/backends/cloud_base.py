@@ -222,10 +222,15 @@ class CloudSandboxBase:
 
 
     def _report_state(self, *, state: str, last_refresh_at: str = "", agent_installed: int | None = None):
+        """上报台账状态；返回上报通道的结论（``{"skipped": bool, "state": str}``，可缺省）。
+
+        上报通道自己持台账读：进程内 reporter 先读后写，HTTP 端点在同一把锁内读-拒；
+        本类只把结论交回调用方，不重复读台账。
+        """
         if self._state_reporter is None:
-            return
+            return None
         try:
-            self._state_reporter(
+            return self._state_reporter(
                 state=state,
                 sandbox_id=self._sandbox_id or "",
                 issue_id=self.issue_id,
@@ -237,6 +242,7 @@ class CloudSandboxBase:
             )
         except Exception as e:
             log.warning(f"[{self.provider_name}] _report_state failed: {e}")
+            return None
 
     def _post_create_hook(self) -> None:
         pass
@@ -287,7 +293,10 @@ class CloudSandboxBase:
 
     @property
     def capabilities(self) -> set[Capability]:
-        return {Capability.STREAMING_STDOUT, Capability.INTERACTIVE_STDIN}
+        # INTERACTIVE_STDIN 由实现方声明：本类不实现命令通道 stdin（``send_stdin``
+        # 直接抛 NotImplementedError），在这里乐观声明会让未覆写本属性的后端在
+        # prompt 交付时被判定「有 stdin」，正文交出去后静默丢失。
+        return {Capability.STREAMING_STDOUT}
 
     @property
     def credential_mode(self) -> CredentialMode:
@@ -421,6 +430,17 @@ class CloudSandboxBase:
 
     def refresh(self, duration: int = 300) -> None:
         self._do_refresh(duration)
+        # 续租即活性信号：孤儿判据的第一条腿是台账 ``last_refresh_at``，而它此前只在
+        # 创建/状态迁移时写一次——不在这里回写，双条件会退化成「执行消息静默」单条件，
+        # 长静默的真实在跑任务被误回收（REQ-D03）。
+        # 上报只推进 live 行（端点/进程内 reporter 各自读台账后拒绝非 live），被拒即本轮
+        # 续租信号作废：台账已被判死（kill_failed 等）的行不得被续租写回 running（CS7-10）。
+        # ``agent_installed=1`` 不可省：上报端点无条件覆盖该列，缺省经
+        # ``agent_installed or 0`` 会每轮把建箱后写下的 1 抹成 0（CS3-08）。
+        _res = self._report_state(state="running", agent_installed=1)
+        if isinstance(_res, dict) and _res.get("skipped"):
+            log.warning(f"[{self.provider_name}] renewal report abandoned for "
+                        f"{self._sandbox_id or '-'}: ledger state={_res.get('state') or '-'}")
 
     def kill(self) -> bool:
         result = self._do_kill()

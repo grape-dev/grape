@@ -861,6 +861,28 @@ def _remap_spec(pairs: list[tuple[str, str, int, int]], dry_run: bool = False) -
 
 # ── DDL ────────────────────────────────────────────────────────────────
 
+def _need_migration() -> bool:
+    """是否有待迁移的历史数据。
+
+    迁移读 user_accounts：没有这张表就没有可迁的数据，没有 migrated=0 的行就没有
+    待迁的用户。两种情形都无事可做，继续跑只会输出误导性的阶段日志。
+    migrated 列缺失（从未迁移过的旧库）时视为全部待迁移。
+
+    探测失败向上抛出，不退化成"无待迁数据"：库不可读与确实没有待迁行是两种结论，
+    前者必须让调用方失败并把原因写进错误，否则历史用户数据会被静默漏迁。
+    """
+    from src.kernel.ddl_safety import table_exists, table_columns
+    with db_lock:
+        c = db.cursor()
+        if not table_exists(c, "user_accounts"):
+            return False
+        if "migrated" not in table_columns(c, "user_accounts"):
+            return True
+        c.execute("SELECT 1 FROM user_accounts WHERE username != 'default' "
+                  "AND (migrated = 0 OR migrated IS NULL) LIMIT 1")
+        return c.fetchone() is not None
+
+
 def _ensure_migrated_column():
     """确保 user_accounts 表有 migrated 列（幂等）。"""
     with db_lock:
@@ -969,6 +991,11 @@ def run_migration(dry_run: bool = False, force: bool = False,
     服务启动不做存量数据改写，避免无人监督下改动归属）。
     """
     log.info(f"D32 migration: user_accounts → grape_accounts (dry_run={dry_run}, force={force})")
+
+    # force=True 要求重跑全部行，不能因当前无待迁行而跳过。
+    if not force and not _need_migration():
+        log.info("D32 migration: 无待迁移数据，跳过")
+        return {}
 
     _ensure_migrated_column()
 

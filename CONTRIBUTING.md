@@ -213,7 +213,12 @@ CI 会在每次 MR push 自动执行：lint + 单测 + 覆盖率门槛 + 构建�
 
 ## 9. 每日构建与发版节奏
 
-### 9.1 每天 15:00：构建与同步
+### 9.1 契约版本号策略
+
+- 预发布 a/b 不入基线（默认写盘口拒绝）；rc 允许随演进线入基线（`formal_only` 通道拒绝一切预发布）。
+- 冻结发布快照（`contracts/released/`，如 2.2.0.json / 2.3.0.json）只随正式转正落盘，不高于当时基线；水位以快照集内 `info.version` 最大值 + `src/api/contract_versioning.py::PRODUCTION_VERSION` 对账（单一事实源口径，见 §9.4）。
+
+### 9.1b 每天 15:00：构建与同步
 
 1. **`daily` → `main`**：由 `grape_bot` 强推（`main` 内容与前一天验证过的最新 `daily` 一致），不经过 PR。
 2. **`main` → GitHub `main`**：同步到 GitHub，作为外部开发者与周版本发布的唯一来源。

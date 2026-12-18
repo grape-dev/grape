@@ -123,7 +123,10 @@ def test_merge_success_regression(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
     r = _merge(_client)
     assert r.status_code == 200
-    assert r.json() == {"merged": True, "sha": "deadbeef"}
+    body = r.json()
+    # Issue #7171：合入响应追加 landed_sha 等对账字段，原有的 merged/sha 不变。
+    assert body["merged"] is True and body["sha"] == "deadbeef"
+    assert body["landed_sha"] == "deadbeef"
 
 
 # ===================== provider 层 _req 结构化异常 =====================

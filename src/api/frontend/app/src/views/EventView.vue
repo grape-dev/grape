@@ -446,11 +446,11 @@
 
     <!-- ═══ 清空对话气泡确认 ═══ -->
     <Teleport to="body">
-      <div v-if="clearConv.open" class="chat-del-overlay" @click.self="clearConv.open = false">
-        <div class="chat-del-pop" :style="clearConv.pos">
+      <div v-if="clearConv.open" class="chat-del-overlay" @click.self="closeClearConv">
+        <div class="chat-del-pop" :class="{ show: clearConv.show }" :style="clearConv.pos">
           <div class="chat-del-title">{{ t('clear_conv_confirm') }}</div>
           <div class="chat-del-btns">
-            <button class="chat-del-cancel" @click="clearConv.open = false">
+            <button class="chat-del-cancel" @click="closeClearConv">
               {{ tc('cancel') }}
             </button>
             <button class="chat-del-ok" @click="doClearConv">{{ tc('confirm') }}</button>
@@ -461,13 +461,13 @@
 
     <!-- ═══ project 级知识删除二次确认 ═══ -->
     <Teleport to="body">
-      <div v-if="projectDel.open" class="chat-del-overlay" @click.self="projectDel.open = false">
-        <div class="chat-del-pop ev__centerpop">
+      <div v-if="projectDel.open" class="chat-del-overlay" @click.self="closeProjectDel">
+        <div class="chat-del-pop ev__centerpop" :class="{ show: projectDel.show }">
           <div class="chat-del-title" style="color: var(--r)">
             {{ t('knowledge_delete_confirm_project') }}
           </div>
           <div class="chat-del-btns">
-            <button class="chat-del-cancel" @click="projectDel.open = false">
+            <button class="chat-del-cancel" @click="closeProjectDel">
               {{ tc('cancel') }}
             </button>
             <button class="chat-del-ok" @click="confirmProjectDelete">{{ tc('confirm') }}</button>
@@ -496,6 +496,7 @@ import {
   stageLabel,
   stageIndexOf,
 } from '../lib/stage-meta.js'
+import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
 
 const G = globalThis
 
@@ -605,10 +606,9 @@ const DEFAULTS = {
   fail_engine: '执行引擎',
   fail_legacy_hint: '该事件为历史事件，未记录结构化失败原因；可查看下方处理记录与日志排查。',
   fail_actions: '建议操作',
-  fail_retryable_hint: '该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。',
-  fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。',
-  btn_fail_retry: '重试',
-  btn_contact_human: '联系人工',
+  fail_retryable_hint: '该失败为上游瞬时抖动（可重试），可在状态行点「重新派发」后再执行，无需修改代码或凭据。',
+  fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效；请点「一键反馈」上报，会连同任务与引擎上下文一并提交。',
+  btn_contact_human: '一键反馈',
   log_copy: '复制',
   log_copy_title: '复制日志',
   log_copied: '已复制',
@@ -1073,14 +1073,10 @@ const failReasonText = computed(() => {
       esc(t('fail_legacy_hint')) +
       '</div>'
   }
-  const retryLabel =
-    fi && fi.retryable === true ? t('btn_redispatch') : t('btn_fail_retry')
   html +=
     '<div style="margin-top:8px"><b>' +
     esc(t('fail_actions')) +
-    '：</b> <button class="bt bt-o bt-s" data-ev-act="failretry">' +
-    esc(retryLabel) +
-    '</button> <button class="bt bt-o bt-s" style="margin-left:4px" data-ev-act="failfeedback">' +
+    '：</b> <button class="bt bt-o bt-s" data-ev-act="failfeedback">' +
     esc(t('btn_contact_human')) +
     '</button></div>'
   html += '</div>'
@@ -1211,7 +1207,6 @@ function onInfoClick(ev) {
   else if (act === 'tasklog') openTaskLog(data.value.task.task_id, 'seq#' + data.value.seq)
   else if (act === 'inlinelog') openInlineLog(data.value.seq, 'seq#' + data.value.seq)
   else if (act === 'failtoggle') failExpanded.value = !failExpanded.value // Issue #494：失败原因展开/收起
-  else if (act === 'failretry') ((redispatch.open = true), (redispatch.seq = data.value.seq))
   else if (act === 'failfeedback') openFeedback()
 }
 // ── 折叠区块 ──
@@ -1687,16 +1682,35 @@ function toggleConvFullscreen() {
 }
 
 // 清空对话
-const clearConv = reactive({ open: false, pos: {} })
+const clearConv = reactive({ open: false, show: false, ready: false, pos: {} })
+let clearConvReadyTimer = 0
 function askClearConv(ev) {
   clearConv.pos = {
     left: Math.min(ev.clientX, G.window.innerWidth - 240) + 'px',
     top: Math.min(ev.clientY + 10, G.window.innerHeight - 140) + 'px',
   }
   clearConv.open = true
+  clearConv.show = false
+  clearConv.ready = false
+  clearTimeout(clearConvReadyTimer)
+  nextTick(function () {
+    G.window.requestAnimationFrame(function () {
+      clearConv.show = true
+      clearConvReadyTimer = setTimeout(function () {
+        clearConv.ready = true
+      }, POPOVER_READY_DELAY_MS)
+    })
+  })
+}
+function closeClearConv() {
+  clearTimeout(clearConvReadyTimer)
+  clearConv.open = false
+  clearConv.show = false
+  clearConv.ready = false
 }
 function doClearConv() {
-  clearConv.open = false
+  if (!clearConv.ready) return
+  closeClearConv()
   const seq = data.value.seq
   G.API.del('/events/' + seq + '/chat')
     .then(function (d) {
@@ -1719,14 +1733,36 @@ function showKnowledgeDetail(scope) {
   knowledgeModal.scope = scope
   knowledgeModal.open = true
 }
-const projectDel = reactive({ open: false, scope: '' })
+const projectDel = reactive({ open: false, show: false, ready: false, scope: '' })
+let projectDelReadyTimer = 0
 function quickDeleteKnowledge(scope) {
-  if (scope === 'project') projectDel.open = true
-  else deleteKnowledge(scope)
+  if (scope === 'project') {
+    projectDel.scope = scope
+    projectDel.open = true
+    projectDel.show = false
+    projectDel.ready = false
+    clearTimeout(projectDelReadyTimer)
+    nextTick(function () {
+      G.window.requestAnimationFrame(function () {
+        projectDel.show = true
+        projectDelReadyTimer = setTimeout(function () {
+          projectDel.ready = true
+        }, POPOVER_READY_DELAY_MS)
+      })
+    })
+  } else deleteKnowledge(scope)
+}
+function closeProjectDel() {
+  clearTimeout(projectDelReadyTimer)
+  projectDel.open = false
+  projectDel.show = false
+  projectDel.ready = false
 }
 function confirmProjectDelete() {
-  projectDel.open = false
-  deleteKnowledge(projectDel.scope)
+  if (!projectDel.ready) return
+  const scope = projectDel.scope
+  closeProjectDel()
+  deleteKnowledge(scope)
 }
 function deleteKnowledge(scope) {
   knowledgeModal.open = false
@@ -2554,6 +2590,8 @@ onBeforeUnmount(function () {
   if (convStreamAbort) convStreamAbort.abort()
   stopConvPoll()
   stopConvProgress()
+  clearTimeout(clearConvReadyTimer)
+  clearTimeout(projectDelReadyTimer)
 })
 
 onMounted(function () {
@@ -2718,7 +2756,7 @@ onMounted(function () {
 }
 .ev-arrow {
   font-size: 10px;
-  transition: transform 0.2s;
+  transition: transform var(--popover-ready-delay);
   display: inline-block;
 }
 .ev__arrowOpen {
@@ -3229,6 +3267,5 @@ onMounted(function () {
 .ev__centerpop {
   left: 50% !important;
   top: 50% !important;
-  transform: translate(-50%, -50%);
 }
 </style>

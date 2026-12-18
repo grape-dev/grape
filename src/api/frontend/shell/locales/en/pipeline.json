@@ -18,7 +18,6 @@
   "status_done": "Done",
   "status_in_progress": "In Progress",
   "status_failed": "Failed",
-  "status_failed_passed": "Passed (failed earlier)",
   "status_pending": "Pending",
   "agent_vod": "VOD",
   "agent_issue": "Issue",

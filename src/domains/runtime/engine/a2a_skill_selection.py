@@ -1,10 +1,25 @@
 from __future__ import annotations
 
+import os
 import re
 
 ORIGIN_EXPLICIT = "explicit"
 ORIGIN_CONTEXT_NAMED = "context_named"
 ORIGIN_BOUND = "bound"
+
+# 交办正文只承载业务描述（这一单要改/要看哪个技能、变更卡点名的目标技能、引用的
+# 文档路径），把它当下一棒的技能来源等于让自由文本决定绑定：正文提到谁就绑谁，
+# 而下一棒真正该跑什么由场景节点决定。Issue #6233 引入的正文点名在真实链路里只
+# 命中过自身验收，其余命中都是「变更卡点了别的技能」这类误读，随后落成
+# 节点名 + 别的技能 id 的错档任务（Issue #887 门禁拒执行）。因此默认关闭正文点名，
+# 指定技能一律走 payload.skill / payload.skill_id（origin=explicit，由 #6820 校验错档）。
+CONTEXT_NAMED_ENV = "GRAPE_A2A_CONTEXT_NAMED_SKILL"
+_TRUTHY = ("1", "true", "yes", "on", "y")
+
+
+def context_named_enabled() -> bool:
+    """正文点名技能是否生效（默认关闭，仅在复盘旧行为时打开）。"""
+    return str(os.environ.get(CONTEXT_NAMED_ENV, "") or "").strip().lower() in _TRUTHY
 
 _SKILL_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{2,}")
 _NAMED_MARKER_RE = re.compile(
@@ -154,7 +169,13 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
             res = resolve_skill_dispatch(
                 name, skill_id, repo_key=repo_key, user_id=_uid,
                 allow_user=_allow_user)
-        except Exception:
+        except Exception as _re:
+            # Issue #6820 A：显式/点名技能路径曾吞掉所有解析异常，把 name 与 skill_id
+            # 错档原样下发。绑定的 name/id 分属不同技能是不可恢复的派发错误，必须
+            # 上抛，由 A2A 入口按可重试拒绝处理，不能降级入队。
+            from src.domains.mgmt.user.db import SkillDispatchBindingError
+            if isinstance(_re, SkillDispatchBindingError):
+                raise
             res = {}
         out_name = _norm(res.get("skill_name")) or name
         out_id = int(res.get("skill_id") or skill_id or 0)
@@ -166,7 +187,17 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
                 "origin": ORIGIN_EXPLICIT,
                 "reason": "explicit_skill_field",
             }
-    named = context_named_skill(context, repo_key)
+    if context_named_enabled():
+        named = context_named_skill(context, repo_key)
+    else:
+        # 关闭时不做活跃名解析（不为一句提示付一次 DB 查询），只按标记正则留痕，
+        # 让「正文点了技能却没生效」在事件日志里可查。
+        named = ""
+        if _NAMED_MARKER_RE.search(_norm(context)):
+            from src.kernel.config import log  # noqa: PLC0415
+            log.info(f"A2A: handoff context mentions a skill target but "
+                     f"{CONTEXT_NAMED_ENV}=off; keeping node binding "
+                     f"(payload.skill/skill_id still honoured)")
     if named:
         try:
             from src.domains.mgmt.public import resolve_skill_dispatch
@@ -192,7 +223,11 @@ def apply_target_skill(payload, context, repo_key: str, skill_name: str = "",
                        skill_origin: str = "") -> tuple[str, int, str, str]:
     try:
         result = select_target_skill(payload, context, repo_key)
-    except Exception:
+    except Exception as _ae:
+        # Issue #6820 A：select 已对错档上抛，这里不能再吞回调用方旧绑定。
+        from src.domains.mgmt.user.db import SkillDispatchBindingError
+        if isinstance(_ae, SkillDispatchBindingError):
+            raise
         return skill_name, int(skill_id or 0), skill_path, skill_origin
     if result.get("skill_name") or result.get("skill_id"):
         _name = _norm(result.get("skill_name")) or ""

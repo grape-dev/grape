@@ -47,8 +47,15 @@ def test_im_module_db_is_runtime_owner(mod):
 
 
 @pytest.mark.parametrize("mod", _im_modules(), ids=lambda m: m.__name__.rsplit(".", 1)[-1])
-def test_im_module_lock_is_runtime_owner_lock(mod):
-    assert mod.db_lock is owner_lock("runtime")
+def test_im_module_lock_matches_runtime_connection_topology(mod):
+    """锁与连接同源：连接回落进程库（单库/无 DSN）时共用 session_manager.db_lock，
+    走 runtime 自有连接（三库）时才是 owner_lock("runtime")。"""
+    from src.kernel import session_manager
+    from src.kernel.owner_db import _resolves_to_process_db
+
+    expected = (session_manager.db_lock if _resolves_to_process_db("runtime")
+                else owner_lock("runtime"))
+    assert mod.db_lock is expected
 
 
 def test_every_im_module_with_module_level_db_is_runtime_bound():

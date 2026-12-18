@@ -434,10 +434,12 @@ async def start_mgmt_tasks(app) -> dict:
                             purge_stale_comment_dispatch_guards,
                             purge_stale_event_guards,
                             purge_stale_pr_review_dedupe_guards,
+                            purge_stale_pr_review_dedupe_keys,
                         )
                         await asyncio.to_thread(purge_stale_event_guards)
                         await asyncio.to_thread(purge_stale_comment_dispatch_guards)
                         await asyncio.to_thread(purge_stale_pr_review_dedupe_guards)
+                        await asyncio.to_thread(purge_stale_pr_review_dedupe_keys)
                 except Exception as e:
                     log.warning(f"Session token purge failed: {e}")
 
@@ -1000,6 +1002,8 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     # 业务指标聚合（P1-2）：60s 追赶式补齐分钟/小时桶；每小时顺带清一次留存
     try:
         from src.domains.insight.observability import metric_rollup as _obs_mrollup
+        from src.domains.insight.observability import broker_ctrl_audit as _broker_audit
+        from src.domains.runtime import llm_broker_revocations as _revocations
         from src.domains.insight.observability import llm_usage as _obs_llm_usage
         from src.domains.insight.observability import loops as _obs_loops
 
@@ -1019,6 +1023,18 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                         if _ar.get("archived"):
                             log.info(f"Observability usage archive: {_ar}")
                         _obs_loops.beat("obs_usage_archive")
+                        # llm-broker 控制面审计表保留期清理（A7：诊断面非计费，超期直删）
+
+                        try:
+                            await asyncio.to_thread(_broker_audit.purge_old_rows)
+                        except Exception as _pe:
+                            log.warning(f"broker ctrl audit purge failed: {_pe}")
+                        # 吊销名单同轮清理（A7）：行龄超票据最长生命周期即无判读意义，
+                        # 只防单调增长。runtime 域走 db_pair。
+                        try:
+                            await asyncio.to_thread(_revocations.purge_old_rows)
+                        except Exception as _pe2:
+                            log.warning(f"broker revocations purge failed: {_pe2}")
                     _obs_loops.beat("obs_rollup")
                 except Exception as e:
                     _obs_loops.fail("obs_rollup", e)

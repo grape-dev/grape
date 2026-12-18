@@ -126,6 +126,17 @@
               </button>
             </div>
           </div>
+          <span v-if="filterActive" class="isk-filter-chip">
+            <span class="isk-filter-chip-txt" :title="filterSummary">{{ filterSummary }}</span>
+            <button
+              class="isk-filter-chip-x"
+              :title="t('filter_clear')"
+              @click="clearAllFilters"
+            >
+              ✕
+            </button>
+          </span>
+          <div style="flex: 1"></div>
           <div class="isk-viewtabs isk-layout-tabs">
             <button v-for="mode in ['board', 'list']" :key="mode" type="button" :class="{ on: taskView === mode }" :aria-pressed="taskView === mode" @click="switchTaskView(mode)">
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -326,19 +337,19 @@
           </button>
           <h1 class="isk-dp-title">{{ detailView.title || '' }}</h1>
           <div class="isk-dp-actions">
-            <button class="tsk-btn tsk-btn-ghost" @click="openPrLink(detailView)">查看 PR ↗</button>
+            <button class="tsk-btn tsk-btn-ghost" @click="openPrLink(detailView)">{{ td('pr_detail.view_pr') }} ↗</button>
             <button class="tsk-btn tsk-btn-ghost" @click="G.app.nav('event', detailView.pr_seq)">
-              事件详情
+              {{ td('pr_detail.event_detail') }}
             </button>
             <button class="tsk-btn tsk-btn-primary" @click="openPrInterveneModal(detailView)">
-              介入解决
+              {{ td('pr_detail.intervene') }}
             </button>
           </div>
         </div>
         <div class="isk-card">
-          <div class="isk-card-tt">PR 审查</div>
+          <div class="isk-card-tt">{{ td('pr_detail.pr_review') }}</div>
           <div class="isk-row">
-            <span>状态</span><b :style="{ color: prStatus.color }">{{ prStatus.text }}</b>
+            <span>{{ td('pr_detail.status') }}</span><b :style="{ color: prStatus.color }">{{ prStatus.text }}</b>
           </div>
           <div class="isk-row">
             <span>PR</span
@@ -349,20 +360,20 @@
             >
           </div>
           <div class="isk-row">
-            <span>仓库</span><b>{{ bareRepo(detailView.repo_key) }}</b>
+            <span>{{ td('pr_detail.repo') }}</span><b>{{ repoLabel(detailView.repo_key) }}</b>
           </div>
           <div class="isk-row">
-            <span>创建人</span><b :title="detailView.creator || ''">{{ displayPerson(detailView.creator, detailView.creator_nickname) }}</b>
+            <span>{{ td('pr_detail.creator') }}</span><b :title="detailView.creator || ''">{{ displayPerson(detailView.creator, detailView.creator_nickname) }}</b>
           </div>
           <div class="isk-row">
-            <span>触发时间</span><b>{{ fmtLocal(detailView.created_at).substring(0, 16) }}</b>
+            <span>{{ td('pr_detail.trigger_time') }}</span><b>{{ fmtLocal(detailView.created_at).substring(0, 16) }}</b>
           </div>
           <div class="isk-row isk-row-last">
-            <span>事件数</span><b>{{ detailView.events_count || 0 }}</b>
+            <span>{{ td('pr_detail.event_count') }}</span><b>{{ detailView.events_count || 0 }}</b>
           </div>
         </div>
         <div class="isk-card">
-          <div class="isk-card-tt">QA 审查结果</div>
+          <div class="isk-card-tt">{{ td('pr_detail.qa_review_result') }}</div>
           <template v-if="!prQaHtml">{{ tc('loading') }}...</template>
           <template v-else><div v-html="prQaHtml"></div></template>
         </div>
@@ -516,6 +527,10 @@
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('dispatch.personal_hint') }}</div>
         </div>
+        <div v-else-if="dispatchEligible && !dispatchDetails.length" class="isk-card isk-dispatch-card">
+          <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+          <div class="isk-muted">{{ t('dispatch.no_records') }}</div>
+        </div>
         <div v-else-if="dispatchDetails.length" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div
@@ -576,7 +591,7 @@
               </div>
               <div v-if="tgt.error" class="isk-dispatch-row">
                 <span></span>
-                <span class="isk-dispatch-error">{{ tgt.error }}</span>
+                <span class="isk-dispatch-error">{{ dispatchTargetError(tgt) }}</span>
               </div>
             </div>
           </div>
@@ -677,8 +692,150 @@
               {{ td('cross_pipeline.assignee_hint') }}
             </div>
           </template>
-          <!-- 创建/复制/PR介入 -->
-          <template v-else>
+          <!-- PR 介入：诊断 → 动作选择 → 建单/处置 -->
+          <template v-if="modal.mode === 'pr'">
+            <div class="isk-modal-meta">
+              {{ 'PR' }}<b>#{{ modal.task ? modal.task.issue_number : '' }}</b>
+            </div>
+            <div v-if="modal.prDiagLoading" class="isk-fld-hint">{{ td('pr_intervention.loading_diag') }}</div>
+            <div v-else-if="modal.prDiagError" class="isk-scene-warn">
+              ⚠️ {{ modal.prDiagError }}
+              <a @click="loadPrDiagnosis(modal.task)">{{ td('retry') }}</a>
+            </div>
+            <template v-else-if="modal.prDiag">
+              <div class="isk-card isk-pr-diag">
+                <div class="isk-card-tt">{{ td('pr_intervention.diag_title') }}</div>
+                <div class="isk-row">
+                  <span>{{ td('pr_intervention.facts') }}</span><b>{{ prDiagFactSummary() }}</b>
+                </div>
+                <div class="isk-row">
+                  <span>{{ td('pr_intervention.suggestion') }}</span><b>{{ prDiagSuggestion() }}</b>
+                </div>
+                <div class="isk-row">
+                  <span>{{ td('pr_intervention.failure_reason') }}</span
+                  ><b class="isk-pr-wrap">{{
+                    (modal.prDiag.facts && modal.prDiag.facts.failure_reason) || td('pr_intervention.unknown')
+                  }}</b>
+                </div>
+                <div class="isk-row">
+                  <span>{{ td('pr_intervention.scene') }}</span
+                  ><b>{{
+                    (modal.prDiag.facts && (modal.prDiag.facts.scene_name || modal.prDiag.facts.scene_id)) ||
+                    td('pr_intervention.unknown')
+                  }}</b>
+                </div>
+                <div v-if="modal.prDiag.unknown && modal.prDiag.unknown.length" class="isk-row">
+                  <span>{{ td('pr_intervention.unknown_items') }}</span
+                  ><b>{{ (modal.prDiag.unknown || []).map(unknownLabel).join('、') }}</b>
+                </div>
+                <div
+                  v-if="modal.prDiag.facts && modal.prDiag.facts.existing_intervention_issue"
+                  class="isk-row"
+                >
+                  <span>{{ td('pr_intervention.intervention_issue') }}</span>
+                  <b>
+                    <a class="isk-link" @click="openExistingIntervention"
+                      >#{{ modal.prDiag.facts.existing_intervention_issue }} ↗</a
+                    >
+                  </b>
+                </div>
+                <div class="isk-row isk-row-last">
+                  <span>{{ td('pr_intervention.evidence') }}</span>
+                  <b>
+                    <a v-if="modal.prDiag.pr_url" class="isk-link" :href="modal.prDiag.pr_url" target="_blank" rel="noopener">PR ↗</a>
+                    <a class="isk-link" style="margin-left: 8px" @click="openPrDiagEvidence">{{ td('pr_intervention.original_event') }} ↗</a>
+                  </b>
+                </div>
+              </div>
+              <div
+                v-if="
+                  (modal.prStage === 'create' || modal.prStage === 'dispose') &&
+                  modal.prDiag.failure_events &&
+                  modal.prDiag.failure_events.length
+                "
+                class="isk-fld"
+              >
+                <label>
+                  <span class="isk-fld-lbl">{{ td('pr_intervention.failure_round') }}</span>
+                  <select v-model.number="modal.prEventSeq" @change="onPrEventChange">
+                    <option
+                      v-for="ev in modal.prDiag.failure_events"
+                      :key="ev.seq"
+                      :value="ev.seq"
+                    >
+                      {{ fmtLocal(ev.created_at).substring(0, 16) }} ·
+                      {{ ev.title || td('pr_intervention.failure_event_prefix') + ev.seq }}{{ ev.disposed ? td('pr_intervention.disposed_tag') : '' }}
+                    </option>
+                  </select>
+                </label>
+              </div>
+              <div v-if="modal.prStage === 'actions'" class="isk-pr-actions">
+                <button
+                  v-for="a in modal.prDiag.suggestions || []"
+                  :key="a.action"
+                  class="isk-pr-action"
+                  :class="{ 'is-blocked': a.blocked }"
+                  :disabled="a.blocked"
+                  @click="choosePrAction(a)"
+                >
+                  <b>{{ td('pr_intervention.action_' + a.action) }}</b>
+                  <span v-if="a.blocked" class="isk-pr-action-why">{{ a.blocked_reason ? td('pr_intervention.blocked_' + a.blocked_reason) : '' }}</span>
+                  <span v-else class="isk-pr-action-why"
+                    >{{ td('pr_intervention.target_label') }}{{ td('pr_intervention.target_' + a.target) }} · {{ a.creates_issue ? td('pr_intervention.creates_issue') : td('pr_intervention.disposition_only') }}</span
+                  >
+                </button>
+              </div>
+              <template v-if="modal.prStage === 'create'">
+                <div class="isk-fld">
+                  <label>
+                    <span class="isk-fld-lbl">{{ t('create.title_label') }} <span class="isk-required">*</span></span>
+                    <input v-model="modal.title" :placeholder="td('pr_intervention.title_placeholder')" />
+                  </label>
+                </div>
+                <div class="isk-fld">
+                  <label>
+                    <span class="isk-fld-lbl">{{ td('pr_intervention.context_label') }} <span class="isk-required">*</span></span>
+                    <span class="isk-fld-hint">{{ td('pr_intervention.context_hint') }}</span>
+                    <textarea v-model="modal.desc" rows="5"></textarea>
+                  </label>
+                </div>
+                <div class="isk-fld">
+                  <label>
+                    {{ td('pr_intervention.scene_label') }}
+                    <select v-model="modal.sceneId">
+                      <option v-for="s in modal.scenes" :key="s.id" :value="s.id">
+                        {{ s.label }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+              </template>
+              <template v-if="modal.prStage === 'dispose'">
+                <div class="isk-fld">
+                  <label>
+                    <span class="isk-fld-lbl">{{ td('pr_intervention.disposition_reason') }} <span class="isk-required">*</span></span>
+                    <span class="isk-fld-hint">{{ td('pr_intervention.disposition_reason_hint') }}</span>
+                    <textarea v-model="modal.disposeReason" rows="3"></textarea>
+                  </label>
+                </div>
+                <div class="isk-fld">
+                  <label>
+                    {{ td('pr_intervention.evidence_link_label') }}
+                    <textarea v-model="modal.disposeEvidence" rows="2"></textarea>
+                  </label>
+                </div>
+                <div class="isk-fld">
+                  <label>
+                    {{ td('pr_intervention.link_issue_label') }}
+                    <input v-model="modal.linkIssue" :placeholder="td('pr_intervention.link_issue_placeholder')" @blur="onLinkIssueChange" />
+                    <span v-if="modal.linkIssueError" class="isk-fld-hint">{{ modal.linkIssueError }}</span>
+                  </label>
+                </div>
+              </template>
+            </template>
+          </template>
+          <!-- 创建/复制 -->
+          <template v-if="modal.mode === 'create' || modal.mode === 'copy'">
             <div class="isk-fld">
               <label>
                 <span class="isk-fld-lbl"
@@ -774,6 +931,14 @@
 import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
+import {
+  repoKeyOf,
+  sameRepo,
+  scopeTasks,
+  resolveViewMode,
+  repoLabel as formatRepoLabel,
+} from '../lib/repo-scope.js'
 // Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
 import { resolveBackTarget } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
@@ -787,15 +952,23 @@ import {
 } from '../lib/boardRound.js'
 // Issue #3734：轮询决策纯函数（401 立即停机 / 连续失败降频 / 成功复位）
 import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGuard.js'
+// Issue #6788：QA 结论以执行状态优先判定，避免过程正文关键词误判为「审查通过」
+import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
 
 const G = globalThis
 
 // Issue #1740：「我的需求 / 仓库全部」视图模式持久化（刷新后保持上次选择）
 const VIEW_MODE_KEY = 'tasks_view_mode'
+// Issue #6879：模式选择记住归属仓库——换仓后不得沿用上一仓库的「仓库全部」范围。
+const VIEW_MODE_REPO_KEY = 'tasks_view_mode_repo'
 function loadViewMode() {
   try {
-    const saved = localStorage.getItem(VIEW_MODE_KEY)
-    if (saved === 'mine' || saved === 'repo_all') return saved
+    // 无归属记录（旧会话）或归属其它仓库时，一律回退当前仓库的默认范围。
+    return resolveViewMode(
+      localStorage.getItem(VIEW_MODE_KEY),
+      String(localStorage.getItem(VIEW_MODE_REPO_KEY) || ''),
+      currentRepoKey(),
+    )
   } catch (e) {
     /* localStorage 不可用 → 回退默认 */
   }
@@ -803,7 +976,10 @@ function loadViewMode() {
 }
 function saveViewMode(mode) {
   try {
-    if (mode === 'mine' || mode === 'repo_all') localStorage.setItem(VIEW_MODE_KEY, mode)
+    if (mode === 'mine' || mode === 'repo_all') {
+      localStorage.setItem(VIEW_MODE_KEY, mode)
+      localStorage.setItem(VIEW_MODE_REPO_KEY, currentRepoKey())
+    }
   } catch (e) {
     /* ignore */
   }
@@ -818,6 +994,9 @@ const queryDraft = ref('')
 const page = ref(1) // 客户端分页页码（仅「我的需求」视图，全量拉取后本地切页）
 const taskView = ref('board') // 'board' | 'list'（老代码默认 board）
 const viewMode = ref(loadViewMode()) // 'mine' | 'repo_all'
+// Issue #6879：组件生命周期内当前查询归属的仓库键。仓库上下文在组件挂载期间变化
+// （关联仓库跳转 / 前进后退回放）时以此识别并一次性丢弃上一仓库的全部查询状态。
+const repoScopeKey = ref(currentRepoKey())
 const sortOrder = ref('desc')
 const filterStatuses = ref([])
 const filterAssignees = ref([])
@@ -972,11 +1151,83 @@ const ISSUE_DEFAULTS = {
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
+  // D1 residual: PR intervention & PR detail zh fallbacks (keys in locales/{zh,en}/issues.json)
+  'pr_intervention.pr_merged': '已合入',
+  'pr_intervention.pr_open': '开放中',
+  'pr_intervention.pr_closed': '已关闭',
+  'pr_intervention.task_not_started': '任务未启动',
+  'pr_intervention.task_started': '任务已启动',
+  'pr_intervention.task_start_unknown': '启动态未知',
+  'pr_intervention.fact_summary': 'PR {{status}}，{{started}}，失败 {{rounds}} 轮',
+  'pr_intervention.unknown_pr_status': 'PR 状态',
+  'pr_intervention.unknown_related_issue': '关联需求',
+  'pr_intervention.unknown_task_started': '任务启动情况',
+  'pr_intervention.unknown_failure': '失败记录',
+  'pr_intervention.unknown_failed_version': '失败版本',
+  'pr_intervention.unknown_current_version': '当前版本',
+  'pr_intervention.unknown_other': '其他信息',
+  'pr_intervention.desc_pr_link': 'PR 链接: ',
+  'pr_intervention.desc_failure_event_seq': '失败事件编号: ',
+  'pr_intervention.desc_failure_round': '失败轮次: 第 {{n}} 轮',
+  'pr_intervention.desc_failed_version': '失败版本: ',
+  'pr_intervention.desc_current_version': '当前版本: ',
+  'pr_intervention.desc_failure_reason': '失败原因: ',
+  'pr_intervention.desc_action': '介入动作: ',
+  'pr_intervention.desc_target': '执行目标: ',
+  'pr_intervention.desc_acceptance': '验收条件: 完成{{action}}并回填结果，确认该失败事件已处置。',
+  'pr_intervention.title_suffix': ' — PR #{{n}} 失败处置',
+  'pr_intervention.err_missing_fields': '请补充介入目标与验收条件后再提交',
+  'pr_intervention.acceptance_text': '完成{{action}}并回填结果',
+  'pr_intervention.toast_existing_issue': '该失败事件已有介入单 #{{n}}，已打开继续处理',
+  'pr_intervention.toast_created': '已创建介入单，开始执行{{action}}',
+  'pr_intervention.err_create_failed': '创建介入单失败',
+  'pr_intervention.err_missing_dispose_reason': '请填写处置原因',
+  'pr_intervention.err_missing_event_seq': '缺少失败事件编号，不能登记处置',
+  'pr_intervention.toast_disposed': '已登记处置，失败卡片将移出待处置',
+  'pr_intervention.err_dispose_failed': '处置登记失败，请重试',
+  'pr_intervention.err_repo_unresolved': '无法确定仓库，不能读取失败诊断',
+  'pr_intervention.err_diag_failed': '读取失败诊断失败',
+  // D1: action/target/blocked/summary code → zh fallback
+  'pr_intervention.action_verify_merged': '补验合入版本',
+  'pr_intervention.action_investigate_schedule': '排查调度异常',
+  'pr_intervention.action_mark_disposed': '已有补验证据，标记已处置',
+  'pr_intervention.action_retry': '重试当前适用版本',
+  'pr_intervention.action_modify_request': '另提修改需求',
+  'pr_intervention.target_merged_version': '合入版本',
+  'pr_intervention.target_failure_events': '该 PR 的失败事件',
+  'pr_intervention.blocked_pr_merged': 'PR 已合入，不能对过期版本重派',
+  'pr_intervention.blocked_pr_closed': 'PR 已关闭，不能对过期版本重派',
+  'pr_intervention.blocked_pr_closed_modify': 'PR 已关闭，不能对过期版本另提修改需求',
+  'pr_intervention.blocked_pr_unknown': 'PR 状态不可核实，不能对过期版本重派',
+  'pr_intervention.blocked_pr_unknown_modify': 'PR 状态不可核实，不能确认是否需要对过期版本另提修改需求',
+  'pr_intervention.blocked_version_changed': '失败版本与当前 PR 版本不一致（失败后已有新提交），不能对过期版本重派',
+  'pr_intervention.blocked_version_changed_modify': '失败版本与当前 PR 版本不一致（失败后已有新提交），不能对过期版本另提修改需求',
+  'pr_intervention.blocked_pr_unknown_verify': 'PR 状态不可核实，无法判定是否需要补验或排查调度',
+  'pr_intervention.summary_no_failures': '未发现失败事件，无需处置。',
+  'pr_intervention.summary_undisposed': '，已有未处置失败',
+  'pr_intervention.summary_all_disposed': '，失败均已处置',
+  'pr_detail.view_pr': '查看 PR',
+  'pr_detail.event_detail': '事件详情',
+  'pr_detail.intervene': '介入解决',
+  'pr_detail.pr_review': 'PR 审查',
+  'pr_detail.status': '状态',
+  'pr_detail.repo': '仓库',
+  'pr_detail.creator': '创建人',
+  'pr_detail.trigger_time': '触发时间',
+  'pr_detail.event_count': '事件数',
+  'pr_detail.qa_review_result': 'QA 审查结果',
 }
 function t(key, params) {
   const full = 'tasks.' + key
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : TASK_DEFAULTS[key] || key
+}
+// 派发目标的 error 只带稳定码（sre_failed:<state>）；文案在此按当前语言映射。
+function dispatchTargetError(tgt) {
+  const err = String((tgt && tgt.error) || '')
+  const m = /^sre_failed:([a-z_]+)$/.exec(err)
+  if (m) return t('dispatch.sre_failed', { state: m[1] })
+  return err
 }
 function td(key, params) {
   const full = 'issues.' + key
@@ -1006,8 +1257,14 @@ function tc(key) {
 }
 
 // ═══════════ 工具函数 ═══════════
-const API = () => G.API
-const app = () => G.app
+// 函数声明而非 const：setup 期（loadViewMode / repoScopeKey）就会经 currentRepo()
+// 调用它们，const 箭头函数在初始化前调用会落进 TDZ 抛 ReferenceError，需求中心无法挂载。
+function API() {
+  return G.API
+}
+function app() {
+  return G.app
+}
 function fmtLocal(s) {
   return G.fmtLocalTime ? G.fmtLocalTime(s) : String(s || '')
 }
@@ -1016,6 +1273,14 @@ function vcsUrl(repoKey, path) {
 }
 function bareRepo(rk) {
   return stripRepoPrefix(rk)
+}
+// Issue #6879：卡片/详情展示带平台标识的仓库名，跨平台同名仓仍能区分。
+// 比较与过滤口径见 lib/repo-scope.js（视图侧不重复实现）。
+function repoLabel(rk) {
+  return formatRepoLabel(rk, G.window && G.window.platformLabel)
+}
+function currentRepoKey() {
+  return repoKeyOf(currentRepo())
 }
 // Issue #805：卡片上展示的「人」——需求卡是创建人（creator），PR 伪卡是触发人（assignee）。
 // 回退链：creator → assignee，兼容旧库里 created_by 为空的行。
@@ -1082,7 +1347,8 @@ function traceBadges(e) {
     .join('')
 }
 function currentRepo() {
-  return app().currentRepo ? app().currentRepo() : null
+  const a = app()
+  return a && a.currentRepo ? a.currentRepo() : null
 }
 // 事件时间友好格式（与老 _fmtEventTime 等价）
 function fmtEventTime(utcStr) {
@@ -1146,6 +1412,8 @@ function toggleSort() {
 function mapStatusL(tk) {
   if (tk.status === 'cancelled') return 'cancelled'
   if (tk.status === 'failed') return 'failed'
+  // Issue #6789：失败已全部处置的 PR 用独立状态，落在完成列但文案显示「已处置」。
+  if (tk.status === 'disposed') return 'done'
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
   if (tk.status === 'awaiting_input') return 'awaiting_input'
@@ -1162,7 +1430,7 @@ const STATUS_VIEW_MAP = {
   in_progress: { api: ['active', 'processing'], labelKey: 'status.tag_processing', fallback: '处理中', strip: true },
   awaiting_input: { api: ['awaiting_input'], labelKey: 'status.tag_awaiting_input', fallback: '待澄清' },
   pending_review: { api: ['pending_review'], labelKey: 'status.tag_pending_review', fallback: '待审核' },
-  done: { api: ['completed'], labelKey: 'status.tag_completed', fallback: '已完成', strip: true },
+  done: { api: ['completed', 'disposed'], labelKey: 'status.tag_completed', fallback: '已完成', strip: true },
   cancelled: { api: ['cancelled'], labelKey: 'status.tag_cancelled', fallback: '已取消' },
   failed: { api: ['failed'], labelKey: 'status.tag_failed', fallback: '失败待处置' },
 }
@@ -1214,7 +1482,7 @@ const STAGE_COLORS = {
 }
 // Issue #4238：卡片终态判定单点（completed/cancelled/failed 均不可再走确认完成/管理员确认）。
 function isTerminal(status) {
-  return status === 'completed' || status === 'cancelled' || status === 'failed'
+  return status === 'completed' || status === 'cancelled' || status === 'failed' || status === 'disposed'
 }
 function statusInfo(tk) {
   const ms = mapStatusL(tk)
@@ -1230,8 +1498,16 @@ function statusInfo(tk) {
   }
   const c = m[ms] || m.pending
   // Issue #4234：卡片状态点文案与列头同源（STATUS_VIEW_MAP），列「处理中」卡「待处理」不再出现
+  // Issue #6789：「已处置」与「已完成」分开呈现，读感不混同 QA 通过。
   // key 供列表状态取看板那套语义色（--isk-status-*），两处不再各写一份色值
-  return { ic: c.ic, cls: c.cls, rIc: c.rIc, key: ms, text: viewStatusLabel(ms) || viewStatusLabel('pending') }
+  const disposed = tk.status === 'disposed'
+  return {
+    ic: disposed ? '⊘' : c.ic,
+    cls: disposed ? 'tag-muted' : c.cls,
+    rIc: disposed ? 'rIc-muted' : c.rIc,
+    key: ms,
+    text: disposed ? td('pr_intervention.disposed_status') : viewStatusLabel(ms) || viewStatusLabel('pending'),
+  }
 }
 
 // ═══════════ 过滤/分页 ═══════════
@@ -1334,6 +1610,89 @@ const statusOpts = computed(() => [
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
 )
+// Issue #6832：筛选条件按仓库持久化（与排序 task_sort_* 同风格）。
+// 创建人选项来自已加载任务，首屏请求前拿不到，所以把选项快照随筛选一起落盘，
+// 恢复时据此校验创建人是否仍在该仓库出现；失效项丢弃，避免恢复出一个空看板。
+const FILTER_PREF_PREFIX = 'task_filter_'
+let filterCreators = new Set()
+// 恢复出的创建人需在首屏数据到齐后对账一次：快照只增不减，只能证明「历史上出现过」。
+let reconcilePending = false
+function filterPrefKey() {
+  const repo = currentRepo()
+  return FILTER_PREF_PREFIX + (repo ? repo.fullName : 'all')
+}
+function loadFilters() {
+  try {
+    const saved = JSON.parse(G.localStorage.getItem(filterPrefKey()) || '{}')
+    const knownStatuses = new Set(statusOpts.value.map((o) => o.k))
+    filterCreators = new Set(
+      Array.isArray(saved.creators)
+        ? saved.creators.filter((c) => typeof c === 'string' && c)
+        : []
+    )
+    filterStatuses.value = Array.isArray(saved.statuses)
+      ? [...new Set(saved.statuses.filter((k) => knownStatuses.has(k)))]
+      : []
+    filterAssignees.value = Array.isArray(saved.assignees)
+      ? [
+          ...new Set(
+            saved.assignees.filter(
+              (a) => typeof a === 'string' && a && filterCreators.has(a)
+            )
+          ),
+        ]
+      : []
+  } catch (e) {
+    /* localStorage 不可用/内容损坏 → 保持空筛选，不阻断主流程 */
+  }
+  reconcilePending = filterAssignees.value.length > 0
+}
+function saveFilters() {
+  // 创建人选项只增不减：当前选项受筛选影响，历史值仍需留在快照里参与下次校验
+  assignees.value.forEach((a) => filterCreators.add(a))
+  try {
+    G.localStorage.setItem(
+      filterPrefKey(),
+      JSON.stringify({
+        statuses: filterStatuses.value.slice(),
+        assignees: filterAssignees.value.slice(),
+        creators: [...filterCreators],
+      })
+    )
+  } catch (e) {
+    /* ignore */
+  }
+}
+// Issue #6832：快照只增不减，恢复校验只能证明创建人「历史上出现过」。仓库里已消失的
+// 创建人仍会通过校验，creators= 返回空即空看板。首屏数据到齐后丢弃结果中不存在的
+// 已恢复创建人并重拉一次，避免恢复出空看板。
+function reconcileRestoredFilters() {
+  if (!reconcilePending) return
+  reconcilePending = false
+  if (!filterAssignees.value.length) return
+  const present = new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))
+  const kept = filterAssignees.value.filter((a) => present.has(a))
+  if (kept.length === filterAssignees.value.length) return
+  filterAssignees.value = kept
+  saveFilters()
+  page.value = 1
+  if (repoOf()) resetAndLoad()
+  else loadTasks()
+}
+const filterSummary = computed(() => {
+  const parts = []
+  if (filterStatuses.value.length) {
+    parts.push(
+      t('filter_status') +
+        ' ' +
+        filterStatuses.value.map((k) => STATUS_LABELS.value[k] || k).join(' / ')
+    )
+  }
+  if (filterAssignees.value.length) {
+    parts.push(t('filter_creator') + ' ' + filterAssignees.value.join(' / '))
+  }
+  return parts.length ? t('filter_summary', { text: parts.join(' · ') }) : ''
+})
 const filterActive = computed(
   () => filterStatuses.value.length > 0 || filterAssignees.value.length > 0
 )
@@ -1347,6 +1706,7 @@ function toggleFilterStatus(k) {
   const i = filterStatuses.value.indexOf(k)
   if (i >= 0) filterStatuses.value.splice(i, 1)
   else filterStatuses.value.push(k)
+  saveFilters()
   page.value = 1
   // Issue #926：状态筛选映射 statuses= 走服务端过滤 → 重置回第 1 屏重拉
   // mine 分页后同样要服务端过滤（本地过滤只作用于已加载页）
@@ -1356,18 +1716,29 @@ function toggleFilterAssignee(a) {
   const i = filterAssignees.value.indexOf(a)
   if (i >= 0) filterAssignees.value.splice(i, 1)
   else filterAssignees.value.push(a)
+  saveFilters()
   page.value = 1
   loadTasks() // 创建人过滤走后端参数
 }
 function clearAssigneeFilter() {
   filterAssignees.value = []
+  saveFilters()
   page.value = 1
   loadTasks()
 }
 function clearStatusFilter() {
   filterStatuses.value = []
+  saveFilters()
   page.value = 1
   if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
+}
+function clearAllFilters() {
+  filterStatuses.value = []
+  filterAssignees.value = []
+  saveFilters()
+  page.value = 1
+  if (repoOf()) resetAndLoad()
+  else loadTasks()
 }
 function switchTaskView(k) {
   taskView.value = k
@@ -1394,8 +1765,7 @@ function switchViewMode(mode) {
   viewMode.value = mode
   saveViewMode(mode) // Issue #1740：记住上次视图模式
   page.value = 1
-  filterStatuses.value = []
-  filterAssignees.value = []
+  // Issue #6832：视图切换保留筛选口径（筛选按仓库持久化，不随视图切换清空）
   loadTasks()
 }
 
@@ -1483,15 +1853,57 @@ function resetBoardCursors() {
   boardRefreshFailed.value = false // 新回合开始即清软失败态（重试也走这条链路）
 }
 resetBoardCursors() // 先建空游标：看板分屏关闭时模板也能安全读取
+// Issue #6879：仓库上下文变化时一次性作废旧仓库的全部查询与展示状态。
+// 在途请求靠请求序号 / 看板 epoch 丢弃，无需等待；
+function resetRepoScopedState(nextRepoKey) {
+  repoScopeKey.value = String(nextRepoKey || '')
+  taskReqSeq += 1
+  dispatchReqSeq += 1
+  tasksLoading.value = false
+  tasksAppendLoading.value = false
+  dispatchLoading.value = false
+  dispatchPersonal.value = false
+  dispatchEligible.value = false
+  dispatchDetails.value = []
+  tasks.value = []
+  sel.value = null
+  detailView.value = null
+  G.window._tasksById = {}
+  pipeline.data = null
+  pipeline.frame = null
+  pipeline.taskId = null
+  attachments.state = 'idle'
+  attachments.list = []
+  prQaHtml.value = ''
+  page.value = 1
+  query.value = ''
+  queryDraft.value = ''
+  filterStatuses.value = []
+  filterAssignees.value = []
+  // 「仓库全部」不是跨仓范围：换仓即回到当前仓库默认范围，并持久化到新仓库名下，
+  // 否则返回原仓时 loadViewMode 仍会读回 repo_all（重置只活在内存里）。
+  viewMode.value = 'mine'
+  saveViewMode(viewMode.value)
+  resetBoardCursors()
+}
+function syncRepoContext() {
+  const next = currentRepoKey()
+  if (next === repoScopeKey.value) return false
+  resetRepoScopedState(next)
+  return true
+}
 function boardCursorOf(colKey) {
   return colCursor[BOARD_CURSOR_OF_COL[colKey]] || { page: 1, hasMore: false, loading: false }
 }
 function mergeBoardItems(items) {
+  const repoKey = currentRepoKey()
   const byId = {}
+  // 先剔除不属于当前仓库的残留行：轮询/切仓交错时旧行不得留在新仓库看板上。
+  tasks.value = scopeTasks(tasks.value, repoKey)
   tasks.value.forEach((t) => {
     byId[t.id] = t
   })
-  items.forEach((t) => {
+  scopeTasks(items, repoKey).forEach((t) => {
     if (byId[t.id]) Object.assign(byId[t.id], t)
     else tasks.value.push(t)
   })
@@ -1502,7 +1914,9 @@ function mergeBoardItems(items) {
 }
 // 取某游标的一页（merge=true 只刷新第 1 屏用于轮询对账；round=整刷回合，先缓冲后原子提交）
 function boardFetch(key, opts) {
+  if (syncRepoContext()) return Promise.resolve()
   const repo = repoOf()
+  const repoKey = repo ? repoKeyOf(repo) : ''
   const cur = colCursor[key]
   if (!repo || !cur) return Promise.resolve()
   const merge = !!(opts && opts.merge)
@@ -1553,9 +1967,14 @@ function boardFetch(key, opts) {
     .then(function (d) {
       if (epoch !== boardEpoch.value) return // Issue #2649：过期回合（then 侧丢弃）
       if (seq !== cur.seq) return // 已被本列更新的请求取代
+      if (repoKey !== currentRepoKey()) {
+        // 在途期间仓库已切换：本响应属于旧仓库，丢弃并让组件按新仓库重建。
+        syncRepoContext()
+        return
+      }
       cur.loading = false
       notePollSuccess() // Issue #3734：任一列成功即复位失败计数与 30s 节奏
-      const items = d.issues || d.tasks || []
+      const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       // 游标推进：整刷（含渐进）与滚动追加都要推进——否则滚到底永远重拉 page=1
       if (!merge || round) cur.page = page + 1
       cur.hasMore = !!d.has_more
@@ -1580,6 +1999,10 @@ function boardFetch(key, opts) {
     .catch(function (e) {
       if (epoch !== boardEpoch.value) return // 过期回合（catch 侧同样丢弃）
       if (seq !== cur.seq) return
+      if (repoKey !== currentRepoKey()) {
+        syncRepoContext()
+        return
+      }
       cur.loading = false
       if (e && e.name === 'AbortError' && e.silent) {
         if (round) abandonBoardRound(round)
@@ -1697,7 +2120,10 @@ function commitBoardRound(round) {
     return
   }
   const agg = aggregateBoardTasks(Object.keys(BOARD_CURSOR_STATUSES).map((k) => round.items[k]))
+  // Issue #6879：回合缓冲可能跨仓落盘（提交前切仓），提交时再按当前仓库收敛一次。
   tasks.value = agg.list // 原子替换：渲染一帧完成新旧切换
+  tasks.value = scopeTasks(tasks.value, currentRepoKey())
+  if (sel.value) sel.value = agg.byId[sel.value.id] || null
   if (detailView.value) {
     const upd = agg.byId[detailView.value.id]
     if (upd) detailView.value = Object.assign(detailView.value, upd)
@@ -1705,6 +2131,7 @@ function commitBoardRound(round) {
   loaded.value = true
   loadError.value = ''
   boardRefreshFailed.value = false
+  reconcileRestoredFilters()
 }
 // Issue #2649：导航/切页导致回合作废——不视为刷新失败，收敛后由 commit 直接丢弃
 function abandonBoardRound(round) {
@@ -1860,12 +2287,6 @@ const agentStatusCardHtml = computed(() => {
     running: { color: '#3b82f6', bg: '#3b82f6', icon: '●', label: t('agent_status.running') },
     completed: { color: 'var(--g)', bg: 'var(--g)', icon: '✓', label: t('agent_status.completed') },
     failed: { color: '#ef4444', bg: '#ef4444', icon: '✕', label: t('agent_status.failed') },
-    failed_passed: {
-      color: 'var(--chart-warn)',
-      bg: 'var(--chart-warn)',
-      icon: '!',
-      label: t('agent_status.failed_passed'),
-    },
     cancelled: {
       color: 'var(--t3)',
       bg: 'var(--chip-bg)',
@@ -1887,14 +2308,13 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
-    const isPassedFailS = s.status === 'failed_passed'
     // Pulse via a class: Vue renames @keyframes inside a scoped style block
     // (iskPulse-<hash>) and never rewrites an inline animation name, so an
     // inline `animation:iskPulse ...` silently stops matching and the dot
     // stops breathing.
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
-    const clickable = (isRunningS || isCompletedS || isFailedS || isPassedFailS) && seq
+    const clickable = (isRunningS || isCompletedS || isFailedS) && seq
     const clickAttr = clickable ? ` data-isk-jump="${seq}" style="cursor:pointer"` : ''
     html += `<div class="isk-node"${clickAttr}>`
     html += `<div class="isk-node-dot${pulseCls}" style="background:${si.bg}">${si.icon}</div>`
@@ -2259,6 +2679,9 @@ function currentDetailTask() {
 // ═══════════ 任务派发详情（组织需求 → 目标仓库 / 场景 / 子 Issue） ═══════════
 const dispatchDetails = ref([])
 const dispatchLoading = ref(false)
+// Issue #6879：当前需求是否属于可展示派发详情的组织需求（组织归属 + 本仓 issue 编号）。
+// 可展示但查不到批次时渲染「暂无派发记录」，不回退上一条/其它仓库批次。
+const dispatchEligible = ref(false)
 // Issue #4237：当前组织的 is_personal 标记——个人空间下短路派发请求并渲染静态说明
 const dispatchPersonal = ref(false)
 let dispatchReqSeq = 0
@@ -2313,6 +2736,9 @@ function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
   const orgId = dispatchTaskOrgId(tk)
+  // 派发批次归属由「需求所在仓库 + 需求编号」共同确定：同一组织下不同关联仓库
+  // 常有相同 issue_number，只用编号查询会把别仓批次当成本需求的派发。
+  const repoKey = String((tk && tk.repo_key) || '')
   // 只有「组织需求本身」（组织仓库里的父需求）才展示下派详情。
   // 关联仓库里的子 Issue 带 parent_issue_id / parent_issue_number，不展示父需求的下派卡片。
   let _parentRaw = ''
@@ -2326,10 +2752,19 @@ function loadDispatchDetails(tk) {
   const _ownRaw = String((tk && tk.issue_number) || '').replace(/^#/, '')
   const issueNumber = Number(_ownRaw) || 0
   if (!tk || tk.is_pr_event || !orgId || !issueNumber || _parentRaw) {
+    dispatchEligible.value = false
     dispatchPersonal.value = false
     dispatchLoading.value = false
     return
   }
+  // 无仓库标识就无法把批次绑定到本需求：宁可不展示，也不回退到同号其它仓库。
+  if (!repoKey) {
+    dispatchEligible.value = false
+    dispatchPersonal.value = false
+    dispatchLoading.value = false
+    return
+  }
+  dispatchEligible.value = true
   dispatchLoading.value = true
   // Issue #4237：个人组织不支持组织派发（后端 /orgs/{id}/dispatches 一律 400
   // INVALID_ORG_CONTEXT），先按 is_personal 短路请求，区块渲染静态说明。
@@ -2347,24 +2782,37 @@ function loadDispatchDetails(tk) {
         encodeURIComponent(orgId) +
         '/dispatches?org_issue_number=' +
         encodeURIComponent(String(issueNumber)) +
+        '&org_repo_key=' +
+        encodeURIComponent(repoKey) +
         '&limit=20'
     )
       .then(function (d) {
         const items = (d && (d.items || d.dispatches)) || []
+        // 服务端已按仓库过滤；此处再校验一次，防止旧后端/缓存把别仓批次带回。
         return Promise.all(
-          items.map(function (it) {
-            if (!it || !it.id) return it
-            return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/dispatches/' + it.id).catch(
-              function () {
-                return it
-              }
-            )
-          })
+          items
+            .filter(function (it) {
+              if (!it || !it.id) return false
+              const itRepo = String(it.org_repo_key || '')
+              return !itRepo || sameRepo(itRepo, repoKey)
+            })
+            .map(function (it) {
+              return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/dispatches/' + it.id).catch(
+                function () {
+                  return it
+                }
+              )
+            })
         )
       })
       .then(function (list) {
         if (seq !== dispatchReqSeq) return
-        dispatchDetails.value = (list || []).filter(Boolean)
+        dispatchDetails.value = (list || []).filter(function (it) {
+          if (!it) return false
+          const itRepo = String(it.org_repo_key || '')
+          const itNum = String(it.org_issue_number || '').replace(/^#/, '')
+          return (!itRepo || sameRepo(itRepo, repoKey)) && (!itNum || Number(itNum) === issueNumber)
+        })
       })
       .catch(function () {
         if (seq === dispatchReqSeq) dispatchDetails.value = []
@@ -2425,6 +2873,7 @@ watch(
       ? [
           tk.id,
           tk.org_id,
+          tk.repo_key,
           tk.issue_number,
           tk.parent_issue_number,
           tk.parent_issue_id,
@@ -2450,27 +2899,60 @@ const prStatus = computed(() => {
     color:
       st === 'completed'
         ? 'var(--g)'
-        : st === 'cancelled'
+        : st === 'failed' || st === 'cancelled'
           ? 'var(--r)'
           : st === 'processing'
             ? '#3b82f6'
             : 'var(--t3)',
     text:
       st === 'completed'
-        ? '审查完成'
-        : st === 'cancelled'
-          ? '审查失败'
-          : st === 'processing'
-            ? '审查中'
-            : '待处理',
+        ? td('review_status.pr_completed')
+        : st === 'failed'
+          ? td('review_status.pr_failed')
+          : st === 'cancelled'
+            ? td('review_status.pr_cancelled')
+            : st === 'processing'
+              ? td('review_status.pr_processing')
+              : td('review_status.pr_pending'),
   }
 })
 // QA 审查历史（等价老 qa_history 渲染）
 const prQaHtml = ref('')
-function qaVerdictHtml(verdict) {
-  if (verdict === 'pass') return '<span class="isk-verdict pass">✓ 审查通过</span>'
-  if (verdict === 'fail') return '<span class="isk-verdict fail">✕ 需要修改</span>'
-  return '<span class="isk-verdict neutral">— 待定</span>'
+function qaBadgeHtml(info) {
+  if (info.state === 'completed') {
+    if (info.verdict === 'pass') return '<span class="isk-verdict pass">✓ ' + esc(td('review_status.qa_pass')) + '</span>'
+    if (info.verdict === 'fail') return '<span class="isk-verdict fail">✕ ' + esc(td('review_status.qa_fail')) + '</span>'
+    return '<span class="isk-verdict neutral">— ' + esc(td('review_status.qa_no_verdict')) + '</span>'
+  }
+  const labelCode = qaStatusLabel(info.state)
+  const conclusionCode = qaConclusionLabel(info.state)
+  const label = labelCode ? td('review_status.qa_state_' + labelCode) : ''
+  const suffix = conclusionCode ? ' · ' + td('review_status.qa_' + conclusionCode) : ''
+  if (info.state === 'running') return '<span class="isk-qa-running">⚡ ' + esc(label) + '</span>'
+  if (info.state === 'failed' || info.state === 'cancelled')
+    return '<span class="isk-verdict fail">✕ ' + esc(label) + esc(suffix) + '</span>'
+  return '<span class="isk-verdict neutral">— ' + esc(label) + esc(suffix) + '</span>'
+}
+function qaStructuredBodyHtml(structured) {
+  return (
+    '<div class="isk-qa-body"><b>' + esc(td('review_status.qa_conclusion_label')) + '</b>' +
+    esc(structured.conclusion) +
+    '</div>' +
+    (structured.actions
+      ? '<div class="isk-qa-body"><b>' + esc(td('review_status.qa_actions_label')) + '</b>' +
+        structured.actions.map((a) => '<div>• ' + esc(a) + '</div>').join('') +
+        '</div>'
+      : '') +
+    (structured.artifacts
+      ? '<div class="isk-qa-body"><b>' + esc(td('review_status.qa_artifacts_label')) + '</b> ' +
+        structured.artifacts.map(esc).join(', ') +
+        '</div>'
+      : '')
+  )
+}
+function qaResultTextHtml(result) {
+  const text = result.substring(0, 800) + (result.length > 800 ? '...' : '')
+  return '<div class="isk-qa-pre">' + esc(text) + '</div>'
 }
 function renderQaHistory(qaHistory) {
   const valid = (qaHistory || []).filter(
@@ -2482,49 +2964,16 @@ function renderQaHistory(qaHistory) {
       .map(function (qa, idx) {
         const result = qa.result || ''
         const sceneName = qa.scene_name || qa.scene_id || ''
-        const status = qa.status || ''
         const createdAt = (qa.created_at || '').substring(0, 16)
-        const text = result.substring(0, 800) + (result.length > 800 ? '...' : '')
-        let verdict = 'neutral'
-        const passM = text.match(/(审查通过|审核通过|通过|无风险|安全)/)
-        const failM = text.match(/(审查不通过|审核不通过|不通过|有风险|存在问题|建议修改)/)
-        if (passM && !failM) verdict = 'pass'
-        else if (failM) verdict = 'fail'
-        let structured = null
-        try {
-          const parsed = JSON.parse(result)
-          if (parsed && parsed.conclusion) {
-            structured = parsed
-            if (parsed.conclusion.indexOf('通过') >= 0 && parsed.conclusion.indexOf('不通过') < 0)
-              verdict = 'pass'
-            else if (parsed.conclusion.indexOf('不通过') >= 0) verdict = 'fail'
-          }
-        } catch (e) {
-          /* ignore */
-        }
+        const info = qaVerdict(qa)
         const sceneBadge = sceneName
           ? '<span class="isk-scene-badge">' + esc(sceneName) + '</span>'
           : ''
-        const statusBadge =
-          status === 'running' ? '<span class="isk-qa-running">⚡ 进行中</span>' : ''
         let body
-        if (structured) {
-          body =
-            '<div class="isk-qa-body"><b>结论：</b>' +
-            esc(structured.conclusion) +
-            '</div>' +
-            (structured.actions
-              ? '<div class="isk-qa-body"><b>操作：</b>' +
-                structured.actions.map((a) => '<div>• ' + esc(a) + '</div>').join('') +
-                '</div>'
-              : '') +
-            (structured.artifacts
-              ? '<div class="isk-qa-body"><b>产物：</b> ' +
-                structured.artifacts.map(esc).join(', ') +
-                '</div>'
-              : '')
+        if (info.structured) {
+          body = qaStructuredBodyHtml(info.structured)
         } else if (result) {
-          body = '<div class="isk-qa-pre">' + esc(text) + '</div>'
+          body = qaResultTextHtml(result)
         } else {
           body = '<div class="isk-muted isk-qa-small">暂无审查内容</div>'
         }
@@ -2533,9 +2982,8 @@ function renderQaHistory(qaHistory) {
           (idx > 0 ? ' isk-qa-sep' : '') +
           '">' +
           '<div class="isk-qa-head">' +
-          qaVerdictHtml(verdict) +
+          qaBadgeHtml(info) +
           sceneBadge +
-          statusBadge +
           '<span class="isk-qa-time">' +
           esc(createdAt) +
           '</span></div>' +
@@ -2563,39 +3011,11 @@ function loadPrQa() {
         prQaHtml.value = '<div class="isk-muted isk-qa-small">暂无审查结果</div>'
         return
       }
-      try {
-        const parsed = JSON.parse(result)
-        if (parsed && parsed.conclusion) {
-          prQaHtml.value =
-            '<div class="isk-qa-body"><b>结论：</b>' +
-            esc(parsed.conclusion) +
-            '</div>' +
-            (parsed.actions
-              ? '<div class="isk-qa-body"><b>操作：</b>' +
-                parsed.actions.map((a) => '<div>• ' + esc(a) + '</div>').join('') +
-                '</div>'
-              : '') +
-            (parsed.artifacts
-              ? '<div class="isk-qa-body"><b>产物：</b> ' +
-                parsed.artifacts.map(esc).join(', ') +
-                '</div>'
-              : '')
-          return
-        }
-      } catch (e) {
-        /* ignore */
-      }
-      const text = result.substring(0, 800) + (result.length > 800 ? '...' : '')
-      const passM = text.match(/(审查通过|审核通过|通过|无风险|安全)/)
-      const failM = text.match(/(审查不通过|审核不通过|不通过|有风险|存在问题|建议修改)/)
-      const verdict = passM && !failM ? 'pass' : failM ? 'fail' : 'neutral'
-      const vHtml =
-        verdict === 'pass'
-          ? '<span class="isk-verdict pass lg">✓ 审查通过</span>'
-          : verdict === 'fail'
-            ? '<span class="isk-verdict fail lg">✕ 需要修改</span>'
-            : ''
-      prQaHtml.value = vHtml + '<div class="isk-qa-pre">' + esc(text) + '</div>'
+      const info = qaVerdict({ status: data.status, result: result })
+      const body = info.structured
+        ? qaStructuredBodyHtml(info.structured)
+        : qaResultTextHtml(result)
+      prQaHtml.value = qaBadgeHtml(info) + body
     })
     .catch(function () {
       prQaHtml.value = '<div class="isk-muted isk-qa-small">加载失败</div>'
@@ -3004,6 +3424,17 @@ const modal = reactive({
   submitting: false,
   crossTargets: [],
   crossHint: false,
+  // Issue #6789：PR 介入三态流程——诊断 → 动作选择 → 建单/处置确认。
+  prStage: 'diagnose', // 'diagnose' | 'actions' | 'create' | 'dispose'
+  prDiag: null,
+  prDiagLoading: false,
+  prDiagError: '',
+  prAction: null,
+  prEventSeq: 0,
+  linkIssue: '',
+  linkIssueError: '',
+  disposeReason: '',
+  disposeEvidence: '',
 })
 // Issue #5486：选中未就绪场景时在下方常驻展示替代路径提示（option 的 title 仅悬停可见）
 const selectedSceneHint = computed(function () {
@@ -3050,6 +3481,11 @@ function modalTitle() {
   return t('create.modal_title')
 }
 function submitBtnLabel() {
+  if (modal.mode === 'pr') {
+    if (modal.prStage === 'dispose') return td('pr_intervention.confirm_disposition')
+    if (modal.prStage === 'create') return td('pr_intervention.create_and_assign')
+    return td('pr_intervention.close')
+  }
   if (modal.submitting) {
     if (modal.mode === 'cross') return td('cross_pipeline.btn_submitting') || '移交中...'
     return t(modal.mode === 'copy' ? 'copy.btn_copying' : 'create.btn_creating')
@@ -3099,7 +3535,6 @@ function openCopyModal(tk) {
 }
 function openPrInterveneModal(tk) {
   if (!tk || !tk.is_pr_event) return
-  const prUrl = vcsUrl(tk.repo_key, '/pull/' + tk.issue_number) || ''
   // qa_history 提取去重场景
   const scenes = {}
   ;(tk.qa_history || []).forEach(function (qa) {
@@ -3107,15 +3542,16 @@ function openPrInterveneModal(tk) {
     if (sid && !scenes[sid]) scenes[sid] = qa.scene_name || qa.scene_id || ''
   })
   const sceneList = Object.keys(scenes)
-  if (sceneList.length === 0) {
+  // 诊断可先于场景渲染：只要有失败诊断就进入，不以 qa_history 缺场景阻断只读诊断。
+  if (sceneList.length === 0 && !tk.diagnosis) {
     app().showToast(td('no_scene_for_pr'))
     return
   }
   modal.open = true
   modal.mode = 'pr'
   modal.task = tk
-  modal.title = '介入解决 PR#' + tk.issue_number
-  modal.desc = 'PR 链接: ' + prUrl + '\n\n请描述需要介入解决的问题:'
+  modal.title = ''
+  modal.desc = ''
   modal.scenes = sceneList.map(function (sid) {
     return { id: sid, label: scenes[sid] }
   })
@@ -3123,7 +3559,319 @@ function openPrInterveneModal(tk) {
   modal.error = ''
   modal.submitting = false
   modal.sceneWarn = null
+  modal.prStage = 'diagnose'
+  modal.prDiag = tk.diagnosis || null
+  modal.prDiagError = ''
+  modal.prAction = null
+  modal.prEventSeq = 0
+  modal.linkIssue = ''
+  modal.linkIssueError = ''
+  modal.disposeReason = ''
+  modal.disposeEvidence = ''
   createAttachments.value = []
+  // 进入即只读诊断：只读端点不产生任何写入（验收：仅查看时新增需求/派工为 0）。
+  loadPrDiagnosis(tk)
+}
+function prRepoParts(tk) {
+  const bare = bareRepo((tk && tk.repo_key) || '')
+  const parts = bare.split('/')
+  return { owner: parts[0] || '', repo: parts[1] || '', bare: bare }
+}
+function loadPrDiagnosis(tk, opts) {
+  if (!tk) return
+  opts = opts || {}
+  const parts = prRepoParts(tk)
+  if (!parts.owner || !parts.repo) {
+    modal.prDiagError = td('pr_intervention.err_repo_unresolved')
+    modal.prStage = 'diagnose'
+    return
+  }
+  const params = []
+  // 当前所选失败轮的场景/事件一并下发，后端按所选轮次返回事实，而非恒取默认事件。
+  const sid = opts.sceneId != null ? opts.sceneId : prDiagSceneId()
+  if (sid) params.push('scene_id=' + encodeURIComponent(sid))
+  const seq = Number(opts.eventSeq || modal.prEventSeq || 0) || 0
+  if (seq) params.push('event_seq=' + encodeURIComponent(seq))
+  // 处置阶段手填的补关联介入单号一并下发，后端校验后带出其结论/证据供确认前核实。
+  const linkIssue =
+    opts.linkIssue != null
+      ? String(opts.linkIssue || '')
+      : modal.prStage === 'dispose'
+        ? String(modal.linkIssue || '')
+        : ''
+  const linkNum = linkIssue.replace(/^#/, '').trim()
+  if (linkNum) params.push('intervention_issue=' + encodeURIComponent(linkNum))
+  const qs = params.length ? '?' + params.join('&') : ''
+  const keepStage = !!opts.keepStage
+  modal.prDiagLoading = true
+  modal.prDiagError = ''
+  return API()
+    .get(
+      '/issues/' +
+        encodeURIComponent(parts.owner) +
+        '/' +
+        encodeURIComponent(parts.repo) +
+        '/pr/' +
+        encodeURIComponent(tk.issue_number) +
+        '/diagnosis' +
+        qs
+    )
+    .then(function (d) {
+      modal.prDiagLoading = false
+      modal.prDiag = d
+      const f = d && d.facts
+      if (f && f.event_seq) modal.prEventSeq = Number(f.event_seq) || 0
+      if (keepStage) {
+        // 切换失败轮次：保留当前阶段，但预填随所选事件刷新（失败原因/场景/介入结论）。
+        syncPrStageFromFacts(f)
+      } else {
+        modal.prStage = 'actions'
+      }
+      // 手填介入单的结论/证据：确认前回填，供负责人核实后一键确认。
+      const linked = d && d.linked_intervention
+      if (linked) {
+        if (linked.error) {
+          modal.linkIssueError = linked.error
+        } else {
+          modal.linkIssueError = ''
+          if (linked.conclusion) modal.disposeReason = linked.conclusion
+          if (linked.evidence) modal.disposeEvidence = linked.evidence
+        }
+      }
+    })
+    .catch(function (e) {
+      modal.prDiagLoading = false
+      modal.prDiagError =
+        (e && e.detail && e.detail.message) || (e && e.message) || td('pr_intervention.err_diag_failed')
+      if (!keepStage) modal.prStage = 'diagnose'
+    })
+}
+function prDiagSceneId() {
+  const f = (modal.prDiag && modal.prDiag.facts) || {}
+  return f.scene_id || modal.sceneId || ''
+}
+function syncPrStageFromFacts(f) {
+  f = f || {}
+  if (f.scene_id) modal.sceneId = f.scene_id
+  if (modal.prStage === 'create' && modal.prAction) {
+    modal.desc = buildPrInterventionDesc(modal.task, modal.prAction, f)
+  } else if (modal.prStage === 'dispose') {
+    const existing = f.existing_disposition || null
+    modal.disposeReason =
+      (existing && existing.reason) || f.existing_intervention_conclusion || ''
+    modal.disposeEvidence =
+      (existing && existing.evidence) || f.existing_intervention_evidence || ''
+  }
+}
+function onPrEventChange() {
+  const seq = Number(modal.prEventSeq) || 0
+  if (!seq) return
+  // 换轮次后按所选事件重取诊断事实；create/dispose 阶段保持不变并同步预填。
+  loadPrDiagnosis(modal.task, { eventSeq: seq, keepStage: true })
+}
+// 手填补关联介入单后取该单结论/证据，确认前即可核实（后端校验归属/办结）。
+function onLinkIssueChange() {
+  const n = String(modal.linkIssue || '').replace(/^#/, '').trim()
+  modal.linkIssueError = ''
+  if (!n) return
+  loadPrDiagnosis(modal.task, { keepStage: true, linkIssue: n })
+}
+function prFailureRound(seq) {
+  const list = (modal.prDiag && modal.prDiag.failure_events) || []
+  const idx = list.findIndex(function (e) {
+    return Number(e.seq) === Number(seq)
+  })
+  if (idx >= 0) return idx + 1
+  return Number(seq) ? 1 : 0
+}
+function prVersionText(v) {
+  return String(v || '').trim() || td('pr_intervention.unknown')
+}
+function buildPrInterventionDesc(tk, action, f) {
+  tk = tk || {}
+  action = action || {}
+  f = f || {}
+  const seq = Number(modal.prEventSeq) || Number(f.event_seq) || 0
+  return [
+    td('pr_intervention.desc_pr_link') + (vcsUrl(tk.repo_key, '/pull/' + tk.issue_number) || ''),
+    td('pr_intervention.desc_failure_event_seq') + (seq || ''),
+    td('pr_intervention.desc_failure_round', { n: prFailureRound(seq) }),
+    td('pr_intervention.desc_failed_version') + prVersionText(f.failed_version),
+    td('pr_intervention.desc_current_version') + prVersionText(f.current_version),
+    td('pr_intervention.desc_failure_reason') + (f.failure_reason || td('pr_intervention.unknown')),
+    td('pr_intervention.desc_action') + prActionLabel(action),
+    td('pr_intervention.desc_target') + prActionTarget(action),
+    td('pr_intervention.desc_acceptance', { action: prActionLabel(action) }),
+  ].join('\n')
+}
+function prStatusLabel(st) {
+  return { merged: td('pr_intervention.pr_merged'), open: td('pr_intervention.pr_open'), closed: td('pr_intervention.pr_closed'), unknown: td('pr_intervention.unknown') }[st] || td('pr_intervention.unknown')
+}
+// 诊断里无法核实的原始键映射为产品词；未覆盖的键统一归为「其他信息」，不直出内部字段名。
+function unknownLabel(k) {
+  const m = {
+    pr_status: td('pr_intervention.unknown_pr_status'),
+    related_issue_number: td('pr_intervention.unknown_related_issue'),
+    task_started: td('pr_intervention.unknown_task_started'),
+    failure: td('pr_intervention.unknown_failure'),
+    failed_version: td('pr_intervention.unknown_failed_version'),
+    current_version: td('pr_intervention.unknown_current_version'),
+  }
+  return m[k] || td('pr_intervention.unknown_other')
+}
+function prDiagFactSummary() {
+  const d = modal.prDiag
+  if (!d || !d.facts) return ''
+  const f = d.facts
+  const started =
+    f.task_started === false ? td('pr_intervention.task_not_started') : f.task_started === true ? td('pr_intervention.task_started') : td('pr_intervention.task_start_unknown')
+  return td('pr_intervention.fact_summary', {
+    status: prStatusLabel(f.pr_status),
+    started: started,
+    rounds: f.failure_rounds || 0,
+  })
+}
+function prDiagSuggestion() {
+  const d = modal.prDiag
+  if (!d || !d.summary) return '—'
+  const s = d.summary
+  if (s.code === 'no_failures') return td('pr_intervention.summary_no_failures')
+  const started =
+    s.task_started === false ? td('pr_intervention.task_not_started') : s.task_started === true ? td('pr_intervention.task_started') : td('pr_intervention.task_start_unknown')
+  return td('pr_intervention.fact_summary', {
+    status: prStatusLabel(s.pr_status),
+    started: started,
+    rounds: s.failure_rounds || 0,
+  }) + td(s.has_undisposed ? 'pr_intervention.summary_undisposed' : 'pr_intervention.summary_all_disposed')
+}
+function prActionLabel(action) {
+  return action && action.action ? td('pr_intervention.action_' + action.action) : ''
+}
+function prActionTarget(action) {
+  return action && action.target ? td('pr_intervention.target_' + action.target) : ''
+}
+function openPrDiagEvidence() {
+  const d = modal.prDiag
+  const seq = d && d.facts && d.facts.event_seq
+  if (seq) G.app.nav('event', seq)
+}
+// 已有同事件的介入单：优先打开原单继续处理。
+function openExistingIntervention() {
+  const n =
+    modal.prDiag && modal.prDiag.facts && modal.prDiag.facts.existing_intervention_issue
+  if (!n) return
+  modal.open = false
+  app().nav('pipe', String(n))
+}
+function choosePrAction(action) {
+  if (!action || action.blocked) return
+  modal.error = ''
+  modal.prAction = action
+  const f = (modal.prDiag && modal.prDiag.facts) || {}
+  if (!modal.prEventSeq && f.event_seq) modal.prEventSeq = Number(f.event_seq) || 0
+  if (action.creates_issue) {
+    const tk = modal.task || {}
+    modal.prStage = 'create'
+    modal.title = prActionLabel(action) + td('pr_intervention.title_suffix', { n: tk.issue_number || '' })
+    modal.desc = buildPrInterventionDesc(tk, action, f)
+    if (f.scene_id) modal.sceneId = f.scene_id
+  } else {
+    modal.prStage = 'dispose'
+    modal.linkIssue = ''
+    modal.linkIssueError = ''
+    syncPrStageFromFacts(f)
+  }
+}
+function submitPrIntervention() {
+  const tk = modal.task
+  const parts = prRepoParts(tk)
+  if (!tk || !modal.title.trim() || !modal.desc.trim()) {
+    modal.error = td('pr_intervention.err_missing_fields')
+    return
+  }
+  const f = (modal.prDiag && modal.prDiag.facts) || {}
+  const action = modal.prAction || {}
+  const evSeq = Number(modal.prEventSeq) || Number(f.event_seq) || 0
+  modal.submitting = true
+  modal.error = ''
+  API()
+    .post('/issues/' + encodeURIComponent(parts.owner) + '/' + encodeURIComponent(parts.repo), {
+      title: modal.title.trim(),
+      description: modal.desc.trim(),
+      scene_id: modal.sceneId,
+      pr_intervention: {
+        pr_number: Number(tk.issue_number) || 0,
+        event_seq: evSeq,
+        round: prFailureRound(evSeq),
+        failed_version: prVersionText(f.failed_version),
+        current_version: prVersionText(f.current_version),
+        action: action.action || '',
+        target: action.target || '',
+        acceptance: td('pr_intervention.acceptance_text', { action: prActionLabel(action) }),
+      },
+    })
+    .then(function (d) {
+      modal.submitting = false
+      modal.open = false
+      if (d && d.existing && d.issue_number) {
+        // 已有同事件的介入单：打开原单继续处理，而不是只弹提示。
+        app().showToast(td('pr_intervention.toast_existing_issue', { n: d.issue_number }))
+        app().nav('pipe', String(d.issue_number))
+      } else {
+        app().showToast(td('pr_intervention.toast_created', { action: prActionLabel(action) }))
+      }
+      loadTasks()
+    })
+    .catch(function (e) {
+      modal.submitting = false
+      modal.error = (e && e.detail && e.detail.message) || (e && e.message) || td('pr_intervention.err_create_failed')
+    })
+}
+function submitPrDisposition() {
+  const tk = modal.task
+  const parts = prRepoParts(tk)
+  const f = (modal.prDiag && modal.prDiag.facts) || {}
+  const evSeq = Number(modal.prEventSeq) || Number(f.event_seq) || 0
+  if (!modal.disposeReason.trim()) {
+    modal.error = td('pr_intervention.err_missing_dispose_reason')
+    return
+  }
+  if (!evSeq) {
+    modal.error = td('pr_intervention.err_missing_event_seq')
+    return
+  }
+  modal.submitting = true
+  modal.error = ''
+  API()
+    .post(
+      '/issues/' +
+        encodeURIComponent(parts.owner) +
+        '/' +
+        encodeURIComponent(parts.repo) +
+        '/pr/' +
+        encodeURIComponent(tk.issue_number) +
+        '/disposition',
+      {
+        event_seq: evSeq,
+        action: 'mark_disposed',
+        reason: modal.disposeReason.trim(),
+        evidence: modal.disposeEvidence.trim(),
+        scene_id: f.scene_id || modal.sceneId || '',
+        intervention_issue: (modal.linkIssue || '').trim(),
+      }
+    )
+    .then(function () {
+      modal.submitting = false
+      modal.open = false
+      app().showToast(td('pr_intervention.toast_disposed'))
+      loadTasks()
+    })
+    .catch(function (e) {
+      modal.submitting = false
+      // 写入失败保留待办：不关弹窗、不提示完成，只展示原因。
+      modal.error =
+        (e && e.detail && e.detail.message) || (e && e.message) || td('pr_intervention.err_dispose_failed')
+    })
 }
 function openCrossPipelineModal(tk) {
   if (!tk) return
@@ -3309,6 +4057,13 @@ function removeModalAttach(idx) {
 }
 // 提交
 function submitModal() {
+  if (modal.mode === 'pr') {
+    if (modal.prStage === 'dispose') return submitPrDisposition()
+    if (modal.prStage === 'create') return submitPrIntervention()
+    // 诊断/动作选择阶段：底部按钮只作关闭，不产生写入。
+    modal.open = false
+    return
+  }
   const repo = currentRepo()
   const repoKey = repo ? repo.repoKey || repo.fullName || '' : ''
   if (modal.mode === 'cross') {
@@ -3483,8 +4238,10 @@ function resetAndLoad() {
   return loadTasks()
 }
 function loadTasks(opts) {
+  // Issue #6879：取数前先对齐仓库上下文，别用旧仓库的快照打新仓库的请求。
+  syncRepoContext()
   const repo = repoOf()
-  const repoKey = repo ? repo.repoKey || repo.fullName || '' : ''
+  const repoKey = repoKeyOf(repo)
   loadSortPref()
   const append = !!(opts && opts.append)
   const merge = !!(opts && opts.merge)
@@ -3557,6 +4314,11 @@ function loadTasks(opts) {
     .get(apiUrl)
     .then(function (d) {
       if (seq !== taskReqSeq) return // 已被更新的请求取代：loading 旗标归最新请求所有
+      if (repoKey !== currentRepoKey()) {
+        // 在途期间仓库已切换：丢弃旧仓库响应，由仓库变更链重建当前视图。
+        syncRepoContext()
+        return
+      }
       if (G.window._currentView !== 'tasks') {
         tasksLoading.value = false
         tasksAppendLoading.value = false
@@ -3565,7 +4327,7 @@ function loadTasks(opts) {
       notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
       tasksAppendLoading.value = false
       tasksLoading.value = false
-      const items = d.issues || d.tasks || []
+      const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       if (append || merge) {
         // 第 1 屏对账：未滚动时按第 1 屏清理已删除项（口径只覆盖已加载的第 1 屏）
         if (merge && taskServerPage <= 2) {
@@ -3578,6 +4340,7 @@ function loadTasks(opts) {
           })
         }
         // 按 id 去重合并：已有项原地更新字段（轮询不整表重排），新项尾部追加
+        tasks.value = scopeTasks(tasks.value, repoKey)
         const byId = {}
         tasks.value.forEach(function (t) {
           byId[t.id] = t
@@ -3608,7 +4371,12 @@ function loadTasks(opts) {
       }
       loaded.value = true
       loadError.value = ''
-      // Issue #175: 刷新详情指向新对象（旧引用字段已过时）
+      reconcileRestoredFilters()
+      // Issue #175: 刷新选中/详情指向新对象（旧引用字段已过时）
+      if (sel.value) {
+        const updated = tasks.value.find((tk) => tk.id === sel.value.id)
+        sel.value = updated || null
+      }
       if (detailView.value) {
         const updatedD = tasks.value.find((tk) => tk.id === detailView.value.id)
         if (updatedD) detailView.value = updatedD
@@ -3861,6 +4629,12 @@ function pollTick() {
     stopPoll()
     return
   }
+  // Issue #6879：轮询先识别仓库上下文漂移，命中即整表重建，绝不把新仓库行 merge 进旧仓库帧。
+  if (syncRepoContext()) {
+    loadTasks()
+    loadTakeovers()
+    return
+  }
   const needRefresh = tasks.value.some(function (tk) {
     return (
       ((tk.status === 'active' || tk.status === 'processing') && tk.scene_source !== 'vod') ||
@@ -3937,9 +4711,18 @@ function onSessionExpired() {
 function relogin() {
   if (app() && app().showLogin) app().showLogin()
 }
+// Issue #6879：仓库上下文变化（关联仓库跳转 / 前进后退回放）广播到工作台，
+// 挂载期间即丢弃上一仓库的列表、看板列游标与详情派发查询，无需等下次轮询。
+function onRepoContextChanged() {
+  if (syncRepoContext()) {
+    loadTasks()
+    loadTakeovers()
+  }
+}
 onMounted(function () {
   G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
   G.window.addEventListener('grape:session-expired', onSessionExpired)
+  G.window.addEventListener('grape:repo-context-changed', onRepoContextChanged)
   // Issue #341: 纯数字 param 视为深链 issue_number
   if (
     props.initialParam !== undefined &&
@@ -3961,6 +4744,8 @@ onMounted(function () {
     G.window._deeplinkIssueNumber = null
   }
   G.window._pendingTaskDetailId = null
+  // Issue #6832：首屏请求前恢复上次筛选，保证 statuses=/creators= 口径与上次一致
+  loadFilters()
   loadTasks()
   loadTakeovers()
   startPoll()
@@ -3969,6 +4754,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-expired', onSessionExpired)
+  G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
   disarmLoadWatchdog()
   stopPoll()
   teardownListObserver()
@@ -4094,6 +4880,36 @@ onBeforeUnmount(function () {
   height: 6px;
   border-radius: 50%;
   background: #3b82f6;
+}
+.isk-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 320px;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--b);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--t3);
+  background: var(--chip-bg);
+  flex-shrink: 0;
+}
+.isk-filter-chip-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.isk-filter-chip-x {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--t3);
+}
+.isk-filter-chip-x:hover {
+  color: var(--t);
 }
 .isk-popover {
   position: absolute;
@@ -5340,5 +6156,43 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-fdot.isk-pulse),
 .isk :deep(.isk-node-dot.isk-pulse) {
   animation: iskPulse 1.2s ease-in-out infinite;
+}
+/* Issue #6789：PR 介入弹窗——诊断事实卡 + 动作卡片 + 处置表单 */
+.isk-pr-diag {
+  margin-bottom: 12px;
+}
+.isk-pr-wrap {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-weight: 500;
+}
+.isk-pr-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.isk-pr-action {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  padding: 10px 12px;
+  border: 0.5px solid var(--b, #e3e6ee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  cursor: pointer;
+}
+.isk-pr-action:hover {
+  border-color: var(--a, #0071e3);
+}
+.isk-pr-action.is-blocked {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.isk-pr-action-why {
+  font-size: 11px;
+  color: var(--t3, #86868b);
 }
 </style>

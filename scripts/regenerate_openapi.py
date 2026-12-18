@@ -27,7 +27,11 @@ os.environ.setdefault(
 )
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
-from src.api.openapi import custom_openapi, write_contract_integrity_baseline
+from src.api.openapi import (
+    contract_command_groups,
+    custom_openapi,
+    write_contract_integrity_baseline,
+)
 from src.domains.contracts import deprecation as contract_gate
 from src.kernel.help_page_gen import write_contract_baseline, write_openapi_contract
 from src.api.main import app
@@ -79,6 +83,24 @@ def main(argv=None) -> int:
         # 唯一通道，此处不得再做 baseline 校验（否则新增端点 → gate 拒 → 永远定不了基，
         # 门禁自锁；删侧观察期门禁在下方 check_deprecation_gate 仍然全量执行，纪律不失）。
         schema = custom_openapi(app, check_baseline=False)
+        # 组级完整性基线（contracts/openapi_baseline.json）的判定对象是四进程合并契约
+        # （enforce_contract_integrity 作用在 compose_contract 之后），不是 legacy 全量
+        # 渲染：legacy 还含只挂单进程的端点（/api/tasks/commit-binding 网关落 worker，
+        # 合并契约不含它）。按 legacy 口径写基线，生产门禁恒差这些端点。
+        from src.api import openapi_merge
+        from src.api.grape_server import app as mgmt_app
+        production = openapi_merge.compose_contract(mgmt_app)
+        # compose 在 peer 渲染失败时 fail-open 少并进程（只 WARNING）——此时写基线等于
+        # 把门禁判定基准降小。组集合由 legacy 全量渲染给出，少组即拒绝。
+        legacy_groups = contract_command_groups(schema)
+        prod_groups = contract_command_groups(production)
+        if prod_groups != legacy_groups:
+            print("OpenAPI: merged contract groups differ from legacy render "
+                  f"(missing={sorted(legacy_groups - prod_groups)}, "
+                  f"extra={sorted(prod_groups - legacy_groups)}) — refusing to "
+                  "re-baseline: a peer process failed to render or the process "
+                  "role is not the management entry", file=sys.stderr)
+            return 2
         # Issue #2837：写基线前先过删侧观察期门禁——与 scripts/check-openapi-
         # endpoints.py --update-baseline 走同一个 check_deprecation_gate，
         # --reason 自由文本说明不得成为绕过观察期的第二条放行口
@@ -90,9 +112,14 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         if released is not None:
-            gate_errors = contract_gate.check_deprecation_gate(
-                schema.get("paths") or {}, released["paths"],
-                contract_gate.current_release_index())
+            # 两份基线各自按自身端点集判删侧（legacy 全量 / 生产合并），
+            # 任一份出现未挂牌删除都拒绝，写哪份都不能绕过观察期。
+            gate_errors = []
+            for _schema in (schema, production):
+                gate_errors.extend(contract_gate.check_deprecation_gate(
+                    _schema.get("paths") or {}, released["paths"],
+                    contract_gate.current_release_index()))
+            gate_errors = list(dict.fromkeys(gate_errors))
             if gate_errors:
                 print("OpenAPI: deprecation observation window gate FAILED — "
                       "refusing to re-baseline (Issue #2837挂牌→观察→删除纪律; "
@@ -105,8 +132,9 @@ def main(argv=None) -> int:
         print(f"  endpoint_count={data['endpoint_count']} "
               f"change_reason={data['change_reason']}")
         # 组级完整性基线（contracts/openapi_baseline.json）同一通道重定基：
-        # contract_integrity() 的判定基准，端点有意增删必须同步，否则门禁恒红（QA G-5）
-        integrity = write_contract_integrity_baseline(schema, change_reason=reason)
+        # contract_integrity() 的判定基准，端点有意增删必须同步，否则门禁恒红（QA G-5）。
+        # 取生产合并契约而非 legacy 渲染——见上方口径说明。
+        integrity = write_contract_integrity_baseline(production, change_reason=reason)
         print("OpenAPI: integrity baseline updated -> contracts/openapi_baseline.json")
         print(f"  endpoint_count={integrity['endpoint_count']} "
               f"groups={len(integrity['groups'])} change_reason={integrity['change_reason']}")

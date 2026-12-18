@@ -4,6 +4,7 @@ from src.kernel.domain_db import cursor as _domain_cursor
 import io as _io
 
 import hashlib, os, re, tempfile, zipfile, json, shutil, stat as _stat
+import collections
 import logging
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Response, Query, Body, Path
@@ -499,13 +500,8 @@ def _replace_skill_files(skill_id: int, entries: list[tuple[str, int]]) -> None:
             "skill_file_insert", (uuid7_str(), int(skill_id), path[:_FILE_PATH_MAX], int(size)))
 
 
-def _ensure_official_skill_files(skill_id: int, scope: str, content: str) -> list[tuple[str, int]]:
-    """文件清单缺失时按技能来源惰性补建（官方技能为部署内置目录，无 zip 可解析）。"""
-    rows = _rt_skills.read_all_any("skill_files_by_skill", (int(skill_id),))
-    if rows:
-        return [(r[0], int(r[1] or 0)) for r in rows]
-    if scope != "official":
-        return []
+def _official_skill_file_entries(skill_id: int) -> list[tuple[str, int]]:
+    """从部署内置目录解析官方技能文件清单（只读，不落库）。"""
     entries: list[tuple[str, int]] = []
     try:
         from src.kernel.config import resolve_official_skill_path
@@ -522,9 +518,21 @@ def _ensure_official_skill_files(skill_id: int, scope: str, content: str) -> lis
             entries.sort(key=lambda x: x[0])
     except Exception:
         entries = []
-    if entries:
-        _replace_skill_files(skill_id, entries)
     return entries
+
+
+def _ensure_official_skill_files(skill_id: int, scope: str, content: str) -> list[tuple[str, int]]:
+    """详情读路径的文件清单解析：只读，缺失时从内置目录现算，不写库。
+
+    官方技能为部署内置目录，无 zip 可解析；GET 语义只读，清单缺失时直接从本地
+    内置目录算出返回，不在请求内写库。
+    """
+    rows = _rt_skills.read_all_any("skill_files_by_skill", (int(skill_id),))
+    if rows:
+        return [(r[0], int(r[1] or 0)) for r in rows]
+    if scope != "official":
+        return []
+    return _official_skill_file_entries(skill_id)
 
 
 def _ensure_official_skill_version(skill_id: int, content: str, created_at: str) -> str:
@@ -778,7 +786,8 @@ def _related_skills(skill_id: int, scope: str, agent_type: str, tags: list[str],
     return [x[3] for x in ranked[:_RELATED_SKILL_COUNT]]
 
 
-def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) -> dict:
+def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str,
+                           files_override: list[tuple[str, int]] | None = None) -> dict:
     """by-id 返回补齐 D2/D3/D5/D6/D9/D11 字段（单一出口，两个存储分支共用）。"""
     sid = int(payload.get("id") or 0)
     if not sid:
@@ -823,7 +832,8 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
          "is_latest": i == 0}
         for i, r in enumerate(versions_rows)
     ]
-    files = _ensure_official_skill_files(sid, scope, content)
+    files = (files_override if files_override is not None
+             else _ensure_official_skill_files(sid, scope, content))
     payload["files"] = [{"path": p, "size": int(s)} for p, s in files]
     payload["file_count"] = len(files)
     try:
@@ -1163,6 +1173,8 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
     先按 skill_name 精确匹配，匹配到则按名称过滤；
     匹配不到则按 description + display_name + agent_type 做关键词匹配。
     不调 LLM（第一期简单实现）——分词后匹配技能描述。
+    取数覆盖 official / repo / user 三档（Issue #6989），结果按调用方读授权过滤
+    （repo 档 `_skill_repo_readable`、user 档只认本人），不可读的技能不出现。
     返回 [{skill_id, name, display_name, description, category_id, category_name, match_reason}]
     """
     from src.kernel.session_manager import db, db_lock
@@ -1172,6 +1184,27 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
     if not q:
         return {"skills": []}
 
+    # 读授权判定输入（uid / 可读仓库集合 / tk_ 绑定仓库）每请求预取一次
+    # （Issue #6989）：repo 档沿用 `_skill_repo_readable`，user 档只认本人。
+    # 不可读的行不出现在检索结果里——检索不该暴露其他仓库的技能名与描述。
+    _read_ctx = _skill_read_context(user)
+
+    def _row(r):
+        # 列序契约与 skill_scope_exact/skill_scope_all 的 SELECT 对齐(单一解析点, 防列序漂移)
+        return (int(r[0]), str(r[1] or ""), str(r[2] or ""), str(r[3] or ""),
+                str(r[4] or ""), (int(r[5]) if r[5] is not None else 0),
+                str(r[6] or ""), str(r[7] or ""), str(r[8] or ""))
+
+    _SkillRow = collections.namedtuple(
+        "_SkillRow", "id name display_name description agent_type category_id scope owner_id created_by")
+
+    def _readable(rows: list) -> list:
+        return [
+            r for r in (_SkillRow(*_row(x)) for x in rows)
+            if _skill_read_access(r.scope, r.owner_id, r.id, user,
+                                  created_by=r.created_by, ctx=_read_ctx)[0]
+        ]
+
     # 批量查分类名称（在 db_lock 外查，避免 SQLite cursor 复用）
     cat_map = {}
     try:
@@ -1180,21 +1213,22 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
     except Exception:
         pass
 
-    # 1. 先按 skill_name 精确匹配
+    # 1. 先按 skill_name 精确匹配（official / repo / user 三档，official 行优先）
     with db_lock:
         c = db.cursor()
-        from src.kernel.domain_read import runtime_lib as _ru_lib_4e3919_f
-        _ru_lib_4e3919 = _ru_lib_4e3919_f(foreign_only=True)
-        if _ru_lib_4e3919 is not None:
-            exact_rows = _ru_lib_4e3919.read_all("skill_4e3919", (q, q),)
+        from src.kernel.domain_read import runtime_lib as _ru_lib_scope_exact_f
+        _ru_lib_scope_exact = _ru_lib_scope_exact_f(foreign_only=True)
+        if _ru_lib_scope_exact is not None:
+            exact_rows = _ru_lib_scope_exact.read_all("skill_scope_exact", (q, q),)
         else:
-            exact_rows = _rt_skills.read_all_any("skill_official_exact", (q, q))
+            exact_rows = _rt_skills.read_all_any("skill_scope_exact", (q, q))
 
+    exact_rows = _readable(exact_rows)
     if exact_rows:
         return {"skills": [
-            {"skill_id": r[0], "name": r[1], "display_name": r[2] or r[1],
-             "description": r[3] or "", "category_id": r[5] or 0,
-             "category_name": cat_map.get(r[5] or 0, ""), "match_reason": "名称精确匹配"}
+            {"skill_id": r.id, "name": r.name, "display_name": r.display_name or r.name,
+             "description": r.description, "category_id": r.category_id or 0,
+             "category_name": cat_map.get(r.category_id or 0, ""), "match_reason": "名称精确匹配"}
             for r in exact_rows
         ]}
 
@@ -1208,16 +1242,16 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
 
     with db_lock:
         c = db.cursor()
-        from src.kernel.domain_read import runtime_lib as _ru_lib_ded9f4_f
-        _ru_lib_ded9f4 = _ru_lib_ded9f4_f(foreign_only=True)
-        if _ru_lib_ded9f4 is not None:
-            all_skills = _ru_lib_ded9f4.read_all("skill_ded9f4", ())
+        from src.kernel.domain_read import runtime_lib as _ru_lib_scope_all_f
+        _ru_lib_scope_all = _ru_lib_scope_all_f(foreign_only=True)
+        if _ru_lib_scope_all is not None:
+            all_skills = _ru_lib_scope_all.read_all("skill_scope_all", ())
         else:
-            all_skills = _rt_skills.read_all_any("skill_official_all")
+            all_skills = _rt_skills.read_all_any("skill_scope_all")
 
     results = []
-    for r in all_skills:
-        skill_id, name, display_name, desc, agent_type, cat_id = r
+    for r in _readable(all_skills):
+        skill_id, name, display_name, desc, agent_type, cat_id = (r.id, r.name, r.display_name, r.description, r.agent_type, r.category_id)
         display_name = display_name or name
         desc = desc or ""
         # 计算命中关键词
@@ -1426,16 +1460,17 @@ def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 
             zip_url = storage.temporary_url(object_key)  # 用户点击下载时动态签发
         except Exception:
             zip_url = ""
-        # 文件清单缺失时从对象包解析（D9 存量官方技能/历史上传）
+        # 文件清单缺失时从对象包解析（D9 存量官方技能/历史上传）；读请求内只解析
+        # 并返回，不落库（Issue #6784）。
+        _files_override = None
         try:
-            if not _rt_skills.read_one_any("skill_file_count", (current_id,)) or \
-                    int((_rt_skills.read_one_any("skill_file_count", (current_id,)) or [0])[0] or 0) == 0:
+            _cnt_row = _rt_skills.read_one_any("skill_file_count", (current_id,))
+            if not _cnt_row or int((_cnt_row or [0])[0] or 0) == 0:
                 _raw_zip = storage.read_bytes(object_key)
-                _entries = _list_zip_entries(_raw_zip or b"")
-                if _entries:
-                    _replace_skill_files(int(current_id), _entries)
+                # 空/损坏 zip 返回 []，必须保持 None 让内置目录回退生效。
+                _files_override = _list_zip_entries(_raw_zip or b"") or None
         except Exception:
-            pass
+            _files_override = None
         return _decorate_skill_detail({
             "id": current_id,
             "name": row[0], "display_name": row[1] or row[0], "description": row[2] or "",
@@ -1456,7 +1491,7 @@ def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 
             "cat_l2_id": l2_id or 0,
             "category": category_payload,
             "tags": tags,
-        }, user, scope, content)
+        }, user, scope, content, files_override=_files_override)
     # ===== local 分支 =====
     # user/repo 技能：均衡负载环境下 local 存储会导致文件只存在单机，OBS 不可用时直接报 503
     if scope in ("user", "repo"):
@@ -2635,6 +2670,119 @@ def _platform_llm_chat(prompt: str, *, max_tokens: int):
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"AI 填写失败: {e}"})
 
 
+def build_skill_category_prompt(cat_tree) -> tuple[str, dict]:
+    """把技能分类树渲染成提示词清单，并返回 {一级 id: {二级 id}} 供合法性校验。
+
+    分类树缺失（迁移未执行/测试库）时 cat_tree 为空，返回空清单与空映射：
+    模型仍可产出概述，分类建议统一落 0。
+    """
+    cat_lines = []
+    valid_l2: dict[int, set[int]] = {}
+    for l1 in cat_tree or []:
+        kids = l1.get("children") or []
+        valid_l2[int(l1.get("id") or 0)] = {int(k.get("id") or 0) for k in kids}
+        names = "、".join(f"{k.get('id')}={k.get('name')}" for k in kids) or "无"
+        cat_lines.append(f"- 领域 {l1.get('id')}={l1.get('name')}；子领域 {names}")
+    return "\n".join(cat_lines), valid_l2
+
+
+def build_skill_meta_prompt(content: str, cat_block: str, instruction: str = "") -> str:
+    """构造 skill ai-fill 提示词（单技能端点与批量脚本的唯一来源）。
+
+    文案规范见 grape_skill/rewrite/CONVENTIONS.md（详情页信息稿统一口径）：
+    概述用「该 Skill」作主体、可核查能力与边界说话、不写营销词与流程箭头。
+    提示词只依赖正文与分类清单，两个调用方传入同样的 content/cat_block/instruction
+    即得到逐字一致的提示词（批量与详情页同源可断言）。
+    """
+    prompt = (
+        "你是技能市场详情页的元信息编辑。请阅读下面的 SKILL.md，只输出一个 JSON 对象，不要代码块、不要解释。\n"
+        "行文总规范（全部字段适用）：\n"
+        "- 主体统一用「该 Skill」，正文不出现内部技术名（qa/issue/vod 等目录名）\n"
+        "- 不复述技能名与标题；Agent、Skill、PR、Issue、A2A、CI、IaC 等术语保留英文，中英文之间加半角空格\n"
+        "- 不写「业界领先」「最强」「高效全面」等不可核查的营销词，能量化就量化（如「五轴审查」「≤3 次重试」）\n"
+        "- 边界要写清楚：明确「不做什么」与越权时的处理方式\n"
+        "- 中文全角标点，分句优先用分号；禁止出现「→」或「->」流程箭头\n"
+        "字段要求：\n"
+        f"- summary: 不超过{_SUMMARY_MAX}字的中文摘要，一句话说清「对谁、做什么、凭什么」，不复述概述内容\n"
+        "- description: 技能概述，60-140字、2-4句，依次讲清定位、能力结构、质量原则；直接从定位与场景切入\n"
+        "- intro: 对象，键为 scope/steps/products/constraints/review，每项不超过"
+        f"{_INTRO_TEXT_MAX}字，无信息用空字符串。写法：scope=适用范围（覆盖哪些触发与对象、明确排除项）；"
+        "steps=关键步骤链（动词开头、每步一句话、能看出前后依赖，不写命令与参数）；"
+        "products=产物说明（列出可核查的交付物及其用途）；"
+        "constraints=约束简述（只读/权限边界/凭据安全等硬约束）；"
+        "review=人工评审点（写清哪类决策、哪种风险、什么条件下需要人工介入，不写「必要时人工确认」这类空话）。"
+        "除 scope 外，steps/products/constraints/review 必须逐条列举：每条单独一行、以「1. 2. 3.」编号开头"
+        "（JSON 字符串内用 \\n 换行），不要用分号把多条挤成一段\n"
+        "- custom_vars: 数组，列出技能运行前必须由用户提供的变量（从 SKILL.md 的环境变量表/示例命令里判断），"
+        "每项 {name: 大写变量名, desc: 不超过 40 字的填写说明, example: 格式或示例（可空）}；"
+        "平台注入变量（GRAPE_*/REPO_*/ACCOUNT/ISSUE_NUMBER 等）和脚本内部赋值不要列；没有则输出 []\n"
+        f"- cat_l2_id: 从下面「子领域」清单里挑 1 个最贴合的数字 id；若无合适项填 0\n"
+        f"- cat_l1_id: 所挑子领域所属领域的数字 id（cat_l2_id 为 0 时从领域清单挑 1 个）\n"
+        f"- tags: 4-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不重复、不与 Agent 类型或分类名重名，"
+        "不要使用 vod/issue/coding/qa/sre/chat/auto\n"
+        f"可选分类（只能从这些 id 里挑，不得自造）：\n{cat_block}\n"
+        f"SKILL.md 内容：\n{content[:_AI_FILL_CONTENT_MAX_CHARS]}"
+    )
+    if instruction:
+        prompt += f"\n额外要求（优先满足，但不得违反上面的行文总规范）：{instruction}"
+    return prompt
+
+
+def normalize_ai_category(meta: dict, valid_l2: dict) -> dict:
+    """按分类树校验模型建议的领域/子领域，非法值归 0（端点与批量共用口径）。"""
+    try:
+        l1_id = int(meta.get("cat_l1_id") or 0)
+    except (TypeError, ValueError):
+        l1_id = 0
+    try:
+        l2_id = int(meta.get("cat_l2_id") or 0)
+    except (TypeError, ValueError):
+        l2_id = 0
+    if l2_id and l2_id not in valid_l2.get(l1_id, set()):
+        # 给了子领域但父领域不匹配：按子领域反查父领域，查不到则丢弃子领域
+        parent = next((p for p, kids in valid_l2.items() if l2_id in kids), 0)
+        if parent:
+            l1_id = parent
+        else:
+            l2_id = 0
+    meta["cat_l1_id"] = l1_id if l1_id in valid_l2 else 0
+    meta["cat_l2_id"] = l2_id if meta["cat_l1_id"] else 0
+    return meta
+
+
+def generate_skill_meta(content: str, cat_tree, *, instruction: str = "",
+                        llm_chat=None) -> tuple[dict, dict | None]:
+    """把已读取的 SKILL.md 正文 → 平台 LLM → 规整后的概览 meta（空 dict 表示无有效字段）。
+
+    返回值 (meta, fill_meta)；fill_meta 记录实际使用模型与提示词哈希（Issue #6079）。
+    这是单技能端点与批量脚本共用的生成内核：同一 content/cat_tree/instruction 下
+    两者走同一提示词、同一规整、同一分类校验。
+    """
+    from src.kernel.llm import AI_FILL_MAX_TOKENS
+    cat_block, valid_l2 = build_skill_category_prompt(cat_tree)
+    prompt = build_skill_meta_prompt(content, cat_block, instruction)
+    raw_result = (llm_chat or _platform_llm_chat)(prompt, max_tokens=AI_FILL_MAX_TOKENS)
+    fill_meta = None
+    if isinstance(raw_result, str):
+        raw = raw_result
+    else:
+        from src.kernel.llm import build_fill_record
+        raw = raw_result.text
+        record = build_fill_record(raw_result, prompt)
+        fill_meta = {
+            "model_used": record["model_used"],
+            "per_fill_model": record["per_fill_model"],
+            "prompt_hash": record["prompt_hash"],
+        }
+    meta = _normalize_ai_meta(raw)
+    if not meta:
+        return {}, fill_meta
+    normalize_ai_category(meta, valid_l2)
+    if fill_meta:
+        meta.update(fill_meta)
+    return meta, fill_meta
+
+
 def _resolve_convert_target(target: str, body_repo: str, user: dict) -> tuple[str, str]:
     """校验目标 scope 并解析目标 owner，返回 (target_owner, repo_label)。"""
     user_id = str(user.get("id") or "")
@@ -2916,7 +3064,6 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
     if isinstance(body, dict):
         instruction = str(body.get("instruction") or "").strip()[:AI_INSTRUCTION_MAX_CHARS]
     import asyncio
-    from src.kernel.llm import AI_FILL_MAX_TOKENS
     # QA A4：async handler 内不做同步 DB / OBS 读——全部卸载到线程，避免阻塞事件循环。
     row = await asyncio.to_thread(_rt_skills.read_one_any, "skill_meta_row", (int(skill_id),))
     if not row:
@@ -2939,88 +3086,13 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
             logger.warning("ai_fill: category tree unavailable, degrade to empty: %s", e)
             return []
     cat_tree = await asyncio.to_thread(_cat_options)
-    cat_lines = []
-    valid_l2 = {}
-    for l1 in cat_tree:
-        kids = l1.get("children") or []
-        valid_l2[int(l1.get("id") or 0)] = {int(k.get("id") or 0) for k in kids}
-        names = "、".join(f"{k.get('id')}={k.get('name')}" for k in kids) or "无"
-        cat_lines.append(f"- 领域 {l1.get('id')}={l1.get('name')}；子领域 {names}")
-    cat_block = "\n".join(cat_lines)
-
-    # 文案规范见 grape_skill/rewrite/CONVENTIONS.md（详情页信息稿统一口径）：
-    # 概述用「该 Skill」作主体、可核查能力与边界说话、不写营销词与流程箭头。
-    prompt = (
-        "你是技能市场详情页的元信息编辑。请阅读下面的 SKILL.md，只输出一个 JSON 对象，不要代码块、不要解释。\n"
-        "行文总规范（全部字段适用）：\n"
-        "- 主体统一用「该 Skill」，正文不出现内部技术名（qa/issue/vod 等目录名）\n"
-        "- 不复述技能名与标题；Agent、Skill、PR、Issue、A2A、CI、IaC 等术语保留英文，中英文之间加半角空格\n"
-        "- 不写「业界领先」「最强」「高效全面」等不可核查的营销词，能量化就量化（如「五轴审查」「≤3 次重试」）\n"
-        "- 边界要写清楚：明确「不做什么」与越权时的处理方式\n"
-        "- 中文全角标点，分句优先用分号；禁止出现「→」或「->」流程箭头\n"
-        "字段要求：\n"
-        f"- summary: 不超过{_SUMMARY_MAX}字的中文摘要，一句话说清「对谁、做什么、凭什么」，不复述概述内容\n"
-        "- description: 技能概述，60-140字、2-4句，依次讲清定位、能力结构、质量原则；直接从定位与场景切入\n"
-        "- intro: 对象，键为 scope/steps/products/constraints/review，每项不超过"
-        f"{_INTRO_TEXT_MAX}字，无信息用空字符串。写法：scope=适用范围（覆盖哪些触发与对象、明确排除项）；"
-        "steps=关键步骤链（动词开头、每步一句话、能看出前后依赖，不写命令与参数）；"
-        "products=产物说明（列出可核查的交付物及其用途）；"
-        "constraints=约束简述（只读/权限边界/凭据安全等硬约束）；"
-        "review=人工评审点（写清哪类决策、哪种风险、什么条件下需要人工介入，不写「必要时人工确认」这类空话）。"
-        "除 scope 外，steps/products/constraints/review 必须逐条列举：每条单独一行、以「1. 2. 3.」编号开头"
-        "（JSON 字符串内用 \\n 换行），不要用分号把多条挤成一段\n"
-        "- custom_vars: 数组，列出技能运行前必须由用户提供的变量（从 SKILL.md 的环境变量表/示例命令里判断），"
-        "每项 {name: 大写变量名, desc: 不超过 40 字的填写说明, example: 格式或示例（可空）}；"
-        "平台注入变量（GRAPE_*/REPO_*/ACCOUNT/ISSUE_NUMBER 等）和脚本内部赋值不要列；没有则输出 []\n"
-        f"- cat_l2_id: 从下面「子领域」清单里挑 1 个最贴合的数字 id；若无合适项填 0\n"
-        f"- cat_l1_id: 所挑子领域所属领域的数字 id（cat_l2_id 为 0 时从领域清单挑 1 个）\n"
-        f"- tags: 4-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不重复、不与 Agent 类型或分类名重名，"
-        "不要使用 vod/issue/coding/qa/sre/chat/auto\n"
-        f"可选分类（只能从这些 id 里挑，不得自造）：\n{cat_block}\n"
-        f"SKILL.md 内容：\n{content[:_AI_FILL_CONTENT_MAX_CHARS]}"
-    )
-    if instruction:
-        prompt += f"\n额外要求（优先满足，但不得违反上面的行文总规范）：{instruction}"
-    raw_result = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
-    # Issue #6079：正常走结构化结果；旧桩/兼容层直接返回文本时降级为无模型标注。
-    fill_meta = None
-    if isinstance(raw_result, str):
-        raw = raw_result
-    else:
-        from src.kernel.llm import build_fill_record
-        raw = raw_result.text
-        record = build_fill_record(raw_result, prompt)
-        fill_meta = {
-            "model_used": record["model_used"],
-            "per_fill_model": record["per_fill_model"],
-            "prompt_hash": record["prompt_hash"],
-        }
-    meta = _normalize_ai_meta(raw)
+    # Issue #6776：提示词/LLM/规整/分类校验统一走 generate_skill_meta，
+    # 批量脚本与详情页「全部重新生成」共用同一内核（同源可断言）。
+    meta, _fill_meta = await asyncio.to_thread(
+        generate_skill_meta, content, cat_tree, instruction=instruction)
     if not meta:
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": "AI 填写失败：模型未返回有效字段"})
-    # 分类：只接受真实存在的 id，模型乱填一律按未选处理
-    try:
-        l1_id = int(meta.get("cat_l1_id") or 0)
-    except (TypeError, ValueError):
-        l1_id = 0
-    try:
-        l2_id = int(meta.get("cat_l2_id") or 0)
-    except (TypeError, ValueError):
-        l2_id = 0
-    if l2_id and l2_id in valid_l2.get(l1_id, set()):
-        pass
-    elif l2_id:
-        # 给了子领域但父领域不匹配：按子领域反查父领域
-        parent = next((p for p, kids in valid_l2.items() if l2_id in kids), 0)
-        if parent:
-            l1_id = parent
-        else:
-            l2_id = 0
-    meta["cat_l1_id"] = l1_id if l1_id in valid_l2 else 0
-    meta["cat_l2_id"] = l2_id if meta["cat_l1_id"] else 0
-    if fill_meta:
-        meta.update(fill_meta)
     return meta
 
 

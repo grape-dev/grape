@@ -28,11 +28,40 @@
         <div class="error">{{ t('settings.common.load_failed', { msg: error }) }}</div>
       </template>
       <template v-else>
+        <!-- Issue #7037：「仓库接入」是凭据唯一入口——按后端缺失清单渲染，并给出
+             重建 webhook / 生成验签密钥 / 用我的账号重新托管三个动作。 -->
+        <div class="cd sv__connect">
+          <h3 class="sv__bot-title">{{ t('settings.host.repo_access_title') }}</h3>
+          <div v-if="adminRequired" class="sv__health sv__health--warn">
+            {{ t('settings.host.admin_required') }}
+          </div>
+          <p v-if="!missingFields.length && !adminRequired" class="ts t2">
+            {{ t('settings.host.repo_access_ok') }}
+          </p>
+          <template v-if="missingFields.length">
+            <p class="ts t2 sv__missing-title">{{ t('settings.host.missing_title') }}</p>
+            <ul class="sv__missing">
+              <li v-for="f in missingFields" :key="f">{{ missingLabel(f) }}</li>
+            </ul>
+          </template>
+          <div v-if="missingFields.length || adminRequired" class="sv__actions">
+            <!-- Issue #7037：用户只点一次。重建 webhook / 生成验签密钥 / 用我的账号托管
+                 都是中间步骤，由前端按顺序自动走完，不再摊成三个按钮让人选。 -->
+            <button class="bt bt-p" :disabled="actionRunning" @click="repairHosting">
+              {{ actionRunning ? t('settings.host.action_running')
+                               : t('settings.host.action_repair_all') }}
+            </button>
+            <p class="ts t2 sv__repair-hint">{{ t('settings.host.action_repair_hint') }}</p>
+          </div>
+        </div>
         <div class="cd">
           <h3 class="sv__bot-title">{{ t('settings.credentials.devops_bot_title') }}</h3>
           <!-- Issue #4411：仓库维度凭据健康状态（state 由后端 credential_expiry 判定，
                前端只渲染——ok / soon / expired / unknown / none） -->
-          <div class="sv__health" :class="healthClass">{{ healthText }}</div>
+          <div class="sv__health" :class="healthClass">
+            {{ healthText }}
+            <span v-if="healthExpires" class="ts"> {{ healthExpires }}</span>
+          </div>
           <div class="srow">
             <label>{{ t('settings.credentials.bot_token') }}</label>
             <input v-model="botToken" type="password" :placeholder="botPlaceholder" />
@@ -108,6 +137,7 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
+import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis
 
@@ -201,16 +231,25 @@ const health = computed(() => {
     days: h.expires_in_days,
   }
 })
+// Issue #6677：推送凭据的实测结论先于到期推算——路径 B 用的是托管人 PAT，失效不体现
+// 在仓库级 bot token 上，只认 credential_health 会把「已失效」显示成「无到期信息」。
+const pushHealth = computed(() => String((data.value && data.value.push_credential_health) || ''))
 const healthClass = computed(() => {
+  const p = pushHealth.value
+  if (BROKEN_PUSH_HEALTH.includes(p)) return 'sv__health--danger'
   const s = health.value.state
-  if (s === 'expired') return 'sv__health--danger'
+  if (s === PUSH_HEALTH.EXPIRED || s === PUSH_HEALTH.DENIED) return 'sv__health--danger'
   if (s === 'soon') return 'sv__health--warn'
   if (s === 'ok') return 'sv__health--ok'
   return 'sv__health--muted'
 })
 const healthText = computed(() => {
   const h = health.value
-  if (h.state === 'expired') return '⚠️ ' + t('settings.credentials.health_expired')
+  const p = pushHealth.value
+  if (p === PUSH_HEALTH.EXPIRED) return '⚠️ ' + t('settings.credentials.health_expired')
+  if (p === PUSH_HEALTH.DENIED) return '⚠️ ' + t('settings.credentials.health_denied')
+  if (h.state === PUSH_HEALTH.EXPIRED) return '⚠️ ' + t('settings.credentials.health_expired')
+  if (h.state === PUSH_HEALTH.DENIED) return '⚠️ ' + t('settings.credentials.health_denied')
   if (h.state === 'soon')
     return '⚠️ ' + t('settings.credentials.health_soon', { days: h.days })
   if (h.state === 'ok') return t('settings.credentials.health_ok')
@@ -218,7 +257,132 @@ const healthText = computed(() => {
   if (!h.hasCredential) return t('settings.credentials.health_missing')
   return t('settings.credentials.health_none')
 })
+// 到期登记只作提示（上游实测过期才是失效判据），有登记日才有这一句。
+const healthExpires = computed(() => {
+  const at = String((data.value && data.value.expires_at) || '')
+  return at ? t('settings.credentials.health_expires_at', { date: at }) : ''
+})
 const verifyClass = computed(() => (verifyOk.value === false ? 'sv__verify--danger' : 'sv__verify--ok'))
+
+// ── Issue #7037：仓库接入缺失清单 + 三个补全动作 ──
+const actionRunning = ref(false)
+const hostStatus = computed(() => String((data.value && data.value.host_status) || ''))
+const adminRequired = computed(
+  () => hostStatus.value === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED)
+const missingFields = computed(() => {
+  // Issue #7037：优先用全量 missing（webhook 未创建也算缺项）；老接口只回
+  // credential_missing_fields（要求 webhook 已建），保留兜底。
+  const d = data.value || {}
+  const arr = Array.isArray(d.missing) && d.missing.length
+    ? d.missing
+    : (d.credential_missing_fields || [])
+  return Array.isArray(arr) ? arr.filter(Boolean) : []
+})
+// 缺失项词条单一映射：未知字段显示原文，避免裸 key。
+function missingLabel(f) {
+  const key = 'settings.host.missing_' + f
+  const v = G.I18N.t(key)
+  return v === key ? String(f) : v
+}
+function _actionUrl(suffix) {
+  const r = repo.value || {}
+  return '/repos/' + r.owner + '/' + r.name + '/' + suffix + _repoProviderQuery(r)
+}
+function _reloadRepoData() {
+  const r = repo.value
+  if (!r) return
+  return G.API.get('/settings/gitcode-repo/' + r.owner + '/' + r.name + _repoProviderQuery(r))
+    .then((d) => {
+      data.value = d
+      loaded.value = true
+    })
+    .catch((e) => {
+      error.value = e.message
+      loaded.value = true
+    })
+}
+// Issue #7037：一键修复。用户只点一次，两步都在这一个动作里：
+//   ① webhook/rebuild —— 平台用已有令牌链（托管人 → 平台列 → rc → bot）重建 hook 并生成验签密钥；
+//   ② rehost —— ①没修好时，用「我」自己的令牌重建 hook 并把「我」设为托管人（推送凭据=我的令牌）。
+// 两步都失败才把最后一条人话原因抛给用户（如「本仓托管人是 X，需仓库管理员授权」）。
+// 失败文案由前端本地化（与 api.js 统一错误映射同约定）：后端 message 是中文单语，
+// 直接上屏会让英文界面出现中文。命中顺序为 message_key（后端下发的本地化键）→
+// _ERR_KEYS[error_code] → 全局 error.<code> 表 → 最后才回退后端原文。
+const _ERR_KEYS = {
+  REPO_ADMIN_REQUIRED: 'settings.host.err_repo_admin_required',
+  WEBHOOK_SECRET_NOT_APPLICABLE: 'settings.host.err_secret_not_applicable',
+  WEBHOOK_URL_NOT_CONFIGURED: 'settings.host.err_url_not_configured',
+  REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',
+  REHOST_REPAIR_FAILED: 'settings.host.err_rehost_repair_failed',
+  REPO_NOT_FOUND: 'settings.host.err_repo_not_found',
+  // 下面这些码由「一键修复」两条腿（webhook/rebuild、rehost）各自的上游失败抛出；
+  // 漏登一个就会回退中文原文。覆盖关系由
+  // tests/api/test_issue_7037_error_code_locale_coverage.py 从后端 raise 站点派生校验。
+  REPO_CREDENTIAL_REJECTED: 'settings.host.err_credential_rejected',
+  WEBHOOK_ACTION_FAILED: 'settings.host.err_webhook_action_failed',
+  REPO_KEY_INVALID: 'settings.host.err_repo_key_invalid',
+  NOT_REPO_OWNER: 'settings.host.err_not_repo_owner',
+  REPO_MOVED: 'settings.host.err_repo_moved',
+  REPO_DELETED: 'settings.host.err_repo_deleted',
+  // rehost 复用补绑入口，上游校验失败时抛这三个码（凭据过期 / 无该仓权限 / 上游不可达）
+  CREDENTIAL_TOKEN_REJECTED_UPSTREAM: 'settings.host.err_credential_token_rejected',
+  CREDENTIAL_PERMISSION_DENIED: 'settings.host.err_credential_permission_denied',
+  CREDENTIAL_VERIFY_FAILED: 'settings.host.err_credential_verify_failed',
+  ALREADY_REPO_HOST: 'settings.host.err_already_repo_host',
+  NOT_REPO_VISIBLE: 'settings.host.err_not_repo_visible',
+  REPO_NO_HOST: 'settings.host.err_repo_no_host',
+  REPO_PLATFORM_AMBIGUOUS: 'settings.host.err_repo_platform_ambiguous',
+}
+function _errText(e) {
+  const det = (e && (e.detail || {})) || {}
+  const code = String(det.error_code || '')
+  // 三级命中：后端下发的本地化键 → 本视图词条 → 全局 error.<code> 表
+  // （`shell/locales/*/app.json`，NOT_REPO_OWNER 等存量码在那里）。
+  const key = det.message_key || _ERR_KEYS[code]
+  if (key) {
+    // tOr：命中返回词条，未命中返回空串（t() 本身会把 key 原样返回，不能当命中）
+    const text = tOr(key, '')
+    if (text) return text
+  }
+  if (code) {
+    const shared = tOr('error.' + code, '')
+    if (shared) return shared
+  }
+  // 兜底：未登记的码不吞错，仍回后端原文（中文单语），并由上面的覆盖门禁拦住新增漏登。
+  return det.message || det.error_message || (e && e.message) || ''
+}
+function repairHosting() {
+  if (!repo.value || actionRunning.value) return
+  actionRunning.value = true
+  const errs = []
+  G.API.post(_actionUrl('webhook/rebuild'), {})
+    .catch((e) => { errs.push(_errText(e)); return null })
+    .then((d) => {
+      if (d && Array.isArray(d.missing) && !d.missing.length) return d
+      return G.API.post(_actionUrl('rehost'), {}).catch((e) => { errs.push(_errText(e)); return null })
+    })
+    .then((d) => {
+      actionRunning.value = false
+      _reloadRepoData()
+      if (d && Array.isArray(d.missing) && d.missing.length) {
+        G.app.showToast(t('settings.host.action_still_missing'), 'warning')
+        return
+      }
+      if (!d) {
+        G.app.showToast(errs[errs.length - 1] || t('settings.host.action_failed'), 'warning')
+        return
+      }
+      G.app.showToast(t('settings.host.action_ok'))
+    })
+    // CS3-08：末端兜底。上面两步都各自 catch 了上游失败，但成功分支里的
+    // _reloadRepoData / showToast 仍可能抛错——没有这一层，actionRunning 永远停在
+    // true，按钮禁用直到刷新页面。任何末端失败都复位并给出人话提示。
+    .catch((e) => {
+      actionRunning.value = false
+      _reloadRepoData()
+      G.app.showToast(_errText(e) || t('settings.host.action_failed'), 'warning')
+    })
+}
 
 // 同名仓跨平台隔离小工具：currentRepo 的带前缀 repo_key / 平台，供仓库级接口精确定位
 function _repoKey() {
@@ -285,8 +449,13 @@ function save() {
 
 function unhost() {
   const fullName = repo.value.fullName
+  // 清理范围只有一个来源（settings.host.unhost_warning）：确认弹窗把区块警告整段带进来，
+  // 避免弹窗与警告页各存一份清单后漂移（弹窗遮住区块警告，只按弹窗确认的人会漏项）。
   G.app.showConfirm(
-    t('settings.host.confirm_remove', { name: fullName }),
+    t('settings.host.confirm_remove', {
+      name: fullName,
+      scope: t('settings.host.unhost_warning')
+    }),
     function () {
       G.API.post('/repos/remove', { full_name: fullName, repo_key: _repoKey(), provider: _repoProvider() })
         .then(() => {
@@ -429,15 +598,7 @@ onMounted(() => {
   const r = repo.value
   if (!r) return // no current repo → select_repo_first hint (legacy behavior)
   loadMigrateOrgs() // Issue #543：目标组织下拉数据
-  G.API.get('/settings/gitcode-repo/' + r.owner + '/' + r.name + _repoProviderQuery(r))
-    .then((d) => {
-      data.value = d
-      loaded.value = true
-    })
-    .catch((e) => {
-      error.value = e.message
-      loaded.value = true
-    })
+  _reloadRepoData()
 })
 </script>
 
@@ -529,5 +690,21 @@ onMounted(() => {
 }
 .sv__subtabs {
   margin-bottom: 12px;
+}
+/* Issue #7037：仓库接入缺失清单与动作区 */
+.sv__missing-title {
+  margin: 6px 0 4px;
+}
+.sv__missing {
+  margin: 0 0 10px 18px;
+  padding: 0;
+  color: var(--t2);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.sv__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 </style>

@@ -63,14 +63,16 @@ class AishellDshACPBackend:
 
     def prepare_env(self, env: dict, cwd: str = "",
                     task_env: "dict | None" = None) -> "str | None":
-        if task_env:
+        # Issue #6872：即使没有敏感任务变量也调用——任务环境文件同时承载会话临时目录的
+        # 跨调用事实源与每调用复校验尾段，缺失它则 shell 工具调用读不到决策。
+        if task_env or env.get("TASK_TMPDIR") or env.get("SESSION_DIR"):
             try:
                 from src.domains.runtime.engine.task_env_file import apply_task_env_channel
-                apply_task_env_channel(env, cwd, task_env)
+                apply_task_env_channel(env, cwd, task_env or {})
             except Exception as _texc:  # noqa: BLE001 - 通道失败不阻断任务，但必须留痕
                 log.warning("prepare_env: task env file channel failed for cwd=%s: %s "
                             "(fallback to env)", cwd, _texc)
-                env.update(task_env)
+                env.update(task_env or {})
 
         # ② 会话凭据通道（既有逻辑，行为不变）
         sess_tok = env.get("GRAPE_SESSION_TOKEN", "")

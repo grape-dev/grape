@@ -4,10 +4,10 @@
 - `_engine_facts` 输出 broadcast_ok 并只在池/非定向语境影响 usable；
 - `_classify_unclaimed_reason` 新增互斥桶 broadcast_disabled（=1 仍 unclaimed）；
 - 定向语境（require_broadcast=False）不误判 broadcast_disabled；
-- `_check_stale_queued_tasks`：「健康分达标但不可认领」按 broadcast_disabled 分流——
-  source=auto 降级改派全局池一次，纯广播（source=''/explicit=0）快速失败且文案指向
-  关闭广播；MR !3073 R1：scene/显式集合（pool_explicit=1）不判 broadcast_disabled
-  （认领侧 #5978 广播关闭下仍放行，判死=假信号）；
+- `_check_stale_queued_tasks`：「健康分达标但不可认领」按 broadcast_disabled 归因——
+  任何来源（含 auto）都诚实失败且文案指向关闭广播，不再降级改派全局池（Issue #6990）；
+  Issue #6719：scene/显式集合（pool_explicit=1）同样做广播探测，集合内全关广播时报
+  broadcast_disabled（不再误记 unclaimed）；
 - `probe_claim_candidates`：candidate_count 不含广播关闭引擎，broadcast_off_engines 准确，
   no_broadcast_candidate 非结构性（structural=False）；
 - 旧 schema 缺 broadcast_enabled 列：两处均 fail-open、不抛错。
@@ -139,7 +139,7 @@ def test_unclaimed_reason_text_has_broadcast_disabled():
     assert "unclaimed" not in _text, "broadcast_disabled 文案不得再指向 unclaimed"
 
 
-# ── 2. 宽限到期收敛：scene 快速失败 / auto 降级 ──────────────────────────────
+# ── 2. 宽限到期收敛：任何来源诚实失败（Issue #6990 起不再降级） ─────────────
 
 def _patch_healthy(monkeypatch):
     import src.domains.runtime.engine.health_scorer as hs
@@ -165,10 +165,9 @@ def test_stale_legacy_source_broadcast_off_fails_with_broadcast_reason(monkeypat
     assert "全部不可达" not in msg, f"不得误报物理不可达，实际: {msg}"
 
 
-def test_stale_scene_broadcast_off_not_misjudged(monkeypatch):
-    """MR !3073 R1 修复①：source=scene 是显式圈定集合（resolve_pool_explicit 判 1），
-    认领侧广播关闭下仍放行 → 归因不得判 broadcast_disabled 判死（假信号）。
-    scene 任务广播关闭落 unclaimed 口径（与 directed 同轨），不再快速失败。"""
+def test_stale_scene_broadcast_off_reports_broadcast_disabled(monkeypatch):
+    """Issue #6719：source=scene 是显式圈定集合，归因侧同样执行广播探测——集合内
+    引擎全部关闭广播时统一输出 broadcast_disabled（不再误记 unclaimed）。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
@@ -181,9 +180,10 @@ def test_stale_scene_broadcast_off_not_misjudged(monkeypatch):
 
     status, result_text, errors, *_ = _row("t_i5935_scene2")
     msg = (result_text or "") + (errors or "")
-    assert status == "failed", f"scene 显式集合广播关闭按 unclaimed 收敛失败，实际 {status}"
-    assert "broadcast_disabled" not in msg, f"scene 显式集合不得误判广播关闭，实际: {msg}"
-    assert "unclaimed" in msg, f"scene 显式集合应落 unclaimed 口径，实际: {msg}"
+    assert status == "failed", f"scene 显式集合广播关闭应判死，实际 {status}"
+    assert "broadcast_disabled" in msg, f"scene 显式集合应报 broadcast_disabled，实际: {msg}"
+    assert "unclaimed" not in msg, f"不得再误报 unclaimed，实际: {msg}"
+    assert "broadcast_enabled=1" in msg, f"文案须给出打开广播的指引，实际: {msg}"
 
 
 def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch):
@@ -225,7 +225,9 @@ def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch)
     assert _row("t_i5935_claim")[0] == "running"
 
 
-def test_stale_auto_broadcast_off_degrades_once(monkeypatch):
+def test_stale_auto_broadcast_off_fails_with_binding_kept(monkeypatch):
+    """Issue #6990：auto 绑定关闭广播不再降级改派全局池——按 broadcast_disabled 诚实
+    失败，pool_engine_source 保持 auto、绑定不撕，失败含逐引擎归因。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59354, broadcast=0)
@@ -235,15 +237,12 @@ def test_stale_auto_broadcast_off_degrades_once(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, result_text, errors, peids, source = _row("t_i5935_auto")
-    assert status == "queued", f"auto 来源应降级改派而非立即失败，实际 {status}"
-    assert (peids or "") == "", "降级必须释放 pool_engine_ids"
-    assert source == "degraded", f"降级后 source 应为 degraded，实际 {source!r}"
-    assert "broadcast_disabled" in (result_text or ""), (
-        f"降级审计应记录 broadcast_disabled，实际: {result_text!r}")
-
-    # 已降级（名单为空）不再被本扫描段处理，避免反复降级。
-    svc._check_stale_queued_tasks()
-    assert _row("t_i5935_auto")[0] == "queued"
+    msg = (result_text or "") + (errors or "")
+    assert status == "failed", f"auto 来源广播关闭应诚实失败，实际 {status}"
+    assert json.loads(peids or "[]") == [59354], f"绑定不得被撕掉，实际 pool={peids!r}"
+    assert source == "auto", f"来源不得被改写成 degraded，实际 {source!r}"
+    assert "broadcast_disabled" in msg, f"失败原因须记录 broadcast_disabled，实际: {msg}"
+    assert "eng-59354" in msg, f"失败原因须含逐引擎归因，实际: {msg}"
 
 
 def test_stale_directed_broadcast_off_not_misjudged(monkeypatch):
@@ -309,9 +308,9 @@ def test_probe_all_broadcast_off_is_non_structural_diagnostic():
         probe = qs.probe_claim_candidates(db.cursor(), pool_tag=TAG, repo_key=REPO)
     assert probe.scope_engines == 0
     assert probe.broadcast_off_engines == 1
-    assert probe.reason_code == qs.REASON_NO_BROADCAST_CANDIDATE
+    assert probe.reason_code == qs.REASON_BROADCAST_DISABLED
     assert probe.structural is False, "广播关闭属可运维恢复项，不得结构性判死"
-    assert qs.REASON_NO_BROADCAST_CANDIDATE not in qs._STRUCTURAL_REASONS
+    assert qs.REASON_BROADCAST_DISABLED not in qs._STRUCTURAL_REASONS
     txt = qs.reason_text(probe, waited_seconds=120)
     assert "关闭广播" in txt and "broadcast_off_engines=1" in txt
 
@@ -321,7 +320,7 @@ def test_timeout_text_broadcast_off_not_self_contradictory():
     _mk_engine(59359, broadcast=0)
     with db_lock:
         probe = qs.probe_claim_candidates(db.cursor(), pool_tag=TAG, repo_key=REPO)
-    assert probe.reason_code == qs.REASON_NO_BROADCAST_CANDIDATE
+    assert probe.reason_code == qs.REASON_BROADCAST_DISABLED
     txt = qs.timeout_text(probe, waited_seconds=3600, cancel_seconds=3600)
     assert "关闭广播" in txt, f"广播关闭超时文案应指向开关，实际: {txt}"
     assert "scope 覆盖的引擎（0 台）" not in txt, f"不得再打印 0 台自相矛盾文案，实际: {txt}"

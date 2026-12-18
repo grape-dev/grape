@@ -1,5 +1,11 @@
 <template>
   <div class="dbv">
+    <!-- Issue #7037：进入仓库后的托管不完整提示——列表信标进入干活语境不可见，
+         同一 i18n 键与同一跳转（设置页该仓「仓库接入」）。 -->
+    <div v-if="credHintVisible" class="dbv-credhint">
+      <span>{{ hostHintText() }}</span>
+      <a @click="openRepoAccessFromWorkspace">{{ G.I18N.t('settings.host.repo_access_title') }}</a>
+    </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
@@ -790,7 +796,9 @@
       <!-- host banner -->
       <div v-if="hostBanner" :class="['dbv-hostbanner', { error: hostBanner.error }]">
         ⚠️ {{ hostBanner.text }}
-        <button @click="repairHost()">{{ hostBanner.btn }}</button>
+        <button @click="hostBanner.action === 'rebind' ? rebindCredential() : repairHost()">
+          {{ hostBanner.btn }}
+        </button>
       </div>
       <!-- Hero -->
       <div class="ap-hero">
@@ -1752,6 +1760,9 @@ import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
+import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { isRepoManaged } from '../lib/repos-managed.js'
+import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -2700,7 +2711,7 @@ function stripRepoPrefix(rk) {
   return stripRepoPrefixShared(rk)
 }
 // Issue #3943: 关联仓库选择面拓展为全量可操作仓库，选项显式标注托管状态
-// （托管标识以 in_managed 为准、is_hosted 仅表示 webhook 就绪；
+// （托管标识以 in_managed 为准、is_hosted 是凭据齐备的兼容字段；
 //   历史裸键的回显匹配与规范化见 lib/linked-repo.js）
 function linkedRepoLabel(r) {
   return linkedRepoDisplayName(r, t)
@@ -3629,9 +3640,30 @@ const webhookLabel = computed(() => {
 const hostBanner = computed(() => {
   const d = dashData.value || {}
   const hs = d.host_status || ''
-  if (!hs) return null
+  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
+  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
+  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
+  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
+  const ph = d.push_credential_health || ''
+  if (!hs && !ph) return null
   const err = d.host_error ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
+  if (ph === PUSH_HEALTH.EXPIRED || hs === CREDENTIAL_HOST_STATUS.EXPIRED)
+    return {
+      error: true,
+      text: t('dv2.host_credential_expired'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  if (ph === PUSH_HEALTH.DENIED || hs === CREDENTIAL_HOST_STATUS.DENIED)
+    return {
+      error: true,
+      text: t('dv2.host_credential_denied'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  // 凭据健康非失效（valid/unknown/临期提示）不是托管失败：没有 host_status 时不出 banner。
+  if (!hs) return null
   if (hs === 'bot_missing')
     return {
       error: true,
@@ -3683,6 +3715,29 @@ function repairHost() {
     .catch(function (e) {
       app().showToast(t('dv2.host_fix_req_failed') + (e.detail?.message || e.message || t('dv2.unknown')))
     })
+}
+
+// Issue #6677：凭据失效/无权限的修复入口是「补绑」，不是 repair-host（后者只重查
+// webhook/bot）。补绑表单只在项目列表里有一份——这里置深链标记后切过去，由列表
+// 装载完成后按 repo_key 打开，避免第二份 token 表单与两套校验口径。
+function rebindCredential() {
+  let rk = ''
+  try {
+    rk = (currentRepo() || {}).repoKey || ''
+  } catch (e) {
+    /* ignore */
+  }
+  // Issue #6677：跨视图交接走 lib/repos-bind-handoff（sessionStorage，键名单源，CS5-16）
+  stashReposBind(rk)
+  try {
+    if (G && G.app && typeof G.app.nav === 'function') {
+      G.app.nav('repos')
+      return
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  window.location.hash = '#repos'
 }
 
 // ═══ 主入口：renderDashboard(data) ═══
@@ -5712,8 +5767,80 @@ function saveSceneRecommend() {
     })
 }
 
+// ═══ Issue #7037：托管不完整提示（工作区顶部）═══
+// 单一判定来自 /repos/member 的 missing（后端 credential_state_fields，全量缺项，
+// 含 webhook 未建）；兼容字段 credential_missing 只覆盖「webhook 已建但凭据不全」那一段，
+// 不能单独用。前端不另算凭据完整性。
+const credHintVisible = ref(false)
+function hostHintText() {
+  return G.I18N.t('settings.host.half_hosted_hint')
+}
+function openRepoAccessFromWorkspace() {
+  const repo = currentRepo()
+  if (!repo) return
+  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与列表页共用同一实现。
+  stashCurrentRepo({ owner: repo.owner, name: repo.name, repoKey: repo.repoKey })
+  if (app().nav) app().nav('settings')
+}
+// 顶部提示只需一行仓库状态，不为此单独拉一次全量 /repos/member：复用已有两条来源
+//   1) 已加载的成员仓库清单（linkedRepoOptions）直接用；
+//   2) 同一时刻的并发调用共享一个在途请求（in-flight 去重）。
+// 一次挂载最多一个请求，且不做跨挂载缓存——不存在陈旧时间窗。
+const _memberReposInflight = { current: null }
+function _memberRepos() {
+  if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
+    return Promise.resolve(linkedRepoOptions.value)
+  }
+  if (_memberReposInflight.current) return _memberReposInflight.current
+  _memberReposInflight.current = API()
+    .get('/repos/member')
+    .then(function (d) {
+      _memberReposInflight.current = null
+      return (d && d.repos) || []
+    })
+    .catch(function () {
+      _memberReposInflight.current = null
+      return []
+    })
+  return _memberReposInflight.current
+}
+function loadCredentialHint() {
+  const repo = currentRepo()
+  if (!repo || !repo.owner || !repo.name) {
+    credHintVisible.value = false
+    return
+  }
+  const fullName = repo.owner + '/' + repo.name
+  _memberRepos()
+    .then(function (rows) {
+      const row =
+        rows.find(function (r) {
+          return repo.repoKey && r.repo_key === repo.repoKey
+        }) ||
+        rows.find(function (r) {
+          return r.full_name === fullName
+        })
+      // 存在性判定与卡片/排序共用同一实现（lib/repos-managed）。
+      const managed = isRepoManaged(row)
+      // 缺项读全量 missing（兼容字段 credential_missing 只覆盖「webhook 已建」那一段）。
+      const incomplete = !!(row && ((row.missing || []).length
+        || (row.credential_missing_fields || []).length || row.credential_missing))
+      credHintVisible.value = !!(managed && incomplete)
+    })
+    .catch(function () {
+      credHintVisible.value = false
+    })
+}
+
 // ═══ 生命周期 ═══
+// 切仓（app.js switchRepo）会广播 grape:repo-change：顶部「托管凭据未补全」提示必须
+// 跟着当前仓库重算，否则提示会停在旧仓的结论上。
+function _onRepoChange() {
+  loadCredentialHint()
+}
 onMounted(function () {
+  loadCredentialHint()
+  window.addEventListener('grape:repo-change', _onRepoChange)
   // 引擎弹窗内的场景筛选下拉靠 outside-click 收起（技能面板已改弹窗，不再由这里关闭）
   document.addEventListener('click', onDocClick)
   // #3355：节点插件中文名映射（installed ∪ 市场）
@@ -5753,6 +5880,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   uninstallNavGuard()
+  window.removeEventListener('grape:repo-change', _onRepoChange)
   document.removeEventListener('click', onDocClick)
   G.window._dashboardEditing = false
 })
@@ -5766,6 +5894,24 @@ onBeforeUnmount(function () {
 .dbv .error {
   padding: 40px;
   text-align: center;
+}
+/* Issue #7037：工作区顶部托管不完整提示（细条，不抢主内容） */
+.dbv-credhint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--r);
+  background: color-mix(in srgb, var(--r) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--r) 24%, transparent);
+}
+.dbv-credhint a {
+  cursor: pointer;
+  text-decoration: underline;
+  color: inherit;
 }
 /* 按钮 */
 .ap-btn {

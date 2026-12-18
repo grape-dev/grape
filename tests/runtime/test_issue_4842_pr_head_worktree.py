@@ -551,7 +551,7 @@ def test_prompt_marks_degraded_unverified_requires_pulls_get_retry():
     }
     prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
     assert "degraded_unverified" in prompt
-    assert "`GRAPE_DELIVERY_DEGRADED_REASON` 以 `pr_query_failed` 为前缀" in prompt
+    assert "`GRAPE_DELIVERY_DEGRADED_REASON` prefixed with `pr_query_failed`" in prompt
     assert "grape git-repo pulls get" in prompt
 
 
@@ -569,10 +569,10 @@ def test_prompt_a2a_pr_number_only_carries_degraded_guidance():
         "payload": {"pr_number": 11769, "context": "请复审 PR"},
     }
     prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
-    assert "被审 PR head（一致性锚点）" in prompt
-    assert "本任务复核 PR #11769" in prompt
+    assert "Reviewed PR head (consistency anchor)" in prompt
+    assert "This task reviews PR #11769" in prompt
     assert "degraded_unverified" in prompt
-    assert "`GRAPE_DELIVERY_DEGRADED_REASON` 以 `pr_query_failed` 为前缀" in prompt
+    assert "`GRAPE_DELIVERY_DEGRADED_REASON` prefixed with `pr_query_failed`" in prompt
     assert "grape git-repo pulls get" in prompt
 
 
@@ -589,7 +589,7 @@ def test_prompt_review_head_anchor_only_for_qa():
         "payload": {"pull_request": {"number": 11769, "title": "t", "body": "b",
                                      "head": {"sha": "a" * 40, "ref": "feat/x"}}},
     }
-    assert "被审 PR head（一致性锚点）" in build_devops_agent_prompt(
+    assert "Reviewed PR head (consistency anchor)" in build_devops_agent_prompt(
         evt, [], "", ["qa"], agent_type="qa")
-    assert "被审 PR head（一致性锚点）" not in build_devops_agent_prompt(
+    assert "Reviewed PR head (consistency anchor)" not in build_devops_agent_prompt(
         evt, [], "", ["sre"], agent_type="sre")

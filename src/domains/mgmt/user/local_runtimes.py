@@ -28,6 +28,13 @@ def probe_and_persist_local_runtimes() -> dict:
         ``{"probed": [...], "installed": [...]}`` —— ``probed`` 是完整探测结果
         （含未安装引擎，已落库），``installed`` 只含本机已发现的引擎。
     """
+    # 架构复审 R3：mgmt 不得直连 runtime 内部模块，经 public 契约取判定。
+    from src.domains.runtime.public import local_engine_recognition_disabled
+    if local_engine_recognition_disabled():
+        # Issue #6736：开关判定必须在发现/探测之前——此前的落库阶段闸门挡不住
+        # 发现期间已拉起的本机引擎子进程。
+        return {"probed": [], "installed": []}
+
     from src.domains.runtime.public import discover_runtimes
     from src.domains.runtime.public import probe_local_engines
     from src.domains.runtime.public import scan_local_skills_with_detail

@@ -266,8 +266,9 @@ ALTERS_SKILL_ENGINE_COLUMNS = (
     # ===== Issue #498: 健康统计自愈留痕（失败衰减窗口有效失败数 + 最近失败时间）=====
     "ALTER TABLE runtime_health_scores ADD COLUMN failed_tasks_effective INTEGER DEFAULT 0",
     "ALTER TABLE runtime_health_scores ADD COLUMN last_failure_at TEXT DEFAULT ''",
-    # ===== Issue #6405: 零有效交付计数（独立可观测维度，不回溯改写历史/不参与健康分）=====
-    "ALTER TABLE runtime_health_scores ADD COLUMN zero_delivery_tasks INTEGER DEFAULT 0",
+    # Issue #6405 zero_delivery_tasks 不在本常量（冻结老轨，存量库不执行 → 读侧 1054
+    # 现算风暴，Issue #6864 现场 40 分钟 69 次）：改注册式迁移 202612150001
+    # （migrations/runtime_health_scores_zero_delivery_column.py），口径同 Issue #3773。
     # ===== Issue-11: skill 表加 is_featured + like_count =====
     "ALTER TABLE skill ADD COLUMN is_featured INTEGER DEFAULT 0",
     "ALTER TABLE skill ADD COLUMN like_count INTEGER DEFAULT 0",

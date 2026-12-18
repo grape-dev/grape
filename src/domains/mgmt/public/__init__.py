@@ -31,6 +31,55 @@ from typing import Any
 
 from src.kernel import db_registry
 
+# Issue #7037：「写仓 Agent」与「托管凭据是否齐备」的对外契约。runtime 派发前要拦
+# 「必然跑一轮再失败」的写仓动作，但它只能经本模块拿判据，不能直连
+# ``mgmt.user.repo_credential_guard``（域内部模块）。角色集合留在域内，这里只给判定。
+
+def is_write_repo_agent(agent_name: str) -> bool:
+    """该 Agent 是否写仓库（派发前需要托管凭据齐备）。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        WRITE_REPO_AGENTS as _WRITE_REPO_AGENTS,
+    )
+
+    return str(agent_name or "") in _WRITE_REPO_AGENTS
+
+
+def repo_credential_incomplete(repo_key: str) -> dict | None:
+    """仓库托管凭据缺项；齐备/未托管返回 None（与域内判据同一实现）。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        repo_credential_incomplete as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def repo_credential_guard_code() -> str:
+    """凭据不完整守卫的错误码（``REPO_CREDENTIAL_INCOMPLETE``）。
+
+    调用方要按错误码分流 409，不能自己写死字符串；单一路径来自域内守卫模块。
+    """
+    from src.domains.mgmt.user.repo_credential_guard import REPO_CREDENTIAL_INCOMPLETE
+
+    return REPO_CREDENTIAL_INCOMPLETE
+
+
+def require_repo_credentials_complete(
+        repo_key: str, action_label: str = "", user=None,
+        allow_incomplete_credentials: bool = False) -> None:
+    """写仓动作前置：缺**推送凭据**且未显式豁免时抛 409 REPO_CREDENTIAL_INCOMPLETE。
+
+    判据与动作实际需要对齐：webhook / 验签密钥缺失不拦（那是平台收事件的能力，
+    不影响写仓）。detail 里 ``missing_fields`` 是阻断项、``repo_missing_fields`` 是全量缺项。
+
+    豁免走 ``allow_incomplete_credentials``（不是派发门禁的 ``force``）：只有明确的
+    人工动作、且调用方身份是平台管理员时才真正放行，并写审计。
+    """
+    from src.domains.mgmt.user.repo_credential_guard import (
+        require_repo_credentials_complete as _impl,
+    )
+
+    _impl(repo_key, action_label, user, allow_incomplete_credentials)
+
 
 @contextmanager
 def _mgmt_cursor(write: bool = False):
@@ -625,6 +674,28 @@ def repo_issue_url(repo_key: str, issue_number) -> str:
     from src.domains.mgmt.repo_web_urls import issue_url as _impl
 
     return _impl(repo_key, issue_number)
+
+
+# Single-source component sets for official-feedback routing (Issue #7025).
+# Both feedback_routes_to_official() and feedback_pending_rows SQL derive from
+# these constants; adding a new official scope/kind only requires changing here.
+_OFFICIAL_FEEDBACK_SCOPES = ("official",)
+_OFFICIAL_FEEDBACK_KINDS = ("cli", "platform")
+
+
+def feedback_routes_to_official(source, skill_scope, feedback_kind) -> bool:
+    """反馈是否按「官方技能仓」路由（唯一判定口径）。
+
+    官方技能 / CLI / 平台（项目自身组件）反馈一律进官方技能仓，与反馈所属仓库无关；
+    其余（repo/user 技能类、source='user'）按反馈所属仓库路由。官方支路的 issue_url
+    由转换器建出官方单后回写，不能预填当前任务 Issue —— 建单写链接、待转换互斥与
+    只读回填都据此判定，避免各处口径分叉。
+    """
+    is_user = (source or "agent") == "user"
+    scope = (skill_scope or "").lower()
+    kind = (feedback_kind or "").lower()
+    return (not is_user) and (scope in _OFFICIAL_FEEDBACK_SCOPES
+                              or kind in _OFFICIAL_FEEDBACK_KINDS)
 
 
 def get_dispatch_aggregate_comment(dispatch_id: str, terminal_status: str,
@@ -1416,6 +1487,10 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            # OAuth 身份原值（api/deps.py 取 token / 预刷新判定；任意拓扑）
            "oauth_token_status_any", "token_expires_at_any", "stored_access_token_any",
            "mark_external_identity_expired_any",
+           # Issue #6677：凭据级健康（401/403 回流 / 成功自愈 / 读取投影）
+           "get_credential_health_any", "set_credential_health_any",
+           "repo_credential_target_any", "record_repo_credential_failure_any",
+           "record_repo_credential_success_any", "push_credential_health_any",
            # 事件动作过滤器启用规则（api/event_rule.py 的 L1 准入判定；任意拓扑）
            "event_action_filter_enabled_rows",
            # 流水线责任人展示（runtime/routes/pipeline.py；任意拓扑）
@@ -1425,7 +1500,9 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "health",
            # 组织下派快照读取口（A10 整改：runtime 引擎经 public 读取）
            "load_org_snapshot_files", "get_org_dispatch_snapshot",
-           "org_dispatch_terminal_statuses", "pipeline_transition", "node_role"]
+           "org_dispatch_terminal_statuses", "pipeline_transition", "node_role",
+           # A11 整改：runtime 处置权限闸跨域布尔出口（不直连 mgmt.user.db）
+           "has_user_repo_row"]
 
 
 # ---------- 命名查询白名单（P4 读路径：runtime 域代码读 mgmt 表） ----------
@@ -2025,10 +2102,79 @@ def installation_revoke(conn, channel_type: str, scope: str, app_id: str, key: s
     """解绑：置 revoked（不硬删），返回受影响行数。"""
     cur = conn.execute(
         "UPDATE grape_t_channel_installation SET status='revoked', updated_at=datetime('now') "
-        "WHERE channel_type=? AND scope=? AND legacy_app_id=? "
+        "WHERE status<>'revoked' AND channel_type=? AND scope=? AND legacy_app_id=? "
         "AND COALESCE(NULLIF(repo_key,''), owner_user_id)=COALESCE(?,?)",
         (channel_type, scope, app_id, key, key))
     return int(getattr(cur, "rowcount", 0) or 0)
+
+
+# ===== 89 轮 F1：安装表拓扑自适应原语（runtime 侧读写统一入口，SQL 只在本域留一份）=====
+# 供 src/domains/runtime/im/engine_wiring 的读/写调用：替代其自写
+# `uses_own_dsn ? db_pair : _connect` 回落（第三处拓扑判定，违反 kernel
+# 唯一路由原则）。写路径经 cross_write（W2「lib 同步写」通道，见
+# docs/weekly-11/cross-domain-write-channel.csv:17）提交幂等意图后落到本族。
+
+
+def installation_active_row_any(scope: str, key: str, channel_type: str = "") -> tuple | None:
+    """按轨 + 归属 key 取最新活跃安装行（六列），拓扑自适应。"""
+    with _any_cursor() as c:
+        return installation_active_row(c, scope, key, channel_type)
+
+
+def installation_config_by_app_any(app_id: str, scope: str, key: str) -> str | None:
+    """按 legacy_app_id 取该轨安装的 config 原文，拓扑自适应。"""
+    with _any_cursor() as c:
+        return installation_config_by_app(c, app_id, scope, key)
+
+
+def installation_upsert_any(channel_type: str, scope: str, owner_user_id: str,
+                            repo_key: str, config: dict, app_id: str) -> None:
+    """幂等 upsert 安装行（复用 migrations_001 公开入口），拓扑自适应写。"""
+    from src.kernel.migration_loader import load_migration_module
+    _m = load_migration_module("001_channel_tables")
+    class _CurAsConn:
+        """sqlite 游标适配成 conn 形态（migrations_001 的 upsert 用 conn.cursor()）。"""
+
+        def __init__(self, cur):
+            self._cur = cur
+
+        def cursor(self):
+            return self._cur
+
+        def execute(self, sql, params=None):
+            return self._cur.execute(sql) if params is None else self._cur.execute(
+                sql, tuple(params))
+
+    with _any_cursor(write=True) as c:
+        _m.upsert_installation(_CurAsConn(c), channel_type, scope, owner_user_id,
+                               repo_key, config, app_id)
+
+
+def installation_activate_any(app_id: str, scope: str, key: str) -> None:
+    """把该 app 的安装行置 active，拓扑自适应写。"""
+    with _any_cursor(write=True) as c:
+        installation_activate(c, app_id, scope, key)
+
+
+def installation_non_revoked_row_any(scope: str, key: str, channel_type: str = "") -> tuple | None:
+    """按轨 + 归属 key 取最新一条**未撤销**行（95 轮 R1：含 disabled——
+    解绑补偿定位不得只看 active，否则 disabled 渠道的 revoke 重放静默 0 行
+    被记成 applied）。"""
+    sql = ("SELECT id, channel_type, scope, owner_user_id, repo_key, config "
+           "FROM grape_t_channel_installation WHERE status<>'revoked' AND scope=? "
+           "AND COALESCE(NULLIF(repo_key,''), owner_user_id)=COALESCE(?,?)")
+    params: list = [scope, key, key]
+    if channel_type:
+        sql += " AND channel_type=?"
+        params.append(channel_type)
+    with _any_cursor() as c:
+        return c.execute(sql + " ORDER BY updated_at DESC LIMIT 1", tuple(params)).fetchone()
+
+
+def installation_revoke_any(channel_type: str, scope: str, app_id: str, key: str) -> int:
+    """解绑：置 revoked（不硬删），返回受影响行数，拓扑自适应写。"""
+    with _any_cursor(write=True) as c:
+        return installation_revoke(c, channel_type, scope, app_id, key)
 
 
 def installation_active_configs(conn) -> list[tuple]:
@@ -2177,6 +2323,12 @@ def _any_tx():
 # 调用方必须自带本地兜底 SQL —— 兜底 SQL 正是跨域表引用的来源。这里一律可移植
 # 方言（`?`），自有 DSN → mgmt 连接；单库 / 视图期 / 测试 → 进程主库，同一份 SQL
 # 两条连接都能执行，调用方不需要（也不允许）再留兜底 SQL。
+
+# Official-feedback routing SQL fragments, derived from the same constants as
+# feedback_routes_to_official() (Issue #7025).
+_official_scope_clause = " OR ".join(
+    f"LOWER(COALESCE(skill_scope,''))='{_s}'" for _s in _OFFICIAL_FEEDBACK_SCOPES)
+_official_kind_list = ",".join(f"'{_k}'" for _k in _OFFICIAL_FEEDBACK_KINDS)
 
 _ANY_QUERIES: dict[str, str] = {
     # D109 平台对象模型（四表归 mgmt 域）：runtime 读平台卡、写 bot 巡检状态都走本域
@@ -2718,6 +2870,18 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND bot_github_token IS NOT NULL AND bot_github_token!='' LIMIT 1"),
     "repo_bot_token_status": "SELECT bot_token_status FROM managed_repos WHERE repo_key=? LIMIT 1",
     "repo_bot_token_status_set": "UPDATE managed_repos SET bot_token_status=? WHERE repo_key=?",
+    # Issue #6677：凭据级健康（user_credentials，mgmt 域）。
+    # 按归一形态 (user_id, provider, kind) 定位单行；空值=未知（存量不回填）。
+    "user_credential_health_get": (
+        "SELECT health, health_reason, checked_at FROM user_credentials "
+        "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=? LIMIT 1"),
+    "user_credential_health_set": (
+        "UPDATE user_credentials SET health=?, health_reason=?, checked_at=? "
+        "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?"),
+    # 读托管仓的推送凭据归属：路径 B 看 host_user_id，路径 A 看仓库级 bot 状态。
+    "managed_repo_credential_target": (
+        "SELECT COALESCE(host_user_id,''), COALESCE(bot_token_status,'') "
+        "FROM managed_repos WHERE repo_key=? LIMIT 1"),
     # 用户 token 原始值（token_resolver 的 read_stored_token：读侧解密在调用方，
     # 本域只交出密文；status IN (1, 4) 覆盖「正常 + 标记过期」两种存量口径）
     "ei_stored_access_token": (
@@ -2775,6 +2939,14 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_origin_task": (
         "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? LIMIT 1"),
+    # Issue #6911：同会话对该 PR 的成功写事件，供 PR 元数据写守卫作归属旁证。
+    # PR 号与 Issue 号是两个独立号段：建 PR 按 content_type=pr 记 PR 号（content_id）；
+    # 改 PR / PR 评论另记 content_type=pr_write + issue_number=PR 号。Issue 目标评论记
+    # issue_comment + Issue 号，天然不会命中本查询。
+    "outbound_ledger_session_touched_pr": (
+        "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND origin_task=? AND ((content_type='pr' AND content_id=?) "
+        "OR (content_type='pr_write' AND issue_number=?)) LIMIT 1"),
     # ── 反馈状态联动（api/feedback_status.py；user_feedback 归 mgmt）───────────
     # 原实现在 api 进程主库直发 SQL：三库拓扑下 user_feedback 在 mgmt 库（视图 0）→
     # 1146 被两处顶层 except 吞成「0 条更新」，反馈状态联动（#673）整体静默失效。
@@ -2794,8 +2966,9 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_external_mark_status": (
         "UPDATE user_feedback SET status=? WHERE id=? AND is_deleted=0"),
     "feedback_internal_sync_page": (
+        # 内部联动以 `issue_id` 为唯一关联键，`issue_url` 非其必要条件（后者只服务外部支路）。
         "SELECT f.id, f.status, f.issue_id, f.handler_name FROM user_feedback f "
-        "WHERE f.issue_url!='' AND f.issue_id IS NOT NULL AND f.is_deleted=0 "
+        "WHERE f.issue_id IS NOT NULL AND f.is_deleted=0 "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
     # 内部联动原语句没有任何 is_deleted 守卫（已转换行的回写不看软删标记），照抄。
     "feedback_internal_set_status": "UPDATE user_feedback SET status=? WHERE id=?",
@@ -2804,14 +2977,23 @@ _ANY_QUERIES: dict[str, str] = {
     # api 进程库没有 user_feedback（视图 0 → 1146），待转换队列恒空、转换器整体停摆。
     # 列序（16 列，末列为 Issue #3731 的连续失败轮次）/ 谓词 / ORDER BY / LIMIT
     # 逐字照抄；只用 `?` 占位符。
-    # 入选口径照抄：未转换（issue_url='')、未软删，且 source='agent' 或
-    # source='user' 且带仓库上下文（repo_key 非空，Issue #673）—— 不额外加过滤。
+    # 入选口径：未转换（issue_url='')、未软删，且 source='agent' 或 source='user'
+    # 且带仓库上下文（repo_key 非空，Issue #673）。
+    # 内部 issue_id 与待建单互斥：已挂单的行其内部 Issue 就是转换目标，不得再建单，
+    # 否则「既有 Issue 已关闭 + 同标题无开放单」会给同一反馈另开重复单。官方支路
+    # （feedback_routes_to_official）例外——其转换目标是官方技能仓的新单，内部 issue_id
+    # 只是任务归属，不构成「已挂单」，仍需入队建官方单。
+    # 官方路由组件集合由 _OFFICIAL_FEEDBACK_SCOPES / _OFFICIAL_FEEDBACK_KINDS 单源驱动，
+    # 与 feedback_routes_to_official() 同口径（Issue #7025）。
     "feedback_pending_rows": (
         "SELECT id, repo_key, task_id, agent_type, skill_name, skill_scope, "
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
         "source, username, convert_fail_count "
         "FROM user_feedback WHERE issue_url='' AND is_deleted=0 "
         "AND COALESCE(conversion_state,'')='' "
+        "AND ((issue_id IS NULL OR issue_id=0) "
+        f"     OR (source='agent' AND ({_official_scope_clause} "
+        f"         OR LOWER(COALESCE(feedback_kind,'')) IN ({_official_kind_list})))) "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
         "ORDER BY id LIMIT ?"),
     # 回写守卫 `issue_url=''` 逐字保留：已转换行不被二次覆盖（重放 / 并发安全）。
@@ -2961,6 +3143,52 @@ _ANY_QUERIES: dict[str, str] = {
     # 停用的分类不应再把新同步的技能挂上去。列序 `(slug, id)` 与原语句一致。
     "skill_category_active_ids": (
         "SELECT slug, id FROM skill_category WHERE is_active=1"),
+    # ── 待认领归属台账（Issue #6125；grape_t_user_attribution_pending 归本域）──────
+    # 归因两跳全 miss 时 UPSERT 累计（唯一键 provider+platform_login+repo_key），
+    # 认领 / 回填按 (provider, platform_login) 前缀扫主键。时间一律库内 datetime('now')
+    # （VARCHAR 台账口径，MySQL 侧由 mysql_compat 翻译为 CAST(NOW() AS CHAR)）。
+    # 写路径全部经本域自动提交原语 —— 调用方（runtime 进程）不需要也不应该持有 db_lock。
+    "attribution_pending_upsert": (
+        "INSERT INTO grape_t_user_attribution_pending "
+        "(provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, updated_at) "
+        "VALUES (?,?,?,1,datetime('now'),datetime('now'),datetime('now')) "
+        "ON CONFLICT(provider, platform_login, repo_key) DO UPDATE SET "
+        "miss_count=miss_count+1, last_seen_at=excluded.last_seen_at, "
+        "updated_at=excluded.updated_at, "
+        "claimed_user_id='', claimed_at=''"),
+    # 待认领行：按登录名收敛，只取未认领的（新 miss UPSERT 会把 claimed_* 清空重新武装）。
+    "attribution_pending_rows_by_login": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, backfilled_count FROM grape_t_user_attribution_pending "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id='' "
+        "ORDER BY repo_key LIMIT ?"),
+    # 解析成功时的一次性存在性探针（命中才做回填，避免热路径每事件都跑回填）。
+    # 只看「未认领」行：认领/回填之后探针即失效，不会每次命中都重复扫台账。
+    "attribution_pending_exists": (
+        "SELECT 1 FROM grape_t_user_attribution_pending "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id='' LIMIT 1"),
+    "attribution_pending_claim": (
+        "UPDATE grape_t_user_attribution_pending "
+        "SET claimed_user_id=?, claimed_at=datetime('now'), updated_at=datetime('now') "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id=''"),
+    "attribution_pending_mark_backfilled": (
+        "UPDATE grape_t_user_attribution_pending "
+        "SET backfilled_count=backfilled_count+?, claimed_user_id=?, "
+        "claimed_at=datetime('now'), updated_at=datetime('now') "
+        "WHERE provider=? AND platform_login=? AND repo_key=?"),
+    # 运维 / 用例可见面（台账行可见 = 验收项之一；provider 作值绑定，不拼 SQL）
+    # 两条具名查询而不是 `(?='' OR provider=?)` 万能语句（CS4-14）：空 provider 是全量，
+    # 有 provider 是过滤，两种意图各自一条，执行计划也各自稳定。
+    "attribution_pending_list": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, claimed_at, backfilled_count "
+        "FROM grape_t_user_attribution_pending "
+        "WHERE provider=? ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
+    "attribution_pending_list_all": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, claimed_at, backfilled_count "
+        "FROM grape_t_user_attribution_pending "
+        "ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
 }
 
 #: unified_user_mapping 的平台列白名单（列名 → 具名查询）。未知列直接抛错，
@@ -3032,9 +3260,14 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
         return list(c.fetchall() or [])
 
 
-def exec_any(name: str, params: tuple = ()) -> int:
-    """按具名查询执行写语句（任意拓扑，自提交），返回影响行数。"""
-    with _any_cursor(write=True) as c:
+def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
+    """按具名查询执行写语句（任意拓扑，自提交），返回影响行数。
+
+    commit=False（QA CS5-16）：单库/测试拓扑下在进程库连接上执行但**不自行提交**
+    ——写并入调用方事务（同一条连接），提交时机由调用方控制；自有 DSN 拓扑下
+    连接本就是 autocommit，该参数无效果。默认 True 与既有调用点语义不变。
+    """
+    with _any_cursor(write=commit) as c:
         cur = c.execute(_any_sql(name), params)
         return int(getattr(cur, "rowcount", 0) or 0)
 
@@ -3430,6 +3663,54 @@ def set_repo_bot_token_status_any(repo_key: str, status: str) -> int:
     UPDATE：唯一可变的是状态值，谓词与 rowcount 语义（仓库不存在 → 0）不变。
     """
     return exec_any("repo_bot_token_status_set", (status or "", repo_key))
+
+
+# ---------- Issue #6677：凭据级健康（上游 401/403 回流） ----------
+#
+# 401/403 是「这份推送凭据还能不能用」的唯一权威证据，按凭据维度落唯一状态，
+# 再投影到该凭据名下的托管仓。写侧由 runtime 的真实使用失败/成功触发；读侧只读库，
+# 不做任何上游探测（列表接口零新增外部调用）。
+
+def get_credential_health_any(user_id: Any, provider: str, kind: str = "pat") -> Any | None:
+    """读凭据健康行 ``(health, health_reason, checked_at)``；无行返回 None。
+
+    空 health 串与无行同义：未知，调用方不得据此判 ``valid``。
+    """
+    uid = "" if user_id is None else str(user_id)
+    return read_one_any("user_credential_health_get", (uid, provider or "", kind or "pat"))
+
+
+def set_credential_health_any(user_id: Any, provider: str, kind: str,
+                              health: str, reason: str = "",
+                              checked_at: str = "") -> int:
+    """写凭据健康状态，返回影响行数（凭据不存在 → 0）。"""
+    uid = "" if user_id is None else str(user_id)
+    return exec_any("user_credential_health_set",
+                    (health or "", reason or "", checked_at or "",
+                     uid, provider or "", kind or "pat"))
+
+
+def repo_credential_target_any(repo_key: str) -> Any | None:
+    """读仓库推送凭据归属 ``(host_user_id, bot_token_status)``；未托管返回 None。"""
+    return read_one_any("managed_repo_credential_target", (repo_key or "",))
+
+
+def record_repo_credential_failure_any(repo_key: str, http_status, reason: str = "") -> Any | None:
+    """上游 401/403 使用失败回流（任意拓扑）。429/5xx/超时返回 None 不改状态。"""
+    from src.domains.mgmt.user.credential_health import record_repo_use_failure
+    return record_repo_use_failure(repo_key, http_status, reason)
+
+
+def record_repo_credential_success_any(repo_key: str) -> Any | None:
+    """上游使用成功自愈：清除该凭据失效状态并同步名下托管仓。"""
+    from src.domains.mgmt.user.credential_health import record_repo_use_success
+    return record_repo_use_success(repo_key)
+
+
+def push_credential_health_any(repo_key: str) -> dict:
+    """读仓库推送凭据健康投影（零上游调用）。"""
+    from src.domains.mgmt.user.credential_health import push_credential_health_for_repo
+    return push_credential_health_for_repo(repo_key)
 
 
 def stored_access_token_any(grape_user_id: Any, provider: str) -> str:
@@ -3861,6 +4142,49 @@ def sandbox_provider_endpoint(provider_id: str) -> str:
         return str(row[0] or "") if row else ""
 
 
+def sandbox_provider_kill_config(provider_id: str) -> dict:
+    """provider 的解密 kill 配置（对账 sweeper 杀僵尸箱用）。
+
+    返回 ``{platform, endpoint, api_key, extra_config, provider_id, max_sandboxes,
+    config_errors}``；provider 不存在返回 ``{}``。api_key 在此解密为明文（与
+    ``runtime_provider_configs`` 同口径），仅进程内使用，不落日志/评论。api_key 解密失败
+    或 extra_config 解析失败按空值降级（kill 可能仍可用），失败类型进 ``config_errors``
+    交给 sweeper 记进槽位泄漏归因——此处同时告警，降级不再静默。
+    """
+    import json as _json
+
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
+                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    platform, endpoint, api_key_enc, extra_json, pid, max_sandboxes = row
+    config_errors: list[str] = []
+    api_key = ""
+    if api_key_enc:
+        try:
+            from src.kernel.crypto import decrypt
+            api_key = decrypt(api_key_enc)
+        except Exception as _de:  # noqa: BLE001 - 解密失败按空 key（kill 可能仍可用）
+            api_key = ""
+            config_errors.append("api_key_decrypt_failed")
+            log.warning(f"sandbox_provider_kill_config: decrypt api_key failed for "
+                        f"provider_id={provider_id}: {type(_de).__name__}")
+    try:
+        extra = _json.loads(extra_json) if extra_json else {}
+    except Exception as _je:  # noqa: BLE001
+        extra = {}
+        config_errors.append("extra_config_parse_failed")
+        log.warning(f"sandbox_provider_kill_config: parse extra_config failed for "
+                    f"provider_id={provider_id}: {type(_je).__name__}")
+    return {"platform": str(platform or ""), "endpoint": str(endpoint or ""),
+            "api_key": api_key, "extra_config": extra if isinstance(extra, dict) else {},
+            "provider_id": str(pid or provider_id),
+            "max_sandboxes": max_sandboxes,
+            "config_errors": config_errors}
+
+
 def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
                             extra_config: str, updated_by: str) -> int:
     with db_registry.cursor("mgmt") as c:
@@ -4133,22 +4457,23 @@ def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
-    """(template_id, provider, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
+    """(template_id, provider_id, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
 
     原 SQL 在库里用 ORDER BY CASE provider ... 做优先级排序（依赖调用方传入的
     platform 顺序）。跨库后排序挪到调用方 Python 侧做，这里只取候选集。
+    平台名由调用方经 ``sandbox_provider_platform(provider_id)`` 解析。
     """
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider, engines, updated_at FROM grape_t_sandbox_templates "
+        c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
                   "WHERE engines LIKE %s AND enabled=1 AND last_check_status='ok'",
                   (engine_like,))
         return [tuple(r) for r in c.fetchall()]
 
 
 def sandbox_template_provider_of(template_id: str) -> tuple:
-    """template_id → (template_id, provider)，执行链解析模板归属用。"""
+    """template_id → (template_id, provider_id)，执行链解析模板归属用。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider FROM grape_t_sandbox_templates WHERE template_id=%s",
+        c.execute("SELECT template_id, provider_id FROM grape_t_sandbox_templates WHERE template_id=%s",
                   (template_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
@@ -4164,28 +4489,34 @@ def engine_sandbox_mode(runtime_id, engine_name: str) -> tuple:
 
 
 def engine_sandbox_provider_of(runtime_id, engine_name: str, allowed_providers) -> str:
-    """该 (runtime, engine) 的 sandbox_provider，仅当它在 allowed_providers 内。"""
+    """该 engine 绑定的 provider 平台，仅当平台在 allowed_providers 内。
+
+    引擎级归属在 ``grape_t_engine_template_binding``（engine_type → provider_id），
+    平台名由 ``grape_t_sandbox_provider_config`` 解析。runtime_id 保留形参稳住调用
+    方契约——引擎级绑定本身无 runtime 维度。
+    """
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE runtime_id=%s AND engine_name=%s AND sandbox_provider IN ({ph})",
-                  (runtime_id, engine_name, *keys))
+        c.execute(f"SELECT pc.platform FROM grape_t_engine_template_binding b "
+                  f"JOIN grape_t_sandbox_provider_config pc ON pc.id = b.provider_id "
+                  f"WHERE b.engine_type=%s AND pc.enabled=1 AND pc.platform IN ({ph}) LIMIT 1",
+                  (engine_name, *keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
 
 def any_engine_sandbox_provider(allowed_providers) -> str:
-    """任意一行落在 allowed_providers 内的 sandbox_provider（无 runtime 上下文时的 fallback）。"""
+    """任意启用 Provider 的 platform，仅当平台在 allowed_providers 内（无 runtime 上下文时兜底）。"""
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE sandbox_provider IN ({ph}) LIMIT 2", tuple(keys))
+        c.execute(f"SELECT platform FROM grape_t_sandbox_provider_config "
+                  f"WHERE enabled=1 AND platform IN ({ph}) LIMIT 2", tuple(keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
@@ -4336,6 +4667,19 @@ def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
     if not row:
         return ""
     return str(row[0] or "")
+
+
+def outbound_ledger_session_touched_pr(provider: str, repo_key: str, origin_task: str,
+                                       pr_number: str) -> bool:
+    """同会话是否已成功写过该 PR（Issue #6911）。
+
+    建 PR 行按 content_type=pr + content_id=PR 号命中；改 PR / PR 评论行按
+    content_type=pr_write + issue_number=PR 号命中。Issue 号段的行不参与。
+    origin_task 为空的历史行不计。
+    """
+    row = read_one_any("outbound_ledger_session_touched_pr",
+                       (provider, repo_key, origin_task, pr_number, pr_number))
+    return bool(row)
 
 
 def outbound_ledger_row_by_hash(provider: str, content_hash: str, repo_key: str):
@@ -4882,6 +5226,60 @@ def repo_key_exists_any(repo_key: str) -> str:
     return str(row[0] or "") if row else ""
 
 
+# ---------- 待认领归属台账（Issue #6125）----------
+#
+# 归因两跳（身份域 → um provider 列）全 miss 时不再只留日志：台账留一行（累计 miss 次数 +
+# 首末次时间），该登录名后续解析成功时认领并回填历史 `issue` 归属。实现在
+# `src/domains/mgmt/user/attribution_pending.py`（SQL 登记在上方 `_ANY_QUERIES`，任意拓扑同一份）。
+# 三个动作对 runtime 暴露为 public 原语；调用点（issues_center）在 db_lock 之外调用。
+
+
+def upsert_attribution_pending(provider: str, platform_login: str, repo_key: str = "") -> None:
+    """记一次归属 miss（唯一键 UPSERT 累计；台账不可用时静默降级）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        upsert_pending as _impl_upsert,
+    )
+
+    _impl_upsert(provider, platform_login, repo_key)
+
+
+def claim_pending_by_login(provider: str, platform_login: str, user_id: Any) -> int:
+    """该登录名解析成功后认领其未认领的 miss 行，返回影响行数。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        claim_by_login as _impl_claim,
+    )
+
+    return _impl_claim(provider, platform_login, user_id)
+
+
+def backfill_from_pending(user_id: Any, provider: str, platform_login: str,
+                          limit: int = 100) -> int:
+    """认领并回填该登录名的历史归属（每仓每批 ≤limit 行），返回回填的 issue 行数。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        backfill_from_pending as _impl_backfill,
+    )
+
+    return _impl_backfill(user_id, provider, platform_login, limit)
+
+
+def has_pending_attribution_any(provider: str, platform_login: str) -> bool:
+    """该登录名是否还有未认领的 miss 行（解析成功后的回填开关）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        has_pending as _impl_has_pending,
+    )
+
+    return bool(_impl_has_pending(provider, platform_login))
+
+
+def list_attribution_pending(provider: str = "", limit: int = 100) -> list[dict]:
+    """台账可见面：按最后 miss 时间倒序列出（provider 为空 = 全量）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        list_pending as _impl_list,
+    )
+
+    return _impl_list(provider, limit)
+
+
 def repo_registered_any(repo_key: str) -> bool:
     """仓库是否在 managed_repos 有行（A2A 真伪快判）。
 
@@ -4973,9 +5371,15 @@ def list_autopilot_engine_ids_nonempty() -> list[Any]:
     return read_all_any("autopilot_engine_ids_nonempty", ())
 
 
-def set_autopilot_engine_ids_any(task_id: int, engine_runtime_ids_json: str) -> int:
-    """回写任务的引擎列表 JSON（任意拓扑；与 `set_autopilot_engine_ids` 同语义）。"""
-    return exec_any("autopilot_engine_ids_set", (engine_runtime_ids_json, int(task_id)))
+def set_autopilot_engine_ids_any(task_id: int, engine_runtime_ids_json: str,
+                                commit: bool = True) -> int:
+    """回写任务的引擎列表 JSON（任意拓扑；与 `set_autopilot_engine_ids` 同语义）。
+
+    commit=False（QA CS5-16）：调用方事务内传入，写不自行提交（单库拓扑同连接
+    并入调用方事务）；默认 True 自提交不变。
+    """
+    return exec_any("autopilot_engine_ids_set", (engine_runtime_ids_json, int(task_id)),
+                    commit=commit)
 
 
 # ---------- 渠道租约（grape_t_channel_lease 归 mgmt；runtime 的 IM 主从选举用） ----------
@@ -5701,7 +6105,7 @@ def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
     按 ``gitcredential:<原会话键>:`` 前缀批量作废，券不再在会话结束后继续可用。
 
     LIKE 通配符必须转义（前缀里的 ``%``/``_``/``!`` 不能当通配），用 `!` 作 ESCAPE
-    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，`ESCAPE '\\\\'`
+    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，反斜杠 ESCAPE
     会被判成两个字符而报错，`!` 在 SQLite/MySQL 语义一致。
     """
     pattern = (prefix.replace("!", "!!")
@@ -6774,9 +7178,13 @@ def feedback_pending_conversions(limit: int) -> list[tuple]:
     description, fail_summary, event_seq, issue_id, issue_number, feedback_kind,
     source, username)`（调用方按下标解包）。
 
-    入选口径逐字照抄原语句：`issue_url=''`（未转换）、`is_deleted=0`，且
-    `source='agent'` 或 `source='user'` 且 `COALESCE(repo_key,'')!=''`（Issue #673：
-    纯意见类用户反馈无仓库上下文，跳过不转换）。**不按 status / username 过滤**，
+    入选口径逐字照抄原语句：`issue_url=''`（未转换）、`is_deleted=0`、未挂内部
+    `issue_id`（已挂单的行其内部 Issue 即转换目标，不参与建单），且 `source='agent'`
+    或 `source='user'` 且 `COALESCE(repo_key,'')!=''`（Issue #673：纯意见类用户反馈
+    无仓库上下文，跳过不转换）。官方支路例外（`feedback_routes_to_official`）：
+    `source='agent'` 且 `skill_scope='official'` 或 `feedback_kind ∈ {cli, platform}`
+    的转换目标是官方技能仓的新单，内部 `issue_id` 只是任务归属，即使带内部
+    `issue_id` 仍入队建官方单。**不按 status / username 过滤**，
     也不加 agent_type 过滤。`limit` 直接进 SQL 的 `LIMIT ?`（不在这里截断；
     `0` 取空、负值与 SQLite 口径一致 = 不设上限，保持与原语句同义）。
     """
@@ -7391,6 +7799,13 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "
                  agent_type, allow_user)
 
 
+def skill_dispatch_binding_error() -> type:
+    """技能派发绑定错档异常类型（跨域入口）。runtime 只经本入口取该类型做 except 判定。"""
+    from src.domains.mgmt.user.db import SkillDispatchBindingError as _impl
+
+    return _impl
+
+
 def get_browser_callback_url() -> str:
     """浏览器面回调 base url（附件等外链用）。"""
     from src.domains.mgmt.user.db import get_browser_callback_url as _impl
@@ -7525,16 +7940,20 @@ def get_global_bot_usernames_for(provider: str) -> Any:
 
 
 def get_global_bot_account_identity(provider: str, username: str) -> Any:
-    """取全局 bot 登记名对应的账号事实（Issue #5403：username + id/type 消歧）。
+    """取全局 bot 登记名的**凭据账号事实**（username + id/type，Issue #7136）。
 
-    用平台全局 bot 凭据 ``GET /user`` 核实「登记名是否就是 bot 凭据所属账号」：
-    - ``{username, id, type: "bot", verified: True}``：确认是 bot 账号；
-    - ``{username, type: "user", verified: False}``：登记名与凭据账号不同名
-      （陈旧/错配；凭据账号 id 属于另一个账号，故不回填到本记录），不足以认定
-      同名属主为 bot；
+    返回 ``{username, id, type, verified, id_source}``：
+    - ``id``：凭据 ``GET /user`` 的账号 id（登记记录本身不存 id，来源标 ``id_source
+      = "credential"``——id 属于凭据账号，登记名与凭据账号同名时才成立）；
+    - ``type``：**只取平台上报的账号类型**，不合成。登记名由凭据 ``login`` 派生，因此
+      「登记名 == 凭据 login」恒真、不含任何 bot 事实；按名字产出 bot 结论等于按用户名
+      判 bot。归属判定在消费侧按账号 id 做；
+    - ``verified``：登记名与凭据账号同名（登记有效），**不是**「确认是 bot」；
+    - 登记名与凭据账号不同名 → ``{username, type: "user", verified: False}``，不回填
+      对方账号 id（记录不得混用两个账号的 id）；
     - ``None``：无凭据/网络/权限异常，调用方 fail-open 不误拦。
 
-    两处异常分支都留 ``log.debug``（只记 provider/username 与异常类型，不记 token）：
+    各异常分支都留 ``log.debug``（只记 provider/username 与异常类型，不记 token）：
     否则「探测失败」与「无凭据」在上层同形，同名属主被静默放行且不可归因。
     """
     from src.domains.mgmt.user.db import get_global_bot_token_for as _token_for
@@ -7563,15 +7982,24 @@ def get_global_bot_account_identity(provider: str, username: str) -> Any:
         return None
     login = str(info.get("login") or info.get("username") or "").strip()
     acc_id = str(info.get("id") or info.get("user_id") or "").strip()
+    acc_type = str(info.get("type") or info.get("account_type") or "").strip().lower()
     if not login:
         log.debug(f"global bot identity: credential login missing "
                   f"(provider={provider} username={username})")
         return None
     if login.lower() == str(username or "").strip().lower():
-        return {"username": username, "id": acc_id, "type": "bot", "verified": True}
+        return {"username": username, "id": acc_id, "type": acc_type,
+                "verified": True, "id_source": "credential"}
     log.debug(f"global bot identity: registered name differs from credential login "
               f"(provider={provider} username={username} login={login})")
     return {"username": username, "type": "user", "verified": False}
+
+
+def get_owner_account_identity(provider: str, owner: str, repo: str = '') -> Any:
+    """owner 段的账号事实（id/type/是否本仓属主），不可判定返回 None（Issue #7136）。"""
+    from src.domains.mgmt.vcs.owner_identity import resolve_owner_account as _impl
+
+    return _impl(provider, owner, repo)
 
 
 def get_runtime_id_by_engine_uid(engine_uid: str) -> Any:
@@ -7854,6 +8282,21 @@ _resolve_repo_key = resolve_repo_key
 _dispatch_finding_core = dispatch_finding_core
 
 
+def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
+    """Boolean: user_repos has a row for (user_id, repo_key) (Issue #4962 existence check).
+
+    A11 整改：runtime 处置权限闸经 public 跨域读 mgmt user_repos 表，
+    不直连 mgmt.user.db。任意拓扑：自有 DSN 走 mgmt 连接，单库回落进程主库。
+    """
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return False
+    with _any_cursor() as c:
+        c.execute("SELECT 1 FROM user_repos WHERE user_id=? AND repo_key=? LIMIT 1",
+                  (user_id, rk))
+        return bool(c.fetchone())
+
+
 # ---- 场景/流水线配置（pipeline_config 收口） ----
 
 def pipeline_config(scene_id: str = "default", repo_key: str = "", use_cache: bool = True) -> dict:
@@ -7936,7 +8379,15 @@ def gitcode_req_form(method: str, url: str, token: str, data):
         headers["Authorization"] = f"Bearer {token}"
     resp = _impl._requests.request(method, url, data=data, headers=headers, timeout=30)
     if resp.status_code >= 400:
-        raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
+        # Issue #7347：与 JSON 通道**同一个**回落入口（架构守护 A8）——判据、留痕、审计、
+        # 指标、异常重建都在 retry_pat_scope_403 里，这里只传本通道的发送回调。
+        _retried = _impl.retry_pat_scope_403(
+            method, url, token, resp,
+            lambda _t: gitcode_req_form(method, url, _t, data))
+        if _retried is not None:
+            return _retried
+        raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                    headers=getattr(resp, "headers", None))
     return resp.json() if resp.text.strip() else {}
 
 # ── 共享依赖层原语：token 刷新 / 凭据探测 / 组织上下文（2026-11-18）─────────
@@ -7998,8 +8449,12 @@ def org_member(*args, **kwargs):
 
 
 # ── 组织下派快照读取口（A10 整改：runtime 引擎不得直连 mgmt 内部模块）──────
-def load_org_snapshot_files(snapshot_id: str) -> dict[str, str]:
-    """读取组织下派上下文快照正文（manifest 中的文件内容）。"""
+def load_org_snapshot_files(snapshot_id: str) -> tuple[dict[str, str], dict[str, dict]]:
+    """读取组织下派上下文快照正文，返回 ``(files, missing)``。
+
+    ``missing`` 覆盖 manifest 中已声明但正文不可读的条目（含原因），
+    调用方须让其对上层可见，不得只取 ``files`` 静默丢弃。
+    """
     from src.domains.mgmt.org_context_snapshot import load_snapshot_files as _impl
 
     return _impl(snapshot_id)

@@ -39,7 +39,14 @@
         : t('common.host_status_webhook_mismatch', '项目 webhook 验签密钥与仓库平台不一致，投递会被拒绝，需修复托管'),
       partial: compact
         ? t('common.host_status_partial_compact', '托管部分完成')
-        : t('common.host_status_partial', '该项目托管流程未完成，Grape 部分功能不可用')
+        : t('common.host_status_partial', '该项目托管流程未完成，Grape 部分功能不可用'),
+      // Issue #6677：推送凭据已失效（401）与无该仓写权限（403）是两种不同处置。
+      credential_expired: compact
+        ? t('common.host_status_credential_expired_compact', '推送凭据已失效')
+        : t('common.host_status_credential_expired', '项目推送凭据已被上游拒绝（令牌过期或被撤销），需重新绑定'),
+      credential_denied: compact
+        ? t('common.host_status_credential_denied_compact', '无该仓写权限')
+        : t('common.host_status_credential_denied', '项目推送凭据无权写入该仓库（缺少写权限），需重新授权或加回协作者')
     };
     if (labels[hs]) return labels[hs];
     return hs ? t('common.host_status_fallback', '该项目托管流程未完成，Grape 部分功能不可用') : '';

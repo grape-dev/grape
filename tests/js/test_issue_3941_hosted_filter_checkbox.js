@@ -5,7 +5,8 @@
  *
  * 锁 4 件事：
  *   1. 并列切换按钮已移除，改为 .project-hosted-filter 下的 checkbox；
- *   2. onlyHosted 默认不勾选（默认展示全部项目，含可托管候选），过滤沿用 is_hosted；
+ *   2. onlyHosted 默认不勾选（默认展示全部项目，含可托管候选），过滤沿用 isManaged
+ *      （Issue #7037 口径：托管行存在即已托管，不再用 is_hosted=凭据齐备）；
  *   3. 勾选/搜索都走 resetPage 重置分页；
  *   4. zh/en lobby 文案只保留一套 scope_hosted*，无重复键、无「点击切换」措辞，
  *      空态不再引导已删除的「全部仓库」按钮。
@@ -57,10 +58,10 @@ check('并列切换按钮已移除', function () {
   assert.ok(!/@click="onlyHosted = !onlyHosted"/.test(VIEW), '不应残留「全部仓库/只看已托管」切换按钮');
 });
 
-check('默认展示全部项目（不勾选只看已托管），沿用 is_hosted 过滤', function () {
+check('默认展示全部项目（不勾选只看已托管），沿用 isManaged 过滤', function () {
   assert.ok(/const onlyHosted = ref\(false\)/.test(VIEW), 'onlyHosted 默认应为 false');
-  assert.ok(/if \(onlyHosted\.value\) list = list\.filter\(\(r\) => r\.is_hosted\)/.test(VIEW),
-    '过滤应沿用 is_hosted');
+  assert.ok(/if \(onlyHosted\.value\) list = list\.filter\(\(r\) => isManaged\(r\)\)/.test(VIEW),
+    '过滤应沿用 isManaged（托管行存在即已托管）');
 });
 
 check('搜索与勾选共用 resetPage 重置分页', function () {

@@ -32,7 +32,7 @@
         <div class="rv-dd">
           <button class="rv-dd-btn" @click="toggleOrgMenu">
             <span class="rv-org-ic">🏢</span>
-            <span class="lobby-org-name">{{ tOr('organizations.my_orgs', '我的组织') }}</span>
+            <span class="lobby-org-name">{{ spaceLabel }}</span>
             <svg
               width="10"
               height="10"
@@ -116,15 +116,6 @@
               <div class="project-section-header">
                 <div class="project-section-header-left">
                   <h2>{{ t('repos.lobby.my_projects') }}</h2>
-                  <!-- Issue #6161：解除托管入口说明，跳转帮助文档 FAQ 步骤 -->
-                  <a
-                    class="project-unhost-help"
-                    :href="unhostHelpUrl"
-                    target="_blank"
-                    rel="noopener"
-                  >
-                    {{ t('repos.lobby.unhost_help_link') }}
-                  </a>
                 </div>
                 <div class="project-section-header-right">
                   <button
@@ -210,20 +201,26 @@
                   <span
                     class="project-card-status"
                     :class="repoStatusClass(r)"
+                    :title="repoStatusTitle(r)"
                     >{{ repoStatusText(r) }}</span
                   >
+                  <!-- Issue #7037：半截托管只留一个感叹号信标，点击直达设置页该仓
+                       「仓库接入」补全凭据；不在卡片上并列凭据术语。 -->
+                  <button
+                    v-if="isHalfHosted(r)"
+                    class="project-card-beacon"
+                    :title="t('repos.card.half_hosted_beacon')"
+                    :aria-label="t('repos.card.half_hosted_beacon')"
+                    @click.stop="openRepoAccess(r)"
+                  >!</button>
+                  <!-- card-actions:start -->
                   <div class="project-card-actions">
-                    <!-- Issue #6425：webhook 已建但缺推送凭据（半截托管）→ 补绑入口 -->
-                    <button
-                      v-if="r.credential_missing"
-                      class="project-card-btn project-card-btn-warn"
-                      @click.stop="openBindModal(r, $event)"
-                    >
-                      {{ t('repos.card.bind_credential') }}
-                    </button>
+                    <!-- 托管结论以「托管表里有没有这一行」为准（in_managed）：
+                         已托管行只给「进入项目」；缺项由感叹号信标表达并跳设置页，
+                         卡片不再出现「补绑凭据」这类第二个凭据入口。 -->
                     <!-- Issue #4241：webhook 地址漂移 → 一键修复托管（回写实际注册地址后自愈） -->
                     <button
-                      v-if="r.is_hosted && r.webhook_state === 'stale'"
+                      v-if="isManaged(r) && r.webhook_state === 'stale'"
                       class="project-card-btn project-card-btn-warn"
                       :disabled="repairingRepo === repoIdentity(r)"
                       @click.stop="repairHostFor(r, $event)"
@@ -231,7 +228,7 @@
                       {{ repairingRepo === repoIdentity(r) ? t('repos.card.repair_host_running') : t('repos.card.repair_host') }}
                     </button>
                     <button
-                      v-if="r.is_hosted || r.is_local_demo"
+                      v-if="isManaged(r)"
                       class="project-card-btn project-card-btn-outline"
                       @click.stop="selectRepo(r)"
                     >
@@ -253,17 +250,8 @@
                     >
                       {{ t('repos.card.no_permission_host') }}
                     </button>
-                    <!-- Issue #6161：已托管仓库卡片补齐可发现的「解除托管」入口 -->
-                    <button
-                      v-if="r.is_hosted"
-                      class="project-card-btn project-card-btn-danger"
-                      :title="t('repos.managed.unhost_btn')"
-                      :disabled="unhostingRepo === repoIdentity(r)"
-                      @click.stop="unhostRepo(r, $event)"
-                    >
-                      {{ t('repos.managed.unhost_btn') }}
-                    </button>
                   </div>
+                  <!-- card-actions:end -->
                 </div>
                 <div v-if="filteredRepos.length === 0" class="lobby-empty rv-empty">
                   <div class="lobby-empty-ic">{{ showHostedEmpty ? '📦' : '🔭' }}</div>
@@ -479,7 +467,7 @@
           <button class="create-repo-x" @click="closeBindModal">✕</button>
         </div>
         <div class="create-repo-form">
-          <p class="cr-hint">{{ t('repos.bind.desc') }}</p>
+          <p class="cr-hint">{{ bindModalHint() }}</p>
           <div class="create-repo-field">
             <label for="bindToken">{{ t('repos.bind.token_label') }}</label>
             <input
@@ -512,15 +500,16 @@
 // (app.js/scene-market/templates cross-call). Templates tab renders the TemplatesView child.
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { isRepoManaged } from '../lib/repos-managed.js'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
 
 // static asset must be runtime-bound — vite tries to resolve literal /static/... src as a module
 const logoSrc = '/static/img/grape-logo.jpg?v=1'
-// Issue #6161：解除托管帮助说明入口（FAQ 步骤：GitHub / GitCode 取消托管）
-const unhostHelpUrl = '/static/help.html#/usage/faq#faq-q14-unhost'
 const props = defineProps({
   initialRepos: { type: Array, default: null },
   initialTabName: { type: String, default: '' },
@@ -542,7 +531,6 @@ const onlyHosted = ref(false)
 const platformFilter = ref('')
 const refreshing = ref(false)
 const repairingRepo = ref('')
-const unhostingRepo = ref('')
 const wsLoaded = ref(false)
 const templatesRef = ref(null)
 const crNameRef = ref(null)
@@ -550,6 +538,29 @@ const crNameRef = ref(null)
 // 需为 .project-list 栅格列数的整数倍，否则每页末行留孤卡半行空位。
 const REPO_PAGE_SIZE = 10
 const orgMenu = reactive({ open: false })
+// 仓库大厅是个人空间入口：头部只显示个人空间名，不挂上一个团队组织的名字。
+// 词条未就绪（缓存旧包/首帧）时留空，不把原始 key 直接画到标题上。
+function _spaceLabelText() {
+  const v = t('organizations.detail.personal_space')
+  return v === 'organizations.detail.personal_space' ? '' : v
+}
+const spaceLabel = ref(_spaceLabelText())
+function _refreshSpaceLabel() {
+  try {
+    const id = String(
+      (typeof localStorage !== 'undefined' && localStorage.getItem('current_org_id')) || ''
+    )
+    const orgs = (G.window && G.window.__orgsList) || []
+    const cur = orgs.find((o) => String(o.id) === id)
+    if (cur && cur.is_personal) {
+      spaceLabel.value = cur.name || _spaceLabelText()
+      return
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  spaceLabel.value = _spaceLabelText()
+}
 const userMenu = reactive({ open: false })
 const createModal = reactive({
   open: false,
@@ -713,8 +724,8 @@ function loadPlatformLinks() {
       linkLoading.value = false
     })
 }
-const hostedCount = computed(() => repos.value.filter((r) => r.is_hosted).length)
-const hasUnhostedRepos = computed(() => repos.value.some((r) => !r.is_hosted))
+const hostedCount = computed(() => repos.value.filter((r) => isManaged(r)).length)
+const hasUnhostedRepos = computed(() => repos.value.some((r) => !isManaged(r)))
 // 三态空态：仅当「只看已托管」选中、确实没有已托管仓库、且存在未托管候选时，
 // 才引导用户取消勾选浏览全部；搜索/平台筛选命中 0 条时仍走通用「未找到匹配」空态。
 const showHostedEmpty = computed(
@@ -724,7 +735,7 @@ const showHostedEmpty = computed(
 // ── list / search / pager (identical sort+filter logic) ──
 const allRepos = computed(() => {
   let list = repos.value.slice()
-  if (onlyHosted.value) list = list.filter((r) => r.is_hosted || r.is_local_demo)
+  if (onlyHosted.value) list = list.filter((r) => isManaged(r))
   if (platformFilter.value) {
     list = list.filter((r) => {
       const rk = r.repo_key || ''
@@ -768,7 +779,7 @@ function switchTab(tab) {
     G.API.get('/repos/member')
       .then((d) => {
         const rs = d.repos || []
-        const hosted = rs.filter((r) => r.is_hosted || r.is_local_demo)
+        const hosted = rs.filter((r) => isManaged(r))
         if (hosted.length > 0) {
           let saved = null
           try {
@@ -867,6 +878,7 @@ function loadProjects(opts) {
   G.API.get('/repos/member')
     .then((d) => {
       repos.value = d.repos || []
+      _openPendingBind()
       // 后端在"凭据坏了/过期/只读到缓存"时会带 hint + _credential_broken——
       // 以前这里整块丢掉，用户只看到空列表或旧数据，没有任何解释（2026-11-18）。
       projectsHint.value = d.hint || ''
@@ -1107,19 +1119,91 @@ function hostAndSelect(r, event) {
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
 // 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
 // → 显示「需修复托管」。
+// Issue #6825 + #7037：卡片只报一个结论 + 一个动作 + 一个信标——
+//   托管行存在（in_managed）：徽标「已托管」，动作只有一个（进入项目 / 漂移时一键修复），
+//     三项凭据不齐只亮感叹号并跳设置页，卡片上不出现「缺推送凭据」「补绑凭据」等术语或按钮。
+//   托管行不存在（!in_managed）：徽标「未托管」，动作「加入并托管」。
+// Issue #7037（口径修正）：卡片主结论以「托管表里有没有这一行」为准，读 in_managed。
+// 后端 is_hosted 保持对外旧语义「三项凭据齐备」，不能用它判存在——缺 webhook 的
+// 半截托管仓在它上面是 false，会被渲染成「未托管」。缺项由 credential_complete /
+// missing 表达（感叹号信标跳设置页补）。
+//   in_managed=true  → 徽标「已托管」
+//   in_managed=false → 徽标「未托管」+ 主按钮「加入并托管」
+// 判定本体在 lib/repos-managed.js（与排序、工作台提示同一实现），这里只做本地别名，
+// 免得三处各写一份兜底又写岔。
+const isManaged = (repo) => !!(repo && repo.is_local_demo) || isRepoManaged(repo)
 function repoStatusClass(r) {
-  if (!r || (!r.is_hosted && !r.credential_missing)) return 'project-card-status-none'
-  if (r.credential_missing) return 'project-card-status-stale'
-  if (r.webhook_state === 'stale') return 'project-card-status-stale'
-  return 'project-card-status-hosted'
+  if (r?.is_local_demo) return 'project-card-status-none'
+  if (!isManaged(r)) return 'project-card-status-none'
+  return isHalfHosted(r) ? 'project-card-status-stale' : 'project-card-status-hosted'
 }
 function repoStatusText(r) {
   if (r?.is_local_demo) return G.I18N.getLang() === 'en' ? 'Local demo' : '本地演示'
-  if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
-  if (!r || (!r.is_hosted && !r.credential_missing)) return t('repos.card.status_not_joined')
-  if (r.credential_missing) return t('repos.card.status_credential_missing')
-  if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
-  return t('repos.card.status_hosted')
+  return isManaged(r) ? t('repos.card.status_hosted') : t('repos.card.status_not_joined')
+}
+// 徽标只说「已托管/未托管」；凭据失效、webhook 漂移等结论统一由感叹号信标承接。
+// 失效（expired/denied）与缺项（missing/partial）都亮同一颗感叹号、跳同一个设置页入口，
+// 但文案分开说：失效是「已绑但用不了」，缺项是「没绑全」，混用一句会指错修复动作。
+function repoStatusTitle(r) {
+  if (!isManaged(r) || r.is_local_demo) return ''
+  if (isCredentialInvalid(r)) {
+    return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.DENIED
+      ? t('repos.card.status_credential_denied')
+      : t('repos.card.status_credential_expired')
+  }
+  return isHalfHosted(r) ? t('repos.card.half_hosted_beacon') : ''
+}
+// 凭据健康的实测失效两态（后端 _HOST_STATUS 投影或 push_credential_health 直读）。
+// 上游 401/403 只在「真推一次」时才知道，host_status 未必被改写，两条路径都要认。
+function hostStatusOf(r) {
+  const ph = (r && r.push_credential_health) || ''
+  if (ph === PUSH_HEALTH.EXPIRED) return CREDENTIAL_HOST_STATUS.EXPIRED
+  if (ph === PUSH_HEALTH.DENIED) return CREDENTIAL_HOST_STATUS.DENIED
+  return (r && r.host_status) || ''
+}
+function isCredentialInvalid(r) {
+  const hs = hostStatusOf(r)
+  return hs === CREDENTIAL_HOST_STATUS.EXPIRED || hs === CREDENTIAL_HOST_STATUS.DENIED
+}
+// 半截托管 = 托管行存在但三项不齐（webhook / 验签密钥 / 推送凭据），或凭据实测失效。
+// 后端每行回 credential_complete + missing；老接口只有 host_status/credential_missing，
+// 故两条口径都要认，避免刷新前后信标闪没。
+function isHalfHosted(r) {
+  if (!isManaged(r) || r.is_local_demo) return false
+  if (isCredentialInvalid(r)) return true
+  if (r.credential_complete === false) return true
+  if (Array.isArray(r.missing) && r.missing.length) return true
+  if (Array.isArray(r.credential_missing_fields) && r.credential_missing_fields.length) return true
+  if (r.credential_missing) return true
+  // 凭据事实齐备时以凭据为准：host_status 可能残留 'webhook_pending'/'partial'
+  // 流程标记，但它们不表示缺项，信标不得点亮。真缺 webhook 的行 missing[] 非空，
+  // 上面已返回 true，信号不丢；只剩需人工授权的终态仍靠信标引导补全，保留亮灯。
+  if (r.credential_complete === true) {
+    return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED
+  }
+  const hs = hostStatusOf(r)
+  return hs === CREDENTIAL_HOST_STATUS.MISSING ||
+    hs === CREDENTIAL_HOST_STATUS.PARTIAL ||
+    hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING ||
+    hs === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED
+}
+// 凭据健康 → 说明文案（单一实现）：徽标 title 与补绑弹窗共用，避免同一结论两种说法。
+// 词条复用补绑弹窗那批（repos.bind.desc_*），不新增状态词条。
+function credentialDesc(health, expiresAt, fallback) {
+  const h = health || ''
+  if (h === PUSH_HEALTH.EXPIRED) return t('repos.bind.desc_expired')
+  if (h === PUSH_HEALTH.DENIED) return t('repos.bind.desc_denied')
+  if (h === PUSH_HEALTH.EXPIRING_SOON) return t('repos.bind.desc_expiring', { date: expiresAt || '' })
+  return fallback || ''
+}
+// Issue #7037：感叹号信标 → 设置页该仓「仓库接入」；先写入当前仓库，设置页
+// onMounted 读取同一份 sessionStorage。
+function openRepoAccess(r) {
+  if (!r) return
+  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与工作区顶部
+  // 同一入口共用；这里不再自己拼 state / 自己 catch。
+  stashCurrentRepo(r)
+  if (G.app && typeof G.app.nav === 'function') G.app.nav('settings')
 }
 function repairHostFor(r) {
   if (!r || !r.owner || !r.name || repairingRepo.value) return
@@ -1145,7 +1229,7 @@ function repairHostFor(r) {
 }
 
 // Issue #6425：半截托管（webhook 已建但缺推送凭据）补绑 —— 补仓库级 Token 或指定当前账号为托管人
-function openBindModal(r, event) {
+function openBindModal(r) {
   if (!r || !r.owner || !r.name) return
   bindModal.repo = r
   bindModal.fullName = r.full_name || ''
@@ -1156,6 +1240,21 @@ function openBindModal(r, event) {
 function closeBindModal() {
   bindModal.open = false
   bindModal.submitting = false
+}
+// Issue #6677：详情页「重新绑定」切到本页时由 lib/repos-bind-handoff 交接 repo_key
+// （不再走 window 全局，键名单源，CS5-16）。行数据到齐才拿得到 owner/name/健康口径，
+// 故在此消费；交接即刻清空，刷新列表不重复弹窗。
+function _openPendingBind() {
+  const rk = consumeReposBind()
+  if (!rk) return
+  const row = (repos.value || []).find((r) => r.repo_key === rk)
+  if (row) openBindModal(row)
+}
+// Issue #6677：补绑弹窗文案按「已失效（上游拒绝）」与「预计到期（登记日期）」区分，
+// 不把两个来源混成同一句话。
+function bindModalHint() {
+  const _r = bindModal.repo || {}
+  return credentialDesc(_r.push_credential_health, _r.expires_at, t('repos.bind.desc'))
 }
 function _bindUrl(suffix, r) {
   // 同名仓跨平台隔离：带实际 repo_key，后端精确解析目标行，不再按候选集取首行
@@ -1168,7 +1267,9 @@ function _bindUrl(suffix, r) {
 }
 function _afterBind(d) {
   bindModal.submitting = false
-  if (d && d.is_hosted) {
+  // Issue #7037：is_hosted 是「三项凭据齐备」的对外兼容口径（补绑后可能仍 false），
+  // 补齐与否读 credential_complete——webhook 仍缺时不能提示「补绑成功」。
+  if (d && d.credential_complete) {
     bindModal.open = false
     G.app.showToast(t('repos.bind.ok'))
   } else {
@@ -1200,87 +1301,6 @@ function bindByHostUser() {
       const det = (e && (e.detail || {})) || {}
       G.app.showToast(det.message || t('repos.bind.failed'))
     })
-}
-
-function unhostRepo(repoOrName, event) {
-  // 兼容两种入口：仓库行对象（带 repo_key，能区分同名仓）或裸 full_name（老调用）
-  const _r = typeof repoOrName === 'string' ? { full_name: repoOrName } : (repoOrName || {})
-  const fullName = _r.full_name || ''
-  const _rk = _r.repo_key || ''
-  const _id = repoIdentity(_r) || fullName
-  // 在途去重：确认后重复点击会对已删仓库再发一次 /repos/remove，得到 404 失败提示
-  if (unhostingRepo.value) return
-  const doUnhost = function () {
-    if (unhostingRepo.value) return
-    unhostingRepo.value = _id
-    // 同名仓跨平台隔离：一定把带前缀 repo_key 带上，否则后端只能按默认平台/候选集猜，
-    // 可能把另一个平台的同名仓解绑
-    G.API.post('/repos/remove', {
-      full_name: fullName,
-      repo_key: _rk,
-      provider: providerFromRepoKey(_rk),
-    })
-      .then(() => {
-        unhostingRepo.value = ''
-        G.app.showToast(t('repos.unhost.done'))
-        try {
-          localStorage.removeItem('repo_member_cache')
-        } catch (e) {
-          /* ignore */
-        }
-        G.app.loadProfile().then(() => {
-          const cur = G.app.currentRepo()
-          const wasCurrent = cur && ((_rk && cur.repoKey === _rk) || (!_rk && cur.fullName === fullName))
-          if (wasCurrent) sessionStorage.removeItem('currentRepo')
-          G.app.initSidebarRepos()
-          G.API.get('/repos/managed').then((md) => {
-            const remaining = md.repos || []
-            const sidebar = document.getElementById('sidebar')
-            const tb = document.getElementById('tb')
-            const mv = document.getElementById('mainView')
-            const title = document.getElementById('pageTitle')
-            if (wasCurrent || remaining.length === 0) {
-              G.API.get('/repos/member').then((d) => {
-                if (sidebar) sidebar.style.display = 'none'
-                if (tb) tb.style.display = 'none'
-                if (mv) {
-                  mv.style.display = 'flex'
-                  mv.style.position = 'fixed'
-                  mv.style.inset = '0'
-                  mv.style.zIndex = '100'
-                }
-                if (title) title.textContent = t('repos.unhost.select_repo')
-                G.window.renderRepoSelection((d && d.repos) || [])
-              })
-            } else {
-              if (title) title.textContent = t('repos.unhost.select_repo')
-              G.window.renderRepos()
-            }
-          })
-        })
-      })
-      .catch((e) => {
-        unhostingRepo.value = ''
-        G.app.showToast(t('repos.unhost.failed', { msg: e.message }))
-      })
-  }
-  if (G.window._grapeConfirm) {
-    G.window._grapeConfirm(
-      {
-        title: tOr('repos.unhost.confirm_title', '解除托管'),
-        message: t('repos.unhost.confirm', { name: fullName }),
-        confirmText: tOr('repos.unhost.confirm_btn', '解除托管'),
-        danger: true,
-        onConfirm: doUnhost,
-      },
-      event
-    )
-  } else {
-    G.app.showConfirm(t('repos.unhost.confirm', { name: fullName }), doUnhost, {
-      danger: true,
-      confirmText: tOr('repos.unhost.confirm_btn', '解除托管'),
-    })
-  }
 }
 
 // ── create repo modal ──
@@ -1432,6 +1452,12 @@ function showTemplatesTab() {
 }
 
 onMounted(() => {
+  _refreshSpaceLabel()
+  try {
+    G.window.addEventListener('grape:lobby-space', _refreshSpaceLabel)
+  } catch (e) {
+    /* ignore */
+  }
   // renderRepoSelection contract (legacy): the projects list ALWAYS renders the projects tab,
   // regardless of the persisted sidebarTab — old code called renderSelectionShell('projects', ...) directly.
   activeTab.value =
@@ -1461,10 +1487,17 @@ onMounted(() => {
   if (typeof loadPlatformLinks === 'function') loadPlatformLinks()
 })
 
+onUnmounted(() => {
+  try {
+    G.window.removeEventListener('grape:lobby-space', _refreshSpaceLabel)
+  } catch (e) {
+    /* ignore */
+  }
+})
+
 defineExpose({
   selectRepoGlobal,
   hostAndSelect,
-  unhostRepo,
   openCreateModal,
   showTemplatesTab,
   refresh,
@@ -1633,14 +1666,23 @@ defineExpose({
   opacity: 0.65;
   cursor: not-allowed;
 }
-/* Issue #6161：解除托管帮助说明入口 */
-.project-unhost-help {
+/* Issue #7037：半截托管感叹号信标（唯一入口，点击进入设置页补全凭据） */
+.project-card-beacon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 65%, transparent);
+  background: color-mix(in srgb, var(--c-warning) 14%, transparent);
+  /* D2：前景用主题令牌，不与固定纯黑混合——混合系数和纯黑都不随主题变化，
+     暗色档下会把「!」压向底片（实测 2.05–2.64:1，低于 WCAG 4.5:1）。 */
+  color: var(--c-text);
   font-size: 12px;
-  color: var(--a);
-  text-decoration: none;
-  white-space: nowrap;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
 }
-.project-unhost-help:hover {
-  text-decoration: underline;
+.project-card-beacon:hover {
+  background: color-mix(in srgb, var(--c-warning) 26%, transparent);
 }
 </style>

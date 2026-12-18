@@ -21,7 +21,9 @@ import threading
 from datetime import datetime, timezone
 
 from src.domains.mgmt.org_repo_map import (
+    NO_ENGINE_ANALYSIS_ERROR,
     analysis_context as _analysis_context,
+    analysis_engine_ready,
     ensure_ai_table,
     get_ai_status,
     mark_ai_status,
@@ -350,6 +352,11 @@ def request_repo_analysis(org_id: str, repo_key: str, *, trigger: str = "link",
     task_id = ensure_analysis_task(str(org_id), actor_id=actor_id)
     if not task_id:
         return {"ok": False, "reason": "NO_ORG_REPO"}
+    # 探测故障（None）不当作「无引擎」：让调度器决定，避免误报失败。
+    if analysis_engine_ready() is False:
+        mark_ai_status(str(org_id), str(repo_key), "failed",
+                       error=NO_ENGINE_ANALYSIS_ERROR, triggered_by=trigger)
+        return {"ok": False, "task_id": task_id, "reason": NO_ENGINE_ANALYSIS_ERROR}
     params = {"mode": "single", "org_id": str(org_id), "repo_key": str(repo_key),
               "trigger": str(trigger)}
     result = _trigger_task(task_id, params)
@@ -360,7 +367,8 @@ def request_repo_analysis(org_id: str, repo_key: str, *, trigger: str = "link",
         mark_ai_status(str(org_id), str(repo_key), "failed", error=_msg,
                        triggered_by=trigger)
         return {"ok": False, "task_id": task_id, "reason": _msg}
-    mark_ai_status(str(org_id), str(repo_key), "queued", triggered_by=trigger)
+    # 已交给调度器执行：页面据此显示「分析中」，不再停留在排队态。
+    mark_ai_status(str(org_id), str(repo_key), "running", triggered_by=trigger)
     return {"ok": True, "task_id": task_id, "reason": ""}
 
 
@@ -375,13 +383,20 @@ def request_all_analysis(org_id: str, *, trigger: str = "manual",
     if _analysis_task_running(task_id):
         return {"ok": True, "skipped": True, "reason": "running", "queued": 0,
                 "task_id": task_id}
-    for r in repos:
-        mark_ai_status(str(org_id), r["repo_key"], "queued", triggered_by=trigger)
+    if analysis_engine_ready() is False:
+        for r in repos:
+            mark_ai_status(str(org_id), r["repo_key"], "failed",
+                           error=NO_ENGINE_ANALYSIS_ERROR, triggered_by=trigger)
+        return {"ok": False, "skipped": False, "queued": 0, "task_id": task_id,
+                "reason": NO_ENGINE_ANALYSIS_ERROR}
     params = {"mode": "all", "org_id": str(org_id), "trigger": str(trigger)}
     result = _trigger_task(task_id, params)
     if not result.get("ok"):
         return {"ok": False, "skipped": False, "queued": len(repos),
                 "task_id": task_id, "reason": str(result.get("message") or "trigger_failed")}
+    # 已交给调度器执行：页面据此显示「分析中」，不再停留在排队态。
+    for r in repos:
+        mark_ai_status(str(org_id), r["repo_key"], "running", triggered_by=trigger)
     return {"ok": True, "skipped": False, "queued": len(repos), "task_id": task_id}
 
 

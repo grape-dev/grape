@@ -1106,6 +1106,182 @@ def reset_record_path(repo_key: str, issue_num, agent_type: str) -> str:
                        f"{agent_type or 'agent'}-reset.json")
 
 
+TRIGGER_SUCCESSOR_SESSION_TERMINAL = "successor_session_terminal"
+TRIGGER_CHILD_PROCESS_EXIT = "child_process_exit"
+TRIGGER_LEASE_EXPIRY = "lease_expiry"
+TRIGGER_PATROL_TTL = "patrol_ttl"
+
+_DEFERRED_RECORD_SUFFIX = "-reset-deferred.json"
+
+
+def deferred_reset_record_path(repo_key: str, issue_num, agent_type: str,
+                               pr_number="") -> str:
+    """推迟重置记录：`{archive}/{issue}/<agent>[-pr-<p>]-reset-deferred.json`。
+
+    Issue #6508：同一 Issue 的不同 PR 是不同工位，文件名带 PR 维度，避免 A 工位的
+    推迟事实被 B 工位的终态清理覆盖或误清。
+    """
+    from src.kernel.pr_scope import normalize_pr_number
+    pr = normalize_pr_number(pr_number)
+    name = (f"{agent_type or 'agent'}-pr-{pr}-reset-deferred.json"
+            if pr else f"{agent_type or 'agent'}-reset-deferred.json")
+    return os.path.join(reset_archive_root(repo_key), str(issue_num or "0"), name)
+
+
+def record_deferred_reset(worktree: str, repo_key: str, issue_num, agent_type: str,
+                          *, reason: str, active_sessions, pr_number="",
+                          task_id: str = "",
+                          trigger: str = TRIGGER_SUCCESSOR_SESSION_TERMINAL) -> dict:
+    """登记一次因活跃会话而推迟的 worktree 重置（机器可读、可追溯）。
+
+    Issue #6508：终态清理命中同工位在飞任务/有效租约时保留现场，只登记「推迟」事实。
+    真正的重置由触发者终态清理或巡检 TTL 兜底执行，因此记录给出确定的触发口径，
+    不另建重置队列。
+
+    `scheduled_reset_trigger` 是触发口径（谁将执行重置）；`deferred_until` 只承载
+    可观测上界——触发口径为租约到期时取租约到期 ISO 时间，否则为 null。
+    """
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    rec = {
+        "reset_deferred": True,
+        "worktree_reset": False,
+        "issue_number": str(issue_num or ""),
+        "agent": agent_type or "",
+        "worktree": worktree,
+        "pr_number": str(pr_number or ""),
+        "reason": reason or "task_terminal",
+        "active_sessions": sorted(str(s) for s in (active_sessions or [])),
+        "deferred_at": now.isoformat(),
+        "scheduled_reset_trigger": trigger or TRIGGER_PATROL_TTL,
+        "deferred_until": None,
+        "task_id": task_id or "",
+    }
+    if rec["scheduled_reset_trigger"] == TRIGGER_LEASE_EXPIRY:
+        try:
+            from src.domains.runtime.engine.repogit import _read_workspace_lease
+            lease = _read_workspace_lease(worktree) or {}
+            expires = float(lease.get("expires_at") or 0)
+            if expires > now.timestamp():
+                rec["deferred_until"] = datetime.fromtimestamp(
+                    expires, timezone.utc).isoformat()
+        except Exception as e:  # noqa: BLE001 - 租约读取失败不影响推迟登记
+            log.debug(f"worktree reset guard: deferred lease probe skipped {worktree}: {e}")
+    path = deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                      pr_number=pr_number)
+    rec["ok"] = _atomic_json_write(path, rec)
+    rec["record_path"] = path
+    return rec
+
+
+def clear_deferred_reset_record(repo_key: str, issue_num, agent_type: str,
+                                pr_number="") -> bool:
+    """重置真正执行后清掉推迟记录（幂等）；记录不存在返回 False。"""
+    path = deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                      pr_number=pr_number)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            return True
+    except Exception as e:  # noqa: BLE001 - 清理失败不影响重置结论
+        log.warning(f"worktree reset guard: deferred record clear failed {path}: {e}")
+    return False
+
+
+def clear_deferred_reset_for_workdir(path: str, workspace_dir: str = "") -> bool:
+    """按工作树路径清除对应工位的推迟记录；路径解析不出工位 → False。
+
+    Issue #6508：回收路径先删除工作树再清记录，只能从路径还原 Issue/agent/PR 维度；
+    PR 维度缺失会把同 Issue 其它工位的记录一并清掉。
+    """
+    rk, num, ag = parse_issue_workdir(path, workspace_dir=workspace_dir)
+    if not (rk and num and ag):
+        return False
+    return clear_deferred_reset_record(
+        rk, num, ag, pr_number=parse_workdir_pr(path, workspace_dir=workspace_dir))
+
+
+def clear_deferred_reset_records_for_issue(repo_key: str, issue_num) -> int:
+    """清除某 Issue 全部工位的推迟记录；工作树已全部回收时记录必然陈旧。"""
+    issue_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    try:
+        names = os.listdir(issue_dir)
+    except Exception:  # noqa: BLE001 - 归档目录不存在即无记录可清
+        return 0
+    removed = 0
+    for name in names:
+        if not name.endswith(_DEFERRED_RECORD_SUFFIX):
+            continue
+        try:
+            os.remove(os.path.join(issue_dir, name))
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 单条清理失败不阻断其余
+            log.warning(f"worktree reset guard: deferred record clear failed "
+                        f"{os.path.join(issue_dir, name)}: {e}")
+    return removed
+
+
+def issue_archive_dirs(repo_key: str, issue_num, agent_type: str = "") -> list:
+    """该 Issue 下归属指定 agent 的归档快照目录（绝对路径；归属不可判定者跳过）。
+
+    快照集合只取自 ``archive_snapshot_dirs``：运维手工创建/改名的同层目录不是快照
+    （Issue #4374 QA Required-1），不能在 reset 清理时被当作快照回收。
+    """
+    issue_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    out = []
+    for archive_dir in archive_snapshot_dirs(issue_dir):
+        try:
+            with open(os.path.join(archive_dir, MANIFEST_NAME),
+                      "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:  # noqa: BLE001 - 归属不可判定则保留
+            continue
+        if agent_type and str(manifest.get("agent") or "") != agent_type:
+            continue
+        out.append(archive_dir)
+    return out
+
+
+def clear_issue_archives(repo_key: str, issue_num, agent_type: str = "",
+                         only=None) -> int:
+    """删除该 Issue 下归属指定 agent 的归档快照（含 reset record）。
+
+    Issue #6777：`workspace/reset` 后如果旧归档仍在，下一轮派发
+    ``restore_worktree_from_bundle`` 会再次把上一轮产物回放进干净工作区，使
+    ``stale_baseline_dirty`` 复现——重置接口对这类卡死形同无效。快照集合取自
+    ``archive_snapshot_dirs`` 并按其 manifest 的 ``agent`` 过滤，避免同 Issue 其它
+    角色（qa/sre）的归档或运维手工目录被误删；manifest 缺失/损坏的目录保留。
+    ``only`` 限定只删指定的历史快照，未提供时删除全部匹配项。
+
+    reset record 只在它指向被删快照时才移除：cleanup 刚写入的记录指向本次新保全的
+    归档，删掉会让 ``inject_reset_context``/``auto_restored`` 的告知失效。
+    """
+    targets = list(only) if only is not None else issue_archive_dirs(
+        repo_key, issue_num, agent_type)
+    removed = 0
+    for archive_dir in targets:
+        try:
+            shutil.rmtree(archive_dir)
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 单个快照清理失败不阻断其余
+            log.warning(f"worktree reset guard: archive clear failed "
+                        f"{archive_dir}: {e}")
+    if removed and agent_type:
+        record_path = reset_record_path(repo_key, issue_num, agent_type)
+        record = load_reset_record(repo_key, issue_num, agent_type)
+        if record and str(record.get("archive_dir") or "") in set(targets):
+            try:
+                os.remove(record_path)
+            except Exception as e:  # noqa: BLE001 - record 删除失败不影响结论
+                log.warning(f"worktree reset guard: stale record clear failed "
+                            f"{record_path}: {e}")
+    if removed:
+        log.warning(f"worktree reset guard: cleared {removed} archived "
+                    f"snapshot(s) repo={repo_key} issue={issue_num} "
+                    f"agent={agent_type or '*'}")
+    return removed
+
+
 def _ensure_private_dir(path: str) -> None:
     """归档树目录 0700（含凭据类未跟踪文件时，同机其它任务不可读）。
 
@@ -1348,6 +1524,44 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
     }
 
 
+def _record_bundle_archive_notice(repo_key: str, issue_num, agent_type: str,
+                                  task_id: str, bundle_path: str,
+                                  unpushed_count: int, dirty_count: int,
+                                  untracked_count: int) -> None:
+    """把 `worktree.bundle` 归档写成可查询事件。
+
+    repush 消费的是 bundle，而不是单独补丁；只留 WARN 会让「归档恢复」在 Issue
+    事件详情里找不到证据。无未推送提交且无 dirty/untracked 时不产生事件。
+    """
+    if not repo_key or not str(issue_num or "").strip():
+        return
+    if max(int(unpushed_count or 0), int(dirty_count or 0),
+           int(untracked_count or 0)) <= 0:
+        return
+    try:
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="workspace_archive",
+            title=f"worktree bundle archive: issue #{issue_num} {agent_type or ''}".strip(),
+            issue_id=f"#{str(issue_num).lstrip('#')}",
+            agent_type=agent_type or "", source="runtime",
+            summary=(f"worktree bundle archived: unpushed={int(unpushed_count or 0)} "
+                     f"dirty={int(dirty_count or 0)} "
+                     f"untracked={int(untracked_count or 0)} path={bundle_path}"),
+            payload={"archive_path": bundle_path, "artifact": "worktree.bundle",
+                     "unpushed_count": int(unpushed_count or 0),
+                     "dirty_count": int(dirty_count or 0),
+                     "untracked_count": int(untracked_count or 0),
+                     "task_id": str(task_id or ""),
+                     "agent_type": agent_type or ""},
+            idempotency_key=(f"workspace-bundle-archive:{repo_key}:"
+                             f"{str(issue_num).lstrip('#')}:{agent_type or ''}:"
+                             f"{task_id or '-'}:{bundle_path}"),
+        )
+    except Exception as e:  # noqa: BLE001 - 事件记录失败不阻断归档
+        log.warning(f"worktree bundle archive notice failed {bundle_path}: {e}")
+
+
 def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                                   agent_type: str, token: str = "",
                                   base_branch: str = "", reason: str = "",
@@ -1504,6 +1718,9 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     res.update({"archived": True, "archive_dir": archive_dir,
                 "bundle_path": bundle_path, "record_path": record_path,
                 "record": record})
+    _record_bundle_archive_notice(
+        repo_key, issue_num, agent_type, task_id, bundle_path,
+        risk["unpushed_count"], len(risk["dirty"]), len(risk["untracked"]))
     log.warning(
         f"worktree reset guard: archived {repo_key} issue={issue_num} "
         f"agent={agent_type} unpushed={risk['unpushed_count']} "
@@ -1691,6 +1908,27 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
 
 # Issue #3441：合成 Issue 标识前缀（autopilot 远端派发用仓库级 cwd，无 issues 段）
 _SYNTHETIC_ISSUE_PREFIXES = ("autopilot-",)
+
+
+def parse_workdir_pr(path: str, workspace_dir: str = "") -> str:
+    """workdir 路径中的 PR 号：`issues/<n>/pr-<p>/<agent>` → `<p>`，其余空串。
+
+    Issue #6508：推迟记录按「Issue+PR」工位分文件。僵尸 TTL 直接删目录后需据此定位
+    并清除对应记录；不取路径上的 PR 维度会清错同 Issue 其它 PR 工位的记录。
+    """
+    try:
+        from src.kernel.config import WORKSPACE_DIR
+        from src.kernel.pr_scope import normalize_pr_number
+        ws = os.path.abspath(workspace_dir or WORKSPACE_DIR)
+        rel = os.path.relpath(os.path.abspath(path), ws)
+        if rel.startswith(".."):
+            return ""
+        parts = rel.split(os.sep)
+        if len(parts) >= 5 and parts[-2].startswith("pr-"):
+            return normalize_pr_number(parts[-2][3:])
+    except Exception:
+        return ""
+    return ""
 
 
 def extract_workdir_issue_num(path: str) -> str:

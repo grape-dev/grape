@@ -39,6 +39,16 @@ CAPACITY_COOLDOWN_MAX_SECONDS = max(
 #: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
 #: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
+#: 认领后未建立会话的引擎短期黑名单前缀。与后端不可用区分只用于审计/冷却口径：
+#: 两者都经同一熔断字段（circuit_open_until）排除认领，跨主控共享且到期自动恢复。
+NO_SESSION_REASON_PREFIX = "no_session:"
+#: no-session 黑名单默认时长：引擎未起会话多为进程/拉起瞬态，短于后端熔断，
+#: 让它在窗口后重新参与调度，而不是长期被判不可用。
+NO_SESSION_COOLDOWN_SECONDS = max(
+    1, int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_SECONDS", "120")))
+NO_SESSION_COOLDOWN_MAX_SECONDS = max(
+    NO_SESSION_COOLDOWN_SECONDS,
+    int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_MAX_SECONDS", "600")))
 
 
 def _now_iso() -> str:
@@ -85,6 +95,15 @@ def _degraded_cooldown_seconds(strikes: int) -> int:
 
 def is_capacity_reason(reason: str) -> bool:
     return str(reason or "").strip().lower().startswith(CAPACITY_REASON_PREFIX)
+
+
+def is_no_session_reason(reason: str) -> bool:
+    return str(reason or "").strip().lower().startswith(NO_SESSION_REASON_PREFIX)
+
+
+def _no_session_cooldown_seconds(fail_count: int) -> int:
+    n = max(1, int(fail_count or 1))
+    return min(NO_SESSION_COOLDOWN_SECONDS * (2 ** (n - 1)), NO_SESSION_COOLDOWN_MAX_SECONDS)
 
 
 def _capacity_cooldown_seconds(fail_count: int) -> int:
@@ -194,23 +213,78 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
     name, _prev_status, _prev_reason, _prev_checked, _until, fail_count, _half, _healthy = row
     fail_count = int(fail_count or 0) + 1
     # Issue #6132：容量类失败用独立冷却时长（仍是同一熔断/认领排除入口）。
-    cooldown = (_capacity_cooldown_seconds(fail_count) if is_capacity_reason(reason)
-                else _cooldown_seconds(fail_count))
+    # Issue #6670：no-session 用更短的黑名单窗口；到期即重新参与认领。
+    if is_capacity_reason(reason):
+        cooldown = _capacity_cooldown_seconds(fail_count)
+    elif is_no_session_reason(reason):
+        cooldown = _no_session_cooldown_seconds(fail_count)
+    else:
+        cooldown = _cooldown_seconds(fail_count)
     until = (datetime.now(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
     checked_at = _now_iso()
     c.execute(
         "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, backend_checked_at=?, "
         "healthy=0, circuit_open_until=?, circuit_fail_count=?, circuit_half_open=0 WHERE id=?",
         (STATUS_UNAVAILABLE, reason, checked_at, until, fail_count, runtime_id))
+    _kind = "no_session_blacklist" if is_no_session_reason(reason) else "backend_circuit_open"
     log.warning(
-        f"ENGINE_BACKEND_CIRCUIT_OPEN: runtime_id={runtime_id} engine={name} "
+        f"ENGINE_{_kind.upper()}: runtime_id={runtime_id} engine={name} "
         f"reason={str(reason)[:240]} fail_count={fail_count} cooldown={cooldown}s "
         f"circuit_open_until={until}")
-    _audit(c, runtime_id, name, "backend_circuit_open",
+    _audit(c, runtime_id, name, _kind,
            {"reason": str(reason)[:500], "fail_count": fail_count,
             "cooldown_seconds": cooldown, "circuit_open_until": until})
     return {"runtime_id": runtime_id, "fail_count": fail_count,
             "cooldown_seconds": cooldown, "circuit_open_until": until}
+
+
+def note_no_session_blacklist(cursor, runtime_id: int, detail: str = "") -> dict:
+    """在调用方事务内登记 no-session 短期黑名单（同事务提交，跨主控共享）。
+
+    ``cursor`` 必须是调用方（sweeper）已在用的连接：回队与拉黑在同一事务落地，
+    避免中间窗口被坏引擎再次认领。
+    """
+    if not runtime_id or int(runtime_id) <= 0:
+        return {}
+    return _open_circuit_in_tx(cursor, int(runtime_id),
+                               f"{NO_SESSION_REASON_PREFIX}{str(detail or '')[:240]}")
+
+
+def reap_expired_no_session_blacklist(cursor, now: float | None = None) -> int:
+    """把 TTL 到期的 no-session 黑名单整行清回可认领态（含 healthy 复位）。
+
+    ``_open_circuit_in_tx`` 拉黑时把 healthy 置 0。派发候选的 only_healthy 过滤器读
+    的是 healthy 列，单靠 circuit_open_until 到期只放行 ``claim_eligible``，不恢复
+    healthy 会让引擎永远进不了候选池（本机 credential_id=0 不上报心跳时尤甚）。到期
+    即清空熔断字段并置 healthy=1，引擎重新入池。
+    """
+    _now = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    try:
+        cursor.execute(
+            "SELECT id, circuit_open_until FROM agent_runtimes "
+            "WHERE backend_reason LIKE ? AND COALESCE(circuit_open_until,'')!=''",
+            (NO_SESSION_REASON_PREFIX + "%",))
+        rows = cursor.fetchall() or []
+    except Exception as e:  # noqa: BLE001 - 扫描失败不影响本轮清扫
+        log.debug(f"reap_expired_no_session_blacklist scan failed: {e}")
+        return 0
+    cleared = 0
+    for rid, until in rows:
+        until_ts = _ts(until)
+        if until_ts is None or until_ts > _now:
+            continue
+        try:
+            cursor.execute(
+                "UPDATE agent_runtimes SET backend_status=?, backend_reason='', "
+                "healthy=1, circuit_open_until='', circuit_fail_count=0, "
+                "circuit_half_open=0 WHERE id=? AND backend_reason LIKE ?",
+                (STATUS_AVAILABLE, rid, NO_SESSION_REASON_PREFIX + "%"))
+            cleared += 1
+            log.info(f"ENGINE_NO_SESSION_BLACKLIST_EXPIRED: runtime_id={rid} "
+                     f"(blacklist window elapsed, healthy restored)")
+        except Exception as e:  # noqa: BLE001 - 单行失败不阻断其余
+            log.debug(f"reap_expired_no_session_blacklist update rid={rid} failed: {e}")
+    return cleared
 
 
 def _db():

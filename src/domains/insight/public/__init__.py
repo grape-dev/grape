@@ -221,6 +221,29 @@ def repo_credential_meta(repo_key: str, cred_type: str) -> tuple | None:
     return read_one_any("repo_cred_value_id", (repo_key, cred_type))
 
 
+#: 批量读单次最多带多少个 repo_key（IN 列表上限；与列表接口一页 ≤500 对齐）
+_BULK_IN_LIMIT = 500
+
+
+def repo_credential_values_map(repo_keys, cred_type: str) -> dict[str, str]:
+    """批量读多仓同一凭据类型的值：``{repo_key: value}``（缺行不在字典里）。
+
+    列表页此前逐仓 ``repo_credential_value`` 读到期日，N 个仓 = N 次查库（CS4-13）。
+    这里一次 ``IN`` 查询取回全部，占位符按实际键数生成、值全部走参数绑定。
+    """
+    keys = [str(k) for k in dict.fromkeys(repo_keys or []) if k][:_BULK_IN_LIMIT]
+    if not keys:
+        return {}
+    marks = ",".join("?" for _ in keys)
+    with _any_cursor() as c:
+        rows = c.execute(
+            "SELECT repo_key, value FROM grape_t_repo_credentials "
+            f"WHERE cred_type=? AND repo_key IN ({marks})",
+            (cred_type, *keys),
+        ).fetchall() or []
+    return {str(r[0]): str(r[1] or "") for r in rows}
+
+
 def set_repo_credential_derived_from(cred_id: str, derived_from: str) -> int:
     """标记 rc 行的来源身份（derived_from）。owner 域写口，供平台迁移经契约调用。"""
     with _any_cursor(write=True) as c:
@@ -636,6 +659,22 @@ def record_no_progress_scan_failure() -> None:
     return _impl()
 
 
+def record_no_progress_redispatch(engine_switched: bool = False) -> None:
+    """停摆重派计数（runtime scheduler → insight Prometheus 指标，Issue #6792）。"""
+    from src.domains.insight.observability import (
+        record_no_progress_redispatch as _impl,
+    )
+    return _impl(engine_switched)
+
+
+def set_no_progress_redispatch_success_ratio(ratio) -> None:
+    """刷新停摆重派成功率 Gauge（Issue #6792）。"""
+    from src.domains.insight.observability import (
+        set_no_progress_redispatch_success_ratio as _impl,
+    )
+    return _impl(ratio)
+
+
 def record_llm_usage(provider: str, model: str, input_tokens: int, output_tokens: int,
                      cache_tokens: int = 0) -> None:
     """Prometheus 侧 LLM token 埋点（与用量台账同源）。"""
@@ -648,6 +687,27 @@ def record_usage(task_id: str, usages, source: str = "report", run_kind: str = "
     """LLM 用量台账写入，返回实际写入/更新行数；异常在实现内吞掉，不上抛。"""
     from src.domains.insight.observability.llm_usage import record_usage as _impl
     return _impl(task_id, usages, source=source, run_kind=run_kind, run_id=run_id, attr=attr)
+
+def record_broker_usage(task_id: str, events) -> int:
+    """llm-broker 数据面 meter 网络事实行写入（契约 §7 v1）；异常内吞不上抛。
+
+    跨域入口（runtime 域 embedded 数据面直调本函数，external 经控制面
+    /api/runtime/llm-broker/usage 端点同函数落库——两档同一路径）。
+    """
+    from src.domains.insight.observability.llm_usage import record_broker_usage as _impl
+    return _impl(task_id, events)
+
+
+def record_broker_ctrl(task_id: str, result: str, node_id: str = "", ticket_fp: str = "",
+                       key_fp: str = "", remote_ip: str = "", http_status: int = 0) -> bool:
+    """LLM broker 控制面调用审计（阶段 1 加固）。
+
+    返回 True=已落库；False=失败（实现内记 ERROR + 计数，不静默）。
+    审计不得影响端点可用性，因此不向上抛。
+    """
+    from src.domains.insight.observability.broker_ctrl_audit import safe_record
+    return safe_record(task_id=task_id, result=result, node_id=node_id, ticket_fp=ticket_fp,
+                       key_fp=key_fp, remote_ip=remote_ip, http_status=http_status)
 
 
 def task_model_summary(task_id: str, runtime_id: int = 0) -> dict:
@@ -697,6 +757,8 @@ def new_run_id(prefix: str) -> str:
 __all__ += ["redact_issue_text", "normalize_tokens", "pipeline_trace_id",
             "record_task_enqueued", "record_task_dispatched", "record_task_terminal",
             "record_task_failed", "record_no_progress_scan_failure",
+            "record_no_progress_redispatch",
+            "set_no_progress_redispatch_success_ratio",
             "record_llm_usage", "record_usage",
             "record_repo_dispatch_lease_wait", "record_repo_dispatch_busy",
             "task_model_summary", "effective_model", "model_unknown", "master_usage_for_task", "master_run", "new_run_id"]

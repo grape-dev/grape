@@ -70,6 +70,10 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 # Issue #452: 内网/Docker 环境关闭公网 IP 探测
 ENV GRAPE_AUTO_DETECT_URL=false
 
+# 本镜像的单容器默认入口是 main:app（见文件末 CMD），对应托管引导的 `single` 角色。
+# 四服务 compose 的每个 service 用 environment 覆盖为 server|event|worker|insight。
+ENV GRAPE_PROCESS_ROLE=single
+
 # 托管平台启动引导：补 JWT 密钥、对外基址、引擎模型配置。
 # 默认惰性——只有检测到平台环境变量（RAILWAY_* / PUBLIC_DOMAIN / SERVER_BASE_URL / LLM_API_KEY）
 # 或显式 GRAPE_HOSTED_BOOTSTRAP=1 才接管；否则原样 exec 下面的 CMD，自建行为不变。

@@ -962,6 +962,14 @@
             >
             <span class="ev__tl-status" v-html="logDlg.statusHtml"></span>
             <button class="ev__tl-btn" @click="copyLog()">{{ tt('exec.log_copy') }}</button>
+            <button
+              v-if="logDlg.killVisible"
+              class="ev__tl-btn ev__tl-kill"
+              :title="ev('log_kill_title')"
+              @click="terminateLogTask()"
+            >
+              {{ ev('log_kill') }}
+            </button>
             <button class="ev__tl-btn" @click="logDlg.fs = !logDlg.fs">
               {{ logDlg.fs ? tt('exec.log_fs_exit') : tt('exec.log_fs') }}
             </button>
@@ -1975,6 +1983,8 @@ const logDlg = reactive({
   lines: [],
   loading: false,
   fs: false,
+  killVisible: false,
+  terminating: false,
 })
 const escapedPlainLog = computed(function () {
   return logDlg.lines
@@ -2142,6 +2152,7 @@ function pollLog() {
         if (d && d.status) {
           logDlg.status = d.status
           logDlg.statusHtml = logStatusHtml(d.status)
+          logDlg.killVisible = d.status === 'running' || d.status === 'dispatched'
           if (d.status !== 'running' && d.status !== 'dispatched') {
             stopLogTimer()
             if (!logInfoLoaded) logLoadInfo(tid)
@@ -2185,6 +2196,8 @@ function openTaskLog(e) {
   logDlg.infoHtml = ''
   logDlg.loading = true
   logDlg.fs = false
+  logDlg.killVisible = logDlg.status === 'running' || logDlg.status === 'dispatched'
+  logDlg.terminating = false
   logSince = 0
   logInfoLoaded = false
   logLoadInfo(e.agent_task_id)
@@ -2200,8 +2213,30 @@ function closeLog() {
   logDlg.infoHtml = ''
   logDlg.loading = false
   logDlg.fs = false
+  logDlg.killVisible = false
+  logDlg.terminating = false
   logSince = 0
   stopLogTimer()
+}
+// 终止按钮/提示文案复用事件页词条（events.*），不新增语言包键
+function ev(key, vars) {
+  return G.I18N.t('events.' + key, vars)
+}
+function terminateLogTask() {
+  const tid = logDlg.taskId
+  if (!tid || logDlg.terminating) return
+  logDlg.terminating = true
+  API()
+    .post('/runtime/tasks/' + encodeURIComponent(tid) + '/cancel')
+    .then(function () {
+      logDlg.terminating = false
+      logDlg.killVisible = false
+      app().showToast(ev('task_terminated_sent'))
+    })
+    .catch(function (e) {
+      logDlg.terminating = false
+      app().showToast(ev('terminate_failed', { msg: (e && e.message) || String(e) }))
+    })
 }
 function copyLog() {
   const box = document.querySelector('.ev__tl-body')
@@ -4131,6 +4166,15 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--t) 6%, var(--c));
   border-color: color-mix(in srgb, var(--t) 16%, var(--b));
   color: var(--t);
+}
+.ev__tl-kill {
+  border-color: color-mix(in srgb, var(--r) 55%, transparent);
+  color: var(--r);
+}
+.ev__tl-kill:hover {
+  background: var(--r);
+  border-color: var(--r);
+  color: var(--on-accent);
 }
 .ev__tl-info {
   display: flex;

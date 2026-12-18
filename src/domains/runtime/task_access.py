@@ -7,7 +7,8 @@ from fastapi import HTTPException
 
 from src.kernel.config import log
 
-DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_not_found")
+DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_not_found",
+                "unbound")
 
 DENIED_METRIC = "grape_runtime_task_access_denied_total"
 LEGACY_METRIC = "grape_runtime_task_access_legacy_runtime_total"
@@ -279,6 +280,70 @@ def task_visible(task: dict, vis: dict) -> bool:
     if not task.get("has_runtime"):
         return False
     return engine_visible(task.get("runtime_credential_id"), task.get("host_name"), vis)
+
+
+def session_task_runtime_binding(user: dict) -> tuple[bool, int, str]:
+    """Worker session 的任务归属锚（token.session_key 即 agent_tasks.id）。
+
+    返回 `(is_worker, runtime_id, state)`：非 worker → `(False, 0, "not_worker")`；
+    worker 但会话未携带任务、任务行缺失、查询异常或任务尚未被设备认领 →
+    `(True, 0, <具体状态>)`，让拒绝路径能区分「未绑定」的成因；正常认领 →
+    `(True, rid, "ok")`。这是巡检在 worker 会话下读取任务/健康视图的归属锚。
+    """
+    from src.api.auth_caps import is_worker_session
+    if not is_worker_session(user):
+        return (False, 0, "not_worker")
+    task_id = str((user or {}).get("session_key") or "").strip()
+    if not task_id:
+        return (True, 0, "no_session_key")
+    try:
+        from src.domains.runtime.public import read_one_any as _read
+        row = _read("task_brief_row", (task_id,))
+    except Exception:
+        log.warning(f"runtime session task lookup failed: task={task_id}")
+        return (True, 0, "lookup_error")
+    if not row:
+        return (True, 0, "task_not_found")
+    try:
+        rid = int(row[3] or 0)
+    except (TypeError, ValueError):
+        return (True, 0, "runtime_unclaimed")
+    if not rid:
+        return (True, 0, "runtime_unclaimed")
+    return (True, rid, "ok")
+
+
+def ensure_session_runtime_read(user: dict, runtime_id: int) -> bool:
+    """把 worker 会话的只读视图收窄到其自身任务所在的 runtime。
+
+    返回 True 表示调用方是 worker 会话且目标 runtime 与会话一致（路由按整机视图
+    返回、跳过逐任务账户过滤）；非 worker 调用方返回 False，交由账户级可见性谓词
+    处理。worker 会话指向别的 runtime（或任务尚未被认领）→ 结构化 403，避免会话
+    token 读到他机任务；错误码区分「未绑定 runtime」与「跨 runtime」，并计入
+    模块既有的任务访问拒绝计数。
+    """
+    is_worker, rid, state = session_task_runtime_binding(user)
+    if not is_worker:
+        return False
+    if not rid:
+        _ensure_install()
+        _inc_denied("unbound")
+        log.warning(f"runtime session read denied: runtime={runtime_id} reason={state}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "RUNTIME_READ_UNBOUND",
+            "message": "worker session is not bound to a runtime; runtime task/health "
+                       "reads require the session task to be claimed by a device",
+        })
+    if int(runtime_id) != rid:
+        _ensure_install()
+        _inc_denied("cross_runtime")
+        log.warning(f"runtime session read denied: runtime={runtime_id} "
+                    f"session_runtime={rid}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "RUNTIME_READ_FORBIDDEN",
+            "message": "worker session may only read the runtime its own task runs on",
+        })
+    return True
 
 
 def _deny_user_access(task_id: str, reason: str) -> NoReturn:

@@ -435,24 +435,9 @@
                       :class="{ primary: rk === (d.repo_key || repoKeysOf(d)[0]) }"
                     >
                       {{ rk }}
-                      <b
-                        v-if="d.credential_id && isOwner(d) && repoKeysOf(d).length > 1"
-                        class="rtv-repo-chip-x"
-                        @click="unbindRepo(d, rk)"
-                        >×</b
-                      >
                     </span>
                   </span>
-                  <span v-if="d.credential_id && isOwner(d)" class="rtv-repo-add">
-                    <input
-                      v-model="repoEditInput[d.credential_id]"
-                      class="rtv-repo-add-input"
-                      :placeholder="t('label.repo_keys_prompt')"
-                    />
-                    <button class="bt bt-o rtv-repo-add-btn" @click="addRepos(d)">
-                      {{ t('label.repo_keys_add') }}
-                    </button>
-                  </span>
+                  <!-- 卡片的仓库芯片只读；绑定增删走「仓库」作用域弹窗 -->
                 </div>
               </div>
               <button
@@ -3247,7 +3232,6 @@ function pollSkillScan(runtimeId, attempt, isFirst) {
 
 // ═══ scope 切换 ═══
 // Issue #5237：仓库作用域凭证可绑定多个仓库（逗号/换行分隔，首个为主仓库）
-const repoEditInput = reactive({})
 function parseRepoKeys(text) {
   const out = []
   String(text || '')
@@ -3263,42 +3247,9 @@ function repoKeysOf(d) {
   if (keys.length) return keys
   return d && d.repo_key ? [d.repo_key] : []
 }
-function bindRepos(d, keys) {
-  return API().put('/settings/runtime-credentials/' + d.credential_id + '/repos', {
-    repo_keys: keys,
-  })
-}
 function refreshRepos() {
   loadRuntimesData()
   if (tab.value === 'workers') loadRuntimeDevices()
-}
-function addRepos(d) {
-  const extra = parseRepoKeys(repoEditInput[d.credential_id])
-  if (!extra.length) {
-    app().showToast(t('label.repo_keys_prompt'))
-    return
-  }
-  const keys = repoKeysOf(d).concat(extra.filter((k) => repoKeysOf(d).indexOf(k) < 0))
-  bindRepos(d, keys)
-    .then(function () {
-      repoEditInput[d.credential_id] = ''
-      app().showToast(t('toast.repo_bindings_updated'))
-      refreshRepos()
-    })
-    .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
-}
-function unbindRepo(d, repoKey) {
-  const keys = repoKeysOf(d).filter((k) => k !== repoKey)
-  if (!keys.length) {
-    app().showToast(t('toast.repo_bindings_need_one'))
-    return
-  }
-  bindRepos(d, keys)
-    .then(function () {
-      app().showToast(t('toast.repo_bindings_updated'))
-      refreshRepos()
-    })
-    .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function openScopeSwitcher(d) {
   scopeSwitcher.open = true
@@ -5370,30 +5321,6 @@ onBeforeUnmount(function () {
 .rtv-repo-chip.primary {
   border-color: var(--a);
   color: var(--a);
-}
-.rtv-repo-chip-x {
-  cursor: pointer;
-  color: var(--r);
-  font-weight: 600;
-}
-.rtv-repo-add {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.rtv-repo-add-input {
-  width: 180px;
-  padding: 3px 8px;
-  border: 1px solid var(--b);
-  border-radius: 6px;
-  font-size: 11px;
-  background: var(--bg);
-  color: var(--t);
-  outline: none;
-}
-.rtv-repo-add-btn {
-  font-size: 11px;
-  padding: 3px 8px;
 }
 .rtv-sm-btns {
   display: flex;

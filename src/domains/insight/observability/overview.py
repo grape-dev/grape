@@ -241,6 +241,29 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
             online += 1
     return online, total
 
+
+# stale 归因只看最近一段：rollup 是否新鲜取决于近期事件写，与展示 range 长度无关。
+_STALE_ATTRIBUTION_WINDOW_SECONDS = 600.0
+
+
+def _stale_reason() -> str:
+    """Issue #6742：rollup 回退 live 时的滞后归因。
+
+    近期（600s）有非幂等写读超时未落定 → ``event_write_failure``，否则归 rollup
+    作业自身（``rollup_lag``）。写歧义按窗口读取，滑出窗口即恢复，不会在历史任意
+    一次歧义后永久停在 event_write_failure。读数失败一律回退 rollup_lag，不虚构归因。
+    """
+    try:
+        from src.kernel.gsb import metrics as _gsb_metrics
+        snapshot = _gsb_metrics.write_ambiguous_snapshot(
+            window_seconds=_STALE_ATTRIBUTION_WINDOW_SECONDS)
+        if int(snapshot.get("total") or 0) > 0:
+            return "event_write_failure"
+    except Exception as e:  # noqa: BLE001 - 归因失败不影响总览返回
+        log.debug(f"obs overview: stale reason probe failed: {e}")
+    return "rollup_lag"
+
+
 def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAULT_RANGE) -> Dict[str, Any]:
     """总览聚合。越权仓库抛 RepoNotVisible（路由层转 404）。"""
     if range_str not in RANGE_SPECS:
@@ -348,16 +371,26 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
         "source": "live",           # live=直查原始表；rollup=读聚合表（P1-2）
     }
     # P1-2：趋势优先读 rollup（跨机可见、重启不丢、表大了也不慢）；无数据则回退直查
+    _rollup_used = False
+    _rollup_considered = len(repo_keys) <= 200
     try:
         from src.domains.insight.observability import metric_rollup
-        dims = [_repo_dim(k) for k in repo_keys] if len(repo_keys) <= 200 else []
+        dims = [_repo_dim(k) for k in repo_keys] if _rollup_considered else []
         rolled = metric_rollup.overview_trends(dims, start, bucket, nbuckets) if dims else None
         if rolled:
             charts["task_outcome"] = rolled["task_outcome"]
             charts["token_trend"] = rolled["token_trend"]
             charts["source"] = "rollup"
+            _rollup_used = True
     except Exception as e:
         log.warning(f"obs overview: rollup trends failed, fallback to live: {e}")
+
+    # Issue #6742：回退 live 时显式标注滞后原因，避免把「事件写失败导致 rollup 停摆」
+    # 误判成 rollup 作业自身问题。写歧义计数是事件写未落定的直接证据。
+    # 仅「本可读 rollup 却回退」才算 stale；仓库过多主动跳过 rollup、或可见仓库为空
+    # 都属正常 live 口径（空结果不是 lag）。
+    if _rollup_considered and repo_keys and not _rollup_used:
+        charts["stale_reason"] = _stale_reason()
 
     return {
         "range": range_str,

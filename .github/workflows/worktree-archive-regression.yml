@@ -33,3 +33,8 @@ jobs:
             tests/runtime/test_repogit.py \
             tests/runtime/test_issue_2514_workspace_binding.py \
             -v
+      - name: Credential channel + delivery attribution + bundle repush regression (issue #6778)
+        # 同域套件：凭据通道 fail-fast / 交付阶段归因 / 归档 bundle 幂等重推，保证
+        # 凭据自检判据、交付归因分叉、重推误判合入这三类回归在 CI 可见。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6778_credential_delivery_repush.py

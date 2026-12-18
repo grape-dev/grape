@@ -20,10 +20,12 @@ from enum import Enum
 
 
 class WorkspaceErrorCode(str, Enum):
-    """工作区阶段稳定错误码（task_errors / failure_info 值域）。"""
+    """工作区/交付阶段稳定错误码（task_errors / failure_info 值域）。"""
 
     GIT_DISK_FULL = "GIT_DISK_FULL"          # 基线 fetch/clone 阶段磁盘/容量故障
     WORKSPACE_NO_SPACE = "WORKSPACE_NO_SPACE"  # worktree add / 建树阶段磁盘/容量故障
+    CREDENTIAL_UNAVAILABLE = "CREDENTIAL_UNAVAILABLE"  # 工作区已建好但凭据通道不可用
+    DELIVERY_FAILED = "DELIVERY_FAILED"      # 推送点失败（已实现未交付）
 
 
 #: 容量类错误码集合（外层归因、主机标记共用，避免各处再写字面量）。

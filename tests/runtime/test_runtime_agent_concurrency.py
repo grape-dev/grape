@@ -42,7 +42,8 @@ class TestRequeueTask:
         tid = _enqueue(seq=1, issue_session_id="isess-A")
         claimed = service.claim(4)
         assert claimed and claimed["id"] == tid
-        assert service.get_task(tid)["status"] == "dispatched"
+        # claim 现在直接把任务置 running（worker 领取即进入执行代次），不再是 dispatched。
+        assert service.get_task(tid)["status"] == "running"
         ok = service.requeue_task(tid)
         assert ok
         t = service.get_task(tid)
@@ -64,14 +65,23 @@ class TestRequeueTask:
 class FakeClient:
     """模拟 RuntimeClient：记录 claim 出的任务与 requeue 调用。"""
 
-    def __init__(self, task_dicts):
+    def __init__(self, task_dicts, on_claim=None):
         self.queue = list(task_dicts)
         self.requeued = []
+        self.requeue_kwargs = []
         self.task_states = {}  # tid → status（sid 看门狗测试用）
+        self.heartbeat_fail_streak = 0
+        self.consecutive_failures = 0
+        # Issue #6757：模拟「claim 期间另一任务占满会话槽」的竞态——claim 返回前
+        # 回调可以改动外部 active 集合，让领取前通过、领取后二次校验失败。
+        self.on_claim = on_claim
 
     async def claim(self, rid, **kwargs):
         if self.queue:
-            return {"task": self.queue.pop(0), "scan_request": False}
+            _task = self.queue.pop(0)
+            if self.on_claim is not None:
+                self.on_claim()
+            return {"task": _task, "scan_request": False}
         return None
 
     async def get_tags(self, rid):
@@ -83,6 +93,9 @@ class FakeClient:
     async def heartbeat(self, runtime_ids, log_lines=None, metrics=None, probe_results=None):
         pass
 
+    def heartbeat_offline(self, threshold=3):
+        return False
+
     async def reset_session(self):
         pass
 
@@ -92,20 +105,25 @@ class FakeClient:
     async def task_start(self, task_id):
         return {"status": "running"}  # mock success
 
-    async def requeue(self, task_id):
+    async def requeue(self, task_id, **kwargs):
         self.requeued.append(task_id)
+        self.requeue_kwargs.append(kwargs)
 
     async def get_task_state(self, task_id):
         return self.task_states.get(task_id, "")
 
 
-def _drive_loop(client, execute_fn, active_prefill=set()):
+def _drive_loop(client, execute_fn, active_prefill=None, max_concurrent=20,
+                active_task_objs=None):
     """单线程驱动 _run_loop 至 queue 耗尽（用 wait_for 超时兜底）。"""
+    if active_prefill is None:
+        active_prefill = set()
 
     async def _run():
         await agent_mod._run_loop(client, [4], poll_interval=0.001,
-                                  heartbeat_interval=999, max_concurrent=20,
-                                  _test_execute=execute_fn, _test_active=active_prefill)
+                                  heartbeat_interval=999, max_concurrent=max_concurrent,
+                                  _test_execute=execute_fn, _test_active=active_prefill,
+                                  _test_active_task_objs=active_task_objs)
     try:
         asyncio.run(asyncio.wait_for(_run(), timeout=0.8))
     except asyncio.TimeoutError:
@@ -157,6 +175,77 @@ def test_same_issue_conflict_requeued():
     client = FakeClient([task])
     _drive_loop(client, _fake_execute, active_prefill={"isess-A"})
     assert client.requeued == [tid], "同 Issue 冲突应 requeue 回滚，避免 dispatched 悬空"
+
+
+# ===================== Issue #6757：满载不领取 / 领取后退回 =====================
+
+def test_capacity_full_does_not_claim():
+    """满载（1/1）时不 claim：任务不进入 running，留在队列等待。"""
+    tid = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
+    executed = []
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    client = FakeClient([service.get_task(tid)])
+    _drive_loop(client, _fake_execute, active_prefill={"isess-BUSY"}, max_concurrent=1)
+    assert executed == [], "满载时不应领取并执行任何任务"
+    assert [t["id"] for t in client.queue] == [tid], "满载时任务应留在队列未被 claim"
+    assert client.requeued == [], "未领取就不需要回队"
+
+
+def test_capacity_full_chat_parent_hint_reachable(monkeypatch):
+    """确定性满载：chat 父任务占满唯一槽位 + A2A 子任务在队列 → 领取前闸门跳过并
+    输出「父占槽 → 子不可调度」提示（Required：该提示在满载主路径必须可达）。"""
+    tid = _enqueue(seq=1, issue_session_id="isess-CHILD", issue_id="#2")
+    child = service.get_task(tid)
+    child["event_type"] = "a2a_event"
+    executed = []
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    captured = []
+
+    class _RecordingLog:
+        def __getattr__(self, name):
+            def _record(msg="", *args, **kwargs):
+                captured.append(str(msg))
+            return _record
+
+    monkeypatch.setattr(agent_mod, "log", _RecordingLog())
+    monkeypatch.setenv("RUNTIME_EMPTY_IDS_WARN_INTERVAL", "0.001")
+
+    # 父任务在途占用唯一会话槽（chat），子任务 a2a_event 留在队列
+    client = FakeClient([child])
+    _drive_loop(client, _fake_execute, active_prefill={"isess-PARENT"},
+                active_task_objs={"parent-x": {"id": "parent-x",
+                                               "event_type": "chat",
+                                               "issue_session_id": "isess-PARENT"}},
+                max_concurrent=1)
+    assert executed == [], "满载时子任务不应被领取执行"
+    assert [t["id"] for t in client.queue] == [tid], "子任务应留在队列"
+    assert client.requeued == [], "未领取就不需要回队"
+    assert any("a2a child" in m and "cannot be scheduled" in m for m in captured), \
+        "满载主路径必须输出父子等待提示，不能只剩通用 worker at capacity"
+
+
+def test_capacity_check_fails_after_claim_requeues():
+    """领取前通过、领取后容量被占满（竞态）→ 立即 requeue 回队，不 continue 悬空。"""
+    tid = _enqueue(seq=1, issue_session_id="isess-B", issue_id="#1")
+    executed = []
+    active = set()
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    # claim 返回前把会话槽占满，模拟「检查与 claim 之间另一任务抢到最后一个槽」
+    client = FakeClient([service.get_task(tid)], on_claim=lambda: active.add("isess-BUSY"))
+    _drive_loop(client, _fake_execute, active_prefill=active, max_concurrent=1)
+    assert executed == [], "二次校验失败的任务不得执行"
+    assert client.requeued == [tid], "领取后容量不足必须 requeue，不能悬空"
+    assert client.requeue_kwargs[-1].get("queue_wait") == "worker_capacity_queue"
+    assert client.requeue_kwargs[-1].get("force") is True
 
 
 # ===================== sid 看门狗（seq#1485 根因修复） =====================
@@ -247,18 +336,17 @@ def test_reregister_unpacks_register_tuple():
     （worker 全离线事故，2026-08-17 实测）。
     """
     client = FakeRegClient([54, 55])
-    result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test",
-                                               recover_orphans=True))
+    result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test"))
     assert result[0] == [54, 55], "应返回真正的 ids 列表，而非 (ids, probe_url) 元组"
     assert client.recovered == [54, 55], "recover_orphans 应逐个收到单值 id，不能收到 [54, 55] 列表"
 
 
-def test_reregister_default_does_not_recover():
-    """Issue #1750 P1-B：默认不回收，只有显式 recover_orphans=True 才逐 rid 回收。"""
+def test_reregister_recovers_orphans_per_rid():
+    """_reregister 注册成功后逐个 rid 触发孤儿清扫（当前契约，无可选开关）。"""
     client = FakeRegClient([54, 55])
     result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test"))
-    assert result[0] == [54, 55], "元组解包不受回收开关影响"
-    assert client.recovered == []
+    assert result[0] == [54, 55], "元组解包不受回收逻辑影响"
+    assert client.recovered == [54, 55], "应按单值 rid 逐个触发 recover_orphans"
 
 
 def test_reregister_handles_empty_ids():

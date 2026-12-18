@@ -38,8 +38,10 @@ def _stub(monkeypatch, *, origin: str = "", explicit=None) -> list:
     """把归属判定的外部信号全部替换为可控桩，并记录「判为外来 PR」的调用。"""
     calls: list = []
 
-    monkeypatch.setattr("src.domains.runtime.vcs.release_guard.resolve_session_task_issue",
-                        lambda user: _TASK)
+    import src.domains.runtime.vcs.release_guard as _rg
+
+    monkeypatch.setattr(_rg, "resolve_session_task_issue", lambda user: _TASK)
+    monkeypatch.setattr(_rg, "_read_task_context_row", lambda key: (str(_TASK), ""))
     monkeypatch.setattr(gra, "_pr_explicit_issue_nums", lambda detail: list(explicit or []))
     monkeypatch.setattr(gra, "_pr_origin_task", lambda p, o, r, n: origin)
 

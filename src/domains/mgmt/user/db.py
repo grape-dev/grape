@@ -318,6 +318,11 @@ CREATE TABLE IF NOT EXISTS user_credentials (
     config_json MEDIUMTEXT NOT NULL,
     created_at VARCHAR(191) DEFAULT '',
     updated_at VARCHAR(191) DEFAULT '',
+    -- Issue #6677：凭据级健康（上游 401/403 回流）。空值=未知，存量行不回填；
+    -- 读取路径只读三列，不做上游探测。
+    health VARCHAR(32),
+    health_reason VARCHAR(255),
+    checked_at VARCHAR(40),
     PRIMARY KEY (user_id, provider, kind)   -- upsert 语义键：一用户一平台一类型一条
 )
 """
@@ -357,6 +362,13 @@ def set_credential(user_id: "int | str", provider: str, config: dict, kind: str 
                        ON CONFLICT(user_id, provider, kind) DO UPDATE
                        SET config_json=excluded.config_json, updated_at=excluded.updated_at""",
                     row)
+            if (kind or "") == "pat":
+                # Issue #6677：重新保存/绑定新的 PAT 就是一次「凭据已更换」，
+                # 旧的 401/403 结论不再适用；下次真实使用成功前按未知处理。
+                c.execute(
+                    "UPDATE user_credentials SET health='', health_reason='', checked_at='' "
+                    "WHERE user_id=? AND (provider=? OR provider=?)",
+                    (user_id, provider, legacy or f"{provider}_pat"))
             _mg_db.commit()
             if (kind or "") == "pat":
                 try:
@@ -1184,6 +1196,33 @@ def resolve_skill_id(skill_name: str, owner_id: str = "",
         log.warning(f"resolve_skill_id failed: {e}")
     return 0
 
+
+class SkillDispatchBindingError(Exception):
+    """派发入队前的 name/skill_id 错档（Issue #6820）。
+
+    ``resolve_skill_dispatch`` 显式 skill_id 命中行后，比对绑定名与行内 skill_name；
+    不一致即抛出，调用方不得生成任务行。包根目录统一取行内 skill_name（与
+    ``enqueue_task`` 的 skill_files 同源），因此不单独参与比对。
+
+    ``retryable`` / ``error_code`` 供上游把该错误识别为可重试派发失败，而不是终态 failed。
+    """
+    retryable = True
+    error_code = "SKILL_BINDING_MISMATCH"
+
+    def __init__(self, *, binding_name: str, skill_id: int,
+                 row_skill_name: str, package_root: str, obs_key: str = ""):
+        self.binding_name = binding_name or ""
+        self.skill_id = int(skill_id or 0)
+        self.row_skill_name = row_skill_name or ""
+        self.package_root = package_root or ""
+        self.obs_key = obs_key or ""
+        super().__init__(
+            f"skill binding mismatch: name={self.binding_name!r} "
+            f"id={self.skill_id} obs_key={self.obs_key!r} "
+            f"(row_skill_name={self.row_skill_name!r} "
+            f"package_root={self.package_root!r})")
+
+
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                            repo_key: str = "", user_id: str | int = "",
                            scene_id: str = "", node_tag: str = "",
@@ -1221,6 +1260,16 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         row = get_skill_by_id(skill_id)
         if row:
             _name = row.get("skill_name") or skill_name or ""
+            # Issue #6820：显式 skill_id 命中后回查该行，比对绑定名与行内 skill_name；
+            # 不一致说明 id 与名字分属错档，拒绝入队（调用方在断言处之前不会产生任务行）。
+            # 包根目录统一等于行内 skill_name（与 enqueue_task 的 skill_files 同源）：
+            # skill_path 的末段在合法行里可以不同于 skill_name（skill-creator/skill-tester
+            # /_template 等以分类目录落 path），拿它当包名会误拒合法行。
+            if skill_name and skill_name != _name:
+                raise SkillDispatchBindingError(
+                    binding_name=skill_name, skill_id=skill_id,
+                    row_skill_name=_name, package_root=_name,
+                    obs_key=row.get("file_path") or "")
             out.update(skill_id=int(skill_id), skill_name=_name,
                        skill_path=row.get("skill_path") or _name, skill=row,
                        skill_source="skill_id",
@@ -1587,6 +1636,12 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
     from src.kernel.repo_key import to_repo_key, from_repo_key
     repo_key = to_repo_key(repo_key)
     full_name = from_repo_key(repo_key)
+    # repo_name is the repository URL slug, so it follows repo_key rather than
+    # whatever display name the caller carries: the probe, the hook calls and the
+    # push paths all address the repository through it.
+    _path_slug = full_name.rpartition("/")[2]
+    if _path_slug:
+        repo_name = _path_slug
     # D105 第三批：org_id 统一 str，哨兵 0/None → ''（''=全局/未归属）
     org_id = "" if org_id in (None, "", 0, "0") else str(org_id)
     # D44/S64：动态平台列（config-only 平台卡派生列，如 bot_gitee_token）
@@ -1601,8 +1656,12 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             raise ValueError(f"add_managed_repo: illegal extra column {_k!r}")
         _extra[_k] = _v
     # S82/D58：双写移除——grape_t_repo_credentials 成为平台凭据唯一权威写目标，
-    # managed_repos 平台凭据列冻结（存量值已由 backfill 迁入；读取方
-    # S80b 起全部 rc 优先）。凭据写收拢为单事务单写。
+    # managed_repos 平台凭据列冻结（不再写入）。凭据写收拢为单事务单写。
+    # 注意（Issue #6876）：声明的「存量值已由 backfill 迁入」并未真正完成——仍有只存
+    # 历史列的托管行（数量随时间变化，不在此处记录），且运行侧 repo_bot 策略按
+    # provider.token_storage_field() 读的正是这些列。因此读取侧是「rc 优先 + 历史列按
+    # 平台卡回落」（见 managed_repo_credential_states）；bot_token_status 属于
+    # credential_health.BOT_STATUS_INACTIVE 的行不采信历史列。回填落地后再收紧。
     _CRED_COLS = ("bot_gitcode_token", "gitcode_webhook_token",
                   "bot_github_token", "github_webhook_token",
                   "bot_gitee_token", "gitee_webhook_token",
@@ -2090,6 +2149,38 @@ def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: s
         clear_host_failure(rk)
 
 
+def set_host_status_for_host_credential(host_uid: str, provider: str, status: str = "",
+                                        step: str = "", error: str = "",
+                                        only_from: tuple = ()) -> int:
+    """按托管人凭据批量写 ``managed_repos.host_status``，返回影响行数（Issue #6677）。
+
+    托管人凭据是「一份凭据服务多个仓」的单一状态源：失败/恢复只写当前仓会让
+    同凭据名下的其它仓停在旧结论（凭据已自愈、页面仍报失效）。``only_from`` 限定
+    只覆盖这些旧状态——恢复时不得清掉兄弟仓更具体的 webhook/bot 诊断。
+    """
+    uid = str(host_uid or "").strip()
+    if not uid or uid == "0" or not provider:
+        return 0
+    _status = status or ""
+    if not _status:
+        step, error = "", ""
+    _sql = ("UPDATE managed_repos SET host_status=?, host_step=?, host_error=?, "
+            "host_updated_at=datetime('now') WHERE host_user_id=? AND repo_key LIKE ?")
+    _args = [_status, step or "", error or "", uid, f"{provider}:%"]
+    if only_from:
+        _sql += f" AND COALESCE(host_status, '') IN ({','.join('?' * len(only_from))})"
+        _args.extend(list(only_from))
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(_sql, tuple(_args))
+            n = c.rowcount
+            _mg_db.commit()
+            return n
+    except Exception as e:
+        log.warning(f"Set host status for host credential failed: {e}")
+        return 0
+
 def get_host_status(repo_key: str) -> str:
     """读取仓库托管状态（managed_repos.host_status），无记录返回空串。"""
     from src.kernel.repo_key import to_repo_key
@@ -2438,41 +2529,36 @@ def resolve_managed_repo_key(repo_owner: str, repo_name: str,
 
 
 def repo_has_bot_credential(repo_key: str) -> bool:
-    """P9：per-repo bot 凭据存在性判定（repo_key 前缀 → 卡派生，读序=卡列→rc 单表→
-    存量列回落，与 get_bot_token_by_repo 同一实现，消除双口径）。
+    """per-repo bot 凭据存在性判定（repo_key 前缀 → 卡派生，与 get_bot_token_by_repo
+    同一实现，单一读序单一来源）。
 
-    - 卡 token_storage_field 非空（gitcode/github 存量列）→ 查 managed_repos 对应列；
-    - 卡 token_storage_field 为空（gitee/gitlab 终态，无物理列）→ 查
-      grape_t_repo_credentials（repo_key × cred_type='bot'）；
-    - 【存量列回落】rc 未命中/表不存在（老部署冷启动库无 rc 表）时，若
-      managed_repos 存在遗留列 bot_<provider>_token（gitee 老数据形态，live-w10
-      实测 gitee bot 凭据落在旧列），读该列——与白名单行式化「行式双读存量列」
-      同原则：终态口径不能让存量数据失真。
+    - 卡 token_storage_field 非空（gitcode/github）→ 查 managed_repos 该列；
+    - 卡 token_storage_field 为空（gitee/gitlab 终态，无物理列）→ 只查
+      grape_t_repo_credentials（repo_key × cred_type='bot'）；终态平台的存量列
+      不在读序内（运行侧对空卡列平台同样取不到令牌），存量值靠 D106 回填迁入 rc。
     - 路径 B 仓库（host_user_id > 0）无仓库级 bot token——同 get_bot_token_by_repo 口径。
     """
     return bool(_repo_bot_token_value(repo_key))
 
 
 def _repo_bot_token_value(repo_key: str) -> str:
-    """仓库 bot token 读序实现（卡列 → rc 单表 → 存量列回落）。
+    """仓库 bot token 读序实现（卡声明列 → rc 单表）。
 
     repo_has_bot_credential（存在性）与 get_bot_token_by_repo（取值）共用，
     单一读序单一来源。读不到返回 ''。
+
+    约束：卡声明为空（gitee/gitlab 终态）的平台没有物理列可读，运行侧
+    ``RepoBotToken`` 对它同样返回空——判定与取值必须给出同一答案。存量值以
+    ``grape_t_repo_credentials`` 为唯一事实源（D106 回填负责迁移）。
     """
     # R12.12 同口径：路径 B 仓库跳过仓库级 bot token（降级场景脏写入防护）
     if str(get_host_user_id(repo_key) or "") not in ("", "0"):
         return ""
     from src.kernel.repo_key import parse_repo_key
     provider = parse_repo_key(repo_key or "")[0] or "gitcode"
-    _col = ""
-    try:
-        from src.domains.mgmt.vcs import create_provider
-        _col = create_provider(provider).token_storage_field()
-    except Exception:
-        _col = ""
-    import re as _re
-    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _col or ""):
-        _col = ""
+    # 列的事实源与判定侧同一入口（平台卡 token_storage_field，经 kernel 端口）；
+    # 卡不可用/声明为空/不是合法标识符 → 无物理列（终态平台或坏配置），只走 rc。
+    _col = _safe_token_column(provider)
     with db_lock:
         c = _mg_db.cursor()
         # ① 卡声明列（gitcode/github 终态）
@@ -2486,7 +2572,7 @@ def _repo_bot_token_value(repo_key: str) -> str:
                     return _decrypt_repo_secret(row[0] or "")
             except Exception:
                 pass
-        # ② rc 单表（空卡列平台终态；老库无表→吞异常走③）
+        # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
         try:
             # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
             row = _insight_public.repo_credential_meta(repo_key, "bot")
@@ -2494,18 +2580,6 @@ def _repo_bot_token_value(repo_key: str) -> str:
                 return _decrypt_repo_secret(row[0] or "")
         except Exception:
             pass
-        # ③ 存量列回落（空卡列平台的老数据形态：gitee bot 凭据落 bot_gitee_token 列）
-        _legacy = f"bot_{provider}_token"
-        if _legacy != _col:
-            try:
-                c.execute(
-                    f"SELECT {_legacy} FROM managed_repos "
-                    f"WHERE repo_key=? AND {_legacy}!='' LIMIT 1", (repo_key,))
-                row = c.fetchone()
-                if row:
-                    return _decrypt_repo_secret(row[0] or "")
-            except Exception:
-                pass
         return ""
 
 
@@ -2517,8 +2591,8 @@ def get_bot_token_by_repo(repo_owner: str, repo_name: str) -> str:
     自动继承路径 B 跳过逻辑，与 get_repo_token_with_refresh / get_repo_bot_token 对齐。
     """
     repo_key = resolve_managed_repo_key(repo_owner, repo_name)
-    # P9 收口：取值与存在性同一实现（卡列→rc 单表→存量列回落，含路径 B 守卫），
-    # 消灭本函数写死的 bot_gitcode_token 列读（gitee/gitlab 老列数据此前恒空）
+    # 取值与存在性同一实现（卡声明列 → rc 单表，含路径 B 守卫）；终态平台
+    # （卡列为空）只认 rc，历史列不在读序内。
     return _repo_bot_token_value(repo_key)
 
 def get_repo_bot_token_no_global(repo_key: str) -> str:
@@ -2984,21 +3058,107 @@ def get_host_user_id(repo_key: str) -> "str | int":
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0
 
+# Issue #6876：历史 bot 凭据列按平台取自平台卡 ``token_storage_field``（与运行侧
+# repo_bot 策略同一事实源）。卡声明为空（gitee/gitlab 终态）的平台没有物理历史列，
+# 判定侧同样不采信——否则「判定说已托管、运行取不到令牌」的反向分叉会从这里长出来。
+_BOT_COL_RE = re.compile(r"^bot_([a-z0-9_]+)_token$")
+
+
+def _platform_token_field(provider: str) -> str:
+    """平台卡声明的 bot token 存储列；空串 = 该平台无物理历史列（终态）。
+
+    卡不可用（未装配的精简包 / 未知平台）按「无历史列」处理：历史列只是回落档，
+    采信不该以「读不到卡」为前提。
+    """
+    try:
+        from src.kernel.ports import vcs_cards as _cards
+        _card = _cards.get_platform_card(str(provider or "").lower())
+        return str(getattr(_card, "token_storage_field", "") or "")
+    except Exception as e:  # noqa: BLE001 - 卡不可用 → 不采信历史列
+        log.warning(f"legacy credential columns: platform card unavailable "
+                    f"provider={provider!r}: {e}")
+        try:
+            from src.kernel.repo_bot_observability import observe_judge_degrade
+            observe_judge_degrade("card")
+        except Exception:
+            pass
+        return ""
+
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _safe_token_column(provider: str) -> str:
+    """卡声明的 bot 列，经标识符白名单校验后才允许拼进 SQL。
+
+    卡字段（``token_storage_field``）原样来自 ``configs/platforms/*.json``；形态写错
+    （空格/引号/分号）会让语句报错并被 ``except`` 吞成「读不到 token」，恶意值更能
+    越出标识符位置。非标识符一律按「无物理列」处理并留 warning。
+    """
+    _col = _platform_token_field(provider)
+    if not _col:
+        return ""
+    if not _IDENT_RE.fullmatch(_col):
+        log.warning(f"token storage column rejected (not an identifier): provider={provider!r}")
+        return ""
+    return _col
+
+
+def _legacy_cred_column_map(columns) -> "dict[str, str]":
+    """采信的历史 bot 列映射 ``{provider: column}`` = 库中真实存在 ∧ 平台卡声明的存储列。
+
+    ``columns`` 由 ``ddl_safety.table_columns`` 探测（探列单一入口；探不到返回空，
+    调用方按「无历史列」处理 —— 不得把「探不到」当成「已具备」）。
+
+    provider 与列名出自**同一次正则解析**（``bot_<provider>_token``）：卡名允许含
+    下划线（如自建实例 ``gitlab_ce``），不能再拿列名按下划线切段反推平台；投影顺序
+    与行取值都由这一份映射产生，裸下标（``split("_")[1]`` / ``5+i`` 反查）一并取消。
+    """
+    picked = {}
+    for col in sorted(columns or ()):
+        m = _BOT_COL_RE.match(col)
+        if not m:
+            continue
+        provider = m.group(1).lower()
+        if _platform_token_field(provider) == col:
+            picked[provider] = col
+    return picked
+
+
 def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
-                               has_secret_flag, bot_keys: set, webhook_keys: set) -> dict:
+                               has_secret_flag, bot_keys: set, webhook_keys: set,
+                               legacy_bot: bool = False,
+                               bot_token_usable: bool = True) -> dict:
     """凭据完整性判定（单一实现，批量/单条共用）。
 
     webhook、验签密钥、推送凭据三者齐备才视为完整托管：
       - 验签密钥：``managed_repos.webhook_secret`` 非空（SQL 侧只投影布尔，密文本体
         不进内存）∨ rc ``webhook`` 行 ∨ 仓库级 bot 凭据——路径 A 以 bot token 作
         webhook 口令，bot 凭据存在即验签密钥齐备；
-      - 推送凭据：rc ``bot`` 行 ∨ ``host_user_id``（路径 B 托管人；写入口
-        ``PUT /host-user`` 已在绑定时校验该账号凭据可用）。
+      - 推送凭据：rc ``bot`` 行（未被 ``bot_token_status`` 判死时）∨
+        ``host_user_id``（路径 B 托管人；写入口 ``PUT /host-user`` 已在绑定时校验
+        该账号凭据可用）∨ 本平台历史列 ``managed_repos.bot_<provider>_token`` 非空
+        （Issue #6876）。
     缺推送凭据是「半截托管」的核心形态（webhook 已建但 clone/push 无凭据可用）。
+
+    Issue #6876：rc 凭据表成为写入落点之前，托管的存量只存历史列
+    ``managed_repos.bot_<provider>_token``；列的事实源是平台卡
+    ``token_storage_field``（卡声明为空 = 该平台无物理历史列，如 gitee/gitlab 终态），
+    运行侧 ``token_resolver`` 的 repo_bot 策略读的正是同一列。判定若只认 rc 表，
+    会把存量仓整批判成未托管，故把**本平台**历史列作为等价的 bot 凭据（推送 + 验签
+    口令）纳入判据；历史列与 rc 行同权，rc 行存在时依旧优先。历史列对应行若
+    ``bot_token_status`` 属于 ``credential_health.BOT_STATUS_INACTIVE``（expired /
+    denied / invalid），结构完整也不计入 —— 结构完整 ≠ 凭据可用。
     """
+    legacy_bot = bool(legacy_bot)
+    # 失效语义与运行侧单一来源：rc ``bot`` 行被 bot_token_status 判死（expired /
+    # denied / invalid）时，运行侧会跳过该令牌，判定侧同样不能拿它当推送/验签凭据。
+    rc_bot = bool(bot_token_usable) and (repo_key in bot_keys)
     has_webhook = int(webhook_id or 0) > 0
-    has_push = (repo_key in bot_keys) or (str(host_user_id or "") not in ("", "0"))
-    has_secret = bool(has_secret_flag) or (repo_key in webhook_keys) or (repo_key in bot_keys)
+    has_push = (rc_bot or legacy_bot
+                or (str(host_user_id or "") not in ("", "0")))
+    has_secret = (bool(has_secret_flag) or (repo_key in webhook_keys)
+                  or rc_bot or legacy_bot)
     missing = []
     if not has_webhook:
         missing.append("webhook")
@@ -3030,6 +3190,9 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         if _rk:
             _keys.append(_rk)
     _keys = sorted(set(_keys))
+    # 失效词表单一来源（运行侧 credential_health 同集合）；模块顶层导入会与本
+    # 模块形成环（credential_health 惰性反引本模块），故在函数内取。
+    from src.domains.mgmt.user.credential_health import BOT_STATUS_INACTIVE
 
     bot_keys: set = set()
     webhook_keys: set = set()
@@ -3049,26 +3212,112 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         from src.kernel.bulk_read import reader
         with reader("mgmt") as c:
             # 验签密钥只取「有没有」，密文本体不出库（列表接口不为判定把全部密钥拉进内存）。
-            _sql = ("SELECT repo_key, webhook_id, host_user_id, "
-                    "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END "
-                    "FROM managed_repos")
+            # Issue #6876：历史 bot 列（按平台卡）与 rc ``bot`` 行同权（11 月前托管的
+            # 存量凭据只落在这些列，运行侧 repo_bot 策略读同一列）。
+            from src.kernel import ddl_safety as _ddl
+            from src.kernel.repo_bot_observability import observe_judge_degrade
+            _probe_failed = False
+            try:
+                _have = set(_ddl.table_columns(c, "managed_repos") or [])
+            except Exception as _pe:  # noqa: BLE001 - 探列失败不等于查询失败
+                # 探列单一入口的契约：探不到 ≠ 已具备。降级为「无历史列」口径并留痕，
+                # 绝不按全量列拼 SQL（缺列 → 整批判定失效，即 #6876 症状的批量重现）。
+                log.warning(f"managed_repo_credential_states: managed_repos column probe "
+                            f"failed ({_pe}); judging without legacy credential columns")
+                observe_judge_degrade("probe")
+                _probe_failed = True
+                _have = set()
+            if not _have and not _probe_failed:
+                log.warning("managed_repo_credential_states: managed_repos column probe "
+                            "returned no columns; judging without legacy credential columns")
+                observe_judge_degrade("probe")
+            try:
+                _legacy_map = _legacy_cred_column_map(_have) if _have else {}
+            except Exception as _ce:  # noqa: BLE001 - 卡不可用只是「无历史列」一种成因
+                log.warning(f"managed_repo_credential_states: legacy column map failed "
+                            f"({_ce}); judging without legacy credential columns")
+                observe_judge_degrade("card")
+                _legacy_map = {}
+            _legacy_cols = list(_legacy_map.values())
+            _has_status = "bot_token_status" in _have
+            # 失效词表与运行侧同源（credential_health.BOT_STATUS_INACTIVE），
+            # 不在 SQL 里写子集：漏掉 denied 会让「上游 403 已判死」的行仍显示已托管。
+            _dead = sorted(BOT_STATUS_INACTIVE) if _has_status else []
+
+            def _stmt(cols, dead) -> "tuple[str, list[str]]":
+                """返回 (SQL, 列名表)：行读取按列名定位，不靠裸下标猜投影顺序。"""
+                _names = ["repo_key", "webhook_id", "host_user_id", "has_secret"]
+                _parts = ["repo_key", "webhook_id", "host_user_id",
+                          "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END"]
+                _names.append("is_dead")
+                if dead:
+                    _ph = ",".join("?" * len(dead))
+                    # 归一与运行侧一致（credential_resolver 先 strip().lower()）：
+                    # 否则 ' Expired' 这类存量值会漏判，判定又倒回「已托管」。
+                    _parts.append(f"CASE WHEN LOWER(TRIM(COALESCE(bot_token_status, ''))) "
+                                  f"IN ({_ph}) THEN 1 ELSE 0 END")
+                else:
+                    _parts.append("0")
+                for _c in cols:
+                    _names.append(f"legacy:{_c}")
+                    _parts.append(f"CASE WHEN COALESCE({_c}, '') <> '' THEN 1 ELSE 0 END")
+                return "SELECT " + ", ".join(_parts) + " FROM managed_repos", _names
+
+            _where, _where_args = "", ()
             if _keys:
-                _ph = ",".join("?" * len(_keys))
-                c.execute(_sql + f" WHERE repo_key IN ({_ph})", tuple(_keys))
-            else:
-                c.execute(_sql)
+                _where = f" WHERE repo_key IN ({','.join('?' * len(_keys))})"
+                _where_args = tuple(_keys)
+
+            def _exec(cols, dead) -> "list[str]":
+                _sql, _names = _stmt(cols, dead)
+                args = tuple(_x.lower() for _x in dead) + _where_args
+                c.execute(_sql + _where, args)
+                return _names
+
+            from src.kernel.repo_bot_observability import observe_judge_degrade
+            try:
+                _names = _exec(_legacy_cols, _dead)
+            except Exception as _qe:  # noqa: BLE001 - 语句失败 → 只降级历史列（fail-closed）
+                log.warning(f"managed_repo_credential_states: statement failed "
+                            f"({_qe}); retrying without legacy columns")
+                observe_judge_degrade("statement")
+                _legacy_cols, _legacy_map = [], {}
+                try:
+                    # 降级只丢历史列，失效排除保留 —— 不能因为历史列拼错
+                    # 就把 expired/denied 行重新判成「已托管」。
+                    _names = _exec([], _dead)
+                except Exception as _qe2:  # noqa: BLE001 - 状态列本身不可用 → 再降级
+                    log.warning(f"managed_repo_credential_states: statement still failed "
+                                f"without legacy columns ({_qe2}); dropping status filter")
+                    observe_judge_degrade("statement")
+                    _dead = []
+                    _names = _exec([], [])
             rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")
         return {}
 
+    # 投影列名 → 下标（顺序由 _stmt 产生，行读取按名字取，不依赖裸位置）。
+    _idx = {_n: _i for _i, _n in enumerate(_names)}
+    _legacy_pos = {_p: _idx[f"legacy:{_c}"] for _p, _c in _legacy_map.items()
+                   if f"legacy:{_c}" in _idx}
     states = {}
     for r in rows:
-        _rk = r[0]
+        _rk = r[_idx["repo_key"]]
         if not _rk:
             continue
+        # is_dead=1 → bot_token_status 已失效（结构完整但凭据不可用）：历史列与
+        # rc 行都不采信（运行侧同样跳过该令牌）。
+        _dead_row = bool(r[_idx["is_dead"]])
+        _legacy_bot = False
+        if not _dead_row:
+            _pos = _legacy_pos.get(str(_rk).split(":", 1)[0].lower())
+            if _pos is not None:
+                _legacy_bot = bool(r[_pos])
         states[_rk] = _credential_state_from_row(
-            _rk, r[1], r[2], r[3], bot_keys, webhook_keys)
+            _rk, r[_idx["webhook_id"]], r[_idx["host_user_id"]], r[_idx["has_secret"]],
+            bot_keys, webhook_keys, legacy_bot=_legacy_bot,
+            bot_token_usable=not _dead_row)
     return states
 
 
@@ -3081,23 +3330,43 @@ def managed_repo_credential_state(repo_key: str) -> "dict | None":
     return managed_repo_credential_states([_rk]).get(_rk)
 
 
-def credential_state_fields(state: dict) -> dict:
+def credential_state_fields(state: dict | None) -> dict:
     """托管完整性 → 出参字段（单一映射实现，列表/托管列表/设置页共用）。
 
     ``/repos/member``、``/repos/managed``、``/settings/{provider}-repo`` 都必须用这一份，
     否则同一仓库在三个接口上给出互相矛盾的「缺哪几项」。
 
-    「半截托管」= webhook 已建而凭据不全（webhook 存在是前提，见 Issue #6425 spec）；
-    此时才下发 ``credential_missing_fields`` —— 连 webhook 都没有的仓库不是「缺项」，
-    而是未托管，由 ``is_hosted=False`` 与托管入口承接，报缺项会误导补绑引导。
+    ``is_hosted`` 表示「凭据齐备」（webhook + 验签密钥 + 推送凭据三件都到位），与
+    ``credential_complete`` 同值——对外接口该字段一直是这个口径，第三方按它判「可推送」，
+    不能翻成「托管行存在」。托管存在性由调用方自己的 ``in_managed`` 表达。
+    state 由 ``managed_repo_credential_states`` 按托管行产出，空/None 即未托管。缺任一要件（含 webhook 未建）都算缺项：webhook 缺失的仓
+    不是「未托管」，而是已托管但平台推不动，必须和缺推送凭据一样亮信标与补全入口。
+
+    ``credential_missing`` / ``credential_missing_fields`` 保持对外开放契约的旧门控
+    （**webhook 已建**才谈「凭据缺」），第三方按 help/api 的旧描述读仍成立；含 webhook
+    的全量缺项统一走 ``missing``。前端已同时认 ``missing`` 与 ``credential_complete``，
+    所以收紧这两个兼容字段不影响修复入口。
     """
-    complete = bool((state or {}).get("complete"))
-    credential_missing = bool((state or {}).get("has_webhook")) and not complete
+    if not state:
+        return {
+            "is_hosted": False,
+            "credential_complete": False,
+            "credential_missing": False,
+            "credential_missing_fields": [],
+        }
+    complete = bool(state.get("complete"))
+    has_webhook = bool(state.get("has_webhook"))
+    missing = list(state.get("missing") or [])
+    # 兼容字段保留旧门控：只有「webhook 已建但凭据不全」才算 credential_missing。
+    # webhook 都没建的仓由 missing 表达（含 "webhook"），不放这两个字段。
+    legacy_missing = has_webhook and not complete
     return {
+        # is_hosted 与 credential_complete 同值（对外兼容口径）；存在性走 in_managed。
         "is_hosted": complete,
-        "credential_missing": credential_missing,
-        "credential_missing_fields": (list(state.get("missing") or [])
-                                      if credential_missing else []),
+        "credential_complete": complete,
+        "missing": missing,
+        "credential_missing": legacy_missing,
+        "credential_missing_fields": missing if legacy_missing else [],
     }
 
 
@@ -3145,7 +3414,10 @@ def reconcile_credential_host_status(repo_key: str) -> "dict | None":
     if not state["has_webhook"]:
         return state
     if state["complete"]:
-        if get_host_status(_rk) == "credential_missing":
+        # Issue #6677：重新绑定/补绑写入的是刚校验过的凭据——旧的失效投影随新凭据
+        # 清除（真实使用成功仍会再自愈一次，二者幂等）。
+        if get_host_status(_rk) in ("credential_missing", "credential_expired",
+                                    "credential_denied"):
             set_host_status(_rk, "")
     elif not state["has_push"]:
         set_host_status(
@@ -5063,7 +5335,7 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
             )
         _mg_db.commit()
 
-def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
+def get_user_repos(user_id: int | str, org_id: str = "") -> list[dict]:
     """读取用户仓库缓存（对外返回 full_name 无前缀）。
 
     org_id 参数保留兼容，但实际过滤在 _filter_repos 中完成
@@ -5204,7 +5476,7 @@ def ensure_local_demo_repo(user_id: "str | int", repo_key: str, description: str
         _mg_db.commit()
 
 
-def get_user_repos_synced_at(user_id: int) -> str:
+def get_user_repos_synced_at(user_id: int | str) -> str:
     """返回用户仓库缓存的最近同步时间（synced_at），无缓存返回空串"""
     with db_lock:
         c = _mg_db.cursor()
@@ -5548,6 +5820,8 @@ def rebase_engine_uids_by_anchor(c, anchor_rows: list) -> dict:
     幂等可重跑：uid 已是目标值时为 no-op。普通引擎行不在清单内则零影响。
     """
     from src.kernel.engine_uid import derive_engine_uid
+    # Issue #7041：uid 种子取 name 的 canonical 形（与注册/本机刷新写侧同一输入）
+    from src.domains.runtime.engine.instances import engine_uid_seed_name
     report = {"engines_rebased": 0, "skipped": 0, "pool_rows": 0, "capability_rows": 0,
               "task_rows": 0, "task_message_rows": 0,
               "devops_sessions": 0, "chat_sessions": 0}
@@ -5566,14 +5840,14 @@ def rebase_engine_uids_by_anchor(c, anchor_rows: list) -> dict:
                 report["skipped"] += 1
                 continue
             from src.domains.runtime import public as _rt_public2
-            erow = _rt_public2.runtime_rebase_row(rid)
+            erow = _rt_public2.runtime_rebase_row(rid, cursor=c)
             if not erow:
                 report["skipped"] += 1
                 continue
             cred_id, name, scope, owner_id, host_name, old_uid = erow
             cred_uid = cred_uid_by_id.get(cred_id, "") if cred_id else ""
             new_uid = derive_engine_uid(
-                cred_uid, name or "", scope or "", owner_id or "", host_name or "",
+                cred_uid, engine_uid_seed_name(name or ""), scope or "", owner_id or "", host_name or "",
                 engine_type=str(row.get("engine_type") or ""),
                 provider_id=str(row.get("provider_id") or ""),
                 template_id=str(row.get("template_id") or ""),
@@ -5738,15 +6012,19 @@ def get_local_direct_runtime_id(name: str) -> int | None:
         return None
     if not name:
         return None
+    # Issue #7041（F8）：注册写把 name 收敛为 canonical，按名解析入口前置同一归一，
+    # 别名键（如 AISHELL）才能命中 canonical 存量行；不可解析值原样保留（fail-closed）。
+    from src.domains.runtime.engine.instances import normalize_engine_name
+    name = normalize_engine_name(name.strip()).lower()
     with db_lock:
         c = _mg_db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_b84e88_f
         _ru_lib_b84e88 = _ru_lib_b84e88_f(foreign_only=True)
         if _ru_lib_b84e88 is not None:
-            row = _ru_lib_b84e88.read_one("agent_runtimes_b84e88", (name.strip().lower(),))
+            row = _ru_lib_b84e88.read_one("agent_runtimes_b84e88", (name,))
         else:
             # agent_runtimes 归运行域：具名查询（任意拓扑）
-            row = _rt.read_one_any("runtime_id_local_direct", (name.strip().lower(),))
+            row = _rt.read_one_any("runtime_id_local_direct", (name,))
         return row[0] if row else None
 
 def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "") -> int | None:
@@ -5765,7 +6043,10 @@ def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "")
         return None
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
     _skip_local = disable_recognize_local_engine()
-    name = name.strip().lower()
+    # Issue #7041（F8）：与注册写侧同源归一，别名键解析到 canonical 存量行；
+    # 不可解析值原样保留（fail-closed，不猜测）。
+    from src.domains.runtime.engine.instances import normalize_engine_name
+    name = normalize_engine_name(name.strip()).lower()
     with db_lock:
         c = _mg_db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_145cfe_f
@@ -6932,6 +7213,94 @@ def create_scene_wish(user_id, user_name: str, scene_name: str, problem: str,
         )
         _mg_db.commit()
     return {"id": wid, "created_at": now}
+
+# ── 场景用户评论（Issue #6780）──
+
+def get_scene_comment_count(scene_id: int) -> int:
+    """场景评论总数。"""
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT COUNT(*) FROM grape_t_scene_comment WHERE scene_id=?",
+                  (scene_id,))
+        row = c.fetchone()
+    return row[0] if row else 0
+
+
+def list_scene_comments(scene_id: int, page: int = 1,
+                        page_size: int = 20) -> tuple[list[dict], int]:
+    """场景评论列表（最新在前）。
+
+    按插入序键 ``seq`` 倒序定序：``created_at`` 只有秒级、``uuid7_str`` 缺库降级
+    uuid4 时同秒评论的 ``id`` 随机，仅靠时间+id 会漏序、分页重复/漏条。``seq``
+    缺失（早期补列前写入）的旧行退化为 ``created_at``。
+    """
+    page = max(1, int(page or 1))
+    page_size = max(1, min(50, int(page_size or 20)))
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT COUNT(*) FROM grape_t_scene_comment WHERE scene_id=?",
+                  (scene_id,))
+        total = c.fetchone()[0]
+        c.execute(
+            "SELECT id, user_id, user_name, content, created_at "
+            "FROM grape_t_scene_comment WHERE scene_id=? "
+            "ORDER BY seq DESC, created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (scene_id, page_size, (page - 1) * page_size),
+        )
+        rows = c.fetchall()
+    comments = [{
+        "id": r[0], "user_id": r[1] or "", "user_name": r[2] or "用户",
+        "content": r[3] or "", "created_at": str(r[4] or ""),
+    } for r in rows]
+    return comments, total
+
+
+def create_scene_comment(scene_id: int, user_id, user_name: str,
+                         content: str) -> dict:
+    """写入一条场景评论，返回评论项形状。
+
+    ``seq`` 由单语句 ``INSERT ... SELECT MAX+1`` 原子分配，不依赖进程内锁：
+    ``grape-server --workers 2`` 下各 worker 独立连接仍可能读到同一 ``MAX``，
+    撞号由 ``UNIQUE(scene_id, seq)`` 拒绝后退避重试（≤3 次）。
+
+    B2 数值来源登记：
+    - 重试次数 3：来源=五源登记：<undecided: 需要多 worker 并发撞号概率测量>。
+      现与 src/domains/mgmt/auth/audit.py log_audit 的 range(3) 同款工程护栏。
+    - 退避基数 0.01s：来源=五源登记：<undecided: 需要写锁持有时长测量>。
+      现为指数退避基数（10/20ms），兼顾低延迟与冲突缓解的工程护栏。
+    """
+    from src.kernel.id_gen import uuid7_str
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    cid = ""
+    last_err = None
+    with db_lock:
+        c = _mg_db.cursor()
+        for attempt in range(3):
+            cid = uuid7_str()
+            try:
+                c.execute(
+                    "INSERT INTO grape_t_scene_comment "
+                    "(id, scene_id, user_id, user_name, content, seq, created_at) "
+                    "SELECT ?,?,?,?,?, COALESCE(MAX(seq),0)+1, ? "
+                    "FROM grape_t_scene_comment WHERE scene_id=?",
+                    (cid, scene_id, str(user_id or ""), user_name or "",
+                     content, now, scene_id),
+                )
+                _mg_db.commit()
+                last_err = None
+                break
+            except Exception as exc:  # noqa: BLE001 - 撞号/写冲突均重分配重试
+                _mg_db.rollback()
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.01 * (2 ** attempt))
+        if last_err is not None:
+            raise last_err
+    return {
+        "id": cid, "user_id": str(user_id or ""), "user_name": user_name or "",
+        "content": content, "created_at": now,
+    }
 
 def get_featured_skills(limit: int = 5) -> list[dict]:
     """精选技能列表：is_featured=1 的 official 技能。

@@ -76,6 +76,28 @@ def test_schema_mode_disabled_by_default(monkeypatch):
     assert kdb.qualify_sql(sql) == sql
 
 
+def test_schema_mode_default_follows_backend(monkeypatch):
+    """Issue #7226：未设 GRAPE_SCHEMA_MODE 时 SQLite 默认关、MySQL 默认开；显式值优先。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    assert kdb.schema_mode_enabled() is False
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    assert kdb.schema_mode_enabled() is True
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "0")
+    assert kdb.schema_mode_enabled() is False
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+    assert kdb.schema_mode_enabled() is True
+
+
 # ===== qualify_sql 改写安全面 =====
 
 @pytest.fixture()
@@ -109,6 +131,29 @@ def test_qualify_sql_basic(schema_mode):
     ) == "SELECT * FROM rt_events e JOIN mgmt_managed_repos r ON e.repo_key=r.repo_key"
 
 
+def test_qualify_sql_rewrites_create_index_on_table(schema_mode):
+    """Issue #7226：索引 DDL 的 ON <表> 定向改写；JOIN...ON 不得误改。"""
+    kdb = schema_mode
+    assert kdb.qualify_sql(
+        "CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email) "
+        "WHERE status IN (0, 1, 3) AND email IS NOT NULL"
+    ) == (
+        "CREATE UNIQUE INDEX uq_active_email ON mgmt_grape_accounts(email) "
+        "WHERE status IN (0, 1, 3) AND email IS NOT NULL"
+    )
+    assert kdb.qualify_sql(
+        "CREATE INDEX IF NOT EXISTS idx_events_repo_key ON events(repo_key)"
+    ) == "CREATE INDEX IF NOT EXISTS idx_events_repo_key ON rt_events(repo_key)"
+    # JOIN 的 ON 是连接条件，不是表名位置，必须原样保留
+    assert kdb.qualify_sql(
+        "SELECT * FROM events e JOIN managed_repos r ON e.repo_key=r.repo_key"
+    ) == "SELECT * FROM rt_events e JOIN mgmt_managed_repos r ON e.repo_key=r.repo_key"
+    # 未注册表名不改写
+    assert kdb.qualify_sql(
+        "CREATE INDEX idx_x ON not_a_registry_table(col)"
+    ) == "CREATE INDEX idx_x ON not_a_registry_table(col)"
+
+
 def test_qualify_sql_skips_literals_and_columns(schema_mode):
     kdb = schema_mode
     # 数据值不被改写
@@ -133,6 +178,34 @@ def test_qualify_sql_skips_literals_and_columns(schema_mode):
     )
     # 已前缀表名不重复改写
     assert kdb.qualify_sql("SELECT * FROM rt_events") == "SELECT * FROM rt_events"
+
+
+def test_qualify_sql_rewrites_create_index_on_table(schema_mode):
+    """CREATE [UNIQUE] INDEX ... ON <表名> 必须改写为前缀名。
+
+    复盘（单机 sqlite + GRAPE_SCHEMA_MODE=1 启动崩）：表名在 FROM/INTO/TABLE/TO 后
+    会被 qualify_sql 改写，唯独 `CREATE INDEX ... ON <表名>` 的 ON 后位置漏改，
+    导致 Issue #3469 的 `CREATE UNIQUE INDEX ... ON grape_accounts` 命中未加前缀的
+    裸表名（实际是 mgmt_grape_accounts）→ no such table → 启动崩。
+    """
+    kdb = schema_mode
+    assert kdb.qualify_sql(
+        "CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email) "
+        "WHERE status IN (0,1,3) AND email IS NOT NULL"
+    ) == (
+        "CREATE UNIQUE INDEX uq_active_email ON mgmt_grape_accounts(email) "
+        "WHERE status IN (0,1,3) AND email IS NOT NULL"
+    )
+    assert kdb.qualify_sql(
+        "CREATE INDEX IF NOT EXISTS idx_obs_llm_task ON obs_llm_usage(task_id)"
+    ) == "CREATE INDEX IF NOT EXISTS idx_obs_llm_task ON ins_obs_llm_usage(task_id)"
+    # 未注册表不改写
+    assert kdb.qualify_sql("CREATE INDEX idx_x ON public_table(foo)") == \
+        "CREATE INDEX idx_x ON public_table(foo)"
+    # JOIN ... ON <条件> 里的 ON 后是列/条件，不是表名，绝不能误改
+    assert kdb.qualify_sql(
+        "SELECT a.x FROM agent_tasks a JOIN events e ON e.id = a.id"
+    ) == "SELECT a.x FROM rt_agent_tasks a JOIN rt_events e ON e.id = a.id"
 
 
 def test_sqlite_master_strip_anchored_prefix(schema_mode):

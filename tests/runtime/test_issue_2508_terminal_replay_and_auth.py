@@ -146,7 +146,7 @@ def test_redispatch_reissues_expired_task_token():
     _clean()
     from src.api.auth_token import verify_session_token, _sha256
     from src.domains.runtime.engine.service import enqueue_task
-    from src.domains.runtime.routes.events import _reissue_task_session_token
+    from src.domains.runtime.engine.service import reissue_task_session_token
 
     sid, rid = _seed_runtime_session()
     tid = enqueue_task(agent_session_id=sid, runtime_id=rid, prompt="p", cwd=".",
@@ -157,7 +157,8 @@ def test_redispatch_reissues_expired_task_token():
         db.cursor().execute("UPDATE session_api_tokens SET expires_at='0' WHERE token_sha256=?",
                             (_sha256(old),))
         db.commit()
-    new = _reissue_task_session_token(tid)
+    _out = reissue_task_session_token(tid, clear_on_failure=False)
+    new = _out.get("token")
     assert new and new != old
     assert verify_session_token(new) is not None
     with db_lock:

@@ -122,17 +122,20 @@ def _clean():
 
 @pytest.fixture
 def make_client():
-    from src.api.deps import require_no_session_token, require_no_session_token_or_admin
+    from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+                              require_runtime_read)
     from src.api.main import app
 
     def _make(user):
         app.dependency_overrides[require_no_session_token] = lambda: user
         app.dependency_overrides[require_no_session_token_or_admin] = lambda: user
+        app.dependency_overrides[require_runtime_read] = lambda: user
         return TestClient(app)
 
     yield _make
     app.dependency_overrides.pop(require_no_session_token, None)
     app.dependency_overrides.pop(require_no_session_token_or_admin, None)
+    app.dependency_overrides.pop(require_runtime_read, None)
 
 
 @pytest.fixture

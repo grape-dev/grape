@@ -90,10 +90,10 @@ def refresh(user: dict, repos: list[dict]) -> None:
     """
     if not repos:
         return
-    from src.kernel.repo_key import parse_repo_key
+    from src.kernel.repo_key import parse_repo_key, repo_address
     from src.domains.runtime.public import VcsApiClient, list_vcs_platforms
-    # 凭据探测留在 routes 层（凭据解析属路由职责）；懒导入避免模块环。
-    from src.domains.mgmt.routes import repos as repos_mod
+    # 库写在 mgmt 域内，懒导入避免模块环。
+    from src.domains.mgmt.user import db as user_db
 
     username = str(user.get("username") or "")
     if not username:
@@ -118,11 +118,32 @@ def refresh(user: dict, repos: list[dict]) -> None:
         if not owner or not repo_name:
             _mark_refreshed(repo_key, now)
             continue
+        # 本地不变量（Issue #6876）：repo_name 必须等于可访问 slug。历史行曾被写成
+        # VCS 展示名，探活拿它拼 URL 恒 404 → 误删。这里就地修，不依赖远端响应。
+        # 地址不变量只有一处实现（kernel.repo_key.repo_address：full_name 优先，
+        # 其次 repo_key），owner 与 slug 必然同源，不会写出自相矛盾的行。
+        _, _addr_owner, _slug = repo_address(r)
+        if _slug and (str(r.get("repo_name") or "") != _slug
+                      or str(r.get("repo_owner") or "") != _addr_owner):
+            try:
+                _ok = user_db.update_managed_repo_metadata(
+                    repo_key, _addr_owner, _slug, f"{_addr_owner}/{_slug}")
+            except Exception as e:
+                _ok = False
+                log.warning(f"managed metadata refresh: repair repo_name failed for {repo_key}: {e}")
+            if _ok:
+                r["repo_owner"] = _addr_owner
+                r["repo_name"] = _slug
+                log.info(f"managed metadata refresh: repaired repo_name -> slug for {repo_key}")
+            else:
+                log.warning(f"managed metadata refresh: repair not persisted for {repo_key}")
         if known_platforms and provider not in known_platforms:
             _mark_refreshed(repo_key, now)
             continue
         if provider not in token_cache:
-            token_cache[provider] = repos_mod._probe_repo_token(username, user_id, provider)
+            # 凭据探测仍在 routes 层（凭据解析属路由职责）；局部导入避免模块环。
+            from src.domains.mgmt.routes.repos import _probe_repo_token
+            token_cache[provider] = _probe_repo_token(username, user_id, provider)
         token = token_cache[provider]
         if not token:
             # 无 token 时同样写入刷新时间：否则该仓每次列表请求都重复探测 token。
@@ -142,12 +163,15 @@ def refresh(user: dict, repos: list[dict]) -> None:
         new_full = str(info.get("full_name") or "").strip()
         if not new_full:
             new_full = str(info.get("path_with_namespace") or "").strip()
-        new_name = str(info.get("name") or "").strip()
+        # The VCS display name is not a URL slug: a project renamed after it was
+        # registered keeps a name that no longer matches its path, and every
+        # /repos/{owner}/{repo} call built from it misses the repository.
+        new_name = ""
         if not new_full:
             _mark_refreshed(repo_key, now)
             continue
         new_owner, _, new_repo = new_full.rpartition("/")
-        new_name = new_name or new_repo
+        new_name = new_repo
         if not new_owner or not new_repo:
             _mark_refreshed(repo_key, now)
             continue
@@ -159,7 +183,6 @@ def refresh(user: dict, repos: list[dict]) -> None:
             _mark_refreshed(repo_key, now)
             continue
 
-        from src.domains.mgmt.user import db as user_db
         if user_db.update_managed_repo_metadata(repo_key, new_owner, new_name, new_full):
             r["repo_owner"] = new_owner
             r["repo_name"] = new_name

@@ -120,6 +120,23 @@ def parse_repo_key(repo_key: str) -> tuple[str, str, str]:
     return provider, owner, repo
 
 
+def repo_address(row: dict) -> tuple[str, str, str]:
+    """托管行的可访问地址 (provider, owner, slug)。
+
+    唯一事实源是仓库的路径段：``full_name`` 优先（改名后最新），其次 ``repo_key``。
+    ``repo_name`` 不参与——元数据刷新曾把 VCS 展示名（如中文名）写进该列，拿它拼
+    ``/repos/{owner}/{repo_name}`` 恒定 404，探活据此把正常仓库判成已删除。凡拼地址
+    的地方都取这里，别再基于 ``repo_name`` 现算一份。
+    """
+    provider, owner, slug = parse_repo_key(str(row.get("repo_key") or ""))
+    full_name = str(row.get("full_name") or "").strip()
+    if "/" in full_name:
+        full_owner, _, full_slug = full_name.rpartition("/")
+        if full_owner and full_slug:
+            return provider, full_owner, full_slug
+    return provider, owner or "", slug or ""
+
+
 def split_owner_repo(owner_repo: str) -> tuple[str, str]:
     """owner/repo（或 gitcode:owner/repo）→ (owner, repo)，兼容带/不带前缀。
 
@@ -170,6 +187,20 @@ def same_repo_key(left: str, right: str) -> bool:
     if not left or not right:
         return False
     return repo_key_casefold(left) == repo_key_casefold(right)
+
+
+def repo_key_claim_fold(value: str) -> str:
+    """认领比较的 repo_key 折叠形态：只折 ASCII A-Z，非 ASCII 原样保留。
+
+    认领 SQL 用 ``LOWER(t.repo_key)`` 与候选比较，Python 判官必须逐字节同口径，
+    否则混大小写任务在候选预览与实际认领之间分叉（Issue #7246）。SQLite 内置
+    ``LOWER()`` 只折 ASCII，与本函数逐字节一致；MySQL ``LOWER()`` 按列 collation
+    转换（生产 ``utf8mb4_general_ci`` 会折非 ASCII 大写），故非 ASCII 大小写变体
+    的等价只在 SQLite 成立，MySQL 上仅保证 ASCII 大小写一致（见迁移 202612170008
+    残留风险）。
+    """
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
+                   for ch in str(value or ""))
 
 
 def _managed_repo_keys_ci(key: str) -> "set[str]":
@@ -459,47 +490,98 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     return res["full_name"], res["owner"], res["name"]
 
 
-# bot 账号类型取值（结构化 bot 身份）；之外的显式类型（user/human/…）视为普通账号。
-_BOT_ACCOUNT_TYPES = frozenset({"bot", "robot", "service", "app"})
+REPO_IDENTITY_ENV_KEYS = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
 
 
-def _bot_entry_blocks_owner(entry, low_owner: str) -> bool:
-    """判断单条 bot 身份记录是否应拦截 owner（Issue #5403 同名消歧）。
+def write_repo_identity_env(env: dict, full_name: str, owner: str, name: str) -> list:
+    """把仓库身份三元组写为给定派生值，返回被改写的键名（仅不一致时改写）。
 
-    - 纯字符串（旧口径）：仅按用户名 lower 等值拦截，保持既有测试与安全边界。
-    - 结构化 dict：用户名命中后，再按账号事实判定：
-      * ``verified=False``（登记名与 bot 凭据账号不同名 / 解析失败）→ 放行，避免同名误杀；
-      * 账号类型为显式非 bot（user/human/normal）→ 放行；
-      * 其余（确认的 bot 类型 / 旧式无类型记录）→ 拦截。
+    改名回写与一致性收敛都经此落 env，键序与写回循环只在 kernel 维护一份。
+    """
+    changed = []
+    for key, value in zip(REPO_IDENTITY_ENV_KEYS, (full_name, owner, name)):
+        if str(env.get(key) or "").strip() != value:
+            env[key] = value
+            changed.append(key)
+    return changed
 
-    判据只到「登记名 vs bot 凭据账号」，不引入 owner 账号 id：owner 的账号事实在
-    出站路径上无从取得，接一个无调用方的 id 参数只会让文档与实现不一致（PR #3229
-    复审 Optional）。
+
+def enforce_repo_identity_env(env: dict, repo_key: str = "") -> list:
+    """让任务 env 的仓库身份三元组收敛到同一仓库（Issue #4819）。
+
+    ``REPO_FULL_NAME`` 是唯一事实源（缺失回退 ``repo_key``）；``derive_repo_identity``
+    判据失败或无仓库上下文时原样返回（不改写、不猜测）。三键各自有值但指向不同仓库时，
+    按派生值改写不一致的键——技能用 ``--owner "$REPO_OWNER" --repo "$REPO_NAME"``
+    拼出的命令才不会命中错误仓库（403/404）。
+
+    返回被改写的键名列表；调用方据此决定是否写告警/快照标记（本函数不做 I/O）。
+    """
+    if not isinstance(env, dict):
+        return []
+    full = (env.get("REPO_FULL_NAME") or "").strip()
+    rk = (repo_key or env.get("REPO_KEY") or "").strip()
+    if not full and (not rk or rk.startswith("chat:")):
+        return []
+    try:
+        canonical_full, owner, name = derive_repo_identity(full, rk)
+    except Exception:  # noqa: BLE001 - 派生不可用时保持原值（零回归）
+        return []
+    if not canonical_full or not owner or not name:
+        return []
+    return write_repo_identity_env(env, canonical_full, owner, name)
+
+
+def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
+                            owner_owns_repo: "bool | None" = None) -> bool:
+    """判断单条 bot 身份记录是否应拦截 owner（Issue #7136：按账号归属，不按名字）。
+
+    名字只是「这条登记记录是否与本次 owner 相关」的筛子，拦不拦由账号事实决定：
+
+    - 结构化 dict（出站代理路径的记录）：``owner_owns_repo=True``（仓库元数据证明该
+      owner 名下就是这个仓）→ 放行，哪怕该账号同时被登记成平台 bot——个人 PAT 被配成
+      平台 bot token 时，平台 bot 账号本来就是属主本人；
+    - ``owner_owns_repo`` 不是显式 ``False``（``None``=上游不可判定）→ 放行：不可判定的
+      事实不能当 bot 证据，否则上游一次抖动就把真实属主判成 bot（#7136 的原症状）；
+    - 任一侧账号 id 缺失 → 放行（账号事实不可得 = fail-open，不得回落到名字等值，
+      否则 #7136 的同名属主回归原样复现）；
+    - 两侧 id 不同 → 放行（只是同名，不是同一个账号）；
+    - 两侧 id 相同且 ``owner_owns_repo=False``（该账号名下没有这个仓）→ 拦截；
+    - 纯字符串（旧口径，调用方没有账号事实输入）：保持 #4087 的名字等值拦截。
+
+    登记记录的 ``type`` 不参与判定：gitcode/gitlab 对普通账号上报 ``user``，bot 凭据
+    账号在同一接口上也是该值，用 type 当放行口等于让真 bot 免拦（拒绝只剩「平台未上报
+    type」一种输入）。``verified`` 同理不参与——它只表示登记名与 bot 凭据 login 一致，
+    而平台 bot 名就是由该 login 派生的，恒真。
     """
     if isinstance(entry, dict):
         username = str(entry.get("username") or entry.get("login") or "").strip()
         if not username or username.lower() != low_owner:
             return False
-        if entry.get("verified") is False:
+        if owner_owns_repo is not False:
             return False
-        _type = str(entry.get("type") or entry.get("account_type") or "").strip().lower()
-        if _type and _type not in _BOT_ACCOUNT_TYPES:
+        _bot_id = str(entry.get("id") or "").strip()
+        _owner_id = str(owner_id or "").strip()
+        if not _bot_id or not _owner_id:
             return False
-        return True
+        return _bot_id == _owner_id
     _name = str(entry or "").strip()
     return bool(_name) and _name.lower() == low_owner
 
 
-def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode") -> str:
+def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode",
+                        owner_id: str = "", owner_owns_repo: "bool | None" = None) -> str:
     """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
 
     判据（对齐 Issue #4087 期望行为 2/3）：
     - ``INVALID_REPO_FULL_NAME``：owner 或 repo 为空 / 含路径分隔符（畸形路径不得进路由，
       否则会落到框架层 405，掩盖真正的身份错位）；``.`` / ``..`` 同样视为非法段。
-    - ``REPO_OWNER_IS_BOT``：owner 命中 bot 账号名（把 bot 账号当仓库属主是 404
-      ``Project not found`` 的直接根因）。Issue #5403：同一用户名可能既是真实属主
-      也被（陈旧/错配地）登记为 bot；结构化 bot 记录（``{username,type,verified}``）
-      仅在「登记名与 bot 凭据账号同名且类型确认为 bot」时拒绝，同名普通账号放行。
+    - ``REPO_OWNER_IS_BOT``：owner 段指向平台 bot 账号**且该账号名下不是这个仓**（把 bot
+      账号当仓库属主是 404 ``Project not found`` 的直接根因）。
+
+    归属事实由 ``owner_id`` / ``owner_owns_repo`` 传入（调用方经
+    ``mgmt.public.get_owner_account_identity`` 解析）。拒绝需要**正向证据**：所有权
+    ``owner_owns_repo`` 显式为 ``False`` 且两侧账号 id 相同；事实缺失一律放行。名字等值
+    不构成证据：平台登记名由凭据 ``login`` 派生，该等值恒真，据此判 bot 会误杀同名属主。
 
     GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
     其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
@@ -523,7 +605,7 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
         return REPO_IDENTITY_ERR_INVALID
     low = o.lower()
     for b in bot_accounts or ():
-        if _bot_entry_blocks_owner(b, low):
+        if _bot_entry_blocks_owner(b, low, owner_id, owner_owns_repo):
             return REPO_IDENTITY_ERR_OWNER_IS_BOT
     return ""
 
