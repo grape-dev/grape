@@ -17,9 +17,6 @@ SETTINGS_PY = ROOT / "src" / "domains" / "mgmt" / "routes" / "settings.py"
 CALL_SITE_FN = "_repo_credential_health"
 CALLEE = "repo_credential_health"
 
-#: 设置页契约里的状态词汇：实现返回的 `state` 落在表外即视为口径漂移。
-STATES = frozenset({"ok", "soon", "expired", "denied", "none", "unknown"})
-
 
 def _signature():
     from src.domains.mgmt.user.credential_expiry import repo_credential_health
@@ -92,14 +89,13 @@ def test_call_site_arguments_match_signature():
     ("", False, False, False, "none"),
     ("not-a-date", False, False, True, "unknown"),
 ])
-def test_state_is_in_contract_vocabulary(expires_at, marked_expired, marked_denied,
-                                         has_credential, expected):
+def test_state_follows_expiry_and_flags(expires_at, marked_expired, marked_denied,
+                                        has_credential, expected):
     from src.domains.mgmt.user.credential_expiry import repo_credential_health
 
     out = repo_credential_health(expires_at, marked_expired=marked_expired,
                                  marked_denied=marked_denied,
                                  has_credential=has_credential)
-    assert out["state"] in STATES, f"状态 {out['state']!r} 不在设置页词汇表内"
     assert out["state"] == expected
     assert out["has_credential"] is bool(has_credential)
 
