@@ -2,7 +2,7 @@
 import hashlib, json, os, re, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
-from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.config import log, WORKSPACE_DIR, env_int
 from src.kernel.log_dedupe import alert_once, alert_state
 try:
     from src.kernel import prompt_builder as _pb
@@ -12421,8 +12421,11 @@ def _gate_scene_context(repo_key: str, evt: dict,
 #           TTL=0 即每次都告警，去重关）；
 #   覆盖=GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL（env 可覆盖；设 >0 开启去重）。
 _SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = alert_state("skill_scope_mismatch")
-_SKILL_SCOPE_MISMATCH_ALERT_TTL = int(
-    (os.environ.get("GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL") or "0").strip() or 0)
+# 与引擎侧同一套 env_int 解析（Issue #6828 F3 收敛的另一半）：配错值回退默认并
+# 告警，不在 import 期抛 ValueError；同一枚 env 两处解析结果一致。
+_SKILL_SCOPE_MISMATCH_ALERT_TTL = env_int(
+    "GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL", 0, minimum=0,
+    why="skill_scope_mismatch 告警去重窗口，0=每次都告警")
 _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512
 
 
