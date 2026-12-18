@@ -134,9 +134,8 @@ def _grant_user(info: dict) -> dict:
     代理随后用该身份现解析上游平台 token（`_repo_token`），所以平台 token 永不
     出现在客户端侧，也不需要在库里保存第二份明文。
     """
-    # 签发时 session_key 形如 ``gitcredential:<原会话键>:<随机串>``（见 grant 模块）；
-    # ``inspect_git_credential`` 已按最后一个冒号从右截还原原会话键，这里只消费，
-    # 不再内联第二套前缀剥离逻辑，避免安全关键判据漂移。
+    # 原会话键由 ``inspect_git_credential`` 的 ``task_session_key`` 提供：它按最后一个
+    # 冒号从右截还原，含冒号的 ``conv:<id>`` 不会被截断。
     # A9：券只记录签发目标仓（可能是场景关联仓），关联仓判定必须以原会话仓为准。
     # 原会话行不在时退回券绑定仓（历史 standalone 券；签发路径总已先校验会话身份）。
     orig_key = str(info.get("task_session_key") or "")
