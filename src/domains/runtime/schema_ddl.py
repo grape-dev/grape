@@ -589,6 +589,10 @@ CREATE TABLE IF NOT EXISTS branch_guard_state (
 )
 """
 
+# 跨域复用入口（runtime 锁原语的 worker 本地降级库同样按这两份 DDL 幂等建表）。
+DISTRIBUTED_LOCKS_DDL = _DISTRIBUTED_LOCKS_DDL
+BRANCH_GUARD_STATE_DDL = _BRANCH_GUARD_STATE_DDL
+
 _AUTOPILOT_EXECUTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS autopilot_executions (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

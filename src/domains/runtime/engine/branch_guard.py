@@ -216,6 +216,84 @@ FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
 BRANCH_GUARD_DEGRADED_AUDIT_EVENT = "branch_guard_degraded_push"
 
+# ===================== Issue #7422 / #7196：fail-open 放行与锁库只读的结构化出口 =====================
+# 与 #7196 同一套事件名与原因码口径（PR #4080 合入后去重只留一套）：
+# - 事件 `branch_guard_fail_open`（已登记审计白名单）；
+# - reason_code 区分根因：schema-missing（缺表，归 #7196）、
+#   lock_store_readonly（锁库只读，本单）、dependency-unavailable、runtime-error。
+# 锁库只读时 push 仍不被守卫自身缺陷阻断，但必须显式标 DEGRADED 且写双通道
+# （stderr + 任务日志/审计），不再允许无标记 fail-open。
+REASON_CODE_SCHEMA_MISSING = "schema-missing"
+REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
+REASON_CODE_RUNTIME_ERROR = "runtime-error"
+REASON_CODE_LOCK_STORE_READONLY = "lock_store_readonly"
+ALLOW_RESULT_ALLOWED = "allowed"
+ALLOW_RESULT_DEGRADED_ALLOWED = "degraded_allowed"
+BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT = "branch_guard_fail_open"
+DEGRADED_REASON_LOCK_STORE_READONLY = "guard_lock_store_readonly"
+_lock_store_alert_emitted = False
+
+
+def _lock_store_readonly_hint() -> str:
+    return (
+        "锁库只读（reason_code=lock_store_readonly）：worker 本地可写降级库已接管租约/状态；"
+        "跨 worker 互斥在降级期内退化为本机互斥。请检查 worker 锁库路径/挂载/权限恢复可写："
+        + WORKER_REINSTALL_HINT)
+
+
+def _lock_store_module():
+    """懒加载 lock_store；模块缺席（最小部署树）返回 None，真实故障留痕。"""
+    try:
+        from src.domains.runtime import lock_store
+        return lock_store
+    except ImportError:
+        return None
+    except Exception as e:  # noqa: BLE001 - 旧路径仍需可用，但故障可观测
+        _safe_debug(f"branch guard lock_store import failed: {e.__class__.__name__}: {e}")
+        return None
+
+
+def _is_lock_store_readonly(exc: Exception | None) -> bool:
+    if exc is None:
+        return False
+    module = _lock_store_module()
+    if module is not None:
+        return bool(module.is_readonly_error(exc))
+    text = str(exc).lower()
+    return "readonly database" in text or "read-only database" in text
+
+
+def _lock_store_degraded() -> bool:
+    module = _lock_store_module()
+    return bool(module and module.is_degraded())
+
+
+def _lock_store_degraded_state() -> dict:
+    module = _lock_store_module()
+    if module is None:
+        return {}
+    try:
+        return module.degraded_state()
+    except AttributeError:  # 旧版模块无该声明：按无降级态处理
+        return {}
+    except Exception as e:  # noqa: BLE001 - 状态快照不可用不阻断守卫主流程
+        _safe_debug(f"branch guard lock_store degraded_state failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return {}
+
+
+def _mark_lock_store_degraded(reason: str = "", exception_type: str = "") -> None:
+    module = _lock_store_module()
+    if module is not None:
+        module.mark_degraded(reason, exception_type)
+
+
+def _reset_lock_store_degraded() -> None:
+    module = _lock_store_module()
+    if module is not None:
+        with contextlib.suppress(Exception):
+            module.reset_degraded_state()
+
 
 def _dependency_reason_code(port_name: str) -> str:
     """依赖故障原因码：显著区分「指定 port 未绑定」与「依赖整体不可用」。"""
@@ -551,28 +629,89 @@ def _unverified_lease(repo_key: str, head_branch: str, key: str,
             "message": decision["message"]}
 
 
+_STATE_SELECT = (
+    "SELECT expected_remote_sha, pr_number, base_branch, updated_at, "
+    "pending_expected_sha, pending_prev_sha "
+    "FROM branch_guard_state WHERE repo_key=? AND head_branch=?")
+
+
+def _state_from_row(row, repo_key: str, head_branch: str) -> dict:
+    if not row:
+        return {}
+    return {
+        "repo_key": repo_key,
+        "head_branch": head_branch,
+        "expected_remote_sha": str(row[0] or ""),
+        "pr_number": int(row[1] or 0),
+        "base_branch": str(row[2] or ""),
+        "updated_at": str(row[3] or ""),
+        "pending_expected_sha": str(row[4] or ""),
+        "pending_prev_sha": str(row[5] or ""),
+    }
+
+
+def _load_state_fallback(repo_key: str, head_branch: str) -> dict | None:
+    module = _lock_store_module()
+    if module is None:
+        return None
+    try:
+        with module.fallback_tx() as c:
+            row = c.execute(_STATE_SELECT, (repo_key, head_branch)).fetchone()
+        return _state_from_row(row, repo_key, head_branch)
+    except Exception as e:  # noqa: BLE001 - 降级库不可用不阻断守卫主流程
+        _safe_debug(f"branch guard fallback state read failed "
+                    f"{repo_key}:{head_branch}: {e.__class__.__name__}: {e}")
+        return None
+
+
+def _save_state_fallback(repo_key: str, head_branch: str, state: dict) -> bool:
+    module = _lock_store_module()
+    if module is None:
+        return False
+    vals = (str(state.get("expected_remote_sha") or ""),
+            int(state.get("pr_number") or 0),
+            str(state.get("base_branch") or ""),
+            state["updated_at"],
+            str(state.get("pending_expected_sha") or ""),
+            str(state.get("pending_prev_sha") or ""))
+    try:
+        with module.fallback_tx() as c:
+            exists = c.execute(
+                "SELECT 1 FROM branch_guard_state WHERE repo_key=? AND head_branch=?",
+                (repo_key, head_branch)).fetchone()
+            if exists:
+                c.execute(
+                    "UPDATE branch_guard_state SET expected_remote_sha=?, pr_number=?, "
+                    "base_branch=?, updated_at=?, pending_expected_sha=?, pending_prev_sha=? "
+                    "WHERE repo_key=? AND head_branch=?",
+                    (*vals, repo_key, head_branch))
+            else:
+                c.execute(
+                    "INSERT INTO branch_guard_state "
+                    "(repo_key, head_branch, expected_remote_sha, pr_number, base_branch, "
+                    "updated_at, pending_expected_sha, pending_prev_sha) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (repo_key, head_branch, *vals))
+        return True
+    except Exception as e:  # noqa: BLE001 - 降级库不可用不阻断守卫主流程
+        _safe_debug(f"branch guard fallback state write failed "
+                    f"{repo_key}:{head_branch}: {e.__class__.__name__}: {e}")
+        return False
+
+
 def load_lease_state(repo_key: str, head_branch: str) -> dict:
+    if _lock_store_degraded():
+        return _load_state_fallback(repo_key, head_branch) or {}
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             row = db.cursor().execute(
-                "SELECT expected_remote_sha, pr_number, base_branch, updated_at, "
-                "pending_expected_sha, pending_prev_sha "
-                "FROM branch_guard_state WHERE repo_key=? AND head_branch=?",
-                (repo_key, head_branch)).fetchone()
-        if not row:
-            return {}
-        return {
-            "repo_key": repo_key,
-            "head_branch": head_branch,
-            "expected_remote_sha": str(row[0] or ""),
-            "pr_number": int(row[1] or 0),
-            "base_branch": str(row[2] or ""),
-            "updated_at": str(row[3] or ""),
-            "pending_expected_sha": str(row[4] or ""),
-            "pending_prev_sha": str(row[5] or ""),
-        }
+                _STATE_SELECT, (repo_key, head_branch)).fetchone()
+        return _state_from_row(row, repo_key, head_branch)
     except Exception as e:
+        if _is_lock_store_readonly(e):
+            _mark_lock_store_degraded(str(e), e.__class__.__name__)
+            return _load_state_fallback(repo_key, head_branch) or {}
         _guard_stage_failed(
             "state_read", f"branch guard state read failed {repo_key}:{head_branch}: {e}")
         return {}
@@ -585,6 +724,9 @@ def save_lease_state(repo_key: str, head_branch: str, **fields) -> dict:
     state["repo_key"] = repo_key
     state["head_branch"] = head_branch
     state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    if _lock_store_degraded():
+        _save_state_fallback(repo_key, head_branch, state)
+        return state
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -612,6 +754,10 @@ def save_lease_state(repo_key: str, head_branch: str, **fields) -> dict:
                     (repo_key, head_branch, *vals))
             db.commit()
     except Exception as e:
+        if _is_lock_store_readonly(e):
+            _mark_lock_store_degraded(str(e), e.__class__.__name__)
+            _save_state_fallback(repo_key, head_branch, state)
+            return state
         _guard_stage_failed(
             "state_write", f"branch guard state write failed {repo_key}:{head_branch}: {e}")
     return state
@@ -716,6 +862,19 @@ def reconcile_pending(repo_key: str, head_branch: str, remote_sha: str,
 
 
 def _peek_holder(lock_key: str) -> tuple[str, int]:
+    if _lock_store_degraded():
+        module = _lock_store_module()
+        if module is not None:
+            try:
+                with module.fallback_tx() as c:
+                    row = c.execute(
+                        "SELECT holder, expires_at FROM distributed_locks WHERE lock_key=?",
+                        (lock_key,)).fetchone()
+                if row:
+                    return str(row[0] or ""), int(row[1] or 0)
+                return "", 0
+            except Exception:
+                return "", 0
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -725,6 +884,9 @@ def _peek_holder(lock_key: str) -> tuple[str, int]:
         if row:
             return str(row[0] or ""), int(row[1] or 0)
     except Exception as e:
+        if _is_lock_store_readonly(e):
+            _mark_lock_store_degraded(str(e), e.__class__.__name__)
+            return _peek_holder(lock_key)
         log.warning(f"branch guard peek lock failed {lock_key}: {e}")
     return "", 0
 
@@ -746,6 +908,36 @@ def _lease_holder(task_id: str) -> str | None:
     return f"{task_id}:{_lock._holder}"
 
 
+def _lock_store_readonly_fields(message: str, exception_type: str = "") -> dict:
+    """锁库只读降级体的公共字段（原因码 / 故障分类 / 消息前缀单一来源）。"""
+    info = _lock_store_degraded_state()
+    return {
+        "degraded": True,
+        "reason": DEGRADED_REASON_LOCK_STORE_READONLY,
+        "reason_code": REASON_CODE_LOCK_STORE_READONLY,
+        "fault_class": FAULT_CLASS_INFRA,
+        "exception_type": exception_type or info.get("exception_type", ""),
+        "message": f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] " + message,
+    }
+
+
+def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
+                             holder: str | None, expected_remote_sha: str | None,
+                             message: str = "") -> dict:
+    """锁库只读且本地降级库也不可用时的显式降级租约体（Issue #7422）。"""
+    state = load_lease_state(repo_key, head_branch)
+    if expected_remote_sha is not None:
+        state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
+    fields = _lock_store_readonly_fields(
+        message or ("分支守卫锁库只读，已按显式降级放行（DEGRADED，租约/漂移校验失效）；"
+                    + _lock_store_readonly_hint()))
+    return {
+        "ok": True, "lock_key": key, "holder": holder,
+        **fields,
+        "expected_remote_sha": state.get("expected_remote_sha", ""),
+    }
+
+
 def acquire_branch_lease(repo_key: str, head_branch: str,
                          expected_remote_sha: str | None = None,
                          ttl: int = DEFAULT_TTL, task_id: str = "") -> dict:
@@ -761,6 +953,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
     reason=guard_lock_unavailable``）——push 通道不得被守卫自身依赖缺陷阻断；
     真实租约争用（branch_locked）与业务 verdict 不受降级影响。
     """
+    _reset_lock_store_degraded()
     if not repo_key or not head_branch:
         return {"ok": False, "reason": "invalid_target",
                 "message": "分支租约参数缺失（repo_key/head_branch）"}
@@ -789,6 +982,12 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                     or _lock.renew_lock(key, ttl=ttl, holder=holder))
     except Exception as e:
+        if _is_lock_store_readonly(e):
+            _mark_lock_store_degraded(str(e), e.__class__.__name__)
+            _safe_debug(f"branch guard lock store readonly {key}: "
+                        f"{e.__class__.__name__}: {e}")
+            return _readonly_degraded_lease(
+                repo_key, head_branch, key, holder, expected_remote_sha)
         port_name = _unverified_port_name(e)
         if not port_name:
             raise
@@ -801,6 +1000,12 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                         or _lock.renew_lock(key, ttl=ttl, holder=holder))
         except Exception as e2:
+            if _is_lock_store_readonly(e2):
+                _mark_lock_store_degraded(str(e2), e2.__class__.__name__)
+                _safe_debug(f"branch guard lock store readonly after bind {key}: "
+                            f"{e2.__class__.__name__}: {e2}")
+                return _readonly_degraded_lease(
+                    repo_key, head_branch, key, holder, expected_remote_sha)
             # Issue #5986 QA 复审：装配成功后重试仍失败的，只有 PortNotBound 才是
             # cannot-verify（守卫自身依赖不可用）；DB/lock 等真实故障必须上抛，
             # 不得回退旧 port 名误报「port 未绑定」。Issue #6075：识别出的 PortNotBound
@@ -826,11 +1031,17 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                         f"{current or 'unknown'} 占用，请等待其完成后再推送"
                         f"（禁止并发重建同分支）"),
         }
+    lock_degraded = _lock_store_degraded()
     state = load_lease_state(repo_key, head_branch)
     if expected_remote_sha is not None:
         state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
-    return {"ok": True, "lock_key": key, "holder": holder or _lock._holder,
-            "expected_remote_sha": state.get("expected_remote_sha", "")}
+    result = {"ok": True, "lock_key": key, "holder": holder or _lock._holder,
+              "expected_remote_sha": state.get("expected_remote_sha", "")}
+    if lock_degraded:
+        result.update(_lock_store_readonly_fields(
+            "主锁库只读，已切 worker 本地可写降级库完成租约获取/续期；"
+            "跨 worker 互斥降级为本机互斥。" + _lock_store_readonly_hint()))
+    return result
 
 
 def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> None:
@@ -851,6 +1062,13 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
         if _unverified_port_name(e):
             _safe_debug(f"branch guard release skipped (port unbound) {repo_key}:{head_branch}: "
                         f"{e.__class__.__name__}: {e}")
+            return
+        # Issue #7422：锁库只读时 release 走降级库（runtime 锁原语内部已切）；
+        # 万一仍只读也不得翻转已判定的推送结果，TTL 自然过期兜底。
+        if _is_lock_store_readonly(e):
+            _mark_lock_store_degraded(str(e), e.__class__.__name__)
+            _safe_debug(f"branch guard release skipped (lock store readonly) "
+                        f"{repo_key}:{head_branch}: {e.__class__.__name__}: {e}")
             return
         raise
 
@@ -1809,19 +2027,119 @@ def _missing_hook_deps() -> list:
     return missing
 
 
-def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）") -> None:
-    """守卫自身异常/依赖缺失：放行本次 push，stderr 只给可读中文结论 + 修复指引。
+def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
+               *, reason_code: str = "", exc: Exception | None = None,
+               allow_result: str = "", exception_type: str = "") -> None:
+    """守卫自身异常/依赖缺失/锁库只读：放行本次 push，stderr 给可读结论 + 修复指引。
 
-    原始 ``reason`` 仅写日志（任务日志/debug）便于定位，不再原样写入 stderr
-    （Issue #2923 AC2/AC3：缺 lock/session_manager 或模块加载失败时也不泄漏
-    ImportError 原文）；Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
+    Issue #7422 / #7196：放行不再是静默事实 —— 结构化告警（``reason_code`` /
+    ``exception_type`` / 脱敏 ``error_message`` / ``fail_open=true`` / ``allow_result``）
+    同时写任务日志与审计事件 ``branch_guard_fail_open``；锁库只读走
+    ``allow_result=degraded_allowed`` 显式降级标记，stderr 带 DEGRADED 与原因码。
+
+    原始 ``reason`` 仅写日志便于定位，不原样写入 stderr（Issue #2923 AC2/AC3）；
+    Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
     """
-    sys.stderr.write(f"\n[branch-guard] WARNING {user_hint}；如需跳过本钩子可加 --no-verify\n")
+    alert = _fail_open_alert(reason, reason_code=reason_code, exc=exc,
+                             allow_result=allow_result, exception_type=exception_type)
+    exc_field = (f"，exception_type={alert['exception_type']}"
+                 if alert["exception_type"] else "")
+    sys.stderr.write(
+        f"\n[branch-guard] WARNING {user_hint}"
+        f"；reason_code={alert['reason_code']}{exc_field}"
+        "；如需跳过本钩子可加 --no-verify\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
     try:
-        log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
+        log.warning(f"branch guard fail-open "
+                    f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
+                    f"；修复指引: {HOOK_REPAIR_HINT}")
     except Exception:
+        _safe_debug("branch guard fail-open log write failed")
+    _audit_fail_open(alert)
+
+
+def _fail_open_alert(reason: str, *, reason_code: str = "",
+                     exc: Exception | None = None,
+                     allow_result: str = "",
+                     exception_type: str = "") -> dict:
+    """fail-open 结构化告警体：原因码 + 异常类型 + 脱敏错误信息 + 放行结果。"""
+    code = reason_code or _fail_open_reason_code(exc)
+    result = allow_result or (
+        ALLOW_RESULT_DEGRADED_ALLOWED if code == REASON_CODE_LOCK_STORE_READONLY
+        else ALLOW_RESULT_ALLOWED)
+    exc_type = (exc.__class__.__name__ if exc is not None
+                else str(exception_type or ""))
+    return {
+        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
+        "source": "pre_push_branch_guard",
+        "reason_code": code,
+        "exception_type": exc_type,
+        "error_message": _redact_fail_open(reason),
+        "fail_open": True,
+        "allow_result": result,
+    }
+
+
+def _fail_open_reason_code(exc: Exception | None) -> str:
+    """异常 → 原因码：锁库只读、缺表/缺列、依赖不可用、其它运行时异常。"""
+    if exc is not None:
+        if _is_lock_store_readonly(exc):
+            return REASON_CODE_LOCK_STORE_READONLY
+        if _is_missing_schema(exc):
+            return REASON_CODE_SCHEMA_MISSING
+        if _unverified_port_name(exc):
+            return REASON_CODE_DEPENDENCY_UNAVAILABLE
+    return REASON_CODE_RUNTIME_ERROR
+
+
+def _is_missing_schema(exc: Exception) -> bool:
+    """缺表/缺列判定；分类器本身不可用时按「不是 schema 类」处理。"""
+    try:
+        from src.kernel.db_errors import missing_schema
+        return bool(missing_schema(exc))
+    except Exception as e:  # noqa: BLE001 - 分类器不可用不影响放行判定
+        _safe_debug(f"branch guard missing_schema classifier unavailable: "
+                    f"{e.__class__.__name__}: {e}")
+        return False
+
+
+def _redact_fail_open(message: str) -> str:
+    """告警里的错误信息脱敏；脱敏器不可用时宁可留空也不原样落盘。"""
+    try:
+        from src.domains.runtime.engine.payload_guard import redact
+        return redact(str(message or ""))
+    except Exception:  # noqa: BLE001 - 脱敏不可用 → 不写原文
+        return ""
+
+
+def _audit_fail_open(alert: dict) -> None:
+    """fail-open 放行写事件流审计既有通道（#7196 同通道）；写不了只留 debug。"""
+    try:
+        from src.domains.mgmt import public as mgmt_public
+        mgmt_public.log_audit(
+            BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT, user_id="0", operator_id="0",
+            detail=alert)
+    except Exception as e:
+        _safe_debug(f"branch guard fail-open audit write failed: "
+                    f"{e.__class__.__name__}: {e}")
+
+
+def _emit_lock_store_degraded_alert(repo_key: str, head_branch: str,
+                                    reason: str = "",
+                                    exception_type: str = "") -> None:
+    """锁库只读的显式降级出口（stderr + 日志 + 审计；同一次 push 只发一次）。"""
+    global _lock_store_alert_emitted
+    if _lock_store_alert_emitted:
         return
+    _lock_store_alert_emitted = True
+    _fail_open(
+        f"branch guard lock store readonly {repo_key}:{head_branch or '-'}: {reason}",
+        "[DEGRADED] 分支守卫锁库只读，推送已按显式降级放行"
+        f"（DEGRADED，reason_code={REASON_CODE_LOCK_STORE_READONLY}；"
+        "租约/漂移校验已切 worker 本地可写降级库，跨 worker 互斥失效）",
+        reason_code=REASON_CODE_LOCK_STORE_READONLY,
+        allow_result=ALLOW_RESULT_DEGRADED_ALLOWED,
+        exception_type=exception_type)
 
 
 def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
@@ -2004,11 +2322,14 @@ def hook_main(argv: list | None = None) -> int:
     Issue #4963：顶层兜底的 cannot-verify 也走受控降级——仅显式 env + 分支名与
     守卫锚点一致才放行并审计，否则 fail-closed。
     """
-    global _current_guard_branch
+    global _current_guard_branch, _lock_store_alert_emitted
     _current_guard_branch = ""
+    _lock_store_alert_emitted = False
+    _reset_lock_store_degraded()
     args = argv if argv is not None else sys.argv[1:]
     repo_key = args[0] if len(args) > 0 else ""
     issues: list = []
+    rc = 0
     token = _guard_issue_sink.set(issues)
     refs_token = _hook_refs_ctx.set([])
     try:
@@ -2017,7 +2338,18 @@ def hook_main(argv: list | None = None) -> int:
         except Exception as e:
             # 顶层兜底告警本身已是唯一结论行，避免与聚合行重复输出。
             issues.clear()
-            port_name = _unverified_port_name(e)
+            lock_store_degraded = _is_lock_store_readonly(e) or _lock_store_degraded()
+            if lock_store_degraded:
+                # Issue #7422：主锁库只读或降级库自身失败都不得静默/误报 runtime-error，
+                # 统一按显式 DEGRADED + lock_store_readonly 双通道放行。
+                if _is_lock_store_readonly(e) or not _lock_store_degraded():
+                    _mark_lock_store_degraded(str(e), e.__class__.__name__)
+                _emit_lock_store_degraded_alert(
+                    repo_key, _current_guard_branch, str(e), e.__class__.__name__)
+                rc = 0
+                port_name = ""
+            else:
+                port_name = _unverified_port_name(e)
             if port_name:
                 # Issue #4963：显式开关 + 安全前提（分支名与守卫锚点一致）→ 受控降级并审计。
                 branch = _current_guard_branch
@@ -2029,7 +2361,8 @@ def hook_main(argv: list | None = None) -> int:
                         f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法校验（kernel port {port_name!r} "
                         f"未绑定），已按 {UNVERIFIED_ALLOW_ENV}=1 且安全前提"
                         f"（{decision['safety_reason']}）显式放行（受控降级）；分支租约/漂移校验失效，"
-                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}")
+                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}",
+                        reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE, exc=e)
                     rc = 0
                 else:
                     # Issue #5986/#6075：进程内装配重试 + 只读降级校验兜底。
@@ -2056,10 +2389,10 @@ def hook_main(argv: list | None = None) -> int:
                             block_msg,
                             code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
                         rc = 1
-            else:
+            elif not lock_store_degraded:
                 _fail_open(
                     f"branch guard runtime error {e.__class__.__name__}: {e}",
-                    "分支守卫运行异常，推送已放行（fail-open）")
+                    "分支守卫运行异常，推送已放行（fail-open）", exc=e)
                 rc = 0
     finally:
         _guard_issue_sink.reset(token)
@@ -2165,7 +2498,8 @@ def _hook_main(argv: list | None = None) -> int:
     if missing:
         _fail_open(
             "branch guard dependency missing: " + "; ".join(missing),
-            "分支守卫依赖缺失，推送已放行（fail-open）")
+            "分支守卫依赖缺失，推送已放行（fail-open）",
+            reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE)
         return 0
 
     held: list[str] = []
@@ -2181,6 +2515,13 @@ def _hook_main(argv: list | None = None) -> int:
             lease = acquire_branch_lease(
                 repo_key, pushed,
                 expected_remote_sha=_initial_expected(repo_key, pushed, remote_sha))
+            if lease.get("ok") and (
+                    lease.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY
+                    or _lock_store_degraded()):
+                # Issue #7422：锁库只读显式降级标记（stderr + 日志 + 审计），不静默放行。
+                _emit_lock_store_degraded_alert(
+                    repo_key, pushed, lease.get("reason", ""),
+                    lease.get("exception_type", ""))
             if not lease.get("ok"):
                 # Issue #6075：依赖未装配（cannot-verify）≠ 真实校验失败。先做只读
                 # 降级校验（任务租约有效 + 本 ref 为远端 tip 快进后代），通过则放行；
