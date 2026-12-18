@@ -196,6 +196,65 @@ def test_atomic_write_keeps_the_existing_file_owner(tmp_path, monkeypatch):
     assert target.read_bytes() == b"new\n"
 
 
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="platform has no os.chown")
+def test_chown_refusal_falls_back_to_in_place_and_keeps_the_owner(monkeypatch):
+    """非 root 跨属主 chown 被拒：替换 inode 会夺走属主并绕过 0444 写权限。"""
+    directory = tempfile.mkdtemp(prefix="fs-cross-owner-")
+    try:
+        os.chmod(directory, 0o777)
+        writable = os.path.join(directory, "writable.txt")
+        with open(writable, "wb") as f:
+            f.write(b"old\n")
+        os.chmod(writable, 0o666)
+        readonly = os.path.join(directory, "readonly.txt")
+        with open(readonly, "wb") as f:
+            f.write(b"old\n")
+        os.chmod(readonly, 0o444)
+
+        inodes = {p: os.stat(p).st_ino for p in (writable, readonly)}
+        if os.geteuid() == 0:
+            os.chown(writable, 0, 0)
+            os.chown(readonly, 0, 0)
+            expected_owner = (0, 0)
+            outcomes = {}
+            for name, target in (("writable", writable), ("readonly", readonly)):
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.setgid(65534)
+                        os.setuid(65534)
+                        file_bytes.write_text_exact(target, "new\n")
+                    except PermissionError:
+                        os._exit(10)
+                    except BaseException:
+                        os._exit(1)
+                    os._exit(0)
+                outcomes[name] = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            assert outcomes == {"writable": 0, "readonly": 10}
+        else:
+            expected_owner = (os.stat(writable).st_uid, os.stat(writable).st_gid)
+
+            def refuse(*_args):
+                raise PermissionError("Operation not permitted")
+
+            monkeypatch.setattr(file_bytes.os, "chown", refuse)
+            file_bytes.write_text_exact(writable, "new\n")
+            with pytest.raises(PermissionError):
+                file_bytes.write_text_exact(readonly, "new\n")
+
+        for path in (writable, readonly):
+            info = os.stat(path)
+            assert (info.st_uid, info.st_gid) == expected_owner
+            assert info.st_ino == inodes[path]
+        with open(writable, "rb") as f:
+            assert f.read() == b"new\n"
+        with open(readonly, "rb") as f:
+            assert f.read() == b"old\n"
+    finally:
+        os.chmod(directory, 0o755)
+        shutil.rmtree(directory)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork to drop privileges")
 def test_write_into_a_read_only_directory_edits_the_existing_file_in_place():
     """0555 目录拒绝新名字，但已存在的文件仍可写——不得回归成失败。"""

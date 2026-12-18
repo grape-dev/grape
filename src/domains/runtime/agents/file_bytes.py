@@ -133,11 +133,19 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
         if mode is not None:
             # The temp file carries the process's identity; the owner is
             # restored first so that a privileged chown cannot strip setuid
-            # bits that the following chmod sets. A non-root chown may be
-            # refused, leaving the identity the process can change.
+            # bits that the following chmod sets.
             if hasattr(os, "chown"):
-                with contextlib.suppress(OSError):
+                try:
                     os.chown(tmp, owner[0], owner[1])
+                except OSError:
+                    # A non-root writer cannot give the replacement the target's
+                    # owner; replacing the inode would hand the file to the
+                    # writer and bypass the target's mode bits. Edit the existing
+                    # inode instead so the owner and write permission still rule.
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+                    _write_in_place(target, data)
+                    return
             os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
