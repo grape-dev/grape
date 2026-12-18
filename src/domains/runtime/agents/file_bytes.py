@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import os
 import stat
+
+_log = logging.getLogger(__name__)
 
 #: Tail characters that a write may change without changing the content a
 #: reader sees; anything outside this set counts as a content change.
@@ -121,9 +124,14 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
         return
     try:
         fd, tmp = _open_temp(directory)
-    except PermissionError:
+    except PermissionError as err:
         if mode is None:
             raise
+        _log.warning(
+            "%s: directory rejected the temp file (errno=%s); "
+            "falling back to in-place write",
+            target, err.errno,
+        )
         # The directory refuses new names but the existing inode is writable.
         _write_in_place(target, data)
         return
@@ -137,11 +145,16 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
             if hasattr(os, "chown"):
                 try:
                     os.chown(tmp, owner[0], owner[1])
-                except OSError:
+                except PermissionError as err:
                     # A non-root writer cannot give the replacement the target's
                     # owner; replacing the inode would hand the file to the
                     # writer and bypass the target's mode bits. Edit the existing
                     # inode instead so the owner and write permission still rule.
+                    _log.warning(
+                        "%s: chown rejected (errno=%s); "
+                        "falling back to in-place write",
+                        target, err.errno,
+                    )
                     with contextlib.suppress(OSError):
                         os.unlink(tmp)
                     _write_in_place(target, data)
