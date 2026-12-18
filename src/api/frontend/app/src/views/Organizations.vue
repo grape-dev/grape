@@ -681,14 +681,14 @@
     </AGModal>
 
     <!-- 添加成员后的权限引导 -->
-    <AGModal :open="memberSetup.open" :title="t('member_setup.title')" @close="memberSetup.open = false">
+    <AGModal :open="memberSetup.open" :title="t('detail.member_setup.title')" @close="memberSetup.open = false">
       <p class="tx t2">
-        {{ t('member_setup.body', { name: memberSetup.username, role: roleName(memberSetup.role) }) }}
-        <template v-if="memberSetup.role === 'member'">{{ t('member_setup.hint') }}</template>
+        {{ t('detail.member_setup.body', { name: memberSetup.username, role: roleName(memberSetup.role) }) }}
+        <template v-if="memberSetup.role === 'member'">{{ t('detail.member_setup.hint') }}</template>
       </p>
       <template #footer>
-        <AGButton size="sm" variant="plain" @click="memberSetup.open = false">{{ t('member_setup.later') }}</AGButton>
-        <AGButton size="sm" @click="configureNewMemberPermissions">{{ t('member_setup.configure') }}</AGButton>
+        <AGButton size="sm" variant="plain" @click="memberSetup.open = false">{{ t('detail.member_setup.later') }}</AGButton>
+        <AGButton size="sm" @click="configureNewMemberPermissions">{{ t('detail.member_setup.configure') }}</AGButton>
       </template>
     </AGModal>
     <AGModal :open="showEdit" :title="t('detail.edit_org') || '编辑组织'" @close="showEdit = false">
