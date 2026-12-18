@@ -1276,6 +1276,24 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6994_idempotent_semantics.py
 
+      - name: "Bound skill re-pull before refusing dispatch regression (issue #6695)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 「注册源有、工位没落地 → 重拉放行 / 重拉失败落可重派 / 绑定非法保持拒执行」
+        # 与 direct 侧存量行 OBS 键作为注册源证据这条路径，任一改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6695_skill_repull.py
+
+      - name: "Transient retry record attempt count write/read parity (issue #6695)"
+        # #6695 改写本文件新增写读一致性守卫（写侧 attempts 与失败摘要读侧同键），
+        # 未登记即 CI 零命中：写侧回退成 attempt 后摘要按记录条数回退、长重试链少计。
+        # 两条 401 用例断言终态 failed，与路由类终态 blocked（Issue #4412）不符，dev tip
+        # 同样失败——deselect 避免基线红遮蔽本文件其余用例，行为判定另行处理。
+        run: |
+          python -m pytest -q tests/runtime/test_transient_retry.py \
+            --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
+            --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1807,11 +1825,3 @@ jobs:
             tests/runtime/test_llm_broker_wrong_door.py \
             tests/api/test_llm_broker_admin_live_probe.py \
             tests/api/test_llm_broker_admin_mount.py
-
-      - name: "Bound skill re-pull before refusing dispatch regression (issue #6695)"
-        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
-        # 「注册源有、工位没落地 → 重拉放行 / 重拉失败落可重派 / 绑定非法保持拒执行」
-        # 与 direct 侧存量行 OBS 键作为注册源证据这条路径，任一改坏都不会变红。
-        # 与 PR 描述「测试」段同一命令。
-        run: |
-          python -m pytest -q tests/runtime/test_issue_6695_skill_repull.py
