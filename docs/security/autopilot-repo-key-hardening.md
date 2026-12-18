@@ -24,3 +24,21 @@
 | C4 | 任务无时效约束，创建后长期有效 | 已知接受（用户拍板），不新增 `expires_at` |
 
 后续 QA/架构复审不得以「缺少时效字段」「缺少派发确认」「缺少审批状态机」判为缺陷；如需调整须由用户重新拍板。
+
+## C5：能力面收口（worker 与平台凭据同盘）灰度口径
+
+> Issue #7417（2026-12-18）| 目标分支 `dev` | 缺口 C5/C10（基线 1f8617b226）
+
+`deploy/docker-compose.yml` 曾让四个应用容器都以读写方式挂载平台 configs 目录（`../configs:/app/configs`），agent 执行环境与平台自身凭据（`oauth-providers.json`、`email.json`、`platforms/*.json`、`credential-filter.json`）同盘——worker 侧一次 `cat` 即可读到平台凭据。按 RCA P2 方案 1 分两阶段收口。
+
+### 第一阶段（本单，`:ro` 灰度）
+
+- **挂载**：仅 `grape-worker-server`（`GRAPE_PROCESS_ROLE=worker`）的 configs 挂载改为 `../configs:/app/configs:ro`；`grape-server`（server）、`grape-event-server`（event）、`grape-insight-server`（insight）维持读写，行为不变。
+- **entrypoint 分流**：`deploy/hosted/entrypoint.sh` 以 `GRAPE_PROCESS_ROLE` 为唯一角色信号；worker 跳过写 `/app/configs` 的全部引导（`mkdir`、`server-config.json`、模板同步、`GRAPE_CONFIG_RAW_BASE` 种子下载）；角色缺失或非法显式报错退出，不以 try/except 或 `|| true` 静默。
+- **观察期目标**：确认 worker 运行时对 configs 只读，无写入依赖；`server-config.json` 与种子文件在 worker 侧缺省即可用（服务器侧生成、镜像内置）。
+
+### 第二阶段（待观察期后另单，不在本单范围）
+
+- 完全摘除 worker 的 configs 挂载，改为镜像内只读烘焙或由 API 下发，使 worker 容器内不再存在平台凭据文件。
+- **前置遗留**：`.dockerignore` 第 38–42 行仍把 `configs/oauth-providers.json` 与 `configs/platforms/{gitcode,gitee,github,gitlab}.json` 作为白名单打入镜像，因此「worker 与凭据同盘」在**镜像层**尚未消失；第一阶段只收口挂载面，镜像内只读烘焙 / API 下发归本阶段。
+- 独立 uid 与 `_build_acp_envs` / token 注入不在 C5 阶段一、二范围（4b 与第三阶段另单）。

@@ -38,8 +38,28 @@ if [ -d /app/data ]; then
   export HOME="${GRAPE_ENGINE_HOME:-/app/data/engine-home}"
 fi
 
+# 角色分流（C5 灰度阶段一）：worker 执行容器对 /app/configs 是只读挂载，任何写 configs 的
+# 引导都必须跳过；其余角色维持原逻辑。角色是托管引导的必要事实源，缺失或非法直接报错——
+# 静默继续会把只读冲突推迟到运行期才暴露。GRAPE_PROCESS_ROLE 由 compose/systemd 声明。
+ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
+case "$ROLE" in
+  server|event|worker|insight) ;;
+  "")
+    echo "[entrypoint] ERROR: GRAPE_PROCESS_ROLE is required for hosted bootstrap (server|event|worker|insight)" >&2
+    exit 1 ;;
+  *)
+    echo "[entrypoint] ERROR: invalid GRAPE_PROCESS_ROLE='${GRAPE_PROCESS_ROLE}' (expected server|event|worker|insight)" >&2
+    exit 1 ;;
+esac
+# worker 只读 configs → 跳过一切 configs 写盘；其余角色照旧。
+if [ "$ROLE" = "worker" ]; then WRITES_CONFIGS=0; else WRITES_CONFIGS=1; fi
+
 DATA="${DEVOPS_DATA_DIR:-/app/data}"
-mkdir -p "$DATA" /app/configs "$HOME/.config/opencode"
+# 写盘目录可注入，仅为让分流可被测试隔离；生产默认即 /app/configs、/app/examples。
+CONFIGS="${GRAPE_CONFIGS_DIR:-/app/configs}"
+EXAMPLES="${GRAPE_EXAMPLES_DIR:-/app/examples}"
+mkdir -p "$DATA" "$HOME/.config/opencode"
+if [ "$WRITES_CONFIGS" = "1" ]; then mkdir -p "$CONFIGS"; fi
 
 # ---------- 0) 引擎/设备身份：跨重部署必须稳定 ----------
 # Identity derivation lives in deploy/hosted/engine-identity.sh (sourceable + testable).
@@ -77,11 +97,15 @@ fi
 if [ -n "$BASE_URL" ]; then
   # webhook 路由随 git 主机不同（GitCode 是 /webhook/gitcode），其他主机可覆盖。
   WEBHOOK_PATH="${WEBHOOK_PATH:-/webhook/gitcode}"
-  printf '{"server_base_url":"%s","webhook_url":"%s%s"}\n' \
-    "$BASE_URL" "$BASE_URL" "$WEBHOOK_PATH" > /app/configs/server-config.json
+  if [ "$WRITES_CONFIGS" = "1" ]; then
+    printf '{"server_base_url":"%s","webhook_url":"%s%s"}\n' \
+      "$BASE_URL" "$BASE_URL" "$WEBHOOK_PATH" > "$CONFIGS/server-config.json"
+    echo "[entrypoint] server_base_url <- ${BASE_SRC} (${BASE_URL})"
+  else
+    echo "[entrypoint] worker role: skip server-config.json (configs is read-only)"
+  fi
   HOST="${BASE_URL#http://}"; HOST="${HOST#https://}"; HOST="${HOST%%/*}"
   export TRUSTED_HOSTS="${TRUSTED_HOSTS:-$HOST}"
-  echo "[entrypoint] server_base_url <- ${BASE_SRC} (${BASE_URL})"
 else
   echo "[entrypoint] WARN: neither SERVER_BASE_URL nor PUBLIC_DOMAIN / RAILWAY_PUBLIC_DOMAIN is available - server-config.json not written; OAuth callbacks will point at localhost:3000" >&2
 fi
@@ -90,9 +114,11 @@ fi
 # configs/project-templates.json 与 examples/<模板>/ 都不入库，缺了 UI 模板页就是空的。
 # 同步路径按优先级：脚本（git clone，需要 git）> 显式 TEMPLATES_TARBALL_URL > GitHub codeload 推导。
 # 模板仓地址可配置：TEMPLATES_REPO（任意 git 托管）/ TEMPLATES_REF（分支或 tag）。
-if [ ! -s /app/configs/project-templates.json ] \
-   || [ ! -d /app/examples ] \
-   || [ -z "$(find /app/examples -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)" ]; then
+if [ "$WRITES_CONFIGS" != "1" ]; then
+  echo "[entrypoint] worker role: skip template sync (configs is read-only)"
+elif [ ! -s "$CONFIGS/project-templates.json" ] \
+   || [ ! -d "$EXAMPLES" ] \
+   || [ -z "$(find "$EXAMPLES" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)" ]; then
   TPL_REPO="${TEMPLATES_REPO:-https://gitcode.com/grape-dev/grape-template.git}"
   TPL_REF="${TEMPLATES_REF:-main}"
   echo "[entrypoint] templates missing -> syncing from ${TPL_REPO}@${TPL_REF}"
@@ -118,13 +144,13 @@ if [ ! -s /app/configs/project-templates.json ] \
       if [ -z "${TPL_SRC:-}" ]; then
         echo "[entrypoint] WARN: archive has no top-level directory; skipping template sync" >&2
       else
-        mkdir -p /app/examples /app/configs
+        mkdir -p "$EXAMPLES" "$CONFIGS"
         for d in "$TPL_SRC"/*/; do
           n=$(basename "$d"); [ "$n" = ".git" ] && continue
-          rm -rf "/app/examples/$n"; cp -a "$d" "/app/examples/$n"
+          rm -rf "$EXAMPLES/$n"; cp -a "$d" "$EXAMPLES/$n"
         done
         if [ -f "$TPL_SRC/project-templates.json" ]; then
-          cp -a "$TPL_SRC/project-templates.json" /app/configs/project-templates.json
+          cp -a "$TPL_SRC/project-templates.json" "$CONFIGS/project-templates.json"
         fi
         echo "[entrypoint] templates synced (TEMPLATES_TARBALL_URL)"
         TPL_DONE=1
@@ -149,13 +175,13 @@ if [ ! -s /app/configs/project-templates.json ] \
           if [ -z "${TPL_SRC:-}" ]; then
             echo "[entrypoint] WARN: archive has no top-level directory; skipping template sync" >&2
           else
-            mkdir -p /app/examples /app/configs
+            mkdir -p "$EXAMPLES" "$CONFIGS"
             for d in "$TPL_SRC"/*/; do
               n=$(basename "$d"); [ "$n" = ".git" ] && continue
-              rm -rf "/app/examples/$n"; cp -a "$d" "/app/examples/$n"
+              rm -rf "$EXAMPLES/$n"; cp -a "$d" "$EXAMPLES/$n"
             done
             if [ -f "$TPL_SRC/project-templates.json" ]; then
-              cp -a "$TPL_SRC/project-templates.json" /app/configs/project-templates.json
+              cp -a "$TPL_SRC/project-templates.json" "$CONFIGS/project-templates.json"
             fi
             echo "[entrypoint] templates synced (codeload)"
             TPL_DONE=1
@@ -186,26 +212,30 @@ SEEDS="agent-description.json agent-skill-mapping.json default-scene.json engine
 # 从远端下载也不成立（raw 基址同样取不到被 gitignore 的文件），应用侧对缺失已有兜底。
 # 先探一次源是否可达（8s）：不可达就整体跳过，避免在受限网络里 9 个文件各等 15s 拖住启动。
 # 镜像里已按 .dockerignore 白名单带了种子，这里只是缺文件时的兜底。
-SEED_NET=1
-for _f in $SEEDS; do
-  [ -s "/app/configs/$_f" ] && continue
-  if ! curl -fsS --max-time 8 -o /dev/null "$CFG_BASE/$_f" 2>/dev/null; then
-    SEED_NET=0
-  fi
-  break
-done
-if [ "$SEED_NET" = "1" ]; then
-  for _f in $SEEDS; do
-    [ -s "/app/configs/$_f" ] && continue
-    if curl -fsSL --retry 1 --max-time 15 "$CFG_BASE/$_f" -o "/app/configs/$_f" 2>/dev/null; then
-      echo "[entrypoint] config seed fetched: $_f"
-    else
-      rm -f "/app/configs/$_f"
-      echo "[entrypoint] WARN: config seed unavailable: $_f" >&2
-    fi
-  done
+if [ "$WRITES_CONFIGS" != "1" ]; then
+  echo "[entrypoint] worker role: skip config seed download (configs is read-only)"
 else
-  echo "[entrypoint] WARN: config seed source unreachable ($CFG_BASE) - using the seeds baked into the image" >&2
+  SEED_NET=1
+  for _f in $SEEDS; do
+    [ -s "$CONFIGS/$_f" ] && continue
+    if ! curl -fsS --max-time 8 -o /dev/null "$CFG_BASE/$_f" 2>/dev/null; then
+      SEED_NET=0
+    fi
+    break
+  done
+  if [ "$SEED_NET" = "1" ]; then
+    for _f in $SEEDS; do
+      [ -s "$CONFIGS/$_f" ] && continue
+      if curl -fsSL --retry 1 --max-time 15 "$CFG_BASE/$_f" -o "$CONFIGS/$_f" 2>/dev/null; then
+        echo "[entrypoint] config seed fetched: $_f"
+      else
+        rm -f "$CONFIGS/$_f"
+        echo "[entrypoint] WARN: config seed unavailable: $_f" >&2
+      fi
+    done
+  else
+    echo "[entrypoint] WARN: config seed source unreachable ($CFG_BASE) - using the seeds baked into the image" >&2
+  fi
 fi
 
 # ---------- 4) 引擎模型配置 ----------

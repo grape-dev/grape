@@ -120,7 +120,9 @@ services:
       - grape-data:/app/data
       # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
-      - ../configs:/app/configs
+      # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs，
+      # 切断「一次 cat 即得平台凭据」路径；entrypoint 对 worker 跳过写盘。
+      - ../configs:/app/configs:ro
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
     # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
