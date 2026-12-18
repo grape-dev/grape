@@ -1,4 +1,4 @@
-﻿"""i18n 语言包缓存版本 ratchet（架构守护第 2 轮复审 C-1）。
+"""i18n 语言包缓存版本 ratchet（架构守护第 2 轮复审 C-1）。
 
 回归背景：语言包的 URL 是 `/static/locales/<lang>/<mod>.json?v=<cacheVer>`
 （`shell/js/i18n.js`：`_cacheVer` ← 页面的 `window.__I18N_CACHE_VER__`，admin 走
@@ -23,7 +23,8 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = 'd009dd107617a595'# 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
+LOCALE_FINGERPRINT = 'd009dd107617a595'
+# 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
@@ -36,6 +37,13 @@ CACHE_VER = {
     'admin.html': ('20261217-10', '20261114-23'),
     'register.html': ('182', '45'),
     'forgot.html': ('182', '45'),
+}
+# 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
+PAGE_PATTERN = {
+    "index.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",
+    "admin.html": r"I18N\.init\(\s*['\"]([^'\"]+)['\"]\s*\)",
+    "register.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",
+    "forgot.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",
 }
 
 
