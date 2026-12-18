@@ -1451,6 +1451,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                     sandbox_id=sandbox_id,
                     state=state,
                     provider=provider,
+                    provider_id=coerce_provider_id(provider_id),
                     agent_installed=agent_installed or 0,
                 )
             )
