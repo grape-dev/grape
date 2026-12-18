@@ -189,6 +189,19 @@ def same_repo_key(left: str, right: str) -> bool:
     return repo_key_casefold(left) == repo_key_casefold(right)
 
 
+def repo_key_claim_fold(value: str) -> str:
+    """认领比较的 repo_key 折叠形态：只折 ASCII A-Z，非 ASCII 原样保留。
+
+    认领 SQL 用 ``LOWER(t.repo_key)`` 与候选比较，Python 判官必须逐字节同口径，
+    否则混大小写任务在候选预览与实际认领之间分叉（Issue #7246）。SQLite 内置
+    ``LOWER()`` 只折 ASCII，与本函数逐字节一致；MySQL ``LOWER()`` 按列 collation
+    转换（生产 ``utf8mb4_general_ci`` 会折非 ASCII 大写），故非 ASCII 大小写变体
+    的等价只在 SQLite 成立，MySQL 上仅保证 ASCII 大小写一致。
+    """
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
+                   for ch in str(value or ""))
+
+
 def _managed_repo_keys_ci(key: str) -> "set[str]":
     """managed_repos 中与 key 大小写不敏感相等的 repo_key 集合。
 

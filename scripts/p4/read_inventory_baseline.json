@@ -1,5 +1,5 @@
 {
-  "files_scanned": 1086,
+  "files_scanned": 1091,
   "stats": {
     "total": 64,
     "bare": 64,
@@ -846,7 +846,7 @@
     },
     {
       "file": "src/domains/mgmt/routes/settings.py",
-      "line": 2465,
+      "line": 2489,
       "func": "_runtime_console_desired_plugins",
       "host": "mgmt",
       "status": "bare",
@@ -937,7 +937,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 600,
+      "line": 602,
       "func": "_load_all",
       "host": "kernel",
       "status": "bare",
@@ -950,7 +950,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 686,
+      "line": 688,
       "func": "set_route",
       "host": "kernel",
       "status": "bare",
@@ -963,7 +963,7 @@
     },
     {
       "file": "src/kernel/repo_key.py",
-      "line": 204,
+      "line": 217,
       "func": "_managed_repo_keys_ci",
       "host": "kernel",
       "status": "bare",

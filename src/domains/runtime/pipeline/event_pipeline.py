@@ -10297,6 +10297,19 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_name or "", skill_dir, skill_fallback=_mat_fb,
                 extra_scan_dirs=_extra_dirs,
                 skill_origin=str(evt.get("_skill_origin") or ""))
+            # Issue #6862：判定事实按 worker 门禁同一条日志行留痕（来源含
+            # materialized/rematerialized 与等待重试次数），双路径对外只此一口径。
+            _verdict = evt.get(SKILL_CONSISTENCY_KEY) or {}
+            from src.domains.runtime.engine.task_log_stream import (
+                build_skill_source_message)
+            log.info(f"direct skill consistency [Agent:{agent_type}|repo:{repo_key}]: "
+                     + str((build_skill_source_message(
+                         _verdict.get("bound", ""), _verdict.get("actual", ""),
+                         _verdict.get("source", ""), ok=_verdict.get("ok", True),
+                         reason=_verdict.get("reason", ""),
+                         source_info=(_mat or {}).get("source") or None,
+                         drift=(_mat or {}).get("drift") or None).get("data") or {}
+                     ).get("text") or ""))
         except Exception as _sc_e:
             log.warning(f"direct skill consistency verify failed: {_sc_e}")
     except Exception as e:

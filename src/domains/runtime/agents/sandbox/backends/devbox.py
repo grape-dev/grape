@@ -471,8 +471,12 @@ class DevBoxSandbox(CloudSandboxBase):
 
 
     def send_stdin(self, data: str | bytes) -> None:
-        if self._sandbox and hasattr(self._sandbox.commands, 'send_stdin'):
-            self._sandbox.commands.send_stdin(data)
+        if not (self._sandbox and hasattr(self._sandbox.commands, 'send_stdin')):
+            # 声明了 INTERACTIVE_STDIN 的 provider 必须能真把正文写进命令通道：
+            # 静默返回会让引擎收到空 message，只留 CLI usage 的 exit=1。
+            raise RuntimeError(
+                "devbox commands.send_stdin unavailable; interactive stdin cannot be delivered")
+        self._sandbox.commands.send_stdin(data)
 
     def close_stdin(self) -> None:
         if self._sandbox and hasattr(self._sandbox.commands, 'close_stdin'):
@@ -692,8 +696,11 @@ class DevBoxExecHandle:
                 return
 
     def send_stdin(self, data: str | bytes) -> None:
-        if self._handle:
-            self._handle.send_stdin(data)
+        if self._handle is None:
+            # 一次性 handle 没有可用命令通道：静默丢弃会让引擎收到空 message，
+            # 失败只表现为 CLI usage 的 exit=1。
+            raise RuntimeError("devbox exec handle has no live command channel for stdin")
+        self._handle.send_stdin(data)
 
     def close_stdin(self) -> None:
         if self._handle:

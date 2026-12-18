@@ -1910,6 +1910,27 @@ def _creds_via_lib():
         return None
 
 
+def _bare_repo_keys(keys) -> list:
+    """剥平台前缀后的仓库名（去空、按首次出现去重）。
+
+    绑定表按平台前缀存储、主仓库兜底可能是裸名，归一后指向同一仓库：不去重的话
+    同一仓库会在设备芯片/作用域弹窗里重复出现。去重键走归属判定同一折叠
+    （``repo_key_claim_fold``，只折 ASCII，与认领 SQL 逐字节一致），展示保留首次
+    出现的原形。
+    """
+    from src.kernel.repo_key import repo_key_claim_fold as _rkf
+    out, seen = [], set()
+    for _raw in keys or ():
+        if not _raw:
+            continue
+        _bare = from_repo_key(_raw)
+        _key = _rkf((_bare or "").strip())
+        if _key and _key not in seen:
+            seen.add(_key)
+            out.append(_bare)
+    return out
+
+
 def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
     """构建 credential_id -> 凭据信息映射，两个端点共用。
 
@@ -2157,6 +2178,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                         "provider_id": cred.get("provider_id", "") or "",
                         "platform_enabled": cred.get("platform_enabled", None),
                         "repo_key": from_repo_key(cred.get("repo_key", "")),
+                        # Issue #5237：完整绑定集合（剥前缀）——前端卡片芯片/作用域弹窗
+                        # 依赖本字段；漏发会把多仓凭据在设备视图退显成主仓库单值
+                        "repo_keys": _bare_repo_keys(cred.get("repo_keys")),
                         "health": _device_health(cred.get("status", "active"), cred.get("last_seen_at"), now),
                         "worker_version": _dev_wv,
                         "worker_version_stale": _dev_wv_stale,
@@ -3211,7 +3235,7 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
              "created_at": normalize_event_time(row["created_at"]),
              "repo_key": from_repo_key(row["repo_key"] or ""),
              # Issue #5237：完整绑定集合（剥平台前缀，前端展示/增删用）
-             "repo_keys": [from_repo_key(k) for k in (row.get("repo_keys") or [])]}
+             "repo_keys": _bare_repo_keys(row.get("repo_keys"))}
             for row in _rows
         ]}
     with db_lock:
@@ -3245,7 +3269,7 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
                  "last_seen_at": normalize_event_time(r[7]),
                  "created_at": normalize_event_time(r[8]),
                  "repo_key": from_repo_key(r[9] or ""),
-                 "repo_keys": [from_repo_key(k) for k in _keys]})
+                 "repo_keys": _bare_repo_keys(_keys)})
         return {"credentials": _rc_out}
 
 def _cleanup_scene_engine_runtime_ids(rid_list: list):

@@ -3888,9 +3888,9 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
     校验失败抛 HTTPException(400)；失效 runtime_id 跳过（优雅降级）。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.kernel.repo_key import from_repo_key
+    from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
     from src.domains.runtime.public import node_agent_role, validate_selector_tags
-    _repo_norm = (from_repo_key(repo_key) or "").strip()
+    _repo_norm = repo_key_claim_fold((from_repo_key(repo_key) or "").strip())
     # Issue #5938：非个人组织场景的引擎绑定范围按 org_id 收紧（与场景复制清洗同尺）；
     # 个人组织 / 未提供 org 上下文不限制（宁放行不误杀）。
     _filter_org = ""
@@ -3901,6 +3901,9 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
     except Exception as _oe:
         log.warning(f"_validate_scene_engine_ids: org scope probe failed: {_oe}")
         _filter_org = ""
+    # Issue #5237：绑定集合按凭据缓存——同一凭据可绑定多个引擎，逐个引擎再查一次
+    # 等于同一组行反复读；读失败同样落缓存，同一凭据的故障只记一条日志。
+    _bound_repos: dict[int, set] = {}
     for node in nodes:
         # Issue #955：节点 id 即角色名（id 优先、tag 兜底——兼容历史仅含 tag 的纯函数调用）
         tag = node_agent_role(node)
@@ -4029,11 +4032,19 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
             _cred_id, _scope, _owner_id = row[0] or 0, row[1] or "global", row[2] or ""
             # scope=repo 时校验仓库归属
             if _scope == "repo" and _cred_id > 0:
-                _owner_norm = (from_repo_key(_owner_id) or "").strip()
-                if _owner_norm and _repo_norm and _owner_norm != _repo_norm:
+                # Issue #5237：归属 = 凭据绑定集合 ∪ 主仓库（owner_id）——收口在
+                # runtime.public.credential_repo_set_with_primary
+                # （union+读故障回退+轮级缓存的唯一实现，与列表/派发侧同口径）。
+                _own = _bound_repos.get(_cred_id)
+                if _own is None:
+                    _own = _rt_scenes.credential_repo_set_with_primary(
+                        _cred_id, _owner_id, cache=_bound_repos,
+                        log_tag="scenes.validate")
+                if _rt_scenes.repo_set_excludes(_own, _repo_norm):
                     raise HTTPException(status_code=400, detail={
                         "code": 400,
-                        "message": f"节点 {tag} 的引擎 {_eid} 属于仓库 {_owner_norm}，不是当前仓库 {_repo_norm}"})
+                        "message": f"节点 {tag} 的引擎 {_eid} 不属于当前仓库 {_repo_norm}"
+                                   f"（引擎凭据绑定：{', '.join(sorted(_own))}）"})
             # Issue #5938：非个人组织场景的引擎归属校验（org_id 语义，写侧阻止 + 提示）。
             # global 引擎（org_id 空）平台共享放行；引擎行查询失败交由存在性/能力校验兜底。
             if _filter_org:

@@ -649,6 +649,46 @@ def _redact(text, tokens):
     return result
 
 
+def _mask_prompt_arg(text: str, prompt: str) -> str:
+    """把 token 里的 prompt 正文换成「长度 + 首段」。
+
+    归一的选项值形态把 prompt 合成进单个 token（``-q=PROMPT``），prompt 只是
+    token 的一部分——按包含判定，否则正文原样进错误记录。
+    """
+    if not prompt or prompt not in text:
+        return text
+    return text.replace(prompt, f"<prompt {len(prompt)} chars: {prompt[:PROMPT_EVIDENCE_HEAD_CHARS]!r}>")
+
+
+def _argv_evidence(cmd, prompt: str, tokens) -> str:
+    """失败取证的 argv：prompt 只留首段，整体脱敏截断。
+
+    引擎启动失败时 CLI 只打印 usage，argv 是唯一能看出「prompt 被当成了选项」
+    的现场；prompt 本体不进取证，避免把任务内容写进错误记录。
+    """
+    parts = [_mask_prompt_arg(str(arg), prompt) for arg in (cmd or [])]
+    evidence = _redact(" ".join(parts), tokens)
+    return (evidence if len(evidence) <= ARGV_EVIDENCE_MAX_CHARS
+            else evidence[:ARGV_EVIDENCE_MAX_CHARS] + "…")
+
+
+def _done_evidence(done_errors, identity_errors) -> dict:
+    """wrapper done 事件的证据分列。
+
+    wrapper 自报的 exit/stderr/argv 是引擎一手证据，进 ``error_frames``；
+    「沙箱跑的是不是本次写入的那份 wrapper」是本仓的启动自检诊断，标
+    ``synthetic`` 后单列。两者同标合成会让一手失败被下游按合成诊断降权
+    （``completion_evidence`` 只把非合成帧算作真失败证据）。
+    """
+    done = [str(e) for e in (done_errors or []) if str(e or "").strip()]
+    ident = [str(e) for e in (identity_errors or []) if str(e or "").strip()]
+    return {
+        "errors": done + ident,
+        "error_frames": [{"message": e} for e in done],
+        "diagnostics": [{"message": e, "synthetic": True} for e in ident],
+    }
+
+
 def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
     """两级终止 agent 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
 
@@ -760,6 +800,34 @@ class _StderrTailBuffer:
     def text(self) -> str:
         joined = "".join(self._chunks)
         return joined[-self.max_bytes:] if len(joined) > self.max_bytes else joined
+
+
+STDERR_LOG_HEAD_CHARS = 120
+STDERR_LOG_TAIL_CHARS = 800
+# 失败取证截断：
+# ARGV_EVIDENCE_MAX_CHARS 绑定 TAIL（取证整体体积与 stderr 摘要共用口径）。
+# PROMPT_EVIDENCE_HEAD_CHARS 是「prompt 首段脱敏宽度」的**独立语义**，不绑 stderr 常量
+# （绑上去后调 stderr 截断会静默改变脱敏宽度，故独立）；数值来源 =
+# #7158 失败取证设计「能定位 prompt 被当选项即可，不进正文全文」——120 字符足以容纳
+# 首行选项语义（含前导 `-` 与换行），不取全文。沙箱副本（_ndjson_common，自包含文件
+# 不能 import 本模块）取同值，两侧等宽由
+# tests/runtime/test_issue_7158_prompt_argv.py 的守卫用例钉住。
+ARGV_EVIDENCE_MAX_CHARS = STDERR_LOG_TAIL_CHARS
+PROMPT_EVIDENCE_HEAD_CHARS = 120
+
+
+def stderr_log_excerpt(text: str, head: int = STDERR_LOG_HEAD_CHARS,
+                       tail: int = STDERR_LOG_TAIL_CHARS) -> str:
+    """失败日志保留 stderr 首尾：usage 头与真正的报错行同屏可见。
+
+    只取前 N 字符时，yargs 类引擎「Usage…」占满头部，末尾的
+    `Unknown argument: -…` 被切掉，失败归因看不到根因。超过 head+tail
+    时中间省略并标注删除量，避免日志体积无界。
+    """
+    s = text or ""
+    if len(s) <= head + tail:
+        return s
+    return f"{s[:head]}…[{len(s) - head - tail} chars omitted]…{s[-tail:]}"
 
 
 def _push_log_tail(tail: list, line: str):
@@ -2855,7 +2923,7 @@ def _run_once_terminal(_ctx, _completion_self_report=None, _diag=None, _exit_att
     # issue #416：stderr 尾巴（末尾 ≥2000B，崩溃栈在末尾），不再保头 500B
     stderr_output = _stderr_tail.text()
 
-    log.info(f"{label}{backend.name} done: exit={proc.returncode} text_len={len(full_text)} stderr={stderr_output[:120]!r}")
+    log.info(f"{label}{backend.name} done: exit={proc.returncode} text_len={len(full_text)} stderr={stderr_log_excerpt(stderr_output)!r}")
     _untrack_proc(proc)
 
     # codearts 方案E2: 杀掉 per-task codearts serve 子进程，释放内存
@@ -2922,6 +2990,8 @@ def _run_once_terminal(_ctx, _completion_self_report=None, _diag=None, _exit_att
                     + _redact("\n".join(_log_tail), _tokens))
                 log.warning(f"{label}{backend.name} abnormal exit={_exit_code} with empty stderr, "
                             f"supplemented errors from stdout tail ({len(_log_tail)} lines)")
+            # prompt 被 CLI 当成选项时 stderr 只剩 usage，argv 是唯一现场。
+            _diag(f"{backend.name} argv: {_argv_evidence(_ctx.get('_cmd') or (), _ctx.get('prompt') or '', _tokens)}")
     if _completion_self_report:
         # 自述已给出完成结论且无一手错误帧：合成诊断（rc/OOM/尾部）不成立，
         # 清空以免与完成证据冲突。
@@ -3058,6 +3128,7 @@ from src.domains.runtime.agents.sandbox.types import (
     CommandResult as _CommandResult,
     ExecHandle as _ExecHandleProtocol,
     UnsupportedCapability as _UnsupportedCapability,
+    Capability as _Capability,
 )
 
 
@@ -3670,6 +3741,10 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
     # PTY 分派——isinstance 检查能力，零引擎名 if-else
     # PTYAware 引擎声明 wrapper 文件名 + 公共模块依赖 + stdin_payload 需求 + env 注入
+    from src.domains.runtime.agents.sandbox import wrapper_identity as _wid
+    _identity_expected = None
+    _identity_reported = None
+    _identity_errors: list[str] = []
     _use_pty = (
         sandbox.supports_pty()
         and isinstance(backend, PTYAware)
@@ -3705,6 +3780,8 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 except Exception as _e:
                     log.error(f"{label}failed to read _ndjson_common.py: {_e}")
                     raise RuntimeError(f"_ndjson_common.py not found: {_e}")
+                _identity_expected = _wid.expected_identity(
+                    _wrapper_name, _wrapper_code, _common_code)
 
             # 2. 传 prompt 和 cwd 给 wrapper（通过环境变量，避免 argv 长度限制 + shell 转义）
             _safe_env["GRAPE_TASK_PROMPT"] = prompt
@@ -3743,6 +3820,20 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             })
             return
     else:
+        # commands.run 的 stdin 是空实现：prompt 交到这里就丢了，引擎随后以
+        # 「没有 message」的 CLI usage 文本 exit=1，与 wrapper 版本问题无法区分。
+        if stdin_payload and _Capability.INTERACTIVE_STDIN not in sandbox.capabilities:
+            _provider = getattr(sandbox, "provider_name", "") or "cloud sandbox"
+            _msg = (f"prompt delivery failed: {_provider} command channel has no stdin "
+                    f"({_Capability.INTERACTIVE_STDIN.value} absent), "
+                    f"{backend.name} prompt dropped before engine start")
+            log.error(f"{label}{_msg}")
+            yield ("done", {
+                "exit_code": -1, "text": "", "oc_session_id": session_id,
+                "errors": [_msg], "stderr": "",
+                "sandbox_id": getattr(sandbox, "_sandbox_id", ""),
+            })
+            return
         try:
             handle = sandbox.run_command(
                 cmd_str,
@@ -3752,14 +3843,16 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 background=True,
                 timeout=max_exec_seconds,
             )
-            # 非 PTY 路径：如果有 stdin_payload 且 handle 支持 send_stdin
-            if stdin_payload and hasattr(handle, 'send_stdin'):
+            # 非 PTY 路径：stdin 交付判据只有上面那一处能力位声明；handle 缺
+            # send_stdin 即契约缺失，异常由本函数的错误通道报出，不按属性探测放行。
+            if stdin_payload:
                 handle.send_stdin(stdin_payload)
-                if hasattr(handle, 'close_stdin'):
-                    try:
-                        handle.close_stdin()
-                    except Exception:
-                        pass  # DevBox CloseStdin 可能返回 500（file already closed），不影响功能
+                try:
+                    handle.close_stdin()
+                except Exception:
+                    # 关闭是收尾而非交付判据：DevBox CloseStdin 可能报 500
+                    # （file already closed），不影响已交付的正文。
+                    pass
         except Exception as e:
             log.error(f"{label}cloud sandbox run_command failed: {e}")
             # BUG-B 修复：不调 sandbox.__exit__——让 cloud_worker finally 统一处理 kill + exit
@@ -3942,6 +4035,19 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     yield ("step_start", item.get("sessionID", ""))
                 elif evt_type == "step_finish":
                     yield ("step_finish", item.get("tokens", 0))
+                elif evt_type == _wid.IDENTITY_EVENT:
+                    # 启动自检：沙箱实际执行的 wrapper 与公共模块是不是本次写入的那份。
+                    # 期望指纹只在本次写了这两份正文时才有，没有期望值就不判。
+                    _identity_reported = item
+                    if _identity_expected is not None:
+                        _problem = _wid.mismatch(backend.name, _identity_expected, item)
+                        if _problem:
+                            log.error(f"{label}{_problem}")
+                            _identity_errors.append(_problem)
+                        else:
+                            log.info(f"{label}wrapper identity verified: wrapper="
+                                     f"{item.get('wrapper_digest')} "
+                                     f"common={item.get('common_digest')}")
                 elif evt_type == "done":
                     # wrapper 输出的最终结果——提取 exit_code/session_id
                     _pty_done_extracted = True
@@ -3949,6 +4055,13 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     _done_stop = item.get("stop_reason", "")
                     _done_sid = item.get("session_id", "")
                     _done_errors = item.get("errors", [])
+                    if _identity_expected is not None and _identity_reported is None:
+                        # 未上报身份 = 沙箱执行的是不认识该协议的旧版 wrapper：
+                        # worker 发布未覆盖本次修法，任务才会以 usage 文本失败。
+                        _problem = _wid.mismatch(backend.name, _identity_expected, None)
+                        log.error(f"{label}{_problem}")
+                        _identity_errors.append(_problem)
+                    _evidence_fields = _done_evidence(_done_errors, _identity_errors)
                     # 如果有 collected_text，用 collected_text 作为 final_text
                     final_text = _redact_text("".join(collected_text))
                     _refresh_stop.set()
@@ -3960,7 +4073,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                         "exit_code": _done_exit,
                         "text": final_text,
                         "oc_session_id": _done_sid or session_id,
-                        "errors": _done_errors,
+                        **_evidence_fields,
                         "stderr": "",
                         "sandbox_id": _sandbox_id,
                     })

@@ -3235,23 +3235,38 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                                    f"{_mat.get('detail') or 'binding skill unavailable'}"))
                 return out
             _rebuilt = True
-            # 2b) 与 direct/worker 同口径的一致性门禁：只接受绑定名/声明 fallback 名；
-            # 本地只剩异名/stale 缓存 → ok=False（拒绝静默跑错技能）。
+            # 2b) 一致性门禁直接消费物化入口写回 evt 的结论（direct/worker 同一判定入口）。
+            # 此处不再另起一次 verify：那样会漏传引擎原生缓存目录，绑定技能只落在引擎缓存
+            # 时就被判 not_ready，每次重派复现同一个假失败。
             try:
                 from src.domains.runtime.engine.skill_materialize import (
-                    verify_skill_execution_consistency)
-                _sv = verify_skill_execution_consistency(
-                    skill, skill_root,
-                    skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None),
-                    skill_origin=str((evt or {}).get("_skill_origin") or ""))
+                    SKILL_CONSISTENCY_KEY)
+                _sv = evt.get(SKILL_CONSISTENCY_KEY) or {}
+                if not _sv:
+                    log.warning(f"no_progress: requeue preflight skill consistency "
+                                f"verdict missing task {task_id}; degraded pass")
+                    # 物化异常未写结论时无可就地 verify——留痕任务级 errors，
+                    # 静默放行要可审计。
+                    try:
+                        from src.domains.runtime.engine.transient_retry import (
+                            _append_task_error)
+                        _append_task_error(task_id, {
+                            "code": "skill_consistency_verdict_missing",
+                            "message": "requeue preflight passed without a skill "
+                                       "consistency verdict (materialize entry "
+                                       "did not write a conclusion)",
+                        })
+                    except Exception as _ae:  # noqa: BLE001 - 留痕失败不阻断放行
+                        log.warning(f"no_progress: verdict-missing error entry "
+                                     f"write failed task {task_id}: {_ae}")
                 out["skill_source"] = _sv.get("source") or ""
-                if not _sv.get("ok"):
+                if _sv.get("ok") is False:
                     out.update(status="not_ready", missing=[".skills/" + skill],
                                detail=f"skill consistency rejected: {_sv.get('reason') or ''}")
                     return out
             except Exception as _sv_e:
                 log.warning(f"no_progress: requeue preflight skill consistency "
-                            f"verify failed task {task_id}: {_sv_e}")
+                            f"verdict read failed task {task_id}: {_sv_e}")
         missing = _assert_requeue_workspace_ready(
             ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base,
             skill_fallback=_fallback_name)

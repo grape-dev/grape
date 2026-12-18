@@ -3918,7 +3918,11 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
         except Exception as _ede:
             log.warning(f"task {tid}: engine skill dirs resolve failed: {_ede}")
         _mm = task.get("_skill_materialize_meta") or {}
-        _sv = verify_skill_execution_consistency(
+        # 一致性判定在「绑定未落盘」异常路径内含 time.sleep 有界等待（默认 3s，
+        # GRAPE_SKILL_VERIFY_WAIT_SEC 上限 30s）；本协程跑在 worker 事件循环上，
+        # 直接同步调用会让同循环任务的流式输出、心跳、日志整体停摆——等待交给线程。
+        _sv = await asyncio.to_thread(
+            verify_skill_execution_consistency,
             task.get("skill") or "", skill_dir, task.get("skill_fallback") or None,
             extra_scan_dirs=_extra_dirs,
             skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
@@ -3954,7 +3958,27 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                             log.warning(f"[skill] task {tid}: self-heal failed for '{_b}': {_hr}")
                 except Exception as _he:  # noqa: BLE001
                     log.warning(f"[skill] task {tid}: self-heal attempt raised: {_he}")
-            if not _healed:
+            if _healed:
+                # Issue #6862：自愈后重判定——来源以重物化后的事实为准，不让失败判定
+                # （ok=False）留在任务日志与拒跑诊断里。retries 仍是首次判定的等待重探
+                # 次数（自愈不是重探），不被重判覆盖。
+                _wait_retries = int(_sv.get("retries") or 0)
+                _sv = await asyncio.to_thread(
+                    verify_skill_execution_consistency,
+                    task.get("skill") or "", skill_dir, task.get("skill_fallback") or None,
+                    extra_scan_dirs=_extra_dirs,
+                    skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
+                _sv["source"] = "rematerialized"
+                _sv["retries"] = _wait_retries
+                try:
+                    await client.report_messages(tid, [build_skill_source_message(
+                        _sv.get("bound", ""), _sv.get("actual", ""), _sv.get("source", ""),
+                        ok=_sv.get("ok", True), reason=_sv.get("reason", ""),
+                        source_info=_mm.get("source") or None,
+                        drift=_mm.get("drift") or None)])
+                except Exception as _rme2:
+                    log.warning(f"task {tid}: skill source log report failed: {_rme2}")
+            if not _sv.get("ok"):
                 _err = skill_mismatch_error(_sv)
                 log.error(f"[skill] task {tid} refused to execute: {_err}")
                 try:
