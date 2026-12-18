@@ -1,4 +1,4 @@
-"""Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
+﻿"""Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
 
 import json
 
@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (require_no_session_token, require_org_member,
+from src.api.deps import (require_jwt_only, require_no_session_token, require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
@@ -943,7 +943,7 @@ def _normalize_api_key_expiry(raw: str) -> str | None:
 
 
 @router.post("/api-keys", operation_id="settings_key_create", summary="Create API key", description="Generates a grape_-prefixed API key. Plaintext is returned exactly once; the DB stores the SHA-256 hash.")
-def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_session_token)):
+def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_jwt_only)):
     """生成 grape_ 前缀 API key——明文仅返回一次，DB 存 SHA-256 hash。
 
     复用 auth_token.generate_api_token（Issue-45 方式 B 已有后端），
@@ -979,7 +979,7 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
     }
 
 @router.get("/api-keys", operation_id="settings_keys", summary="List API keys", description="Lists the current user's API keys without plaintext (name + status + timestamps only).")
-def list_api_keys(user: dict = Depends(require_no_session_token)):
+def list_api_keys(user: dict = Depends(require_jwt_only)):
     """列出当前用户的所有 API key（不含明文，仅展示名称+状态+时间）。"""
     from src.kernel.auth_sdk.auth_token import list_api_tokens, API_KEY_PREFIX, api_key_expired
 
@@ -1000,7 +1000,7 @@ def list_api_keys(user: dict = Depends(require_no_session_token)):
     return {"keys": items}
 
 @router.delete("/api-keys/{key_id}", operation_id="settings_key_delete", summary="Revoke API key", description="Revokes an API key (soft delete, revoked=1); takes effect immediately and keeps audit.")
-def revoke_api_key(key_id: int, user: dict = Depends(require_no_session_token)):
+def revoke_api_key(key_id: int, user: dict = Depends(require_jwt_only)):
     """吊销 API key——软删除（revoked=1），立即失效，保审计。"""
     from src.kernel.auth_sdk.auth_token import revoke_api_token
 
