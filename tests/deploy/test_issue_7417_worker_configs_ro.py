@@ -16,13 +16,35 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPOSE = ROOT / "deploy" / "docker-compose.yml"
 ENTRYPOINT = ROOT / "deploy" / "hosted" / "entrypoint.sh"
-APP_SERVICES = ("grape-server", "grape-event-server", "grape-worker-server", "grape-insight-server")
+DOCKER_ENTRYPOINT = ROOT / "docker" / "entrypoint.sh"
+
+# 三套编排都要收口 worker 的 configs 挂载：漏一处，用该编排起服务就会重新获得
+# 可写 configs。服务名与卷源在各文件里不同，逐文件声明。
+COMPOSE_SPECS = (
+    (
+        ROOT / "deploy" / "docker-compose.yml",
+        "grape-worker-server",
+        ("grape-server", "grape-event-server", "grape-insight-server"),
+        "../configs",
+    ),
+    (
+        ROOT / "compose.yaml",
+        "worker",
+        ("mgmt", "event", "insight"),
+        "grape-configs",
+    ),
+    (
+        ROOT / "compose.dev.yaml",
+        "worker",
+        ("mgmt", "event", "insight"),
+        "grape-dev-configs",
+    ),
+)
 
 
-def _services() -> dict:
-    return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+def _services(compose: Path) -> dict:
+    return yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]
 
 
 def _configs_mount(spec: dict):
@@ -34,20 +56,34 @@ def _configs_mount(spec: dict):
     return None
 
 
-def test_only_worker_configs_mount_is_read_only():
-    services = _services()
-    mount = _configs_mount(services["grape-worker-server"])
-    assert mount is not None, "grape-worker-server 必须挂载 /app/configs（只读）"
-    assert mount[0] == "../configs"
-    assert mount[2:] == ["ro"], f"worker 的 configs 挂载必须只读，实际 {mount}"
+def test_worker_configs_mount_is_read_only_in_every_compose():
+    for compose, worker, master_side, source in COMPOSE_SPECS:
+        services = _services(compose)
+        mount = _configs_mount(services[worker])
+        assert mount is not None, f"{compose.name}: {worker} 必须挂载 /app/configs（只读）"
+        assert mount[0] == source, f"{compose.name}: configs 卷源应为 {source}，实际 {mount}"
+        assert mount[2:] == ["ro"], (
+            f"{compose.name}: worker 的 configs 挂载必须只读，实际 {mount}")
 
-    for name in APP_SERVICES:
-        if name == "grape-worker-server":
-            continue
-        other = _configs_mount(services[name])
-        assert other is not None, f"{name} 必须继续挂载 /app/configs"
-        assert "ro" not in other[2:], (
-            f"{name} 是 master 侧，configs 挂载不应转只读，实际 {other}")
+        for name in master_side:
+            other = _configs_mount(services[name])
+            assert other is not None, f"{compose.name}: {name} 必须继续挂载 /app/configs"
+            assert "ro" not in other[2:], (
+                f"{compose.name}: {name} 是 master 侧，configs 挂载不应转只读，实际 {other}")
+
+
+def test_docker_entrypoint_checks_configs_writable_only_for_mgmt():
+    """worker 的 configs 只读后，无条件的可写检查会以 exit 5 拒绝启动。"""
+    code = "\n".join(
+        line for line in DOCKER_ENTRYPOINT.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    unconditional, sep, guarded = code.partition('if [ "$ROLE" = "mgmt" ]')
+    assert sep, "docker entrypoint 需要按 mgmt 角色收口 configs 可写检查"
+    assert "/app/configs" not in unconditional, (
+        "worker 的 configs 是只读挂载，可写检查不能无条件覆盖 /app/configs")
+    assert "/app/configs" in guarded, (
+        "mgmt 仍需校验 configs 可写（server-config.json 写盘）")
 
 
 def _entrypoint_env(tmp_path: Path, **overrides) -> dict:

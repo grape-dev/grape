@@ -82,7 +82,11 @@ mkdir -p \
 # 卷属主必须是本用户。Docker 首次创建命名卷时从镜像复制属主，但已存在的卷、
 # 或由其它容器创建的卷可能是 root，此时应用写入全部失败（EACCES）。
 # 只在本用户可以改属主时处理，否则说明卷由外部管理，交给运维。
-for _d in /app/data "${HOME}/.config" "${HOME}/.cache" /app/configs; do
+# /app/configs 仅 mgmt 需要写（server-config.json）；worker 的 configs 是只读挂载
+# （Issue #7417 C5 灰度阶段一），不可写是预期状态，不能据此拒绝启动。
+_WRITABLE_DIRS=(/app/data "${HOME}/.config" "${HOME}/.cache")
+if [ "$ROLE" = "mgmt" ]; then _WRITABLE_DIRS+=(/app/configs); fi
+for _d in "${_WRITABLE_DIRS[@]}"; do
   if [ -d "$_d" ] && [ ! -w "$_d" ]; then
     echo "[entrypoint] $_d is not writable by uid $(id -u); check volume ownership" >&2
     exit 5
@@ -92,6 +96,7 @@ done
 # 对外基址写入 configs/server-config.json：应用只从该文件或 DB meta 读取，
 # 不识别环境变量。只在 mgmt 上生成——它是唯一对外提供页面与 OAuth 回调的进程；
 # 各进程共写同一文件会在卷上互相覆盖。已存在的配置保留运维的修改。
+# worker 跳过写盘（configs 只读，Issue #7417 C5 灰度阶段一）。
 if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
    && [ ! -f /app/configs/server-config.json ]; then
   _webhook="${PUBLIC_BASE_URL%/}/webhook/gitcode"

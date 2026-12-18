@@ -124,7 +124,10 @@ services:
       RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
     volumes:
       - grape-data:/app/data
-      - grape-configs:/app/configs
+      # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
+      # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
+      # entrypoint 对 worker 跳过写盘。
+      - grape-configs:/app/configs:ro
       - grape-config:/home/grape/.config
       - grape-cache:/home/grape/.cache
       - grape-local:/home/grape/.local
