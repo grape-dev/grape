@@ -282,6 +282,46 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
 """
 
 
+# ===== 事故窗口桶聚合 + 事故台账（Issue #6809）=====
+# 归 insight：db_lock 长持有采样与网关 5xx 计数只落 **10 分钟窗口桶聚合值**
+# （持锁风暴期落原始采样会把写压二次放大到正在拥塞的 DB 上）；台账以
+# 「窗口桶 + 首个命中上游」为去重键，同一事故二次命中只累计不新建。
+# 主键口径：grape_t_ 前缀 + 写入方生成的 32 位字符串 UUID（A6/A12，禁自增）。
+_OBS_INCIDENT_WINDOWS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_incident_windows (
+    id          VARCHAR(32) NOT NULL PRIMARY KEY,
+    bucket_start TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT '',      -- lock_hold | http_5xx
+    owner       TEXT NOT NULL DEFAULT '',      -- db_lock owner（lock_hold）
+    service     TEXT NOT NULL DEFAULT '',      -- 进程标签（GRAPE_PROCESS_ROLE）
+    cnt         INTEGER NOT NULL DEFAULT 0,    -- lock_hold: 样本数; http_5xx: 5xx 计数
+    p95         REAL NOT NULL DEFAULT 0,       -- 持有 p95（秒，lock_hold）
+    p99         REAL NOT NULL DEFAULT 0,       -- 持有 p99（秒，lock_hold）
+    over_cnt    INTEGER NOT NULL DEFAULT 0,    -- 持有 ≥120s 的采样数（lock_hold）
+    updated_at  TEXT DEFAULT '',
+    UNIQUE (bucket_start, kind, owner, service)
+)
+"""
+
+_OBS_INCIDENT_ISSUES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_incident_issues (
+    id             VARCHAR(32) NOT NULL PRIMARY KEY,
+    dedup_key      TEXT NOT NULL UNIQUE,       -- '{bucket_start}|{first_upstream}'
+    bucket_start   TEXT NOT NULL DEFAULT '',
+    first_upstream TEXT NOT NULL DEFAULT '',
+    http_5xx      INTEGER NOT NULL DEFAULT 0,  -- 该桶 5xx 计数
+    lock_over      INTEGER NOT NULL DEFAULT 0, -- 该桶 ≥120s 持有采样数
+    lock_p99      REAL NOT NULL DEFAULT 0,
+    event_id      INTEGER NOT NULL DEFAULT 0,  -- 对应 obs_alert_events.id
+    linked_issue  TEXT NOT NULL DEFAULT '',     -- 已覆盖该事故的 issue 链接
+    replay_count  INTEGER NOT NULL DEFAULT 0,   -- 同事故再次命中次数（只累计不新建）
+    source        TEXT NOT NULL DEFAULT 'joint', -- joint（联合告警）| fallback（6h 兜底）
+    created_at    TEXT DEFAULT '',
+    updated_at    TEXT DEFAULT ''
+)
+"""
+
+
 # ===== 仓库凭据单表（S80/D55 + D99）=====
 # 归属 insight：读写语句全在 insight public（runtime public 转发）。DDL 原在
 # src/api/db_setup.py 的迁移函数里（2026-11-15 归位），建表仍由该迁移触发，

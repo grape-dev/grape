@@ -162,6 +162,7 @@ __all__ = [
 async def start_mgmt_tasks(app) -> dict:
     """Mgmt 进程定时任务/后台循环（设计 §5.1）。返回关闭句柄字典。"""
     h = {}
+    _start_http_5xx_report_task(h)
 
     # Issue #455：对外基址未配置告警——OAuth 回调/安装命令依赖 server_base_url
     try:
@@ -556,6 +557,14 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
     except Exception as _ws:
         log.warning(f"Webhook alignment scheduler stop failed: {_ws}")
 
+    _h5 = h.get("http_5xx_report_task")
+    if _h5:
+        _h5.cancel()
+        try:
+            await asyncio.wait_for(_h5, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
 
 # ===========================================================================
 # Event 进程（grape_event_server :38081）
@@ -563,6 +572,37 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
 
 class _LegacyIMRetired(Exception):
     """legacy IM 装配已退役（引擎模式 on），非错误。"""
+
+
+def _start_http_5xx_report_task(h: dict) -> None:
+    """Issue #6809：把本进程的 5xx 计数与 db_lock 长持有采样周期上报到 insight 事故窗口表。
+
+    每个进程（mgmt / worker / event）只上报**自身**计数：三库拓扑下 insight 的告警轮
+    只在 insight 域进程里跑，其它进程若不上报，窗口桶就只剩单进程的 5xx，去重键
+    「首个命中上游」随之退化，持锁长持有也完全不入库。
+
+    本循环只做「采样本进程计数器 → 落已闭合桶」，不读台账、不触发告警；同时把
+    ``db_lock`` 看门狗采样接到 ``metric_rollup`` 的窗口累加器（注册幂等），使持锁
+    采样与本循环同一次 flush 落库。
+    """
+    try:
+        from src.domains.insight.observability import metric_rollup as _mr
+        from src.kernel import db_lock_metrics as _dlm
+
+        _dlm.register_sample_sink(_mr.record_lock_hold_sample)
+
+        async def _http_5xx_report_loop():
+            while True:
+                try:
+                    await asyncio.to_thread(_mr.sample_and_flush_http_5xx)
+                except Exception as e:
+                    log.warning(f"http 5xx report failed: {e}")
+                await asyncio.sleep(30)
+
+        h["http_5xx_report_task"] = asyncio.create_task(_http_5xx_report_loop())
+        log.info("http 5xx reporter started (30s)")
+    except Exception as e:
+        log.warning(f"http 5xx reporter start failed: {e}")
 
 
 async def start_event_tasks(app, include_sweep_events: bool = True,
@@ -574,6 +614,7 @@ async def start_event_tasks(app, include_sweep_events: bool = True,
     60s 循环，两种拓扑都由本函数启动（main 与 Event 进程各一份、跨副本单飞）。
     """
     h = {}
+    _start_http_5xx_report_task(h)
     if include_sweep_events:
         try:
             from src.domains.runtime.engine.cleanup import sweep_events_loop
@@ -638,6 +679,13 @@ async def stop_event_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
             # Issue #3580 复审：取消/超时不静默（静默 except ratchet）
             log.debug(f"webhook inbox worker shutdown: {type(_e).__name__}")
+    _h5 = h.get("http_5xx_report_task")
+    if _h5:
+        _h5.cancel()
+        try:
+            await asyncio.wait_for(_h5, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
 
 
 # ===========================================================================
@@ -668,6 +716,7 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
     悬空任务回收与表维护由单进程的合并 sweep_loop / 组合表维护负责。
     """
     h = {}
+    _start_http_5xx_report_task(h)
 
     # 本机 direct 引擎一等认领器（local-claimer-first-class-broadcast-design.md）：
     # 让本机引擎与远端 worker 同级参与广播认领（同一条 claim_by_tag 检查链）。
@@ -794,7 +843,7 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
 async def stop_worker_tasks(app, h: dict) -> None:
     """Worker 进程关闭。"""
     for _k in ("probe_task", "pipeline_advance_task", "reap_task",
-               "sweep_tasks_task", "table_maintenance_task"):
+               "sweep_tasks_task", "table_maintenance_task", "http_5xx_report_task"):
         _t = h.get(_k)
         if _t:
             _t.cancel()

@@ -40,6 +40,26 @@ SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
 AGG_MODES: Tuple[str, ...] = ("none", "rule", "period")
 
+# ---------------------------------------------------------------- 联合事故判定（Issue #6809）
+# 「全局 db_lock 长持有 + 网关多上游同时 5xx」必须同时满足才构成事故：单看 5xx
+# 会把上游自身故障（如 beta 502 专项 #6750）误归因到锁；单看锁长持有不足以证明
+# 已外显成事故。阈值固定为本单验收口径，后续迭代再配置化。
+
+JOINT_HTTP_5XX_THRESHOLD = 1000.0
+JOINT_LOCK_OVER_S = 120.0
+JOINT_LOCK_MIN_HITS = 3
+
+
+def joint_incident_hit(http_5xx: float, holds_over: float) -> bool:
+    """联合条件（AND）：5xx > 1,000/10min 且 held ≥120s 采样 ≥3 次/10min。"""
+    return (float(http_5xx or 0) > JOINT_HTTP_5XX_THRESHOLD
+            and float(holds_over or 0) >= JOINT_LOCK_MIN_HITS)
+
+
+def joint_dedup_key(bucket_start: str, first_upstream: str) -> str:
+    """事故去重键 = 10min 窗口桶 + 首个命中上游。"""
+    return f"{str(bucket_start or '')}|{str(first_upstream or '')}"
+
 
 # ---------------------------------------------------------------- 级别
 

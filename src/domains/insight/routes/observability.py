@@ -418,6 +418,72 @@ def obs_runtime_history(
     return data
 
 @router.get(
+    "/lock-hold",
+    operation_id="obs_lock_hold",
+    summary="db lock hold windows (10min buckets, p95/p99/over-threshold)",
+    description=(
+        "Lock-hold window buckets aggregated from db_lock watchdog samples (Issue #6809): "
+        "per 10-minute bucket and owner/service, sample count, hold p95/p99 (seconds) and "
+        "holds_over_threshold (samples held >= 120s). Filters: owner, service, hours. "
+        "Series is regression-consistent with the watchdog log samples of the same owner."
+    ),
+)
+def obs_lock_hold(
+    owner: str = "",
+    service: str = "",
+    hours: int = 6,
+    user: dict = Depends(require_org_member),
+):
+    from datetime import datetime, timedelta, timezone
+    from src.domains.insight.observability import metric_rollup
+    from src.domains.insight.observability.alert_policy import (
+        JOINT_LOCK_OVER_S,
+    )
+    try:
+        span = max(1, min(int(hours or 6), 24 * 40))
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=span)
+        rows = metric_rollup.lock_hold_windows(start, end, owner=owner, service=service)
+        return {"window_hours": span, "owner": owner, "service": service,
+                "threshold_hold_s": JOINT_LOCK_OVER_S,
+                "rows": rows, "total": len(rows)}
+    except Exception as e:
+        log.warning(f"obs/lock-hold failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "lock-hold failed"})
+
+
+class IncidentIssueBody(BaseModel):
+    dedup_key: str
+    issue_url: str
+
+
+@router.post(
+    "/incident-issue",
+    operation_id="obs_incident_issue_register",
+    summary="Register the issue covering an incident",
+    description=(
+        "Attach the link of the issue that already covers this incident to the incident "
+        "ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows "
+        "inside the 6h family window, so subsequent joint alerts and fallback filing reuse it "
+        "instead of prompting a duplicate issue. Unknown dedup_key returns 404."
+    ),
+)
+def obs_incident_issue_register(
+    payload: IncidentIssueBody,
+    user: dict = Depends(require_org_member),
+):
+    from src.domains.insight.observability import alerts as alerts_mod
+    try:
+        updated = alerts_mod.register_incident_issue(payload.dedup_key, payload.issue_url)
+    except Exception as e:
+        log.warning(f"obs/incident-issue failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "incident-issue failed"})
+    if not updated:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "incident not found"})
+    return {"ok": True, "dedup_key": payload.dedup_key, "updated": updated}
+
+
+@router.get(
     "/events",
     operation_id="obs_events",
     summary="Unified event view (multi-source)",
