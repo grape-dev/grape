@@ -4879,6 +4879,17 @@ async def scheduler_loop():
                     len(_overlaps))
         except Exception as _ov:
             log.warning(f"Autopilot concurrent-running sweep error: {_ov}")
+        # Issue #7435：单条在途超时巡检——非轨迹 running 超阈（默认 2h）且无在途任务时
+        # 独立告警 + 审计 + 按清扫器路径回收；单轮有界（LIMIT），失败只告警不阻断调度。
+        try:
+            from src.domains.runtime.event_store import detect_stale_running_events
+            _stale = await asyncio.to_thread(detect_stale_running_events)
+            if _stale:
+                log.warning(
+                    "Autopilot stale-running sweep: %s event(s) alerted, %s reclaimed",
+                    len(_stale), sum(1 for e in _stale if e.get("reclaimed")))
+        except Exception as _sr:
+            log.warning(f"Autopilot stale-running sweep error: {_sr}")
 
         await asyncio.sleep(_SCHEDULER_INTERVAL)
 

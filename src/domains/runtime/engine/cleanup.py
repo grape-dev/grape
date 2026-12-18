@@ -858,6 +858,26 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
 _ACTIVE_EVENT_STATUSES = ("pending", "running", "dispatched")
 
 
+def event_seqs_with_active_tasks(cursor, seqs) -> set:
+    """seqs 中仍有在途任务的集合。
+
+    「在途」= 任务仍占执行权（queued/dispatched/running），或处于 pending_self_report
+    且执行流仍活跃（``_pending_self_report_live_seqs`` 的四类时间戳 + 心跳双轨判活）。
+    事件回收（``sweep_stuck_events_once``）与单条在途超时巡检（Issue #7435）共用本
+    定义，避免「扫到的」与「判死的」两处口径分叉。
+    """
+    if not seqs:
+        return set()
+    seqs = list(seqs)
+    ph = ",".join("?" * len(seqs))
+    cursor.execute(
+        f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph}) "
+        "AND status IN ('queued','dispatched','running')", seqs)
+    live = {r[0] for r in cursor.fetchall()}
+    live |= _pending_self_report_live_seqs(cursor, seqs)
+    return live
+
+
 def _event_active(cursor, seq) -> bool:
     try:
         cursor.execute("SELECT status FROM events WHERE seq=?", (seq,))
@@ -1084,6 +1104,44 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
     return fixed
 
 
+def _recover_dead_events(dead: list) -> int:
+    """把已判定无在途任务的 running 事件回收为终态，返回回收行数。
+
+    任务已终态（completed/failed/cancelled）→ 级联到该终态（Issue #587 探活收敛，
+    保留业务结论语义）；无终态任务 → 按有无 agent_tasks 行区分「创建任务失败」与
+    「running 超时」文案。逐条精收 + 逐条降级，末段 bulk 只兜降级也失败的 seq
+    （Issue #4303：裸游标把 ``?`` 直送驱动必抛 TypeError，批量移植正是 #4303/#4350
+    修掉的形态）。
+    """
+    from datetime import datetime, timezone
+    if not dead:
+        return 0
+    ph = ",".join("?" * len(dead))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    _terminal_by_seq = {}
+    try:
+        with _sweep_cursor() as _tc:
+            _tc.execute(
+                f"SELECT event_seq, status, exit_code, id FROM agent_tasks "
+                f"WHERE event_seq IN ({ph}) AND status IN ('completed','failed','cancelled') "
+                f"ORDER BY created_at ASC", dead)
+            for _s, _st, _ec, _tid in _tc.fetchall():
+                # 同一 event_seq 多条重试任务时以最新任务为准（结论回填须限定任务 id）
+                _terminal_by_seq[_s] = (_st, _ec, _tid)
+    except Exception as _te:
+        log.warning(f"sweeper: terminal task lookup failed: {_te}")
+    fixed = _recover_stuck_events(dead, _terminal_by_seq, now_iso)
+    if fixed:
+        log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
+        for _seq in dead:
+            cancel_direct_task(_seq)
+    except Exception as e:
+        log.warning(f"sweeper: cancel_direct_task failed: {e}")
+    return fixed
+
+
 def _converge_timeline_events(no_start_minutes: int = 10) -> int:
     from datetime import datetime, timezone
     fixed = 0
@@ -1179,51 +1237,26 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         if not seqs:
             # 本轮没有别的待回收事件：已收敛的留痕事件数不能丢（只影响 cleaned 计数/日志）
             return fixed
-        ph = ",".join("?" * len(seqs))
         with _sweep_cursor() as c:
-            c.execute(
-                f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph}) "
-                "AND status IN ('queued','dispatched','running')",
-                seqs)
-            live = {r[0] for r in c.fetchall()}
-            live |= _pending_self_report_live_seqs(c, seqs)
+            live = event_seqs_with_active_tasks(c, seqs)
         dead = [s for s in seqs if s not in live]
         if dead:
-            ph2 = ",".join("?" * len(dead))
-            now_iso = now_utc.isoformat()
-            # 文案区分「创建任务失败」（_NO_TASK_TXT）与「running 超时」（_TIMEOUT_TXT）
-            # 见模块常量注释 / agent-tasks-direct-create-binding-fix-design.md §5.4。
-            # Issue #587：超时探活收敛——最近任务已终态时按任务终态映射收敛
-            # （cancelled 任务 → 事件 cancelled，不再是 failed；保留业务结论语义），
-            # 而非一律标 failed。
-            _terminal_by_seq = {}
-            try:
-                with _sweep_cursor() as _tc:
-                    _tc.execute(
-                        f"SELECT event_seq, status, exit_code, id FROM agent_tasks "
-                        f"WHERE event_seq IN ({ph2}) AND status IN ('completed','failed','cancelled') "
-                        f"ORDER BY created_at ASC", dead)
-                    for _s, _st, _ec, _tid in _tc.fetchall():
-                        # 同一 event_seq 多条重试任务时以最新任务为准（结论回填须限定任务 id）
-                        _terminal_by_seq[_s] = (_st, _ec, _tid)
-            except Exception as _te:
-                log.warning(f"sweeper: terminal task lookup failed: {_te}")
-            # Issue #4303：按 seq 逐条精收 + 逐条降级，失败不再整段回落 bulk。
-            # 合并 arch-weekly-11-ljt 时保留本实现：基线侧的批量移植把此处换回了
-            # 裸游标 + _recover_orphan_event_terminal 的旧路径（? 直送驱动必抛
-            # TypeError，正是 #4303/#4350 修掉的缺陷），本 PR 语义以逐条精收为准。
-            fixed += _recover_stuck_events(dead, _terminal_by_seq, now_iso)
-            if fixed:
-                log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
-            try:
-                from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
-                for _seq in dead:
-                    cancel_direct_task(_seq)
-            except Exception as e:
-                log.warning(f"sweeper: cancel_direct_task failed: {e}")
+            fixed += _recover_dead_events(dead)
     except Exception as e:
         log.warning(f"sweeper event recovery failed: {e}")
     return fixed
+
+
+def recover_stale_running_events(seqs) -> int:
+    """把指定 running 事件按既有清扫器路径回收为终态（Issue #7435）。
+
+    调用方（``event_store.detect_stale_running_events``）已完成「无在途任务」判定，
+    这里不再重复探测，回收一律走 ``_recover_dead_events``——与
+    ``sweep_stuck_events_once`` 同一份实现，``failure_info``/结果文案/条件 UPDATE
+    幂等口径不出现第二套。返回实际回收行数。
+    """
+    return _recover_dead_events(list(dict.fromkeys(seqs)))
+
 
 def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
     if not s:

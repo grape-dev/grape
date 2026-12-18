@@ -17,6 +17,7 @@ from src.kernel.event_payload_view import payload_view_from_json
 from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
+from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 from src.domains.runtime.agents.failure_info import (
     finalize_failure_info,
     failure_info_json,
@@ -1666,6 +1667,31 @@ _OVERLAP_AUDIT_WINDOW_SECONDS = int(
 _OVERLAP_LOOKBACK_SECONDS = int(
     (_overlap_env_mod.environ.get("GRAPE_OVERLAP_LOOKBACK_SECONDS") or "604800").strip() or 604800)
 
+# 留痕事件由 stall_observe 写入（source=system、actor=grape-runtime），status 同样是
+# running/dispatched 但没有执行载体：真实执行挂在 payload 引用的原事件上。按
+# (repo, issue, agent) 计数前必须先剔除，否则「执行事件 + 它自己的一条重派留痕」
+# 恒定判成并发重叠（现网实测 1 小时 37 条误报，把真正的 7 小时不收敛压掉了）。
+_OVERLAP_EXCLUDED_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES
+
+# 单条在途超时阈值：默认 2h（Issue #7435），env 可调参；下限防把正常在途任务判死。
+_STALE_RUNNING_SECONDS_DEFAULT = 7200
+_STALE_RUNNING_SECONDS_MIN = 300
+# 单轮扫描上限：巡检在 60s 调度循环里跑，必须有界（按 started_at 升序先捞最老的）。
+_STALE_RUNNING_SCAN_LIMIT = 200
+
+
+def stale_running_threshold_seconds() -> int:
+    """单条在途超时阈值（秒），``GRAPE_STALE_RUNNING_SECONDS`` 覆盖默认 2h。"""
+    raw = (_overlap_env_mod.environ.get("GRAPE_STALE_RUNNING_SECONDS") or "").strip()
+    value = _STALE_RUNNING_SECONDS_DEFAULT
+    if raw:
+        try:
+            value = int(float(raw))
+        except (TypeError, ValueError) as e:  # noqa: BLE001 - 坏值回落默认，不阻断巡检
+            log.debug(f"GRAPE_STALE_RUNNING_SECONDS={raw!r} invalid, "
+                      f"fallback default {_STALE_RUNNING_SECONDS_DEFAULT}s: {e}")
+    return max(value, _STALE_RUNNING_SECONDS_MIN)
+
 
 def detect_concurrent_running_overlaps(
         audit_window_seconds: int = _OVERLAP_AUDIT_WINDOW_SECONDS,
@@ -1687,6 +1713,8 @@ def detect_concurrent_running_overlaps(
     window = max(int(audit_window_seconds or 0), 1)
     cutoff = db_now_str(-window)
     lookback = db_now_str(-max(int(lookback_seconds or 0), window))
+    _tl = _OVERLAP_EXCLUDED_EVENT_TYPES
+    _tl_ph = ",".join("?" * len(_tl))
     try:
         with db_lock:
             c = db.cursor()
@@ -1694,8 +1722,9 @@ def detect_concurrent_running_overlaps(
                 "SELECT repo_key, issue_id, agent_type, COUNT(*) AS n, "
                 "MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events "
                 "WHERE status IN ('running','dispatched') AND created_at >= ? "
+                "AND event_type NOT IN (" + _tl_ph + ") "
                 "GROUP BY repo_key, issue_id, agent_type HAVING COUNT(*) > 1",
-                (lookback,))
+                (lookback, *_tl))
             # 外层逐行 fetchone（不在 db_lock 内整批 fetchall，避免 A7 bulk-scan 门禁），
             # 组内计数用**独立游标** _pc：复用同一 cursor 跑 event_skipped COUNT 会
             # 覆盖外层 GROUP BY 结果集，导致多重叠组只审计首个（QA 复审必修）。
@@ -1705,13 +1734,14 @@ def detect_concurrent_running_overlaps(
                 if not row:
                     break
                 repo_key, issue_id, agent_type, n, first_seq, last_seq = row
-                marker = f"%agent={agent_type}%"
+                marker = (f"agent={agent_type} count={int(n or 0)} "
+                          f"seqs={int(first_seq or 0)}..{int(last_seq or 0)}")
                 _pc.execute(
                     "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? AND issue_id=? "
                     "AND event_type='dispatch_overlap' "
                     "AND reason='concurrent_running_overlap' AND detail LIKE ? "
                     "AND created_at >= ?",
-                    (repo_key, issue_id or "", marker, cutoff))
+                    (repo_key, issue_id or "", f"%{marker}%", cutoff))
                 _seen = _pc.fetchone()
                 if _seen and int(_seen[0] or 0) > 0:
                     continue
@@ -1736,6 +1766,132 @@ def detect_concurrent_running_overlaps(
                                  issue_id=item["issue_id"])
         except Exception as _ae:  # noqa: BLE001
             log.warning(f"detect_concurrent_running_overlaps audit failed: {_ae}")
+    return found
+
+
+def _age_seconds_from_iso(value) -> int:
+    """UTC ISO 时刻到现在的秒数；坏值返回 0（只影响审计里的 elapsed 文案）。"""
+    from datetime import datetime, timezone
+    if not value:
+        return 0
+    try:
+        dt = datetime.fromisoformat(str(value).strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(int((datetime.now(timezone.utc) - dt).total_seconds()), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def detect_stale_running_events(
+        threshold_seconds: int | None = None,
+        audit_window_seconds: int = _OVERLAP_AUDIT_WINDOW_SECONDS,
+        lookback_seconds: int = _OVERLAP_LOOKBACK_SECONDS,
+        scan_limit: int = _STALE_RUNNING_SCAN_LIMIT) -> list:
+    """巡检单条在途超时（Issue #7435）：独立告警 + 审计 + 回收。
+
+    重叠巡检只看同组 ≥2 条，单条 running 长期不收敛在噪声里没有出口。这里按
+    ``started_at`` 超阈值且无在途任务判死：输出 ``A2A_STALE_RUNNING_ALERT``、
+    落 ``event_skipped(event_type='stale_running')`` 审计，再交 ``cleanup``
+    既有清扫器路径回收终态（不另立状态机）。
+
+    「有在途任务」的口径与 ``cleanup.sweep_stuck_events_once`` 共用
+    ``cleanup.event_seqs_with_active_tasks``，两侧判据不分叉。
+    ``started_at`` 缺失/为空的事件由清扫器「未开始」分支处理，不在这里判死：
+    ``started_at`` 是 UTC ISO，``created_at`` 是存储层墙钟，混比会错位。
+    扫描走 ``idx_events_status`` + ``created_at`` 上界 + ``LIMIT``，单轮有界。
+    返回本次新告警的事件（``reclaimed`` 为回收后该事件是否已离开 running）。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from src.api.time_utils import db_now_str
+    from src.domains.runtime.engine import cleanup as _cleanup
+
+    threshold = int(threshold_seconds or stale_running_threshold_seconds())
+    window = max(int(audit_window_seconds or 0), 1)
+    cutoff = db_now_str(-window)
+    lookback = db_now_str(-max(int(lookback_seconds or 0), threshold))
+    stale_cut = (datetime.now(timezone.utc) - timedelta(seconds=threshold)).isoformat()
+    _tl = _OVERLAP_EXCLUDED_EVENT_TYPES
+    _tl_ph = ",".join("?" * len(_tl))
+    candidates = []
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, repo_key, issue_id, agent_type, started_at FROM events "
+                "WHERE status='running' AND started_at IS NOT NULL AND started_at != '' "
+                "AND started_at < ? AND created_at >= ? "
+                "AND event_type NOT IN (" + _tl_ph + ") "
+                "ORDER BY started_at ASC LIMIT ?",
+                (stale_cut, lookback, *_tl, max(int(scan_limit or 0), 1)))
+            while True:
+                row = c.fetchone()
+                if not row:
+                    break
+                candidates.append(row)
+            if candidates:
+                live = _cleanup.event_seqs_with_active_tasks(
+                    db.cursor(), [r[0] for r in candidates])
+                dead = [r for r in candidates if r[0] not in live]
+            else:
+                dead = []
+    except Exception as e:  # noqa: BLE001 - 巡检失败不影响调度
+        log.warning(f"detect_stale_running_events query failed: {e}")
+        return []
+    if not dead:
+        return []
+    found = []
+    for seq, repo_key, issue_id, agent_type, started_at in dead:
+        marker = f"seq={seq} agent={agent_type}"
+        try:
+            with db_lock:
+                _pc = db.cursor()
+                _pc.execute(
+                    "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? AND issue_id=? "
+                    "AND event_type='stale_running' AND reason='running_stale_timeout' "
+                    "AND detail LIKE ? AND created_at >= ?",
+                    (repo_key, issue_id or "", f"%{marker}%", cutoff))
+                _seen = _pc.fetchone()
+            if _seen and int(_seen[0] or 0) > 0:
+                continue
+        except Exception as e:  # noqa: BLE001 - 去重查询失败按未审计处理（宁可多留痕）
+            log.warning(f"detect_stale_running_events dedup query failed: {e}")
+        found.append({"seq": int(seq), "repo_key": repo_key,
+                      "issue_id": issue_id or "", "agent_type": agent_type,
+                      "elapsed_seconds": _age_seconds_from_iso(started_at),
+                      "reclaimed": False})
+    if not found:
+        return []
+    try:
+        _cleanup.recover_stale_running_events([f["seq"] for f in found])
+    except Exception as e:  # noqa: BLE001 - 回收失败保留 running，下一轮重试
+        log.warning(f"detect_stale_running_events recover failed: {e}")
+    _status = {}
+    try:
+        with db_lock:
+            _sc = db.cursor()
+            _ph = ",".join("?" * len(found))
+            _sc.execute(f"SELECT seq, status FROM events WHERE seq IN ({_ph})",
+                        [f["seq"] for f in found])
+            _status = {r[0]: str(r[1] or "") for r in _sc.fetchall()}
+    except Exception as e:  # noqa: BLE001 - 回读失败只影响 reclaimed 标记
+        log.debug(f"detect_stale_running_events status reread failed: {e}")
+    for item in found:
+        item["reclaimed"] = _status.get(item["seq"], "") not in ("", "pending", "running")
+        log.warning(
+            "A2A_STALE_RUNNING_ALERT: repo=%s issue=%s agent=%s seq=%s elapsed=%ss "
+            "(single running event past threshold with no in-flight task; reclaimed=%s)",
+            item["repo_key"], item["issue_id"], item["agent_type"], item["seq"],
+            item["elapsed_seconds"], item["reclaimed"])
+        try:
+            append_skipped_event(
+                item["repo_key"], "stale_running", "running_stale_timeout",
+                (f"seq={item['seq']} agent={item['agent_type']} "
+                 f"elapsed={item['elapsed_seconds']}s"),
+                issue_id=item["issue_id"])
+        except Exception as _ae:  # noqa: BLE001
+            log.warning(f"detect_stale_running_events audit failed: {_ae}")
     return found
 
 
