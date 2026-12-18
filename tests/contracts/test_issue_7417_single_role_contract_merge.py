@@ -3,7 +3,8 @@
 deploy/Dockerfile 的单容器 CMD 是 `src.api.main:app`，托管引导以 `GRAPE_PROCESS_ROLE=single`
 标识它。`single` 不是四进程 peer：若 openapi_merge 把它当 worker/event/insight 一样只出本进程
 spec，Railway 单容器部署的对外契约会从「合并全集」缩成 main:app 自身，CLI 与前端读到的组/端点
-随之缺失。回归钉住：`single`（及无角色）走合并，四进程角色仍只出自身 spec。
+随之缺失。四进程编排把 mgmt 进程的 `GRAPE_PROCESS_ROLE` 写成 `server`，同一个合并口径必须覆盖它。
+回归钉住：`server`/`single`（及无角色/`mgmt`）走合并，其余四进程角色仍只出自身 spec。
 """
 from __future__ import annotations
 
@@ -25,8 +26,8 @@ def _install_stubs(monkeypatch):
         lambda module: {"paths": {f"/peer/{module}": {"get": {}}}})
 
 
-@pytest.mark.parametrize("role", ["", "mgmt", "single"])
-def test_single_container_role_merges_peer_contracts(monkeypatch, role):
+@pytest.mark.parametrize("role", ["", "mgmt", "server", "single"])
+def test_mgmt_roles_merge_peer_contracts(monkeypatch, role):
     from src.api import openapi_merge
 
     _install_stubs(monkeypatch)
@@ -36,17 +37,18 @@ def test_single_container_role_merges_peer_contracts(monkeypatch, role):
 
     assert "/own" in merged["paths"]
     assert "/peer/src.api.grape_event_server" in merged["paths"], (
-        "single/无角色属于单容器全集，必须合并四进程契约")
+        f"{role or '无角色'} 承载 mgmt 全集，必须合并四进程契约")
 
 
-def test_four_process_role_keeps_only_own_spec(monkeypatch):
+@pytest.mark.parametrize("role", ["worker", "event", "insight"])
+def test_four_process_role_keeps_only_own_spec(monkeypatch, role):
     from src.api import openapi_merge
 
     _install_stubs(monkeypatch)
-    monkeypatch.setattr(openapi_merge, "_ROLE", "worker")
+    monkeypatch.setattr(openapi_merge, "_ROLE", role)
 
     merged = openapi_merge.compose_contract(object())
 
     assert "/own" in merged["paths"]
     assert not any(p.startswith("/peer/") for p in merged["paths"]), (
-        "worker 等四进程角色只出本进程 spec")
+        f"{role} 等四进程角色只出本进程 spec")
