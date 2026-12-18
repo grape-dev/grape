@@ -3709,18 +3709,11 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
 def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
                         engine_name: str = "") -> dict:
     from src.domains.runtime.engine.skill_materialize import (
-        build_repull_fetch, repull_registered_skill, split_obs_reference)
+        build_repull_fetch, repull_registered_skill)
     _name = (task.get("skill") or "").strip()
     _obs_url = str(task.get("skill_obs_url") or "")
-    _obs_key = ""
-    try:
-        for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
-            _body, _key = split_obs_reference(_f)
-            if _key:
-                _obs_key = _key
-                break
-    except Exception as _fe:
-        log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
+    # 与物化路径同一取键判据：多技能载荷只认绑定技能名，不取首个键（Issue #7463）。
+    _obs_key = _select_obs_ref_key(task.get("skill_files"), _name)
     _task_id = str(task.get("id") or tid or "")
     _path = str(task.get("skill_path") or "")
     if _path and os.path.isfile(_path):

@@ -94,14 +94,6 @@ class CandidateProbe:
         }
 
 
-def _safe_uid(value) -> tuple[int, str]:
-    raw = str(value if value is not None else "").strip()
-    try:
-        return int(raw), raw
-    except (TypeError, ValueError):
-        return 0, raw
-
-
 def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
                   uid_resolver=None, explicit_set: bool = False,
                   cred_id: int | None = None,

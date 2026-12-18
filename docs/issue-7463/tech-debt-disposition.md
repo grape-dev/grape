@@ -6,9 +6,9 @@
 | # | 项 | 处置 | 落点/证据 | QA 出处 |
 |---|----|------|-----------|---------|
 | 1 | CS2-09 direct_executor 拒执行分支深嵌套 | 已修 | `direct_executor.py` 提取 `_refuse_skill_consistency`，判定体早返回 | 第 13 轮 |
-| 2 | OBS 键按 `task["skill"]` 取键 | 已修 | `agent.py` `_select_obs_ref_key` 复用 `local_claimer._obs_key_from_skill_files` | 第 13 轮 |
-| 3 | `utcnow()` DeprecationWarning | 已修 | `agent.py` 已无 `utcnow`；`direct_executor.py` 8 处改 `datetime.now(timezone.utc)` | 第 13 轮 |
-| 4 | CS2-04 成功/限速跳过不置 `cause`，另用 `throttled` | 已裁定（不适用本树） | 该口径位于 `skill_materialize.repull_registered_skill`（PR #3672）；`dev-zj` 未含重拉代码，随该 PR 合入后再落 | 第 16 轮 |
+| 2 | OBS 键按 `task["skill"]` 取键 | 已修 | `agent.py` `_select_obs_ref_key` 复用 `local_claimer._obs_key_from_skill_files`；物化、重拉（`_repull_bound_skill`）与 requeue 预检（`scheduler._requeue_workspace_preflight`）均调用该单一判据 | 第 13 轮 |
+| 3 | `utcnow()` DeprecationWarning | 已修 | `agent.py` 重拉轨迹与 `direct_executor.py` 共 9 处改 `datetime.now(timezone.utc)` | 第 13 轮 |
+| 4 | CS2-04 成功/限速跳过不置 `cause`，另用 `throttled` | 已修 | `skill_materialize.repull_registered_skill` 成功已清 `cause`；限速跳过新增 `throttled=True`（保留 `cause`/`rate_limited` 兼容既有消费侧），`agent.py` 轨迹同步携带 | 第 16 轮 |
 | 5 | F4 `_ENGINE_SCOPE_MISMATCH_ALERT_TTL` 默认 0 | 已裁定（不适用本树） | 常量与 `docs/issue-6828/pending-values.md` 只在 `feat/issue-6828`（PR #3826），`dev-zj` 无该机制；TTL=0 语义为「关闭去重、每次都告警」，非故障性空转。建议维护者按实测在 3600s 与删除机制间二选一，本单不引入未测量默认值 | 第 16 轮 |
 | 6 | CS1-17 `alert_state` 别名 | 已裁定（不适用本树） | `dev-zj` 的 `src/kernel/log_dedupe.py` 无 `alert_state`/`alert_once`（仅 `WindowDeduper`），别名不存在 | 第 17 轮 |
 | 7 | queue_starve user 档比较收敛 `norm_uid` | 已修 | `queue_starve._scope_covers` 两侧统一 `norm_uid` + `has_user_id` | 首轮分诊 |

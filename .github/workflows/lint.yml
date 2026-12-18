@@ -1343,6 +1343,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6695_skill_repull.py
 
+      - name: "OBS ref key bound-skill selection across materialize/re-pull/requeue (issue #7463)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 多技能载荷须按绑定技能名取 ``__obs_key__``——物化、重拉与 requeue 预检
+        # 任一退回「取首个键」都会拉到异名技能包并重复无效重派。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7463_tech_debt_batch.py
+
       - name: "Transient retry record attempt count write/read parity (issue #6695)"
         # #6695 改写本文件新增写读一致性守卫（写侧 attempts 与失败摘要读侧同键），
         # 未登记即 CI 零命中：写侧回退成 attempt 后摘要按记录条数回退、长重试链少计。

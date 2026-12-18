@@ -137,14 +137,36 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             log.warning(f"Exec agent: session tmpdir cleanup failed: {e}")
 
 
-def _refuse_skill_consistency(seq: int, task_id: str, agent_type: str,
+def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
                               repo_key: str, skill_name: str, verdict: dict,
                               sv_err: str) -> None:
-    """技能一致性拒绝执行的收尾：任务置 failed + 事件置 failed（Issue #887）。
+    """技能一致性拒绝执行的收尾：可重派则回队，否则任务与事件置 failed。
 
     提取自原嵌套分支（CS2-09）：拒绝决定只走这一条早返回路径，调用方不再在
-    判定体内继续展开落库与事件写入。
+    判定体内继续展开回队、落库与事件写入。
+
+    Issue #6695：注册源在、本轮工位没落地（带 ``SKILL_REPULL_CAUSE``）属派发
+    途中的错误，交另一次派发（换引擎/worker 会重新下发取包通道）；重试预算耗尽
+    或绑定非法（无原因码）才落判死，保持 #887 拒执行终态。
     """
+    try:
+        from src.domains.runtime.engine.skill_materialize import (
+            SKILL_REPULL_CAUSE as _REPULL_CAUSE)
+    except Exception:
+        # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（#887 fail-closed）。
+        _REPULL_CAUSE = ""
+    if (task_id and _REPULL_CAUSE
+            and str((verdict or {}).get("cause") or "") == _REPULL_CAUSE):
+        try:
+            from src.domains.runtime.engine.transient_retry import retry_transient_task
+            if retry_transient_task(task_id, 1, sv_err):
+                log.warning(f"Exec agent: seq={seq} skill materialize retryable "
+                            f"({_REPULL_CAUSE}); task requeued for another "
+                            f"engine/worker dispatch")
+                return
+        except Exception as _re:
+            log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
+                        f"failed: {_re}")
     log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
               f"skill consistency refused: {sv_err}")
     if task_id:
@@ -230,26 +252,9 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
         log.warning(f"Exec agent: seq={seq} skill consistency verdict missing "
                     f"(materialize degraded); degraded pass")
     if _sv_887.get("ok") is False:
-        _sv_err = _sme(_sv_887)
-        try:
-            from src.domains.runtime.engine.skill_materialize import (
-                SKILL_REPULL_CAUSE as _REPULL_CAUSE)
-        except Exception:
-            _REPULL_CAUSE = ""
-        if (task_id and _REPULL_CAUSE
-                and str(_sv_887.get("cause") or "") == _REPULL_CAUSE):
-            try:
-                from src.domains.runtime.engine.transient_retry import retry_transient_task
-                if retry_transient_task(task_id, 1, _sv_err):
-                    log.warning(f"Exec agent: seq={seq} skill materialize retryable "
-                                f"({_REPULL_CAUSE}); task requeued for another "
-                                f"engine/worker dispatch")
-                    return prompt, False
-            except Exception as _re:
-                log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
-                            f"failed: {_re}")
         _refuse_skill_consistency(
-            seq, task_id, agent_type, repo_key, skill_name, _sv_887, _sv_err)
+            seq=seq, task_id=task_id, agent_type=agent_type, repo_key=repo_key,
+            skill_name=skill_name, verdict=_sv_887, sv_err=_sme(_sv_887))
         return prompt, False
     from src.domains.runtime.engine.payload_guard import metadata_for_log as _payload_meta
     log.info(f"Exec agent: prompt built, {_payload_meta(prompt, skill=skill_name or agent_type)}")
