@@ -4654,22 +4654,16 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         log.warning(f"Pipeline subscription dispatch failed: {e}")
 
 
-def _scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
-    """issue_opened 按场景首节点启动（原 Issue #2118「组织场景入口」放开到全场景）。
-
-    issue_opened 默认路由 vod；但场景首节点可以是任意可派发角色——组织场景是
-    org_vod(tag=vod)/org_intake(tag=issue)，标准场景可能是 sre-only、qa 开头、
-    issue 开头等短链形态。首节点不是 vod 的场景，旧实现一律回落 vod，随后在
-    3.4 场景节点校验被判 not_in_scene 静默丢弃（不建事件、不建任务、卡片无提示）。
-    这里统一按场景首节点（第一个 enabled 且角色可派发的节点）起步。
+def _scene_entry_role_node(repo_key: str, evt: dict, scene_id: str = "") -> "tuple[str, dict]":
+    """场景入口角色与其节点：第一个 enabled 且角色可派发的节点。
 
     角色口径走 ``dispatchable_roles``（id 或 tag 命中 DISPATCHABLE_AGENTS 白名单），
     与 ``/api/a2a`` 接受的目标集合同源：org 节点按 tag 产出 vod/issue，标准场景
     按 id 产出 coding/qa/sre，展示用中文 tag 不参与匹配。
-    无场景/无节点/无可派发节点/解析异常返回空串（保持原 vod 回落行为）。
 
-    scene_id：调用方已等待/解析到的 Issue 场景绑定。传入时直接使用，避免
-    issue_opened 在 set_issue_scene 落库前二次查询再次落空（竞态回落 vod）。
+    返回 ``(role, node)``；无场景/无节点/无可派发节点/解析异常返回 ``("", {})``
+    （调用方据此回落 vod）。重派路径直接取返回节点自身的 skill/skill_id，避免
+    「角色由首节点决定、技能仍取 vod 兜底」的缝合任务。
     """
     try:
         from src.api.pipeline_config import get_pipeline_config
@@ -4680,10 +4674,10 @@ def _scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
         if not _scene_id:
             _rid = resolve_issue_id(evt.get("payload", {}) or {}) or evt.get("issue_id", "")
             if not _rid:
-                return ""
+                return "", {}
             _scene_id, _ = get_issue_scene(repo_key, _rid)
         if not _scene_id:
-            return ""
+            return "", {}
         _cfg = get_pipeline_config(_scene_id, repo_key=repo_key) or {}
         for _node in (_cfg.get("nodes") or []):
             if not isinstance(_node, dict):
@@ -4692,12 +4686,29 @@ def _scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
                 continue
             _roles = dispatchable_roles(_node)
             if _roles:
-                return _roles[0]
+                return _roles[0], _node
         log.info(f"scene entry role unresolved: repo={repo_key} scene={_scene_id} (fallback vod)")
-        return ""
+        return "", {}
     except Exception as e:
         log.warning(f"scene entry role resolve failed: {e}")
-        return ""
+        return "", {}
+
+
+def _scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
+    """issue_opened 按场景首节点启动（原 Issue #2118「组织场景入口」放开到全场景）。
+
+    issue_opened 默认路由 vod；但场景首节点可以是任意可派发角色——组织场景是
+    org_vod(tag=vod)/org_intake(tag=issue)，标准场景可能是 sre-only、qa 开头、
+    issue 开头等短链形态。首节点不是 vod 的场景，旧实现一律回落 vod，随后在
+    3.4 场景节点校验被判 not_in_scene 静默丢弃（不建事件、不建任务、卡片无提示）。
+    这里统一按场景首节点（第一个 enabled 且角色可派发的节点）起步。
+
+    无场景/无节点/无可派发节点/解析异常返回空串（保持原 vod 回落行为）。
+
+    scene_id：调用方已等待/解析到的 Issue 场景绑定。传入时直接使用，避免
+    issue_opened 在 set_issue_scene 落库前二次查询再次落空（竞态回落 vod）。
+    """
+    return _scene_entry_role_node(repo_key, evt, scene_id=scene_id)[0]
 
 
 def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
@@ -11503,8 +11514,12 @@ def _sync_issue_comments_to_conversation(repo_key: str, issue_number, bot_token:
 
 
 def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str,
-                                     evt: dict, runtime_id: int):
-    """智能推荐完成后，重派 VOD 任务（用匹配场景的 vod 技能）。
+                                     evt: dict, runtime_id: int) -> "str | None":
+    """智能推荐完成后，按场景入口角色重派任务（入口节点技能）。
+
+    入口角色口径同 ``_scene_entry_role``：第一个 enabled 且可派发的节点；解析失败
+    回落 vod，技能取入口节点自身 skill（``vod_skill`` 仅兜底）。返回实际派发角色，
+    早退路径返回 None。
 
     R20.29.2: 移除 repo_gitcode_token 参数（冗余，pipeline 内部通过 _get_task_repo_token 重新获取）。
     R20.29.4: redispatch 时 token 短路返回空 → 新 task 行 repo_gitcode_token=空 → agent 运行时实时获取。
@@ -11517,13 +11532,27 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     if evt.get("_bot_opened") and not _bot_full_pipeline:
         log.info(f"智能推荐完成: bot-opened issue {issue_id}, scene-only, skip redispatch (Issue #565, "
                  f"GRAPE_BOT_OPENED_FULL_PIPELINE=0)")
-        return
+        return None
     if evt.get("_bot_opened"):
         log.info(f"智能推荐完成: bot-opened issue {issue_id}, full pipeline enabled "
-                 f"(GRAPE_BOT_OPENED_FULL_PIPELINE=1), redispatch VOD")
+                 f"(GRAPE_BOT_OPENED_FULL_PIPELINE=1), redispatch entry role")
     from src.api.event_store import append_event
     from src.domains.runtime.engine.engine_select import pick_engine, engine_name
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
+
+    # 场景与入口角色先解析：重派按场景入口角色（口径同 _scene_entry_role）派发。
+    # 首节点非 vod 的短链场景（如 coding→qa）不再落成「vod 角色 + 首节点技能」的
+    # 缝合任务；入口解析失败回落 vod，保持现网（vod 首场景）行为。
+    from src.api.session_store import get_issue_scene
+    _scene_id, _scene_uid = get_issue_scene(repo_key, issue_id)
+    _scene_id = _scene_id or "default"
+    if not _scene_uid:
+        from src.domains.runtime.engine.engine_select import _repo_user_id
+        _scene_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
+    _entry_role, _entry_node = _scene_entry_role_node(repo_key, evt, scene_id=_scene_id)
+    _role = _entry_role or "vod"
+    # 入队技能取入口节点自身 skill；vod_skill 仅兜底（入口不可解析 / 节点未配 skill）。
+    _entry_skill = str((_entry_node or {}).get("skill") or "").strip() or vod_skill
 
     # 获取 Issue 标题
     _title = ""
@@ -11534,7 +11563,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     except Exception:
         pass
     if not _title:
-        _title = f"VOD redispatch: {vod_skill}"
+        _title = f"{_role} redispatch: {_entry_skill}"
 
     # 创建新 event
     _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
@@ -11544,45 +11573,37 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         title=_title,
         issue_id=issue_id,
         source="a2a",
-        agent_type="vod",
+        agent_type=_role,
         actor=_a2a_actor,
-        summary=f"智能推荐完成 → VOD ({vod_skill})",
+        summary=f"智能推荐完成 → {_role.upper()} ({_entry_skill})",
         payload={"repository": evt.get("repository", ""), "issue_number": _issue_num,
                  "account": _a2a_actor,
-                 "context": "智能推荐完成，重派 VOD 执行完整工作流"},
+                 "context": "智能推荐完成，重派执行完整工作流"},
         status="pending",
         entity_type="issue",
     )
-    log.info(f"智能推荐重派: event created, seq={seq}")
-
-    # 构建场景解析
-    from src.api.session_store import get_issue_scene
-    _scene_id, _scene_uid = get_issue_scene(repo_key, issue_id)
-    _scene_id = _scene_id or "default"
-    if not _scene_uid:
-        from src.domains.runtime.engine.engine_select import _repo_user_id
-        _scene_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
+    log.info(f"智能推荐重派: event created, seq={seq}, role={_role}")
 
     # skill 解析：判官只对显式 skill_id 放行个人档，节点绑定必须原样带过去；
     # 无 id 或行已失效才按名降级 repo→official（Issue #4040）。
     from src.domains.mgmt.public import resolve_skill_dispatch
     from src.domains.mgmt.user.db import SkillDispatchBindingError
-    _node_sid = resolve_scene_node_skill_id(repo_key, "vod", scene_id=_scene_id,
-                                            user_id=_scene_uid)
+    _node_sid = int((_entry_node or {}).get("skill_id") or 0) or resolve_scene_node_skill_id(
+        repo_key, _role, scene_id=_scene_id, user_id=_scene_uid)
     try:
-        _res = resolve_skill_dispatch(vod_skill, _node_sid, repo_key=repo_key,
+        _res = resolve_skill_dispatch(_entry_skill, _node_sid, repo_key=repo_key,
                                       user_id=_scene_uid, scene_id=_scene_id,
-                                      node_tag="vod", agent_type="vod",
+                                      node_tag=_role, agent_type=_role,
                                       allow_user=False)
     except SkillDispatchBindingError as _be:
         # 本函数在解析前已建事件；错档若继续上抛只会落调用方日志、事件悬挂 pending。
         # 把该事件收敛为可读失败，派发链才有终态可查。
         _fail_event(seq, str(_be), diag={"code": _be.error_code,
                                         "phase": "dispatch",
-                                        "target_stage": "vod"})
-        return
+                                        "target_stage": _role})
+        return None
     skill_id = int(_res.get("skill_id") or 0)
-    skill_path = _res.get("skill_path") or vod_skill
+    skill_path = _res.get("skill_path") or _entry_skill
 
     # 构建 evt 副本（_enqueue_pipeline_task 内部会构建 prompt）
     evt_copy = dict(evt)
@@ -11591,42 +11612,42 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     evt_copy["issue_id"] = issue_id
 
     # 选引擎
-    engine_id = pick_engine(repo_key, "vod", fallback_runtime_id=runtime_id or 0,
+    engine_id = pick_engine(repo_key, _role, fallback_runtime_id=runtime_id or 0,
                             scene_id=_scene_id, user_id=_scene_uid)
     if engine_id is None:
         log.warning(f"智能推荐重派: no engine available, skip")
         _fail_event(seq, "无可用引擎（engine_unavailable）")
-        return
+        return None
 
     _be = engine_name(engine_id) or "opencode"
 
     # 入队（Phase 3 #699）：direct 即时执行已移除，统一 _enqueue_pipeline_task
     # 入队（status=queued），由本机引擎 local_claimer / 远端 worker 认领执行。
     _pool_eids = ""
-    _pool_sel_vod = ""
-    _pool_src_vod = ""
+    _pool_sel_role = ""
+    _pool_src_role = ""
     # Issue #5978（复审 F5）：显式集合标记三态——None = 不表态，交给入队侧单点推导；
     # 0/1 = 门禁已判定。此处不能统一传 0 顶掉推导：本函数下游还会命中
     # engine_config 定向锁定（directed 单元素集合本应 explicit=1），传 0 会把定向集合
     # 压成广播语义（本条与 claim 侧「显式但空集合不放行」互为反面，方向须一致）。
-    _pool_exp_vod = None
+    _pool_exp_role = None
     if is_plugin_mode():
         # Issue #1208：智能推荐重派同走三分叉 gate（selector 场景落 pool_selector）
-        _gm3, _gp3, _gf3 = _scene_pool_gate(_scene_id, "vod", repo_key=repo_key, user_id=_scene_uid)
+        _gm3, _gp3, _gf3 = _scene_pool_gate(_scene_id, _role, repo_key=repo_key, user_id=_scene_uid)
         if _gf3:
             _fail_event(seq, _gf3)
-            return False
+            return None
         _pool_eids = _gp3["pool_engine_ids"]
-        _pool_sel_vod = _gp3["pool_selector"] if _gm3 == "selector" else ""
+        _pool_sel_role = _gp3["pool_selector"] if _gm3 == "selector" else ""
         # Issue #3790：门禁上抛来源显式透传（避免被推导覆盖）+ 回填事件 payload
-        from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM_VOD
-        _pool_src_vod = _gp3.get("pool_engine_source", "")
-        if _pool_src_vod == _PSM_VOD:
-            _land_scene_missing_payload(seq, repo_key, _scene_id, "vod")
+        from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM_ROLE
+        _pool_src_role = _gp3.get("pool_engine_source", "")
+        if _pool_src_role == _PSM_ROLE:
+            _land_scene_missing_payload(seq, repo_key, _scene_id, _role)
         # Issue #259：None = 场景引擎全灭（方案A，不入队）
         if _pool_eids is None:
-            _fail_scene_all_offline(seq, _scene_id, "vod", "智能推荐重派", repo_key=repo_key)
-            return False
+            _fail_scene_all_offline(seq, _scene_id, _role, "智能推荐重派", repo_key=repo_key)
+            return None
         # Issue #5978（复审 F5）：门禁产出的显式集合标记必须随池一起透传。本入口的 evt
         # 不带场景上下文，池来源会被 _resolve_pool_engine_source 推成 auto（非显式来源），
         # resolve_pool_explicit 因此回落 0 → 任务落成「runtime_id=0 +
@@ -11634,16 +11655,17 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         # 按 #5326 不认领、900s 后按广播文案判死（#5978 缺陷在该重派路径残留）。
         # 门禁是场景池语义的唯一解析口，只有 pool 分支有显式语义（selector 分支交推导）。
         if _gm3 == "pool":
-            _pool_exp_vod = _gp3.get("pool_explicit", 0)
-    _enqueue_pipeline_task(repo_key, seq, "vod", _be, vod_skill, evt_copy,
+            _pool_exp_role = _gp3.get("pool_explicit", 0)
+    _enqueue_pipeline_task(repo_key, seq, _role, _be, _entry_skill, evt_copy,
                            skill_id, skill_path, engine_id, issue_id,
                            pool_engine_ids=_pool_eids, user_id=_scene_uid,
-                           is_scene_recommend=False, pool_selector=_pool_sel_vod,
-                           pool_engine_source=_pool_src_vod,
+                           is_scene_recommend=False, pool_selector=_pool_sel_role,
+                           pool_engine_source=_pool_src_role,
                            # Issue #5978：场景上下文与显式标记一并透传（前者回填事件 payload /
                            # 兼容「门禁未标来源」推导，后者让关闭广播的引擎可认领集合内任务）
-                           scene_id=_scene_id, pool_explicit=_pool_exp_vod)
-    log.info(f"智能推荐重派: enqueued VOD task, seq={seq}, skill={vod_skill}")
+                           scene_id=_scene_id, pool_explicit=_pool_exp_role)
+    log.info(f"智能推荐重派: enqueued {_role} task, seq={seq}, skill={_entry_skill}")
+    return _role
 
 
 def _notify_scene_precheck_failure(repo_key: str, issue_id: str, problems: list,
