@@ -1085,7 +1085,7 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability log sink start failed: {e}")
 
-    # 追踪（§6.4）：启动小批量 + 后台周期回填 trace id；GET trace 路径只读不再触发回填
+    # 追踪（§6.4）：启动小批量 + 后台周期回填 trace id（GET trace 路径只读）
     try:
         from src.domains.insight.observability import trace as _obs_trace
         from src.domains.insight.observability import loops as _obs_loops
@@ -1102,7 +1102,8 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                 try:
                     from src.kernel.db_lock_metrics import background_owner
                     with background_owner("obs_trace_stamp"):
-                        n = await asyncio.to_thread(_obs_trace.stamp_missing, trigger="background")
+                        n = await asyncio.to_thread(
+                            _obs_trace.stamp_missing, trigger="background", raise_on_error=True)
                     _obs_loops.beat("obs_trace_stamp")
                     if n:
                         log.info(f"Observability trace background stamp: {n} task(s)")

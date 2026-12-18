@@ -186,6 +186,33 @@ def test_metrics_exposed_after_stamp(monkeypatch):
     assert 'grape_obs_trace_stamp_rows_total{outcome="ok",trigger="manual"}' in text
 
 
+def test_background_stamp_failure_propagates_to_loop(monkeypatch):
+    """后台循环必须看到回填失败（否则 loops.fail 不触发、告警静默）。"""
+    import src.domains.runtime.public as rp
+    import src.kernel.domain_read as domain_read
+    import src.kernel.owner_db as owner_db
+
+    class FakeLock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(owner_db, "owner_lock", lambda domain: FakeLock())
+    monkeypatch.setattr(domain_read, "runtime_lib", lambda *a, **k: None)
+    monkeypatch.setattr(rp, "trace_unstamped_tasks", lambda limit: [("t_fail1", "rk", "#1")])
+
+    def _boom(pairs):
+        raise RuntimeError("stamp write failed")
+
+    monkeypatch.setattr(rp, "stamp_task_traces_any", _boom)
+
+    with pytest.raises(RuntimeError):
+        tr.stamp_missing(trigger="background", raise_on_error=True)
+    assert tr.stamp_missing(trigger="manual") == 0, "请求/启动路径须保持吞异常、返回 0"
+
+
 def test_background_loop_registered_and_cancelled():
     from src.domains.insight.observability import loops
     from src.api import server_tasks as st
@@ -196,6 +223,7 @@ def test_background_loop_registered_and_cancelled():
     assert 'background_owner("obs_trace_stamp")' in start_src
     assert 'trigger="startup"' in start_src
     assert 'trigger="background"' in start_src
+    assert "raise_on_error=True" in start_src, "后台循环须把失败暴露给 loops.fail"
     stop_src = inspect.getsource(st.stop_insight_tasks)
     assert "obs_trace_stamp_task" in stop_src
 

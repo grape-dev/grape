@@ -8,7 +8,7 @@
 - `pipeline_trace_id = tr_<sha1(repo_key|issue_id)[:16]>` —— 同一 issue 的开发流程共享；
   没有 issue 的任务退回用自身 trace_id
 
-为什么用确定性 id + 惰性回填，而不是改三处 INSERT：`agent_tasks` 的写入点在
+为什么用确定性 id、由启动批次与后台循环分批回填，而不是改三处 INSERT：`agent_tasks` 的写入点在
 event_pipeline(×2)/runtime.service 三处，改动面大且容易漏；确定性 id 让**历史任务立刻有轨迹**
 （由启动/后台循环分批回填），新任务也自动成立。若将来要给 worker/日志透传 trace_id，
 直接用这两个函数算即可（同一 input 恒等）。
@@ -85,13 +85,16 @@ def _stamp_limit(limit: Optional[int] = None) -> int:
 
 
 def stamp_missing(limit: Optional[int] = None, trigger: str = "manual",
-                  op: str = "stamp_batch") -> int:
+                  op: str = "stamp_batch", raise_on_error: bool = False) -> int:
     """给还没 trace 的任务补上两个 id（幂等，可反复调用）。返回补齐行数。
 
     取数在 runtime 域（`agent_tasks` 归 runtime）：读走任意拓扑具名查询，写走
     `stamp_task_traces_any`；有自有 DSN 时仍先进跨域写意图队列（P3-5g 的整批语义）。
     单次只处理一批（默认 200 行，env 可调但不超过硬上限），id 在锁外计算，
     读与写各占一段短临界区，避免请求/后台线程长持全局 db_lock。
+
+    `raise_on_error=True` 让后台循环看到失败并上报 `loops.fail`；请求/启动路径保持吞异常、返回 0，
+    不改变对外契约。
     """
     import time as _time
 
@@ -138,6 +141,8 @@ def stamp_missing(limit: Optional[int] = None, trigger: str = "manual",
     except Exception as e:
         log.warning(f"obs trace stamp_missing failed: {e}")
         _tm.record_stamp_rows(trigger, "failed")
+        if raise_on_error:
+            raise
         return 0
     _tm.record_stamp_rows(trigger, "ok", done)
     return done

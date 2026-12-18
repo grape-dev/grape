@@ -1,7 +1,6 @@
 """追踪回填的锁耗时与回填行数指标。
 
-``timeline()`` 曾同步回填 trace id，请求线程持有全局 db_lock 去扫表与整批写回；
-把回填移到后台后，这里暴露两件事：
+回填由启动批次与后台循环承担（请求线程不再扫表写回）；这里暴露两件事：
 - ``grape_obs_trace_lock_hold_seconds{op}``：trace 相关锁段持锁时长，op 为
   timeline / stamp_batch / manual_stamp；看门狗上限是 5s，告警阈值 2.5s；
 - ``grape_obs_trace_stamp_rows_total{trigger,outcome}``：每次回填尝试的行数与成败，
