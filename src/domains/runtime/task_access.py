@@ -292,6 +292,12 @@ def ensure_task_user_access(task_id: str, user: dict) -> None:
     task = _load_task_read_anchors(task_id)
     if not task:
         _deny_user_access(task_id, "task_not_found")
+    if str((user or {}).get("auth_type") or "") == "api_key":
+        from src.api.deps import check_repo_access
+        _rk = str(task.get("repo_key") or "")
+        if not _rk:
+            _deny_user_access(task_id, "cross_account")
+        check_repo_access(user, _rk)
     if task_visible(task, load_user_visibility(user)):
         return
     _deny_user_access(task_id, "cross_account")
