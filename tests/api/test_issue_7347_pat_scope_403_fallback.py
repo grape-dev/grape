@@ -506,3 +506,61 @@ def test_read_retry_5xx_stays_plain_403(monkeypatch):
         rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
     assert ei.value.status_code == 403
     assert ei.value.retry_uncertain is False
+
+# ---------- ③b 备用令牌在一次调用链内只解析一次（翻页不放大） ----------
+
+def _counting_pat_token(monkeypatch, reads: dict):
+    """真的走 get_user_token_for 产出令牌，OAuth 解析次数记进 reads。"""
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_credential",
+                        lambda uid, provider, kind=None: {"token": _PAT})
+    monkeypatch.setattr("src.domains.mgmt.auth.grape_account_db._has_refresh_token",
+                        lambda uid, provider: False)
+
+    def _oauth(username, provider):
+        reads["n"] += 1
+        return _OAUTH
+
+    monkeypatch.setattr(deps, "_get_oauth_token_from_identity", _oauth)
+    return deps.get_user_token_for("fatiaolanlan", user_id="58b329b2", provider="gitcode")
+
+
+def test_pat_fallback_lookup_is_memoized_within_one_token(monkeypatch):
+    """同一令牌对象多次取备用令牌，只解析一次：翻页时不会每页查一次库。"""
+    reads = {"n": 0}
+    tok = _counting_pat_token(monkeypatch, reads)
+    assert tok.pat_fallback() == _OAUTH
+    assert tok.pat_fallback() == _OAUTH
+    assert tok.pat_fallback() == _OAUTH
+    assert reads["n"] == 1
+
+
+def test_paged_reads_make_one_fallback_lookup(monkeypatch):
+    """一次全量翻页（3 页，每页 403→200）只解析一次备用令牌，上游仍是 6 次出站。"""
+    reads = {"n": 0}
+    tok = _counting_pat_token(monkeypatch, reads)
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})] * 3)
+    monkeypatch.setattr(rm, "_requests", fake)
+
+    for _ in range(3):
+        assert rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments",
+                       tok) == {"ok": 1}
+    assert len(fake.calls) == 6
+    assert reads["n"] == 1
+
+
+def test_pat_fallback_lookup_failure_is_not_memoized(monkeypatch):
+    """解析失败不记忆：下一次请求仍会重新尝试，不把一次瞬时故障变成整轮静默失效。"""
+    reads = {"n": 0}
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_credential",
+                        lambda uid, provider, kind=None: {"token": _PAT})
+
+    def _boom(username, provider):
+        reads["n"] += 1
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(deps, "_get_oauth_token_from_identity", _boom)
+    tok = deps.get_user_token_for("bob", user_id="7", provider="gitcode")
+    assert tok.pat_fallback() == ""
+    assert tok.pat_fallback() == ""
+    assert reads["n"] == 2
+

@@ -1059,14 +1059,25 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
                 # Issue #7347：PAT 是显式意图但不是「更多权限」——同一用户的 OAuth 令牌可能
                 # 才是有仓库作用域的那条。把 OAuth 作为备用令牌随 token 传下去（惰性读取，
                 # 仅上游 403 时取），由最底层 HTTP 重试一次；此处不改解析优先级。
+                #
+                # 解析结果在闭包里记忆一次：一次逻辑读（如评论区全量翻页）由多次上游请求组成，
+                # 回落在最底层 HTTP 层触发，不记忆就是每页都查一次库、临近过期时每页都打一次
+                # 刷新接口，翻页越多放大越厉害。备用令牌在一次调用链内不会变（user_id +
+                # provider 固定），因此记忆与「每次重新解析」等价，只是不重复付费。
+                _fallback_memo: list[str] = []
+
                 def _pat_403_fallback(_u=user_id, _n=username, _p=provider, _own=_pat):
+                    if _fallback_memo:
+                        return _fallback_memo[0]
                     try:
                         _alt = str(_resolve_oauth_token(_n, _u, _p) or "")
                     except Exception as _fe:
                         log.warning(f"get_user_token_for: PAT 403 fallback lookup failed "
                                     f"(user={_u}, provider={_p}): {_fe}")
-                        return ""
-                    return "" if not _alt or _alt == _own else _alt
+                        return ""     # 失败不记忆：下一次上层请求重新尝试
+                    _alt = "" if not _alt or _alt == _own else _alt
+                    _fallback_memo.append(_alt)
+                    return _alt
 
                 return UserToken(_pat, credential_kind="pat",
                                  pat_fallback=_pat_403_fallback, identifier=username,
