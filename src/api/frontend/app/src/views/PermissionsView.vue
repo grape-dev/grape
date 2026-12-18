@@ -343,6 +343,8 @@ const orgVerifyRepo = ref('')
 const orgVerifyResult = ref('')
 
 const keyId = ref('')
+const preselectKey = ref('')
+const preselectMember = ref('')
 const keyRows = ref([])
 const keyOrgRepos = ref({})
 let keyRowSeq = 0
@@ -530,7 +532,22 @@ async function loadOrg() {
   repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   tokens.value = tk.items || []
   await loadKeyScopes(tokens.value)
+  if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
+    keyId.value = String(preselectKey.value)
+    setTab('personal')
+  }
+  if (preselectMember.value && members.value.some((m) => String(m.user_id) === String(preselectMember.value))) {
+    grantMember.value = String(preselectMember.value)
+    setTab('org')
+  }
   if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
+  if (keyId.value && preselectKey.value) await loadKeySelection()
+  preselectKey.value = ''
+  preselectMember.value = ''
+  try {
+    localStorage.removeItem('permission_preselect_key')
+    localStorage.removeItem('permission_preselect_member')
+  } catch (e) { /* ignore */ }
   if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
   if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
   if (canRole.value) roles.value = (await call('GET', '/authz/roles' + q)).items || []
@@ -833,6 +850,8 @@ async function refreshAccess() {
 }
 onMounted(async () => {
   try {
+    preselectKey.value = localStorage.getItem('permission_preselect_key') || ''
+    preselectMember.value = localStorage.getItem('permission_preselect_member') || ''
     const el = document.getElementById('pageTitle')
     if (el) el.textContent = '权限设置'
     const r = await call('GET', '/orgs')

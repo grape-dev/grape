@@ -978,7 +978,9 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_jwt_only
         "key": result["token"],       # 明文——仅此一次返回
         "name": name,
         "valid_until": valid_until,
-        "message": "API Key 已生成，明文仅展示此次，请立即保存",
+        "subject_ref": f"key:{result['id']}",
+        "permission_status": "ungranted",
+        "message": "API Key 已生成，明文仅展示此次，请立即保存并配置权限",
     }
 
 @router.get("/api-keys", operation_id="settings_keys", summary="List API keys", description="Lists the current user's API keys without plaintext (name + status + timestamps only).")
@@ -991,6 +993,16 @@ def list_api_keys(user: dict = Depends(require_jwt_only)):
     for t in tokens:
         valid_until = t.get("valid_until") or None
         status = "permanent" if not valid_until else ("expired" if api_key_expired(valid_until) else "active")
+        grant_count = 0
+        granted_scopes: list[str] = []
+        try:
+            from src.api import authz_local
+            binds = authz_local.list_bindings(subject_ref=f"key:{t['id']}")
+            active = [b for b in binds if (b.get("status") or "") == "active"]
+            grant_count = len(active)
+            granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
+        except Exception as exc:  # noqa: BLE001 - 状态展示失败不阻断密钥列表
+            log.warning(f"api key grant status lookup failed: id={t.get('id')} err={exc}")
         items.append({
             "id": t["id"],
             "name": t["name"],
@@ -999,6 +1011,9 @@ def list_api_keys(user: dict = Depends(require_jwt_only)):
             "last_used_at": normalize_event_time(t.get("last_used_at")) if t.get("last_used_at") else None,
             "valid_until": normalize_event_time(valid_until) if valid_until else None,
             "status": status,
+            "grant_count": grant_count,
+            "granted_scopes": granted_scopes,
+            "permission_status": "granted" if grant_count else "ungranted",
         })
     return {"keys": items}
 

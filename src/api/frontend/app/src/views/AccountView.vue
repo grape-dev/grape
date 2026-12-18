@@ -415,6 +415,15 @@
                   {{ k.status === 'permanent' ? t('validity_forever') : fmtKeyTime(k.valid_until) }}
                   <span v-if="k.status === 'expired'" class="ac__keyexpired">{{ t('expired') }}</span>
                 </div>
+                <div class="ac__keyperm">
+                  <template v-if="k.permission_status === 'ungranted'">
+                    <span class="ac__keyperm-warn">{{ t('permission_key_ungranted') }}</span>
+                    <a class="ac__keyperm-link" @click="configureKey(k)">{{ t('permission_configure') }}</a>
+                  </template>
+                  <span v-else class="ac__keyperm-ok">
+                    {{ t('permission_key_granted', { count: k.grant_count || 0 }) }}
+                  </span>
+                </div>
               </div>
               <button class="bt bt-s bt-r ac__revoke-btn" @click="revokeApiKey(k)">
                 {{ t('revoke') }}
@@ -501,6 +510,9 @@
           </div>
           <div class="ac__modal-btns">
             <button class="bt bt-p" @click="copyApiKey(apiKeyModal.key)">{{ t('copy') }}</button>
+            <button v-if="apiKeyModal.id" class="bt bt-s" @click="configureApiKeyPermissions">
+              {{ t('permission_configure') }}
+            </button>
             <button class="bt bt-o" @click="apiKeyModal.open = false">{{ t('close') }}</button>
           </div>
         </div>
@@ -2106,7 +2118,7 @@ function selectLang(l) {
 // ── apikeys ──
 const apiKeys = ref([])
 const newKeyValidity = ref('today')
-const apiKeyModal = reactive({ open: false, key: '' })
+const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
 function apiKeyValidUntil() {
   const value = newKeyValidity.value
   if (value === 'forever') return ''
@@ -2132,6 +2144,9 @@ function showCreateApiKey() {
       G.API.post('/settings/api-keys', { name: name, valid_until: apiKeyValidUntil() })
         .then(function (d) {
           apiKeyModal.key = d.plaintext || d.key || ''
+          apiKeyModal.id = d.id || ''
+          apiKeyModal.name = d.name || name
+          apiKeyModal.subject_ref = d.subject_ref || (d.id ? 'key:' + d.id : '')
           apiKeyModal.open = true
           loadApiKeys()
         })
@@ -2335,6 +2350,17 @@ function loadTab() {
 }
 function openPermissionSettings() {
   G.app.nav('permissions', 'personal')
+}
+function configureKey(k) {
+  if (!k || !k.id) return
+  try {
+    localStorage.setItem('permission_preselect_key', String(k.id))
+  } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'personal')
+}
+function configureApiKeyPermissions() {
+  configureKey({ id: apiKeyModal.id })
+  apiKeyModal.open = false
 }
 const myPermissions = ref([])
 const myPermissionGroups = computed(function () {
@@ -2844,6 +2870,22 @@ onMounted(function () {
   font-size: 10px;
   color: var(--t3);
   margin-top: 2px;
+}
+.ac__keyperm {
+  font-size: 10px;
+  margin-top: 4px;
+}
+.ac__keyperm-warn {
+  color: var(--warn, #b26a00);
+}
+.ac__keyperm-ok {
+  color: var(--t3);
+}
+.ac__keyperm-link {
+  margin-left: 6px;
+  color: var(--p);
+  cursor: pointer;
+  text-decoration: underline;
 }
 .ac__revoke-btn {
   color: var(--r);

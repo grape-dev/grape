@@ -63,6 +63,13 @@
     "repos_empty": "暂无关联仓库",
     "members_title": "成员",
     "add_member": "+ 添加成员",
+    "member_setup": {
+      "title": "成员已添加",
+      "body": "{name} 已加入组织，当前角色为 {role}。",
+      "hint": "member 角色默认只读，不能写入仓库。如需仓库写权限，请继续配置仓库角色或自定义角色。",
+      "later": "稍后",
+      "configure": "配置权限"
+    },
     "switch_to": "切换到此组织",
     "delete_org": "删除组织",
     "edit_org": "编辑组织",

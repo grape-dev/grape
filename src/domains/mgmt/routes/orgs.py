@@ -717,7 +717,14 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
     except Exception as exc:  # noqa: BLE001 - auth 写入失败必须回滚成员，不能留半条数据
         remove_org_member(org_id, target_uid)
         raise _error(503, "AUTHZ_UNAVAILABLE", str(exc)[:200]) from exc
-    return {"ok": True, "role": role, "additional_roles": granted}
+    return {
+        "ok": True,
+        "user_id": target_uid,
+        "subject_ref": f"grape:{target_uid}",
+        "role": role,
+        "additional_roles": granted,
+        "permission_status": "role_only" if role == "member" and not granted else "granted",
+    }
 
 
 @router.patch("/{org_id}/members/{user_id}", operation_id="orgs_members_update", summary="Update member role")

@@ -372,6 +372,14 @@
             </div>
             <span :class="['org__role', `role-${m.role}`]">{{ roleName(m.role) }}</span>
             <AGButton
+              v-if="canPermissionSettings && !detail.is_personal"
+              variant="plain"
+              size="sm"
+              @click="openMemberPermissions(m.user_id)"
+            >
+              权限
+            </AGButton>
+            <AGButton
               v-if="detail && detail.role === 'owner' && !detail.is_personal && m.role !== 'owner'"
               variant="plain"
               size="sm"
@@ -672,7 +680,17 @@
       </template>
     </AGModal>
 
-    <!-- 编辑组织弹窗 -->
+    <!-- 添加成员后的权限引导 -->
+    <AGModal :open="memberSetup.open" :title="t('member_setup.title')" @close="memberSetup.open = false">
+      <p class="tx t2">
+        {{ t('member_setup.body', { name: memberSetup.username, role: roleName(memberSetup.role) }) }}
+        <template v-if="memberSetup.role === 'member'">{{ t('member_setup.hint') }}</template>
+      </p>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="memberSetup.open = false">{{ t('member_setup.later') }}</AGButton>
+        <AGButton size="sm" @click="configureNewMemberPermissions">{{ t('member_setup.configure') }}</AGButton>
+      </template>
+    </AGModal>
     <AGModal :open="showEdit" :title="t('detail.edit_org') || '编辑组织'" @close="showEdit = false">
       <div class="org__form">
         <AGInput v-model="editForm.name" :label="t('create.name_label') || '名称'" />
@@ -1055,6 +1073,19 @@ function openPermissionSettings() {
   try { G.window.localStorage.setItem('current_org_id', String(detailId.value)) } catch (e) { /* ignore */ }
   G.app.nav('permissions', 'org')
 }
+function openMemberPermissions(userId) {
+  if (!userId) return
+  try {
+    G.window.localStorage.setItem('current_org_id', String(detailId.value || ''))
+    G.window.localStorage.setItem('permission_preselect_member', String(userId))
+  } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'org')
+}
+function configureNewMemberPermissions() {
+  const userId = memberSetup.userId
+  memberSetup.open = false
+  openMemberPermissions(userId)
+}
 const canRemoveMember = computed(() => orgAccess.value['org.member.remove'] === VISIBLE)
 const canEditOrg = computed(() => orgAccess.value['org.settings.write'] === VISIBLE)
 const canDeleteOrg = computed(() => orgAccess.value['org.settings.delete'] === VISIBLE)
@@ -1186,6 +1217,7 @@ const detailLoading = ref(false)
 const detailError = ref('')
 const showCreate = ref(false)
 const showAddMember = ref(false)
+const memberSetup = reactive({ open: false, username: '', userId: '', role: 'member' })
 const showEdit = ref(false)
 const creating = ref(false)
 const addingMember = ref(false)
@@ -2505,9 +2537,13 @@ function addMember() {
     role: addMemberForm.role,
     additional_roles: addMemberForm.additional_roles || [],
   })
-    .then(function () {
+    .then(function (d) {
       showAddMember.value = false
       addingMember.value = false
+      memberSetup.username = username
+      memberSetup.userId = (d && d.user_id) || ''
+      memberSetup.role = (d && d.role) || addMemberForm.role
+      memberSetup.open = !!memberSetup.userId
       G.app.showToast(t('add_member.success'))
       loadDetail(detailId.value)
     })

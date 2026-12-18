@@ -63,6 +63,13 @@
     "repos_empty": "No linked repositories",
     "members_title": "Members",
     "add_member": "+ Add Member",
+    "member_setup": {
+      "title": "Member added",
+      "body": "{name} has been added as {role}.",
+      "hint": "The member role is read-only by default and cannot write to repositories. To allow writes, configure a repository role or custom role.",
+      "later": "Later",
+      "configure": "Configure permissions"
+    },
     "switch_to": "Switch to this organization",
     "delete_org": "Delete Organization",
     "edit_org": "Edit Organization",
