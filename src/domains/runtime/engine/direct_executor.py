@@ -1368,7 +1368,8 @@ if (_delivery_ctx or _pr_num) else "",
                                 if _vod_node:
                                     _vod_skill = _vod_node.get("skill", "vod")
                                     _role = _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, evt, runtime_id)
-                                    log.info(f"智能推荐完成: redispatch role={_role or 'vod'} for {issue_id}")
+                                    if _role:
+                                        log.info(f"智能推荐完成: redispatch role={_role} for {issue_id}")
                                 else:
                                     log.warning(f"智能推荐完成: no vod node for scene={_rec_scene}, skip redispatch")
                             else:

@@ -11514,7 +11514,7 @@ def _sync_issue_comments_to_conversation(repo_key: str, issue_number, bot_token:
 
 
 def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str,
-                                     evt: dict, runtime_id: int):
+                                     evt: dict, runtime_id: int) -> "str | None":
     """智能推荐完成后，按场景入口角色重派任务（入口节点技能）。
 
     入口角色口径同 ``_scene_entry_role``：第一个 enabled 且可派发的节点；解析失败
@@ -11636,7 +11636,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         _gm3, _gp3, _gf3 = _scene_pool_gate(_scene_id, _role, repo_key=repo_key, user_id=_scene_uid)
         if _gf3:
             _fail_event(seq, _gf3)
-            return False
+            return None
         _pool_eids = _gp3["pool_engine_ids"]
         _pool_sel_role = _gp3["pool_selector"] if _gm3 == "selector" else ""
         # Issue #3790：门禁上抛来源显式透传（避免被推导覆盖）+ 回填事件 payload
@@ -11647,7 +11647,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         # Issue #259：None = 场景引擎全灭（方案A，不入队）
         if _pool_eids is None:
             _fail_scene_all_offline(seq, _scene_id, _role, "智能推荐重派", repo_key=repo_key)
-            return False
+            return None
         # Issue #5978（复审 F5）：门禁产出的显式集合标记必须随池一起透传。本入口的 evt
         # 不带场景上下文，池来源会被 _resolve_pool_engine_source 推成 auto（非显式来源），
         # resolve_pool_explicit 因此回落 0 → 任务落成「runtime_id=0 +

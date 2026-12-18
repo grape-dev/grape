@@ -11172,7 +11172,8 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
         pass
     from src.domains.runtime.pipeline.event_pipeline import _redispatch_vod_after_recommend
     _role = _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, _evt, _runtime_id)
-    log.info(f"VOD recommend: redispatch role={_role or 'vod'} for {issue_id}")
+    if _role:
+        log.info(f"VOD recommend: redispatch role={_role} for {issue_id}")
 
 
 def _fetch_issue_comments(repo_key: str, repo: str, issue_num: str, token: str) -> list:
