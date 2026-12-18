@@ -149,6 +149,21 @@ def test_repull_is_rate_limited(tmp_path):
     assert len(calls) == 1
 
 
+def test_repull_env_out_of_range_falls_back_to_default(monkeypatch):
+    # 登记口径是「缺省/非法/<1 回落默认值」：0 与负数不得夹到 1，否则运维按
+    # 文档设 0 会拿到 1s 窗口/1 次额度，限速静默退化且看不出是配置错。
+    monkeypatch.setenv(sm.REPULL_MAX_ENV, "0")
+    monkeypatch.setenv(sm.REPULL_WINDOW_ENV, "-5")
+    assert sm._repull_int_env(sm.REPULL_MAX_ENV, sm._REPULL_MAX_DEFAULT) == sm._REPULL_MAX_DEFAULT
+    assert sm._repull_int_env(sm.REPULL_WINDOW_ENV, sm._REPULL_WINDOW_DEFAULT) == sm._REPULL_WINDOW_DEFAULT
+
+    monkeypatch.setenv(sm.REPULL_MAX_ENV, "not-a-number")
+    assert sm._repull_int_env(sm.REPULL_MAX_ENV, sm._REPULL_MAX_DEFAULT) == sm._REPULL_MAX_DEFAULT
+
+    monkeypatch.setenv(sm.REPULL_WINDOW_ENV, " 60 ")
+    assert sm._repull_int_env(sm.REPULL_WINDOW_ENV, sm._REPULL_WINDOW_DEFAULT) == 60
+
+
 def test_successful_repull_carries_no_dispatch_cause(tmp_path):
     # 落了地就不该留可重派原因码：否则复检若仍不通过，会被当瞬时错误反复重派
     skill_dir = str(tmp_path / ".skills")

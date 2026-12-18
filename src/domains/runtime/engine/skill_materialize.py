@@ -353,10 +353,19 @@ _repull_guard = threading.Lock()
 _repull_history: dict = {}
 
 def _repull_int_env(name: str, default: int) -> int:
+    """读限速 env 整数：缺省/空白/非法/小于 1 一律回落 ``default``。
+
+    小于 1 的额度或窗口没有可用语义（0 次额度=永远限速，0 秒窗口=任何时间戳
+    都已过期），把它夹到 1 只会让配置错误变成静默退化的限速，因此按默认口径跑。
+    """
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
     try:
-        return max(1, int(os.environ.get(name, "") or default))
+        value = int(str(raw).strip())
     except (TypeError, ValueError):
         return default
+    return value if value >= 1 else default
 
 def _repull_take_window(skill_name: str, now: float) -> tuple:
     """占用一次窗口配额，返回 ``(allowed, used, cap)``（used 含本次）。
