@@ -22,6 +22,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_LOG_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
+    _OBS_BROKER_CTRL_DDL,
 )
 
 # 埋点域（insight）：DDL 常量放在 track 子模块，归属本域
@@ -752,6 +753,12 @@ _NEW_TABLES.extend([
 # 补齐（_NEW_TABLES 只在新装库首跑，与 grape_t_obs_webhook_rejects 同理）。
 _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
+])
+
+# llm-broker 控制面调用审计（阶段 1 加固）：新装库在这里首跑建表，
+# 存量库由注册式迁移补（broker_ctrl_audit.MIGRATION_VERSION，DDL 住属主域 insight/schema_ddl.py）。
+_NEW_TABLES.extend([
+    ("grape_t_obs_broker_ctrl", _OBS_BROKER_CTRL_DDL),
 ])
 
 # 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
@@ -9452,7 +9459,6 @@ def _fn_agent_runtimes_desired_plugins_1089() -> None:
             db.execute("ALTER TABLE agent_runtimes ADD COLUMN desired_plugins TEXT DEFAULT '[]'")
         db.commit()
 
-# ==============================================================
 # ===== Issue #646: engine_uid / credential_uid 稳定键迁移 ============
 # 设计依据 Spec v3（Issue #646 评论）：UUIDv5 自然键派生（幂等防漂移）/
 # UUIDv4 凭据键（名可变）/ 五阶段在线迁移中的前三阶段（加列→回填→FK）。
@@ -15407,3 +15413,76 @@ register_migration(
     fn=_fn_create_org_context_snapshot_file_table,
     post_check=_postcheck_org_context_snapshot_file_table,
 )
+
+# ===== llm-broker 契约 §7 v1：obs_llm_usage broker 计量列（版本号见 _LUC_MIG.MIGRATION_VERSION）=====
+# 数据面 meter 网络事实列（domain/status/upstream_ms/stream_bytes/client_aborted），
+# 引擎行 NULL、broker 行（source=llm_broker）填充。补列 SQL 住属主域 insight/
+# migrations，这里只做登记接线（broadcast_enabled_column 同款模式）。
+from src.domains.insight.migrations.llm_usage_broker_columns import (  # noqa: E402
+    MIGRATION as _M_LLM_USAGE_BROKER_COLS,
+)
+register_migration(**_M_LLM_USAGE_BROKER_COLS)
+
+# ===== llm-broker 控制面调用审计表（版本号见 _BCA_MIG.MIGRATION_VERSION，阶段 1 加固）=====
+# 表归 insight 域（DDL 在 src/domains/insight/schema_ddl.py::_OBS_BROKER_CTRL_DDL），
+# 建表/索引实现在 insight/observability/broker_ctrl_audit.py；这里只做登记接线
+# （存量库不跑 _create_tables，必须注册式迁移自己建才盖得上章）。
+# 新装库由 _NEW_TABLES 首跑覆盖，存量库由本迁移补。
+from src.domains.insight.observability.broker_ctrl_audit import (  # noqa: E402
+    MIGRATION as _M_LLM_BROKER_CTRL_AUDIT,
+)
+register_migration(**_M_LLM_BROKER_CTRL_AUDIT)
+
+# ===== llm-broker 形态配置单行表（版本号见注册处，阶段 1 P4）=====
+# 表归 runtime 域（DDL/读写实现住 src/domains/runtime/llm_broker_settings.py）。
+# 迁移建表并种入默认行（mode=embedded）——「表在而行空」会被签票链 fail-closed
+# 拒签，所以存量库必须靠这条种行，缺行即不盖章。
+from src.domains.runtime.llm_broker_settings import (  # noqa: E402
+    ensure_table as _fn_llm_broker_settings_ensure,
+    verify_table as _post_llm_broker_settings_verify,
+    DDL as _LLM_BROKER_SETTINGS_DDL,
+)
+register_migration(
+    version="202612170005",
+    name="llm-broker-settings-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_settings_ensure,
+    post_check=_post_llm_broker_settings_verify,
+)
+# dataplane_path 列：票面前缀进 DB（双前缀共存切换；空值回落默认 /llm-gw）。
+from src.domains.runtime.llm_broker_settings import (  # noqa: E402
+    ensure_path_column as _fn_llm_broker_path_ensure,
+    verify_path_column as _post_llm_broker_path_verify,
+)
+register_migration(
+    version="202612170006",
+    name="llm-broker-dataplane-path-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_path_ensure,
+    post_check=_post_llm_broker_path_verify,
+)
+# dataplane_probe 列删除：随 /_internal/info 探测链下线，代码已零读写，死列清掉。
+from src.domains.runtime.llm_broker_settings import (  # noqa: E402
+    drop_probe_column as _fn_llm_broker_probe_drop,
+    verify_probe_column_dropped as _post_llm_broker_probe_drop_verify,
+)
+register_migration(
+    version="202612170007",
+    name="llm-broker-dataplane-probe-column-drop",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_probe_drop,
+    post_check=_post_llm_broker_probe_drop_verify,
+)
+# 失效名单表（阶段 3 C3）：吊销判据从票行存在性换名单行存在性。
+from src.domains.runtime.llm_broker_revocations import (  # noqa: E402
+    MIGRATION as _M_LLM_BROKER_REVOCATIONS,
+)
+register_migration(**_M_LLM_BROKER_REVOCATIONS)
+_NEW_TABLES.extend([
+    ("grape_t_llm_broker_settings", _LLM_BROKER_SETTINGS_DDL),
+])
+from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
+_NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))

@@ -45,6 +45,7 @@ EVENT_TYPES = frozenset({
     "admin_whitelist_deleted",     # admin 删除登录白名单
     "admin_whitelist_toggled",     # admin 切换白名单开关
     "admin_login_failed",          # admin 登录失败
+    "llm_broker_mode_change",      # LLM broker 形态切换（embedded/external/off，阶段 1 P4）
     "admin_signup_whitelist_added",   # admin 添加注册白名单
     "admin_signup_whitelist_deleted", # admin 删除注册白名单
     "admin_allow_signup_toggled",     # admin 切换开放注册开关

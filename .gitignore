@@ -220,6 +220,8 @@ build/
 !.env.example
 !.env.docker.example
 !configs/*.env.example
+# llm-broker 数据面 env（systemd EnvironmentFile）：含 GRAPE_LLM_TOKEN_SECRET
+deploy/llm_broker.env
 
 # 运维快照：含内部库/视图真实名称，不入公开仓库
 docs/weekly-11/view-allowlist.txt
