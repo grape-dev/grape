@@ -10462,10 +10462,11 @@ def get_prompt_context(repo_key: str) -> str:
     return f"\n\n[Event History]\n{summary}\n"
 
 
-def _direct_repull_skill(skill_dir: str, skill_name: str, meta: dict, mat: dict) -> dict:
+def _direct_repull_skill(skill_dir: str, skill_name: str, *,
+                         evidence: dict, materialize_result: dict) -> dict:
     """direct 侧按注册源重拉绑定技能（Issue #6695）。
 
-    取包通道取自本次物化解析出的注册源证据（``meta``：注册表 ``file_path`` 键 / 存量行
+    取包通道取自本次物化解析出的注册源证据（``evidence``：注册表 ``file_path`` 键 / 存量行
     的 ``_skill_obs_key`` / 注册目录），不新增通道，也不再重跑一遍来源解析——主物化取
     一次包，重拉用同一把键再取一次：这次取包即它的重试。取包瞬时失败返回可重试原因码，
     供失败归类判为派发错误（换引擎/worker 重派）；只有连注册源记录都没有才判绑定非法。
@@ -10473,15 +10474,16 @@ def _direct_repull_skill(skill_dir: str, skill_name: str, meta: dict, mat: dict)
     from src.domains.runtime.engine.skill_materialize import (
         build_repull_fetch, repull_registered_skill)
     from src.domains.runtime.storage import get_skill_zip_bytes
-    meta = meta or {}
+    evidence = evidence or {}
     _out = repull_registered_skill(
         skill_dir, skill_name,
-        skill_id=int(meta.get("skill_id") or 0),
-        scope=str(meta.get("scope") or ""),
-        fetch_zip=build_repull_fetch(obs_key=str(meta.get("obs_key") or ""),
+        skill_id=int(evidence.get("skill_id") or 0),
+        scope=str(evidence.get("scope") or ""),
+        fetch_zip=build_repull_fetch(obs_key=str(evidence.get("obs_key") or ""),
                                      fetch_key=get_skill_zip_bytes),
-        source_dir=str(meta.get("source_dir") or ""),
-        meta=mat if isinstance(mat, dict) else {}, stage="direct")
+        source_dir=str(evidence.get("source_dir") or ""),
+        meta=materialize_result if isinstance(materialize_result, dict) else {},
+        stage="direct")
     log.warning(f"direct skill re-pull {skill_name}: status={_out.get('status')} "
                 f"source={_out.get('source') or '-'} attempts={_out.get('attempts')} "
                 f"cause={_out.get('cause') or '-'} "
@@ -10693,7 +10695,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             # 物化，缺失结论不再成立；拉不到则原因码留给一致性门禁与失败归类，
             # 由派发侧换引擎/worker 重派，而不是记一次任务内容错误。
             if _mat.get("status") == "degraded":
-                _rp = _direct_repull_skill(skill_dir, skill_name, _primary_meta, _mat)
+                _rp = _direct_repull_skill(skill_dir=skill_dir, skill_name=skill_name,
+                                           evidence=_primary_meta,
+                                           materialize_result=_mat)
                 evt["_skill_repull"] = _rp
                 if _rp.get("status") == "ok":
                     _mat = dict(_mat)

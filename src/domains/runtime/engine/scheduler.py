@@ -765,12 +765,10 @@ def _persist_execution_agent_task_id(exec_id: int, task_id) -> None:
 
 
 def _refuse_autopilot_skill_consistency(exec_id: int, task_id: str, sv: dict) -> str:
-    """Resolve a failed skill-consistency verdict on the autopilot direct face.
+    """在 autopilot 直发终态面消费技能一致性判定。
 
-    A verdict carrying the retryable re-pull cause is handed to the transient
-    dispatch channel (task requeued for another engine/worker), matching the
-    worker and direct-executor faces; anything else keeps the #887 fail-closed
-    terminal state.
+    判定带可重派的重拉原因码时交瞬时派发通道（任务换引擎/worker 回队），与 worker、
+    direct-executor 两面同口径；不带原因码则保持 #887 的拒执行终态。
     """
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_REPULL_CAUSE, skill_mismatch_error)

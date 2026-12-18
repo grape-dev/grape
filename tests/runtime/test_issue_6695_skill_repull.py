@@ -175,8 +175,8 @@ def test_direct_repull_uses_obs_key_as_registry_evidence(tmp_path, monkeypatch):
 
     monkeypatch.setattr("src.domains.runtime.storage.get_skill_zip_bytes", _fake_zip)
     out = ep._direct_repull_skill(
-        skill_dir, "obs-only-skill",
-        {"obs_key": "skill/obs/only.zip"}, {})
+        skill_dir=skill_dir, skill_name="obs-only-skill",
+        evidence={"obs_key": "skill/obs/only.zip"}, materialize_result={})
     assert fetched == ["skill/obs/only.zip"]
     assert out["status"] == "failed"
     assert out["cause"] == sm.SKILL_REPULL_CAUSE
