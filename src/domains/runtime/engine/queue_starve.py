@@ -139,11 +139,13 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
             return False
         if uid_resolver is None:
             return False
-        _uid_value, _uid_raw = _safe_uid(uid_resolver(owner_name))
-        _task_value, _task_raw = _safe_uid(user_id)
-        if _task_raw and _uid_raw and _task_raw == _uid_raw:
-            return True
-        return bool(_task_value) and bool(_uid_value) and _task_value == _uid_value
+        # Issue #7463：两侧统一走 norm_uid（数字串转 int、UUID 原样），与认领侧同尺。
+        _uid = norm_uid(uid_resolver(owner_name))
+        _task = norm_uid(user_id)
+        if not has_user_id(_uid) or not has_user_id(_task):
+            return False
+        return _uid == _task
+    # global（含未知 scope）→ 可认领所有仓库
     return True
 
 

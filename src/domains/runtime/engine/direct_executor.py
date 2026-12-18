@@ -137,6 +137,47 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             log.warning(f"Exec agent: session tmpdir cleanup failed: {e}")
 
 
+def _refuse_skill_consistency(seq: int, task_id: str, agent_type: str,
+                              repo_key: str, skill_name: str, verdict: dict,
+                              sv_err: str) -> None:
+    """技能一致性拒绝执行的收尾：任务置 failed + 事件置 failed（Issue #887）。
+
+    提取自原嵌套分支（CS2-09）：拒绝决定只走这一条早返回路径，调用方不再在
+    判定体内继续展开落库与事件写入。
+    """
+    log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
+              f"skill consistency refused: {sv_err}")
+    if task_id:
+        try:
+            from src.kernel.session_manager import db as _sdb, db_lock as _sdl
+            with _sdl:
+                _sc = _sdb.cursor()
+                _sc.execute(
+                    "UPDATE agent_tasks SET status='failed', exit_code=1, "
+                    "result_text=?, errors=?, completed_at=? WHERE id=? "
+                    "AND status IN ('running','queued','dispatched')",
+                    (sv_err, sv_err,
+                     datetime.now(timezone.utc).isoformat(), task_id))
+                _sdb.commit()
+        except Exception as _se:
+            log.warning(f"Exec agent: mark task failed failed: {_se}")
+    from src.domains.runtime.pipeline.event_pipeline import _fail_event
+    _fail_event(seq, sv_err, diag={
+        "code": "skill_mismatch",
+        "skill": (verdict or {}).get("bound") or skill_name or "",
+        "actual": (verdict or {}).get("actual") or "",
+        "agent_type": agent_type, "repo_key": repo_key,
+        "reason": ((verdict or {}).get("reason") or "")[:300],
+        "source": (verdict or {}).get("source") or "",
+        # Issue #6862：失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
+        "category": (verdict or {}).get("category") or "",
+        "expected_dir": (verdict or {}).get("expected_dir") or "",
+        "local_cache": (verdict or {}).get("local_cache") or [],
+        "missing_files": [f"{((verdict or {}).get('bound') or skill_name or '')}/SKILL.md（绑定技能未物化）"]
+                        if ((verdict or {}).get("bound") or skill_name) else [],
+        "recoverable": True})
+
+
 def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: str,
                                         skill_name: str, evt: dict, issue_id: str,
                                         prompt: str, engine_name: str, seq: int,
@@ -153,7 +194,7 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             _sk_mat = evt.get("_skill_materialize") or {}
             if _sk_mat.get("status") in ("fallback", "degraded"):
                 agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
+                    "time": datetime.now(timezone.utc).isoformat(),
                     "type": "skill_materialize",
                     "msg": f"skill materialize {_sk_mat.get('status')}: {_sk_mat.get('detail')}",
                 })
@@ -170,7 +211,7 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
                                  source_info=_sk_mat.get("source") or None,
                                  drift=_sk_mat.get("drift") or None)
                 agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
+                    "time": datetime.now(timezone.utc).isoformat(),
                     "type": "skill_source",
                     "msg": ((_sk_line.get("data") or {}).get("text") or ""),
                 })
@@ -190,8 +231,6 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
                     f"(materialize degraded); degraded pass")
     if _sv_887.get("ok") is False:
         _sv_err = _sme(_sv_887)
-        log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
-                  f"skill consistency refused: {_sv_err}")
         try:
             from src.domains.runtime.engine.skill_materialize import (
                 SKILL_REPULL_CAUSE as _REPULL_CAUSE)
@@ -209,33 +248,8 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             except Exception as _re:
                 log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
                             f"failed: {_re}")
-        if task_id:
-            try:
-                from src.kernel.session_manager import db as _sdb, db_lock as _sdl
-                with _sdl:
-                    _sc = _sdb.cursor()
-                    _sc.execute(
-                        "UPDATE agent_tasks SET status='failed', exit_code=1, "
-                        "result_text=?, errors=?, completed_at=? WHERE id=? "
-                        "AND status IN ('running','queued','dispatched')",
-                        (_sv_err, _sv_err,
-                         datetime.utcnow().isoformat(), task_id))
-                    _sdb.commit()
-            except Exception as _se:
-                log.warning(f"Exec agent: mark task failed failed: {_se}")
-        _fail_event(seq, _sv_err, diag={
-            "code": "skill_mismatch",
-            "skill": _sv_887.get("bound") or skill_name or "",
-            "actual": _sv_887.get("actual") or "",
-            "agent_type": agent_type, "repo_key": repo_key,
-            "reason": (_sv_887.get("reason") or "")[:300],
-            "source": _sv_887.get("source") or "",
-            "category": _sv_887.get("category") or "",
-            "expected_dir": _sv_887.get("expected_dir") or "",
-            "local_cache": _sv_887.get("local_cache") or [],
-            "missing_files": [f"{_sv_887.get('bound') or skill_name or ''}/SKILL.md（绑定技能未物化）"]
-                            if (_sv_887.get("bound") or skill_name) else [],
-            "recoverable": True})
+        _refuse_skill_consistency(
+            seq, task_id, agent_type, repo_key, skill_name, _sv_887, _sv_err)
         return prompt, False
     from src.domains.runtime.engine.payload_guard import metadata_for_log as _payload_meta
     log.info(f"Exec agent: prompt built, {_payload_meta(prompt, skill=skill_name or agent_type)}")
@@ -289,7 +303,7 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
         reason = detect_in_task_text(text)
     if not reason:
         return None, result_text
-    reason.setdefault("at", datetime.utcnow().isoformat())
+    reason.setdefault("at", datetime.now(timezone.utc).isoformat())
     conclusion = ""
     try:
         from src.domains.runtime.event_store import parse_agent_output_json
@@ -500,7 +514,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     if not repo_gitcode_token:
         log.warning(f"Exec agent: [Agent:{agent_type}|repo:{repo_name}] no bot token available, agent will fail on API calls")
 
-    started_at = datetime.utcnow().isoformat()
+    # 记录执行配置（执行完成有产出后统一写入 event）
+    started_at = datetime.now(timezone.utc).isoformat()
     log.info(f"Exec agent: [Agent:{agent_type}|repo:{repo_name}] spawning {inst_name}")
 
     exit_code = -1
@@ -832,7 +847,7 @@ if (_delivery_ctx or _pr_num) else "",
                                 "UPDATE agent_tasks SET status='failed', exit_code=1, "
                                 "result_text=?, errors=?, completed_at=? WHERE id=? "
                                 "AND status IN ('running','queued','dispatched')",
-                                (_msg, _msg, datetime.utcnow().isoformat(), task_id))
+                                (_msg, _msg, datetime.now(timezone.utc).isoformat(), task_id))
                             _gdbs.commit()
                     except Exception as _ge:
                         log.warning(f"Exec agent: mark delivery guard task failed failed: {_ge}")
@@ -1059,7 +1074,8 @@ if (_delivery_ctx or _pr_num) else "",
                 _msg = _msg.replace(repo_gitcode_token, "[REDACTED]")
             if _user_token_for_redact:
                 _msg = _msg.replace(_user_token_for_redact, "[REDACTED]")
-            agent_logs.append({"time": datetime.utcnow().isoformat(), "type": evt_type, "msg": _msg})
+            agent_logs.append({"time": datetime.now(timezone.utc).isoformat(), "type": evt_type, "msg": _msg})
+            # 状态驱动取消探测：周期性查库，外部 terminate 已置终态 → 杀引擎并中断流
             if evt_type != "done":
                 _now_probe = _probe_time.monotonic()
                 if _now_probe - _last_status_probe >= _PROBE_INTERVAL:
@@ -1215,7 +1231,7 @@ if (_delivery_ctx or _pr_num) else "",
         result_text = annotate_result_text(env_extra, result_text or "")
     except Exception as _ann_e:
         log.warning(f"Exec agent: seq={seq} prerender degrade annotation failed: {_ann_e}")
-    completed_at = datetime.utcnow().isoformat()
+    completed_at = datetime.now(timezone.utc).isoformat()
     duration = None
     try:
         s = datetime.fromisoformat(started_at)
