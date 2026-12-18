@@ -42,4 +42,5 @@
 
 - 完全摘除 worker 的 configs 挂载，改为镜像内只读烘焙或由 API 下发，使 worker 容器内不再存在平台凭据文件。
 - **前置遗留**：`.dockerignore` 第 38–42 行仍把 `configs/oauth-providers.json` 与 `configs/platforms/{gitcode,gitee,github,gitlab}.json` 作为白名单打入镜像，因此「worker 与凭据同盘」在**镜像层**尚未消失；第一阶段只收口挂载面，镜像内只读烘焙 / API 下发归本阶段。
+- **拓扑边界（待维护者拍板）**：本单的 `:ro` 只落在 `deploy/docker-compose.yml`；`compose.yaml` 与 `compose.dev.yaml` 的 worker 仍以读写方式挂载 `grape-configs:/app/configs`，且 `docker/entrypoint.sh` 把 `/app/configs` 不可写判为致命 `exit 5`。若要纳入同一收口，须先按角色放宽该可写校验，再改两处挂载并同步文档；否则应显式认定不属本单并登记后续单，避免直接照搬 `:ro` 导致生产 worker 启动失败。
 - 独立 uid 与 `_build_acp_envs` / token 注入不在 C5 阶段一、二范围（4b 与第三阶段另单）。

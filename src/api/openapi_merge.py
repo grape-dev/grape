@@ -217,7 +217,7 @@ def _prune_unmounted_whitelisted_paths(merged: dict,
 
 
 def compose_contract(own_app) -> dict:
-    """构造对外契约（无门禁）：非 mgmt 进程返回自身 spec；mgmt 合并四进程 + legacy 补齐。
+    """构造对外契约（无门禁）：`_MERGE_ROLES` 内角色合并四进程 + legacy 补齐，其余只返回自身 spec。
 
     Issue #4326：自身渲染与 peer 渲染都传 `check_baseline=False`（合并前不做门禁），
     合并后由 `build_contract` / `dump_contract` 对**合并结果**执行完整性校验。
