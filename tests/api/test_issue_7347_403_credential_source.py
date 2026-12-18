@@ -164,6 +164,35 @@ def test_write_fallback_retry_uncertain_maps_to_504(monkeypatch):
     assert "回读核对" in detail["message"]
 
 
+def test_write_fallback_uncertain_carries_credential_attribution(monkeypatch):
+    """写回落的最坏路径也要能归因：谁的凭据、回落用了什么、该去修哪一个。
+
+    504 的主指引仍是「先回读核对」，恢复指引放独立键，避免把主 action 顶掉。
+    """
+    mod = gra._provider_module(_P)
+
+    def _boom(method, url, token, body=None):
+        err = UpstreamAPIError(method, url, 403,
+                               "UN_KNOW 403 Forbidden - Unauthorized access", provider="Gitee")
+        err.retry_uncertain = True
+        err.retry_status = 502
+        raise err
+
+    monkeypatch.setattr(mod, "request", _boom)
+    with pytest.raises(HTTPException) as ei:
+        gra._vcs_req(_P, "POST", "https://gitee.com/api/v5/repos/grape-dev/private/labels",
+                     gra._IdentToken("user_pat", _IDENT, "user"))
+
+    detail = ei.value.detail
+    assert ei.value.status_code == 504
+    assert detail["credential_source"] == "user"
+    assert detail["credential_used"] == "oauth"
+    assert detail["repo_key"] == _IDENT
+    assert detail["provider"] == "gitee"
+    assert detail["fallback_recovery"], "写回落 504 必须带可执行的凭据恢复指引"
+    assert "回读核对" in detail["message"]
+
+
 def test_read_with_retry_uncertain_flag_keeps_403(monkeypatch):
     """读请求不带 uncertain 语义：同样的标记在 GET 上被忽略，仍是原 403。"""
     mod = gra._provider_module(_P)

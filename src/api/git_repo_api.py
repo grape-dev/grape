@@ -2535,7 +2535,11 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             log.warning(f"git-repo write fallback uncertain: {method} {url.split('?', 1)[0]} "
                         f"retry_error={getattr(e, 'retry_error', '')} "
                         f"retry_status={getattr(e, 'retry_status', 0)}")
-            raise HTTPException(status_code=504, detail={
+            # 归因字段与 403 读路径同源同义（纯增量）：这条是写请求的最坏路径，
+            # 若只给「先回读核对」，客户端不知道是谁的凭据出的问题、该去修哪一个。
+            _u_ident = _ident_of(token)
+            _u_source = _cred_source_of(token)
+            _u_detail = {
                 "code": 504,
                 "uncertain": True,
                 "request_id": _rid,
@@ -2543,7 +2547,28 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 "fallback_retry_status": getattr(e, "retry_status", 0) or 0,
                 "message": "写请求已用同一用户的备用凭据重试，落地状态不确定：先回读核对"
                            "（如 issues comments list），已落地禁止重试；确认未落地才可用新键或原键重试",
-            })
+            }
+            if _u_ident and _u_source in ("user", "bot"):
+                try:
+                    from src.domains.runtime.vcs.token_error import platform_display_name
+                    from src.kernel.account_security import upstream_excerpt as _excerpt_of
+                    _u_fields = auth_failure_fields(
+                        403, e.message or "",
+                        provider_name=platform_display_name(provider),
+                        credential_source=_u_source)
+                    _u_detail.update({
+                        "credential_source": _u_source,
+                        "credential_used": "oauth",
+                        "provider": provider,
+                        "repo_key": _u_ident,
+                        "upstream_excerpt": _excerpt_of(e.message or ""),
+                        # 用独立键名：本响应主 action 仍是「先回读核对」，
+                        # 不能被「补仓库权限」覆盖。
+                        "fallback_recovery": _u_fields.get("recovery") or "",
+                    })
+                except Exception as _ue:  # noqa: BLE001 - 归因失败不改变 504 契约
+                    log.debug(f"write fallback uncertain attribution skipped: {_ue}")
+            raise HTTPException(status_code=504, detail=_u_detail)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:

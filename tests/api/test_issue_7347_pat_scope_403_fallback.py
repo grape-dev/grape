@@ -662,4 +662,3 @@ def test_request_metric_counts_failure_after_earlier_success(monkeypatch):
     text = generate_latest(reg).decode()
     assert _metric_value(text, "grape_pat_403_oauth_fallback_request_total",
                          outcome="failed") == 1
-

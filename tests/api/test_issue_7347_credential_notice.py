@@ -207,4 +207,3 @@ def test_seen_table_has_hard_bound():
         notice.record_notice(f"u{i}")
         notice.take_notice(f"u{i}", "gitcode", f"gitcode:o/r{i}")
     assert len(notice._seen) <= cap
-

@@ -31,6 +31,9 @@ NOTICE_RECOVERY_TEXT = ("本次使用你的登录授权读取；你配置的 PAT
 _current: ContextVar[dict | None] = ContextVar("grape_pat_fallback_notice", default=None)
 _seen: dict[str, float] = {}
 _lock = threading.Lock()
+#: 去重表硬上界。取值 <undecided: 需要「同时在线的 用户×仓库 去重键」基数测量>：
+#: 它只决定极端情况下提前淘汰谁（被淘汰的键可能再提醒一次），
+#: 不影响「TTL 内不重复」的语义，也不影响内存方向的正确性（恒定有界）。
 _SEEN_MAX = 5000
 
 
