@@ -31,10 +31,9 @@ log = logging.getLogger(__name__)
 
 METRIC = "grape_pat_403_oauth_fallback_total"
 
-#: 逻辑请求口径：同一令牌对象（= 一次调用链，如一次全量翻页）最多 +1。
-#: 翻页会让 METRIC 按 HTTP 次数放大，告警必须挂这一条，否则「5 次/10m」会被
-#: 单个用户的 3 页评论凑满（业界把这叫 attempt amplification：attempt 与
-#: logical call 是两层指标，见 OpenTelemetry http.request.resend_count）。
+#: 逻辑请求口径：同一令牌对象（= 一次调用链）每个 outcome 至多 +1。
+#: 一次逻辑调用由多个 HTTP 请求组成时会放大 METRIC 的计数，告警挂在那条口径上会被
+#: 单个慢调用凑满，所以失败告警必须用这一条。
 REQUEST_METRIC = "grape_pat_403_oauth_fallback_request_total"
 
 OUTCOME_OK = "ok"

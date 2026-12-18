@@ -494,7 +494,11 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
     两个通道只传自己的发送回调。
 
     返回 send(备用令牌) 的结果；判据未命中返回 ``None``（调用方按原样抛原始 403）。
-    回落再次失败时抛**原始 403**（带上游响应头），对外错误语义与改动前逐字一致。
+
+    回落再次失败时抛原始 403（带上游响应头），失败状态码与报文与首个 403 一致；
+    例外是**写请求**且重试以 5xx/超时/网络异常告终：那时写可能已在上游落地，
+    异常带 ``retry_uncertain``，由 api 层按写超时契约（#1940/#2084）转 504 + uncertain。
+    读请求无副作用，始终维持原 403。
     """
     _alt = pat_403_fallback_token(token, resp.status_code, resp.text)
     if not _alt:
@@ -522,7 +526,7 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
                     f"user={getattr(token, 'user_id', '') or '-'}")
         if _first:
             _audit_pat_scope_fallback(token, url, ok=False, write=_is_write)
-        _record_fallback_metric(ok=False, first=_first)
+        _record_fallback_metric(ok=False, token=token)
         _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
                                  headers=getattr(resp, "headers", None))
         # 写请求的「可能已落地」：首个 403 确实表示未被受理，但重试用的是另一条凭据，
@@ -538,7 +542,7 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
         raise _orig
     if _first:
         _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
-    _record_fallback_metric(ok=True, first=_first)
+    _record_fallback_metric(ok=True, token=token)
     # Issue #7347：救回来的同时把「本次用了备用凭据」带上去，端点据此给用户一次提示——
     # 否则静默兜底会让用户永远不知道要修那条 PAT。只记「谁」，仓库/平台由端点按自己的
     # owner/repo 补全（URL 里的 owner-only 形态拼不出可信 repo_key，见 _repo_key_from_api_url）。
@@ -550,36 +554,44 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
     return _data
 
 
-def _mark_first_fallback(token) -> bool:
-    """本次是否为该令牌对象上的第一次回落（决定日志/审计是否落）。
+def _claim_once(token, attr: str) -> bool:
+    """在同一令牌对象上把 ``attr`` 标记为已用，返回本次是否为首次。
 
-    令牌对象 ≈ 一次调用链（`get_user_token_for` 每次取值新建，翻页循环里复用同一个），
-    所以这是「按逻辑请求去重」的可用近似；拿不到可写令牌时按「每次都记」处理，
-    宁可多一条日志也不吞信号。
+    令牌对象 ≈ 一次调用链（``get_user_token_for`` 每次取值新建，翻页循环里复用同一个），
+    所以这是「按逻辑请求去重」的可用近似。拿不到可写令牌时按「每次都记」处理：
+    多一条日志或一次计数可以接受，吞掉信号不行。
     """
     try:
-        if getattr(token, "_pat_fb_logged", False):
+        if getattr(token, attr, False):
             return False
-        token._pat_fb_logged = True
+        setattr(token, attr, True)
         return True
     except Exception:  # noqa: BLE001
         return True
 
 
-def _record_fallback_metric(ok: bool, first: bool = True) -> None:
+def _mark_first_fallback(token) -> bool:
+    """本次是否为该令牌对象上的第一次回落（决定日志与审计行是否落）。"""
+    return _claim_once(token, "_pat_fb_logged")
+
+
+def _record_fallback_metric(ok: bool, token=None) -> None:
     """回落结果 → Prometheus 计数（A13：静默兜底必须可观测；失败不阻断）。
 
     两个口径同时记：
-      - attempt（`_record`）：每次 HTTP 回落 +1，用于诊断放大倍数；
-      - logical request（`_record_request`）：同一令牌对象只 +1，用于告警。
-    只挂 attempt 口径的告警会被翻页放大，阈值失去意义。
+      - attempt（``_record``）：每次 HTTP 回落 +1，用于诊断放大倍数；
+      - logical request（``_record_request``）：同一令牌对象上每个 outcome 至多 +1，用于告警。
+
+    request 口径按**结果**记，不按「第几次尝试」记：同一调用链里先救回、后失败的，
+    ``failed`` 必须记上——否则挂在该计数器上的失败告警对多页读整段静默。代价是
+    「既有救回又有失败」的链在 ok / failed 各计一次；宁可多计一次，不可漏报失败。
     """
     _outcome = "ok" if ok else "failed"
     try:
         from src.kernel.pat_fallback_metrics import record as _record
         _record(_outcome)
-        if first:
-            from src.kernel.pat_fallback_metrics import record_request as _record_request
+        from src.kernel.pat_fallback_metrics import record_request as _record_request
+        if _claim_once(token, "_pat_fb_req_" + _outcome):
             _record_request(_outcome)
     except Exception as e:  # noqa: BLE001
         log.debug(f"pat_403_fallback metric skipped: {e}")

@@ -620,7 +620,7 @@ def test_metrics_separate_attempts_from_logical_requests(monkeypatch):
 
 
 def test_audit_and_warning_once_per_token(monkeypatch):
-    """同一令牌对象翻 3 页：审计只落 1 行（改前 3 行）。"""
+    """同一令牌对象多次回落：审计只落一行。"""
     seen = _capture_audit(monkeypatch)
     fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})] * 3)
     monkeypatch.setattr(rm, "_requests", fake)
@@ -643,4 +643,23 @@ def test_unmatched_403_is_counted_but_not_retried(monkeypatch):
         rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
     assert len(fake.calls) == 1          # 没有多打上游
     assert seen == ["unmatched"]
+
+def test_request_metric_counts_failure_after_earlier_success(monkeypatch):
+    """同一令牌对象先救回、后失败：request{failed} 必须记上，否则挂在该序列上的告警静默。"""
+    from prometheus_client import CollectorRegistry, generate_latest
+    from src.kernel import pat_fallback_metrics as pfm
+
+    reg = CollectorRegistry()
+    assert pfm.install(reg) is True
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1}),
+                          _Resp(403, _ACCESS_DENIED), _Resp(500, "boom")])
+    monkeypatch.setattr(rm, "_requests", fake)
+    tok = _pat_token()
+    rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", tok)   # 救回
+    with pytest.raises(UpstreamAPIError):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", tok)  # 救不回
+
+    text = generate_latest(reg).decode()
+    assert _metric_value(text, "grape_pat_403_oauth_fallback_request_total",
+                         outcome="failed") == 1
 

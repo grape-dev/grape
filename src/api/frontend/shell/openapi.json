@@ -5196,6 +5196,24 @@
                         "truncated": {
                           "type": "boolean",
                           "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
+                        },
+                        "credential_source": {
+                          "type": "string",
+                          "description": "本次原本使用的凭据域（user=用户本人凭据）"
+                        },
+                        "credential_used": {
+                          "type": "string",
+                          "description": "实际生效的凭据域（oauth=同账号登录授权）"
+                        },
+                        "provider": {
+                          "type": "string"
+                        },
+                        "repo_key": {
+                          "type": "string"
+                        },
+                        "recovery": {
+                          "type": "string",
+                          "description": "给人看的一句话，agent 原样转述即可，勿改写归因"
                         }
                       }
                     },
@@ -44206,6 +44224,6 @@
     "track",
     "version"
   ],
-"x-source-commit": "a908e40a4",
-  "x-generated-at": "2026-12-18T01:24:41.698899+00:00"
+  "x-source-commit": "4176697c97",
+  "x-generated-at": "2026-12-18T02:40:24.475840+00:00"
 }

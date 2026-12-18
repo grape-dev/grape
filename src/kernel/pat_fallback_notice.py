@@ -55,9 +55,10 @@ def _prune(now: float) -> None:
     for key, ts in list(_seen.items()):
         if now - ts >= NOTICE_TTL_SECONDS:
             _seen.pop(key, None)
-    if len(_seen) > _SEEN_MAX:
-        for key, _ts in sorted(_seen.items(), key=lambda kv: kv[1])[: len(_seen) - _SEEN_MAX]:
-            _seen.pop(key, None)
+    # 插入顺序即最旧优先：dict 保持插入顺序，直接从头弹出，避免在锁内对整表排序
+    # （淘汰只影响「谁先被重新提醒」，TTL 内不重复的语义不变）。
+    while len(_seen) > _SEEN_MAX:
+        _seen.pop(next(iter(_seen)), None)
 
 
 def take_notice(user_id, provider: str, repo_key: str) -> dict | None:
