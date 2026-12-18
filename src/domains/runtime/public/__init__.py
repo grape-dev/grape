@@ -4532,6 +4532,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, proc_orphan_removed_total, proc_orphan_kept_total,"
         " proc_orphan_escalated_total, proc_orphan_failed_total, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 legacy_env 通道 401/403 累计量（insight/observability/vcs_token_legacy.py；
+    # Issue #7455 R5）── worker 无 /metrics → 心跳落库是唯一通路；控制面 scrape 时按 host
+    # 采样转 grape_node_vcs_legacy_auth_failures_total{host,status} 序列（同 #4445/#5370）。
+    # last_seen_at 供 insight 侧做时效判定（worker 失联后避免把最后值永久钉在 gauge 上）。
+    "runtime_credentials_vcs_legacy_auth_rows": (
+        "SELECT device_name, name, vcs_legacy_auth_failures_401,"
+        " vcs_legacy_auth_failures_403, last_seen_at"
+        " FROM runtime_credentials WHERE status != 'revoked'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),

@@ -48,9 +48,12 @@ CLI 会话通道**，不新增 env 内长期凭据消费方。
 
 ## 4. 上线流程（legacy → dual → short）
 
-1. **基线（legacy）**：保持默认值部署，记录 `grape_vcs_token_auth_failures_total`
-   按通道（`legacy_env` / `cli_session` / `askpass_short`）与状态（401/403）的 24h
-   计数，以及同等 Git 操作量。
+1. **基线（legacy）**：保持默认值部署，记录 24h 计数，以及同等 Git 操作量。
+   `legacy_env` 由 worker 直连上游 git 时记录，worker 无 /metrics 端点（其进程内
+   prometheus 计数为 no-op），该通道基线取心跳落库后由控制面导出的节点序列
+   `grape_node_vcs_legacy_auth_failures_total{host,status}`（按 host 求和即全局 401/403）；
+   `cli_session` / `askpass_short` 在控制面 git 代理记录，取
+   `grape_vcs_token_auth_failures_total{channel,status}`。
 2. **观察期（dual）**：设置 `GRAPE_VCS_TOKEN_MODE=dual` 并重启 worker。至少观察
    24h 且累计 ≥100 次 Git 操作（不足则延长观察期）。判定阈值（初始建议，按观察
    期流量校准）：
@@ -78,3 +81,8 @@ CLI 会话通道**，不新增 env 内长期凭据消费方。
 - `channel=askpass_short`：短时 `gcred_` 券过期/无效/跨仓/代理上游 401/403；
 - `channel=legacy_env`：长期平台凭据 git 操作 401/403 回流。
 标签只有固定枚举（未知归 `other`），不含 token、repo、task 等高基数值。
+
+worker 侧的 `legacy_env` 计数经心跳落库后由控制面导出为节点序列
+`grape_node_vcs_legacy_auth_failures_total{host,status}`（`status=401|403`，按 host
+求和即全局值）；worker 无 /metrics，进程内 `grape_vcs_token_auth_failures_total` 在
+worker 上是 no-op，故该通道不得只看控制面进程的 counter。

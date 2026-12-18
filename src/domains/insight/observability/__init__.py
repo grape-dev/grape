@@ -314,6 +314,14 @@ from src.domains.insight.observability.proc_orphan import (
 
 _install_proc_orphan(registry)
 
+# Issue #7455 R5：worker 节点 legacy_env 通道 401/403 累计量（拉取时采样，心跳落库通路）。
+from src.domains.insight.observability.vcs_token_legacy import (
+    install as _install_vcs_token_legacy,
+    collect_vcs_legacy_auth_metrics,
+)
+
+_install_vcs_token_legacy(registry)
+
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
 # 盘满节点因此能在 /metrics 与告警中心可见，而不是只留在任务 reasoning 里。
@@ -1589,5 +1597,7 @@ def on_metrics_scrape():
     collect_codearts_tasks_metrics()
     # Issue #6887：进程 orphan 巡检计数（拉取时采样，心跳落库通路）
     collect_proc_orphan_metrics()
+    # Issue #7455 R5：worker 节点 legacy_env 通道 401/403（心跳落库通路）
+    collect_vcs_legacy_auth_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()

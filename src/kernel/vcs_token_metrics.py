@@ -35,6 +35,12 @@ STATUSES = (STATUS_401, STATUS_403)
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
+# Run-scoped cumulative counts, independent of the Prometheus registry. The worker
+# process has no /metrics endpoint and never calls install(), so the counter is only
+# observable by carrying these counts back through the heartbeat (see
+# insight/observability/vcs_token_legacy.py). Kept for every channel; the heartbeat
+# only persists legacy_env, which is the one attributed to worker-side git operations.
+_COUNTS: dict[tuple[str, str], int] = {}
 
 
 def install(registry: Any) -> bool:
@@ -63,6 +69,7 @@ def install(registry: Any) -> bool:
 def reset_for_tests() -> None:
     with _LOCK:
         _INSTALLS.clear()
+        _COUNTS.clear()
 
 
 def _norm_channel(channel: Any) -> str:
@@ -79,12 +86,26 @@ def record_auth_failure(channel: Any, status: Any) -> None:
     c = _norm_channel(channel)
     s = _norm_status(status)
     with _LOCK:
+        _COUNTS[(c, s)] = _COUNTS.get((c, s), 0) + 1
         insts = list(_INSTALLS)
     for inst in insts:
         try:
             inst["counter"].labels(channel=c, status=s).inc()
         except Exception as e:  # noqa: BLE001
             log.debug(f"vcs_token metric inc skipped: {e}")
+
+
+def legacy_snapshot() -> dict[str, int]:
+    """legacy_env cumulative 401/403 counts for the heartbeat.
+
+    Keys match the runtime_credentials columns written by the heartbeat route, so a
+    worker without /metrics still reports the legacy channel baseline.
+    """
+    with _LOCK:
+        return {
+            "vcs_legacy_auth_failures_401": int(_COUNTS.get((CHANNEL_LEGACY_ENV, STATUS_401), 0)),
+            "vcs_legacy_auth_failures_403": int(_COUNTS.get((CHANNEL_LEGACY_ENV, STATUS_403), 0)),
+        }
 
 
 def record_auth_failure_safe(channel: Any, status: Any) -> None:

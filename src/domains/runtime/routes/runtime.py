@@ -1024,6 +1024,10 @@ class HeartbeatBody(BaseModel):
     proc_orphan_kept_total: int | None = None
     proc_orphan_escalated_total: int | None = None
     proc_orphan_failed_total: int | None = None
+    # Issue #7455 R5：legacy_env 通道累计 401/403。None=本次心跳没上报，不覆盖旧值
+    # （同 #4445/#5370：最小心跳不带指标，默认 0 会把累计量刷成 0）。
+    vcs_legacy_auth_failures_401: int | None = None
+    vcs_legacy_auth_failures_403: int | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}
     # Issue #6759：续租活跃 Worker 实例（缺省=旧 worker，不续租）。
@@ -1769,6 +1773,15 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _po_val is not None:
                 _set.append(f"{_po_col}=?")
                 _vals.append(_po_val)
+        # Issue #7455 R5：legacy_env 通道累计量同口径——只在携带时写
+        # （列由迁移 202612180001 补，供 insight 转节点序列）。
+        for _vc_col, _vc_val in (("vcs_legacy_auth_failures_401",
+                                  body.vcs_legacy_auth_failures_401),
+                                 ("vcs_legacy_auth_failures_403",
+                                  body.vcs_legacy_auth_failures_403)):
+            if _vc_val is not None:
+                _set.append(f"{_vc_col}=?")
+                _vals.append(_vc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
         # Issue #6759：心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致

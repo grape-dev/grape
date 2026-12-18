@@ -13593,6 +13593,22 @@ register_migration(
     post_check=_post_proc_orphan_metrics_columns,
 )
 
+# Issue #7455 R5：legacy_env 通道 401/403 计数列。该通道由 worker 直连上游 git 时记录，
+# worker 无 /metrics 且 install() 未调用 → prometheus 计数是静默 no-op；按 #4445/#5370
+# 同型改心跳落库，insight 转 grape_node_vcs_legacy_auth_failures_total{host,status} 序列。
+from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
+    add_vcs_legacy_auth_metrics_columns as _fn_vcs_legacy_auth_metrics_columns,
+    verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
+)
+register_migration(
+    version="202612180001",
+    name="issue7455-vcs-legacy-auth-metrics-columns",
+    kind="safe",
+    fn=_fn_vcs_legacy_auth_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_vcs_legacy_auth_metrics_columns,
+)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
