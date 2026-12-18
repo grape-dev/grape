@@ -9,7 +9,7 @@ B2 数值五源登记：以下常量已在代码就近注释标注五源（Spec 
 | 常量 | 默认值 | 单位 | Spec 源 | 实测源 | 推导 | 覆盖 |
 |------|--------|------|---------|--------|------|------|
 | `_ENGINE_SCOPE_MISMATCH_ALERT_TTL` | 0 | seconds | 暂用值声明（去重窗口，防无界增长） | `<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>` | 3600s TTL 覆盖单轮任务派发窗口 | `GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL`（env 可覆盖；默认 0=关闭去重，须显式设 >0 开启） |
-| `_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS` | 512 | count (key cap) | 暂用值声明（容量上限回收） | `<undecided: 单进程常驻引擎数峰值测量>` | 512 keys 覆盖单进程常驻引擎数上限 | 无 |
+| `_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS` | 512 | count (key cap) | 暂用值声明（容量上限回收） | `<undecided: 单进程常驻引擎数峰值测量>` | 512 keys 覆盖单进程常驻引擎数上限 | `GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS`（env 可覆盖，默认 512） |
 
 ## 待办
 

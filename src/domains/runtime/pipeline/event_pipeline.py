@@ -3,6 +3,7 @@ import hashlib, json, os, re, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.log_dedupe import alert_once, alert_state
 try:
     from src.kernel import prompt_builder as _pb
 except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存量中文
@@ -12419,24 +12420,10 @@ def _gate_scene_context(repo_key: str, evt: dict,
 #   默认=0 / 512（去重默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
 #           TTL=0 即每次都告警，去重关）；
 #   覆盖=GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL（env 可覆盖；设 >0 开启去重）。
-_SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = {}
+_SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = alert_state("skill_scope_mismatch")
 _SKILL_SCOPE_MISMATCH_ALERT_TTL = int(
     (os.environ.get("GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL") or "0").strip() or 0)
 _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512
-_SKILL_SCOPE_MISMATCH_ALERT_LOCK = threading.Lock()
-
-
-def _prune_skill_scope_mismatch_alerted(now: float) -> None:
-    """回收过期/超量的告警去重键（调用方必须持有 _SKILL_SCOPE_MISMATCH_ALERT_LOCK）。"""
-    stale = [k for k, ts in _SKILL_SCOPE_MISMATCH_ALERTED.items()
-             if now - float(ts or 0) > _SKILL_SCOPE_MISMATCH_ALERT_TTL]
-    for k in stale:
-        _SKILL_SCOPE_MISMATCH_ALERTED.pop(k, None)
-    if len(_SKILL_SCOPE_MISMATCH_ALERTED) <= _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS:
-        return
-    overflow = sorted(_SKILL_SCOPE_MISMATCH_ALERTED.items(), key=lambda kv: float(kv[1] or 0))
-    for k, _ts in overflow[:len(overflow) // 2]:
-        _SKILL_SCOPE_MISMATCH_ALERTED.pop(k, None)
 
 
 def _alert_skill_scope_mismatch_once(repo_key: str, skill_name: str,
@@ -12449,12 +12436,10 @@ def _alert_skill_scope_mismatch_once(repo_key: str, skill_name: str,
     """
     key = "|".join((repo_key or "", skill_name or "",
                     scene_id or "", agent_type or ""))
-    now = time.time()
-    with _SKILL_SCOPE_MISMATCH_ALERT_LOCK:
-        _prune_skill_scope_mismatch_alerted(now)
-        if key in _SKILL_SCOPE_MISMATCH_ALERTED:
-            return False
-        _SKILL_SCOPE_MISMATCH_ALERTED[key] = now
+    if not alert_once("skill_scope_mismatch", key,
+                      _SKILL_SCOPE_MISMATCH_ALERT_TTL,
+                      _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS):
+        return False
     log.warning(
         f"Pipeline: skill scope mismatch degraded to warn (Issue #6499), "
         f"skill={skill_name}, repo={repo_key}, scene={scene_id or '-'}, "

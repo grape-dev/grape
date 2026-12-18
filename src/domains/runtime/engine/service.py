@@ -10,7 +10,8 @@ import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
-from src.kernel.config import log
+from src.kernel.config import log, env_int as _env_int
+from src.kernel.log_dedupe import alert_once, alert_state
 from src.kernel.lock import (
     acquire_lock_with_retry,
     release_lock,
@@ -420,35 +421,25 @@ def _credential_repo_keys_locked(c, credential_id: int) -> list:
         return []
 
 
-# engine_scope_mismatch 告警的进程内去重状态（照抄 _alert_skill_scope_mismatch_once 先例，
-# issue #6499）。判定点在逐任务×逐引擎调用链上，不去重时音量随队列深度×池内引擎数线性
-# 放大。带 TTL + 容量上限回收，避免模块级 dict 无界增长；多进程 worker 各自独立，
-# 每个进程对同一 (引擎, 用户, 仓库) 组合告警至多一次（跨进程唯一性需平台级共享存储）。
+# engine_scope_mismatch 告警的进程内去重状态（复用 kernel.log_dedupe 共享去重表）。
+# 判定点在逐任务×逐引擎调用链上，不去重时音量随队列深度×池内引擎数线性放大；
+# 多进程 worker 各自独立，每个进程对同一 (引擎, 用户, 仓库) 组合告警至多一次
+# （跨进程唯一性需平台级共享存储）。
 # 五源（_ENGINE_SCOPE_MISMATCH_ALERT_TTL / _ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS）：
 #   Spec=暂用值声明（去重窗口与容量上限，防无界增长）；
 #   实测=<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>；
 #   推导=3600s TTL 覆盖单轮扫描的引擎遍历窗口，512 keys 覆盖单进程常驻引擎数上限；
 #   默认=0 / 512（去重默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
 #           TTL=0 即每次都告警，去重关）；
-#   覆盖=GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL（env 可覆盖；设 >0 开启去重）。
-_ENGINE_SCOPE_MISMATCH_ALERTED: dict[str, float] = {}
-_ENGINE_SCOPE_MISMATCH_ALERT_TTL = int(
-    (os.environ.get("GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL") or "0").strip() or 0)
-_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512
-_ENGINE_SCOPE_MISMATCH_ALERT_LOCK = threading.Lock()
-
-
-def _prune_engine_scope_mismatch_alerted(now: float) -> None:
-    """回收过期/超量的告警去重键（调用方必须持有 _ENGINE_SCOPE_MISMATCH_ALERT_LOCK）。"""
-    stale = [k for k, ts in _ENGINE_SCOPE_MISMATCH_ALERTED.items()
-             if now - float(ts or 0) > _ENGINE_SCOPE_MISMATCH_ALERT_TTL]
-    for k in stale:
-        _ENGINE_SCOPE_MISMATCH_ALERTED.pop(k, None)
-    if len(_ENGINE_SCOPE_MISMATCH_ALERTED) <= _ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS:
-        return
-    overflow = sorted(_ENGINE_SCOPE_MISMATCH_ALERTED.items(), key=lambda kv: float(kv[1] or 0))
-    for k, _ts in overflow[:len(overflow) // 2]:
-        _ENGINE_SCOPE_MISMATCH_ALERTED.pop(k, None)
+#   覆盖=GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL（设 >0 开启去重）/
+#        GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS。
+_ENGINE_SCOPE_MISMATCH_ALERTED: dict[str, float] = alert_state("engine_scope_mismatch")
+_ENGINE_SCOPE_MISMATCH_ALERT_TTL = _env_int(
+    "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL", 0, minimum=0,
+    why="engine scope 不匹配告警去重窗口")
+_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS = _env_int(
+    "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS", 512, minimum=1,
+    why="engine scope 不匹配告警去重表容量上限")
 
 
 def _alert_engine_scope_mismatch_once(eid, owner_name, engine_uid,
@@ -460,12 +451,10 @@ def _alert_engine_scope_mismatch_once(eid, owner_name, engine_uid,
     """
     key = "|".join((str(eid or ""), str(engine_uid or ""),
                     str(norm_uid(task_user_id) or ""), repo_key or ""))
-    now = time.time()
-    with _ENGINE_SCOPE_MISMATCH_ALERT_LOCK:
-        _prune_engine_scope_mismatch_alerted(now)
-        if key in _ENGINE_SCOPE_MISMATCH_ALERTED:
-            return False
-        _ENGINE_SCOPE_MISMATCH_ALERTED[key] = now
+    if not alert_once("engine_scope_mismatch", key,
+                      _ENGINE_SCOPE_MISMATCH_ALERT_TTL,
+                      _ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS):
+        return False
     log.warning(
         "engine_scope_mismatch eid=%s owner_name=%r engine_uid=%r task_user_id=%r(%s) "
         "repo=%s", eid, owner_name, engine_uid, task_user_id,
@@ -546,9 +535,13 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
             from src.domains.mgmt import public as _mgmt_public_acc
             _engine_uid = norm_uid(_mgmt_public_acc.account_id_by_username_valid_any(
                 _owner_name, cursor=c) or 0)
-            if _engine_uid != norm_uid(task_user_id):
-                _alert_engine_scope_mismatch_once(
-                    eid, _owner_name, _engine_uid, task_user_id, repo_key)
+            _deny = _engine_uid != norm_uid(task_user_id)
+            if _deny:
+                try:
+                    _alert_engine_scope_mismatch_once(
+                        eid, _owner_name, _engine_uid, task_user_id, repo_key)
+                except Exception as _e:
+                    log.debug(f"engine_scope_mismatch alert failed: {_e}")
                 return False
     except Exception:
         return True
@@ -4215,9 +4208,6 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
 # Issue #6562：执行侧上报的 env 可见性闸门。判定口径刻意保守：
 #   未上报（空 verdict）/ ok / unknown / 结论过期 → 放行（老 worker 零回归）；
 #   显式 fail 且在 24h 内 → 拦截（消费者在 shell 里读不到凭据，派了也是白跑）。
-from src.kernel.config import env_int as _env_int  # 与全仓共用同一套 env 解析（S-12 收敛）
-
-
 # 新鲜度窗口 24h：取值依据见 docs/issue-6562/spec.md「运行参数」表（待实测项已标注）。
 # 旧注释称「与 runtime 隔离时长同口径」是自指（仓库并无该 24h 隔离常量），已删除以免误导出。
 _ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)

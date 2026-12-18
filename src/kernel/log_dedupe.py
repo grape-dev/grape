@@ -121,3 +121,46 @@ class WindowDeduper:
         with self._lock:
             entry = self._state.get(key)
         return entry[2] if entry else 0
+
+
+_ALERT_STATES: dict[str, dict[str, float]] = {}
+_ALERT_LOCKS: dict[str, threading.Lock] = {}
+_ALERT_REGISTRY_LOCK = threading.Lock()
+
+
+def alert_state(namespace: str) -> dict[str, float]:
+    """返回 ``namespace`` 的进程内告警去重表。"""
+    with _ALERT_REGISTRY_LOCK:
+        return _ALERT_STATES.setdefault(namespace, {})
+
+
+def _alert_lock(namespace: str) -> threading.Lock:
+    with _ALERT_REGISTRY_LOCK:
+        lock = _ALERT_LOCKS.get(namespace)
+        if lock is None:
+            lock = _ALERT_LOCKS[namespace] = threading.Lock()
+        return lock
+
+
+def alert_once(namespace: str, key: str, ttl: float, max_keys: int) -> bool:
+    """记录一次告警并返回是否首次告警。
+
+    同一 ``key`` 在 ``ttl`` 秒内重复到达返回 False；每次触达顺带回收过期键与
+    超出 ``max_keys`` 的半数最旧键，长驻进程的进程内表不会无界增长。多个 worker
+    进程各自独立，跨进程唯一性依赖共享存储。
+    """
+    state = alert_state(namespace)
+    now = time.time()
+    with _alert_lock(namespace):
+        stale = [k for k, ts in state.items()
+                 if now - float(ts or 0) > ttl]
+        for k in stale:
+            state.pop(k, None)
+        if len(state) > max_keys:
+            overflow = sorted(state.items(), key=lambda kv: float(kv[1] or 0))
+            for k, _ts in overflow[:len(overflow) // 2]:
+                state.pop(k, None)
+        if key in state:
+            return False
+        state[key] = now
+    return True
