@@ -13388,7 +13388,10 @@ from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
 )
 register_migration(
-    version="202612140001",
+    # dev 合并改号：202612140001 已被 dev 的 issue2075-folded-terminal-table 盖章占用，
+    # 同号异名会被版本表判「已执行」而永久跳过；202612180001/2 已被 #7419
+    # events 补索引迁移占用，本迁移顺延取 202612180003。
+    version="202612180003",
     name="issue6708-opencode-probe-metrics-columns",
     kind="safe",
     fn=_fn_opencode_metrics_columns,

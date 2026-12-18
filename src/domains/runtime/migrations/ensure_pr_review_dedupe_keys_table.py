@@ -1,4 +1,4 @@
-"""PR 审查去重账本表（迁移 202612170002，Issue #7083）。
+"""PR 审查去重账本表（迁移 202612170003，Issue #7083）。
 
 去重键此前内嵌在 ``events.payload._pr_review_dedupe_keys``，查询按
 ``payload LIKE '%key%'`` 前导通配扫至 200 行、再逐行 ``json.loads`` 精确比对
@@ -89,7 +89,7 @@ def _utc_naive(raw) -> str:
         return datetime.fromisoformat(iso).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     except Exception as e:  # noqa: BLE001 - 解析失败按无效时间跳过，不写错形值
         from src.kernel.config import log
-        log.warning(f"202612170002: skip backfill row, unparsable created_at={raw!r}: {e}")
+        log.warning(f"202612170003: skip backfill row, unparsable created_at={raw!r}: {e}")
         return ""
 
 
@@ -169,7 +169,7 @@ def _ensure_pr_review_dedupe_keys_table() -> None:
         c.execute(_INDEX_EVENTS_CREATED)
         _registered = _register_recent_keys(c)
         db.commit()
-    log.info(f"202612170002: ensured {_TABLE} + lookup/prune index + events a2a/created index "
+    log.info(f"202612170003: ensured {_TABLE} + lookup/prune index + events a2a/created index "
              f"(backfilled {_registered} recent keys)")
 
 
@@ -181,27 +181,27 @@ def _verify_pr_review_dedupe_keys_table() -> None:
     c = db.cursor()
     c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (_TABLE,))
     if not c.fetchone():
-        raise RuntimeError(f"202612170002 post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
+        raise RuntimeError(f"202612170003 post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
     _cols = {r[1] for r in c.execute(f"PRAGMA table_info({_TABLE})").fetchall() or []}
     for _col in ("dedupe_hash", "event_seq"):
         if _col not in _cols:
             raise RuntimeError(
-                f"202612170002 post_check 未收敛：{_TABLE} 缺列 {_col}（旧表形态未重建）")
+                f"202612170003 post_check 未收敛：{_TABLE} 缺列 {_col}（旧表形态未重建）")
     _indexes = {r[1] for r in c.execute(f"PRAGMA index_list({_TABLE})").fetchall() or []}
     for _idx in ("idx_pr_review_dedupe_keys_lookup", "idx_pr_review_dedupe_keys_created"):
         if _idx not in _indexes:
             raise RuntimeError(
-                f"202612170002 post_check 未收敛：{_TABLE} 缺索引 {_idx}")
+                f"202612170003 post_check 未收敛：{_TABLE} 缺索引 {_idx}")
     _event_indexes = {r[1] for r in c.execute("PRAGMA index_list(events)").fetchall() or []}
     for _idx in ("idx_events_repo_issue_agent_status", "idx_events_created_at"):
         if _idx not in _event_indexes:
             raise RuntimeError(
-                f"202612170002 post_check 未收敛：events 缺 {_idx}")
-    log.info(f"202612170002 post_check 通过：{_TABLE} 与索引在位")
+                f"202612170003 post_check 未收敛：events 缺 {_idx}")
+    log.info(f"202612170003 post_check 通过：{_TABLE} 与索引在位")
 
 
 MIGRATION = {
-    "version": "202612170002",
+    "version": "202612170003",
     "name": "ensure-pr-review-dedupe-keys-table",
     "kind": "safe",
     "fn": _ensure_pr_review_dedupe_keys_table,
