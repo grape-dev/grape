@@ -48,8 +48,9 @@ pytest CLI 的路径式 nodeid 不是同一写法。滞留只在本次收集到�
 ## 基线刷新
 
 - `configs/f811_baseline.json` 72 → 66（实测下降，`--update-baseline` 收紧）。
-- `configs/async_blocking_baseline.json` 282 → 283（实测上升，走 `--allow-increase`；净新增 1 处
-  为 `src/domains/runtime/issue_resume.py:26` 的 A7 形态，本次不修运行态代码）。
+- `configs/async_blocking_baseline.json` 282 → 287（实测上升，走 `--allow-increase`）：实测多出的
+  5 处全在运行态 `src`——`issue_resume.py:26`、`metric_rollup.py` 两处、`event_store.py`、
+  `event_pipeline.py`；本任务不改运行态代码。
 - `configs/undefined_names_baseline.json` 保持 0。
 
 ## 测试 seam
