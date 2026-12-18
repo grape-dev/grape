@@ -86,17 +86,19 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   box-shadow:0 1px 2px rgba(0,0,0,.34),0 8px 24px -12px rgba(0,0,0,.6)}
 .sb-repopanel[hidden]{display:none}
 .sb-repopanel .sb-reposearchwrap{position:relative;display:flex;align-items:center;margin:0 0 8px;flex-shrink:0}
-.sb-reposearch-icon{position:absolute;left:10px;top:50%;transform:translateY(-50%);width:13px;height:13px;
+.sb-reposearch-icon{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:13px;height:13px;
   color:var(--rp-muted);fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;pointer-events:none}
-.sb-repopanel .sb-reposearch{width:100%;box-sizing:border-box;height:32px;padding:0 30px 0 30px;
-  border:1px solid transparent;border-radius:8px;background:var(--rp-hover);color:var(--rp-fg);
+.sb-reposearch{width:100%;box-sizing:border-box;height:32px;padding:0 30px 0 28px;
+  border:1px solid var(--rp-line);border-radius:8px;background:var(--c);color:var(--rp-fg);
   font:inherit;font-size:12.5px;line-height:1.4;outline:none;-webkit-appearance:none;appearance:none;
-  transition:border-color .15s ease,background .15s ease}
+  transition:border-color .15s ease}
 .sb-repopanel .sb-reposearch::placeholder{color:var(--rp-muted);font-size:12.5px}
-.sb-repopanel .sb-reposearch:focus{background:transparent;border-color:var(--rp-line)}
+.sb-repopanel .sb-reposearch:focus{background:var(--c);border-color:var(--rp-blue)}
 .sb-repopanel .sb-reposearch::-webkit-search-cancel-button{-webkit-appearance:none}
-.sb-repopanel .sb-reposearchclear{position:absolute;right:8px;top:50%;transform:translateY(-50%);
-  border:none;background:transparent;color:var(--rp-muted);cursor:pointer;font-size:12px;padding:2px 4px}
+.sb-reposearchclear{position:absolute;right:5px;top:50%;transform:translateY(-50%);
+  width:22px;height:22px;padding:0;border:none;border-radius:6px;background:transparent;
+  color:var(--rp-muted);cursor:pointer;font-size:11px;line-height:22px;text-align:center}
+.sb-reposearchclear:hover{background:var(--rp-hover);color:var(--rp-fg)}
 .sb-repochips{display:flex;flex-wrap:nowrap;gap:6px;padding:0 0 2px;flex-shrink:0;
   overflow-x:auto;scrollbar-width:none}
 .sb-repochips::-webkit-scrollbar{display:none}
