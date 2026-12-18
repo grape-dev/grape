@@ -1,0 +1,19 @@
+# 必载 Loki 告警名清单（Issue #7415）——「缺了必须立刻知道」的 Loki ruler 规则名。
+#
+# 消费方：`bash deploy/grafana/import-dashboards.sh --check`（同一脚本的 Prometheus /
+# Grafana 清单走 alerts/expected-alertnames.txt，两份清单**分开求差**，互不影响）。
+# 脚本取 Loki ruler `/prometheus/api/v1/rules` 的已加载规则 name，与本清单求差：
+# 缺失逐条打印并以非 0 退出；Loki 不可达同样非 0（fail-closed，无法证明完整不得算通过）。
+# Loki 地址用 LOKI_URL 覆盖（默认 http://127.0.0.1:3100），多租户部署用 LOKI_ORG_ID 注入
+# X-Scope-OrgID。
+#
+# 维护口径：
+#   · 只登记本次要证明「已加载」的三条日志规则。`deploy/loki-rules.yml` 里更早的规则
+#     （502 率、OTLP 导出、生命周期、bg 慢持有）故意不登记——它们在生产长期未纳入
+#     ruler 下发清单，登记进来会让自检因历史缺口恒红，反而盖住真正的新缺口。
+#   · 名字必须与 `deploy/loki-rules.yml` 的 `alert:` 逐字一致（拼错一个字母自检永远红）。
+#   · 名单的前提是生产 Loki 已开启 ruler 并加载本文件，下发步骤见 deploy/README.md
+#     「日志类故障告警（Issue #7415）」；ruler 未启用时自检红是正确行为。
+GrapeRuntimeClaim4xxHigh
+GrapeDbSchemaDrift1054Logs
+GrapeReleaseGuardFailOpenLogs

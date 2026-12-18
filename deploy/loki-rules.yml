@@ -12,9 +12,14 @@
 #     storage:
 #       type: local
 #       local:
-#         rule_path: /loki/rules
+#         directory: /var/lib/loki/rules    # 规则存储目录：只扫 <directory>/<tenant>/ 下的文件
+#     rule_path: /var/lib/loki/scratch      # ruler 临时目录，不是规则存储位置
 #     ring: ...
-#   把本文件放入 Loki 的规则目录（或 `loki -config.file` 指向的 ruler 目录）后 reload。
+#   local storage 只从 <directory>/<tenant>/ 读取：拷贝到 /var/lib/loki/rules/<tenant>/grape.yml
+#   后 systemctl reload loki（或 SIGHUP）触发重扫；放根目录不会被加载。
+#   免登机下发走 ruler API：POST /loki/api/v1/rules/{namespace}，请求体必须是单个
+#   规则组 {name, interval, rules}（Content-Type: application/yaml）；本文件顶层是
+#   groups: 列表，需按组拆分逐个 POST（见 deploy/README.md「下发」）。
 #   校验：`promtool check rules` 不适用于 LogQL，可用 `logcli` 手工跑 expr 验证。
 #
 # 阈值口径：0.5% = 发布窗口可容忍上限（与 scripts/deploy-drain.sh 的
@@ -91,6 +96,25 @@ groups:
           summary: "nginx gateway cannot connect to the OTLP collector"
           description: "The gateway exporter cannot establish a connection to the collector. Confirm Alloy is listening on :4318 and Tempo :4317 is reachable from Alloy. See Issue #6709."
 
+      # Issue #7415：认领链路 4xx 断链（日志口径——4xx 结构性不进 grape_http_requests_total
+      # 的 5xx 告警，仓内原先对 405/422 无任何规则）。
+      # 口径只认 nginx access.log 已解析出的 status 与 path 两个 label
+      # （deploy/alloy-config.alloy 把 runtimes/<id>、tasks/<id> 归一成 <id>，前缀不变），
+      # 不用行过滤 `|~ " 405 "`：combined 格式里 bytes=405、UA 含 " 405 " 的 2xx 会被算进来。
+      # 普通客户端 4xx（400/401/403/404）不计入，防用户误操作顶到阈值。
+      # 基线 ≈12,041 次/小时（≈2,000/10m），阈值 60/10m 只挡结构性断链；
+      # 该规则在 #7000/#6624 修复前会长期 firing，静音与到期条件见 deploy/README.md
+      # 「日志类故障告警（Issue #7415）」。
+      - alert: GrapeRuntimeClaim4xxHigh
+        expr: |
+          sum(count_over_time({job="nginx-access", status=~"405|422", path=~"/api/runtime/.*|/api/tasks/.*"}[10m])) > 60
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Runtime claim endpoints returning 405/422 (nginx access log)"
+          description: "More than 60 requests to /api/runtime/ or /api/tasks/ answered 405/422 in 10m, stable for another 10m. 405 on a claim endpoint means the route exists but the method is rejected (claim link broken); 422 means the payload was rejected before dispatch. Ordinary client 4xx (400/401/403/404) is not counted. Check `sum by (status, path) (count_over_time({job=\"nginx-access\", status=~\"405|422\", path=~\"/api/runtime/.*|/api/tasks/.*\"}[10m]))` for the split, and whether the fix for #7000/#6624 is deployed."
+
   # Issue #4458：进程退出归因 / webhook 5xx / bg 慢持有的日志口径（可与 #3847 网关规则并存）。
   - name: grape-lifecycle
     rules:
@@ -127,3 +151,32 @@ groups:
         annotations:
           summary: "Background db_lock slow/hold-max hold observed"
           description: "A bg:<job>#<slot> holder exceeded the hold budget or was reported by the watchdog. Inspect owner_kind/holder_stack fields; long batch tasks should switch to segmented locking (segmented_hold). See Issue #4458."
+
+      # Issue #7415：MySQL 1054（Unknown column）schema 漂移——迁移未执行时读写侧恒失败，
+      # 但除应用 WARNING 日志外没有任何指标可挂。
+      # 按 host 聚合：30+ 安装实例会各自重复记录同一漂移，`sum(...)` 把实例数当倍数、
+      # 阈值被稀释；改成单实例超阈即告警。阈值 20/10m/host 的校准命令：
+      #   logcli query 'sum by (host) (count_over_time({job=~"grape-.*"} |= "Unknown column" |= "1054" [10m]))'
+      - alert: GrapeDbSchemaDrift1054Logs
+        expr: |
+          sum by (host) (count_over_time({job=~"grape-.*"} |= "Unknown column" |= "1054" [10m])) > 20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL 1054 Unknown column repeating on one host"
+          description: "A single host keeps logging `Unknown column ... 1054` for 10m: a migration has not run and the read/write path fails on every call. Compare the column against the registered migrations (src/domains/*/migrations*), then run the pending migration on that host. Aggregated per host on purpose — summing across installs would divide the threshold by instance count."
+
+      # Issue #7415：release guard 静默 fail-open（守卫被禁用等于门禁失效，交付到错误 Issue）。
+      # 日志原文见 src/domains/runtime/vcs/release_guard.py：
+      #   `release guard: task issue lookup fail-open (guard disabled)`
+      # 窗口收窄到 10m（原建议 30m）：修复后最多 10m 自动恢复，不会因窗口残留反复 firing。
+      - alert: GrapeReleaseGuardFailOpenLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "release guard: task issue lookup fail-open" [10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "release guard fail-open: task issue lookup disabled the guard"
+          description: "The release guard could not look up the task's issue and disabled itself, so a PR can be delivered to the wrong Issue. Read the guard fields on the same line (task/repo/pr), confirm the issue lookup path (DB/runtime route) is healthy, then re-run the delivery. See Issue #7415."
