@@ -657,126 +657,128 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
 
     out: Dict[str, Dict[str, float]] = {}
     try:
-        with db_lock:
-            c = db.cursor()
-            # ① 在跑/排队：卡住数（dispatched/running 且 started_at 早于阈值）+ 排队数
-            for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(stuck_bound):
+        # 每项指标各自取锁（public 原语内部 read_cursor_for / cursor_for），不再把整轮扫描
+        # 罩在同一个临界区里：一轮告警求值横跨多条聚合查询，整段持锁期间同进程的 HTTP
+        # 读请求（/internal/*）全部排在它后面。
+        # ① 在跑/排队：卡住数（dispatched/running 且 started_at 早于阈值）+ 排队数
+        for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(stuck_bound):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            _row(m)
+            m["task_queued"] += float(queued or 0)
+            m["task_stuck"] += float(stuck or 0)
+        # ② 终态任务按仓库×状态计数，带**时间下界**（失败率窗口）——聚合在 SQL 侧做
+        for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            cnt = float(n or 0)
+            m["_done"] += cnt
+            if (status or "").lower() != "completed":
+                m["_bad"] += cnt
+        # ②b Issue #516 M3：超时失败计数（worker 超时 kill 上报的
+        # "timed out after" 签名，PR #722 起常量集中在 task_timeout.py），
+        # 按仓库聚合供 task_timeout 告警规则消费
+        for repo_key, n in _rt_alerts.alerts_task_timeout(fail_cutoff, _TIMEOUT_FAIL_SIGNATURE):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m["task_timeout"] = m.get("task_timeout", 0.0) + float(n or 0)
+        # ②c Issue #3822 轨 C：模型配置故障（同一 task 24h 内 Model not found ≥2 次已升级）
+        # 按仓库聚合。窗口独立于 5 分钟失败率窗口（24h），与 task_timeout 同口径查询
+        # （status='failed' + completed_at 下界 + 签名 LIKE），不新增扫描形态。
+        for repo_key, n in _rt_alerts.alerts_task_model_config_alert(model_config_cutoff):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
+        # ②e Issue #5484：完成时点缺交接（errors 的 HANDOFF_MISSING 条目），
+        # 按仓库、1h 窗口聚合；仓库维度按 2h 存在期保留，完成滑出窗口后计数为 0
+        # → 求值器走 resolved 分支（与 #3750 PRESENCE 同型）。独立 try/except：
+        # 旧库/查询失败只丢这一项。
+        try:
+            for repo_key, n in _rt_alerts.alerts_completed_no_handoff_split(
+                    _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_WINDOW_SEC)),
+                    _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_PRESENCE_SEC))):
                 m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
                                               "_done": 0.0, "_bad": 0.0,
                                               "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                               "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                _row(m)
-                m["task_queued"] += float(queued or 0)
-                m["task_stuck"] += float(stuck or 0)
-            # ② 终态任务按仓库×状态计数，带**时间下界**（失败率窗口）——聚合在 SQL 侧做
-            for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                cnt = float(n or 0)
-                m["_done"] += cnt
-                if (status or "").lower() != "completed":
-                    m["_bad"] += cnt
-            # ②b Issue #516 M3：超时失败计数（worker 超时 kill 上报的
-            # "timed out after" 签名，PR #722 起常量集中在 task_timeout.py），
-            # 按仓库聚合供 task_timeout 告警规则消费
-            for repo_key, n in _rt_alerts.alerts_task_timeout(fail_cutoff, _TIMEOUT_FAIL_SIGNATURE):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                m["task_timeout"] = m.get("task_timeout", 0.0) + float(n or 0)
-            # ②c Issue #3822 轨 C：模型配置故障（同一 task 24h 内 Model not found ≥2 次已升级）
-            # 按仓库聚合。窗口独立于 5 分钟失败率窗口（24h），与 task_timeout 同口径查询
-            # （status='failed' + completed_at 下界 + 签名 LIKE），不新增扫描形态。
-            for repo_key, n in _rt_alerts.alerts_task_model_config_alert(model_config_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
-            # ②e Issue #5484：完成时点缺交接（errors 的 HANDOFF_MISSING 条目），
-            # 按仓库、1h 窗口聚合；仓库维度按 2h 存在期保留，完成滑出窗口后计数为 0
-            # → 求值器走 resolved 分支（与 #3750 PRESENCE 同型）。独立 try/except：
-            # 旧库/查询失败只丢这一项。
-            try:
-                for repo_key, n in _rt_alerts.alerts_completed_no_handoff_split(
-                        _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_WINDOW_SEC)),
-                        _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_PRESENCE_SEC))):
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
-            except Exception as cz:  # noqa: BLE001 - 单项指标失败不得连带其它指标
-                log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
-            # ②d Issue #3750：webhook 验签拒绝（近 60s 按仓库计数）——按仓库维度记账，
-            # 全局计数会被正常 webhook 流量稀释导致漏报。**独立 try/except**：旧库未建表
-            # 或查询失败只丢这一项指标，绝不能连带其它七项指标一起变空。
-            #
-            # 维度存在期（PRESENCE）比统计窗口长：本求值器只遍历「本轮有指标的仓库」，
-            # 若拒绝一到 0 就把仓库从维度集合里摘掉，已 firing 的事件永远等不到 resolved
-            # ——「把旧 secret 的 hook 删掉」这个修好动作反而看不到恢复。故按 15 分钟存在期
-            # 保留维度、指标值取 60s 计数（0 = 已恢复 → 正常走 resolved 分支）。
-            try:
-                from src.domains.insight.observability import webhook_rejects as _wr
-                # 一次条件聚合同时回答「哪些仓库仍在存在期内」与「各窗口内计数」：
-                # 原实现对 15 分钟/60 秒窗口各发一条全表范围扫描，两遍读同一批行。
-                # 结果里的每个 key 都处于存在期内，value=0 即「已恢复」→ 走 resolved 分支。
-                _split = _wr.count_recent_split(c, WEBHOOK_REJECT_WINDOW_SEC,
+                m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
+        except Exception as cz:  # noqa: BLE001 - 单项指标失败不得连带其它指标
+            log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
+        # ②d Issue #3750：webhook 验签拒绝（近 60s 按仓库计数）——按仓库维度记账，
+        # 全局计数会被正常 webhook 流量稀释导致漏报。**独立 try/except**：旧库未建表
+        # 或查询失败只丢这一项指标，绝不能连带其它七项指标一起变空。
+        #
+        # 维度存在期（PRESENCE）比统计窗口长：本求值器只遍历「本轮有指标的仓库」，
+        # 若拒绝一到 0 就把仓库从维度集合里摘掉，已 firing 的事件永远等不到 resolved
+        # ——「把旧 secret 的 hook 删掉」这个修好动作反而看不到恢复。故按 15 分钟存在期
+        # 保留维度、指标值取 60s 计数（0 = 已恢复 → 正常走 resolved 分支）。
+        try:
+            from src.domains.insight.observability import webhook_rejects as _wr
+            # 一次条件聚合同时回答「哪些仓库仍在存在期内」与「各窗口内计数」：
+            # 原实现对 15 分钟/60 秒窗口各发一条全表范围扫描，两遍读同一批行。
+            # 结果里的每个 key 都处于存在期内，value=0 即「已恢复」→ 走 resolved 分支。
+            with db_lock:
+                _split = _wr.count_recent_split(db.cursor(), WEBHOOK_REJECT_WINDOW_SEC,
                                                 WEBHOOK_REJECT_PRESENCE_SEC)
-                for repo_key, _n in _split.items():
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["webhook_token_mismatch"] = float(_n or 0)
-            except Exception as _e:
-                log.warning(f"obs webhook reject metrics skipped: {_e}")
-            # ②f Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
-            # 仓库维度取和）。errors 累计条目由 sandbox_setup_retry 写；独立 try/except，
-            # 查询失败只丢这两项指标，不连带其它指标变空。
-            try:
-                _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
-                for (repo_key, _reason, _provider, _failed, _retry, _exh) in \
-                        _rt_alerts.alerts_sandbox_setup_metrics(_sb_cutoff):
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["sandbox_setup_failed"] = m.get("sandbox_setup_failed", 0.0) + float(_failed or 0)
-                    m["sandbox_setup_retry_total"] = (m.get("sandbox_setup_retry_total", 0.0)
-                                                      + float(_retry or 0))
-                    m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
-                                                          + float(_exh or 0))
-            except Exception as _e:
-                log.warning(f"obs sandbox setup metrics skipped: {_e}")
-            # ②f Issue #4888：沙箱平台限流/资源不足回队（非引擎失败），按仓库取和。
-            try:
-                _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
-                for (repo_key, _reason, _provider, _rq, _thr, _res) in \
-                        _rt_alerts.alerts_sandbox_resource_metrics(_sr_cutoff):
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["sandbox_resource_requeued"] = (
-                        m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
-            except Exception as _e:
-                log.warning(f"obs sandbox resource metrics skipped: {_e}")
-            # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
-            for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
+            for repo_key, _n in _split.items():
                 m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
                                               "_done": 0.0, "_bad": 0.0,
                                               "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                               "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                bad = (status or "").lower() != "completed"
-                m["_mut0_tot"] += float(n0 or 0)
-                m["_mut1_tot"] += float(n1 or 0)
-                if bad:
-                    m["_mut0_bad"] += float(n0 or 0)
-                    m["_mut1_bad"] += float(n1 or 0)
+                m["webhook_token_mismatch"] = float(_n or 0)
+        except Exception as _e:
+            log.warning(f"obs webhook reject metrics skipped: {_e}")
+        # ②f Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
+        # 仓库维度取和）。errors 累计条目由 sandbox_setup_retry 写；独立 try/except，
+        # 查询失败只丢这两项指标，不连带其它指标变空。
+        try:
+            _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+            for (repo_key, _reason, _provider, _failed, _retry, _exh) in \
+                    _rt_alerts.alerts_sandbox_setup_metrics(_sb_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["sandbox_setup_failed"] = m.get("sandbox_setup_failed", 0.0) + float(_failed or 0)
+                m["sandbox_setup_retry_total"] = (m.get("sandbox_setup_retry_total", 0.0)
+                                                  + float(_retry or 0))
+                m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
+                                                      + float(_exh or 0))
+        except Exception as _e:
+            log.warning(f"obs sandbox setup metrics skipped: {_e}")
+        # ②f Issue #4888：沙箱平台限流/资源不足回队（非引擎失败），按仓库取和。
+        try:
+            _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+            for (repo_key, _reason, _provider, _rq, _thr, _res) in \
+                    _rt_alerts.alerts_sandbox_resource_metrics(_sr_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["sandbox_resource_requeued"] = (
+                    m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
+        except Exception as _e:
+            log.warning(f"obs sandbox resource metrics skipped: {_e}")
+        # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
+        for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            bad = (status or "").lower() != "completed"
+            m["_mut0_tot"] += float(n0 or 0)
+            m["_mut1_tot"] += float(n1 or 0)
+            if bad:
+                m["_mut0_bad"] += float(n0 or 0)
+                m["_mut1_bad"] += float(n1 or 0)
     except Exception as e:
         log.warning(f"obs repo metrics failed: {e}")
     # Issue #6274 问题 3：coding 同段在途 PR 阻塞指标。独立于 insight db_lock 段
