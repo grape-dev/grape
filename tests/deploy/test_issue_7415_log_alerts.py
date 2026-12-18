@@ -17,6 +17,7 @@ import re
 import socket
 import socketserver
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -179,9 +180,10 @@ def _section(text, start, end):
     return text[i: text.index(end, i)]
 
 
-def test_readme_ruler_provisioning_matches_local_storage_layout():
+def test_readme_ruler_provisioning_matches_local_storage_layout(tmp_path):
     """local storage 的 ruler 只扫 <directory>/<tenant>/，且 Loki 没有
     /prometheus/api/v1/rules/reload 端点——按字面执行必须能加载。"""
+    yaml = pytest.importorskip("yaml")
     deploy = _section(
         README.read_text(encoding="utf-8"),
         "## 日志类故障告警", "## 网关发布窗口",
@@ -189,10 +191,79 @@ def test_readme_ruler_provisioning_matches_local_storage_layout():
     assert "/prometheus/api/v1/rules/reload" not in deploy, (
         "Loki ruler 无此端点（curl 必 404），文档不得教人调用"
     )
-    assert "/loki/api/v1/rules" in deploy, "ruler API 是即时下发通道"
     assert "<tenant>/grape.yml" in deploy, (
         "local storage 缺 tenant 子目录不会被扫描，根目录 grape.yml 不加载"
     )
+
+    # 按 README「方式一」原样执行：/loki/api/v1/rules/{ns} 只收单个规则组
+    # {name, interval, rules} 且 Content-Type: application/yaml，整份 loki-rules.yml
+    # 顶层是 groups: 列表，直接 POST 会被 ruler 拒收（规则不加载）。
+    snippet = next(
+        (b for b in re.findall(r"```bash\n(.*?)```", deploy, flags=re.S)
+         if "/loki/api/v1/rules" in b),
+        None,
+    )
+    assert snippet, "README 缺少 ruler API 下发示例"
+
+    received = []
+
+    class _Ruler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler 约定
+            length = int(self.headers.get("Content-Length", 0))
+            received.append({
+                "path": self.path,
+                "content_type": self.headers.get("Content-Type", ""),
+                "org": self.headers.get("X-Scope-OrgID", ""),
+                "body": self.rfile.read(length),
+            })
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, fmt, *args):  # noqa: A002 - 与基类签名一致
+            pass
+
+    srv, port = _serve(_Ruler)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+        "LOKI_URL": f"http://127.0.0.1:{port}",
+        "LOKI_ORG_ID": "grape-test",
+    })
+    try:
+        proc = subprocess.run(
+            ["bash", "-e", "-c", snippet], capture_output=True, text=True,
+            env=env, timeout=60,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert proc.returncode == 0, f"README 下发示例执行失败：\n{proc.stdout}\n{proc.stderr}"
+
+    groups = {g["name"]: g for g in yaml.safe_load(
+        LOKI_RULES.read_text(encoding="utf-8"))["groups"]}
+    assert len(received) == len(groups), (
+        f"应按组拆分逐个 POST（{len(groups)} 个组），实际发出 {len(received)} 个请求"
+    )
+    posted = []
+    for req in received:
+        assert req["path"] == "/loki/api/v1/rules/grape", req["path"]
+        assert req["content_type"].startswith("application/yaml"), req["content_type"]
+        assert req["org"] == "grape-test", req["org"]
+        body = yaml.safe_load(req["body"])
+        assert isinstance(body, dict) and "groups" not in body, (
+            "请求体顶层必须是单个规则组 {name, rules}，不能是整份文件的 groups: 列表"
+        )
+        assert "name" in body and "rules" in body, body.keys()
+        assert body["name"] in groups, body["name"]
+        assert [r["alert"] for r in body["rules"]] == [
+            r["alert"] for r in groups[body["name"]]["rules"]
+        ]
+        posted.append(body["name"])
+    assert set(posted) == set(groups)
 
 
 def test_loki_rules_header_comment_names_real_storage_keys():
