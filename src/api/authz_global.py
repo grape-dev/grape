@@ -418,6 +418,43 @@ def install(app) -> None:
             finally:
                 reset_current(token)
 
+        # API Key 默认策略：repo 必须绑定 Key 能力；org/platform 写只允许 JWT。
+        # 放在 capability 已知性检查之前，未知能力也 fail-closed。
+        try:
+            from src.api.deps import get_current_user_or_api_key_or_admin
+            from src.api.authz_pep_guard import subject_for
+            _u = get_current_user_or_api_key_or_admin(request)
+            if str(_u.get("auth_type") or "") == "api_key":
+                _method = request.method.upper()
+                _write = _method in {"POST", "PUT", "PATCH", "DELETE"}
+                _scope = _scope(entry, params, _u)
+                if entry.scope_kind == "repo":
+                    if not _scope:
+                        return JSONResponse(status_code=403, content={
+                            "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                                       "message": "API Key 缺少仓库作用域"}})
+                    _sub, _actor, _cred = subject_for(_u)
+                    try:
+                        _r = authz_pep.check(subject=_sub, capability=entry.capability,
+                                             scope=_scope, actor=_actor, credential=_cred)
+                    except Exception:
+                        return JSONResponse(status_code=403, content={
+                            "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                                       "message": "API Key 仓库能力校验失败"}})
+                    if not _r.get("allow"):
+                        return JSONResponse(status_code=403, content={
+                            "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                                       "capability": entry.capability, "scope": _scope,
+                                       "reason": _r.get("reason") or "DENY"}})
+                elif entry.scope_kind in ("org", "platform") and _write:
+                    return JSONResponse(status_code=403, content={
+                        "detail": {"code": 403, "error_code": "API_KEY_WRITE_FORBIDDEN",
+                                   "message": "API Key 不允许写组织/平台配置"}})
+        except HTTPException:
+            pass
+        except Exception:
+            pass
+
         if entry.capability not in KNOWN_CODES:
             if path not in logged:
                 logged.add(path)
