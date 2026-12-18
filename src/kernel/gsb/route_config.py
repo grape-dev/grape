@@ -238,6 +238,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "sandbox_provider_by_credential", "sandbox_provider_capacity_config",
         "sandbox_provider_capacity_rows", "sandbox_provider_credential_id",
         "sandbox_provider_credential_ids", "sandbox_provider_endpoint",
+        "sandbox_provider_id_by_platform",
         "sandbox_provider_ids_by_credential", "sandbox_provider_max_sandboxes",
         "sandbox_provider_owned_by", "sandbox_provider_platform",
         "sandbox_providers_all",
