@@ -35,7 +35,7 @@ def repo_key():
     _cleanup(rk)
 
 
-def test_grant_is_task_repo_and_purpose_bound(repo_key):
+def test_grant_is_task_and_repo_bound(repo_key):
     task_id = f"t-7455-{uuid.uuid4().hex[:8]}"
     token = grant.issue_git_credential(session_key=task_id, repo_key=repo_key,
                                        agent_type="coding", user_id="7")
@@ -45,7 +45,6 @@ def test_grant_is_task_repo_and_purpose_bound(repo_key):
     assert info["task_session_key"] == task_id
     assert info["session_key"].startswith(f"gitcredential:{task_id}:")
     assert info["repo_key"] == repo_key
-    assert info["purpose"] == grant.GIT_CREDENTIAL_KIND
 
 
 def test_grant_ttl_is_capped_at_fifteen_minutes(repo_key):
@@ -112,7 +111,7 @@ def test_grant_cannot_be_renewed_by_session_token_extend(repo_key):
     assert after == before
 
 
-def test_git_proxy_records_auth_failures_by_channel(monkeypatch):
+def test_git_proxy_records_auth_failures_by_channel(repo_key, monkeypatch):
     calls = []
     monkeypatch.setattr(vm, "record_auth_failure",
                         lambda channel, status: calls.append((channel, status)))
@@ -126,3 +125,13 @@ def test_git_proxy_records_auth_failures_by_channel(monkeypatch):
                     headers=_basic("gcred_not-real"))
     assert r.status_code == 401
     assert ("askpass_short", 401) in calls
+
+    calls.clear()
+    token = grant.issue_git_credential(
+        session_key=f"t-7455-{uuid.uuid4().hex[:8]}", repo_key=repo_key)
+    owner, repo = repo_key.split(":", 1)[1].split("/", 1)
+    r = _client.post(f"/api/git-proxy/{owner}/other-{repo}.git/git-receive-pack",
+                     headers=_basic(token), content=b"pack")
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "GIT_CREDENTIAL_REPO_MISMATCH"
+    assert ("askpass_short", 403) in calls

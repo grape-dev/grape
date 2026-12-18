@@ -1,6 +1,9 @@
 import logging
 
-from src.domains.runtime.agents.executor import _build_acp_envs
+from src.domains.runtime.agents.executor import (
+    _build_acp_envs,
+    _build_cloud_sandbox_env,
+)
 from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
 from src.kernel import vcs_token_mode as mode_mod
 
@@ -85,3 +88,31 @@ def test_short_mode_env_override_from_process_env(monkeypatch):
     env = _build_acp_envs({}, _proc_env())
     assert not [k for k in env if is_vcs_token_env(k)]
     assert env["GRAPE_SESSION_TOKEN"] == "tk_session_value"
+
+
+def test_short_mode_drops_sandbox_env_vcs_tokens(monkeypatch):
+    _clear_mode(monkeypatch)
+    proc_env = dict(_proc_env(), GRAPE_VCS_TOKEN_MODE="short")
+    env = _build_acp_envs({"BOT_GITCODE_TOKEN": "sandbox-leak"}, proc_env)
+    assert not [k for k in env if is_vcs_token_env(k)]
+    assert "sandbox-leak" not in env.values()
+
+
+def test_cloud_sandbox_env_short_drops_git_bot_token_and_vcs_tokens(monkeypatch):
+    _clear_mode(monkeypatch)
+    proc_env = dict(_proc_env(), GRAPE_VCS_TOKEN_MODE="short")
+    env = _build_cloud_sandbox_env(
+        proc_env, "long-lived-bot",
+        sandbox_envs={"GIT_BOT_TOKEN": "sandbox-long", "BOT_TOKEN": "sandbox-bot"})
+    assert "GIT_BOT_TOKEN" not in env
+    assert not [k for k in env if is_vcs_token_env(k)]
+    assert env["GRAPE_SESSION_TOKEN"] == "tk_session_value"
+    for secret in ("long-lived-bot", "sandbox-long", "sandbox-bot", "bot-gc-secret"):
+        assert secret not in env.values()
+
+
+def test_cloud_sandbox_env_legacy_keeps_git_bot_token(monkeypatch):
+    _clear_mode(monkeypatch)
+    env = _build_cloud_sandbox_env(_proc_env(), "long-lived-bot")
+    assert env["GIT_BOT_TOKEN"] == "long-lived-bot"
+    assert env["BOT_GITCODE_TOKEN"] == "bot-gc-secret"
