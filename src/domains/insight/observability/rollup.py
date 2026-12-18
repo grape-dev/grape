@@ -73,7 +73,7 @@ def snapshot_runtimes() -> Dict[str, int]:
     prepared: List[tuple] = []
     for rid, device, cpu, mem, disk, bw, health, status, last_seen in rows:
         # 在线信号（SLO 可用率）：采样时刻心跳是否新鲜。时间口径按 UTC 解析，
-        # 解析不出/过期 → 0（"没证据在线"就不算在线，不自造 1）。
+        # 解析不出/过期 → 0（"没证据在线"就不算在线，不自造 1），采样行照常落库。
         online = 0
         try:
             _ls = normalize_event_time(last_seen)
@@ -82,13 +82,16 @@ def snapshot_runtimes() -> Dict[str, int]:
                 if _d.tzinfo is None:
                     _d = _d.replace(tzinfo=timezone.utc)
                 online = 1 if (now - _d).total_seconds() <= ONLINE_WINDOW_SEC else 0
+        except Exception:
+            online = 0
+        try:
             prepared.append(
                 (int(rid), device or "", now_iso,
                  float(cpu or 0), float(mem or 0), float(disk or 0),
                  float(bw or 0), int(health or 0), status or "", int(online))
             )
         except Exception:
-            continue        # 单行脏数据跳过，不影响本轮其它采样
+            continue        # 字段转换失败的脏行跳过，不影响本轮其它采样
     try:
         with db_lock:
             c = db.cursor()
