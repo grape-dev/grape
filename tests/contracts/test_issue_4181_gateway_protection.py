@@ -133,6 +133,58 @@ def _hits(conf, sample):
     return False
 
 
+def _unquote(token):
+    if len(token) >= 2 and token[0] == token[-1] == '"':
+        return token[1:-1]
+    return token
+
+
+def _map_entries(conf, header):
+    """把 map 块解析成 (kind, key, value)，保持书写顺序（nginx 首条命中生效）。
+
+    kind：`regex`（`~` 区分大小写、`~*` 不区分，key 为预编译正则）/
+    `literal`（精确串键，key 为串本身）/ `default`（兜底键，key 为 None）。
+    """
+    block = _map_block(conf, header)
+    assert block is not None, f"缺少 map 块：{header}"
+    out = []
+    for line in block.splitlines():
+        line = line.split("#", 1)[0].strip()
+        m = re.match(r'^(?P<key>"[^"]*"|\S+)\s+(?P<value>.+?);$', line)
+        if not m:
+            continue
+        key, value = _unquote(m.group("key")), _unquote(m.group("value").strip())
+        if key == "default":
+            out.append(("default", None, value))
+        elif key.startswith("~*"):
+            out.append(("regex", re.compile(key[2:], re.I), value))
+        elif key.startswith("~"):
+            out.append(("regex", re.compile(key[1:]), value))
+        else:
+            out.append(("literal", key, value))
+    assert out, f"map 块里没有任何键：{header}"
+    return out
+
+
+def _map_value(conf, header, sample):
+    """按 nginx map 语义求值：键按书写顺序取首个命中，`default` 兜底。"""
+    entries = _map_entries(conf, header)
+    defaults = [v for kind, _, v in entries if kind == "default"]
+    assert defaults, f"{header} 缺 default 键：未命中的请求拿不到值"
+    for kind, key, value in entries:
+        if kind == "regex" and key.search(sample):
+            return value
+        if kind == "literal" and key == sample:
+            return value
+    return defaults[0]
+
+
+def _gateway_prefixes(conf):
+    """conf 里挂限速豁免的 LLM 网关前缀 location（精确前缀 location，非正则 location）。"""
+    return sorted({m.group(1) for m in re.finditer(r'^\s*location\s+(/[^\s{]*)\s*\{', conf, re.M)
+                   if m.group(1).startswith("/llm-gw")})
+
+
 def _alloy_blocks(conf, header):
     """按花括号配平截取 alloy 里所有 `header { ... }` 块（同名块可能有多个）。"""
     out, idx = [], 0
@@ -190,10 +242,21 @@ class TestTemplateContract:
         assert ("limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s;" in conf
                 or "limit_req_zone $grape_perip_key zone=grape_perip:10m rate=20r/s;" in conf), \
             "必须有 grape_perip 限速 zone（直键或 map 派生键形态）"
-        if "map $uri $grape_perip_key {" in conf:
-            # map 键形态的豁免规则必须完整：llm-gw 前缀空串免限速 + 默认回直键
-            assert '~^/llm-gw-r?/   "";' in conf, "map 键形态须豁免 /llm-gw 前缀（流式转发面）"
-            assert "default         $binary_remote_addr;" in conf, "map 键形态默认须回落直键"
+        exempt_map = "map $uri $grape_perip_key"
+        if exempt_map + " {" in conf:
+            # 豁免规则按 map 语义求值（书写顺序首条命中 + default 兜底）：改模式的写法
+            # 或对齐空格不该让契约失效，能失效的只有「网关前缀不再拿到空 key」本身。
+            prefixes = _gateway_prefixes(conf)
+            assert prefixes, "map 键形态的模板必须有 LLM 网关前缀 location"
+            for prefix in prefixes:
+                for uri in (prefix, prefix + "chat/completions"):
+                    assert _map_value(conf, exempt_map, uri) == "", \
+                        f"{uri} 由 location {prefix} 转发却没拿到空 key——流式转发面会进 per-IP 限速"
+                # 豁免外沿：相邻前缀（/llm-gw-x/、/llm-gw-r-x/）不是网关转发面，必须仍限速
+                assert _map_value(conf, exempt_map, prefix.rstrip("/") + "-x/") == \
+                    "$binary_remote_addr", f"{prefix} 的豁免不得波及相邻前缀"
+            assert _map_value(conf, exempt_map, "/api/health") == "$binary_remote_addr", \
+                "map 键形态默认须回落直键（否则全站限速被豁免）"
         # 超限对外可见、可重试；日志别占 warn 通道（事故里 warn 已被探测刷满）
         assert "limit_req_status 429;" in conf
         assert "limit_req_log_level error;" in conf

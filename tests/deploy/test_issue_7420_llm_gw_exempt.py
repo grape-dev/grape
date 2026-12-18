@@ -16,7 +16,7 @@ MAP_VAR = "$grape_perip_key"
 DEFAULT_KEY = "$binary_remote_addr"
 
 _MAP_BLOCK = re.compile(
-    r"^map\s+\$uri\s+\$grape_perip_key\s*\{(?P<body>.*?)^\}", re.M | re.S)
+    r"^map\s+\$uri\s+" + re.escape(MAP_VAR) + r"\s*\{(?P<body>.*?)^\}", re.M | re.S)
 _PREFIX_LOCATION = re.compile(r"^\s*location\s+(?P<path>/[^\s{]*)\s*\{", re.M)
 
 
@@ -32,9 +32,13 @@ def _unquote(token):
 
 
 def map_entries(text=None):
-    """(kind, pattern, value)：kind ∈ {"default", "regex"}，按 conf 书写顺序返回。"""
+    """(kind, matcher, value)，按 conf 书写顺序返回。
+
+    kind ∈ {"default", "regex", "literal"}：`regex` 的 matcher 是预编译正则（`~*` 带
+    re.I、`~` 区分大小写），`literal` 的 matcher 是精确匹配串，`default` 的 matcher 为 None。
+    """
     block = _MAP_BLOCK.search(text if text is not None else _conf())
-    assert block, f"{CONF} 缺 map $uri $grape_perip_key 块"
+    assert block, f"{CONF} 缺 map $uri {MAP_VAR} 块"
     entries = []
     for line in block.group("body").splitlines():
         line = line.split("#", 1)[0].strip()
@@ -47,23 +51,23 @@ def map_entries(text=None):
         if key == "default":
             entries.append(("default", None, value))
         elif key.startswith("~*"):
-            entries.append(("regex", key[2:], value))
+            entries.append(("regex", re.compile(key[2:], re.I), value))
         elif key.startswith("~"):
-            entries.append(("regex", key[1:], value))
+            entries.append(("regex", re.compile(key[1:]), value))
         else:
             entries.append(("literal", key, value))
     return entries
 
 
 def exempt_key(uri, text=None):
-    """nginx map 求值结果：首个命中的模式生效，未命中落 default 键。"""
+    """nginx map 求值结果：首个命中的键生效，未命中落 default 键。"""
     entries = map_entries(text)
     default = [v for kind, _, v in entries if kind == "default"]
     assert default, "map 缺 default 键：未命中的请求不会得到限速 key"
-    for kind, pattern, value in entries:
-        if kind == "regex" and re.search(pattern, uri):
+    for kind, matcher, value in entries:
+        if kind == "regex" and matcher.search(uri):
             return value
-        if kind == "literal" and pattern == uri:
+        if kind == "literal" and matcher == uri:
             return value
     return default[0]
 
@@ -75,7 +79,8 @@ def gateway_prefixes(text=None):
 
 
 class TestExemptedPaths:
-    def test_gateway_prefixes_use_empty_key(self):
+    def test_gateway_location_prefixes(self):
+        """豁免范围由 location 前缀决定：conf 里挂网关转发的精确前缀只有一个集合。"""
         assert set(gateway_prefixes()) == {"/llm-gw/", "/llm-gw-r/"}, (
             "conf 的 LLM 网关前缀 location 变更时需同步评估限速豁免范围")
 
