@@ -144,6 +144,21 @@ def test_bad_ttl_env_survives_import():
     assert r.returncode == 0, f"import 期崩溃：\n{r.stderr[-1000:]}"
 
 
+def test_bad_skill_ttl_env_survives_pipeline_import():
+    """F3 回归：skill scope TTL env 配错（3600s）时 pipeline 仍可导入，TTL 回落默认 0。"""
+    import subprocess
+    env = {**os.environ,
+           "GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL": "3600s",
+           "DEVOPS_DB_BACKEND": "sqlite", "OBS_LOG_DB": "0"}
+    code = ("import src.domains.runtime.pipeline.event_pipeline as p;"
+            "print(p._SKILL_SCOPE_MISMATCH_ALERT_TTL)")
+    r = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+    assert r.returncode == 0, f"import 期崩溃：\n{r.stderr[-1000:]}"
+    assert r.stdout.strip() == "0", f"非法 TTL 必须回落默认 0，实际 {r.stdout!r}"
+
+
 def test_alert_failure_keeps_deny(monkeypatch):
     """F2 回归：告警通道异常不得把「判不匹配」翻成放行（deny 先定、告警自防）。"""
     from src.domains.runtime.engine import service as svc
