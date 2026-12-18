@@ -1,4 +1,4 @@
-﻿"""Issues 路由：以 Issue 为中心对外整体开放（阶段 + 事件 + pipeline）。
+"""Issues 路由：以 Issue 为中心对外整体开放（阶段 + 事件 + pipeline）。
 
 与 /api/tasks、/api/events 不同，本路由按 「Issue 视角」聚合：
 - issue 基本信息 + pipeline 阶段（issue_state.stage/owner_agent/scene）+ 任务中心状态（tasks.status）
@@ -1706,6 +1706,13 @@ def get_issue_status(issue_id: str,
     （`#pr_<pr_num>_<scene_id>`）——按会话仓库作用域下的载体卡片行读回。
     """
     from src.kernel.session_manager import db, db_lock
+    if str(user.get("auth_type") or "") == "api_key":
+        from src.api.issues_center import _get_task_issue_info as _task_info
+        from src.api.deps import check_repo_access as _check_repo_read
+        _info = _task_info(int(issue_id)) if str(issue_id).isdigit() else None
+        if not _info:
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "API Key 无权读取该需求"})
+        _check_repo_read(user, _info[0])
     _pr_info = _parse_pr_pseudo_issue_id(issue_id)
     with db_lock:
         c = _rt_db.cursor()
@@ -3085,6 +3092,9 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
     if not info:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number, conv_id = info
+    if str(user.get("auth_type") or "") == "api_key":
+        from src.api.deps import check_repo_access as _check_repo_read
+        _check_repo_read(user, repo_key)
     agent_task_ids = _find_agent_task_ids(repo_key, issue_number)
     messages = []
     if agent_task_ids:

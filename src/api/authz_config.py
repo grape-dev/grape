@@ -1,4 +1,4 @@
-﻿"""BFF · 权限配置面路由（浏览器 → mgmt 内 authz）。
+"""BFF · 权限配置面路由（浏览器 → mgmt 内 authz）。
 
 边界：
 - 浏览器不直连 auth；本层用登录态调用进程内 authz；
@@ -430,7 +430,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.get("/bindings")
+@router.get("/bindings", dependencies=[Depends(require_jwt_only)])
 def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
              scope_prefix: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
@@ -445,7 +445,7 @@ def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
     return _run(run)
 
 
-@router.post("/bindings")
+@router.post("/bindings", dependencies=[Depends(require_jwt_only)])
 def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.grant", req.scope, fail_closed=True)
