@@ -25,6 +25,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 LOKI_RULES = ROOT / "deploy" / "loki-rules.yml"
 README = ROOT / "deploy" / "README.md"
+GRAFANA_README = ROOT / "deploy" / "grafana" / "README.md"
 SCRIPT = ROOT / "deploy" / "grafana" / "import-dashboards.sh"
 MANIFEST = ROOT / "deploy" / "grafana" / "alerts" / "expected-loki-alertnames.txt"
 PROM_MANIFEST = ROOT / "deploy" / "grafana" / "alerts" / "expected-alertnames.txt"
@@ -171,6 +172,48 @@ def test_readme_documents_silence_expiry_for_claim_rule():
     assert "GrapeRuntimeClaim4xxHigh" in readme
     assert "silence" in readme and "到期条件" in readme
     assert "#7000" in readme and "#6624" in readme
+
+
+def _section(text, start, end):
+    i = text.index(start)
+    return text[i: text.index(end, i)]
+
+
+def test_readme_ruler_provisioning_matches_local_storage_layout():
+    """local storage 的 ruler 只扫 <directory>/<tenant>/，且 Loki 没有
+    /prometheus/api/v1/rules/reload 端点——按字面执行必须能加载。"""
+    deploy = _section(
+        README.read_text(encoding="utf-8"),
+        "## 日志类故障告警", "## 网关发布窗口",
+    )
+    assert "/prometheus/api/v1/rules/reload" not in deploy, (
+        "Loki ruler 无此端点（curl 必 404），文档不得教人调用"
+    )
+    assert "/loki/api/v1/rules" in deploy, "ruler API 是即时下发通道"
+    assert "<tenant>/grape.yml" in deploy, (
+        "local storage 缺 tenant 子目录不会被扫描，根目录 grape.yml 不加载"
+    )
+
+
+def test_loki_rules_header_comment_names_real_storage_keys():
+    header = LOKI_RULES.read_text(encoding="utf-8").split("groups:", 1)[0]
+    assert "directory:" in header, "规则存储目录键是 storage.local.directory"
+    assert "rule_path: /loki/rules" not in header, (
+        "rule_path 是 ruler 临时目录，放在 storage.local 下会误导拷贝路径"
+    )
+    assert "<tenant>" in header, "local storage 按 <directory>/<tenant>/ 扫描"
+
+
+def test_check_docs_cover_loki_ruler_env():
+    """--check 对 Loki ruler 硬依赖（不可达即非 0），文档示例必须带 LOKI_URL。"""
+    text = GRAFANA_README.read_text(encoding="utf-8")
+    assert "LOKI_URL" in text and "LOKI_ORG_ID" in text
+    assert "expected-loki-alertnames.txt" in text
+    section = _section(
+        README.read_text(encoding="utf-8"),
+        "## 生产启用 alerts.yml", "## 日志类故障告警",
+    )
+    assert "LOKI_URL" in section, "#6686 自检示例缺 Loki 地址即必红"
 
 
 # ---------------------------------------------------------------------------
