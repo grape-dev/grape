@@ -1,11 +1,13 @@
 # Spec: Issue #7514 — list_plugins 的 usage_map 解析移出全局 db_lock
 
+> This doc contains no real IP, domain, password, account or token.
+>
 > 完整需求与验收以 Issue #7514 正文及 Spec 评论为准；本文记录实现基线。
 > 目标分支：`dev-liufei`；派发快照 `af008b4c`（与开发分支基线一致）。
 
 ## 问题
 
-生产 Loki（2026-12-18 17:18:45 CST，grape-mgmt/ecs-grape-master-004）：
+生产 Loki（<timestamp>，<host>）：
 
 ```
 db_lock hold max exceeded held=5.19s limit=5.00s owner=/api/plugins

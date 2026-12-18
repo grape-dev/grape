@@ -1,5 +1,7 @@
 # Plan: Issue #7514
 
+> This doc contains no real IP, domain, password, account or token.
+
 ## 改动
 
 `list_plugins` 的 usage_map 段拆成「锁内取回原始行 / 锁外解析累加」两阶段：
