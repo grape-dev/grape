@@ -201,6 +201,23 @@ class TestStaleRunningPatrol:
         assert [f["seq"] for f in detect_stale_running_events()] == [seq]
         assert _event_row(seq)[0] == "failed"
 
+    def test_elapsed_parsed_as_utc(self, monkeypatch):
+        """审计 elapsed 按 UTC 解析 naive started_at（执行侧写 naive UTC）。
+
+        MySQL 下把 naive 值当墙钟（CST）会让 elapsed 多算一个时区（约 8h）：
+        用例强制 _db_backend()=mysql 复现该路径。
+        """
+        import src.kernel.time_utils as _tu
+        from src.domains.runtime.event_store import detect_stale_running_events
+
+        monkeypatch.setattr(_tu, "_db_backend", lambda: "mysql")
+        naive_utc = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=3 * 3600)
+        seq = _insert_event(issue_id="#16", started_at=naive_utc.isoformat())
+        mine = [f for f in detect_stale_running_events(threshold_seconds=7200)
+                if f["seq"] == seq]
+        assert mine, mine
+        assert 10000 < mine[0]["elapsed_seconds"] < 11600, mine[0]
+
     def test_lookback_shallower_than_threshold_still_scans(self):
         """回看窗浅于阈值时不得把候选全裁掉（created_at 早于阈值仍须命中）。"""
         from src.domains.runtime.event_store import detect_stale_running_events
@@ -220,3 +237,37 @@ class TestStaleRunningPatrol:
         assert [f["seq"] for f in detect_stale_running_events(threshold_seconds=7200)] == []
         assert _event_row(seq)[0] == "failed", "窗内已审计不得挡住回收"
         assert len(_skips("stale_running")) == 1
+
+    def test_recovery_failure_not_re_alerted_next_round(self, monkeypatch):
+        """首轮告警后事件仍在 running（回收失败）→ 下一轮不重复告警。
+
+        候选两轮都在（事件未被回收）：若去掉 stale 去重，第二轮会再留一条审计，
+        本用例变红——与「回收后候选为空」的路径区分开。
+        """
+        from src.domains.runtime.engine import cleanup
+        from src.domains.runtime.event_store import detect_stale_running_events
+
+        seq = _insert_event(issue_id="#13", started_at=_utc_iso(-3 * 3600))
+        monkeypatch.setattr(cleanup, "recover_stale_running_events",
+                            lambda seqs: 0)
+        assert [f["seq"] for f in detect_stale_running_events(threshold_seconds=7200)] == [seq]
+        assert len(_skips("stale_running")) == 1
+        assert _event_row(seq)[0] == "running"
+        detect_stale_running_events(threshold_seconds=7200)
+        assert len(_skips("stale_running")) == 1, "回收失败的事件下一轮不得重复告警"
+
+    def test_dead_event_beyond_full_live_page_still_scanned(self):
+        """最老一页候选全部持有在途任务时，其后的判死事件仍须可达。
+
+        窗口过滤在探活侧（Python 双轨判定进不了 SQL）：靠 keyset 翻页逐页探活，
+        而不是把最老一页整窗截断后直接放弃。
+        """
+        from src.domains.runtime.event_store import detect_stale_running_events
+
+        for i in range(2):
+            seq_live = _insert_event(issue_id="#14", started_at=_utc_iso(-4 * 3600 + i))
+            _insert_task(seq_live, status="running")
+        seq_dead = _insert_event(issue_id="#15", started_at=_utc_iso(-3 * 3600))
+        found = detect_stale_running_events(threshold_seconds=7200, scan_limit=2)
+        assert [f["seq"] for f in found] == [seq_dead], found
+        assert _event_row(seq_dead)[0] == "failed"
