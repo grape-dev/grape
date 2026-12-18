@@ -381,11 +381,80 @@ class _RelayBackoffPolicy:
             self._warned = False
 
 
+# Issue #7523：relay 的 TLS CA 必须显式解析，不能依赖 requests 隐式合并环境变量。
+# 根因是宿主机把 REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE 指向开发者本机 venv 的 certifi
+# 路径（生产不存在），requests 合并后 cert_verify 抛 OSError，整批 span 被丢弃。
+# 显式 verify=<存在的路径> 时 requests 不再合并这两个环境变量；只有环境路径确实
+# 有效才采用它，否则退回运行机 certifi / 系统 CA。
+_CA_ENV_VARS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE")
+_ca_warned: set = set()
+_ca_warn_lock = threading.Lock()
+
+
+def _warn_ca_fallback(rejected_var: str, rejected_path: str,
+                      target_var: str, target_path: str) -> None:
+    """对环境变量给出的无效 CA 路径告警一次：含实际解析路径、来源变量名、降级目标。"""
+    key = (rejected_var, rejected_path, target_var, target_path)
+    with _ca_warn_lock:
+        if key in _ca_warned:
+            return
+        _ca_warned.add(key)
+    target = f"{target_var}: {target_path}" if target_path else f"{target_var} (verify=True)"
+    try:
+        logging.getLogger(_RELAY_LOG_NAME).warning(
+            "OTel relay TLS CA ignored: %s=%s does not exist; falling back to %s",
+            rejected_var, rejected_path, target)
+    except Exception:  # noqa: BLE001 — 告警失败不得影响导出
+        return
+
+
+def resolve_ca_bundle() -> dict:
+    """解析 relay POST 使用的可信 CA（惰性，kernel import 期不引入 requests/certifi）。
+
+    返回 ``{"verify", "path", "source_var", "exists", "fallback"}``：
+    - 环境变量（REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE / SSL_CERT_FILE）指向存在的文件时才采用；
+    - 否则退回运行机 ``certifi.where()``，再不可用则 ``verify=True``（系统默认）；
+    - 每次因无效路径降级都告警一次，含解析路径与来源变量名（不静默）。
+    """
+    rejected: list[tuple[str, str]] = []
+    for var in _CA_ENV_VARS:
+        value = (os.environ.get(var) or "").strip()
+        if not value:
+            continue
+        if os.path.isfile(value):
+            for bad_var, bad_path in rejected:
+                _warn_ca_fallback(bad_var, bad_path, var, value)
+            return {"verify": value, "path": value, "source_var": var,
+                    "exists": True, "fallback": False}
+        rejected.append((var, value))
+
+    try:
+        import certifi
+        cert_path = certifi.where() or ""
+    except Exception:  # noqa: BLE001 — certifi 缺失时退回系统 CA
+        cert_path = ""
+    if cert_path and os.path.isfile(cert_path):
+        info = {"verify": cert_path, "path": cert_path, "source_var": "certifi",
+                "exists": True, "fallback": bool(rejected)}
+    else:
+        info = {"verify": True, "path": cert_path, "source_var": "system",
+                "exists": False, "fallback": bool(rejected)}
+    for bad_var, bad_path in rejected:
+        _warn_ca_fallback(bad_var, bad_path, info["source_var"], info["path"])
+    return info
+
+
 def _default_relay_post(url: str, payload: bytes, headers: dict, timeout: float):
     """默认 POST 实现。requests 由 opentelemetry-exporter-otlp-proto-http 传递依赖提供
-    （该 exporter 的 HTTP transport 本身就是 requests），worker 包无需新增依赖。"""
+    （该 exporter 的 HTTP transport 本身就是 requests），worker 包无需新增依赖。
+
+    verify 显式取自 ``resolve_ca_bundle()``：路径有效时 requests 不再合并
+    REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE，宿主机注入的本机路径无法再劫持校验。
+    """
     import requests
-    return requests.post(url, data=payload, headers=headers, timeout=timeout)
+    verify = resolve_ca_bundle()["verify"]
+    return requests.post(url, data=payload, headers=headers, timeout=timeout,
+                         verify=verify)
 
 
 class _RelaySpanExporter:
