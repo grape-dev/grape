@@ -34,7 +34,8 @@
 ### 第一阶段（本单，`:ro` 灰度）
 
 - **挂载**：仅 `grape-worker-server`（`GRAPE_PROCESS_ROLE=worker`）的 configs 挂载改为 `../configs:/app/configs:ro`；`grape-server`（server）、`grape-event-server`（event）、`grape-insight-server`（insight）维持读写，行为不变。
-- **entrypoint 分流**：`deploy/hosted/entrypoint.sh` 以 `GRAPE_PROCESS_ROLE` 为唯一角色信号；worker 跳过写 `/app/configs` 的全部引导（`mkdir`、`server-config.json`、模板同步、`GRAPE_CONFIG_RAW_BASE` 种子下载）；角色缺失或非法显式报错退出，不以 try/except 或 `|| true` 静默。
+- **entrypoint 分流**：`deploy/hosted/entrypoint.sh` 以 `GRAPE_PROCESS_ROLE` 为唯一角色信号；worker 跳过写 `/app/configs` 的全部引导（`mkdir`、`server-config.json`、模板同步、`GRAPE_CONFIG_RAW_BASE` 种子下载）；非法值显式报错退出，不以 try/except 或 `|| true` 静默。
+- **迁移要求（单容器托管）**：`deploy/Dockerfile` 的单容器 CMD 是 `src.api.main:app`（全路由），镜像以 `ENV GRAPE_PROCESS_ROLE=single` 给出默认角色；角色缺失时 entrypoint 也按 `single` 处理，Railway 等只注入 `RAILWAY_PUBLIC_DOMAIN`/`SERVER_BASE_URL` 的部署升级后可直接启动。`single` 只决定托管引导写 configs（同 server 侧），不改 main:app 的域/DDL/契约归属：kernel 域判定判不出域（与未设角色一致），`openapi_merge` 仍按 legacy 合并四进程契约。四服务 compose 的每个 service 仍显式声明 server|event|worker|insight，不依赖该默认值。
 - **观察期目标**：确认 worker 运行时对 configs 只读，无写入依赖；`server-config.json` 与种子文件在 worker 侧缺省即可用（服务器侧生成、镜像内置）。
 
 ### 第二阶段（待观察期后另单，不在本单范围）

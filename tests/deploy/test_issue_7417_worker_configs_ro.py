@@ -106,7 +106,7 @@ def test_worker_skips_all_configs_writes(tmp_path):
 
 
 def test_master_still_writes_server_config(tmp_path):
-    log = _curl_stub(tmp_path)
+    _curl_stub(tmp_path)
     # 预置模板，避免模板同步分支触碰网络（只验证基址写盘这一条主路径）。
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs" / "project-templates.json").write_text("{}")
@@ -122,13 +122,30 @@ def test_master_still_writes_server_config(tmp_path):
     assert "https://example.test" in written, "server 角色仍应生成 server-config.json"
 
 
-@pytest.mark.parametrize("role", ["", "bogus"])
-def test_missing_or_invalid_role_fails_loudly(tmp_path, role):
+def test_single_container_defaults_to_single_and_writes_configs(tmp_path):
+    """Railway 等单容器托管不声明 GRAPE_PROCESS_ROLE：缺省必须回落 single 并照常写 configs。"""
+    _curl_stub(tmp_path)
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "project-templates.json").write_text("{}")
+    (tmp_path / "examples" / "demo").mkdir(parents=True)
     env = _entrypoint_env(tmp_path)
-    env["GRAPE_PROCESS_ROLE"] = role
+    env["GRAPE_PROCESS_ROLE"] = ""
+    env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
 
     proc = _run_entrypoint(env)
 
-    assert proc.returncode != 0, "角色缺失/非法必须显式报错，不能静默继续"
+    assert proc.returncode == 0, proc.stderr
+    assert "EXECED-OK" in proc.stdout, "单容器入口缺省角色后仍须 exec main:app"
+    written = (tmp_path / "configs" / "server-config.json").read_text()
+    assert "https://example.test" in written, "single 角色承载 mgmt 写盘，须生成 server-config.json"
+
+
+def test_invalid_role_fails_loudly(tmp_path):
+    env = _entrypoint_env(tmp_path)
+    env["GRAPE_PROCESS_ROLE"] = "bogus"
+
+    proc = _run_entrypoint(env)
+
+    assert proc.returncode != 0, "非法角色必须显式报错，不能静默继续"
     assert "GRAPE_PROCESS_ROLE" in proc.stderr
     assert "EXECED-OK" not in proc.stdout, "报错后不得继续 exec 原始 CMD"

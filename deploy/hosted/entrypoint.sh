@@ -39,18 +39,24 @@ if [ -d /app/data ]; then
 fi
 
 # 角色分流（C5 灰度阶段一）：worker 执行容器对 /app/configs 是只读挂载，任何写 configs 的
-# 引导都必须跳过；其余角色维持原逻辑。角色是托管引导的必要事实源，缺失或非法直接报错——
-# 静默继续会把只读冲突推迟到运行期才暴露。GRAPE_PROCESS_ROLE 由 compose/systemd 声明。
+# 引导都必须跳过；其余角色维持原逻辑。角色是托管引导的必要事实源，非法值直接报错——
+# 静默继续会把只读冲突推迟到运行期才暴露。missing 归属单容器入口（见 DEFAULT_ROLE）。
+# 四服务 compose/systemd 显式声明 server|event|worker|insight。
+#
+# 单容器入口 = deploy/Dockerfile 的 main:app：它同时承载 mgmt/event/insight 全部路由，
+# 不属于四进程任一角色，但必须照常写 configs（server-config.json/模板/种子），否则模板页与
+# OAuth 回调起不来。`single` 只是托管引导的写盘口径，不改 main:app 的域/DDL/契约归属：
+# 它在 kernel 的域判定里判不出域（与未设角色一致），openapi_merge 仍按 legacy 合并四进程契约。
+DEFAULT_ROLE="single"
 ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
+if [ -z "$ROLE" ]; then ROLE="$DEFAULT_ROLE"; fi
 case "$ROLE" in
-  server|event|worker|insight) ;;
-  "")
-    echo "[entrypoint] ERROR: GRAPE_PROCESS_ROLE is required for hosted bootstrap (server|event|worker|insight)" >&2
-    exit 1 ;;
+  server|event|worker|insight|single) ;;
   *)
-    echo "[entrypoint] ERROR: invalid GRAPE_PROCESS_ROLE='${GRAPE_PROCESS_ROLE}' (expected server|event|worker|insight)" >&2
+    echo "[entrypoint] ERROR: invalid GRAPE_PROCESS_ROLE='${GRAPE_PROCESS_ROLE}' (expected server|event|worker|insight|single, empty defaults to single)" >&2
     exit 1 ;;
 esac
+export GRAPE_PROCESS_ROLE="$ROLE"
 # worker 只读 configs → 跳过一切 configs 写盘；其余角色照旧。
 if [ "$ROLE" = "worker" ]; then WRITES_CONFIGS=0; else WRITES_CONFIGS=1; fi
 
