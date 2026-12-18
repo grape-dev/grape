@@ -82,7 +82,9 @@ CLI 会话通道**，不新增 env 内长期凭据消费方。
 - `channel=legacy_env`：长期平台凭据 git 操作 401/403 回流。
 标签只有固定枚举（未知归 `other`），不含 token、repo、task 等高基数值。
 
-worker 侧的 `legacy_env` 计数经心跳落库后由控制面导出为节点序列
+worker 侧的 `legacy_env` 计数是 worker 进程内的累计值，进程重启即清零并由下一次
+心跳重新上报；经心跳落库后由控制面导出为节点序列
 `grape_node_vcs_legacy_auth_failures_total{host,status}`（`status=401|403`，按 host
 求和即全局值）；worker 无 /metrics，进程内 `grape_vcs_token_auth_failures_total` 在
-worker 上是 no-op，故该通道不得只看控制面进程的 counter。
+worker 上是 no-op，故该通道不得只看控制面进程的 counter，比较基线时须以重启后的
+上报序列为准。
