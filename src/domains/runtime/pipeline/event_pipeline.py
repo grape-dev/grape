@@ -4654,7 +4654,7 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         log.warning(f"Pipeline subscription dispatch failed: {e}")
 
 
-def _scene_entry_role_node(repo_key: str, evt: dict, scene_id: str = "") -> tuple:
+def _scene_entry_role_node(repo_key: str, evt: dict, scene_id: str = "") -> "tuple[str, dict]":
     """场景入口角色与其节点：第一个 enabled 且角色可派发的节点。
 
     角色口径走 ``dispatchable_roles``（id 或 tag 命中 DISPATCHABLE_AGENTS 白名单），
@@ -11532,7 +11532,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     if evt.get("_bot_opened") and not _bot_full_pipeline:
         log.info(f"智能推荐完成: bot-opened issue {issue_id}, scene-only, skip redispatch (Issue #565, "
                  f"GRAPE_BOT_OPENED_FULL_PIPELINE=0)")
-        return
+        return None
     if evt.get("_bot_opened"):
         log.info(f"智能推荐完成: bot-opened issue {issue_id}, full pipeline enabled "
                  f"(GRAPE_BOT_OPENED_FULL_PIPELINE=1), redispatch entry role")
@@ -11588,8 +11588,8 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     # 无 id 或行已失效才按名降级 repo→official（Issue #4040）。
     from src.domains.mgmt.public import resolve_skill_dispatch
     from src.domains.mgmt.user.db import SkillDispatchBindingError
-    _node_sid = resolve_scene_node_skill_id(repo_key, _role, scene_id=_scene_id,
-                                            user_id=_scene_uid)
+    _node_sid = int((_entry_node or {}).get("skill_id") or 0) or resolve_scene_node_skill_id(
+        repo_key, _role, scene_id=_scene_id, user_id=_scene_uid)
     try:
         _res = resolve_skill_dispatch(_entry_skill, _node_sid, repo_key=repo_key,
                                       user_id=_scene_uid, scene_id=_scene_id,
@@ -11601,7 +11601,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         _fail_event(seq, str(_be), diag={"code": _be.error_code,
                                         "phase": "dispatch",
                                         "target_stage": _role})
-        return
+        return None
     skill_id = int(_res.get("skill_id") or 0)
     skill_path = _res.get("skill_path") or _entry_skill
 
@@ -11617,7 +11617,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     if engine_id is None:
         log.warning(f"智能推荐重派: no engine available, skip")
         _fail_event(seq, "无可用引擎（engine_unavailable）")
-        return
+        return None
 
     _be = engine_name(engine_id) or "opencode"
 

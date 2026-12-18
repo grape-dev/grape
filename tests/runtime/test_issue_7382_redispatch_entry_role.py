@@ -38,7 +38,7 @@ def _run(monkeypatch, nodes, vod_skill="fallback-vod-skill"):
                         lambda *a, **kw: cap.__setitem__("fail", a))
 
     def _resolve(skill_name, skill_id=0, **kw):
-        cap["dispatch"] = dict(kw, skill_name=skill_name)
+        cap["dispatch"] = dict(kw, skill_name=skill_name, skill_id=skill_id)
         return {"skill_id": 0, "skill_path": skill_name, "skill_name": skill_name}
 
     monkeypatch.setattr(mgmt_public, "resolve_skill_dispatch", _resolve)
@@ -112,3 +112,14 @@ def test_unresolved_falls_back_to_vod(monkeypatch):
     assert role == "vod"
     assert cap["event"]["agent_type"] == "vod"
     assert cap["dispatch"]["skill_name"] == "caller-vod-skill"
+def test_duplicate_role_uses_entry_node_skill_id(monkeypatch):
+    """同角色多节点且首个 disabled：skill_id 取入口（enabled）节点自身，名/id 同源。"""
+    role, cap = _run(monkeypatch, [
+        {"id": "coding", "tag": "coding", "skill": "coding-disabled", "skill_id": 111, "enabled": False},
+        {"id": "coding2", "tag": "coding", "skill": "coding-live", "skill_id": 222},
+    ])
+
+    assert role == "coding"
+    assert cap["enqueued"] == {"agent_type": "coding", "skill_name": "coding-live"}
+    assert cap["dispatch"]["skill_name"] == "coding-live"
+    assert cap["dispatch"]["skill_id"] == 222
