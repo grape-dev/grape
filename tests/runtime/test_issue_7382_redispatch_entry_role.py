@@ -112,6 +112,8 @@ def test_unresolved_falls_back_to_vod(monkeypatch):
     assert role == "vod"
     assert cap["event"]["agent_type"] == "vod"
     assert cap["dispatch"]["skill_name"] == "caller-vod-skill"
+
+
 def test_duplicate_role_uses_entry_node_skill_id(monkeypatch):
     """同角色多节点且首个 disabled：skill_id 取入口（enabled）节点自身，名/id 同源。"""
     role, cap = _run(monkeypatch, [
