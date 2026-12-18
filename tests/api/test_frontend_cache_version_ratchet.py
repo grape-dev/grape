@@ -44,7 +44,7 @@ FROZEN = {
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '6',
         'workbench-views.css': '72',
-        'workbench.css': '28',
+        'workbench.css': '29',
         'worker-name.js': '2',
     },
     'admin.html': {

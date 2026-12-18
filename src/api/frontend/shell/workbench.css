@@ -248,17 +248,19 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 .wb-repo .sb-sel { margin: 0; }
 .wb-repo #repoPickerBtn {
   gap: 8px;
+  height: 40px;
   min-height: 40px;
-  padding: 0 10px;
+  padding: 7px 8px;
+  border: 1px solid var(--wb-line);
   border-radius: 10px;
-  background: transparent;
-  border: 1px solid transparent;
+  background: var(--c);
   color: var(--wb-ink);
   box-shadow: none;
 }
-.wb-repo #repoPickerBtn:hover { background: var(--wb-hover); border-color: transparent; }
-.wb-repo #repoPickerBtn .sb-repopick-icon { width: 16px; height: 16px; color: var(--wb-ink); }
-.wb-repo #repoPickerBtn .sb-repopick-icon svg { width: 16px; height: 16px; display: block; }
+.wb-repo #repoPickerBtn:hover { background: #f5f5f7; border-color: var(--wb-line); }
+[data-theme-mode="dark"] .wb-repo #repoPickerBtn:hover { background: var(--b); }
+.wb-repo #repoPickerBtn .sb-repopick-icon { width: 17px; height: 17px; color: var(--wb-ink); }
+.wb-repo #repoPickerBtn .sb-repopick-icon svg { width: 17px; height: 17px; display: block; }
 .wb-repo #repoPickerLabel {
   display: block;
   overflow: hidden;
@@ -266,10 +268,12 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   white-space: nowrap;
   overflow-wrap: normal;
   word-break: normal;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.5;
   color: var(--wb-ink);
 }
+.wb-repo #repoPickerLabel.is-placeholder { color: var(--wb-subtle); }
 .wb-repo #repoPickerBtn .sb-repopick-caret { width: 14px; height: 14px; color: var(--wb-subtle); }
 #sidebar .wb-nav {
   display: flex;
