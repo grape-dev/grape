@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 466,
-  "min_endpoint_count": 419,
+  "endpoint_count": 476,
+  "min_endpoint_count": 428,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-"change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
-  "source_commit": "a908e40a4"
+  "change_reason": "合并 dev：同步 #7171 merge 接口 landed_sha 说明与 scenes/with-pipeline created_by 参数",
+  "source_commit": "d24b98bd9"
 }
