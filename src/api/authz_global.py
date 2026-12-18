@@ -1,4 +1,4 @@
-"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
+﻿"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
 
 启动时扫描 mgmt 路由，按路径族推导能力码与作用域；请求进入时先认证，
 再按 `GRAPE_AUTHZ_GLOBAL`（off/shadow/enforce）调用 authz。默认 off。
