@@ -188,7 +188,7 @@
   }
 
   // Loop 页头在项目场景、流水线两个视图常驻；视图归属与副标题中的当前页签名
-  // 由这里显式声明。流水线入口保留在侧栏「发现 → 更多功能 → 流水线」及各详情页跳转。
+  // 由这里显式声明。
   const LOOP_VIEWS = ['dash', 'pipe'];
   const LOOP_VIEW_LABELS = {
     dash: { zh: '项目场景', en: 'Project scenarios' },

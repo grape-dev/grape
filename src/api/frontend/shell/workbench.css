@@ -295,7 +295,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   box-shadow: 0 8px 24px -8px #0003;
 }
 .wb-discover-panel #wbCustomize { border-top: 1px solid var(--wb-line); border-radius: 0 0 8px 8px; margin-bottom: 0; }
-#wbMore summary { cursor: pointer; color: var(--wb-muted); padding: 7px 10px; font-size: 12px; }
+
 .wb-settings-nav { margin-top: auto; }
 #sidebar #sbFooter { padding: 10px 16px; border-top: 1px solid var(--wb-line); color: var(--wb-ink); }
 #sidebar #userAvatar { width: 28px; height: 28px; border-radius: 50%; background: linear-gradient(135deg, #b57ed1, #8145b5); color: white; }
