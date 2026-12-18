@@ -211,6 +211,7 @@ def test_seen_table_has_hard_bound():
         notice.take_notice(f"u{i}", "gitcode", f"gitcode:o/r{i}")
     assert len(notice._seen) <= cap
 
+
 def test_seen_eviction_drops_least_recently_notified(monkeypatch):
     """淘汰必须按「最久未提醒」而不是「最早插入」：刷新过的键不能被先弹出。
 

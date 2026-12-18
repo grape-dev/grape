@@ -518,8 +518,9 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
     try:
         _data = send(_alt)
     except Exception as _fe:  # noqa: BLE001 - 回落只为「救回成功」
-        # 回落再次失败：对外错误语义必须与改动前逐字一致（同一个 403 + 上游原文），
-        # 不把备用令牌那条的新错误（可能是 404/其它状态码）透出去。
+        # 回落再次失败：**读请求**对外错误与改动前逐字一致（同一个 403 + 上游原文），
+        # 不把备用令牌那条的新错误（可能是 404/其它状态码）透出去；写请求若重试以
+        # 5xx/超时/网络异常告终，由下方 `retry_uncertain` 标记交给 api 层转 504 + uncertain。
         log.warning(f"pat_403_fallback_failed method={method} path={_path} "
                     f"write={1 if _is_write else 0} "
                     f"err={type(_fe).__name__} status={getattr(_fe, 'status_code', '')} "
