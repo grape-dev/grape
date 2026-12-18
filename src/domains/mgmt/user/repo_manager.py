@@ -371,7 +371,7 @@ def _repo_key_from_api_url(url: str, provider: str) -> str:
         return ""
 
 
-def _audit_pat_scope_fallback(token, url: str, ok: bool) -> None:
+def _audit_pat_scope_fallback(token, url: str, ok: bool, write: bool = False) -> None:
     """记一条「PAT 无仓库作用域 → 回落 OAuth」的凭据使用审计（只增不改，失败不阻断）。
 
     用于事后盘点「谁还在用弱 PAT」：operation 区分 ok / failed，user_id 是凭据归属者，
@@ -388,8 +388,12 @@ def _audit_pat_scope_fallback(token, url: str, ok: bool) -> None:
             "",
             user_id=str(getattr(token, "user_id", "") or ""),
             credential_kind="user_credentials",
-            executor_context="vcs_proxy",
             operation="pat_403_oauth_fallback_" + ("ok" if ok else "failed"),
+            # 读写分开记：写请求被同一账号的登录授权「代做」必须事后可查（#7347 需求口径
+            # 就是读写都要回落）。operation 值保持不变——告警与「谁还在用弱 PAT」的既有
+            # 查询按 operation 精确匹配；写与否放进 executor_context，那里本来就没有
+            # 精确匹配的消费方。
+            executor_context="vcs_proxy_write" if write else "vcs_proxy",
             repo_key=_repo_key_from_api_url(url, "gitcode"))
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断业务（与 log_usage 自身语义一致）
         log.debug(f"pat_403_fallback audit skipped: {e}")
@@ -472,7 +476,9 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
     if not _alt:
         return None
     _path = str(url).split("?", 1)[0]
+    _is_write = str(method).upper() != "GET"
     log.warning(f"pat_403_fallback_oauth method={method} path={_path} status=403 "
+                f"write={1 if _is_write else 0} "
                 f"reason=pat_without_repo_scope user={getattr(token, 'user_id', '') or '-'}")
     try:
         _data = send(_alt)
@@ -480,9 +486,10 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
         # 回落再次失败：对外错误语义必须与改动前逐字一致（同一个 403 + 上游原文），
         # 不把备用令牌那条的新错误（可能是 404/其它状态码）透出去。
         log.warning(f"pat_403_fallback_failed method={method} path={_path} "
+                    f"write={1 if _is_write else 0} "
                     f"err={type(_fe).__name__} status={getattr(_fe, 'status_code', '')} "
                     f"user={getattr(token, 'user_id', '') or '-'}")
-        _audit_pat_scope_fallback(token, url, ok=False)
+        _audit_pat_scope_fallback(token, url, ok=False, write=_is_write)
         _record_fallback_metric(ok=False)
         _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
                                  headers=getattr(resp, "headers", None))
@@ -497,7 +504,7 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
             _orig.retry_error = type(_fe).__name__
             _orig.retry_status = _fe_status if _fe_status is not None else 0
         raise _orig
-    _audit_pat_scope_fallback(token, url, ok=True)
+    _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
     _record_fallback_metric(ok=True)
     # Issue #7347：救回来的同时把「本次用了备用凭据」带上去，端点据此给用户一次提示——
     # 否则静默兜底会让用户永远不知道要修那条 PAT。只记「谁」，仓库/平台由端点按自己的

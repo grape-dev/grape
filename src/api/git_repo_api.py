@@ -4470,6 +4470,7 @@ def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: 
 @router.get("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_get", summary="Get issue", description="Returns a single issue.")
 def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
               p: str = Depends(_provider)):
+    _reset_credential_notice()      # #7347：请求入口清空，防线程复用时上一请求的提示串场
     # Issue #3759 复审（QA Required 1）：用户态读路径**不写**仓库级 VCS 台账、也**不**
     # 按仓库级熔断短路。原因：调用方凭据与平台仓储读 token 的可见性相互独立（私有仓/
     # 机器人失可见性时上游 /repos 同样返 404），用调用方的 400/401/403/422/404 写仓库级
@@ -4534,7 +4535,9 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
         except Exception as _e:
             log.warning(f"issue body pending-link rewrite failed {owner}/{repo}#{number}: {_e}")
     # Issue #1005：回显的 milestone 同样补 id（供 QA 断言），state 归一与列表口径一致。
-    return _normalize_issue_milestone(resp)
+    # Issue #7347：本次若发生过「PAT 403 → 登录授权救回」，在 issue 出参上带一次提示——
+    # chat agent 常只读正文不读评论，只挂评论信封等于用户永远看不到这条提示。
+    return _attach_credential_notice(_normalize_issue_milestone(resp), user, p, owner, repo)
 
 
 @router.patch("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_update", summary="Update an issue", description="Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.", openapi_extra=_write_idempotency_contract())
@@ -4891,6 +4894,21 @@ def _fetch_all_issue_comments(owner: str, repo: str, number: "int | str", token:
     return items, truncated
 
 
+def _attach_credential_notice(payload, user, p: str, owner: str, repo: str):
+    """Issue #7347：把「本次用了备用凭据」的提示挂到出参上（缺省不出现）。
+
+    只在本次请求真的发生过 PAT 403 → 登录授权救回时出现，字段与 403 失败体的归因
+    字段同名同义，agent 不需要记两套。同一「用户 + 仓库」TTL 内只给一次。
+
+    只对 dict 出参生效：顶层数组（`shape=array`、上游裸列表）无处挂字段，原样返回
+    ——加字段就等于改契约，宁可这条路径不提示。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    _notice = _take_credential_notice((user or {}).get("id"), p, f"{p}:{owner}/{repo}")
+    return {**payload, **_notice} if _notice else payload
+
+
 @router.get("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_list",
             summary="List issue comments",
             description="Lists comments on an issue. "
@@ -4933,19 +4951,17 @@ def list_issue_comments(owner: str, repo: str, number: int | str,
     page = max(1, int(page))
     per_page = max(0, min(int(per_page), _COMMENTS_FETCH_PER_PAGE))
     total = len(items)
-    # Issue #7347：本次请求若发生过「PAT 403 → 登录授权救回」，在信封上带一次提示。
-    # 字段与 403 失败体的归因字段同名同义（agent 无需记两套）；缺省不出现，
-    # 按 key 取值的调用方零影响；同一「用户+仓库」TTL 内只给一次。
-    _notice = _take_credential_notice((user or {}).get("id"), p, f"{p}:{owner}/{repo}")
+    # Issue #7347：本次请求若发生过「PAT 403 → 登录授权救回」，在信封上带一次提示
+    # （字段与 403 失败体的归因字段同名同义；缺省不出现，TTL 内同一用户+仓库只给一次）。
     if per_page <= 0:
         _payload = {"comments": items, "total": total, "page": 1, "per_page": 0,
                     "has_more": False, "truncated": truncated}
-        return {**_payload, **_notice} if _notice else _payload
+        return _attach_credential_notice(_payload, user, p, owner, repo)
     window = items[(page - 1) * per_page: page * per_page]
     has_more = (page - 1) * per_page + len(window) < total
     _payload = {"comments": window, "total": total, "page": page, "per_page": per_page,
                 "has_more": has_more, "truncated": truncated}
-    return {**_payload, **_notice} if _notice else _payload
+    return _attach_credential_notice(_payload, user, p, owner, repo)
 
 
 def _comment_id_candidates(comment: dict) -> "set[str]":

@@ -564,3 +564,30 @@ def test_pat_fallback_lookup_failure_is_not_memoized(monkeypatch):
     assert tok.pat_fallback() == ""
     assert reads["n"] == 2
 
+# ---------- ③c 写回落必须事后可查（读写分开审计） ----------
+
+def _capture_audit(monkeypatch):
+    seen = []
+    monkeypatch.setattr("src.kernel.persistence.credential_usage_log.log_usage",
+                        lambda *a, **k: seen.append(k))
+    return seen
+
+
+def test_write_fallback_audits_as_write(monkeypatch):
+    """写请求被登录授权代做，审计必须能事后分开查（operation 不变，写标记在 executor_context）。"""
+    seen = _capture_audit(monkeypatch)
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    rm._req("POST", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments",
+            _pat_token())
+    assert [s["executor_context"] for s in seen] == ["vcs_proxy_write"]
+    assert seen[0]["operation"] == "pat_403_oauth_fallback_ok"
+
+
+def test_read_fallback_audits_as_read(monkeypatch):
+    seen = _capture_audit(monkeypatch)
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", _pat_token())
+    assert [s["executor_context"] for s in seen] == ["vcs_proxy"]
+

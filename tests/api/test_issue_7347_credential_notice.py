@@ -163,3 +163,39 @@ def test_array_shape_never_carries_notice(monkeypatch):
         return [{"id": 1}], False
 
     assert _call_endpoint(monkeypatch, _fetch, shape="array") == [{"id": 1}]
+
+# ---------- ④ 覆盖 issue 详情：chat 常只读正文，不读评论 ----------
+
+def _call_get_issue(monkeypatch, user_id="u1"):
+    monkeypatch.setattr(api, "_repo_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(api, "_vcs_req", lambda *a, **k: {"id": 8, "title": "t", "state": "open"})
+    return api.get_issue("o", "r", 8, user={"id": user_id}, p="gitcode")
+
+
+def test_issue_detail_carries_notice(monkeypatch):
+    notice._clear_seen_for_tests()
+    monkeypatch.setattr(api, "_vcs_req", lambda *a, **k: (
+        notice.record_notice("u1") or {"id": 8, "title": "t", "state": "open"}))
+    monkeypatch.setattr(api, "_repo_token", lambda *a, **k: "tok")
+
+    payload = api.get_issue("o", "r", 8, user={"id": "u1"}, p="gitcode")
+    assert payload["title"] == "t"           # 上游字段原样保留
+    assert payload["credential_used"] == "oauth"
+    assert payload["credential_source"] == "user"
+    assert payload["repo_key"] == "gitcode:o/r"
+
+    # TTL 内第二次不再出现提示，业务字段照旧
+    second = api.get_issue("o", "r", 8, user={"id": "u1"}, p="gitcode")
+    for key in ("credential_source", "credential_used", "repo_key", "recovery"):
+        assert key not in second
+
+
+def test_issue_detail_untouched_without_fallback(monkeypatch):
+    notice._clear_seen_for_tests()
+    payload = _call_get_issue(monkeypatch)
+    assert set(payload) == {"id", "title", "state"}
+
+
+def test_issue_detail_non_dict_payload_untouched():
+    assert api._attach_credential_notice([{"id": 1}], {"id": "u1"}, "gitcode", "o", "r") == [{"id": 1}]
+
