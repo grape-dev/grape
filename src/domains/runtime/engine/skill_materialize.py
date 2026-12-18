@@ -369,7 +369,8 @@ def _repull_take_window(skill_name: str, now: float) -> tuple:
         for _name in [n for n, ts in _repull_history.items()
                       if not [t for t in (ts or []) if now - t < window]]:
             _repull_history.pop(_name, None)
-        stamps = list(_repull_history.get(skill_name) or [])
+        stamps = [t for t in (_repull_history.get(skill_name) or [])
+                  if now - t < window]
         used = len(stamps) + 1
         if used <= cap:
             stamps.append(now)
@@ -382,22 +383,20 @@ def reset_skill_repull_window() -> None:
         _repull_history.clear()
 
 
-def build_repull_fetch(*, zip_bytes=None, zip_url: str = "", obs_key: str = "",
+def build_repull_fetch(*, zip_url: str = "", obs_key: str = "",
                        fetch_url=None, fetch_key=None):
     """装配本轮已下发的取包通道为一个 fetch 闭包（Issue #6695）。
 
-    通道顺序固定：在手 zip → 预签名 URL → OBS 键代拉。三者皆无返回 ``None``——调用方
+    通道顺序固定：预签名 URL → OBS 键代拉。两者皆无返回 ``None``——调用方
     据此说明本轮无从取包，``repull_registered_skill`` 只判绑定是否成立。``fetch_url`` /
     ``fetch_key`` 是两侧各自的传输（worker 侧引擎取包、direct 侧服务端取包），通道优先级
     与「有没有通道」的判定只在这里写一份：两处各写一份时，改一侧漏一侧不会有任何报错。
     """
-    if not zip_bytes and not (zip_url and callable(fetch_url)) \
+    if not (zip_url and callable(fetch_url)) \
             and not (obs_key and callable(fetch_key)):
         return None
 
     def _fetch():
-        if zip_bytes:
-            return zip_bytes
         if zip_url and callable(fetch_url):
             raw = fetch_url(zip_url)
             if raw:
