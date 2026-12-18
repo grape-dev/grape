@@ -5671,6 +5671,8 @@ def get_scene_recommend_config(owner: str, repo: str,
     """读取仓库智能推荐配置（兜底场景 + 路由规则）。"""
     from src.domains.mgmt.user.db import get_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    from src.api.deps import check_repo_access as _check_repo_read
+    _check_repo_read(user, repo_key)
     return get_scene_recommend_config(repo_key)
 
 
@@ -5687,6 +5689,8 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     """
     from src.domains.mgmt.user.db import set_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    from src.api.deps import check_repo_write_access as _check_repo_write
+    _check_repo_write(user, repo_key, "repo.settings.write")
 
     # 校验 fallback_scene 非空
     if not body.fallback_scene or not body.fallback_scene.strip():

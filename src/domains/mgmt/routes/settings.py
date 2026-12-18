@@ -5622,6 +5622,8 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
     from src.kernel.session_manager import db, db_lock
     if not repo_key:
         return {"credentials": []}
+    from src.api.deps import check_repo_access as _check_repo_read
+    _check_repo_read(user, repo_key)
     from src.kernel.bulk_read import reader
     with reader() as c:
         rows = c.execute("SELECT id, engine_type, provider, api_key_enc, base_url, model, enabled, updated_by, updated_at "

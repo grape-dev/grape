@@ -5183,6 +5183,7 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     from src.domains.runtime.public import node_agent_role
 
     repo_key = _resolve_repo_key(f"{owner}/{repo}")
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
     cfg = get_pipeline_config(body.scene_id, repo_key=repo_key)
     if not cfg:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{body.scene_id}' 不存在"})
