@@ -12,7 +12,7 @@
 
 ## 3. 短时凭据约束与观测
 - `src/domains/mgmt/git_credential_grant.py`：`GIT_CREDENTIAL_MAX_TTL=900`，签发时
-  夹取 TTL；`inspect` 补充 `task_session_key` / `purpose` 辨识字段。
+  夹取 TTL；`inspect` 补充 `task_session_key` 辨识字段。
 - `src/kernel/vcs_token_metrics.py`：新增
   `grape_vcs_token_auth_failures_total{channel,status}`（通道
   `cli_session|askpass_short|legacy_env`，状态 `401|403`），注册进 observability
@@ -20,5 +20,5 @@
 - 接线：`git_proxy.py`（会话/短时券/上游 401/403）、`repos.py`（git-credential
   换券 401）、`repogit.py`（长期平台凭据 git 操作 401/403 回流）。
 - 回归：`tests/runtime/test_issue_7455_vcs_token_mode.py`、
-  `tests/runtime/test_issue_7455_vcs_token_metrics.py`、
+  `tests/kernel/test_issue_7455_vcs_token_metrics.py`、
   `tests/api/test_issue_7455_vcs_short_token.py`。
