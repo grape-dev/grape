@@ -372,11 +372,32 @@ ruler 未启用时这些规则一条都不会加载（与「生产启用 alerts.
 
 ```bash
 # 方式一：ruler API 写入（即时生效，免登 Loki 主机）
-curl -s -X POST --data-binary @deploy/loki-rules.yml \
-  -H "X-Scope-OrgID: <tenant>" http://<loki-host>:3100/loki/api/v1/rules/grape
+# 端点只收单个规则组 {name, interval, rules} 且要求 Content-Type: application/yaml；
+# 整份 loki-rules.yml 顶层是 groups: 列表，需按组拆分逐个 POST（否则 ruler 拒收、规则不加载）。
+LOKI_URL="${LOKI_URL:-http://<loki-host>:3100}" LOKI_ORG_ID="${LOKI_ORG_ID:-<tenant>}" python3 - <<'PY'
+import os, urllib.request, yaml
+
+loki = os.environ["LOKI_URL"].rstrip("/")
+headers = {"Content-Type": "application/yaml"}
+if os.environ.get("LOKI_ORG_ID"):
+    headers["X-Scope-OrgID"] = os.environ["LOKI_ORG_ID"]
+for group in yaml.safe_load(open("deploy/loki-rules.yml"))["groups"]:
+    req = urllib.request.Request(
+        f"{loki}/loki/api/v1/rules/grape",
+        data=yaml.safe_dump(group).encode(),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as resp:
+        print(group["name"], resp.status)
+PY
+```
+
+```bash
 # 方式二：本地文件 + 重载（路径 = <storage.local.directory>/<tenant>/grape.yml）
 sudo install -D -o loki -g loki deploy/loki-rules.yml /var/lib/loki/rules/<tenant>/grape.yml
 sudo systemctl reload loki                      # 或 kill -HUP <loki-pid>；ruler 也会周期重扫
+
 # 确认已加载
 curl -s -H "X-Scope-OrgID: <tenant>" http://127.0.0.1:3100/prometheus/api/v1/rules | grep -c Grape
 ```

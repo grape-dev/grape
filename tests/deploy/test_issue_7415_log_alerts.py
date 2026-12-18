@@ -226,7 +226,10 @@ def test_readme_ruler_provisioning_matches_local_storage_layout(tmp_path):
     srv, port = _serve(_Ruler)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "python3").symlink_to(sys.executable)
+    # 文档示例用 python3；包装当前解释器以保留 venv（yaml）环境
+    wrapper = bin_dir / "python3"
+    wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
     env = dict(os.environ)
     env.update({
         "PATH": f"{bin_dir}:{env.get('PATH', '')}",
