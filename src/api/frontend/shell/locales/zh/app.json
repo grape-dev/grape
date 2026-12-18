@@ -722,6 +722,7 @@
     "api_key_created_modal": "密钥已创建",
     "api_key_copy_warning": "请立即复制保存，此密钥仅显示一次！",
     "permission_configure": "配置权限",
+    "api_key_permission_hint": "该 API Key 还没有业务权限，直接调用会返回 403。请点击“配置权限”，分配它可访问的组织/仓库范围和读写能力。",
     "permission_key_ungranted": "未配置权限，调用业务接口会 403",
     "permission_key_granted": "已授权 {count} 个范围",
     "close": "关闭",

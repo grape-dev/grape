@@ -722,6 +722,7 @@
     "api_key_created_modal": "API Key Created",
     "api_key_copy_warning": "Copy and save now — this key is shown only once!",
     "permission_configure": "Configure permissions",
+    "api_key_permission_hint": "This API key has no business permissions yet; calls will return 403. Click “Configure permissions” to assign its organization/repository scopes and read/write capabilities.",
     "permission_key_ungranted": "No permissions configured — API calls will be 403.",
     "permission_key_granted": "{count} scope(s) granted",
     "close": "Close",

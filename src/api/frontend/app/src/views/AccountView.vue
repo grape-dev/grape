@@ -508,6 +508,7 @@
           <div class="ac__keybox">
             <code>{{ apiKeyModal.key }}</code>
           </div>
+          <p class="tx t2 ac__keyperm-hint">{{ t('api_key_permission_hint') }}</p>
           <div class="ac__modal-btns">
             <button class="bt bt-p" @click="copyApiKey(apiKeyModal.key)">{{ t('copy') }}</button>
             <button v-if="apiKeyModal.id" class="bt bt-s" @click="configureApiKeyPermissions">
@@ -2924,6 +2925,11 @@ onMounted(function () {
 .ac__keywarn {
   color: var(--r);
   margin-bottom: 12px;
+}
+.ac__keyperm-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--t3);
 }
 .ac__keybox {
   background: var(--bg);
