@@ -72,7 +72,7 @@ from src.kernel.sandbox_states import (
 )
 
 _SANDBOX_COLUMNS = ("id", "sandbox_id", "task_id", "state",
-                    "last_refresh_at", "provider_id", "provider", "created_at")
+                    "last_refresh_at", "provider_id", "created_at")
 _TASK_COLUMNS = ("id", "status", "event_seq", "runtime_id")
 
 _DESYNC_TXT = ("中断：沙箱已进入终态但任务未收敛（终态回报丢失，对账 sweeper 兜底回收）")
@@ -215,7 +215,7 @@ def _collect_rows(cursor_factory, max_rows: int, now_iso: str,
     raw: list[tuple] = []
     raw.extend(_fetch_rows(
         cursor_factory,
-        "SELECT id, sandbox_id, task_id, state, last_refresh_at, provider_id, provider, created_at "
+        "SELECT id, sandbox_id, task_id, state, last_refresh_at, provider_id, created_at "
         "FROM grape_t_cloud_sandboxes "
         "WHERE task_id IS NOT NULL AND task_id <> '' "
         f"AND state IN ({_placeholders(len(_LIVE_STATES))}) "
@@ -223,7 +223,7 @@ def _collect_rows(cursor_factory, max_rows: int, now_iso: str,
         _LIVE_STATES))
     raw.extend(_fetch_rows(
         cursor_factory,
-        "SELECT id, sandbox_id, task_id, state, last_refresh_at, provider_id, provider, created_at "
+        "SELECT id, sandbox_id, task_id, state, last_refresh_at, provider_id, created_at "
         "FROM grape_t_cloud_sandboxes "
         "WHERE task_id IS NOT NULL AND task_id <> '' "
         f"AND state IN ({_placeholders(len(_ACTIONABLE_TERMINAL_STATES))}) "
@@ -251,7 +251,7 @@ def _runtime_info_anchors(cursor_factory, runtime_ids: list[int]) -> dict[int, t
     """runtime_id → (provider_id, platform)，来源 ``agent_runtimes.runtime_info``。
 
     provider 锚的解析复用 ``runtime.public.runtime_info_provider_id``；平台名只在需要
-    走 provider 表兜底时使用。读失败只告警，返回已解析部分（缺失行照常尝试付费）。
+    走 provider 表兜底时使用。读失败只告警，返回已解析部分（缺失行照常尝试回收）。
     """
     if not runtime_ids:
         return {}
@@ -286,8 +286,9 @@ def _resolve_empty_provider_ids(rows: list[dict], tasks: dict,
                                 cursor_factory) -> list[dict]:
     """为台账缺失 ``provider_id`` 的行解析归属；返回已补写的行。
 
-    优先级：任务 runtime_info 的 provider 锚（认领容量闸同款单一解析）→ 平台名在
-    provider 配置表唯一匹配（平台名取 runtime_info，缺失时回落台账 ``provider`` 列）。
+    优先级：任务 runtime_info 的 provider 锚（认领容量闸同款单一解析）→ runtime_info
+    的平台名在 provider 配置表唯一匹配。台账 ``provider`` 列存的是凭据名（非平台键），
+    不能喂给按 ``platform`` 列匹配的查询，否则跨平台会解析到错误 Provider。
     仍解析不出的行保持空串，由杀箱段按 ``missing...`` 记失败并递增 ``kill_attempts``
     ——不静默跳过，也不会因歧义误杀。
     """
@@ -304,7 +305,6 @@ def _resolve_empty_provider_ids(rows: list[dict], tasks: dict,
         tid = str(r.get("task_id") or "")
         rid = int(tasks.get(tid, {}).get("runtime_id") or 0)
         pid, platform = anchors.get(rid, ("", ""))
-        platform = platform or str(r.get("provider") or "").strip()
         if not pid and platform:
             if platform not in platform_cache:
                 try:

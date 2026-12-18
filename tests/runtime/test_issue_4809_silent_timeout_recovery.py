@@ -1189,6 +1189,48 @@ def test_sweep_resolves_missing_provider_id_from_task_runtime_info():
     assert out["orphan_sandbox"] == 1
 
 
+def test_sweep_resolves_missing_provider_id_from_runtime_info_platform(monkeypatch):
+    """runtime_info 无 provider 锚时按平台名唯一匹配；台账 provider 列（凭据名）不作平台键。"""
+    import json
+
+    from src.domains.mgmt import public as mgmt_public
+
+    seen = []
+
+    def _by_platform(platform):
+        seen.append(platform)
+        return "prov-platform" if platform == "cubesandbox" else ""
+
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_id_by_platform", _by_platform)
+    sandbox_rows = [("row_plat", "sbx_plat", "t_plat", "running",
+                     "2026-11-27T06:00:00+00:00", "", "")]
+    db = _mk(sandbox_rows, [("t_plat", "failed", 0, 42)],
+             runtime_info={42: json.dumps({"platform": "cubesandbox"})})
+    killed = []
+    out, _log = _run_sweep(
+        db, kill_fn=lambda r: killed.append(r.get("provider_id")) or True)
+    assert seen == ["cubesandbox"]
+    assert killed == ["prov-platform"], "平台兜底解析结果必须传给 kill"
+    assert db.sandbox[0]["provider_id"] == "prov-platform"
+    assert out["orphan_sandbox"] == 1
+
+
+def test_resolve_empty_provider_ids_ignores_ledger_provider_name(monkeypatch):
+    """台账 provider 列是凭据名，不能喂给按 platform 列匹配的查询。"""
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.runtime.engine import sandbox_orphan_sweep as sw
+
+    seen = []
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_id_by_platform",
+                        lambda platform: seen.append(platform) or "prov-wrong")
+    monkeypatch.setattr(sw, "_runtime_info_anchors", lambda *a, **k: {})
+    rows = [{"id": "r1", "task_id": "t1", "provider_id": "",
+             "provider": "cubesandbox-cred"}]
+    resolved = sw._resolve_empty_provider_ids(rows, {"t1": {"runtime_id": 7}}, None)
+    assert resolved == []
+    assert seen == [], "无 runtime_info 平台名时不得用台账凭据名兜底"
+
+
 def test_sweep_unresolvable_provider_id_still_counts_kill_attempt():
     """解析不出归属也必须尝试 kill 并计数留痕，不得静默留存（kill_attempts>0）。"""
     sandbox_rows = [("row_nop", "sbx_nop", "t_nop", "running",
