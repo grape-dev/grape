@@ -66,7 +66,7 @@
     "member_setup": {
       "title": "成员已添加，继续分配权限",
       "body": "{name} 已加入组织，当前角色：{role}。",
-      "hint": "member 角色默认只能查看，不能写入。请继续给该成员分配组织权限和仓库权限：组织权限决定能否管理成员/角色/设置，仓库权限决定能读写哪些仓库。",
+      "hint": "成员角色默认只能查看，不能写入。请继续给该成员分配组织权限和仓库权限：组织权限决定能否管理成员/角色/设置，仓库权限决定能读写哪些仓库。",
       "later": "稍后配置",
       "configure": "去分配权限"
     },
@@ -158,8 +158,8 @@
     "transfer_owner_confirm": "确定把组织所有权转移给 {name}？原 owner 将降为管理员。",
     "transfer_owner_success": "所有权已转移",
     "transfer_owner_failed": "转移失败",
-    "role_member": "member（成员）",
-    "role_admin": "admin（管理员）",
+    "role_member": "成员（默认只读）",
+    "role_admin": "管理员",
     "additional_label": "附加角色（可选）",
     "additional_empty": "暂无自定义角色",
     "confirm": "添加",
