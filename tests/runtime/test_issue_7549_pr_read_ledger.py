@@ -9,7 +9,11 @@
 6. 指标按实际 /pulls/ 404 请求计数，可按 repo/pr/operation/status 复算。
 """
 import os
+import sqlite3
 import sys
+import tempfile
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -59,9 +63,12 @@ def store(monkeypatch):
             out.append(dict(row))
         return out
 
-    def _delete_rows(repo_key, *, pr_number=None, caller=None, operation=None):
+    def _delete_rows(repo_key, *, pr_number=None, caller=None, operation=None,
+                     row_id=""):
         doomed = []
         for rid, row in rows.items():
+            if row_id and rid != row_id:
+                continue
             if str(row.get("repo_key") or "") != str(repo_key):
                 continue
             if pr_number not in (None, "") and str(row.get("pr_number") or "") != str(pr_number):
@@ -80,6 +87,32 @@ def store(monkeypatch):
     monkeypatch.setattr(prl, "_list_rows", _list_rows)
     monkeypatch.setattr(prl, "_delete_rows", _delete_rows)
     return rows
+
+
+@pytest.fixture
+def ledger_db(monkeypatch):
+    """真实 SQLite + 真实 DDL：覆盖跨 worker 读库删除与 reset 失败路径。"""
+    tmp = tempfile.mkdtemp(prefix="issue7549-ledger-")
+    conn = sqlite3.connect(os.path.join(tmp, "runtime.db"), check_same_thread=False)
+    from src.domains.runtime.schema_ddl import _PR_READ_LEDGER_DDL
+    conn.execute(_PR_READ_LEDGER_DDL)
+    conn.commit()
+
+    class _DB:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    lock = threading.RLock()
+    import src.kernel.owner_db as owner_db
+    monkeypatch.setattr(owner_db, "db_pair", lambda domain: (_DB(), lock))
+    prl.clear_cache()
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def _fail_three(pr=7, caller="caller-a", op="get_pull", rk=RK, status=404):
@@ -155,9 +188,11 @@ class TestLedger:
         assert touched == []
         assert br.state(RK) == {}
 
-    def test_metrics_count_actual_404_requests(self, store):
+    def test_metrics_count_actual_404_requests(self, store, monkeypatch):
         from prometheus_client import CollectorRegistry
         reg = CollectorRegistry()
+        # 指标注册是进程级全局：测试换上一次性列表，用后由 monkeypatch 还原。
+        monkeypatch.setattr(prm, "_INSTALLS", [])
         assert prm.install(reg) is True
         prl.note_pr_failure(RK, 51, "c1", "get_pull", 404, now=T0)
         prl.note_pr_failure(RK, 51, "c1", "get_pull", 404, now=T0 + timedelta(minutes=6))
@@ -171,6 +206,76 @@ class TestLedger:
             prm.PR_READ_FAIL_TOTAL_METRIC,
             {"repo_key": RK, "pr_number": "52", "operation": "get_pull",
              "status_code": "410"}) == 1.0
+
+
+class TestRealLedgerStore:
+    """真实 SQLite + 真实 DDL：多 worker 与失败路径不能用内存假件代替。"""
+
+    @staticmethod
+    def _count(conn, pr_number=None) -> int:
+        if pr_number is None:
+            sql, args = "SELECT COUNT(*) FROM grape_t_pr_read_ledger", ()
+        else:
+            sql, args = ("SELECT COUNT(*) FROM grape_t_pr_read_ledger "
+                         "WHERE pr_number=?", (str(pr_number),))
+        return int(conn.execute(sql, args).fetchone()[0])
+
+    def test_200_recovery_clears_row_written_by_another_worker(self, ledger_db):
+        # 另一 worker 写库；本 worker 缓存里是「无记录」（30s 内不回库）
+        prl.note_pr_failure(RK, 101, "caller-a", "get_pull", 404, now=T0)
+        assert self._count(ledger_db) == 1
+        row_id = prl._row_id(RK, "101", "caller-a", "get_pull")
+        with prl._CACHE_LOCK:
+            prl._STATE_CACHE[row_id] = (time.monotonic(), {})
+        assert prl.note_pr_recovery(RK, 101, "caller-a", "get_pull") is True
+        assert self._count(ledger_db) == 0
+        assert prl.state(RK, 101, "caller-a", "get_pull") == {}
+        assert prl.allow_pr_read(RK, 101, "caller-a", "get_pull", now=T0) is True
+
+    def test_reset_surfaces_delete_failure(self, ledger_db, monkeypatch):
+        prl.note_pr_failure(RK, 102, "caller-a", "get_pull", 404, now=T0)
+
+        def _boom(*a, **k):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(prl, "_rt_pair", _boom)
+        with pytest.raises(RuntimeError):
+            prl.reset_pr_read_ledger(RK, pr_number=102)
+        # 删除失败不得返回成功：DB 行仍在
+        assert self._count(ledger_db, 102) == 1
+
+    def test_is_pr_missing_filters_by_partial_arguments(self, ledger_db):
+        for at in (T0, T0 + timedelta(minutes=6), T0 + timedelta(minutes=25)):
+            prl.note_pr_failure(RK, 103, "caller-a", "list_pull_comments", 404, now=at)
+        prl._STATE_CACHE.clear()          # 跨 worker：只靠 DB 行判定
+        assert self._count(ledger_db) == 1
+        assert prl.is_pr_missing(RK, 103) is True
+        assert prl.is_pr_missing(RK, 103, operation="list_pull_comments") is True
+        assert prl.is_pr_missing(RK, 103, caller="caller-a") is True
+        assert prl.is_pr_missing(RK, 103, caller="caller-b") is False
+        assert prl.is_pr_missing(RK, 103, operation="get_pull") is False
+        assert prl.pr_poll_should_skip(RK, 103, operation="list_pull_comments") is True
+
+    def test_reset_route_reports_ledger_failure(self, monkeypatch):
+        from src.domains.mgmt.routes import repos as repos_route
+        import src.domains.mgmt.auth.audit as audit_mod
+        import src.domains.mgmt.public as mgmt_public
+
+        monkeypatch.setattr("src.domains.mgmt.user.db.resolve_managed_repo_key",
+                            lambda o, r: RK)
+        monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, rk: True)
+        monkeypatch.setattr(mgmt_public, "get_repo_vcs_health", lambda rk: {})
+        monkeypatch.setattr(mgmt_public, "set_repo_vcs_health", lambda rk, f: 0)
+        monkeypatch.setattr(audit_mod, "log_audit", lambda ev, **kw: None, raising=False)
+
+        def _boom(*a, **k):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(prl, "reset_pr_read_ledger", _boom)
+        resp = repos_route.reset_repo_vcs_health("test", "i7549", pr_number=7,
+                                                 user={"id": 1})
+        assert resp["pr_ledger_reset"]["removed"] == 0
+        assert resp["pr_ledger_reset"]["error"] == "db down"
 
 
 class TestReadPaths:
@@ -287,6 +392,23 @@ class TestReadPaths:
             assert store == {}
             assert br.caller_backoff_status(f"gitcode:test/i7549-cred",
                                             operation="issue_read") == status
+
+    def test_200_recovery_clears_credential_backoff_and_hint(
+            self, _api, monkeypatch, store):
+        """401 退避到期后 PR 读 200 必须一并清掉 issue_read 凭据域键（同 get_issue）。"""
+        owner, repo, pr = "test", "i7549-cred-recover", 92
+        rk = f"gitcode:{owner}/{repo}"
+        br.note_caller_error(rk, 401, operation="issue_read",
+                             now=datetime.now(timezone.utc) - timedelta(hours=2))
+        key = br._caller_key(rk, "issue_read")
+        assert key in br._CALLER_HINTED          # 首次告警标记遗留
+        assert br.caller_backoff_status(rk, operation="issue_read") is None  # 已到期放行
+        monkeypatch.setattr(_api, "_vcs_req", lambda *a, **k: {
+            "number": pr, "head": {"sha": "a" * 40}, "changed_files": 1,
+            "additions": 1, "deletions": 0, "mergeable": True,
+            "can_merge_check": True})
+        _api.get_pull(owner, repo, pr, user={"id": 1}, p="gitcode")
+        assert key not in br._CALLER_HINTED
 
     def test_pr_missing_short_circuits_with_header(self, _api, monkeypatch):
         owner, repo, pr = "test", "i7549-missing", 90

@@ -1,15 +1,14 @@
 """PR 详情/评论读路径资源级失效台账（Issue #7549）。
 
 键为 ``(repo_key, pr_number, caller_subject, operation)``：只在具体 PR 资源上
-记 404/410 退避（5min → 15min → 60min 封顶），同仓其它 PR/Issue 不受影响；
-连续失败达到阈值后标 ``pr_missing`` 并停止该资源的读取/轮询，重置（重绑）后
-恢复；读到 200 立即删除该行。凭据/权限域（401/403/422）仍由
-``issue_poll_breaker`` 的 ``(repo_key, operation)`` 键负责，本模块不写仓库级
-``vcs_missing``。
+记 404/410 退避，同仓其它 PR/Issue 不受影响；连续失败达到阈值后标 ``pr_missing``
+并停止该资源的读取/轮询，重置（重绑）后恢复；读到 200 立即删除该行。凭据/权限域
+（401/403/422）仍由 ``issue_poll_breaker`` 的 ``(repo_key, operation)`` 键负责，
+本模块不写仓库级 ``vcs_missing``。
 
 台账行落 runtime 域 ``grape_t_pr_read_ledger``（迁移 202612190001）；写入按
-``NOTE_MIN_INTERVAL_SECONDS`` 节流并有进程内缓存，DB 不可用时降级为进程内
-状态，不改变上游读写语义。
+``NOTE_MIN_INTERVAL_SECONDS`` 节流并有进程内缓存。台账不可读/不可写时读路径按
+「无记录」放行（fail-open），不改变上游读写语义。
 """
 from __future__ import annotations
 
@@ -25,13 +24,13 @@ from src.kernel.config import log
 PR_STATUS_OK = "ok"
 PR_STATUS_MISSING = "pr_missing"
 
-#: 退避档位（秒）：5min → 15min → 60min 封顶。
+#: 退避档位（秒），按失败次数递进，末档封顶。
 PR_READ_BACKOFF_SECONDS = (300, 900, 3600)
 
 #: 资源不存在的状态码；401/403/422 是凭据/参数域，不入本台账。
 RESOURCE_ABSENCE_STATUSES = frozenset({404, 410})
 
-#: 连续失败达到该次数标记 pr_missing（默认 3，可配置）。
+#: 连续失败达到该次数标记 pr_missing；``GRAPE_PR_MISSING_THRESHOLD`` 覆写。
 DEFAULT_PR_MISSING_THRESHOLD = 3
 
 #: 同一键最小写台账间隔（秒）。
@@ -249,35 +248,36 @@ def _list_rows(repo_key: str, *, pr_number: Any = None,
 
 def _delete_rows(repo_key: str, *, pr_number: Any = None,
                  caller: Optional[str] = None,
-                 operation: Optional[str] = None) -> int:
+                 operation: Optional[str] = None,
+                 row_id: str = "") -> int:
+    """按键删除台账行；DB 失败抛出，由调用方决定降级（读路径）或暴露（重置）。"""
     rk = str(repo_key or "").strip()
     if not rk:
         return 0
-    where = ["repo_key=?"]
-    params: list[Any] = [rk]
-    if pr_number not in (None, ""):
-        where.append("pr_number=?")
-        params.append(_pr_ident(pr_number))
-    if caller not in (None, ""):
-        where.append("caller_subject=?")
-        params.append(str(caller))
-    if operation not in (None, ""):
-        where.append("operation=?")
-        params.append(str(operation))
-    try:
-        _ensure_table()
-        db, lock = _rt_pair()
-        with lock:
-            c = db.cursor()
-            c.execute(
-                "DELETE FROM grape_t_pr_read_ledger WHERE " + " AND ".join(where),
-                tuple(params))
-            deleted = int(c.rowcount or 0)
-            db.commit()
-        return deleted
-    except Exception as exc:  # noqa: BLE001
-        log.debug(f"pr_read_ledger: delete failed {rk}: {exc}")
-        return 0
+    if row_id:
+        where = ["id=?"]
+        params: list[Any] = [str(row_id)]
+    else:
+        where = ["repo_key=?"]
+        params = [rk]
+        if pr_number not in (None, ""):
+            where.append("pr_number=?")
+            params.append(_pr_ident(pr_number))
+        if caller not in (None, ""):
+            where.append("caller_subject=?")
+            params.append(str(caller))
+        if operation not in (None, ""):
+            where.append("operation=?")
+            params.append(str(operation))
+    _ensure_table()
+    db, lock = _rt_pair()
+    with lock:
+        c = db.cursor()
+        c.execute("DELETE FROM grape_t_pr_read_ledger WHERE " + " AND ".join(where),
+                  tuple(params))
+        deleted = int(c.rowcount or 0)
+        db.commit()
+    return deleted
 
 
 def state(repo_key: Any, pr_number: Any, caller: Any, operation: Any, *,
@@ -321,7 +321,7 @@ def _blocked_by_state(st: dict, now_ts: float) -> tuple[bool, Optional[int]]:
     if int(st.get("fail_count") or 0) <= 0:
         return False, None
     last = str(st.get("last_status_code") or "")
-    if last not in ("404", "410"):
+    if not is_resource_absence_status(last):
         return False, None
     status_code = int(last)
     if str(st.get("status") or "") == PR_STATUS_MISSING:
@@ -420,43 +420,79 @@ def note_pr_failure(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
 
 def note_pr_recovery(repo_key: Any, pr_number: Any, caller: Any, operation: Any, *,
                      now: Optional[datetime] = None) -> bool:
-    """读到 200 立即清除该资源键的失败台账与退避。"""
+    """读到 200 立即清除该资源键的失败台账与退避。
+
+    有无行以库内记录为准（直接读库，不用本进程缓存）：另一 worker 写的失败行在本
+    worker 缓存里看不到，缓存命中「无记录」就返回会让该行活到下一个 worker 重新短路。
+    """
     rk, pr, cs, op, row_id = _key_of(repo_key, pr_number, caller, operation)
     if not row_id:
         return False
-    prev = state(repo_key, pr_number, caller, operation)
-    if not prev:
-        return False
-    removed = _delete_rows(rk, pr_number=pr, caller=cs, operation=op)
+    row = _read_row(row_id)
+    removed = 0
+    if row is not None:
+        try:
+            removed = _delete_rows(rk, row_id=row_id)
+        except Exception as exc:  # noqa: BLE001 - 恢复路径写失败只降级，不改变成功响应
+            log.debug(f"pr_read_ledger: recovery delete failed {rk}#{pr}: {exc}")
     with _CACHE_LOCK:
         _STATE_CACHE[row_id] = (time.monotonic(), {})
         _LAST_NOTE_AT.pop(row_id, None)
-    had = bool(prev.get("fail_count") or 0) or removed > 0
+    had = bool((row or {}).get("fail_count") or 0) or removed > 0
     if had:
-        log.info(f"pr_read_ledger: PR {rk}#{pr} recovered (caller={cs[:8]}, op={op}); "
-                 f"resource backoff cleared")
+        log.info(f"pr_read_ledger: PR {rk}#{pr} recovered (caller={cs[:8]}, op={op}, "
+                 f"rows_removed={removed}); resource backoff cleared")
     return had
 
 
+def _ledger_rows(repo_key: str, pr_number: str) -> list[dict]:
+    """该 (repo, PR) 的台账行：DB 行 + 进程缓存行（写库失败时只落在缓存里）。"""
+    rows = _list_rows(repo_key, pr_number=pr_number)
+    seen = {(str(r.get("caller_subject") or ""), str(r.get("operation") or ""))
+            for r in rows}
+    with _CACHE_LOCK:
+        cached = [dict(st) for _ts, st in _STATE_CACHE.values() if st]
+    for st in cached:
+        if str(st.get("repo_key") or "").strip() != repo_key:
+            continue
+        if str(st.get("pr_number") or "") != pr_number:
+            continue
+        marker = (str(st.get("caller_subject") or ""), str(st.get("operation") or ""))
+        if marker in seen:
+            continue
+        rows.append(st)
+        seen.add(marker)
+    return rows
+
+
 def is_pr_missing(repo_key: Any, pr_number: Any, *, caller: Any = None,
-                  operation: Any = None, now: Optional[datetime] = None) -> bool:
-    """该 PR 是否已被标 pr_missing（可跨 caller/operation 查询，供轮询停用）。"""
+                  operation: Any = None) -> bool:
+    """该 PR 是否已被标 pr_missing（可跨 caller/operation 查询，供轮询停用）。
+
+    给了 ``caller`` / ``operation`` 就按该条件过滤台账行（另一维不限），
+    两者都不给则任一调用路径标了 pr_missing 即算。
+    """
     rk = str(repo_key or "").strip()
     pr = _pr_ident(pr_number)
     if not rk or not pr:
         return False
-    if caller not in (None, "") or operation not in (None, ""):
-        st = state(rk, pr, caller or "", operation or "get_pull", fresh=True)
-        return str(st.get("status") or "") == PR_STATUS_MISSING
-    rows = _list_rows(rk, pr_number=pr, status=PR_STATUS_MISSING)
-    return bool(rows)
+    cs = str(caller or "").strip()
+    op = str(operation or "").strip()
+    for row in _ledger_rows(rk, pr):
+        if str(row.get("status") or "") != PR_STATUS_MISSING:
+            continue
+        if cs and str(row.get("caller_subject") or "").strip() != cs:
+            continue
+        if op and str(row.get("operation") or "").strip() != op:
+            continue
+        return True
+    return False
 
 
 def pr_poll_should_skip(repo_key: Any, pr_number: Any, *, caller: Any = None,
-                        operation: Any = None, now: Optional[datetime] = None) -> bool:
+                        operation: Any = None) -> bool:
     """PR 轮询调用方跳过判据：任一调用路径已标 pr_missing 即跳过该 PR。"""
-    return is_pr_missing(repo_key, pr_number, caller=caller, operation=operation,
-                         now=now)
+    return is_pr_missing(repo_key, pr_number, caller=caller, operation=operation)
 
 
 def list_pr_read_ledger(repo_key: Any, *, pr_number: Any = None,
@@ -468,14 +504,17 @@ def list_pr_read_ledger(repo_key: Any, *, pr_number: Any = None,
 def reset_pr_read_ledger(repo_key: Any, *, pr_number: Any = None,
                          caller: Any = None, operation: Any = None,
                          reason: str = "ops_reset") -> dict:
-    """重绑/清理入口：删除匹配台账行，使该 PR 下一次读取重新探上游。"""
+    """重绑/清理入口：删除匹配台账行，使该 PR 下一次读取重新探上游。
+
+    删除失败必须抛出（不返回 ``removed=0`` 成功）：DB 行残留而缓存被清，缓存到期后
+    同一资源会重新短路，调用方却以为已恢复。清缓存放在删除之后，失败时两者一致。
+    """
     rk = str(repo_key or "").strip()
     if not rk:
         return {"repo_key": "", "pr_number": "", "removed": 0, "reason": reason}
     removed = _delete_rows(rk, pr_number=pr_number, caller=caller,
                            operation=operation)
     with _CACHE_LOCK:
-        # 只读台账是低频运维面，直接清空进程缓存即可覆盖「DB 写失败留进程内」的行。
         _STATE_CACHE.clear()
         _LAST_NOTE_AT.clear()
     log.info(f"pr_read_ledger: reset repo={rk} pr={_pr_ident(pr_number) or '*'} "

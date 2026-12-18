@@ -5479,12 +5479,20 @@ def _pr_read_note_failure(rk: str, number, caller: str, operation: str,
 
 
 def _pr_read_note_recovery(rk: str, number, caller: str, operation: str) -> None:
-    """读到 200 清除资源级退避/台账。"""
+    """读到 200 清除资源级退避/台账与 caller 凭据域退避。"""
     try:
         from src.domains.runtime.vcs import pr_read_ledger as _prl
         _prl.note_pr_recovery(rk, number, caller, operation)
     except Exception as _rec_e:  # noqa: BLE001 - 清退避失败不得改变成功响应
         log.debug(f"pulls read recovery note skipped {rk}#{number}: {_rec_e}")
+    # 401/403/422 记的是 ``issue_read`` 凭据域键（与 get_issue 共用）：PR 读路径读到
+    # 200 同样证明凭据可用，遗留的退避/首次告警标记必须一并清退，否则退避到期后的
+    # 首次失败不再提示。
+    try:
+        from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+        _breaker.note_caller_recovery(rk, operation="issue_read")
+    except Exception as _rec_e:  # noqa: BLE001 - 清退避失败不得改变成功响应
+        log.debug(f"pulls read caller recovery skipped {rk}#{number}: {_rec_e}")
 
 
 @router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
