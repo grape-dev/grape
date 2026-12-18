@@ -242,23 +242,35 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 }
 #sidebar .sb-h { display: none; }
 .wb-repo { margin: 20px 12px; }
+.wb-repo > div:first-child { margin-bottom: 0 !important; }
+.wb-repo > div:first-child:has(#repoOrgBadge[style*="inline-flex"]) { margin-bottom: 6px !important; }
 .wb-repo > div:first-child > span:first-child { display: none; }
 .wb-repo .sb-sel { margin: 0; }
 .wb-repo #repoPickerBtn {
-  gap: 10px;
-  min-height: 50px;
-  padding: 0 14px;
-  border-radius: 14px;
-  background: var(--wb-hover);
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: transparent;
   border: 1px solid transparent;
   color: var(--wb-ink);
   box-shadow: none;
 }
-.wb-repo #repoPickerBtn:hover { background: var(--wb-field-line); }
-.wb-repo #repoPickerBtn .sb-repopick-icon { color: var(--wb-muted); }
-.wb-repo #repoPickerBtn .sb-repopick-icon svg { width: 18px; height: 18px; display: block; }
-.wb-repo #repoPickerLabel { font-size: 12.5px; font-weight: 600; color: var(--wb-ink); }
-.wb-repo #repoPickerBtn .sb-repopick-caret { width: 16px; height: 16px; color: var(--wb-subtle); }
+.wb-repo #repoPickerBtn:hover { background: var(--wb-hover); border-color: transparent; }
+.wb-repo #repoPickerBtn .sb-repopick-icon { width: 16px; height: 16px; color: var(--wb-ink); }
+.wb-repo #repoPickerBtn .sb-repopick-icon svg { width: 16px; height: 16px; display: block; }
+.wb-repo #repoPickerLabel {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink);
+}
+.wb-repo #repoPickerBtn .sb-repopick-caret { width: 14px; height: 14px; color: var(--wb-subtle); }
 #sidebar .wb-nav {
   display: flex;
   flex-direction: column;

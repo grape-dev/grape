@@ -77,8 +77,8 @@ const exportKeys = appSrc.slice(expStart, expEnd).split(',')
 ok(/function _resetSidebarRepoSearch[\s\S]*_sidebarProviders = \[\];/.test(appSrc),
    'T4 切换仓库时同时重置搜索与来源筛选');
 
-// T5 样式对齐「选择引擎」弹层
-ok(/\.sb-repopanel\{[\s\S]*border-radius:18px/.test(html), 'T5 弹层圆角');
+// T5 样式对齐项目切换菜单浮层
+ok(/\.sb-repopanel\{[\s\S]*border-radius:14px/.test(html), 'T5 弹层圆角');
 ok(/\.sb-repochip\{[\s\S]*border-radius:999px/.test(html), 'T5 来源药丸标签');
 ok(/var icon = _repoIconOfValue\(v, \d+\)/.test(appSrc), 'T5 平台由每行图标标识，无分组标题');
 ok(/\.sb-repoopt-row\.is-selected\{background:var\(--rp-sel\)/.test(html), 'T5 当前项高亮落在整行');

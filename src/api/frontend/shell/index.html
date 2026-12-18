@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=253">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
-<link rel="stylesheet" href="/static/workbench.css?v=27">
+<link rel="stylesheet" href="/static/workbench.css?v=28">
 <link rel="stylesheet" href="/static/workbench-views.css?v=72">
 <script>
 // Early theme application — prevents flash of unstyled content (FOUC).
@@ -51,44 +51,41 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </style>
 <script src="/static/js/i18n.js?v=20261120-5" defer></script>
 <style>
-/* Issue #5269：工作区仓库选择改为「选择引擎」同款弹层——搜索框内嵌、来源标签多选、
-   平台分组列表。主色/背景/边框/文字走 tokens.css 主题令牌（default/apple/dark 自动适配）；
-   阴影与强调底反白字沿用既有弹层（sbUserMenu / 选择引擎）同款字面量，tokens.css 暂无
-   shadow / on-accent 令牌（架构守护 D2 观察项，不判违规）。原生 <select id="repoSelect">
-   仅作为状态/兼容存储隐藏保留（app.js 多处读 options）。 */
+/* Issue #5269：工作区仓库选择弹层沿用项目切换菜单外观——搜索框内嵌、来源标签单行筛选、
+   平台图标列表。主色/背景/边框/文字走 tokens.css 主题令牌（default/apple/dark 自动适配）；
+   阴影沿用工作台浮层字面量，tokens.css 暂无对应令牌（架构守护 D2 观察项，不判违规）。
+   原生 <select id="repoSelect"> 仅作为状态/兼容存储隐藏保留（app.js 多处读 options）。 */
 .sb-sel{position:relative}
 .sb-sel .sb-reposelect{position:absolute;width:1px;height:1px;padding:0;margin:0;border:0;
   opacity:0;pointer-events:none;clip:rect(0 0 0 0);clip-path:inset(50%);overflow:hidden}
 .sb-sel .sb-repopick-trigger{width:100%;display:flex;align-items:center;justify-content:space-between;
-  gap:6px;padding:9px 12px;border:1px solid var(--b);border-radius:10px;background:var(--c);
-  color:var(--t);font:inherit;font-size:12px;font-weight:500;line-height:1.4;cursor:pointer;
-  outline:none;transition:border-color .15s ease,box-shadow .15s ease}
-.sb-sel .sb-repopick-trigger:hover{border-color:var(--a)}
+  gap:8px;min-height:40px;padding:0 10px;border:1px solid transparent;border-radius:10px;
+  background:transparent;color:var(--t);font:inherit;font-size:13px;font-weight:600;line-height:1.4;
+  cursor:pointer;outline:none;transition:background .15s ease,border-color .15s ease,box-shadow .15s ease}
+.sb-sel .sb-repopick-trigger:hover{background:var(--wb-hover,var(--hover-row));border-color:transparent}
 .sb-sel .sb-repopick-trigger:focus-visible{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
-/* 换行而非省略号：最多两行，超出部分由 JS 同步到 label 的 title 悬浮显示全名。 */
-.sb-sel .sb-repopick-label{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
-  overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1;text-align:left}
+.sb-sel .sb-repopick-label{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  min-width:0;flex:1;text-align:left}
 .sb-sel .sb-repopick-label.is-placeholder{color:var(--t3)}
 .sb-sel .sb-repopick-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--t2)}
-.sb-sel .sb-repopick-caret{width:16px;height:16px;flex-shrink:0;color:var(--t3);fill:none;
+.sb-sel .sb-repopick-caret{width:14px;height:14px;flex-shrink:0;color:var(--t3);fill:none;
   stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 /* 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 通过
    getComputedStyle 读取，不再各自写 70vh / 460px 两套上限。
-   宽度跟随触发器（等宽对齐），因此始终窄于左侧菜单；200px 只是可读下限，
-   保证来源分组与列表项的操作按钮仍放得下，长仓库名靠换行展示。
-   460px = 来源区 + 搜索区 + 约 8 条仓库；8px = 视口安全边；8px = 与触发器的绑定间隙。
+   宽度至少 280px，与项目切换菜单一致；更宽的触发器仍按触发器宽度对齐。
+   460px = 搜索区 + 来源区 + 约 8 条仓库；8px = 视口安全边；8px = 与触发器的绑定间隙。
    浅色/深色的取值差异收在每个面板自己的 --rp-* 变量里，其余规则只引用变量。 */
-.sb-repopanel{--rp-max-h:460px;--rp-min-w:200px;--rp-edge:8px;--rp-gap:8px;
-  --rp-fg:#1d1d1f;--rp-line:#ececee;--rp-sel:#e9eefb;--rp-hover:#f5f5f7;--rp-muted:#86868b;
-  --rp-blue:#3168e0;--rp-pin:#f0b429;
+.sb-repopanel{--rp-max-h:460px;--rp-min-w:280px;--rp-edge:8px;--rp-gap:8px;
+  --rp-fg:#1d1d1f;--rp-line:#e7e7e7;--rp-sel:#f0f5ff;--rp-hover:#f5f5f7;--rp-muted:#86868b;
+  --rp-blue:#0071e3;--rp-pin:#f0b429;
   position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
-  box-sizing:border-box;padding:14px 10px 8px;border:0;border-radius:18px;background:var(--c);
-  color:var(--rp-fg);box-shadow:0 0 0 1px rgba(0,0,0,.05),0 18px 44px -14px rgba(0,0,0,.24);overflow:hidden}
+  box-sizing:border-box;padding:16px 12px 12px;border:1px solid var(--rp-line);border-radius:14px;background:var(--c);
+  color:var(--rp-fg);box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px -12px rgba(0,0,0,.18);overflow:hidden}
 [data-theme-mode="dark"] .sb-repopanel{--rp-fg:var(--t);--rp-line:var(--b);--rp-hover:var(--b);
-  --rp-muted:var(--t3);--rp-sel:rgba(10,132,255,.22);--rp-blue:#4f8cf5;
-  box-shadow:0 0 0 1px rgba(255,255,255,.08),0 18px 44px -14px rgba(0,0,0,.6)}
+  --rp-muted:var(--t3);--rp-sel:rgba(10,132,255,.22);--rp-blue:var(--a);
+  box-shadow:0 1px 2px rgba(0,0,0,.34),0 8px 24px -12px rgba(0,0,0,.6)}
 .sb-repopanel[hidden]{display:none}
-.sb-repopanel .sb-reposearchwrap{position:relative;display:flex;align-items:center;margin:10px 2px 6px;flex-shrink:0}
+.sb-repopanel .sb-reposearchwrap{position:relative;display:flex;align-items:center;margin:0 0 8px;flex-shrink:0}
 .sb-reposearch-icon{position:absolute;left:10px;top:50%;transform:translateY(-50%);width:13px;height:13px;
   color:var(--rp-muted);fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;pointer-events:none}
 .sb-repopanel .sb-reposearch{width:100%;box-sizing:border-box;height:32px;padding:0 30px 0 30px;
@@ -100,11 +97,14 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 .sb-repopanel .sb-reposearch::-webkit-search-cancel-button{-webkit-appearance:none}
 .sb-repopanel .sb-reposearchclear{position:absolute;right:8px;top:50%;transform:translateY(-50%);
   border:none;background:transparent;color:var(--rp-muted);cursor:pointer;font-size:12px;padding:2px 4px}
-.sb-repochips{display:flex;flex-wrap:wrap;gap:10px;padding:2px 4px 0;flex-shrink:0}
+.sb-repochips{display:flex;flex-wrap:nowrap;gap:6px;padding:0 0 2px;flex-shrink:0;
+  overflow-x:auto;scrollbar-width:none}
+.sb-repochips::-webkit-scrollbar{display:none}
 .sb-repochips[hidden]{display:none}
-.sb-repochip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:999px;
-  border:1px solid var(--rp-line);background:transparent;color:var(--rp-fg);font:inherit;font-size:12px;
-  font-weight:500;line-height:1;cursor:pointer;transition:border-color .15s ease,background .15s ease,color .15s ease}
+.sb-repochip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border-radius:999px;
+  flex:none;border:1px solid var(--rp-line);background:transparent;color:var(--rp-fg);font:inherit;font-size:12px;
+  font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;
+  transition:border-color .15s ease,background .15s ease,color .15s ease}
 .sb-repochip:hover{border-color:var(--rp-muted)}
 /* 选中来源用实底反白：--wb-ink 浅色是近黑、深色是近白，配色随模式自动翻转；
    平台图形是品牌色填充，实底时反白才看得见。 */
@@ -112,33 +112,36 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 .sb-repochip.on .sb-repochip-icon svg{filter:brightness(0) invert(1)}
 [data-theme-mode="dark"] .sb-repochip.on .sb-repochip-icon svg{filter:none}
 .sb-repochip-icon{display:inline-flex;align-items:center}
-.sb-repolist{overflow-y:auto;min-height:0;flex:1;padding:8px 0 4px}
-.sb-repoopt-row{display:flex;align-items:center;gap:4px;margin:1px 0;padding:0 6px 0 2px;border-radius:8px;
+.sb-repolist{overflow-y:auto;min-height:0;flex:1;padding:10px 0 0}
+.sb-repoopt-row{display:flex;align-items:center;gap:8px;margin:0 0 2px;padding:6px;border-radius:8px;
   transition:background .15s ease}
+.sb-repoopt-row:last-child{margin-bottom:0}
 .sb-repoopt-row.is-selected{background:var(--rp-sel)}
 .sb-repoopt-row:hover:not(.is-selected){background:var(--rp-hover)}
-.sb-repoopt{display:flex;align-items:center;gap:10px;flex:1;min-width:0;padding:0 4px;min-height:34px;
+.sb-repoopt-row .sb-repoopt{display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:0;min-height:24px;
   border:none;border-radius:8px;background:transparent;color:var(--rp-fg);font:inherit;font-size:12.5px;
-  line-height:1.4;text-align:left;cursor:pointer;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
+  line-height:1.4;text-align:left;cursor:pointer;white-space:normal}
 .sb-repoopt-row.is-selected .sb-repoopt{font-weight:600}
-.sb-repoopt-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--rp-muted)}
-.sb-repoopt-text{overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1}
-.sb-repoopt-open{flex-shrink:0;width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;
-  border-radius:7px;color:var(--rp-fg);text-decoration:none}
+.sb-repoopt-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:16px;height:16px;
+  color:var(--rp-muted)}
+.sb-repoopt-icon svg{display:block}
+.sb-repoopt-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.sb-repoopt-open{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
+  border-radius:6px;color:var(--rp-fg);text-decoration:none}
 .sb-repoopt-open:hover{background:rgba(0,0,0,.06);color:var(--rp-fg)}
-.sb-repoopt-open svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;
+.sb-repoopt-open svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;
   stroke-linecap:round;stroke-linejoin:round}
-.sb-repoopt-empty{padding:12px 8px;font-size:12px;color:var(--rp-muted)}
-.sb-repoopt-pin{flex-shrink:0;width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;
-  border:none;border-radius:7px;background:transparent;color:#c7c7cc;font-size:15px;line-height:1;cursor:pointer}
+.sb-repoopt-empty{padding:12px 6px;font-size:12px;color:var(--rp-muted)}
+.sb-repoopt-pin{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
+  border:none;border-radius:6px;background:transparent;color:#c7c7cc;font-size:14px;line-height:1;cursor:pointer}
 .sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-pin)}
 .sb-repoopt-pin.on{color:var(--rp-pin)}
 [data-theme-mode="dark"] .sb-repoopt-open:hover,
 [data-theme-mode="dark"] .sb-repoopt-pin:hover,
 [data-theme-mode="dark"] .sb-repofoot-item:hover{background:var(--b)}
-.sb-repofoot{margin-top:6px;padding:8px 2px 2px;border-top:1px solid var(--rp-line);
+.sb-repofoot{margin-top:8px;padding:8px 0 0;border-top:1px solid var(--rp-line);
   display:flex;flex-direction:column;flex-shrink:0}
-.sb-repofoot-item{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border:none;
+.sb-repofoot-item{display:flex;align-items:center;gap:8px;height:32px;padding:0 6px;border:none;
   border-radius:8px;background:transparent;color:var(--rp-blue);font:inherit;font-size:12.5px;
   font-weight:500;text-align:left;cursor:pointer;transition:background .15s ease}
 .sb-repofoot-item svg{width:15px;height:15px;flex-shrink:0;fill:none;stroke:currentColor;
