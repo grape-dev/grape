@@ -7,7 +7,8 @@
 ## 2. ACP env 注入
 `src/domains/runtime/agents/executor.py::_build_acp_envs` 的 `is_vcs_token_env`
 转发块仅在模式非 `short` 时执行；`legacy`/`dual` 保持长期 token 转发，`short`
-不转发任何长期 VCS token。`GRAPE_SESSION_TOKEN`、`GRAPE_AUTH_FILE` 等既有上下文/
+出口按 `is_long_lived_vcs_token_env`（覆盖 `GIT_BOT_TOKEN`）剔除全部长期 VCS
+token，云沙箱出口共用同一谓词。`GRAPE_SESSION_TOKEN`、`GRAPE_AUTH_FILE` 等既有上下文/
 认证通道保持透传。
 
 ## 3. 短时凭据约束与观测

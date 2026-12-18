@@ -31,7 +31,7 @@ Agent 执行环境不再出现平台长期 VCS 凭据；`_build_acp_envs` 按
   凭据，不新增明文落盘。
 
 ## R3/R4/R5
-- `_build_acp_envs` 在 `short` 模式丢弃所有 `is_vcs_token_env` 命中键；`legacy` 保持
+- `_build_acp_envs` 在 `short` 模式丢弃所有 `is_long_lived_vcs_token_env` 命中键；`legacy` 保持
   现状；`dual` 双注（长期 + 会话通道）；非法/空值按 `legacy` 并 WARNING 一次。
 - 新增 `grape_vcs_token_auth_failures_total{channel,status}`，通道枚举
   `cli_session` / `askpass_short` / `legacy_env`。

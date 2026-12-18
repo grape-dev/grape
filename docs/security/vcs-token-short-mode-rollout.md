@@ -44,7 +44,7 @@ CLI 会话通道**，不新增 env 内长期凭据消费方。
 |------|--------------------------|
 | `legacy` | 现状：转发 `BOT_*` / `USER_*` / `BOT_TOKEN` + 会话通道 |
 | `dual` | 观察期：长期 token 与会话/短时通道同时保留，按通道计数对比 |
-| `short` | 停转所有 `is_vcs_token_env` 键，仅保留 CLI 会话/短时凭据通道 |
+| `short` | 停转所有 `is_long_lived_vcs_token_env` 键（含 `GIT_BOT_TOKEN`），仅保留 CLI 会话/短时凭据通道 |
 
 ## 4. 上线流程（legacy → dual → short）
 
