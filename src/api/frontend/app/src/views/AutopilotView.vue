@@ -104,8 +104,9 @@
             v-for="t in filtered"
             :key="t.id"
             class="apv-gridrow"
+            @click="listLayout === 'cards' && goDetail(t.id)"
           >
-            <div class="apv-c-name apv-cname" @click="goDetail(t.id)">
+            <div class="apv-c-name apv-cname" @click.stop="goDetail(t.id)">
               <span class="apv-card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
               <span>{{ t.name }}</span>
               <span v-if="t.work_branch && listLayout === 'cards'" class="apv-wb-chip">🌿 {{ t.work_branch }}</span>
@@ -2965,6 +2966,9 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   padding: 0 8px;
+}
+.apv-grid--cards .apv-gridrow:not(.apv-gridhead) {
+  cursor: pointer;
 }
 .apv-th {
   cursor: pointer;
