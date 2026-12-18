@@ -1,3 +1,17 @@
+"""Three-state VCS token forwarding switch (Issue #7455).
+
+``GRAPE_VCS_TOKEN_MODE`` controls whether the agent execution environment may
+receive long-lived platform VCS credentials:
+
+- ``legacy`` (default): forward long-lived ``BOT_*`` / ``USER_*`` tokens as before;
+- ``dual``: keep long-lived and session/short-lived channels side by side so the
+  per-channel failure counters can be compared during the observation window;
+- ``short``: stop forwarding every long-lived VCS token; git operations rely on
+  the ``grape`` CLI session channel and short-lived ``gcred_`` credentials.
+
+An unknown or empty value falls back to ``legacy`` with one deduplicated warning
+per value, so a typo cannot silently disable forwarding.
+"""
 from __future__ import annotations
 
 import os

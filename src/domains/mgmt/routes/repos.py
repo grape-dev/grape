@@ -6835,11 +6835,8 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
                                         auth_type=user.get("auth_type", ""),
                                         agent_type=user.get("agent_type", ""),
                                         reason="bot_token_invalid")
-        try:
-            from src.kernel.vcs_token_metrics import record_auth_failure
-            record_auth_failure("cli_session", 401)
-        except Exception:
-            pass
+        from src.kernel.vcs_token_metrics import record_auth_failure_safe
+        record_auth_failure_safe("cli_session", 401)
         raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
             "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
             provider=p, has_bot_token=_has_bot))
@@ -6877,11 +6874,8 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             if _bt_status == _rbs.STATUS_INVALID:
                 log.warning("git_credential_bot_token_invalid", extra={
                     "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
-                try:
-                    from src.kernel.vcs_token_metrics import record_auth_failure
-                    record_auth_failure("cli_session", 401)
-                except Exception:
-                    pass
+                from src.kernel.vcs_token_metrics import record_auth_failure_safe
+                record_auth_failure_safe("cli_session", 401)
                 raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
                     "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
                     provider=p, has_bot_token=_has_bot))

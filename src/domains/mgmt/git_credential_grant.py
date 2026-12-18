@@ -38,6 +38,9 @@ GIT_CREDENTIAL_KIND = "git_credential"
 #: （恰好 600s 视为已过期）；代理在到达上游前拒绝，故是服务端强制的 TTL，
 #: 不是客户端刷新提示。调用方（repos.py）只从本常量取值，不得另写一份。
 GIT_CREDENTIAL_TTL = 600
+#: 券上限（**秒**）。数值来源：Issue #7455 R2 的「TTL 15 分钟或任务结束即失效
+#: （取更短者）」——900s 即 15 分钟。签发时 `issue_git_credential` 把调用方传参
+#: 夹取到本上限，防止调用方把券续成长期凭据。
 GIT_CREDENTIAL_MAX_TTL = 15 * 60
 
 _MISSING = "missing"
@@ -106,7 +109,6 @@ def inspect_git_credential(token: str, *, now: int | None = None) -> dict:
         "agent_type": str(row[3] or ""),
         "user_id": row[4],
         "expires_at": int(row[5] or 0),
-        "purpose": GIT_CREDENTIAL_KIND,
     }
     if info["expires_at"] <= int(_now() if now is None else now):
         return {"status": _EXPIRED, "info": info}

@@ -1,3 +1,20 @@
+"""VCS credential auth-failure counters by channel and status (Issue #7455).
+
+The three-state rollout (``legacy | dual | short``) decides whether to advance by
+comparing 401/403 rates per credential channel, so failures must be attributed to
+the channel that carried the request instead of one shared bucket:
+
+    grape_vcs_token_auth_failures_total{channel, status}
+
+- ``cli_session``: session token rejected in the git proxy / credential exchange;
+- ``askpass_short``: short-lived ``gcred_`` one-shot credential rejected;
+- ``legacy_env``: long-lived platform credential rejected during git operations.
+
+Layer constraints (same as ``session_scope_metrics``): kernel does not import
+domains; the insight domain owns the registry and calls ``install(registry)`` at
+startup, and every ``record_*`` call is a no-op until then so worker packages
+without ``prometheus_client`` can still import this module.
+"""
 from __future__ import annotations
 
 import threading
@@ -23,11 +40,8 @@ _INSTALLS: list[dict] = []
 def install(registry: Any) -> bool:
     with _LOCK:
         for inst in _INSTALLS:
-            try:
-                if inst["registry"] is registry:
-                    return False
-            except Exception:
-                continue
+            if inst["registry"] is registry:
+                return False
         try:
             from prometheus_client import Counter
         except ImportError:  # pragma: no cover
@@ -71,3 +85,11 @@ def record_auth_failure(channel: Any, status: Any) -> None:
             inst["counter"].labels(channel=c, status=s).inc()
         except Exception as e:  # noqa: BLE001
             log.debug(f"vcs_token metric inc skipped: {e}")
+
+
+def record_auth_failure_safe(channel: Any, status: Any) -> None:
+    """Best-effort variant for request paths: metrics must never fail the call."""
+    try:
+        record_auth_failure(channel, status)
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"vcs_token metric record skipped: {e}")

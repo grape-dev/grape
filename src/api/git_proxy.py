@@ -36,7 +36,6 @@ from src.domains.mgmt.git_credential_grant import (
 )
 from src.domains.runtime.public import clone_auth_header, clone_url
 from src.kernel.auth_sdk.auth_token import (
-    GIT_CREDENTIAL_SESSION_PREFIX,
     SESSION_TOKEN_PREFIX,
     TAKEOVER_TOKEN_PREFIX,
     verify_session_token,
@@ -44,12 +43,13 @@ from src.kernel.auth_sdk.auth_token import (
 )
 from src.kernel.config import log
 from src.kernel.credential_errors import classify_failure_layer
-from src.kernel.repo_key import parse_repo_key, to_repo_key
 from src.kernel.repo_archive import (
     FAILURE_LAYER_GIT_PROXY,
     build_error_payload,
     classify as _archive_reason,
 )
+from src.kernel.repo_key import parse_repo_key, to_repo_key
+from src.kernel.vcs_token_metrics import record_auth_failure_safe as _record_vcs_auth_failure
 
 router = APIRouter(prefix="/api/git-proxy", tags=["git-proxy"])
 
@@ -71,14 +71,6 @@ def _basic_password(request: Request) -> str:
         return ""
     _user, _sep, password = raw.partition(":")
     return password.strip()
-
-
-def _record_vcs_auth_failure(channel: str, status_code) -> None:
-    try:
-        from src.kernel.vcs_token_metrics import record_auth_failure
-        record_auth_failure(channel, status_code)
-    except Exception:
-        pass
 
 
 def _user_from_token(token: str) -> dict:
@@ -111,7 +103,7 @@ def _user_from_token(token: str) -> dict:
             "session_key": info["session_key"], "repo_key": info["repo_key"],
             "agent_type": info["agent_type"],
         }
-    _record_vcs_auth_failure("cli_session", 401)
+    _record_vcs_auth_failure("other", 401)
     raise HTTPException(status_code=401, detail={
         "code": 401, "error_code": "NOT_LOGGED_IN",
         "message": "Git proxy requires a tko_/tk_ session token in Basic Auth"})
@@ -142,15 +134,12 @@ def _grant_user(info: dict) -> dict:
     代理随后用该身份现解析上游平台 token（`_repo_token`），所以平台 token 永不
     出现在客户端侧，也不需要在库里保存第二份明文。
     """
-    # 签发时 session_key 形如 ``gitcredential:<原会话键>:<随机串>``（见 grant 模块），
-    # 取回原会话键供 scene 关联仓作用域判定；原会话键本身可能含冒号（如 ``conv:<id>``、
-    # ``takeover:<task_id>``），因此按最后一个冒号从右截，不能 split(":", 2)[1]。
-    ns = str(info.get("session_key") or "")
-    orig_key = ns
-    if ns.startswith(GIT_CREDENTIAL_SESSION_PREFIX):
-        orig_key = ns[len(GIT_CREDENTIAL_SESSION_PREFIX):].rsplit(":", 1)[0] or ns
+    # 签发时 session_key 形如 ``gitcredential:<原会话键>:<随机串>``（见 grant 模块）；
+    # ``inspect_git_credential`` 已按最后一个冒号从右截还原原会话键，这里只消费，
+    # 不再内联第二套前缀剥离逻辑，避免安全关键判据漂移。
     # A9：券只记录签发目标仓（可能是场景关联仓），关联仓判定必须以原会话仓为准。
     # 原会话行不在时退回券绑定仓（历史 standalone 券；签发路径总已先校验会话身份）。
+    orig_key = str(info.get("task_session_key") or "")
     session_repo = session_repo_for_grant(orig_key)
     return {
         "id": info.get("user_id") or 0, "username": "", "token": "",
@@ -237,7 +226,7 @@ def _audit_access(user: dict, repo_key: str, request: Request, status: int) -> N
 async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Response:
     token = _basic_password(request)
     if not token:
-        _record_vcs_auth_failure("cli_session", 401)
+        _record_vcs_auth_failure("other", 401)
         return JSONResponse(status_code=401, content={
             "code": 401, "error_code": "NOT_LOGGED_IN",
             "message": "Git proxy requires Basic Auth (username=tko, password=tko_)"},
@@ -276,7 +265,7 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
             check_session_capability(user, repo_key, CAP_REPO_PUSH)
         except HTTPException as _scope_exc:
             if _scope_exc.status_code == 403:
-                _record_vcs_auth_failure("cli_session", 403)
+                _record_vcs_auth_failure(_auth_channel, 403)
             raise
 
     # S-4：finish 申请后只能读；push 必须等用户确认完成。

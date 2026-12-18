@@ -3352,6 +3352,10 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
         for _k, _v in (proc_env or {}).items():
             if is_vcs_token_env(_k):
                 env[_k] = _v
+    else:
+        # short 是出口不变量：sandbox_envs 初值可能自带命中键，同样剔除。
+        for _k in [k for k in env if is_vcs_token_env(k)]:
+            env.pop(_k, None)
     # 裁剪可观测（Issue #4427）：服务端已注入但未被放行的 REPO_*/GRAPE_*
     # 上下文键，每任务 WARNING 一次（仅键名 + 任务标签，不打印值）。
     _dropped = sorted(
@@ -3362,6 +3366,30 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
         log.warning(
             f"{label}ACP env whitelist dropped injected context keys: {_dropped}"
         )
+    return env
+
+
+def _build_cloud_sandbox_env(proc_env: dict, bot_token: str,
+                             sandbox_creds: dict | None = None,
+                             sandbox_envs: dict | None = None) -> dict:
+    """云沙箱 NDJSON 执行环境（Issue #7455）。
+
+    ``short`` 模式下必须与 ``_build_acp_envs`` 同口径：不携带任何长期 VCS 凭据，
+    git 操作改走 CLI 会话/短时券通道。``_LLM_`` 前缀键始终过滤（防 API Key 泄漏）。
+    ``GIT_BOT_TOKEN`` 是 askpass helper 读取的键，不匹配 ``is_vcs_token_env``，
+    必须显式剔除，否则「short 不转发长期凭据」在云沙箱路径不成立。
+    """
+    from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
+    from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
+
+    env = {k: v for k, v in (proc_env or {}).items() if not k.startswith("_LLM_")}
+    if bot_token:
+        env["GIT_BOT_TOKEN"] = bot_token
+    env.update(sandbox_creds or {})
+    env.update(sandbox_envs or {})
+    if resolve_vcs_token_mode(proc_env) == MODE_SHORT:
+        for _k in [k for k in env if is_vcs_token_env(k) or k == "GIT_BOT_TOKEN"]:
+            env.pop(_k, None)
     return env
 
 
@@ -3727,17 +3755,15 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     # prompt 已通过 build_remote_invocation 处理（命令行或 stdin）
 
     # 执行——C-2 修复：过滤 _LLM_ 前缀的 key，不注入沙箱环境变量（防止 API Key 泄漏）
-    _safe_env = {k: v for k, v in proc_env.items() if not k.startswith("_LLM_")}
     # git credential helper 从 GIT_BOT_TOKEN env 读 token（不落盘 ~/.git-credentials）
-    if bot_token:
-        _safe_env["GIT_BOT_TOKEN"] = bot_token
     # 合并沙箱 bind_credential 绑定的环境变量（LLM API key 等）
     # _apply_engine_config 里 bind_credential 存到 _init_envs/_credentials，
     # 这些需要注入到执行环境里，否则引擎配置里的 ${ENV_VAR} 引用无法解析
-    _sandbox_creds = getattr(sandbox, '_credentials', None) or {}
-    _sandbox_envs = getattr(sandbox, '_init_envs', None) or {}
-    _safe_env.update(_sandbox_creds)
-    _safe_env.update(_sandbox_envs)
+    _safe_env = _build_cloud_sandbox_env(
+        proc_env, bot_token,
+        sandbox_creds=getattr(sandbox, '_credentials', None) or {},
+        sandbox_envs=getattr(sandbox, '_init_envs', None) or {},
+    )
     # Issue #6562：云沙箱 NDJSON 路径同样发布，通道按后端能力位派生。
     _publish_cloud_auth_ready(_safe_env, backend=backend, cwd=cwd, label=label)
 
