@@ -540,6 +540,24 @@ def init_process_db() -> None:
     _run_assembly_selfcheck()
 
 
+def _gsb_selftest_snapshot() -> dict:
+    """GSB 自检快照：各服务最近结果、最近成功时间、连续失败轮数。
+
+    取不到（kernel 未加载/自检未启用）时返回空 dict——健康端点不因为读不到自检结果而失败。
+    """
+    try:
+        from src.kernel.gsb.selftest import selftest_snapshot
+        return selftest_snapshot()
+    except Exception as _e:  # noqa: BLE001
+        return {"error": str(_e)}
+
+
+def _gsb_selftest_strict_ready() -> bool:
+    """自检失败是否参与就绪判定（默认不参与）。"""
+    return os.environ.get("GRAPE_GSB_SELFTEST_STRICT_READY", "").strip().lower() in (
+        "1", "true", "on", "yes")
+
+
 def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,
                   drain_file: "str | None" = None) -> None:
     """Liveness / readiness health endpoints.
@@ -578,6 +596,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "started_at": _PROCESS_STARTED_AT,
             "database": _db,
             "db_pool": _pools,
+            "gsb_selftest": _gsb_selftest_snapshot(),
         }
 
     if not readiness:
@@ -651,6 +670,18 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
+        # 严格就绪开关默认关闭：自检失败只暴露不摘流，否则一次总线抖动会让四实例同时下线。
+        if _gsb_selftest_strict_ready():
+            _sel = _gsb_selftest_snapshot()
+            _failing = sorted(
+                k for k, v in _sel.items()
+                if isinstance(v, dict) and int(v.get("consecutive_failures") or 0) >= 2
+            )
+            if _failing:
+                checks["gsb_selftest"] = "error: " + ",".join(_failing)
+                if status == "ok":
+                    status = "not_ready"
+                http_status = 503
         resp = JSONResponse(
             status_code=http_status,
             content={"status": status, "checks": checks},

@@ -1,14 +1,22 @@
 """GSB 自检循环：周期性跨域读一次，验证总线可用并给流量看板提供稳定信号。
 
 只在 ``GRAPE_PROVIDER_MODE=remote`` 时启用（Local 模式下没有跨域调用，探它没意义）。
-全部是只读调用，异常吞掉只告警，不影响业务；单次最坏耗时 ~10s（客户端超时）。
+全部是只读调用，异常吞掉只告警，不影响业务；单次最坏耗时受客户端总预算约束。
+
+自检失败必须可被指标/告警/健康视图看见：失败进 ``gsb_selftest_failures_total``，连续失败轮数进
+``gsb_selftest_consecutive_failures`` 与进程内快照（``selftest_snapshot()``，由 ``/health`` 暴露）。
+轮数只有进程自己数得准——自检周期可配，Prometheus 的 rate 窗口会随周期漂移。
 """
 from __future__ import annotations
 
 import asyncio
 import os
+import threading
+import time
+from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.kernel.gsb import metrics as _gsb_metrics
 from src.kernel.gsb.provider import get_service, is_remote_mode
 
 SELFTEST_INTERVAL = int(os.environ.get("GRAPE_GSB_SELFTEST_INTERVAL", "300"))
@@ -19,12 +27,69 @@ _PROBES = (
     ("insight", "aggregate_runtime_stats"),
 )
 
+_STATE_LOCK = threading.Lock()
+#: service → {result, last_run_at, last_success_at, consecutive_failures, last_error}
+_STATE: dict[str, dict] = {}
+
 
 def selftest_enabled() -> bool:
     """remote 模式 + 未显式关闭时启用。"""
     if os.environ.get("GRAPE_GSB_SELFTEST", "").strip().lower() in ("0", "false", "off"):
         return False
     return is_remote_mode()
+
+
+def _iso(ts: float | None) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def _record(service: str, method: str, err: str | None) -> int:
+    """记一轮探针结果，返回该服务的当前连续失败轮数。"""
+    now = time.time()
+    with _STATE_LOCK:
+        row = _STATE.setdefault(service, {
+            "result": "unknown", "last_run_at": 0.0, "last_success_at": 0.0,
+            "consecutive_failures": 0, "last_error": "",
+        })
+        row["last_run_at"] = now
+        if err:
+            row["result"] = err
+            row["last_error"] = err
+            row["consecutive_failures"] += 1
+        else:
+            row["result"] = "ok"
+            row["last_error"] = ""
+            row["last_success_at"] = now
+            row["consecutive_failures"] = 0
+        consecutive = row["consecutive_failures"]
+    if err:
+        _gsb_metrics.observe_selftest_failure(service, method)
+    _gsb_metrics.set_selftest_consecutive(service, consecutive)
+    return consecutive
+
+
+def selftest_snapshot() -> dict:
+    """各服务最近一次自检结果（供 ``/health`` 与严格就绪判定读取）。"""
+    with _STATE_LOCK:
+        rows = {svc: dict(row) for svc, row in _STATE.items()}
+    return {
+        svc: {
+            "result": row["result"],
+            "consecutive_failures": row["consecutive_failures"],
+            "last_run_at": _iso(row["last_run_at"]),
+            "last_success_at": _iso(row["last_success_at"]),
+            "last_error": row["last_error"],
+        }
+        for svc, row in rows.items()
+    }
+
+
+def reset_selftest_state() -> None:
+    """清空进程内自检快照（测试/配置热更新用）。"""
+    with _STATE_LOCK:
+        _STATE.clear()
 
 
 def run_selftest_once() -> dict:
@@ -35,8 +100,10 @@ def run_selftest_once() -> dict:
             svc = get_service(service)
             getattr(svc, method)()
             result[service] = "ok"
+            _record(service, method, None)
         except Exception as exc:  # noqa: BLE001 - 自检失败不能拖垮进程
             result[service] = type(exc).__name__
+            _record(service, method, type(exc).__name__)
             log.warning(f"GSB selftest failed: service={service} method={method} err={type(exc).__name__}: {exc}")
     return result
 

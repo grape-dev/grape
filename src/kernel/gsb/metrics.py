@@ -16,6 +16,9 @@ _CLIENT_REQUESTS: Any = None
 _CLIENT_DURATION: Any = None
 # Issue #6742：非幂等写在读相位超时后既不能重试也不能判定，单独计数。
 _WRITE_AMBIGUOUS: Any = None
+# 自检失败与连续失败轮数：自检失败此前只有 WARNING，告警与健康视图都看不到。
+_SELFTEST_FAILURES: Any = None
+_SELFTEST_CONSECUTIVE: Any = None
 
 _BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
 
@@ -35,9 +38,10 @@ def install(registry: Any) -> None:
     幂等：重复调用不会重复注册（重复注册会抛 ValueError，这里直接忽略）。
     """
     global _CLIENT_REQUESTS, _CLIENT_DURATION, _WRITE_AMBIGUOUS
+    global _SELFTEST_FAILURES, _SELFTEST_CONSECUTIVE
     if _CLIENT_REQUESTS is not None:
         return
-    from prometheus_client import Counter, Histogram
+    from prometheus_client import Counter, Gauge, Histogram
 
     try:
         _CLIENT_REQUESTS = Counter(
@@ -61,6 +65,21 @@ def install(registry: Any) -> None:
             # 不用 Prometheus 保留标签 `instance`：默认 honor_labels:false 下它会被 scrape
             # 目标重命名为 exported_instance，按实例分组的 brownout 规则就会分组到抓取目标。
             ["service", "path", "gsb_instance", "err", "method"],
+            registry=registry,
+        )
+        # 自检失败此前只落 WARNING：告警通道看不见，健康视图也没有它。
+        _SELFTEST_FAILURES = Counter(
+            "gsb_selftest_failures_total",
+            "GSB selftest probe failures.",
+            ["service", "method"],
+            registry=registry,
+        )
+        # 连续失败轮数用 Gauge 而不是 rate()：自检周期可配，rate 窗口会随周期漂移，
+        # 「连续 ≥2 轮」这种轮次语义只有进程自己数得准。成功一轮即归零。
+        _SELFTEST_CONSECUTIVE = Gauge(
+            "gsb_selftest_consecutive_failures",
+            "Consecutive GSB selftest rounds that failed for a service.",
+            ["service"],
             registry=registry,
         )
     except ValueError:  # pragma: no cover - 同一 registry 重复注册
@@ -107,6 +126,20 @@ def observe_write_ambiguous(
     _WRITE_AMBIGUOUS.labels(
         service=service, path=path, gsb_instance=instance, err=err, method=method
     ).inc()
+
+
+def observe_selftest_failure(service: str, method: str) -> None:
+    """记录一次自检失败（未安装指标时为 no-op）。"""
+    if _SELFTEST_FAILURES is None:
+        return
+    _SELFTEST_FAILURES.labels(service=service, method=method).inc()
+
+
+def set_selftest_consecutive(service: str, rounds: int) -> None:
+    """发布某服务的连续失败轮数（成功一轮后由调用方置 0）。"""
+    if _SELFTEST_CONSECUTIVE is None:
+        return
+    _SELFTEST_CONSECUTIVE.labels(service=service).set(float(rounds))
 
 
 def _prune_events(now: float) -> None:

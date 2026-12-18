@@ -1095,3 +1095,16 @@ groups:
           summary: "nginx gateway cannot reach the local Alloy OTLP collector"
           description: "The gateway exporter has been unable to reach the local Alloy OTLP receiver for 5m. Verify Alloy is running and listening on :4318, and that Tempo :4317 is reachable from Alloy. Spans are dropped until connectivity returns. See Issue #6709."
 
+
+  # GSB 自检连续失败（Issue #7535）：自检失败此前只有 WARNING，告警通道与健康视图都看不到。
+  # 连续两轮失败（自检周期默认 300s）才算总线到该服务不通，一次采样抖动不告警。
+  - name: grape-gsb
+    rules:
+      - alert: GrapeGsbSelftestFailing
+        expr: gsb_selftest_consecutive_failures >= 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GSB selftest failing for {{ $labels.service }} ({{ $value }} consecutive rounds)"
+          description: "The GSB selftest probe for service {{ $labels.service }} has failed {{ $value }} consecutive rounds. Look for `GSB candidates exhausted` events for service={{ $labels.service }}, check the service registry (grape_t_gsb_service_registry) for live instances, and read the gsb_selftest field of /health on each instance. See Issue #7535."
