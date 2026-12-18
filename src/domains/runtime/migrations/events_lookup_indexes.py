@@ -57,7 +57,7 @@ def _ensure_index(index_name: str) -> None:
         c = conn.cursor()
         if not _table_present(c, TABLE):
             log.warning(
-                f"[DDL_SKIP] `{TABLE}` 不在当前库，{index_name} 无处可建（不盖章，下次启动重试）")
+                f"[DDL_SKIP] `{TABLE}` 不在当前库，{index_name} 无处可建（缺表留痕，本次随迁移盖章）")
             return
         if _index_present(c, TABLE, index_name):
             log.info(f"{index_name} 已在位，跳过（幂等）")
