@@ -4968,6 +4968,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
+    from src.api.deps import check_repo_access as _check_repo_read
+    _check_repo_read(user, repo_keys[0])
     # Issue #5413：仓库未托管/未关联 → 前置 403 REPO_NOT_MANAGED，必须在读台账聚合
     # 与 VCS 兜底之前快速失败，避免把「未托管」误报成误导性的 404「GitCode 侧无此
     # Issue」。已托管仓不受影响，404 issue_not_found 语义保持。
@@ -5223,6 +5225,8 @@ def get_issue_events(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
+    from src.api.deps import check_repo_access as _check_repo_read
+    _check_repo_read(user, repo_keys[0])
     # 2026-12-01 端点 2 秒延迟：此前这里无条件全仓扫描（生产 grape 仓实测 24272 行事件、
     # SQL 382ms + 逐行解析约 750ms ≈ 1.1s），而本端点只返回某一个 issue 的事件。先归一编号
     # 再按 Issue #542 的 numbers 入参收窄（跨平台别名 repo_keys 仍全带上），归组/取值口径不变。
@@ -5261,6 +5265,8 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                        seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
+    from src.api.deps import check_repo_access as _check_repo_read
+    _check_repo_read(user, repo_keys[0])
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)
     # 20261127：只取目标编号的事件（原实现整仓全量扫描，单请求 1~4 秒）。
