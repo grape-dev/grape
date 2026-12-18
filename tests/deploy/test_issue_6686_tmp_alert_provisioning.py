@@ -26,6 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SCRIPT = os.path.join(ROOT, "deploy", "grafana", "import-dashboards.sh")
 SRE_JSON = os.path.join(ROOT, "deploy", "grafana", "alerts", "alerts-grape-sre.json")
 MANIFEST = os.path.join(ROOT, "deploy", "grafana", "alerts", "expected-alertnames.txt")
+LOKI_MANIFEST = os.path.join(ROOT, "deploy", "grafana", "alerts", "expected-loki-alertnames.txt")
 ALERTS_YML = os.path.join(ROOT, "deploy", "alerts.yml")
 
 # 必载集合的初始范围（Issue #6686 spec）：Prometheus 侧 3 条 + Grafana 侧 2 条
@@ -43,6 +44,11 @@ def _read(path):
 
 def _manifest_names():
     lines = [ln.strip() for ln in _read(MANIFEST).splitlines()]
+    return [ln for ln in lines if ln and not ln.startswith("#")]
+
+
+def _loki_names():
+    lines = [ln.strip() for ln in _read(LOKI_MANIFEST).splitlines()]
     return [ln for ln in lines if ln and not ln.startswith("#")]
 
 
@@ -148,6 +154,9 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
     prom_alertnames = []
     grafana_titles = []
     dashboard_uids = []
+    # Issue #7415：--check 现在还会问 Loki ruler（日志规则不在 Prometheus/Grafana 并集里），
+    # 桩要同时扮演 ruler，否则整套可见也会因 ruler 不可达而 fail-closed。
+    loki_rule_names = _loki_names()
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -155,6 +164,12 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
             payload = {"status": "success", "data": {"groups": [
                 {"name": "grape-business", "rules": [
                     {"type": "alert", "name": n, "state": "inactive"} for n in self.prom_alertnames
+                ]},
+            ]}}
+        elif path == "/prometheus/api/v1/rules":
+            payload = {"status": "success", "data": {"groups": [
+                {"name": "grape-gateway", "rules": [
+                    {"name": n, "state": "inactive"} for n in self.loki_rule_names
                 ]},
             ]}}
         elif path == "/api/health":
@@ -206,6 +221,8 @@ def _run_check(grafana_port, prom_port, timeout=60):
         "GRAFANA_URL": f"http://127.0.0.1:{grafana_port}",
         "GRAFANA_AUTH": "admin:admin",
         "PROM_URL": f"http://127.0.0.1:{prom_port}",
+        # Loki ruler 与 Grafana 同桩（同一处理器也响应 /prometheus/api/v1/rules）
+        "LOKI_URL": f"http://127.0.0.1:{grafana_port}",
     })
     return subprocess.run(
         ["bash", SCRIPT, "--check"], capture_output=True, text=True,
