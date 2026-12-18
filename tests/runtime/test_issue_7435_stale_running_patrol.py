@@ -6,7 +6,6 @@
 按 ``(repo, issue, agent)`` 裸计数就把「执行事件 + 它自己的一条重派留痕」判成
 并发重叠，1 小时 37 条误报；而真正的单条 7 小时不收敛在途没有出口。
 """
-import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -70,6 +69,22 @@ def _skips(event_type):
             (REPO_KEY, event_type)).fetchall()
 
 
+def _insert_skip(event_type, reason, detail, issue_id="#7435"):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO event_skipped (repo_key, issue_id, event_type, reason, detail)"
+            " VALUES (?, ?, ?, ?, ?)", (REPO_KEY, issue_id, event_type, reason, detail))
+        db.commit()
+
+
+def _set_status(seq, status):
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE events SET status=? WHERE seq=?", (status, seq))
+        db.commit()
+
+
 def _event_row(seq):
     with db_lock:
         return db.cursor().execute(
@@ -125,9 +140,23 @@ class TestOverlapMarker:
         rows = _skips("dispatch_overlap")
         assert len(rows) == 1, rows
         detail = rows[0][0]
-        assert "count=2" in detail and f"seqs={first}..{second}" in detail, detail
+        assert "count=2" in detail and f"seqs=[{first},{second}]" in detail, detail
         detect_concurrent_running_overlaps()
         assert len(_skips("dispatch_overlap")) == 1, "窗内同形态重复扫描不得增行"
+
+    def test_member_change_with_same_count_and_span_is_new_form(self):
+        """同 count、同首尾、成员不同 = 新形态，须再留一条审计。"""
+        from src.domains.runtime.event_store import detect_concurrent_running_overlaps
+
+        seqs = [_insert_event(issue_id="#10") for _ in range(6)]
+        _set_status(seqs[2], "failed")
+        _set_status(seqs[4], "failed")
+        detect_concurrent_running_overlaps()
+        assert len(_skips("dispatch_overlap")) == 1, _skips("dispatch_overlap")
+        _set_status(seqs[1], "failed")
+        _set_status(seqs[2], "running")
+        detect_concurrent_running_overlaps()
+        assert len(_skips("dispatch_overlap")) == 2, _skips("dispatch_overlap")
 
 
 class TestStaleRunningPatrol:
@@ -171,3 +200,23 @@ class TestStaleRunningPatrol:
         seq = _insert_event(issue_id="#9", started_at=_utc_iso(-1200))
         assert [f["seq"] for f in detect_stale_running_events()] == [seq]
         assert _event_row(seq)[0] == "failed"
+
+    def test_lookback_shallower_than_threshold_still_scans(self):
+        """回看窗浅于阈值时不得把候选全裁掉（created_at 早于阈值仍须命中）。"""
+        from src.domains.runtime.event_store import detect_stale_running_events
+
+        seq = _insert_event(issue_id="#11", started_at=_utc_iso(-3 * 3600),
+                            created_at=db_now_str(-3 * 3600))
+        assert [f["seq"] for f in detect_stale_running_events(
+            threshold_seconds=7200, lookback_seconds=600)] == [seq]
+
+    def test_audit_dedup_does_not_block_recovery(self):
+        """已审计但回收失败的事件下一轮仍须回收：去重只约束告警。"""
+        from src.domains.runtime.event_store import detect_stale_running_events
+
+        seq = _insert_event(issue_id="#12", started_at=_utc_iso(-3 * 3600))
+        _insert_skip("stale_running", "running_stale_timeout",
+                     f"seq=[{seq}] agent=coding elapsed=10800s", issue_id="#12")
+        assert [f["seq"] for f in detect_stale_running_events(threshold_seconds=7200)] == []
+        assert _event_row(seq)[0] == "failed", "窗内已审计不得挡住回收"
+        assert len(_skips("stale_running")) == 1
