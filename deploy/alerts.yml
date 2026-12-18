@@ -1096,8 +1096,7 @@ groups:
           description: "The gateway exporter has been unable to reach the local Alloy OTLP receiver for 5m. Verify Alloy is running and listening on :4318, and that Tempo :4317 is reachable from Alloy. Spans are dropped until connectivity returns. See Issue #6709."
 
 
-  # GSB 自检连续失败（Issue #7535）：自检失败此前只有 WARNING，告警通道与健康视图都看不到。
-  # 「连续多少轮算不通」由进程判定后发布 gsb_selftest_failing，规则只读判定结果。
+  # GSB 自检连续失败：轮次由自检模块判定后发布 gsb_selftest_failing，规则只读判定结果。
   - name: grape-gsb
     rules:
       - alert: GrapeGsbSelftestFailing

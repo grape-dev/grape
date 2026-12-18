@@ -68,7 +68,7 @@ def install(registry: Any) -> None:
             ["service", "path", "gsb_instance", "err", "method"],
             registry=registry,
         )
-        # 自检失败此前只落 WARNING：告警通道看不见，健康视图也没有它。
+        # 自检失败要能被告警通道与健康视图读到，只留在日志里等于看不见。
         _SELFTEST_FAILURES = Counter(
             "gsb_selftest_failures_total",
             "GSB selftest probe failures.",
@@ -76,7 +76,7 @@ def install(registry: Any) -> None:
             registry=registry,
         )
         # 连续失败轮数用 Gauge 而不是 rate()：自检周期可配，rate 窗口会随周期漂移，
-        # 「连续 ≥2 轮」这种轮次语义只有进程自己数得准。成功一轮即归零。
+        # 轮次语义只有进程自己数得准。成功一轮即归零。
         _SELFTEST_CONSECUTIVE = Gauge(
             "gsb_selftest_consecutive_failures",
             "Consecutive GSB selftest rounds that failed for a service.",
