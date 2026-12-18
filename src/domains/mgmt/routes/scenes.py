@@ -1,4 +1,4 @@
-"""Scenes 路由：场景列表获取、CRUD、应用"""
+﻿"""Scenes 路由：场景列表获取、CRUD、应用"""
 
 import json, os, re, threading, time
 from typing import Optional
