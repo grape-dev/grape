@@ -4,7 +4,7 @@
 执行路径：业务层 enqueue_task → agent_tasks(status=queued) → 远端 RuntimeAgent claim（原子抢单+D9）
 → stream_runtime → report/complete/fail。本机引擎走 direct（`_execute_agent`），不走队列。
 """
-from src.kernel.user_ids import has_user_id
+from src.kernel.user_ids import has_user_id, norm_uid
 from src.kernel.db_errors import DB_ERRORS
 import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
@@ -420,6 +420,59 @@ def _credential_repo_keys_locked(c, credential_id: int) -> list:
         return []
 
 
+# engine_scope_mismatch 告警的进程内去重状态（照抄 _alert_skill_scope_mismatch_once 先例，
+# issue #6499）。判定点在逐任务×逐引擎调用链上，不去重时音量随队列深度×池内引擎数线性
+# 放大。带 TTL + 容量上限回收，避免模块级 dict 无界增长；多进程 worker 各自独立，
+# 每个进程对同一 (引擎, 用户, 仓库) 组合告警至多一次（跨进程唯一性需平台级共享存储）。
+# 五源（_ENGINE_SCOPE_MISMATCH_ALERT_TTL / _ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS）：
+#   Spec=暂用值声明（去重窗口与容量上限，防无界增长）；
+#   实测=<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>；
+#   推导=3600s TTL 覆盖单轮扫描的引擎遍历窗口，512 keys 覆盖单进程常驻引擎数上限；
+#   默认=0 / 512（去重默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
+#           TTL=0 即每次都告警，去重关）；
+#   覆盖=GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL（env 可覆盖；设 >0 开启去重）。
+_ENGINE_SCOPE_MISMATCH_ALERTED: dict[str, float] = {}
+_ENGINE_SCOPE_MISMATCH_ALERT_TTL = int(
+    (os.environ.get("GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL") or "0").strip() or 0)
+_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512
+_ENGINE_SCOPE_MISMATCH_ALERT_LOCK = threading.Lock()
+
+
+def _prune_engine_scope_mismatch_alerted(now: float) -> None:
+    """回收过期/超量的告警去重键（调用方必须持有 _ENGINE_SCOPE_MISMATCH_ALERT_LOCK）。"""
+    stale = [k for k, ts in _ENGINE_SCOPE_MISMATCH_ALERTED.items()
+             if now - float(ts or 0) > _ENGINE_SCOPE_MISMATCH_ALERT_TTL]
+    for k in stale:
+        _ENGINE_SCOPE_MISMATCH_ALERTED.pop(k, None)
+    if len(_ENGINE_SCOPE_MISMATCH_ALERTED) <= _ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS:
+        return
+    overflow = sorted(_ENGINE_SCOPE_MISMATCH_ALERTED.items(), key=lambda kv: float(kv[1] or 0))
+    for k, _ts in overflow[:len(overflow) // 2]:
+        _ENGINE_SCOPE_MISMATCH_ALERTED.pop(k, None)
+
+
+def _alert_engine_scope_mismatch_once(eid, owner_name, engine_uid,
+                                      task_user_id, repo_key: str = "") -> bool:
+    """user scope 不匹配一次性告警（同 _alert_skill_scope_mismatch_once 先例形态）。
+
+    进程内按 (eid, uid, repo_key) 去重（TTL + 容量回收），逐任务×逐引擎的重复判定
+    直接跳过日志，避免同一不匹配随队列深度×池内引擎数刷屏。返回是否首次告警。
+    """
+    key = "|".join((str(eid or ""), str(engine_uid or ""),
+                    str(norm_uid(task_user_id) or ""), repo_key or ""))
+    now = time.time()
+    with _ENGINE_SCOPE_MISMATCH_ALERT_LOCK:
+        _prune_engine_scope_mismatch_alerted(now)
+        if key in _ENGINE_SCOPE_MISMATCH_ALERTED:
+            return False
+        _ENGINE_SCOPE_MISMATCH_ALERTED[key] = now
+    log.warning(
+        "engine_scope_mismatch eid=%s owner_name=%r engine_uid=%r task_user_id=%r(%s) "
+        "repo=%s", eid, owner_name, engine_uid, task_user_id,
+        type(task_user_id).__name__, repo_key)
+    return True
+
+
 def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
                      broadcast: bool = False,
                      repo_set_cache: dict | None = None) -> bool:
@@ -491,14 +544,11 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
             # 是 TEXT（读出来是 '25'），autopilot_tasks.created_by 是 INT（传进来是 25）。
             # 不归一，'25' != 25 恒成立，合法的 user 档绑定被判成 scope 不匹配。
             from src.domains.mgmt import public as _mgmt_public_acc
-            from src.kernel.user_ids import norm_uid as _norm_uid
-            _engine_uid = _norm_uid(_mgmt_public_acc.account_id_by_username_valid_any(
+            _engine_uid = norm_uid(_mgmt_public_acc.account_id_by_username_valid_any(
                 _owner_name, cursor=c) or 0)
-            if _engine_uid != _norm_uid(task_user_id):
-                log.warning(
-                    "engine_scope_mismatch eid=%s owner_name=%r engine_uid=%r task_user_id=%r(%s) "
-                    "repo=%s", eid, _owner_name, _engine_uid, task_user_id,
-                    type(task_user_id).__name__, repo_key)
+            if _engine_uid != norm_uid(task_user_id):
+                _alert_engine_scope_mismatch_once(
+                    eid, _owner_name, _engine_uid, task_user_id, repo_key)
                 return False
     except Exception:
         return True
