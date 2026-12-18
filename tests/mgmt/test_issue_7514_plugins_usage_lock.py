@@ -13,8 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.routes.plugins import list_plugins  # noqa: E402
+from src.domains.mgmt.routes.plugins import list_plugins
+from src.kernel.session_manager import db, db_lock
 
 _UID = "7514001"
 

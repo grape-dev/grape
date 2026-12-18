@@ -545,21 +545,25 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
     # 用户数会低估（多场景共用一个插件只算一次/用户），agent 调用数依赖执行链路
     # 打点尚无稳定数据源；场景引用是当前可实时取准、语义最接近"被多少流水线在用"
     # 的口径，后续有执行打点后可叠加真实调用量。
+    # 锁内只取回原始行、锁外解析：解析耗时随场景数线性增长，留在 db_lock 内会耗尽
+    # 同进程其它前台请求的等锁预算，把它们推成 503（Issue #7514）。
     usage_map = {}
     try:
         import json as _uj
         with db_lock:
             _uc = db.cursor()
-            for _r in _uc.execute("SELECT nodes_json FROM devops_pipeline_scene").fetchall():
-                try:
-                    _nodes = _uj.loads(_r[0]) if _r[0] else []
-                except Exception:
-                    continue
-                for _n in (_nodes or []):
-                    for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
-                        _pn = str(_pn).strip()
-                        if _pn:
-                            usage_map[_pn] = usage_map.get(_pn, 0) + 1
+            _usage_rows = _uc.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
+        for _r in _usage_rows:
+            try:
+                _nodes = _uj.loads(_r[0]) if _r[0] else []
+            except Exception:
+                continue
+            for _n in (_nodes or []):
+                for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
+                    _pn = str(_pn).strip()
+                    if _pn:
+                        usage_map[_pn] = usage_map.get(_pn, 0) + 1
     except Exception as _ue:
         from src.kernel.config import log as _ulog
         _ulog.warning(f"plugins usage_map build failed: {_ue}")
