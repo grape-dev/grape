@@ -14,7 +14,6 @@ casegen-prep 的工位 → 拒绝执行并显式报错（[skill_mismatch]），�
   6. service.enqueue_task：payload 携带绑定 skill（env GRAPE_BOUND_SKILL）。
 """
 import asyncio
-import json
 import os
 import sys
 
@@ -25,6 +24,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 import pytest
 
 from src.domains.runtime.engine import skill_materialize as sm
+from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
 from src.domains.runtime.engine.task_log_stream import build_skill_source_message, _to_payload
 
 
@@ -498,7 +498,7 @@ def test_enqueue_task_carries_bound_skill_env():
             c = db.cursor()
             c.execute("SELECT env_extra FROM agent_tasks WHERE id=?", (tid,))
             row = c.fetchone()
-        env = json.loads(row[0] or "{}")
+        env = decrypt_env_extra(row[0], task_id=tid, plaintext_policy="report")
         assert env.get("GRAPE_BOUND_SKILL") == "caserun-prep"
     finally:
         with db_lock:
@@ -519,7 +519,7 @@ def test_enqueue_task_bound_skill_env_empty_when_unbound():
             c = db.cursor()
             c.execute("SELECT env_extra FROM agent_tasks WHERE id=?", (tid,))
             row = c.fetchone()
-        env = json.loads(row[0] or "{}")
+        env = decrypt_env_extra(row[0], task_id=tid, plaintext_policy="report")
         assert env.get("GRAPE_BOUND_SKILL", "") == ""
     finally:
         with db_lock:
@@ -543,7 +543,7 @@ def test_enqueue_task_overrides_spoofed_bound_skill_env():
             c = db.cursor()
             c.execute("SELECT env_extra FROM agent_tasks WHERE id=?", (tid,))
             row = c.fetchone()
-        env = json.loads(row[0] or "{}")
+        env = decrypt_env_extra(row[0], task_id=tid, plaintext_policy="report")
         assert env.get("GRAPE_BOUND_SKILL") == "caserun-prep"
     finally:
         with db_lock:
