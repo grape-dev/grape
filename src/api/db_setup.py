@@ -137,6 +137,8 @@ from src.domains.runtime.schema_ddl import (
     # Issue #6789：PR 订阅失败处置登记 + 介入建单票据（新装库首跑建表；存量库 IF NOT EXISTS 兼得）
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
+    # Issue #7549：PR 详情/评论读路径资源级台账
+    _PR_READ_LEDGER_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -639,6 +641,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     # Issue #6789：PR 失败处置登记 + 介入建单票据
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
+    # Issue #7549：PR 详情/评论读路径资源级台账
+    ("grape_t_pr_read_ledger", _PR_READ_LEDGER_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -15373,4 +15377,19 @@ register_migration(
     domains=("insight",),
     fn=_fn_ensure_incident_tables,
     post_check=_postcheck_incident_tables,
+)
+
+# ===== Issue #7549：PR 详情/评论读路径资源级台账表（202612190001）=====
+# 存量库启动补建；新装库由 _NEW_TABLES 同 DDL 建表，两处幂等。
+from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
+    ensure_pr_read_ledger_table as _fn_pr_read_ledger,
+    verify_pr_read_ledger_table as _post_pr_read_ledger,
+)
+register_migration(
+    version="202612190001",
+    name="issue7549-pr-read-ledger-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_read_ledger,
+    post_check=_post_pr_read_ledger,
 )

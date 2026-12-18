@@ -4360,8 +4360,9 @@ def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<own
 
 
 @router.post("/{owner}/{repo}/vcs-health/reset", operation_id="repos_vcs_health_reset",
-             summary="Reset repo VCS breaker", description="Issue #3759: clears the repo-level VCS missing breaker (`vcs_status`/`vcs_fail_count`/probe ledger). Use after rebinding the provider or confirming the upstream repository exists again; the next issue read re-probes upstream. Idempotent.")
+             summary="Reset repo VCS breaker", description="Issue #3759: clears the repo-level VCS missing breaker (`vcs_status`/`vcs_fail_count`/probe ledger). Use after rebinding the provider or confirming the upstream repository exists again; the next issue read re-probes upstream. Issue #7549: also clears the PR read ledger rows for the repo (or only `pr_number` when provided), so a missing PR resumes reads after rebind/cleanup. Idempotent.")
 def reset_repo_vcs_health(owner: str, repo: str,
+                          pr_number: int = Query(0, ge=0, description="Optional PR number; 0 resets all PR read ledger rows for the repo"),
                           user: dict = Depends(require_no_session_token)):
     """运维入口：一键清除仓库级 VCS 熔断（禁用/重绑 provider 后调用）。
 
@@ -4395,6 +4396,15 @@ def reset_repo_vcs_health(owner: str, repo: str,
         drop_cache(repo_key)
     except Exception as exc:  # noqa: BLE001 - 缓存清理失败只是延迟 30s 生效，不影响写结果
         log.debug(f"vcs-health reset: runtime cache not dropped ({repo_key}): {exc}")
+    pr_ledger_reset = {"removed": 0}
+    try:
+        from src.domains.runtime.vcs.pr_read_ledger import reset_pr_read_ledger
+        pr_ledger_reset = reset_pr_read_ledger(
+            repo_key, pr_number=pr_number or None,
+            reason=f"repos_vcs_health_reset:{user['id']}")
+    except Exception as exc:  # noqa: BLE001 - 台账清理失败不改变仓库级重置结果
+        log.warning(f"vcs-health reset: PR read ledger not cleared ({repo_key}): {exc}")
+        pr_ledger_reset = {"removed": 0, "error": str(exc)[:200]}
     after = {**cleared, **dict(get_repo_vcs_health(repo_key) or {})}
     # C3（PR #2157 架构守护）：运维写操作必须可追溯操作者与 before/after；
     # detail 只放状态字段，不含任何 token/凭据。
@@ -4414,6 +4424,7 @@ def reset_repo_vcs_health(owner: str, repo: str,
                    "vcs_last_error_code": before.get("vcs_last_error_code") or ""},
         "after": {"vcs_status": after.get("vcs_status") or "",
                   "vcs_fail_count": int(after.get("vcs_fail_count") or 0)},
+        "pr_ledger_reset": pr_ledger_reset,
         "message": "VCS 熔断台账已清除；下一次 issue 读取会重新探测上游仓库。",
     }
 
