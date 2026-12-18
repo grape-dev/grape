@@ -3299,6 +3299,13 @@ _ACP_CONTEXT_ENV_KEYS = (
 _ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED")
 
 
+def _drop_long_lived_vcs_tokens(env: dict) -> None:
+    """short 出口不变量：就地剔除 env 中的全部长期 VCS 凭据键。"""
+    from src.domains.runtime.vcs.clone_endpoint import is_long_lived_vcs_token_env
+    for _k in [k for k in env if is_long_lived_vcs_token_env(k)]:
+        env.pop(_k, None)
+
+
 def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict:
     """hermes ACP 进程环境：沙箱基础 env + 上下文变量 + 长期 VCS 凭据。
 
@@ -3312,10 +3319,7 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     照常转发；``short`` 出口按 ``is_long_lived_vcs_token_env`` 剔除全部长期 VCS
     凭据（含沙箱初值），git 操作改走 CLI 会话/短时券通道。
     """
-    from src.domains.runtime.vcs.clone_endpoint import (
-        is_long_lived_vcs_token_env,
-        is_vcs_token_env,
-    )
+    from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
     from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
     env = dict(sandbox_envs or {})
@@ -3361,8 +3365,7 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
                 env[_k] = _v
     else:
         # short 是出口不变量：sandbox_envs 初值可能自带命中键，同样剔除。
-        for _k in [k for k in env if is_long_lived_vcs_token_env(k)]:
-            env.pop(_k, None)
+        _drop_long_lived_vcs_tokens(env)
     # 裁剪可观测（Issue #4427）：服务端已注入但未被放行的 REPO_*/GRAPE_*
     # 上下文键，每任务 WARNING 一次（仅键名 + 任务标签，不打印值）。
     _dropped = sorted(
@@ -3389,7 +3392,6 @@ def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
     ``sandbox_creds`` / ``sandbox_envs`` 为仅关键字参数：两者都是对初始环境的
     覆盖层，按名传参避免相邻同类型 dict 的位置顺序歧义。``sandbox_envs`` 最后合并。
     """
-    from src.domains.runtime.vcs.clone_endpoint import is_long_lived_vcs_token_env
     from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
     env = {k: v for k, v in (proc_env or {}).items() if not k.startswith("_LLM_")}
@@ -3398,8 +3400,7 @@ def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
     env.update(sandbox_creds or {})
     env.update(sandbox_envs or {})
     if resolve_vcs_token_mode(proc_env) == MODE_SHORT:
-        for _k in [k for k in env if is_long_lived_vcs_token_env(k)]:
-            env.pop(_k, None)
+        _drop_long_lived_vcs_tokens(env)
     return env
 
 
