@@ -1018,6 +1018,64 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
 """
 
 
+# ===== grape-context targets and scheduling queue =====
+_GRAPE_CONTEXT_TARGET_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_target (
+    id TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    publish_state TEXT NOT NULL DEFAULT '',
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    aggregate_state_json TEXT NOT NULL DEFAULT '{}',
+    evolution_fingerprint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+)
+"""
+
+_GRAPE_CONTEXT_UNIT_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_unit (
+    id TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unit_key TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    force_flag INTEGER NOT NULL DEFAULT 0,
+    source_ref_json TEXT NOT NULL DEFAULT '{}',
+    source_hash TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    generated_json TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '',
+    aggregate_delta_json TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (target_key, kind, unit_key)
+)
+"""
+
+_GRAPE_CONTEXT_WEBHOOK_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_webhook (
+    id TEXT PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    event_header TEXT NOT NULL DEFAULT '',
+    delivery_id TEXT NOT NULL,
+    payload_json MEDIUMTEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (repo_key, delivery_id)
+)
+"""
+
 # ===== Issue #2150：组织上下文（brief/policy/decision）存储 =====
 # 每 org 每 kind 仅 1 条 active：由发布事务内行锁降级旧 active 实现（MySQL 无部分唯一索引）。
 # 正文直接落 content 列（上下文片段，非知识库正文，后者走 file_path/obs_key 索引）。

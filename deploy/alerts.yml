@@ -1150,3 +1150,36 @@ groups:
         annotations:
           summary: "Security key rotation pending state stuck for 1h+ (domain={{ $labels.domain }})"
           description: "Domain {{ $labels.domain }} has shared-mode pending rotation older than 1h (age={{ $value }}s). Check security rotation logs, leader lock and `rotate_security_keys.py --status`; pending must be finalized or discarded."
+  - name: grape-context
+    # Thresholds are zero-tolerance (>0) because any scan error or publish failure is
+    # actionable; the 10m evaluation window is a placeholder <undecided: production
+    # error-rate baseline and alert-noise measurement>.
+    rules:
+      - alert: GrapeContextDueScanError
+        expr: increase(grape_context_due_scan_total{result="error"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "grape-context due scan errors"
+          description: "{{ $value }} grape-context due scan rounds failed in the last 10 minutes. Check mgmt logs for 'grape-context due scan failed' (sanitized error) and queue/DB availability."
+      - alert: GrapeContextPublishFailure
+        expr: sum by (outcome) (increase(grape_context_publish_total{outcome=~"failure|conflict"}[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "grape-context publish failure ({{ $labels.outcome }})"
+          description: "{{ $value }} grape-context publish attempts ended with outcome={{ $labels.outcome }} in the last 10 minutes. Check target publish_state/last_error, VCS merge/API availability, and rolling branch lock contention."
+      - alert: GrapeContextScanTimeLimited
+        expr: increase(grape_context_due_scan_total{result="time_limited"}[10m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "grape-context due scan hit its time budget"
+          description: "A due scan stopped claiming new work after scan_time_limit_seconds. Raise the limit or inspect queue backlog and extractor latency."
+      - alert: GrapeContextWebhookPurgeFailed
+        expr: increase(grape_context_webhook_purge_total{result="failed"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "grape-context webhook inbox purge failed"
+          description: "Consumed webhook inbox rows could not be purged in the last 10 minutes. Check mgmt logs for 'grape-context webhook inbox purge failed' and database delete permissions/locks; failed purges let the dedupe table grow."

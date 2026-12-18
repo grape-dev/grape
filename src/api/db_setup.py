@@ -15760,3 +15760,27 @@ from src.domains.runtime.migrations.pr_review_anchor_table import (  # noqa: E40
     MIGRATION as _M_PR_REVIEW_ANCHOR,
 )
 register_migration(**_M_PR_REVIEW_ANCHOR)
+
+# ===== grape-context target + unit queue tables (mgmt owner) =====
+from src.domains.mgmt.migrations.grape_context_tables import (  # noqa: E402
+    ensure_grape_context_tables as _fn_grape_context_tables,
+    verify_grape_context_tables as _post_grape_context_tables,
+)
+register_migration(
+    version="202612200002",
+    name="create-grape-context-tables",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_grape_context_tables,
+    post_check=_post_grape_context_tables,
+)
+from src.domains.mgmt.schema_ddl import (  # noqa: E402
+    _GRAPE_CONTEXT_TARGET_DDL,
+    _GRAPE_CONTEXT_UNIT_DDL,
+    _GRAPE_CONTEXT_WEBHOOK_DDL,
+)
+_NEW_TABLES.extend([
+    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
+    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
+    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
+])

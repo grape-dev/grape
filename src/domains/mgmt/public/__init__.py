@@ -8621,3 +8621,133 @@ def bot_token_status():
     """repo_bot_status 模块只读代理（runtime 域唯一合法入口，QA A10/F2）。"""
     from src.domains.mgmt import repo_bot_status as _impl
     return _impl
+
+
+# ── grape-context storage wrappers ──
+
+def grape_context_target_get(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_target_get as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_target_list(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_target_list as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_target_upsert(target_key, enabled, sources_json):
+    from src.domains.mgmt.grape_context_store import grape_context_target_upsert as _impl
+
+    return _impl(target_key, enabled, sources_json)
+
+def grape_context_target_publish_next_retry_at(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_target_publish_next_retry_at as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_target_record_publish_failure(target_key, delay_seconds, error, now):
+    from src.domains.mgmt.grape_context_store import grape_context_target_record_publish_failure as _impl
+
+    return _impl(target_key, delay_seconds, error, now)
+
+def grape_context_target_clear_publish_failure(target_key):
+    from src.domains.mgmt.grape_context_store import grape_context_target_clear_publish_failure as _impl
+
+    return _impl(target_key)
+
+def grape_context_queue_upsert_pending(item, min_interval, now):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_upsert_pending as _impl
+
+    return _impl(item, min_interval, now)
+
+def grape_context_queue_upsert_evolution(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_upsert_evolution as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_queue_claim_due(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_claim_due as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_queue_mark_ready(item_id, source_hash, generated_json, files_json,
+                                    aggregate_delta_json, now, lease=None):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_mark_ready as _impl
+
+    return _impl(item_id, source_hash, generated_json, files_json,
+                 aggregate_delta_json, now, lease)
+
+def grape_context_queue_fail(item_id, attempts, next_retry_at, error, now, lease=None):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_fail as _impl
+
+    return _impl(item_id, attempts, next_retry_at, error, now, lease)
+
+def grape_context_queue_delete(item_id, lease=None):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_delete as _impl
+
+    return _impl(item_id, lease)
+
+def grape_context_queue_delete_batch(item_ids):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_delete_batch as _impl
+
+    return _impl(item_ids)
+
+def grape_context_queue_list_ready(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_list_ready as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_queue_aggregate_due(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_aggregate_due as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_queue_mark_aggregate_done(target_key, kind, now, next_due_at):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_mark_aggregate_done as _impl
+
+    return _impl(target_key, kind, now, next_due_at)
+
+def grape_context_queue_request_aggregate(target_key, kind, now):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_request_aggregate as _impl
+
+    return _impl(target_key, kind, now)
+
+def grape_context_queue_defer_aggregate(target_key, kind, next_due_at):
+    from src.domains.mgmt.grape_context_store import grape_context_queue_defer_aggregate as _impl
+
+    return _impl(target_key, kind, next_due_at)
+
+def grape_context_queue_stats():
+    from src.domains.mgmt.grape_context_store import grape_context_queue_stats as _impl
+
+    return _impl()
+
+def grape_context_webhook_enqueue(repo_key, provider, event_header, delivery_id, payload_json):
+    from src.domains.mgmt.grape_context_store import grape_context_webhook_enqueue as _impl
+
+    return _impl(repo_key, provider, event_header, delivery_id, payload_json)
+
+def grape_context_webhook_claim(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_webhook_claim as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_webhook_finish(event_id, lease):
+    from src.domains.mgmt.grape_context_store import grape_context_webhook_finish as _impl
+
+    return _impl(event_id, lease)
+
+def grape_context_webhook_fail(*args, **kwargs):
+    from src.domains.mgmt.grape_context_store import grape_context_webhook_fail as _impl
+
+    return _impl(*args, **kwargs)
+
+def grape_context_webhook_purge(cutoff):
+    from src.domains.mgmt.grape_context_store import grape_context_webhook_purge as _impl
+
+    return _impl(cutoff)
+
+def grape_context_configured_repo_keys():
+    from src.domains.mgmt.grape_context_store import grape_context_configured_repo_keys as _impl
+
+    return _impl()

@@ -152,8 +152,12 @@ def persist_webhook_event(repo_key: str, provider: str, event_header: str,
     """
     from src.domains.runtime.webhook_inbox import enqueue_webhook
 
-    return enqueue_webhook(repo_key=repo_key, provider=provider,
-                           event_header=event_header, body=body, headers=headers)
+    result = enqueue_webhook(repo_key=repo_key, provider=provider,
+                             event_header=event_header, body=body, headers=headers)
+    from src.domains.runtime.grape_context_handoff import deliver_webhook
+
+    deliver_webhook(repo_key, provider, event_header, body, headers)
+    return result
 
 
 def _issue_opened_number(payload: dict) -> str:

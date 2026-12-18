@@ -769,6 +769,10 @@ from src.domains.insight.routes import observability
 
 app.include_router(observability.router)
 
+from src.domains.grape_context.routes import admin as grape_context_admin
+
+app.include_router(grape_context_admin.router)
+
 # Issue #3757：本文件的路由注册以以上单一清单为唯一事实源（append-only）。
 # 禁止再追加第二套 app.include_router(...) 循环/清单——同一 router 挂两次会让
 # 契约的 operationId 唯一性与 (method,path) 唯一性双双失守（FastAPI 只打

@@ -580,6 +580,12 @@ EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "security_plaintext_scrub",
     # Issue #6859：逐 PR 审查锚点 PUT 写入留痕（未登记的类型会被 log_audit 丢弃）。
     "pr_review_anchor_set",
+    "grape_context_target_update",
+    "grape_context_unit_refresh",
+    "grape_context_due_scan",
+    "grape_context_consolidate",
+    "grape_context_governance_inspect",
+    "grape_context_evolution_decide",
 })
 
 # kernel 安全轮换/密钥环写入通过审计桥写审计；mgmt 进程加载本模块即注册。

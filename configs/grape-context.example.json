@@ -1,0 +1,41 @@
+{
+  "min_regeneration_interval": 60,
+  "aggregate_interval_seconds": 86400,
+  "governance_interval_seconds": 3600,
+  "evolution_interval_seconds": 3600,
+  "retry_backoff_base": 30,
+  "retry_backoff_cap": 3600,
+  "publish_backoff_base": 60,
+  "publish_backoff_cap": 3600,
+  "lock_ttl": 120,
+  "claim_lease_seconds": 900,
+  "scan_time_limit_seconds": 300,
+  "per_target_scan_limit": 50,
+  "list_ready_limit": 50,
+  "webhook_max_attempts": 5,
+  "webhook_retention_seconds": 604800,
+  "asset_timeout_seconds": 20,
+  "asset_max_images": 8,
+  "asset_max_bytes": 10485760,
+  "published_fetch_concurrency": 4,
+  "git_timeout_seconds": 300,
+  "extractor_backend": "llm",
+  "llm": {
+    "base_url": "https://<llm-endpoint>/v1",
+    "model": "<multimodal-model>",
+    "api_key_env": "GRAPE_CONTEXT_LLM_API_KEY",
+    "timeout": 120,
+    "max_images": 8
+  },
+  "worker": {
+    "agent_session_id": "",
+    "runtime_id": 0,
+    "pool_agent_type": "",
+    "agent_type": "issue",
+    "repo_key": "",
+    "issue_id": "",
+    "cwd": "",
+    "timeout_seconds": 600,
+    "poll_interval": 2
+  }
+}
