@@ -385,7 +385,8 @@ class _RelayBackoffPolicy:
 # 根因是宿主机把 REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE 指向开发者本机 venv 的 certifi
 # 路径（生产不存在），requests 合并后 cert_verify 抛 OSError，整批 span 被丢弃。
 # 显式 verify=<存在的路径> 时 requests 不再合并这两个环境变量；只有环境路径确实
-# 有效才采用它，否则退回运行机 certifi / 系统 CA。
+# 有效才采用它，否则退回运行机 certifi，再退回显式系统 CA 路径
+# （verify=True 会重新合并环境变量，不能作为兜底）。
 _CA_ENV_VARS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE")
 _ca_warned: set = set()
 _ca_warn_lock = threading.Lock()
@@ -413,8 +414,12 @@ def resolve_ca_bundle() -> dict:
 
     返回 ``{"verify", "path", "source_var", "exists", "fallback"}``：
     - 环境变量（REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE / SSL_CERT_FILE）指向存在的文件时才采用；
-    - 否则退回运行机 ``certifi.where()``，再不可用则 ``verify=True``（系统默认）；
+    - 否则退回运行机 ``certifi.where()``，再不可用则用 ``ssl.get_default_verify_paths()``
+      的 cafile/capath 显式路径（存在才用），仍不存在才回落 ``verify=True``；
     - 每次因无效路径降级都告警一次，含解析路径与来源变量名（不静默）。
+
+    显式路径是硬要求：``verify=True`` 会让 requests 重新合并
+    REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE，宿主机注入的无效本机路径会再次触发 OSError。
     """
     rejected: list[tuple[str, str]] = []
     for var in _CA_ENV_VARS:
@@ -437,11 +442,30 @@ def resolve_ca_bundle() -> dict:
         info = {"verify": cert_path, "path": cert_path, "source_var": "certifi",
                 "exists": True, "fallback": bool(rejected)}
     else:
-        info = {"verify": True, "path": cert_path, "source_var": "system",
-                "exists": False, "fallback": bool(rejected)}
+        sys_path = _system_ca_path()
+        info = {"verify": sys_path or True, "path": sys_path,
+                "source_var": "system", "exists": bool(sys_path),
+                "fallback": bool(rejected)}
     for bad_var, bad_path in rejected:
         _warn_ca_fallback(bad_var, bad_path, info["source_var"], info["path"])
     return info
+
+
+def _system_ca_path() -> str:
+    """运行机系统信任库的显式路径：cafile 存在优先，否则 capath 目录存在即用。
+
+    ``ssl.get_default_verify_paths()`` 同时读取 SSL_CERT_FILE/SSL_CERT_DIR，但无效
+    的环境路径不会让 cafile/capath 指向它（只有真实存在的文件才会填进 cafile），
+    这里再用 isfile/isdir 兜底过滤。
+    """
+    import ssl
+
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile and os.path.isfile(paths.cafile):
+        return paths.cafile
+    if paths.capath and os.path.isdir(paths.capath):
+        return paths.capath
+    return ""
 
 
 def _default_relay_post(url: str, payload: bytes, headers: dict, timeout: float):
