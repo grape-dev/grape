@@ -899,6 +899,26 @@ groups:
           summary: "obs_metric_rollup read side lags {{ $value }} minutes"
           description: "The newest obs_metric_rollup bucket is more than 10 minutes behind now for 5 minutes — overview trends will read as all-zero while KPIs look normal. Check obs_rollup loop health (grape_obs_loop_*{loop=\"obs_rollup\"}) and that the reader process has GRAPE_DSN_INSIGHT (otherwise it silently reads the process DB). See Issue #4336."
 
+      # 追踪回填：锁段 p95 超告警线（看门狗上限 5s，2.5s 预警；op=timeline|stamp_batch|manual_stamp）。
+      - alert: GrapeObsTraceLockHoldHigh
+        expr: histogram_quantile(0.95, sum(rate(grape_obs_trace_lock_hold_seconds_bucket[5m])) by (le, op)) > 2.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs trace lock hold p95 above 2.5s (op={{ $labels.op }})"
+          description: "A trace-related DB lock section ({{ $labels.op }}) held the global db_lock above 2.5s p95 for 5 minutes. Check grape_obs_trace_lock_hold_seconds and the trace backfill batch size; trace requests themselves only read."
+
+      # 追踪后台回填循环连续失败（15 分钟内失败计数增长并持续 5 分钟）。
+      - alert: GrapeObsTraceStampLoopFailing
+        expr: sum(increase(grape_obs_loop_failures_total{loop="obs_trace_stamp"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_trace_stamp background loop is failing"
+          description: "The obs_trace_stamp loop has been incrementing grape_obs_loop_failures_total for 5 minutes; historical tasks are not getting trace ids backfilled. Check /api/admin/obs/loops for loop=obs_trace_stamp."
+
       # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
       # 此时读侧必须显式降级/告警，而不是返回静默空序列。
       - alert: GrapeObsRollupUnavailable

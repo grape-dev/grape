@@ -264,6 +264,13 @@ from src.domains.insight.observability.process_memory import (
 
 _install_process_memory(registry)
 
+# 追踪回填的锁耗时（op=timeline|stamp_batch|manual_stamp）与回填行数
+# （trigger=startup|background|manual, outcome=ok|failed）；deploy/alerts.yml 的
+# GrapeObsTraceLockHoldHigh 以此为源。
+from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
+
+_install_trace_metrics(registry)
+
 # Issue #4445：节点 /tmp（tmpfs）水位 + janitor 清理量指标（拉取时采样）。
 from src.domains.insight.observability.tmp_usage import (
     install as _install_tmp_usage,
