@@ -549,14 +549,13 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
     # 同进程其它前台请求的等锁预算，把它们推成 503（Issue #7514）。
     usage_map = {}
     try:
-        import json as _uj
         with db_lock:
             _uc = db.cursor()
             _usage_rows = _uc.execute(
                 "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
         for _r in _usage_rows:
             try:
-                _nodes = _uj.loads(_r[0]) if _r[0] else []
+                _nodes = json.loads(_r[0]) if _r[0] else []
             except Exception:
                 continue
             for _n in (_nodes or []):
