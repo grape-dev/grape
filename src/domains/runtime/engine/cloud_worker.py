@@ -987,7 +987,8 @@ def _task_cloud_platform(task):
             log.debug(f"task runtime_info not JSON, platform probe fallback: {_e}")
             _ri = {}
     if isinstance(_ri, dict):
-        _platform = str(_ri.get("platform") or "").strip()
+        from src.domains.runtime.public import runtime_info_platform
+        _platform = runtime_info_platform(_ri)
         if _platform:
             return _platform
         _pid = _ri.get("provider_id")

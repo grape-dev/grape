@@ -250,12 +250,13 @@ def _collect_rows(cursor_factory, max_rows: int, now_iso: str,
 def _runtime_info_anchors(cursor_factory, runtime_ids: list[int]) -> dict[int, tuple[str, str]]:
     """runtime_id → (provider_id, platform)，来源 ``agent_runtimes.runtime_info``。
 
-    provider 锚的解析复用 ``runtime.public.runtime_info_provider_id``；平台名只在需要
-    走 provider 表兜底时使用。读失败只告警，返回已解析部分（缺失行照常尝试回收）。
+    provider 锚的解析复用 ``runtime.public.runtime_info_provider_id``，平台名复用
+    ``runtime.public.runtime_info_platform``；平台名只在需要走 provider 表兜底时使用。
+    读失败只告警，返回已解析部分（缺失行照常尝试回收）。
     """
     if not runtime_ids:
         return {}
-    from src.domains.runtime.public import runtime_info_provider_id
+    from src.domains.runtime.public import runtime_info_platform, runtime_info_provider_id
 
     ph = _placeholders(len(runtime_ids))
     try:
@@ -265,20 +266,9 @@ def _runtime_info_anchors(cursor_factory, runtime_ids: list[int]) -> dict[int, t
     except Exception as _e:  # noqa: BLE001 - 锚解析失败不阻断本轮回收
         log.warning(f"orphan sweep: runtime_info anchors read failed: {_e}")
         return {}
-    import json as _json
     out: dict[int, tuple[str, str]] = {}
     for rid, rinfo in raw:
-        platform = ""
-        if isinstance(rinfo, str):
-            try:
-                parsed = _json.loads(rinfo)
-            except (TypeError, ValueError):
-                parsed = {}
-        else:
-            parsed = rinfo if isinstance(rinfo, dict) else {}
-        if isinstance(parsed, dict):
-            platform = str(parsed.get("platform") or "").strip()
-        out[int(rid)] = (runtime_info_provider_id(rinfo), platform)
+        out[int(rid)] = (runtime_info_provider_id(rinfo), runtime_info_platform(rinfo))
     return out
 
 

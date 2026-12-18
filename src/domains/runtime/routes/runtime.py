@@ -1216,13 +1216,9 @@ def _resolve_probe_fresh_window() -> int:
 
 
 def _parse_ri_platform(ri_raw) -> str:
-    """[沙箱迁移] 从 runtime_info JSON 提取 platform（cloud_worker 注册的云引擎元数据，i7 移植）。"""
-    try:
-        import json as _json
-        _ri = _json.loads(ri_raw) if isinstance(ri_raw, str) and ri_raw.strip() else (ri_raw or {})
-        return (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
-    except Exception:
-        return ""
+    """[沙箱迁移] 从 runtime_info JSON 提取 platform（委托 runtime.public 单点实现）。"""
+    from src.domains.runtime.public import runtime_info_platform
+    return runtime_info_platform(ri_raw)
 
 @router.post("/register", operation_id="runtime_register", summary="Register worker engines", description="Worker credential auth + idempotent agent_runtimes upsert by instance key; returns authoritative runtime ids.")
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
