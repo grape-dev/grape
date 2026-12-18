@@ -208,7 +208,7 @@ def test_retry_trail_exhausted_derives_from_shared_code_set():
         assert rec["exhausted"] is True
     rec = resolve_failure_retry_record([{
         "error_code": "TRANSIENT_RETRY", "error_class": sm.SKILL_REPULL_CAUSE,
-        "attempt": 1, "max": 3}])
+        "attempts": 1, "max": 3}])
     assert rec["exhausted"] is False
 
 
