@@ -101,3 +101,25 @@ def test_requeue_preflight_materialize_receives_bound_obs_key(tmp_path, monkeypa
         skill_id=0, skill_files=json.dumps(_MULTI_SKILL_FILES), cwd=str(ws))
     assert res["status"] == "rebuilt"
     assert seen["obs_key"] == "skills/coding-cli/coding-cli.zip"
+
+
+def test_takeover_assets_uses_bound_obs_key(monkeypatch):
+    import src.domains.runtime.storage as storage_mod
+    from src.domains.runtime.engine import takeover
+
+    requested = []
+
+    class _Storage:
+        def temporary_url(self, key, expires=300):
+            requested.append(key)
+            return f"https://obs.example/{key}"
+
+        def read_file(self, key, local_path):
+            return False
+
+    monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: _Storage())
+    warnings = []
+    task = {"skill": "coding-cli", "skill_files": json.dumps(_MULTI_SKILL_FILES)}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert requested == ["skills/coding-cli/coding-cli.zip"]
+    assert assets["zip_url"] == "https://obs.example/skills/coding-cli/coding-cli.zip"
