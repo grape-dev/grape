@@ -35,12 +35,19 @@ GsbClient 是域间通信的统一入口：
     GRAPE_GSB_NAMESPACE       本机命名空间（默认读不到 → 空，等价"无本机偏好"）
     GRAPE_GSB_LB_COOLDOWN    实例传输失败后的冷却秒数（默认 30）
     GRAPE_GSB_LB_CACHE_TTL   实例列表缓存秒数（默认 5，避免每次调用查库）
+    GRAPE_GSB_TOTAL_BUDGET       单次调用的总超时预算（默认 10s）
+    GRAPE_GSB_CANDIDATE_TIMEOUT  单候选单次尝试上限（默认 2.5s）
+    GRAPE_GSB_CANDIDATE_TTL      连接期失败候选的摘除 TTL（默认 30s）
+    GRAPE_GSB_BREAKER            off/0/false 关闭服务级熔断（默认开）
+    GRAPE_GSB_BREAKER_THRESHOLD  连续传输失败多少次打开熔断（默认 5）
+    GRAPE_GSB_BREAKER_COOLDOWN   熔断冷却秒数（默认 30）
 """
 from __future__ import annotations
 
 import json
 import os
 import random
+import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -86,11 +93,34 @@ _NAMESPACE_ENV = "GRAPE_GSB_NAMESPACE"
 _COOLDOWN_SECONDS = float(os.environ.get("GRAPE_GSB_LB_COOLDOWN", "30"))
 _INSTANCE_CACHE_TTL = float(os.environ.get("GRAPE_GSB_LB_CACHE_TTL", "5"))
 
+# 请求级超时预算：整次调用的总预算，与单候选单次尝试的上限。
+# 缺一个就会有调用随候选数线性放大（每个候选各吃满一次超时）。
+_TOTAL_BUDGET = float(os.environ.get("GRAPE_GSB_TOTAL_BUDGET", "10"))
+_CANDIDATE_TIMEOUT = float(os.environ.get("GRAPE_GSB_CANDIDATE_TIMEOUT", "2.5"))
+
+# 摘除候选的重探 TTL：连接期失败的地址在这段时间内不进轮转，到期先探测再放回。
+_CANDIDATE_TTL = float(os.environ.get("GRAPE_GSB_CANDIDATE_TTL", "30"))
+_PROBE_TIMEOUT = float(os.environ.get("GRAPE_GSB_PROBE_TIMEOUT", "0.5"))
+
+# 服务级熔断：连续传输失败达阈值后打开，冷却期内快速失败，冷却后半开单次试探。
+_BREAKER_ENV = "GRAPE_GSB_BREAKER"
+_BREAKER_THRESHOLD = int(os.environ.get("GRAPE_GSB_BREAKER_THRESHOLD", "5"))
+_BREAKER_COOLDOWN = float(os.environ.get("GRAPE_GSB_BREAKER_COOLDOWN", "30"))
+
 # 进程级共享状态：RemoteProvider 每次 get_service() 都会新建 GsbClient，
 # 若轮询游标/实例缓存放在实例上，round_robin 会退化成"永远选第一个"。
 _STATE_LOCK = threading.Lock()
 _INSTANCE_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _RR_CURSOR: dict[str, int] = {}
+
+# 候选健康状态按 URL 记在模块级：摘除要跨调用生效（每个调用都是新客户端实例）。
+_CANDIDATE_LOCK = threading.Lock()
+_CANDIDATE_DOWN_UNTIL: dict[str, float] = {}
+_FALLBACK_PROBE: dict[str, tuple[bool, float]] = {}
+
+# 熔断状态按 service 记在模块级，理由同上：客户端实例不承载跨调用的失败历史。
+_BREAKER_LOCK = threading.Lock()
+_BREAKER: dict[str, dict] = {}
 
 
 def reset_instance_cache(service: str | None = None) -> None:
@@ -100,6 +130,136 @@ def reset_instance_cache(service: str | None = None) -> None:
             _INSTANCE_CACHE.clear()
         else:
             _INSTANCE_CACHE.pop(service, None)
+
+
+def reset_candidate_state() -> None:
+    """清空候选健康表与熔断状态（测试/配置热更新用）。"""
+    with _CANDIDATE_LOCK:
+        _CANDIDATE_DOWN_UNTIL.clear()
+        _FALLBACK_PROBE.clear()
+    with _BREAKER_LOCK:
+        _BREAKER.clear()
+
+
+def _probe_reachable(url: str, timeout: float | None = None) -> bool:
+    """TCP 探测地址是否有人监听。
+
+    只回答「端口能不能连上」，不做 HTTP 语义判断：候选是否可用最终由真实请求决定，
+    探测只用来避免把已知失败的地址反复重新打进轮转。
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if not host:
+            return False
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout or _PROBE_TIMEOUT):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def _mark_candidate_down(url: str) -> None:
+    if _CANDIDATE_TTL <= 0:
+        return
+    with _CANDIDATE_LOCK:
+        _CANDIDATE_DOWN_UNTIL[url] = time.time() + _CANDIDATE_TTL
+
+
+def _mark_candidate_up(url: str) -> None:
+    with _CANDIDATE_LOCK:
+        _CANDIDATE_DOWN_UNTIL.pop(url, None)
+
+
+def _candidate_usable(url: str) -> bool:
+    """摘除期内直接跳过；TTL 到期先探测，仍不可达就续期。"""
+    with _CANDIDATE_LOCK:
+        until = _CANDIDATE_DOWN_UNTIL.get(url, 0.0)
+    if until <= 0:
+        return True
+    if until > time.time():
+        return False
+    if _probe_reachable(url):
+        _mark_candidate_up(url)
+        return True
+    _mark_candidate_down(url)
+    return False
+
+
+def _fallback_usable(url: str) -> bool:
+    """本地回退地址的探测结果按 TTL 缓存，避免每个请求都建一次连接。"""
+    now = time.time()
+    with _CANDIDATE_LOCK:
+        hit = _FALLBACK_PROBE.get(url)
+    if hit and now - hit[1] < _CANDIDATE_TTL:
+        return hit[0]
+    ok = _probe_reachable(url)
+    with _CANDIDATE_LOCK:
+        _FALLBACK_PROBE[url] = (ok, now)
+    return ok
+
+
+# ---------------- 服务级熔断 ----------------
+
+
+def _breaker_enabled() -> bool:
+    return os.environ.get(_BREAKER_ENV, "").strip().lower() not in ("0", "false", "off")
+
+
+def _breaker_check(service: str) -> tuple[bool, Exception | None]:
+    """熔断闸门：返回 (是否放行, 拒绝时要抛出的异常)。
+
+    半开状态只让一个调用穿过——试探失败必须重新进入冷却，否则四个实例同时试探
+    等于恢复了正常流量。
+    """
+    if not _breaker_enabled():
+        return True, None
+    now = time.monotonic()
+    with _BREAKER_LOCK:
+        state = _BREAKER.setdefault(
+            service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
+        )
+        if not state["opened_at"]:
+            return True, None
+        if now - state["opened_at"] < _BREAKER_COOLDOWN or state["probe"]:
+            return False, state["err"]
+        state["probe"] = True
+        return True, None
+
+
+def _breaker_on_success(service: str) -> None:
+    with _BREAKER_LOCK:
+        state = _BREAKER.setdefault(
+            service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
+        )
+        state.update(failures=0, opened_at=0.0, probe=False, err=None)
+
+
+def _breaker_on_failure(service: str, exc: Exception) -> None:
+    with _BREAKER_LOCK:
+        state = _BREAKER.setdefault(
+            service, {"failures": 0, "opened_at": 0.0, "probe": False, "err": None}
+        )
+        state["failures"] += 1
+        state["err"] = exc
+        state["probe"] = False
+        if _breaker_enabled() and state["failures"] >= _BREAKER_THRESHOLD:
+            # 打开或（半开失败后）重新计时：冷却从这次失败算起。
+            state["opened_at"] = time.monotonic()
+
+
+def _breaker_error(service: str, err: Exception | None) -> Exception:
+    """熔断快速失败时抛出与末次失败同类型的异常。
+
+    provider 按 httpx 异常族映射稳定错误码，换成别的类型会让调用方失去
+    「超时 / 不可达」的区分。
+    """
+    if err is None:
+        return RuntimeError(f"GSB circuit open: service={service}")
+    try:
+        return type(err)(f"GSB circuit open: service={service} (last error {type(err).__name__})")
+    except Exception:  # noqa: BLE001 - 构造失败按原异常兜底
+        return err
 
 # 只有传输层错误才换候选地址重试；HTTPStatusError 属于业务响应，直接抛出
 _TRANSPORT_ERRORS: tuple = ()
@@ -325,13 +485,18 @@ class GsbClient:
         return f"http://127.0.0.1:{port}"
 
     def _candidates(self) -> list[str]:
-        """候选地址，去重且保序：环境变量 → 注册表（按 LB 策略） → 本机回退。"""
+        """候选地址，去重且保序：环境变量 → 注册表（按 LB 策略） → 本机回退。
+
+        本机回退只为单进程 legacy 保留：已经有 env/注册表候选时，只有本机端口确实有人
+        监听才参与轮转。四进程部署里 insight 不在本进程监听，无条件追加只会让每个请求
+        都以一次 ConnectError 收尾，并把真实候选的超时预算摊薄。
+        """
         candidates: list[str] = []
         for url in (self._env_url(), *self._registry_urls()):
-            if url and url not in candidates:
+            if url and url not in candidates and _candidate_usable(url):
                 candidates.append(url)
         fallback = self._fallback_url()
-        if fallback not in candidates:
+        if fallback not in candidates and (not candidates or _fallback_usable(fallback)):
             candidates.append(fallback)
         return candidates
 
@@ -339,7 +504,10 @@ class GsbClient:
         """解析服务地址（缓存 30s，仅用于展示/SSE；实际请求会逐个候选重试）。"""
         if self._cached_url and time.time() - self._cached_at < _URL_CACHE_TTL:
             return self._cached_url
-        url = self._candidates()[0]
+        candidates = self._candidates()
+        if not candidates:
+            raise RuntimeError(f"GSB no reachable candidate: service={self.service_name}")
+        url = candidates[0]
         self._cached_url, self._cached_at = url, time.time()
         return url
 
@@ -393,6 +561,10 @@ class GsbClient:
         ``with_timeout()`` 线程本地覆盖逐请求下发，未覆盖时用客户端默认 10s；
         共享 httpx.Client.timeout 从不被改写（无粘滞）。
 
+        整次调用受总预算约束：每次尝试拿到的是「单候选上限」与「剩余预算」中更小的那个，
+        全部候选的尝试共享同一个 deadline。候选数因此不再放大最坏时延——这是 agent 任务
+        超时上报停不下来的直接原因。
+
         Issue #6742：幂等语义决定读超时后能否安全重放。
         - ``idempotent=True``：调用方声明本次请求无副作用（如用 POST 承载读 RPC，
           查询参数走 body）——读超时/协议错误可逐个候选重放；
@@ -402,20 +574,31 @@ class GsbClient:
         if not self._http:
             raise RuntimeError("httpx not available")
 
+        allowed, breaker_err = _breaker_check(self.service_name)
+        if not allowed:
+            raise _breaker_error(self.service_name, breaker_err)
+
         req_timeout = getattr(self._tls, "timeout", None)
-        if req_timeout is not None:
-            kwargs.setdefault("timeout", req_timeout)
+        budget = _TOTAL_BUDGET if not req_timeout else min(_TOTAL_BUDGET, req_timeout)
+        deadline = time.monotonic() + budget
         candidates = self._candidates()
+        errors: list[tuple[str, str]] = []
         last_exc: Exception | None = None
         # 幂等读：按全部候选重放；非幂等写读超时不可重放（可能已落库）
         safe_to_replay = method in _IDEMPOTENT_METHODS or idempotent is True
-        attempt_limit = len(candidates)
-        for idx, base in enumerate(candidates[:attempt_limit]):
+        for idx, base in enumerate(candidates):
+            if not _candidate_usable(base):
+                continue        # 连接期失败摘除的地址：TTL 内不再空跑
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break           # 预算耗尽：不再切候选，按已记录的失败收口
+            attempt_kwargs = dict(kwargs)
+            attempt_kwargs["timeout"] = min(_CANDIDATE_TIMEOUT, remaining)
             started = time.time()
             self._enter_inflight(base)
             try:
                 headers = self._headers()
-                resp = self._http.request(method, f"{base}{path}", headers=headers, **kwargs)
+                resp = self._http.request(method, f"{base}{path}", headers=headers, **attempt_kwargs)
                 _annotate_gsb_span(**{
                     "gsb.instance": _instance_of(base),
                     "gsb.status": getattr(resp, "status_code", "unknown"),
@@ -425,6 +608,7 @@ class GsbClient:
                     log.info(f"GSB failover: service={self.service_name} used {base} (candidate #{idx + 1})")
                 self._cached_url, self._cached_at = base, time.time()
                 self._mark_success(base)
+                _breaker_on_success(self.service_name)
                 _gsb_metrics.observe(
                     target=self.service_name,
                     caller=self.caller_name,
@@ -455,6 +639,7 @@ class GsbClient:
                     # 其余传输错误（读超时/协议错）意味着写请求可能已落库：
                     #   - 幂等读 → 重放安全；
                     #   - 非幂等写 → 结果不可判定，计写歧义后原样抛出。
+                    _breaker_on_failure(self.service_name, exc)
                     connect_phase = isinstance(exc, _CONNECT_ERRORS)
                     if not connect_phase and not safe_to_replay:
                         _gsb_metrics.observe_write_ambiguous(
@@ -477,9 +662,12 @@ class GsbClient:
                         except Exception:  # noqa: BLE001 - 附件失败不影响抛出语义
                             pass
                         raise
+                    if connect_phase:
+                        _mark_candidate_down(base)
                     self._mark_failure(base)
+                    errors.append((base, type(exc).__name__))
                     last_exc = exc
-                    log.warning(
+                    log.debug(
                         f"GSB transport failed: service={self.service_name} url={base} "
                         f"err={type(exc).__name__}; trying next candidate"
                     )
@@ -487,6 +675,12 @@ class GsbClient:
                 raise
             finally:
                 self._leave_inflight(base)
+        if errors:
+            # 一次调用一条：候选清单与各自错误类型，替代靠多条 WARNING 拼还原。
+            log.error(
+                f"GSB candidates exhausted: service={self.service_name} method={method} "
+                f"path={path} candidates=[{', '.join(f'{url}:{err}' for url, err in errors)}]"
+            )
         raise last_exc if last_exc else RuntimeError(f"GSB request failed: {self.service_name}{path}")
 
     @contextmanager

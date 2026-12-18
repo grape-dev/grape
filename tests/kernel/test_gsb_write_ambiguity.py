@@ -13,8 +13,16 @@ import time
 import httpx
 import pytest
 
-from src.kernel.gsb.client import GsbClient
+from src.kernel.gsb.client import GsbClient, reset_candidate_state
 from src.kernel.gsb import metrics as gm
+
+
+@pytest.fixture(autouse=True)
+def _isolated_client_state():
+    """候选摘除/熔断是进程级状态，避免用例间互相影响。"""
+    reset_candidate_state()
+    yield
+    reset_candidate_state()
 
 
 def _ok_response():

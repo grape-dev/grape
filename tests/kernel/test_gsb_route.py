@@ -53,6 +53,8 @@ def clean_route_env(monkeypatch):
     for key in ("GRAPE_PROVIDER_MODE", "GRAPE_PROCESS_ROLE", "GRAPE_SERVICE_NAME",
                 "GRAPE_GSB_ROUTE_TTL"):
         monkeypatch.delenv(key, raising=False)
+    from src.kernel.gsb.client import reset_candidate_state
+    reset_candidate_state()      # 候选摘除/熔断是进程级状态，逐用例隔离
     route_config.ensure_table()
 
     def _wipe():
@@ -484,10 +486,10 @@ def test_per_method_timeout_not_sticky_real_gsbclient(monkeypatch, fake_service)
     svc = get_service("fake")
     assert svc.get_skill("7") == {"ok": True}
     assert svc.get_bot_config("o/r") == {"ok": True}
-    # A（配置 250ms）→ per-request 0.25；B（无配置行）→ 默认超时（未传
-    # per-request timeout），共享客户端状态零粘滞
-    assert captured.seen[0] == 0.25
-    assert captured.seen[1] is None
+    # A（配置 250ms）→ per-request 不超过 0.25；B（无配置行）→ 回到单候选上限，
+    # 共享客户端状态零粘滞（B 不会继承 A 的 250ms）
+    assert captured.seen[0] == pytest.approx(0.25, abs=1e-3)
+    assert captured.seen[1] > 1.0
 
 
 # ---------------- metrics 标签：超时 / 不可达 / 业务错误 ----------------
