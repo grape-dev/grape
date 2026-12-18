@@ -132,16 +132,15 @@ def acquire_repo_lock(repo_key: str) -> asyncio.Lock:
 
 
 def _extract_issue_id_from_text(text: str) -> str:
-    """从文本中提取 Issue/PR 编号（支持 #44、/issues/42、/pulls/26、/merge_requests/3）"""
+    """从文本中提取 Issue 编号：只认 ``/issues/N`` 链接。
+
+    裸 ``#N`` 无法区分同号 PR/Issue，``/pulls/N`` 与 ``/merge_requests/N`` 属 PR
+    编号空间——未知即不归属，不再默认按 Issue 取号。
+    """
     if not text:
         return ""
     import re
-    # 优先匹配 GitCode 链接格式
-    m = re.search(r'/(?:issues|pulls|merge_requests)/(\d+)', text)
-    if m:
-        return f"#{m.group(1)}"
-    # 其次匹配 #数字（但不能是 0）
-    m = re.search(r'#(\d+)', text)
+    m = re.search(r'/issues/(\d+)', text)
     if m and m.group(1) != "0":
         return f"#{m.group(1)}"
     return ""
@@ -162,7 +161,7 @@ def _extract_entity_type_from_text(text: str) -> str:
     """从文本中提取实体类型（issue vs pull_request）。
 
     根据 URL 路径区分：/issues/N → "issue"，/pulls/N 或 /merge_requests/N → "pull_request"。
-    仅 #N 格式（无 URL 路径）返回 ""（未知，默认按 issue 处理）。
+    仅 #N 格式（无 URL 路径）返回 ""（未知，不归属任何实体）。
     """
     if not text:
         return ""
@@ -344,6 +343,46 @@ def find_event_by_seq(repo_key: str, seq: int) -> dict | None:
     except Exception as e:
         log.warning(f"find_event_by_seq failed seq={seq}: {e}")
         return None
+
+
+def read_event_failure(repo_key: str, seq: int) -> dict:
+    """Issue #7247：按 seq 读取事件的失败终态与结构化 failure_info。
+
+    A2A 派发异常分支需要在响应里回显已落库事件的 seq 与 failure_info；
+    事件写入由 `_fail_event` 完成，这里只读回，不改任何状态。老库可能没有
+    failure_info 列（Issue #3433 前），此时只返回 status/result。
+    """
+    if not repo_key or not seq:
+        return {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            _has_fi = _events_column_exists(c, "failure_info")
+            _has_node = _events_column_exists(c, "failed_node")
+            _cols = ("status, result"
+                     + (", failure_info" if _has_fi else "")
+                     + (", failed_node" if _has_node else ""))
+            c.execute(
+                f"SELECT {_cols} FROM events WHERE repo_key=? AND seq=? LIMIT 1",
+                (repo_key, int(seq)))
+            row = c.fetchone()
+        if not row:
+            return {}
+        info = {}
+        _idx = 2
+        if _has_fi and len(row) > _idx and row[_idx]:
+            try:
+                info = parse_failure_info(row[_idx]) or {}
+            except Exception as _pe:
+                log.warning(f"read_event_failure parse failed seq={seq}: {_pe}")
+        _idx += 1 if _has_fi else 0
+        _failed_node = (row[_idx] if _has_node and len(row) > _idx else "") or ""
+        return {"status": row[0] or "", "result": row[1] or "",
+                "failed_node": str(_failed_node),
+                "failure_info": info if isinstance(info, dict) else {}}
+    except Exception as e:
+        log.warning(f"read_event_failure failed seq={seq}: {e}")
+        return {}
 
 
 def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "") -> bool:
@@ -5165,6 +5204,25 @@ def purge_stale_pr_review_dedupe_keys(window_seconds: int = 0) -> int:
         return 0
 
 
+def register_pr_review_dedupe_keys(repo_key: str, payload: dict,
+                                   event_seq: int) -> bool:
+    """公开写入口：把 PR 审查去重键登记进账本表（Issue #7083，CS1-20）。
+
+    自身管理 ``db_lock`` 与事务，调用方不再需要直接操作私有函数与连接对象。
+    返回 True 表示写入成功（或 payload 无键的 no-op），False 表示写入失败。
+    """
+    if not event_seq or not isinstance(payload, dict):
+        return True
+    try:
+        with db_lock:
+            c = db.cursor()
+            _register_pr_review_dedupe_keys(c, repo_key, payload, int(event_seq))
+            db.commit()
+        return True
+    except Exception as e:  # noqa: BLE001 - 账本故障 fail-open
+        log.warning(f"register_pr_review_dedupe_keys failed repo={repo_key} "
+                    f"seq={event_seq}: {e}")
+        return False
 
 
 # ===== Issue #4366：events.agent_logs append-only 子表（写侧）=====

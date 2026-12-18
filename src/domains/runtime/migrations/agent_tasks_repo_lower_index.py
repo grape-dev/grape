@@ -1,4 +1,4 @@
-"""agent_tasks 的 LOWER(repo_key) 认领索引（迁移 202612170005，Issue #7246）。
+"""agent_tasks 的 LOWER(repo_key) 认领索引（迁移 202612170008，Issue #7246）。
 
 认领 SQL 在 SQLite 上以 ``LOWER(t.repo_key) IN (...)`` 与 Python 判官统一大小写口径；
 MySQL 按 ``*_ci`` collation 已是大小写不敏感，认领谓词用原列 ``t.repo_key``（见
@@ -85,7 +85,7 @@ def ensure_agent_tasks_repo_lower_index() -> None:
                     db.rollback()
                     raise
         db.commit()
-    log.info(f"202612170005 {INDEX_NAME} 已在 owner 域（runtime）就位")
+    log.info(f"202612170008 {INDEX_NAME} 已在 owner 域（runtime）就位")
 
 
 def verify_agent_tasks_repo_lower_index() -> None:
@@ -102,7 +102,7 @@ def verify_agent_tasks_repo_lower_index() -> None:
 
 
 MIGRATION = {
-    "version": "202612170005",
+    "version": "202612170008",
     "name": "issue7246-agent-tasks-repo-lower-index",
     "kind": "safe",
     "fn": ensure_agent_tasks_repo_lower_index,

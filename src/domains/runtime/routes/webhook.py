@@ -2557,19 +2557,24 @@ def _a2a_close_skip_enum(content: dict, *, path: str = "") -> bool:
 
 def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
                                    source_seq: int = 0, skipped_nodes=None,
-                                   qa_gate: dict | None = None) -> dict:
+                                   qa_gate: dict | None = None,
+                                   repo_key: str = "") -> dict:
     """Issue #1691：成功派发响应补 `event`（seq/status/agent/issue_id）。
 
-    与幂等/排队响应口径一致，CLI 可直接读取下游派发状态，无需再猜 seq=0/ok 的语义。
+    与幂等/排队响应口径一致，CLI 可直接读取下游派发状态。
     门槛以派发结果自身的 `seq>0` 为准：`run_a2a_dispatch` 在 auto-select 无引擎 /
-    异常时会先 `_fail_event(seq)` 把已建事件置 failed，再返回 `{"status":"ok","seq":0}`，
-    此时不得补 `event.status=running`，须保持与事件库真实状态一致。
+    异常时会先 `_fail_event(seq)` 把已建事件置 failed，再返回 `failed + seq`；
+    这类结果不得补 `event.status=running`，须保持与事件库真实状态一致。
 
     Issue #2792：`skipped_nodes` 非空时回传，调用方/前端无需再回查事件 payload；
     空集合不落键（与 payload 口径一致）。
 
     Issue #6871：`run_a2a_dispatch` 直传的 `skipped` 同样落在封闭枚举内；未登记取值
     收口为失败并改以 HTTP 500 返回，不随 dict 的 200 静默外放。
+
+    Issue #7247：``status=failed`` 且 seq>0（事件已创建）时回显 ``event_seq`` 与
+    已落库 ``failure_info``，``event`` 取真实 failed 终态；seq=0 才标
+    ``dispatch_outcome=not_dispatched``。
     """
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
         REASON_VERDICT_MUSTFIX_UNRESOLVED,
@@ -2580,6 +2585,41 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
             return JSONResponse(status_code=500, content=result)
         result.setdefault("handoff_result", _handoff_result_of(
             result.get("status"), result.get("seq"), bool(result.get("skipped"))))
+        # Issue #7247：派发异常分支保留已创建事件，回显 event_seq + failure_info，
+        # 并显式区分「已创建但派发失败」与「未创建/被拒」两态。事件对象在异常
+        # 分支被丢弃时调用方只能看到 seq=0，会把已落库的 failed 事件误判为未派发。
+        _dispatch_status = str(result.get("status") or "").strip().lower()
+        try:
+            _dispatch_seq = int(result.get("seq") or 0)
+        except (TypeError, ValueError):
+            _dispatch_seq = 0
+        if _dispatch_status == "failed":
+            if _dispatch_seq > 0:
+                _dispatch_row = {}
+                if repo_key:
+                    from src.api.event_store import read_event_failure
+                    _dispatch_row = read_event_failure(repo_key, _dispatch_seq)
+                _dispatch_fi = (_dispatch_row.get("failure_info")
+                                if isinstance(_dispatch_row, dict) else {})
+                _dispatch_node = str((_dispatch_row or {}).get("failed_node") or "").strip()
+                result.setdefault("event_seq", _dispatch_seq)
+                if isinstance(_dispatch_fi, dict) and _dispatch_fi:
+                    _dispatch_fi = dict(_dispatch_fi)
+                    if _dispatch_node:
+                        _dispatch_fi.setdefault("failed_node", _dispatch_node)
+                    result.setdefault("failure_info", _dispatch_fi)
+                    _dispatch_cmd = str(_dispatch_fi.get("suggested_command") or "").strip()
+                    if _dispatch_cmd:
+                        result.setdefault("suggested_command", _dispatch_cmd)
+                if _dispatch_node:
+                    result.setdefault("failed_node", _dispatch_node)
+                result.setdefault("dispatch_outcome", "dispatched_failed")
+                result.setdefault("event", _a2a_event_payload(
+                    _dispatch_seq,
+                    str((_dispatch_row or {}).get("status") or "failed"),
+                    agent_name, f"#{issue_number}" if issue_number else ""))
+            else:
+                result.setdefault("dispatch_outcome", "not_dispatched")
         _skipped = [str(n).strip() for n in (skipped_nodes or []) if str(n).strip()]
         if _skipped:
             result.setdefault("skipped_nodes", _skipped)

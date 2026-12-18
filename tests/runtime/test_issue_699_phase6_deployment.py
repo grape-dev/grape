@@ -190,9 +190,10 @@ class TestTC62ClusterMode:
     def test_single_profile_content(self):
         conf = _read("configs/profiles/single.conf")
         for key in ("GRAPE_MODE=single", "DEVOPS_DB_BACKEND=sqlite",
-                    "GRAPE_SCHEMA_MODE=1", "DEVOPS_SQLITE_WAL=1",
-                    "DEVOPS_SQLITE_BUSY_TIMEOUT_MS=5000"):
+                    "DEVOPS_SQLITE_WAL=1", "DEVOPS_SQLITE_BUSY_TIMEOUT_MS=5000"):
             assert key in conf, key
+        # 单机 SQLite 不设 GRAPE_SCHEMA_MODE，交给后端默认（关闭前缀）
+        assert "GRAPE_SCHEMA_MODE=1" not in conf
 
 
 # ===========================================================================

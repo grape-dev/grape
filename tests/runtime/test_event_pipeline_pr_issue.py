@@ -71,11 +71,12 @@ class TestPriorityOrder:
                                issues=[{"number": 274}])
         assert resolve_pr_issue_id(p) == "#282"
 
-    def test_title_beats_issues_max(self):
+    def test_title_and_issues_conflict_returns_empty(self):
+        """标题 #300 与 issues 列表 [#274,#282] 互相冲突 → fail-closed 返回空"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="fix #300", branch="feat/x",
                                issues=[{"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#300"
+        assert resolve_pr_issue_id(p) == ""
 
     def test_no_signal_returns_empty(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
@@ -307,6 +308,22 @@ class TestLinkedIssuesEndpointFallback:
         self._patch_client(monkeypatch, [])
         assert resolve_pr_issue_id(self._payload(), api_token="tok",
                                    repo_key="gitcode:o/r") == ""
+
+    def test_api_branch_wins_when_linked_endpoint_raises(self, monkeypatch):
+        """PR 详情 head.ref 命中 issue-N 时，关联端点异常不得吞掉分支号（Issue #7145）"""
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+
+        class _Client:
+            def get_pr(self, _n):
+                return {"title": "update skill", "head": {"ref": "feat/issue-282"}}
+
+            def pr_linked_issues(self, _n):
+                raise RuntimeError("endpoint missing")
+
+        monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                            lambda repo_key, token="": _Client())
+        assert resolve_pr_issue_id(self._payload(), api_token="tok",
+                                   repo_key="gitcode:o/r") == "#282"
 
 
 # ===== 9. 路由复用已解析的关联 Issue（PR 更新唤醒绑定流水线）=====

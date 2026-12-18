@@ -97,8 +97,8 @@ class TestResolvePrIssueIdSelfRef:
         result = resolve_pr_issue_id(payload)
         assert result == ""
 
-    def test_pr_title_with_hash_not_self_ref(self):
-        """PR title 含 #224（自身编号）但无 URL 路径 → 无法判定类型，仍采用（向后兼容）"""
+    def test_pr_title_hash_self_number_not_linked(self):
+        """PR title 含 #224（自身编号）→ 不关联同号 Issue（Issue #7145）"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         payload = {
             "object_attributes": {
@@ -108,10 +108,10 @@ class TestResolvePrIssueIdSelfRef:
             },
         }
         result = resolve_pr_issue_id(payload)
-        assert result == "#224"
+        assert result == ""
 
-    def test_pr_title_with_pull_url_different_num_resolves(self):
-        """PR title 含 /pulls/300（非自身编号）→ 不跳过（可能关联其他 PR）"""
+    def test_pr_title_with_pull_url_different_num_not_issue_link(self):
+        """PR title 含 /pulls/300 → 属 PR 编号空间，不关联 Issue"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         payload = {
             "object_attributes": {
@@ -121,7 +121,7 @@ class TestResolvePrIssueIdSelfRef:
             },
         }
         result = resolve_pr_issue_id(payload)
-        assert result == "#300"
+        assert result == ""
 
     def test_pr_with_linked_issues_list_not_evidence(self):
         """Issue #6944：payload.issues 混有正文背景引用，单一候选也不采用"""

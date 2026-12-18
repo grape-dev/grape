@@ -7,7 +7,7 @@
 #   grape-insight-server Insight :38083（可观测性 / 仪表盘）
 # 外加 nginx 容器按路径分流（nginx-grape-compose.conf）。
 #
-# 单机模式默认（SQLite + 表前缀，grape-data 卷共享）；
+# 单机模式默认（SQLite，裸表名，grape-data 卷共享）；
 # 集群模式把 DEVOPS_DB_BACKEND=mysql + DEVOPS_DB_* 写入 .env 后 up。
 #
 # 跨进程共享的文件必须落在同一个命名卷上（容器之间不共享可写层）：
@@ -34,7 +34,8 @@ services:
       - GRAPE_PROCESS_ROLE=server
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
@@ -75,7 +76,8 @@ services:
       - GRAPE_PROCESS_ROLE=event
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
@@ -109,7 +111,8 @@ services:
       - GRAPE_PROCESS_ROLE=worker
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
@@ -149,7 +152,8 @@ services:
       - GRAPE_PROCESS_ROLE=insight
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false

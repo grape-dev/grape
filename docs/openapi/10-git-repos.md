@@ -512,6 +512,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >
 > **Issue #7048（未同步标记与回源提示）**：head.sha **未**刷新时（分支缺失、tip 查询异常或无法解析）附加 `not_resynced=true` 与 `resync_hint`（提示核对分支或调用 `pulls refresh`）；成功按远端 tip 重解析时只以 `head_sha_refreshed=true` 表达，不置 `not_resynced`——两个标记互斥，消费方可据 `head_sha_refreshed` 判定「已回源」、据 `not_resynced` 判定「需回源」。
 >
+> **Issue #7255（缓存快照不得冒充远端 tip）**：`head_sha_source` 对可解析路径取二态——`remote_branch_tip`（来自 push 记录或实时 branches/commits 读取，可刷新 `head.sha`）与 `provider_snapshot_stale`（仅取到读侧缓存快照）。缓存快照与记录 `head.sha` 相等也不证明它就是远端 tip（两者可能一起落后分支），本接口仍会先回源实时分支：实时可用则按真实 tip 重解析；实时不可得时**保留记录 `head.sha`、不覆盖**，并附加 `head_sha_source=provider_snapshot_stale`、`head_stale_reason=provider_snapshot_stale`、`recorded_head_sha`、`remote_head_sha`（快照值）与 `not_resynced=true`。此时 `stale.head_stale_reason` 同样为 `provider_snapshot_stale`。若远端 tip 根本无法解析（详情不可取/查询异常），`head_sha_source` 与 `head_stale_reason` 取 `head_tip_unresolved`——既非实时 tip 也无缓存快照，不误标为 `provider_snapshot_stale`。
+>
 > `merge_readiness` 在 head.sha 重解析**之后**计算（不再基于旧快照）。provider 的 `mergeable`/`can_merge_check` 是平台内部字段、本地无法凭空重算：识别到 head 已重建后会重新读取一次 PR 详情，若 provider 已按新 tip 重解析（返回 head.sha == 远端 tip）则采纳其 `mergeable` 等字段并标记 `mergeable_source=provider_refreshed`；仍冻结旧快照时保留原值并标记 `mergeable_source=provider_snapshot_stale`（`stale` 块已显式告警，可改用 `pulls refresh`）。
 
 ### POST /api/git-repo/{owner}/{repo}/pulls/{number}/refresh
@@ -551,7 +553,30 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | `merge_method` | string | 否 | 合并方式：`merge` / `squash` / `rebase`；缺省不传（上游默认 merge） |
 | `title` | string | 否 | 自定义合并提交标题，空值不透传 |
 
-**返回（200）**：`{"merged": true, "sha": "..."}`。
+**返回（200）**：`{"merged": true, "sha": "...", "landed_sha": "...", "head_sha_at_merge": "...", "recorded_head_sha": "...", "source_branch_tip_sha": "...", "landed_sha_status": "...", "landed_sha_mismatch": false, "landed_sha_reason": "..."}`。
+
+> **Issue #7171（landed_sha 口径）**：`landed_sha` 是**实际落树/合并的 sha**（等同上游返回的 `sha`），与
+> PR 对象记录的 `head.sha` 分开回传。合入发起时本接口重读源分支 tip 作为落树基准
+> （`source_branch_tip_sha`），`recorded_head_sha` 为 PR 对象记录的 head；两者不一致时
+> `source_snapshot_mismatch=true` 并记录 `source_snapshot_reason=head_snapshot_stale`。
+> 合入后按 `landed_sha` 与合入时刻 head（`head_sha_at_merge`）核对：sha 相同为 `matched`；
+> 提交图能判定 landed 包含 head（或两者提交树相同）为内容一致（`tree_matched`）；
+> landed 是 head 的祖先（落树是更旧快照）为 `mismatch`（`landed_sha_mismatch=true`，写合入
+> 日志并告警）；提交树不同不单独判 `mismatch`（merge/squash/rebase 落树建立在前进的 base
+> 上，tree 天然不同），无法判定为 `unverified`。提交图关系取自 compare：GitHub 用
+> `ahead_by`/`behind_by`/`status`，GitCode 只有 `merge_base_commit`，按其与两个 sha 的等值
+> 派生。合入日志按真实结论落 `alarmed`/`unverified`/`unknown`/`passed`，**未判定不记
+> `passed`**。
+> **`GRAPE_MERGE_LANDED_SHA_MODE=block`** 时，发起快照失配或源分支 tip 不可解析直接 409
+> （`gate.phase=pre_merge_landed_sha`），默认 `alarm` 只告警并继续；post-merge 的 `mismatch`
+> 无法回滚合入，只显式告警与回传。
+> 跨仓（fork）PR 按 `head.repo` 解析源分支 tip，不落到 base 仓同名分支。
+> **下游须以 `landed_sha` 为核对对象：PR 对象的 `head.sha` 不等于已合入内容**，审查、看板、
+> 审计、门禁不能用 `head.sha` 代替已合入内容。
+> 落树 sha 的来源随 provider 而异：合入响应同步返回 `sha`；PR 详情与合入事件仅在 provider
+> 显式给出 `merge_commit_sha`/`squash_commit_sha`（含对象形态）时回填 `landed_sha`。GitCode
+> 的已合并 PR 详情这些字段为空（实测 `merge_commit_sha=null`、`sha=null`），此时详情不追加
+> `landed_sha`、事件按 `unknown`/`unverified` 处理，**不伪造落树 sha**。
 
 **错误（Issue #558 透传语义）**：上游平台拒绝合并（如 PR 不可自动合并返回 405）时，本接口**透传上游真实状态码与完整错误 message**（如 405/409，`detail.message` 为上游原文，不截断）；仅代理自身异常（超时/连接失败）返回 502。
 
@@ -573,7 +598,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >
 > **Issue #750（单次解析保证）**：`.patch.diff` **恒为裸 diff 文本字符串**（非 JSON 字符串）。平台侧的双重 JSON 编码（patch 字段本身为 `"{\"diff\":\"...\"}"` 字符串）已在代理层 `list_pull_files` 出参归一化中内层解码；裸 diff 字符串按 `{"diff": <raw>}` 包裹。下游**单次** `json.loads(输出)[i]["patch"]["diff"]` 即可直接取到 diff 文本，无需二次解析。
 >
-> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为 Issue #6022 的 `{files, _pagination}` 信封（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。
+> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为 Issue #6022 的 `{files, _pagination}` 信封（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing|provider_snapshot_stale`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。`provider_snapshot_stale` 表示只取到缓存快照（Issue #7255），不重取 diff。
 
 ---
 

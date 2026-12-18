@@ -1,7 +1,7 @@
 """数据库初始化:新增 events,agent_sessions,配置表 + JSON 种子数据导入"""
 import hashlib
 import inspect
-import json, os, threading, uuid
+import json, os, re, threading, uuid
 import time as _time_mod
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -814,8 +814,110 @@ _SEED_FILES = [
 ]
 
 
+# 启动期建索引失败台账（Issue #7226）：索引建不出来只 log.warning 时进程照常起、
+# 唯一约束/查询索引静默缺失。这里汇总供启动自检与 /readyz(degraded) 暴露。
+# key=物理表名.索引名（不同表同名索引不得互相覆盖）；value=(DDL, 错误文本)。
+_INDEX_CREATE_FAILURES: dict[str, tuple[str, str]] = {}
+
+
+def _index_name(ddl: str) -> str:
+    """从 ``CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name>`` 取索引名。"""
+    m = re.search(
+        r"(?i)\bINDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?(\w+)", str(ddl or ""))
+    return m.group(1) if m else ""
+
+
+def _index_table_physical(table: str) -> str:
+    """索引 DDL 表名对应的物理关系名。
+
+    schema 模式开启时按注册表映射（SQLite 前缀 mgmt_/rt_/ins_、MySQL schema.table）；
+    已带限定名（如 grape_mgmt.users）原样保留；模式关闭或未注册表名返回裸名。
+    """
+    if not table:
+        return ""
+    try:
+        from src.kernel import db as _kdb
+        if not _kdb.schema_mode_enabled():
+            return table
+        if "." in table:
+            return table
+        schema = _kdb.TABLE_REGISTRY.get(table)
+        if schema:
+            return _kdb.table(schema, table)
+        return table
+    except Exception:  # noqa: BLE001 - 映射失败按裸名处理
+        return table
+
+
+def _split_relation(relation: str) -> tuple[str, str]:
+    """把 ``schema.table`` 拆成 (schema, table)；无 schema 返回 ("", relation)。"""
+    if "." in relation:
+        schema, _, name = relation.partition(".")
+        return schema, name
+    return "", relation
+
+
+def _relation_index_present(c, relation: str, index_name: str) -> bool:
+    """按物理关系名探索引是否存在（MySQL 跨 schema 用限定 schema 探）。"""
+    schema, name = _split_relation(relation)
+    if _mysql_backend() and schema:
+        row = c.execute(
+            "SELECT 1 FROM information_schema.statistics "
+            "WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME=? LIMIT 1",
+            (schema, name, index_name)).fetchone()
+        return bool(row)
+    return _index_present(c, name, index_name)
+
+
+def _relation_base_table_present(c, relation: str) -> bool:
+    """按物理关系名探基表是否存在（MySQL 跨 schema 用限定 schema 探）。"""
+    schema, name = _split_relation(relation)
+    if _mysql_backend() and schema:
+        return bool(c.execute(
+            "SELECT COUNT(*) FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'",
+            (schema, name)).fetchone()[0])
+    return _base_table_present(c, name)
+
+
+def _record_index_failure(ddl: str, err: Exception) -> None:
+    table = _index_table_physical(_index_table(ddl))
+    name = _index_name(ddl) or str(ddl or "").strip()[:60]
+    key = f"{table}.{name}" if table else name
+    _INDEX_CREATE_FAILURES[key] = (str(ddl or ""), str(err or ""))
+
+
+def index_create_failures() -> list[str]:
+    """本进程启动期建索引失败清单（表名.索引名，排序；供自检/readyz 读取）。"""
+    return sorted(_INDEX_CREATE_FAILURES)
+
+
+def _finalize_index_failures() -> None:
+    """剔除后续迁移已补建、或目标表已不存在的失败项。
+
+    老轨 `_create_indexes` 先于注册式迁移执行时，可能对尚未补列/已废弃的表建索引失败，
+    同一次启动后续步骤又会补建成功（Issue #646 engine_uid 列即此形态）。只保留
+    真正仍缺失、且目标表存在的索引，避免干净首启误报 degraded。探针用物理关系名，
+    前缀模式与 MySQL 跨 schema 才不会误判「表不存在」把真实失败项 pop 掉。
+    """
+    if not _INDEX_CREATE_FAILURES:
+        return
+    try:
+        with db_lock:
+            c = db.cursor()
+            for key, (ddl, _err) in list(_INDEX_CREATE_FAILURES.items()):
+                relation = _index_table_physical(_index_table(ddl))
+                index_name = _index_name(ddl)
+                if _relation_index_present(c, relation, index_name) or (
+                        relation and not _relation_base_table_present(c, relation)):
+                    _INDEX_CREATE_FAILURES.pop(key, None)
+    except Exception as e:  # noqa: BLE001 - 查询失败保持原清单（宁可多看）
+        log.warning(f"index failure finalize skipped: {e}")
+
+
 def _create_tables():
     """幂等创建新表"""
+    _INDEX_CREATE_FAILURES.clear()
     for name, ddl in _NEW_TABLES:
         if _owned_skip(name, "create table"):
             continue
@@ -975,6 +1077,7 @@ def _create_tables():
                 db.execute(idx_sql)
                 db.commit()
         except Exception as e:
+            _record_index_failure(idx_sql, e)
             log.warning(f"Create index failed: {e}")
 
     # Issue #3469 O：grape_accounts 的 email 唯一索引（新装库口径）。
@@ -1361,6 +1464,7 @@ def _create_indexes():
                 db.execute(idx)
                 db.commit()
         except Exception as e:
+            _record_index_failure(idx, e)
             log.warning(f"Create index failed: {e}")
 
     # idx_tasks_repo_issue 升级为唯一索引（防止 issue 表重复行）
@@ -5968,6 +6072,9 @@ def init_database():
     # 缺失时立刻可诊断（生产曾出现「代码已上线、runtime 库视图未建」→ 每次身份解析 1146）。
     # 失败不阻断启动（自检只负责可见性，修复交给迁移/部署脚本）。
     _check_identity_relations()
+    # Issue #7226：索引创建失败自检——原只 log.warning，进程能起但索引静默缺失。
+    _finalize_index_failures()
+    _check_index_creation()
 
 
 #: 启动自检覆盖的跨域身份关系（owner=mgmt；非 owner 库形态为跨域视图）。
@@ -6003,6 +6110,21 @@ def _check_identity_domain() -> str:
         return ""
 
 
+def _sqlite_schema_prefixed() -> bool:
+    """当前是否 SQLite + schema 前缀模式（决定物理表名是否带 mgmt_ 前缀）。"""
+    try:
+        from src.kernel.db import get_db_backend, schema_mode_enabled
+        return get_db_backend() != "mysql" and schema_mode_enabled()
+    except Exception:  # noqa: BLE001 - 判定失败按裸名处理（存量库零回归）
+        return False
+
+
+def _identity_physical_name(table: str) -> str:
+    """identity 关系的物理表名（前缀模式下 t_mgmt() 给出 mgmt_ 前缀名）。"""
+    from src.kernel.db import t_mgmt
+    return t_mgmt(table)
+
+
 def _check_identity_relations(relation_kind=None) -> list[str]:
     """启动期自检：当前库是否具备身份域关系（基表或跨域视图）。
 
@@ -6030,8 +6152,12 @@ def _check_identity_relations(relation_kind=None) -> list[str]:
     try:
         with db_lock:
             c = db.cursor()
+            # SQLite 前缀模式（GRAPE_SCHEMA_MODE=1）下物理名带 mgmt_ 前缀，探针必须用物理名；
+            # 否则空库首启会误报 identity relation missing。MySQL 物理名不带前缀，保持裸名。
+            _prefix_probe = _sqlite_schema_prefixed()
             for _table in _IDENTITY_RELATIONS:
-                if probe(c, _table) is None:
+                _probe = _identity_physical_name(_table) if _prefix_probe else _table
+                if probe(c, _probe) is None:
                     missing.append(_table)
     except Exception as _e:
         log.warning(f"schema self-check (identity relations) skipped: {_e}")
@@ -6047,6 +6173,22 @@ def _check_identity_relations(relation_kind=None) -> list[str]:
                  _db_label or "current", _IDENTITY_DOMAIN, _domain_route or "unavailable",
                  ",".join(_IDENTITY_RELATIONS))
     return missing
+
+
+def _check_index_creation() -> list[str]:
+    """启动期自检：本进程启动轨里建索引失败的清单。
+
+    Issue #7226：`Create index failed` 只打 WARNING 时，唯一/查询索引缺失没有可 grep 的
+    启动信号。这里把失败索引名汇总成一条 ERROR（含修复提示），并与 /readyz 的 degraded
+    共用同一份台账；不阻断启动（索引可能由后续迁移补建）。
+    """
+    failed = index_create_failures()
+    if failed:
+        log.error(
+            "schema self-check: %d startup index(es) failed to create: %s; "
+            "remediation: 按同进程 'Create index failed' 日志定位 SQL 并手工重建缺失索引",
+            len(failed), ",".join(failed))
+    return failed
 
 
 def _migrate_event_status_pending():
@@ -14792,6 +14934,24 @@ register_migration(
     domains=("runtime",),
     fn=_fn_agent_tasks_repo_issue_index,
     post_check=_post_agent_tasks_repo_issue_index,
+)
+
+# ===== Issue #7246：agent_tasks 的 LOWER(repo_key) 认领索引（202612170008）=====
+# 认领 SQL 以 LOWER(t.repo_key) 与折叠候选比较；idx_agent_tasks_repo_status 以
+# 原始 repo_key 建键、不服务该表达式过滤，补 (runtime_id, LOWER(repo_key), status)
+# 表达式索引让优化器按候选仓库 + queued 精确定位，避免退化为按 (runtime_id, status)
+# 扫描全部 queued 行。
+from src.domains.runtime.migrations.agent_tasks_repo_lower_index import (  # noqa: E402
+    ensure_agent_tasks_repo_lower_index as _fn_agent_tasks_repo_lower_index,
+    verify_agent_tasks_repo_lower_index as _post_agent_tasks_repo_lower_index,
+)
+register_migration(
+    version="202612170008",
+    name="issue7246-agent-tasks-repo-lower-index",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_repo_lower_index,
+    post_check=_post_agent_tasks_repo_lower_index,
 )
 
 # ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040001）=====

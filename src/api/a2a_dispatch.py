@@ -307,6 +307,7 @@ def _dispatch_fail_diag(code: str, *, agent_name: str = "", node_id: str = "",
         "ref_seq": int(ref_seq or 0),
         "retryable": bool(retryable),
         "suggested_action": suggested_action or "确认目标引擎在线后使用同一 payload 重试",
+        "manual_redispatch_required": True,
     }
 
 
@@ -904,6 +905,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         log.warning(f"A2A sha authority: base resolvers unavailable seq={seq}: {_rb_e}")
         _open_pr_base = None
         _default_branch = None
+    # Issue #7255：revalidate 按实时分支 tip 刷新过锚点时，以它为交付 head 权威来源，
+    # 覆盖可能滞后的 provider 详情（#5204），避免按旧 head 派发/出报告。
+    from src.domains.runtime.pipeline.event_pipeline import PR_REVIEW_ANCHOR_SHA_FIELD
+    _delivery_anchor = str((evt or {}).get(PR_REVIEW_ANCHOR_SHA_FIELD) or "").strip()
     try:
         from src.domains.runtime.engine.a2a_sha_authority import (
             build_sha_authority_payload,
@@ -917,7 +922,8 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             existing_base_ref=_existing_base_ref,
             issue_number=_issue_anchor,
             open_pr_resolver=_open_pr_base,
-            default_branch_resolver=_default_branch)
+            default_branch_resolver=_default_branch,
+            delivery_anchor_sha=_delivery_anchor)
     except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
         log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
@@ -1651,7 +1657,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             pass
         # a2a-input-validation-fix：派发失败必须如实告知调用方（原先返回 status=ok seq=0，
         # agent 误以为交办成功直接结束任务 → 死机）。失败语义走 failed + error 字段。
-        return {"status": "failed", "seq": 0, "agent": agent_name, "error": f"no available engine for agent '{agent_name}' (repo={repository}): 目标引擎不可用，任务未派发，请按失败降级流程处理"}
+        return {"status": "failed", "seq": int(seq or 0), "agent": agent_name, "error": f"no available engine for agent '{agent_name}' (repo={repository}): 目标引擎不可用，任务未派发，请按失败降级流程处理"}
     # Plugin 模式 + engine_id=0：非 direct 模式均走广播（queue_remote + auto）；仅 direct 走本机 direct
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
@@ -1825,7 +1831,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                             "启动本机直连引擎或改配 worker 引擎后，使用同一 payload 重试")))
                 except Exception:
                     pass
-                return {"status": "ok", "seq": 0, "agent": agent_name}
+                return {"status": "failed", "seq": int(seq or 0), "agent": agent_name}
         except Exception as _ae:
             log.warning(f"A2A: auto-select engine failed: {_ae}")
             # Issue #5418/#6586：引擎可达性探测异常按不可达排队（直投与 queue=true 同口径）。
@@ -1849,7 +1855,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                     "检查本机引擎注册与可达性后使用同一 payload 重试")))
             except Exception:
                 pass
-            return {"status": "ok", "seq": 0, "agent": agent_name}
+            return {"status": "failed", "seq": int(seq or 0), "agent": agent_name}
     kind = runtime_execution_kind(engine_id)
     if kind == EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
@@ -2282,8 +2288,8 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
     - ``status="failed"``：建事件或派发失败，``error`` 显式给出原因，事件已收口 failed。
 
     本路径固定 ``allow_queue=False``，但 ``run_a2a_dispatch`` 的准入限流仍会把事件
-    原地转 queued（不占用队列开关）；``{"status":"ok","seq":0}`` 是「已 _fail_event、
-    无任务」的失败约定，必须按 failed 返回，不能当作已派发。
+    原地转 queued（不占用队列开关）；无引擎/异常时 ``run_a2a_dispatch`` 已先
+    ``_fail_event`` 并返回 ``failed + seq``，必须按 failed 返回，不能当作已派发。
 
     clarify 的时间窗去重传 ``window_seconds=0``：上一轮 completed 落在默认 120s
     窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
@@ -2411,10 +2417,9 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
             _result_seq = int((result or {}).get("seq") or 0)
         except (TypeError, ValueError):
             _result_seq = 0
-        # Issue #6024 QA：run_a2a_dispatch 在 auto-select 无引擎/异常时先 _fail_event
-        # 再返回 {"status":"ok","seq":0}（无任务）；status=ok 不等于已派发，必须
-        # result.seq>0 才算真正派发，否则按 failed 返回，避免事件已 failed 却回
-        # ok:true/resumed:true 的静默失败。
+        # Issue #6024 QA：run_a2a_dispatch 无引擎/异常时先 _fail_event 再返回
+        # failed + seq；status=ok 也不等于已派发，必须 result.seq>0 才算真正派发，
+        # 否则按 failed 返回，避免事件已 failed 却回 ok:true/resumed:true 的静默失败。
         if _result_seq > 0:
             return _continuation_result(
                 "dispatched", event_seq=seq,

@@ -3125,34 +3125,54 @@ def get_repo_tree(owner: str, repo: str, ref: str = Query("", description="分�
     _tree_sha = _github_tree_sha(owner, repo, ref, user)
     return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/git/trees/{_tree_sha}", {"recursive": "1"}, p),
                     _repo_token(owner, repo, user, p))
-def _ref_to_tree_sha(p: str, owner: str, repo: str, ref: str, user: dict) -> str | None:
+def _tree_sha_from_commit(data) -> str:
+    """从 commits 列表/单条响应提取 `commit.tree.sha`；取不到返回空串。
+
+    GitCode/Gitee 列表与 GitHub 单条提交的树字段位置一致，统一在此解析，避免
+    ref 解析、提交树核对、GitHub 解析各留一份而漂移。
+    """
+    _c = None
+    if isinstance(data, list):
+        _c = data[0] if data else None
+    elif isinstance(data, dict):
+        _c = data
+    if not isinstance(_c, dict):
+        return ""
+    _tree = (_c.get("commit") or {}).get("tree") if isinstance(_c.get("commit"), dict) else None
+    if not isinstance(_tree, dict):
+        _tree = _c.get("tree")
+    if isinstance(_tree, dict):
+        return str(_tree.get("sha") or "").strip()
+    return ""
+
+
+def _ref_to_tree_sha(p: str, owner: str, repo: str, ref: str, user: dict,
+                     token: str = "", tree_only: bool = False) -> str | None:
     """ref 解析为无斜杠的 tree/commit sha（git-repo-tree-slash-ref-design §3.1）。
 
     - GitCode：`/commits?sha={ref}`（query 参数形态，urlencode 免斜杠切分）→ commit 的
       `commit.tree.sha`；与 `_github_tree_sha` 同思路。
     - GitHub：复用 `_github_tree_sha`（本函数对 github provider 不额外发请求，直接委托；
       其失败兜底仍返回原 ref，由上游 git/trees 404 兜底）。
-    - Issue #734：GitCode 解析不到 commit（空列表/坏结构）→ 返回 None，调用方按
-      「ref 不存在 → 404」归一处理（不再保序降级返回原 ref）；上游错误（含 404）
-      按 #549 透传。
+    - `token` 已由调用方解析时直接复用（`_commit_tree_sha` 走此入口）；`tree_only`
+      为真时只返回 ``commit.tree.sha``，取不到即返回 None，不退回 commit sha。
+    - GitCode 解析不到 commit（空列表/坏结构）→ 返回 None，调用方按「ref 不存在 →
+      404」归一处理；上游错误（含 404）按 #549 透传。
     """
     if _tree_family(p) == "github_api":
-        return _github_tree_sha(owner, repo, ref, user)
+        return _github_tree_sha(owner, repo, ref, user, token=token,
+                                tree_only=tree_only)
     try:
         # GitCode: /commits?sha={ref}&per_page=1 → 首条 commit 的 commit.tree.sha
+        _tok = token or _repo_token(owner, repo, user, p)
         data = _vcs_req(p, "GET", _vcs_url(owner, repo, "/commits", {"sha": ref, "per_page": 1}, p),
-                        _repo_token(owner, repo, user, p))
-        _c = None
-        if isinstance(data, list):
-            _c = data[0] if data else None
-        elif isinstance(data, dict):
-            _c = data
-        if _c is not None:
-            _tree = (_c.get("commit") or {}).get("tree") or {}
-            if isinstance(_tree, dict) and _tree.get("sha"):
-                return _tree["sha"]
-            if _c.get("sha"):
-                return _c["sha"]
+                        _tok)
+        _tree = _tree_sha_from_commit(data)
+        if _tree:
+            return _tree
+        _c = data[0] if isinstance(data, list) and data else data if isinstance(data, dict) else None
+        if not tree_only and isinstance(_c, dict) and _c.get("sha"):
+            return _c["sha"]
         log.info(f"gitrepo_tree: ref not found via commits lookup: {ref}")
     except HTTPException:
         raise
@@ -3161,25 +3181,105 @@ def _ref_to_tree_sha(p: str, owner: str, repo: str, ref: str, user: dict) -> str
     return None
 
 
-def _github_tree_sha(owner: str, repo: str, ref: str, user: dict) -> str:
+def _commit_tree_sha(p: str, owner: str, repo: str, sha: str, token: str) -> str:
+    """读取提交的 tree sha（Issue #7171 落树核对用）；不可读返回空串。
+
+    支持按 commit 路径读树的 provider 由模块 `commit_tree_path` 能力位提供路径；
+    其余复用 `_ref_to_tree_sha`（按 `tree_only` 只认 tree，不退回 commit sha）。
+    取不到 tree 返回空串，由调用方按 ``unverified`` 显式处理，绝不拿空值当一致。
+    """
+    sha = str(sha or "").strip()
+    if not sha:
+        return ""
+    try:
+        _mod = _provider_module(p)
+        _commit_path = getattr(_mod, "commit_tree_path", None)
+        if callable(_commit_path):
+            data = _vcs_req(p, "GET", _vcs_url(owner, repo,
+                                               _commit_path(sha), None, p), token)
+            return _tree_sha_from_commit(data)
+        return _ref_to_tree_sha(p, owner, repo, sha, None, token=token,
+                                tree_only=True) or ""
+    except Exception as e:  # noqa: BLE001 - 树读取失败不阻断合入，按 unverified 处理
+        log.warning(f"landed_sha: commit tree lookup failed {owner}/{repo}@{sha[:12]}: {e!r}")
+        return ""
+
+
+def _github_tree_sha(owner: str, repo: str, ref: str, user: dict,
+                     token: str = "", tree_only: bool = False) -> str:
     """GitHub：从 ref 解析 tree sha（GET commit 的 commit.tree.sha）。"""
     try:
+        _tok = token or _repo_token(owner, repo, user, "github")
         data = _vcs_req("github", "GET", _vcs_url(owner, repo, f"/commits/{ref}", {"per_page": 1}, "github"),
-                        _repo_token(owner, repo, user, "github"))
-        if isinstance(data, list) and data:
-            _c = data[0]
-        elif isinstance(data, dict):
-            _c = data
-        else:
-            raise ValueError("unexpected commits response")
-        # commit.tree.sha 或携带为 dict
-        _tree = _c.get("commit", {}).get("tree", {}) or _c.get("tree", {})
-        if isinstance(_tree, dict) and _tree.get("sha"):
-            return _tree["sha"]
+                        _tok)
+        _tree = _tree_sha_from_commit(data)
+        if _tree:
+            return _tree
     except Exception as e:
         log.warning(f"gitrepo_tree: resolve github tree sha failed: {e}")
+    if tree_only:
+        return ""
     # 兜底：tree sha 直接用 ref（GitHub /git/trees/{ref} 分支名也可，但 sha 更稳）
     return ref
+
+
+def _commit_relation(p: str, owner: str, repo: str, landed_sha: str, head_sha: str,
+                     token: str) -> str:
+    """landed/head 的提交图关系（落树核对用）。
+
+    优先用 compare 的 ``ahead_by``/``behind_by``/``status``（GitHub 提供）：head 领先
+    landed 说明 landed 是 head 的祖先（更旧快照），landed 领先 head 说明 landed 已含
+    head 的提交。GitCode 的 compare 只给 ``merge_base_commit``，据此派生：merge base
+    等于 landed 说明 landed 是 head 祖先，等于 head 说明 head 是 landed 祖先，否则
+    分叉。关系无法判定返回空串，调用方按 ``unverified`` 处理。
+    """
+    from src.kernel.landed_sha import (
+        RELATION_DIVERGED,
+        RELATION_HEAD_IN_LANDED,
+        RELATION_LANDED_IN_HEAD,
+    )
+    from src.kernel.sha_snapshot import same_commit
+
+    landed = str(landed_sha or "").strip()
+    head = str(head_sha or "").strip()
+    if not landed or not head:
+        return ""
+    try:
+        data = _vcs_req(p, "GET",
+                        _vcs_url(owner, repo, f"/compare/{landed}...{head}", None, p), token)
+    except Exception as e:  # noqa: BLE001 - 关系不可判定按 unverified 处理
+        log.warning(f"landed_sha: compare relation failed {owner}/{repo} "
+                    f"{landed[:12]}...{head[:12]}: {e!r}")
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    ahead, behind = data.get("ahead_by"), data.get("behind_by")
+    if isinstance(ahead, int) and isinstance(behind, int):
+        if ahead > 0 and behind == 0:
+            return RELATION_LANDED_IN_HEAD
+        if behind > 0 and ahead == 0:
+            return RELATION_HEAD_IN_LANDED
+        if ahead == 0 and behind == 0:
+            return ""
+        return RELATION_DIVERGED
+    status = str(data.get("status") or "").strip().lower()
+    if status == "ahead":
+        return RELATION_LANDED_IN_HEAD
+    if status == "behind":
+        return RELATION_HEAD_IN_LANDED
+    if status == "diverged":
+        return RELATION_DIVERGED
+    merge_base = data.get("merge_base_commit")
+    if isinstance(merge_base, dict):
+        merge_base = merge_base.get("sha") or merge_base.get("id")
+    merge_base = str(merge_base or "").strip()
+    if merge_base:
+        if same_commit(merge_base, landed):
+            return RELATION_LANDED_IN_HEAD
+        if same_commit(merge_base, head):
+            return RELATION_HEAD_IN_LANDED
+        return RELATION_DIVERGED
+    return ""
 
 
 def _norm_contents_path(path: str) -> str:
@@ -5258,17 +5358,18 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
         )
         _body = merge_report_section(
             _body, render_report_section(body.test_evidence, audience="pr"))
-    # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
-    # body 非空时，剥离代码块/行内反引号/引用块后提取 Issue 号（非语义语境的 #N
-    # 不再被自动关联捕获；显式 related_issue_nums 优先，不受过滤影响）。
+    # Issue #728/#7267：自动关联只采纳声明式引用（fixes/closes/关联 #N）。调用方未显式
+    # 传 related_issue_nums 时，正文顺带提及的 ``#N`` 只是背景；它一旦自动登记为
+    # inner_issue_nums，PR 事件会把它当成结构化关联误绑（Issue #7267：正文「原 PR #4078」
+    # 被返回为关联 Issue）。显式 related_issue_nums 优先，不受过滤影响。
+    from src.domains.runtime.vcs.issue_ref_filter import extract_declarative_issue_nums
+    _declarative_refs = extract_declarative_issue_nums(_body)
     if not related and _body:
-        from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
-        related = extract_related_issue_nums(_body)
+        related = list(_declarative_refs)
     # Issue #4951：关闭集合只采纳调用方的显式意愿——显式 related_issue_nums，或正文里
     # 声明式引用（Closes/Fixes/关联 #N）。正文顺带提及的 #N 只是关联背景，不进入关闭
     # 集合，避免「正文提一句 → 合入误关」。
-    from src.domains.runtime.vcs.issue_ref_filter import extract_declarative_issue_nums
-    _close_issues = _explicit_related or extract_declarative_issue_nums(_body)
+    _close_issues = _explicit_related or _declarative_refs
     # Issue #1739：关联 Issue 的同一流水线 qa 最新结论为 fail 时，不得因建 PR 自动关闭
     # Issue（GitCode close_related_issue 会在合入时关闭关联 Issue）——强制关闭开关为 false，
     # 并在 Issue 上标注 QA 失败原因与 PR，便于回流修复；门禁异常 fail-open 保持原行为。
@@ -5514,24 +5615,40 @@ def _branch_tip_single(owner: str, repo: str, ref: str, token: str, p: str, repo
     return {"exists": True, "sha": sha, "source": "branch"}
 
 
-def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
+def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str,
+                         use_cache: bool = True):
     """解析远端 head 分支 tip，返回 ``{"exists", "sha", "source"}``；无法判定返回 None。
 
     Issue #5204：优先采用 push 事件记录的权威 tip（provider 分支查询可能滞后于
     push 投递），其次按分支名精确查（`/branches/{ref}`），再其次查 branches 列表，
     最后按 commits?sha 兜底。fail-open：任何查询失败/不确定都返回 None，不误标 stale。
+
+    Issue #7255：``source`` 区分「权威 tip」（push/实时查询）与「缓存快照」（cache）。
+    push 事件记录的是被投递的新 tip，可视为权威；读侧 ``cached_branch_tip`` 只是上
+    一次读取的快照，可能落后分支，故单独标 ``cache``，由调用方以
+    ``provider_snapshot_stale`` 语义处理而不是冒充远端 tip。
+    ``use_cache=False`` 跳过缓存直接查实时分支（调用方在缓存与记录 head 冲突时用它确认）。
     """
     ref = str(ref or "").strip()
     if not ref:
         return None
     _rk = f"{p}:{owner}/{repo}"
-    try:
-        from src.domains.runtime.vcs.pr_resync import cached_branch_tip, push_tip
-        cached = push_tip(_rk, ref) or cached_branch_tip(_rk, ref)
-    except Exception:  # noqa: BLE001 - 缓存失败不影响主路径
-        cached = ""
-    if cached:
-        return {"exists": True, "sha": cached, "source": "cache"}
+    if use_cache:
+        try:
+            from src.domains.runtime.vcs.pr_resync import cached_branch_tip, push_tip
+            pushed = push_tip(_rk, ref)
+        except Exception:  # noqa: BLE001 - 缓存失败不影响主路径
+            pushed = ""
+        if pushed:
+            return {"exists": True, "sha": pushed, "source": "push"}
+        try:
+            from src.domains.runtime.vcs.pr_resync import (
+                SNAPSHOT_TIP_SOURCE, cached_branch_tip)
+            cached = cached_branch_tip(_rk, ref)
+        except Exception:  # noqa: BLE001 - 缓存失败不影响主路径
+            cached = ""
+        if cached:
+            return {"exists": True, "sha": cached, "source": SNAPSHOT_TIP_SOURCE}
     _one = _branch_tip_single(owner, repo, ref, token, p, _rk)
     if _one is not None:
         return _one
@@ -5582,6 +5699,18 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
     return None
 
 
+def _authoritative_branch_tip(owner: str, repo: str, ref: str,
+                              token: str, p: str):
+    """分支 tip 解析并强制回源实时值（Issue #5204/#7255：缓存快照不权威）。"""
+    from src.domains.runtime.vcs.pr_resync import SNAPSHOT_TIP_SOURCE
+    tip = _provider_branch_tip(owner, repo, ref, token, p)
+    if isinstance(tip, dict) and tip.get("source") == SNAPSHOT_TIP_SOURCE:
+        live = _provider_branch_tip(owner, repo, ref, token, p, use_cache=False)
+        if live is not None:
+            return live
+    return tip
+
+
 def _remember_branch_tip(repo_key: str, ref: str, sha: str) -> None:
     """写读侧分支 tip 缓存（失败静默，不影响主路径）。"""
     try:
@@ -5625,14 +5754,14 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
     if not head_ref:
         return None
     head_owner, head_name = _pull_head_repo(d, owner, repo)
-    tip = _provider_branch_tip(head_owner, head_name, head_ref, token, p)
+    tip = _authoritative_branch_tip(head_owner, head_name, head_ref, token, p)
     if tip is None:
         return {"head_ref": head_ref, "base_ref": _pull_base_ref(d),
                 "head_repo": f"{head_owner}/{head_name}",
                 "recorded_sha": recorded_sha, "remote_sha": "",
                 "branch_exists": True, "unknown": True, "stale": {}}
     stale = head_sync_fields(recorded_sha, tip.get("sha", ""), head_ref,
-                             bool(tip.get("exists")))
+                             bool(tip.get("exists")), tip.get("source", ""))
     ctx = {"head_ref": head_ref, "base_ref": _pull_base_ref(d),
            "head_repo": f"{head_owner}/{head_name}",
            "recorded_sha": recorded_sha, "remote_sha": str(tip.get("sha") or ""),
@@ -5644,6 +5773,52 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
     except Exception as _e:  # noqa: BLE001
         log.debug(f"pr_resync: cache pull context skipped: {_e}")
     return ctx
+
+
+def resolve_live_pr_head_tip(repo_key: str, pr_number, token: str = "") -> dict:
+    """按分支真实 tip 解析 PR head（Issue #7255 二次取号，与 pulls get 同口径）。
+
+    provider 的 PR 详情可能滞后于分支（#5204 场景：同名分支重建/force-push），不能
+    直接当作审查锚点。这里复用 ``_provider_branch_tip`` 的权威优先级——push 记录优先，
+    缓存快照强制回源实时分支，实时不可得才保留缓存。返回 ``{"sha","ref","source"}``；
+    分支 tip 无法解析时 ``sha`` 为空，由调用方 fail-open 保持原锚点。
+    """
+    out = {"sha": "", "ref": "", "source": ""}
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        p, owner, repo = parse_repo_key(repo_key)
+    except Exception as _e:  # noqa: BLE001 - 非法 repo_key 不阻断去重闸
+        log.warning(f"pr_resync: live head tip parse repo_key failed {repo_key}: {_e}")
+        return out
+    try:
+        n = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return out
+    if n <= 0:
+        return out
+    _token = token
+    if not _token:
+        try:
+            from src.domains.mgmt.public import get_gitcode_token
+            _token = get_gitcode_token(repo_key=repo_key) or ""
+        except Exception:  # noqa: BLE001 - 无内部 token 时仍尝试匿名查询
+            _token = ""
+    try:
+        detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{n}", None, p), _token)
+    except Exception as _e:  # noqa: BLE001 - 详情不可取不阻断（fail-open）
+        log.warning(f"pr_resync: live head tip pull detail failed {repo_key}#{n}: {_e}")
+        return out
+    if not isinstance(detail, dict):
+        return out
+    head_ref, _recorded_sha = _pull_head_value(detail)
+    if not head_ref:
+        return out
+    head_owner, head_name = _pull_head_repo(detail, owner, repo)
+    tip = _authoritative_branch_tip(head_owner, head_name, head_ref, _token, p)
+    if not isinstance(tip, dict) or not tip.get("exists"):
+        return out
+    return {"sha": str(tip.get("sha") or "").strip(), "ref": head_ref,
+            "source": str(tip.get("source") or "")}
 
 
 def _pull_compare(owner: str, repo: str, ctx: dict, token: str, p: str):
@@ -5679,6 +5854,18 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
     if isinstance(_detail, dict):
         # Issue #6022：缺统计时由 pulls files 回填（失败降级 null，不阻断 get 主流程）
         _detail = _backfill_pull_stats(_detail, owner, repo, number, user, p)
+        # Issue #7171：已合入的 PR 详情对外暴露 landed_sha 与 PR 记录 head 的对账结果，
+        # 与合入响应/事件同口径；未合入（无落树 sha）时不追加，避免无意义字段。
+        # 必须在 head 重同步之前取 head：重同步会把 head.sha 换成远端当前 tip，与
+        # 合入时刻 head 分叉，导致详情口径与合入响应/事件不一致。
+        try:
+            from src.kernel.landed_sha import event_landed_fields
+            _landed = event_landed_fields({"pull_request": _detail})
+            if _landed.get("landed_sha"):
+                _detail = {**_detail, **_landed}
+        except Exception as _le:  # noqa: BLE001 - 详情补充失败不影响取回
+            log.warning(f"Issue #7171 pulls get landed_sha enrich skipped "
+                        f"{owner}/{repo}#{number}: {_le}")
         # Issue #5204：**先**用远端 tip 重解析 head.sha，再算 merge_readiness——
         # 否则 merge_readiness 仍基于旧 head 快照（QA 指出的顺序缺陷）。
         try:
@@ -5688,7 +5875,8 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
             if _ctx and not _ctx.get("unknown"):
                 _detail = apply_head_sync(_detail, _ctx.get("remote_sha", ""),
                                           _ctx.get("head_ref", ""),
-                                          bool(_ctx.get("branch_exists")))
+                                          bool(_ctx.get("branch_exists")),
+                                          _ctx.get("source", ""))
                 if _detail.get("head_sha_refreshed"):
                     _detail = _refresh_mergeable_after_head_sync(
                         owner, repo, number, _token, p, _detail, _ctx)
@@ -5758,7 +5946,8 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
     if _ctx and not _ctx.get("unknown"):
         _detail = apply_head_sync(_detail, _ctx.get("remote_sha", ""),
                                   _ctx.get("head_ref", ""),
-                                  bool(_ctx.get("branch_exists")))
+                                  bool(_ctx.get("branch_exists")),
+                                  _ctx.get("source", ""))
         if _detail.get("head_sha_refreshed"):
             _detail = _refresh_mergeable_after_head_sync(
                 owner, repo, number, _token, p, _detail, _ctx)
@@ -5954,6 +6143,73 @@ def _pr_own_issue_num(pr_detail) -> int:
     _ref, _ = _pull_head_value(pr_detail)
     _m = _re.search(r"feat/issue-(\d+)", _ref or "")
     return int(_m.group(1)) if _m else 0
+
+
+def _pre_merge_landed_sha_gate(owner: str, repo: str, number: int, p: str,
+                               token: str, repo_key: str,
+                               pr_detail: dict | None = None) -> tuple[str, dict]:
+    """合入前 landed_sha 发起快照门禁（Issue #7171，CS1-01 抽出助手）。
+
+    重读源分支 tip 作为落树基准，与 PR 记录的 head.sha 比对：
+    - 一致 → 放行；
+    - 不一致 → 按 ``GRAPE_MERGE_LANDED_SHA_MODE`` 告警或 409 阻断；
+    - tip 不可解析 → block 模式阻断，alarm 模式告警。
+
+    返回 ``(head_at_merge_sha, snapshot_fields)`` 供 post-merge 对账复用。
+    """
+    from src.kernel.landed_sha import (
+        MODE_BLOCK,
+        evaluate_source_snapshot,
+        merge_landed_mode,
+        source_snapshot_fields,
+    )
+    from src.kernel.landed_sha_metrics import observe_source_snapshot
+    from src.api.merge_gate import record_gate_log
+
+    _head_ref, _recorded_head_sha = _pull_head_value(pr_detail or {})
+    _head_owner, _head_name = _pull_head_repo(pr_detail or {}, owner, repo)
+    _source_tip = (_authoritative_branch_tip(_head_owner, _head_name, _head_ref,
+                                             token, p)
+                   if _head_ref else None)
+    _source_tip_sha = str((_source_tip or {}).get("sha") or "")
+    _source_snapshot = evaluate_source_snapshot(
+        _recorded_head_sha, _source_tip_sha, _head_ref)
+    _head_at_merge_sha = str(_source_snapshot.get("basis") or _recorded_head_sha or "")
+    _landed_mode = merge_landed_mode()
+    _snapshot_fields = source_snapshot_fields(_source_snapshot)
+    _snapshot_mismatch = bool(_source_snapshot.get("mismatch"))
+    _snapshot_unresolved = bool(_source_snapshot.get("unknown"))
+    observe_source_snapshot(_snapshot_mismatch, _snapshot_unresolved)
+    if _snapshot_mismatch or (_landed_mode == MODE_BLOCK and _snapshot_unresolved):
+        _snapshot_decision = "blocked" if _landed_mode == MODE_BLOCK else "alarmed"
+        record_gate_log(repo_key, number, "pre_merge_landed_sha",
+                        _snapshot_decision, _snapshot_fields)
+        log.warning(f"Issue #7171 source snapshot {_snapshot_decision} "
+                    f"{owner}/{repo}#{number}: "
+                    f"recorded_head={(_recorded_head_sha or '-')[:12]} "
+                    f"source_tip={(_source_tip_sha or '-')[:12]} "
+                    f"reason={_source_snapshot.get('reason') or '-'} "
+                    f"mode={_landed_mode}")
+        if _landed_mode == MODE_BLOCK:
+            _snapshot_reason = _source_snapshot.get("reason") or ""
+            if _snapshot_unresolved:
+                _snapshot_msg = (
+                    f"merge blocked by landed-sha snapshot gate (Issue #7171): "
+                    f"无法解析源分支 tip（{(_source_tip_sha or '-')[:12]}），"
+                    f"不能确认落树基准，请确认分支存在/接口可用后重新发起")
+            else:
+                _snapshot_msg = (
+                    f"merge blocked by landed-sha snapshot gate (Issue #7171): "
+                    f"PR 记录的 head {(_recorded_head_sha or '-')[:12]} 与发起时刻"
+                    f"源分支 tip {(_source_tip_sha or '-')[:12]} 不一致；"
+                    f"落树可能不是当前 head 的内容，请核对/重推后用最新 tip 重新发起")
+            raise HTTPException(status_code=409, detail={
+                "code": 409,
+                "message": _snapshot_msg,
+                "gate": {"phase": "pre_merge_landed_sha",
+                         "reason": _snapshot_reason,
+                         **_snapshot_fields}})
+    return _head_at_merge_sha, _snapshot_fields
 
 
 def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
@@ -6268,7 +6524,7 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
 
 @router.put("/{owner}/{repo}/pulls/{number}/merge", operation_id="gitrepo_pulls_merge",
             summary="Merge pull request",
-            description="Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.")
+            description="Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.")
 def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = None,
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #558：merge_method/title 透传（空值过滤，缺省保持 body=None 存量行为）
@@ -6305,6 +6561,10 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     _base = (_pr_detail or {}).get("base") if isinstance(_pr_detail, dict) else None
     if isinstance(_base, dict):
         _base_info = {"ref": _base.get("ref") or "", "sha": _base.get("sha") or ""}
+    # Issue #7171：合入发起时重读源分支 tip 作为落树基准，不把 PR 对象记录的
+    # head.sha 当已合入内容。CS1-01：门禁逻辑抽出为 _pre_merge_landed_sha_gate。
+    _head_at_merge_sha, _snapshot_fields = _pre_merge_landed_sha_gate(
+        owner, repo, number, p, _token, _repo_key, pr_detail=_pr_detail)
     # Issue #1739：合入前 QA 结论门禁（统一入口见 ``_pre_merge_qa_gate``）。
     _pre_merge_qa_gate(owner, repo, number, p, _token, _repo_key,
                        pr_detail=_pr_detail, detail_loaded=True)
@@ -6385,6 +6645,53 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # 复扫永远与 pre_merge 同结果，检不出旁路）；命中告警+日志（合入已完成无法回滚，
     # 人工裁决），未命中记录 passed。fail-open 不影响返回。
     _merge_sha = resp.get("sha") or "" if isinstance(resp, dict) else ""
+    # Issue #7171：落树核对——实际合入 sha 与合入时刻 head 比对。提交图关系可判定时
+    # 以关系为准，关系定不了再读提交树作正向证据。合入已在上游完成、无法回滚，故偏差
+    # 显式告警并把真实 landed_sha 写入响应与合入日志，不允许静默分叉。
+    from src.kernel.landed_sha import (
+        RELATION_HEAD_IN_LANDED,
+        RELATION_LANDED_IN_HEAD,
+        STATUS_UNKNOWN,
+        STATUS_UNVERIFIED,
+        evaluate_landed,
+    )
+    from src.kernel.landed_sha_metrics import observe_landed_status
+
+    _landed_eval = evaluate_landed(str(_merge_sha or ""), _head_at_merge_sha)
+    _landed_tree_sha = ""
+    _head_tree_sha = ""
+    _landed_relation = ""
+    if _landed_eval.get("landed_sha_status") == STATUS_UNVERIFIED:
+        _landed_relation = _commit_relation(p, owner, repo, str(_merge_sha or ""),
+                                            _head_at_merge_sha, _token)
+        if _landed_relation not in (RELATION_HEAD_IN_LANDED, RELATION_LANDED_IN_HEAD):
+            _landed_tree_sha = _commit_tree_sha(p, owner, repo, str(_merge_sha or ""), _token)
+            _head_tree_sha = _commit_tree_sha(p, owner, repo, _head_at_merge_sha, _token)
+        _landed_eval = evaluate_landed(str(_merge_sha or ""), _head_at_merge_sha,
+                                       _landed_tree_sha, _head_tree_sha,
+                                       relation=_landed_relation)
+    _landed_fields = {**_landed_eval, **_snapshot_fields}
+    _landed_status = _landed_eval.get("landed_sha_status")
+    if _landed_eval.get("landed_sha_mismatch"):
+        _landed_decision = "alarmed"
+    elif _landed_status in (STATUS_UNVERIFIED, STATUS_UNKNOWN):
+        _landed_decision = _landed_status
+    else:
+        _landed_decision = "passed"
+    record_gate_log(_repo_key, number, "post_merge_landed_sha", _landed_decision,
+                    _landed_fields)
+    observe_landed_status(_landed_status or "", _landed_decision)
+    if _landed_eval.get("landed_sha_mismatch"):
+        log.warning(f"Issue #7171 landed_sha mismatch {owner}/{repo}#{number}: "
+                    f"landed={str(_merge_sha or '-')[:12]} "
+                    f"head_at_merge={(_head_at_merge_sha or '-')[:12]} "
+                    f"landed_tree={(_landed_tree_sha or '-')[:12]} "
+                    f"head_tree={(_head_tree_sha or '-')[:12]}")
+    elif _landed_eval.get("landed_sha_status") in (STATUS_UNVERIFIED, STATUS_UNKNOWN):
+        log.info(f"Issue #7171 landed_sha {_landed_eval.get('landed_sha_status')} "
+                 f"{owner}/{repo}#{number}: landed={str(_merge_sha or '-')[:12]} "
+                 f"head_at_merge={(_head_at_merge_sha or '-')[:12]} "
+                 f"reason={_landed_eval.get('landed_sha_reason')}")
     # Issue #6584：合入回执必须落一条可回读的终裁评论；落评论失败不得静默，
     # 在响应 verdict_comment 里带出失败阶段与原因（合入本身已成功，不回滚）。
     _reviewed_head = ""
@@ -6421,6 +6728,10 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
                         issue_number=str(number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (merge_pull) failed: {_e}")
+    # Issue #7171：响应恒携带 landed_sha 与合入时刻 head 对账字段（上游未返回 sha
+    # 时 landed_sha="" + status=unknown，显式 unresolved，不伪装成功）。
+    if isinstance(resp, dict):
+        resp = {**resp, **_landed_fields}
     return resp
 
 

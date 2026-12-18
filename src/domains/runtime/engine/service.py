@@ -5246,7 +5246,7 @@ def _claim_repo_key_expr(alias: str = "t") -> str:
 
     MySQL 文本列按 ``*_ci`` collation 比较，``LOWER()`` 既无收益又使
     ``idx_agent_tasks_repo_status (repo_key, status)`` 失效（表达式键还需生成列）。
-    SQLite 侧由 ``202612170005`` 的 ``(runtime_id, LOWER(repo_key), status)`` 索引兜底。
+    SQLite 侧由 ``202612170008`` 的 ``(runtime_id, LOWER(repo_key), status)`` 索引兜底。
     """
     from src.kernel.session_manager import _is_mysql_backend
     return f"{alias}.repo_key" if _is_mysql_backend() else f"LOWER({alias}.repo_key)"
@@ -5280,7 +5280,7 @@ def _claim_repo_match(repos) -> tuple:
     候选逐项走 ``repo_key_claim_fold``：SQL 侧比较 ``LOWER(t.repo_key)``，候选必须同
     口径折叠才命中（Issue #7246）。SQLite ``LOWER()`` 只折 ASCII，与非 ASCII 原样保留
     的折叠逐字节一致；MySQL ``LOWER()`` 按列 collation 折非 ASCII，非 ASCII 大小写
-    变体等价只在 SQLite 成立（见迁移 202612170005 残留风险）。
+    变体等价只在 SQLite 成立（见迁移 202612170008 残留风险）。
     """
     from src.kernel.repo_key import repo_key_candidates, repo_key_claim_fold
 
@@ -9830,22 +9830,23 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # handoff status=ok）与退出码平权。命中后继续走交付核实与结果有效性校验，
     # 自述不绕过既有成功闸门；判不了完成（pending_verify）时留待复核。信号终止
     # 由 termination_redispatch 专链处理，这里不抢它的判定。
+    # Issue #6720 / #7140：交办一手证据在完成证据与结果有效性两处共用。
+    _handoff_status = ""
+    if task:
+        try:
+            from src.domains.runtime.handoff_guard import (
+                check_task_handoff, STATUS_OK as _HG_OK)
+            _handoff = check_task_handoff(task) or {}
+            if str(_handoff.get("status") or "") == _HG_OK:
+                _handoff_status = _HG_OK
+        except Exception as _hge:  # noqa: BLE001 - 判定失败退回退出码口径
+            log.debug(f"complete_task: handoff evidence check failed task={task_id}: {_hge}")
     _completion_verdict = None
     _completion_override = False
     # 只对正向非零退出码生效：负数是信号终止 / 超时，归 termination_redispatch 专链，
     # 不被自述完成结论覆盖。
     if (exit_code > 0 and not _revive_to_success and not _asb_reason
             and not _has_termination_attribution(task_errors)):
-        _handoff_status = ""
-        if task:
-            try:
-                from src.domains.runtime.handoff_guard import (
-                    check_task_handoff, STATUS_OK as _HG_OK)
-                _handoff = check_task_handoff(task) or {}
-                if str(_handoff.get("status") or "") == _HG_OK:
-                    _handoff_status = _HG_OK
-            except Exception as _hge:  # noqa: BLE001 - 判定失败退回退出码口径
-                log.debug(f"complete_task: handoff evidence check failed task={task_id}: {_hge}")
         from src.domains.runtime.engine.completion_evidence import (
             evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
         _completion_verdict = evaluate_completion_evidence(
@@ -9974,7 +9975,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             branch=_rv_env.get("GRAPE_WORK_BRANCH") or "",
             structured_output=_pre_output,
             agent_type=_rv_agent,
-            skip_identity=_rv_skip_identity)
+            skip_identity=_rv_skip_identity,
+            a2a_handoff_ok=bool(_handoff_status))
         if is_result_invalid(_rv_result):
             _rv_outcome = _rv_result.get("outcome") or ""
             _rv_failed = True

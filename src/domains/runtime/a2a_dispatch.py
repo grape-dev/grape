@@ -1493,6 +1493,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                    "failure_info": _a2a_fi},
             hint="retry with the same idempotency_key, or verify via "
                  "GET /api/a2a/status"), _a2a_degraded)
+    _startup_error = None
     try:
         from src.domains.runtime.engine.direct_executor import _execute_agent
         from src.kernel.session_manager import db, db_lock
@@ -2584,7 +2585,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(
                 _dispatch_result, agent_name, _event_anchor, source_seq=_source_seq,
-                skipped_nodes=_skipped_nodes, qa_gate=_qa_dispatch_gate),
+                skipped_nodes=_skipped_nodes, qa_gate=_qa_dispatch_gate,
+                repo_key=repo_key),
             _compensation_info), _a2a_degraded)
     except _SkillBindingError as _sbe:
         # Issue #6820 A：错档在任务入队前拒绝，返回可重试结构化信封，不落普通 failed。
@@ -2611,7 +2613,22 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                           "suggested_command": manual_redispatch_hint(seq)})
             except Exception:
                 pass
-        seq = 0
+        _startup_error = e
+
+    if _startup_error is not None:
+        # Issue #7247：启动异常一律按 failed 回报，不再退化到 ok/seq=0。事件已创建
+        # （seq>0）时保留 event_seq 并回读 failure_info；事件未创建（seq=0）时标
+        # dispatch_outcome=not_dispatched，调用方据此区分「已派发但失败」与「未派发」。
+        _failed_seq = int(seq or 0)
+        return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+            _augment_a2a_dispatch_response(
+                {"status": "failed", "seq": _failed_seq, "agent": agent_name,
+                 "source_seq": _source_seq, "handoff_seq": _failed_seq,
+                 "error": f"A2A 派发启动异常: {str(_startup_error)[:150]}",
+                 "error_code": "a2a_dispatch_exception"},
+                agent_name, _event_anchor,
+                source_seq=_source_seq, repo_key=repo_key), _compensation_info),
+            _a2a_degraded)
 
     return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
         {"status": "ok", "seq": seq, "agent": agent_name,

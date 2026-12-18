@@ -8298,6 +8298,81 @@ def _clear_preset_env(env: dict) -> None:
         env.pop(_k, None)
 
 
+# Issue #7064：会话检出根注入的语义边界。
+# 下游 runbook 把 `GRAPE_GIT_DIR` 当 worktree 根用（`git -C "$GRAPE_GIT_DIR"
+# rev-parse --is-inside-work-tree`）；注入 admin gitdir（只有 HEAD/index/commondir）
+# 会让该探针返回 false，把有效检出误判 absent 并误入物化降级。两个变量统一指向
+# worktree 根：`GRAPE_GIT_DIR` 保留历史键名供既有调用方继续使用，
+# `GRAPE_WORKTREE_DIR` 显式命名检出根。真实 gitdir 仍由 status["gitdir"] 与
+# `GRAPE_GIT_DIR_MODE` 表达，不在这两个变量中重复。
+WORKTREE_DIR_ENV = "GRAPE_WORKTREE_DIR"
+WORKTREE_CHECK_ENV = "GRAPE_GIT_WORKTREE_CHECK"
+WORKTREE_CHECK_REASON_ENV = "GRAPE_GIT_WORKTREE_CHECK_REASON"
+_WORKTREE_ENV_KEYS = ("GRAPE_GIT_DIR", WORKTREE_DIR_ENV,
+                      WORKTREE_CHECK_ENV, WORKTREE_CHECK_REASON_ENV)
+
+
+def _clear_worktree_env(env: dict) -> None:
+    """Issue #7064：清空检出根与自检标记，避免错挂/冲突/缺失分支残留上一轮值。"""
+    for _k in _WORKTREE_ENV_KEYS:
+        env.pop(_k, None)
+    env["GRAPE_GIT_DIR"] = ""
+    env[WORKTREE_DIR_ENV] = ""
+
+
+def _inject_worktree_env(env: dict, wt: str) -> None:
+    """Issue #7064：装配出口单点注入——两变量同指 worktree 根。"""
+    root = os.path.abspath(wt) if wt else ""
+    env["GRAPE_GIT_DIR"] = root
+    env[WORKTREE_DIR_ENV] = root
+
+
+def worktree_checkout_selfcheck(worktree_dir: str, injected_dir: str = "",
+                                token: str = "") -> dict:
+    """Issue #7064：装配后断言会话检出根可用（`rev-parse --is-inside-work-tree`）。
+
+    Returns ``{"ok", "state", "inside", "worktree", "injected", "gitdir", "reason"}``：
+    - ``state=ok``：注入根上探针返回 true；
+    - ``state=recovered``：注入根上探针为 false，但 case 目录自身解析出有效
+      worktree（HEAD 存在）——不得判 absent，下游应改用 ``GRAPE_WORKTREE_DIR``；
+    - ``state=missing``：case 目录不存在或不是有效 worktree，才是真的缺失。
+    """
+    wt = os.path.abspath(worktree_dir) if worktree_dir else ""
+    injected = os.path.abspath(injected_dir) if injected_dir else wt
+    out = {"ok": False, "state": "missing", "inside": False,
+           "worktree": wt, "injected": injected, "gitdir": "", "reason": ""}
+    if not wt or not os.path.isdir(wt):
+        out["reason"] = f"worktree dir missing: {wt or '<empty>'}"
+        return out
+    gitdir = resolve_gitdir(wt)
+    out["gitdir"] = gitdir
+    inside = ""
+    if injected and os.path.isdir(injected):
+        r = _run_git(["-C", injected, "rev-parse", "--is-inside-work-tree"],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if r is not None and r.returncode == 0:
+            inside = (r.stdout or "").strip().lower()
+    if inside == "true":
+        out.update(ok=True, state="ok", inside=True)
+        return out
+    if gitdir and os.path.isfile(os.path.join(gitdir, "HEAD")):
+        out.update(ok=True, state="recovered", inside=False,
+                   reason=(f"rev-parse --is-inside-work-tree false for injected root "
+                           f"{injected or '<empty>'}; case dir resolves a valid "
+                           f"worktree gitdir {gitdir}"))
+        return out
+    out["reason"] = (f"not a worktree: rev-parse false for injected root "
+                     f"{injected or '<empty>'}, gitdir={gitdir or '-'}")
+    return out
+
+
+def _inject_worktree_check_env(env: dict, check: dict) -> None:
+    """Issue #7064：自检结论落成机读 env（ok/recovered/failed）+ 原因。"""
+    state = (check or {}).get("state") or "missing"
+    env[WORKTREE_CHECK_ENV] = state if state in ("ok", "recovered") else "failed"
+    env[WORKTREE_CHECK_REASON_ENV] = (check or {}).get("reason") or ""
+
+
 def _preset_prompt_block(reason: str, gitdir: str) -> str:
     """Issue #6014：迁移失败但探测报可写时的会话提示（仍可能会话侧只读）。"""
     if not (reason or "").strip():
@@ -8348,8 +8423,12 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
                              token: str = "") -> tuple:
     """Issue #2245（M2）：会话启动自检 git 写权限，注入只读标记与降级提示。
 
-    - env 注入 `GRAPE_GIT_WRITABLE`（true/false）与 `GRAPE_GIT_DIR`；只读时追加
+    - env 注入 `GRAPE_GIT_WRITABLE`（true/false）与检出根 `GRAPE_GIT_DIR` /
+      `GRAPE_WORKTREE_DIR`（均指 worktree 根，Issue #7064）；只读时追加
       `GRAPE_GIT_READONLY=true` / `GRAPE_GIT_READONLY_REASON`，为下游 runbook 提供分支判据。
+    - Issue #7064：装配后以 `git -C <工作区> rev-parse --is-inside-work-tree` 自检，
+      结论落 `GRAPE_GIT_WORKTREE_CHECK`（ok/recovered/failed）；探针 false 但 case
+      目录仍是有效 worktree 时标 recovered（不判 absent），真正不可用才降级为缺失。
     - 只读时向 prompt 追加可操作提示块（不重试 git 写、输出只读结论等）。
     - 非 git agent / worktree 不存在 → 原样返回（零副作用）。
 
@@ -8376,6 +8455,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
         refused = degrade_refused(rk, issue_num=num, agent_type=ag)
         if refused:
             _clear_stash_env(env)
+            _clear_worktree_env(env)
             env["GRAPE_GIT_WRITABLE"] = "false"
             env.pop("GRAPE_GIT_READONLY", None)
             env.pop("GRAPE_GIT_READONLY_REASON", None)
@@ -8407,6 +8487,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             # Issue #3375：PR 维度隔离时工位在 issues/<n>/pr-<p>/<agent>，回落路径必须同构
             wt = issue_dir_for(rk, ag, num, pr_number=(task or {}).get("pr_number") or "")
         if not wt or not os.path.isdir(wt):
+            _clear_worktree_env(env)
             return prompt, {}
         binding = repo_binding_status(rk, wt)
         if not binding.get("ok"):
@@ -8414,7 +8495,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             for _k in _REPO_MISMATCH_ENVS:
                 env.pop(_k, None)
             env["GRAPE_GIT_WRITABLE"] = "false"
-            env["GRAPE_GIT_DIR"] = ""
+            _clear_worktree_env(env)
             env[REPO_MISMATCH_ENV] = "true"
             env[REPO_MISMATCH_REASON_ENV] = binding.get("reason") or ""
             env[REPO_MISMATCH_EXPECTED_ENV] = binding.get("expected") or ""
@@ -8461,8 +8542,26 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
                 rk, wt, token=token, prefer_session=True)
         else:
             status = ensure_worktree_git_writable(rk, wt, token=token)
+        # Issue #7064：先按装配出口注入检出根，再对**实际注入值**做自检。探针
+        # false 但 case 目录仍是有效 worktree → recovered（告警，不判 absent）；
+        # 真正不可用 → 缺失降级，不把「检测不到」误报成「可写会话」。
+        _inject_worktree_env(env, wt)
+        _wt_check = worktree_checkout_selfcheck(
+            wt, injected_dir=env.get(WORKTREE_DIR_ENV) or "", token=token)
+        if _wt_check.get("state") == "missing" and status.get("writable"):
+            log.warning(f"repogit: worktree self-check failed, degrade to missing "
+                        f"{rk}: wt={wt} reason={_wt_check.get('reason') or '-'}")
+            status.update(writable=False, mode="missing",
+                          reason=(_wt_check.get("reason")
+                                  or "worktree checkout self-check failed"),
+                          reason_code="worktree_selfcheck_missing")
+        elif _wt_check.get("state") == "recovered":
+            log.warning(f"repogit: worktree self-check recovered "
+                        f"{rk}: wt={wt} gitdir={_wt_check.get('gitdir') or '-'} "
+                        f"(rev-parse false for injected root; case dir is a valid "
+                        f"worktree — not absent)")
+        _inject_worktree_check_env(env, _wt_check)
         env["GRAPE_GIT_WRITABLE"] = "true" if status.get("writable") else "false"
-        env["GRAPE_GIT_DIR"] = status.get("gitdir") or ""
         env["GRAPE_GIT_DIR_MODE"] = (status.get("gitdir_mode")
                                       or status.get("mode") or "")
         _inject_stash_env(env, status, wt, token=token)
@@ -8525,6 +8624,9 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             env.pop("GRAPE_GIT_READONLY_REASON_CODE", None)
             env["GRAPE_GIT_WORKSPACE_MISSING"] = "true"
             env["GRAPE_GIT_WORKSPACE_MISSING_REASON"] = status.get("reason") or ""
+            # 缺失时不得把无效路径当作检出根交给下游（check 标记保留 failed 供观测）。
+            env["GRAPE_GIT_DIR"] = ""
+            env[WORKTREE_DIR_ENV] = ""
             block = (
                 "\n\n[grape runtime] ERROR: workspace git dir is MISSING "
                 f"({status.get('gitdir') or '?'}: {status.get('reason') or 'unknown'}). "

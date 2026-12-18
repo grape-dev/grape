@@ -76,6 +76,28 @@ def test_schema_mode_disabled_by_default(monkeypatch):
     assert kdb.qualify_sql(sql) == sql
 
 
+def test_schema_mode_default_follows_backend(monkeypatch):
+    """Issue #7226：未设 GRAPE_SCHEMA_MODE 时 SQLite 默认关、MySQL 默认开；显式值优先。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    assert kdb.schema_mode_enabled() is False
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    assert kdb.schema_mode_enabled() is True
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "0")
+    assert kdb.schema_mode_enabled() is False
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+    assert kdb.schema_mode_enabled() is True
+
+
 # ===== qualify_sql 改写安全面 =====
 
 @pytest.fixture()
@@ -107,6 +129,29 @@ def test_qualify_sql_basic(schema_mode):
     assert kdb.qualify_sql(
         "SELECT * FROM events e JOIN managed_repos r ON e.repo_key=r.repo_key"
     ) == "SELECT * FROM rt_events e JOIN mgmt_managed_repos r ON e.repo_key=r.repo_key"
+
+
+def test_qualify_sql_rewrites_create_index_on_table(schema_mode):
+    """Issue #7226：索引 DDL 的 ON <表> 定向改写；JOIN...ON 不得误改。"""
+    kdb = schema_mode
+    assert kdb.qualify_sql(
+        "CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email) "
+        "WHERE status IN (0, 1, 3) AND email IS NOT NULL"
+    ) == (
+        "CREATE UNIQUE INDEX uq_active_email ON mgmt_grape_accounts(email) "
+        "WHERE status IN (0, 1, 3) AND email IS NOT NULL"
+    )
+    assert kdb.qualify_sql(
+        "CREATE INDEX IF NOT EXISTS idx_events_repo_key ON events(repo_key)"
+    ) == "CREATE INDEX IF NOT EXISTS idx_events_repo_key ON rt_events(repo_key)"
+    # JOIN 的 ON 是连接条件，不是表名位置，必须原样保留
+    assert kdb.qualify_sql(
+        "SELECT * FROM events e JOIN managed_repos r ON e.repo_key=r.repo_key"
+    ) == "SELECT * FROM rt_events e JOIN mgmt_managed_repos r ON e.repo_key=r.repo_key"
+    # 未注册表名不改写
+    assert kdb.qualify_sql(
+        "CREATE INDEX idx_x ON not_a_registry_table(col)"
+    ) == "CREATE INDEX idx_x ON not_a_registry_table(col)"
 
 
 def test_qualify_sql_skips_literals_and_columns(schema_mode):

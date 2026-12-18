@@ -182,7 +182,10 @@ def test_merge_soft_hit_warns_and_passes(monkeypatch, _client):
     r = _merge(_client, number=92)
     assert r.status_code == 200
     rows = _gate_rows(92)
-    assert [(x[0], x[1]) for x in rows] == [("pre_merge", "warned"), ("post_merge", "alarmed")]
+    # Issue #7171：另落一条 post_merge_landed_sha；门禁相位断言只看 pre/post_merge。
+    assert [(x[0], x[1]) for x in rows
+            if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "warned"),
+                                                        ("post_merge", "alarmed")]
 
 
 def test_merge_clean_pr_passes(monkeypatch, _client):
@@ -192,9 +195,13 @@ def test_merge_clean_pr_passes(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req_dispatch(files))
     r = _merge(_client, number=93)
     assert r.status_code == 200
-    assert r.json() == {"merged": True, "sha": "sha752"}
+    body = r.json()
+    assert body["merged"] is True and body["sha"] == "sha752"
+    assert body["landed_sha"] == "sha752"
     rows = _gate_rows(93)
-    assert [(x[0], x[1]) for x in rows] == [("pre_merge", "passed"), ("post_merge", "passed")]
+    assert [(x[0], x[1]) for x in rows
+            if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "passed"),
+                                                        ("post_merge", "passed")]
 
 
 def test_merge_gate_fail_open_on_scan_error(monkeypatch, _client):
@@ -286,8 +293,11 @@ def test_merge_post_merge_bypass_residue_alarm(monkeypatch, _client):
     r = _merge(_client, number=96)
     assert r.status_code == 200
     rows = _gate_rows(96)
-    assert [(x[0], x[1]) for x in rows] == [("pre_merge", "passed"), ("post_merge", "alarmed")]
-    assert "base_file.md" in rows[1][2]  # 命中来自 base 分支 compare，非 PR files
+    assert [(x[0], x[1]) for x in rows
+            if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "passed"),
+                                                        ("post_merge", "alarmed")]
+    _post_row = [x for x in rows if x[0] == "post_merge"][0]
+    assert "base_file.md" in _post_row[2]  # 命中来自 base 分支 compare，非 PR files
 
 
 def test_record_gate_log_best_effort():

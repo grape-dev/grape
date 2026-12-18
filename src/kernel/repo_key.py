@@ -196,7 +196,8 @@ def repo_key_claim_fold(value: str) -> str:
     否则混大小写任务在候选预览与实际认领之间分叉（Issue #7246）。SQLite 内置
     ``LOWER()`` 只折 ASCII，与本函数逐字节一致；MySQL ``LOWER()`` 按列 collation
     转换（生产 ``utf8mb4_general_ci`` 会折非 ASCII 大写），故非 ASCII 大小写变体
-    的等价只在 SQLite 成立，MySQL 上仅保证 ASCII 大小写一致。
+    的等价只在 SQLite 成立，MySQL 上仅保证 ASCII 大小写一致（见迁移 202612170008
+    残留风险）。
     """
     return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
                    for ch in str(value or ""))

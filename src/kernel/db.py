@@ -6,12 +6,12 @@
 1. 表注册表 TABLE_REGISTRY：全部业务表 → 目标 schema（grape_mgmt / grape_runtime / grape_insight）。
 2. 表名映射：table()/t_mgmt()/t_runtime()/t_insight()——SQLite 用前缀（mgmt_/rt_/ins_），
    MySQL 用 schema 限定名（grape_mgmt.xxx）。业务代码经此统一封装，对分 Schema 无感。
-3. 运行时 SQL 改写 qualify_sql()：把 SQL 中表名语法位置（FROM/JOIN/INTO/UPDATE/TABLE/TO 后，
-   以及 `CREATE [UNIQUE] INDEX ... ON` 后的表名）的注册表表名自动映射为前缀/schema 限定名；
-   跳过单引号字符串字面量，避免数据值误改写。
-4. 灰度开关 schema_mode_enabled()：GRAPE_SCHEMA_MODE=1 时启用改写（SQLite 前缀 / MySQL 限定），
-   默认关闭——存量库与全量测试零回归。t_*() 映射遵循开关：模式关闭返回裸表名，
-   模式开启返回前缀/限定名（保证 codemod 通道 B 产物在两种模式下均可用）。
+3. 运行时 SQL 改写 qualify_sql()：把 SQL 中表名语法位置（FROM/JOIN/INTO/UPDATE/TABLE/TO 后）
+   的注册表表名自动映射为前缀/schema 限定名；索引 DDL 的 `CREATE [UNIQUE] INDEX ... ON <表>`
+   单独定向改写（ON 不进通用关键字表，避免误改 JOIN...ON）；跳过单引号字符串字面量。
+4. 灰度开关 schema_mode_enabled()：显式 GRAPE_SCHEMA_MODE 优先；未设置时按后端取默认
+   （MySQL 开启、SQLite 单机关闭）。t_*() 映射遵循开关：模式关闭返回裸表名，模式开启
+   返回前缀/限定名（保证 codemod 通道 B 产物在两种模式下均可用）。
 5. 迁移辅助：ensure_schemas()（MySQL CREATE SCHEMA IF NOT EXISTS）、
    migrate_sqlite_prefixes()（ALTER TABLE RENAME，保留数据）、migrate_mysql_schemas()（RENAME TABLE）。
 6. SQLite 连接代理 SchemaSQLiteDB：execute 入口统一过 qualify_sql（唯一写路径挂接点）。
@@ -108,9 +108,19 @@ def get_db_backend() -> str:
 
 
 def schema_mode_enabled() -> bool:
-    """分 Schema 灰度开关：GRAPE_SCHEMA_MODE=1/true/on 开启运行时改写，默认关闭。"""
+    """分 Schema 灰度开关。
+
+    显式 GRAPE_SCHEMA_MODE 优先（1/true/on/yes 开启，0/false/off/no 关闭）；
+    未设置时按后端取默认：MySQL 需要 schema 限定，默认开启；SQLite 单机默认关闭
+    （前缀模式下 DDL 建前缀表，裸表引用会找不到；单机前缀无隔离收益）。
+    """
     import os
-    return os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower() in ("1", "true", "on", "yes")
+    raw = os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    return get_db_backend() == "mysql"
 
 
 def table(schema: str, table_name: str) -> str:

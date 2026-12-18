@@ -266,6 +266,14 @@ _install_waf_blocked_metrics(registry)
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability
 
 _install_repo_bot_observability(registry)
+# Issue #7171：合入结果一致性（landed_sha）对账指标
+# （grape_landed_sha_status_total{status,decision} /
+# grape_landed_sha_source_snapshot_total{outcome}）——合入分叉/快照失配的比例与趋势
+# 在 /metrics 上按状态聚合；收集器定义在 kernel，这里注册进本模块 registry，
+# deploy/alerts.yml 的 GrapeLandedShaMismatch 以此为源。
+from src.kernel.landed_sha_metrics import install as _install_landed_sha_metrics
+
+_install_landed_sha_metrics(registry)
 
 # Issue #4203：进程级内存指标（worker 主进程 + 引擎子进程 RSS + cgroup 限额）。
 # gauge 定义在 process_memory（install 模式，与 kernel metrics 一致），这里注册进

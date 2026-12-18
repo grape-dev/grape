@@ -1068,6 +1068,32 @@ groups:
           summary: "Push credential health degraded ({{ $labels.provider }} / {{ $labels.health }})"
           description: "{{ $value }} degraded push-credential observations in the last 10 minutes. Check managed_repos.host_status and user_credentials.health, then ask hosts to rebind the PAT."
 
+      # Issue #7171：合入结果一致性（landed_sha）失配告警。只有 status=mismatch 表示
+      # 合入内容与审查 head 不一致（落树是更旧快照），触发告警；status=unverified/unknown
+      # 是提交图/提交树无法定论（事件侧非 ff 合入的 squash/merge/rebase sha 天然不同），
+      # 仅计入指标、不参与本告警，避免正常合入持续误报。
+      - alert: GrapeLandedShaMismatch
+        expr: |
+          sum by (status, decision) (increase(grape_landed_sha_status_total{status="mismatch"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Landed sha mismatch after merge"
+          description: "At least one merge resulted in landed_sha status={{ $labels.status }} (decision={{ $labels.decision }}) in the last 10 minutes. The actual merge commit does not match the reviewed head. Check grape_t_merge_gate_log for phase=post_merge_landed_sha and compare landed_sha vs head_sha_at_merge. See Issue #7171."
+
+      # Issue #7171：合入发起快照失配。PR 记录的 head.sha 与发起时刻重读的源分支 tip
+      # 不一致（mismatch），或源分支 tip 不可解析（unresolved）——落树可能不是当前 head
+      # 的内容。block 模式下会 409 阻断合法合入，alarm 模式产生误报。
+      - alert: GrapeLandedShaSourceSnapshotMismatch
+        expr: |
+          sum by (outcome) (increase(grape_landed_sha_source_snapshot_total{outcome=~"mismatch|unresolved"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pre-merge source snapshot mismatch or unresolved"
+          description: "At least one merge initiation had a source snapshot mismatch or unresolved tip in the last 10 minutes (outcome={{ $labels.outcome }}). The PR recorded head.sha differs from the source branch tip at merge time, or the tip could not be resolved. In block mode this rejects valid merges; in alarm mode it produces false positives. Check grape_t_merge_gate_log for phase=pre_merge_landed_sha. See Issue #7171."
       # Issue #7347（架构守护 A13）：PAT 403 → 同用户 OAuth 回落失败。
       # 该回落是静默兜底（命中时错误码不变、成功即把 403 吞成 200），命中率与失败率在
       # /metrics 上可见之后，才谈得上「何时可以安全关闭 GRAPE_PAT_403_OAUTH_FALLBACK」。

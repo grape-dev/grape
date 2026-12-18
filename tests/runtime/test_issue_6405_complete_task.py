@@ -198,3 +198,43 @@ class TestNonA2AResultValidity:
         row = _task_row()
         assert row[0] == "failed"
         assert row[1] != 0
+
+
+def _seed_handoff_issue(number: int, scene_id: str, nodes: list):
+    """Seed an issue bound to a scene whose node hands off downstream."""
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
+        c.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, name, nodes_json, is_active, repo_key) "
+            "VALUES (?, ?, ?, 1, '')",
+            (scene_id, scene_id, json.dumps(nodes, ensure_ascii=False)))
+        c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?",
+                  (REPO, str(number)))
+        c.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status, scene_id) "
+            "VALUES (0, 'u', ?, ?, 't', 'processing', ?)",
+            (REPO, str(number), scene_id))
+        db.commit()
+
+
+class TestIssue7140HandoffRelease:
+    """Issue #7140：issue 门控节点成功交办下游后不再误判 RESULT_UNRELATED_OUTPUT。"""
+
+    def test_issue_gating_handoff_not_blocked(self, _hooks):
+        from src.domains.runtime.event_store import append_event
+        _seed_handoff_issue(7140, "scene-i7140-issue", [
+            {"id": "issue", "tag": "issue", "next": "coding", "handoff": "a2a"},
+            {"id": "coding", "tag": "coding", "next": "qa", "handoff": "a2a"},
+        ])
+        append_event(repo_key=REPO, event_type="a2a_event", agent_type="coding",
+                     issue_id="#7140", status="queued")
+        # 合法收尾只复述「已交办下游」，未提本单号/分支。
+        out = {"actions": ["A2A handoff to coding"],
+               "conclusion": "已交办 coding 继续实现", "next_step": "a2a_coding"}
+        _seed_task(issue_id="#7140")
+        from src.domains.runtime.engine.service import complete_task
+        complete_task(WTASK, json.dumps(out, ensure_ascii=False), exit_code=0)
+        row = _task_row()
+        assert row[0] == "completed", "成功交办的 issue 门控节点不得判 RESULT_UNRELATED_OUTPUT"
+        assert row[1] == 0
