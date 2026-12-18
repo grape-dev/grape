@@ -1661,34 +1661,34 @@ def claim_stage_guard(repo_key: str, issue_id: str, agent_type: str,
 # 为 policy bound 上界。二者均 env 可覆盖以便测量后调参；
 # OVERLAP_AUDIT_WINDOW_SECONDS=<undecided: 需要「真实并发重叠」与「巡检刷屏率」的观测统计>
 # OVERLAP_LOOKBACK_SECONDS=<undecided: 需要 running/dispatched 事件最长存活时长实测>
-import os as _overlap_env_mod
 _OVERLAP_AUDIT_WINDOW_SECONDS = int(
-    (_overlap_env_mod.environ.get("GRAPE_OVERLAP_AUDIT_WINDOW_SECONDS") or "600").strip() or 600)
+    (os.environ.get("GRAPE_OVERLAP_AUDIT_WINDOW_SECONDS") or "600").strip() or 600)
 _OVERLAP_LOOKBACK_SECONDS = int(
-    (_overlap_env_mod.environ.get("GRAPE_OVERLAP_LOOKBACK_SECONDS") or "604800").strip() or 604800)
+    (os.environ.get("GRAPE_OVERLAP_LOOKBACK_SECONDS") or "604800").strip() or 604800)
 
 # 留痕事件由 stall_observe 写入（source=system、actor=grape-runtime），status 同样是
 # running/dispatched 但没有执行载体：真实执行挂在 payload 引用的原事件上。按
 # (repo, issue, agent) 计数前必须先剔除（`SYSTEM_TRACE_EVENT_TYPES`），否则
-# 「执行事件 + 它自己的一条重派留痕」恒定判成并发重叠（现网实测 1 小时 37 条误报，
-# 把真正的 7 小时不收敛压掉了）。
+# 「执行事件 + 它自己的一条重派留痕」恒定判成并发重叠。
 
 # 单条在途超时阈值：默认 2h（Issue #7435），env 可调参；下限防把正常在途任务判死。
 _STALE_RUNNING_SECONDS_DEFAULT = 7200
 _STALE_RUNNING_SECONDS_MIN = 300
-# 单轮扫描上限：巡检在 60s 调度循环里跑，必须有界（按 started_at 升序先捞最老的）。
+# 单轮判死上限：巡检在 60s 调度循环里跑，回收与探活的总量必须有界。候选窗口按该
+# 上限翻页（页大小 = 上限，最多 _STALE_RUNNING_SCAN_PAGES 页），判死数先到即停。
 _STALE_RUNNING_SCAN_LIMIT = 200
+_STALE_RUNNING_SCAN_PAGES = 5
 # 单条在途巡检自有的审计去重窗与回看深度：不读 overlap 巡检的 env——调 overlap 参数
 # 不应静默改变本巡检判据。回看深度另受「必须深于阈值」约束，见 detect_stale_running_events。
 _STALE_RUNNING_AUDIT_WINDOW_SECONDS = int(
-    (_overlap_env_mod.environ.get("GRAPE_STALE_RUNNING_AUDIT_WINDOW_SECONDS") or "600").strip() or 600)
+    (os.environ.get("GRAPE_STALE_RUNNING_AUDIT_WINDOW_SECONDS") or "600").strip() or 600)
 _STALE_RUNNING_LOOKBACK_SECONDS = int(
-    (_overlap_env_mod.environ.get("GRAPE_STALE_RUNNING_LOOKBACK_SECONDS") or "604800").strip() or 604800)
+    (os.environ.get("GRAPE_STALE_RUNNING_LOOKBACK_SECONDS") or "604800").strip() or 604800)
 
 
 def stale_running_threshold_seconds() -> int:
     """单条在途超时阈值（秒），``GRAPE_STALE_RUNNING_SECONDS`` 覆盖默认 2h。"""
-    raw = (_overlap_env_mod.environ.get("GRAPE_STALE_RUNNING_SECONDS") or "").strip()
+    raw = (os.environ.get("GRAPE_STALE_RUNNING_SECONDS") or "").strip()
     value = _STALE_RUNNING_SECONDS_DEFAULT
     if raw:
         try:
@@ -1702,9 +1702,9 @@ def stale_running_threshold_seconds() -> int:
 def _overlap_marker(agent_type, seqs) -> str:
     """重叠组的审计 detail 与去重 marker（同一串，改动一侧不会失配）。
 
-    带**完整**成员清单而非 ``first..last``：同 count、同首尾但成员不同的两组是不同
-    形态，只有区间会把它们去重成一条。``seqs=[...]`` 以 ``]`` 收口，LIKE 子串匹配也
-    不会把 ``seqs=[1,2]`` 与 ``seqs=[1,2,3]`` 判成同一形态。
+    带**完整**成员清单：同 count、同首尾但成员不同的两组是不同形态，各自留审计。
+    ``seqs=[...]`` 以 ``]`` 收口，LIKE 子串匹配不会把 ``seqs=[1,2]`` 与
+    ``seqs=[1,2,3]`` 判成同一形态。
     """
     return (f"agent={agent_type or ''} count={len(seqs)} "
             f"seqs=[{','.join(str(int(s)) for s in seqs)}]")
@@ -1818,12 +1818,77 @@ def detect_concurrent_running_overlaps(
 
 
 def _age_seconds_from_iso(value) -> int:
-    """UTC ISO 时刻到现在的秒数；坏值返回 0（只影响审计里的 elapsed 文案）。"""
-    from src.domains.runtime.engine.health import parse_dt
-    ts = parse_dt(value)
-    if ts is None:
+    """UTC ISO 时刻到现在的秒数；坏值返回 0（只影响审计里的 elapsed 文案）。
+
+    ``events.started_at`` 由执行侧写成 naive UTC（``direct_executor`` 的
+    ``utcnow().isoformat()``），必须按 UTC 解析：``health.parse_dt`` 会把 naive 值
+    当 MySQL 墙钟（CST），elapsed 会偏差一个时区。
+    """
+    from datetime import timezone as _timezone
+    try:
+        _dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
         return 0
-    return max(int(time.time() - ts), 0)
+    if _dt.tzinfo is None:
+        _dt = _dt.replace(tzinfo=_timezone.utc)
+    return max(int(time.time() - _dt.timestamp()), 0)
+
+
+def _stale_candidate_page(stale_cut, lookback, page_size, after=None) -> list | None:
+    """单页在途超时候选，按 ``(started_at, seq)`` 升序的 keyset 翻页。
+
+    ``after`` 为上一页末行的 ``(started_at, seq)``；失败返回 ``None``（调用方整轮
+    放弃判定，宁可下一轮再扫）。逐行 ``fetchone``，不在 ``db_lock`` 内整批拉取。
+    """
+    _tl = SYSTEM_TRACE_EVENT_TYPES
+    _tl_ph = ",".join("?" * len(_tl))
+    rows = []
+    try:
+        with db_lock:
+            c = db.cursor()
+            if after is None:
+                c.execute(
+                    "SELECT seq, repo_key, issue_id, agent_type, started_at FROM events "
+                    "WHERE status='running' AND started_at IS NOT NULL AND started_at != '' "
+                    "AND started_at < ? AND created_at >= ? "
+                    "AND event_type NOT IN (" + _tl_ph + ") "
+                    "ORDER BY started_at, seq LIMIT ?",
+                    (stale_cut, lookback, *_tl, page_size))
+            else:
+                c.execute(
+                    "SELECT seq, repo_key, issue_id, agent_type, started_at FROM events "
+                    "WHERE status='running' AND started_at IS NOT NULL AND started_at != '' "
+                    "AND started_at < ? AND created_at >= ? "
+                    "AND (started_at > ? OR (started_at = ? AND seq > ?)) "
+                    "AND event_type NOT IN (" + _tl_ph + ") "
+                    "ORDER BY started_at, seq LIMIT ?",
+                    (stale_cut, lookback, after[0], after[0], after[1], *_tl, page_size))
+            while True:
+                row = c.fetchone()
+                if not row:
+                    break
+                rows.append(row)
+    except Exception as e:  # noqa: BLE001 - 巡检失败不影响调度
+        log.warning(f"detect_stale_running_events query failed: {e}")
+        return None
+    return rows
+
+
+def _stale_probe_active(seqs) -> set | None:
+    """seqs 中仍有在途任务的事件集合；探活失败返回 ``None``。
+
+    读入口走清扫器同一条 ``_sweep_cursor``（自有 DSN 时独立连接，单库拓扑下短
+    ``db_lock``）：批量 task/心跳查询不得在裸共享主连接上进行——SQLite 单库下
+    会与持 ``db_lock`` 的写/commit 交错。判定口径与
+    ``cleanup.sweep_stuck_events_once`` 共用一个实现。
+    """
+    from src.domains.runtime.engine import cleanup as _cleanup
+    try:
+        with _cleanup._sweep_cursor() as c:
+            return _cleanup.event_seqs_with_active_tasks(c, seqs)
+    except Exception as e:  # noqa: BLE001 - 探活失败按「本轮不判定」处理
+        log.warning(f"detect_stale_running_events liveness query failed: {e}")
+        return None
 
 
 def detect_stale_running_events(
@@ -1838,11 +1903,14 @@ def detect_stale_running_events(
     落 ``event_skipped(event_type='stale_running')`` 审计，再交 ``cleanup``
     既有清扫器路径回收终态（不另立状态机）。
 
-    「有在途任务」的口径与 ``cleanup.sweep_stuck_events_once`` 共用
-    ``cleanup.event_seqs_with_active_tasks``，两侧判据不分叉。
     ``started_at`` 缺失/为空的事件由清扫器「未开始」分支处理，不在这里判死：
     ``started_at`` 是 UTC ISO，``created_at`` 是存储层墙钟，混比会错位。
-    扫描走 ``idx_events_status`` + ``created_at`` 上界 + ``LIMIT``，单轮有界。
+
+    扫描按 ``(started_at, seq)`` 升序 keyset 翻页，每页探活在途任务后才翻下一页：
+    活跃过滤不进 SQL（pending_self_report 判活是 Python 侧双轨判定），靠翻页保证
+    「最老的一批仍持有在途任务」不把后面的判死事件饿死在窗口外。单轮取
+    ``scan_limit`` 条判死、最多 ``_STALE_RUNNING_SCAN_PAGES`` 页候选，探活与回收
+    都在候选查询的锁段之外，单轮有界。
 
     回看深度必须**大于**阈值：已超阈的候选不可能在 ``now - threshold`` 之后创建，
     ``created_at >= lookback`` 一旦浅于阈值就把候选全裁掉、巡检静默失效，故取
@@ -1868,37 +1936,26 @@ def detect_stale_running_events(
     lookback = db_now_str(-max(int(lookback_seconds or _STALE_RUNNING_LOOKBACK_SECONDS),
                                threshold * 2))
     stale_cut = (datetime.now(timezone.utc) - timedelta(seconds=threshold)).isoformat()
-    _tl = SYSTEM_TRACE_EVENT_TYPES
-    _tl_ph = ",".join("?" * len(_tl))
-    candidates = []
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT seq, repo_key, issue_id, agent_type, started_at FROM events "
-                "WHERE status='running' AND started_at IS NOT NULL AND started_at != '' "
-                "AND started_at < ? AND created_at >= ? "
-                "AND event_type NOT IN (" + _tl_ph + ") "
-                "ORDER BY started_at ASC LIMIT ?",
-                (stale_cut, lookback, *_tl, max(int(scan_limit or 0), 1)))
-            while True:
-                row = c.fetchone()
-                if not row:
-                    break
-                candidates.append(row)
-    except Exception as e:  # noqa: BLE001 - 巡检失败不影响调度
-        log.warning(f"detect_stale_running_events query failed: {e}")
-        return []
-    if not candidates:
-        return []
-    # 探活与回收都放在候选查询的锁段之外：批量 task/心跳查询不延长本函数持锁时间。
-    try:
-        live = _cleanup.event_seqs_with_active_tasks(
-            db.cursor(), [r[0] for r in candidates])
-    except Exception as e:  # noqa: BLE001 - 探活失败按仍活跃处理（宁可下一轮再判）
-        log.warning(f"detect_stale_running_events liveness query failed: {e}")
-        return []
-    dead = [r for r in candidates if r[0] not in live]
+    limit = max(int(scan_limit or 0), 1)
+    dead = []
+    after = None
+    for _page in range(_STALE_RUNNING_SCAN_PAGES):
+        rows = _stale_candidate_page(stale_cut, lookback, limit, after)
+        if rows is None:
+            return []
+        if not rows:
+            break
+        live = _stale_probe_active([r[0] for r in rows])
+        if live is None:
+            return []
+        dead.extend(r for r in rows if r[0] not in live)
+        if len(dead) >= limit:
+            dead = dead[:limit]
+            break
+        if len(rows) < limit:
+            break
+        _last = rows[-1]
+        after = (_last[4], _last[0])
     if not dead:
         return []
     try:

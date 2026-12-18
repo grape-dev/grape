@@ -1110,8 +1110,7 @@ def _recover_dead_events(dead: list) -> int:
     任务已终态（completed/failed/cancelled）→ 级联到该终态（Issue #587 探活收敛，
     保留业务结论语义）；无终态任务 → 按有无 agent_tasks 行区分「创建任务失败」与
     「running 超时」文案。逐条精收 + 逐条降级，末段 bulk 只兜降级也失败的 seq
-    （Issue #4303：裸游标把 ``?`` 直送驱动必抛 TypeError，批量移植正是 #4303/#4350
-    修掉的形态）。
+    （占位符不经适配直送驱动会抛 TypeError，见 #4303/#4350）。
     """
     from datetime import datetime, timezone
     if not dead:

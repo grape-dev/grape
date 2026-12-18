@@ -13,11 +13,19 @@ Spec 见本目录 `spec.md`（定稿于 Issue 评论）；本文只记实现侧�
     变）视为新形态，仍留一条审计。
   - `detect_stale_running_events`：单条在途超时巡检。扫描条件
     `status='running' AND started_at 非空 AND started_at < now-threshold AND
-    created_at >= lookback AND event_type NOT IN (...)`，`ORDER BY started_at LIMIT`。
+    created_at >= lookback AND event_type NOT IN (...)`。
     **回看深度与阈值强耦合**：`lookback = max(独立回看窗, 2×阈值)`——已超阈的候选不可能
     在 `now-threshold` 之后创建，回看窗一旦浅于阈值就裁掉全部候选、巡检静默失效。
     审计窗/回看窗各走自有 env（`GRAPE_STALE_RUNNING_AUDIT_WINDOW_SECONDS` /
     `GRAPE_STALE_RUNNING_LOOKBACK_SECONDS`），不沿用 overlap 巡检参数。
+  - 候选窗口按 `(started_at, seq)` 升序 keyset 翻页，每页先探活在途任务再翻页：
+    活跃过滤是 Python 侧双轨判定进不了 SQL，靠翻页保证「最老一批候选仍持有在途
+    任务」不把后面的判死事件饿死在窗口外。单轮取 `scan_limit` 条判死、最多
+    `_STALE_RUNNING_SCAN_PAGES` 页候选，探活与回收都在候选查询的锁段之外。
+  - 探活读入口走清扫器同一条 `cleanup._sweep_cursor`（自有 DSN 时独立连接，单库
+    拓扑短 `db_lock`）：批量 task/心跳查询不得在裸共享主连接上进行。
+  - 审计 `elapsed` 对 `started_at` 显式按 UTC 解析（执行侧写 naive UTC，`parse_dt`
+    会把 naive 值当 MySQL 墙钟 CST，偏差一个时区）。
   - 去重与回收**解耦**：审计去重只约束 `A2A_STALE_RUNNING_ALERT` 与
     `event_skipped(stale_running)` 写入，回收对**全部**判死事件尝试；回收失败的
     running 事件下一轮即便命中去重也照样重试。
@@ -59,4 +67,5 @@ Spec 见本目录 `spec.md`（定稿于 Issue 评论）；本文只记实现侧�
 事件终态）。新用例 `tests/runtime/test_issue_7435_stale_running_patrol.py`：
 轨迹行不计重叠（含纯轨迹组）、同轮扫描非轨迹正例不漏报、marker 含 `count`/完整 `seqs`
 且窗内不增行、同 count 同首尾但成员变化算新形态、单条超阈无任务 → 告警+审计+回收终态、
-回看窗浅于阈值仍能命中候选、窗内已审计不挡住回收、有活跃任务 / 未超阈不误处理、阈值走 env。
+回看窗浅于阈值仍能命中候选、窗内已审计不挡住回收、回收失败保留 running 下一轮不重复
+告警（候选仍在，去重断言有牙）、有活跃任务 / 未超阈不误处理、阈值走 env。
