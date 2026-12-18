@@ -145,9 +145,15 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #5484：完成时点缺交接（仓库维度计数）
                           "completed_no_handoff",
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
-                          "sandbox_setup_queued_long"}
-    assert len(al.list_rules()) == 27, \
-        "种子规则应为 27 条（#6274 serial_pr_blocked + #6742 写歧义两条）"
+                          "sandbox_setup_queued_long",
+                          # Issue #6274：同段在途 PR 阻塞（用户面）
+                          "serial_pr_blocked",
+                          # Issue #4471：等待段超时盲区（派发未认领/认领未建会话，用户面）
+                          "task_waiting_claim",
+                          # Issue #6742：GSB 写歧义（单实例重复 / 跨实例 brownout，平台面）
+                          "gsb_write_ambiguous_repeat", "gsb_write_ambiguous_brownout"}
+    assert len(al.list_rules()) == 28, \
+        "种子规则应为 28 条（#6274 serial_pr_blocked + #6742 写歧义两条 + #4471 task_waiting_claim）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
@@ -160,7 +166,9 @@ def test_seed_rules_idempotent_and_levels():
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
                           "sandbox_setup_queued_long",
                           # Issue #6274：同段在途 PR 阻塞（用户面）
-                          "serial_pr_blocked"}
+                          "serial_pr_blocked",
+                          # Issue #4471：等待段超时盲区（派发未认领/认领未建会话，用户面）
+                          "task_waiting_claim"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):

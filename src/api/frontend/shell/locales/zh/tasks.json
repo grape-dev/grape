@@ -22,6 +22,8 @@
   "filter": "筛选",
   "filter_status": "状态",
   "filter_creator": "创建人",
+  "filter_summary": "筛选中：{{text}}",
+  "filter_clear": "清除筛选",
   "confirm_done": "确认需求完成",
   "admin_confirm_done": "管理员确认完成",
   "admin_confirm_done_message": "以仓库管理员身份终审确认此需求已完成？确认后需求与关联流水线将同步至完成终态，并记录审计日志。",
@@ -160,7 +162,6 @@
     "running": "执行中",
     "completed": "已完成",
     "failed": "失败",
-    "failed_passed": "已越过（曾失败）",
     "cancelled": "已取消",
     "skipped": "已跳过"
   },
@@ -190,7 +191,9 @@
     "issue": "Issue",
     "status": "状态",
     "empty": "尚未派发",
-    "personal_hint": "个人空间无组织派发"
+    "no_records": "暂无派发记录",
+    "personal_hint": "个人空间无组织派发",
+    "sre_failed": "SRE 节点状态 {state}，不影响父需求收口"
   },
   "retry_badge": "已重派",
   "stalled_badge": "停滞留痕",

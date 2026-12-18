@@ -57,11 +57,10 @@
     "status_joined": "Joined",
     "status_not_joined": "Not Hosted",
     "status_webhook_stale": "Needs repair",
-    "status_credential_missing": "Missing push credential",
+    "bind_credential": "Bind credential",
     "status_credential_expired": "Push credential expired",
     "status_credential_denied": "No write permission",
     "status_credential_expiring": "Push credential expiring soon",
-    "bind_credential": "Bind credential",
     "repair_host": "Repair hosting",
     "repair_host_running": "Repairing…",
     "repair_host_ok": "Hosting repaired",
@@ -71,7 +70,8 @@
     "no_description": "No description",
     "favorite": "Favorite project",
     "unfavorite": "Unfavorite",
-    "favorite_failed": "Operation failed"
+    "favorite_failed": "Operation failed",
+    "half_hosted_beacon": "Credential incomplete; open Repository access in Settings"
   },
   "bind": {
     "title": "Bind hosting credential",

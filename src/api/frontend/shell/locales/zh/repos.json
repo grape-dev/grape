@@ -57,11 +57,10 @@
     "status_joined": "已加入",
     "status_not_joined": "未托管",
     "status_webhook_stale": "需修复托管",
-    "status_credential_missing": "缺推送凭据",
+    "bind_credential": "补绑凭据",
     "status_credential_expired": "推送凭据已失效",
     "status_credential_denied": "无该仓写权限",
     "status_credential_expiring": "推送凭据即将到期",
-    "bind_credential": "补绑凭据",
     "repair_host": "修复托管",
     "repair_host_running": "修复中…",
     "repair_host_ok": "托管已修复",
@@ -71,7 +70,8 @@
     "no_description": "暂无描述",
     "favorite": "关注项目",
     "unfavorite": "取消关注",
-    "favorite_failed": "操作失败"
+    "favorite_failed": "操作失败",
+    "half_hosted_beacon": "该仓库凭据未补全，点击前往设置页「仓库接入」"
   },
   "bind": {
     "title": "补绑托管凭据",

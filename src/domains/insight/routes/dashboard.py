@@ -950,7 +950,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("runtimes", _e)
         try:
             for r in _rt_dash.dashboard_runtime_rows(_filter_org_id):
-                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled = r
+                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
                 # 跳过已注销（revoked）凭据绑定的远端引擎（与 Workers 视图一致）。
                 # Issue #417：吊销=物理删除凭据行，LEFT JOIN 得 NULL（cred_pk 为 None）
                 # 的孤儿 agent_runtimes 行同样跳过——否则已吊销设备在 runtime 表残留显示
@@ -995,6 +995,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         "latency": rprobe_latency or 0,
                         "last_probe": rprobe_last or "",
                         "error": rprobe_error or "",
+                        "reason": rprobe_reason or "",
                     }
                 # 探活失败 = 引擎跑不了活（#3928 四态 degraded/unavailable），判据单一
                 # 来源在 runtime 域；探针自身异常 / 从未探过不判死（不把「没探过」画成离线）。
@@ -1044,6 +1045,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "probe_latency": _probe.get("latency", 0),
                     "probe_last": _probe.get("last_probe", ""),
                     "probe_error": _probe.get("error", ""),
+                    "probe_reason": _probe.get("reason", ""),
                 })
                 # 引擎健康分（Issue #134 展示增强）
                 try:
@@ -1848,7 +1850,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             # 组织隔离过滤（Issue #2265 / org_id 归一）：公共引擎（NULL/0/'0'/'' 归一后
             # 为 ''）是平台共享资源；只隔离确实属于其它组织的引擎。
             from src.kernel.org_scope import filter_engines_by_org
-            _deduped = filter_engines_by_org(_deduped, _filter_org_id)
+            _deduped = filter_engines_by_org(_deduped, _filter_org_id, viewer=_uname)
             agent_engines[atype] = [{"id": e["runtime_id"],
                                      # Issue #1208：本机直连无凭据 device_name，展示名用 host_name 兜底（与设置页同口径）
                                      "name": instance_name(e["name"],

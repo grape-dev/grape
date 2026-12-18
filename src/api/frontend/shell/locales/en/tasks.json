@@ -22,6 +22,8 @@
   "filter": "Filter",
   "filter_status": "Status",
   "filter_creator": "Creator",
+  "filter_summary": "Filtered: {{text}}",
+  "filter_clear": "Clear filters",
   "confirm_done": "Confirm Done",
   "admin_confirm_done": "Admin Confirm Done",
   "admin_confirm_done_message": "Confirm this requirement as done with repository admin authority? The requirement and its pipeline will be finalized, and an audit log entry will be recorded.",
@@ -160,7 +162,6 @@
     "running": "Running",
     "completed": "Completed",
     "failed": "Failed",
-    "failed_passed": "Passed (failed earlier)",
     "cancelled": "Cancelled",
     "skipped": "Skipped"
   },
@@ -190,7 +191,9 @@
     "issue": "Issue",
     "status": "Status",
     "empty": "Not dispatched yet",
-    "personal_hint": "Personal workspace has no organization dispatches"
+    "no_records": "No dispatch records",
+    "personal_hint": "Personal workspace has no organization dispatches",
+    "sre_failed": "SRE node state {state}; the parent close-out is unaffected"
   },
   "retry_badge": "Redispatched",
   "stalled_badge": "Stall trace",

@@ -94,3 +94,6 @@ DEDUP_TERMINAL_TASK_STATUSES = ("failed", "timeout_failed")
 # 单源定义，qa_gate / watchdog / A2A 派发门禁 / webhook 共用，避免字面量漂移。
 QA_VERDICT_INFRA_ERROR = "infra_error"
 QA_INFRA_ERROR_RETRY_REASON = "qa_infra_error_retry"
+# Issue #6939：含未闭环 Critical/must-fix 的 pass。统计/展示侧按 pass 计，
+# 派发去重门禁按「必修未闭环」计（不再仅凭 pass 阻断 coding 修复）。
+QA_VERDICT_PASS_WITH_MUSTFIX = "pass_with_mustfix"

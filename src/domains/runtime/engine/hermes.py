@@ -4,6 +4,7 @@ import subprocess
 import threading
 import json as _json
 from .base import AgentRuntime
+from .prompt_argv import option_value_args
 
 
 class HermesRuntime(AgentRuntime):
@@ -70,10 +71,10 @@ class HermesRuntime(AgentRuntime):
             # v2: chat -q -v 模式，实时输出思考/工具/API 过程
             # verbose 级别由 HERMES_TOOL_PROGRESS_MODE env 控制（off→new→all→verbose）
             # 默认 new：只展示新消息和工具结果，不展示内部思考/API 细节，减少日志量
-            args = ["chat", "-q", prompt, "--yolo", "-v"]
+            args = ["chat"] + option_value_args("-q", prompt) + ["--yolo", "-v"]
         else:
             # 旧版回退：-z oneshot 模式（只在完成时输出最终文本）
-            args = ["-z", prompt, "--yolo"]
+            args = option_value_args("-z", prompt) + ["--yolo"]
             if self._probe_cli_flag():
                 args.append("--cli")
         if session_id:

@@ -12,10 +12,13 @@ Issue #4295：新增 ``LockAcquireTimeout`` 专用处理器——进程级 ``db_
 是**本进程繁忙**（可重试），与「上游 VCS 故障」的 502 语义分离，统一返回
 **503 + ``Retry-After``** 并记录带 owner/holder 的 ERROR，前端据此做"稍后自动重试"。
 """
+import json
 import traceback
 import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
@@ -24,6 +27,10 @@ from src.domains.mgmt.repo_hosting import UnhostedRepoError
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 _INSTALLED_ATTR = "_grape_exception_handlers_installed"
+
+# Issue #7395：建单缺省 repo_key 由 FastAPI 校验成 422，需补稳定错误码。
+_AUTOPILOT_CREATE_PATH = "/api/autopilot/tasks"
+_REPO_KEY_REQUIRED = "REPO_KEY_REQUIRED"
 
 RETRY_AFTER_ENV = "DB_LOCK_RETRY_AFTER_S"
 # Issue #5439：锁重试预算耗尽后的建议回退间隔——2s 远短于实际拥塞窗口（约 6 分钟
@@ -173,6 +180,25 @@ def install_exception_handlers(app: FastAPI) -> None:
         # Issue #4246：未托管仓库在仓库级读接口统一 403 + code=unhosted。
         # 与 HTTPException 的响应信封保持一致（错误体放在 detail 下）。
         return JSONResponse(status_code=403, content={"detail": exc.as_body()})
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error_handler(request: Request, exc: RequestValidationError):
+        """Issue #7395：autopilot 建单缺省 repo_key 的 422 追加稳定错误码。
+
+        仅命中 ``POST /api/autopilot/tasks`` 且校验错误定位到 ``repo_key`` 时补充
+        ``error_code``；其余校验错误委托 FastAPI 默认处理器，保持原有 422 契约不变。
+        默认响应体经 ``jsonable_encoder`` 序列化，直接复用可避免把 ``ctx`` 中的
+        异常对象原样输出。
+        """
+        if request.method == "POST" and request.url.path == _AUTOPILOT_CREATE_PATH:
+            for err in exc.errors():
+                loc = [str(part) for part in err.get("loc", ())]
+                if "repo_key" in loc:
+                    resp = await request_validation_exception_handler(request, exc)
+                    body = json.loads(resp.body.decode())
+                    body["error_code"] = _REPO_KEY_REQUIRED
+                    return JSONResponse(status_code=resp.status_code, content=body)
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):

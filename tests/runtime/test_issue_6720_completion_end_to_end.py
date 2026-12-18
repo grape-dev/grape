@@ -211,6 +211,25 @@ def test_negative_exit_not_overridden_by_completion_evidence(_hooks):
     assert task[0] == "failed", "负数退出是信号终止，归 termination_redispatch 专链，不被完成证据覆盖"
 
 
+def test_terminal_rewrite_keeps_redispatch_marker(_hooks):
+    """Issue #6792：整列重建终态诊断时并入既有 NO_PROGRESS_REQUEUE，重派溯源不丢。"""
+    task_id, seq = "t_i6720_reqmark", 967261
+    _seed(task_id, seq, agent_type="coding")
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET errors=? WHERE id=?",
+            (json.dumps([{"error_code": "NO_PROGRESS_REQUEUE", "task_id": task_id,
+                          "attempt": 1}]), task_id))
+        db.commit()
+    from src.domains.runtime.engine.service import premature_end_marker
+    _complete(task_id, seq, f"partial {premature_end_marker()}", exit_code=0)
+    task, _ = _row(task_id, seq)
+    assert task[0] == "completed"
+    errs = json.loads(task[2] or "[]")
+    assert any(isinstance(x, dict) and x.get("error_code") == "NO_PROGRESS_REQUEUE"
+               for x in errs), errs
+
+
 def test_watchdog_skips_requeue_when_handoff_ok():
     from src.domains.runtime.engine import scheduler
     task_id, seq = "t_i6720_watchdog", 967250

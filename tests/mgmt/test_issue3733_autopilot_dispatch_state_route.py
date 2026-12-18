@@ -208,7 +208,7 @@ def test_create_task_persists_state_columns_as_empty(env):
     这里用真实执行取代文本断言（架构守护 C3：删掉一列时文本断言仍全绿）。
     """
     conn, user = env
-    body = ap.CreateTaskBody(name="test_create_probe", repo_key="", instruction="probe")
+    body = ap.CreateTaskBody(name="test_create_probe", repo_key="gitcode:acme/demo", instruction="probe")
     res = ap.create_task(body, user)
 
     row = conn.execute(

@@ -1,11 +1,131 @@
 from __future__ import annotations
 
+import errno
+import re
 import subprocess
 import time
 
 from src.kernel.config import log
 
-_PROBE_TIMEOUT = 30
+# cli_run 深探超时预算（秒）：按引擎可配置、带上下界，解析与 clamp 见
+# probe_timeout_budget。五源登记（templates/numerical-recommendation.md）：
+#   _PROBE_TIMEOUT=30s       Proposed value；Kind: 策略缺省（descriptor 未声明
+#                            probe.timeout 时的单引擎预算，非实测）；
+#                            Risk lower: 慢响应模型被截断（Issue #6758 实测 115.9s
+#                            返回 ok 被误判 fail）；Confidence: provisional。
+#   _PROBE_TIMEOUT_MIN=5s    Kind: 护栏边界（非实测，仅防呆）；
+#                            Risk lower(<5s): 冷启动握手未完成即截断，健康引擎恒 fail。
+#   _PROBE_TIMEOUT_MAX=600s  Kind: 护栏边界（非实测，仅防呆）；
+#                            Risk higher(>600s): 单引擎独占整轮补探周期
+#                            （_worker_probe_loop 默认 1800s），后续引擎更易 budget 耗尽。
+#   codex probe.timeout=180s Kind: 实测下界 115.9s（Issue #6758，单引擎单次探活）
+#                            + 余量 64.1s（未量化）；Confidence: provisional
+#                            <undecided: 需多引擎冷启动超时实测 p95 收紧余量>。
+_PROBE_TIMEOUT = 30.0
+_PROBE_TIMEOUT_MIN = 5.0
+_PROBE_TIMEOUT_MAX = 600.0
+
+# 失败原因分类（Issue #6758）：探活失败不再只有一个 error 文本，附加 reason
+# 供运维区分「启动/鉴权/网络/模型响应慢」，避免把慢响应误当不可用。
+_PROBE_FAIL_STARTUP = "startup"
+_PROBE_FAIL_AUTH = "auth"
+_PROBE_FAIL_NETWORK = "network"
+_PROBE_FAIL_MODEL_TIMEOUT = "model_timeout"
+_PROBE_FAIL_BUDGET = "budget_exhausted"
+_PROBE_FAIL_CLI = "cli_error"
+# ACP 握手实现侧失败：协议步没走通，原因在 error（实现侧只报文案与 retryable）。
+# 单独成态是为了让心跳的 probe_reason 能区分「已分类但实现侧不可细分」与「本机未上报」。
+_PROBE_FAIL_ACP = "acp_error"
+
+# 鉴权/超时的结构化信号优先于文本：HTTP 语义状态码 401/403 是鉴权失败的确证，
+# 文本里的裸数字只说明「出现过这个数」（exit=4013、端口、耗时都会命中子串）。
+_PROBE_AUTH_CODES = (401, 403)
+_PROBE_AUTH_CODE_RE = re.compile(r"\b(?:401|403)\b")
+_PROBE_AUTH_MARKERS = (
+    "unauthorized", "authentication", "invalid api key", "invalid key",
+    "missing environment variable", "not logged in", "login required",
+    "credentials", "token expired", "invalid token",
+)
+# 连接类标记先于裸超时匹配：「connection timed out」是网络，「timed out」是 CLI
+# 自己放弃等待模型——后者归 model_timeout，指向网络或鉴权会把排查引向死路。
+_PROBE_NETWORK_MARKERS = (
+    "network", "connection refused", "connection reset", "connection error",
+    "connection timed out", "connection timeout", "econn", "etimedout",
+    "getaddrinfo", "name resolution", "dns", "tls", "ssl", "proxy", "socket error",
+)
+_PROBE_TIMEOUT_MARKERS = (
+    "timed out", "timeout", "deadline exceeded",
+)
+_PROBE_STARTUP_MARKERS = (
+    "command not found", "no such file", "cli not found", "permission denied",
+    "exec format error", "enoent", "eacces",
+)
+# OSError.errno 的结构化启动失败：CLI 不存在/不可执行/无执行权限。
+_PROBE_STARTUP_ERRNOS = (errno.ENOENT, errno.EACCES, errno.ENOEXEC)
+
+
+def _classify_probe_failure(error: str, returncode: int | None = None) -> str:
+    """把失败归到启动/鉴权/网络/超时四类；其余归 cli_error。
+
+    结构化信号（退出码、调用方给出的 errno 判定）优先；文本匹配只在没有结构化
+    信号时兜底，故调用方应尽量先判 returncode/errno 再落到本函数。
+    """
+    if returncode in _PROBE_AUTH_CODES:
+        return _PROBE_FAIL_AUTH
+    text = (error or "").lower()
+    if _PROBE_AUTH_CODE_RE.search(text) or any(m in text for m in _PROBE_AUTH_MARKERS):
+        return _PROBE_FAIL_AUTH
+    if any(m in text for m in _PROBE_NETWORK_MARKERS):
+        return _PROBE_FAIL_NETWORK
+    if any(m in text for m in _PROBE_TIMEOUT_MARKERS):
+        return _PROBE_FAIL_MODEL_TIMEOUT
+    if any(m in text for m in _PROBE_STARTUP_MARKERS):
+        return _PROBE_FAIL_STARTUP
+    return _PROBE_FAIL_CLI
+
+
+def probe_timeout_budget(engine_name: str, descriptor: dict | None = None) -> float:
+    """该引擎 cli_run 深探的实际超时预算（秒，已 clamp）。
+
+    来源优先级：RUNTIME_PROBE_TIMEOUT_<ENGINE> > descriptor probe.timeout >
+    缺省 _PROBE_TIMEOUT。非数值/非有限值回退缺省；越界夹到
+    [_PROBE_TIMEOUT_MIN, _PROBE_TIMEOUT_MAX]。descriptor 已解析时传入，
+    避免重复查注册表（probe_deep 已持有该引擎 descriptor）。
+    """
+    import math
+    import os
+    if descriptor is None:
+        try:
+            from src.domains.runtime.engine.descriptor import get_registry
+            descriptor = get_registry().get(engine_name)
+        except Exception as e:  # noqa: BLE001 - 注册表不可用按缺省预算探活
+            log.warning(f"{engine_name} probe timeout lookup failed: {e}")
+    probe = (descriptor or {}).get("probe") or {}
+    canonical = (descriptor or {}).get("canonical") or engine_name or ""
+    env_key = "RUNTIME_PROBE_TIMEOUT_" + str(canonical).upper().replace("-", "_")
+    raw = (os.environ.get(env_key) or "").strip()
+    source = env_key
+    if not raw and descriptor:
+        source = "descriptor probe.timeout"
+        raw = str(probe.get("timeout") or "").strip()
+    if not raw:
+        return _PROBE_TIMEOUT
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"{engine_name} probe timeout {source}={raw!r} not numeric, "
+                    f"using default {_PROBE_TIMEOUT:.0f}s")
+        return _PROBE_TIMEOUT
+    if not math.isfinite(val):
+        log.warning(f"{engine_name} probe timeout {source}={raw!r} not finite, "
+                    f"using default {_PROBE_TIMEOUT:.0f}s")
+        return _PROBE_TIMEOUT
+    clamped = min(max(val, _PROBE_TIMEOUT_MIN), _PROBE_TIMEOUT_MAX)
+    if clamped != val:
+        log.warning(f"{engine_name} probe timeout {source}={val:.0f}s out of range "
+                    f"[{_PROBE_TIMEOUT_MIN:.0f}, {_PROBE_TIMEOUT_MAX:.0f}], "
+                    f"clamped to {clamped:.0f}s")
+    return clamped
 
 # 探活文本窗口（字符）：成功输出、异常文本取首段；失败原因按流各取尾部再合并。
 # 取 200 是因为单条根因行及其上下文实测落在该长度内（atomcode 5.2.8 模型不存在
@@ -23,7 +143,9 @@ _PROBE_TEXT_CHARS = 200
 #     initialize → resume → new → prompt，故步数由 ×2 改 ×3）；冷启动重试是再跑一次
 #     完整尝试（再至多 120s），不是 30s；
 #   - descriptor 面有 4 个 acp_handshake 引擎（hermes / hwcloud / aishell-dsh /
-#     codearts-acp）+ 7 个 cli_run 引擎，4×120 + 7×30 = 690s ≫ 300s。
+#     codearts-acp）+ 7 个 cli_run 引擎，其中 codex 声明 probe.timeout=180s：
+#     4×120 + 6×30 + 180 = 840s ≫ 300s（单引擎上界 600s 甚至大于总预算本身，
+#     故先探到的慢引擎会挤占后探引擎，由下一轮补探纠正）。
 # 预算耗尽的引擎按 fail 记账（agent.py _worker_probe_once）并继续下一引擎，由
 # `_worker_probe_loop`（默认 1800s 周期，Issue #6187 D）下一轮补探纠正——探测结果
 # 是暂时性结论，不是永久离线判定。
@@ -139,17 +261,27 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     if mode == "acp_handshake":
         token = probe.get("impl")
         if not token or token not in _ACP_IMPLS:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "reason": _PROBE_FAIL_CLI,
                     "error": f"probe.mode=acp_handshake 但 impl 未注册: {token!r}"}
         _remaining = probe_remaining(deadline)
         if _remaining is not None and _remaining <= 0:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "reason": _PROBE_FAIL_BUDGET,
                     "error": "probe budget exhausted before acp handshake"}
         fn = _load_hook(_ACP_IMPLS, token)
-        return _call_acp_impl(fn, cli_path, deadline)
+        result = _call_acp_impl(fn, cli_path, deadline)
+        # ACP 实现只报 error/retryable：reason 缺失时在本层补，否则心跳落库把它写成
+        # 空串——与「本机未上报」不可区分，运维看到的失败等于没有原因。
+        if isinstance(result, dict) and result.get("status") == "fail" and not result.get("reason"):
+            result["reason"] = _PROBE_FAIL_ACP
+        return result
 
     if mode == "none":
         return {"status": "skip", "latency": 0, "error": "probe.mode=none"}
+
+    # 预算在开跑前解析：预检/钩子出口也要报 configured_budget（此时 budget=0，
+    # 表示没有为等待开出时间窗）。
+    _budget = probe_timeout_budget(engine_name, d)
 
     # Issue #3820: opencode deep-probe precheck - minimal model call
     # (max_tokens=1). Non-empty model_err means the configured model name is
@@ -164,7 +296,9 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     if engine_name.startswith("opencode"):
         model_err = _opencode_model_probe_error()
         if model_err:
-            return {"status": "fail", "latency": 0, "error": model_err}
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_CLI, "error": model_err}
 
     cmd = list(probe["command"])
     if cli_path:
@@ -172,7 +306,9 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     args_hook = probe.get("args_hook")
     if args_hook:
         if args_hook not in _ARGS_HOOKS:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_CLI,
                     "error": f"probe.args_hook 未注册: {args_hook!r}"}
         try:
             hook = _load_hook(_ARGS_HOOKS, args_hook)
@@ -183,7 +319,9 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     hook_token = probe.get("env_hook")
     if hook_token:
         if hook_token not in _ENV_HOOKS:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_CLI,
                     "error": f"probe.env_hook 未注册: {hook_token!r}"}
         import os
         try:
@@ -193,10 +331,14 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
             log.warning(f"{engine_name} probe env hook failed: {e}")
     start = time.time()
     _remaining = probe_remaining(deadline)
+    # budget = 本次实际生效的超时（deadline 会把配置预算压窄），配置值另报
+    # configured_budget：下游按 budget 判断实际等了多久，两种语义不能共用一键。
     if _remaining is not None and _remaining <= 0:
-        return {"status": "fail", "latency": 0,
+        return {"status": "fail", "latency": 0, "budget": 0.0,
+                "configured_budget": _budget,
+                "reason": _PROBE_FAIL_BUDGET,
                 "error": "probe budget exhausted before cli_run"}
-    _timeout = _PROBE_TIMEOUT if _remaining is None else min(float(_PROBE_TIMEOUT), _remaining)
+    _timeout = _budget if _remaining is None else min(_budget, _remaining)
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
@@ -205,7 +347,8 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         latency = round(time.time() - start, 1)
         if result.returncode == 0:
             output = (result.stdout or "").strip()[:_PROBE_TEXT_CHARS]
-            return {"status": "ok", "latency": latency, "error": "", "output": output}
+            return {"status": "ok", "latency": latency, "budget": _timeout,
+                    "configured_budget": _budget, "error": "", "output": output}
         # codex 这类 CLI 先往 stderr 打一行进度（"Reading additional input from
         # stdin..."），真正的失败原因在 stdout 的 JSON 或 stderr 后续行。两路各自
         # 取尾部再合并——只取合并文本的尾部，stdout 较长时会把 stderr 的根因整段
@@ -213,12 +356,21 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         _parts = [(result.stderr or "").strip()[-_PROBE_TEXT_CHARS:],
                   (result.stdout or "").strip()[-_PROBE_TEXT_CHARS:]]
         err = "\n".join(p for p in _parts if p)
-        return {"status": "fail", "latency": latency, "error": f"exit={result.returncode}: {err}"}
+        return {"status": "fail", "latency": latency, "budget": _timeout,
+                "configured_budget": _budget,
+                "reason": _classify_probe_failure(err, result.returncode),
+                "error": f"exit={result.returncode}: {err}"}
     except subprocess.TimeoutExpired:
-        return {"status": "fail", "latency": round(time.time() - start, 1),
-                "error": f"timeout ({_timeout:.0f}s)"}
+        latency = round(time.time() - start, 1)
+        return {"status": "fail", "latency": latency, "budget": _timeout,
+                "configured_budget": _budget,
+                "reason": _PROBE_FAIL_MODEL_TIMEOUT,
+                "error": f"timeout (budget={_timeout:.1f}s, elapsed={latency:.1f}s): "
+                         f"model response exceeded budget"}
     except FileNotFoundError:
-        return {"status": "fail", "latency": 0, "error": "CLI not found"}
+        return {"status": "fail", "latency": 0, "budget": _timeout,
+                "configured_budget": _budget,
+                "reason": _PROBE_FAIL_STARTUP, "error": "CLI not found"}
     except OSError as e:
         # spawn 三态：资源类 spawn 失败（EMFILE/ENOMEM 等）单独成态——消费方
         # service.py 认领闸门与 recovery 连续失败告警依赖 spawn_failed 拦截派单
@@ -227,11 +379,20 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         latency = round(time.time() - start, 1)
         _msg = f"{type(e).__name__}: {e}"[:_PROBE_TEXT_CHARS]
         if _is_spawn_failure(e):
-            return {"status": "spawn_failed", "latency": latency,
+            return {"status": "spawn_failed", "latency": latency, "budget": _timeout,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_STARTUP,
                     "error": f"spawn failed: {_msg}"}
-        return {"status": "fail", "latency": latency, "error": _msg}
+        # errno 是启动失败的结构化判据（CLI 不存在/不可执行/无权限），不靠文本。
+        _reason = (_PROBE_FAIL_STARTUP if e.errno in _PROBE_STARTUP_ERRNOS
+                   else _classify_probe_failure(_msg))
+        return {"status": "fail", "latency": latency, "budget": _timeout,
+                "configured_budget": _budget, "reason": _reason, "error": _msg}
     except Exception as e:
-        return {"status": "fail", "latency": round(time.time() - start, 1), "error": str(e)[:_PROBE_TEXT_CHARS]}
+        _msg = str(e)[:_PROBE_TEXT_CHARS]
+        return {"status": "fail", "latency": round(time.time() - start, 1),
+                "budget": _timeout, "configured_budget": _budget,
+                "reason": _classify_probe_failure(_msg), "error": _msg}
 
 def _opencode_model_probe_error() -> str:
     try:

@@ -42,6 +42,7 @@ from src.kernel.config import log, WORKSPACE_DIR
 
 # 纯读游标：三库自有 DSN 下走独立连接，不陪跑进程级 db_lock（见 db_read.py 说明）。
 from src.domains.runtime.db_read import runtime_read
+from src.domains.runtime import issues_center_repo as _issue_repo
 
 from src.kernel import task_conversation_metrics
 from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
@@ -54,6 +55,12 @@ from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITL
 # 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
 _PROGRESS_SOURCE_STATUSES = (
     "active", "processing", "awaiting_input", "pending_review", FAILED_ISSUE_STATUS)
+
+# 用户显式确认完成时可一并收敛的既有状态：可续期集合去掉失败态（与
+# terminal_disposition 的可关闭口径同源），避免调用方各自手写「只补 pending_review」
+# 而漏掉 awaiting_input，留下 status 不收敛、stage 被推进到 done 的错位。
+CONFIRMABLE_ISSUE_STATUSES = tuple(
+    s for s in RESUMABLE_ISSUE_STATUSES if s != FAILED_ISSUE_STATUS)
 _PROGRESS_SOURCE_SQL = ",".join(f"'{s}'" for s in _PROGRESS_SOURCE_STATUSES)
 # 末节点收口（finalize_issue_to_pending_review）来源：不含已在 pending_review 的单。
 _FINALIZE_SOURCE_STATUSES = tuple(
@@ -61,6 +68,11 @@ _FINALIZE_SOURCE_STATUSES = tuple(
 _FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
 # 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
 _ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
+# 待审核通知正文的显示截断点（不是持久化契约：events.result 落库不截断）。取值沿用
+# 仓库对事件摘要类字段的既有口径——`src/domains/runtime/event_store.py` 的
+# `mark_event_superseded` 把事件 `result` 摘要按 200 截（本项目既有记录）。目标渠道卡片
+# 的真实字数限额仍未取证，超长只在此截断并加省略号。
+_FINALIZE_REVIEW_SUMMARY_MAX_CHARS = 200
 # Issue #5304：从常规运行态单源派生，避免 "active"/"processing" 字面量在多处散落。
 # 仅收窄为 active/processing：awaiting_input 表示「等用户输入」，合并事件不得替用户
 # 消化澄清点；纳入会与 #1573「awaiting_input 不恢复、stage 仍推进」契约及 plan.md
@@ -1408,7 +1420,10 @@ def _resume_issue_rows(repo_key: str, issue_number: int, from_statuses: tuple,
             if new_stage:
                 _target_stage = new_stage
                 _target_owner = new_owner or _owner
-            elif fallback_pending_review_stage and _stage == "pending_review":
+            elif fallback_pending_review_stage and _stage in ("pending_review", "awaiting_input"):
+                # 等待澄清态（stage=awaiting_input）恢复后阶段必须回到 owner 节点：只翻 status 时
+                # 阶段仍停在 awaiting_input，而 _STAGE_EVENT_AGENT_MAP 没有该列，评论恢复后照旧
+                # no route 跳过。
                 _target_stage = _resume_stage(_owner)
             if _target_stage:
                 c.execute(
@@ -2035,17 +2050,13 @@ def _read_issue_status(repo_key: str, issue_number: int, c=None) -> str:
     传入 ``c`` 时复用调用方游标（调用方须已持 ``db_lock``），用于同一事务内的读取/写后复读；
     不传则自取锁与游标。
     """
-    _sql = "SELECT status FROM issue WHERE repo_key=? AND issue_number=?"
-    _args = (repo_key, issue_number)
     try:
         if c is not None:
-            c.execute(_sql, _args)
-            _r = c.fetchone()
+            _r = _issue_repo.select_issue_status(c, repo_key, issue_number)
             return issue_status_text(_r[0] if _r else "")
         with db_lock:
             _cur = _rt_db.cursor()
-            _cur.execute(_sql, _args)
-            _r = _cur.fetchone()
+            _r = _issue_repo.select_issue_status(_cur, repo_key, issue_number)
         return issue_status_text(_r[0] if _r else "")
     except Exception as _e:
         log.warning(f"read issue status failed {repo_key}/#{issue_number}: {_e}")
@@ -2066,8 +2077,7 @@ def read_issue_row_by_id(issue_id) -> tuple:
     try:
         with db_lock:
             c = _rt_db.cursor()
-            c.execute("SELECT stage, status FROM issue WHERE id=?", (issue_id,))
-            _r = c.fetchone()
+            _r = _issue_repo.select_issue_stage_status_by_id(c, issue_id)
         if not _r:
             return (False, "", "")
         return (True, (_r[0] or ""), issue_status_text(_r[1]))
@@ -2679,22 +2689,20 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
         _leftover_ph = ",".join("?" for _ in _leftover)
         # 系统留痕（重派/停滞/阻塞）不是执行载体：与 pipeline_status 同口径排除，
         # 否则它会顶替原节点的真实终态（QA #5402 F-2）。
-        _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
-        _trace_ph = ",".join("?" for _ in _trace)
+        _scope_e, _scope_e_params = _event_scope_sql(_num_s, "e.")
+        _scope_e2, _scope_e2_params = _event_scope_sql(_num_s, "e2.")
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT agent_type, status, seq FROM events e WHERE repo_key=? "
-                "AND issue_id IN (?, ?) "
-                f"AND status NOT IN ({_leftover_ph}) "
-                f"AND event_type NOT IN ({_trace_ph}) "
-                "AND seq = (SELECT MAX(seq) FROM events e2 "
-                "WHERE e2.repo_key=e.repo_key AND e2.issue_id IN (?, ?) "
-                "AND e2.agent_type=e.agent_type "
-                f"AND e2.status NOT IN ({_leftover_ph}) "
-                f"AND e2.event_type NOT IN ({_trace_ph}))",
-                (repo_key, f"#{_num_s}", _num_s, *_leftover, *_trace,
-                 f"#{_num_s}", _num_s, *_leftover, *_trace))
+                f"{_scope_e}"
+                f"AND e.status NOT IN ({_leftover_ph}) "
+                "AND e.seq = (SELECT MAX(seq) FROM events e2 "
+                "WHERE e2.repo_key=e.repo_key AND e2.agent_type=e.agent_type "
+                f"{_scope_e2}"
+                f"AND e2.status NOT IN ({_leftover_ph}))",
+                (repo_key, *_scope_e_params, *_leftover,
+                 *_scope_e2_params, *_leftover))
             for _ag, _st, _seq in c.fetchall():
                 if _ag:
                     _st = _st or ""
@@ -2706,6 +2714,117 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
     except Exception as _e:
         log.warning(f"auto-finalize: latest event status query failed {repo_key}/{issue_id_tag}: {_e}")
         return out
+
+def _event_scope_sql(num_s: str, alias: str = "") -> tuple:
+    """``events`` 范围谓词的单一出处：``issue_id`` 双形态（带/不带 ``#``）+ 排除系统留痕。
+
+    返回 ``(sql, params)``：``sql`` 以 ``AND`` 起头可直接拼进已有 ``WHERE``；``alias``
+    传列前缀（``"e."`` / ``"e2."``），``params`` 按 ``?`` 的出现顺序排列。系统留痕
+    （重派/停滞/阻塞）不是执行载体，混进来会顶替原节点的真实终态。
+    """
+    _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
+    _ph = ",".join("?" for _ in _trace)
+    _sql = (f"AND {alias}issue_id IN (?, ?) "
+            f"AND {alias}event_type NOT IN ({_ph}) ")
+    return _sql, (f"#{num_s}", num_s, *_trace)
+
+
+def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -> tuple:
+    """把 stage 条件写成 ``pending_review``，返回 ``(landed, notify)`` 两个判据。
+
+    ``landed``：本次是否真的把 stage 写成 ``pending_review``（返回值与补偿动作依赖它）。
+    ``notify``：本次是否应发待审核通知。
+
+    判据与写入落在同一条语句里（``stage<>'pending_review'``），不先读后写，并发收口
+    不会各自读到旧 stage 各发一次。写入异常时 ``landed=False`` 而 ``notify=True``：
+    下一次收口因 stage 已离开末棒角色不会再走到这里，漏发无法补偿；重复投递只会在
+    *同一进程、90 秒窗口内*被通知侧 ``_DEDUPE`` 吸收，跨进程或超窗口不兜底——宁可
+    重发也不漏发。
+    """
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "UPDATE issue SET stage='pending_review', owner_agent=? "
+                "WHERE repo_key=? AND issue_number=? AND COALESCE(stage,'')<>'pending_review'",
+                (owner_agent, repo_key, issue_number))
+            _rt_db.commit()
+            _flipped = c.rowcount > 0
+            # 这条写入是「首次进入待审核」的权威判据，留痕不能指望 setter 代偿
+            # （setter 失败正是本判据要覆盖的场景）。
+            log.info(f"[im-notify] pending_review stage claim "
+                     f"{'flipped' if _flipped else 'already-pending'} "
+                     f"{repo_key}/#{issue_number}")
+            return _flipped, _flipped
+    except Exception as _e:  # noqa: BLE001 - 未落地但按已翻转处理，宁重发不漏发
+        log.warning(f"[im-notify] pending_review stage claim failed, "
+                    f"notify anyway {repo_key}/#{issue_number}: {_e}")
+        return False, True
+
+
+def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tuple:
+    """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
+
+    取该 Issue 末棒（``agent_type``）自己最新一条 completed 事件的结论：优先
+    ``structured_output.conclusion``，缺失时退回 ``result``；两条来源合成后统一在
+    ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 处截断并加省略号。PR 号取同一事件 payload
+    的 ``pull_request.number``。
+    任何解析失败一律降级为空串/空引用，兜底文案由调用方决定。
+
+    ``issue_number`` 保持平台原生形态（数字或 gitee 字符串 ident），编号归一走
+    ``_issue_num_or_ident``，不得再 ``int()`` 强转——ident 强转必抛且被吞，通知正文归空。
+    事件查询与 ``_issue_latest_event_status_by_agent`` 同口径：``issue_id`` 兼容带/不带
+    ``#`` 两种历史形态，并排除 ``SYSTEM_TRACE_EVENT_TYPES``（系统留痕不是执行载体）。
+    """
+    import json as _json
+    from src.api.session_store import _issue_num_or_ident
+    _summary, _refs = "", ""
+    _num = _issue_num_or_ident(issue_number)
+    if _num is None:
+        return _summary, _refs
+    _num_s = str(_num)
+    _scope_sql, _scope_params = _event_scope_sql(_num_s)
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT structured_output, result, payload FROM events "
+                "WHERE repo_key=? AND status='completed' "
+                f"{_scope_sql} AND agent_type=? "
+                "ORDER BY seq DESC LIMIT 1",
+                (repo_key, *_scope_params, agent_type))
+            _row = c.fetchone()
+    except Exception as _e:  # noqa: BLE001 - 通知正文失败不得影响收口
+        log.warning(f"[im-notify] finalize review summary read failed "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        return _summary, _refs
+    if not _row:
+        return _summary, _refs
+    try:
+        _so = _json.loads(_row[0] or "{}") if _row[0] else {}
+        if isinstance(_so, dict):
+            _summary = str(_so.get("conclusion") or "").strip()
+    except Exception as _e:  # noqa: BLE001 - 解析损坏只降级，但要留证
+        log.warning(f"[im-notify] review summary parse failed (structured_output) "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        _summary = ""
+    if not _summary:
+        _summary = str(_row[1] or "").strip()
+    if len(_summary) > _FINALIZE_REVIEW_SUMMARY_MAX_CHARS:
+        _summary = (_summary[: _FINALIZE_REVIEW_SUMMARY_MAX_CHARS - 1].rstrip() + "…")
+    try:
+        _pl = _json.loads(_row[2] or "{}") if _row[2] else {}
+        _pr = (_pl.get("pull_request") or {}).get("number") if isinstance(_pl, dict) else None
+        if _pr:
+            _refs = f"PR #{_pr}"
+    except Exception as _e:  # noqa: BLE001 - 解析损坏只降级，但要留证
+        log.warning(f"[im-notify] review summary parse failed (payload) "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        _refs = ""
+    # 角色 tag 是内部枚举，用户可见正文只给结论；标题与引导语由
+    # `_run_pending_review_notify` 承担，空正文时它回落「请审核确认交付结果」。
+    return _summary, _refs
+
 
 def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: str,
                                      source: str = "pipeline") -> str:
@@ -2812,6 +2931,10 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             from src.api.qa_gate import gate_or_annotate
             _qa_info = gate_or_annotate(repo_key, _num)
             if _qa_info.get("blocked"):
+                # 门禁只推进 stage、不改 status，「首次进入待审核」就是触达判据：
+                # 由 _claim_pending_review_stage 的条件写给出，不另做先读后写。
+                _claim_landed, _first_pending = _claim_pending_review_stage(
+                    repo_key, _num, agent_type)
                 _stage_ok = True
                 try:
                     from src.api.session_store import set_issue_stage
@@ -2829,6 +2952,24 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                 except Exception as _ie:
                     _stage_ok = False
                     log.warning(f"Issue #1963: pending_review staging unavailable: {_ie}")
+                # 同口径触达：门禁拦截后需求同样停在待审核列，首次翻转即调度一次；
+                # 通知失败只记日志，不改门禁返回值。
+                # 判据只认 claim 的翻转结果：setter 失败只影响返回值与日志，
+                # 否则 stage 已被 claim 写成 pending_review 而本次又不发，
+                # 下一次 claim 返回 False，这条通知就永久丢了。
+                if _first_pending:
+                    try:
+                        _schedule_pending_review_notify(
+                            repo_key, _num,
+                            "QA 门禁未通过，交付结果待人工判断（需求已转入待人工确认）", "")
+                        log.info(f"[im-notify] qa blocked → pending_review notify scheduled "
+                                 f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')})")
+                    except Exception as _ne:  # noqa: BLE001 - 通知失败不得影响门禁结论
+                        log.warning(f"[im-notify] qa blocked notify failed "
+                                    f"{repo_key}/{_tag}: {_ne}")
+                # 返回值只认真实写入：claim 命中（_claim_landed）时 setter 失败不代表
+                # 「未落库」；claim 异常时 stage 并未落地，仍按写入失败回报。
+                _stage_ok = _stage_ok or _claim_landed
                 log.info(f"Issue #1739: qa failed → pending_review "
                          f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')}, stage_ok={_stage_ok})")
                 return "qa_failed_blocked" if _stage_ok else "qa_failed_blocked_stage_error"
@@ -2860,6 +3001,19 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                 log.warning(f"finalize stage=pending_review retry failed {repo_key}/{_tag}: {_se2} "
                             f"(will be compensated on next event)")
         # done 通知已按用户裁定移除（2026-12-07）：全链完成不再发 IM 推送。
+        # 待审核触达：状态首次翻转到 pending_review 时，经显式 pending-review 端点同款
+        # 通道调度一次（_changed 即首次；重复置入在上面走 noop:pending_review 提前返回），
+        # 正文带末棒结论与 PR 引用。通知失败只记日志，不回滚收口。
+        try:
+            _rp, _refs = _finalize_review_summary(repo_key, _num, agent_type)
+            # 空正文时给一条事实而非引导语：卡片头的「请审核确认以下交付审核点」
+            # 已由包装器承担，正文再复述同一诉求只会占掉篇幅。
+            _schedule_pending_review_notify(repo_key, _num, _rp or "本次结论未能读取", _refs)
+            log.info(f"[im-notify] finalize→pending_review notify scheduled "
+                     f"{repo_key}/{_tag} (agent={agent_type})")
+        except Exception as _ne:  # noqa: BLE001 - 通知失败不得回滚收口
+            log.warning(f"[im-notify] finalize→pending_review schedule failed "
+                        f"{repo_key}/{_tag}: {_ne}")
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
@@ -3026,23 +3180,13 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
     with db_lock:
         c = _rt_db.cursor()
         try:
-            c.execute(
-                "SELECT title FROM events WHERE repo_key=? AND issue_id=? AND title!='' "
-                "ORDER BY seq DESC LIMIT 1",
-                (repo_key, f"#{issue_number}")
-            )
-            row = c.fetchone()
+            row = _issue_repo.select_latest_event_title(c, repo_key, f"#{issue_number}")
             if row:
                 t = row[0] or ""
                 if not _is_placeholder(t):
                     return t
             # payload 兜底：从 issue_opened 事件的 payload 中提取真实标题
-            c.execute(
-                "SELECT payload FROM events WHERE repo_key=? AND issue_id=? AND event_type='issue_opened' "
-                "ORDER BY seq ASC LIMIT 1",
-                (repo_key, f"#{issue_number}")
-            )
-            prow = c.fetchone()
+            prow = _issue_repo.select_issue_opened_payload(c, repo_key, f"#{issue_number}")
             if prow:
                 import json as _json
                 try:
@@ -3369,24 +3513,26 @@ def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
             return ""
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
-                      (repo_key, _num))
-            row = c.fetchone()
+            row = _issue_repo.select_issue_status_by_tag(c, repo_key, _num)
         return (row[0] if row else "") or ""
     except Exception:
         return ""
 
 
-def _schedule_pending_review_notify(repo_key: str, issue_number: int,
+def _schedule_pending_review_notify(repo_key: str, issue_number: int | str,
                                     review_points: str, references: str = ""):
     """缺口 2（Issue #1211）：解析 issue 归属用户通知目标 → 调度 _run_pending_review_notify。
 
     复用显式 pending-review 端点同款链路（_resolve_issue_notify_targets + fire-and-forget），
-    best-effort：解析/调度失败仅日志。
+    best-effort：解析/调度失败仅日志。``issue_number`` 接受数字与 gitee 字符串 ident，
+    编号归一走 ``_issue_num_or_ident``。
     """
     try:
-        _num = int(issue_number or 0)
-        if not _num:
+        # gitee 字符串 ident 会流经末节点收口：编号归一走 _issue_num_or_ident，
+        # int() 强转对 ident 必抛并被此处 except 吞掉 → 待审核通知静默不发。
+        from src.api.session_store import _issue_num_or_ident
+        _num = _issue_num_or_ident(issue_number)
+        if _num is None:
             return
         targets = _resolve_issue_notify_targets(repo_key, _num)
         _fire_notify_coro(_run_pending_review_notify(
@@ -3960,10 +4106,14 @@ def _resolve_user_chat_bot(bm, user_id: str):
 # 避免 UI/生命周期消费方把 "created" 误当归属节点展示（stage 与 owner 不复用同名值）。
 _STAGE_CREATED_OWNER = "pending_trigger"
 
-def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "") -> None:
+def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "",
+                              title: str = "", description: str = "",
+                              creator: str = "") -> None:
     """Issue #6715：上游建单号一落地就写 no-dispatch 标记，缩小回声抢先派发的窗口。
 
     卡片行尚未建档时先建最小行再写标记；后续 ensure_issue_task 幂等复用该行。
+    最小行携带建单已知的 title/description/creator——复用分支不回填 description、
+    created_by 仅在空值时补写，缺此三字段会使挂单卡片丢失描述并把创建人写成 assignee。
     失败仅告警——建档路径会再次写入，派发入口仍以标记读取结果为准。
     """
     from src.kernel.repo_key import to_repo_key, um_column_for_repo
@@ -3985,7 +4135,8 @@ def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "") -
         if _mark():
             return
         from src.domains.runtime.public import ensure_issue_card
-        ensure_issue_card(repo_key, _num, assignee or "", um_column_for_repo(repo_key))
+        ensure_issue_card(repo_key, _num, assignee or "", um_column_for_repo(repo_key),
+                          title=title, description=description, creator=creator)
         _mark()
     except Exception as _e:  # noqa: BLE001 - 标记早写失败由建档/派发路径兜底
         log.warning(f"persist no_dispatch failed for {repo_key}#{_num}: {_e}")
@@ -4238,12 +4389,16 @@ def cancel_issue_task(repo_key: str, issue_number: int):
     return affected
 
 def resume_issue_task(repo_key: str, issue_number: int):
-    """Issue 评论恢复任务"""
+    """会话内「恢复任务」状态收口（cancelled/failed → active）。
+
+    Issue 评论 ``/resume`` 与卡片恢复按钮已改为共用 ``issue_resume_core``（置
+    processing 并续派）；此处仅服务会话通道，不负责续派。
+    """
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
             "UPDATE issue SET status='active', completed_reason=NULL, completed_at=NULL "
-            "WHERE repo_key=? AND issue_number=? AND status='cancelled'",
+            "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
             (repo_key, issue_number))
         affected = c.rowcount
         _rt_db.commit()
@@ -5333,17 +5488,14 @@ def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider:
     _now = _external_sync_now()
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"INSERT INTO {_ISSUE_EXTERNAL_SYNC_TABLE} "
-            "(id, repo_key, owner, repo, provider, preassigned_number, issue_number, "
-            " title, body, assignee, creator, scene_id, scene_name, trigger_pipeline, "
-            " status, attempts, next_retry_at, last_error, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
-            (_id, repo_key, owner, repo, provider, preassigned_number, "",
-             title, body_text, assignee, creator, scene_id, scene_name,
-             1 if trigger_pipeline else 0,
-             _external_sync_stamp(_now), _external_sync_stamp(_now)),
-        )
+        _issue_repo.insert_external_sync_row(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE,
+            row_id=_id, repo_key=repo_key, owner=owner, repo=repo, provider=provider,
+            preassigned_number=preassigned_number, issue_number="",
+            title=title, body=body_text, assignee=assignee, creator=creator,
+            scene_id=scene_id, scene_name=scene_name,
+            trigger_pipeline=trigger_pipeline,
+            created_at=_external_sync_stamp(_now), updated_at=_external_sync_stamp(_now))
         _rt_db.commit()
     return _id
 
@@ -5355,24 +5507,13 @@ def _claim_external_sync_rows(limit: int = 10, now: float | None = None) -> list
     _claimed: list[dict] = []
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"SELECT * FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
-            "WHERE status IN ('pending','failed') AND next_retry_at<=? "
-            "ORDER BY created_at ASC, id ASC LIMIT ?", (_now, int(limit)))
-        _cols = [d[0] for d in (c.description or [])]
-        _rows = []
-        while True:
-            _r = c.fetchone()
-            if not _r:
-                break
-            _rows.append(_r)
+        _cols, _rows = _issue_repo.select_claimable_external_sync_rows(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE, _now, limit)
         for _r in _rows:
             _row = dict(zip(_cols, _r))
-            c.execute(
-                f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='syncing', updated_at=? "
-                "WHERE id=? AND status IN ('pending','failed')",
-                (_external_sync_stamp(_now), _row["id"]))
-            if c.rowcount:
+            if _issue_repo.mark_external_sync_syncing(
+                    c, _ISSUE_EXTERNAL_SYNC_TABLE,
+                    _external_sync_stamp(_now), _row["id"]):
                 _row["status"] = "syncing"
                 _claimed.append(_row)
         _rt_db.commit()
@@ -5386,11 +5527,10 @@ def _fail_external_sync_row(row: dict, last_error: str, now: float | None = None
     _next = _now + _external_sync_backoff_sec(_attempts)
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='failed', attempts=?, "
-            "next_retry_at=?, last_error=?, updated_at=? WHERE id=?",
-            (_attempts, _next, str(last_error)[:500], _external_sync_stamp(_now),
-             row["id"]))
+        _issue_repo.mark_external_sync_failed(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE,
+            _attempts, _next, str(last_error)[:500],
+            _external_sync_stamp(_now), row["id"])
         _rt_db.commit()
     log.warning(f"issue_external_sync: row {row['id']} failed (attempts={_attempts}, "
                 f"retry_in={int(_next - _now)}s): {str(last_error)[:160]}")
@@ -5419,10 +5559,9 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
     _no_dispatch = not bool(int(row.get("trigger_pipeline", 1)))
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='synced', issue_number=?, "
-            "attempts=attempts+1, last_error='', updated_at=? WHERE id=?",
-            (str(_actual), _external_sync_stamp(_now), row["id"]))
+        _issue_repo.mark_external_sync_synced(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE,
+            str(_actual), _external_sync_stamp(_now), row["id"])
         _rt_db.commit()
     # 本地卡键迁移：新建单号建档（幂等）
     try:
@@ -5549,10 +5688,8 @@ def retry_failed_issue_sync(now: float | None = None) -> int:
     _now = _external_sync_now() if now is None else now
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='pending', next_retry_at=0, "
-            "updated_at=? WHERE status='failed'", (_external_sync_stamp(_now),))
-        _n = c.rowcount or 0
+        _n = _issue_repo.reset_failed_external_sync(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE, _external_sync_stamp(_now))
         _rt_db.commit()
     return int(_n)
 
@@ -5581,14 +5718,8 @@ def get_external_sync_status(repo_key: str, issue_number) -> dict | None:
             return None
         with db_lock:
             c = _rt_db.cursor()
-            c.execute(
-                f"SELECT status, preassigned_number, issue_number, attempts, "
-                f"next_retry_at, last_error, created_at, updated_at "
-                f"FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
-                "WHERE repo_key=? AND (preassigned_number=? OR issue_number=?) "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (repo_key, _num, _num))
-            _r = c.fetchone()
+            _r = _issue_repo.select_external_sync_status(
+                c, _ISSUE_EXTERNAL_SYNC_TABLE, repo_key, _num)
         if not _r:
             return None
         return {
@@ -7031,7 +7162,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         # Issue #6715：号一落地先写 no-dispatch，避免 VCS 回声在后续建档/附件处理前抢跑。
         _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
         if _no_dispatch:
-            persist_issue_no_dispatch(repo_key, issue_num, assignee=assignee)
+            persist_issue_no_dispatch(repo_key, issue_num, assignee=assignee,
+                                      title=body.title.strip(),
+                                      description=body.description or "",
+                                      creator=_creator_login)
         # Issue #3250：把新标题写回查重索引，批量造单后续不必再翻页
         try:
             from src.domains.runtime.vcs.api_client import remember_open_issue_title
@@ -7448,22 +7582,71 @@ def _attach_delete(owner: str, repo: str, issue_number, filename: str) -> bool:
         return True
     return False
 
-def _attach_count(owner: str, repo: str, issue_number) -> int:
-    """Issue #926：仅统计附件数量（分页列表瘦身）。
+def _attach_filename(rel: str) -> str:
+    """前缀内相对 key → 附件文件名；目录占位（末段为空）返回空串。
 
-    与 _attach_list 同存储口径，但跳过 URL 预签名与元数据 dict 构造。
+    一条对象"算不算附件"只在这里判断：issue 级清单（`_attach_items`，前缀为
+    ``.../{issue_number}/``）与仓库级聚合（routes 的 `_issue_attachments_batch`，
+    前缀为 ``.../{owner}/{repo}/``）共用本判据，计数与清单条数因此不会漂移。
     """
-    from src.domains.runtime.storage import get_storage
-    storage = get_storage()
+    if not rel or rel.endswith("/"):
+        return ""
+    return rel.rsplit("/", 1)[-1]
+
+def _attach_items(owner: str, repo: str, issue_number, *,
+                  storage=_ATTACH_STORAGE_UNSET) -> list[dict]:
+    """附件原始条目（不签发 URL）：清单与计数的唯一查询入口。
+
+    过滤判据走 `_attach_filename`（OBS 目录占位不算），本地只认普通文件。
+    `_attach_list` 与 `_attach_count` 都经本函数，计数恒等于清单条数（Issue #7033）。
+    """
+    if storage is _ATTACH_STORAGE_UNSET:
+        from src.domains.runtime.storage import get_storage
+        storage = get_storage()
     if storage:
         prefix_key = _attach_obs_key(owner, repo, issue_number, "")
         items, _ = storage.list_objects_with_meta(prefix_key)
-        return sum(1 for item in items if item["key"].rsplit("/", 1)[-1])
+        result = []
+        for item in items:
+            fname = _attach_filename(item["key"])
+            if not fname:
+                continue
+            result.append({
+                "filename": fname,
+                "storage_key": item["key"],
+                "size": item.get("size", 0),
+                "local_path": "",
+            })
+        return result
     attach_dir = _attach_base_dir(owner, repo, issue_number)
+    result = []
     if os.path.isdir(attach_dir):
-        return sum(1 for f in os.listdir(attach_dir)
-                   if os.path.isfile(os.path.join(attach_dir, f)))
-    return 0
+        for fname in sorted(os.listdir(attach_dir)):
+            fpath = os.path.join(attach_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            result.append({
+                "filename": fname,
+                "storage_key": "",
+                "size": os.path.getsize(fpath),
+                "local_path": fpath,
+            })
+    return result
+
+def _attach_count(owner: str, repo: str, issue_number) -> int:
+    """Issue #926：仅统计附件数量（分页列表瘦身）。
+
+    复用 _attach_items：跳过 URL 预签名与元数据 dict 构造，但与清单同过滤条件。
+    """
+    return len(_attach_items(owner, repo, issue_number))
+
+def _attach_issue_dirs(issue_number) -> list[str]:
+    """某 issue 的附件目录集合（清单与计数的单一口径）。
+
+    建单时 pending 附件已迁移到 issue 目录（见建单迁移流程），已建单只看本单
+    目录——共享的 pending 目录不属于任何已建单，计入会把待归档附件算进本单。
+    """
+    return [str(issue_number)] if issue_number else ["pending"]
 
 def _attach_expires_at(expires: int) -> str:
     """附件签名 URL 过期时刻（UTC ISO8601）；expires<=0 视为永久链接 → 空串。
@@ -7493,46 +7676,21 @@ def _attach_list(owner: str, repo: str, issue_number, *,
     from src.domains.runtime.storage import get_storage
     storage = get_storage()
     _expires_at = _attach_expires_at(expires) if storage else ""
-    if storage:
-        prefix_key = _attach_obs_key(owner, repo, issue_number, "")
-        items, _ = storage.list_objects_with_meta(prefix_key)
-        result = []
-        for item in items:
-            fname = item["key"].rsplit("/", 1)[-1]
-            if not fname:
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            result.append({
-                "filename": fname,
-                "url": _attach_url(owner, repo, issue_number, fname,
-                                   expires=expires, storage=storage),
-                "size": item.get("size", 0),
-                "is_image": ext in _ATTACH_IMAGE_EXTS,
-                "expires_at": _expires_at,
-            })
-            if materialize_meta:
-                result[-1]["storage_key"] = item["key"]
-                result[-1]["local_path"] = ""
-        return result
-    # 本地降级（Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url）
-    attach_dir = _attach_base_dir(owner, repo, issue_number)
     result = []
-    if os.path.isdir(attach_dir):
-        for fname in sorted(os.listdir(attach_dir)):
-            fpath = os.path.join(attach_dir, fname)
-            if not os.path.isfile(fpath):
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            result.append({
-                "filename": fname,
-                "url": _attach_url(owner, repo, issue_number, fname, storage=None),
-                "size": os.path.getsize(fpath),
-                "is_image": ext in _ATTACH_IMAGE_EXTS,
-                "expires_at": "",  # 本地静态链接永久有效
-            })
-            if materialize_meta:
-                result[-1]["storage_key"] = ""
-                result[-1]["local_path"] = fpath
+    for item in _attach_items(owner, repo, issue_number, storage=storage):
+        fname = item["filename"]
+        ext = os.path.splitext(fname)[1].lower()
+        result.append({
+            "filename": fname,
+            "url": _attach_url(owner, repo, issue_number, fname,
+                               expires=expires, storage=storage),
+            "size": item["size"],
+            "is_image": ext in _ATTACH_IMAGE_EXTS,
+            "expires_at": _expires_at,
+        })
+        if materialize_meta:
+            result[-1]["storage_key"] = item["storage_key"]
+            result[-1]["local_path"] = item["local_path"]
     return result
 
 
@@ -7899,8 +8057,7 @@ def _get_task_issue_info(task_id: int) -> tuple[str, int, str] | None:
     """从 tasks 表取 repo_key + issue_number + conversation_id（关联 agent_tasks 的键）。"""
     with db_lock:
         c = _rt_db.cursor()
-        c.execute("SELECT repo_key, issue_number, conversation_id FROM issue WHERE id=?", (task_id,))
-        row = c.fetchone()
+        row = _issue_repo.select_task_issue_info(c, task_id)
     if not row:
         return None
     return row[0], row[1], row[2] or ""
@@ -7919,10 +8076,7 @@ def _find_agent_task_ids(repo_key: str, issue_number) -> list[str]:
         iid = "#" + iid
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            "SELECT id FROM agent_tasks WHERE repo_key=? AND issue_id=? ORDER BY created_at DESC",
-            (rk, iid))
-        return [r[0] for r in c.fetchall()]
+        return _issue_repo.select_agent_task_ids(c, rk, iid)
 
 def _build_assignee_filter(assignees: str, clauses: list, params: list):
     """将逗号分隔的 assignees 转成 SQL 过滤（单值 =? / 多值 IN），就地追加到 clauses/params。"""
@@ -8153,8 +8307,7 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
     from src.api.pipeline_status import (
-        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED,
-        STATUS_FAILED_PASSED, STATUS_SKIPPED, passed_failure_indices)
+        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_SKIPPED)
 
     out: dict = {}
     if not keys:
@@ -8250,13 +8403,6 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
                     _row["raw_status"] = _raw_status
                     _row["takeover"] = True
                 _statuses.append(_row)
-        # Issue #6539：与 compute_node_statuses 同口径——更靠后阶段已实际推进时，
-        # 前置失败改标 failed_passed，避免卡片兜底帧把「失败但已继续」画成整条失败。
-        for _i in passed_failure_indices(
-                [r["status_num"] for r in _statuses],
-                [r.get("latest_seq") for r in _statuses]):
-            _statuses[_i]["status"] = "failed_passed"
-            _statuses[_i]["status_num"] = STATUS_FAILED_PASSED
         out[key] = _statuses
 
     return out

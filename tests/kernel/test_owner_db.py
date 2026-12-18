@@ -240,3 +240,50 @@ def test_db_pair_lock_mutual_exclusion_with_session_lock(monkeypatch):
     th_holder.join(5)
     assert not th_holder.is_alive()
     assert not errors, errors
+
+
+def test_connection_identity_is_process_level_across_threads(monkeypatch):
+    """各工作线程的真实连接不同，但失效键必须相同（进程级缓存不能被线程冲掉）。
+
+    场景列缓存是进程级单槽；若失效键含线程本地的连接 id，相邻请求落到不同工作
+    线程时会反复判失效、每次都重探 SHOW COLUMNS（Issue #7040 F6）。
+    """
+    from src.kernel import db_registry, session_manager
+    from src.kernel.owner_db import owner_db
+
+    monkeypatch.setattr(db_registry, "pool_generation", lambda d: 3)
+    # 每次调用返回一条新连接：等价于 db_registry 的线程本地连接，各线程各不相同
+    monkeypatch.setattr(db_registry, "domain_db",
+                        lambda d: types.SimpleNamespace(cursor=lambda *a, **k: None))
+    monkeypatch.setattr(session_manager, "db", object())
+
+    o = owner_db("insight")
+    seen: list[tuple] = []
+
+    def worker():
+        seen.append(o.connection_identity())
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(5)
+
+    assert len(seen) == len(threads)
+    assert len(set(seen)) == 1, f"线程本地连接不应进入失效键：{seen}"
+    assert seen[0] == (3, False)
+
+
+def test_connection_identity_distinguishes_fallback_mode(monkeypatch):
+    """回落进程库与走自有 DSN 必须给出不同的键，才能在 DSN 回落/恢复时重新探测。"""
+    from src.kernel import db_registry, session_manager
+    from src.kernel.owner_db import owner_db
+
+    monkeypatch.setattr(db_registry, "pool_generation", lambda d: 7)
+    monkeypatch.setattr(session_manager, "db", object())
+    monkeypatch.setattr(db_registry, "domain_db", lambda d: None)
+    assert owner_db("insight").connection_identity() == (7, True)
+
+    monkeypatch.setattr(db_registry, "domain_db",
+                        lambda d: types.SimpleNamespace(cursor=lambda *a, **k: None))
+    assert owner_db("insight").connection_identity() == (7, False)

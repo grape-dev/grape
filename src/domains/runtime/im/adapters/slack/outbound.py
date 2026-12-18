@@ -9,6 +9,7 @@ from typing import Any
 
 from ...channel.capability import Capability
 from ...channel.message import OutboundMessage, SendResult
+from ..common.outbound import redact_payload, retry_after_seconds
 from .cards import MAX_ACTION_ELEMENTS, MAX_BLOCKS, card_token, parse_card_token
 from .markdown import SLACK_TEXT_LIMIT, format_mrkdwn, split_text
 from .resolvers import SlackMediaFetcher, SlackRouteRegistry, SlackUserResolver
@@ -63,17 +64,6 @@ async def _default_http_upload(url: str, data: bytes, filename: str,
         raise SlackApiError(f"file upload HTTP {resp.status_code}: {(resp.text or '')[:120]}")
 
 
-def _retry_after_seconds(status_headers: dict, body: dict) -> float:
-    raw = (status_headers or {}).get("Retry-After") or (status_headers or {}).get("retry-after")
-    if raw is None and isinstance(body, dict):
-        raw = body.get("retry_after")
-    try:
-        value = float(raw) if raw is not None else 1.0
-    except Exception:
-        value = 1.0
-    return max(0.0, min(value, 60.0))
-
-
 class SlackClient:
 
     def __init__(self, token: str, *,
@@ -110,14 +100,17 @@ class SlackClient:
         while True:
             status, resp_headers, body = await self._http_post(
                 url, body_in, headers, self._timeout)
-            self.calls.append({"method": method, "payload": _redacted_payload(body_in),
-                               "status": status})
+            self.calls.append({
+                "method": method,
+                "payload": redact_payload(body_in, keys=("token", "app_token", "bot_token")),
+                "status": status,
+            })
             if status == 429 or (isinstance(body, dict) and body.get("error") == "ratelimited"):
                 self.rate_limited += 1
                 if attempt >= self._max_retries:
                     raise SlackApiError(
                         f"{method} rate limited after {attempt + 1} attempts")
-                delay = _retry_after_seconds(resp_headers, body if isinstance(body, dict) else {})
+                delay = retry_after_seconds(resp_headers, body if isinstance(body, dict) else {})
                 log.info("[slack] %s 429, retry in %.1fs (attempt %s)", method, delay, attempt + 1)
                 await self._sleep(delay)
                 attempt += 1
@@ -167,17 +160,6 @@ class SlackClient:
             payload["initial_comment"] = initial_comment[:SLACK_TEXT_LIMIT]
         await self.call("files.completeUploadExternal", payload)
         return file_id
-
-
-def _redacted_payload(payload: dict) -> dict:
-    if not isinstance(payload, dict):
-        return {}
-    redacted = dict(payload)
-    for key in ("token", "app_token", "bot_token"):
-        if key in redacted:
-            redacted[key] = "***"
-    return redacted
-
 
 
 class SlackSender:

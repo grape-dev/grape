@@ -188,6 +188,10 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 // （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
 const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
 
+  // Issue #6765：无 hash 进入工作台默认落需求中心。需要显式落项目场景的入口
+  // （组织仓库 provisioning、仓库切换）各自 nav('dash')，不取默认视图。
+  function _defaultView() { return 'tasks'; }
+
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
   // _replaying: popstate 回放时禁止再次入栈；_histReady: 首个视图用 replaceState，
@@ -1323,7 +1327,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     _applyAppPathRepo().then(function (hit) {
       const h = window.location.hash || '';
-      if (hit && h.length <= 1) { nav('dash'); return; }
+      if (hit && h.length <= 1) { nav(_defaultView()); return; }
       // 深链指名了仓库却没命中：多半是 boot 早于 token 落地 / 接口抖动（曾表现为
       // 「登录后第一次进 /app/owner/repo 掉回引导页，刷新一次才好」）。再试一次，
       // 仍失败才交给 _restoreNavAfterLogin —— 那里不会再用「未绑定」去夺路径。
@@ -1332,7 +1336,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           _applyAppPathRepo().then(function (hit2) {
             if (hit2) {
               const h2 = window.location.hash || '';
-              if (h2.length <= 1) { nav('dash'); return; }
+              if (h2.length <= 1) { nav(_defaultView()); return; }
             }
             _restoreNavAfterLogin();
             _resumeScenePollAfterLogin();
@@ -1596,11 +1600,13 @@ function loadEngineMeta() {
           nav(view, param, hashOpts);
         }
       } else {
-        nav('dash');
+        // 深链指向仓库维度视图但会话无 currentRepo：交给 nav() 的仓库守卫
+        // 先补默认仓库再落该视图，hash 直达（默认视图只作用于无 hash 入口）。
+        nav(view, param, hashOpts);
       }
     } else if (_appPathCtx() && !currentRepo()) {
-      // 深链仓库没解析出来（同上）：保留 URL，落在 dashboard，刷新/重登后可恢复
-      nav('dash');
+      // 深链仓库没解析出来（同上）：保留 URL，落在默认视图，刷新/重登后可恢复
+      nav(_defaultView());
     } else if (_hasVcsBinding()) {
       // 有仓库平台关系无 hash → 加载仓库列表（纯登录渠道绑定不算关系 → 走引导页）
       loadRepos();
@@ -1610,8 +1616,8 @@ function loadEngineMeta() {
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       goToRepos();
     } else if (currentRepo()) {
-      // 有绑定且有当前仓库 → dashboard
-      nav('dash');
+      // 有绑定且有当前仓库 → 默认视图
+      nav(_defaultView());
     } else {
       // 有绑定且无 hash/仓库/引导需求 → 停留当前视图（显式空分支：语义=无需路由）
     }
@@ -1788,11 +1794,28 @@ function loadEngineMeta() {
   }
 
   // ===== 工作台右上角组织下拉菜单 =====
+  // 顶栏下拉菜单跟随触发器定位：菜单原来是 right:0（贴视口右边），
+  // 但组织按钮不是最右侧（用户按钮在其右），菜单会偏到按钮右边不相干的位置。
+  // 注意：.tb 带 backdrop-filter，会成为 position:fixed 子元素的包含块，
+  // 因此 left/top 必须换算成相对 .tb 的坐标，不能用视口坐标直接赋值。
+  function _positionTbMenu(menu, btn) {
+    if (!menu || !btn) return;
+    var r = btn.getBoundingClientRect();
+    var host = menu.closest('.tb') || menu.parentElement || document.body;
+    var h = host.getBoundingClientRect();
+    var w = menu.offsetWidth || parseInt(menu.style.minWidth, 10) || 260;
+    var left = Math.max(8, Math.min(r.left - h.left, h.width - w - 8));
+    menu.style.right = 'auto';
+    menu.style.left = left + 'px';
+    menu.style.top = (r.bottom - h.top + 6) + 'px';
+  }
+
   function _toggleOrgDropdown() {
     var menu = document.getElementById('tbOrgMenu');
     if (!menu) return;
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbOrgs();
+      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
       menu.style.display = 'block';
       setTimeout(function() {
         document.addEventListener('click', _closeOrgDropdownOnOutside);
@@ -2163,17 +2186,12 @@ function loadEngineMeta() {
     });
   }
   function _updateLobbyOrgName() {
-    // 延迟读取，等 switchOrg 写完 localStorage
+    // 大厅头部的空间名由 Vue 从组织上下文派生；壳层只保证组织列表就绪并通知刷新。
     setTimeout(function() {
-      var nameEl = document.getElementById('lobbyOrgName');
-      if (!nameEl) return;
       _fetchOrgs().then(function(orgs) {
         if (!orgs || orgs.length === 0) return;
-        var currentId = _ensureOrgContext(orgs);
-        var current = orgs.find(function(o) { return String(o.id) === String(currentId); });
-        if (current) {
-          nameEl.textContent = current.name;
-        }
+        _ensureOrgContext(orgs);
+        try { window.dispatchEvent(new CustomEvent('grape:lobby-space')); } catch (e) {}
       }).catch(function() {});
     }, 200);
   }
@@ -2329,7 +2347,7 @@ function loadEngineMeta() {
     }
     var repo = currentRepo();
     if (repo) {
-      nav('dash');
+      nav(_defaultView());
     } else {
       goToRepos();
     }
@@ -2387,6 +2405,7 @@ function loadEngineMeta() {
     if (!menu) return;
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbUserMenu();
+      _positionTbMenu(menu, document.getElementById('tbUserBtn'));
       menu.style.display = 'block';
       setTimeout(function() {
         document.addEventListener('click', _closeTbUserMenuOnOutside);
@@ -2443,6 +2462,9 @@ function loadEngineMeta() {
         sessionStorage.setItem('currentRepo', JSON.stringify(_firstState));
         // 更新侧边栏仓库下拉
         initSidebarRepos();
+        // 路径跟随仓库：nav 可能因作用域未就绪而不补仓/不换 URL，同步放在 nav 之前，
+        // 保证切回个人空间后地址栏不再停在团队组织仓库路径。
+        _syncAppPath();
         // 刷新当前页面数据（切换组织后所有视图都重新加载）
         if (window._currentView === 'repos') {
           selectRepo(first.full_name, first.owner, first.name, first.repo_key || '');
@@ -2458,6 +2480,8 @@ function loadEngineMeta() {
         // 与其它空态入口共用 _clearRepoContextForEmpty，清空当前仓库与视图参数；
         // 再用 orgEmpty 标记让 nav 跳过补仓。
         _clearRepoContextForEmpty();
+        // 无仓库上下文：路径回到根，否则刷新仍按旧仓库路径解析回上一个组织。
+        _syncAppPathToRoot();
         _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
@@ -2555,6 +2579,28 @@ function loadEngineMeta() {
           repos.filter(function(r) { return r.is_hosted || r.is_joined; }), _switchCtx);
         API.get('/repos/managed').then(function(md) {
           var orgRepos = _scopedRepoList(_orgScopedRepos(md), _switchCtx);
+          if (_isPersonal) {
+            // 个人空间优先落在「自己的」仓库（无组织归属或个人组织）：
+            // 团队组织仓库会写在地址栏里，刷新时被仓库归属拉回团队组织。
+            var _pid = String(orgId);
+            var _all = orgRepos.concat(memberScoped);
+            var _seenFull = {};
+            var _own = [];
+            _all.forEach(function(r) {
+              var _full = String((r && (r.full_name || ((r.repo_owner || r.owner || '') + '/' + (r.repo_name || r.name || '')))) || '');
+              if (!_full || _seenFull[_full]) return;
+              _seenFull[_full] = true;
+              var _oid = String((r && (r.org_id || r.orgId)) || '');
+              if (!_oid || _oid === _pid) _own.push(r);
+            });
+            if (_own.length) { _applyOrgRepoSelection(_own); return; }
+            // 个人空间没有自己的仓库：回仓库大堂，地址栏不指向任何组织的仓库
+            _clearRepoContextForEmpty();
+            _syncAppPathToRoot();
+            initSidebarRepos();
+            goToRepos();
+            return;
+          }
           _applyOrgRepoSelection(orgRepos.length ? orgRepos : memberScoped);
         }).catch(function() {
           _applyOrgRepoSelection(memberScoped);
@@ -2755,7 +2801,7 @@ function loadEngineMeta() {
         _restored = true;
       }
     }
-    if (!_restored) nav('dash');
+    if (!_restored) nav(_defaultView());
   }
 
   // Issue #4931：把「无 currentRepo 时选中首个托管仓库」收敛为唯一实现。
@@ -2982,6 +3028,13 @@ function loadEngineMeta() {
     if (sel) _selectRepoOption(sel, _rk, _val);
     _updateRepoOrgBadge();
     _updateTbOrgName();
+    // Issue #7037：通知在跑的视图「当前仓库变了」。工作区顶部的「托管凭据未补全」
+    // 提示只在挂载时算一次，切仓后必须重算，否则新仓的提示不会出现、旧仓的提示不会消失。
+    try {
+      window.dispatchEvent(new CustomEvent('grape:repo-change', {
+        detail: { repoKey: _rk, fullName: _val }
+      }));
+    } catch (e) { /* 老浏览器无 CustomEvent：提示晚一次刷新，不影响切换 */ }
     nav('dash');
   }
 
@@ -3263,6 +3316,23 @@ function loadEngineMeta() {
     } catch (e) {}
     _syncAppPathToRoot();
     _pushHistory('repos', null);
+    // 仓库大厅 = 个人空间入口：不继承上一个团队组织，否则大厅头部显示组织名，
+    // 且从这里托管的新仓库会被绑到那个组织。
+    (function() {
+      var _pid = _personalOrgId(window.__orgsList || []);
+      if (_pid) {
+        try { localStorage.setItem('current_org_id', String(_pid)); } catch (e) {}
+        return;
+      }
+      _fetchOrgs().then(function(orgs) {
+        var p = _personalOrgId(orgs || []);
+        if (p) {
+          try { localStorage.setItem('current_org_id', String(p)); } catch (e) {}
+        }
+        _updateTbOrgName();
+        _updateLobbyOrgName();
+      }).catch(function() {});
+    })();
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     localStorage.setItem('sidebarTab', 'projects');
     window._currentView = 'repos';
@@ -4127,12 +4197,12 @@ function loadEngineMeta() {
             nav(view, parts[1] ? decodeURIComponent(parts[1]) : undefined,
               parts[2] ? { seq: decodeURIComponent(parts[2]) } : undefined);
           } else if (currentRepo()) {
-            nav('dash');
+            nav(_defaultView());
           } else {
             goToRepos();
           }
         } else if (currentRepo()) {
-          nav('dash');               // 回到入口：有仓库则默认 Dashboard
+          nav(_defaultView());
         } else {
           goToRepos();                                  // 无仓库则回到仓库选择
         }
@@ -4402,7 +4472,10 @@ function openBetaApply() {
           </div>
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_username')}</label>
-            <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+            <div style="display:flex;gap:8px;align-items:stretch">
+              <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_verify_short', '自动回填')}</button>
+            </div>
             <div id="betaAccountHint" style="font-size:11px;margin-top:4px"></div>
           </div>
           <div>
@@ -4441,6 +4514,7 @@ function openBetaApply() {
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_undergraduate')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_undergraduate')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_master')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_master')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_phd')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_phd')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_teacher')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_teacher')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
@@ -4543,6 +4617,10 @@ function openBetaApply() {
         <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${I18N.t('app.login.beta_form_submit')}</button>
       </div>`;
     document.body.appendChild(overlay);
+    
+    _baConsumeVerifyParams();
+    _baRestoreVerifyInModal();
+    _baHookVerifyMessage();
     // 注入缺失（非常规入口）时用接口对账一次，回填仍在打开状态的弹窗
     if (!(Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)) {
       API.get('/auth/providers').then(function(d) {
@@ -4917,7 +4995,97 @@ function openBetaApply() {
     });
     return vals;
   }
-  function submitBetaApply() {
+  // Issue #6300 A 档：登录页申请内测弹窗的「自动回填」——当前页跳转 OAuth（mode=verify），
+// 授权后回调 302 回站内（_build_redirect_url 指到 /static-vue/beta-apply，SPA 根承载）；
+// 回页参数存 sessionStorage，openBetaApply 打开弹窗时消费并锁定输入。
+var _baVerifyToken = '';
+
+var _baVerifyMsgHooked = false;
+function _baHookVerifyMessage() {
+  // 只挂一次：监听 oauth-popup-callback.html 中继页的 postMessage（action=verify），
+  // 弹窗授权完成后凭据直达当前弹窗，登录页不跳转、不卸载。
+  if (_baVerifyMsgHooked) return;
+  _baVerifyMsgHooked = true;
+  window.addEventListener('message', function(ev) {
+    if (!ev.origin || ev.origin !== window.location.origin) return;
+    var d = ev.data;
+    if (!d || d.type !== 'oauth_result' || d.action !== 'verify') return;
+    if (!d.success || !d.verify_token) return;
+    try {
+      sessionStorage.setItem('ba_verify_token', d.verify_token);
+      if (d.provider) sessionStorage.setItem('ba_verify_provider', d.provider);
+      if (d.external_login) sessionStorage.setItem('ba_verify_login', d.external_login);
+    } catch (e) {}
+    _baRestoreVerifyInModal();
+  });
+}
+
+function baVerifyAccount() {
+  var type = document.getElementById('betaPlatform').value;
+  if (!type) { showToast(I18N.t('app.login.beta_verify_need_platform', '请先选择平台')); return; }
+  _baHookVerifyMessage();
+  try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
+  // 弹窗授权（popup=true）：回调走中继页 postMessage 回本窗，当前页不动
+  API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify&popup=true').then(function(d) {
+    // 不带 noopener：中继页要用 window.opener.postMessage 回传凭据，
+    // noopener 会把 opener 置 null 导致回填静默失败（named window + 尺寸即可；
+    // 弹窗由中继页 self-close 兜底）。
+    if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
+      'width=520,height=640');
+    else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+  }).catch(function() {
+    showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+  });
+}
+
+function _baConsumeVerifyParams() {
+  // 回页 URL 带 verify_token（登录页/SPA 根落地时）：存 sessionStorage 供弹窗消费，
+  // 清 URL 参数防刷新重复消费。
+  // 与 SPA（BetaApply.vue）同一消费口径：URLSearchParams 统一单次解码
+  //（正则原串不解码，凭据带 %3D/%40 补齐字符时进 verify_token
+  // 会被服务端判 malformed——两套实现分叉，此处收敛为同一读法）。
+  var sp = new URLSearchParams(window.location.search);
+  var tok = sp.get('verify_token');
+  if (!tok) return;
+  try {
+    sessionStorage.setItem('ba_verify_token', tok);
+    var prov = sp.get('verify_provider');
+    if (prov) sessionStorage.setItem('ba_verify_provider', prov);
+    var login = sp.get('verify_login');
+    if (login) sessionStorage.setItem('ba_verify_login', login);
+  } catch (e) {}
+  try { window.history.replaceState(null, '', window.location.pathname); } catch (e) {}
+}
+
+function _baRestoreVerifyInModal() {
+  // openBetaApply 渲染完弹窗后调用：凭据在 sessionStorage → 回填平台/账号名并锁定。
+  var tok = null, prov = null, login = null;
+  try {
+    tok = sessionStorage.getItem('ba_verify_token');
+    prov = sessionStorage.getItem('ba_verify_provider');
+    login = sessionStorage.getItem('ba_verify_login');
+  } catch (e) {}
+  if (!tok) return;
+  _baVerifyToken = tok;
+  var sel = document.getElementById('betaPlatform');
+  var inp = document.getElementById('betaAccountName');
+  if (!sel || !inp) return;  // 弹窗未开：保留 stash，openBetaApply 时再消费
+  if (prov && sel) { for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === prov) { sel.selectedIndex = i; break; } } }
+  if (inp && login) inp.value = login;
+  if (inp) inp.disabled = true;
+  if (sel) sel.disabled = true;
+  var btn = document.getElementById('betaVerifyBtn');
+  if (btn) btn.style.display = 'none';
+  var hint = document.getElementById('betaAccountHint');
+  if (hint) hint.innerHTML = I18N.t('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
+  try {
+    sessionStorage.removeItem('ba_verify_token');
+    sessionStorage.removeItem('ba_verify_provider');
+    sessionStorage.removeItem('ba_verify_login');
+  } catch (e) {}
+}
+
+function submitBetaApply() {
     var isZh = I18N.getLang() === 'zh';
     var accountType = document.getElementById('betaPlatform').value;
     var accountName = document.getElementById('betaAccountName').value.trim();
@@ -4968,7 +5136,8 @@ function openBetaApply() {
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
       code: _baEmailConfigured === false ? '' : emailCode,
-      identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey
+      identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey,
+      verifyToken: _baVerifyToken || ''
     }).then(function(d) {
       if (d.success) {
         _baSubmitting = false;
@@ -6111,7 +6280,8 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  _baConsumeVerifyParams();
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

@@ -54,6 +54,89 @@ def obs_overview(
         raise HTTPException(status_code=500, detail={"code": 500, "message": "overview failed"})
 
 @router.get(
+    "/queue-triage",
+    operation_id="obs_queue_triage",
+    summary="Queue triage: waiting tasks timeline + idle runtimes",
+    description=(
+        "Issue #4471: makes the 'dispatched-but-unclaimed' segment observable. Returns "
+        "waiting tasks (queued/dispatched, not yet started) with their four-point timeline "
+        "(enqueued / queue baseline / session created / task started) and derived "
+        "queue_wait_seconds, plus online-but-idle runtimes and the 'waiting while idle' "
+        "correlation. Results are restricted to repositories visible to the caller; an "
+        "out-of-scope ?repo returns 404."
+    ),
+)
+def obs_queue_triage(
+    repo: str = "",
+    wait_threshold_seconds: int | None = None,
+    no_session_timeout_seconds: int | None = None,
+    idle_threshold_seconds: int | None = None,
+    limit: int | None = None,
+    user: dict = Depends(require_org_member),
+):
+    """排队体检：等待任务时间线 + 空闲引擎（runtime 空闲但任务排队）。
+
+    可见性口径与 /overview 同源（``overview._scope_keys``）：越权仓库 404，
+    可见范围为空直接返回空结果，不降级为全量。
+    """
+    from src.domains.insight.observability.overview import (
+        RepoNotVisible, _scope_keys, is_personal_scope,
+    )
+    from src.domains.runtime import public as _rt_public
+    # Issue #4471 复审 F5：未显式传阈值时取 sweeper 同源 env（显式 query 仍可覆盖），
+    # 避免面板默认 breached 写死 900/600 与已调低的 sweeper/告警口径分叉。
+    if wait_threshold_seconds is None or no_session_timeout_seconds is None:
+        _tw, _tn = _rt_public.waiting_claim_thresholds()
+        if wait_threshold_seconds is None:
+            wait_threshold_seconds = _tw
+        if no_session_timeout_seconds is None:
+            no_session_timeout_seconds = _tn
+    # Issue #4471 复审 F1：idle 阈值同样取同源 env（显式 query 仍可覆盖）。
+    if idle_threshold_seconds is None:
+        idle_threshold_seconds = _rt_public.idle_engine_threshold()
+    try:
+        keys = _scope_keys(user, repo)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    if not keys:
+        return {
+            "generated_at": "", "wait_threshold_seconds": int(wait_threshold_seconds),
+            "no_session_timeout_seconds": int(no_session_timeout_seconds),
+            "idle_threshold_seconds": int(idle_threshold_seconds),
+            "repo_keys_truncated": False,
+            "repo_keys_total": 0,
+            "summary": {"waiting_total": 0, "breached_total": 0, "idle_runtimes": 0,
+                        "waiting_while_idle": 0},
+            "waiting": [], "idle_runtimes": [], "waiting_while_idle": [],
+        }
+    _org_id = str(user.get("org_id") or "")
+    _is_personal = is_personal_scope(_org_id)
+    # 复审 F1/B2: 可见仓库截断上界具名常量(waiting_claim.REPO_KEYS_CAP,
+    # <undecided: 可见仓库数量分布 p95 实测定值>), 截断对调用方显式可见——
+    # 回显 repo_keys_truncated 与 repo_keys_total, 静默漏仓正是 #4471 要治的形态。
+    from src.domains.runtime.engine.waiting_claim import (
+        REPO_KEYS_CAP, TRIAGE_LIMIT_DEFAULT, TRIAGE_LIMIT_MAX)
+    _truncated = len(keys) > REPO_KEYS_CAP
+    _limit_val = max(1, min(int(limit or TRIAGE_LIMIT_DEFAULT), TRIAGE_LIMIT_MAX))
+    try:
+        resp = _rt_public.queue_triage(
+            repo_keys=keys[:REPO_KEYS_CAP],
+            wait_threshold_seconds=int(wait_threshold_seconds),
+            no_session_timeout_seconds=int(no_session_timeout_seconds),
+            idle_threshold_seconds=int(idle_threshold_seconds),
+            limit=_limit_val,
+            org_id=_org_id, personal_org=_is_personal,
+            uname=str(user.get("username") or ""),
+        )
+        resp["repo_keys_truncated"] = _truncated
+        resp["repo_keys_total"] = len(keys)
+        return resp
+    except Exception as e:
+        log.warning(f"obs/queue-triage failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "queue triage failed"})
+
+
+@router.get(
     "/alerts",
     operation_id="obs_alerts",
     summary="Observability alerts (banner + panel)",

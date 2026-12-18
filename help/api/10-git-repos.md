@@ -467,7 +467,20 @@ approval_reviewers_required_passed`；仅当
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N` / 正文主语 `Issue #N` 与当前会话任务
 > Issue 不一致 → **409**（`ISSUE_ASSERT_MISMATCH`），不产生线上写入。该断言无放行参数；确需更新其他 Issue/PR 时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
 
-**返回（200）**：更新后的 PR 对象。**错误**：409。
+> **归属判定（Issue #6383 / #6911）**：会话 token 只能改本任务 PR。任一信号成立即放行：
+> PR 显式关联任务 Issue（任务绑定或会话注入的 `ISSUE_NUMBER`）、台账 `origin_task` 为本会话
+> （本任务建的 PR）、head 分支为 `feat/issue-{n}`（仅会话仓）、任务 PR 绑定或会话注入的
+> `PR_NUMBER` 等于目标 PR（仅会话仓）、同会话已在同一仓写过该 PR（建/改/PR 评论入台账）。
+> PR 号与 Issue 号是两个独立号段：任务 PR 绑定与注入 `PR_NUMBER` 不带仓身份，只在目标仓就是
+> 会话仓时采信；跨仓同号不构成归属。
+>
+> 关联仓的 PR 没有可核验的 Issue 锚点（任务绑定/注入 `ISSUE_NUMBER` 都未命中，且 PR 号段写
+> 事件未命中）→ **403** `pr_ownership_no_task_context`，`detail.context.recognized` /
+> `detail.context.unrecognized` 列出已识别/未识别的来源字段（`task_binding`、
+> `task_pr_binding`、`session_issue_number`、`session_pr_number`、`session_pr_write`），
+> 用于定位注入链路断点。有 Issue 锚点但上游 PR 详情读不到 → **403** `pr_ownership_unverifiable`。
+
+**返回（200）**：更新后的 PR 对象。**错误**：403（越权/上下文缺失）、409。
 
 ### PUT /api/git-repo/{owner}/{repo}/pulls/{number}/merge
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
@@ -491,7 +504,7 @@ approval_reviewers_required_passed`；仅当
 > CLI：`grape git-repo pulls comments list --owner {owner} --repo {repo} --number {number}` / `pulls comments create ... --json '{"body":"LGTM"}'`（operation_id=`gitrepo_pulls_comments_list` / `gitrepo_pulls_comments_create`；create 仅接受 `body`，不支持 `path`/`line` 等行内定位字段）。
 
 - **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`
-- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`；PR 详情拉取失败、无法解析关联 Issue 时返回 **422** + `error_code=pr_comment_linked_issue_unresolved`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
+- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口可回退到关联 Issue 评论端点；Issue #7056 A14：该回退默认开启（`allow_merged_fallback` 默认 true，向后兼容）。默认行为：回退到关联 Issue 评论端点并返回 `degraded=true` / `degraded_reason=pr_merged_405` / `comment_target.used=true`；此时无法解析则返回 **422** + `error_code=pr_comment_no_linked_issue`（无唯一关联 Issue）或 `pr_comment_linked_issue_unresolved`（PR 详情拉取失败）。显式传 `allow_merged_fallback=false` 时改为 fail-closed：一律返回 **422** + `error_code=pr_comment_channel_closed`（body 明确「PR 评论未写入」），用 `linked_issue_status`（`resolved`/`none`/`lookup_failed`）与 `linked_issue_error_code` 区分原因：可解析唯一关联 Issue 时 `resolved` 并附 `linked_issue`（可改投的 Issue 号）；无唯一关联 Issue 时 `none` 且 `linked_issue_error_code=pr_comment_no_linked_issue`；PR 详情拉取失败时 `lookup_failed` 且 `linked_issue_error_code=pr_comment_linked_issue_unresolved`。PR 与 Issue 号段独立，不回退到同号 Issue。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 
 > **发布前一致性断言（Issue #2225 P1）**：PR 评论正文首个 `Issue #N` 主语锚点与当前会话
@@ -709,3 +722,11 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
 **错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（回读 due_on 未落库）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 404。
 
 ---
+
+### DELETE /api/git-repo/{owner}/{repo}/pulls/{number}/issues/{issue_number} — 解绑 PR 与 Issue 关联（operationId: gitrepo_pulls_issues_unlink）
+
+> scope：session_only（`/api/git-repo/` 前缀族；API Key / JWT → 403）。解除该 PR 与指定 Issue 的关联登记（不改动 VCS 侧对象）。
+
+| 入参 | `{owner}` `{repo}` `{number}` `{issue_number}` |
+| 出参 | `{"unlinked": bool, "pr_number": int, "issue_number": int, "reason"?: str, "remaining_issue_nums"?: list, "pr"?: object}` |
+| 返回 | 200（幂等：关联不存在或平台无原生关联时 `unlinked=false` 且附 `reason`，不报 404）；400 / 401 / 403 / 404（PR 不存在）/ 502（VCS 侧 PATCH 不可用） |

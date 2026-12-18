@@ -166,6 +166,24 @@ def test_classify_broadcast_off_busy_stays_all_busy():
     assert bucket == "all_busy"
 
 
+def test_classify_unclaimed_engine_reason_per_engine_mixed_pool():
+    """混合池逐引擎归因：满载与广播关闭各有各的桶，聚合仍取整池首个命中桶。"""
+    _mk_engine(67195, broadcast=0, max_concurrent=1)
+    _mk_engine(67196, broadcast=0)
+    _mk_task("t_i6719_mixed_holder", pool=[67195], runtime_id=67195, status="running")
+    with db_lock:
+        c = db.cursor()
+        busy = svc._classify_unclaimed_engine_reason(
+            c, 67195, TAG, repo_key=REPO, require_broadcast=True)
+        free = svc._classify_unclaimed_engine_reason(
+            c, 67196, TAG, repo_key=REPO, require_broadcast=True)
+        agg = svc._classify_unclaimed_reason(
+            c, [67195, 67196], TAG, repo_key=REPO, require_broadcast=True)
+    assert busy == "all_busy"
+    assert free == "broadcast_disabled"
+    assert agg == "broadcast_disabled"
+
+
 def test_probe_broadcast_off_busy_reports_all_busy():
     """回收探针同样先判容量：广播关闭候选全部满载归 all_busy，与 900s 分类器一致。"""
     _mk_engine(67196, broadcast=0, max_concurrent=1)
@@ -190,8 +208,9 @@ def test_stale_broadcast_off_full_waits_before_hard_window(monkeypatch):
     assert _row(tid)[0] == "queued", "硬窗口前不得判死"
 
 
-def test_stale_auto_broadcast_off_full_degrades_to_global(monkeypatch):
-    """广播关闭且满载的 auto 任务不是物理不可达：降级放行全局池，不再无限排队。"""
+def test_stale_auto_broadcast_off_full_fails_with_binding_kept(monkeypatch):
+    """Issue #6990：广播关闭且满载的 auto 任务不再降级放行全局池——按 all_busy 归因
+    诚实失败，绑定保持、source 保持 auto。"""
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
     _mk_engine(67196, broadcast=0, max_concurrent=1)
@@ -204,12 +223,14 @@ def test_stale_auto_broadcast_off_full_degrades_to_global(monkeypatch):
 
     with db_lock:
         row = db.cursor().execute(
-            "SELECT status, pool_engine_ids, pool_engine_source, result_text "
+            "SELECT status, pool_engine_ids, pool_engine_source, result_text, errors "
             "FROM agent_tasks WHERE id=?", (tid,)).fetchone()
-    assert row[0] == "queued", "满载 auto 任务应保持排队等待全局池认领"
-    assert (row[1] or "") == "", "应清空集合降级放行全局池"
-    assert row[2] == "degraded"
-    assert "[degraded]" in (row[3] or "")
+    msg = (row[3] or "") + (row[4] or "")
+    assert row[0] == "failed", f"满载 auto 任务应诚实失败，实际 {row[0]}"
+    assert json.loads(row[1] or "[]") == [67196], f"绑定不得被撕掉，实际 {row[1]!r}"
+    assert row[2] == "auto", f"来源不得被改写成 degraded，实际 {row[2]!r}"
+    assert "degraded" not in msg, f"不得写降级文案，实际: {msg}"
+    assert "all_busy" in msg, f"失败原因须含逐引擎归因 all_busy，实际: {msg}"
 
 
 def test_stale_nonempty_pool_without_marker_stays_claimable(monkeypatch):

@@ -489,7 +489,7 @@
     <!-- ═══ 会话删除确认气泡 ═══ -->
     <Teleport to="body">
       <div v-if="delPopover.open" class="chat-del-overlay" @click.self="closeDelPopover">
-        <div class="chat-del-pop cv__delpop" :style="delPopover.pos">
+        <div class="chat-del-pop cv__delpop" :class="{ show: delPopover.show }" :style="delPopover.pos">
           <div class="chat-del-title">{{ t('conversation.delete_confirm') }}</div>
           <div class="chat-del-btns">
             <button class="chat-del-cancel" @click="closeDelPopover">{{ tc2('cancel') }}</button>
@@ -557,6 +557,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { pluginsEnabled } from '@/lib/features'
 import { ONBOARD_POLL_MS } from '@/lib/onboard.js'
+import { POPOVER_READY_DELAY_MS } from '@/lib/constants.js'
 
 const G = globalThis
 const uid = Math.random().toString(36).slice(2, 8)
@@ -1164,7 +1165,8 @@ function newConversation() {
       G.app.showToast(t('conversation.create_failed') + (e.message ? ': ' + e.message : ''))
     })
 }
-const delPopover = reactive({ open: false, convId: '', pos: {} })
+const delPopover = reactive({ open: false, show: false, ready: false, convId: '', pos: {} })
+let delPopoverReadyTimer = 0
 function askDeleteConv(c, ev) {
   delPopover.convId = c.id
   delPopover.pos = {
@@ -1172,11 +1174,26 @@ function askDeleteConv(c, ev) {
     top: Math.min(ev.clientY + 8, G.window.innerHeight - 120) + 'px',
   }
   delPopover.open = true
+  delPopover.show = false
+  delPopover.ready = false
+  clearTimeout(delPopoverReadyTimer)
+  nextTick(function () {
+    G.window.requestAnimationFrame(function () {
+      delPopover.show = true
+      delPopoverReadyTimer = setTimeout(function () {
+        delPopover.ready = true
+      }, POPOVER_READY_DELAY_MS)
+    })
+  })
 }
 function closeDelPopover() {
+  clearTimeout(delPopoverReadyTimer)
   delPopover.open = false
+  delPopover.show = false
+  delPopover.ready = false
 }
 function doDeleteConv() {
+  if (!delPopover.ready) return
   const convId = delPopover.convId
   closeDelPopover()
   clearDraft(convId)
@@ -2292,6 +2309,7 @@ onBeforeUnmount(function () {
   }
   stopOnboardPoll()
   if (countdownTimer) clearInterval(countdownTimer)
+  clearTimeout(delPopoverReadyTimer)
   if (streamAbort) streamAbort.abort()
   syncAbortBridge()
   try {

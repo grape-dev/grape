@@ -37,6 +37,7 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
     "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
     # r4 契约登记完整化：入列白名单依赖链（get_current_user_or_api_key 系）的新端点。
@@ -154,6 +155,9 @@ EXPECTED_PUBLIC = {
     "agents_detail": ("get", "/api/agents/{name}/{owner}/{repo}"),
     "agents_update": ("put", "/api/agents/{name}/{owner}/{repo}"),
     "auth_beta_eligibility": ("get", "/api/auth/beta-eligibility"),
+    # [基址刷新 2026-12-16] beta-apply 身份预填只读端点（实现已带 operation_id/
+    # summary/security，基线重定时同步纳入）——补录以对齐 live OpenAPI，消除登记缺口。
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "auth_logout": ("post", "/api/auth/logout"),
     "auth_profile": ("get", "/api/auth/profile"),
     "bind_provider_api_auth_bind__provider__get": ("get", "/api/auth/bind/{provider}"),
@@ -278,11 +282,14 @@ EXPECTED_PUBLIC = {
     "issues_pipeline_detail": ("get", "/api/issues/{issue_id}/pipeline"),
     "issues_production_release": ("post", "/api/issues/{issue_id}/production-release"),
     "issues_production_release_list": ("get", "/api/issues/{issue_id}/production-release"),
+    "issues_pr_diagnosis": ("get", "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis"),
+    "issues_pr_disposition": ("post", "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition"),
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
     "issues_resume": ("post", "/api/issues/{issue_id}/resume"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
     "issues_workspace_rebuild": ("post", "/api/issues/{issue_id}/workspace/rebuild"),
+    "issues_workspace_repush": ("post", "/api/issues/{issue_id}/workspace/repush"),
     "issues_workspace_reset": ("post", "/api/issues/{issue_id}/workspace/reset"),
     "issues_start": ("post", "/api/issues/{issue_id}/start"),
     "issues_status": ("put", "/api/issues/{issue_id}/status"),
@@ -314,6 +321,8 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
+    # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）
+    "obs_queue_triage": ("get", "/api/obs/queue-triage"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
     # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),
@@ -430,6 +439,8 @@ EXPECTED_PUBLIC = {
     "issues_terminal_disposition": ("post", "/api/issues/{issue_id}/terminal-disposition"),
     "scenes_tag_suggest": ("get", "/api/scenes/tag-suggest"),
     "scenes_market_categories": ("get", "/api/scenes/market/categories"),
+    "scenes_market_comments_list": ("get", "/api/scenes/market/{market_id}/comments"),
+    "scenes_market_comments_create": ("post", "/api/scenes/market/{market_id}/comments"),
     "scenes_market_create": ("post", "/api/scenes/market"),
     "scenes_market_delete": ("delete", "/api/scenes/market/{market_id}"),
     "scenes_market_detail": ("get", "/api/scenes/market/{market_id}"),
@@ -532,6 +543,7 @@ EXPECTED_PUBLIC = {
     "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
     "unbind_provider_api_auth_bind__provider__delete": ("delete", "/api/auth/bind/{provider}"),
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     # 组织（org）特性 + weekly-11 期间新增的公开端点：一并锁进契约白名单
     # （此前 EXPECTED_PUBLIC 与实现漂移，本表补齐后该门禁重新可拦回归）。
     "auth_platform_links": ("get", "/api/auth/platform-links"),
@@ -546,6 +558,7 @@ EXPECTED_PUBLIC = {
     "org_context_update": ("put", "/api/orgs/{org_id}/context/{ctx_id}"),
     "org_dispatches_cancel": ("post", "/api/orgs/{org_id}/dispatches/{dispatch_id}/cancel"),
     "org_dispatches_context": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}/context"),
+    "org_dispatches_context_file": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files"),
     "org_dispatches_create": ("post", "/api/orgs/{org_id}/dispatches"),
     "org_dispatches_detail": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}"),
     "org_dispatches_list": ("get", "/api/orgs/{org_id}/dispatches"),
@@ -642,6 +655,15 @@ EXPECTED_PUBLIC = {
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
+    # 内测申请：校验已绑定身份的回显（GET，返回该账号已绑定的 VCS 身份列表）
+    "auth_beta_apply_verified_identities": (
+        "get", "/api/auth/beta-apply/verified-identities"),
+    # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
+    "repos_webhook_rebuild": ("post", "/api/repos/{owner}/{repo_name}/webhook/rebuild"),
+    "repos_webhook_secret_generate": ("post", "/api/repos/{owner}/{repo_name}/webhook/secret"),
+    "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
+    # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
+    "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

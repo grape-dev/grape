@@ -29,6 +29,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import liveness as lv
+from src.domains.runtime.engine import no_progress_policy as npp
 from src.domains.runtime.engine import scheduler
 from src.domains.runtime.engine import task_activity as ta
 
@@ -257,7 +258,7 @@ class TestSweepJudge:
         row = _task_row(tid)
         assert row[0] == "queued"
         diag = _diag(row[2], "NO_PROGRESS_REQUEUE")
-        assert diag["threshold"] == 600.0
+        assert diag["threshold"] == npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC
         assert diag["progress_verdict"] == "stalled"
         assert diag["stall_kind"] == lv.STALL_STREAM_SILENT
 
@@ -291,7 +292,8 @@ class TestSweepJudge:
         assert "NO_PROGRESS_FAILED" not in codes
         diag = _diag(row[2], "NO_PROGRESS_REASONING_HELD")
         assert diag["stall_kind"] == lv.STALL_REASONING_EXHAUSTED
-        assert diag["reasoning_exemption_max_sec"] == 1800
+        assert diag["reasoning_exemption_max_sec"] == lv.reasoning_exemption_max(
+            npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC)
 
     def test_tool_heartbeat_is_progress(self):
         tid, seq = "t_i5222_tool_heartbeat", SEQ_BASE + 4
@@ -324,7 +326,10 @@ class TestReplay151404:
         tid, seq = "t_i5222_replay_silent", SEQ_BASE + 10
         # 起点 831s 前；reasoning 在 616s 前（= 起跑后 215s）中断，之后彻底静默；
         # 全程无工具调用（该轨迹唯一可见产出是 reasoning）。
-        _seed_task(tid, seq, started_secs_ago=831)
+        # 该轨迹是 #5222 判死窗口（600s）下的真静默样本：任务级 env 把窗口钉在 600s，
+        # 使这条回归不受默认阈值上调影响（默认窗口放宽后的行为见下一个用例）。
+        _seed_task(tid, seq, started_secs_ago=831,
+                   env_extra='{"RUNTIME_NO_PROGRESS_TIMEOUT": "600"}')
         _seed_messages(tid, [("reasoning", 616), ("reasoning", 618)])
         assert scheduler._sweep_no_progress_tasks(now_epoch=time.time()) >= 1
         row = _task_row(tid)
@@ -338,6 +343,20 @@ class TestReplay151404:
         assert abs(diag["last_reasoning_sec"] - 616) <= 5
         assert abs(diag["last_activity_sec"] - 616) <= 5
         assert diag["silent_sec"] >= 831
+
+    def test_replay_at_new_default_window_is_held_not_requeued(self):
+        """同一轨迹在 660s 默认窗口下：616s 前的 reasoning 仍在 3x 豁免内 → 只诊断不重派。"""
+        tid, seq = "t_i5222_replay_silent_660", SEQ_BASE + 12
+        _seed_task(tid, seq, started_secs_ago=831)
+        _seed_messages(tid, [("reasoning", 616), ("reasoning", 618)])
+        assert scheduler._sweep_no_progress_tasks(now_epoch=time.time()) == 0
+        row = _task_row(tid)
+        assert row[0] == "running" and row[1] is not None
+        assert "NO_PROGRESS_REQUEUE" not in _codes(row[2])
+        diag = _diag(row[2], "NO_PROGRESS_REASONING_HELD") or _diag(row[2], "NO_PROGRESS_REASONING_IDLE")
+        assert diag is not None
+        assert diag["reasoning_exemption_max_sec"] == lv.reasoning_exemption_max(
+            npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC)
 
     def test_replay_counterfactual_streaming_reasoning_not_requeued(self):
         """同一轨迹若 reasoning 持续到判死时刻（模型流没断、只是慢）→ 不再误判重派。"""

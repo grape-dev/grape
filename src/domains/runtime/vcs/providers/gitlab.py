@@ -13,6 +13,10 @@ API_BASE = "https://gitlab.com/api/v4"
 PATH_MAP = {"/pulls": "/merge_requests"}
 
 
+def commit_tree_path(sha: str) -> str:
+    return f"/repository/commits/{sha}"
+
+
 def repo_segment(owner: str, repo: str) -> str:
     return "projects/" + _up.quote(f"{owner}/{repo}", safe="")
 

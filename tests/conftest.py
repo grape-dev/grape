@@ -158,6 +158,44 @@ def _reset_user_attribution_cache():
     yield
     clear_attribution_cache()
 
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_pr_subscription_cache():
+    """每个测试前后清空 PR 订阅伪卡片的进程内 TTL 缓存（30s）。
+
+    `issues._query_pr_subscription_events` 结果按入参缓存 30s（列表页每次打开都调它，
+    未缓存时整仓扫 #pr_% 事件是单点最大 CPU 消耗）。同一 pytest 进程里前一个用例
+    已经缓存了某仓的卡片，后一个用例改了库里的 PR 轮次再断言就仍读到旧卡片 ——
+    表现为「单跑绿、文件里跑红」。缓存不复位会让这类用例随机红。
+    """
+    try:
+        from src.domains.runtime.routes.issues import _pr_sub_cache_clear
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    _pr_sub_cache_clear()
+    yield
+    _pr_sub_cache_clear()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_scene_cache():
+    """每个测试前后清空场景节点进程内 TTL 缓存（Issue #7100 R1，60s）。
+
+    缓存是进程级的，前一用例把某 (repo_key, scene_id) 的 nodes_json 缓存后，后一
+    用例改了场景表/monkeypatch 访问器再断言就会读到旧节点。只清本模块，不改其它
+    缓存口径；import 失败的用例不需要隔离。
+    """
+    try:
+        from src.domains.runtime.pipeline import scene_cache
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    scene_cache.invalidate_scene_cache()
+    yield
+    scene_cache.invalidate_scene_cache()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_src_modules_and_env():
     """逐用例隔离 sys.modules 中的 src.* 与数据库环境变量。

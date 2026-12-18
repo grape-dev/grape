@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from .base import AgentRuntime
 from .finish_reason_terms import FINISH_PROVIDER_EMPTY_RESPONSE
 from .provider_check import is_empty_provider_response
+from .session_tmpdir import ENV_STANDARD_TMP_KEYS
 
 
 @functools.lru_cache(maxsize=4)
@@ -22,7 +23,7 @@ def cli_help_text(binary: str = "atomcode") -> str:
         return ""
 
 
-ENV_TMPDIR_KEYS = ("TASK_TMPDIR", "SESSION_DIR")
+ENV_TMPDIR_KEYS = ("TASK_TMPDIR", "SESSION_DIR", *ENV_STANDARD_TMP_KEYS)
 
 
 def _is_within(child: str, parent: str) -> bool:

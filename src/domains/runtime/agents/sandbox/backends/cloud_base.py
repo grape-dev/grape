@@ -293,7 +293,10 @@ class CloudSandboxBase:
 
     @property
     def capabilities(self) -> set[Capability]:
-        return {Capability.STREAMING_STDOUT, Capability.INTERACTIVE_STDIN}
+        # INTERACTIVE_STDIN 由实现方声明：本类不实现命令通道 stdin（``send_stdin``
+        # 直接抛 NotImplementedError），在这里乐观声明会让未覆写本属性的后端在
+        # prompt 交付时被判定「有 stdin」，正文交出去后静默丢失。
+        return {Capability.STREAMING_STDOUT}
 
     @property
     def credential_mode(self) -> CredentialMode:

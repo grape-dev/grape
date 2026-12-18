@@ -89,6 +89,7 @@ PHASE_LABELS = {
     "dispatch": "派发阶段",
     "prompt": "提示词构建阶段",
     "workspace": "工作区准备阶段",
+    "delivery": "交付阶段",
     "execution": "执行阶段",
     "exception": "派发异常",
     "stream": "结果收尾阶段",
@@ -259,12 +260,34 @@ _FAILURE_REASON_HINTS = (
 # 归因入口统一识别该文本，恒归 WorkspaceSetupError + phase=workspace。
 WORKSPACE_SETUP_ERROR = "WorkspaceSetupError"
 WORKSPACE_PHASE = "workspace"
+# Issue #6778：凭据通道缺失在 workspace 阶段 fail-fast，必须与 permission 区分。
+CREDENTIAL_UNAVAILABLE_CODE = _WorkspaceErrorCode.CREDENTIAL_UNAVAILABLE.value
+CREDENTIAL_UNAVAILABLE_ERROR_TYPE = "CredentialUnavailable"
+# Issue #6778：推送失败是「已实现未交付」，不是普通执行失败。推送点写
+# ``error_code=DELIVERY_FAILED``，归因以它为准；下列文案只作推送点的兜底回退。
+DELIVERY_PHASE = "delivery"
+DELIVERY_FAILED_ERROR_TYPE = "DeliveryFailed"
+DELIVERY_FAILED_CODE = _WorkspaceErrorCode.DELIVERY_FAILED.value
 _WORKSPACE_BASELINE_UNAVAILABLE_CODE = "WORKSPACE_BASELINE_UNAVAILABLE"
 _WORKSPACE_BASELINE_MISMATCH_CODE = "WORKSPACE_BASELINE_MISMATCH"
 _WORKSPACE_ERROR_CODES = frozenset((
     _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE,
+    CREDENTIAL_UNAVAILABLE_CODE,
     _WorkspaceErrorCode.GIT_DISK_FULL.value,
     _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value))
+
+# 推送失败的强标记：只收 git/远端推送自身的措辞。凭据/权限标记（could not read
+# username / authentication failed / permission denied）在别处归凭据/权限，收进来
+# 会与本 Issue「与 permission 区分」的目标相反。
+_DELIVERY_FAILURE_HINTS = (
+    "failed to push some refs",
+    "push failed",
+    "push rejected",
+    "non-fast-forward",
+    "nonfastforward",
+    "remote rejected",
+    "unable to push",
+)
 # Issue #5380：只有真实终止信号码才附 cause/信号名。-1 是 service.fail_task 的默认
 # 哨兵退出码（并非 POSIX 信号），不能据此伪造 SIGHUP(cause=sandbox_evict)。
 _TERMINATION_SIGNAL_EXITS = frozenset((-15, -9))
@@ -285,6 +308,23 @@ def _error_code(value) -> str:
         if f"error_code={code}" in s:
             return code
     return ""
+
+
+def _structured_error_code(value) -> str:
+    """读条目里的结构化 error_code：dict 字段，或本仓合成文案 ``error_code=CODE`` 段。
+
+    与 ``_error_code`` 的区别是不限定 code 集合——delivery 等非 workspace 码同样可读，
+    使归因以推送点写入的结构化码为准，而不是英文 git 文案。
+    """
+    if isinstance(value, dict):
+        return str(value.get("error_code") or "").strip()
+    s = str(value or "")
+    marker = "error_code="
+    pos = s.find(marker)
+    if pos < 0:
+        return ""
+    rest = s[pos + len(marker):].strip()
+    return rest.split()[0].strip() if rest else ""
 
 
 def is_workspace_stage_error(text) -> bool:
@@ -308,6 +348,31 @@ def is_workspace_stage_error(text) -> bool:
     return False
 
 
+def is_credential_unavailable_error(text) -> bool:
+    """凭据通道缺失的稳定错误码是否出现在本轮失败证据中。"""
+    if isinstance(text, dict):
+        if _error_code(text) == CREDENTIAL_UNAVAILABLE_CODE:
+            return True
+        text = text.get("message") or ""
+    return _error_code(text) == CREDENTIAL_UNAVAILABLE_CODE
+
+
+def is_delivery_stage_error(text) -> bool:
+    """推送失败是否可归入交付阶段：结构化码优先，推送措辞兜底。
+
+    凭据/权限类标记不在此列——它们在别处归凭据/权限，本 Issue 要求与 permission
+    区分，不能把同一文本在这里判成交付失败。
+    """
+    if _structured_error_code(text) == DELIVERY_FAILED_CODE:
+        return True
+    if isinstance(text, dict):
+        text = text.get("message") or ""
+    lowered = str(text or "").lower()
+    if not lowered:
+        return False
+    return any(hint in lowered for hint in _DELIVERY_FAILURE_HINTS)
+
+
 def _workspace_stage_text(texts) -> str:
     for value in texts:
         if is_workspace_stage_error(value):
@@ -318,6 +383,15 @@ def _workspace_stage_text(texts) -> str:
                     return f"error_code={code} {message}".strip()
                 return message
             return str(value or "")
+    return ""
+
+
+def _delivery_stage_text(texts):
+    """推送点的结构化交付失败证据：原样返回命中条目（dict 不渲染成 ``error_code=``
+    字符串再反解析），无结构化证据时返回空串，交回英文文案兜底。"""
+    for value in texts:
+        if _structured_error_code(value) == DELIVERY_FAILED_CODE:
+            return value if isinstance(value, dict) else str(value or "")
     return ""
 
 
@@ -371,6 +445,9 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
         else:
             cause_text = f"cause={cause_label}"
         return _phase, _etype, upstream, cause_text
+    # Issue #6778：凭据通道缺失先于通用 workspace 归因，error_type 与 permission 区分。
+    if is_credential_unavailable_error(stage_text or message):
+        return WORKSPACE_PHASE, CREDENTIAL_UNAVAILABLE_ERROR_TYPE, upstream, ""
     if is_workspace_stage_error(stage_text or message):
         stage = _stage_override(stage_text or message, exit_code, upstream=upstream)
         return (stage["phase"], stage["error_type"],
@@ -381,6 +458,11 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
         _cause = (_term_cause_text(message, exit_code)
                   if _is_real_termination(exit_code) else "")
         return "execution", REPO_ARCHIVED_ERROR_TYPE, upstream, _cause
+    # Issue #6778：推送失败归入 delivery。与 workspace 同口径——四个收口入口
+    # （exit/cascade/finalize/exception）都走这里，结构化错误码到达时不得被调用方
+    # 显式 phase/error_type（如 cascade 的 recover）覆盖成别的阶段。
+    if is_delivery_stage_error(stage_text or message):
+        return DELIVERY_PHASE, DELIVERY_FAILED_ERROR_TYPE, upstream, ""
     _phase = phase or classify_phase(exit_code, message)
     _etype = error_type or infer_error_type(exit_code, _phase, message)
     cause_text = _term_cause_text(message, exit_code) if _is_real_termination(exit_code) else ""
@@ -410,6 +492,10 @@ def classify_root_cause(info) -> str:
         return "workspace"
     if error_type in ("WorkspaceBaselineError", "WorkspaceBaselineUnavailableError"):
         return "workspace"
+    # Issue #6778：交付阶段是独立根因桶，不落进 engine（否则「实现了没推出去」
+    # 在事件视图显示为引擎故障，运维会先怀疑引擎）。
+    if error_type == DELIVERY_FAILED_ERROR_TYPE or phase == DELIVERY_PHASE:
+        return "delivery"
     if error_type == "DispatchError" or phase in ("dispatch", "prompt", "exception"):
         return "dispatch"
     return "engine"
@@ -1105,10 +1191,13 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
     - message 缺失 → 按证据优先级取一手错误（error_frames / errors），无证据时
       只接受「像失败原因」的 result，进度叙述移入 progress（Issue #5281）；
     - phase 缺失 → 按 exit_code 与 message 推断；
-    - error_type 缺失 → 按 phase 推断；
+    - error_type 缺失 → 按 phase 推断；结构化失败条目（errors）同样参与阶段归因，
+      只有结构化码而无英文文案时也能落到 delivery/workspace，而不是退回 execution；
+    - error_code 缺失 → 从结构化失败条目回填；
     - runtime / agent 缺失 → 用事件行里的值回填。
     """
     info = parse_failure_info(raw)
+    _entry = _attribution_entry(errors)
     resolved = {}
     if info.get("message"):
         message = info["message"]
@@ -1127,7 +1216,8 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         cause_label=cause_label,
         upstream=info.get("upstream_error_type", ""),
         phase=info.get("phase") or "",
-        error_type=info.get("error_type") or "")
+        error_type=info.get("error_type") or "",
+        stage_text=_stage_evidence(errors, result))
     cause = info.get("cause", "") or cause
     finalized = build_failure_info(
         error_type=error_type,
@@ -1140,7 +1230,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         module=info.get("module", ""),
         port=info.get("port", ""),
         first_frame=info.get("first_frame", ""),
-        error_code=info.get("error_code", ""),
+        error_code=info.get("error_code") or str(_entry.get("error_code") or ""),
         error_kind=info.get("error_kind", ""),
         error_source=error_source,
         progress=progress,
@@ -1295,6 +1385,29 @@ def _structured_frame_fields(error_frames):
     return kind, retriable
 
 
+def _attribution_entry(errors):
+    """从结构化失败条目里选出收口要落库/按码归因的那一条。
+
+    只认推送/凭据/仓库归档这几类写终态的稳定码，避免中间诊断条目把 error_code
+    覆盖成别的码。返回空 dict 表示无结构化证据。
+    """
+    settle = (REPO_ARCHIVED, DELIVERY_FAILED_CODE, CREDENTIAL_UNAVAILABLE_CODE)
+    for _ev in (errors or []):
+        if not isinstance(_ev, dict):
+            continue
+        if (str(_ev.get("error_code") or "") in settle
+                or bool(_ev.get("repo_state_fault"))):
+            return _ev
+    return {}
+
+
+def _stage_evidence(errors, result: str = ""):
+    """归因用的阶段证据：workspace 优先，其次 delivery；保留结构化条目本身。"""
+    _texts = [result] + list(errors or [])
+    return (_workspace_stage_text(_texts)
+            or _delivery_stage_text(list(errors or []) + [result]))
+
+
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
                           error_class: str = "", error_frames=None,
@@ -1318,14 +1431,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
     # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
     # 保留其 error_code / reason / request-id / 失败层 / 时间点。
-    _structured: dict = {}
-    for _ev in (errors or []):
-        if not isinstance(_ev, dict):
-            continue
-        if (str(_ev.get("error_code") or "") == REPO_ARCHIVED
-                or bool(_ev.get("repo_state_fault"))):
-            _structured = _ev
-            break
+    _structured: dict = _attribution_entry(errors)
     # Issue #6705：根因枚举只采信收口诊断（写终态）与已选定的结构化条目，避免
     # shadow / 重派等中间诊断把任务随后真实失败的归因误标为 timeout。
     _root_cause = _normalize_root_cause(_structured.get("root_cause"))
@@ -1353,7 +1459,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             message=(str(result or "").strip() or "引擎正常退出但无可信产出，判定为未完成"),
             exit_code=exit_code, error_class=_ec, root_cause=_root_cause)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
-    stage_text = _workspace_stage_text([result] + list(errors or []))
+    stage_text = _stage_evidence(errors, result)
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
     _req_id = str(_structured.get("request_id") or "") or extract_request_id(message)
     if not _req_id:
@@ -1450,9 +1556,10 @@ def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
 
 def failure_info_for_cascade(*, task_status: str = "", result: str = "",
                              exit_code=None, phase: str = "", agent: str = "",
-                             runtime: str = "") -> dict:
+                             runtime: str = "", errors=None) -> dict:
     _task_status = (task_status or "").strip()
     text = str(result or "")
+    _entry = _attribution_entry(errors)
     default_phase = phase or ("timeout" if _task_status == "timeout_failed" else "")
     if not default_phase:
         default_phase = classify_phase(exit_code, text)
@@ -1460,7 +1567,7 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
             default_phase = "recover"
     _phase, error_type, upstream, cause = _resolve_attribution(
         text, exit_code, cause_label=parse_term_cause(text),
-        phase=default_phase)
+        phase=default_phase, stage_text=_stage_evidence(errors, result))
     return build_failure_info(
         error_type=error_type,
         phase=_phase,
@@ -1469,7 +1576,8 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
         agent=agent,
         exit_code=exit_code,
         upstream_error_type=upstream,
-        cause=cause)
+        cause=cause,
+        error_code=str(_entry.get("error_code") or ""))
 
 
 def normalize_task_errors(errors) -> list:
@@ -1771,7 +1879,7 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
                   else "recover"))
         info = failure_info_for_cascade(
             task_status=task_status, result=_task_result, exit_code=exit_code,
-            phase=_alt_phase, agent=agent, runtime=runtime)
+            phase=_alt_phase, agent=agent, runtime=runtime, errors=_errs)
         if _stalled:
             info["error_type"] = NO_PROGRESS_HANG
             info["error_kind"] = ERROR_KIND_NO_PROGRESS_HANG

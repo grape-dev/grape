@@ -341,12 +341,18 @@ class TestRegression277RepoIsolation:
         assert "t371-worker-repo" not in {dev["name"] for dev in d["devices"]}, \
             "非仓库成员不应看到 repo scope 设备"
 
-    def test_other_org_strict_isolation_kept(self):
-        """另一家非个人组织视图：org_id 不匹配的非 repo scope 引擎仍严格隔离。"""
+    def test_owner_personal_engine_follows_user_across_orgs(self):
+        """个人档跟人走：属主在另一家组织视图仍能看到自己的 user scope 引擎，
+        其他用户看不到（无权限放大）。"""
         from src.domains.mgmt.routes.settings import get_agent_runtimes
-        # user scope 引擎 org_id=公司组织 A，换到公司组织 B 视图应不可见
+        # user scope 引擎 org_id=公司组织 A；属主切到公司组织 B 仍应可见
         _create_user_scope_cred()
         user_b = {"id": _USER_ID, "username": _USER_NAME, "auth_type": "jwt", "org_id": _ORG_COMPANY_OTHER}
         d = get_agent_runtimes(user=user_b)
-        assert "t371-opencode" not in {rt["name"] for rt in d["runtimes"]}, \
-            "非个人组织应严格隔离 user scope 引擎（org_id 不匹配）"
+        assert "t371-opencode" in {rt["name"] for rt in d["runtimes"]}, \
+            "属主应能看到自己的个人引擎"
+        stranger = {"id": 99, "username": "stranger", "auth_type": "jwt",
+                    "org_id": _ORG_COMPANY_OTHER}
+        d_stranger = get_agent_runtimes(user=stranger)
+        assert "t371-opencode" not in {rt["name"] for rt in d_stranger["runtimes"]}, \
+            "其他人的个人引擎不可见"

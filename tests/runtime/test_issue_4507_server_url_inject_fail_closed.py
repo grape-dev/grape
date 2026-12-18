@@ -67,7 +67,7 @@ class TestEnsureTaskBusinessBaseEnv:
         from src.kernel.prompt_builder import resolve_task_server_env
         with patch.multiple(
             "src.kernel.prompt_builder",
-            _resolve_business_base=lambda runtime_id=0: (BIZ, "server_base_url"),
+            _resolve_business_base=lambda *a, **k: (BIZ, "server_base_url"),
             _resolve_server_url=lambda runtime_id=0: RT,
         ), patch("src.domains.mgmt.user.db.get_task_service_api_url_explicit",
                  return_value=""), \

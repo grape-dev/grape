@@ -67,11 +67,6 @@ tools:
 
    ```bash
    is_pos_int() { case "$1" in ''|*[!0-9]*|0) return 1 ;; *) return 0 ;; esac; }
-   # Issue #6190：旧快照/手工重放可能无 DEVOPS_EVENT_TYPE，按 Issue 最近事件反推；反推为空保持 unknown，不默认成某类型。
-   if [ -z "${DEVOPS_EVENT_TYPE:-}" ] && is_pos_int "${ISSUE_NUMBER:-}"; then
-     DEVOPS_EVENT_TYPE="$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" \
-       --number "$ISSUE_NUMBER" --json-out 2>/dev/null | jq -r '.latest_event.event_type // empty')"
-   fi
    A2A_DISABLED=0
    case "${DEVOPS_EVENT_TYPE:-}" in
      pull_request_updated|push|note_hook_pr) A2A_DISABLED=1 ;;

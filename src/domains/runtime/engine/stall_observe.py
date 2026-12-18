@@ -7,6 +7,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.kernel.config import log
+from src.domains.runtime.engine import liveness as _liveness_module
+from src.domains.runtime.engine.no_progress_policy import (
+    LONG_RUNNING_FACTOR,
+    long_running_factor,
+    tier_no_progress_threshold,
+)
 
 
 BLOCK_KIND_CREDENTIAL = "credential"
@@ -71,6 +77,11 @@ _WORKSPACE_RE = re.compile(
     r"\b(?:workspace_unavailable|worktree[\s_-]?(?:failed|unavailable)"
     r"|worktree_credential|git dir not found)\b",
     re.IGNORECASE)
+# Issue #7006：阻塞归因要能定位「首个失败平台调用」——从错误文本里取出会话 token
+# 失效码与触发它的 grape 子命令，写入 blocked_reason 供平台侧直接排障。
+_PLATFORM_TOKEN_CODE_RE = re.compile(
+    r"\b(TOKEN_REVOKED_OR_TASK_FINISHED|SNAPSHOT_EXPIRED|MISSING_TOKEN|TOKEN_REVOKED)\b")
+_CLI_COMMAND_RE = re.compile(r"\bgrape\s+([a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*)?)")
 
 # 错误文本压缩上限（结构化原因只保留可读要点，完整原文仍在 result_text/errors）
 # B2 数值来源：对齐既有错误展示通道的单条预算（页面/IM 通知单条约 300 字符，
@@ -98,8 +109,14 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
     except Exception as e:  # noqa: BLE001 - 分类失败走既有判定
         log.debug(f"stall_observe: account security classify skipped: {e}")
     if not kind:
+        # Issue #7006：平台会话 token 失效码（SNAPSHOT_EXPIRED 等）本身即凭据失效，
+        # 不应要求同时带 HTTP 401/unauthorized 才归因——现场首个失败调用常只回错误码。
+        # 但错误码文本里没有 HTTP 状态，不得据此合成 401（编造归因）；http_status
+        # 保持 0，detail 只写实际出现的错误码/子命令。
         if _HTTP_401_RE.search(text) or _CREDENTIAL_RE.search(text):
             kind, http_status = BLOCK_KIND_CREDENTIAL, 401
+        elif _PLATFORM_TOKEN_CODE_RE.search(text):
+            kind = BLOCK_KIND_CREDENTIAL
         elif _HTTP_403_RE.search(text) or _PERMISSION_RE.search(text):
             kind, http_status = BLOCK_KIND_PERMISSION, 403
         elif _WORKSPACE_RE.search(text):
@@ -123,6 +140,22 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         "retryable": False,
         "detected_at": _iso_now(),
     }
+    # Issue #7006：首个失败平台调用的归因（HTTP 状态 + 平台错误码 + CLI 子命令）。
+    _code_m = _PLATFORM_TOKEN_CODE_RE.search(text)
+    if _code_m:
+        reason["platform_error_code"] = _code_m.group(1)
+    _cli_m = _CLI_COMMAND_RE.search(text)
+    if _cli_m:
+        reason["cli_command"] = "grape " + _cli_m.group(1)
+    _detail_parts = []
+    if http_status:
+        _detail_parts.append(f"HTTP {http_status}")
+    if reason.get("platform_error_code"):
+        _detail_parts.append(str(reason["platform_error_code"]))
+    if reason.get("cli_command"):
+        _detail_parts.append(str(reason["cli_command"]))
+    if _detail_parts:
+        reason["detail"] = " / ".join(_detail_parts)
     if "prompt is empty" in text:
         _ps = re.search(r"prompt_source=([A-Za-z_]+)", text)
         if _ps:
@@ -144,7 +177,8 @@ def build_blocked_notification_text(reason: Dict[str, Any], *, repo_key: str = "
         f"- 类型：{reason.get('kind')}（{reason.get('error_code')}）\n"
         f"- 阶段：{reason.get('phase') or 'unknown'} · 引擎：{reason.get('engine') or 'unknown'}\n"
         f"- 原因：{reason.get('message') or ''}\n"
-        f"- 修复指引：{reason.get('fix_hint') or ''}\n"
+        + (f"- 失败调用：{reason.get('detail')}\n" if reason.get("detail") else "")
+        + f"- 修复指引：{reason.get('fix_hint') or ''}\n"
         f"- 修复后可在 Issue 事件上「重置并重试」，将保留 Issue/PR/输入与历史 attempt。"
     )
 
@@ -160,10 +194,11 @@ PHASE_DONE = "done"
 
 PHASE_ORDER = (PHASE_QUEUED, PHASE_PICKED, PHASE_WORKSPACE, PHASE_CLI, PHASE_MODEL, PHASE_TOOL)
 
-#: 视为「有效进展」的消息类型（模型输出 / 思考 / 工具调用与结果 / 步骤完成 / 终态）。
-#: 心跳与日志连接不在此集合——它们是连接信号，不能证明任务真的在推进。
-EFFECTIVE_PROGRESS_TYPES = frozenset(
-    {"text", "reasoning", "tool_use", "tool_result", "step_finish", "done", "error"})
+#: 视为「有效进展」的消息类型：**单源**，直接取 `liveness.EFFECTIVE_PROGRESS_EVENT_TYPES`
+#: （工具调用 + 消息产出；不含 reasoning / step_* / heartbeat）。reasoning 只单独记年龄、
+#: 由判据侧按有界豁免处理；若把 reasoning 计入有效进展，持续推理会让
+#: `effective_silent_sec` 恒为 0，有界豁免失效、reasoning 空转永不判停摆。
+EFFECTIVE_PROGRESS_TYPES = _liveness_module.EFFECTIVE_PROGRESS_EVENT_TYPES
 
 #: 长耗时工具特征：命中时用放大阈值，避免静默长计算被误判 stalled。
 _LONG_RUNNING_TOOL_TOKENS = (
@@ -175,7 +210,8 @@ _LONG_RUNNING_TOOL_TOKENS = (
 # 类命令（terraform/build/cargo 等）按经验可到常规步骤的数倍，4x 取保守上界
 # 避免把慢编译误判为 stalled。<undecided: 需要长耗时工具命令占比的生产采样
 # 来校准；列入本 PR Pending decisions 待复核人签署>
-LONG_RUNNING_THRESHOLD_FACTOR = 4.0
+# 与 liveness 的「工具在飞」上限同一倍数（架构复审 R2：不另立第三个数）。
+LONG_RUNNING_THRESHOLD_FACTOR = float(_liveness_module.TOOL_IN_FLIGHT_MAX_FACTOR)
 
 _TS_PARSE_FALLBACK = object()
 
@@ -272,6 +308,12 @@ def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
     return f"{tool_l} {input_json or ''}".strip().lower()
 
 
+#: 读侧卡片判「工具在飞」用的两类事件类型（与 liveness.TOOL_CALL_EVENT_TYPES 同族，
+#: 这里只需要区分「开始」与「回执」）。
+_TOOL_USE_TYPES = _liveness_module.TOOL_USE_EVENT_TYPES
+_TOOL_RESULT_TYPES = _liveness_module.TOOL_RESULT_EVENT_TYPES
+
+
 def compute_progress_snapshot(task: Dict[str, Any],
                               messages: Optional[Iterable[Dict[str, Any]]] = None,
                               runtime: Optional[Dict[str, Any]] = None,
@@ -281,6 +323,7 @@ def compute_progress_snapshot(task: Dict[str, Any],
     msgs.sort(key=lambda m: m.get("seq") or 0)
 
     last_effective = None
+    last_reasoning = None
     last_effective_type = ""
     last_effective_tool = ""
     effective_count = 0
@@ -288,6 +331,11 @@ def compute_progress_snapshot(task: Dict[str, Any],
     for m in msgs:
         mtype = str(m.get("type") or "")
         ts = _message_ts(m)
+        # Issue #6614：reasoning 的年龄单独记（判据用它决定有界豁免），但它**不算**
+        # 有效进展（判据口径 #5222）——两者必须分开，否则卡片与判据方向相反。
+        if mtype in _liveness_module.REASONING_EVENT_TYPES and ts is not None:
+            if last_reasoning is None or ts >= last_reasoning:
+                last_reasoning = ts
         if mtype in EFFECTIVE_PROGRESS_TYPES:
             effective_count += 1
             if ts is not None and (last_effective is None or ts >= last_effective):
@@ -298,6 +346,19 @@ def compute_progress_snapshot(task: Dict[str, Any],
                 blob = _tool_use_scan_blob(m.get("tool"), m.get("input_json"))
                 if any(tok in blob for tok in _LONG_RUNNING_TOOL_TOKENS):
                     long_running_hint = True
+
+    # 工具在飞事实：最新一条工具行是 tool_use → 仍在等回执；是回执 → 上一次已结束。
+    # 脏时间行跳过继续往前看（与 liveness/task_activity 的容错同口径）。
+    tool_open_since = None
+    for _m in reversed(msgs):
+        _mt = str(_m.get("type") or "")
+        if _mt not in _TOOL_USE_TYPES and _mt not in _TOOL_RESULT_TYPES:
+            continue
+        _ts = _message_ts(_m)
+        if _ts is None:
+            continue
+        tool_open_since = _ts if _mt in _TOOL_USE_TYPES else None
+        break
 
     heartbeat = _parse_ts(task.get("heartbeat_at") or task.get("last_seen_at"))
     if heartbeat is None and runtime:
@@ -316,7 +377,9 @@ def compute_progress_snapshot(task: Dict[str, Any],
     if last_activity is None:
         last_activity = started
     silent_sec = max(0.0, now - last_activity) if last_activity is not None else None
-    effective_silent_sec = silent_sec
+    _judge_anchor = last_effective if last_effective is not None else started
+    effective_silent_sec = (max(0.0, now - _judge_anchor)
+                             if _judge_anchor is not None else None)
 
     return {
         "task_id": str(task.get("id") or ""),
@@ -331,6 +394,11 @@ def compute_progress_snapshot(task: Dict[str, Any],
             "last_type": last_effective_type,
             "last_tool": last_effective_tool,
             "long_running_hint": long_running_hint,
+            "tool_in_flight": tool_open_since is not None,
+            "tool_in_flight_sec": (None if tool_open_since is None
+                                    else round(max(0.0, now - tool_open_since))),
+            "last_reasoning_sec": (None if last_reasoning is None
+                                    else round(max(0.0, now - last_reasoning))),
         },
         "heartbeat_at": (datetime.fromtimestamp(heartbeat, timezone.utc).isoformat()
                          if heartbeat is not None else ""),
@@ -341,11 +409,12 @@ def compute_progress_snapshot(task: Dict[str, Any],
 
 
 # ── 配置（阈值/开关） ────────────────────────────────────────────────────
-# B2 数值来源（架构守护整改 2026-11-28）：600s 策略上界，与 liveness 的
-# _DEFAULT_*_STALL_SECONDS 同值同源（任一判据超窗即 stalled，见该文件注释）。
+# B2 数值来源：随 liveness 的进展窗派生（原「600s 策略上界」已由本 PR 解耦——
+# 进展窗跟任务侧基础阈值、心跳窗独立取值，两者不再同值）。
 # <undecided: 同 liveness 待生产 stalled 分布采样后校准，待复核人签署>
+# 直接派生自 liveness 的进展窗（同值同源），不再手写第三方数字。
 
-DEFAULT_STALL_THRESHOLD_SEC = 600.0
+DEFAULT_STALL_THRESHOLD_SEC = float(_liveness_module.default_progress_stall_seconds())
 DEFAULT_STALL_OBSERVE_ENABLED = True
 DEFAULT_BLOCKED_OBSERVE_ENABLED = True
 
@@ -450,9 +519,14 @@ def blocked_observe_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
     return DEFAULT_BLOCKED_OBSERVE_ENABLED
 
 
-def effective_threshold(snapshot: Dict[str, Any], base_threshold: float) -> float:
+def effective_threshold(snapshot: Dict[str, Any], base_threshold: float,
+                        task: Optional[Dict[str, Any]] = None) -> float:
     if snapshot.get("effective_progress", {}).get("long_running_hint"):
-        return float(base_threshold) * LONG_RUNNING_THRESHOLD_FACTOR
+        # 放大系数按任务类型取：长耗时任务的基础阈值已含放宽量，系数为 1；
+        # 其余任务在长命令静默时按 4x 放大。不传 task 按未归类 4x 处理。
+        factor = (long_running_factor(task) if task is not None
+                  else LONG_RUNNING_FACTOR)
+        return float(base_threshold) * float(factor)
     return float(base_threshold)
 
 
@@ -499,6 +573,28 @@ def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
     out["effective_silent_sec"] = silent
     if silent < float(threshold_sec):
         return out
+    # Issue #5222/#6614：读侧卡片与判据同口径——reasoning 仍在阈值内输出、且有效
+    # 进展未超豁免上限时，卡片不得反报「停摆」（方向不得反转）。
+    _ep = snapshot.get("effective_progress") or {}
+    _reasoning_age = _ep.get("last_reasoning_sec")
+    if _reasoning_age is not None:
+        if (float(_reasoning_age) < float(threshold_sec)
+                and float(silent) < float(
+                    _liveness_module.reasoning_exemption_max(threshold_sec))):
+            out["signal"] = "reasoning still streaming (bounded exemption)"
+            return out
+    # Issue #6614：工具在飞期间没有新进展是正常的（长命令/长终端输出），在读侧
+    # 卡片上也豁免——上限与任务侧同源（liveness.tool_in_flight_max），不另写一个界。
+    _flight = _ep.get("tool_in_flight_sec")
+    if _flight is not None:
+        # 传入的阈值可能已在 effective_threshold() 里按 long_running_hint 放大过一次
+        # （×LONG_RUNNING_THRESHOLD_FACTOR），此处不得再乘——否则读侧界变成 16×base，
+        # 与任务侧 4×base 分叉（架构复审 R2）。
+        _cap = (float(threshold_sec) if _ep.get("long_running_hint")
+                else _liveness_module.tool_in_flight_max(threshold_sec))
+        if float(_flight) < _cap:
+            out["signal"] = "tool in flight, no effective progress yet"
+            return out
     dh = snapshot.get("device_health") or {}
     log_connected = bool(snapshot.get("log_connected"))
     connected = bool(dh.get("healthy")) or log_connected
@@ -803,7 +899,10 @@ def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
                 agent_type=str(t.get("agent_type") or ""),
                 event_type=EVENT_TYPE_BLOCKED,
                 summary=f"任务阻塞：{reason.get('error_code')} · {reason.get('message')}",
-                result=text, payload={"blocked_reason": reason, "task_id": tid},
+                result=text,
+                payload={"blocked_reason": reason, "task_id": tid,
+                         "reason": str(reason.get("detail") or reason.get("message") or ""),
+                         "detail": str(reason.get("detail") or "")},
                 idempotency_key=f"blocked:{tid or repo_key}:"
                                 f"{reason.get('error_code')}:{episode}")
         dispatch_observability_notification(
@@ -962,11 +1061,15 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
         tid = str(task.get("id") or "")
         if not tid:
             continue
-        threshold, _src = stall_threshold_sec(task, cfg)
+        threshold, src = stall_threshold_sec(task, cfg)
+        # 观测基值：没有显式观测超时配置时取任务类型分档阈值（sre/iac 2400s），
+        # 长耗时档的放大系数为 1，否则与调度侧判死口径分叉（sre 观测窗退回 600s 误报）。
+        if src == "default":
+            threshold, _ = tier_no_progress_threshold(task)
         messages = _load_task_messages(tid)
         snapshot = compute_progress_snapshot(
             task, messages, _runtime_for(task.get("runtime_id")), now_epoch=now)
-        thr = effective_threshold(snapshot, threshold)
+        thr = effective_threshold(snapshot, threshold, task)
         stall = evaluate_stall(snapshot, threshold_sec=thr, now_epoch=now)
         if not stall.get("stalled"):
             _observe_blocked_error_stream(task, tid, messages)
@@ -1031,7 +1134,9 @@ def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
         summary=(f"疑似阻塞（运行中）：{reason.get('error_code')} · "
                  f"{reason.get('message')}"),
         result=text,
-        payload={"blocked_reason": reason, "task_id": tid, "task_status": "running"},
+        payload={"blocked_reason": reason, "task_id": tid, "task_status": "running",
+                 "reason": str(reason.get("detail") or reason.get("message") or ""),
+                 "detail": str(reason.get("detail") or "")},
         idempotency_key=f"blocked-hint:{episode}",
         status="running")
     if wrote and wrote > 0:

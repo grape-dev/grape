@@ -48,7 +48,7 @@ unset PYTHONPATH
 # 启动前剥离，后续子进程不再继承。
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
-export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:$PATH"
 # runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
 # ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
 #   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。

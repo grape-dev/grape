@@ -107,7 +107,11 @@ app = server_common.build_app(
 
 # Worker API 路由（设计 §5.3）：runtime 全量（POST 协议 + GET 轮询/安装/健康）
 from src.domains.runtime.routes import runtime, tasks, chat, runs
+from src.domains.runtime.routes import llm_proxy
 app.include_router(runtime.router)
+app.include_router(llm_proxy.router)  # LLM broker 数据面（阶段 0）：沙箱票据 → 真实 key 注入转发
+from src.domains.runtime.routes import llm_broker_control
+app.include_router(llm_broker_control.control_router)  # broker 控制面⇄数据面接口（阶段 1）：external 数据面凭据/吊销拉取
 
 # Issue #5182：runs 只读反查（GET /api/runs/{run_id}）归 runtime 域，读 db_pair("runtime")。
 # 此前仅挂 legacy 单进程，四进程 worker 缺该路由 → 契约恒降级 + 裸 404。
@@ -122,6 +126,13 @@ app.include_router(tasks.router)
 # worker 是唯一该挂它的活进程，这里补挂。
 from src.domains.runtime.routes import commit_binding as commit_binding_routes
 app.include_router(commit_binding_routes.router)
+
+# Issue #6874：A2A 目标 base sha 只读解析入口（POST /api/a2a/base-sha/resolve）。
+# agent 默认运行侧 base_url 指向 worker，该端点必须挂在这里，否则解析请求裸 405，
+# 下游拿不到稳定解析入口。只挂这一条只读路由，不把 webhook/A2A 写入面暴露到 worker。
+from src.domains.runtime.routes import webhook as webhook_routes
+server_common.include_selected(
+    app, webhook_routes.router, paths=("/api/a2a/base-sha",))
 
 # chat 执行端点（POST 系：send / send/stream / submit / send/async 等，设计 §5.5）
 server_common.include_selected(app, chat.router, methods={"POST"})

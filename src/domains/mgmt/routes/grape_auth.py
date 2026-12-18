@@ -1166,6 +1166,25 @@ def get_identities(user: dict = Depends(require_no_session_token)):
     identities = get_user_identities(user["id"])
     return {"identities": identities}
 
+@router.get("/beta-apply/verified-identities", operation_id="auth_beta_apply_verified_identities",
+            summary="Beta-apply identity prefill for logged-in users",
+            description="Issue #6300 B 档：已登录用户进申请页时，取该账号已绑定的"
+                        "第三方身份自动带入（无需再走一次授权）。多绑定时返回全部"
+                        "由前端让用户选，不自动猜；未绑定返回空列表。")
+def beta_apply_verified_identities(user: dict = Depends(require_no_session_token)):
+    identities = get_user_identities(user["id"])
+    items = [
+        {"provider": str(i.get("provider") or ""),
+         "username": str(i.get("external_login") or "")}
+        for i in (identities or [])
+        if i.get("provider") and i.get("external_login")
+    ]
+    # B 档只做「预填+锁定」，与 A 档凭据链不同：已登录事实就是归属证据，
+    # 提交体无 prefill 字段、服务端不把 B 档并入核验判定（verified=false，
+    # 走上游人工复核）——本端点只返回数据面（审查 F3：按现状如实描述，
+    # 不虚构不存在的服务端契约）。
+    return {"identities": items}
+
 @router.get("/me", operation_id="grape_auth_me")
 def get_me(user: dict = Depends(require_no_session_token)):
     """获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。"""
@@ -1606,7 +1625,14 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     # 必须走登录，否则会被静默当成绑定，用户表现为「点了登录进不去」。
     extra_state = {"login_flow": True}
     is_login_flow = True
-    if request and (mode or "").strip().lower() != "login":
+    # Issue #6300 A 档：mode=verify（内测申请页「验证我的账号」入口）——只取身份不建号
+    # 不写登录会话，回调命中 verify 分支签发核验凭据。显式优先级高于 #4962 的登录入口
+    # 自动化（两者互斥：verify 是匿名申请页发起，本来就不带 JWT）。
+    _mode = (mode or "").strip().lower()
+    if _mode == "verify":
+        extra_state = {"verify_flow": True}
+        is_login_flow = False
+    elif request and _mode != "login":
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
             token = auth_header[7:].strip()
@@ -1656,6 +1682,71 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     if is_login_flow:
         OAuthStateStore.add(resp, request, nonce)
     return resp
+
+def _handle_oauth_verify(request, provider, user_info, popup=False):
+    """Issue #6300 A 档：verify 流程回调处理——只取身份，签发核验凭据。
+
+    与登录/绑定/注销共用了 OAuth 前置（state 校验、换 token、取 userinfo），
+    但到这一步即分流短路：**不建号、不绑定、不写登录会话、不落身份表、
+    不消耗 refresh_token**——申请人完成一次第三方授权，只为了向服务端证明
+    「我是这个 login 的主人」。
+
+    回页重定向到申请页并带 ``verify_token`` 与 ``verify_login``（后者展示
+    「已核验的账号名」用）。**注意口径**：与 #3054 的「第三方用户名不进 URL」
+    不同——这里 login 由服务端从第三方 userinfo 取回（非用户可控输入，不
+    构成反射型 XSS 面），凭据短 TTL + 单次性收敛暴露窗口。凭据本身是无状态
+    签名（beta_apply_verify），四台主控任一台提交都能验。
+    """
+    from fastapi.responses import RedirectResponse
+    from src.domains.mgmt.auth.beta_apply_verify import issue_verify_credential
+
+    # 架构闸 C2：verify 新增的外部调用链（exchange_token/get_user_info）成功时
+    # 无接口日志——在此记一次链路日志（provider/结果，不含任何 token）。
+    from src.kernel.config import log as _klog
+    external_login = str(user_info.get("external_login") or "")
+    if not external_login:
+        _klog.info(
+            "beta-apply verify oauth: provider=%s result=no_external_id", provider)
+        return _oauth_error_redirect(request, "no_external_id", popup=popup)
+
+    _klog.info(
+        "beta-apply verify oauth: provider=%s result=ok login=%s",
+        provider, external_login[:3] + "***")
+    token = issue_verify_credential(provider, external_login)
+    from src.kernel import beta_apply_metrics as ba_metrics
+    ba_metrics.record_verify("issued")
+    # 架构闸 C3：归属核验的签发/接受是审核侧回写白名单的授权依据，判定过程
+    # 必须可审计（计数器只有聚合值，没有账号/渠道/时间/拒绝原因维度）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit(
+            "beta_apply_verify_issued", user_id=0,
+            ip=request.client.host if request.client else "",
+            detail={"provider": provider,
+                    "login": auth_audit.mask_identifier(external_login)})
+    except Exception:  # noqa: BLE001 - 审计失败不影响核验链路
+        pass
+    # verify_login 与凭据一起回页：凭据里有 login 但前端读不出（签名体），
+    # 页面需要展示「已核验的账号名」并锁定输入框。login 是服务端从第三方
+    # userinfo 取的（非用户手填），出现在 URL 不构成 #3054 的用户可控 XSS 面
+    # （可控输入才会被反射）。编码纪律：**原值直传，由 _build_redirect_url
+    # urlencode 统一编码一次**（#3054 P0-3 不变量）；前端 URLSearchParams.get /
+    # 中继页 params.get 各自动解一层=原值。此前在此处先 quote 一遍会被
+    # urlencode 二次编码，含 @/空格/非 ASCII 的 login 回页带残码，提交
+    # 验签 mismatch_login 400（审查 F1）。
+    
+    # verify 支持 both 整页回跳与 popup 中继：
+    # - popup=False（独立申请页）：302 回 /static-vue/beta-apply?verify_token=…
+    #   由页面 onMounted 消费；
+    # - popup=True（登录页申请内测弹窗）：走 oauth-popup-callback.html 中继，
+    #   postMessage 回父窗口（app.js 监听 action=verify），不卸载登录页。
+    url = _build_redirect_url(
+        request, "/static-vue/beta-apply",
+        {"verify_token": token, "verify_provider": provider,
+         "verify_login": external_login},
+        popup=popup)
+    return RedirectResponse(url=url, status_code=302)
+
 
 def _handle_oauth_delete(request, provider, external_id, user_info, delete_account_user_id, popup=False):
     """注销 OAuth 认证流程（需求 14 修正）。"""
@@ -2251,6 +2342,7 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
 
     binding_user_id = state_data.get("binding_user_id")
     delete_account_user_id = state_data.get("delete_account_user_id")
+    verify_flow = bool(state_data.get("verify_flow"))   # Issue #6300 A 档
 
     from src.domains.mgmt.auth.providers import exchange_token, get_user_info, get_redirect_uri
     # 加固项 §10.6：从 state 恢复 redirect_uri（与发起时绝对一致）
@@ -2329,6 +2421,11 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
         return resp
 
     # 分流
+    # Issue #6300 A 档：verify 流程优先于一切用户态分支——它是匿名申请页发起的
+    # 「只取身份」授权：不建号、不绑定、不写登录会话、不消耗 refresh_token；
+    # 直接用取到的第三方身份签发核验凭据，重定向回申请页（带凭据）。
+    if verify_flow:
+        return _handle_oauth_verify(request, provider, user_info, popup=popup)
     if delete_account_user_id:
         return _handle_oauth_delete(request, provider, external_id, user_info, delete_account_user_id, popup=popup)
     if binding_user_id:

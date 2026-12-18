@@ -102,7 +102,7 @@
           class="org__hint org__hint--err"
         >
           <strong>{{ t('detail.provision_failed_title') }}</strong>
-          <p>{{ detail.provision_error || t('detail.provision_failed_fallback') }}</p>
+          <p>{{ detail.provision_error ? _provisionErrText(detail.provision_error) : t('detail.provision_failed_fallback') }}</p>
           <AGButton
             v-if="canEditOrg"
             size="sm"
@@ -1418,6 +1418,16 @@ function repoMapStatus(item) {
   const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
   return aiToMap[ai] || String((item && item.status) || 'none')
 }
+// 后端 AI 失败以错误码落库（analysis_no_engine / analysis_stalled），这里映射到当前语言；
+// 存量行里的旧文案不认识 key，原样透传。
+const ANALYSIS_ERROR_KEYS = {
+  analysis_no_engine: 'detail.analysis_no_engine',
+  analysis_stalled: 'detail.analysis_stalled',
+}
+function analysisErrorText(raw) {
+  const code = String(raw || '')
+  return ANALYSIS_ERROR_KEYS[code] ? t(ANALYSIS_ERROR_KEYS[code]) : code
+}
 function repoMapItem(repo) {
   const key = String((repo && repo.repo_key) || '')
   const item = repoMap.value.find((x) => x.repo_key === key) || null
@@ -1427,7 +1437,7 @@ function repoMapItem(repo) {
   return {
     ...item,
     status: repoMapStatus(item),
-    error: ai === 'failed' ? (item.ai_error || item.error) : item.error,
+    error: ai === 'failed' ? analysisErrorText(item.ai_error || item.error) : analysisErrorText(item.error),
     analyzed_at: item.ai_analyzed_at || item.analyzed_at,
   }
 }
@@ -1705,8 +1715,18 @@ function _waitProvision(orgId, cb) {
 }
 
 function _upgradeErrText(msg) {
-  if (msg) return t('detail.upgrade_failed', { msg: msg })
-  return t('detail.upgrade_failed_fallback')
+  if (!msg) return t('detail.upgrade_failed_fallback')
+  const localized = _provisionErrText(msg)
+  if (localized !== msg) return localized
+  return t('detail.upgrade_failed', { msg: msg })
+}
+
+// provision_error 是稳定码（可带 key=value 结构化字段）；已知码走语言包，
+// 其余原样展示便于排障。
+function _provisionErrText(msg) {
+  const code = String(msg || '').split(':', 1)[0].trim()
+  if (code === 'REPO_ALREADY_BOUND') return t('errors.repo_already_bound')
+  return String(msg || '')
 }
 
 function retryProvision() {
@@ -1950,7 +1970,7 @@ function changeLinkedRepoBranch(repo, value) {
       if (d && d.analysis_triggered) {
         G.app.showToast(ct('organizations.workbench.repos.branch_change_success'))
       } else {
-        const reason = String((d && d.analysis && d.analysis.reason) || '')
+        const reason = analysisErrorText((d && d.analysis && d.analysis.reason) || '')
         G.app.showToast(
           ct('organizations.workbench.repos.branch_change_pending', { reason: reason })
         )

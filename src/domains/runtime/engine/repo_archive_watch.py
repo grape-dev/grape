@@ -130,6 +130,36 @@ def classify_write_failure(repo_key: str, text: str, *, evidence: str = "",
     return payload
 
 
+def build_push_failure_entry(repo_key: str, push_result: dict, err: str,
+                             evidence: str = "", warn=None) -> dict:
+    """推送失败 → 任务结果条目；两条 linked-PR 推送路径共用同一构造。
+
+    先取 ``guarded_push`` 回带的结构化 ``error_code``；再尝试把「仓库状态故障」
+    （归档/只读等）归一为结构化证据并观测——观测异常不改变失败语义，仅经 ``warn``
+    留痕。返回的条目最终进入任务结果，供归因面消费。
+    """
+    entry = {"repo_key": repo_key, "status": "failed",
+             "reason": f"push: {str(err or '')[:100]}"}
+    _code = (push_result or {}).get("error_code")
+    if _code:
+        entry["error_code"] = _code
+    try:
+        archive = classify_write_failure(
+            repo_key, err, evidence=evidence or "linked-pr push")
+        if archive:
+            entry.update({
+                "error_code": archive["error_code"],
+                "request_id": archive.get("request_id") or "",
+                "failure_layer": archive.get("failure_layer") or "",
+                "failed_at": archive.get("failed_at") or "",
+                "archive_reason": archive.get("reason") or "",
+            })
+    except Exception as e:  # noqa: BLE001 - 观测失败不改变失败语义
+        if warn:
+            warn(f"repo_archive observe failed {repo_key}: {e}")
+    return entry
+
+
 def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = None,
                           evidence: str = "") -> dict:
     payload = payload or {}

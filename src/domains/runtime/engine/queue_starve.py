@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.kernel.bulk_read import SQL_IN_TERMS
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.user_ids import has_user_id, norm_uid
 
 REASON_NO_TAG_CAPABILITY = "no_tag_capability"
@@ -19,6 +21,7 @@ REASON_BROADCAST_DISABLED = "broadcast_disabled"
 REASON_ALL_BUSY = "all_busy"
 # 软阈值告警 / 硬阈值取消的原因码
 REASON_WAIT_WARN = "queue_wait_warn"
+
 REASON_WAIT_TIMEOUT = "queue_wait_timeout"
 
 # 软阈值：超龄只告警（一条 WARN + 指标 +1），不改变任务状态。
@@ -113,19 +116,47 @@ def _safe_uid(value) -> tuple[int, str]:
 
 
 def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
-                  uid_resolver=None) -> bool:
+                  uid_resolver=None, explicit_set: bool = False,
+                  cred_id: int | None = None,
+                  repo_keys_resolver=None) -> bool:
     scope = (scope or "global").strip().lower()
     owner_id = (owner_id or "").strip()
     owner_name = (owner_name or "").strip()
     if scope == "repo":
-        if not owner_id:
+        # Issue #5237/#7246：repo 档覆盖 = 主仓库 ∪ 凭据绑定集合，与认领候选/派发判官
+        # 同尺。owner_id 为空不再短路早退——空归属集合按 repo_set_excludes 排除（与
+        # 认领侧 IN (NULL) 恒不命中同义），非空绑定集合照常覆盖；仅 repo_key 为空时
+        # 保留上下文缺失 fail-open。
+        from src.domains.runtime.public import (
+            credential_repo_set_with_primary, normalize_repo_names, repo_set_excludes)
+        from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
+        _repo_norm = repo_key_claim_fold((from_repo_key(repo_key or "") or "").strip())
+        if not _repo_norm:
             return False
-        from src.kernel.repo_key import from_repo_key
-        _owner_norm = (from_repo_key(owner_id) or "").strip().lower()
-        _repo_norm = (from_repo_key(repo_key or "") or "").strip().lower()
-        return bool(_owner_norm) and _owner_norm == _repo_norm
+        # credential_repo_set_with_primary 对 cache 命中项原样返回，故注入的绑定集合
+        # 须先并入主仓库再入缓存（resolver 只读绑定表；主仓库兜底在本函数补齐）。
+        _cid = int(cred_id or 0)
+        _cache = None
+        if _cid and repo_keys_resolver is not None:
+            _own: set[str] = set()
+            try:
+                _own = normalize_repo_names(repo_keys_resolver(_cid))
+            except DB_ERRORS as _e:  # 库故障回退主仓库单值（fail-open），但要留痕：
+                # 这条回退正是本 Issue 修的误拒路径，静默回退等于把缺陷藏起来。
+                log.error(f"queue_starve: scope covers repo set resolve failed "
+                          f"cred={_cid}: {_e}")
+            _primary = repo_key_claim_fold((from_repo_key(owner_id) or "").strip())
+            if _primary:
+                _own.add(_primary)
+            _cache = {_cid: _own}
+        _own_set = credential_repo_set_with_primary(_cid, owner_id, cache=_cache,
+                                                    log_tag="queue_starve")
+        return not repo_set_excludes(_own_set, _repo_norm)
     if scope == "user":
         if not owner_name or not has_user_id(user_id):
+            return False
+        if not explicit_set:
+            # 广播池只用全局/仓库机器；个人机只能被场景显式选中。
             return False
         if uid_resolver is None:
             return False
@@ -142,7 +173,8 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
 def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
                            user_id: int | str = 0,
                            engine_ids: list | None = None,
-                           capacity_cache: dict | None = None) -> CandidateProbe:
+                           capacity_cache: dict | None = None,
+                           repo_keys_cache: dict | None = None) -> CandidateProbe:
     """探测某标签/仓库下能否产出可认领候选。
 
     Issue #6719：``engine_ids`` 非空时只探测显式引擎集合成员（任务级绑定），
@@ -150,7 +182,9 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     池外引擎的广播状态不得把「集合成员全关广播」伪装成有候选。
 
     ``capacity_cache`` 在 queued sweeper 的一轮扫描内共享，容量事实按引擎批量取
-    一次、后续任务命中缓存，避免逐任务逐引擎探测容量。
+    一次、后续任务命中缓存，避免逐任务逐引擎探测容量。``repo_keys_cache`` 同理承载
+    凭据归属集合（credential_id → 裸仓名集合）：sweeper 在 ``db_lock`` 持有期内逐任务
+    探测，缓存若随调用新建就是按任务重读绑定表。
     """
     tag = (pool_tag or "").strip().lower()
     if not tag:
@@ -176,7 +210,7 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     except Exception as e:  # noqa: BLE001
         log.warning(f"queue_starve: capability count probe failed: {e}")
         return CandidateProbe(pool_tag=tag, repo_key=repo_key or "", total_runtimes=total)
-    _sel_cols = "ec.runtime_id, rc.scope, rc.owner_id, rc.owner_name"
+    _sel_cols = "ec.runtime_id, rc.scope, rc.owner_id, rc.owner_name, rc.id"
     _from_sql = (
         "FROM engine_capabilities ec "
         "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
@@ -242,12 +276,36 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
         return _v
 
     _tag_ids = {int(r[0]) for r in _cap_rows} | {int(r[0]) for r in _off_rows}
+
+    # Issue #5237：凭据归属集合（裸仓名）按 cred_id 缓存，缓存由调用方在一轮扫描内共享。
+    _repo_keys_cache: dict = {} if repo_keys_cache is None else repo_keys_cache
+
+    def _repo_keys_of(cred_id: int) -> set:
+        # 轮级缓存是扫描口径（同一凭据的绑定表每轮只读一次）；读故障回退主仓库由
+        # _scope_covers 在集合外单独并入 owner_id，不在此处复制「主仓库兜底」。
+        if cred_id in _repo_keys_cache:
+            return _repo_keys_cache[cred_id]
+        _ks: set = set()
+        try:
+            from src.domains.runtime.public import credential_repo_set as _crs
+            _ks = _crs(int(cred_id))
+        except DB_ERRORS as _rke:  # 库故障回退主仓库单值（由 _scope_covers 收口）
+            log.error(f"queue_starve: repo set resolve failed cred={cred_id}: {_rke}")
+        _repo_keys_cache[cred_id] = _ks
+        return _ks
+
     _on_covering = [
         r for r in _cap_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of)]
+        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of,
+                         explicit_set=bool(_ids),
+                         cred_id=(int(r[4]) if len(r) > 4 and r[4] else None),
+                         repo_keys_resolver=_repo_keys_of)]
     _off_covering = [
         r for r in _off_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of)]
+        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of,
+                         explicit_set=bool(_ids),
+                         cred_id=(int(r[4]) if len(r) > 4 and r[4] else None),
+                         repo_keys_resolver=_repo_keys_of)]
     covering = len(_on_covering)
     broadcast_off = len(_off_covering)
     _reason = ""
@@ -555,7 +613,8 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
     try:
         with factory() as c:
             _sql = ("SELECT id, pool_tag, pool_agent_type, repo_key, user_id, created_at, errors, "
-                    "pool_engine_ids FROM agent_tasks WHERE status='queued' AND runtime_id=0")
+                    "pool_engine_ids, pool_engine_uids FROM agent_tasks "
+                    "WHERE status='queued' AND runtime_id=0")
             _params: tuple = ()
             if _ids:
                 _sql += f" AND id IN ({','.join('?' * len(_ids))})"
@@ -565,18 +624,48 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
             except Exception as e:  # noqa: BLE001
                 log.warning(f"queue_starve: queued task scan failed: {e}")
                 return 0
-            # 一轮扫描共享的容量事实缓存（引擎 id -> 是否有空槽）。
+            # 一轮扫描共享的容量事实缓存（引擎 id -> 是否有空槽）与凭据归属集合
+            # （credential_id -> 裸仓名集合）——逐任务探测共用，避免锁内重查。
             _capacity_cache: dict = {}
+            _repo_keys_cache: dict = {}
+            # 显式 uid 集合解析成 runtime id（一轮一次，避免逐任务扫 agent_runtimes）。
+            def _load_list(_raw) -> list:
+                try:
+                    _v = json.loads(_raw) if _raw else []
+                except Exception:  # noqa: BLE001 - 脏值按空集合处理
+                    return []
+                return _v if isinstance(_v, list) else []
+
+            _uid_to_rid: dict[str, int] = {}
+            _uid_resolve_failed = False
+            _all_uids = sorted({str(_u) for _row in (rows or [])
+                                for _u in _load_list(_row[8]) if str(_u or "").strip()})
+            for _start in range(0, len(_all_uids), SQL_IN_TERMS):
+                _chunk = _all_uids[_start:_start + SQL_IN_TERMS]
+                try:
+                    _uid_rows = c.execute(
+                        "SELECT engine_uid, id FROM agent_runtimes WHERE engine_uid IN "
+                        f"({','.join('?' * len(_chunk))})", tuple(_chunk)).fetchall()
+                    for _u, _rid in _uid_rows or []:
+                        if _rid is not None:
+                            _uid_to_rid[str(_u)] = int(_rid)
+                except Exception as _ue:  # noqa: BLE001 - 解析失败按未知处理
+                    _uid_resolve_failed = True
+                    log.warning(f"queue_starve: engine uid resolve failed: {_ue}")
             for (tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors,
-                 _peids) in (rows or []):
+                 _peids, _puids) in (rows or []):
                 # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
                 # 否则仅 pool_agent_type 的任务入队通过后永远不会被龄期扫描。
                 _tag = (pool_tag or pool_agent_type or "").strip()
-                # Issue #6719：显式集合任务只探测集合成员，与 900s 安全网/入队闸门同源。
-                try:
-                    _engine_ids = json.loads(_peids) if _peids else []
-                except Exception:
-                    _engine_ids = []
+                # Issue #6719：显式集合任务只探测集合成员，与 900s 安全网/入队闸门同源；
+                # 认领侧把 pool_engine_uids 也算显式选中，这里必须同样解析，否则
+                # 只填 uid 的任务会被当成广播任务探测到错误的候选集。
+                if _uid_resolve_failed and _load_list(_puids):
+                    # 集合成员未知时不能按「无候选」判饥饿：本轮跳过该任务。
+                    continue
+                _engine_ids = _load_list(_peids) + [
+                    _uid_to_rid[str(_u)] for _u in _load_list(_puids)
+                    if str(_u) in _uid_to_rid]
                 # Issue #6147：逐任务独立 try/except——单行脏数据（如 UUID user_id 的
                 # 历史裸 int()）只跳过该行并记结构化诊断，不得中断整轮龄期扫描。
                 try:
@@ -587,7 +676,8 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                         continue
                     probe = probe_claim_candidates(
                         c, pool_tag=_tag, repo_key=repo_key or "", user_id=uid or 0,
-                        engine_ids=_engine_ids, capacity_cache=_capacity_cache)
+                        engine_ids=_engine_ids, capacity_cache=_capacity_cache,
+                        repo_keys_cache=_repo_keys_cache)
                     if probe.structural:
                         if apply_structural_gate(c, task_id=tid, probe=probe,
                                                  waited_seconds=age, commit=commit):

@@ -31,3 +31,35 @@ export function consumeReposBind() {
   }
   return rk
 }
+
+//: 「跳到设置页的仓库接入」交接（Issue #7037，复审 CS1-14）：两处入口原本各自拼装
+//: 同一份 state 并写 sessionStorage，一处补字段另一处就会漏。state 形状与键名只留这里。
+export const CURRENT_REPO_KEY = 'currentRepo'
+
+//: 交接「当前仓库」给设置页（owner/name 缺失时忽略；写不进去也不影响调用方导航）
+export function stashCurrentRepo(repo) {
+  if (!repo) return
+  const owner = String(repo.owner || '')
+  const name = String(repo.name || '')
+  if (!owner || !name) return
+  const state = {
+    fullName: owner + '/' + name,
+    owner: owner,
+    name: name,
+    repoKey: String(repo.repo_key || repo.repoKey || ''),
+  }
+  try {
+    sessionStorage.setItem(CURRENT_REPO_KEY, JSON.stringify(state))
+  } catch (e) {
+    /* 隐私模式/配额满：交接失败不影响导航 */
+  }
+}
+
+//: 读取当前交接的仓库（无交接返回 null）
+export function readCurrentRepo() {
+  try {
+    return JSON.parse(sessionStorage.getItem(CURRENT_REPO_KEY) || 'null')
+  } catch (e) {
+    return null
+  }
+}

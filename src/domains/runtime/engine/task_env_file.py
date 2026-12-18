@@ -150,10 +150,14 @@ def register_git_exclude(cwd: str, patterns) -> bool:
         return False
 
 
-def write_task_env_file(cwd: str, items: dict) -> "str | None":
-    if not items:
+def write_task_env_file(cwd: str, items: dict, suffix: str = "") -> "str | None":
+    if not items and not suffix:
         return None
     content = render_env_lines(items)
+    if suffix:
+        # Issue #6872：可执行尾段（会话临时目录每调用复校验）追加在 export 之后，
+        # 这样尾段能看到声明值并在需要时覆盖为持久目录。
+        content = content + ("\n" if content else "") + suffix
     if not content:
         return None
     try:
@@ -184,9 +188,27 @@ def write_task_env_file(cwd: str, items: dict) -> "str | None":
 
 
 def apply_task_env_channel(env: dict, cwd: str, items: dict) -> "str | None":
-    if not items:
+    items = dict(items or {})
+    # 会话键（GRAPE_SESSION_TMP_KEY）命中敏感名正则，executor 的 split_task_env 会把它
+    # 从 env 移到 items；事实源/复校验需要完整视图，故以 items 打底、env 覆盖（env 的
+    # TASK_TMPDIR 等必填路径是权威值）。只用 env 会让 file-channel 形态下 key 缺失 →
+    # 决策不落盘、guard 不生成。
+    fact_src = dict(items)
+    fact_src.update(env or {})
+    # Issue #6872 A1：会话临时目录的决策（TASK_TMPDIR/SESSION_DIR/scope/fallback）并入
+    # 任务环境文件，成为 shell 工具调用可读的跨调用单一事实源；不依赖调用方是否传入。
+    suffix = ""
+    try:
+        from src.domains.runtime.engine.session_tmpdir import (
+            render_session_tmpdir_guard, session_tmpdir_fact_items)
+        for key, value in session_tmpdir_fact_items(fact_src).items():
+            items.setdefault(key, value)
+        suffix = render_session_tmpdir_guard(fact_src)
+    except Exception as exc:  # noqa: BLE001 - 事实源/复校验失败不得阻断任务，但须留痕
+        log.warning("task_env_file: session tmpdir fact source failed: %s", exc)
+    if not items and not suffix:
         return None
-    path = write_task_env_file(cwd, items)
+    path = write_task_env_file(cwd, items, suffix=suffix)
     if not path:
         env.update(items)
         return None

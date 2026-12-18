@@ -210,6 +210,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "org_by_id", "org_by_slug", "org_dispatch_terminal_statuses", "org_member",
         "outbound_ledger_ddl", "outbound_ledger_has_edit", "outbound_ledger_has_id",
         "outbound_ledger_has_within", "outbound_ledger_origin_task", "outbound_ledger_row_by_hash",
+        "outbound_ledger_session_touched_pr",
         "patrol_finding_claim", "patrol_finding_mark", "patrol_finding_row",
         "patrol_findings_delete_terminal", "patrol_findings_insert_many",
         "patrol_findings_insert_one", "patrol_findings_known",
@@ -281,6 +282,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "feedback_issue_quota_acquire", "feedback_issue_quota_count", "feedback_issue_quota_purge", "feedback_issue_quota_ready",
         "feedback_issue_quota_release", "feedback_mark_throttled", "feedback_set_defect_fingerprint", "get_credential_health_any",
         "get_global_bot_account_identity", "get_host_failure", "github_token_scopes", "global_bot_token_source",
+        # Issue #7136：owner 段账号事实（id/type/是否本仓属主）——出站守卫判归属
+        "get_owner_account_identity",
         "installation_id_by_user_app_any", "list_owned_managed_repos", "nicknames_by_usernames", "node_role",
         "node_waits_for_dispatch", "normalize_org_scene_node_names", "patrol_findings_known_episodes", "pipeline_transition",
         "purge_repo_credentials", "push_credential_health_any", "record_repo_credential_failure_any", "record_repo_credential_success_any",
@@ -289,6 +292,11 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "set_autopilot_dispatch_state_any", "set_credential_health_any", "upsert_host_failure", "user_can_access_repo",
         "user_can_manage_repo", "webhook_state", "workflow_probe_token", "workflow_token_scopes",
         "workflows_capability_for_credential",
+        # Issue #4087/#7136 守卫族：runtime 路由与 api 层经公共门面调用，静态镜像补齐
+        # （消除 test_public_primitives_registry_sync 的存量漂移；无新增导出）
+        "has_user_repo_row", "is_write_repo_agent", "repo_credential_guard_code",
+        "repo_credential_incomplete", "require_repo_credentials_complete",
+        "sandbox_provider_kill_config",
 
     ),
     "runtime": (
@@ -298,6 +306,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "aggregate_counts", "list_repo_credentials", "has_engine_capability",
         "list_engine_capabilities", "list_engine_tags", "query_events",
         "group_events", "count_events", "get_autopilot_execution",
+        "autopilot_execution_activity",
         "upsert_engine_capability", "update_engine_capability",
         "delete_engine_capability", "acquire_channel_lease", "release_channel_lease",
         "heartbeat_instance", "list_active_instances", "release_all_leases",
@@ -476,11 +485,13 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "card_field_overrides", "channel_health_rows", "channel_recover_channel", "clone_auth",
         "clone_auth_header", "clone_params", "clone_url", "completion_mismatch",
         "compute_card_overrides", "count_online_engines_by_credential", "credential_ids_any", "credential_repo_keys",
-        "credential_repo_map", "disk_sampler_snapshot_any", "dispatch_observability_notification", "distributed_lock",
+        "credential_repo_map", "credential_repo_set", "credential_repo_set_with_primary", "normalize_repo_names",
+        "repo_set_excludes", "list_user_credential_rows",
+        "disk_sampler_snapshot_any", "dispatch_observability_notification", "distributed_lock",
         "engine_cap_tag_exists", "engine_health_ok", "event_routing_payload", "event_seq_page",
         "explain_named_query", "finalize_org_issue_aggregation", "get_issue_skip_terminal_sre", "get_issue_task_digests",
         "get_latest_task_digest", "has_completed_task", "invalidate_clone_identity", "issue_brief_many",
-        "issue_card_batch", "issue_statuses_by_numbers", "latest_task_messages", "latest_task_meta",
+        "issue_card_batch", "issue_statuses_by_numbers", "latest_agent_task_status", "latest_task_messages", "latest_task_meta",
         "latest_task_progress_rows_any", "latest_task_result", "machine_health_capacity_reader", "named_query_sql",
         "platform_card_overrides_meta_key", "platform_gates_workflow_write", "plugin_coverage_engine_rows_any", "pool_capability_snapshot",
         "precheck_scene", "probe_blocks_backend", "proxy_clone_url", "query_engines_status",
@@ -488,12 +499,18 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "resolve_skills_by_names", "resolve_target_repo_any", "result_looks_like_question", "role_caps_inventory",
         "role_tag_domain", "runtime_credential_owner_name", "runtime_health_row", "runtime_org_id",
         "runtime_snapshot", "sanitize_storage_error_text", "serial_pr_block_metrics", "serial_pr_release_allowed",
-        "set_credential_repos", "set_issue_skip_terminal_sre", "sibling_issues_recent", "skill_created_by_map",
+        "set_credential_repos", "set_issue_skip_terminal_sre", "skill_created_by_map",
         "skill_ids_by_names", "skill_names_active_scoped", "skills_by_names_scoped", "stall_compute_progress_snapshot",
         "stall_effective_threshold", "stall_evaluate", "stall_observe_enabled", "stall_threshold_sec",
         "storage_error_diagnostics", "takeover_finish_requested_any", "task_event_seqs", "task_workspace_brief",
         "tasks_created_at_by_repos", "terminal_fields", "terminal_text_of", "trigger_org_aggregate",
         "update_event_status", "username_for_token",
+        # Issue #4087/#7136 守卫族与观测原语：insight/mgmt 经 runtime.public 调用，
+        # 静态镜像补齐（消除 test_public_primitives_registry_sync 的存量漂移）
+        "alerts_task_waiting_claim", "idle_engine_threshold", "invalidate_scene_cache",
+        "local_engine_recognition_disabled", "notify_repo_group", "queue_triage",
+        "readonly_external_api_audit_events", "readonly_sandbox_audit_events",
+        "waiting_claim_thresholds",
 
     ),
     "insight": (

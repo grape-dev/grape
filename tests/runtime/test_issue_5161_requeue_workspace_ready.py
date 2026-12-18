@@ -223,7 +223,8 @@ def _seed_task(issue_id="#347", skill="sre-check", agent_type="sre"):
             "event_seq, started_at, errors, attempts) "
             "VALUES (?,?,?,?,?,?, 'x', '', '{}', '{}', ?, ?, ?, ?, NULL, 1)",
             (TASK_ID, "sess-" + TASK_ID, 7, RK, agent_type, "running", skill, issue_id,
-             SEQ_BASE + 1, _iso_ago(900)))
+             # Issue #6792：sre 属长耗时档（默认阈值 2400s），静默须越过该阈值才触发重派。
+             SEQ_BASE + 1, _iso_ago(3000)))
         c.execute("DELETE FROM events WHERE seq=?", (SEQ_BASE + 1,))
         c.execute(
             "INSERT INTO events (seq, repo_key, event_type, agent_type, status, summary, result) "
@@ -233,7 +234,7 @@ def _seed_task(issue_id="#347", skill="sre-check", agent_type="sre"):
         c.execute(
             "INSERT INTO task_messages (task_id, seq, type, content, created_at) "
             "VALUES (?, 1, 'text', 'noop', ?)",
-            (TASK_ID, _iso_ago(900)))
+            (TASK_ID, _iso_ago(3000)))
         db.commit()
 
 
@@ -343,6 +344,11 @@ class TestSkillReadinessNotFooledByStaleCache:
             (fb / "SKILL.md").write_text("# fallback", encoding="utf-8")
             evt["_skill_materialize"] = {"status": "fallback", "skill_name": "sre-fallback",
                                          "detail": "official checker", "skill_dir": str(fb)}
+            # Issue #6862：重派预检改吃物化入口写回的判定结论，stub 须与真实入口同契约
+            # （真实 _materialize_direct_workdir 在此处写 SKILL_CONSISTENCY_KEY）。
+            evt["_skill_consistency"] = {"ok": True, "bound": skill, "actual": "sre-fallback",
+                                         "source": "declared_fallback",
+                                         "reason": "declared fallback accepted"}
             return prompt
 
         monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)

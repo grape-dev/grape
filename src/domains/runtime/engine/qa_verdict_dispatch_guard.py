@@ -6,6 +6,7 @@ from src.api.pipeline_constants import (
     NO_CODE_CHANGE_RE as _NO_CODE_CHANGE_RE,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
+    QA_VERDICT_PASS_WITH_MUSTFIX,
 )
 from src.kernel.config import log
 from src.kernel.issue_ident import normalize_issue_ident
@@ -17,6 +18,14 @@ REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
 # Issue #5270：QA pass + head 一致，但本次派发是 rebase/squash 等不改代码的工序类
 # 交办 → 放行（不进入代码修复去重阻断），并落可查询 reason 供审计。
 REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
+# Issue #6909：同 head 上晚于旧 pass 的 QA 新结论覆盖旧 pass —— 新结论 verdict
+# 非 pass 或结论文本仍含未解决 Required 项，放行向 coding 的整改派发。
+REASON_VERDICT_SUPERSEDED = "qa_verdict_superseded_dispatch"
+# Issue #6939：最新一轮 QA 报告仍有未闭环 Critical/must-fix 时，不再以
+# verdict=pass + head 一致为由去重拒绝；放行 coding 修复并落本 reason。
+REASON_VERDICT_MUSTFIX_UNRESOLVED = "qa_verdict_mustfix_unresolved"
+# 同轮（verdict_seq + head）含未闭环必修的派发已存在 → 幂等去重。
+REASON_VERDICT_MUSTFIX_DUPLICATE = "qa_verdict_mustfix_duplicate"
 
 # Issue #5270：工序类意图判据。显式字段优先，其次 context/description 文本
 # （必须同时出现「无代码改动」语义与 rebase/squash 等工序语义，避免把
@@ -417,6 +426,8 @@ def latest_qa_verdict(repo_key: str, pr_number, issue_number=None) -> dict:
             "created_at": str(evt.get("created_at") or ""),
             "round": event_round(payload, _idem_key, result, summary),
             "idempotency_key": _idem_key,
+            "mustfix_unresolved": int(_eval.get("mustfix_unresolved") or 0),
+            "mustfix_summary": str(_eval.get("mustfix_summary") or ""),
         }
         if verdict == QA_VERDICT_INFRA_ERROR:
             _infra = _eval.get("infra") or {}
@@ -453,14 +464,124 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
     verdict = str(info.get("verdict") or "").strip()
     head = str(info.get("head_sha") or "").strip()
     live = str(live_head or "").strip()
+    _round = int(info.get("round") or 0)
     parts = [f"PR #{info.get('pr_number') or ''} 最新一轮 QA verdict"
              f"（seq={info.get('seq') or 0}, verdict={verdict or 'unknown'}, "
+             f"round={_round or '-'}, "
              f"head_sha={head or live or '-'}）：{conclusion}"]
+    _mustfix = int(info.get("mustfix_unresolved") or 0)
+    if _mustfix > 0:
+        _summary = str(info.get("mustfix_summary") or "").strip()
+        parts.append(f"未闭环必修 {_mustfix} 项（本轮 {_round or '-'} 轮，"
+                     f"head={head or live or '-'}）"
+                     + (f"：{_summary}" if _summary else ""))
     if live and head and not _sha_aligned(head, live):
         parts.append(f"注意：PR 当前 head sha={live}，与上述 verdict 依据的 head 不一致。")
     _orig = str(original_context or "").strip()
     if verdict != "fail" and _orig and _orig not in conclusion:
         parts.append(f"调用方上下文：{_orig}")
+    return "\n".join(parts)
+
+
+def _conclusion_text_of(event: dict) -> str:
+    structured = event.get("structured")
+    if isinstance(structured, dict):
+        _c = str(structured.get("conclusion") or "").strip()
+        if _c:
+            return _c
+    return str(event.get("result") or "").strip()
+
+
+def _created_at_not_earlier(new_value, old_value) -> bool:
+    """双锚校验：两枚 created_at 都可解析时要求新结论不早于旧 pass；否则以 seq 为准。"""
+    if not (new_value and old_value):
+        return True
+    try:
+        from datetime import datetime
+
+        from src.kernel.time_utils import normalize_event_time
+
+        def _parse(raw):
+            return datetime.fromisoformat(
+                str(normalize_event_time(raw)).replace("Z", "+00:00").replace(" ", "T"))
+
+        return _parse(new_value) >= _parse(old_value)
+    except Exception:
+        return True
+
+
+def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
+                                     live_head: str) -> dict:
+    """同 PR 上晚于旧 pass 的最新 QA 结论是否覆盖该 pass（Issue #6909）。
+
+    覆盖判据全部成立才返回明细：新结论 seq 晚于旧 pass 锚点（两枚 created_at 可
+    解析时同时要求不早于旧 pass）；新结论是 pass/pass_with_mustfix/fail 结论；其
+    依据 head 与 PR live head 一致；且 verdict 非 pass 或结论文本仍含可计数的未解决
+    Required 项。只看最新一条 QA 事件：pass 复述或尚在运行的复审都不算覆盖，保持
+    旧 pass 阻断。Issue #6939 把「新 pass + 未闭环 Required」归一为 pass_with_mustfix，
+    故必须同 fail 一样视为覆盖旧 pass，否则旧 pass 仍按 head 对齐阻断修复派发。
+    """
+    from src.api.qa_gate import count_unresolved_required, evaluate_qa_conclusion
+    from src.domains.runtime.event_store import find_qa_events_after_seq_by_pr
+
+    events = find_qa_events_after_seq_by_pr(
+        repo_key, pr_number, int(anchor.get("seq") or 0))
+    if not events:
+        return {}
+    newest = events[0]
+    payload = newest.get("payload") or {}
+    result = newest.get("result") or ""
+    summary = newest.get("summary") or ""
+    structured = newest.get("structured")
+    head = _event_head_sha(payload, result, summary)
+    if not head or not _sha_aligned(head, live_head):
+        return {}
+    if not _created_at_not_earlier(newest.get("created_at"), anchor.get("created_at")):
+        return {}
+    _eval = evaluate_qa_conclusion(
+        newest.get("status") or "", result, structured,
+        failure_info=newest.get("failure_info"),
+        exit_code=newest.get("exit_code"), duration=newest.get("duration"))
+    verdict = str(_eval.get("verdict") or "unknown")
+    if verdict not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
+        return {}
+    conclusion = _conclusion_text_of(newest)
+    # 归一化后的 pass_with_mustfix 已由 evaluate_qa_conclusion 计数，优先复用它，
+    # 避免对同一文本二次解析；旧 pass 才回退到文本计数。
+    required = int(_eval.get("mustfix_unresolved") or 0)
+    if required <= 0:
+        required = count_unresolved_required(conclusion)
+    if verdict == "pass" and required <= 0:
+        return {}
+    return {"seq": int(newest.get("seq") or 0),
+            "verdict": verdict,
+            "head_sha": head,
+            "created_at": str(newest.get("created_at") or ""),
+            "issue_number": _payload_issue_number(payload),
+            "pr_number": _normalize_pr(pr_number),
+            "conclusion": conclusion,
+            "required_count": required,
+            "mustfix_unresolved": required,
+            "mustfix_summary": str(_eval.get("mustfix_summary") or "")}
+
+
+def build_superseded_coding_context(new_info: dict, anchor: dict,
+                                    live_head: str = "") -> str:
+    """Issue #6909：新结论覆盖旧 pass 时交给 coding 的整改上下文。"""
+    info = new_info or {}
+    old = anchor or {}
+    seq = int(info.get("seq") or 0)
+    verdict = str(info.get("verdict") or "unknown")
+    head = str(info.get("head_sha") or "")
+    conclusion = str(info.get("conclusion") or "").strip()
+    required = int(info.get("required_count") or 0)
+    parts = [f"PR #{info.get('pr_number') or ''} QA 复审新结论覆盖前次 pass"
+             f"（旧 pass seq={int(old.get('seq') or 0)} "
+             f"head_sha={str(old.get('head_sha') or '') or '-'}；"
+             f"新结论 seq={seq} verdict={verdict} "
+             f"head_sha={head or live_head or '-'}）：{conclusion}"]
+    if required > 0:
+        parts.append(f"新结论含未解决 Required {required} 项，请按上述条目完成整改。")
     return "\n".join(parts)
 
 
@@ -503,7 +624,9 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
            "head_anchor_sha": "", "head_anchor_source": "",
            "compared_head_sha": "", "compared_live_head_sha": "",
            "adopted_tip_sha": "", "pushed_commit_sha": "",
-           "reanchor_field": ""}
+           "previous_verdict_seq": 0, "previous_verdict_head_sha": "",
+           "new_required_count": 0, "reanchor_field": "",
+           "mustfix_unresolved": 0, "mustfix_summary": "", "verdict_round": 0}
     _pr = _normalize_pr(pr_number)
     _payload = dispatch_payload or {}
     _issue = _payload_issue_number(_payload)
@@ -527,11 +650,18 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                    verdict_head_sha=info.get("head_sha") or "",
                    verdict_issue_number=info.get("issue_number") or _issue,
                    verdict_created_at=info.get("created_at") or "",
+                   mustfix_unresolved=int(info.get("mustfix_unresolved") or 0),
+                   mustfix_summary=info.get("mustfix_summary") or "",
+                   verdict_round=int(info.get("round") or 0),
                    infra_cause=info.get("infra_cause") or "",
                    infra_signal=info.get("infra_signal") or "",
                    infra_duration=info.get("infra_duration"),
                    infra_reason_code=info.get("infra_reason_code") or "")
         verdict = out["verdict"]
+        # Issue #6939：含未闭环必修（verdict 明确为 pass_with_mustfix，或 pass 且计数>0）
+        # 时不得按「已审完」去重拒绝，应放行 coding 修复；fail 仍走整改去重口径。
+        _has_mustfix = (verdict == QA_VERDICT_PASS_WITH_MUSTFIX
+                        or (verdict == "pass" and out["mustfix_unresolved"] > 0))
         if verdict == QA_VERDICT_INFRA_ERROR:
             # Issue #6133：infra 中断不是审查结论，不触发 coding 整改式重派；
             # 明确区分后交回重试 QA（可重试，非 fail）。
@@ -543,7 +673,7 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
             out["action"] = "block"
             out["reason"] = REASON_INFRA_ERROR_RETRY
             return out
-        if verdict not in ("pass", "fail"):
+        if verdict not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
             if verdict == "unknown":
                 log.warning(f"qa verdict guard: verdict seq={out['verdict_seq']} "
                             f"unparseable (repo={repo_key} pr=#{_pr}); "
@@ -576,7 +706,9 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
         if anchor_sha:
             out.update(compared_head_sha=anchor_sha,
                        compared_live_head_sha=live_sha)
-            if verdict == "pass":
+            # Issue #6939：必修未闭环时不用显式锚点短路为「已审完」，继续走
+            # 必修放行/幂等判定；干净 pass 维持 #6406 的重锚语义。
+            if verdict == "pass" and not _has_mustfix:
                 if _sha_aligned(anchor_sha, live_sha):
                     out["reason"] = REASON_HEAD_ANCHOR_ALIGNED
                     log.info(f"qa verdict guard: explicit head anchor aligned pr=#{_pr} "
@@ -602,6 +734,27 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                      f"live_head={live_sha[:12]}; keep original dispatch")
             out["reason"] = "head_mismatch"
             return out
+        if _has_mustfix:
+            # Issue #6939：同 head + 未闭环必修 → 放行 coding 修复，不再以
+            # verdict=pass 去重拒绝；同轮（verdict_seq+head）已派发过则幂等去重。
+            from src.domains.runtime.event_store import (
+                find_coding_dispatch_for_qa_verdict,
+            )
+            existing = find_coding_dispatch_for_qa_verdict(
+                repo_key, _pr, out["verdict_seq"], out["verdict_head_sha"])
+            if existing:
+                out.update(action="dedupe",
+                           existing_seq=int(existing.get("seq") or 0),
+                           reason=REASON_VERDICT_MUSTFIX_DUPLICATE)
+                return out
+            out["fresh_context"] = build_fresh_coding_context(info, live_sha)
+            out["reason"] = REASON_VERDICT_MUSTFIX_UNRESOLVED
+            log.info(f"qa verdict guard: mustfix unresolved allowed pr=#{_pr} "
+                     f"verdict_seq={out['verdict_seq']} "
+                     f"round={out['verdict_round'] or '-'} "
+                     f"mustfix={out['mustfix_unresolved']} "
+                     f"head={out['verdict_head_sha'][:12]}")
+            return out
         if verdict == "pass":
             # Issue #5270：pass + head 一致时先识别工序类意图；rebase/squash 等
             # 不改代码的交办放行（保留 head 一致前提），其余仍按「已审完」阻断。
@@ -611,6 +764,53 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                 out["reason"] = REASON_PROCEDURE_DISPATCH
                 log.info(f"qa verdict guard: procedure dispatch allowed pr=#{_pr} "
                          f"verdict_seq={out['verdict_seq']} intent={procedure}")
+                return out
+            # Issue #6909：同 head 上晚于旧 pass 的新结论（verdict 非 pass 或仍含
+            # 未解决 Required）覆盖旧 pass，放行 coding 整改派发并携带新 Required。
+            _anchor = {"seq": out["verdict_seq"],
+                       "head_sha": out["verdict_head_sha"],
+                       "created_at": out["verdict_created_at"]}
+            _newer = newer_conclusion_overriding_pass(
+                repo_key, _pr, _anchor, live_sha)
+            if _newer:
+                from src.domains.runtime.event_store import (
+                    find_coding_dispatch_for_qa_verdict,
+                )
+
+                _existing = find_coding_dispatch_for_qa_verdict(
+                    repo_key, _pr, _newer["seq"], _newer.get("head_sha") or "")
+                out.update(previous_verdict_seq=out["verdict_seq"],
+                           previous_verdict_head_sha=out["verdict_head_sha"],
+                           verdict=_newer.get("verdict") or "",
+                           verdict_seq=int(_newer.get("seq") or 0),
+                           verdict_head_sha=_newer.get("head_sha") or "",
+                           verdict_created_at=_newer.get("created_at") or "",
+                           verdict_issue_number=_newer.get("issue_number") or "",
+                           new_required_count=int(_newer.get("required_count") or 0),
+                           mustfix_unresolved=int(
+                               _newer.get("mustfix_unresolved") or 0),
+                           mustfix_summary=str(_newer.get("mustfix_summary") or ""),
+                           compared_head_sha=_newer.get("head_sha") or "",
+                           compared_live_head_sha=live_sha)
+                if _existing:
+                    out.update(action="dedupe",
+                               existing_seq=int(_existing.get("seq") or 0),
+                               reason=REASON_VERDICT_DUPLICATE)
+                    log.info(
+                        f"qa verdict guard: superseded verdict already dispatched "
+                        f"pr=#{_pr} verdict_seq={out['verdict_seq']} "
+                        f"existing_seq={out['existing_seq']}; dedupe")
+                    return out
+                out["fresh_context"] = build_superseded_coding_context(
+                    _newer, _anchor, live_sha)
+                out["reason"] = REASON_VERDICT_SUPERSEDED
+                log.info(
+                    f"qa verdict guard: new conclusion supersedes old pass "
+                    f"pr=#{_pr} old_seq={_anchor['seq']} "
+                    f"new_seq={out['verdict_seq']} "
+                    f"verdict={out['verdict']} "
+                    f"required={out['new_required_count']} "
+                    f"head={out['verdict_head_sha'][:12]}; allow dispatch")
                 return out
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED

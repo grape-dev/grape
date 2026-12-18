@@ -36,12 +36,13 @@ def _iso(minutes_ago: float) -> str:
 
 
 def _row(rid, name, cid, status, last_seen, healthy, installed, probe_status="pending",
-         probe_error="", cred_status=None, cred_pk=None, host="host-a"):
-    """按 dashboard_runtime_rows 的列序构造一行（末列 = installed，Issue #4228 新增）。"""
+         probe_error="", cred_status=None, cred_pk=None, host="host-a",
+         probe_reason=""):
+    """按 dashboard_runtime_rows 的列序构造一行（installed 之后是 probe_reason）。"""
     return (
         rid, name, cid, status, last_seen, name, healthy, 0, 2, "1.0.0",
         None, None, cred_status, cred_pk, host,
-        probe_status, 0, "", probe_error, 0, installed,
+        probe_status, 0, "", probe_error, 0, installed, probe_reason,
     )
 
 

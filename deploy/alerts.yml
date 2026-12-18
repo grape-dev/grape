@@ -30,6 +30,20 @@ groups:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
 
+      # Issue #6849：CloudWAF 内容拦截（HTTP 418）——此前被上报降级层拆批后静默 dropped，
+      # 任务「完成不充分却无人察觉」。计数落在主控落库路径（worker 侧不暴露 /metrics），
+      # source=messages 表示工具结果上报被拦。处置：用环境阻断占位里的 hint
+      # （server / x-waf-* / x-request-id）核对 CloudWAF 自定义规则，对平台自身 worker
+      # 的只读请求收敛或放通，并回报命中规则。
+      - alert: GrapeWafBlockedBurst
+        expr: sum by (status, source) (increase(grape_waf_blocked_total[5m])) >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CloudWAF blocked runtime reports (status={{ $labels.status }}, source={{ $labels.source }})"
+          description: "At least one runtime report was blocked by CloudWAF in the last 5 minutes (status={{ $labels.status }}, source={{ $labels.source }}). The blocked batch is surfaced as an environment_blocked placeholder in task_messages with the affected tool steps and WAF hints; the original content stays in the worker journal. Check CloudWAF custom rules for the platform's own read-only worker requests and report the matched rule id. See Issue #6849."
+
       # Issue #4809：云沙箱孤儿（台账 open 但任务终态/缺失 + last_activity 超阈值）。
       # silent timeout 后终态回报丢失 → 僵尸沙箱占死 provider 唯一并发槽，拖垮后续任务。
       # 窗口取值推导：须覆盖一个以上扫描周期（SWEEPER_INTERVAL_SECONDS，默认 900s）
@@ -693,6 +707,43 @@ groups:
           summary: "codearts per-task data dirs piled up ({{ $value }} dirs / bytes above threshold)"
           description: "More than 50 codearts per-task data directories (or more than 20GiB) are left under CODEARTS_TASKS_DIR for 15 minutes. Each active task holds a per-task cli-data dir (opencode.db, logs, checkpoints); leftovers usually mean tasks were killed/restarted/timed out and dispose never ran. Check `ls -1 /var/cache/codearts-tasks | wc -l` and `du -sh /var/cache/codearts-tasks`, confirm the sweeper is reclaiming (journalctl -u <worker> | grep 'codearts task dirs reclaimed'), and lower SWEEPER_CODEARTS_TASKS_TTL_DAYS only after verifying no queued/running task owns a directory (active task ids are exempt from the TTL sweep). See Issue #5370."
 
+      # Issue #6887：进程级 orphan 巡检（默认 on，在各 worker 工作区内 SIGTERM→宽限→SIGKILL）。
+      # 指标通路：worker 每轮巡检后把最近一轮计数经心跳落 runtime_credentials，控制面转
+      # grape_node_proc_orphan_*{host} 序列（同 #4445/#5370）。这些是「最近一轮」的 gauge，
+      # 不是累计量；一次异常轮次会保持到下一轮覆盖，故用 15m 去抖。阈值口径为策略性初值，
+      # 灰度实测后收敛：
+      #   failed_total > 0      → 有候选信号没能送出（权限/pid 竞态），回收实际失效；
+      #   escalated_total > 5   → 一轮内大量进程忽略 SIGTERM，被 SIGKILL 兜底，收尾不收敛；
+      #   removed_total >= 20   → 撞 SWEEPER_PROC_ORPHAN_MAX_PER_ROUND 单轮上限，孤儿积压未清。
+      # 排查：journalctl -u <worker> 搜 "proc-orphan"，逐个 cwd 核对；dry 观察期置
+      # SWEEPER_PROC_ORPHAN_MODE=dry（removed 仍报「本应回收」数）。
+      - alert: GrapeProcOrphanSignalFailed
+        expr: grape_node_proc_orphan_failed_total > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "orphan sweep could not signal processes on {{ $labels.host }}"
+          description: "Worker {{ $labels.host }} reported a non-zero proc_orphan_failed_total in its most recent orphan sweep for 15 minutes — at least one candidate received neither SIGTERM nor SIGKILL (permission, pid race or group-leader mismatch), so reclamation did not happen. Check journalctl -u <worker> for 'proc-orphan' warning lines with pid/cwd, verify the worker user owns those workspace processes, and re-run with SWEEPER_PROC_ORPHAN_MODE=dry to inspect would-be reclaims. See Issue #6887."
+
+      - alert: GrapeProcOrphanEscalationHigh
+        expr: grape_node_proc_orphan_escalated_total > 5  # <undecided: 灰度期 escalated/轮分布 P95; 校准须对照 cleanup._PROC_ORPHAN_MAX_PER_ROUND 口径>
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "many orphan processes needed SIGKILL on {{ $labels.host }}"
+          description: "Worker {{ $labels.host }} reported more than 5 process-tree escalations to SIGKILL in its most recent orphan sweep for 15 minutes — grace-period SIGTERM was ignored, so task teardown is not converging (data writes may be cut mid-flight). Check journalctl -u <worker> for 'proc-orphan' and the task cwd(s), confirm PROCESS_TERM_GRACE_SECONDS is long enough for the observed teardown, and inspect the engine/server children still holding ports. See Issue #6887."
+
+      - alert: GrapeProcOrphanRemovedAtCap
+        expr: grape_node_proc_orphan_removed_total >= 20  # <undecided: 灰度期 removed/轮分布 P95; 与 cleanup._PROC_ORPHAN_MAX_PER_ROUND=20 同源校准>
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "orphan sweep hit the per-round cap on {{ $labels.host }}"
+          description: "Worker {{ $labels.host }} reclaimed at the SWEEPER_PROC_ORPHAN_MAX_PER_ROUND cap (default 20) in its most recent orphan sweep for 15 minutes — orphan processes are accumulating faster than one round clears them, leaving workspace ports/CPU held across rounds. Check journalctl -u <worker> for 'proc-orphan' removed/kept/deferred counts, find which task workspaces are producing the backlog, and raise the cap or shorten teardown only after confirming the candidates are real task residue and not manual shells. See Issue #6887."
+
       - alert: GrapeHostTmpUsageCritical
         expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.9
         for: 5m
@@ -1016,3 +1067,51 @@ groups:
         annotations:
           summary: "Push credential health degraded ({{ $labels.provider }} / {{ $labels.health }})"
           description: "{{ $value }} degraded push-credential observations in the last 10 minutes. Check managed_repos.host_status and user_credentials.health, then ask hosts to rebind the PAT."
+
+      # Issue #7171：合入结果一致性（landed_sha）失配告警。只有 status=mismatch 表示
+      # 合入内容与审查 head 不一致（落树是更旧快照），触发告警；status=unverified/unknown
+      # 是提交图/提交树无法定论（事件侧非 ff 合入的 squash/merge/rebase sha 天然不同），
+      # 仅计入指标、不参与本告警，避免正常合入持续误报。
+      - alert: GrapeLandedShaMismatch
+        expr: |
+          sum by (status, decision) (increase(grape_landed_sha_status_total{status="mismatch"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Landed sha mismatch after merge"
+          description: "At least one merge resulted in landed_sha status={{ $labels.status }} (decision={{ $labels.decision }}) in the last 10 minutes. The actual merge commit does not match the reviewed head. Check grape_t_merge_gate_log for phase=post_merge_landed_sha and compare landed_sha vs head_sha_at_merge. See Issue #7171."
+
+      # Issue #7171：合入发起快照失配。PR 记录的 head.sha 与发起时刻重读的源分支 tip
+      # 不一致（mismatch），或源分支 tip 不可解析（unresolved）——落树可能不是当前 head
+      # 的内容。block 模式下会 409 阻断合法合入，alarm 模式产生误报。
+      - alert: GrapeLandedShaSourceSnapshotMismatch
+        expr: |
+          sum by (outcome) (increase(grape_landed_sha_source_snapshot_total{outcome=~"mismatch|unresolved"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pre-merge source snapshot mismatch or unresolved"
+          description: "At least one merge initiation had a source snapshot mismatch or unresolved tip in the last 10 minutes (outcome={{ $labels.outcome }}). The PR recorded head.sha differs from the source branch tip at merge time, or the tip could not be resolved. In block mode this rejects valid merges; in alarm mode it produces false positives. Check grape_t_merge_gate_log for phase=pre_merge_landed_sha. See Issue #7171."
+      # Issue #7347（架构守护 A13）：PAT 403 → 同用户 OAuth 回落失败。
+      # 该回落是静默兜底（命中时错误码不变、成功即把 403 吞成 200），命中率与失败率在
+      # /metrics 上可见之后，才谈得上「何时可以安全关闭 GRAPE_PAT_403_OAUTH_FALLBACK」。
+      # 阈值与 for **均为占位、显式未定**：<undecided: 需要一周回落失败率基线>
+      # —— 五源（项目实测 / 厂商默认 / 标准或 RFC / 业务要求 / 明确观察记录）都不成立，
+      # 该序列本轮才首次产生。故本规则先以 severity: info 上线，只观测不告警（info 不进
+      # 值班告警通道）；采集一周序列后在验收阶段回填实测基线并把 severity 升级为 warning，
+      # 回填时必须把测量来源写在这里。用户名/令牌/仓库不进 label（无界基数且敏感），
+      # 明细在 WARNING 日志与 credential_usage_log。
+      - alert: GrapePatOauthFallbackFailing
+        # <undecided: 需要一周回落失败率基线> 占位值 5 次/10m、for 5m
+        # 用 logical-request 口径（同一令牌对象最多 +1），不用 attempt 口径：
+        # 一次全量翻页 = 多个上游请求，attempt 计数会被翻页放大，5 次/10m 会被
+        # 单个用户的一次读评论凑满。放大倍数看 grape_pat_403_oauth_fallback_total。
+        expr: increase(grape_pat_403_oauth_fallback_request_total{outcome="failed"}[10m]) >= 5
+        for: "5m"  # <undecided: 同上，随基线一并回填>
+        labels:
+          severity: info
+        annotations:
+          summary: "PAT 403 -> OAuth fallback failing ({{ $value }} in 10m)"
+          description: "The same-user OAuth fallback for scope-less PATs failed {{ $value }} times in 10 minutes. Failures mean the 403 could not be rescued and is re-raised verbatim, i.e. those users still see the original permission error; a rising rate usually means the login (OAuth) token was also revoked or expired. Check the `pat_403_fallback_failed` logs / `credential_usage_log` rows (`operation=pat_403_oauth_fallback_failed`) for user_id and repo_key. See Issue #7347."

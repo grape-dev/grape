@@ -1,6 +1,6 @@
 """Agent 执行器：流式子进程调度 (NDJSON)，不绑定具体后端。"""
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, shutil, threading, tempfile, uuid
+import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
 from typing import Generator, AsyncGenerator
 from src.kernel.config import log
 # 仓库身份三元组的键集合与写回入口由 kernel（repo_key）单一维护。
@@ -290,7 +290,9 @@ def _close_exec_scope(prev_scope):
     for proc in list(procs or ()):
         try:
             if proc.poll() is None:
-                _terminate_proc(proc, "stream-scope", grace_seconds=3)
+                # 流作用域收尾：本轮回合即将返回、调用方在等结果，宽限压到 3s
+                # 有意窄于 PROCESS_TERM_GRACE_SECONDS（任务收尾可以等落盘）。
+                _terminate_proc(proc, "stream-scope", grace_seconds=_STREAM_SCOPE_GRACE_SECONDS)
         except Exception:
             pass
         try:
@@ -320,11 +322,30 @@ def active_task_processes(backend: str, cwd: str) -> list:
                 and proc.poll() is None]
 
 
-def terminate_task_agents(backend: str, cwd: str) -> None:
+def terminate_task_agents(backend: str, cwd: str) -> dict:
+    """收尾作用域内的 agent 进程统一走两级清理，返回 killed/escaped/failed/escalated 汇总。"""
+    totals = {"killed": 0, "escaped": 0, "failed": 0, "escalated": 0}
     for proc in active_task_processes(backend, cwd):
-        _terminate_proc(proc, f"{backend} task cancellation", grace_seconds=3)
+        # 取消路径宽限压到 3s：取消是用户主动要求尽快停下，不走 PROCESS_TERM_GRACE_SECONDS。
+        facts = _terminate_proc(proc, f"{backend} task cancellation",
+                              grace_seconds=_CANCEL_GRACE_SECONDS) or {}
+        totals["killed"] += len(facts.get("killed") or ())
+        totals["escaped"] += len(facts.get("escaped") or ())
+        totals["failed"] += len(facts.get("failed") or ())
+        totals["escalated"] += 1 if facts.get("escalated") else 0
         _untrack_proc(proc)
+    if totals["killed"] or totals["escaped"] or totals["failed"]:
+        log.info(f"terminate_task_agents backend={backend} cwd={cwd}: "
+                 f"killed={totals['killed']} escaped={totals['escaped']} "
+                 f"failed={totals['failed']} escalated={totals['escalated']}")
+    return totals
 
+
+# 流级收尾/任务取消的窄宽限（有意窄于 PROCESS_TERM_GRACE_SECONDS：取消是用户主动
+# 要求尽快停下、流级收尾不必等落盘）。3 为策略性初值，无来源（同仓相邻取值同样
+# 无测量）：<undecided: 流作用域/取消路径收尾时长的 P95 实测>。
+_STREAM_SCOPE_GRACE_SECONDS = 3
+_CANCEL_GRACE_SECONDS = 3
 
 def terminate_active_agents(grace_seconds: int = 5):
     """服务停机时终止所有运行中的 agent 子进程（opencode 等）。
@@ -513,6 +534,20 @@ def get_backend_or_none(name: str | None = "") -> AgentBackend | None:
     return _BACKENDS.get(name)
 
 
+_LOCAL_DISCOVERY_BYPASS = contextvars.ContextVar(
+    "local_engine_discovery_bypass", default=False)
+
+
+@contextlib.contextmanager
+def local_discovery_bypass():
+    """Worker 自身配置驱动的发现不受服务端开关约束（Issue #6736）。"""
+    token = _LOCAL_DISCOVERY_BYPASS.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_DISCOVERY_BYPASS.reset(token)
+
+
 def discover_backends() -> list[dict]:
     """动态发现本地已安装的 Agent 引擎（跨平台）。
 
@@ -520,7 +555,15 @@ def discover_backends() -> list[dict]:
     Windows: shutil.which() 查 PATH（含 PATHEXT）+ os_adapter 额外查找常见安装目录。
     [P0b B3] 引擎清单单源=engine/descriptors/*.json（discover_map 派生），
     drift 守卫 scripts/engine_descriptor_drift.py 对账——新增引擎只落 descriptor。
+
+    Issue #6736：``disable_recognize_local_engine`` 开启时在入口返回空集，候选
+    扫描与能力探测都不发生（能力探测会跑 ``acp --help``，GUI 宿主因此被拉起）。
+    Worker 注册走 ``local_discovery_bypass()``，按自身配置发现。
     """
+    if not _LOCAL_DISCOVERY_BYPASS.get():
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            return []
     from src.domains.runtime.engine.os_adapter import find_cli_candidates
     from src.domains.runtime.engine.descriptor import get_registry
     known = get_registry().discover_map()
@@ -606,67 +649,93 @@ def _redact(text, tokens):
     return result
 
 
-def _terminate_proc(proc, label: str = "", grace_seconds: float = 10.0):
-    """优雅终止 agent 进程树。
+def _mask_prompt_arg(text: str, prompt: str) -> str:
+    """把 token 里的 prompt 正文换成「长度 + 首段」。
 
-    流程：SIGTERM 整个进程组 → 等待 ≤ grace_seconds → 超时 SIGKILL 兜底 → proc.wait() 确认回收。
-    agent 子进程由 start_new_session=True 放入独立进程组，killpg 可连带清理其 fork 出的
-    node/git/shell 等孙进程，避免残留。Windows 使用 taskkill /T /F 终止整个进程树。
+    归一的选项值形态把 prompt 合成进单个 token（``-q=PROMPT``），prompt 只是
+    token 的一部分——按包含判定，否则正文原样进错误记录。
     """
+    if not prompt or prompt not in text:
+        return text
+    return text.replace(prompt, f"<prompt {len(prompt)} chars: {prompt[:PROMPT_EVIDENCE_HEAD_CHARS]!r}>")
+
+
+def _argv_evidence(cmd, prompt: str, tokens) -> str:
+    """失败取证的 argv：prompt 只留首段，整体脱敏截断。
+
+    引擎启动失败时 CLI 只打印 usage，argv 是唯一能看出「prompt 被当成了选项」
+    的现场；prompt 本体不进取证，避免把任务内容写进错误记录。
+    """
+    parts = [_mask_prompt_arg(str(arg), prompt) for arg in (cmd or [])]
+    evidence = _redact(" ".join(parts), tokens)
+    return (evidence if len(evidence) <= ARGV_EVIDENCE_MAX_CHARS
+            else evidence[:ARGV_EVIDENCE_MAX_CHARS] + "…")
+
+
+def _done_evidence(done_errors, identity_errors) -> dict:
+    """wrapper done 事件的证据分列。
+
+    wrapper 自报的 exit/stderr/argv 是引擎一手证据，进 ``error_frames``；
+    「沙箱跑的是不是本次写入的那份 wrapper」是本仓的启动自检诊断，标
+    ``synthetic`` 后单列。两者同标合成会让一手失败被下游按合成诊断降权
+    （``completion_evidence`` 只把非合成帧算作真失败证据）。
+    """
+    done = [str(e) for e in (done_errors or []) if str(e or "").strip()]
+    ident = [str(e) for e in (identity_errors or []) if str(e or "").strip()]
+    return {
+        "errors": done + ident,
+        "error_frames": [{"message": e} for e in done],
+        "diagnostics": [{"message": e, "synthetic": True} for e in ident],
+    }
+
+
+def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
+    """两级终止 agent 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
+
+    SIGTERM 覆盖进程组与 cwd 反查出的逃逸孙进程（自行 setsid 后 killpg 收不到），宽限
+    到点仍未退出即 SIGKILL 收敛；随后 proc.wait() 确认回收。Windows 使用 taskkill /T /F
+    终止整个进程树，杀不掉则抛 RuntimeError。
+    grace_seconds 缺省取 os_adapter.TERM_GRACE_SECONDS（与 sweeper 巡检同一个配置项），
+    调用方显式传值时以传入值为准——短收尾路径（流作用域 / 任务取消）用更窄的宽限。
+    """
+    facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     if proc.poll() is not None:
-        return
-    from src.domains.runtime.engine.os_adapter import is_windows, kill_process_tree
+        return facts
+    from src.domains.runtime.engine.os_adapter import (
+        TERM_GRACE_SECONDS, is_windows, terminate_process_tree)
+    if grace_seconds is None:
+        grace_seconds = TERM_GRACE_SECONDS
     if is_windows():
         # Killing only the npm/.cmd launcher can leave the native CLI and tools
         # running. Use the owned PID and wait for its process tree to be killed.
-        if not kill_process_tree(proc.pid, force=True) and proc.poll() is None:
+        facts = terminate_process_tree(proc.pid, force=True)
+        if not facts.get("killed") and proc.poll() is None:
             raise RuntimeError(f"{label}: failed to terminate process tree pid={proc.pid}")
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             log.warning(f"{label} process tree pid={proc.pid} still alive 5s after taskkill")
-        return
-    pgid = None
-    if hasattr(os, "getpgid"):
-        try:
-            pgid = os.getpgid(proc.pid)
-        except Exception:
-            pgid = None
-    try:
-        if pgid is not None:
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        try:
-            proc.wait(timeout=grace_seconds)
-            log.info(f"{label} terminated gracefully (SIGTERM)")
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    except Exception:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    # 兜底：强制杀死整个进程组
-    try:
-        if pgid is not None:
-            os.killpg(pgid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        return facts
+    facts = terminate_process_tree(
+        proc.pid, grace_seconds=grace_seconds,
+        workspace=getattr(proc, "_grape_cwd", "") or None)
     try:
         proc.wait(timeout=5)
     except Exception:
         pass
-    log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s")
+    _killed = len(facts.get("killed") or ())
+    _escaped = len(facts.get("escaped") or ())
+    _failed = len(facts.get("failed") or ())
+    if facts.get("escalated"):
+        log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s: "
+                    f"killed={_killed} escaped={_escaped} failed={_failed}")
+    else:
+        log.info(f"{label} terminated gracefully (SIGTERM): "
+                 f"killed={_killed} escaped={_escaped} failed={_failed}")
+    return facts
 
 
-def _safe_terminate(proc, label: str = "", grace_seconds: float = 10.0) -> bool:
+def _safe_terminate(proc, label: str = "", grace_seconds: float | None = None) -> bool:
     """容错版 _terminate_proc：终止失败只记日志，不向上抛。
 
     Windows 下 taskkill /T /F 失败会抛 RuntimeError（_terminate_proc 新语义）。
@@ -731,6 +800,34 @@ class _StderrTailBuffer:
     def text(self) -> str:
         joined = "".join(self._chunks)
         return joined[-self.max_bytes:] if len(joined) > self.max_bytes else joined
+
+
+STDERR_LOG_HEAD_CHARS = 120
+STDERR_LOG_TAIL_CHARS = 800
+# 失败取证截断：
+# ARGV_EVIDENCE_MAX_CHARS 绑定 TAIL（取证整体体积与 stderr 摘要共用口径）。
+# PROMPT_EVIDENCE_HEAD_CHARS 是「prompt 首段脱敏宽度」的**独立语义**，不绑 stderr 常量
+# （绑上去后调 stderr 截断会静默改变脱敏宽度，故独立）；数值来源 =
+# #7158 失败取证设计「能定位 prompt 被当选项即可，不进正文全文」——120 字符足以容纳
+# 首行选项语义（含前导 `-` 与换行），不取全文。沙箱副本（_ndjson_common，自包含文件
+# 不能 import 本模块）取同值，两侧等宽由
+# tests/runtime/test_issue_7158_prompt_argv.py 的守卫用例钉住。
+ARGV_EVIDENCE_MAX_CHARS = STDERR_LOG_TAIL_CHARS
+PROMPT_EVIDENCE_HEAD_CHARS = 120
+
+
+def stderr_log_excerpt(text: str, head: int = STDERR_LOG_HEAD_CHARS,
+                       tail: int = STDERR_LOG_TAIL_CHARS) -> str:
+    """失败日志保留 stderr 首尾：usage 头与真正的报错行同屏可见。
+
+    只取前 N 字符时，yargs 类引擎「Usage…」占满头部，末尾的
+    `Unknown argument: -…` 被切掉，失败归因看不到根因。超过 head+tail
+    时中间省略并标注删除量，避免日志体积无界。
+    """
+    s = text or ""
+    if len(s) <= head + tail:
+        return s
+    return f"{s[:head]}…[{len(s) - head - tail} chars omitted]…{s[-tail:]}"
 
 
 def _push_log_tail(tail: list, line: str):
@@ -822,6 +919,25 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
         env.update(env_extra)
+    if _file_channel:
+        # Issue #6872：会话临时目录决策并入任务环境文件，跨调用事实源与每调用复校验尾段
+        # 都靠这份文件经 BASH_ENV 生效；同时让 finally 按「本任务文件」口径回收它。
+        # 仅 file-channel（dsh 系，每次 bash 工具调用独立命名空间）需要逐调用复校验；
+        # 其余引擎（hermes/hwcloud/codearts/opencode）由两处既有机制覆盖：① prepare 阶段
+        # 的 ensure/verify（agent.py / direct_executor.py / scheduler.py，与引擎名无关）
+        # 已把不可持久声明切到工作区 .tmp；② 同一个 agent 进程内 /tmp 是同一份——bwrap
+        # 引擎在进程启动时一次性 `--tmpfs /tmp`（sandbox/_compat_module.build_bwrap_cmd），
+        # 非 bwrap 引擎直接共享宿主 /tmp，多次 bash 调用读同一目录，声明路径跨调用不变。
+        try:
+            from ..engine.session_tmpdir import session_tmpdir_fact_items
+            # split_task_env 已把敏感名（含 GRAPE_SESSION_TMP_KEY）挪进 _task_env_items，
+            # 以 items 打底 + env 覆盖才能拿到完整决策视图。
+            _fact_src = dict(_task_env_items)
+            _fact_src.update(env)
+            for _k, _v in session_tmpdir_fact_items(_fact_src).items():
+                _task_env_items.setdefault(_k, _v)
+        except Exception as _sfe:
+            log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
     # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（env_extra 可能显式下发或
     # 由 os.environ 继承）——否则 agent shell 里的 grape 启动即 SRE module mismatch。
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
@@ -2040,627 +2156,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _prepare = getattr(backend, "prepare_prompt", None)
         if _prepare is None:
             with contextlib.nullcontext(prompt) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt)
         else:
             with _prepare(prompt, cwd) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt)
 
-    def _run_once_impl(use_session_id: str, invocation_prompt: str):
-        # codearts 方案E2: 每次执行启动独立的 codearts serve
-        # serve 信息存在局部变量 _serve_port/_serve_proc 中，不写到单例 backend 上
-        # build_args 从 backend._serve_port 读取（同一 _run_once 内设置，串行无并发问题）
-        _serve_port = 0
-        _serve_proc = None
-        if hasattr(backend, "pre_exec") and callable(backend.pre_exec):
-            try:
-                serve_info = backend.pre_exec(cwd=cwd, env=dict(env))
-                _serve_port = serve_info.get("port", 0)
-                _serve_proc = serve_info.get("proc")
-                _serve_env = serve_info.get("env", env)
-                # 临时存 port 供 build_args 读取（同一线程内，_run_once 串行执行无并发）
-                backend._serve_port = _serve_port
-            except Exception as _pe_err:
-                # serve 启动失败（codearts 二进制缺失/配置错误/30s 超时）：
-                # 不能让异常传播到 _stream_runtime_async 线程（会导致 done=None →
-                # 上层误报"task timed out after 1800s"，掩盖真实根因）。
-                # yield 明确的 done event，把错误信息传回。
-                log.error(f"{label}{backend.name} pre_exec failed: {_pe_err}")
-                yield ("done", {
-                    "exit_code": -1, "text": "", "oc_session_id": use_session_id,
-                    "errors": [f"{backend.name} engine startup failed: {_pe_err}"],
-                    "stderr": str(_pe_err)[:500],
-                })
-                return
-        else:
-            _serve_env = env
-
-        args = backend.build_args(invocation_prompt, use_session_id)
-        log.info(f"{label}{backend.name} args: {' '.join(args)[:2000]}...")
-        log.info(f"{label}{backend.name} cwd: {cwd}")
-
-        stdin_pipe = subprocess.PIPE if backend.prompt_via_stdin else subprocess.DEVNULL
-        _popen_kwargs = {}
-        if hasattr(os, "getpgid"):  # POSIX：独立进程组，便于整组优雅终止
-            _popen_kwargs["start_new_session"] = True
-
-        # hermes CLI iso-home 隔离块已删（P0b 死代码清理）：P0a A3 后 hermes
-        # 本机执行恒走 ACP（acp_backend 能力钩子在 CLI 段前 return），本块不可达。
-        _proc_env = _serve_env  # codearts 方案E2: 用 pre_exec 返回的 env（含 CODEARTS_SERVER_PASSWORD）
-
-        # 组件2：文件系统隔离（issue #500：GRAPE_AGENT_SANDBOX 关闭时先短路，
-        # 不进入 sandbox 导入/包装/告警路径，杜绝 wrap failed 刷屏噪音）
-        _cmd = [agent_cmd] + args
-        try:
-            from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
-        except Exception:
-            _sbx_on = False
-        if _sbx_on:
-            try:
-                from src.domains.runtime.agents.sandbox import build_bwrap_cmd
-                _wrap = build_bwrap_cmd(cwd, backend_name=backend.name)
-                if _wrap:
-                    if backend.name == "atomcode":
-                        # bwrap hides host /tmp. Expose only this invocation's
-                        # prompt, outside the checkout and read-only.
-                        _wrap = _wrap[:-1] + ["--ro-bind", invocation_prompt, invocation_prompt, "--"]
-                    _cmd = _wrap + _cmd
-                    log.info(f"{label}{backend.name} sandboxed via bwrap (cwd={cwd})")
-            except Exception as _bw_e:
-                _note_bwrap_fail_once(
-                    f"{label}{backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
-
-        # 纯管道启动（与 main 一致；script 包装为临时对照，已按分析移除）
-        proc = subprocess.Popen(
-            _cmd,
-            stdin=stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            cwd=cwd, env=_proc_env, bufsize=0, **_popen_kwargs
-        )
-        _track_proc(proc, backend=backend.name, cwd=cwd)
-        # Issue #6472：登记引擎进程组为工作区存活引用。任务派生的后台子进程（长门禁等）
-        # 未退出时，即使任务先到终态，工作区也不被回收，避免门禁中途 `cd` 失败。
-        try:
-            from src.domains.runtime.engine import repogit as _rg_surv
-            if hasattr(os, "getpgid"):
-                _rg_surv.register_workspace_child_pgid(cwd, os.getpgid(proc.pid))
-        except Exception as _cs_e:
-            log.debug(f"{label}workspace child survival register skipped: {_cs_e}")
-        # issue #351: prompt 经 stdin 传输（不进 argv，规避 cmd 壳多行截断）
-        _stdin = getattr(proc, "stdin", None)
-        if backend.prompt_via_stdin and _stdin is not None:
-            _stdin.write(prompt.encode("utf-8"))
-            _stdin.close()
-
-        collected_text = []
-        new_session_id = use_session_id
-        error_events = []
-        # Issue #6445：turn/stream 级 error 帧与 errors 分列——帧保留引擎分类码
-        # （error_kind/retriable），errors 只存文本，供日志与任务诊断展示。
-        error_frames = []
-        # 本仓合成的诊断条目（terminate failed / 退出码标注 / OOM 推断 / 尾部采集）
-        # 与引擎一手错误帧结构分列，收口不等同于一手失败证据。
-        diagnostics = []
-
-        def _record_error(entry, synthetic: bool = False) -> None:
-            """登记一条错误条目：文本进 errors，引擎一手帧进 error_frames。
-
-            ``entry`` 为引擎 parse_output 产出的 error 帧 dict 时保留其分类码；
-            本仓合成的收尾诊断以 ``synthetic=True`` 标记后进 diagnostics，不进
-            error_frames（否则收口会把诊断误当一手失败证据）。
-            """
-            if isinstance(entry, dict):
-                text = _redact(str(entry.get("message") or ""), _tokens)
-                frame: dict = {"message": text}
-                if entry.get("error_kind"):
-                    frame["error_kind"] = str(entry["error_kind"])
-                if entry.get("retriable"):
-                    frame["retriable"] = True
-            else:
-                text = _redact(str(entry or ""), _tokens)
-                frame = text
-            error_events.append(text)
-            if synthetic:
-                if not isinstance(frame, dict):
-                    frame = {"message": frame}
-                frame["synthetic"] = True
-                diagnostics.append(frame)
-            else:
-                error_frames.append(frame)
-        _terminal_seen = False
-        # atomcode 用量兜底：正常路径每轮 usage 事件直报；若进程被提前终止导致
-        # usage 事件缺失，退回 turn.completed 的整轮汇总（同一口径，不重复计入）。
-        _usage_seen = False
-        _usage_fallback = None
-        # issue #317：引擎遗言尾部缓冲（exit!=0 且 stderr 空时补采进 errors）
-        _log_tail = []
-        step_count = 0
-        _last_output = time.time()
-        _run_started_at = time.time()
-        _reader_total = 0
-        _text_count = 0      # 本次执行 text 事件数（假完成判定用，issue-P5）
-        _tool_count = 0      # 本次执行 tool_use 事件数（假完成判定用，issue-P5）
-        # 静默超时窗口：首个无输出窗口。与 hermes ACP _SILENT_TIMEOUT=600s 对齐，
-        # 可用 AGENT_SILENT_WINDOW 环境变量覆盖（模型流挂死 10 分钟即感知，不再干等 20min）。
-        # Issue #378: 优先读任务级 env dict（含 env_extra，由 _execute_task 按 agent_type 注入
-        # coding/qa=1200s），os.environ 次之（手动调参/测试），默认 min(600, max_exec_seconds)。
-        # Issue #5165：静默窗口与心跳周期同源于 timeout_policy。任务 env 显式值最高优先
-        # （agent.py 已按档位注入 AGENT_SILENT_WINDOW）；未注入时用策略派生值，
-        # 并对测试缩放的小 max_exec_seconds 取 min 兜底。
-        try:
-            from src.domains.runtime.engine import timeout_policy as _tp
-            _policy = _tp.resolve_policy(env=env)
-            _policy_silent = float(_policy["silent_window"])
-            _explicit_silent = env.get("AGENT_SILENT_WINDOW") or os.environ.get(
-                "AGENT_SILENT_WINDOW")
-            if _explicit_silent:
-                _silent_window = float(_explicit_silent)
-            else:
-                _silent_window = min(_policy_silent, float(max_exec_seconds))
-            _heartbeat_interval = _tp.derive_heartbeat_interval(
-                _silent_window, env.get("RUNTIME_HEARTBEAT_INTERVAL")
-                or os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
-            _timeout_tier = str(_policy.get("tier") or "standard")
-        except Exception:
-            _tp = None
-            _silent_window = float(env.get("AGENT_SILENT_WINDOW",
-                os.environ.get("AGENT_SILENT_WINDOW", str(min(600, max_exec_seconds)))))
-            _heartbeat_interval = 0.0
-            _timeout_tier = "standard"
-        # 仅生产量级窗口启用心跳重置判活：亚秒级窗口是测试缩放产物，保持旧口径。
-        _heartbeat_enabled = _heartbeat_interval >= 1.0
-        _last_heartbeat = time.time()
-        # 进程存活但无输出的累计延长上限（防长命令/长思考无上限；超硬上限仍强杀，见 #501 修复）
-        # 可用 AGENT_SILENT_EXTEND_CAP 调整（旧变量 AGENT_SILENT_LIMIT 亦兼容，语义=续期额度上限）。
-        _silent_extend_total = 0.0
-        _silent_extend_cap = float(os.environ.get("AGENT_SILENT_EXTEND_CAP",
-                                                   os.environ.get("AGENT_SILENT_LIMIT", str(max_exec_seconds))))
-        # 超时总账（issue-P1）：单次执行最坏 ≈ _silent_window + _silent_extend_cap + grace 10s；
-        # RUNTIME_TASK_TIMEOUT=3600s 需 ≥ 2×(单次最坏) 才能容纳一次无效完成自动重跑。
-        # 600 + 600 + 10 = 1210s → 2 次 ≈ 2420s < 3600s，安全。
-
-        import threading
-        _line_queue = []
-        _line_queue_lock = threading.Lock()
-        _reader_done = False
-
-        def _stdout_reader():
-            nonlocal _reader_done, _reader_total
-            try:
-                for raw_line in iter(proc.stdout.readline, b""):
-                    _reader_total += 1
-                    with _line_queue_lock:
-                        _line_queue.append(raw_line)
-            except Exception as e:
-                log.warning(f"{label}{backend.name} reader exception: {e}")
-            finally:
-                log.info(f"{label}{backend.name} reader EOF, total_lines={_reader_total}")
-                _reader_done = True
-
-        _reader_thread = threading.Thread(target=_stdout_reader, daemon=True)
-        _reader_thread.start()
-
-        # stderr reader 线程：持续排空 stderr 管道，防止 Windows 管道缓冲区满导致死锁；
-        # 尾采环形缓冲（issue #416）：仅保留末尾 ≥2000 字节，崩溃栈在末尾不丢
-        _stderr_tail = _StderrTailBuffer(_stderr_tail_bytes_for(env))
-        def _stderr_reader():
-            try:
-                for raw_line in iter(proc.stderr.readline, b""):
-                    _stderr_tail.append(raw_line.decode("utf-8", errors="replace"))
-            except Exception:
-                pass
-        _stderr_thread = threading.Thread(target=_stderr_reader, daemon=True)
-        _stderr_thread.start()
-        # Issue #1982 复审：reader 线程登记进作用域，异常/cancel/requeue 兜底路径
-        # （_close_exec_scope）在 terminate+close 产生 EOF 后统一 join 回收。
-        _track_reader_threads(_reader_thread, _stderr_thread)
-
-        _raw_count = 0
-        _parsed_count = 0
-        while True:
-            with _line_queue_lock:
-                if _line_queue:
-                    raw_lines = _line_queue[:]
-                    _line_queue.clear()
-                else:
-                    raw_lines = []
-            if raw_lines:
-                _last_output = time.time()
-                for raw_line in raw_lines:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    _push_log_tail(_log_tail, line)
-                    parsed = backend.parse_output(line)
-                    if parsed is None:
-                        _raw_count += 1
-                        # opencode 会话失效错误经 stdout 以 ANSI 原始行输出（非 NDJSON），
-                        # 计入 error_events 使下方 session_missing 检测能命中（重跑无 session）
-                        if "session not found" in line.lower():
-                            _record_error(line)
-                            yield ("raw", _redact(line, _tokens))
-                        continue
-                    _parsed_count += 1
-                    _terminal_seen = _terminal_seen or parsed.get("terminal", False)
-                    if backend.name == "atomcode" and parsed.get("usage_total"):
-                        _usage_fallback = parsed["usage_total"]
-                    et = parsed["type"]
-                    if et == "step_start":
-                        step_count += 1
-                        if parsed.get("sessionID"):
-                            new_session_id = parsed["sessionID"]
-                        yield ("step_start", f"Step {step_count} started (session: {new_session_id})")
-                    elif et == "text":
-                        collected_text.append(parsed["text"])
-                        _text_count += 1
-                        yield ("text", _redact(parsed["text"], _tokens))
-                    elif et == "reasoning":
-                        yield ("reasoning", _redact(parsed["text"], _tokens))
-                    elif et == "tool_use":
-                        _tool_count += 1
-                        # M1 结构化：yield dict（tool/input），供 evaluate 与档案记录使用
-                        yield ("tool_use", {
-                            "tool": parsed.get("tool", ""),
-                            "input": _redact(json.dumps(parsed.get("input", {}), ensure_ascii=False, default=str), _tokens),
-                        })
-                    elif et == "step_finish":
-                        if backend.name == "atomcode" and parsed.get("usage"):
-                            _usage_seen = True
-                            yield ("usage", parsed["usage"])
-                        _tok = parsed.get("tokens", "")
-                        yield ("step_finish", f"Step {step_count} done" + (f", tokens={_tok}" if _tok else ""))
-                    elif et == "error":
-                        _record_error(parsed)
-                        yield ("error", _redact(parsed["message"], _tokens))
-                    elif et in ("tool_finish", "tool_result", "api_call", "api_response", "session"):
-                        # Hermes verbose 模式新事件类型：直接转发 text 字段
-                        _txt = parsed.get("text", "")
-                        if _txt:
-                            yield (et, _redact(_txt, _tokens))
-                        # session 事件提取 sessionID
-                        if et == "session" and parsed.get("sessionID"):
-                            new_session_id = parsed["sessionID"]
-                    else:
-                        yield ("other", et)
-            elif _reader_done:
-                log.info(f"{label}{backend.name} loop break on reader EOF: raw={_raw_count} parsed={_parsed_count} total_lines={_reader_total}")
-                break
-            else:
-                _now = time.time()
-                _proc_alive = proc.poll() is None
-                # Issue #5165：结构化心跳（默认 30s）——进程存活期周期上报心跳事件，
-                # 落 task_messages 后服务端 sweep 以「进程存活 / 心跳 / stdout」双轨判活，
-                # 不再把「长命令无 stdout」误判无进展。
-                # 复审：心跳只代表**进程存活**，不得重置 _last_output（真实进展）——
-                # 否则生产窗口 ≥10s 时 elapsed_silent 永不超窗，-9 分支不可达，且心跳
-                # 绕过 _silent_extend_cap 硬上限。心跳仅作为有界续期信号计入 extend_total。
-                _heartbeat_age = (None if not _heartbeat_enabled
-                                  else _now - _last_heartbeat)
-                if (_heartbeat_enabled and _proc_alive
-                        and _now - _last_heartbeat >= _heartbeat_interval):
-                    _silent_before_hb = _now - _last_output
-                    _last_heartbeat = _now
-                    _heartbeat_age = 0.0
-                    yield ("heartbeat", {
-                        "ts": round(_now, 3),
-                        "silent_sec": round(_silent_before_hb, 3),
-                        "heartbeat_interval": _heartbeat_interval,
-                        "tier": _timeout_tier,
-                        "step_count": step_count,
-                        "tool_count": _tool_count,
-                    })
-                elapsed_silent = _now - _last_output
-                if elapsed_silent > _silent_window:
-                    # 若 opencode 进程仍存活（长 bash 命令/长思考中，如 pip install），
-                    # 不立即判超时——重置静默计时继续等待，避免长命令被误杀（见 #501 修复）。
-                    # 但累计延长受硬上限约束（AGENT_SILENT_EXTEND_CAP，默认 3×max_exec_seconds），
-                    # 防止进程活着的死循环永久挂起。
-                    _cap_exhausted = _silent_extend_total >= _silent_extend_cap
-                    if _tp is not None:
-                        _verdict = _tp.silence_verdict(
-                            silent_elapsed=elapsed_silent,
-                            silent_window=_silent_window,
-                            last_heartbeat_age=_heartbeat_age,
-                            heartbeat_interval=(_heartbeat_interval
-                                                if _heartbeat_interval > 0 else None),
-                            process_alive=_proc_alive,
-                            extension_exhausted=_cap_exhausted)
-                        _can_extend = bool(_verdict.get("active")
-                                           and _proc_alive and not _cap_exhausted)
-                        _silence_reason = _verdict.get("reason") or ""
-                    else:
-                        _can_extend = bool(_proc_alive and not _cap_exhausted)
-                        _silence_reason = ("silence_extend_cap_exhausted"
-                                           if _cap_exhausted else "no_output")
-                    if _can_extend:
-                        _silent_extend_total += elapsed_silent
-                        log.info(f"{label}{backend.name} silent {elapsed_silent:.0f}s but process alive, "
-                                 f"extending window (long cmd/reasoning, total_extend={_silent_extend_total:.0f}s)")
-                        _last_output = _now
-                        time.sleep(0.1)
-                        continue
-                    log.warning(f"{label}{backend.name} no output for {_silent_window:.0f}s"
-                                f"(extend_total={_silent_extend_total:.0f}s, "
-                                f"reason={_silence_reason}), terminating")
-                    # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 内部 grace_seconds=10 等待优雅退出）
-                    # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
-                    if not _safe_terminate(proc, f"{label}{backend.name}"):
-                        _record_error(f"{backend.name} terminate failed", synthetic=True)
-                    # 收尾窗口内尝试读取 SIGTERM 后 opencode 冲刷的最终输出（避免把已产出的收尾当卡死）
-                    _grace_tail = ""
-                    try:
-                        proc.stdout.settimeout(3)
-                        while True:
-                            try:
-                                line = proc.stdout.readline()
-                            except Exception:
-                                break
-                            if not line:
-                                break
-                            _grace_tail += line.decode("utf-8", errors="replace")
-                            _last_output = time.time()
-                    except Exception:
-                        pass
-                    for _gl in _grace_tail.strip().split("\n"):
-                        _gl = _gl.strip()
-                        if not _gl:
-                            continue
-                        _parsed = backend.parse_output(_gl)
-                        if _parsed:
-                            _parsed_count += 1
-                            if backend.name == "atomcode":
-                                _terminal_seen = _terminal_seen or _parsed.get("terminal", False)
-                                if _parsed.get("usage_total"):
-                                    _usage_fallback = _parsed["usage_total"]
-                                if _parsed["type"] == "error":
-                                    _record_error(_parsed)
-                            if _parsed["type"] == "text":
-                                collected_text.append(_parsed["text"])
-                            elif _parsed["type"] == "tool_use":
-                                pass
-                    # 若收尾窗口内收到输出，视为 agent 已收尾（exit 以进程实际状态为准，不再强制 -9）
-                    _killed = "-9" if _grace_tail.strip() == "" else "grace"
-                    _grace_exit = -9 if not _grace_tail.strip() else (proc.returncode if proc.returncode is not None else -1)
-                    if backend.name == "atomcode":
-                        if not _terminal_seen:
-                            _record_error("AtomCode JSONL ended without a terminal event", synthetic=True)
-                        if error_events and _grace_exit == 0:
-                            _grace_exit = 1
-                    log.info(f"{label}{backend.name} hang fallback: tail_chars={len(_grace_tail)} outcome={_killed}")
-                    # Issue #494：静默超时强杀必须带明确归因（不再只写英文 killed 短语）
-                    from src.domains.runtime.agents.failure_attribution import timeout_error_text
-                    # Issue #5165：超时收尾带可续跑工作快照（worktree diff / todo / 最后步骤）
-                    try:
-                        _progress_snapshot = _tp.build_progress_snapshot(
-                            cwd, _text_sep.join(collected_text), step_count, _tool_count)
-                    except Exception as e:  # noqa: BLE001 - 快照降级不阻断超时收尾
-                        _progress_snapshot = None
-                        # 快照缺失会让续跑丢掉已完成的工具工作，降级本身必须可检索。
-                        log.warning(
-                            f"{label}{backend.name} progress snapshot skipped on silent "
-                            f"timeout (cwd={cwd}, tool_count={_tool_count}): {e}")
-                    _timeout_detail = (
-                        f"{backend.name} 无输出静默超时被终止"
-                        f"（tier={_timeout_tier}, silent_window={_silent_window:.0f}s, "
-                        f"heartbeat={_heartbeat_interval:.0f}s）")
-                    if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
-                        yield ("usage", _usage_fallback)
-                    _timeout_txt = (timeout_error_text(
-                        _silent_window, _timeout_detail)
-                        if _grace_tail.strip() == "" else "")
-                    yield ("done", {
-                        "exit_code": _grace_exit,
-                        "text": _redact(_text_sep.join(collected_text), _tokens),
-                        "oc_session_id": new_session_id,
-                        "errors": error_events + ([_timeout_txt] if _timeout_txt else []),
-                        # Issue #5281：turn/stream 级 error 帧单列上报，收口按一手证据
-                        # 写 failure_info.message（与合成/超时条目分开，避免证据被稀释）。
-                        "error_frames": list(error_frames),
-                        # 超时文案是本仓合成诊断，不并入一手错误帧。
-                        "diagnostics": list(diagnostics) + (
-                            [{"message": _timeout_txt, "synthetic": True}]
-                            if _timeout_txt else []),
-                        "stderr": _redact(_stderr_tail.text(), _tokens),
-                        "backend": backend.name, "parsed_count": _parsed_count,
-                        "text_count": _text_count, "tool_count": _tool_count,
-                        "progress_snapshot": _progress_snapshot,
-                        "timeout_tier": _timeout_tier,
-                    })
-                    _untrack_proc(proc)
-                    # codearts 方案E2: 超时也要杀 serve
-                    if _serve_proc and _serve_proc.poll() is None:
-                        try:
-                            if hasattr(os, "getpgid"):
-                                os.killpg(os.getpgid(_serve_proc.pid), signal.SIGTERM)
-                            else:
-                                _serve_proc.terminate()
-                            _serve_proc.wait(timeout=3)
-                        except Exception:
-                            try:
-                                if hasattr(os, "getpgid"):
-                                    os.killpg(os.getpgid(_serve_proc.pid), signal.SIGKILL)
-                                else:
-                                    _serve_proc.kill()
-                            except Exception: _serve_proc.kill()
-                    return
-                time.sleep(0.1)
-
-        try:
-            proc.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            log.warning(f"{label}{backend.name} did not exit after stdout EOF, terminating")
-            if not _safe_terminate(proc, f"{label}{backend.name}"):
-                _record_error(f"{backend.name} terminate failed", synthetic=True)
-            _reader_thread.join(timeout=5)
-            # Issue #1982 复审：terminate+close 已产生 EOF，stderr reader 同步 join 回收
-            _stderr_thread.join(timeout=2)
-            _untrack_proc(proc)
-            # codearts 方案E2: 超时也要杀 serve
-            if _serve_proc and _serve_proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(_serve_proc.pid), signal.SIGTERM)
-                    _serve_proc.wait(timeout=3)
-                except Exception:
-                    try: os.killpg(os.getpgid(_serve_proc.pid), signal.SIGKILL)
-                    except Exception: _serve_proc.kill()
-            yield ("done", {
-                "exit_code": -1, "text": "", "oc_session_id": new_session_id,
-                "errors": [f"{backend.name} timed out"], "stderr": "",
-                # Issue #5281：进程超时无引擎 error 帧可采 → 收口走 process_exit 兜底口径。
-                "error_frames": [],
-                "diagnostics": [{"message": f"{backend.name} timed out",
-                                 "synthetic": True}],
-            })
-            return
-
-        _reader_thread.join(timeout=5)
-        # Issue #1982 复审：正常结束路径 stdout 已 EOF，stderr reader 同步 join 回收
-        _stderr_thread.join(timeout=2)
-
-        stdout_remainder = ""
-        try:
-            stdout_remainder = proc.stdout.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-
-        if stdout_remainder:
-            for line in stdout_remainder.strip().split("\n"):
-                line = line.strip()
-                if not line:
-                    continue
-                parsed = backend.parse_output(line)
-                if parsed and backend.name == "atomcode":
-                    _terminal_seen = _terminal_seen or parsed.get("terminal", False)
-                    if parsed.get("usage_total"):
-                        _usage_fallback = parsed["usage_total"]
-                    if parsed["type"] == "error":
-                        _record_error(parsed)
-                    elif parsed["type"] == "step_start" and parsed.get("sessionID"):
-                        new_session_id = parsed["sessionID"]
-                    elif parsed.get("usage"):
-                        yield ("usage", parsed["usage"])
-                if parsed and parsed["type"] == "text":
-                    collected_text.append(parsed["text"])
-
-        full_text = _text_sep.join(collected_text)
-        # issue #416：stderr 尾巴（末尾 ≥2000B，崩溃栈在末尾），不再保头 500B
-        stderr_output = _stderr_tail.text()
-
-        log.info(f"{label}{backend.name} done: exit={proc.returncode} text_len={len(full_text)} stderr={stderr_output[:120]!r}")
-        _untrack_proc(proc)
-
-        # codearts 方案E2: 杀掉 per-task codearts serve 子进程，释放内存
-        if _serve_proc and _serve_proc.poll() is None:
-            try:
-                _pgid = os.getpgid(_serve_proc.pid)
-                os.killpg(_pgid, signal.SIGTERM)
-                _serve_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    _pgid = os.getpgid(_serve_proc.pid)
-                    os.killpg(_pgid, signal.SIGKILL)
-                except Exception:
-                    _serve_proc.kill()
-            log.info(f"{label}codearts serve (pid={_serve_proc.pid}) killed, RSS released")
-
-        # hermes iso-home 临时目录清理已随隔离块删除（P0b 死代码清理，同上）。
-
-        # ── 异常退出遗言补采（issue #317）──
-        # exit!=0 且 stderr 为空 = 引擎"无遗言"死亡：补采 stdout 尾部进 errors；
-        # returncode==-9（外部 SIGKILL，非本 executor 超时杀——那条路径已自带 done）
-        # 结合系统日志启发式判定 OOM。
-        _exit_code = proc.returncode
-        _final_errors = list(error_events)
-        # 只有正向非零退出可被完成证据覆盖。负数退出是信号终止，其终态归属由
-        # termination_redispatch 专链按归因判定；此处不抑制其诊断（OOM/SIGKILL/尾部），
-        # 保证失败归因不被清空。
-        _completion_self_report = bool(
-            _exit_code > 0 and not error_frames
-            and _has_completion_self_report(full_text, _runtime_agent_type(label)))
-
-        def _diag(text: str) -> None:
-            """合成诊断：进展示 errors 与结构化 diagnostics。"""
-            _final_errors.append(text)
-            diagnostics.append({"message": text, "synthetic": True})
-
-        if backend.name == "atomcode":
-            if not _terminal_seen:
-                _diag("AtomCode JSONL ended without a terminal event")
-            if _final_errors and _exit_code == 0:
-                _exit_code = 1
-        # Issue #494：超时类死亡显式归因——returncode=124（timeout 命令）/ -15（SIGTERM）
-        # 时 stderr 常为空，尾采拿不到原因，直接构造「执行超时」文案进 errors。
-        if not _completion_self_report:
-            from src.domains.runtime.agents.failure_attribution import process_exit_attribution
-            _exit_attr = process_exit_attribution(_exit_code)
-            if _exit_attr:
-                _diag(_exit_attr)
-            # issue #416（E7）：进程退出码非 0 且无文本 → errors 写明 `<引擎> exited rc=N`，
-            # 不再让失败任务 errors 为空（旧形态：exit_code=-1、errors 空、stderr 截断）
-            if _exit_code != 0 and not full_text.strip():
-                _diag(f"{backend.name} exited rc={_exit_code}")
-            if _exit_code != 0:
-                if _exit_code == -9:
-                    if _oom_kill_evidence():
-                        _diag(
-                            "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
-                    else:
-                        _diag(
-                            "killed by SIGKILL (no oom-killer evidence in system logs)")
-                if not stderr_output.strip() and _log_tail:
-                    _diag(
-                        "agent_logs tail (last 50 lines/4KB):\n"
-                        + _redact("\n".join(_log_tail), _tokens))
-                    log.warning(f"{label}{backend.name} abnormal exit={_exit_code} with empty stderr, "
-                                f"supplemented errors from stdout tail ({len(_log_tail)} lines)")
-        if _completion_self_report:
-            # 自述已给出完成结论且无一手错误帧：合成诊断（rc/OOM/尾部）不成立，
-            # 清空以免与完成证据冲突。
-            _final_errors = []
-            diagnostics.clear()
-
-        if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
-            yield ("usage", _usage_fallback)
-        # Issue #6445：provider 空内容整轮失败（如 atomcode ProviderError exit=1）
-        # 也要带出已完成工作快照，checkpoint 续跑时保留 tool_count，避免整单丢弃。
-        _progress_snapshot = None
-        if _tp is None:
-            log.debug(f"{label}{backend.name} progress tracker unavailable; "
-                      f"failure exit={_exit_code} carries no resumable snapshot")
-        else:
-            try:
-                _progress_snapshot = _tp.build_progress_snapshot(
-                    cwd, _text_sep.join(collected_text), step_count, _tool_count)
-            except Exception as e:  # noqa: BLE001 - 快照降级不阻断收口
-                # 失败收口丢弃已完成工具进度会改变恢复结果，降级本身必须可检索。
-                log.warning(
-                    f"{label}{backend.name} progress snapshot skipped on failure "
-                    f"exit={_exit_code} (cwd={cwd}, tool_count={_tool_count}): {e}")
-        _termination_attr = None
-        if isinstance(_exit_code, int) and _exit_code < 0:
-            from src.domains.runtime.agents.termination_attribution import (
-                build_termination_attribution)
-            _termination_attr = build_termination_attribution(
-                _exit_code,
-                had_output=bool(full_text.strip()),
-                elapsed_seconds=time.time() - _run_started_at)
-            log.info(f"{label}{backend.name} termination attribution: "
-                     f"signal={_termination_attr.get('termination_signal')} "
-                     f"source={_termination_attr.get('termination_source')}")
-
-        yield ("done", {
-            "exit_code": _exit_code, "text": _redact(full_text, _tokens),
-            "oc_session_id": new_session_id,
-            "errors": _final_errors, "stderr": _redact(stderr_output, _tokens),
-            "progress_snapshot": _progress_snapshot,
-            # Issue #5281：turn/stream 级 error 帧（引擎 JSONL 解析产出）单列上报，
-            # 收口据此写 failure_info.message，优先于任务自述进度叙述。
-            "error_frames": list(error_frames),
-            # 本仓合成的诊断条目与一手错误帧分列，收口不把诊断当一手失败证据。
-            "diagnostics": list(diagnostics),
-            # Issue #6696：信号终止归因随 done 上报，收口据此判定是否可恢复重派。
-            "termination_attribution": _termination_attr,
-            "backend": backend.name, "reader_total": _reader_total, "parsed_count": _parsed_count,
-            "text_count": _text_count, "tool_count": _tool_count,
-        })
 
     # 执行一次；若因会话失效失败，降级重跑一次（不带 session）。
     # 判定覆盖两种情况：
@@ -2855,6 +2355,707 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     yield ("done", done)
 
 
+
+
+def _ro_snap(ns):
+    ns.pop("_ctx", None)
+    ns.pop("_ro_extra_ns", None)
+    return ns
+
+def _run_once_env(_ctx, _pe_err=None, _popen_kwargs=None, _serve_env=None, _serve_port=None, args=None, backend=None, cwd=None, env=None, invocation_prompt=None, label=None, serve_info=None, use_session_id=None, **_ro_extra_ns):
+    yield from ()
+    _serve_port = 0
+    _serve_proc = None
+    if hasattr(backend, "pre_exec") and callable(backend.pre_exec):
+        try:
+            serve_info = backend.pre_exec(cwd=cwd, env=dict(env))
+            _serve_port = serve_info.get("port", 0)
+            _serve_proc = serve_info.get("proc")
+            _serve_env = serve_info.get("env", env)
+            # 临时存 port 供 build_args 读取（同一线程内，_run_once 串行执行无并发）
+            backend._serve_port = _serve_port
+        except Exception as _pe_err:
+            # serve 启动失败（codearts 二进制缺失/配置错误/30s 超时）：
+            # 不能让异常传播到 _stream_runtime_async 线程（会导致 done=None →
+            # 上层误报"task timed out after 1800s"，掩盖真实根因）。
+            # yield 明确的 done event，把错误信息传回。
+            log.error(f"{label}{backend.name} pre_exec failed: {_pe_err}")
+            yield ("done", {
+                "exit_code": -1, "text": "", "oc_session_id": use_session_id,
+                "errors": [f"{backend.name} engine startup failed: {_pe_err}"],
+                "stderr": str(_pe_err)[:500],
+            })
+            _ctx["_halt"] = True
+            _ctx.update(_ro_snap(locals()))
+            return
+    else:
+        _serve_env = env
+
+    args = backend.build_args(invocation_prompt, use_session_id)
+    log.info(f"{label}{backend.name} args: {' '.join(args)[:2000]}...")
+    log.info(f"{label}{backend.name} cwd: {cwd}")
+
+    stdin_pipe = subprocess.PIPE if backend.prompt_via_stdin else subprocess.DEVNULL
+    _popen_kwargs = {}
+    if hasattr(os, "getpgid"):  # POSIX：独立进程组，便于整组优雅终止
+        _popen_kwargs["start_new_session"] = True
+
+    # hermes CLI iso-home 隔离块已删（P0b 死代码清理）：P0a A3 后 hermes
+    # 本机执行恒走 ACP（acp_backend 能力钩子在 CLI 段前 return），本块不可达。
+    _proc_env = _serve_env  # codearts 方案E2: 用 pre_exec 返回的 env（含 CODEARTS_SERVER_PASSWORD）
+
+    # 组件2：文件系统隔离（issue #500：GRAPE_AGENT_SANDBOX 关闭时先短路，
+    # 不进入 sandbox 导入/包装/告警路径，杜绝 wrap failed 刷屏噪音）
+    _ctx.update(_ro_snap(locals()))
+
+def _run_once_start(_ctx, _bw_e=None, _cmd=None, _cs_e=None, _popen_kwargs=None, _proc_env=None, _rg_surv=None, _sbx_on=None, _wrap=None, agent_cmd=None, args=None, backend=None, build_bwrap_cmd=None, cwd=None, invocation_prompt=None, label=None, proc=None, stdin_pipe=None, **_ro_extra_ns):
+    yield from ()
+    _cmd = [agent_cmd] + args
+    try:
+        from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
+    except Exception:
+        _sbx_on = False
+    if _sbx_on:
+        try:
+            from src.domains.runtime.agents.sandbox import build_bwrap_cmd
+            _wrap = build_bwrap_cmd(cwd, backend_name=backend.name)
+            if _wrap:
+                if backend.name == "atomcode":
+                    # bwrap hides host /tmp. Expose only this invocation's
+                    # prompt, outside the checkout and read-only.
+                    _wrap = _wrap[:-1] + ["--ro-bind", invocation_prompt, invocation_prompt, "--"]
+                _cmd = _wrap + _cmd
+                log.info(f"{label}{backend.name} sandboxed via bwrap (cwd={cwd})")
+        except Exception as _bw_e:
+            _note_bwrap_fail_once(
+                f"{label}{backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
+
+    # 纯管道启动（与 main 一致；script 包装为临时对照，已按分析移除）
+    proc = subprocess.Popen(
+        _cmd,
+        stdin=stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=cwd, env=_proc_env, bufsize=0, **_popen_kwargs
+    )
+    _track_proc(proc, backend=backend.name, cwd=cwd)
+    # Issue #6472：登记引擎进程组为工作区存活引用。任务派生的后台子进程（长门禁等）
+    # 未退出时，即使任务先到终态，工作区也不被回收，避免门禁中途 `cd` 失败。
+    try:
+        from src.domains.runtime.engine import repogit as _rg_surv
+        if hasattr(os, "getpgid"):
+            _rg_surv.register_workspace_child_pgid(cwd, os.getpgid(proc.pid))
+    except Exception as _cs_e:
+        log.debug(f"{label}workspace child survival register skipped: {_cs_e}")
+    # issue #351: prompt 经 stdin 传输（不进 argv，规避 cmd 壳多行截断）
+    _ctx.update(_ro_snap(locals()))
+
+def _run_once_stream(_ctx, _explicit_silent=None, _heartbeat_interval=None, _policy=None, _policy_silent=None, _silent_extend_cap=None, _silent_window=None, _stdin=None, _tokens=None, _tp=None, backend=None, diagnostics=None, entry=None, env=None, error_events=None, error_frames=None, frame=None, max_exec_seconds=None, proc=None, prompt=None, synthetic=None, text=None, use_session_id=None, **_ro_extra_ns):
+    yield from ()
+    _stdin = getattr(proc, "stdin", None)
+    if backend.prompt_via_stdin and _stdin is not None:
+        _stdin.write(prompt.encode("utf-8"))
+        _stdin.close()
+
+    collected_text = []
+    new_session_id = use_session_id
+    error_events = []
+    # Issue #6445：turn/stream 级 error 帧与 errors 分列——帧保留引擎分类码
+    # （error_kind/retriable），errors 只存文本，供日志与任务诊断展示。
+    error_frames = []
+    # 本仓合成的诊断条目（terminate failed / 退出码标注 / OOM 推断 / 尾部采集）
+    # 与引擎一手错误帧结构分列，收口不等同于一手失败证据。
+    diagnostics = []
+
+    def _record_error(entry, synthetic: bool = False) -> None:
+        """登记一条错误条目：文本进 errors，引擎一手帧进 error_frames。
+
+        ``entry`` 为引擎 parse_output 产出的 error 帧 dict 时保留其分类码；
+        本仓合成的收尾诊断以 ``synthetic=True`` 标记后进 diagnostics，不进
+        error_frames（否则收口会把诊断误当一手失败证据）。
+        """
+        if isinstance(entry, dict):
+            text = _redact(str(entry.get("message") or ""), _tokens)
+            frame: dict = {"message": text}
+            if entry.get("error_kind"):
+                frame["error_kind"] = str(entry["error_kind"])
+            if entry.get("retriable"):
+                frame["retriable"] = True
+        else:
+            text = _redact(str(entry or ""), _tokens)
+            frame = text
+        error_events.append(text)
+        if synthetic:
+            if not isinstance(frame, dict):
+                frame = {"message": frame}
+            frame["synthetic"] = True
+            diagnostics.append(frame)
+        else:
+            error_frames.append(frame)
+    _terminal_seen = False
+    # atomcode 用量兜底：正常路径每轮 usage 事件直报；若进程被提前终止导致
+    # usage 事件缺失，退回 turn.completed 的整轮汇总（同一口径，不重复计入）。
+    _usage_seen = False
+    _usage_fallback = None
+    # issue #317：引擎遗言尾部缓冲（exit!=0 且 stderr 空时补采进 errors）
+    _log_tail = []
+    step_count = 0
+    _last_output = time.time()
+    _run_started_at = time.time()
+    # 工具调用 / 推理事件最近时刻：静默判死的双阈值进度信号（#6791）。
+    # 初值 None：从未上报该事件的旧引擎不进入双阈值，回落 process_alive+heartbeat
+    # 原判据；一旦有事件才按年龄判活，避免「无事件也白拿一份进度豁免」。
+    _last_tool_call = None
+    _last_reasoning = None
+    _reader_total = 0
+    _text_count = 0      # 本次执行 text 事件数（假完成判定用，issue-P5）
+    _tool_count = 0      # 本次执行 tool_use 事件数（假完成判定用，issue-P5）
+    # 静默超时窗口：首个无输出窗口。与 hermes ACP _SILENT_TIMEOUT=600s 对齐，
+    # 可用 AGENT_SILENT_WINDOW 环境变量覆盖（模型流挂死 10 分钟即感知，不再干等 20min）。
+    # Issue #378: 优先读任务级 env dict（含 env_extra，由 _execute_task 按 agent_type 注入
+    # coding/qa=1200s），os.environ 次之（手动调参/测试），默认 min(600, max_exec_seconds)。
+    # Issue #5165：静默窗口与心跳周期同源于 timeout_policy。任务 env 显式值最高优先
+    # （agent.py 已按档位注入 AGENT_SILENT_WINDOW）；未注入时用策略派生值，
+    # 并对测试缩放的小 max_exec_seconds 取 min 兜底。
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        # 任务级 env 最高优先、进程级 os.environ 兜底、档位派生收口，一次解析：
+        # resolve_policy_for_injection 合并 os.environ + 任务 env，extend_cap 不再
+        # 由本处重复实现优先级（#6791 复审）。
+        _policy = _tp.resolve_policy_for_injection(task=None, task_env=env)
+        _policy_silent = float(_policy["silent_window"])
+        _explicit_silent = env.get("AGENT_SILENT_WINDOW") or os.environ.get(
+            "AGENT_SILENT_WINDOW")
+        if _explicit_silent:
+            _silent_window = float(_explicit_silent)
+        else:
+            _silent_window = min(_policy_silent, float(max_exec_seconds))
+        _heartbeat_interval = _tp.derive_heartbeat_interval(
+            _silent_window, env.get("RUNTIME_HEARTBEAT_INTERVAL")
+            or os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
+        _timeout_tier = str(_policy.get("tier") or "standard")
+    except Exception:
+        _tp = None
+        _silent_window = float(env.get("AGENT_SILENT_WINDOW",
+            os.environ.get("AGENT_SILENT_WINDOW", str(min(600, max_exec_seconds)))))
+        _heartbeat_interval = 0.0
+        _timeout_tier = "standard"
+    # 仅生产量级窗口启用心跳重置判活：亚秒级窗口是测试缩放产物，保持旧口径。
+    _heartbeat_enabled = _heartbeat_interval >= 1.0
+    _last_heartbeat = time.time()
+    # 进程存活但无输出的累计延长上限（防长命令/长思考无上限；超硬上限仍强杀，见 #501 修复）
+    # 与 AGENT_SILENT_WINDOW 同源：任务级 env > 进程 env > 档位派生已由
+    # resolve_policy 收口（apply_policy_env 注入任务级值），这里不再重复实现优先级；
+    # 仅单次执行预算以 max_exec_seconds 收口。_tp 不可用时回落 env 直读。
+    _silent_extend_total = 0.0
+    if _tp is not None:
+        _silent_extend_cap = min(float(_policy.get("extend_cap", max_exec_seconds)),
+                                 float(max_exec_seconds))
+    else:
+        _silent_extend_cap = float(
+            env.get("AGENT_SILENT_EXTEND_CAP")
+            or env.get("AGENT_SILENT_LIMIT")
+            or os.environ.get("AGENT_SILENT_EXTEND_CAP")
+            or os.environ.get("AGENT_SILENT_LIMIT")
+            or max_exec_seconds)
+    # 在途工具/推理的静默豁免阈值：须显著大于进程存活续期的实际判死点，
+    # 否则判死分支进入时 age 恒超阈值、双阈值不可达（#6791 复审）。
+    if _tp is not None:
+        _progress_window = _tp.progress_inflight_threshold(
+            _silent_window, _silent_extend_cap)
+    else:
+        _progress_window = max(_silent_window * 3.0,
+                               _silent_window + 2.0 * _silent_extend_cap)
+    # 超时总账（issue-P1）：单次执行最坏 ≈ _silent_window + _silent_extend_cap + grace 10s；
+    # RUNTIME_TASK_TIMEOUT=3600s 需 ≥ 2×(单次最坏) 才能容纳一次无效完成自动重跑。
+    # 600 + 600 + 10 = 1210s → 2 次 ≈ 2420s < 3600s，安全。
+
+    _ctx.update(_ro_snap(locals()))
+
+def _run_once_stream_2(_ctx, _can_extend=None, _cap_exhausted=None, _done_text=None, _gl=None, _grace_exit=None, _grace_tail=None, _heartbeat_age=None, _heartbeat_enabled=None, _heartbeat_interval=None, _killed=None, _last_heartbeat=None, _last_output=None, _last_reasoning=None, _last_tool_call=None, _line_queue=None, _line_queue_lock=None, _log_tail=None, _now=None, _parsed=None, _parsed_count=None, _proc_alive=None, _progress_snapshot=None, _progress_window=None, _raw_count=None, _reader_done=None, _reader_thread=None, _reader_total=None, _record_error=None, _serve_proc=None, _silence_reason=None, _silent_before_hb=None, _silent_extend_cap=None, _silent_extend_total=None, _silent_window=None, _snapshot_text=None, _stderr_reader=None, _stderr_tail=None, _stderr_thread=None, _stdout_reader=None, _terminal_seen=None, _text_count=None, _text_sep=None, _timeout_detail=None, _timeout_tier=None, _timeout_txt=None, _tok=None, _tokens=None, _tool_count=None, _tp=None, _txt=None, _usage_fallback=None, _usage_seen=None, _verdict=None, backend=None, collected_text=None, cwd=None, diagnostics=None, e=None, elapsed_silent=None, env=None, error_events=None, error_frames=None, et=None, label=None, line=None, new_session_id=None, parsed=None, proc=None, raw_line=None, raw_lines=None, step_count=None, threading=None, timeout_error_text=None, **_ro_extra_ns):
+    yield from ()
+    import threading
+    _line_queue = []
+    _line_queue_lock = threading.Lock()
+    _reader_done = False
+
+    def _stdout_reader():
+        nonlocal _reader_done, _reader_total
+        try:
+            for raw_line in iter(proc.stdout.readline, b""):
+                _reader_total += 1
+                with _line_queue_lock:
+                    _line_queue.append(raw_line)
+        except Exception as e:
+            log.warning(f"{label}{backend.name} reader exception: {e}")
+        finally:
+            log.info(f"{label}{backend.name} reader EOF, total_lines={_reader_total}")
+            _reader_done = True
+
+    _reader_thread = threading.Thread(target=_stdout_reader, daemon=True)
+    _reader_thread.start()
+
+    # stderr reader 线程：持续排空 stderr 管道，防止 Windows 管道缓冲区满导致死锁；
+    # 尾采环形缓冲（issue #416）：仅保留末尾 ≥2000 字节，崩溃栈在末尾不丢
+    _stderr_tail = _StderrTailBuffer(_stderr_tail_bytes_for(env))
+    def _stderr_reader():
+        try:
+            for raw_line in iter(proc.stderr.readline, b""):
+                _stderr_tail.append(raw_line.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+    _stderr_thread = threading.Thread(target=_stderr_reader, daemon=True)
+    _stderr_thread.start()
+    # Issue #1982 复审：reader 线程登记进作用域，异常/cancel/requeue 兜底路径
+    # （_close_exec_scope）在 terminate+close 产生 EOF 后统一 join 回收。
+    _track_reader_threads(_reader_thread, _stderr_thread)
+
+    _raw_count = 0
+    _parsed_count = 0
+    while True:
+        with _line_queue_lock:
+            if _line_queue:
+                raw_lines = _line_queue[:]
+                _line_queue.clear()
+            else:
+                raw_lines = []
+        if raw_lines:
+            _last_output = time.time()
+            for raw_line in raw_lines:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                _push_log_tail(_log_tail, line)
+                parsed = backend.parse_output(line)
+                if parsed is None:
+                    _raw_count += 1
+                    # opencode 会话失效错误经 stdout 以 ANSI 原始行输出（非 NDJSON），
+                    # 计入 error_events 使下方 session_missing 检测能命中（重跑无 session）
+                    if "session not found" in line.lower():
+                        _record_error(line)
+                        yield ("raw", _redact(line, _tokens))
+                    continue
+                _parsed_count += 1
+                _terminal_seen = _terminal_seen or parsed.get("terminal", False)
+                if backend.name == "atomcode" and parsed.get("usage_total"):
+                    _usage_fallback = parsed["usage_total"]
+                et = parsed["type"]
+                if et == "step_start":
+                    step_count += 1
+                    if parsed.get("sessionID"):
+                        new_session_id = parsed["sessionID"]
+                    yield ("step_start", f"Step {step_count} started (session: {new_session_id})")
+                elif et == "text":
+                    collected_text.append(parsed["text"])
+                    _text_count += 1
+                    yield ("text", _redact(parsed["text"], _tokens))
+                elif et == "reasoning":
+                    _last_reasoning = time.time()
+                    yield ("reasoning", _redact(parsed["text"], _tokens))
+                elif et == "tool_use":
+                    _tool_count += 1
+                    _last_tool_call = time.time()
+                    # M1 结构化：yield dict（tool/input），供 evaluate 与档案记录使用
+                    yield ("tool_use", {
+                        "tool": parsed.get("tool", ""),
+                        "input": _redact(json.dumps(parsed.get("input", {}), ensure_ascii=False, default=str), _tokens),
+                    })
+                elif et == "step_finish":
+                    if backend.name == "atomcode" and parsed.get("usage"):
+                        _usage_seen = True
+                        yield ("usage", parsed["usage"])
+                    _tok = parsed.get("tokens", "")
+                    yield ("step_finish", f"Step {step_count} done" + (f", tokens={_tok}" if _tok else ""))
+                elif et == "error":
+                    _record_error(parsed)
+                    yield ("error", _redact(parsed["message"], _tokens))
+                elif et in ("tool_finish", "tool_result", "api_call", "api_response", "session"):
+                    # Hermes verbose 模式新事件类型：直接转发 text 字段
+                    _txt = parsed.get("text", "")
+                    if _txt:
+                        yield (et, _redact(_txt, _tokens))
+                    # session 事件提取 sessionID
+                    if et == "session" and parsed.get("sessionID"):
+                        new_session_id = parsed["sessionID"]
+                else:
+                    yield ("other", et)
+        elif _reader_done:
+            log.info(f"{label}{backend.name} loop break on reader EOF: raw={_raw_count} parsed={_parsed_count} total_lines={_reader_total}")
+            break
+        else:
+            _now = time.time()
+            _proc_alive = proc.poll() is None
+            # Issue #5165：结构化心跳（默认 30s）——进程存活期周期上报心跳事件，
+            # 落 task_messages 后服务端 sweep 以「进程存活 / 心跳 / stdout」双轨判活，
+            # 不再把「长命令无 stdout」误判无进展。
+            # 复审：心跳只代表**进程存活**，不得重置 _last_output（真实进展）——
+            # 否则生产窗口 ≥10s 时 elapsed_silent 永不超窗，-9 分支不可达，且心跳
+            # 绕过 _silent_extend_cap 硬上限。心跳仅作为有界续期信号计入 extend_total。
+            _heartbeat_age = (None if not _heartbeat_enabled
+                              else _now - _last_heartbeat)
+            if (_heartbeat_enabled and _proc_alive
+                    and _now - _last_heartbeat >= _heartbeat_interval):
+                _silent_before_hb = _now - _last_output
+                _last_heartbeat = _now
+                _heartbeat_age = 0.0
+                yield ("heartbeat", {
+                    "ts": round(_now, 3),
+                    "silent_sec": round(_silent_before_hb, 3),
+                    "heartbeat_interval": _heartbeat_interval,
+                    "tier": _timeout_tier,
+                    "step_count": step_count,
+                    "tool_count": _tool_count,
+                })
+            elapsed_silent = _now - _last_output
+            if elapsed_silent > _silent_window:
+                # 若 opencode 进程仍存活（长 bash 命令/长思考中，如 pip install），
+                # 不立即判超时——重置静默计时继续等待，避免长命令被误杀（见 #501 修复）。
+                # 但累计延长受硬上限约束（AGENT_SILENT_EXTEND_CAP，默认 3×max_exec_seconds），
+                # 防止进程活着的死循环永久挂起。
+                _cap_exhausted = _silent_extend_total >= _silent_extend_cap
+                if _tp is not None:
+                    _verdict = _tp.silence_verdict(
+                        silent_elapsed=elapsed_silent,
+                        silent_window=_silent_window,
+                        last_heartbeat_age=_heartbeat_age,
+                        heartbeat_interval=(_heartbeat_interval
+                                            if _heartbeat_interval > 0 else None),
+                        process_alive=_proc_alive,
+                        extension_exhausted=_cap_exhausted,
+                        last_tool_call_age=(None if _last_tool_call is None
+                                            else _now - _last_tool_call),
+                        last_reasoning_age=(None if _last_reasoning is None
+                                            else _now - _last_reasoning),
+                        progress_threshold=_progress_window)
+                    _can_extend = bool(_verdict.get("active") and _proc_alive)
+                    _silence_reason = _verdict.get("reason") or ""
+                else:
+                    _can_extend = bool(_proc_alive and not _cap_exhausted)
+                    _silence_reason = ("silence_extend_cap_exhausted"
+                                       if _cap_exhausted else "no_output")
+                if _can_extend:
+                    _silent_extend_total += elapsed_silent
+                    log.info(f"{label}{backend.name} silent {elapsed_silent:.0f}s but process alive, "
+                             f"extending window (long cmd/reasoning, total_extend={_silent_extend_total:.0f}s)")
+                    _last_output = _now
+                    time.sleep(0.1)
+                    continue
+                log.warning(f"{label}{backend.name} no output for {_silent_window:.0f}s"
+                            f"(extend_total={_silent_extend_total:.0f}s, "
+                            f"reason={_silence_reason}), terminating")
+                # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 缺省走 os_adapter.TERM_GRACE_SECONDS 的宽限）
+                # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
+                if not _safe_terminate(proc, f"{label}{backend.name}"):
+                    _record_error(f"{backend.name} terminate failed", synthetic=True)
+                # 收尾窗口内尝试读取 SIGTERM 后 opencode 冲刷的最终输出（避免把已产出的收尾当卡死）
+                _grace_tail = ""
+                try:
+                    proc.stdout.settimeout(3)
+                    while True:
+                        try:
+                            line = proc.stdout.readline()
+                        except Exception:
+                            break
+                        if not line:
+                            break
+                        _grace_tail += line.decode("utf-8", errors="replace")
+                        _last_output = time.time()
+                except Exception:
+                    pass
+                for _gl in _grace_tail.strip().split("\n"):
+                    _gl = _gl.strip()
+                    if not _gl:
+                        continue
+                    _parsed = backend.parse_output(_gl)
+                    if _parsed:
+                        _parsed_count += 1
+                        if backend.name == "atomcode":
+                            _terminal_seen = _terminal_seen or _parsed.get("terminal", False)
+                            if _parsed.get("usage_total"):
+                                _usage_fallback = _parsed["usage_total"]
+                            if _parsed["type"] == "error":
+                                _record_error(_parsed)
+                        if _parsed["type"] == "text":
+                            collected_text.append(_parsed["text"])
+                        elif _parsed["type"] == "tool_use":
+                            pass
+                # 若收尾窗口内收到输出，视为 agent 已收尾（exit 以进程实际状态为准，不再强制 -9）
+                _killed = "-9" if _grace_tail.strip() == "" else "grace"
+                _grace_exit = -9 if not _grace_tail.strip() else (proc.returncode if proc.returncode is not None else -1)
+                if backend.name == "atomcode":
+                    if not _terminal_seen:
+                        _record_error("AtomCode JSONL ended without a terminal event", synthetic=True)
+                    if error_events and _grace_exit == 0:
+                        _grace_exit = 1
+                log.info(f"{label}{backend.name} hang fallback: tail_chars={len(_grace_tail)} outcome={_killed}")
+                # Issue #494：静默超时强杀必须带明确归因（不再只写英文 killed 短语）
+                from src.domains.runtime.agents.failure_attribution import timeout_error_text
+                # Issue #5165：超时收尾带可续跑工作快照（worktree diff / todo / 最后步骤）
+                try:
+                    _progress_snapshot = _tp.build_progress_snapshot(
+                        cwd, _text_sep.join(collected_text), step_count, _tool_count)
+                except Exception as e:  # noqa: BLE001 - 快照降级不阻断超时收尾
+                    _progress_snapshot = None
+                    # 快照缺失会让续跑丢掉已完成的工具工作，降级本身必须可检索。
+                    log.warning(
+                        f"{label}{backend.name} progress snapshot skipped on silent "
+                        f"timeout (cwd={cwd}, tool_count={_tool_count}): {e}")
+                _timeout_detail = (
+                    f"{backend.name} 无输出静默超时被终止"
+                    f"（tier={_timeout_tier}, silent_window={_silent_window:.0f}s, "
+                    f"heartbeat={_heartbeat_interval:.0f}s）")
+                if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
+                    yield ("usage", _usage_fallback)
+                _timeout_txt = (timeout_error_text(
+                    _silent_window, _timeout_detail)
+                    if _grace_tail.strip() == "" else "")
+                # #6791：静默强杀只带 collected_text 时 result 只剩开头片段；
+                # 把可续跑进度快照并入终态文本，保证判死事件 result 含完整/结构化终态。
+                _done_text = _text_sep.join(collected_text)
+                try:
+                    _snapshot_text = _tp.render_progress_snapshot_text(
+                        _progress_snapshot) if _tp is not None else ""
+                except Exception:
+                    _snapshot_text = ""
+                if _snapshot_text and _snapshot_text not in _done_text:
+                    _done_text = (f"{_done_text}\n{_snapshot_text}"
+                                  if _done_text.strip() else _snapshot_text)
+                yield ("done", {
+                    "exit_code": _grace_exit,
+                    "text": _redact(_done_text, _tokens),
+                    "oc_session_id": new_session_id,
+                    "errors": error_events + ([_timeout_txt] if _timeout_txt else []),
+                    # Issue #5281：turn/stream 级 error 帧单列上报，收口按一手证据
+                    # 写 failure_info.message（与合成/超时条目分开，避免证据被稀释）。
+                    "error_frames": list(error_frames),
+                    # 超时文案是本仓合成诊断，不并入一手错误帧。
+                    "diagnostics": list(diagnostics) + (
+                        [{"message": _timeout_txt, "synthetic": True}]
+                        if _timeout_txt else []),
+                    "stderr": _redact(_stderr_tail.text(), _tokens),
+                    "backend": backend.name, "parsed_count": _parsed_count,
+                    "text_count": _text_count, "tool_count": _tool_count,
+                    "progress_snapshot": _progress_snapshot,
+                    "timeout_tier": _timeout_tier,
+                })
+                _untrack_proc(proc)
+                # codearts 方案E2: 超时也要杀 serve
+                if _serve_proc and _serve_proc.poll() is None:
+                    try:
+                        if hasattr(os, "getpgid"):
+                            os.killpg(os.getpgid(_serve_proc.pid), signal.SIGTERM)
+                        else:
+                            _serve_proc.terminate()
+                        _serve_proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            if hasattr(os, "getpgid"):
+                                os.killpg(os.getpgid(_serve_proc.pid), signal.SIGKILL)
+                            else:
+                                _serve_proc.kill()
+                        except Exception: _serve_proc.kill()
+                _ctx["_halt"] = True
+                _ctx.update(_ro_snap(locals()))
+                return
+            time.sleep(0.1)
+
+    _ctx.update(_ro_snap(locals()))
+
+def _run_once_terminal(_ctx, _completion_self_report=None, _diag=None, _exit_attr=None, _exit_code=None, _final_errors=None, _log_tail=None, _parsed_count=None, _pgid=None, _progress_snapshot=None, _reader_thread=None, _reader_total=None, _record_error=None, _run_started_at=None, _serve_proc=None, _stderr_tail=None, _stderr_thread=None, _terminal_seen=None, _termination_attr=None, _text_count=None, _text_sep=None, _tokens=None, _tool_count=None, _tp=None, _usage_fallback=None, _usage_seen=None, backend=None, build_termination_attribution=None, collected_text=None, cwd=None, diagnostics=None, e=None, error_events=None, error_frames=None, full_text=None, label=None, line=None, new_session_id=None, parsed=None, proc=None, process_exit_attribution=None, stderr_output=None, stdout_remainder=None, step_count=None, text=None, **_ro_extra_ns):
+    yield from ()
+    try:
+        proc.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        log.warning(f"{label}{backend.name} did not exit after stdout EOF, terminating")
+        if not _safe_terminate(proc, f"{label}{backend.name}"):
+            _record_error(f"{backend.name} terminate failed", synthetic=True)
+        _reader_thread.join(timeout=5)
+        # Issue #1982 复审：terminate+close 已产生 EOF，stderr reader 同步 join 回收
+        _stderr_thread.join(timeout=2)
+        _untrack_proc(proc)
+        # codearts 方案E2: 超时也要杀 serve
+        if _serve_proc and _serve_proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(_serve_proc.pid), signal.SIGTERM)
+                _serve_proc.wait(timeout=3)
+            except Exception:
+                try: os.killpg(os.getpgid(_serve_proc.pid), signal.SIGKILL)
+                except Exception: _serve_proc.kill()
+        yield ("done", {
+            "exit_code": -1, "text": "", "oc_session_id": new_session_id,
+            "errors": [f"{backend.name} timed out"], "stderr": "",
+            # Issue #5281：进程超时无引擎 error 帧可采 → 收口走 process_exit 兜底口径。
+            "error_frames": [],
+            "diagnostics": [{"message": f"{backend.name} timed out",
+                             "synthetic": True}],
+        })
+        _ctx["_halt"] = True
+        _ctx.update(_ro_snap(locals()))
+        return
+    _reader_thread.join(timeout=5)
+    # Issue #1982 复审：正常结束路径 stdout 已 EOF，stderr reader 同步 join 回收
+    _stderr_thread.join(timeout=2)
+
+    stdout_remainder = ""
+    try:
+        stdout_remainder = proc.stdout.read().decode("utf-8", errors="replace")
+    except Exception:
+        pass
+
+    if stdout_remainder:
+        for line in stdout_remainder.strip().split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            parsed = backend.parse_output(line)
+            if parsed and backend.name == "atomcode":
+                _terminal_seen = _terminal_seen or parsed.get("terminal", False)
+                if parsed.get("usage_total"):
+                    _usage_fallback = parsed["usage_total"]
+                if parsed["type"] == "error":
+                    _record_error(parsed)
+                elif parsed["type"] == "step_start" and parsed.get("sessionID"):
+                    new_session_id = parsed["sessionID"]
+                elif parsed.get("usage"):
+                    yield ("usage", parsed["usage"])
+            if parsed and parsed["type"] == "text":
+                collected_text.append(parsed["text"])
+
+    full_text = _text_sep.join(collected_text)
+    # issue #416：stderr 尾巴（末尾 ≥2000B，崩溃栈在末尾），不再保头 500B
+    stderr_output = _stderr_tail.text()
+
+    log.info(f"{label}{backend.name} done: exit={proc.returncode} text_len={len(full_text)} stderr={stderr_log_excerpt(stderr_output)!r}")
+    _untrack_proc(proc)
+
+    # codearts 方案E2: 杀掉 per-task codearts serve 子进程，释放内存
+    if _serve_proc and _serve_proc.poll() is None:
+        try:
+            _pgid = os.getpgid(_serve_proc.pid)
+            os.killpg(_pgid, signal.SIGTERM)
+            _serve_proc.wait(timeout=5)
+        except Exception:
+            try:
+                _pgid = os.getpgid(_serve_proc.pid)
+                os.killpg(_pgid, signal.SIGKILL)
+            except Exception:
+                _serve_proc.kill()
+        log.info(f"{label}codearts serve (pid={_serve_proc.pid}) killed, RSS released")
+
+    # hermes iso-home 临时目录清理已随隔离块删除（P0b 死代码清理，同上）。
+
+    # ── 异常退出遗言补采（issue #317）──
+    # exit!=0 且 stderr 为空 = 引擎"无遗言"死亡：补采 stdout 尾部进 errors；
+    # returncode==-9（外部 SIGKILL，非本 executor 超时杀——那条路径已自带 done）
+    # 结合系统日志启发式判定 OOM。
+    _exit_code = proc.returncode
+    _final_errors = list(error_events)
+    # 只有正向非零退出可被完成证据覆盖。负数退出是信号终止，其终态归属由
+    # termination_redispatch 专链按归因判定；此处不抑制其诊断（OOM/SIGKILL/尾部），
+    # 保证失败归因不被清空。
+    _completion_self_report = bool(
+        _exit_code > 0 and not error_frames
+        and _has_completion_self_report(full_text, _runtime_agent_type(label)))
+
+    def _diag(text: str) -> None:
+        """合成诊断：进展示 errors 与结构化 diagnostics。"""
+        _final_errors.append(text)
+        diagnostics.append({"message": text, "synthetic": True})
+
+    if backend.name == "atomcode":
+        if not _terminal_seen:
+            _diag("AtomCode JSONL ended without a terminal event")
+        if _final_errors and _exit_code == 0:
+            _exit_code = 1
+    # Issue #494：超时类死亡显式归因——returncode=124（timeout 命令）/ -15（SIGTERM）
+    # 时 stderr 常为空，尾采拿不到原因，直接构造「执行超时」文案进 errors。
+    if not _completion_self_report:
+        from src.domains.runtime.agents.failure_attribution import process_exit_attribution
+        _exit_attr = process_exit_attribution(_exit_code)
+        if _exit_attr:
+            _diag(_exit_attr)
+        # issue #416（E7）：进程退出码非 0 且无文本 → errors 写明 `<引擎> exited rc=N`，
+        # 不再让失败任务 errors 为空（旧形态：exit_code=-1、errors 空、stderr 截断）
+        if _exit_code != 0 and not full_text.strip():
+            _diag(f"{backend.name} exited rc={_exit_code}")
+        if _exit_code != 0:
+            if _exit_code == -9:
+                if _oom_kill_evidence():
+                    _diag(
+                        "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
+                else:
+                    _diag(
+                        "killed by SIGKILL (no oom-killer evidence in system logs)")
+            if not stderr_output.strip() and _log_tail:
+                _diag(
+                    "agent_logs tail (last 50 lines/4KB):\n"
+                    + _redact("\n".join(_log_tail), _tokens))
+                log.warning(f"{label}{backend.name} abnormal exit={_exit_code} with empty stderr, "
+                            f"supplemented errors from stdout tail ({len(_log_tail)} lines)")
+            # prompt 被 CLI 当成选项时 stderr 只剩 usage，argv 是唯一现场。
+            _diag(f"{backend.name} argv: {_argv_evidence(_ctx.get('_cmd') or (), _ctx.get('prompt') or '', _tokens)}")
+    if _completion_self_report:
+        # 自述已给出完成结论且无一手错误帧：合成诊断（rc/OOM/尾部）不成立，
+        # 清空以免与完成证据冲突。
+        _final_errors = []
+        diagnostics.clear()
+
+    if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
+        yield ("usage", _usage_fallback)
+    # Issue #6445：provider 空内容整轮失败（如 atomcode ProviderError exit=1）
+    # 也要带出已完成工作快照，checkpoint 续跑时保留 tool_count，避免整单丢弃。
+    _progress_snapshot = None
+    if _tp is None:
+        log.debug(f"{label}{backend.name} progress tracker unavailable; "
+                  f"failure exit={_exit_code} carries no resumable snapshot")
+    else:
+        try:
+            _progress_snapshot = _tp.build_progress_snapshot(
+                cwd, _text_sep.join(collected_text), step_count, _tool_count)
+        except Exception as e:  # noqa: BLE001 - 快照降级不阻断收口
+            # 失败收口丢弃已完成工具进度会改变恢复结果，降级本身必须可检索。
+            log.warning(
+                f"{label}{backend.name} progress snapshot skipped on failure "
+                f"exit={_exit_code} (cwd={cwd}, tool_count={_tool_count}): {e}")
+    _termination_attr = None
+    if isinstance(_exit_code, int) and _exit_code < 0:
+        from src.domains.runtime.agents.termination_attribution import (
+            build_termination_attribution)
+        _termination_attr = build_termination_attribution(
+            _exit_code,
+            had_output=bool(full_text.strip()),
+            elapsed_seconds=time.time() - _run_started_at)
+        log.info(f"{label}{backend.name} termination attribution: "
+                 f"signal={_termination_attr.get('termination_signal')} "
+                 f"source={_termination_attr.get('termination_source')}")
+
+    yield ("done", {
+        "exit_code": _exit_code, "text": _redact(full_text, _tokens),
+        "oc_session_id": new_session_id,
+        "errors": _final_errors, "stderr": _redact(stderr_output, _tokens),
+        "progress_snapshot": _progress_snapshot,
+        # Issue #5281：turn/stream 级 error 帧（引擎 JSONL 解析产出）单列上报，
+        # 收口据此写 failure_info.message，优先于任务自述进度叙述。
+        "error_frames": list(error_frames),
+        # 本仓合成的诊断条目与一手错误帧分列，收口不把诊断当一手失败证据。
+        "diagnostics": list(diagnostics),
+        # Issue #6696：信号终止归因随 done 上报，收口据此判定是否可恢复重派。
+        "termination_attribution": _termination_attr,
+        "backend": backend.name, "reader_total": _reader_total, "parsed_count": _parsed_count,
+        "text_count": _text_count, "tool_count": _tool_count,
+    })
+    _ctx.update(_ro_snap(locals()))
+
+def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None):
+    _ctx = {}
+    _ctx.update(_ro_snap(locals()))
+    for _seg in (_run_once_env, _run_once_start, _run_once_stream,
+                 _run_once_stream_2, _run_once_terminal):
+        yield from _seg(_ctx, **_ctx)
+        if _ctx.pop("_halt", False):
+            return
+
+
+
+
 def stream_opencode(prompt, cwd, oc_session_id, event_type="", bot_token="", agent_name=""):
     """向后兼容包装器，默认使用 opencode 后端。"""
     yield from stream_agent(prompt, cwd, oc_session_id, event_type, backend_name="opencode", bot_token=bot_token, agent_name=agent_name)
@@ -2927,6 +3128,7 @@ from src.domains.runtime.agents.sandbox.types import (
     CommandResult as _CommandResult,
     ExecHandle as _ExecHandleProtocol,
     UnsupportedCapability as _UnsupportedCapability,
+    Capability as _Capability,
 )
 
 
@@ -3351,6 +3553,25 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
         except Exception:
             cwd = "/tmp"
 
+    # Issue #6889：仓库自声明的 E2E/前端验收 env——云沙箱的仓在箱内，宿主侧只能经
+    # 沙箱文件接口读；合并进 proc_env 后随 ACP 放行清单与 run_command env 下发给
+    # agent 及其拉起的 webServer 子进程。声明文件可选，缺文件按无声明处理。
+    def _read_declaration(path: str) -> str:
+        exists = getattr(sandbox, "file_exists", None)
+        if callable(exists):
+            try:
+                if not exists(path):
+                    return ""
+            except Exception as _exists_err:  # noqa: BLE001 - 探存在失败则直接尝试读
+                log.debug(f"{label}declaration exists probe failed: {_exists_err}")
+        return sandbox.read_file(path)
+
+    try:
+        from src.domains.runtime.engine.task_env_declaration import apply_declared_env
+        apply_declared_env(proc_env, cwd, label=label, read_text=_read_declaration)
+    except Exception as _declared_err:
+        log.warning(f"{label}repo declared env skipped: {_declared_err}")
+
     # 构建 agent 命令——职责下沉到 backend（build_remote_invocation）
     # opencode/codearts: 命令行传 prompt，无 stdin
     # hermes ACP: 命令行只传 hermes acp，stdin 传 JSON-RPC
@@ -3520,6 +3741,10 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
     # PTY 分派——isinstance 检查能力，零引擎名 if-else
     # PTYAware 引擎声明 wrapper 文件名 + 公共模块依赖 + stdin_payload 需求 + env 注入
+    from src.domains.runtime.agents.sandbox import wrapper_identity as _wid
+    _identity_expected = None
+    _identity_reported = None
+    _identity_errors: list[str] = []
     _use_pty = (
         sandbox.supports_pty()
         and isinstance(backend, PTYAware)
@@ -3555,6 +3780,8 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 except Exception as _e:
                     log.error(f"{label}failed to read _ndjson_common.py: {_e}")
                     raise RuntimeError(f"_ndjson_common.py not found: {_e}")
+                _identity_expected = _wid.expected_identity(
+                    _wrapper_name, _wrapper_code, _common_code)
 
             # 2. 传 prompt 和 cwd 给 wrapper（通过环境变量，避免 argv 长度限制 + shell 转义）
             _safe_env["GRAPE_TASK_PROMPT"] = prompt
@@ -3593,6 +3820,20 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             })
             return
     else:
+        # commands.run 的 stdin 是空实现：prompt 交到这里就丢了，引擎随后以
+        # 「没有 message」的 CLI usage 文本 exit=1，与 wrapper 版本问题无法区分。
+        if stdin_payload and _Capability.INTERACTIVE_STDIN not in sandbox.capabilities:
+            _provider = getattr(sandbox, "provider_name", "") or "cloud sandbox"
+            _msg = (f"prompt delivery failed: {_provider} command channel has no stdin "
+                    f"({_Capability.INTERACTIVE_STDIN.value} absent), "
+                    f"{backend.name} prompt dropped before engine start")
+            log.error(f"{label}{_msg}")
+            yield ("done", {
+                "exit_code": -1, "text": "", "oc_session_id": session_id,
+                "errors": [_msg], "stderr": "",
+                "sandbox_id": getattr(sandbox, "_sandbox_id", ""),
+            })
+            return
         try:
             handle = sandbox.run_command(
                 cmd_str,
@@ -3602,14 +3843,16 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 background=True,
                 timeout=max_exec_seconds,
             )
-            # 非 PTY 路径：如果有 stdin_payload 且 handle 支持 send_stdin
-            if stdin_payload and hasattr(handle, 'send_stdin'):
+            # 非 PTY 路径：stdin 交付判据只有上面那一处能力位声明；handle 缺
+            # send_stdin 即契约缺失，异常由本函数的错误通道报出，不按属性探测放行。
+            if stdin_payload:
                 handle.send_stdin(stdin_payload)
-                if hasattr(handle, 'close_stdin'):
-                    try:
-                        handle.close_stdin()
-                    except Exception:
-                        pass  # DevBox CloseStdin 可能返回 500（file already closed），不影响功能
+                try:
+                    handle.close_stdin()
+                except Exception:
+                    # 关闭是收尾而非交付判据：DevBox CloseStdin 可能报 500
+                    # （file already closed），不影响已交付的正文。
+                    pass
         except Exception as e:
             log.error(f"{label}cloud sandbox run_command failed: {e}")
             # BUG-B 修复：不调 sandbox.__exit__——让 cloud_worker finally 统一处理 kill + exit
@@ -3792,6 +4035,19 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     yield ("step_start", item.get("sessionID", ""))
                 elif evt_type == "step_finish":
                     yield ("step_finish", item.get("tokens", 0))
+                elif evt_type == _wid.IDENTITY_EVENT:
+                    # 启动自检：沙箱实际执行的 wrapper 与公共模块是不是本次写入的那份。
+                    # 期望指纹只在本次写了这两份正文时才有，没有期望值就不判。
+                    _identity_reported = item
+                    if _identity_expected is not None:
+                        _problem = _wid.mismatch(backend.name, _identity_expected, item)
+                        if _problem:
+                            log.error(f"{label}{_problem}")
+                            _identity_errors.append(_problem)
+                        else:
+                            log.info(f"{label}wrapper identity verified: wrapper="
+                                     f"{item.get('wrapper_digest')} "
+                                     f"common={item.get('common_digest')}")
                 elif evt_type == "done":
                     # wrapper 输出的最终结果——提取 exit_code/session_id
                     _pty_done_extracted = True
@@ -3799,6 +4055,13 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     _done_stop = item.get("stop_reason", "")
                     _done_sid = item.get("session_id", "")
                     _done_errors = item.get("errors", [])
+                    if _identity_expected is not None and _identity_reported is None:
+                        # 未上报身份 = 沙箱执行的是不认识该协议的旧版 wrapper：
+                        # worker 发布未覆盖本次修法，任务才会以 usage 文本失败。
+                        _problem = _wid.mismatch(backend.name, _identity_expected, None)
+                        log.error(f"{label}{_problem}")
+                        _identity_errors.append(_problem)
+                    _evidence_fields = _done_evidence(_done_errors, _identity_errors)
                     # 如果有 collected_text，用 collected_text 作为 final_text
                     final_text = _redact_text("".join(collected_text))
                     _refresh_stop.set()
@@ -3810,7 +4073,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                         "exit_code": _done_exit,
                         "text": final_text,
                         "oc_session_id": _done_sid or session_id,
-                        "errors": _done_errors,
+                        **_evidence_fields,
                         "stderr": "",
                         "sandbox_id": _sandbox_id,
                     })
@@ -3951,10 +4214,10 @@ _dispatch_execution = dispatch_execution
 async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
                                    session_id="", label="", max_exec_seconds=600,
                                    use_session_id=""):
-    """异步桥接：在线程池中消费 dispatch_execution 同步生成器，逐事件 yield。
+    """异步桥接：后台线程跑 dispatch_execution 同步生成器，事件经队列回到事件循环。
 
-    和 agent.py 的 _stream_runtime_async 同理——同步生成器的 readline() 阻塞
-    移到后台线程，事件循环持续调度 claim/heartbeat。
+    同步生成器的 readline() 阻塞移到后台线程，事件循环持续调度 claim/heartbeat；
+    消费端 await 队列，任务取消即传播到本生成器，不靠超时轮询。
 
     Args:
         sandbox: 已 __enter__ 的 CloudSandbox 实例
@@ -3969,11 +4232,23 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
     Yields:
         tuple[str, Any]: 事件类型 + 数据
     """
-    import queue as _queue
-    import threading as _threading
     import asyncio
-    q: _queue.Queue = _queue.Queue(maxsize=256)
+    import threading as _threading
+
+    class _ProducerClosed(Exception):
+        """消费端已退出，生产者不必再投递事件。"""
+
+    _loop = asyncio.get_running_loop()
+    # 生产者线程 → 事件循环的事件桥。put 经 run_coroutine_threadsafe 阻塞回压，消费端
+    # await 队列即可随任务取消，不占默认线程池、也无超时节律可轮询。
+    q: "asyncio.Queue" = asyncio.Queue(maxsize=256)
     sentinel = object()
+    _closed = _threading.Event()
+
+    def _put(item) -> None:
+        if _closed.is_set():
+            raise _ProducerClosed
+        asyncio.run_coroutine_threadsafe(q.put(item), _loop).result(timeout=30)
 
     def _produce():
         try:
@@ -3983,21 +4258,31 @@ async def dispatch_execution_async(sandbox, backend, prompt, cwd, proc_env,
                 max_exec_seconds=max_exec_seconds,
                 use_session_id=use_session_id,
             ):
-                q.put(evt, timeout=30)  # 阻塞 put，30s 超时（不 busy-wait）
+                _put(evt)
+        except _ProducerClosed:
+            pass
         except Exception as e:
             log.warning(f"dispatch_execution producer error: {e}")
-            q.put(("error", str(e)))
+            try:
+                _put(("error", str(e)))
+            except Exception:
+                pass
         finally:
-            q.put(sentinel)
+            try:
+                _put(sentinel)
+            except Exception:
+                pass
 
     _t = _threading.Thread(target=_produce, daemon=True)
     _t.start()
-    while True:
-        try:
-            evt = q.get_nowait()
-        except _queue.Empty:
-            await asyncio.sleep(0.05)  # 50ms 轮询
-            continue
-        if evt is sentinel:
-            break
-        yield evt
+    try:
+        while True:
+            evt = await q.get()
+            if evt is sentinel:
+                break
+            yield evt
+    finally:
+        # 消费端提前退出：排空队列，唤醒阻塞在回压 put 上的生产者，下一条事件即退出。
+        _closed.set()
+        while not q.empty():
+            q.get_nowait()

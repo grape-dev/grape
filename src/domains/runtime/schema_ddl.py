@@ -909,3 +909,42 @@ CREATE TABLE IF NOT EXISTS grape_t_task_commit_bindings (
     updated_at   VARCHAR(64)  DEFAULT ''
 )
 """
+
+# Issue #6789：PR 订阅失败「处置登记」表。
+# 只记录负责人对**某一条失败事件**的处置，不重写 events.status——原任务仍为 failed，
+# 失败统计保持真实；看板是否移出「失败待处置」由该 PR 是否仍有未处置失败事件决定。
+# 幂等键 (repo_key, pr_number, event_seq, actor)：同一负责人重复登记同一条失败只落一行。
+_PR_FAILURE_DISPOSITION_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_failure_disposition (
+    id         VARCHAR(64) PRIMARY KEY,
+    repo_key   VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number  BIGINT       NOT NULL DEFAULT 0,
+    event_seq  BIGINT       NOT NULL DEFAULT 0,
+    scene_id   VARCHAR(255) NOT NULL DEFAULT '',
+    action     VARCHAR(64)  NOT NULL DEFAULT '',
+    reason     TEXT         NOT NULL DEFAULT '',
+    evidence   TEXT         NOT NULL DEFAULT '',
+    actor      VARCHAR(128) NOT NULL DEFAULT '',
+    created_at VARCHAR(64)  NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (repo_key, pr_number, event_seq, actor)
+)
+"""
+
+# Issue #6789：介入建单票据表。
+# 「介入解决」选择补验/排查等动作需要建单时，按 (repo_key, pr_number, event_seq) 唯一
+# 复用已有介入单，重复点击/重试不重复建单；issue_number 指向实际创建的需求。
+# 与处置登记分表：建单幂等键是事件维度（谁点都一样），处置幂等键含处置人。
+_PR_INTERVENTION_TICKET_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
+    id           VARCHAR(64) PRIMARY KEY,
+    repo_key     VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number    BIGINT       NOT NULL DEFAULT 0,
+    event_seq    BIGINT       NOT NULL DEFAULT 0,
+    scene_id     VARCHAR(255) NOT NULL DEFAULT '',
+    action       VARCHAR(64)  NOT NULL DEFAULT '',
+    issue_number VARCHAR(64)  NOT NULL DEFAULT '',
+    actor        VARCHAR(128) NOT NULL DEFAULT '',
+    created_at   VARCHAR(64)  NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (repo_key, pr_number, event_seq)
+)
+"""

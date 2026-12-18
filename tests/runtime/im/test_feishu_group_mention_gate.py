@@ -201,8 +201,8 @@ def _drive(frames):
         ch = FeishuChannel(
             cfg, sender=object(),
             ws_connect=lambda url, **kw: _FakeWs(frames),
-            seen_loader=lambda app_id: set(),   # don't touch the real dedup store
-            seen_persist=lambda *a, **k: None,
+            seen_check=lambda app_id, mid: True,   # don't touch the real dedup store
+            seen_flush=lambda *a, **k: 0,
             seen_cleanup=lambda *a, **k: None,
             bot_info_fetcher=lambda a, s: asyncio.sleep(0, result=(BOT_OPEN_ID, "")),
         )

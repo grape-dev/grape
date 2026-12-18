@@ -21,7 +21,7 @@ from fastapi import HTTPException
 
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
-from src.kernel.repo_key import from_repo_key, parse_repo_key, to_repo_key
+from src.kernel.repo_key import from_repo_key, parse_repo_key, repo_key_casefold, to_repo_key
 from src.kernel.session_manager import db, db_lock
 # Issue #4412（QA 第二轮）：任务终态词汇单源（含 blocked）——mgmt 侧子任务
 # task_terminal 判定不再留字面量副本，blocked 子任务终态不漏认。
@@ -183,13 +183,29 @@ def _target_done_when(t: dict) -> str:
     return raw if raw in DONE_WHEN_CHOICES else DONE_WHEN_ISSUE_DONE
 
 
+_SRE_FAILED_STATES = ("failed", "cancelled")
+
+
+def _sre_failure_note(status: str) -> str:
+    """SRE 节点失败的展示码；只做展示，不参与收口判定。
+
+    返回 ``sre_failed:<state>``（稳定码），文案由前端按当前语言映射：此处回显
+    中文句子会让同一份 target.error 在英文界面里恒为中文。
+    """
+    state = str(status or "").strip().lower()
+    if state in _SRE_FAILED_STATES:
+        return f"sre_failed:{state}"
+    return ""
+
+
 def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
                          task_status: str, merged: bool,
                          sre_skipped: bool = False,
                          task_agent_type: str = "",
                          pr_number: int = 0,
                          timeout: bool = False,
-                         qa_completed: bool = False) -> tuple[str, str]:
+                         qa_completed: bool = False,
+                         sre_status: str = "") -> tuple[str, str]:
     """按 done_when + 证据把子任务状态归一到 target 结果。
 
     返回 ``(status, error)``；status 为空串表示仍在途。纯函数，便于单测与回归。
@@ -235,14 +251,15 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
         return "failed", "timeout: 超过单目标最长执行时间"
     if sre_skipped:
         # QA 已交棒给 SRE：SRE 成败不阻塞父收口
+        sre_note = _sre_failure_note(sre_status)
         if stage in ("sre", "deploy"):
-            return "completed", ""
+            return "completed", sre_note
         # 最新任务可能已是 SRE；QA 完成证据不能只看 latest（否则 SRE 先跑就永不收口）
         if qa_completed:
-            return "completed", ""
+            return "completed", sre_note
         if task_agent_type == "qa":
             if task_status == "completed":
-                return "completed", ""
+                return "completed", sre_note
             if task_status in ("queued", "running", "started", "active"):
                 return "", ""
             # QA failed/cancelled：交人工，不伪装成功
@@ -576,7 +593,7 @@ def get_dispatch_snapshot(dispatch_id: str) -> dict:
 
 
 def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
-                    org_issue_number: str = "") -> dict:
+                    org_issue_number: str = "", org_repo_key: str = "") -> dict:
     limit = max(1, min(int(limit or 50), 200))
     offset = max(0, int(offset or 0))
     where = "org_id=?"
@@ -584,6 +601,13 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
     if str(org_issue_number or "").strip():
         where += " AND org_issue_number=?"
         params.append(str(org_issue_number).strip())
+    # 需求详情按「当前仓库 + 当前 issue」双键定位批次：同一组织下不同关联仓库
+    # 常有相同的 issue_number，只按编号查会把别仓批次串到本仓需求上。
+    # 比较走 repo_key_casefold（与仓库判定的同一口径），精确串匹配会让大小写/前缀
+    # 写法差异过滤成 0 条，把有效批次静默显示成「暂无派发记录」。
+    if str(org_repo_key or "").strip():
+        where += " AND LOWER(org_repo_key)=?"
+        params.append(repo_key_casefold(str(org_repo_key).strip()))
     with db_lock:
         c = db.cursor()
         c.execute(f"SELECT COUNT(*) FROM grape_t_org_dispatch WHERE {where}", tuple(params))
@@ -770,83 +794,6 @@ def _child_description(org_repo_key: str, org_issue_number, org_title: str,
     return "\n".join(lines)
 
 
-def _terminal_dispatches_pending_aggregate(c, limit: int = 200) -> list[int]:
-    """终态批次中尚未完成聚合触发的 dispatch id（幂等键 dispatch_id+terminal_status）。
-
-    除「从未抢占」外，也纳入「已抢占但事件 seq 仍为 0」的台账行：进程若在
-    收口/触发之间中断，下一次 sweep 可续做；重复执行仍由事件幂等键与评论
-    flag 去重。聚合评论实际发送失败（``comment:`` 前缀 error）的行也纳入补发，
-    避免组织 Issue 状态已归一但永久缺聚合评论。
-    """
-    placeholders = ",".join("?" * len(DISPATCH_TERMINAL))
-    c.execute(
-        "SELECT d.id FROM grape_t_org_dispatch d "
-        "LEFT JOIN grape_t_org_dispatch_aggregate a "
-        "  ON a.dispatch_id=d.id AND a.terminal_status=d.status "
-        f"WHERE d.status IN ({placeholders}) "
-        "AND (a.id IS NULL OR a.seq=0 "
-        "     OR (a.comment_posted=0 AND a.error LIKE 'comment:%')) "
-        "LIMIT ?",
-        (*DISPATCH_TERMINAL, max(1, int(limit))),
-    )
-    return [str(r[0] or "") for r in c.fetchall()]
-
-
-def _claim_terminal_aggregate(dispatch_id: str, terminal_status: str) -> bool:
-    """抢占 (dispatch_id, terminal_status) 幂等键；唯一索引保证只成功一次。
-
-    已存在但 ``seq=0``（抢占后进程中断，事件尚未落库）时允许续做：事件本身
-    仍受 ``org_agg:<dispatch_id>:<status>`` 幂等键保护，评论受 comment_posted
-    flag 保护，因此重复进入不会产生第二条事件/评论。聚合评论发送失败
-    （``comment:`` 前缀 error）时同样允许续做，只补评论、事件撞幂等键去重。
-    """
-    with db_lock:
-        c = db.cursor()
-        try:
-            c.execute(
-                "INSERT OR IGNORE INTO grape_t_org_dispatch_aggregate "
-                "(id, dispatch_id, terminal_status, status) VALUES (?,?,?,'pending')",
-                (uuid.uuid4().hex, str(dispatch_id), str(terminal_status)),
-            )
-            claimed = c.rowcount == 1
-            if not claimed:
-                row = c.execute(
-                    "SELECT seq, comment_posted, error FROM grape_t_org_dispatch_aggregate "
-                    "WHERE dispatch_id=? AND terminal_status=?",
-                    (str(dispatch_id), str(terminal_status)),
-                ).fetchone()
-                claimed = bool(row) and (
-                    int(row[0] or 0) <= 0
-                    or (int(row[1] or 0) == 0
-                        and str(row[2] or "").startswith("comment:"))
-                )
-            db.commit()
-        except Exception as exc:
-            db.rollback()
-            log.warning(f"org-dispatch: claim aggregate failed dispatch={dispatch_id} "
-                        f"status={terminal_status}: {exc}")
-            return False
-    return claimed
-
-
-def _update_aggregate_record(dispatch_id: str, terminal_status: str, **fields) -> None:
-    if not fields:
-        return
-    cols = ", ".join(f"{k}=?" for k in fields)
-    values = list(fields.values()) + [str(dispatch_id), str(terminal_status)]
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                f"UPDATE grape_t_org_dispatch_aggregate SET {cols}, updated_at=datetime('now') "
-                "WHERE dispatch_id=? AND terminal_status=?",
-                tuple(values),
-            )
-            db.commit()
-    except Exception as exc:
-        log.warning(f"org-dispatch: update aggregate record failed dispatch={dispatch_id}: {exc}")
-
-
 async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
                               org_title: str = "",
                               description: str, context: dict | str | None,
@@ -860,7 +807,7 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
     import asyncio
     resolved = await asyncio.to_thread(
         _resolve_target_scene_detail, repo_key, requested_scene,
-        user=actor_user, skip_terminal_sre=True,
+        user=actor_user, skip_terminal_sre=False,
         precheck_cache=scene_cache)
     scene_id = str(resolved.get("scene_id") or "")
     sre_skipped = _scene_ends_with_sre(repo_key, scene_id)
@@ -903,8 +850,8 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         "scene_id": scene_id,
         "is_subtask_mode": 0,
         "org_context_snapshot_id": str(snapshot_id or ""),
-        # 预检容忍末尾 SRE（部署由组织级负责），但不再写执行跳过标记：
-        # 子场景 SRE 照常跑；父收口只按 QA 判定（sre_skipped 仅入 target 行）。
+        # 预检放宽末尾 SRE（部署由组织级负责，节点可无引擎绑定），执行不跳过：
+        # 子场景 SRE 照常跑；父收口只按 QA 判定，SRE 成败只做展示。
         "skip_terminal_sre": False,
         "precheck_skip_terminal_sre": bool(sre_skipped),
     }
@@ -1511,6 +1458,24 @@ def _target_timed_out(t: dict, cutoff: str) -> bool:
     return bool(base) and base <= cutoff
 
 
+def _latest_sre_status(repo_key: str, issue_number) -> str:
+    """子 Issue 最近一次 SRE/部署任务状态；SRE 节点由场景决定，两种命名都查。"""
+    number = native_issue_number(issue_number)
+    if not number:
+        return ""
+    for agent_type in ("sre", "deploy"):
+        try:
+            status = runtime_public.latest_agent_task_status(
+                repo_key, f"#{number}", agent_type) or ""
+        except Exception as exc:  # noqa: BLE001 - 读不到按无任务处理
+            log.warning(f"org-dispatch: read sre status failed {repo_key}"
+                        f"#{number}: {exc}")
+            status = ""
+        if status:
+            return status
+    return ""
+
+
 def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
     """单个 target 的跨域证据（issue / 任务 / QA / PR），锁外只读。
 
@@ -1530,6 +1495,7 @@ def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
         "task_agent_type": "",
         "task_seq": 0,
         "qa_done": False,
+        "sre_status": "",
         "merged": False,
         "pr_number": int(t.get("pr_number") or 0),
         "last_progress": "",
@@ -1551,6 +1517,7 @@ def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
         except Exception as exc:
             log.warning(f"org-dispatch: read qa completion failed {repo_key}"
                         f"#{issue_number}: {exc}")
+        ev["sre_status"] = _latest_sre_status(repo_key, issue_number)
     merged, pr_seen = _pr_evidence(repo_key, issue_number, since_seq=attempt_seq)
     ev["merged"] = bool(merged)
     ev["pr_number"] = ev["pr_number"] or int(pr_seen or 0)
@@ -1609,6 +1576,7 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
         "task_seq": task_seq, "pr_number": pr_number,
         "merged": bool(ev["merged"]), "timeout": timed_out,
         "qa_completed": bool(ev["qa_done"]),
+        "sre_status": str(ev.get("sre_status") or ""),
         "a2a_seq": a2a_seq,
         "attempt": int(t.get("attempt_no") or 1), "retry_count": retry_count,
     }
@@ -1658,7 +1626,8 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
         task_status=task_status, merged=bool(ev["merged"]),
         sre_skipped=bool(int(t.get("sre_skipped") or 0)),
         task_agent_type=task_agent_type, pr_number=pr_number,
-        timeout=timed_out, qa_completed=bool(ev["qa_done"]))
+        timeout=timed_out, qa_completed=bool(ev["qa_done"]),
+        sre_status=str(ev.get("sre_status") or ""))
     failure_class = ""
     outcome = ""
     next_attempt_seq = attempt_seq
@@ -1821,6 +1790,18 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
         targets = _get_target_rows(c, dispatch_id)
         cutoff = _target_timeout_cutoff(c)
     recoverable = [t for t in targets if _target_recoverable(t)]
+    # SRE 可能在父需求收口之后才失败：已 completed 且末段 SRE 由场景执行的目标
+    # 补一次 SRE 任务状态检查，失败时把结论回写到需求（状态不变，只刷新展示）。
+    for t in targets:
+        if str(t.get("status") or "") != "completed":
+            continue
+        if not bool(int(t.get("sre_skipped") or 0)):
+            continue
+        sre_state = _latest_sre_status(
+            str(t.get("repo_key") or ""), t.get("child_issue_number"))
+        note = _sre_failure_note(sre_state)
+        if note and note != str(t.get("error") or ""):
+            recoverable.append(t)
     # 批量读：同仓库的子 Issue 一次查询，避免按目标数放大的跨域往返
     numbers_by_repo: dict[str, set] = {}
     for t in recoverable:
@@ -1945,7 +1926,10 @@ def _maybe_trigger_terminal_aggregate(dispatch_id: str, status: str) -> None:
         return
     record = {"status": "pending", "error": ""}
     try:
-        finalized = runtime_public.finalize_org_issue_aggregation(dispatch, targets, status)
+        # 全部目标都已 completed 是确定事实，不需要人工再点一次确认；只有部分
+        # needs_review/failed 时才把组织 Issue 归一到待确认。
+        finalized = runtime_public.finalize_org_issue_aggregation(
+            dispatch, targets, status, auto_finalize=True)
         record["comment_posted"] = 1 if finalized.get("comment_posted") else 0
         record["issue_status"] = str(finalized.get("issue_status") or "")
         action = str(finalized.get("action") or "finalized")

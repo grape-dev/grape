@@ -574,6 +574,13 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         snapshot.update(codearts_tasks_metrics_snapshot())
     except Exception:
         pass
+    # Issue #6887：进程 orphan 巡检最近一轮计数（removed/kept/escalated/failed）。
+    # 回收是 per-host 行为，只能靠 per-host 序列定位；同 #5370 走心跳落库。
+    try:
+        from src.domains.runtime.engine.cleanup import proc_orphan_metrics_snapshot
+        snapshot.update(proc_orphan_metrics_snapshot())
+    except Exception as e:
+        log.debug(f"proc_orphan metrics snapshot skipped: {e}")
     return snapshot
 
 

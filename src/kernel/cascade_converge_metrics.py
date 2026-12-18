@@ -33,16 +33,24 @@ RAW_CURSOR_METRIC = "grape_event_cascade_raw_cursor_total"
 #: 用 Gauge 而非 Counter：巡检每轮重复扫描同一 24h 窗口，Counter 只增不减无法
 #: 表征「修复生效后回落」；存量覆盖写归零即修复生效，持续 >0 说明仍漏路径或未部署。
 SOURCELESS_METRIC = "grape_event_cascade_sourceless_compensation"
+#: 每次成功落库的终态收敛按结论分桶计数。回报成功率 = 非补偿分桶 / 总量，
+#: 补偿行占比 = compensated / 总量，观测面板据此查询，无需再 grep 事件 result。
+REPORT_METRIC = "grape_event_terminal_report_total"
 
-#: 收敛失败原因（枚举）：未知列 / 无可写列 / 其它 DB 错误 / 未知
-FAIL_REASONS = ("unknown_column", "no_writable_columns", "db_error", "unknown")
-#: 失败阶段（枚举）：prepare（算终态/取真实结论）/ update（终态 UPDATE）/ guard（守卫释放）
-FAIL_STAGES = ("prepare", "update", "guard")
+#: 收敛失败原因（枚举）：未知列 / 无可写列 / 锁等待(1205/1213) / 其它 DB 错误 / 未知
+FAIL_REASONS = ("unknown_column", "no_writable_columns", "lock_conflict",
+                "db_error", "unknown")
+#: 失败阶段（枚举）：prepare（算终态/取真实结论）/ update（终态 UPDATE）/ guard（守卫释放）/
+#: cascade_failure_phase（重试耗尽后的 failure_phase 归因写入）
+FAIL_STAGES = ("prepare", "update", "guard", "cascade_failure_phase")
+#: 终态回报结论分桶：真实结论回填 / 无源合成补偿 / 带归因的合成补偿
+REPORT_OUTCOMES = ("backfilled", "compensated", "compensated_attributed")
 #: 裸游标类型标签（枚举）：pymysql 游标类名未知的一律归 other，控制基数
 RAW_CURSOR_TYPES = ("Cursor", "DictCursor", "SSCursor", "SSDictCursor", "other")
 
 _LOCK = threading.Lock()
-#: 已注册的 registry 及其收集器：[{"registry", "failed", "degraded", "raw_cursor", "sourceless"}]
+#: 已注册的 registry 及其收集器：[{"registry", "failed", "degraded", "raw_cursor",
+#: "sourceless", "report"}]
 _INSTALLS: list[dict] = []
 
 
@@ -86,6 +94,12 @@ def install(registry: Any) -> bool:
                     "evidence currently in the release-check window (Issue #6669).",
                     registry=registry,
                 ),
+                "report": Counter(
+                    REPORT_METRIC,
+                    "Event terminal reports by outcome (backfilled/compensated).",
+                    ["outcome"],
+                    registry=registry,
+                ),
             }
         except ValueError:  # pragma: no cover - 同一 registry 重复注册
             return False
@@ -101,6 +115,8 @@ def classify_failure(detail) -> str:
         return "no_writable_columns"
     if "1054" in low or "unknown column" in low or "no such column" in low:
         return "unknown_column"
+    if "1205" in low or "1213" in low or "lock wait timeout" in low or "deadlock" in low:
+        return "lock_conflict"
     if text:
         return "db_error"
     return "unknown"
@@ -190,6 +206,28 @@ def set_sourceless(count: int = 0) -> int:
             except Exception:  # pragma: no cover - prometheus 版本差异
                 pass
     return _n
+
+
+def observe_report(*, backfilled: bool = False, attributed: bool = False) -> str:
+    """记录一次成功落库的终态回报，返回 outcome 标签。
+
+    真实结论回填 → ``backfilled``；合成补偿按是否带归因分 ``compensated`` /
+    ``compensated_attributed``。面板用非补偿分桶 / 全部 = 终态回报成功率，
+    ``compensated*`` / 全部 = 补偿行占比。
+    """
+    if backfilled:
+        label = "backfilled"
+    elif attributed:
+        label = "compensated_attributed"
+    else:
+        label = "compensated"
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["report"].labels(outcome=label).inc()
+            except Exception:  # pragma: no cover - prometheus 版本差异
+                pass
+    return label
 
 
 def reset() -> None:

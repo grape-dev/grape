@@ -149,7 +149,7 @@ v0.2.2 起移除 `grape api` 通用兜底命令（0.3.3 实测 `No such command`
 
 ## 6. 安全与边界
 
-1. **只用系统注入的 token**：`$GRAPE_SESSION_TOKEN`，不得从数据库/配置文件/日志/历史中寻找其他 token。
+1. **凭据只用 grape CLI 三通道**：`GRAPE_AUTH_READY` / `$GRAPE_SESSION_TOKEN` / `$GRAPE_AUTH_FILE`（token 为空≠未认证），不得从数据库/配置文件/日志/历史中寻找其他 token。
 2. **禁止访问 Grape 内部数据**：不得读取 data/、configs/、sessions.db、user_accounts 等。
 3. **403 处理**：API 返回 403 时停止操作，回复用户「需要管理员/维护者权限」。
 4. **token 不落盘**：`grape git` 进程内注入凭据，不写入 git config；其他命令通过 header 传递。

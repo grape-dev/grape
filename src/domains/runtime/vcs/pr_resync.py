@@ -161,8 +161,21 @@ def push_requires_pr_resync(payload: dict, recorded_head_sha: str) -> bool:
     return recorded != after
 
 
+# ``head_sync_fields`` / ``apply_head_sync`` 的 ``tip_source`` 取值：
+# ``"push"``（push 事件记录的权威 tip）、``"cache"``（读侧缓存快照，非实时远端读取）、
+# ``"branch"``/``"branches"``/``"commits"``（实时 provider 读取）。除 ``"cache"`` 外的
+# 取值都证明 sha 来自当前远端分支 tip；缓存快照可能整体落后分支，故标
+# ``provider_snapshot_stale``，不覆盖记录值 head.sha。
+SNAPSHOT_TIP_SOURCE = "cache"
+HEAD_SHA_SOURCE_REMOTE_TIP = "remote_branch_tip"
+HEAD_SHA_SOURCE_SNAPSHOT_STALE = "provider_snapshot_stale"
+# 远端 tip 根本无法解析（详情不可取/查询异常）时既非实时 tip、也无缓存快照可标，
+# 单列此态，避免把「取号失败」误标成「只取到缓存快照」（Issue #7255）。
+HEAD_SHA_SOURCE_TIP_UNRESOLVED = "head_tip_unresolved"
+
+
 def head_sync_fields(recorded_sha: str, remote_sha: str, head_ref: str = "",
-                     branch_exists: bool = True) -> dict:
+                     branch_exists: bool = True, tip_source: str = "") -> dict:
     recorded = _clean(recorded_sha)
     remote = _clean(remote_sha)
     if not branch_exists:
@@ -174,18 +187,35 @@ def head_sync_fields(recorded_sha: str, remote_sha: str, head_ref: str = "",
             "remote_head_sha": remote,
         }
     if remote and recorded and remote != recorded:
+        # 缓存快照与记录 head 不一致不能证明分支前移：快照自身可能就是滞后一侧。
+        # 标为快照来源，调用方就不会把它当成当前分支 tip（Issue #7255）；只有实时/
+        # push 读取才是权威。
+        reason = (HEAD_SHA_SOURCE_SNAPSHOT_STALE
+                  if _clean(tip_source) == SNAPSHOT_TIP_SOURCE
+                  else "head_sha_mismatch")
         return {
             "head_stale": True,
-            "head_stale_reason": "head_sha_mismatch",
+            "head_stale_reason": reason,
             "head_branch": head_ref,
             "recorded_head_sha": recorded,
             "remote_head_sha": remote,
+        }
+    if recorded and _clean(tip_source) == SNAPSHOT_TIP_SOURCE:
+        # 缓存快照与记录 head 相等也不能证明它就是远端 tip：两者可能一起落后分支。
+        # 仍标 ``provider_snapshot_stale``，让调用方回源实时 tip 而不是把快照当权威
+        # （Issue #7255 AC-1）。
+        return {
+            "head_stale": True,
+            "head_stale_reason": HEAD_SHA_SOURCE_SNAPSHOT_STALE,
+            "head_branch": head_ref,
+            "recorded_head_sha": recorded,
+            "remote_head_sha": remote or recorded,
         }
     return {}
 
 
 def apply_head_sync(detail: dict, remote_sha: str, head_ref: str = "",
-                    branch_exists: bool = True) -> dict:
+                    branch_exists: bool = True, tip_source: str = "") -> dict:
     if not isinstance(detail, dict):
         return detail
     head = detail.get("head")
@@ -195,16 +225,63 @@ def apply_head_sync(detail: dict, remote_sha: str, head_ref: str = "",
     detail["head"] = head
     recorded = _clean(head.get("sha"))
     ref = _clean(head.get("ref")) or _clean(head_ref)
-    fields = head_sync_fields(recorded, remote_sha, ref, branch_exists)
+    fields = head_sync_fields(recorded, remote_sha, ref, branch_exists, tip_source)
     if not fields:
         return detail
     stale = dict(fields)
     detail["stale"] = stale
-    if fields.get("head_stale_reason") == "head_sha_mismatch":
+    reason = fields.get("head_stale_reason")
+    # 回源提示 + 未同步标记（Issue #7048 AC-1）：`not_resynced` 只在 sha **未**刷新时置真，
+    # 成功回源仅以 `head_sha_refreshed` 表达，二者互斥——否则消费方无法区分「已回源」
+    # 与「未回源」，会再做一次 ls-remote 抵消回源本身。
+    if reason == "head_sha_mismatch":
         head["sha"] = _clean(remote_sha)
         detail["head_sha_refreshed"] = True
-        detail["head_sha_source"] = "remote_branch_tip"
+        detail["head_sha_source"] = HEAD_SHA_SOURCE_REMOTE_TIP
         detail["recorded_head_sha"] = recorded
+        detail["resync_hint"] = (
+            "head.sha 与远端分支 tip 不一致，已按远端 tip 重解析；"
+            "如需 provider 侧 mergeable/commits 一并刷新，调用 pulls refresh。")
+    elif reason == HEAD_SHA_SOURCE_SNAPSHOT_STALE:
+        # 保留记录 head.sha：唯一可得的 tip 是缓存快照，并非已确认的远端读取。
+        # 同时给出两个 sha 与来源，调用方据此判定它不是权威分支 tip。
+        detail["not_resynced"] = True
+        detail["head_sha_source"] = HEAD_SHA_SOURCE_SNAPSHOT_STALE
+        detail["recorded_head_sha"] = recorded
+        detail["remote_head_sha"] = _clean(remote_sha)
+        detail["head_stale_reason"] = HEAD_SHA_SOURCE_SNAPSHOT_STALE
+        detail["resync_hint"] = (
+            "仅取到缓存快照，未确认远端分支 tip；head.sha 保留记录值，"
+            "remote_head_sha 为快照值，请稍后重试或调用 pulls refresh。")
+    else:
+        detail["not_resynced"] = True
+        detail["resync_hint"] = (
+            "远端 head 分支不存在或无法解析，head.sha 为快照值；请核对分支后重试。")
+    return detail
+
+
+def mark_head_unresolved(detail: dict) -> dict:
+    """无法解析远端 head tip 时的显式未同步标记（Issue #7048 AC-1）。
+
+    与 ``apply_head_sync`` 的 branch_missing 分支同口径，供 tip 查询异常/详情不可取的
+    调用点在跳过回源时使用；无标注即等于静默返回旧快照。
+    """
+    if not isinstance(detail, dict):
+        return detail
+    detail["not_resynced"] = True
+    # Issue #7255：tip 取号失败时 head.sha 未被远端核验；但它既非实时 tip 也非缓存
+    # 快照，不能标 ``provider_snapshot_stale``（该枚举专指读侧缓存快照）。单列
+    # ``head_tip_unresolved``，让调用方如实区分「回源失败」与「只拿到缓存」。
+    detail["head_sha_source"] = HEAD_SHA_SOURCE_TIP_UNRESOLVED
+    detail["head_stale_reason"] = HEAD_SHA_SOURCE_TIP_UNRESOLVED
+    head = detail.get("head")
+    if isinstance(head, dict):
+        detail["recorded_head_sha"] = _clean(head.get("sha"))
+    # AC2 要求同时给出两个 sha；tip 不可解析时 remote 显式留空，不省略该字段。
+    detail["remote_head_sha"] = ""
+    detail["resync_hint"] = (
+        "无法解析远端 head 分支 tip，head.sha 为快照值；请核对分支后重试，"
+        "或调用 pulls refresh。")
     return detail
 
 

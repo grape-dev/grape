@@ -37,6 +37,16 @@ from src.kernel.config import log
 from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
                                span_id_var, trace_id_var, user_var)
 
+def _grape_version_script() -> str:
+    """window.GRAPE_VERSION：faro.js 的 app_version 用它归因到具体 commit。
+
+    sha 复用 openapi._source_commit（env 注入优先、attached-HEAD git 兜底、
+    否则 'unknown'，见 issue #5326 守卫）；前端拿不到时回落自身 'dev' 链。
+    """
+    from src.api.openapi import _source_commit
+    sha = _source_commit()
+    return f"window.GRAPE_VERSION={sha!r};"
+
 __all__ = [
     "ensure_python_version",
     "build_app",
@@ -996,7 +1006,9 @@ document.documentElement.classList.remove('i18n-loading');})();
                 f'window.__OAUTH_CONFIGURED__={oauth_json};'
                 f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
                 f'window.__I18N_BOOST__={boost_json};'
-                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};</script>'
+                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};'
+                + _grape_version_script()
+                + '</script>'
             )
             html = html.replace('</head>', head_inject + '</head>', 1)
             html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)
