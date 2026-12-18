@@ -400,6 +400,7 @@
       :open="showCreate"
       :title="t('create.title')"
       :close-on-mask="false"
+      size="lg"
       @close="closeCreate"
     >
       <div class="org__form org__form--create">
@@ -598,10 +599,8 @@
         </div>
       </div>
       <template #footer>
-        <AGButton size="sm" variant="plain" @click="closeCreate">{{
-          ct('common.cancel')
-        }}</AGButton>
-        <AGButton size="sm" :disabled="creating" @click="createOrg">
+        <AGButton size="md" variant="plain" @click="closeCreate">{{ ct('common.cancel') }}</AGButton>
+        <AGButton size="md" :disabled="creating" @click="createOrg">
           {{ creating ? t('create.creating') : t('create.confirm') }}
         </AGButton>
       </template>
@@ -2664,9 +2663,7 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: var(--s-3);
 }
 .org__form--create {
-  max-height: min(68vh, 640px);
-  overflow-y: auto;
-  padding-right: 4px;
+  gap: 24px;
 }
 .org__form-row {
   display: flex;
@@ -3112,12 +3109,12 @@ if (props.initialCreate && !props.initialDetailId) {
 }
 .org-repo__link {
   padding: 4px 10px;
-  border: 1px solid color-mix(in srgb, var(--c-accent) 30%, var(--glass-border));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--c-accent) 7%, var(--c-bg-elevated));
-  color: var(--c-accent);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
   transition: background 0.15s ease, border-color 0.15s ease;
@@ -3590,4 +3587,138 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text);
   font-size: 13px;
 }
+</style>
+
+<!-- 创建组织弹窗的控件尺度。AGInput / AGButton 的内部元素只带各自组件的 scopeId，
+     scoped 选择器命中不了，只能放在非 scoped 块里；所有选择器都挂在 .org__form--create
+     或 .org-create__btn 之下，不会落到页面其他表单。 -->
+<style>
+.org__form--create .a-field {
+  gap: 10px;
+}
+.org__form--create .a-field > .a-field__label {
+  color: #3a3a3c;
+  font-size: 15px;
+  font-weight: 600;
+}
+.org__form--create .a-field .a-input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 52px;
+  padding: 0 15px;
+  border: 1px solid #e3e3e7;
+  border-radius: 12px;
+  background: #fff;
+  color: #1d1d1f;
+  font-size: 15px;
+}
+.org__form--create .a-field .a-input::placeholder {
+  color: #8e8e93;
+}
+.org__form--create .a-field .a-input:focus {
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.org__form--create .a-field .a-input--invalid {
+  border-color: var(--c-danger);
+}
+
+/* 组织仓库区块：与上方字段同一套标签 / 控件尺度。 */
+.org__form--create .repo-create {
+  gap: 24px;
+  padding-top: 24px;
+  border-top-color: #ececee;
+}
+.org__form--create .repo-create__title {
+  color: #1d1d1f;
+  font-size: 17px;
+  font-weight: 700;
+}
+.org__form--create .repo-create__sub {
+  font-size: 13px;
+  color: #8e8e93;
+}
+.org__form--create .repo-create__field {
+  gap: 10px;
+}
+.org__form--create .repo-create__field > label {
+  color: #3a3a3c;
+  font-size: 15px;
+  font-weight: 600;
+}
+.org__form--create .repo-create__hint {
+  font-size: 13px;
+  color: #8e8e93;
+}
+.org__form--create .repo-create__hint--warn {
+  color: var(--c-warn, var(--c-text-3));
+}
+.org__form--create .repo-create__empty {
+  padding: 14px 16px;
+  border-color: #e3e3e7;
+  border-radius: 12px;
+  color: #8e8e93;
+  font-size: 14px;
+}
+.org__form--create .repo-plat,
+.org__form--create .repo-vis__opt {
+  padding: 14px 16px;
+  border-color: #e3e3e7;
+  border-radius: 12px;
+  background: #fff;
+  font-size: 15px;
+}
+.org__form--create .repo-plat--active,
+.org__form--create .repo-vis__opt--active {
+  border-color: var(--c-accent);
+  box-shadow: inset 0 0 0 1px var(--c-accent);
+}
+.org__form--create .repo-plat__acct,
+.org__form--create .repo-plat__off {
+  font-size: 13px;
+}
+.org__form--create .repo-vis__txt b {
+  color: #1d1d1f;
+  font-size: 15px;
+  font-weight: 600;
+}
+.org__form--create .repo-vis__txt em {
+  font-size: 13px;
+  color: #8e8e93;
+}
+.org__form--create .repo-create .repo-name__input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 52px;
+  padding: 0 15px;
+  border-color: #e3e3e7;
+  border-radius: 12px;
+  background: #fff;
+  color: #1d1d1f;
+  font-size: 15px;
+}
+.org__form--create .repo-create .repo-name__input:focus {
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+/* 路径行含所有者下拉提示，用最小高度而非固定高度，避免提示换行时被裁。 */
+.org__form--create .repo-create .repo-path {
+  min-height: 52px;
+  padding: 0 15px;
+  border-color: #e3e3e7;
+  border-radius: 12px;
+  background: #fff;
+  gap: 8px;
+}
+.org__form--create .repo-create .repo-path__owner,
+.org__form--create .repo-create .repo-path__input,
+.org__form--create .repo-create .repo-path__fixed {
+  color: #1d1d1f;
+  font-size: 15px;
+}
+.org__form--create .repo-create .repo-path__avatar {
+  width: 24px;
+  height: 24px;
+}
+
 </style>

@@ -1536,14 +1536,18 @@ defineExpose({
   align-items: center;
   gap: 6px;
   padding: 5px 12px;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--b);
   background: var(--c);
   color: var(--t);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+}
+.rv-dd-btn:hover {
+  background: var(--hover-row);
+  border-color: var(--t3);
 }
 .rv-dd-menu {
   position: absolute;

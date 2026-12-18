@@ -1161,9 +1161,10 @@ onBeforeUnmount(function () {
 }
 .pl__pbtn {
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: 10px;
   border: 1px solid var(--glass-border);
   font-size: 10px;
+  font-weight: 600;
   background: var(--c-bg-elevated);
   color: var(--c-text-2);
   cursor: pointer;
@@ -1171,17 +1172,17 @@ onBeforeUnmount(function () {
   line-height: 1.4;
 }
 .pl__pbtn:hover {
-  border-color: var(--c-accent);
-  color: var(--c-accent);
+  border-color: var(--c-text);
+  color: var(--c-text);
 }
 .pl__pbtn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
 .pl__pbtn.act {
-  border-color: var(--c-accent);
-  background: var(--c-accent);
-  color: var(--on-accent);
+  border-color: var(--c-text);
+  background: var(--c-text);
+  color: var(--c-bg-elevated);
   font-weight: 600;
 }
 .pl__pager .dots {

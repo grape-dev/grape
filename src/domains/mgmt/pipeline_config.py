@@ -261,25 +261,35 @@ def scene_is_org_scoped(scene_id: str) -> bool:
     return False
 
 
-def _scene_search_where(q: str, cols: set[str]) -> tuple[str, list]:
+def _scene_search_where(q: str, cols: set[str], created_by: str = "") -> tuple[str, list]:
     """Issue #501 检索 WHERE 片段单一来源（评审遗留提醒3）：
     q 非空时按 name/description/display_name（列存在时）三字段 LIKE 构建过滤，
     返回 (" AND (...)", [like 参数...])；_query_scenes_from_db 与
     _count_scenes_from_db 共用——改检索字段只需改这一处。
+    created_by 非空时按创建人精确过滤（「个人」作用域），与 q 同一片段，
+    列表与 COUNT 不会因两处条件不同步而让 total 与页内容错位。
     cols 为调用方探测的列集合（query 用行内探测，count 用进程级缓存）。
     """
-    if not q:
+    parts = []
+    params: list = []
+    if q:
+        like = f"%{q}%"
+        fields = ["name", "description"]
+        if "display_name" in cols:
+            fields.append("display_name")
+        parts.append("(" + " OR ".join(f"{f} LIKE ?" for f in fields) + ")")
+        params.extend([like] * len(fields))
+    if created_by and "created_by" in cols:
+        parts.append("created_by = ?")
+        params.append(created_by)
+    if not parts:
         return "", []
-    like = f"%{q}%"
-    fields = ["name", "description"]
-    if "display_name" in cols:
-        fields.append("display_name")
-    where = " AND (" + " OR ".join(f"{f} LIKE ?" for f in fields) + ")"
-    return where, [like] * len(fields)
+    return " AND " + " AND ".join(parts), params
 
 
 def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0,
-                          q: str = "", sort: str = "id", minimal: bool = False) -> list[dict]:
+                          q: str = "", sort: str = "id", minimal: bool = False,
+                          created_by: str = "") -> list[dict]:
     """Query repo-scoped scenes from DB (scenes only bound to repo_key).
 
     Official scenes are templates in scene_market, not shown as repo scenes.
@@ -338,7 +348,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
                 if _has_pinat: _extra += ", pinned_at"
                 if _has_ca and sort == "latest": _extra += ", created_at"
                 # 检索 WHERE：共享构建器（与 _count_scenes_from_db 单一来源）
-                _where_extra, _q_params = _scene_search_where(q, _cols)
+                _where_extra, _q_params = _scene_search_where(q, _cols, created_by)
                 _params = [repo_key] + _q_params
                 if _has_pin:
                     if _has_pinat:
@@ -495,10 +505,10 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
     return None
 
 
-def _count_scenes_from_db(repo_key: str = "", q: str = "") -> int:
+def _count_scenes_from_db(repo_key: str = "", q: str = "", created_by: str = "") -> int:
     """Count active repo-scoped scenes (Issue #501: 分页 total，不拉 nodes_json).
 
-    与 _query_scenes_from_db 同一 WHERE 条件（q 过滤两处必须同步），仅 COUNT；
+    与 _query_scenes_from_db 同一 WHERE 条件（q / created_by 过滤两处必须同步），仅 COUNT；
     查不到/异常返回 0。
     """
     if not repo_key:
@@ -508,7 +518,7 @@ def _count_scenes_from_db(repo_key: str = "", q: str = "") -> int:
         c = db.cursor()
         try:
             # 共享构建器（列集合走进程级缓存 _get_scene_columns，与列表降级口径一致）
-            _where_extra, _q_params = _scene_search_where(q, _get_scene_columns())
+            _where_extra, _q_params = _scene_search_where(q, _get_scene_columns(), created_by)
             c.execute(
                 "SELECT COUNT(*) FROM devops_pipeline_scene "
                 f"WHERE is_active=1 AND repo_key=?{_where_extra}",
@@ -521,7 +531,8 @@ def _count_scenes_from_db(repo_key: str = "", q: str = "") -> int:
 
 
 def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
-               q: str = "", sort: str = "id", minimal: bool = False) -> list[dict]:
+               q: str = "", sort: str = "id", minimal: bool = False,
+               created_by: str = "") -> list[dict]:
     """Return scene list [{id, name, display_name, scope, description, work_branch, created_by, icon, nodes, onboarding}] for this repo.
 
     Issue #501: limit 非 None 时 SQL 层 LIMIT/OFFSET（分页调用方），
@@ -529,7 +540,7 @@ def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
     Issue #501 增量：q（name/display_name/description LIKE 检索）与
     sort（id/latest）由路由层可选传入，默认行为不变。
     """
-    db_scenes = _query_scenes_from_db(repo_key=repo_key, limit=limit, offset=offset, q=q, sort=sort, minimal=minimal)
+    db_scenes = _query_scenes_from_db(repo_key=repo_key, limit=limit, offset=offset, q=q, sort=sort, minimal=minimal, created_by=created_by)
     return [{"id": s["scene_id"], "name": s["name"],
              "display_name": s.get("display_name") or s["name"],
              "scope": "repo",

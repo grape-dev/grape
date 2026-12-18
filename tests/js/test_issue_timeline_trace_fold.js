@@ -100,9 +100,9 @@ check('徽标按 trace_marks 里的种类分别计数（不再一律「已重派
   assert.ok(/return t\(\s*'retry_badge'\s*\)/.test(lhead), '重派文案缺失（默认分支）');
 });
 
-check('时间线折叠后不再用 events.length 判定行尾竖线', () => {
-  const seg = ISSUES.slice(ISSUES.indexOf('系统留痕行折叠'), ISSUES.indexOf("html += '</div>'\n  }\n  html += '</div>'"));
-  assert.ok(/const isLast = i === _rows\.length - 1/.test(seg), '行尾判定必须基于折叠后的行数');
+check('渲染行由折叠后的结果驱动（不用未折叠的事件数）', () => {
+  const seg = ISSUES.slice(ISSUES.indexOf('系统留痕行折叠'), ISSUES.indexOf('</tbody></table>'));
+  assert.ok(/_rows\.forEach\(function \(row\) \{/.test(seg), '事件行必须来自折叠后的 _rows');
   assert.ok(!/i === events\.length - 1/.test(seg), '仍在使用未折叠的事件数');
 });
 

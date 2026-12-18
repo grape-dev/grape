@@ -1089,7 +1089,7 @@ function th(key) {
   return v && v !== full ? v : HUAWEI_DEFAULTS[key] || key
 }
 const KEY_DEFAULTS = {
-  scenes_tab: '场景',
+  scenes_tab: 'Loop',
   plugins_tab: '插件',
   skills_tab: '技能',
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
@@ -3990,20 +3990,30 @@ onMounted(function () {
   border: 1px solid var(--hairline);
   background: var(--c);
   color: var(--t);
-  border-radius: var(--rd);
+  border-radius: 10px;
   padding: 6px 14px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   text-decoration: none;
+}
+.skd-btn:hover {
+  background: var(--hover-row);
+  border-color: color-mix(in srgb, var(--t) 16%, var(--hairline));
 }
 .skd-btn:disabled {
   opacity: 0.6;
   cursor: default;
 }
 .skd-btn-primary {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--sk-on-accent);
+  background: var(--t);
+  border-color: var(--t);
+  color: var(--c);
+}
+.skd-btn-primary:hover {
+  background: color-mix(in srgb, var(--t) 82%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 82%, var(--c));
+  color: var(--c);
 }
 .skd-tabs {
   position: sticky;
@@ -4914,10 +4924,10 @@ onMounted(function () {
 }
 .me-cmd-run {
   padding: 10px 20px;
-  border-radius: 980px;
+  border-radius: 10px;
   border: none;
-  background: var(--a);
-  color: var(--c-bg-elevated);
+  background: var(--t);
+  color: var(--c);
   font-size: 13px;
   font-weight: 600;
   font-family: inherit;
@@ -4925,7 +4935,7 @@ onMounted(function () {
   flex-shrink: 0;
 }
 .me-cmd-run:hover:not(:disabled) {
-  background: var(--ah);
+  background: color-mix(in srgb, var(--t) 82%, var(--c));
 }
 .me-cmd-run:disabled {
   opacity: 0.6;
@@ -4986,10 +4996,10 @@ onMounted(function () {
 .me-sec-ai {
   margin-left: auto;
   padding: 5px 12px;
-  border-radius: 980px;
-  border: none;
-  background: var(--c-accent-soft);
-  color: var(--a);
+  border-radius: 10px;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
   font-size: 11.5px;
   font-weight: 600;
   font-family: inherit;
@@ -4997,7 +5007,8 @@ onMounted(function () {
   transition: 0.15s;
 }
 .me-sec-ai:hover:not(:disabled) {
-  background: var(--c-accent-glow);
+  background: var(--hover-row);
+  border-color: color-mix(in srgb, var(--c-text) 16%, var(--c-border));
 }
 .me-sec-ai:disabled {
   opacity: 0.55;
@@ -5079,10 +5090,10 @@ onMounted(function () {
   right: 16px;
   top: 9px;
   padding: 3px 9px;
-  border-radius: 980px;
-  border: 1px solid var(--c-accent-glow);
+  border-radius: 10px;
+  border: 1px solid var(--c-border);
   background: var(--c-bg-elevated);
-  color: var(--a);
+  color: var(--c-text);
   font-size: 10.5px;
   font-weight: 600;
   font-family: inherit;
@@ -5160,7 +5171,7 @@ onMounted(function () {
 .skd-head--banner .skd-head-actions .skd-btn {
   width: 100%;
   justify-content: center;
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 6px 12px;
 }
 .skd-btn-edit {
@@ -5169,6 +5180,11 @@ onMounted(function () {
 .skd-btn-danger {
   color: var(--c-danger);
   border-color: var(--c-danger);
+}
+.skd-btn-danger:hover {
+  background: var(--c-danger);
+  border-color: var(--c-danger);
+  color: var(--on-accent);
 }
 /* 概览：两块并排 + 通栏五段 + 通栏评论 */
 .skd-ov-grid {
@@ -5270,15 +5286,15 @@ onMounted(function () {
   background: var(--c-success-soft);
   color: var(--c-success);
 }
-/* 横幅内按钮：胶囊形，主按钮更醒目 */
+/* 横幅内按钮：主按钮更醒目 */
 .skd-head--banner .skd-head-actions .skd-btn {
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 7px 14px;
   font-size: 12.5px;
   border-color: var(--c-border);
 }
 .skd-head--banner .skd-head-actions .skd-btn-primary {
-  border-color: var(--a);
+  border-color: var(--t);
   box-shadow: var(--shadow-2);
 }
 .skd-head--banner .skd-head-actions .skd-btn-danger {

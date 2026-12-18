@@ -45,21 +45,21 @@
               :class="{ active: activeTab === 'system' }"
               @click="switchTab('system')"
             >
-              {{ t('stats_system') }}
+              {{ t('stats_system') }}<span class="kb-tab-count">{{ stats.system }}</span>
             </button>
             <button
               class="kb-tab"
               :class="{ active: activeTab === 'agent' }"
               @click="switchTab('agent')"
             >
-              {{ t('stats_agent') }}
+              {{ t('stats_agent') }}<span class="kb-tab-count">{{ stats.agent }}</span>
             </button>
             <button
               class="kb-tab"
               :class="{ active: activeTab === 'user' }"
               @click="switchTab('user')"
             >
-              {{ t('stats_user') }}
+              {{ t('stats_user') }}<span class="kb-tab-count">{{ stats.manual }}</span>
             </button>
           </div>
 
@@ -104,7 +104,7 @@
                   <th scope="col">{{ t('workbench_columns.description') }}</th>
                   <th scope="col">{{ t('workbench_columns.source') }}</th>
                   <th scope="col">{{ t('workbench_columns.updated') }}</th>
-                  <th scope="col">{{ t('workbench_columns.actions') }}</th>
+                  <th scope="col"></th>
                 </tr></thead>
                 <tbody>
                   <tr v-for="k in filteredList" :key="k.id || k.file_path" @click="viewContent(k)">
@@ -203,7 +203,7 @@
           </div>
         </div>
 
-        <!-- 系统知识：自动加载，不显示关联管理 -->
+        <!-- 项目知识：自动加载，不显示关联管理 -->
         <div
           v-if="detail.source === 'system'"
           class="cd kb-detail-card"
@@ -212,7 +212,7 @@
           <div class="ts t2" style="text-align: center">{{ t('ref_system_auto') }}</div>
         </div>
 
-        <!-- 用户知识：可配置 Agent/场景 -->
+        <!-- 个人知识：可配置 Agent/场景 -->
         <template v-if="detail.source === 'manual'">
           <!-- Agent 关联卡片（标签式，点击切换） -->
           <div
@@ -1415,14 +1415,16 @@ defineExpose({ viewContent, quickEdit })
   font-size: 10px;
   min-height: 17px;
 }
-.kv-del-btn {
-  color: var(--r);
-  border-color: var(--r);
+/* 全局按钮皮肤把 .bt-o 固定为白底墨字，危险按钮要更高特异度才留得住红色 */
+.bt.bt-o.kv-del-btn {
+  background: var(--c) !important;
+  color: var(--r) !important;
+  border-color: var(--r) !important;
 }
-.kv-del-btn:not(:disabled):hover {
-  background: var(--r);
-  border-color: var(--r);
-  color: #fff;
+.bt.bt-o.kv-del-btn:not(:disabled):hover {
+  background: var(--r) !important;
+  border-color: var(--r) !important;
+  color: var(--on-accent) !important;
 }
 .kv-form-row {
   margin-bottom: 12px;

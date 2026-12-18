@@ -390,7 +390,10 @@
     "pin": "置顶",
     "unpin": "取消置顶",
     "pin_limit": "置顶已达上限（{limit} 个）",
-    "pin_failed": "置顶操作失败"
+    "pin_failed": "置顶操作失败",
+    "new_project": "新建项目",
+    "project_settings": "项目设置",
+    "open_on_platform": "在平台打开"
   },
   "toast": {
     "theme_switched_default": "已切换到默认风格",

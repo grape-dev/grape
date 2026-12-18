@@ -508,11 +508,13 @@ onMounted(() => {
   margin-bottom: 8px;
   color: var(--r);
 }
+/* 皮肤由 .bt.bt-r 提供，这里只补这张卡片需要的尺寸 */
 .sv__unhost-btn {
-  background: var(--r);
-  color: var(--on-accent);
-  border: none;
   padding: 8px 16px;
+  transition:
+    background 0.18s,
+    color 0.18s,
+    border-color 0.18s;
 }
 /* Issue #543：迁移卡 */
 .sv__migrate-desc {
@@ -524,21 +526,6 @@ onMounted(() => {
 }
 .sv__migrate-owner {
   background: var(--c);
-}
-/* 解除托管 = 危险次要按钮：透明底 + 红描边 + 红字，hover 实心红 */
-.sv__unhost-btn {
-  background: transparent;
-  color: var(--r);
-  border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
-  transition:
-    background 0.18s,
-    color 0.18s,
-    border-color 0.18s;
-}
-.sv__unhost-btn:hover {
-  background: var(--r);
-  border-color: var(--r);
-  color: var(--on-accent);
 }
 .sv__subtabs {
   margin-bottom: 12px;

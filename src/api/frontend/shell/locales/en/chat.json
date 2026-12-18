@@ -33,12 +33,6 @@
     "repo": "Project",
     "user": "Personal"
   },
-  "skill": {
-    "default_official": "Default official skill (auto)",
-    "no_repo_skill": "No project skills for this repo",
-    "no_personal_skill": "No personal skills",
-    "select_required": "Please select a skill"
-  },
   "scan_config": "Scan to Configure",
   "conversation": {
     "new": "＋ New Chat",
@@ -89,6 +83,15 @@
   },
   "local_direct": "Local Direct",
   "skill_label": "Skill",
+  "skill_config_tip": "Switch skill",
+  "plugin_label": "Plugins",
+  "plugin_config_tip": "Select plugins",
+  "skill": {
+    "default_official": "Default official skill (automatic)",
+    "select_required": "Select a skill",
+    "no_repo_skill": "No skills for this project yet",
+    "no_personal_skill": "No personal skills yet"
+  },
   "app_id": "App ID",
   "app_secret": "App Secret",
   "agents": "Agents",
@@ -101,12 +104,12 @@
   "no_engines": "No engines available: register a worker engine on the Workers page first",
   "engines_load_failed": "Failed to load the engine list, please retry",
   "engine_config_tip": "Engine Settings",
-  "skill_config_tip": "Skill Settings",
   "placeholder": "Ask me anything...",
   "send": "Send",
   "back_to_bottom": "Back to bottom",
   "upload_image": "Upload Image",
   "upload_video": "Upload Video",
+  "upload_file": "Upload File",
   "video_tooltip": "Supports MP4/MOV/WebM etc. Max 50MB. Videos longer than 2 minutes will be analyzed using keyframes from the first 2 minutes only",
   "remove_image": "Remove Image",
   "image_too_large": "Image size must not exceed 5MB",
@@ -246,23 +249,19 @@
     "re_edit": "Re-edit",
     "failed": "Recall failed: {{msg}}"
   },
-  "plugin_label": "Plugin",
-  "plugin_config_tip": "Select plugins",
-  "plugin_multi_hint": "Multi-select; sent with the conversation context",
   "plugin": {
-    "no_installed": "No plugins installed yet. Install from the Plugin Market.",
-    "clear": "Clear all",
-    "source_installed": "Installed",
-    "source_market": "Market",
-    "degraded_hint": "List may contain uninstalled plugins",
+    "install_guide": "Selected plugins include uninstalled ones. Install them in the Plugin Market first",
     "search_placeholder": "Search plugins",
     "no_match": "No matching plugins",
+    "no_installed": "No plugins available",
+    "source_installed": "Installed",
+    "source_market": "Market",
     "group_installed": "Installed",
     "group_official": "Official",
-    "group_repo": "Repository",
+    "group_repo": "Project",
     "group_user": "Personal",
-    "set_default": "Set as conversation default",
-    "install_guide": "Selection includes uninstalled plugins; install them from the Plugin Market first"
+    "set_default": "Set as default",
+    "clear": "Clear"
   },
   "engine": {
     "unavailable": "This engine is currently unavailable; pick an online one",

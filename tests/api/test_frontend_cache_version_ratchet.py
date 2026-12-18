@@ -21,59 +21,65 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'account-view.js': '75',
-        'agent-view.js': '56',
-        'all-views.css': '211',
+        'account-view.js': '76',
+        'agent-view.js': '58',
+        'all-views.css': '251',
         'api.js': '46',
-        'app.css': '13',
-        'app.js': '353',
+        'app.css': '17',
+        'app.js': '369',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '87',
+        'autopilot-view.js': '91',
         'browser-check.js': '1',
-        'chat-view.js': '75',
-        'dashboard-view.js': '169',
+        'chat-view.js': '87',
+        'dashboard-view.js': '173',
         'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '84',
+        'event-view.js': '86',
         'faro-web-sdk.iife.js': '1',
-        'faro-web-tracing.iife.js': '1',        'faro.js': '9',
-        'feedback-dialog.js': '50',
+        'faro-web-tracing.iife.js': '1',
+        'faro.js': '9',
+        'feedback-dialog.js': '51',
         'host-status.js': '1',
-        'im-channel.js': '58',
-    'issues-view.js': '115',        'jquery.min.js': '1',
-        'knowledge-view.js': '49',
+        'im-channel.js': '59',
+        'issues-view.js': '129',
+        'jquery.min.js': '1',
+        'knowledge-view.js': '54',
         'login-view.js': '2',
         'marked.min.js': '1',
-        'my-feedback-detail.js': '54',
-        'my-feedback.js': '54',
+        'my-feedback-detail.js': '55',
+        'my-feedback.js': '55',
         'oauth-buttons.js': '2',
-        'observability-view.js': '70',
-        'onboarding-view.js': '14',
-        'organizations.js': '95',
-        'pipeline.js': '64',
+        'observability-view.js': '71',
+        'onboarding-view.js': '16',
+        'organizations.js': '96',
+        'pipeline.js': '65',
         'platform-icons.js': '2',
-        'plugins.js': '73',
+        'plugins.js': '74',
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '88',
-        'runtimes-view.js': '121',
-        'sandbox-view.js': '20',
-        'scene-market.js': '76',
-        'skills-view.js': '110',
-        'tokens.css': '3',        'vue.global.prod.min.js': '1',
+        'repos-view.js': '89',
+        'runtimes-view.js': '124',
+        'sandbox-view.js': '23',
+        'scene-market.js': '78',
+        'skills-view.js': '111',
+        'tokens.css': '3',
+        'vue.global.prod.min.js': '1',
+        'workbench-navigation.js': '6',
+        'workbench-views.css': '63',
+        'workbench.css': '26',
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '8',
-        'admin-view.js': '74',
+        'admin-view.css': '9',
+        'admin-view.js': '75',
         'pwd-blocklist.js': '3',
         'tokens.css': '3',
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '13',
+        'app.css': '17',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -81,7 +87,7 @@ FROZEN = {
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '13',
+        'app.css': '17',
         'auth.css': '1',
         'auth.js': '8',
         'forgot-view.js': '5',
@@ -173,18 +179,21 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('211', '6706726efcbf4abb')
+ALL_VIEWS = ('251', 'a7e5a27805ea2067')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
 
 def _all_views_sources() -> list:
+    """源集按 posix 相对路径排序：Windows 的路径分隔符与大小写不敏感排序会改变遍历顺序，
+    指纹便随机器漂移（同一份代码在开发机与 CI 得到不同值）。"""
     srcs = [APP / "styles" / "bridge.css"]
     srcs += sorted(
-        p for p in APP.rglob("*.vue")
-        if "<style" in p.read_text(encoding="utf-8")
-        and p.relative_to(APP).parts[0] != "pages"
-        and p.name not in ALL_VIEWS_EXCLUDED
+        (p for p in APP.rglob("*.vue")
+         if "<style" in p.read_text(encoding="utf-8")
+         and p.relative_to(APP).parts[0] != "pages"
+         and p.name not in ALL_VIEWS_EXCLUDED),
+        key=lambda p: p.relative_to(APP).as_posix(),
     )
     return srcs
 
@@ -192,7 +201,7 @@ def _all_views_sources() -> list:
 def _all_views_fingerprint() -> str:
     h = hashlib.sha1()
     for s in _all_views_sources():
-        h.update(str(s.relative_to(APP)).encode())
+        h.update(s.relative_to(APP).as_posix().encode())
         h.update(b"\0")
         h.update(s.read_bytes())
         h.update(b"\0")

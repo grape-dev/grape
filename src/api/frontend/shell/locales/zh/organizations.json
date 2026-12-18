@@ -155,8 +155,12 @@
     "failed": "删除失败: {msg}"
   },
   "switch_org": {
+    "title": "切换空间",
+    "view": "查看空间",
+    "create": "＋ 创建空间",
     "success": "已切换组织",
-    "current": "✓ 当前",
+    "current": "当前",
+    "already_current": "已在当前空间",
     "no_repos": "当前组织没有已托管仓库，请先托管一个仓库"
   },
   "my_orgs": "我的组织",

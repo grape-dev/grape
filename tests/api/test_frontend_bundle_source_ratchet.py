@@ -57,64 +57,64 @@ AG_AGGREGATE = "ag-ui.css"
 # 冻结：chunk -> (页面 ?v=, 注入 CSS 的 ?v=（未注入为 None）, 源内容指纹前 16 位, 源清单)
 # 页面版本 / 注入版本 / 源指纹 / 源清单任一变，都必须同步改本表与对应页面的 ?v=。
 FROZEN = {
-    "account-view.js": ("75", None, "97e75b023e6767fe", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "views/AccountView.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
-    "admin-view.js": ("74", None, "7dd607eac0d6a30e", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
-    "agent-view.js": ("56", None, "8bc05217c22b1286", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
-    "autopilot-view.js": ("87", '83', "5f8341f35f0a8020", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
-    "chat-view.js": ("75", None, "a359f8deeca00ef3", ["lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
-    "dashboard-view.js": ("169", '117', "fd7bd3ae5997d594", ["components/AGSearchSelect.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/branchFilter.js", "lib/features.js", "lib/linked-repo.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
-    "event-view.js": ("84", '89', "283d7d394ddcd0c1", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/event-issue-nav.js", "lib/pollGuard.js", "lib/repo-key.js", "lib/stage-meta.js", "styles/bridge.css", "views/EventView.vue", "views/entries/event-view.js"]),
-    "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", ["views/FeedbackDialog.vue", "views/entries/feedback-dialog.js"]),
+    "account-view.js": ("76", None, "091f698a7a6ed331", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "views/AccountView.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
+    "admin-view.js": ("75", None, "8101f4d52d839bca", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
+    "agent-view.js": ("58", None, "64ad1cb5524295af", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
+    "autopilot-view.js": ("91", "85", "0486b6d70e2bfa77", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
+    "chat-view.js": ("87", None, "d18da5b6c3afbc53", ["lib/engineMeta.js", "lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
+    "dashboard-view.js": ("173", "120", "60c7afa9c3c590a3", ["components/AGSearchSelect.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/branchFilter.js", "lib/features.js", "lib/linked-repo.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
+    "event-view.js": ("86", "90", "c6760ae3de8b4b3c", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/event-issue-nav.js", "lib/pollGuard.js", "lib/repo-key.js", "lib/stage-meta.js", "styles/bridge.css", "views/EventView.vue", "views/entries/event-view.js"]),
+    "feedback-dialog.js": ("51", None, "7838b669078e46cb", ["views/FeedbackDialog.vue", "views/entries/feedback-dialog.js"]),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", ["views/ForgotView.vue", "views/entries/forgot-view.js"]),
-    "im-channel.js": ("58", None, "f408311b5a6083dc", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/onboard.js", "views/ImChannel.vue", "views/entries/im-channel.js"]),
-    "issues-view.js": ("115", None, "efd20d3780fa5006", ["lib/agentStatusCard.js", "lib/boardRound.js", "lib/event-issue-nav.js", "lib/personalOrg.js", "lib/pollGuard.js", "lib/repo-key.js", "views/IssuesView.vue", "views/entries/issues-view.js"]),
-    "knowledge-view.js": ("49", None, "9e67a352975c636e", ["views/KnowledgeView.vue", "views/entries/knowledge-view.js"]),
-    "login-view.js": ("2", '3', "21d5c2e1f3330338", ["views/LoginView.vue", "views/entries/login-view.js"]),
-    "my-feedback-detail.js": ("54", None, "8a291e599d32e544", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedbackDetail.vue", "views/entries/my-feedback-detail.js"]),
-    "my-feedback.js": ("54", None, "1e6d389e8f8827e9", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedback.vue", "views/entries/my-feedback.js"]),
-    "observability-view.js": ("70", None, "fbaf1af2a6f6926d", ["views/ObservabilityView.vue", "views/entries/observability-view.js"]),
-    "onboarding-view.js": ("14", '13', "83c1b16924a940bc", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
-    "organizations.js": ("95", None, "179a718cb066592b", ["components/BindDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "views/Organizations.vue", "views/entries/organizations.js"]),
-    "pipeline.js": ("64", None, "5b72d6f0ebb9bf0f", ["lib/repo-key.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
-    "plugins.js": ("73", None, "c3d4a6457e79668a", ["components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
+    "im-channel.js": ("59", None, "b039fe6ab921f473", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/onboard.js", "views/ImChannel.vue", "views/entries/im-channel.js"]),
+    "issues-view.js": ("129", None, "350d614913d564dc", ["lib/agentStatusCard.js", "lib/boardRound.js", "lib/event-issue-nav.js", "lib/personalOrg.js", "lib/pollGuard.js", "lib/repo-key.js", "views/IssuesView.vue", "views/entries/issues-view.js"]),
+    "knowledge-view.js": ("54", None, "2a0dd82a8cf4f65d", ["views/KnowledgeView.vue", "views/entries/knowledge-view.js"]),
+    "login-view.js": ("2", "3", "21d5c2e1f3330338", ["views/LoginView.vue", "views/entries/login-view.js"]),
+    "my-feedback-detail.js": ("55", None, "a88e3f094fdf324b", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedbackDetail.vue", "views/entries/my-feedback-detail.js"]),
+    "my-feedback.js": ("55", None, "6b92cc4fc6dd3328", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedback.vue", "views/entries/my-feedback.js"]),
+    "observability-view.js": ("71", None, "f15d0a35c48f7889", ["views/ObservabilityView.vue", "views/entries/observability-view.js"]),
+    "onboarding-view.js": ("16", "14", "63aeef873a91a43d", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
+    "organizations.js": ("96", None, "7dab389bd661d59e", ["components/BindDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "views/Organizations.vue", "views/entries/organizations.js"]),
+    "pipeline.js": ("65", None, "bf7f6339c3c87eaf", ["lib/repo-key.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
+    "plugins.js": ("74", None, "f7e03d469e90b7b9", ["components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
     "register-view.js": ("3", None, "3358ffefb36ef8d4", ["views/RegisterView.vue", "views/entries/register-view.js"]),
-    "repos-view.js": ("88", None, "35d19f06201fa278", ["lib/repo-order.js", "lib/repo-provider.js", "views/LlmCredManager.vue", "views/ReposView.vue", "views/SettingsView.vue", "views/TemplatesView.vue", "views/entries/repos-view.js"]),
-    "runtimes-view.js": ("121", '99', "5f002f4f4a1a5860", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-plugin-scope.js", "views/runtime-tag-link.js"]),
-    "sandbox-view.js": ("20", '11', "642fe0de10970eeb", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/repo-provider.js", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
-    "scene-market.js": ("76", None, "3d803a36b60aa43b", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "lib/scene-name.js", "views/SceneApplyGuideDialog.vue", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js", "views/scene-apply-guide.js"]),
-    "skills-view.js": ("110", None, "1f2046ec5159ace1", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
+    "repos-view.js": ("89", None, "a6e1f5ff4945cd85", ["lib/repo-order.js", "lib/repo-provider.js", "views/LlmCredManager.vue", "views/ReposView.vue", "views/SettingsView.vue", "views/TemplatesView.vue", "views/entries/repos-view.js"]),
+    "runtimes-view.js": ("124", "100", "c7510336d7361517", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-plugin-scope.js", "views/runtime-tag-link.js"]),
+    "sandbox-view.js": ("23", "12", "a76d181335a8c53f", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/repo-provider.js", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
+    "scene-market.js": ("78", None, "5f4fc106fc675ade", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "lib/scene-name.js", "views/SceneApplyGuideDialog.vue", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js", "views/scene-apply-guide.js"]),
+    "skills-view.js": ("111", None, "8cd20cf596fc488b", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
 }
 
 
 # 已发布（浏览器可能已缓存）的那一版：chunk -> (页面 ?v=, 注入 CSS 的 ?v=, 源指纹, CSS 指纹)
 # 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
-    "account-view.js": ("75", None, "97e75b023e6767fe", None),
-    "admin-view.js": ("74", None, "7dd607eac0d6a30e", None),
-    "agent-view.js": ("56", None, "8bc05217c22b1286", None),
-    "autopilot-view.js": ("87", '83', "5f8341f35f0a8020", '48020fa8d005447f'),
-    "chat-view.js": ("75", None, "a359f8deeca00ef3", None),
-    "dashboard-view.js": ("169", '117', "fd7bd3ae5997d594", 'ef180b96693f8463'),
-    "event-view.js": ("84", '89', "283d7d394ddcd0c1", '1f25dd1876a31f56'),
-    "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", None),
+    "account-view.js": ("76", None, "091f698a7a6ed331", None),
+    "admin-view.js": ("75", None, "8101f4d52d839bca", None),
+    "agent-view.js": ("58", None, "64ad1cb5524295af", None),
+    "autopilot-view.js": ("91", "85", "0486b6d70e2bfa77", "73dc254264965e7e"),
+    "chat-view.js": ("87", None, "d18da5b6c3afbc53", None),
+    "dashboard-view.js": ("173", "120", "60c7afa9c3c590a3", "8255c3ae63eea55e"),
+    "event-view.js": ("86", "90", "c6760ae3de8b4b3c", "92ffa89bdc71fdd2"),
+    "feedback-dialog.js": ("51", None, "7838b669078e46cb", None),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", None),
-    "im-channel.js": ("58", None, "f408311b5a6083dc", None),
-    "issues-view.js": ("115", None, "efd20d3780fa5006", None),
-    "knowledge-view.js": ("49", None, "9e67a352975c636e", None),
-    "login-view.js": ("2", '3', "21d5c2e1f3330338", '9e38c73d758a8d02'),
-    "my-feedback-detail.js": ("54", None, "8a291e599d32e544", None),
-    "my-feedback.js": ("54", None, "1e6d389e8f8827e9", None),
-    "observability-view.js": ("70", None, "fbaf1af2a6f6926d", None),
-    "onboarding-view.js": ("14", '13', "83c1b16924a940bc", '568d202a3a0130b0'),
-    "organizations.js": ("95", None, "179a718cb066592b", None),
-    "pipeline.js": ("64", None, "5b72d6f0ebb9bf0f", None),
-    "plugins.js": ("73", None, "c3d4a6457e79668a", None),
+    "im-channel.js": ("59", None, "b039fe6ab921f473", None),
+    "issues-view.js": ("129", None, "350d614913d564dc", None),
+    "knowledge-view.js": ("54", None, "2a0dd82a8cf4f65d", None),
+    "login-view.js": ("2", "3", "21d5c2e1f3330338", "9e38c73d758a8d02"),
+    "my-feedback-detail.js": ("55", None, "a88e3f094fdf324b", None),
+    "my-feedback.js": ("55", None, "6b92cc4fc6dd3328", None),
+    "observability-view.js": ("71", None, "f15d0a35c48f7889", None),
+    "onboarding-view.js": ("16", "14", "63aeef873a91a43d", "a80189254212b69f"),
+    "organizations.js": ("96", None, "7dab389bd661d59e", None),
+    "pipeline.js": ("65", None, "bf7f6339c3c87eaf", None),
+    "plugins.js": ("74", None, "f7e03d469e90b7b9", None),
     "register-view.js": ("3", None, "3358ffefb36ef8d4", None),
-    "repos-view.js": ("88", None, "35d19f06201fa278", None),
-    "runtimes-view.js": ("121", '99', "5f002f4f4a1a5860", 'de2d89e55e0ed102'),
-    "sandbox-view.js": ("20", '11', "642fe0de10970eeb", '473d8a4f4fae2364'),
-    "scene-market.js": ("76", None, "3d803a36b60aa43b", None),
-    "skills-view.js": ("110", None, "1f2046ec5159ace1", None),
+    "repos-view.js": ("89", None, "a6e1f5ff4945cd85", None),
+    "runtimes-view.js": ("124", "100", "c7510336d7361517", "72bf08dbb1ef8937"),
+    "sandbox-view.js": ("23", "12", "a76d181335a8c53f", "cc7d81d80b1eac77"),
+    "scene-market.js": ("78", None, "5f4fc106fc675ade", None),
+    "skills-view.js": ("111", None, "8cd20cf596fc488b", None),
 }
 
 
@@ -197,11 +197,13 @@ def _css_sources(names: list) -> set:
 
 
 def _sha(paths) -> str:
+    # 指纹必须与检出平台无关：Windows 检出拿到 `\` 分隔符与 CRLF，Linux 拿到 `/` 与 LF，
+    # 不归一会让同一份代码在开发机与 CI 算出不同指纹。
     h = hashlib.sha1()
-    for s in sorted(paths):
-        h.update(str(s.relative_to(APP)).encode())
+    for s in sorted(paths, key=lambda p: p.relative_to(APP).as_posix()):
+        h.update(s.relative_to(APP).as_posix().encode())
         h.update(b"\0")
-        h.update(s.read_bytes())
+        h.update(s.read_bytes().replace(b"\r\n", b"\n"))
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -236,7 +238,7 @@ def _bundles() -> dict:
         srcs = _sources_of(entry)
         css_sha = _sha(_css_sources(names)) if names else None
         out[bundle] = (ver, css_ver, _sha(srcs),
-                       sorted(str(s.relative_to(APP)) for s in srcs), css_sha)
+                       sorted(s.relative_to(APP).as_posix() for s in srcs), css_sha)
     return out
 
 

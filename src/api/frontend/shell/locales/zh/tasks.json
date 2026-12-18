@@ -1,10 +1,10 @@
 {
   "workbench_columns": {
+    "task": "任务",
     "title": "需求标题",
     "owner": "负责人",
     "repo": "仓库",
     "back": "返回表格",
-    "preview": "预览",
     "table": "表格"
   },
   "page_title": "需求",
@@ -27,6 +27,11 @@
   "back_to_board": "返回看板",
   "back_to_requirement": "返回需求详情",
   "event_history": "事件历史",
+  "loop_plan": "Loop 编排",
+  "ev_col_node": "节点",
+  "ev_col_time": "时间",
+  "ev_col_event": "事件",
+  "ev_no_events": "暂无事件",
   "filter": "筛选",
   "filter_status": "状态",
   "filter_creator": "创建人",
@@ -102,7 +107,7 @@
   },
   "create": {
     "btn_new": "+ 新建需求",
-    "modal_title": "+ 新建需求",
+    "modal_title": "新建需求",
     "repo_label": "仓库：",
     "repo_empty": "—（请先进入仓库页再创建）",
     "title_label": "标题",
@@ -119,6 +124,8 @@
     "scene_not_ready_suffix": "（未就绪）",
     "scene_not_ready_hint": "该场景依赖技能尚未交付，暂不可选；请改用普通流水线建单",
     "assignee_hint": "创建人 = 当前登录账号，自动设置",
+    "assignee_label": "指派给",
+    "assignee_auto": "不指定（默认）",
     "creator_label": "创建人：",
     "subtask_mode_label": "多需求模式",
     "subtask_mode_hint": "启用后，Issue Agent 会将需求拆分为多个子需求分别执行",

@@ -28,20 +28,22 @@ const ok = (cond, msg) => {
   count += 1;
 };
 
-// T1 侧边栏允许换行、去掉 ellipsis
+// T1 侧边栏允许换行、去掉 ellipsis（最多两行，超出部分悬浮 title 看全名）
 ok(/\.sb-sel \.sb-repopick-label\{[^}]*white-space:normal/.test(html),
    'T1 已选值允许换行');
+ok(/\.sb-sel \.sb-repopick-label\{[^}]*-webkit-line-clamp:2/.test(html),
+   'T1 已选值最多两行');
 ok(!/\.sb-sel \.sb-repopick-label\{[^}]*text-overflow:ellipsis/.test(html),
    'T1 已选值不再 ellipsis');
-ok(/\.sb-repopanel\{[^}]*--rp-min-w:360px/.test(html),
-   'T1 弹层最小宽度提升到 360px');
+ok(/\.sb-repopanel\{[^}]*--rp-min-w:200px/.test(html),
+   'T1 弹层宽度跟随触发器，窄于左侧菜单');
 ok(/\.sb-repoopt-text\{[^}]*white-space:normal/.test(html),
    'T1 列表项文本允许换行');
 ok(!/\.sb-repoopt-text\{[^}]*text-overflow:ellipsis/.test(html),
    'T1 列表项文本不再 ellipsis');
 
 // T2 tooltip 全名
-ok(/<button type="button" class="' \+ cls \+ '" data-val="' \+ _escOpt\(v\)[\s\S]*?title="' \+ _escOpt\(text\)/.test(appSrc),
+ok(/<button type="button" class="sb-repoopt" data-val="' \+ _escOpt\(v\)[\s\S]{0,60}?title="' \+ _escOpt\(text\)/.test(appSrc),
    'T2 侧边栏列表项带全名 title');
 ok(/label\.setAttribute\('title', text\)/.test(appSrc),
    'T2 触发器 label 同步全名 title');

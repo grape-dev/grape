@@ -15,7 +15,7 @@
         <!-- 精选场景 -->
         <section v-if="featured.length" class="wb-market-section">
           <div class="cd-h">
-            <h2>🌟 {{ tt('featured_scenes') }}</h2>
+            <h2><span class="sm__star" aria-hidden="true">★</span>{{ tt('featured_scenes') }}</h2>
           </div>
           <div class="feat-row">
             <SceneCard
@@ -622,20 +622,20 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
-  scenes_tab: '场景',
+  scenes_tab: 'Loop',
   plugins_tab: '插件',
   skills_tab: '技能',
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
   market_intro_skill: '是单个 Agent 的能力包',
   scene_scope_official: '场景市场',
   scene_scope_repo: '仓库场景',
-  featured_scenes: '精选场景',
-  all_scenes: '全部场景',
-  search_placeholder: '搜索场景名称或描述',
+  featured_scenes: '精选 Loop',
+  all_scenes: '全部 Loop',
+  search_placeholder: '搜索 Loop 名称或描述',
   query: '查询',
   sort_latest: '最新',
   sort_hot: '最热',
-  no_scenes: '暂无场景',
+  no_scenes: '暂无 Loop',
   items_count_suffix: '条',
   per_page_suffix: '/页',
   all_categories: '全部',
@@ -2434,18 +2434,23 @@ onMounted(function () {
   display: inline-flex;
   align-items: center;
   padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline, #e5e7eb);
-  background: var(--c, #fff);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--t2);
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.4;
   cursor: pointer;
 }
+.sm__pill:hover {
+  background: var(--wb-side);
+  color: var(--wb-ink);
+}
 .sm__pill.ac {
-  background: color-mix(in srgb, var(--a) 12%, transparent);
-  border-color: color-mix(in srgb, var(--a) 45%, transparent);
-  color: var(--a);
+  background: var(--wb-side);
+  border-color: transparent;
+  color: var(--wb-ink);
+  font-weight: 600;
 }
 .sm__tabs {
   display: flex;

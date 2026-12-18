@@ -1,8 +1,12 @@
 <template>
   <Teleport to="body">
     <Transition name="a-modal">
-      <div v-if="open" class="a-modal__mask" @click.self="closeOnMask && $emit('close')">
-        <div class="a-modal" role="dialog" aria-modal="true">
+      <div
+        v-if="open"
+        :class="['a-modal__mask', { 'a-modal__mask--lg': size === 'lg' }]"
+        @click.self="closeOnMask && $emit('close')"
+      >
+        <div :class="['a-modal', { 'a-modal--lg': size === 'lg' }]" role="dialog" aria-modal="true">
           <div v-if="title" class="a-modal__title">{{ title }}</div>
           <div class="a-modal__body">
             <slot />
@@ -23,6 +27,9 @@ defineProps({
   // 点遮罩是否关闭：表单型弹窗（如创建组织）关掉它，避免误点丢失已填内容，
   // 只允许显式「取消 / X」关闭。默认保持既有行为。
   closeOnMask: { type: Boolean, default: true },
+  // 尺寸：md 为默认玻璃卡片；lg 为整页式表单弹窗（标题栏 / 滚动内容区 / 按钮栏三段式，
+  // 实白底、去毛玻璃），由 .a-modal--lg 一组样式承担，默认值对既有调用方零影响。
+  size: { type: String, default: 'md' },
 })
 defineEmits(['close'])
 </script>
@@ -82,5 +89,40 @@ defineEmits(['close'])
 .a-modal-enter-from,
 .a-modal-leave-to {
   opacity: 0;
+}
+
+/* ── lg：整页式表单弹窗（创建组织） ──
+   Teleport 到 body 后本组件根节点不带调用方 scopeId，调用方的 :deep() 命中不了外壳，
+   因此尺寸变体的外壳样式只能落在这里。 */
+.a-modal__mask--lg {
+  background: rgba(0, 0, 0, 0.38);
+}
+.a-modal--lg {
+  width: 880px;
+  min-width: 0;
+  max-width: calc(100vw - 48px);
+  padding: 0;
+  border-radius: 18px;
+  background: #fff;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.28);
+}
+.a-modal--lg .a-modal__title {
+  padding: 26px 38px 20px;
+  margin-bottom: 0;
+  border-bottom: 1px solid #ececee;
+  color: #1d1d1f;
+  font-size: 20px;
+  font-weight: 700;
+}
+.a-modal--lg .a-modal__body {
+  padding: 26px 38px 6px;
+}
+.a-modal--lg .a-modal__footer {
+  margin-top: 0;
+  padding: 18px 38px 22px;
+  border-top: 1px solid #ececee;
+  gap: 12px;
 }
 </style>

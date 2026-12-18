@@ -40,8 +40,8 @@ const panelIdx = html.indexOf('id="repoPickerPanel"');
 const searchIdx = html.indexOf('id="repoSearch"');
 ok(panelIdx > 0 && searchIdx > panelIdx, 'T1 搜索框位于仓库弹层内部');
 ok(/id="repoPickerBtn"/.test(html), 'T1 弹层触发器存在');
-ok(/id="repoPickerPanel"[\s\S]*id="repoSearch"[\s\S]*id="repoProviderChips"[\s\S]*id="repoPickerList"/.test(html),
-   'T1 弹层结构：搜索 → 来源标签 → 列表');
+ok(/id="repoPickerPanel"[\s\S]*id="repoProviderChips"[\s\S]*id="repoSearch"[\s\S]*id="repoPickerList"/.test(html),
+   'T1 弹层结构：来源标签 → 搜索 → 列表');
 
 // T2 来源标签与 repo_key 前缀判定
 ok(/id="repoProviderChips"/.test(html), 'T2 来源标签容器存在');
@@ -65,16 +65,25 @@ ok(/function pickSidebarRepo\(/.test(appSrc), 'T4 弹层选择复用 switchRepo'
 ok(/function toggleRepoProvider\(/.test(appSrc), 'T4 来源多选切换');
 ok(/function clearRepoProviders\(/.test(appSrc), 'T4 来源筛选清空');
 ok(/function clearSidebarRepoSearch\(/.test(appSrc), 'T4 搜索清空');
-ok(/toggleRepoPicker, closeRepoPicker, pickSidebarRepo, toggleRepoProvider, clearRepoProviders, clearSidebarRepoSearch/.test(appSrc),
-   'T4 app 对象暴露全部交互入口');
+// 导出表是对象字面量，顺序会随新增入口变动；这里只校验每个入口都在导出表里。
+const expStart = appSrc.indexOf('return {nav');
+const expEnd = appSrc.indexOf('};', expStart);
+const exportKeys = appSrc.slice(expStart, expEnd).split(',')
+  .map((s) => s.split(':')[0].trim());
+['toggleRepoPicker', 'closeRepoPicker', 'pickSidebarRepo', 'toggleRepoProvider',
+  'clearRepoProviders', 'clearSidebarRepoSearch'].forEach((n) => {
+  ok(exportKeys.indexOf(n) >= 0, 'T4 app 导出 ' + n);
+});
 ok(/function _resetSidebarRepoSearch[\s\S]*_sidebarProviders = \[\];/.test(appSrc),
    'T4 切换仓库时同时重置搜索与来源筛选');
 
 // T5 样式对齐「选择引擎」弹层
-ok(/\.sb-repopanel\{[\s\S]*border-radius:12px/.test(html), 'T5 弹层圆角');
+ok(/\.sb-repopanel\{[\s\S]*border-radius:18px/.test(html), 'T5 弹层圆角');
 ok(/\.sb-repochip\{[\s\S]*border-radius:999px/.test(html), 'T5 来源药丸标签');
-ok(/\.sb-repogroup\{/.test(html), 'T5 平台分组标题');
-ok(/\.sb-repoopt\.is-selected\{/.test(html), 'T5 当前项高亮');
+ok(/var icon = _repoIconOfValue\(v, \d+\)/.test(appSrc), 'T5 平台由每行图标标识，无分组标题');
+ok(/\.sb-repoopt-row\.is-selected\{background:var\(--rp-sel\)/.test(html), 'T5 当前项高亮落在整行');
+ok(/sb-repofoot-item" onclick="app\.pickSidebarRepo\('__add__'\)"/.test(html),
+   'T5 新增仓库入口固定在页脚');
 
 // T6 触发器文案以 currentRepo 为准：筛选重建 select（无 selected 项）时不得回写成占位/别的仓
 function extractFn(src, name) {
@@ -95,6 +104,9 @@ const triggerSrc = extractFn(appSrc, '_syncRepoPickerTrigger');
 function runTrigger(selOptions, selectedIndex, cur, placeholder) {
   const label = {
     textContent: '',
+    title: '',
+    removeAttribute() {},
+    setAttribute() {},
     classList: {
       _s: new Set(),
       add(c) { this._s.add(c); },
@@ -107,9 +119,14 @@ function runTrigger(selOptions, selectedIndex, cur, placeholder) {
   const currentRepo = () => cur;
   const stripRepoPrefix = (v) => String(v || '').replace(/^[a-z0-9_-]+:/i, '');
   const I18N = { t: () => placeholder || '选择仓库...' };
+  // 触发器还要读作用域守卫与平台图标；本用例只验证文案，两者用恒真/空图标桩。
+  const _repoInScope = () => true;
+  const _repoIconOfValue = () => '';
+  const _REPO_SWAP_ICON = '';
   const fn = new Function('$', 'currentRepo', 'stripRepoPrefix', 'I18N',
+    '_repoInScope', '_repoIconOfValue', '_REPO_SWAP_ICON',
     triggerSrc + '\nreturn _syncRepoPickerTrigger;')(
-    $, currentRepo, stripRepoPrefix, I18N);
+    $, currentRepo, stripRepoPrefix, I18N, _repoInScope, _repoIconOfValue, _REPO_SWAP_ICON);
   fn();
   return label;
 }
@@ -145,7 +162,7 @@ ok(!!(zh.repo && zh.repo.search_clear) && !!(en.repo && en.repo.search_clear),
    'T8 清除搜索词条 zh/en 双份存在');
 
 // T9 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 不再写第二套数值
-ok(/--rp-max-h:420px/.test(html) && (html.match(/--rp-max-h:420px/g) || []).length === 1,
+ok(/--rp-max-h:460px/.test(html) && (html.match(/--rp-max-h:460px/g) || []).length === 1,
    'T9 弹层高度上限只在 CSS 变量定义一次');
 ok(/\.sb-repopanel\{[^}]*max-height:var\(--rp-max-h\)/.test(html),
    'T9 .sb-repopanel 的 max-height 引用同一变量');
@@ -167,8 +184,8 @@ ok(/aria-pressed="' \+ \(on \? 'true' : 'false'\)/.test(appSrc),
    'T10 来源 chips 带 aria-pressed 多选语义');
 
 // T11 强调底反白字走主题令牌（I1）
-ok(/\.sb-repochip\.on\{[^}]*color:var\(--on-accent\)/.test(html),
-   'T11 chips 选中态反白字走 --on-accent');
+ok(/\.sb-repochip\.on\{[^}]*color:var\(--c\)/.test(html),
+   'T11 chips 选中态反白字走 --c');
 
 // T12 触发器文案的国际化：标签不挂 data-i18n（避免 i18n 回写），占位文案由 I18N.t 生成，
 //     语言切换由 grape:langchange 回调重算（而非等下次开弹层）。

@@ -390,7 +390,10 @@
     "pin": "Pin to top",
     "unpin": "Unpin",
     "pin_limit": "Pinned limit reached ({limit})",
-    "pin_failed": "Pin operation failed"
+    "pin_failed": "Pin operation failed",
+    "new_project": "New project",
+    "project_settings": "Project settings",
+    "open_on_platform": "Open on platform"
   },
   "toast": {
     "theme_switched_default": "Switched to Default theme",

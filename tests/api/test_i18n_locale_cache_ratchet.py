@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '48fe1290a77ef00a'
+LOCALE_FINGERPRINT = '115b90eef6022673'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -31,11 +31,33 @@ LOCALE_FINGERPRINT = '48fe1290a77ef00a'
 # 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
+# 2026-12-16：删 Chat 输入框的技能/插件选择器 → chat.json 的 skill/plugin 词条随之退役
+# （同属删除型变更，不抬 cacheVer；指纹随内容更新）。
+# 2026-12-16：市场/知识页词条随设计稿改名（场景→Loop、系统知识→项目知识、
+# 用户知识→个人知识），四页 cacheVer 同步抬档。
+# 2026-12-16：需求详情补 Loop 编排卡与事件历史表 → tasks.json 新增
+# loop_plan / ev_col_* / ev_no_events 词条，四页 cacheVer 同步抬档。
+# 2026-12-16：需求列表「任务」列合并编号与标题（tasks.workbench_columns.task）、
+# Loop 页场景作用域（dashboard.scene_scope_all/mine）、自动化页「我的自动化」
+# （autopilot.list.scope_mine）入库，四页 cacheVer 同步抬档。
+# 2026-12-17：需求页新增「指派给」下拉与任务 CSV 导出（tasks.create.assignee_*、
+# tasks.export_csv/export_empty），四页 cacheVer 同步抬档。
+# 2026-12-17：自动化分支下拉补三态文案（autopilot.advanced.branch_empty/branch_failed），
+# 四页 cacheVer 再次抬档。
+# 2026-12-17：聊天输入框恢复技能/插件/文件上传入口（chat.json 的 skill.*/plugin.*/
+# upload_file/skill_label/plugin_label 等词条重新入库），四页 cacheVer 同步抬档。
+# 2026-12-17：空间菜单当前项去掉「✓」前缀，换成纯状态词「当前」；同空间切换提示改用
+# 独立词条 already_current（避免提示退化成单个状态词），四页 cacheVer 同步抬档。
+# 2026-12-17：自动化页补状态胶囊与定时触发词条（autopilot.state_enabled/state_disabled/
+# trigger_schedule），知识与市场页头副标题随设计稿改写，四页 cacheVer 同步抬档。
+# 2026-12-17：新建需求弹窗标题去掉「+」前缀（tasks.create.modal_title），四页 cacheVer 同步抬档。
+# 2026-12-17：Loop 卡片改版式新增三阶段环图词条（dashboard.loop_kind_rd/loop_phase_*），
+# 四页 cacheVer 同步抬档。
 CACHE_VER = {
-    'index.html': ('194', '53'),
-    'admin.html': ('20261213-3', '20261114-23'),
-    'register.html': ('147', '45'),
-    'forgot.html': ('147', '45'),
+    'index.html': ('209', '53'),
+    'admin.html': ('20261217-9', '20261114-23'),
+    'register.html': ('160', '45'),
+    'forgot.html': ('160', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

@@ -518,14 +518,18 @@ defineExpose({ show, close })
 }
 .fb-file-btn {
   padding: 8px 14px;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1.5px solid var(--b, rgba(0, 0, 0, 0.12));
   background: var(--c, #fff);
   font-size: 12px;
-  font-weight: 500;
-  color: var(--t2, #3a3a3c);
+  font-weight: 600;
+  color: var(--t, #1d1d1f);
   cursor: pointer;
   font-family: inherit;
+}
+.fb-file-btn:hover {
+  background: var(--hover-row, #f5f5f7);
+  border-color: var(--t3, #86868b);
 }
 .fb-file-name {
   font-size: 12px;
@@ -543,22 +547,26 @@ defineExpose({ show, close })
 .fb-cancel {
   padding: 9px 20px;
   border-radius: 10px;
-  border: none;
-  background: var(--b, rgba(0, 0, 0, 0.06));
+  border: 1px solid var(--b, rgba(0, 0, 0, 0.12));
+  background: var(--c, #fff);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--t, #1d1d1f);
   cursor: pointer;
   font-family: inherit;
+}
+.fb-cancel:hover {
+  background: var(--hover-row, #f5f5f7);
+  border-color: var(--t3, #86868b);
 }
 .fb-submit {
   padding: 9px 24px;
   border-radius: 10px;
   border: none;
-  background: var(--a);
+  background: var(--t, #1d1d1f);
   font-size: 13px;
   font-weight: 600;
-  color: var(--on-accent);
+  color: var(--c, #fff);
   cursor: pointer;
   font-family: inherit;
 }

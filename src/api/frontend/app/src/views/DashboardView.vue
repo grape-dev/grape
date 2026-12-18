@@ -828,24 +828,32 @@
       <div class="apple-card dbv-marketcard">
         <div class="dbv-marketrow">
           <div class="dbv-loop-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg>
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>
           </div>
           <div style="flex: 1; min-width: 0">
             <div class="dbv-market-t">{{ t('market_intro_title') }}</div>
             <div class="dbv-market-d">{{ t('market_intro_desc') }}</div>
           </div>
           <button class="ap-btn" @click="G.app.nav('scene-market')">
-            {{ t('goto_market') }} →
+            <span>{{ t('goto_market') }}</span>
+            <svg class="wb-btn-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
           </button>
         </div>
       </div>
       <!-- 场景列表 -->
       <div class="dbv-scenecard wb-loop-scenes">
           <div class="cd-h dbv-scenehead">
-            <h2>
-              {{ t('scene_center_title') }}
-              <span class="dbv-scene-count">{{ sceneTotal }}</span>
-            </h2>
+            <div class="dbv-scenehead-left">
+              <div class="dbv-sceneseg">
+                <button :class="{ on: sceneScope === 'all' }" @click="switchSceneScope('all')">
+                  {{ t('scene_scope_all') }} <span class="dbv-sceneseg-cnt">{{ sceneAllTotal }}</span>
+                </button>
+                <button :class="{ on: sceneScope === 'mine' }" @click="switchSceneScope('mine')">
+                  {{ t('scene_scope_mine') }}
+                  <span v-if="sceneMineTotal !== null" class="dbv-sceneseg-cnt">{{ sceneMineTotal }}</span>
+                </button>
+              </div>
+            </div>
             <div class="dbv-scenehead-right">
               <div class="dbv-scenesearch">
                 <input
@@ -859,6 +867,24 @@
                   ✕
                 </button>
               </div>
+              <div class="dbv-sceneseg wb-loop-viewseg">
+                <button :class="{ on: sceneView === 'card' }" @click="sceneView = 'card'">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="3" y="3" width="8" height="8" rx="1.5" />
+                    <rect x="13" y="3" width="8" height="8" rx="1.5" />
+                    <rect x="3" y="13" width="8" height="8" rx="1.5" />
+                    <rect x="13" y="13" width="8" height="8" rx="1.5" />
+                  </svg>
+                  {{ t('scene_view_card') }}
+                </button>
+                <button :class="{ on: sceneView === 'table' }" @click="sceneView = 'table'">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="1.5" />
+                    <path d="M3 10h18M3 15h18M9 4v16" />
+                  </svg>
+                  {{ t('scene_view_table') }}
+                </button>
+              </div>
               <button class="ap-btn" @click="openSceneRecommendModal()">
                 {{ t('scene_recommend_rules') }}
               </button>
@@ -869,75 +895,180 @@
               >
                 {{ t('dv2.skill_scope_audit') }}
               </button>
-              <button class="ap-btn" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
+              <button class="ap-btn wb-loop-create" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
             </div>
           </div>
-          <div v-if="scenes.length" class="scn-list wb-loop-grid">
+          <div v-if="scenes.length && sceneView === 'card'" class="scn-list wb-loop-grid">
             <div
-              v-for="(s, idx) in scenes"
+              v-for="s in scenes"
               :key="s.id"
-              class="scn-row"
+              class="scn-row wb-loop-card"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
-              <div
-                class="scn-row-icon"
-                :style="{ background: morandiColors[idx % morandiColors.length] }"
-              >
-                {{ sceneIcon(s) }}
-              </div>
-              <div class="scn-row-mid">
-                <div style="display: flex; align-items: center; gap: 8px">
-                  <span class="scn-row-name">{{ s.display_name || s.name }}</span>
-                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
-                    {{ t('scene_pinned') }}
-                  </span>
-                  <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
-                  <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
-                    sceneUserSkillBadge(s)
-                  }}</span>
-                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
+              <div class="wb-loop-head">
+                <div class="wb-loop-ttl">
+                  <h3 class="wb-loop-title" :title="s.display_name || s.name">
+                    {{ s.display_name || s.name }}
+                  </h3>
+                  <span
+                    v-if="s.created_by"
+                    class="wb-loop-owner"
+                    :title="t('scene_owner_title', { owner: s.created_by })"
+                    ><i>@</i>{{ s.created_by }}</span
+                  >
                 </div>
-                <div class="dbv-scene-descrow">
-                  <span class="scn-row-desc" :title="s.description">{{
-                    s.description || '—'
-                  }}</span>
-                </div>
-              </div>
-              <div class="scn-row-chain">
-                <template v-for="(n, i) in sceneChain(s)" :key="i">
-                  <span v-if="i > 0" class="scn-arr">→</span>
-                  <span class="scn-tag" :style="chainTagStyle(n)">{{ chainTagLabel(n) }}</span>
-                </template>
-              </div>
-              <div class="scn-row-right">
                 <button
-                  class="scn-pin-toggle"
+                  class="scn-pin-toggle wb-loop-pin"
                   :class="{ on: s.is_pinned }"
+                  type="button"
                   :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
                   :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :aria-pressed="s.is_pinned ? 'true' : 'false'"
                   :disabled="!(dashOwner && dashName)"
                   @click.stop="toggleScenePin(s)"
                 >
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    :fill="s.is_pinned ? 'currentColor' : 'none'"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 17v5" />
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path
-                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                      d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"
                     />
                   </svg>
                 </button>
-                <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge">已开启 PR 订阅</span>
-                <span class="scn-branch-tag">🌿 {{ s.work_branch || 'main' }}</span>
               </div>
+              <p class="wb-loop-desc" :title="s.description">{{ s.description || '—' }}</p>
+              <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
+              <div class="wb-loop-ring" v-html="loopRingHtml(s)"></div>
+              <div class="wb-loop-foot">
+                <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge wb-loop-pr"
+                  >已开启 PR 订阅</span
+                >
+                <span
+                  class="scn-branch-tag"
+                  :title="t('scene_branch_running', { branch: s.work_branch || 'main' })"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="6.5" cy="5" r="2.3" />
+                    <circle cx="6.5" cy="19" r="2.3" />
+                    <circle cx="17.5" cy="8.5" r="2.3" />
+                    <path d="M6.5 7.3v9.4" />
+                    <path d="M17.5 10.8c0 4-5 4.7-11 4.7" />
+                  </svg>
+                  <span class="br">{{ s.work_branch || 'main' }}</span>
+                </span>
+                <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
+                  sceneUserSkillBadge(s)
+                }}</span>
+                <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
+                <span
+                  v-for="(n, ni) in loopExtraNodes(s)"
+                  :key="'extra-' + ni"
+                  class="scn-tag wb-loop-extra"
+                  :style="chainTagStyle(n)"
+                  >{{ chainTagLabel(n) }}</span
+                >
+                <div
+                  v-if="loopStat(s)"
+                  class="wb-loop-stat"
+                  :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
+                >
+                  <span class="k">需求</span><b class="v">{{ loopStat(s).total }}</b>
+                  <span class="vsep"></span>
+                  <b class="v rate" :title="'需求闭环率 ' + loopStat(s).rate + '%'"
+                    >{{ loopStat(s).rate }}<i>%</i></b
+                  >
+                </div>
+              </div>
+            </div>
+          </div>
+          <div v-if="scenes.length && sceneView === 'table'" class="loop-table wb-loop-table">
+            <div
+              v-for="s in scenes"
+              :key="s.id"
+              class="lp-row"
+              :class="{ pinned: s.is_pinned }"
+              @click="G.app.nav('scene-detail-local', s.id)"
+            >
+              <div class="lp-left">
+                <span class="lp-ic" aria-hidden="true">
+                  <svg v-if="s.scene_type === 'org'" viewBox="0 0 24 24">
+                    <path d="M4 10v4a1 1 0 0 0 1 1h2l1 4h2l-1-4h2l7 3V6l-7 3H5a1 1 0 0 0-1 1z" />
+                    <path d="M18 9.5a3 3 0 0 1 0 5" />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24">
+                    <path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3z" />
+                    <path d="M4.5 7.3L12 11.6l7.5-4.3M12 11.6V21" />
+                  </svg>
+                </span>
+                <div class="lp-main">
+                  <div class="lp-tit">
+                    <b :title="s.display_name || s.name">{{ s.display_name || s.name }}</b>
+                    <span
+                      v-if="s.created_by"
+                      class="lp-owner"
+                      :title="t('scene_owner_title', { owner: s.created_by })"
+                      ><i>@</i>{{ s.created_by }}</span
+                    >
+                    <button
+                      class="lp-pin"
+                      :class="{ on: s.is_pinned }"
+                      type="button"
+                      :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                      :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                      :aria-pressed="s.is_pinned ? 'true' : 'false'"
+                      :disabled="!(dashOwner && dashName)"
+                      @click.stop="toggleScenePin(s)"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        :fill="s.is_pinned ? 'currentColor' : 'none'"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M12 17v5" />
+                        <path
+                          d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                        />
+                      </svg>
+                    </button>
+                    <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge lp-pr"
+                      >已开启 PR 订阅</span
+                    >
+                  </div>
+                  <p class="lp-desc" :title="s.description">{{ s.description || '—' }}</p>
+                </div>
+              </div>
+              <div v-if="sceneChain(s).length" class="lp-flow">
+                <template v-for="(n, ni) in sceneChain(s)" :key="ni">
+                  <span v-if="ni" class="arr">→</span>
+                  <span class="node">{{ chainTagLabel(n) }}</span>
+                </template>
+              </div>
+              <span
+                v-if="loopStat(s)"
+                class="lp-stat"
+                :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
+              >
+                <span class="k">需求</span><b class="v">{{ loopStat(s).total }}</b>
+                <span class="vsep"></span>
+                <b class="v rate" :title="'需求闭环率 ' + loopStat(s).rate + '%'"
+                  >{{ loopStat(s).rate }}<i>%</i></b
+                >
+              </span>
+              <span
+                class="lp-branch"
+                :title="t('scene_branch_running', { branch: s.work_branch || 'main' })"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="6.5" cy="5" r="2.3" />
+                  <circle cx="6.5" cy="19" r="2.3" />
+                  <circle cx="17.5" cy="8.5" r="2.3" />
+                  <path d="M6.5 7.3v9.4" />
+                  <path d="M17.5 10.8c0 4-5 4.7-11 4.7" />
+                </svg>
+                <span class="br">{{ s.work_branch || 'main' }}</span>
+              </span>
             </div>
           </div>
           <!-- Issue #501：服务端分页 -->
@@ -1558,59 +1689,55 @@
       <div class="dbv-recmodal">
         <div class="dbv-rec-head">
           <h2>{{ t('scene_recommend_rules') }}</h2>
-          <button
-            class="ap-btn"
-            style="padding: 2px 8px; font-size: 16px"
-            @click="recDlg.open = false"
-          >
-            ×
-          </button>
+          <button type="button" class="dbv-rec-close" @click="recDlg.open = false">×</button>
         </div>
-        <div class="dbv-rec-sec">
-          <div class="dbv-rec-t">{{ t('recommend_fallback') }}</div>
-          <select v-model="recDlg.fallback" class="dbv-rec-sel">
-            <option v-if="!recDlg.scenes.length" value="">{{ t('loading') }}</option>
-            <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
-              {{ s.display_name || s.name || s.id }}
-            </option>
-          </select>
-          <div class="dbv-rec-hint">{{ t('recommend_fallback_hint') }}</div>
-        </div>
-        <div class="dbv-rec-sec dbv-rec-sep">
-          <div class="dbv-rec-t">{{ t('recommend_rules') }}</div>
-          <div class="dbv-rec-rules">
-            <div v-for="(r, i) in recDlg.rules" :key="i" class="dbv-rec-row">
-              <select v-model="r.scene_id" class="dbv-rec-rowsel">
-                <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
-                  {{ s.display_name || s.name || s.id }}
-                </option>
-              </select>
-              <input
-                v-model="r.condition"
-                :placeholder="t('recommend_condition_value')"
-                class="dbv-rec-rowinput"
-              />
-              <button
-                class="ap-btn ap-btn-d"
-                style="padding: 4px 8px; font-size: 14px"
-                @click="recDlg.rules.splice(i, 1)"
-              >
-                ×
-              </button>
-            </div>
+        <div class="dbv-rec-body">
+          <div class="dbv-rec-field">
+            <label class="dbv-rec-label">{{ t('recommend_fallback') }}</label>
+            <select v-model="recDlg.fallback" class="dbv-rec-sel">
+              <option v-if="!recDlg.scenes.length" value="">{{ t('loading') }}</option>
+              <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
+                {{ s.display_name || s.name || s.id }}
+              </option>
+            </select>
           </div>
-          <button
-            class="ap-btn dbv-addbtn-sm"
-            :disabled="!recDlg.loaded"
-            @click="recDlg.rules.push({ scene_id: '', condition: '' })"
-          >
-            + {{ t('recommend_add_rule') }}
-          </button>
-          <div class="dbv-rec-hint">{{ t('recommend_rules_hint') }}</div>
+          <div class="dbv-rec-hint dbv-rec-muted">{{ t('recommend_fallback_hint') }}</div>
+          <div class="dbv-rec-sec">
+            <div class="dbv-rec-t">{{ t('recommend_rules') }}</div>
+            <div class="dbv-rec-rules">
+              <div v-for="(r, i) in recDlg.rules" :key="i" class="dbv-rec-row">
+                <select v-model="r.scene_id" class="dbv-rec-rowsel">
+                  <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
+                    {{ s.display_name || s.name || s.id }}
+                  </option>
+                </select>
+                <input
+                  v-model="r.condition"
+                  :placeholder="t('recommend_condition_value')"
+                  class="dbv-rec-rowinput"
+                />
+                <button type="button" class="dbv-rec-del" @click="recDlg.rules.splice(i, 1)">×</button>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="dbv-rec-add"
+              :disabled="!recDlg.loaded"
+              @click="recDlg.rules.push({ scene_id: '', condition: '' })"
+            >
+              + {{ t('recommend_add_rule') }}
+            </button>
+            <div class="dbv-rec-hint">{{ t('recommend_rules_hint') }}</div>
+          </div>
         </div>
-        <div class="dbv-copy-btns" style="margin-top: 20px">
-          <button class="ap-btn" @click="recDlg.open = false">{{ t('cancel') }}</button>
-          <button class="ap-btn" :disabled="!recDlg.loaded" @click="saveSceneRecommend()">
+        <div class="dbv-rec-foot">
+          <button type="button" class="dbv-rec-btn" @click="recDlg.open = false">{{ t('cancel') }}</button>
+          <button
+            type="button"
+            class="dbv-rec-btn dbv-rec-btn-p"
+            :disabled="!recDlg.loaded"
+            @click="saveSceneRecommend()"
+          >
             {{ t('save') }}
           </button>
         </div>
@@ -1718,11 +1845,31 @@ const scenes = ref([])
 const sceneTotal = ref(0)
 const scenePage = ref(1)
 const sceneQuery = ref('')
+// 「个人」作用域：按创建人过滤（后端 created_by 参数），条数随响应带回，切页不再额外请求
+const sceneScope = ref('all')
+const sceneView = ref('card')
+const sceneMineTotal = ref(null)
+const sceneAllTotal = ref(0)
 let sceneSearchTimer = null
 const scenePageSize = () => G.window._sceneListPageSize || 20
 const sceneTotalPages = computed(() =>
   Math.max(1, Math.ceil((sceneTotal.value || 0) / scenePageSize()))
 )
+function currentSceneOwner() {
+  try {
+    const u = JSON.parse(G.localStorage.getItem('user') || 'null')
+    return (u && u.username) || ''
+  } catch (e) {
+    return ''
+  }
+}
+function switchSceneScope(scope) {
+  if (sceneScope.value === scope) return
+  sceneScope.value = scope
+  G.window._sceneListOwner = scope === 'mine' ? currentSceneOwner() : ''
+  G.window._sceneListPage = 1
+  reloadSceneList()
+}
 function onSceneSearchInput() {
   clearTimeout(sceneSearchTimer)
   sceneSearchTimer = setTimeout(commitSceneSearch, 300)
@@ -1778,6 +1925,9 @@ function reloadSceneList() {
   }
 }
 const scenePipelines = ref({})
+// 场景维度的需求量与闭环率：由仓库需求全量列表按 scene_id 聚合
+const loopStats = ref({})
+let loopStatsReq = 0
 const dashOwner = ref('')
 const dashName = ref('')
 // 同名仓跨平台隔离：仓库级 GET/PUT 统一带上当前仓库的平台，后端据此精确落到那一行
@@ -2492,6 +2642,12 @@ function t(key, vars) {
     scene_name_placeholder: '请输入场景名称',
     desc_optional: '描述（可选）',
     scene_recommend_rules: '智能推荐规则',
+    scene_view_card: '卡片',
+    scene_view_table: '表格',
+    loop_kind_rd_name: '研发',
+    loop_kind_rd_tag: 'LOOP',
+    scene_owner_title: 'LOOP 所有者：@{owner}',
+    scene_branch_running: '当前在跑分支：{branch}',
     copy_scene: '复制场景',
     confirm_copy_scene: '复制场景',
     copy_scene_hint: '将复制该场景的完整配置为可编辑副本，源场景不受影响。',
@@ -3251,6 +3407,86 @@ function sceneChain(s) {
   const pipeline = scenePipelines.value[s.id] || {}
   return pipeline.nodes || []
 }
+// Loop 卡环图：研发三阶段与智能体的归位关系，未列入的节点由 loopExtraNodes 兜底展示
+const LOOP_PHASES = [
+  { key: 'understand', slot: 't', agents: ['vod', 'issue'] },
+  { key: 'implement', slot: 'r', agents: ['coding'] },
+  { key: 'verify', slot: 'l', agents: ['sre', 'qa'] },
+]
+function loopNodeTag(n) {
+  return String((n && (n.tag || n.id)) || '').toLowerCase()
+}
+function loopExtraNodes(s) {
+  const known = new Set(LOOP_PHASES.flatMap((p) => p.agents))
+  return sceneChain(s).filter((n) => !known.has(loopNodeTag(n)))
+}
+// 弧段与三阶段同位：该阶段存在节点时按顺时针深→浅渐变点亮，否则画整段灰弧
+function loopRingHtml(s) {
+  const nodes = sceneChain(s)
+  const phases = LOOP_PHASES.map((p) => ({
+    ...p,
+    label: t('loop_phase_' + p.key),
+    nodes: nodes.filter((n) => p.agents.includes(loopNodeTag(n))),
+  }))
+  const stages = phases
+    .map((p) => {
+      const tags = p.nodes
+        .map((n) => `<span class="wb-lr-tag">${esc(loopNodeTag(n))}</span>`)
+        .join('')
+      return (
+        `<div class="wb-lr-stage ${p.slot}${p.nodes.length ? '' : ' off'}">` +
+        `<div class="wb-lr-name">${esc(p.label)}</div>` +
+        `<div class="wb-lr-skills">${tags}</div></div>`
+      )
+    })
+    .join('')
+  const R = 47
+  const CX = 66
+  const CY = 66
+  const C = 2 * Math.PI * R
+  const arcLen = C / 3 - 10
+  const A0 = -143.9
+  const SEG = 360 / 3
+  const SPAN = (arcLen / C) * 360
+  const pt = (a, r) => {
+    const rad = (a * Math.PI) / 180
+    return [CX + r * Math.cos(rad), CY + r * Math.sin(rad)]
+  }
+  const arcD = (a1, a2) => {
+    const p1 = pt(a1, R)
+    const p2 = pt(a2, R)
+    return `M${p1[0].toFixed(2)} ${p1[1].toFixed(2)}A${R} ${R} 0 0 1 ${p2[0].toFixed(2)} ${p2[1].toFixed(2)}`
+  }
+  const mix = (a, b, k) =>
+    `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * k)).join(',')})`
+  const C_LIGHT = [181, 126, 209]
+  const C_DEEP = [129, 69, 181]
+  const arcs = [0, 1, 2]
+    .map((i) => {
+      const start = A0 + i * SEG
+      const end = start + SPAN
+      if (!phases[i].nodes.length) {
+        return `<path d="${arcD(start, end)}" fill="none" stroke="#d9d9e0" stroke-width="6" stroke-linecap="round"/>`
+      }
+      const parts = []
+      const N = 12
+      for (let k = 0; k < N; k++) {
+        const p1 = start + ((end - start) * k) / N
+        const p2 = start + ((end - start) * (k + 1)) / N
+        const g = ((((p1 + p2) / 2 - A0) % 360) + 360) % 360 / 360
+        parts.push(
+          `<path d="${arcD(p1, p2)}" fill="none" stroke="${mix(C_DEEP, C_LIGHT, g)}" stroke-width="6" stroke-linecap="round"/>`
+        )
+      }
+      return parts.join('')
+    })
+    .join('')
+  return (
+    `<div class="wb-lr">` +
+    `<div class="wb-lr-gauge"><svg viewBox="0 0 132 132">${arcs}</svg>` +
+    `<div class="wb-lr-center"><b>${esc(t('loop_kind_rd_name'))}</b><span>${esc(t('loop_kind_rd_tag'))}</span></div></div>${stages}</div>`
+  )
+}
 // Issue #4041：场景中心列表卡「个人技能·所有者」徽标（与节点/详情卡同口径）
 function sceneUserSkillBadge(s) {
   const nodes = sceneChain(s)
@@ -3455,6 +3691,18 @@ function renderDash(data) {
   scenes.value = data._scenes || []
   // Issue #501：分页总数（老后端无 total 时回退当前页条数）与页码/检索词回填
   sceneTotal.value = typeof data._scenesTotal === 'number' ? data._scenesTotal : scenes.value.length
+  // 作用域回填：个人过滤响应的 total 即个人条数；「全部」条数由后端在同一响应里
+  // 对称 COUNT 带回（_scenesAllTotal）。切作用域会整视图重挂，组件 ref 不跨重挂存活。
+  const _scopeOwner = (G.window._sceneListOwner || '').trim()
+  sceneScope.value = _scopeOwner ? 'mine' : 'all'
+  if (_scopeOwner) {
+    sceneMineTotal.value = sceneTotal.value
+    if (typeof data._scenesAllTotal === 'number') sceneAllTotal.value = data._scenesAllTotal
+  } else {
+    sceneAllTotal.value = sceneTotal.value
+    sceneMineTotal.value =
+      typeof data._scenesMineTotal === 'number' ? data._scenesMineTotal : null
+  }
   scenePage.value = G.window._sceneListPage || 1
   sceneQuery.value = G.window._sceneListQ || ''
   role.value = data.role || 'Member'
@@ -3479,6 +3727,7 @@ function renderDash(data) {
   // 缺失时才回退单独拉取，避免同表数据双请求
   if (data._pipelines) scenePipelines.value = data._pipelines
   else loadScenePipelines(owner, name)
+  loadLoopStats(owner, name)
   // Issue #407: 创建模式自动恢复
   const autoEdit = getDashEditMode()
   if (autoEdit && autoEdit.mode === 'create' && owner && name) {
@@ -3500,6 +3749,37 @@ function loadScenePipelines(owner, name) {
     .catch(function () {
       scenePipelines.value = {}
     })
+}
+// 取全量列表而非分页 total：分页 total 计入 PR 订阅伪卡片，只有全量返回的是真实需求；闭环口径为 status=completed。
+function loadLoopStats(owner, name) {
+  const req = ++loopStatsReq
+  loopStats.value = {}
+  if (!owner || !name) return
+  API()
+    .get('/issues/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name) + '?per_page=0')
+    .then(function (d) {
+      if (req !== loopStatsReq) return
+      const acc = {}
+      ;(d.issues || []).forEach(function (it) {
+        const sid = it.scene_id
+        if (!sid) return
+        const row = acc[sid] || (acc[sid] = { total: 0, closed: 0 })
+        row.total += 1
+        if (it.status === 'completed') row.closed += 1
+      })
+      const out = {}
+      Object.keys(acc).forEach(function (sid) {
+        const row = acc[sid]
+        out[sid] = { total: row.total, rate: Math.round((row.closed / row.total) * 100) }
+      })
+      loopStats.value = out
+    })
+    .catch(function () {
+      if (req === loopStatsReq) loopStats.value = {}
+    })
+}
+function loopStat(s) {
+  return (s && loopStats.value[s.id]) || null
 }
 
 // ═══ Issue #407: 草稿持久化（1小时过期） ═══
@@ -5490,20 +5770,20 @@ onBeforeUnmount(function () {
 /* 按钮 */
 .ap-btn {
   padding: 7px 18px;
-  border-radius: 999px;
+  border-radius: 10px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   transition: all 0.2s ease;
-  background: transparent;
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  color: var(--a);
+  background: var(--c);
+  border: 1px solid var(--b);
+  color: var(--t);
   font-family: inherit;
 }
 .ap-btn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ap-btn-d {
   border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
@@ -5576,6 +5856,8 @@ onBeforeUnmount(function () {
   margin-top: 2px;
 }
 .dbv-rolepill {
+  display: inline-block;
+  white-space: nowrap;
   font-size: 10px;
   font-weight: 500;
   color: var(--a-text);
@@ -5609,11 +5891,11 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--y) 15%, transparent);
   color: var(--y);
   border: 1px solid color-mix(in srgb, var(--y) 30%, transparent);
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 6px 16px;
   cursor: pointer;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
 }
 .dbv-hostbanner button:hover {
   background: var(--y);
@@ -5669,6 +5951,43 @@ onBeforeUnmount(function () {
   align-items: center;
   justify-content: space-between;
   margin-bottom: 14px;
+}
+.dbv-scenehead-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+/* 作用域分段：全部 / 个人（个人 = 我创建的 Loop，切档即重拉第一页） */
+.dbv-sceneseg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg);
+}
+.dbv-sceneseg button {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t2);
+  cursor: pointer;
+}
+.dbv-sceneseg button.on {
+  background: var(--c);
+  color: var(--t);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.dbv-sceneseg-cnt {
+  margin-left: 2px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.dbv-sceneseg button.on .dbv-sceneseg-cnt {
+  color: var(--t2);
 }
 .dbv-scene-count {
   font-size: 10px;
@@ -5726,17 +6045,7 @@ onBeforeUnmount(function () {
   font-size: 10px;
   color: var(--t3);
 }
-/* Repo-shared pin state: badge for pinned scenes, toggle on the row. */
-.dbv-pin-badge {
-  font-size: 10px;
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(255, 159, 10, 0.12);
-  color: #c77b00;
-  border: 1px solid rgba(255, 159, 10, 0.25);
-  white-space: nowrap;
-}
+/* Repo-shared pin toggle on the row. */
 .scn-pin-toggle {
   display: inline-flex;
   align-items: center;
@@ -6333,15 +6642,17 @@ onBeforeUnmount(function () {
 .ap-nd-engbtn {
   font-size: 12px;
   padding: 3px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--t2);
+  border: 1px solid var(--b);
+  border-radius: 10px;
+  background: var(--c);
+  font-weight: 600;
+  color: var(--t);
   cursor: pointer;
 }
 .ap-nd-engbtn:hover {
-  border-color: var(--a-text);
-  color: var(--a-text);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ap-arr {
   font-size: 18px;
@@ -6618,7 +6929,7 @@ onBeforeUnmount(function () {
 .dbv-detect-btn {
   font-size: 12px;
   padding: 4px 12px;
-  border-radius: 999px;
+  border-radius: 10px;
   white-space: nowrap;
 }
 
@@ -7206,14 +7517,15 @@ onBeforeUnmount(function () {
   padding: 16px 32px 20px;
 }
 .skm-ghost {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--t3);
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
   font-family: inherit;
   font-size: 12.5px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   padding: 9px 16px;
-  border-radius: 999px;
+  border-radius: 10px;
   cursor: pointer;
   transition:
     color 0.16s ease,
@@ -7222,30 +7534,30 @@ onBeforeUnmount(function () {
 }
 .skm-ghost:hover {
   color: var(--t);
-  border-color: var(--hairline);
-  background: var(--bg);
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
 }
 .skm-cta {
   border: none;
-  background: var(--a);
-  color: var(--on-accent);
+  background: var(--t);
+  color: var(--c);
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.1em;
   padding: 10px 28px;
-  border-radius: 999px;
+  border-radius: 10px;
   cursor: pointer;
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--a) 28%, transparent);
+  box-shadow: none;
   transition:
     transform 0.16s ease,
     box-shadow 0.16s ease,
     background 0.16s ease;
 }
 .skm-cta:hover {
-  background: var(--ah, var(--a));
+  background: color-mix(in srgb, var(--t) 82%, var(--c));
   transform: translateY(-1px);
-  box-shadow: 0 10px 26px color-mix(in srgb, var(--a) 36%, transparent);
+  box-shadow: none;
 }
 .skm-cta:active {
   transform: translateY(0) scale(0.99);
@@ -8089,91 +8401,216 @@ onBeforeUnmount(function () {
   padding: 2px 10px;
   font-size: 11px;
 }
-/* 推荐规则弹窗 */
-.dbv-recmodal {
-  width: 680px;
-  max-height: 85vh;
+/* 推荐规则弹窗：头部 / 内容 / 底部，对齐原型弹框布局 */
+.rtv-modal-ov .dbv-recmodal {
+  width: 520px;
+  max-width: 92vw;
+  max-height: 86vh;
   overflow-y: auto;
-  background: color-mix(in srgb, var(--c) 92%, transparent);
-  backdrop-filter: blur(28px) saturate(200%);
-  border-radius: 18px;
-  border: 1px solid var(--hairline);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
-  padding: 28px;
+  padding: 0;
+  background: var(--c, #fff) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border: none !important;
+  border-radius: 14px !important;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4) !important;
+  color: var(--t, #1d1d1f);
 }
 .dbv-rec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--hairline, #ececee);
 }
 .dbv-rec-head h2 {
-  font-size: 15px;
-  font-weight: 600;
   margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--t, #1d1d1f);
 }
-.dbv-rec-sec {
-  margin-bottom: 20px;
+.dbv-rec-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #f2f2f4;
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease;
 }
-.dbv-rec-sep {
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
-  padding-top: 16px;
+.dbv-rec-close:hover {
+  background: #e8e8ec;
 }
-.dbv-rec-t {
-  font-size: 13px;
+.dbv-rec-body {
+  padding: 18px 20px;
+}
+.dbv-rec-field {
+  margin-bottom: 14px;
+}
+.dbv-rec-label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--t);
-  margin-bottom: 8px;
+  line-height: 1.55;
+  color: var(--t2, #6e6e73);
+}
+.dbv-rec-sel,
+.dbv-rec-rowsel,
+.dbv-rec-rowinput {
+  border: 1px solid var(--b, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  line-height: 1.55;
+  outline: none;
 }
 .dbv-rec-sel {
   width: 100%;
-  padding: 8px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
+  padding: 9px 11px;
   font-size: 13px;
-  background: var(--bg);
-  color: var(--t);
-  outline: none;
   cursor: pointer;
-  font-family: inherit;
+}
+.dbv-rec-t {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.55;
+  color: var(--t, #1d1d1f);
 }
 .dbv-rec-hint {
-  font-size: 11px;
-  color: var(--t3);
-  margin-top: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--t3, #86868b);
+}
+.dbv-rec-muted {
+  margin: -8px 0 16px;
+}
+.dbv-rec-sec {
+  margin: 0;
 }
 .dbv-rec-rules {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  margin-bottom: 8px;
 }
 .dbv-rec-row {
   display: flex;
-  gap: 8px;
   align-items: center;
+  gap: 8px;
 }
 .dbv-rec-rowsel {
-  flex: 0 0 200px;
-  padding: 7px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  font-size: 13px;
-  background: var(--bg);
-  outline: none;
+  flex: none;
+  width: 150px;
+  padding: 8px 10px;
+  font-size: 12.5px;
   cursor: pointer;
-  font-family: inherit;
-  color: var(--t);
 }
 .dbv-rec-rowinput {
   flex: 1;
-  padding: 7px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  font-size: 12px;
-  outline: none;
-  background: var(--bg);
+  min-width: 0;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.dbv-rec-del {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #fdecec;
+  color: #ff3b30;
   font-family: inherit;
-  color: var(--t);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease;
+}
+.dbv-rec-del:hover {
+  background: #fbdede;
+}
+.dbv-rec-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.dbv-rec-add:hover:not(:disabled) {
+  background: var(--bg, #ececee);
+  border-color: var(--hairline, #ececee);
+}
+.dbv-rec-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--hairline, #ececee);
+}
+.dbv-rec-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--hairline, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.dbv-rec-btn:hover:not(:disabled) {
+  background: var(--bg, #ececee);
+  border-color: var(--hairline, #ececee);
+}
+.dbv-rec-btn-p {
+  border-color: var(--t, #1d1d1f);
+  background: var(--t, #1d1d1f);
+  color: var(--c, #fff);
+}
+.dbv-rec-btn-p:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--t, #1d1d1f) 88%, var(--c, #fff));
+  background: color-mix(in srgb, var(--t, #1d1d1f) 88%, var(--c, #fff));
+  color: var(--c, #fff);
+}
+.dbv-rec-add:disabled,
+.dbv-rec-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* ═══ 引擎选择弹窗：视觉与技能弹窗同步（2026-11-18）═══

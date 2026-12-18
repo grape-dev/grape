@@ -18,7 +18,7 @@
         <div class="apv-toolbar">
           <div class="apv-scopes">
             <button
-              v-for="sc in ['all', 'enabled', 'disabled']"
+              v-for="sc in ['all', 'mine', 'enabled', 'disabled']"
               :key="sc"
               :class="['bt bt-s', scope === sc ? 'bt-tg' : 'bt-o']"
               @click="scope = sc"
@@ -57,7 +57,8 @@
         <!-- 表格 -->
         <div v-if="loadError" class="error">{{ loadError }}</div>
         <div v-else-if="!loaded" class="loading">{{ tc('loading') }}</div>
-        <div v-else-if="tasks.length === 0" class="apv-empty">
+        <!-- 空态只在卡片视图呈现（模板引导是卡片形态）；表格视图仍需给出列结构 -->
+        <div v-else-if="tasks.length === 0 && listLayout !== 'table'" class="apv-empty">
           <div class="apv-empty-ic">⏰</div>
           <p class="apv-empty-t">{{ tt('list.empty_title') }}</p>
           <p class="apv-empty-d">{{ tt('list.empty_desc') }}</p>
@@ -79,14 +80,14 @@
             {{ tt('list.empty_create') }}
           </button>
         </div>
-        <div v-else-if="filtered.length === 0" class="apv-nomatch">{{ tt('list.no_match') }}</div>
+        <div v-else-if="filtered.length === 0 && tasks.length > 0" class="apv-nomatch">{{ tt('list.no_match') }}</div>
         <div v-else class="apv-grid" :class="{ 'apv-grid--cards': listLayout === 'cards' }">
           <div class="apv-gridrow apv-gridhead">
-            <div class="apv-c-ck"></div>
             <div class="apv-c-name apv-th" @click="sortBy('name')">
               {{ tt('list.col_name') }}
               <span v-if="sortField === 'name'">{{ sortDir === 'asc' ? '↑' : '↓' }}</span>
             </div>
+            <div class="apv-c-wb apv-th">{{ tt('list.col_work_branch') }}</div>
             <div class="apv-c-cron apv-th">{{ tt('list.col_schedule') }}</div>
             <div class="apv-c-last apv-th" @click="sortBy('lastRun')">
               {{ tt('list.col_last_run') }}
@@ -102,21 +103,18 @@
           <div
             v-for="t in filtered"
             :key="t.id"
-            :class="['apv-gridrow', selected.has(t.id) ? 'apv-row-sel' : '']"
+            class="apv-gridrow"
           >
-            <div class="apv-c-ck">
-              <input
-                type="checkbox"
-                :checked="selected.has(t.id)"
-                @click.stop="toggleSelect(t.id)"
-              />
-            </div>
             <div class="apv-c-name apv-cname" @click="goDetail(t.id)">
               <span class="apv-card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
               <span>{{ t.name }}</span>
-              <span v-if="t.work_branch" class="apv-wb-chip">🌿 {{ t.work_branch }}</span>
+              <span v-if="t.work_branch && listLayout === 'cards'" class="apv-wb-chip">🌿 {{ t.work_branch }}</span>
             </div>
-            <div class="apv-c-cron apv-mono">{{ t.cron }}</div>
+            <div class="apv-c-wb">
+              <span v-if="t.work_branch" class="apv-wb-chip" :title="t.work_branch">🌿 {{ t.work_branch }}</span>
+              <span v-else class="apv-wb-none">—</span>
+            </div>
+            <div class="apv-c-cron apv-mono"><span class="apv-trig-label">{{ tt('list.trigger_schedule') }}</span><span>{{ t.cron }}</span></div>
             <div class="apv-c-last">
               <span class="apv-card-label">{{ tt('list.col_last_run') }}</span>
               <span class="apv-dot" :style="{ background: lastColor(t) }"></span>
@@ -142,29 +140,14 @@
                 :title="tt('detail.engine_detached_unavailable')"
                 >⚠</span
               >
-              <span v-if="t.enabled" class="apv-on">●</span>
-              <span v-else class="apv-off">○</span>
+              <span v-if="t.enabled" class="apv-state apv-state-on"><i class="apv-state-dot"></i>{{ tt('list.state_enabled') }}</span>
+              <span v-else class="apv-state apv-state-off"><i class="apv-state-dot"></i>{{ tt('list.state_disabled') }}</span>
             </div>
             <div class="apv-c-act">
               <button class="apv-kebab" @click.stop="toggleRowMenu(t.id, $event)">⋯</button>
             </div>
           </div>
-        </div>
-        <!-- 批量操作条 -->
-        <div v-if="selected.size > 0" class="apv-batchbar">
-          <span class="ts">{{ selected.size }} selected</span>
-          <button class="bt bt-s bt-o" @click="batchToggle(true)">
-            {{ tt('list.batch_enable_all') }}
-          </button>
-          <button class="bt bt-s bt-o" @click="batchToggle(false)">
-            {{ tt('list.batch_pause_all') }}
-          </button>
-          <button class="bt bt-s bt-r" @click="batchDelete()">
-            {{ tt('list.batch_delete_all') }}
-          </button>
-          <button class="bt bt-s bt-o" @click="selected.clear()">
-            {{ tt('list.batch_clear') }}
-          </button>
+          <div v-if="tasks.length === 0" class="apv-gridempty">{{ tt('list.empty_title') }}</div>
         </div>
       </div>
     </template>
@@ -281,11 +264,16 @@
           </div>
           <div class="apv-adv-wbsel" :class="{ off: !detailWbOn }">
             <select v-model="detailWbBranch" class="apv-input">
-              <option v-if="!detailBranches.length" value="">{{ tc('loading') }}</option>
+              <option v-if="detailWbFallback" :value="detailWbBranch">{{ detailWbBranch }}</option>
+              <option v-else-if="detailBranchState.loading" value="">{{ tc('loading') }}</option>
+              <option v-else-if="!detailBranches.length" value="">{{ tt('advanced.branch_empty') }}</option>
               <option v-for="br in detailBranches" :key="br.name" :value="br.name">
                 {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
               </option>
             </select>
+            <div v-if="detailBranchState.error" class="apv-hint">
+              {{ tt('advanced.branch_failed', { msg: detailBranchState.error }) }}
+            </div>
           </div>
           <div>
             <label class="apv-lbl-s">{{ tt('advanced.custom_fields_label') }}</label>
@@ -673,12 +661,16 @@
               </div>
               <div class="apv-adv-wbsel" :class="{ off: !dlg.wbOn }">
                 <select v-model="dlg.workBranch" class="apv-input">
-                  <option v-if="!dlgBranches.length" value="">{{ tc('loading') }}</option>
+                  <option v-if="dlgBranchState.loading" value="">{{ tc('loading') }}</option>
+                  <option v-else-if="!dlgBranches.length" value="">{{ tt('advanced.branch_empty') }}</option>
                   <option v-for="br in dlgBranches" :key="br.name" :value="br.name">
                     {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                   </option>
                 </select>
-                <div class="apv-hint">{{ tt('form.work_branch_hint') }}</div>
+                <div v-if="dlgBranchState.error" class="apv-hint">
+                  {{ tt('advanced.branch_failed', { msg: dlgBranchState.error }) }}
+                </div>
+                <div v-else class="apv-hint">{{ tt('form.work_branch_hint') }}</div>
               </div>
               <div>
                 <label class="apv-lbl-s">{{ tt('form.custom_fields_label') }}</label>
@@ -1083,7 +1075,6 @@ const listLayout = ref('cards')
 const sortField = ref('name')
 const sortDir = ref('asc')
 const search = ref('')
-const selected = reactive(new Set())
 // 详情页状态
 const detailId = ref(null)
 const detail = ref(null)
@@ -1098,7 +1089,13 @@ const findingsLoadingFor = ref(null)
 const detailWbOn = ref(false)
 const detailWbBranch = ref('')
 const detailBranches = ref([])
-detailBranches.value._isDetail = true
+// 分支列表拉取失败或尚未返回时仍保留已保存分支的可见选项，避免配置看起来为空
+const detailWbFallback = computed(function () {
+  const cur = detailWbBranch.value
+  return !!cur && !detailBranches.value.some((b) => b.name === cur)
+})
+// 空列表 ≠ 仍在加载：请求失败也要落到可见结果，否则下拉永远停在「加载中」。
+const detailBranchState = reactive({ loading: false, error: '' })
 const detailCustomFields = ref([])
 // Issue #3812：会话失效态（横幅 + 重新登录入口）与高频轮询节奏常量。
 // logPollers 替代旧的 logPollTimers：每个执行槽一个会话感知轮询器，
@@ -1128,6 +1125,7 @@ const dlg = reactive({
 })
 const dlgCustomFields = ref([])
 const dlgBranches = ref([])
+const dlgBranchState = reactive({ loading: false, error: '' })
 const selectedEngines = reactive(new Set())
 const engines = ref([])
 // Issue #486：引擎列表按表单所属仓库过滤并缓存，切仓需重拉（避免跨仓串缓存）
@@ -1283,7 +1281,8 @@ function loadTasks() {
 }
 const filtered = computed(() => {
   let list = tasks.value.slice()
-  if (scope.value === 'enabled') list = list.filter((t) => t.enabled)
+  if (scope.value === 'mine') list = list.filter(isMine)
+  else if (scope.value === 'enabled') list = list.filter((t) => t.enabled)
   else if (scope.value === 'disabled') list = list.filter((t) => !t.enabled)
   if (search.value) {
     const q = search.value.toLowerCase()
@@ -1305,7 +1304,22 @@ const filtered = computed(() => {
   })
   return list
 })
+// 归属只看后端下发的 created_by（用户 id）；拿不到当前用户时一律不算「我的」，
+// 不按名字或角色猜，避免把别人的自动化显示在自己名下。
+function isMine(t) {
+  if (t.created_by === null || t.created_by === undefined) return false
+  let uid = null
+  try {
+    const u = JSON.parse(G.localStorage.getItem('user') || 'null')
+    uid = u && u.id
+  } catch (e) {
+    uid = null
+  }
+  if (uid === null || uid === undefined) return false
+  return String(t.created_by) === String(uid)
+}
 function scopeCount(sc) {
+  if (sc === 'mine') return tasks.value.filter(isMine).length
   if (sc === 'enabled') return tasks.value.filter((t) => t.enabled).length
   if (sc === 'disabled') return tasks.value.filter((t) => !t.enabled).length
   return tasks.value.length
@@ -1316,10 +1330,6 @@ function sortBy(field) {
     sortField.value = field
     sortDir.value = 'asc'
   }
-}
-function toggleSelect(id) {
-  if (selected.has(id)) selected.delete(id)
-  else selected.add(id)
 }
 function lastColor(t) {
   return t.last_run_at
@@ -1367,30 +1377,6 @@ function deleteFromMenu() {
   const id = rowMenu.id
   closeRowMenu()
   deleteTask(id)
-}
-// 批量
-function batchToggle(enabled) {
-  selected.forEach(function (id) {
-    API()
-      .put('/autopilot/tasks/' + id, { enabled: !!enabled })
-      .catch(function () {})
-  })
-  setTimeout(loadTasks, 300)
-}
-function batchDelete() {
-  app().showConfirm(
-    tt('list.confirm_delete_selected', { count: selected.size }),
-    function () {
-      Array.from(selected).forEach(function (id) {
-        API()
-          .del('/autopilot/tasks/' + id)
-          .catch(function () {})
-      })
-      selected.clear()
-      setTimeout(loadTasks, 300)
-    },
-    { danger: true }
-  )
 }
 // 单个操作
 function toggleTask(id) {
@@ -1839,7 +1825,9 @@ function loadDetail(id) {
         show: !computeIsSecret(f.name, f.is_secret),
       }))
       loadExecutions(id)
-      loadBranches(t.repo_key, detailBranches)
+      loadBranches(t.repo_key, detailBranches, detailBranchState, function (branches) {
+        if (!detailWbBranch.value) detailWbBranch.value = branches[0].name
+      })
       API()
         .get('/autopilot/tasks/' + id + '/subscription')
         .then(function (d) {
@@ -1851,26 +1839,28 @@ function loadDetail(id) {
       detailError.value = tt('detail.load_failed', { msg: e.message || e })
     })
 }
-function loadBranches(repoKeyRaw, target) {
+function loadBranches(repoKeyRaw, target, state, pickDefault) {
   const repoKey = repoKeyRaw || ''
-  if (!repoKey) return
+  target.value = []
+  state.loading = false
+  state.error = ''
   const rk = stripRepoPrefix(repoKey)
   const parts = rk.split('/')
-  if (parts.length !== 2) return
+  if (!parts[0] || parts.length !== 2) return
+  state.loading = true
   API()
     .get('/scenes/branches/' + parts[0] + '/' + parts[1] + '?repo_key=' + encodeURIComponent(rk))
     .then(function (b) {
       const branches = (b && b.branches) || []
       target.value = branches
-      // 默认选第一项（若当前值为空）
-      if (!detailWbBranch.value && target._isDetail && branches.length) {
-        detailWbBranch.value = branches[0].name
-      }
-      if (!dlg.workBranch && !target._isDetail && branches.length) {
-        dlg.workBranch = branches[0].name
-      }
+      state.loading = false
+      // 默认选第一项（若当前值为空）；哪个选择器在加载由调用方决定
+      if (branches.length) pickDefault(branches)
     })
-    .catch(function () {})
+    .catch(function (e) {
+      state.loading = false
+      state.error = (e && e.message) || String(e || '')
+    })
 }
 function toggleEnabled(id, enabled) {
   API()
@@ -2448,13 +2438,21 @@ function showCreate(templateId) {
   syncCron()
   // 加载分支列表（当前仓库）
   const repo = currentRepo()
-  if (repo) {
-    // 前缀必须跟随仓库实际平台；原来先剥常见前缀再硬拼 'gitcode:'，gitee/gitlab 仓会去错平台拉分支
-    const rkFull = repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider })
-    const prov = providerFromRepoKey(rkFull)
-    const rk = rkFull.slice(rkFull.indexOf(':') + 1)
-    if (prov && rk.split('/').length === 2) loadBranches(prov + ':' + rk, dlgBranches)
-  }
+  // 前缀必须跟随仓库实际平台；原来先剥常见前缀再硬拼 'gitcode:'，gitee/gitlab 仓会去错平台拉分支
+  const rkFull = repo
+    ? repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider })
+    : ''
+  const prov = providerFromRepoKey(rkFull)
+  const rk = rkFull.slice(rkFull.indexOf(':') + 1)
+  // 无仓库/仓库键不完整也要走一次 reset，否则下拉会带着上一个任务的加载态或错误
+  loadBranches(
+    prov && rk.split('/').length === 2 ? prov + ':' + rk : '',
+    dlgBranches,
+    dlgBranchState,
+    function (branches) {
+      if (!dlg.workBranch) dlg.workBranch = branches[0].name
+    }
+  )
 }
 function editTask(id) {
   dlg.editingId = id
@@ -2487,7 +2485,9 @@ function editTask(id) {
       parseCron(cron.value)
       syncCron()
       // 分支列表：用 task.repo_key
-      loadBranches(t.repo_key, dlgBranches)
+      loadBranches(t.repo_key, dlgBranches, dlgBranchState, function (branches) {
+        if (!dlg.workBranch) dlg.workBranch = branches[0].name
+      })
     })
     .catch(function (e) {
       app().showToast(tt('list.load_failed', { msg: e.message || e }))
@@ -2904,7 +2904,7 @@ onBeforeUnmount(function () {
 /* 表格 */
 .apv-grid {
   display: grid;
-  grid-template-columns: 32px minmax(120px, 1fr) 130px 110px 110px 60px 36px;
+  grid-template-columns: minmax(120px, 1fr) 140px 130px 110px 110px 60px 36px;
   gap: 0;
   font-size: 12px;
   margin-top: 12px;
@@ -2934,13 +2934,6 @@ onBeforeUnmount(function () {
 .apv-th {
   cursor: pointer;
 }
-.apv-c-ck {
-  padding: 0 8px;
-}
-.apv-c-ck input {
-  cursor: pointer;
-  accent-color: var(--a-text);
-}
 .apv-c-name {
   cursor: pointer;
   overflow: hidden;
@@ -2958,6 +2951,27 @@ onBeforeUnmount(function () {
   font-size: 10px;
   color: var(--t3);
   font-weight: 400;
+}
+.apv-c-wb {
+  overflow: hidden;
+}
+.apv-c-wb .apv-wb-chip {
+  display: inline-block;
+  max-width: 100%;
+  margin-left: 0;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #f5f5f7;
+  color: #6e6e73;
+  font-size: 10.5px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+.apv-wb-none {
+  color: var(--t3);
 }
 .apv-c-cron {
   color: var(--t3);
@@ -2986,14 +3000,6 @@ onBeforeUnmount(function () {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-}
-.apv-on {
-  color: #28a745;
-  font-size: 11px;
-}
-.apv-off {
-  color: var(--t3);
-  font-size: 11px;
 }
 /* Issue #3733：不可派发徽标（列表状态列） */
 .apv-warn {
@@ -3046,9 +3052,6 @@ onBeforeUnmount(function () {
   color: var(--t3);
   font-size: 16px;
   line-height: 1;
-}
-.apv-row-sel > div {
-  background: rgba(49, 104, 224, 0.06);
 }
 .apv-gridrow:not(.apv-gridhead):hover > div {
   background: rgba(0, 0, 0, 0.03);
@@ -3112,20 +3115,16 @@ onBeforeUnmount(function () {
 .apv-tpl-more {
   margin-top: 16px;
 }
+.apv-gridempty {
+  grid-column: 1 / -1;
+  padding: 32px 8px;
+  text-align: center;
+  color: var(--t3);
+}
 .apv-nomatch {
   padding: 24px;
   text-align: center;
   color: var(--t3);
-}
-/* 批量条 */
-.apv-batchbar {
-  margin-top: 8px;
-  padding: 8px 12px;
-  background: var(--bg);
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 /* 详情页 */
 .apv-dp-head {
@@ -3399,14 +3398,15 @@ onBeforeUnmount(function () {
 }
 .apv-logbtn {
   font-size: 10px;
-  color: var(--a);
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  border-radius: 999px;
+  color: var(--t);
+  border: 1px solid var(--b);
+  border-radius: 10px;
   padding: 2px 10px;
   flex-shrink: 0;
   cursor: pointer;
   white-space: nowrap;
-  background: none;
+  background: var(--c);
+  font-weight: 600;
 }
 .apv-exec-arrow {
   font-size: 10px;
@@ -4114,12 +4114,13 @@ onBeforeUnmount(function () {
   margin-left: auto;
 }
 .ev__tl-btn {
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  background: transparent;
-  color: var(--a);
-  border-radius: 999px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   transition:
     background 0.18s,
@@ -4127,9 +4128,9 @@ onBeforeUnmount(function () {
     border-color 0.18s;
 }
 .ev__tl-btn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ev__tl-info {
   display: flex;
@@ -4488,14 +4489,15 @@ onBeforeUnmount(function () {
   padding: 16px 32px 20px;
 }
 .skm-ghost {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--t3);
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
   font-family: inherit;
   font-size: 12.5px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   padding: 9px 16px;
-  border-radius: 999px;
+  border-radius: 10px;
   cursor: pointer;
   transition:
     color 0.16s ease,
@@ -4504,30 +4506,30 @@ onBeforeUnmount(function () {
 }
 .skm-ghost:hover {
   color: var(--t);
-  border-color: var(--hairline);
-  background: var(--bg);
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
 }
 .skm-cta {
   border: none;
-  background: var(--a);
-  color: var(--on-accent);
+  background: var(--t);
+  color: var(--c);
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.1em;
   padding: 10px 28px;
-  border-radius: 999px;
+  border-radius: 10px;
   cursor: pointer;
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--a) 28%, transparent);
+  box-shadow: none;
   transition:
     transform 0.16s ease,
     box-shadow 0.16s ease,
     background 0.16s ease;
 }
 .skm-cta:hover {
-  background: var(--ah, var(--a));
+  background: color-mix(in srgb, var(--t) 82%, var(--c));
   transform: translateY(-1px);
-  box-shadow: 0 10px 26px color-mix(in srgb, var(--a) 36%, transparent);
+  box-shadow: none;
 }
 .skm-cta:active {
   transform: translateY(0) scale(0.99);

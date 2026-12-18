@@ -142,7 +142,7 @@
                   <button class="bt bt-o bt-xs" :title="t('sbx.tpl_edit_tip')" @click="openEditTemplate(tpl)">✏ {{ t('sbx.edit') }}</button>
                   <button class="bt bt-o bt-xs" :title="tpl.enabled ? (t('sbx.tpl_disable_tip')) : (t('sbx.tpl_enable_tip'))" @click="toggleTemplate(tpl)">{{ tpl.enabled ? '⏸ ' + (t('sbx.disable')) : '▶ ' + (t('sbx.enable')) }}</button>
                   <button class="bt bt-o bt-xs" :title="t('sbx.tpl_check_tip')" :disabled="checkingTemplateId === tpl.id" @click="checkTemplate(tpl)">{{ checkingTemplateId === tpl.id ? (t('sbx.checking')) : '🏥 ' + (t('sbx.check')) }}</button>
-                  <button class="bt bt-o bt-xs" style="color: #dc2626" :title="t('sbx.tpl_delete_tip')" @click="deleteTemplate(tpl)">🗑 {{ t('sbx.delete') }}</button>
+                  <button class="bt bt-o bt-xs" style="color: var(--r) !important" :title="t('sbx.tpl_delete_tip')" @click="deleteTemplate(tpl)">🗑 {{ t('sbx.delete') }}</button>
                 </td>
               </tr>
             </tbody>
@@ -232,7 +232,7 @@
         </div>
         <div style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px">
           <button class="bt bt-o bt-s" @click="showProviderDialog = false">{{ t('sbx.cancel') }}</button>
-          <button class="bt bt-o bt-s" style="background: var(--a); color: #fff; border-color: var(--a)" @click="saveProvider">{{ t('sbx.save') }}</button>
+          <button class="bt bt-p bt-s" @click="saveProvider">{{ t('sbx.save') }}</button>
         </div>
       </div>
     </div>
@@ -311,7 +311,7 @@
         </div>
         <div class="sbx-foot">
           <button class="bt bt-o bt-s" @click="showTemplateDialog = false">{{ t('sbx.cancel') }}</button>
-          <button class="bt bt-o bt-s" style="background: var(--a); color: #fff; border-color: var(--a)" @click="saveTemplate">{{ t('sbx.save') }}</button>
+          <button class="bt bt-p bt-s" @click="saveTemplate">{{ t('sbx.save') }}</button>
         </div>
       </div>
     </div>

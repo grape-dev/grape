@@ -1132,8 +1132,12 @@ def _reauth_hint(provider: str, user: dict) -> "tuple[str, str]":
             "credential_invalid")
 
 
+_LOCAL_DEMO_REPO_KEY = "gitcode:grape-local-demo/developer-portal"
+_LOCAL_DEMO_DESCRIPTION = "Local demo: Developer Portal"
+
+
 def _local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: str = "") -> list[dict]:
-    """List the explicitly seeded development fixture without requiring a VCS connection."""
+    """List the development fixture without requiring a VCS connection."""
     if request is None or request.client is None:
         return []
     loopback = {"127.0.0.1", "::1"}
@@ -1145,9 +1149,15 @@ def _local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: 
     if is_production() or get_db_backend() != "sqlite":
         return []
     uid = user["id"]
+    # 同步会按平台前缀重建缓存行，演示仓无上游来源，重建后不会自己回来；
+    # 每次补齐才能让这个 fixture 在本地持续可用。
+    try:
+        user_db.ensure_local_demo_repo(uid, _LOCAL_DEMO_REPO_KEY, _LOCAL_DEMO_DESCRIPTION)
+    except Exception as e:  # noqa: BLE001 - 补齐失败时只是没有演示仓，不阻断仓库列表
+        log.warning(f"local demo repo ensure failed: {e}")
     rows = [row for row in user_db.get_user_repos(uid)
-            if row["repo_key"] == "gitcode:grape-local-demo/developer-portal"
-            and row.get("description") == "Local demo: Developer Portal" and row.get("is_join")]
+            if row["repo_key"] == _LOCAL_DEMO_REPO_KEY
+            and row.get("description") == _LOCAL_DEMO_DESCRIPTION and row.get("is_join")]
     if not rows:
         return []
     return [

@@ -155,8 +155,12 @@
     "failed": "Delete failed: {msg}"
   },
   "switch_org": {
+    "title": "Switch space",
+    "view": "View space",
+    "create": "+ Create space",
     "success": "Organization switched",
-    "current": "✓ Current",
+    "current": "Current",
+    "already_current": "Already in this space",
     "no_repos": "No hosted repositories in this organization. Please host a repository first."
   },
   "my_orgs": "My Organizations",

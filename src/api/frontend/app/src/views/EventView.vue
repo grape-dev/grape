@@ -2732,14 +2732,15 @@ onMounted(function () {
   font-size: 11px;
   margin-left: auto;
 }
-/* 次要按钮（全屏/日志工具）：透明底 + 淡蓝描边 + 蓝字，hover 实心蓝 */
+/* 次要按钮（全屏/日志工具）：白底 + 灰描边 + 墨字，hover 中性加深 */
 .ev__fsbtn {
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  background: transparent;
-  color: var(--a);
-  border-radius: 999px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   transition:
     background 0.18s,
@@ -2747,9 +2748,9 @@ onMounted(function () {
     border-color 0.18s;
 }
 .ev__fsbtn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ev__ctxgrid {
   display: grid;
@@ -2882,14 +2883,15 @@ onMounted(function () {
   align-items: center;
   flex-shrink: 0;
 }
-/* 删除/危险（清空对话）：透明底 + 红描边 + 红字，hover 实心红 */
+/* 删除/危险（清空对话）：白底 + 红描边 + 红字，hover 实心红 */
 .ev__clearbtn {
   border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
-  background: transparent;
+  background: var(--c);
   color: var(--r);
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -3035,12 +3037,13 @@ onMounted(function () {
 }
 /* 日志弹窗工具按钮（Teleport 到 body，不进 #pageContent，所以样式只能写这里）*/
 .ev__tl-btn {
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  background: transparent;
-  color: var(--a);
-  border-radius: 999px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   transition:
     background 0.18s,
@@ -3048,9 +3051,9 @@ onMounted(function () {
     border-color 0.18s;
 }
 .ev__tl-btn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ev__tl-kill {
   border-color: color-mix(in srgb, var(--r) 55%, transparent);

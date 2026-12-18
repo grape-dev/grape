@@ -460,15 +460,16 @@ onMounted(function () {
   align-self: flex-start;
   padding: 5px 10px;
   border: 1px solid var(--glass-border);
-  border-radius: var(--r-control);
+  border-radius: 10px;
   background: var(--c-bg);
-  color: var(--c-text-2);
+  color: var(--c-text);
   font-size: var(--f-caption);
+  font-weight: 600;
   cursor: pointer;
 }
 .ag__back:hover {
-  color: var(--c-text);
-  border-color: var(--c-accent);
+  background: var(--hover-row);
+  border-color: color-mix(in srgb, var(--c-text) 16%, var(--glass-border));
 }
 .ag__src {
   font-size: var(--f-caption);

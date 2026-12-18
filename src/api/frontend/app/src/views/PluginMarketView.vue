@@ -2466,10 +2466,6 @@ onBeforeUnmount(function () {
   background: var(--g-fill);
   border-color: var(--g-fill);
 }
-.pm__create-btn {
-  color: var(--a);
-  border-color: var(--a);
-}
 
 /* ═══ 创建向导（Issue #5518）：步骤条 + 预览编辑 + 命令勾选 ═══ */
 .pm__wsteps {
@@ -2651,9 +2647,16 @@ onBeforeUnmount(function () {
   margin: 0;
   text-align: left;
 }
-.pm__del-btn {
-  color: var(--r);
-  border-color: var(--r);
+/* 全局按钮皮肤把 .bt-o 的字色与描边固定为墨色，危险按钮需要更高特异度才留得住红色 */
+.bt.bt-o.pm__del-btn {
+  background: var(--c) !important;
+  color: var(--r) !important;
+  border-color: var(--r) !important;
+}
+.bt.bt-o.pm__del-btn:hover {
+  background: var(--r) !important;
+  border-color: var(--r) !important;
+  color: var(--on-accent) !important;
 }
 
 /* 搜索命中原因行 */

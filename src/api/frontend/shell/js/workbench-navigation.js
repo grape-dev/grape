@@ -187,11 +187,51 @@
     return Boolean(current);
   }
 
+  // Loop 页头在项目场景、流水线两个视图常驻；视图归属与副标题中的当前页签名
+  // 由这里显式声明。流水线入口保留在侧栏「发现 → 更多功能 → 流水线」及各详情页跳转。
+  const LOOP_VIEWS = ['dash', 'pipe'];
+  const LOOP_VIEW_LABELS = {
+    dash: { zh: '项目场景', en: 'Project scenarios' },
+    pipe: { zh: '流水线', en: 'Pipeline' },
+  };
+
+  // 副标题尾部补「当前仓库 · 当前页签名」；仓库未选择时只保留 slogan。
+  function syncLoopContext(section, view, active) {
+    const ctx = section.querySelector('.wb-loop-context');
+    if (!ctx) return;
+    const label = LOOP_VIEW_LABELS[view];
+    if (!active || !label) {
+      ctx.hidden = true;
+      return;
+    }
+    let repo = '';
+    try {
+      repo = (JSON.parse(sessionStorage.getItem('currentRepo')) || {}).fullName || '';
+    } catch (_) {}
+    if (!repo) {
+      ctx.hidden = true;
+      return;
+    }
+    const labelWrap = document.createElement('span');
+    labelWrap.className = 'wb-label';
+    for (const lang of ['zh', 'en']) {
+      const span = document.createElement('span');
+      span.lang = lang;
+      span.textContent = label[lang];
+      labelWrap.append(span);
+    }
+    ctx.replaceChildren(document.createTextNode(' · ' + repo + ' · '), labelWrap);
+    ctx.hidden = false;
+  }
+
   window.workbenchNavigation = {
     sync(view) {
       document.getElementById('mainView').dataset.workbenchView = view || '';
       document.getElementById('nav-settings-gitcode').classList.toggle('act', syncTabs(settings, view));
-      links.get('nav-dash').classList.toggle('act', syncTabs(loop, view));
+      const loopActive = LOOP_VIEWS.indexOf(view) !== -1;
+      loop.hidden = !loopActive;
+      links.get('nav-dash').classList.toggle('act', loopActive);
+      syncLoopContext(loop, view, loopActive);
       if (view === 'observability') links.get('nav-obs-cockpit').classList.add('act');
       for (const control of document.querySelectorAll('#wbPrimary a, #wbDiscoverButton, .wb-settings-nav a')) {
         const label = control.querySelector(language('[lang="zh"]', '[lang="en"]')).textContent;

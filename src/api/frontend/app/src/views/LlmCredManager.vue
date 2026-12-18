@@ -28,7 +28,7 @@
           <div style="font-size: 10px; color: var(--t3); margin-top: 2px">{{ t('updated_at') }}: {{ c.updated_at || '—' }}</div>
         </div>
         <button v-if="c.enabled" class="bt bt-o bt-s" @click="toggle(c.id, false)">{{ t('action.disable') }}</button>
-        <button v-else class="bt bt-o bt-s" style="color: var(--g); border-color: var(--g)" @click="toggle(c.id, true)">{{ t('action.enable') }}</button>
+        <button v-else class="bt bt-o bt-s" style="color: var(--g) !important; border-color: var(--g) !important" @click="toggle(c.id, true)">{{ t('action.enable') }}</button>
         <button class="bt bt-o bt-s" @click="openEdit(c)">{{ t('action.edit') }}</button>
         <button class="bt bt-r bt-s" @click="remove(c.id)">{{ t('action.delete') }}</button>
       </div>

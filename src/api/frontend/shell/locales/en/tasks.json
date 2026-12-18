@@ -1,10 +1,10 @@
 {
   "workbench_columns": {
+    "task": "Task",
     "title": "Requirement",
     "owner": "Assignee",
     "repo": "Repository",
     "back": "Back to table",
-    "preview": "Preview",
     "table": "Table"
   },
   "page_title": "Issues Center",
@@ -27,6 +27,11 @@
   "back_to_board": "Back to Board",
   "back_to_requirement": "Back to Requirement",
   "event_history": "Event History",
+  "loop_plan": "Loop Orchestration",
+  "ev_col_node": "Node",
+  "ev_col_time": "Time",
+  "ev_col_event": "Event",
+  "ev_no_events": "No events yet",
   "filter": "Filter",
   "filter_status": "Status",
   "filter_creator": "Creator",
@@ -102,7 +107,7 @@
   },
   "create": {
     "btn_new": "+ New Requirement",
-    "modal_title": "+ New Requirement",
+    "modal_title": "New Requirement",
     "repo_label": "Repository: ",
     "repo_empty": "— (Please open a repository page first)",
     "title_label": "Title",
@@ -119,6 +124,8 @@
     "scene_not_ready_suffix": " (not ready)",
     "scene_not_ready_hint": "The scene depends on skills not yet delivered and is not selectable; please create the task with a normal pipeline instead",
     "assignee_hint": "Creator = current logged-in account, set automatically",
+    "assignee_label": "Assignee",
+    "assignee_auto": "Not specified (default)",
     "creator_label": "Creator: ",
     "subtask_mode_label": "Multi-Requirement Mode",
     "subtask_mode_hint": "When enabled, Issue Agent will split the requirement into multiple sub-requirements for separate execution",

@@ -4060,34 +4060,9 @@ onBeforeUnmount(function () {
   --rtv-tg-chat: #38bdf8;
 }
 
-/* 暗色档：危险按钮（.bt-r）由实心红改成「卡片同色底 + 红描边 + 红字」。
+/* 暗色档：危险按钮由实心红改成「卡片同色底 + 红描边 + 红字」，由 app.css 的按钮皮肤统一。
  * 徽章/药丸不再各写一套暗色特例：统一 color-mix(基色, 提亮字 / 透明底)，基色由 --rtv-* 提档。 */
-:root[data-theme-mode='dark'] .rtv .bt-r {
-  background: var(--c) !important;
-  color: #ff453a !important;
-  border: 1px solid color-mix(in srgb, #ff453a 55%, transparent) !important;
-}
-:root[data-theme-mode='dark'] .rtv .bt-r:hover {
-  background: color-mix(in srgb, #ff453a 14%, transparent) !important;
-  border-color: #ff453a !important;
-}
-@media (prefers-color-scheme: dark) {
-  :root[data-theme-mode='auto'] .rtv .bt-r {
-    background: var(--c) !important;
-    color: #ff453a !important;
-    border: 1px solid color-mix(in srgb, #ff453a 55%, transparent) !important;
-  }
-  :root[data-theme-mode='auto'] .rtv .bt-r:hover {
-    background: color-mix(in srgb, #ff453a 14%, transparent) !important;
-    border-color: #ff453a !important;
-  }
-}
 
-/* 暗色下「浅底 accent 药丸」8% 透明度在黑底上看不见，抬到 18%（tint 随手 --a 走） */
-:root[data-theme-mode='dark'] .rtv .bt-p {
-  background: color-mix(in srgb, var(--a) 18%, transparent) !important;
-  border-color: color-mix(in srgb, var(--a) 28%, transparent) !important;
-}
 @media (prefers-color-scheme: dark) {
   :root[data-theme-mode='auto'] .rtv {
     --bg: #232326;
@@ -4134,51 +4109,6 @@ onBeforeUnmount(function () {
     --ring: 0 0 0 1px color-mix(in srgb, var(--r) 40%, transparent);
     --bar-bad: color-mix(in srgb, var(--r) 55%, var(--c));
   }
-  :root[data-theme-mode='auto'] .rtv .bt-p {
-    background: color-mix(in srgb, var(--a) 18%, transparent) !important;
-    border-color: color-mix(in srgb, var(--a) 28%, transparent) !important;
-  }
-}
-/* 工具栏/卡片按钮：对齐 origin/weekly-11 的 apple 主题口径
-   （apple-theme.css §6 + §22a：药丸 980px、13px、8px 18px、min-height 36px；
-    .bt-p 浅蓝底蓝字、.bt-o 白底蓝字、.bt-r 实心红） */
-.rtv :is(.bt, .bt-p, .bt-o, .bt-g, .bt-r) {
-  border-radius: 980px !important;
-  font-size: 13px !important;
-  padding: 8px 18px !important;
-  font-weight: 500 !important;
-  line-height: 1.2 !important;
-  min-height: 36px !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 6px !important;
-}
-.rtv .bt-p {
-  background: color-mix(in srgb, var(--a) 8%, transparent) !important;
-  color: var(--a) !important;
-  border: 1px solid color-mix(in srgb, var(--a) 12%, transparent) !important;
-}
-.rtv .bt-p:hover {
-  background: color-mix(in srgb, var(--a) 12%, transparent) !important;
-}
-.rtv .bt-o {
-  background: var(--c) !important;
-  color: var(--a) !important;
-  border: 1px solid var(--b) !important;
-}
-.rtv .bt-o:hover {
-  background: color-mix(in srgb, var(--a) 4%, transparent) !important;
-  border-color: var(--a) !important;
-}
-.rtv .bt-r {
-  background: var(--r) !important;
-  color: #fff !important;
-  border: none !important;
-}
-.rtv .bt-s {
-  padding: 5px 14px !important;
-  font-size: 12px !important;
-  min-height: 30px !important;
 }
 .rtv .loading,
 .rtv .error {

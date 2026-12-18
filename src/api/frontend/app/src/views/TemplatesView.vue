@@ -1293,20 +1293,6 @@ select.tv-field-input {
   border-color: var(--a);
   color: var(--a);
 }
-.tv-modal-foot .bt {
-  border-radius: 980px;
-  height: 34px;
-  box-sizing: border-box;
-  padding: 0 18px;
-  line-height: 32px;
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  transition:
-    transform 0.12s ease,
-    background 0.18s,
-    border-color 0.18s;
-}
 .tv-modal-foot .bt:active {
   transform: scale(0.98);
 }
