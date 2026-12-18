@@ -68,12 +68,94 @@ def test_table_registry_coverage():
 
 
 def test_schema_mode_disabled_by_default(monkeypatch):
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     from src.kernel import db as kdb
     importlib.reload(kdb)
     assert kdb.schema_mode_enabled() is False
     sql = "SELECT * FROM managed_repos WHERE repo_key=?"
     assert kdb.qualify_sql(sql) == sql
+
+
+def test_schema_mode_default_follows_topology(monkeypatch):
+    """未设 GRAPE_SCHEMA_MODE 时按拓扑取默认：SQLite 恒关，MySQL 统一拓扑开、分库关。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+
+    # SQLite：无 env → 关；即使声明 unified / 默认库名 → 仍关
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
+    assert kdb.schema_mode_enabled() is False
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt")
+    assert kdb.schema_mode_enabled() is False
+
+    # MySQL + 统一拓扑声明 → 默认开（即使库名非默认三名）
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    assert kdb.schema_mode_enabled() is True
+
+    # MySQL + 主连接库名 ∈ SCHEMAS → 默认开（未声明拓扑）
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt")
+    assert kdb.schema_mode_enabled() is True
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_runtime")
+    assert kdb.schema_mode_enabled() is True
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_insight")
+    assert kdb.schema_mode_enabled() is True
+
+    # MySQL + 领域分库命名 → 默认关
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    assert kdb.schema_mode_enabled() is False
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt_db")
+    assert kdb.schema_mode_enabled() is False
+
+    # MySQL + 未提供库名（无法判拓扑）→ 保守关闭
+    monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "")
+    assert kdb.schema_mode_enabled() is False
+
+
+def test_schema_mode_topology_explicit_overrides(monkeypatch):
+    """GRAPE_DB_TOPOLOGY 显式声明覆盖自动检测；GRAPE_SCHEMA_MODE 最优先。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+
+    # split 强制关：即使库名碰巧等于注册 schema
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "split")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt")
+    assert kdb.schema_mode_enabled() is False
+
+    # 显式 GRAPE_SCHEMA_MODE 最优先
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "0")
+    assert kdb.schema_mode_enabled() is False
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "split")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+    assert kdb.schema_mode_enabled() is True
+
+
+def test_qualify_sql_bypassed_on_split_topology(monkeypatch):
+    """分库拓扑下 qualify_sql 不改写注册表表名——init_db DDL 保持裸名（无 grape_mgmt. 限定）。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    assert kdb.schema_mode_enabled() is False
+    sql = "CREATE TABLE IF NOT EXISTS user_credentials (id VARCHAR(191))"
+    assert kdb.qualify_sql(sql) == sql
+    from src.domains.mgmt.user import db as user_db
+    ddl = user_db._CREDENTIALS_DDL
+    assert "grape_mgmt." not in kdb.qualify_sql(ddl)
+    assert "CREATE TABLE IF NOT EXISTS user_credentials" in kdb.qualify_sql(ddl)
 
 
 # ===== qualify_sql 改写安全面 =====
