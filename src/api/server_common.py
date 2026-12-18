@@ -558,6 +558,15 @@ def _gsb_selftest_strict_ready() -> bool:
         "1", "true", "on", "yes")
 
 
+def _gsb_selftest_failing() -> "list[str]":
+    """连续失败达阈值的服务名；阈值与轮次判定归自检模块，这里不重复算。"""
+    try:
+        from src.kernel.gsb.selftest import failing_services
+        return failing_services()
+    except Exception:  # noqa: BLE001 - 读不到自检结果时按「不摘流」处理
+        return []
+
+
 def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,
                   drain_file: "str | None" = None) -> None:
     """Liveness / readiness health endpoints.
@@ -672,11 +681,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             checks["migration"] = "ok"
         # 严格就绪开关默认关闭：自检失败只暴露不摘流，否则一次总线抖动会让四实例同时下线。
         if _gsb_selftest_strict_ready():
-            _sel = _gsb_selftest_snapshot()
-            _failing = sorted(
-                k for k, v in _sel.items()
-                if isinstance(v, dict) and int(v.get("consecutive_failures") or 0) >= 2
-            )
+            _failing = _gsb_selftest_failing()
             if _failing:
                 checks["gsb_selftest"] = "error: " + ",".join(_failing)
                 if status == "ok":

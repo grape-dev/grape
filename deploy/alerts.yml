@@ -1097,14 +1097,14 @@ groups:
 
 
   # GSB 自检连续失败（Issue #7535）：自检失败此前只有 WARNING，告警通道与健康视图都看不到。
-  # 连续两轮失败（自检周期默认 300s）才算总线到该服务不通，一次采样抖动不告警。
+  # 「连续多少轮算不通」由进程判定后发布 gsb_selftest_failing，规则只读判定结果。
   - name: grape-gsb
     rules:
       - alert: GrapeGsbSelftestFailing
-        expr: gsb_selftest_consecutive_failures >= 2
+        expr: gsb_selftest_failing == 1
         for: 0m
         labels:
           severity: warning
         annotations:
-          summary: "GSB selftest failing for {{ $labels.service }} ({{ $value }} consecutive rounds)"
-          description: "The GSB selftest probe for service {{ $labels.service }} has failed {{ $value }} consecutive rounds. Look for `GSB candidates exhausted` events for service={{ $labels.service }}, check the service registry (grape_t_gsb_service_registry) for live instances, and read the gsb_selftest field of /health on each instance. See Issue #7535."
+          summary: "GSB selftest failing for {{ $labels.service }}"
+          description: "The GSB selftest probe for service {{ $labels.service }} keeps failing, so the service bus cannot reach it. Look for `GSB candidates exhausted` / `GSB candidates suppressed` events for service={{ $labels.service }}, check the service registry (grape_t_gsb_service_registry) for live instances, and read the gsb_selftest field of /health on each instance. See Issue #7535."

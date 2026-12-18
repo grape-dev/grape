@@ -21,6 +21,10 @@ from src.kernel.gsb.provider import get_service, is_remote_mode
 
 SELFTEST_INTERVAL = int(os.environ.get("GRAPE_GSB_SELFTEST_INTERVAL", "300"))
 
+#: 连续失败达到该轮数才算总线到该服务不通——一次采样抖动不告警、不摘流。
+#: 告警规则读进程已判定的 ``gsb_selftest_failing``，阈值只在这里定义。
+SELFTEST_FAILING_ROUNDS = 2
+
 # 服务名 → (方法名, 说明)。只挑无参只读方法，避免影响业务数据。
 _PROBES = (
     ("runtime", "get_runtimes"),
@@ -67,6 +71,7 @@ def _record(service: str, method: str, err: str | None) -> int:
     if err:
         _gsb_metrics.observe_selftest_failure(service, method)
     _gsb_metrics.set_selftest_consecutive(service, consecutive)
+    _gsb_metrics.set_selftest_failing(service, consecutive >= SELFTEST_FAILING_ROUNDS)
     return consecutive
 
 
@@ -84,6 +89,13 @@ def selftest_snapshot() -> dict:
         }
         for svc, row in rows.items()
     }
+
+
+def failing_services(threshold: int = SELFTEST_FAILING_ROUNDS) -> list[str]:
+    """连续失败达阈值的服务名（健康视图据此判定，阈值只在这里定义）。"""
+    with _STATE_LOCK:
+        rows = {svc: row["consecutive_failures"] for svc, row in _STATE.items()}
+    return sorted(svc for svc, rounds in rows.items() if int(rounds or 0) >= threshold)
 
 
 def reset_selftest_state() -> None:

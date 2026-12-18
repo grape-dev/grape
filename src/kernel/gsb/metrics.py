@@ -19,6 +19,7 @@ _WRITE_AMBIGUOUS: Any = None
 # 自检失败与连续失败轮数：自检失败此前只有 WARNING，告警与健康视图都看不到。
 _SELFTEST_FAILURES: Any = None
 _SELFTEST_CONSECUTIVE: Any = None
+_SELFTEST_FAILING: Any = None
 
 _BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
 
@@ -38,7 +39,7 @@ def install(registry: Any) -> None:
     幂等：重复调用不会重复注册（重复注册会抛 ValueError，这里直接忽略）。
     """
     global _CLIENT_REQUESTS, _CLIENT_DURATION, _WRITE_AMBIGUOUS
-    global _SELFTEST_FAILURES, _SELFTEST_CONSECUTIVE
+    global _SELFTEST_FAILURES, _SELFTEST_CONSECUTIVE, _SELFTEST_FAILING
     if _CLIENT_REQUESTS is not None:
         return
     from prometheus_client import Counter, Gauge, Histogram
@@ -79,6 +80,14 @@ def install(registry: Any) -> None:
         _SELFTEST_CONSECUTIVE = Gauge(
             "gsb_selftest_consecutive_failures",
             "Consecutive GSB selftest rounds that failed for a service.",
+            ["service"],
+            registry=registry,
+        )
+        # 「连续 N 轮失败」这一判定由进程按自检模块的阈值给出，告警规则只读结果：
+        # 规则里再写一遍阈值，两处就会各自漂移。
+        _SELFTEST_FAILING = Gauge(
+            "gsb_selftest_failing",
+            "GSB selftest currently failing for a service (1 = failing).",
             ["service"],
             registry=registry,
         )
@@ -140,6 +149,13 @@ def set_selftest_consecutive(service: str, rounds: int) -> None:
     if _SELFTEST_CONSECUTIVE is None:
         return
     _SELFTEST_CONSECUTIVE.labels(service=service).set(float(rounds))
+
+
+def set_selftest_failing(service: str, failing: bool) -> None:
+    """发布某服务是否已达「连续失败」判定（未安装指标时为 no-op）。"""
+    if _SELFTEST_FAILING is None:
+        return
+    _SELFTEST_FAILING.labels(service=service).set(1.0 if failing else 0.0)
 
 
 def _prune_events(now: float) -> None:
