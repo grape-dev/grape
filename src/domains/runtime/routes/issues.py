@@ -4882,9 +4882,8 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         _rk_in = _resolve_rk(f"{owner}/{repo}")
     # Issue #2118：组织场景入口校验（org-only 模板只能由组织上下文使用）
     _repo_key = _rk_in
-    if str(user.get("auth_type") or "") == "api_key":
-        from src.api.deps import check_repo_write_access as _check_repo_write
-        _check_repo_write(user, _repo_key, "repo.issue.create")
+    from src.api.deps import check_repo_write_access as _check_repo_write
+    _check_repo_write(user, _repo_key, "repo.issue.create")
     _scene_id = _body.get("scene_id", "") or ""
     validate_org_scene_entry(
         _repo_key,

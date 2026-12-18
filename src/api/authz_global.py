@@ -1,4 +1,4 @@
-﻿"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
+"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
 
 启动时扫描 mgmt 路由，按路径族推导能力码与作用域；请求进入时先认证，
 再按 `GRAPE_AUTHZ_GLOBAL`（off/shadow/enforce）调用 authz。默认 off。
@@ -427,16 +427,16 @@ def install(app) -> None:
             if str(_u.get("auth_type") or "") == "api_key":
                 _method = request.method.upper()
                 _write = _method in {"POST", "PUT", "PATCH", "DELETE"}
-                _scope = _scope(entry, params, _u)
+                _aks_scope = _scope(entry, params, _u)
                 if entry.scope_kind == "repo":
-                    if not _scope:
+                    if not _aks_scope:
                         return JSONResponse(status_code=403, content={
                             "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
                                        "message": "API Key 缺少仓库作用域"}})
                     _sub, _actor, _cred = subject_for(_u)
                     try:
                         _r = authz_pep.check(subject=_sub, capability=entry.capability,
-                                             scope=_scope, actor=_actor, credential=_cred)
+                                             scope=_aks_scope, actor=_actor, credential=_cred)
                     except Exception:
                         return JSONResponse(status_code=403, content={
                             "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
@@ -444,7 +444,7 @@ def install(app) -> None:
                     if not _r.get("allow"):
                         return JSONResponse(status_code=403, content={
                             "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                                       "capability": entry.capability, "scope": _scope,
+                                       "capability": entry.capability, "scope": _aks_scope,
                                        "reason": _r.get("reason") or "DENY"}})
                 elif entry.scope_kind in ("org", "platform") and _write:
                     return JSONResponse(status_code=403, content={
