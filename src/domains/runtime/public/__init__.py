@@ -8637,12 +8637,25 @@ def _run_with_lock_store(op):
         return op(lock_store.fallback_tx)
 
 
+def _is_lock_insert_conflict(exc: BaseException) -> bool:
+    """主键冲突（锁行已存在）：SQLite UNIQUE / MySQL 1062；只读等其余异常照常上抛。"""
+    import sqlite3
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    if type(exc).__name__ != "IntegrityError":
+        return False
+    text = str(exc).lower()
+    return "unique" in text or "duplicate entry" in text or "1062" in text
+
+
 def _acquire_lock_via(tx_factory, lock_key: str, holder: str, ttl: int, now: int) -> bool:
     params = (lock_key, holder, now, now + ttl, now, now)
     with tx_factory() as c:
         try:
             c.execute(_any_sql("lock_insert"), params)
-        except Exception as exc:  # noqa: BLE001 - 主键冲突=已有锁，属协议分支
+        except Exception as exc:  # noqa: BLE001 - 仅主键冲突=已有锁，属协议分支
+            if not _is_lock_insert_conflict(exc):
+                raise
             log.debug(f"distributed lock insert conflict for {lock_key}: {exc}")
         else:
             return True
@@ -8653,6 +8666,8 @@ def _acquire_lock_via(tx_factory, lock_key: str, holder: str, ttl: int, now: int
             try:
                 c.execute(_any_sql("lock_insert"), params)
             except Exception as exc:  # noqa: BLE001 - 同上，重试仍冲突即抢锁失败
+                if not _is_lock_insert_conflict(exc):
+                    raise
                 log.debug(f"distributed lock insert retry conflict for {lock_key}: {exc}")
                 return False
             return True

@@ -7,6 +7,7 @@
 - 正常可写：租约获取/续期/互斥/漂移判定 PASS，不标降级、不写 fail-open 审计。
 另验证 R1：主锁库只读时 runtime 锁原语切 worker 本地可写降级库（不依赖挂载可写）。
 """
+import contextlib
 import io
 import sqlite3
 import threading
@@ -56,6 +57,18 @@ class _ReadonlyLock:
         return None
 
 
+def _make_readonly_db(path):
+    """主锁库 mode=ro 实测形态：连接/游标可用，INSERT 级抛 SQLite READONLY。"""
+    from src.domains.runtime.schema_ddl import (
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
+    conn = sqlite3.connect(str(path))
+    conn.execute(DISTRIBUTED_LOCKS_DDL)
+    conn.execute(BRANCH_GUARD_STATE_DDL)
+    conn.commit()
+    conn.close()
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+
+
 def test_fail_open_reason_codes_distinguish_readonly_from_schema():
     from src.kernel.ports._base import PortNotBound
 
@@ -75,9 +88,9 @@ def test_hook_main_readonly_lease_emits_degraded_marker_and_audit(monkeypatch, c
 
     conn = sqlite3.connect(":memory:")
     from src.domains.runtime.schema_ddl import (
-        _BRANCH_GUARD_STATE_DDL, _DISTRIBUTED_LOCKS_DDL)
-    conn.execute(_DISTRIBUTED_LOCKS_DDL)
-    conn.execute(_BRANCH_GUARD_STATE_DDL)
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
+    conn.execute(DISTRIBUTED_LOCKS_DDL)
+    conn.execute(BRANCH_GUARD_STATE_DDL)
     conn.commit()
     monkeypatch.setattr(sm, "db", conn, raising=False)
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
@@ -103,6 +116,45 @@ def test_hook_main_readonly_lease_emits_degraded_marker_and_audit(monkeypatch, c
     assert detail["exception_type"] == "OperationalError"
 
 
+def test_hook_main_fallback_store_failure_keeps_degraded_marker(
+        monkeypatch, capsys, tmp_path):
+    """R2：主库只读后降级库自身抛非只读异常，仍保留 [DEGRADED]/lock_store_readonly。"""
+    from src.api import contracts_wiring
+    from src.kernel import session_manager as sm
+
+    contracts_wiring.ensure_bound()
+    ro_db = _make_readonly_db(tmp_path / "main-ro-fail.db")
+    monkeypatch.setattr(sm, "db", ro_db, raising=False)
+    monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: __import__(
+        "src.kernel.lock", fromlist=["x"]))
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: True)
+
+    @contextlib.contextmanager
+    def _fallback_boom():
+        raise FileExistsError("fallback lock directory unavailable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(lock_store, "fallback_tx", _fallback_boom)
+    monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",
+                        lambda *a, **k: {"state": ""})
+    monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
+    audits = _capture_audit(monkeypatch)
+
+    assert bg.hook_main([REPO_KEY]) == 0
+
+    err = capsys.readouterr().err
+    assert "DEGRADED" in err
+    assert "reason_code=lock_store_readonly" in err
+    assert "exception_type=FileExistsError" in err
+
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["reason_code"] == "lock_store_readonly"
+    assert detail["allow_result"] == "degraded_allowed"
+    assert detail["exception_type"] == "FileExistsError"
+
+
 def test_hook_main_missing_lock_table_is_schema_missing_variant(monkeypatch, capsys):
     """#7196 表缺失变体：fail-open 保留，但用同一事件通道 + schema-missing 原因码。"""
     def _boom(*a, **k):
@@ -126,33 +178,15 @@ def test_hook_main_missing_lock_table_is_schema_missing_variant(monkeypatch, cap
     assert detail["allow_result"] == "allowed"
 
 
-class _ReadOnlyDB:
-    """主库只读桩：任何写语句都抛 SQLite READONLY，读不做。"""
-
-    def __init__(self):
-        self.rollbacks = 0
-
-    def cursor(self):
-        raise sqlite3.OperationalError("attempt to write a readonly database")
-
-    def execute(self, *a, **k):
-        raise sqlite3.OperationalError("attempt to write a readonly database")
-
-    def commit(self):
-        raise sqlite3.OperationalError("attempt to write a readonly database")
-
-    def rollback(self):
-        self.rollbacks += 1
-
-
 def test_readonly_lock_store_switches_to_worker_local_writable_store(
         monkeypatch, tmp_path):
-    """R1：主锁库只读时 runtime 锁原语切 worker 本地可写降级库，租约照常生效。"""
+    """R1：INSERT 级只读主库（mode=ro）时切 worker 本地可写降级库，租约照常生效。"""
     from src.api import contracts_wiring
     from src.kernel import session_manager as sm
 
     contracts_wiring.ensure_bound()
-    ro_db = _ReadOnlyDB()
+    ro_db = _make_readonly_db(tmp_path / "main-ro.db")
+    assert ro_db.execute("SELECT COUNT(*) FROM distributed_locks").fetchone()[0] == 0
     monkeypatch.setattr(sm, "db", ro_db, raising=False)
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: __import__(
@@ -179,12 +213,12 @@ def test_normal_writable_store_lease_and_drift_pass_no_degrade(monkeypatch):
     from src.api import contracts_wiring
     from src.kernel import session_manager as sm
     from src.domains.runtime.schema_ddl import (
-        _BRANCH_GUARD_STATE_DDL, _DISTRIBUTED_LOCKS_DDL)
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
 
     contracts_wiring.ensure_bound()
     conn = sqlite3.connect(":memory:")
-    conn.execute(_DISTRIBUTED_LOCKS_DDL)
-    conn.execute(_BRANCH_GUARD_STATE_DDL)
+    conn.execute(DISTRIBUTED_LOCKS_DDL)
+    conn.execute(BRANCH_GUARD_STATE_DDL)
     conn.commit()
     monkeypatch.setattr(sm, "db", conn, raising=False)
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)

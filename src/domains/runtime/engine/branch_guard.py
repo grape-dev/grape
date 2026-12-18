@@ -230,7 +230,7 @@ REASON_CODE_LOCK_STORE_READONLY = "lock_store_readonly"
 ALLOW_RESULT_ALLOWED = "allowed"
 ALLOW_RESULT_DEGRADED_ALLOWED = "degraded_allowed"
 BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT = "branch_guard_fail_open"
-_LOCK_STORE_READONLY_HINT = ""
+DEGRADED_REASON_LOCK_STORE_READONLY = "guard_lock_store_readonly"
 _lock_store_alert_emitted = False
 
 
@@ -242,11 +242,14 @@ def _lock_store_readonly_hint() -> str:
 
 
 def _lock_store_module():
-    """懒加载 lock_store（最小部署树无该模块时返回 None，不影响旧路径）。"""
+    """懒加载 lock_store；模块缺席（最小部署树）返回 None，真实故障留痕。"""
     try:
         from src.domains.runtime import lock_store
         return lock_store
-    except Exception:
+    except ImportError:
+        return None
+    except Exception as e:  # noqa: BLE001 - 旧路径仍需可用，但故障可观测
+        _safe_debug(f"branch guard lock_store import failed: {e.__class__.__name__}: {e}")
         return None
 
 
@@ -271,7 +274,11 @@ def _lock_store_degraded_state() -> dict:
         return {}
     try:
         return module.degraded_state()
-    except Exception:
+    except AttributeError:  # 旧版模块无该声明：按无降级态处理
+        return {}
+    except Exception as e:  # noqa: BLE001 - 状态快照不可用不阻断守卫主流程
+        _safe_debug(f"branch guard lock_store degraded_state failed: "
+                    f"{e.__class__.__name__}: {e}")
         return {}
 
 
@@ -901,21 +908,32 @@ def _lease_holder(task_id: str) -> str | None:
     return f"{task_id}:{_lock._holder}"
 
 
+def _lock_store_readonly_fields(message: str, exception_type: str = "") -> dict:
+    """锁库只读降级体的公共字段（原因码 / 故障分类 / 消息前缀单一来源）。"""
+    info = _lock_store_degraded_state()
+    return {
+        "degraded": True,
+        "reason": DEGRADED_REASON_LOCK_STORE_READONLY,
+        "reason_code": REASON_CODE_LOCK_STORE_READONLY,
+        "fault_class": FAULT_CLASS_INFRA,
+        "exception_type": exception_type or info.get("exception_type", ""),
+        "message": f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] " + message,
+    }
+
+
 def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
                              holder: str | None, expected_remote_sha: str | None,
-                             message: str) -> dict:
+                             message: str = "") -> dict:
     """锁库只读且本地降级库也不可用时的显式降级租约体（Issue #7422）。"""
     state = load_lease_state(repo_key, head_branch)
     if expected_remote_sha is not None:
         state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
-    info = _lock_store_degraded_state()
+    fields = _lock_store_readonly_fields(
+        message or ("分支守卫锁库只读，已按显式降级放行（DEGRADED，租约/漂移校验失效）；"
+                    + _lock_store_readonly_hint()))
     return {
-        "ok": True, "degraded": True, "lock_key": key, "holder": holder,
-        "reason": "guard_lock_store_readonly",
-        "reason_code": REASON_CODE_LOCK_STORE_READONLY,
-        "fault_class": FAULT_CLASS_INFRA,
-        "exception_type": info.get("exception_type", ""),
-        "message": f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] " + message,
+        "ok": True, "lock_key": key, "holder": holder,
+        **fields,
         "expected_remote_sha": state.get("expected_remote_sha", ""),
     }
 
@@ -969,9 +987,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             _safe_debug(f"branch guard lock store readonly {key}: "
                         f"{e.__class__.__name__}: {e}")
             return _readonly_degraded_lease(
-                repo_key, head_branch, key, holder, expected_remote_sha,
-                "分支守卫锁库只读，已按显式降级放行（DEGRADED，租约/漂移校验失效）；"
-                + _lock_store_readonly_hint())
+                repo_key, head_branch, key, holder, expected_remote_sha)
         port_name = _unverified_port_name(e)
         if not port_name:
             raise
@@ -989,9 +1005,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                 _safe_debug(f"branch guard lock store readonly after bind {key}: "
                             f"{e2.__class__.__name__}: {e2}")
                 return _readonly_degraded_lease(
-                    repo_key, head_branch, key, holder, expected_remote_sha,
-                    "分支守卫锁库只读，已按显式降级放行（DEGRADED，租约/漂移校验失效）；"
-                    + _lock_store_readonly_hint())
+                    repo_key, head_branch, key, holder, expected_remote_sha)
             # Issue #5986 QA 复审：装配成功后重试仍失败的，只有 PortNotBound 才是
             # cannot-verify（守卫自身依赖不可用）；DB/lock 等真实故障必须上抛，
             # 不得回退旧 port 名误报「port 未绑定」。Issue #6075：识别出的 PortNotBound
@@ -1024,17 +1038,9 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
     result = {"ok": True, "lock_key": key, "holder": holder or _lock._holder,
               "expected_remote_sha": state.get("expected_remote_sha", "")}
     if lock_degraded:
-        info = _lock_store_degraded_state()
-        result.update({
-            "degraded": True,
-            "reason": "guard_lock_store_readonly",
-            "reason_code": REASON_CODE_LOCK_STORE_READONLY,
-            "fault_class": FAULT_CLASS_INFRA,
-            "exception_type": info.get("exception_type", ""),
-            "message": ("[DEGRADED][lock_store_readonly] 主锁库只读，已切 worker 本地"
-                        "可写降级库完成租约获取/续期；跨 worker 互斥降级为本机互斥。"
-                        + _lock_store_readonly_hint()),
-        })
+        result.update(_lock_store_readonly_fields(
+            "主锁库只读，已切 worker 本地可写降级库完成租约获取/续期；"
+            "跨 worker 互斥降级为本机互斥。" + _lock_store_readonly_hint()))
     return result
 
 
@@ -2332,9 +2338,12 @@ def hook_main(argv: list | None = None) -> int:
         except Exception as e:
             # 顶层兜底告警本身已是唯一结论行，避免与聚合行重复输出。
             issues.clear()
-            if _is_lock_store_readonly(e):
-                # Issue #7422：锁库只读不得静默放行——显式 DEGRADED + reason_code 双通道。
-                _mark_lock_store_degraded(str(e), e.__class__.__name__)
+            lock_store_degraded = _is_lock_store_readonly(e) or _lock_store_degraded()
+            if lock_store_degraded:
+                # Issue #7422：主锁库只读或降级库自身失败都不得静默/误报 runtime-error，
+                # 统一按显式 DEGRADED + lock_store_readonly 双通道放行。
+                if _is_lock_store_readonly(e) or not _lock_store_degraded():
+                    _mark_lock_store_degraded(str(e), e.__class__.__name__)
                 _emit_lock_store_degraded_alert(
                     repo_key, _current_guard_branch, str(e), e.__class__.__name__)
                 rc = 0
@@ -2380,7 +2389,7 @@ def hook_main(argv: list | None = None) -> int:
                             block_msg,
                             code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
                         rc = 1
-            elif not _is_lock_store_readonly(e):
+            elif not lock_store_degraded:
                 _fail_open(
                     f"branch guard runtime error {e.__class__.__name__}: {e}",
                     "分支守卫运行异常，推送已放行（fail-open）", exc=e)

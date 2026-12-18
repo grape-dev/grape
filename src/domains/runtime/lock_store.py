@@ -1,9 +1,4 @@
-"""分支守卫锁库只读判定与 worker 本地可写降级库（Issue #7422）。
-
-后台反馈 45221/45273：worker 上 ``grape git push`` 的 pre-push 守卫抢占
-``distributed_locks`` 租约时，SQLite 报 ``attempt to write a readonly database``。
-原先该异常穿到 ``hook_main`` 最外层后按无标记 fail-open 放行，租约与漂移校验实际
-全部跳过。
+"""分支守卫锁库只读判定与 worker 本地可写降级库。
 
 本模块承担两件事：
 
@@ -12,7 +7,7 @@
 2. worker 本地可写降级库：主锁库只读时，租约与守卫状态落到一个**不依赖挂载
    可写**的本地 SQLite 文件（默认 ``$TMPDIR/grape-branch-guard/locks-<uid>.db``，
    可用 ``GRAPE_BRANCH_GUARD_LOCK_DB`` 覆盖）。该路径在工作树/数据卷之外，
-   #7417 收窄 configs 挂载只读后仍可用。
+   configs 挂载只读时仍可用。
 
 降级库只承载 guard 租约与 ``branch_guard_state`` 两表，不替代共享平台库；
 跨 worker 互斥在降级期内退化为 worker 本地互斥，因此调用方必须把降级原因码
@@ -99,9 +94,9 @@ def reset_degraded_state() -> None:
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     from src.domains.runtime.schema_ddl import (
-        _BRANCH_GUARD_STATE_DDL, _DISTRIBUTED_LOCKS_DDL)
-    conn.execute(_DISTRIBUTED_LOCKS_DDL)
-    conn.execute(_BRANCH_GUARD_STATE_DDL)
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
+    conn.execute(DISTRIBUTED_LOCKS_DDL)
+    conn.execute(BRANCH_GUARD_STATE_DDL)
     conn.commit()
 
 
