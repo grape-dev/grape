@@ -42,6 +42,9 @@ REQUEST_MODELS = (
     # Issue #6926：qa 完成回执新增可选 `verdict`，写入 structured_output 供门禁取权威值。
     # 契约副本漏该字段会让调用方按契约生成客户端时无法回传结构化 verdict。
     ("src.domains.runtime.routes.tasks", "TaskSelfCompleteBody"),
+    # Issue #7395：`CreateTaskBody.repo_key` 由可选转必填，两份契约副本必须同步再生——
+    # 否则按契约生成客户端会漏传 `repo_key` 而吃 422。
+    ("src.domains.mgmt.routes.autopilot", "CreateTaskBody"),
 )
 
 
