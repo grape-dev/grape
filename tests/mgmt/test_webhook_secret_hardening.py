@@ -949,3 +949,80 @@ def test_rotation_batch_limit_is_capped_and_pushed_to_sql(monkeypatch):
     out = m.rotate_all_repo_webhook_secrets(dry_run=True, provider="gitcode", limit=999)
     assert out["limit"] == m.MAX_ROTATION_BATCH
     assert "LIMIT ?" in seen[0][0] and seen[0][1][-1] == m.MAX_ROTATION_BATCH
+
+
+def test_provider_token_columns_logs_warning_and_propagates_unexpected(monkeypatch):
+    import src.domains.mgmt.vcs as vcs_mod
+
+    m = _rot_mod()
+    logs = []
+
+    class _Log:
+        def warning(self, msg, *a, **kw):
+            logs.append(str(msg))
+
+    monkeypatch.setattr(m, "log", _Log())
+    monkeypatch.setattr(vcs_mod, "create_provider",
+                        lambda p: (_ for _ in ()).throw(ValueError("missing card")))
+    assert m._provider_token_columns("gitee") == ("", "")
+    assert any("provider card unavailable" in x and "gitee" in x for x in logs)
+
+    monkeypatch.setattr(vcs_mod, "create_provider",
+                        lambda p: (_ for _ in ()).throw(TypeError("boom")))
+    try:
+        m._provider_token_columns("gitee")
+        raise AssertionError("expected TypeError")
+    except TypeError:
+        pass
+
+
+def test_rotation_job_failure_persists_and_audits(monkeypatch):
+    m = _rot_mod()
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
+                        lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    events = []
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda ev, **kw: events.append((ev, kw)))
+    job = m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
+    import time as _time
+    for _ in range(100):
+        cur = m.get_rotation_job(job["job_id"])
+        if cur and cur["status"] in ("completed", "failed"):
+            break
+        _time.sleep(0.01)
+    cur = m.get_rotation_job(job["job_id"])
+    assert cur["status"] == "failed" and "boom" in cur["error"]
+    assert any(ev == "admin_webhook_secret_rotation"
+               and kw.get("detail", {}).get("phase") == "failed" for ev, kw in events)
+    # 进程内缓存清掉后，GET 仍能从持久层读到终态（跨 worker/重启）
+    m._ROTATION_JOBS.pop(job["job_id"], None)
+    persisted = m.get_rotation_job(job["job_id"])
+    assert persisted and persisted["status"] == "failed"
+
+
+def test_rotation_job_memory_trim_skips_running_and_queued(monkeypatch):
+    m = _rot_mod()
+    monkeypatch.setattr(m, "_ROTATION_JOBS_LIMIT", 2)
+    m._ROTATION_JOBS.clear()
+    m._ROTATION_JOBS["queued-1"] = {"job_id": "queued-1", "status": "queued"}
+    m._ROTATION_JOBS["running-1"] = {"job_id": "running-1", "status": "running"}
+    m._ROTATION_JOBS["done-1"] = {"job_id": "done-1", "status": "completed"}
+    m._ROTATION_JOBS["done-2"] = {"job_id": "done-2", "status": "completed"}
+    m._trim_job_memory_locked()
+    assert "queued-1" in m._ROTATION_JOBS
+    assert "running-1" in m._ROTATION_JOBS
+    assert len(m._ROTATION_JOBS) <= 2
+
+
+def test_rotation_job_missing_logs_and_audits(monkeypatch):
+    m = _rot_mod()
+    events = []
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda ev, **kw: events.append((ev, kw)))
+    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "ghost-nonexistent")
+    m._run_rotation_job("ghost-nonexistent", 7)
+    assert any(kw.get("detail", {}).get("reason") == "job_missing"
+               for ev, kw in events)
+    assert m._ROTATION_ACTIVE_JOB == ""

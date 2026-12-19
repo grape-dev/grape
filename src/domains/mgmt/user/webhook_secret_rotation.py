@@ -252,7 +252,11 @@ def _chunked(seq: list, size: int = 200):
 
 
 def _provider_token_columns(provider_name: str) -> tuple[str, str]:
-    """平台卡派生的 managed_repos 两列（webhook / bot token），非法名返回空串。"""
+    """平台卡派生的 managed_repos 两列（webhook / bot token），非法名返回空串。
+
+    只吞可预期的「平台卡缺失/字段配置错误」并留 warning；其它异常原样上抛，
+    避免配置/代码错误被静默降级成候选集缺失后整批退化为 no_token。
+    """
     import re as _re
 
     try:
@@ -263,7 +267,9 @@ def _provider_token_columns(provider_name: str) -> tuple[str, str]:
         bot = str(provider.token_storage_field() or "")
         safe = lambda n: n if _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) else ""  # noqa: E731
         return safe(wh), safe(bot)
-    except Exception:  # noqa: BLE001 - 卡缺失时退回仅 owner/主链候选
+    except (KeyError, ValueError, LookupError, RuntimeError) as e:
+        log.warning(f"webhook secret rotation: provider card unavailable "
+                    f"({provider_name}): {type(e).__name__}: {e}")
         return "", ""
 
 
@@ -354,20 +360,30 @@ def _prefetch_context(keys: list[str], *, rows: list | None = None,
     except Exception as e:  # noqa: BLE001
         log.warning(f"webhook secret rotation: prefetch credentials failed: {type(e).__name__}: {e}")
 
-    # 仓库主链 token 的解析（TokenResolver，内部有短 TTL 缓存）：
-    # 最后一步一次性把每仓候选集拼好，循环内只做上游 HTTP 与写库。
+    # 仓库级 rc 行（bot/webhook）批量解码，补齐 TokenResolver 链首的 rc 候选；
+    # 至此全局 token / 平台列 / rc / owner 凭据全部在循环外一次取齐，不再逐仓
+    # 调用 _repo_token(k)（避免 N 仓 × TokenResolver 查库）。
+    try:
+        from src.domains.insight.public import repo_credential_values_map
+        from src.domains.mgmt.user.db import _decrypt_repo_secret
+        for part in _chunked(keys, 500):
+            for cred_type in ("bot", "webhook"):
+                for rk, raw in (repo_credential_values_map(part, cred_type) or {}).items():
+                    if rk not in key_set:
+                        continue
+                    tok = _decrypt_repo_secret(raw or "") if raw else ""
+                    if tok and tok not in stored_tokens.setdefault(rk, []):
+                        stored_tokens[rk].append(tok)
+    except Exception as e:  # noqa: BLE001 - rc 批量读取失败不阻断，存量候选仍可用
+        log.warning(f"webhook secret rotation: prefetch repo credentials failed: "
+                    f"{type(e).__name__}: {e}")
+
     for k in keys:
-        try:
-            toks: list[str] = []
-            for tok in (_repo_token(k), ctx["owner_tokens"].get(k, ""),
-                        *stored_tokens.get(k, [])):
-                if tok and tok not in toks:
-                    toks.append(tok)
-            ctx["tokens"][k] = toks
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"webhook secret rotation: prefetch tokens failed ({k}): "
-                        f"{type(e).__name__}: {e}")
-            ctx["tokens"][k] = []
+        toks: list[str] = []
+        for tok in (ctx["owner_tokens"].get(k, ""), *stored_tokens.get(k, [])):
+            if tok and tok not in toks:
+                toks.append(tok)
+        ctx["tokens"][k] = toks
     return ctx
 
 
@@ -742,6 +758,7 @@ _ROTATION_JOBS: dict[str, dict] = {}
 _ROTATION_JOBS_LOCK = threading.Lock()
 _ROTATION_JOBS_LIMIT = 100
 _ROTATION_ACTIVE_JOB = ""
+_ROTATION_JOBS_TTL_SECONDS = 7 * 24 * 3600
 #: 服务端单次轮换上限：limit=0 不再无限制（预取/上游调用随仓数线性增长）
 MAX_ROTATION_BATCH = 200
 #: 跨实例分布式锁 TTL（秒）；任务每仓进度回调续期，异常退出由 TTL 兜底回收
@@ -761,11 +778,129 @@ class RotationJobConflict(RuntimeError):
         super().__init__(f"webhook rotation job already active: {active_job_id} ({status})")
 
 
+def _job_db():
+    from src.kernel.session_manager import db, db_lock
+    return db, db_lock
+
+
+def _ensure_job_table(cur) -> None:
+    from src.domains.mgmt.webhook_rotation_jobs_schema import (
+        ensure_webhook_rotation_jobs_table,
+    )
+    ensure_webhook_rotation_jobs_table(cur)
+
+
+def _job_row_to_dict(row) -> dict:
+    """把持久层行映射成 GET 返回的 job 描述。"""
+    result = None
+    if len(row) > 10 and row[10]:
+        try:
+            import json as _json
+            result = _json.loads(row[10])
+        except Exception:  # noqa: BLE001 - 损坏结果按空处理，不影响状态查询
+            result = None
+    return {
+        "job_id": row[0], "status": row[1], "created_at": row[2] or "",
+        "started_at": row[3] or "", "finished_at": row[4] or "",
+        "dry_run": bool(row[5]), "provider": row[6] or "",
+        "limit": int(row[7] or 0), "force": bool(row[8]),
+        "operator_id": row[9] or "", "result": result, "error": row[11] or "",
+    }
+
+
+def _db_insert_job(job: dict) -> bool:
+    """落库（多 worker 共享 GET/跨重启查询）；失败返回 False 走进程内兜底。"""
+    import json as _json
+    try:
+        db, lock = _job_db()
+        with lock:
+            c = db.cursor()
+            _ensure_job_table(c)
+            cutoff = time.strftime(
+                "%Y-%m-%d %H:%M:%S",
+                time.localtime(time.time() - _ROTATION_JOBS_TTL_SECONDS))
+            # 驱逐只针对终态任务，绝不删除 running/queued
+            c.execute(
+                "DELETE FROM grape_t_webhook_rotation_jobs "
+                "WHERE status IN ('completed','failed') AND created_at < ?",
+                (cutoff,))
+            c.execute(
+                "INSERT INTO grape_t_webhook_rotation_jobs "
+                "(job_id, status, created_at, started_at, finished_at, dry_run, provider, "
+                "batch_limit, force_flag, operator_id, result_json, error) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job["job_id"], job.get("status") or "queued",
+                 job.get("created_at") or "", job.get("started_at") or "",
+                 job.get("finished_at") or "", 1 if job.get("dry_run") else 0,
+                 job.get("provider") or "", int(job.get("limit") or 0),
+                 1 if job.get("force") else 0, str(job.get("operator_id") or ""),
+                 _json.dumps(job.get("result"), ensure_ascii=False)
+                 if job.get("result") is not None else None,
+                 job.get("error") or ""))
+            db.commit()
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: persist job failed "
+                    f"({job.get('job_id')}): {type(e).__name__}: {e}")
+        return False
+
+
+def _db_update_job(job: dict) -> None:
+    import json as _json
+    try:
+        db, lock = _job_db()
+        with lock:
+            c = db.cursor()
+            _ensure_job_table(c)
+            c.execute(
+                "UPDATE grape_t_webhook_rotation_jobs SET status=?, started_at=?, "
+                "finished_at=?, result_json=?, error=? WHERE job_id=?",
+                (job.get("status") or "", job.get("started_at") or "",
+                 job.get("finished_at") or "",
+                 _json.dumps(job.get("result"), ensure_ascii=False)
+                 if job.get("result") is not None else None,
+                 job.get("error") or "", job["job_id"]))
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: update job failed "
+                    f"({job.get('job_id')}): {type(e).__name__}: {e}")
+
+
+def _db_load_job(job_id: str) -> dict | None:
+    try:
+        db, lock = _job_db()
+        with lock:
+            c = db.cursor()
+            _ensure_job_table(c)
+            row = c.execute(
+                "SELECT job_id, status, created_at, started_at, finished_at, dry_run, "
+                "provider, batch_limit, force_flag, operator_id, result_json, error "
+                "FROM grape_t_webhook_rotation_jobs WHERE job_id=?",
+                (str(job_id or ""),)).fetchone()
+            db.commit()
+        return _job_row_to_dict(row) if row else None
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: load job failed ({job_id}): "
+                    f"{type(e).__name__}: {e}")
+        return None
+
+
 def _job_snapshot(job: dict) -> dict:
     out = {k: job.get(k) for k in (
         "job_id", "status", "created_at", "started_at", "finished_at",
         "dry_run", "provider", "limit", "force", "result", "error")}
     return out
+
+
+def _trim_job_memory_locked() -> None:
+    """仅淘汰终态任务；running/queued 永不驱逐（调用方需持 _ROTATION_JOBS_LOCK）。"""
+    while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
+        oldest = next((jid for jid, j in _ROTATION_JOBS.items()
+                       if jid != _ROTATION_ACTIVE_JOB
+                       and j.get("status") in ("completed", "failed")), "")
+        if not oldest:
+            break
+        _ROTATION_JOBS.pop(oldest, None)
 
 
 def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
@@ -777,6 +912,7 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
         "job_id": job_id, "status": "queued", "created_at": _now(),
         "started_at": "", "finished_at": "", "dry_run": bool(dry_run),
         "provider": provider, "limit": int(limit), "force": bool(force),
+        "operator_id": str(operator_id or ""),
         "result": None, "error": "",
     }
     global _ROTATION_ACTIVE_JOB
@@ -802,14 +938,9 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
             raise RotationJobConflict("", "locked_elsewhere")
         job["_lock_key"] = lock_key
         job["_lock_holder"] = holder
+        _db_insert_job(job)
         with _ROTATION_JOBS_LOCK:
-            while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
-                # 不淘汰仍在运行的任务（active 必然保留）
-                oldest = next((jid for jid in _ROTATION_JOBS
-                               if jid != _ROTATION_ACTIVE_JOB), "")
-                if not oldest:
-                    break
-                _ROTATION_JOBS.pop(oldest, None)
+            _trim_job_memory_locked()
             _ROTATION_JOBS[job_id] = job
         t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
                              daemon=True, name=f"webhook-rotation-{job_id[:8]}")
@@ -833,18 +964,32 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
     global _ROTATION_ACTIVE_JOB
     with _ROTATION_JOBS_LOCK:
         job = _ROTATION_JOBS.get(job_id)
-        if not job:
+    if not job:
+        job = _db_load_job(job_id)
+        if job:
+            with _ROTATION_JOBS_LOCK:
+                _ROTATION_JOBS[job_id] = job
+    if not job:
+        # 任务记录已被驱逐/丢失：留日志与失败审计，不静默返回
+        log.error(f"webhook secret rotation: job vanished before start ({job_id})")
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("admin_webhook_secret_rotation", operator_id=operator_id, detail={
+                "phase": "failed", "job_id": job_id, "reason": "job_missing"})
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"webhook secret rotation: audit missing failed ({job_id}): {e}")
+        with _ROTATION_JOBS_LOCK:
             if _ROTATION_ACTIVE_JOB == job_id:
                 _ROTATION_ACTIVE_JOB = ""
-            return
+        return
+    with _ROTATION_JOBS_LOCK:
         job["status"] = "running"
         job["started_at"] = _now()
         params = {k: job[k] for k in ("dry_run", "provider", "limit", "force")}
-        lock_key = job.get("_lock_key") or ""
-        lock_holder = job.get("_lock_holder") or ""
-        if not lock_key:
-            # 兼容旧调用（未走 submit 分配锁）时按 provider 现算（无锁可释放）
-            lock_key = ""
+        lock_key = job.get("_lock_key") or _rotation_lock_key(job.get("provider") or "")
+        lock_holder = job.get("_lock_holder") or f"webhook-rotation:{job_id}"
+    _db_update_job(job)
+
     def _renew():
         if not lock_key or not lock_holder:
             return
@@ -857,6 +1002,7 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
             job["result"] = result
             job["status"] = "completed"
             job["finished_at"] = _now()
+        _db_update_job(job)
         try:
             from src.domains.mgmt.auth.audit import log_audit
 
@@ -876,6 +1022,13 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
             job["status"] = "failed"
             job["error"] = f"{type(e).__name__}: {str(e)[:300]}"
             job["finished_at"] = _now()
+        _db_update_job(job)
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("admin_webhook_secret_rotation", operator_id=operator_id, detail={
+                "phase": "failed", "job_id": job_id, "reason": job["error"]})
+        except Exception as ae:  # noqa: BLE001
+            log.warning(f"webhook secret rotation: audit failed ({job_id}): {ae}")
         log.warning(f"webhook secret rotation job failed ({job_id}): {type(e).__name__}: {e}")
     finally:
         if lock_key and lock_holder:
@@ -890,6 +1043,10 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
 
 
 def get_rotation_job(job_id: str) -> dict | None:
+    jid = str(job_id or "")
     with _ROTATION_JOBS_LOCK:
-        job = _ROTATION_JOBS.get(str(job_id or ""))
-        return _job_snapshot(job) if job else None
+        job = _ROTATION_JOBS.get(jid)
+        if job:
+            return _job_snapshot(job)
+    persisted = _db_load_job(jid)
+    return _job_snapshot(persisted) if persisted else None

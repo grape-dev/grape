@@ -194,3 +194,88 @@ def test_scrub_and_session_probe_propagate_non_missing_db_error(monkeypatch):
         encrypt_session_repo_tokens()
     with pytest.raises(sqlite3.OperationalError):
         drop_dead_tables(True)
+
+
+def test_dead_table_retirement_backup_before_drop_and_audit(monkeypatch, tmp_path):
+    """CS8-02：DROP 前必须落 JSON 备份；成功路径写审计且 detail 不含凭据值。"""
+    from contextlib import contextmanager
+    import json
+    import src.kernel.db_registry as reg
+    import src.api.db_setup as db_setup
+    import src.domains.mgmt.auth.audit as audit_mod
+    from src.domains.mgmt.migrations.dead_table_retirement import drop_dead_tables
+
+    events = []
+
+    class _Cur:
+        description = [("id",), ("token",)]
+        def execute(self, sql, params=None):
+            self._sql = sql
+            if sql.strip().startswith("SELECT * FROM repo_platform_tokens"):
+                raise sqlite3.OperationalError("no such table: repo_platform_tokens")
+            return self
+        def fetchall(self):
+            return [(1, "P-SECRET-1"), (2, "P-SECRET-2")]
+
+    @contextmanager
+    def _tx(_domain):
+        yield _Cur()
+
+    def _ddl(c, ddl, **kw):
+        table = ddl.split()[-1]
+        backup = tmp_path / f"dead-table-{table}"
+        assert any(f.name.startswith(backup.name) for f in tmp_path.iterdir()), \
+            "DROP 执行前备份文件必须已落盘"
+        events.append(("drop", table))
+        return True
+
+    monkeypatch.setattr(reg, "transaction_for", _tx)
+    monkeypatch.setattr(db_setup, "_destructive_ddl", _ddl)
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda ev, **kw: events.append((ev, kw)))
+    rep = drop_dead_tables(False, operator_id=9, backup_dir=str(tmp_path))
+    assert rep["dropped"] == ["user_accounts"]
+    assert not rep["error"]
+    files = list(tmp_path.iterdir())
+    assert files and "P-SECRET-1" in files[0].read_text(encoding="utf-8")
+    assert json.loads(files[0].read_text(encoding="utf-8"))["rows"][0]["token"] == "P-SECRET-1"
+    audit = [x for x in events if isinstance(x, tuple) and x[0] == "dead_table_retirement"]
+    assert audit and "P-SECRET-1" not in str(audit[0][1])
+
+
+def test_dead_table_retirement_backup_failure_refuses_drop(monkeypatch, tmp_path):
+    """CS8-02：备份失败必须拒绝 DROP，并写失败审计。"""
+    from contextlib import contextmanager
+    import src.kernel.db_registry as reg
+    import src.api.db_setup as db_setup
+    import src.domains.mgmt.auth.audit as audit_mod
+    import src.domains.mgmt.migrations.dead_table_retirement as mod
+
+    events = []
+
+    class _Cur:
+        description = [("id",)]
+        def execute(self, sql, params=None):
+            return self
+        def fetchall(self):
+            return [(1,)]
+
+    @contextmanager
+    def _tx(_domain):
+        yield _Cur()
+
+    def _boom(path, table, cols, rows):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(reg, "transaction_for", _tx)
+    monkeypatch.setattr(mod, "_export_table", _boom)
+    monkeypatch.setattr(db_setup, "_destructive_ddl",
+                        lambda *a, **k: events.append("drop-called") or True)
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda ev, **kw: events.append((ev, kw)))
+    rep = mod.drop_dead_tables(False, backup_dir=str(tmp_path))
+    assert rep["dropped"] == []
+    assert "backup_failed" in rep["error"]
+    assert "drop-called" not in events
+    assert any(isinstance(x, tuple) and x[0] == "dead_table_retirement"
+               and "backup_failed" in str(x[1]) for x in events)

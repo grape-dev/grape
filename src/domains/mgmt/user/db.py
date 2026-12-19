@@ -2348,13 +2348,14 @@ def _rebuild_webhook_with_bot_token(repo_key: str, bot_token: str, provider: str
     _old_hook_id = _get_managed_webhook_id(repo_key)
     if _old_hook_id:
         try:
-            create_provider(provider).remove_webhook(bot_token, owner, repo_name, _old_hook_id)
+            _removed = create_provider(provider).remove_webhook(
+                bot_token, owner, repo_name, _old_hook_id)
         except Exception as _re:
             log.warning(f"_rebuild_webhook_with_bot_token: remove old webhook failed for {repo_key}: {_re}")
+            return ""
+        if not _removed:
+            log.warning(f"_rebuild_webhook_with_bot_token: remove old webhook returned false for {repo_key}")
             # 删旧失败 → 不继续建新（旧 webhook 仍在，新建会创建第二个）
-            # 返回空串：调用方会清 webhook_secret 并写 bot token，
-            # 旧 webhook 的实际密码（旧 secret/token）与 DB 新值不匹配 → webhook 403
-            # 这是 loud fail（有日志），用户可 repair_host 恢复
             return ""
     # 用 bot token 建新 webhook（凭据形态由各 provider 端口内聚）
     # 2026-12-19：默认 random 模式下 password 用仓库级随机密钥并落库（回读确认），
@@ -2442,6 +2443,8 @@ def update_managed_repo_bot_token(repo_key: str, bot_token: str) -> dict:
     # 统一入口：写 token + 清 host_user_id + 清 webhook_secret + 写 webhook_id
     _update_repo_bot_token(repo_key, bot_token, provider,
                            webhook_token=bot_token, webhook_id=_new_hook_id,
+                           # Issue #5374/F1：随机密钥路径不得清空 webhook_secret
+                           preserve_webhook_secret=True,
                            # Issue #4241：重建成功时同步记录实际注册地址，供漂移判定
                            webhook_url=(_webhook_url_for_provider(get_webhook_url(), provider)
                                         if _new_hook_id else ""))
@@ -4018,13 +4021,15 @@ def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
 
 def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitcode",
                            webhook_token: str = "", webhook_id: str = "",
-                           webhook_url: str = ""):
+                           webhook_url: str = "", preserve_webhook_secret: bool = False):
     """Issue #372 §13.2: 写入 managed_repos 的 bot token 字段（路径 B → A 升级用）。
 
     写入后 get_repo_token_with_refresh 第 2 步自动命中，pipeline 切路径 A。
     Issue #372 §25: 同时清 host_user_id=0，消除语义混合状态。
-    R14.1: 同时写入 webhook_token + webhook_id + 清 webhook_secret，
-    确保升级后 webhook 验证用 bot token（而非已被清空的旧随机密钥）。
+    R14.1: 历史行为写 webhook_token + webhook_id + 清 webhook_secret；
+    Issue #5374/F1：随机密钥重建路径传 preserve_webhook_secret=True，保留库内
+    webhook_secret（与上游 hook password 同值），并把 webhook_token 列/rc webhook
+    行置为随机密钥，绝不让 token 顶替 hook password。
     R16.3.3: 同时清除 bot_token_status 过期标记（新 token 写入时短路自动解除）。
     """
     from src.kernel.repo_key import to_repo_key
@@ -4074,20 +4079,34 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
                          _wh_id, repo_key),
                     )
                 else:
-                    # R14.1: 同步写入 <p>_webhook_token=bot_token, webhook_id, 清 webhook_secret
-                    c.execute(
-                        f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', webhook_secret='', "
-                        f"bot_token_status='', {_wt_col}=?, webhook_id=? WHERE repo_key=?",
-                        (_encrypt_repo_secret(bot_token), _encrypt_repo_secret(webhook_token or bot_token),
-                         _wh_id, repo_key),
-                    )
+                    if preserve_webhook_secret:
+                        c.execute(
+                            f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', "
+                            f"bot_token_status='', {_wt_col}='', webhook_id=? WHERE repo_key=?",
+                            (_encrypt_repo_secret(bot_token), _wh_id, repo_key),
+                        )
+                    else:
+                        # R14.1: 同步写入 <p>_webhook_token=bot_token, webhook_id, 清 webhook_secret
+                        c.execute(
+                            f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', webhook_secret='', "
+                            f"bot_token_status='', {_wt_col}=?, webhook_id=? WHERE repo_key=?",
+                            (_encrypt_repo_secret(bot_token), _encrypt_repo_secret(webhook_token or bot_token),
+                             _wh_id, repo_key),
+                        )
             else:
                 # F4/D106：rc 单写平台的基线列更新（token 值不进列）
-                c.execute(
-                    "UPDATE managed_repos SET host_user_id='', webhook_secret='', "
-                    "bot_token_status='', webhook_id=? WHERE repo_key=?",
-                    (_wh_id, repo_key),
-                )
+                if preserve_webhook_secret:
+                    c.execute(
+                        "UPDATE managed_repos SET host_user_id='', "
+                        "bot_token_status='', webhook_id=? WHERE repo_key=?",
+                        (_wh_id, repo_key),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE managed_repos SET host_user_id='', webhook_secret='', "
+                        "bot_token_status='', webhook_id=? WHERE repo_key=?",
+                        (_wh_id, repo_key),
+                    )
             # D98→D99（2026-11-08）：补写 rc——手动设置/auto_upgrade 路径 A 的
             # rc 权威面同步（any_repo_credential_for_repos 等 rc-only 读者）。
             # cred_type 归一='bot'（D99 值域，无平台名）；两步法 upsert
@@ -4098,7 +4117,10 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
             _upsert_repo_credential(c, repo_key, "bot", bot_token)
             # D99 收口补漏：webhook token 同步写 rc（cred_type='webhook'，N3 加密）——
             # 全局换发链同仓换 webhook token，rc 权威面不能只覆盖 bot 一类
-            _wv = webhook_token or bot_token or ""
+            if preserve_webhook_secret:
+                _wv = get_webhook_secret(repo_key) or ""
+            else:
+                _wv = webhook_token or bot_token or ""
             if _wv:
                 _upsert_repo_credential(c, repo_key, "webhook", _wv)
             # F4/D106（评审新增①）：rc 单写平台（卡列空）写 rc 成功后，同一事务
@@ -4192,13 +4214,15 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
                 # webhook 重建失败：token 写入但 webhook 可能不工作
                 # 仍计为 upgraded（bot 协作者已邀请成功），但标记 webhook 重建失败
                 _update_repo_bot_token(_rk, bot_token, provider,
-                                       webhook_token=bot_token, webhook_id="")
+                                       webhook_token=bot_token, webhook_id="",
+                                       preserve_webhook_secret=True)
                 upgraded += 1
                 _webhook_rebuild_failed = getattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', 0) + 1
                 setattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', _webhook_rebuild_failed)
             else:
                 _update_repo_bot_token(_rk, bot_token, provider,
                                        webhook_token=bot_token, webhook_id=_new_hook_id,
+                                       preserve_webhook_secret=True,
                                        # Issue #4241：同步记录实际注册地址
                                        webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
                 upgraded += 1

@@ -118,7 +118,8 @@ def test_s58_update_repo_bot_token_gitee_columns(gitee_card):
         assert res["ok"] is True
         row = _row(rk)
         assert _dec(row["bot_gitee_token"]) == "bt1"
-        assert _dec(row["gitee_webhook_token"]) == "bt1"
+        # 随机密钥重建路径：webhook_token 列不再存访问 token（由 webhook_secret 优先）
+        assert _dec(row["gitee_webhook_token"]) == ""
         assert _rc_val(rk, "bot") == "bt1"
         assert (row.get("bot_gitcode_token") or "") == ""  # 不再折叠 gitcode 列
     finally:
@@ -136,7 +137,7 @@ def test_s58_update_repo_bot_token_gitcode_parity():
         assert res["ok"] is True
         row = _row(rk)
         assert _dec(row["bot_gitcode_token"]) == "bt2"
-        assert _dec(row["gitcode_webhook_token"]) == "bt2"
+        assert _dec(row["gitcode_webhook_token"]) == ""
         assert _rc_val(rk, "bot") == "bt2"  # D98：列+rc 同步
         assert row["webhook_id"] == 3
         assert row["webhook_secret"] == ""
@@ -299,3 +300,48 @@ def test_s58_provider_has_setup_repo_webhook_port():
         assert callable(getattr(create_provider(p), "setup_repo_webhook", None)), p
     from src.domains.mgmt.vcs import GenericVcsProvider
     assert callable(getattr(GenericVcsProvider, "setup_repo_webhook", None))
+
+
+def test_s58_update_bot_token_preserves_random_webhook_secret(gitee_card):
+    """F1: 写 bot token 重建 hook 后不得清空随机 webhook_secret，验签不回退 token。"""
+    from src.domains.mgmt.user import db as udb
+    _ensure_col("bot_gitee_token")
+    _ensure_col("gitee_webhook_token")
+    rk = f"gitee:acme/f1-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=0)
+    try:
+        mock_prov = MagicMock()
+        mock_prov.remove_webhook.return_value = True
+        mock_prov.setup_repo_webhook.return_value = 42
+        with patch("src.domains.mgmt.vcs.create_provider", return_value=mock_prov), \
+                patch("src.domains.mgmt.user.db.get_webhook_url",
+                      return_value="https://srv/webhook/gitee"):
+            res = udb.update_managed_repo_bot_token(rk, "BOT-TOKEN-VALUE")
+        assert res["ok"] is True
+        row = _row(rk)
+        secret = _dec(row.get("webhook_secret") or "")
+        assert secret and secret != "BOT-TOKEN-VALUE"
+        assert udb.get_webhook_verify_token(rk) == secret
+        assert udb.get_webhook_verify_token(rk) != "BOT-TOKEN-VALUE"
+        assert _dec(row.get("gitee_webhook_token") or "") == ""
+        assert _rc_val(rk, "webhook") == secret
+    finally:
+        _delete_managed_repo(rk)
+
+
+def test_s58_rebuild_old_hook_delete_false_aborts_before_create():
+    """F1: 删旧 hook 返回 False（未抛错）也必须中止，不得继续建新导致双 hook。"""
+    from src.domains.mgmt.user import db as udb
+    rk = f"gitcode:acme/del-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=11)
+    try:
+        mock_prov = MagicMock()
+        mock_prov.remove_webhook.return_value = False
+        with patch("src.domains.mgmt.vcs.create_provider", return_value=mock_prov), \
+                patch("src.domains.mgmt.user.db.get_webhook_url",
+                      return_value="https://srv/webhook/gitcode"):
+            got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
+        assert got == ""
+        mock_prov.setup_repo_webhook.assert_not_called()
+    finally:
+        _delete_managed_repo(rk)
