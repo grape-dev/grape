@@ -103,8 +103,8 @@ def test_real_lease_conflict_is_validation_failure_not_infra(monkeypatch):
     assert lease["fault_class"] == bg.FAULT_CLASS_VALIDATION
 
 
-def test_degraded_allow_blocked_without_anchor(monkeypatch):
-    """AC3：即便设置放行开关，无守卫锚点也继续 fail-closed。"""
+def test_dependency_unavailable_blocked_without_anchor(monkeypatch):
+    """AC3：无守卫锚点（该分支从未真正校验）时依赖不可用仍阻断——没有放行通道。"""
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {})
     _arm_unbound(monkeypatch)
 
@@ -115,7 +115,7 @@ def test_degraded_allow_blocked_without_anchor(monkeypatch):
     assert "dependency-not-assembled" in lease["message"]
 
 
-def test_degraded_allow_blocked_when_anchor_sha_empty(monkeypatch):
+def test_dependency_unavailable_blocked_when_anchor_sha_empty(monkeypatch):
     """AC3：锚点存在但 anchor sha 为空（该分支从未真正校验）→ 继续阻断。"""
     monkeypatch.setattr(
         bg, "load_lease_state",
@@ -185,7 +185,7 @@ def test_block_audit_failure_falls_back_to_structured_log(monkeypatch, capsys):
 
 
 def test_hook_top_level_cannot_verify_blocked_without_anchor(monkeypatch, capsys):
-    """AC3：钩子顶层兜底的 cannot-verify 无锚点时设置开关也阻断。"""
+    """AC3：钩子顶层兜底的 cannot-verify 在无锚点时同样阻断。"""
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {})
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
