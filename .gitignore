@@ -165,6 +165,9 @@ skills/
 !.grape/skills/org/**
 !.grape/skills/qa/
 !.grape/skills/qa/**
+# 由 grape-skills 同步，源码在上游维护。
+/.grape/skills/qa/auto-testing/proj-qa/
+/.grape/skills/qa/code-quality/open-source-compliance-review/
 trace_*.py
 diag_*.py
 configs/scene-sync.json
