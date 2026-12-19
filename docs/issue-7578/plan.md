@@ -8,7 +8,7 @@
    - 期望模块集派生：`pyproject.toml` 的 `[project].dependencies`（core 组）与
      `[project.optional-dependencies].worker` ∪ `requirements-worker.txt`（worker 组）。
    - `DIST_IMPORT_NAMES`：只登记分发名与模块名不一致的包（`python-jose→jose`、`pyyaml→yaml`、
-     `python-multipart→multipart`、`SQLAlchemy` 类默认归一、`devbox-sdk→devbox_sdk`、
+     `python-multipart→multipart`、`SQLAlchemy` 类默认归一、`devbox-sdk→devbox`、
      `opentelemetry-*→点号模块` 等）；未登记的按 PEP 503 归一后直接探测。
    - 探测用 `importlib.util.find_spec`（只问「装没装」，不执行模块、不触发注册副作用）。
    - `ruff` 不计入运行期模块集：它是 F811 门禁的 CLI 工具，缺席由 check-all 的 SKIP 语义承接。
