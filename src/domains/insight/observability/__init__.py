@@ -971,6 +971,39 @@ RUNTIME_TAGS_PROBE_FAILURES = Counter(
     registry=registry,
 )
 
+
+# Issue #7586：引擎后端探活失败计数（服务端 observe_capability 归因出口）。
+# reason 与 classify_probe_failure_reason 同源：cli_missing 为终态（CLI 永久缺失），
+# 其余（enospc/edquot/disk_io_error/other）为瞬时/环境类——面板与告警按该标签分列，
+# 终态不计入抖动率。host 固定取服务端 hostname（服务端本地观测，无 worker 上报维度）。
+ENGINE_PROBE_FAILURES_METRIC = "grape_engine_probe_failure_total"
+
+ENGINE_PROBE_REASONS = ("cli_missing", "enospc", "edquot", "disk_io_error", "other")
+
+ENGINE_PROBE_FAILURES = Counter(
+    ENGINE_PROBE_FAILURES_METRIC,
+    "Runtime backend capability probe failures classified by terminal/transient reason: "
+    "cli_missing = engine CLI permanently absent (terminal), others are transient.",
+    ["host", "reason"],
+    registry=registry,
+)
+
+
+def record_engine_probe_failure(reason: str = "other") -> None:
+    """记录一次引擎探活失败（reason 归一，未知桶按 other 计数，不丢数）。"""
+    r = (reason or "").strip().lower()
+    if r not in ENGINE_PROBE_REASONS:
+        r = "other"
+    ENGINE_PROBE_FAILURES.labels(host=_metric_host(), reason=r).inc()
+
+
+def _metric_host() -> str:
+    import socket
+    try:
+        return (socket.gethostname() or "").strip()[:120] or "unknown"
+    except Exception:
+        return "unknown"
+
 # Issue #3772：no_progress 无进展检测扫描失败计数。
 # 扫描入口异常此前仅一条 WARNING 后 return 0（本轮不检测），生产上看不出检测停摆。
 # 由 runtime scheduler 记录，deploy/alerts.yml GrapeNoProgressScanFailing 规则消费。

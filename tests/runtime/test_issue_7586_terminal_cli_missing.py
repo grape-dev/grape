@@ -227,8 +227,9 @@ class TestTerminalUnavailable:
                 bh.observe_capability(c, rid, bh.STATUS_AVAILABLE, "",
                                       datetime.now(timezone.utc).isoformat())
                 db.commit()
-            bstatus, _r, healthy, until = self._row(rid)
-            assert bstatus == "available" and healthy == 1 and until == ""
+            bstatus, _r, _h, until = self._row(rid)
+            assert bstatus == "available" and until == ""
+            assert bh.claim_allowed(rid) is True, "恢复后必须重新可认领"
             kinds = [k for k, _ in _audit_kinds(rid)]
             assert "backend_recovered" in kinds
         finally:

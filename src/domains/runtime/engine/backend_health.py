@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from src.domains.runtime.engine.backend_capability import (
     STATUS_UNKNOWN,
     STATUS_UNAVAILABLE,
     canonical_engine_type,
+    is_cli_missing_reason,
 )
 
 CIRCUIT_COOLDOWN_SECONDS = max(1, int(os.environ.get("RUNTIME_BACKEND_CIRCUIT_SECONDS", "300")))
@@ -42,6 +44,14 @@ CAPACITY_COOLDOWN_MAX_SECONDS = max(
 #: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
 #: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
+# Issue #7586：CLI 永久缺失是终态而非瞬时故障——终态窗口独立于瞬时熔断常量
+# （RUNTIME_BACKEND_CIRCUIT_SECONDS 300s 指数退避），need_open 只在首次进入
+# 终态或本窗口到期时重开，终态存续期内心跳只刷新原因，不再按 300s 续期熔断。
+TERMINAL_UNAVAILABLE_REOPEN_SECONDS = max(
+    1, int(os.environ.get("RUNTIME_BACKEND_TERMINAL_SECONDS", "3600")))
+#: 终态归因 reason_class：与 enospc/disk_io_error 等瞬时/环境类互斥，
+#: 指标 grape_engine_probe_failure_total{reason="cli_missing"} 据此与瞬时分列。
+TERMINAL_REASON_CLASS = "cli_missing"
 #: 认领后未建立会话的引擎短期黑名单前缀。与后端不可用区分只用于审计/冷却口径：
 #: 两者都经同一熔断字段（circuit_open_until）排除认领，跨主控共享且到期自动恢复。
 NO_SESSION_REASON_PREFIX = "no_session:"
@@ -75,11 +85,68 @@ def _host_id() -> str:
         return "unknown"
 
 
+def _mask_credential(credential_uid: str) -> str:
+    """凭据脱敏单点（Issue #7586）：cred_uid 前 8 位 + sha256 前 8 位。
+
+    任何告警/审计分支都经此输出凭据指纹，禁止输出令牌/uid 明文。
+    """
+    uid = str(credential_uid or "").strip()
+    if not uid:
+        return ""
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:8]
+    return f"{uid[:8]}:{digest}"
+
+
+def _runtime_locator(c, runtime_id: int) -> dict:
+    """告警/审计定位字段单点：host_name / instance_name / 脱敏 credential。
+
+    任一来源读不到时降级（host 回退本机 hostname、实例/凭据留空），不阻断主链路。
+    """
+    out = {"host_name": "", "instance_name": "", "credential": ""}
+    host = ""
+    cid = 0
+    try:
+        row = c.execute(
+            "SELECT host_name, credential_id FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+        if row:
+            host = row[0] or ""
+            cid = row[1] or 0
+    except Exception:
+        pass
+    out["host_name"] = host or _host_id()
+    cred_uid = ""
+    try:
+        row = c.execute(
+            "SELECT credential_uid FROM runtime_credentials WHERE id=?", (cid,)).fetchone()
+        cred_uid = (row[0] if row else "") or ""
+    except Exception:
+        pass
+    out["credential"] = _mask_credential(cred_uid)
+    try:
+        row = c.execute(
+            "SELECT instance_key FROM worker_instances WHERE credential_uid=? "
+            "ORDER BY last_seen_at DESC LIMIT 1", (cred_uid,)).fetchone()
+        out["instance_name"] = (row[0] if row else "") or ""
+    except Exception:
+        pass
+    return out
+
+
+def audit_lifecycle(c, runtime_id: int, runtime_name: str, kind: str, detail: dict) -> None:
+    """生命周期审计公开入口（Issue #7586 软归档等跨模块复用，不复制 SQL）。"""
+    _audit(c, runtime_id, runtime_name, kind, detail)
+
+
 def classify_probe_failure_reason(reason: str) -> str:
-    """把探活/执行失败文案归一为可归因 reason（容量类优先）。"""
+    """把探活/执行失败文案归一为可归因 reason（终态 CLI 缺失优先于容量类）。"""
     text = str(reason or "").strip().lower()
     if not text:
         return "other"
+    # Issue #7586：CLI 自身缺失是终态（补装前不会自愈），必须先于容量类判定，
+    # 否则文案里夹带的路径/IO 词会被误归瞬时桶、终态窗口与告警分列失效。
+    if is_cli_missing_reason(text):
+        return TERMINAL_REASON_CLASS
     if ("no space left" in text or "enospc" in text
             or "errno 28" in text or "没有空间" in text):
         return "enospc"
@@ -102,11 +169,21 @@ def probe_failure_metrics_snapshot() -> dict:
 
 
 def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
-                        reason: str, tail: str) -> bool:
-    """按 host+engine+reason 去重输出探活 WARNING；被折叠时只累计计数并返回 False。"""
+                        reason: str, tail: str, locator: dict | None = None) -> bool:
+    """按 host+engine+reason 去重输出探活 WARNING；被折叠时只累计计数并返回 False。
+
+    locator（Issue #7586）：host_name/instance_name/credential（脱敏）定位字段，
+    只进完整告警行；被折叠样本不重复带，计数侧已含全部观测。
+    """
     global _PROBE_REASON_SUPPRESSED
     reason_class = classify_probe_failure_reason(reason)
     key = f"{_host_id()}|{engine or '-'}|{reason_class}"
+    try:
+        # 每次观测都计数（含被折叠样本），面板/告警按 reason 分列才反映真实失败率
+        from src.domains.insight.observability import record_engine_probe_failure
+        record_engine_probe_failure(reason=reason_class)
+    except Exception:  # noqa: BLE001 - 指标出口不可用不影响主链路
+        pass
     with _PROBE_REASON_LOCK:
         _PROBE_REASON_COUNTS[reason_class] = _PROBE_REASON_COUNTS.get(reason_class, 0) + 1
     decision = _PROBE_WARN_DEDUPER.note(key)
@@ -122,8 +199,12 @@ def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
         log.warning(
             f"{event}_FOLDED: {decision.folded} duplicate probe failure(s) suppressed "
             f"in prior window (engine={engine} reason_class={reason_class})")
+    _loc = locator or {}
     getattr(log, level)(
         f"{event}: runtime_id={runtime_id} engine={engine} {tail} "
+        f"host_name={_loc.get('host_name', '') or _host_id()} "
+        f"instance_name={_loc.get('instance_name', '')} "
+        f"credential={_loc.get('credential', '')} "
         f"reason_class={reason_class} "
         f"metric=grape_engine_probe_failure_total{{reason={reason_class}}}")
     return True
@@ -213,26 +294,39 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                 _audit(c, runtime_id, name, "backend_recovered",
                        {"prev_status": prev_status})
         elif status == STATUS_UNAVAILABLE:
-            # 缺 CLI：立即摘除认领资格并熔断。首次进入或冷却已过期才开新冷却，
+            # 不可用：立即摘除认领资格并熔断。首次进入或窗口已过期才开新窗口，
             # 后续同状态心跳只刷新原因，不重复计数/告警。
+            # Issue #7586：终态（cli_missing）与瞬时失败分流——终态用独立窗口
+            # （默认 3600s），存续期内不按 300s 续期；告警统一走 _emit_probe_warning
+            # 限频通路（#6708 WindowDeduper），首次进入终态另写 backend_unavailable_terminal
+            # 审计（含脱敏定位字段），终态存续期内不重复写。
+            _reason_class = classify_probe_failure_reason(reason)
+            _terminal = _reason_class == TERMINAL_REASON_CLASS
             _now = datetime.now(timezone.utc)
             _until_ts = _ts(until) if until else None
             need_open = (prev_status not in BLOCKING_STATUSES) or (not until) \
                 or (_until_ts is not None and _until_ts <= _now.timestamp())
             if need_open:
-                _until = (_now + timedelta(seconds=CIRCUIT_COOLDOWN_SECONDS)).isoformat()
+                _window = (TERMINAL_UNAVAILABLE_REOPEN_SECONDS if _terminal
+                           else CIRCUIT_COOLDOWN_SECONDS)
+                _until = (_now + timedelta(seconds=_window)).isoformat()
                 c.execute(
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
                     "backend_checked_at=?, healthy=0, circuit_open_until=?, "
                     "circuit_half_open=0 WHERE id=?",
                     (status, reason, checked_at, _until, runtime_id))
-                log.warning(
-                    f"ENGINE_BACKEND_UNAVAILABLE: runtime_id={runtime_id} engine={name} "
-                    f"status={status} reason={str(reason)[:240]} "
-                    f"circuit_open_until={_until} (excluded from claiming)")
-                _audit(c, runtime_id, name, "backend_unavailable",
+                _locator = _runtime_locator(c, runtime_id)
+                _emit_probe_warning(
+                    "warning", "ENGINE_BACKEND_UNAVAILABLE", runtime_id, name, reason,
+                    f"status={status} reason={str(reason)[:240]} terminal={_terminal} "
+                    f"window={_window}s "
+                    f"circuit_open_until={_until} (excluded from claiming)",
+                    locator=_locator)
+                _audit(c, runtime_id, name,
+                       "backend_unavailable_terminal" if _terminal else "backend_unavailable",
                        {"status": status, "reason": str(reason)[:500],
-                        "circuit_open_until": _until})
+                        "terminal": _terminal, "window_seconds": _window,
+                        "circuit_open_until": _until, **_locator})
             else:
                 c.execute(
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
