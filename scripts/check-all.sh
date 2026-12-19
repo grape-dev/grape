@@ -28,6 +28,10 @@ if [ -z "${PY:-}" ]; then
   exit 1
 fi
 echo "=== Running all contract checks ==="
+# Issue #7578：依赖清单驱动预检——审查/QA 环境只按声明装包，缺包会让 pytest 在收集阶段
+# ImportError（rc=2）整轮中断，单点缺失掩盖其余用例结果，运维也拿不到「该补哪个包」。
+# 同一条命令顺带守卫 install-worker.sh 的 WORKER_DEPS 未落后于 pyproject [worker] 声明。
+"$PY" scripts/check_declared_deps.py --check-install-scripts || exit 1
 ./scripts/check-shared-versions.sh || exit 1
 "$PY" scripts/check-i18n-keys.py || exit 1
 # Issue #4239：调用方差集卡点——静态 t('<ns>.<key>') 必须在语言包有词条，

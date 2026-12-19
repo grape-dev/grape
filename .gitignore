@@ -117,6 +117,8 @@ scripts/check_*.py
 !scripts/check_frontend_syntax_target.py
 # Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py
+# Issue #7578：依赖清单驱动预检（check-all.sh / doctor.py 引用；审查环境缺包会让 pytest 收集整体中断）
+!scripts/check_declared_deps.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
