@@ -37,7 +37,11 @@ class TestEngineSearchPaths:
         assert os.path.join("/usr/local/bin", "codex") in oa.engine_search_paths("codex")
 
     def test_root_bun_bin_present(self):
-        assert "/root/.bun/bin/codex" in oa.engine_search_paths("codex")
+        # /root 是 root 的 HOME；非 root 身份无权读取，候选位按 euid 条件加入。
+        if not oa.is_windows() and hasattr(os, "geteuid") and os.geteuid() == 0:
+            assert "/root/.bun/bin/codex" in oa.engine_search_paths("codex")
+        else:
+            assert "/root/.bun/bin/codex" not in oa.engine_search_paths("codex")
 
     def test_dedup(self):
         paths = oa.engine_search_paths("codex")
@@ -245,6 +249,32 @@ class TestTerminalUnavailable:
         finally:
             _cleanup_7586(cid)
 
+    def test_terminal_entered_from_transient_window_and_expiry_not_reaudited(self):
+        cid, _uid = _insert_credential_with_uid()
+        name = f"vim-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            # 先开瞬时窗口，再在窗口未到期时进入终态：必须立刻切终态窗口并写一次审计
+            self._observe(rid, "spawn pipe broken (transient)")
+            self._observe(rid, f"{name} CLI not found in PATH")
+            assert len([k for k, _ in _audit_kinds(rid)
+                        if k == "backend_unavailable_terminal"]) == 1
+            # 终态窗口到期后重开只刷新 circuit，不再重复写审计
+            past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+            with db_lock:
+                c = db.cursor()
+                c.execute("UPDATE agent_runtimes SET circuit_open_until=? WHERE id=?",
+                          (past, rid))
+                db.commit()
+            self._observe(rid, f"{name} CLI not found in PATH")
+            assert len([k for k, _ in _audit_kinds(rid)
+                        if k == "backend_unavailable_terminal"]) == 1
+            _b, _r, _h, until = self._row(rid)
+            assert bh._ts(until) > datetime.now(timezone.utc).timestamp()
+        finally:
+            _cleanup_7586(cid)
+
+
     def test_transient_unavailable_keeps_short_window(self):
         cid, _uid = _insert_credential_with_uid()
         name = f"hermes-7586-{uuid.uuid4().hex[:6]}"
@@ -299,6 +329,20 @@ class TestEngineHealthOkInstalled:
         assert rh.install_denied_metrics_snapshot()["grape_engine_install_denied_total"] == 2
         rh.engine_health_ok(5, "online", 1, 1, fresh)
         assert rh.install_denied_metrics_snapshot()["grape_engine_install_denied_total"] == 2
+
+
+class TestHasVerifiedExecutorInstalledConvergence:
+    def test_remote_installed_false_denied_from_fresh_row(self):
+        # R1：生产认领链传 status/last_seen_at → 只消费 engine_health_ok，远端
+        # installed=0 即时拒绝，不被健康分 30s TTL 缓存放过；NULL 仍 fail-open。
+        from src.domains.runtime.engine.service import _has_verified_executor
+        fresh = datetime.now(timezone.utc).isoformat()
+        assert _has_verified_executor(
+            "ok", "w-7586", credential_id=9, installed=0, healthy=1,
+            status="online", last_seen_at=fresh) is False
+        assert _has_verified_executor(
+            "ok", "w-7586", credential_id=9, installed=None, healthy=1,
+            status="online", last_seen_at=fresh) is True
 
 
 class TestRegisterHeartbeatInstalledConvergence:
@@ -392,15 +436,20 @@ class TestRuntimeListInstallState:
         ok = f"codex-ok-7586-{uuid.uuid4().hex[:6]}"
         rid_m = _insert_runtime_row(cid, miss)
         rid_o = _insert_runtime_row(cid, ok)
+        legacy = f"codex-legacy-7586-{uuid.uuid4().hex[:6]}"
+        rid_n = _insert_runtime_row(cid, legacy)
         try:
             with db_lock:
                 c = db.cursor()
                 c.execute("UPDATE agent_runtimes SET installed=0, backend_reason=? "
                           "WHERE id=?", ("codex CLI not found in PATH", rid_m))
+                c.execute("UPDATE agent_runtimes SET installed=NULL WHERE id=?", (rid_n,))
                 db.commit()
             rows = {r["id"]: r for r in RuntimeServiceLocal().get_runtimes()}
             assert rows[rid_m]["install_state"] == "missing"
             assert rows[rid_m]["reason"] == "codex CLI not found in PATH"
             assert rows[rid_o]["install_state"] == "installed"
+            # NULL installed（旧库/缺列）与 engine_health_ok 同一 fail-open 口径
+            assert rows[rid_n]["install_state"] == "installed"
         finally:
             _cleanup_7586(cid)

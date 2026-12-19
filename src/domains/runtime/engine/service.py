@@ -4716,7 +4716,8 @@ def get_task(task_id) -> dict | None:
 
 def _has_verified_executor(probe_status: str, worker_version: str,
                            credential_id: int = 0, installed=None, healthy=None,
-                           backend_status: str = "", cooldown_gate_passed: bool = False) -> bool:
+                           backend_status: str = "", cooldown_gate_passed: bool = False,
+                           status=None, last_seen_at=None) -> bool:
     """引擎是否有可信的执行器（可安全参与任务认领）。
 
     本机 CLI 探测注册的引擎 worker_version 为空；在探活通过之前它们只是"展示用"
@@ -4730,6 +4731,11 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     Issue #3928：probe_status 的 fail/failed/spawn_failed/model_unreachable 与
     backend_status 的 degraded/unavailable、healthy=0 一律拒绝认领（worker_version
     不再短路放行）；pending/unknown 保留旧兼容，避免老 worker 全量停摆。
+
+    Issue #7586 R1：已安装/健康/可达统一由 engine_health_ok 单点派生。生产认领链
+    传入 status+last_seen_at 时只消费该结果——远端 installed=0 与本地同尺即时拒绝，
+    不会被健康分 TTL 缓存窗口放过。未传 status 的旧调用方保留既有 installed/healthy
+    口径（installed=None fail-open 与 engine_health_ok 同规）。
     """
     # Issue #3928：后端能力为 degraded/unavailable → 认领即失败，必须先挡在闸门外。
     # 同时收紧 #2133 的 probe 黑名单：worker 实际上报 ``fail``（不是 ``failed``），
@@ -4757,9 +4763,20 @@ def _has_verified_executor(probe_status: str, worker_version: str,
         # ——它同时把 healthy 置 0，需 ok 探活才恢复。
         if not (cooldown_gate_passed and _bs == "degraded"):
             return False
-    # healthy 显式为 0 的实例不得认领（远端心跳/探活已判定跑不了活）；
-    # healthy=None 保留旧兼容（老库缺列 / 老调用方未传）。
+    if status is not None:
+        # Issue #7586 R1：可达/已安装/健康单点派生（engine_health_ok 内 None fail-open）。
+        from src.domains.runtime.engine.health import engine_health_ok as _health_ok
+        if not _health_ok(credential_id, status, healthy, installed,
+                          last_seen_at or ""):
+            return False
+        if not (credential_id or 0):
+            return True
+        return bool(worker_version) or _ps not in ("pending",)
+    # 旧调用方未提供 status/last_seen_at：保留既有口径，installed=None 与
+    # engine_health_ok 同规 fail-open，显式 0 一律拒（远端/本地同尺）。
     if healthy is not None and not bool(healthy):
+        return False
+    if installed is not None and not int(installed or 0):
         return False
     if not (credential_id or 0):
         return bool(installed) and bool(healthy)
@@ -4830,13 +4847,16 @@ def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
     # 幽灵执行器闸：与 claim_by_tag（service.py 认领守卫）同口径，pending 无执行器的
     # 远端引擎不得参与优先级压制（否则池内低优会被压到 120s 超时旁路才可接）。
     try:
-        cursor.execute("SELECT probe_status, credential_id, installed, healthy "
-                      "FROM agent_runtimes WHERE id=?", (engine_id,))
+        cursor.execute("SELECT probe_status, credential_id, installed, healthy, "
+                       "status, last_seen_at FROM agent_runtimes WHERE id=?", (engine_id,))
         _pv = cursor.fetchone()
         _probe_status = (_pv[0] or "") if _pv else ""
         _cred_id = (_pv[1] or 0) if _pv else 0
-        _installed = bool(_pv[2]) if _pv else False
-        _healthy_flag = bool(_pv[3]) if _pv else False
+        # 保留 NULL 语义（None = 旧库/缺列 fail-open），不提前 bool() 成 0。
+        _installed = _pv[2] if _pv else None
+        _healthy_flag = _pv[3] if _pv else None
+        _status = (_pv[4] if _pv and len(_pv) > 4 else None)
+        _last_seen = (_pv[5] if _pv and len(_pv) > 5 else None)
         _worker_version = ""
         try:
             cursor.execute("SELECT worker_version FROM agent_runtimes WHERE id=?", (engine_id,))
@@ -4846,7 +4866,8 @@ def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
             _worker_version = ""
         if not _has_verified_executor(_probe_status, _worker_version,
                                        credential_id=_cred_id,
-                                       installed=_installed, healthy=_healthy_flag):
+                                       installed=_installed, healthy=_healthy_flag,
+                                       status=_status, last_seen_at=_last_seen):
             return False
     except Exception:
         return False
@@ -5497,12 +5518,14 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 锁内往返；现在优先合成一条读回全部字段。旧库/测试替身缺列时退回窄查询
             # （绝不因为缺一列就把整条闸门判成「不可信执行器」）。
             _probe_status = ""
-            _cred_id, _installed, _healthy = 0, False, False
+            _cred_id, _installed, _healthy = 0, None, None
             _backend_status, _worker_version, _max_concurrent = "", "", None
+            _status, _last_seen = None, None
             try:
                 c.execute(
                     "SELECT probe_status, credential_id, installed, healthy, "
-                    "COALESCE(backend_status,''), worker_version, max_concurrent "
+                    "COALESCE(backend_status,''), worker_version, max_concurrent, "
+                    "status, last_seen_at "
                     "FROM agent_runtimes WHERE id=?", (runtime_id,))
                 _pv = c.fetchone()
             except Exception:
@@ -5516,16 +5539,20 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             if _pv:
                 _probe_status = _pv[0] or ""
                 _cred_id = _pv[1] or 0
-                _installed = bool(_pv[2])
-                _healthy = bool(_pv[3])
+                # 保留 NULL（None = 旧库/缺列 fail-open），交 engine_health_ok 判。
+                _installed = _pv[2]
+                _healthy = _pv[3]
                 _backend_status = (_pv[4] or "") if len(_pv) > 4 else ""
                 _worker_version = (_pv[5] or "") if len(_pv) > 5 else ""
                 _max_concurrent = _pv[6] if len(_pv) > 6 else None
+                _status = _pv[7] if len(_pv) > 7 else None
+                _last_seen = _pv[8] if len(_pv) > 8 else None
             if not _has_verified_executor(_probe_status, _worker_version,
                                           credential_id=_cred_id,
                                           installed=_installed, healthy=_healthy,
                                           backend_status=_backend_status,
-                                          cooldown_gate_passed=_cooldown_gate_passed):
+                                          cooldown_gate_passed=_cooldown_gate_passed,
+                                          status=_status, last_seen_at=_last_seen):
                 # Issue #4219：拒绝原因归一枚举 + 每 (runtime, reason) 每窗口 1 条 WARNING
                 # （现场逐候选刷屏 3.9 条/秒）；计数进 grape_claim_rejected_total。
                 _reject_reason = _claim_reject_reason(

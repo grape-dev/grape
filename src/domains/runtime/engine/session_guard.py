@@ -562,13 +562,14 @@ def has_other_session_engine(task: dict, exclude_runtime_id: int) -> bool:
         with _lock():
             rows = _db().cursor().execute(
                 "SELECT ar.id, COALESCE(ar.probe_status,''), COALESCE(ar.worker_version,''), "
-                "COALESCE(ar.credential_id,0), COALESCE(ar.installed,0), "
-                "COALESCE(ar.healthy,0), COALESCE(ar.backend_status,''), "
+                "COALESCE(ar.credential_id,0), ar.installed, "
+                "ar.healthy, COALESCE(ar.backend_status,''), "
                 "COALESCE(ar.circuit_open_until,''), COALESCE(ar.circuit_half_open,0), "
                 "COALESCE(ar.session_circuit_until,''), "
                 "COALESCE(ar.session_circuit_half_open,0), COALESCE(ar.llm_provider_ok,1), "
                 "(SELECT COUNT(*) FROM agent_tasks t WHERE t.runtime_id=ar.id "
-                " AND t.status IN ('dispatched','running')) "
+                " AND t.status IN ('dispatched','running')), "
+                "ar.status, ar.last_seen_at "
                 "FROM agent_runtimes ar WHERE ar.id<>? AND EXISTS ("
                 "SELECT 1 FROM engine_capabilities ec WHERE ec.runtime_id=ar.id "
                 "AND ec.enabled=1 AND (ec.tag=? OR ec.tag='all'))",
@@ -581,16 +582,17 @@ def has_other_session_engine(task: dict, exclude_runtime_id: int) -> bool:
     now = datetime.now(timezone.utc).timestamp()
     for (rid, probe_status, worker_version, cred_id, installed, healthy, backend_status,
          circuit_until, circuit_half, session_until, session_half, llm_ok,
-         active) in rows or []:
+         active, status, last_seen_at) in rows or []:
         if not claim_eligible(backend_status or "", circuit_until or "", circuit_half, now):
             continue
         if not session_eligible(session_until or "", session_half, llm_ok, now, active=active):
             continue
         if not _has_verified_executor(
                 probe_status or "", worker_version or "",
-                credential_id=int(cred_id or 0), installed=bool(installed),
-                healthy=bool(healthy), backend_status=backend_status or "",
-                cooldown_gate_passed=True):
+                credential_id=int(cred_id or 0), installed=installed,
+                healthy=healthy, backend_status=backend_status or "",
+                cooldown_gate_passed=True, status=status or "",
+                last_seen_at=last_seen_at):
             continue
         return True
     return False
