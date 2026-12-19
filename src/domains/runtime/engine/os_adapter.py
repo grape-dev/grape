@@ -450,7 +450,21 @@ def hostname() -> str:
 
 def temp_dir() -> str:
     if _IS_WINDOWS:
-        return os.environ.get("TEMP", os.environ.get("TMP", "."))
+        raw = os.environ.get("TEMP") or os.environ.get("TMP") or "."
+        # Issue #7595：MSYS/Cygwin 注入的 `/tmp` 等 POSIX 路径原生 python3 读不到，
+        # 经 cygpath -w 转原生路径；转换失败回落 tempfile 原生根。
+        if raw.startswith("/"):
+            try:
+                import subprocess
+                r = subprocess.run(["cygpath", "-w", raw], capture_output=True,
+                                   text=True, timeout=5)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            except Exception:
+                pass
+            import tempfile
+            return tempfile.gettempdir()
+        return raw
     return os.environ.get("TMPDIR", "/tmp")
 
 

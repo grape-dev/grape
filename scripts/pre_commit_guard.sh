@@ -9,9 +9,51 @@ set -u
 # 放在 qa/ 下的仓库独有技能活不过一次同步（QA I-1）。
 # 可用 GRAPE_GUARD_SKILL_DIR 环境变量覆盖为本地技能目录。
 SKILL="${GRAPE_GUARD_SKILL_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.grape/skills/org/production-architecture-guardian}"
-# Python 解释器：默认 python3（PATH），可用 GRAPE_GUARD_PY 覆盖（如虚拟环境）。
-PY="${GRAPE_GUARD_PY:-$HOME/tmp/testenv1/bin/python}"
-[ -x "$PY" ] || PY=python3
+# Python 解释器（Issue #7595 统一发现链）：GRAPE_GUARD_PY/GRAPE_PYTHON →
+# VIRTUAL_ENV → 项目 .venv → python3 → python → Windows py -3（不写死 home）。
+_pick_py() {
+  for _cand in "${GRAPE_GUARD_PY:-}" "${GRAPE_PYTHON:-}"; do
+    [ -n "$_cand" ] && [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
+  done
+  if [ -n "${VIRTUAL_ENV:-}" ]; then
+    for _cand in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/Scripts/python.exe" \
+                 "$VIRTUAL_ENV/bin/python" "$VIRTUAL_ENV/Scripts/python"; do
+      [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
+    done
+  fi
+  _root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+  for _cand in "$_root/.venv/bin/python3" "$_root/.venv/Scripts/python.exe" \
+               "$_root/.venv/bin/python" "$_root/.venv/Scripts/python"; do
+    [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
+  done
+  for _name in python3 python; do
+    _cand="$(command -v "$_name" 2>/dev/null || true)"
+    [ -n "$_cand" ] && { printf '%s' "$_cand"; return 0; }
+  done
+  _cand="$(command -v py 2>/dev/null || true)"
+  if [ -n "$_cand" ]; then printf '%s -3' "$_cand"; return 0; fi
+  return 1
+}
+PY="$(_pick_py || true)"
+[ -n "$PY" ] || { echo "[guard] 未找到可用 python 解释器（GRAPE_GUARD_PY/GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3）" >&2; exit 1; }
+_native_tmp() {
+  _base="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-}}}}"
+  if [ -z "$_base" ]; then
+    $PY -c 'import tempfile; print(tempfile.mkdtemp(prefix="grape-guard-"))'
+    return 0
+  fi
+  case "$(uname -s 2>/dev/null || true)" in
+    *MINGW*|*MSYS*|*CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then cygpath -w "$_base"; return 0; fi ;;
+  esac
+  printf '%s' "$_base"
+}
+TMP_BASE="$(_native_tmp)"; mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$($PY -c 'import tempfile;print(tempfile.mkdtemp(prefix="grape-guard-"))')"
+# jq 替代配方（jq 仅可选快路径；无 jq 用 Python 标准输入 → json.dump 标准输出）：
+#   printf '%s' "$payload" | _json_string
+#   printf '%s' "$json" | _json_body
+_json_string() { $PY -c 'import json,sys; json.dump(sys.stdin.read(), sys.stdout, ensure_ascii=False)'; }
+_json_body() { $PY -c 'import json,sys; json.dump(json.load(sys.stdin), sys.stdout, ensure_ascii=False)'; }
 
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
@@ -46,7 +88,7 @@ if [ -n "$OUT" ]; then
     [ -z "$line" ] && continue
     _f=$(echo "$line" | cut -d: -f1)
     _msg=$(echo "$line" | sed 's/^[^:]*:[0-9]*:[0-9]*: *//' | cut -c1-44)
-    _tmp=$(mktemp /tmp/guard_base_XXXX.py)
+    _tmp=$(mktemp "$TMP_BASE/guard_base_XXXXXX.py")
     git show "origin/weekly-13:$_f" 2>/dev/null > "$_tmp"
     _cnt=$($PY -m pyflakes "$_tmp" 2>&1 | grep -c "$_msg" || true)
     rm -f "$_tmp"

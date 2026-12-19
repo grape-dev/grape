@@ -175,11 +175,13 @@ Log "Install dir: $Dir | Device: $Device | Server: $Server"
 
 # ===== 1. 准备 Python >= 3.10 =====
 function Find-Python {
-    $candidates = @("python", "python3", "py")
-    foreach ($py in $candidates) {
+    # Issue #7595：发现链 python/python3/py -3（py 走 -3 明确选 Python 3）。
+    $candidates = @(@("python", @()), @("python3", @()), @("py", @("-3")))
+    foreach ($cand in $candidates) {
+        $py = $cand[0]; $pyArgs = $cand[1]
         try {
             $cmd = Get-Command $py -ErrorAction Stop
-            $ver = & $py -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
+            $ver = & $py @pyArgs -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
             if ($ver) {
                 $parts = $ver.Split('.')
                 if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 10)) {
