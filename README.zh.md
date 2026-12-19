@@ -125,35 +125,39 @@ Agent 任务的 59% 集中于流水线两端：VOD 将模糊需求收敛为可�
 
 执行引擎与模型配置、托管首个仓库、环境自检、上线部署等其余事项，见 **[SETUP.AGENT.md](SETUP.AGENT.md)**。
 
-前置依赖：Python ≥ 3.10（脚本会自动创建 `venv`）；国内网络默认走阿里云 PyPI 镜像（`mirrors.aliyun.com`）。完整步骤见 [SETUP.HUMAN.zh.md](SETUP.HUMAN.zh.md)。
+### ② 本地启动
 
-首次上线？按自检清单逐项过一遍：[docs/0-to-1-checklist.md](docs/0-to-1-checklist.md)。
+准备好 Git、Python ≥ 3.10 和自带 npm 的 Node.js（推荐 22.12 或更高版本，也支持 20.19 至 20.x）。
+
+**首次下载**时，在终端或 Windows PowerShell 中任选一个仓库克隆。已下载源码可直接进入项目根目录。
+
+```bash
+git clone https://gitcode.com/grape-dev/grape.git
+cd grape
+```
+
+也可以将仓库地址换成 [GitHub](https://github.com/grape-dev/grape.git)。
+
+**启动服务**时，Windows 用户可直接双击 `start.bat`，或在项目根目录运行以下命令。
+
+| 环境 | 前台启动 |
+| --- | --- |
+| Windows PowerShell | `python quickstart.py --foreground` |
+| macOS / Linux | `python3 quickstart.py --foreground` |
+
+首次启动会创建 `.venv`、安装依赖并构建前端。服务就绪后打开 **[http://localhost:3000](http://localhost:3000)**。按 `Ctrl+C` 停止服务。后续启动会复用已有构建，前端源码更新或登录页资源缺失时自动重建。
 
 <details>
-<summary><strong>② 人工安装（一条命令）</strong></summary>
+<summary>启动选项与白屏排查</summary>
 
-**GitHub**
-
-```bash
-git clone https://github.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**GitCode**
-
-```bash
-git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**Windows PowerShell**（5.1 不支持 `&&`，用 `;` 代替，仓库地址换成 GitHub 的亦可）：
-
-```powershell
-git clone https://github.com/grape-dev/grape.git ; python grape/quickstart.py
-git clone https://gitcode.com/grape-dev/grape.git ; python grape/quickstart.py
-```
-
-首次登录、平台对外配置、上线部署等其余事项，见 **[SETUP.HUMAN.zh.md](SETUP.HUMAN.zh.md)**。
+- **仅检查环境**：运行 `python quickstart.py --check`，不会安装依赖。
+- **后台运行**：去掉 `--foreground`，启动日志在 `logs/start.log`。
+- **Python 依赖下载慢**：加上 `--mirror` 使用阿里云 PyPI 镜像（`mirrors.aliyun.com`）。
+- **页面空白**：先检查 [服务健康状态](http://localhost:3000/api/health)。如果服务正常，但[登录脚本](http://localhost:3000/static-vue/viewjs/login-view.js)返回 HTML，停止旧服务，用上面的启动命令重新启动，再强制刷新页面。
 
 </details>
+
+首次登录和部署配置见 [人工安装指南](SETUP.HUMAN.zh.md)。上线前请核对[自检清单](docs/0-to-1-checklist.md)。
 
 ### 装完必做两步（自建部署）
 

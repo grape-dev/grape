@@ -125,35 +125,39 @@ Install and start the Grape platform for me by following https://gitcode.com/gra
 
 Execution engine and model configuration, hosting your first repository, the preflight check and deployment are covered in **[SETUP.AGENT.md](SETUP.AGENT.md)**.
 
-Prerequisites: Python ≥ 3.10 (the script creates its own `venv`); on mainland networks the install uses the Aliyun PyPI mirror (`mirrors.aliyun.com`). Full steps: [SETUP.HUMAN.md](SETUP.HUMAN.md).
+### ② Run locally
 
-First-time deployment? Follow the self-check list: [docs/0-to-1-checklist.md](docs/0-to-1-checklist.md).
+Install Git, Python ≥ 3.10 and Node.js with npm. We recommend Node.js 22.12 or later. Versions 20.19 through 20.x also work.
+
+**Clone the repository** in a terminal or Windows PowerShell. If you already have the source, open the project root and skip this step.
+
+```bash
+git clone https://github.com/grape-dev/grape.git
+cd grape
+```
+
+You can also use the [GitCode repository URL](https://gitcode.com/grape-dev/grape.git).
+
+**Start the server** from the project root. On Windows, you can also double-click `start.bat`.
+
+| Environment | Run in the foreground |
+| --- | --- |
+| Windows PowerShell | `python quickstart.py --foreground` |
+| macOS / Linux | `python3 quickstart.py --foreground` |
+
+The first launch creates `.venv`, installs dependencies and builds the frontend. Once the server is ready, open **[http://localhost:3000](http://localhost:3000)**. Press `Ctrl+C` to stop it. Subsequent launches reuse the build and rebuild automatically when frontend sources change or login assets are missing.
 
 <details>
-<summary><strong>② Manual installation (one command)</strong></summary>
+<summary>Startup options and blank page troubleshooting</summary>
 
-**GitHub**
-
-```bash
-git clone https://github.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**GitCode**
-
-```bash
-git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**Windows PowerShell** (5.1 does not support `&&` — use `;` instead; the GitHub URL works the same way):
-
-```powershell
-git clone https://github.com/grape-dev/grape.git ; python grape/quickstart.py
-git clone https://gitcode.com/grape-dev/grape.git ; python grape/quickstart.py
-```
-
-The first sign-in, platform-facing configuration and deployment are covered in **[SETUP.HUMAN.md](SETUP.HUMAN.md)**.
+- **Check the environment** with `python quickstart.py --check` without installing dependencies.
+- **Run in the background** by omitting `--foreground`. Check `logs/start.log` for startup output.
+- **Use the Aliyun PyPI mirror** (`mirrors.aliyun.com`) by adding `--mirror` if Python dependency downloads are slow.
+- **Blank page?** Check [server health](http://localhost:3000/api/health). If the server is healthy but the [login script](http://localhost:3000/static-vue/viewjs/login-view.js) returns HTML, stop the old server, restart with the launcher above and hard-refresh the page.
 
 </details>
+
+See the [setup guide](SETUP.HUMAN.md) for first sign-in and deployment settings. Review the [deployment checklist](docs/0-to-1-checklist.md) before going live.
 
 ### Two required steps (self-hosting)
 
