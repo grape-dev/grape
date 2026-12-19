@@ -351,3 +351,56 @@ class TestRegisterHeartbeatInstalledConvergence:
             assert row["status"] == "offline", "installed=false 不得被心跳点亮 online"
         finally:
             _cleanup_7586(cid)
+
+
+# ── 切片 4：僵尸软归档幂等 + 列表 install_state ──────────────────────
+
+class TestSoftArchiveZombie:
+    def test_soft_archive_idempotent_and_no_delete(self):
+        from src.domains.runtime.engine import engine_select as es
+        cid, _uid = _insert_credential_with_uid()
+        name = f"codex-zombie-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            with db_lock:
+                c = db.cursor()
+                es.soft_archive_zombie_runtime(c, rid, name)
+                es.soft_archive_zombie_runtime(c, rid, name)   # 重入：不得产生新审计行
+                db.commit()
+            row = _row_full(rid)
+            assert row["status"] == "offline"
+            with db_lock:
+                detached = db.cursor().execute(
+                    "SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?",
+                    (rid,)).fetchone()[0]
+            assert detached, "软归档必须置 detached_from_scenes_at 幂等闸"
+            kinds = [k for k, _ in _audit_kinds(rid)]
+            assert kinds.count("soft_archive") == 1, "二次调用不得产生新审计行"
+            with db_lock:
+                still = db.cursor().execute(
+                    "SELECT COUNT(*) FROM agent_runtimes WHERE id=?", (rid,)).fetchone()[0]
+            assert still == 1, "软归档不 DELETE"
+        finally:
+            _cleanup_7586(cid)
+
+
+class TestRuntimeListInstallState:
+    def test_get_runtimes_marks_missing(self):
+        from src.domains.contracts.local.runtime_local import RuntimeServiceLocal
+        cid, _uid = _insert_credential_with_uid()
+        miss = f"codex-missing-7586-{uuid.uuid4().hex[:6]}"
+        ok = f"codex-ok-7586-{uuid.uuid4().hex[:6]}"
+        rid_m = _insert_runtime_row(cid, miss)
+        rid_o = _insert_runtime_row(cid, ok)
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("UPDATE agent_runtimes SET installed=0, backend_reason=? "
+                          "WHERE id=?", ("codex CLI not found in PATH", rid_m))
+                db.commit()
+            rows = {r["id"]: r for r in RuntimeServiceLocal().get_runtimes()}
+            assert rows[rid_m]["install_state"] == "missing"
+            assert rows[rid_m]["reason"] == "codex CLI not found in PATH"
+            assert rows[rid_o]["install_state"] == "installed"
+        finally:
+            _cleanup_7586(cid)
