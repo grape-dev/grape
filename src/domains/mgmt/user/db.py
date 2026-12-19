@@ -888,7 +888,11 @@ def init_db():
             except Exception:
                 pass
         if not _mr_is_view and not _own_tbl.should_skip("managed_repos"):
-            existing = {row[1] for row in db.execute("PRAGMA table_info(managed_repos)").fetchall()}
+            try:
+                existing = {row[1] for row in db.execute("PRAGMA table_info(managed_repos)").fetchall()}
+            except Exception as exc:
+                log.warning("managed_repos 列探测失败，逐列尝试补充诊断列: %s", exc)
+                existing = set()
             for _col in ("host_step", "host_error", "host_updated_at"):
                 if _col in existing:
                     continue
