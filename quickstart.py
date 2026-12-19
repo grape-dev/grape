@@ -399,14 +399,16 @@ def positive_seconds(name: str, default: float) -> float:
     return value
 
 
-# 本机开发按秒检查进程存活，单次探测沿用管理服务容器的健康检查预算。
-HEALTH_POLL_INTERVAL_SECONDS = positive_seconds("GRAPE_QUICKSTART_POLL_INTERVAL", 1)
-HEALTH_PROBE_TIMEOUT_SECONDS = positive_seconds("GRAPE_QUICKSTART_PROBE_TIMEOUT", 5)
-# 服务管理器的停机窗口覆盖默认摘流及 main、webhook 顺序等待。
-STOP_WAIT_TIMEOUT_SECONDS = positive_seconds("GRAPE_QUICKSTART_STOP_TIMEOUT", 45)
+def health_timing() -> tuple[float, float]:
+    return (
+        positive_seconds("GRAPE_QUICKSTART_POLL_INTERVAL", 1),
+        positive_seconds("GRAPE_QUICKSTART_PROBE_TIMEOUT", 5),
+    )
 
 
-def wait_health(urls: list[str], seconds: int, proc: subprocess.Popen | None = None) -> bool:
+def wait_health(urls: list[str], seconds: int, proc: subprocess.Popen | None = None,
+                *, timing: tuple[float, float] | None = None) -> bool:
+    poll_interval, probe_timeout = timing or health_timing()
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         for url in urls:
@@ -415,15 +417,15 @@ def wait_health(urls: list[str], seconds: int, proc: subprocess.Popen | None = N
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            if not healthy(url, min(HEALTH_PROBE_TIMEOUT_SECONDS, remaining)):
+            if not healthy(url, min(probe_timeout, remaining)):
                 break
         else:
             return proc is None or proc.poll() is None
-        time.sleep(min(HEALTH_POLL_INTERVAL_SECONDS, max(0, deadline - time.monotonic())))
+        time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
     return False
 
 
-def stop_native(proc: subprocess.Popen) -> None:
+def stop_native(proc: subprocess.Popen, timeout: float) -> None:
     if proc.poll() is not None:
         return
     if IS_WIN:
@@ -431,13 +433,16 @@ def stop_native(proc: subprocess.Popen) -> None:
     else:
         proc.terminate()
     try:
-        proc.wait(timeout=STOP_WAIT_TIMEOUT_SECONDS)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
 
 
 def start_native(vp: Path, production: bool, foreground: bool) -> None:
+    # 配置错误会退出启动器，必须在创建子进程前完成校验。
+    timing = health_timing()
+    stop_timeout = positive_seconds("GRAPE_QUICKSTART_STOP_TIMEOUT", 45)
     step("启动服务")
     args = [str(vp), "-m", "src.api.run"] + ([] if production else ["--dev"])
     urls = ["http://127.0.0.1:3000/api/health"]
@@ -458,11 +463,11 @@ def start_native(vp: Path, production: bool, foreground: bool) -> None:
                                     stdin=subprocess.DEVNULL, **flags)
         stop = f"taskkill /PID {proc.pid} /T /F" if IS_WIN else f"kill {proc.pid}"
         print(f"后台进程 {proc.pid}，日志：{log}，停止：{stop}", flush=True)
-    if not wait_health(urls, 90, proc):
+    if not wait_health(urls, 90, proc, timing=timing):
         if proc.returncode is not None:
             warn(f"服务提前退出，退出码 {proc.returncode}")
             sys.exit(proc.returncode or 1)
-        stop_native(proc)
+        stop_native(proc, stop_timeout)
         die("90 秒内未就绪，已停止本次启动。" + ("" if foreground else f"日志：{log}"))
     ok("健康检查通过：" + "、".join(urls))
     print("访问 http://localhost:3000", flush=True)
@@ -492,6 +497,7 @@ def ensure_jwt(env: Path) -> str:
 
 
 def start_docker(dc: list[str]) -> None:
+    timing = health_timing()
     cf = compose_file()
     if cf and cf.parent != HERE:
         dc = dc + ["-f", str(cf)]
@@ -515,7 +521,7 @@ def start_docker(dc: list[str]) -> None:
 
     step("Docker：等待 /api/health")
     entry = "http://localhost" if cf and cf.parent.name == "deploy" else "http://localhost:8080"
-    if not wait_health([entry + "/api/health"], 180):
+    if not wait_health([entry + "/api/health"], 180, timing=timing):
         die(f"180 秒内未就绪。排障：{' '.join(dc)} logs --tail=50")
     label = layout_label(cf)
     print(f"\n入口 {entry}（{label}）   ·   停止：{' '.join(dc)} down   ·   清库：{' '.join(dc)} down -v（会删 grape-data 卷）")

@@ -88,6 +88,28 @@ def test_dependency_cache_detects_removed_package(tmp_path, monkeypatch):
         assert pip.call_count == 2
 
 
+@pytest.mark.parametrize("invalid", ["bad", "0", "-1", "nan", "inf"])
+def test_invalid_stop_timeout_rejected_before_launch(monkeypatch, capsys, invalid):
+    monkeypatch.setenv("GRAPE_QUICKSTART_STOP_TIMEOUT", invalid)
+    with patch.object(qs.subprocess, "Popen") as launch, pytest.raises(SystemExit) as error:
+        qs.start_native(qs.venv_python(), production=True, foreground=True)
+    launch.assert_not_called()
+    assert error.value.code == 1
+    assert "GRAPE_QUICKSTART_STOP_TIMEOUT" in capsys.readouterr().err
+
+
+def test_wait_health_caps_probes_and_retry_delay_to_remaining_budget(monkeypatch):
+    monkeypatch.setenv("GRAPE_QUICKSTART_PROBE_TIMEOUT", "2.5")
+    monkeypatch.setenv("GRAPE_QUICKSTART_POLL_INTERVAL", "2")
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 0, 2, 2.75, 3]
+    monkeypatch.setattr(qs, "time", clock)
+    with patch.object(qs, "healthy", side_effect=[True, False]) as probe:
+        assert not qs.wait_health(["main", "webhook"], 3)
+    assert [call.args for call in probe.call_args_list] == [("main", 2.5), ("webhook", 1)]
+    clock.sleep.assert_called_once_with(0.25)
+
+
 def test_wait_health_requires_both_services_and_live_process(monkeypatch):
     urls = ["http://localhost/api/health", "http://localhost/health"]
     replies = iter([b"invalid", b'{"server":"ok"}', b'{"server":"ok"}',
