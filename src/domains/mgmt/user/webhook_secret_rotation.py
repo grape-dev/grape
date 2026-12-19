@@ -367,13 +367,19 @@ def _prefetch_context(keys: list[str], *, rows: list | None = None,
         from src.domains.insight.public import repo_credential_values_map
         from src.domains.mgmt.user.db import _decrypt_repo_secret
         for part in _chunked(keys, 500):
-            for cred_type in ("bot", "webhook"):
-                for rk, raw in (repo_credential_values_map(part, cred_type) or {}).items():
-                    if rk not in key_set:
-                        continue
-                    tok = _decrypt_repo_secret(raw or "") if raw else ""
-                    if tok and tok not in stored_tokens.setdefault(rk, []):
-                        stored_tokens[rk].append(tok)
+            # 只取 rc bot 作为访问凭据候选；rc webhook 行在轮换后就是随机密钥本身，
+            # 混进 tokens 会让 existing in tokens 恒真、幂等跳过失效，每轮重建全部 hook。
+            for rk, raw in (repo_credential_values_map(part, "bot") or {}).items():
+                if rk not in key_set or not raw:
+                    continue
+                try:
+                    tok = _decrypt_repo_secret(raw)
+                except Exception as e:  # noqa: BLE001 - 单行坏密文不影响其余仓
+                    log.warning(f"webhook secret rotation: prefetch rc decrypt failed "
+                                f"({rk}): {type(e).__name__}: {e}")
+                    continue
+                if tok and tok not in stored_tokens.setdefault(rk, []):
+                    stored_tokens[rk].append(tok)
     except Exception as e:  # noqa: BLE001 - rc 批量读取失败不阻断，存量候选仍可用
         log.warning(f"webhook secret rotation: prefetch repo credentials failed: "
                     f"{type(e).__name__}: {e}")

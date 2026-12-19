@@ -284,3 +284,27 @@ def test_dead_table_retirement_backup_failure_refuses_drop(monkeypatch, tmp_path
     assert "drop-called" not in events
     assert any(isinstance(x, tuple) and x[0] == "dead_table_retirement"
                and "backup_failed" in str(x[1]) for x in events)
+
+
+def test_dead_table_backup_plaintext_fallback_and_legacy_read(monkeypatch, tmp_path):
+    """CS3-08: encrypt 明文回落时仍可读回；旧版明文 JSON 备份也可读；不改已有目录权限。"""
+    import json
+    import os
+    import src.domains.mgmt.auth.credential_crypto as cc
+    import src.domains.mgmt.migrations.dead_table_retirement as mod
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o755)
+    raw = json.dumps({"table": "user_accounts", "columns": ["id"],
+                      "rows": [{"id": 1}]}, ensure_ascii=False)
+    monkeypatch.setattr(cc, "encrypt", lambda s: s)
+    monkeypatch.setattr(cc, "is_ciphertext", lambda s: False)
+    path = shared / "backup.json"
+    mod._export_table(str(path), "user_accounts", ["id"], [(1,)])
+    assert mod.read_table_backup(str(path))["rows"] == [{"id": 1}]
+    assert (os.stat(shared).st_mode & 0o777) == 0o755, "不得改既有目录权限"
+    assert (os.stat(path).st_mode & 0o777) == 0o600
+    legacy = shared / "legacy-plain.json"
+    legacy.write_text(raw, encoding="utf-8")
+    assert mod.read_table_backup(str(legacy))["rows"][0]["id"] == 1

@@ -2363,13 +2363,19 @@ def _rebuild_webhook_with_bot_token(repo_key: str, bot_token: str, provider: str
     try:
         from src.domains.mgmt.user.repo_manager import new_webhook_secret
         _secret = new_webhook_secret()
-        _new_hook_id = str(create_provider(provider).setup_repo_webhook(
+        _prov2 = create_provider(provider)
+        _new_hook_id = str(_prov2.setup_repo_webhook(
             bot_token, owner, repo_name, _wh_url, webhook_secret=_secret))
         if _new_hook_id and _secret:
             if not set_managed_repo_webhook_secret(repo_key, _secret, actor_user_id="rebuild"):
-                log.error(f"_rebuild_webhook_with_bot_token: persist secret readback mismatch {repo_key}")
-            else:
-                _upsert_repo_credential(None, repo_key, "webhook", _secret)
+                log.error(f"_rebuild_webhook_with_bot_token: persist secret readback mismatch {repo_key}; "
+                          f"removing new hook {_new_hook_id}")
+                try:
+                    _prov2.remove_webhook(bot_token, owner, repo_name, int(_new_hook_id))
+                except Exception as _rh:
+                    log.warning(f"_rebuild_webhook_with_bot_token: rollback new hook failed for {repo_key}: {_rh}")
+                return ""
+            _upsert_repo_credential(None, repo_key, "webhook", _secret)
         return _new_hook_id
     except Exception as _se:
         log.error(f"_rebuild_webhook_with_bot_token: setup new webhook FAILED for {repo_key}: {_se}")
@@ -4028,8 +4034,8 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
     Issue #372 §25: 同时清 host_user_id=0，消除语义混合状态。
     R14.1: 历史行为写 webhook_token + webhook_id + 清 webhook_secret；
     Issue #5374/F1：随机密钥重建路径传 preserve_webhook_secret=True，保留库内
-    webhook_secret（与上游 hook password 同值），并把 webhook_token 列/rc webhook
-    行置为随机密钥，绝不让 token 顶替 hook password。
+    webhook_secret（与上游 hook password 同值），清空 webhook_token 列，rc webhook
+    行同步随机密钥，绝不让 token 顶替 hook password。
     R16.3.3: 同时清除 bot_token_status 过期标记（新 token 写入时短路自动解除）。
     """
     from src.kernel.repo_key import to_repo_key
@@ -4063,6 +4069,8 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
         # 但**不清 webhook_secret**——否则读路径 secret 优先立刻退化为平台列 token，
         # 与上游 hook 的随机密钥错位 → 投递全量 403。
         _owner_mode = _owner_webhook_provider(provider)
+        # CS7-02：锁内不做二次查库/加解密，进入 db_lock 前先取当前密钥快照
+        _current_webhook_secret = (get_webhook_secret(repo_key) or "") if preserve_webhook_secret else ""
         with db_lock:
             c = _mg_db.cursor()
             if _card_cols:
@@ -4118,7 +4126,7 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
             # D99 收口补漏：webhook token 同步写 rc（cred_type='webhook'，N3 加密）——
             # 全局换发链同仓换 webhook token，rc 权威面不能只覆盖 bot 一类
             if preserve_webhook_secret:
-                _wv = get_webhook_secret(repo_key) or ""
+                _wv = _current_webhook_secret
             else:
                 _wv = webhook_token or bot_token or ""
             if _wv:

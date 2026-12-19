@@ -345,3 +345,25 @@ def test_s58_rebuild_old_hook_delete_false_aborts_before_create():
         mock_prov.setup_repo_webhook.assert_not_called()
     finally:
         _delete_managed_repo(rk)
+
+
+def test_s58_rebuild_secret_persist_failure_rolls_back_new_hook(monkeypatch):
+    """F1 残留：随机密钥回读失败必须删除刚建的新 hook 并返回空串。"""
+    from src.domains.mgmt.user import db as udb
+    rk = f"gitcode:acme/persist-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=0)
+    try:
+        mock_prov = MagicMock()
+        mock_prov.setup_repo_webhook.return_value = 42
+        mock_prov.remove_webhook.return_value = True
+        monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda p: mock_prov)
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
+                            lambda: "https://srv/webhook/gitcode")
+        monkeypatch.setattr("src.domains.mgmt.user.db.set_managed_repo_webhook_secret",
+                            lambda *a, **kw: False)
+        got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
+        assert got == ""
+        mock_prov.remove_webhook.assert_called_once()
+        assert mock_prov.remove_webhook.call_args.args[3] == 42
+    finally:
+        _delete_managed_repo(rk)

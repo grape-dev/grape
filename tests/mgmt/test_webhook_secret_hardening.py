@@ -1114,3 +1114,47 @@ def test_rotation_submit_reserves_active_slot_before_lock(monkeypatch):
                 break
             _time.sleep(0.01)
     assert not err, err
+
+
+def test_prefetch_excludes_rc_webhook_secret_from_access_tokens(monkeypatch):
+    """Critical1: rc webhook 行是随机密钥本身，不得混入访问凭据候选导致幂等失效。"""
+    m = _rot_mod()
+    import src.domains.insight.public as insight_public
+    import src.domains.mgmt.user.db as udb
+    monkeypatch.setattr(insight_public, "repo_credential_values_map",
+                        lambda keys, cred_type: ({"gitcode:o/r": "BOT-CANDIDATE"}
+                                                 if cred_type == "bot" else
+                                                 {"gitcode:o/r": "MATCH-SECRET"}))
+    monkeypatch.setattr(udb, "_decrypt_repo_secret", lambda v: v or "")
+    monkeypatch.setattr(udb, "get_global_bot_token_for", lambda p: "")
+    monkeypatch.setattr(m, "_repo_token", lambda k: "")
+    ctx = m._prefetch_context(
+        ["gitcode:o/r"], rows=[("gitcode:o/r", 1, "", "")], provider_name="gitcode")
+    toks = ctx["tokens"]["gitcode:o/r"]
+    assert "BOT-CANDIDATE" in toks
+    assert "MATCH-SECRET" not in toks
+    # 幂等判据：existing == rc webhook 值时应仍能判断为随机密钥（不在访问候选集）
+    assert "MATCH-SECRET" not in toks
+
+
+def test_prefetch_bad_rc_decrypt_does_not_drop_other_keys(monkeypatch):
+    """Informational: 单行坏密文只跳过该行，其余仓候选仍补齐。"""
+    m = _rot_mod()
+    import src.domains.insight.public as insight_public
+    import src.domains.mgmt.user.db as udb
+    monkeypatch.setattr(insight_public, "repo_credential_values_map",
+                        lambda keys, cred_type: {"gitcode:o/bad": "BAD-CIPHER",
+                                                 "gitcode:o/good": "GOOD-BOT"})
+    def _dec(v):
+        if v == "BAD-CIPHER":
+            raise ValueError("UnknownKeyError")
+        return v
+    monkeypatch.setattr(udb, "_decrypt_repo_secret", _dec)
+    monkeypatch.setattr(udb, "get_global_bot_token_for", lambda p: "")
+    monkeypatch.setattr(m, "_repo_token", lambda k: "")
+    ctx = m._prefetch_context(
+        ["gitcode:o/bad", "gitcode:o/good"],
+        rows=[("gitcode:o/bad", 1, "", ""), ("gitcode:o/good", 2, "", "")],
+        provider_name="gitcode")
+    assert "GOOD-BOT" in ctx["tokens"]["gitcode:o/good"]
+    assert ctx["tokens"]["gitcode:o/bad"] == []

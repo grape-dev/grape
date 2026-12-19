@@ -31,9 +31,13 @@ def _default_backup_dir() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "data"))
 
 
+BACKUP_FORMAT = "grape-dead-table-backup"
+BACKUP_VERSION = 1
+
+
 def _export_table(path: str, table: str, cols: list, rows: list) -> None:
-    """导出整表备份并信封加密，文件显式收紧为仅属主可读（0600）。"""
-    from src.domains.mgmt.auth.credential_crypto import encrypt
+    """导出整表备份（带封套的信封密文 JSON，文件显式 0600）。"""
+    from src.domains.mgmt.auth.credential_crypto import encrypt, is_ciphertext
 
     payload = {
         "table": table,
@@ -41,19 +45,28 @@ def _export_table(path: str, table: str, cols: list, rows: list) -> None:
         "columns": cols,
         "rows": [dict(zip(cols, r)) for r in rows],
     }
-    cipher = encrypt(json.dumps(payload, ensure_ascii=False))
+    raw_json = json.dumps(payload, ensure_ascii=False)
+    cipher = encrypt(raw_json)
     if not cipher:
         raise RuntimeError("backup encryption returned empty payload")
+    envelope = {
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "encrypted": bool(is_ciphertext(cipher)),
+        "payload": cipher,
+    }
     bdir = os.path.dirname(path)
     if bdir:
+        created = not os.path.isdir(bdir)
         os.makedirs(bdir, exist_ok=True)
-        try:
-            os.chmod(bdir, 0o700)
-        except OSError:
-            pass
+        if created:  # 只收紧本次新建目录，不动既有共享目录权限
+            try:
+                os.chmod(bdir, 0o700)
+            except OSError:
+                pass
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(cipher)
+        json.dump(envelope, f, ensure_ascii=False)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -61,11 +74,26 @@ def _export_table(path: str, table: str, cols: list, rows: list) -> None:
 
 
 def read_table_backup(path: str) -> dict:
-    """解密读取死表备份（恢复演练/人工核验用）。"""
+    """读取死表备份：支持新封套（密文/明文回落）与旧版明文 JSON 备份。"""
     from src.domains.mgmt.auth.credential_crypto import decrypt
 
     with open(path, "r", encoding="utf-8") as f:
-        return json.loads(decrypt(f.read()))
+        text = f.read()
+    try:
+        outer = json.loads(text)
+    except Exception:
+        outer = None
+    if isinstance(outer, dict) and outer.get("format") == BACKUP_FORMAT:
+        payload = outer.get("payload")
+        if not isinstance(payload, str):
+            raise ValueError("invalid backup payload")
+        if outer.get("encrypted"):
+            return json.loads(decrypt(payload))
+        return json.loads(payload)
+    # 旧版备份：可能是明文 JSON（含表字段），也可能是裸密文
+    if isinstance(outer, dict) and "table" in outer and "rows" in outer:
+        return outer
+    return json.loads(decrypt(text))
 
 
 def drop_dead_tables(dry_run: bool = True, *, operator_id: "str | int" = 0,
