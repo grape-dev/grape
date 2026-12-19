@@ -6,52 +6,8 @@
 #       bash scripts/pre_push_review.sh --quick   # 只跑门禁+影响面（跳过长测试）
 set -u
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-# 解释器发现链（Issue #7595）：GRAPE_GUARD_PY/GRAPE_PYTHON → VIRTUAL_ENV →
-# 项目 .venv → PATH python3 → python → Windows py -3；不再写死主目录 testenv 路径。
-_pick_py() {
-  for _cand in "${GRAPE_GUARD_PY:-}" "${GRAPE_PYTHON:-}"; do
-    [ -n "$_cand" ] && [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
-  done
-  if [ -n "${VIRTUAL_ENV:-}" ]; then
-    for _cand in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/Scripts/python.exe" \
-                 "$VIRTUAL_ENV/bin/python" "$VIRTUAL_ENV/Scripts/python"; do
-      [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
-    done
-  fi
-  _root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  for _cand in "$_root/.venv/bin/python3" "$_root/.venv/Scripts/python.exe" \
-               "$_root/.venv/bin/python" "$_root/.venv/Scripts/python"; do
-    [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
-  done
-  for _name in python3 python; do
-    _cand="$(command -v "$_name" 2>/dev/null || true)"
-    [ -n "$_cand" ] && { printf '%s' "$_cand"; return 0; }
-  done
-  _cand="$(command -v py 2>/dev/null || true)"
-  if [ -n "$_cand" ]; then printf '%s -3' "$_cand"; return 0; fi
-  return 1
-}
-PY="$(_pick_py || true)"
-[ -n "$PY" ] || { echo "未找到可用 python 解释器（GRAPE_GUARD_PY/GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3）" >&2; exit 1; }
-# 原生临时目录：MSYS/Cygwin 下经 cygpath -w 转原生路径，或回落 Python tempfile.mkdtemp()。
-_native_tmp() {
-  _base="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-}}}}"
-  if [ -z "$_base" ]; then
-    $PY -c 'import tempfile; print(tempfile.mkdtemp(prefix="grape-push-"))'
-    return 0
-  fi
-  case "$(uname -s 2>/dev/null || true)" in
-    *MINGW*|*MSYS*|*CYGWIN*)
-      if command -v cygpath >/dev/null 2>&1; then cygpath -w "$_base"; return 0; fi ;;
-  esac
-  printf '%s' "$_base"
-}
-TMP_BASE="$(_native_tmp)"; mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$($PY -c 'import tempfile;print(tempfile.mkdtemp(prefix="grape-push-"))')"
-# jq 替代配方（jq 仅可选快路径；无 jq 时用 Python 标准输入 → json.dump 标准输出）：
-#   printf '%s' "$payload" | _json_string   # 输出 JSON 字符串体
-#   printf '%s' "$json" | _json_body        # 压缩/校验 JSON 体
-_json_string() { $PY -c 'import json,sys; json.dump(sys.stdin.read(), sys.stdout, ensure_ascii=False)'; }
-_json_body() { $PY -c 'import json,sys; json.dump(json.load(sys.stdin), sys.stdout, ensure_ascii=False)'; }
+# 解释器发现链 / 原生临时目录 / jq-free JSON 配方：与 pre_commit_guard.sh 共用（Issue #7595）。
+. "$(dirname "$0")/_guard_env.sh"
 QUICK=0; [ "${1:-}" = "--quick" ] && QUICK=1
 
 echo "════ 预推统一扫描（三线 skill 本地等价）════"
@@ -142,11 +98,11 @@ echo "── [4/4] 基线对比（双跑差值本地等价：失败集 vs weekly
 if [ $QUICK -eq 1 ]; then echo "  （quick 模式跳过）"; else
   $PY -m pytest -q --tb=no -p no:cacheprovider tests/mgmt/test_git_repo_api.py 2>/dev/null | grep FAILED | sort > "$TMP_BASE/.push_failset.$$.txt"
   _FAILSET="$TMP_BASE/.push_failset.$$.txt"
-  if diff -q "${GRAPE_GUARD_BASELINE:-$HOME/tmp/wk13_base.txt}" "$_FAILSET" >/dev/null 2>&1; then
+  if diff -q "$GUARD_BASELINE" "$_FAILSET" >/dev/null 2>&1; then
     echo "  ✅ git_repo_api 失败集与 weekly-13 基线零差异"
   else
     echo "  ⚠️ 失败集相对基线有漂移（人工判别新增项是否 PR 引入）："
-    diff "${GRAPE_GUARD_BASELINE:-$HOME/tmp/wk13_base.txt}" "$_FAILSET" | head -8
+    diff "$GUARD_BASELINE" "$_FAILSET" | head -8
   fi
   rm -f "$_FAILSET"
 fi

@@ -27,20 +27,30 @@ def _extract_function(text: str, name: str) -> str:
     raise AssertionError(f"unclosed shell function {name}")
 
 
-def test_guard_scripts_use_discovery_chain_not_hardcoded_home():
+GUARD_ENV = SCRIPTS / "_guard_env.sh"
+
+
+def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
+    """AC「脚本无写死 home 路径」：发现链只在共享库，两份脚本都 source 它。"""
+    lib = GUARD_ENV.read_text(encoding="utf-8")
+    assert "GRAPE_GUARD_PY" in lib
+    assert "VIRTUAL_ENV/Scripts/python.exe" in lib
+    assert "command -v py" in lib and "-3" in lib
+    assert "cygpath -w" in lib
+    assert "tempfile.mkdtemp" in lib
+    assert "_json_string" in lib and "_json_body" in lib
+
     for name in ("pre_push_review.sh", "pre_commit_guard.sh"):
         text = (SCRIPTS / name).read_text(encoding="utf-8")
-        assert "$HOME/tmp/testenv1" not in text
-        assert "GRAPE_GUARD_PY" in text
-        assert "VIRTUAL_ENV/Scripts/python.exe" in text
-        assert "command -v py" in text and "-3" in text
-        assert "cygpath -w" in text
-        assert "tempfile.mkdtemp" in text
-        assert "_json_string" in text and "_json_body" in text
+        assert '_guard_env.sh' in text, f"{name} 未复用共享环境库"
+        # 解释器链路只保留一份实现：脚本本体不再重复定义
+        assert "_pick_py()" not in text and "_native_tmp()" not in text
+        assert "$HOME/tmp" not in text and "testenv1" not in text
+    assert "$HOME/tmp" not in lib
 
 
 def test_jq_free_json_recipe_works_without_jq(monkeypatch):
-    text = (SCRIPTS / "pre_commit_guard.sh").read_text(encoding="utf-8")
+    text = GUARD_ENV.read_text(encoding="utf-8")
     fn_string = _extract_function(text, "_json_string")
     fn_body = _extract_function(text, "_json_body")
     env = dict(os.environ, PY=sys.executable)
@@ -57,7 +67,7 @@ def test_jq_free_json_recipe_works_without_jq(monkeypatch):
 
 
 def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
-    text = (SCRIPTS / "pre_commit_guard.sh").read_text(encoding="utf-8")
+    text = GUARD_ENV.read_text(encoding="utf-8")
     fn = _extract_function(text, "_pick_py")
 
     r = subprocess.run(
