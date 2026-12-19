@@ -813,6 +813,27 @@ def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
     return res
 
 
+def _acquire_exception_lease(repo_key: str, head_branch: str, key: str,
+                             holder: str | None, expected_remote_sha: str | None,
+                             exc: Exception) -> dict | None:
+    """acquire 期异常 → 租约非成功体；不属于「锁库只读 / 锁表缺失」的返回 None 交调用方。
+
+    首次获取与补齐端口后的重试共用这张映射：两类故障各自的原因码、审计与消息只在
+    这里定义一次，否则两条路径会对同一异常给出不同判定。
+    """
+    if _is_lock_store_readonly(exc):
+        _mark_lock_store_degraded(str(exc), exc.__class__.__name__)
+        _safe_debug(f"branch guard lock store readonly {key}: "
+                    f"{exc.__class__.__name__}: {exc}")
+        return _readonly_degraded_lease(
+            repo_key, head_branch, key, holder, expected_remote_sha)
+    if _is_missing_schema(exc):
+        _guard_stage_failed(
+            "acquire", f"branch guard lease acquire schema missing {key}: {exc}")
+        return _schema_missing_lease(repo_key, head_branch, key, holder, exc)
+    return None
+
+
 def _release_after_blocked_acquire(lock, key: str, holder: str | None) -> None:
     """阻断出口释放已获取的租约。
 
@@ -867,16 +888,10 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                     or _lock.renew_lock(key, ttl=ttl, holder=holder))
     except Exception as e:
-        if _is_lock_store_readonly(e):
-            _mark_lock_store_degraded(str(e), e.__class__.__name__)
-            _safe_debug(f"branch guard lock store readonly {key}: "
-                        f"{e.__class__.__name__}: {e}")
-            return _readonly_degraded_lease(
-                repo_key, head_branch, key, holder, expected_remote_sha)
-        if _is_missing_schema(e):
-            _guard_stage_failed(
-                "acquire", f"branch guard lease acquire schema missing {key}: {e}")
-            return _schema_missing_lease(repo_key, head_branch, key, holder, e)
+        mapped = _acquire_exception_lease(repo_key, head_branch, key, holder,
+                                          expected_remote_sha, e)
+        if mapped is not None:
+            return mapped
         port_name = _unverified_port_name(e)
         if not port_name:
             raise
@@ -889,16 +904,10 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                         or _lock.renew_lock(key, ttl=ttl, holder=holder))
         except Exception as e2:
-            if _is_lock_store_readonly(e2):
-                _mark_lock_store_degraded(str(e2), e2.__class__.__name__)
-                _safe_debug(f"branch guard lock store readonly after bind {key}: "
-                            f"{e2.__class__.__name__}: {e2}")
-                return _readonly_degraded_lease(
-                    repo_key, head_branch, key, holder, expected_remote_sha)
-            if _is_missing_schema(e2):
-                _guard_stage_failed(
-                    "acquire", f"branch guard lease acquire schema missing {key}: {e2}")
-                return _schema_missing_lease(repo_key, head_branch, key, holder, e2)
+            mapped = _acquire_exception_lease(repo_key, head_branch, key, holder,
+                                              expected_remote_sha, e2)
+            if mapped is not None:
+                return mapped
             # Issue #5986 QA 复审：装配成功后重试仍失败的，只有 PortNotBound 才是
             # cannot-verify（守卫自身依赖不可用）；DB/lock 等真实故障必须上抛，
             # 不得回退旧 port 名误报「port 未绑定」。Issue #7595：识别出的
