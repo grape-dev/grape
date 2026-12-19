@@ -1004,6 +1004,7 @@ def _metric_host() -> str:
     except Exception:
         return "unknown"
 
+
 # Issue #3772：no_progress 无进展检测扫描失败计数。
 # 扫描入口异常此前仅一条 WARNING 后 return 0（本轮不检测），生产上看不出检测停摆。
 # 由 runtime scheduler 记录，deploy/alerts.yml GrapeNoProgressScanFailing 规则消费。

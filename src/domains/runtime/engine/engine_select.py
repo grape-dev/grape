@@ -2788,6 +2788,7 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
         return _degraded("query", e)
     return {"hints": out, "degraded": False, "reason": ""}
 
+
 def soft_archive_zombie_runtime(c, runtime_id: int, runtime_name: str = "",
                                 now_iso: str = "") -> bool:
     """僵尸 runtime 幂等软归档（Issue #7586）：status=offline + detached 标记 + 审计。
