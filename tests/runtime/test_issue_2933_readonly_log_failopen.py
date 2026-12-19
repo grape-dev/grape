@@ -1,4 +1,4 @@
-"""Issue #2933：只读日志目录 / 只读 TMPDIR 下 pre-push 守卫不得阻断 push。
+"""Issue #2933：只读日志目录降级导入，只读 TMPDIR 下 pre-push 守卫 fail-closed 阻断。
 
 背景：容器/沙箱把 worktree gitdir 与 data/logs 挂成只读时，``src/kernel/config.py``
 导入期构造 ``TimedRotatingFileHandler`` 抛 OSError → 钩子非零退出 → git 在鉴权前

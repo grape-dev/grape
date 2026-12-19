@@ -2133,7 +2133,11 @@ def _redact_fail_open(message: str) -> str:
 
 
 def _audit_fail_open(alert: dict) -> None:
-    """fail-open 放行写事件流审计既有通道（#7196 同通道）；写不了只留 debug。"""
+    """守卫非成功出口（阻断/降级）写事件流审计既有通道（#7196 同通道）；写不了只留 debug。
+
+    事件名 ``branch_guard_fail_open`` 是通道既有取值，语义已是非成功留痕：调用方
+    写入的 ``fail_open`` 恒为 ``False``，``allow_result`` 为阻断结果。
+    """
     try:
         from src.domains.mgmt import public as mgmt_public
         mgmt_public.log_audit(
@@ -2527,7 +2531,7 @@ def _hook_main(argv: list | None = None) -> int:
                 reason_code = lease.get("reason_code", "")
                 if reason_code in (
                         REASON_CODE_SCHEMA_MISSING, REASON_CODE_DEPENDENCY_UNAVAILABLE,
-                        REASON_CODE_RUNTIME_ERROR, REASON_CODE_LOCK_STORE_READONLY):
+                        REASON_CODE_RUNTIME_ERROR):
                     _fail_closed(
                         f"branch lease rejected {repo_key}:{pushed}: "
                         f"reason={REASON_BRANCH_LEASE_REJECTED} "
