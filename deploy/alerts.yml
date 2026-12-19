@@ -482,6 +482,31 @@ groups:
       # 控制台引擎列表「凭据失效（401）」状态；处置 = 重签凭据 + 更新 worker
       # RUNTIME_TOKEN，或停止/清理该 worker。已升级 worker 会落
       # RUNTIME_CREDENTIAL_INVALID 终态并停止重注册（正常路径下本告警应快速自清零）。
+      # Issue #7586：引擎 CLI 永久缺失（终态）与瞬时探活失败分列。
+      # 指标出口 = 服务端 observe_capability → _emit_probe_warning（含被折叠样本，
+      # 速率真实）；reason=cli_missing 为终态（补装前不自愈），告警按 1h 窗口去噪，
+      # host 标签定位机器。终态不计入抖动率：瞬时规则显式排除 cli_missing。
+      # 排查：服务端日志 ENGINE_BACKEND_UNAVAILABLE（含 host_name/instance_name/credential
+      # 脱敏指纹）与 grape_t_engine_lifecycle_audit kind=backend_unavailable_terminal。
+      - alert: GrapeEngineCliMissingTerminal
+        expr: sum by (host) (increase(grape_engine_probe_failure_total{reason="cli_missing"}[1h])) >= 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Engine CLI permanently missing on {{ $labels.host }} (terminal)"
+          description: "One or more engines on host {{ $labels.host }} reported cli_missing probe failures in the last hour. The CLI is absent (terminal state): install the engine CLI (check ~/.local/bin, /usr/local/bin, npm global, ~/.bun/bin fallbacks) — recovery is announced by ENGINE_BACKEND_RECOVERED / backend_recovered audit. See Issue #7586."
+
+      # 瞬时探活失败（容量/IO/其它）：保持原 15m 抖动率口径，显式排除终态 cli_missing。
+      - alert: GrapeEngineProbeTransient
+        expr: sum by (host, reason) (increase(grape_engine_probe_failure_total{reason!="cli_missing",reason!="unknown"}[15m])) >= 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transient engine probe failures on {{ $labels.host }} (reason={{ $labels.reason }})"
+          description: "Engines on host {{ $labels.host }} reported transient probe failures (reason={{ $labels.reason }}): enospc/edquot = disk capacity, disk_io_error = disk I/O, other = unclassified. These are terminal-unrelated; check disk space/health. See Issue #7586."
+
       - alert: GrapeRuntimeCredentialRejected
         expr: sum by (ip_bucket, hash_bucket, diag) (increase(grape_runtime_credential_rejected_total[10m])) >= 5
         for: 5m
