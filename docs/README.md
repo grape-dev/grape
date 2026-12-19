@@ -21,16 +21,3 @@
 | Agent 与技能 | [Agent 接口](openapi/03-agents.md) · [技能接口](openapi/05-skills.md) · [技能使用](../help/usage/skills.md) |
 | 系统设计 | [沙箱](sandbox/README.md) · [锁获取顺序](lock-ordering.md) · [版本更新闸门](version-gate.md) |
 | 参与贡献 | [贡献指南](../CONTRIBUTING.md) · [文档安全与敏感信息规范](DOCUMENTATION-GUIDE.md) |
-
-## 查找历史设计与 Issue
-
-**知道 Issue 编号**时，先打开 `docs/issue-<编号>/`。例如，排查 [#5371 的 Windows Worker 探活问题](issue-5371/)时，可按需要查看[问题与验收条件](issue-5371/spec.md)、[实现方案](issue-5371/plan.md)或[任务记录](issue-5371/task.md)。各目录收录的文件可能不同。
-
-**只知道关键词**时，在仓库根目录运行以下命令。第一条查找标题，第二条搜索正文，适用于 PowerShell 和 Bash。
-
-```sh
-git grep -n -i -E '^#+ .*worker' -- docs
-git grep -l -i -F 'issue #5371' -- docs
-```
-
-较早的需求和计划还可在 [issues/](issues/) 和 [plans/](plans/) 中查找。按迭代追溯可查看 `weekly-*`，按版本追溯可查看 `new-version*`。设计记录可能包含尚未实施的方案，核对当前行为时请结合对应版本的代码和测试。
