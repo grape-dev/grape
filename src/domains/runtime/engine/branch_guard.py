@@ -813,6 +813,18 @@ def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
     return res
 
 
+def _release_after_blocked_acquire(lock, key: str, holder: str | None) -> None:
+    """阻断出口释放已获取的租约。
+
+    租约拿到后才发现锁库降级/状态不可用时，不释放会让本分支的锁滞留到 TTL，
+    期间同一分支的推送被误判为他人占用。
+    """
+    try:
+        lock.release_lock(key, holder=holder)
+    except Exception:
+        _safe_debug("branch guard release after blocked acquire skipped")
+
+
 def acquire_branch_lease(repo_key: str, head_branch: str,
                          expected_remote_sha: str | None = None,
                          ttl: int = DEFAULT_TTL, task_id: str = "") -> dict:
@@ -922,6 +934,9 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         }
     lock_degraded = _lock_store_degraded()
     if lock_degraded:
+        # 租约已在降级库中获取：阻断出口必须释放，否则本分支锁滞留至 TTL
+        # （与下方 state 异常出口同口径）。
+        _release_after_blocked_acquire(_lock, key, holder)
         res = _blocked_guard_result(
             REASON_CODE_LOCK_STORE_READONLY, DEGRADED_REASON_LOCK_STORE_READONLY,
             "主锁库只读，已切 worker 本地可写降级库；推送被阻断（DEGRADED，"
@@ -942,10 +957,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         if expected_remote_sha is not None:
             state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
     except BranchGuardStateError as e:
-        try:
-            _lock.release_lock(key, holder=holder)
-        except Exception:
-            _safe_debug("branch guard release after state failure skipped")
+        _release_after_blocked_acquire(_lock, key, holder)
         res = _blocked_guard_result(
             e.reason_code, "guard_state_unavailable",
             "分支守卫状态/锁库不可用，无法完成租约/漂移校验，推送已阻断",

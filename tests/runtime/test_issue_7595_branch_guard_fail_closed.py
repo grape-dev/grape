@@ -390,6 +390,24 @@ def test_degraded_store_fallback_is_blocked_and_audited(monkeypatch, capsys):
     assert detail["fail_open"] is False
 
 
+def test_degraded_store_block_releases_acquired_lease(monkeypatch):
+    """入口④：降级库阻断出口必须释放已获取的租约，否则该分支锁滞留至 TTL。"""
+    released = []
+
+    class _RecordingDegradingLock(_DegradingLock):
+        def release_lock(self, *a, **k):
+            released.append((a, k))
+
+    _wire_db(monkeypatch)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _RecordingDegradingLock())
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t1")
+
+    assert lease["ok"] is False
+    assert lease["reason_code"] == "lock_store_readonly"
+    assert released, "阻断出口未释放租约 → 锁滞留至 TTL"
+
+
 def test_degraded_store_contention_reports_lock_store_readonly(monkeypatch):
     """入口④：降级库里租约仍被占用时按 lock_store_readonly 落审计，不报 branch_locked。"""
     class _DegradedBusyLock:
