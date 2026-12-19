@@ -79,3 +79,185 @@ class TestProbeResolver:
 
         monkeypatch.setattr(oa.os.path, "isfile", fake_isfile)
         assert oa.find_cli("codearts") == ""
+
+
+# ── 切片 2：终态分类 / 终态窗口 / 审计 / 脱敏 / 指标 ─────────────────
+
+import hashlib
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import backend_health as bh
+
+
+@pytest.fixture(autouse=True)
+def _reset_probe_dedupe():
+    bh.reset_probe_warn_dedupe_for_tests()
+    yield
+    bh.reset_probe_warn_dedupe_for_tests()
+
+
+def _insert_credential_with_uid():
+    name = f"cred-7586-{uuid.uuid4().hex[:8]}"
+    cred_uid = str(uuid.uuid4())
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, "
+            "status, last_seen_at, credential_uid) "
+            "VALUES (?, ?, ?, 'global', '', 'active', ?, ?)",
+            (f"h_{name}", name, f"dev-{name}",
+             datetime.now(timezone.utc).isoformat(), cred_uid))
+        cid = c.lastrowid
+        db.commit()
+    return cid, cred_uid
+
+
+def _insert_runtime_row(cid, name, host_name="host-7586"):
+    now = datetime.now(timezone.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO agent_runtimes (credential_id, name, status, healthy, installed, "
+            "scope, last_seen_at, probe_status, worker_version, host_name) "
+            "VALUES (?, ?, 'online', 1, 1, 'global', ?, 'ok', 'w-7586', ?)",
+            (cid, name, now, host_name))
+        rid = c.lastrowid
+        db.commit()
+    return rid
+
+
+def _cleanup_7586(cid):
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_runtimes WHERE credential_id=?", (cid,))
+        c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
+        c.execute("DELETE FROM grape_t_engine_lifecycle_audit WHERE runtime_name LIKE '%7586%'")
+        db.commit()
+
+
+def _audit_kinds(rid):
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT kind, detail FROM grape_t_engine_lifecycle_audit "
+            "WHERE runtime_id=? ORDER BY id", (rid,)).fetchall()
+    return rows
+
+
+class TestClassifyCliMissing:
+    def test_missing_cli_forms(self):
+        assert bh.classify_probe_failure_reason("codex CLI not found in PATH") == "cli_missing"
+        assert bh.classify_probe_failure_reason("not installed") == "cli_missing"
+        assert bh.classify_probe_failure_reason("opencode: command not found") == "cli_missing"
+
+    def test_transient_stays_untagged(self):
+        assert bh.classify_probe_failure_reason("No space left on device") == "enospc"
+        assert bh.classify_probe_failure_reason("model timeout") == "other"
+
+
+class TestMaskCredential:
+    def test_mask_format(self):
+        uid = "01234567-89ab-cdef-0123-456789abcdef"
+        masked = bh._mask_credential(uid)
+        digest = hashlib.sha256(uid.encode()).hexdigest()[:8]
+        assert masked == f"01234567:{digest}"
+        assert uid not in masked
+
+    def test_mask_empty(self):
+        assert bh._mask_credential("") == ""
+
+
+class TestTerminalUnavailable:
+    def _observe(self, rid, reason, checked_at=""):
+        with db_lock:
+            c = db.cursor()
+            out = bh.observe_capability(c, rid, bh.STATUS_UNAVAILABLE, reason,
+                                        checked_at or datetime.now(timezone.utc).isoformat())
+            db.commit()
+        return out
+
+    def _row(self, rid):
+        with db_lock:
+            return db.cursor().execute(
+                "SELECT backend_status, backend_reason, healthy, circuit_open_until "
+                "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+
+    def test_terminal_window_not_renewed_and_single_audit(self, caplog):
+        cid, cred_uid = _insert_credential_with_uid()
+        name = f"codex-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            with caplog.at_level(logging.WARNING, logger="devops-bot"):
+                self._observe(rid, f"{name} CLI not found in PATH")
+            bstatus, reason, healthy, until = self._row(rid)
+            assert bstatus == "unavailable" and healthy == 0
+            until_ts = bh._ts(until)
+            now_ts = datetime.now(timezone.utc).timestamp()
+            assert 3500 < until_ts - now_ts <= 3600, "终态窗口应为 3600s 而非 300s"
+
+            # 终态存续期内重复观测：熔断不续期、审计不加行、告警被折叠
+            later = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
+            self._observe(rid, f"{name} CLI not found in PATH", checked_at=later)
+            _b, _r, _h, until2 = self._row(rid)
+            assert until2 == until, "终态期内 circuit_open_until 不得按 300s 续期"
+            terminal = [k for k, _ in _audit_kinds(rid) if k == "backend_unavailable_terminal"]
+            assert len(terminal) == 1
+            full = [r for r in caplog.records
+                    if "ENGINE_BACKEND_UNAVAILABLE" in r.getMessage()
+                    and "SUPPRESSED" not in r.getMessage()]
+            assert len(full) == 1, "同 host+engine+reason 终态告警窗口内只完整输出一次"
+
+            detail = [d for k, d in _audit_kinds(rid) if k == "backend_unavailable_terminal"][0]
+            assert '"host_name": "host-7586"' in detail
+            assert "credential" in detail and cred_uid[:8] in detail
+        finally:
+            _cleanup_7586(cid)
+
+    def test_recovery_after_cli_installed(self):
+        cid, _uid = _insert_credential_with_uid()
+        name = f"dsh-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            self._observe(rid, f"{name} CLI not found in PATH")
+            self._observe(rid, "", checked_at="") if False else None
+            with db_lock:
+                c = db.cursor()
+                bh.observe_capability(c, rid, bh.STATUS_AVAILABLE, "",
+                                      datetime.now(timezone.utc).isoformat())
+                db.commit()
+            bstatus, _r, healthy, until = self._row(rid)
+            assert bstatus == "available" and healthy == 1 and until == ""
+            kinds = [k for k, _ in _audit_kinds(rid)]
+            assert "backend_recovered" in kinds
+        finally:
+            _cleanup_7586(cid)
+
+    def test_transient_unavailable_keeps_short_window(self):
+        cid, _uid = _insert_credential_with_uid()
+        name = f"hermes-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            self._observe(rid, "spawn pipe broken (transient)")
+            _b, _r, _h, until = self._row(rid)
+            until_ts = bh._ts(until)
+            now_ts = datetime.now(timezone.utc).timestamp()
+            assert 0 < until_ts - now_ts <= 300, "非终态不可用保持 300s 瞬时窗口"
+            kinds = [k for k, _ in _audit_kinds(rid)]
+            assert "backend_unavailable_terminal" not in kinds
+            assert "backend_unavailable" in kinds
+        finally:
+            _cleanup_7586(cid)
+
+    def test_metrics_snapshot_splits_cli_missing(self):
+        cid, _uid = _insert_credential_with_uid()
+        name = f"cursor-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            self._observe(rid, f"{name} CLI not found in PATH")
+            snap = bh.probe_failure_metrics_snapshot()
+            counts = snap["probe_failure_reason_counts"]
+            assert '"cli_missing"' in counts
+        finally:
+            _cleanup_7586(cid)
