@@ -139,11 +139,12 @@ def _cleanup_7586(cid):
 
 
 def _row_full(rid):
+    # 当前 DDL 无 health 列（apply_runtime_state 内部走降级 UPDATE），只断言落库主语义
     with db_lock:
         row = db.cursor().execute(
-            "SELECT installed, healthy, status, health, circuit_open_until "
+            "SELECT installed, healthy, status, circuit_open_until "
             "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
-    keys = ("installed", "healthy", "status", "health", "circuit_open_until")
+    keys = ("installed", "healthy", "status", "circuit_open_until")
     return dict(zip(keys, row)) if row else {}
 
 
@@ -321,7 +322,6 @@ class TestRegisterHeartbeatInstalledConvergence:
             row = _row_full(rid)
             assert row["installed"] == 0 and row["healthy"] == 0
             assert row["status"] == "offline", "register installed=false 必须派生 offline"
-            assert row["health"] == "offline"
             assert row["circuit_open_until"], "缺 CLI 必须立即熔断（不进候选池）"
         finally:
             _cleanup_7586(cid)
