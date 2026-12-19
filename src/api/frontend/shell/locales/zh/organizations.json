@@ -8,7 +8,7 @@
   "badge_personal": "默认",
   "members": "成员",
   "create": {
-    "title": "创建组织",
+    "title": "创建空间",
     "name_label": "组织名称",
     "name_placeholder": "如：研发团队",
     "slug_label": "URL 标识（可选）",
