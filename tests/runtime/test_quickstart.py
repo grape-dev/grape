@@ -133,8 +133,9 @@ def test_wait_health_requires_both_services_and_live_process(monkeypatch):
 @pytest.mark.parametrize(("name", "mapping", "entry"), [
     ("compose.yaml", "0.0.0.0:80", "http://localhost"),
     ("compose.yaml", "127.0.0.1:9080", "http://127.0.0.1:9080"),
-    ("compose.dev.yaml", "", "http://localhost"),
-    ("deploy/docker-compose.yml", "", "http://localhost"),
+    ("compose.yml", "0.0.0.0:9080", "http://localhost:9080"),
+    ("compose.dev.yaml", "[::]:80", "http://localhost"),
+    ("deploy/docker-compose.yml", "0.0.0.0:80", "http://localhost"),
     ("docker-compose.yml", "", "http://localhost:8080"),
 ])
 def test_docker_probes_selected_compose_entry(tmp_path, monkeypatch, capsys, name, mapping, entry):
@@ -148,7 +149,8 @@ def test_docker_probes_selected_compose_entry(tmp_path, monkeypatch, capsys, nam
     def compose(args, cwd, **kwargs):
         assert args[:4] == ["docker", "compose", "-f", str(cf)]
         if "port" in args:
-            assert args[-3:] == ["port", "gateway", "80"]
+            service = "nginx" if name.startswith("deploy/") else "gateway"
+            assert args[-3:] == ["port", service, "80"]
         return subprocess.CompletedProcess(args, 0, stdout=mapping)
 
     with patch.object(qs.subprocess, "run", side_effect=compose) as run, patch.object(
@@ -156,10 +158,32 @@ def test_docker_probes_selected_compose_entry(tmp_path, monkeypatch, capsys, nam
     ) as probe:
         qs.start_docker(["docker", "compose"])
     assert run.call_args_list[0].args[0][-3:] == ["up", "-d", "--build"]
+    assert run.call_count == (2 if mapping else 1)
     assert probe.call_args.args[0] == entry + "/api/health"
     output = capsys.readouterr().out
     assert entry in output
     assert ("nginx" in output) == (name != "docker-compose.yml")
+
+
+@pytest.mark.parametrize(("code", "output", "stderr", "expected"), [
+    (1, "", "gateway unavailable", "gateway unavailable"),
+    (0, "  ", "", "未返回端口映射"),
+    (0, "localhost:invalid", "", "localhost:invalid"),
+])
+def test_gateway_lookup_failure_stops_before_health_check(tmp_path, monkeypatch, capsys,
+                                                          code, output, stderr, expected):
+    monkeypatch.setattr(qs, "HERE", tmp_path)
+    (tmp_path / "compose.yaml").touch()
+    responses = [subprocess.CompletedProcess([], 0),
+                 subprocess.CompletedProcess([], code, stdout=output, stderr=stderr)]
+    with patch.object(qs.subprocess, "run", side_effect=responses), patch.object(
+        qs, "wait_health"
+    ) as wait, pytest.raises(SystemExit) as error:
+        qs.start_docker(["docker", "compose"])
+    assert error.value.code == 1
+    wait.assert_not_called()
+    message = capsys.readouterr().err
+    assert "port gateway 80" in message and expected in message
 
 
 def test_sync_templates_branch_pinned_commit_and_invalid_registry(tmp_path, monkeypatch):

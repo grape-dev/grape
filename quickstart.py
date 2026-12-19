@@ -84,29 +84,41 @@ def compose_file() -> Path | None:
     return None
 
 
-def gateway_layout(cf: Path | None) -> bool:
-    return cf is not None and (cf.parent == HERE / "deploy" or cf.name.startswith("compose."))
+def gateway_service(cf: Path | None) -> str | None:
+    if cf and cf.parent == HERE / "deploy":
+        return "nginx"
+    if cf and cf.name.startswith("compose."):
+        return "gateway"
+    return None
 
 
 def layout_label(cf: Path | None) -> str:
-    if gateway_layout(cf):
+    if gateway_service(cf):
         return "四进程 compose 布局（nginx 入口）"
     return "单服务 compose 布局"
 
 
 def docker_entry(dc: list[str], cf: Path | None) -> str:
-    if not gateway_layout(cf):
+    service = gateway_service(cf)
+    if not service:
+        # 单服务布局直接发布应用端口，没有独立网关。
         return "http://localhost:8080"
-    if cf == HERE / "compose.yaml":
-        # Compose 已解析 shell 与 .env 的端口覆盖，直接读取运行中网关的映射。
-        result = subprocess.run(dc + ["port", "gateway", "80"], cwd=str(HERE),
-                                capture_output=True, text=True)
-        if result.returncode == 0 and result.stdout.strip():
-            host, _, port = result.stdout.strip().splitlines()[0].rpartition(":")
-            if host in ("0.0.0.0", "[::]", "::"):
-                host = "localhost"
-            return f"http://{host}" if port == "80" else f"http://{host}:{port}"
-    return "http://localhost"
+
+    command = dc + ["port", service, "80"]
+    try:
+        result = subprocess.run(command, cwd=str(HERE), capture_output=True, text=True)
+    except OSError as exc:
+        die(f"无法查询网关端口：{' '.join(command)} — {exc}")
+    mapping = result.stdout.strip()
+    if result.returncode or not mapping:
+        reason = result.stderr.strip() or ("未返回端口映射" if not mapping else mapping)
+        die(f"网关端口查询失败（退出码 {result.returncode}）：{' '.join(command)} — {reason}")
+    host, _, port = mapping.splitlines()[0].rpartition(":")
+    if not host or not port.isdecimal() or not 0 < int(port) <= 65535:
+        die(f"网关端口映射无效：{' '.join(command)} — {mapping}")
+    if host in ("0.0.0.0", "[::]", "::"):
+        host = "localhost"
+    return f"http://{host}" if port == "80" else f"http://{host}:{port}"
 
 
 def port_busy(port: int) -> bool:
