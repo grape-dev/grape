@@ -15379,7 +15379,6 @@ register_migration(
     post_check=_postcheck_incident_tables,
 )
 
-<<<<<<< HEAD
 # ===== [Issue #7595] 分支守卫锁库两表补齐（202612190001）=====
 # distributed_locks 此前仅在新装库建表清单；branch_guard_state 由 202611110001
 # （缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。存量库与 worker
@@ -15388,7 +15387,6 @@ from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # 
     MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
 )
 register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)
-=======
 # ===== Issue #7549：PR 详情/评论读路径资源级台账表（202612190001）=====
 # 存量库启动补建；新装库由 _NEW_TABLES 同 DDL 建表，两处幂等。
 from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
@@ -15396,11 +15394,10 @@ from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
     verify_pr_read_ledger_table as _post_pr_read_ledger,
 )
 register_migration(
-    version="202612190001",
+    version="202612190002",
     name="issue7549-pr-read-ledger-table",
     kind="safe",
     domains=("runtime",),
     fn=_fn_pr_read_ledger,
     post_check=_post_pr_read_ledger,
 )
->>>>>>> origin/feat/issue-7549
