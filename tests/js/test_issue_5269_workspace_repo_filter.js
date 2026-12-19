@@ -40,8 +40,8 @@ const panelIdx = html.indexOf('id="repoPickerPanel"');
 const searchIdx = html.indexOf('id="repoSearch"');
 ok(panelIdx > 0 && searchIdx > panelIdx, 'T1 搜索框位于仓库弹层内部');
 ok(/id="repoPickerBtn"/.test(html), 'T1 弹层触发器存在');
-ok(/id="repoPickerPanel"[\s\S]*id="repoProviderChips"[\s\S]*id="repoSearch"[\s\S]*id="repoPickerList"/.test(html),
-   'T1 弹层结构：来源标签 → 搜索 → 列表');
+ok(/id="repoPickerPanel"[\s\S]*id="repoSearch"[\s\S]*id="repoProviderChips"[\s\S]*id="repoPickerList"/.test(html),
+   'T1 弹层结构：搜索 → 来源标签 → 列表');
 
 // T2 来源标签与 repo_key 前缀判定
 ok(/id="repoProviderChips"/.test(html), 'T2 来源标签容器存在');
