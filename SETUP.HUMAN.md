@@ -22,6 +22,16 @@ cd grape
 
 The launcher creates `.venv`, installs dependencies, builds the frontend as needed and runs preflight checks. Open the [sign-in page](http://localhost:3000) once the server is ready. Press `Ctrl+C` to stop it. Omit `--foreground` to run in the background with logs in `logs/start.log`. Add `--mirror` to use the Aliyun PyPI mirror.
 
+To adjust how long the launcher waits, set these environment variables before running it. Values must be positive, finite numbers of seconds.
+
+| Environment variable | Default | How the launcher uses it |
+| --- | --- | --- |
+| `GRAPE_QUICKSTART_POLL_INTERVAL` | 1 | Delay between retries, matching the [local multi-process launcher](scripts/dev_four_process.sh). |
+| `GRAPE_QUICKSTART_PROBE_TIMEOUT` | 5 | Timeout per health check, matching the [Compose management service](compose.yaml). Each probe is limited to the time left for startup. |
+| `GRAPE_QUICKSTART_STOP_TIMEOUT` | 45 | Time to wait for a native process to stop after startup times out, matching the [main systemd service](deploy/systemd/grape-server.service). With draining enabled, production defaults allow 5 seconds to drain, then up to 20 seconds each for the main and webhook processes in sequence. |
+
+If you change production shutdown settings, allow at least `GRAPE_DRAIN_SECONDS + 2 × GRAPE_STOP_TIMEOUT`. On Windows, the launcher stops the process tree immediately with `taskkill /T /F`.
+
 The manual steps below are for users who manage their own environment. If you used the launcher, continue to [platform configuration](docs/CONFIGURATION.md).
 
 ## Manual installation on Windows (PowerShell)
