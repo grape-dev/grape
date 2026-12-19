@@ -350,11 +350,6 @@ def _reset_lock_store_degraded() -> None:
             module.reset_degraded_state()
 
 
-def _dependency_reason_code(port_name: str) -> str:
-    """依赖故障原因码统一为 dependency-unavailable（spec 稳定码）。"""
-    return REASON_CODE_DEPENDENCY_UNAVAILABLE
-
-
 def lease_key(repo_key: str, head_branch: str) -> str:
     """分支级租约 key（distributed_locks.lock_key 上限 128）。
 
@@ -479,8 +474,8 @@ def _unverified_message(port_name: str) -> str:
     """cannot-verify 阻断/告警文案：错误码 + 原因码 + 缺失 port 名 + 恢复指引 + 自检清单。"""
     port_txt = (f"kernel port {port_name!r} 未绑定" if port_name
                 else "守卫依赖的 kernel port 不可用（未获知具体 port 名）")
-    reason_code = _dependency_reason_code(port_name)
-    return (f"[{ERR_CODE_DEPENDENCY_NOT_ASSEMBLED}][{reason_code}] 分支守卫无法完成校验"
+    return (f"[{ERR_CODE_DEPENDENCY_NOT_ASSEMBLED}][{REASON_CODE_DEPENDENCY_UNAVAILABLE}] "
+            f"分支守卫无法完成校验"
             f"（{port_txt}，守卫自身依赖不可用，fault_class={FAULT_CLASS_INFRA}）；"
             f"为避免在无法校验时放过不该推送的分支，本次推送默认阻断（fail-closed）。"
             f"恢复指引：{UNVERIFIED_REPAIR_HINT}"
@@ -491,14 +486,13 @@ def _unverified_message(port_name: str) -> str:
 def _unverified_lease(repo_key: str, head_branch: str, key: str,
                       port_name: str) -> dict:
     """cannot-verify 下的租约返回体：依赖不可用一律非成功态。"""
-    reason_code = _dependency_reason_code(port_name)
     msg = _unverified_message(port_name)
     res = _blocked_guard_result(
-        reason_code, "guard_unverified", msg, degraded=True,
+        REASON_CODE_DEPENDENCY_UNAVAILABLE, "guard_unverified", msg, degraded=True,
         code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
     res.update({"lock_key": key, "holder": None, "port": port_name,
                 "safety_precondition": ""})
-    _audit_guard_blocked(reason_code, msg, "", stage="acquire",
+    _audit_guard_blocked(REASON_CODE_DEPENDENCY_UNAVAILABLE, msg, "", stage="acquire",
                          repo_key=repo_key, head_branch=head_branch)
     return res
 
@@ -2445,8 +2439,8 @@ def _hook_ensure_delivery_baseline(repo_key: str, repo_dir: str,
 
     ``grape git push`` 是原生 passthrough，真实拦截点就是本钩子；在此以
     ``--no-verify`` 子推基线（不再触发钩子，避免自锁/递归），使空仓首笔交付后
-    远端仍有可建树基线。守卫自身异常沿用 fail-open（不改既有放行语义）；但
-    「确需补推而解析/补推失败」返回 ``ok=False`` 由调用方显式阻断。
+    远端仍有可建树基线。守卫自身异常与「确需补推而解析/补推失败」一律返回
+    ``ok=False``，由调用方显式阻断（与 Issue #7595 的 fail-closed 契约一致）。
     """
     try:
         from src.domains.runtime.engine import repogit
@@ -2459,9 +2453,11 @@ def _hook_ensure_delivery_baseline(repo_key: str, repo_dir: str,
         return repogit.ensure_delivery_baseline(
             repo_key, repo_dir, head_branch=head_branch, token="",
             requested_branch=requested, use_no_verify=True)
-    except Exception as e:  # noqa: BLE001 - 守卫自身异常 fail-open（保持既有语义）
+    except Exception as e:  # noqa: BLE001 - 守卫自身异常一律 fail-closed（Issue #7595）
         log.warning(f"branch guard delivery baseline backfill error {repo_key}: {e}")
-        return {"ok": True, "needed": False, "reason": "hook_error"}
+        return {"ok": False, "needed": False, "reason": "hook_error",
+                "message": f"[{ERR_CODE_BASELINE_PUSH_FAILED}] 交付基线补推自身异常"
+                           f"（{e.__class__.__name__}），本次 push 已阻断"}
 
 
 def _hook_main(argv: list | None = None) -> int:
@@ -2526,10 +2522,6 @@ def _hook_main(argv: list | None = None) -> int:
                 _emit_lock_store_degraded_alert(
                     repo_key, pushed, lease.get("reason", ""),
                     lease.get("exception_type", ""))
-                return 1
-            if _lock_store_degraded():
-                _emit_lock_store_degraded_alert(
-                    repo_key, pushed, lease.get("reason", ""), "")
                 return 1
             if not lease.get("ok"):
                 reason_code = lease.get("reason_code", "")

@@ -136,8 +136,8 @@ def test_hook_template_fail_closed_warning_mentions_no_verify():
 
 def test_hook_template_version_bumped():
     # Issue #7595：守卫自身异常/缺依赖/只读/缺表一律 fail-closed，模板语义变化，
-    # 版本递增到 2028-12。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-12"
+    # 版本递增到 2028-13。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-13"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 

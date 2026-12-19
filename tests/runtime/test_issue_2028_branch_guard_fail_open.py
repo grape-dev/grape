@@ -347,8 +347,8 @@ def _arm_unbound_port(monkeypatch, *, fail_times=10 ** 6):
     return fake
 
 
-def test_acquire_requires_readonly_degrade_when_cannot_verify_port(monkeypatch, capsys):
-    """Issue #6075：PortNotBound 自动装配仍失败时归入依赖未装配，交由只读降级校验。"""
+def test_acquire_fails_closed_when_cannot_verify_port(monkeypatch, capsys):
+    """Issue #7595：PortNotBound 自动装配仍失败时归入依赖未装配，返回阻断体（fail-closed）。"""
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)

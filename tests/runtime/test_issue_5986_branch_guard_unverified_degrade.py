@@ -105,10 +105,10 @@ class _FreeLeaseLock:
         return None
 
 
-# ===================== 1. port 未绑定 → 自动装配后降级放行 =====================
+# ===================== 1. port 未绑定 → 自动装配后仍阻断 =====================
 
-def test_unbound_port_requires_readonly_degrade(monkeypatch, rec_warn):
-    """Issue #6075：装配仍失败时归入依赖未装配，返回阻断体交由只读降级校验。"""
+def test_unbound_port_fails_closed_after_assembly(monkeypatch, rec_warn):
+    """Issue #7595：装配仍失败时归入依赖未装配，返回阻断体（fail-closed）。"""
     _arm_unbound_port(monkeypatch)
     bound = []
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound",
