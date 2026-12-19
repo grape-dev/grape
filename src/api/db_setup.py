@@ -15374,3 +15374,12 @@ register_migration(
     fn=_fn_ensure_incident_tables,
     post_check=_postcheck_incident_tables,
 )
+
+# ===== [Issue #7595] 分支守卫锁库两表补齐（202612190001）=====
+# distributed_locks 此前仅在新装库建表清单；branch_guard_state 由 202611110001
+# （缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。存量库与 worker
+# 下发库由本迁移在 runtime 域 owner 连接上幂等补建两表，post_check 验表与主键。
+from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # noqa: E402
+    MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
+)
+register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)

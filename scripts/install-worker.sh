@@ -508,11 +508,23 @@ log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $
 # ABI 对不上（3.11 装 cp312 轮子、3.14 装 cp312 轮子都失败），离线安装必回退在线。
 # 包内解释器要等第 3 步解压后才可用，故此处只做系统探测留作兜底。
 pick_python() {
-  for py in python3.12 python3.11 python3.10 python3; do
+  # Issue #7595：发现链 python3.x → python3 → python → Windows/MSYS py -3。
+  for py in python3.12 python3.11 python3.10 python3 python; do
     if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
       echo "$py"; return 0
     fi
   done
+  if command -v py >/dev/null 2>&1; then
+    # Windows py launcher 带 `-3` 参数，不能当可执行文件名传给 `"$PY" -m venv`；
+    # 解析成真实解释器路径再返回（路径可能含空格，调用方一律加引号）。
+    _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    # 命令替换只去尾部换行、不去 CR：MSYS 下 py -3 输出带 CRLF，尾随 \r 让下面的
+    # 版本门禁以 127 失败并静默回落到 return 1（与 scripts/_guard_env.sh 同口径）。
+    _py_exe="${_py_exe%$'\r'}"
+    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+      echo "$_py_exe"; return 0
+    fi
+  fi
   return 1
 }
 PY=""   # 留空：第 3.5 步先试包内捆绑解释器，失败才回落到系统 Python
@@ -523,7 +535,19 @@ fi
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
 PKG_URL="$SERVER/api/runtime/grape-worker.tar.gz"
-TMP_PKG="/tmp/grape-worker-$$.tar.gz"
+# Issue #7595：临时目录按 TMPDIR/TEMP/TMP/TASK_TMPDIR 取，避免写死 /tmp。
+# 临时目录只交给 shell（mkdir/curl/gzip/tar/rm），一律 POSIX：MSYS/Cygwin 下
+# TMPDIR/TEMP 常是原生 `C:\...` 形式，经 cygpath -u 转回（与 _guard_env.sh 同口径）。
+_shell_path() {
+  case "$(uname -s 2>/dev/null || true)" in
+    *MINGW*|*MSYS*|*CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"; return 0; fi ;;
+  esac
+  printf '%s' "$1"
+}
+TMP_BASE="$(_shell_path "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}")"
+mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
+TMP_PKG="$TMP_BASE/grape-worker-$$.tar.gz"
 log "Downloading worker package: $PKG_URL"
 if ! curl -fsSL --connect-timeout 15 "$PKG_URL" -o "$TMP_PKG"; then
   rm -f "$TMP_PKG"
@@ -866,7 +890,7 @@ fi
 if [ -z "$PY" ]; then
   fail "Python>=3.10 not found; install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
 fi
-log "Using Python: $PY ($($PY --version 2>&1 | awk '{print $2}'))"
+log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 
 # ===== 4. 建 venv + 最小依赖 =====
 # venv 三级自愈（Issue #257 B1）：pip 文件在但损坏（ModuleNotFoundError）时递进修复

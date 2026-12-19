@@ -1,9 +1,9 @@
-"""Issue #2933：只读日志目录 / 只读 TMPDIR 下 pre-push 守卫不得阻断 push。
+"""Issue #2933：只读日志目录降级导入，只读 TMPDIR 下 pre-push 守卫 fail-closed 阻断。
 
 背景：容器/沙箱把 worktree gitdir 与 data/logs 挂成只读时，``src/kernel/config.py``
 导入期构造 ``TimedRotatingFileHandler`` 抛 OSError → 钩子非零退出 → git 在鉴权前
 报 ``failed to push some refs``；钩子 shell 层 ``TMPDIR`` 不可写时同样直接 exit 1。
-本用例集覆盖：导入期日志降级、shell 层 fail-open、只读 hooks 目录可观测、
+本用例集覆盖：导入期日志降级、shell 层 fail-closed 阻断、只读 hooks 目录可观测、
 旧模板升级，以及三类真实违规的 fail-closed 语义不变。
 """
 import os
@@ -78,7 +78,7 @@ def test_log_file_not_degraded_in_normal_env():
     assert hasattr(config, "LOG_FILE_DEGRADED_REASON")
 
 
-# ===================== 钩子 shell 层 stdin 暂存 fail-open =====================
+# ===================== 钩子 shell 层 stdin 暂存 fail-closed =====================
 
 def _git(*args, cwd=None):
     env = os.environ.copy()
@@ -94,8 +94,8 @@ def _init_repo(path):
     return path
 
 
-def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
-    """TMPDIR 不可写（用普通文件冒充目录）：钩子 shell 层不得 exit 1。"""
+def test_hook_shell_fail_closed_when_tmpdir_unwritable(tmp_path):
+    """TMPDIR 不可写（用普通文件冒充目录）：钩子 shell 层必须 exit 1 并阻断。"""
     repo = _init_repo(tmp_path / "repo")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     hook = os.path.join(bg._hooks_dir(str(repo)), "pre-push")
@@ -108,35 +108,36 @@ def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
     payload = "refs/heads/feat/x abc123 refs/heads/feat/x 000\n"
     r = subprocess.run(["sh", hook, "origin", "url"], input=payload, text=True,
                        capture_output=True, env=env)
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     assert "--no-verify" in r.stderr
-    warning_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] WARNING" in ln]
-    assert len(warning_lines) == 1, r.stderr
-    assert "无法暂存" in warning_lines[0] and "--no-verify" in warning_lines[0]
+    block_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] BLOCKED" in ln]
+    assert len(block_lines) == 1, r.stderr
+    assert "无法暂存" in block_lines[0] and "--no-verify" in block_lines[0]
 
 
-def test_hook_template_fail_open_warning_mentions_no_verify():
-    """_fail_open / 钩子内联异常告警都必须给 --no-verify 指引。"""
+def test_hook_template_fail_closed_warning_mentions_no_verify():
+    """_fail_closed / 钩子内联异常告警都必须给 --no-verify 指引。"""
     import io
     from unittest import mock
 
     with mock.patch.object(bg.sys, "stderr", io.StringIO()) as buf:
-        bg._fail_open("boom")
+        bg._fail_closed("boom", "分支守卫降级不可用，推送已阻断")
     assert "--no-verify" in buf.getvalue()
+    assert "BLOCKED" in buf.getvalue()
 
     code = bg._hook_entry_code(str(ROOT), os.path.join(ROOT, "no_such_module.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0
-    assert "fail-open" in r.stderr and "--no-verify" in r.stderr
+    assert r.returncode == 1
+    assert "BLOCKED" in r.stderr and "--no-verify" in r.stderr
 
 
 def test_hook_template_version_bumped():
-# Issue #5986：cannot-verify 由默认 fail-closed 收敛为自动装配重试路径。
-    # Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，
-    # 版本递增到 2028-11。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-11"
+    # Issue #7595：守卫自身异常/缺依赖/只读/缺表一律 fail-closed，模板语义变化，
+    # 版本递增到 2028-13。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-13"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 
@@ -246,8 +247,7 @@ def test_install_upgrades_stale_2028_03_template(tmp_path):
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     content = stale.read_text(encoding="utf-8")
     assert bg.HOOK_VERSION_LINE in content
-    assert "2028-03" not in content
-    assert "exit 1" not in content
+    assert "# hook-template-version: 2028-03" not in content
 
 
 # ===================== fail-closed 语义保持不变 =====================

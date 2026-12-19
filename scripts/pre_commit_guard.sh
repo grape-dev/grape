@@ -9,11 +9,13 @@ set -u
 # 放在 qa/ 下的仓库独有技能活不过一次同步（QA I-1）。
 # 可用 GRAPE_GUARD_SKILL_DIR 环境变量覆盖为本地技能目录。
 SKILL="${GRAPE_GUARD_SKILL_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.grape/skills/org/production-architecture-guardian}"
-# Python 解释器：默认 python3（PATH），可用 GRAPE_GUARD_PY 覆盖（如虚拟环境）。
-PY="${GRAPE_GUARD_PY:-$HOME/tmp/testenv1/bin/python}"
-[ -x "$PY" ] || PY=python3
 
+# Python 解释器 / 原生临时目录 / jq-free JSON 配方：与 pre_push_review.sh 共用（Issue #7595）。
+# 共享库按脚本自身目录定位，必须在 cd 之前解析：从子目录以相对路径调用时，
+# cd 之后 dirname "$0" 已指向错误位置。
+_GUARD_SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+. "$_GUARD_SCRIPT_DIR/_guard_env.sh"
 
 if [ $# -gt 0 ]; then
   FILES=""
@@ -32,11 +34,11 @@ echo "=== 提交前架构守护门禁（skill: production-architecture-guardian 
 FAIL=0
 
 echo "--- [1/5] pyflakes 硬项（undefined name / redefinition）---"
-if ! $PY -c "import pyflakes" >/dev/null 2>&1; then
+if ! "$PY" -c "import pyflakes" >/dev/null 2>&1; then
   echo "  ⚠️ 指定解释器缺 pyflakes 模块（设置 GRAPE_GUARD_PY 指向带 pyflakes 的环境），本项跳过"
   OUT=""
 else
-  OUT=$($PY -m pyflakes $FILES 2>&1 | grep -vE "imported but unused|f-string is missing|assigned to but never used" || true)
+  OUT=$("$PY" -m pyflakes $FILES 2>&1 | grep -vE "imported but unused|f-string is missing|assigned to but never used" || true)
 fi
 if [ -n "$OUT" ]; then
   # base 存量豁免（QA 口径：base 同在的 finding 不判 PR）——对 origin/weekly-13 同文件比对，
@@ -46,9 +48,9 @@ if [ -n "$OUT" ]; then
     [ -z "$line" ] && continue
     _f=$(echo "$line" | cut -d: -f1)
     _msg=$(echo "$line" | sed 's/^[^:]*:[0-9]*:[0-9]*: *//' | cut -c1-44)
-    _tmp=$(mktemp /tmp/guard_base_XXXX.py)
+    _tmp=$(mktemp "$TMP_BASE/guard_base_XXXXXX.py")
     git show "origin/weekly-13:$_f" 2>/dev/null > "$_tmp"
-    _cnt=$($PY -m pyflakes "$_tmp" 2>&1 | grep -c "$_msg" || true)
+    _cnt=$("$PY" -m pyflakes "$(_py_path "$_tmp")" 2>&1 | grep -c "$_msg" || true)
     rm -f "$_tmp"
     [ "$_cnt" -eq 0 ] && NEWONLY="$NEWONLY
 $line"
@@ -60,7 +62,7 @@ else
 fi
 
 echo "--- [2/5] AST 顶层重复定义（B1/F3 同款检查）---"
-DUPS=$($PY - $FILES <<'EOF'
+DUPS=$("$PY" - $FILES <<'EOF'
 import ast,sys
 from collections import Counter
 for f in sys.argv[1:]:
@@ -76,7 +78,7 @@ echo "--- [3/5] 调用符号存在性（QA B1 死链同款：from X import sym �
 # r17 F3 落地：真实校验每个 from-import 的符号在目标模块中存在（AST 收集 import 名
 # → importlib 解析目标模块 → hasattr 核验）。B1 事故（_gra._vcs_issue_lookup）与
 # F2（_CONTENTS_TRUNCATION_SUSPECT_THRESHOLD）均属此类，本步可拦。
-$PY - $FILES <<'EOF'
+"$PY" - $FILES <<'EOF'
 import ast, sys, importlib, importlib.util
 bad = 0
 for f in sys.argv[1:]:
@@ -111,7 +113,7 @@ EOF
 if [ $? -ne 0 ]; then FAIL=1; else echo "  ✅ from-import 符号全部存在"; fi
 
 echo "--- [4/5] skill 只读取证脚本（magic_number_audit 高severity）---"
-$PY $SKILL/scripts/magic_number_audit.py --min-severity high . 2>/dev/null | grep -E "^Candidates|^  without" | head -2
+"$PY" $SKILL/scripts/magic_number_audit.py --min-severity high . 2>/dev/null | grep -E "^Candidates|^  without" | head -2
 
 echo "--- [5/5] 受影响测试套件冒烟 ---"
 echo "  （按提交内容手动指定，本门不自动跑全量）"

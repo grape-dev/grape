@@ -582,7 +582,7 @@ CREATE TABLE IF NOT EXISTS branch_guard_state (
     expected_remote_sha VARCHAR(64)  NOT NULL DEFAULT '',
     pr_number           INTEGER      NOT NULL DEFAULT 0,
     base_branch         VARCHAR(255) NOT NULL DEFAULT '',
-    updated_at          TEXT         NOT NULL DEFAULT '',
+    updated_at          VARCHAR(40)  NOT NULL DEFAULT '',
     pending_expected_sha VARCHAR(64) NOT NULL DEFAULT '',
     pending_prev_sha    VARCHAR(64)  NOT NULL DEFAULT '',
     PRIMARY KEY (repo_key, head_branch)

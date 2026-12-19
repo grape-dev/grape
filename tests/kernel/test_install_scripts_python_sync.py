@@ -12,6 +12,7 @@
 """
 import os
 import re
+import subprocess
 
 import pytest
 
@@ -22,7 +23,7 @@ _SCRIPTS = {
 }
 
 _SYSTEM_CANDIDATE_RE = re.compile(
-    r'for\s+\w+\s+in\s+([\w. ]*?python3(?:\.\d+)?)\s*;\s*do', re.M)
+    r'for\s+\w+\s+in\s+([\w. ]+?)\s*;\s*do', re.M)
 _BUNDLED_CANDIDATE_RE = re.compile(r'"\$INSTALL_DIR/python[^"]*"')
 _GATE = "sys.version_info >= (3,10)"
 
@@ -92,6 +93,60 @@ def test_python_discovery_semantics_match():
         f"bundled interpreter candidate paths drifted: install-worker.sh={w_bundled} "
         f"vs install-pull.sh={p_bundled} (both must read python-$TARGET_ARCH/bin/"
         f"python3 first, python/bin/python3 as the old-package fallback)")
+
+
+def _extract_function(text: str, name: str) -> str:
+    """按大括号配对取出 shell 函数体（安装脚本整体不可 source，只跑单函数）。"""
+    m = re.search(rf"^{re.escape(name)}\(\) \{{", text, re.M)
+    assert m, f"missing shell function {name}"
+    i, depth = m.end() - 1, 0
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[m.start():i + 1]
+        i += 1
+    raise AssertionError(f"unclosed shell function {name}")
+
+
+def test_worker_pick_python_returns_single_executable_path(tmp_path):
+    """pick_python 的返回值必须能直接当可执行文件名用（Issue #7595）。
+
+    Windows ``py`` launcher 需要 ``-3`` 参数，把 ``"py -3"`` 整串回传给
+    ``"$PY" -m venv`` 会因文件名不存在而失败；解析成真实解释器路径才是可用值。
+    MSYS 下 ``py -3`` 输出带 CRLF，尾部 CR 让路径指向不存在的文件，版本门禁静默
+    失败并回落到「无系统 Python」——装的是 3.12 却报找不到解释器。
+    """
+    src = _read("install-worker.sh")
+    assert 'echo "py -3"' not in src
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    # 解释器装在含空格的目录：调用方不加引号即失败，回传值必须可被引号包裹执行。
+    interp_dir = tmp_path / "Program Files" / "Python312"
+    interp_dir.mkdir(parents=True)
+    interp = interp_dir / "python.exe"
+    interp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    interp.chmod(0o755)
+    launcher = bindir / "py"
+    launcher.write_text(
+        f'#!/bin/sh\nif [ "$1" = "-3" ]; then printf \'%s\\r\\n\' \'{interp}\'; fi\n',
+        encoding="utf-8")
+    launcher.chmod(0o755)
+
+    # PATH 只留启动器目录：发现链必然落到 py -3 分支，不被系统 python3 截胡。
+    script = _extract_function(src, "pick_python") + """
+PY="$(pick_python || true)"
+printf '%s' "$PY"
+"""
+    r = subprocess.run(["/bin/bash", "-c", script], text=True,
+                       capture_output=True,
+                       env={"PATH": str(bindir), "HOME": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == str(interp), (r.stdout, r.stderr)
+    assert "\r" not in r.stdout
 
 
 def test_no_script_probes_only_generic_python3():

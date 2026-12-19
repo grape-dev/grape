@@ -69,17 +69,17 @@ def _make_readonly_db(path):
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
 
-def test_fail_open_reason_codes_distinguish_readonly_from_schema():
+def test_reason_codes_distinguish_readonly_from_schema():
     from src.kernel.ports._base import PortNotBound
 
-    assert bg._fail_open_reason_code(
+    assert bg._reason_code_for_exception(
         sqlite3.OperationalError("attempt to write a readonly database")
     ) == bg.REASON_CODE_LOCK_STORE_READONLY
-    assert bg._fail_open_reason_code(
+    assert bg._reason_code_for_exception(
         sqlite3.OperationalError("no such table: distributed_locks")
     ) == bg.REASON_CODE_SCHEMA_MISSING
-    assert bg._fail_open_reason_code(PortNotBound("pipeline")) == "dependency-unavailable"
-    assert bg._fail_open_reason_code(RuntimeError("socket closed")) == "runtime-error"
+    assert bg._reason_code_for_exception(PortNotBound("pipeline")) == "dependency-unavailable"
+    assert bg._reason_code_for_exception(RuntimeError("socket closed")) == "runtime-error"
 
 
 def test_hook_main_readonly_lease_emits_degraded_marker_and_audit(monkeypatch, capsys):
@@ -100,19 +100,19 @@ def test_hook_main_readonly_lease_emits_degraded_marker_and_audit(monkeypatch, c
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
     audits = _capture_audit(monkeypatch)
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
 
     err = capsys.readouterr().err
     assert "DEGRADED" in err
     assert "reason_code=lock_store_readonly" in err
-    assert "推送已放行（fail-open）" not in err
+    assert "推送已阻断" in err
     assert "exception_type=OperationalError" in err
 
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == "lock_store_readonly"
-    assert detail["allow_result"] == "degraded_allowed"
-    assert detail["fail_open"] is True
+    assert detail["allow_result"] == "blocked"
+    assert detail["fail_open"] is False
     assert detail["exception_type"] == "OperationalError"
 
 
@@ -141,7 +141,7 @@ def test_hook_main_fallback_store_failure_keeps_degraded_marker(
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
     audits = _capture_audit(monkeypatch)
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
 
     err = capsys.readouterr().err
     assert "DEGRADED" in err
@@ -151,7 +151,8 @@ def test_hook_main_fallback_store_failure_keeps_degraded_marker(
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == "lock_store_readonly"
-    assert detail["allow_result"] == "degraded_allowed"
+    assert detail["allow_result"] == "blocked"
+    assert detail["fail_open"] is False
     assert detail["exception_type"] == "FileExistsError"
 
 
@@ -164,10 +165,10 @@ def test_hook_main_missing_lock_table_is_schema_missing_variant(monkeypatch, cap
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
     audits = _capture_audit(monkeypatch)
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
 
     err = capsys.readouterr().err
-    assert "推送已放行（fail-open）" in err
+    assert "推送已阻断" in err
     assert "reason_code=schema-missing" in err
     assert "exception_type=OperationalError" in err
     assert "no such table" not in err
@@ -175,7 +176,8 @@ def test_hook_main_missing_lock_table_is_schema_missing_variant(monkeypatch, cap
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == "schema-missing"
-    assert detail["allow_result"] == "allowed"
+    assert detail["allow_result"] == "blocked"
+    assert detail["fail_open"] is False
 
 
 def test_readonly_lock_store_switches_to_worker_local_writable_store(
@@ -201,7 +203,7 @@ def test_readonly_lock_store_switches_to_worker_local_writable_store(
     assert runtime_public.release_distributed_lock("k1", "holder") == 1
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t_task")
-    assert lease["ok"] is True
+    assert lease["ok"] is False
     assert lease.get("degraded") is True
     assert lease["reason_code"] == bg.REASON_CODE_LOCK_STORE_READONLY
     assert lease["exception_type"] == "OperationalError"
