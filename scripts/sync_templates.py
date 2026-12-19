@@ -14,7 +14,7 @@ def sync_templates(root: Path) -> None:
     if Path(repo).is_dir():
         repo = str(Path(repo).resolve())
     ref = os.getenv("TEMPLATES_REF") or "main"
-    with tempfile.TemporaryDirectory(dir=root) as temp:
+    with tempfile.TemporaryDirectory() as temp:
         checkout = Path(temp) / "templates"
 
         def git(*args: str) -> None:
@@ -38,14 +38,19 @@ def sync_templates(root: Path) -> None:
 
         examples = root / "examples"
         examples.mkdir(exist_ok=True)
-        for source in templates:
-            target = examples / source.name
-            if target.exists():
-                shutil.rmtree(target)
-            source.rename(target)
+        # 检出目录与目标卷可能跨文件系统，先在目标卷备齐内容再替换。
+        with tempfile.TemporaryDirectory(dir=examples, prefix=".sync-") as staging:
+            for source in templates:
+                staged = shutil.copytree(source, Path(staging) / source.name, symlinks=True)
+                target = examples / source.name
+                if target.exists():
+                    shutil.rmtree(target)
+                staged.replace(target)
         configs = root / "configs"
         configs.mkdir(exist_ok=True)
-        registry.replace(configs / registry.name)
+        with tempfile.TemporaryDirectory(dir=configs) as staging:
+            staged = shutil.copy2(registry, Path(staging) / registry.name)
+            staged.replace(configs / registry.name)
 
 
 if __name__ == "__main__":

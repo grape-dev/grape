@@ -96,6 +96,7 @@ services:
     volumes:
       - grape-dev-data:/app/data
       - grape-dev-configs:/app/configs
+      - grape-dev-examples:/app/examples
       - grape-dev-config:/home/grape/.config
       - grape-dev-cache:/home/grape/.cache
       - grape-dev-local:/home/grape/.local
@@ -129,6 +130,7 @@ services:
     volumes:
       - grape-dev-data:/app/data
       - grape-dev-configs:/app/configs
+      - grape-dev-examples:/app/examples:ro
       - grape-dev-config:/home/grape/.config
       - grape-dev-cache:/home/grape/.cache
       - grape-dev-local:/home/grape/.local
@@ -166,6 +168,7 @@ services:
       # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
       # entrypoint 对 worker 跳过写盘。
       - grape-dev-configs:/app/configs:ro
+      - grape-dev-examples:/app/examples:ro
       - grape-dev-config:/home/grape/.config
       - grape-dev-cache:/home/grape/.cache
       - grape-dev-local:/home/grape/.local
@@ -203,6 +206,7 @@ services:
     volumes:
       - grape-dev-data:/app/data
       - grape-dev-configs:/app/configs
+      - grape-dev-examples:/app/examples:ro
       - grape-dev-config:/home/grape/.config
       - grape-dev-cache:/home/grape/.cache
       - grape-dev-local:/home/grape/.local
@@ -249,6 +253,7 @@ services:
 volumes:
   # 镜像内的 configs 是种子，卷初始化时复制过来；运维修改保存在卷上。
   grape-dev-configs:
+  grape-dev-examples:
   grape-dev-mysql:
   # 卷由镜像内容初始化，属主随 /app/data 与 /home/grape 的 chown 确定为 UID 10001。
   # 已存在的卷若属主不符，entrypoint 启动时拒绝启动并报出路径。
