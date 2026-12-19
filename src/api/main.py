@@ -753,7 +753,9 @@ app.include_router(repos.router)
 
 # Admin 管理后台（/api/admin/*）
 from src.domains.mgmt.admin.routes import router as admin_router
+from src.domains.mgmt.routes.install import router as install_router
 
+app.include_router(install_router)
 app.include_router(admin_router)
 
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo，与 grape 托管 repos.py 区分）
