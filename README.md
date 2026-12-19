@@ -13,6 +13,7 @@
   <p>
     <a href="https://www.grapedev.cn/">▶ Try it live</a> ·
     <a href="#5-quick-start">Quick start</a> ·
+    <a href="docs/README.md">Documentation</a> ·
     <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
     <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md">Contributing</a>
   </p>

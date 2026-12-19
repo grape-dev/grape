@@ -7,7 +7,7 @@
 | 组件 | 版本 | 说明 |
 |---|---|---|
 | Python | **3.10+（必须）** | 低于 3.10 启动时会显式提示并退出（`src/api/version_check.py` 的 `_MIN_PYTHON`） |
-| Node.js | 以 `opencode` 官方安装说明为准 | 只在用 `npm install -g opencode` 装 Agent CLI 时需要；平台本体不依赖 Node |
+| Node.js 与 npm | Node.js `^20.19.0` 或 `>=22.12.0` | 首次从源码构建前端时需要 |
 | Git | 任意较新版本 | |
 
 Agent CLI 至少装一个，否则平台能启动但流水线跑不起来：
@@ -19,6 +19,10 @@ pip install codearts-cli    # 基于 Python
 ```
 
 ## 3.2 安装依赖
+
+在仓库根目录运行 `python quickstart.py --foreground`（macOS / Linux 可用 `python3`），或在 Windows 双击 `start.bat`。脚本会创建虚拟环境、安装依赖、按需构建前端并启动服务。已使用脚本的用户可跳过手动安装和启动步骤，修改配置后重启服务。
+
+**手动安装**
 
 **Linux / macOS**
 
@@ -47,8 +51,12 @@ Copy-Item .env.example .env
 New-Item -ItemType Directory -Force -Path data
 ```
 
-仓库自带一键脚本（自动建 venv、装依赖、复制 `.env`、自检、启动）：
-Windows、Linux 和 macOS 均可运行 `python quickstart.py --foreground`，跳过自检加 `--skip-doctor`。
+手动安装还需在仓库根目录构建前端。以下命令适用于两个平台。
+
+```sh
+npm ci --prefix src/api/frontend/app
+npm run build --prefix src/api/frontend/app
+```
 
 ## 3.3 配置 `.env`
 

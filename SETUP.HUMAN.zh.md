@@ -1,42 +1,34 @@
 # 人工安装指南
 
-本文件讲**手工逐步安装**：Windows / macOS / Linux / Docker 每种环境的具体步骤，与安装脚本做的事一一对应。
-
-**安装并启动，一个命令：**
-
-**GitHub**
-
-```bash
-git clone https://github.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**GitCode**
-
-```bash
-git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-> 下文手工步骤里的仓库地址以 GitHub 为准；换 GitCode 镜像只需把 `https://github.com/grape-dev/grape.git` 换成 `https://gitcode.com/grape-dev/grape.git`。
-
 ## 环境要求
 
 | 组件 | 版本要求 | 说明 |
 | --- | --- | --- |
 | **Python** | >= 3.10（必须） | 主服务与 devbox sandbox 均要求 Python 3.10+（新式类型注解/语法依赖；低于 3.10 启动会显式提示并退出） |
-| **Node.js** | >= 18（Agent CLI 与前端构建） | `npm install -g opencode`；同时用于构建 Web 前端 |
+| **Node.js + npm** | `^20.19.0` / `>=22.12.0` | 从源码构建前端时需要 |
 | **Git** | 任意较新版本 | |
 
-## Windows（PowerShell）
+## 本地快速启动
+
+从 [GitCode](https://gitcode.com/grape-dev/grape.git) 或 [GitHub](https://github.com/grape-dev/grape.git) 克隆仓库，进入项目根目录。已下载源码可跳过克隆。
+
+```sh
+git clone https://gitcode.com/grape-dev/grape.git
+cd grape
+```
+
+- **Windows**：双击 `start.bat`，或在 PowerShell 运行 `python quickstart.py --foreground`。
+- **macOS / Linux**：运行 `python3 quickstart.py --foreground`。
+
+脚本会创建 `.venv`、安装依赖、按需构建前端并执行自检。服务就绪后打开 [登录页](http://localhost:3000)。按 `Ctrl+C` 停止服务。去掉 `--foreground` 可在后台运行，日志写入 `logs/start.log`。需要阿里云 PyPI 镜像时加 `--mirror`。
+
+以下手动安装步骤供需要自行管理环境的用户使用。已用脚本启动的用户可直接查看[平台配置](docs/CONFIGURATION.zh.md)。
+
+## 手动安装 · Windows（PowerShell）
 
 ```powershell
 git clone https://github.com/grape-dev/grape.git
 cd grape
-
-# 一键启动：自动建 venv + 装依赖 + 按需构建前端 + 复制 .env + 自检 + 启动
-python quickstart.py --foreground
-python quickstart.py --foreground --skip-doctor
-
-# 或手动操作：
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
@@ -54,10 +46,6 @@ python -m src.api.run --dev    # 开发模式，打开 http://localhost:3000
 
 > 未构建前端时 /static-vue 不会挂载，CSS/JS 请求回落到 HTML，页面无样式。
 
-**Windows 注意事项**
-
-- 脚本被执行策略拦截时先执行：`Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
-
 **clone 报 `not found`，URL 里出现 `gh-proxy` 之类代理域名**
 
 机器上装过「GitHub 加速」类工具时，git 的 `insteadOf` 规则会把 `https://github.com/` 改写到失效地址（`github.ab.com` 这类错域名会让所有 clone 一起失败）。先自检规则及其来源：
@@ -74,9 +62,7 @@ git config --global --unset-all "url.https://gh-proxy.com/https://github.ab.com/
 
 规则来自 `--system` 时改用 `--system`（需管理员 PowerShell）；只写在某个仓库的 `.git/config` 时，进该仓库执行不带作用域的 `git config --unset-all`。
 
-## macOS / Linux
-
-**或手动执行**（与脚本步骤一一对应）：
+## 手动安装 · macOS / Linux
 
 ```bash
 git clone https://github.com/grape-dev/grape.git && cd grape

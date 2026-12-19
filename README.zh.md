@@ -13,6 +13,7 @@
   <p>
     <a href="https://www.grapedev.cn/">▶ 立即体验</a> ·
     <a href="#五快速开始">快速开始</a> ·
+    <a href="docs/README.md">文档导航</a> ·
     <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
     <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md">参与贡献</a>
   </p>
