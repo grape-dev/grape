@@ -175,8 +175,9 @@ Log "Install dir: $Dir | Device: $Device | Server: $Server"
 
 # ===== 1. 准备 Python >= 3.10 =====
 function Find-Python {
-    # Issue #7595：发现链 python/python3/py -3（py 走 -3 明确选 Python 3）。
-    $candidates = @(@("python", @()), @("python3", @()), @("py", @("-3")))
+    # Issue #7595：发现链 python3 → python → py -3（与 install-worker.sh 及
+    # branch_guard 钩子模板同序；py 走 -3 明确选 Python 3）。
+    $candidates = @(@("python3", @()), @("python", @()), @("py", @("-3")))
     foreach ($cand in $candidates) {
         $py = $cand[0]; $pyArgs = $cand[1]
         try {
