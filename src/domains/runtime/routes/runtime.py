@@ -1318,7 +1318,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _cap0_reason = str(_cap0.get("reason") or "backend CLI not found / engine not installed")
                 _cap0_checked = str(_cap0.get("checked_at") or datetime.now(timezone.utc).isoformat())
                 _row0 = c.execute(
-                    "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name)=? "
+                    "SELECT id, last_seen_at FROM agent_runtimes "
+                    "WHERE credential_id=? AND lower(name)=? "
                     "ORDER BY id DESC LIMIT 1", (credential_id, name)).fetchone()
                 if _row0:
                     _rid0 = _row0[0]
@@ -1333,8 +1334,10 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               "WHERE id=?", (_cap0_status, _cap0_reason, _cap0_checked, _rid0))
                     # Issue #7586：写入侧单点派生——status/health 只经 apply_runtime_state
                     # 落（installed=false → offline），不在此复制健康派生逻辑。
+                    # last_seen_at 沿用行内既有心跳时间：置空会被 _detach_dead_engine_bindings
+                    # 当「从未心跳」的僵尸立即解绑并软归档，抹掉仍在周期注册的 worker 的真实心跳。
                     from src.domains.runtime.engine.health import apply_runtime_state as _ars_reg
-                    _ars_reg(c, _rid0, "offline", "")
+                    _ars_reg(c, _rid0, "offline", _row0[1] or "")
                 else:
                     # 无存量行 = 从未成功注册过，不可能被认领；不告警避免每轮注册刷屏。
                     log.debug(

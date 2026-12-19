@@ -1,5 +1,4 @@
 import os
-import threading
 from datetime import datetime, timedelta, timezone
 
 _STALE_SECONDS = int(os.environ.get("RUNTIME_STALE_SECONDS", "100"))
@@ -86,27 +85,18 @@ def derive_local_runtime_health(installed: bool, healthy: bool) -> str:
 
 
 # Issue #7586 shadow 指标：远端分支新增 installed 拒绝的观测计数。命中正常引擎
-# （误伤）时以此观测一个发布周期再定去留（Spec Risks 表 mitigations）。
-# 并发探活/心跳会在多线程下自增，计数需在同一把锁内完成，避免读改写丢数。
-_INSTALL_DENIED_LOCK = threading.Lock()
-_INSTALL_DENIED_TOTAL = 0
-
-
-def install_denied_metrics_snapshot() -> dict:
-    """installed 拒绝 shadow 计数（随指标出口上报；结构化 metric 观察用）。"""
-    with _INSTALL_DENIED_LOCK:
-        return {"grape_engine_install_denied_total": int(_INSTALL_DENIED_TOTAL)}
-
-
-def reset_install_denied_for_tests() -> None:
-    global _INSTALL_DENIED_TOTAL
-    with _INSTALL_DENIED_LOCK:
-        _INSTALL_DENIED_TOTAL = 0
+# （误伤）时以此观测一个发布周期再定去留（Spec Risks 表 mitigations）；出口是
+# insight 域的 /metrics Counter，指标不可用不影响认领判定。
+def _record_install_denied() -> None:
+    try:
+        from src.domains.insight.observability import record_engine_install_denied
+        record_engine_install_denied()
+    except Exception:  # noqa: BLE001 - 指标出口降级不阻断认领判定
+        pass
 
 
 def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
                      stale_seconds: int | None = None) -> bool:
-    global _INSTALL_DENIED_TOTAL
     _stale = stale_seconds if stale_seconds is not None else _STALE_SECONDS
     if not (credential_id or 0):
         _installed = installed if installed is not None else 1
@@ -114,8 +104,7 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     # Issue #7586：远端分支与本地分支同尺——installed=0（CLI 缺失/未安装）即不可达。
     # None 视同已安装（旧库/缺列 fail-open，不因列缺失判死）。
     if installed is not None and not int(installed or 0):
-        with _INSTALL_DENIED_LOCK:
-            _INSTALL_DENIED_TOTAL += 1
+        _record_install_denied()
         return False
     if (status or "") not in ("online", "active"):
         return False

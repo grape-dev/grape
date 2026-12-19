@@ -33,6 +33,18 @@ class TestEngineSearchPaths:
         paths = oa.engine_search_paths("codex")
         assert os.path.join(home, tail, "codex") in paths
 
+    def test_npm_global_prefix_bin_present(self, monkeypatch):
+        # `npm prefix -g` 指出的 prefix 可能不在 ~/.npm-global（/usr/local、/opt/homebrew 等）
+        monkeypatch.setenv("npm_config_prefix", "/opt/npm-prefix")
+        assert os.path.join("/opt/npm-prefix", "bin", "codex") in oa.engine_search_paths("codex")
+
+    def test_npm_global_prefix_from_probed_npm(self, monkeypatch):
+        # 无 env 覆盖时取 npm 自报 prefix；进程内缓存一次结果
+        monkeypatch.delenv("npm_config_prefix", raising=False)
+        monkeypatch.delenv("NPM_CONFIG_PREFIX", raising=False)
+        monkeypatch.setitem(oa._NPM_PREFIX_CACHE, "prefix", "/opt/probed-prefix")
+        assert os.path.join("/opt/probed-prefix", "bin", "codex") in oa.engine_search_paths("codex")
+
     def test_usr_local_bin_present(self):
         assert os.path.join("/usr/local/bin", "codex") in oa.engine_search_paths("codex")
 
@@ -137,8 +149,24 @@ def _cleanup_7586(cid):
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE credential_id=?", (cid,))
+        c.execute("DELETE FROM grape_t_worker_instances WHERE workdir LIKE '%7586%'")
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
         c.execute("DELETE FROM grape_t_engine_lifecycle_audit WHERE runtime_name LIKE '%7586%'")
+        db.commit()
+
+
+def _insert_worker_instance(cred_uid, device_name):
+    """登记一条 worker 实例租约（告警/审计的 instance_name 来源）。"""
+    now = datetime.now(timezone.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_worker_instances (credential_uid, instance_key, device_name, "
+            "host_name, workdir, pid, first_seen_at, last_seen_at, lease_expires_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (cred_uid, f"key-7586-{device_name}", device_name, "host-7586",
+             f"/work/7586-{device_name}", 4242, now, now,
+             int(datetime.now(timezone.utc).timestamp()) + 900))
         db.commit()
 
 
@@ -146,9 +174,9 @@ def _row_full(rid):
     # 当前 DDL 无 health 列（apply_runtime_state 内部走降级 UPDATE），只断言落库主语义
     with db_lock:
         row = db.cursor().execute(
-            "SELECT installed, healthy, status, circuit_open_until "
+            "SELECT installed, healthy, status, circuit_open_until, last_seen_at "
             "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
-    keys = ("installed", "healthy", "status", "circuit_open_until")
+    keys = ("installed", "healthy", "status", "circuit_open_until", "last_seen_at")
     return dict(zip(keys, row)) if row else {}
 
 
@@ -202,6 +230,7 @@ class TestTerminalUnavailable:
         cid, cred_uid = _insert_credential_with_uid()
         name = f"codex-7586-{uuid.uuid4().hex[:6]}"
         rid = _insert_runtime_row(cid, name)
+        _insert_worker_instance(cred_uid, "worker-7586-a")
         try:
             with caplog.at_level(logging.WARNING, logger="devops-bot"):
                 self._observe(rid, f"{name} CLI not found in PATH")
@@ -225,7 +254,12 @@ class TestTerminalUnavailable:
 
             detail = [d for k, d in _audit_kinds(rid) if k == "backend_unavailable_terminal"][0]
             assert '"host_name": "host-7586"' in detail
+            assert '"instance_name": "worker-7586-a"' in detail
             assert "credential" in detail and cred_uid[:8] in detail
+            full_warn = [r.getMessage() for r in caplog.records
+                         if "ENGINE_BACKEND_UNAVAILABLE" in r.getMessage()
+                         and "instance_name=worker-7586-a" in r.getMessage()]
+            assert full_warn, "完整告警行必须带 worker 实例名，不能恒为空"
         finally:
             _cleanup_7586(cid)
 
@@ -322,13 +356,17 @@ class TestEngineHealthOkInstalled:
         assert rh.engine_health_ok(0, "online", 1, 1, "") is True
 
     def test_shadow_counter_counts_denials(self):
-        rh.reset_install_denied_for_tests()
+        from src.domains.insight.observability import (
+            ENGINE_INSTALL_DENIED, ENGINE_INSTALL_DENIED_METRIC)
+        # 生产可观测：Counter 注册在 insight registry 上（/metrics 出口），不是进程内私有计数
+        assert ENGINE_INSTALL_DENIED_METRIC == "grape_engine_install_denied_total"
+        before = ENGINE_INSTALL_DENIED._value.get()
         fresh = datetime.now(timezone.utc).isoformat()
         rh.engine_health_ok(5, "online", 1, 0, fresh)
         rh.engine_health_ok(5, "online", 1, 0, fresh)
-        assert rh.install_denied_metrics_snapshot()["grape_engine_install_denied_total"] == 2
+        assert ENGINE_INSTALL_DENIED._value.get() - before == 2
         rh.engine_health_ok(5, "online", 1, 1, fresh)
-        assert rh.install_denied_metrics_snapshot()["grape_engine_install_denied_total"] == 2
+        assert ENGINE_INSTALL_DENIED._value.get() - before == 2, "放行的引擎不得计入拒绝数"
 
 
 class TestHasVerifiedExecutorInstalledConvergence:
@@ -354,6 +392,7 @@ class TestRegisterHeartbeatInstalledConvergence:
         name = f"atomcode-7586-{uuid.uuid4().hex[:6]}"
         rid = _insert_runtime_row(cid, name)
         try:
+            _row_before = _row_full(rid)
             body = RuntimeRegBody(device_name="d-7586", runtimes=[{
                 "name": name, "version": "", "healthy": False, "installed": False,
                 "cli_path": "",
@@ -367,6 +406,9 @@ class TestRegisterHeartbeatInstalledConvergence:
             assert row["installed"] == 0 and row["healthy"] == 0
             assert row["status"] == "offline", "register installed=false 必须派生 offline"
             assert row["circuit_open_until"], "缺 CLI 必须立即熔断（不进候选池）"
+            assert row["last_seen_at"] == _row_before["last_seen_at"], (
+                "register installed=false 不得清空 last_seen_at——否则下一轮 reap 会把仍在"
+                "周期注册的 worker 当从未心跳的僵尸解绑并软归档")
         finally:
             _cleanup_7586(cid)
 
@@ -451,5 +493,35 @@ class TestRuntimeListInstallState:
             assert rows[rid_o]["install_state"] == "installed"
             # NULL installed（旧库/缺列）与 engine_health_ok 同一 fail-open 口径
             assert rows[rid_n]["install_state"] == "installed"
+        finally:
+            _cleanup_7586(cid)
+
+
+class TestAgentRuntimesApiInstallState:
+    """UI 实际消费的 /api/settings/agent-runtimes 必须带 install_state/reason。"""
+
+    def test_endpoint_derives_install_state_and_reason(self):
+        from src.domains.mgmt.routes.settings import get_agent_runtimes
+        cid, _uid = _insert_credential_with_uid()
+        miss = f"codex-missing-api-7586-{uuid.uuid4().hex[:6]}"
+        legacy = f"codex-legacy-api-7586-{uuid.uuid4().hex[:6]}"
+        rid_m = _insert_runtime_row(cid, miss)
+        rid_n = _insert_runtime_row(cid, legacy)
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("UPDATE agent_runtimes SET installed=0, backend_reason=? WHERE id=?",
+                          ("codex CLI not found in PATH", rid_m))
+                c.execute("UPDATE agent_runtimes SET installed=NULL WHERE id=?", (rid_n,))
+                db.commit()
+            resp = get_agent_runtimes(user={"id": "", "username": "", "auth_type": "jwt",
+                                            "org_id": ""})
+            rows = {r["id"]: r for r in resp["runtimes"]}
+            assert rows[rid_m]["install_state"] == "missing"
+            assert rows[rid_m]["reason"] == "codex CLI not found in PATH"
+            assert rows[rid_m]["installed"] is False
+            # NULL installed 与 engine_health_ok 同一 fail-open 口径（列表不得报未安装）
+            assert rows[rid_n]["install_state"] == "installed"
+            assert rows[rid_n]["installed"] is True
         finally:
             _cleanup_7586(cid)

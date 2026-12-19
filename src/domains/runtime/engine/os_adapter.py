@@ -288,6 +288,32 @@ def _dedupe_paths(paths) -> list[str]:
     return out
 
 
+# `npm prefix -g` 的子进程结果（prefix 在进程生命周期内不变，问一次即可）
+_NPM_PREFIX_CACHE: dict = {}
+
+
+def _npm_global_bin_dirs() -> list[str]:
+    """npm 全局 prefix 的 bin 目录（`npm prefix -g`）。
+
+    prefix 由 npm 自身配置决定（可能是 /usr/local、/opt/homebrew 等非默认位），
+    与 worker 进程的 PATH 无关；一次进程内只问 npm 一次，避免每次探活都起子进程。
+    """
+    prefix = (os.environ.get("npm_config_prefix")
+              or os.environ.get("NPM_CONFIG_PREFIX") or "").strip()
+    if not prefix:
+        if "prefix" in _NPM_PREFIX_CACHE:
+            prefix = _NPM_PREFIX_CACHE["prefix"]
+        else:
+            import subprocess as _sp
+            try:
+                r = _sp.run(["npm", "prefix", "-g"], capture_output=True, text=True, timeout=5)
+                prefix = (r.stdout or "").strip() if r.returncode == 0 else ""
+            except Exception:  # noqa: BLE001 - npm 不可用时只是少一个候选位
+                prefix = ""
+            _NPM_PREFIX_CACHE["prefix"] = prefix
+    return [os.path.join(prefix, "bin")] if prefix else []
+
+
 def engine_search_paths(engine_name: str) -> list[str]:
     name = (engine_name or "").strip().lower()
     if _IS_WINDOWS:
@@ -300,9 +326,10 @@ def engine_search_paths(engine_name: str) -> list[str]:
     if not cli:
         return []
     # Issue #7586：systemd 窄 PATH 下 CLI 常落在 PATH 外的安装位——
-    # /usr/local/bin（make install / 手工放置）、npm global（~/.npm-global/bin）、
-    # bun（~/.bun/bin，root 形态 /root/.bun/bin）。可执行性由 find_cli_candidates
-    # 的 isfile+X_OK 与 is_gui_desktop_host 排除负责，这里只列候选位。
+    # /usr/local/bin（make install / 手工放置）、npm global（~/.npm-global/bin 与
+    # `npm prefix -g` 指出的 prefix/bin）、bun（~/.bun/bin，root 形态 /root/.bun/bin）。
+    # 可执行性由 find_cli_candidates 的 isfile+X_OK 与 is_gui_desktop_host 排除负责，
+    # 这里只列候选位。
     home = os.path.expanduser("~")
     candidates = [
         os.path.join(home, ".local", "bin", cli),
@@ -310,6 +337,7 @@ def engine_search_paths(engine_name: str) -> list[str]:
         os.path.join(home, ".npm-global", "bin", cli),
         os.path.join(home, ".bun", "bin", cli),
     ]
+    candidates.extend(os.path.join(d, cli) for d in _npm_global_bin_dirs())
     # /root 是 root 的 HOME；非 root 用户无权读取，按其身份加入只会引入无谓检查。
     if os.geteuid() == 0:
         candidates.append(os.path.join("/root/.bun/bin", cli))

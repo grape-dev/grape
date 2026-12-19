@@ -1011,6 +1011,24 @@ def _metric_host() -> str:
         return "unknown"
 
 
+# Issue #7586：远端 installed=0 的认领拒绝（shadow）计数。判定由 runtime.health.engine_health_ok
+# 单点给出，此处只承接指标出口：拒绝路径此前只有进程内计数器，/metrics 上看不到，
+# 上线观察期无法判断远端 installed 判定是否误伤正常引擎。
+ENGINE_INSTALL_DENIED_METRIC = "grape_engine_install_denied_total"
+
+ENGINE_INSTALL_DENIED = Counter(
+    ENGINE_INSTALL_DENIED_METRIC,
+    "Engine claim denials because the remote runtime reports installed=0 "
+    "(shadow counter for the installed gate).",
+    registry=registry,
+)
+
+
+def record_engine_install_denied() -> None:
+    """记录一次远端 installed=0 认领拒绝。"""
+    ENGINE_INSTALL_DENIED.inc()
+
+
 # Issue #3772：no_progress 无进展检测扫描失败计数。
 # 扫描入口异常此前仅一条 WARNING 后 return 0（本轮不检测），生产上看不出检测停摆。
 # 由 runtime scheduler 记录，deploy/alerts.yml GrapeNoProgressScanFailing 规则消费。

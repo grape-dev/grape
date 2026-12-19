@@ -123,11 +123,15 @@ def _runtime_locator(c, runtime_id: int) -> dict:
     except Exception:
         pass
     out["credential"] = _mask_credential(cred_uid)
+    # 实例名取 worker 上报的可读 device_name；instance_key 是宿主机+工作目录哈希，
+    # 只在老 worker 未报 device_name 时兜底（否则告警里只有一串不可读哈希）。
     try:
         row = c.execute(
-            "SELECT instance_key FROM worker_instances WHERE credential_uid=? "
+            "SELECT device_name, instance_key FROM grape_t_worker_instances "
+            "WHERE credential_uid=? "
             "ORDER BY last_seen_at DESC LIMIT 1", (cred_uid,)).fetchone()
-        out["instance_name"] = (row[0] if row else "") or ""
+        if row:
+            out["instance_name"] = (row[0] or "").strip() or (row[1] or "")
     except Exception:
         pass
     return out
