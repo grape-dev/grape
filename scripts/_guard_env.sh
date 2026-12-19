@@ -28,8 +28,10 @@ _pick_py() {
   _cand="$(command -v py 2>/dev/null || true)"
   if [ -n "$_cand" ]; then
     # Windows py launcher 带 -3 参数，不能当可执行文件名回传给调用方；
-    # 解析成真实解释器路径再返回。
+    # 解析成真实解释器路径再返回。命令替换只去尾部换行、不去 CR，
+    # 故显式剥掉 Windows 输出残留的 CR，否则 -x 判定为假并回落 return 1。
     _py_exe="$("$_cand" -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    _py_exe="${_py_exe%$'\r'}"
     if [ -n "$_py_exe" ] && [ -x "$_py_exe" ]; then printf '%s' "$_py_exe"; return 0; fi
   fi
   return 1

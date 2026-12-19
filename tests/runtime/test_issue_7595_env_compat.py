@@ -136,6 +136,22 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "spaced-ok"
 
+    # Windows 上 py launcher 输出走 CRLF：CR 必须被剥掉，否则含空格路径的 -x 判定失败、回落 return 1。
+    fake_launcher.write_text(
+        f'#!/bin/sh\nif [ "$1" = "-3" ] && [ "$2" = "-c" ]; then printf \'%s\r\n\' \'{real_py}\'; fi\n',
+        encoding="utf-8")
+    fake_launcher.chmod(0o755)
+    r = subprocess.run(
+        ["/bin/bash", "-c", f"{fn}\n_pick_py"], text=True, capture_output=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(real_py)
+    assert "\r" not in r.stdout
+    r = subprocess.run(
+        ["/bin/bash", "-c", f"{fn}\nPY=\"$(_pick_py)\"\n\"$PY\" -c 'print(\"crlf-ok\")'"],
+        text=True, capture_output=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "crlf-ok"
+
 
 def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):
     from src.domains.runtime.engine import branch_guard as bg
