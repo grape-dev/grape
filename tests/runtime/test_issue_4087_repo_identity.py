@@ -43,6 +43,57 @@ class TestValidateOwnerRepo:
         assert rk.validate_owner_repo(".", "repo") == rk.REPO_IDENTITY_ERR_INVALID
         assert rk.validate_owner_repo("owner", "..") == rk.REPO_IDENTITY_ERR_INVALID
 
+    def test_reserved_owner_segments_are_rejected(self):
+        # Issue #7596：/repos/pulls/get 的 owner 命中原生 API 资源词 → 新错误码。
+        for reserved in ("repos", "issues", "pulls", "api", "v5", "user",
+                         "orgs", "search", "commits", "branches",
+                         "milestones", "projects"):
+            assert (rk.validate_owner_repo(reserved, "get")
+                    == rk.REPO_IDENTITY_ERR_OWNER_RESERVED), reserved
+        assert (rk.validate_owner_repo("Pulls", "get")
+                == rk.REPO_IDENTITY_ERR_OWNER_RESERVED)
+
+    def test_reserved_word_only_applies_to_owner(self):
+        # repo 段维持现有规则：合法 owner 下的仓名 pulls/get 仍放行。
+        assert rk.validate_owner_repo("real-owner", "get") == ""
+        assert rk.validate_owner_repo("real-owner", "pulls") == ""
+
+    def test_gitlab_namespace_owner_not_regressed(self):
+        # 合法 GitLab 多级命名空间 owner 含 '/' 不因保留词判据回归。
+        import json
+        from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache
+        from src.kernel.session_manager import db, db_lock
+        raw = {
+            "name": "GitLab Corp", "dialect": "gitlab",
+            "host": "gitlab.corp.example.com", "webhook_path": "/webhook/gitlab-corp",
+            "event_header": "X-Gitlab-Event",
+            "api_base": "https://gitlab.corp.example.com/api/v4",
+            "api_auth": "private_token", "webhook_verify": "token_compare",
+            "clone_auth": "oauth2", "webhook_dialect": "gitlab_v4",
+            "download_base": "https://gitlab.corp.example.com",
+        }
+        with db_lock:
+            _prev = db.cursor().execute(
+                "SELECT value FROM meta WHERE key='vcs_providers_config'").fetchone()
+            db.cursor().execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('vcs_providers_config', ?)",
+                (json.dumps({"gitlab-corp": raw}),))
+            db.commit()
+        invalidate_platform_card_cache()
+        try:
+            assert rk.validate_owner_repo("grp/sub", "proj", provider="gitlab-corp") == ""
+        finally:
+            with db_lock:
+                if _prev is not None:
+                    db.cursor().execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES "
+                        "('vcs_providers_config', ?)", (_prev[0],))
+                else:
+                    db.cursor().execute(
+                        "DELETE FROM meta WHERE key='vcs_providers_config'")
+                db.commit()
+            invalidate_platform_card_cache()
+
 
 class TestResolveRepoIdentity:
     def test_repository_is_authoritative_over_login_account(self):
@@ -195,6 +246,67 @@ class TestRepoTokenOutboundValidation:
         # 合法 owner/repo → 越过身份校验，因非会话 token 而 403（证明未被 400 误拦）
         e = self._token_call("qq_44826240", "eos-cloud-album", ["grape_dev_bot"])
         assert e is not None and e.status_code == 403
+
+    def test_reserved_owner_rejected_400(self):
+        e = self._token_call("pulls", "get", ["grape_dev_bot"])
+        assert e is not None and e.status_code == 400
+        assert isinstance(e.detail, dict)
+        assert e.detail.get("error_code") == rk.REPO_IDENTITY_ERR_OWNER_RESERVED
+
+
+class TestPullsPathIdentityEndpoints:
+    """Issue #7596：幽灵 /pulls/get 404 不再触达上游；pulls 路由参数绑定正确。"""
+
+    def _client(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        from src.api.deps import get_current_user_or_api_key
+        from src.api.main import app
+        from src.api import git_repo_api as g
+        monkeypatch.setattr(g, "_bot_account_usernames", lambda *a, **k: [])
+        app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+            "id": 1, "username": "u", "auth_type": "session_token",
+            "agent_type": "coding", "user_id": 0, "repo_key": "gitcode:o/r"}
+        return TestClient(app), app
+
+    def test_ghost_pulls_get_path_400_zero_upstream(self, monkeypatch):
+        from src.api import git_repo_api as g
+        calls = []
+        monkeypatch.setattr(g, "_vcs_req", lambda *a, **k: calls.append(a) or {})
+        client, app = self._client(monkeypatch)
+        try:
+            r = client.get("/api/git-repo/pulls/get")
+        finally:
+            app.dependency_overrides.clear()
+        assert r.status_code == 400
+        assert r.json()["detail"]["error_code"] == rk.REPO_IDENTITY_ERR_OWNER_RESERVED
+        assert calls == [], f"ghost path must not reach upstream: {calls}"
+
+    def test_pulls_get_route_binds_owner_repo_number(self, monkeypatch):
+        from src.api import git_repo_api as g
+        calls = []
+
+        def _fake_req(provider, method, url, token, body=None):
+            calls.append((provider, url))
+            return {"number": 17, "changed_files": 1, "additions": 2, "deletions": 0}
+
+        monkeypatch.setattr(g, "_repo_token", lambda *a, **k: "tok")
+        monkeypatch.setattr(g, "_vcs_req", _fake_req)
+        client, app = self._client(monkeypatch)
+        try:
+            r = client.get("/api/git-repo/o/r/pulls/17")
+        finally:
+            app.dependency_overrides.clear()
+        assert r.status_code == 200, r.text
+        assert any("/repos/o/r/pulls/17" in url for _, url in calls), calls
+
+    def test_pulls_get_route_template_match(self):
+        from src.api import git_repo_api as g
+        scope = {"type": "http", "path": "/api/git-repo/o/r/pulls/17",
+                 "method": "GET", "root_path": "", "headers": [],
+                 "query_string": b""}
+        matched = [str(getattr(r, "path", "")) for r in g.router.routes
+                   if r.matches(scope)[0].name == "FULL"]
+        assert "/api/git-repo/{owner}/{repo}/pulls/{number}" in matched
 
 
 class TestGitRepoPathGuard:
