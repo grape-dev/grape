@@ -2683,7 +2683,7 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: var(--s-3);
 }
 .org__form--create {
-  gap: 14px;
+  gap: 11px;
 }
 .org__form-row {
   display: flex;
@@ -3613,29 +3613,32 @@ if (props.initialCreate && !props.initialDetailId) {
      scoped 选择器命中不了，只能放在非 scoped 块里；所有选择器都挂在 .org__form--create
      或 .org-create__btn 之下，不会落到页面其他表单。 -->
 <style>
-/* 创建组织弹窗外壳：内边距与表单的紧凑尺度对齐，只命中内含创建表单的 lg 弹窗。 */
+/* 创建组织弹窗外壳：宽度与高度随视口收缩并保持居中，内边距与表单的紧凑尺度对齐。 */
 .a-modal.a-modal--lg:has(.org__form--create) {
+  width: min(720px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(720px, calc(100vh - 48px));
   border-radius: 14px;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
-  padding: 16px 20px;
+  padding: 10px 24px;
   border-bottom-color: #ececee;
   color: #1d1d1f;
   font-size: 15px;
   font-weight: 700;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
-  padding: 18px 20px;
+  padding: 10px 24px;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer {
   margin-top: 0;
-  padding: 14px 20px;
+  padding: 9px 24px;
   border-top-color: #ececee;
   gap: 8px;
 }
 
 .org__form--create .a-field {
-  gap: 5px;
+  gap: 3px;
 }
 .org__form--create .a-field > .a-field__label {
   color: #6e6e73;
@@ -3645,7 +3648,7 @@ if (props.initialCreate && !props.initialDetailId) {
 .org__form--create .a-field .a-input {
   box-sizing: border-box;
   width: 100%;
-  padding: 9px 11px;
+  padding: 7px 11px;
   border: 1px solid #ececee;
   border-radius: 8px;
   background: #fff;
@@ -3665,8 +3668,8 @@ if (props.initialCreate && !props.initialDetailId) {
 
 /* 组织仓库区块：与上方字段同一套标签 / 控件尺度。 */
 .org__form--create .repo-create {
-  gap: 14px;
-  padding-top: 14px;
+  gap: 10px;
+  padding-top: 10px;
   border-top-color: #ececee;
 }
 .org__form--create .repo-create__title {
@@ -3679,7 +3682,7 @@ if (props.initialCreate && !props.initialDetailId) {
   color: #86868b;
 }
 .org__form--create .repo-create__field {
-  gap: 5px;
+  gap: 3px;
 }
 .org__form--create .repo-create__field > label {
   color: #6e6e73;
@@ -3702,11 +3705,14 @@ if (props.initialCreate && !props.initialDetailId) {
 }
 .org__form--create .repo-plat,
 .org__form--create .repo-vis__opt {
-  padding: 9px 11px;
+  padding: 6px 10px;
   border-color: #e3e3e7;
   border-radius: 8px;
   background: #fff;
   font-size: 13px;
+}
+.org__form--create .repo-create__providers {
+  gap: 5px;
 }
 .org__form--create .repo-plat--active,
 .org__form--create .repo-vis__opt--active {
@@ -3729,7 +3735,7 @@ if (props.initialCreate && !props.initialDetailId) {
 .org__form--create .repo-create .repo-name__input {
   box-sizing: border-box;
   width: 100%;
-  padding: 9px 11px;
+  padding: 7px 11px;
   border-color: #ececee;
   border-radius: 8px;
   background: #fff;
@@ -3743,7 +3749,7 @@ if (props.initialCreate && !props.initialDetailId) {
 /* 路径行含所有者下拉提示，用最小高度而非固定高度，避免提示换行时被裁。 */
 .org__form--create .repo-create .repo-path {
   min-height: 0;
-  padding: 4px 8px;
+  padding: 3px 8px;
   border-color: #ececee;
   border-radius: 8px;
   background: #fff;
@@ -3758,6 +3764,21 @@ if (props.initialCreate && !props.initialDetailId) {
 .org__form--create .repo-create .repo-path__avatar {
   width: 20px;
   height: 20px;
+}
+
+@media (max-width: 600px) {
+  .a-modal.a-modal--lg:has(.org__form--create) {
+    max-height: calc(100vh - 32px);
+  }
+  .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
+    padding: 10px 16px;
+  }
+  .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
+    padding: 10px 16px;
+  }
+  .a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer {
+    padding: 9px 16px;
+  }
 }
 
 </style>
