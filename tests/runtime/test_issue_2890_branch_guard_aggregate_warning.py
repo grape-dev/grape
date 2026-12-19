@@ -83,7 +83,7 @@ def _warning_log_messages(caplog) -> list:
 
 
 def test_missing_table_emits_single_readable_block_hint(monkeypatch, capsys, caplog):
-    """缺表场景：stderr 只有 1 条可读中文提示，退出码 0（Issue #2923 收口）。"""
+    """缺表场景：stderr 只有 1 条可读中文提示，退出码 1（Issue #2923 收口）。"""
     caplog.set_level(logging.DEBUG)
     monkeypatch.setattr(sm, "db", _MissingTableDB(sm.db))
     # PR 查询（grape CLI）同时失败，凑齐 state read ×3 + PR query + state write 五类异常。
@@ -126,7 +126,7 @@ def test_no_guard_errors_emits_no_degrade_alert(monkeypatch, capsys):
 
 
 def test_aggregate_alert_write_failure_does_not_block_push(monkeypatch):
-    """聚合输出自身异常不得阻断 push（fail-open 优先）。"""
+    """聚合输出自身异常不得抛出（不影响判定结果）。"""
 
     class _Boom:
         def write(self, *a, **k):
@@ -140,7 +140,7 @@ def test_aggregate_alert_write_failure_does_not_block_push(monkeypatch):
 
 
 def test_real_block_still_fail_closed_without_degrade_alert(monkeypatch, capsys):
-    """真实违规（PR 已合并）仍返回 1，且不附加 fail_open 聚合告警。"""
+    """真实违规（PR 已合并）仍返回 1，且不附加降级聚合告警。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     monkeypatch.setattr(bg, "reconcile_pending", lambda *a, **k: "")

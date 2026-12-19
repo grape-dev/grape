@@ -62,9 +62,6 @@ log = _LazyLog()
 # 无收集器（服务端 preflight_push 等）时维持原有 warning 语义。
 _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
-# Issue #6075：钩子解析出的本次推送 refs，供顶层 PortNotBound 兜底做降级只读校验。
-_hook_refs_ctx: contextvars.ContextVar = contextvars.ContextVar(
-    "branch_guard_hook_refs", default=None)
 
 
 def _safe_debug(message: str) -> None:
@@ -108,7 +105,7 @@ HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 # fail-open 才放行（WARNING 定位不到租约环节），``guarded_push``/``branch_lease``
 # 等服务端路径直接炸；旧布局（线上 #7415 实测）则确定性阻断全部 push。
 LEASE_LOCK_MODULE = "src.kernel.lock"
-# 降级放行体 reason=guard_lock_unavailable（可观测；真实阻断 reason 不会取该值）。
+# 依赖不可用时返回非成功体 reason=guard_lock_unavailable（可观测；真实阻断 reason 不会取该值）。
 # Issue #2028：钩子模板版本指纹。install_pre_push_hook 依据它识别存量旧模板并重装；
 # 模板内容（fail-open/加载路径/自检）变化时必须递增，否则现网存量 worktree 永不升级。
 # 2028-03：固化元数据改为单行 marker 注释（hook-interpreter/hook-module-path/
@@ -851,8 +848,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
     # 新获取或同 holder 重入（renew）均视为成功；仅在两者都失败时判定他人持有。
     # Issue #4218/#5986：PortNotBound（kernel port 未绑定 = cannot-verify）先尝试在钩子
     # 进程内补齐装配并重试一次。
-    # Issue #6075：仍不可用则归入「依赖未装配」，返回 ``guard_unverified`` 交由调用方
-    # 做只读降级校验（任务租约有效 + 快进后代），通过才放行，不通过仍 fail-closed。
+    # Issue #7595：装配失败或重试仍 PortNotBound 一律返回非成功态
+    # （reason_code=dependency-unavailable），没有只读降级校验放行通道；
     # 真实租约冲突仍返回 branch_locked。
     try:
         acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
@@ -892,8 +889,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                 return _schema_missing_lease(repo_key, head_branch, key, holder, e2)
             # Issue #5986 QA 复审：装配成功后重试仍失败的，只有 PortNotBound 才是
             # cannot-verify（守卫自身依赖不可用）；DB/lock 等真实故障必须上抛，
-            # 不得回退旧 port 名误报「port 未绑定」。Issue #6075：识别出的 PortNotBound
-            # 归入依赖未装配，由调用方按只读降级校验决定放行或阻断。
+            # 不得回退旧 port 名误报「port 未绑定」。Issue #7595：识别出的
+            # PortNotBound 一律按依赖不可用 fail-closed 返回非成功态。
             retry_port = _unverified_port_name(e2)
             if not retry_port:
                 raise
@@ -2346,7 +2343,6 @@ def hook_main(argv: list | None = None) -> int:
     issues: list = []
     rc = 0
     token = _guard_issue_sink.set(issues)
-    refs_token = _hook_refs_ctx.set([])
     try:
         try:
             rc = _hook_main(argv)
@@ -2382,7 +2378,6 @@ def hook_main(argv: list | None = None) -> int:
             rc = 1
     finally:
         _guard_issue_sink.reset(token)
-        _hook_refs_ctx.reset(refs_token)
     # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加降级聚合提示；
     # 但守卫异常明细不能因此丢失（同一 push 里可能既有阻断分支又有守卫异常分支），
     # 此时降为一条 WARNING 日志留痕，不进 stderr 结论行。
@@ -2493,10 +2488,8 @@ def _hook_main(argv: list | None = None) -> int:
     held: list[str] = []
     # Issue #2314：祖先关系判定需要本地对象库——git 以工作树顶层为 cwd 执行 pre-push。
     repo_dir = _hook_repo_dir()
-    _hook_refs_ctx.set(refs)
     try:
         for pushed, local_sha, remote_sha in refs:
-            # Issue #4963：顶层兜底需要知道当前被推分支，才能判定受控降级安全前提。
             _set_current_guard_branch(pushed)
             # Issue #2314 缺口 ③：分支首次无状态时以推送时实时远端 head 初始化期望，
             # 不再让第一次 push 的期望永远缺失、历史 sha 无人校正。
@@ -2573,7 +2566,7 @@ def _hook_main(argv: list | None = None) -> int:
                 local_sha=local_sha, repo_dir=repo_dir)
             if not verdict.get("allowed"):
                 # Issue #5986：真实拦截（租约冲突/远端漂移/PR 已合并等）统一带
-                # reason=branch_lease_rejected 标识，与降级放行路径可区分检索。
+                # reason=branch_lease_rejected 标识，与依赖不可用阻断路径可区分检索。
                 log_msg = (f"branch guard blocked push {repo_key}:{pushed}: "
                            f"reason={REASON_BRANCH_LEASE_REJECTED} "
                            f"cause={verdict.get('reason')}")

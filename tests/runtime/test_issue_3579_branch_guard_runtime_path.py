@@ -2,7 +2,7 @@
 
 背景：钩子安装发生在 issue worktree 的 venv 内时，``sys.executable`` 与守卫模块
 绝对路径被写入共享 ``hooks/pre-push``；worktree 回收后钩子以 exit 127 硬阻断 push，
-且 shell 层失败早于内联 Python 的 try/except，既有 fail-open 不可达。
+且 shell 层失败早于内联 Python 的 try/except，阻断告警不可达。
 
 QA 复审（2028-08 模板）追加回归：
 - 守卫模块加载优先级反转为「部署态稳定根优先，worktree 兜底」：worktree 存在
@@ -10,7 +10,7 @@ QA 复审（2028-08 模板）追加回归：
 - 部署态包导入前移除 sys.path 的 ''/cwd，worktree 的同名 src 包不得遮蔽部署树；
 - 稳定根分类：issue 工作树内安装不记录根（防回收失效复发）；
 - 解释器与 worker 同源解析（GRAPE_PYTHON → VIRTUAL_ENV → push 树 .venv → PATH）；
-- 解释器缺失 → exit 0 + 单行告警；模块缺失 → exit 0 + 单行告警；
+- 解释器缺失 → exit 1 + 单行阻断告警；模块缺失 → exit 1 + 单行阻断告警；
 - 正常路径 → 守卫仍 fail-closed 返回 1。
 """
 import os
@@ -222,7 +222,7 @@ def _hook_path_without_python(tmp_path):
     return bindir
 
 
-def test_missing_interpreter_fails_open_not_127(tmp_path):
+def test_missing_interpreter_fails_closed_not_127(tmp_path):
     repo = _init_repo(tmp_path / "repo")
     hook = _install(repo)
     bindir = _hook_path_without_python(tmp_path)
@@ -312,14 +312,14 @@ def test_resolve_hook_interpreter_order(tmp_path, monkeypatch):
     assert bg._resolve_hook_interpreter() == (shutil.which("python3") or "")
 
 
-# ===================== 模块缺失 fail-open（未记录稳定根时） =====================
+# ===================== 模块缺失 fail-closed（未记录稳定根时） =====================
 
-def test_missing_guard_module_fails_open(tmp_path, monkeypatch):
-    """未记录稳定根且 worktree 无模块 → 部署态包导入失败 → fail-open。
+def test_missing_guard_module_fails_closed(tmp_path, monkeypatch):
+    """未记录稳定根且 worktree 无模块 → 部署态包导入失败 → fail-closed 阻断。
 
     Issue #3579 QA 复审 Required：CI 先 ``pip install -e .[all,dev]``，仓库
     ``src`` 常规包常驻 ``sys.path``；直接跑钩子会让包导入兜底命中真实守卫，
-    fail-open 断言变成依赖真实守卫的内部异常（本机未安装时才会真走缺模块路径）。
+    阻断断言变成依赖真实守卫的内部异常（本机未安装时才会真走缺模块路径）。
     这里在 ``PYTHONPATH`` 前置一条与守卫同级、但缺 ``branch_guard.py`` 的
     常规包链（``src``→``domains``→``runtime``→``engine``），模拟部署树缺模块；
     每一级都由 blocker 自己命中，editable 安装的 finder 无法插队解析回仓库树。

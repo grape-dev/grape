@@ -3,7 +3,7 @@
 背景：容器/沙箱把 worktree gitdir 与 data/logs 挂成只读时，``src/kernel/config.py``
 导入期构造 ``TimedRotatingFileHandler`` 抛 OSError → 钩子非零退出 → git 在鉴权前
 报 ``failed to push some refs``；钩子 shell 层 ``TMPDIR`` 不可写时同样直接 exit 1。
-本用例集覆盖：导入期日志降级、shell 层 fail-open、只读 hooks 目录可观测、
+本用例集覆盖：导入期日志降级、shell 层 fail-closed 阻断、只读 hooks 目录可观测、
 旧模板升级，以及三类真实违规的 fail-closed 语义不变。
 """
 import os
@@ -78,7 +78,7 @@ def test_log_file_not_degraded_in_normal_env():
     assert hasattr(config, "LOG_FILE_DEGRADED_REASON")
 
 
-# ===================== 钩子 shell 层 stdin 暂存 fail-open =====================
+# ===================== 钩子 shell 层 stdin 暂存 fail-closed =====================
 
 def _git(*args, cwd=None):
     env = os.environ.copy()
@@ -94,8 +94,8 @@ def _init_repo(path):
     return path
 
 
-def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
-    """TMPDIR 不可写（用普通文件冒充目录）：钩子 shell 层不得 exit 1。"""
+def test_hook_shell_fail_closed_when_tmpdir_unwritable(tmp_path):
+    """TMPDIR 不可写（用普通文件冒充目录）：钩子 shell 层必须 exit 1 并阻断。"""
     repo = _init_repo(tmp_path / "repo")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     hook = os.path.join(bg._hooks_dir(str(repo)), "pre-push")
@@ -135,9 +135,8 @@ def test_hook_template_fail_closed_warning_mentions_no_verify():
 
 
 def test_hook_template_version_bumped():
-# Issue #5986：cannot-verify 由默认 fail-closed 收敛为自动装配重试路径。
-    # Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，
-    # 版本递增到 2028-11。
+    # Issue #7595：守卫自身异常/缺依赖/只读/缺表一律 fail-closed，模板语义变化，
+    # 版本递增到 2028-12。
     assert bg.HOOK_TEMPLATE_VERSION == "2028-12"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
