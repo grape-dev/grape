@@ -1765,15 +1765,18 @@ function loadEngineMeta() {
   // 但组织按钮不是最右侧（用户按钮在其右），菜单会偏到按钮右边不相干的位置。
   // 注意：.tb 带 backdrop-filter，会成为 position:fixed 子元素的包含块，
   // 因此 left/top 必须换算成相对 .tb 的坐标，不能用视口坐标直接赋值。
+  // 菜单宽度由 CSS 固定（min(320px, 100vw - 32px)），且随视口收缩；
+  // 撑开后再量，否则 display:none 时 offsetWidth 为 0，回退宽度会把菜单顶出右边界。
   function _positionTbMenu(menu, btn) {
     if (!menu || !btn) return;
     var r = btn.getBoundingClientRect();
     var host = menu.closest('.tb') || menu.parentElement || document.body;
     var h = host.getBoundingClientRect();
-    var w = menu.offsetWidth || parseInt(menu.style.minWidth, 10) || 260;
-    var left = Math.max(8, Math.min(r.left - h.left, h.width - w - 8));
+    var vw = document.documentElement.clientWidth || window.innerWidth;
+    var w = menu.offsetWidth || 320;
+    var left = Math.max(8, Math.min(r.left, vw - w - 8));
     menu.style.right = 'auto';
-    menu.style.left = left + 'px';
+    menu.style.left = (left - h.left) + 'px';
     menu.style.top = (r.bottom - h.top + 6) + 'px';
   }
 
@@ -1782,8 +1785,8 @@ function loadEngineMeta() {
     if (!menu) return;
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbOrgs();
-      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
       menu.style.display = 'block';
+      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
       $('tbOrgBtn').setAttribute('aria-expanded', 'true');
       document.addEventListener('keydown', _closeOrgDropdownOnEscape);
       setTimeout(function() {
@@ -1793,6 +1796,12 @@ function loadEngineMeta() {
       _closeOrgDropdown();
     }
   }
+  window.addEventListener('resize', function() {
+    var menu = document.getElementById('tbOrgMenu');
+    if (menu && menu.style.display === 'block') {
+      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
+    }
+  });
   function _closeOrgDropdown() {
     var btn = $('tbOrgBtn');
     var menu = $('tbOrgMenu');

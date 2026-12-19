@@ -24,7 +24,7 @@ FROZEN = {
         'all-views.css': '255',
         'api.js': '46',
         'app.css': '17',
-        'app.js': '369',
+        'app.js': '370',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -194,7 +194,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('369', 'e1981de87b102ef5')
+APP_JS = ('370', '7d054ec7b47000ac')
 
 def _app_js_fingerprint() -> str:
     import hashlib
