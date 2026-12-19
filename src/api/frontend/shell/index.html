@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=254">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
-<link rel="stylesheet" href="/static/workbench.css?v=29">
+<link rel="stylesheet" href="/static/workbench.css?v=30">
 <link rel="stylesheet" href="/static/workbench-views.css?v=72">
 <script>
 // Early theme application — prevents flash of unstyled content (FOUC).
@@ -242,7 +242,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div>
 <div class="bc"><b id="pageTitle"></b> <span id="repoTitle" style="color:var(--a);font-weight:500"></span></div>
 <div class="sp"></div>
-<a id="tbBackHome" onclick="app.goToRepos()" style="color:var(--t3);font-size:13px;text-decoration:none;cursor:pointer" data-i18n="app.back_home">← 返回仓库大厅</a>
+<button type="button" id="tbBackHome" onclick="app.goToRepos()" data-i18n="app.back_home" data-i18n-title="app.back_home" aria-label="返回仓库大厅" title="返回仓库大厅">← 返回仓库大厅</button>
 <div class="lang-toggle" id="tbLangToggle" role="group" aria-label="Language">
 <button type="button" class="lang-btn" data-lang="zh" onclick="_setAppLang('zh')">中</button>
 <button type="button" class="lang-btn" data-lang="en" onclick="_setAppLang('en')">EN</button>

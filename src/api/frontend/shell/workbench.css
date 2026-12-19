@@ -56,7 +56,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   -webkit-backdrop-filter: none;
   gap: 12px;
 }
-#tb .bc, #tbBackHome, #tbUserBtn { display: none !important; }
+#tb .bc, #tbUserBtn { display: none !important; }
 .wb-toolbar-left { display: flex; align-items: center; gap: 9px; flex: none; }
 .wb-brand { display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--wb-ink); }
 .wb-brand-logo { display: block; width: 32px; height: 32px; flex: none; border-radius: 8px; object-fit: contain; }
@@ -74,6 +74,25 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 #tb .sb-toggle:hover { background: var(--wb-hover); color: var(--wb-ink); transform: none; box-shadow: none; }
 #tb .sb-toggle svg { width: 18px; height: 18px; }
 #tb .sb-toggle svg, .wb-org-chevron { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#tbBackHome {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--wb-line);
+  border-radius: 9px;
+  background: var(--c);
+  color: var(--wb-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#tbBackHome:hover { background: var(--wb-side); }
 #tbOrgBtn {
   display: flex;
   align-items: center;
@@ -424,4 +443,11 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   .wb-discover-panel { position: static; width: auto; max-height: 40dvh; box-shadow: none; }
   .wb-brand > span { display: none; }
   #sidebar .wb-nav { overflow-y: auto; }
+}
+@media (max-width: 600px) {
+  #tbBackHome { width: 36px; padding: 0; font-size: 0; }
+  #tbBackHome::before { content: "←"; font-size: 15px; line-height: 1; }
+}
+@media (max-width: 400px) {
+  #tb .wb-brand > b { display: none; }
 }
