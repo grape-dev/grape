@@ -38,7 +38,7 @@ DIST_IMPORT_NAMES = {
     "pyyaml": "yaml",
     "esdk-obs-python": "obs",
     "lark-oapi": "lark_oapi",
-    "devbox-sdk": "devbox_sdk",
+    "devbox-sdk": "devbox",
     "opentelemetry-sdk": "opentelemetry.sdk",
     "opentelemetry-exporter-otlp-proto-http": "opentelemetry.exporter.otlp.proto.http",
     "opentelemetry-exporter-otlp-proto-grpc": "opentelemetry.exporter.otlp.proto.grpc",
