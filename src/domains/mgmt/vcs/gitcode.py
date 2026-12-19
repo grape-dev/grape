@@ -93,9 +93,11 @@ class GitCodeProvider(GenericVcsProvider):
     def setup_webhook(self, api_token, owner, repo, webhook_url, webhook_secret=""):
         return _repos.setup_webhook(api_token, owner, repo, webhook_url, webhook_password=webhook_secret)
 
-    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url):
-        # D38/S58：存量形态 v5 password=bot_token（形态在适配器，调用方零分支）
-        return _repos.setup_webhook(bot_token, owner, repo, webhook_url, webhook_password=bot_token)
+    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url, webhook_secret=""):
+        # D38/S58：存量形态 v5 password=webhook_secret；2026-12-19 起默认 random，
+        # 空密钥由基座 _require_rebuild_secret 一律 fail-closed
+        secret = webhook_secret or self._require_rebuild_secret()
+        return _repos.setup_webhook(bot_token, owner, repo, webhook_url, webhook_password=secret)
 
     def remove_webhook(self, api_token, owner, repo, hook_id):
         try:

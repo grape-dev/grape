@@ -9284,6 +9284,28 @@ from src.domains.mgmt.migrations.encrypt_platform_bot_tokens import MIGRATION as
 
 register_migration(**_M_ENCRYPT_BOT)
 
+# ===== 2026-12-19：managed_repos 平台凭据列明文存量就地加密（幂等 backfill）=====
+# 背景：S82「列冻结」只冻结写入，存量值仍是明文（线上 218/165/14 行全明文）；
+# 迁移内容住 owner 域：src/domains/mgmt/migrations/encrypt_managed_repo_secrets.py
+from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
+    MIGRATION as _M_ENCRYPT_REPO_SECRETS,
+)
+
+register_migration(**_M_ENCRYPT_REPO_SECRETS)
+
+# ===== 2026-12-19 批次 2：活表退役列清理 + 会话令牌加密 =====
+# 死表（user_accounts / repo_platform_tokens）不在此处理：整表 DROP 属破坏性 DDL，
+# 见 src/domains/runtime/migrations/dead_table_retirement.py（人工执行）。
+from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
+    MIGRATION as _M_SCRUB_RETIRED_SECRETS,
+)
+from src.domains.runtime.migrations.encrypt_session_repo_tokens import (
+    MIGRATION as _M_ENCRYPT_SESSION_TOKENS,
+)
+
+register_migration(**_M_SCRUB_RETIRED_SECRETS)
+register_migration(**_M_ENCRYPT_SESSION_TOKENS)
+
 
 # ===== 甲方案：可见性真源收敛到平台行 enabled，退役部署级隐藏名单 =====
 

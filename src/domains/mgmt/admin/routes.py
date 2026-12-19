@@ -1082,3 +1082,48 @@ for _obj_router in (
 
 # [架构守护 3.0 · #2644 A8] 全局凭据控制台独立子路由（循环外单次挂载）
 router.include_router(_gcred_routes.router)
+
+
+# ===== 2026-12-19：存量 webhook password 轮换（管理台入口 + CLI 契约自动派生）=====
+
+class RotateWebhookSecretsBody(BaseModel):
+    """轮换请求。默认 dry_run=true（先出清单，再显式 apply）。"""
+
+    dry_run: bool = Field(True, description="true=只出计划（不建/不删 hook、不写库）")
+    provider: str = Field("gitcode", description="平台前缀，如 gitcode / gitee / github")
+    limit: int = Field(20, description="本轮最多处理仓数（默认 20；0=不限，慎用）")
+    force: bool = Field(False, description="true=即使库内/上游已一致也重建（一般不用）")
+
+
+@router.post("/webhooks/rotate-secrets", operation_id="admin_rotate_webhook_secrets",
+             summary="Rotate stored webhook secrets to per-repo random values")
+def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
+                                 admin: dict = Depends(require_admin)):
+    """把 Gitee/GitCode 存量 hook 的 password（历史为 bot token）换成仓库级随机密钥。
+
+    顺序（每仓）：读库 → 读上游 password 比对 → 先建新 hook（随机密钥）→ 删旧 hook →
+    落库（webhook_secret + rc webhook 行）→ 审计。删除失败会回滚刚建的新 hook。
+
+    幂等：库内与上游一致 → skip；不一致或上游不可判定 → 重建（结果里 unverifiable 计数）。
+    失败只影响单个仓，可重复执行；默认 limit=20/轮（同步请求，避免 300s 超时后运维重复点）。
+    """
+    from src.domains.mgmt.user.webhook_secret_rotation import (
+        rotate_all_repo_webhook_secrets,
+    )
+
+    result = rotate_all_repo_webhook_secrets(
+        dry_run=body.dry_run, provider=body.provider,
+        limit=max(0, int(body.limit or 0)), force=bool(body.force),
+    )
+    from src.domains.mgmt.auth.audit import log_audit
+
+    log_audit("admin_webhook_secret_rotation", operator_id=admin.get("id"),
+              detail={"dry_run": body.dry_run, "provider": body.provider,
+                      "limit": body.limit, "scanned": result.get("scanned", 0),
+                      "rotated": result.get("rotated", 0),
+                      "skip_ok": result.get("skip_ok", 0),
+                      "unverifiable": result.get("unverifiable", 0),
+                      "remaining": result.get("remaining", 0),
+                      "no_token": result.get("no_token", 0),
+                      "api_error": result.get("api_error", 0)})
+    return result

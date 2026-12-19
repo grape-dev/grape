@@ -75,6 +75,30 @@ from src.kernel.session_manager import (
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+
+def _chat_local_direct_blocked(rid) -> bool:
+    """控制面本机直连引擎是否被安全策略禁用。
+
+    Issue #5294 的 ``disable_recognize_local_engine`` 此前主要约束「引擎选择/列表」，
+    但 chat 的若干 direct 分支仍可以直接执行 ``credential_id=0`` 引擎；这里在真正
+    执行 agent 之前再收一次口（集群模式下该开关默认开启）。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if not disable_recognize_local_engine():
+        return False
+    try:
+        from src.domains.runtime.engine.service import runtime_credential_id
+        return (runtime_credential_id(rid) or 0) == 0
+    except Exception:
+        return int(rid or 0) == 0
+
+
+def _raise_local_direct_disabled() -> None:
+    raise HTTPException(status_code=403, detail={
+        "code": 403,
+        "message": "本机直连引擎已禁用，请在 Agent 配置中绑定远端引擎",
+    })
+
 # PR #2865 QA round-4 REQ-D06（用户裁定 2026-12-03）：`resolve_chat_engine` 返回 None
 # 无法区分「引擎查询失败」（四档 except: continue）与「确实无引擎」两种成因，
 # 文案不再做「无可用引擎」的单因断言，两个成因都讲，避免把取数故障说成未配置。
@@ -853,6 +877,8 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
     _rid = int(cfg.get("runtime_id") or 0)
     kind = runtime_execution_kind(_rid)
+    if _chat_local_direct_blocked(_rid):
+        _raise_local_direct_disabled()
     if kind != EXEC_MODE_DIRECT:
         # M2 D5：入队 + 前端轮询任务状态（打字机效果降级）
         return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins, body.file_data)
@@ -1037,6 +1063,8 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     from src.domains.runtime.engine.service import runtime_credential_id
     if (runtime_credential_id(rid) or 0) == 0:
         kind = EXEC_MODE_DIRECT
+    if _chat_local_direct_blocked(rid):
+        _raise_local_direct_disabled()
     if kind != EXEC_MODE_DIRECT:
         # 本机直连行（credential_id=0）在 queue_remote 下无 claim 方：
         # 入队 = 永久 queued 黑洞（chat-task-blackhole-local-direct-2026-08.md）
@@ -2254,6 +2282,8 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     kind = runtime_execution_kind(rid)
     if (runtime_credential_id(rid) or 0) == 0:
         kind = EXEC_MODE_DIRECT
+    if _chat_local_direct_blocked(rid):
+        _raise_local_direct_disabled()
 
     if kind != EXEC_MODE_DIRECT:
         # 远端引擎离线兜底
@@ -2714,6 +2744,8 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
         from src.kernel.session_manager import _resolve_chat_runtime_id
         rid = _resolve_chat_runtime_id(backend_name) or 0
         kind = runtime_execution_kind(rid)
+    if _chat_local_direct_blocked(rid):
+        _raise_local_direct_disabled()
 
     # 本机直连 → 回退到 send/stream
     if kind == EXEC_MODE_DIRECT:
@@ -2805,6 +2837,8 @@ def _execute_chat_task(task_id: str):
         from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
         kind = runtime_execution_kind(rid)
         _exec_error = ""
+        if _chat_local_direct_blocked(rid):
+            _raise_local_direct_disabled()
 
         if kind == EXEC_MODE_DIRECT:
             from src.domains.runtime.engine.executor import stream_agent

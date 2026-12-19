@@ -2268,7 +2268,9 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         return [{
             "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
             "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
-            "bot_gitcode_token": r[5] or "", "gitcode_webhook_token": r[6] or "",
+            # 读侧统一解密（2026-12-19 加密回填）：这两列可能已是 N3 信封密文。
+            "bot_gitcode_token": _decode_webhook_secret(r[5] or ""),
+            "gitcode_webhook_token": _decode_webhook_secret(r[6] or ""),
             "bot_username": r[7] or "", "created_at": r[8],
             "is_join": bool(r[9]), "is_admin": bool(r[10]),
             "host_status": (r[11] or "") if len(r) > 11 else "",
@@ -2355,9 +2357,19 @@ def _rebuild_webhook_with_bot_token(repo_key: str, bot_token: str, provider: str
             # 这是 loud fail（有日志），用户可 repair_host 恢复
             return ""
     # 用 bot token 建新 webhook（凭据形态由各 provider 端口内聚）
+    # 2026-12-19：默认 random 模式下 password 用仓库级随机密钥并落库（回读确认），
+    # 不再把 bot token 当 hook password；legacy 模式才保持历史形态。
     try:
-        return str(create_provider(provider).setup_repo_webhook(
-            bot_token, owner, repo_name, _wh_url))
+        from src.domains.mgmt.user.repo_manager import new_webhook_secret
+        _secret = new_webhook_secret()
+        _new_hook_id = str(create_provider(provider).setup_repo_webhook(
+            bot_token, owner, repo_name, _wh_url, webhook_secret=_secret))
+        if _new_hook_id and _secret:
+            if not set_managed_repo_webhook_secret(repo_key, _secret, actor_user_id="rebuild"):
+                log.error(f"_rebuild_webhook_with_bot_token: persist secret readback mismatch {repo_key}")
+            else:
+                _upsert_repo_credential(None, repo_key, "webhook", _secret)
+        return _new_hook_id
     except Exception as _se:
         log.error(f"_rebuild_webhook_with_bot_token: setup new webhook FAILED for {repo_key}: {_se}")
         return ""
@@ -3702,7 +3714,11 @@ def get_webhook_verify_token(repo_key: str) -> str:
             c.execute(f"SELECT {_wt_field} FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
             row = c.fetchone()
             if row and row[0]:
-                return row[0]
+                # 2026-12-19（明文回填配套）：本列可能已是 N3 信封密文。直接返回密文会让
+                # HMAC/token 比对恒失败（该仓投递全量 403）。读侧统一经解密口：
+                # 历史明文无分隔符 → 原样返回，密文 → 解密，解不开 → 空（回落下一档）。
+                from src.domains.mgmt.public import _decrypt_repo_secret as _dec
+                return _dec(row[0]) or ""
     except Exception as e:
         log.warning(f"get_webhook_verify_token: query {_wt_field} failed: {e}")
     # 3. fallback：兼容旧数据（未迁移的仓库）

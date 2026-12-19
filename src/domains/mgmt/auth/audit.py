@@ -50,6 +50,7 @@ EVENT_TYPES = frozenset({
     "admin_signup_whitelist_deleted", # admin 删除注册白名单
     "admin_allow_signup_toggled",     # admin 切换开放注册开关
     "admin_password_changed",        # admin 修改自己的密码
+    "admin_webhook_secret_rotation",  # 2026-12-19：存量 webhook password 轮换（secret 换随机值）
     "admin_config_saved",            # admin 保存平台凭据配置
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）

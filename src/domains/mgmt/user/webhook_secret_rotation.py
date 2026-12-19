@@ -1,0 +1,461 @@
+"""存量 hook password 轮换：把「token 当 password」收敛为每仓随机密钥。
+
+背景（2026-12-19 安全修复）：
+- GitCode v5 的 hooks 列表**会把 password 明文回显**给仓库管理员（已用临时仓实测：
+  建 hook 时写入探针 password，GET 列表回读同值）；
+- 该方言**不支持原地更新**（PUT /hooks/{id} → 405），所以换 password 只能 delete+create；
+- 路径 A 历史实现把全局 bot token 直接当 password → 任何仓库管理员读一次 hook 即可
+  拿到跨仓写权限（本单已把新建路径改为随机密钥并 fail-closed，但存量 hook 仍是旧值）。
+
+本模块负责**存量收敛**：逐仓删除旧 hook、用随机密钥重建、把密钥落
+``managed_repos.webhook_secret``（信封加密）与 rc ``webhook`` 行，并回读确认。
+幂等：库内 secret 非空、不等于任何已知访问凭据、且上游回读一致才跳过；``force=True`` 重做。
+可恢复：批量逐仓 try/except，失败只记该仓状态，不阻断整批；重复执行会重试失败仓。
+
+依赖：需要一枚对目标仓有 hooks 管理权限的 token。路径 A 取全局 bot token；
+bot token 过期/无效时本函数只报 ``no_token``/``api_error``，不改任何数据。
+"""
+from __future__ import annotations
+
+import time
+
+from src.kernel.config import log
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _repo_token(repo_key: str) -> str:
+    """按统一策略链取 token（不触发 refresh 之外的副作用）。"""
+    try:
+        from src.domains.mgmt.public import create_provider_from_repo_key
+        from src.kernel.token_resolver import TokenResolver
+
+        provider = create_provider_from_repo_key(repo_key)
+        return TokenResolver(provider).get_token(repo_key) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: resolve token failed ({repo_key}): {e}")
+        return ""
+
+
+def _owner_token(repo_key: str) -> str:
+    """仓库所属用户对应平台的凭据（bot token 失效时的替代；有 admin 才建得动 hook）。
+
+    按 ``repo_key`` 的平台前缀匹配凭据 provider（gitcode / gitee 等），不再写死只找
+    gitcode。取 ``user_repos`` 里第一个持有该平台凭据的用户。找不到返回空串。
+    """
+    provider_prefix = str(repo_key).split(":", 1)[0].strip().lower()
+    if not provider_prefix:
+        return ""
+    try:
+        from src.domains.mgmt.user.db import get_credentials
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            c = db.cursor()
+            users = [r[0] for r in c.execute(
+                "SELECT user_id FROM user_repos WHERE repo_key=?", (repo_key,)).fetchall()]
+        for uid in users:
+            try:
+                creds = get_credentials(str(uid))
+            except Exception as e:  # noqa: BLE001 - 单用户凭据读失败跳过，留痕
+                log.warning(f"webhook secret rotation: owner credential read failed "
+                            f"({repo_key} user={uid}): {type(e).__name__}: {e}")
+                continue
+            for cred in creds:
+                cred_provider = str(cred.get("provider") or "").lower()
+                if not cred_provider.startswith(provider_prefix):
+                    continue
+                cfg = cred.get("config") or {}
+                tok = cfg.get("token") or cfg.get("access_token") or ""
+                if tok:
+                    return tok
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: owner token lookup failed ({repo_key}): {e}")
+    return ""
+
+
+def _upstream_hook_password(provider_name: str, token: str, owner: str, repo: str,
+                            hook_id: int, api_base: str = "") -> "str | None":
+    """GET hooks 读回某条 hook 的 password。
+
+    GitCode/Gitee v5 会明文回显 password（这也是本单的成因），可用于判定"上游到底
+    是不是库内那个值"。GitHub 不回显 secret → 返回 None 表示不可判定。
+    """
+    if provider_name not in ("gitcode", "gitee"):
+        return None
+    try:
+        from src.domains.mgmt.user import repo_manager as rm
+
+        base = (api_base or rm.API_BASE).rstrip("/")
+        hooks = rm._req("GET", f"{base}/repos/{owner}/{repo}/hooks", token)
+        for h in hooks or []:
+            if int(h.get("id") or 0) == int(hook_id or 0):
+                return str(h.get("password") or "")
+        return ""  # hook 已不存在
+    except Exception as e:  # noqa: BLE001 - 读不到 = 不可判定，按「需要重建」处理
+        log.warning(f"webhook secret rotation: read upstream hook failed "
+                    f"({provider_name}:{owner}/{repo}#{hook_id}): {type(e).__name__}: {e}")
+        return None
+
+
+def _upstream_hook_password_any(provider_name: str, tokens: list, owner: str, repo: str,
+                                hook_id: int, api_base: str = "") -> "str | None":
+    """尝试所有候选 token 读取上游 password；首个可判定结果即返回。"""
+    for tok in tokens:
+        pw = _upstream_hook_password(provider_name, tok, owner, repo, hook_id, api_base)
+        if pw is not None:
+            return pw
+    return None
+
+
+def _remove_hook(token: str, owner: str, repo: str, hook_id: int, api_base: str = "") -> bool:
+    """删除 hook；返回 True=真的删了，False=结构化 404（本就不存在）；其它失败上抛。
+
+    ``provider.remove_webhook`` 会把所有异常压成 False，调用方无法区分「已不存在」
+    与「删失败」；轮换必须用会抛错的删除原语，否则旧 hook 残留仍会被当作成功。
+    """
+    from src.domains.mgmt.user import repo_manager as rm
+
+    base = (api_base or rm.API_BASE).rstrip("/")
+    try:
+        rm.remove_webhook(token, owner, repo, int(hook_id), api_base=base)
+        return True
+    except Exception as e:  # noqa: BLE001
+        if getattr(e, "status_code", None) == 404:
+            return False
+        raise
+
+
+def _remove_hook_any(tokens: list[str], owner: str, repo: str, hook_id: int,
+                     api_base: str = "") -> bool:
+    """按候选 token 依次删 hook；只有全部 token 都抛错才算失败。
+
+    现网 ``tokens[0]`` 可能是全局 bot token，它对目标仓未必有 hooks 权限；若只拿它删除，
+    会 403 卡死整个轮换。与读上游 password / 建新 hook 一样按候选集逐个尝试。
+    任一 token 得到「删了」或结构化 404 即结束；404 表示 hook 已不存在，幂等成功。
+    """
+    last_error: Exception | None = None
+    for tok in tokens:
+        try:
+            return _remove_hook(tok, owner, repo, hook_id, api_base)
+        except Exception as e:  # noqa: BLE001 - 换下一个候选 token
+            last_error = e
+            continue
+    if last_error is not None:
+        raise last_error
+    return False
+
+
+def _stored_token_values(repo_key: str) -> list[str]:
+    """库内仍可能等同于历史 hook password 的凭据（解密后）。
+
+    旧 hook 的 password 可能是 bot token（平台列 / 全局）或 webhook 列原值。
+    ``_token_candidates`` 把它们并进候选集，避免旧 token 因已不在当前策略链里
+    而被误判成「随机密钥」并 skip。
+    """
+    values: list[str] = []
+    try:
+        from src.domains.mgmt.user.db import (
+            get_global_bot_token_for, get_platform_webhook_token,
+            get_repo_bot_token_no_global,
+        )
+        provider = str(repo_key).split(":", 1)[0]
+        for getter in (lambda: get_platform_webhook_token(repo_key),
+                       lambda: get_repo_bot_token_no_global(repo_key),
+                       lambda: get_global_bot_token_for(provider)):
+            try:
+                tok = getter() or ""
+            except Exception as e:  # noqa: BLE001 - 单个来源不可读不阻断收敛
+                log.warning(f"webhook secret rotation: read stored token failed "
+                            f"({repo_key}): {type(e).__name__}: {e}")
+                continue
+            if tok and tok not in values:
+                values.append(tok)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: stored token lookup failed "
+                    f"({repo_key}): {type(e).__name__}: {e}")
+    return values
+
+
+def _token_candidates(repo_key: str) -> list[str]:
+    """候选 token：策略链与库内凭据（去重、去空）。"""
+    out: list[str] = []
+    for tok in (_repo_token(repo_key), _owner_token(repo_key),
+                *_stored_token_values(repo_key)):
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _row(repo_key: str) -> dict:
+    from src.kernel.session_manager import db, db_lock
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'') "
+                  "FROM managed_repos WHERE repo_key=?", (repo_key,))
+        r = c.fetchone()
+        db.commit()
+    if not r:
+        return {}
+    return {"repo_key": r[0], "webhook_id": r[1] or 0, "webhook_secret": r[2] or "",
+            "webhook_url": r[3] or ""}
+
+
+def rotate_repo_webhook_secret(repo_key: str, *, dry_run: bool = True,
+                               force: bool = False) -> dict:
+    """单仓轮换。返回 ``{repo_key, action, hook_id, verified, error}``。
+
+    action ∈ {skip_ok, plan, rotated, no_hook, no_token, api_error, unsupported_platform}
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        new_webhook_secret, audit_webhook_write, get_hosting_provider_config,
+    )
+    from src.domains.mgmt.user.db import (
+        get_webhook_url, _rebuild_webhook_url_for_provider, set_managed_repo_webhook_secret,
+        _upsert_repo_credential,
+    )
+    from src.domains.mgmt.vcs import create_provider_from_repo_key
+    from src.kernel.repo_key import split_owner_repo
+
+    out = {"repo_key": repo_key, "action": "", "hook_id": 0, "verified": False, "error": ""}
+    _provider_name = str(repo_key).split(":", 1)[0]
+    out["repo_key"] = repo_key
+    if _provider_name not in ("gitcode", "gitee"):
+        # GitHub/GitLab 不回显 hook secret → 无法判定、也不存在"password 被回显"这个泄露面，
+        # 盲重建只会白白删建 hook。留在人工排查范畴。
+        out["action"] = "unsupported_platform"
+        return out
+    row = _row(repo_key)
+    if not row:
+        out["action"] = "no_hook"
+        return out
+    if not row["webhook_id"]:
+        out["action"] = "no_hook"
+        return out
+
+    tokens = _token_candidates(repo_key)
+    if not tokens:
+        out["action"] = "no_token"
+        out["error"] = "no usable token (bot token expired and no owner credential)"
+        return out
+
+    provider = create_provider_from_repo_key(repo_key)
+    _cfg = get_hosting_provider_config(str(repo_key).split(":", 1)[0]) or {}
+    owner, repo = split_owner_repo(repo_key)
+    _api_base = (getattr(getattr(provider, "_card", None), "api_base", "") or "").rstrip("/")
+    url = row["webhook_url"] or _rebuild_webhook_url_for_provider(get_webhook_url(), _provider_name)
+    if not url:
+        out["action"] = "api_error"
+        out["error"] = "webhook_url not configured"
+        return out
+
+    # 幂等判定：库内有随机密钥 **且** 上游 hook 的 password 与它一致才跳过。
+    # 只看库会漏掉「库里有值、上游还是旧 token」的错位仓（本单存量的主要形态）。
+    from src.domains.mgmt.public import repo_secret_decrypt
+    existing = repo_secret_decrypt(row["webhook_secret"]) if row["webhook_secret"] else ""
+    old_id = int(row["webhook_id"] or 0)
+    old_raw_secret = row["webhook_secret"] or ""
+
+    up = None
+    up_read = False
+
+    def _read_upstream() -> "str | None":
+        nonlocal up, up_read
+        if not up_read:
+            up = (_upstream_hook_password_any(_provider_name, tokens, owner, repo,
+                                              old_id, _api_base)
+                  if old_id else "")
+            up_read = True
+        return up
+
+    if existing and existing not in tokens and not force:
+        current = _read_upstream()
+        if current == existing:
+            out["action"] = "skip_ok"
+            out["verified"] = True
+            return out
+        # 上游不一致 → 重建；上游读不到（None）→ 同样重建（本单目的就是收敛存量，
+        # 宁可多建一次也不让"读不到"的仓永远不修），但在结果里显式标记不可判定。
+        if current is None:
+            out["unverifiable"] = True
+        out["error"] = "upstream mismatch" if current not in (None, "") else "upstream missing"
+
+    secret = new_webhook_secret()
+    out["action"] = "plan"
+    if dry_run:
+        out["hook_id"] = old_id
+        return out
+
+    old_upstream_pw = _read_upstream() if old_id else ""
+    deleted_old = False
+
+    def _restore_old_hook() -> None:
+        """删除旧 hook 后新增失败时，尽力用旧 password 恢复。"""
+        if not deleted_old:
+            return
+        pw_candidates: list[str] = []
+        for pw in (old_upstream_pw, existing, *tokens):
+            if pw and pw not in pw_candidates:
+                pw_candidates.append(pw)
+        for tok in tokens:
+            for pw in pw_candidates:
+                try:
+                    restored = provider.setup_webhook(tok, owner, repo, url, webhook_secret=pw)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f"webhook secret rotation: restore old hook failed "
+                                f"({repo_key}): {type(e).__name__}: {e}")
+                    continue
+                if restored:
+                    log.warning(f"webhook secret rotation: restored old hook for {repo_key} "
+                                f"as {restored} (old {old_id})")
+                    try:
+                        from src.kernel.session_manager import db, db_lock
+
+                        with db_lock:
+                            c = db.cursor()
+                            c.execute("UPDATE managed_repos SET webhook_id=? WHERE repo_key=?",
+                                      (str(restored), repo_key))
+                            db.commit()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning(f"webhook secret rotation: restore old hook id failed "
+                                    f"({repo_key}): {type(e).__name__}: {e}")
+                    return
+        log.warning(f"webhook secret rotation: could not restore old hook for {repo_key}")
+
+    # GitCode v5 不允许同 URL 重复建 hook（POST /hooks -> 422），只能先删旧再建新。
+    # 判据必须是"库内记录有旧 hook id"，不能拿上游 password 是否非空来决定：上游 hook
+    # 存在但 password 字段为空串时若不删旧，同 URL POST 会 422 卡死。真正的"已不存在"
+    # 由删除原语的结构化 404 幂等承接；删除鉴权也按候选 token 逐个尝试，避免 tokens[0]
+    # 对目标仓无权限时整仓永远无法收敛。
+    # 删旧失败则整仓零改动；删旧后建新失败用旧 password 尽力恢复。
+    if old_id:
+        try:
+            deleted_old = _remove_hook_any(tokens, owner, repo, old_id, _api_base)
+        except Exception as e:  # noqa: BLE001
+            out["action"] = "api_error"
+            out["error"] = f"remove old hook failed: {type(e).__name__}: {str(e)[:120]}"
+            audit_webhook_write("webhook.rebuild", {"repo_key": repo_key, "action": "error",
+                                                    "reason": "secret_rotation",
+                                                    "hook_id": old_id})
+            return out
+
+    used_token = ""
+    for tok in tokens:
+        try:
+            new_id = provider.setup_webhook(tok, owner, repo, url, webhook_secret=secret)
+        except Exception as e:  # noqa: BLE001
+            out["error"] = f"create failed: {type(e).__name__}: {str(e)[:120]}"
+            continue
+        if new_id:
+            used_token, out["hook_id"] = tok, int(new_id)
+            break
+    if not out["hook_id"]:
+        _restore_old_hook()
+        out["action"] = "api_error"
+        out["error"] = out["error"] or "no token could create hook"
+        audit_webhook_write("webhook.rebuild", {"repo_key": repo_key, "action": "error",
+                                                "reason": "secret_rotation", "hook_id": 0})
+        return out
+
+    new_id = int(out["hook_id"])
+
+    def _rollback_db() -> None:
+        try:
+            from src.kernel.session_manager import db, db_lock
+
+            with db_lock:
+                c = db.cursor()
+                c.execute(
+                    "UPDATE managed_repos SET webhook_secret=?, webhook_id=? WHERE repo_key=?",
+                    (old_raw_secret, str(old_id), repo_key))
+                db.commit()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"webhook secret rotation: rollback db failed ({repo_key}): "
+                        f"{type(e).__name__}: {e}")
+
+    def _delete_new_hook() -> None:
+        try:
+            _remove_hook(used_token, owner, repo, new_id, _api_base)
+        except Exception as e:  # noqa: BLE001 - 回滚失败必须留痕（双 hook 会双投递）
+            log.warning(f"webhook secret rotation: rollback remove failed "
+                        f"({repo_key} hook={new_id}): {type(e).__name__}: {e}")
+
+    def _fail(action_error: str) -> dict:
+        _delete_new_hook()
+        _rollback_db()
+        _restore_old_hook()
+        out["action"] = "api_error"
+        out["error"] = action_error
+        audit_webhook_write("webhook.rebuild", {"repo_key": repo_key, "action": "error",
+                                                "reason": "secret_rotation",
+                                                "hook_id": new_id})
+        return out
+
+    if not set_managed_repo_webhook_secret(repo_key, secret, actor_user_id="rotation"):
+        return _fail("persist secret failed (readback mismatch)")
+
+    try:
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE managed_repos SET webhook_id=? WHERE repo_key=?",
+                      (str(new_id), repo_key))
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        return _fail(f"persist hook id failed: {type(e).__name__}: {str(e)[:120]}")
+
+    try:
+        _upsert_repo_credential(None, repo_key, "webhook", secret)
+    except Exception as e:  # noqa: BLE001 - 主读源是 managed_repos.webhook_secret
+        log.warning(f"webhook secret rotation: persist rc webhook failed ({repo_key}): "
+                    f"{type(e).__name__}: {e}")
+
+    out["action"] = "rotated"
+    out["verified"] = True
+    out["error"] = ""
+    audit_webhook_write("webhook.rebuild", {"repo_key": repo_key, "action": "rotated",
+                                            "reason": "secret_rotation",
+                                            "hook_id": new_id})
+    log.info(f"webhook secret rotation: {repo_key} hook {old_id} -> {new_id}")
+    return out
+
+def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gitcode",
+                                    limit: int = 0, force: bool = False) -> dict:
+    """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。"""
+    from src.kernel.session_manager import db, db_lock
+
+    with db_lock:
+        c = db.cursor()
+        rows = c.execute(
+            "SELECT repo_key FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0 "
+            "ORDER BY repo_key", (f"{provider}:%",)).fetchall()
+        db.commit()
+    keys = [r[0] for r in rows]
+    if limit:
+        keys = keys[:int(limit)]
+
+    stats = {"dry_run": bool(dry_run), "provider": provider, "scanned": 0,
+             "rotated": 0, "skip_ok": 0, "no_token": 0, "api_error": 0, "no_hook": 0,
+             "unverifiable": 0, "remaining": 0, "errors": []}
+    for k in keys:
+        stats["scanned"] += 1
+        try:
+            r = rotate_repo_webhook_secret(k, dry_run=dry_run, force=force)
+        except Exception as e:  # noqa: BLE001 - 单仓失败不阻断整批
+            log.warning(f"webhook secret rotation: {k} failed: {type(e).__name__}: {e}")
+            r = {"repo_key": k, "action": "api_error", "hook_id": 0, "verified": False,
+                 "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        stats[r["action"]] = stats.get(r["action"], 0) + 1
+        if r.get("unverifiable"):
+            stats["unverifiable"] += 1
+        if r["action"] == "api_error":
+            stats["errors"].append({"repo_key": k, "error": r["error"]})
+    stats["remaining"] = max(0, len([r[0] for r in rows]) - stats["scanned"])
+    log.info(f"webhook secret rotation batch: {stats['scanned']} scanned, "
+             f"rotated={stats['rotated']} skip={stats['skip_ok']} "
+             f"no_token={stats['no_token']} api_error={stats['api_error']} dry_run={dry_run}")
+    return stats

@@ -21,6 +21,10 @@ ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
 def _clean(monkeypatch):
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
     monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delenv("GRAPE_MODE", raising=False)
+    # P1 复核：现网只有 GRAPE_ENV=prod / GRAPE_PROVIDER_MODE=remote，也必须按集群处理。
+    monkeypatch.delenv("GRAPE_ENV", raising=False)
+    monkeypatch.delenv("GRAPE_PROVIDER_MODE", raising=False)
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes")
@@ -100,6 +104,38 @@ class TestFlagParsing:
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is False
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 0}) is False
         assert es.disable_recognize_local_engine({"enabled": True}) is False
+
+
+    def test_cluster_mode_defaults_to_disabled(self, monkeypatch):
+        """多租户集群控制面 Pod 不得执行本机直连 agent（部署模式即安全缺省）。"""
+        monkeypatch.setenv("GRAPE_MODE", "cluster")
+        assert es.disable_recognize_local_engine({}) is True
+        assert es.local_engine_recognition_enabled({}) is False
+
+    def test_non_cluster_mode_keeps_recognition(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_MODE", "single")
+        assert es.disable_recognize_local_engine({}) is False
+
+    @pytest.mark.parametrize("key,value", [
+        ("GRAPE_ENV", "prod"),
+        ("GRAPE_ENV", "production"),
+        ("GRAPE_PROVIDER_MODE", "remote"),
+    ])
+    def test_production_deployment_defaults_to_disabled(self, monkeypatch, key, value):
+        """现网四主控没有 GRAPE_MODE=cluster，不能因此把本机直连放回来。"""
+        monkeypatch.setenv(key, value)
+        assert es.disable_recognize_local_engine({}) is True
+        assert es.local_engine_recognition_enabled({}) is False
+
+    def test_production_env_cannot_be_re_enabled_by_falsy_env(self, monkeypatch):
+        monkeypatch.setenv(ENV, "0")
+        monkeypatch.setenv("GRAPE_ENV", "prod")
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
+
+    def test_cluster_mode_cannot_be_re_enabled_by_falsy_env(self, monkeypatch):
+        monkeypatch.setenv(ENV, "0")
+        monkeypatch.setenv("GRAPE_MODE", "cluster")
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
 
     def test_env_overrides_config(self, monkeypatch):
         """环境变量为真即关闭，即使配置文件写 false（部署级优先）。"""

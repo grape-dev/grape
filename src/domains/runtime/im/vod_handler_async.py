@@ -57,6 +57,23 @@ def _repo_app_ids(repo_key: str) -> set:
         return set()
 
 
+def _decrypt_session_token(raw) -> str:
+    """devops_agent_session.repo_gitcode_token 读侧统一解密（明文/空串直通）。
+
+    迁移 202612190003 把存量就地加密；解不开（密钥环变更）按空串处理——调用方拿到
+    空 token 会走「运行时现取」路径，不会把密文当 token 发出去。
+    """
+    val = str(raw or "")
+    if not val:
+        return ""
+    try:
+        from src.domains.mgmt.public import repo_secret_decrypt as _dec
+
+        return _dec(val) or ""
+    except Exception:  # noqa: BLE001 - 解密失败不得阻断 VOD 会话
+        return ""
+
+
 def _get_vod_session(repo_key: str) -> dict | None:
     try:
         with db_lock:
@@ -74,7 +91,7 @@ def _get_vod_session(repo_key: str) -> dict | None:
             return {"id": row[0], "repo_key": row[1], "runtime_id": row[2] or 0, "backend": backend,
                     "skill": row[3] or "vod", "skill_id": row[4] or 0,
                     "app_ids": _repo_app_ids(repo_key),
-                    "repo_gitcode_token": row[5] or ""}
+                    "repo_gitcode_token": _decrypt_session_token(row[5])}
     except Exception:
         pass
     return None
@@ -303,7 +320,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
         runtime_id = engine_id
         if runtime_id:
-            _queue_repo_token = repo_token or ""
+            _queue_repo_token = ""  # D101（2026-12-19 补齐）：task 行 token 退役，claim 时服务端现取注入
             if _token_result.level == "user":
                 _queue_repo_token = ""
             from src.kernel.prompt_builder import resolve_task_server_env
@@ -598,7 +615,7 @@ async def process_vod_async(ctx: "BotContext", egress: "FeishuAsync", parsed: di
                         backend = brow[0]
             agent_session = {"backend": backend, "skill": session_row[2] or "vod",
                              "skill_id": session_row[3] or 0,
-                             "repo_gitcode_token": session_row[4] or ""}
+                             "repo_gitcode_token": _decrypt_session_token(session_row[4])}
 
         evt = {
             "type": "vod_signal", "repository": repo_key, "source": "vod_im",

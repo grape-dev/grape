@@ -599,21 +599,35 @@ def _flag_true(value) -> bool:
 def disable_recognize_local_engine(cfg: dict | None = None) -> bool:
     """Issue #5294 单一真源：是否关闭「本机直连引擎」（``credential_id=0`` 行）的识别。
 
-    生效顺序（前者优先，任一为真即关闭；全仓只有本函数读这两个来源）：
+    生效顺序（前者优先，任一为真即关闭；全仓只有本函数读这些来源）：
 
     1. 进程环境变量 ``GRAPE_DISABLE_LOCAL_ENGINE``（部署级，容器/进程环境注入即可）；
     2. ``configs/engine-selection.json`` 顶层 ``disable_recognize_local_engine``
-       （复用引擎域既有配置文件，不新增独立文件）。
+       （复用引擎域既有配置文件，不新增独立文件）；
+    3. 部署形态：``GRAPE_MODE=cluster``，或现网四主控已有的
+       ``GRAPE_ENV=prod`` / ``GRAPE_PROVIDER_MODE=remote``。这些形态均由远程 worker
+       承载任务，不允许控制面执行本机直连 agent；不再只认 ``GRAPE_MODE`` 一个部署
+       变量（2026-12-20 复核：现网只有后两者，单看 GRAPE_MODE 会让 P0 闸门失效）。
+       自部署单机模式若三者都未设置，维持原行为。
 
-    未设置 / ``0`` / ``false`` / ``off`` / 空 → **不关闭**，行为与现状完全一致。
-    配置文件每次调用都读（``load_engine_selection`` 无缓存），因此改配置在下一轮
-    读取即生效；本机探活/落库属周期任务，下一轮探测周期自然收敛。
+    未设置 / ``0`` / ``false`` / ``off`` / 空且不是上述集群形态 → **不关闭**，行为与原
+    本地/单机模式一致。配置文件每次调用都读（``load_engine_selection`` 无缓存），因此
+    改配置在下一轮读取即生效；本机探活/落库属周期任务，下一轮探测周期自然收敛。
     """
     if _flag_true(os.environ.get(_DISABLE_LOCAL_ENV)):
         return True
     if cfg is None:
         cfg = load_engine_selection()
-    return _flag_true((cfg or {}).get("disable_recognize_local_engine", False))
+    if _flag_true((cfg or {}).get("disable_recognize_local_engine", False)):
+        return True
+    mode = (os.environ.get("GRAPE_MODE", "") or "").strip().lower()
+    env_name = (os.environ.get("GRAPE_ENV", "") or "").strip().lower()
+    provider_mode = (os.environ.get("GRAPE_PROVIDER_MODE", "") or "").strip().lower()
+    return (
+        mode == "cluster"
+        or env_name in ("prod", "production")
+        or provider_mode == "remote"
+    )
 
 
 def local_engine_recognition_enabled(cfg: dict | None = None) -> bool:

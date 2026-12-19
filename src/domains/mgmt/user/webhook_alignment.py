@@ -471,13 +471,17 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
 
 
 def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool = True,
-                               rows_provider=None) -> dict:
+                               rows_provider=None, legacy_clear: bool = False) -> dict:
     """清掉 path A（非 owner 模式）仓的 ``webhook_secret`` 残留。
 
     Issue #5374 复审：切读后 secret 优先，path A 仓的 hook 密码其实是方言 token，
     残留 secret 会让验签落到旧随机值 → 403；而 align 只选 owner 模式、reconcile 的
     rebuild 对非 owner 直接 raise，这批仓没有任何自愈路径。这里只做「清 secret」
     （不动 hook、不重建），幂等且无网络调用。
+
+    2026-12-19（无灰度）语义变更：**路径 A 也合法持有随机密钥**（它是验签单一真源），
+    「有 secret 就是残留」的判据已被推翻 → 默认不再清理任何行（``legacy_clear=False``），
+    仅保留历史行为用于紧急排查（显式 ``legacy_clear=True``，且仍豁免迁移保护平台）。
 
     返回 ``{"total", "cleared", "skipped", "items"}``；`apply=False` 只盘点。
     """
@@ -496,6 +500,12 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
         rows = [{"repo_key": r[0]} for r in _paged_scan(
             "SELECT repo_key FROM managed_repos WHERE COALESCE(webhook_secret, '') <> ''")]
     summary = {"total": len(rows), "cleared": 0, "skipped": 0, "items": []}
+    if not legacy_clear:
+        # 新口径：path A 的随机密钥必须保留；本任务不再是自愈手段（改由轮换引擎重建）
+        summary["skipped"] = len(rows)
+        summary["items"] = [{"repo_key": str(r.get("repo_key") or ""),
+                             "action": "skip-legacy-clear-disabled"} for r in rows]
+        return summary
     for row in rows:
         repo_key = str(row.get("repo_key") or "")
         if not repo_key:

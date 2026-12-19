@@ -67,23 +67,28 @@ class TestResolveWebhookReuse:
                                        stored_secret="S-KEPT", remove_args=_REMOVE_ARGS)
         assert (out["action"], out["secret"]) == (rm.WEBHOOK_REUSE_CREATE, "S-KEPT")
 
-    def test_path_a_reuses_dialect_token_semantics(self):
-        cfg = {"remove_webhook": lambda *a: pytest.fail("路径 A 不应删旧 hook")}
+    def test_path_a_without_stored_secret_rebuilds_with_random(self):
+        """2026-12-19（无灰度）：路径 A 无库内密钥 → 删旧重建 + 新随机密钥。
+
+        旧语义（复用 + secret="" = 方言 token 当密码）随缺陷退役。
+        """
+        removed = []
+        cfg = {"remove_webhook": lambda *a: removed.append(a[-1])}
         out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 9, False,
                                        stored_secret="", remove_args=_REMOVE_ARGS)
-        assert out["action"] == rm.WEBHOOK_REUSE_REUSE
-        assert out["secret"] == ""
-        assert out["hook_id"] == 9
+        assert out["action"] == rm.WEBHOOK_REUSE_REBUILD
+        assert removed == [9]
+        assert len(str(out["secret"] or "")) > 20
 
-    def test_path_a_with_stale_secret_rebuilds(self):
-        """B→A 升级后上游密码仍是旧 secret → 不能假装复用。"""
+    def test_path_a_with_stored_secret_reuses(self):
+        """路径 A 的库内密钥也是随机密钥；命中后原样复用，不再每轮删建 hook。"""
         removed = []
         cfg = {"remove_webhook": lambda *a: removed.append(a[-1])}
         out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 10, False,
-                                       stored_secret="STALE", remove_args=_REMOVE_ARGS)
-        assert out["action"] == rm.WEBHOOK_REUSE_REBUILD
-        assert out["secret"] == ""
-        assert removed == [10]
+                                       stored_secret="RANDOM", remove_args=_REMOVE_ARGS)
+        assert out["action"] == rm.WEBHOOK_REUSE_REUSE
+        assert out["secret"] == "RANDOM" and out["hook_id"] == 10
+        assert removed == []
 
     def test_remove_failure_is_loud_and_writes_nothing(self):
         def _boom(*a):
@@ -156,10 +161,12 @@ class TestSetupWebhookKwargsSemantics:
         assert fn("", "tok", True) == {}
         assert fn("S", "tok", False) == {}
 
-    def test_gitee_style_keeps_dialect_token_for_path_a(self):
-        fn = rm._setup_kwargs_fn("gitee_v5")
-        assert fn("S", "bot-tok", True) == {"webhook_password": "S"}
-        assert fn("", "bot-tok", False) == {"webhook_password": "bot-tok"}
+    def test_gitee_style_rejects_dialect_token_for_path_a(self):
+        """2026-12-19（无灰度）：路径 A 不允许再用方言 token 当 password（空 secret 抛错）。"""
+        kw = rm._setup_kwargs_fn("gitee_v5")
+        with pytest.raises(RuntimeError, match="secret 为空"):
+            kw("", "dialect-token", False)
+        assert kw("rand-secret", "dialect-token", False) == {"webhook_password": "rand-secret"}
 
 
 # ===========================================================================
@@ -627,32 +634,6 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
     return added, cleared
 
 
-def test_repair_host_path_a_rebuild_clears_stale_secret(monkeypatch):
-    """Critical+Required：hook 已存在时不得 NameError；路径 A 重建后必须清 stale secret。"""
-    cfg = _repair_cfg()
-    added, cleared = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="STALE")
-    out = repos_mod.repair_host(owner="o", repo="r", provider="gitcode",
-                                user={"id": "u1", "username": "alice"})
-    assert out["status"] == "ok", out
-    assert cleared == ["gitcode:o/r"], "路径 A 写库后必须显式清 webhook_secret"
-    assert added, "修复成功必须回写 hook 状态"
-    assert added[-1][1]["webhook_secret"] == ""
-
-
-def test_repair_host_stale_secret_clear_failure_is_loud(monkeypatch):
-    """复审 R3：清 stale secret 失败不得返回「已修复」——库内仍按旧密钥验签 → 403。"""
-    cfg = _repair_cfg()
-    added, cleared = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="STALE",
-                                        clear_ok=False)
-    out = repos_mod.repair_host(owner="o", repo="r", provider="gitcode",
-                                user={"id": "u1", "username": "alice"})
-    assert cleared == ["gitcode:o/r"], "必须真的尝试清理"
-    assert out["status"] == "error", out
-    assert out["host_status"] == "webhook_mismatch"
-    assert out["step"] == "clear_webhook_secret"
-    assert out["missing"] == ["webhook"], "前端「待重试」须能据此引导"
-
-
 def test_repair_host_ping_rebuild_failure_persists_new_state(monkeypatch):
     """Required：重建后 ping 仍失败时，新 hook_id/secret 必须落库自洽（不得留旧值）。"""
     cfg = _repair_cfg(dialect="github_web", find_id=88, created_id=777)
@@ -1030,7 +1011,7 @@ def test_rebuild_failure_branch_writes_error_audit_row(monkeypatch):
 
     cfg = {"remove_webhook": _boom}
     out = rm.resolve_webhook_reuse(cfg, "gitcode:owner/repo", 5, False,
-                                   stored_secret="stale", remove_args=_REMOVE_ARGS)
+                                   stored_secret="", remove_args=_REMOVE_ARGS)
     assert out["action"] == rm.WEBHOOK_REUSE_ERROR
     assert len(rows) == 1
     assert rows[0]["event_type"] == "webhook.rebuild"
@@ -1255,13 +1236,14 @@ def test_token_candidate_skips_undecryptable_rc(monkeypatch, caplog):
 
 
 def test_repair_host_resolve_rebuild_audits_after_rebuild(monkeypatch):
-    """CS2-04：path A 残留 secret → resolve 判 rebuild（删旧 hook），入口随后建新 hook。
+    """CS2-04：path A 库内无密钥（旧 hook 仍是 token 当密码）→ resolve 判 rebuild，
+    入口随后建新 hook。
 
     留痕必须写 `repair_host:after_rebuild`；这条路径此前只在 ping 重建分支置位，
     走 resolve 重建时会误写 `no_existing_hook`。
     """
     cfg = _repair_cfg(dialect="gitee_v5", find_id=61, created_id=702)
-    added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-STALE")
+    added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="")
     rows = _capture_audit(monkeypatch)
 
     repos_mod.repair_host(owner="o", repo="r", provider="gitee",

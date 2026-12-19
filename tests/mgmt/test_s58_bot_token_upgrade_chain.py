@@ -221,13 +221,16 @@ def test_s58_rebuild_webhook_uses_provider_port(gitee_card):
         assert mcp.call_count == 2
         assert all(c.args == ("gitee",) for c in mcp.call_args_list)
         mock_prov.remove_webhook.assert_called_once_with("tok", "acme", "web", 11)
-        mock_prov.setup_repo_webhook.assert_called_once_with("tok", "acme", "web", "https://srv/webhook/gitee")
+        _call = mock_prov.setup_repo_webhook.call_args
+        assert _call.args == ("tok", "acme", "web", "https://srv/webhook/gitee")
+        # 2026-12-19：重建端口必须带仓库级随机密钥（禁止 token 当 password）
+        assert len(str(_call.kwargs.get("webhook_secret") or "")) > 20
     finally:
         _delete_managed_repo(rk)
 
 
 def test_s58_rebuild_webhook_gitcode_parity():
-    """gitcode：仍委托 repo_manager.setup_webhook，password=bot_token（形态不变）。"""
+    """gitcode：仍委托 repo_manager.setup_webhook，但 password=仓库级随机密钥（2026-12-19）。"""
     from src.domains.mgmt.user import db as udb
     rk = "gitcode:acme/legacy"
     _insert_managed_repo(rk, webhook_id=0)
@@ -236,14 +239,16 @@ def test_s58_rebuild_webhook_gitcode_parity():
                 patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=7) as m_setup:
             got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
         assert got == "7"
-        m_setup.assert_called_once_with("tok", "acme", "legacy", "https://srv/webhook/gitcode",
-                                         webhook_password="tok")
+        _c = m_setup.call_args
+        assert _c.args[:4] == ("tok", "acme", "legacy", "https://srv/webhook/gitcode")
+        _pw = str(_c.kwargs.get("webhook_password") or "")
+        assert len(_pw) > 20 and _pw != "tok", "hook password 必须是随机密钥，不得等于 token"
     finally:
         _delete_managed_repo(rk)
 
 
 def test_s58_rebuild_webhook_github_parity():
-    """github：仍委托 setup_github_webhook，webhook_secret=""（形态不变）。"""
+    """github：仍委托 setup_github_webhook，secret 改为随机（2026-12-19，签名投递）。"""
     from src.domains.mgmt.user import db as udb
     rk = "github:acme/gh"
     _insert_managed_repo(rk, webhook_id=0)
@@ -252,7 +257,9 @@ def test_s58_rebuild_webhook_github_parity():
                 patch("src.domains.mgmt.user.repo_manager.setup_github_webhook", return_value=8) as m_setup:
             got = udb._rebuild_webhook_with_bot_token(rk, "tok", "github")
         assert got == "8"
-        m_setup.assert_called_once_with("tok", "acme", "gh", "https://srv/webhook/github", "")
+        _c = m_setup.call_args
+        assert _c.args[:4] == ("tok", "acme", "gh", "https://srv/webhook/github")
+        assert len(str(_c.args[4] or "")) > 20, "github 也必须是随机 secret"
     finally:
         _delete_managed_repo(rk)
 

@@ -1635,8 +1635,11 @@ def setup_webhook(api_token: str, owner: str, repo: str, webhook_url: str, webho
     R20.16.1: 调用方应显式传 webhook_password（路径 A 传 bot token，路径 B 传随机密钥）。
     """
     if not webhook_password:
-        # R20.16.2: 不再 fallback 到 get_repo_token_with_refresh，用 api_token 做 password
-        webhook_password = api_token
+        # 2026-12-19（无灰度）：禁止用访问凭据充当 hook password。调用方必须显式传
+        # 仓库级随机密钥；缺失即 fail-closed（宁可不建 hook，也不写出敏感值）。
+        raise RuntimeError(
+            "setup_webhook: webhook_password 为空（禁止用访问凭据充当 hook password；"
+            "调用方须传仓库级随机密钥）")
     import time
     url = f"{api_base}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/hooks"
     body = {
@@ -1958,7 +1961,13 @@ def _setup_kwargs_fn(dialect: str):
         return {"webhook_secret": secret} if (owner_webhook and secret) else {}
 
     def _gitee_style(secret: str, wh_token: str, owner_webhook: bool) -> dict:
-        return {"webhook_password": secret if owner_webhook else wh_token}
+        # 2026-12-19（无灰度）：hook password 只能是随机密钥。空 secret 一律 fail-closed，
+        # 绝不回落 wh_token（那等于把访问凭据写进平台 hook）。
+        if not secret:
+            raise RuntimeError(
+                "_gitee_style: secret 为空（禁止用方言 token 充当 hook password；"
+                "调用方须生成仓库级随机密钥）")
+        return {"webhook_password": secret}
 
     if dialect == "github_web":
         return _github_style
@@ -2033,22 +2042,38 @@ def new_webhook_secret() -> str:
     return _secrets.token_urlsafe(32)
 
 
+# ===== 2026-12-19：hook password 与访问凭据分离（恒随机密钥，无开关）=====
+# 缺陷：gitee_v5 方言路径 A 曾把全局 bot token 当 hook password 下发；平台 hooks 列表
+# 会把 password 明文回显给仓库管理员 → 全局 bot token 直接泄露（跨仓写权限）。
+# 修法（无灰度、无回退开关）：hook password 恒为仓库级随机密钥，落 webhook_secret
+# （信封加密）与 rc webhook 行；任何访问凭据都不可能再进入平台 hook 配置。
+
+
+def resolve_hosting_webhook_secret(owner_webhook: bool, *, generate=None) -> str:
+    """托管入口统一的「本次 hook password」：恒为仓库级随机密钥。
+
+    owner_webhook 参数保留仅为调用方签名兼容（历史语义差异已消失）。
+    """
+    return (generate or new_webhook_secret)()
+
+
 def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | None,
                           owner_webhook: bool, *, stored_secret: str | None = None,
                           remove_args: tuple | None = None,
                           remove_args_provider=None, actor_user_id="") -> dict:
     """四个托管入口共用的「复用 or 删旧重建」判定（Issue #5374 B 档唯一实现）。
 
-    决策表（owner_webhook = 路径 B / `github_web` 方言，即密钥必须由平台随机生成）：
+    决策表（2026-12-19 无灰度后路径 A 也恒写仓库级随机密钥）：
 
     | 条件 | action | secret |
     |---|---|---|
-    | `existing_id` 为空 | `create` | owner：库内有则沿用，否则新生成；路径 A：空 |
-    | owner + 库内 secret 非空 | `reuse` | 库内 secret 原样（**禁止轮换**） |
-    | owner + 库内 secret 空 | `rebuild` | 新生成（旧 hook 是 token-as-secret，不可沿用） |
-    | 非 owner（路径 A）+ 库内 secret 空 | `reuse` | 空（沿用方言 token 语义） |
-    | 非 owner（路径 A）+ 库内 secret 残留 | `rebuild` | 空（B→A 升级后 VCS 侧仍是旧 secret） |
+    | `existing_id` 为空 | `create` | 库内有则沿用，否则新生成 |
+    | 库内 secret 非空 | `reuse` | 库内 secret 原样（**禁止轮换**） |
+    | 库内 secret 空 | `rebuild` | 新生成（旧 hook 是 token-as-secret，不可沿用） |
     | `remove_webhook` 失败 / 不可用 | `error` | 空，且调用方不得写 secret / token |
+
+    库内 secret 与上游错位的存量由轮换引擎（`webhook_secret_rotation`）按上游回读
+    判定并修复；host/repair 的纯复用不再每次删建 hook。
 
     参数：
       `hcfg`         平台卡派生配置（需含 `remove_webhook`，与 find/setup 同源）；
@@ -2100,19 +2125,17 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
         return out
 
     if not existing_id:
-        # 无同 URL hook → 建新。路径 A 的密钥由方言 token 承担（secret 恒空）
-        if not owner:
-            return _result(WEBHOOK_REUSE_CREATE, "", 0, "no_hook_path_a")
+        # 无同 URL hook → 建新，密钥恒为随机（2026-12-19：不再有"token 当 secret"分支）
         return _result(WEBHOOK_REUSE_CREATE, stored or new_webhook_secret(), 0, "no_hook")
 
-    if owner and stored:
-        # 库内密钥即已注册密钥：原样复用，另生成会让上游 hook 与库内值不一致
+    if stored:
+        # 库内密钥即已注册密钥：原样复用（另生成会让上游与库内错位）。
+        # 2026-12-19 无灰度后路径 A 的 secret 也是随机密钥，不能因为非 owner 就每轮重建。
         return _result(WEBHOOK_REUSE_REUSE, stored, existing_id, "stored_secret")
-    if not owner:
-        if not stored:
-            return _result(WEBHOOK_REUSE_REUSE, "", existing_id, "path_a_token")
 
-    reason = "stored_secret_missing" if owner else "path_a_stale_secret"
+    # 库内无密钥：旧 hook 的 password 是 token/旧值，只能删旧重建。
+    # 库内有密钥但与上游错位的存量由轮换引擎回读上游修复，不在本函数盲删。
+    reason = "stored_secret_missing"
     remove = cfg.get("remove_webhook")
     args = tuple(remove_args) if remove_args else None
     if args is None and callable(remove_args_provider):
@@ -2137,7 +2160,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
             f"resolve_webhook_reuse: remove old webhook failed (loud fail, no secret written) "
             f"{repo_key} hook={existing_id}: {e}")
         return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_failed")
-    return _result(WEBHOOK_REUSE_REBUILD, new_webhook_secret() if owner else "", 0, reason)
+    return _result(WEBHOOK_REUSE_REBUILD, new_webhook_secret(), 0, reason)
 
 
 _GITHUB_API_BASE = "https://api.github.com"

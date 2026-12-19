@@ -707,7 +707,8 @@ def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
         raise WebhookDialectUnresolved(f"{provider}: {e}") from e
     if owner:
         return True, new_webhook_secret()
-    return False, new_token
+    # 2026-12-19（无灰度）：路径 A 也用随机密钥；新 token 只作鉴权，不进 hook 配置。
+    return False, new_webhook_secret()
 
 
 def global_bot_token_swap(provider: str, old_token: str, new_token: str):
@@ -853,6 +854,9 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                 continue  # 删旧失败 → 不建新，保留旧状态
 
         _wh_secret_value = _swap_secret
+        # 2026-12-19：random 模式路径 A 的验签密钥也是随机值（见 _swap_webhook_secret），
+        # 落库口径与 owner 模式一致：managed_repos.webhook_secret 与 rc webhook 都写它。
+
         # Issue #5374 C1：落库为信封密文；写到上游 hook 的仍是明文（两处不可混用）
         from src.domains.mgmt.user.db import _encode_webhook_secret as _enc_ws
         _wh_secret_db = _enc_ws(_wh_secret_value)
@@ -868,18 +872,13 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
         try:
             with db_lock:
                 c = db.cursor()
-                if _owner_webhook_dialect:
-                    # owner 模式：同步落随机密钥（否则上游新 secret、库内旧值 → 403）
-                    c.execute(
-                        "UPDATE managed_repos SET webhook_id=?, bot_username=?, "
-                        "webhook_secret=? WHERE repo_key=?",
-                        (str(_new_hook_id), new_bot_username, _wh_secret_db, repo_key),
-                    )
-                else:
-                    c.execute(
-                        "UPDATE managed_repos SET webhook_id=?, bot_username=? WHERE repo_key=?",
-                        (str(_new_hook_id), new_bot_username, repo_key),
-                    )
+                # 2026-12-19：验签密钥恒为随机值（owner / 路径 A 同口径）→ 统一落库，
+                # 不再区分「owner 才写 secret」；否则上游新 secret、库内旧值 → 403。
+                c.execute(
+                    "UPDATE managed_repos SET webhook_id=?, bot_username=?, "
+                    "webhook_secret=? WHERE repo_key=?",
+                    (str(_new_hook_id), new_bot_username, _wh_secret_db, repo_key),
+                )
                 # S82/D58：凭据单写 rc（managed_repos 列已冻结）
                 # N3：value 通道加密
                 # D99：cred_type 归一 {'bot','webhook'}；两步法 UPDATE→INSERT
@@ -899,7 +898,8 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                     if _rt_gb is not None:
                         _rt_gb_ok = _rt_gb
                         _gb_val = _enc_rs(
-                            _wh_secret_value if (_owner_webhook_dialect and _ct == "webhook")
+                            _wh_secret_value
+                            if _ct == "webhook"
                             else new_token)
                         _gb_done = _xw_gb.submit_if_lib(
                             _rt_gb_ok, "runtime", "repo_credential_upsert",
@@ -913,7 +913,8 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                     # 走 owner 域原语（任意拓扑）：自有 DSN → insight 连接；单库/测试 →
                     # 进程主库。兜底 SQL 若留在本文件，三库拓扑下 mgmt 库无该表必 1146，
                     # 静默跳过整个写块（换发后凭据仍是旧 token）。
-                    _pending_creds.append((_ct, _enc_rs(new_token)))
+                    _pending_creds.append(
+                        (_ct, _enc_rs(_wh_secret_value if _ct == "webhook" else new_token)))
                 if _pending_creds:
                     # bot/webhook 两行同一事务：避免「bot 已换、webhook 仍旧」的半写状态
                     from src.domains.insight import public as _insight_cred_w

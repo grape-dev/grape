@@ -6409,6 +6409,24 @@ def update_issue_card_fields(repo_key: str, issue_number, fields: dict,
         cur = c.execute(f"UPDATE issue SET {sets} WHERE repo_key=? AND issue_number=?", params)
         return int(getattr(cur, "rowcount", 0) or 0)
 
+def _enc_session_token(value: str) -> str:
+    """devops_agent_session.repo_gitcode_token 写侧信封加密（空串直通）。
+
+    2026-12-19：该列属仓库级 bot token 缓存，落库不得明文；读侧在
+    ``im/vod_handler_async._decrypt_session_token`` 统一解密（明文行原样返回，
+    所以加密是新写入口径、存量由迁移 202612190003 回填）。
+    """
+    if not value:
+        return ""
+    try:
+        from src.domains.mgmt.public import repo_secret_encrypt as _enc
+
+        return _enc(value)
+    except Exception as e:  # noqa: BLE001 - 会话建立不被阻断，但绝不把明文落库
+        log.warning(f"_enc_session_token failed, dropping session token: {type(e).__name__}: {e}")
+        return ""
+
+
 def ensure_agent_session(session_id: str, repo_key: str, agent_type: str, runtime_id: int = 0,
                          skill: str = "", skill_id: int = 0, repo_gitcode_token: str = "",
                          status: str = "idle", enable: int = 1,
@@ -6434,7 +6452,7 @@ def ensure_agent_session(session_id: str, repo_key: str, agent_type: str, runtim
         if _uid_ready:
             c.execute(_ANY_QUERIES["devops_agent_session_insert_uid"],
                       (session_id, repo_key, agent_type, runtime_id, engine_uid or "",
-                       skill, skill_id, repo_gitcode_token or "", status, enable, subscribe_events))
+                       skill, skill_id, _enc_session_token(repo_gitcode_token), status, enable, subscribe_events))
             if uid_written is not None:
                 uid_written.append(True)
         else:
@@ -6442,7 +6460,7 @@ def ensure_agent_session(session_id: str, repo_key: str, agent_type: str, runtim
                 uid_written.append(False)
             c.execute(_ANY_QUERIES["devops_agent_session_insert"],
                       (session_id, repo_key, agent_type, runtime_id, skill, skill_id,
-                       repo_gitcode_token or "", status, enable, subscribe_events))
+                       _enc_session_token(repo_gitcode_token), status, enable, subscribe_events))
         return int(getattr(c, "rowcount", 0) or 0)
 
 def update_agent_session_fields(session_id: str, fields: dict,
@@ -6450,6 +6468,10 @@ def update_agent_session_fields(session_id: str, fields: dict,
     """按 id 更新 devops_agent_session（动态字段集；last_active_at 默认同步刷新）。"""
     if not fields:
         return 0
+    # 2026-12-19：token 列写侧加密（与 ensure_agent_session 同口径）
+    if "repo_gitcode_token" in fields:
+        fields = {**fields,
+                  "repo_gitcode_token": _enc_session_token(fields.get("repo_gitcode_token") or "")}
     sets = ", ".join(f"{k}=?" for k in fields)
     if touch_last_active:
         sets += ", last_active_at=datetime('now')"
