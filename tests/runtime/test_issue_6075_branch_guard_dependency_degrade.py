@@ -146,50 +146,9 @@ def test_repair_hints_point_to_existing_installer():
     assert os.path.isfile(os.path.join(root, bg.WORKER_INSTALL_SCRIPT_SOURCE_REL))
 
 
-# ===================== 只读降级校验 =====================
+# ===================== 依赖未装配：钩子一律阻断 =====================
 
-def test_degraded_verify_allows_fast_forward_with_task_lease(tmp_path):
-    repo, shas = _linear_history(tmp_path)
-    _write_workspace_lease(repo)
-
-    ok, why = bg._degraded_verify_allowed(
-        str(repo), [(BRANCH, shas[1], shas[0])])
-    assert ok is True, why
-
-    # 新建分支：远端无内容可覆盖，判据成立
-    ok, why = bg._degraded_verify_allowed(str(repo), [(BRANCH, shas[1], "")])
-    assert ok is True, why
-
-
-def test_degraded_verify_blocks_without_task_lease(tmp_path):
-    repo, shas = _linear_history(tmp_path)
-
-    ok, why = bg._degraded_verify_allowed(
-        str(repo), [(BRANCH, shas[1], shas[0])])
-    assert ok is False
-    assert why == "workspace_lease_invalid"
-
-
-def test_degraded_verify_blocks_when_not_fast_forward(tmp_path):
-    repo, shas = _linear_history(tmp_path, count=1)
-    _git("checkout", "-b", "side", cwd=repo)
-    (repo / "side.txt").write_text("side")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "side", cwd=repo)
-    side = _rev(repo)
-    _git("checkout", "main", cwd=repo)
-    (repo / "main.txt").write_text("main")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "main", cwd=repo)
-    main = _rev(repo)
-    _write_workspace_lease(repo)
-
-    ok, why = bg._degraded_verify_allowed(str(repo), [(BRANCH, main, side)])
-    assert ok is False
-    assert why == "not_fast_forward"
-
-
-def test_hook_allows_fast_forward_when_port_unbound_and_lease_valid(
+def test_hook_blocks_fast_forward_when_port_unbound_even_with_lease(
         tmp_path, monkeypatch, capsys):
     repo, shas = _linear_history(tmp_path)
     _write_workspace_lease(repo)

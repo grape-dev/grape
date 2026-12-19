@@ -91,16 +91,17 @@ def test_server_side_stage_failure_keeps_warning(caplog):
     assert any("No module named src.vcs" in message for message in warning_messages)
 
 
-def test_fail_open_stderr_hides_raw_reason(capsys):
-    """依赖缺失/运行异常的原始文案只进日志，stderr 只给可读中文结论。"""
-    bg._fail_open(
+def test_fail_closed_stderr_hides_raw_reason(capsys):
+    """依赖缺失/运行异常的原始文案只进日志，stderr 只给可读中文结论 + 原因码。"""
+    bg._fail_closed(
         "branch guard dependency missing: src.lock (ModuleNotFoundError: "
         "No module named 'src.lock')",
-        "分支守卫依赖缺失，推送已放行（fail-open）")
+        "分支守卫依赖缺失，推送已阻断",
+        reason_code=bg.REASON_CODE_DEPENDENCY_UNAVAILABLE)
 
     err = capsys.readouterr().err
-    assert "分支守卫依赖缺失" in err
-    assert "推送已放行" in err
+    assert "分支守卫依赖缺失" in err and "推送已阻断" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "No module named" not in err
     assert "ModuleNotFoundError" not in err
     assert "src.lock" not in err

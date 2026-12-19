@@ -127,12 +127,11 @@ def test_unbound_port_requires_readonly_degrade(monkeypatch, rec_warn):
     assert "会话内自检清单" in lease["message"]
 
 
-def test_unbound_port_hook_main_allows_with_valid_degrade(monkeypatch, capsys):
-    """钩子层 port 未绑定但只读降级校验通过 → 退出码 0（放行）并输出可区分告警。"""
+def test_unbound_port_hook_main_blocks_without_degrade(monkeypatch, capsys):
+    """钩子层 port 未绑定 → 退出码 1（阻断）并输出可区分原因码。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
-    monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: (True, ""))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
     assert bg.hook_main([REPO_KEY]) == 1

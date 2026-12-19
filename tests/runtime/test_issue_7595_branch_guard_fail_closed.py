@@ -116,9 +116,9 @@ class _FreeLock:
         return None
 
 
-def _wire_db(monkeypatch):
+def _wire_db(monkeypatch, db_obj=None):
     from src.kernel import session_manager as sm
-    conn = _mem_db()
+    conn = db_obj if db_obj is not None else _mem_db()
     monkeypatch.setattr(sm, "db", conn, raising=False)
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
     return conn
@@ -149,6 +149,8 @@ def test_hook_missing_table_is_schema_missing_blocked(monkeypatch, capsys):
     assert detail["reason_code"] == "schema-missing"
     assert detail["fail_open"] is False
     assert detail["allow_result"] == "blocked"
+    assert detail["repo_key"] == REPO_KEY
+    assert detail["head_branch"] == BRANCH
 
 
 def test_hook_readonly_lock_store_is_non_success(monkeypatch, capsys):
@@ -190,6 +192,25 @@ def test_acquire_readonly_returns_non_success_with_reason(monkeypatch):
     assert lease["reason_code"] == "lock_store_readonly"
     assert lease["degraded"] is True
     assert "跨 worker 互斥退化为本机互斥" in lease["message"]
+
+
+def test_acquire_schema_missing_returns_non_success(monkeypatch):
+    """入口② 租约 API 层：缺表 → ok=False + schema-missing（不依赖 hook 包装）。"""
+    _wire_db(monkeypatch, _MissingTableDB())
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _FreeLock())
+    audits = _audits(monkeypatch)
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t1")
+
+    assert lease["ok"] is False
+    assert lease["reason_code"] == "schema-missing"
+    assert lease["reason"] == "guard_state_unavailable"
+    assert lease["lock_key"] == bg.lease_key(REPO_KEY, BRANCH)
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["reason_code"] == "schema-missing"
+    assert detail["repo_key"] == REPO_KEY
+    assert detail["head_branch"] == BRANCH
 
 
 def test_acquire_lock_module_missing_returns_dependency_unavailable(monkeypatch):

@@ -9,19 +9,15 @@ PR 已合并后继续向 head 分支 push 无任何提示，修复静默丢失�
   （expected_remote_sha）与租约同源存 DB ``branch_guard_state`` 表，跨 worker 可见。
 - push 前置守卫：PR 已 merged/closed → fail-closed 阻断并提示新建分支/PR；
   远端 head 与租约记录不一致 → fail-closed 阻断并提示重新 fetch/rebase。
-  守卫自身查询异常 → fail-open + 告警，避免阻断正常交付。
-  守卫自身**依赖**异常（如租约 lock 模块缺失，Issue #2706）同样 fail-open：
-  租约三函数经 ``_lock_module()`` 收敛点惰性导入 ``src.kernel.lock``，缺模块/
-  初始化异常打可定位 WARNING 后按「无租约」放行，push 通道不被守卫自身缺陷阻断。
-- Issue #4218：区分「判断结果类」与「守卫自身依赖不可用（cannot-verify）」。
-  pre-push 钩子是独立 Python 进程，未走进程启动装配，``src.kernel.lock`` 抢锁经
-  ``pipeline`` 端口调用域原语时必然 ``PortNotBound``。
-- Issue #5986：cannot-verify 先尝试在钩子进程内自动补齐 kernel 端口装配并重试一次；
-  真实租约冲突/远端漂移仍 fail-closed，日志带 ``reason=branch_lease_rejected``，与依赖
-  未装配路径可区分检索。判断结果类异常（远端/PR 查询抖动、状态表缺失）保持 fail-open + 告警。
-- Issue #6075：cannot-verify 归入「依赖未装配」（错误码 ``dependency-not-assembled``）：
-  装配仍失败时先做只读降级校验（任务租约有效 + 本地 tip 为远端 tip 快进后代），通过则
-  放行，不通过才 fail-closed 并给会话内自检清单；真实校验失败用 ``verification-failed``。
+- Issue #7595：守卫自身缺陷一律 fail-closed（rc≠0 + 稳定原因码 + 审计）——查询异常/
+  状态表缺失 → ``schema-missing``，依赖缺失或 kernel port 未绑定 →
+  ``dependency-unavailable``，锁库只读 → ``lock_store_readonly``，解释器未解析 →
+  ``dependency-unavailable``。守卫无法完成校验时不得放行，stderr 同步给修复指引。
+- 租约依赖（Issue #2706 / #4218 / #5986 / #6075 沿革）：三处租约函数经
+  ``_lock_module()`` 收敛点惰性导入 ``src.kernel.lock``，导入失败返回 None，调用方据此
+  返回非成功态。pre-push 钩子是独立 Python 进程，未走进程启动装配，抢锁经
+  ``pipeline`` 端口调用域原语时必然 ``PortNotBound``；钩子进程内补齐装配后重试一次，
+  真实租约冲突/远端漂移仍 fail-closed，日志带 ``reason=branch_lease_rejected``。
 - pre-push 钩子：由 ``repogit.ensure_issue_worktree`` 安装；git 的 hooks 目录是
   仓库共享目录，因此钩子**不固化分支**，运行时从 stdin 的远程 ref 动态判定每个被推
   分支，覆盖同一仓库所有 worktree 的 Agent 手工 push。
@@ -74,8 +70,8 @@ _hook_refs_ctx: contextvars.ContextVar = contextvars.ContextVar(
 def _safe_debug(message: str) -> None:
     """写 debug 明细；日志后端异常不得影响守卫主流程（Issue #2923）。
 
-    显式返回而非 ``pass``：日志写入失败时直接返回，不改变调用方的 fail-open
-    语义，也不触发静默 except ratchet。
+    显式返回而非 ``pass``：日志写入失败时直接返回，不改变调用方的判定
+    结果，也不触发静默 except ratchet。
     """
     try:
         log.debug(message)
@@ -87,7 +83,7 @@ def _guard_stage_failed(stage: str, message: str) -> None:
     """记录单点守卫异常：钩子内降 debug，服务端 preflight 维持 warning。
 
     Issue #2923：钩子作用域（收集器在场）只保留 ``stage``，明细写 debug，最终由
-    ``hook_main`` 统一输出一条可读中文结论（``_emit_fail_open_alert``）；无收集器
+    ``hook_main`` 统一输出一条可读中文结论（``_emit_fail_open_alert``，仅在未被阻断时）；无收集器
     路径（服务端 ``preflight_push`` 等，没有统一聚合输出）仍按原有 WARNING 语义
     记录，避免服务端异常完全不可见。
     """
@@ -154,7 +150,7 @@ HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
 # repogit.issue_dir_for 的布局）。该树不得作为守卫模块稳定来源根写入 marker——
 # 回收后失效正是本 Issue 要根治的形态；仅匹配路径尾部三段，不误伤同名子目录。
 _ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
-# 钩子运行时自检依赖：缺失时 fail-open 并输出可定位告警（避免 Agent 反复盲重试）。
+# 钩子运行时自检依赖：缺失时阻断并输出可定位告警（避免 Agent 反复盲重试）。
 # Issue #2292（同 #2147）：lock 随 #2010 布局收敛到 ``src.kernel.lock``，部署树不再保证
 # 顶层 ``src/lock.py``（现存别名仅由 ``src/__init__.py`` 一跳解析）。自检必须直接校验
 # canonical 路径，否则真缺模块时自检恒通过、租约处才抛 ImportError。
@@ -165,8 +161,8 @@ HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
 # 手工 ``--no-verify`` 绕行并丢失租约/漂移校验，且每回合重复踩同一个包缺陷。
 # 指引须声明 ``--no-verify`` 仅限故障期临时使用，避免被当成日常推送方式。
 # Issue #6075：守卫错误码拆分——「依赖未装配」与「真实校验不通过」两类失败。
-# 依赖未装配（kernel port 未绑定 / branch_guard_state 无有效状态）走降级只读校验，
-# 校验通过则放行；真实校验失败（PR merged/closed、远端漂移、分支被占用）仍 fail-closed。
+# 依赖未装配（kernel port 未绑定 / branch_guard_state 无有效状态）一律阻断并给
+# 会话内自检清单；真实校验失败（PR merged/closed、远端漂移、分支被占用）同样 fail-closed。
 ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
 # Issue #6189：交付侧基线补推失败（远端缺基线且补推/解析失败）→ 显式阻断本次 push。
@@ -188,8 +184,8 @@ HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/kernel/lock.py 
                     "不可日常化使用，推送后必须尽快重装/升级 worker 包。")
 
 # Issue #4218/#5986/#6075：cannot-verify（守卫自身依赖不可用，如 kernel port 未绑定）
-# 默认自动装配重试；Issue #6075 起装配失败先走只读降级校验，显式设置该环境变量
-# （1/true/yes/on）才无条件放行（reason=guard_unverified_allowed，仅限故障期）。
+# 默认自动装配重试；装配失败一律阻断，Issue #7595 起该环境变量只出现在阻断文案里，
+# 不再提供放行通道。
 UNVERIFIED_ALLOW_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
 # 真实拒绝的 reason 常量（Issue #5986 QA 复审：避免魔法字符串；Issue #6075 保留用于
 # 真实拦截日志，与依赖未装配（dependency-not-assembled）可区分检索）。
@@ -199,33 +195,25 @@ UNVERIFIED_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/api/contr
                           f"本次未校验推送可设置 {UNVERIFIED_ALLOW_ENV}=1（分支租约/漂移校验"
                           "会失效，仅限故障期临时使用并尽快恢复）。")
 
-# ===================== Issue #4963：依赖故障原因码 / 受控降级 =====================
+# ===================== Issue #4963：依赖故障与校验失败原因码 =====================
 #
-# #4218 已把 cannot-verify 从静默 fail-open 改为默认阻断，但仍有两个缺口：
-#   1. 错误只给文本，没有可机器判定的原因码，Agent 无法区分「基础设施依赖故障」
-#      与「真实 lease 校验失败」；
-#   2. `BRANCH_GUARD_ALLOW_UNVERIFIED=1` 无条件放行，未校验分支可被放过，且放行
-#      只有一条 WARNING，缺少可追溯审计。
-# #4963 收敛为：原因码 + 可执行恢复指引 + 仅安全前提（分支名与守卫锚点一致）下
-# 受控降级，并写审计。真实校验失败（branch_locked）语义不变，仍 fail-closed。
-REASON_CODE_INFRA_PORT_UNBOUND = "guard_port_unbound"
-REASON_CODE_INFRA_DEPENDENCY = "guard_dependency_unavailable"
+# #4218 已把 cannot-verify 从静默 fail-open 改为默认阻断；#4963 补齐可机器判定的
+# 原因码 + 可执行恢复指引 + 审计；#7595 起不再保留放行开关——依赖缺失/缺表/只读
+# 一律非成功态。真实校验失败（branch_locked）语义不变，仍 fail-closed。
 REASON_CODE_LEASE_REJECTED = "guard_lease_rejected"
-REASON_CODE_DEGRADED_ALLOWED = "guard_degraded_allowed"
 REASON_CODE_PR_MERGED = "guard_pr_merged"
 REASON_CODE_PR_CLOSED = "guard_pr_closed"
 REASON_CODE_REMOTE_DRIFT = "guard_remote_drift"
 FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
-BRANCH_GUARD_DEGRADED_AUDIT_EVENT = "branch_guard_degraded_push"
 
-# ===================== Issue #7422 / #7196：fail-open 放行与锁库只读的结构化出口 =====================
+# ===================== Issue #7422 / #7196：阻断出口的结构化审计 =====================
 # 与 #7196 同一套事件名与原因码口径（PR #4080 合入后去重只留一套）：
-# - 事件 `branch_guard_fail_open`（已登记审计白名单）；
+# - 事件 `branch_guard_fail_open`（已登记审计白名单，detail.fail_open=false 表阻断）；
 # - reason_code 区分根因：schema-missing（缺表，归 #7196）、
 #   lock_store_readonly（锁库只读，本单）、dependency-unavailable、runtime-error。
-# 锁库只读时 push 仍不被守卫自身缺陷阻断，但必须显式标 DEGRADED 且写双通道
-# （stderr + 任务日志/审计），不再允许无标记 fail-open。
+# 守卫无法完成校验时推送结果为非成功态（Issue #7595），并显式标 DEGRADED + 写双通道
+# （stderr + 任务日志/审计）。
 REASON_CODE_SCHEMA_MISSING = "schema-missing"
 REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
 REASON_CODE_RUNTIME_ERROR = "runtime-error"
@@ -259,11 +247,18 @@ def _state_error_code(exc: Exception) -> str:
 
 def _audit_guard_blocked(reason_code: str, message: str,
                          exception_type: str = "", *, stage: str = "",
+                         repo_key: str = "", head_branch: str = "",
                          allow_result: str = ALLOW_RESULT_BLOCKED) -> None:
-    """守卫非成功出口审计：与放行审计同事件通道，明确 fail_open=False。"""
+    """守卫非成功出口审计：与放行审计同事件通道，明确 fail_open=False。
+
+    ``repo_key`` / ``head_branch`` 让阻断可按仓库与分支定位；不带上下文的内部
+    预检调用留空字符串。
+    """
     detail = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
+        "repo_key": repo_key,
+        "head_branch": head_branch,
         "reason_code": reason_code or REASON_CODE_RUNTIME_ERROR,
         "exception_type": str(exception_type or ""),
         "error_message": _redact_fail_open(message),
@@ -365,99 +360,6 @@ def _dependency_reason_code(port_name: str) -> str:
     return REASON_CODE_DEPENDENCY_UNAVAILABLE
 
 
-def _degraded_allow_safety(repo_key: str, head_branch: str) -> tuple[bool, str, dict]:
-    """受控降级安全前提：该分支存在守卫锚点（Issue #4963 T4）。
-
-    锚点 = ``branch_guard_state`` 中该 repo 已记录的同名 head_branch 状态 + 非空
-    expected/pending sha。``load_lease_state`` 以入参 ``head_branch`` 作 WHERE 查询，
-    返回行的 ``head_branch`` 恒等于入参，因此不存在「锚点分支名不一致」的生产状态；
-    真正的安全门是「该分支曾被守卫记录过非空 anchor sha」。没有锚点说明该分支从未
-    被守卫校验过，宁可继续 fail-closed，也不能凭环境变量放过未校验分支。
-
-    返回 ``(是否满足, 原因, 状态行)``；状态行回传给调用方复用，避免重复读库。
-    """
-    if not repo_key or not head_branch:
-        return False, "missing_target", {}
-    try:
-        state = load_lease_state(repo_key, head_branch)
-    except BranchGuardStateError as e:
-        return False, f"state_unavailable:{e.reason_code}", {"reason_code": e.reason_code}
-    if not state:
-        return False, "anchor_missing", {}
-    anchor_sha = str(state.get("expected_remote_sha")
-                     or state.get("pending_expected_sha") or "")
-    if not anchor_sha:
-        return False, "anchor_sha_missing", state
-    return True, "anchor_match", state
-
-
-def _degraded_allow_decision(repo_key: str, head_branch: str, port_name: str,
-                             *, stage: str = "acquire") -> dict:
-    """统一裁决 cannot-verify 受控降级：显式开关 + 安全前提 + 审计（Issue #4963）。
-
-    acquire 路径与钩子顶层兜底共用本函数，避免两处各写一份「安全前提判定 + 审计 +
-    文案拼接」；放行时写审计并回带状态行，调用方无需再次读库。
-
-    返回 ``{allowed, safety_reason, message, state, reason_code}``。
-    """
-    reason_code = _dependency_reason_code(port_name)
-    message = _unverified_message(port_name)
-    if not _allow_unverified_push():
-        return {"allowed": False, "safety_reason": "allow_env_unset",
-                "message": message, "state": {}, "reason_code": reason_code}
-    if not head_branch:
-        return {"allowed": False, "safety_reason": "branch_unknown",
-                "message": message, "state": {}, "reason_code": reason_code}
-    safe, safety_reason, state = _degraded_allow_safety(repo_key, head_branch)
-    if not safe:
-        message += (f"（已设置 {UNVERIFIED_ALLOW_ENV}=1，但安全前提未满足："
-                    f"{safety_reason}；该分支无守卫锚点或 anchor sha 为空，继续阻断）")
-        return {"allowed": False, "safety_reason": safety_reason,
-                "message": message, "state": state, "reason_code": reason_code}
-    _audit_degraded_allow(repo_key, head_branch, port_name, reason_code, stage=stage)
-    allowed_msg = (f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法完成校验"
-                   f"（kernel port {port_name or '?'} 未绑定），已按 "
-                   f"{UNVERIFIED_ALLOW_ENV}=1 且安全前提（{safety_reason}）"
-                   f"显式放行（受控降级）；分支互斥/漂移校验失效，"
-                   f"放行已写审计（stage={stage}）。{UNVERIFIED_REPAIR_HINT}")
-    return {"allowed": True, "safety_reason": safety_reason,
-            "message": allowed_msg, "state": state, "reason_code": reason_code}
-
-
-def _audit_degraded_allow(repo_key: str, head_branch: str, port_name: str,
-                          reason_code: str, *, stage: str = "acquire") -> None:
-    """受控降级放行审计：哈希链审计 + 任务日志双通道，失败不阻断 push。
-
-    pre-push 钩子是独立进程，mgmt 审计导入/写入可能不可用；此时至少落一条结构化
-    任务日志，保证放行事实可追溯（Issue #4963 AC3）。
-    """
-    detail = {
-        "source": "pre_push_branch_guard",
-        "repo_key": repo_key,
-        "head_branch": head_branch,
-        "port": port_name or "",
-        "reason_code": reason_code,
-        "fault_class": FAULT_CLASS_INFRA,
-        "safety_precondition": "anchor_match",
-        "stage": stage,
-        "allow_env": UNVERIFIED_ALLOW_ENV,
-    }
-    try:
-        from src.domains.mgmt import public as mgmt_public
-        mgmt_public.log_audit(
-            BRANCH_GUARD_DEGRADED_AUDIT_EVENT,
-            user_id="0", operator_id="0", detail=detail)
-    except Exception as e:
-        with contextlib.suppress(Exception):
-            log.warning(f"branch guard degraded push audit write failed "
-                        f"{repo_key}:{head_branch}: {e.__class__.__name__}: {e}")
-    try:
-        log.warning(f"branch guard degraded push allowed (audit) "
-                    f"{json.dumps(detail, ensure_ascii=False, sort_keys=True)}")
-    except Exception:
-        _safe_debug("branch guard degraded audit log write failed")
-
-
 def lease_key(repo_key: str, head_branch: str) -> str:
     """分支级租约 key（distributed_locks.lock_key 上限 128）。
 
@@ -481,7 +383,7 @@ def lease_key(repo_key: str, head_branch: str) -> str:
 def _warn_lease_fallback(exc: Exception) -> None:
     """租约降级告警（Issue #2706）：可定位（模块名 + 异常）+ 可执行修复指引。
 
-    走 stderr 与任务日志双通道（与 ``_fail_open`` 同口径）：只留裸异常时
+    走 stderr 与任务日志双通道（与 ``_fail_closed`` 同口径）：只留裸异常时
     执行者唯一出路是 ``--no-verify``，分支租约/漂移校验全部丢失。
     """
     reason = f"branch lease lock module unavailable: {LEASE_LOCK_MODULE} " \
@@ -499,13 +401,12 @@ def _warn_lease_fallback(exc: Exception) -> None:
 
 
 def _lock_module(quiet: bool = False):
-    """租约 lock 模块惰性导入 + fail-open 兜底（Issue #2706 终修收敛点，反馈 #7415）。
+    """租约 lock 模块惰性导入（Issue #2706 收敛点，反馈 #7415）。
 
     三处租约函数共享：``src.kernel.lock`` 缺失/初始化任何异常（不止
     ImportError——模块顶层 socket/secrets 初始化、别名注册链异常同样兜住）
-    都打可定位 WARNING（模块名 + 可执行修复指引）后返回 None，调用方按
-    「无租约」放行——守卫自身依赖缺陷不得阻断 push 通道（守卫文档契约：
-    守卫查询异常 → fail-open + 告警；#7415 实机复现，同类第 8 次复发）。
+    都打可定位 WARNING（模块名 + 可执行修复指引）后返回 None；调用方据 None
+    返回 ``dependency-unavailable`` 非成功态（Issue #7595：不得按「无租约」放行）。
 
     - 用 ``importlib.import_module`` 而非 import 语句：把「导入失败」收敛成
       单一可观测点；进程内 ``sys.modules`` 未命中时行为与函数内 import 一致
@@ -538,20 +439,14 @@ def _unverified_port_name(exc: Exception) -> str:
     return m.group(1) if m else ""
 
 
-def _allow_unverified_push() -> bool:
-    """是否显式允许 cannot-verify 状态下放行（Issue #4218）。"""
-    raw = (os.environ.get(UNVERIFIED_ALLOW_ENV) or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
-
-
 def _ensure_guard_ports_bound() -> bool:
     """在钩子进程内补齐 kernel port 装配（Issue #4218 根因修复）。
 
     pre-push 钩子是独立 Python 进程，未经过 ``contracts_wiring.bind_all``，抢锁经
     ``pipeline`` 端口时必然 ``PortNotBound``。装配只登记惰性 loader，不会在绑定阶段
     立即导入域栈，可在钩子进程内安全执行；命中后重试一次租约获取即可恢复守卫。
-    导入/装配失败返回 False，交由 cannot-verify 分支按降级放行处理（Issue #5986，
-    不再 fail-closed 阻断普通分支 push）。
+    导入/装配失败返回 False，调用方据此返回 ``dependency-unavailable`` 非成功态（Issue #5986，
+    不再放行普通分支 push）。
     """
     try:
         from src.api import contracts_wiring
@@ -571,82 +466,21 @@ def _ensure_guard_ports_bound() -> bool:
 WORKSPACE_LEASE_FILE = ".grape-workspace-lease.json"
 
 
-def _workspace_lease_valid(repo_dir: str) -> bool:
-    """任务租约是否仍有效（``.grape-workspace-lease.json`` 的 expires_at 未过期）。
-
-    Issue #6075：cannot-verify 时用「任务租约有效」作为降级只读校验的一半判据——
-    有活跃任务持有时才说明这是任务自身的合法快进 push。读不到/损坏/过期均返回
-    False（不能证明 → 不放行），只写 debug，不影响主流程。
-    """
-    if not repo_dir:
-        return False
-    path = os.path.join(repo_dir, WORKSPACE_LEASE_FILE)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            lease = json.load(f)
-        expires = float(lease.get("expires_at") or 0)
-        return expires > datetime.now(timezone.utc).timestamp()
-    except Exception as e:
-        _safe_debug(f"branch guard workspace lease read failed {path}: "
-                    f"{e.__class__.__name__}: {e}")
-        return False
-
-
-def _degraded_verify_ref(repo_dir: str, local_sha: str, remote_sha: str) -> bool:
-    """单个 ref 的只读降级判据：本地 tip 是远端 tip 的快进后代。
-
-    - 新建分支（``remote_sha`` 为空）：远端无内容可覆盖，不存在漂移，判据成立；
-    - 否则要求 ``git merge-base --is-ancestor remote local`` 成立（无法判定 = False）。
-    """
-    if not local_sha:
-        return False
-    if not remote_sha:
-        return True
-    return _ancestor_relation(remote_sha, local_sha, repo_dir) is True
-
-
-def _degraded_verify_allowed(repo_dir: str, refs: list) -> tuple:
-    """cannot-verify 下的只读降级校验：任务租约有效 + 全部 ref 为快进后代。
-
-    返回 ``(ok, reason)``；reason 用于会话内自检清单定位失败项
-    （``workspace_lease_invalid`` / ``not_fast_forward`` / ``no_refs``）。
-    不通过即不能证明合法 → 调用方 fail-closed。
-    """
-    if not refs:
-        return False, "no_refs"
-    if not _workspace_lease_valid(repo_dir):
-        return False, "workspace_lease_invalid"
-    for _pushed, local_sha, remote_sha in refs:
-        if not _degraded_verify_ref(repo_dir, local_sha, remote_sha):
-            return False, "not_fast_forward"
-    return True, ""
-
-
-def _degraded_allowed_message(port_name: str) -> str:
-    """依赖未装配但降级只读校验通过时的放行告警（可见、可追溯）。"""
-    return (f"[{ERR_CODE_DEPENDENCY_NOT_ASSEMBLED}] 分支守卫依赖未装配"
-            f"（kernel port {port_name or '?'} 未绑定），已按只读降级校验放行"
-            f"（任务租约有效 + 本地 tip 为远端 tip 快进后代）；"
-            f"分支互斥校验失效，{UNVERIFIED_REPAIR_HINT}")
-
-
-def _unverified_selfcheck(port_name: str, degraded_reason: str = "") -> str:
+def _unverified_selfcheck(port_name: str) -> str:
     """依赖未装配 fail-closed 时的会话内自检清单（可直接照做）。"""
-    head = ""
-    if degraded_reason:
-        head = f"只读降级校验未通过（{degraded_reason}）。\n"
-    return head + "会话内自检清单：\n" + "\n".join([
+    return "会话内自检清单：\n" + "\n".join([
         "1. 确认工作树在目标分支且改动已提交：grape git status",
         "2. 确认本地 tip 是远端 tip 的快进后代：git fetch origin <branch> && "
         "git merge-base --is-ancestor origin/<branch> HEAD（退出码 0 为快进）",
         f"3. 确认任务租约有效：{WORKSPACE_LEASE_FILE} 的 expires_at 未过期",
         f"4. 确认 kernel port 装配：重装/升级 worker（{WORKER_INSTALL_SCRIPT_SOURCE_REL} "
         "由 /api/runtime/install 下发，部署在 worker 安装根目录）",
-        f"5. 仅在故障期显式放行：{UNVERIFIED_ALLOW_ENV}=1",
+        "5. 依赖未修复前推送一律阻断；确属故障期可临时加 --no-verify（租约/漂移校验失效，"
+        "推送后须尽快补齐 worker 发行包）。",
     ])
 
 
-def _unverified_message(port_name: str, degraded_reason: str = "") -> str:
+def _unverified_message(port_name: str) -> str:
     """cannot-verify 阻断/告警文案：错误码 + 原因码 + 缺失 port 名 + 恢复指引 + 自检清单。"""
     port_txt = (f"kernel port {port_name!r} 未绑定" if port_name
                 else "守卫依赖的 kernel port 不可用（未获知具体 port 名）")
@@ -655,15 +489,13 @@ def _unverified_message(port_name: str, degraded_reason: str = "") -> str:
             f"（{port_txt}，守卫自身依赖不可用，fault_class={FAULT_CLASS_INFRA}）；"
             f"为避免在无法校验时放过不该推送的分支，本次推送默认阻断（fail-closed）。"
             f"恢复指引：{UNVERIFIED_REPAIR_HINT}"
-            f"仅在安全前提（被推分支名与分支守卫锚点一致，即 branch_guard_state 中同名"
-            f"分支存在非空 anchor sha）下，设置 {UNVERIFIED_ALLOW_ENV}=1 才会受控降级放行；"
-            f"否则即使设置也会继续阻断并记录原因，放行事实会写入审计日志。\n"
-            + _unverified_selfcheck(port_name, degraded_reason))
+            f"阻断结果已写入审计日志（fail_open=false）。\n"
+            + _unverified_selfcheck(port_name))
 
 
 def _unverified_lease(repo_key: str, head_branch: str, key: str,
                       port_name: str) -> dict:
-    """cannot-verify 下的租约返回体：依赖不可用一律非成功态（显式开关仅提示）。"""
+    """cannot-verify 下的租约返回体：依赖不可用一律非成功态。"""
     reason_code = _dependency_reason_code(port_name)
     msg = _unverified_message(port_name)
     res = _blocked_guard_result(
@@ -671,7 +503,8 @@ def _unverified_lease(repo_key: str, head_branch: str, key: str,
         code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
     res.update({"lock_key": key, "holder": None, "port": port_name,
                 "safety_precondition": ""})
-    _audit_guard_blocked(reason_code, msg, "", stage="acquire")
+    _audit_guard_blocked(reason_code, msg, "", stage="acquire",
+                         repo_key=repo_key, head_branch=head_branch)
     return res
 
 
@@ -715,48 +548,6 @@ def _load_state_fallback(repo_key: str, head_branch: str) -> dict:
         raise BranchGuardStateError(
             REASON_CODE_LOCK_STORE_READONLY,
             f"branch guard degraded state read failed {repo_key}:{head_branch}: {e}",
-            e.__class__.__name__) from e
-
-
-def _save_state_fallback(repo_key: str, head_branch: str, state: dict) -> bool:
-    module = _lock_store_module()
-    if module is None:
-        raise BranchGuardStateError(
-            REASON_CODE_DEPENDENCY_UNAVAILABLE,
-            "lock_store module unavailable for degraded guard state write", "ImportError")
-    vals = (str(state.get("expected_remote_sha") or ""),
-            int(state.get("pr_number") or 0),
-            str(state.get("base_branch") or ""),
-            state["updated_at"],
-            str(state.get("pending_expected_sha") or ""),
-            str(state.get("pending_prev_sha") or ""))
-    try:
-        with module.fallback_tx() as c:
-            exists = c.execute(
-                "SELECT 1 FROM branch_guard_state WHERE repo_key=? AND head_branch=?",
-                (repo_key, head_branch)).fetchone()
-            if exists:
-                c.execute(
-                    "UPDATE branch_guard_state SET expected_remote_sha=?, pr_number=?, "
-                    "base_branch=?, updated_at=?, pending_expected_sha=?, pending_prev_sha=? "
-                    "WHERE repo_key=? AND head_branch=?",
-                    (*vals, repo_key, head_branch))
-            else:
-                c.execute(
-                    "INSERT INTO branch_guard_state "
-                    "(repo_key, head_branch, expected_remote_sha, pr_number, base_branch, "
-                    "updated_at, pending_expected_sha, pending_prev_sha) "
-                    "VALUES (?,?,?,?,?,?,?,?)",
-                    (repo_key, head_branch, *vals))
-        return True
-    except BranchGuardStateError:
-        raise
-    except Exception as e:
-        _safe_debug(f"branch guard fallback state write failed "
-                    f"{repo_key}:{head_branch}: {e.__class__.__name__}: {e}")
-        raise BranchGuardStateError(
-            REASON_CODE_LOCK_STORE_READONLY,
-            f"branch guard degraded state write failed {repo_key}:{head_branch}: {e}",
             e.__class__.__name__) from e
 
 
@@ -968,7 +759,7 @@ def _lease_holder(task_id: str) -> str | None:
     ``renew_lock``（holder 相等即续期成功），跨实例互斥失效；拼接进程级 holder
     后才能同时满足「同任务同进程可重入」与「同任务跨实例互斥」。
 
-    lock 不可用时返回 None（无租约降级，Issue #2706 fail-open），不上抛。
+    lock 不可用时返回 None（调用方按 ``dependency-unavailable`` 非成功，Issue #2706），不上抛。
     """
     if not task_id:
         return None
@@ -1008,7 +799,8 @@ def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
         message or ("分支守卫锁库只读，推送被阻断（DEGRADED，跨 worker 互斥退化为本机互斥，"
                     "租约/漂移校验失效）；" + _lock_store_readonly_hint()))
     _audit_guard_blocked(REASON_CODE_LOCK_STORE_READONLY, fields["message"],
-                         fields.get("exception_type", ""), stage="acquire")
+                         fields.get("exception_type", ""), stage="acquire",
+                         repo_key=repo_key, head_branch=head_branch)
     return {
         "lock_key": key, "holder": holder,
         **fields,
@@ -1044,7 +836,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
         res.update({"lock_key": key, "holder": None})
         _audit_guard_blocked(REASON_CODE_DEPENDENCY_UNAVAILABLE, res["message"],
-                             "ImportError", stage="acquire")
+                             "ImportError", stage="acquire",
+                             repo_key=repo_key, head_branch=head_branch)
         return res
     holder = _lease_holder(task_id)
     # 新获取或同 holder 重入（renew）均视为成功；仅在两者都失败时判定他人持有。
@@ -1120,7 +913,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         res.update({"lock_key": key, "holder": holder or _lock._holder,
                     "expected_remote_sha": expected_remote_sha or ""})
         _audit_guard_blocked(REASON_CODE_LOCK_STORE_READONLY, res["message"],
-                             res.get("exception_type", ""), stage="acquire")
+                             res.get("exception_type", ""), stage="acquire",
+                             repo_key=repo_key, head_branch=head_branch)
         return res
     try:
         state = load_lease_state(repo_key, head_branch)
@@ -1137,7 +931,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             exception_type=e.exception_type, degraded=bool(
                 e.reason_code == REASON_CODE_LOCK_STORE_READONLY))
         res.update({"lock_key": key, "holder": holder or _lock._holder})
-        _audit_guard_blocked(e.reason_code, str(e), e.exception_type, stage="acquire")
+        _audit_guard_blocked(e.reason_code, str(e), e.exception_type, stage="acquire",
+                             repo_key=repo_key, head_branch=head_branch)
         return res
     return {"ok": True, "lock_key": key, "holder": holder or _lock._holder,
             "expected_remote_sha": state.get("expected_remote_sha", "")}
@@ -1696,7 +1491,8 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
                 REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
             _audit_guard_blocked(
                 pre.get("reason_code"), pre.get("message") or log_msg,
-                pre.get("exception_type", ""), stage="preflight")
+                pre.get("exception_type", ""), stage="preflight",
+                repo_key=repo_key, head_branch=head_branch)
         return {"ok": False, "stage": "preflight",
                 "reason": pre.get("reason", "guard_blocked"),
                 "reason_code": pre.get("reason_code", ""),
@@ -1722,7 +1518,8 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
             record_remote_sha(repo_key, head_branch, sha)
         except BranchGuardStateError as e:
             _audit_guard_blocked(e.reason_code, str(e), e.exception_type,
-                                 stage="record_state")
+                                 stage="record_state",
+                                 repo_key=repo_key, head_branch=head_branch)
             return {"ok": False, "stage": "state_write",
                     "reason": "guard_state_unavailable",
                     "reason_code": e.reason_code,
@@ -1980,27 +1777,36 @@ def _hook_root() -> str:
     return root
 
 
+def _hook_interpreter_candidates():
+    """候选解释器路径，按发现链顺序产出（与 shell 模板同序，Issue #3579 / #7595）。"""
+    explicit = os.environ.get("GRAPE_PYTHON", "").strip()
+    if explicit:
+        yield explicit
+    venv = os.environ.get("VIRTUAL_ENV", "").strip()
+    for base, prefix in ((venv, ""), (_hook_root(), ".venv")):
+        if not base:
+            continue
+        for rel in (("bin", "python3"), ("Scripts", "python.exe"),
+                    ("bin", "python"), ("Scripts", "python")):
+            yield os.path.join(base, prefix, *rel)
+    for name in ("python3", "python", "py"):
+        found = shutil.which(name)
+        if found:
+            yield found
+
+
 def _resolve_hook_interpreter() -> str:
     """钩子运行时解释器：与 shell 模板同一解析顺序（Issue #3579 / #7595）。
 
     ``$GRAPE_PYTHON`` → ``$VIRTUAL_ENV``（POSIX ``bin/`` 或 Windows ``Scripts/``）→
-    项目根 ``.venv`` → PATH ``python3`` → ``python`` → Windows ``py -3``。
+    项目根 ``.venv`` → PATH ``python3`` → ``python`` → Windows ``py``。
     全部为运行时解析、缺失自动降级，不固化绝对路径；最终权威口径以 shell 模板为准。
+
+    本函数只用于「当前环境仍能解析到解释器」的存在性判定（钩子可用性自检）；
+    Windows 的 ``py`` 是启动器，``-3`` 由 shell 模板在调用时补上。
     """
-    cand = os.environ.get("GRAPE_PYTHON", "").strip()
-    if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-        return cand
-    venv = os.environ.get("VIRTUAL_ENV", "").strip()
-    for base in ([venv] if venv else []) + [_hook_root()]:
-        for rel in (("bin", "python3"), ("Scripts", "python.exe"),
-                    ("bin", "python"), ("Scripts", "python")):
-            cand = os.path.join(base, ".venv" if base == _hook_root() else "", *rel) \
-                if base == _hook_root() else os.path.join(base, *rel)
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
-    for name in ("python3", "python", "py"):
-        cand = shutil.which(name)
-        if cand:
+    for cand in _hook_interpreter_candidates():
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return ""
 
@@ -2070,8 +1876,8 @@ def _existing_hook_usable(existing: str, repo_key: str) -> bool:
 def _hook_entry_code(root: str, module_path: str) -> str:
     """生成钩子内联 Python 代码：加载守卫模块并执行 hook_main。
 
-    Issue #2028：模块加载与 ``hook_main()`` 调用一并纳入 try/except，
-    守卫自身异常一律 fail-open（stderr 明确告警 + exit 0），真实违规仍由
+    Issue #2028 / #7595：模块加载与 ``hook_main()`` 调用一并纳入 try/except，
+    守卫自身异常一律 fail-closed（stderr 明确告警 + exit 1），真实违规仍由
     ``hook_main`` 显式 return 1 阻断。
 
     说明：``module_path`` 为显式文件路径，仅供单元测试/诊断内联生成复用；
@@ -2086,7 +1892,7 @@ def _hook_entry_code(root: str, module_path: str) -> str:
         "\ntry:\n"
         # Issue #2028 I-3：spec 构建也纳入 try——`_spec is None`（扩展名异常等）
         # 会在 module_from_spec 抛未捕获 AttributeError → 非零退出 fail-closed；
-        # 与 hook_main 统一 fail-open。
+        # 与 hook_main 统一阻断语义。
         f"    _spec = importlib.util.spec_from_file_location('grape_branch_guard', {json.dumps(module_path)}); "
         "    _m = importlib.util.module_from_spec(_spec); "
         "    _spec.loader.exec_module(_m)\n"
@@ -2116,8 +1922,8 @@ def _hook_runtime_entry_code() -> str:
        ``sys.path`` 中的 ``''``/cwd——``-c`` 模式下它们指向 worktree，会再次
        解析回同一棵树，部署安装根反而永远不可达。
     按文件路径加载时把所属树插回 ``sys.path`` 首位，保证模块自身的
-    ``src.*`` 依赖与模块来自同一棵树。解析/导入/执行任一失败都 fail-open
-    （stderr 单行告警 + exit 0），真实违规仍由 ``hook_main`` 显式返回 1 阻断。
+    ``src.*`` 依赖与模块来自同一棵树。解析/导入/执行任一失败都 fail-closed
+    （stderr 单行告警 + exit 1），真实违规仍由 ``hook_main`` 显式返回 1 阻断。
     """
     rel = _hook_module_relpath()
     return (
@@ -2178,37 +1984,6 @@ def _missing_hook_deps() -> list:
     return missing
 
 
-def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
-               *, reason_code: str = "", exc: Exception | None = None,
-               allow_result: str = "", exception_type: str = "") -> None:
-    """守卫自身异常/依赖缺失/锁库只读：放行本次 push，stderr 给可读结论 + 修复指引。
-
-    Issue #7422 / #7196：放行不再是静默事实 —— 结构化告警（``reason_code`` /
-    ``exception_type`` / 脱敏 ``error_message`` / ``fail_open=true`` / ``allow_result``）
-    同时写任务日志与审计事件 ``branch_guard_fail_open``；锁库只读走
-    ``allow_result=degraded_allowed`` 显式降级标记，stderr 带 DEGRADED 与原因码。
-
-    原始 ``reason`` 仅写日志便于定位，不原样写入 stderr（Issue #2923 AC2/AC3）；
-    Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
-    """
-    alert = _fail_open_alert(reason, reason_code=reason_code, exc=exc,
-                             allow_result=allow_result, exception_type=exception_type)
-    exc_field = (f"，exception_type={alert['exception_type']}"
-                 if alert["exception_type"] else "")
-    sys.stderr.write(
-        f"\n[branch-guard] WARNING {user_hint}"
-        f"；reason_code={alert['reason_code']}{exc_field}"
-        "；如需跳过本钩子可加 --no-verify\n")
-    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
-    try:
-        log.warning(f"branch guard fail-open "
-                    f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
-                    f"；修复指引: {HOOK_REPAIR_HINT}")
-    except Exception:
-        _safe_debug("branch guard fail-open log write failed")
-    _audit_fail_open(alert)
-
-
 def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
                  exception_type: str = "", stage: str = "") -> dict:
@@ -2249,6 +2024,8 @@ def _fail_open_alert(reason: str, *, reason_code: str = "",
     return {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
+        "repo_key": _current_guard_repo,
+        "head_branch": _current_guard_branch,
         "reason_code": code,
         "exception_type": exc_type,
         "error_message": _redact_fail_open(reason),
@@ -2481,9 +2258,10 @@ def _emit_fail_open_alert(repo_key: str, issues: list) -> None:
         return
 
 
-# Issue #4963：顶层兜底兜住「分支循环之外的 PortNotBound」时，需要知道当前被推分支
-# 才能判断受控降级安全前提。钩子是单次进程、单线程顺序执行，模块级记录即可。
+# Issue #7595：阻断审计要能定位到仓库与分支。钩子是单次进程、单线程顺序执行，
+# 模块级记录即可，不必沿每个告警函数透传参数。
 _current_guard_branch = ""
+_current_guard_repo = ""
 
 
 def _set_current_guard_branch(branch: str) -> None:
@@ -2491,24 +2269,31 @@ def _set_current_guard_branch(branch: str) -> None:
     _current_guard_branch = branch or ""
 
 
+def _set_current_guard_repo(repo_key: str) -> None:
+    global _current_guard_repo
+    _current_guard_repo = repo_key or ""
+
+
 def hook_main(argv: list | None = None) -> int:
-    """pre-push 钩子入口（fail-open 兜底）。
+    """pre-push 钩子入口（fail-closed 兜底）。
 
-    Issue #2028：守卫自身任何未预期异常（含依赖 ImportError）都不得阻断交付，
-    统一 stderr 告警 + 返回 0；真实拦截由 ``_hook_main`` 显式返回 1。
+    Issue #2028 / #7595：守卫自身任何未预期异常（含依赖 ImportError）都阻断交付，
+    统一 stderr 告警 + 返回 1；真实拦截由 ``_hook_main`` 显式返回 1，两者同为非成功态。
 
-    Issue #2890：守卫各环节的单点异常在此聚合——收集后仅输出一条结构化
-    WARNING JSON（attempts/reason/fail_open=true），不再逐条刷 WARNING。
+    Issue #2890：守卫各环节的单点异常在此聚合——未被阻断时仅输出一条结构化
+    WARNING JSON（attempts/reason），不再逐条刷 WARNING。
 
-    Issue #4963：顶层兜底的 cannot-verify 也走受控降级——仅显式 env + 分支名与
-    守卫锚点一致才放行并审计，否则 fail-closed。
+    Issue #4963：顶层兜底的 cannot-verify 只在显式开关且分支名与守卫锚点一致时提示，
+    Issue #7595 起该开关不再放行，一律 fail-closed + 审计。
     """
-    global _current_guard_branch, _lock_store_alert_emitted
+    global _current_guard_branch, _current_guard_repo, _lock_store_alert_emitted
     _current_guard_branch = ""
+    _current_guard_repo = ""
     _lock_store_alert_emitted = False
     _reset_lock_store_degraded()
     args = argv if argv is not None else sys.argv[1:]
     repo_key = args[0] if len(args) > 0 else ""
+    _set_current_guard_repo(repo_key)
     issues: list = []
     rc = 0
     token = _guard_issue_sink.set(issues)
@@ -2615,12 +2400,13 @@ def _hook_main(argv: list | None = None) -> int:
 
     不固化分支：逐条解析 stdin 的 remote ref，对本次实际被推的每个 head 分支独立
     获取租约、查 PR/漂移并在全部通过后记录 local sha。返回 0=放行；1=阻断
-    （stderr 提示 + 任务日志告警双通道）。查询异常 fail-open。
+    （stderr 提示 + 任务日志告警双通道）。守卫自身异常一律阻断（Issue #7595）。
     """
     args = argv if argv is not None else sys.argv[1:]
     repo_key = args[0] if len(args) > 0 else ""
     if not repo_key:
         return 0
+    _set_current_guard_repo(repo_key)
     try:
         data = sys.stdin.read()
     except Exception:
@@ -2668,8 +2454,7 @@ def _hook_main(argv: list | None = None) -> int:
             lease = acquire_branch_lease(
                 repo_key, pushed,
                 expected_remote_sha=_initial_expected(repo_key, pushed, remote_sha))
-            if lease.get("reason_code") in (
-                    REASON_CODE_LOCK_STORE_READONLY, REASON_CODE_DEGRADED_ALLOWED):
+            if lease.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
                 # 锁库只读/降级一律阻断：stderr + 日志 + 审计，推送结果非成功态。
                 _emit_lock_store_degraded_alert(
                     repo_key, pushed, lease.get("reason", ""),

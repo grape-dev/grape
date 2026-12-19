@@ -365,12 +365,11 @@ def test_acquire_requires_readonly_degrade_when_cannot_verify_port(monkeypatch, 
     assert "会话内自检清单" in msg
 
 
-def test_hook_main_allows_cannot_verify_port_after_degrade_verify(monkeypatch, capsys):
-    """Issue #6075：钩子层 PortNotBound 只读降级校验通过 → 放行（rc=0）并告警。"""
+def test_hook_main_blocks_cannot_verify_port(monkeypatch, capsys):
+    """Issue #6075 / #7595：钩子层 PortNotBound → 阻断（rc=1）并带原因码。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
-    monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: (True, ""))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
     assert bg.hook_main([REPO_KEY]) == 1
@@ -430,12 +429,11 @@ def test_acquire_self_heals_ports_and_retries(monkeypatch):
     assert calls, "必须尝试在钩子进程内补齐 kernel port 装配"
 
 
-def test_hook_main_degrades_port_not_bound_from_other_stage(monkeypatch, capsys):
-    """Issue #6075：顶层兜底 PortNotBound 先自动装配，再按只读降级校验放行（rc=0）。"""
+def test_hook_main_blocks_port_not_bound_from_other_stage(monkeypatch, capsys):
+    """Issue #6075 / #7595：顶层兜底 PortNotBound 先自动装配，仍不可用则阻断（rc=1）。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
-    monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: (True, ""))
     calls = []
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound",
                         lambda: calls.append(True) or False)

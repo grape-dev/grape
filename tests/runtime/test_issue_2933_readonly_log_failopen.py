@@ -117,14 +117,15 @@ def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
     assert "无法暂存" in block_lines[0] and "--no-verify" in block_lines[0]
 
 
-def test_hook_template_fail_open_warning_mentions_no_verify():
-    """_fail_open / 钩子内联异常告警都必须给 --no-verify 指引。"""
+def test_hook_template_fail_closed_warning_mentions_no_verify():
+    """_fail_closed / 钩子内联异常告警都必须给 --no-verify 指引。"""
     import io
     from unittest import mock
 
     with mock.patch.object(bg.sys, "stderr", io.StringIO()) as buf:
-        bg._fail_open("boom")
+        bg._fail_closed("boom", "分支守卫降级不可用，推送已阻断")
     assert "--no-verify" in buf.getvalue()
+    assert "BLOCKED" in buf.getvalue()
 
     code = bg._hook_entry_code(str(ROOT), os.path.join(ROOT, "no_such_module.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
