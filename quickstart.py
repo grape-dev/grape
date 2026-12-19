@@ -23,11 +23,13 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 VENV = HERE / ".venv"
@@ -196,6 +198,43 @@ def ensure_venv() -> Path:
     return venv_python()
 
 
+def metadata_digest(base: Path, paths: list[Path]) -> str:
+    # 目录时间无法反映已有文件的原地修改。
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            digest.update(path.relative_to(base).as_posix().encode() + b"\0")
+            digest.update(f"{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}\n".encode())
+    return digest.hexdigest()
+
+
+def package_metadata() -> str:
+    roots = [VENV / "Lib/site-packages"] if IS_WIN else (VENV / "lib").glob("python*/site-packages")
+    paths = [VENV / "pyvenv.cfg"]
+    for root in roots:
+        paths.extend(root.glob("*.dist-info/METADATA"))
+        paths.extend(root.glob("*.egg-info/PKG-INFO"))
+    return metadata_digest(VENV, paths)
+
+
+def cache_matches(stamp: Path, metadata: str, content: Callable[[], str]) -> bool:
+    if not stamp.exists():
+        return False
+    previous, _, digest = stamp.read_text().partition(":")
+    if not digest:
+        return False
+    if metadata == previous:
+        return True
+    if content() != digest:
+        return False
+    stamp.write_text(f"{metadata}:{digest}")
+    return True
+
+
 def install_deps(vp: Path, mirror: bool) -> None:
     step("安装依赖")
     req = HERE / "requirements.txt"
@@ -203,15 +242,17 @@ def install_deps(vp: Path, mirror: bool) -> None:
         die("当前目录不是 grape 仓库根目录（缺 requirements.txt）。请把 quickstart.py 放到已 clone 的 grape 仓库根目录后再执行。")
     stamp = VENV / ".grape-requirements"
 
+    requirements = hashlib.sha256(req.read_bytes()).hexdigest()
+
     def environment_state() -> str:
         packages = subprocess.check_output([
             str(vp), "-c",
             "from importlib.metadata import distributions; "
             "print(sorted((d.name, d.version) for d in distributions() if d.name))",
         ], cwd=HERE)
-        return hashlib.sha256(req.read_bytes() + b"\0" + packages).hexdigest()
+        return requirements + hashlib.sha256(packages).hexdigest()
 
-    if stamp.exists() and stamp.read_text() == environment_state():
+    if cache_matches(stamp, requirements + package_metadata(), environment_state):
         ok("Python 依赖已就绪")
         return
     args = [str(vp), "-m", "pip", "install", "-r", str(req)]
@@ -221,7 +262,7 @@ def install_deps(vp: Path, mirror: bool) -> None:
     r = subprocess.run(args, cwd=HERE)
     if r.returncode != 0:
         die(f"依赖安装失败。手动排障：{' '.join(args)}（国内网络可加 --mirror）")
-    stamp.write_text(environment_state())
+    stamp.write_text(f"{requirements}{package_metadata()}:{environment_state()}")
     ok("requirements.txt 安装完成")
 
 
@@ -234,18 +275,17 @@ def fingerprint_files(base: Path, paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
-def frontend_fingerprint(frontend: Path, lock: str) -> str:
+def frontend_inputs(frontend: Path) -> list[Path]:
     app = frontend / "app"
     inputs = [app / "vite.config.js", app / "index.html", app / "browser-baseline.json"]
     for root in (app / "src", app / "public", app / "scripts", frontend / "shell/js"):
         inputs.extend(root.rglob("*"))
-    return lock + fingerprint_files(frontend, inputs)
+    return inputs
 
 
-def output_fingerprint(frontend: Path) -> str:
+def frontend_outputs(frontend: Path) -> list[Path]:
     # Vite 拆出的共享模块也会影响登录页，入口文件存在不足以证明构建完整。
-    files = [p for folder in ("static-dist", "shell-dist") for p in (frontend / folder).rglob("*")]
-    return fingerprint_files(frontend, files)
+    return [p for folder in ("static-dist", "shell-dist") for p in (frontend / folder).rglob("*")]
 
 
 def ensure_npm_toolchain() -> str:
@@ -293,13 +333,17 @@ def prepare_frontend(no_install: bool) -> None:
     app = frontend / "app"
     manifests = [app / "package.json", app / "package-lock.json"]
     lock = fingerprint_files(app, manifests)
-    source = frontend_fingerprint(frontend, lock)
+    inputs = frontend_inputs(frontend)
+    key = lock + metadata_digest(frontend, inputs)
     stamp = VENV / ".grape-frontend"
-    if stamp.exists():
-        cached = stamp.read_text()
-        if cached.startswith(source) and cached == source + output_fingerprint(frontend):
-            ok("前端资源已就绪")
-            return
+    outputs = frontend_outputs(frontend)
+
+    def build_content() -> str:
+        return lock + fingerprint_files(frontend, inputs) + fingerprint_files(frontend, outputs)
+
+    if cache_matches(stamp, key + metadata_digest(frontend, outputs), build_content):
+        ok("前端资源已就绪")
+        return
 
     step("构建前端")
     npm = ensure_npm_toolchain()
@@ -308,7 +352,8 @@ def prepare_frontend(no_install: bool) -> None:
     if subprocess.run([npm, "run", "build"], cwd=app).returncode:
         die(f"前端构建失败：在 {app} 执行 npm run build")
     verify_build_outputs(frontend)
-    stamp.write_text(source + output_fingerprint(frontend))
+    outputs = frontend_outputs(frontend)
+    stamp.write_text(f"{key}{metadata_digest(frontend, outputs)}:{build_content()}")
 
 
 def prepare_files() -> None:

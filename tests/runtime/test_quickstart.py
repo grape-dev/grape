@@ -1,6 +1,6 @@
 import io
 import subprocess
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -38,6 +38,11 @@ def test_frontend_cache_tracks_sources_dependencies_and_chunks(tmp_path, monkeyp
 
     monkeypatch.setattr(qs.subprocess, "run", run)
     qs.prepare_frontend(False)
+    with patch.object(qs, "fingerprint_files", wraps=qs.fingerprint_files) as hashes:
+        qs.prepare_frontend(True)
+        assert [call.args[0] for call in hashes.call_args_list] == [app]
+    chunk.replace(tmp_path / "original.js")
+    chunk.write_text("built")
     qs.prepare_frontend(True)
     assert calls == ["ci", "run"]
     chunk.write_text("stale")
@@ -51,6 +56,29 @@ def test_frontend_cache_tracks_sources_dependencies_and_chunks(tmp_path, monkeyp
         qs.prepare_frontend(True)
     qs.prepare_frontend(False)
     assert calls[-2:] == ["ci", "run"]
+
+
+def test_dependency_cache_detects_removed_package(tmp_path, monkeypatch):
+    monkeypatch.setattr(qs, "HERE", tmp_path)
+    monkeypatch.setattr(qs, "VENV", tmp_path)
+    (tmp_path / "requirements.txt").write_text("sample")
+    site = "Lib/site-packages" if qs.IS_WIN else "lib/python3.11/site-packages"
+    metadata = tmp_path / site / "sample.dist-info/METADATA"
+    metadata.parent.mkdir(parents=True)
+
+    def install(args, cwd):
+        metadata.write_text("Name: sample")
+        return subprocess.CompletedProcess(args, 0)
+
+    with patch.object(qs.subprocess, "run", side_effect=install) as pip, patch.object(
+        qs.subprocess, "check_output", side_effect=[b"sample", b"", b"sample"]
+    ) as packages:
+        qs.install_deps(qs.venv_python(), False)
+        qs.install_deps(qs.venv_python(), False)
+        assert packages.call_count == pip.call_count == 1
+        metadata.unlink()
+        qs.install_deps(qs.venv_python(), False)
+        assert pip.call_count == 2
 
 
 def test_wait_health_requires_both_services_and_live_process(monkeypatch):
