@@ -2683,7 +2683,7 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: var(--s-3);
 }
 .org__form--create {
-  gap: 24px;
+  gap: 14px;
 }
 .org__form-row {
   display: flex;
@@ -3613,30 +3613,50 @@ if (props.initialCreate && !props.initialDetailId) {
      scoped 选择器命中不了，只能放在非 scoped 块里；所有选择器都挂在 .org__form--create
      或 .org-create__btn 之下，不会落到页面其他表单。 -->
 <style>
+/* 创建组织弹窗外壳：内边距与表单的紧凑尺度对齐，只命中内含创建表单的 lg 弹窗。 */
+.a-modal.a-modal--lg:has(.org__form--create) {
+  border-radius: 14px;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
+  padding: 16px 20px;
+  border-bottom-color: #ececee;
+  color: #1d1d1f;
+  font-size: 15px;
+  font-weight: 700;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
+  padding: 18px 20px;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer {
+  margin-top: 0;
+  padding: 14px 20px;
+  border-top-color: #ececee;
+  gap: 8px;
+}
+
 .org__form--create .a-field {
-  gap: 10px;
+  gap: 5px;
 }
 .org__form--create .a-field > .a-field__label {
-  color: #3a3a3c;
-  font-size: 15px;
+  color: #6e6e73;
+  font-size: 12px;
   font-weight: 600;
 }
 .org__form--create .a-field .a-input {
   box-sizing: border-box;
   width: 100%;
-  height: 52px;
-  padding: 0 15px;
-  border: 1px solid #e3e3e7;
-  border-radius: 12px;
+  padding: 9px 11px;
+  border: 1px solid #ececee;
+  border-radius: 8px;
   background: #fff;
   color: #1d1d1f;
-  font-size: 15px;
+  font-size: 13px;
 }
 .org__form--create .a-field .a-input::placeholder {
-  color: #8e8e93;
+  color: #86868b;
 }
 .org__form--create .a-field .a-input:focus {
-  border-color: var(--c-accent);
+  border-color: #0071e3;
   box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
 }
 .org__form--create .a-field .a-input--invalid {
@@ -3645,100 +3665,99 @@ if (props.initialCreate && !props.initialDetailId) {
 
 /* 组织仓库区块：与上方字段同一套标签 / 控件尺度。 */
 .org__form--create .repo-create {
-  gap: 24px;
-  padding-top: 24px;
+  gap: 14px;
+  padding-top: 14px;
   border-top-color: #ececee;
 }
 .org__form--create .repo-create__title {
   color: #1d1d1f;
-  font-size: 17px;
+  font-size: 14px;
   font-weight: 700;
 }
 .org__form--create .repo-create__sub {
-  font-size: 13px;
-  color: #8e8e93;
+  font-size: 12px;
+  color: #86868b;
 }
 .org__form--create .repo-create__field {
-  gap: 10px;
+  gap: 5px;
 }
 .org__form--create .repo-create__field > label {
-  color: #3a3a3c;
-  font-size: 15px;
+  color: #6e6e73;
+  font-size: 12px;
   font-weight: 600;
 }
 .org__form--create .repo-create__hint {
-  font-size: 13px;
-  color: #8e8e93;
+  font-size: 11px;
+  color: #86868b;
 }
 .org__form--create .repo-create__hint--warn {
   color: var(--c-warn, var(--c-text-3));
 }
 .org__form--create .repo-create__empty {
-  padding: 14px 16px;
+  padding: 12px;
   border-color: #e3e3e7;
-  border-radius: 12px;
-  color: #8e8e93;
-  font-size: 14px;
+  border-radius: 8px;
+  color: #86868b;
+  font-size: 12px;
 }
 .org__form--create .repo-plat,
 .org__form--create .repo-vis__opt {
-  padding: 14px 16px;
+  padding: 9px 11px;
   border-color: #e3e3e7;
-  border-radius: 12px;
+  border-radius: 8px;
   background: #fff;
-  font-size: 15px;
+  font-size: 13px;
 }
 .org__form--create .repo-plat--active,
 .org__form--create .repo-vis__opt--active {
-  border-color: var(--c-accent);
-  box-shadow: inset 0 0 0 1px var(--c-accent);
+  border-color: #0071e3;
+  box-shadow: inset 0 0 0 1px #0071e3;
 }
 .org__form--create .repo-plat__acct,
 .org__form--create .repo-plat__off {
-  font-size: 13px;
+  font-size: 12px;
 }
 .org__form--create .repo-vis__txt b {
   color: #1d1d1f;
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 600;
 }
 .org__form--create .repo-vis__txt em {
-  font-size: 13px;
-  color: #8e8e93;
+  font-size: 12px;
+  color: #86868b;
 }
 .org__form--create .repo-create .repo-name__input {
   box-sizing: border-box;
   width: 100%;
-  height: 52px;
-  padding: 0 15px;
-  border-color: #e3e3e7;
-  border-radius: 12px;
+  padding: 9px 11px;
+  border-color: #ececee;
+  border-radius: 8px;
   background: #fff;
   color: #1d1d1f;
-  font-size: 15px;
+  font-size: 13px;
 }
 .org__form--create .repo-create .repo-name__input:focus {
-  border-color: var(--c-accent);
+  border-color: #0071e3;
   box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
 }
 /* 路径行含所有者下拉提示，用最小高度而非固定高度，避免提示换行时被裁。 */
 .org__form--create .repo-create .repo-path {
-  min-height: 52px;
-  padding: 0 15px;
-  border-color: #e3e3e7;
-  border-radius: 12px;
+  min-height: 0;
+  padding: 4px 8px;
+  border-color: #ececee;
+  border-radius: 8px;
   background: #fff;
-  gap: 8px;
+  gap: 6px;
 }
 .org__form--create .repo-create .repo-path__owner,
 .org__form--create .repo-create .repo-path__input,
 .org__form--create .repo-create .repo-path__fixed {
   color: #1d1d1f;
-  font-size: 15px;
+  font-size: 13px;
 }
 .org__form--create .repo-create .repo-path__avatar {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
 }
 
 </style>
