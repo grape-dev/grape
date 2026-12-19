@@ -133,8 +133,11 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 错误码拆分 dependency-not-assembled / verification-failed；恢复指引指向真实入口。
 # 2028-12（Issue #7595）：守卫自身异常/缺依赖/无解释器/只读/缺表一律 fail-closed
 # 并带 reason_code；解释器链补 python 与 Windows py -3；临时目录按
-# TMPDIR/TEMP/TMP 取并在 MSYS/Cygwin 经 cygpath 转原生路径。模板语义变化必须递增版本号。
-HOOK_TEMPLATE_VERSION = "2028-12"
+# TMPDIR/TEMP/TMP 取。模板语义变化必须递增版本号。
+# 2028-13（Issue #7595 复审）：临时目录只交给 shell（mktemp/重定向/rm，stdin 由 shell
+# 打开后交给解释器），MSYS/Cygwin 下经 cygpath -u 转 POSIX——原生的 C:\ 形式只对
+# 原生程序有意义，shell 内置重定向/文件操作口径未经验证。
+HOOK_TEMPLATE_VERSION = "2028-13"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 # Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
@@ -2246,12 +2249,13 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             f"# hook-module-rel: {_hook_module_relpath()}",
             f"# hook-module-root: {module_root}",
             f"# hook-repo-key: {repo_key}",
-            # Issue #7595：临时目录按 TMPDIR→TEMP→TMP→TASK_TMPDIR 解析，MSYS/Cygwin
-                        # 下经 cygpath -w 转原生路径，避免把 /tmp 交给原生 python3 读不到；
-                        # 暂存失败属守卫依赖不可用，阻断本次 push 并带 reason_code。
+            # Issue #7595：临时目录按 TMPDIR→TEMP→TMP→TASK_TMPDIR 解析。这个文件只由
+                        # shell 使用（mktemp / 重定向 / rm，stdin 由 shell 打开后交给解释器），
+                        # 故一律 POSIX：MSYS/Cygwin 下 TMPDIR/TEMP 常是原生 C:\ 形式，经
+                        # cygpath -u 转回；暂存失败属守卫依赖不可用，阻断本次 push 并带 reason_code。
                         'TMP_BASE="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}"',
                         'case "$(uname -s 2>/dev/null || true)" in *MINGW*|*MSYS*|*CYGWIN*)',
-                        '    if command -v cygpath >/dev/null 2>&1; then TMP_BASE="$(cygpath -w "$TMP_BASE" 2>/dev/null || echo "$TMP_BASE")"; fi ;;',
+                        '    if command -v cygpath >/dev/null 2>&1; then TMP_BASE="$(cygpath -u "$TMP_BASE" 2>/dev/null || echo "$TMP_BASE")"; fi ;;',
                         'esac',
                         'STDIN_TMP="$(mktemp "$TMP_BASE/grape-pre-push.XXXXXX" 2>/dev/null)" || STDIN_TMP=""',
                         'if [ -z "$STDIN_TMP" ]; then STDIN_TMP="$TMP_BASE/grape-pre-push.$$"; fi',

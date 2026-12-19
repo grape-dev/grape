@@ -50,7 +50,7 @@ if [ -n "$OUT" ]; then
     _msg=$(echo "$line" | sed 's/^[^:]*:[0-9]*:[0-9]*: *//' | cut -c1-44)
     _tmp=$(mktemp "$TMP_BASE/guard_base_XXXXXX.py")
     git show "origin/weekly-13:$_f" 2>/dev/null > "$_tmp"
-    _cnt=$("$PY" -m pyflakes "$_tmp" 2>&1 | grep -c "$_msg" || true)
+    _cnt=$("$PY" -m pyflakes "$(_py_path "$_tmp")" 2>&1 | grep -c "$_msg" || true)
     rm -f "$_tmp"
     [ "$_cnt" -eq 0 ] && NEWONLY="$NEWONLY
 $line"

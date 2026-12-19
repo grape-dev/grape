@@ -36,8 +36,8 @@ def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
     assert "GRAPE_GUARD_PY" in lib
     assert "VIRTUAL_ENV/Scripts/python.exe" in lib
     assert "py -3" in lib and "sys.executable" in lib
-    assert "cygpath -w" in lib
-    assert "tempfile.mkdtemp" in lib
+    assert "cygpath -u" in lib and "cygpath -w" in lib
+    assert "_shell_path" in lib and "_py_path" in lib
     assert "_json_string" in lib and "_json_body" in lib
 
     for name in ("pre_push_review.sh", "pre_commit_guard.sh"):
@@ -153,6 +153,30 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
     assert r.stdout.strip() == "crlf-ok"
 
 
+def test_guard_temp_dir_stays_posix_under_msys(tmp_path):
+    """MSYS 下临时目录只交给 shell：必须转回 POSIX，原生 ``C:\\`` 只用于解释器参数。"""
+    text = GUARD_ENV.read_text(encoding="utf-8")
+    fns = (_extract_function(text, "_shell_path") + "\n"
+           + _extract_function(text, "_py_path"))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "uname").write_text("#!/bin/sh\necho MINGW64_NT-10.0\n", encoding="utf-8")
+    (bindir / "cygpath").write_text(
+        '#!/bin/sh\ncase "$1" in\n  -u) printf "/c/tmp\\n" ;;\n  -w) printf "C:\\\\tmp\\n" ;;\nesac\n',
+        encoding="utf-8")
+    for name in ("uname", "cygpath"):
+        (bindir / name).chmod(0o755)
+
+    script = fns + """
+printf '%s|%s' "$(_shell_path C:/tmp)" "$(_py_path /c/tmp)"
+"""
+    r = subprocess.run(
+        ["/bin/bash", "-c", script], text=True, capture_output=True,
+        env={"PATH": str(bindir), "HOME": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "/c/tmp|C:\tmp"
+
+
 def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):
     from src.domains.runtime.engine import branch_guard as bg
 
@@ -165,7 +189,7 @@ def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):
     assert bg.install_pre_push_hook(str(repo), "gitcode:owner/repo") is True
     hook = (repo / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
     assert "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}" in hook
-    assert "cygpath -w" in hook
+    assert "cygpath -u" in hook
     assert "Scripts/python.exe" in hook
     assert "command -v python3" in hook
     assert "command -v python" in hook

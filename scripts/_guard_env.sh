@@ -43,23 +43,28 @@ PY="$(_pick_py || true)"
   exit 1
 }
 
-# 原生临时目录：MSYS/Cygwin 下经 cygpath -w 转原生路径，或回落 Python tempfile.mkdtemp()。
-_native_tmp() {
-  _base="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-}}}}"
-  if [ -z "$_base" ]; then
-    "$PY" -c 'import tempfile; print(tempfile.mkdtemp(prefix="grape-guard-"))'
-    return 0
-  fi
+# 临时目录：bash 与（可能原生的）解释器口径不同，故分两条。临时目录本身只交给
+# shell（mktemp/重定向/rm/diff），一律 POSIX——MSYS/Cygwin 下 TMPDIR/TEMP 常是原生
+# `C:\...` 形式，经 cygpath -u 转回；仅当把路径作为参数交给解释器时才用 _py_path。
+_shell_path() {
   case "$(uname -s 2>/dev/null || true)" in
     *MINGW*|*MSYS*|*CYGWIN*)
-      if command -v cygpath >/dev/null 2>&1; then cygpath -w "$_base"; return 0; fi ;;
+      if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"; return 0; fi ;;
   esac
-  printf '%s' "$_base"
+  printf '%s' "$1"
 }
 
-TMP_BASE="$(_native_tmp)"
-mkdir -p "$TMP_BASE" 2>/dev/null \
-  || TMP_BASE="$("$PY" -c 'import tempfile;print(tempfile.mkdtemp(prefix="grape-guard-"))')"
+# 交给解释器的路径转原生形式（POSIX 临时文件在 MSYS 下原生 python 读不到）。
+_py_path() {
+  case "$(uname -s 2>/dev/null || true)" in
+    *MINGW*|*MSYS*|*CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; return 0; fi ;;
+  esac
+  printf '%s' "$1"
+}
+
+TMP_BASE="$(_shell_path "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}")"
+mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
 
 # jq 替代配方（jq 仅可选快路径；无 jq 时用 Python 标准输入 → json.dump 标准输出）：
 #   printf '%s' "$payload" | _json_string   # 输出 JSON 字符串体
