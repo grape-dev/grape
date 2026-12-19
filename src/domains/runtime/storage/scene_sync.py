@@ -121,7 +121,7 @@ def _resolve_scene_category(scene_data: dict, miss_sink: dict | None = None,
 
 
 def _resolve_scene_category_id(scene_data: dict, miss_sink: dict | None = None,
-                               scene_name: str = "") -> int:
+                               scene_name: str = "", *, classified: bool = False) -> int:
     from src.kernel.category import scene_category_slug_values  # noqa: PLC0415
 
     info = scene_data if isinstance(scene_data, dict) else {}
@@ -135,7 +135,7 @@ def _resolve_scene_category_id(scene_data: dict, miss_sink: dict | None = None,
         if hit:
             category_id = hit
 
-    if category_id:
+    if category_id or classified:
         return category_id
     raw = str(info.get("category") or "general").strip() or "general"
     if miss_sink is not None:
@@ -627,7 +627,9 @@ async def sync_official_scenes(repo_root: str | None = None):
                 # e. category slug → id（category_id 走 scene_category 表口径）。
                 # Issue #3796：先直查后 legacy 别名 + path 形态逐段解析（与 category_dict
                 # 路径同口径），未命中只进轮级 sink（循环内 debug），轮末聚合 1 条 WARNING。
-                category_id = _resolve_scene_category_id(scene_data, unresolved, name)
+                cat_l1_id, cat_l2_id = _resolve_scene_category(scene_data, unresolved, name)
+                category_id = _resolve_scene_category_id(
+                    scene_data, unresolved, name, classified=bool(cat_l1_id))
 
                 version = scene_data.get("version", "1.0.0")
                 display_name = scene_data.get("display_name", "")
@@ -642,7 +644,6 @@ async def sync_official_scenes(repo_root: str | None = None):
                 _tag_items = [{"name": str(t).strip(), "source": "auto"}
                               for t in _raw_tags if str(t).strip()]
                 tags_json = encode_tags(_tag_items, limit=MAX_TAGS)
-                cat_l1_id, cat_l2_id = _resolve_scene_category(scene_data, unresolved, name)
                 author = scene_data.get("author", "")
                 nodes_json = json.dumps(nodes, ensure_ascii=False)
                 preset_custom_fields = json.dumps(scene_data.get("custom_fields", []), ensure_ascii=False)
