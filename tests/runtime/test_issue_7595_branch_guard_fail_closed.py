@@ -236,6 +236,40 @@ def test_acquire_true_contention_stays_branch_locked(monkeypatch):
     assert lease["reason_code"] == bg.REASON_CODE_LEASE_REJECTED
 
 
+class _MissingTableLock:
+    """抢锁即撞 ``distributed_locks`` 缺表：API 层必须收敛为 schema-missing。"""
+
+    _holder = "mt-holder"
+
+    def acquire_lock(self, *a, **k):
+        raise sqlite3.OperationalError("no such table: distributed_locks")
+
+    def renew_lock(self, *a, **k):
+        return False
+
+    def release_lock(self, *a, **k):
+        return None
+
+
+def test_acquire_lock_table_missing_returns_schema_missing(monkeypatch):
+    """入口② 抢锁阶段缺表：不抛 DB 异常，返回 ok=False + schema-missing + 审计。"""
+    _wire_db(monkeypatch)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _MissingTableLock())
+    audits = _audits(monkeypatch)
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t1")
+
+    assert lease["ok"] is False
+    assert lease["reason_code"] == "schema-missing"
+    assert lease["reason"] == "guard_state_unavailable"
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["reason_code"] == "schema-missing"
+    assert detail["stage"] == "acquire"
+    assert detail["repo_key"] == REPO_KEY
+    assert detail["head_branch"] == BRANCH
+
+
 # ========== 入口③ 漂移校验：状态查询异常不得当空状态放行 ==========
 
 def test_check_push_allowed_state_error_is_blocked_with_reason_code(monkeypatch):
@@ -277,6 +311,61 @@ def test_preflight_and_guarded_push_state_error_non_success(monkeypatch):
     assert got["reason_code"] == "schema-missing"
 
 
+def test_preflight_pr_query_error_is_blocked(monkeypatch):
+    """入口③：PR 查询异常不得当「无 PR」放行（Issue #7595）。"""
+    monkeypatch.setattr(bg, "resolve_remote_head", lambda *a, **k: "remote-sha")
+
+    def _boom(*a, **k):
+        raise RuntimeError("pr api down")
+
+    monkeypatch.setattr(bg, "fetch_pr_state", _boom)
+    pre = bg.preflight_push(REPO_KEY, BRANCH, token="t")
+    assert pre["allowed"] is False
+    assert pre["reason_code"] == "runtime-error"
+    assert pre["reason"] == "guard_state_unavailable"
+
+
+def test_hook_pr_query_error_is_blocked(monkeypatch, capsys):
+    """入口③（钩子）：grape PR 查询异常 → rc=1 + 原因码 + 审计。"""
+    _wire_hook(monkeypatch)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _FreeLock())
+
+    def _boom(*a, **k):
+        raise RuntimeError("grape pr query down")
+
+    monkeypatch.setattr(bg, "_fetch_pr_state_via_grape", _boom)
+    audits = _audits(monkeypatch)
+
+    assert bg.hook_main([REPO_KEY]) == 1
+    err = capsys.readouterr().err
+    assert "BLOCKED" in err and "reason_code=runtime-error" in err
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["reason_code"] == "runtime-error"
+    assert detail["fail_open"] is False
+
+
+def test_repush_guarded_push_keeps_guard_reason_code(monkeypatch):
+    """入口③（repush）：阻断原因码必须回传到结果体，不得只剩文案。"""
+    from src.domains.runtime.engine import repogit
+
+    monkeypatch.setattr(bg, "fetch_pr_state", lambda *a, **k: {"state": ""})
+    monkeypatch.setattr(bg, "load_lease_state",
+                        lambda *a, **k: {"expected_remote_sha": ""})
+    monkeypatch.setattr(bg, "check_push_allowed", lambda *a, **k: {
+        "allowed": False, "reason": "guard_state_unavailable",
+        "reason_code": "schema-missing", "message": "no table"})
+
+    out, err = repogit._repush_guarded_push(
+        base=".", url="https://example/repo.git", head_sha="h",
+        target_branch=BRANCH, remote_tip="r", token="t",
+        repo_key=REPO_KEY, dry_run=True)
+    assert out is None
+    assert err[0] == "guard_blocked" and err[2] == "schema-missing"
+    body = repogit._apply_repush_error({}, err)
+    assert body["reason_code"] == "schema-missing"
+
+
 # ========== 入口④ 降级库回落：进入本地库仍写原因码+审计+非成功 ==========
 
 def test_degraded_store_fallback_is_blocked_and_audited(monkeypatch, capsys):
@@ -299,6 +388,38 @@ def test_degraded_store_fallback_is_blocked_and_audited(monkeypatch, capsys):
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == "lock_store_readonly"
     assert detail["fail_open"] is False
+
+
+def test_degraded_store_contention_reports_lock_store_readonly(monkeypatch):
+    """入口④：降级库里租约仍被占用时按 lock_store_readonly 落审计，不报 branch_locked。"""
+    class _DegradedBusyLock:
+        _holder = "degraded-busy"
+
+        def acquire_lock(self, *a, **k):
+            lock_store.mark_degraded("attempt to write a readonly database",
+                                     "OperationalError")
+            return False
+
+        def renew_lock(self, *a, **k):
+            return False
+
+        def release_lock(self, *a, **k):
+            return None
+
+    _wire_db(monkeypatch)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _DegradedBusyLock())
+    audits = _audits(monkeypatch)
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t1")
+
+    assert lease["ok"] is False
+    assert lease["reason_code"] == "lock_store_readonly"
+    assert lease["reason"] != "branch_locked"
+    assert "降级库中该分支租约仍被占用" in lease["message"]
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["reason_code"] == "lock_store_readonly"
+    assert detail["stage"] == "acquire"
 
 
 def test_lock_store_fallback_path_skips_unreadable_task_tmpdir(monkeypatch):

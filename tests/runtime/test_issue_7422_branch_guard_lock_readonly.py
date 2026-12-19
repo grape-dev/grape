@@ -69,17 +69,17 @@ def _make_readonly_db(path):
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
 
-def test_fail_open_reason_codes_distinguish_readonly_from_schema():
+def test_reason_codes_distinguish_readonly_from_schema():
     from src.kernel.ports._base import PortNotBound
 
-    assert bg._fail_open_reason_code(
+    assert bg._reason_code_for_exception(
         sqlite3.OperationalError("attempt to write a readonly database")
     ) == bg.REASON_CODE_LOCK_STORE_READONLY
-    assert bg._fail_open_reason_code(
+    assert bg._reason_code_for_exception(
         sqlite3.OperationalError("no such table: distributed_locks")
     ) == bg.REASON_CODE_SCHEMA_MISSING
-    assert bg._fail_open_reason_code(PortNotBound("pipeline")) == "dependency-unavailable"
-    assert bg._fail_open_reason_code(RuntimeError("socket closed")) == "runtime-error"
+    assert bg._reason_code_for_exception(PortNotBound("pipeline")) == "dependency-unavailable"
+    assert bg._reason_code_for_exception(RuntimeError("socket closed")) == "runtime-error"
 
 
 def test_hook_main_readonly_lease_emits_degraded_marker_and_audit(monkeypatch, capsys):

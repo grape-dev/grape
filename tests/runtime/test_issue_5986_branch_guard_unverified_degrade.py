@@ -1,13 +1,12 @@
-"""Issue #5986：pre-push 分支守卫在 kernel port 未绑定（cannot-verify）时降级放行。
+"""Issue #5986：pre-push 分支守卫在 kernel port 未绑定（cannot-verify）时的收敛。
 
 背景：pre-push 钩子是独立进程，未走进程启动装配，抢锁经 ``pipeline`` 端口时抛
 ``PortNotBound``。Issue #4218 曾把这种「守卫自身依赖不可用」默认 fail-closed 阻断，
-导致未绑定仓库的普通 ``feat/*`` 分支 push 被系统性拒绝，只能靠
-``BRANCH_GUARD_ALLOW_UNVERIFIED=1`` 绕过。
+导致未绑定仓库的普通 ``feat/*`` 分支 push 被系统性拒绝。
 
-Issue #5986 固化：
-1. port 未绑定 → 先 ``_ensure_guard_ports_bound`` 自动装配重试；仍不可用则降级放行
-   （``ok=True, degraded=True, reason=guard_unverified_degraded``），并输出可区分告警；
+Issue #5986 固化、Issue #7595 收紧为无放行通道：
+1. port 未绑定 → 先 ``_ensure_guard_ports_bound`` 自动装配重试；仍不可用则返回
+   ``ok=False`` + ``dependency-unavailable``（不再有放行开关）；
 2. port 已绑定但无租约 → 正常按无租约获取，放行且不标降级；
 3. 真实租约冲突/漂移 → 仍 fail-closed，日志带 ``reason=branch_lease_rejected``。
 """
@@ -110,7 +109,6 @@ class _FreeLeaseLock:
 
 def test_unbound_port_requires_readonly_degrade(monkeypatch, rec_warn):
     """Issue #6075：装配仍失败时归入依赖未装配，返回阻断体交由只读降级校验。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     bound = []
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound",
@@ -129,7 +127,6 @@ def test_unbound_port_requires_readonly_degrade(monkeypatch, rec_warn):
 
 def test_unbound_port_hook_main_blocks_without_degrade(monkeypatch, capsys):
     """钩子层 port 未绑定 → 退出码 1（阻断）并输出可区分原因码。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
@@ -143,7 +140,6 @@ def test_unbound_port_hook_main_blocks_without_degrade(monkeypatch, capsys):
 
 def test_unbound_port_auto_bind_retry_succeeds(monkeypatch):
     """自动装配成功后重试即恢复正常租约，不标降级。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     fake = _arm_unbound_port(monkeypatch)
     calls = []
 
@@ -172,7 +168,6 @@ def test_unbound_port_auto_bind_retry_succeeds(monkeypatch):
 
 def test_retry_real_failure_is_not_downgraded(monkeypatch, rec_warn):
     """装配成功后重试抛出非 PortNotBound 真实故障 → 必须上抛，不得降级放行。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     fake = _arm_unbound_port(monkeypatch)
     state = {"failed": False}
 
@@ -195,7 +190,6 @@ def test_retry_real_failure_is_not_downgraded(monkeypatch, rec_warn):
 
 def test_bound_port_no_lease_allows_push(monkeypatch, rec_warn):
     """端口可用且分支无历史租约：正常获取成功，不标降级、不出现 unverified。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _FreeLeaseLock())
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)

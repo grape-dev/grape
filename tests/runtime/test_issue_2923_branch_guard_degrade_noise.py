@@ -1,9 +1,9 @@
-"""Issue #2923：branch guard PR 查询失败降级不得向 stderr 泄漏原始 ImportError。
+"""Issue #2923：branch guard 用户侧 stderr 不得泄漏原始 ImportError 文案。
 
-背景：部署缺 ``src.vcs`` / ``src.domains.runtime.vcs`` 时，branch guard 的 PR
-查询走 fail-open 放行，但旧实现把 ``No module named src.vcs`` 原样写进 stderr，
-污染任务日志、易被误判为推送失败。修复后：明细只进 debug 日志，用户侧仅一条
-可读中文提示，push 仍成功。
+背景：部署缺 ``src.vcs`` / ``src.domains.runtime.vcs`` 时，旧实现把
+``No module named src.vcs`` 原样写进 stderr，污染任务日志、易被误判为推送失败。
+修复后：PR 状态查询失败按 fail-closed 阻断（Issue #7595），明细只进 debug 日志，
+用户侧仅一条可读中文结论 + 原因码。
 """
 import io
 import logging
@@ -34,9 +34,9 @@ def _evict_vcs_modules(monkeypatch):
         monkeypatch.delitem(sys.modules, name, raising=False)
 
 
-def test_missing_vcs_module_push_succeeds_without_raw_importerror(
-        monkeypatch, capsys, caplog):
-    """缺 vcs 模块时 hook 退出码 0，stderr 只有一条中文提示，不含 ImportError 原文。"""
+def test_missing_vcs_module_blocks_push_without_raw_importerror(
+        monkeypatch, capsys):
+    """缺 vcs 模块时 PR 状态查询失败 → 阻断（rc=1），stderr 只有中文结论 + 原因码。"""
     _evict_vcs_modules(monkeypatch)
     finder = _BlockVcsFinder()
     sys.meta_path.insert(0, finder)
@@ -46,38 +46,31 @@ def test_missing_vcs_module_push_succeeds_without_raw_importerror(
         monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
         monkeypatch.setattr(bg, "reconcile_pending", lambda *a, **k: "")
         monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-        caplog.set_level(logging.DEBUG)
 
-        assert bg.hook_main([REPO_KEY]) == 0, "fail-open 必须放行 push"
+        assert bg.hook_main([REPO_KEY]) == 1, "PR 查询失败必须 fail-closed"
     finally:
         sys.meta_path.remove(finder)
 
     err = capsys.readouterr().err
-    hint_lines = [line for line in err.splitlines() if "[branch-guard]" in line]
-    assert len(hint_lines) == 1, err
-    assert "分支基线核验暂不可用" in hint_lines[0]
-    assert "推送已放行" in hint_lines[0]
+    block_lines = [line for line in err.splitlines() if "[branch-guard] BLOCKED" in line]
+    assert len(block_lines) == 1, err
+    assert "推送已阻断" in block_lines[0]
+    assert "reason_code=dependency-unavailable" in block_lines[0]
     assert "No module named" not in err
-    assert "ImportError" not in err
     assert "src.vcs" not in err
-
-    debug_messages = [record.getMessage() for record in caplog.records
-                      if record.levelno == logging.DEBUG]
-    assert any("PR query failed" in message for message in debug_messages)
-    assert any("src.vcs" in message for message in debug_messages)
 
 
 def test_emit_alert_never_leaks_stored_exception_text(capsys):
     """聚合输出只输出中文结论，收集到的原始 error 文案不得回流到 stderr。"""
-    bg._emit_fail_open_alert(
+    bg._emit_stage_degrade_alert(
         REPO_KEY,
-        [{"stage": "pr_query", "error": "No module named 'src.vcs'"}])
+        [{"stage": "workflow_scope", "error": "No module named 'src.vcs'"}])
 
     err = capsys.readouterr().err
     assert "No module named" not in err
     assert "src.vcs" not in err
-    assert "分支基线核验暂不可用" in err
-    assert "推送已放行" in err
+    assert "分支守卫环节降级（workflow_scope）" in err
+    assert "推送已放行" not in err
 
 
 def test_server_side_stage_failure_keeps_warning(caplog):

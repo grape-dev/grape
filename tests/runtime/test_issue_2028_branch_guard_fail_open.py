@@ -1,8 +1,8 @@
-"""Issue #2028：worker 包漏发 src/lock.py + pre-push 守卫 fail-open/版本升级回归。
+"""Issue #2028：worker 包漏发 src/lock.py + pre-push 守卫 fail-closed/版本升级回归。
 
 背景：worker 包只下发 src/kernel/ 未下发顶层 src/lock.py，branch_guard 的
 ``from src import lock`` 在 worker 侧 ImportError；且钩子模板把 ``hook_main()``
-置于 try/except 之外，守卫自身异常逃逸 → fail-open 退化 fail-closed，阻断所有 push。
+置于 try/except 之外，守卫自身异常逃逸。修复后钩子模板兜底捕获，一律 fail-closed。
 """
 import importlib
 import io
@@ -66,7 +66,7 @@ def test_release_pack_manifest_includes_lock(tmp_path, monkeypatch):
     assert "src/__init__.py" in names, names
 
 
-# ===================== 钩子模板 fail-open =====================
+# ===================== 钩子模板 fail-closed =====================
 
 def test_hook_template_module_path_points_to_existing_canonical_file():
     module_path = bg._hook_module_path()
@@ -78,7 +78,7 @@ def test_hook_template_module_path_points_to_existing_canonical_file():
                                        "branch_guard.py"))
 
 
-def test_hook_entry_code_fail_open_when_hook_main_raises(tmp_path):
+def test_hook_entry_code_fail_closed_when_hook_main_raises(tmp_path):
     fake = tmp_path / "fake_guard.py"
     fake.write_text("def hook_main():\n    raise RuntimeError('cannot import name lock')\n",
                     encoding="utf-8")
@@ -93,7 +93,7 @@ def test_hook_entry_code_fail_open_when_hook_main_raises(tmp_path):
     assert "cannot import name lock" not in r.stderr
 
 
-def test_hook_entry_code_fail_open_when_module_missing(tmp_path):
+def test_hook_entry_code_fail_closed_when_module_missing(tmp_path):
     missing = str(tmp_path / "does_not_exist.py")
     code = bg._hook_entry_code(str(tmp_path), missing)
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
@@ -104,10 +104,9 @@ def test_hook_entry_code_fail_open_when_module_missing(tmp_path):
     assert "does_not_exist.py" not in r.stderr
 
 
-def test_hook_entry_code_fail_open_when_spec_is_none(tmp_path):
+def test_hook_entry_code_fail_closed_when_spec_is_none(tmp_path):
     """Issue #2028 I-3：`spec_from_file_location` 返回 None（无法识别的扩展名等）
-    时 `module_from_spec` 抛 AttributeError，必须走 fail-open（exit 0 + 告警），
-    不得以非零退出 fail-closed。"""
+    时 `module_from_spec` 抛 AttributeError，钩子兜底必须 fail-closed（exit 1 + 阻断告警）。"""
     bogus = str(tmp_path / "branch_guard")  # 无 .py 扩展名 -> spec is None
     code = bg._hook_entry_code(str(tmp_path), bogus)
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
@@ -116,7 +115,7 @@ def test_hook_entry_code_fail_open_when_spec_is_none(tmp_path):
     assert "[branch-guard] BLOCKED" in r.stderr
 
 
-def test_hook_main_fail_open_on_guard_exception(monkeypatch, capsys):
+def test_hook_main_fail_closed_on_guard_exception(monkeypatch, capsys):
     def _boom(*a, **k):
         raise RuntimeError("cannot import name lock from src")
 
@@ -163,7 +162,7 @@ def test_hook_main_still_fail_closed_on_real_block(monkeypatch, capsys):
 
 
 def test_hook_main_release_failure_keeps_block_verdict(monkeypatch, capsys):
-    """租约释放 DB 异常不得把已判定的阻断（return 1）翻转为 fail-open 放行。"""
+    """租约释放 DB 异常不得把已判定的阻断（return 1）翻转为放行。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
 
     def _boom_release(*a, **k):
@@ -350,7 +349,6 @@ def _arm_unbound_port(monkeypatch, *, fail_times=10 ** 6):
 
 def test_acquire_requires_readonly_degrade_when_cannot_verify_port(monkeypatch, capsys):
     """Issue #6075：PortNotBound 自动装配仍失败时归入依赖未装配，交由只读降级校验。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
@@ -367,7 +365,6 @@ def test_acquire_requires_readonly_degrade_when_cannot_verify_port(monkeypatch, 
 
 def test_hook_main_blocks_cannot_verify_port(monkeypatch, capsys):
     """Issue #6075 / #7595：钩子层 PortNotBound → 阻断（rc=1）并带原因码。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
@@ -381,9 +378,8 @@ def test_hook_main_blocks_cannot_verify_port(monkeypatch, capsys):
     assert "只读降级校验放行" not in err
 
 
-def test_acquire_explicit_allow_passes_unverified(monkeypatch, capsys):
-    """Issue #4218 AC1 + #4963：显式 env 且分支名与守卫锚点一致时受控降级放行。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
+def test_acquire_unverified_never_passes(monkeypatch, capsys):
+    """Issue #7595：分支锚点一致也不再放行，依赖未装配一律非成功态。"""
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {
         "repo_key": REPO_KEY, "head_branch": BRANCH,
         "expected_remote_sha": "anchor-sha"})
@@ -397,9 +393,8 @@ def test_acquire_explicit_allow_passes_unverified(monkeypatch, capsys):
     assert "会话内自检清单" in lease["message"]
 
 
-def test_hook_main_explicit_allow_passes_unverified(monkeypatch, capsys):
-    """Issue #4218 AC1 + #4963：钩子层显式放行需安全前提（锚点一致）且有可操作告警。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
+def test_hook_main_unverified_never_passes(monkeypatch, capsys):
+    """Issue #7595：钩子层无放行开关，依赖未装配阻断且给可操作告警。"""
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {
         "repo_key": REPO_KEY, "head_branch": BRANCH,
         "expected_remote_sha": "old-sha"})
@@ -410,12 +405,11 @@ def test_hook_main_explicit_allow_passes_unverified(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "[branch-guard] BLOCKED" in err
     assert bg.REASON_CODE_DEPENDENCY_UNAVAILABLE in err
-    assert bg.UNVERIFIED_ALLOW_ENV in err
+    assert "BRANCH_GUARD_ALLOW_UNVERIFIED" not in err
 
 
 def test_acquire_self_heals_ports_and_retries(monkeypatch):
     """Issue #4218 根因修复：进程内补齐装配后重试成功，不阻断正常 push。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     fake = _arm_unbound_port(monkeypatch, fail_times=1)
     calls = []
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound",
@@ -431,7 +425,6 @@ def test_acquire_self_heals_ports_and_retries(monkeypatch):
 
 def test_hook_main_blocks_port_not_bound_from_other_stage(monkeypatch, capsys):
     """Issue #6075 / #7595：顶层兜底 PortNotBound 先自动装配，仍不可用则阻断（rc=1）。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     calls = []

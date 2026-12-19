@@ -1,8 +1,8 @@
-"""Issue #2890：pre-push 分支守卫缺表时聚合为唯一一条 fail-open 告警。
+"""Issue #2890：pre-push 分支守卫缺表时聚合为唯一一条阻断结论。
 
 背景：缺 ``branch_guard_state`` 表时，守卫各环节独立 ``log.warning`` 会在单次 push
-刷出 5 条 WARNING JSON（state read ×3 / PR query / state write），既无统一「已放行」
-结论行，又易被上层 Agent 误判为推送失败而重试。
+刷出多条 WARNING JSON（state read / state write），既无统一结论行，又易被上层
+Agent 误判为推送失败而重试。
 """
 import io
 import json
@@ -82,7 +82,7 @@ def _warning_log_messages(caplog) -> list:
     ]
 
 
-def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys, caplog):
+def test_missing_table_emits_single_readable_block_hint(monkeypatch, capsys, caplog):
     """缺表场景：stderr 只有 1 条可读中文提示，退出码 0（Issue #2923 收口）。"""
     caplog.set_level(logging.DEBUG)
     monkeypatch.setattr(sm, "db", _MissingTableDB(sm.db))
@@ -109,7 +109,7 @@ def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys,
     assert any("state read failed" in message for message in debug_messages)
 
 
-def test_no_guard_errors_emits_no_fail_open_alert(monkeypatch, capsys):
+def test_no_guard_errors_emits_no_degrade_alert(monkeypatch, capsys):
     """无守卫异常时行为不变：不输出聚合告警。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
@@ -136,10 +136,10 @@ def test_aggregate_alert_write_failure_does_not_block_push(monkeypatch):
             raise RuntimeError("stderr closed")
 
     monkeypatch.setattr(bg.sys, "stderr", _Boom())
-    bg._emit_fail_open_alert(REPO_KEY, [{"stage": "state_read", "error": "x"}])
+    bg._emit_stage_degrade_alert(REPO_KEY, [{"stage": "state_read", "error": "x"}])
 
 
-def test_real_block_still_fail_closed_without_fail_open_alert(monkeypatch, capsys):
+def test_real_block_still_fail_closed_without_degrade_alert(monkeypatch, capsys):
     """真实违规（PR 已合并）仍返回 1，且不附加 fail_open 聚合告警。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)

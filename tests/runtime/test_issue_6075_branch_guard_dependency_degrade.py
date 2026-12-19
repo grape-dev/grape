@@ -1,9 +1,8 @@
-"""Issue #6075：分支守卫 cannot-verify 依赖未装配不再无条件 fail-closed。
+"""Issue #6075：分支守卫 cannot-verify（依赖未装配）的错误码与恢复指引。
 
 覆盖：
 - 依赖未装配（kernel port 未绑定）归入 dependency-not-assembled 错误码；
-- 只读降级校验（任务租约有效 + 本地 tip 为远端 tip 快进后代）通过则放行；
-- 降级校验不通过（无租约 / 非快进）仍 fail-closed，并给会话内自检清单；
+- Issue #7595 起该路径不放行：无租约降级校验一律非成功态，并给会话内自检清单；
 - 真实校验不通过（PR merged）使用 verification-failed 错误码，与依赖故障可区分；
 - 恢复指引不再指向不存在的 /opt/grape/scripts/install-worker.sh，路径真实存在。
 """
@@ -109,7 +108,6 @@ def _ref_line(local, remote, branch=BRANCH):
 # ===================== 错误码拆分 =====================
 
 def test_dependency_not_assembled_code_in_blocked_lease(monkeypatch):
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _UnboundPortLock())
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
 

@@ -11651,12 +11651,21 @@ def _repush_check_remote_tip(base, url, target_branch, head_sha, token, repo_key
     return remote_tip, None, None
 
 
+def _apply_repush_error(out: dict, err: tuple) -> dict:
+    """把 ``(code, reason[, reason_code])`` 落到 repush 结果体，原因码不得丢失。"""
+    out.update(code=err[0], reason=err[1])
+    if len(err) > 2 and err[2]:
+        out["reason_code"] = err[2]
+    return out
+
+
 def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
                          repo_key, dry_run):
     """Run push guard, optional dry-run, or actual push with post-push lease refresh.
 
     Returns ``(out_update, error)`` where ``out_update`` is a dict to merge into
-    ``out`` on success, and ``error`` is a ``(code, reason)`` tuple on failure.
+    ``out`` on success, and ``error`` is a ``(code, reason[, reason_code])`` tuple
+    on failure. 守卫的稳定原因码随失败一并返回，调用方不需要再猜根因。
     """
     _gkw = {"repo_key": repo_key} if token else {}
     from src.domains.runtime.engine import branch_guard
@@ -11672,11 +11681,13 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
                 repo_key, target_branch).get("expected_remote_sha", ""),
             pr_state=_pr_state, local_sha=head_sha, repo_dir=base)
     except Exception as e:  # noqa: BLE001 - 判定通道异常不得静默放行
-        return None, ("guard_blocked", f"push guard check failed: {e}"[:300])
+        return None, ("guard_blocked", f"push guard check failed: {e}"[:300],
+                      getattr(e, "reason_code", "") or "")
     if not _verdict.get("allowed"):
         return None, ("guard_blocked",
                       (_verdict.get("message")
-                       or f"push guard blocked: {_verdict.get('reason') or ''}")[:300])
+                       or f"push guard blocked: {_verdict.get('reason') or ''}")[:300],
+                      _verdict.get("reason_code") or "")
     _refresh = _verdict.get("refresh_expected")
     if _refresh:
         try:
@@ -11751,7 +11762,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
     head_sha, temp_ref, _err = _repush_resolve_bundle_head(
         repo_key, issue_num, agent_type, token, base, bundle_path)
     if _err:
-        out.update(code=_err[0], reason=_err[1])
+        _apply_repush_error(out, _err)
         return out
     out["head"] = head_sha
     temp_remote_ref = f"refs/grape-repush/{issue_num}/remote-{uuid.uuid4().hex}"
@@ -11782,8 +11793,8 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             out.update(code="vcs_unreachable", reason=f"仓库地址解析失败: {e}"[:300])
             return out
         # 分支写租约：覆盖「读远端 tip → 判定 → push」整段，与自动交付/重建共用同一
-        # 互斥口径，避免与持租约的并发推送互踩。租约子系统自身不可用（lock/表缺失）时
-        # 按守卫 fail-open 语义降级放行；真实租约争用以 branch_locked 阻断。
+        # 互斥口径，避免与持租约的并发推送互踩。租约子系统自身不可用（lock/锁表缺失、
+        # 锁库只读）一律非成功态并带原因码；真实租约争用以 branch_locked 阻断。
         from src.domains.runtime.engine import branch_guard
         try:
             _cm = branch_guard.branch_lease(repo_key, target_branch)
@@ -11807,7 +11818,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
         remote_tip, _idempotent_reason, _err = _repush_check_remote_tip(
             base, url, target_branch, head_sha, token, repo_key, temp_remote_ref)
         if _err:
-            out.update(code=_err[0], reason=_err[1])
+            _apply_repush_error(out, _err)
             return out
         if _idempotent_reason:
             out.update(ok=True, code="ok", already=True, reason=_idempotent_reason)
@@ -11821,7 +11832,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             base, url, head_sha, target_branch, remote_tip, token,
             repo_key, dry_run)
         if _err:
-            out.update(code=_err[0], reason=_err[1])
+            _apply_repush_error(out, _err)
             return out
         out.update(_push_update)
         if open_mr and out.get("ok"):

@@ -57,8 +57,8 @@ log = _LazyLog()
 # Issue #2890：pre-push 钩子内守卫自身异常聚合。
 # 各环节独立失败时不再各自 log.warning（缺 branch_guard_state 表时一次 push 会刷出
 # 「state read ×3 / PR query / state write」共 5 条 WARNING JSON，上层 Agent 易误判为
-# 推送失败而重试）。改由 hook_main 建立收集器，结束时统一输出唯一一条结构化告警
-# （含 attempts/reason/fail_open=true）；单点异常降 debug 保留排障明细。
+# 推送失败而重试）。改由 hook_main 建立收集器，结束时统一输出唯一一条降级提示；
+# 单点异常降 debug 保留排障明细。
 # 无收集器（服务端 preflight_push 等）时维持原有 warning 语义。
 _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
@@ -83,7 +83,7 @@ def _guard_stage_failed(stage: str, message: str) -> None:
     """记录单点守卫异常：钩子内降 debug，服务端 preflight 维持 warning。
 
     Issue #2923：钩子作用域（收集器在场）只保留 ``stage``，明细写 debug，最终由
-    ``hook_main`` 统一输出一条可读中文结论（``_emit_fail_open_alert``，仅在未被阻断时）；无收集器
+    ``hook_main`` 统一输出一条可读中文结论（``_emit_stage_degrade_alert``，仅对非阻断环节）；无收集器
     路径（服务端 ``preflight_push`` 等，没有统一聚合输出）仍按原有 WARNING 语义
     记录，避免服务端异常完全不可见。
     """
@@ -184,16 +184,13 @@ HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/kernel/lock.py 
                     "不可日常化使用，推送后必须尽快重装/升级 worker 包。")
 
 # Issue #4218/#5986/#6075：cannot-verify（守卫自身依赖不可用，如 kernel port 未绑定）
-# 默认自动装配重试；装配失败一律阻断，Issue #7595 起该环境变量只出现在阻断文案里，
-# 不再提供放行通道。
-UNVERIFIED_ALLOW_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
+# 默认自动装配重试；装配失败一律阻断，Issue #7595 起没有放行通道。
 # 真实拒绝的 reason 常量（Issue #5986 QA 复审：避免魔法字符串；Issue #6075 保留用于
 # 真实拦截日志，与依赖未装配（dependency-not-assembled）可区分检索）。
 REASON_BRANCH_LEASE_REJECTED = "branch_lease_rejected"
 UNVERIFIED_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/api/contracts_wiring.py "
-                          "与 kernel port 依赖后重试：" + WORKER_REINSTALL_HINT + "；确认允许"
-                          f"本次未校验推送可设置 {UNVERIFIED_ALLOW_ENV}=1（分支租约/漂移校验"
-                          "会失效，仅限故障期临时使用并尽快恢复）。")
+                          "与 kernel port 依赖后重试：" + WORKER_REINSTALL_HINT +
+                          "；守卫无法完成校验时推送一律阻断，没有放行开关。")
 
 # ===================== Issue #4963：依赖故障与校验失败原因码 =====================
 #
@@ -218,8 +215,6 @@ REASON_CODE_SCHEMA_MISSING = "schema-missing"
 REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
 REASON_CODE_RUNTIME_ERROR = "runtime-error"
 REASON_CODE_LOCK_STORE_READONLY = "lock_store_readonly"
-ALLOW_RESULT_ALLOWED = "allowed"
-ALLOW_RESULT_DEGRADED_ALLOWED = "degraded_allowed"
 ALLOW_RESULT_BLOCKED = "blocked"
 BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT = "branch_guard_fail_open"
 DEGRADED_REASON_LOCK_STORE_READONLY = "guard_lock_store_readonly"
@@ -689,8 +684,8 @@ def reconcile_pending(repo_key: str, head_branch: str, remote_sha: str,
     - remote == 候选 → 上次手工 push 已落地，expected 前进到候选并清空 pending；
     - remote == 推送前旧值 → 上次 push 未落地，丢弃候选，保持旧 expected
       （避免下一次合法 push 被误判 remote_drift）；
-    - 远端未知（查询失败/分支不存在）→ 保留候选不清空（fail-open，交由后续守卫
-      在能查到远端时再收敛，避免凭未知信息误丢候选）；
+    - 远端未知（无此分支/调用方未取到远端 head）→ 保留候选不清空，交由后续守卫
+      在能取到远端时再收敛，避免凭未知信息误丢候选；查询失败则在取数处已 fail-closed；
     - 其它值 → 传输窗口内有他人写入，保留候选让 ``check_push_allowed`` 判漂移阻断。
 
     Issue #2314：``pending`` 为空时不再直接返回存量 expected。若 expected 是远端当前
@@ -808,6 +803,19 @@ def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
     }
 
 
+def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
+                          holder: str | None, exc: Exception) -> dict:
+    """锁表缺失的租约非成功体：在 API 层直接返回原因码，不把 DB 异常抛给调用方。"""
+    res = _blocked_guard_result(
+        REASON_CODE_SCHEMA_MISSING, "guard_state_unavailable",
+        "分支守卫锁表缺失（distributed_locks），无法获取分支租约，推送已阻断",
+        exception_type=exc.__class__.__name__)
+    res.update({"lock_key": key, "holder": holder})
+    _audit_guard_blocked(REASON_CODE_SCHEMA_MISSING, str(exc), exc.__class__.__name__,
+                         stage="acquire", repo_key=repo_key, head_branch=head_branch)
+    return res
+
+
 def acquire_branch_lease(repo_key: str, head_branch: str,
                          expected_remote_sha: str | None = None,
                          ttl: int = DEFAULT_TTL, task_id: str = "") -> dict:
@@ -856,6 +864,10 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                         f"{e.__class__.__name__}: {e}")
             return _readonly_degraded_lease(
                 repo_key, head_branch, key, holder, expected_remote_sha)
+        if _is_missing_schema(e):
+            _guard_stage_failed(
+                "acquire", f"branch guard lease acquire schema missing {key}: {e}")
+            return _schema_missing_lease(repo_key, head_branch, key, holder, e)
         port_name = _unverified_port_name(e)
         if not port_name:
             raise
@@ -874,6 +886,10 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                             f"{e2.__class__.__name__}: {e2}")
                 return _readonly_degraded_lease(
                     repo_key, head_branch, key, holder, expected_remote_sha)
+            if _is_missing_schema(e2):
+                _guard_stage_failed(
+                    "acquire", f"branch guard lease acquire schema missing {key}: {e2}")
+                return _schema_missing_lease(repo_key, head_branch, key, holder, e2)
             # Issue #5986 QA 复审：装配成功后重试仍失败的，只有 PortNotBound 才是
             # cannot-verify（守卫自身依赖不可用）；DB/lock 等真实故障必须上抛，
             # 不得回退旧 port 名误报「port 未绑定」。Issue #6075：识别出的 PortNotBound
@@ -886,6 +902,14 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                         f"port={port_name} {e2.__class__.__name__}: {e2}")
             return _unverified_lease(repo_key, head_branch, key, port_name)
     if not acquired:
+        if _lock_store_degraded():
+            # 降级库真实争用：runtime 锁原语在 fallback 库返回 False 而非抛异常，
+            # 必须按降级原因码落审计，不能报成普通 branch_locked（Issue #7595）。
+            return _readonly_degraded_lease(
+                repo_key, head_branch, key, holder, expected_remote_sha,
+                message="分支守卫锁库只读（降级库中该分支租约仍被占用），推送被阻断"
+                        "（DEGRADED，跨 worker 互斥退化为本机互斥）；"
+                        + _lock_store_readonly_hint())
         current, _expires = _peek_holder(key)
         return {
             "ok": False,
@@ -1068,6 +1092,20 @@ def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
         degraded=bool(exc.reason_code == REASON_CODE_LOCK_STORE_READONLY),
         code=ERR_CODE_VERIFICATION_FAILED,
         fault_class=FAULT_CLASS_INFRA)
+
+
+def _preflight_query_result(future, stage: str, repo_key: str,
+                            head_branch: str):
+    """取并发查询结果；任何异常都折算为带原因码的状态错误向上透传。"""
+    try:
+        return future.result()
+    except BranchGuardStateError:
+        raise
+    except Exception as e:
+        raise BranchGuardStateError(
+            _state_error_code(e),
+            f"branch guard {stage} query failed {repo_key}:{head_branch}: {e}",
+            e.__class__.__name__) from e
 
 
 def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
@@ -1417,7 +1455,8 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
 
     两次上游查询互不依赖（ls-remote / PR 列表），并发执行把 push 前置延迟从
     「a+b」降到「max(a,b)」——实测打桩 100ms+200ms 时 300ms → ~201ms。
-    两者异常各自 fail-open（``resolve_remote_head`` 返回空、``fetch_pr_state`` 返回空状态）。
+    任一查询失败即非成功态（Issue #7595）：``resolve_remote_head`` /
+    ``fetch_pr_state`` 自带原因码上抛，这里不作空值降级。
 
     Issue #2314：服务端路径同样需要祖先关系判定，否则陈旧租约在这里仍会把普通
     fast-forward 判成漂移。``worktree_dir`` 给出时以本地对象库判定，``local_sha``
@@ -1429,15 +1468,15 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         f_remote = pool.submit(resolve_remote_head, repo_key, head_branch, token)
         f_pr = pool.submit(fetch_pr_state, repo_key, head_branch, token)
         try:
-            remote_sha = f_remote.result()
-        except Exception as e:
-            log.warning(f"branch guard ls-remote task failed {repo_key}:{head_branch}: {e}")
-            remote_sha = ""
-        try:
-            pr = f_pr.result()
-        except Exception as e:
-            log.warning(f"branch guard PR task failed {repo_key}:{head_branch}: {e}")
-            pr = {"state": ""}
+            remote_sha = _preflight_query_result(
+                f_remote, "ls-remote", repo_key, head_branch)
+            pr = _preflight_query_result(
+                f_pr, "pr_query", repo_key, head_branch)
+        except BranchGuardStateError as e:
+            verdict = _check_state_unavailable(e, repo_key, head_branch)
+            verdict["remote_sha"] = ""
+            verdict["pr"] = {}
+            return verdict
     if worktree_dir and not local_sha:
         local_sha = _resolve_local_head(worktree_dir, token=token)
     try:
@@ -1531,18 +1570,33 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
 
 
 def resolve_remote_head(repo_key: str, head_branch: str, token: str = "") -> str:
-    """``git ls-remote`` 取远端 head sha；失败/不存在返回空串让守卫 fail-open。"""
+    """``git ls-remote`` 取远端 head sha；分支不存在返回空串，查询失败上抛。
+
+    查询失败（执行异常/非零退出）与「分支不存在」必须区分：把前者当空状态会让
+    漂移校验静默跳过（Issue #7595），故带原因码上抛由调用方判非成功。
+    """
     try:
         from src.domains.runtime.engine.repogit import _run_git, clone_url_for
         r = _run_git(["ls-remote", clone_url_for(repo_key),
                       f"refs/heads/{head_branch}"], token=token, timeout=30)
-        if r is None or r.returncode != 0:
-            return ""
-        out = (r.stdout or "").strip()
-        return out.split()[0] if out else ""
     except Exception as e:
-        log.warning(f"branch guard ls-remote failed {repo_key}:{head_branch}: {e}")
-        return ""
+        raise BranchGuardStateError(
+            _state_error_code(e),
+            f"branch guard ls-remote failed {repo_key}:{head_branch}: {e}",
+            e.__class__.__name__) from e
+    if r is None:
+        raise BranchGuardStateError(
+            REASON_CODE_RUNTIME_ERROR,
+            f"branch guard ls-remote returned no result {repo_key}:{head_branch}",
+            "NoResult")
+    if r.returncode != 0:
+        raise BranchGuardStateError(
+            REASON_CODE_RUNTIME_ERROR,
+            f"branch guard ls-remote failed {repo_key}:{head_branch}: "
+            f"rc={r.returncode} {(r.stderr or '')[:200]}",
+            "GitCommandError")
+    out = (r.stdout or "").strip()
+    return out.split()[0] if out else ""
 
 
 def explicit_lease_hint(head_branch: str, remote_sha: str = "") -> str:
@@ -1692,10 +1746,11 @@ def _match_pr(items, head_branch: str) -> dict:
 
 
 def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
-    """按 head 分支查询 PR 状态（merged/closed/open）；异常 fail-open 返回空。
+    """按 head 分支查询 PR 状态（merged/closed/open）；查询失败上抛。
 
-    全量翻页查询后再匹配，避免 PR 超过单页上限时漏掉 merged/closed 而 fail-open。
-    runner 侧 token 为空时尝试 grape CLI。
+    全量翻页查询后再匹配，避免 PR 超过单页上限时漏掉 merged/closed。
+    runner 侧 token 为空时尝试 grape CLI。查询异常不等于「没有 PR」，必须带
+    原因码上抛（Issue #7595），不能以空状态放行。
     """
     if not token:
         return _fetch_pr_state_via_grape(repo_key, head_branch)
@@ -1706,19 +1761,26 @@ def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
         client = VcsApiClient(provider=provider, token=token, owner=owner, repo=repo)
         items = client.list_prs(state="all", head=head_branch)
         if isinstance(items, dict) and items.get("error"):
-            _guard_stage_failed(
-                "pr_query",
-                f"branch guard PR query failed (fail-open) {repo_key}: {items.get('error')}")
-            return {"state": "", "error": items.get("error")}
+            raise BranchGuardStateError(
+                REASON_CODE_RUNTIME_ERROR,
+                f"branch guard PR query failed {repo_key}:{head_branch}: "
+                f"{items.get('error')}")
         return _match_pr(items, head_branch)
+    except BranchGuardStateError:
+        raise
     except Exception as e:
-        _guard_stage_failed(
-            "pr_query", f"branch guard PR query failed (fail-open) {repo_key}: {e}")
-        return {"state": "", "error": str(e)}
+        raise BranchGuardStateError(
+            _state_error_code(e),
+            f"branch guard PR query failed {repo_key}:{head_branch}: {e}",
+            e.__class__.__name__) from e
 
 
 def _fetch_pr_state_via_grape(repo_key: str, head_branch: str) -> dict:
-    """pre-push 钩子无 VCS token 时，通过 grape CLI（会话 token）查 PR 状态。"""
+    """pre-push 钩子无 VCS token 时，通过 grape CLI（会话 token）查 PR 状态。
+
+    查询失败上抛 ``BranchGuardStateError``（Issue #7595）：空状态只代表「该分支
+    确实没有 PR」，两者混用会让 PR merged/closed 校验静默失效。
+    """
     try:
         from src.kernel.repo_key import parse_repo_key
         from src.domains.runtime.vcs.api_client import paginate_pages
@@ -1729,21 +1791,26 @@ def _fetch_pr_state_via_grape(repo_key: str, head_branch: str) -> dict:
                    "--state", "all", "--per_page", "100", "--page", str(page), "--json-out"]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if r.returncode != 0:
-                _guard_stage_failed(
-                    "pr_query",
-                    f"branch guard grape PR query failed (fail-open) {repo_key}: "
-                    f"{(r.stderr or '')[:200]}")
-                return {"error": (r.stderr or "")[:200]}
+                raise BranchGuardStateError(
+                    REASON_CODE_RUNTIME_ERROR,
+                    f"branch guard grape PR query failed {repo_key}:{head_branch}: "
+                    f"{(r.stderr or '')[:200]}", "GraperCliError")
             return json.loads(r.stdout or "[]")
 
         items = paginate_pages(_fetch, page_size=100, max_pages=20)
         if isinstance(items, dict) and items.get("error"):
-            return {"state": ""}
+            raise BranchGuardStateError(
+                REASON_CODE_RUNTIME_ERROR,
+                f"branch guard grape PR query failed {repo_key}:{head_branch}: "
+                f"{items.get('error')}")
         return _match_pr(items, head_branch)
+    except BranchGuardStateError:
+        raise
     except Exception as e:
-        _guard_stage_failed(
-            "pr_query", f"branch guard grape PR query failed (fail-open) {repo_key}: {e}")
-        return {"state": ""}
+        raise BranchGuardStateError(
+            _state_error_code(e),
+            f"branch guard grape PR query failed {repo_key}:{head_branch}: {e}",
+            e.__class__.__name__) from e
 
 
 # ===================== pre-push 钩子 =====================
@@ -1969,8 +2036,8 @@ def _hook_runtime_entry_code() -> str:
 def _missing_hook_deps() -> list:
     """钩子依赖自检：返回无法导入的模块名列表（空=齐全）。
 
-    原始异常文案只写 debug 日志（供排障），返回值仅含模块名，避免经
-    ``_fail_open`` 回流到用户侧 stderr（Issue #2923 AC2/AC3）。
+    原始异常文案只写 debug 日志（供排障），返回值仅含模块名，避免经阻断提示
+    回流到用户侧 stderr（Issue #2923 AC2/AC3）。
     """
     missing = []
     for name in HOOK_DEP_MODULES:
@@ -1988,10 +2055,18 @@ def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
                  exception_type: str = "", stage: str = "") -> dict:
     """守卫自身异常/依赖缺失/缺表/只读：阻断本次 push，stderr + 日志 + 审计。"""
-    alert = _fail_open_alert(reason, reason_code=reason_code, exc=exc,
-                             allow_result=ALLOW_RESULT_BLOCKED,
-                             exception_type=exception_type)
-    alert["fail_open"] = False
+    alert = {
+        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
+        "source": "pre_push_branch_guard",
+        "repo_key": _current_guard_repo,
+        "head_branch": _current_guard_branch,
+        "reason_code": reason_code or _reason_code_for_exception(exc),
+        "exception_type": (exc.__class__.__name__ if exc is not None
+                           else str(exception_type or "")),
+        "error_message": _redact_fail_open(reason),
+        "fail_open": False,
+        "allow_result": ALLOW_RESULT_BLOCKED,
+    }
     if stage:
         alert["stage"] = stage
     exc_field = (f"，exception_type={alert['exception_type']}"
@@ -2010,31 +2085,7 @@ def _fail_closed(reason: str, user_hint: str,
     return alert
 
 
-def _fail_open_alert(reason: str, *, reason_code: str = "",
-                     exc: Exception | None = None,
-                     allow_result: str = "",
-                     exception_type: str = "") -> dict:
-    """fail-open 结构化告警体：原因码 + 异常类型 + 脱敏错误信息 + 放行结果。"""
-    code = reason_code or _fail_open_reason_code(exc)
-    result = allow_result or (
-        ALLOW_RESULT_DEGRADED_ALLOWED if code == REASON_CODE_LOCK_STORE_READONLY
-        else ALLOW_RESULT_ALLOWED)
-    exc_type = (exc.__class__.__name__ if exc is not None
-                else str(exception_type or ""))
-    return {
-        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
-        "source": "pre_push_branch_guard",
-        "repo_key": _current_guard_repo,
-        "head_branch": _current_guard_branch,
-        "reason_code": code,
-        "exception_type": exc_type,
-        "error_message": _redact_fail_open(reason),
-        "fail_open": True,
-        "allow_result": result,
-    }
-
-
-def _fail_open_reason_code(exc: Exception | None) -> str:
+def _reason_code_for_exception(exc: Exception | None) -> str:
     """异常 → 原因码：锁库只读、缺表/缺列、依赖不可用、其它运行时异常。"""
     if exc is not None:
         if _is_lock_store_readonly(exc):
@@ -2233,24 +2284,22 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
         return False
 
 
-def _emit_fail_open_alert(repo_key: str, issues: list) -> None:
-    """把钩子内收集到的守卫异常聚合为唯一一条用户可读中文提示（Issue #2923）。
+def _emit_stage_degrade_alert(repo_key: str, issues: list) -> None:
+    """把钩子内收集到的非阻断守卫异常聚合为唯一一条用户可读提示（Issue #2923）。
 
-    Issue #2890 已把单点 WARNING 收敛为一条聚合告警，但仍把 ``attempts`` 里的
-    原始异常文案（如 ``No module named src.vcs``）写进 stderr，形成误导性噪声。
-    Issue #2923 改为：明细只进 debug 日志，用户侧只输出一条中文结论，保持
-    fail-open 放行语义。输出本身必须可失败：stderr 写入异常不得阻断 push。
+    能走 fail-closed 出口的异常都在各自出口输出阻断结论；这里只收到「该环节未
+    执行、但本次推送判定仍可继续」的降级项（如 workflow scope 预检）。因此提示
+    只声明未包含该校验，不声明放行。明细只进 debug 日志；stderr 写入本身失败
+    不得阻断 push。
     """
     stages = []
     for issue in issues:
         stage = str((issue or {}).get("stage") or "")
         if stage and stage not in stages:
             stages.append(stage)
-    if "pr_query" in stages:
-        hint = "分支基线核验暂不可用，推送已放行（fail-open）"
-    else:
-        hint = "分支守卫降级运行，推送已放行（fail-open）"
-    _safe_debug(f"branch guard fail-open stages={stages} repo_key={repo_key}")
+    hint = (f"分支守卫环节降级（{'/'.join(stages) or 'unknown'}），"
+            "本次推送未包含该校验")
+    _safe_debug(f"branch guard degraded stages={stages} repo_key={repo_key}")
     try:
         sys.stderr.write(f"[branch-guard] {hint}\n")
         sys.stderr.flush()
@@ -2334,12 +2383,12 @@ def hook_main(argv: list | None = None) -> int:
     finally:
         _guard_issue_sink.reset(token)
         _hook_refs_ctx.reset(refs_token)
-    # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加 fail-open 聚合告警；
+    # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加降级聚合提示；
     # 但守卫异常明细不能因此丢失（同一 push 里可能既有阻断分支又有守卫异常分支），
     # 此时降为一条 WARNING 日志留痕，不进 stderr 结论行。
     if issues:
         if rc == 0:
-            _emit_fail_open_alert(repo_key, list(issues))
+            _emit_stage_degrade_alert(repo_key, list(issues))
         else:
             _stages = ", ".join(sorted({str((i or {}).get("stage") or "") for i in issues} - {""}))
             try:
@@ -2574,8 +2623,8 @@ def _hook_main(argv: list | None = None) -> int:
                 release_branch_lease(repo_key, pushed)
             except Exception as e:
                 # Issue #2028：释放租约的 DB 异常不得覆盖待返回的退出码——真实拦截
-                # （return 1）若被 finally 异常顶掉，会被 hook_main 的 fail-open 兜底
-                # 翻转成放行。这里只告警，不改变既有判定结果。
+                # （return 1）若被 finally 异常顶掉，钩子结果会被顶层兜底重判。
+                # 这里只告警，不改变既有判定结果。
                 with contextlib.suppress(Exception):
                     log.warning(f"branch guard release lease failed {repo_key}:{pushed}: {e}")
                 sys.stderr.write(f"\n[branch-guard] WARNING release lease failed "

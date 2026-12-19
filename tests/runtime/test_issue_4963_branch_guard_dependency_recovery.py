@@ -74,7 +74,6 @@ def _raise_port_not_bound(*a, **k):
 
 def test_port_unbound_returns_infra_reason_code_and_recovery(monkeypatch, capsys):
     """AC1/AC2：端口未绑定 → 原因码 + infra 分类 + 可执行恢复指引。"""
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound(monkeypatch)
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
@@ -93,7 +92,6 @@ def test_port_unbound_returns_infra_reason_code_and_recovery(monkeypatch, capsys
 
 def test_real_lease_conflict_is_validation_failure_not_infra(monkeypatch):
     """AC1：真实 lease 校验失败不得被归类为依赖故障。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: _anchor_state())
     _arm_busy(monkeypatch)
 
@@ -107,7 +105,6 @@ def test_real_lease_conflict_is_validation_failure_not_infra(monkeypatch):
 
 def test_degraded_allow_blocked_without_anchor(monkeypatch):
     """AC3：即便设置放行开关，无守卫锚点也继续 fail-closed。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {})
     _arm_unbound(monkeypatch)
 
@@ -120,7 +117,6 @@ def test_degraded_allow_blocked_without_anchor(monkeypatch):
 
 def test_degraded_allow_blocked_when_anchor_sha_empty(monkeypatch):
     """AC3：锚点存在但 anchor sha 为空（该分支从未真正校验）→ 继续阻断。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(
         bg, "load_lease_state",
         lambda *a, **k: _anchor_state(sha=""))
@@ -134,7 +130,6 @@ def test_degraded_allow_blocked_when_anchor_sha_empty(monkeypatch):
 
 def test_unverified_lease_blocked_even_with_anchor(monkeypatch, capsys):
     """锚点存在也不放行：依赖不可用一律非成功态，且不写降级放行审计。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: _anchor_state())
     _arm_unbound(monkeypatch)
     written = []
@@ -151,7 +146,6 @@ def test_unverified_lease_blocked_even_with_anchor(monkeypatch, capsys):
 
 def test_unverified_block_writes_real_mgmt_audit_event(monkeypatch, capsys):
     """AC3：阻断走真实 mgmt_public.log_audit 写入路径（不桩审计函数）。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: _anchor_state())
     _arm_unbound(monkeypatch)
     from src.domains.mgmt import public as mgmt_public
@@ -173,7 +167,6 @@ def test_unverified_block_writes_real_mgmt_audit_event(monkeypatch, capsys):
 
 def test_block_audit_failure_falls_back_to_structured_log(monkeypatch, capsys):
     """AC3：审计写入异常不影响判定，降级为结构化 WARNING 日志留痕。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: _anchor_state())
     _arm_unbound(monkeypatch)
     from src.domains.mgmt import public as mgmt_public
@@ -193,7 +186,6 @@ def test_block_audit_failure_falls_back_to_structured_log(monkeypatch, capsys):
 
 def test_hook_top_level_cannot_verify_blocked_without_anchor(monkeypatch, capsys):
     """AC3：钩子顶层兜底的 cannot-verify 无锚点时设置开关也阻断。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {})
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
@@ -208,7 +200,6 @@ def test_hook_top_level_cannot_verify_blocked_without_anchor(monkeypatch, capsys
 
 def test_hook_top_level_cannot_verify_blocked_with_anchor(monkeypatch, capsys):
     """AC3：钩子顶层兜底即便分支有守卫锚点也阻断，并写非成功审计。"""
-    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(bg, "load_lease_state",
                         lambda *a, **k: _anchor_state(sha="old-sha"))
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
