@@ -30,7 +30,7 @@ if [ -n "$BAD" ]; then echo "$BAD"; echo "  ❌ 疑似凭据/开发机路径入 
 # ── ③ 影响面机械检索（★治「改一个引出另一个」的核心★）───────
 echo "── [3/4] 影响面机械检索（触达符号 → 全调用点 → 源级断言套件）"
 # 取本轮 diff 中被修改的函数/符号名（AST 级，比 grep 行级准）
-SYMS=$($PY - <<'PYEOF'
+SYMS=$("$PY" - <<'PYEOF'
 import ast, subprocess, sys
 diff_files = subprocess.run(["git","diff","--name-only","HEAD"],capture_output=True,text=True).stdout.split()
 for f in diff_files:
@@ -73,13 +73,13 @@ else
     echo "$HIT_TESTS" | sed 's/^/    /'
     if [ $QUICK -eq 0 ]; then
       echo "  → 运行命中套件..."
-      RES=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | tail -1)
+      RES=$("$PY" -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | tail -1)
       echo "  $RES"
       if echo "$RES" | grep -qE "[1-9][0-9]* failed"; then
         # 失败用例基线对照（存量豁免）：无改动基线同样红的用例（机械检索的撞名代价）不判 PR。
-        _FAILED=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
+        _FAILED=$("$PY" -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
         git stash -q
-        _BASE_FAILED=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
+        _BASE_FAILED=$("$PY" -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
         git stash pop -q
         _NEWONLY=$(comm -13 <(echo "$_BASE_FAILED") <(echo "$_FAILED"))
         if [ -n "$_NEWONLY" ]; then
@@ -99,7 +99,7 @@ fi
 # ── ④ base 基线对比（原子回归双跑差值的本地等价）─────────────
 echo "── [4/4] 基线对比（双跑差值本地等价：失败集 vs weekly-13 基线）"
 if [ $QUICK -eq 1 ]; then echo "  （quick 模式跳过）"; else
-  $PY -m pytest -q --tb=no -p no:cacheprovider tests/mgmt/test_git_repo_api.py 2>/dev/null | grep FAILED | sort > "$TMP_BASE/.push_failset.$$.txt"
+  "$PY" -m pytest -q --tb=no -p no:cacheprovider tests/mgmt/test_git_repo_api.py 2>/dev/null | grep FAILED | sort > "$TMP_BASE/.push_failset.$$.txt"
   _FAILSET="$TMP_BASE/.push_failset.$$.txt"
   if diff -q "$GUARD_BASELINE" "$_FAILSET" >/dev/null 2>&1; then
     echo "  ✅ git_repo_api 失败集与 weekly-13 基线零差异"

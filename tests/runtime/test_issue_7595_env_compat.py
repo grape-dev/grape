@@ -35,7 +35,7 @@ def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
     lib = GUARD_ENV.read_text(encoding="utf-8")
     assert "GRAPE_GUARD_PY" in lib
     assert "VIRTUAL_ENV/Scripts/python.exe" in lib
-    assert "command -v py" in lib and "-3" in lib
+    assert "py -3" in lib and "sys.executable" in lib
     assert "cygpath -w" in lib
     assert "tempfile.mkdtemp" in lib
     assert "_json_string" in lib and "_json_body" in lib
@@ -112,16 +112,29 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
 
     bindir = tmp_path / "only_py"
     bindir.mkdir()
+    # 路径含空格：py 启动器必须解析成真实解释器路径，且调用方加引号后可执行。
+    spaced_dir = tmp_path / "dir with space"
+    spaced_dir.mkdir()
+    real_py = spaced_dir / "python3"
+    real_py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    real_py.chmod(0o755)
     fake_launcher = bindir / "py"
-    fake_launcher.write_text("#!/bin/sh\n")
+    fake_launcher.write_text(
+        f'#!/bin/sh\nif [ "$1" = "-3" ] && [ "$2" = "-c" ]; then printf \'%s\\n\' \'{real_py}\'; fi\n',
+        encoding="utf-8")
     fake_launcher.chmod(0o755)
+    env = {"PATH": str(bindir), "HOME": str(tmp_path),
+           "GRAPE_GUARD_PY": "", "GRAPE_PYTHON": ""}
     r = subprocess.run(
         ["/bin/bash", "-c", f"{fn}\n_pick_py"],
-        text=True, capture_output=True,
-        env={"PATH": str(bindir), "HOME": str(tmp_path),
-             "GRAPE_GUARD_PY": "", "GRAPE_PYTHON": ""})
-    assert r.returncode == 0
-    assert r.stdout.strip() == f"{fake_launcher} -3"
+        text=True, capture_output=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(real_py)
+    r = subprocess.run(
+        ["/bin/bash", "-c", f"{fn}\nPY=\"$(_pick_py)\"\n\"$PY\" -c 'print(\"spaced-ok\")'"],
+        text=True, capture_output=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "spaced-ok"
 
 
 def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):

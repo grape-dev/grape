@@ -4,7 +4,8 @@
 # set -u。文件保存在 scripts/ 下，不单独执行。
 
 # 解释器发现链：GRAPE_GUARD_PY/GRAPE_PYTHON → VIRTUAL_ENV → 项目 .venv →
-# PATH python3 → python → Windows py -3。全部运行时解析，不写死机器路径。
+# PATH python3 → python → Windows py -3（解析为真实解释器路径）。
+# 返回单个可执行路径，调用方以引号包裹（路径可能含空格）。全部运行时解析，不写死机器路径。
 _pick_py() {
   for _cand in "${GRAPE_GUARD_PY:-}" "${GRAPE_PYTHON:-}"; do
     [ -n "$_cand" ] && [ -x "$_cand" ] && { printf '%s' "$_cand"; return 0; }
@@ -25,7 +26,12 @@ _pick_py() {
     [ -n "$_cand" ] && { printf '%s' "$_cand"; return 0; }
   done
   _cand="$(command -v py 2>/dev/null || true)"
-  if [ -n "$_cand" ]; then printf '%s -3' "$_cand"; return 0; fi
+  if [ -n "$_cand" ]; then
+    # Windows py launcher 带 -3 参数，不能当可执行文件名回传给调用方；
+    # 解析成真实解释器路径再返回。
+    _py_exe="$("$_cand" -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    if [ -n "$_py_exe" ] && [ -x "$_py_exe" ]; then printf '%s' "$_py_exe"; return 0; fi
+  fi
   return 1
 }
 
@@ -39,7 +45,7 @@ PY="$(_pick_py || true)"
 _native_tmp() {
   _base="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-}}}}"
   if [ -z "$_base" ]; then
-    $PY -c 'import tempfile; print(tempfile.mkdtemp(prefix="grape-guard-"))'
+    "$PY" -c 'import tempfile; print(tempfile.mkdtemp(prefix="grape-guard-"))'
     return 0
   fi
   case "$(uname -s 2>/dev/null || true)" in
@@ -51,13 +57,13 @@ _native_tmp() {
 
 TMP_BASE="$(_native_tmp)"
 mkdir -p "$TMP_BASE" 2>/dev/null \
-  || TMP_BASE="$($PY -c 'import tempfile;print(tempfile.mkdtemp(prefix="grape-guard-"))')"
+  || TMP_BASE="$("$PY" -c 'import tempfile;print(tempfile.mkdtemp(prefix="grape-guard-"))')"
 
 # jq 替代配方（jq 仅可选快路径；无 jq 时用 Python 标准输入 → json.dump 标准输出）：
 #   printf '%s' "$payload" | _json_string   # 输出 JSON 字符串体
 #   printf '%s' "$json"    | _json_body     # 压缩/校验 JSON 体
-_json_string() { $PY -c 'import json,sys; json.dump(sys.stdin.read(), sys.stdout, ensure_ascii=False)'; }
-_json_body() { $PY -c 'import json,sys; json.dump(json.load(sys.stdin), sys.stdout, ensure_ascii=False)'; }
+_json_string() { "$PY" -c 'import json,sys; json.dump(sys.stdin.read(), sys.stdout, ensure_ascii=False)'; }
+_json_body() { "$PY" -c 'import json,sys; json.dump(json.load(sys.stdin), sys.stdout, ensure_ascii=False)'; }
 
 # 基线失败集文件：随仓库副本保存（.git/ 内），不依赖任何主目录路径。
 GUARD_BASELINE="${GRAPE_GUARD_BASELINE:-$(git rev-parse --absolute-git-dir 2>/dev/null || echo .git)/wk13_base.txt}"
