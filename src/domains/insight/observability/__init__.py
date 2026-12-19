@@ -975,7 +975,8 @@ RUNTIME_TAGS_PROBE_FAILURES = Counter(
 # Issue #7586：引擎后端探活失败计数（服务端 observe_capability 归因出口）。
 # reason 与 classify_probe_failure_reason 同源：cli_missing 为终态（CLI 永久缺失），
 # 其余（enospc/edquot/disk_io_error/other）为瞬时/环境类——面板与告警按该标签分列，
-# 终态不计入抖动率。host 固定取服务端 hostname（服务端本地观测，无 worker 上报维度）。
+# 终态不计入抖动率。host 取 agent_runtimes.host_name（缺 CLI 的 worker 所在机器），
+# 读不到时才回退观测服务端 hostname。
 ENGINE_PROBE_FAILURES_METRIC = "grape_engine_probe_failure_total"
 
 ENGINE_PROBE_REASONS = ("cli_missing", "enospc", "edquot", "disk_io_error", "other")
@@ -989,12 +990,17 @@ ENGINE_PROBE_FAILURES = Counter(
 )
 
 
-def record_engine_probe_failure(reason: str = "other") -> None:
-    """记录一次引擎探活失败（reason 归一，未知桶按 other 计数，不丢数）。"""
+def record_engine_probe_failure(reason: str = "other", host: str | None = None) -> None:
+    """记录一次引擎探活失败（reason 归一，未知桶按 other 计数，不丢数）。
+
+    ``host`` 传被观测 runtime 的 host_name（定位缺 CLI 的 worker）；缺省回退
+    观测服务端 hostname，仅为旧调用方保留。
+    """
     r = (reason or "").strip().lower()
     if r not in ENGINE_PROBE_REASONS:
         r = "other"
-    ENGINE_PROBE_FAILURES.labels(host=_metric_host(), reason=r).inc()
+    h = (str(host or "").strip()[:120]) or _metric_host()
+    ENGINE_PROBE_FAILURES.labels(host=h, reason=r).inc()
 
 
 def _metric_host() -> str:
