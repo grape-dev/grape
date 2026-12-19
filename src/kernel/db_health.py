@@ -73,12 +73,10 @@ def is_stale_error(exc: BaseException) -> bool:
 
 
 def is_sqlite_conn(conn: Any) -> bool:
-    """SQLite 连接判别（含 SelfHealingSQLiteDB 代理）。
+    from src.kernel.session_manager import _LazyDB
 
-    迁移脚本等按 ``isinstance(conn, sqlite3.Connection)`` 分叉双方言；自愈代理
-    接入后 engine_wiring._connect 对 SQLite 返回代理对象，老判据会把 SQLite
-    误判成 MySQL 走 information_schema → no such table。统一经此判别。
-    """
+    if isinstance(conn, _LazyDB):
+        conn = conn.raw
     return isinstance(conn, (sqlite3.Connection, SelfHealingSQLiteDB))
 
 

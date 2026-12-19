@@ -3477,13 +3477,7 @@ def _fn_add_agent_tasks_trace_context() -> None:
     """
     with db_lock:
         c = db.cursor()
-        # 非 owner 库（mgmt/insight）的 agent_tasks 是跨库可更新视图：ALTER 必然 1346/1347，
-        # 列只能加在 owner 基表上（grape_runtime_db），可见性由 scripts/sync_domain_views.py
-        # 重建视图保证。视图场景直接跳过，避免每次启动刷 ERROR。
-        _row = c.execute(
-            "SELECT TABLE_TYPE FROM information_schema.tables "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_tasks'").fetchone()
-        if _row and str(_row[0]).upper() == "VIEW":
+        if not _is_base_table(c, "agent_tasks"):
             log.info("agent_tasks 在本库为跨库视图，trace_context 归属 owner 基表，跳过 ALTER")
             return
         _ensure_column(c, "agent_tasks", "trace_context", "TEXT",
