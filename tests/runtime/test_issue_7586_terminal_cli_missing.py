@@ -72,10 +72,10 @@ class TestProbeResolver:
         monkeypatch.setattr(oa, "is_gui_desktop_host",
                             lambda cli, path: path == "/usr/local/bin/codearts")
         monkeypatch.setattr(oa.shutil, "which", lambda cli: None)
-        real_isfile = os.path.isfile
 
         def fake_isfile(path):
-            return path == "/usr/local/bin/codearts" or real_isfile(path)
+            # 只放行桌面宿主位，隔离本机 codearts 专属安装位的真实文件
+            return path == "/usr/local/bin/codearts"
 
         monkeypatch.setattr(oa.os.path, "isfile", fake_isfile)
         assert oa.find_cli("codearts") == ""

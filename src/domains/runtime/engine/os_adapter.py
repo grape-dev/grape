@@ -288,7 +288,18 @@ def engine_search_paths(engine_name: str) -> list[str]:
     cli = name
     if not cli:
         return []
-    candidates = [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
+    # Issue #7586：systemd 窄 PATH 下 CLI 常落在 PATH 外的安装位——
+    # /usr/local/bin（make install / 手工放置）、npm global（~/.npm-global/bin）、
+    # bun（~/.bun/bin，root 形态 /root/.bun/bin）。可执行性由 find_cli_candidates
+    # 的 isfile+X_OK 与 is_gui_desktop_host 排除负责，这里只列候选位。
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".local", "bin", cli),
+        os.path.join("/usr/local/bin", cli),
+        os.path.join(home, ".npm-global", "bin", cli),
+        os.path.join(home, ".bun", "bin", cli),
+        os.path.join("/root/.bun/bin", cli),
+    ]
     # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
     # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
     # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
@@ -301,7 +312,8 @@ def engine_search_paths(engine_name: str) -> list[str]:
                                       "installers", "bin", "codearts"))
         candidates.append(os.path.join(home, ".codeartsdoer", "installers",
                                        "codearts"))
-    return candidates
+    seen: set = set()
+    return [p for p in candidates if not (p in seen or seen.add(p))]
 
 
 def _codearts_desktop_install_dirs() -> list[str]:

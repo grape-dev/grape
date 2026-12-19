@@ -65,6 +65,17 @@ def is_missing_cli_error(text: str) -> bool:
     return bool(_MISSING_CLI_RE.search(s) or _COMMAND_NOT_FOUND_RE.search(s))
 
 
+def is_cli_missing_reason(text: str) -> bool:
+    """探针/失败文案是否指向「引擎 CLI 自身缺失」（Issue #7586 终态归因入口）。
+
+    覆盖 is_missing_cli_error 的命令解析失败形态与 worker 探针的固定 skip 文案
+    ``not installed``；调用方（backend_health.classify_probe_failure_reason）据此
+    归入 cli_missing，与 enospc/disk_io_error 等瞬时/环境类互斥。
+    """
+    s = str(text or "").strip()
+    return bool(is_missing_cli_error(s) or _PROBE_NOT_INSTALLED_RE.match(s))
+
+
 def _path_usable(path: str) -> str:
     if not path:
         return ""
@@ -99,7 +110,15 @@ def probe_engine_capability(engine_name: str, cli_path: str = "",
             if cached and _now - float(cached.get("_cached_at") or 0) < _ttl:
                 return {k: v for k, v in cached.items() if k != "_cached_at"}
 
-    resolver = which or shutil.which
+    # Issue #7586：默认解析器与执行侧收敛为同一真源 os_adapter.find_cli（含
+    # ~/.local/bin、/usr/local/bin、npm global、~/.bun/bin fallback 与 GUI 宿主
+    # 排除），消除 systemd 窄 PATH 下「探针判缺、执行侧能跑」的假 unavailable。
+    # 函数级 import：os_adapter 反向依赖本模块的能力探测，模块级引入会成环。
+    if which is not None:
+        resolver = which
+    else:
+        from src.domains.runtime.engine import os_adapter as _os_adapter
+        resolver = _os_adapter.find_cli
     executable = ""
     reason = ""
     try:
