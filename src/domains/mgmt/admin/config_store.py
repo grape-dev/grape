@@ -671,9 +671,10 @@ def _global_bot_token_swap_wrapper(provider: str, old_token: str, new_token: str
 class WebhookDialectUnresolved(RuntimeError):
     """平台 webhook 方言无法解析（CS3-08 fail-closed）。
 
-    换发流程必须先知道该平台是 owner 模式（`github_web`，验签密钥恒为平台随机值）
+    换发流程必须先知道该平台是 owner 模式（`github_web` 方言恒 owner，或
+    `webhook_path_b`——如 gitlab_v4 / 迁移后的 gitcode，验签密钥恒为平台随机值）
     还是 path A（hook 密码=bot token）才能决定写什么 secret。判不出来时**不得**
-    回落 `new_token`：对 `github_web` 那等于把 OAuth/bot token 重新当验签密钥写进
+    回落 `new_token`：对 owner 平台那等于把 OAuth/bot token 重新当验签密钥写进
     上游与 rc，正是 Issue #5374 要消除的 token-as-secret 形态，而且库内 secret
     与新 hook 不一致会继续全量 403。
     """
@@ -682,10 +683,11 @@ class WebhookDialectUnresolved(RuntimeError):
 def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
     """全局换发时该平台重建 hook 用的密钥（Issue #5374 复审）。
 
-    owner 模式（`github_web`）的验签密钥恒为平台随机密钥，换发 token 只用于鉴权
-    建/删 hook；其余平台沿用「hook 密码=bot token」的 path A 语义。返回
-    ``(is_owner_dialect, secret)``，secret 会同时落 `managed_repos.webhook_secret`
-    （GitHub）与 rc 的 ``webhook`` 行。
+    owner 模式（`github_web` 方言，或 `webhook_path_b` 平台——与
+    ``owner_webhook_mode(resolve_use_path_b(...))`` 同源）的验签密钥恒为平台随机
+    密钥，换发 token 只用于鉴权建/删 hook；其余平台沿用「hook 密码=bot token」的
+    path A 语义。返回 ``(is_owner, secret)``，secret 会同时落
+    `managed_repos.webhook_secret` 与 rc 的 ``webhook`` 行。
 
     Raises:
         WebhookDialectUnresolved: 平台卡/方言解析失败——fail-closed（CS3-08）。
@@ -696,9 +698,11 @@ def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
         from src.domains.mgmt.user.repo_manager import (
             get_hosting_provider_config,
             new_webhook_secret,
+            owner_webhook_mode,
+            resolve_use_path_b,
         )
-        owner = str((get_hosting_provider_config(provider) or {}).get("webhook_dialect")
-                    or "") == "github_web"
+        _cfg = get_hosting_provider_config(provider) or {}
+        owner = owner_webhook_mode(_cfg, resolve_use_path_b(_cfg, _cfg.get("bot_token") or ""))
     except Exception as e:  # noqa: BLE001 - 判不出来就停手，见 docstring
         raise WebhookDialectUnresolved(f"{provider}: {e}") from e
     if owner:

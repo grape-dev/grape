@@ -1,12 +1,11 @@
 {
     "issue": 5993,
     "initial_total": 57,
-    "total": 56,
+    "total": 54,
     "items": [
         "src/api/git_repo_api.py|equality|if card is not None and str(getattr(card, \"dialect\", \"\") or \"\") == \"gitlab\":",
         "src/api/git_repo_api.py|equality|② 卡方言同族（`card.dialect == \"gitlab\"`）——自建实例卡（gitlab-corp 等）走纯配卡",
         "src/api/git_repo_api.py|membership|if e.status_code == 404 and p in (\"gitcode\", \"github\"):",
-        "src/domains/mgmt/admin/config_store.py|dialect|or \"\") == \"github_web\"",
         "src/domains/mgmt/auth/repo_roles.py|equality|if ident.get(\"provider\") == \"gitcode\":",
         "src/domains/mgmt/auth/repo_roles.py|equality|if ident.get(\"provider\") == \"github\":",
         "src/domains/mgmt/org_dispatch.py|dialect|elif dialect == \"gitlab_v4\":",
@@ -32,7 +31,6 @@
         "src/domains/mgmt/user/namespaces.py|equality|if card is not None and str(getattr(card, \"dialect\", \"\") or \"\") == \"gitlab\":",
         "src/domains/mgmt/user/namespaces.py|equality|return bool(card is not None and getattr(card, \"dialect\", \"\") == \"gitlab\")",
         "src/domains/mgmt/user/namespaces.py|membership|if provider in (\"gitcode\", \"github\", \"gitlab\", \"gitee\"):",
-        "src/domains/mgmt/user/repo_manager.py|dialect|\"webhook_path_b\": _wd == \"gitlab_v4\",",
         "src/domains/mgmt/user/repo_manager.py|dialect|if _wd == \"github_web\":",
         "src/domains/mgmt/user/repo_manager.py|dialect|if _wd == \"github_web\":",
         "src/domains/mgmt/user/repo_manager.py|dialect|if dialect == \"github_web\":",
