@@ -1777,9 +1777,13 @@ function togglePicker(type) {
 }
 // 点浮层与触发按钮之外的地方关闭（捕获阶段，不阻挡按钮自身事件）
 function onPickerDocClick(ev) {
-  if (!pickerOpen.value) return
   const t = ev.target
-  if (!t || typeof t.closest !== 'function') return
+  const inside = t && typeof t.closest === 'function'
+  if (attachmentMenu.value && attachmentMenu.value.open && !(inside && t.closest('.cv__attachments'))) {
+    attachmentMenu.value.open = false
+  }
+  if (!pickerOpen.value) return
+  if (!inside) return
   if (t.closest('.chat-picker-pop')) return
   if (t.closest('#chatModelBtn') || t.closest('#chatSkillBtn') || t.closest('#chatPluginBtn')) return
   closePicker()
