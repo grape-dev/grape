@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import platform
 import secrets
@@ -388,14 +389,37 @@ def run_doctor(vp: Path, skip: bool, strict: bool) -> None:
         warn("自检有告警，继续启动（--strict 可令其失败即停）")
 
 
+def positive_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        die(f"{name} 必须为正数（秒）")
+    if not math.isfinite(value) or value <= 0:
+        die(f"{name} 必须为正数（秒）")
+    return value
+
+
+# 本机开发按秒检查进程存活，单次探测沿用管理服务容器的健康检查预算。
+HEALTH_POLL_INTERVAL_SECONDS = positive_seconds("GRAPE_QUICKSTART_POLL_INTERVAL", 1)
+HEALTH_PROBE_TIMEOUT_SECONDS = positive_seconds("GRAPE_QUICKSTART_PROBE_TIMEOUT", 5)
+# 服务管理器的停机窗口覆盖默认摘流及 main、webhook 顺序等待。
+STOP_WAIT_TIMEOUT_SECONDS = positive_seconds("GRAPE_QUICKSTART_STOP_TIMEOUT", 45)
+
+
 def wait_health(urls: list[str], seconds: int, proc: subprocess.Popen | None = None) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            return False
-        if all(healthy(url, min(2, max(0.1, deadline - time.monotonic()))) for url in urls):
+        for url in urls:
+            if proc is not None and proc.poll() is not None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not healthy(url, min(HEALTH_PROBE_TIMEOUT_SECONDS, remaining)):
+                break
+        else:
             return proc is None or proc.poll() is None
-        time.sleep(0.5)
+        time.sleep(min(HEALTH_POLL_INTERVAL_SECONDS, max(0, deadline - time.monotonic())))
     return False
 
 
@@ -407,7 +431,7 @@ def stop_native(proc: subprocess.Popen) -> None:
     else:
         proc.terminate()
     try:
-        proc.wait(timeout=30)
+        proc.wait(timeout=STOP_WAIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()

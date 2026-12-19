@@ -22,6 +22,16 @@ cd grape
 
 脚本会创建 `.venv`、安装依赖、按需构建前端并执行自检。服务就绪后打开 [登录页](http://localhost:3000)。按 `Ctrl+C` 停止服务。去掉 `--foreground` 可在后台运行，日志写入 `logs/start.log`。需要阿里云 PyPI 镜像时加 `--mirror`。
 
+如需调整启动等待，请在运行脚本前设置环境变量，单位为秒。
+
+| 环境变量 | 默认值 | 取值依据 |
+| --- | --- | --- |
+| `GRAPE_QUICKSTART_POLL_INTERVAL` | 1 | 沿用 [本地多进程启动脚本](scripts/dev_four_process.sh) 的重试间隔，避免服务未就绪时连续发送请求。 |
+| `GRAPE_QUICKSTART_PROBE_TIMEOUT` | 5 | 沿用 [Compose 管理服务](compose.yaml) 的健康检查超时。单次探测最多使用剩余的启动预算。 |
+| `GRAPE_QUICKSTART_STOP_TIMEOUT` | 45 | 启动超时后沿用 [主服务的 systemd 停机窗口](deploy/systemd/grape-server.service)。生产模式启用摘流时，默认排空 5 秒，随后依次等待 main 和 webhook，各最多 20 秒。 |
+
+调整生产环境的摘流或关停时间后，启动器的停止等待时间应至少覆盖 `GRAPE_DRAIN_SECONDS + 2 × GRAPE_STOP_TIMEOUT`。Windows 通过 `taskkill /T /F` 直接终止进程树。
+
 以下手动安装步骤供需要自行管理环境的用户使用。已用脚本启动的用户可直接查看[平台配置](docs/CONFIGURATION.zh.md)。
 
 ## 手动安装 · Windows（PowerShell）
