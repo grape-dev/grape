@@ -1125,8 +1125,14 @@ def _mark_legacy_read(reason: str) -> None:
         f"column set for {_LEGACY_READ_TTL_SECONDS}s ({reason})")
 
 
-def _score_row_to_dict(runtime_id: int, row, cols=_SCORE_READ_COLS) -> dict:
-    """按列集把一行映射成读档 dict；旧列集缺的新列取 0/空（与写侧降级同口径）。"""
+def _score_row_to_dict(runtime_id: int, row, cols=_SCORE_READ_COLS,
+                       session: dict | None = None) -> dict:
+    """按列集把一行映射成读档 dict；旧列集缺的新列取 0/空（与写侧降级同口径）。
+
+    ``session`` 非空时用调用方批量预取的 session 态，不再逐行读 agent_runtimes
+    （Issue #6864：列表批量读路径已一次 IN 取回）；缺该 id（无行/批量失败）传
+    ``None``，回落单条 _session_fields。传空 dict 等同于缺该 id，不得吞掉 session 键。
+    """
     raw = dict(zip(cols, row))
     data = {
         "runtime_id": runtime_id,
@@ -1148,7 +1154,7 @@ def _score_row_to_dict(runtime_id: int, row, cols=_SCORE_READ_COLS) -> dict:
     }
     data.update(_stats_caliber_fields())
     data.update(_derive_health_flag(data))
-    data.update(_session_fields(runtime_id))
+    data.update(session if session else _session_fields(runtime_id))
     return data
 
 
@@ -1218,11 +1224,69 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
 
 
 def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> dict[int, dict]:
-    """批量获取多个引擎的健康度。返回 {runtime_id: health_data}。"""
+    """批量获取多个引擎的健康度。返回 {runtime_id: health_data}。
+
+    Issue #6864：列表/总览路径（如 get_all_health_scores、引擎列表）逐台调
+    get_health_score 会把 N 次 runtime_health_scores 读 + N 次 session 态读
+    全排进全局 db_lock（实测 340 台 → 340 次/请求）。这里一次 IN 取档、
+    一次 session_states 批量取 session 态；无行/读失败的 id 回落单条路径，
+    返回口径与逐台调用完全一致。force_refresh 维持逐台现算。
+    """
+    from src.domains.runtime.engine.session_guard import (
+        normalize_runtime_ids, session_states,
+    )
+
+    ids = normalize_runtime_ids(runtime_ids)
+    if not ids:
+        return {}
+    if force_refresh:
+        return {rid: get_health_score(rid, force_refresh=True) for rid in ids}
+    # session 态批量取（一次 IN）；失败时留空 dict，逐行 _score_row_to_dict 回落单条
+    session_map = {}
+    try:
+        session_map = session_states(ids) or {}
+    except Exception as e:  # noqa: BLE001 - 观测字段缺失不得阻断健康度主链路
+        log.warning(f"health_scorer: bulk session read skipped for {len(ids)} ids: {e}")
+
+    _use_legacy = _legacy_read_active()
+    cols = _SCORE_READ_COLS_LEGACY if _use_legacy else _SCORE_READ_COLS
+    marks = ",".join("?" * len(ids))
+
+    def _fetch(use_cols):
+        q = ("SELECT runtime_id, " + ", ".join(use_cols) +
+             " FROM runtime_health_scores WHERE runtime_id IN (" + marks + ")")
+        with _lock():
+            c = _db().cursor()
+            c.execute(q, tuple(ids))
+            return {int(r[0]): tuple(r[1:]) for r in (c.fetchall() or [])}
+
+    rows = {}
+    try:
+        rows = _fetch(cols)
+    except Exception as e:
+        if _is_missing_column_error(e):
+            if _use_legacy:
+                log.warning(f"health_scorer: legacy bulk read failed: {e}")
+            else:
+                _mark_legacy_read(f"bulk health read: {e}")
+                cols = _SCORE_READ_COLS_LEGACY
+                try:
+                    rows = _fetch(cols)
+                except Exception as e2:  # noqa: BLE001 - 降级读也失败时逐台回落
+                    log.warning(f"health_scorer: legacy bulk read failed: {e2}")
+        else:
+            log.warning(f"health_scorer: bulk read failed: {e}")
+
     result = {}
-    for rid in runtime_ids:
-        if rid:
-            result[rid] = get_health_score(rid, force_refresh=force_refresh)
+    for rid in ids:
+        row = rows.get(rid)
+        if row is None:
+            # 无读档/读失败 → 单条路径兜底（含现算），保证与逐台调用同结果
+            result[rid] = get_health_score(rid) or _empty_score(rid)
+            continue
+        sess = session_map.get(rid) if isinstance(session_map, dict) else None
+        result[rid] = _score_row_to_dict(rid, row, cols,
+                                         session=sess if isinstance(sess, dict) else None)
     return result
 
 
@@ -1424,7 +1488,9 @@ def record_task_completion(runtime_id: int, status: str):
 def get_all_health_scores(force_refresh: bool = False) -> list[dict]:
     """获取所有已注册引擎的健康度（供 API 查询 / 前端展示）。
 
-    从 agent_runtimes 表读所有引擎 id，逐个计算健康分。
+    从 agent_runtimes 表读所有引擎 id，走 get_health_scores 批量读档 + 批量
+    session 态（Issue #6864：逐台调会把 N 次读排进全局 db_lock，列表/概览
+    接口每请求 N 次，实测 340 台 → 340 次/请求）。
     """
     try:
         with _lock():
@@ -1434,7 +1500,8 @@ def get_all_health_scores(force_refresh: bool = False) -> list[dict]:
     except Exception as e:
         log.warning(f"health_scorer: get_all_health_scores failed: {e}")
         return []
-    return [get_health_score(rid, force_refresh=force_refresh) for rid in rids]
+    scores = get_health_scores(rids, force_refresh=force_refresh)
+    return [scores[rid] for rid in rids if rid in scores]
 
 
 # ===== Issue #85: 定时刷新调度器 =====

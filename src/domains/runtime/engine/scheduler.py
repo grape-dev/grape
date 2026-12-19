@@ -1678,6 +1678,65 @@ def _autopilot_run_active_clause(alias: str = "e") -> str:
             ",".join("?" * len(_EXEC_TERMINAL_STATUSES)) + ")")
 
 
+def _active_autopilot_run(task_id: int) -> dict:
+    """同任务是否还有未收口的执行（与库级单飞同一判据）。
+
+    单飞在派发协程里拒绝时，触发接口早已返回成功，用户既看不到新记录、也不知道是谁
+    占着槽位；把同一判据前移到触发入口，才能把占用方直接告诉调用方。
+
+    两张表都归 runtime 域（configs/table_ownership.json：agent_tasks / autopilot_executions），
+    一律走 `_rt_cursor_for("runtime")` 与 `_single_flight_insert` 同源；三库拓扑下进程库
+    没有 agent_tasks，走进程库会查空/1146，探测永远落空。
+
+    探针仅作提示：两次读不在同一快照内，窗口期间新建的执行仍由派发侧库级单飞
+    （`_single_flight_insert`）权威拒绝；探测失败同样 fail-open 交回单飞。
+    """
+    _exec_ph = ",".join("?" * len(_EXEC_TERMINAL_STATUSES))
+    _task_ph = ",".join("?" * len(ACTIVE_TASK_STATUSES))
+    try:
+        with _rt_cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT id, status, started_at, created_at FROM autopilot_executions "
+                f"WHERE task_id=? AND status NOT IN ({_exec_ph}) "
+                "ORDER BY id DESC LIMIT 1",
+                (int(task_id), *_EXEC_TERMINAL_STATUSES)).fetchone()
+    except Exception as e:
+        log.warning(f"Autopilot: active-run probe failed for task {task_id}: {e}")
+        return {}
+    if row:
+        return {"kind": "execution", "id": int(row[0]), "status": row[1] or "",
+                "since": row[2] or row[3] or ""}
+    try:
+        with _rt_cursor_for("runtime") as c:
+            at = c.execute(
+                "SELECT id, status, started_at FROM agent_tasks "
+                f"WHERE issue_id=? AND status IN ({_task_ph}) "
+                "ORDER BY created_at DESC LIMIT 1",
+                (f"{_AUTOPILOT_ISSUE_ID_PREFIX}{int(task_id)}", *ACTIVE_TASK_STATUSES)
+            ).fetchone()
+    except Exception as e:
+        log.warning(f"Autopilot: active agent-task probe failed for task {task_id}: {e}")
+        return {}
+    if at:
+        return {"kind": "agent_task", "id": str(at[0]), "status": at[1] or "",
+                "since": at[2] or ""}
+    return {}
+
+
+# 「YYYY-MM-DDTHH:MM:SS」前 19 字符即秒精度时间戳（去掉微秒/时区尾巴供提示展示）
+_ISO_TS_SECONDS_LEN = 19
+
+
+def _active_run_message(active: dict) -> str:
+    """未收口运行的对外文案（前端直接展示在触发失败的提示里）。"""
+    _since = str(active.get("since") or "")[:_ISO_TS_SECONDS_LEN].replace("T", " ")
+    _who = (f"agent 任务 {active.get('id')}" if active.get("kind") == "agent_task"
+            else f"执行记录 {active.get('id')}")
+    _tail = f"，开始于 {_since}" if _since else ""
+    return (f"该任务仍有未结束的运行（{_who}，状态 {active.get('status') or '未知'}{_tail}）；"
+            "等它结束或先终止后再触发")
+
+
 def _single_flight_lock_name(task_id: int) -> str:
     return f"grape:autopilot:exec:single_flight:{int(task_id)}"
 
@@ -4960,6 +5019,11 @@ async def trigger_task_now(task_id: int, params: dict | None = None) -> dict:
         return {"ok": False, "message": _scan_reason}
     if task["id"] in _RUNNING_TASKS:
         return {"ok": False, "message": "task already running"}
+    _active = _active_autopilot_run(task["id"])
+    if _active:
+        _msg = _active_run_message(_active)
+        log.info(f"Autopilot: task {task['id']} manual trigger refused: {_msg}")
+        return {"ok": False, "message": _msg}
     task["_run_params"] = dict(params or {})
     asyncio.create_task(_execute_task(task))
     return {"ok": True, "message": "task triggered"}
