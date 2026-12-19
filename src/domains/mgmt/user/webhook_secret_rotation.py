@@ -739,10 +739,14 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 stats["errors"].append({"repo_key": k, "error": r["error"]})
             if callable(on_progress):
                 try:
-                    on_progress()
-                except Exception as e:  # noqa: BLE001 - 续期失败不阻断本轮，TTL 兜底
-                    log.warning(f"webhook secret rotation: progress callback failed: "
-                                f"{type(e).__name__}: {e}")
+                    progress_ok = on_progress()
+                except RotationLockLost:
+                    raise
+                except Exception as e:  # noqa: BLE001 - 续期异常按锁丢失处理，立即中止
+                    raise RotationLockLost(
+                        f"progress callback failed: {type(e).__name__}: {e}") from e
+                if progress_ok is False:
+                    raise RotationLockLost("distributed lock lost during rotation")
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
@@ -776,6 +780,10 @@ class RotationJobConflict(RuntimeError):
         self.active_job_id = active_job_id
         self.status = status
         super().__init__(f"webhook rotation job already active: {active_job_id} ({status})")
+
+
+class RotationLockLost(RuntimeError):
+    """轮换分布式锁续期失败/丢失，必须中止剩余批次避免与他实例并发改上游。"""
 
 
 def _job_db():
@@ -920,6 +928,9 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
         active = _ROTATION_JOBS.get(_ROTATION_ACTIVE_JOB) if _ROTATION_ACTIVE_JOB else None
         if active is not None:
             raise RotationJobConflict(active["job_id"], str(active.get("status") or "running"))
+        _trim_job_memory_locked()
+        # 占位与 active job 必须在同一次加锁内完成，避免并发提交读到空槽
+        _ROTATION_JOBS[job_id] = job
         _ROTATION_ACTIVE_JOB = job_id
 
     lock_key = _rotation_lock_key(provider)
@@ -939,9 +950,6 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
         job["_lock_key"] = lock_key
         job["_lock_holder"] = holder
         _db_insert_job(job)
-        with _ROTATION_JOBS_LOCK:
-            _trim_job_memory_locked()
-            _ROTATION_JOBS[job_id] = job
         t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
                              daemon=True, name=f"webhook-rotation-{job_id[:8]}")
         t.start()
@@ -992,10 +1000,18 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
 
     def _renew():
         if not lock_key or not lock_holder:
-            return
+            return True
         from src.kernel.lock import renew_lock
-        if not renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=lock_holder):
-            log.warning(f"webhook secret rotation: lock renew failed ({job_id})")
+        try:
+            ok = bool(renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=lock_holder))
+        except Exception as e:  # noqa: BLE001 - 锁续期异常按丢失处理，fail-closed
+            log.warning(f"webhook secret rotation: lock renew failed ({job_id}): "
+                        f"{type(e).__name__}: {e}")
+            raise RotationLockLost(f"lock renew failed: {type(e).__name__}: {e}") from e
+        if not ok:
+            log.warning(f"webhook secret rotation: lock renew returned false ({job_id})")
+            raise RotationLockLost("lock renew returned false")
+        return True
     try:
         result = rotate_all_repo_webhook_secrets(**params, on_progress=_renew)
         with _ROTATION_JOBS_LOCK:

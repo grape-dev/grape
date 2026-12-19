@@ -41231,7 +41231,7 @@
           "limit": {
             "type": "integer",
             "title": "Limit",
-            "description": "本轮最多处理仓数（默认 20；0=不限，慎用）",
+            "description": "本轮最多处理仓数（默认 20；0=使用服务端上限 200）",
             "default": 20
           },
           "force": {
@@ -44299,6 +44299,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "709f8890f",
-  "x-generated-at": "2026-12-19T17:13:04.181853+00:00"
+  "x-source-commit": "4f790335a",
+  "x-generated-at": "2026-12-19T17:47:51.329408+00:00"
 }

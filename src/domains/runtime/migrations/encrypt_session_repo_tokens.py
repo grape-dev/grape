@@ -39,7 +39,9 @@ def encrypt_session_repo_tokens(dry_run: bool = False) -> dict:
             report["error"] = f"{TABLE} 不可探测: {type(e).__name__}"
             log.info(f"202612190003 {report['error']}，跳过")
             return report
-    last_id = 0
+    # devops_agent_session.id 是 TEXT（uuid）；游标初值用空串，避免 MySQL 把
+    # TEXT 与整数 0 比较时做数值转换导致首查漏行。
+    last_id = ""
     while True:
         with db_lock:
             c = db.cursor()

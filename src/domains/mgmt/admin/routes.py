@@ -1143,7 +1143,7 @@ def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
             summary="Get async webhook secret rotation job status")
 def admin_get_webhook_rotation_job(job_id: str,
                                    admin: dict = Depends(require_admin)):
-    """查询轮换任务状态/进度/结果。任务记录为进程内短期状态（最多保留 100 条）。"""
+    """查询轮换任务状态/进度/结果。任务状态落共享表，跨 worker/重启可查。"""
     from src.domains.mgmt.user.webhook_secret_rotation import get_rotation_job
 
     job = get_rotation_job(job_id)

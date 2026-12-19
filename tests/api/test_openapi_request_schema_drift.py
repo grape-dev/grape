@@ -45,6 +45,8 @@ REQUEST_MODELS = (
     # Issue #7395：`CreateTaskBody.repo_key` 由可选转必填，两份契约副本必须同步再生——
     # 否则按契约生成客户端会漏传 `repo_key` 而吃 422。
     ("src.domains.mgmt.routes.autopilot", "CreateTaskBody"),
+    # PR #4329：轮换任务 limit 语义更新为 0=服务端上限 200，契约副本必须同步锁住。
+    ("src.domains.mgmt.admin.routes", "RotateWebhookSecretsBody"),
 )
 
 
@@ -87,3 +89,13 @@ def test_change_email_second_factor_fields_are_contract_visible():
         assert "password" in props and "old_email_code" in props, copy_path.name
         required = _schema_name(copy_path, "ChangeEmailBody").get("required") or []
         assert set(required) == {"new_email", "code"}, copy_path.name
+
+def test_rotate_webhook_body_limit_description_matches_impl():
+    """CS8-05: limit 语义变更（0=服务端上限 200）必须同步到两份契约副本。"""
+    import importlib
+    mod = importlib.import_module("src.domains.mgmt.admin.routes")
+    impl = mod.RotateWebhookSecretsBody.model_json_schema()
+    for copy_path in CONTRACT_COPIES:
+        contract = _schema_name(copy_path, "RotateWebhookSecretsBody")
+        assert (contract["properties"]["limit"].get("description")
+                == impl["properties"]["limit"].get("description")), copy_path.name

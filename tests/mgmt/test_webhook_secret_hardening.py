@@ -1026,3 +1026,91 @@ def test_rotation_job_missing_logs_and_audits(monkeypatch):
     assert any(kw.get("detail", {}).get("reason") == "job_missing"
                for ev, kw in events)
     assert m._ROTATION_ACTIVE_JOB == ""
+
+
+def test_rotate_batch_aborts_on_progress_lock_lost(monkeypatch):
+    """CS7-10: 续期失败/锁丢失必须中止剩余批次，不得继续操作后续上游 hook。"""
+    m = _rot_mod()
+    calls = []
+
+    class _Cur:
+        def execute(self, sql, params=None):
+            return self
+        def fetchall(self):
+            return [("gitcode:a/b", 1, "", ""), ("gitcode:a/c", 2, "", "")]
+        def fetchone(self):
+            return (2,)
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+        def commit(self):
+            pass
+
+    class _Lock:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", _Lock())
+    monkeypatch.setattr(m, "rotate_repo_webhook_secret",
+                        lambda k, **kw: calls.append(k) or {
+                            "repo_key": k, "action": "skip_ok", "hook_id": 1,
+                            "verified": True, "error": ""})
+    try:
+        m.rotate_all_repo_webhook_secrets(
+            dry_run=True, provider="gitcode", limit=2,
+            on_progress=lambda: (_ for _ in ()).throw(m.RotationLockLost("lost")))
+        raise AssertionError("expected RotationLockLost")
+    except m.RotationLockLost:
+        pass
+    assert len(calls) == 1, f"锁丢失后不得继续处理剩余仓，实际调用 {calls}"
+
+
+def test_rotation_submit_reserves_active_slot_before_lock(monkeypatch):
+    """CS7-10: 首次加锁内必须同时占位+登记 job，第二个并发提交（不同 provider）立即 409。"""
+    m = _rot_mod()
+    import threading
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_acquire(*a, **kw):
+        entered.set()
+        release.wait(3)
+        return True
+
+    monkeypatch.setattr("src.kernel.lock.acquire_lock", slow_acquire)
+    monkeypatch.setattr("src.kernel.lock.release_lock", lambda *a, **kw: True)
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
+                        lambda **kw: {"scanned": 0, "rotated": 0, "skip_ok": 0,
+                                      "no_token": 0, "api_error": 0, "remaining": 0,
+                                      "unverifiable": 0})
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
+    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "")
+    err = []
+    def _first():
+        try:
+            m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
+        except Exception as e:  # noqa: BLE001
+            err.append(e)
+    t = threading.Thread(target=_first)
+    t.start()
+    assert entered.wait(2)
+    try:
+        try:
+            m.submit_rotation_job(dry_run=True, provider="gitee", limit=1)
+            raise AssertionError("expected RotationJobConflict")
+        except m.RotationJobConflict as e:
+            assert e.active_job_id == m._ROTATION_ACTIVE_JOB
+    finally:
+        release.set()
+        t.join(3)
+        import time as _time
+        for _ in range(100):
+            if not m._ROTATION_ACTIVE_JOB:
+                break
+            _time.sleep(0.01)
+    assert not err, err

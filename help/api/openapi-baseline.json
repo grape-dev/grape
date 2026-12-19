@@ -41231,7 +41231,7 @@
           "limit": {
             "type": "integer",
             "title": "Limit",
-            "description": "本轮最多处理仓数（默认 20；0=不限，慎用）",
+            "description": "本轮最多处理仓数（默认 20；0=使用服务端上限 200）",
             "default": 20
           },
           "force": {
@@ -44299,8 +44299,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "709f8890f",
-  "x-generated-at": "2026-12-19T17:13:21.589115+00:00",
-  "change_reason": "feat(webhook-rotation): submit rotation asynchronously and expose admin job status endpoint",
-  "updated_at": "2026-12-19T17:13:54.123702+00:00"
+  "x-source-commit": "4f790335a",
+  "x-generated-at": "2026-12-19T17:49:05.890115+00:00",
+  "change_reason": "docs(api): align rotation limit description with server cap",
+  "updated_at": "2026-12-19T17:49:36.303312+00:00"
 }

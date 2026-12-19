@@ -237,8 +237,13 @@ def test_dead_table_retirement_backup_before_drop_and_audit(monkeypatch, tmp_pat
     assert rep["dropped"] == ["user_accounts"]
     assert not rep["error"]
     files = list(tmp_path.iterdir())
-    assert files and "P-SECRET-1" in files[0].read_text(encoding="utf-8")
-    assert json.loads(files[0].read_text(encoding="utf-8"))["rows"][0]["token"] == "P-SECRET-1"
+    assert files
+    raw = files[0].read_text(encoding="utf-8")
+    assert "P-SECRET-2" not in raw, "备份文件不得出现凭据明文"
+    assert (files[0].stat().st_mode & 0o777) == 0o600
+    from src.domains.mgmt.migrations.dead_table_retirement import read_table_backup
+    restored = read_table_backup(str(files[0]))
+    assert restored["rows"][0]["token"] == "P-SECRET-1"
     audit = [x for x in events if isinstance(x, tuple) and x[0] == "dead_table_retirement"]
     assert audit and "P-SECRET-1" not in str(audit[0][1])
 

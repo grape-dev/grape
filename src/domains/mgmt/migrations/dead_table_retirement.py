@@ -32,15 +32,40 @@ def _default_backup_dir() -> str:
 
 
 def _export_table(path: str, table: str, cols: list, rows: list) -> None:
+    """导出整表备份并信封加密，文件显式收紧为仅属主可读（0600）。"""
+    from src.domains.mgmt.auth.credential_crypto import encrypt
+
     payload = {
         "table": table,
         "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "columns": cols,
         "rows": [dict(zip(cols, r)) for r in rows],
     }
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    cipher = encrypt(json.dumps(payload, ensure_ascii=False))
+    if not cipher:
+        raise RuntimeError("backup encryption returned empty payload")
+    bdir = os.path.dirname(path)
+    if bdir:
+        os.makedirs(bdir, exist_ok=True)
+        try:
+            os.chmod(bdir, 0o700)
+        except OSError:
+            pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(cipher)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def read_table_backup(path: str) -> dict:
+    """解密读取死表备份（恢复演练/人工核验用）。"""
+    from src.domains.mgmt.auth.credential_crypto import decrypt
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.loads(decrypt(f.read()))
 
 
 def drop_dead_tables(dry_run: bool = True, *, operator_id: "str | int" = 0,
