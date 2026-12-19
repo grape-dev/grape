@@ -22,6 +22,9 @@ from __future__ import annotations
 from src.kernel.db_errors import missing_schema
 
 #: 平台凭据列（与 mgmt.user.db 的 `_CRED_COLS` 同集合 + webhook_secret）
+#: 每页处理行数（锁内只读一页、写一页并提交，避免长事务/长时间持 db_lock）
+BATCH_SIZE = 200
+
 PLAINTEXT_CANDIDATE_COLUMNS = (
     "webhook_secret",
     "bot_gitcode_token",
@@ -69,38 +72,52 @@ def encrypt_managed_repo_secrets(dry_run: bool = False) -> dict:
         "error": "",
     }
     with db_lock:
-        c = db.cursor()
-        cols = _probe_columns(c)
-        if not cols:
-            report["probe_ok"] = False
-            report["error"] = "managed_repos 不可探测"
-            log.info("202612190001 managed_repos 不存在，跳过")
-            return report
-        for col in PLAINTEXT_CANDIDATE_COLUMNS:
-            if col not in cols:
-                report["missing_columns"].append(col)
-                report["per_column"][col] = 0
-                continue
-            rows = c.execute(
-                f"SELECT repo_key, {col} FROM managed_repos "
-                f"WHERE {col} IS NOT NULL AND {col} != ''").fetchall()
-            n = 0
-            for repo_key, val in rows:
-                report["scanned"] += 1
-                if is_ciphertext(str(val or "")):
-                    report["skipped"] += 1
-                    continue
-                report["would_encrypt"] += 1
-                n += 1
-                if dry_run:
-                    continue
-                c.execute(
-                    f"UPDATE managed_repos SET {col}=? WHERE repo_key=?",
-                    (encrypt(str(val or "")), repo_key))
-                report["encrypted"] += 1
-            report["per_column"][col] = n
-        if report["encrypted"]:
-            db.commit()
+        cols = _probe_columns(db.cursor())
+    if not cols:
+        report["probe_ok"] = False
+        report["error"] = "managed_repos 不可探测"
+        log.info("202612190001 managed_repos 不存在，跳过")
+        return report
+    for col in PLAINTEXT_CANDIDATE_COLUMNS:
+        if col not in cols:
+            report["missing_columns"].append(col)
+            report["per_column"][col] = 0
+            continue
+        n = 0
+        last_key = ""
+        while True:
+            with db_lock:
+                c = db.cursor()
+                rows = c.execute(
+                    f"SELECT repo_key, {col} FROM managed_repos "
+                    f"WHERE {col} IS NOT NULL AND {col} != '' AND repo_key > ? "
+                    f"ORDER BY repo_key LIMIT ?",
+                    (last_key, BATCH_SIZE)).fetchall()
+            if not rows:
+                break
+            last_key = str(rows[-1][0])
+            with db_lock:
+                c = db.cursor()
+                wrote = 0
+                for repo_key, val in rows:
+                    report["scanned"] += 1
+                    if is_ciphertext(str(val or "")):
+                        report["skipped"] += 1
+                        continue
+                    report["would_encrypt"] += 1
+                    n += 1
+                    if dry_run:
+                        continue
+                    c.execute(
+                        f"UPDATE managed_repos SET {col}=? WHERE repo_key=?",
+                        (encrypt(str(val or "")), repo_key))
+                    report["encrypted"] += 1
+                    wrote += 1
+                if wrote:
+                    db.commit()
+            if len(rows) < BATCH_SIZE:
+                break
+        report["per_column"][col] = n
     log.info(
         f"202612190001 managed_repos 凭据列就地加密完成（dry_run={dry_run} "
         f"scanned={report['scanned']} would_encrypt={report['would_encrypt']} "

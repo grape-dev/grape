@@ -1108,15 +1108,26 @@ def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
     超时；进度用 GET /api/admin/webhooks/rotate-secrets/{job_id} 查询。
 
     幂等：库内与上游一致 → skip；不一致或上游不可判定 → 重建（结果里 unverifiable 计数）。
-    失败只影响单个仓，可重复提交；默认 limit=20/轮。
+    并发保护：同一进程单飞，已有任务运行时返回 409（带 active_job_id），避免重复扫库与
+    同时操作同一批上游 hook；默认 limit=20/轮，SQL 层按 limit 限制读取行数。
     """
-    from src.domains.mgmt.user.webhook_secret_rotation import submit_rotation_job
-
-    job = submit_rotation_job(
-        dry_run=body.dry_run, provider=body.provider,
-        limit=max(0, int(body.limit or 0)), force=bool(body.force),
-        operator_id=admin.get("id") or 0,
+    from src.domains.mgmt.user.webhook_secret_rotation import (
+        RotationJobConflict, submit_rotation_job,
     )
+
+    try:
+        job = submit_rotation_job(
+            dry_run=body.dry_run, provider=body.provider,
+            limit=max(0, int(body.limit or 0)), force=bool(body.force),
+            operator_id=admin.get("id") or 0,
+        )
+    except RotationJobConflict as e:
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "message": "已有 webhook 轮换任务在运行，请等待其结束或查询其进度",
+            "active_job_id": e.active_job_id,
+            "status": e.status,
+        }) from None
     from src.domains.mgmt.auth.audit import log_audit
 
     log_audit("admin_webhook_secret_rotation", operator_id=admin.get("id"),

@@ -679,16 +679,25 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
         _cols = f", {wh_col}, {bot_col}"
     else:
         _cols = ""
+    _lim = max(0, int(limit or 0))
+    _where = " FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0"
     with db_lock:
         c = db.cursor()
-        rows = c.execute(
-            "SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'')"
-            + _cols +
-            " FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0 "
-            "ORDER BY repo_key", (f"{provider}:%",)).fetchall()
+        _sql = ("SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'')"
+                + _cols + _where + " ORDER BY repo_key")
+        _params: tuple = (f"{provider}:%",)
+        if _lim:
+            _sql += " LIMIT ?"
+            _params = (f"{provider}:%", _lim)
+        rows = c.execute(_sql, _params).fetchall()
+        if _lim:
+            _total_row = c.execute("SELECT COUNT(*)" + _where,
+                                   (f"{provider}:%",)).fetchone()
+            total = int((_total_row or (0,))[0] or 0)
+        else:
+            total = len(rows)
         db.commit()
-    all_keys = [r[0] for r in rows]
-    keys = all_keys[:int(limit)] if limit else all_keys
+    keys = [r[0] for r in rows]
 
     prefetch = _prefetch_context(keys, rows=rows, provider_name=provider)
     stats = {"dry_run": bool(dry_run), "provider": provider, "scanned": 0,
@@ -711,7 +720,7 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 stats["errors"].append({"repo_key": k, "error": r["error"]})
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
-    stats["remaining"] = max(0, len(all_keys) - stats["scanned"])
+    stats["remaining"] = max(0, total - stats["scanned"])
     log.info(f"webhook secret rotation batch: {stats['scanned']} scanned, "
              f"rotated={stats['rotated']} skip={stats['skip_ok']} "
              f"no_token={stats['no_token']} api_error={stats['api_error']} dry_run={dry_run}")
@@ -723,6 +732,16 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
 _ROTATION_JOBS: dict[str, dict] = {}
 _ROTATION_JOBS_LOCK = threading.Lock()
 _ROTATION_JOBS_LIMIT = 100
+_ROTATION_ACTIVE_JOB = ""
+
+
+class RotationJobConflict(RuntimeError):
+    """已有轮换任务在运行（单飞：避免并发扫库/同时操作同一批上游 hook）。"""
+
+    def __init__(self, active_job_id: str, status: str = "running"):
+        self.active_job_id = active_job_id
+        self.status = status
+        super().__init__(f"webhook rotation job already active: {active_job_id} ({status})")
 
 
 def _job_snapshot(job: dict) -> dict:
@@ -743,21 +762,39 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
         "provider": provider, "limit": int(limit), "force": bool(force),
         "result": None, "error": "",
     }
+    global _ROTATION_ACTIVE_JOB
     with _ROTATION_JOBS_LOCK:
+        active = _ROTATION_JOBS.get(_ROTATION_ACTIVE_JOB) if _ROTATION_ACTIVE_JOB else None
+        if active is not None:
+            raise RotationJobConflict(active["job_id"], str(active.get("status") or "running"))
+        _ROTATION_ACTIVE_JOB = job_id
         while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
-            oldest = next(iter(_ROTATION_JOBS))
+            # 不淘汰仍在运行的任务（active 必然保留）
+            oldest = next((jid for jid in _ROTATION_JOBS if jid != _ROTATION_ACTIVE_JOB), "")
+            if not oldest:
+                break
             _ROTATION_JOBS.pop(oldest, None)
         _ROTATION_JOBS[job_id] = job
-    t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
-                         daemon=True, name=f"webhook-rotation-{job_id[:8]}")
-    t.start()
+    try:
+        t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
+                             daemon=True, name=f"webhook-rotation-{job_id[:8]}")
+        t.start()
+    except Exception:
+        with _ROTATION_JOBS_LOCK:
+            if _ROTATION_ACTIVE_JOB == job_id:
+                _ROTATION_ACTIVE_JOB = ""
+            _ROTATION_JOBS.pop(job_id, None)
+        raise
     return _job_snapshot(job)
 
 
 def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
+    global _ROTATION_ACTIVE_JOB
     with _ROTATION_JOBS_LOCK:
         job = _ROTATION_JOBS.get(job_id)
         if not job:
+            if _ROTATION_ACTIVE_JOB == job_id:
+                _ROTATION_ACTIVE_JOB = ""
             return
         job["status"] = "running"
         job["started_at"] = _now()
@@ -788,6 +825,10 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
             job["error"] = f"{type(e).__name__}: {str(e)[:300]}"
             job["finished_at"] = _now()
         log.warning(f"webhook secret rotation job failed ({job_id}): {type(e).__name__}: {e}")
+    finally:
+        with _ROTATION_JOBS_LOCK:
+            if _ROTATION_ACTIVE_JOB == job_id:
+                _ROTATION_ACTIVE_JOB = ""
 
 
 def get_rotation_job(job_id: str) -> dict | None:

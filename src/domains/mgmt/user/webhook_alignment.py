@@ -485,6 +485,11 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
 
     返回 ``{"total", "cleared", "skipped", "items"}``；`apply=False` 只盘点。
     """
+    if not legacy_clear:
+        # 新口径：path A 的随机密钥必须保留；本任务不再是自愈手段（改由轮换引擎重建）。
+        # 直接早退，不做全表扫描/列表构造——该阶段仍挂在 15min 调度里。
+        return {"total": 0, "cleared": 0, "skipped": 0, "items": [],
+                "disabled": True, "reason": "legacy_clear_disabled"}
     from src.domains.mgmt.user.db import clear_managed_repo_webhook_secret
     from src.domains.mgmt.user.repo_manager import (
         get_hosting_provider_config,
@@ -500,12 +505,6 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
         rows = [{"repo_key": r[0]} for r in _paged_scan(
             "SELECT repo_key FROM managed_repos WHERE COALESCE(webhook_secret, '') <> ''")]
     summary = {"total": len(rows), "cleared": 0, "skipped": 0, "items": []}
-    if not legacy_clear:
-        # 新口径：path A 的随机密钥必须保留；本任务不再是自愈手段（改由轮换引擎重建）
-        summary["skipped"] = len(rows)
-        summary["items"] = [{"repo_key": str(r.get("repo_key") or ""),
-                             "action": "skip-legacy-clear-disabled"} for r in rows]
-        return summary
     for row in rows:
         repo_key = str(row.get("repo_key") or "")
         if not repo_key:

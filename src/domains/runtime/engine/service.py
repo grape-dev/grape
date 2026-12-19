@@ -1905,8 +1905,11 @@ def chat_target_claimable_reason(runtime_id: int) -> str:
         return _runtime_claimable_reason_locked(_rt_db.cursor(), runtime_id)
 
 
-def runtime_execution_kind(runtime_id: int) -> str:
+def runtime_execution_kind(runtime_id: int, credential_id=None) -> str:
     """返回该任务的有效执行通道（auto 语义下的推导 / 强制模式直接生效）：
+
+    ``credential_id``：调用方已查过的宿主 credential_id 可直接传入，避免同请求
+    重复执行 ``runtime_credential_id`` 查询（None=未提供，按 runtime_id 现查）。
 
     - 全局显式 direct/queue_remote → 直接返回该强制值（向后兼容；历史遗留
       queue_local 已废除，归为 direct 本机执行）
@@ -1921,7 +1924,7 @@ def runtime_execution_kind(runtime_id: int) -> str:
         if mode == "queue_local":      # queue_local 已废除（无本地 worker），按本机 direct 处理
             return EXEC_MODE_DIRECT
         return mode
-    cid = runtime_credential_id(runtime_id)
+    cid = runtime_credential_id(runtime_id) if credential_id is None else credential_id
     if cid is None:
         return EXEC_MODE_DIRECT
     if cid > 0:

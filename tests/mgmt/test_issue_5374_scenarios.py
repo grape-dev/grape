@@ -104,10 +104,10 @@ def test_s4_path_a_stale_secret_is_cleared_only_for_non_owner(monkeypatch):
         "bot_token": "global-bot"})
     rows = [{"repo_key": "gitcode:acme/pathA"}, {"repo_key": "github:acme/owner"},
             {"repo_key": "gitee:acme/pathA"}]
-    # 2026-12-19（无灰度）：路径 A 的随机密钥是验签真源 → 默认一律不清（整任务转为只读）
+    # 2026-12-19（无灰度）：路径 A 的随机密钥是验签真源 → 默认一律不清且不扫表
     out = align.clear_path_a_stale_secrets(rows_provider=lambda: rows)
     assert out["cleared"] == 0 and cleared == []
-    assert all(i["action"] == "skip-legacy-clear-disabled" for i in out["items"])
+    assert out.get("disabled") is True and out["items"] == [] and out["total"] == 0
     # 历史行为只在显式 legacy_clear=True 下可用（供排查，不得进常规调度）
     monkeypatch.setattr(db, "clear_managed_repo_webhook_secret",
                         lambda rk, **kw: cleared.append(rk) or True)

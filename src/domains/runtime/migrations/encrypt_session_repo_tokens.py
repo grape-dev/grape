@@ -16,6 +16,8 @@ from src.kernel.db_errors import missing_schema
 
 TABLE = "devops_agent_session"
 COLUMN = "repo_gitcode_token"
+#: 每页行数（锁内只处理一页并提交，避免全表 fetchall 长时间持 db_lock）
+BATCH_SIZE = 200
 
 
 def encrypt_session_repo_tokens(dry_run: bool = False) -> dict:
@@ -37,21 +39,36 @@ def encrypt_session_repo_tokens(dry_run: bool = False) -> dict:
             report["error"] = f"{TABLE} 不可探测: {type(e).__name__}"
             log.info(f"202612190003 {report['error']}，跳过")
             return report
-        rows = c.execute(
-            f"SELECT id, {COLUMN} FROM {TABLE} WHERE {COLUMN} IS NOT NULL AND {COLUMN} != ''"
-        ).fetchall()
-        for ident, val in rows:
-            report["scanned"] += 1
-            if is_ciphertext(str(val or "")):
-                report["skipped"] += 1
-                continue
-            if dry_run:
-                continue
-            c.execute(f"UPDATE {TABLE} SET {COLUMN}=? WHERE id=?",
-                      (encrypt(str(val or "")), ident))
-            report["encrypted"] += 1
-        if report["encrypted"]:
-            db.commit()
+    last_id = 0
+    while True:
+        with db_lock:
+            c = db.cursor()
+            rows = c.execute(
+                f"SELECT id, {COLUMN} FROM {TABLE} "
+                f"WHERE {COLUMN} IS NOT NULL AND {COLUMN} != '' AND id > ? "
+                f"ORDER BY id LIMIT ?",
+                (last_id, BATCH_SIZE)).fetchall()
+        if not rows:
+            break
+        last_id = rows[-1][0]
+        with db_lock:
+            c = db.cursor()
+            wrote = 0
+            for ident, val in rows:
+                report["scanned"] += 1
+                if is_ciphertext(str(val or "")):
+                    report["skipped"] += 1
+                    continue
+                if dry_run:
+                    continue
+                c.execute(f"UPDATE {TABLE} SET {COLUMN}=? WHERE id=?",
+                          (encrypt(str(val or "")), ident))
+                report["encrypted"] += 1
+                wrote += 1
+            if wrote:
+                db.commit()
+        if len(rows) < BATCH_SIZE:
+            break
     log.info(f"202612190003 会话令牌就地加密完成（dry_run={dry_run} "
              f"scanned={report['scanned']} encrypted={report['encrypted']} "
              f"skipped={report['skipped']}）")

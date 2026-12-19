@@ -76,19 +76,24 @@ from src.kernel.session_manager import (
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 
-def _chat_local_direct_blocked(rid) -> bool:
+def _chat_local_direct_blocked(rid, credential_id=None) -> bool:
     """控制面本机直连引擎是否被安全策略禁用。
 
     Issue #5294 的 ``disable_recognize_local_engine`` 此前主要约束「引擎选择/列表」，
     但 chat 的若干 direct 分支仍可以直接执行 ``credential_id=0`` 引擎；这里在真正
     执行 agent 之前再收一次口（集群模式下该开关默认开启）。
+
+    ``credential_id``：调用方已查过宿主 credential_id 时直接传入，避免同请求重复查
+    ``agent_runtimes``（None=未提供，按 rid 现查）。
     """
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
     if not disable_recognize_local_engine():
         return False
     try:
-        from src.domains.runtime.engine.service import runtime_credential_id
-        return (runtime_credential_id(rid) or 0) == 0
+        if credential_id is None:
+            from src.domains.runtime.engine.service import runtime_credential_id
+            credential_id = runtime_credential_id(rid)
+        return (credential_id or 0) == 0
     except Exception as e:  # noqa: BLE001 - 安全闸门不可判定时必须 fail-closed
         log.warning(f"chat local-direct guard failed closed (rid={rid}): "
                     f"{type(e).__name__}: {e}")
@@ -876,10 +881,13 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         await _push_reply_to_feishu(conv, user, _warn)
         return {"reply": CHAT_ENGINE_UNAVAILABLE_REPLY, "conversation_id": conv_id}
 
-    from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
+    from src.domains.runtime.engine.service import (
+        runtime_execution_kind, runtime_credential_id, EXEC_MODE_DIRECT,
+    )
     _rid = int(cfg.get("runtime_id") or 0)
-    kind = runtime_execution_kind(_rid)
-    if _chat_local_direct_blocked(_rid):
+    _cid = runtime_credential_id(_rid)
+    kind = runtime_execution_kind(_rid, credential_id=_cid)
+    if _chat_local_direct_blocked(_rid, _cid):
         _raise_local_direct_disabled()
     if kind != EXEC_MODE_DIRECT:
         # M2 D5：入队 + 前端轮询任务状态（打字机效果降级）
@@ -1060,26 +1068,29 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                                        repo_key, "chat") or 0
         except Exception:
             rid = 0
-    kind = runtime_execution_kind(rid)
+    from src.domains.runtime.engine.service import (
+        runtime_execution_kind, runtime_credential_id, EXEC_MODE_DIRECT,
+    )
+    cid = runtime_credential_id(rid)
+    kind = runtime_execution_kind(rid, credential_id=cid)
     # 本机引擎（credential_id=0）强制走 direct（queue_remote 模式下本机引擎入队 = 黑洞）
-    from src.domains.runtime.engine.service import runtime_credential_id
-    if (runtime_credential_id(rid) or 0) == 0:
+    if (cid or 0) == 0:
         kind = EXEC_MODE_DIRECT
-    if _chat_local_direct_blocked(rid):
+    if _chat_local_direct_blocked(rid, cid):
         _raise_local_direct_disabled()
     if kind != EXEC_MODE_DIRECT:
         # 本机直连行（credential_id=0）在 queue_remote 下无 claim 方：
         # 入队 = 永久 queued 黑洞（chat-task-blackhole-local-direct-2026-08.md）
         # rid=0 同样拦截（runtime_credential_id(0)=None → (None or 0)==0）
-        from src.domains.runtime.engine.service import runtime_credential_id
-        if (runtime_credential_id(rid) or 0) == 0 and backend_name:
+        if (cid or 0) == 0 and backend_name:
             # 配置行残留本机直连/未绑定 → queue_remote 下按 backend 名解析在线远端引擎
             #（存量 sess-cfg-* 行被 onboarding 写死 1 的兜底，解析不到才真拦截）
             from src.kernel.session_manager import _resolve_chat_runtime_id
             _rid2 = _resolve_chat_runtime_id(backend_name) or 0
             if _rid2:
                 rid = _rid2
-                kind = runtime_execution_kind(rid)
+                cid = runtime_credential_id(rid)
+                kind = runtime_execution_kind(rid, credential_id=cid)
         # 远端引擎离线/心跳超时 → 同样解析在线远端引擎兜底（与 handler_async 同源修复）
         if kind != EXEC_MODE_DIRECT:
             from src.domains.runtime.engine.service import _remote_runtime_ready
@@ -1088,8 +1099,9 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                 _rid3 = _resolve_chat_runtime_id(backend_name) or 0
                 if _rid3 and _remote_runtime_ready(_rid3):
                     rid = _rid3
-                    kind = runtime_execution_kind(rid)
-        if (runtime_credential_id(rid) or 0) == 0:
+                    cid = runtime_credential_id(rid)
+                    kind = runtime_execution_kind(rid, credential_id=cid)
+        if (cid or 0) == 0:
             _reply = "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎"
             add_message(conv_id, "agent", _reply, plugins=_plugins)
             await _push_reply_to_feishu(conv, user, _reply)
@@ -2281,10 +2293,11 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                                        repo_key, "chat") or 0
         except Exception:
             rid = 0
-    kind = runtime_execution_kind(rid)
-    if (runtime_credential_id(rid) or 0) == 0:
+    cid = runtime_credential_id(rid)
+    kind = runtime_execution_kind(rid, credential_id=cid)
+    if (cid or 0) == 0:
         kind = EXEC_MODE_DIRECT
-    if _chat_local_direct_blocked(rid):
+    if _chat_local_direct_blocked(rid, cid):
         _raise_local_direct_disabled()
 
     if kind != EXEC_MODE_DIRECT:
@@ -2295,8 +2308,9 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
             _rid3 = _resolve_chat_runtime_id(backend_name) or 0
             if _rid3 and _remote_runtime_ready(_rid3):
                 rid = _rid3
-                kind = runtime_execution_kind(rid)
-        if (runtime_credential_id(rid) or 0) == 0:
+                cid = runtime_credential_id(rid)
+                kind = runtime_execution_kind(rid, credential_id=cid)
+        if (cid or 0) == 0:
             _reply = "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎"
             add_message(conv_id, "agent", _reply, task_id=chat_task_id, generate_status=3, plugins=_plugins)
             await _push_reply_to_feishu(conv, user, _reply)
@@ -2741,12 +2755,14 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
             rid = 0
 
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT, runtime_credential_id
-    kind = runtime_execution_kind(rid)
-    if kind != EXEC_MODE_DIRECT and (runtime_credential_id(rid) or 0) == 0 and backend_name:
+    cid = runtime_credential_id(rid)
+    kind = runtime_execution_kind(rid, credential_id=cid)
+    if kind != EXEC_MODE_DIRECT and (cid or 0) == 0 and backend_name:
         from src.kernel.session_manager import _resolve_chat_runtime_id
         rid = _resolve_chat_runtime_id(backend_name) or 0
-        kind = runtime_execution_kind(rid)
-    if _chat_local_direct_blocked(rid):
+        cid = runtime_credential_id(rid)
+        kind = runtime_execution_kind(rid, credential_id=cid)
+    if _chat_local_direct_blocked(rid, cid):
         _raise_local_direct_disabled()
 
     # 本机直连 → 回退到 send/stream
@@ -2836,10 +2852,13 @@ def _execute_chat_task(task_id: str):
         cwd = task.get("cwd", "")
         plugins = task.get("plugins") or []
 
-        from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
-        kind = runtime_execution_kind(rid)
+        from src.domains.runtime.engine.service import (
+            runtime_execution_kind, runtime_credential_id, EXEC_MODE_DIRECT,
+        )
+        cid = runtime_credential_id(rid)
+        kind = runtime_execution_kind(rid, credential_id=cid)
         _exec_error = ""
-        if _chat_local_direct_blocked(rid):
+        if _chat_local_direct_blocked(rid, cid):
             _raise_local_direct_disabled()
 
         if kind == EXEC_MODE_DIRECT:

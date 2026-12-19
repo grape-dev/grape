@@ -563,19 +563,43 @@ _DEFAULT_CFG = {
     "strict_scene_engines": True,
 }
 
-def load_engine_selection() -> dict:
-    """读 configs/engine-selection.json；缺失/损坏回默认（默认也是"必选已注册引擎"，不回落 opencode）。"""
+#: 配置读取缓存：按 (path, mtime_ns, size) 复用解析结果，避免 chat 热路径每条消息都
+#: open + json.load。文件内容/修改时间变化时下一次调用即失效，语义仍是"改配置下一轮生效"。
+_SELECTION_CACHE: dict = {"key": None, "cfg": None}
+_SELECTION_CACHE_LOCK = threading.Lock()
+
+
+def _selection_cache_key():
     try:
-        if os.path.exists(_ENGINE_SELECTION_PATH):
+        st = os.stat(_ENGINE_SELECTION_PATH)
+        return (_ENGINE_SELECTION_PATH, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (_ENGINE_SELECTION_PATH, None, None)
+
+
+def load_engine_selection() -> dict:
+    """读 configs/engine-selection.json；缺失/损坏回默认（默认也是"必选已注册引擎"，不回落 opencode）。
+
+    读取结果按 mtime/size 缓存；只 stat 不重复 open/json.load，改文件立即失效。
+    """
+    key = _selection_cache_key()
+    with _SELECTION_CACHE_LOCK:
+        if _SELECTION_CACHE["key"] == key and _SELECTION_CACHE["cfg"] is not None:
+            return dict(_SELECTION_CACHE["cfg"])
+    cfg = dict(_DEFAULT_CFG)
+    try:
+        if key[1] is not None:
             with open(_ENGINE_SELECTION_PATH, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                cfg = dict(_DEFAULT_CFG)
                 cfg.update(data)
-                return cfg
     except Exception as e:
         log.warning(f"load_engine_selection failed: {e}")
-    return dict(_DEFAULT_CFG)
+        cfg = dict(_DEFAULT_CFG)
+    with _SELECTION_CACHE_LOCK:
+        _SELECTION_CACHE["key"] = key
+        _SELECTION_CACHE["cfg"] = dict(cfg)
+    return dict(cfg)
 
 _DISABLE_LOCAL_ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
 _TRUTHY_FLAGS = {"1", "true", "on", "yes", "y"}
@@ -616,18 +640,16 @@ def disable_recognize_local_engine(cfg: dict | None = None) -> bool:
     """
     if _flag_true(os.environ.get(_DISABLE_LOCAL_ENV)):
         return True
-    if cfg is None:
-        cfg = load_engine_selection()
-    if _flag_true((cfg or {}).get("disable_recognize_local_engine", False)):
-        return True
+    # 先看部署形态：生产/集群/remote 直接为真，零文件读取（原顺序会每条 chat 请求读盘）。
     mode = (os.environ.get("GRAPE_MODE", "") or "").strip().lower()
     env_name = (os.environ.get("GRAPE_ENV", "") or "").strip().lower()
     provider_mode = (os.environ.get("GRAPE_PROVIDER_MODE", "") or "").strip().lower()
-    return (
-        mode == "cluster"
-        or env_name in ("prod", "production")
-        or provider_mode == "remote"
-    )
+    if (mode == "cluster" or env_name in ("prod", "production")
+            or provider_mode == "remote"):
+        return True
+    if cfg is None:
+        cfg = load_engine_selection()
+    return _flag_true((cfg or {}).get("disable_recognize_local_engine", False))
 
 
 def local_engine_recognition_enabled(cfg: dict | None = None) -> bool:

@@ -861,3 +861,38 @@ def test_rotation_job_submit_and_status(monkeypatch):
     cur = m.get_rotation_job(job["job_id"])
     assert cur["status"] == "completed" and cur["result"]["scanned"] == 1
     assert m.get_rotation_job("missing") is None
+
+
+def test_rotation_job_single_flight_conflict(monkeypatch):
+    """已有轮换任务运行时重复提交必须拒绝（409 语义），不得并发扫库/打上游。"""
+    m = _rot_mod()
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_rotate(**kw):
+        started.set()
+        release.wait(3)
+        return {"scanned": 0, "rotated": 0, "skip_ok": 0, "no_token": 0,
+                "api_error": 0, "remaining": 0, "unverifiable": 0}
+
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets", slow_rotate)
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
+    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "")
+    try:
+        first = m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
+        assert started.wait(2)
+        try:
+            m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
+            raise AssertionError("expected RotationJobConflict")
+        except m.RotationJobConflict as e:
+            assert e.active_job_id == first["job_id"]
+    finally:
+        release.set()
+        import time as _time
+        for _ in range(100):
+            if not m._ROTATION_ACTIVE_JOB:
+                break
+            _time.sleep(0.01)
