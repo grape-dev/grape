@@ -81,7 +81,7 @@ def read_table_backup(path: str) -> dict:
         text = f.read()
     try:
         outer = json.loads(text)
-    except Exception:
+    except json.JSONDecodeError:
         outer = None
     if isinstance(outer, dict) and outer.get("format") == BACKUP_FORMAT:
         payload = outer.get("payload")
