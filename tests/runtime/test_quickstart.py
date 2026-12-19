@@ -1,4 +1,5 @@
 import io
+import os
 import subprocess
 from unittest.mock import Mock, patch
 
@@ -22,7 +23,7 @@ def test_frontend_cache_tracks_sources_dependencies_and_chunks(tmp_path, monkeyp
     calls = []
 
     def run(args, cwd):
-        calls.append(args[1])
+        calls.append(args[1:3])
         if args[1] == "ci":
             vite = cwd / "node_modules/.bin" / ("vite.cmd" if qs.IS_WIN else "vite")
             vite.parent.mkdir(parents=True, exist_ok=True)
@@ -38,24 +39,30 @@ def test_frontend_cache_tracks_sources_dependencies_and_chunks(tmp_path, monkeyp
 
     monkeypatch.setattr(qs.subprocess, "run", run)
     qs.prepare_frontend(False)
-    with patch.object(qs, "fingerprint_files", wraps=qs.fingerprint_files) as hashes:
-        qs.prepare_frontend(True)
-        assert [call.args[0] for call in hashes.call_args_list] == [app]
-    chunk.replace(tmp_path / "original.js")
-    chunk.write_text("built")
+    install = ["ci", "--no-audit"]
+    build = ["run", "build"]
+    assert calls == [install, build]
     qs.prepare_frontend(True)
-    assert calls == ["ci", "run"]
+    assert calls == [install, build]
+
+    timestamp = chunk.stat().st_mtime - 60
+    os.utime(chunk, (timestamp, timestamp))
+    qs.prepare_frontend(True)
+    assert chunk.read_text() == "built"
+    assert calls == [install, build]
+
     chunk.write_text("stale")
     qs.prepare_frontend(True)
     assert chunk.read_text() == "built"
+    assert calls == [install, build, build]
     (app / "index.html").touch()
     qs.prepare_frontend(True)
-    assert calls == ["ci", "run", "run", "run"]
+    assert calls == [install, build, build, build]
     lock.write_text("v2")
     with pytest.raises(SystemExit):
         qs.prepare_frontend(True)
     qs.prepare_frontend(False)
-    assert calls[-2:] == ["ci", "run"]
+    assert calls[-2:] == [install, build]
 
 
 def test_dependency_cache_detects_removed_package(tmp_path, monkeypatch):

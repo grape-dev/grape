@@ -221,7 +221,7 @@ def package_metadata() -> str:
     return metadata_digest(VENV, paths)
 
 
-def cache_matches(stamp: Path, metadata: str, content: Callable[[], str]) -> bool:
+def validate_cache_and_refresh_stamp(stamp: Path, metadata: str, content: Callable[[], str]) -> bool:
     if not stamp.exists():
         return False
     previous, _, digest = stamp.read_text().partition(":")
@@ -252,7 +252,7 @@ def install_deps(vp: Path, mirror: bool) -> None:
         ], cwd=HERE)
         return requirements + hashlib.sha256(packages).hexdigest()
 
-    if cache_matches(stamp, requirements + package_metadata(), environment_state):
+    if validate_cache_and_refresh_stamp(stamp, requirements + package_metadata(), environment_state):
         ok("Python 依赖已就绪")
         return
     args = [str(vp), "-m", "pip", "install", "-r", str(req)]
@@ -341,7 +341,7 @@ def prepare_frontend(no_install: bool) -> None:
     def build_content() -> str:
         return lock + fingerprint_files(frontend, inputs) + fingerprint_files(frontend, outputs)
 
-    if cache_matches(stamp, key + metadata_digest(frontend, outputs), build_content):
+    if validate_cache_and_refresh_stamp(stamp, key + metadata_digest(frontend, outputs), build_content):
         ok("前端资源已就绪")
         return
 
