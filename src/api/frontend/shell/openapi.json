@@ -6230,7 +6230,7 @@
           "git-repo"
         ],
         "summary": "Merge pull request",
-        "description": "Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
+        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
         "operationId": "gitrepo_pulls_merge",
         "parameters": [
           {
@@ -36578,6 +36578,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36592,6 +36593,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36606,6 +36608,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36625,6 +36628,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36669,6 +36673,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36719,6 +36724,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36733,6 +36739,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36793,6 +36800,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36874,6 +36882,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36888,6 +36897,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39167,6 +39177,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39455,6 +39487,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39530,6 +39584,82 @@
         "type": "object",
         "title": "HostUserBindBody",
         "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
+      "InstallHostBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "max_instances": {
+            "type": "integer",
+            "title": "Max Instances",
+            "default": 1
+          },
+          "server_url": {
+            "type": "string",
+            "title": "Server Url",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "InstallHostBody"
+      },
+      "InstallHostUpdate": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "max_instances": {
+            "type": "integer",
+            "title": "Max Instances",
+            "default": 0
+          },
+          "enabled": {
+            "type": "integer",
+            "title": "Enabled",
+            "default": -1
+          }
+        },
+        "type": "object",
+        "title": "InstallHostUpdate"
+      },
+      "InstallReportBody": {
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "title": "Record Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": ""
+          },
+          "exit_code": {
+            "type": "integer",
+            "title": "Exit Code",
+            "default": 0
+          },
+          "log_lines": {
+            "items": {},
+            "type": "array",
+            "title": "Log Lines",
+            "default": []
+          },
+          "failure_reason": {
+            "type": "string",
+            "title": "Failure Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "record_id"
+        ],
+        "title": "InstallReportBody"
       },
       "InstallationStatusBody": {
         "properties": {
@@ -43926,85 +44056,6 @@
         },
         "type": "object",
         "title": "DevBoxAutoCredBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -44303,8 +44354,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "376e6218ab",
-  "x-generated-at": "2026-12-19T06:13:30.143624+00:00",
-  "tags": [],
-  "x-contract-complete": true
+  "x-source-commit": "315552238b",
+  "x-generated-at": "2026-12-19T13:28:00.347264+00:00"
 }
