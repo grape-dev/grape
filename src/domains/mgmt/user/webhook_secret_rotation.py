@@ -670,8 +670,13 @@ def rotate_repo_webhook_secret(repo_key: str, *, dry_run: bool = True,
 
 
 def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gitcode",
-                                    limit: int = 0, force: bool = False) -> dict:
-    """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。"""
+                                    limit: int = 0, force: bool = False,
+                                    on_progress=None) -> dict:
+    """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。
+
+    ``limit`` 服务端封顶 ``MAX_ROTATION_BATCH`` 条；传 0 表示使用上限，不再无限制扫全库。
+    ``on_progress`` 每仓完成后回调（用于续期分布式锁）。
+    """
     from src.kernel.session_manager import db, db_lock
 
     wh_col, bot_col = _provider_token_columns(provider)
@@ -679,30 +684,28 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
         _cols = f", {wh_col}, {bot_col}"
     else:
         _cols = ""
-    _lim = max(0, int(limit or 0))
+    _raw_lim = int(limit or 0)
+    _lim = MAX_ROTATION_BATCH if _raw_lim <= 0 else min(_raw_lim, MAX_ROTATION_BATCH)
     _where = " FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0"
     with db_lock:
         c = db.cursor()
         _sql = ("SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'')"
-                + _cols + _where + " ORDER BY repo_key")
-        _params: tuple = (f"{provider}:%",)
-        if _lim:
-            _sql += " LIMIT ?"
-            _params = (f"{provider}:%", _lim)
-        rows = c.execute(_sql, _params).fetchall()
-        if _lim:
+                + _cols + _where + " ORDER BY repo_key LIMIT ?")
+        rows = c.execute(_sql, (f"{provider}:%", _lim)).fetchall()
+        if len(rows) >= _lim:
             _total_row = c.execute("SELECT COUNT(*)" + _where,
                                    (f"{provider}:%",)).fetchone()
-            total = int((_total_row or (0,))[0] or 0)
+            total = int((_total_row or (0,))[0] or len(rows))
         else:
             total = len(rows)
         db.commit()
     keys = [r[0] for r in rows]
 
     prefetch = _prefetch_context(keys, rows=rows, provider_name=provider)
-    stats = {"dry_run": bool(dry_run), "provider": provider, "scanned": 0,
-             "rotated": 0, "skip_ok": 0, "no_token": 0, "api_error": 0, "no_hook": 0,
-             "unverifiable": 0, "remaining": 0, "errors": []}
+    stats = {"dry_run": bool(dry_run), "provider": provider, "limit": _lim,
+             "scanned": 0, "rotated": 0, "skip_ok": 0, "no_token": 0,
+             "api_error": 0, "no_hook": 0, "unverifiable": 0,
+             "remaining": 0, "errors": []}
     ctx_token = _BATCH_CONTEXT.set(prefetch)
     try:
         for k in keys:
@@ -718,6 +721,12 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 stats["unverifiable"] += 1
             if r["action"] == "api_error":
                 stats["errors"].append({"repo_key": k, "error": r["error"]})
+            if callable(on_progress):
+                try:
+                    on_progress()
+                except Exception as e:  # noqa: BLE001 - 续期失败不阻断本轮，TTL 兜底
+                    log.warning(f"webhook secret rotation: progress callback failed: "
+                                f"{type(e).__name__}: {e}")
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
@@ -733,10 +742,18 @@ _ROTATION_JOBS: dict[str, dict] = {}
 _ROTATION_JOBS_LOCK = threading.Lock()
 _ROTATION_JOBS_LIMIT = 100
 _ROTATION_ACTIVE_JOB = ""
+#: 服务端单次轮换上限：limit=0 不再无限制（预取/上游调用随仓数线性增长）
+MAX_ROTATION_BATCH = 200
+#: 跨实例分布式锁 TTL（秒）；任务每仓进度回调续期，异常退出由 TTL 兜底回收
+ROTATION_LOCK_TTL = 7200
+
+
+def _rotation_lock_key(provider: str) -> str:
+    return f"webhook-secret-rotation:{(provider or '')[:64]}"
 
 
 class RotationJobConflict(RuntimeError):
-    """已有轮换任务在运行（单飞：避免并发扫库/同时操作同一批上游 hook）。"""
+    """已有轮换任务在运行（本地单飞或跨实例分布式锁持有中）。"""
 
     def __init__(self, active_job_id: str, status: str = "running"):
         self.active_job_id = active_job_id
@@ -768,14 +785,32 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
         if active is not None:
             raise RotationJobConflict(active["job_id"], str(active.get("status") or "running"))
         _ROTATION_ACTIVE_JOB = job_id
-        while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
-            # 不淘汰仍在运行的任务（active 必然保留）
-            oldest = next((jid for jid in _ROTATION_JOBS if jid != _ROTATION_ACTIVE_JOB), "")
-            if not oldest:
-                break
-            _ROTATION_JOBS.pop(oldest, None)
-        _ROTATION_JOBS[job_id] = job
+
+    lock_key = _rotation_lock_key(provider)
+    holder = f"webhook-rotation:{job_id}"
+    acquired = False
     try:
+        from src.kernel.lock import acquire_lock
+
+        try:
+            acquired = bool(acquire_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
+        except Exception as e:  # noqa: BLE001 - 锁不可判定时 fail-closed，拒绝新任务
+            log.warning(f"webhook secret rotation: distributed lock check failed: "
+                        f"{type(e).__name__}: {e}")
+            acquired = False
+        if not acquired:
+            raise RotationJobConflict("", "locked_elsewhere")
+        job["_lock_key"] = lock_key
+        job["_lock_holder"] = holder
+        with _ROTATION_JOBS_LOCK:
+            while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
+                # 不淘汰仍在运行的任务（active 必然保留）
+                oldest = next((jid for jid in _ROTATION_JOBS
+                               if jid != _ROTATION_ACTIVE_JOB), "")
+                if not oldest:
+                    break
+                _ROTATION_JOBS.pop(oldest, None)
+            _ROTATION_JOBS[job_id] = job
         t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
                              daemon=True, name=f"webhook-rotation-{job_id[:8]}")
         t.start()
@@ -784,6 +819,12 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
             if _ROTATION_ACTIVE_JOB == job_id:
                 _ROTATION_ACTIVE_JOB = ""
             _ROTATION_JOBS.pop(job_id, None)
+        if acquired:
+            try:
+                from src.kernel.lock import release_lock
+                release_lock(lock_key, holder=holder)
+            except Exception:  # noqa: BLE001
+                pass
         raise
     return _job_snapshot(job)
 
@@ -799,8 +840,19 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
         job["status"] = "running"
         job["started_at"] = _now()
         params = {k: job[k] for k in ("dry_run", "provider", "limit", "force")}
+        lock_key = job.get("_lock_key") or ""
+        lock_holder = job.get("_lock_holder") or ""
+        if not lock_key:
+            # 兼容旧调用（未走 submit 分配锁）时按 provider 现算（无锁可释放）
+            lock_key = ""
+    def _renew():
+        if not lock_key or not lock_holder:
+            return
+        from src.kernel.lock import renew_lock
+        if not renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=lock_holder):
+            log.warning(f"webhook secret rotation: lock renew failed ({job_id})")
     try:
-        result = rotate_all_repo_webhook_secrets(**params)
+        result = rotate_all_repo_webhook_secrets(**params, on_progress=_renew)
         with _ROTATION_JOBS_LOCK:
             job["result"] = result
             job["status"] = "completed"
@@ -826,6 +878,12 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
             job["finished_at"] = _now()
         log.warning(f"webhook secret rotation job failed ({job_id}): {type(e).__name__}: {e}")
     finally:
+        if lock_key and lock_holder:
+            try:
+                from src.kernel.lock import release_lock
+                release_lock(lock_key, holder=lock_holder)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"webhook secret rotation: release lock failed ({job_id}): {e}")
         with _ROTATION_JOBS_LOCK:
             if _ROTATION_ACTIVE_JOB == job_id:
                 _ROTATION_ACTIVE_JOB = ""

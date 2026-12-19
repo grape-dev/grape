@@ -896,3 +896,56 @@ def test_rotation_job_single_flight_conflict(monkeypatch):
             if not m._ROTATION_ACTIVE_JOB:
                 break
             _time.sleep(0.01)
+
+
+def test_rotation_job_cross_instance_distributed_lock_conflict(monkeypatch):
+    """另一实例持有分布式锁时，本实例提交必须 409，不得启动第二个轮换线程。"""
+    from src.kernel.lock import acquire_lock, release_lock
+
+    m = _rot_mod()
+    key = m._rotation_lock_key("gitee")
+    holder = "other-instance-test"
+    assert acquire_lock(key, ttl=60, holder=holder)
+    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "")
+    try:
+        try:
+            m.submit_rotation_job(dry_run=True, provider="gitee", limit=1)
+            raise AssertionError("expected RotationJobConflict")
+        except m.RotationJobConflict as e:
+            assert e.status == "locked_elsewhere"
+        assert m._ROTATION_ACTIVE_JOB == ""
+    finally:
+        release_lock(key, holder=holder)
+
+
+def test_rotation_batch_limit_is_capped_and_pushed_to_sql(monkeypatch):
+    m = _rot_mod()
+    seen = []
+
+    class _Cur:
+        def execute(self, sql, params=None):
+            seen.append((sql, params))
+            return self
+
+        def fetchall(self):
+            return [("gitcode:a/b", 1, "", "")]
+
+        def fetchone(self):
+            return (1,)
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", type("L", (), {
+        "__enter__": lambda s: s, "__exit__": lambda s, *a: False})())
+    monkeypatch.setattr(m, "rotate_repo_webhook_secret",
+                        lambda k, **kw: {"repo_key": k, "action": "skip_ok",
+                                         "hook_id": 1, "verified": True, "error": ""})
+    out = m.rotate_all_repo_webhook_secrets(dry_run=True, provider="gitcode", limit=999)
+    assert out["limit"] == m.MAX_ROTATION_BATCH
+    assert "LIMIT ?" in seen[0][0] and seen[0][1][-1] == m.MAX_ROTATION_BATCH

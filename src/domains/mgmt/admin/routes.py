@@ -1091,7 +1091,7 @@ class RotateWebhookSecretsBody(BaseModel):
 
     dry_run: bool = Field(True, description="true=只出计划（不建/不删 hook、不写库）")
     provider: str = Field("gitcode", description="平台前缀，如 gitcode / gitee / github")
-    limit: int = Field(20, description="本轮最多处理仓数（默认 20；0=不限，慎用）")
+    limit: int = Field(20, description="本轮最多处理仓数（默认 20；0=使用服务端上限 200）")
     force: bool = Field(False, description="true=即使库内/上游已一致也重建（一般不用）")
 
 
@@ -1108,8 +1108,9 @@ def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
     超时；进度用 GET /api/admin/webhooks/rotate-secrets/{job_id} 查询。
 
     幂等：库内与上游一致 → skip；不一致或上游不可判定 → 重建（结果里 unverifiable 计数）。
-    并发保护：同一进程单飞，已有任务运行时返回 409（带 active_job_id），避免重复扫库与
-    同时操作同一批上游 hook；默认 limit=20/轮，SQL 层按 limit 限制读取行数。
+    并发保护：同一进程单飞 + 跨实例按平台分布式锁（TTL 自动回收/每仓续期），已有任务
+    运行时返回 409（带 active_job_id 或 locked_elsewhere），避免重复扫库与同时操作同一批
+    上游 hook；默认 limit=20/轮，0 使用服务端上限 200，SQL 层按 limit 限制读取行数。
     """
     from src.domains.mgmt.user.webhook_secret_rotation import (
         RotationJobConflict, submit_rotation_job,
