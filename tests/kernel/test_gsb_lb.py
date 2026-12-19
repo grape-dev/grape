@@ -13,7 +13,12 @@ import pytest
 
 from src.kernel import session_manager
 from src.kernel.gsb import registry
-from src.kernel.gsb.client import GsbClient, reset_instance_cache, resolve_lb_strategy
+from src.kernel.gsb.client import (
+    GsbClient,
+    reset_candidate_state,
+    reset_instance_cache,
+    resolve_lb_strategy,
+)
 
 
 def _reset() -> None:
@@ -34,10 +39,12 @@ def clean(monkeypatch):
 
     _client_mod._RR_CURSOR.clear()
     reset_instance_cache()
+    reset_candidate_state()
     _reset()
     yield
     _client_mod._RR_CURSOR.clear()
     reset_instance_cache()
+    reset_candidate_state()
     _reset()
 
 
@@ -137,11 +144,19 @@ def test_random_returns_permutation(monkeypatch):
     registry.register_service("mgmt@hd002", "http://10.0.0.1:38081")
     registry.register_service("mgmt@vod", "http://10.0.0.2:38081")
 
+    # 本机端口不可达：回退地址不进轮转（有注册表候选时只要求可探测）
+    monkeypatch.setattr("src.kernel.gsb.client._probe_reachable", lambda *a, **k: False)
     client = _client(strategy="random", monkeypatch=monkeypatch)
     candidates = client._candidates()
-    # 随机只影响顺序，不丢实例；最后一个永远是本机回退
-    assert set(candidates[:-1]) == {"http://10.0.0.1:38081", "http://10.0.0.2:38081"}
-    assert candidates[-1] == "http://127.0.0.1:38081"
+    # 随机只影响顺序，不丢实例；回退地址不在其中
+    assert len(candidates) == 2
+    assert "http://127.0.0.1:38081" not in candidates
+
+    # 探测可达时回退地址排在最后（单进程 legacy）
+    reset_candidate_state()
+    monkeypatch.setattr("src.kernel.gsb.client._probe_reachable", lambda *a, **k: True)
+    with_fallback = GsbClient("mgmt", caller_name="test")._candidates()
+    assert with_fallback[-1] == "http://127.0.0.1:38081"
 
 
 def test_least_inflight_prefers_idle_instance(monkeypatch):

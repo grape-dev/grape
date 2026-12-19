@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 from src.kernel import session_manager
+from src.kernel.gsb import client as gsb_client
 from src.kernel.gsb import metrics as gsb_metrics
 from src.kernel.gsb import provider as gsb_provider
 from src.kernel.gsb import route_config
@@ -53,6 +54,8 @@ def clean_route_env(monkeypatch):
     for key in ("GRAPE_PROVIDER_MODE", "GRAPE_PROCESS_ROLE", "GRAPE_SERVICE_NAME",
                 "GRAPE_GSB_ROUTE_TTL"):
         monkeypatch.delenv(key, raising=False)
+    from src.kernel.gsb.client import reset_candidate_state
+    reset_candidate_state()      # 候选摘除/熔断是进程级状态，逐用例隔离
     route_config.ensure_table()
 
     def _wipe():
@@ -484,10 +487,10 @@ def test_per_method_timeout_not_sticky_real_gsbclient(monkeypatch, fake_service)
     svc = get_service("fake")
     assert svc.get_skill("7") == {"ok": True}
     assert svc.get_bot_config("o/r") == {"ok": True}
-    # A（配置 250ms）→ per-request 0.25；B（无配置行）→ 默认超时（未传
-    # per-request timeout），共享客户端状态零粘滞
-    assert captured.seen[0] == 0.25
-    assert captured.seen[1] is None
+    # A（配置 250ms）→ per-request 不超过 0.25；B（无配置行）→ 回到单候选上限，
+    # 共享客户端状态零粘滞（B 不会继承 A 的 250ms）
+    assert captured.seen[0] == pytest.approx(0.25, abs=1e-3)
+    assert captured.seen[1] == pytest.approx(gsb_client._CANDIDATE_TIMEOUT, abs=1e-3)
 
 
 # ---------------- metrics 标签：超时 / 不可达 / 业务错误 ----------------
@@ -530,8 +533,10 @@ def _observed_statuses(monkeypatch):
 
 def test_metrics_labels_timeout_vs_business(monkeypatch):
     monkeypatch.setenv("GRAPE_MGMT_URL", "http://only-host:38081")
-    # 读超时 → remote_timeout（GET 幂等会切候选，两个候选都记 timeout）
+    # 每个场景独立：候选摘除是进程级状态，前一场的 ConnectError 会让后一场零候选。
+    # 读超时 → remote_timeout
     seen = _observed_statuses(monkeypatch)
+    gsb_client.reset_candidate_state()
     client = GsbClient("mgmt", caller_name="runtime")
     client._http = _fake_http(lambda: httpx.ReadTimeout("read timed out"))
     with pytest.raises(httpx.ReadTimeout):
@@ -540,6 +545,7 @@ def test_metrics_labels_timeout_vs_business(monkeypatch):
 
     # 连接失败 → remote_unreachable
     seen = _observed_statuses(monkeypatch)
+    gsb_client.reset_candidate_state()
     client = GsbClient("mgmt", caller_name="runtime")
     client._http = _fake_http(lambda: httpx.ConnectError("refused"))
     with pytest.raises(httpx.ConnectError):
@@ -549,6 +555,7 @@ def test_metrics_labels_timeout_vs_business(monkeypatch):
     # HTTP 业务错误 → 数字状态码（与超时可区分）。既有客户端口径：成功路径
     # observe（raise_for_status 前）与异常路径 observe 各记一次，均为业务码。
     seen = _observed_statuses(monkeypatch)
+    gsb_client.reset_candidate_state()
     client = GsbClient("mgmt", caller_name="runtime")
     client._http = _fake_http(status_code=500)
     with pytest.raises(httpx.HTTPStatusError):
@@ -557,6 +564,7 @@ def test_metrics_labels_timeout_vs_business(monkeypatch):
 
     # 成功仍记数字状态码
     seen = _observed_statuses(monkeypatch)
+    gsb_client.reset_candidate_state()
     client = GsbClient("mgmt", caller_name="runtime")
     client._http = _fake_http(status_code=200)
     assert client.get("/internal/ping") == {"ok": True}
