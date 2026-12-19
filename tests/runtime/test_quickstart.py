@@ -130,6 +130,38 @@ def test_wait_health_requires_both_services_and_live_process(monkeypatch):
     assert not qs.wait_health(urls, 5, proc)
 
 
+@pytest.mark.parametrize(("name", "mapping", "entry"), [
+    ("compose.yaml", "0.0.0.0:80", "http://localhost"),
+    ("compose.yaml", "127.0.0.1:9080", "http://127.0.0.1:9080"),
+    ("compose.dev.yaml", "", "http://localhost"),
+    ("deploy/docker-compose.yml", "", "http://localhost"),
+    ("docker-compose.yml", "", "http://localhost:8080"),
+])
+def test_docker_probes_selected_compose_entry(tmp_path, monkeypatch, capsys, name, mapping, entry):
+    monkeypatch.setattr(qs, "HERE", tmp_path)
+    cf = tmp_path / name
+    cf.parent.mkdir(exist_ok=True)
+    cf.touch()
+    if name.startswith("deploy/"):
+        (tmp_path / "compose.yaml").touch()
+
+    def compose(args, cwd, **kwargs):
+        assert args[:4] == ["docker", "compose", "-f", str(cf)]
+        if "port" in args:
+            assert args[-3:] == ["port", "gateway", "80"]
+        return subprocess.CompletedProcess(args, 0, stdout=mapping)
+
+    with patch.object(qs.subprocess, "run", side_effect=compose) as run, patch.object(
+        qs, "healthy", return_value=True
+    ) as probe:
+        qs.start_docker(["docker", "compose"])
+    assert run.call_args_list[0].args[0][-3:] == ["up", "-d", "--build"]
+    assert probe.call_args.args[0] == entry + "/api/health"
+    output = capsys.readouterr().out
+    assert entry in output
+    assert ("nginx" in output) == (name != "docker-compose.yml")
+
+
 def test_sync_templates_branch_pinned_commit_and_invalid_registry(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()

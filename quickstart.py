@@ -77,17 +77,36 @@ def docker_cmd() -> list[str] | None:
 def compose_file() -> Path | None:
     """定位 compose 文件：仓库根目录或 deploy/ 下（两种布局都支持）。"""
     for cand in (HERE / "docker-compose.yml", HERE / "docker-compose.yaml",
-                 HERE / "deploy" / "docker-compose.yml", HERE / "deploy" / "docker-compose.yaml"):
-        if cand.exists():
+                 HERE / "deploy" / "docker-compose.yml", HERE / "deploy" / "docker-compose.yaml",
+                 HERE / "compose.yaml", HERE / "compose.yml", HERE / "compose.dev.yaml"):
+        if cand.is_file():
             return cand
     return None
 
 
+def gateway_layout(cf: Path | None) -> bool:
+    return cf is not None and (cf.parent == HERE / "deploy" or cf.name.startswith("compose."))
+
+
 def layout_label(cf: Path | None) -> str:
-    """按 compose 文件位置给出自释性的布局说法（不暴露内部分支代号）。"""
-    if cf and cf.parent.name == "deploy":
+    if gateway_layout(cf):
         return "四进程 compose 布局（nginx 入口）"
     return "单服务 compose 布局"
+
+
+def docker_entry(dc: list[str], cf: Path | None) -> str:
+    if not gateway_layout(cf):
+        return "http://localhost:8080"
+    if cf == HERE / "compose.yaml":
+        # Compose 已解析 shell 与 .env 的端口覆盖，直接读取运行中网关的映射。
+        result = subprocess.run(dc + ["port", "gateway", "80"], cwd=str(HERE),
+                                capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.strip():
+            host, _, port = result.stdout.strip().splitlines()[0].rpartition(":")
+            if host in ("0.0.0.0", "[::]", "::"):
+                host = "localhost"
+            return f"http://{host}" if port == "80" else f"http://{host}:{port}"
+    return "http://localhost"
 
 
 def port_busy(port: int) -> bool:
@@ -499,7 +518,7 @@ def ensure_jwt(env: Path) -> str:
 def start_docker(dc: list[str]) -> None:
     timing = health_timing()
     cf = compose_file()
-    if cf and cf.parent != HERE:
+    if cf:
         dc = dc + ["-f", str(cf)]
     step("Docker：配置文件与密钥" + (f"（{cf.relative_to(HERE) if cf else 'docker-compose.yml'}）" if cf else ""))
     env = HERE / ".env"
@@ -513,14 +532,15 @@ def start_docker(dc: list[str]) -> None:
 
     step("Docker：构建并启动")
     # compose 的 .env 插值按 compose 文件所在目录解析，必须显式指向仓库根的 .env
-    up = dc + ["--env-file", str(env), "up", "-d", "--build"]
+    dc = dc + ["--env-file", str(env)]
+    up = dc + ["up", "-d", "--build"]
     r = subprocess.run(up, cwd=str(HERE))
     if r.returncode != 0:
         die(f"compose 启动失败。排障：{' '.join(dc)} logs --tail=50")
     ok(f"容器已启动（{' '.join(dc)}）")
 
     step("Docker：等待 /api/health")
-    entry = "http://localhost" if cf and cf.parent.name == "deploy" else "http://localhost:8080"
+    entry = docker_entry(dc, cf)
     if not wait_health([entry + "/api/health"], 180, timing=timing):
         die(f"180 秒内未就绪。排障：{' '.join(dc)} logs --tail=50")
     label = layout_label(cf)
