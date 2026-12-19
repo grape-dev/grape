@@ -138,6 +138,15 @@ def _cleanup_7586(cid):
         db.commit()
 
 
+def _row_full(rid):
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT installed, healthy, status, health, circuit_open_until "
+            "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+    keys = ("installed", "healthy", "status", "health", "circuit_open_until")
+    return dict(zip(keys, row)) if row else {}
+
+
 def _audit_kinds(rid):
     with db_lock:
         rows = db.cursor().execute(
@@ -260,5 +269,85 @@ class TestTerminalUnavailable:
             snap = bh.probe_failure_metrics_snapshot()
             counts = snap["probe_failure_reason_counts"]
             assert '"cli_missing"' in counts
+        finally:
+            _cleanup_7586(cid)
+
+
+# ── 切片 3：installed=false 收敛到 engine_health_ok 单点 ─────────────
+
+from src.domains.runtime.engine import health as rh
+
+
+class TestEngineHealthOkInstalled:
+    def test_remote_installed_false_denied(self):
+        fresh = datetime.now(timezone.utc).isoformat()
+        assert rh.engine_health_ok(5, "online", 1, 0, fresh) is False
+        assert rh.engine_health_ok(5, "online", 1, 1, fresh) is True
+        # 旧库/缺列 fail-open：None 视同已安装，与本地分支同尺
+        assert rh.engine_health_ok(5, "online", 1, None, fresh) is True
+
+    def test_local_branch_unchanged(self):
+        assert rh.engine_health_ok(0, "online", 1, 0, "") is False
+        assert rh.engine_health_ok(0, "online", 1, 1, "") is True
+
+    def test_shadow_counter_counts_denials(self):
+        rh.reset_install_denied_for_tests()
+        fresh = datetime.now(timezone.utc).isoformat()
+        rh.engine_health_ok(5, "online", 1, 0, fresh)
+        rh.engine_health_ok(5, "online", 1, 0, fresh)
+        assert rh.install_denied_metrics_snapshot()["grape_engine_install_denied_total"] == 2
+        rh.engine_health_ok(5, "online", 1, 1, fresh)
+        assert rh.install_denied_metrics_snapshot()["grape_engine_install_denied_total"] == 2
+
+
+class TestRegisterHeartbeatInstalledConvergence:
+    def test_register_installed_false_derives_offline(self):
+        import asyncio  # noqa: F401
+        from probe_state_support import FakeRequest
+        from src.domains.runtime.routes.runtime import RuntimeRegBody, runtime_register
+        cid, _uid = _insert_credential_with_uid()
+        name = f"atomcode-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            body = RuntimeRegBody(device_name="d-7586", runtimes=[{
+                "name": name, "version": "", "healthy": False, "installed": False,
+                "cli_path": "",
+                "backend_capability": {"status": "unavailable",
+                                       "reason": f"{name} CLI not found in PATH",
+                                       "checked_at": datetime.now(timezone.utc).isoformat()},
+            }])
+            resp = runtime_register(body, FakeRequest(), credential_id=cid)
+            assert resp["runtimes"] == []
+            row = _row_full(rid)
+            assert row["installed"] == 0 and row["healthy"] == 0
+            assert row["status"] == "offline", "register installed=false 必须派生 offline"
+            assert row["health"] == "offline"
+            assert row["circuit_open_until"], "缺 CLI 必须立即熔断（不进候选池）"
+        finally:
+            _cleanup_7586(cid)
+
+    def test_heartbeat_probe_ok_installed_false_keeps_offline(self):
+        import asyncio
+        from probe_state_support import FakeRequest
+        from src.domains.runtime.routes.runtime import HeartbeatBody, runtime_heartbeat
+        cid, _uid = _insert_credential_with_uid()
+        name = f"hwcloud-7586-{uuid.uuid4().hex[:6]}"
+        rid = _insert_runtime_row(cid, name)
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("UPDATE agent_runtimes SET installed=0, healthy=0, "
+                          "status='offline' WHERE id=?", (rid,))
+                db.commit()
+            # 心跳批量 online 更新不得点亮 installed=false 的行
+            ok = {name: {"status": "ok", "latency": 1.0,
+                         "last_probe": "2026-12-19T10:00:01+00:00",
+                         "error": "", "backend_status": "available"}}
+            asyncio.run(runtime_heartbeat(
+                HeartbeatBody(runtime_ids=[rid], probe_results=ok),
+                FakeRequest(), credential_id=cid))
+            row = _row_full(rid)
+            assert row["healthy"] == 0, "installed=false 探活 ok 不得复活 healthy"
+            assert row["status"] == "offline", "installed=false 不得被心跳点亮 online"
         finally:
             _cleanup_7586(cid)
