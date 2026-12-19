@@ -19,7 +19,7 @@ def _read(rel: str) -> str:
     "deploy/docker-compose.yml",                      # 四容器：worker-server 承接中继
     "deploy/systemd/grape-worker-server.service",     # 生产 systemd 单元（说明来源）
     "scripts/grape-systemd-run.sh",                   # systemd 运行期 env 注入
-    "scripts/start-worker.sh",                                # worker 启动脚本（opt-in 透传）
+    "scripts/start-worker.sh",                        # worker 启动脚本（opt-in 透传）
 ])
 def test_deploy_surface_declares_relay_target(rel):
     assert "OTLP_RELAY_TARGET" in _read(rel), f"{rel} 未声明 OTLP_RELAY_TARGET"
