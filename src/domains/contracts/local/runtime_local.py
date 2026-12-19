@@ -124,7 +124,12 @@ class RuntimeServiceLocal(RuntimeService):
             cols = [d[0] for d in c.description] if c.description else []
             out = [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
             for row in out:
-                row["install_state"] = "missing" if not row.get("installed") else "installed"
+                # Issue #7586：与 engine_health_ok 同一 fail-open 口径——installed 为
+                # NULL（旧库/缺列）视同已安装，只有显式 0 才标 missing。
+                _installed = row.get("installed")
+                row["install_state"] = (
+                    "missing" if (_installed is not None and not int(_installed or 0))
+                    else "installed")
                 row["reason"] = row.get("backend_reason") or ""
             return out
 

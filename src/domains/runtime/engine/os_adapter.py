@@ -276,6 +276,18 @@ def _windows_registry_install_dirs(display_name_prefix: str) -> list[str]:
     return dirs
 
 
+def _dedupe_paths(paths) -> list[str]:
+    """保序去重（跳过空串），候选位按声明顺序优先命中。"""
+    out: list[str] = []
+    seen: set = set()
+    for p in paths:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
 def engine_search_paths(engine_name: str) -> list[str]:
     name = (engine_name or "").strip().lower()
     if _IS_WINDOWS:
@@ -283,8 +295,7 @@ def engine_search_paths(engine_name: str) -> list[str]:
         if name == "aishell":
             for loc in _windows_registry_install_dirs("AI Shell"):
                 paths.append(os.path.join(loc, "resources", "runtime", "cli", "bin", "aishell.cmd"))
-        seen: set = set()
-        return [p for p in paths if not (p in seen or seen.add(p))]
+        return _dedupe_paths(paths)
     cli = name
     if not cli:
         return []
@@ -298,8 +309,10 @@ def engine_search_paths(engine_name: str) -> list[str]:
         os.path.join("/usr/local/bin", cli),
         os.path.join(home, ".npm-global", "bin", cli),
         os.path.join(home, ".bun", "bin", cli),
-        os.path.join("/root/.bun/bin", cli),
     ]
+    # /root 是 root 的 HOME；非 root 用户无权读取，按其身份加入只会引入无谓检查。
+    if os.geteuid() == 0:
+        candidates.append(os.path.join("/root/.bun/bin", cli))
     # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
     # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
     # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
@@ -312,8 +325,7 @@ def engine_search_paths(engine_name: str) -> list[str]:
                                       "installers", "bin", "codearts"))
         candidates.append(os.path.join(home, ".codeartsdoer", "installers",
                                        "codearts"))
-    seen: set = set()
-    return [p for p in candidates if not (p in seen or seen.add(p))]
+    return _dedupe_paths(candidates)
 
 
 def _codearts_desktop_install_dirs() -> list[str]:

@@ -1,4 +1,5 @@
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 
 _STALE_SECONDS = int(os.environ.get("RUNTIME_STALE_SECONDS", "100"))
@@ -86,18 +87,21 @@ def derive_local_runtime_health(installed: bool, healthy: bool) -> str:
 
 # Issue #7586 shadow 指标：远端分支新增 installed 拒绝的观测计数。命中正常引擎
 # （误伤）时以此观测一个发布周期再定去留（Spec Risks 表 mitigations）。
-_INSTALL_DENIED_LOCK = None
+# 并发探活/心跳会在多线程下自增，计数需在同一把锁内完成，避免读改写丢数。
+_INSTALL_DENIED_LOCK = threading.Lock()
 _INSTALL_DENIED_TOTAL = 0
 
 
 def install_denied_metrics_snapshot() -> dict:
     """installed 拒绝 shadow 计数（随指标出口上报；结构化 metric 观察用）。"""
-    return {"grape_engine_install_denied_total": int(_INSTALL_DENIED_TOTAL)}
+    with _INSTALL_DENIED_LOCK:
+        return {"grape_engine_install_denied_total": int(_INSTALL_DENIED_TOTAL)}
 
 
 def reset_install_denied_for_tests() -> None:
     global _INSTALL_DENIED_TOTAL
-    _INSTALL_DENIED_TOTAL = 0
+    with _INSTALL_DENIED_LOCK:
+        _INSTALL_DENIED_TOTAL = 0
 
 
 def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
@@ -110,7 +114,8 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     # Issue #7586：远端分支与本地分支同尺——installed=0（CLI 缺失/未安装）即不可达。
     # None 视同已安装（旧库/缺列 fail-open，不因列缺失判死）。
     if installed is not None and not int(installed or 0):
-        _INSTALL_DENIED_TOTAL += 1
+        with _INSTALL_DENIED_LOCK:
+            _INSTALL_DENIED_TOTAL += 1
         return False
     if (status or "") not in ("online", "active"):
         return False
