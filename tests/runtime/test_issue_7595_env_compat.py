@@ -177,6 +177,28 @@ printf '%s|%s' "$(_shell_path C:/tmp)" "$(_py_path /c/tmp)"
     assert r.stdout == "/c/tmp|C:\tmp"
 
 
+def test_install_worker_temp_dir_stays_posix_under_msys(tmp_path):
+    """install-worker.sh 的临时目录只交给 shell：MSYS 下必须 cygpath -u 转回 POSIX。"""
+    text = (SCRIPTS / "install-worker.sh").read_text(encoding="utf-8")
+    fn = _extract_function(text, "_shell_path")
+    block = text.split("# Issue #7595")[-1].split("TMP_BASE=")[0]
+    assert "cygpath -u" in block and "cygpath -w" not in block
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "uname").write_text("#!/bin/sh\necho MINGW64_NT-10.0\n", encoding="utf-8")
+    (bindir / "cygpath").write_text(
+        '#!/bin/sh\ncase "$1" in\n  -u) printf "/c/tmp\\n" ;;\n  -w) printf "C:\\\\\\\\tmp\\n" ;;\nesac\n',
+        encoding="utf-8")
+    for name in ("uname", "cygpath"):
+        (bindir / name).chmod(0o755)
+
+    script = fn + '\nprintf "%s" "$(_shell_path C:/tmp)"\n'
+    r = subprocess.run(["/bin/bash", "-c", script], text=True, capture_output=True,
+                       env={"PATH": str(bindir), "HOME": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "/c/tmp"
+
+
 def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):
     from src.domains.runtime.engine import branch_guard as bg
 

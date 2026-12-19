@@ -535,14 +535,18 @@ fi
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
 PKG_URL="$SERVER/api/runtime/grape-worker.tar.gz"
-# Issue #7595：临时目录按 TMPDIR/TEMP/TMP/TASK_TMPDIR 取，MSYS/Cygwin 经 cygpath -w
-# 转原生路径（原生 python3 读不到 POSIX /tmp），避免写死 /tmp。
-TMP_BASE="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}"
-case "$(uname -s 2>/dev/null || true)" in
-  *MINGW*|*MSYS*|*CYGWIN*)
-    if command -v cygpath >/dev/null 2>&1; then TMP_BASE="$(cygpath -w "$TMP_BASE" 2>/dev/null || echo "$TMP_BASE")"; fi ;;
-esac
-mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$(mktemp -d)"
+# Issue #7595：临时目录按 TMPDIR/TEMP/TMP/TASK_TMPDIR 取，避免写死 /tmp。
+# 临时目录只交给 shell（mkdir/curl/gzip/tar/rm），一律 POSIX：MSYS/Cygwin 下
+# TMPDIR/TEMP 常是原生 `C:\...` 形式，经 cygpath -u 转回（与 _guard_env.sh 同口径）。
+_shell_path() {
+  case "$(uname -s 2>/dev/null || true)" in
+    *MINGW*|*MSYS*|*CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"; return 0; fi ;;
+  esac
+  printf '%s' "$1"
+}
+TMP_BASE="$(_shell_path "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}")"
+mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
 TMP_PKG="$TMP_BASE/grape-worker-$$.tar.gz"
 log "Downloading worker package: $PKG_URL"
 if ! curl -fsSL --connect-timeout 15 "$PKG_URL" -o "$TMP_PKG"; then
