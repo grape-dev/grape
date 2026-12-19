@@ -140,6 +140,7 @@ class TestStageAttributionMetrics:
             time.sleep(timeout)
             return pb._StageOutcome(False, 0)
 
+        pb._clear_business_probe_cache()
         with patch.object(pb, "_business_probe_timeout", return_value=0.6), \
              patch.object(pb, "_probe_health", side_effect=slow_health), \
              patch.object(pb, "_probe_business_issues",

@@ -154,7 +154,8 @@ class TestStartupSampling:
 
 
 class TestJudgementRules:
-    def test_slow_tls_within_budget_is_reachable(self):
+    def test_slow_tls_hands_over_to_issues_stage(self):
+        """慢于 health 阶段预算的 TLS 往返由 issues 阶段确认，仍判可达（#7602）。"""
         _clear()
 
         def slow_health(_base, timeout):
@@ -162,7 +163,7 @@ class TestJudgementRules:
 
         try:
             with patch.object(pb, "_probe_health", side_effect=slow_health), \
-                 patch.object(pb, "_probe_business_issues", return_value=False):
+                 patch.object(pb, "_probe_business_issues", return_value=True):
                 assert pb._probe_business_api(BIZ) is True
         finally:
             _clear()
