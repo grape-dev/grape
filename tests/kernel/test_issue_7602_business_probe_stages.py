@@ -9,9 +9,13 @@
 - `health` 吃满自身预算而 `issues` 可达 → 仍判可达，`issues` 拿到 ≥ budget/2；
 - 预算耗尽路径不再输出 `skipped:budget_exhausted`，`issues` stage 带 status/attribution；
 - 纯 `budget_exhausted` 不递增 fail_streak（不冒充真实失败）；
+- 纯 `budget_exhausted` 的告警保持 WARNING、文案指向预算而非候选被拒；
+- 全部候选 403 拒绝记 `denied_degraded`，混合失败仍记 `degraded`；
 - 阶段归因指标可区分 reachable / denied / frontend_takeover / timeout / budget_exhausted。
 """
+import logging
 import time
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
@@ -33,8 +37,43 @@ def _clean_state():
     pb._clear_business_probe_cache()
 
 
+@pytest.fixture()
+def registry():
+    """装一份独立 CollectorRegistry，读完标签值后还原模块级收集器。"""
+    reg = CollectorRegistry()
+    old = (bm._PROBE, bm._FALLBACK, bm._INJECT_FAIL,
+           bm._STAGE_PROBE, bm._STAGE_BUDGET, bm._INSTALL_REGISTRY)
+    bm._PROBE = bm._FALLBACK = bm._INJECT_FAIL = None
+    bm._STAGE_PROBE = bm._STAGE_BUDGET = bm._INSTALL_REGISTRY = None
+    bm.install(reg)
+    yield reg
+    bm._PROBE, bm._FALLBACK, bm._INJECT_FAIL, \
+        bm._STAGE_PROBE, bm._STAGE_BUDGET, bm._INSTALL_REGISTRY = old
+
+
 def _stages(base):
     return {s["stage"]: s for s in pb._probe_detail(base).get("stages") or []}
+
+
+def _resolve_starved(base=STARVED_BASE):
+    """在候选链只含 `base` 的远程 runtime 下走一次 _resolve_business_base。"""
+    patches = (
+        patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=base),
+        patch("src.domains.mgmt.user.db.get_business_api_url", return_value=base),
+        patch("src.domains.mgmt.user.db.get_server_base_url", return_value=base),
+        patch("src.domains.mgmt.user.db.get_worker_connect_url", return_value=""),
+        patch.object(pb, "_runtime_is_local", return_value=False),
+        patch.object(pb, "_local_business_base", return_value="http://127.0.0.1:8081"),
+    )
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        return pb._resolve_business_base(7)
+
+
+def _record_guard_failure(caplog):
+    return [r for r in caplog.records
+            if "business API injection guard failed" in r.getMessage()][-1]
 
 
 class TestStageBudget:
@@ -99,19 +138,50 @@ class TestBudgetExhaustedAttribution:
             == {"budget_exhausted"}
 
 
-class TestStageAttributionMetrics:
-    @pytest.fixture()
-    def registry(self):
-        reg = CollectorRegistry()
-        old = (bm._PROBE, bm._FALLBACK, bm._INJECT_FAIL,
-               bm._STAGE_PROBE, bm._STAGE_BUDGET, bm._INSTALL_REGISTRY)
-        bm._PROBE = bm._FALLBACK = bm._INJECT_FAIL = None
-        bm._STAGE_PROBE = bm._STAGE_BUDGET = bm._INSTALL_REGISTRY = None
-        bm.install(reg)
-        yield reg
-        bm._PROBE, bm._FALLBACK, bm._INJECT_FAIL, \
-            bm._STAGE_PROBE, bm._STAGE_BUDGET, bm._INSTALL_REGISTRY = old
+class TestBudgetExhaustedLogging:
+    def test_repeated_budget_exhaustion_stays_warning(self, caplog):
+        """预算耗尽不是「首次失败」：每个窗口保持 WARNING，文案指向预算而非候选被拒。"""
+        with caplog.at_level(logging.WARNING, logger="devops-bot"), \
+             patch.object(pb, "_business_probe_timeout", return_value=0.04):
+            levels, messages = [], []
+            for _ in range(3):
+                pb._clear_business_probe_cache()
+                assert _resolve_starved() == ("", "degraded")
+                record = _record_guard_failure(caplog)
+                levels.append(record.levelno)
+                messages.append(record.getMessage())
 
+        assert levels == [logging.WARNING] * 3
+        assert "probe budget was exhausted" in messages[-1]
+        assert "probed and rejected" not in messages[-1]
+        assert pb._probe_fail_streak(STARVED_BASE) == 0
+
+
+class TestFallbackReason:
+    def test_denied_only_is_denied_degraded_mixed_stays_degraded(self, registry):
+        """全部候选 403 拒绝记 denied_degraded；混入其它拒绝仍记泛化 degraded。"""
+        with patch.object(pb, "_probe_business_api", return_value=False), \
+             patch.object(pb, "_probe_detail",
+                          return_value={"attribution": bm.ATTRIBUTION_DENIED}):
+            assert _resolve_starved() == ("", "degraded")
+
+        def _fallback(reason):
+            return registry.get_sample_value(
+                "grape_business_api_guard_fallback_total", {"reason": reason}) or 0.0
+
+        assert _fallback(bm.REASON_DENIED_DEGRADED) == 1.0
+        assert _fallback(bm.REASON_DEGRADED) == 0.0
+
+        with patch.object(pb, "_probe_business_api", return_value=False), \
+             patch.object(pb, "_probe_detail",
+                          return_value={"attribution": bm.ATTRIBUTION_FRONTEND_TAKEOVER}):
+            assert _resolve_starved() == ("", "degraded")
+
+        assert _fallback(bm.REASON_DENIED_DEGRADED) == 1.0
+        assert _fallback(bm.REASON_DEGRADED) == 1.0
+
+
+class TestStageAttributionMetrics:
     def _stage(self, reg, stage, outcome, attribution):
         return reg.get_sample_value("grape_business_api_probe_stage_total",
                                     {"stage": stage, "outcome": outcome,
