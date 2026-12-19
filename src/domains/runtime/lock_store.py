@@ -50,12 +50,23 @@ def is_readonly_error(exc: BaseException | None) -> bool:
     return any(marker in text for marker in markers)
 
 
+def _native_temp_root() -> str:
+    """原生可读临时根（Issue #7595）：跳过 MSYS `/tmp` 等本机 python3 读不到的路径。"""
+    explicit = (os.environ.get("TASK_TMPDIR") or "").strip()
+    for cand in (explicit, os.environ.get("TMPDIR"), os.environ.get("TEMP"),
+                 os.environ.get("TMP")):
+        cand = (cand or "").strip()
+        if cand and os.path.isdir(cand):
+            return cand
+    return tempfile.gettempdir()
+
+
 def fallback_path() -> str:
     """worker 本地可写降级库路径（不依赖平台数据卷/工作树挂载可写）。"""
     explicit = (os.environ.get(LOCK_STORE_PATH_ENV) or "").strip()
     if explicit:
         return os.path.abspath(explicit)
-    base = (os.environ.get("TMPDIR") or tempfile.gettempdir()).strip()
+    base = _native_temp_root().strip()
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return os.path.join(base, "grape-branch-guard", f"locks-{uid}.db")
 

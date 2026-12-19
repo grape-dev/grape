@@ -231,10 +231,11 @@ def test_missing_interpreter_fails_open_not_127(tmp_path):
     r = subprocess.run(["/bin/sh", hook, "origin", "url"], input=REF_LINE,
                        text=True, capture_output=True, env=env, cwd=str(repo))
 
-    assert r.returncode == 0, r.stderr
-    assert "python3" in r.stderr and "fail-open" in r.stderr
-    warning_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] WARNING" in ln]
-    assert len(warning_lines) == 1, r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "python" in r.stderr and "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
+    block_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] BLOCKED" in ln]
+    assert len(block_lines) == 1, r.stderr
 
 
 def test_hook_prefers_grape_python_interpreter(tmp_path):
@@ -337,8 +338,9 @@ def test_missing_guard_module_fails_open(tmp_path, monkeypatch):
 
     r = _run_hook(hook, cwd=repo, env=_hook_env(PYTHONPATH=str(blocker)))
 
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     # Issue #2923 去噪语义（rebase 到 2028-09 模板）：兜底 stderr 不再携带
     # 模块名/原始异常文案；可读中文结论 + 修复指引仍在。
     assert "branch_guard" not in r.stderr

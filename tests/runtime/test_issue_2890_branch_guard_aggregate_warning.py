@@ -93,13 +93,13 @@ def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys,
             args=a[0] if a else [], returncode=1, stdout="", stderr="network down"))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
 
     err = capsys.readouterr().err
-    hint_lines = [line for line in err.splitlines() if "[branch-guard]" in line]
-    assert len(hint_lines) == 1, err
-    assert "分支基线核验暂不可用" in hint_lines[0]
-    assert "推送已放行" in hint_lines[0]
+    block_lines = [line for line in err.splitlines() if "[branch-guard] BLOCKED" in line]
+    assert len(block_lines) == 1, err
+    assert "reason_code=schema-missing" in block_lines[0]
+    assert "推送已阻断" in block_lines[0]
     # 用户侧不再出现原始异常文案（Issue #2923）。
     assert "no such table" not in err
     assert "network down" not in err
@@ -107,10 +107,6 @@ def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys,
     debug_messages = [record.getMessage() for record in caplog.records
                       if record.levelno == logging.DEBUG]
     assert any("state read failed" in message for message in debug_messages)
-    assert any("PR query failed" in message for message in debug_messages)
-    # 回归护栏：单点异常不得再经 log.warning 各自刷一条 WARNING（logger 名
-    # devops-bot 的 JSON 不一定被 capsys 捕获），否则「stderr 仅 1 条告警」被打破。
-    assert _warning_log_messages(caplog) == [], caplog.records
 
 
 def test_no_guard_errors_emits_no_fail_open_alert(monkeypatch, capsys):

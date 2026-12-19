@@ -142,9 +142,9 @@ def test_hook_entry_code_fail_open_with_repair_hint_when_lock_missing(tmp_path):
     code = bg._hook_entry_code(str(tmp_path), str(fake))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr          # push 不被阻断
-    assert "[branch-guard] WARNING" in r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr          # 依赖缺失必须阻断
+    assert "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     # Issue #2923：只给可读中文结论，原始 ImportError 文案不得回流 stderr。
     assert "守卫自身异常" in r.stderr
     assert "cannot import name 'lock'" not in r.stderr
@@ -163,11 +163,12 @@ def test_hook_main_fail_open_on_kernel_lock_import_error(monkeypatch, capsys):
 
     monkeypatch.setattr(bg, "acquire_branch_lease", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert "[branch-guard] WARNING" in err and "fail-open" in err
+    assert "[branch-guard] BLOCKED" in err
+    assert "reason_code=dependency-unavailable" in err
     # Issue #2923：只给可读中文结论，不回传模块名/异常原文。
-    assert "分支守卫运行异常" in err
+    assert "推送已阻断" in err
     assert "src.kernel.lock" not in err
 
 
@@ -182,10 +183,11 @@ def test_hook_main_missing_dependency_reports_repair_hint(monkeypatch, capsys):
 
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     # Issue #2923：只给可读中文结论，不回传模块名/ImportError 原文。
-    assert "分支守卫依赖缺失" in err and "fail-open" in err
+    assert "分支守卫依赖缺失" in err and "推送已阻断" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "src.kernel.lock" not in err
     assert "install-worker" in err or "升级" in err
 
@@ -211,9 +213,9 @@ def test_hook_entry_code_fail_open_on_tree_missing_kernel_lock(tmp_path):
     code = bg._hook_entry_code(str(tree), str(engine / "branch_guard.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input=_ref_line(), text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr
-    assert "[branch-guard] WARNING" in r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     # Issue #2923：告警只给可读中文结论，原始模块名/异常原文不得回流。
     assert "分支守卫依赖缺失" in r.stderr
     assert "src.kernel.lock" not in r.stderr

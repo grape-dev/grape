@@ -11789,13 +11789,19 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             _cm = branch_guard.branch_lease(repo_key, target_branch)
             _lease = _cm.__enter__()
             _lease_cm = _cm
-        except Exception as e:  # noqa: BLE001 - 守卫依赖不可用不阻断交付通道
-            log.warning(f"repush: branch lease unavailable {repo_key}:{target_branch}: {e}")
-            _lease = {"ok": True, "degraded": True}
+        except Exception as e:  # noqa: BLE001
+            # Issue #7595：守卫依赖/状态不可用不得 fail-open，显式非成功。
+            _code = getattr(e, "reason_code", "") or "guard_unavailable"
+            out.update(code="guard_blocked", reason=f"分支租约不可用（{_code}）: {e}"[:300],
+                       reason_code=_code)
+            return out
         if not _lease.get("ok"):
-            out.update(code="branch_locked",
-                       reason=(_lease.get("message") or _lease.get("reason")
-                               or f"分支 {target_branch} 正被其它任务占用"))
+            _why = (_lease.get("message") or _lease.get("reason")
+                    or f"分支 {target_branch} 正被其它任务占用")
+            _rc = _lease.get("reason_code") or ""
+            out.update(code=("guard_blocked" if _rc not in ("", "guard_lease_rejected")
+                             else "branch_locked"),
+                       reason=_why, reason_code=_rc)
             return out
 
         remote_tip, _idempotent_reason, _err = _repush_check_remote_tip(

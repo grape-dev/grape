@@ -131,9 +131,10 @@ def test_hook_entry_code_hides_raw_exception(tmp_path):
     proc = subprocess.run(
         [sys.executable, "-c", code],
         check=False, input="", capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, "守卫自身异常必须 fail-open"
+    assert proc.returncode == 1, "守卫自身异常必须 fail-closed"
     assert "守卫自身异常" in proc.stderr
-    assert "fail-open" in proc.stderr
+    assert "BLOCKED" in proc.stderr
+    assert "reason_code=dependency-unavailable" in proc.stderr
     assert "FileNotFoundError" not in proc.stderr
     assert "No such file" not in proc.stderr
     assert "Traceback" not in proc.stderr

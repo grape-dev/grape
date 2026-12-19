@@ -85,10 +85,11 @@ def test_hook_entry_code_fail_open_when_hook_main_raises(tmp_path):
     code = bg._hook_entry_code(str(tmp_path), str(fake))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr
-    # Issue #2923：stderr 只给可读结论，原始异常文案不得回流。
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    # Issue #7595：守卫自身异常一律 fail-closed；stderr 不给原始异常文案。
+    assert "[branch-guard] BLOCKED" in r.stderr
     assert "守卫自身异常" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     assert "cannot import name lock" not in r.stderr
 
 
@@ -97,8 +98,8 @@ def test_hook_entry_code_fail_open_when_module_missing(tmp_path):
     code = bg._hook_entry_code(str(tmp_path), missing)
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "[branch-guard] BLOCKED" in r.stderr
     # Issue #2923：不再向 stderr 打印模块路径/原始异常。
     assert "does_not_exist.py" not in r.stderr
 
@@ -111,8 +112,8 @@ def test_hook_entry_code_fail_open_when_spec_is_none(tmp_path):
     code = bg._hook_entry_code(str(tmp_path), bogus)
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "[branch-guard] BLOCKED" in r.stderr
 
 
 def test_hook_main_fail_open_on_guard_exception(monkeypatch, capsys):
@@ -121,9 +122,10 @@ def test_hook_main_fail_open_on_guard_exception(monkeypatch, capsys):
 
     monkeypatch.setattr(bg, "acquire_branch_lease", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert "[branch-guard]" in err and "fail-open" in err
+    assert "[branch-guard] BLOCKED" in err
+    assert "reason_code=runtime-error" in err
 
 
 def test_hook_main_missing_dependency_reports_locatable_error(monkeypatch, capsys):
@@ -137,11 +139,12 @@ def test_hook_main_missing_dependency_reports_locatable_error(monkeypatch, capsy
 
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-# Issue #2923：依赖缺失只给可读中文结论，不回传模块名/ImportError 原文；
+    # Issue #2923：依赖缺失只给可读中文结论，不回传模块名/ImportError 原文；
     # Issue #2292：仍需保留可执行修复指引（重装/升级 worker 包）。
-    assert "分支守卫依赖缺失" in err and "fail-open" in err
+    assert "分支守卫依赖缺失" in err and "推送已阻断" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "修复指引" in err
     assert "src.lock" not in err
     assert "cannot import name lock" not in err
@@ -212,7 +215,7 @@ def test_install_rewrites_outdated_guard_hook(tmp_path):
     content = stale.read_text(encoding="utf-8")
     assert bg.HOOK_VERSION_LINE in content
     assert "echo stale-template" not in content
-    assert "fail-open" in content
+    assert "reason_code=dependency-unavailable" in content
 
 
 def test_install_preserves_non_guard_hook(tmp_path):
@@ -370,12 +373,13 @@ def test_hook_main_allows_cannot_verify_port_after_degrade_verify(monkeypatch, c
     monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: (True, ""))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "pipeline" in err
     assert "kernel port" in err
     assert "dependency-not-assembled" in err
-    assert "只读降级校验放行" in err
+    assert "reason_code=dependency-unavailable" in err
+    assert "只读降级校验放行" not in err
 
 
 def test_acquire_explicit_allow_passes_unverified(monkeypatch, capsys):
@@ -387,13 +391,11 @@ def test_acquire_explicit_allow_passes_unverified(monkeypatch, capsys):
     _arm_unbound_port(monkeypatch)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
-    assert lease["ok"] is True and lease.get("degraded") is True
-    assert lease["reason"] == "guard_unverified_allowed"
-    assert lease["reason_code"] == bg.REASON_CODE_DEGRADED_ALLOWED
+    assert lease["ok"] is False and lease.get("degraded") is True
+    assert lease["reason"] == "guard_unverified"
+    assert lease["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert lease["port"] == "pipeline"
-    err = capsys.readouterr().err
-    assert "[branch-guard] WARNING" in err
-    assert "pipeline" in err and bg.UNVERIFIED_ALLOW_ENV in err
+    assert "会话内自检清单" in lease["message"]
 
 
 def test_hook_main_explicit_allow_passes_unverified(monkeypatch, capsys):
@@ -405,10 +407,10 @@ def test_hook_main_explicit_allow_passes_unverified(monkeypatch, capsys):
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert bg.REASON_CODE_DEGRADED_ALLOWED in err
-    assert "受控降级" in err
+    assert "[branch-guard] BLOCKED" in err
+    assert bg.REASON_CODE_DEPENDENCY_UNAVAILABLE in err
     assert bg.UNVERIFIED_ALLOW_ENV in err
 
 
@@ -445,12 +447,12 @@ def test_hook_main_degrades_port_not_bound_from_other_stage(monkeypatch, capsys)
     monkeypatch.setattr(bg, "reconcile_pending", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     assert calls, "顶层兜底必须先尝试自动装配 kernel port"
     err = capsys.readouterr().err
     assert "pipeline" in err and "kernel port" in err
-    assert "dependency-not-assembled" in err
-    assert "只读降级校验放行" in err
+    assert "reason_code=dependency-unavailable" in err
+    assert "只读降级校验放行" not in err
 
 
 def test_unverified_helpers_from_wrapped_runtime_error():

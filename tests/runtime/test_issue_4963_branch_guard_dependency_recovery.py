@@ -80,11 +80,11 @@ def test_port_unbound_returns_infra_reason_code_and_recovery(monkeypatch, capsys
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
     assert lease["ok"] is False
-    assert lease["reason_code"] == bg.REASON_CODE_INFRA_PORT_UNBOUND
+    assert lease["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert lease["fault_class"] == bg.FAULT_CLASS_INFRA
     assert lease["port"] == "pipeline"
     msg = lease["message"]
-    assert bg.REASON_CODE_INFRA_PORT_UNBOUND in msg
+    assert bg.REASON_CODE_DEPENDENCY_UNAVAILABLE in msg
     assert "fail-closed" in msg
     assert bg.UNVERIFIED_ALLOW_ENV in msg
     assert "安全前提" in msg
@@ -115,8 +115,8 @@ def test_degraded_allow_blocked_without_anchor(monkeypatch):
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
     assert lease["ok"] is False
-    assert lease["reason_code"] == bg.REASON_CODE_INFRA_PORT_UNBOUND
-    assert "anchor_missing" in lease["message"]
+    assert lease["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
+    assert "dependency-not-assembled" in lease["message"]
 
 
 def test_degraded_allow_blocked_when_anchor_sha_empty(monkeypatch):
@@ -130,7 +130,7 @@ def test_degraded_allow_blocked_when_anchor_sha_empty(monkeypatch):
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
     assert lease["ok"] is False
-    assert "anchor_sha_missing" in lease["message"]
+    assert lease["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
 
 
 def test_degraded_allow_when_anchor_matches_and_audited(monkeypatch, capsys):
@@ -144,12 +144,9 @@ def test_degraded_allow_when_anchor_matches_and_audited(monkeypatch, capsys):
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
-    assert lease["ok"] is True and lease.get("degraded") is True
-    assert lease["reason_code"] == bg.REASON_CODE_DEGRADED_ALLOWED
-    assert lease["safety_precondition"] == "anchor_match"
-    assert audited and audited[0][0] == REPO_KEY and audited[0][1] == BRANCH
-    err = capsys.readouterr().err
-    assert "审计" in err and "受控降级" in err
+    assert lease["ok"] is False and lease.get("degraded") is True
+    assert lease["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
+    assert not audited
 
 
 def test_degraded_allow_writes_real_mgmt_audit_event(monkeypatch, capsys):
@@ -164,15 +161,13 @@ def test_degraded_allow_writes_real_mgmt_audit_event(monkeypatch, capsys):
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
-    assert lease["ok"] is True and lease.get("degraded") is True
+    assert lease["ok"] is False and lease.get("degraded") is True
     assert calls, "expected real mgmt_public.log_audit write"
     args, kwargs = calls[0]
-    assert args[0] == bg.BRANCH_GUARD_DEGRADED_AUDIT_EVENT
+    assert args[0] == bg.BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT
     detail = kwargs["detail"]
-    assert detail["repo_key"] == REPO_KEY
-    assert detail["head_branch"] == BRANCH
-    assert detail["port"] == "pipeline"
-    assert detail["fault_class"] == bg.FAULT_CLASS_INFRA
+    assert detail["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
+    assert detail["fail_open"] is False
     assert detail["stage"] == "acquire"
 
 
@@ -192,9 +187,8 @@ def test_degraded_audit_failure_falls_back_to_structured_log(monkeypatch, capsys
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
-    assert lease["ok"] is True and lease.get("degraded") is True
-    assert any("audit write failed" in m for m in logged)
-    assert any("degraded push allowed (audit)" in m for m in logged)
+    assert lease["ok"] is False and lease.get("degraded") is True
+    assert any("branch guard blocked" in m for m in logged)
 
 
 def test_hook_top_level_cannot_verify_blocked_without_anchor(monkeypatch, capsys):
@@ -209,7 +203,7 @@ def test_hook_top_level_cannot_verify_blocked_without_anchor(monkeypatch, capsys
     assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "pipeline" in err
-    assert bg.REASON_CODE_INFRA_PORT_UNBOUND in err
+    assert bg.REASON_CODE_DEPENDENCY_UNAVAILABLE in err
 
 
 def test_degraded_audit_event_is_registered():
@@ -231,7 +225,8 @@ def test_hook_top_level_cannot_verify_allowed_with_anchor_and_audited(monkeypatc
                         lambda *a, **k: audited.append(a))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert bg.REASON_CODE_DEGRADED_ALLOWED in err
-    assert audited and audited[0][1] == BRANCH
+    assert bg.REASON_CODE_DEPENDENCY_UNAVAILABLE in err
+    assert "推送已阻断" in err
+    assert not audited

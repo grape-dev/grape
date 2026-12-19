@@ -99,11 +99,12 @@ def test_acquire_fail_open_when_lock_module_unavailable(monkeypatch, rec_warn):
     """lock 不可用：按无租约放行（ok=True + degraded），不抛 ImportError。"""
     _unavailable(monkeypatch)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, expected_remote_sha="sha-1")
-    assert lease["ok"] is True, "守卫自身缺陷不得阻断 push（fail-open 契约）"
+    assert lease["ok"] is False, "守卫依赖缺失必须 fail-closed"
     assert lease.get("degraded") is True
     assert lease.get("reason") == "guard_lock_unavailable"
+    assert lease.get("reason_code") == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert lease.get("lock_key") == bg.lease_key(REPO_KEY, BRANCH)
-    assert "fail-open" in lease.get("message", "")
+    assert "阻断" in lease.get("message", "")
 
 
 def test_acquire_fail_open_warning_is_locatable(monkeypatch, rec_warn):
@@ -126,11 +127,12 @@ def test_acquire_fail_open_warning_is_locatable(monkeypatch, rec_warn):
     monkeypatch.setattr(builtins, "__import__", _fake_import)
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import_module)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
-    assert lease["ok"] is True and lease.get("degraded") is True
-    assert rec_warn.warnings, "降级必须打告警，不得静默"
+    assert lease["ok"] is False and lease.get("degraded") is True
+    assert lease.get("reason_code") == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
+    assert rec_warn.warnings, "阻断必须留痕，不得静默"
     joined = "\n".join(rec_warn.warnings)
     assert "src.kernel.lock" in joined, "告警指名模块（可定位）"
-    assert "fail-open" in joined
+    assert "fail-closed" in joined
     assert "install-worker" in joined or "升级" in joined, "告警带可执行修复指引"
 
 
@@ -150,7 +152,7 @@ def test_branch_lease_context_degrades_without_raising(monkeypatch):
     """branch_lease 上下文管理器在降级态正常 yield/退出（服务端直调路径不炸）。"""
     _unavailable(monkeypatch)
     with bg.branch_lease(REPO_KEY, BRANCH, task_id="t_task") as lease:
-        assert lease["ok"] is True and lease.get("degraded") is True
+        assert lease["ok"] is False and lease.get("degraded") is True
 
 
 def test_acquire_fail_open_on_real_import_error(monkeypatch, rec_warn):
@@ -176,7 +178,7 @@ def test_acquire_fail_open_on_real_import_error(monkeypatch, rec_warn):
     monkeypatch.setattr(builtins, "__import__", _fake_import)
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import_module)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
-    assert lease["ok"] is True and lease.get("degraded") is True
+    assert lease["ok"] is False and lease.get("degraded") is True
     joined = "\n".join(rec_warn.warnings)
     assert "src.kernel.lock" in joined or "cannot import name" in joined
     bg.release_branch_lease(REPO_KEY, BRANCH)

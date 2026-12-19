@@ -135,10 +135,11 @@ def test_unbound_port_hook_main_allows_with_valid_degrade(monkeypatch, capsys):
     monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: (True, ""))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "dependency-not-assembled" in err
     assert "kernel port" in err and "pipeline" in err
+    assert "reason_code=dependency-unavailable" in err
 
 
 def test_unbound_port_auto_bind_retry_succeeds(monkeypatch):

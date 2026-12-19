@@ -108,12 +108,13 @@ def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
     payload = "refs/heads/feat/x abc123 refs/heads/feat/x 000\n"
     r = subprocess.run(["sh", hook, "origin", "url"], input=payload, text=True,
                        capture_output=True, env=env)
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     assert "--no-verify" in r.stderr
-    warning_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] WARNING" in ln]
-    assert len(warning_lines) == 1, r.stderr
-    assert "无法暂存" in warning_lines[0] and "--no-verify" in warning_lines[0]
+    block_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] BLOCKED" in ln]
+    assert len(block_lines) == 1, r.stderr
+    assert "无法暂存" in block_lines[0] and "--no-verify" in block_lines[0]
 
 
 def test_hook_template_fail_open_warning_mentions_no_verify():
@@ -128,15 +129,15 @@ def test_hook_template_fail_open_warning_mentions_no_verify():
     code = bg._hook_entry_code(str(ROOT), os.path.join(ROOT, "no_such_module.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0
-    assert "fail-open" in r.stderr and "--no-verify" in r.stderr
+    assert r.returncode == 1
+    assert "BLOCKED" in r.stderr and "--no-verify" in r.stderr
 
 
 def test_hook_template_version_bumped():
 # Issue #5986：cannot-verify 由默认 fail-closed 收敛为自动装配重试路径。
     # Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，
     # 版本递增到 2028-11。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-11"
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-12"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 
@@ -246,8 +247,7 @@ def test_install_upgrades_stale_2028_03_template(tmp_path):
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     content = stale.read_text(encoding="utf-8")
     assert bg.HOOK_VERSION_LINE in content
-    assert "2028-03" not in content
-    assert "exit 1" not in content
+    assert "# hook-template-version: 2028-03" not in content
 
 
 # ===================== fail-closed 语义保持不变 =====================

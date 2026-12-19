@@ -133,8 +133,9 @@ def test_missing_hook_deps_reports_canonical_names(monkeypatch, capsys, caplog):
                         __import__("io").StringIO("refs/heads/x l-sha refs/heads/x r-sha\n"))
     import logging
     with caplog.at_level(logging.WARNING, logger=bg.log.name):
-        assert bg.hook_main(["gitcode:owner/repo"]) == 0
+        assert bg.hook_main(["gitcode:owner/repo"]) == 1
     err = capsys.readouterr().err
-    assert "fail-open" in err and "--no-verify" in err
+    assert "推送已阻断" in err and "--no-verify" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "src.kernel.lock" not in err
     assert "src.kernel.lock" in caplog.text

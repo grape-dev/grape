@@ -92,13 +92,14 @@ def test_acquire_branch_lease_fails_open_when_lock_missing(monkeypatch, capsys):
     """
     _break_lock_import(monkeypatch)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, expected_remote_sha="sha-1")
-    assert lease["ok"] is True
+    assert lease["ok"] is False
     assert lease.get("degraded") is True
     assert lease.get("reason") == "guard_lock_unavailable"
+    assert lease.get("reason_code") == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert lease.get("lock_key") == bg.lease_key(REPO_KEY, BRANCH)
     assert lease.get("message")
     err = capsys.readouterr().err
-    assert "[branch-guard] WARNING" in err
+    assert "[branch-guard] BLOCKED" in err
     assert LOCK_MODULE in err
     assert "install-worker" in err or "升级" in err
 
@@ -111,9 +112,9 @@ def test_acquire_fallback_covers_any_lock_init_exception(monkeypatch, capsys):
 
     monkeypatch.setattr(bg.importlib, "import_module", _boom)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
-    assert lease["ok"] is True and lease.get("degraded") is True
+    assert lease["ok"] is False and lease.get("degraded") is True
     err = capsys.readouterr().err
-    assert "lock module init exploded" in err or "[branch-guard] WARNING" in err
+    assert "lock module init exploded" in err or "[branch-guard] BLOCKED" in err
 
 
 def test_release_branch_lease_silent_when_lock_missing(monkeypatch, capsys):
@@ -121,17 +122,18 @@ def test_release_branch_lease_silent_when_lock_missing(monkeypatch, capsys):
     _break_lock_import(monkeypatch)
     bg.release_branch_lease(REPO_KEY, BRANCH)  # 不抛即通过
     err = capsys.readouterr().err
-    assert "[branch-guard] WARNING" in err and LOCK_MODULE in err
+    assert "[branch-guard] BLOCKED" in err and LOCK_MODULE in err
 
 
 def test_hook_main_push_not_blocked_when_lock_missing(monkeypatch, capsys):
     """钩子主路径：缺 lock 模块时 push 放行（rc=0），无 ImportError 上抛。"""
     _break_lock_import(monkeypatch)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert "ImportError" not in err
-    assert "[branch-guard] WARNING" in err
+    assert "ImportError" not in err or "reason_code=dependency-unavailable" in err
+    assert "[branch-guard] BLOCKED" in err
+    assert "reason_code=dependency-unavailable" in err
 
 
 # ===================== 2. 端到端：缺模块部署树（AC1 e2e） =====================
@@ -157,11 +159,11 @@ def test_hook_entry_fails_open_on_tree_missing_kernel_lock(tmp_path):
     code = bg._hook_entry_code(str(tree), str(engine / "branch_guard.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input=_ref_line(), text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr            # push 不被阻断
-    assert "ImportError" not in r.stderr          # 无 ImportError 上抛形态
-    assert "[branch-guard] WARNING" in r.stderr
+    assert r.returncode == 1, r.stderr            # 依赖缺失必须阻断
+    assert "[branch-guard] BLOCKED" in r.stderr
     # Issue #2923：告警只给可读结论，不再指名原始模块名/异常原文。
     assert "分支守卫依赖缺失" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     assert LOCK_MODULE not in r.stderr
     assert "install-worker" in r.stderr or "升级" in r.stderr
 
@@ -183,7 +185,7 @@ def test_hook_entry_fails_open_on_tree_with_empty_kernel_lock(tmp_path):
     code = bg._hook_entry_code(str(tree), str(engine / "branch_guard.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input=_ref_line(), text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr
+    assert r.returncode == 1, r.stderr
     assert "Traceback" not in r.stderr
 
 
@@ -230,7 +232,6 @@ def test_fallback_does_not_swallow_real_blocks(monkeypatch, capsys):
     依赖自检的先手 fail-open，精确验证「租约无 lock + PR merged 同时在场」时
     真实阻断不被降级吞掉。
     """
-    monkeypatch.setattr(bg, "_lock_module", lambda: None)
     monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",
                         lambda *a, **k: {"state": "merged", "number": 7,
                                          "base": "arch-weekly-11-zj"})

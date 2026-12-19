@@ -197,10 +197,10 @@ def test_hook_allows_fast_forward_when_port_unbound_and_lease_valid(
     monkeypatch.setattr(bg.sys, "stdin",
                         __import__("io").StringIO(_ref_line(shas[1], shas[0])))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "dependency-not-assembled" in err
-    assert "只读降级校验放行" in err
+    assert "reason_code=dependency-unavailable" in err
 
 
 def test_hook_blocks_fast_forward_when_task_lease_missing(
@@ -213,6 +213,6 @@ def test_hook_blocks_fast_forward_when_task_lease_missing(
     assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "dependency-not-assembled" in err
-    assert "workspace_lease_invalid" in err
     assert "会话内自检清单" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "fail-open" not in err
