@@ -119,9 +119,9 @@ def probe() -> dict:
     node = shutil.which("node")
     if node:
         v = subprocess.run([node, "-v"], capture_output=True, text=True).stdout.strip()
-        ok(f"Node.js：{v}（执行引擎 CLI 用，可选）")
+        ok(f"Node.js：{v}")
     else:
-        warn("Node.js：未找到（仅影响执行引擎 CLI，平台本身可跑）")
+        warn("Node.js：未找到，本地构建前端时需要 Node.js 和 npm")
 
     dc = docker_cmd()
     if dc:
@@ -203,6 +203,44 @@ def install_deps(vp: Path, mirror: bool) -> None:
     if r.returncode != 0:
         die(f"依赖安装失败。手动排障：{' '.join(args)}（国内网络可加 --mirror）")
     ok("requirements.txt 安装完成")
+
+
+def prepare_frontend(no_install: bool) -> None:
+    frontend = HERE / "src/api/frontend"
+    app = frontend / "app"
+    manifest = frontend / "static-dist/bundle-manifest.json"
+    outputs = (
+        manifest,
+        frontend / "static-dist/viewjs/login-view.js",
+        frontend / "static-dist/assets/css/app.css",
+        frontend / "shell-dist/js/api.js",
+    )
+    manifests = (app / "package.json", app / "package-lock.json")
+    if all(path.is_file() for path in outputs):
+        # 复制的 CSS 保留源码时间戳，构建清单由 Vite 每次重新生成。
+        built = manifest.stat().st_mtime_ns
+        inputs = [*manifests, app / "vite.config.js", app / "index.html", app / "browser-baseline.json"]
+        for root in (app / "src", app / "public", app / "scripts", frontend / "shell/js"):
+            inputs.extend(root.rglob("*"))
+        if not any(path.stat().st_mtime_ns > built for path in inputs):
+            ok("前端资源已就绪")
+            return
+
+    step("构建前端")
+    npm = shutil.which("npm.cmd" if IS_WIN else "npm")
+    if not npm or not shutil.which("node"):
+        die("请安装 Node.js LTS（含 npm）后重新启动。")
+    vite = app / "node_modules" / ".bin" / ("vite.cmd" if IS_WIN else "vite")
+    if not vite.is_file() or any(path.stat().st_mtime_ns > vite.stat().st_mtime_ns for path in manifests):
+        if no_install:
+            die("前端依赖缺失或已变更，请去掉 --no-install 重新启动。")
+        if subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=app).returncode:
+            die(f"前端依赖安装失败：在 {app} 执行 npm ci")
+    if subprocess.run([npm, "run", "build"], cwd=app).returncode:
+        die(f"前端构建失败：在 {app} 执行 npm run build")
+    missing = [str(p) for p in outputs if not p.is_file()]
+    if missing:
+        die("构建后缺少前端资源：" + ", ".join(missing))
 
 
 def prepare_files() -> None:
@@ -381,6 +419,7 @@ def main() -> None:
         warn("已按 --no-install 跳过依赖安装")
     else:
         install_deps(vp, a.mirror)
+    prepare_frontend(a.no_install)
     prepare_files()
     run_doctor(vp, a.skip_doctor, a.strict)
     start_native(vp, a.production, a.foreground)

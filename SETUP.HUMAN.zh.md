@@ -32,7 +32,7 @@ git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
 git clone https://github.com/grape-dev/grape.git
 cd grape
 
-# 一键启动：自动建 venv + 装依赖 + 复制 .env + 自检 + 启动
+# 一键启动：自动建 venv + 装依赖 + 按需构建前端 + 复制 .env + 自检 + 启动
 python quickstart.py --foreground
 python quickstart.py --foreground --skip-doctor
 

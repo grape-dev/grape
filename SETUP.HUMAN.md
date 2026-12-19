@@ -32,7 +32,7 @@ git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
 git clone https://github.com/grape-dev/grape.git
 cd grape
 
-# One-click setup: venv + deps + .env + preflight check + start
+# One-click setup: venv + deps + automatic frontend build + .env + preflight check + start
 python quickstart.py --foreground
 python quickstart.py --foreground --skip-doctor
 
