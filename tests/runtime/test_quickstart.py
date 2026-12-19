@@ -1,0 +1,109 @@
+import io
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+import quickstart as qs
+from scripts.sync_templates import sync_templates
+
+
+def test_frontend_cache_tracks_sources_dependencies_and_chunks(tmp_path, monkeypatch):
+    frontend = tmp_path / "src/api/frontend"
+    app = frontend / "app"
+    app.mkdir(parents=True)
+    monkeypatch.setattr(qs, "HERE", tmp_path)
+    monkeypatch.setattr(qs, "VENV", tmp_path)
+    monkeypatch.setattr(qs, "ensure_npm_toolchain", lambda: "npm")
+    lock = app / "package-lock.json"
+    lock.write_text("v1")
+    (app / "package.json").write_text("{}")
+    chunk = frontend / "static-dist/shared.js"
+    calls = []
+
+    def run(args, cwd):
+        calls.append(args[1])
+        if args[1] == "ci":
+            vite = cwd / "node_modules/.bin" / ("vite.cmd" if qs.IS_WIN else "vite")
+            vite.parent.mkdir(parents=True, exist_ok=True)
+            vite.touch()
+        else:
+            for name in ("static-dist/bundle-manifest.json", "static-dist/viewjs/login-view.js",
+                         "static-dist/assets/css/app.css", "shell-dist/js/api.js"):
+                path = frontend / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            chunk.write_text("built")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(qs.subprocess, "run", run)
+    qs.prepare_frontend(False)
+    qs.prepare_frontend(True)
+    assert calls == ["ci", "run"]
+    chunk.write_text("stale")
+    qs.prepare_frontend(True)
+    assert chunk.read_text() == "built"
+    (app / "index.html").touch()
+    qs.prepare_frontend(True)
+    assert calls == ["ci", "run", "run", "run"]
+    lock.write_text("v2")
+    with pytest.raises(SystemExit):
+        qs.prepare_frontend(True)
+    qs.prepare_frontend(False)
+    assert calls[-2:] == ["ci", "run"]
+
+
+def test_wait_health_requires_both_services_and_live_process(monkeypatch):
+    urls = ["http://localhost/api/health", "http://localhost/health"]
+    replies = iter([b"invalid", b'{"server":"ok"}', b'{"server":"ok"}',
+                    b'{"server":"ok"}', b'{"service":"webhook","status":"ok"}'])
+
+    def open_url(url, timeout):
+        response = io.BytesIO(next(replies))
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(qs.urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(qs.time, "sleep", lambda seconds: None)
+    proc = Mock()
+    proc.poll.return_value = None
+    assert qs.wait_health(urls, 5, proc)
+    assert list(replies) == []
+    proc.poll.return_value = 1
+    assert not qs.wait_health(urls, 5, proc)
+
+
+def test_sync_templates_branch_pinned_commit_and_invalid_registry(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+             "-c", "commit.gpgsign=false", *args], cwd=repo, text=True).strip()
+
+    git("init", "-b", "main")
+    registry = repo / "project-templates.json"
+    registry.write_text("{}")
+    template = repo / "sample/file"
+    template.parent.mkdir()
+    template.write_text("old")
+    git("add", ".")
+    git("commit", "-m", "initial")
+    pinned = git("rev-parse", "HEAD")
+    template.write_text("new")
+    git("commit", "-am", "update")
+    monkeypatch.setenv("TEMPLATES_REPO", str(repo))
+    installed = tmp_path / "examples/sample/file"
+    for ref, expected in (("main", "new"), (pinned, "old")):
+        monkeypatch.setenv("TEMPLATES_REF", ref)
+        sync_templates(tmp_path)
+        assert installed.read_text() == expected
+
+    registry.write_text("invalid")
+    git("commit", "-am", "invalid registry")
+    monkeypatch.setenv("TEMPLATES_REF", "main")
+    with pytest.raises(ValueError):
+        sync_templates(tmp_path)
+    assert installed.read_text() == "old"
+    assert (tmp_path / "configs/project-templates.json").read_text() == "{}"

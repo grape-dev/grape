@@ -205,7 +205,9 @@ def install_deps(vp: Path, mirror: bool) -> None:
 
     def environment_state() -> str:
         packages = subprocess.check_output([
-            str(vp), "-m", "pip", "list", "--format=freeze", "--disable-pip-version-check",
+            str(vp), "-c",
+            "from importlib.metadata import distributions; "
+            "print(sorted((d.name, d.version) for d in distributions() if d.name))",
         ], cwd=HERE)
         return hashlib.sha256(req.read_bytes() + b"\0" + packages).hexdigest()
 
@@ -232,26 +234,21 @@ def fingerprint_files(base: Path, paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
-def prepare_frontend(no_install: bool) -> None:
-    frontend = HERE / "src/api/frontend"
+def frontend_fingerprint(frontend: Path, lock: str) -> str:
     app = frontend / "app"
-    manifests = [app / "package.json", app / "package-lock.json"]
-    inputs = [*manifests, app / "vite.config.js", app / "index.html", app / "browser-baseline.json"]
+    inputs = [app / "vite.config.js", app / "index.html", app / "browser-baseline.json"]
     for root in (app / "src", app / "public", app / "scripts", frontend / "shell/js"):
         inputs.extend(root.rglob("*"))
-    source = fingerprint_files(frontend, inputs)
-    stamp = VENV / ".grape-frontend"
+    return lock + fingerprint_files(frontend, inputs)
 
-    def build_state() -> str:
-        # Vite 拆出的共享模块也会影响登录页，入口文件存在不足以证明构建完整。
-        files = [p for folder in ("static-dist", "shell-dist") for p in (frontend / folder).rglob("*")]
-        return source + fingerprint_files(frontend, files)
 
-    if stamp.exists() and stamp.read_text() == build_state():
-        ok("前端资源已就绪")
-        return
+def output_fingerprint(frontend: Path) -> str:
+    # Vite 拆出的共享模块也会影响登录页，入口文件存在不足以证明构建完整。
+    files = [p for folder in ("static-dist", "shell-dist") for p in (frontend / folder).rglob("*")]
+    return fingerprint_files(frontend, files)
 
-    step("构建前端")
+
+def ensure_npm_toolchain() -> str:
     npm = shutil.which("npm.cmd" if IS_WIN else "npm")
     node = shutil.which("node")
     if not npm or not node:
@@ -260,10 +257,12 @@ def prepare_frontend(no_install: bool) -> None:
     major, minor = map(int, version.split(".")[:2])
     if not (major == 20 and minor >= 19 or (major, minor) >= (22, 12)):
         die(f"Node.js {version} 不满足前端构建要求（^20.19.0 或 >=22.12.0）。")
-    stamp.unlink(missing_ok=True)
+    return npm
+
+
+def ensure_frontend_deps(app: Path, npm: str, manifests: list[Path], lock: str, no_install: bool) -> None:
     vite = app / "node_modules" / ".bin" / ("vite.cmd" if IS_WIN else "vite")
     deps = VENV / ".grape-npm"
-    lock = fingerprint_files(app, manifests)
     installed = vite.is_file()
     if installed and deps.exists():
         installed = deps.read_text() == lock
@@ -274,9 +273,10 @@ def prepare_frontend(no_install: bool) -> None:
             die("前端依赖缺失或已变更，请去掉 --no-install 重新启动。")
         if subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=app).returncode:
             die(f"前端依赖安装失败：在 {app} 执行 npm ci")
-    if subprocess.run([npm, "run", "build"], cwd=app).returncode:
-        die(f"前端构建失败：在 {app} 执行 npm run build")
     deps.write_text(lock)
+
+
+def verify_build_outputs(frontend: Path) -> None:
     outputs = (
         frontend / "static-dist/bundle-manifest.json",
         frontend / "static-dist/viewjs/login-view.js",
@@ -286,7 +286,29 @@ def prepare_frontend(no_install: bool) -> None:
     missing = [str(p) for p in outputs if not p.is_file()]
     if missing:
         die("构建后缺少前端资源：" + ", ".join(missing))
-    stamp.write_text(build_state())
+
+
+def prepare_frontend(no_install: bool) -> None:
+    frontend = HERE / "src/api/frontend"
+    app = frontend / "app"
+    manifests = [app / "package.json", app / "package-lock.json"]
+    lock = fingerprint_files(app, manifests)
+    source = frontend_fingerprint(frontend, lock)
+    stamp = VENV / ".grape-frontend"
+    if stamp.exists():
+        cached = stamp.read_text()
+        if cached.startswith(source) and cached == source + output_fingerprint(frontend):
+            ok("前端资源已就绪")
+            return
+
+    step("构建前端")
+    npm = ensure_npm_toolchain()
+    stamp.unlink(missing_ok=True)
+    ensure_frontend_deps(app, npm, manifests, lock, no_install)
+    if subprocess.run([npm, "run", "build"], cwd=app).returncode:
+        die(f"前端构建失败：在 {app} 执行 npm run build")
+    verify_build_outputs(frontend)
+    stamp.write_text(source + output_fingerprint(frontend))
 
 
 def prepare_files() -> None:
