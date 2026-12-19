@@ -730,11 +730,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
 
 
 def check_and_sync_templates() -> bool:
-    """检查 project-templates.json + examples/ 是否存在，缺失则自动从 grape-template 仓库拉取。
-
-    防止 git merge/pull 后模板文件被删除导致模板页变空（commit 838f2c98 事故）。
-    调用 scripts/sync_templates.sh 执行实际同步。（从 legacy main.py 迁移）
-    """
+    """Sync missing project templates from the configured repository."""
     from src.kernel.config import log as _log
 
     _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -755,22 +751,24 @@ def check_and_sync_templates() -> bool:
         missing.append("examples/")
     _log.warning(f"Templates: missing {missing}, auto-syncing from grape-template repo...")
 
-    _sync_script = os.path.join(_repo_root, "scripts", "sync_templates.sh")
+    _sync_script = os.path.join(_repo_root, "scripts", "sync_templates.py")
     if not os.path.isfile(_sync_script):
         _log.error(f"Templates: sync script not found at {_sync_script}")
         return False
 
     import subprocess as _sp
+    import sys
+
     try:
         _result = _sp.run(
-            ["bash", _sync_script],
-            capture_output=True, text=True, timeout=60,
-            env={**os.environ, "TEMPLATES_REPO": "https://gitcode.com/grape-dev/grape-template.git"}
+            [sys.executable, _sync_script],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=60,
         )
         if _result.returncode == 0:
             _log.info(f"Templates: auto-sync OK\n{_result.stdout}")
         else:
             _log.error(f"Templates: auto-sync failed (exit={_result.returncode})\n{_result.stderr}")
+            return False
     except Exception as e:
         _log.error(f"Templates: auto-sync exception: {e}")
         return False

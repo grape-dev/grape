@@ -125,6 +125,7 @@ scripts/clear_*.py
 scripts/find_*.py
 scripts/phase1_*.py
 scripts/sync_*.py
+!scripts/sync_templates.py
 scripts/trigger_*.py
 scripts/upgrade_*.py
 !scripts/upgrade_autopilot_engine_uids.py

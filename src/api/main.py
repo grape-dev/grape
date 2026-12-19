@@ -947,63 +947,9 @@ if not server_common.has_route(app, "/metrics"):
         return JSONResponse({"error": "metrics endpoint disabled"}, status_code=404)
 
 def _check_and_sync_templates() -> bool:
-    """检查 project-templates.json + examples/ 是否存在，缺失则自动从 grape-template 仓库拉取。
+    from src.api.server_common import check_and_sync_templates
+    return check_and_sync_templates()
 
-    防止 git merge/pull 后模板文件被删除导致模板页变空（commit 838f2c98 事故）。
-    调用 scripts/sync_templates.sh 执行实际同步。
-    """
-    import os as _os
-    from src.kernel.config import log
-
-    _repo_root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
-    _json_path = _os.path.join(_repo_root, "configs", "project-templates.json")
-    _examples_dir = _os.path.join(_repo_root, "examples")
-
-    # 1. 检查 JSON 文件
-    json_ok = _os.path.isfile(_json_path) and _os.path.getsize(_json_path) > 100
-    # 2. 检查 examples/ 目录有内容（至少有 1 个子目录）
-    examples_ok = _os.path.isdir(_examples_dir) and \
-        any(_os.path.isdir(_os.path.join(_examples_dir, d)) for d in _os.listdir(_examples_dir) if not d.startswith('.'))
-
-    if json_ok and examples_ok:
-        return True  # 一切正常
-
-    # 3. 缺失 → 执行 sync_templates.sh 自动拉取
-    missing = []
-    if not json_ok:
-        missing.append("configs/project-templates.json")
-    if not examples_ok:
-        missing.append("examples/")
-    log.warning(f"Templates: missing {missing}, auto-syncing from grape-template repo...")
-
-    _sync_script = _os.path.join(_repo_root, "scripts", "sync_templates.sh")
-    if not _os.path.isfile(_sync_script):
-        log.error(f"Templates: sync script not found at {_sync_script}")
-        return False
-
-    import subprocess as _sp
-    try:
-        _result = _sp.run(
-            ["bash", _sync_script],
-            capture_output=True, text=True, timeout=60,
-            encoding="utf-8", errors="replace",  # Windows 宿主：控制台输出可能是 GBK，固定 utf-8+replace 防 reader 线程解码崩溃
-            # D17 扫雷四轮：尊重外部已设 TEMPLATES_REPO（原写死覆盖导致内网镜像配置失效）
-            env={**_os.environ, "TEMPLATES_REPO": _os.environ.get("TEMPLATES_REPO")
-                 or "https://gitcode.com/grape-dev/grape-template.git"}
-        )
-        if _result.returncode == 0:
-            log.info(f"Templates: auto-sync OK\n{_result.stdout}")
-        else:
-            log.error(f"Templates: auto-sync failed (exit={_result.returncode})\n{_result.stderr}")
-    except Exception as e:
-        log.error(f"Templates: auto-sync exception: {e}")
-        return False
-
-    # 4. 再次检查
-    json_ok = _os.path.isfile(_json_path) and _os.path.getsize(_json_path) > 100
-    examples_ok = _os.path.isdir(_examples_dir) and \
-        any(_os.path.isdir(_os.path.join(_examples_dir, d)) for d in _os.listdir(_examples_dir) if not d.startswith('.'))
-    return json_ok and examples_ok
 
 def _start_vcs_exists_backfill_task():
     """Issue #995：存量 issue.vcs_exists 异步回填（幂等，启动后延迟执行一次）。
