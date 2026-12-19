@@ -888,7 +888,10 @@ def init_db():
             except Exception:
                 pass
         if not _mr_is_view and not _own_tbl.should_skip("managed_repos"):
+            existing = {row[1] for row in db.execute("PRAGMA table_info(managed_repos)").fetchall()}
             for _col in ("host_step", "host_error", "host_updated_at"):
+                if _col in existing:
+                    continue
                 try:
                     db.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
                 except Exception as _e:
