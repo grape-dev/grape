@@ -2080,7 +2080,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
       `hcfg`         平台卡派生配置（需含 `remove_webhook`，与 find/setup 同源）；
       `repo_key`     带平台前缀的仓键（库内 secret 由此读取）；
       `existing_id`  同 URL 已有 hook id（空 → 无 hook）；
-      `owner_webhook` 是否 owner 模式（`_owner_webhook_mode` 的结论）；
+      `owner_webhook` 签名兼容保留，不再参与判定（路径 A/B 均使用库内随机密钥）；
       `stored_secret` 显式传入的库内密钥（默认自行读 `managed_repos.webhook_secret`）；
       `remove_args`  `(api_token, owner, repo)`，rebuild 时用于删旧 hook；
       `remove_args_provider` 惰性版本（无参可调用，返回同一 tuple）；**纯复用分支
@@ -2095,7 +2095,8 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
       `error` → `hook_id=existing_id`，调用方必须结构化失败（不写 secret、不写 token）。
     """
     cfg = hcfg or {}
-    owner = bool(owner_webhook)
+    # owner_webhook 仅保留调用方签名兼容；2026-12-19 起路径 A/B 复用判定同口径。
+    _ = owner_webhook
 
     if stored_secret is None:
         try:

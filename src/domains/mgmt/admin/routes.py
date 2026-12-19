@@ -1095,35 +1095,47 @@ class RotateWebhookSecretsBody(BaseModel):
     force: bool = Field(False, description="true=即使库内/上游已一致也重建（一般不用）")
 
 
-@router.post("/webhooks/rotate-secrets", operation_id="admin_rotate_webhook_secrets",
-             summary="Rotate stored webhook secrets to per-repo random values")
+@router.post("/webhooks/rotate-secrets", status_code=202,
+             operation_id="admin_rotate_webhook_secrets",
+             summary="Submit an async job to rotate stored webhook secrets")
 def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
                                  admin: dict = Depends(require_admin)):
-    """把 Gitee/GitCode 存量 hook 的 password（历史为 bot token）换成仓库级随机密钥。
+    """提交存量 webhook password 轮换后台任务（立即返回 job_id，不同步等待上游）。
 
-    顺序（每仓）：读库 → 读上游 password 比对 → 先建新 hook（随机密钥）→ 删旧 hook →
-    落库（webhook_secret + rc webhook 行）→ 审计。删除失败会回滚刚建的新 hook。
+    轮换顺序（每仓）：读库 → 读上游 password 比对 → 删旧 hook → 建新 hook（随机密钥）
+    → 落库（webhook_secret + rc webhook 行）→ 回读确认；任一步失败按「删新 hook →
+    回滚 DB → 恢复旧 hook」补偿。接口只负责提交任务，避免同步请求在 N 仓上游调用下
+    超时；进度用 GET /api/admin/webhooks/rotate-secrets/{job_id} 查询。
 
     幂等：库内与上游一致 → skip；不一致或上游不可判定 → 重建（结果里 unverifiable 计数）。
-    失败只影响单个仓，可重复执行；默认 limit=20/轮（同步请求，避免 300s 超时后运维重复点）。
+    失败只影响单个仓，可重复提交；默认 limit=20/轮。
     """
-    from src.domains.mgmt.user.webhook_secret_rotation import (
-        rotate_all_repo_webhook_secrets,
-    )
+    from src.domains.mgmt.user.webhook_secret_rotation import submit_rotation_job
 
-    result = rotate_all_repo_webhook_secrets(
+    job = submit_rotation_job(
         dry_run=body.dry_run, provider=body.provider,
         limit=max(0, int(body.limit or 0)), force=bool(body.force),
+        operator_id=admin.get("id") or 0,
     )
     from src.domains.mgmt.auth.audit import log_audit
 
     log_audit("admin_webhook_secret_rotation", operator_id=admin.get("id"),
-              detail={"dry_run": body.dry_run, "provider": body.provider,
-                      "limit": body.limit, "scanned": result.get("scanned", 0),
-                      "rotated": result.get("rotated", 0),
-                      "skip_ok": result.get("skip_ok", 0),
-                      "unverifiable": result.get("unverifiable", 0),
-                      "remaining": result.get("remaining", 0),
-                      "no_token": result.get("no_token", 0),
-                      "api_error": result.get("api_error", 0)})
-    return result
+              detail={"phase": "submitted", "job_id": job["job_id"],
+                      "dry_run": body.dry_run, "provider": body.provider,
+                      "limit": body.limit})
+    return job
+
+
+@router.get("/webhooks/rotate-secrets/{job_id}",
+            operation_id="admin_get_webhook_rotation_job",
+            summary="Get async webhook secret rotation job status")
+def admin_get_webhook_rotation_job(job_id: str,
+                                   admin: dict = Depends(require_admin)):
+    """查询轮换任务状态/进度/结果。任务记录为进程内短期状态（最多保留 100 条）。"""
+    from src.domains.mgmt.user.webhook_secret_rotation import get_rotation_job
+
+    job = get_rotation_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail={"code": 404,
+                                                     "message": "rotation job not found"})
+    return job

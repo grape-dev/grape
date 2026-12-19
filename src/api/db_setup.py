@@ -9295,7 +9295,7 @@ register_migration(**_M_ENCRYPT_REPO_SECRETS)
 
 # ===== 2026-12-19 批次 2：活表退役列清理 + 会话令牌加密 =====
 # 死表（user_accounts / repo_platform_tokens）不在此处理：整表 DROP 属破坏性 DDL，
-# 见 src/domains/runtime/migrations/dead_table_retirement.py（人工执行）。
+# 见 src/domains/mgmt/migrations/dead_table_retirement.py（人工执行）。
 from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
     MIGRATION as _M_SCRUB_RETIRED_SECRETS,
 )

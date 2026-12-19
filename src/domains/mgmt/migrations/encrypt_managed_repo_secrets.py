@@ -19,6 +19,8 @@
 """
 from __future__ import annotations
 
+from src.kernel.db_errors import missing_schema
+
 #: 平台凭据列（与 mgmt.user.db 的 `_CRED_COLS` 同集合 + webhook_secret）
 PLAINTEXT_CANDIDATE_COLUMNS = (
     "webhook_secret",
@@ -33,23 +35,13 @@ PLAINTEXT_CANDIDATE_COLUMNS = (
 )
 
 
-def _is_missing_schema_error(e: Exception) -> bool:
-    """仅把明确的「表/列不存在」识别为缺失；权限/连接/锁超时等其它错误必须上抛。"""
-    code = e.args[0] if getattr(e, "args", None) else None
-    if code in (1054, 1146):  # MySQL: Unknown column / Table doesn't exist
-        return True
-    text = str(code if code is not None else e).lower()
-    return ("no such table" in text or "no such column" in text
-            or "doesn't exist" in text)
-
-
 def _probe_columns(c) -> set[str]:
     try:
         c.execute("SELECT * FROM managed_repos WHERE 1=0")
         desc = c.description or ()
         return {str(d[0]) for d in desc}
     except Exception as e:
-        if _is_missing_schema_error(e):
+        if missing_schema(e):
             return set()
         raise
 

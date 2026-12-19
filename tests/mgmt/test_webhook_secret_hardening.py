@@ -659,13 +659,29 @@ def test_rotation_deletes_old_hook_even_when_upstream_password_empty(monkeypatch
     assert removed == [9], "password 为空串也必须删旧 hook"
     assert r["hook_id"] == 77
 
-def test_rotation_delete_uses_all_candidate_tokens_helper():
-    import inspect
-
+def test_rotation_delete_uses_all_candidate_tokens_helper(monkeypatch):
+    """行为级：删旧 hook 按候选 token 依次尝试，首个失败仍尝试下一候选。"""
     m = _rot_mod()
-    src = inspect.getsource(m._RotationTransaction.delete_old_hook)
-    assert "_remove_hook_any(self.tokens, self.owner, self.repo," in src
-    assert "_remove_hook(self.tokens[0]" not in src
+    calls = []
+
+    def fake_remove(tok, owner, repo, hook_id, api_base=""):
+        calls.append((tok, hook_id))
+        if tok == "tok-1":
+            raise RuntimeError("403 no hooks permission")
+        return True
+
+    monkeypatch.setattr(m, "_remove_hook", fake_remove)
+    tx = object.__new__(m._RotationTransaction)
+    tx.repo_key = "gitcode:a/b"
+    tx.owner, tx.repo, tx.api_base = "a", "b", ""
+    tx.tokens = ["tok-1", "tok-2"]
+    tx.old_id = 9
+    tx.deleted_old = False
+    tx.out = {"repo_key": tx.repo_key, "action": "", "hook_id": 0, "verified": False, "error": ""}
+    tx.audit = lambda *a, **k: None
+    tx.delete_old_hook()
+    assert tx.deleted_old is True
+    assert calls == [("tok-1", 9), ("tok-2", 9)]
 
 def test_migration_probe_propagates_non_missing_db_error(monkeypatch):
     """探测遇到锁超时/连接错误不得伪装成「表不存在」后盖章。"""
@@ -694,3 +710,154 @@ def test_migration_probe_propagates_non_missing_db_error(monkeypatch):
     monkeypatch.setattr(sm, "db_lock", nullcontext())
     with pytest.raises(sqlite3.OperationalError):
         encrypt_managed_repo_secrets()
+
+def test_rotation_snapshots_upstream_password_before_delete(monkeypatch):
+    """force/无库内密钥时也必须在删旧前预读上游 password，补偿恢复消费该快照。"""
+    m = _rot_mod()
+    seen = {}
+    _stub_rotation_env(monkeypatch, m, seen)
+    row = {"repo_key": "gitcode:a/b", "webhook_id": 9, "webhook_secret": "",
+           "webhook_url": "https://h/webhook/gitcode"}
+    monkeypatch.setattr(m, "_row", lambda k: row)
+    reads = []
+
+    def fake_upstream(*a, **kw):
+        reads.append(a)
+        return "UPSTREAM-OLD-PASSWORD"
+
+    monkeypatch.setattr(m, "_upstream_hook_password", fake_upstream)
+    removed = []
+    monkeypatch.setattr(m, "_remove_hook",
+                        lambda tok, o, r, hid, api_base="": removed.append(int(hid)) or True)
+    created = []
+
+    class P:
+        _card = types.SimpleNamespace(api_base="https://gitcode.com/api/v5")
+
+        def setup_webhook(self, tok, owner, repo, url, webhook_secret=""):
+            created.append(webhook_secret)
+            return 77 if len(created) == 1 else 78
+
+    monkeypatch.setattr("src.domains.mgmt.vcs.create_provider_from_repo_key", lambda k: P())
+    monkeypatch.setattr("src.domains.mgmt.user.db.set_managed_repo_webhook_secret",
+                        lambda *a, **kw: False)
+    monkeypatch.setattr("src.domains.mgmt.user.db._upsert_repo_credential", lambda *a, **kw: None)
+
+    class _Cur:
+        def execute(self, *a, **k):
+            return self
+
+        def close(self):
+            pass
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", type("L", (), {
+        "__enter__": lambda s: s, "__exit__": lambda s, *a: False})())
+    r = m.rotate_repo_webhook_secret("gitcode:a/b", dry_run=False, force=True)
+    assert r["action"] == "api_error"
+    assert len(reads) == 1, "上游 password 必须在删旧前只预读一次"
+    assert removed == [9, 77], "先删旧，持久化失败再删新 hook"
+    assert "UPSTREAM-OLD-PASSWORD" in created, "补偿恢复必须消费删旧前的 password 快照"
+
+
+def test_rotation_upstream_calls_are_logged_without_secrets(monkeypatch):
+    """GET /hooks、DELETE、POST 每次上游调用都留接口日志，且不输出 token/password 值。"""
+    m = _rot_mod()
+    seen = {}
+    orig_remove_hook = m._remove_hook
+    _stub_rotation_env(monkeypatch, m, seen)
+    monkeypatch.setattr(m, "_remove_hook", orig_remove_hook)
+    monkeypatch.setattr(m, "_row", lambda k: {
+        "repo_key": k, "webhook_id": 9, "webhook_secret": "",
+        "webhook_url": "https://h/webhook/gitcode"})
+    monkeypatch.setattr(m, "_repo_token", lambda k: "BOT-TOKEN-VERY-SECRET")
+    monkeypatch.setattr(m, "_owner_token", lambda k: "")
+    monkeypatch.setattr(m, "_stored_token_values", lambda k: [])
+    # 删旧走真实 _remove_hook 逻辑（打 rm.remove_webhook），GET 走真实 _upstream_hook_password
+    from src.domains.mgmt.user import repo_manager as rm
+
+    def fake_req(method, url, token="", body=None):
+        return [{"id": 9, "password": "OLD-PASSWORD-VERY-SECRET",
+                 "url": "https://h/webhook/gitcode"}]
+
+    monkeypatch.setattr(rm, "_req", fake_req)
+    monkeypatch.setattr(rm, "remove_webhook", lambda *a, **kw: None)
+    monkeypatch.setattr("src.domains.mgmt.user.db.set_managed_repo_webhook_secret",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr("src.domains.mgmt.user.db._upsert_repo_credential", lambda *a, **kw: None)
+
+    issued = []
+
+    class P:
+        _card = types.SimpleNamespace(api_base="https://gitcode.com/api/v5")
+
+        def setup_webhook(self, tok, owner, repo, url, webhook_secret=""):
+            issued.append(webhook_secret)
+            return 77
+
+    monkeypatch.setattr("src.domains.mgmt.vcs.create_provider_from_repo_key", lambda k: P())
+
+    class _Cur:
+        def execute(self, *a, **k):
+            return self
+
+        def close(self):
+            pass
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    logs = []
+
+    class _Log:
+        @staticmethod
+        def info(msg, *a, **kw):
+            logs.append(str(msg))
+
+        @staticmethod
+        def warning(msg, *a, **kw):
+            logs.append(str(msg))
+
+    monkeypatch.setattr(m, "log", _Log())
+    r = m.rotate_repo_webhook_secret("gitcode:a/b", dry_run=False)
+    assert r["action"] == "rotated", r
+    joined = "\n".join(logs)
+    assert "upstream GET" in joined and "/hooks" in joined
+    assert "upstream DELETE" in joined and "/hooks/9" in joined
+    assert "upstream POST" in joined and "201" in joined
+    assert "ms)" in joined
+    assert "BOT-TOKEN-VERY-SECRET" not in joined
+    assert "OLD-PASSWORD-VERY-SECRET" not in joined
+    assert issued and all(sec and sec not in joined for sec in issued)
+
+
+def test_rotation_job_submit_and_status(monkeypatch):
+    m = _rot_mod()
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
+                        lambda **kw: {"scanned": 1, "rotated": 0, "skip_ok": 1,
+                                      "no_token": 0, "api_error": 0, "remaining": 0,
+                                      "unverifiable": 0})
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
+    job = m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1, force=False)
+    import time as _time
+    for _ in range(50):
+        cur = m.get_rotation_job(job["job_id"])
+        if cur and cur["status"] in ("completed", "failed"):
+            break
+        _time.sleep(0.01)
+    cur = m.get_rotation_job(job["job_id"])
+    assert cur["status"] == "completed" and cur["result"]["scanned"] == 1
+    assert m.get_rotation_job("missing") is None

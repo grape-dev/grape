@@ -683,10 +683,9 @@ class WebhookDialectUnresolved(RuntimeError):
 def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
     """全局换发时该平台重建 hook 用的密钥（Issue #5374 复审）。
 
-    owner 模式（`github_web` 方言，或 `webhook_path_b` 平台——与
-    ``owner_webhook_mode(resolve_use_path_b(...))`` 同源）的验签密钥恒为平台随机
-    密钥，换发 token 只用于鉴权建/删 hook；其余平台沿用「hook 密码=bot token」的
-    path A 语义。返回 ``(is_owner, secret)``，secret 会同时落
+    路径 A / 路径 B 的验签密钥现均为仓库级随机密钥（无灰度、无回退）；换发的
+    token 只用于鉴权建/删 hook，不再作为 hook 密码下发。返回值 ``(is_owner, secret)``
+    中的 ``is_owner`` 仅保留平台形态标注，secret 为随机密钥，会同时落
     `managed_repos.webhook_secret` 与 rc 的 ``webhook`` 行。
 
     Raises:

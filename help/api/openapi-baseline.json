@@ -5196,6 +5196,24 @@
                         "truncated": {
                           "type": "boolean",
                           "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
+                        },
+                        "credential_source": {
+                          "type": "string",
+                          "description": "本次原本使用的凭据域（user=用户本人凭据）"
+                        },
+                        "credential_used": {
+                          "type": "string",
+                          "description": "实际生效的凭据域（oauth=同账号登录授权）"
+                        },
+                        "provider": {
+                          "type": "string"
+                        },
+                        "repo_key": {
+                          "type": "string"
+                        },
+                        "recovery": {
+                          "type": "string",
+                          "description": "给人看的一句话，agent 原样转述即可，勿改写归因"
                         }
                       }
                     },
@@ -6212,7 +6230,7 @@
           "git-repo"
         ],
         "summary": "Merge pull request",
-        "description": "Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
+        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
         "operationId": "gitrepo_pulls_merge",
         "parameters": [
           {
@@ -39149,6 +39167,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39436,6 +39476,28 @@
               }
             ],
             "title": "Proc Orphan Failed Total"
+          },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
           },
           "log_lines": {
             "items": {
@@ -41151,6 +41213,37 @@
         ],
         "title": "RollbackBody",
         "description": "回滚请求体：目标版本号（版本族内唯一键 (name, version, scope, owner) 定位）。"
+      },
+      "RotateWebhookSecretsBody": {
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "true=只出计划（不建/不删 hook、不写库）",
+            "default": true
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "description": "平台前缀，如 gitcode / gitee / github",
+            "default": "gitcode"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit",
+            "description": "本轮最多处理仓数（默认 20；0=不限，慎用）",
+            "default": 20
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "description": "true=即使库内/上游已一致也重建（一般不用）",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RotateWebhookSecretsBody",
+        "description": "轮换请求。默认 dry_run=true（先出清单，再显式 apply）。"
       },
       "RunAnalysisBody": {
         "properties": {
@@ -44206,8 +44299,8 @@
     "track",
     "version"
   ],
-"x-source-commit": "a908e40a4",
-  "x-generated-at": "2026-12-18T01:24:41.698899+00:00",
-  "change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
-  "updated_at": "2026-12-17T08:57:07.299001+00:00"
+  "x-source-commit": "709f8890f",
+  "x-generated-at": "2026-12-19T17:13:21.589115+00:00",
+  "change_reason": "feat(webhook-rotation): submit rotation asynchronously and expose admin job status endpoint",
+  "updated_at": "2026-12-19T17:13:54.123702+00:00"
 }

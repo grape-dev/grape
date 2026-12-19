@@ -69,7 +69,7 @@ def test_scrub_reports_missing_targets(monkeypatch, rt_db):
 
 
 def test_dead_table_retirement_is_dry_run_by_default(monkeypatch, rt_db):
-    from src.domains.runtime.migrations.dead_table_retirement import drop_dead_tables
+    from src.domains.mgmt.migrations.dead_table_retirement import drop_dead_tables
 
     rep = drop_dead_tables(True)
     # 本测试库无这两张表：只报告存在性，不报错
@@ -170,7 +170,7 @@ def test_scrub_and_session_probe_propagate_non_missing_db_error(monkeypatch):
     from src.domains.runtime.migrations.encrypt_session_repo_tokens import (
         encrypt_session_repo_tokens,
     )
-    from src.domains.runtime.migrations.dead_table_retirement import drop_dead_tables
+    from src.domains.mgmt.migrations.dead_table_retirement import drop_dead_tables
 
     class _Cur:
         def execute(self, *a, **k):

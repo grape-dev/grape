@@ -71,6 +71,7 @@ EVENT_TYPES = frozenset({
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
+    "dead_table_retirement",        # 死表退役 DROP（detail: dry_run/tables/dropped/backups/result，不落凭据值）
     # Issue #6562：会话令牌生命周期（issue/extend/revoke/leak/rotate）——明细只含
     # session_key / sha 前缀 / actor / 说明，明文令牌写出前已脱敏。未登记的类型会被
     # log_audit 直接 return（见上方 warning 分支），审计会静默为零，故必须在此枚举。

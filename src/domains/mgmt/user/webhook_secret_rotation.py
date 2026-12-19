@@ -18,7 +18,9 @@ bot token 过期/无效时本函数只报 ``no_token``/``api_error``，不改任
 from __future__ import annotations
 
 import contextvars
+import threading
 import time
+import uuid
 
 from src.kernel.config import log
 
@@ -30,6 +32,18 @@ _BATCH_CONTEXT: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _log_upstream(method: str, url: str, status, started: float, *, ok: bool = True) -> None:
+    """逐次记录外部接口调用（方法/脱敏 URL/状态/耗时；绝不输出 token/password）。"""
+    elapsed_ms = max(0.0, (time.monotonic() - started) * 1000)
+    safe_url = str(url).split("?", 1)[0]
+    msg = (f"webhook secret rotation upstream {method} {safe_url} -> {status} "
+           f"({elapsed_ms:.0f}ms)")
+    if ok:
+        log.info(msg)
+    else:
+        log.warning(msg)
 
 
 def _repo_token(repo_key: str) -> str:
@@ -94,16 +108,23 @@ def _upstream_hook_password(provider_name: str, token: str, owner: str, repo: st
     """
     if provider_name not in ("gitcode", "gitee"):
         return None
+    url = ""
+    started = time.monotonic()
     try:
         from src.domains.mgmt.user import repo_manager as rm
 
         base = (api_base or rm.API_BASE).rstrip("/")
-        hooks = rm._req("GET", f"{base}/repos/{owner}/{repo}/hooks", token)
+        url = f"{base}/repos/{owner}/{repo}/hooks"
+        hooks = rm._req("GET", url, token)
+        _log_upstream("GET", url, 200, started)
         for h in hooks or []:
             if int(h.get("id") or 0) == int(hook_id or 0):
                 return str(h.get("password") or "")
         return ""  # hook 已不存在
     except Exception as e:  # noqa: BLE001 - 读不到 = 不可判定，按「需要重建」处理
+        _status = getattr(e, "status_code", None) or getattr(e, "code", None) or type(e).__name__
+        if url:
+            _log_upstream("GET", url, _status, started, ok=False)
         log.warning(f"webhook secret rotation: read upstream hook failed "
                     f"({provider_name}:{owner}/{repo}#{hook_id}): {type(e).__name__}: {e}")
         return None
@@ -128,12 +149,18 @@ def _remove_hook(token: str, owner: str, repo: str, hook_id: int, api_base: str 
     from src.domains.mgmt.user import repo_manager as rm
 
     base = (api_base or rm.API_BASE).rstrip("/")
+    url = f"{base}/repos/{owner}/{repo}/hooks/{int(hook_id)}"
+    started = time.monotonic()
     try:
         rm.remove_webhook(token, owner, repo, int(hook_id), api_base=base)
+        _log_upstream("DELETE", url, 204, started)
         return True
     except Exception as e:  # noqa: BLE001
         if getattr(e, "status_code", None) == 404:
+            _log_upstream("DELETE", url, 404, started)
             return False
+        _log_upstream("DELETE", url, getattr(e, "status_code", None) or type(e).__name__,
+                      started, ok=False)
         raise
 
 
@@ -219,38 +246,85 @@ def _row(repo_key: str) -> dict:
             "webhook_url": r[3] or ""}
 
 
-def _prefetch_context(keys: list[str]) -> dict:
+def _chunked(seq: list, size: int = 200):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _provider_token_columns(provider_name: str) -> tuple[str, str]:
+    """平台卡派生的 managed_repos 两列（webhook / bot token），非法名返回空串。"""
+    import re as _re
+
+    try:
+        from src.domains.mgmt.vcs import create_provider
+
+        provider = create_provider(provider_name)
+        wh = str(provider.webhook_token_field() or "")
+        bot = str(provider.token_storage_field() or "")
+        safe = lambda n: n if _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) else ""  # noqa: E731
+        return safe(wh), safe(bot)
+    except Exception:  # noqa: BLE001 - 卡缺失时退回仅 owner/主链候选
+        return "", ""
+
+
+def _prefetch_context(keys: list[str], *, rows: list | None = None,
+                      provider_name: str = "") -> dict:
     """批处理预取：行数据、owner 凭据、每仓 token 候选。
 
-    单仓查询次数不随批量规模在循环内放大；预取失败不阻断整批（回退逐仓读取）。
+    - 行数据复用批量入口的查询结果（不重复查 managed_repos）；
+    - user_repos 按 key 集合分片一次查询；凭据按用户去重一次读取；
+    - 平台存量 token 候选由批量行集合直接解出，不再逐仓调用三个 getter；
+    - 单批 IN 查询分片（200），避免 limit=0 时占位符数量不受限。
     """
     if not keys:
         return {"rows": {}, "owner_tokens": {}, "tokens": {}}
     ctx = {"rows": {}, "owner_tokens": {}, "tokens": {}}
+    key_set = set(keys)
+    stored_tokens: dict[str, list[str]] = {k: [] for k in keys}
+
+    for r in rows or []:
+        if len(r) >= 4 and r[0] in key_set:
+            ctx["rows"][r[0]] = {
+                "repo_key": r[0], "webhook_id": r[1] or 0,
+                "webhook_secret": r[2] or "", "webhook_url": r[3] or "",
+            }
+        if len(r) >= 6 and r[0] in key_set:
+            try:
+                from src.domains.mgmt.user.db import _decrypt_repo_secret
+                for raw in (r[4], r[5]):
+                    tok = _decrypt_repo_secret(raw or "") if raw else ""
+                    if tok and tok not in stored_tokens.setdefault(r[0], []):
+                        stored_tokens[r[0]].append(tok)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"webhook secret rotation: decrypt stored token failed "
+                            f"({r[0]}): {type(e).__name__}: {e}")
+
+    try:
+        from src.domains.mgmt.user.db import get_global_bot_token_for
+        if provider_name:
+            gt = get_global_bot_token_for(provider_name) or ""
+            if gt:
+                for k in keys:
+                    stored_tokens.setdefault(k, []).append(gt)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: prefetch global token failed: {type(e).__name__}: {e}")
+
+    repo_users: dict[str, list] = {}
     try:
         from src.kernel.session_manager import db, db_lock
 
-        placeholders = ",".join("?" for _ in keys)
-        with db_lock:
-            c = db.cursor()
-            raw_rows = c.execute(
-                f"SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'') "
-                f"FROM managed_repos WHERE repo_key IN ({placeholders})", tuple(keys)).fetchall()
-            for r in raw_rows or []:
-                if len(r) >= 4:
-                    ctx["rows"][r[0]] = {
-                        "repo_key": r[0], "webhook_id": r[1] or 0,
-                        "webhook_secret": r[2] or "", "webhook_url": r[3] or "",
-                    }
-            repo_users: dict[str, list] = {}
-            for r in c.execute(
-                    f"SELECT repo_key, user_id FROM user_repos WHERE repo_key IN ({placeholders})",
-                    tuple(keys)).fetchall() or []:
-                repo_users.setdefault(r[0], []).append(r[1])
-            db.commit()
+        for part in _chunked(keys):
+            placeholders = ",".join("?" for _ in part)
+            with db_lock:
+                c = db.cursor()
+                for r in c.execute(
+                        f"SELECT repo_key, user_id FROM user_repos "
+                        f"WHERE repo_key IN ({placeholders})", tuple(part)).fetchall() or []:
+                    repo_users.setdefault(r[0], []).append(r[1])
+                db.commit()
     except Exception as e:  # noqa: BLE001 - 预取失败回退逐仓读取，不影响正确性
-        log.warning(f"webhook secret rotation: prefetch rows failed: {type(e).__name__}: {e}")
-        return ctx
+        log.warning(f"webhook secret rotation: prefetch owners failed: {type(e).__name__}: {e}")
+        repo_users = {}
 
     try:
         from src.domains.mgmt.user.db import get_credentials
@@ -278,19 +352,22 @@ def _prefetch_context(keys: list[str]) -> dict:
                     ctx["owner_tokens"][rk] = tok
                     break
     except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook secret rotation: prefetch owners failed: {type(e).__name__}: {e}")
+        log.warning(f"webhook secret rotation: prefetch credentials failed: {type(e).__name__}: {e}")
 
-    token_ctx = _BATCH_CONTEXT.set(ctx)
-    try:
-        for k in keys:
-            try:
-                ctx["tokens"][k] = _token_candidates(k)
-            except Exception as e:  # noqa: BLE001
-                log.warning(f"webhook secret rotation: prefetch tokens failed ({k}): "
-                            f"{type(e).__name__}: {e}")
-                ctx["tokens"][k] = []
-    finally:
-        _BATCH_CONTEXT.reset(token_ctx)
+    # 仓库主链 token 的解析（TokenResolver，内部有短 TTL 缓存）：
+    # 最后一步一次性把每仓候选集拼好，循环内只做上游 HTTP 与写库。
+    for k in keys:
+        try:
+            toks: list[str] = []
+            for tok in (_repo_token(k), ctx["owner_tokens"].get(k, ""),
+                        *stored_tokens.get(k, [])):
+                if tok and tok not in toks:
+                    toks.append(tok)
+            ctx["tokens"][k] = toks
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"webhook secret rotation: prefetch tokens failed ({k}): "
+                        f"{type(e).__name__}: {e}")
+            ctx["tokens"][k] = []
     return ctx
 
 
@@ -327,6 +404,9 @@ class _RotationTransaction:
         self.deleted_old = False
         self._upstream_read = False
         self._upstream_pw: "str | None" = None
+        #: 删旧前显式预读并冻结的上游 password（补偿恢复只消费该快照，
+        #: 不依赖删除之后再次读取上游的时序）。
+        self.old_upstream_pw: "str | None" = None
 
     def read_upstream(self) -> "str | None":
         if not self._upstream_read:
@@ -351,18 +431,28 @@ class _RotationTransaction:
                                           "hook_id": self.old_id})
             raise
 
+    def _hook_url(self) -> str:
+        base = (self.api_base or "").rstrip("/")
+        return f"{base}/repos/{self.owner}/{self.repo}/hooks"
+
     def create_new_hook(self) -> bool:
         for tok in self.tokens:
+            started = time.monotonic()
             try:
                 new_id = self.provider.setup_webhook(
                     tok, self.owner, self.repo, self.url, webhook_secret=self.secret)
             except Exception as e:  # noqa: BLE001
+                _log_upstream("POST", self._hook_url(),
+                              getattr(e, "status_code", None) or type(e).__name__,
+                              started, ok=False)
                 self.out["error"] = f"create failed: {type(e).__name__}: {str(e)[:120]}"
                 continue
             if new_id:
+                _log_upstream("POST", self._hook_url(), 201, started)
                 self.used_token, self.new_id = tok, int(new_id)
                 self.out["hook_id"] = self.new_id
                 return True
+            _log_upstream("POST", self._hook_url(), "empty", started, ok=False)
         return False
 
     def persist_secret(self) -> bool:
@@ -434,19 +524,24 @@ class _RotationTransaction:
         if not self.deleted_old:
             return
         pw_candidates: list[str] = []
-        for pw in (self.read_upstream(), self.existing, *self.tokens):
+        for pw in (self.old_upstream_pw, self.existing, *self.tokens):
             if pw and pw not in pw_candidates:
                 pw_candidates.append(pw)
         for tok in self.tokens:
             for pw in pw_candidates:
+                started = time.monotonic()
                 try:
                     restored = self.provider.setup_webhook(
                         tok, self.owner, self.repo, self.url, webhook_secret=pw)
                 except Exception as e:  # noqa: BLE001
+                    _log_upstream("POST", self._hook_url(),
+                                  getattr(e, "status_code", None) or type(e).__name__,
+                                  started, ok=False)
                     log.warning(f"webhook secret rotation: restore old hook failed "
                                 f"({self.repo_key}): {type(e).__name__}: {e}")
                     continue
                 if restored:
+                    _log_upstream("POST", self._hook_url(), 201, started)
                     log.warning(f"webhook secret rotation: restored old hook for {self.repo_key} "
                                 f"as {restored} (old {self.old_id})")
                     try:
@@ -560,6 +655,8 @@ def prepare_rotation(repo_key: str, *, dry_run: bool = True, force: bool = False
     if dry_run:
         out["hook_id"] = tx.old_id
         return out
+    # 删旧前显式预读并冻结上游 password：补偿恢复只消费该快照，不依赖懒缓存时序。
+    tx.old_upstream_pw = tx.read_upstream()
     return tx.execute()
 
 
@@ -577,24 +674,23 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
     """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。"""
     from src.kernel.session_manager import db, db_lock
 
+    wh_col, bot_col = _provider_token_columns(provider)
+    if wh_col and bot_col:
+        _cols = f", {wh_col}, {bot_col}"
+    else:
+        _cols = ""
     with db_lock:
         c = db.cursor()
         rows = c.execute(
-            "SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'') "
-            "FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0 "
+            "SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'')"
+            + _cols +
+            " FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0 "
             "ORDER BY repo_key", (f"{provider}:%",)).fetchall()
         db.commit()
     all_keys = [r[0] for r in rows]
     keys = all_keys[:int(limit)] if limit else all_keys
 
-    prefetch = _prefetch_context(keys)
-    for r in rows or []:
-        if len(r) >= 4 and r[0] in set(keys):
-            prefetch["rows"][r[0]] = {
-                "repo_key": r[0], "webhook_id": r[1] or 0,
-                "webhook_secret": r[2] or "", "webhook_url": r[3] or "",
-            }
-
+    prefetch = _prefetch_context(keys, rows=rows, provider_name=provider)
     stats = {"dry_run": bool(dry_run), "provider": provider, "scanned": 0,
              "rotated": 0, "skip_ok": 0, "no_token": 0, "api_error": 0, "no_hook": 0,
              "unverifiable": 0, "remaining": 0, "errors": []}
@@ -620,3 +716,81 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
              f"rotated={stats['rotated']} skip={stats['skip_ok']} "
              f"no_token={stats['no_token']} api_error={stats['api_error']} dry_run={dry_run}")
     return stats
+
+
+# ===== 异步任务入口（管理台 POST 立即返回 job id，避免同步请求超时/重复点击）=====
+
+_ROTATION_JOBS: dict[str, dict] = {}
+_ROTATION_JOBS_LOCK = threading.Lock()
+_ROTATION_JOBS_LIMIT = 100
+
+
+def _job_snapshot(job: dict) -> dict:
+    out = {k: job.get(k) for k in (
+        "job_id", "status", "created_at", "started_at", "finished_at",
+        "dry_run", "provider", "limit", "force", "result", "error")}
+    return out
+
+
+def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
+                        limit: int = 20, force: bool = False,
+                        operator_id: "str | int" = 0) -> dict:
+    """提交后台轮换任务，立即返回 job 描述（status=queued）。"""
+    job_id = uuid.uuid4().hex
+    job = {
+        "job_id": job_id, "status": "queued", "created_at": _now(),
+        "started_at": "", "finished_at": "", "dry_run": bool(dry_run),
+        "provider": provider, "limit": int(limit), "force": bool(force),
+        "result": None, "error": "",
+    }
+    with _ROTATION_JOBS_LOCK:
+        while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
+            oldest = next(iter(_ROTATION_JOBS))
+            _ROTATION_JOBS.pop(oldest, None)
+        _ROTATION_JOBS[job_id] = job
+    t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
+                         daemon=True, name=f"webhook-rotation-{job_id[:8]}")
+    t.start()
+    return _job_snapshot(job)
+
+
+def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
+    with _ROTATION_JOBS_LOCK:
+        job = _ROTATION_JOBS.get(job_id)
+        if not job:
+            return
+        job["status"] = "running"
+        job["started_at"] = _now()
+        params = {k: job[k] for k in ("dry_run", "provider", "limit", "force")}
+    try:
+        result = rotate_all_repo_webhook_secrets(**params)
+        with _ROTATION_JOBS_LOCK:
+            job["result"] = result
+            job["status"] = "completed"
+            job["finished_at"] = _now()
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+
+            log_audit("admin_webhook_secret_rotation", operator_id=operator_id, detail={
+                "phase": "completed", "job_id": job_id,
+                "dry_run": params["dry_run"], "provider": params["provider"],
+                "limit": params["limit"], "scanned": result.get("scanned", 0),
+                "rotated": result.get("rotated", 0), "skip_ok": result.get("skip_ok", 0),
+                "unverifiable": result.get("unverifiable", 0),
+                "remaining": result.get("remaining", 0),
+                "no_token": result.get("no_token", 0),
+                "api_error": result.get("api_error", 0)})
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"webhook secret rotation: audit failed ({job_id}): {e}")
+    except Exception as e:  # noqa: BLE001
+        with _ROTATION_JOBS_LOCK:
+            job["status"] = "failed"
+            job["error"] = f"{type(e).__name__}: {str(e)[:300]}"
+            job["finished_at"] = _now()
+        log.warning(f"webhook secret rotation job failed ({job_id}): {type(e).__name__}: {e}")
+
+
+def get_rotation_job(job_id: str) -> dict | None:
+    with _ROTATION_JOBS_LOCK:
+        job = _ROTATION_JOBS.get(str(job_id or ""))
+        return _job_snapshot(job) if job else None

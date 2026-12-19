@@ -9,7 +9,7 @@
 
 不做什么（语义边界）：**死表不写**。``user_accounts``（D32 后零读零写）与
 ``repo_platform_tokens``（全仓零引用）里的明文凭据属于死表问题，正确形态是整表退役
-（``dead_table_retirement.drop_dead_tables``，需人工备份后执行），不是对死表做 UPDATE。
+（``mgmt.migrations.dead_table_retirement.drop_dead_tables``，需人工备份后执行），不是对死表做 UPDATE。
 
 拓扑注意：``agent_tasks`` 归 runtime 域，本迁移只登记 ``runtime``；三库部署下由 runtime
 进程在基表上执行，非归属库（mgmt/insight 的视图）不参与，避免对视图 UPDATE 产生假成功。
@@ -19,21 +19,13 @@
 """
 from __future__ import annotations
 
+from src.kernel.db_errors import missing_schema
+
 SCRUB_TARGETS = (
     # 只处理「活表的退役列」——死表（user_accounts / repo_platform_tokens）不写，
-    # 见 dead_table_retirement.py：死表要么整体 DROP（需拍板），要么不动。
+    # 见 mgmt/migrations/dead_table_retirement.py：死表要么整体 DROP（需拍板），要么不动。
     ("agent_tasks", "repo_gitcode_token"),
 )
-
-
-def _is_missing_schema_error(e: Exception) -> bool:
-    """仅把明确的「表/列不存在」识别为缺失；权限/连接/锁超时等其它错误必须上抛。"""
-    code = e.args[0] if getattr(e, "args", None) else None
-    if code in (1054, 1146):  # MySQL: Unknown column / Table doesn't exist
-        return True
-    text = str(code if code is not None else e).lower()
-    return ("no such table" in text or "no such column" in text
-            or "doesn't exist" in text)
 
 
 def _columns(c, table: str) -> set[str]:
@@ -41,7 +33,7 @@ def _columns(c, table: str) -> set[str]:
         c.execute(f"SELECT * FROM {table} WHERE 1=0")
         return {str(d[0]) for d in (c.description or ())}
     except Exception as e:
-        if _is_missing_schema_error(e):
+        if missing_schema(e):
             return set()
         raise
 
