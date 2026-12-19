@@ -173,39 +173,42 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   position: absolute;
   top: calc(100% + 8px);
   right: 16px;
-  width: min(300px, calc(100vw - 32px));
-  max-height: min(480px, calc(100dvh - var(--wb-header) - 16px));
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 32px));
+  max-height: calc(100dvh - 170px);
   overflow-y: auto;
-  padding: 6px 12px 8px;
-  border-radius: 12px;
+  padding: 5px 12px;
+  border-radius: 10px;
   background: var(--c);
   box-shadow: 0 6px 24px -10px #00000029, 0 0 0 1px #0000000f;
 }
-.wb-space-group { padding: 6px 8px; color: var(--wb-subtle); font-size: 12px; font-weight: 500; }
+.wb-space-group { padding: 6px 8px 5px; color: var(--wb-ink); font-size: 14px; font-weight: 500; letter-spacing: 0; }
 .wb-space-note { padding: 8px; color: var(--wb-subtle); font-size: 12px; }
-.wb-space-item { display: flex; align-items: center; gap: 9px; padding: 9px 8px; border-radius: 8px; cursor: pointer; }
-.wb-space-item:hover { background: var(--wb-side); }
-.wb-space-item.on { background: var(--wb-hover); }
+.wb-space-item { display: flex; align-items: center; gap: 8px; padding: 10px 8px; border-radius: 8px; cursor: pointer; }
+.wb-space-item + .wb-space-item { margin-top: 4px; }
+.wb-space-item:hover { background: var(--wb-hover); }
+.wb-space-item.on { background: #f2f2f4; }
+[data-theme-mode="dark"] .wb-space-item.on { background: var(--b); }
 .wb-space-avatar {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 20px;
+  height: 20px;
   flex: none;
-  border-radius: 8px;
+  border-radius: 6px;
   background: #8b5cf6;
   color: #fff;
-  font-size: 12px;
+  font-size: 9.5px;
   font-weight: 700;
 }
 .wb-space-t { flex: 1; min-width: 0; }
-/* 名称自己省略，状态胶囊始终完整可见；名称过长时由 title 提供全名。 */
+/* 名称自己省略，「当前」标记始终完整可见；名称过长时由 title 提供全名。 */
 .wb-space-t b {
   display: flex;
   align-items: center;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
   color: var(--wb-ink);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 .wb-space-name {
@@ -220,40 +223,56 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--wb-subtle);
-  font-size: 11px;
-  line-height: 1.4;
+  font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
+  font-size: 10px;
+  line-height: 1.35;
 }
-/* 「当前」是标题行内的状态胶囊，行高固定，避免撑高标题。 */
 .wb-space-current {
   display: inline-block;
   flex: none;
   margin-left: 6px;
-  padding: 0 6px;
-  border-radius: 999px;
+  color: var(--wb-blue);
   font-size: 10px;
   font-weight: 600;
-  line-height: 16px;
   vertical-align: 1px;
 }
-.wb-space-current { background: var(--wb-active); color: var(--wb-blue); }
 .wb-space-ov {
   flex: none;
   margin-left: 8px;
-  padding: 6px 10px;
-  border: 1px solid var(--wb-field-line);
-  border-radius: 8px;
-  background: var(--c);
-  color: var(--wb-ink);
+  padding: 5px 11px;
+  border: 1px solid #d8d8dc;
+  border-radius: 999px;
+  background: #fff;
+  color: #1d1d1f;
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
 }
-.wb-space-ov:hover { background: var(--wb-side); border-color: var(--wb-muted); }
-/* 负边距让分隔线铺满浮层宽度，与列表内边距对齐。 */
-.wb-space-foot { margin: 4px -12px 0; padding-top: 6px; border-top: 1px solid var(--wb-line); }
-.wb-space-create { display: flex; align-items: center; gap: 8px; margin: 0 12px; padding: 7px 8px; border-radius: 8px; color: var(--wb-blue); font-size: 13px; font-weight: 500; cursor: pointer; }
-.wb-space-create:hover { background: var(--wb-side); }
+.wb-space-ov:hover { background: #f5f5f7; border-color: #b9b9be; }
+.wb-space-ov:focus-visible { outline: 2px solid var(--wb-blue); outline-offset: 1px; }
+[data-theme-mode="dark"] .wb-space-ov { border-color: var(--wb-line); background: var(--c); color: var(--wb-ink); }
+[data-theme-mode="dark"] .wb-space-ov:hover { background: var(--b); border-color: var(--wb-muted); }
+.wb-space-foot { margin: 3px 0 0; padding: 7px 7px 3px; border-top: 1px solid var(--wb-line); }
+.wb-space-create {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 1px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  color: var(--wb-blue);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.wb-space-create:hover { background: #f0f5ff; }
+[data-theme-mode="dark"] .wb-space-create:hover { background: var(--wb-active); }
 
 #sidebar {
   width: 236px;
