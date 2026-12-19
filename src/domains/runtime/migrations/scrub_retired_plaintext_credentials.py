@@ -26,12 +26,24 @@ SCRUB_TARGETS = (
 )
 
 
+def _is_missing_schema_error(e: Exception) -> bool:
+    """仅把明确的「表/列不存在」识别为缺失；权限/连接/锁超时等其它错误必须上抛。"""
+    code = e.args[0] if getattr(e, "args", None) else None
+    if code in (1054, 1146):  # MySQL: Unknown column / Table doesn't exist
+        return True
+    text = str(code if code is not None else e).lower()
+    return ("no such table" in text or "no such column" in text
+            or "doesn't exist" in text)
+
+
 def _columns(c, table: str) -> set[str]:
     try:
         c.execute(f"SELECT * FROM {table} WHERE 1=0")
         return {str(d[0]) for d in (c.description or ())}
-    except Exception:
-        return set()
+    except Exception as e:
+        if _is_missing_schema_error(e):
+            return set()
+        raise
 
 
 def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:

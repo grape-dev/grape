@@ -1699,7 +1699,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         # GitHub 建 hook 用所有者令牌（该方言只允许仓库 admin 建 webhook）
         _owner_webhook = _owner_webhook_mode(_hcfg, _use_path_b)
         _webhook_secret = resolve_hosting_webhook_secret(
-            _owner_webhook, generate=lambda: _secrets.token_urlsafe(32))
+            generate=lambda: _secrets.token_urlsafe(32))
         _retry_delays = _HOST_AFTER_CREATE_RETRY_DELAYS
         _max_attempts = len(_retry_delays) + 1
         _attempts = 0
@@ -3168,7 +3168,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # 路径 A：webhook 统一用全局 bot token 创建/查（方案 C）
         webhook_token = global_bot_token
         # 2026-12-19：random 模式下同样用仓库级随机密钥（不把 bot token 写进 hook）
-        _webhook_secret = resolve_hosting_webhook_secret(False)
+        _webhook_secret = resolve_hosting_webhook_secret()
 
     # 前置身份/权限校验（Issue #3580 对齐 PR #1854）：按方言分派。
     # gitlab_v4 走 provider 端口（/user 取 username、members/all 取权限）；
@@ -3592,7 +3592,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     _owner_webhook = _owner_webhook_mode(_cfg, _use_path_b)
     import secrets as _secrets
     _webhook_secret = resolve_hosting_webhook_secret(
-        _owner_webhook, generate=lambda: _secrets.token_urlsafe(32))
+        generate=lambda: _secrets.token_urlsafe(32))
 
     # webhook_url 按 provider 替换路由后缀
     webhook_url = get_webhook_url()

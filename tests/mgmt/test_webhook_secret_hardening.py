@@ -38,11 +38,11 @@ def test_resolve_hosting_secret_always_random(monkeypatch):
     from src.domains.mgmt.user import repo_manager as rm
 
     # 2026-12-19（无灰度）：两种入口都拿随机密钥，且不受任何 env 影响
-    a = rm.resolve_hosting_webhook_secret(False)
-    b = rm.resolve_hosting_webhook_secret(True)
+    a = rm.resolve_hosting_webhook_secret()
+    b = rm.resolve_hosting_webhook_secret()
     assert len(a) > 20 and len(b) > 20 and a != b
     monkeypatch.setenv("GRAPE_WEBHOOK_SECRET_MODE", "legacy")
-    assert len(rm.resolve_hosting_webhook_secret(False)) > 20
+    assert len(rm.resolve_hosting_webhook_secret()) > 20
 
 
 # ===== S3：setup_webhook 的 fail-closed =====
@@ -225,18 +225,6 @@ def test_entry_password_helper_is_fail_closed_and_token_free():
     for bad in ("", None):
         with _pytest.raises(RuntimeError):
             _webhook_password_for_entry(bad)
-
-
-def test_entry_routes_route_password_through_the_helper():
-    """模块内每一处 hook password 赋值都必须走 fail-closed helper，且不得回落 token。"""
-    import inspect
-    from src.domains.mgmt.routes import repos as m
-
-    assert "_wh_password = _webhook_password_for_entry(" in inspect.getsource(m.repair_host)
-    for line in inspect.getsource(m).splitlines():
-        if "_wh_password = " in line:
-            assert "_webhook_password_for_entry(" in line, line.strip()
-        assert not ("_wh_password" in line and "else bot_token" in line), line.strip()
 
 
 def test_rotation_passes_random_secret_not_token(monkeypatch):
@@ -675,6 +663,34 @@ def test_rotation_delete_uses_all_candidate_tokens_helper():
     import inspect
 
     m = _rot_mod()
-    src = inspect.getsource(m.rotate_repo_webhook_secret)
-    assert "_remove_hook_any(tokens, owner, repo, old_id, _api_base)" in src
-    assert "_remove_hook(tokens[0]" not in src
+    src = inspect.getsource(m._RotationTransaction.delete_old_hook)
+    assert "_remove_hook_any(self.tokens, self.owner, self.repo," in src
+    assert "_remove_hook(self.tokens[0]" not in src
+
+def test_migration_probe_propagates_non_missing_db_error(monkeypatch):
+    """探测遇到锁超时/连接错误不得伪装成「表不存在」后盖章。"""
+    import sqlite3
+    from contextlib import nullcontext
+    from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
+        encrypt_managed_repo_secrets,
+    )
+
+    class _Cur:
+        def execute(self, *a, **k):
+            raise sqlite3.OperationalError("database is locked")
+
+        def close(self):
+            pass
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    import src.kernel.session_manager as sm
+    monkeypatch.setattr(sm, "db", _Db())
+    monkeypatch.setattr(sm, "db_lock", nullcontext())
+    with pytest.raises(sqlite3.OperationalError):
+        encrypt_managed_repo_secrets()

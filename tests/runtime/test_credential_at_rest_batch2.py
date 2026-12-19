@@ -159,3 +159,38 @@ def test_enc_session_token_fails_closed_when_encrypt_unavailable(monkeypatch):
 
     monkeypatch.setattr(mgmt_public, "repo_secret_encrypt", _boom)
     assert rt_public._enc_session_token("tok-abc") == "", "加密失败不得回落明文落库"
+
+def test_scrub_and_session_probe_propagate_non_missing_db_error(monkeypatch):
+    """探测遇到锁超时/连接错误不得伪装成「表不存在」后盖章。"""
+    from contextlib import nullcontext
+    import src.kernel.session_manager as sm
+    from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
+        scrub_retired_plaintext_credentials as scrub,
+    )
+    from src.domains.runtime.migrations.encrypt_session_repo_tokens import (
+        encrypt_session_repo_tokens,
+    )
+    from src.domains.runtime.migrations.dead_table_retirement import drop_dead_tables
+
+    class _Cur:
+        def execute(self, *a, **k):
+            raise sqlite3.OperationalError("database is locked")
+
+        def close(self):
+            pass
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(sm, "db", _Db())
+    monkeypatch.setattr(sm, "db_lock", nullcontext())
+    with pytest.raises(sqlite3.OperationalError):
+        scrub()
+    with pytest.raises(sqlite3.OperationalError):
+        encrypt_session_repo_tokens()
+    with pytest.raises(sqlite3.OperationalError):
+        drop_dead_tables(True)

@@ -533,14 +533,65 @@ def test_s18_global_swap_fallback_persists_random_webhook_secret(monkeypatch):
     assert creds["webhook"] != "new_tok", "换发兜底路径不得把访问 token 当 webhook 凭据"
 
 
-def test_s19_host_repo_path_b_permission_uses_owner_classifier():
-    import inspect
-
+def test_s19_host_repo_path_b_permission_uses_owner_classifier(monkeypatch):
+    """行为级：路径 B 建 hook 403 → host_repo 返回 403 且文案指向「本人 hooks 权限」。"""
+    from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.vcs import GiteeProvider
+    import src.domains.mgmt.user.db as db
+    import src.domains.mgmt.auth.credential_resolver as cred_mod
+    import src.domains.mgmt.user.repo_manager as rm2
 
-    src = inspect.getsource(repos_mod.host_repo)
-    assert "_outer_code = _classify_host_failure(" in src
-    assert "use_path_b=_use_path_b" in src
+    class _Body:
+        full_name = "owner/repo"
+
+    user = {"id": 1, "username": "tester", "auth_type": "session_token"}
+
+    class _Cred:
+        ok = True
+        token = "user_tok"
+        source = "global"
+        degraded = ()
+
+    monkeypatch.setattr(cred_mod, "resolve_credential_detailed", lambda rk, probe=True: _Cred())
+    monkeypatch.setattr(repos_mod._host_identity, "resolve_owner_token", lambda *a, **kw: "user_tok")
+    monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "user_tok")
+    monkeypatch.setattr(repos_mod, "with_oauth_token", lambda u, p, fn, *a, **k: fn("user_tok"))
+    monkeypatch.setattr(repos_mod, "resolve_use_path_b", lambda *a, **kw: True)
+    monkeypatch.setattr(GiteeProvider, "get_user_login", lambda self, tok: "owner")
+    monkeypatch.setattr(db, "get_webhook_url", lambda: "http://wh/webhook/gitee")
+    monkeypatch.setattr(db, "get_global_bot_token_for", lambda p: "")
+    monkeypatch.setattr(rm, "resolve_bot_username", lambda p: "hwc-dev-bot")
+
+    def _forbidden(*a, **kw):
+        raise RuntimeError("POST /repos/owner/repo/hooks failed (403)")
+
+    fam = dict(rm2._WEBHOOK_FUNC_FAMILIES)
+    fam["gitee_v5"] = (
+        lambda token, owner, repo, url, api_base="": 0,      # find
+        _forbidden,                                            # setup
+        lambda token, owner, repo, hook_id, api_base="": None, # remove
+    )
+    monkeypatch.setattr(rm2, "_WEBHOOK_FUNC_FAMILIES", fam)
+    monkeypatch.setattr(rm, "_req", lambda method, url, token="", body=None:
+                        {"login": "owner"} if url.endswith("/user")
+                        else {"access_level": 40, "permission": "admin"})
+    monkeypatch.setattr(db, "set_host_status", lambda *a, **kw: None)
+    monkeypatch.setattr(db, "upsert_host_status", lambda *a, **kw: None)
+    monkeypatch.setattr(db, "add_managed_repo", lambda *a, **kw: True)
+    monkeypatch.setattr(db, "get_managed_repo_owner_row", lambda rk: None)
+    monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
+    monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
+    monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
+    monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
+
+    with pytest.raises(HTTPException) as ei:
+        repos_mod.host_repo(_Body(), user, provider="gitee")
+    assert ei.value.status_code == 403
+    detail = ei.value.detail
+    body = str(detail)
+    assert "hooks" in body and ("本人" in body or "hook" in body)
 
 
 def test_s20_path_a_stored_secret_is_reused_without_rebuild():

@@ -526,6 +526,18 @@ class TestLocalDirectExecutionBoundary:
         assert "本机直连引擎已禁用" in r.text
         m_stream.assert_not_called()
 
+    def test_guard_fails_closed_when_credential_lookup_raises(self, monkeypatch):
+        """凭据反查异常不可判定时必须 fail-closed（不能放行本机直连）。"""
+        self._cluster(monkeypatch)
+        from src.domains.runtime.routes import chat as chat_mod
+        import src.domains.runtime.engine.service as svc
+
+        def _boom(rid):
+            raise RuntimeError("db unavailable")
+
+        monkeypatch.setattr(svc, "runtime_credential_id", _boom)
+        assert chat_mod._chat_local_direct_blocked(5) is True
+
     def test_send_stream_rejects_local_direct(self, _client, monkeypatch):
         self._cluster(monkeypatch)
         rid = _local_engine_id()

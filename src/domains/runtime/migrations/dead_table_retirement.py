@@ -23,6 +23,15 @@ from __future__ import annotations
 DEAD_TABLES = ("user_accounts", "repo_platform_tokens")
 
 
+def _is_missing_schema_error(e: Exception) -> bool:
+    """仅把明确的「表不存在」识别为缺失；权限/连接错误必须上抛或记录。"""
+    code = e.args[0] if getattr(e, "args", None) else None
+    if code in (1054, 1146):
+        return True
+    text = str(code if code is not None else e).lower()
+    return "no such table" in text or "doesn't exist" in text
+
+
 def drop_dead_tables(dry_run: bool = True) -> dict:
     """DROP 已退役死表。``dry_run=True`` 只报告存在性与行数，不执行 DDL。"""
     from src.kernel.config import log
@@ -36,7 +45,9 @@ def drop_dead_tables(dry_run: bool = True) -> dict:
                 row = c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
                 rows = int((row or (0,))[0] or 0)
                 report["tables"][table] = rows
-            except Exception:
+            except Exception as e:
+                if not _is_missing_schema_error(e):
+                    raise
                 report["tables"][table] = None  # 不存在（或本库非归属）
                 continue
             if dry_run:

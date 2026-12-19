@@ -2049,10 +2049,11 @@ def new_webhook_secret() -> str:
 # （信封加密）与 rc webhook 行；任何访问凭据都不可能再进入平台 hook 配置。
 
 
-def resolve_hosting_webhook_secret(owner_webhook: bool, *, generate=None) -> str:
+def resolve_hosting_webhook_secret(*, generate=None) -> str:
     """托管入口统一的「本次 hook password」：恒为仓库级随机密钥。
 
-    owner_webhook 参数保留仅为调用方签名兼容（历史语义差异已消失）。
+    历史 owner_webhook 形态差异已消失，不再接受该参数，避免读者误以为密钥形态
+    仍取决于 owner/路径。
     """
     return (generate or new_webhook_secret)()
 

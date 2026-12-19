@@ -89,8 +89,10 @@ def _chat_local_direct_blocked(rid) -> bool:
     try:
         from src.domains.runtime.engine.service import runtime_credential_id
         return (runtime_credential_id(rid) or 0) == 0
-    except Exception:
-        return int(rid or 0) == 0
+    except Exception as e:  # noqa: BLE001 - 安全闸门不可判定时必须 fail-closed
+        log.warning(f"chat local-direct guard failed closed (rid={rid}): "
+                    f"{type(e).__name__}: {e}")
+        return True
 
 
 def _raise_local_direct_disabled() -> None:
