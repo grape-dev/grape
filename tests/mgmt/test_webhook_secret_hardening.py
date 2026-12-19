@@ -1158,3 +1158,106 @@ def test_prefetch_bad_rc_decrypt_does_not_drop_other_keys(monkeypatch):
         provider_name="gitcode")
     assert "GOOD-BOT" in ctx["tokens"]["gitcode:o/good"]
     assert ctx["tokens"]["gitcode:o/bad"] == []
+
+
+def test_rotate_all_uses_keyset_cursor_and_advances(monkeypatch):
+    """CS 高：游标翻页后不再反复读取前 N 个 skip_ok 仓。"""
+    m = _rot_mod()
+    allrows = [(f"gitcode:acme/r{i:02d}", 1, "", "") for i in range(5)]
+    seen_sql = []
+
+    class _Cur:
+        def __init__(self):
+            self._last_sql = ""
+            self._last_params = ()
+
+        def execute(self, sql, params=None):
+            seen_sql.append((sql, params))
+            self._last_sql = sql
+            self._last_params = params or ()
+            return self
+
+        def _filtered(self):
+            cur = ""
+            if "repo_key > ?" in self._last_sql:
+                # params: provider, cursor, limit / provider, cursor for count
+                cur = self._last_params[1]
+            rows = [r for r in allrows if r[0] > cur]
+            limit = self._last_params[-1] if self._last_sql.strip().upper().startswith("SELECT") and "COUNT" not in self._last_sql.upper() else None
+            return rows[:int(limit)] if limit else rows
+
+        def fetchall(self):
+            return self._filtered()
+
+        def fetchone(self):
+            return (len(self._filtered()),)
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", type("L", (), {
+        "__enter__": lambda s: s, "__exit__": lambda s, *a: False})())
+    monkeypatch.setattr(m, "_prefetch_context", lambda keys, rows, provider_name: {})
+    scanned = []
+
+    def fake(k, **kw):
+        scanned.append(k)
+        return {"repo_key": k, "action": "skip_ok", "hook_id": 1, "verified": True, "error": ""}
+
+    monkeypatch.setattr(m, "rotate_repo_webhook_secret", fake)
+    p1 = m.rotate_all_repo_webhook_secrets(dry_run=True, provider="gitcode", limit=2)
+    assert [k for k, *_ in []] == []
+    assert len(scanned) == 2
+    assert p1["next_cursor"] == "gitcode:acme/r01"
+    assert p1["remaining"] == 3
+    p2 = m.rotate_all_repo_webhook_secrets(dry_run=True, provider="gitcode", limit=2,
+                                           last_key=p1["next_cursor"])
+    assert scanned[2:] == ["gitcode:acme/r02", "gitcode:acme/r03"]
+    assert p2["next_cursor"] == "gitcode:acme/r03"
+    assert p2["remaining"] == 1
+    p3 = m.rotate_all_repo_webhook_secrets(dry_run=True, provider="gitcode", limit=2,
+                                           last_key=p2["next_cursor"])
+    assert scanned[4:] == ["gitcode:acme/r04"]
+    assert p3["next_cursor"] == "" and p3["remaining"] == 0
+    assert any("repo_key > ?" in sql for sql, _ in seen_sql)
+
+
+def test_rotation_cursor_persisted_per_provider_and_mode(monkeypatch):
+    m = _rot_mod()
+    store = {}
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_meta_value",
+                        lambda k: store.get(k, ""))
+    monkeypatch.setattr("src.domains.mgmt.user.db.set_meta_value",
+                        lambda k, v: store.__setitem__(k, v))
+    m._persist_rotation_cursor("gitcode", False, "gitcode:acme/r09")
+    assert m._load_rotation_cursor("gitcode", False) == "gitcode:acme/r09"
+    assert m._load_rotation_cursor("gitcode", True) == ""
+    assert m._rotation_cursor_meta_key("gitcode", True) != m._rotation_cursor_meta_key("gitcode", False)
+
+
+def test_get_bot_config_decrypts_platform_column_fallback(monkeypatch):
+    """CS：平台列回填加密后，get_bot_config 回落读取必须解密。"""
+    monkeypatch.setenv("JWT_SECRET", "k" * 40)
+    from src.domains.contracts.local import mgmt_local as ml
+    from src.domains.mgmt.public import repo_secret_encrypt
+    enc_bot = repo_secret_encrypt("BOT-PLAIN")
+    enc_wh = repo_secret_encrypt("WH-PLAIN")
+    monkeypatch.setattr(ml, "_repo_credential", lambda rk, t: "")
+    monkeypatch.setattr(ml.MgmtServiceLocal, "_managed_repo_row",
+                        lambda self, c, rk: {"bot_gitcode_token": enc_bot,
+                                             "gitcode_webhook_token": enc_wh,
+                                             "bot_username": "bot"})
+    monkeypatch.setattr(ml.MgmtServiceLocal, "_lock",
+                        property(lambda self: type("L", (), {
+                            "__enter__": lambda s: s,
+                            "__exit__": lambda s, *a: False})()))
+    monkeypatch.setattr(ml.MgmtServiceLocal, "_db",
+                        property(lambda self: type("D", (), {
+                            "cursor": lambda s: object()})()))
+    out = ml.MgmtServiceLocal().get_bot_config("gitcode:acme/r")
+    assert out["bot_token"] == "BOT-PLAIN" and out["webhook_token"] == "WH-PLAIN"

@@ -374,14 +374,25 @@ class MgmtServiceLocal(MgmtService):
             data = self._managed_repo_row(c, repo_key)
             if not data:
                 return {}
+            def _platform_decrypt(val) -> str:
+                raw = str(val or "")
+                if not raw:
+                    return ""
+                try:
+                    from src.domains.mgmt.public import _decrypt_repo_secret as _dec
+                    return str(_dec(raw) or "")
+                except Exception as _e:  # noqa: BLE001 - 解密失败按未配置处理，绝不把密文交给调用方
+                    log.warning(f"get_bot_config: platform column decrypt failed ({repo_key}): {_e}")
+                    return ""
+
             bot_token = (
                 _repo_credential(repo_key, "bot")
-                or (data.get(bot_col) if bot_col else "")
+                or _platform_decrypt(data.get(bot_col) if bot_col else "")
                 or ""
             )
             webhook_token = (
                 _repo_credential(repo_key, "webhook")
-                or (data.get(wh_col) if wh_col else "")
+                or _platform_decrypt(data.get(wh_col) if wh_col else "")
                 or ""
             )
         return {

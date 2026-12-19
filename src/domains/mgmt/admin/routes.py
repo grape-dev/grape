@@ -1093,6 +1093,7 @@ class RotateWebhookSecretsBody(BaseModel):
     provider: str = Field("gitcode", description="平台前缀，如 gitcode / gitee / github")
     limit: int = Field(20, description="本轮最多处理仓数（默认 20；0=使用服务端上限 200）")
     force: bool = Field(False, description="true=即使库内/上游已一致也重建（一般不用）")
+    cursor: str = Field("", description="从上一轮 next_cursor 继续；留空自动沿用该平台上次进度游标")
 
 
 @router.post("/webhooks/rotate-secrets", status_code=202,
@@ -1111,6 +1112,8 @@ def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
     并发保护：同一进程单飞 + 跨实例按平台分布式锁（TTL 自动回收/每仓续期），已有任务
     运行时返回 409（带 active_job_id 或 locked_elsewhere），避免重复扫库与同时操作同一批
     上游 hook；默认 limit=20/轮，0 使用服务端上限 200，SQL 层按 limit 限制读取行数。
+    游标：每轮返回 next_cursor（按 repo_key keyset 翻页），留空提交时自动沿用该平台
+    该模式上次进度，避免前 N 条 skip_ok 长期占满窗口。
     """
     from src.domains.mgmt.user.webhook_secret_rotation import (
         RotationJobConflict, submit_rotation_job,
@@ -1120,6 +1123,7 @@ def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
         job = submit_rotation_job(
             dry_run=body.dry_run, provider=body.provider,
             limit=max(0, int(body.limit or 0)), force=bool(body.force),
+            cursor=body.cursor or "",
             operator_id=admin.get("id") or 0,
         )
     except RotationJobConflict as e:

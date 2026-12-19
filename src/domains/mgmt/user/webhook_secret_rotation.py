@@ -693,10 +693,12 @@ def rotate_repo_webhook_secret(repo_key: str, *, dry_run: bool = True,
 
 def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gitcode",
                                     limit: int = 0, force: bool = False,
-                                    on_progress=None) -> dict:
+                                    last_key: str = "", on_progress=None) -> dict:
     """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。
 
     ``limit`` 服务端封顶 ``MAX_ROTATION_BATCH`` 条；传 0 表示使用上限，不再无限制扫全库。
+    ``last_key`` 为 keyset 游标（上一轮 returned ``next_cursor``）；只扫描
+    ``repo_key > last_key`` 的行，避免已确认一致的仓长期占满前 N 个名额。
     ``on_progress`` 每仓完成后回调（用于续期分布式锁）。
     """
     from src.kernel.session_manager import db, db_lock
@@ -708,15 +710,20 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
         _cols = ""
     _raw_lim = int(limit or 0)
     _lim = MAX_ROTATION_BATCH if _raw_lim <= 0 else min(_raw_lim, MAX_ROTATION_BATCH)
+    _last_key = str(last_key or "")[:256]
     _where = " FROM managed_repos WHERE repo_key LIKE ? AND COALESCE(webhook_id,0)>0"
+    if _last_key:
+        _where += " AND repo_key > ?"
+        _params = (f"{provider}:%", _last_key)
+    else:
+        _params = (f"{provider}:%",)
     with db_lock:
         c = db.cursor()
         _sql = ("SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'')"
                 + _cols + _where + " ORDER BY repo_key LIMIT ?")
-        rows = c.execute(_sql, (f"{provider}:%", _lim)).fetchall()
+        rows = c.execute(_sql, _params + (_lim,)).fetchall()
         if len(rows) >= _lim:
-            _total_row = c.execute("SELECT COUNT(*)" + _where,
-                                   (f"{provider}:%",)).fetchone()
+            _total_row = c.execute("SELECT COUNT(*)" + _where, _params).fetchone()
             total = int((_total_row or (0,))[0] or len(rows))
         else:
             total = len(rows)
@@ -725,6 +732,7 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
 
     prefetch = _prefetch_context(keys, rows=rows, provider_name=provider)
     stats = {"dry_run": bool(dry_run), "provider": provider, "limit": _lim,
+             "cursor": _last_key, "next_cursor": "",
              "scanned": 0, "rotated": 0, "skip_ok": 0, "no_token": 0,
              "api_error": 0, "no_hook": 0, "unverifiable": 0,
              "remaining": 0, "errors": []}
@@ -756,6 +764,8 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
+    if keys and len(rows) >= _lim and total > stats["scanned"]:
+        stats["next_cursor"] = keys[-1]
     log.info(f"webhook secret rotation batch: {stats['scanned']} scanned, "
              f"rotated={stats['rotated']} skip={stats['skip_ok']} "
              f"no_token={stats['no_token']} api_error={stats['api_error']} dry_run={dry_run}")
@@ -902,7 +912,7 @@ def _db_load_job(job_id: str) -> dict | None:
 def _job_snapshot(job: dict) -> dict:
     out = {k: job.get(k) for k in (
         "job_id", "status", "created_at", "started_at", "finished_at",
-        "dry_run", "provider", "limit", "force", "result", "error")}
+        "dry_run", "provider", "limit", "force", "cursor", "result", "error")}
     return out
 
 
@@ -917,8 +927,33 @@ def _trim_job_memory_locked() -> None:
         _ROTATION_JOBS.pop(oldest, None)
 
 
+def _rotation_cursor_meta_key(provider: str, dry_run: bool) -> str:
+    mode = "dry" if dry_run else "apply"
+    return f"webhook_rotation_cursor:{(provider or '')[:64]}:{mode}"
+
+
+def _load_rotation_cursor(provider: str, dry_run: bool) -> str:
+    """读取该平台该模式上一轮留下的游标；失败按从头扫描处理。"""
+    try:
+        from src.domains.mgmt.user.db import get_meta_value
+        return str(get_meta_value(_rotation_cursor_meta_key(provider, dry_run)) or "")[:256]
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: load cursor failed ({provider}): {e}")
+        return ""
+
+
+def _persist_rotation_cursor(provider: str, dry_run: bool, next_cursor: str) -> None:
+    """任务完成后持久化下一轮游标；写失败只告警，不影响本轮结果。"""
+    try:
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value(_rotation_cursor_meta_key(provider, dry_run), str(next_cursor or "")[:256])
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: persist cursor failed ({provider}): {e}")
+
+
 def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
                         limit: int = 20, force: bool = False,
+                        cursor: str = "",
                         operator_id: "str | int" = 0) -> dict:
     """提交后台轮换任务，立即返回 job 描述（status=queued）。"""
     job_id = uuid.uuid4().hex
@@ -926,6 +961,7 @@ def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
         "job_id": job_id, "status": "queued", "created_at": _now(),
         "started_at": "", "finished_at": "", "dry_run": bool(dry_run),
         "provider": provider, "limit": int(limit), "force": bool(force),
+        "cursor": str(cursor or "")[:256],
         "operator_id": str(operator_id or ""),
         "result": None, "error": "",
     }
@@ -999,7 +1035,11 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
     with _ROTATION_JOBS_LOCK:
         job["status"] = "running"
         job["started_at"] = _now()
+        _cursor = str(job.get("cursor") or "")[:256]
+        if not _cursor:
+            _cursor = _load_rotation_cursor(job.get("provider") or "", bool(job.get("dry_run")))
         params = {k: job[k] for k in ("dry_run", "provider", "limit", "force")}
+        params["last_key"] = _cursor
         lock_key = job.get("_lock_key") or _rotation_lock_key(job.get("provider") or "")
         lock_holder = job.get("_lock_holder") or f"webhook-rotation:{job_id}"
     _db_update_job(job)
@@ -1020,6 +1060,8 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
         return True
     try:
         result = rotate_all_repo_webhook_secrets(**params, on_progress=_renew)
+        _persist_rotation_cursor(params["provider"], bool(params["dry_run"]),
+                                 str(result.get("next_cursor") or ""))
         with _ROTATION_JOBS_LOCK:
             job["result"] = result
             job["status"] = "completed"

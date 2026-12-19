@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "docs(api): align rotation limit description with server cap",
-  "source_commit": "4f790335a"
+  "change_reason": "feat(webhook-rotation): add keyset cursor to rotation jobs",
+  "source_commit": "b6ee8702c"
 }

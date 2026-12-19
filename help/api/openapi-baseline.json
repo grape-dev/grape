@@ -41239,6 +41239,12 @@
             "title": "Force",
             "description": "true=即使库内/上游已一致也重建（一般不用）",
             "default": false
+          },
+          "cursor": {
+            "type": "string",
+            "title": "Cursor",
+            "description": "从上一轮 next_cursor 继续；留空自动沿用该平台上次进度游标",
+            "default": ""
           }
         },
         "type": "object",
@@ -44299,8 +44305,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "4f790335a",
-  "x-generated-at": "2026-12-19T17:49:05.890115+00:00",
-  "change_reason": "docs(api): align rotation limit description with server cap",
-  "updated_at": "2026-12-19T17:49:36.303312+00:00"
+  "x-source-commit": "b6ee8702c",
+  "x-generated-at": "2026-12-19T18:28:38.534383+00:00",
+  "change_reason": "feat(webhook-rotation): add keyset cursor to rotation jobs",
+  "updated_at": "2026-12-19T18:29:08.747005+00:00"
 }

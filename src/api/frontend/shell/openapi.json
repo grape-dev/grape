@@ -41239,6 +41239,12 @@
             "title": "Force",
             "description": "true=即使库内/上游已一致也重建（一般不用）",
             "default": false
+          },
+          "cursor": {
+            "type": "string",
+            "title": "Cursor",
+            "description": "从上一轮 next_cursor 继续；留空自动沿用该平台上次进度游标",
+            "default": ""
           }
         },
         "type": "object",
@@ -44299,6 +44305,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "4f790335a",
-  "x-generated-at": "2026-12-19T17:47:51.329408+00:00"
+  "x-source-commit": "b6ee8702c",
+  "x-generated-at": "2026-12-19T18:29:51.212719+00:00"
 }

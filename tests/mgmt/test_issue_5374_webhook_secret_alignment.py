@@ -1724,3 +1724,33 @@ def test_dual_read_throttle_evicts_oldest_and_keeps_others(monkeypatch):
     assert ml._dual_read_log_due("d") is True
     assert set(ml._DUAL_READ_LOG_AT) == {"b", "c", "d"}, \
         f"只应淘汰最旧项 a，实际={sorted(ml._DUAL_READ_LOG_AT)}"
+
+
+class TestResolveWebhookReuseUpstreamVerification:
+    def test_gitcode_reuse_reads_password_and_matches(self):
+        cfg = {"read_webhook_password": lambda *a: "RANDOM-S",
+               "remove_webhook": lambda *a: (_ for _ in ()).throw(AssertionError("must not remove"))}
+        out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 10, False,
+                                       stored_secret="RANDOM-S", remove_args=_REMOVE_ARGS)
+        assert out["action"] == rm.WEBHOOK_REUSE_REUSE and out["verified"] is True
+
+    def test_gitcode_reuse_mismatch_rebuilds_and_removes_old(self):
+        removed = []
+        cfg = {"read_webhook_password": lambda *a: "OLD-TOKEN",
+               "remove_webhook": lambda *a: removed.append(a[-1])}
+        out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 10, False,
+                                       stored_secret="RANDOM-S", remove_args=_REMOVE_ARGS)
+        assert out["action"] == rm.WEBHOOK_REUSE_REBUILD
+        assert removed == [10]
+        assert out["secret"] and out["secret"] != "RANDOM-S"
+
+    def test_gitcode_reuse_unverified_is_explicit(self):
+        removed = []
+        cfg = {"read_webhook_password": lambda *a: None,
+               "remove_webhook": lambda *a: removed.append(a)}
+        out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 10, False,
+                                       stored_secret="RANDOM-S", remove_args=_REMOVE_ARGS)
+        assert out["action"] == rm.WEBHOOK_REUSE_REUSE
+        assert out["verified"] is False
+        assert "unverified" in out["reason"]
+        assert removed == []
