@@ -8,12 +8,12 @@
 
 ## In Scope（7 项，已按依赖排序）
 
-1. CLI 解析单一真源：`probe_engine_capability` 默认 resolver 改 `os_adapter.find_cli`；`engine_search_paths` 补 `/usr/local/bin`、npm global、`~/.bun/bin`。
+1. CLI 解析单一真源：`probe_engine_capability` 默认 resolver 改 `os_adapter.find_cli`；`engine_search_paths` 补 `/usr/local/bin`、npm global（`~/.npm-global/bin` 与 `npm prefix -g` 指出的 prefix/bin）、`~/.bun/bin`。
 2. `cli_missing` 分类 + 终态分支改走既有 `_emit_probe_warning`（#6708 WindowDeduper）。
 3. 终态窗口 `RUNTIME_BACKEND_TERMINAL_SECONDS`（默认 3600）；need_open 不再 300s 续期；首次进入终态写 `backend_unavailable_terminal` 审计；恢复沿用 `ENGINE_BACKEND_RECOVERED`。
 4. 瞬时/永久常量拆分；指标 `grape_engine_probe_failure_total{reason=cli_missing}` 与瞬时分列；deploy 面板/告警区分。
 5. 告警/审计补 `host_name/instance_name/credential`（`_mask_credential`：cred_uid[:8]+sha256[:8]，禁明文）。
-6. installed=false 收敛：写入侧经 `apply_runtime_state` 派生 status=offline（register 与 heartbeat probe-ok 两处）；读侧 `engine_health_ok` 远端分支增 installed；列表增 `install_state`。
+6. installed=false 收敛：写入侧经 `apply_runtime_state` 派生 status=offline（register 与 heartbeat probe-ok 两处，保留既有 last_seen_at）；读侧 `engine_health_ok` 远端分支增 installed；列表（含 UI 消费的 `/api/settings/agent-runtimes`）派生 `install_state`/`reason`，前端按该字段标注未安装与原因。
 7. 僵尸 runtime 幂等软归档：status=offline + `detached_from_scenes_at` + audit(soft_archive)，不 DELETE。
 
 ## Out of Scope
