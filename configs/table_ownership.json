@@ -192,6 +192,7 @@
     "grape_t_comment_dispatch_guard": "runtime",
     "grape_t_pr_review_dedupe_guard": "runtime",
     "grape_t_pr_review_dedupe_keys": "runtime",
+    "grape_t_pr_read_ledger": "runtime",
     "grape_t_a2a_dispatch_fingerprint": "runtime",
     "grape_t_event_agent_logs": "runtime",
     "grape_t_event_agent_logs_backup": "runtime",

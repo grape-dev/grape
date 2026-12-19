@@ -138,6 +138,9 @@ from src.kernel.issue_entry_metrics import install as _install_issue_entry_metri
 # status_code,operation}）。个人仓/跨组织仓 403 24h 4,561 条、窗口内 0 成功，此前只有
 # 窗口去重日志，无法按仓/状态/操作聚合；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.issue_read_caller_metrics import install as _install_issue_read_caller_metrics
+# Issue #7549：PR 详情/评论读路径资源级失败指标（grape_pr_read_fail_total{repo_key,
+# pr_number,operation,status_code}），按实际上游 /pulls/ 404 请求计数供告警复算。
+from src.kernel.pr_read_metrics import install as _install_pr_read_metrics
 # Issue #6536：业务 API 注入守护探测指标（grape_business_api_probe_total{outcome,source} /
 # grape_business_api_guard_fallback_total{reason}），让守护是否命中成功路径可巡检。
 # 收集器定义在 kernel，这里注册进本模块 registry。
@@ -206,6 +209,7 @@ _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)
 _install_issue_read_caller_metrics(registry)
+_install_pr_read_metrics(registry)
 _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
 _install_sandbox_orphan_metrics(registry)

@@ -952,3 +952,24 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
     UNIQUE (repo_key, pr_number, event_seq)
 )
 """
+
+# Issue #7549：PR 详情/评论读路径资源级台账（按 caller+PR+operation 退避/停轮询）。
+# 状态只记 404/410 资源级事实；401/403/422 凭据域口径不落本表。
+_PR_READ_LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
+    id                 VARCHAR(64)  NOT NULL PRIMARY KEY,
+    repo_key           VARCHAR(255) NOT NULL,
+    pr_number          VARCHAR(64)  NOT NULL,
+    caller_subject     VARCHAR(128) NOT NULL DEFAULT '',
+    operation          VARCHAR(64)  NOT NULL,
+    status             VARCHAR(32)  NOT NULL DEFAULT 'ok',
+    fail_count         INTEGER      NOT NULL DEFAULT 0,
+    last_status_code   VARCHAR(16)  NOT NULL DEFAULT '',
+    last_failure_at    DOUBLE       NOT NULL DEFAULT 0,
+    next_probe_at      DOUBLE       NOT NULL DEFAULT 0,
+    pr_missing_since   DOUBLE       NOT NULL DEFAULT 0,
+    created_at         DOUBLE       NOT NULL DEFAULT 0,
+    updated_at         DOUBLE       NOT NULL DEFAULT 0,
+    UNIQUE (repo_key, pr_number, caller_subject, operation)
+)
+"""
