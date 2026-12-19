@@ -2663,6 +2663,16 @@ def _classify_probe_error(elapsed: float, budget: float,
         return "timeout"
     return "connect_error"
 
+def _is_budget_exhausted_only(stages: list[dict]) -> bool:
+    """所有阶段都未发起探测（均 ``budget_exhausted``）→ 没测出，不是候选被拒。
+
+    混合路径（某阶段真实失败耗尽预算、后续阶段未发起）不满足该判定：已发生真实
+    判定，必须按实测失败计数与分级（Issue #7602）。
+    """
+    return bool(stages) and all(
+        (s.get("error_type") or "") == _ERROR_BUDGET_EXHAUSTED for s in stages)
+
+
 def _probe_business_api(base_url: str) -> bool:
     """探测候选基址是否承载业务 API（health → `/api/issues/mine`）。
 
@@ -2746,8 +2756,7 @@ def _probe_business_api(base_url: str) -> bool:
     _remember_probe_result(base, ok, detail)
     # 纯预算耗尽没有发生任何真实判定：不递增连续失败次数，避免把「没测出来」
     # 升级成「候选不可达」的 ERROR（Issue #7602）。
-    budget_exhausted_only = bool(stages) and all(
-        (s.get("error_type") or "") == _ERROR_BUDGET_EXHAUSTED for s in stages)
+    budget_exhausted_only = _is_budget_exhausted_only(stages)
     with _business_probe_lock:
         if ok:
             _business_probe_fail_streak.pop(base, None)
@@ -3124,7 +3133,7 @@ def _resolve_business_base(runtime_id: int = 0,
             # 纯预算耗尽（所有候选都没发起过判定）与「候选被拒」是两种处置路径，
             # 混用一套文案会把排查引向网关路由（Issue #7602）。
             exhausted_only = bool(failed) and all(
-                (d.get("attribution") or "") == _ATTRIBUTION_PROBE_BUDGET
+                _is_budget_exhausted_only(d.get("stages") or [])
                 for _u, _s, d in failed)
             if exhausted_only:
                 message = (

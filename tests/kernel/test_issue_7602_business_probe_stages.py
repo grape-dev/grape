@@ -156,6 +156,33 @@ class TestBudgetExhaustedLogging:
         assert "probed and rejected" not in messages[-1]
         assert pb._probe_fail_streak(STARVED_BASE) == 0
 
+    def test_mixed_real_timeout_and_budget_exhaustion_rises_error(self, caplog):
+        """health 真实 timeout + issues 预算耗尽：已发生真实判定 → 计数并按阈值升 ERROR。"""
+        budget = 0.6
+
+        def starving_health(_base, timeout):
+            time.sleep(timeout + budget)
+            return pb._StageOutcome(False, 0)
+
+        with caplog.at_level(logging.WARNING, logger="devops-bot"), \
+             patch.object(pb, "_business_probe_timeout", return_value=budget), \
+             patch.object(pb, "_probe_health", side_effect=starving_health), \
+             patch.object(pb, "_probe_business_issues",
+                          side_effect=AssertionError("预算耗尽时不应发起 issues 探测")):
+            levels = []
+            for _ in range(3):
+                with pb._business_probe_lock:
+                    pb._business_probe_cache.pop(STARVED_BASE, None)
+                pb._guard_log_deduper.reset()
+                assert _resolve_starved() == ("", "degraded")
+                record = _record_guard_failure(caplog)
+                levels.append(record.levelno)
+                if record.levelno == logging.ERROR:
+                    assert "probe budget was exhausted" not in record.getMessage()
+
+        assert levels == [logging.ERROR, logging.WARNING, logging.ERROR]
+        assert pb._probe_fail_streak(STARVED_BASE) == 3
+
 
 class TestFallbackReason:
     def test_denied_only_is_denied_degraded_mixed_stays_degraded(self, registry):
