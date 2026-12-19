@@ -52,7 +52,7 @@ def test_migration_sql_lives_in_owner_domain():
 
 # ── 契约二：映射表（唯一、slug 全可复算、与生产注册表集合对齐） ──
 
-#: 生产注册表（skill-description.json）实际发布的官方技能 74 条。
+#: 生产注册表（skill-description.json）实际发布的官方技能。
 #: 独立硬编码快照，与被测映射表不同源——映射表/注册表任一漂移都在单测阶段暴露。
 REGISTRY_OFFICIAL_SKILLS = frozenset({
     "article-coding",
