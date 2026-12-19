@@ -22,7 +22,7 @@ _SCRIPTS = {
 }
 
 _SYSTEM_CANDIDATE_RE = re.compile(
-    r'for\s+\w+\s+in\s+([\w. ]*?python3(?:\.\d+)?)\s*;\s*do', re.M)
+    r'for\s+\w+\s+in\s+([\w. ]+?)\s*;\s*do', re.M)
 _BUNDLED_CANDIDATE_RE = re.compile(r'"\$INSTALL_DIR/python[^"]*"')
 _GATE = "sys.version_info >= (3,10)"
 
@@ -92,6 +92,17 @@ def test_python_discovery_semantics_match():
         f"bundled interpreter candidate paths drifted: install-worker.sh={w_bundled} "
         f"vs install-pull.sh={p_bundled} (both must read python-$TARGET_ARCH/bin/"
         f"python3 first, python/bin/python3 as the old-package fallback)")
+
+
+def test_worker_pick_python_returns_single_executable_path():
+    """pick_python 的返回值必须能直接当可执行文件名用（Issue #7595）。
+
+    Windows ``py`` launcher 需要 ``-3`` 参数，把 ``"py -3"`` 整串回传给
+    ``"$PY" -m venv`` 会因文件名不存在而失败；解析成真实解释器路径才是可用值。
+    """
+    src = _read("install-worker.sh")
+    assert 'echo "py -3"' not in src
+    assert "py -3 -c 'import sys; print(sys.executable)'" in src
 
 
 def test_no_script_probes_only_generic_python3():

@@ -5,9 +5,12 @@
 # 用法: bash scripts/pre_push_review.sh          # 全流程
 #       bash scripts/pre_push_review.sh --quick   # 只跑门禁+影响面（跳过长测试）
 set -u
-cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 # 解释器发现链 / 原生临时目录 / jq-free JSON 配方：与 pre_commit_guard.sh 共用（Issue #7595）。
-. "$(dirname "$0")/_guard_env.sh"
+# 共享库按脚本自身目录定位，必须在 cd 之前解析：从子目录以相对路径调用时，
+# cd 之后 dirname "$0" 已指向错误位置。
+_GUARD_SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+. "$_GUARD_SCRIPT_DIR/_guard_env.sh"
 QUICK=0; [ "${1:-}" = "--quick" ] && QUICK=1
 
 echo "════ 预推统一扫描（三线 skill 本地等价）════"

@@ -49,6 +49,27 @@ def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
     assert "$HOME/tmp" not in lib
 
 
+def test_pre_commit_guard_sources_shared_env_from_relative_subdir(tmp_path):
+    """从子目录以相对路径调用时，共享库仍按脚本自身目录解析（Issue #7595）。"""
+    import shutil
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    sub = repo / "sub"
+    sub.mkdir()
+    for name in ("pre_commit_guard.sh", "_guard_env.sh"):
+        shutil.copy(SCRIPTS / name, repo / "scripts" / name)
+    env = os.environ.copy()
+    env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True, env=env)
+
+    r = subprocess.run(["/bin/bash", "../scripts/pre_commit_guard.sh"],
+                       cwd=sub, text=True, capture_output=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "_guard_env.sh: No such file" not in r.stderr
+    assert "[guard] 无触达 py 文件，跳过" in r.stdout
+
+
 def test_jq_free_json_recipe_works_without_jq(monkeypatch):
     text = GUARD_ENV.read_text(encoding="utf-8")
     fn_string = _extract_function(text, "_json_string")

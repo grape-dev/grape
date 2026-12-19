@@ -514,8 +514,13 @@ pick_python() {
       echo "$py"; return 0
     fi
   done
-  if command -v py >/dev/null 2>&1 && py -3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
-    echo "py -3"; return 0
+  if command -v py >/dev/null 2>&1; then
+    # Windows py launcher 带 `-3` 参数，不能当可执行文件名传给 `"$PY" -m venv`；
+    # 解析成真实解释器路径再返回（路径可能含空格，调用方一律加引号）。
+    _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+      echo "$_py_exe"; return 0
+    fi
   fi
   return 1
 }
@@ -878,7 +883,7 @@ fi
 if [ -z "$PY" ]; then
   fail "Python>=3.10 not found; install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
 fi
-log "Using Python: $PY ($($PY --version 2>&1 | awk '{print $2}'))"
+log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 
 # ===== 4. 建 venv + 最小依赖 =====
 # venv 三级自愈（Issue #257 B1）：pip 文件在但损坏（ModuleNotFoundError）时递进修复
