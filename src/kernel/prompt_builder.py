@@ -2520,11 +2520,11 @@ class _StageOutcome:
 def _classify_stage_rejection(status: int, payload) -> str:
     """把非 ok 的阶段响应归类：``denied``（403 规则拒绝）/ ``frontend_takeover``。"""
     if status == 403:
-        return "denied"
+        return _ATTRIBUTION_DENIED
     if status in (301, 302, 307, 308, 404, 405) or status >= 500:
-        return "frontend_takeover"
+        return _ATTRIBUTION_FRONTEND_TAKEOVER
     if status and not isinstance(payload, dict):
-        return "frontend_takeover"
+        return _ATTRIBUTION_FRONTEND_TAKEOVER
     return ""
 
 
@@ -2694,7 +2694,7 @@ def _probe_business_api(base_url: str) -> bool:
         if stage_timeout < _STAGE_MIN_BUDGET:
             stage = {
                 "stage": stage_name, "ok": False, "elapsed_ms": 0.0, "status": 0,
-                "error_type": "budget_exhausted",
+                "error_type": _ERROR_BUDGET_EXHAUSTED,
                 "attribution": _ATTRIBUTION_PROBE_BUDGET,
             }
             stages.append(stage)
@@ -2747,7 +2747,7 @@ def _probe_business_api(base_url: str) -> bool:
     # 纯预算耗尽没有发生任何真实判定：不递增连续失败次数，避免把「没测出来」
     # 升级成「候选不可达」的 ERROR（Issue #7602）。
     budget_exhausted_only = bool(stages) and all(
-        (s.get("error_type") or "") == "budget_exhausted" for s in stages)
+        (s.get("error_type") or "") == _ERROR_BUDGET_EXHAUSTED for s in stages)
     with _business_probe_lock:
         if ok:
             _business_probe_fail_streak.pop(base, None)
@@ -2761,13 +2761,12 @@ def _stage_metric_attribution(stage: dict) -> str:
     attribution = stage.get("attribution") or ""
     if attribution == _ATTRIBUTION_PROBE_BUDGET:
         return _probe_metrics.STAGE_ATTRIBUTION_BUDGET_EXHAUSTED
-    if attribution in (_probe_metrics.STAGE_ATTRIBUTION_DENIED,
-                       _probe_metrics.STAGE_ATTRIBUTION_FRONTEND_TAKEOVER):
+    if attribution in (_ATTRIBUTION_DENIED, _ATTRIBUTION_FRONTEND_TAKEOVER):
         return attribution
     if stage.get("ok"):
         return _probe_metrics.STAGE_ATTRIBUTION_NONE
     error_type = stage.get("error_type") or ""
-    if error_type == "budget_exhausted":
+    if error_type == _ERROR_BUDGET_EXHAUSTED:
         return _probe_metrics.STAGE_ATTRIBUTION_BUDGET_EXHAUSTED
     if error_type in (_probe_metrics.STAGE_ATTRIBUTION_TIMEOUT,
                       _probe_metrics.STAGE_ATTRIBUTION_CONNECT_ERROR):
@@ -2788,18 +2787,25 @@ def _should_log_probe_failure(base: str) -> bool:
     return _guard_log_deduper.note(f"guard-failed:{base}").emit_full
 
 
-def _probe_log_level(base: str, streak: int, attribution: str) -> str:
+def _probe_log_level(base: str, streak: int, attribution: str,
+                     *, measured: bool = True) -> str:
     """失败日志级别：首次失败与升级/归因跃迁为 ERROR，其余折叠为 WARNING。
 
     去重已把同基址压到每窗口一条，若仍按 ``streak >= 阈值`` 分级，长故障会每窗口
     继续打 ERROR。这里只在首次失败、跨过升级阈值一次、归因改变时升 ERROR，
     持续同一故障保持 WARNING（Issue #6700）。
+
+    ``measured=False`` 表示这次不是实测失败（预算耗尽，没有任何阶段发生过判定）：
+    它既不是「首次失败」也不是「升级」，恒为 WARNING——否则 ``streak=0`` 会被
+    ``streak <= 1`` 当成首次失败，每窗口 ERROR 且升级状态永不置位。
     """
     threshold = _business_probe_fail_threshold()
     # 与 `_probe_business_api` 的清理路径共用同一锁，避免并发任务下升级/归因状态竞态。
     with _business_probe_lock:
         last_attr = _business_probe_last_attribution.get(base)
         _business_probe_last_attribution[base] = attribution
+        if not measured:
+            return "warning"
         if streak <= 1:
             return "error"
         if streak >= threshold and base not in _business_probe_error_announced:
@@ -2815,8 +2821,7 @@ def _format_probe_stages(detail: dict) -> str:
 
     result 取具体判据（``http_403``/``connect_error``/``timeout``），归因存在时
     并列 ``http_403/denied``，让日志直接读出被拒原因而非泛化 failure。
-    Issue #7602：预算耗尽记 ``budget_exhausted/probe_budget``——``skipped:`` 前缀
-    把「没测出来」渲染成「候选被拒」，正是归因读不出的原因之一。
+    预算耗尽渲染为 ``budget_exhausted/probe_budget``：未发起探测不是候选被拒。
     """
     stages = detail.get("stages") or []
     if not stages:
@@ -3116,26 +3121,46 @@ def _resolve_business_base(runtime_id: int = 0,
                     f"{_redact_url(origin)}({s}"
                     f"{', ' + d['attribution'] if d.get('attribution') else ''})")
             checked = ", ".join(_checked_parts)
-            message = (
-                "prompt_builder: business API injection guard failed — no reachable "
-                "business API candidate (checked: " + checked
-                + f"; {stage_detail}; fail_streak={max_streak}/"
-                f"{_business_probe_fail_threshold()}). "
-                "No business API base injected (degraded): every candidate was probed "
-                "and rejected. Fix task_business_api_url / gateway routing so "
-                "/api/issues/mine no longer returns 301→404 (Issue #3766) or "
-                "403 access forbidden by rule (Issue #6672)."
-            )
+            # 纯预算耗尽（所有候选都没发起过判定）与「候选被拒」是两种处置路径，
+            # 混用一套文案会把排查引向网关路由（Issue #7602）。
+            exhausted_only = bool(failed) and all(
+                (d.get("attribution") or "") == _ATTRIBUTION_PROBE_BUDGET
+                for _u, _s, d in failed)
+            if exhausted_only:
+                message = (
+                    "prompt_builder: business API injection guard failed — candidate "
+                    "reachability undetermined (checked: " + checked
+                    + f"; {stage_detail}; fail_streak={max_streak}/"
+                    f"{_business_probe_fail_threshold()}). "
+                    "No business API base injected (degraded): the probe budget was "
+                    "exhausted before any stage could decide reachability, so no "
+                    "rejection cause is known. Check network latency and "
+                    "GRAPE_BUSINESS_API_PROBE_TIMEOUT (health stage is capped at "
+                    "min(1.0, budget/3); issues stage uses the rest)."
+                )
+            else:
+                message = (
+                    "prompt_builder: business API injection guard failed — no reachable "
+                    "business API candidate (checked: " + checked
+                    + f"; {stage_detail}; fail_streak={max_streak}/"
+                    f"{_business_probe_fail_threshold()}). "
+                    "No business API base injected (degraded): every candidate was probed "
+                    "and rejected. Fix task_business_api_url / gateway routing so "
+                    "/api/issues/mine no longer returns 301→404 (Issue #3766) or "
+                    "403 access forbidden by rule (Issue #6672)."
+                )
             if mode == "strict":
                 _probe_metrics.observe_fallback(_probe_metrics.REASON_STRICT_BLOCKED)
                 raise BusinessApiGuardError(message)
             # 采样键与升级/归因状态共用整条候选链的稳定标识，使去重窗口与日志聚合
             # 范围一致（Issue #6700 QA 复审）。
             if _should_log_probe_failure(chain_key):
-                _log_safe(_probe_log_level(chain_key, max_streak, attribution), message)
+                _log_safe(_probe_log_level(chain_key, max_streak, attribution,
+                                           measured=not exhausted_only), message)
             # 全部候选都是 403 规则拒绝时用独立 reason：这类故障的修复动作在边缘
             # 放行（#6672），与「候选不可达」不是同一处置路径（Issue #7602）。
-            denied_only = all(d.get("attribution") == "denied" for _u, _s, d in failed)
+            denied_only = all(d.get("attribution") == _ATTRIBUTION_DENIED
+                              for _u, _s, d in failed)
             _probe_metrics.observe_fallback(
                 _probe_metrics.REASON_DENIED_DEGRADED if denied_only
                 else _probe_metrics.REASON_DEGRADED)
@@ -3362,11 +3387,8 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
 # - 3：同一基址连续 3 次真实探测失败才把日志从 WARNING 升为 ERROR（strict 仍直接阻断）。
 _BUSINESS_PROBE_DEFAULT_TIMEOUT = 3.0   # 秒；整体探测预算（health → issues 分阶段）
 
-# 单阶段预算上限（Issue #7602）：两阶段共享总预算时，health 一次慢往返就能吃光
-# 全部剩余时间，issues 恒落 `remaining < 0.05` 的防御分支（`skipped:budget_exhausted`），
-# 真实归因（403 denied / 301→404 frontend_takeover）永远读不出。health 封顶
-# `min(_HEALTH_STAGE_BUDGET_CAP, budget/3)`，剩余 ≥ 2/3 budget 永远留给 issues
-# （≥ budget/2）；总预算不变。
+# health 阶段封顶：实际取 min(_HEALTH_STAGE_BUDGET_CAP, budget/3)，剩余 ≥ 2/3 budget
+# 留给 issues 阶段（恒 ≥ budget/2），一次慢往返不会让后续阶段无预算可用。
 _HEALTH_STAGE_BUDGET_CAP = 1.0
 
 # 阶段最小可用预算：低于此值发起探测只会立刻超时，按「预算耗尽」记而非真实失败。
@@ -3374,8 +3396,15 @@ _STAGE_MIN_BUDGET = 0.05
 
 # 候选级归因优先级：denied 是确定性拒绝，frontend_takeover 是端点不是业务 API，
 # 预算耗尽只是「没测出来」——不能盖掉前两者（Issue #7602）。
-_ATTRIBUTION_PROBE_BUDGET = "probe_budget"
-_ATTRIBUTION_RANK = {"denied": 3, "frontend_takeover": 2, _ATTRIBUTION_PROBE_BUDGET: 1}
+_ATTRIBUTION_DENIED = _probe_metrics.ATTRIBUTION_DENIED
+_ATTRIBUTION_FRONTEND_TAKEOVER = _probe_metrics.ATTRIBUTION_FRONTEND_TAKEOVER
+_ATTRIBUTION_PROBE_BUDGET = _probe_metrics.ATTRIBUTION_PROBE_BUDGET
+_ERROR_BUDGET_EXHAUSTED = _probe_metrics.ERROR_BUDGET_EXHAUSTED
+_ATTRIBUTION_RANK = {
+    _ATTRIBUTION_DENIED: 3,
+    _ATTRIBUTION_FRONTEND_TAKEOVER: 2,
+    _ATTRIBUTION_PROBE_BUDGET: 1,
+}
 
 _BUSINESS_PROBE_DEFAULT_TTL = 60.0      # 秒；同一候选基址的进程内探测结果缓存
 

@@ -1,7 +1,6 @@
 # Spec: Issue #7602 — 业务 API 注入守护分阶段预算与 budget_exhausted 归因
 
-> 平台级 Spec 见 Issue #7602 评论；本文为代码侧承接细化。
-> 基线：`dev-liufei` @ `4bca48e9`。
+> 基线：`dev-liufei` @ `4bca48e9`。本文是代码侧承接细化。
 
 ## 目标
 
@@ -27,5 +26,8 @@
 - 预算耗尽路径不再出现 `issues=skipped:budget_exhausted`；`issues` stage 带
   `status` 与 `attribution`，渲染为 `budget_exhausted/probe_budget`。
 - 纯 `budget_exhausted` 不递增 `fail_streak`，仍返回 degraded（不注入）。
+- 纯 `budget_exhausted` 的守护告警保持 WARNING（不是「首次失败」），文案指向预算
+  与探测超时配置，不再断言候选被拒。
+- 全部候选 403 拒绝时 `denied_degraded` 计数 +1；混入其它拒绝仍记 `degraded`。
 - 指标可区分 reachable / denied / frontend_takeover / timeout / budget_exhausted。
 - 既有 kernel 相关用例（#3766 / #6023 / #6536 / #6700 / prompt_builder）全绿。
