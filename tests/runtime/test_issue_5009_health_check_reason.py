@@ -17,7 +17,11 @@ import pytest
 
 import requests
 import httpx
-from cubesandbox import ApiError
+
+# 可选平台 SDK：缺席只跳过本模块（沙箱健康检查用例全依赖它），不得让整轮收集
+# 以 ImportError rc=2 中断——那会让门禁丢失其余全部用例结果（Issue #7578）。
+pytest.importorskip("cubesandbox", reason="cubesandbox SDK 未安装：沙箱健康检查用例跳过")
+from cubesandbox import ApiError  # noqa: E402
 
 from src.domains.runtime.agents.sandbox.backends.cloud_base import (
     HEALTH_FAILURE_CHECKER,
