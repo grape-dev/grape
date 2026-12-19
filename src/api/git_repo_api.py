@@ -1266,6 +1266,11 @@ def _repo_identity_error_detail(error_code: str, owner: str, repo: str) -> dict:
                 "message": ("REPO_OWNER must be the repository owner, got a bot account "
                             f"({owner!r}); derive owner/repo from repo_key/repository, "
                             "never from a bot/login account")}
+    if error_code == "REPO_IDENTITY_RESERVED_WORD":
+        return {"code": 400, "error_code": error_code, "reason": error_code,
+                "message": ("REPO_OWNER must be a repository owner, got a reserved API "
+                            f"path segment ({owner!r}); derive owner/repo from "
+                            "repo_key/repository, not from a Git API path")}
     return {"code": 400, "error_code": error_code, "reason": error_code,
             "message": ("invalid repository full name: owner and repo segments must be "
                         "non-empty and must not contain '/' "
