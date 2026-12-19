@@ -83,6 +83,35 @@ def hold_max_s() -> float:
     return _env_float(HOLD_MAX_ENV, 5.0)
 
 
+# ===== 后台/域锁的有界等锁 =====
+# 前台请求的等锁由 DB_LOCK_ACQUIRE_TIMEOUT_S 约束；后台线程与域锁使用
+# DB_LOCK_BG_ACQUIRE_TIMEOUT_S 给出的等待上限（默认 300s，<=0 关闭），
+# 使一把无人释放的锁只阻塞读者至超时，不会把整条后台链路永久挂死。
+BG_ACQUIRE_TIMEOUT_ENV = "DB_LOCK_BG_ACQUIRE_TIMEOUT_S"
+_BG_ACQUIRE_TIMEOUT_DEFAULT_S = 300.0
+# 看门狗自愈：持有者线程已不存在，或持有者同时阻塞在等同一把锁超过
+# DB_LOCK_LEAK_CONFIRM_S 秒（RLock 同线程重入不阻塞，状态不可能成立）时，
+# 重建底层锁并打 ERROR。
+LEAK_AUTO_RESET_ENV = "DB_LOCK_LEAK_AUTO_RESET"
+LEAK_CONFIRM_ENV = "DB_LOCK_LEAK_CONFIRM_S"
+_LEAK_CONFIRM_DEFAULT_S = 30.0
+
+
+def bg_acquire_timeout_s() -> float:
+    """后台/域锁等锁上限（秒，``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``，默认 300；<=0 关闭）。"""
+    return _env_float(BG_ACQUIRE_TIMEOUT_ENV, _BG_ACQUIRE_TIMEOUT_DEFAULT_S)
+
+
+def leak_auto_reset_enabled() -> bool:
+    """看门狗是否自动重建泄漏锁（``DB_LOCK_LEAK_AUTO_RESET``，默认开）。"""
+    raw = str(os.environ.get(LEAK_AUTO_RESET_ENV, "1") or "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def leak_confirm_s() -> float:
+    return _env_float(LEAK_CONFIRM_ENV, _LEAK_CONFIRM_DEFAULT_S)
+
+
 # ===== 后台任务命名（Issue #4458 B 组）=====
 #
 # 过去后台线程的 owner 标签是 ``bg:<thread name>``：``asyncio.to_thread`` 派生的
@@ -290,6 +319,8 @@ def complete_lock_retry(seconds: float | None = None):
 # thread_ident -> {owner, rid, since, depth}
 _STATE: dict[int, dict] = {}
 _STATE_GUARD = threading.Lock()
+# 进程内所有 TrackedRLock 实例（db_lock 与各域 owner_lock），供看门狗做泄漏自愈。
+_INSTANCES: list = []
 # owner -> (holder_child, holds_child)：避免每次 acquire 都走 prometheus 的 label 查找
 _CHILD_CACHE: dict[str, tuple] = {}
 
@@ -531,7 +562,8 @@ def over_hold_budget(now: float | None = None) -> bool:
 class TrackedRLock:
     """threading.RLock 的埋点替身：接口兼容，额外记录等待/持有并打慢日志。"""
 
-    __slots__ = ("_lock", "_bound_in_request", "__weakref__")
+    __slots__ = ("_lock", "_bound_in_request", "_hold_tid", "_hold_depth",
+                 "_hold_since", "_wait_since", "__weakref__")
 
     def __init__(self, bound_in_request: bool = False) -> None:
         """``bound_in_request=True`` = 前台请求里改用有界等锁（Issue #4295）。
@@ -541,11 +573,20 @@ class TrackedRLock:
         """
         self._lock = threading.RLock()
         self._bound_in_request = bool(bound_in_request)
+        # 当前实际持有本锁的线程（RLock 只有单一持有者，重入按 depth 计数）。
+        self._hold_tid: int | None = None
+        self._hold_depth = 0
+        self._hold_since = 0.0
+        # 正在阻塞等本锁的 tid -> 开始等待时刻；持有者出现在其中即状态矛盾（锁泄漏）。
+        self._wait_since: dict[int, float] = {}
+        with _STATE_GUARD:
+            _INSTANCES.append(self)
 
     # ---- 兼容 RLock 接口 ----
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         t0 = time.perf_counter()
+        tid = threading.get_ident()
         # 先拍持有者快照：等到了之后再拍就是自己了（初版日志里 waiter==holder）
         holder_before = _current_holder_desc()
         # 显式 timeout（如 acquire(timeout=30)）语义不变：等不到返回 False。
@@ -562,6 +603,8 @@ class TrackedRLock:
         lock_waited = 0.0
         if _WAITERS is not None:
             _WAITERS.inc()
+        with _STATE_GUARD:
+            self._wait_since[tid] = t0
         try:
             if budget > 0 and state is not None:
                 # 请求级预算（Issue #5439 S1）：首次尝试即受剩余额度/绝对截止约束；
@@ -591,15 +634,39 @@ class TrackedRLock:
                 ok = self._lock.acquire(blocking, budget)
                 lock_waited += time.perf_counter() - _t_attempt
             elif bounded:
-                ok = self._lock.acquire(blocking)
+                # 后台线程 / 域锁：受 DB_LOCK_BG_ACQUIRE_TIMEOUT_S 约束（<=0 关闭）。
+                bg_timeout = bg_acquire_timeout_s() if blocking else 0.0
+                if bg_timeout > 0:
+                    _t_attempt = time.perf_counter()
+                    ok = self._lock.acquire(blocking, bg_timeout)
+                    lock_waited += time.perf_counter() - _t_attempt
+                    if not ok:
+                        self._on_bg_timeout(bg_timeout, lock_waited, holder_before)
+                else:
+                    ok = self._lock.acquire(blocking)
             else:
                 ok = self._lock.acquire(blocking, timeout)
         finally:
+            with _STATE_GUARD:
+                self._wait_since.pop(tid, None)
             if _WAITERS is not None:
                 _WAITERS.dec()
         waited = time.perf_counter() - t0
         if ok:
-            self._on_acquired(waited, holder_before)
+            try:
+                self._on_acquired(waited, holder_before)
+            except Exception:
+                # 埋点失败不能把已到手的锁留在当前线程（否则该锁再无人释放）。
+                try:
+                    self._lock.release()
+                except Exception:
+                    pass
+                raise
+            with _STATE_GUARD:
+                if self._hold_depth == 0:
+                    self._hold_tid = tid
+                    self._hold_since = time.perf_counter()
+                self._hold_depth += 1
         elif budget > 0:
             self._on_budget_exhausted(budget, waited, holder_before,
                                       retries=attempt)
@@ -608,6 +675,12 @@ class TrackedRLock:
     def release(self) -> None:
         held = self._on_release_pre()
         self._lock.release()
+        with _STATE_GUARD:
+            if self._hold_depth > 0:
+                self._hold_depth -= 1
+                if self._hold_depth == 0:
+                    self._hold_tid = None
+                    self._hold_since = 0.0
         if held is not None:
             self._on_release_post(held)
 
@@ -728,6 +801,30 @@ class TrackedRLock:
             _dbg.debug("db_lock acquire timeout suppressed for owner=%s (dedup %.1fs)",
                        owner, dedup_s)
         raise LockAcquireTimeout(budget, waited, holder_before, owner)
+
+    def _on_bg_timeout(self, timeout: float, waited: float, holder_before: str) -> None:
+        """后台/域锁等锁超过 ``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``：记指标 + ERROR 后抛超时。
+
+        与前台 ``_on_budget_exhausted`` 同构，只是触发者是后台有界等待而非请求预算。
+        """
+        owner = _owner_key()
+        if _TIMEOUTS is not None:
+            try:
+                _TIMEOUTS.labels(owner=owner).inc()
+            except Exception as _me:  # pragma: no cover
+                _dbg.debug("db_lock bg timeout metric failed: %s", _me)
+        try:
+            _log().error(
+                "db_lock background acquire timeout: timeout=%.2fs waited=%.2fs "
+                "waiter=%s holder=%s (bounded wait; lock may be leaked)",
+                timeout, waited, f"{owner}#{_request_id()}", holder_before,
+                extra={"db_lock_waited_s": round(waited, 3),
+                       "db_lock_holder": holder_before,
+                       "db_lock_bg_timeout_s": round(timeout, 3)},
+            )
+        except Exception as _le:  # pragma: no cover
+            _dbg.debug("db_lock bg timeout log failed: %s", _le)
+        raise LockAcquireTimeout(timeout, waited, holder_before, owner)
 
     def _on_release_pre(self):
         """释放前置：只做计数递减；真正 release 成功后再记时长。"""
@@ -945,6 +1042,60 @@ def _holder_stack(tid: Any, limit: int = _WATCHDOG_STACK_FRAMES) -> list[str]:
         return [f"<stack-dump-failed: {_e}>"]
 
 
+def leaked_lock_snapshot(now: float | None = None) -> list[dict]:
+    """列出状态矛盾（锁已泄漏）的 TrackedRLock 实例。
+
+    判定依据是持有者线程已不存在（线程退出前没释放，或从 fork 之前的父进程继承），
+    或持有者自己又阻塞在等同一把锁超过 ``DB_LOCK_LEAK_CONFIRM_S``——RLock 同线程
+    重入不会阻塞，这种状态不可能成立。
+    """
+    now = time.perf_counter() if now is None else float(now)
+    alive = {t.ident for t in threading.enumerate() if t.ident is not None}
+    confirm_s = leak_confirm_s()
+    out: list[dict] = []
+    with _STATE_GUARD:
+        insts = list(_INSTANCES)
+    for inst in insts:
+        with _STATE_GUARD:
+            depth = inst._hold_depth
+            tid = inst._hold_tid
+            since = inst._hold_since
+            wait_since = inst._wait_since.get(tid) if tid is not None else None
+        if depth <= 0 or tid is None:
+            continue
+        held = now - float(since or now)
+        if tid not in alive:
+            out.append({"lock": inst, "tid": tid, "held_s": round(held, 3),
+                        "reason": "owner_thread_dead"})
+        elif wait_since is not None and (now - float(wait_since)) >= confirm_s:
+            out.append({"lock": inst, "tid": tid, "held_s": round(held, 3),
+                        "reason": "owner_waiting_same_lock"})
+    return out
+
+
+def _reset_leaked_lock(inst: "TrackedRLock", info: dict) -> None:
+    """重建底层 RLock 并清掉该实例的持有/等待状态（仅状态矛盾时由看门狗调用）。"""
+    tid = info.get("tid")
+    with _STATE_GUARD:
+        inst._lock = threading.RLock()
+        inst._hold_tid = None
+        inst._hold_depth = 0
+        inst._hold_since = 0.0
+        inst._wait_since.clear()
+        if tid is not None:
+            _STATE.pop(tid, None)
+    try:
+        _log().error(
+            "db_lock watchdog: leaked lock reset (reason=%s owner_tid=%s held=%.2fs); "
+            "underlying RLock rebuilt",
+            info.get("reason"), tid, float(info.get("held_s") or 0.0),
+            extra={"db_lock_leak_reset": True, "db_lock_leak_reason": info.get("reason"),
+                   "db_lock_holder_tid": tid},
+        )
+    except Exception as _le:  # pragma: no cover
+        _dbg.debug("db_lock leak reset log failed: %s", _le)
+
+
 def watchdog_scan(now: float | None = None) -> list[dict]:
     """单次扫描：对持有超阈值的 owner 打 ERROR + 持锁栈，返回本次上报记录（测试用）。"""
     hold_s = watchdog_hold_s()
@@ -952,6 +1103,12 @@ def watchdog_scan(now: float | None = None) -> list[dict]:
     if hold_s <= 0:  # 0/负数 = 看门狗关闭
         return []
     now = time.perf_counter() if now is None else float(now)
+    try:
+        if leak_auto_reset_enabled():
+            for _info in leaked_lock_snapshot(now):
+                _reset_leaked_lock(_info["lock"], _info)
+    except Exception as _e:  # pragma: no cover - 自愈失败不阻断看门狗
+        _dbg.debug("db_lock leak scan failed: %s", _e)
     hits: list[dict] = []
     for st in snapshot():
         held = now - float(st.get("since") or now)
