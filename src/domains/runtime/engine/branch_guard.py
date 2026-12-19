@@ -755,7 +755,7 @@ def _lease_holder(task_id: str) -> str | None:
     """
     if not task_id:
         return None
-    _lock = _lock_module(quiet=True)  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
+    _lock = _lock_module(quiet=True)  # Issue #3414: canonical src.kernel.lock 收敛点；None → 调用方按 dependency-unavailable 阻断（fail-closed）
     if _lock is None:
         return None
     return f"{task_id}:{_lock._holder}"
@@ -831,7 +831,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
     if not repo_key or not head_branch:
         return {"ok": False, "reason": "invalid_target",
                 "message": "分支租约参数缺失（repo_key/head_branch）"}
-    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
+    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock 收敛点；None → dependency-unavailable 非成功态（fail-closed）
     key = lease_key(repo_key, head_branch)
     if _lock is None:
         res = _blocked_guard_result(
@@ -966,7 +966,7 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
     不向上抛——否则 ``_hook_main`` 的 finally 会把真实拦截的 return 1 顶掉
     （#2028 教训）。
     """
-    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
+    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock 收敛点；None → 直接返回（release 无恢复动作）
     if _lock is None:
         return
     try:
