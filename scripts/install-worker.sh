@@ -518,6 +518,9 @@ pick_python() {
     # Windows py launcher 带 `-3` 参数，不能当可执行文件名传给 `"$PY" -m venv`；
     # 解析成真实解释器路径再返回（路径可能含空格，调用方一律加引号）。
     _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    # 命令替换只去尾部换行、不去 CR：MSYS 下 py -3 输出带 CRLF，尾随 \r 让下面的
+    # 版本门禁以 127 失败并静默回落到 return 1（与 scripts/_guard_env.sh 同口径）。
+    _py_exe="${_py_exe%$'\r'}"
     if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
       echo "$_py_exe"; return 0
     fi
