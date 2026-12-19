@@ -48,8 +48,7 @@ New-Item -ItemType Directory -Force -Path data
 ```
 
 仓库自带一键脚本（自动建 venv、装依赖、复制 `.env`、自检、启动）：
-Windows 用 `.\start.ps1`（完整依赖加 `-Full`，跳过自检加 `-SkipDoctor`）；
-Linux/macOS 的开发启动入口是 `python start_server.py`（`src/api/main:app`，`3000` 端口，带 reload）。
+Windows、Linux 和 macOS 均可运行 `python quickstart.py --foreground`，跳过自检加 `--skip-doctor`。
 
 ## 3.3 配置 `.env`
 

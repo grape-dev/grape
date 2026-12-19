@@ -33,9 +33,8 @@ git clone https://github.com/grape-dev/grape.git
 cd grape
 
 # 一键启动：自动建 venv + 装依赖 + 复制 .env + 自检 + 启动
-.\start.ps1                    # 本地开发（最小依赖、SQLite）
-.\start.ps1 -Full              # 完整依赖（含 OBS/MySQL/飞书）
-.\start.ps1 -SkipDoctor        # 跳过自检，直接启动
+python quickstart.py --foreground
+python quickstart.py --foreground --skip-doctor
 
 # 或手动操作：
 python -m venv .venv

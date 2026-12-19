@@ -33,9 +33,8 @@ git clone https://github.com/grape-dev/grape.git
 cd grape
 
 # One-click setup: venv + deps + .env + preflight check + start
-.\start.ps1                    # Local dev (minimal deps, SQLite)
-.\start.ps1 -Full              # Full deps (OBS/MySQL/Feishu)
-.\start.ps1 -SkipDoctor        # Skip preflight, just start
+python quickstart.py --foreground
+python quickstart.py --foreground --skip-doctor
 
 # or manually:
 python -m venv .venv

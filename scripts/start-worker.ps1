@@ -6,7 +6,12 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WorkerDir = $env:GRAPE_WORKER_DIR
-if (-not $WorkerDir) { $WorkerDir = $ScriptDir }
+if (-not $WorkerDir) {
+    $WorkerDir = $ScriptDir
+    if (Test-Path -LiteralPath (Join-Path $ScriptDir "..\quickstart.py")) {
+        $WorkerDir = Split-Path -Parent $ScriptDir
+    }
+}
 $Python = $env:GRAPE_PYTHON
 if (-not $Python) { $Python = Join-Path $WorkerDir ".venv\Scripts\python.exe" }
 $MaxRestarts = 10
