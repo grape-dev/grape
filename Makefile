@@ -20,7 +20,7 @@ TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -65,6 +65,9 @@ test-js: ## Run the node test suite (tests/js/**) — 此前无执行入口（�
 
 test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
+
+test-runtime-baseline: ## tests/runtime 基线已知失败（quarantine）判定：只对新增/滞留条目判红（Issue #5177）
+	$(TEST_PYTHON) scripts/run_runtime_tests.py tests/runtime
 
 run: ## Start the API server (dev mode)
 	$(PYTHON) start_server.py
