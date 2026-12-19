@@ -169,6 +169,8 @@ _RUNTIME_COLS = (
     "credential_uid",
     # Issue #5326：引擎级「是否参与广播」开关（1=参与，默认开）。补在队尾，既有下标不位移。
     "broadcast_enabled",
+    # Issue #7586：列表派生 install_state 的缺失原因（engine_health_ok 拒绝同源）。
+    "backend_reason",
 )
 
 RUNTIME_COL_INDEX = {name: idx for idx, name in enumerate(_RUNTIME_COLS)}
@@ -9499,6 +9501,20 @@ def instance_name(engine_type: str, device_name: str, credential_id) -> str:
     from src.domains.runtime.engine.instances import instance_name as _impl
 
     return _impl(engine_type, device_name, credential_id)
+
+
+def derive_install_state(installed) -> str:
+    """列表侧的安装态派生（``installed`` / ``missing``），与 ``engine_health_ok`` 同尺。
+
+    只有显式 0 才是未安装：NULL（旧库/缺列）视同已安装，免得列表把「未知」报成
+    「未安装」而调度侧仍可认领。
+    """
+    if installed is None:
+        return "installed"
+    try:
+        return "missing" if not int(installed) else "installed"
+    except (TypeError, ValueError):
+        return "installed"
 
 
 def resolve_instance_id(engine_name: str, scope: str | None = None) -> int | None:

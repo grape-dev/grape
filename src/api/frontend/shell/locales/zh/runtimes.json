@@ -77,6 +77,7 @@
     "scope_short": "级别",
     "owner": "归属",
     "installed": "已安装",
+    "not_installed": "未安装",
     "yes": "是",
     "no": "否",
     "role_tags": "角色标签",

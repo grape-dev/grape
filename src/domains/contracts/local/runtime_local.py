@@ -104,20 +104,30 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def get_runtimes(self) -> list:
-        """A 引擎列表——返回 agent_runtimes 行列表。"""
+        """A 引擎列表——返回 agent_runtimes 行列表。
+
+        Issue #7586：每行派生 ``install_state``（installed/missing）与 ``reason``
+        （backend_reason，未安装时即缺失原因），列表侧据后者标注「未安装」；
+        派生只读行内事实列，不再各自查库复制判定。
+        """
         with self._lock:
             c = self._db.cursor()
             c.execute(
                 f"SELECT id, credential_id, name, display_name, provider, "
                 f"installed, cli_path, version, healthy, status, "
-                f"last_seen_at, scope, owner_id "
+                f"last_seen_at, scope, owner_id, backend_reason "
                 f"FROM {self._t('agent_runtimes')} ORDER BY id"
             )
             rows = c.fetchall()
             if not rows:
                 return []
             cols = [d[0] for d in c.description] if c.description else []
-            return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
+            out = [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
+            from src.domains.runtime.public import derive_install_state
+            for row in out:
+                row["install_state"] = derive_install_state(row.get("installed"))
+                row["reason"] = row.get("backend_reason") or ""
+            return out
 
     def get_issue_state(self, repo_key: str, issue_number: int) -> dict:
         """A Issue 阶段状态——返回 issue_state 当前行。"""

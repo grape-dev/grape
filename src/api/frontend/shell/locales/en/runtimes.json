@@ -77,6 +77,7 @@
     "scope_short": "Level",
     "owner": "Owner",
     "installed": "Installed",
+    "not_installed": "Not installed",
     "yes": "Yes",
     "no": "No",
     "role_tags": "Role Tags",

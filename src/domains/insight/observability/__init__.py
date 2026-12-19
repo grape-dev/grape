@@ -971,6 +971,64 @@ RUNTIME_TAGS_PROBE_FAILURES = Counter(
     registry=registry,
 )
 
+
+# Issue #7586：引擎后端探活失败计数（服务端 observe_capability 归因出口）。
+# reason 与 classify_probe_failure_reason 同源：cli_missing 为终态（CLI 永久缺失），
+# 其余（enospc/edquot/disk_io_error/other）为瞬时/环境类——面板与告警按该标签分列，
+# 终态不计入抖动率。host 取 agent_runtimes.host_name（缺 CLI 的 worker 所在机器），
+# 读不到时才回退观测服务端 hostname。
+ENGINE_PROBE_FAILURES_METRIC = "grape_engine_probe_failure_total"
+
+ENGINE_PROBE_REASONS = ("cli_missing", "enospc", "edquot", "disk_io_error", "other")
+
+ENGINE_PROBE_FAILURES = Counter(
+    ENGINE_PROBE_FAILURES_METRIC,
+    "Runtime backend capability probe failures classified by terminal/transient reason: "
+    "cli_missing = engine CLI permanently absent (terminal), others are transient.",
+    ["host", "reason"],
+    registry=registry,
+)
+
+
+def record_engine_probe_failure(reason: str = "other", host: str | None = None) -> None:
+    """记录一次引擎探活失败（reason 归一，未知桶按 other 计数，不丢数）。
+
+    ``host`` 传被观测 runtime 的 host_name（定位缺 CLI 的 worker）；缺省回退
+    观测服务端 hostname，仅为旧调用方保留。
+    """
+    r = (reason or "").strip().lower()
+    if r not in ENGINE_PROBE_REASONS:
+        r = "other"
+    h = (str(host or "").strip()[:120]) or _metric_host()
+    ENGINE_PROBE_FAILURES.labels(host=h, reason=r).inc()
+
+
+def _metric_host() -> str:
+    import socket
+    try:
+        return (socket.gethostname() or "").strip()[:120] or "unknown"
+    except Exception:
+        return "unknown"
+
+
+# Issue #7586：远端 installed=0 的认领拒绝（shadow）计数。判定由 runtime.health.engine_health_ok
+# 单点给出，此处只承接指标出口：拒绝路径此前只有进程内计数器，/metrics 上看不到，
+# 上线观察期无法判断远端 installed 判定是否误伤正常引擎。
+ENGINE_INSTALL_DENIED_METRIC = "grape_engine_install_denied_total"
+
+ENGINE_INSTALL_DENIED = Counter(
+    ENGINE_INSTALL_DENIED_METRIC,
+    "Engine claim denials because the remote runtime reports installed=0 "
+    "(shadow counter for the installed gate).",
+    registry=registry,
+)
+
+
+def record_engine_install_denied() -> None:
+    """记录一次远端 installed=0 认领拒绝。"""
+    ENGINE_INSTALL_DENIED.inc()
+
+
 # Issue #3772：no_progress 无进展检测扫描失败计数。
 # 扫描入口异常此前仅一条 WARNING 后 return 0（本轮不检测），生产上看不出检测停摆。
 # 由 runtime scheduler 记录，deploy/alerts.yml GrapeNoProgressScanFailing 规则消费。

@@ -84,12 +84,28 @@ def derive_local_runtime_health(installed: bool, healthy: bool) -> str:
     return "online" if (installed and healthy) else "offline"
 
 
+# Issue #7586 shadow 指标：远端分支新增 installed 拒绝的观测计数。命中正常引擎
+# （误伤）时以此观测一个发布周期再定去留（Spec Risks 表 mitigations）；出口是
+# insight 域的 /metrics Counter，指标不可用不影响认领判定。
+def _record_install_denied() -> None:
+    try:
+        from src.domains.insight.observability import record_engine_install_denied
+        record_engine_install_denied()
+    except Exception:  # noqa: BLE001 - 指标出口降级不阻断认领判定
+        pass
+
+
 def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
                      stale_seconds: int | None = None) -> bool:
     _stale = stale_seconds if stale_seconds is not None else _STALE_SECONDS
     if not (credential_id or 0):
         _installed = installed if installed is not None else 1
         return derive_local_runtime_health(bool(_installed), bool(healthy)) == "online"
+    # Issue #7586：远端分支与本地分支同尺——installed=0（CLI 缺失/未安装）即不可达。
+    # None 视同已安装（旧库/缺列 fail-open，不因列缺失判死）。
+    if installed is not None and not int(installed or 0):
+        _record_install_denied()
+        return False
     if (status or "") not in ("online", "active"):
         return False
     if (healthy if healthy is not None else 0) != 1:

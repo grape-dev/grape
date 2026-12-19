@@ -51,7 +51,8 @@ def rt_db(tmp_path, monkeypatch):
         CREATE TABLE agent_runtimes (
             id INTEGER PRIMARY KEY, credential_id INTEGER, name TEXT,
             engine_uid TEXT, status TEXT DEFAULT 'offline', last_seen_at TEXT,
-            busy_slots INTEGER DEFAULT 0, scene_tags TEXT, runtime_info TEXT,
+            busy_slots INTEGER DEFAULT 0, installed INTEGER DEFAULT 1,
+            scene_tags TEXT, runtime_info TEXT,
             role_tags TEXT, tags_user_set INTEGER DEFAULT 0
         );
         CREATE TABLE agent_tasks (

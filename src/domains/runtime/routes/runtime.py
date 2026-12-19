@@ -1318,7 +1318,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _cap0_reason = str(_cap0.get("reason") or "backend CLI not found / engine not installed")
                 _cap0_checked = str(_cap0.get("checked_at") or datetime.now(timezone.utc).isoformat())
                 _row0 = c.execute(
-                    "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name)=? "
+                    "SELECT id, last_seen_at FROM agent_runtimes "
+                    "WHERE credential_id=? AND lower(name)=? "
                     "ORDER BY id DESC LIMIT 1", (credential_id, name)).fetchone()
                 if _row0:
                     _rid0 = _row0[0]
@@ -1331,6 +1332,12 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c.execute("UPDATE agent_runtimes SET installed=0, healthy=0, "
                               "backend_status=?, backend_reason=?, backend_checked_at=? "
                               "WHERE id=?", (_cap0_status, _cap0_reason, _cap0_checked, _rid0))
+                    # Issue #7586：写入侧单点派生——status/health 只经 apply_runtime_state
+                    # 落（installed=false → offline），不在此复制健康派生逻辑。
+                    # last_seen_at 沿用行内既有心跳时间：置空会被 _detach_dead_engine_bindings
+                    # 当「从未心跳」的僵尸立即解绑并软归档，抹掉仍在周期注册的 worker 的真实心跳。
+                    from src.domains.runtime.engine.health import apply_runtime_state as _ars_reg
+                    _ars_reg(c, _rid0, "offline", _row0[1] or "")
                 else:
                     # 无存量行 = 从未成功注册过，不可能被认领；不告警避免每轮注册刷屏。
                     log.debug(
@@ -1781,7 +1788,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
-            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id IN ({ph}) AND credential_id=?",
+            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? "
+                      f"WHERE id IN ({ph}) AND credential_id=? AND COALESCE(installed,1)!=0",
                       [now] + body.runtime_ids + [credential_id])
             # worker 上报的引擎探测结果写入 DB（probe_* 列已由 db_setup.py 自动迁移添加）
             # Issue #490：按 last_probe 幂等去重——同一观测（相同 last_probe）重放只刷新状态，
@@ -1835,14 +1843,31 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # probe_status 联动 healthy：ok→升级（纠正 --version 误判），fail→降级（实际不能干活）
                     # skip/pending/refused 不动 healthy，保留 --version 的结果
                     if _pstatus == "ok":
+                        # Issue #7586：installed=false 的引擎探活 ok 不得复活 healthy——
+                        # 复活前置已安装；installed=false 行经 apply_runtime_state 单点
+                        # 派生 status/health=offline，不在此直写健康状态。
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
                             "probe_error=?, probe_reason=?, "
-                            "probe_fail_count=0, probe_spawn_fail_count=0, healthy=1 "
+                            "probe_fail_count=0, probe_spawn_fail_count=0, "
+                            "healthy=CASE WHEN COALESCE(installed,1)=0 THEN healthy ELSE 1 END "
                             "WHERE name=? AND credential_id=?",
                             (_pstatus, _platency, _plast, _perror, _preason,
                              _pname, credential_id)
                         )
+                        if _prid:
+                            try:
+                                _hb_inst = c.execute(
+                                    "SELECT installed FROM agent_runtimes WHERE id=?",
+                                    (_prid,)).fetchone()
+                                if _hb_inst and _hb_inst[0] is not None \
+                                        and int(_hb_inst[0]) == 0:
+                                    from src.domains.runtime.engine.health import (
+                                        apply_runtime_state as _ars_hb)
+                                    _ars_hb(c, _prid, "offline", _plast or now)
+                            except Exception as _ars_e:
+                                log.warning(f"runtime probe ok installed derive failed "
+                                            f"(runtime={_prid}): {_ars_e}")
                         # Issue #2133：连续 ok 计数 + 达 M 次且此前有告警/降级/解绑事实 → 自动加回场景 + 对账
                         if _prid:
                             try:

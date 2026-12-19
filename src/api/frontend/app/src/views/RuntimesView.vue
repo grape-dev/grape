@@ -303,7 +303,7 @@
               </div>
               <div class="rtv-kv">
                 <span class="rtv-k">{{ t('label.installed') }}</span>
-                {{ rt.installed ? t('label.yes') : t('label.no') }}
+                {{ installStateText(rt) }}
               </div>
               <div class="rtv-kv">
                 <span class="rtv-k">健康分</span> <span v-html="healthScoreHtml(rt)"></span>
@@ -572,7 +572,7 @@
           </div>
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 70px">{{ t('label.installed') }}</span>
-            {{ engineDetail.installed ? t('label.yes') : t('label.no') }}
+            {{ installStateText(engineDetail) }}
           </div>
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 70px">健康分</span>
@@ -3068,6 +3068,15 @@ function saveEngineTags(rt) {
 function isBroadcastEnabled(rt) {
   if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
   return Number(rt.broadcast_enabled) !== 0
+}
+// Issue #7586：安装态按后端派生的 install_state 显示（旧后端无该字段时退回 installed 布尔），
+// 未安装时把引擎自身报的缺失原因一并标出，省得运维只看到「否」还要去翻注册日志。
+function installStateText(rt) {
+  if (!rt) return t('label.no')
+  if (rt.install_state === 'missing') {
+    return rt.reason ? t('label.not_installed') + ' · ' + rt.reason : t('label.not_installed')
+  }
+  return rt.installed ? t('label.yes') : t('label.no')
 }
 function toggleBroadcast(rt, ev) {
   if (!canEditTags(rt)) {
