@@ -26,6 +26,7 @@ inode** 的 fd → 任何读写报 ``disk I/O error``，接口持续 500，且�
 """
 from __future__ import annotations
 
+from functools import singledispatch
 import os
 import sqlite3
 import threading
@@ -72,11 +73,9 @@ def is_stale_error(exc: BaseException) -> bool:
     return any(m in msg for m in _STALE_MARKERS)
 
 
+@singledispatch
 def is_sqlite_conn(conn: Any) -> bool:
-    from src.kernel.session_manager import _LazyDB
-
-    if isinstance(conn, _LazyDB):
-        conn = conn.raw
+    """迁移 SQL 取决于底层数据库，连接代理需注册对应的判别方式。"""
     return isinstance(conn, (sqlite3.Connection, SelfHealingSQLiteDB))
 
 
