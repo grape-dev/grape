@@ -400,6 +400,8 @@
       :open="showCreate"
       :title="t('create.title')"
       :close-on-mask="false"
+      closable
+      :close-label="ct('common.close')"
       size="lg"
       @close="closeCreate"
     >
@@ -3621,11 +3623,20 @@ if (props.initialCreate && !props.initialDetailId) {
   border-radius: 14px;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
-  padding: 10px 24px;
+  padding: 7px 16px 7px 24px;
   border-bottom-color: #ececee;
   color: #1d1d1f;
   font-size: 15px;
   font-weight: 700;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__close {
+  color: #6e6e73;
+  border-color: #e3e3e7;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__close:hover {
+  color: #1d1d1f;
+  border-color: #b6b6bd;
+  background: #f5f5f7;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
   padding: 10px 24px;
@@ -3771,7 +3782,7 @@ if (props.initialCreate && !props.initialDetailId) {
     max-height: calc(100vh - 32px);
   }
   .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
-    padding: 10px 16px;
+    padding: 7px 12px 7px 16px;
   }
   .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
     padding: 10px 16px;

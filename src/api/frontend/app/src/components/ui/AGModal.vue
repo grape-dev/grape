@@ -7,7 +7,30 @@
         @click.self="closeOnMask && $emit('close')"
       >
         <div :class="['a-modal', { 'a-modal--lg': size === 'lg' }]" role="dialog" aria-modal="true">
-          <div v-if="title" class="a-modal__title">{{ title }}</div>
+          <div
+            v-if="title || closable"
+            :class="['a-modal__title', { 'a-modal__title--closable': closable }]"
+          >
+            <span v-if="closable" class="a-modal__title-text">{{ title }}</span>
+            <template v-else>{{ title }}</template>
+            <button
+              v-if="closable"
+              type="button"
+              class="a-modal__close"
+              :aria-label="closeLabel"
+              :title="closeLabel"
+              @click="$emit('close')"
+            >
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path
+                  d="M3.2 3.2L10.8 10.8M10.8 3.2L3.2 10.8"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
           <div class="a-modal__body">
             <slot />
           </div>
@@ -27,6 +50,8 @@ defineProps({
   // 点遮罩是否关闭：表单型弹窗（如创建组织）关掉它，避免误点丢失已填内容，
   // 只允许显式「取消 / X」关闭。默认保持既有行为。
   closeOnMask: { type: Boolean, default: true },
+  closable: { type: Boolean, default: false },
+  closeLabel: { type: String, default: '关闭' },
   // 尺寸：md 为默认玻璃卡片；lg 为整页式表单弹窗（标题栏 / 滚动内容区 / 按钮栏三段式，
   // 实白底、去毛玻璃），由 .a-modal--lg 一组样式承担，默认值对既有调用方零影响。
   size: { type: String, default: 'md' },
@@ -69,6 +94,38 @@ defineEmits(['close'])
      调用方的 :deep(.a-modal__title) 选择器命中不了。 */
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.a-modal__title--closable {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.a-modal__title-text {
+  min-width: 0;
+}
+.a-modal__close {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--b, #e3e6ee);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t3, #7c8698);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.a-modal__close:hover {
+  color: var(--t, #101724);
+  border-color: var(--a, #3168e0);
+}
+.a-modal__close:focus-visible {
+  outline: 2px solid var(--a, #3168e0);
+  outline-offset: 2px;
 }
 .a-modal__body {
   font-size: var(--f-body);
