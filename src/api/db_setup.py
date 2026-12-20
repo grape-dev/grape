@@ -4756,9 +4756,6 @@ from src.domains.mgmt.migrations.verification_hash_width import (  # noqa: E402
 from src.domains.mgmt.migrations.scene_detect_jobs import (  # noqa: E402
     create_scene_detect_jobs_table as _fn_scene_detect_jobs,
 )
-from src.domains.mgmt.migrations.webhook_rotation_jobs import (  # noqa: E402
-    create_webhook_rotation_jobs_table as _fn_webhook_rotation_jobs,
-)
 
 register_migration(
     version="202611190102",
@@ -4773,14 +4770,6 @@ register_migration(
     name="scene-custom-env-detect-jobs",
     kind="safe",
     fn=_fn_scene_detect_jobs,
-    domains=("mgmt",),
-)
-
-register_migration(
-    version="202612200001",
-    name="webhook-rotation-jobs",
-    kind="safe",
-    fn=_fn_webhook_rotation_jobs,
     domains=("mgmt",),
 )
 

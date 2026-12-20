@@ -15,15 +15,14 @@
 依赖：需要一枚对目标仓有 hooks 管理权限的 token。路径 A 取全局 bot token；
 bot token 过期/无效时本函数只报 ``no_token``/``api_error``，不改任何数据。
 
-运行方式：由 15min 的 webhook alignment 调度器自动调用
+运行方式：由独立定时任务 ``start_webhook_rotation_scheduler()``（15min）自动调用
 ``run_webhook_rotation_auto_cycle()``，按平台游标每轮处理一小批并自动推进；
-同时保留管理端异步任务接口作为人工应急处置/分批放量入口。
+无人工提交入口。
 """
 from __future__ import annotations
 
 import contextvars
 import os
-import threading
 import time
 import uuid
 
@@ -35,8 +34,6 @@ _BATCH_CONTEXT: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "webhook_secret_rotation_batch_ctx", default=None)
 
 
-def _now() -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _log_upstream(method: str, url: str, status, started: float, *, ok: bool = True) -> None:
@@ -794,7 +791,35 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
     return stats
 
 
-# ===== 自动定时任务入口（无人工；由 webhook alignment 15min 调度器驱动）=====
+class RotationLockLost(RuntimeError):
+    """轮换分布式锁续期失败/丢失，必须中止剩余批次避免与他实例并发改上游。"""
+
+
+def _rotation_cursor_meta_key(provider: str, dry_run: bool) -> str:
+    mode = "dry" if dry_run else "apply"
+    return f"webhook_rotation_cursor:{(provider or '')[:64]}:{mode}"
+
+
+def _load_rotation_cursor(provider: str, dry_run: bool) -> str:
+    """读取该平台该模式上一轮留下的游标；失败按从头扫描处理。"""
+    try:
+        from src.domains.mgmt.user.db import get_meta_value
+        return str(get_meta_value(_rotation_cursor_meta_key(provider, dry_run)) or "")[:256]
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: load cursor failed ({provider}): {e}")
+        return ""
+
+
+def _persist_rotation_cursor(provider: str, dry_run: bool, next_cursor: str) -> None:
+    """任务完成后持久化下一轮游标；写失败只告警，不影响本轮结果。"""
+    try:
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value(_rotation_cursor_meta_key(provider, dry_run), str(next_cursor or "")[:256])
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: persist cursor failed ({provider}): {e}")
+
+
+# ===== 自动定时任务入口（独立 15min scheduler，无人工提交入口）=====
 
 AUTO_ROTATION_PROVIDERS = ("gitcode", "gitee")
 AUTO_ROTATION_BATCH_DEFAULT = 20
@@ -930,349 +955,75 @@ def run_webhook_rotation_auto_cycle(*, providers=None, limit: int | None = None,
     return summary
 
 
-# ===== 异步任务入口（管理台 POST 立即返回 job id，避免同步请求超时/重复点击）=====
-
-_ROTATION_JOBS: dict[str, dict] = {}
-_ROTATION_JOBS_LOCK = threading.Lock()
-_ROTATION_JOBS_LIMIT = 100
-_ROTATION_ACTIVE_JOB = ""
-_ROTATION_JOBS_TTL_SECONDS = 7 * 24 * 3600
 #: 服务端单次轮换上限：limit=0 不再无限制（预取/上游调用随仓数线性增长）
 MAX_ROTATION_BATCH = 200
 #: 跨实例分布式锁 TTL（秒）；任务每仓进度回调续期，异常退出由 TTL 兜底回收
 ROTATION_LOCK_TTL = 7200
+#: 自动定时任务周期/首次延迟（秒）
+AUTO_ROTATION_INTERVAL_SEC = 900
+_AUTO_INITIAL_DELAY_SEC = 20
+_BG_TASKS: set = set()
 
 
 def _rotation_lock_key(provider: str) -> str:
     return f"webhook-secret-rotation:{(provider or '')[:64]}"
 
 
-class RotationJobConflict(RuntimeError):
-    """已有轮换任务在运行（本地单飞或跨实例分布式锁持有中）。"""
-
-    def __init__(self, active_job_id: str, status: str = "running"):
-        self.active_job_id = active_job_id
-        self.status = status
-        super().__init__(f"webhook rotation job already active: {active_job_id} ({status})")
-
-
-class RotationLockLost(RuntimeError):
-    """轮换分布式锁续期失败/丢失，必须中止剩余批次避免与他实例并发改上游。"""
-
-
-def _job_db():
-    from src.kernel.session_manager import db, db_lock
-    return db, db_lock
+def _auto_interval() -> float:
+    raw = str(os.environ.get("WEBHOOK_ROTATION_INTERVAL", "") or "").strip()
+    if not raw:
+        return float(AUTO_ROTATION_INTERVAL_SEC)
+    try:
+        val = float(raw)
+        if val >= 60:
+            return val
+    except (TypeError, ValueError):
+        pass
+    log.warning(f"WEBHOOK_ROTATION_INTERVAL invalid {raw!r}; using {AUTO_ROTATION_INTERVAL_SEC}s")
+    return float(AUTO_ROTATION_INTERVAL_SEC)
 
 
-def _ensure_job_table(cur) -> None:
-    from src.domains.mgmt.webhook_rotation_jobs_schema import (
-        ensure_webhook_rotation_jobs_table,
-    )
-    ensure_webhook_rotation_jobs_table(cur)
-
-
-def _job_row_to_dict(row) -> dict:
-    """把持久层行映射成 GET 返回的 job 描述。"""
-    result = None
-    if len(row) > 10 and row[10]:
+async def _webhook_rotation_auto_worker(interval: float = AUTO_ROTATION_INTERVAL_SEC):
+    import asyncio as _asyncio
+    await _asyncio.sleep(_AUTO_INITIAL_DELAY_SEC)
+    while True:
         try:
-            import json as _json
-            result = _json.loads(row[10])
-        except Exception:  # noqa: BLE001 - 损坏结果按空处理，不影响状态查询
-            result = None
-    return {
-        "job_id": row[0], "status": row[1], "created_at": row[2] or "",
-        "started_at": row[3] or "", "finished_at": row[4] or "",
-        "dry_run": bool(row[5]), "provider": row[6] or "",
-        "limit": int(row[7] or 0), "force": bool(row[8]),
-        "operator_id": row[9] or "", "result": result, "error": row[11] or "",
-    }
+            summary = await _asyncio.to_thread(run_webhook_rotation_auto_cycle)
+            if summary.get("enabled"):
+                log.info(f"webhook rotation scheduler cycle: {summary.get('providers')}")
+        except _asyncio.CancelledError:
+            log.info("webhook rotation scheduler cancelled")
+            raise
+        except Exception as e:  # noqa: BLE001 - 单轮失败不终止调度
+            log.warning(f"webhook rotation scheduler error: {e}")
+        await _asyncio.sleep(interval)
 
 
-def _db_insert_job(job: dict) -> bool:
-    """落库（多 worker 共享 GET/跨重启查询）；失败返回 False 走进程内兜底。"""
-    import json as _json
+def start_webhook_rotation_scheduler(interval: float | None = None):
+    """启动存量 webhook password 自动轮换定时任务（默认 15min）。
+
+    仅由 ``server_tasks.start_mgmt_tasks`` 登记一次，停止见
+    ``stop_webhook_rotation_scheduler``；无运行中的事件循环时只告警不抛错。
+    """
+    import asyncio as _asyncio
     try:
-        db, lock = _job_db()
-        with lock:
-            c = db.cursor()
-            _ensure_job_table(c)
-            cutoff = time.strftime(
-                "%Y-%m-%d %H:%M:%S",
-                time.localtime(time.time() - _ROTATION_JOBS_TTL_SECONDS))
-            # 驱逐只针对终态任务，绝不删除 running/queued
-            c.execute(
-                "DELETE FROM grape_t_webhook_rotation_jobs "
-                "WHERE status IN ('completed','failed') AND created_at < ?",
-                (cutoff,))
-            c.execute(
-                "INSERT INTO grape_t_webhook_rotation_jobs "
-                "(job_id, status, created_at, started_at, finished_at, dry_run, provider, "
-                "batch_limit, force_flag, operator_id, result_json, error) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job["job_id"], job.get("status") or "queued",
-                 job.get("created_at") or "", job.get("started_at") or "",
-                 job.get("finished_at") or "", 1 if job.get("dry_run") else 0,
-                 job.get("provider") or "", int(job.get("limit") or 0),
-                 1 if job.get("force") else 0, str(job.get("operator_id") or ""),
-                 _json.dumps(job.get("result"), ensure_ascii=False)
-                 if job.get("result") is not None else None,
-                 job.get("error") or ""))
-            db.commit()
-        return True
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook secret rotation: persist job failed "
-                    f"({job.get('job_id')}): {type(e).__name__}: {e}")
-        return False
-
-
-def _db_update_job(job: dict) -> None:
-    import json as _json
-    try:
-        db, lock = _job_db()
-        with lock:
-            c = db.cursor()
-            _ensure_job_table(c)
-            c.execute(
-                "UPDATE grape_t_webhook_rotation_jobs SET status=?, started_at=?, "
-                "finished_at=?, result_json=?, error=? WHERE job_id=?",
-                (job.get("status") or "", job.get("started_at") or "",
-                 job.get("finished_at") or "",
-                 _json.dumps(job.get("result"), ensure_ascii=False)
-                 if job.get("result") is not None else None,
-                 job.get("error") or "", job["job_id"]))
-            db.commit()
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook secret rotation: update job failed "
-                    f"({job.get('job_id')}): {type(e).__name__}: {e}")
-
-
-def _db_load_job(job_id: str) -> dict | None:
-    try:
-        db, lock = _job_db()
-        with lock:
-            c = db.cursor()
-            _ensure_job_table(c)
-            row = c.execute(
-                "SELECT job_id, status, created_at, started_at, finished_at, dry_run, "
-                "provider, batch_limit, force_flag, operator_id, result_json, error "
-                "FROM grape_t_webhook_rotation_jobs WHERE job_id=?",
-                (str(job_id or ""),)).fetchone()
-            db.commit()
-        return _job_row_to_dict(row) if row else None
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook secret rotation: load job failed ({job_id}): "
-                    f"{type(e).__name__}: {e}")
+        loop = _asyncio.get_running_loop()
+    except RuntimeError:
+        log.warning("webhook rotation scheduler: no running event loop, skipped")
         return None
+    _interval = float(interval) if interval is not None else _auto_interval()
+    t = loop.create_task(_webhook_rotation_auto_worker(_interval), name="webhook-rotation-auto")
+    _BG_TASKS.add(t)
+    t.add_done_callback(_BG_TASKS.discard)
+    log.info(f"Webhook rotation scheduler started (interval={_interval}s)")
+    return t
 
 
-def _job_snapshot(job: dict) -> dict:
-    out = {k: job.get(k) for k in (
-        "job_id", "status", "created_at", "started_at", "finished_at",
-        "dry_run", "provider", "limit", "force", "cursor", "result", "error")}
-    return out
-
-
-def _trim_job_memory_locked() -> None:
-    """仅淘汰终态任务；running/queued 永不驱逐（调用方需持 _ROTATION_JOBS_LOCK）。"""
-    while len(_ROTATION_JOBS) >= _ROTATION_JOBS_LIMIT:
-        oldest = next((jid for jid, j in _ROTATION_JOBS.items()
-                       if jid != _ROTATION_ACTIVE_JOB
-                       and j.get("status") in ("completed", "failed")), "")
-        if not oldest:
-            break
-        _ROTATION_JOBS.pop(oldest, None)
-
-
-def _rotation_cursor_meta_key(provider: str, dry_run: bool) -> str:
-    mode = "dry" if dry_run else "apply"
-    return f"webhook_rotation_cursor:{(provider or '')[:64]}:{mode}"
-
-
-def _load_rotation_cursor(provider: str, dry_run: bool) -> str:
-    """读取该平台该模式上一轮留下的游标；失败按从头扫描处理。"""
-    try:
-        from src.domains.mgmt.user.db import get_meta_value
-        return str(get_meta_value(_rotation_cursor_meta_key(provider, dry_run)) or "")[:256]
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook secret rotation: load cursor failed ({provider}): {e}")
-        return ""
-
-
-def _persist_rotation_cursor(provider: str, dry_run: bool, next_cursor: str) -> None:
-    """任务完成后持久化下一轮游标；写失败只告警，不影响本轮结果。"""
-    try:
-        from src.domains.mgmt.user.db import set_meta_value
-        set_meta_value(_rotation_cursor_meta_key(provider, dry_run), str(next_cursor or "")[:256])
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook secret rotation: persist cursor failed ({provider}): {e}")
-
-
-def submit_rotation_job(*, dry_run: bool = True, provider: str = "gitcode",
-                        limit: int = 20, force: bool = False,
-                        cursor: str = "",
-                        operator_id: "str | int" = 0) -> dict:
-    """提交后台轮换任务，立即返回 job 描述（status=queued）。"""
-    job_id = uuid.uuid4().hex
-    job = {
-        "job_id": job_id, "status": "queued", "created_at": _now(),
-        "started_at": "", "finished_at": "", "dry_run": bool(dry_run),
-        "provider": provider, "limit": int(limit), "force": bool(force),
-        "cursor": str(cursor or "")[:256],
-        "operator_id": str(operator_id or ""),
-        "result": None, "error": "",
-    }
-    global _ROTATION_ACTIVE_JOB
-    with _ROTATION_JOBS_LOCK:
-        active = _ROTATION_JOBS.get(_ROTATION_ACTIVE_JOB) if _ROTATION_ACTIVE_JOB else None
-        if active is not None:
-            raise RotationJobConflict(active["job_id"], str(active.get("status") or "running"))
-        _trim_job_memory_locked()
-        # 占位与 active job 必须在同一次加锁内完成，避免并发提交读到空槽
-        _ROTATION_JOBS[job_id] = job
-        _ROTATION_ACTIVE_JOB = job_id
-
-    lock_key = _rotation_lock_key(provider)
-    holder = f"webhook-rotation:{job_id}"
-    acquired = False
-    try:
-        from src.kernel.lock import acquire_lock
-
-        try:
-            acquired = bool(acquire_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
-        except Exception as e:  # noqa: BLE001 - 锁不可判定时 fail-closed，拒绝新任务
-            log.warning(f"webhook secret rotation: distributed lock check failed: "
-                        f"{type(e).__name__}: {e}")
-            acquired = False
-        if not acquired:
-            raise RotationJobConflict("", "locked_elsewhere")
-        job["_lock_key"] = lock_key
-        job["_lock_holder"] = holder
-        _db_insert_job(job)
-        t = threading.Thread(target=_run_rotation_job, args=(job_id, operator_id),
-                             daemon=True, name=f"webhook-rotation-{job_id[:8]}")
-        t.start()
-    except Exception:
-        with _ROTATION_JOBS_LOCK:
-            if _ROTATION_ACTIVE_JOB == job_id:
-                _ROTATION_ACTIVE_JOB = ""
-            _ROTATION_JOBS.pop(job_id, None)
-        if acquired:
-            try:
-                from src.kernel.lock import release_lock
-                release_lock(lock_key, holder=holder)
-            except Exception:  # noqa: BLE001
-                pass
-        raise
-    return _job_snapshot(job)
-
-
-def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
-    global _ROTATION_ACTIVE_JOB
-    with _ROTATION_JOBS_LOCK:
-        job = _ROTATION_JOBS.get(job_id)
-    if not job:
-        job = _db_load_job(job_id)
-        if job:
-            with _ROTATION_JOBS_LOCK:
-                _ROTATION_JOBS[job_id] = job
-    if not job:
-        # 任务记录已被驱逐/丢失：留日志与失败审计，不静默返回
-        log.error(f"webhook secret rotation: job vanished before start ({job_id})")
-        try:
-            from src.domains.mgmt.auth.audit import log_audit
-            log_audit("admin_webhook_secret_rotation", operator_id=operator_id, detail={
-                "phase": "failed", "job_id": job_id, "reason": "job_missing"})
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"webhook secret rotation: audit missing failed ({job_id}): {e}")
-        with _ROTATION_JOBS_LOCK:
-            if _ROTATION_ACTIVE_JOB == job_id:
-                _ROTATION_ACTIVE_JOB = ""
-        return
-    with _ROTATION_JOBS_LOCK:
-        _provider = job.get("provider") or ""
-        _dry_run = bool(job.get("dry_run"))
-        _cursor = str(job.get("cursor") or "")[:256]
-    # CS7-02：游标读库（get_meta_value）不得在 _ROTATION_JOBS_LOCK 内执行
-    if not _cursor:
-        _cursor = _load_rotation_cursor(_provider, _dry_run)
-    with _ROTATION_JOBS_LOCK:
-        job["status"] = "running"
-        job["started_at"] = _now()
-        params = {k: job[k] for k in ("dry_run", "provider", "limit", "force")}
-        params["last_key"] = _cursor
-        lock_key = job.get("_lock_key") or _rotation_lock_key(job.get("provider") or "")
-        lock_holder = job.get("_lock_holder") or f"webhook-rotation:{job_id}"
-    _db_update_job(job)
-
-    def _renew():
-        if not lock_key or not lock_holder:
-            return True
-        from src.kernel.lock import renew_lock
-        try:
-            ok = bool(renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=lock_holder))
-        except Exception as e:  # noqa: BLE001 - 锁续期异常按丢失处理，fail-closed
-            log.warning(f"webhook secret rotation: lock renew failed ({job_id}): "
-                        f"{type(e).__name__}: {e}")
-            raise RotationLockLost(f"lock renew failed: {type(e).__name__}: {e}") from e
-        if not ok:
-            log.warning(f"webhook secret rotation: lock renew returned false ({job_id})")
-            raise RotationLockLost("lock renew returned false")
-        return True
-    try:
-        result = rotate_all_repo_webhook_secrets(**params, on_progress=_renew)
-        _persist_rotation_cursor(params["provider"], bool(params["dry_run"]),
-                                 str(result.get("next_cursor") or ""))
-        with _ROTATION_JOBS_LOCK:
-            job["result"] = result
-            job["status"] = "completed"
-            job["finished_at"] = _now()
-        _db_update_job(job)
-        try:
-            from src.domains.mgmt.auth.audit import log_audit
-
-            log_audit("admin_webhook_secret_rotation", operator_id=operator_id, detail={
-                "phase": "completed", "job_id": job_id,
-                "dry_run": params["dry_run"], "provider": params["provider"],
-                "limit": params["limit"], "scanned": result.get("scanned", 0),
-                "rotated": result.get("rotated", 0), "skip_ok": result.get("skip_ok", 0),
-                "unverifiable": result.get("unverifiable", 0),
-                "remaining": result.get("remaining", 0),
-                "no_token": result.get("no_token", 0),
-                "api_error": result.get("api_error", 0)})
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"webhook secret rotation: audit failed ({job_id}): {e}")
-    except Exception as e:  # noqa: BLE001
-        with _ROTATION_JOBS_LOCK:
-            job["status"] = "failed"
-            job["error"] = f"{type(e).__name__}: {str(e)[:300]}"
-            job["finished_at"] = _now()
-        _db_update_job(job)
-        try:
-            from src.domains.mgmt.auth.audit import log_audit
-            log_audit("admin_webhook_secret_rotation", operator_id=operator_id, detail={
-                "phase": "failed", "job_id": job_id, "reason": job["error"]})
-        except Exception as ae:  # noqa: BLE001
-            log.warning(f"webhook secret rotation: audit failed ({job_id}): {ae}")
-        log.warning(f"webhook secret rotation job failed ({job_id}): {type(e).__name__}: {e}")
-    finally:
-        if lock_key and lock_holder:
-            try:
-                from src.kernel.lock import release_lock
-                release_lock(lock_key, holder=lock_holder)
-            except Exception as e:  # noqa: BLE001
-                log.warning(f"webhook secret rotation: release lock failed ({job_id}): {e}")
-        with _ROTATION_JOBS_LOCK:
-            if _ROTATION_ACTIVE_JOB == job_id:
-                _ROTATION_ACTIVE_JOB = ""
-
-
-def get_rotation_job(job_id: str) -> dict | None:
-    jid = str(job_id or "")
-    with _ROTATION_JOBS_LOCK:
-        job = _ROTATION_JOBS.get(jid)
-        if job:
-            return _job_snapshot(job)
-    persisted = _db_load_job(jid)
-    return _job_snapshot(persisted) if persisted else None
+async def stop_webhook_rotation_scheduler():
+    """优雅关闭：cancel 所有轮换定时任务并等待退出。"""
+    import asyncio as _asyncio
+    for t in list(_BG_TASKS):
+        t.cancel()
+    if _BG_TASKS:
+        await _asyncio.gather(*list(_BG_TASKS), return_exceptions=True)
+    log.info("Webhook rotation scheduler stopped")

@@ -334,13 +334,6 @@ def test_rotation_skips_only_when_upstream_matches(monkeypatch):
     assert r["action"] == "skip_ok" and r["verified"] is True
 
 
-def test_admin_rotation_endpoint_registered():
-    from src.domains.mgmt.admin import routes as admin_routes
-
-    ops = {getattr(r, "operation_id", "") for r in admin_routes.router.routes}
-    assert "admin_rotate_webhook_secrets" in ops
-
-
 def test_rotation_is_limited_to_platforms_that_echo_the_password():
     """GitHub/GitLab 不回显 secret 且无此泄露面 → 不做盲重建。"""
     r = _rot_mod().rotate_repo_webhook_secret("github:a/b", dry_run=True)
@@ -843,81 +836,6 @@ def test_rotation_upstream_calls_are_logged_without_secrets(monkeypatch):
     assert issued and all(sec and sec not in joined for sec in issued)
 
 
-def test_rotation_job_submit_and_status(monkeypatch):
-    m = _rot_mod()
-    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
-                        lambda **kw: {"scanned": 1, "rotated": 0, "skip_ok": 1,
-                                      "no_token": 0, "api_error": 0, "remaining": 0,
-                                      "unverifiable": 0})
-    import src.domains.mgmt.auth.audit as audit_mod
-    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
-    job = m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1, force=False)
-    import time as _time
-    for _ in range(50):
-        cur = m.get_rotation_job(job["job_id"])
-        if cur and cur["status"] in ("completed", "failed"):
-            break
-        _time.sleep(0.01)
-    cur = m.get_rotation_job(job["job_id"])
-    assert cur["status"] == "completed" and cur["result"]["scanned"] == 1
-    assert m.get_rotation_job("missing") is None
-
-
-def test_rotation_job_single_flight_conflict(monkeypatch):
-    """已有轮换任务运行时重复提交必须拒绝（409 语义），不得并发扫库/打上游。"""
-    m = _rot_mod()
-    import threading
-
-    started = threading.Event()
-    release = threading.Event()
-
-    def slow_rotate(**kw):
-        started.set()
-        release.wait(3)
-        return {"scanned": 0, "rotated": 0, "skip_ok": 0, "no_token": 0,
-                "api_error": 0, "remaining": 0, "unverifiable": 0}
-
-    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets", slow_rotate)
-    import src.domains.mgmt.auth.audit as audit_mod
-    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
-    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "")
-    try:
-        first = m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
-        assert started.wait(2)
-        try:
-            m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
-            raise AssertionError("expected RotationJobConflict")
-        except m.RotationJobConflict as e:
-            assert e.active_job_id == first["job_id"]
-    finally:
-        release.set()
-        import time as _time
-        for _ in range(100):
-            if not m._ROTATION_ACTIVE_JOB:
-                break
-            _time.sleep(0.01)
-
-
-def test_rotation_job_cross_instance_distributed_lock_conflict(monkeypatch):
-    """另一实例持有分布式锁时，本实例提交必须 409，不得启动第二个轮换线程。"""
-    from src.kernel.lock import acquire_lock, release_lock
-
-    m = _rot_mod()
-    key = m._rotation_lock_key("gitee")
-    holder = "other-instance-test"
-    assert acquire_lock(key, ttl=60, holder=holder)
-    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "")
-    try:
-        try:
-            m.submit_rotation_job(dry_run=True, provider="gitee", limit=1)
-            raise AssertionError("expected RotationJobConflict")
-        except m.RotationJobConflict as e:
-            assert e.status == "locked_elsewhere"
-        assert m._ROTATION_ACTIVE_JOB == ""
-    finally:
-        release_lock(key, holder=holder)
-
-
 def test_rotation_batch_limit_is_capped_and_pushed_to_sql(monkeypatch):
     m = _rot_mod()
     seen = []
@@ -976,58 +894,6 @@ def test_provider_token_columns_logs_warning_and_propagates_unexpected(monkeypat
         pass
 
 
-def test_rotation_job_failure_persists_and_audits(monkeypatch):
-    m = _rot_mod()
-    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
-                        lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    events = []
-    import src.domains.mgmt.auth.audit as audit_mod
-    monkeypatch.setattr(audit_mod, "log_audit",
-                        lambda ev, **kw: events.append((ev, kw)))
-    job = m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
-    import time as _time
-    for _ in range(100):
-        cur = m.get_rotation_job(job["job_id"])
-        if cur and cur["status"] in ("completed", "failed"):
-            break
-        _time.sleep(0.01)
-    cur = m.get_rotation_job(job["job_id"])
-    assert cur["status"] == "failed" and "boom" in cur["error"]
-    assert any(ev == "admin_webhook_secret_rotation"
-               and kw.get("detail", {}).get("phase") == "failed" for ev, kw in events)
-    # 进程内缓存清掉后，GET 仍能从持久层读到终态（跨 worker/重启）
-    m._ROTATION_JOBS.pop(job["job_id"], None)
-    persisted = m.get_rotation_job(job["job_id"])
-    assert persisted and persisted["status"] == "failed"
-
-
-def test_rotation_job_memory_trim_skips_running_and_queued(monkeypatch):
-    m = _rot_mod()
-    monkeypatch.setattr(m, "_ROTATION_JOBS_LIMIT", 2)
-    m._ROTATION_JOBS.clear()
-    m._ROTATION_JOBS["queued-1"] = {"job_id": "queued-1", "status": "queued"}
-    m._ROTATION_JOBS["running-1"] = {"job_id": "running-1", "status": "running"}
-    m._ROTATION_JOBS["done-1"] = {"job_id": "done-1", "status": "completed"}
-    m._ROTATION_JOBS["done-2"] = {"job_id": "done-2", "status": "completed"}
-    m._trim_job_memory_locked()
-    assert "queued-1" in m._ROTATION_JOBS
-    assert "running-1" in m._ROTATION_JOBS
-    assert len(m._ROTATION_JOBS) <= 2
-
-
-def test_rotation_job_missing_logs_and_audits(monkeypatch):
-    m = _rot_mod()
-    events = []
-    import src.domains.mgmt.auth.audit as audit_mod
-    monkeypatch.setattr(audit_mod, "log_audit",
-                        lambda ev, **kw: events.append((ev, kw)))
-    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "ghost-nonexistent")
-    m._run_rotation_job("ghost-nonexistent", 7)
-    assert any(kw.get("detail", {}).get("reason") == "job_missing"
-               for ev, kw in events)
-    assert m._ROTATION_ACTIVE_JOB == ""
-
-
 def test_rotate_batch_aborts_on_progress_lock_lost(monkeypatch):
     """CS7-10: 续期失败/锁丢失必须中止剩余批次，不得继续操作后续上游 hook。"""
     m = _rot_mod()
@@ -1067,53 +933,6 @@ def test_rotate_batch_aborts_on_progress_lock_lost(monkeypatch):
     except m.RotationLockLost:
         pass
     assert len(calls) == 1, f"锁丢失后不得继续处理剩余仓，实际调用 {calls}"
-
-
-def test_rotation_submit_reserves_active_slot_before_lock(monkeypatch):
-    """CS7-10: 首次加锁内必须同时占位+登记 job，第二个并发提交（不同 provider）立即 409。"""
-    m = _rot_mod()
-    import threading
-    entered = threading.Event()
-    release = threading.Event()
-
-    def slow_acquire(*a, **kw):
-        entered.set()
-        release.wait(3)
-        return True
-
-    monkeypatch.setattr("src.kernel.lock.acquire_lock", slow_acquire)
-    monkeypatch.setattr("src.kernel.lock.release_lock", lambda *a, **kw: True)
-    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
-                        lambda **kw: {"scanned": 0, "rotated": 0, "skip_ok": 0,
-                                      "no_token": 0, "api_error": 0, "remaining": 0,
-                                      "unverifiable": 0})
-    import src.domains.mgmt.auth.audit as audit_mod
-    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
-    monkeypatch.setattr(m, "_ROTATION_ACTIVE_JOB", "")
-    err = []
-    def _first():
-        try:
-            m.submit_rotation_job(dry_run=True, provider="gitcode", limit=1)
-        except Exception as e:  # noqa: BLE001
-            err.append(e)
-    t = threading.Thread(target=_first)
-    t.start()
-    assert entered.wait(2)
-    try:
-        try:
-            m.submit_rotation_job(dry_run=True, provider="gitee", limit=1)
-            raise AssertionError("expected RotationJobConflict")
-        except m.RotationJobConflict as e:
-            assert e.active_job_id == m._ROTATION_ACTIVE_JOB
-    finally:
-        release.set()
-        t.join(3)
-        import time as _time
-        for _ in range(100):
-            if not m._ROTATION_ACTIVE_JOB:
-                break
-            _time.sleep(0.01)
-    assert not err, err
 
 
 def test_prefetch_excludes_rc_webhook_secret_from_access_tokens(monkeypatch):
@@ -1341,40 +1160,25 @@ def test_rotate_all_circuit_breaker_stops_and_keeps_position(monkeypatch):
     assert out["remaining"] == 3
 
 
-def test_alignment_worker_runs_auto_rotation_cycle(monkeypatch):
-    """调度器线程在每轮 alignment 后自动执行存量轮换，非人工触发。"""
+def test_rotation_scheduler_worker_runs_auto_cycle(monkeypatch):
+    """独立定时任务启动后自动执行 auto cycle（无人工调用）。"""
     import asyncio
-    import contextlib
-    import src.domains.mgmt.user.webhook_alignment as wa
-    import src.domains.mgmt.user.webhook_secret_rotation as rot
-    import src.domains.runtime.public as rt_pub
-
+    m = _rot_mod()
     calls = []
-
-    class _DL:
-        async def __aenter__(self):
-            return True
-
-        async def __aexit__(self, *a):
-            return False
-
-    monkeypatch.setattr(rt_pub, "distributed_lock", lambda *a, **kw: _DL())
-    monkeypatch.setattr(wa, "_INITIAL_DELAY_SEC", 0)
-    monkeypatch.setattr(wa, "run_webhook_alignment_once", lambda: {"align": {}, "reconcile": {}})
-    monkeypatch.setattr(rot, "run_webhook_rotation_auto_cycle",
+    monkeypatch.setattr(m, "_AUTO_INITIAL_DELAY_SEC", 0)
+    monkeypatch.setattr(m, "run_webhook_rotation_auto_cycle",
                         lambda: calls.append("auto") or {"enabled": True, "providers": {}})
 
     async def _main():
-        task = asyncio.create_task(wa._webhook_alignment_worker(interval=3600))
+        task = m.start_webhook_rotation_scheduler(interval=3600)
+        assert task is not None and not task.done()
         try:
             for _ in range(100):
                 if calls:
                     break
                 await asyncio.sleep(0.01)
+            assert calls
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await m.stop_webhook_rotation_scheduler()
 
     asyncio.run(_main())
-    assert calls, "alignment 定时循环必须自动调用轮换任务"

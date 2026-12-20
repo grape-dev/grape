@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "docs(api): note automatic webhook rotation scheduler",
-  "source_commit": "bf50c67ac"
+  "change_reason": "refactor(webhook-rotation): remove manual admin rotation endpoints",
+  "source_commit": "7cbfc07b9"
 }

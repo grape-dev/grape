@@ -23,8 +23,7 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
    VCS 从不回读 hook 的 secret，纯读回比对不可行，ping 是唯一可用的正向判据。
 
 调度：本模块既提供可被一次性脚本调用的纯函数，也提供
-``start_webhook_alignment_scheduler()``（15min：存量对齐 + 拒绝台账对账 + 存量
-webhook password 自动轮换）；由
+``start_webhook_alignment_scheduler()``（15min：存量对齐 + 拒绝台账对账），由
 ``src/api/server_tasks.py`` 的 ``start_mgmt_tasks`` **单点**登记、``stop_mgmt_tasks``
 同组关闭（其余进程启动点不注册，避免 start/stop 生命周期错位与重复取消）；
 与仓库既有 ``start_*_scheduler`` 机制一致（多实例经分布式锁串行，避免重复重建）。
@@ -1048,19 +1047,7 @@ async def _webhook_alignment_worker(interval: float = ALIGN_INTERVAL_SEC):
                     summary = await asyncio.to_thread(run_webhook_alignment_once)
                     log.info(f"webhook alignment cycle: align={summary.get('align')} "
                              f"reconcile={summary.get('reconcile')}")
-                    # 存量 webhook password 轮换：自动定时推进（按平台游标每轮一小批，
-                    # 无需人工提交；单平台失败/锁冲突不影响下一轮）。
-                    try:
-                        from src.domains.mgmt.user.webhook_secret_rotation import (
-                            run_webhook_rotation_auto_cycle,
-                        )
-                        rot = await asyncio.to_thread(run_webhook_rotation_auto_cycle)
-                        if rot.get("enabled"):
-                            log.info(f"webhook rotation auto cycle: {rot.get('providers')}")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as _re:  # noqa: BLE001 - 轮换失败不终止调度
-                        log.warning(f"webhook rotation auto stage failed: {_re}")
+
         except asyncio.CancelledError:
             log.info("webhook alignment worker cancelled")
             raise
