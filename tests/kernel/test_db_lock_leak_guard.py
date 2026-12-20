@@ -147,6 +147,28 @@ def test_watchdog_resets_lock_when_owner_thread_died(monkeypatch):
     assert not any(item["lock"] is lock for item in dlm.leaked_lock_snapshot())
 
 
+def test_watchdog_clears_state_for_reentrant_dead_owner(monkeypatch):
+    monkeypatch.setenv(dlm.LEAK_AUTO_RESET_ENV, "1")
+    lock = dlm.TrackedRLock()
+    tids = []
+
+    def leak_and_exit():
+        tids.append(threading.get_ident())
+        assert lock.acquire()
+        assert lock.acquire()
+
+    t = threading.Thread(target=leak_and_exit)
+    t.start()
+    t.join(2)
+
+    assert dlm._STATE[tids[0]]["depth"] == 2
+    dlm.watchdog_scan()
+    assert tids[0] not in dlm._STATE
+    assert not dlm.snapshot()
+    assert lock.acquire(timeout=1)
+    lock.release()
+
+
 def test_leak_reset_runs_when_hold_watchdog_disabled(monkeypatch):
     monkeypatch.setenv(dlm.LEAK_AUTO_RESET_ENV, "1")
     monkeypatch.setenv(dlm.WATCHDOG_HOLD_ENV, "0")

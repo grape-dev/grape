@@ -97,7 +97,7 @@
 
 | 风险 | 缓解 |
 |---|---|
-| 有界等锁把长任务打成 503 | 只约束**HTTP 请求线程**（`path_var` 非空，含内部触发的长任务端点）；后台线程/批处理与域锁改用 `DB_LOCK_BG_ACQUIRE_TIMEOUT_S`（默认 300s，占位待测，`<=0` 关闭）作为上限；长任务端点可局部 `foreground_lock_budget(0)` 关闭预算；`DB_LOCK_ACQUIRE_TIMEOUT_S=0` 可整体关闭（两者都保持无界等锁，不受后台上限约束） |
+| 有界等锁把长任务打成 503 | 只约束**HTTP 请求线程**的全局 db_lock（`path_var` 非空，含内部触发的长任务端点）；后台线程/批处理与域锁改用 `DB_LOCK_BG_ACQUIRE_TIMEOUT_S`（默认 300s，占位待测，`<=0` 关闭）作为上限；长任务端点可局部 `foreground_lock_budget(0)` 关闭全局 db_lock 的前台预算，`DB_LOCK_ACQUIRE_TIMEOUT_S=0` 可整体关闭该预算（两者均使全局 db_lock 保持无界等锁；域锁始终受后台上限约束） |
 | 超时抛点若在临界区内会造成"未加锁的 DB 写" | 抛出点固定在 `__enter__`/`acquire()` 返回前——**进入临界区之前**，块体不执行；用例断言 `entered == []` |
 | 看门狗日志风暴 / 抓栈开销 | 同 owner 60s 去重、ERROR 级别、栈深截断 15 帧、只读快照不动锁 |
 | RLock 可重入导致加锁函数内层再次 `with db_lock` 误超时 | 同线程重入立即成功（预算不参与），用例 `test_reentrant_acquisition_never_times_out` |

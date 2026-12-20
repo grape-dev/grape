@@ -34,7 +34,8 @@
    ``LockAcquireTimeout``，由 API 层映射成 **503 + Retry-After**（区别于「上游 VCS
    故障」的 502）。后台线程/批处理与域锁无请求预算，改用
    ``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``（默认 300s，<=0 关闭）作为等待上限；前台显式
-   ``foreground_lock_budget(0)`` 或 ``DB_LOCK_ACQUIRE_TIMEOUT_S=0`` 时仍保持无界等锁。
+   ``foreground_lock_budget(0)`` 或 ``DB_LOCK_ACQUIRE_TIMEOUT_S=0`` 时全局 db_lock
+   保持无界等锁，域锁始终受该后台上限约束。
 
    ⚠️ **派生任务的预算约定**（#2205 复审）：``asyncio.Task`` 创建时复制当前
    ContextVars，请求线程里 ``create_task``/``run_coroutine_threadsafe`` 派生出去的后台
@@ -271,7 +272,7 @@ def _bg_budget_allowed(lock: "TrackedRLock") -> bool:
 
     前台显式关闭预算（``foreground_lock_budget(0)``）与全局关闭有界等锁
     （``DB_LOCK_ACQUIRE_TIMEOUT_S<=0``）必须保持 spec 的「无界等锁」契约：
-    - 域锁（``bound_in_request=False``）始终属于后台有界范围；
+    - 域锁（``bound_in_request=False``）始终属于后台有界范围，不受前台预算豁免；
     - 全局 db_lock（``bound_in_request=True``）只在真正无请求上下文的后台线程套用；
       如果进入无界分支且存在预算覆盖，只可能是显式 <=0 关闭；env<=0 则是全局关闭。
     """
@@ -389,8 +390,9 @@ def _report_fork_under_lock() -> None:
     try:
         _log().error(
             "db_lock fork under lock: child inherited %d held entry(s) (%s); "
-            "state reset but the underlying RLock is NOT rebuilt, first db access "
-            "may block forever",
+            "state reset but the underlying RLock is not rebuilt by fork reset "
+            "(if DB_LOCK_LEAK_AUTO_RESET=1 the watchdog can rebuild it on "
+            "owner_thread_dead); otherwise first db access may block forever",
             len(holders), ", ".join(holders),
             extra={"db_lock_fork_holders": len(holders)},
         )
@@ -745,39 +747,31 @@ class TrackedRLock:
                 _STATE[tid] = st
             st["depth"] += 1
             first = st["depth"] == 1
-        try:
-            if waited >= _SLOW_WAIT_S:
+        if waited >= _SLOW_WAIT_S:
+            try:
+                _log().warning(
+                    "db_lock slow wait: waited=%.2fs waiter=%s holder=%s",
+                    waited, f"{st['owner']}#{st['rid']}", holder_before,
+                    extra={"db_lock_waited_s": round(waited, 3),
+                           "db_lock_holder": holder_before},
+                )
+            except Exception as _le:
+                _dbg.debug("db_lock slow-wait log failed: %s", _le)
+        if first:
+            if _WAIT is not None:
                 try:
-                    _log().warning(
-                        "db_lock slow wait: waited=%.2fs waiter=%s holder=%s",
-                        waited, f"{st['owner']}#{st['rid']}", holder_before,
-                        extra={"db_lock_waited_s": round(waited, 3),
-                               "db_lock_holder": holder_before},
-                    )
-                except Exception as _le:
-                    _dbg.debug("db_lock slow-wait log failed: %s", _le)
-            if first:
-                if _WAIT is not None:
-                    try:
-                        _WAIT.observe(waited)
-                    except Exception as _me:
-                        _dbg.debug("db_lock wait metric failed: %s", _me)
-                if _HOLDER is not None:
-                    try:
-                        _hc, _kc = _children(st["owner"])
-                        if _hc is not None:
-                            _hc.set(1)
-                        if _kc is not None:
-                            _kc.inc()
-                    except Exception as _me:
-                        _dbg.debug("db_lock holder metric failed: %s", _me)
-        except Exception:
-            # 埋点失败不能让 _STATE 留下幽灵持有者；调用方会释放底层锁并上抛。
-            with _STATE_GUARD:
-                st["depth"] = max(0, int(st.get("depth") or 1) - 1)
-                if st["depth"] == 0 and _STATE.get(tid) is st:
-                    _STATE.pop(tid, None)
-            raise
+                    _WAIT.observe(waited)
+                except Exception as _me:
+                    _dbg.debug("db_lock wait metric failed: %s", _me)
+            if _HOLDER is not None:
+                try:
+                    _hc, _kc = _children(st["owner"])
+                    if _hc is not None:
+                        _hc.set(1)
+                    if _kc is not None:
+                        _kc.inc()
+                except Exception as _me:
+                    _dbg.debug("db_lock holder metric failed: %s", _me)
 
     def _on_retry(self, attempt: int, delay: float, waited: float,
                   holder_before: str) -> None:
@@ -1136,19 +1130,20 @@ def _reset_leaked_lock(inst: "TrackedRLock", info: dict) -> None:
             _dbg.debug("db_lock leak anomaly log failed: %s", _le)
         return
     with _STATE_GUARD:
+        held_depth = int(inst._hold_depth or 0)
         inst._lock = threading.RLock()
         inst._hold_tid = None
         inst._hold_depth = 0
         inst._hold_since = 0.0
         inst._wait_since.clear()
-        if tid is not None:
+        if tid is not None and held_depth > 0:
             st = _STATE.get(tid)
             if st is not None:
-                depth = int(st.get("depth") or 0)
-                if depth <= 1:
+                depth = int(st.get("depth") or 0) - held_depth
+                if depth <= 0:
                     _STATE.pop(tid, None)
                 else:
-                    st["depth"] = depth - 1
+                    st["depth"] = depth
     try:
         _log().error(
             "db_lock watchdog: leaked lock reset (reason=%s owner_tid=%s held=%.2fs); "
