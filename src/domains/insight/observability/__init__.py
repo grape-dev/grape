@@ -6,6 +6,7 @@
 启用方式：设置环境变量 METRICS_ADDR（如 127.0.0.1:9090）。
 默认禁用——不设置则不启动 metrics server，中间件也不挂载（零开销）。
 """
+import logging
 import os
 import time
 
@@ -1177,6 +1178,29 @@ ENV_EXTRA_DECRYPT_FAILURES = Counter(
 )
 
 
+# ===== repo/webhook 凭据解密失败 =====
+# 读取入口此前各自 try/except 后静默返回空串，密钥环变更时表现为「全平台 token
+# 变空、投递全 403」却无指标可告警。已迁移的读侧入口（webhook_secret/bot 配置、
+# rc 凭据、平台验签列等）走 decrypt_field_or_empty，失败按 (field, provider) 计数
+# 并打 WARNING；其余历史直接解密点仍需逐步收拢。field/provider 为低基数字典值。
+REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC = "grape_repo_credential_decrypt_failures_total"
+
+REPO_CREDENTIAL_DECRYPT_FAILURES = Counter(
+    REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC,
+    "Repo/webhook credential field decrypt failures handled as empty, by field/provider. "
+    "Increase after keyring change means tokens/webhook secrets are being read as unset.",
+    ["field", "provider"],
+    registry=registry,
+)
+
+
+def record_repo_credential_decrypt_failure(field: str = "unknown", provider: str = "unknown"):
+    """凭据字段解密失败计数（超长/未知标签归一，防高基数）。"""
+    f = (field or "").strip()[:40] or "unknown"
+    p = (provider or "").strip().lower()[:40] or "unknown"
+    REPO_CREDENTIAL_DECRYPT_FAILURES.labels(field=f, provider=p).inc()
+
+
 def record_env_extra_decrypt_failure(code: str = "env_extra_decrypt_failed", kid: str = ""):
     """env_extra 解密失败计数（契约外 code 归 unknown：不丢数、不加高基数标签）。"""
     c = (code or "").strip().lower()
@@ -1579,6 +1603,33 @@ def collect_rollup_metrics():
         pass
 
 
+_log = logging.getLogger("devops-bot")
+_ROTATION_PENDING_WARN_INTERVAL_SECONDS = 300.0
+_rotation_pending_warn_last: float | None = None
+
+
+def _refresh_security_rotation_pending() -> None:
+    """刷新 shared pending 时长指标；失败按 5 分钟限频告警，不再静默吞掉。"""
+    global _rotation_pending_warn_last
+    stage = "rotation_status"
+    try:
+        from src.kernel.security_rotation import rotation_status
+        status = rotation_status()
+        stage = "record_pending_status"
+        from src.kernel.security_rotation_metrics import record_pending_status
+        record_pending_status(status)
+    except Exception as exc:  # noqa: BLE001 - 指标抓取不能拖垮 /metrics，但必须留信号
+        now = time.monotonic()
+        if (_rotation_pending_warn_last is not None
+                and now - _rotation_pending_warn_last < _ROTATION_PENDING_WARN_INTERVAL_SECONDS):
+            return
+        _rotation_pending_warn_last = now
+        _log.warning(
+            "security rotation pending metrics refresh failed at %s: %s: %s",
+            stage, type(exc).__name__, exc,
+        )
+
+
 def on_metrics_scrape():
     """在 /metrics 端点被 scrape 时调用，触发 MySQL 指标采集 + BusinessSampler。
 
@@ -1601,3 +1652,12 @@ def on_metrics_scrape():
     collect_vcs_legacy_auth_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
+    # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。
+    # rotation_status() 保持纯只读；这里只做单一刷新点，失败时按限频记录阶段与异常类型。
+    _refresh_security_rotation_pending()
+
+# A13：安全密钥轮换/密钥环写入指标（runs/errors/duration/last_success/pending/keyring_writes）——
+# 轮换此前只有日志；deploy/alerts.yml 的 GrapeSecurityRotationFailed / Stale / PendingStale 以此为源。
+from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+
+_install_security_rotation_metrics(registry)

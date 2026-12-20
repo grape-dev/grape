@@ -922,15 +922,21 @@ _LLM_CRED_RETRY_BACKOFF_SECONDS = tuple(
         "CLOUD_WORKER_LLM_CRED_BACKOFF_SECONDS", "2.0,4.0").split(",") if x.strip())
 
 
-async def _get_task_env_with_retry(client, tid: str, _log):
+async def _get_task_env_with_retry(client, tid: str, _log, _extras=None):
     def _diag_line(te: dict, attempt: int) -> str:
         return (f"source={te.get('llm_cred_source', '')} task={tid} "
                 f"stage={te.get('llm_cred_stage', '')} "
                 f"cause={te.get('llm_cred_cause', '')} attempt={attempt}")
 
+    async def _fetch():
+        _fn = getattr(client, "get_task_env_full_with_extra", None)
+        if _fn is None:  # 兼容只实现旧 get_task_env_full 的调用方/测试 stub
+            return await client.get_task_env_full(tid), False, {}
+        return await _fn(tid)
+
     attempts = 1
     diag_lines = []
-    task_env = await client.get_task_env_full(tid)
+    task_env, _inc, _plain = await _fetch()
     while (task_env.get("llm_cred_missing")
            and task_env.get("llm_cred_source") == "env_error"
            and attempts <= LLM_CRED_ENV_ERROR_RETRIES):
@@ -942,10 +948,13 @@ async def _get_task_env_with_retry(client, tid: str, _log):
             min(attempts - 1, len(_LLM_CRED_RETRY_BACKOFF_SECONDS) - 1)]
         await asyncio.sleep(_backoff)
         attempts += 1
-        task_env = await client.get_task_env_full(tid)
+        task_env, _inc, _plain = await _fetch()
     if task_env.get("llm_cred_missing"):
         # 末轮失败也留痕（重试耗尽时每轮诊断都在 diag_lines/task_messages 里）
         diag_lines.append(_diag_line(task_env, attempts))
+    if _extras is not None:
+        _extras["env_extra_included"] = bool(_inc)
+        _extras["env_extra_plain"] = _plain if isinstance(_plain, dict) else {}
     return task_env, attempts, diag_lines
 
 
@@ -1060,6 +1069,16 @@ def _warn_if_report_rejected(result, sandbox_id: str) -> None:
                     f"ledger state={result.get('state') or '-'}")
 
 
+from src.kernel.env_values import env_flag_on as _broker_env_flag_on
+
+
+def _merge_snapshot_env(fresh: dict, snapshot: dict) -> dict:
+    """快照铺底、本次 /env 的新鲜值覆盖：快照里的旧 token 不得盖掉刚下发的新值。"""
+    merged = dict(snapshot)
+    merged.update(fresh)
+    return merged
+
+
 async def _cloud_execute_task(client, task, engine_name: str = ""):
     import time as _time
     from src.domains.runtime.engine.agent import backend_for_engine
@@ -1111,7 +1130,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     # 1. 获取任务环境变量（含 LLM key + AK/SK）
     # [Issue #4783] env_error（注入环节瞬时异常）有限重试：重试成功则任务继续执行，
     # 不产生 failed；重试耗尽才落到失败路径并保留每轮诊断。
-    task_env, _cred_attempts, _cred_diag = await _get_task_env_with_retry(client, tid, _log)
+    _env_extra_meta: dict = {}
+    task_env, _cred_attempts, _cred_diag = await _get_task_env_with_retry(client, tid, _log, _env_extra_meta)
+    _env_extra_included = bool(_env_extra_meta.get("env_extra_included"))
+    _env_extra_plain = _env_extra_meta.get("env_extra_plain") or {}
 
     # [repo-llm-credential spec A 用户裁定] 缺 LLM 凭据 → 不建箱直接 fail（claim 后建箱前
     # 拦截，不浪费 ~43s 沙箱冷启动）——消灭旧"静默跳过→引擎死在半路报晦涩 401"盲区。
@@ -1144,9 +1166,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     env["REPO_FULL_NAME"] = task.get("repo_key") or ""
     # [broker 防御层标记必须转发] 服务端 broker=on 的声明只经 /env 的 task_env 下发；
     # 本函数是白名单式组 env，不转发就等于防御层判据恒空（"worker 只是防御层"
-    # 变成死代码，篡改 worker / 下发链断裂时不会 fail-closed）。
-    if task_env.get("GRAPE_LLM_BROKER_ENABLED"):
-        env["GRAPE_LLM_BROKER_ENABLED"] = task_env["GRAPE_LLM_BROKER_ENABLED"]
+    # 变成死代码，篡改 worker / 下发链断裂时不会 fail-closed）。标记按布尔语义解析，
+    # 只有真值才转发并归一为 "1"，"0"/"false" 不得被当成开启。
+    if _broker_env_flag_on(task_env.get("GRAPE_LLM_BROKER_ENABLED")):
+        env["GRAPE_LLM_BROKER_ENABLED"] = "1"
     _is_chat = (task.get("event_type") or "") == "chat" or (task.get("agent_type") or "") == "chat"
     if _is_chat:
         if task_env.get("USER_GITCODE_TOKEN"):
@@ -1174,17 +1197,45 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             # 升级期兜底：旧引擎 / bwrap 白名单仍按 gitcode 键名读
             env.setdefault("BOT_GITCODE_TOKEN", _bot_tok)
 
+    _claim_env_extra_error = str(task.get("env_extra_error") or "")
     _env_extra = task.get("env_extra") or ""
-    if _env_extra:
+    _snapshot_ok = True
+    _snapshot_status = ""
+    from src.domains.runtime.engine.env_extra_security import use_api_env_snapshot
+    _api_snap, _use_api_snap = use_api_env_snapshot(_env_extra_included, _env_extra_plain)
+    if _use_api_snap:
+        # 新服务端已在 /env 里给出明文 env 快照（空 dict 也是合法快照）：worker 不再本地解。
+        env = _merge_snapshot_env(env, _api_snap)
+        task["env_extra"] = dict(_api_snap)
+        task.pop("env_extra_error", None)  # /env 已给可用快照，claim 期错误不再适用
+    elif _claim_env_extra_error and not _env_extra:
+        # claim 出口已把不可解的信封压成 env_extra={}：拿空值本地解密会被判成合法
+        # 空快照，跳过显式失败守卫，所以这里直接按 claim 失败处理。
+        _snapshot_ok = False
+        _snapshot_status = f"claim:{_claim_env_extra_error}"
+    elif _env_extra:
         try:
-            if isinstance(_env_extra, str):
-                from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-                env.update(decrypt_env_extra(_env_extra, task_id=str(task.get("id") or ""),
-                                             credential_id=task.get("credential_id")))
-            else:
-                env.update(_env_extra)
+            from src.domains.runtime.engine.env_extra_security import resolve_env_extra_snapshot
+            _local_env, _snapshot_ok, _snapshot_status = resolve_env_extra_snapshot(
+                _env_extra, task_id=str(task.get("id") or ""), credential_id=task.get("credential_id"))
+            if _snapshot_ok:
+                env = _merge_snapshot_env(env, _local_env)
+        except Exception as _se:
+            _snapshot_ok = False
+            _snapshot_status = f"resolve_error:{type(_se).__name__}"
+    if (_env_extra or _claim_env_extra_error) and not _snapshot_ok:
+        _why = (f"claim 出口解密失败（env_extra_error={_claim_env_extra_error}）"
+                if _claim_env_extra_error else "本地解密失败")
+        _snap_msg = (f"任务 env 无法获取：/env 未返回可用的 env_extra_plain，且{_why}"
+                     f"（status={_snapshot_status or 'unknown'}）。"
+                     f"请升级服务端到返回 env_extra_plain 的版本，或检查 claim/worker 侧凭据密钥"
+                     f"（credential_keys）；task={tid}")
+        await _log("env_snapshot_unavailable", _snap_msg)
+        try:
+            await client.fail(tid, _snap_msg, error_code="ENV_SNAPSHOT_UNAVAILABLE")
         except Exception:
             pass
+        return {"_error": _snap_msg}
 
     # Issue #5398: 云沙箱无仓库 worktree，PR 订阅 QA 门禁不可复跑——显式降级。
     _head_sha_5398 = _degrade_delivery_head_check_for_no_worktree(task, env)
@@ -1308,7 +1359,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
     from src.domains.runtime.engine.worker_services import create_worker_services
     _services = create_worker_services(client=client, is_local=False)  # 吊销用（收尾两路径）
-    _broker_enabled_flag = env.get("GRAPE_LLM_BROKER_ENABLED", "")
+    _broker_enabled_flag = _broker_env_flag_on(env.get("GRAPE_LLM_BROKER_ENABLED"))
     _key_form = (env.get("_LLM_API_KEY") or "")
     if _broker_enabled_flag:
         if _key_form and not _is_ticket(_key_form):

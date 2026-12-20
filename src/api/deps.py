@@ -350,10 +350,16 @@ def require_admin(request: Request = None, authorization: str = Header(None)) ->
     token_ver = int(payload.get("ver", 0))
     if not uid:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "User not found"})
-    from src.domains.mgmt.admin.db import get_admin_token_version
-    db_ver = get_admin_token_version(uid)
-    if token_ver != db_ver:
+    from src.domains.mgmt.admin.db import get_admin_auth_state
+    try:
+        _astate = get_admin_auth_state(uid)
+    except Exception:
+        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "ADMIN_AUTH_UNAVAILABLE", "message": "Admin auth backend unavailable"})
+    if not _astate:
+        raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "Admin not found"})
+    if token_ver != int(_astate.get("token_version") or 0):
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "Session revoked"})
+    username = _astate.get("username") or username
     # Issue #4224：受限作用域闸门——放在版本校验之后（失效版本先 401，不暴露作用域语义）。
     # claim 缺省 = 全权（旧 token / 已改密环境零回归）；受限态仅豁免名单内路由。
     from src.api.jwt_utils import is_restricted_admin_scope

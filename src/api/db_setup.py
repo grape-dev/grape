@@ -9278,6 +9278,28 @@ from src.domains.mgmt.migrations.encrypt_platform_bot_tokens import MIGRATION as
 
 register_migration(**_M_ENCRYPT_BOT)
 
+# ===== 2026-12-19：managed_repos 平台凭据列明文存量就地加密（幂等 backfill）=====
+# 背景：S82「列冻结」只冻结写入，存量值仍是明文（线上 218/165/14 行全明文）；
+# 迁移内容住 owner 域：src/domains/mgmt/migrations/encrypt_managed_repo_secrets.py
+from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
+    MIGRATION as _M_ENCRYPT_REPO_SECRETS,
+)
+
+register_migration(**_M_ENCRYPT_REPO_SECRETS)
+
+# ===== 2026-12-19 批次 2：活表退役列清理 + 会话令牌加密 =====
+# 死表（user_accounts / repo_platform_tokens）不在此处理：整表 DROP 属破坏性 DDL，
+# 见 src/domains/mgmt/migrations/dead_table_retirement.py（人工执行）。
+from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
+    MIGRATION as _M_SCRUB_RETIRED_SECRETS,
+)
+from src.domains.runtime.migrations.encrypt_session_repo_tokens import (
+    MIGRATION as _M_ENCRYPT_SESSION_TOKENS,
+)
+
+register_migration(**_M_SCRUB_RETIRED_SECRETS)
+register_migration(**_M_ENCRYPT_SESSION_TOKENS)
+
 
 # ===== 甲方案：可见性真源收敛到平台行 enabled，退役部署级隐藏名单 =====
 
@@ -15656,3 +15678,22 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
+
+
+# ===== 安全密钥环表归 mgmt（A11 复审整改）：mgmt 表 + 旧 runtime meta 行一次性搬移 =====
+# 原实现把 platform 级 security_keyring 密文行放进 runtime 域 meta 表，mgmt 进程
+# 直接读 runtime 表违反表归属；新表 grape_t_security_keyring 归 mgmt，主键 UUID。
+from src.domains.mgmt.migrations.security_keyring_table import (  # noqa: E402
+    ensure_table as _fn_security_keyring_table,
+    verify_table as _postcheck_security_keyring_table,
+)
+register_migration(
+    version="202612200001",
+    name="create-security-keyring-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_security_keyring_table,
+    post_check=_postcheck_security_keyring_table,
+)
+from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
+_NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))

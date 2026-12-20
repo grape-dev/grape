@@ -21,6 +21,10 @@ ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
 def _clean(monkeypatch):
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
     monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delenv("GRAPE_MODE", raising=False)
+    # P1 复核：现网只有 GRAPE_ENV=prod / GRAPE_PROVIDER_MODE=remote，也必须按集群处理。
+    monkeypatch.delenv("GRAPE_ENV", raising=False)
+    monkeypatch.delenv("GRAPE_PROVIDER_MODE", raising=False)
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes")
@@ -100,6 +104,38 @@ class TestFlagParsing:
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is False
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 0}) is False
         assert es.disable_recognize_local_engine({"enabled": True}) is False
+
+
+    def test_cluster_mode_defaults_to_disabled(self, monkeypatch):
+        """多租户集群控制面 Pod 不得执行本机直连 agent（部署模式即安全缺省）。"""
+        monkeypatch.setenv("GRAPE_MODE", "cluster")
+        assert es.disable_recognize_local_engine({}) is True
+        assert es.local_engine_recognition_enabled({}) is False
+
+    def test_non_cluster_mode_keeps_recognition(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_MODE", "single")
+        assert es.disable_recognize_local_engine({}) is False
+
+    @pytest.mark.parametrize("key,value", [
+        ("GRAPE_ENV", "prod"),
+        ("GRAPE_ENV", "production"),
+        ("GRAPE_PROVIDER_MODE", "remote"),
+    ])
+    def test_production_deployment_defaults_to_disabled(self, monkeypatch, key, value):
+        """现网四主控没有 GRAPE_MODE=cluster，不能因此把本机直连放回来。"""
+        monkeypatch.setenv(key, value)
+        assert es.disable_recognize_local_engine({}) is True
+        assert es.local_engine_recognition_enabled({}) is False
+
+    def test_production_env_cannot_be_re_enabled_by_falsy_env(self, monkeypatch):
+        monkeypatch.setenv(ENV, "0")
+        monkeypatch.setenv("GRAPE_ENV", "prod")
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
+
+    def test_cluster_mode_cannot_be_re_enabled_by_falsy_env(self, monkeypatch):
+        monkeypatch.setenv(ENV, "0")
+        monkeypatch.setenv("GRAPE_MODE", "cluster")
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
 
     def test_env_overrides_config(self, monkeypatch):
         """环境变量为真即关闭，即使配置文件写 false（部署级优先）。"""
@@ -607,3 +643,59 @@ class TestByNameQueryRegistry:
         assert user_db.get_runtime_id_by_name("opencode", "global", "") == loc
         monkeypatch.setenv(ENV, "1")
         assert user_db.get_runtime_id_by_name("opencode", "global", "") is None
+
+
+def test_disable_short_circuits_without_reading_config(monkeypatch):
+    """生产部署形态直接判真，不读 engine-selection.json（chat 热路径）。"""
+    monkeypatch.setenv("GRAPE_ENV", "prod")
+
+    def _boom():
+        raise AssertionError("load_engine_selection should not be called")
+
+    monkeypatch.setattr(es, "load_engine_selection", _boom)
+    assert es.disable_recognize_local_engine() is True
+
+
+def test_load_engine_selection_caches_until_file_changes(monkeypatch, tmp_path):
+    import builtins
+
+    path = tmp_path / "engine-selection.json"
+    path.write_text('{"disable_recognize_local_engine": true}', encoding="utf-8")
+    monkeypatch.setattr(es, "_ENGINE_SELECTION_PATH", str(path))
+    monkeypatch.setattr(es, "_SELECTION_CACHE", {"key": None, "cfg": None})
+    real_open = builtins.open
+    opens = []
+
+    def counting_open(file, *a, **kw):
+        if str(file) == str(path):
+            opens.append(1)
+        return real_open(file, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    assert es.load_engine_selection()["disable_recognize_local_engine"] is True
+    assert es.load_engine_selection()["disable_recognize_local_engine"] is True
+    assert len(opens) == 1, "同 mtime/size 下必须复用缓存，不重复读盘"
+
+
+def test_chat_guard_reuses_prefetched_credential_id(monkeypatch):
+    from src.domains.runtime.routes import chat as chat_routes
+    from src.domains.runtime.engine import service as rt_service
+
+    monkeypatch.setattr(
+        "src.domains.runtime.engine.engine_select.disable_recognize_local_engine",
+        lambda: True)
+    monkeypatch.setattr(
+        rt_service, "runtime_credential_id",
+        lambda rid: (_ for _ in ()).throw(AssertionError("must not re-query credential_id")))
+    assert chat_routes._chat_local_direct_blocked(7, credential_id=0) is True
+    assert chat_routes._chat_local_direct_blocked(7, credential_id=12) is False
+
+
+def test_runtime_execution_kind_uses_provided_credential_id(monkeypatch):
+    from src.domains.runtime.engine import service as rt_service
+
+    monkeypatch.setattr(rt_service, "get_execution_mode", lambda: "auto")
+    monkeypatch.setattr(
+        rt_service, "runtime_credential_id",
+        lambda rid: (_ for _ in ()).throw(AssertionError("must not query when cid provided")))
+    assert rt_service.runtime_execution_kind(7, credential_id=0) == rt_service.EXEC_MODE_DIRECT

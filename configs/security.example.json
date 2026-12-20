@@ -1,5 +1,5 @@
 {
-  "_comment": "安全配置 — 复制为 configs/security.json 并填入真实值。配置目录无 security.json 文件时一律按 development（开发/测试）处理（见 security_config.get_env）。",
+  "_comment": "安全配置 — 复制为 configs/security.json 并填入真实值；首次部署建议用 scripts/rotate_security_keys.py --import-db 加密导入 DB 表 grape_t_security_keyring，之后以 DB 为唯一真源，可删除 security.json。配置目录无 security.json 且 DB 无 security_keyring 行时一律按 development（开发/测试）处理（见 security_config.get_env）。",
 
   "env": "development",
   "_env_help": "development = 开发/测试模式（跳过生产门禁，允许随机兜底密钥/固定验证码）| production = 生产模式（强制 JWT 强密钥 + 密钥轮换池 + 邮件/凭据加密等安全检查）。注意：判定只看此字段是否为字面 'production'，写其他任何值（prod/test/空）都会按 development 处理。",
@@ -12,6 +12,51 @@
     "_kid_current_help": "当前签发密钥的 kid。留空 = 用 JWT_SECRET 环境变量"
   },
 
+  "admin_jwt": {
+    "_help": "管理端 token 独立签名密钥轮换配置（与 jwt 同模式）。不配则 fallback 到 ADMIN_JWT_SECRET 环境变量（无 kid 轮换）；生产判据下必须显式配置（本块或 env 至少一项）。",
+    "secret_keys": "",
+    "_secret_keys_help": "格式: kid1:secret1,kid2:secret2。每个 secret 至少 32 字符，且不得等于 JWT_SECRET 或 jwt.secret_keys 任一 secret。轮换：加入新 kid → 把 kid_current 切到新 kid → 旧 kid 保留到旧 token 过期后移除。",
+    "kid_current": "",
+    "_kid_current_help": "当前签发密钥的 kid，必须在 secret_keys 中；secret_keys 非空时必填（未指定即启动门禁失败）。"
+  },
+
+  "llm_broker": {
+    "_help": "LLM broker 票据 HMAC 密钥轮换配置（与 jwt/admin_jwt 同模式）。不配则 fallback 到 GRAPE_LLM_TOKEN_SECRET 环境变量（无 kid 轮换）；生产判据下启用 broker 时必须在首次签发/验签前显式配置（本块或 env 至少一项；不在 mgmt 启动门禁内）。",
+    "secret_keys": "",
+    "_secret_keys_help": "格式: kid1:secret1,kid2:secret2。每个 secret 至少 32 字符，且不得等于 JWT_SECRET 或 jwt.secret_keys 任一 secret。票据格式 tkh1 不含 kid：验签会依次尝试池内全部密钥，轮换时保留旧 kid 直至在途票据过期（TTL ≤ 任务时长+5min）。",
+    "kid_current": "",
+    "_kid_current_help": "当前签发密钥的 kid，必须在 secret_keys 中；secret_keys 非空时必填。"
+  },
+
+  "key_rotation": {
+    "_help": "Grape 内置动态密钥轮换策略（mgmt 进程定时线程 + scripts/rotate_security_keys.py CLI）。默认关闭。mode：''=未声明（自动轮换不执行；手动 rotate 仍按单机原子执行）；single_host=仅一个写者/单机原子轮换；shared=多实例共享同一 security.json，用 DB leader 锁 + 两阶段传播（stage pending → 等待 propagation_seconds → finalize）。多主机部署必须先让各机共享同一份 security.json/密钥池并使用 shared（或外部保证仅一个写者），否则会密钥分叉。propagation_seconds 是 stage 后等待其他实例/缓存加载新池的时间。仅当全局 enabled=true、mode 合法、对应域 enabled=true 且该域已配置 config 轮换池（secret_keys）时自动轮换；env 回退域跳过、不自动转池。首轮无 last_rotated_at 只写基线，到期后轮换；旧 current 按宽限期记 retire_after 并在到期后 prune。",
+    "enabled": false,
+    "mode": "",
+    "propagation_seconds": 5,
+    "check_interval_minutes": 60,
+    "domains": {
+      "jwt": {
+        "_help": "JWT 签名密钥自动轮换：interval_days=轮换周期；grace_days=旧 current 保留天数（从轮换时刻起算）。",
+        "enabled": false,
+        "interval_days": 30,
+        "grace_days": 30
+      },
+      "admin_jwt": {
+        "_help": "管理端 JWT 签名密钥自动轮换（字段同 jwt）。",
+        "enabled": false,
+        "interval_days": 30,
+        "grace_days": 30
+      },
+      "llm_broker": {
+        "_help": "LLM broker 票据 HMAC 密钥自动轮换：interval_days=轮换周期；grace_minutes=旧 current 保留分钟数。配置示例默认 70 分钟，需 ≥ 票据 TTL（RUNTIME_TASK_TIMEOUT+300s，默认 3900s=65min）；调大任务超时后应同步调大 grace_minutes。",
+        "enabled": false,
+        "interval_days": 30,
+        "grace_minutes": 70
+      }
+    }
+  },
   "credential_keys": "",
-  "_credential_keys_help": "第三方凭据 AES-256-GCM 加密密钥。格式: kid:base64key（32字节）。留空 = 从 JWT_SECRET 派生。生成: python3 -c \"import base64,secrets; print('prod:'+base64.b64encode(secrets.token_bytes(32)).decode())\""
+  "_credential_keys_help": "第三方凭据 AES-256-GCM 加密密钥。格式: kid:base64key（32字节，生产判据下必须配置独立 kid）。留空仅在开发/测试从 JWT_SECRET 经 KDF 派生，生产会 fail-closed 拒绝。生成: python3 -c \"import base64,secrets; print('prod:'+base64.b64encode(secrets.token_bytes(32)).decode())\"",
+  "credential_kdf_salt": "",
+  "_credential_kdf_salt_help": "开发/测试派生用安装级盐（可选，非秘密）。配了显式 credential_keys 后不影响解密；改盐会让旧 hkdf2- 派生信封解不开（可删 $WORKSPACE_DIR/data/.credential_kdf_salt.pin 重置告警）。"
 }

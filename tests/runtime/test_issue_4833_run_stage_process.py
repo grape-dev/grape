@@ -587,3 +587,24 @@ def test_stage_process_file_wraps_state_machine(tmp_path):
         assert final["status"] == rsp.STATUS_SUCCESS
     finally:
         _stop(sp)
+
+def test_spawn_detached_strips_keyring_local_admin_env(tmp_path):
+    """CS5-16：派生子进程不得继承密钥环本地运维权限标记。"""
+    from src.kernel.security_audit import KEYRING_LOCAL_ADMIN_ENV
+    out = tmp_path / "child_env.txt"
+    old = os.environ.get(KEYRING_LOCAL_ADMIN_ENV)
+    os.environ[KEYRING_LOCAL_ADMIN_ENV] = "1"
+    try:
+        sp = rsp.spawn_detached(
+            [sys.executable, "-c",
+             "import os,sys; open(sys.argv[1],'w',encoding='utf-8').write("
+             "os.environ.get('GRAPE_KEYRING_LOCAL_ADMIN',''))", str(out)],
+            cwd=str(tmp_path))
+        assert sp.process.wait(timeout=15) == 0
+        assert out.read_text(encoding="utf-8") == ""
+    finally:
+        if old is None:
+            os.environ.pop(KEYRING_LOCAL_ADMIN_ENV, None)
+        else:
+            os.environ[KEYRING_LOCAL_ADMIN_ENV] = old
+

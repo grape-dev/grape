@@ -45,6 +45,10 @@ REQUEST_MODELS = (
     # Issue #7395：`CreateTaskBody.repo_key` 由可选转必填，两份契约副本必须同步再生——
     # 否则按契约生成客户端会漏传 `repo_key` 而吃 422。
     ("src.domains.mgmt.routes.autopilot", "CreateTaskBody"),
+    # PR #4329：轮换任务 limit 语义更新为 0=服务端上限 200，契约副本必须同步锁住。
+    # 管理端 reset-password 新增必填 `admin_password` 二次确认字段，两份契约副本必须同步——
+    # 否则按契约生成客户端会漏传 `admin_password` 而吃 422。
+    ("src.domains.mgmt.admin.routes", "ResetPasswordBody"),
 )
 
 

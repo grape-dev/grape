@@ -31,6 +31,7 @@ _CODEARTS_ALLOW_PERMS = [
 ]
 
 from src.kernel.config import log, CHAT_CWD_BASE, log_context
+from src.kernel.security_audit import strip_keyring_local_admin_env
 from src.domains.runtime.engine.client import CredentialRevokedError
 from src.domains.runtime.engine.metrics_collect import (
     _unix_metrics_psutil_fill, _windows_metrics_fallback, disk_capacity_snapshot,
@@ -897,6 +898,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
@@ -1134,6 +1136,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
@@ -1299,6 +1302,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.DEVNULL,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         lines: "_queue.Queue" = _queue.Queue()
 
@@ -2448,7 +2452,8 @@ def _discover_local_runtimes() -> list[dict]:
                 import subprocess
                 # Windows 冷启动慢（hermes.exe 实测 8s+，注册表/WMI/插件扫描），5s 会误判
                 # healthy=False → 服务端 engine_select 不派任务。放宽到 20s（仍远小于探活超时）。
-                res = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
+                res = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+                                     env=strip_keyring_local_admin_env())
                 healthy = res.returncode == 0
                 if healthy:
                     version = (res.stdout or "").strip().split("\n")[0][:60]
@@ -4415,18 +4420,72 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     from src.domains.runtime.engine.context_compaction import should_compact, compact_messages
 
     env = {}
+    _fresh_env = {}
+    _claim_env_extra_error = str(task.get("env_extra_error") or "")
+    _env_snapshot_present = bool(task.get("env_extra")) or bool(_claim_env_extra_error)
+    _snapshot_ok = False
+    _snapshot_status = ""
+    _ee_plain = {}
+    _env_extra_included = False
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-        env = decrypt_env_extra(task.get("env_extra"), task_id=str(task.get("id") or tid),
-                                credential_id=task.get("credential_id"))
-    except Exception:
-        pass
-    try:
-        _fresh_env = await client.get_task_env(tid)
+        _get_extra = getattr(client, "get_task_env_with_extra", None)
+        if _get_extra is not None:
+            _fresh_env, _env_extra_included, _ee_plain = await _get_extra(tid)
+        else:  # 兼容只实现旧 get_task_env 的调用方/测试 stub
+            _fresh_env, _env_extra_included, _ee_plain = await client.get_task_env(tid), False, {}
+        _fresh_env = _fresh_env or {}
+        _ee_plain = _ee_plain if isinstance(_ee_plain, dict) else {}
         if _fresh_env:
             env.update(_fresh_env)
     except Exception:
-        pass
+        _fresh_env, _env_extra_included, _ee_plain = {}, False, {}
+    from src.domains.runtime.engine.env_extra_security import use_api_env_snapshot
+    _api_snap, _use_api_snap = use_api_env_snapshot(_env_extra_included, _ee_plain)
+    if _use_api_snap:
+        # 新服务端已在 /env 里给明文 env 快照（空 dict 也是合法快照）：worker 不再本地解。
+        _snap = dict(_api_snap)
+        _snap.update(env)   # /env 的新鲜值优先，与旧顺序一致
+        env = _snap
+        # 下游（sandbox_context / deploy_evidence 等）读 task["env_extra"]：
+        # 换成明文 dict（它们的 decrypt_env_extra 收到 dict 会直接返回），不再需要密钥。
+        task["env_extra"] = dict(_api_snap)
+        task.pop("env_extra_error", None)  # /env 已给可用快照，claim 期错误不再适用
+        _snapshot_ok = True
+    elif _env_snapshot_present:
+        if _claim_env_extra_error and not task.get("env_extra"):
+            # claim 出口已把不可解的信封压成 env_extra={}；拿空值本地解密会被判成
+            # 合法空快照，跳过显式失败守卫，所以这里直接按 claim 失败处理。
+            _snapshot_status = f"claim:{_claim_env_extra_error}"
+        else:
+            # 旧服务端没有 env_extra_plain：仍本地解兜底（这条路径才需要 credential key）。
+            # 必须用 with_status 版本：decrypt_env_extra 会吞异常返回 {}，无法判定失败。
+            try:
+                from src.domains.runtime.engine.env_extra_security import resolve_env_extra_snapshot
+                _local_env, _local_ok, _snapshot_status = resolve_env_extra_snapshot(
+                    task.get("env_extra"), task_id=str(task.get("id") or tid),
+                    credential_id=task.get("credential_id"))
+                if _local_ok:
+                    _local_env.update(env)
+                    env = _local_env
+                    _snapshot_ok = True
+            except Exception as _se:
+                _snapshot_status = f"resolve_error:{type(_se).__name__}"
+    if _env_snapshot_present and not _snapshot_ok:
+        # 新 worker 不再必然持有 credential key：/env 没给 env_extra_plain，且本地
+        # 解不了或 claim 出口已解密失败时，不能带着空 env 继续跑（症状会是
+        # workspace baseline mismatch 之类难查的失败），必须显式失败。
+        try:
+            _res.dispose()
+        except Exception:
+            pass
+        _why = (f"claim 出口解密失败（env_extra_error={_claim_env_extra_error}）"
+                if _claim_env_extra_error else "本地解密失败")
+        _msg = (f"任务 env 无法获取：/env 未返回可用的 env_extra_plain，且{_why}"
+                f"（status={_snapshot_status or 'unknown'}）。"
+                f"请升级服务端到返回 env_extra_plain 的版本，或检查 claim/worker 侧凭据密钥"
+                f"（credential_keys）；task={tid}")
+        log.error(_msg)
+        return {"_error": _msg, "_started": False}
     # Issue #4479：任务 env 快照不得携带 PYTHONHOME/PYTHONPATH——子进程里的 grape 会按
     # 外部 PYTHONHOME 加载异版本标准库，启动即 SRE module mismatch（早于 CLI 用户代码）。
     # 进程级净化见 _start_cli_env_check；此处防 env_extra 显式下发污染变量。
@@ -6741,7 +6800,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         # 安装进默认目录），避免把开发树当安装根。
         _install_has_version = os.path.isfile(os.path.join(_install_dir, "VERSION"))
 
-        _upgrade_env = dict(os.environ)
+        _upgrade_env = strip_keyring_local_admin_env()
         _upgrade_env["TOKEN"] = token
 
         if is_win:

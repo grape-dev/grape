@@ -82,21 +82,45 @@ def _startup_category_slug_check(scenes_dir: str | None = None):
                 f"(dict={dict_source}; aliased or migrate scenes/*/scene.json, Issue #3796): {detail}")
 
 
-def _startup_security_check():
+def _startup_security_check(*, include_admin_password_policy: bool = True):
     """启动安全门禁（fail-closed）。
 
-    JWT 密钥校验无条件执行（生产必须强密钥；开发/测试允许进程内随机兜底）；
+    JWT 密钥校验无条件执行（生产判据命中必须由合法 jwt 池签发；开发/测试在判据未命中
+    时允许 env/进程内随机兜底；security.json jwt 池配置非法时任何环境都拒绝启动）；
     其余检查（密钥轮换池、邮件、凭据加密、cookie、redirect_uri）保留生产门禁。
     """
     from src.kernel.config import log
-    from src.kernel.security_config import is_production, get_jwt_kid_current, get_jwt_secret_keys, get_credential_keys
+    from src.kernel.security_config import (
+        is_production, get_jwt_kid_current, get_jwt_secret_keys,
+        dev_envelope_forbidden_reasons,
+    )
 
     errors = []
+    _prod_reasons = dev_envelope_forbidden_reasons()
 
     # 1. JWT 密钥校验——无条件执行（开发/测试随机兜底态放行，其余不安全一律拒绝）
-    from src.kernel.auth_sdk.jwt_utils import validate_jwt_secret
-    if not validate_jwt_secret():
-        errors.append("JWT_SECRET 不安全：未配置强密钥（生产必须设置 JWT_SECRET 或密钥轮换池）")
+    #    配置了 security.json jwt 池但配置非法（kid_current 缺失/不在池、语法错、短 key）时
+    #    优先输出明确的池配置错误；此时 validate_jwt_secret() 为 False 且签发 fail-closed。
+    from src.kernel.auth_sdk.jwt_utils import validate_jwt_secret, user_pool_config_error
+    _user_pool_err = user_pool_config_error()
+    _jwt_ok = validate_jwt_secret()
+    if _user_pool_err:
+        errors.append(f"JWT 密钥池配置错误：{_user_pool_err}")
+    elif not _jwt_ok:
+        if _prod_reasons and not (get_jwt_kid_current() or get_jwt_secret_keys()):
+            errors.append(
+                "生产判据下必须配置用户 JWT 密钥池（security.json jwt.secret_keys + "
+                "jwt.kid_current）；无池时不得回退 JWT_SECRET 或开发随机密钥"
+                f"（判据：{'; '.join(_prod_reasons)}）")
+        else:
+            errors.append("JWT_SECRET 不安全：未配置强密钥（生产必须设置 JWT_SECRET 或密钥轮换池）")
+
+    # 2. JWT 密钥轮换配置校验——生产判据（is_production 或 DB/主机判据）命中即要求
+    if _prod_reasons:
+        if not get_jwt_kid_current():
+            errors.append("生产判据下必须配置 JWT 密钥轮换（security.json jwt.kid_current）")
+        if not get_jwt_secret_keys():
+            errors.append("生产判据下必须配置 JWT 密钥池（security.json jwt.secret_keys，格式 kid:secret,...）")
 
     # 1b. 数据库加密密钥（沙箱平台 api_key / 用户 LLM 凭据 api_key）——无条件探测。
     # 缺密钥时：沙箱凭据的平台登记会失败（凭据建好、平台没绑，详情按钮消失），
@@ -121,18 +145,23 @@ def _startup_security_check():
         else:
             log.warning(f"[SECURITY] {_key_hint}")
 
+    # 4. 第三方凭据加密密钥校验（D10）——生产判据（含 prod DSN/主机）命中即校验，
+    # 不能因为 is_production() 为假提前 return 而漏检（分支复审）。
+    from src.kernel.security_config import admin_jwt_startup_error, credential_keys_startup_error
+    if _prod_reasons:
+        _cred_err = credential_keys_startup_error()
+        if _cred_err:
+            errors.append(_cred_err)
+        _admin_err = admin_jwt_startup_error()
+        if _admin_err:
+            errors.append(_admin_err)
+
     if not is_production():
         if errors:
             for e in errors:
                 log.error(f"[SECURITY] {e}")
             raise SystemExit(f"安全门禁失败：{'; '.join(errors)}")
         return  # 开发环境其余检查跳过
-
-    # 2. JWT 密钥轮换配置校验
-    if not get_jwt_kid_current():
-        errors.append("生产环境必须配置 JWT 密钥轮换（security.json jwt.kid_current）")
-    if not get_jwt_secret_keys():
-        errors.append("生产环境必须配置 JWT 密钥池（security.json jwt.secret_keys，格式 kid:secret,...）")
 
     # 3. 邮件服务配置校验（P2-1: 同时检查 email.json 配置）
     _has_email_env = os.environ.get("SMTP_HOST") or os.environ.get("RESEND_API_KEY")
@@ -149,11 +178,6 @@ def _startup_security_check():
     if not _has_email_env and not _has_email_json:
         errors.append("生产环境必须配置邮件服务（环境变量 SMTP_HOST/RESEND_API_KEY 或 configs/email.json）")
 
-    # 4. 第三方凭据加密密钥校验（D10）
-    _cred_keys = get_credential_keys()
-    if not _cred_keys or _cred_keys.startswith("dev:"):
-        errors.append("生产环境必须配置凭据加密密钥（security.json credential_keys，格式 kid:base64key）")
-
     # 5. COOKIE_SECURE 校验（BUG-NEW-1: 生产环境必须启用 Secure cookie）
     if os.environ.get("COOKIE_SECURE", "false").lower() not in ("true", "1", "yes"):
         errors.append("生产环境必须设置 COOKIE_SECURE=true（refresh_token cookie 需要 Secure 标志）")
@@ -165,13 +189,34 @@ def _startup_security_check():
 
     # 7. 默认管理员口令校验（Issue #4224）：生产仍在用 admin123 → 拒绝启动
     #    （显式设置 GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1 可放行；受限 token 仍强制先改密）
-    from src.api.db_setup import append_default_admin_password_error
-    append_default_admin_password_error(errors)
+    if include_admin_password_policy:
+        from src.api.db_setup import append_default_admin_password_error
+        append_default_admin_password_error(errors)
 
     if errors:
         for e in errors:
             log.error(f"[SECURITY] {e}")
         raise SystemExit(f"生产环境安全门禁失败：{'; '.join(errors)}")
+
+
+def _startup_admin_password_check():
+    """迁移后 DB 依赖门禁：默认管理员口令仍生效时拒绝启动（fail-closed）。"""
+    from src.kernel.config import log
+    from src.api.db_setup import append_default_admin_password_error
+    errors: list[str] = []
+    append_default_admin_password_error(errors)
+    if errors:
+        for e in errors:
+            log.error(f"[SECURITY] {e}")
+        raise SystemExit(f"生产环境安全门禁失败：{'; '.join(errors)}")
+
+
+def _bootstrap_legacy_database_and_gates():
+    """单进程入口：配置门禁先于模块级 init_database；默认口令门禁在迁移后 lifespan 执行。"""
+    _startup_security_check(include_admin_password_policy=False)
+    init_database()
+    _load_accounts()
+
 
 def _start_server_metrics_task():
     """主控机指标上报循环（15s）——启动并返回 task。"""
@@ -463,7 +508,29 @@ def _start_active_user_tracker_task():
 async def lifespan(app: FastAPI):
     global bot_manager, im_engine
     from src.kernel.config import log
+    # 单进程 all-in-one 入口：显式声明本地运维权限（四进程部署由各自的
+    # GRAPE_PROCESS_ROLE=mgmt/runtime/insight 决定，不依赖该标记）。
+    # 子进程派生统一经 strip_keyring_local_admin_env 剥离，避免隐式继承。
+    from src.kernel.security_audit import (
+        KEYRING_LOCAL_ADMIN_ENV,
+        KEYRING_LOCAL_ADMIN_VALUE,
+        set_local_admin_process,
+    )
+    os.environ.setdefault(KEYRING_LOCAL_ADMIN_ENV, KEYRING_LOCAL_ADMIN_VALUE)
+    set_local_admin_process(True)
 
+    # A13 复审：feature 级 profiling 标签（未设 GRAPE_PYROSCOPE_ENDPOINT 零开销 no-op）
+    try:
+        from src.kernel.profiling import configure_from_env as _configure_profile
+        _configure_profile("grape-mgmt")
+    except Exception as _pe:
+        log.warning(f"profiling setup skipped: {_pe}")
+
+    # C3 复审：注册 kernel 安全轮换→mgmt audit 的审计桥（导入即注册）
+    try:
+        import src.domains.mgmt.auth.audit  # noqa: F401
+    except Exception as _ae:
+        log.warning(f"security audit bridge setup skipped: {_ae}")
     # 卡死诊断（2026-11-05 事故）：SIGUSR1 手动 dump + 事件循环 stall 自动 dump
     try:
         from src.api.diagnostics import install as _diag_install
@@ -471,10 +538,10 @@ async def lifespan(app: FastAPI):
     except Exception as _diag_err:
         log.warning(f"[diag] install failed: {_diag_err}")
 
-    # 生产环境启动安全门禁
+    # 迁移后 DB 依赖门禁（配置门禁已在模块级 init_database() 前执行）
     try:
-        _startup_security_check()
-    except SystemExit as e:
+        _startup_admin_password_check()
+    except SystemExit:
         raise
 
     # Issue #4368：凭据密钥环启动自检（非法 kid / 缺失历史 kid / 生产含 dev 告警）。
@@ -650,6 +717,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Upload cleanup scheduler start failed: {e}")
 
+    # 安全密钥轮换定时器（jwt/admin_jwt/llm_broker 通用；默认关闭，仅池已配置域自动轮换）
+    try:
+        from src.kernel.security_rotation import start_rotation_scheduler
+        start_rotation_scheduler()
+    except Exception as e:
+        log.warning(f"Security key rotation scheduler start failed: {e}")
+
     # Issue #5374：对齐/对账调度由 server_tasks.start_mgmt_tasks 统一启动（A8/CS7-08）。
     # 此处不再重复 start——该函数非幂等（每次 loop.create_task），双份循环会争抢同一
     # 分布式锁、翻倍上游调用，且 start/stop 分属不同任务组造成生命周期错位。
@@ -716,6 +790,12 @@ async def lifespan(app: FastAPI):
         await stop_plugin_sync_scheduler()
     except Exception:
         pass
+    # 安全密钥轮换定时器：停线程（幂等；未启动时无操作）
+    try:
+        from src.kernel.security_rotation import stop_rotation_scheduler
+        stop_rotation_scheduler()
+    except Exception as _sr:
+        log.warning(f"Security key rotation scheduler stop failed: {_sr}")
 
     await server_tasks.stop_insight_tasks(app, _insight_h)
     await server_tasks.stop_worker_tasks(app, _worker_h)
@@ -1000,8 +1080,6 @@ install_website_routes(app)
 
 install_spa_routes(app)
 
-init_database()
-
-_load_accounts()
+_bootstrap_legacy_database_and_gates()
 
 install_exception_handlers(app)

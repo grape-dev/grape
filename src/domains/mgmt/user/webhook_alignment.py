@@ -31,7 +31,6 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -471,7 +470,7 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
 
 
 def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool = True,
-                               rows_provider=None) -> dict:
+                               rows_provider=None, legacy_clear: bool = False) -> dict:
     """清掉 path A（非 owner 模式）仓的 ``webhook_secret`` 残留。
 
     Issue #5374 复审：切读后 secret 优先，path A 仓的 hook 密码其实是方言 token，
@@ -479,8 +478,17 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
     rebuild 对非 owner 直接 raise，这批仓没有任何自愈路径。这里只做「清 secret」
     （不动 hook、不重建），幂等且无网络调用。
 
+    2026-12-19（无灰度）语义变更：**路径 A 也合法持有随机密钥**（它是验签单一真源），
+    「有 secret 就是残留」的判据已被推翻 → 默认不再清理任何行（``legacy_clear=False``），
+    仅保留历史行为用于紧急排查（显式 ``legacy_clear=True``，且仍豁免迁移保护平台）。
+
     返回 ``{"total", "cleared", "skipped", "items"}``；`apply=False` 只盘点。
     """
+    if not legacy_clear:
+        # 新口径：path A 的随机密钥必须保留；本任务不再是自愈手段（改由轮换引擎重建）。
+        # 直接早退，不做全表扫描/列表构造——该阶段仍挂在 15min 调度里。
+        return {"total": 0, "cleared": 0, "skipped": 0, "items": [],
+                "disabled": True, "reason": "legacy_clear_disabled"}
     from src.domains.mgmt.user.db import clear_managed_repo_webhook_secret
     from src.domains.mgmt.user.repo_manager import (
         get_hosting_provider_config,
@@ -1028,22 +1036,17 @@ def _run_webhook_alignment_stages(out: dict, *, apply: bool = True,
 
 async def _webhook_alignment_worker(interval: float = ALIGN_INTERVAL_SEC):
     from src.domains.runtime.public import distributed_lock
+    from src.domains.mgmt.user.periodic_worker import run_blocking_cycle, run_periodic_loop
 
-    await asyncio.sleep(_INITIAL_DELAY_SEC)
-    while True:
-        try:
-            async with distributed_lock("webhook_alignment",
-                                        ttl=int(max(ALIGN_LOCK_TTL_SEC, 4 * interval))) as acquired:
-                if acquired:
-                    summary = await asyncio.to_thread(run_webhook_alignment_once)
-                    log.info(f"webhook alignment cycle: align={summary.get('align')} "
-                             f"reconcile={summary.get('reconcile')}")
-        except asyncio.CancelledError:
-            log.info("webhook alignment worker cancelled")
-            raise
-        except Exception as e:  # noqa: BLE001 - 单轮失败不终止调度
-            log.warning(f"webhook alignment worker error: {e}")
-        await asyncio.sleep(interval)
+    async def _cycle():
+        async with distributed_lock("webhook_alignment",
+                                    ttl=int(max(ALIGN_LOCK_TTL_SEC, 4 * interval))) as acquired:
+            if acquired:
+                summary = await run_blocking_cycle(run_webhook_alignment_once)
+                log.info(f"webhook alignment cycle: align={summary.get('align')} "
+                         f"reconcile={summary.get('reconcile')}")
+
+    await run_periodic_loop("webhook alignment worker", interval, _INITIAL_DELAY_SEC, _cycle)
 
 
 def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
@@ -1053,22 +1056,16 @@ def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
     ``stop_webhook_alignment_scheduler``（同一组 shutdown 段）；无运行中的事件循环时
     只告警不抛错（脚本/测试导入安全）。
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        log.warning("webhook alignment scheduler: no running event loop, skipped")
-        return None
-    t = loop.create_task(_webhook_alignment_worker(interval), name="webhook-alignment")
-    _BG_TASKS.add(t)
-    t.add_done_callback(_BG_TASKS.discard)
-    log.info(f"Webhook alignment scheduler started (interval={interval}s)")
-    return t
+    from src.domains.mgmt.user.periodic_worker import start_periodic_task
+    return start_periodic_task(
+        "webhook-alignment",
+        lambda: _webhook_alignment_worker(interval),
+        _BG_TASKS,
+        f"Webhook alignment scheduler (interval={interval}s)",
+    )
 
 
 async def stop_webhook_alignment_scheduler():
-    """优雅关闭：cancel 所有定时任务并等待退出。"""
-    for t in list(_BG_TASKS):
-        t.cancel()
-    if _BG_TASKS:
-        await asyncio.gather(*list(_BG_TASKS), return_exceptions=True)
-    log.info("Webhook alignment scheduler stopped")
+    """优雅关闭：cancel 所有定时任务，等待在飞同步批次收尾后退出。"""
+    from src.domains.mgmt.user.periodic_worker import stop_periodic_tasks
+    await stop_periodic_tasks(_BG_TASKS, "Webhook alignment scheduler")

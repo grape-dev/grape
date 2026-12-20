@@ -27,8 +27,9 @@ Grape 的配置分布在四个层面。改对地方、用对优先级，是自�
 |--------|---------|
 | `configs/email.json`（邮件） | **无需重启**（每次发送时读取） |
 | Admin 控制台改 DB meta（Bot Token / webhook 等） | 保存即生效（运行时读 DB） |
-| `configs/db-backend.json`、`scene-sync.json`、`engine-selection.json`、`login-whitelist.json`、`security.json` | **重启服务生效** |
-| 环境变量（`OBS_*`、`JWT_SECRET`、`COOKIE_SECURE`、`DB_POOL_*` 等） | **重启服务生效** |
+| `configs/db-backend.json`、`scene-sync.json`、`engine-selection.json`、`login-whitelist.json` | **重启服务生效** |
+| `configs/security.json`（`jwt` / `admin_jwt` / `llm_broker` 池、`key_rotation` 策略含 `mode`、`env`） | **约 1s 内热加载**（文件指纹/TTL）；**last-known-good**：读取/解析失败、文件缺失、顶层非对象或已知字段类型错误保留上次成功配置（不清空/不降级），首次启动无 last-good 的边界与生产标记（`GRAPE_HOST_ENV`/DB）兜底见文档；**生产判据=env 或 DB/主机 prod，命中且无 `jwt` 池禁止签发；池内 <32 的 kid 验签拒绝；管理端运行时复用 `admin_jwt_config_error` 材料校验**；`credential_keys` 变更、env 与启动门禁仍需重启；`key_rotation` 自动轮换须显式 `mode`（多主 `shared` 且共享同一份配置；leader TTL 按启用域数放大、CLI shared 需绑定 ports、`llm_broker` 默认宽限按票 TTL+余量推导（默认 70 分钟；显式不足拒绝轮换））；B-01/B-02/C-05 证据项未关闭。见 [docs/security/key-rotation.md](../../docs/security/key-rotation.md) |
+| 环境变量（`OBS_*`、`JWT_SECRET`、`GRAPE_FORBID_DERIVED_CREDENTIAL_READ`、`COOKIE_SECURE`、`DB_POOL_*` 等） | **重启服务生效** |
 
 ## 配置示例：典型的 configs/ 清单
 

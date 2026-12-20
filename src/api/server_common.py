@@ -758,10 +758,12 @@ def check_and_sync_templates() -> bool:
 
     import subprocess as _sp
     import sys
+    from src.kernel.security_audit import strip_keyring_local_admin_env
 
     try:
         _result = _sp.run(
             [sys.executable, _sync_script],
+            env=strip_keyring_local_admin_env(),
             capture_output=True, encoding="utf-8", errors="replace", timeout=60,
         )
         if _result.returncode == 0:

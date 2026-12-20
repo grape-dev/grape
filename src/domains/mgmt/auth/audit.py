@@ -41,6 +41,7 @@ EVENT_TYPES = frozenset({
     "admin_user_created",          # admin 手动创建用户
     "admin_user_edited",           # admin 编辑用户信息
     "admin_password_reset",        # admin 重置用户密码
+    "admin_password_reset_reauth_failed",  # reset-password 管理员密码二次确认拒绝（缺失/错误/限流；detail 只记 reason，不落密码）
     "admin_whitelist_added",       # admin 添加登录白名单
     "admin_whitelist_deleted",     # admin 删除登录白名单
     "admin_whitelist_toggled",     # admin 切换白名单开关
@@ -50,6 +51,7 @@ EVENT_TYPES = frozenset({
     "admin_signup_whitelist_deleted", # admin 删除注册白名单
     "admin_allow_signup_toggled",     # admin 切换开放注册开关
     "admin_password_changed",        # admin 修改自己的密码
+    "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
     "admin_config_saved",            # admin 保存平台凭据配置
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
@@ -70,6 +72,7 @@ EVENT_TYPES = frozenset({
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
+    "dead_table_retirement",        # 死表退役 DROP（detail: dry_run/tables/dropped/backups/result，不落凭据值）
     # Issue #6562：会话令牌生命周期（issue/extend/revoke/leak/rotate）——明细只含
     # session_key / sha 前缀 / actor / 说明，明文令牌写出前已脱敏。未登记的类型会被
     # log_audit 直接 return（见上方 warning 分支），审计会静默为零，故必须在此枚举。
@@ -564,3 +567,20 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
         "limit": limit,
         "offset": offset,
     }
+
+
+# C3 复审整改：安全密钥轮换/密钥环写入/退役明文清理的审计事件注册（追加在文件末尾，
+# 避免改动上方行号导致既有审计行漂移；detail 只记 operation/domain/trigger/outcome/counts）。
+EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
+    "security_key_rotation",
+    "security_key_rotation_error",
+    "security_keyring_import",
+    "security_plaintext_scrub",
+})
+
+# kernel 安全轮换/密钥环写入通过审计桥写审计；mgmt 进程加载本模块即注册。
+try:
+    from src.kernel.security_audit import register_writer as _register_security_audit_writer
+    _register_security_audit_writer(log_audit)
+except Exception:  # pragma: no cover - 审计桥异常不影响审计模块导入
+    pass

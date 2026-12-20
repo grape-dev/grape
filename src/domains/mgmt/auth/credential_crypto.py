@@ -7,6 +7,7 @@ AES-256-GCM 认证加密，密钥从环境变量读取，支持密钥轮换。
 """
 import base64
 import os
+import re
 import secrets
 import threading
 
@@ -25,8 +26,18 @@ _last_invalid: list[str] = []
 # 内置开发常量密钥的 kid（公开常量；生产环境禁止用它签发信封）
 DEV_KID = "dev"
 
+# 历史派生 kid 只读兼容的一次性告警开关（见 _get_key_by_id）
+_legacy_warned = False
+
+# 历史派生只读回退的显式禁用开关（默认关，兼容迁移/回滚；见 _get_key_by_id）
+FORBID_DERIVED_READ_ENV = "GRAPE_FORBID_DERIVED_CREDENTIAL_READ"
+_forbid_derived_warned = False
+
 # 启动自检声明的跨进程统一历史 kid 集合（可选，逗号分隔；未设置时只做本进程环自检）
 REQUIRED_KIDS_ENV = "GRAPE_REQUIRED_CREDENTIAL_KIDS"
+
+# kid 规范化：与 security_config 启动解析同口径（strip 后仅字母/数字/_/./-）
+_KID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class KeyringConfigError(RuntimeError):
@@ -37,8 +48,10 @@ def _parse_keyring(raw: str) -> tuple[dict[str, bytes], list[str], list[str]]:
     """解析 `kid1:key1,kid2:key2` 配置。
 
     返回 `(parsed, ordered, invalid)`：parsed 为 kid→32 字节密钥，ordered 保留配置顺序，
-    invalid 为无法解析/长度非 32 字节的项（用于启动自检告警，不静默跳过）。
+    invalid 为无法解析/长度非 32 字节/非法 kid 的项（用于启动自检告警，不静默跳过）。
 
+    kid 先 strip 再校验（空、含空白/控制字符或其它非法字符都不入环），与 security_config
+    的启动解析同口径——否则 ``dev :<公钥>`` / 空 kid 会绕过 dev/派生家族识别。
     invalid 只记录序号与原因（如 `#3(no-kid)` / `cred1(bad-length)`），**绝不回显
     原始配置片段**——运维把裸 base64 密钥漏写 `kid:` 贴进 credential_keys 时，
     密钥材料不能随日志进 Loki。
@@ -54,14 +67,20 @@ def _parse_keyring(raw: str) -> tuple[dict[str, bytes], list[str], list[str]]:
             invalid.append(f"#{idx}(no-kid)")
             continue
         kid, key_b64 = pair.split(":", 1)
-        label = kid.strip() or f"#{idx}"
+        kid = kid.strip()
+        if not kid:
+            invalid.append(f"#{idx}(empty-kid)")
+            continue
+        if not _KID_RE.fullmatch(kid):
+            invalid.append(f"#{idx}(bad-kid)")
+            continue
         try:
             key = base64.b64decode(key_b64)
         except Exception:
-            invalid.append(f"{label}(bad-base64)")
+            invalid.append(f"{kid}(bad-base64)")
             continue
         if len(key) != 32:
-            invalid.append(f"{label}(bad-length)")
+            invalid.append(f"{kid}(bad-length)")
             continue
         parsed[kid] = key
         ordered.append(kid)
@@ -71,14 +90,11 @@ def _parse_keyring(raw: str) -> tuple[dict[str, bytes], list[str], list[str]]:
 def _load_keys():
     """从 security_config 加载密钥，格式：kid1:key1,kid2:key2
 
-    2026-11-21 修复两处（配合 security_config._load 的原子发布）：
-    1. 一个有效密钥都没解析出来时**不 latch**（旧实现无条件置 _loaded=True，
-       首个读到空配置的进程会永久写 dev 信封，且再也解不开 cred1，直到重启）；
-    2. 生产环境密钥环只剩内置 dev 常量时直接抛错——那是公开常量，
-       写出的信封在配了 credential_keys 的 worker 侧解不开，属于静默数据损坏。
-
-    Issue #4368：生产环境即使配置里同时含 `dev` 与真实密钥，也**不选 dev 作为当前签发
-    kid**（仍保留在环中用于解历史信封）；配置中无法解析的 kid 逐项告警。
+    一个有效密钥都没解析出来时不 latch：允许下次调用重试，避免首个读到空配置的进程
+    永久停在空环。当前签发 kid 按生产判据选择（dev/派生家族默认跳过，开关见
+    _select_signing_kid）；加载期不因「没有可签发候选」失败——读侧仍需用环内历史 kid
+    解存量信封，拒发留给签发时的 _select_signing_kid / encrypt 判定。
+    配置中无法解析的 kid 逐项告警，绝不回显原始密钥材料。
     """
     global _loaded, _current_key_id, _last_ordered, _last_invalid
     if _loaded:
@@ -89,7 +105,7 @@ def _load_keys():
             return
 
         from src.kernel.security_config import (
-            forbid_dev_envelope_reason, get_credential_keys, is_production)
+            dev_envelope_forbidden_reasons, get_credential_keys, is_production)
         raw = get_credential_keys()
 
         parsed, ordered, invalid = _parse_keyring(raw)
@@ -97,8 +113,8 @@ def _load_keys():
         _last_invalid = invalid
         if invalid:
             log.warning(
-                "credential_keys: %d 个 kid 项无法解析已跳过 kids=%s —— "
-                "存在历史信封依赖这些 kid 时读侧会解不开（unknown key），"
+                "credential_keys: %d 个 kid 项非法/无法解析已跳过 kids=%s —— 签发路径会因"
+                "非法项整环拒绝；存在历史信封依赖这些 kid 时读侧会解不开（unknown key），"
                 "请检查 configs/security.json 的 credential_keys 格式 kid:base64-32B",
                 len(invalid), ",".join(invalid))
 
@@ -109,44 +125,205 @@ def _load_keys():
                       "will retry on next call. 检查 configs/security.json 的 credential_keys。")
             return
 
-        # Issue #4367 B：生产拒 dev 条件从 is_production() 扩展为禁令（判据叠加：
-        # 目标库 DSN/env 命中 prod、进程在 prod 主机同样算）——即使 security.json
-        # 缺失/误配让 is_production() 恒 False，连着生产库的进程也不得签发 dev 信封。
-        # Issue #4368：签发 kid 的选择同样按生产判据跳过 dev（见下方 _current_key_id）。
-        _forbidden = forbid_dev_envelope_reason()
-        prod = is_production()
-        if _forbidden and set(parsed) == {DEV_KID}:
-            raise KeyringConfigError(
-                "refusing built-in 'dev' credential key in production（公开常量，等价明文存凭据）"
-                f"：生产判据命中：{_forbidden}。请在 configs/security.json 配置真实 "
-                "credential_keys；应急放行需显式设置 GRAPE_ALLOW_DEV_ENVELOPE=1（Issue #4367 B）"
-            )
+        # 生产判据叠加（security.json、目标库 DSN/env、prod 主机）：命中时签发 kid
+        # 跳过 dev 与派生家族；应急开关按家族分别放行（见 _select_signing_kid）。
+        prod = is_production() or bool(dev_envelope_forbidden_reasons())
 
+        # 独立 kid 不得复用 JWT/dev 公钥材料：启动门禁只在 mgmt 跑，worker/runtime 无门禁；
+        # 这里提前告警并让 _select_signing_kid 拒绝它签发（读侧仍保留 kid 以解历史信封）。
+        from src.kernel.security_config import credential_key_material_error_for
+        for _kid, _key in parsed.items():
+            if _kid == DEV_KID or _is_derived_kid(_kid):
+                continue
+            _material_error = credential_key_material_error_for(_kid, _key)
+            if _material_error:
+                log.warning(
+                    "credential_keys: 独立 kid 材料不独立，禁止用于签发：%s",
+                    _material_error)
+
+        # 加载期不因「没有可签发候选」抛错：读侧仍需用环内历史 kid 解存量信封。
+        # 拒发在签发时由 _select_signing_kid 判定（应急开关允许时放行 dev/派生密钥）。
         _keys.update(parsed)
         if not _current_key_id:
-            # Issue #4368：生产写侧禁止以 dev 签发——配置同时含 dev 与真实 kid 时跳过 dev。
-            _current_key_id = _select_signing_kid(ordered, prod)
+            try:
+                _current_key_id = _select_signing_kid(
+                    list(_keys), prod, invalid=(invalid if prod else None))
+            except KeyringConfigError:
+                _current_key_id = ""
         _loaded = True
 
 
-def _select_signing_kid(ordered: list[str], prod: bool) -> str:
-    """选择当前签发 kid：生产环境跳过内置 dev，其余保持配置顺序。"""
-    candidates = [k for k in ordered if not (prod and k == DEV_KID)]
-    return (candidates or ordered)[0]
+def _is_derived_kid(kid: str) -> bool:
+    """kid 是否属于 JWT 派生家族（derived / derived-* / hkdf2-*）——只读兼容，生产禁签。"""
+    kid = (kid or "").strip()
+    return kid == "derived" or kid.startswith("derived-") or kid.startswith("hkdf2-")
+
+
+def _invalid_ring_error(ordered: list[str], invalid: list[str]) -> KeyringConfigError:
+    """非法 credential_keys 项的错误（不泄露密钥材料；与启动门禁同口径）。"""
+    ring = ",".join(ordered) or "-"
+    return KeyringConfigError(
+        "credential_keys 存在非法项（" + ",".join(invalid) + "），拒绝签发：请按 "
+        "kid:base64-32B 修正配置（kid 仅允许字母/数字/_/./-；空 kid、空白 kid 与非法字符均不可用）；"
+        "有效 kid=" + ring + "（dev / derived / hkdf2- 家族仍按应急开关处理）")
+
+
+def _invalid_ring_items() -> list[str]:
+    """当前已加载环的非法项；仅当 _last_ordered 与 _keys 同源时可信（防手工状态残留）。"""
+    if not _last_invalid or set(_last_ordered) != set(_keys):
+        return []
+    return list(_last_invalid)
+
+
+def _select_signing_kid(ordered: list[str], prod: bool, invalid: list[str] | None = None) -> str:
+    """选择当前签发 kid。
+
+    生产判据下默认跳过 dev 与历史 JWT 派生家族（derived / derived-* / hkdf2-*）；
+    迁移窗口的应急开关（GRAPE_ALLOW_DEV_ENVELOPE / GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY）
+    显式开启时允许对应家族。独立 kid 一律经 security_config 的公开材料校验：复用
+    JWT_SECRET/jwt.secret_keys 或等于内置 dev 公钥的独立 kid 拒绝签发（不静默改选或
+    回退到 dev/derived）；任何独立 kid 材料不独立都抛 KeyringConfigError。
+    生产判据下环内存在非法项（空/非法 kid、坏 base64/长度）同样拒绝签发——启动门禁
+    与 worker/runtime 运行时同口径。没有任何候选时同样抛 KeyringConfigError（调用方
+    决定是否推迟到签发时再报；加载/解密路径不应因它失败）。
+    """
+    if prod and invalid:
+        raise _invalid_ring_error(ordered, invalid)
+    from src.kernel.security_config import (
+        allow_derived_credential_key, allow_dev_envelope,
+        credential_key_material_error_for)
+    _allow_dev = allow_dev_envelope() if prod else True
+    _allow_derived = allow_derived_credential_key() if prod else True
+    candidates: list[str] = []
+    material_errors: list[str] = []
+    for raw_k in ordered:
+        k = raw_k.strip() if isinstance(raw_k, str) else ""
+        if not k:
+            continue
+        if k == DEV_KID:
+            if _allow_dev:
+                candidates.append(k)
+            continue
+        if _is_derived_kid(k):
+            if _allow_derived:
+                candidates.append(k)
+            continue
+        key = _keys.get(k)
+        if key is not None:
+            material_error = credential_key_material_error_for(k, key)
+            if material_error:
+                material_errors.append(material_error)
+                continue
+        candidates.append(k)
+    if material_errors:
+        raise KeyringConfigError(
+            "签发密钥环里存在材料不独立的独立 kid，拒绝签发："
+            + "；".join(material_errors)
+            + "。请改用与 JWT_SECRET/jwt.secret_keys 无关的随机 32 字节 "
+              "credential_keys；dev/derived 家族仍需对应应急开关")
+    if not candidates:
+        if prod:
+            raise KeyringConfigError(
+                "生产判据下签发密钥环里没有独立密钥（只有 dev / derived / hkdf2- 派生家族）；"
+                "请配置真实 credential_keys kid，或仅在迁移窗口显式开启 "
+                "GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY=1 / GRAPE_ALLOW_DEV_ENVELOPE=1")
+        raise KeyringConfigError("签发密钥环里没有可用的签发 kid")
+    return candidates[0]
 
 
 def _get_current_key() -> tuple[str, bytes]:
-    """获取当前签发密钥：(key_id, key_bytes)。"""
+    """获取当前签发密钥：(key_id, key_bytes)。
+
+    _load_keys 不会因“无签发候选”失败（解密仍需历史 kid）；这里在签发时再选一次，
+    没有候选才抛 KeyringConfigError。重选以 _keys 实际内容为准：_last_ordered 只服务
+    审计快照，可能落后于环内密钥。独立 kid 在返回前再按公开材料校验兜底（防止
+    手工/陈旧状态绕过选择路径）；dev/derived 家族由调用方按应急开关处理。
+    环内存在非法项（空/非法 kid、坏 base64/长度）时整环拒绝签发，与启动门禁/011 同口径。
+    """
+    global _current_key_id
     _load_keys()
+    from src.kernel.security_config import (
+        credential_key_material_error_for, dev_envelope_forbidden_reasons, is_production)
+    prod = is_production() or bool(dev_envelope_forbidden_reasons())
+    invalid = _invalid_ring_items()
     if not _keys:
+        if invalid:
+            raise _invalid_ring_error([], invalid)
         raise RuntimeError("No credential key configured")
-    return _current_key_id, _keys[_current_key_id]
+    # 非法项（空/空白/非法 kid、坏 base64/长度）整环拒绝签发，与启动门禁/011 同口径；
+    # 读侧与 audit 仍可用有效项（audit 只走 _load_keys，不经过这里）。
+    if invalid:
+        raise _invalid_ring_error(list(_keys), invalid)
+    if not _current_key_id or _current_key_id not in _keys:
+        _current_key_id = _select_signing_kid(
+            list(_keys), prod, invalid=(invalid if prod else None))
+    kid = _current_key_id
+    key = _keys[kid]
+    material_error = credential_key_material_error_for(kid, key)
+    if material_error:
+        raise KeyringConfigError(
+            f"凭据签发密钥 kid={kid} 的材料不独立，拒绝签发：{material_error}")
+    return kid, key
+
+
+def forbid_derived_credential_read() -> bool:
+    """显式禁用「JWT_SECRET 派生」只读回退（默认关；迁移/回滚窗口后开启）。
+
+    真值口径与 security_config 的 GRAPE_ALLOW_* 一致：1/true/yes/on（忽略大小写与空白）。
+    """
+    return os.environ.get(FORBID_DERIVED_READ_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _get_key_by_id(key_id: str) -> bytes | None:
-    """按 key_id 查找密钥（用于解密旧密钥加密的数据）。"""
+    """按 key_id 查找密钥（用于解密旧密钥加密的数据）。
+
+    密钥环（security.json credential_keys）是唯一事实源；环里没有的 kid 再按
+    「JWT_SECRET 派生」归位一次（只读兼容历史信封：``derived`` /
+    ``derived-<8hex>`` / ``hkdf2-<8hex>``）。这条路径**不参与签发**——新信封永远
+    用环里的当前 kid，存量由 scripts/migrations/011 重封到独立密钥。
+    归位成功打一次性 WARNING：说明数据还挂在 JWT_SECRET 上（泄露即全解密）。
+
+    环内命中优先于一切开关：显式配置的 kid（包括 derived 家族名）按环内密钥解。
+    环内未命中且 ``GRAPE_FORBID_DERIVED_CREDENTIAL_READ`` 开启时不再派生回退，
+    返回 None（调用方按 unknown key 处理）并打一次性 WARNING；默认关闭以保留
+    迁移/回滚窗口。
+    """
     _load_keys()
-    return _keys.get(key_id)
+    key = _keys.get(key_id)
+    if key is not None:
+        return key
+    if forbid_derived_credential_read():
+        _warn_derived_read_forbidden_once(key_id)
+        return None
+    from src.kernel.security_config import derived_credential_key_for_kid
+    legacy = derived_credential_key_for_kid(key_id)
+    if legacy is None:
+        return None
+    _warn_legacy_derived_read_once(key_id)
+    return legacy
+
+
+def _warn_derived_read_forbidden_once(key_id: str) -> None:
+    global _forbid_derived_warned
+    if _forbid_derived_warned:
+        return
+    _forbid_derived_warned = True
+    log.warning(
+        "凭据解密：kid=%s 不在 credential_keys 环内，且 %s 已开启——禁止按 JWT_SECRET "
+        "派生回退读取，按 unknown key 处理。确认 scripts/migrations/011 已清零；若该 kid "
+        "仍需读取，请把它配入 credential_keys，或临时关闭该开关。",
+        key_id, FORBID_DERIVED_READ_ENV)
+
+
+def _warn_legacy_derived_read_once(key_id: str) -> None:
+    global _legacy_warned
+    if _legacy_warned:
+        return
+    _legacy_warned = True
+    log.warning(
+        "凭据密文仍挂在 JWT_SECRET 派生密钥上（kid=%s，只读兼容）——JWT_SECRET 泄露即可"
+        "解密这些凭据。请用 scripts/migrations/011_rewrap_derived_credential_envelopes.py "
+        "把它们重封到 credential_keys 里的独立密钥。", key_id)
 
 
 def audit_keyring(required_kids: list[str] | None = None) -> dict:
@@ -211,30 +388,49 @@ def startup_audit() -> None:
             log.warning("credential keyring startup audit: %s", res["error"])
     except Exception as e:  # noqa: BLE001 - 自检只提升可见性，不阻断启动
         log.warning("credential keyring startup audit skipped (non-fatal): %s", e)
+    try:
+        from src.kernel.security_config import check_kdf_salt_pin
+        check_kdf_salt_pin()
+    except Exception as e:  # noqa: BLE001 - 盐指纹不一致只告警，不阻断启动
+        log.warning("credential kdf salt pin check skipped (non-fatal): %s", e)
 
 
 def _ensure_signable_key() -> tuple[str, bytes]:
-    """获取签发密钥；生产环境若先前 latch 了 dev，改选环内非 dev（QA #4368 Optional）。
+    """获取签发密钥；当前 kid 在生产判据/应急开关下不可签发时改选。
 
-    `_current_key_id` 只在为空时赋值且 `_loaded` 会短路重选——进程若先以非生产判定
-    latch 了 dev、之后配置变为生产，旧实现会让此后所有凭据加密硬失败。这里与
-    `_load_keys` 的选择逻辑同源：环内有非 dev 就改选，只剩 dev 才拒绝。
+    生产判据下 dev 归 GRAPE_ALLOW_DEV_ENVELOPE、derived 家族归
+    GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY 分别放行，与 _select_signing_kid 同源；
+    独立 kid 的材料独立性在本函数、_get_current_key 与 _select_signing_kid 均按公开
+    校验拒绝，选不出可签发 kid 或材料不独立时抛 KeyringConfigError。家族判定统一用
+    strip 后的 kid，避免 ``"dev "`` 之类未规范化值被当作独立 kid。
     """
     global _current_key_id
     kid, key = _get_current_key()
-    if kid != DEV_KID:
+    from src.kernel.security_config import (
+        allow_derived_credential_key, allow_dev_envelope,
+        credential_key_material_error_for,
+        dev_envelope_forbidden_reasons, is_production)
+    prod = is_production() or bool(dev_envelope_forbidden_reasons())
+    material_error = credential_key_material_error_for(kid, key)
+    if material_error:
+        # 独立 kid 材料不独立：不签发，交 _select_signing_kid 按同一校验拒绝并带出原因
+        with _load_lock:
+            new_kid = _select_signing_kid(list(_keys), prod)
+            _current_key_id = new_kid
+            return new_kid, _keys[new_kid]
+    kid_norm = kid.strip()
+    if not prod:
         return kid, key
-    from src.kernel.security_config import is_production
-    if not is_production():
+    if kid_norm == DEV_KID and allow_dev_envelope():
+        return kid, key
+    if _is_derived_kid(kid_norm) and allow_derived_credential_key():
+        return kid, key
+    if kid_norm != DEV_KID and not _is_derived_kid(kid_norm):
         return kid, key
     with _load_lock:
-        non_dev = [k for k in _keys if k != DEV_KID]
-        if not non_dev:
-            raise KeyringConfigError(
-                "refusing to issue built-in 'dev' credential envelope in production"
-                "（公开常量，等价明文存凭据）：请配置真实 credential_keys")
-        _current_key_id = non_dev[0]
-        return _current_key_id, _keys[_current_key_id]
+        new_kid = _select_signing_kid(list(_keys), prod)
+        _current_key_id = new_kid
+        return new_kid, _keys[new_kid]
 
 
 def encrypt(plaintext: str) -> str:
@@ -242,17 +438,16 @@ def encrypt(plaintext: str) -> str:
 
     明文空字符串直接返回空字符串，不加密。
 
-    OMIT-2 修复：生产环境（GRAPE_CREDENTIAL_KEYS 已设置）要求 cryptography 库必须安装，
-    未安装时抛 RuntimeError 拒绝启动，而非降级为明文存储。
-
-    Issue #4367 B：生产判据命中（禁令，判据叠加不单看 is_production）时，
-    拒绝明文降级与 kid=dev 信封签发——公开常量信封在生产库里是注定解不开的
-    静默数据损坏（3,430 行存量的事故形态），必须让写入方立即可见地失败。
+    生产判据命中时拒绝明文降级、dev 信封与未显式放行的派生家族信封：dev 是公开
+    常量，派生密钥由 JWT_SECRET 推出（泄露即可解密），两者都会写出生产侧注定
+    解不开或不该由 JWT_SECRET 解开的密文。cryptography 缺失时按同一判据拒绝降级。
     """
     if not plaintext:
         return ""
 
-    from src.kernel.security_config import forbid_dev_envelope_reason
+    from src.kernel.security_config import (
+        allow_derived_credential_key, dev_envelope_forbidden_reasons,
+        forbid_dev_envelope_reason)
     _forbidden = forbid_dev_envelope_reason()
 
     try:
@@ -281,8 +476,9 @@ def encrypt(plaintext: str) -> str:
 
     # Issue #4368：生产写侧不签发 dev 信封（环内有非 dev 就改选，只剩 dev 才拒绝）。
     kid, key = _ensure_signable_key()
+    kid_norm = kid.strip()
     # Issue #4367 B：禁令判据叠加（目标库 DSN/env/主机命中即算）——信封 kid 落库前最后闸口。
-    if _forbidden and kid == DEV_KID:
+    if _forbidden and kid_norm == DEV_KID:
         raise KeyringConfigError(
             "refusing to seal credentials with the built-in 'dev' key while dev-envelope "
             f"issuance is forbidden (production signals: {_forbidden}): the sealed rows "
@@ -290,6 +486,29 @@ def encrypt(plaintext: str) -> str:
             "credential_keys in configs/security.json; emergency override requires explicit "
             "GRAPE_ALLOW_DEV_ENVELOPE=1 (Issue #4367 B)."
         )
+    # 派生家族不受 dev 应急开关放行：JWT_SECRET 泄露即可解密这类信封。
+    # _forbidden 在 allow_dev 打开时为空，这里按原始判据独立判定，作为落库前最后闸口。
+    if _is_derived_kid(kid_norm) and not allow_derived_credential_key():
+        _prod_reasons = _forbidden or "; ".join(dev_envelope_forbidden_reasons())
+        if _prod_reasons:
+            raise KeyringConfigError(
+                "refusing to seal credentials with a JWT-derived key while credential-key "
+                f"derivation is forbidden (kid={kid}, production signals: {_prod_reasons}): "
+                "the sealed rows would be decryptable by anyone holding JWT_SECRET. Configure "
+                "an independent credential_keys kid in configs/security.json; emergency override "
+                "requires explicit GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY=1 (GRAPE_ALLOW_DEV_ENVELOPE "
+                "does not permit derived keys)."
+            )
+    # 独立 kid 复用 JWT/dev 公钥材料：即使 _ensure_signable_key 被替换或状态陈旧，
+    # 落库前仍按与启动门禁同源的公开校验拒绝（材料命中不依赖生产判据）。
+    if kid_norm != DEV_KID and not _is_derived_kid(kid_norm):
+        from src.kernel.security_config import credential_key_material_error_for
+        _material_error = credential_key_material_error_for(kid_norm, key)
+        if _material_error:
+            raise KeyringConfigError(
+                "refusing to seal credentials with non-independent key material "
+                f"(kid={kid}): {_material_error}. Configure a random credential_keys kid "
+                "unrelated to JWT_SECRET / jwt.secret_keys.")
     nonce = secrets.token_bytes(12)
     aesgcm = AESGCM(key)
     ciphertext = aesgcm.encrypt(nonce, plaintext.encode(), None)
@@ -364,3 +583,34 @@ def decrypt(encrypted: str) -> str:
         raise  # 透传 key_id 不存在的 ValueError
     except Exception as e:
         raise ValueError(f"Decrypt failed: {e}")
+
+
+def decrypt_field_or_empty(raw: str, *, field: str = "unknown", repo_key: str = "") -> str:
+    """凭据字段统一安全解密入口：失败返回空串 + 指标计数 + WARNING（绝不返回密文）。
+
+    供已迁移的 webhook_secret / bot / webhook 平台列 / rc 凭据等「读侧允许降级」
+    入口共用（历史直接 decrypt 点尚未全量迁移）；需要显式失败语义的调用方仍使用
+    ``decrypt``。返回值空表示「无凭据或解不开」，运维可通过
+    ``grape_repo_credential_decrypt_failures_total`` 区分二者。
+    """
+    if not raw:
+        return ""
+    try:
+        return decrypt(raw) or ""
+    except Exception as e:  # noqa: BLE001 - 读路径 fail-closed
+        provider = ""
+        try:
+            rk = str(repo_key or "")
+            provider = rk.split(":", 1)[0] if ":" in rk else ""
+        except Exception:
+            provider = ""
+        try:
+            from src.domains.insight.observability import (
+                record_repo_credential_decrypt_failure,
+            )
+            record_repo_credential_decrypt_failure(field=field, provider=provider)
+        except Exception:
+            pass
+        log.warning(f"credential decrypt failed, treated as unset: field={field} "
+                    f"provider={provider or 'unknown'} error={type(e).__name__}")
+        return ""

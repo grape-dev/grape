@@ -47,6 +47,13 @@ _CTRL_TTL = 30          # 秒；签发到使用是背靠背 HTTP（来源：设�
 # _USED_MAX 来源：单进程可驻留一次性票上限 ≈ 8192 张/30s ≈ 273 QPS resolve，超出现网形态一个量级
 _CTRL_SKEW = 2          # 秒；跨机时钟容忍（阶段 2 才真的跨机，但先留余量）
 
+# 票据密钥不可用（生产判据下缺/弱密钥或 config 池非法）：不是票坏了，而是配置故障，
+# 路由按 503 返回可操作提示，不能落成 FastAPI 500。
+_CTRL_UNAVAILABLE = "unavailable"
+_CTRL_UNAVAILABLE_DETAIL = (
+    "control-plane ticket unavailable: configure GRAPE_LLM_TOKEN_SECRET or "
+    "security.json llm_broker.secret_keys (>=32 chars, distinct from JWT_SECRET)")
+
 # 一次性票的已用表：键=整票哈希，值=该票 exp（到点即失效，无需单独扫描）
 _USED: "OrderedDict[str, int]" = OrderedDict()
 _USED_MAX = 8192
@@ -54,17 +61,21 @@ _USED_LOCK = threading.Lock()
 
 
 def _ctrl_secret() -> bytes:
-    """控制面⇄数据面内部票密钥（与用户票据同一 GRAPE_LLM_TOKEN_SECRET）。
+    """控制面⇄数据面内部票**签发**密钥（与用户票据共用当前签发密钥）。
 
-    派生公式单点权威在 token.shared_secret()——本侧 import 消费，
-    不得复制实现（两侧公式漂移=数据面自签 ctrl 票恒 401）。"""
+    当前密钥解析单点权威在 token.shared_secret()（config 池 kid_current > env >
+    开发派生）——本侧 import 消费，不得复制实现（两侧漂移=数据面自签 ctrl 票恒 401）。
+    验签候选（池内旧密钥/迁移期 env）由 token.shared_verify_secrets() 提供。"""
     from src.domains.runtime.agents.sandbox import token as _tk
     return _tk.shared_secret()
 
 
+def _sign_message(task_id: str, exp: int, nonce: str) -> bytes:
+    return f"ctrl|{task_id}|{exp}|{nonce}".encode()
+
+
 def _sign(task_id: str, exp: int, nonce: str) -> str:
-    msg = f"ctrl|{task_id}|{exp}|{nonce}".encode()
-    return hmac.new(_ctrl_secret(), msg, hashlib.sha256).hexdigest()
+    return hmac.new(_ctrl_secret(), _sign_message(task_id, exp, nonce), hashlib.sha256).hexdigest()
 
 
 def issue_ctrl_ticket(task_id: str) -> str:
@@ -111,7 +122,11 @@ def reset_used_for_tests() -> None:
 def verify_ctrl_ticket(token: str, task_id: str = "") -> Tuple[bool, str]:
     """两步校验 + 一次性登记。
 
-    返回 (ok, reason)。reason ∈ {"", invalid, expired, object_mismatch, used}。
+    返回 (ok, reason)。reason ∈ {"", invalid, expired, object_mismatch, used,
+    unavailable}；unavailable 表示签名密钥配置不可用（路由映射 503，需配置
+    llm_broker.secret_keys 或 GRAPE_LLM_TOKEN_SECRET），与票本身无效的 401 区分。
+    签名校验对 shared_verify_secrets() 全部候选逐一尝试（tkh1/ctr1 票面均不含 kid，
+    轮换期旧密钥仍在池内即可验旧票）。
     校验顺序：格式 → 签名 → 过期 → 对象 → 一次性（过期票不占表）。
     """
     parts = (token or "").split(".")
@@ -122,8 +137,16 @@ def verify_ctrl_ticket(token: str, task_id: str = "") -> Tuple[bool, str]:
         exp = int(t_exp)
     except ValueError:
         return False, "invalid"
-    # ① 先判真伪：用票面自带信息重算签名
-    if not hmac.compare_digest(_sign(t_task, exp, t_nonce), t_sig):
+    # ① 先判真伪：用票面自带信息在全部验签候选上重算签名
+    from src.domains.runtime.agents.sandbox import token as _tk
+    try:
+        candidates = _tk.shared_verify_secrets()
+    except RuntimeError:
+        return False, _CTRL_UNAVAILABLE
+    msg = _sign_message(t_task, exp, t_nonce)
+    if not any(
+            hmac.compare_digest(hmac.new(secret, msg, hashlib.sha256).hexdigest(), t_sig)
+            for secret in candidates):
         return False, "invalid"
     # ② 过期（含时钟容忍）
     if time.time() > exp + _CTRL_SKEW:
@@ -138,7 +161,17 @@ def verify_ctrl_ticket(token: str, task_id: str = "") -> Tuple[bool, str]:
 
 
 def _http_for(reason: str) -> int:
-    return 403 if reason == "object_mismatch" else 401
+    if reason == "object_mismatch":
+        return 403
+    if reason == _CTRL_UNAVAILABLE:
+        return 503
+    return 401
+
+
+def _denied_content(reason: str) -> dict:
+    if reason == _CTRL_UNAVAILABLE:
+        return {"detail": _CTRL_UNAVAILABLE_DETAIL}
+    return {"detail": f"control-plane ticket {reason}"}
 
 
 def _audit(request: Request, task_id: str, result: str, ticket: str = "",
@@ -173,8 +206,7 @@ def ctrl_resolve(task_id: str, request: Request):
     ok, reason = verify_ctrl_ticket(ticket, task_id)
     if not ok:
         _audit(request, task_id, "denied", ticket, status=_http_for(reason))
-        return JSONResponse(status_code=_http_for(reason),
-                            content={"detail": f"control-plane ticket {reason}"})
+        return JSONResponse(status_code=_http_for(reason), content=_denied_content(reason))
 
     # 吊销状态（阶段 3 C3：失效名单为权威）。名单表归 runtime 域，本端点跑在
     # worker，session_manager.db 即该库。建表只在迁移/启动路径（MIGRATION 已注册
@@ -245,14 +277,12 @@ async def ctrl_usage(request: Request):
         ok, reason = verify_ctrl_ticket(ticket, "")
         if not ok:
             _audit(request, "", "denied", ticket, status=_http_for(reason))
-            return JSONResponse(status_code=_http_for(reason),
-                                content={"detail": f"control-plane ticket {reason}"})
+            return JSONResponse(status_code=_http_for(reason), content=_denied_content(reason))
         return JSONResponse(status_code=422, content={"detail": "task_id and events required"})
     ok, reason = verify_ctrl_ticket(ticket, task_id)
     if not ok:
         _audit(request, task_id, "denied", ticket, status=_http_for(reason))
-        return JSONResponse(status_code=_http_for(reason),
-                            content={"detail": f"control-plane ticket {reason}"})
+        return JSONResponse(status_code=_http_for(reason), content=_denied_content(reason))
     events = body.get("events") if isinstance(body, dict) else None
     if not isinstance(events, list):
         return JSONResponse(status_code=422, content={"detail": "task_id and events required"})

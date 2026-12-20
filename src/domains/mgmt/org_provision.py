@@ -628,7 +628,8 @@ def _org_host_fast_bot_state(ctx: dict, org: dict, repo_key: str,
     if use_path_b:
         bot_usable = False
         return bot_usable, True, secrets.token_urlsafe(32), ctx["owner_token"]
-    return bot_usable, False, "", bot_token
+    # 2026-12-19（无灰度）：路径 A 也用仓库级随机密钥，token 不再当 hook password
+    return bot_usable, False, secrets.token_urlsafe(32), bot_token
 
 
 def _org_host_fast_write(ctx: dict, org: dict, repo_key: str,
@@ -652,7 +653,7 @@ def _org_host_fast_write(ctx: dict, org: dict, repo_key: str,
         (ctx["bot_token"], ctx["bot_user"]) if bot_usable else ("", ""))
     add_managed_repo(
         repo_key, ctx["owner"], ctx["name"], webhook_id=hook_id,
-        **{hcfg["db_token_field"]: "" if use_path_b else webhook_token,
+        **{hcfg["db_token_field"]: "" if (use_path_b or webhook_secret) else webhook_token,
            hcfg["db_bot_token_field"]: bot_tok_db},
         bot_username=bot_name_db, org_id=ctx["bound_org_id"],
         host_user_id=(str(ctx["host_user"].get("id") or "") if use_path_b else 0),

@@ -7606,6 +7606,17 @@ def repo_secret_decrypt(raw: str) -> str:
     return _impl(raw)
 
 
+def repo_secret_encrypt(plain: str) -> str:
+    """repo 凭据写侧统一加密（空串直通）。
+
+    供跨域写点使用（如 runtime 的 devops_agent_session.repo_gitcode_token），
+    避免各域自拼 `_encrypt_repo_secret` 造成编码口径漂移。
+    """
+    from src.domains.mgmt.user.db import _encrypt_repo_secret as _impl
+
+    return _impl(plain)
+
+
 # 原名别名：调用点只换模块路径，函数名与 `as` 别名一律不动。
 get_credentials = credential_list
 get_gitcode_token = gitcode_token
