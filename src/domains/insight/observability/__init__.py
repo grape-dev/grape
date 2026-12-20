@@ -1177,6 +1177,28 @@ ENV_EXTRA_DECRYPT_FAILURES = Counter(
 )
 
 
+# ===== repo/webhook 凭据解密失败 =====
+# 读取入口此前各自 try/except 后静默返回空串，密钥环变更时表现为「全平台 token
+# 变空、投递全 403」却无指标可告警。所有读取入口统一走 decrypt_field_or_empty，
+# 失败按 (field, provider) 计数并打 WARNING；field/provider 为低基数字典值。
+REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC = "grape_repo_credential_decrypt_failures_total"
+
+REPO_CREDENTIAL_DECRYPT_FAILURES = Counter(
+    REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC,
+    "Repo/webhook credential field decrypt failures handled as empty, by field/provider. "
+    "Increase after keyring change means tokens/webhook secrets are being read as unset.",
+    ["field", "provider"],
+    registry=registry,
+)
+
+
+def record_repo_credential_decrypt_failure(field: str = "unknown", provider: str = "unknown"):
+    """凭据字段解密失败计数（超长/未知标签归一，防高基数）。"""
+    f = (field or "").strip()[:40] or "unknown"
+    p = (provider or "").strip().lower()[:40] or "unknown"
+    REPO_CREDENTIAL_DECRYPT_FAILURES.labels(field=f, provider=p).inc()
+
+
 def record_env_extra_decrypt_failure(code: str = "env_extra_decrypt_failed", kid: str = ""):
     """env_extra 解密失败计数（契约外 code 归 unknown：不丢数、不加高基数标签）。"""
     c = (code or "").strip().lower()

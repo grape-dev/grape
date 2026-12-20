@@ -364,3 +364,33 @@ def decrypt(encrypted: str) -> str:
         raise  # 透传 key_id 不存在的 ValueError
     except Exception as e:
         raise ValueError(f"Decrypt failed: {e}")
+
+
+def decrypt_field_or_empty(raw: str, *, field: str = "unknown", repo_key: str = "") -> str:
+    """凭据字段统一安全解密入口：失败返回空串 + 指标计数 + WARNING（绝不返回密文）。
+
+    供 webhook_secret / bot / webhook 平台列 / rc 凭据等「读侧允许降级」入口共用；
+    需要显式失败语义的调用方仍使用 ``decrypt``。返回值空表示「无凭据或解不开」，
+    运维可通过 ``grape_repo_credential_decrypt_failures_total`` 区分二者。
+    """
+    if not raw:
+        return ""
+    try:
+        return decrypt(raw) or ""
+    except Exception as e:  # noqa: BLE001 - 读路径 fail-closed
+        provider = ""
+        try:
+            rk = str(repo_key or "")
+            provider = rk.split(":", 1)[0] if ":" in rk else ""
+        except Exception:
+            provider = ""
+        try:
+            from src.domains.insight.observability import (
+                record_repo_credential_decrypt_failure,
+            )
+            record_repo_credential_decrypt_failure(field=field, provider=provider)
+        except Exception:
+            pass
+        log.warning(f"credential decrypt failed, treated as unset: field={field} "
+                    f"provider={provider or 'unknown'} error={type(e).__name__}")
+        return ""

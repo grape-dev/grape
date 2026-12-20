@@ -248,8 +248,10 @@ def test_s10_github_reuse_route_wiring(monkeypatch):
                  "WEBHOOK_REUSE_REBUILD", "WEBHOOK_REUSE_ERROR"):
         assert getattr(repos_mod, name, None) is not None, f"缺失导入 {name}"
     src = inspect.getsource(repos_mod.host_repo)
-    assert "ensure_github_hook_consistent" in src, "复用分支未接自愈 helper"
-    assert "WEBHOOK_REUSE_REUSE" in src, "复用分支未判定 action"
+    assert "webhook_url=webhook_url" in src, "复用判定未传 webhook_url，方言自愈无法执行"
+    rm_src = inspect.getsource(rm.resolve_webhook_reuse)
+    assert "verify_webhook_reuse" in rm_src, "GitHub 复用校验未下沉到 resolve_webhook_reuse"
+    assert '_reuse["action"]' in src, "复用分支未判定 action"
 
 
 def test_s11_alignment_metric_is_registered(monkeypatch):

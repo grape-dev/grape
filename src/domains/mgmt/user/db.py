@@ -3748,8 +3748,8 @@ def get_webhook_verify_token(repo_key: str) -> str:
                 # 2026-12-19（明文回填配套）：本列可能已是 N3 信封密文。直接返回密文会让
                 # HMAC/token 比对恒失败（该仓投递全量 403）。读侧统一经解密口：
                 # 历史明文无分隔符 → 原样返回，密文 → 解密，解不开 → 空（回落下一档）。
-                from src.domains.mgmt.public import _decrypt_repo_secret as _dec
-                return _dec(row[0]) or ""
+                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                return decrypt_field_or_empty(row[0], field="webhook_token", repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_webhook_verify_token: query {_wt_field} failed: {e}")
     # 3. fallback：兼容旧数据（未迁移的仓库）
@@ -7970,12 +7970,8 @@ def _decode_webhook_secret(raw: str) -> str:
     """
     if not raw:
         return ""
-    try:
-        return _decrypt_repo_secret(raw)
-    except Exception as e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
-        log.warning(f"webhook_secret: decrypt failed, treated as unset "
-                    f"(kid missing or envelope broken): {type(e).__name__}")
-        return ""
+    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+    return decrypt_field_or_empty(raw, field="webhook_secret")
 
 
 def _clear_repo_path_b_identity(rk: str):

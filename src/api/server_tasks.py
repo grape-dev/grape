@@ -376,6 +376,12 @@ async def start_mgmt_tasks(app) -> dict:
         h["webhook_alignment_started"] = bool(start_webhook_alignment_scheduler())
     except Exception as e:
         log.warning(f"Webhook alignment scheduler start failed: {e}")
+    try:
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            log.info("Local direct engine recognition disabled (explicit flag or cluster/prod env/config)")
+    except Exception as _le:
+        log.warning(f"Local engine disable startup probe failed: {_le}")
     # Issue #5374：存量 webhook password 自动轮换（15min，按平台游标小批推进，无人工入口）
     try:
         from src.domains.mgmt.user.webhook_secret_rotation import start_webhook_rotation_scheduler

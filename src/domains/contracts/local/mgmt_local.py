@@ -77,12 +77,8 @@ def _repo_credential(repo_key: str, cred_type: str) -> str:
         return ""
     if not raw:
         return ""
-    try:
-        from src.domains.mgmt.public import _decrypt_repo_secret
-        return _decrypt_repo_secret(raw) or ""
-    except Exception as e:
-        log.warning(f"mgmt_local: repo credential decrypt failed ({repo_key}, {cred_type}): {e}")
-        return ""
+    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+    return decrypt_field_or_empty(raw, field=cred_type, repo_key=repo_key)
 
 
 def _as_int(value, default: int = 0) -> int:
@@ -184,22 +180,16 @@ class MgmtServiceLocal(MgmtService):
                 # （旧顺序 rc 在前且已解密，故此前不暴露）。解密口径与
                 # `db.get_platform_webhook_token` 一致：历史明文无分隔符原样返回。
                 # 解不开（密钥环变更）时置空、回落 rc，不让密文进入验签。
-                try:
-                    from src.domains.mgmt.public import _decrypt_repo_secret as _dec
-                    platform_col = str(_dec(platform_col) or "")
-                except Exception as _e:  # noqa: BLE001 - 解密失败不得炸验签读路径
-                    log.warning(f"webhook platform column decrypt failed ({repo_key}): {_e}")
-                    platform_col = ""
+                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                platform_col = str(decrypt_field_or_empty(
+                    platform_col, field="platform_webhook", repo_key=repo_key) or "")
             # Issue #5374 C1：secret 列落库为信封密文（存量明文无冒号原样返回），
             # 验签前必须解密；解不开按未配置 → 回落平台列 / rc，绝不拿密文验签。
             webhook_secret = str(data.get("webhook_secret") or "")
             if webhook_secret:
-                try:
-                    from src.domains.mgmt.public import _decrypt_repo_secret as _dec_ws
-                    webhook_secret = str(_dec_ws(webhook_secret) or "")
-                except Exception as _e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
-                    log.warning(f"webhook_secret decrypt failed ({repo_key}): {type(_e).__name__}")
-                    webhook_secret = ""
+                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                webhook_secret = str(decrypt_field_or_empty(
+                    webhook_secret, field="webhook_secret", repo_key=repo_key) or "")
             _rc_token = ""
             try:
                 _rc_token = str(_repo_credential(repo_key, "webhook") or "")
@@ -378,12 +368,8 @@ class MgmtServiceLocal(MgmtService):
                 raw = str(val or "")
                 if not raw:
                     return ""
-                try:
-                    from src.domains.mgmt.public import _decrypt_repo_secret as _dec
-                    return str(_dec(raw) or "")
-                except Exception as _e:  # noqa: BLE001 - 解密失败按未配置处理，绝不把密文交给调用方
-                    log.warning(f"get_bot_config: platform column decrypt failed ({repo_key}): {_e}")
-                    return ""
+                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                return str(decrypt_field_or_empty(raw, field="platform_bot", repo_key=repo_key) or "")
 
             bot_token = (
                 _repo_credential(repo_key, "bot")

@@ -635,7 +635,7 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
 
 
 def test_repair_host_ping_rebuild_failure_persists_new_state(monkeypatch):
-    """Required：重建后 ping 仍失败时，新 hook_id/secret 必须落库自洽（不得留旧值）。"""
+    """复用 ping 不一致时统一走方言级自愈重建，新 hook_id/secret 落库自洽。"""
     cfg = _repair_cfg(dialect="github_web", find_id=88, created_id=777)
     added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-OLD")
     monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "owner-token")
@@ -645,8 +645,8 @@ def test_repair_host_ping_rebuild_failure_persists_new_state(monkeypatch):
                         lambda *a, **kw: align_mod.PING_MISMATCH)
     out = repos_mod.repair_host(owner="o", repo="r", provider="github",
                                 user={"id": "u1", "username": "alice"})
-    assert out["status"] == "error" and out["host_status"] == "webhook_mismatch"
-    assert added, "失败分支必须落库新 hook 状态"
+    assert out["status"] == "ok", out
+    assert added, "重建后必须落库新 hook 状态"
     kwargs = added[-1][1]
     assert kwargs["webhook_id"] == 777, "库内 hook_id 必须指向新建的 hook"
     assert kwargs["webhook_secret"] and kwargs["webhook_secret"] != "S-OLD"
@@ -1196,15 +1196,12 @@ def test_repair_host_ping_rebuild_writes_audit_row(monkeypatch):
                           user={"id": "u1", "username": "alice"})
     rebuild_rows = [r for r in rows if r["detail"].get("action") == "rebuild"]
     assert rebuild_rows, f"ping 强制重建必须留痕：{rows}"
-    assert rebuild_rows[0]["detail"]["reason"] == "repair_ping_mismatch"
+    assert rebuild_rows[0]["detail"]["reason"] == "self_heal_ping_mismatch"
     assert rebuild_rows[0]["detail"]["hook_id"] == 88
     assert rebuild_rows[0]["operator_id"] == "u1"
-    # CS2-04：重建后建新 hook 的那条 create 行必须如实写成 after_rebuild，
-    # 不能声称「原本没有 hook」（旧 hook 88 刚被删掉）。
-    create_rows = [r for r in rows if r["detail"].get("action") == "create"]
-    assert len(create_rows) == 1, f"重建只应有一条 create 行：{create_rows}"
-    assert create_rows[0]["detail"]["reason"] == "repair_host:after_rebuild"
-    assert create_rows[0]["detail"]["hook_id"] == 777
+    # 统一自愈重建由 ensure_github_hook_consistent 在新 hook 建成功后直接返回，
+    # rebuild 行带 new_hook_id；入口不再二次建 hook。
+    assert rebuild_rows[0]["detail"].get("new_hook_id") == 777
     assert added, "重建后仍要落库新 hook 状态"
 
 

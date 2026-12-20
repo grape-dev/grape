@@ -1182,3 +1182,14 @@ def test_rotation_scheduler_worker_runs_auto_cycle(monkeypatch):
             await m.stop_webhook_rotation_scheduler()
 
     asyncio.run(_main())
+
+
+def test_decrypt_field_or_empty_counts_failure_without_leaking(monkeypatch, caplog):
+    from src.domains.mgmt.auth import credential_crypto as cc
+    monkeypatch.setattr(cc, "decrypt", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("unknown kid")))
+    with caplog.at_level("WARNING"):
+        out = cc.decrypt_field_or_empty("deadkid:AAAA:BBBB", field="webhook_secret",
+                                        repo_key="gitcode:o/r")
+    assert out == ""
+    assert "field=webhook_secret" in caplog.text
+    assert "deadkid:AAAA:BBBB" not in caplog.text

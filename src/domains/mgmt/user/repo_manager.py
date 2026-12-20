@@ -1793,10 +1793,18 @@ def get_hosting_provider_config(provider: str) -> dict:
         "setup_webhook": _setup_w,
         "remove_webhook": _remove_w,
         # gitee_v5 方言 hooks 列表回显 password：复用已有 hook 前先回读比对；
-        # github_web 无此字段，保持 None（调用方标记未校验上游）。
+        # github_web 无此字段，改用 ping 自愈（方言级校验下沉到 resolve_webhook_reuse，
+        # 三个托管入口走同一条路径，避免只有 host_repo 生效）。
         "read_webhook_password": (
             functools.partial(get_webhook_password, api_base=_ab)
             if _wd == "gitee_v5" else None
+        ),
+        "verify_webhook_reuse": (
+            (lambda cfg, token, owner, repo, webhook_url, hook_id, secret,
+                    repo_key="", actor_user_id="": ensure_github_hook_consistent(
+                        cfg, owner, repo, webhook_url, hook_id, secret, token,
+                        repo_key=repo_key, actor_user_id=actor_user_id))
+            if _wd == "github_web" else None
         ),
         # 卡派生回调后缀（卡缺失已被上方 fail-closed 拦截，fallback 恒不触发）
         "webhook_url_suffix": _webhook_path_from_card(provider, f"/webhook/{provider}"),
@@ -2094,7 +2102,8 @@ def resolve_hosting_webhook_secret(*, generate=None) -> str:
 def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | None,
                           owner_webhook: bool, *, stored_secret: str | None = None,
                           remove_args: tuple | None = None,
-                          remove_args_provider=None, actor_user_id="") -> dict:
+                          remove_args_provider=None, actor_user_id="",
+                          webhook_url: str = "") -> dict:
     """四个托管入口共用的「复用 or 删旧重建」判定（Issue #5374 B 档唯一实现）。
 
     决策表（2026-12-19 无灰度后路径 A 也恒写仓库级随机密钥）：
@@ -2198,6 +2207,48 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
             # 上游仍是旧值：删旧重建，不能假重复用
             _upstream_mismatch = True
         else:
+            _verify = cfg.get("verify_webhook_reuse")
+            if not callable(_verify) and cfg.get("webhook_dialect") == "github_web":
+                _verify = (lambda c, token, owner, repo, url, hid, sec,
+                                  repo_key="", actor_user_id="": ensure_github_hook_consistent(
+                                      c, owner, repo, url, hid, sec, token,
+                                      repo_key=repo_key, actor_user_id=actor_user_id))
+            _vargs = tuple(remove_args) if remove_args else None
+            if callable(_verify) and webhook_url:
+                if _vargs is None and callable(remove_args_provider):
+                    try:
+                        _vargs = tuple(remove_args_provider() or ())
+                    except Exception as e:  # noqa: BLE001 - 取不到令牌只影响可校验性，不阻断复用
+                        log.warning(f"resolve_webhook_reuse: verify token unavailable "
+                                    f"({repo_key}, hook={existing_id}): {e}")
+                        _vargs = None
+            if callable(_verify) and _vargs and len(_vargs) >= 3 and webhook_url:
+                try:
+                    _health = _verify(cfg, _vargs[0], _vargs[1], _vargs[2], webhook_url,
+                                      existing_id, stored, repo_key=repo_key,
+                                      actor_user_id=actor_user_id) or {}
+                except Exception as e:  # noqa: BLE001 - 探测异常按未校验，保留 hook
+                    log.warning(f"resolve_webhook_reuse: verify reuse raised "
+                                f"({repo_key}, hook={existing_id}): {e}")
+                    _health = {"action": "unknown"}
+                _act = str(_health.get("action") or "unknown")
+                if _act == "healthy":
+                    _res = _result(WEBHOOK_REUSE_REUSE, stored, existing_id,
+                                   "stored_secret_verified")
+                    _res["verified"] = True
+                    return _res
+                if _act == "rebuilt":
+                    _res = _result(WEBHOOK_REUSE_REUSE, str(_health.get("secret") or stored),
+                                   int(_health.get("hook_id") or existing_id),
+                                   "stored_secret_rebuilt_after_ping")
+                    _res["verified"] = True
+                    return _res
+                if _act == "error":
+                    return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "ping_rebuild_failed")
+                _res = _result(WEBHOOK_REUSE_REUSE, stored, existing_id,
+                               "stored_secret_upstream_unverified")
+                _res["verified"] = False
+                return _res
             _res = _result(WEBHOOK_REUSE_REUSE, stored, existing_id, "stored_secret")
             _res["verified"] = None
             return _res

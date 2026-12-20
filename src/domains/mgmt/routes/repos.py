@@ -11,7 +11,7 @@ from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
     fetch_repos_with_role, setup_webhook, find_existing_webhook, create_repo,
     resolve_use_path_b, resolve_webhook_reuse, owner_webhook_mode,
-    ensure_github_hook_consistent, remove_repo_webhook, new_webhook_secret,
+    new_webhook_secret,
     resolve_hosting_webhook_secret,
     audit_webhook_write,
     WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR,
@@ -1708,6 +1708,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         _last_code = "host_failed"
         _last_err = None
         _reuse_failed = ""
+        _webhook_verified = None
         for _idx in range(_max_attempts):
             _attempts = _idx + 1
             try:
@@ -1729,12 +1730,14 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                     _reuse = resolve_webhook_reuse(
                         _hcfg, _repo_key, existing_id, _owner_webhook,
                         remove_args=(_wh_token, owner, repo_name),
-                        actor_user_id=user.get("id") or 0)
+                        actor_user_id=user.get("id") or 0,
+                        webhook_url=webhook_url)
                     existing_id = _reuse["hook_id"]
                     _webhook_secret = _reuse["secret"]
                     # CS2-04：rebuild 分支的旧 hook 已被 resolve 删掉，随后由本入口建新 hook——
                     # 留痕必须记 after_rebuild，否则审计写「no_existing_hook」与事实相反。
                     _hook_rebuilt = _reuse["action"] == WEBHOOK_REUSE_REBUILD
+                    _webhook_verified = _reuse.get("verified")
                     if _reuse["action"] == WEBHOOK_REUSE_ERROR:
                         _reuse_failed = _host_error_text("webhook_mismatch")
                         raise RuntimeError(
@@ -1829,7 +1832,9 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         except Exception:
             pass
         return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
-                "hosted": True, "webhook_id": _hook_id, "message": "仓库创建并托管成功"}
+                "hosted": True, "webhook_id": _hook_id,
+                "webhook_verified": _webhook_verified,
+                "message": "仓库创建并托管成功"}
 
     return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider, "hosted": False, "message": "仓库创建成功"}
 
@@ -2251,7 +2256,7 @@ def _secret_clear_failed_http() -> HTTPException:
 def _apply_webhook_reuse(hcfg, repo_key: str, existing_id, owner_webhook, *,
                          remove_args=None, remove_args_provider=None,
                          stored_secret=None, actor_user_id="", mark=None,
-                         entry: str = "host_repo"):
+                         entry: str = "host_repo", webhook_url: str = ""):
     """调用唯一复用判定，并把 `error` 分支收口成结构化 502（CS1-01/CS1-14）。
 
     四个托管入口此前各自「调 helper + 判 error + 拼 502」，同一语义多份实现；
@@ -2260,7 +2265,7 @@ def _apply_webhook_reuse(hcfg, repo_key: str, existing_id, owner_webhook, *,
     reuse = resolve_webhook_reuse(
         hcfg, repo_key, existing_id, owner_webhook, stored_secret=stored_secret,
         remove_args=remove_args, remove_args_provider=remove_args_provider,
-        actor_user_id=actor_user_id)
+        actor_user_id=actor_user_id, webhook_url=webhook_url)
     if reuse["action"] == WEBHOOK_REUSE_ERROR:
         if callable(mark):
             mark("webhook_mismatch", "webhook_mismatch", _host_error_text("webhook_mismatch"))
@@ -2977,31 +2982,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     # 惰性求值：纯复用（库里有密钥）不需要删 hook，也就不该因为
                     # 缺所有者令牌而 400（旧写法在参数里提前调 _path_b_owner_token）。
                     remove_args_provider=lambda: (_path_b_owner_token(), owner, repo_name),
-                    mark=_gh_mark, entry="host_repo GitHub")
+                    mark=_gh_mark, entry="host_repo GitHub", webhook_url=webhook_url)
                 existing_id = _gh_reuse["hook_id"]
                 _gh_webhook_secret = _gh_reuse["secret"]
                 _hook_rebuilt = _gh_reuse["action"] == WEBHOOK_REUSE_REBUILD
-                # Issue #5374 复审：复用自愈——库内有密钥 ≠ 上游 hook 用同一密钥。
-                # 复用（未重建）时做一次 ping；失败删旧重建一次，仍失败 loud fail。
-                if (_gh_reuse["action"] == WEBHOOK_REUSE_REUSE and _gh_owner_webhook
-                        and _gh_webhook_secret and existing_id):
-                    _gh_health = ensure_github_hook_consistent(
-                        _hcfg, owner, repo_name, webhook_url, existing_id,
-                        _gh_webhook_secret, _owner_token or "",
-                        repo_key=repo_key, actor_user_id=user.get("id") or 0)
-                    if _gh_health["action"] == "rebuilt":
-                        existing_id = _gh_health["hook_id"]
-                        _gh_webhook_secret = _gh_health["secret"]
-                        _hook_rebuilt = True
-                        _gh_mark("partial", "webhook_rebuilt", "")
-                        log.warning(f"host_repo GitHub: reuse ping failed, rebuilt once "
-                                    f"repo={repo_key} hook={existing_id}")
-                    elif _gh_health["action"] == "error":
-                        _gh_mark("webhook_mismatch", "webhook_mismatch",
-                                 _host_error_text("webhook_mismatch"))
-                        log.warning(f"host_repo GitHub: reuse ping rebuild failed "
-                                    f"repo={repo_key}: {_gh_health.get('error')}")
-                        raise _webhook_mismatch_http()
+                # 复用校验/自愈已下沉到 resolve_webhook_reuse（方言级，三入口同路径）。
             if existing_id:
                 # Issue #372 §16.3a: 先检查 bot 协作者状态，error 时降级到路径 B（再写 DB）
                 _bot_result = {"bot_collaborator_needed": False}
@@ -3047,7 +3032,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     return _apply_credential_gate(
                         repo_key,
                         {"message": "仓库已托管（复用已有 webhook）",
-                         "webhook_id": existing_id, **_bot_result},
+                         "webhook_id": existing_id,
+                         "webhook_verified": _gh_reuse.get("verified"), **_bot_result},
                         _mark_fn=_gh_mark, _finalize=_finalize_host_write)
 
             # Issue #372 §16.3a: 先检查 bot 协作者状态再建 webhook + 写 DB
@@ -3332,7 +3318,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _reuse = _apply_webhook_reuse(
                 _hcfg, repo_key, existing_id, _owner_webhook,
                 remove_args=(webhook_token, owner, repo_name),
-                actor_user_id=user.get("id") or 0, mark=_mark, entry="host_repo")
+                actor_user_id=user.get("id") or 0, mark=_mark, entry="host_repo",
+                webhook_url=webhook_url)
             existing_id = _reuse["hook_id"]
             _webhook_secret = _reuse["secret"]
             _hook_rebuilt = _reuse["action"] == WEBHOOK_REUSE_REBUILD
@@ -3349,7 +3336,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                      webhook_url=webhook_url)
             return _apply_credential_gate(
                 repo_key, {"message": "仓库已托管（复用已有 webhook）",
-                           "webhook_id": existing_id},
+                           "webhook_id": existing_id,
+                           "webhook_verified": _reuse.get("verified")},
                 _mark_fn=_mark, _finalize=_finalize_host_write)
 
         # 路径 B: webhook_password 用随机密钥；路径 A: 用 bot token
@@ -3681,6 +3669,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
 
     hid = None
     _ping_retry_hid = False
+    _reuse: dict = {}
     _hook_rebuilt = False
     try:
         hid = _find_fn(_wh_token, owner, repo, webhook_url)
@@ -3713,7 +3702,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         _reuse = resolve_webhook_reuse(
             _cfg, repo_key, hid, _owner_webhook,
             remove_args=(_wh_token, owner, repo),
-            actor_user_id=user.get("id") or 0)
+            actor_user_id=user.get("id") or 0, webhook_url=webhook_url)
         hid = _reuse["hook_id"]
         _webhook_secret = _reuse["secret"]
         _wh_password = _webhook_password_for_entry(_webhook_secret)
@@ -3730,52 +3719,6 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         if _reuse["action"] != WEBHOOK_REUSE_CREATE and _reuse["action"] != WEBHOOK_REUSE_REBUILD:
             log.info(f"repair_host: reuse existing webhook {hid} "
                      f"(reason={_reuse['reason']}) for {owner}/{repo}")
-            # Issue #5374 S4.3：github_web 复用必须 ping 校验。「库有 secret」无法证明
-            # 「VCS 侧 secret 与库内同值」（正是本单故障态，读回不可见），ping 会真的
-            # 产生一条验签投递，2xx 才是唯一正向判据。失败 → 强制重建一次。
-            if _owner_webhook and _cfg.get("webhook_dialect") == "github_web":
-                # Issue #5374 复审：必须用三态探测——只有「本次 ping 明确非 2xx」
-                # 才删旧重建；读不到投递/上游抖动属 unavailable，保留健康 hook。
-                from src.domains.mgmt.user.webhook_alignment import (
-                    PING_MISMATCH,
-                    probe_github_webhook_ping,
-                )
-                _ping_state = probe_github_webhook_ping(_wh_token, owner, repo, hid)
-                if _ping_state != PING_MISMATCH:
-                    log.warning(f"repair_host: reuse ping not conclusive for "
-                                f"{owner}/{repo} hook={hid} state={_ping_state}, keep hook")
-                if _ping_state == PING_MISMATCH:
-                    log.warning(f"repair_host: reuse ping failed for {owner}/{repo} "
-                                f"hook={hid}, forcing rebuild once")
-                    _old_hid = hid
-                    _audit_rebuild = {
-                        "repo_key": repo_key, "provider": _provider,
-                        "hook_id": int(_old_hid or 0),
-                        "action": "rebuild", "reason": "repair_ping_mismatch",
-                    }
-                    try:
-                        # 删旧走唯一原语（404 幂等；与 ensure/align 同口径）
-                        remove_repo_webhook(_cfg, _wh_token, owner, repo, hid)
-                    except Exception as _pe:
-                        _mark("webhook_mismatch", "webhook_mismatch",
-                              _host_error_text("webhook_mismatch"))
-                        log.warning(f"repair_host: remove old webhook failed "
-                                    f"(ping mismatch, nothing written): {_pe}")
-                        # C3：该删而没删成同样是破坏性动作的终态，必须留痕
-                        audit_webhook_write(
-                            "webhook.rebuild",
-                            {**_audit_rebuild, "action": "error", "reason": "remove_failed"},
-                            actor_user_id=user.get("id") or 0)
-                        return {"status": "error", "host_status": "webhook_mismatch",
-                                "missing": ["webhook"], "step": "webhook_mismatch",
-                                "message": _host_error_text("webhook_mismatch")}
-                    # C3（架构守护 F1）：ping 判不一致后的强制重建与 resolve 分支同口径留痕
-                    audit_webhook_write("webhook.rebuild", _audit_rebuild,
-                                         actor_user_id=user.get("id") or 0)
-                    hid = None
-                    _webhook_secret = new_webhook_secret()
-                    _wh_password = _webhook_password_for_entry(_webhook_secret)
-                    _ping_retry_hid = True
     if not hid:
         try:
             hid = _setup_fn(_wh_token, owner, repo, webhook_url,
@@ -3858,6 +3801,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         log.warning(f"repair_host: write back webhook_id failed: {_e}")
     set_host_status(repo_key, "")
     return {"status": "ok", "host_status": "", "missing": [], "step": "done", "webhook_id": hid,
+            "webhook_verified": _reuse.get("verified"),
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 

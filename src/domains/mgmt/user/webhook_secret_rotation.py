@@ -110,26 +110,18 @@ def _upstream_hook_password(provider_name: str, token: str, owner: str, repo: st
     """
     if provider_name not in ("gitcode", "gitee"):
         return None
-    url = ""
-    started = time.monotonic()
-    try:
-        from src.domains.mgmt.user import repo_manager as rm
+    from src.domains.mgmt.user import repo_manager as rm
 
-        base = (api_base or rm.API_BASE).rstrip("/")
-        url = f"{base}/repos/{owner}/{repo}/hooks"
-        hooks = rm._req("GET", url, token)
-        _log_upstream("GET", url, 200, started)
-        for h in hooks or []:
-            if int(h.get("id") or 0) == int(hook_id or 0):
-                return str(h.get("password") or "")
-        return ""  # hook 已不存在
-    except Exception as e:  # noqa: BLE001 - 读不到 = 不可判定，按「需要重建」处理
-        _status = getattr(e, "status_code", None) or getattr(e, "code", None) or type(e).__name__
-        if url:
-            _log_upstream("GET", url, _status, started, ok=False)
-        log.warning(f"webhook secret rotation: read upstream hook failed "
-                    f"({provider_name}:{owner}/{repo}#{hook_id}): {type(e).__name__}: {e}")
+    base = (api_base or rm.API_BASE).rstrip("/")
+    url = f"{base}/repos/{owner}/{repo}/hooks"
+    started = time.monotonic()
+    # 复用 repo_manager.get_webhook_password（唯一回读实现），不再自写 hooks 列表解析
+    pw = rm.get_webhook_password(token, owner, repo, int(hook_id), api_base=base)
+    if pw is None:
+        _log_upstream("GET", url, "unavailable", started, ok=False)
         return None
+    _log_upstream("GET", url, 200, started)
+    return pw
 
 
 def _upstream_hook_password_any(provider_name: str, tokens: list, owner: str, repo: str,
@@ -401,6 +393,12 @@ class _RotationTransaction:
     - 计划由 ``prepare_rotation`` 计算（幂等判定 / dry-run）；
     - 本类负责显式动作：读上游、删旧、建新、落库；
     - 任一步失败由 ``rollback`` 按固定顺序补偿：删新 hook → 回滚 DB → 恢复旧 hook。
+
+    取舍（Issue #5374 复审）：GitCode v5 不支持原地改 password，轮换必然存在
+    「先删旧、再建新」的短暂无 hook 窗口，窗口内投递事件会丢失（无补投）。选择
+    删旧→建新而非先建后删：后者会同时存在两条同 URL hook，旧 hook 持续以旧密钥
+    投递而验签按新密钥判定，仍会丢事件且造成重复投递；本实现保留旧 password
+    快照，建新失败时尽力恢复旧 hook，把不一致窗口收敛到最小并保持单一 hook。
     """
 
     def __init__(self, *, repo_key: str, provider_name: str, provider, owner: str, repo: str,
@@ -693,10 +691,25 @@ def rotate_repo_webhook_secret(repo_key: str, *, dry_run: bool = True,
     return prepare_rotation(repo_key, dry_run=dry_run, force=force)
 
 
+def _repo_delay_seconds(repo_delay: float | None = None) -> float:
+    """仓间节流（秒）：避免 500+ 仓连续 GET/DELETE/POST 触发上游限流。"""
+    if repo_delay is not None:
+        try:
+            return max(0.0, min(float(repo_delay), 5.0))
+        except (TypeError, ValueError):
+            return 0.0
+    raw = str(os.environ.get("WEBHOOK_ROTATION_REPO_DELAY", "0.2") or "").strip()
+    try:
+        return max(0.0, min(float(raw), 5.0))
+    except (TypeError, ValueError):
+        return 0.2
+
+
 def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gitcode",
                                     limit: int = 0, force: bool = False,
                                     last_key: str = "", on_progress=None,
-                                    max_consecutive_errors: int = 0) -> dict:
+                                    max_consecutive_errors: int = 0,
+                                    repo_delay: float | None = None) -> dict:
     """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。
 
     ``limit`` 服务端封顶 ``MAX_ROTATION_BATCH`` 条；传 0 表示使用上限，不再无限制扫全库。
@@ -742,9 +755,10 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
     _max_errors = max(0, int(max_consecutive_errors or 0))
     _consecutive_errors = 0
     _last_processed = ""
+    _sleep_between = _repo_delay_seconds(repo_delay)
     ctx_token = _BATCH_CONTEXT.set(prefetch)
     try:
-        for k in keys:
+        for _idx, k in enumerate(keys):
             stats["scanned"] += 1
             try:
                 r = rotate_repo_webhook_secret(k, dry_run=dry_run, force=force)
@@ -777,6 +791,8 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 log.warning(f"webhook secret rotation: breaker tripped for {provider} after "
                             f"{_consecutive_errors} consecutive api_error at {k}")
                 break
+            if _sleep_between > 0 and _idx < len(keys) - 1:
+                time.sleep(_sleep_between)
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
