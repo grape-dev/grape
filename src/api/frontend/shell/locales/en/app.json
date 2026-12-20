@@ -550,6 +550,7 @@
     "enter_key_name": "Enter API Key name (e.g. CI Pipeline):",
     "copied": "Copied",
     "center_title": "User Settings",
+    "center_desc": "Manage your profile, credentials and preferences",
     "back_to_workspace": "Back to Home",
     "not_bound": "Not bound",
     "nav_profile": "Profile",

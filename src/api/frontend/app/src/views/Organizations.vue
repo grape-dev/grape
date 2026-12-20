@@ -3623,20 +3623,36 @@ if (props.initialCreate && !props.initialDetailId) {
   border-radius: 14px;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
-  padding: 7px 16px 7px 24px;
-  border-bottom-color: #ececee;
+  padding: 16px 20px;
+  border-bottom: 1px solid #ececee;
   color: #1d1d1f;
   font-size: 15px;
   font-weight: 700;
 }
+/* 标题文字的字形与行高对齐原型创建空间弹窗的标题栏。 */
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__title-text {
+  color: #1d1d1f;
+  font-family: -apple-system, huaweisans, "Helvetica Neue", helvetica, arial, "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+  letter-spacing: normal;
+}
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__close {
-  color: #6e6e73;
-  border-color: #e3e3e7;
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font-weight: 400;
+  line-height: 1;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__close:hover {
-  color: #1d1d1f;
-  border-color: #b6b6bd;
-  background: #f5f5f7;
+  color: inherit;
+  border: 0;
+  background: none;
 }
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
   padding: 10px 24px;
@@ -3646,6 +3662,39 @@ if (props.initialCreate && !props.initialDetailId) {
   padding: 9px 24px;
   border-top-color: #ececee;
   gap: 8px;
+}
+/* 弹窗底部按钮取原型通用按钮的尺寸、字重与主次配色。 */
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn {
+  gap: 6px;
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid #ececee;
+  border-radius: 10px;
+  background: #fff;
+  color: #1d1d1f;
+  font-family: -apple-system, huaweisans, "Helvetica Neue", helvetica, arial, "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  transition: background 0.14s, transform 0.05s;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--plain:not(:disabled):hover {
+  border-color: #ececee;
+  background: #ececee;
+  color: #1d1d1f;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--plain:not(:disabled):active {
+  transform: scale(0.98);
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--primary {
+  border-color: #1d1d1f;
+  background: #1d1d1f;
+  color: #fff;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--primary:not(:disabled):hover {
+  border-color: #000;
+  background: #000;
+  color: #fff;
 }
 
 .org__form--create .a-field {
@@ -3780,9 +3829,6 @@ if (props.initialCreate && !props.initialDetailId) {
 @media (max-width: 600px) {
   .a-modal.a-modal--lg:has(.org__form--create) {
     max-height: calc(100vh - 32px);
-  }
-  .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
-    padding: 7px 12px 7px 16px;
   }
   .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
     padding: 10px 16px;

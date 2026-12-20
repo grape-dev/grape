@@ -2359,37 +2359,62 @@ function loadEngineMeta() {
     }
   }
 
+  // 用户菜单线框图标（对齐原型 .um-item svg：15px、1.7 线宽、跟随文字色）
+  var _UM_ICONS = {
+    profile: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"></path></svg>',
+    security: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"></rect><path d="M8 10V7a4 4 0 018 0v3"></path></svg>',
+    feedback: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8 8 0 01-8 8c-1.2 0-2.4-.3-3.4-.8L4 20l1.3-5.6A8 8 0 1121 11.5z"></path></svg>',
+    help: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M9.5 9a2.5 2.5 0 015 .5c0 1.5-2.5 2-2.5 3.5M12 17h.01"></path></svg>',
+    logout: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"></path><path d="M16 17l5-5-5-5M21 12H9"></path></svg>',
+  };
+
   function _buildUserMenuItems(includeSecurity) {
     // 统一用户菜单项（所有页面复用）
     // 顺序：用户设置 → 账号安全（可选）→ 反馈 → 帮助 → 退出登录
     // 反馈/帮助统一在此入口，toolbar 不再放独立按钮（避免重复）
-    var itemStyle = 'cursor:pointer;padding:8px 12px;border-radius:8px;font-size:13px;font-weight:500;display:flex;align-items:center;gap:6px;margin:2px 4px';
-    var hoverScript = ' onmouseover="this.style.background=\'var(--bg)\'" onmouseout="this.style.background=\'transparent\'"';
     var html = '';
     // 用户设置
-    html += '<div onclick="app.nav(\'account\',\'profile\')" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
-      + '<span>👤</span><span>' + I18N.t('app.account.center_title') + '</span></div>';
+    html += '<button type="button" class="um-item" onclick="app.nav(\'account\',\'profile\')">'
+      + _UM_ICONS.profile + '<span>' + I18N.t('app.account.center_title') + '</span></button>';
     // 账号安全
     if (includeSecurity) {
-      html += '<div onclick="app.nav(\'account\',\'security\')" style="' + itemStyle + ';color:var(--a)"' + hoverScript + '>'
-        + '<span>🔒</span><span>' + I18N.t('app.login.account_security_menu') + '</span></div>';
+      html += '<button type="button" class="um-item" onclick="app.nav(\'account\',\'security\')">'
+        + _UM_ICONS.security + '<span>' + I18N.t('app.login.account_security_menu') + '</span></button>';
     }
     // 反馈
-    html += '<div onclick="openFeedbackDialog()" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
-      + '<span>💬</span><span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></div>';
+    html += '<button type="button" class="um-item" onclick="openFeedbackDialog()">'
+      + _UM_ICONS.feedback + '<span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></button>';
     // 帮助
-    html += '<div onclick="app.openHelp()" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
-      + '<span>📖</span><span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></div>';
+    html += '<button type="button" class="um-item" onclick="app.openHelp()">'
+      + _UM_ICONS.help + '<span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
     // 退出登录
-    html += '<div onclick="app.logout()" style="' + itemStyle + ';color:var(--r)"' + hoverScript + '>'
-      + '<span>↩</span><span>' + (I18N.t('app.logout') || '退出登录') + '</span></div>';
+    html += '<button type="button" class="um-item danger" onclick="app.logout()">'
+      + _UM_ICONS.logout + '<span>' + (I18N.t('app.logout') || '退出登录') + '</span></button>';
     return html;
+  }
+
+  function _umEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function _buildUserMenuHead() {
+    var u = {};
+    try { u = JSON.parse(localStorage.getItem('user') || '{}') || {}; } catch (e) {}
+    var nameEl = $('userName');
+    var roleEl = $('userRole');
+    var name = u.nickname || u.username || (nameEl && nameEl.textContent) || 'User';
+    var sub = u.email || (roleEl && roleEl.textContent) || '';
+    var initial = String(name || 'U').charAt(0).toUpperCase();
+    return '<div class="um-head"><span class="av">' + _umEsc(initial) + '</span>'
+      + '<div><b>' + _umEsc(name) + '</b><span>' + _umEsc(sub) + '</span></div></div>';
   }
 
   function _loadUserMenu() {
     var menu = document.getElementById('sbUserMenu');
     if (!menu) return;
-    menu.innerHTML = _buildUserMenuItems(true);
+    menu.innerHTML = _buildUserMenuHead() + _buildUserMenuItems(true);
   }
   function _closeLobbyUserMenuOnOutside(e) {
     var dropdown = document.getElementById('lobbyUserDropdown');
@@ -3953,7 +3978,7 @@ function loadEngineMeta() {
         API.get('/dashboard/' + repo.owner + '/' + repo.name),
         // Issue #501 A 方案：卡片+技能链合并为 with-pipeline 单一来源（原 /scenes+with-pipeline
         // 双请求查同表同页数据双倍付费，30s 自动刷新每轮省 1 请求 1 次 DB 读）
-        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 20) + _qParam + _ownerParam + _sortParam),
+        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 10) + _qParam + _ownerParam + _sortParam),
       ]).then(([dashData, scenesData]) => {
         if (window._currentView !== 'dash') return;  // stale guard
         // 编辑中不覆盖 UI，避免丢失用户正在进行的修改
@@ -4085,8 +4110,7 @@ function loadEngineMeta() {
       title.textContent = I18N.t('app.account.center_title');
       // R13.2: 用户设置页不展示仓库信息——清空顶栏仓库名
       repoTitle.textContent = '';
-      // 用户设置：只隐藏侧边栏，保留顶栏，mainView 保持正常布局
-      var _accSb = $('sidebar'); if (_accSb) _accSb.style.display = 'none';
+      // 用户设置：保留侧边栏，与项目设置同在工作台右侧内容区展示
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
     } else if (view === 'organizations') {
       title.textContent = param

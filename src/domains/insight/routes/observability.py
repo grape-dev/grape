@@ -10,6 +10,8 @@
    归 admin 健康中心（L2）。L1 只看用户自己的资产。
 """
 
+import os
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel
@@ -25,6 +27,255 @@ from src.kernel.config import log
 from src.domains.insight.observability.overview import DEFAULT_RANGE, RANGE_SPECS, RepoNotVisible, build_overview
 
 router = APIRouter(prefix="/api/obs", tags=["observability"])
+
+
+def _obs_mock_enabled() -> bool:
+    """临时演示 mock：GRAPE_MOCK=1 时返回模拟数据，供前端展示回归，不落库。"""
+    return os.environ.get("GRAPE_MOCK") == "1"
+
+
+def _mock_overview(range_str: str) -> dict:
+    from datetime import datetime, timedelta, timezone
+    import random
+
+    now = datetime.now(timezone.utc)
+    hours = 7 * 24 if range_str == "7d" else 24
+    buckets = [(now - timedelta(hours=hours - 1 - i)).isoformat() for i in range(hours)]
+    completed = [random.randint(30, 80) for _ in range(hours)]
+    failed = [random.randint(0, 8) for _ in range(hours)]
+    cancelled = [random.randint(0, 3) for _ in range(hours)]
+    rate = [
+        round(c * 100.0 / (c + f + k), 1) if (c + f + k) else 100.0
+        for c, f, k in zip(completed, failed, cancelled)
+    ]
+    return {
+        "range": range_str,
+        "bucket_seconds": 3600,
+        "generated_at": now.isoformat(),
+        "scope": {"repo": "", "repos": 1, "restricted": True},
+        "kpis": {
+            "queue_depth": 7,
+            "success_rate": 96.8,
+            "p95_duration_s": 18.4,
+            "engines_online": 3,
+            "engines_total": 5,
+            "tokens": 1234567,
+        },
+        "charts": {
+            "task_outcome": {
+                "buckets": buckets,
+                "completed": completed,
+                "failed": failed,
+                "cancelled": cancelled,
+                "rate": rate,
+            },
+            "token_trend": {
+                "buckets": buckets,
+                "input": [random.randint(20000, 80000) for _ in range(hours)],
+                "output": [random.randint(10000, 50000) for _ in range(hours)],
+                "cache": [random.randint(0, 15000) for _ in range(hours)],
+            },
+            "model_share": [
+                {"model": "gpt-4o", "tokens": 520000, "share": 42.1},
+                {"model": "claude-sonnet", "tokens": 360000, "share": 29.2},
+                {"model": "deepseek-v3", "tokens": 210000, "share": 17.0},
+                {"model": "qwen-max", "tokens": 145000, "share": 11.7},
+            ],
+        },
+    }
+
+
+def _mock_slos(repo: str) -> dict:
+    return {
+        "slos": [
+            {"slo_id": 1, "name": "task_success_rate", "sli_type": "task_success_rate",
+             "target": 0.99, "window_days": 30, "value": 0.946, "budget_total": 100.0,
+             "budget_consumed": 100.0, "budget_remaining_pct": 0.0, "state": "breached",
+             "reason": "mock"},
+            {"slo_id": 2, "name": "task_queue_wait_p95", "sli_type": "task_queue_wait_p95",
+             "target": 0.95, "window_days": 30, "value": 1.0, "budget_total": 100.0,
+             "budget_consumed": 0.0, "budget_remaining_pct": 100.0, "state": "ok",
+             "reason": "mock"},
+            {"slo_id": 3, "name": "engine_availability", "sli_type": "engine_availability",
+             "target": 0.99, "window_days": 30, "value": 0.982, "budget_total": 100.0,
+             "budget_consumed": 55.0, "budget_remaining_pct": 45.0, "state": "warning",
+             "reason": "mock"},
+        ],
+        "global": False,
+        "repo": str(repo or ""),
+    }
+
+
+def _mock_now_iso(offset_min: int = 0) -> str:
+    from datetime import datetime, timezone, timedelta
+    return (datetime.now(timezone.utc) - timedelta(minutes=offset_min)).isoformat()
+
+
+def _mock_events(repo: str) -> dict:
+    """临时演示 mock：统一事件视图（GRAPE_MOCK=1）。"""
+    def _ev(key, source, kind, state, started_min, duration, ongoing, extra=None):
+        base = {
+            "key": key, "source": source, "kind": kind, "level": "warning",
+            "scope": "user", "repo_key": repo or "gitcode:grape-local-demo/developer-portal",
+            "dim_key": "", "issue_id": "", "task_id": "", "trace_id": "",
+            "started_at": _mock_now_iso(started_min),
+            "last_seen_at": _mock_now_iso(started_min - max(0, duration // 60)),
+            "duration_sec": duration, "ongoing": ongoing,
+            "state": state, "value": None, "threshold": None, "metric": "",
+            "silenced": False, "escalated": False, "next_step": "timeline",
+        }
+        if extra:
+            base.update(extra)
+        return base
+    events = [
+        _ev("task:t1:stuck", "task", "task_stuck", "stuck", 42, 2520, True,
+            {"task_id": "t_8f3a", "issue_id": "#1024", "outcome": "stuck",
+             "next_step": "timeline"}),
+        _ev("task:t2:failed", "task", "task_failed", "failed", 130, 0, False,
+            {"task_id": "t_2c11", "issue_id": "#1021", "outcome": "failed",
+             "next_step": "timeline"}),
+        _ev("alert:1", "monitor", "task_success_rate", "firing", 18, 1080, True,
+            {"metric": "task_success_rate", "value": 0.941, "threshold": 0.99,
+             "dim_key": "runtime:11", "next_step": "logs"}),
+        _ev("gap:1", "gap", "data_gap", "firing", 90, 5400, True,
+            {"metric": "heartbeat", "next_step": "logs"}),
+        _ev("mutation:1", "mutation", "alert_rule_updated", "done", 300, 0, False,
+            {"next_step": ""}),
+        _ev("change:1", "change", "change", "done", 480, 0, False,
+            {"title": "合并 PR #2077：修复计费服务告警阈值",
+             "issue_id": "#2077", "next_step": "issue"}),
+    ]
+    return {"events": events, "next_cursor": None, "truncated_sources": [],
+            "by_source": {"task": 2, "monitor": 1, "gap": 1, "mutation": 1, "change": 1},
+            "q": "", "state": ""}
+
+
+def _mock_logs(level: str, source: str, repo: str, task_id: str, q: str, limit: int) -> dict:
+    """临时演示 mock：错误日志（GRAPE_MOCK=1）。"""
+    samples = [
+        ("ERROR", "master", "billing-service 支付回调签名校验失败，已重试 3 次",
+         "gitcode:grape-local-demo/developer-portal", "t_8f3a", "billing"),
+        ("WARNING", "worker-linux-02", "engine heartbeat 延迟 12s，超过告警阈值",
+         "gitcode:grape-local-demo/developer-portal", "", "runtime"),
+        ("ERROR", "worker-mac-01", "coding agent 执行超时：download_deps 步骤卡住",
+         "gitcode:grape-local-demo/developer-portal", "t_2c11", "coding"),
+        ("WARNING", "master", "Kafka 消费组 rebalance，短暂中断 3s",
+         "gitcode:grape-local-demo/developer-portal", "", "mq"),
+        ("ERROR", "worker-win-03", "磁盘空间不足：/tmp 使用率 96%",
+         "", "", "worker"),
+        ("WARNING", "master", "token 用量接近月度配额 90%",
+         "gitcode:grape-local-demo/developer-portal", "", "billing"),
+    ]
+    items = []
+    for i, (lvl, src, msg, rk, tid, comp) in enumerate(samples):
+        if level and lvl != level:
+            continue
+        if source and src != source:
+            continue
+        if task_id and tid != task_id:
+            continue
+        if q and q.lower() not in msg.lower() and q.lower() not in comp.lower():
+            continue
+        items.append({"ts": _mock_now_iso(i * 12), "source": src, "level": lvl,
+                      "component": comp, "repo_key": rk, "task_id": tid, "msg": msg})
+    return {"items": items, "total": len(items), "limit": limit, "offset": 0}
+
+
+def _mock_log_sources() -> dict:
+    return {"sources": ["master", "worker-linux-02", "worker-mac-01", "worker-win-03"],
+            "levels": {"ERROR": 3, "WARNING": 3}}
+
+
+def _mock_plugin_summary(range_hours: int) -> dict:
+    """临时演示 mock：插件调用聚合（GRAPE_MOCK=1）。"""
+    def _series(base_calls, base_failed):
+        return [{"bucket": _mock_now_iso((23 - i) * 60), "calls": base_calls + (i % 5) * 3,
+                 "failed": base_failed + (i % 3)}
+                for i in range(24)]
+    plugins = [
+        {"plugin": "code-review", "calls": 486, "failed": 23, "failure_rate": 0.0473,
+         "avg_duration_ms": 1820, "last_called_at": _mock_now_iso(6),
+         "series": _series(18, 1)},
+        {"plugin": "issue-triage", "calls": 322, "failed": 11, "failure_rate": 0.0342,
+         "avg_duration_ms": 940, "last_called_at": _mock_now_iso(11),
+         "series": _series(12, 0)},
+        {"plugin": "deploy", "calls": 158, "failed": 9, "failure_rate": 0.0570,
+         "avg_duration_ms": 4210, "last_called_at": _mock_now_iso(28),
+         "series": _series(6, 0)},
+        {"plugin": "test-runner", "calls": 274, "failed": 31, "failure_rate": 0.1131,
+         "avg_duration_ms": 1280, "last_called_at": _mock_now_iso(4),
+         "series": _series(10, 1)},
+    ]
+    return {"range_hours": range_hours, "plugins": plugins,
+            "total_calls": sum(p["calls"] for p in plugins),
+            "total_failed": sum(p["failed"] for p in plugins)}
+
+
+def _mock_plugin_calls(plugin: str, outcome: str, q: str, limit: int, offset: int) -> dict:
+    """临时演示 mock：插件调用明细（GRAPE_MOCK=1）。"""
+    _plugins = ["code-review", "issue-triage", "deploy", "test-runner"]
+    _outcomes = ["success", "success", "success", "failed", "timeout"]
+    items = []
+    for i in range(34):
+        pl = _plugins[i % len(_plugins)]
+        oc = _outcomes[i % len(_outcomes)]
+        if plugin and pl != plugin:
+            continue
+        if outcome and oc != outcome:
+            continue
+        items.append({
+            "id": 5000 + i, "ts": _mock_now_iso(i * 18), "plugin": pl,
+            "command": f"{pl}:run", "adapter": "gitcode",
+            "duration_ms": (800 + (i % 9) * 430), "exit_code": 0 if oc == "success" else 1,
+            "outcome": oc, "runtime_id": 11 + (i % 4), "task_id": f"t_{1000 + i:04x}",
+            "repo_key": "gitcode:grape-local-demo/developer-portal",
+            "error_json": "" if oc == "success" else "{\"code\": \"E_TIMEOUT\", \"message\": \"execution exceeded deadline\"}",
+        })
+    if q:
+        items = [it for it in items if q.lower() in it["command"].lower() or q.lower() in it["plugin"].lower()]
+    total = len(items)
+    paged = items[offset:offset + limit]
+    return {"total": total, "items": paged,
+            "facets": {"plugins": _plugins, "adapters": ["gitcode"],
+                       "outcomes": {"success": 24, "failed": 6, "timeout": 4}},
+            "limit": limit, "offset": offset, "scoped_repos": 1}
+
+
+def _mock_plugin_coverage(repo: str, include_disabled: bool) -> dict:
+    """临时演示 mock：插件安装覆盖矩阵（GRAPE_MOCK=1）。"""
+    engines = [
+        {"runtime_id": 11, "engine_name": "coding-mac-01", "status": "online",
+         "healthy": True, "last_seen_at": _mock_now_iso(0)},
+        {"runtime_id": 12, "engine_name": "qa-linux-02", "status": "online",
+         "healthy": True, "last_seen_at": _mock_now_iso(0)},
+        {"runtime_id": 13, "engine_name": "sre-win-03", "status": "offline",
+         "healthy": False, "last_seen_at": _mock_now_iso(60)},
+    ]
+    rows = [
+        {"plugin": "code-review", "display_name": "代码审查", "version": "1.4.0",
+         "status": "installed",
+         "cells": {"11": {"presence": "present", "version": "1.4.0", "source": "runtime_self_report"},
+                   "12": {"presence": "present", "version": "1.4.0", "source": "runtime_self_report"},
+                   "13": {"presence": "missing", "version": "", "source": "runtime_self_report"}}},
+        {"plugin": "issue-triage", "display_name": "Issue 分诊", "version": "0.9.2",
+         "status": "installed",
+         "cells": {"11": {"presence": "present", "version": "0.9.2", "source": "runtime_self_report"},
+                   "12": {"presence": "present", "version": "0.9.2", "source": "runtime_self_report"},
+                   "13": {"presence": "missing", "version": "", "source": "runtime_self_report"}}},
+        {"plugin": "deploy", "display_name": "部署", "version": "2.1.0",
+         "status": "installed",
+         "cells": {"11": {"presence": "present", "version": "2.1.0", "source": "runtime_self_report"},
+                   "12": {"presence": "missing", "version": "", "source": "runtime_self_report"},
+                   "13": {"presence": "missing", "version": "", "source": "runtime_self_report"}}},
+        {"plugin": "test-runner", "display_name": "测试执行", "version": "1.0.5",
+         "status": "installed",
+         "cells": {"11": {"presence": "present", "version": "1.0.5", "source": "runtime_self_report"},
+                   "12": {"presence": "present", "version": "1.0.5", "source": "runtime_self_report"},
+                   "13": {"presence": "missing", "version": "", "source": "runtime_self_report"}}},
+    ]
+    return {"engines": engines, "rows": rows,
+            "include_disabled": bool(include_disabled), "repo": str(repo or "")}
+
 
 @router.get(
     "/overview",
@@ -44,6 +295,8 @@ def obs_overview(
 ):
     """总览聚合。单请求返回全部卡片数据，避免首屏 N 个并发请求（设计文档 §6）。"""
     _range = range if range in RANGE_SPECS else DEFAULT_RANGE
+    if _obs_mock_enabled():
+        return _mock_overview(_range)
     try:
         return build_overview(user, repo=repo, range_str=_range)
     except RepoNotVisible:
@@ -347,6 +600,8 @@ def obs_logs(
     offset: int = 0,
     user: dict = Depends(require_org_member),
 ):
+    if _obs_mock_enabled():
+        return _mock_logs(level, source, repo, task_id, q, limit)
     from src.domains.insight.observability import logs as logs_mod
     try:
         return logs_mod.query(user, level=level, source=source, repo=repo, task_id=task_id,
@@ -365,6 +620,8 @@ def obs_logs(
     description="Distinct log sources (master / worker names) present in the caller's visible scope.",
 )
 def obs_logs_sources(user: dict = Depends(require_org_member)):
+    if _obs_mock_enabled():
+        return _mock_log_sources()
     from src.domains.insight.observability import logs as logs_mod
     try:
         res = logs_mod.query(user, limit=1)
@@ -529,6 +786,8 @@ def obs_events(
     `rule_name/dim_key`，变更到 `title/actor/issue_id`，任务来源在服务端对这一来源的
     当前卡住/失败列表过滤。空则不过滤。
     """
+    if _obs_mock_enabled():
+        return _mock_events(repo)
     from src.domains.insight.observability import events_view
     from src.domains.insight.observability.overview import RepoNotVisible
 
@@ -630,6 +889,8 @@ def obs_slo_list(repo: str = "", user: dict = Depends(require_org_member)):
     与总览页其它 KPI/趋势图同一口径：页面选了仓库，这里也只看那个仓，避免"别的数字跟着仓变、
     只有 SLO 卡片不变"的错觉。
     """
+    if _obs_mock_enabled():
+        return _mock_slos(repo)
     from src.domains.insight.observability import slo as slo_mod
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -778,6 +1039,8 @@ def obs_plugin_calls_summary(
     user: dict = Depends(require_org_member),
 ):
     """插件调用聚合（薄路由层：参数钳制 + 复用 plugin_audit.stats）。"""
+    if _obs_mock_enabled():
+        return _mock_plugin_summary(range_hours)
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -824,6 +1087,8 @@ def obs_plugin_calls(
     user: dict = Depends(require_org_member),
 ):
     """插件调用明细（plugin_audit.query 直出：组合筛选 + facets + 分页）。"""
+    if _obs_mock_enabled():
+        return _mock_plugin_calls(plugin, outcome, q, limit, offset)
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -861,6 +1126,8 @@ def obs_plugin_coverage(
     user: dict = Depends(require_org_member),
 ):
     """插件安装覆盖矩阵（plugin_audit.coverage 直出：安装事实 × 引擎自报）。"""
+    if _obs_mock_enabled():
+        return _mock_plugin_coverage(repo, include_disabled)
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
     try:

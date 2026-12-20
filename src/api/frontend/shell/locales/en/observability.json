@@ -127,7 +127,7 @@
     "merged": "Merged"
   },
   "list_sep": ", ",
-  "ev_filter_keyword": "Keyword (rule / repo / issue / task / title)",
+  "ev_filter_keyword": "Search events…",
   "ev_search": "Search",
   "ev_load_more": "Load more",
   "ev_new_events": "{n} new event(s) · click to view",
@@ -153,7 +153,7 @@
     "done": "Done"
   },
   "event_view_col": {
-    "started": "First seen",
+    "started": "Time",
     "duration": "Duration",
     "source": "Source",
     "severity": "Level",
@@ -435,7 +435,8 @@
     "scope": "Scope: {{total}} cards · {{closed}} closed · {{open}} open",
     "week_label": "Week {{week}}",
     "last_n_weeks": "last {{n}} weeks",
-    "kpi_net": "Headline: net flow",
+    "kpi_net": "Net flow",
+    "headline": "Headline: ",
     "created": "created",
     "closed_word": "closed",
     "last4_net": "net flow (4w)",

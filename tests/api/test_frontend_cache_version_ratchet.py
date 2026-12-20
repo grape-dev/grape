@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '258',
+        'all-views.css': '368',
         'api.js': '46',
         'app.css': '17',
-        'app.js': '370',
+        'app.js': '374',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -42,9 +42,9 @@ FROZEN = {
         'repo-search.js': '1',
         'tokens.css': '3',
         'vue.global.prod.min.js': '1',
-        'workbench-navigation.js': '6',
-        'workbench-views.css': '76',
-        'workbench.css': '33',
+        'workbench-navigation.js': '14',
+        'workbench-views.css': '120',
+        'workbench.css': '46',
         'worker-name.js': '2',
     },
     'admin.html': {
@@ -162,7 +162,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('258', '18d05cde67aaf64b')
+ALL_VIEWS = ('368', 'c251cb833a5ebb2a')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -194,7 +194,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('370', '7d054ec7b47000ac')
+APP_JS = ('374', '79d959d76a12e7ce')
 
 def _app_js_fingerprint() -> str:
     import hashlib

@@ -134,8 +134,8 @@
     "merged": "已合并"
   },
   "list_sep": "、",
-  "ev_filter_keyword": "检索关键字（规则 / 仓库 / 需求号 / 任务号 / 标题）",
-  "ev_search": "检索",
+  "ev_filter_keyword": "检索事件…",
+  "ev_search": "查找",
   "ev_load_more": "加载更多",
   "ev_new_events": "有 {n} 条新事件 · 点击查看",
   "ev_truncated": "{sources} 取数窗口已满，可能还有更早的事件",
@@ -153,12 +153,12 @@
     "change": "变更"
   },
   "event_view_col": {
-    "started": "首次发生",
+    "started": "时间",
     "duration": "已持续",
     "source": "来源",
     "severity": "级别",
     "event": "事件",
-    "target": "对象",
+    "target": "目标",
     "state": "状态",
     "op": "下钻"
   },
@@ -435,7 +435,8 @@
     "scope": "统计范围：{{total}} 张卡片 · 已关闭 {{closed}} · 未关闭 {{open}}",
     "week_label": "当前周 {{week}}",
     "last_n_weeks": "近 {{n}} 周",
-    "kpi_net": "头条：净流入",
+    "kpi_net": "净流入",
+    "headline": "头条：",
     "created": "新建",
     "closed_word": "关闭",
     "last4_net": "近 4 周净流入",

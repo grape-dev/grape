@@ -13,6 +13,7 @@
   const links = new Map(defaults.flat().map(id => [id, document.getElementById(id)]));
   const storageKey = 'grape.workbench.menu.v1';
   let dialog;
+  let menuOverlay;
   let discoveryPinned = false;
 
   function language(zh, en) {
@@ -61,15 +62,34 @@
     target.splice(index < 0 ? target.length : index, 0, id);
   }
 
+  function closeEditor() {
+    if (!dialog) return;
+    menuOverlay.remove();
+    dialog = null;
+    menuOverlay = null;
+    trigger.focus();
+  }
+
   function openEditor() {
     let draft = readLayout();
-    dialog = document.createElement('dialog');
+    // 普通遮罩而非原生模态 top layer，外部检查器的高亮层才能盖在弹层之上。
+    dialog = document.createElement('div');
     dialog.className = 'wb-menu-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
     dialog.setAttribute('aria-labelledby', 'wbMenuTitle');
+    dialog.tabIndex = -1;
+    const header = document.createElement('header');
+    header.className = 'wb-menu-head';
     const title = document.createElement('h2');
     title.id = 'wbMenuTitle';
     title.textContent = language('自定义菜单', 'Customize menu');
+    const close = button('✕', closeEditor);
+    close.className = 'wb-menu-close';
+    close.setAttribute('aria-label', language('关闭', 'Close'));
+    header.append(title, close);
     const body = document.createElement('div');
+    body.className = 'wb-menu-body';
     const actions = document.createElement('footer');
 
     function render(focusId, actionIndex) {
@@ -92,7 +112,20 @@
           row.dataset.menuId = id;
           row.draggable = true;
           row.addEventListener('dragstart', event => event.dataTransfer.setData('text/plain', id));
-          const name = links.get(id).querySelector('.wb-label').cloneNode(true);
+          const link = links.get(id);
+          const icon = link.querySelector('.wb-icon').cloneNode(true);
+          const name = link.querySelector('.wb-label').cloneNode(true);
+          const grip = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          grip.setAttribute('class', 'wb-menu-grip');
+          grip.setAttribute('viewBox', '0 0 24 24');
+          grip.setAttribute('aria-hidden', 'true');
+          [[9, 5], [15, 5], [9, 12], [15, 12], [9, 19], [15, 19]].forEach(([cx, cy]) => {
+            const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            dot.setAttribute('cx', cx);
+            dot.setAttribute('cy', cy);
+            dot.setAttribute('r', 1.6);
+            grip.append(dot);
+          });
           const tools = [
             button('↑', () => {
               move(draft, id, groupIndex, ids[index - 1]);
@@ -101,25 +134,28 @@
             button('↓', () => {
               move(draft, id, groupIndex, ids[index + 2]);
               render(id, 1);
-            }),
-            button(groupIndex ? language('移到一级菜单', 'Move to primary') :
-              language('移到发现', 'Move to Discover'), () => {
-              move(draft, id, 1 - groupIndex);
-              render(id, 2);
             })
           ];
           tools[0].setAttribute('aria-label', language('上移', 'Move up'));
           tools[1].setAttribute('aria-label', language('下移', 'Move down'));
           tools[0].disabled = index === 0;
           tools[1].disabled = index === ids.length - 1;
-          row.append(name, ...tools);
+          row.append(icon, name, ...tools, grip);
           group.append(row);
         });
         body.append(group);
       });
+      const hint = document.createElement('p');
+      hint.className = 'wb-menu-hint';
+      hint.textContent = language(
+        '拖动手柄可调整顺序或在「一级菜单 / 发现」间移动',
+        'Drag handles to reorder or move between Primary menu / Discover'
+      );
+      body.append(hint);
       if (focusId) {
         const controls = body.querySelector(`[data-menu-id="${focusId}"]`).querySelectorAll('button');
-        (controls[actionIndex].disabled ? controls[2] : controls[actionIndex]).focus();
+        const idx = Math.min(actionIndex, controls.length - 1);
+        (controls[idx].disabled ? controls[1 - idx] : controls[idx]).focus();
       }
     }
 
@@ -131,7 +167,7 @@
         return;
       }
       applyLayout(draft);
-      dialog.close();
+      closeEditor();
     });
     save.className = 'wb-menu-save';
     const error = document.createElement('p');
@@ -139,16 +175,30 @@
     actions.append(button(language('恢复默认', 'Reset'), () => {
       draft = defaults.map(group => group.slice());
       render();
-    }), button(language('取消', 'Cancel'), () => dialog.close()), save);
-    dialog.append(title, body, error, actions);
-    dialog.addEventListener('close', () => {
-      dialog.remove();
-      dialog = null;
-      trigger.focus();
+    }), button(language('取消', 'Cancel'), closeEditor), save);
+    dialog.append(header, body, error, actions);
+    menuOverlay = document.createElement('div');
+    menuOverlay.className = 'wb-menu-overlay';
+    menuOverlay.addEventListener('keydown', event => {
+      if (event.key !== 'Tab') return;
+      const focusables = Array.from(
+        dialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
+      ).filter(item => item.getClientRects().length > 0);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     });
+    menuOverlay.append(dialog);
     render();
-    document.body.append(dialog);
-    dialog.showModal();
+    document.body.append(menuOverlay);
+    dialog.focus();
   }
 
   trigger.addEventListener('click', () => {
@@ -166,7 +216,13 @@
     if (!discover.contains(event.target) || event.target.closest('.wb-discover-panel a')) setDiscovery(false);
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !panel.hidden && !dialog) {
+    if (event.key !== 'Escape') return;
+    if (dialog) {
+      event.preventDefault();
+      closeEditor();
+      return;
+    }
+    if (!panel.hidden) {
       setDiscovery(false);
       trigger.focus();
     }

@@ -1,5 +1,7 @@
 """Dashboard 路由：仓库概览、指标、Agent 状态、运维可观察性"""
 
+import os
+
 from fastapi import APIRouter, Depends
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
@@ -56,6 +58,140 @@ def _local_hostname() -> str:
 
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
+
+
+def _ops_mock_enabled() -> bool:
+    """临时演示 mock：GRAPE_MOCK=1 时返回模拟数据，供前端展示回归，不落库。"""
+    return os.environ.get("GRAPE_MOCK") == "1"
+
+
+def _mock_ops_overview(repo: str = "") -> dict:
+    """临时演示 mock：任务/worker/引擎模拟数据（GRAPE_MOCK=1）。"""
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    def _iso(min_ago=0):
+        return (now - timedelta(minutes=min_ago)).isoformat()
+    issue_stats = {"total": 12, "completed": 7, "in_progress": 3, "failed": 2, "blocked": 0}
+    status_counts = {"queued": 1, "dispatched": 2, "running": 3, "completed": 7,
+                     "failed": 2, "blocked": 0, "cancelled": 0}
+    workers = [
+        {"id": 1, "name": "worker-mac-01", "device_name": "mac-01", "status": "online",
+         "health": "online", "metrics_age_seconds": 3, "metrics_stale": False,
+         "last_seen_at": _iso(0), "last_ip": "10.0.0.11", "cpu_percent": 38.5,
+         "memory_percent": 61.2, "disk_percent": 44.0, "tmp_percent": 12.0,
+         "bandwidth_percent": 22.0, "bandwidth_mbps": 96.0, "cpu_cores": 8,
+         "memory_total_mb": 32768, "memory_used_mb": 20055, "spec": "",
+         "load_avg": "1.2,1.4,1.5", "owner_name": "adminhappy"},
+        {"id": 2, "name": "worker-linux-02", "device_name": "linux-02", "status": "online",
+         "health": "online", "metrics_age_seconds": 5, "metrics_stale": False,
+         "last_seen_at": _iso(0), "last_ip": "10.0.0.12", "cpu_percent": 22.1,
+         "memory_percent": 48.9, "disk_percent": 31.0, "tmp_percent": 8.0,
+         "bandwidth_percent": 15.0, "bandwidth_mbps": 40.0, "cpu_cores": 4,
+         "memory_total_mb": 16384, "memory_used_mb": 8012, "spec": "",
+         "load_avg": "0.8,0.9,1.0", "owner_name": "adminhappy"},
+        {"id": 3, "name": "worker-win-03", "device_name": "win-03", "status": "offline",
+         "health": "offline", "metrics_age_seconds": 3600, "metrics_stale": True,
+         "last_seen_at": _iso(60), "last_ip": "10.0.0.13", "cpu_percent": 0,
+         "memory_percent": 0, "disk_percent": 0, "tmp_percent": 0,
+         "bandwidth_percent": 0, "bandwidth_mbps": 0, "cpu_cores": 8,
+         "memory_total_mb": 32768, "memory_used_mb": None, "spec": "",
+         "load_avg": "", "owner_name": "adminhappy"},
+    ]
+    runtimes = [
+        {"id": 11, "name": "coding", "status": "online", "health": "online", "mode": "remote",
+         "provider": "gitcode", "last_seen_at": _iso(0), "healthy": True, "busy_slots": 2,
+         "max_concurrent": 4, "running": 2, "avg_duration": 42.5, "version": "v1.8.2",
+         "device_name": "mac-01", "probe_status": "ok", "probe_latency": 12,
+         "probe_last": _iso(0), "probe_error": "", "probe_reason": "", "health_score": 96,
+         "health_consecutive_failures": 0, "health_heartbeat_alive": True},
+        {"id": 12, "name": "qa", "status": "online", "health": "online", "mode": "remote",
+         "provider": "gitcode", "last_seen_at": _iso(0), "healthy": True, "busy_slots": 1,
+         "max_concurrent": 3, "running": 1, "avg_duration": 28.0, "version": "v1.8.1",
+         "device_name": "linux-02", "probe_status": "ok", "probe_latency": 9,
+         "probe_last": _iso(0), "probe_error": "", "probe_reason": "", "health_score": 91,
+         "health_consecutive_failures": 0, "health_heartbeat_alive": True},
+        {"id": 13, "name": "sre", "status": "offline", "health": "offline", "mode": "remote",
+         "provider": "gitcode", "last_seen_at": _iso(60), "healthy": False, "busy_slots": 0,
+         "max_concurrent": 2, "running": 0, "avg_duration": 0, "version": "v1.7.9",
+         "device_name": "win-03", "probe_status": "fail", "probe_latency": 0,
+         "probe_last": _iso(55), "probe_error": "connection refused", "probe_reason": "",
+         "health_score": 0, "health_consecutive_failures": 4, "health_heartbeat_alive": False},
+        {"id": 14, "name": "vod", "status": "online", "health": "online", "mode": "local",
+         "provider": "local", "last_seen_at": _iso(0), "healthy": True, "busy_slots": 0,
+         "max_concurrent": 2, "running": 0, "avg_duration": 0, "version": "v1.8.2",
+         "device_name": "本机直连", "probe_status": "ok", "probe_latency": 3,
+         "probe_last": _iso(0), "probe_error": "", "probe_reason": "", "health_score": 99,
+         "health_consecutive_failures": 0, "health_heartbeat_alive": True},
+    ]
+    return {
+        "timestamp": now.isoformat(),
+        "tasks": {
+            "status_counts": status_counts, "issue_stats": issue_stats,
+            "in_progress": 5, "stuck_count": 1,
+            "stuck_tasks": [{"id": "t_8f3a", "agent_type": "coding", "runtime_id": 11,
+                             "started_at": _iso(42),
+                             "repo_key": "gitcode:grape-local-demo/developer-portal",
+                             "issue_id": "#1024", "event_seq": 1}],
+            "failed_tasks": [{"id": "t_2c11", "agent_type": "qa", "runtime_id": 12,
+                              "started_at": _iso(130), "completed_at": _iso(128),
+                              "repo_key": "gitcode:grape-local-demo/developer-portal",
+                              "issue_id": "#1021", "event_seq": 3, "result_text": "测试断言失败",
+                              "exit_code": 1,
+                              "errors": [{"error_code": "E_TEST_FAILED", "message": "assertion failed"}],
+                              "failure_info": {}}],
+            "error_code_counts": {"E_TEST_FAILED": 1, "E_TIMEOUT": 1},
+            "by_source": {"coding": {"queued": 1, "running": 2}, "qa": {"queued": 0, "running": 1}},
+            "today": {},
+        },
+        "runtimes": {
+            "total": len(runtimes), "online": 3, "offline": 1,
+            "by_mode": {"remote": 2, "local": 1, "unknown": 0}, "list": runtimes,
+        },
+        "workers": {
+            "total": len(workers), "online": 2, "offline": 1, "list": workers,
+        },
+        "degraded": [],
+    }
+
+
+def _mock_ops_timeline(repo: str = "") -> dict:
+    """临时演示 mock：任务时序（按 issue 分组的事件链，GRAPE_MOCK=1）。"""
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    def _iso(min_ago=0):
+        return (now - timedelta(minutes=min_ago)).isoformat()
+    repo_key = repo or "gitcode:grape-local-demo/developer-portal"
+    def _ev(seq, event_type, agent, skill, status, dur, min_ago, task_id, engine):
+        return {"seq": seq, "eventType": event_type, "agentType": agent, "skill": skill,
+                "status": status, "duration": dur, "createdAt": _iso(min_ago),
+                "actor": "adminhappy", "title": "", "taskId": task_id, "engine": engine}
+    def _mk(issue_id, title, events):
+        return {"issueId": issue_id, "title": title, "repoKey": repo_key,
+                "eventCount": len(events),
+                "firstAt": events[0]["createdAt"] if events else "",
+                "lastAt": events[-1]["createdAt"] if events else "", "events": events}
+    issues = [
+        _mk("#1024", "修复计费服务支付回调超时", [
+            _ev(1, "issue_opened", "vod", "需求理解", "completed", 12, 300, "t_vod1", "vod-本机直连"),
+            _ev(2, "issue_comment", "coding", "编码", "completed", 180, 260, "t_8f3a", "coding-mac-01"),
+            _ev(3, "issue_updated", "coding", "代码审查", "failed", 90, 130, "t_8f3a", "coding-mac-01"),
+        ]),
+        _mk("#1023", "新增用户导出报表接口", [
+            _ev(1, "issue_opened", "vod", "需求理解", "completed", 10, 240, "t_vod2", "vod-本机直连"),
+            _ev(2, "issue_comment", "coding", "编码", "completed", 240, 200, "t_c12", "coding-mac-01"),
+            _ev(3, "issue_comment", "qa", "测试", "completed", 60, 120, "t_qa2", "qa-linux-02"),
+        ]),
+        _mk("#1021", "部署失败：数据库迁移脚本冲突", [
+            _ev(1, "issue_opened", "vod", "需求理解", "completed", 8, 200, "t_vod3", "vod-本机直连"),
+            _ev(2, "issue_comment", "sre", "部署", "failed", 45, 150, "t_2c11", "sre-win-03"),
+        ]),
+        _mk("#1019", "优化慢查询：订单列表分页", [
+            _ev(1, "issue_opened", "vod", "需求理解", "completed", 9, 90, "t_vod4", "vod-本机直连"),
+            _ev(2, "issue_comment", "coding", "编码", "completed", 150, 60, "t_c13", "coding-mac-01"),
+        ]),
+    ]
+    return {"repoKey": repo_key, "issues": issues}
+
 
 def _stuck_minutes() -> int:
     """stuck 预警阈值（分钟，Issue #470：随统一超时配置派生，默认超时 3600s → 22min）。"""
@@ -371,6 +507,237 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
     out["total_tokens"] = sum(r["total_tokens"] for r in rows)
     return out
 
+
+# ---- 能效看板 mock（GRAPE_MOCK=1，与 /efficiency/board 同结构，不落库）----
+
+_EFF_MOCK_TITLES = [
+    "登录态失效后未自动跳转登录页",
+    "流水线重派失败缺少错误归因",
+    "事件详情 agent_logs 过大拖慢首屏",
+    "沙箱创建超时未回收僵尸行",
+    "知识库分类树展开状态不保留",
+    "IM 渠道消息发送偶发丢字符",
+    "场景市场搜索命中率偏低",
+    "需求看板筛选条件重置丢失",
+    "PR 订阅通知延迟超过 10 分钟",
+    "运行时健康分刷新卡顿",
+    "插件市场安装态缓存不一致",
+    "任务派发详情缺少组织归属",
+    "API Token 过期无刷新提示",
+    "webhook 签名校验失败重试",
+    "对话流式输出中断未续传",
+    "自动化任务触发条件配置丢失",
+    "观测指标大盘时区偏差",
+    "技能体检报告无法导出",
+    "仓库授权行同步大小写漂移",
+    "多语言文案键缺失回退英文",
+]
+
+
+def _eff_mock_week_labels(now, weeks):
+    """当前周往前 weeks 周的 ISO 周标签（短/全两种），与 build_throughput 同口径。"""
+    from datetime import timedelta
+    cur = (now - timedelta(days=now.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    starts = [cur - timedelta(weeks=weeks - 1 - i) for i in range(weeks)]
+    labels = ["W%02d" % s.isocalendar()[1] for s in starts]
+    full = ["%d-W%02d" % (s.isocalendar()[0], s.isocalendar()[1]) for s in starts]
+    return labels, full
+
+
+def _eff_mock_delivery(p50, p90, p99, n):
+    """⑩ 任务交付的单个分组切片（分钟原始单位 + 分桶）。"""
+    return {
+        "p50_min": p50, "p90_min": p90, "p99_min": p99, "sample": n,
+        "buckets": [
+            {"label": "<1分钟", "count": int(n * 0.19)},
+            {"label": "1-5分钟", "count": int(n * 0.33)},
+            {"label": "5-15分钟", "count": int(n * 0.21)},
+            {"label": "15-60分钟", "count": int(n * 0.14)},
+            {"label": "1-3小时", "count": int(n * 0.09)},
+            {"label": ">3小时", "count": int(n * 0.04)},
+        ],
+    }
+
+
+def _mock_efficiency_board(repo: str = "", weeks: int = 12) -> dict:
+    """能效看板 10 段模拟数据（与 build_board 同结构）。"""
+    from datetime import datetime, timedelta
+    now = datetime.now()
+    weeks = max(4, min(int(weeks or 12), 26))
+    labels, full = _eff_mock_week_labels(now, weeks)
+    created, completed, backlog = [], [], []
+    running = 9
+    for i in range(weeks):
+        c = 6 + (i % 3)
+        d = 5
+        created.append(c)
+        completed.append(d)
+        running += c - d
+        backlog.append(max(0, running))
+    last_sync = (now - timedelta(minutes=26)).strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "repo": repo,
+        "empty": False,
+        "range": {
+            "week": full[-1] if full else "",
+            "weeks_back": weeks,
+            "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "timezone": "Asia/Shanghai",
+        },
+        "summary": {
+            "created_total": 87, "completed_total": 63, "open_total": 24,
+            "unassigned": 3, "last_issue_at": last_sync,
+            "stale_days": 0.2, "stale": False,
+        },
+        "net_flow": {
+            "week": full[-1] if full else "",
+            "week_created": created[-1], "week_completed": completed[-1],
+            "week_net": created[-1] - completed[-1],
+            "last4_weeks_net": sum(created[-4:]) - sum(completed[-4:]),
+            "backlog": backlog[-1],
+            "backlog_trend": "up" if backlog[-1] >= backlog[-5] else "down",
+        },
+        "throughput": {
+            "weeks": labels, "week_labels_full": full,
+            "created": created, "completed": completed, "backlog": backlog,
+        },
+        "aging": {
+            "open": 24, "threshold_days": 7, "over_threshold": 5,
+            "p50_days": 2.3, "p90_days": 9.5, "sample": 24,
+            "buckets": [
+                {"label": "<1小时", "count": 3},
+                {"label": "1-4小时", "count": 4},
+                {"label": "4-8小时", "count": 2},
+                {"label": "8-24小时", "count": 4},
+                {"label": "1-3天", "count": 3},
+                {"label": "3-7天", "count": 3},
+                {"label": "1-2周", "count": 3},
+                {"label": ">2周", "count": 2},
+            ],
+        },
+        "cycle_time": {
+            "unit": "days", "p50": 1.2, "p75": 3.4, "p90": 6.8,
+            "sample": 63, "dirty_skipped": 1,
+            "buckets": [
+                {"label": "<1天", "count": 18},
+                {"label": "1-3天", "count": 22},
+                {"label": "3-7天", "count": 12},
+                {"label": "1-2周", "count": 7},
+                {"label": "2-4周", "count": 3},
+                {"label": ">4周", "count": 1},
+            ],
+        },
+        "wip_by_assignee": {
+            "items": [
+                {"name": "adminhappy", "count": 8, "open": 8, "completed": 22,
+                 "total": 30, "kind": "human", "share": 0.33},
+                {"name": "happy", "count": 6, "open": 6, "completed": 18,
+                 "total": 24, "kind": "human", "share": 0.25},
+                {"name": "zhangsan", "count": 4, "open": 4, "completed": 12,
+                 "total": 16, "kind": "human", "share": 0.17},
+                {"name": "svc-bot-account", "count": 3, "open": 3, "completed": 11,
+                 "total": 14, "kind": "bot", "share": 0.12},
+                {"name": "未分配", "count": 3, "open": 3, "completed": 0,
+                 "total": 3, "kind": "unassigned", "share": 0.12},
+            ],
+            "total": 24, "human_total": 18, "completed_total": 63,
+            "bot_total": 3, "unassigned_total": 3,
+            "human_share": 0.75, "top2_share": 0.58,
+        },
+        "task_delivery": {
+            "p50_min": 3.2, "p90_min": 42.0, "p99_min": 128.5,
+            "sample": 210, "total_tasks": 215, "dirty_skipped": 3,
+            "group_by": "all",
+            "buckets": [
+                {"label": "<1分钟", "count": 40},
+                {"label": "1-5分钟", "count": 70},
+                {"label": "5-15分钟", "count": 45},
+                {"label": "15-60分钟", "count": 30},
+                {"label": "1-3小时", "count": 18},
+                {"label": ">3小时", "count": 7},
+            ],
+            "by_status": {
+                "completed": _eff_mock_delivery(4.5, 55.0, 145.0, 150),
+                "failed": _eff_mock_delivery(0.8, 6.0, 20.0, 45),
+                "cancelled": _eff_mock_delivery(2.0, 12.0, 30.0, 15),
+            },
+            "by_agent_type": {
+                "coding": _eff_mock_delivery(5.0, 60.0, 160.0, 90),
+                "qa": _eff_mock_delivery(2.5, 30.0, 90.0, 60),
+                "sre": _eff_mock_delivery(3.0, 25.0, 70.0, 40),
+                "vod": _eff_mock_delivery(1.5, 18.0, 50.0, 20),
+            },
+        },
+        "data_quality": {
+            "issue_last_sync": last_sync, "stale": False, "stale_days": 0.2,
+        },
+    }
+
+
+def _mock_efficiency_daily(repo: str = "", week: str = "") -> dict:
+    """某周每日拆解模拟数据（与 build_daily 同结构）。"""
+    from datetime import datetime, timedelta
+    from src.domains.insight.observability.efficiency import parse_week_label
+    now = datetime.now()
+    monday = parse_week_label(week) or (now - timedelta(days=now.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    wd = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    days = []
+    for i in range(7):
+        start = monday + timedelta(days=i)
+        days.append({
+            "date": start.strftime("%Y-%m-%d"),
+            "label": start.strftime("%m-%d"),
+            "weekday": wd[i],
+            "created": 1 + (i % 2),
+            "completed": i % 2,
+            "backlog": 20 + i,
+        })
+    iso = monday.isocalendar()
+    return {
+        "repo": repo,
+        "empty": False,
+        "week": "%d-W%02d" % (iso[0], iso[1]),
+        "week_start": monday.strftime("%Y-%m-%d"),
+        "days": days,
+        "totals": {
+            "created": sum(d["created"] for d in days),
+            "completed": sum(d["completed"] for d in days),
+        },
+    }
+
+
+def _mock_efficiency_issues(repo: str = "", kind: str = "aging", bucket: str = "",
+                            threshold_days: int = 7, limit: int = 20, offset: int = 0) -> dict:
+    """某桶 issue 列表模拟数据（与 build_issue_list 同结构）。"""
+    from datetime import datetime, timedelta
+    now = datetime.now()
+    owners = ["adminhappy", "happy", "zhangsan", "svc-bot-account"]
+    pool = []
+    for i in range(28):
+        is_cycle = kind == "cycle"
+        rec = {
+            "number": 1020 + i,
+            "title": _EFF_MOCK_TITLES[i % len(_EFF_MOCK_TITLES)],
+            "status": "completed" if is_cycle else ("in_progress" if i % 3 == 0 else "open"),
+            "stage": "done" if is_cycle else "dev",
+            "scene": ("场景-%02d" % (i % 6 + 1)) if i % 4 else "",
+            "created_by": owners[i % 4],
+            "created_at": (now - timedelta(days=i % 20, hours=i % 24)).strftime("%Y-%m-%d %H:%M"),
+            "metric": round(1.0 + (i * 3) % 20, 1) if is_cycle else round(0.5 + (i * 5) % 15, 1),
+            "metric_unit": "hours" if is_cycle else "days",
+        }
+        if is_cycle:
+            rec["completed_at"] = (now - timedelta(days=i % 10)).strftime("%Y-%m-%d %H:%M")
+        pool.append(rec)
+    total = len(pool)
+    off = max(0, int(offset or 0))
+    lim = max(1, min(int(limit or 20), 200))
+    return {"repo": repo, "kind": kind, "bucket": bucket, "total": total,
+            "offset": off, "limit": lim, "items": pool[off:off + lim], "empty": total == 0}
+
+
 @router.get("/ops/engine-select-explain", operation_id="dashboard_ops_engine_select_explain",
             summary="Engine selection explain", description="Issue #605: explain engine dispatch candidates "
             "for a (repo, agent_type, scene) — bound engines, per-candidate filter reasons, "
@@ -414,6 +781,8 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
     - 仓库隔离：repo 空 → 空态（不做全库聚合）；越权 → 沿用 check_repo_access 的 403/404。
     - 任何查询异常不外抛，按段降级为空结果（与 /efficiency 同策略），不拖垮页面。
     """
+    if _ops_mock_enabled():
+        return _mock_efficiency_board(repo, weeks)
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
     from src.domains.insight.observability.efficiency import build_board
@@ -478,6 +847,8 @@ def _eff_repo_keys(repo: str):
                         "week 为空取当前周；与看板同源回算，周值 = 该周 7 天之和。")
 def get_efficiency_daily(repo: str = "", week: str = "",
                          user: dict = Depends(require_org_member)):
+    if _ops_mock_enabled():
+        return _mock_efficiency_daily(repo, week)
     from datetime import datetime as _dt
     from src.kernel.session_manager import db, db_lock
     from src.domains.insight.observability.efficiency import (build_daily, parse_week_label,
@@ -510,6 +881,8 @@ def get_efficiency_daily(repo: str = "", week: str = "",
 def get_efficiency_issues(repo: str = "", kind: str = "aging", bucket: str = "",
                           threshold_days: int = 7, limit: int = 20, offset: int = 0,
                           user: dict = Depends(require_org_member)):
+    if _ops_mock_enabled():
+        return _mock_efficiency_issues(repo, kind, bucket, threshold_days, limit, offset)
     from src.kernel.session_manager import db, db_lock
     from src.domains.insight.observability.efficiency import build_issue_list
 
@@ -597,6 +970,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     数据全部来自 agent_tasks / agent_runtimes 表的实时 SQL 查询。
     repo 参数：仓库名（requiredsa/hello-flask），过滤仅该仓库的任务。
     """
+    if _ops_mock_enabled():
+        return _mock_ops_overview(repo)
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.public import derive_runtime_health
     from datetime import datetime, timezone, timedelta
@@ -1374,6 +1749,8 @@ async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_memb
     需登录：组织成员可见。运维只读数据。
     返回 {repoKey, issues: [{issueId, title, eventCount, firstAt, lastAt, events: [...]}]}
     """
+    if _ops_mock_enabled():
+        return _mock_ops_timeline(repo)
     import json as _json
 
     repo_key = ""

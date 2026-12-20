@@ -2,26 +2,63 @@
   <article class="scn-card wb-scene-card" @click="$emit('open')">
     <div class="scn-card-body">
       <div v-if="catPath" :class="['scn-cat', catBg]">{{ catPath }}</div>
-      <div class="scn-card-head">
-        <h3 class="scn-card-title">
-          <button type="button" class="wb-table-title" @click.stop="$emit('open')">{{ s.display_name || s.name }}</button>
-        </h3>
-      </div>
+      <h3 class="scn-card-title">{{ s.display_name || s.name }}</h3>
       <p class="scn-card-desc" :title="descFull || defaultDesc">
         {{ descText }}
       </p>
-      <div v-if="tags.length" class="scn-chips">
-        <span v-for="(t, i) in tags" :key="'t' + i" class="scn-chip">{{ t.name }}</span>
+      <div class="flow-ring">
+        <div class="ring-gauge">
+          <svg viewBox="0 0 132 132" aria-hidden="true">
+            <defs>
+              <linearGradient
+                v-for="seg in ringArcs"
+                :id="'ring-' + ringUid + '-' + seg.key"
+                :key="'g-' + seg.key"
+                gradientUnits="userSpaceOnUse"
+                :x1="seg.x1"
+                :y1="seg.y1"
+                :x2="seg.x2"
+                :y2="seg.y2"
+              >
+                <stop offset="0" :stop-color="seg.on ? '#c7a2e0' : '#e4e3ec'" />
+                <stop offset="1" :stop-color="seg.on ? '#8145b5' : '#c8c7d4'" />
+              </linearGradient>
+            </defs>
+            <circle
+              v-for="seg in ringArcs"
+              :key="'c-' + seg.key"
+              cx="66"
+              cy="66"
+              r="47"
+              fill="none"
+              :stroke="'url(#ring-' + ringUid + '-' + seg.key + ')'"
+              stroke-width="6"
+              stroke-linecap="round"
+              :stroke-dasharray="RING_DASH"
+              :transform="'rotate(' + seg.rotate + ' 66 66)'"
+            />
+          </svg>
+          <div class="ring-center">
+            <b>{{ tf('ring_center') }}</b>
+            <span>{{ tf('ring_sub') }}</span>
+          </div>
+        </div>
+        <div
+          v-for="stage in ringStages"
+          :key="stage.key"
+          :class="['ring-stage', stage.pos, { off: !stage.skills.length }]"
+        >
+          <div class="rs-name">{{ tf('ring_stage_' + stage.key) }}</div>
+          <div class="rs-skills">
+            <span v-for="(name, i) in stage.skills" :key="i" class="ln" :title="name">{{ name }}</span>
+          </div>
+        </div>
       </div>
       <div class="scn-card-foot">
         <span class="scn-meta">
-          <b>{{ s.repo_count || 0 }}</b> {{ tf('repos_in_use') }}
-        </span>
-        <span class="scn-like" @click.stop="$emit('like')">
-          {{ s.liked_by_me ? '❤️' : '🤍' }} <span>{{ s.like_count || 0 }}</span>
+          <b>{{ s.repo_count || 0 }}</b>{{ tf('repos_in_use') }}
         </span>
         <div class="scn-card-btns">
-          <button type="button" class="wb-scene-apply" @click.stop="$emit('apply')">{{ tf('apply_scene') }} →</button>
           <button
             v-if="s.recommended_template"
             class="bt bt-o bt-s"
@@ -29,21 +66,32 @@
           >
             {{ tf('experience') }}
           </button>
+          <button type="button" class="wb-scene-apply" @click.stop="$emit('apply')">{{ tf('apply_scene') }} →</button>
         </div>
       </div>
     </div>
   </article>
 </template>
 
+<script>
+// 同页可能同时渲染多张卡片（精选与全部里是同一个场景），渐变色 id 必须逐实例唯一
+let ringSeq = 0
+</script>
+
 <script setup>
 import { computed } from 'vue'
 import { plainTextSummary } from '../lib/plainTextSummary.js'
 
 const props = defineProps({ s: { type: Object, required: true } })
-defineEmits(['open', 'apply', 'experience', 'like'])
+defineEmits(['open', 'apply', 'experience'])
+
+const ringUid = ++ringSeq
+// 圆心角 103.3° 的弧长与剩余周长差（r=47）
+const RING_DASH = '84.73 210.58'
+const STAGE_POS = ['t', 'r', 'l']
 
 const G = globalThis
-const CAT_BG = {
+const CAT_BY_ID = {
   1: 'bg-default',
   2: 'bg-harmony',
   3: 'bg-iac',
@@ -51,15 +99,35 @@ const CAT_BG = {
   5: 'bg-agent',
   6: 'bg-blog',
 }
+const CAT_BY_NAME = {
+  IT研发: 'bg-default',
+  基础设施: 'bg-iac',
+  技能开发: 'bg-skill',
+  AI应用: 'bg-agent',
+  内容创作: 'bg-blog',
+  内容与商品: 'bg-blog',
+  数据分析: 'bg-agent',
+  移动开发: 'bg-harmony',
+  安全与合规: 'bg-rose',
+  成本治理: 'bg-blog',
+  grape平台应用: 'bg-skill',
+}
 const DEFAULTS = {
-  repos_in_use: '仓库在用',
+  repos_in_use: '个仓库在用',
   apply_scene: '应用',
   experience: '体验',
   no_description: '暂无描述',
   all_offline: '全部离线',
   health_degraded: '健康数据降级',
+  ring_center: '研发',
+  ring_sub: 'LOOP',
+  ring_stage_understand: '需求理解',
+  ring_stage_implement: '需求实施',
+  ring_stage_validate: '需求验证',
 }
-const catBg = computed(() => CAT_BG[props.s.category_id] || 'bg-default')
+const catBg = computed(
+  () => CAT_BY_NAME[catPath.value] || CAT_BY_ID[props.s.category_id] || 'bg-default'
+)
 const health = computed(() => props.s.health || null)
 const isAllOffline = computed(() => !!(health.value && health.value.all_offline))
 const isDegraded = computed(() => !!(health.value && health.value.degraded))
@@ -71,13 +139,43 @@ const healthTitle = computed(() => {
   }
   return DEFAULTS.health_degraded
 })
-const tags = computed(() => (props.s.tags || []).slice(0, 3))
+// 技能按研发流程顺序排列，切到三个环节：理解收前两个、实施取中间一个、验证收其余
+const skillNames = computed(() => {
+  const raw = props.s.skills
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' && raw ? raw.split(',') : []
+  return list
+    .map((x) => (x && typeof x === 'object' ? x.name || x.skill || '' : x))
+    .map((x) => String(x == null ? '' : x).trim())
+    .filter(Boolean)
+})
+const stageGroups = computed(() => {
+  const list = skillNames.value
+  const n = list.length
+  if (!n) return [[], [], []]
+  if (n <= 2) return [list.slice(0, 1), list.slice(1, 2), []]
+  if (n === 3) return [list.slice(0, 1), list.slice(1, 2), list.slice(2)]
+  return [list.slice(0, 2), list.slice(2, 3), list.slice(3)]
+})
+const STAGE_KEYS = ['understand', 'implement', 'validate']
+const ringStages = computed(() =>
+  STAGE_KEYS.map((key, i) => ({ key, pos: STAGE_POS[i], skills: stageGroups.value[i] }))
+)
+const ringArcs = computed(() => [
+  { key: STAGE_KEYS[0], on: stageGroups.value[0].length > 0, rotate: -141.7, x1: 29.12, y1: 36.87, x2: 102.83, y2: 36.81 },
+  { key: STAGE_KEYS[1], on: stageGroups.value[1].length > 0, rotate: -21.7, x1: 109.67, y1: 48.62, x2: 72.87, y2: 112.50 },
+  { key: STAGE_KEYS[2], on: stageGroups.value[2].length > 0, rotate: 98.3, x1: 59.22, y1: 112.51, x2: 22.30, y2: 48.70 },
+])
+// 市场接口给的是分类路径字符串（如「IT研发 / 基础设施」），卡片只展示最末级分类。
 const catPath = computed(() => {
-  const c = props.s.category || {}
-  const l1 = c.l1 && c.l1.name
-  const l2 = c.l2 && c.l2.name
-  if (l1 && l2) return l1 + ' / ' + l2
-  return l1 || l2 || props.s.category_name || ''
+  const c = props.s.category
+  if (typeof c === 'string') {
+    const segs = c.split('/').map((x) => x.trim()).filter(Boolean)
+    return segs[segs.length - 1] || props.s.category_name || ''
+  }
+  const obj = c || {}
+  const l1 = obj.l1 && obj.l1.name
+  const l2 = obj.l2 && obj.l2.name
+  return l2 || l1 || props.s.category_name || ''
 })
 const rawDesc = computed(() => props.s.market_description || props.s.description || '')
 const descFull = computed(() => plainTextSummary(rawDesc.value, 0))
@@ -109,35 +207,10 @@ function tf(key) {
   background: color-mix(in srgb, var(--c-warning) 12%, transparent);
   border-color: color-mix(in srgb, var(--c-warning) 35%, transparent);
 }
-.scn-like {
-  cursor: pointer;
-  font-size: 11px;
-  color: var(--t2);
-  display: flex;
-  align-items: center;
-  gap: 3px;
-}
-.scn-like span {
-  font-size: 11px;
-}
 .scn-cat {
   font-size: 10px;
   color: var(--t3);
   margin-top: 2px;
-}
-.scn-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
-}
-.scn-chip {
-  font-size: 10px;
-  line-height: 1;
-  padding: 2px 6px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--a) 12%, transparent);
-  color: var(--a);
 }
 /* scn-card / scn-card-bar / scn-card-body / scn-card-head / scn-card-title /
    scn-card-desc / scn-chain / scn-tag / scn-card-foot / scn-meta / scn-card-btns /

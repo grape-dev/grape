@@ -180,7 +180,7 @@
                       <button type="button" class="wb-table-title">{{ tk.title }}</button>
                     </div>
                   </td>
-                  <td><span :class="['tsk-tag', statusInfo(tk).cls, 'isk-status-' + statusInfo(tk).key]" v-html="statusInfo(tk).text"></span></td>
+                  <td><span :class="['tsk-tag', statusInfo(tk).cls, 'isk-status-' + statusInfo(tk).key]"><StatusIcon :k="statusInfo(tk).key" /><span>{{ statusInfo(tk).text }}</span></span></td>
                   <td>
                     <div class="isk-owner-cell">
                       <span v-if="cardOwner(tk)" class="isk-owner-avatar" aria-hidden="true">{{ cardOwner(tk).charAt(0).toUpperCase() }}</span>
@@ -198,36 +198,85 @@
             <h3>{{ t('empty.no_tasks_title') }}</h3>
             <p>{{ t('empty.no_tasks_desc') }}</p>
           </div>
-          <div style="flex: 1"></div>
-          <!-- 分屏：尾部哨兵（IntersectionObserver 触底续拉；has_more=false 收尾） -->
-          <div v-if="serverPagedView" ref="listSentinelEl" class="isk-sentinel">
-            <span v-if="tasksAppendLoading || tasksLoading">{{ tc('loading') }}</span>
-            <span v-else-if="tasksHasMore" @click="loadMoreList">↓ {{ t('load_more') }}</span>
-            <span v-else class="isk-pager-sum"
-              >{{ t('tab.all') }} {{ filtered.length }}
-              <template v-if="tasksTotal !== null">/ {{ tasksTotal }}</template></span
-            >
-          </div>
-          <!-- 分页（我的需求：全量拉取后本地切页） -->
-          <div v-else-if="totalPages > 1" class="isk-pager">
-            <button class="tsk-btn tsk-btn-ghost" :disabled="page <= 1" @click="prevPage">‹</button>
-            <template v-for="pn in pageNums" :key="pn">
-              <span v-if="pn === '…'" class="isk-ellipsis">…</span>
-              <button
-                v-else
-                class="tsk-btn tsk-btn-ghost"
-                :class="{ on: pn === page }"
-                @click="page = pn"
+          <div v-if="pagerVisible" class="tiny-pager tiny-pager__number" role="navigation" :aria-label="t('pager.nav')">
+            <div class="tiny-pager__group tiny-pager__pull-left">
+              <div class="tiny-pager__total">
+                <span>{{ t('pager.total') }}</span>
+                <span class="tiny-pager__total-num">{{ pagerTotal }}</span>
+              </div>
+            </div>
+            <div class="tiny-pager__group tiny-pager__sizes">
+              <select
+                class="tiny-pager__size-select"
+                :value="pageSize"
+                :aria-label="t('pager.size')"
+                :title="t('pager.size')"
+                @change="onPageSizeChange"
               >
-                {{ pn }}
-              </button>
-            </template>
-            <button class="tsk-btn tsk-btn-ghost" :disabled="page >= totalPages" @click="nextPage">
-              ›
+                <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-prev"
+              :title="t('pager.prev')"
+              :aria-label="t('pager.prev')"
+              :disabled="page <= 1"
+              @click="prevPage"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
+                ></path>
+              </svg>
             </button>
-            <span class="isk-pager-sum">{{
-              t('pager.summary', { total: filtered.length, page, pages: totalPages })
-            }}</span>
+            <div class="tiny-pager__group">
+              <ul class="tiny-pager__pages">
+                <template v-for="(pn, i) in pageNums" :key="i">
+                  <li v-if="pn === '…'" class="is-ellipsis">…</li>
+                  <li
+                    v-else
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': pn === page }"
+                    :aria-label="t('pager.page_label', { page: pn })"
+                    :aria-current="pn === page ? 'page' : undefined"
+                    @click="goToPage(pn)"
+                    @keydown.enter.prevent="goToPage(pn)"
+                  >
+                    {{ pn }}
+                  </li>
+                </template>
+              </ul>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-next"
+              :title="t('pager.next')"
+              :aria-label="t('pager.next')"
+              :disabled="page >= totalPages"
+              @click="nextPage"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
+                ></path>
+              </svg>
+            </button>
+            <div class="tiny-pager__group">
+              <div class="tiny-pager__goto">
+                <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+                <input
+                  v-model="gotoDraft"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="t('pager.goto_page')"
+                  @change="applyGoto"
+                  @keydown.enter.prevent="applyGoto"
+                />
+                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -248,13 +297,7 @@
           :class="{ dim: col.k === 'cancelled' }"
         >
           <div class="isk-board-head">
-            <svg class="isk-board-status" :class="'isk-status-' + col.k" viewBox="0 0 16 16" aria-hidden="true">
-              <circle cx="8" cy="8" r="6" :fill="col.k === 'pending_review' || col.k === 'done' ? 'currentColor' : 'none'"/>
-              <path v-if="col.k === 'in_progress'" d="M8 2a6 6 0 0 0 0 12z" fill="currentColor" stroke="none"/>
-              <path v-else-if="col.k === 'failed'" d="m4 4 8 8m0-8-8 8"/>
-              <path v-else-if="col.k === 'pending_review' || col.k === 'done'" d="m4.9 8 2.2 2.2 4-4" fill="none" stroke="white"/>
-              <path v-else-if="col.k === 'cancelled'" d="M5 8h6"/>
-            </svg>
+            <StatusIcon :k="col.k" />
             <span class="isk-board-name">{{ col.lbl }}</span>
             <span class="isk-board-cnt">{{ boardColCount(col.k) }}</span>
             <div class="isk-column-actions">
@@ -929,7 +972,7 @@
 
 <script setup>
 import {
-  ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+  h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
 import {
@@ -956,6 +999,20 @@ import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGu
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
 
 const G = globalThis
+
+// 看板列头与表格状态共用同一套状态图形，改其一即两处生效。
+const StatusIcon = (props) => {
+  const k = props.k
+  const filled = k === 'pending_review' || k === 'done'
+  const children = [
+    h('circle', { cx: 8, cy: 8, r: 6, fill: filled ? 'currentColor' : 'none' }),
+  ]
+  if (k === 'in_progress') children.push(h('path', { d: 'M8 2a6 6 0 0 0 0 12z', fill: 'currentColor', stroke: 'none' }))
+  else if (k === 'failed') children.push(h('path', { d: 'm4 4 8 8m0-8-8 8' }))
+  else if (filled) children.push(h('path', { d: 'm4.9 8 2.2 2.2 4-4', fill: 'none', stroke: 'white' }))
+  else if (k === 'cancelled') children.push(h('path', { d: 'M5 8h6' }))
+  return h('svg', { class: ['isk-board-status', 'isk-status-' + k], viewBox: '0 0 16 16', 'aria-hidden': 'true' }, children)
+}
 
 // Issue #1740：「我的需求 / 仓库全部」视图模式持久化（刷新后保持上次选择）
 const VIEW_MODE_KEY = 'tasks_view_mode'
@@ -991,7 +1048,7 @@ const tasks = ref([]) // Issue #926：已加载卡片缓存（分屏增量追加
 const detailView = ref(null) // 全屏详情（看板/深链）
 const query = ref('')
 const queryDraft = ref('')
-const page = ref(1) // 客户端分页页码（仅「我的需求」视图，全量拉取后本地切页）
+const page = ref(1) // 列表页码（服务端分页口径；非仓库分屏时本地切页）
 const taskView = ref('board') // 'board' | 'list'（老代码默认 board）
 const viewMode = ref(loadViewMode()) // 'mine' | 'repo_all'
 // Issue #6879：组件生命周期内当前查询归属的仓库键。仓库上下文在组件挂载期间变化
@@ -1023,21 +1080,19 @@ const deployEditing = ref(false)
 const deployDraft = ref('')
 let deployLongPressTimer = null
 let pollTimer = null
-const PER_PAGE = 15 // 「我的需求」客户端分页（全量拉取后本地切页）
-const SERVER_PAGE = 20 // Issue #926：服务端分屏每屏条数（滚动追加；看板列游标同款=每列一页 20 条）
-// Issue #926：服务端分页状态（仅「仓库全部」视图生效；我的需求条数有限，保持全量拉取）
-const tasksHasMore = ref(false) // 服务端 has_more，false 时停止滚动追加
+const PAGE_SIZES = [10, 20, 50, 100]
+const DEFAULT_PAGE_SIZE = 10
+const SERVER_PAGE = 20 // 看板列游标：每列一页 20 条
+const pageSize = ref(DEFAULT_PAGE_SIZE) // 列表每页条数（服务端分页同口径）
+const gotoDraft = ref('1') // 跳页输入框草稿
+const tasksHasMore = ref(false) // 服务端 has_more（total=null 时用于推下一页页码）
 const tasksTotal = ref(null) // 服务端 total；null = 未给精确值（q 模式省 COUNT）
-const tasksLoading = ref(false) // 分屏请求在途（列表尾 sentinel 展示「加载中」）
-const tasksAppendLoading = ref(false) // 滚动追加在途（防并发重复拉同屏）
+const tasksLoading = ref(false)
 let taskReqSeq = 0 // Issue #2984d027a：请求序号——重置类请求让旧在途响应失效
-let taskServerPage = 1 // 下一次要拉的服务端页码（成功后才推进）
 // 首屏请求被 silent abort（导航取消）后自动重拉一次；重拉再被取消才转终态，
 // 避免「同 hash 重复点菜单 → abort 旧请求但视图不重挂载 → 无人重发」造成永久加载中。
 let _silentAbortRetried = false
-const listScrollEl = ref(null) // 列表滚动容器（IntersectionObserver 的 root）
-const listSentinelEl = ref(null) // 列表尾部哨兵
-let listObserver = null
+const listScrollEl = ref(null) // 列表滚动容器（翻页后回到顶部）
 // 深链/场景跳转：从 window 实时读（onMounted 已在 loadTasks 前设置，dashboard.js 场景跳转先设再 nav）
 
 // ═══════════ I18N ═══════════
@@ -1067,7 +1122,6 @@ const TASK_DEFAULTS = {
   'empty.no_tasks_desc': '无需求',
   'empty.select_task_title': '选择一个需求',
   'empty.select_task_desc': '从左侧列表选择需求查看详情',
-  'pager.summary': '共 {total} 条 · 第 {page}/{pages} 页',
   'tab.all': '全部',
   load_more: '滚动加载更多',
   load_failed: '加载失败：{msg}',
@@ -1570,34 +1624,41 @@ function repoOf() {
 const serverPagedView = computed(() => taskView.value === 'list' && !!repoOf())
 // 看板按列分页：仓库全部 / 我的需求 一视同仁（mine 也走列游标，各自一页懒加载）
 const boardPagedView = computed(() => taskView.value === 'board' && !!repoOf())
-const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / PER_PAGE)))
-function clampPage() {
-  if (page.value > totalPages.value) page.value = 1
-  if (page.value < 1) page.value = 1
-}
-const pageRows = computed(() => {
-  if (serverPagedView.value) return filtered.value // 服务端已按屏加载，本地不再切页
-  const s = (page.value - 1) * PER_PAGE
-  return filtered.value.slice(s, s + PER_PAGE)
+// total 缺省（q 模式省 COUNT）时按 has_more 推下一页是否存在；其余按精确条数算页数
+const totalPages = computed(() => {
+  if (serverPagedView.value) {
+    if (tasksTotal.value !== null) return Math.max(1, Math.ceil(tasksTotal.value / pageSize.value))
+    return Math.max(1, tasksHasMore.value ? page.value + 1 : page.value)
+  }
+  return Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
 })
-// 分页页码（与老代码逻辑一致：最多7个 + 首尾 + 省略号）
+const pageRows = computed(() => {
+  if (serverPagedView.value) return filtered.value // 服务端已按页返回，本地不再切页
+  const s = (page.value - 1) * pageSize.value
+  return filtered.value.slice(s, s + pageSize.value)
+})
+const pagerTotal = computed(() => {
+  if (serverPagedView.value && tasksTotal.value === null) {
+    return (page.value - 1) * pageSize.value + tasks.value.length
+  }
+  return serverPagedView.value ? Number(tasksTotal.value || 0) : filtered.value.length
+})
+const pagerVisible = computed(() => pagerTotal.value > 0 || pageRows.value.length > 0)
+// 页码：不超过 7 页全展开，否则保留首页/末页/当前页及相邻页，缺口用省略号
 const pageNums = computed(() => {
   const tp = totalPages.value
-  if (tp <= 1) return []
-  let s = Math.max(1, page.value - 3)
-  let e = Math.min(tp, s + 6)
-  if (e - s < 6) s = Math.max(1, e - 6)
+  if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
+  const wanted = new Set([1, tp, page.value, page.value - 1, page.value + 1])
+  const sorted = [...wanted].filter((n) => n >= 1 && n <= tp).sort((a, b) => a - b)
   const out = []
-  if (s > 1) {
-    out.push(1)
-    if (s > 2) out.push('…')
-  }
-  for (let i = s; i <= e; i++) out.push(i)
-  if (e < tp) {
-    if (e < tp - 1) out.push('…')
-    out.push(tp)
-  }
+  sorted.forEach((n, i) => {
+    if (i > 0 && n - sorted[i - 1] > 1) out.push('…')
+    out.push(n)
+  })
   return out
+})
+watch(page, function (p) {
+  gotoDraft.value = String(p)
 })
 const statusOpts = computed(() => [
   { k: 'pending', lbl: STATUS_LABELS.value.pending },
@@ -1676,8 +1737,7 @@ function reconcileRestoredFilters() {
   filterAssignees.value = kept
   saveFilters()
   page.value = 1
-  if (repoOf()) resetAndLoad()
-  else loadTasks()
+  resetAndLoad()
 }
 const filterSummary = computed(() => {
   const parts = []
@@ -1708,9 +1768,8 @@ function toggleFilterStatus(k) {
   else filterStatuses.value.push(k)
   saveFilters()
   page.value = 1
-  // Issue #926：状态筛选映射 statuses= 走服务端过滤 → 重置回第 1 屏重拉
-  // mine 分页后同样要服务端过滤（本地过滤只作用于已加载页）
-  if (repoOf()) resetAndLoad()
+  // 状态筛选映射 statuses= 走服务端过滤；分页后本地只作用于当前页，须重置从第 1 页重拉
+  resetAndLoad()
 }
 function toggleFilterAssignee(a) {
   const i = filterAssignees.value.indexOf(a)
@@ -1718,46 +1777,76 @@ function toggleFilterAssignee(a) {
   else filterAssignees.value.push(a)
   saveFilters()
   page.value = 1
-  loadTasks() // 创建人过滤走后端参数
+  resetAndLoad() // 创建人过滤走后端参数
 }
 function clearAssigneeFilter() {
   filterAssignees.value = []
   saveFilters()
   page.value = 1
-  loadTasks()
+  resetAndLoad()
 }
 function clearStatusFilter() {
   filterStatuses.value = []
   saveFilters()
   page.value = 1
-  if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
+  resetAndLoad()
 }
 function clearAllFilters() {
   filterStatuses.value = []
   filterAssignees.value = []
   saveFilters()
   page.value = 1
-  if (repoOf()) resetAndLoad()
-  else loadTasks()
+  resetAndLoad()
 }
 function switchTaskView(k) {
   taskView.value = k
   page.value = 1
-  // Issue #1077-F：板↔列表切换 → 分页链路必须从头拉（列表走全局分屏，看板走列游标）
-  if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
+  // 板↔列表切换 → 分页链路从头拉（列表按页请求，看板走列游标）
+  resetAndLoad()
+}
+function scrollListTop() {
+  const el = listScrollEl.value
+  if (el) el.scrollTop = 0
+}
+function changePage(n) {
+  const target = Math.min(Math.max(1, Math.floor(Number(n) || 1)), totalPages.value)
+  if (target === page.value) {
+    gotoDraft.value = String(page.value)
+    return
+  }
+  page.value = target
+  scrollListTop()
+  if (serverPagedView.value) loadTasks()
+}
+function goToPage(n) {
+  changePage(n)
 }
 function prevPage() {
-  page.value--
-  clampPage()
+  if (page.value > 1) changePage(page.value - 1)
 }
 function nextPage() {
-  page.value++
-  clampPage()
+  if (page.value < totalPages.value) changePage(page.value + 1)
+}
+function applyGoto() {
+  const digits = String(gotoDraft.value == null ? '' : gotoDraft.value).replace(/\D/g, '')
+  if (!digits) {
+    gotoDraft.value = String(page.value)
+    return
+  }
+  changePage(parseInt(digits, 10))
+}
+function onPageSizeChange(ev) {
+  const size = Number(ev.target.value)
+  if (!PAGE_SIZES.includes(size) || size === pageSize.value) return
+  pageSize.value = size
+  page.value = 1
+  scrollListTop()
+  resetAndLoad()
 }
 function applySearch() {
   query.value = queryDraft.value
   page.value = 1
-  // Issue #926：分屏列表带 q= 走服务端搜索
+  // 分屏列表带 q= 走服务端搜索
   if (serverPagedView.value) resetAndLoad()
 }
 function switchViewMode(mode) {
@@ -1766,7 +1855,7 @@ function switchViewMode(mode) {
   saveViewMode(mode) // Issue #1740：记住上次视图模式
   page.value = 1
   // Issue #6832：视图切换保留筛选口径（筛选按仓库持久化，不随视图切换清空）
-  loadTasks()
+  resetAndLoad()
 }
 
 // ═══════════ 看板 ═══════════
@@ -1847,9 +1936,10 @@ function resetBoardCursors() {
     tasks.value = []
     G.window._tasksById = {}
   }
+  page.value = 1
+  gotoDraft.value = '1'
   tasksHasMore.value = false
   tasksTotal.value = null
-  taskServerPage = 1
   boardRefreshFailed.value = false // 新回合开始即清软失败态（重试也走这条链路）
 }
 resetBoardCursors() // 先建空游标：看板分屏关闭时模板也能安全读取
@@ -1860,13 +1950,11 @@ function resetRepoScopedState(nextRepoKey) {
   taskReqSeq += 1
   dispatchReqSeq += 1
   tasksLoading.value = false
-  tasksAppendLoading.value = false
   dispatchLoading.value = false
   dispatchPersonal.value = false
   dispatchEligible.value = false
   dispatchDetails.value = []
   tasks.value = []
-  sel.value = null
   detailView.value = null
   G.window._tasksById = {}
   pipeline.data = null
@@ -2123,7 +2211,6 @@ function commitBoardRound(round) {
   // Issue #6879：回合缓冲可能跨仓落盘（提交前切仓），提交时再按当前仓库收敛一次。
   tasks.value = agg.list // 原子替换：渲染一帧完成新旧切换
   tasks.value = scopeTasks(tasks.value, currentRepoKey())
-  if (sel.value) sel.value = agg.byId[sel.value.id] || null
   if (detailView.value) {
     const upd = agg.byId[detailView.value.id]
     if (upd) detailView.value = Object.assign(detailView.value, upd)
@@ -4223,18 +4310,17 @@ function deployLongPressEnd() {
 }
 
 // ═══════════ 数据加载（loadTasks 等价，含深链/场景跳转链路） ═══════════
-// Issue #926：分屏逐步加载——首屏 per_page=30，滚动触底按屏递增（append 按 id 去重合并）
-//   opts.append：列表滚动追加下一屏；opts.merge：轮询只拉第 1 屏做增量对账；缺省：重置回第 1 屏
-// Issue #2984d027a：重置类请求不再用 loading 闸门拦截（重复进页的第二发会被 nav 的 abort 吃掉 → 永久卡加载），
-//   改由 taskReqSeq 让最新一发胜出；只有滚动追加做并发去重。
+// 列表按页取数（page/pageSize）；看板走列游标；opts.merge 仅轮询对账当前页，不切页。
+// 重置类请求由 taskReqSeq 让最新一发胜出，避免重复进页被 abort 后永久卡加载。
 // 状态 → 服务端 issue.status 多值映射（statuses= 参数）：Issue #4234 起由 STATUS_VIEW_MAP
 // 统一派生（见上方 mapStatusL 区块），此处不再重复定义；in_progress 下发 active+processing，
 //   服务端粗筛后仍由 filtered 按 stage 精筛（保持旧口径）。
-// 重置回第 1 屏（筛选/搜索/板↔列表切换/换模式）：看板走列游标，列表走全局分屏
+// 重置回第 1 页（筛选/搜索/板↔列表切换/换模式）：看板走列游标，列表走全局分页
 function resetAndLoad() {
+  page.value = 1
+  gotoDraft.value = '1'
   tasksHasMore.value = false
   tasksTotal.value = null
-  taskServerPage = 1
   return loadTasks()
 }
 function loadTasks(opts) {
@@ -4243,20 +4329,19 @@ function loadTasks(opts) {
   const repo = repoOf()
   const repoKey = repoKeyOf(repo)
   loadSortPref()
-  const append = !!(opts && opts.append)
   const merge = !!(opts && opts.merge)
   // 看板按列分屏：整体刷新一律走列游标重拉（各列各拉下一页）
-  if (!append && !merge && boardPagedView.value) {
+  if (!merge && boardPagedView.value) {
     resetBoardCursors()
     return loadBoardAll()
   }
-  if (append && tasksAppendLoading.value) return // 追加去重；重置请求一律放行
   const seq = ++taskReqSeq
-  const reqPage = merge ? 1 : append ? taskServerPage : 1
-  // 「仓库全部」视图：服务端分页 + q/statuses 过滤；「我的需求」：条数有限，保持全量拉取
-  // 「仓库全部」与「我的需求」都走服务端分页（需求量大的账号全量拉取要 4MB/3.6s
-  // —— _batch_* 富化 2935 条 + 巨型 JSON）。URL 按 viewMode 分支；分页响应处理共用。
-  const usePaging = true
+  // 分屏列表按当前页请求；无仓库上下文时退回一次取一页客户端切页
+  const reqPage = serverPagedView.value ? page.value : 1
+  const perPage = serverPagedView.value ? pageSize.value : 100
+  // 「仓库全部」视图：服务端分页 + q/statuses 过滤；「我的需求」同走服务端分页
+  // （需求量大的账号全量拉取要 4MB/3.6s —— _batch_* 富化 2935 条 + 巨型 JSON）。
+  // URL 按 viewMode 分支；分页响应处理共用。
   const repoAll = viewMode.value === 'repo_all' && !!repo
   let apiUrl
   if (repoAll) {
@@ -4275,7 +4360,7 @@ function loadTasks(opts) {
       '?sort_order=' +
       sortOrder.value +
       '&mode=time&per_page=' +
-      SERVER_PAGE +
+      perPage +
       '&page=' +
       reqPage
     if (query.value) apiUrl += '&q=' + encodeURIComponent(query.value)
@@ -4283,8 +4368,8 @@ function loadTasks(opts) {
     if (filterAssignees.value.length)
       apiUrl += '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
   } else {
-    // mine 分页后状态过滤必须下推服务端：本地 filtered 只作用于已加载页，
-    // 30 条里没有该状态时会显示成空列表（曾出现「只显示处理中，其余列全空」）
+    // 状态过滤必须下推服务端：本地 filtered 只作用于当前页，
+    // 否则当前页里没有该状态时显示成空列表（曾出现「只显示处理中，其余列全空」）
     const mineStatuses = [
       ...new Set(
         filterStatuses.value.reduce(function (acc, k) {
@@ -4298,7 +4383,7 @@ function loadTasks(opts) {
       '&sort_order=' +
       sortOrder.value +
       '&mode=time&per_page=' +
-      SERVER_PAGE +
+      perPage +
       '&page=' +
       reqPage +
       (query.value ? '&q=' + encodeURIComponent(query.value) : '') +
@@ -4307,9 +4392,7 @@ function loadTasks(opts) {
         ? '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
         : '')
   }
-  if (append) {
-    tasksAppendLoading.value = true
-  } else tasksLoading.value = true
+  tasksLoading.value = true
   return API()
     .get(apiUrl)
     .then(function (d) {
@@ -4321,62 +4404,51 @@ function loadTasks(opts) {
       }
       if (G.window._currentView !== 'tasks') {
         tasksLoading.value = false
-        tasksAppendLoading.value = false
         return // stale guard
       }
       notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
-      tasksAppendLoading.value = false
       tasksLoading.value = false
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
-      if (append || merge) {
-        // 第 1 屏对账：未滚动时按第 1 屏清理已删除项（口径只覆盖已加载的第 1 屏）
-        if (merge && taskServerPage <= 2) {
-          const live = {}
-          items.forEach(function (t) {
-            live[t.id] = true
-          })
-          tasks.value = tasks.value.filter(function (t) {
-            return live[t.id]
-          })
-        }
-        // 按 id 去重合并：已有项原地更新字段（轮询不整表重排），新项尾部追加
-        tasks.value = scopeTasks(tasks.value, repoKey)
-        const byId = {}
+      if (merge) {
+        // 轮询对账当前页：已有项原地更新（不整表重排），当前页已删除项随之移除
+        const prevById = {}
         tasks.value.forEach(function (t) {
-          byId[t.id] = t
+          prevById[t.id] = t
         })
-        items.forEach(function (t) {
-          if (byId[t.id]) Object.assign(byId[t.id], t)
-          else tasks.value.push(t)
+        tasks.value = items.map(function (t) {
+          const prev = prevById[t.id]
+          if (prev) {
+            Object.assign(prev, t)
+            return prev
+          }
+          return t
         })
       } else {
         tasks.value = items
       }
       if (d.page !== undefined) {
         tasksTotal.value = d.total === null || d.total === undefined ? null : d.total
-        // 已滚动超过第 1 屏时，has_more 只能按已加载量对账（避免第 1 屏口径误停滚动）
-        const beyondFirst = taskServerPage > 2
-        tasksHasMore.value =
-          beyondFirst && (append || merge)
-            ? tasksTotal.value === null
-              ? !!d.has_more
-              : tasks.value.length < tasksTotal.value
-            : !!d.has_more
-        // 成功后才推进页码：失败不推进 → 重试不跳屏
-        if (!merge) taskServerPage = reqPage + 1
+        tasksHasMore.value = !!d.has_more
       } else {
-        // mine 无分页元数据（旧后端）：按已加载量兜底
+        // 旧后端无分页元数据：按当前页返回量兜底
         tasksTotal.value = d.total !== undefined ? d.total : items.length
         tasksHasMore.value = d.has_more !== undefined ? !!d.has_more : false
+      }
+      // 删除后末页可能越界：回退到仍有数据的最后一页重拉
+      if (items.length === 0 && page.value > 1) {
+        const lastPage =
+          tasksTotal.value !== null
+            ? Math.max(1, Math.ceil(tasksTotal.value / pageSize.value))
+            : Math.max(1, page.value - 1)
+        if (lastPage < page.value) {
+          page.value = lastPage
+          loadTasks()
+          return
+        }
       }
       loaded.value = true
       loadError.value = ''
       reconcileRestoredFilters()
-      // Issue #175: 刷新选中/详情指向新对象（旧引用字段已过时）
-      if (sel.value) {
-        const updated = tasks.value.find((tk) => tk.id === sel.value.id)
-        sel.value = updated || null
-      }
       if (detailView.value) {
         const updatedD = tasks.value.find((tk) => tk.id === detailView.value.id)
         if (updatedD) detailView.value = updatedD
@@ -4415,15 +4487,9 @@ function loadTasks(opts) {
         G.window._pendingTaskDetailId = null
         if (tasksById.value[pid]) openDetailFromBoard(tasksById.value[pid])
       }
-      if (append) {
-        // 空页兜底：服务端 has_more 与空页同时出现时停止续拉，避免空转请求
-        if (items.length === 0) tasksHasMore.value = false
-        setTimeout(maybeLoadMore, 80) // 追加后哨兵可能仍在视口内 → 主动续拉补满首屏
-      }
     })
     .catch(function (e) {
       if (seq !== taskReqSeq) return // 已被更新的请求取代，静默丢弃
-      tasksAppendLoading.value = false
       tasksLoading.value = false
       // silent abort 只允许一种含义：用户确实离开了这个视图。
       // 之前这里无条件 return，于是「视图还在、但请求被 nav signal 取消」也被当成
@@ -4508,49 +4574,6 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
       openDetailFromBoard(card)
     })
     .catch(giveUp)
-}
-
-// Issue #926：列表滚动追加下一屏
-function loadMoreList() {
-  if (!serverPagedView.value) return
-  if (!tasksHasMore.value || tasksAppendLoading.value) return
-  loadTasks({ append: true })
-}
-// 哨兵可见性判定（IntersectionObserver 之外的兜底续拉；也用于首屏不满时自动补）
-function maybeLoadMore() {
-  if (!serverPagedView.value || !tasksHasMore.value || tasksAppendLoading.value) return
-  const sn = listSentinelEl.value
-  if (!sn) return
-  const sr = sn.getBoundingClientRect()
-  const el = listScrollEl.value
-  // 列表容器自身可滚动时用容器下沿判定，否则用视口下沿（老页面是整页滚动）
-  let bottom = window.innerHeight
-  if (el && el.scrollHeight > el.clientHeight + 4) {
-    bottom = el.getBoundingClientRect().bottom
-  }
-  if (sr.top <= bottom + 160) loadMoreList()
-}
-function setupListObserver() {
-  teardownListObserver()
-  if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return
-  if (!listSentinelEl.value) return
-  const el = listScrollEl.value
-  const scrollable = !!(el && el.scrollHeight > el.clientHeight + 4)
-  listObserver = new window.IntersectionObserver(
-    function (entries) {
-      entries.forEach(function (en) {
-        if (en.isIntersecting) maybeLoadMore()
-      })
-    },
-    { root: scrollable ? el : null, rootMargin: '0px 0px 300px 0px', threshold: 0 }
-  )
-  listObserver.observe(listSentinelEl.value)
-}
-function teardownListObserver() {
-  if (listObserver) {
-    listObserver.disconnect()
-    listObserver = null
-  }
 }
 
 // ═══════════ 轮询（场景识别，30s） ═══════════
@@ -4642,7 +4665,6 @@ function pollTick() {
     )
   })
   if (needRefresh) {
-    // Issue #926：分屏视图只刷新第 1 屏做增量对账，不重置已滚动加载的分屏
     if (boardPagedView.value) loadBoardAll({ merge: true })
     else if (serverPagedView.value) loadTasks({ merge: true })
     else loadTasks()
@@ -4693,14 +4715,6 @@ G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
 // 事件页跳流水线节点（老代码 _jumpToNodeEvent/_jumpToPipeline 全局契约）
 G.window._jumpToNodeEvent = jumpToNodeEvent
 G.window._jumpToPipeline = jumpToPipePage
-
-// Issue #926：进入/离开列表分屏时挂载/卸载尾部哨兵观察器
-watch(serverPagedView, function () {
-  teardownListObserver()
-  nextTick(function () {
-    setupListObserver()
-  })
-})
 
 // Issue #3734：api.js 401 清 token 后广播；看板收到即停机并给出重新登录入口
 function onSessionExpired() {
@@ -4757,7 +4771,6 @@ onBeforeUnmount(function () {
   G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
   disarmLoadWatchdog()
   stopPoll()
-  teardownListObserver()
   if (deployLongPressTimer) clearTimeout(deployLongPressTimer)
 })
 </script>
@@ -5082,50 +5095,244 @@ onBeforeUnmount(function () {
   min-height: 0;
 }
 .isk-list {
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   height: 100%;
+  padding: 12px 12px 0;
+  box-sizing: border-box;
 }
-/* 分页 */
-.isk-pager {
+#pageContent .isk .isk-list {
+  border: none;
+  box-shadow: none;
+}
+.isk-list > .wb-table-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+}
+.isk-list > .tsk-empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.isk-list > .tiny-pager {
+  flex: 0 0 auto;
+}
+/* ═══ 列表分页（对齐工作台原型 TinyVUE pager 样式） ═══ */
+.tiny-pager {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 10px 16px;
-  border-top: 1px solid var(--b, #e5e5ea);
-  background: var(--bg, #f5f5f7);
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
 }
-.isk-pager button {
-  padding: 3px 10px;
-  font-size: 11px;
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
 }
-.isk-pager button.on {
-  border-color: var(--t, #1d1d1f) !important;
-  background: var(--t, #1d1d1f) !important;
-  color: var(--c, #fff) !important;
-  font-weight: 600;
+.tiny-pager__pull-left {
+  margin-right: auto;
 }
-.isk-pager button:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
 }
-.isk-ellipsis {
-  color: var(--t3, #86868b);
-  padding: 0 2px;
-}
-.isk-pager-sum {
+.tiny-pager__total-num {
   margin-left: 8px;
-  font-size: 10px;
-  color: var(--t3, #86868b);
+  font-variant-numeric: tabular-nums;
 }
-/* Issue #926：列表尾部哨兵（滚动追加/收尾提示） */
-.isk-sentinel {
-  padding: 12px 8px 16px;
-  text-align: center;
-  font-size: 11px;
-  color: var(--t3, #86868b);
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+@media (max-width: 760px) {
+  .tiny-pager {
+    padding: 12px 0 4px;
+    justify-content: center;
+  }
+  .tiny-pager__pull-left {
+    margin-right: 0;
+    width: 100%;
+    justify-content: center;
+  }
+  .tiny-pager__sizes {
+    width: 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
+  .tiny-pager__goto {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-prev {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-next {
+    margin-right: 0;
+  }
 }
 /* PR 药丸 */
 .isk-pr-pill {

@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = 'e9ade60b459c3d6b'
+LOCALE_FINGERPRINT = '0430a79c94542a30'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -32,11 +32,24 @@ LOCALE_FINGERPRINT = 'e9ade60b459c3d6b'
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 # 2026-12-17：#7105 events 词条（fail_*_hint / btn_contact_human）改动入库，四页同步抬档。
+# 2026-12-19：需求列表分页改用 TinyVUE 外观（tasks.pager.* 词条），四页同步抬档。
+# 2026-12-19：知识列表分页器新增 knowledge.pagination_total 词条，四页同步抬档。
+# 2026-12-19：知识概览去掉未关联统计卡，删除 knowledge.stats_unlinked 词条，四页同步抬档。
+# 2026-12-19：Loop 卡片环形图新增 skills.ring_* 词条，四页同步抬档。
+# 2026-12-20：事件工具栏搜索占位与按钮文案改为「检索事件…」「查找」，四页同步抬档。
+# 2026-12-20：能效首卡拆出「净流入」与「头条：」词条，四页同步抬档。
+# 2026-12-20：精选 Loop 新增换一换词条、仓库在用补量词「个」，四页同步抬档。
+# 2026-12-20：技能市场卡片新增「个 Loop / 仓库在用」计数词条，「全部 Agent」「查找技能」文案对齐原型，四页同步抬档。
+# 2026-12-20：技能市场分页器改为 TinyVUE 外观，新增 skills.pager_* 词条，四页同步抬档。
+# 2026-12-20：Loop 详情返回按钮文案改为「返回」，四页同步抬档。
+# 2026-12-20：插件市场分页器改为 TinyVUE 外观，新增 plugins.pager_* 词条，四页同步抬档。
+# 2026-12-20：插件详情返回按钮文案改为「返回」，四页同步抬档。
+# 2026-12-20：运行时引擎列表新增分页器词条（runtimes.pager.*），四页同步抬档。
 CACHE_VER = {
-    'index.html': ('230', '53'),
-    'admin.html': ('20261217-11', '20261114-23'),
-    'register.html': ('183', '45'),
-    'forgot.html': ('183', '45'),
+    'index.html': ('245', '53'),
+    'admin.html': ('20261220-11', '20261114-23'),
+    'register.html': ('198', '45'),
+    'forgot.html': ('198', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

@@ -34,6 +34,17 @@
   "stats": {
     "total": "Total {count}"
   },
+  "pager": {
+    "nav": "Pagination",
+    "total": "Total: ",
+    "size": "Items per page",
+    "prev": "Previous page",
+    "next": "Next page",
+    "page_label": "Page {page}",
+    "goto": "Go to",
+    "goto_page": "Go to page",
+    "unit": "page"
+  },
   "search_placeholder": "Search name, device or tag…",
   "tab": {
     "engines": "Engines",

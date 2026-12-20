@@ -1,18 +1,13 @@
 <template>
-  <div class="sk">
+  <!-- 市场页挂 .sm：复用 Loop 市场页在 workbench-views.css 里的市场版式（页签、卡片、筛选胶囊） -->
+  <div :class="['sk', { sm: !detail, 'sk--detail': !!detail }]">
     <!-- ═══ 技能市场主页 ═══ -->
-    <!-- 一级 Tab：场景 / 技能 -->
-    <div v-if="!detail" class="sk__top">
-      <div class="seg-bar sk__seg">
-        <a @click="G.app.nav('scene-market')">🏪 {{ tt('scenes_tab') }}</a>
-        <a class="ac">⚙ {{ tt('skills_tab') }}</a>
-        <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
-      </div>
-      <div class="sk__intro">
-        <div class="sk__intro-line">
-          <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
-          {{ tt('market_intro_skill') }}
-        </div>
+    <!-- 一级 Tab：Loop / 技能 / 插件 -->
+    <div v-if="!detail" class="sk__top sm__top">
+      <div class="seg-bar sk__seg sm__seg">
+        <a @click="G.app.nav('scene-market')">{{ tt('scenes_tab') }}</a>
+        <a class="ac">{{ tt('skills_tab') }}</a>
+        <a v-if="showPlugins" @click="G.app.nav('plugins')">{{ tt('plugins_tab') }}</a>
       </div>
     </div>
 
@@ -29,270 +24,255 @@
       </div>
 
       <!-- 精选技能（仅 official） -->
-      <div v-if="tab === 'official' && featured.length" class="apple-card">
-        <div class="cd-h">
-          <h2>🌟 {{ tt('featured_skills') }}</h2>
-        </div>
-        <div class="feat-row">
-          <div
+      <section v-if="tab === 'official' && featured.length" class="wb-market-section">
+        <div class="sec-title">{{ tt('featured_skills') }}</div>
+        <div class="rgrid">
+          <article
             v-for="s in featured"
             :key="'f' + s.id"
-            class="feat-card"
-            :style="{ '--fg1': gradient(s).g1, '--fg2': gradient(s).g2 }"
+            class="scn-card wb-scene-card sk-card"
             @click="openDetail(s.id)"
           >
-            <div class="sk__title-row">
-              <div class="sk__title-wrap">
-                <span class="feat-name" :title="titleOf(s)">{{ titleOf(s) }}</span>
+            <div class="scn-card-body">
+              <div v-if="agentLabel(s)" :class="['scn-cat', agentCatClass(s)]">
+                {{ agentLabel(s) }}
               </div>
-              <span
-                v-if="agentMeta(s).label"
-                :class="['tg', tagClass(s), 'sk__agent-chip', 'sk__agent-chip--feat']"
-                >{{ agentMeta(s).label }}</span
-              >
-            </div>
-            <div class="feat-desc sk__summary" :title="skillSummary(s)">{{ skillSummary(s) }}</div>
-            <div class="sk__meta-row sk__meta-row--feat">
-              <div class="sk__user-tags">
-                <span
-                  v-for="(t, i) in cardTags(s).slice(0, 3)"
-                  :key="'ft' + i"
-                  class="sk__chip sk__chip--feat"
-                  >{{ t.name }}</span
-                >
-                <span v-if="extraTags(s) > 0" class="sk__chip sk__chip--feat"
-                  >+{{ extraTags(s) }}</span
-                >
+              <h3 class="scn-card-title" :title="titleOf(s)">{{ titleOf(s) }}</h3>
+              <p class="scn-card-desc" :title="skillSummary(s)">{{ skillSummary(s) }}</p>
+              <div class="scn-card-foot">
+                <span class="scn-meta">
+                  <b>{{ sceneCount(s) }}</b> {{ tt('loops_unit') }} ·
+                  <b>{{ s.repo_count || 0 }}</b> {{ tt('repos_unit') }}
+                </span>
               </div>
-              <span v-if="categoryLabel(s)" class="tg sk__cat-tag sk__cat-tag--feat">{{
-                categoryLabel(s)
-              }}</span>
             </div>
-            <div class="feat-scenes sk__featcount">
-              {{ sceneCount(s) }} {{ td('scenes_in_use') }} · {{ s.repo_count || 0 }}
-              {{ td('repos_in_use') }}
-            </div>
-          </div>
+          </article>
         </div>
-      </div>
+      </section>
 
       <!-- 全部技能 -->
-      <div class="apple-card">
-        <div class="cd-h apple-search sk__search">
-          <h2>
-            {{ tt('all_skills') }}
-            <span class="sk__count">{{ total }}</span>
-          </h2>
-          <div class="sk__tools">
-            <button
-              :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
-              @click="setSort('latest')"
-            >
-              {{ tt('sort_latest') }}
-            </button>
-            <button
-              v-if="tab !== 'user'"
-              :class="['bt bt-s', sort === 'hot' ? 'bt-tg' : 'bt-o']"
-              @click="setSort('hot')"
-            >
-              {{ tt('sort_hot') }}
-            </button>
-            <input
-              v-model="qDraft"
-              class="sk__q"
-              :placeholder="tt('skill_search_placeholder')"
-              @keyup.enter="doSearch"
-            />
-            <button class="bt bt-o bt-s" @click="doSearch">{{ tt('find_skill') }}</button>
-            <button class="bt bt-o bt-s" @click="resetFilters">{{ tt('reset_filters') }}</button>
+      <section class="wb-market-section">
+        <div class="sec-title">
+          {{ tt('all_skills') }}
+          <span class="actions">
+            <span class="sk-count">{{ pageTotal }}</span>
+            <span class="seg sm sk-sortseg">
+              <button
+                type="button"
+                :class="{ on: sort === 'latest' }"
+                @click="setSort('latest')"
+              >
+                {{ tt('sort_latest') }}
+              </button>
+              <button
+                v-if="tab !== 'user'"
+                type="button"
+                :class="{ on: sort === 'hot' }"
+                @click="setSort('hot')"
+              >
+                {{ tt('sort_hot') }}
+              </button>
+            </span>
             <button
               v-if="tab === 'repo' || tab === 'user'"
-              class="bt bt-p bt-s sk__upload-btn"
+              type="button"
+              class="bt bt-p bt-s"
               @click="openUpload"
             >
               {{ tt2('action.add_skill') }}
             </button>
+          </span>
+        </div>
+
+        <div class="sk-toolbar">
+          <input
+            v-model="qDraft"
+            class="sk-q"
+            :placeholder="tt('skill_search_placeholder')"
+            @keyup.enter="doSearch"
+          />
+          <button type="button" class="bt bt-o bt-s" @click="resetFilters">
+            {{ tt('reset_filters') }}
+          </button>
+          <button type="button" class="bt bt-p bt-s" @click="doSearch">
+            {{ tt('find_skill') }}
+          </button>
+        </div>
+
+        <div class="sm__axis">
+          <button
+            type="button"
+            :class="['sm__pill', { ac: activeAgent < 0 }]"
+            @click="switchAgent(-1)"
+          >
+            {{ tt('all_agents') }}
+          </button>
+          <button
+            v-for="(at, i) in agentList"
+            :key="at"
+            type="button"
+            :class="['sm__pill', { ac: activeAgent === i }]"
+            @click="switchAgent(i)"
+          >
+            {{
+              (agentMetaOf(at).label || at) +
+              ' Agent' +
+              ((agentStats[at] || 0) > 0 ? ' ' + agentStats[at] : '')
+            }}
+          </button>
+        </div>
+        <div class="sm__axis">
+          <button
+            type="button"
+            :class="['sm__pill', { ac: activeL1 === 0 }]"
+            @click="onL1Change(0)"
+          >
+            {{ tt('filter_all_l1') }}
+          </button>
+          <button
+            v-for="c in catTree"
+            :key="'l1-' + c.id"
+            type="button"
+            :class="['sm__pill', { ac: activeL1 === c.id }]"
+            @click="onL1Change(c.id)"
+          >
+            {{ c.name }}
+          </button>
+        </div>
+        <div v-if="l2Options.length" class="sm__axis">
+          <button
+            type="button"
+            :class="['sm__pill', { ac: activeL2 === 0 }]"
+            @click="onL2Change(0)"
+          >
+            {{ tt('filter_all_l2') }}
+          </button>
+          <button
+            v-for="c in l2Options"
+            :key="'l2-' + c.id"
+            type="button"
+            :class="['sm__pill', { ac: activeL2 === c.id }]"
+            @click="onL2Change(c.id)"
+          >
+            {{ c.name }}
+          </button>
+        </div>
+
+        <div class="sm__gridwrap">
+          <!-- repo 无当前仓库提示 -->
+          <div v-if="tab === 'repo' && !currentRepo" class="ts t2 sk__norepo">
+            {{ tt2('empty.no_repo_selected') }}
           </div>
-        </div>
-
-        <!-- repo 无当前仓库提示 -->
-        <div v-if="tab === 'repo' && !currentRepo" class="ts t2 sk__norepo">
-          {{ tt2('empty.no_repo_selected') }}
-        </div>
-
-        <!-- 左右分栏：Agent 筛选 + 右侧内容 -->
-        <div v-else class="sk__cols">
-          <!-- 左侧 Agent 筛选栏 -->
-          <div class="sk__agents">
-            <a
-              v-for="(at, i) in agentList"
-              :key="at"
-              :class="['skill-agent-item', { ac: activeAgent === i }]"
-              href="javascript:void(0)"
-              @click="switchAgent(i)"
+          <div v-else-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+          <div v-else-if="!skills.length" class="ts t3 sk__empty">
+            {{ tt2('empty.no_skills') }}
+          </div>
+          <div v-else class="rgrid">
+            <article
+              v-for="s in skills"
+              :key="s.id"
+              class="scn-card wb-scene-card sk-card"
+              @click="openDetail(s.id)"
             >
-              <span v-if="agentMetaOf(at).icon" class="sk__agent-ic">{{
-                agentMetaOf(at).icon
-              }}</span>
-              {{ (agentMetaOf(at).label || at) + ' Agent' }}
-              <span v-if="(agentStats[at] || 0) > 0" class="sk__agent-count">{{
-                agentStats[at]
-              }}</span>
-            </a>
-          </div>
-          <!-- 右侧：标签筛选 + 技能网格 + 分页 -->
-          <div class="sk__main">
-            <div class="sk__tags">
-              <a
-                :class="['skill-tag-filter', { ac: activeL1 === 0 }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeL1 === 0)"
-                @click="onL1Change(0)"
-                >{{ tt('filter_all_l1') }}</a
-              >
-              <a
-                v-for="c in catTree"
-                :key="'l1-' + c.id"
-                :class="['skill-tag-filter', { ac: activeL1 === c.id }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeL1 === c.id)"
-                @click="onL1Change(c.id)"
-              >
-                <span v-if="c.icon" class="sk__tag-ic">{{ c.icon }}</span
-                >{{ c.name }}
-              </a>
-            </div>
-            <div v-if="l2Options.length" class="sk__tags">
-              <a
-                :class="['skill-tag-filter', { ac: activeL2 === 0 }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeL2 === 0)"
-                @click="onL2Change(0)"
-                >{{ tt('filter_all_l2') }}</a
-              >
-              <a
-                v-for="c in l2Options"
-                :key="'l2-' + c.id"
-                :class="['skill-tag-filter', { ac: activeL2 === c.id }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeL2 === c.id)"
-                @click="onL2Change(c.id)"
-              >
-                <span v-if="c.icon" class="sk__tag-ic">{{ c.icon }}</span
-                >{{ c.name }}
-              </a>
-            </div>
-            <div class="sk__gridwrap">
-              <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
-              <div v-else-if="!skills.length" class="ts t3 sk__empty">
-                {{ tt2('empty.no_skills') }}
-              </div>
-              <div v-else class="rgrid">
-                <div
-                  v-for="s in skills"
-                  :key="s.id"
-                  :class="['rc', 'skill-card', { sk__hwcard: s.name === 'huawei-cloud' }]"
-                  @click="openDetail(s.id)"
-                >
-                  <!-- 华为云技能包 -->
-                  <template v-if="s.name === 'huawei-cloud'">
-                    <div class="rh">
-                      <span v-if="cardLogo(s)" class="sk__card-logo"><img class="sk__card-logo-img" :src="cardLogo(s)" alt="" @error="onLogoErr($event)" /></span>
-                      <span v-else class="sk__card-logo sk__card-logo--init">{{ cardInitial(s) }}</span>
-                      <div class="sk__title-wrap">
-                        <span class="rn" :title="titleOf(s)">{{ titleOf(s) }}</span>
-                      </div>
-                      <span
-                        v-if="agentMeta(s).label"
-                        :class="['tg', tagClass(s), 'sk__agent-chip']"
-                        >{{ agentMeta(s).label }}</span
-                      >
-                    </div>
-                    <div class="rd sk__summary" :title="skillSummary(s)">{{ skillSummary(s) }}</div>
-                    <div class="rf">
-                      <span class="s">{{ tt2('action.view') }} →</span>
-                    </div>
-                  </template>
-                  <!-- 普通技能卡 -->
-                  <template v-else>
-                    <div class="rh">
-                      <span v-if="cardLogo(s)" class="sk__card-logo"><img class="sk__card-logo-img" :src="cardLogo(s)" alt="" @error="onLogoErr($event)" /></span>
-                      <span v-else class="sk__card-logo sk__card-logo--init">{{ cardInitial(s) }}</span>
-                      <div class="sk__title-wrap">
-                        <span class="rn" :title="titleOf(s)">{{ titleOf(s) }}</span>
-                      </div>
-                      <span
-                        v-if="agentMeta(s).label"
-                        :class="['tg', tagClass(s), 'sk__agent-chip']"
-                        >{{ agentMeta(s).label }}</span
-                      >
-                    </div>
-                    <div class="rd sk__summary" :title="skillSummary(s)">{{ skillSummary(s) }}</div>
-                    <div v-if="s.source_plugin" class="sk__plugin-badge">
-                      🧩 {{ tt('from_plugin', { name: s.source_plugin }) }}
-                    </div>
-                    <div class="sk__meta-row">
-                      <div class="sk__user-tags">
-                        <span
-                          v-for="(t, i) in cardTags(s).slice(0, 3)"
-                          :key="'st' + i"
-                          class="sk__chip"
-                          >{{ t.name }}</span
-                        >
-                        <span v-if="extraTags(s) > 0" class="sk__chip sk__chip-more"
-                          >+{{ extraTags(s) }}</span
-                        >
-                      </div>
-                      <span v-if="categoryLabel(s)" class="tg sk__cat-tag">{{
-                        categoryLabel(s)
-                      }}</span>
-                    </div>
-                    <div class="rf">
-                      <span v-if="s.scope !== 'user'" class="s sk__like" @click.stop="onLike(s)">
-                        {{ s.liked_by_me ? '❤️' : '🤍' }} {{ s.like_count || 0 }}
-                      </span>
-                      <span v-else class="s"></span>
-                      <span
-                        v-if="sceneCount(s) > 0 || (s.repo_count || 0) > 0"
-                        class="s sk__usage"
-                      >
-                        {{ sceneCount(s) }} {{ td('scenes_in_use') }}，{{ s.repo_count || 0 }}
-                        {{ td('repos_in_use') }}
-                      </span>
-                    </div>
-                  </template>
+              <div class="scn-card-body">
+                <div v-if="agentMeta(s).label" :class="['scn-cat', agentCatClass(s)]">
+                  {{ agentMeta(s).label }}
+                </div>
+                <h3 class="scn-card-title" :title="titleOf(s)">{{ titleOf(s) }}</h3>
+                <p class="scn-card-desc" :title="skillSummary(s)">{{ skillSummary(s) }}</p>
+                <div v-if="s.source_plugin" class="sk__plugin-badge">
+                  🧩 {{ tt('from_plugin', { name: s.source_plugin }) }}
+                </div>
+                <div class="scn-card-foot">
+                  <span class="scn-meta">
+                    <b>{{ sceneCount(s) }}</b> {{ tt('loops_unit') }} ·
+                    <b>{{ s.repo_count || 0 }}</b> {{ tt('repos_unit') }}
+                  </span>
                 </div>
               </div>
-              <!-- 分页器 -->
-              <div class="sk__pager">
-                <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
-                  ‹
-                </button>
-                <span class="sk__pginfo"
-                  >{{ page }} / {{ totalPages }} ({{ pageTotal
-                  }}{{ tt('items_count_suffix') }})</span
+            </article>
+          </div>
+          <!-- 分页器（TinyVUE Pager 外观） -->
+          <div
+            v-if="!listLoading && skills.length"
+            class="tiny-pager tiny-pager__number"
+            role="navigation"
+            :aria-label="tt('pager_nav')"
+          >
+            <div class="tiny-pager__group tiny-pager__pull-left">
+              <div class="tiny-pager__total">
+                <span>{{ tt('pager_total') }}</span
+                ><span class="tiny-pager__total-num">{{ pageTotal }}</span>
+              </div>
+            </div>
+            <div class="tiny-pager__group tiny-pager__sizes">
+              <select
+                :value="pageSize"
+                class="tiny-pager__size-select"
+                :aria-label="tt('pager_size')"
+                :title="tt('pager_size')"
+                @change="setPageSize($event.target.value)"
+              >
+                <option v-for="n in [12, 24, 48]" :key="n" :value="n">{{ n }}</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-prev"
+              :title="tt('pager_prev')"
+              :aria-label="tt('pager_prev')"
+              :disabled="page <= 1"
+              @click="goPage(page - 1)"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+            </button>
+            <div class="tiny-pager__group">
+              <ul class="tiny-pager__pages">
+                <li
+                  v-for="(n, i) in pageButtons"
+                  :key="'pg-' + i + '-' + n"
+                  :role="n === '…' ? undefined : 'button'"
+                  :tabindex="n === '…' ? undefined : 0"
+                  :class="{ 'is-active': n === page, 'is-ellipsis': n === '…' }"
+                  :aria-hidden="n === '…' ? 'true' : undefined"
+                  :aria-current="n === page ? 'page' : undefined"
+                  :aria-label="n === '…' ? undefined : tt('pager_page_label', { page: n })"
+                  @click="n !== '…' && goPage(n)"
+                  @keydown.enter.prevent="n !== '…' && goPage(n)"
                 >
-                <button
-                  class="bt bt-o bt-s"
-                  :disabled="page >= totalPages"
-                  @click="goPage(page + 1)"
-                >
-                  ›
-                </button>
-                <select
-                  :value="pageSize"
-                  class="sk__pgsize"
-                  @change="setPageSize($event.target.value)"
-                >
-                  <option value="20">20{{ tt('per_page_suffix') }}</option>
-                  <option value="50">50{{ tt('per_page_suffix') }}</option>
-                  <option value="100">100{{ tt('per_page_suffix') }}</option>
-                </select>
+                  {{ n }}
+                </li>
+              </ul>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-next"
+              :title="tt('pager_next')"
+              :aria-label="tt('pager_next')"
+              :disabled="page >= totalPages"
+              @click="goPage(page + 1)"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+            </button>
+            <div class="tiny-pager__group">
+              <div class="tiny-pager__goto">
+                <span class="tiny-pager__goto-text">{{ tt('pager_goto') }}</span>
+                <input
+                  :value="page"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="tt('pager_goto_page')"
+                  @change="applyGoto($event.target.value, $event.target)"
+                  @keydown.enter.prevent="applyGoto($event.target.value, $event.target)"
+                />
+                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                  tt('pager_unit')
+                }}</span>
               </div>
             </div>
           </div>
         </div>
-      </div>
+      </section>
     </template>
 
     <!-- ═══ 技能详情页（Issue #3168 五 Tab，D12 skd-* 隔离） ═══ -->
@@ -326,43 +306,46 @@
               <span v-if="creatorLabel(detail)" class="skd-contributor">{{ creatorLabel(detail) }}</span>
             </div>
           </div>
-          <div class="skd-head-actions">
-            <!-- 右上角操作：下载为主动作；官方技能同样保留下载；♥ 收藏已移除 -->
-            <button
-              v-if="detail.scope === 'official' || detail.is_obs || detail.zip_url"
-              class="skd-btn skd-btn-primary skd-dl"
-              @click="downloadZip(detail.id)"
-            >
-              {{ tt('download_skill') }}
-            </button>
-            <button
-              v-if="detail.scope !== 'official' || detail.can_edit_display_name"
-              class="skd-btn"
-              @click="askEditMeta(detail)"
-            >
-              {{ tt2('action.edit_meta') }}
-            </button>
-            <button
-              v-if="detail.scope === 'repo'"
-              class="skd-btn"
-              @click="askScopeConvert(detail)"
-            >
-              {{ tt2('action.convert_to_user') }}
-            </button>
-            <button
-              v-else-if="detail.scope === 'user'"
-              class="skd-btn"
-              @click="askScopeConvert(detail)"
-            >
-              {{ tt2('action.convert_to_repo') }}
-            </button>
-            <button
-              v-if="detail.scope !== 'official'"
-              class="skd-btn skd-btn-danger"
-              @click="askDelete(detail)"
-            >
-              {{ tt2('action.delete') }}
-            </button>
+          <!-- 操作栏独立成行：标题与摘要不再被按钮挤压 -->
+          <div class="skd-head-foot">
+            <div class="skd-head-actions">
+              <!-- 下载为主动作；官方技能同样保留下载；♥ 收藏已移除 -->
+              <button
+                v-if="detail.scope === 'official' || detail.is_obs || detail.zip_url"
+                class="skd-btn skd-btn-primary skd-dl"
+                @click="downloadZip(detail.id)"
+              >
+                {{ tt('download_skill') }}
+              </button>
+              <button
+                v-if="detail.scope !== 'official' || detail.can_edit_display_name"
+                class="skd-btn"
+                @click="askEditMeta(detail)"
+              >
+                {{ tt2('action.edit_meta') }}
+              </button>
+              <button
+                v-if="detail.scope === 'repo'"
+                class="skd-btn"
+                @click="askScopeConvert(detail)"
+              >
+                {{ tt2('action.convert_to_user') }}
+              </button>
+              <button
+                v-else-if="detail.scope === 'user'"
+                class="skd-btn"
+                @click="askScopeConvert(detail)"
+              >
+                {{ tt2('action.convert_to_repo') }}
+              </button>
+              <button
+                v-if="detail.scope !== 'official'"
+                class="skd-btn skd-btn-danger"
+                @click="askDelete(detail)"
+              >
+                {{ tt2('action.delete') }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -597,7 +580,7 @@
     </template>
     <!-- ═══ 上传技能弹窗：单次一个包 · 六态（初始/已选/上传中/AI/完成/失败） ═══ -->
     <AGModal :open="showUpload" :title="tt2('upload.title')" @close="closeUpload">
-      <div class="up">
+      <div class="up up-modal">
         <div class="up-ctx">
           <span class="up-ctx-pill">{{ tab === 'repo' ? tt2('scope.repo') : tt2('scope.user') }}</span>
           <span class="up-ctx-dot">·</span>
@@ -1126,6 +1109,8 @@ const KEY_DEFAULTS = {
   sort_hot: '最热',
   skill_search_placeholder: '搜索技能名称或描述',
   find_skill: '查找技能',
+  loops_unit: '个 Loop',
+  repos_unit: '仓库在用',
   reset_filters: '重置',
   items_count_suffix: '条',
   per_page_suffix: '/页',
@@ -1238,8 +1223,6 @@ const HUAWEI_DEFAULTS = {
 }
 // 详情/卡片硬编码文案（老代码同款中文）
 const D = {
-  scenes_in_use: '场景在用',
-  repos_in_use: '仓库在用',
   to_repo: '转仓库',
   to_user: '转个人',
   scope_repo: '仓库技能',
@@ -1291,6 +1274,19 @@ function agentMeta(s) {
 }
 function agentMetaOf(at) {
   return AGENT_META[at] || {}
+}
+// 卡片分类标签配色沿用场景卡的 .scn-cat.bg-* 色板，按 Agent 类型分色
+const AGENT_CAT_CLASS = {
+  vod: 'bg-agent',
+  issue: 'bg-blog',
+  coding: 'bg-default',
+  qa: 'bg-iac',
+  sre: 'bg-harmony',
+  chat: 'bg-skill',
+  auto: 'bg-rose',
+}
+function agentCatClass(s) {
+  return AGENT_CAT_CLASS[s && s.agent_type] || 'bg-default'
 }
 function gradient(s) {
   return FEAT_GRADIENT[s.agent_type] || { g1: 'var(--a-text)', g2: '#2556c2' }
@@ -1503,7 +1499,7 @@ const sort = ref('latest')
 const qDraft = ref('')
 const q = ref('')
 const page = ref(1)
-const pageSize = ref(20)
+const pageSize = ref(12)
 const total = ref(0)
 const pageTotal = ref(0)
 const skills = ref([])
@@ -1528,6 +1524,31 @@ const activeAgent = ref(-1)
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
+// 页码序列：首末固定 + 当前页前后各一页，其余折叠为省略号（与原型 pgNums / TinyVUE 一致）
+const pageButtons = computed(function () {
+  const pages = totalPages.value
+  if (pages <= 7) {
+    const all = []
+    for (let i = 1; i <= pages; i++) all.push(i)
+    return all
+  }
+  const cur = page.value
+  const set = new Set([1, pages, cur - 1, cur, cur + 1].filter(function (n) {
+    return n >= 1 && n <= pages
+  }))
+  const out = []
+  let prev = 0
+  Array.from(set)
+    .sort(function (a, b) {
+      return a - b
+    })
+    .forEach(function (n) {
+      if (prev && n - prev > 1) out.push('…')
+      out.push(n)
+      prev = n
+    })
+  return out
+})
 
 function stale() {
   return G.window._currentView !== 'skills' && G.window._currentView !== 'skills:' + tab.value
@@ -1658,9 +1679,18 @@ function goPage(p) {
   loadSkills()
 }
 function setPageSize(v) {
-  pageSize.value = parseInt(v, 10)
+  pageSize.value = parseInt(v, 10) || 12
   page.value = 1
   loadSkills()
+}
+// 跳页输入：非数字回落到当前页码，越界夹到首末页
+function applyGoto(raw, el) {
+  const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
+  if (!isNaN(n)) {
+    const target = Math.min(Math.max(1, n), totalPages.value)
+    if (target !== page.value) goPage(target)
+  }
+  if (el) el.value = String(page.value)
 }
 
 function tagStyle(on) {
@@ -3268,137 +3298,208 @@ onMounted(function () {
   min-height: 100%;
 }
 .sk__top {
-  margin-bottom: 20px;
-  background: var(--c);
-  border-radius: 14px;
-  padding: 20px;
-  text-align: center;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  margin-bottom: 16px;
 }
 .sk__seg {
   margin-top: 0;
 }
-.sk__intro {
-  padding: 14px 0 0;
-  font-size: 11px;
-  color: var(--t3);
-  line-height: 1.6;
-}
-.sk__intro-b {
-  color: var(--a);
-  font-weight: 600;
-}
-.sk__intro-line {
-  padding: 2px 0;
-}
 .sk__subtab {
   text-align: left;
-  margin-bottom: 20px;
-}
-.sk__search {
-  justify-content: space-between;
-}
-.sk__tools {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.sk__count {
-  font-size: 10px;
-  font-weight: 400;
-  color: var(--t2);
-  background: var(--bg);
-  padding: 2px 8px;
-  border-radius: 8px;
-  margin-left: 4px;
-}
-.sk__q {
-  padding: 8px 14px;
-  border: 1px solid var(--b);
-  border-radius: 10px;
-  font-size: 12px;
-  outline: none;
-  background: var(--bg);
-  color: var(--t);
-  transition: border-color 0.2s;
-  width: 200px;
-}
-.sk__q:focus {
-  border-color: var(--a);
-  background: var(--c);
-}
-.sk__upload-btn {
-  color: var(--on-accent);
-  background: var(--g-fill);
-  border-color: var(--g-fill);
+  margin-bottom: 16px;
 }
 .sk__norepo {
   padding: 12px;
-}
-.sk__cols {
-  display: flex;
-  gap: 16px;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-.sk__agents {
-  width: 160px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.sk__agent-ic {
-  margin-right: 2px;
-}
-.sk__agent-count {
-  font-size: 10px;
-  font-weight: 400;
-  color: var(--t2);
-  background: var(--bg);
-  padding: 1px 6px;
-  border-radius: 8px;
-  margin-left: 2px;
-}
-.sk__main {
-  flex: 1;
-  min-width: 280px;
-}
-.sk__tags {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 14px;
-}
-.sk__tag-ic {
-  margin-right: 3px;
 }
 .sk__empty {
   padding: 20px;
   text-align: center;
 }
-.sk__pager {
+/* 分页器（TinyVUE Pager 外观，与原型 .tiny-pager 一致） */
+.tiny-pager {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 12px;
-  margin-top: 16px;
-  padding: 12px 0;
+  flex-wrap: wrap;
+  padding: 12px 0 0;
+  font-size: 14px;
+  color: var(--wb-ink, #1d1d1f);
+  row-gap: 8px;
 }
-.sk__pginfo {
-  font-size: 12px;
-  color: var(--t2);
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
 }
-.sk__pgsize {
-  padding: 4px 8px;
-  border: 1px solid var(--b);
-  border-radius: var(--rd);
-  font-size: 11px;
-  background: var(--c);
-  color: var(--t);
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: var(--wb-ink, #1d1d1f);
   outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: var(--wb-ink, #1d1d1f);
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: var(--wb-ink, #1d1d1f);
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: var(--wb-ink, #1d1d1f);
+  box-shadow: none;
 }
 .sk__featcount {
   margin-top: auto;
@@ -3552,14 +3653,14 @@ onMounted(function () {
 /* Issue #5463：插件来源角标（仅 source_plugin 非空时渲染） */
 .sk__plugin-badge {
   align-self: flex-start;
-  margin: 2px 0 0;
+  margin: 6px 0 0;
   font-size: 10px;
   line-height: 1.4;
   padding: 2px 7px;
   border-radius: 8px;
-  background: var(--sk-glass-16, var(--bg));
-  border: 1px solid var(--sk-glass-30, var(--b));
-  color: var(--t2);
+  background: var(--wb-hover, var(--bg));
+  border: 1px solid var(--wb-line, var(--b));
+  color: var(--wb-muted, var(--t2));
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4995,6 +5096,306 @@ onMounted(function () {
     grid-template-columns: 1fr;
   }
 }
+/* 上传技能弹窗对齐工作台弹窗规范（原型 .modal / .field）：13px 字阶、#ececee 描边、8px 圆角控件 */
+.up.up-modal {
+  gap: 14px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+}
+.up.up-modal .up-ctx {
+  gap: 8px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-ctx-pill {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.up.up-modal .up-ctx-dot {
+  color: var(--wb-subtle, #86868b);
+}
+.up.up-modal .up-tpl {
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+}
+.up.up-modal .up-tpl-ic {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--wb-line, #ececee);
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 14px;
+}
+.up.up-modal .up-tpl-t1 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-tpl-t2 {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-drop {
+  padding: 26px 18px;
+  border: 1px dashed var(--wb-field-line, #d2d2d7);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+}
+.up.up-modal .up-drop:hover,
+.up.up-modal .up-drop--over {
+  border-color: var(--wb-blue, #0071e3);
+  background: color-mix(in srgb, var(--wb-blue, #0071e3) 6%, var(--c, #fff));
+}
+.up.up-modal .up-drop-ic {
+  width: 36px;
+  height: 36px;
+  margin: 0 auto 8px;
+  border-radius: 8px;
+  border: 1px solid var(--wb-line, #ececee);
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 15px;
+}
+.up.up-modal .up-drop-t1 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-drop-t1 em {
+  color: var(--wb-blue, #0071e3);
+  font-weight: 600;
+}
+.up.up-modal .up-drop-t2 {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-file {
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+}
+.up.up-modal .up-file--bad {
+  border-color: var(--wb-btn-danger-line, #f3c2c0);
+  background: #fdf1f1;
+}
+.up.up-modal .up-file-fz {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 9px;
+  font-weight: 700;
+}
+.up.up-modal .up-file--bad .up-file-fz {
+  background: #fbe3e2;
+  color: #ff3b30;
+}
+.up.up-modal .up-file-fn {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-file-fm {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-file-ok {
+  font-size: 12px;
+  color: #1a7f37;
+}
+.up.up-modal .up-file-bad {
+  font-size: 12px;
+  color: #ff3b30;
+}
+.up.up-modal .up-file-rm {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+  background: transparent;
+}
+.up.up-modal .up-file-rm:hover:not(:disabled) {
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-err {
+  padding: 10px 12px;
+  border: 1px solid #f3c2c0;
+  border-radius: 8px;
+  background: #fdf1f1;
+}
+.up.up-modal .up-err-h {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #c53030;
+}
+.up.up-modal .up-err-line {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #6e6e73;
+  line-height: 1.6;
+}
+.up.up-modal .up-err-fmt {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #86868b;
+}
+.up.up-modal .up-divider {
+  margin: 0;
+  background: var(--wb-line, #ececee);
+}
+.up.up-modal .up-grid {
+  gap: 14px;
+}
+.up.up-modal .up-f {
+  gap: 5px;
+}
+.up.up-modal .up-f > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-req {
+  color: #ff3b30;
+}
+.up.up-modal .up-ipt {
+  box-sizing: border-box;
+  width: 100%;
+  height: 38px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.up.up-modal .up-ipt::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+.up.up-modal .up-ipt:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.up.up-modal .up-ipt:disabled {
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-cnt {
+  margin-top: -2px;
+  font-size: 11px;
+  color: var(--wb-subtle, #86868b);
+}
+.up.up-modal .up-ck {
+  gap: 8px;
+}
+.up.up-modal .up-ck input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  accent-color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-ck-t {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-ck-s {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+  line-height: 1.55;
+}
+.up.up-modal .up-prog-bar {
+  height: 6px;
+  background: var(--wb-hover, #ececee);
+  border-radius: 999px;
+}
+.up.up-modal .up-prog-bar > div {
+  background: var(--wb-ink, #1d1d1f);
+  border-radius: 999px;
+}
+.up.up-modal .up-prog-t {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-ai {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-dots i {
+  background: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-done {
+  padding: 16px 4px 4px;
+}
+.up.up-modal .up-done-ic {
+  width: 40px;
+  height: 40px;
+  margin: 0 auto 10px;
+  border-radius: 50%;
+  background: #e6f6ec;
+  color: #1a7f37;
+  font-size: 18px;
+}
+.up.up-modal .up-done-t {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-done-s {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-ai-box {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+}
+.up.up-modal .up-ai-box-h {
+  margin-bottom: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--wb-muted, #6e6e73);
+}
+.up.up-modal .up-ai-box-t {
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--wb-ink, #1d1d1f);
+}
+.up.up-modal .up-ai-tags {
+  margin-top: 9px;
+  gap: 6px;
+}
+.up.up-modal .up-tag {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--wb-line, #ececee);
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+}
 
 /* ═══ 编辑信息 W2：Apple 瓦片 + 每节 AI ═══ */
 .me {
@@ -5473,4 +5874,338 @@ onMounted(function () {
 .me-cv-row { display: grid; grid-template-columns: 150px 1fr 1fr 28px; gap: 6px; margin-bottom: 6px; }
 .me-cv-del { border: 0; background: transparent; color: var(--t3); cursor: pointer; }
 .me-add { border: 1px dashed var(--b); background: transparent; color: var(--a-text); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+
+/* 技能详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、下划线页签、13px 字阶 */
+.sk--detail {
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.sk--detail .skd-page { gap: 14px; }
+.sk--detail .skd-card {
+  padding: 20px 24px;
+  border: 1px solid #e7e7e7;
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+[data-theme-mode="dark"] .sk--detail .skd-card { border-color: var(--wb-line, #ececee); }
+.sk--detail .skd-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px 16px;
+}
+.sk--detail .skd-head-main { min-width: 0; }
+.sk--detail .skd-head-foot {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-field-line, #ececee);
+}
+.sk--detail .skd-ico {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  font-size: 22px;
+}
+.sk--detail .skd-name {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.3px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sk--detail .agent-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.sk--detail .skd-badge {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+}
+.sk--detail .skd-head-summary {
+  margin: 6px 0 8px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--wb-muted, #6e6e73);
+}
+.sk--detail .skd-tags { gap: 6px; margin: 8px 0; }
+.sk--detail .skd-chip {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sk--detail .skd-meta {
+  margin-top: 6px;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.sk--detail .skd-head-actions,
+.sk--detail .skd-head--banner .skd-head-actions {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  align-items: center;
+  width: auto;
+  max-width: 100%;
+  gap: 8px;
+  margin-left: 0;
+}
+.sk--detail .skd-head--banner .skd-head-actions .skd-btn {
+  width: auto;
+  padding: 0 16px;
+  font-size: 12px;
+  box-shadow: none;
+}
+.sk--detail .skd-tabs {
+  gap: 26px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--wb-field-line, #ececee);
+  border-radius: 0;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+.sk--detail .skd-tab {
+  padding: 8px 2px 11px;
+  border-bottom: 2px solid transparent;
+  color: var(--wb-subtle, #86868b);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.55;
+}
+.sk--detail .skd-tab:hover { color: var(--wb-ink, #1d1d1f); }
+.sk--detail .skd-tab.on {
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 600;
+  border-bottom-color: var(--wb-ink, #1d1d1f);
+  margin-bottom: -1px;
+}
+.sk--detail .skd-count {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--wb-muted, #6e6e73);
+}
+.sk--detail .skd-h2 {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.55;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sk--detail .skd-h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-muted, #6e6e73);
+}
+.sk--detail .skd-desc,
+.sk--detail .skd-ov-text {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--wb-muted, #6e6e73);
+}
+.sk--detail .skd-ov-slot {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.sk--detail .skd-ov-slot:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.sk--detail .skd-metatable .skd-row {
+  padding: 10px 0;
+  gap: 12px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  font-size: 13px;
+}
+.sk--detail .skd-metatable .skd-row > span {
+  width: 76px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.sk--detail .skd-metatable .skd-row > b {
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 600;
+}
+.sk--detail .skd-panel { gap: 14px; }
+.sk--detail .skd-textarea {
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.sk--detail .skd-textarea::placeholder { color: var(--wb-subtle, #86868b); }
+.sk--detail .skd-textarea:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+  outline: none;
+}
+.sk--detail .skd-hint {
+  font-size: 11.5px;
+  color: var(--wb-subtle, #86868b);
+}
+.sk--detail .skd-empty {
+  padding: 16px;
+  font-size: 12.5px;
+  color: var(--wb-subtle, #86868b);
+  text-align: center;
+}
+.sk--detail .skd-comment {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.sk--detail .skd-comment-head {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.sk--detail .skd-comment-head b {
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 600;
+}
+.sk--detail .skd-comment-body {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--wb-ink, #1d1d1f);
+}
+</style>
+
+<!-- 上传技能弹窗外壳对齐工作台弹窗规范（原型 .modal / .modal-head / .modal-body / .modal-foot）。
+     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
+     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .up-modal 标记限定。 -->
+<style>
+body .a-modal:has(.up-modal) {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c, #fff);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial, "PingFang SC",
+    "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.up-modal) .a-modal__title {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+body .a-modal:has(.up-modal) .a-modal__body {
+  padding: 18px 20px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.up-modal) .a-modal__footer {
+  margin: 0;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+  gap: 8px;
+  background: var(--c, #fff);
+}
+/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
+body .a-modal:has(.up-modal) .a-btn {
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--wb-btn-line, var(--wb-line, #ececee));
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  box-shadow: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.05s ease;
+}
+body .a-modal:has(.up-modal) .a-btn--plain:not(:disabled):hover {
+  border-color: var(--wb-btn-line, var(--wb-line, #ececee));
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+body .a-modal:has(.up-modal) .a-btn--primary {
+  border-color: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  background: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.up-modal) .a-btn--primary:not(:disabled):hover {
+  border-color: var(--wb-btn-fill-hover, #000);
+  background: var(--wb-btn-fill-hover, #000);
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.up-modal) .a-btn:not(:disabled):active {
+  transform: scale(0.98);
+}
+body .a-modal:has(.up-modal) .a-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+body .a-modal:has(.up-modal) .a-btn:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, 0.45);
+  outline-offset: 1px;
+}
+body .a-modal:has(.up-modal) .a-select select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 38px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+body .a-modal:has(.up-modal) .a-select select:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+  outline: none;
+}
 </style>

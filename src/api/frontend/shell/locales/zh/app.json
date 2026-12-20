@@ -550,6 +550,7 @@
     "enter_key_name": "请输入 API Key 名称（如 CI Pipeline）：",
     "copied": "已复制",
     "center_title": "用户设置",
+    "center_desc": "管理个人资料、凭据与偏好设置",
     "back_to_workspace": "返回首页",
     "not_bound": "未绑定",
     "nav_profile": "个人资料",

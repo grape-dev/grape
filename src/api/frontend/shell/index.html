@@ -10,11 +10,11 @@
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
 <link rel="stylesheet" href="/static-vue/assets/css/app.css?v=17">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=258">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=368">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
-<link rel="stylesheet" href="/static/workbench.css?v=33">
-<link rel="stylesheet" href="/static/workbench-views.css?v=76">
+<link rel="stylesheet" href="/static/workbench.css?v=46">
+<link rel="stylesheet" href="/static/workbench-views.css?v=120">
 <script>
 // Early theme application — prevents flash of unstyled content (FOUC).
 // Reads localStorage 'grapeTheme' before DOM renders. Default: Liquid Glass (apple).
@@ -24,7 +24,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='230';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='245';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -205,7 +205,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div>
 <div class="wb-discover-group"><button type="button" id="wbCustomize" ><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h10m4-12v4m-2-2h4"/></svg><span class="wb-label"><span lang="zh">自定义菜单</span><span lang="en">Customize menu</span></span></button></div>
 </div></div>
-<div class="wb-settings-nav"><a id="nav-settings-gitcode" href="#runtimes" onclick="event.preventDefault();app.nav('runtimes')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="7"/></svg><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></a></div>
+<div class="wb-settings-nav"><a id="nav-settings-gitcode" href="#runtimes" onclick="event.preventDefault();app.nav('runtimes')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></a></div>
 </nav>
 <div class="sb-ft" id="sbFooter" style="position:relative">
 <div class="av" id="userAvatar" onclick="app._toggleUserMenu()" style="cursor:pointer">U</div>
@@ -266,7 +266,6 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   <nav class="wb-settings-tabs" aria-label="Project settings">
     <a href="#runtimes" data-view="runtimes" onclick="event.preventDefault();app.nav('runtimes')"><span class="wb-label"><span lang="zh">运行时</span><span lang="en">Runtimes</span></span></a>
     <a href="#settings/gitcode" data-view="settings" onclick="event.preventDefault();app.nav('settings','gitcode')"><span class="wb-label"><span lang="zh">仓库设置</span><span lang="en">Repository</span></span></a>
-    <a href="#im-channel" data-view="im-channel" onclick="event.preventDefault();app.nav('im-channel')"><span class="wb-label"><span lang="zh">IM 渠道</span><span lang="en">IM channels</span></span></a>
   </nav>
 </section>
 <section id="wbLoopHeader" class="wb-project-settings" hidden>
@@ -275,7 +274,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </section>
 <header class="wb-feature-heading wb-knowledge-heading">
   <h1><span class="wb-label"><span lang="zh">知识</span><span lang="en">Knowledge</span></span></h1>
-  <p><span class="wb-label"><span lang="zh">项目、Agent、外部与个人知识统一沉淀，供各 Agent 在各阶段复用</span><span lang="en">Project, Agent, external and personal knowledge in one place, reused by every Agent at every stage</span></span></p>
+  <p><span class="wb-label"><span lang="zh">项目、Agent 与个人知识统一沉淀，供各 Agent 在各阶段复用</span><span lang="en">Project, Agent and personal knowledge in one place, reused by every Agent at every stage</span></span></p>
 </header>
 <header class="wb-feature-heading wb-market-heading">
   <h1><span class="wb-label"><span lang="zh">市场</span><span lang="en">Marketplace</span></span></h1>
@@ -455,30 +454,30 @@ function _toggleAppLang(){
 <script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=dda6fbba"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=d1aa8141"></script>
 <script type="module" src="/static-vue/viewjs/pipeline.js?v=fd8b64f8"></script>
 <script type="module" src="/static-vue/viewjs/agent-view.js?v=909e3a13"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=14999ebe"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=4f2c57c1"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=58293341"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=b68ff054"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=b3766463"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=e2dc575d"></script>
-<script type="module" src="/static-vue/viewjs/scene-market.js?v=aacb5786"></script>
-<script type="module" src="/static-vue/viewjs/skills-view.js?v=a17ccb2b"></script>
-<script type="module" src="/static-vue/viewjs/plugins.js?v=979d0fac"></script>
-<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=cf836ead"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=f1e1e652"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=a7a89d4c"></script>
-<script type="module" src="/static-vue/viewjs/organizations.js?v=ce0171ef"></script>
-<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=deff5ad7"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=cd8c1a71"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=4f2c57c1"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=58293341"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=e5a285f1"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=2a57529e"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=bbd254c1"></script>
+<script type="module" src="/static-vue/viewjs/scene-market.js?v=43cd80bf"></script>
+<script type="module" src="/static-vue/viewjs/skills-view.js?v=430b8736"></script>
+<script type="module" src="/static-vue/viewjs/plugins.js?v=6f15dfe3"></script>
+<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=524dc2cb"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=fdab1628"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=a725f29d"></script>
+<script type="module" src="/static-vue/viewjs/organizations.js?v=3f5e7d9f"></script>
+<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=9a69a5c2"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback.js?v=fbdecee1"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=35d5cc92"></script>
-<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=818ee096"></script>
-<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=d0a1962d"></script>
+<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=ae6a5750"></script>
+<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=cd275ffb"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
 <script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
-<script src="/static/js/workbench-navigation.js?v=6" defer></script>
-<script src="/static/js/app.js?v=370" defer></script>
+<script src="/static/js/workbench-navigation.js?v=14" defer></script>
+<script src="/static/js/app.js?v=374" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=65af7165"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=7fa8ed9a"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
 <!-- Help Drawer -->

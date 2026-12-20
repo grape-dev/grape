@@ -3,10 +3,7 @@
     <!-- ═══ 头部：标题 + 刷新控制 ═══ -->
     <div class="cd obv-shell">
       <div class="obv-head">
-        <h2 class="obv-title">
-          {{ t('workbench_title') }}
-          <span class="ts t3">/ {{ t('section.' + section) }}</span>
-        </h2>
+        <h2 class="obv-title">{{ t('workbench_title') }}</h2>
         <div v-if="section === 'overview'" class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
           <span class="stabs obv-rangbar">
@@ -31,11 +28,6 @@
         </div>
       </div>
 
-      <div v-if="section === 'overview' && !ovLoading && !ovError" class="wb-obv-alertbar">
-        <div v-html="bannerHtml"></div>
-        <button type="button" class="bt bt-o bt-s" @click="openAlertPanel()">{{ t('alert_panel') }}</button>
-      </div>
-
       <!-- ═══ 页内大 Tab（三视图） ═══ -->
       <div class="obv-bigtabs">
         <a
@@ -44,9 +36,28 @@
           :class="{ on: section === v }"
           @click="switchSection(v)"
         >
-          <div class="obv-tab-ic">{{ { overview: '📊', devices: '💻', inspect: '▶', plugins: '🧩' }[v] }}</div>
-          <div class="obv-tab-t">{{ t('section.' + v) }}</div>
-          <div class="obv-tab-h">{{ t('view_hint.' + v) }}</div>
+          <div class="obv-tab-ic">
+            <svg v-if="v === 'overview'" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <path d="M3 9h18M9 21V9" />
+            </svg>
+            <svg v-else-if="v === 'devices'" viewBox="0 0 24 24">
+              <rect x="3" y="4" width="18" height="12" rx="1.5" />
+              <path d="M8 21h8M12 16v5" />
+            </svg>
+            <svg v-else-if="v === 'inspect'" viewBox="0 0 24 24">
+              <path d="M9 6h11M9 12h11M9 18h11" />
+              <path d="M4 6h.01M4 12h.01M4 18h.01" />
+            </svg>
+            <svg v-else viewBox="0 0 24 24">
+              <path d="M9 3v4M15 3v4M7 7h10v5a5 5 0 01-10 0z" />
+              <path d="M12 17v4" />
+            </svg>
+          </div>
+          <div class="obv-tab-txt">
+            <b class="obv-tab-t">{{ t('section.' + v) }}</b>
+            <small class="obv-tab-h">{{ t('view_hint.' + v) }}</small>
+          </div>
         </a>
       </div>
 
@@ -66,6 +77,7 @@
           <template v-else>
             <!-- SLO 卡 -->
             <div v-html="sloCardHtml"></div>
+            <div v-if="!ovLoading && !ovError" class="wb-obv-alertbar" v-html="bannerHtml"></div>
             <!-- KPI -->
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
@@ -188,31 +200,43 @@
                 </div>
               </div>
             </div>
-            <div v-if="sortedWorkers.length" class="obv-pager">
-              <button class="bt bt-o bt-s" :disabled="workerPage === 0" @click="workerPage--">
-                {{ t('prev_page') }}
+            <div v-if="sortedWorkers.length" class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+              <div class="tiny-pager__group tiny-pager__pull-left">
+                <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ sortedWorkers.length }}</span></div>
+              </div>
+              <div class="tiny-pager__group tiny-pager__sizes">
+                <select :value="workerPageSize" class="tiny-pager__size-select" aria-label="每页显示条数" @change="setWorkerPageSize">
+                  <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+                </select>
+              </div>
+              <button type="button" class="tiny-pager__btn-prev" title="上一页" aria-label="上一页" :disabled="workerPage === 0" @click="workerPage--">
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
               </button>
-              <span class="ts t3">{{ workerPage + 1 }} / {{ workerTotalPages }}</span>
-              <button
-                class="bt bt-o bt-s"
-                :disabled="workerPage >= workerTotalPages - 1"
-                @click="workerPage++"
-              >
-                {{ t('next_page') }}
-              </button>
-              <label class="ts t3 obv-pagesz"
-                >{{ t('rows_per_page') }}
-                <select :value="workerPageSize" @change="setWorkerPageSize">
-                  <option
-                    v-for="n in [10, 20, 50]"
+              <div class="tiny-pager__group">
+                <ul class="tiny-pager__pages">
+                  <li
+                    v-for="n in workerPageButtons"
                     :key="n"
-                    :value="n"
-                    :selected="workerPageSize === n"
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': n === workerPage + 1, 'is-ellipsis': n === '...' }"
+                    :aria-current="n === workerPage + 1 ? 'page' : undefined"
+                    @click="n !== '...' && (workerPage = n - 1)"
                   >
                     {{ n }}
-                  </option>
-                </select>
-              </label>
+                  </li>
+                </ul>
+              </div>
+              <button type="button" class="tiny-pager__btn-next" title="下一页" aria-label="下一页" :disabled="workerPage >= workerTotalPages - 1" @click="workerPage++">
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <div class="tiny-pager__goto">
+                  <span class="tiny-pager__goto-text">跳至</span>
+                  <input v-model="workerGotoDraft" type="text" inputmode="numeric" aria-label="跳至页码" @change="applyWorkerGoto" @keydown.enter.prevent="applyWorkerGoto" />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                </div>
+              </div>
             </div>
             <!-- Runtime 引擎表 -->
             <div class="obv-sec">
@@ -263,31 +287,27 @@
                       @click="openSessionModal(rti)"
                     >
                       <td>
-                        {{ healthDot(rti.health) }} <b>{{ rti.name }}</b>
+                        <span class="obv-eng">
+                          <span class="dot" :class="healthDotClass(rti.health)"></span>
+                          <span>{{ rti.name }}</span>
+                        </span>
                       </td>
-                      <td class="ts t3">{{ rti.version || '-' }}</td>
-                      <td :style="{ color: healthColor(rti.health), fontWeight: 600 }">
-                        {{ t(rti.health || 'offline') }}
-                      </td>
+                      <td class="mono">{{ rti.version || '-' }}</td>
+                      <td>{{ t(rti.health || 'offline') }}</td>
                       <td class="ts t3" v-html="healthScoreHtml(rti)"></td>
                       <td :style="{ color: loadColor(rti) }">
                         {{ rti.running || 0 }}/{{ rti.max_concurrent || 0 }}
                       </td>
                       <td :style="{ color: avgDurColor(rti) }">{{ avgDurStr(rti) }}</td>
                       <td class="ts t2">{{ tokForEngine(rti.id) }}</td>
-                      <td
-                        :style="{ color: probeColor(rti.probe_status) }"
-                        :title="rti.probe_error || ''"
-                      >
-                        {{ probeIcon(rti.probe_status) }}
-                        {{ probeStr(rti.probe_status, rti.probe_latency) }}
+                      <td :title="rti.probe_error || ''">
+                        <span class="tag" :class="probeTagClass(rti.probe_status)">
+                          {{ probeIcon(rti.probe_status) }}
+                          {{ probeStr(rti.probe_status, rti.probe_latency) }}
+                        </span>
                       </td>
-                      <td>
-                        <span :class="rti.mode === 'local' ? 'tg tg-ch' : 'tg tg-c'">{{
-                          rti.mode === 'local' ? t('mode_local') : t('mode_remote')
-                        }}</span>
-                      </td>
-                      <td class="ts t3">
+                      <td>{{ rti.mode === 'local' ? t('mode_local') : t('mode_remote') }}</td>
+                      <td class="mono">
                         {{ rti.device_name ? workerDisplayName({ name: rti.device_name }) : '-' }}
                       </td>
                     </tr>
@@ -295,31 +315,43 @@
                 </table>
               </div>
               <div v-else class="ts t2" style="padding: 12px">{{ t('no_matching_engine') }}</div>
-              <div class="obv-pager">
-                <button class="bt bt-o bt-s" :disabled="runtimePage === 0" @click="runtimePage--">
-                  {{ t('prev_page') }}
+              <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+                <div class="tiny-pager__group tiny-pager__pull-left">
+                  <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ filteredRuntimes.length }}</span></div>
+                </div>
+                <div class="tiny-pager__group tiny-pager__sizes">
+                  <select :value="runtimePageSize" class="tiny-pager__size-select" aria-label="每页显示条数" @change="setRuntimePageSize">
+                    <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+                  </select>
+                </div>
+                <button type="button" class="tiny-pager__btn-prev" title="上一页" aria-label="上一页" :disabled="runtimePage === 0" @click="runtimePage--">
+                  <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
                 </button>
-                <span class="ts t3">{{ runtimePage + 1 }} / {{ runtimeTotalPages }}</span>
-                <button
-                  class="bt bt-o bt-s"
-                  :disabled="runtimePage >= runtimeTotalPages - 1"
-                  @click="runtimePage++"
-                >
-                  {{ t('next_page') }}
-                </button>
-                <label class="ts t3 obv-pagesz"
-                  >{{ t('rows_per_page') }}
-                  <select :value="runtimePageSize" @change="setRuntimePageSize">
-                    <option
-                      v-for="n in [10, 20, 50]"
+                <div class="tiny-pager__group">
+                  <ul class="tiny-pager__pages">
+                    <li
+                      v-for="n in runtimePageButtons"
                       :key="n"
-                      :value="n"
-                      :selected="runtimePageSize === n"
+                      role="button"
+                      tabindex="0"
+                      :class="{ 'is-active': n === runtimePage + 1, 'is-ellipsis': n === '...' }"
+                      :aria-current="n === runtimePage + 1 ? 'page' : undefined"
+                      @click="n !== '...' && (runtimePage = n - 1)"
                     >
                       {{ n }}
-                    </option>
-                  </select>
-                </label>
+                    </li>
+                  </ul>
+                </div>
+                <button type="button" class="tiny-pager__btn-next" title="下一页" aria-label="下一页" :disabled="runtimePage >= runtimeTotalPages - 1" @click="runtimePage++">
+                  <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+                </button>
+                <div class="tiny-pager__group">
+                  <div class="tiny-pager__goto">
+                    <span class="tiny-pager__goto-text">跳至</span>
+                    <input v-model="runtimeGotoDraft" type="text" inputmode="numeric" aria-label="跳至页码" @change="applyRuntimeGoto" @keydown.enter.prevent="applyRuntimeGoto" />
+                    <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                  </div>
+                </div>
               </div>
             </template>
             <div v-else class="ts t2" style="padding: 12px">{{ t('no_engine') }}</div>
@@ -348,33 +380,40 @@
         <div v-if="!sbx.rows.length" class="ts t2" style="padding: 24px; text-align: center">
           {{ t('sbx.sbx_empty') }}
         </div>
-        <div v-else style="overflow-x: auto">
-          <table style="width: 100%; font-size: 11px; border-collapse: collapse">
+        <div v-else class="tw">
+          <table>
             <thead>
-              <tr style="border-bottom: 2px solid var(--b); text-align: left">
-                <th style="padding: 8px">Sandbox ID</th>
-                <th style="padding: 8px">Event</th>
-                <th style="padding: 8px">{{ t('sbx.sbx_col_platform') }}</th>
-                <th style="padding: 8px">{{ t('sbx.sbx_col_template') }}</th>
-                <th style="padding: 8px">{{ t('sbx.sbx_col_engine') }}</th>
-                <th style="padding: 8px">State</th>
-                <th style="padding: 8px" :title="t('sbx.sbx_init_tip')">{{ t('sbx.sbx_col_init') }}</th>
-                <th style="padding: 8px">{{ t('sbx.sbx_col_created_by') }}</th>
-                <th style="padding: 8px">{{ t('sbx.sbx_col_created_at') }}</th>
-                <th style="padding: 8px">{{ t('sbx.sbx_col_last_refresh') }}</th>
+              <tr>
+                <th>Sandbox ID</th>
+                <th>Event</th>
+                <th>{{ t('sbx.sbx_col_platform') }}</th>
+                <th>{{ t('sbx.sbx_col_template') }}</th>
+                <th>{{ t('sbx.sbx_col_engine') }}</th>
+                <th>State</th>
+                <th :title="t('sbx.sbx_init_tip')">{{ t('sbx.sbx_col_init') }}</th>
+                <th>{{ t('sbx.sbx_col_created_by') }}</th>
+                <th>{{ t('sbx.sbx_col_created_at') }}</th>
+                <th>{{ t('sbx.sbx_col_last_refresh') }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="s in sbx.rows" :key="s.sandbox_id" style="border-bottom: 1px solid var(--b)">
-                <td style="padding: 8px; font-family: monospace" :title="s.sandbox_id">{{ sbxTruncate(s.sandbox_id, 12) }}</td>
-                <td style="padding: 8px">
-                  <a v-if="s.event_seq" :href="'#event/' + s.event_seq" style="color: var(--a); text-decoration: none; font-weight: 600">#{{ s.event_seq }}</a>
+              <tr v-for="s in sbx.rows" :key="s.sandbox_id">
+                <td class="mono" :title="s.sandbox_id">{{ sbxTruncate(s.sandbox_id, 12) }}</td>
+                <td>
+                  <a
+                    v-if="s.event_seq"
+                    :href="'#event/' + s.event_seq"
+                    style="color: var(--a); text-decoration: none; font-weight: 600"
+                    >#{{ s.event_seq }}</a
+                  >
                   <template v-else>{{ s.task_id ? sbxTruncate(s.task_id, 10) : '—' }}</template>
                 </td>
-                <td style="padding: 8px" :title="s.provider">{{ s.provider }}</td>
-                <td style="padding: 8px; font-size: 11px" :title="s.template_id || s.template_name || ''">{{ s.template_name || sbxTruncate(s.template_id, 14) || '—' }}</td>
-                <td style="padding: 8px; font-size: 11px; font-family: monospace" :title="s.engine || ''">{{ s.engine || '—' }}</td>
-                <td style="padding: 8px" :style="{ color: sbxStateColor(s.state) }">
+                <td :title="s.provider">{{ s.provider }}</td>
+                <td :title="s.template_id || s.template_name || ''">
+                  {{ s.template_name || sbxTruncate(s.template_id, 14) || '—' }}
+                </td>
+                <td class="mono" :title="s.engine || ''">{{ s.engine || '—' }}</td>
+                <td :style="{ color: sbxStateColor(s.state) }">
                   {{ s.state
                   }}<span
                     v-if="s.state === 'setup_failed' && s.last_error"
@@ -383,18 +422,79 @@
                     @click="sbxError.open = true; sbxError.id = s.sandbox_id; sbxError.text = s.last_error"
                     >⚠️</span>
                 </td>
-                <td style="padding: 8px">{{ s.agent_installed ? '✅' : '❌' }}</td>
-                <td style="padding: 8px; font-size: 10px">{{ s.username || '—' }}</td>
-                <td style="padding: 8px; font-size: 10px; color: var(--t3)">{{ sbxFmtTime(s.created_at) }}</td>
-                <td style="padding: 8px; font-size: 10px; color: var(--t3)">{{ sbxFmtTime(s.last_refresh_at) }}</td>
+                <td>{{ s.agent_installed ? '✅' : '❌' }}</td>
+                <td>{{ s.username || '—' }}</td>
+                <td class="ts t3">{{ sbxFmtTime(s.created_at) }}</td>
+                <td class="ts t3">{{ sbxFmtTime(s.last_refresh_at) }}</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <div v-if="sbx.total > sbx.pageSize" style="display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 16px">
-          <button class="bt bt-o bt-s" @click="sbxPrev()">‹</button>
-          <span style="font-size: 12px; color: var(--t2)">{{ sbx.page }} / {{ sbxTotalPages }} ({{ sbx.total }})</span>
-          <button class="bt bt-o bt-s" @click="sbxNext()">›</button>
+        <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+          <div class="tiny-pager__group tiny-pager__pull-left">
+            <div class="tiny-pager__total">
+              <span>总条数：</span><span class="tiny-pager__total-num">{{ sbx.total }}</span>
+            </div>
+          </div>
+          <div class="tiny-pager__group tiny-pager__sizes">
+            <select
+              :value="sbx.pageSize"
+              class="tiny-pager__size-select"
+              aria-label="每页显示条数"
+              @change="sbxSetPageSize"
+            >
+              <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-prev"
+            title="上一页"
+            aria-label="上一页"
+            :disabled="sbx.page <= 1"
+            @click="sbxGoto(sbx.page - 1)"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+          </button>
+          <div class="tiny-pager__group">
+            <ul class="tiny-pager__pages">
+              <li
+                v-for="n in sbxPageButtons"
+                :key="n"
+                role="button"
+                tabindex="0"
+                :class="{ 'is-active': n === sbx.page, 'is-ellipsis': n === '...' }"
+                :aria-current="n === sbx.page ? 'page' : undefined"
+                @click="n !== '...' && sbxGoto(n)"
+              >
+                {{ n }}
+              </li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-next"
+            title="下一页"
+            aria-label="下一页"
+            :disabled="sbx.page >= sbxTotalPages"
+            @click="sbxGoto(sbx.page + 1)"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+          </button>
+          <div class="tiny-pager__group">
+            <div class="tiny-pager__goto">
+              <span class="tiny-pager__goto-text">跳至</span>
+              <input
+                v-model="sbxGotoDraft"
+                type="text"
+                inputmode="numeric"
+                aria-label="跳至页码"
+                @change="sbxApplyGoto"
+                @keydown.enter.prevent="sbxApplyGoto"
+              />
+              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+            </div>
+          </div>
         </div>
       </template>
         </template>
@@ -404,17 +504,8 @@
           <div v-if="pgLoading" class="loading">{{ t('loading') }}</div>
           <div v-else-if="pgError" class="error">{{ pgError }}</div>
           <template v-else>
-            <!-- 趋势工具行：窗口选择 + 覆盖矩阵开关 -->
-            <div class="obv-logfilter">
-              <span class="stabs obv-rangbar">
-                <a
-                  v-for="r in ['24h', '72h', '7d', '30d']"
-                  :key="r"
-                  :class="{ ac: pgRange === r }"
-                  @click="setPgRange(r)"
-                  >{{ r }}</a
-                >
-              </span>
+            <!-- 顶部工具行：覆盖矩阵开关 -->
+            <div class="obv-pgtopbar">
               <label class="ts t3 obv-autolbl"
                 ><input
                   v-model="pgIncludeDisabled"
@@ -445,7 +536,18 @@
             </div>
             <!-- 调用趋势（叠柱：调用/失败） -->
             <div class="cd obv-chartbox">
-              <div class="ts t3 obv-chart-lbl">{{ t('pg.chart_trend') }}</div>
+              <div class="obv-chart-head">
+                <span class="ts t3 obv-chart-lbl">{{ t('pg.chart_trend') }}</span>
+                <span class="stabs obv-rangbar">
+                  <a
+                    v-for="r in ['24h', '72h', '7d', '30d']"
+                    :key="r"
+                    :class="{ ac: pgRange === r }"
+                    @click="setPgRange(r)"
+                    >{{ r }}</a
+                  >
+                </span>
+              </div>
               <div :ref="(el) => setChartEl('chartPgTrend', el)" class="obv-chart220"></div>
             </div>
             <!-- 按插件统计 -->
@@ -573,18 +675,71 @@
                   </tbody>
                 </table>
               </div>
-              <div v-if="pgTotalPages > 1" class="obv-pager">
-                <button class="bt bt-o bt-s" :disabled="pgPage <= 0" @click="pgGoPage(-1)">
-                  {{ t('pg.prev_page') }}
-                </button>
-                <span class="ts t3">{{ pgPage + 1 }} / {{ pgTotalPages }}</span>
-                <button
-                  class="bt bt-o bt-s"
-                  :disabled="pgPage >= pgTotalPages - 1"
-                  @click="pgGoPage(1)"
+            </div>
+            <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+              <div class="tiny-pager__group tiny-pager__pull-left">
+                <div class="tiny-pager__total">
+                  <span>总条数：</span><span class="tiny-pager__total-num">{{ pgTotal }}</span>
+                </div>
+              </div>
+              <div class="tiny-pager__group tiny-pager__sizes">
+                <select
+                  :value="pgPageSize"
+                  class="tiny-pager__size-select"
+                  aria-label="每页显示条数"
+                  @change="pgSetPageSize"
                 >
-                  {{ t('pg.next_page') }}
-                </button>
+                  <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-prev"
+                title="上一页"
+                aria-label="上一页"
+                :disabled="pgPage <= 0"
+                @click="pgGoPage(-1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <ul class="tiny-pager__pages">
+                  <li
+                    v-for="n in pgPageButtons"
+                    :key="n"
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': n === pgPage + 1, 'is-ellipsis': n === '...' }"
+                    :aria-current="n === pgPage + 1 ? 'page' : undefined"
+                    @click="n !== '...' && pgGoto(n)"
+                  >
+                    {{ n }}
+                  </li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-next"
+                title="下一页"
+                aria-label="下一页"
+                :disabled="pgPage >= pgTotalPages - 1"
+                @click="pgGoPage(1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <div class="tiny-pager__goto">
+                  <span class="tiny-pager__goto-text">跳至</span>
+                  <input
+                    v-model="pgGotoDraft"
+                    type="text"
+                    inputmode="numeric"
+                    aria-label="跳至页码"
+                    @change="pgApplyGoto"
+                    @keydown.enter.prevent="pgApplyGoto"
+                  />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                </div>
               </div>
             </div>
             <!-- 覆盖矩阵 -->
@@ -680,29 +835,22 @@
             <div class="obv-sec">
               <h2>{{ t('task_status_dist') }}</h2>
             </div>
-            <div class="obv-kpirow">
-              <div class="obv-kpicell">
+            <div class="obv-kpirow obv-statgrid">
+              <div class="obv-kpicell lead-b">
                 <div class="obv-kpil">{{ t('task_total') }}</div>
-                <div class="obv-kpiv" style="color: var(--a)">{{ kpiVal(taskStats.total) }}</div>
+                <div class="obv-kpiv">{{ kpiVal(taskStats.total) }}</div>
               </div>
-              <div class="obv-kpicell">
+              <div class="obv-kpicell lead-g">
                 <div class="obv-kpil">{{ t('completed') }}</div>
-                <div class="obv-kpiv" style="color: var(--g)">{{ kpiVal(taskStats.completed) }}</div>
+                <div class="obv-kpiv">{{ kpiVal(taskStats.completed) }}</div>
               </div>
-              <div class="obv-kpicell">
+              <div class="obv-kpicell lead-p">
                 <div class="obv-kpil">{{ t('in_progress') }}</div>
-                <div class="obv-kpiv" style="color: var(--pu)">
-                  {{ kpiVal(taskStats.in_progress) }}
-                </div>
+                <div class="obv-kpiv">{{ kpiVal(taskStats.in_progress) }}</div>
               </div>
-              <div class="obv-kpicell">
+              <div class="obv-kpicell lead-r">
                 <div class="obv-kpil">{{ t('failed') }}</div>
-                <div
-                  class="obv-kpiv"
-                  :style="{ color: (taskStats.failed || 0) > 0 ? 'var(--r)' : 'var(--t3)' }"
-                >
-                  {{ kpiVal(taskStats.failed) }}
-                </div>
+                <div class="obv-kpiv">{{ kpiVal(taskStats.failed) }}</div>
               </div>
             </div>
             <!-- Token 卡 -->
@@ -749,11 +897,11 @@
                     <span v-else style="flex: 1"></span>
                     <span class="ts t3">{{ t('events_count', { count: iss.eventCount }) }}</span>
                     <span
-                      :style="{
-                        color: issueHasFailed(iss) ? 'var(--r)' : 'var(--g)',
-                        fontSize: '10px',
-                        fontWeight: 600,
-                      }"
+                      :class="
+                        issueHasFailed(iss)
+                          ? 'obv-issue-badge is-fail'
+                          : 'obv-issue-badge is-ok'
+                      "
                       >{{ issueHasFailed(iss) ? t('has_failure') : t('normal') }}</span
                     >
                     <span class="ts t3" style="color: var(--a)"
@@ -839,22 +987,43 @@
                     </div>
                   </div>
                 </div>
-                <div class="obv-pager">
-                  <button
-                    class="bt bt-o bt-s"
-                    :disabled="timelinePage === 0"
-                    @click="timelinePage--"
-                  >
-                    {{ t('prev_page') }}
+                <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+                  <div class="tiny-pager__group tiny-pager__pull-left">
+                    <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ filteredIssues.length }}</span></div>
+                  </div>
+                  <div class="tiny-pager__group tiny-pager__sizes">
+                    <select :value="timelinePageSize" class="tiny-pager__size-select" aria-label="每页显示条数" @change="setTimelinePageSize">
+                      <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+                    </select>
+                  </div>
+                  <button type="button" class="tiny-pager__btn-prev" title="上一页" aria-label="上一页" :disabled="timelinePage === 0" @click="timelinePage--">
+                    <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
                   </button>
-                  <span class="ts t3">{{ timelinePage + 1 }} / {{ timelineTotalPages }}</span>
-                  <button
-                    class="bt bt-o bt-s"
-                    :disabled="timelinePage >= timelineTotalPages - 1"
-                    @click="timelinePage++"
-                  >
-                    {{ t('next_page') }}
+                  <div class="tiny-pager__group">
+                    <ul class="tiny-pager__pages">
+                      <li
+                        v-for="n in timelinePageButtons"
+                        :key="n"
+                        role="button"
+                        tabindex="0"
+                        :class="{ 'is-active': n === timelinePage + 1, 'is-ellipsis': n === '...' }"
+                        :aria-current="n === timelinePage + 1 ? 'page' : undefined"
+                        @click="n !== '...' && (timelinePage = n - 1)"
+                      >
+                        {{ n }}
+                      </li>
+                    </ul>
+                  </div>
+                  <button type="button" class="tiny-pager__btn-next" title="下一页" aria-label="下一页" :disabled="timelinePage >= timelineTotalPages - 1" @click="timelinePage++">
+                    <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
                   </button>
+                  <div class="tiny-pager__group">
+                    <div class="tiny-pager__goto">
+                      <span class="tiny-pager__goto-text">跳至</span>
+                      <input v-model="timelineGotoDraft" type="text" inputmode="numeric" aria-label="跳至页码" @change="applyTimelineGoto" @keydown.enter.prevent="applyTimelineGoto" />
+                      <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                    </div>
+                  </div>
                 </div>
               </template>
             </template>
@@ -894,309 +1063,129 @@
                 </select>
               </div>
 
-              <div class="eff-grid">
-                <!-- ① 周净流入（正=积压增，红） -->
-                <div class="eff-card">
-                  <h3>{{ t('eff2.kpi_net') }}</h3>
-                  <div class="eff-big" :style="{ color: effNetColor }">
-                    {{ (effNet > 0 ? '+' : '') + effNet
-                    }}<span class="eff-unit">{{ t('eff2.unit_card') }}</span>
+              <div class="eff-stats">
+                <div class="eff-stat">
+                  <div class="eff-stat-v eff-stat-net">
+                    {{ t('eff2.kpi_net') }} {{ (effNet > 0 ? '+' : '') + effNet }}{{ t('eff2.unit_card') }}
                   </div>
-                  <div class="eff-sub">
-                    {{ effNf.week_created || 0 }} {{ t('eff2.created') }} −
-                    {{ effNf.week_completed || 0 }} {{ t('eff2.closed_word') }}
-                  </div>
-                  <div class="eff-sub">
-                    {{ t('eff2.last4_net') }}:
-                    {{
-                      (Number(effNf.last4_weeks_net || 0) > 0 ? '+' : '') +
-                      (effNf.last4_weeks_net || 0)
-                    }}
-                  </div>
-                  <div class="eff-foot">
-                    {{ t('eff2.backlog_now', { n: effNf.backlog || 0 }) }} · {{ effTrendTxt }}
+                  <div class="eff-stat-k">
+                    {{ t('eff2.headline') }}{{ effNf.week_created || 0 }} {{ t('eff2.created') }} − {{ effNf.week_completed || 0 }} {{ t('eff2.closed_word') }}
                   </div>
                 </div>
-
-                <!-- ② 总工作量 -->
-                <div class="eff-card">
-                  <h3>{{ t('eff2.kpi_total') }}</h3>
-                  <div class="eff-big">
-                    {{ Number(effSm.created_total || 0).toLocaleString()
-                    }}<span class="eff-unit">{{ t('eff2.unit_card') }}</span>
-                  </div>
-                  <div class="eff-sub">
-                    {{ t('eff2.closed_word') }}
-                    {{ Number(effSm.completed_total || 0).toLocaleString() }} +
-                    {{ t('eff2.open_word') }} {{ Number(effSm.open_total || 0).toLocaleString() }}
-                  </div>
-                  <div class="eff-foot">{{ t('eff2.total_foot') }}</div>
+                <div class="eff-stat">
+                  <div class="eff-stat-v">{{ Number(effSm.created_total || 0).toLocaleString() }}</div>
+                  <div class="eff-stat-k">{{ t('eff2.kpi_total') }}</div>
                 </div>
-
-                <!-- ③ 在制 WIP -->
-                <div class="eff-card">
-                  <h3>{{ t('eff2.kpi_wip') }}</h3>
-                  <div class="eff-big">
-                    {{ Number(effSm.open_total || 0).toLocaleString()
-                    }}<span class="eff-unit">{{ t('eff2.unit_card') }}</span>
-                  </div>
-                  <div class="eff-sub">{{ t('eff2.unassigned') }}: {{ effSm.unassigned || 0 }}</div>
-                  <div class="eff-foot">{{ t('eff2.wip_foot') }}</div>
+                <div class="eff-stat">
+                  <div class="eff-stat-v">{{ Number(effSm.open_total || 0).toLocaleString() }}</div>
+                  <div class="eff-stat-k">{{ t('eff2.kpi_wip') }}（{{ t('eff2.unassigned') }}：{{ effSm.unassigned || 0 }}）</div>
                 </div>
+                <div class="eff-stat">
+                  <div class="eff-stat-v">{{ Number(effNf.week_completed || 0).toLocaleString() }}</div>
+                  <div class="eff-stat-k">{{ t('eff2.kpi_done_week') }}</div>
+                </div>
+                <div class="eff-stat eff-stat-clk" @click="openEffIssues('overdue', '')">
+                  <div class="eff-stat-v">{{ Number(effAg.over_threshold || 0).toLocaleString() }}</div>
+                  <div class="eff-stat-k">{{ t('eff2.kpi_overdue') }}</div>
+                </div>
+              </div>
 
-                <!-- ④ 本周完成 + 火花柱（点柱→该周每日） -->
+              <div class="eff-chart-sec">
+                <div class="eff-chart-head">
+                  {{ t('eff2.kpi_throughput') }}<span class="eff-cnt">{{ t('eff2.throughput_sub') }}</span>
+                </div>
+                <div :ref="(el) => setChartEl('effTp', el)" class="eff-chart"></div>
+              </div>
+
+              <div class="eff-cards">
                 <div class="eff-card">
-                  <h3>
-                    {{ t('eff2.kpi_done_week') }}<span class="eff-cnt">{{ effRg.week || '' }}</span>
-                  </h3>
-                  <div
-                    class="eff-big"
-                    :style="{
-                      color: Number(effNf.week_completed || 0) > 0 ? 'var(--g)' : 'var(--t3)',
-                    }"
-                  >
-                    {{ Number(effNf.week_completed || 0).toLocaleString()
-                    }}<span class="eff-unit">{{ t('eff2.unit_card') }}</span>
+                  <div class="eff-card-head">
+                    {{ t('eff2.kpi_cycle') }}<span class="eff-cnt">{{ t('eff2.sample_n', { n: effCt.sample || 0 }) }}</span>
                   </div>
-                  <div class="eff-sub">{{ t('eff2.attribution_closed') }}</div>
-                  <div v-if="effLast6.length" class="eff-spark">
-                    <div
-                      v-for="b in effLast6"
-                      :key="b.week"
-                      class="eff-sp eff-sp-clk"
-                      :title="b.l + ': ' + b.v"
-                      @click="openEffDaily(b.week)"
-                    >
+                  <div class="eff-card-body">
+                    P50 {{ effCt.p50 == null ? '—' : effCt.p50 }} · P75 {{ effCt.p75 == null ? '—' : effCt.p75 }} · P90 {{ effCt.p90 == null ? '—' : effCt.p90 }} {{ effCycleUnit }}
+                    <div class="eff-bars" style="margin-top: 8px">
                       <div
-                        class="eff-sb"
-                        :style="{ height: Math.round((b.v / effSparkMax) * 100) + '%' }"
-                      ></div>
-                      <div class="eff-sl">{{ b.l }}</div>
-                    </div>
-                  </div>
-                  <div class="eff-foot">{{ t('eff2.done_foot', { week: effRg.week || '-' }) }}</div>
-                </div>
-
-                <!-- ⑤ 超龄未关（点行→issue 列表） -->
-                <div class="eff-card">
-                  <h3>
-                    {{ t('eff2.kpi_overdue')
-                    }}<span class="eff-cnt">{{ t('eff2.open_n', { n: effAg.open || 0 }) }}</span>
-                  </h3>
-                  <div
-                    class="eff-big"
-                    :style="{
-                      color: Number(effAg.over_threshold || 0) > 0 ? 'var(--y)' : 'var(--t3)',
-                    }"
-                  >
-                    {{ Number(effAg.over_threshold || 0).toLocaleString()
-                    }}<span class="eff-unit">{{ t('eff2.unit_card') }}</span>
-                  </div>
-                  <div class="eff-sub">
-                    {{ t('eff2.overdue_rule', { d: effAg.threshold_days || 7 }) }}
-                  </div>
-                  <div class="eff-bars">
-                    <div
-                      v-for="b in effAgingBars"
-                      :key="'ov-' + b.label"
-                      class="eff-brow eff-brow-clk"
-                      :class="{ zero: b.count === 0 }"
-                      :title="b.label + ': ' + b.count"
-                      @click="openEffIssues('aging', b.label)"
-                    >
-                      <div class="eff-lb">{{ b.label }}</div>
-                      <div class="eff-track">
-                        <div class="eff-l" :style="{ width: b.pct + '%' }"></div>
-                      </div>
-                      <div class="eff-num">{{ b.count }}</div>
-                    </div>
-                  </div>
-                  <div class="eff-foot">{{ t('eff2.overdue_foot') }}</div>
-                </div>
-
-                <!-- ⑥ 周吞吐与累计积压（柱线图，点周→每日） -->
-                <div class="eff-card">
-                  <h3>
-                    {{ t('eff2.kpi_throughput')
-                    }}<span class="eff-cnt">{{ t('eff2.throughput_sub') }}</span>
-                  </h3>
-                  <div :ref="(el) => setChartEl('effTp', el)" class="eff-chart"></div>
-                </div>
-
-                <!-- ⑦ 周期时间三分位（点行→已完成 issue） -->
-                <div class="eff-card">
-                  <h3>
-                    {{ t('eff2.kpi_cycle')
-                    }}<span class="eff-cnt">{{
-                      t('eff2.sample_n', { n: effCt.sample || 0 })
-                    }}</span>
-                  </h3>
-                  <div class="eff-pair">
-                    <div class="eff-cell">
-                      <div class="eff-v">
-                        {{ effCt.p50 === null || effCt.p50 === undefined ? '—' : effCt.p50 }}
-                      </div>
-                      <div class="eff-l">P50 · {{ effCycleUnit }}</div>
-                    </div>
-                    <div class="eff-cell">
-                      <div class="eff-v">
-                        {{ effCt.p75 === null || effCt.p75 === undefined ? '—' : effCt.p75 }}
-                      </div>
-                      <div class="eff-l">P75 · {{ effCycleUnit }}</div>
-                    </div>
-                    <div class="eff-cell">
-                      <div class="eff-v">
-                        {{ effCt.p90 === null || effCt.p90 === undefined ? '—' : effCt.p90 }}
-                      </div>
-                      <div class="eff-l">P90 · {{ effCycleUnit }}</div>
-                    </div>
-                  </div>
-                  <div class="eff-bars">
-                    <div
-                      v-for="b in effCycleBars"
-                      :key="'cy-' + b.label"
-                      class="eff-brow eff-brow-clk"
-                      :class="{ zero: b.count === 0 }"
-                      :title="b.label + ': ' + b.count"
-                      @click="openEffIssues('cycle', b.label)"
-                    >
-                      <div class="eff-lb">{{ b.label }}</div>
-                      <div class="eff-track">
-                        <div class="eff-l" :style="{ width: b.pct + '%' }"></div>
-                      </div>
-                      <div class="eff-num">{{ b.count }}</div>
-                    </div>
-                  </div>
-                  <div class="eff-foot">{{ t('eff2.cycle_foot') }}</div>
-                </div>
-
-                <!-- ⑧ 积压龄期分布（点行→未关 issue） -->
-                <div class="eff-card">
-                  <h3>
-                    {{ t('eff2.kpi_aging')
-                    }}<span class="eff-cnt">{{ t('eff2.open_n', { n: effAg.open || 0 }) }}</span>
-                  </h3>
-                  <div class="eff-pair">
-                    <div class="eff-cell">
-                      <div class="eff-v">{{ fmtDays(effAg.p50_days) }}</div>
-                      <div class="eff-l">P50</div>
-                    </div>
-                    <div class="eff-cell">
-                      <div class="eff-v">{{ fmtDays(effAg.p90_days) }}</div>
-                      <div class="eff-l">P90</div>
-                    </div>
-                  </div>
-                  <div class="eff-bars">
-                    <div
-                      v-for="b in effAgingBars"
-                      :key="'ag-' + b.label"
-                      class="eff-brow eff-brow-clk"
-                      :class="{ zero: b.count === 0 }"
-                      :title="b.label + ': ' + b.count"
-                      @click="openEffIssues('aging', b.label)"
-                    >
-                      <div class="eff-lb">{{ b.label }}</div>
-                      <div class="eff-track">
-                        <div class="eff-l" :style="{ width: b.pct + '%' }"></div>
-                      </div>
-                      <div class="eff-num">{{ b.count }}</div>
-                    </div>
-                  </div>
-                  <div class="eff-foot">
-                    {{
-                      t('eff2.aging_foot', {
-                        d: effAg.threshold_days || 7,
-                        n: effAg.over_threshold || 0,
-                      })
-                    }}
-                  </div>
-                </div>
-
-                <!-- ⑨ 在办分布（两段：蓝未关闭 / 绿已完成） -->
-                <div class="eff-card">
-                  <h3>
-                    {{ t('eff2.kpi_wip_dist')
-                    }}<span class="eff-cnt">{{ t('eff2.wip_dist_sub') }}</span>
-                  </h3>
-                  <template v-if="effWipItems.length">
-                    <div class="eff-bhead">
-                      <div class="eff-lb"></div>
-                      <div class="eff-barwrap"></div>
-                      <div class="eff-num">{{ t('eff2.wip_open') }}</div>
-                      <div class="eff-num2">{{ t('eff2.wip_done') }}</div>
-                    </div>
-                    <div class="eff-bars">
-                      <div
-                        v-for="i in effWipItems"
-                        :key="'wip-' + i.label"
-                        class="eff-brow eff-brow-wip"
-                        :class="[i.kind === 'bot' ? 'bot' : '', i.open === 0 ? 'zero' : '']"
-                        :title="
-                          i.label +
-                          ': ' +
-                          t('eff2.wip_total') +
-                          ' ' +
-                          i.total +
-                          ' · ' +
-                          t('eff2.wip_open') +
-                          ' ' +
-                          i.open +
-                          ' · ' +
-                          t('eff2.wip_done') +
-                          ' ' +
-                          i.completed
-                        "
+                        v-for="b in effCycleBars"
+                        :key="'cy-' + b.label"
+                        class="eff-brow eff-brow-clk"
+                        :class="{ zero: b.count === 0 }"
+                        :title="b.label + ': ' + b.count"
+                        @click="openEffIssues('cycle', b.label)"
                       >
-                        <div class="eff-lb">{{ i.label }}</div>
-                        <div class="eff-barwrap">
-                          <div class="eff-track" :style="{ width: i.tw + '%' }">
-                            <div class="eff-l" :style="{ width: i.openPct + '%' }"></div>
-                            <div class="eff-lg" :style="{ width: 100 - i.openPct + '%' }"></div>
-                          </div>
-                        </div>
-                        <div class="eff-num">{{ i.open }}</div>
-                        <div class="eff-num2" :class="{ has: i.completed > 0 }">
-                          {{ i.completed }}
-                        </div>
+                        <div class="eff-lb">{{ b.label }}</div>
+                        <div class="eff-track"><div class="eff-l" :style="{ width: b.pct + '%' }"></div></div>
+                        <div class="eff-num">{{ b.count }}</div>
                       </div>
                     </div>
-                  </template>
-                  <div v-else class="ts t3" style="padding: 12px 0">{{ t('eff2.no_data') }}</div>
-                  <div class="eff-leg">
-                    <span><i style="background: var(--a)"></i>{{ t('eff2.wip_open') }}</span>
-                    <span><i style="background: var(--g)"></i>{{ t('eff2.wip_done') }}</span>
-                    <span>{{ t('eff2.wip_bar_len') }}</span>
-                  </div>
-                  <div class="eff-foot">
-                    {{
-                      t('eff2.wip_dist_foot', {
-                        top2: Math.round((effWip.top2_share || 0) * 100),
-                        bot: effWip.bot_total || 0,
-                      })
-                    }}
                   </div>
                 </div>
-
-                <!-- ⑩ 任务交付时长（全宽，分组切客户端 by_status） -->
-                <div class="eff-card wide">
-                  <h3>
+                <div class="eff-card">
+                  <div class="eff-card-head">
+                    {{ t('eff2.kpi_aging') }}<span class="eff-cnt">{{ t('eff2.open_n', { n: effAg.open || 0 }) }}</span>
+                  </div>
+                  <div class="eff-card-body">
+                    P50 {{ fmtDays(effAg.p50_days) }} · P90 {{ fmtDays(effAg.p90_days) }}
+                    <div class="eff-bars" style="margin-top: 8px">
+                      <div
+                        v-for="b in effAgingBars"
+                        :key="'ag-' + b.label"
+                        class="eff-brow eff-brow-clk"
+                        :class="{ zero: b.count === 0 }"
+                        :title="b.label + ': ' + b.count"
+                        @click="openEffIssues('aging', b.label)"
+                      >
+                        <div class="eff-lb">{{ b.label }}</div>
+                        <div class="eff-track"><div class="eff-l" :style="{ width: b.pct + '%' }"></div></div>
+                        <div class="eff-num">{{ b.count }}</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="eff-card">
+                  <div class="eff-card-head">
+                    {{ t('eff2.kpi_wip_dist') }}<span class="eff-cnt">{{ t('eff2.wip_dist_sub') }}</span>
+                  </div>
+                  <div class="eff-card-body">
+                    <template v-if="effWipItems.length">
+                      <div class="eff-bhead">
+                        <div class="eff-lb"></div>
+                        <div class="eff-barwrap"></div>
+                        <div class="eff-num">{{ t('eff2.wip_open') }}</div>
+                        <div class="eff-num2">{{ t('eff2.wip_done') }}</div>
+                      </div>
+                      <div class="eff-bars">
+                        <div
+                          v-for="i in effWipItems"
+                          :key="'wip-' + i.label"
+                          class="eff-brow eff-brow-wip"
+                          :class="[i.kind === 'bot' ? 'bot' : '', i.open === 0 ? 'zero' : '']"
+                          :title="i.label + ': ' + t('eff2.wip_total') + ' ' + i.total + ' · ' + t('eff2.wip_open') + ' ' + i.open + ' · ' + t('eff2.wip_done') + ' ' + i.completed"
+                        >
+                          <div class="eff-lb">{{ i.label }}</div>
+                          <div class="eff-barwrap">
+                            <div class="eff-track" :style="{ width: i.tw + '%' }">
+                              <div class="eff-l" :style="{ width: i.openPct + '%' }"></div>
+                              <div class="eff-lg" :style="{ width: 100 - i.openPct + '%' }"></div>
+                            </div>
+                          </div>
+                          <div class="eff-num">{{ i.open }}</div>
+                          <div class="eff-num2" :class="{ has: i.completed > 0 }">{{ i.completed }}</div>
+                        </div>
+                      </div>
+                    </template>
+                    <div v-else class="ts t3" style="padding: 12px 0">{{ t('eff2.no_data') }}</div>
+                  </div>
+                </div>
+                <div class="eff-card">
+                  <div class="eff-card-head">
                     {{ t('eff2.kpi_delivery') }}
-                    <span class="eff-cnt">
-                      {{
-                        t('eff2.sample_total', {
-                          n: effGData.sample || 0,
-                          t: effTd.total_tasks || 0,
-                        })
-                      }}
-                    </span>
+                    <span class="eff-cnt">{{ t('eff2.sample_total', { n: effGData.sample || 0, t: effTd.total_tasks || 0 }) }}</span>
+                  </div>
+                  <div class="eff-card-body">
                     <span class="eff-seg">
                       <button
-                        v-for="g in [
-                          ['all', t('eff2.grp_all')],
-                          ['completed', t('eff2.grp_completed')],
-                          ['failed', t('eff2.grp_failed')],
-                          ['cancelled', t('eff2.grp_cancelled')],
-                        ]"
+                        v-for="g in [['all', t('eff2.grp_all')], ['completed', t('eff2.grp_completed')], ['failed', t('eff2.grp_failed')], ['cancelled', t('eff2.grp_cancelled')]]"
                         :key="g[0]"
                         :class="{ on: effState.group === g[0] }"
                         @click="effState.group = g[0]"
@@ -1204,34 +1193,19 @@
                         {{ g[1] }}
                       </button>
                     </span>
-                  </h3>
-                  <div class="eff-pair">
-                    <div class="eff-cell">
-                      <div class="eff-v">{{ effTriple[0] }}</div>
-                      <div class="eff-l">P50</div>
-                    </div>
-                    <div class="eff-cell">
-                      <div class="eff-v">{{ effTriple[1] }}</div>
-                      <div class="eff-l">P90</div>
-                    </div>
-                    <div class="eff-cell">
-                      <div class="eff-v">{{ effTriple[2] }}</div>
-                      <div class="eff-l">P99</div>
-                    </div>
-                  </div>
-                  <div class="eff-bars">
-                    <div
-                      v-for="b in effDeliveryBars"
-                      :key="'dl-' + b.label"
-                      class="eff-brow"
-                      :class="{ zero: b.count === 0 }"
-                      :title="b.label + ': ' + b.count"
-                    >
-                      <div class="eff-lb">{{ b.label }}</div>
-                      <div class="eff-track">
-                        <div class="eff-l" :style="{ width: b.pct + '%' }"></div>
+                    <div class="eff-deliv-v">P50 {{ effTriple[0] }} · P90 {{ effTriple[1] }} · P99 {{ effTriple[2] }}</div>
+                    <div class="eff-bars" style="margin-top: 8px">
+                      <div
+                        v-for="b in effDeliveryBars"
+                        :key="'dl-' + b.label"
+                        class="eff-brow"
+                        :class="{ zero: b.count === 0 }"
+                        :title="b.label + ': ' + b.count"
+                      >
+                        <div class="eff-lb">{{ b.label }}</div>
+                        <div class="eff-track"><div class="eff-l" :style="{ width: b.pct + '%' }"></div></div>
+                        <div class="eff-num">{{ b.count }}</div>
                       </div>
-                      <div class="eff-num">{{ b.count }}</div>
                     </div>
                   </div>
                 </div>
@@ -1241,109 +1215,182 @@
 
           <!-- events 子 Tab（统一事件视图） -->
           <template v-else-if="tab === 'events'">
-            <!-- Issue #476：跨仓「failed 且 result 为空」占比摘要（异步、失败静默不阻塞列表） -->
-            <div v-if="evGap && evGap.total_failed" class="obv-gap">
-              <span class="obv-gap-t">{{ t('ev_failed_gap_title') }}</span>
-              <span>Failed {{ evGap.total_failed }}</span>
-              <span :style="{ color: evGap.empty_ratio > 0 ? 'var(--r)' : 'var(--g)' }">
-                {{ (evGap.empty_ratio * 100).toFixed(1) }}% {{ t('ev_failed_empty') }}
-              </span>
-              <span class="ts t3">{{ evGap.empty_result }} {{ t('ev_failed_empty_unit') }}</span>
-              <span class="ts t3">legacy {{ evGap.legacy }}</span>
-              <span class="ts t3">{{ evGap.with_diag }} {{ t('ev_failed_with_diag') }}</span>
+            <div v-if="evGap && evGap.total_failed" class="obv-evalert">
+              {{ t('ev_failed_gap_title') }} Failed {{ evGap.total_failed }} ·
+              {{ (evGap.empty_ratio * 100).toFixed(1) }}% {{ t('ev_failed_empty') }} ·
+              {{ evGap.legacy }} {{ t('ev_failed_empty_unit') }} legacy ·
+              {{ evGap.with_diag }} {{ t('ev_failed_with_diag') }}
             </div>
-            <div class="cd obv-evfilter">
-              <div class="obv-evfilter-row">
-                <span style="font-weight: 600">{{ t('events_title') }}</span>
-                <a
+
+            <div class="obv-evtoolbar">
+              <div class="obv-evseg">
+                <button
                   v-for="sc in eventSources"
                   :key="'s' + sc.k"
                   :class="{ on: evSource === sc.k }"
-                  class="obv-chip"
                   @click="pickEvSource(sc.k)"
-                  >{{ sc.l }}</a
                 >
-                <span class="ts t3">|</span>
-                <a
+                  {{ sc.l }}
+                </button>
+              </div>
+              <div class="obv-evseg">
+                <button
                   v-for="st in eventStates"
                   :key="'t' + st.k"
                   :class="{ on: evState === st.k }"
-                  class="obv-chip"
                   @click="pickEvState(st.k)"
-                  >{{ st.l }}</a
                 >
+                  {{ st.l }}
+                </button>
+              </div>
+              <div class="obv-evsearch">
+                <svg viewBox="0 0 24 24" class="obv-evsearch-ic">
+                  <circle cx="11" cy="11" r="7"></circle>
+                  <path d="M21 21l-4.3-4.3"></path>
+                </svg>
                 <input
                   v-model="evQ"
                   type="text"
-                  class="obv-evq"
                   :placeholder="t('ev_filter_keyword')"
                   @keydown.enter.exact.prevent="eventReload()"
                 />
-                <button class="bt bt-o bt-s obv-evsearchbtn" @click="eventReload()">
-                  {{ t('ev_search') }}
-                </button>
-                <span class="ts t3">{{
-                  t('ev_count', { n: (eventsData.events || []).length })
-                }}</span>
               </div>
-              <div v-if="evNew.length" class="obv-evnew">
-                <a @click="applyNewEvents()">{{ t('ev_new_events', { n: evNew.length }) }}</a>
-              </div>
-              <div
-                v-if="(eventsData.truncated_sources || []).length"
-                class="ts t3"
-                style="margin-top: 6px"
-              >
-                {{
-                  t('ev_truncated', {
-                    sources: eventsData.truncated_sources.map((s) => t('source.' + s)).join('、'),
-                  })
-                }}
-              </div>
-              <div class="obv-evbody">
-                <div v-if="eventsLoading" class="loading">{{ t('loading') }}</div>
-                <div
-                  v-else-if="!(eventsData.events || []).length"
-                  class="ts t2"
-                  style="padding: 20px; text-align: center"
-                >
-                  {{ t('no_events') }}
-                </div>
-                <template v-else>
-                  <div
-                    v-for="e in eventsData.events"
-                    :key="e.key"
-                    class="cd obv-evrow"
-                    @click="toggleEventDetail(e.key)"
-                  >
-                    <div class="obv-evrow-main">
-                      <span class="ts t3 obv-evtime">{{ alertTime(e.started_at) }}</span>
-                      <span class="ts t3">{{ sourceLabel(e) }}</span>
-                      <span v-html="eventBadge(e)"></span>
-                      <span style="flex: 1">{{ eventTitle(e) }}</span>
-                      <span class="ts t2">{{ eventStateLabel(e) }}</span>
-                      <span class="ts t3 obv-evdur">{{
-                        e.ts_kind === 'point'
-                          ? ''
-                          : durHuman(e.duration_sec) + (e.ongoing ? ' …' : '')
+              <button class="bt bt-o bt-s" @click="eventReload()">{{ t('ev_search') }}</button>
+            </div>
+
+            <div v-if="evNew.length" class="obv-evnew">
+              <a @click="applyNewEvents()">{{ t('ev_new_events', { n: evNew.length }) }}</a>
+            </div>
+            <div
+              v-if="(eventsData.truncated_sources || []).length"
+              class="ts t3"
+              style="margin: 8px 0"
+            >
+              {{
+                t('ev_truncated', {
+                  sources: eventsData.truncated_sources.map((s) => t('source.' + s)).join('、'),
+                })
+              }}
+            </div>
+
+            <div v-if="eventsLoading" class="loading">{{ t('loading') }}</div>
+            <div
+              v-else-if="!(eventsData.events || []).length"
+              class="ts t2"
+              style="padding: 20px; text-align: center"
+            >
+              {{ t('no_events') }}
+            </div>
+            <div v-else class="obv-evtablewrap">
+              <table class="obv-evtable">
+                <thead>
+                  <tr>
+                    <th class="obv-th-time">{{ t('event_view_col.started') }}</th>
+                    <th>{{ t('event_view_col.source') }}</th>
+                    <th>{{ t('event_view_col.severity') }}</th>
+                    <th>{{ t('event_view_col.event') }}</th>
+                    <th>{{ t('event_view_col.state') }}</th>
+                    <th>{{ t('event_view_col.target') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="e in evPagedEvents" :key="e.key">
+                    <td class="obv-evtime mono">{{ alertTime(e.started_at) }}</td>
+                    <td><span class="tag" :class="{ b: e.source === 'task' }">{{ sourceLabel(e) }}</span></td>
+                    <td><span v-html="eventBadge(e)"></span></td>
+                    <td class="mono">{{ eventTitle(e) }}</td>
+                    <td>
+                      <span :class="{ 'obv-evstmuted': e.state === 'resolved' }">{{
+                        eventStateLabel(e)
                       }}</span>
-                    </div>
-                    <div class="obv-evrow-sub">
-                      <span class="ts t2">{{ eventTargetLabel(e) }}</span>
-                      <span style="flex: 1"></span>
-                      <span class="ts t2" v-html="eventActions(e)"></span>
-                    </div>
-                    <div v-if="openEventKeys.has(e.key)" class="obv-evdetail">
-                      <div class="obv-evdetail-grid"><span v-html="eventDetailHtml(e)"></span></div>
-                    </div>
-                  </div>
-                </template>
+                      <span v-if="e.ts_kind !== 'point'" class="obv-evstatedur">
+                        {{ durHuman(e.duration_sec) }}{{ e.ongoing ? ' …' : '' }}
+                      </span>
+                    </td>
+                    <td class="obv-evtgt">
+                      <span>{{ eventTargetLabel(e) }}</span>
+                      <span class="obv-evact" v-html="eventActions(e)"></span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div
+              v-if="(eventsData.events || []).length"
+              class="tiny-pager tiny-pager__number"
+              role="navigation"
+              aria-label="分页"
+            >
+              <div class="tiny-pager__group tiny-pager__pull-left">
+                <div class="tiny-pager__total">
+                  <span>总条数：</span><span class="tiny-pager__total-num">{{ evTotal }}</span>
+                </div>
               </div>
-              <div v-if="evMore" class="obv-evmore">
-                <button class="bt bt-o bt-s" @click="loadEvents(true)">
-                  {{ t('ev_load_more') }}
-                </button>
+              <div class="tiny-pager__group tiny-pager__sizes">
+                <select
+                  :value="evPageSize"
+                  class="tiny-pager__size-select"
+                  aria-label="每页显示条数"
+                  @change="evSetPageSize"
+                >
+                  <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+                </select>
               </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-prev"
+                title="上一页"
+                aria-label="上一页"
+                :disabled="evPage <= 0"
+                @click="evGoPage(-1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <ul class="tiny-pager__pages">
+                  <li
+                    v-for="n in evPageButtons"
+                    :key="n"
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': n === evPage + 1, 'is-ellipsis': n === '...' }"
+                    :aria-current="n === evPage + 1 ? 'page' : undefined"
+                    @click="n !== '...' && evGoto(n)"
+                  >
+                    {{ n }}
+                  </li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-next"
+                title="下一页"
+                aria-label="下一页"
+                :disabled="evPage >= evTotalPages - 1"
+                @click="evGoPage(1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <div class="tiny-pager__goto">
+                  <span class="tiny-pager__goto-text">跳至</span>
+                  <input
+                    v-model="evGotoDraft"
+                    type="text"
+                    inputmode="numeric"
+                    aria-label="跳至页码"
+                    @change="evApplyGoto"
+                    @keydown.enter.prevent="evApplyGoto"
+                  />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="evMore" class="obv-evmore">
+              <button class="bt bt-o bt-s" @click="loadEvents(true)">
+                {{ t('ev_load_more') }}
+              </button>
             </div>
           </template>
 
@@ -1423,7 +1470,7 @@
       <!-- ═══ 设备分区底部：资源曲线 ═══ -->
       <div v-if="section === 'devices'" class="obv-ressection">
         <div class="obv-reshead">
-          <div class="ts t3">{{ t('res.title') }}</div>
+          <h2 class="obv-res-title">{{ t('res.title') }}</h2>
           <div class="obv-restools">
             <select v-model="resRt" class="ip ip-s obv-ressel">
               <option value="">{{ t('res.all') }}</option>
@@ -2254,6 +2301,34 @@ const evQ = ref('')
 const evCursor = ref(null)
 const evMore = ref(false)
 const evNew = ref([])
+const evPage = ref(0)
+const evPageSize = ref(10)
+const evGotoDraft = ref('')
+const evTotal = computed(() => (eventsData.value.events || []).length)
+const evTotalPages = computed(() => Math.max(1, Math.ceil(evTotal.value / evPageSize.value)))
+const evPagedEvents = computed(() => {
+  const start = evPage.value * evPageSize.value
+  return (eventsData.value.events || []).slice(start, start + evPageSize.value)
+})
+const evPageButtons = computed(() => {
+  const pages = evTotalPages.value
+  if (pages <= 1) return [1]
+  const cur = evPage.value + 1
+  let start = Math.max(1, cur - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) {
+    out.push(1)
+    if (start > 2) out.push('...')
+  }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) {
+    if (end < pages - 1) out.push('...')
+    out.push(pages)
+  }
+  return out
+})
 const openEventKeys = reactive(new Set())
 let evLastSoft = 0
 // 错误日志
@@ -2369,6 +2444,21 @@ function tokNum(v) {
 function healthDot(h) {
   return HEALTH_DOT[h] || '⚫'
 }
+// Runtime 表引擎列：状态用圆点表达，颜色沿用 HEALTH_COLOR 的健康/告警/离线语义
+function healthDotClass(h) {
+  return (
+    {
+      online: 'g',
+      idle: 'g',
+      normal: 'g',
+      busy: 'a',
+      overload: 'r',
+      recently_lost: 'a',
+      offline: 'n',
+      about_to_gc: 'r',
+    }[h] || 'n'
+  )
+}
 function healthColor(h) {
   return HEALTH_COLOR[h] || 'var(--t3)'
 }
@@ -2401,6 +2491,9 @@ function switchSection(v) {
     refreshObs()
     if (autoOn.value) startAuto()
     if (v === 'devices') loadResHistory()
+    if (tab.value === 'errorlogs') loadLogs()
+    else if (tab.value === 'events') eventReload()
+    else if (tab.value === 'tasks') loadTimeline()
   }
 }
 function switchTab(tb) {
@@ -2420,7 +2513,7 @@ function switchTab(tb) {
 const sbx = reactive({
   page: 1,
   total: 0,
-  pageSize: 20,
+  pageSize: 10,
   searchQ: '',
   stateFilter: '',
   providerFilter: 0,
@@ -2429,6 +2522,32 @@ const sbx = reactive({
 })
 const sbxError = reactive({ open: false, id: '', text: '' })
 const sbxTotalPages = computed(() => Math.max(1, Math.ceil(sbx.total / sbx.pageSize)))
+const sbxPageButtons = computed(() => {
+  const pages = sbxTotalPages.value
+  if (pages <= 1) return [1]
+  let start = Math.max(1, sbx.page - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) {
+    out.push(1)
+    if (start > 2) out.push('...')
+  }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) {
+    if (end < pages - 1) out.push('...')
+    out.push(pages)
+  }
+  return out
+})
+const sbxGotoDraft = ref('')
+function sbxApplyGoto() {
+  const n = parseInt(sbxGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  sbx.page = Math.min(Math.max(1, n), sbxTotalPages.value)
+  sbxGotoDraft.value = ''
+  sbxLoad()
+}
 function sbxStateColor(st) {
   return (
     { running: '#16a34a', killed: '#6b7280', kill_failed: '#dc2626', stale: '#d97706', creating: '#2563eb', setup_failed: '#dc2626' }[st] || '#6b7280'
@@ -2473,17 +2592,15 @@ function sbxFilter() {
   sbx.page = 1
   sbxLoad()
 }
-function sbxPrev() {
-  if (sbx.page > 1) {
-    sbx.page--
-    sbxLoad()
-  }
+function sbxGoto(n) {
+  if (n < 1 || n > sbxTotalPages.value || n === sbx.page) return
+  sbx.page = n
+  sbxLoad()
 }
-function sbxNext() {
-  if (sbx.page < sbxTotalPages.value) {
-    sbx.page++
-    sbxLoad()
-  }
+function sbxSetPageSize(e) {
+  sbx.pageSize = Number(e.target.value) || 10
+  sbx.page = 1
+  sbxLoad()
 }
 function sbxCopyError() {
   const text = sbxError.text || ''
@@ -2527,6 +2644,10 @@ function setWorkerPageSize(e) {
 function setRuntimePageSize(e) {
   runtimePageSize.value = Number(e.target.value) || 10
   runtimePage.value = 0
+}
+function setTimelinePageSize(e) {
+  timelinePageSize.value = Number(e.target.value) || 10
+  timelinePage.value = 0
 }
 function stopAuto() {
   if (obsTimer) {
@@ -2792,50 +2913,77 @@ const sloCardHtml = computed(() => {
       const st = String(s.state || '')
       const color =
         st === 'breached'
-          ? 'var(--r)'
+          ? '#f23030'
           : st === 'warning'
             ? '#d97706'
             : st === 'no_data'
-              ? 'var(--t3)'
-              : 'var(--g)'
+              ? '#a1a1a6'
+              : '#5cb300'
+      const cardCls =
+        st === 'breached'
+          ? 'slo-bad'
+          : st === 'warning'
+            ? 'slo-warn'
+            : st === 'no_data'
+              ? 'slo-none'
+              : 'slo-ok'
+      const tagCls = st === 'breached' ? 'r' : st === 'warning' ? 'a' : st === 'ok' ? 'g' : ''
       const show = function (v, suffix) {
         return v === null || v === undefined ? '—' : Math.round(Number(v) * 10) / 10 + suffix
       }
+      const valuePct = s.value === null || s.value === undefined ? null : Number(s.value) * 100
+      const targetPct = Number(s.target || 0) * 100
+      const barW = valuePct === null || !isFinite(valuePct) ? 0 : Math.max(0, Math.min(100, valuePct))
+      const targetX = isFinite(targetPct) ? Math.max(0, Math.min(100, targetPct)) : 0
+      const valTxt = show(valuePct, '%')
+      const targetTxt = show(targetPct, '%')
       return (
-        '<div class="obv-slocard" style="border-left:3px solid ' +
+        '<div class="obv-slocard ' +
+        cardCls +
+        '" style="border-left:3px solid ' +
         color +
         '">' +
-        '<div class="ts t3">' +
+        '<div class="slo-hd"><div class="k">' +
         esc(tOr('observability.slo_name.' + s.name, s.name)) +
-        '</div>' +
-        '<div class="obv-slov" style="color:' +
+        '</div><span class="tag ' +
+        tagCls +
+        '">' +
+        esc(tOr('observability.slo_state.' + st, st || '—')) +
+        '</span></div>' +
+        '<div class="v-row"><div class="v" style="color:' +
         color +
         '">' +
-        show(s.value === null || s.value === undefined ? null : s.value * 100, '%') +
-        ' <span class="ts t3 obv-slotgt">/ ' +
+        valTxt +
+        ' <small>/ ' +
         t('slo_target') +
         ' ' +
-        show((s.target || 0) * 100, '%') +
-        '</span></div>' +
-        '<div class="ts t2">' +
-        tOr('observability.slo_state.' + st, st || '—') +
-        ' · ' +
+        targetTxt +
+        '</small></div><div class="sub">' +
         t('slo_budget_left') +
         ' ' +
         show(s.budget_remaining_pct, '%') +
-        '</div>' +
+        '</div></div>' +
+        '<div class="slo-bar" title="' +
+        esc(valTxt + ' · ' + t('slo_target') + ' ' + targetTxt) +
+        '"><i style="width:' +
+        barW +
+        '%;background:' +
+        color +
+        '"></i><b style="left:' +
+        targetX +
+        '%"></b></div>' +
         '</div>'
       )
     })
     .join('')
   return (
-    '<div class="cd obv-slowrap"><div class="obv-slohead"><span style="font-weight:600">' +
-    t('slo_title') +
-    '</span><span class="ts t3">' +
-    t('slo_hint') +
-    '</span></div><div class="obv-slogrid">' +
+    '<div class="obv-slowrap"><div class="obv-slogrid">' +
     cards +
-    '</div></div>'
+    '</div><p class="obv-slohint">' +
+    t('slo_title') +
+    ' · ' +
+    t('slo_hint') +
+    '</p></div>'
   )
 })
 // 告警横幅
@@ -2845,29 +2993,24 @@ const bannerHtml = computed(() => {
   const n = s.firing || 0
   if (!n) {
     return (
-      '<div class="cd obv-banner-ok"><span style="color:#22a06b;font-weight:600">✔</span><span class="ts t2">' +
+      '<div class="obv-banner-ok"><span class="obv-banner-ico">✔</span><span class="ts t2">' +
       t('banner.ok') +
       '</span></div>'
     )
   }
-  const crit = s.critical || 0
-  const color = crit ? CHART_DANGER() : CHART_WARN()
   const lt = s.latest || {}
   const detail = lt.rule_name
     ? t('rule.' + lt.rule_name) + ' · ' + shortRepo(lt.repo_key) + ' · ' + metricVal(lt)
     : ''
   return (
-    '<div class="cd obv-banner-warn" style="border-left:3px solid ' +
-    color +
-    '"><span style="color:' +
-    color +
-    ';font-weight:600;white-space:nowrap">⚠ ' +
-    t('banner.firing', { n: n }) +
-    '</span><span class="ts t2 obv-banner-detail">' +
-    esc(detail) +
-    '</span><button class="bt bt-o bt-s obv-banner-btn" onclick="window.__obvOpenAlerts()">' +
-    t('banner.view') +
-    '</button></div>'
+    '<div class="obv-banner-warn">' +
+    '<svg class="obv-alert-ico" viewBox="0 0 24 24"><path d="M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>' +
+    '<span class="obv-banner-text">' +
+    esc(t('banner.firing', { n: n })) +
+    (detail ? ' — ' + esc(detail) : '') +
+    ' <a class="alert-link" href="javascript:void(0)" onclick="window.__obvOpenAlerts()">' +
+    esc(t('banner.view')) +
+    '</a></span></div>'
   )
 })
 let alertsCache = null
@@ -2981,6 +3124,25 @@ const pageWorkers = computed(() => {
 watch(workerTotalPages, function (n) {
   if (workerPage.value > n - 1) workerPage.value = Math.max(0, n - 1)
 })
+const workerPageButtons = computed(() => {
+  const pages = workerTotalPages.value
+  if (pages <= 1) return [1]
+  let start = Math.max(1, workerPage.value + 1 - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) { out.push(1); if (start > 2) out.push('...') }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) { if (end < pages - 1) out.push('...'); out.push(pages) }
+  return out
+})
+const workerGotoDraft = ref('')
+function applyWorkerGoto() {
+  const n = parseInt(workerGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  workerPage.value = Math.min(Math.max(0, n - 1), workerTotalPages.value - 1)
+  workerGotoDraft.value = ''
+}
 function wkKey(wk) {
   return wk.id != null ? wk.id : (wk.device_name || wk.name || '').replace(/[^a-zA-Z0-9_-]/g, '_')
 }
@@ -3092,6 +3254,25 @@ const pageRuntimes = computed(() =>
     (runtimePage.value + 1) * runtimePageSize.value
   )
 )
+const runtimePageButtons = computed(() => {
+  const pages = runtimeTotalPages.value
+  if (pages <= 1) return [1]
+  let start = Math.max(1, runtimePage.value + 1 - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) { out.push(1); if (start > 2) out.push('...') }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) { if (end < pages - 1) out.push('...'); out.push(pages) }
+  return out
+})
+const runtimeGotoDraft = ref('')
+function applyRuntimeGoto() {
+  const n = parseInt(runtimeGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  runtimePage.value = Math.min(Math.max(0, n - 1), runtimeTotalPages.value - 1)
+  runtimeGotoDraft.value = ''
+}
 function loadColor(rti) {
   const running = rti.running || 0
   const maxC = rti.max_concurrent || 0
@@ -3134,14 +3315,9 @@ function probeIcon(ps) {
   // Issue #4219：degraded = 本机探活软失败未达阈值（可认领但降权）
   return { ok: '✅', fail: '❌', skip: '⏭', pending: '⏳', degraded: '⚠️' }[ps || 'pending'] || '⏳'
 }
-function probeColor(ps) {
-  return ps === 'ok'
-    ? 'var(--g)'
-    : ps === 'fail'
-      ? 'var(--r)'
-      : ps === 'degraded'
-        ? 'var(--y)'
-        : 'var(--t3)'
+// 探活列胶囊：成功/失败/降级带色，其余用默认灰胶囊
+function probeTagClass(ps) {
+  return ps === 'ok' ? 'g' : ps === 'fail' ? 'r' : ps === 'degraded' ? 'a' : ''
 }
 function probeStr(ps, pl) {
   return ps === 'ok'
@@ -3305,10 +3481,8 @@ function loadTimeline() {
     return
   }
   const repoParam = full ? '?repo=' + encodeURIComponent(full) : ''
-  G.fetch('/api/dashboard/ops/timeline' + repoParam, {
-    signal: G.AbortSignal ? G.AbortSignal.timeout(10000) : undefined,
-  })
-    .then((r) => r.json())
+  API()
+    .get('/dashboard/ops/timeline' + repoParam)
     .then(function (d) {
       timelineCache = { repo: full, ts: Date.now(), issues: d.issues || [] }
       timelineIssues.value = d.issues || []
@@ -3316,7 +3490,7 @@ function loadTimeline() {
     })
     .catch(function (e) {
       timelineLoading.value = false
-      timelineError.value = t('load_failed', { msg: e.message })
+      timelineError.value = t('load_failed', { msg: e.message || e })
     })
 }
 const sortedIssues = computed(() =>
@@ -3345,6 +3519,31 @@ const filteredIssues = computed(() => {
 const timelineTotalPages = computed(() =>
   Math.max(1, Math.ceil(filteredIssues.value.length / timelinePageSize.value))
 )
+const timelinePageButtons = computed(() => {
+  const pages = timelineTotalPages.value
+  if (pages <= 1) return [1]
+  let start = Math.max(1, timelinePage.value + 1 - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) {
+    out.push(1)
+    if (start > 2) out.push('...')
+  }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) {
+    if (end < pages - 1) out.push('...')
+    out.push(pages)
+  }
+  return out
+})
+const timelineGotoDraft = ref('')
+function applyTimelineGoto() {
+  const n = parseInt(timelineGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  timelinePage.value = Math.min(Math.max(0, n - 1), timelineTotalPages.value - 1)
+  timelineGotoDraft.value = ''
+}
 const pageIssues = computed(() =>
   filteredIssues.value.slice(
     timelinePage.value * timelinePageSize.value,
@@ -3529,7 +3728,28 @@ function eventReload() {
   evCursor.value = null
   evMore.value = false
   evNew.value = []
+  evPage.value = 0
+  evGotoDraft.value = ''
   loadEvents(false)
+}
+function evGoPage(delta) {
+  const np = evPage.value + delta
+  if (np < 0 || np >= evTotalPages.value) return
+  evPage.value = np
+}
+function evGoto(n) {
+  if (n < 1 || n > evTotalPages.value || n === evPage.value + 1) return
+  evPage.value = n - 1
+}
+function evSetPageSize(e) {
+  evPageSize.value = Number(e.target.value) || 10
+  evPage.value = 0
+}
+function evApplyGoto() {
+  const n = parseInt(evGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  evPage.value = Math.min(Math.max(1, n), evTotalPages.value) - 1
+  evGotoDraft.value = ''
 }
 function loadEvents(append) {
   eventsLoading.value = !append
@@ -3578,6 +3798,7 @@ function applyNewEvents() {
   if (!list.length) return
   eventsData.value.events = list.concat(eventsData.value.events || [])
   evNew.value = []
+  evPage.value = 0
 }
 function sourceLabel(e) {
   const s = String((e && e.source) || 'monitor')
@@ -3612,15 +3833,17 @@ function eventBadge(e) {
   if (e.outcome) {
     const label = tOr('observability.outcome.' + e.outcome, e.outcome)
     const bad = e.outcome === 'failed' || e.outcome === 'stuck'
-    return (
-      '<span class="obv-outcome" style="background:' +
-      (bad ? 'rgba(220,38,38,.12);color:#dc2626' : 'rgba(37,99,235,.12);color:#2563eb') +
-      '">' +
-      esc(label) +
-      '</span>'
-    )
+    return '<span class="tag ' + (bad ? 'r' : 'b') + '">' + esc(label) + '</span>'
   }
-  return '<span class="ts t2">' + severityText({ severity: e.level }) + '</span>'
+  const sev = String(e.level || 'warning')
+  const bad = sev === 'critical' || sev === 'severe' || sev === 'important' || sev === 'error'
+  return (
+    '<span class="tag ' +
+    (bad ? 'r' : 'a') +
+    '">' +
+    severityText({ severity: e.level }) +
+    '</span>'
+  )
 }
 function eventActions(e) {
   const steps = Array.isArray(e.next_step) ? e.next_step : e.next_step ? [e.next_step] : []
@@ -3677,7 +3900,7 @@ function eventActions(e) {
         t('issue_short') +
         '</a>'
     )
-  return btns.join(' · ') || '—'
+  return btns.join(' · ')
 }
 G.window.__obvTimeline = function (tid) {
   openTimeline(tid)
@@ -3878,6 +4101,43 @@ function pgGoPage(delta) {
   const np = pgPage.value + delta
   if (np < 0 || np >= pgTotalPages.value) return
   pgPage.value = np
+  loadPgDetail()
+}
+const pgPageButtons = computed(() => {
+  const pages = pgTotalPages.value
+  if (pages <= 1) return [1]
+  const cur = pgPage.value + 1
+  let start = Math.max(1, cur - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) {
+    out.push(1)
+    if (start > 2) out.push('...')
+  }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) {
+    if (end < pages - 1) out.push('...')
+    out.push(pages)
+  }
+  return out
+})
+const pgGotoDraft = ref('')
+function pgGoto(n) {
+  if (n < 1 || n > pgTotalPages.value || n === pgPage.value + 1) return
+  pgPage.value = n - 1
+  loadPgDetail()
+}
+function pgSetPageSize(e) {
+  pgPageSize.value = Number(e.target.value) || 10
+  pgPage.value = 0
+  loadPgDetail()
+}
+function pgApplyGoto() {
+  const n = parseInt(pgGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  pgPage.value = Math.min(Math.max(1, n), pgTotalPages.value) - 1
+  pgGotoDraft.value = ''
   loadPgDetail()
 }
 function pgToggleRow(id) {
@@ -4533,10 +4793,6 @@ const effRepoLabel = computed(() => {
   return (r && r.fullName) || effData.value.repo || ''
 })
 const effNet = computed(() => Number(effNf.value.week_net || 0))
-// 正=积压增（红，坏事）；负=积压降（绿）
-const effNetColor = computed(() =>
-  effNet.value > 0 ? 'var(--r)' : effNet.value < 0 ? 'var(--g)' : 'var(--t)'
-)
 const effTrendTxt = computed(() => {
   const tr = effNf.value.backlog_trend
   if (tr === 'up') return t('eff2.trend_up')
@@ -5060,6 +5316,18 @@ onBeforeUnmount(function () {
 .obv-chart-lbl {
   margin-bottom: 4px;
 }
+.obv-pgtopbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 14px;
+}
+.obv-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
 .obv-chart240 {
   height: 240px;
 }
@@ -5266,6 +5534,26 @@ onBeforeUnmount(function () {
 .obv-rtrow {
   cursor: pointer;
 }
+/* Runtime 引擎表：圆点状态 + 等宽版本/设备，对齐原型引擎表 */
+.obv-eng {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+.dot.g { background: var(--g); }
+.dot.a { background: var(--y); }
+.dot.n { background: #a1a1a6; }
+.dot.r { background: var(--r); }
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 /* 分页 */
 .obv-pager {
   display: flex;
@@ -5287,6 +5575,193 @@ onBeforeUnmount(function () {
   border-radius: 6px;
   font-size: 12px;
   background: var(--c);
+}
+/* 分页器（tiny-pager） */
+.tiny-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
+}
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
 }
 /* 资源曲线 */
 /* ── B3 沙箱实例列表 ── */
@@ -5316,15 +5791,23 @@ onBeforeUnmount(function () {
 }
 
 .obv-ressection {
-  padding: 0 20px 20px;
+  margin-top: 12px;
+  padding: 16px 0 20px;
+  border-radius: var(--r2);
+  background: var(--c);
 }
 .obv-reshead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  border-top: 1px solid var(--b);
-  padding-top: 14px;
+  margin-bottom: 8px;
+  flex-wrap: nowrap !important;
+}
+.obv-res-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
 }
 .obv-restools {
   display: flex;
@@ -5336,7 +5819,6 @@ onBeforeUnmount(function () {
 }
 .obv-reschart {
   height: 200px;
-  margin-top: 6px;
 }
 /* 任务列表 */
 .obv-anomalybar {
@@ -5463,6 +5945,164 @@ onBeforeUnmount(function () {
 .obv-gap-t {
   font-weight: 600;
 }
+/* 事件视图：告警条 + 分段工具栏 + 表格 */
+.obv-evalert {
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: #feeaea;
+  color: #f23030;
+  font-size: 14px;
+  line-height: 22px;
+  margin-bottom: 12px;
+}
+.obv-evtoolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+  margin-bottom: 10px;
+}
+.obv-evseg {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  box-sizing: border-box;
+  padding: 2px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--wb-side);
+  box-shadow: none;
+}
+.obv-evseg button {
+  border: none;
+  background: transparent;
+  color: var(--wb-muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1;
+  height: 32px;
+  padding: 0 15px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.obv-evseg button:hover {
+  color: var(--wb-ink);
+}
+.obv-evseg button.on {
+  background: var(--c);
+  color: var(--wb-ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.obv-evsearch {
+  flex: none;
+  width: 160px;
+  height: 34px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  border: 1px solid var(--wb-line);
+  border-radius: 8px;
+  background: var(--c);
+  padding: 0 14px;
+}
+.obv-evsearch-ic {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  margin-right: 6px;
+  fill: none;
+  stroke: var(--wb-subtle);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.obv-evsearch input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 13px;
+  padding: 0;
+  color: var(--wb-ink);
+  font-family: inherit;
+}
+.obv-evsearch input::placeholder {
+  color: var(--wb-subtle);
+}
+.obv-evtoolbar > .bt {
+  flex: none;
+  white-space: nowrap;
+}
+@media (max-width: 1100px) {
+  .obv-evtoolbar {
+    flex-wrap: wrap;
+  }
+}
+.obv-evtablewrap {
+  border: 1px solid var(--wb-card-line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--c);
+}
+.obv-evtable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.obv-evtable th,
+.obv-evtable td {
+  text-align: left;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--b);
+  vertical-align: top;
+}
+.obv-evtable thead th {
+  background: var(--bg);
+  color: var(--t2);
+  font-weight: 600;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.obv-evtable tbody tr:last-child td {
+  border-bottom: none;
+}
+.obv-evtable tbody tr:hover {
+  background: var(--hover-row);
+}
+.obv-th-time {
+  width: 140px;
+}
+.obv-evtime {
+  color: var(--wb-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.obv-evstatedur {
+  margin-left: 4px;
+}
+.obv-evstmuted {
+  color: var(--wb-muted);
+}
+.obv-evtgt {
+  color: var(--wb-ink);
+}
+.obv-evact {
+  margin-left: 6px;
+}
+.obv-evact :deep(.obv-linka) {
+  color: inherit;
+  text-decoration: none;
+}
+.obv-evact :deep(.obv-linka:hover) {
+  color: var(--wb-blue);
+  text-decoration: underline;
+}
 .obv-evfilter-row {
   display: flex;
   align-items: center;
@@ -5550,11 +6190,6 @@ onBeforeUnmount(function () {
 .obv-evmore {
   text-align: center;
   margin-top: 10px;
-}
-.obv-outcome {
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 11px;
 }
 .obv-linka {
   cursor: pointer;
@@ -5830,10 +6465,94 @@ onBeforeUnmount(function () {
   color: var(--t);
   outline: none;
 }
-.eff-grid {
+.eff-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
+  margin-bottom: 14px;
+}
+.eff-stat {
+  background: var(--c);
+  border: 1px solid var(--wb-card-line);
+  border-radius: var(--wb-card-radius);
+  padding: 14px 16px;
+  box-shadow: none;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.eff-stat-clk,
+.eff-card-clk {
+  cursor: pointer;
+}
+.eff-stat-clk:hover,
+.eff-card-clk:hover {
+  background: var(--hover-row);
+}
+.eff-stat-v {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  color: var(--t);
+}
+.eff-stat-v.eff-stat-net {
+  font-size: 16px;
+}
+.eff-stat-k {
+  font-size: 12px;
+  color: var(--wb-subtle);
+  line-height: 1.55;
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.eff-chart-sec {
+  background: var(--c);
+  border: 1px solid var(--wb-card-line);
+  border-radius: var(--wb-card-radius);
+  padding: 12px 14px;
+  box-shadow: none;
+  margin-bottom: 14px;
+}
+.eff-chart-head {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--t);
+  margin-bottom: 10px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.eff-chart-head .eff-cnt {
+  font-size: 14px;
+  color: var(--wb-subtle);
+}
+.eff-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.eff-card-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t2);
+  letter-spacing: 0.3px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.eff-card-body {
+  font-size: 13px;
+  color: var(--t2);
+  line-height: 1.6;
+}
+.eff-deliv-v {
+  margin-top: 10px;
 }
 .eff-card {
   background: var(--c);
@@ -5862,7 +6581,7 @@ onBeforeUnmount(function () {
 .eff-cnt {
   font-weight: 400;
   color: var(--t3);
-  font-size: 10px;
+  font-size: 13px;
 }
 .eff-big {
   font-size: 26px;
@@ -5870,12 +6589,6 @@ onBeforeUnmount(function () {
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
   color: var(--t);
-}
-.eff-unit {
-  font-size: 13px;
-  font-weight: 600;
-  margin-left: 2px;
-  color: var(--t2);
 }
 .eff-pair {
   display: flex;
@@ -5894,17 +6607,17 @@ onBeforeUnmount(function () {
   color: var(--t);
 }
 .eff-cell .eff-l {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--t3);
 }
 .eff-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t2);
   line-height: 1.5;
   margin-top: 4px;
 }
 .eff-foot {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--t3);
   line-height: 1.5;
   margin-top: auto;
@@ -6249,11 +6962,22 @@ onBeforeUnmount(function () {
   outline: none;
 }
 @media (max-width: 1100px) {
-  .eff-grid {
+  .eff-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .eff-cards {
     grid-template-columns: 1fr;
   }
-  .eff-card.wide {
-    grid-column: auto;
+}
+@media (max-width: 640px) {
+  .eff-stats {
+    grid-template-columns: 1fr;
+  }
+  .eff-stat {
+    padding: 12px 14px;
+  }
+  .eff-stat-v {
+    font-size: 19px;
   }
 }
 </style>
@@ -6275,7 +6999,6 @@ onBeforeUnmount(function () {
 .obv-devbadge { margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px;
   border: 1px solid var(--b); color: var(--t3); }
 .obv-tokhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.obv-outcome { border-radius: 999px; padding: 1px 8px; font-size: 11px; }
 </style>
 
 <style>

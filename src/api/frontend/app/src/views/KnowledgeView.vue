@@ -33,9 +33,6 @@
                 👤
               </div>
             </div>
-            <button type="button" class="stat-card" @click="showUnlinked">
-              <span class="stat-info"><span class="stat-num">{{ stats.unlinked }}</span><span class="stat-label">{{ t('stats_unlinked') }}</span></span>
-            </button>
           </div>
 
           <!-- Tab 栏 -->
@@ -63,34 +60,33 @@
             </button>
           </div>
 
-          <div class="apple-card wb-knowledge-table">
-            <!-- 筛选器 -->
-            <div class="filter-bar">
-              <h2>{{ t('workbench_columns.list') }}</h2>
-              <select v-if="activeTab === 'user'" v-model="filter.refStatus" class="kb-select">
-                <option value="">{{ t('filter_ref_all') }}</option>
-                <option value="linked">{{ t('filter_ref_linked') }}</option>
-                <option value="unlinked">{{ t('filter_ref_unlinked') }}</option>
-              </select>
-              <input
-                v-model="filter.query"
-                :placeholder="t('search_placeholder')"
-                class="kb-input"
-                @keyup.enter="loadList"
-              />
-              <button class="bt bt-o bt-s" @click="loadList">{{ t('search_btn') }}</button>
-              <button
-                class="bt bt-s"
-                :class="filter.sortLatest ? 'bt-p' : 'bt-o'"
-                @click="toggleSortLatest"
-              >
-                {{ t('latest') }}
-              </button>
-              <button v-if="activeTab === 'user'" class="bt bt-p bt-s" @click="openEntryModal">
-                {{ t('entry_create') }}
-              </button>
-            </div>
+          <!-- 筛选器（独立工具栏，表格上方） -->
+          <div class="filter-bar">
+            <select v-if="activeTab === 'user'" v-model="filter.refStatus" class="kb-select">
+              <option value="">{{ t('filter_ref_all') }}</option>
+              <option value="linked">{{ t('filter_ref_linked') }}</option>
+              <option value="unlinked">{{ t('filter_ref_unlinked') }}</option>
+            </select>
+            <input
+              v-model="filter.query"
+              :placeholder="t('search_placeholder')"
+              class="kb-input"
+              @keyup.enter="loadList"
+            />
+            <button class="bt bt-o bt-s" @click="loadList">{{ t('search_btn') }}</button>
+            <button
+              class="bt bt-s"
+              :class="filter.sortLatest ? 'bt-p' : 'bt-o'"
+              @click="toggleSortLatest"
+            >
+              {{ t('latest') }}
+            </button>
+            <button v-if="activeTab === 'user'" class="bt bt-p bt-s" @click="openEntryModal">
+              {{ t('entry_create') }}
+            </button>
+          </div>
 
+          <div class="apple-card wb-knowledge-table">
             <div v-if="loading" class="kb-loading-overlay">
               <div class="kb-spinner"></div>
               <span style="font-size: 12px; color: var(--t3); margin-top: 8px">{{
@@ -127,30 +123,78 @@
                 </tbody>
               </table>
             </div>
-            <!-- 分页器 -->
-            <div class="kb-pager">
-              <button class="kb-page-btn" :disabled="page <= 1" @click="changePage(page - 1)">
-                ‹
-              </button>
-              <span class="kb-pager-sum">{{ page }} / {{ totalPages }} ({{ total }})</span>
+          </div>
+          <!-- 分页器（表格下方） -->
+          <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+              <div class="tiny-pager__group tiny-pager__pull-left">
+                <div class="tiny-pager__total">
+                  <span>总条数：</span>
+                  <span class="tiny-pager__total-num">{{ total }}</span>
+                </div>
+              </div>
+              <div class="tiny-pager__group tiny-pager__sizes">
+                <select
+                  v-model.number="pageSize"
+                  class="tiny-pager__size-select"
+                  aria-label="每页显示条数"
+                  @change="changePage(1)"
+                >
+                  <option :value="10">10</option>
+                  <option :value="20">20</option>
+                  <option :value="50">50</option>
+                  <option :value="100">100</option>
+                </select>
+              </div>
               <button
-                class="kb-page-btn"
+                type="button"
+                class="tiny-pager__btn-prev"
+                title="上一页"
+                aria-label="上一页"
+                :disabled="page <= 1"
+                @click="changePage(page - 1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <ul class="tiny-pager__pages">
+                  <li
+                    v-for="n in pageButtons"
+                    :key="n"
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': n === page, 'is-ellipsis': n === '...' }"
+                    :aria-current="n === page ? 'page' : undefined"
+                    @click="n !== '...' && changePage(n)"
+                  >
+                    {{ n }}
+                  </li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-next"
+                title="下一页"
+                aria-label="下一页"
                 :disabled="page >= totalPages"
                 @click="changePage(page + 1)"
               >
-                ›
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
               </button>
-              <select
-                v-model.number="pageSize"
-                class="kb-select"
-                style="width: auto"
-                @change="changePage(1)"
-              >
-                <option :value="20">20/页</option>
-                <option :value="50">50/页</option>
-              </select>
+              <div class="tiny-pager__group">
+                <div class="tiny-pager__goto">
+                  <span class="tiny-pager__goto-text">跳至</span>
+                  <input
+                    v-model="gotoDraft"
+                    type="text"
+                    inputmode="numeric"
+                    aria-label="跳至页码"
+                    @change="applyGoto"
+                    @keydown.enter.prevent="applyGoto"
+                  />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                </div>
+              </div>
             </div>
-          </div>
         </template>
       </template>
 
@@ -677,7 +721,7 @@ const contentLimitBytes = ref(5242880) // Issue #372: backend stats provides rea
 const contentLimitDisplay = ref('5MB')
 const activeTab = ref('system')
 const page = ref(1)
-const pageSize = ref(20)
+const pageSize = ref(10)
 const total = ref(0)
 const detail = ref(null)
 const agentTypes = AGENT_TYPES
@@ -702,6 +746,26 @@ function currentRepo() {
 }
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+
+// 页码窗口与 Loop 列表一致：多页保留首尾页，中间页码超出时折成省略号；单页也显示第 1 页。
+const pageButtons = computed(() => {
+  const pages = totalPages.value
+  if (pages <= 1) return [1]
+  let start = Math.max(1, page.value - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) {
+    out.push(1)
+    if (start > 2) out.push('...')
+  }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) {
+    if (end < pages - 1) out.push('...')
+    out.push(pages)
+  }
+  return out
+})
 
 const filteredList = computed(() => {
   let result = list.value
@@ -792,13 +856,9 @@ async function loadStats() {
   }
 }
 
-function showUnlinked() {
-  switchTab('user', 'unlinked')
-}
-
-function switchTab(tab, refStatus = '') {
+function switchTab(tab) {
   activeTab.value = tab
-  filter.refStatus = refStatus
+  filter.refStatus = ''
   page.value = 1
   loadList()
 }
@@ -810,6 +870,13 @@ function toggleSortLatest() {
 function changePage(p) {
   page.value = p
   loadList()
+}
+const gotoDraft = ref('')
+function applyGoto() {
+  const n = parseInt(gotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  changePage(Math.min(Math.max(1, n), totalPages.value))
+  gotoDraft.value = ''
 }
 
 function sourceLabel(s) {
@@ -1468,5 +1535,310 @@ defineExpose({ viewContent, quickEdit })
 .kv-footer-btns {
   display: flex;
   gap: 8px;
+}
+/* 正文是 markdown 渲染后的 HTML：换行由块级标签承担，容器保留源码换行只会撑出空行；列表编号依赖左内边距，重置后必须补回。 */
+.kb-detail-content {
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: normal;
+  color: var(--t);
+}
+.kb-detail-content > :deep(*:first-child) {
+  margin-top: 0;
+}
+.kb-detail-content :deep(h1),
+.kb-detail-content :deep(h2),
+.kb-detail-content :deep(h3),
+.kb-detail-content :deep(h4) {
+  margin: 20px 0 8px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--t);
+}
+.kb-detail-content :deep(h1) {
+  font-size: 19px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+}
+.kb-detail-content :deep(h2) {
+  font-size: 16px;
+  padding-left: 10px;
+  border-left: 3px solid var(--a);
+}
+.kb-detail-content :deep(h3) {
+  font-size: 14px;
+}
+.kb-detail-content :deep(h4) {
+  font-size: 13.5px;
+}
+.kb-detail-content :deep(p) {
+  margin: 8px 0;
+}
+.kb-detail-content :deep(ul),
+.kb-detail-content :deep(ol) {
+  margin: 8px 0;
+  padding-left: 22px;
+}
+.kb-detail-content :deep(li) {
+  margin: 3px 0;
+}
+.kb-detail-content :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--chip-bg, rgba(0, 0, 0, 0.05));
+  color: var(--a);
+  word-break: break-word;
+  white-space: normal;
+}
+.kb-detail-content :deep(pre) {
+  margin: 10px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--chip-bg, rgba(0, 0, 0, 0.04));
+  border: 1px solid var(--hairline);
+  overflow-x: auto;
+  line-height: 1.6;
+}
+.kb-detail-content :deep(pre code) {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--t);
+  white-space: pre;
+}
+.kb-detail-content :deep(table) {
+  width: 100%;
+  margin: 10px 0;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.kb-detail-content :deep(th),
+.kb-detail-content :deep(td) {
+  border: 1px solid var(--hairline);
+  padding: 7px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+.kb-detail-content :deep(th) {
+  background: var(--chip-bg, rgba(0, 0, 0, 0.04));
+  font-weight: 600;
+  color: var(--t2);
+}
+.kb-detail-content :deep(blockquote) {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--a);
+  background: rgba(49, 104, 224, 0.06);
+  border-radius: 0 8px 8px 0;
+  color: var(--t2);
+}
+.kb-detail-content :deep(blockquote p) {
+  margin: 4px 0;
+}
+.kb-detail-content :deep(hr) {
+  margin: 16px 0;
+  border: none;
+  border-top: 1px solid var(--hairline);
+}
+.kb-detail-content :deep(a) {
+  color: var(--a);
+  text-decoration: none;
+  border-bottom: 1px dashed var(--a);
+}
+.kb-detail-content :deep(strong) {
+  font-weight: 600;
+}
+.kb-detail-content :deep(img) {
+  max-width: 100%;
+  border-radius: 8px;
+}
+/* 分页器对齐 tiny-pager（参考自动化/需求列表） */
+.tiny-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
+}
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
 }
 </style>

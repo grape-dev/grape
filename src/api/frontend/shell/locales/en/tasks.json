@@ -98,7 +98,15 @@
     "select_task_desc": "Select a requirement from the list to view details."
   },
   "pager": {
-    "summary": "{{total}} items · {{page}}/{{pages}} pages"
+    "nav": "Pagination",
+    "total": "Total: ",
+    "size": "Items per page",
+    "prev": "Previous page",
+    "next": "Next page",
+    "page_label": "Page {{page}}",
+    "goto": "Go to",
+    "goto_page": "Go to page",
+    "unit": "page"
   },
   "sort": {
     "order": "Time",

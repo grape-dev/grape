@@ -1,5 +1,6 @@
 <template>
-  <div class="pm">
+  <!-- 市场页挂 .sm：复用 Loop / 技能市场在 workbench-views.css 里的市场版式 -->
+  <div :class="['pm', { sm: !detailOpen, 'pm--detail': detailOpen }]">
 <template v-if="detailOpen">
 <div class="pm-detail-page">
       <button class="skd-back pm-detail-back" @click="closeDetail">← {{ td('close') }}</button>
@@ -7,15 +8,20 @@
             <div v-if="detailLoading" class="pm__loading">{{ tp('loading') }}</div>
             <div v-else-if="!detail" class="pm__loading">—</div>
             <div v-else class="det">
-        <div class="det-head">
-          <span class="det-ico">🧩</span>
-          <h1 class="det-name">{{ detail.display_name || detail.name }}</h1>
-          <span :class="['tg', scopeTagClass(detail)]" style="font-size: 10px">{{
-            scopeLabel(detail.scope)
-          }}</span>
-          <span v-if="detail.certified" class="tg pm__cert-tag" :title="tp('certified_short')">{{
-            tp('certified_short')
-          }}</span>
+        <div class="det-hero">
+          <div class="det-head">
+            <span class="det-ico">🧩</span>
+            <div class="det-title">
+              <div class="det-name-row">
+                <h1 class="det-name">{{ detail.display_name || detail.name }}</h1>
+                <span :class="['tg', scopeTagClass(detail)]">{{ scopeLabel(detail.scope) }}</span>
+                <span v-if="detail.certified" class="tg pm__cert-tag" :title="tp('certified_short')">{{
+                  tp('certified_short')
+                }}</span>
+              </div>
+              <p class="det-sum">{{ detail.description || '' }}</p>
+            </div>
+          </div>
           <div class="det-actions">
             <span
               :class="['det-like', { liked: detail.liked_by_me }]"
@@ -49,7 +55,6 @@
             </button>
           </div>
         </div>
-        <p class="det-sum">{{ detail.description || '' }}</p>
         <div class="info-grid">
           <div class="info-cell">
             <div class="il">{{ td('author') }}</div>
@@ -327,15 +332,9 @@
 <template v-if="!detailOpen">
     <div class="sm__top pm-top">
       <div class="seg-bar sm__seg">
-        <a @click="G.app.nav('scene-market')">🏪 {{ tp('scenes_tab') }}</a>
-        <a @click="G.app.nav('skills')">⚙ {{ tp('skills_tab') }}</a>
-        <a class="ac">🧩 {{ tp('plugins_tab') }}</a>
-      </div>
-      <div class="sm__intro">
-        <div class="sm__intro-line">
-          <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
-          {{ tp('market_intro_plugin') }}
-        </div>
+        <a @click="G.app.nav('scene-market')">{{ tp('scenes_tab') }}</a>
+        <a @click="G.app.nav('skills')">{{ tp('skills_tab') }}</a>
+        <a class="ac">{{ tp('plugins_tab') }}</a>
       </div>
     </div>
     <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
@@ -389,39 +388,27 @@
       </div>
     </div>
 
-    <!-- 全部插件（列表头与技能/场景同构：标准 cd-h 卡片头 + 工具行） -->
-    <div class="apple-card">
-      <div class="cd-h">
-        <h2>
-          {{ tp('all_plugins') }}
-          <span class="pm__count">{{ total }}</span>
-        </h2>
-      </div>
-      <div class="cd-h apple-search pm__search">
-        <div class="pm__tools">
-          <button
-            :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
-            @click="setSort('latest')"
-          >
-            {{ tp('sort_latest') }}
-          </button>
-          <button
-            :class="['bt bt-s', sort === 'hot' ? 'bt-tg' : 'bt-o']"
-            @click="setSort('hot')"
-          >
-            {{ tp('sort_hot') }}
-          </button>
-          <input
-            v-model="qDraft"
-            class="pm__q"
-            :placeholder="tp('search_placeholder')"
-            @input="onSearchInput"
-            @keyup.enter="doSearch"
-          />
-          <button class="bt bt-o bt-s" @click="doSearch">{{ tp('find_plugin') }}</button>
-          <button class="bt bt-o bt-s" @click="resetFilters">{{ tp('reset_filters') }}</button>
+    <!-- 全部插件 -->
+    <section class="wb-market-section">
+      <div class="sec-title">
+        {{ tp('all_plugins') }}
+        <span class="actions">
+          <span class="sk-count">{{ total }}</span>
+          <span class="seg sm sk-sortseg">
+            <button
+              type="button"
+              :class="{ on: sort === 'latest' }"
+              @click="setSort('latest')"
+            >
+              {{ tp('sort_latest') }}
+            </button>
+            <button type="button" :class="{ on: sort === 'hot' }" @click="setSort('hot')">
+              {{ tp('sort_hot') }}
+            </button>
+          </span>
           <button
             v-if="tab !== 'official'"
+            type="button"
             class="bt bt-p bt-s pm__upload-btn"
             @click="openUpload"
           >
@@ -430,144 +417,209 @@
           <!-- Issue #5518：「上传」旁的无代码创建向导（OpenAPI URL / MCP 地址 / 现有 Skill） -->
           <button
             v-if="tab !== 'official'"
+            type="button"
             class="bt bt-o bt-s pm__create-btn"
             @click="openWizard"
           >
             {{ tp('create_plugin') }}
           </button>
+        </span>
+      </div>
+
+      <div class="sk-toolbar">
+        <input
+          v-model="qDraft"
+          class="sk-q"
+          :placeholder="tp('search_placeholder')"
+          @input="onSearchInput"
+          @keyup.enter="doSearch"
+        />
+        <button type="button" class="bt bt-o bt-s" @click="resetFilters">
+          {{ tp('reset_filters') }}
+        </button>
+        <button type="button" class="bt bt-p bt-s" @click="doSearch">
+          {{ tp('find_plugin') }}
+        </button>
+      </div>
+
+      <div class="sm__axis">
+        <button
+          type="button"
+          :class="['sm__pill', { ac: activeTagId === '' }]"
+          @click="switchTag('')"
+        >
+          {{ tp('all_categories') }}
+        </button>
+        <button
+          v-for="c in categories"
+          :key="c.id"
+          type="button"
+          :class="['sm__pill', { ac: activeTagId === String(c.id) }]"
+          @click="switchTag(String(c.id))"
+        >
+          {{ c.name }}
+        </button>
+      </div>
+
+      <div class="sm__gridwrap">
+        <!-- repo 无当前仓库提示 -->
+        <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
+          {{ tp('no_repo_selected') }}
         </div>
-      </div>
-
-      <!-- repo 无当前仓库提示 -->
-      <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
-        {{ tp('no_repo_selected') }}
-      </div>
-
-      <!-- 左右分栏：分类筛选 + 右侧内容 -->
-      <div v-else class="pm__cols">
-        <div class="pm__main">
-          <div class="pm__tags">
-            <a
-              :class="['skill-tag-filter', { ac: activeTagId === '' }]"
-              href="javascript:void(0)"
-              :style="tagStyle(activeTagId === '')"
-              @click="switchTag('')"
-              >{{ tp('all_categories') }}</a
-            >
-            <a
-              v-for="c in categories"
-              :key="c.id"
-              :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
-              href="javascript:void(0)"
-              :style="tagStyle(activeTagId === String(c.id))"
-              @click="switchTag(String(c.id))"
-            >
-              <span v-if="c.icon" class="pm__tag-ic">{{ c.icon }}</span
-              >{{ c.name }}
-            </a>
+        <template v-else>
+          <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+          <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
+          <div v-else-if="searchMode" class="rgrid">
+            <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
+              <div class="rh">
+                <span class="feat-ic pm-feat-ic">🧩</span>
+                <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
+              </div>
+              <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
+                {{ p.description || '' }}
+              </div>
+              <div v-if="p.match_reason" class="ro pm__matchreason"
+                >🎯 {{ tp('search_match') }}：{{ p.match_reason }}</div
+              >
+              <div class="ro">v{{ p.version || '—' }} · {{ p.author || tp('author_unknown') }}</div>
+              <div class="rf">
+                <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
+                  {{ tp('view') }}
+                </button>
+              </div>
+            </div>
           </div>
-          <div class="pm__gridwrap">
-            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
-            <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
-            <div v-else-if="searchMode" class="rgrid">
-              <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
-                <div class="rh">
-                  <span class="feat-ic pm-feat-ic">🧩</span>
-                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
-                </div>
-                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
-                  {{ p.description || '' }}
-                </div>
-                <div v-if="p.match_reason" class="ro pm__matchreason"
-                  >🎯 {{ tp('search_match') }}：{{ p.match_reason }}</div
-                >
-                <div class="ro">v{{ p.version || '—' }} · {{ p.author || tp('author_unknown') }}</div>
-                <div class="rf">
-                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
-                    {{ tp('view') }}
-                  </button>
-                </div>
+          <div v-else-if="!plugins.length" class="ts t3 pm__empty">
+            {{ tp('no_plugins') }}
+          </div>
+          <div v-else class="rgrid">
+            <div
+              v-for="p in plugins"
+              :key="p.id"
+              class="rc"
+              :style="{ '--fg1': pmGradient(p).g1, '--fg2': pmGradient(p).g2 }"
+              @click="openDetail(p.id)"
+            >
+              <div class="rh">
+                <span class="feat-ic pm-feat-ic">🧩</span>
+                <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
+                  scopeLabel(p.scope)
+                }}</span>
+                <span v-if="p.category_name" class="tg pm__cat-tag">{{
+                  p.category_name
+                }}</span>
+                <span v-if="p.certified" class="tg pm__cert-tag" title="official">✓</span>
+                <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
+              </div>
+              <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
+                {{ p.description || '' }}
+              </div>
+              <div class="ro">
+                v{{ p.version || '—' }} · {{ p.author || tp('author_unknown')
+                }}<template v-if="p.updated_at"> · {{ p.updated_at }}</template>
+              </div>
+              <div v-if="p.usage_count > 0" class="ro">
+                {{ p.usage_count }} {{ tp('scenes_in_use') }}
+              </div>
+              <div class="rf">
+                <span class="s pm__like" @click.stop="onLike(p)">
+                  {{ p.liked_by_me ? '❤️' : '🤍' }} {{ p.like_count || 0 }}
+                </span>
+                <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
+                  {{ tp('view') }}
+                </button>
               </div>
             </div>
-            <div v-else-if="!plugins.length" class="ts t3 pm__empty">
-              {{ tp('no_plugins') }}
-            </div>
-            <div v-else class="rgrid">
-              <div
-                v-for="p in plugins"
-                :key="p.id"
-                class="rc"
-                :style="{ '--fg1': pmGradient(p).g1, '--fg2': pmGradient(p).g2 }"
-                @click="openDetail(p.id)"
-              >
-                <div class="rh">
-                  <span class="feat-ic pm-feat-ic">🧩</span>
-                  <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
-                    scopeLabel(p.scope)
-                  }}</span>
-                  <span v-if="p.category_name" class="tg pm__cat-tag">{{
-                    p.category_name
-                  }}</span>
-                  <span v-if="p.certified" class="tg pm__cert-tag" title="official">✓</span>
-                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
-                </div>
-                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
-                  {{ p.description || '' }}
-                </div>
-                <div class="ro">
-                  v{{ p.version || '—' }} · {{ p.author || tp('author_unknown')
-                  }}<template v-if="p.updated_at"> · {{ p.updated_at }}</template>
-                </div>
-                <div v-if="p.usage_count > 0" class="ro">
-                  {{ p.usage_count }} {{ tp('scenes_in_use') }}
-                </div>
-                <div class="rf">
-                  <span class="s pm__like" @click.stop="onLike(p)">
-                    {{ p.liked_by_me ? '❤️' : '🤍' }} {{ p.like_count || 0 }}
-                  </span>
-                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
-                    {{ tp('view') }}
-                  </button>
-                </div>
+          </div>
+          <!-- 分页器（TinyVUE Pager 外观，搜索态不 paginate，隐藏） -->
+          <div
+            v-if="!searchMode && !listLoading && plugins.length"
+            class="tiny-pager tiny-pager__number"
+            role="navigation"
+            :aria-label="tp('pager_nav')"
+          >
+            <div class="tiny-pager__group tiny-pager__pull-left">
+              <div class="tiny-pager__total">
+                <span>{{ tp('pager_total') }}</span
+                ><span class="tiny-pager__total-num">{{ total }}</span>
               </div>
             </div>
-            <!-- 分页器（搜索态不 paginate，隐藏） -->
-            <div v-if="!searchMode" class="pm__pager">
-              <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
-                ‹
-              </button>
-              <span class="pm__pginfo"
-                >{{ page }} / {{ totalPages }} ({{ total
-                }}{{ tp('items_count_suffix') }})</span
-              >
-              <button
-                class="bt bt-o bt-s"
-                :disabled="page >= totalPages"
-                @click="goPage(page + 1)"
-              >
-                ›
-              </button>
+            <div class="tiny-pager__group tiny-pager__sizes">
               <select
                 :value="pageSize"
-                class="pm__pgsize"
+                class="tiny-pager__size-select"
+                :aria-label="tp('pager_size')"
+                :title="tp('pager_size')"
                 @change="setPageSize($event.target.value)"
               >
-                <option value="20">20{{ tp('per_page_suffix') }}</option>
-                <option value="50">50{{ tp('per_page_suffix') }}</option>
-                <option value="100">100{{ tp('per_page_suffix') }}</option>
+                <option v-for="n in [12, 24, 48]" :key="n" :value="n">{{ n }}</option>
               </select>
             </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-prev"
+              :title="tp('pager_prev')"
+              :aria-label="tp('pager_prev')"
+              :disabled="page <= 1"
+              @click="goPage(page - 1)"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+            </button>
+            <div class="tiny-pager__group">
+              <ul class="tiny-pager__pages">
+                <li
+                  v-for="(n, i) in pageButtons"
+                  :key="'pg-' + i + '-' + n"
+                  :role="n === '…' ? undefined : 'button'"
+                  :tabindex="n === '…' ? undefined : 0"
+                  :class="{ 'is-active': n === page, 'is-ellipsis': n === '…' }"
+                  :aria-hidden="n === '…' ? 'true' : undefined"
+                  :aria-current="n === page ? 'page' : undefined"
+                  :aria-label="n === '…' ? undefined : tp('pager_page_label', { page: n })"
+                  @click="n !== '…' && goPage(n)"
+                  @keydown.enter.prevent="n !== '…' && goPage(n)"
+                >
+                  {{ n }}
+                </li>
+              </ul>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-next"
+              :title="tp('pager_next')"
+              :aria-label="tp('pager_next')"
+              :disabled="page >= totalPages"
+              @click="goPage(page + 1)"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+            </button>
+            <div class="tiny-pager__group">
+              <div class="tiny-pager__goto">
+                <span class="tiny-pager__goto-text">{{ tp('pager_goto') }}</span>
+                <input
+                  :value="page"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="tp('pager_goto_page')"
+                  @change="applyGoto($event.target.value, $event.target)"
+                  @keydown.enter.prevent="applyGoto($event.target.value, $event.target)"
+                />
+                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                  tp('pager_unit')
+                }}</span>
+              </div>
+            </div>
           </div>
-        </div>
+        </template>
       </div>
-    </div>
+    </section>
 
     <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
 <!-- 插件详情：与技能同构的整页布局 -->
 
     <!-- ═══ 上传插件弹窗（L0 门禁先行 + 结构化错误清单）═══ -->
     <AGModal :open="showUpload" :title="tp('upload.title')" @close="showUpload = false">
-      <div class="pm__form">
+      <div class="pm__form pm-upload-modal pm-dialog-form">
         <div class="srow pm__srow">
           <label>{{ tp('upload.scope_label') }}</label>
           <AGSelect
@@ -668,7 +720,7 @@
 
     <!-- ═══ 创建插件向导（Issue #5518：源 → 生成包 → 预览编辑 → 校验上架）═══ -->
     <AGModal :open="showWizard" :title="tp('wizard.title')" @close="closeWizard">
-      <div class="pm__form pm__wizard">
+      <div class="pm__form pm__wizard pm-wizard-modal pm-dialog-form">
         <div class="pm__wsteps">
           <span :class="['pm__wstep', wizardStep === 1 ? 'is-on' : '']">
             1 {{ tp('wizard.step_source') }}
@@ -889,6 +941,15 @@ const KEY_DEFAULTS = {
   scenes_in_use: '场景在用',
   items_count_suffix: '条',
   per_page_suffix: '/页',
+  pager_nav: '分页',
+  pager_total: '总条数：',
+  pager_size: '每页显示条数',
+  pager_prev: '上一页',
+  pager_next: '下一页',
+  pager_page_label: '第 {{page}} 页',
+  pager_goto: '跳至',
+  pager_goto_page: '跳至页码',
+  pager_unit: '页',
   like_failed: '操作失败',
   install: '安装',
   install_title: '安装插件',
@@ -1031,7 +1092,7 @@ const KEY_DEFAULTS = {
 
 // 详情/表格硬编码文案（plugins.detail.* 走 I18N，缺失回退中文）
 const D = {
-  close: '关闭',
+  close: '返回',
   load_failed: '加载失败',
   author: '作者',
   version: '版本',
@@ -1057,7 +1118,7 @@ const sort = ref('latest')
 const qDraft = ref('')
 const q = ref('')
 const page = ref(1)
-const pageSize = ref(20)
+const pageSize = ref(12)
 const total = ref(0)
 const plugins = ref([])
 const categories = ref([])
@@ -1065,6 +1126,31 @@ const activeTagId = ref('')
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+// 页码序列：首末固定 + 当前页前后各一页，其余折叠为省略号（与原型 pgNums / TinyVUE 一致）
+const pageButtons = computed(function () {
+  const pages = totalPages.value
+  if (pages <= 7) {
+    const all = []
+    for (let i = 1; i <= pages; i++) all.push(i)
+    return all
+  }
+  const cur = page.value
+  const set = new Set([1, pages, cur - 1, cur, cur + 1].filter(function (n) {
+    return n >= 1 && n <= pages
+  }))
+  const out = []
+  let prev = 0
+  Array.from(set)
+    .sort(function (a, b) {
+      return a - b
+    })
+    .forEach(function (n) {
+      if (prev && n - prev > 1) out.push('…')
+      out.push(n)
+      prev = n
+    })
+  return out
+})
 
 // 搜索态（P3-2：GET /api/plugins/search 全局命中；空 q/空结果/异常回落列表接口）
 const searchMode = ref(false)
@@ -1209,9 +1295,18 @@ function goPage(p) {
   loadPlugins()
 }
 function setPageSize(v) {
-  pageSize.value = parseInt(v, 10)
+  pageSize.value = parseInt(v, 10) || 12
   page.value = 1
   loadPlugins()
+}
+// 跳页输入：非数字回落到当前页码，越界夹到首末页
+function applyGoto(raw, el) {
+  const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
+  if (!isNaN(n)) {
+    const target = Math.min(Math.max(1, n), totalPages.value)
+    if (target !== page.value) goPage(target)
+  }
+  if (el) el.value = String(page.value)
 }
 
 function tagStyle(on) {
@@ -2389,29 +2484,10 @@ onBeforeUnmount(function () {
 
 
 .pm-top {
-  margin-bottom: 20px;
-  background: var(--c);
-  border: 1px solid var(--hairline);
-  border-radius: 18px;
-  padding: 24px;
-  text-align: center;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  margin-bottom: 16px;
 }
 .pm-top .sm__seg {
   margin-top: 0;
-}
-.pm-top .sm__intro {
-  padding: 14px 0 0;
-  font-size: 11px;
-  color: var(--t3);
-  line-height: 1.6;
-}
-.pm-top .sm__intro-b {
-  color: var(--a);
-  font-weight: 600;
-}
-.pm-top .sm__intro-line {
-  padding: 2px 0;
 }
 
 .pm {
@@ -2419,14 +2495,14 @@ onBeforeUnmount(function () {
 }
 
 .pm-scope-subtab {
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 .pm__seg {
   margin-top: 0;
 }
 .pm__subtab {
   text-align: left;
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 .pm__search {
   justify-content: space-between;
@@ -2586,29 +2662,201 @@ onBeforeUnmount(function () {
   margin-right: 3px;
 }
 .pm__empty {
-  padding: 20px;
+  margin: 0;
+  padding: 36px 16px;
+  border: 1px dashed var(--wb-field-line, #d2d2d7);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--wb-muted, #6e6e73);
+  font-size: 13px;
   text-align: center;
 }
-.pm__pager {
+/* 分页器（TinyVUE Pager 外观，与技能市场一致） */
+.tiny-pager {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 12px;
-  margin-top: 16px;
-  padding: 12px 0;
+  flex-wrap: wrap;
+  padding: 12px 0 0;
+  font-size: 14px;
+  color: var(--wb-ink, #1d1d1f);
+  row-gap: 8px;
 }
-.pm__pginfo {
-  font-size: 12px;
-  color: var(--t2);
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
 }
-.pm__pgsize {
-  padding: 4px 8px;
-  border: 1px solid var(--b);
-  border-radius: var(--rd);
-  font-size: 11px;
-  background: var(--c);
-  color: var(--t);
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: var(--wb-ink, #1d1d1f);
   outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: var(--wb-ink, #1d1d1f);
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: var(--wb-ink, #1d1d1f);
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: var(--wb-ink, #1d1d1f);
+  box-shadow: none;
 }
 .pm__cat-tag {
   font-size: 9px;
@@ -2868,6 +3116,253 @@ onBeforeUnmount(function () {
   flex-direction: column;
   gap: 10px;
 }
+/* 上传插件弹窗对齐工作台弹窗规范（原型 .modal / .field）：垂直字段、12/600 标签、38px 控件 */
+.pm__form.pm-dialog-form {
+  gap: 14px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+}
+.pm__form.pm-dialog-form .pm__srow {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  margin: 0;
+}
+.pm__form.pm-dialog-form .pm__srow > label {
+  width: auto;
+  min-width: 0;
+  font-size: 12px !important;
+  font-weight: 600;
+  color: var(--wb-muted, #6e6e73);
+  text-align: left;
+}
+.pm__form.pm-dialog-form .pm__srow > span {
+  font-size: 13px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm__form.pm-dialog-form .pm__f1 {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
+.pm__form.pm-dialog-form .pm__file-fld {
+  gap: 5px;
+  margin-bottom: 0;
+}
+.pm__form.pm-dialog-form .pm__file-fld > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm__form.pm-dialog-form .pm__file {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm__form.pm-dialog-form .pm__file::file-selector-button {
+  height: 32px;
+  margin-right: 10px;
+  padding: 0 16px;
+  border: 1px solid var(--wb-btn-line, var(--wb-line, #ececee));
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.pm__form.pm-dialog-form .pm__file::file-selector-button:hover {
+  background: var(--wb-hover, #ececee);
+}
+.pm__form.pm-dialog-form .pm__srcinput {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 38px;
+  padding: 9px 11px !important;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px !important;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.pm__form.pm-dialog-form .pm__srcinput::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+.pm__form.pm-dialog-form .pm__srcinput:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.pm__form.pm-dialog-form .pm__upload-prog {
+  margin-bottom: 0;
+}
+.pm__form.pm-dialog-form .pm__upload-txt {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm__form.pm-dialog-form .pm__upload-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--wb-hover, #ececee);
+}
+.pm__form.pm-dialog-form .pm__upload-bar > div {
+  border-radius: 999px;
+  background: var(--wb-ink, #1d1d1f);
+}
+.pm__form.pm-dialog-form .pm__l0err {
+  padding: 10px 12px;
+  border: 1px solid #f3c2c0;
+  border-radius: 8px;
+  background: #fdf1f1;
+}
+.pm__form.pm-dialog-form .pm__l0err-title {
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #c53030;
+}
+.pm__form.pm-dialog-form .pm__l0err-item {
+  padding: 8px 10px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  font-size: 12px;
+}
+.pm__form.pm-dialog-form .pm__l0reason {
+  color: var(--wb-ink, #1d1d1f);
+  line-height: 1.55;
+}
+.pm__form.pm-dialog-form .pm__l0code,
+.pm__form.pm-dialog-form .pm__l0path {
+  font-size: 11px;
+}
+.pm__form.pm-dialog-form .pm__l0hint {
+  margin-top: 2px;
+  color: var(--wb-muted, #6e6e73);
+  line-height: 1.5;
+}
+/* 创建插件向导：步骤条、提示、预览清单与文件标签对齐弹窗规范 */
+.pm__form.pm-wizard-modal .pm__wsteps {
+  gap: 8px;
+  margin-bottom: 2px;
+}
+.pm__form.pm-wizard-modal .pm__wstep {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.pm__form.pm-wizard-modal .pm__wstep.is-on {
+  background: var(--wb-ink, #1d1d1f);
+  border-color: transparent;
+  color: var(--c, #fff);
+}
+.pm__form.pm-wizard-modal .pm__wstep-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pm__form.pm-wizard-modal .pm__whint {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+  line-height: 1.55;
+}
+.pm__form.pm-wizard-modal .pm__wsum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  font-size: 13px;
+}
+.pm__form.pm-wizard-modal .pm__wsum-name {
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm__form.pm-wizard-modal .pm__wsum-ver {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm__form.pm-wizard-modal .pm__wsum-cat {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 400;
+}
+.pm__form.pm-wizard-modal .pm__wcmds {
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+}
+.pm__form.pm-wizard-modal .pm__wcmds-title,
+.pm__form.pm-wizard-modal .pm__wfiles-title,
+.pm__form.pm-wizard-modal .pm__wwarn-title {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm__form.pm-wizard-modal .pm__wcmds-list {
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.pm__form.pm-wizard-modal .pm__wcmd {
+  gap: 8px;
+  font-size: 12px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm__form.pm-wizard-modal .pm__wcmd-name {
+  font-size: 12px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm__form.pm-wizard-modal .pm__wcmd-desc {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm__form.pm-wizard-modal .pm__wfiles {
+  gap: 6px;
+  font-size: 12px;
+}
+.pm__form.pm-wizard-modal .pm__wfiles-title {
+  width: 100%;
+  margin-bottom: 0;
+}
+.pm__form.pm-wizard-modal .pm__wfile {
+  padding: 1px 8px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 4px;
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.pm__form.pm-wizard-modal .pm__wwarn {
+  padding: 10px 12px;
+  border: 1px solid #f0dcae;
+  border-radius: 8px;
+  background: #fffbf0;
+}
+.pm__form.pm-wizard-modal .pm__wwarn-item {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+  line-height: 1.55;
+}
 .pm__srow {
   margin-bottom: 0;
 }
@@ -2977,5 +3472,468 @@ onBeforeUnmount(function () {
   color: var(--t2);
   margin-top: 2px;
   line-height: 1.5;
+}
+
+/* ═══ 插件详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、13px 字阶、头部操作栏 ═══ */
+.pm--detail {
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.pm--detail .pm-detail-page {
+  padding: 0 0 48px;
+  background: transparent;
+}
+.pm--detail .pm-detail-inner {
+  max-width: none;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.pm--detail .det {
+  max-width: none;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.pm--detail .pm-detail-inner .det > div:not(.det-head) {
+  margin: 0;
+  padding: 20px 24px;
+  border: 1px solid #e7e7e7;
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+[data-theme-mode="dark"] .pm--detail .pm-detail-inner .det > div:not(.det-head) {
+  border-color: var(--wb-line, #ececee);
+}
+/* 头部卡片：图标 + 名称/标签/摘要；操作栏独立成行左对齐 */
+.pm--detail .det-hero {
+  display: flex;
+  flex-direction: column;
+}
+.pm--detail .pm-detail-inner .det-head {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.pm--detail .det-ico {
+  width: 52px;
+  height: 52px;
+  flex: none;
+  border-radius: 12px;
+  font-size: 24px;
+  box-shadow: none;
+}
+.pm--detail .det-title {
+  flex: 1;
+  min-width: 0;
+}
+.pm--detail .det-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pm--detail .det-name {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.3px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .det-head .tg {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.pm--detail .det-sum {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .det-actions {
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-field-line, #ececee);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#pageContent .pm--detail .det-like {
+  height: 28px !important;
+  padding: 0 8px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--wb-muted, #6e6e73) !important;
+  font-size: 12px !important;
+  font-weight: 400 !important;
+  gap: 4px !important;
+}
+#pageContent .pm--detail .det-like:hover {
+  background: var(--wb-hover, #ececee) !important;
+  border-color: transparent !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+}
+#pageContent .pm--detail .det-like.liked {
+  background: transparent !important;
+  color: #c0392b !important;
+}
+/* 信息网格：整卡 + 浅灰信息块 */
+.pm--detail .info-grid {
+  margin-top: 0;
+  gap: 10px;
+}
+.pm--detail .info-cell {
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+  box-shadow: none;
+}
+.pm--detail .info-cell .il {
+  margin-bottom: 4px;
+  font-size: 11px;
+  letter-spacing: 0;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .info-cell .iv {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--wb-ink, #1d1d1f);
+  word-break: break-all;
+}
+.pm--detail .info-cell .iv.pm__mono {
+  font-size: 12px;
+  font-weight: 400;
+}
+/* 功能分区卡 */
+.pm--detail .fn-label {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.55;
+  letter-spacing: 0;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .pm__cfg-sub {
+  margin-left: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .pm__manifest {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: #3a3a3c;
+  font-size: 11.5px;
+  line-height: 1.6;
+  max-height: 360px;
+}
+.pm--detail .pm__bundle-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .pm__bundle-id {
+  font-size: 11px;
+  color: var(--wb-subtle, #86868b);
+}
+.pm--detail .pm__bundle-src {
+  font-size: 11.5px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .pm__bundle-agent,
+.pm--detail .apple-card .tg {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 400;
+}
+/* 凭据与参数控件：38px 高、8px 圆角、白底细描边、聚焦蓝环 */
+.pm--detail .pm__credrow {
+  gap: 10px;
+  margin: 8px 0;
+}
+.pm--detail .pm__credkey {
+  width: 190px;
+  font-size: 12px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .pm__credinj {
+  font-size: 11px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .pm__credreq {
+  color: #d92d20;
+}
+.pm--detail .pm__credinput,
+.pm--detail .pm__psel {
+  box-sizing: border-box;
+  height: 38px !important;
+  min-height: 38px !important;
+  padding: 0 11px !important;
+  border: 1px solid var(--wb-field-line, #ececee) !important;
+  border-radius: 8px !important;
+  background: var(--c, #fff) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 13px !important;
+  box-shadow: none !important;
+  outline: none;
+}
+.pm--detail .pm__psel {
+  padding: 0 10px !important;
+  max-width: 180px;
+}
+.pm--detail .pm__credinput:focus,
+.pm--detail .pm__psel:focus {
+  border-color: var(--wb-blue, #0071e3) !important;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12) !important;
+}
+.pm--detail .pm__credinput::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+.pm--detail .pm__credkeyin {
+  flex: none;
+  width: 190px;
+  font-family: monospace;
+}
+.pm--detail .pm__credeye,
+.pm--detail .pm__creddel {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--wb-field-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  box-shadow: none;
+}
+.pm--detail .pm__credeye:hover,
+.pm--detail .pm__creddel:hover {
+  border-color: var(--wb-field-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .pm__creddel {
+  color: #d92d20;
+}
+.pm--detail .pm__credok {
+  font-size: 11px;
+  color: #1a7f37;
+}
+.pm--detail .pm__credempty {
+  margin: 4px 0;
+  font-size: 12.5px;
+  color: var(--wb-subtle, #86868b);
+}
+.pm--detail .pm__cfgnote {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--wb-subtle, #86868b);
+}
+.pm--detail .pm__cfg-actions {
+  margin-top: 12px;
+}
+/* 参数表 */
+.pm--detail .pm__ptable th {
+  font-weight: 500;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .pm__ptable td {
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .pm__pdesc {
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.pm--detail .pm__pkey {
+  font-size: 12px;
+}
+.pm--detail .pm__psrc {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-blue, #0071e3) 10%, var(--c, #fff));
+  color: var(--wb-blue, #0071e3);
+  font-size: 11px;
+}
+/* 版本族 */
+.pm--detail .apple-card .cd-h {
+  margin-bottom: 10px;
+}
+.pm--detail .apple-card .cd-h h2 {
+  margin: 0;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.55;
+  color: var(--wb-ink, #1d1d1f);
+}
+.pm--detail .pm__count {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.55;
+}
+.pm--detail .apple-card .tw table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.pm--detail .apple-card .tw th {
+  padding: 8px 12px !important;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+  text-align: left;
+}
+.pm--detail .apple-card .tw td {
+  padding: 10px 12px !important;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px !important;
+}
+.pm--detail .apple-card .tw tr:last-child td {
+  border-bottom: 0;
+}
+</style>
+
+<!-- 上传插件弹窗外壳对齐工作台弹窗规范（原型 .modal / .modal-head / .modal-body / .modal-foot）。
+     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
+     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .pm-upload-modal 标记限定。 -->
+<style>
+body .a-modal:has(.pm-dialog-form) {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c, #fff);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial, "PingFang SC",
+    "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.pm-dialog-form) .a-modal__title {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+body .a-modal:has(.pm-dialog-form) .a-modal__body {
+  padding: 18px 20px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.pm-dialog-form) .a-modal__footer {
+  margin: 0;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+  gap: 8px;
+  background: var(--c, #fff);
+}
+/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
+body .a-modal:has(.pm-dialog-form) .a-btn {
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--wb-btn-line, var(--wb-line, #ececee));
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  box-shadow: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.05s ease;
+}
+body .a-modal:has(.pm-dialog-form) .a-btn--plain:not(:disabled):hover {
+  border-color: var(--wb-btn-line, var(--wb-line, #ececee));
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+body .a-modal:has(.pm-dialog-form) .a-btn--primary {
+  border-color: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  background: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.pm-dialog-form) .a-btn--primary:not(:disabled):hover {
+  border-color: var(--wb-btn-fill-hover, #000);
+  background: var(--wb-btn-fill-hover, #000);
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.pm-dialog-form) .a-btn:not(:disabled):active {
+  transform: scale(0.98);
+}
+body .a-modal:has(.pm-dialog-form) .a-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+body .a-modal:has(.pm-dialog-form) .a-btn:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, 0.45);
+  outline-offset: 1px;
+}
+body .a-modal:has(.pm-dialog-form) .a-select select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 38px;
+  padding: 9px 11px !important;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px !important;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+body .a-modal:has(.pm-dialog-form) .a-select select:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+  outline: none;
 }
 </style>

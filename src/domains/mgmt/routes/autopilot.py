@@ -45,6 +45,44 @@ from src.domains.mgmt.autopilot_state import (
 
 router = APIRouter(prefix="/api/autopilot", tags=["autopilot"])
 
+
+def _mock_autopilot_tasks() -> dict:
+    """临时演示 mock：GRAPE_MOCK=1 时返回模拟自动化任务，不落库。"""
+    items = [
+        {"id": 1, "name": "每日代码质量巡检", "repo_key": "gitcode:grape-local-demo/developer-portal",
+         "agent_type": "issue", "instruction": "每天扫描主分支的代码质量并生成报告",
+         "skill_name": "qa-cli", "cron": "0 9 * * *", "max_retry": 2, "enabled": True,
+         "last_run_at": "2026-12-19 09:00", "next_run_at": "2026-12-20 09:00",
+         "created_at": "2026-12-01 10:00", "updated_at": "2026-12-18 10:00", "work_branch": "main"},
+        {"id": 2, "name": "每周需求周报汇总", "repo_key": "gitcode:grape-local-demo/developer-portal",
+         "agent_type": "issue", "instruction": "每周汇总需求推进情况并发送周报",
+         "skill_name": "sre-cli", "cron": "0 9 * * 1", "max_retry": 1, "enabled": True,
+         "last_run_at": "2026-12-15 09:00", "next_run_at": "2026-12-22 09:00",
+         "created_at": "2026-11-15 10:00", "updated_at": "2026-12-15 10:00", "work_branch": ""},
+        {"id": 3, "name": "依赖升级检查", "repo_key": "gitcode:grape-local-demo/developer-portal",
+         "agent_type": "issue", "instruction": "检查过时依赖并生成升级 PR",
+         "skill_name": "coding-cli", "cron": "0 3 * * 3", "max_retry": 1, "enabled": False,
+         "last_run_at": "", "next_run_at": "", "created_at": "2026-12-10 10:00",
+         "updated_at": "2026-12-10 10:00", "work_branch": "deps/upgrade"},
+    ]
+    return {"tasks": items}
+
+
+def _mock_autopilot_task(task_id: int) -> dict:
+    for t in _mock_autopilot_tasks()["tasks"]:
+        if t["id"] == task_id:
+            out = dict(t)
+            out.setdefault("custom_fields", [])
+            out.setdefault("engine_runtime_ids", [])
+            out.setdefault("engine_runtime_uids", [])
+            out.setdefault("created_by", 0)
+            out.setdefault("dispatch_state", "")
+            out.setdefault("dispatch_state_reason", "")
+            out.setdefault("dispatch_state_at", "")
+            return out
+    raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+
+
 # agent_type 不再由用户选择，内部固定为 'issue'
 _FIXED_AGENT_TYPE = "issue"
 
@@ -479,6 +517,9 @@ def list_tasks(
     enabled: Optional[int] = Query(None, description="按启用状态筛选 (0/1)"),
 ):
     """列出自动化任务（按 repo_key 筛选，校验仓库归属）。"""
+    import os
+    if os.environ.get("GRAPE_MOCK") == "1":
+        return _mock_autopilot_tasks()
     # 如果指定了 repo_key，校验归属
     if repo_key:
         check_repo_access(user, repo_key)
@@ -594,6 +635,9 @@ def list_skill_candidates(
 @router.get("/tasks/{task_id}")
 def get_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """获取单个自动化任务详情。"""
+    import os
+    if os.environ.get("GRAPE_MOCK") == "1":
+        return _mock_autopilot_task(task_id)
     _check_task_access(user, task_id)
     with db_lock:
         c = db.cursor()
@@ -846,6 +890,9 @@ def list_executions(
     Issue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，
     不再裸用 event_seq 反查。
     """
+    import os
+    if os.environ.get("GRAPE_MOCK") == "1":
+        return {"executions": [], "total": 0, "limit": limit, "offset": offset}
     # 如果指定了 task_id，校验归属
     if task_id is not None:
         _check_task_access(user, task_id)
@@ -1188,6 +1235,9 @@ def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_
 @router.get("/tasks/{task_id}/subscription")
 def get_subscription(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """查询当前用户对此任务的订阅状态（详情页按钮渲染用）。"""
+    import os
+    if os.environ.get("GRAPE_MOCK") == "1":
+        return {"subscribed": False}
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
     _check_task_access(user, task_id)

@@ -101,7 +101,7 @@
             <div class="apv-c-act apv-th"></div>
           </div>
           <div
-            v-for="t in filtered"
+            v-for="t in apPagedTasks"
             :key="t.id"
             class="apv-gridrow"
             @click="listLayout === 'cards' && goDetail(t.id)"
@@ -109,10 +109,28 @@
             <div class="apv-c-name apv-cname" @click.stop="goDetail(t.id)">
               <span class="apv-card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
               <span>{{ t.name }}</span>
-              <span v-if="t.work_branch && listLayout === 'cards'" class="apv-wb-chip">🌿 {{ t.work_branch }}</span>
+              <span v-if="t.work_branch && listLayout === 'cards'" class="apv-wb-chip" :title="t.work_branch">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="6.5" cy="5" r="2.3" />
+                  <circle cx="6.5" cy="19" r="2.3" />
+                  <circle cx="17.5" cy="8.5" r="2.3" />
+                  <path d="M6.5 7.3v9.4" />
+                  <path d="M17.5 10.8c0 4-5 4.7-11 4.7" />
+                </svg>
+                <span class="br">{{ t.work_branch }}</span>
+              </span>
             </div>
             <div class="apv-c-wb">
-              <span v-if="t.work_branch" class="apv-wb-chip" :title="t.work_branch">🌿 {{ t.work_branch }}</span>
+              <span v-if="t.work_branch" class="apv-wb-chip" :title="t.work_branch">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="6.5" cy="5" r="2.3" />
+                  <circle cx="6.5" cy="19" r="2.3" />
+                  <circle cx="17.5" cy="8.5" r="2.3" />
+                  <path d="M6.5 7.3v9.4" />
+                  <path d="M17.5 10.8c0 4-5 4.7-11 4.7" />
+                </svg>
+                <span class="br">{{ t.work_branch }}</span>
+              </span>
               <span v-else class="apv-wb-none">—</span>
             </div>
             <div class="apv-c-cron apv-mono"><span class="apv-trig-label">{{ tt('list.trigger_schedule') }}</span><span>{{ t.cron }}</span></div>
@@ -150,6 +168,92 @@
           </div>
           <div v-if="tasks.length === 0" class="apv-gridempty">{{ tt('list.empty_title') }}</div>
         </div>
+        <!-- 卡片 / 表格共用同一客户端分页口径 -->
+        <div
+          v-if="apPagerVisible"
+          class="tiny-pager tiny-pager__number"
+          role="navigation"
+          :aria-label="pt('nav')"
+        >
+          <div class="tiny-pager__group tiny-pager__pull-left">
+            <div class="tiny-pager__total">
+              <span>{{ pt('total') }}</span>
+              <span class="tiny-pager__total-num">{{ apTotal }}</span>
+            </div>
+          </div>
+          <div class="tiny-pager__group tiny-pager__sizes">
+            <select
+              class="tiny-pager__size-select"
+              :value="apPageSize"
+              :aria-label="pt('size')"
+              :title="pt('size')"
+              @change="apOnPageSizeChange"
+            >
+              <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-prev"
+            :title="pt('prev')"
+            :aria-label="pt('prev')"
+            :disabled="apPage <= 1"
+            @click="apPrevPage"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path
+                d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
+              ></path>
+            </svg>
+          </button>
+          <div class="tiny-pager__group">
+            <ul class="tiny-pager__pages">
+              <template v-for="(pn, i) in apPageNums" :key="i">
+                <li v-if="pn === '…'" class="is-ellipsis">…</li>
+                <li
+                  v-else
+                  role="button"
+                  tabindex="0"
+                  :class="{ 'is-active': pn === apPage }"
+                  :aria-label="pt('page_label', { page: pn })"
+                  :aria-current="pn === apPage ? 'page' : undefined"
+                  @click="apGotoPage(pn)"
+                  @keydown.enter.prevent="apGotoPage(pn)"
+                >
+                  {{ pn }}
+                </li>
+              </template>
+            </ul>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-next"
+            :title="pt('next')"
+            :aria-label="pt('next')"
+            :disabled="apPage >= apTotalPages"
+            @click="apNextPage"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path
+                d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
+              ></path>
+            </svg>
+          </button>
+          <div class="tiny-pager__group">
+            <div class="tiny-pager__goto">
+              <span class="tiny-pager__goto-text">{{ pt('goto') }}</span>
+              <input
+                v-model="apGotoDraft"
+                type="text"
+                inputmode="numeric"
+                :aria-label="pt('goto_page')"
+                @change="apApplyGoto"
+                @keydown.enter.prevent="apApplyGoto"
+              />
+              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ pt('unit') }}</span>
+            </div>
+          </div>
+        </div>
       </div>
     </template>
 
@@ -160,7 +264,7 @@
       <div v-else>
         <!-- 标题行 -->
         <div class="apv-dp-head">
-          <button class="bt bt-o bt-s" style="margin-right: auto" @click="G.app.nav('autopilot')">
+          <button class="wb-back-btn" style="margin-right: auto" @click="G.app.nav('autopilot')">
             {{ tt('detail.back') }}
           </button>
           <span class="apv-dp-status">{{
@@ -1009,7 +1113,7 @@
 <script setup>
 import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 
@@ -1080,7 +1184,11 @@ const tasks = ref([])
 const loaded = ref(false)
 const loadError = ref('')
 const scope = ref('all')
-const listLayout = ref('cards')
+// 列表展示形态挂 window：进入详情再返回会重建视图，不挂则表格形态会退回卡片
+const listLayout = ref(G.window._autopilotLayout === 'table' ? 'table' : 'cards')
+watch(listLayout, function (v) {
+  G.window._autopilotLayout = v
+})
 const sortField = ref('name')
 const sortDir = ref('asc')
 const search = ref('')
@@ -1313,6 +1421,104 @@ const filtered = computed(() => {
   })
   return list
 })
+// ═══ 分页（卡片 / 表格共用，客户端切片；每页条数与页码挂 window 与 LOOP 同口径） ═══
+const PAGE_SIZES = [10, 20, 50, 100]
+const PAGER_FALLBACK = {
+  nav: '分页',
+  total: '总条数：',
+  size: '每页显示条数',
+  prev: '上一页',
+  next: '下一页',
+  page_label: '第 {{page}} 页',
+  goto: '跳至',
+  goto_page: '跳至页码',
+  unit: '页',
+}
+// 与需求页 / LOOP 共用 tasks.pager 文案键；语言包缺失时回退中文默认值
+function pt(key, params) {
+  const full = 'tasks.pager.' + key
+  const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
+  if (v && v !== full) return v
+  return String(PAGER_FALLBACK[key] || key).replace(/\{\{(\w+)\}\}/g, function (_, k) {
+    return params && params[k] != null ? params[k] : ''
+  })
+}
+const initialApPageSize = Number(G.window._autopilotPageSize)
+const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : 10)
+const initialApPage = Math.floor(Number(G.window._autopilotPage))
+const apPage = ref(initialApPage > 0 ? initialApPage : 1)
+const apGotoDraft = ref(String(apPage.value))
+const apTotal = computed(() => filtered.value.length)
+const apPagerVisible = computed(() => loaded.value && !loadError.value && apTotal.value > 0)
+const apTotalPages = computed(() => Math.max(1, Math.ceil(apTotal.value / apPageSize.value)))
+const apPageNums = computed(() => {
+  const tp = apTotalPages.value
+  const cur = apPage.value
+  if (tp <= 7) {
+    const all = []
+    for (let i = 1; i <= tp; i++) all.push(i)
+    return all
+  }
+  const wanted = [1, tp, cur - 1, cur, cur + 1]
+    .filter((n) => n >= 1 && n <= tp)
+    .sort((a, b) => a - b)
+  const nums = []
+  let prev = 0
+  for (const n of wanted) {
+    if (n === prev) continue
+    if (prev && n - prev > 1) nums.push('…')
+    nums.push(n)
+    prev = n
+  }
+  return nums
+})
+const apPagedTasks = computed(() => {
+  const cur = Math.min(apPage.value, apTotalPages.value)
+  const start = (cur - 1) * apPageSize.value
+  return filtered.value.slice(start, start + apPageSize.value)
+})
+watch(apPage, function (p) {
+  G.window._autopilotPage = p
+  apGotoDraft.value = String(p)
+})
+// 筛选 / 搜索 / 排序改变了结果集，页码回到首页，避免停在超出范围的一页
+watch([scope, search, sortField, sortDir], function () {
+  apPage.value = 1
+})
+watch([apTotalPages, loaded], function () {
+  if (!loaded.value) return
+  if (apPage.value > apTotalPages.value) apPage.value = apTotalPages.value
+  if (apPage.value < 1) apPage.value = 1
+})
+function apGotoPage(n) {
+  const target = Math.min(Math.max(1, Math.floor(Number(n) || 1)), apTotalPages.value)
+  if (target === apPage.value) {
+    apGotoDraft.value = String(apPage.value)
+    return
+  }
+  apPage.value = target
+}
+function apPrevPage() {
+  if (apPage.value > 1) apGotoPage(apPage.value - 1)
+}
+function apNextPage() {
+  if (apPage.value < apTotalPages.value) apGotoPage(apPage.value + 1)
+}
+function apApplyGoto() {
+  const digits = String(apGotoDraft.value == null ? '' : apGotoDraft.value).replace(/\D/g, '')
+  if (!digits) {
+    apGotoDraft.value = String(apPage.value)
+    return
+  }
+  apGotoPage(parseInt(digits, 10))
+}
+function apOnPageSizeChange(ev) {
+  const size = Number(ev.target.value)
+  if (!PAGE_SIZES.includes(size) || size === apPageSize.value) return
+  apPageSize.value = size
+  G.window._autopilotPageSize = size
+  apPage.value = 1
+}
 // 归属只看后端下发的 created_by（用户 id）；拿不到当前用户时一律不算「我的」，
 // 不按名字或角色猜，避免把别人的自动化显示在自己名下。
 function isMine(t) {
@@ -2986,28 +3192,46 @@ onBeforeUnmount(function () {
   min-width: 0;
 }
 .apv-wb-chip {
-  margin-left: 6px;
-  font-size: 10px;
-  color: var(--t3);
-  font-weight: 400;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: #f5f5f7;
+  color: #5f6b7a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.apv-wb-chip svg {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: #8b93a0;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.apv-wb-chip .br {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .apv-c-wb {
   overflow: hidden;
 }
 .apv-c-wb .apv-wb-chip {
-  display: inline-block;
-  max-width: 100%;
   margin-left: 0;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: #f5f5f7;
-  color: #6e6e73;
-  font-size: 10.5px;
-  line-height: 16px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
 }
 .apv-wb-none {
   color: var(--t3);
@@ -4207,6 +4431,218 @@ onBeforeUnmount(function () {
 }
 .ev__tl-body .apv-muted {
   color: #8b96a8;
+}
+/* ═══ 列表分页（与 LOOP 同款 TinyVUE pager 样式） ═══ */
+.tiny-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
+}
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+@media (max-width: 760px) {
+  .tiny-pager {
+    padding: 12px 4px;
+    justify-content: center;
+  }
+  .tiny-pager__pull-left {
+    margin-right: 0;
+    width: 100%;
+    justify-content: center;
+  }
+  .tiny-pager__sizes {
+    width: 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
+  .tiny-pager__goto {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-prev {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-next {
+    margin-right: 0;
+  }
 }
 </style>
 

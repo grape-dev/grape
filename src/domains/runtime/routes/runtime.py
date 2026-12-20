@@ -6195,6 +6195,57 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
         return 0
 
 
+def _mock_cloud_sandboxes(page: int, page_size: int, provider_id: str, state: str, q: str) -> dict:
+    """临时演示 mock：GRAPE_MOCK=1 时返回模拟云沙箱列表，不落库。"""
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    def _iso(min_ago=0):
+        return (now - timedelta(minutes=min_ago)).isoformat()
+    def _sbx(sid, state_, task_id, event_seq, provider, provider_id_, template_name,
+             engine, agent_installed, min_ago, last_error=""):
+        return {
+            "sandbox_id": sid, "issue_id": "#1024",
+            "repo_key": "gitcode:grape-local-demo/developer-portal",
+            "provider": provider, "provider_id": provider_id_, "state": state_,
+            "agent_installed": agent_installed, "kill_attempts": 0,
+            "created_at": _iso(min_ago), "last_refresh_at": _iso(max(0, min_ago - 5)),
+            "task_id": task_id, "created_by": 1, "owner_name": "adminhappy",
+            "username": "adminhappy", "event_seq": event_seq, "engine": engine,
+            "template_id": "tpl-" + engine, "template_name": template_name,
+            "last_error": last_error,
+        }
+    # event_seq 留空：演示沙箱没有关联的真实事件，Event 列据此回退显示 task_id。
+    items = [
+        _sbx("sbx-9f3a1c2d4e5f", "running", "t_8f3a", None, "GitCode 云沙箱", "1",
+             "Ubuntu 22.04 + Node 20", "coding", True, 12),
+        _sbx("sbx-7a8b9c0d1e2f", "running", "t_c13", None, "GitCode 云沙箱", "1",
+             "Ubuntu 22.04 + Node 20", "coding", True, 20),
+        _sbx("sbx-1a2b3c4d5e6f", "running", "t_c12", None, "GitCode 云沙箱", "1",
+             "Ubuntu 22.04 + Python 3.12", "coding", True, 45),
+        _sbx("sbx-2b3c4d5e6f7a", "creating", "t_vod2", None, "本地 Docker", "2",
+             "Alpine + Go 1.22", "vod", False, 3),
+        _sbx("sbx-3c4d5e6f7a8b", "setup_failed", "t_2c11", None, "本地 Docker", "2",
+             "Debian 12 + Rust", "sre", False, 90, "docker pull timeout after 60s"),
+        _sbx("sbx-4d5e6f7a8b9c", "stale", "t_qa2", None, "GitCode 云沙箱", "1",
+             "Ubuntu 22.04 + Python 3.12", "qa", True, 720),
+        _sbx("sbx-5e6f7a8b9c0d", "killed", "t_vod3", None, "本地 Docker", "2",
+             "Alpine + Go 1.22", "vod", True, 1440),
+        _sbx("sbx-6f7a8b9c0d1e", "kill_failed", "t_8f3a", None, "GitCode 云沙箱", "1",
+             "Ubuntu 22.04 + Node 20", "coding", True, 1500, "provider kill request failed"),
+    ]
+    if provider_id:
+        items = [it for it in items if str(it["provider_id"]) == str(provider_id)]
+    if state:
+        items = [it for it in items if it["state"] == state]
+    if q:
+        ql = q.lower()
+        items = [it for it in items
+                 if ql in it["sandbox_id"].lower() or ql in (it["task_id"] or "").lower()]
+    start = (page - 1) * page_size
+    return {"total": len(items), "page": page, "page_size": page_size,
+            "sandboxes": items[start:start + page_size]}
+
+
 @router.get("/cloud-sandboxes", operation_id="runtime_cloud_sandboxes", summary="List cloud sandboxes",
             description="Lists all cloud sandboxes with state, provider, kill_attempts. Supports pagination, search, and filtering.")
 def runtime_list_cloud_sandboxes(
@@ -6208,6 +6259,9 @@ def runtime_list_cloud_sandboxes(
     user: dict = Depends(require_no_session_token),
 ):
     """[沙箱迁移] 列出云沙箱。只返回当前用户有权限的仓库的沙箱（BOLA 防越权）。"""
+    import os
+    if os.environ.get("GRAPE_MOCK") == "1":
+        return _mock_cloud_sandboxes(page, page_size, provider_id, state, q)
     from src.api.deps import check_repo_access
 
     # [A1 修复 2026-11-28] 列表读路径不再触发 reconcile 写副作用。原实现在这里「读即修正」
