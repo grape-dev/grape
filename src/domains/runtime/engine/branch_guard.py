@@ -62,6 +62,22 @@ log = _LazyLog()
 # 无收集器（服务端 preflight_push 等）时维持原有 warning 语义。
 _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
+# Issue #7056：hook_main 的结果上下文——区分「真实校验通过」与失败兜底，
+# 避免两者都只表现为 exit 0/1。checked=本次确有分支被判定。
+_guard_outcome_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "branch_guard_outcome", default=None)
+
+
+def _mark_guard_fail_open() -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["fail_open"] = True
+
+
+def _mark_guard_checked() -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["checked"] = True
 
 
 def _safe_debug(message: str) -> None:
@@ -2090,7 +2106,6 @@ def _fail_closed(reason: str, user_hint: str,
         f"\n[branch-guard] BLOCKED {user_hint}"
         f"；reason_code={alert['reason_code']}{exc_field}\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
-    _mark_guard_fail_open()
     try:
         log.warning(f"branch guard blocked "
                     f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
@@ -2322,8 +2337,7 @@ def _emit_stage_degrade_alert(repo_key: str, issues: list) -> None:
             "本次推送未包含该校验")
     _safe_debug(f"branch guard degraded stages={stages} repo_key={repo_key}")
     try:
-        # Issue #7056：跳过路径使用独立标记，不复用 passed，便于调用方机器识别。
-        sys.stderr.write(f"[branch-guard] guard=fail-open (skipped) reason={reason} {hint}\n")
+        sys.stderr.write(f"[branch-guard] {hint}\n")
         sys.stderr.flush()
     except Exception:
         return
@@ -2367,7 +2381,9 @@ def hook_main(argv: list | None = None) -> int:
     _set_current_guard_repo(repo_key)
     issues: list = []
     rc = 0
+    outcome: dict = {}
     token = _guard_issue_sink.set(issues)
+    outcome_token = _guard_outcome_ctx.set(outcome)
     try:
         try:
             rc = _hook_main(argv)
@@ -2403,6 +2419,7 @@ def hook_main(argv: list | None = None) -> int:
             rc = 1
     finally:
         _guard_issue_sink.reset(token)
+        _guard_outcome_ctx.reset(outcome_token)
     # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加降级聚合提示；
     # 但守卫异常明细不能因此丢失（同一 push 里可能既有阻断分支又有守卫异常分支），
     # 此时降为一条 WARNING 日志留痕，不进 stderr 结论行。
@@ -2420,7 +2437,7 @@ def hook_main(argv: list | None = None) -> int:
                 sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
                                  f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
     elif rc == 0 and outcome.get("checked") and not outcome.get("fail_open"):
-        # Issue #7056：真实完成校验才输出 passed；fail-open/跳过路径已由各自标记说明。
+        # Issue #7056：真实完成校验才输出 passed；fail-open/失败路径已由各自标记说明。
         sys.stderr.write("[branch-guard] guard=passed\n")
     return rc
 
@@ -2664,37 +2681,24 @@ def _block(log_message: str, user_message: str, code: str = "") -> None:
     sys.stderr.write(f"\n[branch-guard] {user_tag}{user_message}\n")
 
 
-def _warn(log_message: str, user_message: str, *, fail_open: bool = True,
-          reason: str = "guard_degraded") -> None:
-    """非阻断告警双通道：stderr 提示 + 任务日志，不改变放行判定。
-
-    ``fail_open=True``：本次校验被跳过、以放行兜底收场，标记 fail-open。
-    ``fail_open=False``：本次告警不代表跳过校验、不计入 fail-open（后续校验无 fail-open 时仍输出 guard=passed）。
-    """
+def _warn(log_message: str, user_message: str) -> None:
+    """非阻断告警双通道：stderr 提示 + 任务日志，不改变放行判定（fail-open 提示用）。"""
     with contextlib.suppress(Exception):
         log.warning(log_message)
-    marker = (f"WARNING guard=fail-open (skipped) reason={reason} "
-              if fail_open else "WARNING ")
-    if fail_open:
-        _mark_guard_fail_open()
-    sys.stderr.write(f"\n[branch-guard] {marker}{user_message}\n")
+    sys.stderr.write(f"\n[branch-guard] WARNING {user_message}\n")
 
 
 def _advise_workflow_scope_unknown(verdict: dict, repo_key: str, pushed: str) -> None:
-    """Issue #3386：workflow scope 未知时放行提示但不静默。
+    """Issue #3386：workflow scope 未知时放行但不静默（Spec：fail-open 仅提示）。
 
-    workflow scope 未知是能力提示而非跳过校验：本函数不改变判定结果，仅经 stderr / 任务
-    日志双通道输出告警，因此不计入 fail-open（整轮校验无 fail-open 时仍输出 guard=passed）。
-    判定为其它结果（含明确缺失已阻断）不做任何事。
+    stderr / 任务日志双通道输出告警文案；判定为其它结果（含明确缺失已阻断）不做任何事。
     """
     if not verdict or verdict.get("reason") != "workflow_scope_unknown":
         return
-    # workflow scope 未知不跳过任何校验，故不计入 fail-open；是否放行仍由后续 PR/漂移校验决定。
     _warn(f"workflow scope unknown push allowed {repo_key}:{pushed}",
           verdict.get("message") or
           "无法确认 GitHub Token 是否具备 workflow scope，本次放行；"
-          "若远端拒绝请改用勾选 workflow 的 classic PAT",
-          fail_open=False)
+          "若远端拒绝请改用勾选 workflow 的 classic PAT")
 
 
 if __name__ == "__main__":
