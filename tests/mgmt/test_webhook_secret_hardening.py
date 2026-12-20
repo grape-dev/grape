@@ -1163,7 +1163,8 @@ def test_rotate_all_circuit_breaker_stops_and_keeps_position(monkeypatch):
     out = m.rotate_all_repo_webhook_secrets(dry_run=False, provider="gitcode", limit=5,
                                            max_consecutive_errors=2)
     assert out["scanned"] == 2 and out["breaker"] is True
-    assert out["next_cursor"] == "gitcode:acme/e1"
+    # 失败段从第一个仓开始：游标停在失败段之前（原始游标空），下一轮重试失败仓
+    assert out["next_cursor"] == ""
     assert out["remaining"] == 3
 
 
@@ -1238,3 +1239,46 @@ def test_periodic_worker_stop_waits_for_inflight_batch():
         assert time.monotonic() - t0 >= 0.08
 
     asyncio.run(_main())
+
+
+def test_rotation_auto_marks_complete_and_stops_polling(monkeypatch):
+    m = _rot_mod()
+    meta = {}
+    import src.domains.mgmt.user.db as db
+    monkeypatch.setattr(db, "get_meta_value", lambda k: meta.get(k, ""))
+    monkeypatch.setattr(db, "set_meta_value", lambda k, v: meta.__setitem__(k, v) or True)
+    monkeypatch.setattr(m, "_rotation_lock_key", lambda p: f"lk:{p}")
+    import src.kernel.lock as lk
+    monkeypatch.setattr(lk, "acquire_lock", lambda *a, **k: True)
+    monkeypatch.setattr(lk, "renew_lock", lambda *a, **k: True)
+    monkeypatch.setattr(lk, "release_lock", lambda *a, **k: True)
+    monkeypatch.setattr(m, "_load_rotation_cursor", lambda p, d: "")
+    persisted = []
+    monkeypatch.setattr(m, "_persist_rotation_cursor", lambda p, d, c: persisted.append(c))
+    calls = []
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets", lambda **kw: (
+        calls.append(kw["provider"]) or {
+            "scanned": 5, "rotated": 2, "skip_ok": 3, "api_error": 0,
+            "remaining": 0, "breaker": False, "next_cursor": ""}))
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **k: None)
+    out1 = m.run_webhook_rotation_auto_cycle(providers=("gitcode",))
+    assert out1["providers"]["gitcode"].get("completed") is True
+    out2 = m.run_webhook_rotation_auto_cycle(providers=("gitcode",))
+    assert out2["providers"]["gitcode"] == {"skipped": "completed"}
+    assert calls == ["gitcode"], "完成态后不得继续空转上游/审计"
+
+
+def test_rotation_auto_respects_breaker_cooldown(monkeypatch):
+    m = _rot_mod()
+    meta = {}
+    import src.domains.mgmt.user.db as db
+    monkeypatch.setattr(db, "get_meta_value", lambda k: meta.get(k, ""))
+    monkeypatch.setattr(db, "set_meta_value", lambda k, v: meta.__setitem__(k, v) or True)
+    m._set_rotation_cooldown("gitcode", False, 3600)
+    calls = []
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
+                        lambda **kw: calls.append(kw) or {})
+    out = m.run_webhook_rotation_auto_cycle(providers=("gitcode",), dry_run=False)
+    assert out["providers"]["gitcode"]["skipped"] == "breaker_cooldown"
+    assert calls == []

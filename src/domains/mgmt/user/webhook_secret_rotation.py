@@ -755,6 +755,8 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
     _max_errors = max(0, int(max_consecutive_errors or 0))
     _consecutive_errors = 0
     _last_processed = ""
+    _fail_run_start_key = ""
+    _breaker_cursor = ""
     _sleep_between = _repo_delay_seconds(repo_delay)
     ctx_token = _BATCH_CONTEXT.set(prefetch)
     try:
@@ -772,9 +774,12 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 stats["unverifiable"] += 1
             if r["action"] == "api_error":
                 stats["errors"].append({"repo_key": k, "error": r["error"]})
+                if _consecutive_errors == 0:
+                    _fail_run_start_key = k
                 _consecutive_errors += 1
             else:
                 _consecutive_errors = 0
+                _fail_run_start_key = ""
             if callable(on_progress):
                 try:
                     progress_ok = on_progress()
@@ -788,18 +793,25 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
             if _max_errors > 0 and _consecutive_errors >= _max_errors:
                 stats["breaker"] = True
                 stats["breaker_reason"] = f"consecutive_api_errors>={_max_errors}"
+                # 熔断游标停在连续失败段之前：下一轮从首个失败仓重试（配合冷却），
+                # 不让系统性失败把整表逐个标成 api_error 后越过。
+                try:
+                    _fail_idx = keys.index(_fail_run_start_key)
+                except ValueError:
+                    _fail_idx = _idx
+                _breaker_cursor = keys[_fail_idx - 1] if _fail_idx > 0 else _last_key
                 log.warning(f"webhook secret rotation: breaker tripped for {provider} after "
-                            f"{_consecutive_errors} consecutive api_error at {k}")
+                            f"{_consecutive_errors} consecutive api_error at {k}; "
+                            f"next_cursor={_breaker_cursor!r}")
                 break
             if _sleep_between > 0 and _idx < len(keys) - 1:
                 time.sleep(_sleep_between)
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
-    if stats["breaker"] and _last_processed:
-        # 熔断推进到最后一个已处理仓（含触发熔断的失败仓）：不跳过未处理的行；
-        # 已处理的失败仓在游标回绕到下一轮全量扫描时再重试。
-        stats["next_cursor"] = _last_processed
+    if stats["breaker"]:
+        # 游标停在失败段之前，失败仓下一轮重试（冷却由自动调度层控制）
+        stats["next_cursor"] = _breaker_cursor
     elif keys and len(rows) >= _lim and total > stats["scanned"]:
         stats["next_cursor"] = keys[-1]
     log.info(f"webhook secret rotation batch: {stats['scanned']} scanned, "
@@ -841,6 +853,62 @@ def _persist_rotation_cursor(provider: str, dry_run: bool, next_cursor: str) -> 
 AUTO_ROTATION_PROVIDERS = ("gitcode", "gitee")
 AUTO_ROTATION_BATCH_DEFAULT = 20
 AUTO_ROTATION_MAX_CONSECUTIVE_ERRORS_DEFAULT = 3
+
+
+def _rotation_complete_meta_key(provider: str, dry_run: bool) -> str:
+    return f"webhook_rotation_complete:{(provider or '')[:64]}:{'dry' if dry_run else 'apply'}"
+
+
+def _rotation_cooldown_meta_key(provider: str, dry_run: bool) -> str:
+    return f"webhook_rotation_cooldown_until:{(provider or '')[:64]}:{'dry' if dry_run else 'apply'}"
+
+
+def _is_rotation_complete(provider: str, dry_run: bool) -> bool:
+    if str(os.environ.get("WEBHOOK_ROTATION_RECHECK", "") or "").strip().lower() in (
+            "1", "true", "yes", "on"):
+        return False
+    try:
+        from src.domains.mgmt.user.db import get_meta_value
+        return str(get_meta_value(_rotation_complete_meta_key(provider, dry_run)) or "") == "1"
+    except Exception as e:  # noqa: BLE001 - 读失败按未完成继续
+        log.warning(f"webhook secret rotation: read complete marker failed ({provider}): {e}")
+        return False
+
+
+def _mark_rotation_complete(provider: str, dry_run: bool, done: bool) -> None:
+    try:
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value(_rotation_complete_meta_key(provider, dry_run), "1" if done else "")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: persist complete marker failed ({provider}): {e}")
+
+
+def _breaker_cooldown_seconds() -> float:
+    raw = str(os.environ.get("WEBHOOK_ROTATION_BREAKER_COOLDOWN", "3600") or "").strip()
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 3600.0
+
+
+def _rotation_cooldown_remaining(provider: str, dry_run: bool) -> float:
+    try:
+        from src.domains.mgmt.user.db import get_meta_value
+        raw = str(get_meta_value(_rotation_cooldown_meta_key(provider, dry_run)) or "")
+        until = float(raw) if raw else 0.0
+    except Exception:
+        return 0.0
+    return max(0.0, until - time.time())
+
+
+def _set_rotation_cooldown(provider: str, dry_run: bool, seconds: float) -> None:
+    try:
+        from src.domains.mgmt.user.db import set_meta_value
+        until = time.time() + max(0.0, seconds)
+        set_meta_value(_rotation_cooldown_meta_key(provider, dry_run),
+                       str(int(until)) if seconds > 0 else "")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook secret rotation: persist cooldown failed ({provider}): {e}")
 
 
 def _auto_enabled() -> bool:
@@ -885,7 +953,12 @@ def _auto_providers() -> tuple[str, ...]:
 
 def _run_provider_auto_cycle(provider: str, *, limit: int, dry_run: bool,
                              max_errors: int) -> dict:
-    """单平台一轮自动轮换：分布式锁 + 游标 + 执行 + 落游标 + 审计。"""
+    """单平台一轮自动轮换：完成态/冷却检查 + 分布式锁 + 游标 + 执行 + 落游标 + 审计。"""
+    if _is_rotation_complete(provider, dry_run):
+        return {"skipped": "completed"}
+    _cool = _rotation_cooldown_remaining(provider, dry_run)
+    if _cool > 0:
+        return {"skipped": "breaker_cooldown", "cooldown_remaining": int(_cool)}
     lock_key = _rotation_lock_key(provider)
     holder = f"webhook-rotation-auto:{uuid.uuid4().hex}"
     acquired = False
@@ -913,6 +986,16 @@ def _run_provider_auto_cycle(provider: str, *, limit: int, dry_run: bool,
             max_consecutive_errors=max_errors,
         )
         _persist_rotation_cursor(provider, dry_run, str(result.get("next_cursor") or ""))
+        if result.get("breaker"):
+            _set_rotation_cooldown(provider, dry_run, _breaker_cooldown_seconds())
+        elif int(result.get("api_error") or 0) == 0 and int(result.get("remaining") or 0) == 0:
+            # 全表扫描完成且无 api_error：标记完成态，后续调度不再空转上游 GET
+            _mark_rotation_complete(provider, dry_run, True)
+            _set_rotation_cooldown(provider, dry_run, 0)
+            result["completed"] = True
+            log.info(f"webhook rotation auto completed for {provider} (dry_run={dry_run})")
+        else:
+            _set_rotation_cooldown(provider, dry_run, 0)
         log.info(f"webhook rotation auto cycle {provider}: scanned={result.get('scanned')} "
                  f"rotated={result.get('rotated')} skip_ok={result.get('skip_ok')} "
                  f"api_error={result.get('api_error')} breaker={result.get('breaker')} "

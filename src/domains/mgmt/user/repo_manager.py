@@ -2159,7 +2159,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
     def _result(action: str, secret: str, hook_id: int | None, reason: str) -> dict:
         out = {"action": action, "secret": secret,
                "hook_id": int(hook_id or 0), "reason": reason,
-               "verified": None}
+               "verified": None, "rebuilt": False}
         # C3：凡是「动上游对象」的分支都留痕——create（新建 hook）、rebuild（删旧建新）、
         # error（该删而没删成）。reuse 纯复用不动上游，不在此列（否则日常托管刷满审计链）。
         if action in (WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR):
@@ -2242,6 +2242,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                                    int(_health.get("hook_id") or existing_id),
                                    "stored_secret_rebuilt_after_ping")
                     _res["verified"] = True
+                    _res["rebuilt"] = True
                     return _res
                 if _act == "error":
                     return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "ping_rebuild_failed")

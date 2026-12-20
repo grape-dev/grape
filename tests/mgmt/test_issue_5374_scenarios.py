@@ -368,9 +368,11 @@ def test_s14_repair_host_uses_tri_state_probe():
     from src.domains.mgmt.routes import repos as repos_mod
 
     src = inspect.getsource(repos_mod.repair_host)
-    assert "probe_github_webhook_ping" in src, "repair_host 必须用三态探测"
-    assert "PING_MISMATCH" in src, "只有 mismatch 才允许重建"
     assert "verify_github_webhook_ping" not in src, "repair_host 不得再用布尔兼容层"
+    rm_src = inspect.getsource(rm.resolve_webhook_reuse)
+    assert "verify_webhook_reuse" in rm_src, "方言校验必须下沉到 resolve_webhook_reuse"
+    ensure_src = inspect.getsource(rm.ensure_github_hook_consistent)
+    assert "PING_MISMATCH" in ensure_src, "GitHub ping 自愈必须用三态探测（仅 mismatch 重建）"
 
 
 def test_s15_hook_missing_only_accepts_structured_404():

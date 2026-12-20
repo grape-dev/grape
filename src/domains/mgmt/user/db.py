@@ -3733,7 +3733,7 @@ def get_webhook_verify_token(repo_key: str) -> str:
         log.warning(f"get_webhook_verify_token: query webhook_secret failed: {e}")
     # Issue #5374 C1：锁外解密；解不开按未配置 → 继续回落平台列
     if _raw_ws:
-        _dec_ws = _decode_webhook_secret(_raw_ws)
+        _dec_ws = _decode_webhook_secret(_raw_ws, repo_key=repo_key)
         if _dec_ws:
             return _dec_ws
     # 2. 查 webhook_token_field（路径 A bot token 写入的 webhook password）
@@ -7960,7 +7960,7 @@ def _encode_webhook_secret(plain: str) -> str:
     return _encrypt_repo_secret(plain or "")
 
 
-def _decode_webhook_secret(raw: str) -> str:
+def _decode_webhook_secret(raw: str, repo_key: str = "") -> str:
     """Issue #5374 C1：`managed_repos.webhook_secret` **读侧**解密。
 
     - 空串直通；无冒号即历史明文（`token_urlsafe(32)` 字符集不含冒号，信封必含两个），
@@ -7971,7 +7971,7 @@ def _decode_webhook_secret(raw: str) -> str:
     if not raw:
         return ""
     from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
-    return decrypt_field_or_empty(raw, field="webhook_secret")
+    return decrypt_field_or_empty(raw, field="webhook_secret", repo_key=repo_key)
 
 
 def _clear_repo_path_b_identity(rk: str):
