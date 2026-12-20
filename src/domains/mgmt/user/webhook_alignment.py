@@ -31,7 +31,6 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 from datetime import datetime, timedelta, timezone

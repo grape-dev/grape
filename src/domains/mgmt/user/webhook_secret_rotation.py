@@ -691,18 +691,22 @@ def rotate_repo_webhook_secret(repo_key: str, *, dry_run: bool = True,
     return prepare_rotation(repo_key, dry_run=dry_run, force=force)
 
 
+REPO_DELAY_DEFAULT_SEC = 0.2
+REPO_DELAY_MAX_SEC = 5.0
+
+
 def _repo_delay_seconds(repo_delay: float | None = None) -> float:
     """仓间节流（秒）：避免 500+ 仓连续 GET/DELETE/POST 触发上游限流。"""
     if repo_delay is not None:
         try:
-            return max(0.0, min(float(repo_delay), 5.0))
+            return max(0.0, min(float(repo_delay), REPO_DELAY_MAX_SEC))
         except (TypeError, ValueError):
             return 0.0
-    raw = str(os.environ.get("WEBHOOK_ROTATION_REPO_DELAY", "0.2") or "").strip()
+    raw = str(os.environ.get("WEBHOOK_ROTATION_REPO_DELAY", str(REPO_DELAY_DEFAULT_SEC)) or "").strip()
     try:
-        return max(0.0, min(float(raw), 5.0))
+        return max(0.0, min(float(raw), REPO_DELAY_MAX_SEC))
     except (TypeError, ValueError):
-        return 0.2
+        return REPO_DELAY_DEFAULT_SEC
 
 
 def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gitcode",
@@ -895,8 +899,16 @@ def _rotation_cooldown_remaining(provider: str, dry_run: bool) -> float:
     try:
         from src.domains.mgmt.user.db import get_meta_value
         raw = str(get_meta_value(_rotation_cooldown_meta_key(provider, dry_run)) or "")
-        until = float(raw) if raw else 0.0
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - 读失败按保守口径继续冷却，不解除熔断保护
+        log.warning(f"webhook secret rotation: read cooldown failed ({provider}): {e}; "
+                    f"treating as cooling down")
+        return _breaker_cooldown_seconds()
+    if not raw:
+        return 0.0
+    try:
+        until = float(raw)
+    except (TypeError, ValueError) as e:
+        log.warning(f"webhook secret rotation: invalid cooldown marker ({provider}): {e}")
         return 0.0
     return max(0.0, until - time.time())
 
@@ -963,7 +975,7 @@ def _run_provider_auto_cycle(provider: str, *, limit: int, dry_run: bool,
     holder = f"webhook-rotation-auto:{uuid.uuid4().hex}"
     acquired = False
     try:
-        from src.kernel.lock import acquire_lock, release_lock, renew_lock
+        from src.kernel.lock import acquire_lock, renew_lock
         try:
             acquired = bool(acquire_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
         except Exception as e:  # noqa: BLE001 - 锁不可判定 fail-closed
@@ -1042,17 +1054,17 @@ def run_webhook_rotation_auto_cycle(*, providers=None, limit: int | None = None,
     """自动轮换一轮：按平台读 meta 游标，跑一小批并持久化下一游标。
 
     由 ``start_webhook_rotation_scheduler`` 的 15min 独立调度驱动；每平台使用分布式
-    锁串行。单平台失败/锁冲突只记该平台，不阻断其它平台。默认 apply（真实轮换），
-    可用 env ``WEBHOOK_ROTATION_AUTO_ENABLED=0`` 关闭、``WEBHOOK_ROTATION_DRY_RUN=1``
-    切演练、``WEBHOOK_ROTATION_BATCH`` 调整每轮仓数、``WEBHOOK_ROTATION_PROVIDERS``
-    指定平台。
+    锁串行。单平台失败/锁冲突只记该平台，不阻断其它平台。默认 dry-run（只对账
+    不写上游）；需要真实 apply 时必须显式配置 ``WEBHOOK_ROTATION_DRY_RUN=0``。
+    可用 env ``WEBHOOK_ROTATION_AUTO_ENABLED=0`` 关闭、
+    ``WEBHOOK_ROTATION_BATCH`` 调整每轮仓数、``WEBHOOK_ROTATION_PROVIDERS`` 指定平台。
     """
     if not _auto_enabled():
         return {"enabled": False, "providers": {}}
     _providers = tuple(providers or _auto_providers())
     _limit = int(limit) if limit is not None else _auto_batch_limit()
     if dry_run is None:
-        dry_run = str(os.environ.get("WEBHOOK_ROTATION_DRY_RUN", "0") or "0").strip().lower() in (
+        dry_run = str(os.environ.get("WEBHOOK_ROTATION_DRY_RUN", "1") or "1").strip().lower() in (
             "1", "true", "yes", "on")
     _max_errors = (int(max_consecutive_errors) if max_consecutive_errors is not None
                    else _auto_max_errors())
@@ -1112,7 +1124,6 @@ def start_webhook_rotation_scheduler(interval: float | None = None):
     仅由 ``server_tasks.start_mgmt_tasks`` 登记一次，停止见
     ``stop_webhook_rotation_scheduler``；无运行中的事件循环时只告警不抛错。
     """
-    import asyncio as _asyncio
     from src.domains.mgmt.user.periodic_worker import start_periodic_task
     _interval = float(interval) if interval is not None else _auto_interval()
     t = start_periodic_task(

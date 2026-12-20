@@ -1179,8 +1179,9 @@ ENV_EXTRA_DECRYPT_FAILURES = Counter(
 
 # ===== repo/webhook 凭据解密失败 =====
 # 读取入口此前各自 try/except 后静默返回空串，密钥环变更时表现为「全平台 token
-# 变空、投递全 403」却无指标可告警。所有读取入口统一走 decrypt_field_or_empty，
-# 失败按 (field, provider) 计数并打 WARNING；field/provider 为低基数字典值。
+# 变空、投递全 403」却无指标可告警。已迁移的读侧入口（webhook_secret/bot 配置、
+# rc 凭据、平台验签列等）走 decrypt_field_or_empty，失败按 (field, provider) 计数
+# 并打 WARNING；其余历史直接解密点仍需逐步收拢。field/provider 为低基数字典值。
 REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC = "grape_repo_credential_decrypt_failures_total"
 
 REPO_CREDENTIAL_DECRYPT_FAILURES = Counter(

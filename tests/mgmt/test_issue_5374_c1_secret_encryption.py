@@ -191,6 +191,24 @@ def test_missing_kid_fails_closed_without_leaking_value(caplog):
     assert bad not in caplog.text and "deadkid" not in caplog.text
 
 
+def test_verify_token_bad_webhook_envelope_falls_back_to_legacy_bot_token(monkeypatch):
+    """第 2 档坏信封不得提前返回空串，必须继续回落第 3 档旧 bot token。"""
+    from src.domains.mgmt.user import db as mgmt_db
+
+    rk = _rk("badwt")
+    bad = "deadkid:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAA"
+    with db_lock:
+        c = mgmt_db._mg_db.cursor()
+        c.execute(
+            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
+            "webhook_id, webhook_secret, github_webhook_token) VALUES (?,?,?,?,?,?,?)",
+            (rk, "o", _PREFIX, f"o/{_PREFIX}", 1, "", bad))
+        mgmt_db._mg_db.commit()
+    monkeypatch.setattr(mgmt_db, "get_repo_bot_token_no_global",
+                        lambda repo_key: "OLD-BOT-TOKEN")
+    assert mgmt_db.get_webhook_verify_token(rk) == "OLD-BOT-TOKEN"
+
+
 # ===========================================================================
 # D. 读点一致性
 # ===========================================================================

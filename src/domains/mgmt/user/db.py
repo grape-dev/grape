@@ -1835,8 +1835,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
         # C3：after 取**实际落库值** `_final_secret`，不用调用方请求的明文——列缺失/
         # 写库降级的分支里 webhook_secret 根本没写进去，按请求值判会落一条假的
         # secret_written（可观测性语义错）。
-        _secret_before_plain = _decode_webhook_secret(_secret_before)
-        _secret_after_plain = _decode_webhook_secret(_final_secret)
+        _secret_before_plain = _decode_webhook_secret(_secret_before, repo_key=repo_key)
+        _secret_after_plain = _decode_webhook_secret(_final_secret, repo_key=repo_key)
         _audit_managed_secret_change(repo_key, _secret_before_plain, _secret_after_plain)
         return True
     except Exception as e:
@@ -2269,8 +2269,8 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
             "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
             # 读侧统一解密（2026-12-19 加密回填）：这两列可能已是 N3 信封密文。
-            "bot_gitcode_token": _decode_webhook_secret(r[5] or ""),
-            "gitcode_webhook_token": _decode_webhook_secret(r[6] or ""),
+            "bot_gitcode_token": _decode_webhook_secret(r[5] or "", repo_key=r[0]),
+            "gitcode_webhook_token": _decode_webhook_secret(r[6] or "", repo_key=r[0]),
             "bot_username": r[7] or "", "created_at": r[8],
             "is_join": bool(r[9]), "is_admin": bool(r[10]),
             "host_status": (r[11] or "") if len(r) > 11 else "",
@@ -3656,7 +3656,7 @@ def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id=""
             c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
             _mg_db.commit()
-        ok = bool(row and _decode_webhook_secret(str(row[0] or "")) == str(secret))
+        ok = bool(row and _decode_webhook_secret(str(row[0] or ""), repo_key=repo_key) == str(secret))
         _audit_webhook_secret_write("webhook.rebuild", repo_key, "secret_written", ok,
                                     actor_user_id=actor_user_id)
         return ok
@@ -3707,7 +3707,7 @@ def get_webhook_secret(repo_key: str) -> str:
                 _raw_ws = row[0]
     except Exception as e:
         log.warning(f"get_webhook_secret: query managed_repos failed: {e}")
-    return _decode_webhook_secret(_raw_ws)
+    return _decode_webhook_secret(_raw_ws, repo_key=repo_key)
 
 def get_webhook_verify_token(repo_key: str) -> str:
     """R20.12.1: 获取 webhook 验证用的 token/password。不走 TokenResolver，独立查询。
@@ -3749,7 +3749,10 @@ def get_webhook_verify_token(repo_key: str) -> str:
                 # HMAC/token 比对恒失败（该仓投递全量 403）。读侧统一经解密口：
                 # 历史明文无分隔符 → 原样返回，密文 → 解密，解不开 → 空（回落下一档）。
                 from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
-                return decrypt_field_or_empty(row[0], field="webhook_token", repo_key=repo_key)
+                _wt = decrypt_field_or_empty(row[0], field="webhook_token", repo_key=repo_key)
+                if _wt:
+                    return _wt
+                # 解不开或为空 → 继续第 3 档旧 bot token 回落（与注释语义一致）
     except Exception as e:
         log.warning(f"get_webhook_verify_token: query {_wt_field} failed: {e}")
     # 3. fallback：兼容旧数据（未迁移的仓库）
@@ -4094,7 +4097,7 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
         # CS7-02：锁内不做加解密；锁外先取原始快照并解密。锁内用未解密原值比对
         # 确认快照未过期（轮换任务可能并发更新 webhook_secret），过期则不回写旧值。
         _raw_secret_before = _get_raw_managed_webhook_secret(repo_key) if preserve_webhook_secret else ""
-        _current_webhook_secret = _decode_webhook_secret(_raw_secret_before) if preserve_webhook_secret else ""
+        _current_webhook_secret = _decode_webhook_secret(_raw_secret_before, repo_key=repo_key) if preserve_webhook_secret else ""
         with db_lock:
             c = _mg_db.cursor()
             if _card_cols:
@@ -7876,12 +7879,12 @@ def get_webhook_secret_by_repo_key_any(full_name: str, provider: str = "") -> st
             if _rk:
                 # 串仓隔离：精确 repo_key 单查（不遍历其他平台行）
                 # Issue #5374 C1：kernel 层只做列映射（不引 domains 依赖），域内解密
-                _d_ws = _decode_webhook_secret(_mrr.get_webhook_secret(session, _rk) or "")
+                _d_ws = _decode_webhook_secret(_mrr.get_webhook_secret(session, _rk) or "", repo_key=_rk)
                 if _d_ws:
                     return _d_ws
                 return ""
             for d in _mrr.find_by_full_name_any_provider(session, full_name):
-                _d_ws = _decode_webhook_secret(d.webhook_secret or "")
+                _d_ws = _decode_webhook_secret(d.webhook_secret or "", repo_key=getattr(d, "repo_key", "") or "")
                 if _d_ws:
                     return _d_ws
     except Exception as e:

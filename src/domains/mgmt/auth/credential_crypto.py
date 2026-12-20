@@ -369,9 +369,10 @@ def decrypt(encrypted: str) -> str:
 def decrypt_field_or_empty(raw: str, *, field: str = "unknown", repo_key: str = "") -> str:
     """凭据字段统一安全解密入口：失败返回空串 + 指标计数 + WARNING（绝不返回密文）。
 
-    供 webhook_secret / bot / webhook 平台列 / rc 凭据等「读侧允许降级」入口共用；
-    需要显式失败语义的调用方仍使用 ``decrypt``。返回值空表示「无凭据或解不开」，
-    运维可通过 ``grape_repo_credential_decrypt_failures_total`` 区分二者。
+    供已迁移的 webhook_secret / bot / webhook 平台列 / rc 凭据等「读侧允许降级」
+    入口共用（历史直接 decrypt 点尚未全量迁移）；需要显式失败语义的调用方仍使用
+    ``decrypt``。返回值空表示「无凭据或解不开」，运维可通过
+    ``grape_repo_credential_decrypt_failures_total`` 区分二者。
     """
     if not raw:
         return ""

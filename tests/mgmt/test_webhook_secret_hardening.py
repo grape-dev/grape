@@ -1110,10 +1110,28 @@ def test_auto_rotation_cycle_runs_without_manual_submit(monkeypatch):
     assert out["enabled"] is True
     assert "webhook_secret_rotation_auto" in audit_calls
     assert calls["gitcode"]["last_key"] == "gitcode:acme/r00"
-    assert calls["gitcode"]["dry_run"] is False
+    # 缺省 dry-run：不显式配置 DRY_RUN=0 时自动轮换只做对账，不写上游
+    assert calls["gitcode"]["dry_run"] is True
     assert calls["gitcode"]["max_consecutive_errors"] == 3
-    assert persisted == [("gitcode", False, "gitcode:acme/r19")]
+    assert persisted == [("gitcode", True, "gitcode:acme/r19")]
     assert out["providers"]["github"] == {"skipped": "unsupported_platform"}
+
+
+def test_auto_rotation_apply_requires_explicit_opt_in(monkeypatch):
+    m = _rot_mod()
+    calls = {}
+    monkeypatch.setenv("WEBHOOK_ROTATION_DRY_RUN", "0")
+    monkeypatch.setattr("src.kernel.lock.acquire_lock", lambda *a, **kw: True)
+    monkeypatch.setattr("src.kernel.lock.renew_lock", lambda *a, **kw: True)
+    monkeypatch.setattr("src.kernel.lock.release_lock", lambda *a, **kw: True)
+    monkeypatch.setattr(m, "_load_rotation_cursor", lambda p, d: "")
+    monkeypatch.setattr(m, "_persist_rotation_cursor", lambda p, d, n: None)
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
+                        lambda **kw: (calls.update(kw) or {
+                            "scanned": 1, "remaining": 1, "api_error": 0,
+                            "no_token": 0, "breaker": False, "next_cursor": "x"}))
+    m.run_webhook_rotation_auto_cycle(providers=("gitcode",))
+    assert calls["dry_run"] is False
 
 
 def test_auto_rotation_can_be_disabled(monkeypatch):

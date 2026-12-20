@@ -2102,7 +2102,8 @@ def resolve_hosting_webhook_secret(*, generate=None) -> str:
 def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | None,
                           owner_webhook: bool, *, stored_secret: str | None = None,
                           remove_args: tuple | None = None,
-                          remove_args_provider=None, actor_user_id="",
+                          remove_args_provider=None,
+                          verify_args_provider=None, actor_user_id="",
                           webhook_url: str = "") -> dict:
     """四个托管入口共用的「复用 or 删旧重建」判定（Issue #5374 B 档唯一实现）。
 
@@ -2113,14 +2114,18 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
     | `existing_id` 为空 | `create` | 库内有则沿用，否则新生成 |
     | 库内 secret 非空且平台可回读、上游 password 一致 | `reuse` | 库内 secret 原样，`verified=True` |
     | 库内 secret 非空且平台可回读、上游 password 不一致 | `rebuild` | 新生成（删旧 hook，避免「库内新/上游旧」错位） |
-    | 库内 secret 非空且上游不可判定（读取失败） | `reuse` | 库内 secret，`verified=False`，reason=`stored_secret_upstream_unverified` |
-    | 库内 secret 非空、平台不支持回读 | `reuse` | 库内 secret，`verified=None`（未校验） |
+    | 库内 secret 非空、GitHub ping 校验健康 | `reuse` | 库内 secret，`verified=True`，reason=`stored_secret_verified` |
+    | 库内 secret 非空、GitHub ping 发现不一致并已自愈重建 | `reuse` | 新 secret/hook，`verified=True`、`rebuilt=True` |
+    | 库内 secret 非空且上游不可判定（读取/ping 失败） | `reuse` | 库内 secret，`verified=False`，reason=`stored_secret_upstream_unverified` |
+    | 库内 secret 非空、无校验能力/未提供校验参数 | `reuse` | 库内 secret，`verified=None`（未校验） |
     | 库内 secret 空 | `rebuild` | 新生成（旧 hook 是 token-as-secret，不可沿用） |
     | `remove_webhook` 失败 / 不可用 / 返回 False | `error` | 空，且调用方不得写 secret / token |
 
     GitCode/Gitee（gitee_v5 方言）复用前会回读 hooks 列表的 password 做比对；
-    GitHub 方言不上报 password，结果 `verified=None`。存量错位仓自动在复用入口收敛
-    （不一致即重建），轮换引擎仍负责全量兜底。
+    GitHub 方言不回报 password，通过 `verify_webhook_reuse` 方言回调（默认
+    `ensure_github_hook_consistent`）做 ping 校验：健康则复用，mismatch 则自愈重建
+    （返回 `rebuilt=True`），unavailable/unknown 保留原 hook 且 `verified=False`。
+    存量错位仓自动在复用入口收敛，轮换引擎仍负责全量兜底。
 
     参数：
       `hcfg`         平台卡派生配置（需含 `remove_webhook`，与 find/setup 同源）；
@@ -2129,17 +2134,20 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
       `owner_webhook` 签名兼容保留，不再参与判定（路径 A/B 均使用库内随机密钥）；
       `stored_secret` 显式传入的库内密钥（默认自行读 `managed_repos.webhook_secret`）；
       `remove_args`  `(api_token, owner, repo)`，rebuild 时用于删旧 hook；
-      `remove_args_provider` 惰性版本（无参可调用，返回同一 tuple）；**纯复用分支
-                     不得求值它**——取「所有者令牌」的函数在缺令牌时会直接 400，
-                     而库里已有密钥的复用根本不需要令牌（Issue #5374 复审）。
+      `remove_args_provider` 惰性版本（无参可调用，返回同一 tuple），仅在确定
+                     要 rebuild/删旧时求值；纯复用与 verify 分支不得求值它（取令牌
+                     可能写 host_status 或抛 400，不能污染复用结果）；
+      `verify_args_provider` 校验专用惰性 tuple（可选，无副作用）；未提供时回退
+                     显式 `remove_args`，仍拿不到校验参数则按未校验 `verified=None`；
+      `actor_user_id` 触发本次判定的操作者（写审计用；后台任务可留空）；
+      `webhook_url`   本次注册/匹配的 hook 地址，GitHub ping 校验必需。
 
-      `actor_user_id` 触发本次判定的操作者（写审计用；后台任务可留空）。
-
-    返回 `{"action", "secret", "hook_id", "reason", "verified"}`：
+    返回 `{"action", "secret", "hook_id", "reason", "verified", "rebuilt"}`：
       `create`/`rebuild` → `hook_id=0`，调用方按 secret 建新 hook；
       `reuse` → `hook_id=existing_id`，调用方直接用（**绝不重新生成密钥**）；
-        `verified=True` 上游 password 已回读一致；`False` 上游读取失败不可校验；
-        `None` 平台不支持回读 password。
+        `verified=True` 上游 password 已回读一致或 GitHub ping 重建成功；
+        `False` 上游读取/ping 失败不可校验；`None` 无校验能力或未提供校验参数；
+        `rebuilt=True` 表示本次已在上游完成删旧重建（action 仍归 `reuse`）。
       `error` → `hook_id=existing_id`，调用方必须结构化失败（不写 secret、不写 token）。
     """
     cfg = hcfg or {}
@@ -2215,10 +2223,10 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                                       repo_key=repo_key, actor_user_id=actor_user_id))
             _vargs = tuple(remove_args) if remove_args else None
             if callable(_verify) and webhook_url:
-                if _vargs is None and callable(remove_args_provider):
+                if _vargs is None and callable(verify_args_provider):
                     try:
-                        _vargs = tuple(remove_args_provider() or ())
-                    except Exception as e:  # noqa: BLE001 - 取不到令牌只影响可校验性，不阻断复用
+                        _vargs = tuple(verify_args_provider() or ())
+                    except Exception as e:  # noqa: BLE001 - 取不到校验令牌只影响可校验性
                         log.warning(f"resolve_webhook_reuse: verify token unavailable "
                                     f"({repo_key}, hook={existing_id}): {e}")
                         _vargs = None

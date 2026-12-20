@@ -1,4 +1,4 @@
-"""共享后台定时任务生命周期与阻塞批次收尾（CS1-14 / CS7-08）。
+"""共享后台定时任务生命周期与阻塞批次收尾。
 
 webhook alignment 与 webhook rotation 各自的 15min 调度器共用：
 - ``start_periodic_task`` / ``stop_periodic_tasks``：任务注册、取消与等待；
@@ -55,7 +55,10 @@ def start_periodic_task(name: str, coro_factory, tasks: set, label: str):
     except RuntimeError:
         log.warning(f"{label}: no running event loop, skipped")
         return None
-    coro = coro_factory() if callable(coro_factory) else coro_factory
+    if not callable(coro_factory):
+        log.warning(f"{label}: coro_factory is not callable, skipped")
+        return None
+    coro = coro_factory()
     t = loop.create_task(coro, name=name)
     tasks.add(t)
     t.add_done_callback(tasks.discard)

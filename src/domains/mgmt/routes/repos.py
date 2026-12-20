@@ -1736,8 +1736,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                     _webhook_secret = _reuse["secret"]
                     # CS2-04：rebuild 分支的旧 hook 已被 resolve 删掉，随后由本入口建新 hook——
                     # 留痕必须记 after_rebuild，否则审计写「no_existing_hook」与事实相反。
-                    _hook_rebuilt = (_reuse["action"] == WEBHOOK_REUSE_REBUILD
-                                     or bool(_reuse.get("rebuilt")))
+                    _hook_rebuilt = _reuse_rebuilt(_reuse)
                     _webhook_verified = _reuse.get("verified")
                     if _reuse["action"] == WEBHOOK_REUSE_ERROR:
                         _reuse_failed = _host_error_text("webhook_mismatch")
@@ -2254,8 +2253,14 @@ def _secret_clear_failed_http() -> HTTPException:
         "step": "clear_webhook_secret"})
 
 
+def _reuse_rebuilt(reuse: dict) -> bool:
+    """统一“本次是否在复用入口重建了 hook”判定（resolve 的 rebuild 或 ping 自愈）。"""
+    return reuse.get("action") == WEBHOOK_REUSE_REBUILD or bool(reuse.get("rebuilt"))
+
+
 def _apply_webhook_reuse(hcfg, repo_key: str, existing_id, owner_webhook, *,
                          remove_args=None, remove_args_provider=None,
+                         verify_args_provider=None,
                          stored_secret=None, actor_user_id="", mark=None,
                          entry: str = "host_repo", webhook_url: str = ""):
     """调用唯一复用判定，并把 `error` 分支收口成结构化 502（CS1-01/CS1-14）。
@@ -2266,6 +2271,7 @@ def _apply_webhook_reuse(hcfg, repo_key: str, existing_id, owner_webhook, *,
     reuse = resolve_webhook_reuse(
         hcfg, repo_key, existing_id, owner_webhook, stored_secret=stored_secret,
         remove_args=remove_args, remove_args_provider=remove_args_provider,
+        verify_args_provider=verify_args_provider,
         actor_user_id=actor_user_id, webhook_url=webhook_url)
     if reuse["action"] == WEBHOOK_REUSE_ERROR:
         if callable(mark):
@@ -2982,12 +2988,15 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     actor_user_id=user.get("id") or 0,
                     # 惰性求值：纯复用（库里有密钥）不需要删 hook，也就不该因为
                     # 缺所有者令牌而 400（旧写法在参数里提前调 _path_b_owner_token）。
+                    # verify_args_provider 只读 _owner_token、无 host_status 副作用；
+                    # 确定需要 rebuild 时才调用带 _fail_record 的 remove_args_provider。
+                    verify_args_provider=(lambda: ((_owner_token, owner, repo_name)
+                                                   if _owner_token else None)),
                     remove_args_provider=lambda: (_path_b_owner_token(), owner, repo_name),
                     mark=_gh_mark, entry="host_repo GitHub", webhook_url=webhook_url)
                 existing_id = _gh_reuse["hook_id"]
                 _gh_webhook_secret = _gh_reuse["secret"]
-                _hook_rebuilt = (_gh_reuse["action"] == WEBHOOK_REUSE_REBUILD
-                                 or bool(_gh_reuse.get("rebuilt")))
+                _hook_rebuilt = _reuse_rebuilt(_gh_reuse)
                 # 复用校验/自愈已下沉到 resolve_webhook_reuse（方言级，三入口同路径）。
             if existing_id:
                 # Issue #372 §16.3a: 先检查 bot 协作者状态，error 时降级到路径 B（再写 DB）
@@ -3325,8 +3334,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 webhook_url=webhook_url)
             existing_id = _reuse["hook_id"]
             _webhook_secret = _reuse["secret"]
-            _hook_rebuilt = (_reuse["action"] == WEBHOOK_REUSE_REBUILD
-                             or bool(_reuse.get("rebuilt")))
+            _hook_rebuilt = _reuse_rebuilt(_reuse)
         if existing_id:
             # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
             _db_webhook_token = ""  # 2026-12-19: 凭据列不再写任何访问凭据
@@ -3711,8 +3719,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         _webhook_secret = _reuse["secret"]
         _wh_password = _webhook_password_for_entry(_webhook_secret)
         # CS2-04：resolve 的 rebuild 已删旧 hook，本入口随后建新 hook —— 留痕记 after_rebuild
-        _hook_rebuilt = (_reuse["action"] == WEBHOOK_REUSE_REBUILD
-                         or bool(_reuse.get("rebuilt")))
+        _hook_rebuilt = _reuse_rebuilt(_reuse)
         if _reuse["action"] == WEBHOOK_REUSE_ERROR:
             _mark("webhook_mismatch", "webhook_mismatch",
                   _host_error_text("webhook_mismatch"))

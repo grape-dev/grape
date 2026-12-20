@@ -235,11 +235,7 @@ def test_s9_alignment_result_has_metric_and_audit(monkeypatch):
 
 
 def test_s10_github_reuse_route_wiring(monkeypatch):
-    """CS8-02/CS8-04：host_repo 的 GitHub 复用分支必须接自愈 helper 且常量已导入。
-
-    本轮曾漏导入 `WEBHOOK_REUSE_REUSE` 导致该分支必 NameError；这条用例守 import 面
-    与接线面（行为层由 S6 覆盖）。
-    """
+    """host_repo 分支依赖的复用常量与 resolve_webhook_reuse 接口必须可用。"""
     import inspect
 
     from src.domains.mgmt.routes import repos as repos_mod
@@ -247,11 +243,12 @@ def test_s10_github_reuse_route_wiring(monkeypatch):
     for name in ("WEBHOOK_REUSE_CREATE", "WEBHOOK_REUSE_REUSE",
                  "WEBHOOK_REUSE_REBUILD", "WEBHOOK_REUSE_ERROR"):
         assert getattr(repos_mod, name, None) is not None, f"缺失导入 {name}"
-    src = inspect.getsource(repos_mod.host_repo)
-    assert "webhook_url=webhook_url" in src, "复用判定未传 webhook_url，方言自愈无法执行"
-    rm_src = inspect.getsource(rm.resolve_webhook_reuse)
-    assert "verify_webhook_reuse" in rm_src, "GitHub 复用校验未下沉到 resolve_webhook_reuse"
-    assert '_reuse["action"]' in src, "复用分支未判定 action"
+    params = inspect.signature(rm.resolve_webhook_reuse).parameters
+    assert "webhook_url" in params and "verify_args_provider" in params
+    # 行为：verify 自愈返回 rebuilt 时，托管入口必须识别为重建（审计与文案）
+    assert repos_mod._reuse_rebuilt({"action": "reuse", "rebuilt": True}) is True
+    assert repos_mod._reuse_rebuilt({"action": "reuse", "rebuilt": False}) is False
+    assert repos_mod._reuse_rebuilt({"action": "rebuild"}) is True
 
 
 def test_s11_alignment_metric_is_registered(monkeypatch):
@@ -356,23 +353,60 @@ def test_s13_reconcile_rebuild_retries_candidates(monkeypatch):
     assert used == ["tok1", "tok2"], "首个候选失败后必须换下一个"
 
 
-def test_s14_repair_host_uses_tri_state_probe():
-    """N4：repair_host 的破坏性决策必须用 probe（unavailable 不得重建）。
+@pytest.mark.parametrize("health_action,verified,rebuilt,removed", [
+    ("healthy", True, False, False),
+    ("rebuilt", True, True, False),
+    ("unavailable", False, False, False),
+    ("unknown", False, False, False),
+])
+def test_s14_github_ping_verify_is_tri_state(monkeypatch, health_action,
+                                             verified, rebuilt, removed):
+    """verify 三态行为：健康复用、自愈重建、不可判定保留原 hook 且不删。"""
+    removed_calls = []
 
-    旧的布尔兼容层（`verify_github_webhook_ping`）会把 unavailable 压成 False；repair
-    一旦沿用它，读不到投递就会删健康 hook 再重建，并在同请求内二次校验失败 → 假
-    「修复失败」。复审 S1 已把该兼容层整体删除，本用例同时锁住「不得再引入」。
-    """
-    import inspect
+    def _verify(cfg, token, owner, repo, url, hid, sec, **kw):
+        if health_action == "rebuilt":
+            return {"action": "rebuilt", "hook_id": 88, "secret": "NEW-S"}
+        return {"action": health_action}
 
-    from src.domains.mgmt.routes import repos as repos_mod
+    def _remove(*a, **kw):
+        removed_calls.append(a)
+        return True
 
-    src = inspect.getsource(repos_mod.repair_host)
-    assert "verify_github_webhook_ping" not in src, "repair_host 不得再用布尔兼容层"
-    rm_src = inspect.getsource(rm.resolve_webhook_reuse)
-    assert "verify_webhook_reuse" in rm_src, "方言校验必须下沉到 resolve_webhook_reuse"
-    ensure_src = inspect.getsource(rm.ensure_github_hook_consistent)
-    assert "PING_MISMATCH" in ensure_src, "GitHub ping 自愈必须用三态探测（仅 mismatch 重建）"
+    hcfg = {"webhook_dialect": "github_web", "verify_webhook_reuse": _verify,
+            "remove_webhook": _remove}
+    out = rm.resolve_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="OLD-S",
+        remove_args=("tok", "o", "r"), webhook_url="https://g/hook")
+    assert out["verified"] is verified
+    assert out["rebuilt"] is rebuilt
+    assert bool(removed_calls) is removed
+    if health_action == "rebuilt":
+        assert out["hook_id"] == 88 and out["secret"] == "NEW-S"
+    elif health_action in ("unavailable", "unknown"):
+        assert out["action"] == "reuse" and out["hook_id"] == 7
+        assert out["secret"] == "OLD-S"
+
+
+def test_s14b_verify_does_not_evaluate_rebuild_token_provider():
+    """纯校验必须用无副作用的 verify_args_provider，不得求值删旧用的 provider。"""
+    called = {"rebuild_provider": 0}
+
+    def _rebuild_provider():
+        called["rebuild_provider"] += 1
+        return ("tok", "o", "r")
+
+    def _verify(cfg, token, owner, repo, url, hid, sec, **kw):
+        return {"action": "healthy"}
+
+    hcfg = {"webhook_dialect": "github_web", "verify_webhook_reuse": _verify}
+    out = rm.resolve_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="S",
+        remove_args=None, remove_args_provider=_rebuild_provider,
+        verify_args_provider=lambda: ("tok", "o", "r"),
+        webhook_url="https://g/hook")
+    assert out["action"] == "reuse" and out["verified"] is True
+    assert called["rebuild_provider"] == 0
 
 
 def test_s15_hook_missing_only_accepts_structured_404():
