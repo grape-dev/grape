@@ -1211,7 +1211,7 @@ def test_rotate_all_uses_keyset_cursor_and_advances(monkeypatch):
 
     monkeypatch.setattr(m, "rotate_repo_webhook_secret", fake)
     p1 = m.rotate_all_repo_webhook_secrets(dry_run=True, provider="gitcode", limit=2)
-    assert [k for k, *_ in []] == []
+    assert scanned[:2] == ["gitcode:acme/r00", "gitcode:acme/r01"]
     assert len(scanned) == 2
     assert p1["next_cursor"] == "gitcode:acme/r01"
     assert p1["remaining"] == 3

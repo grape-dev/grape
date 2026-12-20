@@ -2371,9 +2371,14 @@ def _rebuild_webhook_with_bot_token(repo_key: str, bot_token: str, provider: str
                 log.error(f"_rebuild_webhook_with_bot_token: persist secret readback mismatch {repo_key}; "
                           f"removing new hook {_new_hook_id}")
                 try:
-                    _prov2.remove_webhook(bot_token, owner, repo_name, int(_new_hook_id))
+                    _rolled = _prov2.remove_webhook(bot_token, owner, repo_name, int(_new_hook_id))
                 except Exception as _rh:
-                    log.warning(f"_rebuild_webhook_with_bot_token: rollback new hook failed for {repo_key}: {_rh}")
+                    log.error(f"_rebuild_webhook_with_bot_token: rollback new hook FAILED for {repo_key}; "
+                              f"orphan hook {_new_hook_id} may remain upstream: {_rh}")
+                else:
+                    if _rolled is False or _rolled is None:
+                        log.error(f"_rebuild_webhook_with_bot_token: rollback new hook FAILED for {repo_key}; "
+                                  f"remove_webhook returned {_rolled!r} for orphan hook {_new_hook_id}")
                 return ""
             _upsert_repo_credential(None, repo_key, "webhook", _secret)
         return _new_hook_id
@@ -3662,6 +3667,23 @@ def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id=""
         return False
 
 
+def _get_raw_managed_webhook_secret(repo_key: str) -> str:
+    """读取 managed_repos.webhook_secret 原始值（不解密，供锁内比对快照是否过期）。"""
+    try:
+        from src.kernel.repo_key import to_repo_key
+        repo_key = to_repo_key(repo_key)
+        if not repo_key:
+            return ""
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
+            row = c.fetchone()
+            return str(row[0] or "") if row else ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"_get_raw_managed_webhook_secret failed ({repo_key}): {e}")
+        return ""
+
+
 def get_webhook_secret(repo_key: str) -> str:
     """Issue #372: 查 managed_repos.webhook_secret（webhook 验证密钥，与 token 解耦）。
 
@@ -4069,8 +4091,10 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
         # 但**不清 webhook_secret**——否则读路径 secret 优先立刻退化为平台列 token，
         # 与上游 hook 的随机密钥错位 → 投递全量 403。
         _owner_mode = _owner_webhook_provider(provider)
-        # CS7-02：锁内不做二次查库/加解密，进入 db_lock 前先取当前密钥快照
-        _current_webhook_secret = (get_webhook_secret(repo_key) or "") if preserve_webhook_secret else ""
+        # CS7-02：锁内不做加解密；锁外先取原始快照并解密。锁内用未解密原值比对
+        # 确认快照未过期（轮换任务可能并发更新 webhook_secret），过期则不回写旧值。
+        _raw_secret_before = _get_raw_managed_webhook_secret(repo_key) if preserve_webhook_secret else ""
+        _current_webhook_secret = _decode_webhook_secret(_raw_secret_before) if preserve_webhook_secret else ""
         with db_lock:
             c = _mg_db.cursor()
             if _card_cols:
@@ -4125,8 +4149,22 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
             _upsert_repo_credential(c, repo_key, "bot", bot_token)
             # D99 收口补漏：webhook token 同步写 rc（cred_type='webhook'，N3 加密）——
             # 全局换发链同仓换 webhook token，rc 权威面不能只覆盖 bot 一类
+            _secret_stable = True
             if preserve_webhook_secret:
-                _wv = _current_webhook_secret
+                try:
+                    _raw_now = c.execute(
+                        "SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1",
+                        (repo_key,)).fetchone()
+                    _raw_now = str((_raw_now or ("",))[0] or "")
+                    _secret_stable = (_raw_now == _raw_secret_before)
+                except Exception as _re:
+                    log.warning(f"_update_repo_bot_token: verify webhook_secret snapshot failed "
+                                f"({repo_key}): {_re}")
+                    _secret_stable = False
+                _wv = _current_webhook_secret if _secret_stable else ""
+                if not _secret_stable:
+                    log.warning(f"_update_repo_bot_token: webhook_secret changed concurrently for "
+                                f"{repo_key}; skip stale rc webhook write")
             else:
                 _wv = webhook_token or bot_token or ""
             if _wv:

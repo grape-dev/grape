@@ -1754,3 +1754,10 @@ class TestResolveWebhookReuseUpstreamVerification:
         assert out["verified"] is False
         assert "unverified" in out["reason"]
         assert removed == []
+
+
+def test_resolve_rebuild_remove_false_returns_error():
+    cfg = {"remove_webhook": lambda *a: False}
+    out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 9, False,
+                                   stored_secret="", remove_args=_REMOVE_ARGS)
+    assert out["action"] == rm.WEBHOOK_REUSE_ERROR and out["reason"] == "remove_failed"

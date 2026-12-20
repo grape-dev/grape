@@ -367,3 +367,40 @@ def test_s58_rebuild_secret_persist_failure_rolls_back_new_hook(monkeypatch):
         assert mock_prov.remove_webhook.call_args.args[3] == 42
     finally:
         _delete_managed_repo(rk)
+
+
+def test_s58_rebuild_persist_fail_and_rollback_false_logs_error(monkeypatch):
+    """Critical: 回滚删除新 hook 返回 False 时必须留下可观测 error 告警。"""
+    from src.domains.mgmt.user import db as udb
+    rk = f"gitcode:acme/rbf-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=0)
+    logs = []
+
+    class _Log:
+        def error(self, msg, *a, **k):
+            logs.append(("error", str(msg)))
+
+        def warning(self, msg, *a, **k):
+            logs.append(("warning", str(msg)))
+
+        def info(self, msg, *a, **k):
+            pass
+
+        def debug(self, msg, *a, **k):
+            pass
+
+    try:
+        mock_prov = MagicMock()
+        mock_prov.setup_repo_webhook.return_value = 42
+        mock_prov.remove_webhook.return_value = False
+        monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda p: mock_prov)
+        monkeypatch.setattr(udb, "get_webhook_url", lambda: "https://srv/webhook/gitcode")
+        monkeypatch.setattr(udb, "set_managed_repo_webhook_secret", lambda *a, **kw: False)
+        monkeypatch.setattr(udb, "log", _Log())
+        got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
+        assert got == ""
+        mock_prov.remove_webhook.assert_called_once()
+        assert any(lvl == "error" and "rollback new hook FAILED" in msg
+                   for lvl, msg in logs), logs
+    finally:
+        _delete_managed_repo(rk)

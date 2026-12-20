@@ -360,7 +360,7 @@ def _prefetch_context(keys: list[str], *, rows: list | None = None,
     except Exception as e:  # noqa: BLE001
         log.warning(f"webhook secret rotation: prefetch credentials failed: {type(e).__name__}: {e}")
 
-    # 仓库级 rc 行（bot/webhook）批量解码，补齐 TokenResolver 链首的 rc 候选；
+    # 仓库级 rc bot 行批量解码，补齐 TokenResolver 链首的 rc 候选；
     # 至此全局 token / 平台列 / rc / owner 凭据全部在循环外一次取齐，不再逐仓
     # 调用 _repo_token(k)（避免 N 仓 × TokenResolver 查库）。
     try:
@@ -1033,11 +1033,15 @@ def _run_rotation_job(job_id: str, operator_id: "str | int" = 0) -> None:
                 _ROTATION_ACTIVE_JOB = ""
         return
     with _ROTATION_JOBS_LOCK:
+        _provider = job.get("provider") or ""
+        _dry_run = bool(job.get("dry_run"))
+        _cursor = str(job.get("cursor") or "")[:256]
+    # CS7-02：游标读库（get_meta_value）不得在 _ROTATION_JOBS_LOCK 内执行
+    if not _cursor:
+        _cursor = _load_rotation_cursor(_provider, _dry_run)
+    with _ROTATION_JOBS_LOCK:
         job["status"] = "running"
         job["started_at"] = _now()
-        _cursor = str(job.get("cursor") or "")[:256]
-        if not _cursor:
-            _cursor = _load_rotation_cursor(job.get("provider") or "", bool(job.get("dry_run")))
         params = {k: job[k] for k in ("dry_run", "provider", "limit", "force")}
         params["last_key"] = _cursor
         lock_key = job.get("_lock_key") or _rotation_lock_key(job.get("provider") or "")

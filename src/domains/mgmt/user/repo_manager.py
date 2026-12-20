@@ -1645,7 +1645,10 @@ def get_webhook_password(api_token: str, owner: str, repo: str, hook_id: int,
         try:
             if int((h or {}).get("id") or 0) == int(hook_id or 0):
                 return str((h or {}).get("password") or "")
-        except Exception:
+        except (TypeError, ValueError) as e:
+            from src.kernel.config import log as _log
+            _log.warning(f"get_webhook_password: malformed hook entry for "
+                         f"{owner}/{repo}#{hook_id}: {type(e).__name__}: {e}")
             continue
     return ""
 
@@ -2096,15 +2099,19 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
 
     决策表（2026-12-19 无灰度后路径 A 也恒写仓库级随机密钥）：
 
-    | 条件 | action | secret |
+    | 条件 | action | secret / verified |
     |---|---|---|
     | `existing_id` 为空 | `create` | 库内有则沿用，否则新生成 |
-    | 库内 secret 非空 | `reuse` | 库内 secret 原样（**禁止轮换**） |
+    | 库内 secret 非空且平台可回读、上游 password 一致 | `reuse` | 库内 secret 原样，`verified=True` |
+    | 库内 secret 非空且平台可回读、上游 password 不一致 | `rebuild` | 新生成（删旧 hook，避免「库内新/上游旧」错位） |
+    | 库内 secret 非空且上游不可判定（读取失败） | `reuse` | 库内 secret，`verified=False`，reason=`stored_secret_upstream_unverified` |
+    | 库内 secret 非空、平台不支持回读 | `reuse` | 库内 secret，`verified=None`（未校验） |
     | 库内 secret 空 | `rebuild` | 新生成（旧 hook 是 token-as-secret，不可沿用） |
-    | `remove_webhook` 失败 / 不可用 | `error` | 空，且调用方不得写 secret / token |
+    | `remove_webhook` 失败 / 不可用 / 返回 False | `error` | 空，且调用方不得写 secret / token |
 
-    库内 secret 与上游错位的存量由轮换引擎（`webhook_secret_rotation`）按上游回读
-    判定并修复；host/repair 的纯复用不再每次删建 hook。
+    GitCode/Gitee（gitee_v5 方言）复用前会回读 hooks 列表的 password 做比对；
+    GitHub 方言不上报 password，结果 `verified=None`。存量错位仓自动在复用入口收敛
+    （不一致即重建），轮换引擎仍负责全量兜底。
 
     参数：
       `hcfg`         平台卡派生配置（需含 `remove_webhook`，与 find/setup 同源）；
@@ -2119,9 +2126,11 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
 
       `actor_user_id` 触发本次判定的操作者（写审计用；后台任务可留空）。
 
-    返回 `{"action", "secret", "hook_id", "reason"}`：
+    返回 `{"action", "secret", "hook_id", "reason", "verified"}`：
       `create`/`rebuild` → `hook_id=0`，调用方按 secret 建新 hook；
       `reuse` → `hook_id=existing_id`，调用方直接用（**绝不重新生成密钥**）；
+        `verified=True` 上游 password 已回读一致；`False` 上游读取失败不可校验；
+        `None` 平台不支持回读 password。
       `error` → `hook_id=existing_id`，调用方必须结构化失败（不写 secret、不写 token）。
     """
     cfg = hcfg or {}
@@ -2140,7 +2149,8 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
 
     def _result(action: str, secret: str, hook_id: int | None, reason: str) -> dict:
         out = {"action": action, "secret": secret,
-               "hook_id": int(hook_id or 0), "reason": reason}
+               "hook_id": int(hook_id or 0), "reason": reason,
+               "verified": None}
         # C3：凡是「动上游对象」的分支都留痕——create（新建 hook）、rebuild（删旧建新）、
         # error（该删而没删成）。reuse 纯复用不动上游，不在此列（否则日常托管刷满审计链）。
         if action in (WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR):
@@ -2167,7 +2177,6 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
         # 上游仍是旧 token，直接复用会返回假成功（GitCode/Gitee hooks 回显 password）。
         _read_pw = cfg.get("read_webhook_password")
         _v_args = tuple(remove_args) if remove_args else None
-        _reuse_verified = None
         if callable(_read_pw) and _v_args and len(_v_args) >= 3:
             try:
                 _upstream_pw = _read_pw(_v_args[0], _v_args[1], _v_args[2], existing_id)
@@ -2188,10 +2197,9 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                 return _res
             # 上游仍是旧值：删旧重建，不能假重复用
             _upstream_mismatch = True
-            _reuse_verified = False
         else:
             _res = _result(WEBHOOK_REUSE_REUSE, stored, existing_id, "stored_secret")
-            _res["verified"] = _reuse_verified
+            _res["verified"] = None
             return _res
 
     # 库内无密钥（或上游 password 与库内不一致）：旧 hook 只能删旧重建。
@@ -2214,11 +2222,16 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
             f"({repo_key}, reason={reason})")
         return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_unavailable")
     try:
-        remove(*args, existing_id)
+        _removed = remove(*args, existing_id)
     except Exception as e:  # noqa: BLE001 - 删旧失败即 loud fail，不写任何凭据
         log.warning(
             f"resolve_webhook_reuse: remove old webhook failed (loud fail, no secret written) "
             f"{repo_key} hook={existing_id}: {e}")
+        return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_failed")
+    if _removed is False:
+        log.warning(
+            f"resolve_webhook_reuse: remove old webhook returned false (loud fail, no secret written) "
+            f"{repo_key} hook={existing_id}")
         return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_failed")
     return _result(WEBHOOK_REUSE_REBUILD, new_webhook_secret(), 0, reason)
 
