@@ -251,29 +251,36 @@ def _register_pr_review_dedupe_keys(c, repo_key: str, payload, event_seq: int) -
         log.warning(f"PR review dedupe keys register failed repo={repo_key} seq={event_seq}: {e}")
 
 
-def _resolve_org_id_before_lock(repo_key: str) -> str:
-    """在取 runtime 域锁之前解析组织 id（该函数内部要取进程主锁，不能与域锁嵌套）。"""
-    from src.domains.mgmt.public import get_org_id_by_repo_key
-    return get_org_id_by_repo_key(repo_key)
+def _resolve_org_id_before_lock(repo_key: str) -> str | None:
+    """在取 runtime 域锁之前解析组织 id（内部要取进程主锁，不能与域锁嵌套）。
+
+    失败返回 ``None`` 并记 warning，由调用方按既有写入失败语义返回 0，不向调用方
+    抛出锁外解析引入的新异常。
+    """
+    try:
+        from src.domains.mgmt.public import get_org_id_by_repo_key
+        return get_org_id_by_repo_key(repo_key)
+    except Exception as e:  # noqa: BLE001 - 保持 append_* 既有「异常返回 0」契约
+        log.warning(f"resolve org_id before event lock failed repo={repo_key}: {e}")
+        return None
 
 
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
                       entity_type: str, idempotency_key: str,
-                      completed_at: str, org_id: str | None = None) -> int:
+                      completed_at: str, org_id: str) -> int:
     """在调用方已持 db_lock/事务内 INSERT 一条事件，返回 seq（失败返回 0）。
 
     不 commit：由调用方统一提交，便于排队幂等「查重 + 插入」在同一事务内原子完成
     （Issue #1667 审查修复②）。
 
-    ``org_id``：调用方应在持有 runtime 域锁**之前**解析并传入——``get_org_id_by_repo_key``
-    要取进程主锁，在 runtime 域锁内取它会把两把锁的获取顺序倒置成
-    runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
+    ``org_id`` 必填：调用方必须在持有 runtime 域锁**之前**解析并传入——
+    ``get_org_id_by_repo_key`` 要取进程主锁，在 runtime 域锁内取它会把两把锁的获取
+    顺序倒置成 runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
     """
     if org_id is None:
-        from src.domains.mgmt.public import get_org_id_by_repo_key
-        org_id = get_org_id_by_repo_key(repo_key)
+        raise ValueError("org_id must be resolved before acquiring the runtime lock")
     _org_id = org_id
     _payload_json = json.dumps(payload or {})
     # Issue #4339：超 MEDIUMTEXT 上限直接拒绝（返回 0 = 既有写入失败语义），绝不截断落库。
@@ -893,6 +900,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return 0
     with db_lock:
         _replay_round = 0
         while True:
@@ -978,6 +987,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
     _qmeta["context_key"] = context_key
     _payload["_a2a_queue"] = _qmeta
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return 0
     with db_lock:
         _replay_round = 0
         while True:
@@ -2328,6 +2339,8 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
     }
     _seq = 0
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return 0
     with db_lock:
         try:
             c = db.cursor()

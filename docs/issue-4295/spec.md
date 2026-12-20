@@ -97,7 +97,7 @@
 
 | 风险 | 缓解 |
 |---|---|
-| 有界等锁把长任务打成 503 | 只约束**HTTP 请求线程**（`path_var` 非空，含内部触发的长任务端点）；后台 sweeper/refresh/批处理无请求上下文 → 保持无界；长任务端点可局部 `foreground_lock_budget(0)` 关闭预算；`DB_LOCK_ACQUIRE_TIMEOUT_S=0` 可整体关闭 |
+| 有界等锁把长任务打成 503 | 只约束**HTTP 请求线程**（`path_var` 非空，含内部触发的长任务端点）；后台线程/批处理与域锁改用 `DB_LOCK_BG_ACQUIRE_TIMEOUT_S`（默认 300s，占位待测，`<=0` 关闭）作为上限；长任务端点可局部 `foreground_lock_budget(0)` 关闭预算；`DB_LOCK_ACQUIRE_TIMEOUT_S=0` 可整体关闭（两者都保持无界等锁，不受后台上限约束） |
 | 超时抛点若在临界区内会造成"未加锁的 DB 写" | 抛出点固定在 `__enter__`/`acquire()` 返回前——**进入临界区之前**，块体不执行；用例断言 `entered == []` |
 | 看门狗日志风暴 / 抓栈开销 | 同 owner 60s 去重、ERROR 级别、栈深截断 15 帧、只读快照不动锁 |
 | RLock 可重入导致加锁函数内层再次 `with db_lock` 误超时 | 同线程重入立即成功（预算不参与），用例 `test_reentrant_acquisition_never_times_out` |
@@ -109,4 +109,5 @@
 
 四项均可独立关闭且不改锁语义：`DB_LOCK_ACQUIRE_TIMEOUT_S=0`（无界等锁）、
 `DB_LOCK_WATCHDOG_S=0`（关看门狗）、`DB_LOCK_TIMEOUT_LOG_DEDUP_S=0`（超时日志不去重）、
-门禁脚本可从 `make lint` 摘除；通知投递位置回退是纯代码回滚（无数据迁移）。
+门禁脚本可从 `make lint` 摘除；新增开关 `DB_LOCK_BG_ACQUIRE_TIMEOUT_S=0`（关闭后台有界等锁）、
+`DB_LOCK_LEAK_AUTO_RESET=0`（默认关，关闭泄漏锁自动重建）；通知投递位置回退是纯代码回滚（无数据迁移）。
