@@ -2595,7 +2595,10 @@ def _repo_bot_token_value(repo_key: str) -> str:
                     f"WHERE repo_key=? AND {_col}!='' LIMIT 1", (repo_key,))
                 row = c.fetchone()
                 if row:
-                    return _decrypt_repo_secret(row[0] or "")
+                    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                    _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
+                    if _tok:
+                        return _tok
             except Exception:
                 pass
         # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
@@ -2603,7 +2606,10 @@ def _repo_bot_token_value(repo_key: str) -> str:
             # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
             row = _insight_public.repo_credential_meta(repo_key, "bot")
             if row:
-                return _decrypt_repo_secret(row[0] or "")
+                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
+                if _tok:
+                    return _tok
         except Exception:
             pass
         return ""
@@ -2767,7 +2773,8 @@ def _platform_bot_token(provider: str) -> str:
     if not enc:
         return ""
     try:
-        return _decrypt_repo_secret(enc) or ""
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        return decrypt_field_or_empty(enc, field="bot_token", repo_key=f"{provider}:") or ""
     except Exception:
         return ""
 
@@ -2781,6 +2788,7 @@ def global_bot_token_decrypt_failed(provider: str) -> bool:
     enc = _platform_bot_row(provider).get("token_enc") or ""
     if not enc:
         return False
+    # 本函数必须区分「解密失败」与「未配置」，故不能走吞异常的 decrypt_field_or_empty
     try:
         return not (_decrypt_repo_secret(enc) or "")
     except Exception:
@@ -3628,7 +3636,10 @@ def get_platform_webhook_token(repo_key: str) -> str:
             c = _mg_db.cursor()
             c.execute(f"SELECT {col} FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
             row = c.fetchone()
-        return _decrypt_repo_secret(row[0] or "") if row else ""
+        if not row:
+            return ""
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        return decrypt_field_or_empty(row[0] or "", field="webhook_token", repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_platform_webhook_token: read failed ({repo_key}): {e}")
         return ""
@@ -4414,13 +4425,14 @@ def get_webhook_token_by_repo(full_name: str, provider: str = "") -> str:
     # ===== 锁外：解密 / rc 回落 =====
     if _kind == "secret":
         # Issue #5374 C1：读侧解密（历史明文原样返回；解不开按未配置 → 回落 rc）
-        _dec = _decode_webhook_secret(_raw)
+        _dec = _decode_webhook_secret(_raw, repo_key=_rc_key)
         if _dec:
             return _dec
         return get_repo_credential_value(_rc_key, "webhook") or ""
     if _kind == "column":
         # N3：列值通道加密，读侧解密；空值时 S85 列冻结补漏——rc 回落
-        _tok = _decrypt_repo_secret(_raw)
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        _tok = decrypt_field_or_empty(_raw, field="webhook_token", repo_key=_rc_key)
         if _tok:
             return _tok
         return get_repo_credential_value(_rc_key, "webhook") or ""
@@ -8042,7 +8054,10 @@ def get_repo_credential_value(repo_key: str, cred_type: str) -> str:
     N3：返回前统一解密（历史明文行经 decrypt 明文兼容原样返回）。"""
     try:
         # 凭据表归 insight：单条读取走该域原语（未解密，由本函数统一解密）
-        return _decrypt_repo_secret(_insight_public.repo_credential_value(repo_key, cred_type))
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        return decrypt_field_or_empty(
+            _insight_public.repo_credential_value(repo_key, cred_type),
+            field=cred_type or "repo_credential", repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_repo_credential_value failed: {e}")
         return ""

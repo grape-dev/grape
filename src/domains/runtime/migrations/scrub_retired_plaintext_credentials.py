@@ -100,9 +100,12 @@ def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:
                 cur = c.execute(
                     f"UPDATE {table} SET {col} = '' WHERE id IN ({placeholders})",
                     tuple(ids))
-                changed = getattr(cur, "rowcount", len(ids))
+                _rc = getattr(cur, "rowcount", None)
+                # rowcount==0 是合法结果（并发已清/条件不命中），不得回退为 len(ids) 虚增；
+                # 仅驱动不提供 rowcount（None/负值）时按本批选中的行数计数。
+                changed = len(ids) if _rc is None or _rc < 0 else int(_rc)
                 db.commit()
-            report["scrubbed"] += int(changed if changed and changed > 0 else len(ids))
+            report["scrubbed"] += changed
             report["batches"] += 1
             last_id = ids[-1]
             if len(ids) < SCRUB_BATCH_SIZE:

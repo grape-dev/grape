@@ -235,21 +235,41 @@ def test_s9_alignment_result_has_metric_and_audit(monkeypatch):
 
 
 def test_s10_github_reuse_route_wiring(monkeypatch):
-    """host_repo 分支依赖的复用常量与 resolve_webhook_reuse 接口必须可用。"""
-    import inspect
-
+    """复用接线行为：verify 阶段只求值 verify_args_provider，不触发删旧 provider。"""
     from src.domains.mgmt.routes import repos as repos_mod
 
     for name in ("WEBHOOK_REUSE_CREATE", "WEBHOOK_REUSE_REUSE",
                  "WEBHOOK_REUSE_REBUILD", "WEBHOOK_REUSE_ERROR"):
         assert getattr(repos_mod, name, None) is not None, f"缺失导入 {name}"
-    params = inspect.signature(rm.resolve_webhook_reuse).parameters
-    assert "webhook_url" in params and "verify_args_provider" in params
-    # 行为：verify 自愈返回 rebuilt 时，托管入口必须识别为重建（审计与文案）
-    assert repos_mod._reuse_rebuilt({"action": "reuse", "rebuilt": True}) is True
-    assert repos_mod._reuse_rebuilt({"action": "reuse", "rebuilt": False}) is False
-    assert repos_mod._reuse_rebuilt({"action": "rebuild"}) is True
 
+    called = {"verify": 0, "rebuild": 0}
+
+    def _verify(cfg, token, owner, repo, url, hid, sec, **kw):
+        called["verify"] += 1
+        return {"action": "healthy"}
+
+    def _rebuild_provider():
+        called["rebuild"] += 1
+        return ("tok", "o", "r")
+
+    hcfg = {"webhook_dialect": "github_web", "verify_webhook_reuse": _verify}
+    out = repos_mod._apply_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="S",
+        remove_args=None, remove_args_provider=_rebuild_provider,
+        verify_args_provider=lambda: ("tok", "o", "r"),
+        webhook_url="https://g/hook")
+    assert out["action"] == "reuse" and out["verified"] is True
+    assert out["hook_id"] == 7 and out["rebuilt"] is False
+    assert called == {"verify": 1, "rebuild": 0}
+
+    # ping 自愈重建结果必须透出 rebuilt=True，供路由审计/文案识别
+    hcfg["verify_webhook_reuse"] = lambda *a, **kw: {
+        "action": "rebuilt", "hook_id": 88, "secret": "NEW-S"}
+    out2 = repos_mod._apply_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="S",
+        remove_args=("tok", "o", "r"), webhook_url="https://g/hook")
+    assert out2["action"] == "reuse" and out2["rebuilt"] is True
+    assert out2["hook_id"] == 88 and out2["secret"] == "NEW-S"
 
 def test_s11_alignment_metric_is_registered(monkeypatch):
     """A13：指标必须真正注册进 registry（不能只有常量与写入函数）。"""
