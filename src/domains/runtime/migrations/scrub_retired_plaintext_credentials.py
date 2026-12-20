@@ -27,6 +27,10 @@ SCRUB_TARGETS = (
     ("agent_tasks", "repo_gitcode_token"),
 )
 
+# 每批 LIMIT + 独立事务：线上 agent_tasks 有数十万行/近十万非空 token，
+# 单条全表 UPDATE 会长时间持行锁阻塞任务写入，必须按主键 keyset 分批提交。
+SCRUB_BATCH_SIZE = 500
+
 
 def _columns(c, table: str) -> set[str]:
     try:
@@ -55,11 +59,12 @@ def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:
         "missing": [],
         "non_owner_skip": [],
         "error": "",
+        "batches": 0,
     }
-    with db_lock:
-        c = db.cursor()
-        for table, col in SCRUB_TARGETS:
-            key = f"{table}.{col}"
+    for table, col in SCRUB_TARGETS:
+        key = f"{table}.{col}"
+        with db_lock:
+            c = db.cursor()
             cols = _columns(c, table)
             if col not in cols:
                 report["missing"].append(key)
@@ -70,16 +75,41 @@ def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:
             ).fetchone()
             n = int((row or (0,))[0] or 0)
             report["per_target"][key] = n
-            if not dry_run and n:
-                c.execute(
-                    f"UPDATE {table} SET {col} = '' WHERE {col} IS NOT NULL AND {col} != ''")
-                report["scrubbed"] += n
-        if report["scrubbed"]:
-            db.commit()
+        if dry_run or not n:
+            continue
+        # keyset 分批：首轮任意 ORDER BY id LIMIT，后续 AND id > last_id；每批提交。
+        last_id = None
+        while True:
+            with db_lock:
+                c = db.cursor()
+                if last_id is None:
+                    rows = c.execute(
+                        f"SELECT id FROM {table} "
+                        f"WHERE {col} IS NOT NULL AND {col} != '' "
+                        f"ORDER BY id LIMIT ?", (SCRUB_BATCH_SIZE,)).fetchall()
+                else:
+                    rows = c.execute(
+                        f"SELECT id FROM {table} "
+                        f"WHERE {col} IS NOT NULL AND {col} != '' AND id > ? "
+                        f"ORDER BY id LIMIT ?", (last_id, SCRUB_BATCH_SIZE)).fetchall()
+                ids = [r[0] for r in rows]
+                if not ids:
+                    break
+                placeholders = ",".join("?" for _ in ids)
+                cur = c.execute(
+                    f"UPDATE {table} SET {col} = '' WHERE id IN ({placeholders})",
+                    tuple(ids))
+                changed = getattr(cur, "rowcount", len(ids))
+                db.commit()
+            report["scrubbed"] += int(changed if changed and changed > 0 else len(ids))
+            report["batches"] += 1
+            last_id = ids[-1]
+            if len(ids) < SCRUB_BATCH_SIZE:
+                break
     log.info(
         f"202612190002 退役凭据列清理完成（dry_run={dry_run} scrubbed={report['scrubbed']} "
         f"per_target={report['per_target']} missing={report['missing']} "
-        f"non_owner_skip={report['non_owner_skip']}）")
+        f"batches={report['batches']} non_owner_skip={report['non_owner_skip']}）")
     return report
 
 

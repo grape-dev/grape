@@ -58,6 +58,25 @@ def test_scrub_clears_retired_columns_and_is_idempotent(monkeypatch, rt_db):
     assert rep2["scrubbed"] == 0
 
 
+def test_scrub_uses_keyset_batches(monkeypatch, rt_db):
+    from src.domains.runtime.migrations import (
+        scrub_retired_plaintext_credentials as mod,
+    )
+
+    monkeypatch.setattr(mod, "SCRUB_BATCH_SIZE", 2)
+    rt_db.execute(
+        "INSERT INTO agent_tasks (id, repo_gitcode_token) VALUES "
+        "('t1','a'),('t2','b'),('t3','c'),('t4','d'),('t5','e')"
+    )
+    rt_db.commit()
+    rep = mod.scrub_retired_plaintext_credentials()
+    assert rep["scrubbed"] == 5
+    assert rep["batches"] == 3
+    assert rt_db.execute(
+        "SELECT COUNT(*) FROM agent_tasks WHERE repo_gitcode_token != ''"
+    ).fetchone()[0] == 0
+
+
 def test_scrub_reports_missing_targets(monkeypatch, rt_db):
     from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
         scrub_retired_plaintext_credentials as scrub,
