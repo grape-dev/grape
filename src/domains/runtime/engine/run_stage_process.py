@@ -342,6 +342,11 @@ def spawn_detached(argv, *, cwd=None, stdout_path=None, stderr_path=None,
     if not command or not command[0]:
         raise StageProcessSpawnError("spawn 需要非空 argv")
 
+    # 子进程不得继承密钥环本地运维权限标记（否则单进程父进程派生的 stage
+    # 子进程会同时满足 caller_domain()==None + 标记，绕过写/DDL 门禁）。
+    from src.kernel.security_audit import strip_keyring_local_admin_env
+    child_env = strip_keyring_local_admin_env(env)
+
     stdout = _open_redirect(stdout_path)
     stderr = _open_redirect(stderr_path)
     try:
@@ -354,7 +359,7 @@ def spawn_detached(argv, *, cwd=None, stdout_path=None, stderr_path=None,
                 stderr=stderr,
                 start_new_session=True,
                 close_fds=True,
-                env=env,
+                env=child_env,
             )
         except Exception as exc:  # noqa: BLE001 - 统一收敛为可判定启动失败
             raise StageProcessSpawnError(f"spawn 失败: {exc}") from exc

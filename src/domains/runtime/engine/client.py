@@ -637,9 +637,13 @@ class RuntimeClient:
             )
         return self._poll_session_obj
 
-    async def get_task_env_full(self, task_id: str) -> dict:
+    async def get_task_env_full_with_extra(self, task_id: str) -> tuple[dict, bool, dict]:
+        """返回 (env, env_extra_included, env_extra_plain)——结果按调用返回，不存实例状态（并发任务安全）。"""
         data = await self._request("GET", f"/api/runtime/tasks/{task_id}/env", retries=2)
         if data:
+            _included = bool(data.get("env_extra_included"))
+            _plain = data.get("env_extra_plain")
+            _plain = _plain if isinstance(_plain, dict) else {}
             # [repo-llm-credential spec A] 透传 env 之外的显式失败标记（llm_cred_missing/
             # hint）——worker 据此不建箱、任务 fail 带指引。
             # Issue #4767：组装异常标记（env_error）与 error_code（LLM_CRED_MISSING /
@@ -658,7 +662,7 @@ class RuntimeClient:
                     _env["error_code"] = data.get("error_code", "")
                 if data.get("env_assembly_stage"):
                     _env["env_assembly_stage"] = data.get("env_assembly_stage", "")
-            return _env
+            return _env, _included, _plain
         # [Issue #4783 QA 复审 Optional] _request 重试耗尽/空响应此前返回 {}——worker
         # 无 llm_cred_missing 标记会静默继续（不重试也不 fail，缺 LLM key 跑到引擎侧
         # 才报晦涩 401）。改为映射 llm_cred_missing + source=env_error（stage=fetch_env，
@@ -671,7 +675,12 @@ class RuntimeClient:
             "llm_cred_stage": "fetch_env",
             "llm_cred_cause": f"http_{_http_err.get('status', 0)}",
             "llm_cred_hint": "任务环境获取失败（worker 侧 /env 请求失败），请查看平台日志后重试",
-        }
+        }, False, {}
+
+    async def get_task_env_full(self, task_id: str) -> dict:
+        # 用未绑定调用：测试 stub 可能只实现 _request 而不继承本类的方法解析
+        _env, _included, _plain = await RuntimeClient.get_task_env_full_with_extra(self, task_id)
+        return _env
 
     async def issue_proxy_token_remote(self, task_id: str, backend_name: str = "") -> str:
         body = {"backend_name": backend_name} if backend_name else {}
@@ -989,11 +998,18 @@ class RuntimeClient:
             return [], "network"
         return [], f"http_{status}"
 
-    async def get_task_env(self, task_id: str) -> dict:
+    async def get_task_env_with_extra(self, task_id: str) -> tuple[dict, bool, dict]:
+        """返回 (env, env_extra_included, env_extra_plain)——结果按调用返回，不存实例状态（并发任务安全）。"""
         data = await self._request("GET", f"/api/runtime/tasks/{task_id}/env", retries=1)
         if not data:
-            return {}
-        return data.get("env") or {}
+            return {}, False, {}
+        _plain = data.get("env_extra_plain")
+        _plain = _plain if isinstance(_plain, dict) else {}
+        return (data.get("env") or {}), bool(data.get("env_extra_included")), _plain
+
+    async def get_task_env(self, task_id: str) -> dict:
+        _env, _included, _plain = await RuntimeClient.get_task_env_with_extra(self, task_id)
+        return _env
 
     async def report_progress(self, task_id: str, summary: str = "", step: int = 0,
                               total: int = 0, engine_uid: str = ""):

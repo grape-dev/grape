@@ -12,6 +12,12 @@ from typing import Any
 
 from src.kernel import db_registry, session_manager
 from src.kernel.db import t_mgmt
+from src.kernel.security_keyring_store import (
+    META_KEY as _KEYRING_META_KEY,
+    TABLE_DDL as _KEYRING_TABLE_DDL,
+    TABLE_NAME as _KEYRING_TABLE_NAME,
+    verify_table as _verify_keyring_table_on_conn,
+)
 
 _DOMAIN = "mgmt"
 
@@ -529,3 +535,100 @@ class MgmtServiceLocal(MgmtService):
         from src.domains.mgmt import public as _public  # noqa: PLC0415
 
         return _public.repo_platform_cards(enabled_only=bool(enabled_only))
+    # ---- 安全密钥环跨域契约（A11） ----
+
+    @staticmethod
+    def _require_keyring_writer(operation: str) -> None:
+        """密钥环写/DDL 只允许 mgmt 域或显式本地运维入口。
+
+        runtime / insight / worker 等非 mgmt 域即使经 matrix_forces_lib 拿到
+        Local 实例，也不得改 mgmt 域的安全配置表（最小权限；旧 kernel 直连
+        时代没有这层边界）。
+
+        ``caller_domain() is None`` 不再默认放行：CLI 入口（及单进程 main /
+        测试夹具）必须显式开启进程内能力并设置 ``GRAPE_KEYRING_LOCAL_ADMIN=1``，避免未配置
+        域角色的生产进程被当成「本地运维」。
+        """
+        from src.kernel.gsb.provider import caller_domain
+        from src.kernel.security_audit import (
+            KEYRING_LOCAL_ADMIN_ENV,
+            KEYRING_LOCAL_ADMIN_VALUE,
+            keyring_local_admin_enabled,
+        )
+        caller = caller_domain()
+        if caller == "mgmt":
+            return
+        if caller is None and keyring_local_admin_enabled():
+            return
+        raise PermissionError(
+            f"{operation} 仅允许 mgmt 域或显式本地运维入口"
+            f"（{KEYRING_LOCAL_ADMIN_ENV}={KEYRING_LOCAL_ADMIN_VALUE}）调用（caller={caller}）")
+
+    def get_security_keyring_raw(self) -> dict:
+        """读 mgmt 自有表原始密文状态；异常按 unavailable 返回给调用方回退/告警。"""
+        try:
+            from src.kernel import db_registry
+            with db_registry.read_cursor_for("mgmt") as c:
+                row = c.execute(
+                    f"SELECT value FROM {_t(_KEYRING_TABLE_NAME)} WHERE key_name=?",
+                    (_KEYRING_META_KEY,)).fetchone()
+        except Exception as e:  # noqa: BLE001 - 契约语义：DB/表不可用返回状态，不抛
+            return {"state": "unavailable", "raw": "",
+                    "error": f"{type(e).__name__}: {e}"}
+        if row is None:
+            return {"state": "absent", "raw": "", "error": ""}
+        raw = str(row[0] or "")
+        if not raw:
+            return {"state": "absent", "raw": "", "error": ""}
+        return {"state": "ok", "raw": raw, "error": ""}
+
+    def save_security_keyring_raw(self, raw: str) -> str:
+        """写入/更新 mgmt 自有表密文行（仅 mgmt/本地运维可写）。"""
+        self._require_keyring_writer("save_security_keyring_raw")
+        import time as _time
+        import uuid as _uuid
+        from src.kernel import db_registry
+        now = _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime())
+        try:
+            with db_registry.cursor_for("mgmt", write=True) as c:
+                row = c.execute(
+                    f"SELECT id FROM {_t(_KEYRING_TABLE_NAME)} WHERE key_name=?",
+                    (_KEYRING_META_KEY,)).fetchone()
+                if row is not None:
+                    c.execute(
+                        f"UPDATE {_t(_KEYRING_TABLE_NAME)} "
+                        "SET value=?, updated_at=? WHERE id=?",
+                        (raw, now, row[0]))
+                else:
+                    c.execute(
+                        f"INSERT INTO {_t(_KEYRING_TABLE_NAME)} "
+                        "(id, key_name, value, updated_at) VALUES (?, ?, ?, ?)",
+                        (_uuid.uuid4().hex, _KEYRING_META_KEY, raw, now))
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"security_keyring 写 DB 失败：{e}") from e
+        return raw
+
+    def ensure_security_keyring_table(self) -> None:
+        """在 mgmt 自有库幂等建表（仅 mgmt/本地运维可写）。"""
+        self._require_keyring_writer("ensure_security_keyring_table")
+        from src.kernel import db_registry
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            c.execute(_KEYRING_TABLE_DDL)
+
+    def verify_security_keyring_table(self) -> bool:
+        """校验 mgmt 自有库存在密钥环表（复用 kernel 侧共享方言校验）。
+
+        缺表由查询本身返回 False；连接/权限/驱动异常记录上下文 warning 后向上抛出，
+        不再把数据库故障伪装成「表不存在」。
+        """
+        from src.kernel import db_registry
+        try:
+            with db_registry.read_cursor_for("mgmt") as c:
+                return bool(_verify_keyring_table_on_conn(c))
+        except Exception as e:
+            log.warning(
+                "security_keyring table verify failed (%s): %s",
+                type(e).__name__, e,
+            )
+            raise
+

@@ -6,7 +6,7 @@
 - 服务端换票 target 选择：external → 票面 base_url 指独立进程入口；
   embedded → 指本服务 server_url（既有行为不变）
 - scripts/grape-broker-run.py：可导入构建 app（挂同一 router + healthz）；
-  缺 GRAPE_LLM_TOKEN_SECRET 拒启（embedded keyring 回退跨进程不可用）
+  config 轮换池或 GRAPE_LLM_TOKEN_SECRET 二选一，两者都缺拒启（embedded keyring 回退跨进程不可用）
 """
 import os
 import subprocess
@@ -122,6 +122,33 @@ def test_broker_run_script_requires_secret():
         capture_output=True, text=True, timeout=60, env=env)
     assert out.returncode == 2, (out.returncode, out.stderr[-200:])
     assert "GRAPE_LLM_TOKEN_SECRET" in out.stderr
+
+
+def test_broker_run_script_accepts_config_secret_pool(monkeypatch):
+    """独立数据面允许只配 security.json llm_broker 轮换池（无需 env 回退）。"""
+    import importlib.util
+
+    from src.kernel import security_config as sc
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    spec = importlib.util.spec_from_file_location(
+        "grape_broker_run_secret_test", os.path.join(repo_root, "scripts", "grape-broker-run.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
+    monkeypatch.setattr(sc, "_load", lambda: {
+        "llm_broker": {"secret_keys": "bk1:" + "s" * 40, "kid_current": "bk1"}})
+    assert mod._secret_config_error() == ""
+
+    monkeypatch.setattr(sc, "_load", lambda: {
+        "llm_broker": {"secret_keys": "bk1:" + "s" * 40}})
+    assert "kid_current" in mod._secret_config_error()
+
+    monkeypatch.setattr(sc, "_load", lambda: {})
+    assert "GRAPE_LLM_TOKEN_SECRET" in mod._secret_config_error()
+    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "x" * 40)
+    assert mod._secret_config_error() == ""
 
 
 

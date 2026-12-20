@@ -15684,3 +15684,22 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
+
+
+# ===== 安全密钥环表归 mgmt（A11 复审整改）：mgmt 表 + 旧 runtime meta 行一次性搬移 =====
+# 原实现把 platform 级 security_keyring 密文行放进 runtime 域 meta 表，mgmt 进程
+# 直接读 runtime 表违反表归属；新表 grape_t_security_keyring 归 mgmt，主键 UUID。
+from src.domains.mgmt.migrations.security_keyring_table import (  # noqa: E402
+    ensure_table as _fn_security_keyring_table,
+    verify_table as _postcheck_security_keyring_table,
+)
+register_migration(
+    version="202612200001",
+    name="create-security-keyring-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_security_keyring_table,
+    post_check=_postcheck_security_keyring_table,
+)
+from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
+_NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))

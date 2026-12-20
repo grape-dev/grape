@@ -71,3 +71,33 @@ class MgmtService(ABC):
         其它进程没有它的库（拆库拓扑）或只有陈旧副本（单库回落到别的库）。
         凭据列（bot_token_enc / client_*_enc）**不出域**，由 mgmt 侧原语保证。
         """
+
+    # ---- 安全密钥环跨域契约（A11）：所有域进程经本契约访问 mgmt 自有表 ----
+    # mgmt 恒走 Local Provider（禁止矩阵强制 lib）；Remote 四个方法全部显式 fail-closed，
+    # 不提供 mgmt 内部 HTTP 读取端点，避免扩大高敏配置攻击面。
+
+    @abstractmethod
+    def get_security_keyring_raw(self) -> dict:
+        """读取 `grape_t_security_keyring` 原始密文状态（仅 Local/mgmt 可用；Remote 显式失败）。
+
+        返回 ``{"state": "ok"|"absent"|"unavailable", "raw": str, "error": str}``；
+        只返回密文行，不返回明文配置，不直接暴露表名/SQL 给调用域。
+        Remote Provider 不实现远程读取，调用即抛 ``RuntimeError``（无内部 HTTP 端点）。
+        """
+
+    @abstractmethod
+    def save_security_keyring_raw(self, raw: str) -> str:
+        """写入/更新 `grape_t_security_keyring` 密文行并返回 raw（仅 Local/mgmt；Remote 显式失败）。
+
+        Local 内校验调用方域：仅 mgmt 域或本地运维 CLI/测试可写；runtime/insight/worker
+        抛 ``PermissionError``。Remote 调用即抛 ``RuntimeError``。
+        """
+
+    @abstractmethod
+    def ensure_security_keyring_table(self) -> None:
+        """在 mgmt 自有库幂等创建密钥环表（仅 Local/mgmt；Remote 显式失败）。"""
+
+    @abstractmethod
+    def verify_security_keyring_table(self) -> bool:
+        """校验 mgmt 自有库存在密钥环表（仅 Local/mgmt；Remote 显式失败）。"""
+

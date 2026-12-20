@@ -1115,3 +1115,38 @@ groups:
         annotations:
           summary: "PAT 403 -> OAuth fallback failing ({{ $value }} in 10m)"
           description: "The same-user OAuth fallback for scope-less PATs failed {{ $value }} times in 10 minutes. Failures mean the 403 could not be rescued and is re-raised verbatim, i.e. those users still see the original permission error; a rising rate usually means the login (OAuth) token was also revoked or expired. Check the `pat_403_fallback_failed` logs / `credential_usage_log` rows (`operation=pat_403_oauth_fallback_failed`) for user_id and repo_key. See Issue #7347."
+
+      # A13 复审：安全密钥轮换失败（单次即告警；轮换失败会导致新签发/验签窗口错配）。
+      # 标签只含 operation/error_type（无密钥/kid/路径）；处置看 security rotation 日志与
+      # `scripts/rotate_security_keys.py --status`。阈值：1 小时 >0 次。
+      - alert: GrapeSecurityRotationFailed
+        expr: sum by (operation, error_type) (increase(grape_security_rotation_errors_total[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Security key rotation failed (operation={{ $labels.operation }}, error={{ $labels.error_type }})"
+          description: "Security key rotation operation {{ $labels.operation }} failed {{ $value }} time(s) in the last hour (error={{ $labels.error_type }}). Check security rotation logs and `rotate_security_keys.py --status`; do not assume new signing keys propagated."
+
+      # A13 复审：轮换长期未成功落地。阈值推导：默认 check_interval=60min / interval_days=30，
+      # 40 天 = 30 天默认轮换周期 + 10 天宽限余量；仅对已成功轮换过的域产生序列（未启用域不告警）。
+      - alert: GrapeSecurityRotationStale
+        expr: time() - max by (domain) (grape_security_rotation_last_success_timestamp_seconds) > 40 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Security key rotation has not succeeded for 40+ days (domain={{ $labels.domain }})"
+          description: "Domain {{ $labels.domain }} has had no applied security key rotation for more than 40 days (default interval 30 days + 10 days margin). Check scheduler enabled/mode/pool config and `rotate_security_keys.py --status`."
+
+      # A13 复审：shared 模式 pending 旋转长时间未 finalize（stage 后崩溃/传播阻塞）。
+      # 阈值 3600s 为运行上界推导（默认 propagation_seconds=5s，pending 正常应在一个周期内
+      # finalize；超过 1 小时视为异常僵持，属规则推导值，生产实测后可按 P99 调整）。
+      - alert: GrapeSecurityRotationPendingStale
+        expr: max by (domain) (grape_security_rotation_pending_age_seconds) > 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Security key rotation pending state stuck for 1h+ (domain={{ $labels.domain }})"
+          description: "Domain {{ $labels.domain }} has shared-mode pending rotation older than 1h (age={{ $value }}s). Check security rotation logs, leader lock and `rotate_security_keys.py --status`; pending must be finalized or discarded."

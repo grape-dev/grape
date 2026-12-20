@@ -84,18 +84,21 @@ def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:
             with db_lock:
                 c = db.cursor()
                 if last_id is None:
-                    rows = c.execute(
+                    cur = c.execute(
                         f"SELECT id FROM {table} "
                         f"WHERE {col} IS NOT NULL AND {col} != '' "
-                        f"ORDER BY id LIMIT ?", (SCRUB_BATCH_SIZE,)).fetchall()
+                        f"ORDER BY id LIMIT ?", (SCRUB_BATCH_SIZE,))
                 else:
-                    rows = c.execute(
+                    cur = c.execute(
                         f"SELECT id FROM {table} "
                         f"WHERE {col} IS NOT NULL AND {col} != '' AND id > ? "
-                        f"ORDER BY id LIMIT ?", (last_id, SCRUB_BATCH_SIZE)).fetchall()
-                ids = [r[0] for r in rows]
-                if not ids:
-                    break
+                        f"ORDER BY id LIMIT ?", (last_id, SCRUB_BATCH_SIZE))
+            rows = cur.fetchall()
+            ids = [r[0] for r in rows]
+            if not ids:
+                break
+            with db_lock:
+                c = db.cursor()
                 placeholders = ",".join("?" for _ in ids)
                 cur = c.execute(
                     f"UPDATE {table} SET {col} = '' WHERE id IN ({placeholders})",
@@ -114,6 +117,17 @@ def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:
         f"202612190002 退役凭据列清理完成（dry_run={dry_run} scrubbed={report['scrubbed']} "
         f"per_target={report['per_target']} missing={report['missing']} "
         f"batches={report['batches']} non_owner_skip={report['non_owner_skip']}）")
+    if not dry_run:
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("security_plaintext_scrub", detail={
+                "scrubbed": int(report["scrubbed"]),
+                "batches": int(report["batches"]),
+                "per_target": dict(report["per_target"]),
+                "missing": list(report["missing"]),
+            })
+        except Exception:
+            pass
     return report
 
 

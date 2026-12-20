@@ -88,11 +88,12 @@ def encrypt_managed_repo_secrets(dry_run: bool = False) -> dict:
         while True:
             with db_lock:
                 c = db.cursor()
-                rows = c.execute(
+                cur = c.execute(
                     f"SELECT repo_key, {col} FROM managed_repos "
                     f"WHERE {col} IS NOT NULL AND {col} != '' AND repo_key > ? "
                     f"ORDER BY repo_key LIMIT ?",
-                    (last_key, BATCH_SIZE)).fetchall()
+                    (last_key, BATCH_SIZE))
+            rows = cur.fetchall()
             if not rows:
                 break
             last_key = str(rows[-1][0])

@@ -41,6 +41,7 @@ EVENT_TYPES = frozenset({
     "admin_user_created",          # admin 手动创建用户
     "admin_user_edited",           # admin 编辑用户信息
     "admin_password_reset",        # admin 重置用户密码
+    "admin_password_reset_reauth_failed",  # reset-password 管理员密码二次确认拒绝（缺失/错误/限流；detail 只记 reason，不落密码）
     "admin_whitelist_added",       # admin 添加登录白名单
     "admin_whitelist_deleted",     # admin 删除登录白名单
     "admin_whitelist_toggled",     # admin 切换白名单开关
@@ -566,3 +567,20 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
         "limit": limit,
         "offset": offset,
     }
+
+
+# C3 复审整改：安全密钥轮换/密钥环写入/退役明文清理的审计事件注册（追加在文件末尾，
+# 避免改动上方行号导致既有审计行漂移；detail 只记 operation/domain/trigger/outcome/counts）。
+EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
+    "security_key_rotation",
+    "security_key_rotation_error",
+    "security_keyring_import",
+    "security_plaintext_scrub",
+})
+
+# kernel 安全轮换/密钥环写入通过审计桥写审计；mgmt 进程加载本模块即注册。
+try:
+    from src.kernel.security_audit import register_writer as _register_security_audit_writer
+    _register_security_audit_writer(log_audit)
+except Exception:  # pragma: no cover - 审计桥异常不影响审计模块导入
+    pass

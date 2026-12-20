@@ -2757,6 +2757,9 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
                     "llm_cred_hint": "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试"}
 
 
+from src.kernel.env_values import env_flag_on as _broker_env_flag_on
+
+
 def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -> bool:
     """[llm-broker §6.4.5 换票前移服务端] broker=on 时在 env 下发前换票+签发。
 
@@ -2881,6 +2884,29 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     except Exception as _scene_e:
         log.warning(f"runtime_task_env scene reconcile failed for task={task_id}: {_scene_e}")
 
+    # 2026-12-19 worker 侧解密收敛：把任务 env 快照（env_extra）解出来随 /env 下发。
+    # 必须放在 sync_task_session_token 之后：token 轮换会回写 env_extra，早解密会下发旧 token。
+    _env_extra_included = False
+    _ee_env: dict = {}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT env_extra FROM agent_tasks WHERE id=?", (task_id,))
+            _er = c.fetchone()
+        _raw_ee = (_er[0] if _er else "") or ""
+        if _raw_ee:
+            _ee_env, _ee_status = decrypt_env_extra_with_status(
+                _raw_ee, task_id=task_id, row_kind="agent_tasks",
+                plaintext_policy="report", credential_id=credential_id)
+            if isinstance(_ee_env, dict) and not _ee_status:
+                # 不直接并进 env：/env 仅含本次新鲜 env；快照由 worker 自行合并（#990 契约）。
+                _env_extra_included = True
+            else:
+                _ee_env = {}
+    except Exception as _ee_err:  # noqa: BLE001 - 合并不成不影响既有 env 组装
+        log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
     # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
     # 结构化记录（可按 task_id 检索），真缺凭据（LLM_CRED_MISSING，文案不变）
@@ -2889,7 +2915,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     # LLMCredentialInjectionError 统一产出），worker 据此对 env_error 有限重试。
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
     if _llm_payload is not None:
-        return {"env": env, **_llm_payload}
+        return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, **_llm_payload}
     # [llm-broker §6.4.5 换票前移服务端] 注入成功后、下发前完成换票——真实 key
     # 不出服务端进程；签发失败=env_error（不 fallback 直连，worker 侧有重试语义）。
     _engine_type = ""
@@ -2904,13 +2930,19 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             _engine_type = json.loads(_ri[0]).get("engine_type", "") or ""
     except Exception:
         pass
+    # broker=on 时换票/签发失败不得下发真实 key：cloud_worker 见 llm_cred_missing 直接
+    # fail-closed；本地 agent 拿不到 key 也无法直连。非敏感元数据（provider/model/base）
+    # 保留，便于定位。
+    _broker_requested = (
+        os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
+        or _broker_env_flag_on(env.get("GRAPE_LLM_BROKER_ENABLED")))
     if not _apply_broker_token_server_side(env, task_id, _engine_type):
-        if env.get("GRAPE_LLM_BROKER_ENABLED") is None and env.get("_LLM_API_KEY") \
-                and os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true"):
-            return {"env": env, "llm_cred_missing": True, "llm_cred_source": "env_error",
+        if _broker_requested and env.get("_LLM_API_KEY"):
+            env.pop("_LLM_API_KEY", None)
+            return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, "llm_cred_missing": True, "llm_cred_source": "env_error",
                     "env_error": True, "error_code": "LLM_BROKER_TOKEN_ISSUE_FAILED",
                     "llm_cred_hint": "任务环境准备失败（LLM broker 票据签发阶段），请查看平台日志后重试"}
-    return {"env": env}
+    return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env}
 
 
 def _load_autopilot_custom_fields(task_id: str, issue_id: str = "") -> tuple[list, bool]:

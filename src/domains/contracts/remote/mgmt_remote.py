@@ -6,11 +6,17 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NoReturn
 
 from src.domains.contracts.remote.http_client import ServiceHttpClient
 from src.domains.contracts.mgmt_service import MgmtService
 
+
+
+def _raise_keyring_remote_unavailable(msg: str) -> NoReturn:
+    """密钥环 Remote 契约 fail-closed 统一抛出；延迟导入避免 provider 初始化环。"""
+    from src.kernel.security_keyring_store import SecurityKeyringRemoteUnavailable
+    raise SecurityKeyringRemoteUnavailable(msg)
 
 class MgmtServiceRemote(MgmtService):
     """集群模式：通过 HTTP API 调用 Mgmt 进程的 /internal/* 端点。
@@ -70,3 +76,26 @@ class MgmtServiceRemote(MgmtService):
     def get_repo_platform_cards(self, enabled_only: bool = True) -> list:
         return self.client.get("/internal/platform-cards",
                                params={"enabled_only": "1" if enabled_only else "0"}) or []
+
+    # ---- 安全密钥环跨域契约（A11）；mgmt Remote 未启用，全部显式失败 ----
+    # 不在 mgmt /internal/* 暴露密钥环密文端点：mgmt 恒走 Local，远程开放只会
+    # 无谓扩大高敏配置的 HTTP 攻击面（cluster 共享 service token、单机回环免鉴权）。
+
+    def get_security_keyring_raw(self) -> dict:
+        _raise_keyring_remote_unavailable(
+            "security_keyring read requires the mgmt Local provider; "
+            "remote mgmt contract is not enabled for keyring access")
+
+    def save_security_keyring_raw(self, raw: str) -> str:
+        _raise_keyring_remote_unavailable(
+            "security_keyring write requires the mgmt Local provider; "
+            "remote mgmt contract is not enabled for keyring writes")
+
+    def ensure_security_keyring_table(self) -> None:
+        _raise_keyring_remote_unavailable(
+            "security_keyring DDL requires the mgmt Local provider")
+
+    def verify_security_keyring_table(self) -> bool:
+        _raise_keyring_remote_unavailable(
+            "security_keyring table check requires the mgmt Local provider")
+

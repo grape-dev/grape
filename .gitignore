@@ -76,6 +76,7 @@ temp/
 # Backup files
 *.bak
 *.bak-*
+*.rotation.lock
 
 # Duplicate skills (moved to skills/)
 .codeartsdoer/skills/

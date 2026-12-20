@@ -41083,11 +41083,16 @@
           "password": {
             "type": "string",
             "title": "Password"
+          },
+          "admin_password": {
+            "type": "string",
+            "title": "Admin Password"
           }
         },
         "type": "object",
         "required": [
-          "password"
+          "password",
+          "admin_password"
         ],
         "title": "ResetPasswordBody"
       },

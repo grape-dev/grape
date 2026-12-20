@@ -566,6 +566,22 @@ class TestRuntimeTaskEnvSync:
         finally:
             _cleanup([tid])
 
+    def test_env_extra_plain_returned_without_merging_into_env(self):
+        """新字段：/env 单独返回明文 env 快照，但不并进 env（Issue #990 契约不变）。"""
+        tid = _new_task(env_extra={"FOO_SNAPSHOT": "bar", "GRAPE_CLI_MODE": "x"})
+        try:
+            got = self._env(tid)
+            assert got.get("env_extra_included") is True
+            plain = got.get("env_extra_plain") or {}
+            assert plain.get("FOO_SNAPSHOT") == "bar"
+            # 快照里的键（如 GRAPE_CLI_MODE，服务端会更新其值）只在 env_extra_plain 里，
+            # 不并入 env（Issue #990 契约）。
+            assert "GRAPE_CLI_MODE" in plain
+            assert "FOO_SNAPSHOT" not in got["env"]
+            assert "GRAPE_CLI_MODE" not in got["env"]
+        finally:
+            _cleanup([tid])
+
     def test_exec_env_reuses_valid_snapshot(self):
         tid = _new_task()
         try:

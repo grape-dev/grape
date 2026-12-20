@@ -181,7 +181,16 @@ async def _resolve_task_llm_via_control_plane(task_id: str) -> dict:
         return {"error": "control-plane url not configured", "status": 503}
     # 异步客户端：这个调用在事件循环里执行，同步客户端会把整个进程的并发流
     # 卡在一次控制面往返上（timeout 10s = 全体请求停摆 10s）。
-    _ticket = issue_ctrl_ticket(task_id)
+    try:
+        _ticket = issue_ctrl_ticket(task_id)
+    except RuntimeError as e:
+        # 签名密钥配置错误（生产判据下缺/弱密钥）不是上游不可达：
+        # 按配置故障 503 返回可操作提示，不能让它穿成 500。
+        log.error(f"llm-proxy: control-plane ticket issue failed task={task_id}: {e}")
+        return {"error": "control-plane ticket unavailable: configure "
+                         "security.json llm_broker.secret_keys (kid_current) or "
+                         "GRAPE_LLM_TOKEN_SECRET (>=32 chars, distinct from JWT_SECRET)",
+                "status": 503}
     try:
         async with httpx.AsyncClient(timeout=10.0) as _client:  # <undecided: 需控制面 resolve p95 往返实测>
             _resp = await _client.get(
@@ -611,6 +620,16 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
         return JSONResponse(status_code=401, content={"detail": str(e)})
     except TokenError as e:
         return JSONResponse(status_code=401, content={"detail": str(e)})
+    except RuntimeError as e:
+        # external 分支直接调 _verify_local（未经 verify_proxy_token 包装）：
+        # _token_secret 的配置错误按 503 返回可操作提示，不能落成 500；embedded
+        # 仍由 verify_proxy_token 转 TokenError → 401（既有行为不变）。
+        log.error(f"llm-proxy: token secret unavailable task={task_id}: {e}")
+        return JSONResponse(status_code=503, content={
+            "detail": "llm proxy token secret unavailable: configure "
+                      "security.json llm_broker.secret_keys (kid_current) or "
+                      "GRAPE_LLM_TOKEN_SECRET (>=32 chars, distinct from JWT_SECRET)",
+            "error_code": "LLM_TOKEN_SECRET_UNAVAILABLE"})
 
     # 路径里的 task_id 必须与票面一致：URL 段只是定位键，票才是信任来源
     if ticket_task != task_id:

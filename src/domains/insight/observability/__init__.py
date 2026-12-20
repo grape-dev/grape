@@ -6,6 +6,7 @@
 启用方式：设置环境变量 METRICS_ADDR（如 127.0.0.1:9090）。
 默认禁用——不设置则不启动 metrics server，中间件也不挂载（零开销）。
 """
+import logging
 import os
 import time
 
@@ -1602,6 +1603,33 @@ def collect_rollup_metrics():
         pass
 
 
+_log = logging.getLogger("devops-bot")
+_ROTATION_PENDING_WARN_INTERVAL_SECONDS = 300.0
+_rotation_pending_warn_last: float | None = None
+
+
+def _refresh_security_rotation_pending() -> None:
+    """刷新 shared pending 时长指标；失败按 5 分钟限频告警，不再静默吞掉。"""
+    global _rotation_pending_warn_last
+    stage = "rotation_status"
+    try:
+        from src.kernel.security_rotation import rotation_status
+        status = rotation_status()
+        stage = "record_pending_status"
+        from src.kernel.security_rotation_metrics import record_pending_status
+        record_pending_status(status)
+    except Exception as exc:  # noqa: BLE001 - 指标抓取不能拖垮 /metrics，但必须留信号
+        now = time.monotonic()
+        if (_rotation_pending_warn_last is not None
+                and now - _rotation_pending_warn_last < _ROTATION_PENDING_WARN_INTERVAL_SECONDS):
+            return
+        _rotation_pending_warn_last = now
+        _log.warning(
+            "security rotation pending metrics refresh failed at %s: %s: %s",
+            stage, type(exc).__name__, exc,
+        )
+
+
 def on_metrics_scrape():
     """在 /metrics 端点被 scrape 时调用，触发 MySQL 指标采集 + BusinessSampler。
 
@@ -1624,3 +1652,12 @@ def on_metrics_scrape():
     collect_vcs_legacy_auth_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
+    # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。
+    # rotation_status() 保持纯只读；这里只做单一刷新点，失败时按限频记录阶段与异常类型。
+    _refresh_security_rotation_pending()
+
+# A13：安全密钥轮换/密钥环写入指标（runs/errors/duration/last_success/pending/keyring_writes）——
+# 轮换此前只有日志；deploy/alerts.yml 的 GrapeSecurityRotationFailed / Stale / PendingStale 以此为源。
+from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+
+_install_security_rotation_metrics(registry)

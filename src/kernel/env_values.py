@@ -37,3 +37,10 @@ def env_float(name: str, default: float, minimum: float | None = None) -> float:
     except (TypeError, ValueError):
         return default
     return max(minimum, v) if minimum is not None else v
+
+
+def env_flag_on(value) -> bool:
+    """布尔入参原样返回；字符串按 1/true/on/yes（大小写不敏感）判真。"""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "on", "yes")

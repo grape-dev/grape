@@ -40,14 +40,25 @@ BAD_ENVELOPE = ENVELOPE_PREFIX + "nokey:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA=
 
 
 @pytest.fixture(autouse=True)
-def _reset_crypto():
+def _reset_crypto(monkeypatch):
+    # 判据输入显式控制：宿主环境里的 prod 标记/应急开关不得改变用例口径。
+    for _name in ("GRAPE_DSN_RUNTIME", "GRAPE_DSN_MGMT", "GRAPE_DSN_INSIGHT",
+                  "DEVOPS_DB_URL", "DEVOPS_DB_NAME", "GRAPE_RUNTIME_DB_NAME",
+                  "DEVOPS_DB_HOST", "GRAPE_HOST_ENV",
+                  "GRAPE_ALLOW_DEV_ENVELOPE", "GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY",
+                  "JWT_SECRET"):
+        monkeypatch.delenv(_name, raising=False)
+    import src.kernel.host_identity as _hi
+    monkeypatch.setattr(_hi, "engine_host", lambda: "unit-host")
     cc._keys.clear()
     cc._current_key_id = ""
     cc._loaded = False
+    cc._last_ordered = []
     yield
     cc._keys.clear()
     cc._current_key_id = ""
     cc._loaded = False
+    cc._last_ordered = []
 
 
 def _dev_keyring(monkeypatch):
@@ -143,7 +154,10 @@ def test_production_only_dev_still_rejected(monkeypatch):
 
 
 def test_production_reselects_non_dev_when_latched_as_dev(monkeypatch):
-    """进程先以非生产判定 latch dev、之后变生产：加密应改选非 dev 而非硬失败。"""
+    """进程先以非生产判定 latch dev、之后变生产：加密应改选非 dev 而非硬失败。
+
+    _last_ordered 只服务审计快照，重选必须取 _keys 实际内容（陈旧清单会让重选误判）。
+    """
     pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
@@ -153,11 +167,93 @@ def test_production_reselects_non_dev_when_latched_as_dev(monkeypatch):
     cc._keys.update({"dev": base64.b64decode(DEV_KEY_B64),
                      "real": base64.b64decode(REAL_KEY_B64)})
     cc._current_key_id = "dev"
+    cc._last_ordered = ["hkdf2-deadbeef"]
     cc._loaded = True
 
     sealed = cc.encrypt("secret-value")
     assert sealed.startswith("real:")
     assert cc._current_key_id == "real"
+
+
+@pytest.mark.parametrize("legacy_kid", ["derived", "derived-1234abcd", "hkdf2-1234abcd"])
+def test_production_reselects_derived_family_when_latched(monkeypatch, legacy_kid):
+    """先以非生产判定 latch 了派生家族 kid，之后命中生产判据：改选独立 key。"""
+    pytest.importorskip("cryptography")
+    from src.kernel import security_config as sc
+
+    monkeypatch.setattr(sc, "is_production", lambda: True)
+    cc._keys.update({legacy_kid: base64.b64decode(DEV_KEY_B64),
+                     "real": base64.b64decode(REAL_KEY_B64)})
+    cc._current_key_id = legacy_kid
+    cc._last_ordered = ["hkdf2-deadbeef"]
+    cc._loaded = True
+
+    sealed = cc.encrypt("secret-value")
+    assert sealed.startswith("real:")
+    assert cc._current_key_id == "real"
+
+
+def test_get_current_key_reselect_uses_ring_not_stale_audit_order(monkeypatch):
+    """_get_current_key 重选同样以 _keys 为准，不被陈旧的 _last_ordered 误导。"""
+    from src.kernel import security_config as sc
+
+    monkeypatch.setattr(sc, "is_production", lambda: True)
+    cc._keys.update({"real": base64.b64decode(REAL_KEY_B64)})
+    cc._current_key_id = ""
+    cc._last_ordered = ["dev", "hkdf2-deadbeef"]
+    cc._loaded = True
+
+    kid, _key = cc._get_current_key()
+    assert kid == "real"
+
+
+def test_production_keeps_derived_family_when_derived_override_set(monkeypatch):
+    """迁移窗口显式开 GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY：派生 kid 可继续签发。"""
+    pytest.importorskip("cryptography")
+    from src.kernel import security_config as sc
+
+    monkeypatch.setattr(sc, "is_production", lambda: True)
+    monkeypatch.setenv("GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY", "1")
+    cc._keys.update({"hkdf2-1234abcd": base64.b64decode(DEV_KEY_B64),
+                     "real": base64.b64decode(REAL_KEY_B64)})
+    cc._current_key_id = "hkdf2-1234abcd"
+    cc._loaded = True
+
+    sealed = cc.encrypt("secret-value")
+    assert sealed.startswith("hkdf2-1234abcd:")
+
+
+def test_production_only_derived_rejected_even_with_dev_override(monkeypatch):
+    """GRAPE_ALLOW_DEV_ENVELOPE 只放行 dev，不得替派生家族担保。"""
+    pytest.importorskip("cryptography")
+    from src.kernel import security_config as sc
+
+    monkeypatch.setattr(sc, "is_production", lambda: True)
+    monkeypatch.setenv("GRAPE_ALLOW_DEV_ENVELOPE", "1")
+    monkeypatch.delenv("GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY", raising=False)
+    cc._keys.update({"hkdf2-1234abcd": base64.b64decode(DEV_KEY_B64)})
+    cc._current_key_id = "hkdf2-1234abcd"
+    cc._loaded = True
+
+    with pytest.raises(cc.KeyringConfigError):
+        cc.encrypt("secret-value")
+
+
+@pytest.mark.parametrize("derived_kid", ["derived", "derived-1234abcd", "hkdf2-1234abcd"])
+def test_encrypt_final_gate_rejects_derived_family_when_only_dev_override_set(
+        monkeypatch, derived_kid):
+    """落库前最后闸口独立成立：即使 _ensure_signable_key 放行派生 kid 也必须拒绝。"""
+    pytest.importorskip("cryptography")
+    from src.kernel import security_config as sc
+
+    monkeypatch.setattr(sc, "is_production", lambda: True)
+    monkeypatch.setenv("GRAPE_ALLOW_DEV_ENVELOPE", "1")
+    monkeypatch.delenv("GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY", raising=False)
+    monkeypatch.setattr(cc, "_ensure_signable_key",
+                        lambda: (derived_kid, base64.b64decode(DEV_KEY_B64)))
+
+    with pytest.raises(cc.KeyringConfigError, match="derived"):
+        cc.encrypt("secret-value")
 
 
 # ─────────────────────────── 读侧原因码 / 告警 ───────────────────────────

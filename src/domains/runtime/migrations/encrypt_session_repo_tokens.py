@@ -45,11 +45,12 @@ def encrypt_session_repo_tokens(dry_run: bool = False) -> dict:
     while True:
         with db_lock:
             c = db.cursor()
-            rows = c.execute(
+            cur = c.execute(
                 f"SELECT id, {COLUMN} FROM {TABLE} "
                 f"WHERE {COLUMN} IS NOT NULL AND {COLUMN} != '' AND id > ? "
                 f"ORDER BY id LIMIT ?",
-                (last_id, BATCH_SIZE)).fetchall()
+                (last_id, BATCH_SIZE))
+        rows = cur.fetchall()
         if not rows:
             break
         last_id = rows[-1][0]

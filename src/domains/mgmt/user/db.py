@@ -2265,27 +2265,29 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         # autocommit=False 下 SELECT 会打开事务，同线程连接后续 SELECT 看到旧快照。
         # commit 释放事务，确保下次查询看到最新数据（修复 /repo 返回老列表）。
         _mg_db.commit()
-        return [{
-            "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
-            "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
-            # 读侧统一解密（2026-12-19 加密回填）：这两列可能已是 N3 信封密文。
-            "bot_gitcode_token": _decode_webhook_secret(r[5] or "", repo_key=r[0]),
-            "gitcode_webhook_token": _decode_webhook_secret(r[6] or "", repo_key=r[0]),
-            "bot_username": r[7] or "", "created_at": r[8],
-            "is_join": bool(r[9]), "is_admin": bool(r[10]),
-            "host_status": (r[11] or "") if len(r) > 11 else "",
-            "org_id": (r[12] or "") if len(r) > 12 else "",
-            "org_name": (r[13] or "") if len(r) > 13 else "",
-            "is_org_repo": bool(r[14]) if len(r) > 14 else False,
-            # Issue #3759：VCS 存在性熔断（前端据此把孤儿仓库卡标红 + 展示处置提示）
-            "vcs_status": (r[15] or "") if len(r) > 15 else "",
-            "vcs_missing": ((r[15] or "") == "vcs_missing") if len(r) > 15 else False,
-            "vcs_missing_since": (r[16] or "") if len(r) > 16 else "",
-            "vcs_last_error_code": (r[17] or "") if len(r) > 17 else "",
-            "vcs_next_probe_at": (r[18] or "") if len(r) > 18 else "",
-            # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
-            "webhook_url": (r[19] or "") if len(r) > 19 else "",
-        } for r in rows]
+    # Issue #4295：解密属于锁外工作（凭据解密可能触碰密钥环/日志外部 IO），
+    # 不得在 db_lock 临界区内执行（check_db_lock_external_io 门禁）。
+    return [{
+        "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
+        "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
+        # 读侧统一解密（2026-12-19 加密回填）：这两列可能已是 N3 信封密文。
+        "bot_gitcode_token": _decode_webhook_secret(r[5] or "", repo_key=r[0]),
+        "gitcode_webhook_token": _decode_webhook_secret(r[6] or "", repo_key=r[0]),
+        "bot_username": r[7] or "", "created_at": r[8],
+        "is_join": bool(r[9]), "is_admin": bool(r[10]),
+        "host_status": (r[11] or "") if len(r) > 11 else "",
+        "org_id": (r[12] or "") if len(r) > 12 else "",
+        "org_name": (r[13] or "") if len(r) > 13 else "",
+        "is_org_repo": bool(r[14]) if len(r) > 14 else False,
+        # Issue #3759：VCS 存在性熔断（前端据此把孤儿仓库卡标红 + 展示处置提示）
+        "vcs_status": (r[15] or "") if len(r) > 15 else "",
+        "vcs_missing": ((r[15] or "") == "vcs_missing") if len(r) > 15 else False,
+        "vcs_missing_since": (r[16] or "") if len(r) > 16 else "",
+        "vcs_last_error_code": (r[17] or "") if len(r) > 17 else "",
+        "vcs_next_probe_at": (r[18] or "") if len(r) > 18 else "",
+        # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
+        "webhook_url": (r[19] or "") if len(r) > 19 else "",
+    } for r in rows]
 
 
 def list_owned_managed_repos(owner_names: list[str]) -> list[str]:

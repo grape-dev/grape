@@ -79,8 +79,9 @@ def _owner_token(repo_key: str) -> str:
 
         with db_lock:
             c = db.cursor()
-            users = [r[0] for r in c.execute(
-                "SELECT user_id FROM user_repos WHERE repo_key=?", (repo_key,)).fetchall()]
+            cur = c.execute(
+                "SELECT user_id FROM user_repos WHERE repo_key=?", (repo_key,))
+        users = [r[0] for r in cur.fetchall()]
         for uid in users:
             try:
                 creds = get_credentials(str(uid))
@@ -317,11 +318,12 @@ def _prefetch_context(keys: list[str], *, rows: list | None = None,
             placeholders = ",".join("?" for _ in part)
             with db_lock:
                 c = db.cursor()
-                for r in c.execute(
-                        f"SELECT repo_key, user_id FROM user_repos "
-                        f"WHERE repo_key IN ({placeholders})", tuple(part)).fetchall() or []:
-                    repo_users.setdefault(r[0], []).append(r[1])
+                cur = c.execute(
+                    f"SELECT repo_key, user_id FROM user_repos "
+                    f"WHERE repo_key IN ({placeholders})", tuple(part))
                 db.commit()
+            for r in cur.fetchall() or []:
+                repo_users.setdefault(r[0], []).append(r[1])
     except Exception as e:  # noqa: BLE001 - 预取失败回退逐仓读取，不影响正确性
         log.warning(f"webhook secret rotation: prefetch owners failed: {type(e).__name__}: {e}")
         repo_users = {}
@@ -741,7 +743,10 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
         c = db.cursor()
         _sql = ("SELECT repo_key, webhook_id, webhook_secret, COALESCE(webhook_url,'')"
                 + _cols + _where + " ORDER BY repo_key LIMIT ?")
-        rows = c.execute(_sql, _params + (_lim,)).fetchall()
+        cur = c.execute(_sql, _params + (_lim,))
+    rows = cur.fetchall()
+    with db_lock:
+        c = db.cursor()
         if len(rows) >= _lim:
             _total_row = c.execute("SELECT COUNT(*)" + _where, _params).fetchone()
             total = int((_total_row or (0,))[0] or len(rows))

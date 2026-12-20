@@ -12,8 +12,10 @@ tests/runtime/test_llm_broker_contract_blackbox.py——`GRAPE_BROKER_UNDER_TEST
 `_resolve_task_llm` + 失效名单表查（本地库）。两种形态路由/契约零变化。
 
 用法（对照 grape-aw11f-run.sh 的 env 面板；**本进程零 DB 凭据**）：
-  GRAPE_LLM_TOKEN_SECRET=...  # 跨进程共享密钥（必须显式；embedded 默认派生
-                              # keyring 在独立进程不可用——这里强制要求）
+  # 签名密钥二选一，config 优先（与用户 JWT 轮换池同模式）：
+  #   configs/security.json -> llm_broker.secret_keys + kid_current（推荐，支持轮换）
+  #   GRAPE_LLM_TOKEN_SECRET=...  （兼容回退，单密钥无 kid 轮换）
+  # 独立进程不得回退 embedded keyring 派生——这里强制要求显式配置。
   GRAPE_LLM_BROKER_CONTROL_URL=http://127.0.0.1:8093   # 控制面（同机环回）
   python scripts/grape-broker-run.py            # 默认 127.0.0.1:8095（仅本机可连）
   GRAPE_LLM_BROKER_PORT=8096 python ...         # 自定端口
@@ -58,11 +60,33 @@ def build_app():
     return app
 
 
+def _secret_config_error() -> str:
+    """票据签名密钥配置检查：config 轮换池（推荐）或 env 兼容回退二选一。
+
+    独立数据面进程不能回退 embedded keyring 派生（跨进程不可得），所以两者都空时
+    必须拒绝启动；config 池存在时必须能解析且 kid_current 在池内。
+    """
+    from src.kernel.security_config import (
+        get_llm_broker_kid_current, get_llm_broker_secret_keys, parse_secret_pool)
+    pool_raw = get_llm_broker_secret_keys()
+    if pool_raw:
+        pool, err = parse_secret_pool(pool_raw, "llm_broker.secret_keys")
+        if err:
+            return err
+        if get_llm_broker_kid_current() not in pool:
+            return "llm_broker.kid_current 未配置或不在 llm_broker.secret_keys 中"
+        return ""
+    if (os.environ.get("GRAPE_LLM_TOKEN_SECRET") or "").strip():
+        return ""
+    return ("configure security.json llm_broker.secret_keys + kid_current, or set "
+            "GRAPE_LLM_TOKEN_SECRET, for the external broker process "
+            "(embedded keyring fallback is not available cross-process)")
+
+
 def main() -> int:
-    if not os.environ.get("GRAPE_LLM_TOKEN_SECRET"):
-        print("FATAL: GRAPE_LLM_TOKEN_SECRET must be set explicitly for the "
-              "external broker process (embedded keyring fallback is not "
-              "available cross-process)", file=sys.stderr)
+    _secret_err = _secret_config_error()
+    if _secret_err:
+        print(f"FATAL: {_secret_err}", file=sys.stderr)
         return 2
     # 数据面角色位（阶段 1 P1）：本进程是数据面——控制面/签票链不得据此分叉，
     # 同时在多进程共 env 的部署里给出一条可判定的身份标记。
