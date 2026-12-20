@@ -322,7 +322,7 @@
                   </div>
                   <div v-if="tgt.error" class="isk-dispatch-row">
                     <span></span>
-                    <span class="isk-dispatch-error">{{ tgt.error }}</span>
+                    <span class="isk-dispatch-error">{{ dispatchTargetError(tgt) }}</span>
                   </div>
                 </div>
               </div>
@@ -756,7 +756,7 @@
               </div>
               <div v-if="tgt.error" class="isk-dispatch-row">
                 <span></span>
-                <span class="isk-dispatch-error">{{ tgt.error }}</span>
+                <span class="isk-dispatch-error">{{ dispatchTargetError(tgt) }}</span>
               </div>
             </div>
           </div>
@@ -1349,6 +1349,13 @@ function t(key, params) {
   const full = 'tasks.' + key
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : TASK_DEFAULTS[key] || key
+}
+// 派发目标的 error 只带稳定码（sre_failed:<state>）；文案在此按当前语言映射。
+function dispatchTargetError(tgt) {
+  const err = String((tgt && tgt.error) || '')
+  const m = /^sre_failed:([a-z_]+)$/.exec(err)
+  if (m) return t('dispatch.sre_failed', { state: m[1] })
+  return err
 }
 function td(key, params) {
   const full = 'issues.' + key

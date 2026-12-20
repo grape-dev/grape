@@ -768,6 +768,31 @@ def _persist_execution_agent_task_id(exec_id: int, task_id) -> None:
         log.warning(f"Autopilot exec {exec_id}: persist agent_task_id failed: {_at_e}")
 
 
+def _refuse_autopilot_skill_consistency(exec_id: int, task_id: str, sv: dict) -> str:
+    """在 autopilot 直发终态面消费技能一致性判定。
+
+    判定带可重派的重拉原因码时交瞬时派发通道（任务换引擎/worker 回队），与 worker、
+    direct-executor 两面同口径；不带原因码则保持 #887 的拒执行终态。
+    """
+    from src.domains.runtime.engine.skill_materialize import (
+        SKILL_REPULL_CAUSE, skill_mismatch_error)
+    _sv_err = skill_mismatch_error(sv)
+    if str((sv or {}).get("cause") or "") == SKILL_REPULL_CAUSE:
+        try:
+            from src.domains.runtime.engine.transient_retry import retry_transient_task
+            if retry_transient_task(task_id, 1, _sv_err):
+                log.warning(f"Autopilot exec {exec_id}: skill materialize retryable "
+                            f"({SKILL_REPULL_CAUSE}); task requeued for another "
+                            f"engine/worker dispatch")
+                return "requeued"
+        except Exception as _re:
+            log.warning(f"Autopilot exec {exec_id}: skill re-pull retry dispatch "
+                        f"failed: {_re}")
+    log.error(f"Autopilot exec {exec_id}: skill consistency refused: {_sv_err}")
+    _finalize_autopilot_task(task_id, exec_id, 1, _sv_err)
+    return "failed"
+
+
 def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                               engine_id, backend, inst_name, ws, prompt,
                               repo_token, agent_display_name, env_extra, repository,
@@ -847,10 +872,10 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                 drift=_sk_mat.get("drift") or None)["data"]["text"]
             log.info(f"Autopilot exec {exec_id}: skill source {_src_line}")
             if _sv.get("ok") is False:
-                _sv_err = skill_mismatch_error(_sv)
-                log.error(f"Autopilot exec {exec_id}: skill consistency refused: {_sv_err}")
-                _finalize_autopilot_task(task_id, exec_id, 1, _sv_err)
-                _update_execution_result(exec_id, "failed", error=_sv_err)
+                _outcome = _refuse_autopilot_skill_consistency(exec_id, task_id, _sv)
+                _update_execution_result(
+                    exec_id, "skipped" if _outcome == "requeued" else "failed",
+                    error=skill_mismatch_error(_sv))
                 return
     except Exception as _sc_e:
         log.warning(f"Autopilot exec {exec_id}: skill consistency verify failed: {_sc_e}")
@@ -1657,6 +1682,65 @@ _AUTOPILOT_SINGLE_FLIGHT_LOCK_TIMEOUT = 10
 def _autopilot_run_active_clause(alias: str = "e") -> str:
     return (f"{alias}.status NOT IN (" +
             ",".join("?" * len(_EXEC_TERMINAL_STATUSES)) + ")")
+
+
+def _active_autopilot_run(task_id: int) -> dict:
+    """同任务是否还有未收口的执行（与库级单飞同一判据）。
+
+    单飞在派发协程里拒绝时，触发接口早已返回成功，用户既看不到新记录、也不知道是谁
+    占着槽位；把同一判据前移到触发入口，才能把占用方直接告诉调用方。
+
+    两张表都归 runtime 域（configs/table_ownership.json：agent_tasks / autopilot_executions），
+    一律走 `_rt_cursor_for("runtime")` 与 `_single_flight_insert` 同源；三库拓扑下进程库
+    没有 agent_tasks，走进程库会查空/1146，探测永远落空。
+
+    探针仅作提示：两次读不在同一快照内，窗口期间新建的执行仍由派发侧库级单飞
+    （`_single_flight_insert`）权威拒绝；探测失败同样 fail-open 交回单飞。
+    """
+    _exec_ph = ",".join("?" * len(_EXEC_TERMINAL_STATUSES))
+    _task_ph = ",".join("?" * len(ACTIVE_TASK_STATUSES))
+    try:
+        with _rt_cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT id, status, started_at, created_at FROM autopilot_executions "
+                f"WHERE task_id=? AND status NOT IN ({_exec_ph}) "
+                "ORDER BY id DESC LIMIT 1",
+                (int(task_id), *_EXEC_TERMINAL_STATUSES)).fetchone()
+    except Exception as e:
+        log.warning(f"Autopilot: active-run probe failed for task {task_id}: {e}")
+        return {}
+    if row:
+        return {"kind": "execution", "id": int(row[0]), "status": row[1] or "",
+                "since": row[2] or row[3] or ""}
+    try:
+        with _rt_cursor_for("runtime") as c:
+            at = c.execute(
+                "SELECT id, status, started_at FROM agent_tasks "
+                f"WHERE issue_id=? AND status IN ({_task_ph}) "
+                "ORDER BY created_at DESC LIMIT 1",
+                (f"{_AUTOPILOT_ISSUE_ID_PREFIX}{int(task_id)}", *ACTIVE_TASK_STATUSES)
+            ).fetchone()
+    except Exception as e:
+        log.warning(f"Autopilot: active agent-task probe failed for task {task_id}: {e}")
+        return {}
+    if at:
+        return {"kind": "agent_task", "id": str(at[0]), "status": at[1] or "",
+                "since": at[2] or ""}
+    return {}
+
+
+# 「YYYY-MM-DDTHH:MM:SS」前 19 字符即秒精度时间戳（去掉微秒/时区尾巴供提示展示）
+_ISO_TS_SECONDS_LEN = 19
+
+
+def _active_run_message(active: dict) -> str:
+    """未收口运行的对外文案（前端直接展示在触发失败的提示里）。"""
+    _since = str(active.get("since") or "")[:_ISO_TS_SECONDS_LEN].replace("T", " ")
+    _who = (f"agent 任务 {active.get('id')}" if active.get("kind") == "agent_task"
+            else f"执行记录 {active.get('id')}")
+    _tail = f"，开始于 {_since}" if _since else ""
+    return (f"该任务仍有未结束的运行（{_who}，状态 {active.get('status') or '未知'}{_tail}）；"
+            "等它结束或先终止后再触发")
 
 
 def _single_flight_lock_name(task_id: int) -> str:
@@ -3245,23 +3329,38 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                                    f"{_mat.get('detail') or 'binding skill unavailable'}"))
                 return out
             _rebuilt = True
-            # 2b) 与 direct/worker 同口径的一致性门禁：只接受绑定名/声明 fallback 名；
-            # 本地只剩异名/stale 缓存 → ok=False（拒绝静默跑错技能）。
+            # 2b) 一致性门禁直接消费物化入口写回 evt 的结论（direct/worker 同一判定入口）。
+            # 此处不再另起一次 verify：那样会漏传引擎原生缓存目录，绑定技能只落在引擎缓存
+            # 时就被判 not_ready，每次重派复现同一个假失败。
             try:
                 from src.domains.runtime.engine.skill_materialize import (
-                    verify_skill_execution_consistency)
-                _sv = verify_skill_execution_consistency(
-                    skill, skill_root,
-                    skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None),
-                    skill_origin=str((evt or {}).get("_skill_origin") or ""))
+                    SKILL_CONSISTENCY_KEY)
+                _sv = evt.get(SKILL_CONSISTENCY_KEY) or {}
+                if not _sv:
+                    log.warning(f"no_progress: requeue preflight skill consistency "
+                                f"verdict missing task {task_id}; degraded pass")
+                    # 物化异常未写结论时无可就地 verify——留痕任务级 errors，
+                    # 静默放行要可审计。
+                    try:
+                        from src.domains.runtime.engine.transient_retry import (
+                            _append_task_error)
+                        _append_task_error(task_id, {
+                            "code": "skill_consistency_verdict_missing",
+                            "message": "requeue preflight passed without a skill "
+                                       "consistency verdict (materialize entry "
+                                       "did not write a conclusion)",
+                        })
+                    except Exception as _ae:  # noqa: BLE001 - 留痕失败不阻断放行
+                        log.warning(f"no_progress: verdict-missing error entry "
+                                     f"write failed task {task_id}: {_ae}")
                 out["skill_source"] = _sv.get("source") or ""
-                if not _sv.get("ok"):
+                if _sv.get("ok") is False:
                     out.update(status="not_ready", missing=[".skills/" + skill],
                                detail=f"skill consistency rejected: {_sv.get('reason') or ''}")
                     return out
             except Exception as _sv_e:
                 log.warning(f"no_progress: requeue preflight skill consistency "
-                            f"verify failed task {task_id}: {_sv_e}")
+                            f"verdict read failed task {task_id}: {_sv_e}")
         missing = _assert_requeue_workspace_ready(
             ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base,
             skill_fallback=_fallback_name)
@@ -3417,9 +3516,16 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "",
         if not _gate:
             return False
         from src.domains.runtime.engine.takeover import terminate_for_requeue_safe
-        terminate_for_requeue_safe(task_id, reason="no_progress_requeue",
-                                   actor="scheduler/no_progress",
-                                   expected_started_at=started_at)
+        _terminate_out = terminate_for_requeue_safe(
+            task_id, reason="no_progress_requeue",
+            actor="scheduler/no_progress",
+            expected_started_at=started_at)
+        # Issue #7006：重签失败必须可见——token_reissued=False 时记录快照清空结果，
+        # 供上游确认本次回炉后执行侧会自愈补签，或在不带废 token 起跑时由 runtime_blocked 归因。
+        if _terminate_out.get("token_reissued") is False:
+            log.warning(f"no_progress: task {task_id} requeue reissue failed; "
+                        f"token_snapshot={_terminate_out.get('token_snapshot') or 'unknown'}, "
+                        "next execution self-heals via env sync or fails fast")
         (_p_evt_seq, _p_errors, _p_rt_id, _p_pool_tag, _p_pool_agent_type, _p_agent_type,
          _p_repo_key, _p_issue_id, _p_skill, _p_skill_id, _p_skill_files, _p_cwd,
          _p_env_extra) = _snapshot
@@ -4960,6 +5066,11 @@ async def trigger_task_now(task_id: int, params: dict | None = None) -> dict:
         return {"ok": False, "message": _scan_reason}
     if task["id"] in _RUNNING_TASKS:
         return {"ok": False, "message": "task already running"}
+    _active = _active_autopilot_run(task["id"])
+    if _active:
+        _msg = _active_run_message(_active)
+        log.info(f"Autopilot: task {task['id']} manual trigger refused: {_msg}")
+        return {"ok": False, "message": _msg}
     task["_run_params"] = dict(params or {})
     asyncio.create_task(_execute_task(task))
     return {"ok": True, "message": "task triggered"}

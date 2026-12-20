@@ -18,13 +18,28 @@ import json
 
 import pytest
 
-from src.api.main import app
 from src.api import openapi as openapi_mod
 
 
 @pytest.fixture(scope="module")
 def schema():
-    return openapi_mod.custom_openapi(app)
+    """生产合并契约（mgmt + event/worker/insight + legacy 片段），即部署时落盘的那一份。
+
+    legacy 单进程入口渲染含未并入对外契约的路由（端点数偏离基线），门禁判定对象
+    必须是合并结果——基线由 `regenerate_openapi.py` 从同一口径写入。
+    """
+    from src.api import openapi_merge
+
+    # CI 若带 GRAPE_PROCESS_ROLE=worker/event/insight，compose_contract 会短路成自身
+    # spec；门禁需走 mgmt 合并路径，显式以 mgmt 口径渲染（MonkeyPatch 避免全局泄漏）。
+    mp = pytest.MonkeyPatch()
+    mp.setattr(openapi_merge, "_ROLE", "mgmt")
+    try:
+        from src.api.grape_server import app as mgmt_app
+
+        return openapi_merge.compose_contract(mgmt_app)
+    finally:
+        mp.undo()
 
 
 def _drop_operation(schema: dict, operation_id: str) -> dict:

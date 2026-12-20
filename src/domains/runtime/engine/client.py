@@ -1,5 +1,7 @@
 import asyncio, json, logging, os, random, re, time
 
+import aiohttp
+
 from src.domains.runtime.engine.runtime_id_guard import (
     RUNTIME_ID_MISSING,
     RuntimeIdMissingError,
@@ -16,6 +18,22 @@ log = logging.getLogger("devops-bot")
 # 重启后同一秒惊群；总时长上限（默认 90s，0=不限）防止重试链把心跳真空拉长到被判离线。
 _DEFAULT_RETRY_JITTER = 0.2
 _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
+
+# Issue #7186：长轮询请求总超时 = hold + 余量；连接建立上限（短连接不随 long-poll 拉长）。
+# 余量取连接建立上限（_ensure_session/_heartbeat_session 的 connect=10）：hold 到期后
+# 服务端还须完成最后一次队列查询并回包，一次往返按一个建连上限计。
+_CONNECT_TIMEOUT_CAP_SECONDS = 10.0
+_CLAIM_TIMEOUT_GRACE_SECONDS = _CONNECT_TIMEOUT_CAP_SECONDS
+
+
+def _timeout_kwargs(request_timeout: float | None) -> dict:
+    """构造 aiohttp 超时 kwarg；未指定时返回空 dict 沿用会话默认。"""
+    if not request_timeout:
+        return {}
+    return {"timeout": aiohttp.ClientTimeout(
+        total=request_timeout,
+        connect=min(_CONNECT_TIMEOUT_CAP_SECONDS, request_timeout),
+        sock_read=request_timeout)}
 
 
 def _client_retry_jitter() -> float:
@@ -300,7 +318,8 @@ class RuntimeClient:
             self.persist_engine_uids()
 
 
-    async def _request_raw(self, method: str, path: str, body=None, retries: int = 1, session=None):
+    async def _request_raw(self, method: str, path: str, body=None, retries: int = 1, session=None,
+                           request_timeout: float | None = None):
         delay = 2
         attempt = 0
         _started = _monotonic()
@@ -312,8 +331,10 @@ class RuntimeClient:
                 await self._ensure_session()
                 _sess = self._session
             headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+            _req_kwargs = _timeout_kwargs(request_timeout)
             try:
-                async with _sess.request(method, self.base + path, json=body, headers=headers) as resp:
+                async with _sess.request(method, self.base + path, json=body, headers=headers,
+                                         **_req_kwargs) as resp:
                     text = ""
                     try:
                         text = await resp.text()
@@ -383,9 +404,11 @@ class RuntimeClient:
                 return True
         return "UNKNOWN_ENGINE_UID" in (text or "")
 
-    async def _v2_first(self, path_v2: str, payload: dict, v1_call, *args, **kwargs):
+    async def _v2_first(self, path_v2: str, payload: dict, v1_call, *args,
+                        request_timeout: float | None = None, **kwargs):
         if self._v2_enabled:
-            status, data, text = await self._request_raw("POST", path_v2, payload, retries=1)
+            status, data, text = await self._request_raw(
+                "POST", path_v2, payload, retries=1, request_timeout=request_timeout)
             if status == 200:
                 return data
             if self._is_blank_not_found(status, data, text):
@@ -438,7 +461,8 @@ class RuntimeClient:
         self.consecutive_failures += 1
 
     async def _request(self, method: str, path: str, body=None, retries: int = 4,
-                       error_sink: dict | None = None, session=None) -> dict | None:
+                       error_sink: dict | None = None, session=None,
+                       request_timeout: float | None = None) -> dict | None:
         self.last_http_error = None
         _started = _monotonic()
         _budget = _client_retry_budget()
@@ -461,8 +485,10 @@ class RuntimeClient:
                 await self._ensure_session()
                 _sess = self._session
             headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+            _req_kwargs = _timeout_kwargs(request_timeout)
             try:
-                async with _sess.request(method, self.base + path, json=body, headers=headers) as resp:
+                async with _sess.request(method, self.base + path, json=body, headers=headers,
+                                         **_req_kwargs) as resp:
                     if resp.status in (408, 429) or resp.status >= 500:
                         raise RetryableError(f"http {resp.status}")
                     if resp.status == 404 and "runtime" in path:
@@ -857,48 +883,72 @@ class RuntimeClient:
     def heartbeat_offline(self, threshold: int = 3) -> bool:
         return self.heartbeat_fail_streak >= max(1, int(threshold))
 
+    @staticmethod
+    def _claim_request_timeout(wait_seconds: float) -> float | None:
+        """长轮询请求超时必须盖住服务端 hold，否则客户端先超时、任务反复重领。"""
+        try:
+            wait = float(wait_seconds or 0)
+        except (TypeError, ValueError):
+            return None
+        return wait + _CLAIM_TIMEOUT_GRACE_SECONDS if wait > 0 else None
+
     async def claim(self, runtime_id: int, supports_obs_url: bool = False,
-                    prefer_fallback: bool = False) -> dict | None:
-        _payload = {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback}
+                    prefer_fallback: bool = False, wait_seconds: float = 0.0) -> dict | None:
+        _payload = {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback,
+                    "wait_seconds": wait_seconds}
+        _req_timeout = self._claim_request_timeout(wait_seconds)
         runtime_id = self._guard_runtime_id(runtime_id, "claim")
         _uid = self.uid_for(runtime_id)
         if _uid and self._v2_enabled:
             _payload["runtime_id"] = runtime_id
             return await self._v2_first(
                 f"/api/runtime/runtimes/uid/{_uid}/tasks/claim", _payload,
-                self._claim_v1, runtime_id, supports_obs_url, prefer_fallback)
-        return await self._claim_v1(runtime_id, supports_obs_url, prefer_fallback)
+                self._claim_v1, runtime_id, supports_obs_url, prefer_fallback, wait_seconds,
+                request_timeout=_req_timeout)
+        return await self._claim_v1(runtime_id, supports_obs_url, prefer_fallback, wait_seconds)
 
     async def _claim_v1(self, runtime_id: int, supports_obs_url: bool = False,
-                        prefer_fallback: bool = False) -> dict | None:
+                        prefer_fallback: bool = False, wait_seconds: float = 0.0) -> dict | None:
         data = await self._request("POST", f"/api/runtime/runtimes/{runtime_id}/tasks/claim",
-                                   {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback},
-                                   retries=1)
+                                   {"supports_obs_url": supports_obs_url,
+                                    "prefer_fallback": prefer_fallback,
+                                    "wait_seconds": wait_seconds},
+                                   retries=1,
+                                   request_timeout=self._claim_request_timeout(wait_seconds))
         if not data:
             return None
         return data
 
     async def claim_by_tag(self, runtime_id: int, tag: str,
                            supports_obs_url: bool = False,
-                           prefer_fallback: bool = False) -> dict | None:
-        _payload = {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback}
+                           prefer_fallback: bool = False,
+                           wait_seconds: float = 0.0) -> dict | None:
+        _payload = {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback,
+                    "wait_seconds": wait_seconds}
+        _req_timeout = self._claim_request_timeout(wait_seconds)
         runtime_id = self._guard_runtime_id(runtime_id, "claim_by_tag")
         _uid = self.uid_for(runtime_id)
         if _uid and self._v2_enabled:
             _payload["runtime_id"] = runtime_id
             return await self._v2_first(
                 f"/api/runtime/runtimes/uid/{_uid}/tasks/claim-by-tag/{tag}", _payload,
-                self._claim_by_tag_v1, runtime_id, tag, supports_obs_url, prefer_fallback)
-        return await self._claim_by_tag_v1(runtime_id, tag, supports_obs_url, prefer_fallback)
+                self._claim_by_tag_v1, runtime_id, tag, supports_obs_url, prefer_fallback,
+                wait_seconds, request_timeout=_req_timeout)
+        return await self._claim_by_tag_v1(runtime_id, tag, supports_obs_url,
+                                           prefer_fallback, wait_seconds)
 
     async def _claim_by_tag_v1(self, runtime_id: int, tag: str,
                                supports_obs_url: bool = False,
-                               prefer_fallback: bool = False) -> dict | None:
+                               prefer_fallback: bool = False,
+                               wait_seconds: float = 0.0) -> dict | None:
         _poll = await self._poll_session()
         data = await self._request("POST",
                                    f"/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag/{tag}",
-                                   {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback},
-                                   retries=1, session=_poll)
+                                   {"supports_obs_url": supports_obs_url,
+                                    "prefer_fallback": prefer_fallback,
+                                    "wait_seconds": wait_seconds},
+                                   retries=1, session=_poll,
+                                   request_timeout=self._claim_request_timeout(wait_seconds))
         if not data:
             return None
         return data

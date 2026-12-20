@@ -84,7 +84,7 @@ def _blank_sources(monkeypatch):
     monkeypatch.setattr("src.api.knowledge.member_files_pi", lambda *a, **k: {})
     monkeypatch.setattr("src.api.knowledge.agent_knowledge_files", lambda *a, **k: {})
     monkeypatch.setattr(mgmt_public, "load_org_snapshot_files",
-                        lambda sid: {"org-context/rules.md": "# 组织硬规则"})
+                        lambda sid: ({"org-context/rules.md": "# 组织硬规则"}, {}))
 
 
 # ── A. org-context 快照：三库下走 domain，成功注入 .org-context/ ──────────────
@@ -143,6 +143,35 @@ def test_collect_knowledge_files_single_db_falls_back_to_process_db(monkeypatch)
         out = svc.collect_knowledge_files(REPO_KEY, "coding", "#7", scene_id="scene-1")
         assert "org-context/rules.md" in out["knowledge"]
         assert "context_degraded" not in out["meta"]
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
+            db.commit()
+
+
+def test_collect_knowledge_files_surfaces_missing_snapshot_files(monkeypatch):
+    """manifest 中已声明但正文读不到的条目 → meta.context_missing，不静默丢弃。"""
+    from src.domains.mgmt import public as mgmt_public
+
+    monkeypatch.setenv("GRAPE_DOMAIN_LIB", "0")
+    monkeypatch.delenv("GRAPE_DSN_RUNTIME", raising=False)
+    monkeypatch.setattr(svc, "load_project_info_with_obs", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr("src.api.knowledge.member_files_pi", lambda *a, **k: {})
+    monkeypatch.setattr("src.api.knowledge.agent_knowledge_files", lambda *a, **k: {})
+    monkeypatch.setattr(mgmt_public, "load_org_snapshot_files",
+                        lambda sid: ({}, {"org-context/rules.md": {"reason": "storage_missing"}}))
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
+        c.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
+            "status, org_context_snapshot_id) VALUES (?,?,?,?,?,'active',?)",
+            ("1", "", REPO_KEY, 7, "issue3865 missing", "snap-missing"))
+        db.commit()
+    try:
+        out = svc.collect_knowledge_files(REPO_KEY, "coding", "#7", scene_id="scene-1")
+        assert out["meta"]["context_missing"] == ["org-context/rules.md"]
+        assert "org-context/rules.md" not in out["knowledge"]
     finally:
         with db_lock:
             db.cursor().execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))

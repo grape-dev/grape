@@ -849,7 +849,7 @@ org-context/
 | L3 任务上下文 | 32KB |
 | 组织知识 Top-K | 32KB |
 
-快照正文放平台快照目录/对象存储，`org_context_snapshot` 只存：
+快照正文随快照落库（`grape_t_org_context_snapshot_file`，每条 manifest 条目一行，DB 优先、平台快照目录兜底），`org_context_snapshot` 存：
 
 - `snapshot_ref` / `storage_path`；
 - `files_json` manifest（路径、大小、哈希、来源）；

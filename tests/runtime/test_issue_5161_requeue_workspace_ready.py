@@ -344,6 +344,11 @@ class TestSkillReadinessNotFooledByStaleCache:
             (fb / "SKILL.md").write_text("# fallback", encoding="utf-8")
             evt["_skill_materialize"] = {"status": "fallback", "skill_name": "sre-fallback",
                                          "detail": "official checker", "skill_dir": str(fb)}
+            # Issue #6862：重派预检改吃物化入口写回的判定结论，stub 须与真实入口同契约
+            # （真实 _materialize_direct_workdir 在此处写 SKILL_CONSISTENCY_KEY）。
+            evt["_skill_consistency"] = {"ok": True, "bound": skill, "actual": "sre-fallback",
+                                         "source": "declared_fallback",
+                                         "reason": "declared fallback accepted"}
             return prompt
 
         monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)

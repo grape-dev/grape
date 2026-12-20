@@ -133,16 +133,15 @@ def acquire_repo_lock(repo_key: str) -> asyncio.Lock:
 
 
 def _extract_issue_id_from_text(text: str) -> str:
-    """从文本中提取 Issue/PR 编号（支持 #44、/issues/42、/pulls/26、/merge_requests/3）"""
+    """从文本中提取 Issue 编号：只认 ``/issues/N`` 链接。
+
+    裸 ``#N`` 无法区分同号 PR/Issue，``/pulls/N`` 与 ``/merge_requests/N`` 属 PR
+    编号空间——未知即不归属，不再默认按 Issue 取号。
+    """
     if not text:
         return ""
     import re
-    # 优先匹配 GitCode 链接格式
-    m = re.search(r'/(?:issues|pulls|merge_requests)/(\d+)', text)
-    if m:
-        return f"#{m.group(1)}"
-    # 其次匹配 #数字（但不能是 0）
-    m = re.search(r'#(\d+)', text)
+    m = re.search(r'/issues/(\d+)', text)
     if m and m.group(1) != "0":
         return f"#{m.group(1)}"
     return ""
@@ -163,7 +162,7 @@ def _extract_entity_type_from_text(text: str) -> str:
     """从文本中提取实体类型（issue vs pull_request）。
 
     根据 URL 路径区分：/issues/N → "issue"，/pulls/N 或 /merge_requests/N → "pull_request"。
-    仅 #N 格式（无 URL 路径）返回 ""（未知，默认按 issue 处理）。
+    仅 #N 格式（无 URL 路径）返回 ""（未知，不归属任何实体）。
     """
     if not text:
         return ""
@@ -345,6 +344,46 @@ def find_event_by_seq(repo_key: str, seq: int) -> dict | None:
     except Exception as e:
         log.warning(f"find_event_by_seq failed seq={seq}: {e}")
         return None
+
+
+def read_event_failure(repo_key: str, seq: int) -> dict:
+    """Issue #7247：按 seq 读取事件的失败终态与结构化 failure_info。
+
+    A2A 派发异常分支需要在响应里回显已落库事件的 seq 与 failure_info；
+    事件写入由 `_fail_event` 完成，这里只读回，不改任何状态。老库可能没有
+    failure_info 列（Issue #3433 前），此时只返回 status/result。
+    """
+    if not repo_key or not seq:
+        return {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            _has_fi = _events_column_exists(c, "failure_info")
+            _has_node = _events_column_exists(c, "failed_node")
+            _cols = ("status, result"
+                     + (", failure_info" if _has_fi else "")
+                     + (", failed_node" if _has_node else ""))
+            c.execute(
+                f"SELECT {_cols} FROM events WHERE repo_key=? AND seq=? LIMIT 1",
+                (repo_key, int(seq)))
+            row = c.fetchone()
+        if not row:
+            return {}
+        info = {}
+        _idx = 2
+        if _has_fi and len(row) > _idx and row[_idx]:
+            try:
+                info = parse_failure_info(row[_idx]) or {}
+            except Exception as _pe:
+                log.warning(f"read_event_failure parse failed seq={seq}: {_pe}")
+        _idx += 1 if _has_fi else 0
+        _failed_node = (row[_idx] if _has_node and len(row) > _idx else "") or ""
+        return {"status": row[0] or "", "result": row[1] or "",
+                "failed_node": str(_failed_node),
+                "failure_info": info if isinstance(info, dict) else {}}
+    except Exception as e:
+        log.warning(f"read_event_failure failed seq={seq}: {e}")
+        return {}
 
 
 def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "") -> bool:
@@ -3885,6 +3924,50 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             log.info(f"Event {seq}: terminal write with empty result, "
                                      f"backfilled default summary (#1503)")
                         cols = _events_columns(c)
+                        # Issue #4471：事件 started_at 校正——旧实现把「派发时刻」写进
+                        # started_at，而 duration 按任务真正启动时刻起算，两者不同源，
+                        # 排队段被误读为执行耗时（seq 114575：started_at=created_at、
+                        # duration=911s、实际排队 3956s）。终态收口时若任务侧有真实
+                        # started_at，且事件 started_at 仍为空/等于 created_at（= 从未
+                        # 被后续写入更新），则校正为任务启动时刻；已有独立 started_at 的
+                        # 历史行不动（新数据生效，不做历史回填）。
+                        _started_sql = ""
+                        _started_param: tuple = ()
+                        if _is_terminal and duration is not None and task_id \
+                                and "started_at" in cols:
+                            try:
+                                _ev_times = c.execute(
+                                    "SELECT started_at, created_at FROM events WHERE seq=?",
+                                    (seq,)).fetchone()
+                                _task_t = c.execute(
+                                    "SELECT started_at FROM agent_tasks WHERE id=?",
+                                    (task_id,)).fetchone()
+                                _task_started_at = (_task_t[0] if _task_t else "") or ""
+                                _ev_started = (_ev_times[0] if _ev_times else "") or ""
+                                _ev_created = (_ev_times[1] if _ev_times else "") or ""
+                                _needs_correction = False
+                                if _task_started_at:
+                                    # created_at 走 DDL 默认值（MySQL CST 墙钟 / SQLite UTC，
+                                    # 均无时区），started_at 走 datetime.now(utc).isoformat()
+                                    # （带 +00:00）；原始字符串等值永不成立，故归一后比较：
+                                    # 事件 started_at 与 created_at 同一时刻即视为「派发时刻」
+                                    # （容差覆盖秒级截断与微秒差），否则视为已独立记录，不动。
+                                    _needs_correction = not _ev_started
+                                    if not _needs_correction:
+                                        try:
+                                            from datetime import datetime as _dt_cls
+                                            _ev_ep = _dt_cls.fromisoformat(
+                                                normalize_event_time(_ev_started)).timestamp()
+                                            _created_ep = _dt_cls.fromisoformat(
+                                                normalize_event_time(_ev_created)).timestamp()
+                                            _needs_correction = abs(_ev_ep - _created_ep) <= 1.0  # noqa: E501  # 复审 F1/B2: 1.0s 容差 <undecided: 需要「events/agent_tasks 时间写入的秒级截断与时钟偏差实测」定值>——过大可能把独立记录误判为派发时刻, 过小漏校正
+                                        except (ValueError, TypeError):
+                                            _needs_correction = (_ev_started == _ev_created)
+                                if _needs_correction:
+                                    _started_sql = ", started_at=?"
+                                    _started_param = (_task_started_at,)
+                            except Exception as _se:  # noqa: BLE001 - 校正失败不阻断终态写
+                                log.debug(f"Event {seq}: started_at correction skipped: {_se}")
                         # Issue #2432: the node that failed is the event's own agent_type,
                         # read from the row selected above (arch layout keeps it in `row`).
                         if row:
@@ -3943,9 +4026,11 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         # 终态 UPDATE：锁内短写
                         c.execute(
                             "UPDATE events SET status=?, exit_code=?, duration=?, completed_at=?, "
-                            "result=?" + _failed_sql + _failure_sql + " WHERE seq=?" + _owner_sql,
+                            "result=?" + _started_sql + _failed_sql + _failure_sql
+                            + " WHERE seq=?" + _owner_sql,
                             (status, exit_code, duration, completed_at, result)
-                            + _failed_param + _failure_param + (seq,) + _owner_param)
+                            + _started_param + _failed_param + _failure_param
+                            + (seq,) + _owner_param)
                         _owner_ok = (not _owner_enforced) or c.rowcount > 0
                         if _owner_ok:
                             _sync_dispatch_receipt_cursor(
@@ -4230,12 +4315,13 @@ def _load_event_payload(raw) -> dict:
 
 
 def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
-                               issue_number=None,
+                               issue_number=None, head_sha: str = "",
                                limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
     """同 (repo, PR[, issue]) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
 
     返回 ``{seq, status, result, summary, payload, structured, idempotency_key,
-    round, created_at, completed_at, exit_code, duration, failure_info}``。
+    round, created_at, completed_at, exit_code, duration, failure_info,
+    mustfix_unresolved, mustfix_summary}``。
     只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
     （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
 
@@ -4248,9 +4334,14 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
     Issue #6749：``pr_number`` 按数值归一，缺失/``"0"``/``0`` 表示 issue 级流程，
     直接返回 {}；传 ``issue_number`` 时只匹配同单事件（payload 缺 issue 维度时
     不收紧），避免"PR 0"把同仓所有 issue 级 QA 事件合成一个跨单合集。
+
+    Issue #6939：``head_sha`` 非空时只取实际被审 head 与之对齐的当轮结论；
+    返回的 ``mustfix_unresolved`` / ``mustfix_summary`` 复用 qa_gate 单一计数口径，
+    供派发门禁按 PR+head 读取必修状态。
     """
     _pr = _normalize_pr_number(pr_number)
     _issue = _normalize_issue_number(issue_number)
+    _head = str(head_sha or "").strip().lower()
     if not (repo_key and _pr):
         return {}
     try:
@@ -4283,7 +4374,13 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
     except Exception as e:
         log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
-    from src.domains.runtime.engine.qa_verdict_dispatch_guard import event_round
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        derive_reviewed_head_sha, event_round,
+    )
+    from src.kernel.sha_snapshot import same_commit
+    from src.api.qa_gate import (
+        count_unresolved_required, summarize_unresolved_required,
+    )
     for row in rows:
         payload = _load_event_payload(row[4])
         if _payload_pr_number(payload) != _pr:
@@ -4304,6 +4401,17 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
                 structured = parsed if isinstance(parsed, dict) else None
             except Exception:
                 structured = None
+        if _head:
+            _reviewed_head = derive_reviewed_head_sha(
+                payload, row[2] or "", row[3] or "")
+            if _reviewed_head and not same_commit(_reviewed_head, _head):
+                continue
+        _blob = row[2] or ""
+        if isinstance(structured, dict):
+            _concl = str(structured.get("conclusion") or "").strip()
+            if _concl:
+                _blob = _concl
+        _mustfix = count_unresolved_required(_blob)
         return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
                 "result": row[2] or "", "summary": row[3] or "",
                 "payload": payload, "structured": structured,
@@ -4311,7 +4419,10 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
                 "created_at": row[5] or "", "completed_at": row[6] or "",
                 "exit_code": row[8],
                 "duration": row[9],
-                "failure_info": parse_failure_info(row[10])}
+                "failure_info": parse_failure_info(row[10]),
+                "mustfix_unresolved": _mustfix,
+                "mustfix_summary": (summarize_unresolved_required(_blob)
+                                    if _mustfix else "")}
     return {}
 
 
@@ -5355,6 +5466,25 @@ def purge_stale_pr_review_dedupe_keys(window_seconds: int = 0) -> int:
         return 0
 
 
+def register_pr_review_dedupe_keys(repo_key: str, payload: dict,
+                                   event_seq: int) -> bool:
+    """公开写入口：把 PR 审查去重键登记进账本表（Issue #7083，CS1-20）。
+
+    自身管理 ``db_lock`` 与事务，调用方不再需要直接操作私有函数与连接对象。
+    返回 True 表示写入成功（或 payload 无键的 no-op），False 表示写入失败。
+    """
+    if not event_seq or not isinstance(payload, dict):
+        return True
+    try:
+        with db_lock:
+            c = db.cursor()
+            _register_pr_review_dedupe_keys(c, repo_key, payload, int(event_seq))
+            db.commit()
+        return True
+    except Exception as e:  # noqa: BLE001 - 账本故障 fail-open
+        log.warning(f"register_pr_review_dedupe_keys failed repo={repo_key} "
+                    f"seq={event_seq}: {e}")
+        return False
 
 
 # ===== Issue #4366：events.agent_logs append-only 子表（写侧）=====

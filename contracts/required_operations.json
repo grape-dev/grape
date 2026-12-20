@@ -986,6 +986,24 @@
         "migration": "调用方按 skipped 枚举归类「无需派发/排队」，不再对 issue_closed 文本或退出码判失败；日志中的 Error: a2a handoff failed: issue_closed 不再产生",
         "since": "2.3.1rc1",
         "pr": "#3837"
+      },
+      {
+        "operationId": "a2a_handoff",
+        "field": "duplicated / existing_seq (new keys)",
+        "was": "idempotent duplicate hits returned the same ok=false skipped envelope; no way to distinguish created from duplicate",
+        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate / qa_verdict_head_aligned keep the skip envelope (ok=false + skipped, #6406/#5270/#6909 consumers) and gain the additive duplicated / existing_seq keys for machine distinction",
+        "reason": "#6282 idempotent duplicate is a distinguishable success — CLI exits 0; contract text (a2a_handoff_response.schema.json) updated with the new keys",
+        "migration": "clients polling the original event keep using data.seq (unchanged); success detection may additionally check data.duplicated is true; ok=false remains the only failure signal",
+        "since": "2.3.1rc1",
+        "pr": "#3629",
+        "operationId": "gitrepo_pulls_comments_create",
+        "field": "allow_merged_fallback default",
+        "was": "PR 合入/关闭后上游 405 → 自动回退到唯一关联 Issue 评论流，返回 200 + comment_target.used=true（无顶层 degraded）；无 allow_merged_fallback 开关",
+        "now": "默认回退不变（405 → 自动回退关联 Issue，200 + comment_target.used=true），并在该 200 响应新增顶层 degraded=true / degraded_reason=pr_merged_405；另新增 allow_merged_fallback=false opt-in：显式 fail-closed 返回 422 + error_code=pr_comment_channel_closed",
+        "reason": "#7056 A14: 恢复旧语义为默认保持兼容；422 fail-closed 改为显式 opt-in（allow_merged_fallback=false），CLI 不可达问题消除",
+        "migration": "无需迁移——默认仍自动回退 200（顶层 degraded/degraded_reason 为增量字段）；需要 fail-closed 的调用方显式传 allow_merged_fallback=false",
+        "since": "2.3.1rc1",
+        "pr": "#7056"
       }
     ]
   }

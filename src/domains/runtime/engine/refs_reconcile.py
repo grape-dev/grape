@@ -64,11 +64,14 @@ class RuntimeRefReconciler:
         "chat_sessions_uid_nulled": 0,
         "runtime_bindings_deleted": 0,
         "scene_bindings_cleaned": 0,
+        "scene_bindings_remapped": 0,
+        "autopilot_bindings_remapped": 0,
     }
 
-    def __init__(self, cursor, reason: str = "", emit_warn=None):
+    def __init__(self, cursor, reason: str = "", emit_warn=None, commit: bool = True):
         self.cursor = cursor
         self.reason = reason
+        self._commit = commit
         self._emit_warn = emit_warn or self._default_warn
         self.report: dict = {}
 
@@ -133,7 +136,10 @@ class RuntimeRefReconciler:
         self._reconcile_pool_and_capabilities(ids, keep_id, ph, drop_uids, keep_uid)
         self._reconcile_sessions(ids, keep_id, ph)
         self._reconcile_binding_table(ids, keep_id, ph)
-        if not keep_id:
+        if keep_id:
+            self._remap_scene_bindings(ids, keep_id)
+            self._remap_autopilot_bindings(ids, keep_id)
+        else:
             self._cleanup_scene_bindings(ids)
 
         log.info("Issue #646 引用%s对账报告: %s", mode,
@@ -254,17 +260,55 @@ class RuntimeRefReconciler:
         except Exception as _e:  # noqa: BLE001  # 历史库未建表=预期降级，但仍登记
             self._warn("devops_agent_runtime_binding", _e, action="table-unavailable")
 
+    def _remap_scene_bindings(self, ids, keep_id) -> None:
+        """保留存活行时把场景节点的旧 id 改指向存活行，绑定不悬空。"""
+        try:
+            from src.domains.runtime.engine.engine_select import remap_scene_engine_bindings
+            self.report["scene_bindings_remapped"] = remap_scene_engine_bindings(
+                {rid: keep_id for rid in ids}, commit=self._commit)
+        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+            self._warn("devops_pipeline_scene", _e, action="step-failed")
+
+    def _remap_autopilot_bindings(self, ids, keep_id) -> None:
+        """自动化任务的引擎列表同样改指向存活行（任务级意图声明不悬空）。
+
+        复用 engine_select 的共用实现（QA CS1-20 公开名 remap_autopilot_engine_ids；
+        mgmt lib + cross_write 意图登记/补偿，QA CS1-14 收敛重复逐行写）；
+        脏 JSON 行计数并经回调记入 self._warn(action="parse-skipped")，
+        不静默（QA CS3-01）。事务内调用（QA CS5-16）时写不自行提交，
+        提交时机归调用方（self._commit）。
+        """
+        try:
+            from src.domains.runtime.engine.engine_select import remap_autopilot_engine_ids
+            self.report["autopilot_bindings_remapped"] = remap_autopilot_engine_ids(
+                {rid: keep_id for rid in ids},
+                on_parse_skip=lambda n: self._warn(
+                    "autopilot_tasks", f"dirty engine_runtime_ids JSON rows skipped: {n}",
+                    action="parse-skipped"),
+                commit=self._commit)
+        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+            self._warn("autopilot_tasks", _e, action="step-failed")
+
     def _cleanup_scene_bindings(self, ids) -> None:
         try:
             from src.domains.runtime.engine.engine_select import cleanup_scene_engine_bindings
-            self.report["scene_bindings_cleaned"] = cleanup_scene_engine_bindings(ids)
+            self.report["scene_bindings_cleaned"] = cleanup_scene_engine_bindings(
+                ids, commit=self._commit)
         except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
             self._warn("devops_pipeline_scene", _e, action="step-failed")
 
 
 def reconcile_runtime_references(cursor, runtime_ids: list, keep_id: int,
-                                reason: str = "", emit_warn=None) -> dict:
-    return RuntimeRefReconciler(cursor, reason=reason, emit_warn=emit_warn).reconcile(
+                                reason: str = "", emit_warn=None,
+                                commit: bool = True) -> dict:
+    """游标口径的引用对账入口。
+
+    commit=False（QA CS5-16）：调用方已在事务内（如 change_credential_scope 的
+    `_any_tx()`）时传入——改绑写不自行提交，与后续 DELETE/UPDATE 同属一个事务；
+    默认 True 与既有独立调用点（reconcile_engine_references / drain 补偿）语义不变。
+    """
+    return RuntimeRefReconciler(cursor, reason=reason, emit_warn=emit_warn,
+                                commit=commit).reconcile(
         list(runtime_ids or []), keep_id)
 
 
@@ -304,9 +348,11 @@ def _queue_for_drain(runtime_ids: list, keep_id: int, reason: str) -> None:
                                 "error": str(exc)[:300]}, ensure_ascii=False))
 
 
-def reconcile_for_caller(caller_cursor, runtime_ids: list, keep_id: int, reason: str = "") -> dict:
+def reconcile_for_caller(caller_cursor, runtime_ids: list, keep_id: int, reason: str = "",
+                        commit: bool = True) -> dict:
     ids = list(runtime_ids or [])
     via_owner = reconcile_from_owner_domain(ids, keep_id, reason=reason)
     if via_owner is not None:
         return via_owner
-    return reconcile_runtime_references(caller_cursor, ids, keep_id, reason=reason)
+    return reconcile_runtime_references(caller_cursor, ids, keep_id, reason=reason,
+                                        commit=commit)

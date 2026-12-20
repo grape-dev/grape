@@ -162,11 +162,8 @@ def engine_mode() -> str:
 
 
 def _load_migration_module():
-    spec = importlib.util.spec_from_file_location("migrations_001", _MIGRATION_PATH)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_001", module)
-    spec.loader.exec_module(module)
-    return module
+    from src.kernel.migration_loader import load_migration_module
+    return load_migration_module("001_channel_tables")
 
 
 def _load_migration_004():
@@ -259,23 +256,9 @@ def _note_db_open_failure(db_path: str, exc: sqlite3.Error) -> None:
 
 
 def _connect(db_path: str):
+    # 契约：渠道族表读走 mgmt 域路由（owner_db/域连接），运行域表走
+    # db_pair；_connect 只服务进程库直连场景（SQLite 自建短连接）。
     if _is_mysql_backend():
-        global _IM_DB_CONN
-        _im_db = (os.environ.get("GRAPE_IM_DB_NAME") or "").strip()
-        _cur_db = (os.environ.get("DEVOPS_DB_NAME") or "").strip()
-        if _im_db and _im_db != _cur_db:
-            if _IM_DB_CONN is None:
-                from src.kernel.mysql_compat import MySQLCompatDB, mysql_config
-                _cfg = dict(mysql_config())
-                _cfg["database"] = _im_db
-                _u = (os.environ.get("GRAPE_IM_DB_USER") or "").strip()
-                _p = os.environ.get("GRAPE_IM_DB_PASSWORD") or ""
-                if _u:
-                    _cfg["user"] = _u
-                if _p:
-                    _cfg["password"] = _p
-                _IM_DB_CONN = MySQLCompatDB(**_cfg)
-            return _SharedConn(_IM_DB_CONN)
         return _SharedConn(_shared_db())
     # Issue #3588：SQLite 短连接包 stale-aware 代理——overlayfs 下 WAL/SHM 被删旧
     # 建新替换时，execute 捕获 disk I/O error 等失效异常后自动换新连接重放语句，
@@ -309,7 +292,6 @@ def _is_mysql_backend() -> bool:
 def _reset_backend_cache() -> None:
     global _MYSQL_BACKEND_CACHE
     _MYSQL_BACKEND_CACHE = None
-_IM_DB_CONN = None
 
 
 def _shared_db():
@@ -425,22 +407,58 @@ def get_active_installation(scope: str = "user", *, owner_user_id: str = "", rep
     scope = scope or "user"
     key = _legacy_installation_key(scope, owner_user_id, repo_key)
     try:
-        conn = _connect(default_db_path())
+        # 89 轮 F-1：读取走 mgmt 域拓扑自适应原语（SQL/连接判定单点在 mgmt public
+        # _any_cursor——kernel 唯一路由，目标域不可解析时显式失败不静默串库）。
+        row = _mgmt_public.installation_active_row_any(scope, key, channel_type)
+        if not row:
+            return None
         try:
-            row = _mgmt_public.installation_active_row(conn, scope, key, channel_type)
-            if not row:
-                return None
-            try:
-                cfg = json.loads(row[5] or "{}")
-            except Exception:
-                cfg = {}
-            return {"installation_id": row[0], "channel_type": row[1], "scope": row[2],
-                    "owner_user_id": row[3], "repo_key": row[4], "config": cfg}
-        finally:
-            conn.close()
+            cfg = json.loads(row[5] or "{}")
+        except Exception:
+            cfg = {}
+        return {"installation_id": row[0], "channel_type": row[1], "scope": row[2],
+                "owner_user_id": row[3], "repo_key": row[4], "config": cfg}
     except Exception as e:
-        log.warning("get_active_installation failed (scope=%s): %s", scope, e)
+        log.warning("get_active_installation failed (scope=%s, via mgmt any-primitive): %s", scope, e)
         return None
+
+
+def _installation_cross_write(key_base: str, payload: dict, apply_fn,
+                              *, action: str = "installation_write") -> bool:
+    """安装表跨域写通道（89 轮 F-1③，W2「lib 同步写」）。
+
+    与 channel_directory.write_back 同款：mgmt_lib(foreign_only=True) 可用则
+    cross_write.submit 幂等意图（失败入排水队列重试，留痕 grape_t_xwrite_log）；
+    lib 不可用（单库 / 本进程即 mgmt 域）则直接执行 apply_fn（异常向上抛，
+    本地事务由 mgmt _any 原语管理）。返回值语义（90 轮 R-1）：True=写已落地
+    （经通道 applied 或直连成功）；False=经通道提交但 failed（已入排水队列，
+    调用方按失败上报、由 drain 补偿）。
+    """
+    try:
+        from src.kernel.domain_read import mgmt_lib as _mgmt_lib_xw
+        from src.kernel import cross_write as _xw
+    except ImportError as _e:
+        # 可预期的接口缺失（裁剪部署）：直连合法（单库/同域语义）。
+        log.warning("installation cross-write kernel import unavailable, direct any-primitive: %s", _e)
+        apply_fn()
+        return True
+    _lib = _mgmt_lib_xw(foreign_only=True)
+    if _lib is not None:
+        # 90 轮 CS3-02：lib 已解析但提交异常属**不可预期**故障——向上抛给
+        # 调用方按失败上报（502 可见），不落回直连（直连会重新制造跨域错库写）。
+        def _apply_via_lib() -> None:
+            apply_fn()
+
+        _res = _xw.submit(
+            "mgmt", action,
+            _xw.unique_key(key_base), payload, _apply_via_lib)
+        if _res.get("status") == "failed":
+            log.warning("installation cross-write queued for retry: %s", _res.get("error"))
+            return False
+        return True
+    # 单库/同域拓扑（lib=None）：直接执行（异常向上抛给调用方 except → False）。
+    apply_fn()
+    return True
 
 
 def sync_installation(scope: str, *, owner_user_id: str = "", repo_key: str = "",
@@ -452,35 +470,66 @@ def sync_installation(scope: str, *, owner_user_id: str = "", repo_key: str = ""
     scope = scope or "user"
     key = _legacy_installation_key(scope, owner_user_id, repo_key)
     try:
-        conn = _connect(default_db_path())
-        try:
-            _cfg_raw = _mgmt_public.installation_config_by_app(conn, app_id, scope, key)
-            existing = {}
-            if _cfg_raw:
-                try:
-                    existing = json.loads(_cfg_raw) or {}
-                except Exception:
-                    existing = {}
-            secret = app_secret or str(existing.get("app_secret", ""))
-            if not secret:
-                return False
-            # 合并而不是重建：渠道专属键（微信 baseurl / ilink_user_id / bound_at /
-            # cursor、telegram_offset、slack app_token…）只在本轮显式传入时覆盖，
-            # 其余保留库里现值。原实现整体重建 {app_id, app_secret}，UI 每保存一次
-            # 就把扫码拿到的真令牌/接入地址抹成占位符 → 首次 getupdates 必 ret=-14。
-            installation_config: dict = dict(existing) if isinstance(existing, dict) else {}
-            installation_config["app_id"] = app_id
-            installation_config["app_secret"] = secret
-            for cfg_key, value in (extra_config or {}).items():
-                if value:
-                    installation_config[cfg_key] = value
-            _load_migration_module().upsert_installation(
-                conn, channel_type, scope, str(owner_user_id or ""), repo_key or "",
+        # 89 轮 F-1：读走 mgmt _any 原语；写走 W2「lib 同步写」通道（幂等意图 +
+        # 排水留痕，见 docs/weekly-11/cross-domain-write-channel.csv:17）——
+        # 不再自建 mgmt 连接（第三处拓扑判定），锁与事务边界由原语/通道管理。
+        _cfg_raw = _mgmt_public.installation_config_by_app_any(app_id, scope, key)
+        existing = {}
+        if _cfg_raw:
+            try:
+                existing = json.loads(_cfg_raw) or {}
+            except Exception:
+                existing = {}
+        secret = app_secret or str(existing.get("app_secret", ""))
+        if not secret:
+            return False
+        # 合并而不是重建：渠道专属键（微信 baseurl / ilink_user_id / bound_at /
+        # cursor、telegram_offset、slack app_token…）只在本轮显式传入时覆盖，
+        # 其余保留库里现值。原实现整体重建 {app_id, app_secret}，UI 每保存一次
+        # 就把扫码拿到的真令牌/接入地址抹成占位符 → 首次 getupdates 必 ret=-14。
+        installation_config: dict = dict(existing) if isinstance(existing, dict) else {}
+        installation_config["app_id"] = app_id
+        installation_config["app_secret"] = secret
+        for cfg_key, value in (extra_config or {}).items():
+            if value:
+                installation_config[cfg_key] = value
+
+        def _apply_sync() -> None:
+            _mgmt_public.installation_upsert_any(
+                channel_type, scope, str(owner_user_id or ""), repo_key or "",
                 installation_config, app_id)
-            _mgmt_public.installation_activate(conn, app_id, scope, key)
-            conn.commit()
-        finally:
-            conn.close()
+            _mgmt_public.installation_activate_any(app_id, scope, key)
+
+        # N-1（C1，本地复评）：跨域写意图 payload 落 runtime 域库
+        # grape_t_xwrite_log.payload_json——不得携带明文 app_secret（渠道凭据
+        # 第二落点）。即时执行走 _apply_sync 闭包（含完整 config）；drain 重放
+        # 从库内现值合并（app_secret 保持既有值，见 xwrite_drain handler）。
+        # 92 轮合规❌（凭据二次落库）：app_id 在 slack/telegram/wechat 渠道即
+        # bot_token（敏感等同 app_secret）——payload 剔除整个敏感键集；
+        # 重放时库内现值兜底（无行→死信已拦截）。
+        # 92 轮合规❌收口（零明文凭据）：幂等键用 app_id 短哈希（app_id 在
+        # slack/telegram/wechat 即 bot_token，键与 payload 同入库）；payload 不
+        # 含 app_id 与任何渠道 token 键（app_secret/bot_token/app_token）。
+        # 重放定位：按 (channel_type, scope, key) 从库内活跃行解析 app（见
+        # xwrite_drain handler——有行才重放，无行入死信已拦截）。
+        import hashlib as _hl
+        _app_fp = _hl.sha256(str(app_id).encode("utf-8")).hexdigest()[:12]
+        _SENSITIVE_CFG_KEYS = ("app_id", "app_secret", "bot_token", "app_token")
+        _payload_cfg = {k: v for k, v in installation_config.items()
+                        if k not in _SENSITIVE_CFG_KEYS}
+        _wrote = _installation_cross_write(
+            f"installation-sync:{channel_type}:{scope}:{_app_fp}",
+            {"scope": scope, "app_fp": _app_fp, "channel_type": channel_type,
+             "owner_user_id": owner_user_id, "repo_key": repo_key,
+             "key": key, "config": _payload_cfg},
+            _apply_sync, action="installation_write")
+        if not _wrote:
+            # 90 轮 R-1 + S1：跨域写 failed（已入排水队列重试）时不得报成功——
+            # 上层按 False 返回 502，用户可见可重试（与 chat config 保存的
+            # 不变式一致：写入未命中 → False → 502）；失败必须留痕（含 action/key）。
+            log.warning("installation sync via cross-write FAILED (queued for drain): "
+                        "scope=%s app=%s", scope, _safe_app_ref(app_id, channel_type))
+            return False
         # 写成功后立刻唤醒扫描：否则新渠道要等满一个 30s 窗口才建连
         # （企微首条通知就撞 "long connection is not established"）。
         kick_engine_scan()
@@ -498,16 +547,31 @@ def revoke_installation(scope: str, *, owner_user_id: str = "", repo_key: str = 
     scope = scope or "user"
     key = _legacy_installation_key(scope, owner_user_id, repo_key)
     try:
-        conn = _connect(default_db_path())
-        try:
-            _n = _mgmt_public.installation_revoke(conn, channel_type, scope, app_id, key)
-            conn.commit()
-        finally:
-            conn.close()
+        # 89 轮 F-1：revoke 走 W2 通道（幂等意图 + 留痕）——mgmt_lib 可用则经
+        # cross_write 提交，否则（单库/同域拓扑）直接落 mgmt _any 原语。
+        _revoked_rows = [0]
+
+        def _apply_revoke() -> None:
+            _revoked_rows[0] = _mgmt_public.installation_revoke_any(
+                channel_type, scope, app_id, key)
+
+        import hashlib as _hl_r
+        _app_fp_r = _hl_r.sha256(str(app_id).encode("utf-8")).hexdigest()[:12]
+        _wrote_r = _installation_cross_write(
+            f"installation-revoke:{channel_type}:{scope}:{_app_fp_r}",
+            {"scope": scope, "app_fp": _app_fp_r, "channel_type": channel_type,
+             "key": key},
+            _apply_revoke, action="installation_revoke")
+        if not _wrote_r:
+            # 90 轮 R-1 + S1：同 sync——跨域写 failed 不得静默报成功/失败二义，
+            # 且必须留痕。
+            log.warning("installation revoke via cross-write FAILED (queued for drain): "
+                        "scope=%s app=%s", scope, _safe_app_ref(app_id, channel_type))
+            return False
         # 解绑也要立刻收敛：让渡/停连接不必等扫描窗口
-        if _n > 0:
+        if _revoked_rows[0] > 0:
             kick_engine_scan()
-        return _n > 0
+        return _revoked_rows[0] > 0
     except Exception as e:
         log.warning("grape_t_channel_installation revoke failed (scope=%s app=%s): %s",
                     scope, _safe_app_ref(app_id, channel_type), e)

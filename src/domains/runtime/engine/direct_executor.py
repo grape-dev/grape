@@ -259,6 +259,27 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
         _sv_err = _sme(_sv_887)
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
                   f"skill consistency refused: {_sv_err}")
+        # Issue #6695：注册源在、本轮工位没落地 —— 属派发途中的错误，按瞬时通道
+        # 回队交另一次派发（换引擎/worker，会重新下发取包通道并重新物化）；
+        # 重试预算耗尽或绑定非法（无原因码）才落判死，保持 #887 拒执行终态。
+        try:
+            from src.domains.runtime.engine.skill_materialize import (
+                SKILL_REPULL_CAUSE as _REPULL_CAUSE)
+        except Exception:
+            # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（#887 fail-closed）。
+            _REPULL_CAUSE = ""
+        if (task_id and _REPULL_CAUSE
+                and str(_sv_887.get("cause") or "") == _REPULL_CAUSE):
+            try:
+                from src.domains.runtime.engine.transient_retry import retry_transient_task
+                if retry_transient_task(task_id, 1, _sv_err):
+                    log.warning(f"Exec agent: seq={seq} skill materialize retryable "
+                                f"({_REPULL_CAUSE}); task requeued for another "
+                                f"engine/worker dispatch")
+                    return prompt, False
+            except Exception as _re:
+                log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
+                            f"failed: {_re}")
         if task_id:
             try:
                 from src.kernel.session_manager import db as _sdb, db_lock as _sdl
@@ -280,6 +301,9 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             "agent_type": agent_type, "repo_key": repo_key,
             "reason": (_sv_887.get("reason") or "")[:300],
             "source": _sv_887.get("source") or "",
+            # Issue #6862：失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
+            "category": _sv_887.get("category") or "",
+            "expected_dir": _sv_887.get("expected_dir") or "",
             "local_cache": _sv_887.get("local_cache") or [],
             "missing_files": [f"{_sv_887.get('bound') or skill_name or ''}/SKILL.md（绑定技能未物化）"]
                             if (_sv_887.get("bound") or skill_name) else [],
@@ -934,6 +958,8 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #4996：目标实现仓库建树/可写性在技能物化前探测；失败走任务失败，
     # 降级交付方式是 Issue 评论内联补丁。
+    # 目标仓为空时关联仓去重仍会读取本变量，故先绑定为空列表（Issue #6692）。
+    _target_wts = []
     try:
         from src.domains.runtime.engine import repogit as _rg_target
         _targets = _rg_target.target_linked_repos_from_env(env_extra)
@@ -1151,14 +1177,16 @@ if (_delivery_ctx or _pr_num) else "",
                     token=repo_gitcode_token, env=env_extra, task_id=task_id,
                     pr_number=_pr_num)
                 if _wt_list_dr:
-                    _preflight_dirs_dr = {w.get("worktree_dir") for w in (_target_wts or [])}
-                    env_extra["GRAPE_LINKED_WORKTREES"] = _json_lr_dr.dumps(
-                        [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list_dr if w.get("worktree_dir") not in _preflight_dirs_dr],
-                        ensure_ascii=False)
+                    env_extra["GRAPE_LINKED_WORKTREES"] = repogit.linked_worktrees_env_value(
+                        _wt_list_dr, _target_wts)
                     log.info(f"Exec agent: linked repos: {len(_wt_list_dr)} worktrees initialized for issue={_gnum_lr} agent={agent_type}")
     except Exception as e:
-        log.warning(f"Exec agent: linked repos worktree init failed: {e}")
+        log.error(f"Exec agent: linked repos worktree init failed: "
+                  f"code=LINKED_WORKTREES_INJECT_FAILED repo_key={repo_key} "
+                  f"agent_type={agent_type} issue_number={issue_id or ''} reason={e}")
+        from src.domains.runtime.engine.transient_retry import record_linked_worktrees_inject_failed
+        record_linked_worktrees_inject_failed(
+            task_id, repo_key, agent_type, e, issue_number=issue_id or "")
 
     # Issue-45 M2：direct 会话签发会话级临时 token（session_key=task_id 或 d_{seq}）
     # Issue #2267：会话 token 必须携带任务归属用户 id（此前固定 0，
@@ -1360,8 +1388,9 @@ if (_delivery_ctx or _pr_num) else "",
                                         _vod_node = _nodes[0]
                                 if _vod_node:
                                     _vod_skill = _vod_node.get("skill", "vod")
-                                    log.info(f"智能推荐完成: redispatch VOD with skill={_vod_skill} for {issue_id}")
-                                    _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, evt, runtime_id)
+                                    _role = _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, evt, runtime_id)
+                                    if _role:
+                                        log.info(f"智能推荐完成: redispatch role={_role} for {issue_id}")
                                 else:
                                     log.warning(f"智能推荐完成: no vod node for scene={_rec_scene}, skip redispatch")
                             else:

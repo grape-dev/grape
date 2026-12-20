@@ -145,6 +145,97 @@ def test_apply_head_sync_overrides_head_sha():
     assert out["stale"]["head_stale_reason"] == "head_sha_mismatch"
 
 
+# ===================== Issue #7255：缓存快照不得冒充远端 tip =====================
+
+def test_head_sync_fields_cache_snapshot_is_provider_snapshot_stale():
+    stale = pr_resync.head_sync_fields(_OLD, _NEW, "feat/x", True, tip_source="cache")
+    assert stale["head_stale_reason"] == "provider_snapshot_stale"
+    # 实时/推送来源仍是 head_sha_mismatch（权威可刷新）
+    live = pr_resync.head_sync_fields(_OLD, _NEW, "feat/x", True, tip_source="branches")
+    assert live["head_stale_reason"] == "head_sha_mismatch"
+    # 快照与记录相等也不能证明是远端 tip（可能一起落后）→ 仍标 stale（AC-1）
+    same = pr_resync.head_sync_fields(_OLD, _OLD, "feat/x", True, tip_source="cache")
+    assert same["head_stale_reason"] == "provider_snapshot_stale"
+
+
+def test_apply_head_sync_cache_snapshot_keeps_recorded_head():
+    detail = _detail()
+    out = pr_resync.apply_head_sync(detail, _NEW, "feat/issue-17", True,
+                                    tip_source="cache")
+    assert out["head"]["sha"] == _OLD            # 快照不覆盖记录值
+    assert not out.get("head_sha_refreshed")
+    assert out["not_resynced"] is True
+    assert out["head_sha_source"] == "provider_snapshot_stale"
+    assert out["recorded_head_sha"] == _OLD
+    assert out["remote_head_sha"] == _NEW
+    assert out["head_stale_reason"] == "provider_snapshot_stale"
+    assert out["stale"]["head_stale_reason"] == "provider_snapshot_stale"
+
+
+def test_apply_head_sync_push_tip_is_remote_branch_tip():
+    detail = _detail()
+    out = pr_resync.apply_head_sync(detail, _NEW, "feat/issue-17", True,
+                                    tip_source="push")
+    assert out["head"]["sha"] == _NEW
+    assert out["head_sha_source"] == "remote_branch_tip"
+
+
+def test_mark_head_unresolved_labels_tip_unresolved():
+    # tip 根本不可解析：既非实时 tip 也非缓存快照，单列 head_tip_unresolved（Issue #7255）
+    detail = _detail()
+    out = pr_resync.mark_head_unresolved(detail)
+    assert out["not_resynced"] is True
+    assert out["head_sha_source"] == "head_tip_unresolved"
+    assert out["head_stale_reason"] == "head_tip_unresolved"
+    assert out["recorded_head_sha"] == _OLD
+
+
+def test_get_pull_cache_snapshot_confirmed_by_live_tip():
+    # 缓存快照与记录 head 冲突 → 跳过缓存查实时 tip，按真实 tip 刷新（AC-1 一致）
+    _MID = "71c0de0000000000000000000000000000000000"
+    pr_resync.remember_branch_tip("gitcode:o/hello", "feat/issue-17", _MID)
+    branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
+    assert resp["head"]["sha"] == _NEW
+    assert resp["head_sha_source"] == "remote_branch_tip"
+
+
+def test_get_pull_cache_equal_recorded_still_backsources_live_tip():
+    # 缓存快照与记录 head 相等，但两者都落后真实分支 → 仍回源实时 tip（AC-1）
+    pr_resync.remember_branch_tip("gitcode:o/hello", "feat/issue-17", _OLD)
+    branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
+    assert resp["head"]["sha"] == _NEW
+    assert resp["head_sha_refreshed"] is True
+    assert resp["head_sha_source"] == "remote_branch_tip"
+    assert resp["stale"]["head_stale_reason"] == "head_sha_mismatch"
+
+
+def test_get_pull_cache_snapshot_live_unavailable_is_labeled_stale():
+    # 只能取到缓存快照且实时查询不可用 → 保留记录 head，显式标 provider_snapshot_stale
+    _MID = "71c0de0000000000000000000000000000000000"
+    pr_resync.remember_branch_tip("gitcode:o/hello", "feat/issue-17", _MID)
+
+    def _dead_vcs(provider, method, url, token, body=None):
+        if "/pulls/17/files" in url:
+            return [{"filename": "a.py", "patch": {"diff": "old-diff"}}]
+        if "/pulls/17" in url:
+            return _detail()
+        raise Exception("provider unavailable")
+
+    with patch.object(git_repo_api, "_vcs_req", _dead_vcs), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
+    assert resp["head"]["sha"] == _OLD
+    assert resp["head_sha_source"] == "provider_snapshot_stale"
+    assert resp["remote_head_sha"] == _MID
+    assert resp["head_stale_reason"] == "provider_snapshot_stale"
+
+
 # ===================== 路由：pulls get =====================
 
 def test_get_pull_resyncs_head_sha_to_remote_tip():

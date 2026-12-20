@@ -8,9 +8,15 @@ _ISSUE_REF_RE = re.compile(r"#(\d+)")
 _EXPLICIT_REF_RE = re.compile(r"(?:closes|related|关联)\s*#(\d+)", re.IGNORECASE)
 # Issue #6585：合入门禁只认声明式关联。「参照/参见/见 #N」等引用性提及是背景引用，
 # 不能据此把其他 Issue 的历史结论带进当前 PR 的门禁。
+# Issue #7145：声明式关键字要有词边界并排除否定。`unfixed #5` / `prefixes #5` 的
+# `fix` 前是字母；`does not fix #282` / `won't fix #5` 的否定词紧邻关键字，均非关联。
+# 中文否定词（不/未/没/没有）紧邻关键字同样排除，否则「不修复 #5」「没有关闭 #5」
+# 会被当作显式关联。
 _DECLARATIVE_REF_RE = re.compile(
+    r"(?<![A-Za-z])(?<!not\s)(?<!never\s)(?<!n't\s)"
+    r"(?<!不)(?<!未)(?<!没)(?<!没有)"
     r"(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|related|关联|修复|关闭)"
-    r"\s*(?:issues?\s*)?#(\d+)",
+    r"\s*[:：]?\s*(?:for\s+)?(?:issues?\s*)?#(\d+)",
     re.IGNORECASE,
 )
 
@@ -79,7 +85,54 @@ def extract_e2e_issue_nums(items) -> list:
     return nums
 
 
+_ISSUE_URL_RE = re.compile(r"/issues/(\d+)")
+
 _BRANCH_ISSUE_RE = re.compile(r"issue[-_](\d+)", re.IGNORECASE)
+
+
+def extract_explicit_issue_nums(text: str) -> list:
+    """事件路由的关联 Issue 号：声明式关键字与 ``/issues/N`` 链接。
+
+    裸 ``#N`` 只是文本引用，PR 与 Issue 同号时无法判定归属；``/pulls/N`` 与
+    ``/merge_requests/N`` 属 PR 编号空间，一律不计入 Issue 关联。
+    """
+    cleaned = strip_nonsemantic_context(text or "")
+    if not cleaned:
+        return []
+    nums: list[int] = extract_declarative_issue_nums(cleaned)
+    for m in _ISSUE_URL_RE.finditer(cleaned):
+        n = int(m.group(1))
+        if n != 0 and n not in nums:
+            nums.append(n)
+    return nums
+
+
+def parse_inner_issue_nums(inner) -> list:
+    """解析 ``inner_issue_nums`` 字段为 Issue 号列表（CS1-14 跨模块共享）。
+
+    支持三种形态：
+    - ``list[dict]``：每项取 ``number`` / ``iid``；
+    - ``list[int]``：纯整数列表；
+    - ``str``：含 ``#N`` 的文本。
+
+    返回去重后的 ``list[int]``（保持首次出现顺序）。
+    """
+    numbers: list[int] = []
+    if isinstance(inner, (list, tuple)):
+        for item in inner:
+            raw = item.get("number", item.get("iid")) if isinstance(item, dict) else item
+            try:
+                number = int(str(raw).strip().lstrip("#").rsplit("#", 1)[-1])
+            except (TypeError, ValueError):
+                number = 0
+            if number > 0 and number not in numbers:
+                numbers.append(number)
+    elif isinstance(inner, str):
+        for match in re.finditer(r"#(\d+)", inner):
+            number = int(match.group(1))
+            if number > 0 and number not in numbers:
+                numbers.append(number)
+    return numbers
 
 
 def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
@@ -105,13 +158,7 @@ def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
                 if number > 0:
                     numbers.append(number)
         inner = pr_detail.get("inner_issue_nums")
-        if isinstance(inner, list):
-            inner = ",".join(str(x) for x in inner)
-        if isinstance(inner, str):
-            for match in re.finditer(r"#(\d+)", inner):
-                number = int(match.group(1))
-                if number > 0:
-                    numbers.append(number)
+        numbers.extend(parse_inner_issue_nums(inner))
         branch = pr_detail.get("source_branch") or ""
         if not branch and isinstance(pr_detail.get("head"), dict):
             branch = (pr_detail.get("head") or {}).get("ref") or ""

@@ -77,8 +77,14 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
         if dispatch_ids:
             marks = ",".join("?" * len(dispatch_ids))
             snapshots = c.execute(
-                f"SELECT storage_path FROM grape_t_org_context_snapshot "
+                f"SELECT id, storage_path FROM grape_t_org_context_snapshot "
                 f"WHERE dispatch_id IN ({marks})", tuple(dispatch_ids)).fetchall()
+            snap_ids = [str(r[0] or "") for r in snapshots if str(r[0] or "")]
+            if snap_ids:
+                snap_marks = ",".join("?" * len(snap_ids))
+                c.execute(
+                    f"DELETE FROM grape_t_org_context_snapshot_file "
+                    f"WHERE snapshot_id IN ({snap_marks})", tuple(snap_ids))
             aggregates = c.execute(
                 f"DELETE FROM grape_t_org_dispatch_aggregate WHERE dispatch_id IN ({marks})",
                 tuple(dispatch_ids)).rowcount
@@ -104,12 +110,18 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
     with db_lock:
         c = db.cursor()
         orphan_rows = c.execute(
-            "SELECT storage_path FROM grape_t_org_context_snapshot "
+            "SELECT id, storage_path FROM grape_t_org_context_snapshot "
             "WHERE COALESCE(created_at, '') < ? "
             "AND (dispatch_id='' OR dispatch_id NOT IN "
             "     (SELECT id FROM grape_t_org_dispatch))",
             (cutoff,),
         ).fetchall()
+        orphan_ids = [str(r[0] or "") for r in orphan_rows if str(r[0] or "")]
+        if orphan_ids:
+            orphan_marks = ",".join("?" * len(orphan_ids))
+            c.execute(
+                f"DELETE FROM grape_t_org_context_snapshot_file "
+                f"WHERE snapshot_id IN ({orphan_marks})", tuple(orphan_ids))
         orphan_deleted = c.execute(
             "DELETE FROM grape_t_org_context_snapshot "
             "WHERE COALESCE(created_at, '') < ? "
@@ -135,7 +147,7 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
             "(SELECT id FROM grape_t_org_dispatch)", (cutoff,)).rowcount
         db.commit()
     dirs = _remove_snapshot_dirs(
-        [r[0] for r in snapshots] + [r[0] for r in orphan_rows])
+        [r[1] for r in snapshots] + [r[1] for r in orphan_rows])
     result = {
         "dispatch_ids": dispatch_rows,
         "targets": int(targets or 0) + int(orphan_targets or 0),

@@ -46,7 +46,7 @@ PY="$REPO_ROOT/venv/bin/python"
 # 心跳正常，但流水线一个任务都跑不动，根因就是这一行 PATH）。
 # deploy3db.sh（nohup 路径）早有这段，systemd 路径漏了。
 export HOME="${HOME:-/home/grape}"
-export PATH="$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:$PATH"
 
 # ── 三库独立模式（deploy/deploy3db.sh 的 systemd 等价路径）────────────────────
 # GRAPE_3DB_ENV 指向三库 DSN 文件（如 /etc/grape/grape-3db.env，内含

@@ -1478,7 +1478,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
 
     # 凭据映射 + 可见性过滤（共享 helper，Issue #185 审查修复）
     # Issue #277 数据隔离：repo 参数非空时，repo scope 仅返回当前仓库的引擎
-    cred_map = _build_cred_map(db, db_lock)
+    cred_map = _build_cred_map(db, db_lock, include_owner=uname)
     _visible_credential = _make_visible_credential_fn(uname, user_repos, repo_filter=repo)
 
     # Issue #5294：开关开启（disable_recognize_local_engine / GRAPE_DISABLE_LOCAL_ENGINE）
@@ -1526,7 +1526,9 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             # 仅隔离属于其它组织的引擎。repo scope 维持既有豁免。
             if rt_org_id and rt_org_id != _org_filter_key:
                 _cred_early = cred_map.get(rt.get("credential_id") or 0) or {}
-                if _cred_early.get("scope") != "repo":
+                _own_personal = (_cred_early.get("scope") == "user"
+                                 and (_cred_early.get("owner_name") or "") == uname)
+                if _cred_early.get("scope") != "repo" and not _own_personal:
                     continue
         elif _is_personal_org and rt_org_id and rt_org_id != _org_self_key:
             # Issue #338：个人归属 worker 引擎（凭据 scope=user 且 owner=当前用户）
@@ -1579,11 +1581,13 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             continue
         rt["instance_name"] = instance_name(rt["name"], cred["device_name"], cid)
         rt["worker_name"] = cred["name"]
-        # AIShell 显示名（2026-10-13）：出口统一转换 name/display_name，
-        # 前端读 rt.name 的所有位置一次生效；内部路由键（DB 行本身）不变
+        # AIShell 显示名（2026-10-13）：display_name 在此经 to_display 生效；name 只在本段
+        # 暂存展示形，供下方沙箱平台段读取复合名 platform（那里仍按原始冒号分段），最终
+        # name 由 canonical 归一覆盖——前端读 rt.name 得到的是 canonical 引擎键。
         from src.domains.runtime.public import to_display
-        rt["display_name"] = to_display(rt.get("display_name") or rt["name"])
-        rt["name"] = to_display(rt["name"])
+        _rt_name_raw = rt.get("name") or ""
+        rt["display_name"] = to_display(rt.get("display_name") or _rt_name_raw)
+        rt["name"] = to_display(_rt_name_raw)
         rt["worker_ip"] = cred["last_ip"]
         # 本机直连（cid=0）：owner/scope 取引擎自身 DB 值，不继承空凭据默认值
         if cid == 0:
@@ -1625,10 +1629,13 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         _ri_platform = (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
         _name_platform = ""
         _name_parts = (rt.get("name") or "").split(":")
-        # [B5] 引擎名白名单派生自 descriptor（sandbox_installable 引擎的箱内
-        # CLI 名；hwcloud 以别名 aishell 出现——原手抄元组即此口径）。
+        # [B5] 引擎名白名单派生自 descriptor（sandbox_installable 引擎的 canonical id
+        # 与箱内 CLI 名 aishell 两面）——写侧归一后复合名首段是 canonical，只认 CLI 名
+        # 会让 hwcloud:... 行漏判；比对前先把首段按同一 meta 归一到 canonical。
+        from src.domains.runtime.engine.instances import canonical_engine_exact as _canon_seg
         from src.domains.runtime.engine.descriptor import get_registry as _engine_reg
-        if _name_parts and _name_parts[0] in _engine_reg().sandbox_engine_names():
+        _name_engine = _canon_seg(_name_parts[0]) or _name_parts[0].strip().lower()
+        if _name_parts and _name_engine in _engine_reg().sandbox_engine_names():
             if len(_name_parts) >= 4:
                 _name_platform = _name_parts[2]
             elif len(_name_parts) == 3:
@@ -1681,6 +1688,14 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                           _rt.read_all_any("engine_cap_flags", (rt["id"],))]
         except Exception:
             rt["tags"] = []
+        # Issue #7041：出口归一（读时兜底，不回写库）——以 engines meta 的
+        # canonical/aliases 为唯一真值源，不用前缀推断、不看 page_type。
+        # 未命中时 engine 置空、name 保留原值（fail-closed）；复合名的 uid/身份段
+        # 只留在 instance_name/engine_uid，name 收敛为 canonical 引擎键。
+        from src.domains.runtime.engine.instances import canonical_engine_of_runtime
+        _rt_engine = canonical_engine_of_runtime(_rt_name_raw, rt.get("runtime_info"))
+        rt["engine"] = _rt_engine
+        rt["name"] = _rt_engine or _rt_name_raw
         visible_runtimes.append(rt)
 
     # 设备级视图（共享 helper，Issue #185 审查修复：消除重复代码）
@@ -1895,10 +1910,35 @@ def _creds_via_lib():
         return None
 
 
-def _build_cred_map(db, db_lock) -> dict:
+def _bare_repo_keys(keys) -> list:
+    """剥平台前缀后的仓库名（去空、按首次出现去重）。
+
+    绑定表按平台前缀存储、主仓库兜底可能是裸名，归一后指向同一仓库：不去重的话
+    同一仓库会在设备芯片/作用域弹窗里重复出现。去重键走归属判定同一折叠
+    （``repo_key_claim_fold``，只折 ASCII，与认领 SQL 逐字节一致），展示保留首次
+    出现的原形。
+    """
+    from src.kernel.repo_key import repo_key_claim_fold as _rkf
+    out, seen = [], set()
+    for _raw in keys or ():
+        if not _raw:
+            continue
+        _bare = from_repo_key(_raw)
+        _key = _rkf((_bare or "").strip())
+        if _key and _key not in seen:
+            seen.add(_key)
+            out.append(_bare)
+    return out
+
+
+def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
     """构建 credential_id -> 凭据信息映射，两个端点共用。
 
     只读取**密文/元数据列**（不涉及解密）；lib 模式下由 runtime 自己的连接取数。
+
+    ``include_owner``（当前登录用户名）非空时，把该用户的个人档凭据合入映射：
+    个人资源跟人走，团队组织视图下也要能看到/管理自己的 worker，
+    其他用户的凭据仍由 ``_visible_credential`` 按 owner 过滤。
     """
     _rt_lib = _creds_via_lib()
     if _rt_lib is not None:
@@ -1918,15 +1958,47 @@ def _build_cred_map(db, db_lock) -> dict:
             else:
                 # runtime_credentials 归运行域：具名查询（任意拓扑）
                 rows = _rt.read_all_any("runtime_credentials_all")
+    # 两种取数都来自 list_credential_rows 的全表读（runtime_credentials），
+    # 本人个人档已在 rows 里；按组织再补读一次只会重复同一张表的全量扫描。
     cred_map = {}
-    for r in rows:
-        cid, cname, cdev, cscope, cowner_id, cowner_name, cstatus, clast, clast_ip, crepo_key, corg_id, cspec, ccred_type, cplatform = r
+    def _put_row(r) -> None:
+        (cid, cname, cdev, cscope, cowner_id, cowner_name, cstatus, clast,
+         clast_ip, crepo_key, corg_id, cspec, ccred_type, cplatform) = r
         cred_map[cid] = {"name": cname, "device_name": cdev or "", "scope": cscope,
                          "owner_id": cowner_id or "", "owner_name": cowner_name or "",
                          "status": cstatus, "last_seen_at": clast, "last_ip": clast_ip or "",
                          "repo_key": crepo_key or "", "org_id": corg_id or "",
                          "spec": cspec or "",
                          "cred_type": ccred_type or "worker", "platform": cplatform or ""}
+
+    for r in rows:
+        _put_row(r)
+    # 首读已是全量，本人个人档通常就在 cred_map 里；只有取数被上游按组织过滤时
+    # 才补读一次，避免每次设置页调用都重复扫同一张全表。
+    if include_owner:
+        _own_present = any(
+            str(_rec.get("scope") or "") == "user"
+            and str(_rec.get("owner_name") or "").strip() == str(include_owner).strip()
+            for _rec in cred_map.values())
+    else:
+        _own_present = True
+    if include_owner and not _own_present:
+        try:
+            _extra_rows = _rt.list_user_credential_rows(include_owner)
+        except Exception as _e_own:  # noqa: BLE001 - 补读失败不阻断列表（退回旧可见性）
+            log.debug(f"settings: own personal credentials read failed: {_e_own}")
+            _extra_rows = []
+        for r in _extra_rows:
+            try:
+                if r[0] in cred_map:
+                    continue
+                if str(r[5] or "").strip() != str(include_owner).strip():
+                    continue
+                if str(r[3] or "").strip().lower() != "user":
+                    continue
+                _put_row(r)
+            except (TypeError, IndexError):
+                continue
     # Issue #5237：绑定仓库集合（多仓）——一次批量取，repo 作用域并用主仓库兜底
     # （回填未跑/旧行只写 owner_id 时等价单元素集合），供可见性闭包与详情展示使用。
     try:
@@ -2106,6 +2178,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                         "provider_id": cred.get("provider_id", "") or "",
                         "platform_enabled": cred.get("platform_enabled", None),
                         "repo_key": from_repo_key(cred.get("repo_key", "")),
+                        # Issue #5237：完整绑定集合（剥前缀）——前端卡片芯片/作用域弹窗
+                        # 依赖本字段；漏发会把多仓凭据在设备视图退显成主仓库单值
+                        "repo_keys": _bare_repo_keys(cred.get("repo_keys")),
                         "health": _device_health(cred.get("status", "active"), cred.get("last_seen_at"), now),
                         "worker_version": _dev_wv,
                         "worker_version_stale": _dev_wv_stale,
@@ -2132,28 +2207,31 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         rt_owner = (rt.get("owner_id") or "").strip()
         if rt_owner and rt_owner not in valid_users:
             continue
-        # 健康态 + instance_name 派生（本机引擎 cid=0 用 host_name 作为 device_name）
-        rt["health"] = _runtime_health(rt, now)
-        _hn = rt.get("host_name") or _local_hostname or ""
-        rt["instance_name"] = instance_name(rt["name"], _hn, 0)
+        # 健康态 + instance_name 派生（本机引擎 cid=0 用 host_name 作为 device_name）。
+        # 独立 card dict：agent-runtimes 出口把同一批行对象同时传给设备视图，若此处直接
+        # 改写 rt 的 name/instance_name，会把已收敛的 canonical name 又还原成展示名。
+        _dev_rt = dict(rt)
+        _dev_rt["health"] = _runtime_health(_dev_rt, now)
+        _hn = _dev_rt.get("host_name") or _local_hostname or ""
+        _dev_rt["instance_name"] = instance_name(_dev_rt["name"], _hn, 0)
         from src.domains.runtime.public import to_display as _td
-        rt["name"] = _td(rt["name"])
+        _dev_rt["name"] = _td(_dev_rt["name"])
         target_device = next((d for d in devices
-                              if _mounts_to(0, rt.get("host_name"), d.get("device_name", ""))), None)
+                              if _mounts_to(0, _dev_rt.get("host_name"), d.get("device_name", ""))), None)
         if target_device:
             # Issue #473 范围筛选：本机引擎挂到已有主控机凭据设备时补充归属
             if not target_device.get("local_owner_id"):
                 target_device["local_owner_id"] = rt_owner
             target_device["runtimes"].append({
-                "id": rt["id"], "name": rt["name"], "version": rt.get("version", ""),
-                "healthy": rt.get("healthy", False), "installed": rt.get("installed", False),
-                "instance_name": rt.get("instance_name", rt.get("name", "")),
-                "health": rt.get("health", "offline"),
-                "local_skills": rt.get("local_skills", []),
-                "skill_scan_result": rt.get("skill_scan_result", []),
-                "agent_tags": rt.get("agent_tags", []),
-                "scene_tags": rt.get("scene_tags", ["default"]),
-                "alias": rt.get("alias", "")})
+                "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
+                "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
+                "health": _dev_rt.get("health", "offline"),
+                "local_skills": _dev_rt.get("local_skills", []),
+                "skill_scan_result": _dev_rt.get("skill_scan_result", []),
+                "agent_tags": _dev_rt.get("agent_tags", []),
+                "scene_tags": _dev_rt.get("scene_tags", ["default"]),
+                "alias": _dev_rt.get("alias", "")})
         else:
             _local_dev_key = "__local__"
             if _local_dev_key not in _device_by_name:
@@ -2169,15 +2247,15 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                 # 首个有主本机引擎补充归属（Issue #473 范围筛选判定用）
                 _device_by_name[_local_dev_key]["local_owner_id"] = rt_owner
             _device_by_name[_local_dev_key]["runtimes"].append({
-                "id": rt["id"], "name": rt["name"], "version": rt.get("version", ""),
-                "healthy": rt.get("healthy", False), "installed": rt.get("installed", False),
-                "instance_name": rt.get("instance_name", rt.get("name", "")),
-                "health": rt.get("health", "offline"),
-                "local_skills": rt.get("local_skills", []),
-                "skill_scan_result": rt.get("skill_scan_result", []),
-                "agent_tags": rt.get("agent_tags", []),
-                "scene_tags": rt.get("scene_tags", ["default"]),
-                "alias": rt.get("alias", "")})
+                "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
+                "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
+                "health": _dev_rt.get("health", "offline"),
+                "local_skills": _dev_rt.get("local_skills", []),
+                "skill_scan_result": _dev_rt.get("skill_scan_result", []),
+                "agent_tags": _dev_rt.get("agent_tags", []),
+                "scene_tags": _dev_rt.get("scene_tags", ["default"]),
+                "alias": _dev_rt.get("alias", "")})
 
     # 过滤空设备（无引擎且非 active 凭据）
     devices = [d for d in devices if d.get("runtimes") or (d.get("credential_id", 0) > 0 and d.get("credential_status") == "active")]
@@ -2229,7 +2307,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
 
     # 凭据映射 + 可见性过滤（共享 helper，Issue #185 审查修复）
     # Issue #277 数据隔离：repo 参数非空时，repo scope 仅返回当前仓库的设备
-    cred_map = _build_cred_map(_db, _dl)
+    cred_map = _build_cred_map(_db, _dl, include_owner=uname)
     _visible_credential = _make_visible_credential_fn(uname, user_repos, repo_filter=repo)
 
     # 有效用户集合（用于过滤已删除用户的本机引擎）
@@ -2259,8 +2337,10 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         _local_runtimes = [rt for rt in _local_runtimes if not _org_key(rt) or _org_key(rt) == _org_filter_key
                            or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
         cred_map = {k: v for k, v in cred_map.items()
-                    if not _org_unassigned(v) and _org_key(v) == _org_filter_key
-                    or v.get("scope") == "repo"}
+                    if (not _org_unassigned(v) and _org_key(v) == _org_filter_key)
+                    or v.get("scope") == "repo"
+                    # 个人档跟人走：自己的 worker 在任一组织视图都可见
+                    or (v.get("scope") == "user" and (v.get("owner_name") or "") == uname)}
     elif _is_personal_org:
         # 个人组织：只保留 org_id=''（全局）和 org_id=自身 的凭据/引擎；
         # Issue #338：个人归属 worker 设备（scope=user 且 owner=当前用户）不受
@@ -3121,31 +3201,58 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
 def list_runtime_credentials(user: dict = Depends(require_org_member)):
     """凭据列表（不含 token_hash / 明文），按组织过滤。
 
-    非个人组织只显示 org_id 匹配的凭据（不含 global）；
+    非个人组织只显示 org_id 匹配的凭据（不含 global），外加**本人个人档**凭据
+    （个人资源跟人走：自己在任一组织视图下都能看到/管理自己的 worker）；
     个人组织显示全部（兼容现有行为）。
     """
     from src.kernel.session_manager import db, db_lock
     from src.domains.mgmt.user.org_db import is_org_personal
     org_id = user.get("org_id", "")
+    _uname = user.get("username") or ""
     _is_personal = is_org_personal(org_id) if org_id else True
+    _own_rows: list = []
+    if org_id and not _is_personal and _uname:
+        try:
+            _own_rows = [
+                r for r in (_rt.read_all_any("runtime_credentials_list") or [])
+                if str(r[3] or "").strip().lower() == "user"
+                and str(r[5] or "").strip() == _uname]
+        except Exception as _e_own:  # noqa: BLE001 - 补读失败不阻断列表（退回旧隔离）
+            log.debug(f"list_runtime_credentials: own user creds read failed: {_e_own}")
+            _own_rows = []
     _rc_lib = _creds_via_lib()
     if _rc_lib is not None:
+        _rows = list(_rc_lib.list_runtime_credentials(org_id or "", _is_personal))
+        _seen = {row.get("id") for row in _rows}
+        for r in _own_rows:
+            if r[0] in _seen:
+                continue
+            _rows.append({"id": r[0], "name": r[1], "device_name": r[2], "scope": r[3],
+                          "owner_id": r[4], "owner_name": r[5], "status": r[6],
+                          "last_seen_at": r[7], "created_at": r[8], "repo_key": r[9]})
         return {"credentials": [
             {**row, "last_seen_at": normalize_event_time(row["last_seen_at"]),
              "created_at": normalize_event_time(row["created_at"]),
              "repo_key": from_repo_key(row["repo_key"] or ""),
              # Issue #5237：完整绑定集合（剥平台前缀，前端展示/增删用）
-             "repo_keys": [from_repo_key(k) for k in (row.get("repo_keys") or [])]}
-            for row in _rc_lib.list_runtime_credentials(org_id or "", _is_personal)
+             "repo_keys": _bare_repo_keys(row.get("repo_keys"))}
+            for row in _rows
         ]}
     with db_lock:
         c = db.cursor()
         if org_id and not _is_personal:
-            # 非个人组织：严格隔离，只显示 org_id 匹配的凭据（具名查询，任意拓扑）
-            _rc_rows = _rt.read_all_any("runtime_credentials_by_org", (org_id,))
+            # 非个人组织：org_id 匹配 + 本人个人档（个人资源跟人走）
+            _rc_rows = list(_rt.read_all_any("runtime_credentials_by_org", (org_id,)))
+            _seen_ids = {r[0] for r in _rc_rows}
+            _rc_rows.extend(r for r in _own_rows if r[0] not in _seen_ids)
         else:
-            # 个人组织或未指定：显示全部（兼容现有行为）
-            _rc_rows = _rt.read_all_any("runtime_credentials_list")
+            # 个人空间：平台全局 + 仓库档 + 只属于自己的个人档
+            # （个人资源跟人走；他人个人凭据不进入任何视图）
+            _rc_rows = [
+                r for r in (_rt.read_all_any("runtime_credentials_list") or [])
+                if str(r[3] or "").strip().lower() in ("global", "repo")
+                or (str(r[3] or "").strip().lower() == "user"
+                    and str(r[5] or "").strip() == _uname)]
         # Issue #5237：绑定集合一次批量取（按 credential_id 分组，避免逐行查询）
         _rc_bound = _rt.credential_repo_map([int(r[0]) for r in _rc_rows if r and r[0]])
         _rc_out = []
@@ -3162,7 +3269,7 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
                  "last_seen_at": normalize_event_time(r[7]),
                  "created_at": normalize_event_time(r[8]),
                  "repo_key": from_repo_key(r[9] or ""),
-                 "repo_keys": [from_repo_key(k) for k in _keys]})
+                 "repo_keys": _bare_repo_keys(_keys)})
         return {"credentials": _rc_out}
 
 def _cleanup_scene_engine_runtime_ids(rid_list: list):
@@ -4171,8 +4278,16 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 pass
         else:
             # reason 归一进指标枚举（expired/reused/…→invalid/mismatch*→mismatch）
-            # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
+            # VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
             # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
+            if v_reason == "crypto_unavailable":
+                # 基础设施故障（加密密钥缺失）与配置缺失（Admin Console 未
+                # 配置）是两类故障，verify/submit 两侧各自独立标签，避免误导排查。
+                ba_metrics.record_verify("crypto_unavailable")
+                ba_metrics.record_submit("crypto_unavailable")
+                raise HTTPException(status_code=503, detail={
+                    "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
+                    "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
             _vr = "mismatch" if str(v_reason).startswith("mismatch") else (
                 v_reason if v_reason in ("expired", "reused") else "invalid")
             ba_metrics.record_verify(_vr)
@@ -4180,8 +4295,8 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
             try:
                 from src.domains.mgmt.auth import audit as auth_audit
                 auth_audit.log_audit(
-                    "beta_apply_verify_accepted", user_id=0,
-                    detail={"result": "rejected", "reason": _vr,
+                    "beta_apply_verify_rejected", user_id=0,
+                    detail={"reason": _vr,
                             "provider": account_type,
                             "login": auth_audit.mask_identifier(
                                 (body.accountName or "").strip())})
@@ -4269,10 +4384,12 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
         record_application(body.accountType, body.accountName, email,
                            email_verified=email_verified,
                            ip=get_client_ip(request))
-        # Issue #6300：转发成功后作废核验凭据（单次性锚点，同验证码消费口径）。
-        if verified:
-            from src.domains.mgmt.auth.beta_apply_verify import consume_credential
-            consume_credential((body.verifyToken or "").strip())
+    # Issue #6300：转发成功即作废核验凭据（单次性锚点）。作废与邮箱策略
+    # 无因果（旧实现挂在 is_valid 分支里时，邮箱不合规的提交验签通过
+    # 后凭据在 TTL 内可重复提交）——与「转发成功」同层执行。
+    if forwarded_ok and verified:
+        from src.domains.mgmt.auth.beta_apply_verify import consume_credential
+        consume_credential((body.verifyToken or "").strip())
 
     payload.setdefault("success", forwarded_ok)
     payload["email_configured"] = bool(email_configured)
@@ -5763,17 +5880,32 @@ def toggle_repo_llm_credential(cred_id: str, body: dict, user: dict = Depends(re
 
 @router.delete("/llm-credentials/repo/{cred_id}", operation_id="settings_repo_llm_credential_delete")
 def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_session_token)):
-    """删除。仅仓库管理员。"""
+    """删除仓库共享 LLM 凭据。不存在即成功（删除天然幂等，不新建任何记录）。"""
     from src.kernel.session_manager import db, db_lock
+    _deleted, _repo_key = False, ""
     with db_lock:
         c = db.cursor()
         row = c.execute("SELECT repo_key FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,)).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
-        _require_repo_llm_admin(row[0], user)
-        c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
-        db.commit()
-    return {"message": "已删除"}
+            # 目标已不存在：等价于删除完成。管理员校验无从绑定仓库，且无记录可删/可写。
+            _deleted = False
+        else:
+            _require_repo_llm_admin(row[0], user)
+            _repo_key = row[0] or ""
+            c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
+            db.commit()
+            _deleted = True
+    # 破坏性写操作（实删与幂等命中）都必须留审计痕——同族 llm_credential_toggle /
+    # runtime_credential_revoked 口径；detail 只记 cred_id/repo_key/deleted，不落密钥。
+    # 审计失败不阻断主路径；锁外调用（log_audit 自取锁）。
+    try:
+        from src.domains.mgmt.auth import audit as _auth_audit
+        _auth_audit.log_audit(
+            "repo_llm_credential_deleted", user_id=user["id"],
+            detail={"cred_id": str(cred_id), "repo_key": _repo_key, "deleted": _deleted})
+    except Exception as _audit_e:
+        log.warning(f"repo llm credential delete audit failed: {_audit_e}")
+    return {"message": "已删除", "id": cred_id, "deleted": _deleted}
 
 
 @router.post("/llm-credentials", operation_id="settings_llm_credential_create", summary="Create LLM credential", description="Save LLM API key (encrypted). One credential per engine_type per user.")
@@ -5905,5 +6037,3 @@ def delete_llm_credential(cred_id: str, user: dict = Depends(require_no_session_
         if c.rowcount == 0:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "LLM 凭据不存在"})
     return {"status": "deleted"}
-
-

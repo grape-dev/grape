@@ -72,8 +72,10 @@ def test_pull_comment_405_fallback_marks_cross_issue(monkeypatch):
         return []
 
     _patch(monkeypatch, _vcs)
-    resp = gra.create_pull_comment("o", "r", 40, gra.CommentBody(body="x"),
-                                   user={"username": "u"}, p="gitcode")
+    resp = gra.create_pull_comment(
+        "o", "r", 40, gra.CommentBody(body="x", allow_merged_fallback=True),
+        user={"username": "u"}, p="gitcode")
+    assert resp["degraded"] is True
     target = resp["comment_target"]
     assert target["used"] is True
     assert target["cross_issue"] is True
@@ -271,8 +273,9 @@ def test_pull_comment_405_fallback_reads_back_linked_issue(monkeypatch):
         raise HTTPException(status_code=404, detail={"message": "not found"})
 
     _patch(monkeypatch, _vcs)
-    resp = gra.create_pull_comment("o", "r", 40, gra.CommentBody(body="x"),
-                                   user={"username": "u"}, p="gitcode")
+    resp = gra.create_pull_comment(
+        "o", "r", 40, gra.CommentBody(body="x", allow_merged_fallback=True),
+        user={"username": "u"}, p="gitcode")
     assert resp["id"] == 456
     assert resp["comment_target"]["number"] == 80
 

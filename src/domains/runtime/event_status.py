@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import re
+from src.kernel.task_states import SLOT_OCCUPYING_TASK_STATUSES
 from src.kernel.time_utils import normalize_event_time
 
 EVENT_STATUS_SOURCE = "events.status"
@@ -15,7 +17,8 @@ TASK_STATUS_SOURCE = "agent_tasks.status"
 
 _TERMINAL_EVENT_STATUSES = frozenset({"completed", "failed", "cancelled", "superseded"})
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "timeout_failed", "cancelled"})
-_ACTIVE_TASK_STATUSES = frozenset({"running", "dispatched", "pending_self_report"})
+# 已占槽的活动态：这些状态的「最近更新时刻」取 started_at，queued 取 created_at。
+_SLOT_OCCUPYING_STATUSES = frozenset(SLOT_OCCUPYING_TASK_STATUSES)
 
 # SQLite 单语句绑定变量上限默认 999：超长 seq 集合分片查询，避免一次 IN 撑爆；
 # 分片仍按批一次查询，不是逐条 loop。
@@ -62,9 +65,65 @@ def _event_status_updated_at(status, created_at, started_at, completed_at) -> st
 def _task_status_updated_at(status, created_at, started_at, completed_at) -> str:
     if status in _TERMINAL_TASK_STATUSES:
         return completed_at or started_at or created_at or ""
-    if status in _ACTIVE_TASK_STATUSES:
+    if status in _SLOT_OCCUPYING_STATUSES:
         return started_at or created_at or completed_at or ""
     return created_at or started_at or completed_at or ""
+
+
+# PR 订阅伪 id 的编号段：`pr_<num>` 或 `pr_<num>_<scene>`。scene 段可能含下划线，
+# 只取首段编号用于前缀回退。
+_PR_REF_RE = re.compile(r"^pr_(\d+)(?:_.*)?$")
+
+
+def pr_task_like_pattern(pr_num: int) -> str:
+    """SQL LIKE pattern for PR-scene task rows, ESCAPE '|' (Issue #7048).
+
+    Single-source helper: ``#pr|_<num>|_%`` anchors the literal PR number so
+    ``#pr_12_%`` does not wildcard-match ``#pr_123_*``.
+    """
+    return f"#pr|_{pr_num}|_%"
+
+
+def latest_issue_task_status(cursor, repo_key, issue_ref):
+    """按仓库 + Issue 编号取最近一条 agent_tasks 状态读时投影。
+
+    Issue #7048：`issues status get` 在缺台账行时要能回退到当前任务态而不是 404。
+    agent_tasks.issue_id 在仓内既有两种落法（`#n` 与裸 `n`），一并匹配。
+    PR 订阅任务落带 scene 的 `#pr_<num>_<scene>`（见 event_pipeline 的订阅派发）：
+    先按请求的完整伪 id 精确命中（`#pr_12_coding` 不被同 PR 其它 scene 的更新任务
+    行顶替），精确键无任务行时才按 PR 号前缀回退到该 PR 的任一 scene；前缀用
+    `#pr|_<num>|_%` + ESCAPE '|' 锚定，避免 `#pr_12_%` 的 `_` 通配误命中 `#pr_123_*`。
+    返回值带出实际命中的 `issue_id`，调用方据此标注回退来源。
+    没有任务行返回 None，调用方据此保留 404（不能把「无任何状态」伪造为 active）。
+    """
+    ref = str(issue_ref or "").strip()
+    if not repo_key or not ref:
+        return None
+    base = ref.lstrip("#")
+    cursor.execute(
+        "SELECT issue_id, status, created_at, started_at, completed_at "
+        "FROM agent_tasks WHERE repo_key=? AND issue_id IN (?,?) "
+        "ORDER BY created_at DESC LIMIT 1",
+        (str(repo_key), f"#{base}", base))
+    row = cursor.fetchone()
+    if not row:
+        _m = _PR_REF_RE.match(base)
+        if _m:
+            cursor.execute(
+                "SELECT issue_id, status, created_at, started_at, completed_at "
+                "FROM agent_tasks WHERE repo_key=? AND issue_id LIKE ? ESCAPE '|' "
+                "ORDER BY created_at DESC LIMIT 1",
+                (str(repo_key), pr_task_like_pattern(int(_m.group(1)))))
+            row = cursor.fetchone()
+    if not row:
+        return None
+    return {
+        "issue_id": row[0] or "",
+        "status": row[1] or "",
+        "created_at": row[2] or "",
+        "started_at": row[3] or "",
+        "completed_at": row[4] or "",
+    }
 
 
 def compose_status_fields(event_status, task, *,

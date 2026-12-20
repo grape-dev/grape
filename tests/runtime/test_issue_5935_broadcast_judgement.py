@@ -4,10 +4,10 @@
 - `_engine_facts` 输出 broadcast_ok 并只在池/非定向语境影响 usable；
 - `_classify_unclaimed_reason` 新增互斥桶 broadcast_disabled（=1 仍 unclaimed）；
 - 定向语境（require_broadcast=False）不误判 broadcast_disabled；
-- `_check_stale_queued_tasks`：「健康分达标但不可认领」按 broadcast_disabled 分流——
-  source=auto 降级改派全局池一次，纯广播（source=''/explicit=0）快速失败且文案指向
-  关闭广播；Issue #6719：scene/显式集合（pool_explicit=1）同样做广播探测，集合内全关
-  广播时报 broadcast_disabled（不再误记 unclaimed）；
+- `_check_stale_queued_tasks`：「健康分达标但不可认领」按 broadcast_disabled 归因——
+  任何来源（含 auto）都诚实失败且文案指向关闭广播，不再降级改派全局池（Issue #6990）；
+  Issue #6719：scene/显式集合（pool_explicit=1）同样做广播探测，集合内全关广播时报
+  broadcast_disabled（不再误记 unclaimed）；
 - `probe_claim_candidates`：candidate_count 不含广播关闭引擎，broadcast_off_engines 准确，
   no_broadcast_candidate 非结构性（structural=False）；
 - 旧 schema 缺 broadcast_enabled 列：两处均 fail-open、不抛错。
@@ -139,7 +139,7 @@ def test_unclaimed_reason_text_has_broadcast_disabled():
     assert "unclaimed" not in _text, "broadcast_disabled 文案不得再指向 unclaimed"
 
 
-# ── 2. 宽限到期收敛：scene 快速失败 / auto 降级 ──────────────────────────────
+# ── 2. 宽限到期收敛：任何来源诚实失败（Issue #6990 起不再降级） ─────────────
 
 def _patch_healthy(monkeypatch):
     import src.domains.runtime.engine.health_scorer as hs
@@ -225,7 +225,9 @@ def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch)
     assert _row("t_i5935_claim")[0] == "running"
 
 
-def test_stale_auto_broadcast_off_degrades_once(monkeypatch):
+def test_stale_auto_broadcast_off_fails_with_binding_kept(monkeypatch):
+    """Issue #6990：auto 绑定关闭广播不再降级改派全局池——按 broadcast_disabled 诚实
+    失败，pool_engine_source 保持 auto、绑定不撕，失败含逐引擎归因。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59354, broadcast=0)
@@ -235,15 +237,12 @@ def test_stale_auto_broadcast_off_degrades_once(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, result_text, errors, peids, source = _row("t_i5935_auto")
-    assert status == "queued", f"auto 来源应降级改派而非立即失败，实际 {status}"
-    assert (peids or "") == "", "降级必须释放 pool_engine_ids"
-    assert source == "degraded", f"降级后 source 应为 degraded，实际 {source!r}"
-    assert "broadcast_disabled" in (result_text or ""), (
-        f"降级审计应记录 broadcast_disabled，实际: {result_text!r}")
-
-    # 已降级（名单为空）不再被本扫描段处理，避免反复降级。
-    svc._check_stale_queued_tasks()
-    assert _row("t_i5935_auto")[0] == "queued"
+    msg = (result_text or "") + (errors or "")
+    assert status == "failed", f"auto 来源广播关闭应诚实失败，实际 {status}"
+    assert json.loads(peids or "[]") == [59354], f"绑定不得被撕掉，实际 pool={peids!r}"
+    assert source == "auto", f"来源不得被改写成 degraded，实际 {source!r}"
+    assert "broadcast_disabled" in msg, f"失败原因须记录 broadcast_disabled，实际: {msg}"
+    assert "eng-59354" in msg, f"失败原因须含逐引擎归因，实际: {msg}"
 
 
 def test_stale_directed_broadcast_off_not_misjudged(monkeypatch):

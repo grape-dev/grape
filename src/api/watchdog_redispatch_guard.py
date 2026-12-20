@@ -31,6 +31,7 @@ from src.api.pipeline_constants import (
     PAUSED_ISSUE_STATUSES,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
+    QA_VERDICT_PASS_WITH_MUSTFIX,
     TERMINAL_ISSUE_STAGES,
     TERMINAL_TASK_STATUSES,
 )
@@ -357,7 +358,8 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                 "criteria_source": "issue.stage", "external_block": False,
                 "qa_passed": False, "matched_marker": stage}
 
-    if last is not None and last_agent == "qa" and last_verdict == "pass":
+    if (last is not None and last_agent == "qa"
+            and last_verdict in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX)):
         return {"terminal": True, "reason": "qa_passed",
                 "criteria_source": f"pipeline.segment.seq={last[0]}",
                 "external_block": False, "qa_passed": True,
@@ -491,7 +493,8 @@ def detect_unconsumed_artifacts(repo_key: str, issue_number,
             last_coding = max(last_coding, seq)
         elif agent == "qa":
             saw_qa = True
-            if seg_status == "completed" and _qa_segment_verdict(row) == "pass":
+            if (seg_status == "completed"
+                    and _qa_segment_verdict(row) in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX)):
                 last_qa_pass = max(last_qa_pass, seq)
     if saw_qa and last_coding and last_coding > last_qa_pass:
         return {"hit": True, "reason": UNREVIEWED_HEAD_REASON,

@@ -14,6 +14,9 @@ from src.kernel.sha_snapshot import (
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
 DELIVERY_SHA_SOURCE_UNRESOLVED = "unresolved"
+# 交付 head 来自 PR 审查锚点二次校验按实时分支 tip 刷新的值（Issue #7255）：provider
+# 的 `pulls get` 详情可能滞后于分支真实 tip（#5204），此时刷新锚点比 provider 快照新。
+DELIVERY_SHA_SOURCE_ANCHOR = "pr_review.anchor:revalidated"
 
 
 def normalize_pr_ref(pr_number) -> str:
@@ -219,7 +222,8 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 issue_number="",
                                 branch_resolver=None,
                                 open_pr_resolver=None,
-                                default_branch_resolver=None) -> dict:
+                                default_branch_resolver=None,
+                                delivery_anchor_sha: str = "") -> dict:
     text = str(context or "")
     pr = normalize_pr_ref(pr_number)
     if not pr:
@@ -276,6 +280,14 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         error = f"pr_query_failed: {exc}"
         base_sha, base_ref = "", ""
 
+    # Issue #7255：revalidate 已按实时分支 tip 刷新锚点时，该锚点比可能滞后的
+    # provider 详情更新（#5204），作为交付 head 权威来源覆盖之。只覆盖 sha，ref 仍
+    # 沿用 provider（分支 ref 不随单次 push 变化）。
+    anchor_sha = str(delivery_anchor_sha or "").strip()
+    if anchor_sha:
+        delivery_sha = anchor_sha
+        error = ""
+
     base_source = SOURCE_API
     base_error = ""
     base_ref_out = base_ref
@@ -313,7 +325,9 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         "context_sha_source": CONTEXT_SHA_SOURCE,
         "context_sha_generated_at": str(context_generated_at or ""),
         "delivery_sha": delivery_sha,
-        "delivery_sha_source": (DELIVERY_SHA_SOURCE_API if delivery_sha
+        "delivery_sha_source": ((DELIVERY_SHA_SOURCE_ANCHOR if anchor_sha
+                                 else DELIVERY_SHA_SOURCE_API)
+                                if delivery_sha
                                 else DELIVERY_SHA_SOURCE_UNRESOLVED),
         "delivery_sha_resolved_at": resolved,
         "sha_authority": ("delivery_sha" if delivery_sha

@@ -344,6 +344,79 @@ def record_usage(task_id: str, usages: Iterable[Dict[str, Any]], source: str = "
     log.info(f"llm_usage: run_kind={kind} subject={subject} source={source} rows={written}")
     return written
 
+_BROKER_INSERT_SQL = (
+    "INSERT INTO obs_llm_usage ("
+    "dedup_key, task_id, seq, turn, source, repo_key, scene_id, agent_type, engine_id, user_id,"
+    " run_id, run_kind, domain, status, upstream_ms, stream_bytes, client_aborted, updated_at"
+    ") VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'task', ?, ?, ?, ?, ?, datetime('now'))"
+    " ON CONFLICT(dedup_key) DO UPDATE SET "
+    "domain=excluded.domain, status=excluded.status, upstream_ms=excluded.upstream_ms,"
+    " stream_bytes=excluded.stream_bytes, client_aborted=excluded.client_aborted,"
+    " repo_key=excluded.repo_key, scene_id=excluded.scene_id, agent_type=excluded.agent_type,"
+    " engine_id=excluded.engine_id, user_id=excluded.user_id,"
+    " updated_at=datetime('now')"
+)
+
+BROKER_SOURCE = "llm_broker"
+
+
+def record_broker_usage(task_id: str, events) -> int:
+    """llm-broker 数据面 meter 落账（契约 §7 v1，2026-12-06）。
+
+    与 record_usage 的区别（网络事实行，非 token 行）：
+    - seq 由数据面显式传入（按请求序），不经 stable_seq 哈希——meter 行的幂等锚
+      是「task_id:node:broker_seq」（node 维度隔离不同数据面进程各自的 seq 空间），
+      与引擎行的 stable_seq 键空间不相交；
+    - 不做「token 全 0 跳过」——broker 行 token 列恒 0（不解析请求体），网络事实
+      列才是内容；全 0 跳过会把每条 broker 行都扔掉；
+    - 归属反查与引擎行同源（_attribution），保证两 source 行的 repo/user 维度一致，
+      对账比对有共同锚。
+
+    异常吞掉不上抛（观测数据不拖垮转发路径），返回实际写入数。
+    """
+    items = [e for e in (events or []) if isinstance(e, dict)]
+    if not task_id or not items:
+        return 0
+    # 归属反查（引擎行同款 _attribution）在 db_pair lock 之外拿——契约 §7.1/§7.2
+    # 的对账锚要求两 source 行 repo/user 同源；查不到落空值不阻塞。
+    attr = _attribution(task_id)
+    written = 0
+    try:
+        from src.kernel.owner_db import db_pair
+        conn, lock = db_pair("insight")
+        with lock:
+            c = conn.cursor()
+            for e in items:
+                seq = _to_int(e.get("seq"))
+                if seq is None or seq < 0:
+                    continue
+                # b 前缀与引擎行键空间隔离；node 维度区分不同数据面进程的 seq 空间
+                # （embedded 与 external 各自进程内计数，同 task 重叠即撞键互相覆盖）。
+                # node 为空的事件保留旧键形态——旧数据面/旧批次的行仍按原键幂等。
+                node = str(e.get("node") or "").strip()
+                dedup = f"{task_id}:b{node}:{seq}" if node else f"{task_id}:b{seq}"
+                c.execute(_BROKER_INSERT_SQL, (
+                    dedup,
+                    task_id, seq, BROKER_SOURCE,
+                    attr.get("repo_key", ""), attr.get("scene_id", ""),
+                    attr.get("agent_type", ""), int(attr.get("engine_id", 0) or 0),
+                    str(attr.get("user_id", "0") or "0"),
+                    task_id,                # run_id
+                    str(e.get("domain") or ""),
+                    _to_int(e.get("status")),
+                    _to_int(e.get("upstream_ms")),
+                    _to_int(e.get("stream_bytes")),
+                    _to_int(e.get("client_aborted")),
+                ))
+                written += 1
+            conn.commit()
+    except Exception as e:
+        log.warning(f"llm_usage: broker record failed task={task_id}: {e}")
+        return 0
+    log.info(f"llm_usage: broker meter rows={written} task={task_id}")
+    return written
+
+
 def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
     """任务执行模型的统一取值口径（事件详情页/实时日志弹窗共用，防止口径漂移）。
 

@@ -30,12 +30,20 @@ class TestImSessionValidCapability:
 
 
 class TestSettingsNamePlatformWhitelist:
-    def test_sandbox_engine_names_match_legacy_tuple(self):
-        """派生集合与原手抄元组一致（hwcloud 经 probe_cli=aishell 表示）。"""
+    def test_sandbox_engine_names_cover_cli_and_canonical(self):
+        """白名单 = 箱内 CLI 名 ∪ canonical id。
+
+        写侧归一后复合名首段是 canonical（hwcloud:...），只认 CLI 名会漏判；
+        箱内 CLI 名仍保留，供扫描类消费面继续按 CLI 名探测。
+        """
         from src.domains.runtime.engine.descriptor import get_registry
-        derived = set(get_registry().sandbox_engine_names())
-        legacy = {"hermes", "opencode", "codearts", "codex", "aishell"}
-        assert derived == legacy, f"引擎名白名单漂移: {derived}"
+        reg = get_registry()
+        derived = set(reg.sandbox_engine_names())
+        cli = {"hermes", "opencode", "codearts", "codex", "aishell"}
+        assert cli <= derived, f"箱内 CLI 名漂移: {derived}"
+        canonical = {c for c, d in reg.all().items()
+                     if d["capabilities"].get("sandbox_installable")}
+        assert derived == cli | canonical, f"引擎名白名单漂移: {derived}"
 
     def test_settings_no_hand_copied_tuple(self):
         """settings.py 不得残留手抄引擎名元组判定。"""

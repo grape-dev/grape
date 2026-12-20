@@ -1654,7 +1654,7 @@ Restart=$_RESTART_POLICY
 RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
@@ -1709,8 +1709,10 @@ EOF
   # [沙箱 worker 注册窗口 2026-11-04] 30s 对沙箱 worker 不够：cloud_worker 启动先做
   # 全量模板探测（逐模板建箱+kill，每箱 20-40s，4 模板 ~2min）探测完才打
   # `cloud_worker registered`——-27 实测 30s 假超时→回滚旧代码（旧代码注册序在探测前）。
-  # 沙箱模式窗口扩到 240s（探测最坏 ~3min）；普通 worker 维持 30s（本地发现秒级）。
-  _reg_timeout_loops=10
+  # 沙箱模式窗口扩到 240s（探测最坏 ~3min）；普通 worker 探针同样先于注册行：
+  # 7 引擎实测探针序列 ~50s（单 hermes 20.5s）——30s 假超时误回滚（2026-12-16
+  # worker-install-e2e B 档实测），普通档扩到 90s。
+  _reg_timeout_loops=30
   [ "$CRED_TYPE" = "sandbox" ] && _reg_timeout_loops=80
   # #7394 register-verify begin（tests/test_worker_install_verify_7394.py 抽取本段执行，勿改标记）
   # 判活与停旧共用同一串限域模式，证据里打印的就是它。
@@ -1836,7 +1838,7 @@ cd "$INSTALL_DIR"
 unset PYTHONPATH
 # Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
 unset PYTHONHOME
-export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$PATH"
+export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:\$PATH"
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
@@ -1894,8 +1896,8 @@ EOF
     fail "New agent failed to start (rollback attempted); logs: $INSTALL_DIR/data/worker.log"
   fi
   # [沙箱 worker 注册窗口 2026-11-04] 同 systemd 分支：沙箱 worker 探测完才注册，30s
-  # 不够——扩到 240s；普通 worker 维持 30s。
-  _reg_timeout_loops=10
+  # 不够——扩到 240s；普通 worker 探针先于注册行（7 引擎实测 ~50s），扩到 90s。
+  _reg_timeout_loops=30
   [ "$CRED_TYPE" = "sandbox" ] && _reg_timeout_loops=80
   # [进度输出 2026-11-05] 静默轮询最长 240s，用户观感=卡住（实例 52 用户实测反馈）。
   # 每 30s 打一行进度点。判据只认水位之后新写入的行（历史注册行不算）。

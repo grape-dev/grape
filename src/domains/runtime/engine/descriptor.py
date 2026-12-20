@@ -80,7 +80,7 @@ class EngineDescriptorRegistry:
                 continue
             self._by_canonical[canonical] = d
             for alias in d.get("aliases", []):
-                self._by_alias[alias] = canonical
+                self._by_alias[self._alias_key(alias)] = canonical
         if self.invalid:
             # 启动汇总告警（#5126 QA Required）：坏 descriptor 只有一行
             # error 易被淹没，汇总成一条 WARN 让「哪些引擎因配置坏被隔离」
@@ -88,6 +88,10 @@ class EngineDescriptorRegistry:
             # 过大），见 docs/issue-5126/plan.md 缺口记录。
             log.warning("descriptor registry: %d engine(s) skipped as invalid: %s"
                         % (len(self.invalid), self.invalid))
+
+    @staticmethod
+    def _alias_key(name) -> str:
+        return str(name or "").strip().lower()
 
     @staticmethod
     def _validate(d: dict, path: str, canonical: str = "") -> None:
@@ -139,12 +143,28 @@ class EngineDescriptorRegistry:
         return self.get(name) is not None
 
     def get(self, name: str | None) -> dict | None:
-        if not name:
+        n = self._alias_key(name)
+        if not n:
             return None
-        if name in self._by_canonical:
-            return self._by_canonical[name]
-        canonical = self._by_alias.get(name)
+        if n in self._by_canonical:
+            return self._by_canonical[n]
+        canonical = self._by_alias.get(n)
         return self._by_canonical.get(canonical) if canonical else None
+
+    def resolve(self, name: str | None) -> str:
+        """Exact canonical/alias resolution (case-insensitive).
+
+        Returns the canonical engine only when ``name`` equals a canonical id or a
+        declared alias. Unlike ``prefix_map``/``canonical_engine`` there is no
+        prefix inference: any other string (instance names, uid strings, probe
+        names) resolves to ``""`` so callers can fail closed instead of guessing.
+        """
+        n = self._alias_key(name)
+        if not n:
+            return ""
+        if n in self._by_canonical:
+            return n
+        return self._by_alias.get(n, "")
 
     def all(self) -> dict[str, dict]:
         return dict(self._by_canonical)
@@ -159,7 +179,7 @@ class EngineDescriptorRegistry:
                 continue
             m[canonical] = canonical
             for alias in d.get("aliases", []):
-                m[alias] = canonical
+                m[self._alias_key(alias)] = canonical
         return m
 
     def discover_map(self) -> dict[str, dict]:
@@ -205,7 +225,18 @@ class EngineDescriptorRegistry:
         return out
 
     def sandbox_engine_names(self) -> frozenset:
-        return frozenset(self.sandbox_probe_engines())
+        """Names that identify a sandbox-installable engine.
+
+        Holds the canonical engine id as well as the in-box CLI name
+        (``sandbox.probe_cli``): registration stores the canonical engine slot in
+        runtime names, so a whitelist of CLI names alone never matches a
+        ``hwcloud:...`` composite name.
+        """
+        out = set(self.sandbox_probe_engines())
+        for canonical, d in self._by_canonical.items():
+            if d.get("capabilities", {}).get("sandbox_installable"):
+                out.add(canonical)
+        return frozenset(out)
 
     def im_session_valid_names(self) -> frozenset:
         return frozenset(

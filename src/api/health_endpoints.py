@@ -159,6 +159,20 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
                     status = "degraded"
         except Exception as _ske:
             checks["skill_consistency"] = f"error: {_ske}"
+        # Issue #7226：启动期建索引失败（原只 log.warning）在 readiness 暴露为 degraded，
+        # 避免「进程能起但唯一/查询索引静默缺失」。非阻断：只把 ok 降为 degraded，不改 503。
+        try:
+            from src.api.db_setup import index_create_failures as _idx_failures
+            _failed_idx = _idx_failures()
+            if _failed_idx:
+                checks["indexes"] = (
+                    f"degraded: {len(_failed_idx)} failed ({', '.join(_failed_idx)})")
+                if status == "ok":
+                    status = "degraded"
+            else:
+                checks["indexes"] = "ok"
+        except Exception as _ixe:  # noqa: BLE001  # 信号缺失不影响 readiness
+            checks["indexes"] = f"unknown: {_ixe}"
         # Issue #3588：数据库文件失效/恢复信号（db_status / wal_valid）。
         # 非阻断信号项——失效判定已由上面的 DB 探活决定，这里只暴露自愈代理
         # 的观测信号（ok / stale / recovered），不改 readiness 终态。

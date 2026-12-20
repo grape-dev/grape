@@ -22,6 +22,18 @@ from starlette.requests import ClientDisconnect
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
 
+
+def _grape_version_script() -> str:
+    """window.GRAPE_VERSION：faro.js 的 app_version 用它归因到具体 commit。
+
+    sha 复用 openapi._source_commit（env 注入优先、attached-HEAD git 兜底、
+    否则 'unknown'，见 issue #5326 守卫）；前端拿不到时回落自身 'dev' 链。
+    """
+    from src.api.openapi import _source_commit
+    sha = _source_commit()
+    return f"window.GRAPE_VERSION={sha!r};"
+
+
 log = logging.getLogger(__name__)
 
 # Faro 上报反代上游（Alloy faro.receiver）。必须经 GRAPE_FARO_UPSTREAM 显式配置，
@@ -299,7 +311,9 @@ document.documentElement.classList.remove('i18n-loading');})();
             f'window.__OAUTH_CONFIGURED__={oauth_json};'
             f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
             f'window.__FARO_ENABLED__={faro_flag};'
-            f'window.__I18N_BOOST__={boost_json};</script>'
+            f'window.__I18N_BOOST__={boost_json};'
+            + _grape_version_script()
+            + '</script>'
         )
         html = html.replace('</head>', head_inject + '</head>', 1)
         html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)

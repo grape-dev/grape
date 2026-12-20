@@ -2,7 +2,7 @@
 
 import json, os, re, sys
 
-from src.kernel.config import SKILLS_DIR, WORKSPACE_DIR, DB_PATH, resolve_official_skill_path
+from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 # 能力端口：kernel 不 import src.domains，域实现在装配层 src/api/contracts_wiring.py 绑定。
 from src.kernel.ports import engines as _engines
@@ -13,8 +13,11 @@ from src.kernel.ports import repos as _repos
 from src.kernel import business_api_probe_metrics as _probe_metrics
 from src.kernel.log_dedupe import WindowDeduper
 
-# 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
-_DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
+# F1(A14): PR 订阅段标题常量 — 组装端(下方 prompt 注入)与消费端
+# (event_pipeline._pr_subscription_state 的 marker 匹配)共用同一真源,
+# 英文化改写不得再单方面改字符串。
+PR_REVIEW_TASK_TITLE = "## PR Review Task"
+PR_SUB_PROMPT_CONTRIBUTION = "This task comes from a PR subscription scene"
 
 def _local_port() -> str:
     """本机服务端口。
@@ -200,8 +203,7 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
         f"GRAPE_ISSUE_BASE_URL={_redact_url(env['GRAPE_ISSUE_BASE_URL'])}; "
         f"GRAPE_A2A_BASE_URL={_redact_url(env['GRAPE_A2A_BASE_URL'])}; "
         f"sources={env['GRAPE_BASE_URL_SOURCES']}")
-    # Issue #6810：「无候选」与「候选全被拒」都落同一注入失败指标，避免两种签名
-    # 被当成两套系统问题分头排查。每次 env 注入尝试只记一次。
+    # Issue #6810: no-candidate and all-rejected both land on the same inject-fail metric.
     if not business_url:
         _probe_metrics.observe_task_env_inject_fail(
             _fail.get("reason") or _probe_metrics.REASON_NO_CANDIDATE)
@@ -635,6 +637,164 @@ def build_role_definition(skills=None, agent_type="", repo_key="") -> str:
         "7. MEDIA EXCEPTION (overrides rule 5): When the prompt contains the section \"## 用户上传的图片分析\" or \"## 用户上传的视频分析\", the image/video has already been analyzed by the system. You MUST answer the user's question based on that analysis. This includes ANY question about the image/video - UI/UX, design, layout, content, code shown in the screenshot, architecture, video content, etc. These are NOT \"non-DevOps topics\". Do NOT refuse. Do NOT say you cannot help with design or UI. Just answer based on the analysis provided.",
     ]
     return "\n".join(rules)
+
+
+# ── Agent 通讯录(身份组装 · 职责真源外置资产) ──────────────────────────
+# assets/agent-registry/registry.yaml 是职责/交办规则的单一事实源;
+# 改文案改 yaml,不改代码。registry 缺失/yaml 解析失败 → 静默不注入(不阻断组装);
+# 其余异常(代码缺陷)按 error 级留痕并可归因(CS3-02)。
+
+_DIRECTORY_CACHE: dict = {"loaded_at": None, "data": None}
+# F2(B2): TTL 口径 — registry 为低频变更资产(随 MR 评审入库),60s 陈旧窗口是
+# "改完到生效"的可接受上限;多 worker 窗口起点不同导致的短暂不一致由 TTL 收敛。
+# 若运维要求即时生效,设 GRAPE_AGENT_REGISTRY_TTL=0(每任务直读文件)。
+_REGISTRY_LOAD_TTL_DEFAULT = 60.0
+
+
+def _registry_load_ttl() -> float:
+    """registry 缓存 TTL(秒)。env 覆盖,非法值告警回落 60s(CS3-08)。"""
+    raw = (os.environ.get("GRAPE_AGENT_REGISTRY_TTL") or "").strip()
+    if not raw:
+        return _REGISTRY_LOAD_TTL_DEFAULT
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        _log_safe("warning", f"GRAPE_AGENT_REGISTRY_TTL invalid ({raw!r}); fallback 60s")
+        return _REGISTRY_LOAD_TTL_DEFAULT
+
+def _registry_asset_path() -> str:
+    """registry.yaml 绝对路径:显式配置 > 代码树根(按 __file__ 推导,独立于 DB 路径
+    ——CS5-16:DEVOPS_DB_PATH 覆盖不得让资产静默消失)。"""
+    import os as _os
+    explicit = _os.environ.get("GRAPE_AGENT_REGISTRY_PATH", "").strip()
+    if explicit:
+        return explicit
+    return _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(
+        _os.path.abspath(__file__)))),
+        "assets", "agent-registry", "registry.yaml")
+
+def _load_agent_registry() -> dict:
+    """读 assets/agent-registry/registry.yaml(TTL 默认 60s,可 env 覆盖)。
+
+    返回 {} 的情况只有两类(可归因):文件缺失(PyYAML 正常、资产未部署)或
+    yaml 解析失败(OSError/yaml.YAMLError,warning 留痕)。其它异常按 error 级
+    上抛后吞掉——与「有意的降级」区分(CS3-02)。
+    """
+    import time as _time
+    now = _time.time()
+    cached = _DIRECTORY_CACHE["data"]
+    if cached is not None and _DIRECTORY_CACHE["loaded_at"] \
+            and now - _DIRECTORY_CACHE["loaded_at"] < _registry_load_ttl():
+        return cached
+    path = _registry_asset_path()
+    data: dict = {}
+    if os.path.isfile(path):
+        try:
+            import yaml as _yaml
+        except ImportError as e:
+            _log_safe("warning", f"agent registry degraded (PyYAML unavailable): {e}")
+            _DIRECTORY_CACHE["loaded_at"] = now
+            _DIRECTORY_CACHE["data"] = {}
+            return _DIRECTORY_CACHE["data"]
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = _yaml.safe_load(fh) or {}
+        except OSError as e:
+            _log_safe("warning", f"agent registry degraded (read failed): {e}")
+            data = {}
+        except _yaml.YAMLError as e:
+            _log_safe("warning", f"agent registry degraded (yaml parse): {e}")
+            data = {}
+        except Exception as e:
+            _log_safe("error", f"agent registry load unexpected failure: {type(e).__name__}: {e}")
+            data = {}
+    else:
+        _log_safe("info", f"agent registry not deployed at {path}; directory section skipped")
+    _DIRECTORY_CACHE["loaded_at"] = now
+    _DIRECTORY_CACHE["data"] = data if isinstance(data, dict) else {}
+    return _DIRECTORY_CACHE["data"]
+
+
+def _scene_nodes_for_issue(repo_key: str, issue_id: str):
+    """取「当前 issue 绑定场景」的启用节点集合(F3: 复用平台 node_agent_role 口径,
+    id 优先、tag 兜底,不自建第三套判定);场景未绑定/解析失败返回 None(降级)。
+
+    返回:节点集合(可含中文等展示 tag)或 None。集合元素 = node_agent_role(node)。
+    """
+    if not repo_key or ":" not in str(repo_key):
+        return None
+    try:
+        from src.api.session_store import resolve_scene_id
+        scene_id = resolve_scene_id(repo_key, str(issue_id or ""))
+        if not scene_id:
+            return None
+        from src.api.pipeline_config import get_pipeline_config
+        config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
+        # C1(架构守护 round-10): fallback/scene_id 不符 = 请求的场景未解析到,
+        # mgmt 兜底的 default 节点不得当作真实绑定语义(mgmt 侧 :1897 口径)——
+        # 否则幽灵/停用场景会把五个 agent 全标「dispatchable」。
+        if config.get("fallback") or str(config.get("scene_id") or "") != str(scene_id):
+            return None
+        nodes = [n for n in (config.get("nodes") or [])
+                 if isinstance(n, dict) and n.get("enabled", True)]
+    except Exception as e:
+        _log_safe("warning", f"agent directory scene resolve failed "
+                             f"repo={repo_key} issue={issue_id}: {type(e).__name__}: {e}")
+        return None
+    # CS3-02: 端口访问在场景读取 try 之外——装配层漏绑(PortNotBound)按端口契约
+    # 大声传播,不得折叠成「场景不可解析」;同时 F3/CS5-16 补齐:可达性集合同时
+    # 纳入 node_agent_role(id 优先)与 tag,org 场景(id=org_vod/tag=vod)命中 vod。
+    from src.kernel.ports import engines as _engines
+    roles = set()
+    for n in nodes:
+        role = str(_engines.node_agent_role(n) or "").strip().lower()
+        if role:
+            roles.add(role)
+        tag = str(n.get("tag") or "").strip().lower()
+        if tag:
+            roles.add(tag)
+    return roles or None
+
+def build_agent_directory_section(agent_type: str, repo_key: str = "",
+                                  issue_id: str = "") -> str:
+    """Assemble the Agent Directory section (R0).
+
+    Layer 1 (duty table): static from registry.yaml, identical for all agents;
+    layer 2 (reachability): computed from the ISSUE-BOUND scene's nodes.
+    Scene unresolvable -> duty table only + a verify hint (better silent than wrong).
+    """
+    reg = _load_agent_registry()
+    agents = (reg.get("agents") or {}) if isinstance(reg, dict) else {}
+    if not agents:
+        return ""
+    rule = str(reg.get("routing_rule_en") or reg.get("routing_rule") or "").strip()
+    tags = _scene_nodes_for_issue(repo_key, issue_id)
+    lines = ["\n## Agent Directory (who to route to)", "",
+             "| Agent | Duty | When to route to it | This scene |", "|---|---|---|---|"]
+    for name, info in agents.items():
+        meta = info if isinstance(info, dict) else {}
+        duty = str(meta.get("duty_en") or meta.get("duty") or "").strip()
+        seek = str(meta.get("seek_en") or meta.get("seek") or "").strip()
+        me = "(this node)" if name == agent_type else ""
+        if tags is None:
+            # 场景不可解析:全部行(含本节点)统一降级——此时无法确认本节点
+            # 是否真的在场景中(CS8-02:三态缺一不可,含降级态)。
+            reach = ("scene config not captured at assembly: verify with"
+                     " `grape scenes detail` before any A2A")
+        elif name == agent_type:
+            reach = "this node"
+        elif name in tags:
+            reach = "dispatchable"
+        else:
+            reach = ("not configured in this scene: honestly tell the user this scene"
+                     " cannot handle such requests; do NOT initiate A2A")
+        lines.append(f"| {name}{me} | {duty} | {seek} | {reach} |")
+    lines.append("")
+    lines.append(f"Routing rule: {rule}")
+    lines.append("Handoff command and validation script: see the matching runbook"
+                 " (e.g. issue-runbook Step 5).")
+    return "\n".join(lines)
+
 
 def _build_feishu_context_section(repo_key: str, ctx: dict) -> str:
     """Build the Feishu notification context for prompt injection."""
@@ -1527,52 +1687,63 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     if _review_pr and agent_type == "qa":
         _payload_r = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
         _head_sha_r = _review_head_sha_from_payload(_payload_r)
-        parts.append("\n## 被审 PR head（一致性锚点）\n")
-        parts.append(f"本任务复核 PR #{_review_pr}：被审 head sha="
-                     f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
-        parts.append("- 会话 worktree 必须检出到该 head sha（HEAD sha == pulls head.sha）；\n")
-        parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
-                     "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
-                     "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"
-                     "解析时点见 `GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT`（长排队后该值可能早于"
-                     "当前 pulls head，执行时以现场 `pulls get` 为准）；"
-                     "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
-                     "不得静默沿用旧树；\n")
+        parts.append("\n## Reviewed PR head (consistency anchor)\n")
+        parts.append(f"This task reviews PR #{_review_pr}: reviewed head sha="
+                     f"{_head_sha_r or 'use the head.sha returned by `grape git-repo pulls get`'}.\n")
+        parts.append("- The session worktree MUST be checked out at that head sha "
+                     "(HEAD sha == pulls head.sha);\n")
+        parts.append("- Task env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` carry the reviewed ref"
+                     " (source: `GRAPE_REVIEW_HEAD_SHA_SOURCE`: `pulls.get:head.sha` is the"
+                     " authoritative resolution at dispatch; `payload:*` means no authoritative"
+                     " value was captured and the value may be stale — verify with `pulls get`);"
+                     " resolution time in `GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT` (after long queueing"
+                     " this may predate the current pulls head; at execution time the live"
+                     " `pulls get` wins);"
+                     " report an explicit failure on mismatch with `pulls get` head.sha,"
+                     " never silently reuse the stale tree;\n")
         # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时，必须显式标记未核验，
         # 不得把分支 tip 当成 PR head 产出 finding。
-        parts.append("- 若 env `GRAPE_DELIVERY_HEAD_CHECK=degraded_unverified`"
-                     "（`GRAPE_DELIVERY_DEGRADED_REASON` 以 `pr_query_failed` 为前缀，"
-                     "实际值形如 `pr_query_failed: <detail>`）：被审 head "
-                     "未核验，工作区可能停在旧分支 tip。不得声称 verified，也不得直接"
-                     "在该树上产出 finding；先重取 `grape git-repo pulls get` 的 head.sha，"
-                     "HEAD 与之不一致时按显式失败上报；\n")
+        parts.append("- If env `GRAPE_DELIVERY_HEAD_CHECK=degraded_unverified`"
+                     " (`GRAPE_DELIVERY_DEGRADED_REASON` prefixed with `pr_query_failed`,"
+                     " actual value like `pr_query_failed: <detail>`): the reviewed head"
+                     " is UNVERIFIED and the worktree may sit on a stale branch tip."
+                     " Do NOT claim verified and do NOT produce findings on that tree;"
+                     " re-fetch head.sha via `grape git-repo pulls get` first, and report"
+                     " an explicit failure when HEAD mismatches it;\n")
         # Issue #4842 R2：只读降级时替代读取方式必须按形态分支——对象缺失时
         # `git show` 必然取不到，必须走 VCS contents API ref=<sha>。
-        parts.append("- 只读 gitdir 无法刷新检出时，先读 env `GRAPE_DELIVERY_ALTERNATIVE_KIND`"
-                     "（降级结论另见 `GRAPE_DELIVERY_HEAD_CHECK`）并按形态选择替代读取：\n")
-        parts.append("  - `object_present_checkout_blocked`（对象已在本地、仅检出被阻断）→ "
-                     "`git show <head sha>:<path>`（repogit.read_file_at_sha）；\n")
-        parts.append("  - `object_missing_api_ref`（对象不在本地）→ "
-                     "`grape git-repo contents --ref <head sha> --path <path>` 或 "
-                     "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
-                     "不要用必然失败的 `git show`；\n")
-        parts.append("  - `api_only`（云沙箱未物化仓库、无 worktree，Issue #5398）→ "
-                     "只能走 `grape git-repo contents --ref <head sha> --path <path>` 或 "
-                     "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>）"
-                     "只读取证，不得断言本地检出；\n")
-        parts.append("  - 任一形态都应在结论中注明只读降级。\n")
+        parts.append("- When a read-only gitdir cannot refresh its checkout, read env"
+                     " `GRAPE_DELIVERY_ALTERNATIVE_KIND` (see `GRAPE_DELIVERY_HEAD_CHECK` for"
+                     " the degraded conclusion) and pick the fallback read by shape:\n")
+        parts.append("  - `object_present_checkout_blocked` (object already local, checkout"
+                     " blocked) -> `git show <head sha>:<path>` (repogit.read_file_at_sha);\n")
+        parts.append("  - `object_missing_api_ref` (object not local) -> "
+                     "`grape git-repo contents --ref <head sha> --path <path>` or "
+                     "`repogit.read_file_at_ref_via_api` (VCS contents API ref=<sha>),"
+                     " never `git show` which would deterministically fail;\n")
+        parts.append("  - `api_only` (cloud sandbox without a materialized repo/worktree,"
+                     " Issue #5398) -> only `grape git-repo contents --ref <head sha> --path <path>` or "
+                     "`repogit.read_file_at_ref_via_api` (VCS contents API ref=<sha>)"
+                     " for read-only evidence; do not assert a local checkout;\n")
+        parts.append("  - Any shape must note the read-only degradation in its conclusion.\n")
     if agent_type == "qa":
         # Issue #5398: 云沙箱无仓库 worktree 时先自举物化仓库，失败再转只读降级。
         # 自举走 CLI 进程内换券，用户 git token 不入沙箱。
-        parts.append("- 若 env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
-                     "（`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`，云沙箱未物化仓库 worktree）："
-                     "**先尝试自举物化仓库**——用 `grape git clone --depth 1 <repo>.git .`"
-                     "（repo 从 env `REPO_FULL_NAME` 取，CLI 进程内换券认证、无需 git token；"
-                     "浅克隆对象不足时先 `git fetch --depth 1 origin <head sha>` 或 fetch PR 源分支再检出）；"
-                     "自举成功并检出 env `GRAPE_REVIEW_HEAD_SHA` 后，按正常流程取证，"
-                     "结论注明「降级后自愈检出」并记录被审 head sha；\n")
-        parts.append("  - 以下降级分支仅当自举失败时生效：本任务无仓库 worktree，"
-                     "改以只读 API 取证；结论中必须记录被审 head sha 与未检出原因。\n")
+        parts.append("- If env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
+                     " (`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`, cloud sandbox without a"
+                     " materialized repo worktree): **try to bootstrap a materialized repo"
+                     " first** — `grape git clone --depth 1 <repo>.git .`"
+                     " (repo from env `REPO_FULL_NAME`; CLI in-process credential swap,"
+                     " no git token needed; if the shallow clone lacks objects, first"
+                     " `git fetch --depth 1 origin <head sha>` or fetch the PR source branch"
+                     " then check out); after bootstrapping and checking out env"
+                     " `GRAPE_REVIEW_HEAD_SHA`, collect evidence normally and note"
+                     " `self-healed checkout after degradation` with the reviewed head sha"
+                     " in the conclusion;\n")
+        parts.append("  - The following degraded branches apply only when bootstrap fails:"
+                     " no repo worktree in this task — fall back to read-only API evidence;"
+                     " the conclusion must record the reviewed head sha and why the checkout"
+                     " did not happen.\n")
     # Issue #5514：派发（变基）卡片的目标 base sha 快照。下游 non_ff/conflict
     # 必须以该快照为基准；实时 tip 推进不得静默推翻已通过的结论。
     _payload_base = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
@@ -1580,53 +1751,65 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     _target_base_ref = _target_base_ref_from_payload(_payload_base)
     _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
     if _target_base_sha or _payload_base.get("base_sha_mismatch") or _base_unresolved:
-        parts.append("\n## 目标 base sha（派发当刻快照，Issue #5514）\n")
+        parts.append("\n## Target base sha (snapshot at dispatch, Issue #5514)\n")
         if _base_unresolved and not _target_base_sha:
-            parts.append("- ⚠️ 本次未解析到目标 base sha（卡片显式标记 "
-                         "`target_base_sha_unresolved`）；**不得回落实时 tip 判定**，"
-                         "请先按 unresolved 告警并重新解析/重派，再继续 non_ff/conflict。\n")
+            parts.append("- ⚠️ No target base sha was resolved this time (the card is explicitly"
+                         " marked `target_base_sha_unresolved`); **do NOT fall back to the live"
+                         " tip for verdicts** — raise the unresolved alert and re-resolve/"
+                         "redispatch first, then continue non_ff/conflict.\n")
         else:
             parts.append(f"- target_base_sha={_target_base_sha or '-'}"
-                         f"{(' (target_base_ref=' + _target_base_ref + ')') if _target_base_ref else ''}。\n")
-            parts.append("- non_ff / conflict 校验**以该快照为基准**，不得改用目标分支实时 tip；"
-                         "快照不变时判定结果不得因基线推进而反复置 false。\n")
-            parts.append("- push 后应立即复核并合入；若目标分支实时 tip 已与快照不一致，"
-                         "显式记录 `base_sha_mismatch`（旧快照/实时 tip/时点）并触发重派，"
-                         "不得静默让已有 rebase 结果失效。\n")
+                         f"{(' (target_base_ref=' + _target_base_ref + ')') if _target_base_ref else ''}.\n")
+            parts.append("- non_ff / conflict checks MUST use this snapshot as the baseline;"
+                         " never swap to the live tip of the target branch;"
+                         " with the snapshot unchanged, verdicts must not flip false just"
+                         " because the baseline advanced.\n")
+            parts.append("- After push, review-and-merge promptly; if the live tip of the"
+                         " target branch already diverges from the snapshot, explicitly record"
+                         " `base_sha_mismatch` (stale snapshot / live tip / timestamp) and"
+                         " trigger a redispatch — never silently invalidate an existing rebase.\n")
         if _payload_base.get("base_sha_mismatch"):
-            parts.append(f"- 本卡片已标记 base_sha_mismatch：snapshot="
-                         f"{_payload_base.get('base_sha_snapshot') or '-'}，live="
-                         f"{_payload_base.get('base_sha_live') or '-'}；"
-                         f"已按实时 tip 重派（base_sha_redispatched="
-                         f"{bool(_payload_base.get('base_sha_redispatched'))}）。\n")
+            parts.append(f"- This card is marked base_sha_mismatch: snapshot="
+                         f"{_payload_base.get('base_sha_snapshot') or '-'}; live="
+                         f"{_payload_base.get('base_sha_live') or '-'}; "
+                         f"redispatched on the live tip (base_sha_redispatched="
+                         f"{bool(_payload_base.get('base_sha_redispatched'))}).\n")
 
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
+    # 身份组装轮：issue 节点也注入（跨仓需求的 Spec 必须写清每个仓的改动范围）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}
     _linked_repos_env = _env_extra_map.get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")
     _target_repo_env = _env_extra_map.get("GRAPE_TARGET_REPO", "") or os.environ.get("GRAPE_TARGET_REPO", "")
     _target_branch_env = (_env_extra_map.get("GRAPE_TARGET_REPO_BRANCH", "")
                           or os.environ.get("GRAPE_TARGET_REPO_BRANCH", ""))
-    if (_linked_repos_env or _target_repo_env) and agent_type in ("coding", "qa", "sre"):
+    if (_linked_repos_env or _target_repo_env) and agent_type in ("issue", "coding", "qa", "sre"):
         try:
             _lr_list = json.loads(_linked_repos_env) if isinstance(_linked_repos_env, str) else _linked_repos_env
             if _lr_list or _target_repo_env:
                 _lr_names = ", ".join(r.get("repo_key", "").replace("gitcode:", "") for r in (_lr_list or []) if isinstance(r, dict))
                 if _lr_names:
-                    parts.append(f"\n## 关联仓库\n本 Issue 涉及多仓库开发，关联仓库: {_lr_names}\n")
+                    parts.append(f"\n## Linked Repositories\nThis Issue involves multi-repo"
+                                 f" development. Linked repositories: {_lr_names}\n")
                     if agent_type == "qa":
-                        parts.append("请对每个关联仓库的 PR 也进行代码审查，并做联合验证（接口契约一致性、数据模型匹配等）。\n")
-                    parts.append(f"环境变量 $GRAPE_LINKED_REPOS 和 $GRAPE_LINKED_WORKTREES 包含关联仓库的完整列表和 worktree 路径。\n")
+                        parts.append("Review the PRs of every linked repository as well, and run"
+                                     " joint verification (interface contract consistency, data"
+                                     " model matching, etc.).\n")
+                    parts.append(f"Env vars $GRAPE_LINKED_REPOS and $GRAPE_LINKED_WORKTREES carry"
+                                 f" the full linked-repo list and worktree paths.\n")
                 if _target_repo_env and agent_type == "coding":
                     _target_display = _target_repo_env.replace("gitcode:", "")
-                    _branch_display = f"（基础分支 `{_target_branch_env}`）" if _target_branch_env else ""
+                    _branch_display = f" (base branch `{_target_branch_env}`)" if _target_branch_env else ""
                     parts.append(
-                        f"\n## 目标实现仓（MUST FOLLOW）\n"
-                        f"本 Issue 的实现落点是 `{_target_display}`{_branch_display}，"
-                        f"不是 Issue 宿主仓。请在目标实现仓的 worktree（见 $GRAPE_LINKED_WORKTREES）"
-                        f"完成代码改动，并在该仓 push + 创建 PR；本仓（宿主）仅承载 Issue/评审记录。\n"
-                        f"环境变量 $GRAPE_TARGET_REPO / $GRAPE_TARGET_REPO_BRANCH / "
-                        f"$GRAPE_TARGET_REPO_FULL_NAME 已注入目标实现仓信息。\n")
+                        f"\n## Target Implementation Repository (MUST FOLLOW)\n"
+                        f"The implementation lands in `{_target_display}`{_branch_display},"
+                        f" NOT the Issue host repository. Make the code changes in the target"
+                        f" repo's worktree (see $GRAPE_LINKED_WORKTREES), then push and create"
+                        f" the PR there; this repo (host) only carries the Issue/review"
+                        f" records.\n"
+                        f"Env vars $GRAPE_TARGET_REPO / $GRAPE_TARGET_REPO_BRANCH / "
+                        f"$GRAPE_TARGET_REPO_FULL_NAME carry the target implementation repo"
+                        f" info.\n")
         except Exception:
             pass
 
@@ -1741,7 +1924,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
 
     # PR 订阅场景提示
     if evt.get("_pr_sub_scene_id"):
-        parts.append(f"\n## PR 审查任务\n本任务来自 PR 订阅场景，PR 无关联 Issue。请审查 PR #{number} 的变更内容，结果回帖到 PR 评论。")
+        parts.append(f"\n{PR_REVIEW_TASK_TITLE}\n{PR_SUB_PROMPT_CONTRIBUTION}:"
+                     f" the PR has no linked Issue. Review the changes of PR #{number} and"
+                     f" post the result as a PR comment.")
 
     # 附件注入：按 agent_type 分级（统一走文件系统扫描，不再从 body 正则匹配）
     _inject_attachments_by_role(parts, _rk, evt.get("issue_id", "") or str(number or ""), agent_type, runtime_id, evt=evt)
@@ -1897,6 +2082,19 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append(_wf_section)
 
     parts.append("\n## Role Definition\n" + build_role_definition(skills, agent_type=agent_type, repo_key=_rk))
+
+    # Issue #6722 轮(身份组装):Agent 通讯录 — 五工作 agent 全员注入;职责/交办规则
+    # 真源在 assets/agent-registry/registry.yaml(单一事实源),可达性按「当前 issue
+    # 绑定场景」的 nodes 实时过滤(审核意见:不按仓库首场景)。
+    # registry 缺失/解析失败 → 静默不注入(不阻断组装)。
+    if agent_type in ("vod", "issue", "coding", "qa", "sre"):
+        try:
+            _dir_section = build_agent_directory_section(
+                agent_type, _rk, issue_id=str(evt.get("issue_id") or number or ""))
+            if _dir_section:
+                parts.append(_dir_section)
+        except Exception as _dir_e:
+            _log_safe("warning", f"agent directory section inject failed: {_dir_e}")
 
     # Issue #5999：Soul 段在 Role Definition 之后、输出契约之前；soul-only 节点不产出 Skill 段。
     _soul_text = str(soul or "").strip()
@@ -2991,14 +3189,7 @@ def _resolve_business_base(runtime_id: int = 0,
     网关转到 admin 前端。默认按候选链逐个做业务 API 可达性探测，返回首个通过者。
     Issue #6700：全部候选失败时返回 ``("", "degraded")`` 并在日志中告警
     （strict 模式直接阻断）——不再回退到刚被拒绝的候选，那会让调用方误以为注入成功。
-
-    `fail_out` 非空时，在返回空基址的分支写入 ``fail_out["reason"]``（无候选 /
-    候选全被拒），供调用方按真实分支计一次注入失败指标，无需重算候选链。
     """
-    def _mark_fail(reason: str) -> None:
-        if fail_out is not None:
-            fail_out["reason"] = reason
-
     mode = _business_api_guard_mode()
     try:
         explicit = _norm_business_base(_tokens.get_business_api_url_explicit())
@@ -3014,8 +3205,10 @@ def _resolve_business_base(runtime_id: int = 0,
                 return explicit, "explicit_config"
             if local is False:
                 _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, "server_base_url")
+                # Issue #6810: guard off + no public candidate -> count once as no-candidate.
                 if not public_url:
-                    _mark_fail(_probe_metrics.REASON_NO_CANDIDATE)
+                    if fail_out is not None:
+                        fail_out["reason"] = _probe_metrics.REASON_NO_CANDIDATE
                 return public_url, "server_base_url"
             chosen, chosen_source = _select_local_business_base(public_url)
             _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, chosen_source)
@@ -3093,15 +3286,18 @@ def _resolve_business_base(runtime_id: int = 0,
             if _should_log_probe_failure(chain_key):
                 _log_safe(_probe_log_level(chain_key, max_streak, attribution), message)
             _probe_metrics.observe_fallback(_probe_metrics.REASON_DEGRADED)
-            _mark_fail(_probe_metrics.REASON_CANDIDATES_REJECTED)
+            if fail_out is not None:
+                fail_out["reason"] = _probe_metrics.REASON_CANDIDATES_REJECTED
             return "", "degraded"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
             _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
-            _mark_fail(_probe_metrics.REASON_NO_CANDIDATE)
+            if fail_out is not None:
+                fail_out["reason"] = _probe_metrics.REASON_NO_CANDIDATE
             return "", "degraded"
         _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
-        _mark_fail(_probe_metrics.REASON_NO_CANDIDATE)
+        if fail_out is not None:
+            fail_out["reason"] = _probe_metrics.REASON_NO_CANDIDATE
         return "", "degraded"
     except BusinessApiGuardError:
         raise

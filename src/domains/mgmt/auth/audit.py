@@ -45,6 +45,7 @@ EVENT_TYPES = frozenset({
     "admin_whitelist_deleted",     # admin 删除登录白名单
     "admin_whitelist_toggled",     # admin 切换白名单开关
     "admin_login_failed",          # admin 登录失败
+    "llm_broker_mode_change",      # LLM broker 形态切换（embedded/external/off，阶段 1 P4）
     "admin_signup_whitelist_added",   # admin 添加注册白名单
     "admin_signup_whitelist_deleted", # admin 删除注册白名单
     "admin_allow_signup_toggled",     # admin 切换开放注册开关
@@ -95,6 +96,7 @@ EVENT_TYPES = frozenset({
     "runtime_credential_scope_changed",  # 凭据 scope 切换（Issue #5237 C3：切 scope 全量重写绑定集合，同样改变授权/派发边界；detail 只记 cred_id/scope/旧新集合/operator，不落密钥）
     "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
     "llm_credential_toggle",         # 用户级 LLM 凭据启停留痕（QA M2 整改 2026-12-05：新增 toggle 写操作此前仅 log.info，无审计链；detail 只记 cred_id/enabled，不落密钥）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
+    "repo_llm_credential_deleted",  # 仓库共享 LLM 凭据删除留痕（实删与幂等命中两分支均须可归因；detail 只记 cred_id/repo_key/deleted，不落密钥）
     "runtime_credential_revoked",    # 凭据吊销留痕（Issue #4422 管理台吊销 global：删除式吊销不可逆且级联清理引擎行，管理动作必须可归因；detail 只记 cred_id/scope/proxy_owner）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
@@ -105,6 +107,7 @@ EVENT_TYPES = frozenset({
     "webhook.stale_clear",          # 路径 A 残留验签密钥清理（同 detail 形状，action=secret_cleared/secret_clear_failed）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
     "org_repo_bind",                # 组织关联托管仓库
+    "org_repo_bind_reclaim",        # 组织升级回收归属残留（清归属/失效 hook；detail 含前归属方）
     "knowledge_entry_create",        # 任务会话登记知识条目（Issue #5974 C3：tk_ 凭据新增非查询写通道必须可审计）
     "knowledge_entry_delete",        # 托管者撤销 agent 知识条目（Issue #5974 C3：撤销连带删 OBS/工作区文件，必须可追溯）
     "org_repo_branch_set",          # 组织关联仓库分析分支变更（含首次关联/重绑/独立切换端点）
@@ -194,9 +197,10 @@ EVENT_TYPES = frozenset({
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
-    "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落
+    "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）
     "beta_apply_verify_issued",         # 核验凭据签发（Issue #6300；detail 含 provider/脱敏 login，不落凭据本体）
-    "beta_apply_verify_accepted",       # 提交端凭据验签结果（Issue #6300；detail 含 result/provider/脱敏 login）明文 PII）
+    "beta_apply_verify_accepted",       # 提交端凭据验签通过（Issue #6300；detail 含 provider/脱敏 login）
+    "beta_apply_verify_rejected",        # 提交端凭据验签拒绝（Issue #6300；detail 含 reason/provider/脱敏 login）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
     "issue_comment_attachment_transfer",  # 评论附件转存结果留痕（Issue #5316 / 架构闸 C3：detail 含 repo_key/issue_number/ok/failed 列表（comment_id/file_key/filename/reason），不含 token/下载内容）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）

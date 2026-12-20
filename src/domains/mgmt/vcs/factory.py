@@ -5,6 +5,23 @@ from src.kernel.ports import vcs_cards as _vcs_cards
 
 from .base import VCSProvider, _require_card
 
+
+#: webhook 随机密钥迁移保护：这些平台的 webhook_secret 一旦写入就是唯一真源，
+#: 迁移期间必须保留（**版本无关**——新旧进程都读这个硬编码事实，不按各自代码里
+#: 的 webhook_path_b 现算，避免混版本滚动时旧进程把新写的 secret 当残留清掉、
+#: 事件全 403）。Gitee 后续迁移时在此追加。
+_WEBHOOK_SECRET_MIGRATION_PROTECTED = frozenset({"gitcode"})
+
+
+def webhook_secret_migration_protected(provider: str) -> bool:
+    """该平台是否处于「随机密钥迁移」保护期：其 webhook_secret 必须保留。
+
+    与 `PlatformCard.webhook_path_b`（切开关，本进程版本相关）解耦——保护期判定
+    版本无关，可独立先行部署，是新旧混版窗口里防误清的守卫。
+    """
+    return provider in _WEBHOOK_SECRET_MIGRATION_PROTECTED
+
+
 def _supports_create_repo_kwargs(provider: str) -> bool:
     """卡驱动能力位 `create_repo_options`：true = 适配器接受 auto_init/default_branch。
 

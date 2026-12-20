@@ -59,10 +59,12 @@ def sweep_claim_without_session_once() -> int:
                 # 新执行不被误终止。
                 from src.domains.runtime.engine.takeover import (
                     EXPECT_NO_GENERATION, terminate_for_requeue_safe)
+                # 该路径随后把任务判死、不再起跑，无需换发新 token。
                 terminate_for_requeue_safe(
                     str(tid), reason="no_session_engine_start_failure",
                     actor="sweeper/no_session",
-                    expected_started_at=(started_snap or EXPECT_NO_GENERATION))
+                    expected_started_at=(started_snap or EXPECT_NO_GENERATION),
+                    reissue_token=False)
                 # Issue #6507：无会话超阈值即引擎启动失败终态，不再回队重派。
                 # 等待时长以 COALESCE(started_at, created_at) 为准，与查询判超阈值同源，
                 # 保证 started_at 为空的 ghost running 行也带 waited 证据。

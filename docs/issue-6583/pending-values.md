@@ -141,6 +141,26 @@
   （过小→候选漏检，过大→merge 事件扫描放大）>。
   当前 200 为临时工作值。
 
+## MR !4023 B2 新增数值（Issue #6939/#6909）
+
+- `summarize_unresolved_required(max_len=300)`（`src/api/qa_gate.py`，
+  函数参数可覆盖，无 env 覆盖，改值须发版）：
+  <undecided: 需要 QA 结论含未闭环 Critical/Required 项数与句长分布实测来收敛
+  截断长度（过短→摘要截断丢关键必修项，过长→派发上下文膨胀）>。
+  当前 300 为临时工作值。
+
+- `LINKED_WORKTREES_REASON_MAX_CHARS = 300`（`src/domains/runtime/engine/transient_retry.py`，
+  LINKED_WORKTREES_INJECT_FAILED 诊断条目的 reason 存储截断长度，无 env 覆盖，改值须发版）：
+  <undecided: 需要 LINKED_WORKTREES_INJECT_FAILED 原因文本长度分布 P99 与排障实际
+  读取长度实测来收敛截断长度（过短→关键归因被截断，过长→agent_tasks.errors 单条膨胀）>。
+  当前 300 为临时工作值。
+
+- `_QA_CLOSED_BRIDGE_PAT` 上限 `{0,240}?`（`src/api/qa_gate.py`，
+  闭环承接语中间文本最大匹配字符数，无 env 覆盖，改值须发版）：
+  <undecided: 需要闭环承接语长度分布测量（含 commit subject 字数 P99）来收敛上限
+  （过短→含完整 commit subject 的合法闭环句被截断漏判 fail，过长→跨失败信号首字符误吞）>。
+  当前 240 为临时工作值（覆盖 git commit subject 常规上限 72 + 中文描述冗余）。
+
 ## 五源注释对照
 
 每条待决策数值在代码定义处均带五源注释块，结构为：

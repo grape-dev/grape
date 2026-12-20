@@ -2160,7 +2160,8 @@ def test_needs_review_target_advances_to_completed_after_human_confirm(client, m
     d = api.get(f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
     assert d["targets"][0]["status"] == "completed", d
     assert d["status"] == "completed", d
-    assert _org_issue_status() == "pending_review"
+    # 全部 target completed 即确定收口，不再让人工点第二次确认。
+    assert _org_issue_status() == "completed"
 
 
 
@@ -2224,3 +2225,39 @@ def test_org_dispatch_skips_terminal_sre_without_copying_scene():
         "issue_done", issue_status="failed", stage="qa",
         task_status="failed", merged=False, sre_skipped=True)
     assert status == "", status
+
+
+def test_org_entry_scene_is_never_a_target_pipeline(monkeypatch):
+    """组织入口场景挂在组织仓库上，下派目标不能拿它当编码线。"""
+    from src.domains.mgmt import org_dispatch_scene
+
+    monkeypatch.setattr(org_dispatch_scene, "get_scenes",
+                        lambda repo_key="": [{"id": "custom-org-1",
+                                              "scene_type": "org"}])
+    monkeypatch.setattr(org_dispatch_scene, "get_repo_scene",
+                        lambda repo_key: "custom-org-1")
+    monkeypatch.setattr(org_dispatch_scene, "scene_exists_in_repo",
+                        lambda scene_id, repo_key: True)
+
+    resolved = org_dispatch_scene.resolve_target_scene_detail("gitcode:a/b")
+    assert resolved["scene_id"] == ""
+    assert any("org entry scene" in w for w in resolved["warnings"])
+
+
+def test_sre_failure_is_reported_but_never_blocks_closure():
+    """SRE 失败只回显结论，父需求收口仍 completed。"""
+    from src.domains.mgmt import org_dispatch
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="failed", merged=False, sre_skipped=True,
+        sre_status="failed")
+    assert status == "completed"
+    assert error.startswith("sre_failed:")
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="completed", merged=False, sre_skipped=True,
+        sre_status="completed")
+    assert status == "completed"
+    assert error == ""

@@ -66,18 +66,27 @@ DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS = 15.0
 # 超时与 5xx/网络异常是「查询未完成」而非「无 PR」。二者按有界指数退避重试，
 # 仍超时降级为待复核（pending_recheck），不把已交付任务判 failed。重试次数与
 # 退避/总预算可配置，避免长时间占用收尾线程（最坏耗时不超过总预算）。
+# 五源：① 代码默认 ② 环境变量 ③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
 ENV_DELIVERY_VERIFY_ATTEMPTS = "GRAPE_DELIVERY_VERIFY_ATTEMPTS"
 ENV_DELIVERY_VERIFY_BACKOFF = "GRAPE_DELIVERY_VERIFY_BACKOFF_SECONDS"
 ENV_DELIVERY_VERIFY_TOTAL_BUDGET = "GRAPE_DELIVERY_VERIFY_TOTAL_BUDGET_SECONDS"
 ENV_DELIVERY_VERIFY_SLOW_QUERY = "GRAPE_DELIVERY_VERIFY_SLOW_QUERY_SECONDS"
 DELIVERY_VERIFY_ATTEMPTS = 3
 # 默认尝试次数；DEFAULT_ 前缀常量沿用既有引用名，取值与 DELIVERY_VERIFY_ATTEMPTS 同步。
+# <undecided: 需要托管平台大规模仓库的查询耗时分布与重试命中收益，才能把该值收敛；
+# 待决策项已在 docs/issue-6813/pending-values.md 登记>
 DEFAULT_DELIVERY_VERIFY_ATTEMPTS = DELIVERY_VERIFY_ATTEMPTS
 # 退避基值（秒）：两次尝试之间的等待按 基值*2^(次数-1) 指数增长，并裁剪到剩余预算。
+# <undecided: 需要瞬时故障（5xx/网络异常）恢复时间分布，才能把退避基值从 policy bound
+# 收敛为实测上界；待决策项已在 docs/issue-6813/pending-values.md 登记>
 DEFAULT_DELIVERY_VERIFY_BACKOFF_SECONDS = 1.0
 # 重试总预算（秒）：超预算即停止重试并按超时待复核分型，不吞掉「确认无 PR」结论。
+# <undecided: 需要查询超时分布与重试命中收益，才能把总预算从 policy bound 收敛为
+# 实测上界；待决策项已在 docs/issue-6813/pending-values.md 登记>
 DEFAULT_DELIVERY_VERIFY_TOTAL_BUDGET_SECONDS = 60.0
 # 单次查询慢标记阈值（秒）：>= 该值打慢查询日志 + 计数指标。
+# <undecided: 需要单次 PR 查询耗时分布 P95/P99，才能把慢标记阈值从 policy bound
+# 收敛为实测上界；待决策项已在 docs/issue-6813/pending-values.md 登记>
 DEFAULT_DELIVERY_VERIFY_SLOW_QUERY_SECONDS = 15.0
 # 超时错误前缀：find_delivery_prs 用它回传「待复核」语义，区别于真正的查询失败。
 DELIVERY_QUERY_TIMEOUT_MARKER = "PR 查询超时"
@@ -398,7 +407,7 @@ def recheck_pending_delivery(entry) -> dict:
     """复核钩子：按落库的待复核记录重跑 PR 查询。
 
     ``entry`` 取自 ``agent_tasks.errors`` 中 ``error_code=CODING_DELIVERY_RECHECK_PENDING``
-    的项，由清扫调度（``cleanup.sweep_pending_delivery_recheck_once``）逐轮调用，
+    的项，由清扫调度（``delivery_verify.recheck_pending_deliveries_once``）逐轮调用，
     运维也可按记录手工重跑。返回 ``{"delivered", "code", "reason", "prs"}``：
     ``delivered=True`` 表示关联 PR 已可见、待复核可结案；仍 pending/失败则保留记录
     并给出原因。
@@ -449,7 +458,43 @@ def _commit_cursor(cursor, commit=None) -> None:
         log.debug(f"delivery verify: recheck commit failed: {e}")
 
 
+def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
+    """从 completed_at 字符串算年龄（分钟），解析失败返回 None。
+
+    ``now`` 显式传入时用于测试固定时间；生产路径走 ``time.time()``。
+    返回值下限 0（completed_at 在未来——时钟偏移或测试桩——钳到 0）。
+    """
+    if not s:
+        return None
+    from datetime import datetime, timezone
+    txt = str(s).strip()
+    dt = None
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        pass
+    if dt is None:
+        for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                dt = datetime.strptime(txt, _fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    _now = now if now is not None else time.time()
+    age = (_now - dt.timestamp()) / 60.0
+    if age < 0:
+        # completed_at 在未来（时钟偏移或测试桩）——显式钳到下限 0
+        return 0.0
+    return age
+
+
 def recheck_pending_deliveries_once(*, cursor_factory=None, limit: int = 50,
+                                   window_hours: int | None = None,
+                                   scan_limit: int | None = None,
                                    commit=None) -> int:
     """周期复核待复核记录：查到关联 PR 即把记录结案。
 
@@ -457,19 +502,33 @@ def recheck_pending_deliveries_once(*, cursor_factory=None, limit: int = 50,
     近期落库的待复核记录（``error_code=CODING_DELIVERY_RECHECK_PENDING``），逐条
     重跑查询，命中关联 PR 时把该记录改写为 ``CODING_DELIVERY_RECHECK_RESOLVED``
     并登记 ``resolved_prs``，否则保留待复核（仍超时/仍无 PR）。返回本轮结案条数。
-    只处理最近 ``limit`` 条，单行脏数据仅跳过该行，不中断整轮。
+
+    ``scan_limit`` 控制 SQL 扫描候选行上限（默认同 ``limit``）；``window_hours``
+    对 ``completed_at`` 做年龄过滤，窗口外的记录跳过（默认不过滤）。``limit``
+    是本轮实际复核上限。单行脏数据仅跳过该行，不中断整轮。
     """
     factory = cursor_factory or _default_recheck_cursor
+    _scan = int(scan_limit) if scan_limit and scan_limit > 0 else int(limit)
     resolved = 0
     try:
         from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
         # 先在锁外把候选行读完：逐条复核要发托管平台查询，不能占着数据库游标/锁。
         with factory() as c:
             rows = c.execute(
-                "SELECT id, errors FROM agent_tasks WHERE errors LIKE ? "
+                "SELECT id, errors, completed_at FROM agent_tasks WHERE errors LIKE ? "
                 "ORDER BY completed_at DESC LIMIT ?",
-                (f"%{DELIVERY_PENDING_RECHECK_CODE}%", int(limit))).fetchall()
-        for tid, raw in (rows or []):
+                (f"%{DELIVERY_PENDING_RECHECK_CODE}%", _scan)).fetchall()
+        now = time.time()
+        candidates = []
+        for tid, raw, _completed_at in (rows or []):
+            if window_hours is not None:
+                _age = _dt_age_minutes(_completed_at, now)
+                if _age is not None and _age > window_hours * 60:
+                    continue
+            candidates.append((tid, raw))
+            if len(candidates) >= limit:
+                break
+        for tid, raw in candidates:
             try:
                 items = parse_task_errors(raw)
                 changed = False

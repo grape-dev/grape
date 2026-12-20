@@ -63,8 +63,9 @@ def test_call_sites_use_shared_single_source():
     scenes = (REPO / "src/domains/mgmt/routes/scenes.py").read_text(encoding="utf-8")
     eng = (REPO / "src/domains/runtime/engine/engine_select.py").read_text(encoding="utf-8")
     settings = (REPO / "src/domains/mgmt/routes/settings.py").read_text(encoding="utf-8")
-    assert "filter_engines_by_org(_deduped, _filter_org_id)" in dash
-    assert "if not engine_visible_for_org(e, _filter_org):" in scenes
+    # 调用点用 viewer= 传观察者，个人档只对属主放行；守卫钉住含 viewer 的形态。
+    assert "filter_engines_by_org(_deduped, _filter_org_id, viewer=" in dash
+    assert "if not engine_visible_for_org(e, _filter_org, viewer=" in scenes
     assert '"org_id": normalize_org_id(r[13])' in eng
     assert "COALESCE(org_id,0)" not in eng and "COALESCE(r.org_id,0)" not in eng
     assert "return normalize_org_id(v)" in settings

@@ -11,7 +11,7 @@
 - 凭据是**无状态签名**（base64(payload).hmac），签名验证不落库——任意
   一台主控收到都能验签（修掉旧「预填票据」签在 A 台、申请页打到 B 台即
   失效的问题）；但**单次性作废表是进程级内存**（见下），跨台/跨进程的重
-  放面由 TTL+提交频率闸+审计兜底（审查 F2：如实描述，不写「不进进程内存」）；
+  放面由 TTL+提交频率闸+审计兜底；
 - 提交时（beta_apply_submit）验签 + 核对渠道与账号名一致 → 转发上游并带
   ``verified`` 标记，审核侧可区分已核验/未核验。
 
@@ -50,7 +50,10 @@ def _sign(message: str) -> str:
 def issue_verify_credential(provider: str, external_login: str) -> str:
     """签发一次性短时核验凭据。返回给前端保存，提交时原样带回。"""
     now = time.time()
-    token_id = f"{int(now * 1000)}-{external_login}"
+    # token_id 用随机值：旧的「毫秒-登录名」把第三方 login 明文留在进程
+    # 内存的作废表里，且同毫秒同 login 会撞 id（旧凭据被误判 reused）。
+    import secrets as _secrets
+    token_id = _secrets.token_urlsafe(12)  # 96 bit：TTL 600s 内单点标识足够
     payload = {
         "v": 1,                      # 版本：将来换签名域时递增
         "id": token_id,              # 单次性锚点
@@ -68,8 +71,21 @@ def verify_credential(token: str, provider: str, external_login: str) -> tuple[b
     """验签 + 核对渠道与账号名一致。
 
     返回 ``(ok, reason)``；reason 供日志/指标分类（expired / signature /
-    mismatch / reused），不外泄给前端（统一 400）。
+    mismatch / reused / crypto_unavailable），不外泄给前端（400，密钥
+    缺失时为 503 CRYPTO_UNAVAILABLE）。
     """
+    # 密钥可用性先单独判定：签名依赖 GRAPE_DB_ENCRYPTION_KEY
+    # （kernel.crypto._get_key，密钥缺失抛 RuntimeError）。不能与「token 格式坏」
+    # 一起归 malformed——否则基础设施故障对用户表现为 400「请重新验证」，
+    # 运维在日志里看不到任何线索。reason=crypto_unavailable 由提交端点映射 503
+    # （CRYPTO_UNAVAILABLE，与 beta_apply_email 的既有口径一致）。
+    try:
+        from src.kernel.crypto import _get_key as _ck_key
+        _ck_key()
+    except Exception as e:
+        from src.kernel.config import log as _klog
+        _klog.error("beta-apply verify: crypto key unavailable: %s", e)
+        return False, "crypto_unavailable"
     try:
         body, sig = str(token or "").rsplit(".", 1)
         expect = _sign(body)

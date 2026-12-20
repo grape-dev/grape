@@ -82,6 +82,19 @@ FAILURE_LAYER_RECOVERY: dict[str, str] = {
         "request-id 可用于向 GitCode 核对鉴权记录"),
 }
 
+#: `token_resolve` 层按**凭据来源**分流的恢复指引（Issue #7347）。
+#: chat 会话（以及 USER_SCOPE / 接管分支）用的是**用户本人**凭据：上游 403 说明本人账号
+#: 对该仓无权限，处置是补本人账号的成员/读权限或换绑有权限的本人账号。套用上面的仓库
+#: 凭据文案会让人去仓库设置找「bot token」这个与本次失败无关的配置项——用户反馈的误导
+#: 文案即由此而来。只有 ``token_resolve`` 层按来源分流：`vcs_proxy` 是通道层、
+#: `repo_scope` 是作用域层，与凭据属于谁无关。
+TOKEN_RESOLVE_RECOVERY_BY_SOURCE: dict[str, str] = {
+    "user": (
+        "已解析的本人凭据被上游拒绝：请确认你本人的平台账号是该仓库成员且有该仓库读权限，"
+        "或在个人设置重新绑定有权限的本人平台账号后重试；"
+        "request-id 可用于向平台核对鉴权记录"),
+}
+
 
 class CredentialErrorCode(str, Enum):
     """凭据读侧稳定错误码（API detail.error_code 值域）。"""
@@ -301,27 +314,37 @@ def classify_failure_layer(status_code, text: str = "") -> str:
     return CredentialFailureLayer.VCS_PROXY.value
 
 
-def auth_failure_recovery(layer: str, provider_name: str = "") -> str:
-    """失败层 → 可执行恢复指引（未注册层回落解析层文案）。"""
+def auth_failure_recovery(layer: str, provider_name: str = "",
+                          credential_source: str = "") -> str:
+    """失败层 → 可执行恢复指引（未注册层回落解析层文案；token_resolve 按凭据来源分流）。
+
+    ``credential_source`` 只对 ``token_resolve`` 生效：该层是「解析出的凭据被上游拒绝」，
+    处置取决于凭据属于谁（用户本人 / 仓库 bot），见 ``TOKEN_RESOLVE_RECOVERY_BY_SOURCE``。
+    """
+    _layer = str(layer or "")
     guidance = FAILURE_LAYER_RECOVERY.get(
-        str(layer or ""), FAILURE_LAYER_RECOVERY[CredentialFailureLayer.TOKEN_RESOLVE.value])
+        _layer, FAILURE_LAYER_RECOVERY[CredentialFailureLayer.TOKEN_RESOLVE.value])
+    if _layer in ("", CredentialFailureLayer.TOKEN_RESOLVE.value):
+        guidance = TOKEN_RESOLVE_RECOVERY_BY_SOURCE.get(
+            str(credential_source or ""), guidance)
     if provider_name:
         return f"{provider_name}: {guidance}"
     return guidance
 
 
 def auth_failure_fields(status_code, text: str = "", layer: str = "",
-                        provider_name: str = "") -> dict:
+                        provider_name: str = "", credential_source: str = "") -> dict:
     """构造鉴权失败的结构化字段（并入 HTTPException.detail 的纯增量字段）。
 
     返回 ``failure_layer`` / ``failure_category`` / ``recovery``；``layer`` 显式给出时
-    不再按文案推断（作用域拒绝等已知层由调用方直接声明）。
+    不再按文案推断（作用域拒绝等已知层由调用方直接声明）。``credential_source`` 用于
+    恢复指引分流（#7347），缺省空串 = 既有输出逐字不变。
     """
     _layer = str(layer or "") or classify_failure_layer(status_code, text)
     return {
         "failure_layer": _layer,
         "failure_category": FAILURE_CATEGORY_AUTH,
-        "recovery": auth_failure_recovery(_layer, provider_name),
+        "recovery": auth_failure_recovery(_layer, provider_name, credential_source),
     }
 
 
@@ -500,6 +523,7 @@ __all__ = [
     "CREDENTIAL_ERROR_HTTP_STATUS",
     "FAILURE_CATEGORY_AUTH",
     "FAILURE_LAYER_RECOVERY",
+    "TOKEN_RESOLVE_RECOVERY_BY_SOURCE",
     "RepoCredentialRejectedError",
     "as_repo_credential_error",
     "repo_key_label",

@@ -22,6 +22,7 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 # 单一来源：TTL 常量与「秒 / expires_at<=now 即过期」语义由 grant 模块定义（Issue #4430 CS4）
 from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
+from src.kernel.vcs_token_metrics import record_auth_failure_safe
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
 from src.domains.mgmt.user.repo_naming import validate_repo_name
@@ -7142,6 +7143,7 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
                                         auth_type=user.get("auth_type", ""),
                                         agent_type=user.get("agent_type", ""),
                                         reason="bot_token_invalid")
+        record_auth_failure_safe("cli_session", 401)
         raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
             "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
             provider=p, has_bot_token=_has_bot))
@@ -7179,6 +7181,7 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             if _bt_status == _rbs.STATUS_INVALID:
                 log.warning("git_credential_bot_token_invalid", extra={
                     "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+                record_auth_failure_safe("cli_session", 401)
                 raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
                     "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
                     provider=p, has_bot_token=_has_bot))

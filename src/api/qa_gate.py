@@ -23,7 +23,10 @@ from src.kernel.config import log
 from src.kernel.issue_ident import (
     native_issue_number, is_actionable_issue_number,
 )  # Issue #3055
-from src.api.pipeline_constants import QA_VERDICT_INFRA_ERROR  # Issue #6133 单源
+from src.api.pipeline_constants import (
+    QA_VERDICT_INFRA_ERROR,  # Issue #6133 单源
+    QA_VERDICT_PASS_WITH_MUSTFIX,  # Issue #6939 单源
+)
 
 # 失败语义（顺序：显式否定优先于泛化的“失败”）
 _QA_FAIL_TERMS = (
@@ -46,11 +49,16 @@ _QA_NEGATION_RE = re.compile(
     r"(?:无|非|不|未|没有|没|不存在|未见|未发现|无需|不需要|no|not|without|zero|none|(?<![\d.])0(?![\d]))\s*"
     # Issue #5034：复审通过常见写法「无新增阻塞 / 无新增 Critical」——新增修饰词
     # 不得把否定语境截断成裸「阻塞」，否则 verdict 被误判 fail 导致重复派发 coding。
-    r"(?:任何|新增的?|的|个|条|项)?\s*"
+    r"(?:任何|新增的?|的|个|条|项|items?)?\s*"
+    # Issue #7054：否定词与轴名之间允许全角/半角括号包裹（「0 项（Critical/Required）」
+    # 「0 items (Critical/Required)」）。qa 以括号标注轴名时，缺失这层会让括号内的
+    # critical|required 残留为裸词命中失败词，把零项通过结论误判 fail。
+    r"(?:[（(]\s*)?"
     r"(?:(?:阻塞|阻断|冲突|critical|required|必修改|硬违规|失败|不通过|未通过|未达标|不达标|"
     r"问题|缺陷|违规|违反|越界|超出范围|最差|驳回|打回|"
     r"failures?|fails?|issues?|problems?|bugs?|blockers?|blocking|fixes?|"
-    r"整改|需修复|需要修复|待修复|修复)[\s、,，/和及:：]*)+",
+    r"整改|需修复|需要修复|待修复|修复)[\s、,，/和及:：]*)+"
+    r"(?:\s*[）)])?",
     re.IGNORECASE,
 )
 # “critical: none / required: 0 / required fixes: none / blocking issues: none”
@@ -66,6 +74,26 @@ _QA_NEG_TRAILING_RE = re.compile(
     r"|\b(?:no|zero|(?<![\d.])0(?![\d]))\s+(?:\w+\s+){0,3}?(?:failures?|fails?|failed|errors?)\b",
     re.IGNORECASE,
 )
+# 失败词根：违规/缺失/失败等。裸词只有在同句命中 _QA_RESIDUAL_HINT_RE 的残留
+# 指示时才计为未闭环。
+_QA_SIGNAL_ROOTS = (
+    "违规", "缺失", "缺漏", "失败", "失效",
+    "不符合", "不一致", "不通过", "不合格", "不满足",
+)
+# 闭环承接语（"已由 commit … 闭环"）不得跨越失败信号首字符，否则同句残留项
+# 会被吞进闭环判定。字符集派生自同一词表，新增失败词只需改这份常量。
+_QA_FAILURE_SIGNAL_LEADS = "需未待" + "".join(dict.fromkeys(w[0] for w in _QA_SIGNAL_ROOTS))
+# 五源注释：
+#   1. 取值来源：本批新增（Issue #6939/#6909 闭环承接语上限），非既有配置迁移
+#   2. 上游约束：无——本服务自管，不透传上游参数
+#   3. 影响面：闭环承接语（"已由 commit … 闭环"）中 commit subject 等中间文本
+#      的最大匹配字符数；过短→含完整 commit subject 的闭环句被截断漏判 pass
+#   4. 回退路径：无 env 覆盖，改值须发版
+#   5. 定案证据：<undecided: 需要闭环承接语长度分布测量（含 commit subject
+#      字数 P99）来收敛上限（过短→合法闭环被漏判 fail，过长→跨失败信号误吞）>
+#   当前 240 为临时工作值（覆盖 git commit subject 常规上限 72 + 中文描述冗余）。
+_QA_CLOSED_BRIDGE_PAT = (
+    r"由\s*[^。;；，,\n" + _QA_FAILURE_SIGNAL_LEADS + r"]{0,240}?\s*")
 # Issue #2429：量词结构 + 已闭环上下文豁免。"上轮 2 条 Required 均已闭环" /
 # "N 条 Critical 已修复" / "Critical 1 项，Required 2 项，均已在上一轮闭环" 指代
 # 已处理项，英文词不得计入失败词。允许量词在名词前后，并允许闭环短语共享。
@@ -91,13 +119,31 @@ _QA_CLOSED_CTX_RE = re.compile(
 )
 # Issue #2429：闭环词在名词之前（"已修复 2 条 Critical"）同样属已处理项豁免。
 _QA_CLOSED_LEAD_RE = re.compile(
-    r"(?:均已|均已经|已经|已)\s*(?:全部)?\s*(?:闭环|修复|处理|解决|关闭|完成|闭合)"
+    r"(?:均已|均已经|已经|已)\s*(?:全部)?\s*"
+    # Issue #6939：闭环数量前同样可经 commit/PR 交接（"已由 commit … 修复 N 项 Required"），
+    # 与 _QA_CLOSED_VERB_RE 同构内嵌 bridge pattern，否则剥离阶段漏掉 commit 交接形态。
+    r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
+    r"(?:闭环|修复|处理|解决|关闭|完成|闭合)"
     r"(?![^\S\n]*(?:中|之中|阶段|stage|ing\b))\s*"
     r"(?:\d+|若干|[Nn]|几)?\s*(?:条|项|个)?\s*"
     r"(?:\b(?:critical|required)\b|必修改)"
     r"(?:\s*(?:问题|项|缺陷|items?|issues?|fix(?:es)?))*",
     re.IGNORECASE,
 )
+# 被修对象的描述性失败字面（「解析失败文案」「失败原因」「失败日志」「error message」）
+# 描述的是缺陷本身，不是本轮质量结论；失败语义判定前整体剔除，真实失败词仍由后续
+# 规则拦截。名词表覆盖缺陷产物的常见形态（文案/提示/原因/日志/截图等），并单列英文
+# 「failure/error + message/log」形态，避免裸子串「失败/error」把描述句判成质量失败。
+_QA_DESCRIPTIVE_FAIL_RE = re.compile(
+    r"(?:失败|错误|报错|异常)\s*(?:的\s*)?"
+    r"(?:文案|提示|信息|描述|字样|措辞|原文|原因|日志|截图|记录|现象|消息|报文|"
+    r"输出|文本|代码|内容|列表|报告)")
+_QA_DESCRIPTIVE_FAIL_EN_RE = re.compile(
+    r"\b(?:fail(?:ed|s|ures?)?|errors?)\s+"
+    r"(?:messages?|logs?|output|text|prompt|reports?|screenshots?|records?|notes?)\b",
+    re.IGNORECASE)
+# 汇总项「最差：/违反：」标签：当该段确有描述性缺陷字面时，标签本身不构成硬失败。
+_QA_SUMMARY_LABEL_RE = re.compile(r"(?:最差|硬违规|违反|越界)\s*[:：]\s*")
 # Issue #2429：显式“不存在未闭环项”是双重否定（无 + 未修复），须先剔除再做
 # 未闭环判定，否则“无未处理项，结论通过”会被误判 fail。
 _QA_NEGATED_UNRESOLVED_RE = re.compile(
@@ -114,12 +160,27 @@ _QA_NEGATED_UNRESOLVED_RE = re.compile(
     r"(?:修复|闭环|闭合|处理|解决|关闭|完成)",
     re.IGNORECASE,
 )
+# Issue #6939：失败信号词表的唯一来源。反向未闭环结构、同义残留信号、
+# 闭环承接语的停接字符与否定剔除都从这组常量派生，不各自维护子集。
+_QA_CLOSED_FAMILY = r"(?:修复|闭环|闭合|处理|解决|关闭|完成)"
+_QA_PENDING_VERBS = r"(?:修复|修改|处理|整改|完善|解决|确认|调整)"
+# 显式「尚未/未/没有 + 恢复族」反向结构（未修复/未闭环/未处理…）。
+_QA_UNRESOLVED_CORE_PAT = (
+    r"(?:尚未|未|没有|没)\s*(?:被|全部|完全|能)?\s*" + _QA_CLOSED_FAMILY)
+# 同义残留信号：需/待 接恢复族动词，或失败词根。需/待 本身即残留语义。
+_QA_SYNONYM_SIGNAL_PAT = (
+    r"(?<!无)(?<!不)需(?:要)?\s*" + _QA_PENDING_VERBS +
+    r"|待\s*(?:" + _QA_PENDING_VERBS + r"|办)" +
+    r"|(?<!无)(?:" + "|".join(_QA_SIGNAL_ROOTS) + r")"
+)
+# 残留指示：裸失败词（违规/缺失/失败…）只有在同句出现这些词时才代表仍有
+# 未闭环项；描述性提及（“违规样本会红”）不得命中，避免干净 pass 被判 fail
+# （Issue #2429 回归）。需/待 自含残留语义，故一并列入。
+_QA_RESIDUAL_HINT_RE = re.compile(r"(?:仍|尚|剩余|尚未|未|没有|没|存在|待|需)")
+
 # Issue #2429：反向未闭环结构必须优先判 fail（未修复/未闭环/未处理…），
 # 不能被上下文豁免或否定剔除吞掉。
-_QA_UNRESOLVED_RE = re.compile(
-    r"(?:尚未|未|没有|没)\s*(?:被|全部|完全|能)?\s*"
-    r"(?:修复|闭环|闭合|处理|解决|关闭|完成)",
-)
+_QA_UNRESOLVED_RE = re.compile(_QA_UNRESOLVED_CORE_PAT)
 # Issue #2429：显式“不存在失败项”也属通过语义（无 Critical/Required、
 # no blocking issues、0 failures），在失败语义之后放行。数字 0 需词边界，
 # 避免“20 failures”里的 0 被当成“0 failures”放行。
@@ -163,12 +224,29 @@ _QA_ITEM_QTY_RE = re.compile(
 _QA_CLOSED_VERB_RE = re.compile(
     r"(?:均已|均已经|已经|已)\s*(?:全部)?\s*"
     r"(?:(?:在|于)\s*(?:上一轮|上轮|此前|之前|本轮|历史)?)?\s*"
+    # Issue #6939：闭环可经 commit/PR 交接完成（"已由 commit abc 闭环"），
+    # 中间承接语不得截断闭环判定，遇失败信号即止（字符集见 _QA_CLOSED_BRIDGE_PAT）。
+    r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
     r"(?:全部)?\s*(?:闭环|修复|处理|解决|关闭|完成|闭合)")
 _QA_FIXED_QTY_RE = re.compile(
-    r"(?:已|均已|已经)\s*(?:全部)?\s*(?:闭环|修复|处理|解决|关闭|完成|闭合)\s*(?:了)?\s*"
+    r"(?:已|均已|已经)\s*(?:全部)?\s*"
+    # Issue #6939：闭环数量同样可经 commit 交接（"已由 commit … 修复 N 项"）。
+    r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
+    r"(?:闭环|修复|处理|解决|关闭|完成|闭合)\s*(?:了)?\s*"
     r"(\d+)\s*(?:条|项|个)")
 _QA_IN_PROGRESS_TAIL_RE = re.compile(r"(?:中|之中|阶段|stage|ing\b)")
 _QA_PARTIAL_SCOPE_RE = re.compile(r"(?:只有|仅有|仅|部分|其余|前者|后者|其中)")
+# Issue #6939：闭环承接语把需/待/违/缺/失/不 声明为失败信号停接符——同句出现这些
+# 信号即说明仍有残留项（剩余 1 项待处理 / 仍需修改 / 待修复 / 存在缺失），commit
+# 交接的闭环不得吞掉它们。需/待 须接闭环族动词，避免普通“需”“待”误报。
+_QA_UNRESOLVED_SIGNAL_RE = re.compile("(?:" + _QA_SYNONYM_SIGNAL_PAT + ")")
+# 同句失败信号的否定形态（无待处理 / 未发现失败 / 不存在缺失）不算残留。
+# 否定前缀后接失败词根（待/需/违规/缺失…），与同义词表共享 _QA_SIGNAL_ROOTS。
+_QA_NEGATED_SIGNAL_RE = re.compile(
+    r"(?:无|没有|没|不存在|未见|未发现|未出现)"
+    r"\s*(?:任何|的|个|条|项|处)?\s*"
+    r"(?:待|需|" + "|".join(_QA_SIGNAL_ROOTS) + r")"
+)
 
 
 def _qa_unresolved_items(blob: str) -> int:
@@ -192,16 +270,48 @@ def _qa_unresolved_items(blob: str) -> int:
         _fixed = sum(int(_x) for _x in _QA_FIXED_QTY_RE.findall(_sent))
         if _fixed and _fixed < _total:
             _unresolved += _total - _fixed
+            continue
+        # 闭环动词与残留信号同处一句时，闭环只覆盖它自己交接的项，不能据此
+        # 吞掉同句残留项；有按数量对账（_fixed）时以差额为准。无对账时：
+        #   显式「未+恢复族」直接算残留；
+        #   裸失败词（违规/缺失/失败…）须同句另有残留指示（仍/尚/剩余/未/待…），
+        #   描述性提及（“违规样本会红”）不计，避免干净 pass 被判 fail（#2429）。
+        _signal_sent = _QA_NEGATED_SIGNAL_RE.sub("", _sent)
+        if not _fixed and (
+                _QA_UNRESOLVED_RE.search(
+                    _QA_NEGATED_UNRESOLVED_RE.sub("", _sent))
+                or (_QA_UNRESOLVED_SIGNAL_RE.search(_signal_sent)
+                    and _QA_RESIDUAL_HINT_RE.search(_signal_sent))):
+            _unresolved += _total
     return _unresolved
 
 
-def count_unresolved_required(text: str) -> int:
-    """结论文本中仍未闭环的 Critical/Required 项数（0 = 无残留项）。
+# Issue #6939 / #6909：未闭环必修计数的唯一公开入口。写入侧（verdict 归一化）与
+# 读侧（派发门禁）共用同一计数实现，不另立平行计数。
+def count_unresolved_required(blob: str) -> int:
+    """结论正文中仍未闭环的 Critical/must-fix 项数（0 = 干净 pass）。"""
+    return _qa_unresolved_items(blob)
 
-    供派发守卫判定「新结论是否携带新 Required」（Issue #6909）；与
-    ``_classify_qa_text`` 规则 4c 共用同一计数口径，不另起文本匹配。
-    """
-    return _qa_unresolved_items(text or "")
+
+# QA B2（Issue #6583）：必修清单摘要截断长度——当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6939/#6909 派发门禁必修清单摘要），非既有配置迁移
+#   2. 上游约束：无——本服务自管，不透传上游参数
+#   3. 影响面：派发门禁上下文中必修清单摘要的最大字符数（超长截断+省略号）
+#   4. 回退路径：函数参数 max_len 可覆盖（默认 300）
+#   5. 定案证据：<undecided: 需要 QA 结论含未闭环 Critical/Required 项数与句长
+#      分布实测来收敛截断长度（过短→摘要截断丢关键必修项，过长→派发上下文膨胀）>
+def summarize_unresolved_required(blob: str, max_len: int = 300) -> str:
+    """抽取含未闭环 Critical/Required 的句子，供派发上下文引用必修清单。"""
+    _parts = []
+    for _sent in re.split(r"[。;；\n]", blob or ""):
+        _sent = _sent.strip()
+        if _sent and _qa_unresolved_items(_sent) > 0:
+            _parts.append(_sent)
+    _summary = "；".join(_parts)
+    if len(_summary) > max_len:
+        _summary = _summary[:max_len].rstrip() + "…"
+    return _summary
 
 # 英文失败/通过按词边界识别（避免 "ok" 命中 "broken"、"fail" 命中 "failsafe" 之类子串误判）
 _QA_FAIL_EN_RE = re.compile(
@@ -261,6 +371,18 @@ _QA_SUMMARY_COUNT_RE = re.compile(
     r"|[1-9]\d*\s*(?:项|个|条)\s*(?:需|需要|待)\s*修复",
     re.IGNORECASE,
 )
+# 「发现问题 0 项（Critical/Required）」「0 items (Critical/Required)」
+# 这类把轴名放进全角/半角括号的计数形态：轴标签落在数字之后，只按轴名前缀识别
+# 不到，括号内的 critical|required 会残留为裸词误判 fail。括号内只允许轴名与列表
+# 连接符，避免把普通说明括号当成项数汇总。
+_QA_BRACKET_COUNT_RE = re.compile(
+    r"(?<![#A-Za-z0-9_])(?P<n>\d+)\s*(?:项|个|条|items?)\s*[（(]\s*"
+    r"(?:critical|required|blockers?|major|minor|optional|"
+    r"阻塞|阻断|必修|必改|违规|缺陷)"
+    r"(?:\s*[/、,，&和及]\s*(?:critical|required|blockers?|major|minor|optional|"
+    r"阻塞|阻断|必修|必改|违规|缺陷))*\s*[）)]",
+    re.IGNORECASE,
+)
 # 汇总中的硬失败语义（出现即按未通过处理，显式“结论：通过”也不能覆盖）。
 _QA_SUMMARY_HARD_RE = re.compile(
     r"需修复|需要修复|待修复|硬违规|违反|越界|超出范围|最差|"
@@ -270,6 +392,8 @@ _QA_SUMMARY_HARD_RE = re.compile(
 # 仅属建议/低判断项的汇总项：项数 > 0 也不应视为失败（需结合显式通过结论）。
 _QA_SUMMARY_SUGGEST_RE = re.compile(
     r"建议|判断项|可选|优化|低\s*[:：]|低\s*(?:严重|风险|优先)"
+    r"|optional|minor|suggestion",
+    re.IGNORECASE,
 )
 # 显式通过结论：用于放行“仅含建议/低判断项”的项数汇总。
 _QA_EXPLICIT_PASS_RE = re.compile(
@@ -280,6 +404,30 @@ _QA_EXPLICIT_PASS_RE = re.compile(
 _QA_SUMMARY_FIX_RE = re.compile(
     r"[1-9]\d*\s*(?:项|个|条)\s*(?:需|需要|待)\s*修复"
 )
+# 残号轴名正项计数（N>0）：残段中出现的定量正项即代表未通过，否定剔除不得吞掉。
+_QA_RESIDUAL_POSITIVE_RE = re.compile(
+    r"(?:需|需要|待)\s*修复\s*[1-9]\d*\s*(?:项|个|条)"
+    r"|[1-9]\d*\s*(?:项|个|条)\s*(?:需|需要|待)\s*修复"
+    r"|[1-9]\d*\s*(?:项|个|条|items?)\s*[（(]\s*"
+    r"(?:critical|required|blockers?|major|minor|"
+    r"阻塞|阻断|必修|必改|违规|缺陷)"
+    # Issue #6692 复审：英文 remaining 语序同样属定量残项，否定剔除前须判 fail。
+    r"|\b(?:remaining|left)\b\s*[1-9]\d*\s*(?:fix(?:es)?|items?|issues?)"
+    r"|\b[1-9]\d*\s+(?:fix(?:es)?|items?|issues?)\s+(?:remaining|left)\b"
+    r"|\b[1-9]\d*\s+(?:remaining|left)\s+(?:fix(?:es)?|items?|issues?)\b",
+    re.IGNORECASE,
+)
+# 零项计数段后紧跟的修复谓语（「0 项需修复」）：N=0 时该动词属零残留语义，
+# 须随零项段一并剔除，否则残段落 `_QA_SUMMARY_HARD_RE` 把真通过判成 fail。
+_QA_ZERO_FIX_TAIL_RE = re.compile(r"\s*(?:需|需要|待)\s*修复")
+# 零项修复谓语后紧跟的正项计数（N≥1）：谓语属正项锚点，不得随零项段剔除。
+_QA_POSITIVE_COUNT_FOLLOW_RE = re.compile(
+    r"[\s：:]*[1-9]\d*\s*(?:项|个|条|items?|issues?|fix(?:es)?)"
+    r"|\s*(?:remaining|left)\s+[1-9]\d*\s*(?:fix(?:es)?|items?|issues?)",
+    re.IGNORECASE,
+)
+# 子句分隔符：否定剔除按子句边界，避免「无违规，需修复」跨逗号连吃后句正项。
+_QA_CLAUSE_SEP_RE = re.compile(r"([，,；;。.\n])")
 # 汇总语义里的失败信号（在剔除否定语境后判定，避免“无违反/无需修复”误判）。
 _QA_SUMMARY_KEYWORD_RE = re.compile(
     r"最差|违反|越界|超出范围|需修复|需要修复|待修复|未达(?!标)"
@@ -518,11 +666,35 @@ def latest_qa_event(repo_key: str, issue_number) -> dict | None:
         return None
 
 
-def _qa_fail_by_terms(text: str) -> bool:
-    return (any(_t in text for _t in _QA_FAIL_TERMS)
-            or any(_w in text for _w in _QA_FAIL_WORDS)
-            or bool(_QA_FAIL_EN_WORD_RE.search(text))
-            or bool(_QA_FAIL_EN_RE.search(text)))
+def _qa_strip_descriptive(text: str) -> str:
+    """剔除描述性失败字面（被修对象的缺陷名），供全部失败语义规则统一前置。"""
+    text = _QA_DESCRIPTIVE_FAIL_RE.sub("", text)
+    return _QA_DESCRIPTIVE_FAIL_EN_RE.sub("", text)
+
+
+def _qa_regex_hits(pattern, text: str) -> list[str]:
+    """列出某失败规则在 text 中实际命中的片段（去重保序），供门禁回执定位。"""
+    return list(dict.fromkeys(
+        _m.group(0).strip() for _m in pattern.finditer(text) if _m.group(0).strip()))
+
+
+def _qa_fail_hits(text: str) -> list[str]:
+    """列出 text 中命中的失败词（去重保序），供门禁回执定位失败原因。"""
+    _hits: list[str] = []
+    _hits.extend(_t for _t in _QA_FAIL_TERMS if _t in text)
+    _hits.extend(_w for _w in _QA_FAIL_WORDS if _w in text)
+    _hits.extend(_m.group(0).lower() for _m in _QA_FAIL_EN_WORD_RE.finditer(text))
+    _hits.extend(_m.group(0).lower() for _m in _QA_FAIL_EN_RE.finditer(text))
+    return list(dict.fromkeys(_hits))
+
+
+def _qa_status_fail_hits(status: str, text: str) -> list[str]:
+    """终态失败的命中明细：优先取文本失败词，文本无词时回落到状态本身。
+
+    终态 failed/cancelled 由事件状态直接判 fail，不依赖结论文本；但门禁 409
+    回执要求 ``hit_terms`` 非空以定位失败原因（Issue #6926 验收）。
+    """
+    return _qa_fail_hits(_qa_strip_descriptive(text or "")) or [status]
 
 
 def _qa_pass_by_terms(text: str) -> bool:
@@ -530,54 +702,258 @@ def _qa_pass_by_terms(text: str) -> bool:
             or bool(_QA_PASS_EN_RE.search(text)))
 
 
-def _qa_summary_verdict(blob: str) -> str | None:
-    """项数汇总判定：区分硬失败项与建议/低判断项。
+def _qa_real_fail_hits(text: str) -> list[str]:
+    """剔除描述性字面后仍存在的真实失败命中：失败词 / 未达标 / 部分通过。
+
+    描述性缺陷字面（「解析失败文案」）只描述被修对象，其豁免不得掩盖同段残留的
+    真实失败（「驳回」「通过率未达 100%」「部分用例通过」）（Issue #6926）。
+    """
+    _hits = _qa_fail_hits(text)
+    _hits.extend(_qa_regex_hits(_QA_UNMET_STANDARD_RE, text))
+    _hits.extend(_qa_regex_hits(_QA_PARTIAL_PASS_RE, text))
+    return list(dict.fromkeys(_hits))
+
+
+def _qa_summary_segment_hits(seg: str, count_text: str) -> list[str]:
+    """汇总段失败命中：硬失败/需修复词，段内无词时回落项数原文。"""
+    _out = (_qa_regex_hits(_QA_SUMMARY_HARD_RE, seg)
+            + _qa_regex_hits(_QA_SUMMARY_FIX_RE, seg))
+    return _out or ([count_text] if count_text else [])
+
+
+def _qa_negation_strip_by_clause(text: str) -> str:
+    """按子句边界剔除否定语境，避免跨子句连吃后句定量正项。
+
+    ``_QA_NEGATION_RE`` 的 ``[\\s、,，/和及:：]*`` 分隔符允许跨逗号连吃多个
+    失败词，把「无违规，需修复」整体吞掉。本函数按子句分隔符拆分，逐子句
+    剔除否定语境后重组，使「无违规」只吃本子句、不连吃后句「需修复」。
+    """
+    _parts = _QA_CLAUSE_SEP_RE.split(text)
+    _out: list[str] = []
+    for _i, _p in enumerate(_parts):
+        if _i % 2 == 0:
+            _out.append(_QA_NEGATION_RE.sub("", _p))
+        else:
+            _out.append(_p)
+    return "".join(_out)
+
+
+def _qa_zero_count_residual_verdict(blob: str, zero_spans: list[tuple[int, int]]
+                                    ) -> tuple[str, list[str]]:
+    """显式零项声明之后判定残留串是否仍有失败语义。
+
+    轴名前缀「Spec 0 项」与括号「0 项（Critical）」可命中同一段且区间重叠；剔除前
+    须合并为并集，否则按原始索引在已删改串上逐段剔除会错位，把段外尾随的失败语
+    一并截掉。剔除零项段后仍命中失败词或硬失败语义 → ``fail``，否则 ``pass``。
+    """
+    _merged: list[tuple[int, int]] = []
+    for _s, _e in sorted(zero_spans):
+        if _merged and _s <= _merged[-1][1]:
+            _merged[-1] = (_merged[-1][0], max(_merged[-1][1], _e))
+        else:
+            _merged.append((_s, _e))
+    _rest = blob
+    for _s, _e in reversed(_merged):
+        _rest = _rest[:_s] + _rest[_e:]
+    # C1 fix: 拋段先判定量正项（N>0 即 fail），再跑否定剔除。
+    # 「0 项（Critical），无违规，需修复 1 项」剔除零项段后残留
+    # 「，无违规，需修复 1 项」——否定剔除会跨逗号连吃「需修复」吞掉正项。
+    _pos_hits = _qa_regex_hits(_QA_RESIDUAL_POSITIVE_RE, _rest)
+    if _pos_hits:
+        return "fail", _pos_hits
+    # R2 fix: 反向未闭环（未修复/未闭环/修复未完成）在零项残段同样不得被零项
+    # 放行短路，且必须先于否定剔除判定——后者会把「未修复」当成否定语境剔除。
+    # 先剔除「无未修复」这类双重否定（0 项未修复属零残留），再命中即 fail。
+    _unresolved_rest = _QA_NEGATED_UNRESOLVED_RE.sub("", _rest)
+    _unresolved_hits = _qa_regex_hits(_QA_UNRESOLVED_RE, _unresolved_rest)
+    if _unresolved_hits:
+        return "fail", _unresolved_hits
+    # 否定剔除按子句边界：逐子句剔除否定语境，避免跨逗号连吃后句定量正项。
+    _rest = _qa_negation_strip_by_clause(_rest)
+    # 剔除后置/前置定量否定（「需修复 0 项」「0 项未修复」），否则零项声明后的
+    # 清零修复语义会被当成硬失败（#6692 复审）。
+    _rest, _ = _normalize_qa_text(_rest)
+    # 剔除描述性失败字面（被修对象缺陷名），避免「解析失败文案」的「失败」
+    # 被误读为真实失败命中（Issue #6926 描述性豁免同口径）。
+    _rest = _qa_strip_descriptive(_rest)
+    # 剔除汇总标签（最差：/硬违规：等），标签不单独构成硬失败（同主循环口径）。
+    _rest = _QA_SUMMARY_LABEL_RE.sub("", _rest)
+    _rest_hits = _qa_real_fail_hits(_rest)
+    if not _rest_hits:
+        _rest_hits = _qa_regex_hits(_QA_SUMMARY_HARD_RE, _rest)
+    if not _rest_hits:
+        return "pass", []
+    return "fail", _rest_hits
+
+
+def _qa_summary_verdict(blob: str) -> tuple[str | None, list[str]]:
+    """项数汇总判定：区分硬失败项、描述性缺陷与建议/低判断项。
 
     - 任一轴存在硬失败项（需修复/违反/最差/阻塞/失败等）→ ``fail``；
+    - 描述性失败字面（「解析失败文案」「失败原因」）只描述被修对象，且段内无其它
+      硬失败词、同段或用例给出通过语义时，不计为本轮质量失败项（Issue #6926）；
     - 正项数未标注为建议/低判断项 → ``fail``（对齐历史“N 项即未通过”语义）；
     - 全部正项数均为建议/低判断项且含显式通过结论 → ``pass``；
+    - 显式零项（含括号轴名的「0 项（Critical/Required）」）→ ``pass``；
     - 无正项数 / 无汇总标签 → ``None``（交由后续规则判定）。
+    返回 ``(verdict, hit_terms)``；``hit_terms`` 在 ``fail`` 时给出定位片段。
     """
-    _matches = list(_QA_SUMMARY_COUNT_RE.finditer(blob))
+    # 把「N 项（A/B）」与既有「Spec N 项」汇总按出现位置统一排序，
+    # 组内沿用同一套正项/建议项判定。
+    _events: list[tuple[int, int, int | None]] = []
+    for _m in _QA_SUMMARY_COUNT_RE.finditer(blob):
+        _events.append((_m.start(), _m.end(),
+                        int(_m.group(1)) if _m.group(1) is not None else None))
+    for _m in _QA_BRACKET_COUNT_RE.finditer(blob):
+        _events.append((_m.start(), _m.end(), int(_m.group("n"))))
+    _events.sort(key=lambda _e: _e[0])
     _has_positive = False
-    _suggestion_only = False
-    for _i, _m in enumerate(_matches):
-        if _m.group(1) is None:
-            # 无轴标签的“N 项需修复”汇总是明确失败项。
-            return "fail"
-        _count = int(_m.group(1))
+    _suggestion_only = False      # 建议/低判断项
+    _descriptive_exempt = False   # 描述性缺陷豁免（#6926）
+    _zero_spans: list[tuple[int, int]] = []
+
+    # 描述性缺陷的通过语义按整段口径判定（通过结论可能落在汇总行之后），
+    # 先剔除否定式通过，避免「未通过」被读成通过。
+    _pass_scoped = _QA_NEG_PASS_RE.sub("", _qa_strip_descriptive(blob))
+    for _i, (_start, _end, _count) in enumerate(_events):
+        _count_text = blob[_start:_end].strip()
+        if _count is None:
+            # 无轴标签的"N 项需修复"汇总是明确失败项。
+            return "fail", _qa_summary_segment_hits(blob, _count_text)
         if _count <= 0:
+            # 「0 项需修复」的修复谓语随零项段一并剔除，只对紧邻计数段的谓语生效，
+            # 分号/逗号后的「需修复 N 项」仍按定量残项判 fail（边界见模块常量）。
+            _tail = _QA_ZERO_FIX_TAIL_RE.match(blob, _end)
+            if _tail and not _QA_POSITIVE_COUNT_FOLLOW_RE.match(blob, _tail.end()):
+                _end = _tail.end()
+            _zero_spans.append((_start, _end))
             continue
-        _end = _matches[_i + 1].start() if _i + 1 < len(_matches) else len(blob)
-        _seg = blob[_m.end():_end]
-        if _QA_SUMMARY_HARD_RE.search(_seg):
-            return "fail"
+        _next = _events[_i + 1][0] if _i + 1 < len(_events) else len(blob)
+        _seg = blob[_end:_next]
+        _seg_wo_desc = _qa_strip_descriptive(_seg)
+        _has_desc = _seg_wo_desc != _seg
+        if _has_desc:
+            # 段内确有描述性缺陷字面时，「最差：」标签不单独构成硬失败。
+            _seg_wo_desc = _QA_SUMMARY_LABEL_RE.sub("", _seg_wo_desc)
+        if _QA_SUMMARY_HARD_RE.search(_seg_wo_desc):
+            return "fail", _qa_summary_segment_hits(_seg_wo_desc, _count_text)
+        # 剔除描述性字面后仍残留的真实失败（驳回/通过率未达/部分通过）逐段判 fail，
+        # 描述性豁免只覆盖本段缺陷名，不能放行本段或其它段的真实失败项（Issue #6926）。
+        _seg_real_fail = _qa_real_fail_hits(_seg_wo_desc)
+        if _seg_real_fail:
+            return "fail", _seg_real_fail
         _has_positive = True
-        if not _QA_SUMMARY_SUGGEST_RE.search(_seg):
-            # 未标注为建议/低判断项的正项数 → 视为失败项
-            return "fail"
-        _suggestion_only = True
+        if _QA_SUMMARY_SUGGEST_RE.search(_seg) or _QA_SUMMARY_SUGGEST_RE.search(_count_text):
+            _suggestion_only = True
+            continue
+        # 描述性缺陷（段内仅此失败字面且未标硬失败）且有通过语义 → 非质量失败项。
+        if _has_desc and _qa_pass_by_terms(_pass_scoped):
+            _descriptive_exempt = True
+            continue
+        # 未标注为建议/低判断项的正项数 → 视为失败项
+        return "fail", _qa_summary_segment_hits(_seg_wo_desc, _count_text)
     if not _has_positive:
-        return "fail" if _QA_SUMMARY_FIX_RE.search(blob) else None
-    # 全部正项数均为建议/低判断项：仅显式通过结论时才放行。
-    if _suggestion_only and _QA_EXPLICIT_PASS_RE.search(blob):
-        return "pass"
+        if _QA_SUMMARY_FIX_RE.search(blob):
+            return "fail", _qa_summary_segment_hits(blob, "")
+        # 显式零项即无失败项；剔除零项计数段后仍有失败语义（「0 项（Critical），
+        # 但测试失败」）时判 fail，不能吞成通过。
+        if _zero_spans:
+            return _qa_zero_count_residual_verdict(blob, _zero_spans)
+        return None, []
+    # R1 fix: 正项路径也走零项复核——逐零项区间独立复核，不能因有正项就跳过。
+    if _zero_spans:
+        _zv, _zh = _qa_zero_count_residual_verdict(blob, _zero_spans)
+        if _zv == "fail":
+            return "fail", _zh
+    # 全部正项数均为建议/低判断项或描述性豁免时，收尾放行由独立函数判定。
+    return _qa_suggestion_only_verdict(blob, _pass_scoped,
+                                       _suggestion_only, _descriptive_exempt)
+
+
+def _qa_suggestion_only_verdict(blob: str, pass_scoped: str,
+                                suggestion_only: bool,
+                                descriptive_exempt: bool
+                                ) -> tuple[str | None, list[str]]:
+    """建议/低判断项收尾放行判定。
+
+    建议/低判断项仅显式通过结论（``_QA_EXPLICIT_PASS_RE`` 命中）才放行；泛化
+    「通过」子串（如「通过率不足 100%」「部分用例通过」）不得被
+    ``_qa_pass_by_terms`` 读成通过——这些形态含未达成事实，须交由后续规则
+    （``_QA_UNMET_STANDARD_RE`` / ``_QA_PARTIAL_PASS_RE``）判 fail。
+    描述性缺陷豁免仍按 ``_qa_pass_by_terms`` 放行，但仅当无建议/低判断项时，
+    否则描述性段的豁免会放行另一段的建议项失败。
+    """
+    # 建议/低判断项：仅显式通过结论才放行，优先于描述性豁免，避免一个描述性段
+    # 把另一段建议项的未达标一并放行。
+    if suggestion_only and _QA_EXPLICIT_PASS_RE.search(blob):
+        return "pass", []
+    # 描述性缺陷豁免：无建议项且有通过语义即放行。
+    if descriptive_exempt and not suggestion_only and _qa_pass_by_terms(pass_scoped):
+        return "pass", []
+    return None, []
+
+
+def _normalize_qa_text(blob: str) -> tuple[str, bool]:
+    """分类前归一化 QA 文本，返回 ``(归一化文本, 是否剔除过后置定量否定)``。"""
+    # 规则 2：失败率/失败数为 0 表示全量通过。
+    _normalized = _QA_ZERO_FAIL_RATE_RE.sub("通过", blob)
+    # 规则 3：先剔除后置定量否定，否则"未通过 0 项"会被否定式通过误判。
+    _before_trailing = _normalized
+    _normalized = _QA_NEG_TRAILING_RE.sub("", _normalized)
+    _normalized = _QA_NEG_CN_TRAILING_RE.sub("", _normalized)
+    # QA 第 2 轮：前置定量否定（"0 项未修复"）与后置式同口径剔除。
+    _normalized = _QA_NEG_CN_LEADING_RE.sub("", _normalized)
+    return _normalized, _normalized != _before_trailing
+
+
+def _check_early_fail_rules(normalized: str, stripped_blob: str) -> tuple[str, list[str]] | None:
+    """否定式通过 / 未达标 / 部分通过 / 未闭环 → fail。
+
+    命中提前返回 ``(verdict, hits)``，未命中返回 ``None`` 交后续规则继续判定。
+    """
+    # 规则 4：否定式通过/未达标/部分通过优先于泛化的"通过"词。
+    if _QA_NEG_PASS_RE.search(normalized):
+        return "fail", _qa_regex_hits(_QA_NEG_PASS_RE, normalized)
+    if _QA_UNMET_STANDARD_RE.search(normalized):
+        return "fail", _qa_regex_hits(_QA_UNMET_STANDARD_RE, normalized)
+    if _QA_PARTIAL_PASS_RE.search(normalized):
+        return "fail", _qa_regex_hits(_QA_PARTIAL_PASS_RE, normalized)
+    # 规则 4b：先在剔除"无/没有 + 未修复/未闭环"双重否定后判定。
+    _unresolved_text = _QA_NEGATED_UNRESOLVED_RE.sub("", normalized)
+    if _QA_UNRESOLVED_RE.search(_unresolved_text):
+        return "fail", _qa_regex_hits(_QA_UNRESOLVED_RE, _unresolved_text)
+    # 规则 4c：闭环豁免按项数对账——句内仍有未闭环的 Critical/Required 项即 fail。
+    if _qa_unresolved_items(stripped_blob) > 0:
+        return "fail", ["未闭环"]
     return None
 
 
-def _classify_qa_text(blob: str) -> str:
-    """结论文本的有序规则判定。
+def _strip_closed_and_negation(normalized: str) -> tuple[str, bool]:
+    """剔除已闭环上下文与否定语境，返回 ``(处理后文本, 是否有已闭环上下文)``。"""
+    _closed_context = bool(_QA_CLOSED_CTX_RE.search(normalized)
+                           or _QA_CLOSED_LEAD_RE.search(normalized))
+    _normalized = _QA_CLOSED_CTX_RE.sub("", normalized)
+    _normalized = _QA_CLOSED_LEAD_RE.sub("", _normalized)
+    _normalized = _QA_NEGATION_RE.sub("", _normalized)
+    return _normalized, _closed_context
 
-    规则表按顺序命中即返回，显式表达优先级（复审：避免多组正则隐式依赖命中顺序）：
-    1. 项数汇总（Standards/Spec N 项 / N 项需修复）→ 硬失败项 fail；仅建议/低判断项
-       且显式“结论：通过”→ pass；
+
+def _classify_qa_text_detail(blob: str) -> tuple[str, list[str]]:
+    """结论文本的有序规则判定，返回 ``(verdict, hit_terms)``。
+
+    ``hit_terms`` 随任一失败规则的实际命中片段一并给出，供门禁回执定位失败词；
+    通过/不可判定路径为空列表。规则顺序（避免多组正则隐式依赖命中顺序）：
+    1. 项数汇总（Standards/Spec N 项 / N 项需修复）→ 硬失败项 fail；描述性缺陷与
+       建议/低判断项且显式“结论：通过”→ pass；
     2. 零失败率归一为“通过”（失败率为 0）；
     3. 剔除后置定量否定（0 tests failed / 未通过项 0）；
     4. 否定式通过 / 未达标 / 部分通过 / 反向未闭环 → fail；
-    5. 剔除“量词 + 已闭环”上下文与否定语境（无违反 / 无阻塞 / no failures）；
+    5. 剔除“量词 + 已闭环”上下文与否定语境 → 失败/通过判定；
     6. 汇总失败词 → fail；
     7. 失败语义 → fail，其次显式无失败/通过语义 → pass；
     8. 不可判定 → unknown（fail-open）。
+    描述性失败字面在规则 1 内由 ``_qa_summary_verdict`` 逐段剔除，规则 2 起对整段
+    前置剔除（``_qa_strip_descriptive``），不再单独作用于规则 5。
     """
     # Issue #5334：全角数字统一半角，确保「０ Required / 必修改：０项」与半角同口径。
     blob = (blob or "").translate(_FULLWIDTH_DIGIT_MAP)
@@ -590,58 +966,41 @@ def _classify_qa_text(blob: str) -> str:
 
         if is_format_only_review(blob):
             log.info("qa gate: format-only Required downgraded to Consider")
-            return "pass"
+            return "pass", []
     except Exception as _fmt_e:  # noqa: BLE001 - 判定失败走原规则
         log.warning(f"qa gate: format-only review check failed: {_fmt_e}")
     # 规则 1：真实 qa 失败结论多为项数汇总，不能依赖“失败/不通过”字面；
     # 但“仅建议/低判断项 + 显式通过”不应拦截正常关闭链路。
-    _summary_verdict = _qa_summary_verdict(blob)
+    _summary_verdict, _summary_hits = _qa_summary_verdict(blob)
     if _summary_verdict is not None:
-        return _summary_verdict
-    # 规则 2：失败率/失败数为 0 表示全量通过。
-    _normalized = _QA_ZERO_FAIL_RATE_RE.sub("通过", blob)
-    # 规则 3：先剔除后置定量否定，否则“未通过 0 项”会被否定式通过误判。
-    # 命中后置定量“零失败”表述即属显式无失败项。
-    _before_trailing = _normalized
-    _normalized = _QA_NEG_TRAILING_RE.sub("", _normalized)
-    _normalized = _QA_NEG_CN_TRAILING_RE.sub("", _normalized)
-    # QA 第 2 轮：前置定量否定（“0 项未修复”）与后置式同口径剔除，否则规则 4b 会误拦。
-    _normalized = _QA_NEG_CN_LEADING_RE.sub("", _normalized)
-    _zero_by_trailing = _normalized != _before_trailing
-    # 规则 4：否定式通过/未达标/部分通过优先于泛化的“通过”词。
-    if _QA_NEG_PASS_RE.search(_normalized):
-        return "fail"
-    if _QA_UNMET_STANDARD_RE.search(_normalized):
-        return "fail"
-    if _QA_PARTIAL_PASS_RE.search(_normalized):
-        return "fail"
-    # 规则 4b：先在剔除“无/没有 + 未修复/未闭环”双重否定后判定，避免
-    # “无未处理项，结论通过”被反向未闭环规则误杀。QA 第 2 轮：改用
-    # `_normalized`（已剔除后置/前置定量否定），否则“0 项未修复”会按原文命中。
-    if _QA_UNRESOLVED_RE.search(_QA_NEGATED_UNRESOLVED_RE.sub("", _normalized)):
-        return "fail"
-    # 规则 4c：闭环豁免按项数对账——句内仍有未闭环的 Critical/Required 项即 fail。
-    # 覆盖三类误放：在修复中（不是闭环）、只有后者已闭环（共享短语吞掉前项）、
-    # 已修复 1 项 / 声明 2 项（部分修复）。
-    if _qa_unresolved_items(blob) > 0:
-        return "fail"
-    # 规则 5：先剔除“量词/闭环 + 已闭环”豁免，再剔除否定语境，最后做失败/通过判定。
-    _closed_context = bool(_QA_CLOSED_CTX_RE.search(_normalized)
-                           or _QA_CLOSED_LEAD_RE.search(_normalized))
-    _normalized = _QA_CLOSED_CTX_RE.sub("", _normalized)
-    _normalized = _QA_CLOSED_LEAD_RE.sub("", _normalized)
-    _normalized = _QA_NEGATION_RE.sub("", _normalized)
+        return _summary_verdict, (_summary_hits if _summary_verdict == "fail" else [])
+    # 描述性失败字面（被修对象缺陷名）在后续全部失败语义规则前统一剔除。
+    blob = _qa_strip_descriptive(blob)
+    # 规则 2-3：归一化（零失败率 + 剔除定量否定）。
+    _normalized, _zero_by_trailing = _normalize_qa_text(blob)
+    # 规则 4/4b/4c：否定式通过 / 未达标 / 部分通过 / 未闭环 → fail。
+    _early = _check_early_fail_rules(_normalized, blob)
+    if _early is not None:
+        return _early
+    # 规则 5：剔除“量词/闭环 + 已闭环”豁免与否定语境后做失败/通过判定。
+    _normalized, _closed_context = _strip_closed_and_negation(_normalized)
     # 规则 6：汇总失败词（最差/违反/越界/需修复/未达）→ fail。
     if _QA_SUMMARY_KEYWORD_RE.search(_normalized):
-        return "fail"
+        return "fail", _qa_regex_hits(_QA_SUMMARY_KEYWORD_RE, _normalized)
     # 规则 7：失败语义优先于通过语义；已闭环上下文/显式无失败项也视为通过。
-    if _qa_fail_by_terms(_normalized):
-        return "fail"
+    _fail_hits = _qa_fail_hits(_normalized)
+    if _fail_hits:
+        return "fail", _fail_hits
     if _closed_context or _zero_by_trailing or _QA_ABSENCE_RE.search(blob):
-        return "pass"
+        return "pass", []
     if _qa_pass_by_terms(_normalized):
-        return "pass"
-    return "unknown"
+        return "pass", []
+    return "unknown", []
+
+
+def _classify_qa_text(blob: str) -> str:
+    """结论文本 verdict（规则与命中明细见 ``_classify_qa_text_detail``）。"""
+    return _classify_qa_text_detail(blob)[0]
 
 
 _STRUCTURED_VERDICT_KEYS = ("verdict", "qa_verdict", "result_verdict")
@@ -691,8 +1050,9 @@ def _normalize_verdict_token(value) -> str | None:
 
 
 def _qa_verdict_with_source(status: str, text: str,
-                            structured: dict | None = None) -> tuple[str, str, str]:
-    """单一取值入口：返回 ``(verdict, conclusion_text, source)``。
+                            structured: dict | None = None
+                            ) -> tuple[str, str, str, list[str]]:
+    """单一取值入口：返回 ``(verdict, conclusion_text, source, hit_terms)``。
 
     事实源优先级（Issue #5442 + #6530）：
     1. 事件终态 status（failed/cancelled 等直接 fail；running 类 unknown）；
@@ -705,18 +1065,19 @@ def _qa_verdict_with_source(status: str, text: str,
     ``next_step`` 缺失/截断或与已判定的 verdict 语义冲突时一律以 verdict 为准，
     只记录告警，不改变结论。``conclusion_text`` 与 verdict 同源，供门评论正文引用，
     避免头体分别取值造成矛盾。``source`` 标记判定来源（status/explicit/structured/
-    text/skipped/next_step/unknown），供门禁文案与审计对账。
+    text/skipped/next_step/unknown），供门禁文案与审计对账。``hit_terms`` 在任一
+    判 fail 的路径上非空，供门禁回执给出失败词。
     """
     _st = (status or "").strip().lower()
     _raw = (text or "").strip()
     if _st in ("failed", "failure", "error", "cancelled", "canceled"):
-        return "fail", _raw, "status"
+        return "fail", _raw, "status", _qa_status_fail_hits(_st, _raw)
     if _st in _SKIPPED_STATUSES:
-        return SKIPPED_DEGRADED, _raw, "status"
+        return SKIPPED_DEGRADED, _raw, "status", []
     if _st in ("running", "dispatched", "pending", "queued"):
-        return "unknown", _raw, "status"
+        return "unknown", _raw, "status", []
     if _st not in ("", "completed", "success", "succeeded"):
-        return "unknown", _raw, "status"
+        return "unknown", _raw, "status", []
 
     _structured_conclusion = ""
     _next_step = ""
@@ -743,9 +1104,16 @@ def _qa_verdict_with_source(status: str, text: str,
         if _explicit and _explicit != _text_explicit:
             log.warning(f"qa gate: text verdict={_text_token} conflicts with "
                         f"structured verdict {_explicit}; explicit text wins")
-        return _verdict, _explicit_text, _source
+        # 显式失败同样须给定位片段（#6926 契约）：优先取文本失败词，无词时回落
+        # 显式 token，避免 409 回执在显式失败路径上 hit_terms 为空。
+        _explicit_hits: list[str] = []
+        if _verdict == "fail":
+            _, _text_hits = _classify_qa_text_detail(_blob) if _blob else ("unknown", [])
+            _explicit_hits = list(_text_hits) or [_text_token]
+        return _verdict, _explicit_text, _source, _explicit_hits
 
-    _text_verdict = _classify_qa_text(_blob) if _blob else "unknown"
+    _text_verdict, _hits = (_classify_qa_text_detail(_blob) if _blob
+                            else ("unknown", []))
 
     if _explicit:
         _verdict = _explicit
@@ -770,13 +1138,20 @@ def _qa_verdict_with_source(status: str, text: str,
             and _verdict == "pass"):
         log.warning("qa gate: next_step suggests a2a_coding but verdict is pass; "
                     "verdict wins (next_step ignored)")
-    return _verdict, _blob, _source
+    # 结构化 verdict 与 next_step 兜底的 fail 也要给出命中明细，供 409 回执定位；
+    # 文本未命中失败词时回落判定来源本身（structured verdict / next_step）。
+    if _verdict == "fail" and not _hits:
+        _hits = _qa_fail_hits(_qa_strip_descriptive(_blob))
+    if _verdict == "fail" and not _hits:
+        _hits = [_next_step] if _source == "next_step" else [_source or "fail"]
+    return _verdict, _blob, _source, _hits
 
 
 def _qa_verdict_source(status: str, text: str,
                        structured: dict | None = None) -> tuple[str, str]:
     """兼容入口：返回 ``(verdict, conclusion_text)``（来源见 ``_qa_verdict_with_source``）。"""
-    _verdict, _blob, _source = _qa_verdict_with_source(status, text, structured)
+    _verdict, _blob, _source, _hits = _qa_verdict_with_source(
+        status, text, structured)
     return _verdict, _blob
 
 
@@ -969,12 +1344,15 @@ def evaluate_qa_conclusion(status: str, text: str,
                            structured: dict | None = None,
                            failure_info: dict | None = None,
                            exit_code=None, duration=None) -> dict:
-    """一次判定 QA 结论并返回明细：``{verdict, infra}``（Issue #6133）。
+    """一次判定 QA 结论并返回明细（Issue #6133 / #6939）。
 
+    返回 ``{verdict, infra, source, mustfix_unresolved, mustfix_summary}``。
     ``infra`` 为 ``detect_qa_infra_termination`` 的完整明细（仅 verdict 为
-    ``infra_error`` 时非空）。非 infra 分支复用 ``_qa_verdict_source`` 的单源
-    取值（Issue #5442：显式 verdict / conclusion 文本 / next_step 兜底），
-    保持门评论头体与正文一致。
+    ``infra_error`` 时非空）。非 infra 分支复用 ``_qa_verdict_with_source`` 的
+    单源取值（Issue #5442：显式 verdict / conclusion 文本 / next_step 兜底），
+    保持门评论头体与正文一致；``hit_terms`` 随文本失败语义一并透出，供合入
+    门禁回执定位失败词。Issue #6939：``pass`` 且 ``mustfix_unresolved>0``
+    归一为 ``pass_with_mustfix``，计数与摘要随返回值一并给出。
     """
     _st = (status or "").strip().lower()
     if _st in ("failed", "failure", "error"):
@@ -983,11 +1361,23 @@ def evaluate_qa_conclusion(status: str, text: str,
             exit_code=exit_code, duration=duration)
         if _infra.get("infra") and not _qa_has_review_finding(structured, text):
             return {"verdict": QA_VERDICT_INFRA_ERROR, "infra": _infra,
-                    "source": "infra"}
-        return {"verdict": "fail", "infra": None, "source": "status"}
-    _verdict, _blob, _source = _qa_verdict_with_source(
+                    "source": "infra", "hit_terms": [],
+                    "mustfix_unresolved": 0, "mustfix_summary": ""}
+        return {"verdict": "fail", "infra": None, "source": "status",
+                "hit_terms": _qa_status_fail_hits(_st, text),
+                "mustfix_unresolved": count_unresolved_required(text),
+                "mustfix_summary": summarize_unresolved_required(text)}
+    _verdict, _blob, _source, _hits = _qa_verdict_with_source(
         status, text, structured=structured)
-    return {"verdict": _verdict, "infra": None, "source": _source}
+    _mustfix = count_unresolved_required(_blob)
+    _mustfix_summary = summarize_unresolved_required(_blob) if _mustfix else ""
+    # Issue #6939：verdict 写入期把「干净 pass」与「含未闭环必修的 pass」二分，
+    # 门禁只读 verdict 与计数，不再二次解析报告文本。
+    if _verdict == "pass" and _mustfix > 0:
+        _verdict = QA_VERDICT_PASS_WITH_MUSTFIX
+    return {"verdict": _verdict, "infra": None, "source": _source,
+            "hit_terms": _hits,
+            "mustfix_unresolved": _mustfix, "mustfix_summary": _mustfix_summary}
 
 
 def _verdict_consistent_reason(verdict: str, text: str) -> str:
@@ -1033,19 +1423,22 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
 
     返回 ``{blocked, qa_present, event_seq, status, conclusion, conclusion_text,
     verdict, verdict_source, reason, reason_code, infra_cause, duration, terminal,
-    skip_reason, reviewed_head, pr_number}``。
+    skip_reason, reviewed_head, pr_number, hit_terms, mustfix_unresolved, mustfix_summary}``。
+    ``verdict`` 取值含 ``pass`` / ``pass_with_mustfix`` / ``fail`` / ``infra_error``
+    （Issue #6939）。
 
     三态语义（Issue #6228）：``fail`` 才 ``blocked=True``；
     ``skipped_degraded``（自动合入跳过/降级）与 ``skipped_terminal``（已终态
     Issue 历史结论）均放行并显式留痕。无 qa 节点 / 无 qa 事件 / 结论 unknown /
     infra_error / 查询异常 → ``blocked=False``（infra 中断可重试，不按审查失败
-    拦截关闭）。
+    拦截关闭）。``hit_terms`` 为结论文本命中的失败词，供合入门禁 409 回执定位。
     """
     _result = {"blocked": False, "qa_present": False, "event_seq": 0,
                "status": "", "conclusion": "", "conclusion_text": "",
                "verdict": "", "verdict_source": "", "reason": "", "reason_code": "",
                "infra_cause": "", "duration": None, "terminal": False,
-               "skip_reason": "", "reviewed_head": "", "pr_number": 0}
+               "skip_reason": "", "reviewed_head": "", "pr_number": 0,
+               "hit_terms": [], "mustfix_unresolved": 0, "mustfix_summary": ""}
     try:
         if not _issue_tags(issue_number):
             return _result
@@ -1077,12 +1470,15 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
             failure_info=_evt.get("failure_info"),
             exit_code=_evt.get("exit_code"), duration=_evt.get("duration"))
         _verdict = _eval.get("verdict") or "unknown"
+        _result["mustfix_unresolved"] = int(_eval.get("mustfix_unresolved") or 0)
+        _result["mustfix_summary"] = str(_eval.get("mustfix_summary") or "")
         _conclusion_text = _qa_verdict_source(
             _result["status"], _evt.get("result") or "",
             structured=_evt.get("structured"))[1]
         _result["conclusion"] = _verdict
         _result["conclusion_text"] = _conclusion_text
         _result["verdict_source"] = _eval.get("source") or ""
+        _result["hit_terms"] = list(_eval.get("hit_terms") or [])
         if _verdict == QA_VERDICT_INFRA_ERROR:
             _infra = _eval.get("infra") or {}
             _result.update(reason_code=_infra.get("reason_code") or "",
