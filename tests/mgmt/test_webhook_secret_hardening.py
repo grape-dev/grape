@@ -1094,14 +1094,21 @@ def test_auto_rotation_cycle_runs_without_manual_submit(monkeypatch):
                         lambda provider, dry: "gitcode:acme/r00" if provider == "gitcode" else "")
     monkeypatch.setattr(m, "_persist_rotation_cursor",
                         lambda provider, dry, nxt: persisted.append((provider, dry, nxt)))
-    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets", lambda **kw: (
-        calls.setdefault(kw["provider"], kw) and None) or {
+    def _fake_rotate(**kw):
+        calls[kw["provider"]] = kw
+        return {
             "scanned": 20, "rotated": 1, "skip_ok": 19, "api_error": 0,
-            "remaining": 480, "breaker": False, "next_cursor": "gitcode:acme/r19"})
+            "remaining": 480, "breaker": False, "next_cursor": "gitcode:acme/r19"}
+
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets", _fake_rotate)
     import src.domains.mgmt.auth.audit as audit_mod
-    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
+    audit_calls = []
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda event_type="", **kw: audit_calls.append(event_type))
+    assert "webhook_secret_rotation_auto" in audit_mod.EVENT_TYPES
     out = m.run_webhook_rotation_auto_cycle(providers=("gitcode", "github"))
     assert out["enabled"] is True
+    assert "webhook_secret_rotation_auto" in audit_calls
     assert calls["gitcode"]["last_key"] == "gitcode:acme/r00"
     assert calls["gitcode"]["dry_run"] is False
     assert calls["gitcode"]["max_consecutive_errors"] == 3
@@ -1193,3 +1200,41 @@ def test_decrypt_field_or_empty_counts_failure_without_leaking(monkeypatch, capl
     assert out == ""
     assert "field=webhook_secret" in caplog.text
     assert "deadkid:AAAA:BBBB" not in caplog.text
+
+
+def test_periodic_worker_stop_waits_for_inflight_batch():
+    """CS7-08：停止调度时必须等在飞同步批次收尾，不能留下后台线程改上游。"""
+    import asyncio
+    import threading
+    import time
+    from src.domains.mgmt.user.periodic_worker import run_blocking_cycle, run_periodic_loop
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def _work():
+        started.set()
+        release.wait(2)
+        finished.set()
+        return "done"
+
+    async def _main():
+        async def _cycle():
+            await run_blocking_cycle(_work)
+
+        task = asyncio.create_task(
+            run_periodic_loop("test", 3600, 0, _cycle), name="test-periodic")
+        for _ in range(100):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        t0 = time.monotonic()
+        task.cancel()
+        asyncio.get_running_loop().call_later(0.1, release.set)
+        await asyncio.gather(task, return_exceptions=True)
+        assert finished.is_set(), "停止调度必须等在飞线程收尾"
+        assert time.monotonic() - t0 >= 0.08
+
+    asyncio.run(_main())

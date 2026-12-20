@@ -1037,23 +1037,17 @@ def _run_webhook_alignment_stages(out: dict, *, apply: bool = True,
 
 async def _webhook_alignment_worker(interval: float = ALIGN_INTERVAL_SEC):
     from src.domains.runtime.public import distributed_lock
+    from src.domains.mgmt.user.periodic_worker import run_blocking_cycle, run_periodic_loop
 
-    await asyncio.sleep(_INITIAL_DELAY_SEC)
-    while True:
-        try:
-            async with distributed_lock("webhook_alignment",
-                                        ttl=int(max(ALIGN_LOCK_TTL_SEC, 4 * interval))) as acquired:
-                if acquired:
-                    summary = await asyncio.to_thread(run_webhook_alignment_once)
-                    log.info(f"webhook alignment cycle: align={summary.get('align')} "
-                             f"reconcile={summary.get('reconcile')}")
+    async def _cycle():
+        async with distributed_lock("webhook_alignment",
+                                    ttl=int(max(ALIGN_LOCK_TTL_SEC, 4 * interval))) as acquired:
+            if acquired:
+                summary = await run_blocking_cycle(run_webhook_alignment_once)
+                log.info(f"webhook alignment cycle: align={summary.get('align')} "
+                         f"reconcile={summary.get('reconcile')}")
 
-        except asyncio.CancelledError:
-            log.info("webhook alignment worker cancelled")
-            raise
-        except Exception as e:  # noqa: BLE001 - 单轮失败不终止调度
-            log.warning(f"webhook alignment worker error: {e}")
-        await asyncio.sleep(interval)
+    await run_periodic_loop("webhook alignment worker", interval, _INITIAL_DELAY_SEC, _cycle)
 
 
 def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
@@ -1063,22 +1057,16 @@ def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
     ``stop_webhook_alignment_scheduler``（同一组 shutdown 段）；无运行中的事件循环时
     只告警不抛错（脚本/测试导入安全）。
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        log.warning("webhook alignment scheduler: no running event loop, skipped")
-        return None
-    t = loop.create_task(_webhook_alignment_worker(interval), name="webhook-alignment")
-    _BG_TASKS.add(t)
-    t.add_done_callback(_BG_TASKS.discard)
-    log.info(f"Webhook alignment scheduler started (interval={interval}s)")
-    return t
+    from src.domains.mgmt.user.periodic_worker import start_periodic_task
+    return start_periodic_task(
+        "webhook-alignment",
+        lambda: _webhook_alignment_worker(interval),
+        _BG_TASKS,
+        f"Webhook alignment scheduler (interval={interval}s)",
+    )
 
 
 async def stop_webhook_alignment_scheduler():
-    """优雅关闭：cancel 所有定时任务并等待退出。"""
-    for t in list(_BG_TASKS):
-        t.cancel()
-    if _BG_TASKS:
-        await asyncio.gather(*list(_BG_TASKS), return_exceptions=True)
-    log.info("Webhook alignment scheduler stopped")
+    """优雅关闭：cancel 所有定时任务，等待在飞同步批次收尾后退出。"""
+    from src.domains.mgmt.user.periodic_worker import stop_periodic_tasks
+    await stop_periodic_tasks(_BG_TASKS, "Webhook alignment scheduler")

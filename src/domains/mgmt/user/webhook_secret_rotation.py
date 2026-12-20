@@ -797,7 +797,8 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
     if stats["breaker"] and _last_processed:
-        # 熔断只推进到最后一个已处理仓，不跳过未处理的行
+        # 熔断推进到最后一个已处理仓（含触发熔断的失败仓）：不跳过未处理的行；
+        # 已处理的失败仓在游标回绕到下一轮全量扫描时再重试。
         stats["next_cursor"] = _last_processed
     elif keys and len(rows) >= _lim and total > stats["scanned"]:
         stats["next_cursor"] = keys[-1]
@@ -882,13 +883,77 @@ def _auto_providers() -> tuple[str, ...]:
     return out or AUTO_ROTATION_PROVIDERS
 
 
+def _run_provider_auto_cycle(provider: str, *, limit: int, dry_run: bool,
+                             max_errors: int) -> dict:
+    """单平台一轮自动轮换：分布式锁 + 游标 + 执行 + 落游标 + 审计。"""
+    lock_key = _rotation_lock_key(provider)
+    holder = f"webhook-rotation-auto:{uuid.uuid4().hex}"
+    acquired = False
+    try:
+        from src.kernel.lock import acquire_lock, release_lock, renew_lock
+        try:
+            acquired = bool(acquire_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
+        except Exception as e:  # noqa: BLE001 - 锁不可判定 fail-closed
+            log.warning(f"webhook rotation auto: lock check failed ({provider}): "
+                        f"{type(e).__name__}: {e}")
+            acquired = False
+        if not acquired:
+            return {"skipped": "locked_elsewhere"}
+
+        def _renew() -> bool:
+            ok = bool(renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
+            if not ok:
+                raise RotationLockLost("auto rotation lock renew returned false")
+            return True
+
+        cursor = _load_rotation_cursor(provider, dry_run)
+        result = rotate_all_repo_webhook_secrets(
+            dry_run=dry_run, provider=provider, limit=limit,
+            last_key=cursor, on_progress=_renew,
+            max_consecutive_errors=max_errors,
+        )
+        _persist_rotation_cursor(provider, dry_run, str(result.get("next_cursor") or ""))
+        log.info(f"webhook rotation auto cycle {provider}: scanned={result.get('scanned')} "
+                 f"rotated={result.get('rotated')} skip_ok={result.get('skip_ok')} "
+                 f"api_error={result.get('api_error')} breaker={result.get('breaker')} "
+                 f"remaining={result.get('remaining')} next_cursor={result.get('next_cursor')}")
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("webhook_secret_rotation_auto", detail={
+                "phase": "cycle", "provider": provider, "dry_run": dry_run,
+                "cursor": cursor, "next_cursor": result.get("next_cursor") or "",
+                "scanned": result.get("scanned", 0),
+                "rotated": result.get("rotated", 0),
+                "skip_ok": result.get("skip_ok", 0),
+                "api_error": result.get("api_error", 0),
+                "breaker": bool(result.get("breaker")),
+                "remaining": result.get("remaining", 0)})
+        except Exception as ae:  # noqa: BLE001 - 审计失败不阻断轮换
+            log.warning(f"webhook rotation auto: audit failed ({provider}): {ae}")
+        return result
+    except RotationLockLost as e:
+        log.warning(f"webhook rotation auto: lock lost ({provider}): {e}")
+        return {"error": f"lock_lost: {e}"}
+    except Exception as e:  # noqa: BLE001 - 单平台失败不阻断其它平台/后续周期
+        log.warning(f"webhook rotation auto: cycle failed ({provider}): "
+                    f"{type(e).__name__}: {e}")
+        return {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    finally:
+        if acquired:
+            try:
+                from src.kernel.lock import release_lock as _release
+                _release(lock_key, holder=holder)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"webhook rotation auto: release lock failed ({provider}): {e}")
+
+
 def run_webhook_rotation_auto_cycle(*, providers=None, limit: int | None = None,
                                     dry_run: bool | None = None,
                                     max_consecutive_errors: int | None = None) -> dict:
     """自动轮换一轮：按平台读 meta 游标，跑一小批并持久化下一游标。
 
-    供 15min webhook alignment 调度器线程调用；每平台使用分布式锁，与人工异步
-    任务互斥。单平台失败/锁冲突只记该平台，不阻断其它平台。默认 apply（真实轮换），
+    由 ``start_webhook_rotation_scheduler`` 的 15min 独立调度驱动；每平台使用分布式
+    锁串行。单平台失败/锁冲突只记该平台，不阻断其它平台。默认 apply（真实轮换），
     可用 env ``WEBHOOK_ROTATION_AUTO_ENABLED=0`` 关闭、``WEBHOOK_ROTATION_DRY_RUN=1``
     切演练、``WEBHOOK_ROTATION_BATCH`` 调整每轮仓数、``WEBHOOK_ROTATION_PROVIDERS``
     指定平台。
@@ -907,67 +972,8 @@ def run_webhook_rotation_auto_cycle(*, providers=None, limit: int | None = None,
         if provider not in AUTO_ROTATION_PROVIDERS:
             summary["providers"][provider] = {"skipped": "unsupported_platform"}
             continue
-        lock_key = _rotation_lock_key(provider)
-        holder = f"webhook-rotation-auto:{uuid.uuid4().hex}"
-        acquired = False
-        try:
-            from src.kernel.lock import acquire_lock, release_lock, renew_lock
-            try:
-                acquired = bool(acquire_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
-            except Exception as e:  # noqa: BLE001 - 锁不可判定 fail-closed
-                log.warning(f"webhook rotation auto: lock check failed ({provider}): "
-                            f"{type(e).__name__}: {e}")
-                acquired = False
-            if not acquired:
-                summary["providers"][provider] = {"skipped": "locked_elsewhere"}
-                continue
-
-            def _renew() -> bool:
-                ok = bool(renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
-                if not ok:
-                    raise RotationLockLost("auto rotation lock renew returned false")
-                return True
-
-            cursor = _load_rotation_cursor(provider, bool(dry_run))
-            result = rotate_all_repo_webhook_secrets(
-                dry_run=bool(dry_run), provider=provider, limit=_limit,
-                last_key=cursor, on_progress=_renew,
-                max_consecutive_errors=_max_errors,
-            )
-            _persist_rotation_cursor(provider, bool(dry_run),
-                                     str(result.get("next_cursor") or ""))
-            summary["providers"][provider] = result
-            log.info(f"webhook rotation auto cycle {provider}: scanned={result.get('scanned')} "
-                     f"rotated={result.get('rotated')} skip_ok={result.get('skip_ok')} "
-                     f"api_error={result.get('api_error')} breaker={result.get('breaker')} "
-                     f"remaining={result.get('remaining')} next_cursor={result.get('next_cursor')}")
-            try:
-                from src.domains.mgmt.auth.audit import log_audit
-                log_audit("webhook_secret_rotation_auto", detail={
-                    "phase": "cycle", "provider": provider, "dry_run": bool(dry_run),
-                    "cursor": cursor, "next_cursor": result.get("next_cursor") or "",
-                    "scanned": result.get("scanned", 0),
-                    "rotated": result.get("rotated", 0),
-                    "skip_ok": result.get("skip_ok", 0),
-                    "api_error": result.get("api_error", 0),
-                    "breaker": bool(result.get("breaker")),
-                    "remaining": result.get("remaining", 0)})
-            except Exception as ae:  # noqa: BLE001 - 审计失败不阻断轮换
-                log.warning(f"webhook rotation auto: audit failed ({provider}): {ae}")
-        except RotationLockLost as e:
-            log.warning(f"webhook rotation auto: lock lost ({provider}): {e}")
-            summary["providers"][provider] = {"error": f"lock_lost: {e}"}
-        except Exception as e:  # noqa: BLE001 - 单平台失败不阻断其它平台/后续周期
-            log.warning(f"webhook rotation auto: cycle failed ({provider}): "
-                        f"{type(e).__name__}: {e}")
-            summary["providers"][provider] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
-        finally:
-            if acquired:
-                try:
-                    from src.kernel.lock import release_lock as _release
-                    _release(lock_key, holder=holder)
-                except Exception as e:  # noqa: BLE001
-                    log.warning(f"webhook rotation auto: release lock failed ({provider}): {e}")
+        summary["providers"][provider] = _run_provider_auto_cycle(
+            provider, limit=_limit, dry_run=bool(dry_run), max_errors=_max_errors)
     return summary
 
 
@@ -1000,19 +1006,15 @@ def _auto_interval() -> float:
 
 
 async def _webhook_rotation_auto_worker(interval: float = AUTO_ROTATION_INTERVAL_SEC):
-    import asyncio as _asyncio
-    await _asyncio.sleep(_AUTO_INITIAL_DELAY_SEC)
-    while True:
-        try:
-            summary = await _asyncio.to_thread(run_webhook_rotation_auto_cycle)
-            if summary.get("enabled"):
-                log.info(f"webhook rotation scheduler cycle: {summary.get('providers')}")
-        except _asyncio.CancelledError:
-            log.info("webhook rotation scheduler cancelled")
-            raise
-        except Exception as e:  # noqa: BLE001 - 单轮失败不终止调度
-            log.warning(f"webhook rotation scheduler error: {e}")
-        await _asyncio.sleep(interval)
+    from src.domains.mgmt.user.periodic_worker import run_blocking_cycle, run_periodic_loop
+
+    async def _cycle():
+        summary = await run_blocking_cycle(run_webhook_rotation_auto_cycle)
+        if summary.get("enabled"):
+            log.info(f"webhook rotation scheduler cycle: {summary.get('providers')}")
+
+    await run_periodic_loop("webhook rotation scheduler", interval,
+                            _AUTO_INITIAL_DELAY_SEC, _cycle)
 
 
 def start_webhook_rotation_scheduler(interval: float | None = None):
@@ -1022,24 +1024,18 @@ def start_webhook_rotation_scheduler(interval: float | None = None):
     ``stop_webhook_rotation_scheduler``；无运行中的事件循环时只告警不抛错。
     """
     import asyncio as _asyncio
-    try:
-        loop = _asyncio.get_running_loop()
-    except RuntimeError:
-        log.warning("webhook rotation scheduler: no running event loop, skipped")
-        return None
+    from src.domains.mgmt.user.periodic_worker import start_periodic_task
     _interval = float(interval) if interval is not None else _auto_interval()
-    t = loop.create_task(_webhook_rotation_auto_worker(_interval), name="webhook-rotation-auto")
-    _BG_TASKS.add(t)
-    t.add_done_callback(_BG_TASKS.discard)
-    log.info(f"Webhook rotation scheduler started (interval={_interval}s)")
+    t = start_periodic_task(
+        "webhook-rotation-auto",
+        lambda: _webhook_rotation_auto_worker(_interval),
+        _BG_TASKS,
+        f"Webhook rotation scheduler (interval={_interval}s)",
+    )
     return t
 
 
 async def stop_webhook_rotation_scheduler():
-    """优雅关闭：cancel 所有轮换定时任务并等待退出。"""
-    import asyncio as _asyncio
-    for t in list(_BG_TASKS):
-        t.cancel()
-    if _BG_TASKS:
-        await _asyncio.gather(*list(_BG_TASKS), return_exceptions=True)
-    log.info("Webhook rotation scheduler stopped")
+    """优雅关闭：cancel 所有轮换定时任务，等待在飞同步批次收尾后退出。"""
+    from src.domains.mgmt.user.periodic_worker import stop_periodic_tasks
+    await stop_periodic_tasks(_BG_TASKS, "Webhook rotation scheduler")
