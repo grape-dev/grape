@@ -1750,11 +1750,11 @@ def get_hosting_provider_config(provider: str) -> dict:
         # bot_token 置空 → 所有调用点 _use_path_b=True。
         # 单一 bot_token，按用途取用（不再"置空即路径 B"）：
         #   bot_token      —— 全局 bot token：邀请协作者 + 落库回帖凭据 + 路径 A 的 webhook token
-        #   webhook_path_b —— webhook 鉴权是否走路径 B（用户 token + 随机密钥）。
-        # gitlab_v4 必须走 B（PAT 经 X-Gitlab-Token 会外泄给维护者），这是方言的安全
-        # 要求，不该连带关掉「邀 bot / bot 回帖」这两件与 webhook 无关的事。
+        # webhook 鉴权是否走路径 B（用户 token + 随机密钥）由平台卡能力位
+        # `webhook_path_b` 决定（gitlab_v4 方言 + 迁移中的 gitcode 在卡构建时已设为
+        # True），此处只读，不写 provider/dialect 二元分支（provider 中立门禁 #5993）。
         "bot_token": get_global_bot_token_for(provider),
-        "webhook_path_b": _wd == "gitlab_v4",
+        "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
         # 方言标识：host/repair 的 webhook 鉴权需按方言判定（github_web 恒用
         # 仓库所有者令牌建 hook——GitHub 只允许仓库 admin 管理 webhook）。
         "webhook_dialect": _wd,

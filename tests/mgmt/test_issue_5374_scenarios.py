@@ -92,22 +92,31 @@ def test_s4_path_a_stale_secret_is_cleared_only_for_non_owner(monkeypatch):
     cleared = []
     monkeypatch.setattr(db, "clear_managed_repo_webhook_secret",
                         lambda rk, **kw: cleared.append(rk) or True)
+    # 注意：不设 webhook_path_b——gitcode 的保留靠 version-independent 迁移保护
+    # （webhook_secret_migration_protected，vcs 层硬编码），与切开关/卡位无关，
+    # 新证「混版本旧进程（还没切开关）也保留 gitcode secret」。
     monkeypatch.setattr(rm, "get_hosting_provider_config", lambda p: {
         "webhook_dialect": "github_web" if p == "github" else "v5",
         "bot_token": "global-bot"})
-    rows = [{"repo_key": "gitcode:acme/pathA"}, {"repo_key": "github:acme/owner"}]
+    rows = [{"repo_key": "gitcode:acme/pathA"}, {"repo_key": "github:acme/owner"},
+            {"repo_key": "gitee:acme/pathA"}]
     out = align.clear_path_a_stale_secrets(rows_provider=lambda: rows)
-    assert out["cleared"] == 1 and out["skipped"] == 1
-    assert cleared == ["gitcode:acme/pathA"], "owner 模式的 secret 是唯一真源，不许清"
+    # gitcode 迁移保护恒保留（版本无关）+ github owner 保留；只有 gitee（仍路径 A）被清。
+    assert out["cleared"] == 1 and out["skipped"] == 2
+    assert cleared == ["gitee:acme/pathA"], "gitcode 的 secret 迁移期间必须保留（版本无关），不得误清"
 
 
 def test_s5_global_swap_uses_random_secret_for_github(monkeypatch):
     monkeypatch.setattr(rm, "get_hosting_provider_config", lambda p: {
-        "webhook_dialect": "github_web" if p == "github" else "v5"})
+        "webhook_dialect": "github_web" if p == "github" else "v5",
+        "webhook_path_b": p == "gitcode",
+        "bot_token": "global-bot"})
     owner, secret = cfg_store._swap_webhook_secret("github", "new-bot-token")
     assert owner is True and secret != "new-bot-token" and len(secret) >= 32
     owner2, secret2 = cfg_store._swap_webhook_secret("gitcode", "new-bot-token")
-    assert owner2 is False and secret2 == "new-bot-token", "path A 仍是 token 语义"
+    assert owner2 is True and secret2 != "new-bot-token", "gitcode 已切路径 B，走随机密钥"
+    owner3, secret3 = cfg_store._swap_webhook_secret("gitee", "new-bot-token")
+    assert owner3 is False and secret3 == "new-bot-token", "gitee 仍路径 A，token 语义"
 
 
 def test_s6_reuse_ping_self_heals(monkeypatch):
@@ -372,10 +381,13 @@ def test_s15_hook_missing_only_accepts_structured_404():
 
 
 def test_s16_host_repo_path_a_clear_failure_is_loud(monkeypatch):
-    """复审 R3：host_repo 路径 A 清 stale secret 失败 → 502 loud fail，不返回「已托管」。"""
+    """复审 R3：host_repo 路径 A 清 stale secret 失败 → 502 loud fail，不返回「已托管」。
+
+    GitCode 已切路径 B，此处用仍走路径 A 的 gitee 作为「路径 A」示例。
+    """
     from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as repos_mod
-    from src.domains.mgmt.vcs import GitCodeProvider
+    from src.domains.mgmt.vcs import GiteeProvider
     import src.domains.mgmt.user.db as db
 
     class _Body:
@@ -399,8 +411,8 @@ def test_s16_host_repo_path_a_clear_failure_is_loud(monkeypatch):
     monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "user_tok")
     monkeypatch.setattr(repos_mod, "with_oauth_token",
                         lambda u, p, fn, *a, **k: fn("user_tok"))
-    monkeypatch.setattr(GitCodeProvider, "get_user_login", lambda self, tok: "owner")
-    monkeypatch.setattr(db, "get_webhook_url", lambda: "http://wh/webhook/gitcode")
+    monkeypatch.setattr(GiteeProvider, "get_user_login", lambda self, tok: "owner")
+    monkeypatch.setattr(db, "get_webhook_url", lambda: "http://wh/webhook/gitee")
     monkeypatch.setattr(db, "get_global_bot_token_for", lambda p: "gbt")
     monkeypatch.setattr(rm, "resolve_bot_username", lambda p: "hwc-dev-bot")
     # 平台卡按方言族取函数指针（functools.partial 绑定 api_base），故替换注册表：
@@ -431,7 +443,30 @@ def test_s16_host_repo_path_a_clear_failure_is_loud(monkeypatch):
     monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
 
     with pytest.raises(HTTPException) as exc:
-        repos_mod.host_repo(_Body(), user, provider="gitcode")
+        repos_mod.host_repo(_Body(), user, provider="gitee")
     assert exc.value.status_code == 502, exc.value
     assert exc.value.detail["error_code"] == "WEBHOOK_SECRET_CLEAR_FAILED"
     assert marked and marked[-1][1] == "webhook_mismatch", "必须落 webhook_mismatch 诊断态"
+
+
+def test_align_batch_limit_env_parsing(monkeypatch):
+    """CS8-02/CS3-01：WEBHOOK_ALIGN_BATCH 解析——空=不限、正数=该值、非法/0/负数显式抛错。"""
+    monkeypatch.delenv("WEBHOOK_ALIGN_BATCH", raising=False)
+    assert align._align_batch_limit() is None, "未设 = 不限（存量全量行为）"
+    monkeypatch.setenv("WEBHOOK_ALIGN_BATCH", "50")
+    assert align._align_batch_limit() == 50
+    for bad in ("abc", "0", "-5"):
+        monkeypatch.setenv("WEBHOOK_ALIGN_BATCH", bad)
+        with pytest.raises(ValueError):
+            align._align_batch_limit()
+
+
+def test_align_webhook_secrets_limit_truncates(monkeypatch):
+    """CS8-02：limit 截断——每轮只推进前 N 仓，其余留给后续轮。"""
+    rows = [{"repo_key": f"gitcode:acme/r{i}", "provider": "gitcode", "owner": "acme",
+             "repo": f"r{i}", "hook_id": i, "cfg": {}} for i in range(5)]
+    out = align.align_webhook_secrets(
+        rows_provider=lambda: rows, apply=False, limit=2,
+        webhook_url="http://wh/webhook/gitcode")
+    assert out["total"] == 2
+    assert [it["repo_key"] for it in out["items"]] == ["gitcode:acme/r0", "gitcode:acme/r1"]
