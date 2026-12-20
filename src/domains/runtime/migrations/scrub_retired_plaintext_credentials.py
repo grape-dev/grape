@@ -45,7 +45,8 @@ def _columns(c, table: str) -> set[str]:
 def scrub_retired_plaintext_credentials(dry_run: bool = False) -> dict:
     """清空退役列的明文凭据。
 
-    返回 ``{dry_run, scrubbed, per_target, missing, non_owner_skip, error}``；
+    返回 ``{dry_run, scrubbed, per_target, missing, non_owner_skip, error, batches}``；
+    ``batches`` 为真实提交批次数（dry_run/无数据时为 0）；
     ``non_owner_skip`` 保留字段用于兼容旧报表（本迁移只在 runtime 域登记，恒为空）。
     表不存在/缺列记入 ``missing`` 跳过；其它数据库错误上抛。
     """

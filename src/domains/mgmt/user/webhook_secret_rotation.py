@@ -758,7 +758,6 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
              "breaker": False, "remaining": 0, "errors": []}
     _max_errors = max(0, int(max_consecutive_errors or 0))
     _consecutive_errors = 0
-    _last_processed = ""
     _fail_run_start_key = ""
     _breaker_cursor = ""
     _sleep_between = _repo_delay_seconds(repo_delay)
@@ -772,7 +771,6 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 log.warning(f"webhook secret rotation: {k} failed: {type(e).__name__}: {e}")
                 r = {"repo_key": k, "action": "api_error", "hook_id": 0, "verified": False,
                      "error": f"{type(e).__name__}: {str(e)[:200]}"}
-            _last_processed = k
             stats[r["action"]] = stats.get(r["action"], 0) + 1
             if r.get("unverifiable"):
                 stats["unverifiable"] += 1
