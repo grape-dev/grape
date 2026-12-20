@@ -988,12 +988,16 @@ def _run_provider_auto_cycle(provider: str, *, limit: int, dry_run: bool,
         _persist_rotation_cursor(provider, dry_run, str(result.get("next_cursor") or ""))
         if result.get("breaker"):
             _set_rotation_cooldown(provider, dry_run, _breaker_cooldown_seconds())
-        elif int(result.get("api_error") or 0) == 0 and int(result.get("remaining") or 0) == 0:
-            # 全表扫描完成且无 api_error：标记完成态，后续调度不再空转上游 GET
+        elif (int(result.get("api_error") or 0) == 0
+              and int(result.get("no_token") or 0) == 0
+              and int(result.get("remaining") or 0) == 0):
+            # 全表扫描完成且无 api_error / no_token：标记完成态，后续调度不再空转上游 GET。
+            # no_token 仓不能算完成：token 之后恢复时要能自动补做一轮。
             _mark_rotation_complete(provider, dry_run, True)
             _set_rotation_cooldown(provider, dry_run, 0)
             result["completed"] = True
-            log.info(f"webhook rotation auto completed for {provider} (dry_run={dry_run})")
+            log.info(f"webhook rotation auto completed for {provider} "
+                     f"(dry_run={dry_run}, unverifiable={result.get('unverifiable', 0)})")
         else:
             _set_rotation_cooldown(provider, dry_run, 0)
         log.info(f"webhook rotation auto cycle {provider}: scanned={result.get('scanned')} "
@@ -1009,6 +1013,8 @@ def _run_provider_auto_cycle(provider: str, *, limit: int, dry_run: bool,
                 "rotated": result.get("rotated", 0),
                 "skip_ok": result.get("skip_ok", 0),
                 "api_error": result.get("api_error", 0),
+                "no_token": result.get("no_token", 0),
+                "unverifiable": result.get("unverifiable", 0),
                 "breaker": bool(result.get("breaker")),
                 "remaining": result.get("remaining", 0)})
         except Exception as ae:  # noqa: BLE001 - 审计失败不阻断轮换

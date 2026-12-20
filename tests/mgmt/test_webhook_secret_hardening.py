@@ -1269,6 +1269,42 @@ def test_rotation_auto_marks_complete_and_stops_polling(monkeypatch):
     assert calls == ["gitcode"], "完成态后不得继续空转上游/审计"
 
 
+def test_rotation_auto_no_token_blocks_completion_then_retries(monkeypatch):
+    """no_token 仓未处理成功时不得写完成标记；token 恢复后下一轮继续补做。"""
+    m = _rot_mod()
+    meta = {}
+    import src.domains.mgmt.user.db as db
+    monkeypatch.setattr(db, "get_meta_value", lambda k: meta.get(k, ""))
+    monkeypatch.setattr(db, "set_meta_value", lambda k, v: meta.__setitem__(k, v) or True)
+    monkeypatch.setattr(m, "_rotation_lock_key", lambda p: f"lk:{p}")
+    import src.kernel.lock as lk
+    monkeypatch.setattr(lk, "acquire_lock", lambda *a, **k: True)
+    monkeypatch.setattr(lk, "renew_lock", lambda *a, **k: True)
+    monkeypatch.setattr(lk, "release_lock", lambda *a, **k: True)
+    monkeypatch.setattr(m, "_load_rotation_cursor", lambda p, d: "")
+    monkeypatch.setattr(m, "_persist_rotation_cursor", lambda p, d, c: True)
+    results = iter([
+        {"scanned": 5, "rotated": 0, "skip_ok": 4, "no_token": 1, "api_error": 0,
+         "remaining": 0, "breaker": False, "next_cursor": ""},
+        {"scanned": 5, "rotated": 1, "skip_ok": 4, "no_token": 0, "api_error": 0,
+         "unverifiable": 1, "remaining": 0, "breaker": False, "next_cursor": ""},
+    ])
+    calls = []
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets",
+                        lambda **kw: calls.append(kw["provider"]) or next(results))
+    import src.domains.mgmt.auth.audit as audit_mod
+    audit_rows = []
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda event_type="", detail=None, **k: audit_rows.append(detail))
+    m.run_webhook_rotation_auto_cycle(providers=("gitcode",), dry_run=False)
+    assert meta.get("webhook_rotation_complete:gitcode:apply", "") != "1"
+    out2 = m.run_webhook_rotation_auto_cycle(providers=("gitcode",), dry_run=False)
+    assert out2["providers"]["gitcode"].get("completed") is True
+    assert meta["webhook_rotation_complete:gitcode:apply"] == "1"
+    assert len(calls) == 2
+    assert audit_rows[-1]["no_token"] == 0 and audit_rows[-1]["unverifiable"] == 1
+
+
 def test_rotation_auto_respects_breaker_cooldown(monkeypatch):
     m = _rot_mod()
     meta = {}
