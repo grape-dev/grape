@@ -44305,8 +44305,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "b6ee8702c",
-  "x-generated-at": "2026-12-19T18:28:38.534383+00:00",
-  "change_reason": "feat(webhook-rotation): add keyset cursor to rotation jobs",
-  "updated_at": "2026-12-19T18:29:08.747005+00:00"
+  "x-source-commit": "bf50c67ac",
+  "x-generated-at": "2026-12-20T00:28:00.656534+00:00",
+  "change_reason": "docs(api): note automatic webhook rotation scheduler",
+  "updated_at": "2026-12-20T00:28:30.772825+00:00"
 }

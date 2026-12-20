@@ -1114,6 +1114,10 @@ def admin_rotate_webhook_secrets(body: RotateWebhookSecretsBody,
     上游 hook；默认 limit=20/轮，0 使用服务端上限 200，SQL 层按 limit 限制读取行数。
     游标：每轮返回 next_cursor（按 repo_key keyset 翻页），留空提交时自动沿用该平台
     该模式上次进度，避免前 N 条 skip_ok 长期占满窗口。
+
+    日常无需人工调用：webhook alignment 15min 调度器默认自动执行
+    ``run_webhook_rotation_auto_cycle``（每平台按游标小批推进 + 连续出错熔断，
+    env WEBHOOK_ROTATION_AUTO_ENABLED=0 可关闭）；本接口保留作人工应急与分批放量。
     """
     from src.domains.mgmt.user.webhook_secret_rotation import (
         RotationJobConflict, submit_rotation_job,

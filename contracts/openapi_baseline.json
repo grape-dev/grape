@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "feat(webhook-rotation): add keyset cursor to rotation jobs",
-  "source_commit": "b6ee8702c"
+  "change_reason": "docs(api): note automatic webhook rotation scheduler",
+  "source_commit": "bf50c67ac"
 }

@@ -1261,3 +1261,120 @@ def test_get_bot_config_decrypts_platform_column_fallback(monkeypatch):
                             "cursor": lambda s: object()})()))
     out = ml.MgmtServiceLocal().get_bot_config("gitcode:acme/r")
     assert out["bot_token"] == "BOT-PLAIN" and out["webhook_token"] == "WH-PLAIN"
+
+
+def test_auto_rotation_cycle_runs_without_manual_submit(monkeypatch):
+    """自动定时任务：无需 POST 提交，按平台游标自跑并持久化 next_cursor。"""
+    m = _rot_mod()
+    calls = {}
+    persisted = []
+    monkeypatch.setattr("src.kernel.lock.acquire_lock", lambda *a, **kw: True)
+    monkeypatch.setattr("src.kernel.lock.renew_lock", lambda *a, **kw: True)
+    monkeypatch.setattr("src.kernel.lock.release_lock", lambda *a, **kw: True)
+    monkeypatch.setattr(m, "_load_rotation_cursor",
+                        lambda provider, dry: "gitcode:acme/r00" if provider == "gitcode" else "")
+    monkeypatch.setattr(m, "_persist_rotation_cursor",
+                        lambda provider, dry, nxt: persisted.append((provider, dry, nxt)))
+    monkeypatch.setattr(m, "rotate_all_repo_webhook_secrets", lambda **kw: (
+        calls.setdefault(kw["provider"], kw) and None) or {
+            "scanned": 20, "rotated": 1, "skip_ok": 19, "api_error": 0,
+            "remaining": 480, "breaker": False, "next_cursor": "gitcode:acme/r19"})
+    import src.domains.mgmt.auth.audit as audit_mod
+    monkeypatch.setattr(audit_mod, "log_audit", lambda *a, **kw: None)
+    out = m.run_webhook_rotation_auto_cycle(providers=("gitcode", "github"))
+    assert out["enabled"] is True
+    assert calls["gitcode"]["last_key"] == "gitcode:acme/r00"
+    assert calls["gitcode"]["dry_run"] is False
+    assert calls["gitcode"]["max_consecutive_errors"] == 3
+    assert persisted == [("gitcode", False, "gitcode:acme/r19")]
+    assert out["providers"]["github"] == {"skipped": "unsupported_platform"}
+
+
+def test_auto_rotation_can_be_disabled(monkeypatch):
+    m = _rot_mod()
+    monkeypatch.setenv("WEBHOOK_ROTATION_AUTO_ENABLED", "0")
+    assert m.run_webhook_rotation_auto_cycle()["enabled"] is False
+
+
+def test_rotate_all_circuit_breaker_stops_and_keeps_position(monkeypatch):
+    m = _rot_mod()
+    allrows = [(f"gitcode:acme/e{i}", 1, "", "") for i in range(5)]
+
+    class _Cur:
+        def __init__(self):
+            self.sql = ""
+            self.params = ()
+
+        def execute(self, sql, params=None):
+            self.sql = sql
+            self.params = params or ()
+            return self
+
+        def _rows(self):
+            cur = self.params[1] if "repo_key > ?" in self.sql else ""
+            return [r for r in allrows if r[0] > cur]
+
+        def fetchall(self):
+            return self._rows()[:int(self.params[-1])]
+
+        def fetchone(self):
+            return (len(self._rows()),)
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", type("L", (), {
+        "__enter__": lambda s: s, "__exit__": lambda s, *a: False})())
+    monkeypatch.setattr(m, "_prefetch_context", lambda *a, **kw: {})
+    monkeypatch.setattr(m, "rotate_repo_webhook_secret", lambda k, **kw: {
+        "repo_key": k, "action": "api_error", "hook_id": 0, "verified": False,
+        "error": "upstream 502"})
+    out = m.rotate_all_repo_webhook_secrets(dry_run=False, provider="gitcode", limit=5,
+                                           max_consecutive_errors=2)
+    assert out["scanned"] == 2 and out["breaker"] is True
+    assert out["next_cursor"] == "gitcode:acme/e1"
+    assert out["remaining"] == 3
+
+
+def test_alignment_worker_runs_auto_rotation_cycle(monkeypatch):
+    """调度器线程在每轮 alignment 后自动执行存量轮换，非人工触发。"""
+    import asyncio
+    import contextlib
+    import src.domains.mgmt.user.webhook_alignment as wa
+    import src.domains.mgmt.user.webhook_secret_rotation as rot
+    import src.domains.runtime.public as rt_pub
+
+    calls = []
+
+    class _DL:
+        async def __aenter__(self):
+            return True
+
+        async def __aexit__(self, *a):
+            return False
+
+    monkeypatch.setattr(rt_pub, "distributed_lock", lambda *a, **kw: _DL())
+    monkeypatch.setattr(wa, "_INITIAL_DELAY_SEC", 0)
+    monkeypatch.setattr(wa, "run_webhook_alignment_once", lambda: {"align": {}, "reconcile": {}})
+    monkeypatch.setattr(rot, "run_webhook_rotation_auto_cycle",
+                        lambda: calls.append("auto") or {"enabled": True, "providers": {}})
+
+    async def _main():
+        task = asyncio.create_task(wa._webhook_alignment_worker(interval=3600))
+        try:
+            for _ in range(100):
+                if calls:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_main())
+    assert calls, "alignment 定时循环必须自动调用轮换任务"

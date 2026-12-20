@@ -14,10 +14,15 @@
 
 依赖：需要一枚对目标仓有 hooks 管理权限的 token。路径 A 取全局 bot token；
 bot token 过期/无效时本函数只报 ``no_token``/``api_error``，不改任何数据。
+
+运行方式：由 15min 的 webhook alignment 调度器自动调用
+``run_webhook_rotation_auto_cycle()``，按平台游标每轮处理一小批并自动推进；
+同时保留管理端异步任务接口作为人工应急处置/分批放量入口。
 """
 from __future__ import annotations
 
 import contextvars
+import os
 import threading
 import time
 import uuid
@@ -693,7 +698,8 @@ def rotate_repo_webhook_secret(repo_key: str, *, dry_run: bool = True,
 
 def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gitcode",
                                     limit: int = 0, force: bool = False,
-                                    last_key: str = "", on_progress=None) -> dict:
+                                    last_key: str = "", on_progress=None,
+                                    max_consecutive_errors: int = 0) -> dict:
     """批量轮换（默认 dry-run）。只处理 ``provider`` 前缀、有 hook id 的托管仓。
 
     ``limit`` 服务端封顶 ``MAX_ROTATION_BATCH`` 条；传 0 表示使用上限，不再无限制扫全库。
@@ -735,7 +741,10 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
              "cursor": _last_key, "next_cursor": "",
              "scanned": 0, "rotated": 0, "skip_ok": 0, "no_token": 0,
              "api_error": 0, "no_hook": 0, "unverifiable": 0,
-             "remaining": 0, "errors": []}
+             "breaker": False, "remaining": 0, "errors": []}
+    _max_errors = max(0, int(max_consecutive_errors or 0))
+    _consecutive_errors = 0
+    _last_processed = ""
     ctx_token = _BATCH_CONTEXT.set(prefetch)
     try:
         for k in keys:
@@ -746,11 +755,15 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                 log.warning(f"webhook secret rotation: {k} failed: {type(e).__name__}: {e}")
                 r = {"repo_key": k, "action": "api_error", "hook_id": 0, "verified": False,
                      "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            _last_processed = k
             stats[r["action"]] = stats.get(r["action"], 0) + 1
             if r.get("unverifiable"):
                 stats["unverifiable"] += 1
             if r["action"] == "api_error":
                 stats["errors"].append({"repo_key": k, "error": r["error"]})
+                _consecutive_errors += 1
+            else:
+                _consecutive_errors = 0
             if callable(on_progress):
                 try:
                     progress_ok = on_progress()
@@ -761,15 +774,160 @@ def rotate_all_repo_webhook_secrets(*, dry_run: bool = True, provider: str = "gi
                         f"progress callback failed: {type(e).__name__}: {e}") from e
                 if progress_ok is False:
                     raise RotationLockLost("distributed lock lost during rotation")
+            if _max_errors > 0 and _consecutive_errors >= _max_errors:
+                stats["breaker"] = True
+                stats["breaker_reason"] = f"consecutive_api_errors>={_max_errors}"
+                log.warning(f"webhook secret rotation: breaker tripped for {provider} after "
+                            f"{_consecutive_errors} consecutive api_error at {k}")
+                break
     finally:
         _BATCH_CONTEXT.reset(ctx_token)
     stats["remaining"] = max(0, total - stats["scanned"])
-    if keys and len(rows) >= _lim and total > stats["scanned"]:
+    if stats["breaker"] and _last_processed:
+        # 熔断只推进到最后一个已处理仓，不跳过未处理的行
+        stats["next_cursor"] = _last_processed
+    elif keys and len(rows) >= _lim and total > stats["scanned"]:
         stats["next_cursor"] = keys[-1]
     log.info(f"webhook secret rotation batch: {stats['scanned']} scanned, "
              f"rotated={stats['rotated']} skip={stats['skip_ok']} "
              f"no_token={stats['no_token']} api_error={stats['api_error']} dry_run={dry_run}")
     return stats
+
+
+# ===== 自动定时任务入口（无人工；由 webhook alignment 15min 调度器驱动）=====
+
+AUTO_ROTATION_PROVIDERS = ("gitcode", "gitee")
+AUTO_ROTATION_BATCH_DEFAULT = 20
+AUTO_ROTATION_MAX_CONSECUTIVE_ERRORS_DEFAULT = 3
+
+
+def _auto_enabled() -> bool:
+    raw = str(os.environ.get("WEBHOOK_ROTATION_AUTO_ENABLED", "1") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _auto_batch_limit() -> int:
+    raw = str(os.environ.get("WEBHOOK_ROTATION_BATCH", "") or "").strip()
+    if not raw:
+        return AUTO_ROTATION_BATCH_DEFAULT
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        log.warning(f"WEBHOOK_ROTATION_BATCH invalid {raw!r}; using default "
+                    f"{AUTO_ROTATION_BATCH_DEFAULT}")
+        return AUTO_ROTATION_BATCH_DEFAULT
+    if n <= 0:
+        log.warning(f"WEBHOOK_ROTATION_BATCH invalid {n}; using default "
+                    f"{AUTO_ROTATION_BATCH_DEFAULT}")
+        return AUTO_ROTATION_BATCH_DEFAULT
+    return min(n, MAX_ROTATION_BATCH)
+
+
+def _auto_max_errors() -> int:
+    raw = str(os.environ.get("WEBHOOK_ROTATION_MAX_CONSECUTIVE_ERRORS", "") or "").strip()
+    if not raw:
+        return AUTO_ROTATION_MAX_CONSECUTIVE_ERRORS_DEFAULT
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return AUTO_ROTATION_MAX_CONSECUTIVE_ERRORS_DEFAULT
+
+
+def _auto_providers() -> tuple[str, ...]:
+    raw = str(os.environ.get("WEBHOOK_ROTATION_PROVIDERS", "") or "").strip()
+    if not raw:
+        return AUTO_ROTATION_PROVIDERS
+    out = tuple(p.strip() for p in raw.split(",") if p.strip())
+    return out or AUTO_ROTATION_PROVIDERS
+
+
+def run_webhook_rotation_auto_cycle(*, providers=None, limit: int | None = None,
+                                    dry_run: bool | None = None,
+                                    max_consecutive_errors: int | None = None) -> dict:
+    """自动轮换一轮：按平台读 meta 游标，跑一小批并持久化下一游标。
+
+    供 15min webhook alignment 调度器线程调用；每平台使用分布式锁，与人工异步
+    任务互斥。单平台失败/锁冲突只记该平台，不阻断其它平台。默认 apply（真实轮换），
+    可用 env ``WEBHOOK_ROTATION_AUTO_ENABLED=0`` 关闭、``WEBHOOK_ROTATION_DRY_RUN=1``
+    切演练、``WEBHOOK_ROTATION_BATCH`` 调整每轮仓数、``WEBHOOK_ROTATION_PROVIDERS``
+    指定平台。
+    """
+    if not _auto_enabled():
+        return {"enabled": False, "providers": {}}
+    _providers = tuple(providers or _auto_providers())
+    _limit = int(limit) if limit is not None else _auto_batch_limit()
+    if dry_run is None:
+        dry_run = str(os.environ.get("WEBHOOK_ROTATION_DRY_RUN", "0") or "0").strip().lower() in (
+            "1", "true", "yes", "on")
+    _max_errors = (int(max_consecutive_errors) if max_consecutive_errors is not None
+                   else _auto_max_errors())
+    summary = {"enabled": True, "providers": {}}
+    for provider in _providers:
+        if provider not in AUTO_ROTATION_PROVIDERS:
+            summary["providers"][provider] = {"skipped": "unsupported_platform"}
+            continue
+        lock_key = _rotation_lock_key(provider)
+        holder = f"webhook-rotation-auto:{uuid.uuid4().hex}"
+        acquired = False
+        try:
+            from src.kernel.lock import acquire_lock, release_lock, renew_lock
+            try:
+                acquired = bool(acquire_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
+            except Exception as e:  # noqa: BLE001 - 锁不可判定 fail-closed
+                log.warning(f"webhook rotation auto: lock check failed ({provider}): "
+                            f"{type(e).__name__}: {e}")
+                acquired = False
+            if not acquired:
+                summary["providers"][provider] = {"skipped": "locked_elsewhere"}
+                continue
+
+            def _renew() -> bool:
+                ok = bool(renew_lock(lock_key, ttl=ROTATION_LOCK_TTL, holder=holder))
+                if not ok:
+                    raise RotationLockLost("auto rotation lock renew returned false")
+                return True
+
+            cursor = _load_rotation_cursor(provider, bool(dry_run))
+            result = rotate_all_repo_webhook_secrets(
+                dry_run=bool(dry_run), provider=provider, limit=_limit,
+                last_key=cursor, on_progress=_renew,
+                max_consecutive_errors=_max_errors,
+            )
+            _persist_rotation_cursor(provider, bool(dry_run),
+                                     str(result.get("next_cursor") or ""))
+            summary["providers"][provider] = result
+            log.info(f"webhook rotation auto cycle {provider}: scanned={result.get('scanned')} "
+                     f"rotated={result.get('rotated')} skip_ok={result.get('skip_ok')} "
+                     f"api_error={result.get('api_error')} breaker={result.get('breaker')} "
+                     f"remaining={result.get('remaining')} next_cursor={result.get('next_cursor')}")
+            try:
+                from src.domains.mgmt.auth.audit import log_audit
+                log_audit("webhook_secret_rotation_auto", detail={
+                    "phase": "cycle", "provider": provider, "dry_run": bool(dry_run),
+                    "cursor": cursor, "next_cursor": result.get("next_cursor") or "",
+                    "scanned": result.get("scanned", 0),
+                    "rotated": result.get("rotated", 0),
+                    "skip_ok": result.get("skip_ok", 0),
+                    "api_error": result.get("api_error", 0),
+                    "breaker": bool(result.get("breaker")),
+                    "remaining": result.get("remaining", 0)})
+            except Exception as ae:  # noqa: BLE001 - 审计失败不阻断轮换
+                log.warning(f"webhook rotation auto: audit failed ({provider}): {ae}")
+        except RotationLockLost as e:
+            log.warning(f"webhook rotation auto: lock lost ({provider}): {e}")
+            summary["providers"][provider] = {"error": f"lock_lost: {e}"}
+        except Exception as e:  # noqa: BLE001 - 单平台失败不阻断其它平台/后续周期
+            log.warning(f"webhook rotation auto: cycle failed ({provider}): "
+                        f"{type(e).__name__}: {e}")
+            summary["providers"][provider] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        finally:
+            if acquired:
+                try:
+                    from src.kernel.lock import release_lock as _release
+                    _release(lock_key, holder=holder)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f"webhook rotation auto: release lock failed ({provider}): {e}")
+    return summary
 
 
 # ===== 异步任务入口（管理台 POST 立即返回 job id，避免同步请求超时/重复点击）=====
