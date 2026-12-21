@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub)",
-  "source_commit": "d1a5b2f12d"
+  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev 3dcc62d92f",
+  "source_commit": "fa7966c45f"
 }
