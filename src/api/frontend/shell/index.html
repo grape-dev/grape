@@ -207,10 +207,10 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div></div>
 <div class="wb-settings-nav"><a id="nav-settings-gitcode" href="#runtimes" onclick="event.preventDefault();app.nav('runtimes')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></a></div>
 </nav>
-<div class="sb-ft" id="sbFooter" style="position:relative">
-<div class="av" id="userAvatar" onclick="app._toggleUserMenu()" style="cursor:pointer">U</div>
-<div class="by" onclick="app._toggleUserMenu()" style="cursor:pointer"><span id="userName">User</span><span id="userRole">Maintainer</span></div>
-<div class="wb-user-end" onclick="app._toggleUserMenu()"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></div>
+<div class="sb-ft" id="sbFooter" style="position:relative;cursor:pointer" onclick="if(!event.target.closest('#sbUserMenu'))app._toggleUserMenu()">
+<div class="av" id="userAvatar">U</div>
+<div class="by"><span id="userName">User</span><span id="userRole">Maintainer</span></div>
+<div class="wb-user-end"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></div>
 <div id="sbUserMenu" style="display:none"></div>
 </div>
 </div>
