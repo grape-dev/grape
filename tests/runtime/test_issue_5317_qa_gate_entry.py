@@ -9,7 +9,11 @@
 from __future__ import annotations
 
 import inspect
+import os
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 RK = "gitcode:owner/repo"
@@ -102,9 +106,15 @@ def test_dispatch_paths_wire_python_injection():
         direct_executor._execute_agent_inner)
 
 
-def test_check_all_includes_deploy_venv_candidate():
-    text = (ROOT / "scripts" / "check-all.sh").read_text(encoding="utf-8")
-    assert '"/opt/grape/.venv/bin/python"' in text
-    deploy_pos = text.index('"/opt/grape/.venv/bin/python"')
-    fallback_pos = text.index('"python3"')
-    assert deploy_pos < fallback_pos
+def test_helper_selects_the_deploy_venv_interpreter():
+    deploy = Path("/opt/grape/.venv/bin/python")
+    competing = (ROOT / ".venv" / "bin" / "python",
+                 Path.home() / "grape" / ".venv" / "bin" / "python")
+    if not deploy.exists() or any(p.exists() for p in competing):
+        pytest.skip("部署 venv 缺失或仓内/家目录 venv 并存：候选优先级由 grape-python.sh 候选链决定")
+    env = {k: v for k, v in os.environ.items() if k != "GRAPE_PYTHON"}
+    env["PATH"] = "/usr/bin:/bin"
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "grape-python.sh")],
+                       capture_output=True, text=True, cwd=str(ROOT), env=env, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert Path(r.stdout.strip()).resolve() == deploy.resolve()
