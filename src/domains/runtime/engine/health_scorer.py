@@ -48,6 +48,7 @@ from src.domains.runtime.engine.health import (
     PROBE_CONCURRENT_STATUS as _PROBE_CONCURRENT_STATUS,
     is_concurrent_occupied as _is_concurrent_occupied,
 )
+from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 
 # ===== 配置（可环境变量调优）=====
 
@@ -795,23 +796,8 @@ _health_transition_total = None
 _health_recalc_total = None
 
 
-def _obs_counter(anchor: str, name: str, doc: str, labels=None):
-    from src.domains.insight import public as _obs_public
-    _reg = _obs_public.prometheus_registry()
-    _existing = getattr(_reg, anchor, None)
-    if _existing is not None:
-        return _existing
-    from prometheus_client import Counter
-    _counter = Counter(name, doc, labels or [], registry=_reg)
-    try:
-        setattr(_reg, anchor, _counter)
-    except Exception:  # noqa: BLE001
-        pass
-    return _counter
-
-
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
-    _health_transition_total = _obs_counter(
+    _health_transition_total = _obs_counter_mod.register(
         _HEALTH_TRANSITION_ANCHOR,
         "grape_runtime_health_transition_total",
         "runtime health score/degraded transitions by event and reason (issue #7470)",
@@ -821,7 +807,7 @@ except Exception as _e:  # noqa: BLE001
     log.warning(f"health transition counter unavailable: {type(_e).__name__}: {_e}")
 
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
-    _health_recalc_total = _obs_counter(
+    _health_recalc_total = _obs_counter_mod.register(
         _RECALC_ANCHOR,
         "grape_runtime_machine_health_recalc_total",
         "forced runtime health recalc calls by outcome (issue #7470)",
@@ -833,21 +819,13 @@ except Exception as _e:  # noqa: BLE001
 
 def metrics_health_transition(event: str, reason: str) -> None:
     """健康跃迁计数（event=health_zeroed/health_recovered/...，reason=原因码）。"""
-    if _health_transition_total is not None:
-        try:
-            _health_transition_total.labels(
-                event=event, reason=reason or "unknown").inc()
-        except Exception:  # noqa: BLE001
-            pass
+    _obs_counter_mod.increment(
+        _health_transition_total, event=event, reason=reason or "unknown")
 
 
 def metrics_machine_health_recalc(outcome: str) -> None:
     """强制重算入口调用计数（outcome=ok/not_found）。"""
-    if _health_recalc_total is not None:
-        try:
-            _health_recalc_total.labels(outcome=outcome or "unknown").inc()
-        except Exception:  # noqa: BLE001
-            pass
+    _obs_counter_mod.increment(_health_recalc_total, outcome=outcome or "unknown")
 
 
 def _sandbox_auto_reset_enabled() -> bool:
@@ -1054,18 +1032,38 @@ def _log_health_transition(runtime_id: int, data: dict) -> None:
         return
     _reason = (data.get("health_degrade_reason")
                or data.get("health_reason") or "")
-    log.warning("runtime_health_transition: " + json.dumps({
-        "event": event,
-        "runtime_id": runtime_id,
-        "prev_score": prev_score,
-        "new_score": new_score,
-        "reason": _reason,
-        "heartbeat_alive": bool(data.get("heartbeat_alive")),
-    }, ensure_ascii=False))
-    metrics_health_transition(event, _reason)
+    # A13：一次健康跃迁在 Tempo 是一条可检索 span，在 Pyroscope 按 feature 归因；
+    # OTel/Pyroscope 未启用时两者都是零开销空上下文。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.health.transition", {
+            "runtime_id": runtime_id,
+            "event": event,
+            "reason": _reason or "unknown",
+            "prev_score": prev_score,
+            "new_score": new_score,
+    }), feature_profile({"feature": "runtime.health", "operation": "transition"}):
+        log.warning("runtime_health_transition: " + json.dumps({
+            "event": event,
+            "runtime_id": runtime_id,
+            "prev_score": prev_score,
+            "new_score": new_score,
+            "reason": _reason,
+            "heartbeat_alive": bool(data.get("heartbeat_alive")),
+        }, ensure_ascii=False))
+        metrics_health_transition(event, _reason)
 
 
 def _compute_and_persist(runtime_id: int) -> dict:
+    """健康分重算的一次性 span/profile 包装（A13）；未启用时零开销。"""
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.health.compute", {"runtime_id": runtime_id}), \
+            feature_profile({"feature": "runtime.health", "operation": "compute"}):
+        return _compute_and_persist_impl(runtime_id)
+
+
+def _compute_and_persist_impl(runtime_id: int) -> dict:
     """计算健康分并持久化到 DB + 更新内存缓存。返回健康度数据 dict。
 
     Issue #135: 心跳判定优先于失败率计算。

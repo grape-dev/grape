@@ -27,6 +27,7 @@
 - 启动期并发占用 → `concurrent_occupied` degraded，不进入 `probe_fail_count` 连败链。
 - 0 分引擎强制重算后心跳恢复即回到原分（`POST /api/runtime/admin/machine-health/{id}/recalc`）。
 - 重注册幂等（既有 upsert 键）不产生重复引擎行。
+
 ## 观测覆盖（A13 口径）
 
 - **Metrics**：新增 `grape_runtime_health_transition_total{event,reason}`（健康跃迁）、
@@ -34,4 +35,9 @@
   `grape_runtime_reregister_event_total{event,trigger,result}`（重注册触发/成功/失败）。
   三者在 `health_scorer` / `agent` 内按既有 registry 锚点模式注册，`/metrics` 出样本。
 - **Logs**：`runtime_health_transition` / `runtime_reregister_event` / recalc 结构化日志保留，与 Counter 同源同原因码。
-- **Traces/Profile**：健康跃迁与重注册是周期心跳/后台线程路径，非单请求 span；沿用既有任务终态 span，本方案不新增 Tempo span，亦无新增 profile 点。
+- **Traces**：`runtime.reregister.cycle`（重注册触发/结果，属性 trigger/engine_count/ok/runtime_ids）与
+  `runtime.health.transition`（健康跃迁事件，属性 event/reason/prev_score/new_score）经
+  `src.kernel.otel.feature_span` 建 span；`runtime.health.compute` 覆盖一次健康分重算。OTel 未启用时零开销空上下文。
+- **Profile**：上述路径外层包 `src.kernel.profiling.feature_profile({"feature": "runtime.reregister|runtime.health"})`；
+  runtime 进程入口（`engine/agent.py::main`、`api/grape_worker_server.py` lifespan）调用
+  `configure_from_env`，未设 `GRAPE_PYROSCOPE_ENDPOINT` 时零开销 no-op。

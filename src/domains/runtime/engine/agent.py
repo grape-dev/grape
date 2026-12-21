@@ -41,6 +41,7 @@ from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
 # Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
 # 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
+from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 # Issue #4423：worker 侧 QA 交付环境装配与 direct 共用 repogit 交付段的唯一实现
 # （顶层符号导入 → tests/test_import_symbol_integrity.py 覆盖缺符号；此前 worker 侧
 #  `delivery_info` / `GRAPE_DELIVERY_*` 全文 0 命中，交付环境只存在于 direct 的注释里）。
@@ -1780,23 +1781,8 @@ _REREGISTER_ANCHOR = "_grape_runtime_reregister_event_total"
 _reregister_event_total = None
 
 
-def _obs_counter(anchor: str, name: str, doc: str, labels=None):
-    from src.domains.insight import public as _obs_public
-    _reg = _obs_public.prometheus_registry()
-    _existing = getattr(_reg, anchor, None)
-    if _existing is not None:
-        return _existing
-    from prometheus_client import Counter
-    _counter = Counter(name, doc, labels or [], registry=_reg)
-    try:
-        setattr(_reg, anchor, _counter)
-    except Exception:  # noqa: BLE001
-        pass
-    return _counter
-
-
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
-    _reregister_event_total = _obs_counter(
+    _reregister_event_total = _obs_counter_mod.register(
         _REREGISTER_ANCHOR,
         "grape_runtime_reregister_event_total",
         "worker re-register events by event/trigger/result (issue #7470)",
@@ -1808,13 +1794,9 @@ except Exception as _e:  # noqa: BLE001
 
 def metrics_reregister(event: str, trigger: str = "", result: str = "") -> None:
     """重注册事件计数（event=reregister_trigger/reregistered/reregister_failed）。"""
-    if _reregister_event_total is not None:
-        try:
-            _reregister_event_total.labels(
-                event=event, trigger=trigger or "unknown",
-                result=result or "unknown").inc()
-        except Exception:  # noqa: BLE001
-            pass
+    _obs_counter_mod.increment(
+        _reregister_event_total, event=event, trigger=trigger or "unknown",
+        result=result or "unknown")
 
 
 def _fast_install_triggered(installed, scan_fn=None) -> list:
@@ -1857,6 +1839,27 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
                             fast_interval: float | None = None,
                             reregister_interval: float | None = None,
                             scan_fn=None, reregister_fn=None, probe_fn=None) -> dict:
+    # A13：一次重注册在 Tempo 是一条可检索 span，在 Pyroscope 按 feature 归因；
+    # 未启用 OTel/Pyroscope 时两者都是零开销空上下文。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.reregister.cycle", {
+            "force": bool(force),
+            "engine_count": len(installed or []),
+    }), feature_profile({"feature": "runtime.reregister", "operation": "cycle"}):
+        return await _reregister_cycle_impl(
+            client, installed, device_name, now=now,
+            last_reregister=last_reregister, last_fast_scan=last_fast_scan,
+            cli_version=cli_version, force=force, fast_interval=fast_interval,
+            reregister_interval=reregister_interval, scan_fn=scan_fn,
+            reregister_fn=reregister_fn, probe_fn=probe_fn)
+
+
+async def _reregister_cycle_impl(client, installed, device_name, *, now, last_reregister,
+                                 last_fast_scan, cli_version: str = "", force: bool = False,
+                                 fast_interval: float | None = None,
+                                 reregister_interval: float | None = None,
+                                 scan_fn=None, reregister_fn=None, probe_fn=None) -> dict:
     _fast_iv = _FAST_DISCOVER_INTERVAL if fast_interval is None else fast_interval
     _rr_iv = _REREGISTER_INTERVAL if reregister_interval is None else reregister_interval
     _state = {"did": False, "triggered_by": "", "ok": True,
@@ -1877,6 +1880,9 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
 
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
+    from src.kernel.otel import annotate_current_span as _annotate_span
+    _annotate_span(trigger=_state["triggered_by"],
+                   engine_count=len(installed or []))
     log.info("runtime_reregister_event: " + json.dumps({
         "event": "reregister_trigger", "trigger": _state["triggered_by"],
         "engine_count": len(installed or [])}))
@@ -1934,6 +1940,10 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
     if _state.get("partial_invalid_ids"):
         # 部分回填：把「下次周期重注册到期时刻」提前到 backoff 之后（见常量注释）
         _state["last_reregister"] = now - _rr_iv + min(_rr_iv, _PARTIAL_ID_REREGISTER_BACKOFF)
+    from src.kernel.otel import annotate_current_span as _annotate_span
+    _annotate_span(ok=bool(_state.get("ok")),
+                   runtime_ids=_state.get("runtime_ids"),
+                   partial_invalid_ids=_state.get("partial_invalid_ids"))
     return _state
 
 
@@ -7384,6 +7394,14 @@ def main():
     # 的重启循环在服务端看到的是零 401，直到换新 token（hash 变化）或人工删终态。
     if _startup_credential_guard(token):
         raise SystemExit(42)
+
+    # A13：runtime 进程内 Pyroscope feature 级采集入口（未设 GRAPE_PYROSCOPE_ENDPOINT
+    # 时零开销 no-op）；重注册/健康分路径的 feature_profile 标签据此生效。
+    try:
+        from src.kernel.profiling import configure_from_env as _configure_profile
+        _configure_profile("grape-runtime")
+    except Exception as _pe:
+        log.warning(f"profiling setup skipped: {_pe}")
 
     _ensure_policy_manager_or_exit()
 

@@ -404,3 +404,60 @@ class TestObservabilityMetrics:
         after = _read_counter(c, event="reregister_trigger",
                               trigger="forced", result="unknown")
         assert after == before + 1
+
+
+def _capture_feature_spans(monkeypatch):
+    """记录 feature_span 名（OTel 未启用时它是空上下文，这里只验接线）。"""
+    import src.kernel.otel as otel
+
+    rec = []
+
+    class _Ctx:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            rec.append(self.name)
+            return None
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(otel, "feature_span", lambda name, attrs=None: _Ctx(name))
+    return rec
+
+
+class TestObservabilitySpans:
+    """Issue #7470 QA（架构 A13 F1）：重注册/健康跃迁/重算必须接 Tempo span。"""
+
+    def test_reregister_cycle_span_wired(self, monkeypatch):
+        import asyncio
+        from src.domains.runtime.engine import agent as agent_mod
+        rec = _capture_feature_spans(monkeypatch)
+
+        async def _fake_rereg(client, installed, device_name, cli_version=""):
+            return [7], {7: "coding"}, installed
+
+        asyncio.run(agent_mod._reregister_cycle(
+            object(), [{"name": "coding"}], "dev",
+            now=1000.0, last_reregister=0.0, last_fast_scan=0.0, force=True,
+            reregister_fn=_fake_rereg, probe_fn=lambda *a, **k: None))
+        assert "runtime.reregister.cycle" in rec, "重注册链路必须有 span"
+
+    def test_health_transition_span_wired(self, monkeypatch):
+        rec = _capture_feature_spans(monkeypatch)
+        rid = 7470902
+        health_scorer._cache[rid] = {
+            "score": 0, "data": {"health_score": 0, "health_degraded": False},
+        }
+        try:
+            health_scorer._log_health_transition(rid, {
+                "health_score": 100, "health_degraded": False})
+        finally:
+            health_scorer._cache.pop(rid, None)
+        assert "runtime.health.transition" in rec, "健康跃迁必须有 span"
+
+    def test_health_compute_span_wired(self, monkeypatch):
+        rec = _capture_feature_spans(monkeypatch)
+        _compute(_row(1, "online", _now_iso(), 1, 1, "ok"))
+        assert "runtime.health.compute" in rec, "健康分重算必须有 span"
