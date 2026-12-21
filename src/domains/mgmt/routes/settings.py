@@ -5027,35 +5027,12 @@ def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session
     return {"status": "deleted"}
 
 
-def _mock_sandbox_providers(q: str, page: int, page_size: int) -> dict:
-    """临时演示 mock：GRAPE_MOCK=1 时返回模拟沙箱平台，不落库。"""
-    providers = [
-        {"id": 1, "name": "GitCode 云沙箱", "platform": "gitcode", "endpoint": "https://gitcode.com",
-         "api_key": "***", "extra_config": {}, "enabled": True, "scope": "global", "user_id": "",
-         "repo_key": "", "max_sandboxes": 10, "updated_at": "", "runtime_credential_id": 1,
-         "credential_name": "GitCode 云沙箱"},
-        {"id": 2, "name": "本地 Docker", "platform": "docker", "endpoint": "unix:///var/run/docker.sock",
-         "api_key": "", "extra_config": {}, "enabled": True, "scope": "global", "user_id": "",
-         "repo_key": "", "max_sandboxes": 5, "updated_at": "", "runtime_credential_id": 0,
-         "credential_name": "本地 Docker"},
-    ]
-    if q:
-        ql = q.lower()
-        providers = [p for p in providers if ql in p["name"].lower() or ql in p["platform"].lower()]
-    start = (page - 1) * page_size
-    return {"providers": providers[start:start + page_size], "total": len(providers),
-            "page": page, "page_size": page_size}
-
-
 @router.get("/sandbox-providers", operation_id="settings_sandbox_providers",
             summary="List sandbox providers",
             description="Lists system + current user's sandbox providers. api_key is masked. Supports search and pagination.")
 def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
                            user: dict = Depends(require_no_session_token)):
     """v3 §3.1.1：列出 Provider（系统 + 当前用户）。api_key 脱敏。支持搜索和分页。"""
-    import os
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_sandbox_providers(q, page, page_size)
     from src.kernel.session_manager import db, db_lock
     q = (q or "").strip()
     search_where = ""

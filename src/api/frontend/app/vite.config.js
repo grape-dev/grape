@@ -71,7 +71,9 @@ export default defineConfig({
           'forgot-view': /^[fF]orgot-[vV]iew-.*\.css$/,
           'my-feedback': /^my-feedback-.*\.css$/,
           'my-feedback-detail': /^my-feedback-detail-.*\.css$/,
-          'im-channel': /^im-channel-.*\.css$/,
+          // ImChannel 同时被 im-channel 与 account-view 引用后，Vite 会把它的样式拆成共享
+          // CSS chunk（ImChannel-<hash>.css），两种命名都要归到 im-channel.css 进 all-views。
+          'im-channel': /^(?:im-channel|ImChannel)-.*\.css$/,
           organizations: /^organizations-.*\.css$/,
           pipeline: /^[pP]ipeline-.*\.css$/,
           'agent-view': /^[aA]gent-[vV]iew-.*\.css$/,

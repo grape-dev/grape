@@ -27,177 +27,6 @@ from src.domains.mgmt.routes import _vcs_error_map
 
 router = APIRouter(prefix="/api/scenes", tags=["scenes"])
 
-
-def _mock_scene_market(page: int, page_size: int, featured_only: int = 0, limit: int = 0) -> dict:
-    """临时演示 mock：GRAPE_MOCK=1 时返回模拟场景市场，不落库。"""
-    items = [
-        {"id": 9001, "name": "general-dev", "display_name": "通用开发", "version": "1.0.0",
-         "market_description": "通用的全链路研发 Loop，从需求收集到部署运维",
-         "icon": "", "category_id": 1, "cat_l1_id": 1, "cat_l2_id": 0,
-         "category": "IT研发 / 基础设施", "tags": ["研发", "全链路"],
-         "is_featured": 1, "like_count": 42, "liked_by_me": False,
-         "skills": ["vod-cli", "issue-cli", "coding-cli", "qa-cli", "deploy-cli"],
-         "recommended_template": "", "repo_count": 1162, "scope": "official", "health": None},
-        {"id": 9002, "name": "cloud-native-dev", "display_name": "云原生开发", "version": "1.0.0",
-         "market_description": "云原生容器化开发 Loop，支持 K8s",
-         "icon": "", "category_id": 2, "cat_l1_id": 1, "cat_l2_id": 0,
-         "category": "IT研发 / 基础设施", "tags": ["K8s", "容器"],
-         "is_featured": 1, "like_count": 28, "liked_by_me": False,
-         "skills": ["vod-cli", "issue-cli", "coding-cli", "cloud-deploy"],
-         "recommended_template": "", "repo_count": 25, "scope": "official", "health": None},
-        {"id": 9003, "name": "iac-dev", "display_name": "IaC 开发", "version": "1.0.0",
-         "market_description": "基础设施即代码 Loop，使用 Terraform 管理云资源",
-         "icon": "", "category_id": 2, "cat_l1_id": 1, "cat_l2_id": 0,
-         "category": "IT研发 / 基础设施", "tags": ["Terraform", "IaC"],
-         "is_featured": 1, "like_count": 9, "liked_by_me": False,
-         "skills": ["iac-vod", "iac-issue", "iac-coding", "iac-qa", "iac-sre"],
-         "recommended_template": "", "repo_count": 15, "scope": "official", "health": None},
-        {"id": 9004, "name": "multi-platform-publish", "display_name": "多平台发文", "version": "1.0.0",
-         "market_description": "多平台发文场景",
-         "icon": "", "category_id": 3, "cat_l1_id": 2, "cat_l2_id": 0,
-         "category": "运营域 / 内容与商品", "tags": ["运营"],
-         "is_featured": 1, "like_count": 0, "liked_by_me": False,
-         "skills": ["article-vod", "article-issue", "article-coding", "article-qa", "article-sre"],
-         "recommended_template": "", "repo_count": 0, "scope": "official", "health": None},
-        {"id": 9005, "name": "agent-dev", "display_name": "Agent 开发", "version": "1.0.0",
-         "market_description": "面向 Agent 能力包开发的 Loop",
-         "icon": "", "category_id": 1, "cat_l1_id": 1, "cat_l2_id": 0,
-         "category": "IT研发 / 技能开发", "tags": ["Agent", "Skill"],
-         "is_featured": 1, "like_count": 15, "liked_by_me": False,
-         "skills": ["vod-cli", "coding-cli", "qa-cli"],
-         "recommended_template": "", "repo_count": 8, "scope": "official", "health": None},
-        {"id": 9006, "name": "weekly-report", "display_name": "运营周报自动化", "version": "1.0.0",
-         "market_description": "自动汇总运营数据生成周报",
-         "icon": "", "category_id": 3, "cat_l1_id": 2, "cat_l2_id": 0,
-         "category": "运营域 / 数据分析", "tags": ["周报", "自动化"],
-         "is_featured": 1, "like_count": 6, "liked_by_me": False,
-         "skills": ["data-vod", "data-issue", "data-coding", "data-qa"],
-         "recommended_template": "", "repo_count": 3, "scope": "official", "health": None},
-    ]
-    if featured_only:
-        items = [it for it in items if it.get("is_featured")]
-    total = len(items)
-    if limit and limit > 0:
-        items = items[:limit]
-    return {"scenes": items, "total": total, "page": page, "page_size": page_size}
-
-
-def _mock_scene_market_detail(market_id: int) -> Optional[dict]:
-    """临时演示 mock：GRAPE_MOCK=1 时返回模拟场景市场详情（与列表 9001+ 对应），不落库。"""
-    data = _mock_scene_market(1, 100)
-    for item in data.get("scenes", []):
-        if int(item.get("id") or 0) != int(market_id):
-            continue
-        names = [str(n) for n in (item.get("skills") or [])]
-        rows = {}
-        if names:
-            try:
-                rows = _rt_scenes.resolve_skills_by_names(names)
-            except Exception:
-                rows = {}
-        skills_detail = []
-        for name in names:
-            row = rows.get(name)
-            agent = (row[3] if row and len(row) > 3 else "") or (
-                "vod" if "vod" in name else
-                "issue" if "issue" in name else
-                "coding" if "coding" in name else
-                "qa" if "qa" in name else
-                "sre" if ("sre" in name or "deploy" in name) else "")
-            skills_detail.append({
-                "skill_id": (row[0] if row else 0),
-                "name": name,
-                "display_name": (row[2] if row and len(row) > 2 and row[2] else name),
-                "agent_type": agent,
-                "role_desc": (row[4] if row and len(row) > 4 else "") or "",
-                "scope": (row[5] if row and len(row) > 5 and row[5] else "official") or "official",
-                "skill_deleted": False,
-            })
-        cat_parts = [p.strip() for p in str(item.get("category") or "").split("/") if p.strip()]
-        category = {
-            "l1": ({"id": item.get("cat_l1_id", 0), "name": cat_parts[0]} if cat_parts else None),
-            "l2": ({"id": item.get("cat_l2_id", 0), "name": cat_parts[1]} if len(cat_parts) > 1 else None),
-        }
-        desc = item.get("market_description", "")
-        return {
-            "id": item["id"],
-            "name": item["name"],
-            "display_name": item["display_name"],
-            "version": item.get("version", "1.0.0"),
-            "market_description": desc,
-            "icon": item.get("icon", ""),
-            "category_id": item.get("category_id", 0),
-            "category_name": cat_parts[-1] if cat_parts else "",
-            "cat_l1_id": item.get("cat_l1_id", 0),
-            "cat_l2_id": item.get("cat_l2_id", 0),
-            "category": category,
-            "tags": item.get("tags", []),
-            "is_featured": item.get("is_featured", 0),
-            "like_count": item.get("like_count", 0),
-            "dislike_count": 0,
-            "intro": {"scope": desc},
-            "reaction": {"mine": 0, "like_count": item.get("like_count", 0), "dislike_count": 0},
-            "practice_count": 0,
-            "comment_count": 0,
-            "repo_count": item.get("repo_count", 0),
-            "liked_by_me": False,
-            "skills": skills_detail,
-            "template": None,
-            "repos": [],
-            "recommended_template": item.get("recommended_template", ""),
-            "scope": item.get("scope", "official"),
-            "nodes_raw": [{"skill": n} for n in names],
-            "preset_custom_fields": "[]",
-        }
-    return None
-
-
-def _mock_scenes_with_pipeline(page, page_size) -> dict:
-    """临时演示 mock：GRAPE_MOCK=1 时返回模拟场景列表（含流水线节点），不落库。"""
-
-    def _node(tag, skill, sid):
-        return {"id": tag, "tag": tag, "skill": skill, "skill_id": sid,
-                "skill_display_name": skill}
-
-    items = [
-        {"id": "s1", "name": "general-dev", "display_name": "通用开发",
-         "description": "PR 订阅 main · 通用全链路研发场景",
-         "work_branch": "main", "created_by": "Zoe_min", "scene_type": "standard",
-         "pr_subscription_enabled": True, "ready": True, "missing_skills": [],
-         "linked_repos": [], "is_pinned": 1, "pinned_at": "2026-12-18 10:00",
-         "pipeline": {"name": "通用开发", "onboarding": "repo-onboarding",
-                      "nodes": [_node("vod", "vod-cli", 1), _node("issue", "issue-cli", 2),
-                                _node("coding", "coding-cli", 3), _node("qa", "qa-cli", 4),
-                                _node("sre", "sre-cli", 5)]}},
-        {"id": "s2", "name": "cloud-native", "display_name": "云原生开发",
-         "description": "云原生容器化开发场景，支持 K8s",
-         "work_branch": "main", "created_by": "Mika", "scene_type": "standard",
-         "pr_subscription_enabled": False, "ready": True, "missing_skills": [],
-         "linked_repos": [], "is_pinned": 0, "pinned_at": "",
-         "pipeline": {"name": "云原生开发", "onboarding": "repo-onboarding",
-                      "nodes": [_node("vod", "vod-cli", 1), _node("issue", "issue-cli", 2),
-                                _node("coding", "coding-cli", 3), _node("sre", "cloud-deploy", 6)]}},
-        {"id": "s3", "name": "iac-dev", "display_name": "IaC 开发",
-         "description": "基础设施即代码，使用 Terraform 管理云资源",
-         "work_branch": "iac", "created_by": "adminhappy", "scene_type": "standard",
-         "pr_subscription_enabled": False, "ready": True, "missing_skills": [],
-         "linked_repos": [], "is_pinned": 0, "pinned_at": "",
-         "pipeline": {"name": "IaC 开发", "onboarding": "repo-onboarding",
-                      "nodes": [_node("vod", "iac-vod", 7), _node("issue", "iac-issue", 8),
-                                _node("coding", "iac-coding", 9), _node("qa", "iac-qa", 10),
-                                _node("sre", "iac-sre", 11)]}},
-        {"id": "s4", "name": "weekly-report", "display_name": "运营周报自动化",
-         "description": "自动汇总运营数据生成周报",
-         "work_branch": "main", "created_by": "adminhappy", "scene_type": "standard",
-         "pr_subscription_enabled": False, "ready": True, "missing_skills": [],
-         "linked_repos": [], "is_pinned": 0, "pinned_at": "",
-         "pipeline": {"name": "运营周报自动化", "onboarding": "repo-onboarding",
-                      "nodes": [_node("vod", "data-vod", 12), _node("issue", "data-issue", 13),
-                                _node("coding", "data-coding", 14), _node("qa", "data-qa", 15)]}},
-    ]
-    return {"scenes": items, "total": len(items), "mine_total": 2, "all_total": len(items)}
-
-
 # Issue #862：体验模板创建总闸（#357 P1-C 引入，原 30s）。实测 domain-swarm
 # 全流程 ≈30s 压线撞闸（shallow clone ~3s + git add ~3s + force push ~16s +
 # 建仓/托管 API），模板工作区 ≈126MB。放宽至 45s 覆盖慢尾分布，仍远低于
@@ -708,8 +537,6 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     - created_by（「个人」作用域）：按创建人精确过滤，列表与 total 同条件，
       前端只在切换作用域时传参，不传即全仓
     """
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_scenes_with_pipeline(page, page_size)
     from src.api.pipeline_config import get_scenes, get_pipeline_config, _count_scenes_from_db
     from src.kernel.repo_key import to_repo_key
     repo_key = _resolve_scene_repo_key(repo, user)
@@ -1651,8 +1478,6 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     scope: official / repo / org；空=普通市场（不返回 org 系统模板）。
     repo: scope=repo 时按 repo_key 过滤（owner/repo 格式）。
     """
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_scene_market(page, page_size, featured_only=featured_only, limit=limit)
     from src.domains.mgmt.user.db import (list_scene_market, batch_scene_liked,
                              batch_scene_repo_count, list_category_dict,
                              category_path_from_map, list_scene_categories)
@@ -1929,8 +1754,6 @@ def list_scene_comments(market_id: str,
     """场景用户评论（Issue #6780）：默认最新在前，每页 20 条、上限 50。"""
     from src.domains.mgmt.user.db import list_scene_comments as _list
     mid = _scene_id_or_4xx(market_id)
-    if os.environ.get("GRAPE_MOCK") == "1" and _mock_scene_market_detail(mid) is not None:
-        return {"comments": [], "total": 0, "page": 1, "page_size": 20}
     _load_scene_or_404(mid)
     page = max(1, int(page or 1))
     page_size = min(_SCENE_COMMENT_PAGE_MAX,
@@ -2008,11 +1831,6 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "SCENE_ID_INVALID", "message": "场景标识无效"})
     market_id = market_id_int
-
-    if os.environ.get("GRAPE_MOCK") == "1":
-        _mock_detail = _mock_scene_market_detail(market_id)
-        if _mock_detail is not None:
-            return _mock_detail
 
     scene = _load_scene_or_404(market_id)
 

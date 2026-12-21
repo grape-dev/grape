@@ -200,9 +200,7 @@
 
       <!-- ===== 详情视图 ===== -->
       <template v-if="view === 'detail' && detail && !editMode">
-        <div class="kv-back">
-          <button class="bt bt-o bt-s" @click="backToList">← {{ t('back_to_list') }}</button>
-        </div>
+        <AGBreadcrumb :items="detailCrumbs" />
 
         <!-- 头部卡片：标签 + 元数据 + 操作按钮 -->
         <div class="cd kv-head-card">
@@ -357,9 +355,7 @@
 
       <!-- ===== 编辑视图 ===== -->
       <template v-if="view === 'detail' && detail && editMode">
-        <div class="kv-back">
-          <button class="bt bt-o bt-s" @click="cancelEdit">← {{ t('back_to_list') }}</button>
-        </div>
+        <AGBreadcrumb :items="editCrumbs" />
         <div class="cd kv-head-card">
           <div class="cd-h" style="margin-bottom: 16px">
             <h2 class="kv-card-title">{{ t('edit_title') }}</h2>
@@ -427,9 +423,7 @@
 
       <!-- ===== 新增视图 ===== -->
       <template v-if="view === 'create' && createForm">
-        <div class="kv-back">
-          <button class="bt bt-o bt-s" @click="cancelCreate">← {{ t('back_to_list') }}</button>
-        </div>
+        <AGBreadcrumb :items="createCrumbs" />
         <div class="cd kv-head-card">
           <div class="cd-h" style="margin-bottom: 16px">
             <h2 class="kv-card-title">{{ t('entry_title') }}</h2>
@@ -688,6 +682,7 @@
 // unified Vite chunk pipeline. Equivalent migration of the Options-API original:
 // list/detail/edit/create four views + agent/scene ref management + file import.
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 
 const G = globalThis
 
@@ -736,6 +731,28 @@ const sceneTrack = ref(null)
 function t(key, params) {
   return G.I18N.t('knowledge.' + key, params || {})
 }
+function detailCrumbLabel() {
+  return (detail.value && (detail.value.name || knowledgeTitle(detail.value))) || t('info_title')
+}
+const detailCrumbs = computed(function () {
+  return [
+    { label: G.I18N.t('app.crumb.knowledge'), onClick: backToList },
+    { label: detailCrumbLabel() },
+  ]
+})
+const editCrumbs = computed(function () {
+  return [
+    { label: G.I18N.t('app.crumb.knowledge'), onClick: backToList },
+    { label: detailCrumbLabel(), onClick: cancelEdit },
+    { label: t('edit_title') },
+  ]
+})
+const createCrumbs = computed(function () {
+  return [
+    { label: G.I18N.t('app.crumb.knowledge'), onClick: cancelCreate },
+    { label: t('entry_title') },
+  ]
+})
 function currentRepo() {
   try {
     const c = G.app.currentRepo()

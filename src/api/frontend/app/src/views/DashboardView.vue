@@ -12,9 +12,7 @@
 
     <!-- ═══ 创建新场景模式 ═══ -->
     <template v-else-if="mode === 'create'">
-      <button class="wb-back-btn" style="margin-bottom: 12px" @click="exitCreateMode()">
-        ← LOOP
-      </button>
+      <AGBreadcrumb :items="createCrumbs" />
       <div class="cd dbv-headcard">
         <div class="dbv-headrow">
           <div
@@ -263,9 +261,7 @@
       <div v-if="detailError" class="error">{{ detailError }}</div>
       <div v-else-if="!detail" class="loading">{{ t('loading') }}</div>
       <template v-else>
-        <button class="wb-back-btn" style="margin-bottom: 12px" @click="G.app.nav('dash')">
-          ← LOOP
-        </button>
+        <AGBreadcrumb :items="detailCrumbs" />
         <!-- 名称/描述卡片（内联编辑） -->
         <div class="cd dbv-headcard">
           <div class="dbv-headrow">
@@ -1840,6 +1836,7 @@ import {
   sceneCreateDoneTarget,
 } from '../lib/linked-repo.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 
 const G = globalThis
 
@@ -1934,7 +1931,7 @@ watch(sceneView, function (v) {
 const sceneMineTotal = ref(null)
 const sceneAllTotal = ref(0)
 let sceneSearchTimer = null
-const PAGE_SIZES = [10, 20, 50, 100]
+const PAGE_SIZES = [12, 24, 48]
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1956,7 +1953,7 @@ function pt(key, params) {
   })
 }
 const initialScenePageSize = Number(G.window._sceneListPageSize)
-const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : 10)
+const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : 12)
 const sceneGotoDraft = ref(String(scenePage.value))
 const scenePagerTotal = computed(() =>
   Number(sceneTotal.value || 0) > 0 ? Number(sceneTotal.value) : scenes.value.length
@@ -4226,6 +4223,18 @@ function exitCreateMode() {
   clearDashDraft(dashOwner.value, dashName.value, 'create')
   app().nav('dash')
 }
+const createCrumbs = computed(function () {
+  return [
+    { label: 'Loop', onClick: exitCreateMode },
+    { label: t('add_scene') },
+  ]
+})
+const detailCrumbs = computed(function () {
+  return [
+    { label: 'Loop', onClick: function () { app().nav('dash') } },
+    { label: t('scene_detail') },
+  ]
+})
 function saveCreateScene() {
   if (!createName.value.trim()) {
     app().showToast(t('please_input_scene_name'))

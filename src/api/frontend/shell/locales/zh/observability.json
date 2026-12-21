@@ -35,6 +35,8 @@
     "s_input": "输入",
     "s_output": "输出",
     "s_cache": "缓存",
+    "s_task_count": "任务数",
+    "s_call_share": "调用占比",
     "charts_unavailable": "图表库未加载（缺少 static/vendor/echarts.min.js）",
     "chart_failed": "图表渲染失败"
   },

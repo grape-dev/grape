@@ -1,5 +1,10 @@
 {
   "current_project": "当前项目",
+  "crumb": {
+    "requirements": "需求",
+    "knowledge": "知识",
+    "market": "市场"
+  },
   "nav": {
     "dashboard": "仪表盘",
     "pipeline": "流水线",
@@ -512,6 +517,7 @@
   "account": {
     "hide_plaintext": "隐藏明文",
     "llm_tab": "LLM 凭据",
+    "im_tab": "IM设置",
     "account_security": "账号安全",
     "basic_info": "基本信息",
     "username": "用户名",

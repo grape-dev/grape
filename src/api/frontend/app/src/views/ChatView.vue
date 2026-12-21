@@ -249,13 +249,6 @@
               :class="['chat-picker-item', { active: isBackendActive(b), 'chat-picker-item--disabled': b.disabled }]"
               @click="saveModelConfig(b)"
             >
-              <span class="cv__pop-ic">
-                <i
-                  v-if="engineDot(b)"
-                  class="cv__pop-dot"
-                  :style="{ background: engineDot(b) }"
-                ></i>
-              </span>
               <span class="cv__pop-name">{{ b.display_name || b.name }}</span>
               <!-- I4（#3396 收尾）：离线/失联引擎灰显 + 状态徽标，当前选中项也如实展示（不静默） -->
               <span v-if="b.disabled" class="cv__pop-offline">{{ engineStatusText(b) }}</span>
@@ -2426,21 +2419,6 @@ onMounted(function () {
   color: var(--wb-subtle, var(--t3));
   font-size: 12px;
   line-height: 1.6;
-}
-.cv__pop-ic {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 20px;
-  flex-shrink: 0;
-  color: var(--wb-subtle, var(--t3));
-}
-/* 引擎身份色点：与按钮同一来源（/api/engines/meta），同色即同一引擎 */
-.cv__pop-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
 }
 .cv__pop-name {
   flex: 1;

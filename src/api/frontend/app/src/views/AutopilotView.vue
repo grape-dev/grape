@@ -262,11 +262,9 @@
       <div v-if="detailError" class="error">{{ detailError }}</div>
       <div v-else-if="!detail" class="loading">{{ tc('loading') }}</div>
       <div v-else>
+        <AGBreadcrumb :items="detailCrumbs" />
         <!-- 标题行 -->
         <div class="apv-dp-head">
-          <button class="wb-back-btn" style="margin-right: auto" @click="G.app.nav('autopilot')">
-            {{ tt('detail.back') }}
-          </button>
           <span class="apv-dp-status">{{
             detail.enabled ? tt('detail.status_enabled') : tt('detail.status_paused')
           }}</span>
@@ -1114,6 +1112,7 @@
 import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 
@@ -1195,6 +1194,13 @@ const search = ref('')
 // 详情页状态
 const detailId = ref(null)
 const detail = ref(null)
+const detailCrumbs = computed(function () {
+  const name = (detail.value && detail.value.name) || tt('title')
+  return [
+    { label: tt('title'), onClick: function () { G.app.nav('autopilot') } },
+    { label: name },
+  ]
+})
 const detailError = ref('')
 const subscribed = ref(false)
 const executions = ref([])

@@ -35,6 +35,8 @@
     "s_input": "Input",
     "s_output": "Output",
     "s_cache": "Cache",
+    "s_task_count": "Tasks",
+    "s_call_share": "Call share",
     "charts_unavailable": "Chart library not loaded (static/vendor/echarts.min.js missing)",
     "chart_failed": "Chart failed to render"
   },

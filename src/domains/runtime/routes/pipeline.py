@@ -79,50 +79,6 @@ _rt_db = _DomainDbProxy()
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
-
-def _mock_pipeline(owner_repo: str, repo_key: str, history_limit: int) -> dict:
-    """临时演示 mock：GRAPE_MOCK=1 时返回模拟流水线，不落库。"""
-    items = [
-        {"issue_id": "#8", "title": "账单服务对账接口优化", "duration": 245,
-         "executing": False, "parent_issue_id": "", "stage": "done",
-         "scene_id": "s1", "scene_name": "通用开发", "current_owner": "Lucas-0517",
-         "result": "Done"},
-        {"issue_id": "#7", "title": "接入第三方支付网关", "duration": 1820,
-         "executing": True, "parent_issue_id": "#8", "stage": "coding",
-         "scene_id": "s1", "scene_name": "通用开发", "current_owner": "Mika",
-         "result": "Processing"},
-        {"issue_id": "#6", "title": "数据库慢查询治理", "duration": 95,
-         "executing": False, "parent_issue_id": "", "stage": "qa",
-         "scene_id": "s2", "scene_name": "云原生开发", "current_owner": "Zoe_min",
-         "result": "Failed"},
-        {"issue_id": "#5", "title": "服务监控告警规则梳理", "duration": 660,
-         "executing": False, "parent_issue_id": "", "stage": "done",
-         "scene_id": "s3", "scene_name": "IaC 开发", "current_owner": "Lucas-0517",
-         "result": "Done"},
-        {"issue_id": "#4", "title": "容器镜像瘦身", "duration": 1180,
-         "executing": False, "parent_issue_id": "#5", "stage": "sre",
-         "scene_id": "s2", "scene_name": "云原生开发", "current_owner": "Mika",
-         "result": "Done"},
-    ]
-    return {
-        "repo": owner_repo,
-        "repo_key": repo_key,
-        "active": None,
-        "history": items,
-        "history_total": len(items),
-        "history_limit": history_limit,
-        "history_offset": 0,
-        "history_has_more": False,
-        "active_count": 1,
-        "today_count": len(items),
-        "failed_count": 1,
-        "scene_id": "",
-        "pipeline_config": None,
-        "tasks_without_events": [],
-        "has_tasks_without_events": False,
-    }
-
-
 AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
 AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
 
@@ -794,10 +750,6 @@ def get_pipeline(owner: str, repo: str,
 
     from src.api.deps import check_repo_access
     check_repo_access(user, repo_key)
-
-    import os
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_pipeline(_owner_repo, repo_key, history_limit)
 
     # 同时查各平台前缀的事件（用户可能切换了 provider）
     # S104/D78：候选集卡派生（合并重同步——weekly-10 版回退成写死

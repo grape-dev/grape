@@ -3,7 +3,7 @@
   <div :class="['pm', { sm: !detailOpen, 'pm--detail': detailOpen }]">
 <template v-if="detailOpen">
 <div class="pm-detail-page">
-      <button class="skd-back pm-detail-back" @click="closeDetail">← {{ td('close') }}</button>
+      <AGBreadcrumb :items="pluginCrumbs" />
       <div class="pm-detail-inner">
             <div v-if="detailLoading" class="pm__loading">{{ tp('loading') }}</div>
             <div v-else-if="!detail" class="pm__loading">—</div>
@@ -880,6 +880,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
 
 const G = globalThis
@@ -2008,6 +2009,14 @@ function closeDetail() {
   bundledLoading.value = false
   G.window._currentView = 'plugins:' + tab.value
 }
+const pluginCrumbs = computed(function () {
+  const d = detail.value
+  const name = (d && (d.display_name || d.name)) || G.I18N.t('app.nav.plugins')
+  return [
+    { label: G.I18N.t('app.crumb.market'), onClick: closeDetail },
+    { label: name },
+  ]
+})
 
 // ── 上传（契约：L0 门禁 POST /api/plugin-market/validate-package 先行 → POST /api/plugins/upload）──
 const showUpload = ref(false)

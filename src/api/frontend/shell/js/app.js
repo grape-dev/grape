@@ -267,6 +267,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     try {
       const fn = _histReady ? 'pushState' : 'replaceState';
       if (window.history[fn]) {
+        // 面包屑要按进入路径展示上级页：把来源路由链路记进 history.state。
+        const cur = window.history.state;
+        const curTrail = cur && Array.isArray(cur.trail) ? cur.trail : [];
+        const trail = (cur && cur.view
+          ? curTrail.concat([{
+              view: cur.view,
+              param: cur.param !== undefined && cur.param !== null ? cur.param : null,
+              seq: cur.seq || null,
+            }])
+          : curTrail).slice(-6);
         // 把仓库上下文一并写入 history：跨仓跳转后按浏览器返回，先恢复来源仓库，
         // 再回放来源需求，避免「#tasks/20 在目标仓里查不到」。
         window.history[fn]({
@@ -274,6 +284,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           param: (param !== undefined && param !== null) ? param : null,
           seq: seq || null,
           repo: currentRepo(),
+          trail: trail,
         }, '', hash);
         _histReady = true;
       }
@@ -2073,11 +2084,6 @@ function loadEngineMeta() {
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
         var current = isActive ? '<span class="wb-space-current">' + (I18N.t("organizations.switch_org.current") || "当前") + '</span>' : '';
-        // 查看空间只读该空间的概览：组织详情页按 nav 传入的 id 渲染，不依赖当前空间，
-        // 因此不能复用 _openOrgManagement —— 后者会把 current_org_id 改成目标空间。
-        var manage = '<span role="button" class="wb-space-ov"'
-          + ' onclick="event.stopPropagation();app._viewSpaceOverview(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
-          + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
         html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
           + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
           + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
@@ -2085,7 +2091,6 @@ function loadEngineMeta() {
           + '<b><span class="wb-space-name" title="' + _escOpt(o.name || '') + '">' + _escOpt(o.name || '') + '</span>' + current + '</b>'
           + '<small>' + (o.member_count || 1) + ' ' + (I18N.t("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</small>'
           + '</span>'
-          + manage
           + '</div>';
       });
       html += _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
@@ -2368,27 +2373,37 @@ function loadEngineMeta() {
     logout: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"></path><path d="M16 17l5-5-5-5M21 12H9"></path></svg>',
   };
 
+  function _closeUserMenus() {
+    ['sbUserMenu', 'tbUserMenu', 'lobbyUserMenu'].forEach(function (id) {
+      var menu = document.getElementById(id);
+      if (menu) menu.style.display = 'none';
+    });
+    document.removeEventListener('click', _closeUserMenuOnOutside);
+    document.removeEventListener('click', _closeTbUserMenuOnOutside);
+    document.removeEventListener('click', _closeLobbyUserMenuOnOutside);
+  }
+
   function _buildUserMenuItems(includeSecurity) {
     // 统一用户菜单项（所有页面复用）
     // 顺序：用户设置 → 账号安全（可选）→ 反馈 → 帮助 → 退出登录
     // 反馈/帮助统一在此入口，toolbar 不再放独立按钮（避免重复）
     var html = '';
     // 用户设置
-    html += '<button type="button" class="um-item" onclick="app.nav(\'account\',\'profile\')">'
+    html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'profile\')">'
       + _UM_ICONS.profile + '<span>' + I18N.t('app.account.center_title') + '</span></button>';
     // 账号安全
     if (includeSecurity) {
-      html += '<button type="button" class="um-item" onclick="app.nav(\'account\',\'security\')">'
+      html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'security\')">'
         + _UM_ICONS.security + '<span>' + I18N.t('app.login.account_security_menu') + '</span></button>';
     }
     // 反馈
-    html += '<button type="button" class="um-item" onclick="openFeedbackDialog()">'
+    html += '<button type="button" class="um-item" onclick="app._closeUserMenus();openFeedbackDialog()">'
       + _UM_ICONS.feedback + '<span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></button>';
     // 帮助
-    html += '<button type="button" class="um-item" onclick="app.openHelp()">'
+    html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.openHelp()">'
       + _UM_ICONS.help + '<span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
     // 退出登录
-    html += '<button type="button" class="um-item danger" onclick="app.logout()">'
+    html += '<button type="button" class="um-item danger" onclick="app._closeUserMenus();app.logout()">'
       + _UM_ICONS.logout + '<span>' + (I18N.t('app.logout') || '退出登录') + '</span></button>';
     return html;
   }
@@ -5904,12 +5919,11 @@ function submitBetaApply() {
     var o = opts || {};
     var overlay = document.createElement('div');
     overlay.id = 'grapeModalOverlay';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:1001;background:' +
-      (o.bg || 'rgba(0,0,0,.35)') + ';backdrop-filter:' +
-      (o.blur || 'blur(6px)') + ';-webkit-backdrop-filter:' +
-      (o.blur || 'blur(6px)') + ';display:flex;align-items:center;justify-content:center;padding:20px';
+    overlay.className = 'wb-app-modal-ov';
+    if (o.bg) overlay.style.background = o.bg;
+    if (o.blur) { overlay.style.backdropFilter = o.blur; overlay.style.webkitBackdropFilter = o.blur; }
     var box = document.createElement('div');
-    box.style.cssText = 'width:440px;max-width:92vw;background:var(--c);border-radius:16px;padding:26px;max-height:90vh;overflow-y:auto;box-shadow:0 12px 40px rgba(0,0,0,.12)';
+    box.className = 'wb-app-modal';
     box.innerHTML = html;
     overlay.appendChild(box);
     var closeOnOutside = o.closeOnOutside !== false;
@@ -5933,12 +5947,12 @@ function submitBetaApply() {
   function showPrompt(opts) {
     var o = opts || {};
     var box = showModal(
-      '<h3>' + _esc(o.title || '') + '</h3>' +
-      '<div class="srow" style="margin-top:12px"><input type="text" id="grapePromptInput" class="kb-input" placeholder="' +
+      '<div class="wb-app-prompt-head"><h3>' + _esc(o.title || '') + '</h3></div>' +
+      '<div class="wb-app-prompt-body"><input type="text" id="grapePromptInput" class="kb-input wb-app-prompt-input" placeholder="' +
       _esc(o.placeholder || '') + '" value="' + _esc(o.value || '') + '"></div>' +
-      '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
-      '<button class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
-      '<button class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
+      '<div class="wb-app-prompt-foot">' +
+      '<button type="button" class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
+      '<button type="button" class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
       '</div>',
       { closeOnOutside: true }
     );
@@ -6307,7 +6321,7 @@ function submitBetaApply() {
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
   _baConsumeVerifyParams();
-  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, _viewSpaceOverview, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, _viewSpaceOverview, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

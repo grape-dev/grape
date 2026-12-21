@@ -13,8 +13,8 @@
   },
   "loading": "加载中...",
   "workbench": {
-    "greeting": "{{name}}，你好！我是 Grape助手",
-    "greeting_generic": "你好！我是 Grape助手",
+    "greeting": "{{name}}，你好！我是 Grape项目助手",
+    "greeting_generic": "你好！我是 Grape项目助手",
     "subtitle": "Grape帮你打造超级团队!",
     "placeholder": "输入需求描述，或 @角色 进行只读咨询...",
     "prompt_create": "帮我创建一个 VOD 需求",

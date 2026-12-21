@@ -2749,62 +2749,116 @@ function renderOverviewCharts() {
     const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
     return ovRange.value === '7d' ? d.getMonth() + 1 + '/' + d.getDate() + ' ' + hm : hm
   }
+  // 图表配色与原型观测页 cloud-light 主题保持一致
+  const C_BLUE = '#1476FF'
+  const C_MINT = '#0BB8B2'
+  const C_INDIGO = '#6E51E0'
+  const C_KELLY = '#5CB300'
+  const C_ORANGE = '#FF7500'
+  const C_RED = '#FA2A2D'
+  const PALETTE = [C_BLUE, C_MINT, C_INDIGO, C_KELLY, '#FFB700', '#33BCF2', '#BA53E6', '#F24998']
+  const AXIS_TXT = { fontSize: 10, color: '#86868b' }
+  const AXIS_NAME = { fontSize: 10, color: '#86868b' }
+  const SPLIT_LINE = { show: true, lineStyle: { color: '#eee', type: 'dashed' } }
+  const catAxis = function (data) {
+    return {
+      type: 'category',
+      data: data,
+      axisLine: { lineStyle: { color: '#e3e3e7' } },
+      axisTick: { show: false },
+      axisLabel: AXIS_TXT,
+      splitLine: { show: false },
+    }
+  }
+  const valAxis = function (extra) {
+    return Object.assign(
+      {
+        type: 'value',
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: AXIS_TXT,
+        splitLine: SPLIT_LINE,
+      },
+      extra || {}
+    )
+  }
+  // 横向滚动图例固定占一行：窄卡片里普通图例换行会向上顶进横坐标
+  const legendBase = {
+    type: 'scroll',
+    bottom: 0,
+    left: 'center',
+    width: '94%',
+    icon: 'circle',
+    itemWidth: 8,
+    itemHeight: 8,
+    itemGap: 16,
+    pageIconSize: 8,
+    pageIconColor: '#86868b',
+    pageIconInactiveColor: '#c7c7cc',
+    pageTextStyle: { fontSize: 10, color: '#86868b' },
+    textStyle: { fontSize: 11, color: '#6e6e73' },
+  }
   const to = C.task_outcome || {}
   const labels = (to.buckets || []).map(fmtAxis)
-  const axis = { axisLabel: { fontSize: 10 }, axisLine: { lineStyle: { color: '#888' } } }
-  const grid = { left: 42, right: 46, top: 28, bottom: 24 }
-  const legend = { top: 0, right: 0, itemWidth: 10, itemHeight: 8, textStyle: { fontSize: 11 } }
   mkChart(chartRefsEl('chartOutcome'), {
     tooltip: { trigger: 'axis' },
     legend: Object.assign(
-      { data: [t('ov.s_completed'), t('ov.s_failed'), t('ov.s_cancelled'), t('ov.s_rate')] },
-      legend
+      { data: [t('ov.s_completed'), t('ov.s_cancelled'), t('ov.s_failed'), t('ov.s_rate')] },
+      legendBase
     ),
-    grid: grid,
-    xAxis: Object.assign({ type: 'category', data: labels }, axis),
+    grid: { left: 38, right: 46, top: 34, bottom: 54 },
+    xAxis: catAxis(labels),
     yAxis: [
-      { type: 'value', minInterval: 1, axisLabel: { fontSize: 10 } },
-      {
-        type: 'value',
+      valAxis({
+        name: t('ov.s_task_count'),
+        minInterval: 1,
+        nameTextStyle: AXIS_NAME,
+        nameGap: 10,
+      }),
+      valAxis({
+        name: t('ov.s_rate'),
         min: 0,
         max: 100,
         splitLine: { show: false },
-        axisLabel: { fontSize: 10, formatter: '{value}%' },
-      },
+        nameTextStyle: AXIS_NAME,
+        nameGap: 10,
+      }),
     ],
     series: [
       {
         name: t('ov.s_completed'),
         type: 'bar',
         stack: 'o',
-        barMaxWidth: 18,
-        itemStyle: { color: '#22a06b' },
+        barMaxWidth: 8,
+        itemStyle: { color: C_BLUE },
         data: to.completed || [],
-      },
-      {
-        name: t('ov.s_failed'),
-        type: 'bar',
-        stack: 'o',
-        barMaxWidth: 18,
-        itemStyle: { color: CHART_DANGER() },
-        data: to.failed || [],
       },
       {
         name: t('ov.s_cancelled'),
         type: 'bar',
         stack: 'o',
-        barMaxWidth: 18,
-        itemStyle: { color: '#e0a02a' },
+        barMaxWidth: 8,
+        itemStyle: { color: C_ORANGE },
         data: to.cancelled || [],
+      },
+      {
+        name: t('ov.s_failed'),
+        type: 'bar',
+        stack: 'o',
+        barMaxWidth: 8,
+        itemStyle: { color: C_RED },
+        data: to.failed || [],
       },
       {
         name: t('ov.s_rate'),
         type: 'line',
         yAxisIndex: 1,
+        smooth: true,
         connectNulls: true,
+        symbol: 'circle',
         symbolSize: 5,
-        itemStyle: { color: CHART_INFO() },
-        lineStyle: { width: 2 },
+        itemStyle: { color: C_KELLY },
+        lineStyle: { width: 2, color: C_KELLY },
         data: to.rate || [],
       },
     ],
@@ -2812,70 +2866,104 @@ function renderOverviewCharts() {
   const tt = C.token_trend || {}
   mkChart(chartRefsEl('chartToken'), {
     tooltip: { trigger: 'axis' },
-    legend: Object.assign({ data: [t('ov.s_input'), t('ov.s_output'), t('ov.s_cache')] }, legend),
-    grid: Object.assign({}, grid, { top: 26 }),
-    xAxis: Object.assign({ type: 'category', data: (tt.buckets || []).map(fmtAxis) }, axis),
-    yAxis: [{ type: 'value', axisLabel: { fontSize: 10 } }],
+    legend: Object.assign({ data: [t('ov.s_input'), t('ov.s_output'), t('ov.s_cache')] }, legendBase),
+    grid: { left: 46, right: 18, top: 30, bottom: 52 },
+    xAxis: catAxis((tt.buckets || []).map(fmtAxis)),
+    yAxis: [valAxis({ name: 'Tokens', nameTextStyle: AXIS_NAME, nameGap: 10 })],
     series: [
       {
         name: t('ov.s_input'),
         type: 'bar',
-        stack: 't',
-        barMaxWidth: 18,
-        itemStyle: { color: CHART_INFO() },
+        barMaxWidth: 8,
+        barGap: '25%',
+        itemStyle: { color: C_BLUE },
         data: tt.input || [],
       },
       {
         name: t('ov.s_output'),
         type: 'bar',
-        stack: 't',
-        barMaxWidth: 18,
-        itemStyle: { color: '#22a06b' },
+        barMaxWidth: 8,
+        itemStyle: { color: C_MINT },
         data: tt.output || [],
       },
       {
         name: t('ov.s_cache'),
         type: 'bar',
-        stack: 't',
-        barMaxWidth: 18,
-        itemStyle: { color: '#8b8b8b' },
+        barMaxWidth: 8,
+        itemStyle: { color: C_INDIGO },
         data: tt.cache || [],
       },
     ],
   })
-  const ms = (C.model_share || []).slice().reverse()
+  const ms = (C.model_share || []).filter(function (m) {
+    return m && (Number(m.share) > 0 || Number(m.tokens) > 0)
+  })
+  const tokenTotal = ms.reduce(function (s, m) {
+    return s + (Number(m.tokens) || 0)
+  }, 0)
+  const shares = ms.map(function (m) {
+    const n = Number(m.share)
+    if (isFinite(n) && n > 0) return n
+    return tokenTotal > 0 ? Math.round(((Number(m.tokens) || 0) / tokenTotal) * 100) : 0
+  })
+  const modelNames = ms.map(function (m, i) {
+    return m.model || '#' + (i + 1)
+  })
   mkChart(chartRefsEl('chartModel'), {
     tooltip: {
-      trigger: 'axis',
-      axisPointer: { type: 'shadow' },
+      trigger: 'item',
       formatter: function (p) {
-        const it = p[0]
-        const m = ms[it.dataIndex] || {}
+        const m = ms[p.seriesIndex] || {}
         return (
-          (m.model || '') +
+          (m.model || p.seriesName) +
           '<br/>' +
-          (m.tokens || 0).toLocaleString() +
+          (Number(m.tokens) || 0).toLocaleString() +
           ' tokens · ' +
-          (m.share || 0) +
+          (shares[p.seriesIndex] || 0) +
           '%'
         )
       },
     },
-    grid: { left: 90, right: 24, top: 10, bottom: 20 },
-    xAxis: { type: 'value', axisLabel: { fontSize: 10 } },
+    legend: Object.assign(
+      {
+        data: modelNames,
+        itemGap: 8,
+        formatter: function (n) {
+          const s = String(n || '')
+          return s.length > 10 ? s.slice(0, 9) + '…' : s
+        },
+      },
+      legendBase,
+      { textStyle: { fontSize: 10, color: '#6e6e73' } }
+    ),
+    grid: { left: 76, right: 20, top: 12, bottom: 52 },
+    xAxis: valAxis({ min: 0, max: 100, interval: 20 }),
     yAxis: {
       type: 'category',
-      data: ms.map((m) => m.model),
-      axisLabel: { fontSize: 10, width: 84, overflow: 'truncate' },
+      data: [t('ov.s_call_share')],
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: AXIS_TXT,
     },
-    series: [
-      {
+    series: ms.map(function (m, i) {
+      return {
+        name: modelNames[i],
         type: 'bar',
-        barMaxWidth: 16,
-        itemStyle: { color: CHART_INFO() },
-        data: ms.map((m) => m.tokens),
-      },
-    ],
+        stack: 'share',
+        barWidth: 12,
+        itemStyle: { color: PALETTE[i % PALETTE.length] },
+        label: {
+          show: true,
+          position: 'inside',
+          fontSize: 10,
+          color: '#fff',
+          formatter: function (p) {
+            return Number(p.value) >= 6 ? String(Math.round(Number(p.value))) : ''
+          },
+        },
+        data: [shares[i]],
+      }
+    }),
   })
 }
 // 模板 ref 收集（图表容器）
@@ -5302,7 +5390,7 @@ onBeforeUnmount(function () {
 }
 .obv-chartgrid {
   display: grid;
-  grid-template-columns: 2fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin-top: 12px;
 }
@@ -5329,10 +5417,10 @@ onBeforeUnmount(function () {
   margin-bottom: 4px;
 }
 .obv-chart240 {
-  height: 240px;
+  height: 200px;
 }
 .obv-chart220 {
-  height: 220px;
+  height: 200px;
 }
 /* SLO */
 .obv-slowrap {

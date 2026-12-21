@@ -565,6 +565,115 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 通用输入弹层（G.app.showPrompt）：对齐工作台弹窗规范 */
+.wb-app-modal-ov {
+  position: fixed;
+  inset: 0;
+  z-index: 1001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, .28);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.wb-app-modal {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  overflow-y: auto;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, .4);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial, "PingFang SC",
+    "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.wb-app-prompt-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.wb-app-prompt-head h3 {
+  margin: 0;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+.wb-app-prompt-body { padding: 18px 20px; }
+.wb-app-prompt-body .wb-app-prompt-input {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 38px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px !important;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  box-shadow: none;
+  outline: none;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.wb-app-prompt-body .wb-app-prompt-input::placeholder { color: var(--wb-subtle, #86868b); }
+.wb-app-prompt-body .wb-app-prompt-input:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+}
+.wb-app-prompt-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+  background: var(--c);
+}
+.wb-app-prompt-foot .bt {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  box-sizing: border-box;
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 16px !important;
+  border: 1px solid var(--wb-line, #ececee) !important;
+  border-radius: 10px !important;
+  background: var(--c) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-family: inherit;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  line-height: 1.55 !important;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none !important;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease, transform .05s ease;
+}
+.wb-app-prompt-foot .bt:hover {
+  border-color: var(--wb-line, #ececee) !important;
+  background: var(--wb-hover, #ececee) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+}
+.wb-app-prompt-foot .bt.bt-p {
+  border-color: var(--wb-ink, #1d1d1f) !important;
+  background: var(--wb-ink, #1d1d1f) !important;
+  color: var(--c) !important;
+}
+.wb-app-prompt-foot .bt.bt-p:hover {
+  border-color: #000 !important;
+  background: #000 !important;
+  color: var(--c) !important;
+}
+.wb-app-prompt-foot .bt:not(:disabled):active { transform: scale(.98); }
+.wb-app-prompt-foot .bt:focus-visible { outline: 2px solid rgba(0, 113, 227, .45); outline-offset: 1px; }
 
 #mainView:has(> #tb:not([style*="display: none"])) #pageContent:not(.ob-mode) {
   background: var(--c);
@@ -785,4 +894,68 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 }
 @media (max-width: 400px) {
   #tb .wb-brand > b { display: none; }
+}
+
+/* 面包屑导航：详情/子页按进入路径返回上级 */
+.wb-crumb {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin: 0 0 12px;
+  color: var(--wb-ink);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 21px;
+}
+.wb-crumb ol {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.wb-crumb__item {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--wb-ink);
+  font-weight: 400;
+}
+.wb-crumb__inner {
+  display: inline-flex;
+  align-items: center;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--wb-ink);
+  font-size: 14px;
+  font-weight: 400;
+  text-decoration: none;
+  border-radius: 4px;
+  transition: color .15s, background .15s;
+}
+.wb-crumb__inner.is-link { cursor: pointer; }
+.wb-crumb__inner.is-link:hover {
+  color: #000;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.wb-crumb__item:last-child .wb-crumb__inner {
+  font-weight: 600;
+  cursor: default;
+}
+.wb-crumb__item:last-child .wb-crumb__inner.is-link:hover { text-decoration: none; }
+.wb-crumb__sep {
+  flex: none;
+  margin: 0 4px;
+  color: #808080;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1;
+  user-select: none;
 }

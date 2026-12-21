@@ -39,6 +39,9 @@
               <circle cx="12" cy="7.5" r="1" />
               <circle cx="16.5" cy="10.5" r="1" />
             </template>
+            <template v-else-if="tb.id === 'im'">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </template>
             <template v-else>
               <path d="M8 9l-4 3 4 3M16 9l4 3-4 3M13.5 7l-3 10" />
             </template>
@@ -46,7 +49,7 @@
           <span>{{ tb.label }}</span>
         </a>
       </nav>
-      <div id="accountTabContent" class="ac__content">
+      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im' }">
         <div v-if="tabLoading" class="loading">{{ t('loading') }}</div>
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
@@ -450,6 +453,11 @@
             </div>
           </div>
         </template>
+
+        <!-- ═══ im（原 IM 渠道配置页，收进用户设置）═══ -->
+        <template v-else-if="tab === 'im'">
+          <ImChannel />
+        </template>
       </div>
     </div>
 
@@ -557,6 +565,7 @@ import BindDialog from '../components/BindDialog.vue'
 import PatDialog from '../components/PatDialog.vue'
 import CredRepoRow from '../components/CredRepoRow.vue'
 import LlmCredManager from './LlmCredManager.vue'
+import ImChannel from './ImChannel.vue'
 
 const G = globalThis
 
@@ -577,6 +586,7 @@ const DEFAULTS = {
   llm_tab: 'LLM 凭据',
   appearance_tab: '外观',
   apikeys_tab: 'API Keys',
+  im_tab: 'IM设置',
   basic_info: '基本信息',
   username: '用户名',
   email_label: '邮箱',
@@ -702,6 +712,7 @@ const tabs = [
   { id: 'llm', label: t('llm_tab') },
   { id: 'appearance', label: t('appearance_tab') },
   { id: 'apikeys', label: 'API Keys' },
+  { id: 'im', label: t('im_tab') },
 ]
 const tab = ref('profile')
 const tabLoading = ref(false)
@@ -2291,6 +2302,9 @@ function loadTab() {
     lang.value = G.I18N ? G.I18N.getLang() : G.window.localStorage.getItem('grapeLang') || 'zh'
   } else if (tab.value === 'apikeys') {
     loadApiKeys()
+  } else if (tab.value === 'im') {
+    // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
+    tabLoading.value = false
   }
 }
 function loadApiKeys() {

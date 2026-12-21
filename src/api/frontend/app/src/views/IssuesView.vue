@@ -374,10 +374,8 @@
     <div v-if="detailView" class="isk-detailpage">
       <!-- PR 详情 -->
       <template v-if="detailView.is_pr_event">
+        <AGBreadcrumb :items="prDetailCrumbs" />
         <div class="isk-dp-head">
-          <button class="tsk-btn tsk-btn-ghost" @click="closeDetail">
-            {{ t('back_to_board') }}
-          </button>
           <h1 class="isk-dp-title">{{ detailView.title || '' }}</h1>
           <div class="isk-dp-actions">
             <button class="tsk-btn tsk-btn-ghost" @click="openPrLink(detailView)">{{ td('pr_detail.view_pr') }} ↗</button>
@@ -423,8 +421,8 @@
       </template>
       <!-- 普通任务详情 -->
       <template v-else>
+        <AGBreadcrumb :items="detailCrumbs" />
         <div class="isk-dp-head">
-          <button class="tsk-btn tsk-btn-ghost" @click="backFromDetail">{{ backLabel }}</button>
           <h1 class="isk-dp-title">{{ detailView.title || '' }}</h1>
           <span
             v-if="takeoverOf(detailView)"
@@ -973,6 +971,7 @@
 <script setup>
 import {
   h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
 import {
@@ -3119,16 +3118,6 @@ function closeDetail() {
   detailView.value = null
   prQaHtml.value = ''
 }
-const backLabel = computed(() => {
-  if (G.window._taskDetailFromScene)
-    return (
-      '← ' +
-      (G.I18N && G.I18N.t('dashboard.scene_detail')
-        ? G.I18N.t('dashboard.scene_detail')
-        : '场景详情')
-    )
-  return taskView.value === 'list' ? t('workbench_columns.back') : (t('back_to_board') || '返回看板')
-})
 function backFromDetail() {
   const fromScene = G.window._taskDetailFromScene
   if (fromScene) {
@@ -3138,6 +3127,32 @@ function backFromDetail() {
   }
   closeDetail()
 }
+function leaveSceneDetailToLoop() {
+  G.window._taskDetailFromScene = null
+  app().nav('dash')
+}
+const detailCrumbs = computed(function () {
+  if (!detailView.value) return []
+  if (G.window._taskDetailFromScene) {
+    return [
+      { label: 'Loop', onClick: leaveSceneDetailToLoop },
+      { label: G.I18N.t('dashboard.scene_detail'), onClick: backFromDetail },
+      { label: td('detail_title') },
+    ]
+  }
+  return [
+    { label: G.I18N.t('app.crumb.requirements'), onClick: closeDetail },
+    { label: td('detail_title') },
+  ]
+})
+const prDetailCrumbs = computed(function () {
+  const dv = detailView.value || {}
+  const num = dv.issue_number || ''
+  return [
+    { label: G.I18N.t('app.crumb.requirements'), onClick: closeDetail },
+    { label: num ? 'PR #' + num : td('detail_title') },
+  ]
+})
 function loadDetailExtras(tk) {
   // 附件
   attachments.state = 'loading'

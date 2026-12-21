@@ -145,23 +145,17 @@
 
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else>
+      <AGBreadcrumb :items="detailCrumbs" />
       <div v-if="detailLoading" class="loading">{{ tc('loading') }}</div>
       <div v-else-if="detailError" class="error sm__derror">
         <div class="sm__derror-msg">{{ detailErrorText }}</div>
         <div class="sm__derror-actions">
-          <AGButton size="sm" variant="plain" @click="backToMarket"
-            >← {{ tt('back_to_scene_market') }}</AGButton
-          >
           <AGButton size="sm" variant="primary" @click="retryDetail">{{
             tt('retry')
           }}</AGButton>
         </div>
       </div>
       <template v-else-if="detail">
-        <AGButton class="sm__back" size="sm" variant="plain" @click="backToMarket"
-          >← {{ tt('back_to_scene_market') }}</AGButton
-        >
-
         <!-- 头部卡片 -->
         <div class="sm__dhead">
           <div class="sm__dhead-top">
@@ -649,6 +643,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import SceneCard from './SceneCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
@@ -1316,6 +1311,12 @@ function retryDetail() {
 function backToMarket() {
   G.app.nav('scene-market')
 }
+const detailCrumbs = computed(function () {
+  return [
+    { label: G.I18N.t('app.crumb.market'), onClick: backToMarket },
+    { label: tt('scene_detail_title') },
+  ]
+})
 
 // renderSceneDetail 全局契约由入口 entries/scene-market.js 持有（fresh mount + initialDetailId），
 // 组件内不再覆盖——旧实例闭包在 unmount 后不会更新 DOM

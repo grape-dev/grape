@@ -277,7 +277,7 @@
 
     <!-- ═══ 技能详情页（Issue #3168 五 Tab，D12 skd-* 隔离） ═══ -->
     <template v-else-if="detail">
-      <button class="skd-back" @click="backFromDetail">← {{ tc('back') }}</button>
+      <AGBreadcrumb :items="skillDetailCrumbs" />
       <div class="skd-page">
         <div class="skd-card skd-head skd-head--banner">
           <span
@@ -520,7 +520,7 @@
 
     <!-- ═══ 华为云技能包子技能列表 ═══（分支顺序：subSkill 优先于 pkg——查看子技能时 pkg 不卸载） -->
     <template v-else-if="subSkill">
-      <button class="bt bt-o bt-s sk__back-btn" @click="backToPkg">← {{ th('back') }}</button>
+      <AGBreadcrumb :items="subSkillCrumbs" />
       <div class="sk__subdet">
         <div class="cd sk__subdet-main">
           <div class="sk__subdet-h">
@@ -547,7 +547,7 @@
 
     <!-- ═══ 华为云包列表（subSkill 已在上面优先处理） ═══ -->
     <template v-else-if="pkg">
-      <button class="bt bt-o bt-s sk__back-btn" @click="backFromDetail">← {{ th('back') }}</button>
+      <AGBreadcrumb :items="pkgCrumbs" />
       <div class="cd sk__pkg-head">
         <div class="sk__pkg-row">
           <span class="sk__pkg-ic">📁</span>
@@ -1027,6 +1027,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGDrawer from '@/components/ui/AGDrawer.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
@@ -2397,6 +2398,45 @@ function openSubSkill(subName) {
 function backToPkg() {
   subSkill.value = null
 }
+function marketCrumb() {
+  return { label: G.I18N.t('app.crumb.market'), onClick: backFromDetail }
+}
+const skillDetailCrumbs = computed(function () {
+  const from = G.window._skillDetailFrom
+  if (from && from.view === 'scene-detail' && from.param) {
+    return [
+      { label: G.I18N.t('app.crumb.market'), onClick: function () { G.app.nav('scene-market') } },
+      { label: G.I18N.t('dashboard.scene_detail'), onClick: backFromDetail },
+      { label: G.I18N.t('app.nav.skill_detail') },
+    ]
+  }
+  return [marketCrumb(), { label: G.I18N.t('app.nav.skill_detail') }]
+})
+const pkgCrumbs = computed(function () {
+  return [
+    marketCrumb(),
+    {
+      label:
+        (pkg.value && (pkg.value.display_name || pkg.value.name)) ||
+        G.I18N.t('app.nav.skill_detail'),
+    },
+  ]
+})
+const subSkillCrumbs = computed(function () {
+  const out = [marketCrumb()]
+  if (pkg.value) {
+    out.push({
+      label: pkg.value.display_name || pkg.value.name,
+      onClick: backToPkg,
+    })
+  }
+  out.push({
+    label:
+      (subSkill.value && (subSkill.value.display_name || subSkill.value.name)) ||
+      G.I18N.t('app.nav.sub_skill_detail'),
+  })
+  return out
+})
 const mdModal = reactive({ open: false, content: '' })
 function viewPkgMd() {
   G.API.get('/skills/by-id/' + pkg.value.id)

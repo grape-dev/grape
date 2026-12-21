@@ -1,5 +1,10 @@
 {
   "current_project": "Current Project",
+  "crumb": {
+    "requirements": "Requirements",
+    "knowledge": "Knowledge",
+    "market": "Market"
+  },
   "nav": {
     "dashboard": "Dashboard",
     "pipeline": "Pipeline",
@@ -512,6 +517,7 @@
   "account": {
     "hide_plaintext": "Hide plaintext",
     "llm_tab": "LLM Credentials",
+    "im_tab": "IM Settings",
     "account_security": "Account",
     "basic_info": "Basic Info",
     "username": "Username",

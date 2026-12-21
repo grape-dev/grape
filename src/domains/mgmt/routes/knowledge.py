@@ -24,85 +24,6 @@ from src.api.auth_caps import (capability_required_detail, is_worker_session,
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
 
-def _mock_knowledge(repo_key: str, page: int, page_size: int) -> dict:
-    """临时演示 mock：GRAPE_MOCK=1 时返回模拟知识条目，不落库。"""
-    _topics = [
-        ("服务架构总览", "微服务拓扑、依赖关系与部署架构说明"),
-        ("编码规范与提交约定", "团队代码风格、分支策略与 Commit 规范"),
-        ("部署手册：灰度与回滚", "QA Agent 沉淀的灰度发布与回滚操作手册"),
-        ("账单服务排障笔记", "billing-service 常见故障与排查步骤"),
-        ("API 接口设计规范", "RESTful 接口命名、版本与错误码约定"),
-        ("数据库表设计准则", "主键、索引、外键与分区设计的最佳实践"),
-        ("缓存使用指南", "Redis 缓存键设计、过期策略与击穿防护"),
-        ("消息队列接入手册", "Kafka 主题规划、消费组与幂等消费"),
-        ("日志规范与采集", "结构化日志字段、级别与采集链路"),
-        ("监控告警阈值基线", "核心指标阈值、告警分级与通知渠道"),
-        ("CI/CD 流水线配置", "构建、测试、部署流水线的标准模板"),
-        ("容器镜像最佳实践", "镜像分层、体积优化与安全扫描"),
-        ("K8s 部署清单规范", "Deployment/Service/ConfigMap 的标准写法"),
-        ("安全编码检查清单", "注入、越权、敏感信息泄露的防范要点"),
-        ("性能优化手册", "慢查询定位、缓存预热与批处理优化"),
-        ("故障演练预案", "降级、熔断、限流与故障复盘流程"),
-        ("需求评审模板", "需求背景、验收标准与影响面清单"),
-        ("上线发布检查表", "发布前检查项、回滚方案与观察窗口"),
-        ("数据迁移操作手册", "双写、校验、切换与兜底的迁移步骤"),
-        ("团队协作约定", "代码评审、任务流转与知识沉淀的约定"),
-    ]
-    _topics += [(f"知识条目 {i}", f"第 {i} 条模拟知识，用于分页展示") for i in range(21, 31)]
-    _sources = ["system", "agent", "manual"]
-    _scenes = ["通用开发", "云原生开发", "IaC 开发", "Agent 开发"]
-    _agents = ["vod", "issue", "coding", "qa", "sre"]
-    items = []
-    for i, (name, desc) in enumerate(_topics):
-        refs = []
-        if i % 2 == 0:
-            refs.append({"scene_id": f"s{i % 4 + 1}", "agent_type": "", "enabled": 1,
-                         "scene_name": _scenes[i % 4]})
-        if i % 3 == 0:
-            refs.append({"scene_id": "", "agent_type": _agents[i % 5], "enabled": 1,
-                         "scene_name": ""})
-        items.append({
-            "id": 101 + i, "name": name, "source": _sources[i % 3],
-            "description": desc, "issue_tag": "",
-            "updated_at": f"2026-12-{18 - i % 15:02d} 10:30",
-            "created_at": f"2026-11-{1 + i % 20:02d} 09:00",
-            "refs": refs,
-            "ref_summary": "mock", "archived": 0,
-        })
-    start = (page - 1) * page_size
-    paged = items[start:start + page_size]
-    return {"repo_key": repo_key, "knowledge": paged, "total": len(items),
-            "page": page, "page_size": page_size}
-
-
-def _mock_knowledge_stats() -> dict:
-    return {"system": 2, "agent": 1, "manual": 1, "unlinked": 1,
-            "content_limit_bytes": 5242880, "content_limit_display": "5MB"}
-
-
-def _mock_knowledge_detail(knowledge_id: int) -> dict:
-    """临时演示 mock：按 id 返回模拟知识全文。"""
-    all_items = _mock_knowledge("", 1, 1000)["knowledge"]
-    for it in all_items:
-        if it["id"] == knowledge_id:
-            refs = [{"id": i, "scene_id": r["scene_id"], "agent_type": r["agent_type"],
-                     "enabled": r["enabled"], "created_by": 0, "created_at": "",
-                     "scene_name": r.get("scene_name", ""),
-                     "scene_display_name": r.get("scene_name", ""),
-                     "scene_description": "", "scene_pipeline": "VOD → Issue → Coding → QA → SRE"}
-                    for i, r in enumerate(it["refs"], 1)]
-            return {
-                "id": knowledge_id, "source": it["source"], "scope": "",
-                "repo_key": "gitcode:grape-local-demo/developer-portal", "agent_type": "",
-                "issue_num": "", "file_path": "", "obs_key": "",
-                "content": f"# {it['name']}\n\n{it['description']}\n\n这是模拟知识正文，用于展示知识详情页。",
-                "archived": 0, "created_by": 0,
-                "created_at": it["created_at"], "description": it["description"],
-                "name": it["name"], "refs": refs,
-            }
-    raise HTTPException(status_code=404, detail={"code": 404, "message": "知识不存在"})
-
-
 def _repo_base(repo_key: str) -> str:
     from src.kernel.repo_key import workspace_repo_dir
     return workspace_repo_dir(repo_key)
@@ -234,8 +155,6 @@ def list_knowledge(user: dict = Depends(get_current_user_or_api_key),
     if not repo:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "必须指定 repo"})
     repo_key = _resolve_repo_key(repo)
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_knowledge(repo_key, page, page_size)
     _check_repo_member(user, repo_key)
 
     from src.kernel.session_manager import db, db_lock
@@ -338,8 +257,6 @@ def knowledge_stats(user: dict = Depends(get_current_user_or_api_key),
     if not repo:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "必须指定 repo"})
     repo_key = _resolve_repo_key(repo)
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_knowledge_stats()
     _check_repo_member(user, repo_key)
 
     from src.kernel.session_manager import db, db_lock
@@ -759,8 +676,6 @@ def create_knowledge_entry(body: KnowledgeEntryBody,
 @router.get("/{knowledge_id}", operation_id="knowledge_detail", summary="Knowledge detail", description="Returns a single knowledge full text by id.")
 def get_knowledge_detail(knowledge_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """按 id 查询单条知识全文。"""
-    if os.environ.get("GRAPE_MOCK") == "1":
-        return _mock_knowledge_detail(knowledge_id)
     row = _get_knowledge_by_id(knowledge_id)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "知识不存在"})
