@@ -4185,9 +4185,9 @@ register_migration(
 #: 终态集合的唯一来源见 `src.domains.runtime.event_terminal`（components 同源）。
 #: 回填分批上限：单批过大时 UPDATE 会长时间持有行锁。
 _TERMINAL_BACKFILL_BATCH = 500
-#: #1105 首轮回填早于 timeout 并入终态（#1497 才补齐），已发布迁移口径不得改写。
-_TERMINAL_EVENT_STATUSES_1105 = tuple(
-    s for s in _TERMINAL_EVENT_STATUSES if s != "timeout")
+#: #1105 首轮回填早于 timeout 并入终态（#1497 才补齐）。已发布迁移的集合是历史口径，
+#: 冻结为显式元组：共享集合以后新增终态时不得改写这一轮回填的范围。
+_TERMINAL_EVENT_STATUSES_1105 = ("completed", "failed", "cancelled")
 
 
 def _backfill_events_terminal_completed_at(conn=None, *, terminals,
@@ -4204,8 +4204,10 @@ def _backfill_events_terminal_completed_at(conn=None, *, terminals,
     updated_at 是否存在按游标列名探测（events 老库无该列），探测口径必须与
     后端一致，否则占位符/时间函数对不上。
 
-    conn 注入（测试、迁移执行器自持连接）时用调用方连接与事务，不抢全局 db_lock：
-    全局锁保护的是模块级 db，别人的连接不在它保护范围内。
+    conn 注入（测试、迁移执行器自持连接）时沿用调用方连接、不抢全局 db_lock：全局锁
+    保护的是模块级 db，别人的连接不在它保护范围内。事务粒度仍由本函数掌握——每批
+    UPDATE 后自行 commit，让行锁随批释放；调用方拿回的连接处于已提交状态，不需要再
+    提交一次。
 
     异常一律抛出：register_migration 约定「抛错=不盖章」，吞掉会让版本号被盖章而
     数据未回填，下次启动也不会重试。
@@ -4285,7 +4287,10 @@ def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
 
 
 register_migration(
-    version="202612210001",
+    # 202612210001~202612210003 已被 node-metrics / 组织模板节点等迁移占用（rebase 到
+    # dev-liufei 后同号不同名，执行器按 version 判定会把本迁移当「已执行」永久跳过），
+    # 顺延到空闲号 202612210004。
+    version="202612210004",
     name="backfill_events_terminal_completed_at_2233",
     kind="safe",
     fn=_fn_backfill_events_terminal_completed_at_2233,

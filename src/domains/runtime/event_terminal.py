@@ -12,36 +12,31 @@ from src.kernel.time_utils import utc_now_iso
 #: 终态 status 集合（completed_at 非空不变量适用，且回填迁移覆盖的范围）。
 TERMINAL_EVENT_STATUSES = ("completed", "failed", "cancelled", "timeout")
 
+#: `completed_at` 补空表达式（单个 `?` = 写入时刻）：两条终态写入路径共用，
+#: 表达式分叉会让「已有非空值不覆盖」在其中一处失效。
+COMPLETED_AT_FILL = ("completed_at=CASE WHEN completed_at IS NULL "
+                     "OR completed_at='' THEN ? ELSE completed_at END")
+
 
 def finalize_events_terminal(cursor, *, status: str, from_statuses,
-                             now: str = "", seqs=None,
-                             repo_key: str = "", issue_id: str = "") -> int:
-    """把匹配 `status IN (from_statuses)` 的事件收敛为终态。
+                             now: str = "",
+                             repo_key: str = "", issue_id: str) -> int:
+    """把 `repo_key + issue_id` 范围内 `status IN (from_statuses)` 的事件收敛为终态。
 
     调用方持有事务与锁（注入 cursor 时本函数不 commit），`status` 与 `completed_at`
-    在同一条 UPDATE 内写入；已有非空 `completed_at` 保留原值。范围二选一：
-    `seqs`（单行/序列集合）或 `repo_key + issue_id`（按需求批量收敛）。
+    在同一条 UPDATE 内写入；已有非空 `completed_at` 保留原值。`from_statuses` 先物化
+    为元组，占位符与参数取自同一份——传生成器不会拼出空 `IN ()`。
     """
     if status not in TERMINAL_EVENT_STATUSES:
         raise ValueError(f"non-terminal event status: {status}")
-    _now = now or utc_now_iso()
-    if seqs is not None:
-        _seqs = [int(s) for s in seqs]
-        if not _seqs:
-            return 0
-        _seq_ph = ",".join("?" for _ in _seqs)
-        _where = f"seq IN ({_seq_ph})"
-        _params = (*_seqs,)
-    elif repo_key and issue_id:
-        _where = "repo_key=? AND issue_id=?"
-        _params = (repo_key, issue_id)
-    else:
-        raise ValueError("finalize_events_terminal requires seqs or repo_key+issue_id")
-    _status_ph = ",".join("?" for _ in from_statuses)
+    _from = tuple(from_statuses)
+    if not _from:
+        raise ValueError("finalize_events_terminal requires non-empty from_statuses")
+    if not (repo_key and issue_id):
+        raise ValueError("finalize_events_terminal requires repo_key+issue_id")
+    _status_ph = ",".join("?" for _ in _from)
     cursor.execute(
-        "UPDATE events SET status=?, "
-        "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-        "THEN ? ELSE completed_at END "
-        f"WHERE {_where} AND status IN ({_status_ph})",
-        (status, _now, *_params, *from_statuses))
+        f"UPDATE events SET status=?, {COMPLETED_AT_FILL} "
+        f"WHERE repo_key=? AND issue_id=? AND status IN ({_status_ph})",
+        (status, now or utc_now_iso(), repo_key, issue_id, *_from))
     return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0

@@ -18,7 +18,7 @@ from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
 from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
-from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES, COMPLETED_AT_FILL
 from src.domains.runtime.agents.failure_info import (
     finalize_failure_info,
     failure_info_json,
@@ -534,8 +534,7 @@ def close_inflight_events_for_handoff_on_cursor(
                  + (f": {reason[:100]}" if reason else ""))
         c.execute(
             "UPDATE events SET status='superseded', payload=?, result=?, "
-            "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-            "THEN ? ELSE completed_at END WHERE seq=?",
+            f"{COMPLETED_AT_FILL} WHERE seq=?",
             (json.dumps(_payload), _note[:200], _now, _seq))
         release_event_guard_on_cursor(c, repo_key, _issue, str(agent_type or ""), _seq)
         snapshots.append({
@@ -3549,9 +3548,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     #（终态⇔completed_at 非空不变量）；已有非空值不覆盖。
                     _now = datetime.now(_tz.utc).isoformat()
                     c.execute(
-                        "UPDATE events SET status=?, "
-                        "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-                        "THEN ? ELSE completed_at END WHERE seq=?",
+                        f"UPDATE events SET status=?, {COMPLETED_AT_FILL} WHERE seq=?",
                         (status, _now, seq))
                 else:
                     c.execute("UPDATE events SET status=? WHERE seq=?", (status, seq))
