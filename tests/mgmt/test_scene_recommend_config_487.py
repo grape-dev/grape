@@ -205,3 +205,9 @@ def test_put_switch_on_roundtrip_includes_flag():
     assert g.status_code == 200
     assert g.json()["fallback_scene"] == "scene-a"
     assert g.json()["use_fallback_as_default"] is True
+
+
+def test_scene_recommend_config_set_event_registered():
+    """PUT 写入的审计事件类型必须登记进 EVENT_TYPES，否则 log_audit 静默丢弃。"""
+    from src.domains.mgmt.auth.audit import EVENT_TYPES
+    assert "repos_scene_recommend_config_set" in EVENT_TYPES

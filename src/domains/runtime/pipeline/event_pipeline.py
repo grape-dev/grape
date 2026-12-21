@@ -5314,11 +5314,16 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
     _existing_scene = ""
     if _rid:
         import time as _time
+        # 只等待「真实绑定」落库：get_issue_scene 会把 managed_repos.dev_scene 当已有
+        # 场景返回，令下面的兜底分支在仓库已配 dev_scene 时永不执行，故用
+        # get_issue_bound_scene（不回退 dev_scene）识别真实绑定。
+        _has_bound_scene = False
         for _attempt in range(max(1, int(attempts))):
             try:
-                from src.api.session_store import get_issue_scene
-                _existing_scene, _ = get_issue_scene(repo_key, _rid)
+                from src.api.session_store import get_issue_bound_scene
+                _existing_scene, _ = get_issue_bound_scene(repo_key, _rid)
                 if _existing_scene:
+                    _has_bound_scene = True
                     _is_recommend = False
                     log.info(f"Pipeline: issue_opened 已有场景 {_existing_scene}"
                              f"（attempt={_attempt + 1}），跳过推荐")
@@ -5328,9 +5333,9 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
             except Exception as _re:
                 log.warning(f"Pipeline: issue_opened scene check failed: {_re}")
                 break
-        # 无场景绑定且仓库开启「默认场景」开关 → 直接落兜底场景并跳过智能推荐；
-        # 兜底为空/失效时 get_default_fallback_scene 返回空串并留痕，继续走推荐。
-        if not _existing_scene:
+        # 无真实绑定且仓库开启「默认场景」开关 → 直接落兜底场景并跳过智能推荐；
+        # 兜底为空/失效时 get_default_fallback_scene 返回空串并留痕。
+        if not _has_bound_scene:
             try:
                 from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
                 from src.api.session_store import set_issue_scene
@@ -5343,6 +5348,16 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
                              f"{_fallback} bound for {_rid}, skip recommend")
             except Exception as _fb_err:
                 log.warning(f"Pipeline: issue_opened default fallback failed: {_fb_err}")
+        # 开关关闭/兜底失效 → 保持原行为：回落到仓库默认 dev_scene（无则走推荐）。
+        if not _existing_scene:
+            try:
+                from src.api.session_store import get_issue_scene
+                _existing_scene, _ = get_issue_scene(repo_key, _rid)
+                if _existing_scene:
+                    _is_recommend = False
+                    log.info(f"Pipeline: issue_opened 回退仓库默认场景 {_existing_scene}，跳过推荐")
+            except Exception as _re:
+                log.warning(f"Pipeline: issue_opened dev_scene fallback failed: {_re}")
     _entry = _scene_entry_role(repo_key, evt, scene_id=_existing_scene)
     return (_entry or "vod", _existing_scene, _is_recommend)
 

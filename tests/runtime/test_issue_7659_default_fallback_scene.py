@@ -173,6 +173,7 @@ def test_issue_opened_binds_fallback_and_skips_recommend(monkeypatch):
     from src.api import session_store, pipeline_config
 
     nodes = [{"id": "coding", "tag": "coding", "skill": "coding-cli"}]
+    monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(pipeline_config, "get_pipeline_config",
                         lambda *a, **k: {"nodes": nodes})
@@ -194,6 +195,7 @@ def test_issue_opened_without_fallback_keeps_recommend(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.api import session_store
 
+    monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: "")
     evt = {"issue_id": "#43", "payload": {"issue": {"number": 43}}}
@@ -202,6 +204,54 @@ def test_issue_opened_without_fallback_keeps_recommend(monkeypatch):
     assert scene == ""
     assert is_recommend is True
     assert agent == "vod"
+
+
+def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
+    """仓库已配 dev_scene 且开关开：真实无绑定时应先落兜底，而非被 dev_scene 抢先。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    from src.api import session_store, pipeline_config
+
+    nodes = [{"id": "coding", "tag": "coding", "skill": "coding-cli"}]
+    monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
+    monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: (DEV_SCENE, 0))
+    monkeypatch.setattr(pipeline_config, "get_pipeline_config",
+                        lambda *a, **k: {"nodes": nodes})
+    monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: FB_SCENE)
+    bound = []
+    monkeypatch.setattr(session_store, "set_issue_scene",
+                        lambda rk, rid, sid, **k: bound.append((rid, sid)))
+
+    evt = {"issue_id": "#44", "payload": {"issue": {"number": 44}}}
+    agent, scene, is_recommend = ep._resolve_issue_opened_agent(
+        REPO, evt, attempts=1, interval=0)
+    assert bound == [("#44", FB_SCENE)]
+    assert scene == FB_SCENE
+    assert is_recommend is False
+    assert agent == "coding"
+
+
+def test_issue_opened_switch_off_keeps_dev_scene(monkeypatch):
+    """开关关/兜底失效时保持原行为：回退仓库 dev_scene。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    from src.api import session_store, pipeline_config
+
+    nodes = [{"id": "coding", "tag": "coding", "skill": "coding-cli"}]
+    monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
+    monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: (DEV_SCENE, 0))
+    monkeypatch.setattr(pipeline_config, "get_pipeline_config",
+                        lambda *a, **k: {"nodes": nodes})
+    monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: "")
+    bound = []
+    monkeypatch.setattr(session_store, "set_issue_scene",
+                        lambda rk, rid, sid, **k: bound.append((rid, sid)))
+
+    evt = {"issue_id": "#45", "payload": {"issue": {"number": 45}}}
+    agent, scene, is_recommend = ep._resolve_issue_opened_agent(
+        REPO, evt, attempts=1, interval=0)
+    assert bound == []
+    assert scene == DEV_SCENE
+    assert is_recommend is False
+    assert agent == "coding"
 
 
 def test_sanitize_preserves_switch_and_converges_on_invalid(monkeypatch):
