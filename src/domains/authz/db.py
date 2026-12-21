@@ -4,7 +4,7 @@ DDL 与 mgmt 同库不同表：`init()` 只做 CREATE IF NOT EXISTS + 补列，�
 auth 自己的迁移台账；表结构版本由 mgmt 的迁移台账统一登记。
 
 配置：
-- `GRAPE_AUTHZ_DSN=mysql://user:pass@host:3306/grape_dev_mgmt`（部署）
+- `GRAPE_AUTHZ_DSN=mysql://user@host:3306/grape_dev_mgmt`（部署，口令走环境/密钥注入）
 - `GRAPE_AUTHZ_DB=<path.sqlite>`（本地/测试，默认 `grape_authz.sqlite`）
 """
 
