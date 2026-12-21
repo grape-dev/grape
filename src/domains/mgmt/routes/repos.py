@@ -2063,6 +2063,20 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
     return out
 
 
+_VCS_TIER_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _vcs_tier_enabled() -> bool:
+    """架构守护 F1 的运维开关：第三档（上游 VCS 角色即接管依据）默认开启。
+
+    生产靠它解开「组织命名空间仓在平台没有 organization 行」的死锁；把
+    ``GRAPE_REPO_TAKEOVER_VCS_TIER=0`` 即可整档收回，只保留①②（平台组织角色），
+    不需要为回退改代码或发版。开关状态随接管审计落库，便于确认线上用的是哪一档。
+    """
+    return str(os.environ.get("GRAPE_REPO_TAKEOVER_VCS_TIER", "1")).strip().lower() \
+        not in _VCS_TIER_OFF_VALUES
+
+
 def _parse_repo_key_for_probe(repo_key: str) -> "tuple[str, str, str]":
     """``repo_key`` → ``(provider, owner, repo)``；解析不出 owner/repo 时返回空串。"""
     from src.kernel.repo_key import parse_repo_key
@@ -2076,18 +2090,23 @@ def _parse_repo_key_for_probe(repo_key: str) -> "tuple[str, str, str]":
 
 
 def _audit_repo_takeover(repo_key: str, row: dict, new_uid: str, *,
-                         tier: str, vcs_role: str = "") -> None:
+                         tier: str, vcs_role: str = "",
+                         vcs_tier_enabled: bool | None = None) -> None:
     """归属接管放行的审计（Issue #7632：静默夺权必须可归因）。
 
     记录「谁把哪一行从谁手里接管、依据第几档、探测到的 VCS 角色」，不含任何令牌。
     与原托管人的 ``host-request``（反向通知）互补：那条是「请人处理」，这条是「已经换人」。
+    ``vcs_tier_enabled`` 只在第三档落（记录当时运维开关状态，便于确认线上生效的档位）。
     """
     try:
-        log_audit("repos_host_takeover", detail={
+        _detail = {
             "repo_key": repo_key, "tier": tier,
             "old_host_user_id": str(row.get("host_user_id") or ""),
             "new_host_user_id": new_uid, "vcs_role": vcs_role or "",
-        })
+        }
+        if vcs_tier_enabled is not None:
+            _detail["vcs_tier_enabled"] = bool(vcs_tier_enabled)
+        log_audit("repos_host_takeover", detail=_detail)
     except Exception as _ae:  # noqa: BLE001 - 审计失败不改判定
         log.warning(f"repo takeover audit failed ({repo_key}): {_ae}")
 
@@ -2143,7 +2162,7 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         # 调用者是该仓 VCS maintainer」会绕过组织边界放行，与「跨组织不放宽」相反。）
         if cands:
             return False
-        if not allow_vcs_tier:
+        if not allow_vcs_tier or not _vcs_tier_enabled():
             return False
         # ①②都没有任何记录（VCS 组织命名空间下的仓在平台里没有 organization 行，
         # 这是 Issue #7632 的常态而不是例外）：退回 VCS 事实判定。
@@ -2152,7 +2171,8 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         if _probe["state"] != _VCS_PASS:
             return False
         _audit_repo_takeover(repo_key, row, uid, tier="vcs_maintainer",
-                             vcs_role=_probe["role"] or "")
+                             vcs_role=_probe["role"] or "",
+                             vcs_tier_enabled=True)
         return True
     except Exception as e:  # noqa: BLE001 - 判定失败按不放行处理（保持守卫）
         log.warning(f"org admin override check failed ({repo_key}): {e}")

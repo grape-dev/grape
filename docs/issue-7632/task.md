@@ -39,11 +39,26 @@
 
 - [x] **空列表=确认无**：三个 finder（repo_manager 通用/GitHub、vcs.base Generic）恢复
       空列表 → `None`；401/403、非列表、重试耗尽仍抛 `WebhookLookupUncertain`。
-- [x] **归属接管三档（第四版）**：`_repo_takeover_override` 认①托管行 org_id、②`organization.org_repo_key`、
+- [x] **归属接管三档（第五版）**：`_repo_takeover_override` 认①托管行 org_id、②`organization.org_repo_key`、
       ③该仓 VCS maintainer/admin（与解除托管同探测同阈值、不缓存）；`deny`/`unknown` 一律 403，
       请求体 org_id / namespace 不作证据；接管落 `repos_host_takeover` 审计 + 探测日志。
-- [x] **撤回平台管理员接管（第三版更正，保留）**：删除 role=admin / is_platform_admin /
-      worker 分支。Grape 无平台管理员角色，原分支唯一实际命中 API Key，构成越权。
+- [x] **①②有记录即 403、不探测**：已登记归属的组织不能被上游角色绕过（两条反例用例锁定）。
+- [x] **第三档可回退**：`GRAPE_REPO_TAKEOVER_VCS_TIER`（默认 1），关闭即只保留①②；
+      开关状态随接管审计落 `vcs_tier_enabled`。
+- [x] **第三档作用域**：只到 `/host`、`/repair-host`；`bot-token` / `rebuild-webhook` /
+      `generate-webhook-secret` 传 `allow_vcs_tier=False`。
+- [x] **repair-host 归属闸门**：他人托管行上普通成员修复即夺权 → 现在同口径 403
+      `REPO_HOSTED_BY_OTHER`（未注册/无托管人不拦，#671 自愈保持）。
+- [x] **通道身份不再算管理员**：`tk_`/`api_key` 不再被当平台管理员
+      （`_require_repo_bot_token_owner`、`repo_credential_guard`）；真管理员（`role=admin`
+      令牌 / `is_platform_admin`）仍可。
+- [x] **对账审计补全**：`unknown` / `skipped_no_token` 也落 `webhook.failure_reconcile`
+      （复盘要能区分「上游确认无」与「压根没查成」）。
+- [x] **撤回平台管理员接管（第三版更正，保留）**：`_host_owner_conflict` 删除
+      role=admin / is_platform_admin / worker 分支，孤儿行改由第三档接管。
+      注意口径区别：写长期凭据的 `_require_repo_bot_token_owner` **保留**真管理员
+      （`role=admin` 令牌 / `is_platform_admin`），只删「通道身份即管理员」。`grape_accounts`
+      没有 role 列，`is_platform_admin` 只由 `_resolve_user_or_platform_admin` 注入。
 - [x] **pending 读侧补登记**：`insight/routes/dashboard.py::_check_host_status` 保留
       `webhook_pending` 及其诊断，不再按「webhook_id>0 即正常」清空。
 - [x] **查询阶段错误分档**：host_repo 查 hooks 的 401/403/404/429 保留既有可操作文案/状态码，
@@ -54,7 +69,9 @@
 - [x] **对账审计实证**：`tests/mgmt/test_issue_7632_audit.py` 断言
       `grape_t_obs_track_audit` 有 `webhook.failure_reconcile` 行（该通道无 mgmt
       `EVENT_TYPES` 白名单；`log_audit` 白名单不作用于 insight 自域审计）。
-- [ ] **本单不做（已登记）**：存量空壳行自动发现、失败行写 org_id/is_org_repo。
+- [ ] **本单不做（已登记，见 spec「本单不做」）**：验收 2 存量空壳行自动发现（探活仍
+      `if not expected_wh: continue`）、验收 3 失败行写 org_id/is_org_repo、验收 4 的
+      前置 hooks 权限校验与降级 bot 重试、验收 5 `上游有 hook + 库内 id=0` 自愈用例。
 
 ## 用例与文档
 

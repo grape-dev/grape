@@ -116,6 +116,32 @@ host_step/host_error），不得按「webhook_id>0 即正常」清空；否则 p
 - 失败行写 `org_id`/`is_org_repo` 不在本单：孤儿行改为「组织管理员不得越权接管」，
   归属补齐留给 provisioning 侧。
 
+## 授权模型落地（架构守护 F1）
+
+第三档把「谁能接管托管」的信任根从平台组织角色移到上游 VCS 实时探测。这个模型**不需要
+评审在代码里逐行认可，但需要可回退**，所以落地成三件事：
+
+1. **开关**：`GRAPE_REPO_TAKEOVER_VCS_TIER`（默认 `1`）。设 `0/false/no/off` 即整档失效，
+   回到①②（平台组织角色）。关掉后死锁会复现——这是有意识的取舍，用来在事故/争议时
+   一键收回，而不是让线上一直跑一个没人认账的模型。
+2. **审计可证**：第三档放行写 `repos_host_takeover`，detail 带 `tier=vcs_maintainer`、
+   `old_host_user_id`、`new_host_user_id`、`vcs_role`、`vcs_tier_enabled`。事后复盘能回答
+   「这行是谁换的、凭哪一档、当时开关是开还是关」。
+3. **边界互斥**：①②有记录即 403 且不探测；台账补齐（验收 3）后第三档对该仓自动失效。
+   作用域只到 `/host` 与 `/repair-host`，写长期凭据的接口永久关闭该档。
+
+## 契约变更落地（架构守护 F2）
+
+失败出口非 2xx 是对外断代。落地顺序固定，不靠口头：
+
+1. 本 PR：补 OpenAPI responses + `help/api/02-repos.md` 返回码表 + 前端错误码词条
+   （已完成；`contracts/released` 不动）。
+2. 下一次发版：在 `contracts/released/<version>.json` 登记响应语义，发布说明列 breaking，
+   点名「按 2xx 判成功」的调用方需要适配。
+3. 回滚预案：需要时加 `?legacy_error_body=1` 让指定调用方继续拿 `200 + status:error`；
+   非必要不实现，避免两条失败语义长期并存。
+4. 无数据迁移：失败只影响响应形态，库内凭据由对账决定。
+
 ## 数值来源（复审 B2 补充）
 
 三个数值的出处写在同一处，避免再被当成「注释里承认未测、却按生效值发布」：

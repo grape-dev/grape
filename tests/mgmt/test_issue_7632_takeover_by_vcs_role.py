@@ -216,3 +216,23 @@ def test_org_repo_key_row_alone_also_blocks(monkeypatch):
                                audit=audit)
     assert R._repo_takeover_override(USER, REPO_KEY) is False
     assert calls["perm"] == 0
+
+
+def test_vcs_tier_can_be_switched_off(monkeypatch):
+    """架构守护 F1 的回退手段：GRAPE_REPO_TAKEOVER_VCS_TIER=0 时第三档整档失效，
+    只保留①②，不需要改代码或发版就能把授权模型收回到平台组织角色。"""
+    audit: list = []
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin"},
+                               audit=audit)
+    monkeypatch.setenv("GRAPE_REPO_TAKEOVER_VCS_TIER", "0")
+    assert R._repo_takeover_override(USER, REPO_KEY) is False
+    assert calls["perm"] == 0, "开关关闭后不应再打上游探测"
+    assert audit == []
+
+
+def test_vcs_tier_default_on(monkeypatch):
+    """默认开启（未设环境变量）：生产靠它解死锁，不能被误默认关掉。"""
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin"})
+    monkeypatch.delenv("GRAPE_REPO_TAKEOVER_VCS_TIER", raising=False)
+    assert R._repo_takeover_override(USER, REPO_KEY) is True
+    assert calls["perm"] == 1

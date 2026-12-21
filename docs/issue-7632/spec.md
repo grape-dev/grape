@@ -73,9 +73,23 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
    `generate-webhook-secret` 等写长期凭据的接口传 `allow_vcs_tier=False`，仍只认原托管人
    或平台 admin。
    接管放行落审计 `repos_host_takeover`（tier / old_host_user_id / new_host_user_id /
-   vcs_role），探测写 `vcs.maintainer.probe` 日志。
+   vcs_role；第三档另记 `vcs_tier_enabled`），探测写 `vcs.maintainer.probe` 日志。
    依据：①②是 DB 已发生的事实；③是上游已存在的仓库权限，与「能解除托管就能接管修复」
    同门槛，不引入平台组织角色。
+
+   **边界（架构守护 F1 定稿）**：
+   - ①②**有记录**而调用者不是该组织 owner/admin → 直接 403，**不发起任何上游探测**；
+     第三档只在「平台对这批归属一个字都没有」的孤儿行上生效。两条路互斥：台账一旦补上
+     （验收 3），第三档对该仓自动不再生效。
+   - 运维开关 `GRAPE_REPO_TAKEOVER_VCS_TIER`（默认 `1` 开启，`0/false/no/off` 关闭）：
+     关闭即整档收回、只保留①②，不改代码不发版；开关状态随接管审计落库，
+     可确认线上实际生效的档位。
+   - 作用域：第三档只服务 `/host` 与 `/repair-host`；写长期凭据与轮换验签密钥的接口
+     （`bot-token` / `rebuild-webhook` / `generate-webhook-secret`）传
+     `allow_vcs_tier=False`，仍只认原托管人或**真**平台管理员。
+   - 通道身份不算权限身份：`tk_` 会话令牌与 `api_key` 不再被当作平台管理员
+     （`_require_repo_bot_token_owner`、`repo_credential_guard._is_platform_admin`）；
+     它们若是记录在案的托管人仍可操作，但不能绕过别人的归属。
 3. **`webhook_pending` 必须活到下一次成功托管/修复**：看板本地判定
    （`insight/routes/dashboard.py::_check_host_status`）过去把「`webhook_id>0` 且状态未知」
    一律清成空串，会把对账落下的 pending 和诊断一起抹掉（实测：第一次打开看板后
@@ -107,9 +121,12 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
 
 - **存量空壳行的自动发现**：探活（`repos.py` 的 `if not expected_wh: continue`）仍只扫
   `webhook_id>0` 的行；`webhook_id=0` 的存量空壳行只能靠人工/修复入口触发。要自动发现需
-  按仓枚举上游 hooks（新的周期扫描），本单不引入新调度。
-- **失败行写组织归属（`org_id`/`is_org_repo`）**：归因写入属新的写面；本单改为
-  「孤儿行不再由组织管理员越权接管」，归属补齐留给 provisioning 侧。
+  按仓枚举上游 hooks（新的周期扫描），本单不引入新调度。（对应验收 2 / 验收 5 的用例。）
+- **失败行写组织归属（`org_id`/`is_org_repo`）**：归因写入属新的写面，本单不改 provisioning
+  台账；归属补齐后第三档对该仓自动失效（与第 2 点互斥）。（对应验收 3。）
+- **托管前主动校验 hooks 权限 / 失败降级 bot 重试**：本单只做失败出口的可操作文案与一次
+  对账，不做前置探测，也不做自动换 bot 身份重试。（对应验收 4 的前置环节；已落地的部分是
+  失败非 2xx + 可操作文案 + 审计。）
 
 ## 未注册平台
 
@@ -126,3 +143,20 @@ webhook 地址跟着错。
 5. 显式解除托管、显式传 0 或空串时才发生清空。
 6. 既有测试通过，新增用例覆盖以上各条，并包含未注册平台拒绝、纯 PAT 链路不触 OAuth、
    本分支正向路径三类。
+## 契约变更的落地约定（架构守护 F2）
+
+失败出口从「`200` + `body.status=error`」改为非 2xx（`403`/`409`/`429`/`502`，
+参数校验仍是 `422`）。这是**对外契约的断代**，落地方案如下，不靠口头承诺：
+
+1. **已适配方**：前端 `api.js` 走 catch + `detail` 分支；`help/api/openapi-baseline.json`
+   已为 `/api/repos/host`、`/api/repos/{owner}/{repo}/repair-host` 声明
+   `200/403/409/422/429/502`；`help/api/02-repos.md` 的返回码表同步。
+2. **需适配方**：任何「按 2xx 判成功、从 `body.status` 读失败」的外部调用方——它们的
+   失败分支会落进默认分支（读到 4xx 响应体而不是 `{status:error}`）。发布说明必须点名。
+3. **契约登记**：随下一次发版在 `contracts/released/<version>.json` 登记响应语义
+   （当前该文件只记 operationId，不表达响应体形态），发版说明列 breaking change。
+   本 PR 不擅自改 `contracts/released`，避免绕过发版流程。
+4. **回滚预案**：若出现未预料的强依赖，加 `?legacy_error_body=1`（或等价开关）
+   让指定调用方继续拿 `200 + status:error`；此前不实现——两条失败语义长期并存本身
+   就是 #7632 要消灭的东西（「按 200 判成功」是事故的放大器）。
+5. **不涉及数据迁移**：失败只影响响应形态；库内凭据的去留由对账决定，回滚不需要修数据。
