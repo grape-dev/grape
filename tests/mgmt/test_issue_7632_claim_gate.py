@@ -48,12 +48,24 @@ def test_repo_owner_can_claim_without_permission_call(monkeypatch):
     assert calls["perm"] == 0
 
 
-@pytest.mark.parametrize("exc", [HTTPException(status_code=401, detail="no cred"),
-                                 RuntimeError("upstream down")])
-def test_unknown_probe_never_allows_claim(monkeypatch, exc):
-    """探测失败/无凭据：不得被当成「有权限」。"""
-    R, _ = _patch_override(monkeypatch, probe_exc=exc)
+def test_unknown_probe_never_allows_claim(monkeypatch):
+    """上游读不出来（非凭据类）：不得被当成「有权限」。"""
+    R, _ = _patch_override(monkeypatch, probe_exc=RuntimeError("upstream down"))
     assert R._claim_allowed(USER, REPO_KEY) is False
+
+
+def test_credential_error_propagates_instead_of_false_claim(monkeypatch):
+    """凭据失效优先于「没权限」（复审 CS2-05）。
+
+    这里若返回 False，``/host`` 会抛 403 ``REPO_CLAIM_FORBIDDEN``「去申请管理员」，
+    把真正的 401 ``reauth_required`` 盖掉——用户按提示去要权限，而实际要做的是
+    重新授权。所以凭据类异常必须上抛。
+    """
+    R, _ = _patch_override(
+        monkeypatch, probe_exc=HTTPException(status_code=401, detail="no cred"))
+    with pytest.raises(HTTPException) as ei:
+        R._claim_allowed(USER, REPO_KEY)
+    assert ei.value.status_code == 401
 
 
 def test_platform_admin_skips_probe(monkeypatch):

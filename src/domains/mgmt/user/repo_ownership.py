@@ -23,7 +23,7 @@ import os
 from fastapi import HTTPException
 
 from src.api.deps import get_user_token_for
-from src.api.oauth_token import with_oauth_token
+from src.api.oauth_token import _is_token_error, with_oauth_token
 from src.domains.mgmt.auth.audit import log_audit
 
 #: 沿用路由模块的 logger 名：日志采集/过滤按 component 判定，拆分不改变现网口径。
@@ -89,6 +89,10 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
             res["exc"] = _he
             return res
         except Exception as _e:  # noqa: BLE001 - 探测失败不是权限结论
+            if _is_token_error(_e):
+                # 复审 CS3-02：凭据失效不能吞成 unknown——交给 with_oauth_token 的
+                # 刷新链处理，刷新也失败时它抛出 401 reauth_required。
+                raise
             res["reason"] = "upstream_error"
             log.debug(f"vcs maintainer probe: login failed ({provider}): {_e}")
             return res
@@ -110,6 +114,8 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
             res["exc"] = _he
             return res
         except Exception as _e:  # noqa: BLE001
+            if _is_token_error(_e):
+                raise  # 同上：交给刷新链，不把 401 折成「无法判定」
             res["reason"] = "upstream_error"
             log.debug(f"vcs maintainer probe: permission failed ({provider}): {_e}")
             return res
@@ -132,44 +138,67 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         return res
 
     # 候选令牌：OAuth（平台登录身份）→ 用户 PAT（只有令牌的用户也能被判定）。
+    #
+    # 复审 CS3-02：OAuth 分支必须把**上游调用本身**放进 with_oauth_token，401 才会
+    # 走刷新链；刷新失败时它抛 401 reauth_required，这里原样存进 ``exc`` 交上层透传。
+    # 此前只是借它取 token、之后自己调上游，于是过期令牌被 ``except Exception`` 吞成
+    # unknown，``/api/repos/remove`` 等入口把「令牌失效」报成 502「无法获取身份」。
+    out = {"state": _VCS_UNKNOWN, "role": "", "reason": "no_credential",
+           "provider_name": _pname, "exc": None}
+    _source = "-"
     _tokens: list[tuple[str, str]] = []
+
+    def _log_probe() -> None:
+        log.info(
+            "vcs.maintainer.probe provider=%s owner=%s repo=%s user_id=%s "
+            "state=%s role=%s reason=%s source=%s",
+            provider or "-", owner or "-", repo_name or "-", _uid or "-",
+            out["state"], out["role"] or "-", out["reason"] or "-", _source)
+
     try:
-        _ot = with_oauth_token(user, provider, lambda t: t)
-        if _ot:
-            _tokens.append(("oauth", str(_ot)))
+        _r = with_oauth_token(user, provider, _attempt)
     except _RateLimitedError:
-        out = {"state": _VCS_UNKNOWN, "role": "", "reason": "rate_limited",
-               "provider_name": _pname, "exc": None}
-        log.info("vcs.maintainer.probe provider=%s owner=%s repo=%s user_id=%s "
-                 "state=%s role=- reason=rate_limited source=-",
-                 provider or "-", owner or "-", repo_name or "-", _uid or "-",
-                 out["state"])
+        out["reason"] = "rate_limited"
+        _log_probe()
+        return out
+    except HTTPException as _he:
+        # 401 reauth_required / 403 凭据类：**不**换 PAT 顶替——PAT 属于另一个身份，
+        # 拿它放行等于用别人的权限替这次操作背书。凭据问题就该让用户去重授权。
+        out["exc"] = _he
+        out["reason"] = ("no_credential" if _he.status_code in (401, 403)
+                         else "upstream_error")
+        out["provider_name"] = _pname
+        _log_probe()
         return out
     except Exception as _e:  # noqa: BLE001 - 没有 OAuth 凭据不是错误，继续试 PAT
         log.debug(f"vcs maintainer probe: oauth token unavailable ({provider}): {_e}")
+    else:
+        if _r:
+            out.update({k: v for k, v in _r.items()})
+            out["provider_name"] = _pname
+            _source = "oauth"
+            # deny/pass 是确定性结论，直接采信；unknown 再换 PAT 试一次。
+            if out["state"] != _VCS_UNKNOWN or out["reason"] == "rate_limited":
+                _log_probe()
+                return out
+
     try:
         _pat = get_user_token_for(str((user or {}).get("username") or ""),
                                   user_id=_uid, provider=provider)
-        if _pat and all(str(_pat) != t for _, t in _tokens):
+        if _pat:
             _tokens.append(("pat", str(_pat)))
     except Exception as _e:  # noqa: BLE001
         log.debug(f"vcs maintainer probe: pat unavailable ({provider}): {_e}")
 
-    out = {"state": _VCS_UNKNOWN, "role": "", "reason": "no_credential",
-           "provider_name": _pname, "exc": None}
-    _source = "-"
     for _src, _tok in _tokens:
         _r = _attempt(_tok)
         out.update({k: v for k, v in _r.items()})
+        out["provider_name"] = _pname
         _source = _src
         # deny/pass 是确定性结论，直接采信；unknown 换下一个令牌再试。
         if _r["state"] != _VCS_UNKNOWN or _r["reason"] == "rate_limited":
             break
-    log.info(
-        "vcs.maintainer.probe provider=%s owner=%s repo=%s user_id=%s "
-        "state=%s role=%s reason=%s source=%s",
-        provider or "-", owner or "-", repo_name or "-", _uid or "-",
-        out["state"], out["role"] or "-", out["reason"] or "-", _source)
+    _log_probe()
     return out
 
 
@@ -333,6 +362,9 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
                              vcs_role=_probe["role"] or "",
                              vcs_tier_enabled=True)
         return True
+    except HTTPException:
+        # 凭据/上游状态类异常原样上抛：吞掉会让调用方把 401 当成「没权限」403。
+        raise
     except Exception as e:  # noqa: BLE001 - 判定失败按不放行处理（保持守卫）
         log.warning(f"org admin override check failed ({repo_key}): {e}")
         return False
@@ -369,6 +401,11 @@ def _claim_allowed(user: dict, repo_key: str) -> bool:
         return False
     _probe = _probe_vcs_maintainer(user, *_parse_repo_key_for_probe(repo_key),
                                    require_admin=True)
+    if _probe.get("exc") is not None:
+        # 复审 CS2-05：令牌失效优先于「无权限」。这里返回 False 会让 /host 抛
+        # 403 REPO_CLAIM_FORBIDDEN，把真正的 401 reauth_required 盖掉——用户被
+        # 告知「去申请管理员」，而实际要做的是重新授权。
+        raise _probe["exc"]
     log.info(f"repo claim probe: repo={repo_key} user_id={rec['uid']} "
              f"state={_probe['state']} role={_probe['role'] or '-'} "
              f"reason={_probe['reason'] or '-'}")
