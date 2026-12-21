@@ -326,6 +326,9 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
+    # Issue #6809：DB 锁长持有窗口 + 事故台账 issue 覆盖登记
+    "obs_lock_hold": ("get", "/api/obs/lock-hold"),
+    "obs_incident_issue_register": ("post", "/api/obs/incident-issue"),
     # Issue #6727：错误族 PR 滞留巡检（只读）+ 建单前复发判定
     "obs_pr_family": ("get", "/api/obs/pr-family"),
     "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),

@@ -777,7 +777,7 @@ _NEW_TABLES.extend([
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 # 事故观测两张表（Issue #6809）：窗口桶聚合 + 事故台账，归 insight 域；
-# 存量库由注册式迁移 202612170003 补建（同批 DDL 常量）。
+# 存量库由注册式迁移 202612170009 补建（同批 DDL 常量）。
 _NEW_TABLES.extend([
     ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
     ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
@@ -13430,7 +13430,7 @@ from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
 )
 register_migration(
-    version="202612140001",
+    version="202612140003",
     name="issue6708-opencode-probe-metrics-columns",
     kind="safe",
     fn=_fn_opencode_metrics_columns,
@@ -14972,7 +14972,7 @@ def _postcheck_create_folded_terminal_table() -> None:
 
 
 register_migration(
-    version="202612140003",
+    version="202612140001",
     name="issue2075-folded-terminal-table",
     kind="safe",
     domains=("runtime",),

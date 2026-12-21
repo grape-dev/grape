@@ -125,6 +125,8 @@
     "grape_t_obs_track_event_catalog": "insight",
     "grape_t_obs_track_ingest_reject": "insight",
     "grape_t_obs_track_audit": "insight",
+    "grape_t_obs_incident_windows": "insight",
+    "grape_t_obs_incident_issues": "insight",
     "obs_metric_rollup": "insight",
     "grape_t_obs_runtime_credential_rejects": "insight",
     "obs_runtime_samples": "insight",

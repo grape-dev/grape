@@ -44,7 +44,7 @@ def install(registry) -> None:
     )
     _stamp_counter = Counter(
         STAMP_ROWS_METRIC,
-        "Rows stamped into agent_tasks trace ids, by trigger and outcome.",
+        "Task rows stamped with trace ids, by trigger and outcome.",
         ["trigger", "outcome"],
         registry=registry,
     )

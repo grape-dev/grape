@@ -4,7 +4,7 @@
 
 | # | 文件 | 改动 |
 |---|------|------|
-| 1 | `engine/os_adapter.py` `engine_search_paths` | 非 Windows candidates 追加 `/usr/local/bin`、`~/.npm-global/bin`、`npm prefix -g` 的 prefix/bin、`~/.bun/bin`、`/root/.bun/bin`；去重 |
+| 1 | `engine/os_adapter.py` `engine_search_paths` | 非 Windows candidates 追加 `/usr/local/bin`、`~/.npm-global/bin`、`npm prefix -g` 的 prefix/bin、`~/.bun/bin`（root 形态的 `$HOME/.bun/bin`）；去重 |
 | 1 | `engine/backend_capability.py` `probe_engine_capability` | 默认 resolver 由 `shutil.which` 改为 `os_adapter.find_cli`（函数级 import 防环）；保留 `which=` 注入 |
 | 2 | `engine/backend_capability.py` | 新增公开 `is_cli_missing_reason()`（is_missing_cli_error ∪ 探针 not installed） |
 | 2-4 | `engine/backend_health.py` | `TERMINAL_UNAVAILABLE_REOPEN_SECONDS`（env `RUNTIME_BACKEND_TERMINAL_SECONDS`，默认 3600）；`classify_probe_failure_reason` 增 `cli_missing`（优先级最高）；UNAVAILABLE 分支按 reason_class 分流：终态用终态窗口、经 `_emit_probe_warning` 限频、首次进入写 `backend_unavailable_terminal` 审计；瞬时保持 300s 指数退避但告警同样走限频通路 |

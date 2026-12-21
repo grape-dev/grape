@@ -9,7 +9,7 @@
      `list_pr_read_ledger` / `reset_pr_read_ledger`（删除失败抛出，不返回 `removed=0` 成功）。
 2. 新表 `grape_t_pr_read_ledger` 落 runtime 域：
    - `schema_ddl._PR_READ_LEDGER_DDL` + `db_setup._NEW_TABLES`；
-   - 迁移 `202612190001`（`CREATE TABLE IF NOT EXISTS` + 列存在 post_check）；
+   - 迁移 `202612190005`（`CREATE TABLE IF NOT EXISTS` + 列存在 post_check）；
    - `configs/table_ownership.json` 登记 runtime 归属。
 3. `src/api/git_repo_api.py`：
    - `_pr_read_precheck` 在 `get_pull`、`list_pull_comments`（含 desc 全量分页）前短路资源退避/`pr_missing` 与 caller 凭据域退避；
