@@ -3742,6 +3742,36 @@ def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id=""
         return False
 
 
+
+def set_managed_repo_webhook_id(repo_key: str, webhook_id: int) -> bool:
+    """探活自愈回填：把「上游已存在且指向本平台」的 hook id 写回托管行（Issue #7632 验收 2）。
+
+    只写 ``webhook_id``，**不碰 webhook_secret**——上游那个 hook 的验签密钥是它当初创建
+    时生成的那一个，回填 id 不等于重新生成密钥；把密钥清了会让随后所有投递 403。
+
+    回读确认（不依赖 rowcount：SQLite 报匹配行数、MySQL 报实际改变行数，跨方言结论相反）。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        wid = int(webhook_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if not repo_key or wid <= 0:
+        return False
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("UPDATE managed_repos SET webhook_id=? WHERE repo_key=?",
+                      (wid, repo_key))
+            c.execute("SELECT webhook_id FROM managed_repos WHERE repo_key=?", (repo_key,))
+            row = c.fetchone()
+            _mg_db.commit()
+        return bool(row and int(row[0] or 0) == wid)
+    except Exception as e:
+        log.warning(f"set_managed_repo_webhook_id: write failed ({repo_key}): {e}")
+        return False
+
 def _get_raw_managed_webhook_secret(repo_key: str) -> str:
     """读取 managed_repos.webhook_secret 原始值（不解密，供锁内比对快照是否过期）。"""
     try:

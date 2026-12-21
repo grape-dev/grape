@@ -185,6 +185,17 @@
 
 设置页「一键修复」的调用顺序是 `webhook/rebuild` → `rehost` → **`repair-host`**：
 前两者写长期凭据（bot token / 验签密钥），归属口径只认原托管人或平台管理员；若调用者是
+### 契约兼容出口与探活自愈
+
+**旧形失败响应**：`POST /api/repos/host` 与 `POST /api/repos/{owner}/{repo}/repair-host` 的
+失败响应已改为非 2xx。仍按 `HTTP 200 + body.status=error` 判断的调用方可临时加
+`?legacy_error_body=1` 取回旧形——此时返回 200，body 保持 `status=error` 与原 `error_code`，
+并附 `legacy_status_code` 便于对照。退场时间由维护者定，变更登记在契约根 `x-changelog.breaking`。
+
+**探活自愈**：定时探活不再跳过 `webhook_id=0` 的托管行——托管过的行若上游已存在指向本平台
+回调的 hook，会把 id 回填（**不动验签密钥**，审计 `repos_webhook_backfill`）；没有才置
+`webhook_missing` 待修复。只登记/浏览过、从未托管的行不探，避免误报。
+
 该仓上游 `admin`/`owner` 但不是原托管人，前两步会 403，前端**自动降级**到
 `/repair-host`（同一套三档归属闸门 + 失败后一次上游对账）。
 

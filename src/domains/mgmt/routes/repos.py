@@ -894,6 +894,49 @@ def _platform_api_get(provider: str, token: str, url: str, timeout: int = 5):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=timeout)
 
 
+def _legacy_error_body_compat(fn):
+    """F2 契约兼容出口：`?legacy_error_body=1` 时把失败响应还原成 200 + ``status=error``。
+
+    Issue #7632 把 `/host`、`/repair-host` 的失败响应从「200 + body.status=error」改成
+    4xx/5xx（对齐 #3427 之后的失败契约）。对「按 2xx 判成功」的外部调用方这是 breaking
+    change，发版需要一个可切换的旧形出口：
+
+    - 不带该 query → 新契约（4xx/5xx + error_code），前端/CLI 按状态码处理；
+    - 带 ``legacy_error_body=1`` → 旧形 200，body 里仍是 ``status=error`` 与原 error_code，
+      另附 ``legacy_status_code`` 便于对照。
+
+    退场时间由维护者定，登记在 ``contracts/released/2.4.0.json`` 的 breaking_changes。
+    """
+    import functools
+    from fastapi.responses import JSONResponse
+
+    @functools.wraps(fn)
+    def _inner(*args, **kwargs):
+        _req = kwargs.get("request")
+        _legacy = False
+        if _req is not None:
+            try:
+                _qv = str(_req.query_params.get("legacy_error_body") or "").strip().lower()
+                _legacy = _qv in ("1", "true", "yes", "on")
+            except Exception:  # noqa: BLE001
+                _legacy = False
+        try:
+            return fn(*args, **kwargs)
+        except HTTPException as _he:
+            if not _legacy:
+                raise
+            _det = _he.detail if isinstance(_he.detail, dict) else {"message": str(_he.detail or "")}
+            _body = {"status": "error"}
+            for _k in ("error_code", "message", "repo_key", "retryable", "step", "missing"):
+                if _k in _det:
+                    _body[_k] = _det[_k]
+            _body.setdefault("message", str(_he.detail or ""))
+            _body["legacy_status_code"] = _he.status_code
+            return JSONResponse(status_code=200, content=_body)
+
+    return _inner
+
+
 def _probe_repo_token(username: str, user_id, provider: str) -> str:
     """探活用平台 token（provider 无关：凭据域 PAT 优先 → OAuth，带预刷新）。"""
     try:
@@ -989,10 +1032,37 @@ def _probe_stale_repos(user_id):
     # 其 404 在这里跳过不判（只处理有 webhook_id 的行）。
     # FR-1.1: hooks 空列表判"不确定"跳过（可能是 token 权限不足，不是 webhook 丢失）
     webhook_lost_keys = []  # FR-2.1: webhook 丢失只置待修复，不涉及删除分类
+    # Issue #7632 验收 2（探活盲区）：`webhook_id=0` 的存量行此前一律 `continue` 跳过，
+    # 空壳行永远巡检不到，只能人工点修复。现在仍去查上游 hooks：有指向本平台的 hook 就
+    # 回填 id（自愈），没有才置待修复；只登记/浏览过、从未托管的行仍跳过，避免误报。
+    _backfill_hooks: list[tuple] = []  # (repo_key, provider, hook_id)
+    _hook_url_cache: dict[str, str] = {}
+
+    def _expected_hook_url(provider: str) -> str:
+        if provider not in _hook_url_cache:
+            _url = ""
+            try:
+                from src.domains.mgmt.user.db import (
+                    _rebuild_webhook_url_for_provider, get_webhook_url)
+                _auth = get_webhook_url()
+                if _auth:
+                    _url = str(_rebuild_webhook_url_for_provider(_auth, provider) or "")
+            except Exception as _e:  # noqa: BLE001 - 取不到就当不可判定
+                log.debug(f"probe: expected hook url unavailable ({provider}): {_e}")
+            _hook_url_cache[provider] = _url
+        return _hook_url_cache[provider]
+
+    def _looks_hosted(row) -> bool:
+        """该行是否「托管过」——只有这种行才值得在 webhook_id=0 时去上游找 hook。"""
+        _uid = str(row.get("host_user_id") or "").strip()
+        if _uid and _uid not in ("0", "None"):
+            return True
+        _st = str(row.get("host_status") or "").strip().lower()
+        return _st in ("webhook_ok", "webhook_missing", "webhook_pending",
+                       "webhook_mismatch", "failed", "host_failed", "pending")
+
     for r in probe_targets:
         expected_wh = r.get("webhook_id", 0) or 0
-        if not expected_wh:
-            continue
         repo_key = r["repo_key"]
         provider, owner, repo_name = repo_address(r)
         if not owner or not repo_name:
@@ -1002,6 +1072,8 @@ def _probe_stale_repos(user_id):
         _tok = _token_for(provider)
         if not _tok:
             continue
+        if not expected_wh and not _looks_hosted(r):
+            continue
         try:
             with _platform_api_get(provider, _tok, _platform_api_root(provider, owner, repo_name) + "/hooks") as resp:
                 hooks = _json.loads(resp.read().decode() or "[]")
@@ -1009,6 +1081,31 @@ def _probe_stale_repos(user_id):
             # FR-1.1: 空列表 = 不确定（token 权限不足或无 hooks），跳过不判
             if not hook_ids:
                 log.info(f"probe: {repo_key} hooks list empty (uncertain, keep row)")
+                continue
+            if not expected_wh:
+                # 存量空壳行：上游有指向本平台回调的 hook 就回填 id；没有才判丢失。
+                _want = _expected_hook_url(provider)
+                _hit = 0
+                for _h in hooks:
+                    if not isinstance(_h, dict):
+                        continue
+                    _cfg = _h.get("config")
+                    _u = str(_cfg.get("url") or "") if isinstance(_cfg, dict) else ""
+                    if _want and _u.rstrip("/") == _want.rstrip("/"):
+                        try:
+                            _hit = int(_h.get("id") or 0)
+                        except (TypeError, ValueError):
+                            _hit = 0
+                        if _hit:
+                            break
+                if _hit:
+                    _backfill_hooks.append((repo_key, provider, _hit))
+                    log.info(f"managed repos: webhook_id=0 row {repo_key} matched upstream "
+                             f"hook {_hit}, backfilling")
+                else:
+                    webhook_lost_keys.append((repo_key, owner, repo_name))
+                    log.debug(f"managed repos: no upstream hook for {repo_key}, "
+                              f"marking pending-repair")
                 continue
             if expected_wh not in hook_ids:
                 webhook_lost_keys.append((repo_key, owner, repo_name))
@@ -1022,6 +1119,17 @@ def _probe_stale_repos(user_id):
             # 其他错误跳过
         except Exception:
             pass  # 超时/网络抖动，不判定
+
+    # Issue #7632 验收 2：回填上游已存在的 hook id（自愈）；只写 id，不动验签密钥。
+    for repo_key, provider, hook_id in _backfill_hooks:
+        try:
+            if user_db.set_managed_repo_webhook_id(repo_key, hook_id):
+                log.info(f"managed repos: backfilled webhook_id={hook_id} for {repo_key}")
+                _audit_probe_backfill(repo_key, provider, hook_id)
+            else:
+                log.warning(f"managed repos: backfill verify failed for {repo_key}")
+        except Exception as _e:  # noqa: BLE001
+            log.warning(f"managed repos: backfill failed for {repo_key}: {_e}")
 
     # FR-2.1: webhook 丢失（仓库仍存在 200，hooks 列表非空但没有期望 id）→
     # 只置「待修复」状态，不删除任何数据。
@@ -2168,6 +2276,17 @@ def _audit_repo_takeover(repo_key: str, row: dict, new_uid: str, *,
         log.warning(f"repo takeover audit failed ({repo_key}): {_ae}")
 
 
+def _audit_probe_backfill(repo_key: str, provider: str, hook_id: int) -> None:
+    """探活自愈回填的审计（Issue #7632 验收 2）：谁也没点，id 被改写了就必须可归因。"""
+    try:
+        log_audit("repos_webhook_backfill", detail={
+            "repo_key": repo_key, "provider": provider, "hook_id": int(hook_id or 0),
+            "source": "probe", "secret": "kept",
+        })
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不改判定
+        log.warning(f"probe backfill audit failed ({repo_key}): {_ae}")
+
+
 def _recorded_ownership(user: dict, repo_key: str) -> dict:
     """已登记归属事实的**唯一**读取实现（接管①②档与无主仓认领共用）。
 
@@ -3038,6 +3157,7 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
                  429: {"description": "Upstream platform rate limit hit; retry later."},
                  502: {"description": "Other upstream failure while creating the webhook."},
              })
+@_legacy_error_body_compat
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
     """托管仓库（建 webhook + 加 bot 为维护者 + 注册到 managed_repos）。
@@ -3992,8 +4112,9 @@ def get_repo_host_failure(owner: str, repo: str,
                  429: {"description": "Upstream platform rate limit hit; retry later."},
                  502: {"description": "Other upstream failure while repairing the webhook."},
              })
+@_legacy_error_body_compat
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
-                user: dict = Depends(require_no_session_token)):
+                user: dict = Depends(require_no_session_token), request: Request = None):
     """方案 F-4：自愈未完成的托管流程（bot 未加入 / webhook 未创建），幂等。
 
     流程：需要 owner token 邀请 + bot token 建 webhook；判定 bot 已是维护者则跳过邀请；

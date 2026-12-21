@@ -193,6 +193,7 @@ EVENT_TYPES = frozenset({
     "repos_connection_clear",       # 平台 PAT 解绑（repos.py::delete_connection）
     "repos_unmanage",               # 解除托管 + 仓库级凭据清理（Issue #5464 审计补齐）
     "repos_host_takeover",          # 托管归属被他人接管放行（Issue #7632：detail 含旧/新托管人、依据档位 org_admin|vcs_maintainer、vcs_role，不含 token）
+    "repos_webhook_backfill",       # 探活把上游已存在的 hook id 回填到 webhook_id=0 的存量行（Issue #7632 验收 2：detail 记 repo_key/provider/hook_id/source，不动验签密钥）
     "repos_bot_token_bind",         # 仓库级 bot token 显式绑定（Issue #3427：PUT /{owner}/{repo}/bot-token）
     "repo_workflows_capability_set",  # 能力落键（Issue #4301：/repos/bot-token 与 /settings/gitcode-repo 两入口）
     "admin_repo_platform_bot_bind",   # 平台级 bot 置位/轮换（Issue #4301 审计补齐；仓库级已有 repos_bot_token_bind）

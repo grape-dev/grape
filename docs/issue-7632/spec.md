@@ -191,3 +191,23 @@ webhook 地址跟着错。
    让指定调用方继续拿 `200 + status:error`；此前不实现——两条失败语义长期并存本身
    就是 #7632 要消灭的东西（「按 200 判成功」是事故的放大器）。
 5. **不涉及数据迁移**：失败只影响响应形态；库内凭据的去留由对账决定，回滚不需要修数据。
+
+## 契约变更的落地方式（架构守护 F2，已落地）
+
+失败响应从「200 + body.status=error」改为 4xx/5xx 是对外 breaking change，落地面三处齐备：
+
+1. **单一事实源登记**：`contracts/required_operations.json` 的 `breaking_changes.changes`
+   增两条（`repos_host` field=失败响应、`repos_repair_host`），带 was/now/reason/migration/
+   since/pr；契约根 `x-changelog.breaking` 由它渲染，CLI 与发布公告同源。
+2. **兼容出口**：两个端点支持 `?legacy_error_body=1` 取回旧形 200（body 仍是 status=error，
+   附 legacy_status_code）。默认走新契约，前端/CLI 已按状态码分流。
+3. **发布期动作**：`contracts/released/{version}.json` 是发布产物，只在 promote 时由
+   `scripts/regenerate_openapi.py --release-snapshot` 冻结；本 PR 不动它，由发布负责人按
+   `since=2.3.1rc1` 随版本发布。兼容出口的退场时间同样由维护者定。
+
+## 验收 2 已落地（探活覆盖 webhook_id=0）
+
+`_probe_stale_repos` 不再对 `webhook_id=0` 一律跳过：托管过的行仍查上游 hooks，命中指向
+本平台回调的 hook 就回填 id（`set_managed_repo_webhook_id`，只写 id 不动密钥，审计
+`repos_webhook_backfill`），没有才置 `webhook_missing`。只登记/浏览过（`host_user_id` 空
+且 `host_status` 空）的行仍然跳过，避免把「登记过」误报成「webhook 丢失」。
