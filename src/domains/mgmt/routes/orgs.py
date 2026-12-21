@@ -746,6 +746,13 @@ def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
     ok = update_member_role(org_id, user_id, new_role)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "update", "role": new_role})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member update audit failed: {exc}")
     return {"ok": True}
 
 
@@ -783,6 +790,14 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
     with _org_db_lock:
         _org_db.execute("UPDATE organization SET owner_id=? WHERE id=?", (target, org_id))
         _org_db.commit()
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(target), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "transfer_owner", "from": str(user.get("id") or ""),
+                          "target": target})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org transfer owner audit failed: {exc}")
     return {"ok": True}
 
 
@@ -794,6 +809,13 @@ def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_ses
     ok = remove_org_member(org_id, user_id)
     if not ok:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Member not found or owner cannot be removed"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "remove"})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member remove audit failed: {exc}")
     return {"ok": True}
 
 
@@ -805,6 +827,14 @@ def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     if role == "owner":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Owner cannot leave the organization; transfer ownership first"})
     ok = remove_org_member(org_id, user["id"])
+    if ok:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("org_member_role_changed", user_id=str(user["id"]), operator_id=str(user["id"]),
+                      detail={"org_id": org_id, "action": "leave"})
+        except Exception as exc:  # noqa: BLE001
+            from src.kernel.config import log as _audit_log
+            _audit_log.warning(f"org leave audit failed: {exc}")
     return {"ok": ok}
 
 

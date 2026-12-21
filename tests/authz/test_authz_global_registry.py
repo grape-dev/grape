@@ -77,3 +77,48 @@ def test_install_middleware_shadow_enforce_unavailable(tmp_path, monkeypatch, ca
         unavailable = client.get("/api/orgs/org-1/members")
         assert unavailable.status_code == 503
         assert unavailable.json()["detail"]["error_code"] == "AUTHZ_UNAVAILABLE"
+
+
+def _repo_middleware_app() -> FastAPI:
+    router = APIRouter()
+
+    @router.get("/issues/{owner}/{repo}")
+    def _issues(owner: str, repo: str):
+        from src.api.authz_context import current_capability
+        return {"owner": owner, "repo": repo, "capability": current_capability.get()}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    return app
+
+
+def test_off_mode_api_key_repo_policy_and_context(monkeypatch):
+    """off 模式仍保持 API Key 显式授权语义，并写入路由能力上下文。"""
+    from fastapi.testclient import TestClient
+    from src.api import authz_global, authz_pep, deps
+
+    monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "off")
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
+    user = {"id": "key-owner", "auth_type": "api_key", "username": "ci"}
+    monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin", lambda request: user)
+    verdict = {"allow": True, "reason": "OK"}
+    monkeypatch.setattr(authz_pep, "check", lambda **kw: verdict)
+    app = _repo_middleware_app()
+    authz_global.install(app)
+    with TestClient(app) as client:
+        r = client.get("/api/issues/acme/web")
+        assert r.status_code == 200
+        assert r.json()["capability"] == "repo.issue.read"
+        verdict.clear()
+        verdict.update({"allow": False, "reason": "NO_GRANT"})
+        denied = client.get("/api/issues/acme/web")
+        assert denied.status_code == 403
+
+        def _unavailable(**kw):
+            raise authz_pep.AuthzUnavailable("pdp down")
+
+        monkeypatch.setattr(authz_pep, "check", _unavailable)
+        unavailable = client.get("/api/issues/acme/web")
+        assert unavailable.status_code == 503
+        assert unavailable.json()["detail"]["error_code"] == "AUTHZ_UNAVAILABLE"
+

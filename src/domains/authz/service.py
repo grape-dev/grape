@@ -328,6 +328,7 @@ def upsert_subject(external_ref: str, kind: str = "human", accountable: str = ""
         (sid, kind, external_ref, accountable, origin),
     )
     c.commit()
+    _audit_change("authz_subject_created", {"subject": external_ref, "kind": kind, "origin": origin})
     return sid
 
 
@@ -516,6 +517,57 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     return {"revoked": 1, "id": cur["id"]}
 
 
+def backfill_legacy_api_keys() -> dict:
+    """One-time startup backfill for API keys created before explicit grants.
+
+    Copies the owner's currently active bindings to unbound legacy key subjects.
+    The meta marker makes this run once; keys created afterwards stay ungranted.
+    """
+    c = db.conn()
+    if c.execute("SELECT 1 FROM grape_t_auth_meta WHERE k='api_key_legacy_backfill_v1'").fetchone():
+        return {"skipped": True}
+    import uuid as _uuid
+    keys = c.execute("SELECT id, user_id FROM api_tokens WHERE revoked=0 ORDER BY id").fetchall()
+    copied = 0
+    for k in keys:
+        kid, owner = str(k["id"]), str(k.get("user_id") or "")
+        if not owner:
+            continue
+        ref = f"key:{kid}"
+        if not get_subject(ref):
+            upsert_subject(ref, "service", accountable=owner, origin="legacy-backfill")
+        sub = get_subject(ref)
+        if not sub or c.execute(
+                "SELECT 1 FROM grape_t_auth_binding WHERE subject_id=? AND status='active' AND active_flag=1 LIMIT 1",
+                (sub["id"],)).fetchone():
+            continue
+        owner_sub = get_subject(f"grape:{owner}")
+        if not owner_sub:
+            continue
+        rows = c.execute(
+            "SELECT bundle_id, scope_ref, exclusions, template_version, caps_snapshot, valid_from, valid_until, layer"
+            " FROM grape_t_auth_binding WHERE subject_id=? AND status='active' AND active_flag=1"
+            " AND (valid_until IS NULL OR valid_until > ?)",
+            (owner_sub["id"], now())).fetchall()
+        for b in rows:
+            try:
+                c.execute(
+                    "INSERT INTO grape_t_auth_binding"
+                    " (id,subject_id,bundle_id,scope_ref,exclusions,template_version,caps_snapshot,"
+                    " granted_by,status,valid_from,valid_until,layer,active_flag)"
+                    " VALUES(?,?,?,?,?,?,?,'legacy-api-key-backfill','active',?,?,?,1)",
+                    (str(_uuid.uuid4()), sub["id"], b["bundle_id"], b["scope_ref"], b["exclusions"],
+                     b["template_version"], b["caps_snapshot"], b["valid_from"], b["valid_until"], b["layer"]),
+                )
+                copied += 1
+            except Exception:
+                continue
+    c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES('api_key_legacy_backfill_v1', ?)", (str(copied),))
+    c.commit()
+    _audit_change("authz_legacy_api_key_backfill", {"copied": copied})
+    return {"skipped": False, "copied": copied}
+
+
 def set_org_default(org_id: str, mode: str) -> None:
     if mode not in ("none", "selected", "all", "members"):
         raise ValueError("ORG_DEFAULT_INVALID")
@@ -523,6 +575,7 @@ def set_org_default(org_id: str, mode: str) -> None:
     c.execute("DELETE FROM grape_t_auth_meta WHERE k=?", (f"org_default:{org_id}",))
     c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES(?,?)", (f"org_default:{org_id}", mode))
     c.commit()
+    _audit_change("authz_org_default_changed", {"org_id": org_id, "mode": mode})
 
 
 def org_default(org_id: str) -> str:
@@ -542,6 +595,8 @@ def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
     else:
         c.execute("INSERT OR REPLACE INTO grape_t_auth_meta(k,v) VALUES(?,?)", (key, value))
     c.commit()
+    _audit_change("authz_repo_default_changed", {"org_id": org_id, "repo_key": repo_key,
+                                                  "default_read": bool(default_read)})
 
 
 # ------------------------------------------------------------------ 授予计算
@@ -964,6 +1019,8 @@ def update_bundle(code: str, org_id: str = "", selector: dict | None = None,
                 (bundle["id"], code_item),
             )
     c.commit()
+    _audit_change("authz_bundle_updated", {"code": code, "org_id": org_id, "version": version,
+                                           "capabilities": capabilities})
     return {"id": bundle["id"], "code": code, "version": version}
 
 
@@ -983,6 +1040,7 @@ def delete_bundle(code: str, org_id: str = "") -> dict:
     c.execute("DELETE FROM grape_t_auth_bundle_capability WHERE bundle_id=?", (bundle["id"],))
     c.execute("DELETE FROM grape_t_auth_bundle WHERE id=?", (bundle["id"],))
     c.commit()
+    _audit_change("authz_bundle_deleted", {"code": code, "org_id": org_id})
     return {"deleted": 1, "code": code}
 
 

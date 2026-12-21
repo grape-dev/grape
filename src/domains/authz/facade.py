@@ -13,6 +13,11 @@ def init() -> dict:
     """建表 + 最小种子；幂等。mgmt lifespan 调用。"""
     db.init()
     service.seed_min()
+    try:
+        service.backfill_legacy_api_keys()
+    except Exception as exc:  # noqa: BLE001 - migration must not block authz startup
+        from src.kernel.config import log as _log
+        _log.warning(f"legacy api key grant backfill skipped: {exc}")
     return health()
 
 
