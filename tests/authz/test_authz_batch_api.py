@@ -75,3 +75,36 @@ def test_role_batch_endpoint_limit_and_failure(tmp_path, monkeypatch):
         assert raised.value.detail["error_code"] == "AUTHZ_CAPABILITIES_UNAVAILABLE"
     finally:
         db.reset()
+
+
+def test_batch_query_count_does_not_grow_with_role_count(tmp_path, monkeypatch):
+    db, service = _seed(tmp_path, monkeypatch)
+    try:
+        codes = []
+        for i in range(5):
+            code = f"batch-role-{i}"
+            service.create_bundle(code, "", selector=None,
+                                  caps=["repo.code.read"], is_system=False)
+            codes.append(code)
+        service._invalidate_capability_catalog()
+        real = db.conn()
+
+        class _CountingConn:
+            calls = 0
+
+            def execute(self, sql, params=()):
+                self.calls += 1
+                return real.execute(sql, params)
+
+            def commit(self):
+                return real.commit()
+
+        proxy = _CountingConn()
+        monkeypatch.setattr(db, "conn", lambda: proxy)
+        out = service.bundle_capability_details_batch(codes, "acme")
+        assert set(out) == set(codes)
+        assert all(i["code"] == "repo.code.read" for v in out.values() for i in v["items"])
+        # bundle 列表 + 能力目录 + bundle_capability 批量，共 3 次，不随角色数线性增长
+        assert proxy.calls <= 3
+    finally:
+        db.reset()

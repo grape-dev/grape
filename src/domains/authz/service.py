@@ -1024,9 +1024,13 @@ def list_bundles(org_id: str = "") -> list[dict]:
     return out
 
 
-def _bundle_capability_items(bundle: dict, cap_map: dict[str, dict]) -> list[dict]:
+def _bundle_capability_items(bundle: dict, cap_map: dict[str, dict],
+                             preloaded_caps: set[str] | None = None) -> list[dict]:
     items = []
-    for cap_code in sorted(bundle_caps(bundle)):
+    codes = bundle_caps(bundle, cap_map) if bundle.get("selector") else (
+        preloaded_caps if preloaded_caps is not None else bundle_caps(bundle)
+    )
+    for cap_code in sorted(codes):
         cap = cap_map.get(cap_code)
         if not cap:
             continue
@@ -1040,9 +1044,10 @@ def _bundle_capability_items(bundle: dict, cap_map: dict[str, dict]) -> list[dic
     return items
 
 
-def _bundle_detail(bundle: dict, cap_map: dict[str, dict]) -> dict:
+def _bundle_detail(bundle: dict, cap_map: dict[str, dict],
+                   preloaded_caps: set[str] | None = None) -> dict:
     return {"code": bundle["code"], "is_system": int(bundle.get("is_system") or 0),
-            "items": _bundle_capability_items(bundle, cap_map)}
+            "items": _bundle_capability_items(bundle, cap_map, preloaded_caps)}
 
 
 def bundle_capability_details(code: str, org_id: str = "") -> dict:
@@ -1067,12 +1072,22 @@ def bundle_capability_details_batch(codes: list[str], org_id: str = "") -> dict[
         if code not in bundles or str(item.get("org_id") or "") == org_id:
             bundles[code] = item
     cap_map = _capability_catalog()
+    caps_by_bundle: dict[str, set[str]] = {}
+    bundle_ids = [str(b["id"]) for b in bundles.values()]
+    if bundle_ids:
+        ph = ",".join("?" for _ in bundle_ids)
+        cap_rows = db.conn().execute(
+            f"SELECT bundle_id, capability_code FROM grape_t_auth_bundle_capability"
+            f" WHERE bundle_id IN ({ph})", tuple(bundle_ids),
+        ).fetchall()
+        for row in cap_rows:
+            caps_by_bundle.setdefault(str(row["bundle_id"]), set()).add(str(row["capability_code"]))
     out: dict[str, dict] = {}
     for code in codes:
         bundle = bundles.get(code)
         if not bundle:
             raise ValueError(f"UNKNOWN_BUNDLE:{code}")
-        out[code] = _bundle_detail(bundle, cap_map)
+        out[code] = _bundle_detail(bundle, cap_map, caps_by_bundle.get(str(bundle["id"]), set()))
     return out
 
 

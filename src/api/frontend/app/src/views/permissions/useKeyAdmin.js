@@ -64,17 +64,13 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   }
   async function loadKeyOrgRepos(org) {
     if (!org || keyOrgRepos.value[org]) return
-    try {
-      const d = await API.get('/authz/repos?org_id=' + encodeURIComponent(org))
-      keyOrgRepos.value = { ...keyOrgRepos.value, [org]: (d.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean) }
-    } catch (e) {
-      keyOrgRepos.value = { ...keyOrgRepos.value, [org]: [] }
-    }
+    const d = await call('GET', '/authz/repos?org_id=' + encodeURIComponent(org))
+    keyOrgRepos.value = { ...keyOrgRepos.value, [org]: (d.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean) }
   }
   function addKeyRow() {
     const row = keyNewRow(orgId.value, 'org')
     keyRows.value = [...keyRows.value, row]
-    loadKeyOrgRepos(row.org_id)
+    return loadKeyOrgRepos(row.org_id)
   }
   function selectAllKeyRow(row) {
     row.capabilities = keyCapsFor(row).map((c) => c.code)
@@ -139,7 +135,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       rows.push({ ...keyNewRow(org, repo ? 'repo' : 'org'), repo, capabilities, bundle_code: b.bundle_code })
     }
     keyRows.value = rows.length ? rows : [keyNewRow(orgId.value, 'org')]
-    for (const row of keyRows.value) loadKeyOrgRepos(row.org_id)
+    await Promise.all(keyRows.value.map((row) => loadKeyOrgRepos(row.org_id)))
   }
   function editKey(id) {
     keyEditorOpen.value = true

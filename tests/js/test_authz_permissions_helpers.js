@@ -61,6 +61,54 @@ const { pathToFileURL } = require('url');
     assert.ok(!src.includes('empty capabilities fallback'));
   });
 
+  const appDir = path.resolve(__dirname, '../../src/api/frontend/app');
+  const vue = await import(pathToFileURL(path.join(appDir, 'node_modules/vue/dist/vue.runtime.esm-bundler.js')).href);
+  const { useKeyAdmin } = await import(
+    pathToFileURL(path.join(appDir, 'src/views/permissions/useKeyAdmin.js')).href
+  );
+  await check('key admin 失败不覆盖已有 keyScopes（行为级）', async () => {
+    let fail = false;
+    let toast = 0;
+    const api = {
+      get: async (url) => {
+        if (url.includes('/authz/key-bindings')) {
+          if (fail) throw new Error('boom');
+          return { items: [{ subject_ref: 'key:7', bundle_code: 'repo-viewer', scope_ref: 'org:acme', status: 'active' }] };
+        }
+        return { items: [] };
+      },
+    };
+    const call = async (method, url) => {
+      try {
+        return await api.get(url);
+      } catch (e) {
+        toast += 1;
+        throw e;
+      }
+    };
+    const orgId = vue.ref('acme');
+    const tokens = vue.ref([]);
+    const caps = vue.ref([]);
+    const admin = useKeyAdmin({
+      API: api,
+      orgId,
+      tokens,
+      caps,
+      call,
+      t: (k) => k,
+      G: { app: { showToast: () => { toast += 1; } } },
+      orgNameOf: (x) => x,
+      scopeLabel: (x) => x,
+      setTab: () => {},
+    });
+    await admin.loadKeyScopes([{ id: '7' }]);
+    assert.deepStrictEqual(admin.keyScopes.value['7'], ['org:acme']);
+    fail = true;
+    await assert.rejects(() => admin.loadKeyScopes([{ id: '7' }]), /boom/);
+    assert.deepStrictEqual(admin.keyScopes.value['7'], ['org:acme']);
+    assert.ok(toast >= 1);
+  });
+
   console.log(`\n${passed} passed`);
 })().catch((e) => {
   console.error(e);
