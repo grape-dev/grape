@@ -18,6 +18,7 @@ MENU_CAPABILITY = {
     "nav-im-channel": "self.im",
     "nav-runtimes": "self.runtime",
     "nav-obs-cockpit": "org.observability",
+    "nav-observability": "org.observability",
     "nav-settings-gitcode": "repo.settings",
 }
 
