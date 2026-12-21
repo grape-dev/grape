@@ -768,6 +768,18 @@ jobs:
                             tests/mgmt/test_issue4301_workflows_scope_precheck.py \
                             tests/mgmt/test_d105m_workflows_capability.py \
                             tests/mgmt/test_github_oauth_scope.py
+      - name: Prompt boundary / policy gate regression (issue #7607/#7626)
+        # 本分支新增/修改的 prompt 边界、策略门禁、心跳指标与 insight 节点序列用例
+        # 必须进 CI 白名单；本 workflow 逐文件枚举、无全量 pytest 兜底。
+        run: |
+          python -m pytest -q tests/kernel/test_prompt_untrusted.py \
+                            tests/kernel/test_prompt_builder.py \
+                            tests/runtime/test_policy_fail_closed_and_metrics.py \
+                            tests/runtime/test_policy_heartbeat_metrics.py \
+                            tests/runtime/test_prompt_policy_runtime.py \
+                            tests/runtime/test_untrusted_prompt_other_paths.py \
+                            tests/insight/test_node_policy_observability.py
+
       - name: Node disk waterline / retention / claim guard regression (issue #4374)
         # PR #2259 第四轮复审 Required：本单 35 例新增回归（5 个文件）此前只在本地跑过，
         # lint.yml 逐族白名单与 worktree-archive-regression.yml 都按文件显式登记、全仓无

@@ -370,6 +370,8 @@ def _understand_files(file_data: str) -> str:
     result = header + "\n\n" + "\n\n".join(parts)
     if ok:
         result += "\n\n## 请基于以上文件内容回答用户问题"
+    from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+    result = sanitize_untrusted_media_analysis(result)
     log.info(f"Web Chat: {len(items)} file(s) processed, {ok} parsed, {len(result)} chars total")
     return result
 

@@ -8906,13 +8906,16 @@ def _analyze_media_attachment(kind: str, content: bytes, ext: str = "") -> str:
     try:
         if kind == "image":
             from src.domains.runtime.agents.image_understanding import understand_image_from_bytes
-            return understand_image_from_bytes(content, ext or ".png")
-        if kind == "video":
+            text = understand_image_from_bytes(content, ext or ".png")
+        elif kind == "video":
             from src.domains.runtime.agents.image_understanding import understand_video_from_bytes
             text = understand_video_from_bytes(content, ext or ".mp4")
             if text and "## 用户上传的视频分析" not in text:
                 text = f"## 用户上传的视频分析\n{text}\n\n## 请基于以上视频信息回答用户问题"
-            return text
+        else:
+            return ""
+        from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+        return sanitize_untrusted_media_analysis(text or "")
     except Exception as e:
         log.warning(f"_analyze_media_attachment failed ({kind}): {e}")
     return ""

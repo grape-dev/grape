@@ -8,6 +8,11 @@ from src.kernel.repo_key import (
     REPO_IDENTITY_ENV_KEYS as _REPO_IDENTITY_ENV,
     write_repo_identity_env,
 )
+from src.kernel.policy_metrics import record_policy_error, record_untrusted_blocked
+from src.kernel.prompt_untrusted import (
+    COMMAND_BLOCKED_ERROR_CODE,
+    POLICY_BLOCKED_ERROR_CODE,
+)
 from .base import AgentBackend
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
@@ -23,6 +28,13 @@ from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR,
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
+# 数值五源（云沙箱策略不可用/启动失败回执的 stderr 上限）：
+#   1. 取值来源：本批新增的命名预算，沿用既有 executor stderr 截断口径 500
+#   2. 上游约束：下游 done/error 事件体未承诺长度上限，但过长会膨胀事件体
+#   3. 影响面：过短→缺关键模块名/栈线索；过长→单条事件体膨胀
+#   4. 回退路径：改值须发版，无 env 覆盖
+#   5. 定案证据：<undecided: 需要 stderr 回执长度分布与事件体预算评估>
+POLICY_BLOCK_STDERR_MAX_CHARS = 500  # <undecided: pending-values>
 # 正常任务最长也远低于该阈值；只有崩溃后长期残留的 token 才会被清扫，
 # 避免同 cwd 并发任务仍在运行时被后续任务误删。
 _SESSION_AUTH_FILE_STALE_SECONDS = 6 * 60 * 60
@@ -2070,6 +2082,33 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
         _close_exec_scope(prev_scope)
 
 
+def _policy_blocked_text(message: str,
+                         error_code: str = POLICY_BLOCKED_ERROR_CODE) -> str:
+    """Explicit result text for a deterministic policy rejection.
+
+    Empty result text made the event store backfill signal termination from a
+    negative exit code; a non-empty marked text plus exit_code=1 keeps the
+    outcome a platform policy block on every downstream reader.  Command-guard
+    denials use COMMAND_BLOCKED instead of POLICY_BLOCKED so machine readers can
+    distinguish the two policy sources.
+    """
+    return f"{error_code}: {message}"
+
+
+def _policy_denied_done(session_id: str, message: str,
+                        error_code: str = POLICY_BLOCKED_ERROR_CODE,
+                        stderr: str = "") -> dict:
+    """Single source for the fail-closed policy-denied ``done`` payload."""
+    return {
+        "exit_code": 1,
+        "text": _policy_blocked_text(message, error_code),
+        "error_code": error_code,
+        "oc_session_id": session_id or "",
+        "errors": [message],
+        "stderr": str(stderr or "")[:POLICY_BLOCK_STDERR_MAX_CHARS],
+    }
+
+
 def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        event_type: str = "", backend_name: str = "",
                        account: str = "", user_id: int = 0,
@@ -2094,6 +2133,32 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     线程模型更简单，不触发 CLI 模式的 futex 死锁。
     """
     label = f"{agent_label} " if agent_label else ""
+    # P0 security: the local/CLI/ACP path must enforce the same prompt policy as
+    # the cloud-sandbox path. Issue/comment prompts are untrusted input; a
+    # detector denial stops the agent before any tool or shell is started.
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        from src.domains.runtime.agents.policy.types import InputDecision
+        _policy = ensure_policy_manager()
+        _input_result = _policy.check_input(prompt, task_id=session_id or "")
+        if _input_result.decision is InputDecision.DENY:
+            record_untrusted_blocked()
+            _msg = f"prompt injection detected: {_input_result.detail}"
+            log.error(f"{label}{backend_name or 'agent'} blocked: {_msg}")
+            yield ("done", _policy_denied_done(session_id, _msg))
+            return
+    except ImportError as _ie:
+        record_policy_error("prompt_injection")
+        _msg = f"prompt policy unavailable (fail-closed): {type(_ie).__name__}"
+        log.error(f"{label}{backend_name or 'agent'} blocked: {_msg}")
+        yield ("done", _policy_denied_done(session_id, _msg))
+        return
+    except Exception as _pe:  # noqa: BLE001 - security policy failure must not break the generator
+        record_policy_error("prompt_injection")
+        _msg = f"prompt policy check failed (fail-closed): {type(_pe).__name__}"
+        log.error(f"{label}{backend_name or 'agent'} blocked: {_msg}")
+        yield ("done", _policy_denied_done(session_id, _msg))
+        return
     backend = get_backend(backend_name)
     # text_separator 是 AgentRuntime 基类的新增能力；自定义后端可能没有——缺失按换行拼接。
     _text_sep = getattr(backend, "text_separator", "\n")
@@ -2433,7 +2498,7 @@ def _run_once_env(_ctx, _pe_err=None, _popen_kwargs=None, _serve_env=None, _serv
             yield ("done", {
                 "exit_code": -1, "text": "", "oc_session_id": use_session_id,
                 "errors": [f"{backend.name} engine startup failed: {_pe_err}"],
-                "stderr": str(_pe_err)[:500],
+                "stderr": str(_pe_err)[:POLICY_BLOCK_STDERR_MAX_CHARS],
             })
             _ctx["_halt"] = True
             _ctx.update(_ro_snap(locals()))
@@ -3467,23 +3532,39 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     """
     # BUG-8 修复：云沙箱路径命令预检 + 提示注入检测（与 _run_acp_session 入口一致）
     try:
-        from src.domains.runtime.agents.policy import policy_manager
+        from src.domains.runtime.agents.policy import ensure_policy_manager
         from src.domains.runtime.agents.policy.errors import CommandBlocked
         from src.domains.runtime.agents.policy.types import Decision, InputDecision
-        _acp_cmd = [getattr(backend, "binary", "agent"), "acp"]
-        _guard_result = policy_manager.check_command(_acp_cmd, task_id=session_id or "")
-        if _guard_result.decision is Decision.DENY:
-            raise CommandBlocked(f"dangerous command: {_guard_result.reason}")
-        _input_result = policy_manager.check_input(prompt, task_id=session_id or "")
+        _policy = ensure_policy_manager()
+        # cloud_worker calls dispatch_execution directly and never traverses
+        # _stream_agent_impl, so the input gate must also run at this entry.
+        _input_result = _policy.check_input(prompt, task_id=session_id or "")
         if _input_result.decision is InputDecision.DENY:
-            raise CommandBlocked(f"prompt injection detected: {_input_result.detail}")
+            record_untrusted_blocked()
+            raise CommandBlocked(
+                f"prompt injection detected: {_input_result.detail}",
+                kind="prompt_injection")
+        _acp_cmd = [getattr(backend, "binary", "agent"), "acp"]
+        _guard_result = _policy.check_command(_acp_cmd, task_id=session_id or "")
+        if _guard_result.decision is Decision.DENY:
+            raise CommandBlocked(
+                f"dangerous command: {_guard_result.reason}",
+                kind="command_guard")
     except CommandBlocked as _e:
         log.error(f"{label}cloud sandbox blocked: {_e}")
-        yield ("done", {"exit_code": -1, "text": "", "oc_session_id": session_id,
-                        "errors": [str(_e)], "stderr": ""})
+        _msg = str(_e)
+        _code = (POLICY_BLOCKED_ERROR_CODE
+                 if getattr(_e, "kind", "") == "prompt_injection"
+                 else COMMAND_BLOCKED_ERROR_CODE)
+        yield ("done", _policy_denied_done(session_id, _msg, _code))
         return
-    except ImportError:
-        pass  # policy 模块不可用时跳过（Null 模式）
+    except ImportError as _ie:
+        record_policy_error("prompt_injection")
+        log.error(f"{label}cloud sandbox blocked: policy unavailable (fail-closed): {_ie}")
+        _msg = f"policy unavailable (fail-closed): {_ie}"
+        yield ("done", _policy_denied_done(
+            session_id, _msg, stderr=str(_ie)[:POLICY_BLOCK_STDERR_MAX_CHARS]))
+        return
 
     import time as _time
     import threading as _threading
@@ -4256,7 +4337,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
         "exit_code": exit_code,
         "text": final_text,
         "oc_session_id": session_id,
-        "errors": [] if exit_code == 0 else [stderr[:500]],
+        "errors": [] if exit_code == 0 else [stderr[:POLICY_BLOCK_STDERR_MAX_CHARS]],
         "stderr": stderr,
         "sandbox_id": _sandbox_id,
     })

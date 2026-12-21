@@ -478,6 +478,13 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                          backend: str, skill_name: str, evt: dict, runtime_id: int = 0,
                          task_id: str = ""):
     """_execute_agent 的实际逻辑（被顶层 try/except 包裹）。"""
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        ensure_policy_manager()
+    except Exception as _pe:
+        log.error("direct executor policy init failed (fail-closed): %s", type(_pe).__name__)
+        raise
+
     # 迁移注记（Phase 3）：本函数自 event_pipeline 原样迁出，执行链依赖的
     # pipeline 侧 helper 在此函数级延迟 import（模块级会成环）。
     from src.domains.runtime.pipeline.event_pipeline import (

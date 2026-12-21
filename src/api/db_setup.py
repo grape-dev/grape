@@ -13625,6 +13625,14 @@ register_migration(
     post_check=_post_vcs_legacy_auth_metrics_columns,
 )
 
+# Worker node metrics (prompt policy counters etc.): dedicated key-value table via
+# registered migration, keeping observation data out of runtime_credentials and
+# avoiding a schema change for every new metric.
+from src.domains.runtime.migrations.node_metrics_table import (
+    MIGRATION as _M_NODE_METRICS,
+)
+register_migration(**_M_NODE_METRICS)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
