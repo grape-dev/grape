@@ -229,6 +229,11 @@ def _patch_repair(monkeypatch, state, calls, setup_exc=None, bot_token="bot-toke
     import src.domains.mgmt.routes.repos as _repos_mod
     monkeypatch.setattr(_repos_mod, "get_user_token_for", lambda *_a, **_k: "tok")
     monkeypatch.setattr(deps, "check_repo_access", lambda *_a, **_k: None)
+    # Issue #7632 认领闸门：本文件的仓都是「无托管人」，认领资格另有 claim_gate 专项，
+    # 这里只保留诊断/幂等语义（否则无 OAuth 环境的 probe 会把路径全 403）。
+    monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_ids_by_repo_key",
+                        lambda rk: [])
+    monkeypatch.setattr(_repos_mod, "_claim_allowed", lambda user, rk: True)
     monkeypatch.setattr(udb, "get_webhook_url", lambda: "https://x.example/webhook/gitcode")
     monkeypatch.setattr(udb, "get_webhook_secret", lambda *_a, **_k: secret)
     monkeypatch.setattr(udb, "set_host_status", lambda *_a, **_k: None)

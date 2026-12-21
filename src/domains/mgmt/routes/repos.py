@@ -1991,7 +1991,7 @@ _VCS_UNKNOWN = "unknown"
 
 def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
                           repo_name: str) -> dict:
-    """VCS 侧 maintainer 三态探测——归属接管与解除托管共用同一实现与阈值。
+    """VCS 侧 maintainer 三态探测——归属接管与无主仓认领共用同一实现与阈值。
 
     返回 ``{"state": pass|deny|unknown, "role": str, "reason": str,
     "provider_name": str, "exc": HTTPException|None}``：
@@ -2001,12 +2001,17 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
     - ``unknown``：无法判定（无令牌 / 无身份 / 限流 / 上游失败）。调用方决定把它翻成
       403 还是 429/502，差异只在异常语义，不在阈值。
 
+    **令牌来源：OAuth 优先、用户 PAT 兜底**（复审可用性）：只用 OAuth 会让「绑了 PAT
+    但没走 OAuth」的合法仓主被判 unknown → 403，等于把修复入口关在门外。PAT 同样能
+    通过 ``/user`` + 协作者权限接口证明身份，故作为第二候选；两个令牌都不给出结论才
+    是 unknown。限流时不再换令牌重试（换令牌打同一上游只会更糟）。
+
     刻意**不做跨请求缓存**：托管/修复是低频人工动作，每次探测一次即可；而缓存窗口
     本身会造成「权限收回后仍放行」的陈旧授权（A9/B2），任何 TTL 取值都需要权限变更
     频率的实测支撑，当前没有。代价是每次点击多一次上游读请求（有既有速率保护）。
 
-    探测全程写结构化日志（provider/owner/repo/user_id/state/role/reason，不含 token），
-    接管争议与事故复盘时能证明「当时上游到底返回了什么」（C2）。
+    探测全程写结构化日志（provider/owner/repo/user_id/state/role/reason/source，
+    不含 token），接管争议与事故复盘时能证明「当时上游到底返回了什么」（C2）。
     """
     from src.domains.mgmt.user.repo_manager import (
         _RateLimitedError, vcs_user_login, vcs_user_permission)
@@ -2015,51 +2020,90 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
     _pc = get_platform_card(provider)
     _pname = ((_pc.name if _pc is not None else "") or provider or "")
     _uid = str((user or {}).get("id") or "")
-    out = {"state": _VCS_UNKNOWN, "role": "", "reason": "",
-           "provider_name": _pname, "exc": None}
-    try:
-        _login = with_oauth_token(user, provider, lambda t: vcs_user_login(provider, t))
-    except _RateLimitedError:
-        out["reason"] = "rate_limited"
-    except HTTPException as _he:
-        out["reason"] = ("no_credential" if _he.status_code in (401, 403)
-                         else "upstream_error")
-        out["exc"] = _he
-    except Exception as _e:  # noqa: BLE001 - 探测失败不是权限结论
-        out["reason"] = "upstream_error"
-        log.debug(f"vcs maintainer probe: login failed ({provider}): {_e}")
-    else:
+
+    def _attempt(token: str) -> dict:
+        res = {"state": _VCS_UNKNOWN, "role": "", "reason": "", "exc": None}
+        try:
+            _login = vcs_user_login(provider, token)
+        except _RateLimitedError:
+            res["reason"] = "rate_limited"
+            return res
+        except HTTPException as _he:
+            res["reason"] = ("no_credential" if _he.status_code in (401, 403)
+                             else "upstream_error")
+            res["exc"] = _he
+            return res
+        except Exception as _e:  # noqa: BLE001 - 探测失败不是权限结论
+            res["reason"] = "upstream_error"
+            log.debug(f"vcs maintainer probe: login failed ({provider}): {_e}")
+            return res
         if not _login:
-            out["reason"] = "no_identity"
-        elif _login == owner:
+            res["reason"] = "no_identity"
+            return res
+        if _login == owner:
             # 仓库所有者天然通过（与解除托管闸门同口径）。
-            out["state"], out["role"] = _VCS_PASS, "owner"
-        else:
-            try:
-                _perm = with_oauth_token(
-                    user, provider,
-                    lambda t: vcs_user_permission(provider, t, owner, repo_name, _login))
-            except _RateLimitedError:
-                out["reason"] = "rate_limited"
-            except HTTPException as _he:
-                out["reason"] = ("no_credential" if _he.status_code in (401, 403)
-                                 else "upstream_error")
-                out["exc"] = _he
-            except Exception as _e:  # noqa: BLE001
-                out["reason"] = "upstream_error"
-                log.debug(f"vcs maintainer probe: permission failed ({provider}): {_e}")
-            else:
-                if not _perm:
-                    out["reason"] = "no_permission_data"
-                else:
-                    out["role"] = str(_perm.get("role") or "")
-                    out["state"] = (_VCS_PASS if _perm.get("is_maintainer")
-                                    else _VCS_DENY)
+            res["state"], res["role"] = _VCS_PASS, "owner"
+            return res
+        try:
+            _perm = vcs_user_permission(provider, token, owner, repo_name, _login)
+        except _RateLimitedError:
+            res["reason"] = "rate_limited"
+            return res
+        except HTTPException as _he:
+            res["reason"] = ("no_credential" if _he.status_code in (401, 403)
+                             else "upstream_error")
+            res["exc"] = _he
+            return res
+        except Exception as _e:  # noqa: BLE001
+            res["reason"] = "upstream_error"
+            log.debug(f"vcs maintainer probe: permission failed ({provider}): {_e}")
+            return res
+        if not _perm:
+            res["reason"] = "no_permission_data"
+            return res
+        res["role"] = str(_perm.get("role") or "")
+        res["state"] = _VCS_PASS if _perm.get("is_maintainer") else _VCS_DENY
+        return res
+
+    # 候选令牌：OAuth（平台登录身份）→ 用户 PAT（只有令牌的用户也能被判定）。
+    _tokens: list[tuple[str, str]] = []
+    try:
+        _ot = with_oauth_token(user, provider, lambda t: t)
+        if _ot:
+            _tokens.append(("oauth", str(_ot)))
+    except _RateLimitedError:
+        out = {"state": _VCS_UNKNOWN, "role": "", "reason": "rate_limited",
+               "provider_name": _pname, "exc": None}
+        log.info("vcs.maintainer.probe provider=%s owner=%s repo=%s user_id=%s "
+                 "state=%s role=- reason=rate_limited source=-",
+                 provider or "-", owner or "-", repo_name or "-", _uid or "-",
+                 out["state"])
+        return out
+    except Exception as _e:  # noqa: BLE001 - 没有 OAuth 凭据不是错误，继续试 PAT
+        log.debug(f"vcs maintainer probe: oauth token unavailable ({provider}): {_e}")
+    try:
+        _pat = get_user_token_for(str((user or {}).get("username") or ""),
+                                  user_id=_uid, provider=provider)
+        if _pat and all(str(_pat) != t for _, t in _tokens):
+            _tokens.append(("pat", str(_pat)))
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"vcs maintainer probe: pat unavailable ({provider}): {_e}")
+
+    out = {"state": _VCS_UNKNOWN, "role": "", "reason": "no_credential",
+           "provider_name": _pname, "exc": None}
+    _source = "-"
+    for _src, _tok in _tokens:
+        _r = _attempt(_tok)
+        out.update({k: v for k, v in _r.items()})
+        _source = _src
+        # deny/pass 是确定性结论，直接采信；unknown 换下一个令牌再试。
+        if _r["state"] != _VCS_UNKNOWN or _r["reason"] == "rate_limited":
+            break
     log.info(
         "vcs.maintainer.probe provider=%s owner=%s repo=%s user_id=%s "
-        "state=%s role=%s reason=%s",
+        "state=%s role=%s reason=%s source=%s",
         provider or "-", owner or "-", repo_name or "-", _uid or "-",
-        out["state"], out["role"] or "-", out["reason"] or "-")
+        out["state"], out["role"] or "-", out["reason"] or "-", _source)
     return out
 
 
@@ -2111,15 +2155,63 @@ def _audit_repo_takeover(repo_key: str, row: dict, new_uid: str, *,
         log.warning(f"repo takeover audit failed ({repo_key}): {_ae}")
 
 
+def _recorded_ownership(user: dict, repo_key: str) -> dict:
+    """已登记归属事实的**唯一**读取实现（接管①②档与无主仓认领共用）。
+
+    返回 ``{"ok", "row", "uid", "cands", "lookup_failed", "is_org_admin"}``：
+
+    - ``ok=False``：托管行读失败 → 归属不可判定，调用方必须 fail-closed；
+    - ``cands`` 非空：该仓已有登记的组织归属（托管行 ``org_id`` 或
+      ``organization.org_repo_key`` 反查）；
+    - ``lookup_failed``：组织载体仓反查异常 —— 同样是「有归属但说不清」，不是「无归属」；
+    - ``is_org_admin``：调用者就是这些组织之一的 owner/admin。
+
+    复审 CS5-16：接管与认领先前各写一份判定，于是认领在「有组织记录但不是管理员」时
+    会掉回上游探测，把「已登记归属不能被上游角色绕过」这条规则绕开。现在规则只有
+    这一份，两处共用。
+    """
+    out = {"ok": True, "row": {}, "uid": str((user or {}).get("id") or ""),
+           "cands": [], "lookup_failed": False, "is_org_admin": False}
+    try:
+        from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
+        out["row"] = get_managed_repo_owner_row_strict(repo_key) or {}
+    except Exception as _e:  # noqa: BLE001 - 读失败 = 不可判定（P2）
+        log.warning(f"recorded ownership: row lookup failed ({repo_key}): {_e}")
+        out["ok"] = False
+        return out
+    if not out["uid"]:
+        return out
+    from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
+
+    _row_org = str(out["row"].get("org_id") or "").strip()
+    if _row_org:
+        out["cands"].append(_row_org)
+    # 组织载体仓反查：保住 org_provision 的归属回收→重托管路径，同时不会把「任意组织
+    # 管理员」放进来。反查异常 ≠ 确认无归属（CS3-02）——按「有归属但说不清」处理。
+    try:
+        out["cands"].extend(get_org_ids_by_repo_key(repo_key))
+    except Exception as _e:  # noqa: BLE001
+        out["lookup_failed"] = True
+        log.warning(f"recorded ownership: org_repo_key lookup failed ({repo_key}): {_e}")
+    for _oid in dict.fromkeys(c for c in out["cands"] if c):
+        try:
+            if get_member_role(out["uid"], _oid) in ("owner", "admin"):
+                out["is_org_admin"] = True
+                break
+        except Exception as _e:  # noqa: BLE001 - 单个组织查不到不影响其它候选
+            log.debug(f"recorded ownership: member role failed ({_oid}): {_e}")
+    return out
+
+
 def _repo_takeover_override(user: dict, repo_key: str, *,
                             allow_vcs_tier: bool = True) -> bool:
     """Issue #7632：托管行归属与他人时，谁还能接管/修复。
 
     口径（三档，前两档是 DB 已记录的归属，第三档是 VCS 事实）：
 
-    ① 托管行 ``managed_repos.org_id`` 非空 → 该组织 ``owner``/``admin`` 放行；
+    ① 托管行 ``org_id`` 非空 → 该组织 ``owner``/``admin`` 放行；
     ② ``organization.org_repo_key`` 指向本仓（组织创建时登记的载体仓）→ 同上；
-    ③ 前两条都没有记录时，调用者在该仓 VCS 侧是 ``maintainer``/``admin`` → 放行。
+    ③ 前两条**都没有任何记录**时，调用者在该仓 VCS 侧是 ``maintainer``/``admin`` → 放行。
 
     第三档是 Issue #7632 事故形态的解药：组织命名空间下的仓（owner 是 VCS 组织）在平台
     ``organization`` 表里没有对应行，①② 永远不成立，于是「原托管账号只有 Developer 权限
@@ -2127,48 +2219,26 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
     解除托管，所以拿它作接管依据与既有闸门同口径（``_probe_vcs_maintainer``）。
 
     **作用域限制**（安全评审）：③ 只对「接管/修复托管」生效，由调用方用
-    ``allow_vcs_tier=False`` 关掉。关掉的只是**第三档**：①②（托管行 ``org_id`` /
-    ``organization.org_repo_key`` 指向的组织 owner/admin）照常放行——它们是 DB 已登记的
-    归属事实，不属于上游探测。所以写长期凭据的接口（``bot-token`` / ``rebuild-webhook`` /
-    ``generate-webhook-secret``）的完整口径是「原托管人 / 已登记组织的 owner-admin /
-    平台管理员」，只是不再接受「该仓 VCS maintainer」（CS2-05：注释与实现对齐）。
+    ``allow_vcs_tier=False`` 关掉。关掉的只是**第三档**：①②（已登记归属的组织
+    owner/admin）照常放行——它们是 DB 已记录的归属事实，不属于上游探测。所以写长期
+    凭据的接口（``bot-token`` / ``rebuild-webhook`` / ``generate-webhook-secret``）的完整
+    口径是「原托管人 / 已登记组织的 owner-admin / 平台管理员」，只是不再接受「该仓 VCS
+    maintainer」（CS2-05：注释与实现对齐）。
 
     普通成员、跨组织 403；请求体自报的 ``org_id`` 不参与判定（不是归属证据）。
     每次放行都落 ``repos_host_takeover`` 审计（旧/新托管人 + 依据档位 + vcs_role）。
     """
     try:
-        from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
-        from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
-
-        row = get_managed_repo_owner_row_strict(repo_key) or {}
-        uid = str((user or {}).get("id") or "")
-        if not uid:
+        rec = _recorded_ownership(user, repo_key)
+        if not rec["ok"]:
             return False
-        cands: list[str] = []
-        _row_org = str(row.get("org_id") or "").strip()
-        if _row_org:
-            cands.append(_row_org)
-        # 孤儿行：用组织载体仓记录（organization.org_repo_key）补一次「已记录归属」判定。
-        # 这保住 org_provision 的归属回收→重托管路径（目标组织在组织行里登记了本仓），
-        # 同时不会把「任意组织管理员」放进来。
-        # 复审 CS3-02：反查异常 ≠ 确认无归属。异常一律 fail-closed（不进第三档），
-        # 否则 DB 抖动/锁超时会把「已登记归属」读成「无归属」，让 VCS 探测顶替掉组织边界。
-        _lookup_failed = False
-        try:
-            cands.extend(get_org_ids_by_repo_key(repo_key))
-        except Exception as _e:  # noqa: BLE001 - 反查失败按「归属未知」处理
-            _lookup_failed = True
-            log.warning(f"org admin override: org_repo_key lookup failed ({repo_key}): {_e}")
-        for _oid in dict.fromkeys(c for c in cands if c):
-            if get_member_role(uid, _oid) in ("owner", "admin"):
-                _audit_repo_takeover(repo_key, row, uid, tier="org_admin")
-                return True
-        # ①②**已登记归属**但调用者不是该组织 owner/admin → 直接 403，不退回上游探测。
-        # （#7661 验收第 4 条：有登记归属的仓走原判定、不触发 VCS 探测。否则「org_id=某组织 +
-        # 调用者是该仓 VCS maintainer」会绕过组织边界放行，与「跨组织不放宽」相反。）
-        # CS3-02：反查失败同样按「归属存在但不可判定」处理 —— 不知道有没有归属时，
-        # 上游角色不能顶替组织边界（fail-closed）。
-        if cands or _lookup_failed:
+        if rec["is_org_admin"]:
+            _audit_repo_takeover(repo_key, rec["row"], rec["uid"], tier="org_admin")
+            return True
+        # ①②**已登记归属**但不是该组织 owner/admin → 直接拒绝，不退回上游探测
+        # （#7661 验收第 4 条）。反查失败同样按「归属存在但不可判定」处理（CS3-02）：
+        # 不知道有没有归属时，上游角色不能顶替组织边界。
+        if rec["cands"] or rec["lookup_failed"]:
             return False
         if not allow_vcs_tier or not _vcs_tier_enabled():
             return False
@@ -2178,7 +2248,7 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
             user, *_parse_repo_key_for_probe(repo_key))
         if _probe["state"] != _VCS_PASS:
             return False
-        _audit_repo_takeover(repo_key, row, uid, tier="vcs_maintainer",
+        _audit_repo_takeover(repo_key, rec["row"], rec["uid"], tier="vcs_maintainer",
                              vcs_role=_probe["role"] or "",
                              vcs_tier_enabled=True)
         return True
@@ -2187,65 +2257,37 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         return False
 
 
-def _recorded_org_admin(user: dict, repo_key: str) -> bool:
-    """①②已登记归属里调用者是不是该组织 owner/admin（无主仓认领的一档）。
-
-    与 ``_repo_takeover_override`` 前两档同源：托管行 ``org_id`` 与
-    ``organization.org_repo_key`` 反查。反查异常按「没有证据」处理——调用方随后
-    还会走上游探测，最终仍然是 fail-closed。
-    """
-    uid = str((user or {}).get("id") or "")
-    if not uid:
-        return False
-    from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
-    from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
-
-    cands: list[str] = []
-    try:
-        row = get_managed_repo_owner_row_strict(repo_key) or {}
-        _o = str(row.get("org_id") or "").strip()
-        if _o:
-            cands.append(_o)
-        cands.extend(get_org_ids_by_repo_key(repo_key) or [])
-    except Exception as _e:  # noqa: BLE001 - 组织归属不可判定不等同于有权限
-        log.debug(f"claim gate: org owner lookup failed ({repo_key}): {_e}")
-        return False
-    for _oid in dict.fromkeys(c for c in cands if c):
-        try:
-            if get_member_role(uid, _oid) in ("owner", "admin"):
-                return True
-        except Exception as _e:  # noqa: BLE001
-            log.debug(f"claim gate: member role failed ({_oid}): {_e}")
-    return False
-
-
 def _claim_allowed(user: dict, repo_key: str) -> bool:
     """无主仓认领资格（Issue #7632 越权收口）。
 
     此前「没有托管人 / 没登记过」的仓是谁都能认领的：
 
-    - `/host` 不校验调用者与该仓的关系，任意登录用户点一次托管就能把别处的仓
+    - ``/host`` 不校验调用者与该仓的关系，任意登录用户点一次托管就能把别处的仓
       注册进平台并写入托管人；
     - 写 bot token 的闸门在 ``host_user_id`` 为空时直接放行，于是该仓任意成员
       （含只读协作者）都能塞一个长期令牌进去；
-    - 未注册仓的 ``repair-host`` 只要求「能读到仓」，公有仓对任何人都可读。
+    - 未注册仓的 ``repair-host`` 只自证「能读到仓」，公有仓对任何人可读。
 
-    三条都改成同一口径：认领一个无主仓，必须在该仓上游是 maintainer 以上
-    （或本人就是仓库所有者）。与解除托管、接管修复共用 ``_probe_vcs_maintainer``
-    的实现与阈值，探测拿不到结论一律不放行（fail-closed）。
+    口径与接管**同源同规则**（复审 CS5-16）：平台管理员 → 放行；已登记归属的组织
+    owner/admin → 放行；**已登记归属但不是管理员（或归属读不出）→ 拒绝，不回落上游
+    探测**——否则「org_id 指向某组织 + 调用者是该仓 VCS maintainer」会绕过组织边界。
+    只有①②完全没有记录时，才用上游 ``maintainer`` 判定，且同样受
+    ``GRAPE_REPO_TAKEOVER_VCS_TIER`` 开关控制（复审 CS8-05）。探测无结论一律拒绝。
     """
     if str((user or {}).get("role") or "") == "admin" \
             or bool((user or {}).get("is_platform_admin")):
         return True
-    # 已登记归属的组织 owner/admin 同样可以认领（与接管前两档一致），
-    # 否则「组织管理员代失联托管人操作」会被这次收紧误伤。
-    if _recorded_org_admin(user, repo_key):
-        log.info(f"repo claim via org admin: repo={repo_key} "
-                 f"user_id={str((user or {}).get('id') or '')}")
+    rec = _recorded_ownership(user, repo_key)
+    if rec["ok"] and rec["is_org_admin"]:
+        log.info(f"repo claim via org admin: repo={repo_key} user_id={rec['uid']}")
         return True
+    if not rec["ok"] or rec["cands"] or rec["lookup_failed"]:
+        # 归属读不出 / 已登记归属但不是管理员：不给上游角色顶替的机会。
+        return False
+    if not _vcs_tier_enabled():
+        return False
     _probe = _probe_vcs_maintainer(user, *_parse_repo_key_for_probe(repo_key))
-    log.info(f"repo claim probe: repo={repo_key} "
-             f"user_id={str((user or {}).get('id') or '')} "
+    log.info(f"repo claim probe: repo={repo_key} user_id={rec['uid']} "
              f"state={_probe['state']} role={_probe['role'] or '-'} "
              f"reason={_probe['reason'] or '-'}")
     return _probe["state"] == _VCS_PASS
@@ -3979,32 +4021,32 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "message": "缺少用户 API Token，请重新登录",
             "missing": ["token"], "step": "user_token"})
 
-    # Issue #671：未注册仓（托管链路缺口）自证放行——check_repo_access 依赖
-    # managed_repos/user_repos（未注册仓直接 403，自愈入口对缺口仓不可达）。
-    # 未注册时改用调用者用户 token 做 VCS 可达性校验，通过即视同具备修复权限。
+    # Issue #671：未注册仓（托管链路缺口）也要有修复入口——check_repo_access 依赖
+    # managed_repos/user_repos，未注册仓直接 403。是否**有权**认领由下面的统一闸门判，
+    # 这里只负责让缺口仓进得来（不再用「能读到仓」自证权限）。
     try:
         check_repo_access(user, repo_key)
     except HTTPException:
         if managed_repo_exists(repo_key):
             raise
-        # Issue #671 自愈入口。Issue #7632 越权收口：「能读到仓」不等于有权认领 ——
-        # 公有仓对任何人都可读，原判定等于任意持 PAT 的用户都能 repair 未注册仓
-        # 并把 host_user_id 写成自己。改为与接管同口径：该仓上游 maintainer 以上。
-        if not _claim_allowed(user, repo_key):
-            _raise_claim_forbidden(user, repo_key)
-        log.info(f"repair_host: unregistered repo {repo_key} passed claim gate, allow repair")
+        log.info(f"repair_host: unregistered repo {repo_key} enters claim gate")
 
-    # Issue #7632：已由**他人**托管的行，repair 成功后会写 host_user_id=调用者（路径 B）
-    # 或清零（owner 路径），等于一次静默夺权。与 /host 同口径先过归属闸门：
-    # 组织 owner/admin 或该仓 VCS maintainer 以上才放行，其余 403（未注册/无托管人不拦，
-    # 保住 Issue #671 的自愈路径）。
+    # Issue #7632：修复会写 host_user_id（他人行 → 调用者 / owner 路径 → 0），等于一次
+    # 归属变更，必须先过归属闸门。两个分支覆盖**全部**行状态——复审 CS3-08：原实现只在
+    # 「未注册仓」的 except 分支判认领，已注册但 host_user_id 为空/0 的历史路径 A 行
+    # 会被 `_row_uid not in ("0","None")` 跳过，等于仍可被任意成员认领。
     try:
         from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
         _row = get_managed_repo_owner_row_strict(repo_key) or {}
         _row_uid = str(_row.get("host_user_id") or "")
-        if _row_uid and _row_uid not in ("0", "None") \
-                and _row_uid != str(user.get("id") or "") \
-                and not _repo_takeover_override(user, repo_key):
+        _me = str(user.get("id") or "")
+        if _row_uid in ("", "0", "None"):
+            # 无托管人：未注册行，或历史路径 A 留下的 0/None。认领资格与 /host、
+            # bot-token 同口径（组织 owner/admin / 平台管理员 / 该仓上游 maintainer）。
+            if not _claim_allowed(user, repo_key):
+                _raise_claim_forbidden(user, repo_key)
+            log.info(f"repair_host: {repo_key} passed claim gate (no host recorded)")
+        elif _row_uid != _me and not _repo_takeover_override(user, repo_key):
             _repair_login = str(_row.get("host_login") or "") or "另一位用户"
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
@@ -4013,7 +4055,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                 "host_user": _repair_login})
     except HTTPException:
         raise
-    except Exception as _re:  # noqa: BLE001 - 归属反查失败按「不可判定」拒绝（CS3-02 fail-closed）
+    except Exception as _re:  # noqa: BLE001 - 归属不可判定即拒绝（P2/CS3-02 fail-closed）
         log.warning(f"repair_host: ownership gate lookup failed ({repo_key}): {_re}")
         raise HTTPException(status_code=503, detail={
             "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",

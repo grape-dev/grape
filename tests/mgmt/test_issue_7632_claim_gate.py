@@ -117,12 +117,17 @@ def test_org_admin_can_claim_orphan_repo(monkeypatch):
 
 
 def test_org_member_cannot_claim_orphan_repo(monkeypatch):
-    """组织里的普通成员不算组织管理员。"""
+    """组织里的普通成员不算组织管理员；**有登记归属即拒绝，不回落上游探测**（CS5-16）。
+
+    原实现只要 `_recorded_org_admin` 为假就掉到 `_probe_vcs_maintainer`，于是
+    「org_id 指向某组织 + 调用者是该仓上游 maintainer」可以绕过组织边界——与接管的
+    「①②有记录即 403、不探测」相反。现在两处共用 `_recorded_ownership`。
+    """
     R, calls = _patch_override(
         monkeypatch, row_org="org-1", org_ids=["org-1"], role="member",
-        perm={"is_maintainer": False, "role": "developer"})
+        perm={"is_maintainer": True, "role": "maintainer"})
     assert R._claim_allowed(USER, REPO_KEY) is False
-    assert calls["perm"] == 1
+    assert calls["perm"] == 0, "有登记归属即拒绝，不得回退上游探测"
 
 
 # --- P2：归属读失败必须与「没有这一行」区分 -----------------------------------
@@ -156,3 +161,45 @@ def test_takeover_override_read_failure_denies(monkeypatch):
                            perm={"is_maintainer": True, "role": "admin"})
     _break_ownership_read(monkeypatch)
     assert R._repo_takeover_override(USER, REPO_KEY) is False
+
+
+def test_claim_respects_the_tier_switch(monkeypatch):
+    """CS8-05：无主仓认领的第三档同样受 GRAPE_REPO_TAKEOVER_VCS_TIER 控制。
+
+    开关文档承诺「关闭即只保留平台组织归属两档」，认领不能是例外——否则事故时
+    按文档收权会留下一条未关闭的放行面。
+    """
+    R, calls = _patch_override(
+        monkeypatch, perm={"is_maintainer": True, "role": "maintainer"})
+    monkeypatch.setenv("GRAPE_REPO_TAKEOVER_VCS_TIER", "0")
+    assert R._claim_allowed(USER, REPO_KEY) is False
+    assert calls["perm"] == 0, "开关关闭时不应再打上游探测"
+    monkeypatch.delenv("GRAPE_REPO_TAKEOVER_VCS_TIER", raising=False)
+    assert R._claim_allowed(USER, REPO_KEY) is True
+
+
+def test_pat_only_user_can_be_judged(monkeypatch):
+    """只有 PAT（没有 OAuth 凭据）的合法仓主也要能被判定。
+
+    复审可用性：探测只认 OAuth 时，这类账号一律 unknown → 403，等于把修复入口
+    关在门外。`_probe_vcs_maintainer` 现在 OAuth 优先、PAT 兜底。
+    """
+    R, _ = _patch_override(monkeypatch,
+                           perm={"is_maintainer": True, "role": "maintainer"})
+    monkeypatch.setattr(
+        R, "with_oauth_token",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no oauth")))
+    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "pat-tok")
+    from src.domains.mgmt.user import repo_manager as RM
+
+    used = []
+
+    def _login(provider, token):
+        used.append(token)
+        return "user-a"
+
+    monkeypatch.setattr(RM, "vcs_user_login", _login)
+    monkeypatch.setattr(RM, "vcs_user_permission",
+                        lambda p, t, o, r, w: {"is_maintainer": True, "role": "maintainer"})
+    assert R._claim_allowed(USER, REPO_KEY) is True
+    assert "pat-tok" in used, "OAuth 不可用时应回落到用户 PAT"

@@ -283,3 +283,31 @@ def test_repair_host_fails_closed_when_ownership_lookup_errors(monkeypatch):
         R.repair_host("o", "r", provider="gitcode", user=USER)
     assert ei.value.status_code == 503
     assert ei.value.detail["error_code"] == "REPO_OWNERSHIP_CHECK_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("host_uid", ["0", "None", ""])
+def test_repair_host_gates_registered_orphan_row(monkeypatch, host_uid):
+    """CS3-08：已注册但 host_user_id 为 0/None/空的行同样要过认领闸门。
+
+    复审指出原实现把认领闸门只写在「未注册仓」的 except 分支里：已注册行
+    （历史路径 A）走完 check_repo_access 后，归属守卫因 `_row_uid not in ("0","None")`
+    不成立而被跳过，于是 repair 会把 host_user_id 写成调用者。
+    """
+    from fastapi import HTTPException
+    import src.domains.mgmt.user.db as mdb
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
+                        lambda full_name, provider="": (f"gitcode:{full_name}", []))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
+    monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
+    monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row_strict",
+                        lambda rk: {"host_user_id": host_uid, "host_login": ""})
+    monkeypatch.setattr(R, "_claim_allowed", lambda *a, **k: False)
+
+    with pytest.raises(HTTPException) as ei:
+        R.repair_host("o", "r", provider="gitcode", user=USER)
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "REPO_CLAIM_FORBIDDEN"

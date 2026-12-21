@@ -137,10 +137,14 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
   塞一个长期 bot 令牌；
 - 未注册仓的 `repair-host` 只自证「能读到仓」——公有仓对任何人都可读。
 
-统一口径（`_claim_allowed`）：①平台管理员，或②该仓已登记归属组织的 owner/admin
-（`_recorded_org_admin`，与接管前两档同源），或③该仓上游 maintainer/admin/owner
-（复用 `_probe_vcs_maintainer`，无结论即拒绝）。三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`。
-适用范围：`/host`、`repair-host`、`bot-token`、`webhook/rebuild`、`webhook/secret`、`rehost`。
+统一口径（`_claim_allowed`），与接管共用 `_recorded_ownership`（同源同规则）：①平台管理员，
+或②该仓已登记归属组织的 owner/admin。**①②有登记归属但不是管理员、或归属读不出 → 直接
+拒绝，不回落上游探测**——否则「`org_id` 指向某组织 + 调用者是该仓上游 maintainer」会绕过
+组织边界。只有①②完全没有记录（真无主仓）时，才用上游 maintainer/admin/owner 判定，且该
+第三档同样受 `GRAPE_REPO_TAKEOVER_VCS_TIER` 控制（开关关闭即整档收回，与文档承诺一致）。
+三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`。
+适用范围：`/host`、`repair-host`（**含已注册但 `host_user_id` 为 `0`/空的历史路径 A 行**，
+复审 CS3-08）、`bot-token`、`webhook/rebuild`、`webhook/secret`、`rehost`。
 进程内装配路径（org_provision、场景自动装配，`request is None`）不受此闸——它们由平台
 自己发起建仓，不经过人。
 

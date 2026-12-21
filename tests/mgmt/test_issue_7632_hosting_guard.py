@@ -47,6 +47,11 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
                         lambda *a, **k: True)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "http://localhost:8080/webhook/gitcode")
+    # Issue #7632 认领闸门：本文件的仓都是「无托管人」，认领资格另有
+    # tests/mgmt/test_issue_7632_claim_gate.py 专项覆盖；这里只保留失败出口/对账语义。
+    monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_ids_by_repo_key",
+                        lambda rk: [])
+    monkeypatch.setattr(R, "_claim_allowed", lambda user, rk: True)
 
     def _find(*a, **k):
         seen["find"].append(a)
