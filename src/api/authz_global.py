@@ -385,8 +385,8 @@ def _is_strict_write(capability: str, method: str) -> bool:
 
 def install(app) -> None:
     mode = _mode()
-    if mode == "off":
-        return
+    # Always install: capability context is required by handler-level API Key guards
+    # even when the global PEP is in off mode.
     entries = build_registry(app)
     unknown = sorted({e.capability for e in entries if e.capability not in KNOWN_CODES})
     log.info(
@@ -418,13 +418,22 @@ def install(app) -> None:
             finally:
                 reset_current(token)
 
-        # API Key 默认策略：repo 必须绑定 Key 能力；org/platform 写只允许 JWT。
-        # 放在 capability 已知性检查之前，未知能力也 fail-closed。
+        # API Key 默认策略独立于全局 PEP 灰度；未知能力也 fail-closed。
         try:
             from src.api.deps import get_current_user_or_api_key_or_admin
-            from src.api.authz_pep_guard import subject_for
             _u = get_current_user_or_api_key_or_admin(request)
-            if str(_u.get("auth_type") or "") == "api_key":
+        except HTTPException:
+            # Route auth remains responsible for 401/403 shape.
+            return await _next()
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[AUTHZ_GLOBAL] api key auth resolve failed path={path}: {exc}")
+            return JSONResponse(status_code=503, content={
+                "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                           "message": "API Key 鉴权解析失败"}})
+
+        if str(_u.get("auth_type") or "") == "api_key":
+            try:
+                from src.api.authz_pep_guard import subject_for
                 _method = request.method.upper()
                 _write = _method in {"POST", "PUT", "PATCH", "DELETE"}
                 _aks_scope = _scope(entry, params, _u)
@@ -434,13 +443,8 @@ def install(app) -> None:
                             "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
                                        "message": "API Key 缺少仓库作用域"}})
                     _sub, _actor, _cred = subject_for(_u)
-                    try:
-                        _r = authz_pep.check(subject=_sub, capability=entry.capability,
-                                             scope=_aks_scope, actor=_actor, credential=_cred)
-                    except Exception:
-                        return JSONResponse(status_code=403, content={
-                            "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                                       "message": "API Key 仓库能力校验失败"}})
+                    _r = authz_pep.check(subject=_sub, capability=entry.capability,
+                                         scope=_aks_scope, actor=_actor, credential=_cred)
                     if not _r.get("allow"):
                         return JSONResponse(status_code=403, content={
                             "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
@@ -450,10 +454,11 @@ def install(app) -> None:
                     return JSONResponse(status_code=403, content={
                         "detail": {"code": 403, "error_code": "API_KEY_WRITE_FORBIDDEN",
                                    "message": "API Key 不允许写组织/平台配置"}})
-        except HTTPException:
-            pass
-        except Exception:
-            pass
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"[AUTHZ_GLOBAL] api key policy failed path={path}: {exc}")
+                return JSONResponse(status_code=503, content={
+                    "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                               "message": "API Key 权限校验失败"}})
 
         if entry.capability not in KNOWN_CODES:
             if path not in logged:

@@ -280,8 +280,8 @@ onMounted(load)
 .az-head-main p { margin: 0; font-size: 13px; color: var(--c-text-2); max-width: 760px; line-height: 1.5; }
 .az-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .az-mode { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--glass-border); color: var(--c-text-2); }
-.az-mode.is-enforce { color: #b42318; border-color: #f1b7b2; background: #fff4f2; }
-.az-mode.is-shadow { color: #8a5a00; border-color: #f1d18a; background: #fff9e9; }
+.az-mode.is-enforce { color: var(--c-danger); border-color: var(--c-danger); background: var(--c-danger-soft); }
+.az-mode.is-shadow { color: var(--c-warning); border-color: var(--c-warning); background: var(--c-warning-soft); }
 .az-refresh, .az-link { border: 1px solid var(--glass-border); background: var(--c-bg-elevated); color: var(--c-text); border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer; }
 .az-refresh:disabled { opacity: .55; cursor: default; }
 .az-link { border: 0; padding: 0; background: transparent; color: var(--c-accent); text-decoration: underline; }
@@ -289,8 +289,8 @@ onMounted(load)
 .az-tabs button { border: 0; background: transparent; color: var(--c-text-2); border-radius: 7px; padding: 7px 12px; cursor: pointer; font-size: 12px; }
 .az-tabs button.act { background: var(--c-text); color: var(--c-bg-elevated); font-weight: 600; }
 .az-hint { padding: 18px 4px; color: var(--c-text-2); font-size: 13px; }
-.az-err { color: #b42318; }
-.az-notice { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #f1d18a; border-radius: 9px; background: #fff9e9; color: #6b4a00; font-size: 12px; }
+.az-err { color: var(--c-danger); }
+.az-notice { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--c-warning); border-radius: 9px; background: var(--c-warning-soft); color: var(--c-text-2); font-size: 12px; }
 .az-notice b { font-size: 12px; }
 .az-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .az-card { border: 1px solid var(--glass-border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 4px; background: var(--c-bg-elevated); }
@@ -311,10 +311,10 @@ onMounted(load)
 .az-input { width: 100%; min-height: 32px; padding: 6px 9px; border: 1px solid var(--glass-border); border-radius: 7px; background: var(--c-bg-elevated); color: var(--c-text); font-size: 12px; box-sizing: border-box; }
 .az-count { color: var(--c-text-2); font-size: 11px; white-space: nowrap; }
 .az-status { font-size: 11px; color: var(--c-text-2); }
-.az-status.active { color: #067647; font-weight: 600; }
+.az-status.active { color: var(--c-success); font-weight: 600; }
 .az-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 8px; align-items: end; }
 .az-form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--c-text-2); }
-.az-primary { border: 0; border-radius: 8px; padding: 8px 14px; background: var(--c-accent); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
+.az-primary { border: 0; border-radius: 8px; padding: 8px 14px; background: var(--c-accent); color: var(--c-bg-elevated); font-size: 12px; font-weight: 600; cursor: pointer; }
 .az-json { margin: 12px 0 0; padding: 10px; border: 1px solid var(--glass-border); border-radius: 8px; background: var(--c-bg); font-size: 11px; overflow: auto; }
 @media (max-width: 900px) {
   .az-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }

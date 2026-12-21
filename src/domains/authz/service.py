@@ -306,6 +306,15 @@ def _bump() -> None:
 
 # ------------------------------------------------------------------ 写入
 
+def _audit_change(event_type: str, detail: dict) -> None:
+    """认证/授权写入审计；失败只告警，不回滚已提交的权限变更。"""
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit(event_type, operator_id=str(detail.get("operator_id") or "system"), detail=detail)
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log
+        log.warning(f"authz audit failed event={event_type}: {exc}")
+
 def upsert_subject(external_ref: str, kind: str = "human", accountable: str = "",
                    origin: str = "system") -> str:
     c = db.conn()
@@ -347,6 +356,7 @@ def create_bundle(code: str, org_id: str = "", selector: dict | None = None,
             (bid, cap),
         )
     c.commit()
+    _audit_change("authz_bundle_created", {"code": code, "org_id": org_id, "is_system": bool(is_system), "caps": sorted(caps or [])})
     return {"id": bid, "idempotent": False, "version": 1}
 
 
@@ -465,6 +475,8 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
          json.dumps(snapshot, ensure_ascii=False), granted_by, now(), valid_until, layer),
     )
     _bump()
+    _audit_change("authz_grant", {"subject": subject_ref, "bundle": bundle_code, "scope": scope_ref,
+                                   "org_id": org_id, "granted_by": granted_by, "operator_id": granted_by})
     return {"id": bid, "idempotent": False, "template_version": int(bundle["version"])}
 
 
@@ -499,6 +511,8 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
         (t, t, cur["id"]),
     )
     _bump()
+    _audit_change("authz_revoke", {"subject": subject_ref, "bundle": bundle_code, "scope": scope_ref,
+                                   "org_id": org_id, "operator_id": "system"})
     return {"revoked": 1, "id": cur["id"]}
 
 
@@ -771,8 +785,8 @@ def log_decision(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
-# 判定流水留存窗口（天）：全接口 shadow 下每请求一行，必须按窗口回收
-DECISION_RETENTION_DAYS = 90
+# <undecided: 需要留存周期业务要求或流水增长率实测>；未配置时不做自动清理。
+DECISION_RETENTION_DAYS = 0
 
 
 def decision_retention_days() -> int:

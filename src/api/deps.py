@@ -1043,8 +1043,6 @@ def _repo_capability_grants(user: dict, capability: str, repo_key: str) -> tuple
     from src.api.authz_pep_guard import subject_for
     from src.api.authz_pep import AuthzUnavailable
 
-    if authz_pep.mode() == "off":
-        return False, ""
     subject, actor, credential = subject_for(user)
     try:
         res = authz_pep.check(subject=subject, capability=capability,

@@ -894,17 +894,17 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .ac { min-height: 100%; }
 .stabs a.ac { flex: 0 0 auto; }
 .ac__back { margin-left: auto; font-size: 12px; padding: 4px 12px; }
-.perm-err { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; background: rgba(220,40,40,.08); color: var(--r); font-size: 12px; }
+.perm-err { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; background: var(--c-danger-soft); color: var(--c-danger); font-size: 12px; }
 .perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
 .perm-cap { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 5px 2px; color: var(--t); }
 .perm-cap small { display: block; color: var(--t2); font-size: 11px; }
 .perm-cat { grid-column: 1 / -1; padding: 8px 0 2px; border-bottom: 1px solid var(--b); color: var(--t2); font-size: 12px; font-weight: 600; }
 .perm-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 .perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: rgba(0,113,227,.08); color: var(--a); font-size: 12px; }
+.perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--c-accent) 8%, transparent); color: var(--c-accent); font-size: 12px; }
 .perm-chip a { cursor: pointer; color: var(--r); }
 .perm-scope { color: var(--t2); font-weight: 400; }
-.perm-warn { background: rgba(220, 40, 40, .1); color: var(--r); }
+.perm-warn { background: var(--c-danger-soft); color: var(--c-danger); }
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .perm-inline input { width: 14px; height: 14px; margin: 0; }
 .key-scope { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }

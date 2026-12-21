@@ -717,6 +717,13 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
     except Exception as exc:  # noqa: BLE001 - auth 写入失败必须回滚成员，不能留半条数据
         remove_org_member(org_id, target_uid)
         raise _error(503, "AUTHZ_UNAVAILABLE", str(exc)[:200]) from exc
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(target_uid), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "add", "role": role, "additional_roles": granted})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member add audit failed: {exc}")
     return {
         "ok": True,
         "user_id": target_uid,
