@@ -147,6 +147,7 @@ from src.domains.runtime.schema_ddl import (
 from src.domains.mgmt import migrations_ddl as mgmt_mig
 from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
 from src.domains.runtime import migrations_ddl as runtime_mig
+from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES as _TERMINAL_EVENT_STATUSES
 from src.domains.insight import migrations_ddl as insight_mig
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
@@ -4181,20 +4182,27 @@ register_migration(
 )
 
 
-#: 终态 status 集合——completed_at 是「终态 ⇔ 非空」不变量的另一半；
-#: 新增终态字面量时必须并入这里，否则回填会漏掉该类终态行。
-_TERMINAL_EVENT_STATUSES = ("completed", "failed", "cancelled", "timeout")
+#: 终态集合的唯一来源见 `src.domains.runtime.event_terminal`（components 同源）。
 #: 回填分批上限：单批过大时 UPDATE 会长时间持有行锁。
 _TERMINAL_BACKFILL_BATCH = 500
+#: #1105 首轮回填早于 timeout 并入终态（#1497 才补齐），已发布迁移口径不得改写。
+_TERMINAL_EVENT_STATUSES_1105 = tuple(
+    s for s in _TERMINAL_EVENT_STATUSES if s != "timeout")
 
 
 def _backfill_events_terminal_completed_at(conn=None, *, terminals,
                                            prefer_updated_at: bool = False) -> None:
     """终态且 completed_at 为空的事件补写 completed_at（幂等、分批、按 seq 升序）。
 
-    值口径：prefer_updated_at=True 时取 COALESCE(updated_at, created_at, 当前时间)，
-    否则取 COALESCE(created_at, 当前时间)。updated_at 是否存在按游标列名探测
-    （events 老库无该列），探测口径必须与后端一致，否则占位符/时间函数对不上。
+    值口径（与 Spec 文本 `COALESCE(completed_at, updated_at)` 的显式对齐）：行选择已
+    由 WHERE `completed_at IS NULL OR completed_at=''` 排除已有值；值取
+    `COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), 当前时间)`——先取
+    `updated_at`（终态写入时被同语句刷新的最近更新时间），历史库无该列或为空时退到
+    `created_at`，两者皆空再取当前时间。Spec 决策表要求写入点用独立 `now()`；
+    回填只处理历史行，按上述回退链保证非空。
+
+    updated_at 是否存在按游标列名探测（events 老库无该列），探测口径必须与
+    后端一致，否则占位符/时间函数对不上。
 
     conn 注入（测试、迁移执行器自持连接）时用调用方连接与事务，不抢全局 db_lock：
     全局锁保护的是模块级 db，别人的连接不在它保护范围内。
@@ -4236,7 +4244,7 @@ def _backfill_events_terminal_completed_at(conn=None, *, terminals,
 def _fn_backfill_events_terminal_completed_at(conn=None) -> None:
     """Issue #1105：首轮存量回填（completed/failed/cancelled，按 created_at）。"""
     _backfill_events_terminal_completed_at(
-        conn, terminals=("completed", "failed", "cancelled"))
+        conn, terminals=_TERMINAL_EVENT_STATUSES_1105)
 
 
 register_migration(

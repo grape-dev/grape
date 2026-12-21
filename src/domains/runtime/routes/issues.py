@@ -3499,13 +3499,15 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
     """Issue #393: admin 确认完成时，同步关联流水线到终态。
 
     - agent_tasks 中该需求未终态（queued/dispatched/running）的任务 → cancelled
-    - events 中该需求 running 的事件 → completed（管理员终审视为正常收口，非失败）
+    - events 中该需求 running 的事件 → completed（管理员终审视为正常收口，非失败），
+      经 `finalize_events_terminal` 与 completed_at 在同一条 UPDATE 内落库
 
     与 cancel_issue 不同：不做运行时 kill（管理员确认发生在流水线已收尾的场景，
     残留 running 属于脏状态，直接收敛，避免误杀仍在写回的引擎）。
     返回收敛的任务数。
     """
     from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime.event_terminal import finalize_events_terminal
     _issue_id = f"#{issue_id_num}" if issue_id_num else ""
     if not _issue_id:
         return 0
@@ -3521,15 +3523,11 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
         except Exception as _e:
             log.warning(f"admin-confirm: sync agent_tasks failed: {_e}")
         try:
-            # 终态⇔completed_at 非空不变量（Issue #1105）：admin 终审直接 SQL 收口
-            # 必须同写 completed_at，否则 completed 行缺完成时间、事件线程与对账扫描
-            # 无法判定真实收口时刻。已有非空值不覆盖（幂等）。
-            c.execute(
-                "UPDATE events SET status='completed', "
-                "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-                "THEN datetime('now') ELSE completed_at END "
-                "WHERE repo_key=? AND issue_id=? AND status='running'",
-                (repo_key, _issue_id))
+            # 终态⇔completed_at 非空不变量（Issue #1105）：收口经统一出口，status 与
+            # completed_at 同一条 UPDATE 落库，已有非空值不覆盖。
+            finalize_events_terminal(
+                c, status="completed", from_statuses=("running",),
+                repo_key=repo_key, issue_id=_issue_id)
         except Exception as _e:
             log.warning(f"admin-confirm: sync events failed: {_e}")
         _rt_db.commit()
