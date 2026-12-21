@@ -41,12 +41,19 @@ def test_augment_keeps_existing_event():
     assert out["event"] is existing
 
 
-def test_augment_skips_failed_and_zero_seq():
-    assert "event" not in _augment_a2a_dispatch_response(
+def test_augment_echoes_failed_event_and_zero_seq_as_not_dispatched():
+    # Issue #7247：已创建事件（seq>0）派发失败 → 回显 event_seq 与 event，
+    # 并标 dispatch_outcome=dispatched_failed。
+    failed = _augment_a2a_dispatch_response(
         {"status": "failed", "seq": 9, "agent": "qa"}, "qa", "1")
-    # run_a2a_dispatch 在 auto-select 无引擎/异常时先 _fail_event(seq) 再返回 ok/seq=0
-    assert "event" not in _augment_a2a_dispatch_response(
-        {"status": "ok", "seq": 0, "agent": "qa"}, "qa", "1")
+    assert failed["event_seq"] == 9
+    assert failed["dispatch_outcome"] == "dispatched_failed"
+    assert failed["event"]["seq"] == 9 and failed["event"]["status"] == "failed"
+    # 无事件（seq=0）→ not_dispatched，且不带 event_seq / event。
+    zero = _augment_a2a_dispatch_response(
+        {"status": "failed", "seq": 0, "agent": "qa"}, "qa", "1")
+    assert zero["dispatch_outcome"] == "not_dispatched"
+    assert "event_seq" not in zero and "event" not in zero
 
 
 def _patch_success_path(monkeypatch, dispatch_result):
@@ -75,29 +82,35 @@ def _patch_success_path(monkeypatch, dispatch_result):
 def test_endpoint_success_response_carries_event_status(monkeypatch):
     _patch_success_path(monkeypatch, {"status": "ok", "seq": 42, "agent": "qa"})
     body = A2AHandoffBody(agent="qa", payload={
-        "repository": "grape-dev/grape", "issue_number": "1691", "context": "review"})
+        "repository": "grape-dev/grape", "account": "u",
+        "issue_number": "1691", "context": "review"})
     out = asyncio.run(a2a_endpoint(None, body, None))
     assert out["seq"] == 42
     assert out["event"] == {"seq": 42, "status": "running", "agent": "qa",
                             "issue_id": "#1691"}
 
 
-def test_endpoint_failed_dispatch_has_no_event(monkeypatch):
+def test_endpoint_failed_dispatch_echoes_event_seq(monkeypatch):
+    # Issue #7247：派发失败但事件已创建 → 响应带 event_seq / dispatch_outcome。
     _patch_success_path(monkeypatch, {"status": "failed", "seq": 42, "agent": "qa",
                                       "error": "no available engine"})
     body = A2AHandoffBody(agent="qa", payload={
-        "repository": "grape-dev/grape", "issue_number": "1691", "context": "review"})
+        "repository": "grape-dev/grape", "account": "u",
+        "issue_number": "1691", "context": "review"})
     out = asyncio.run(a2a_endpoint(None, body, None))
     assert out["status"] == "failed"
-    assert "event" not in out
+    assert out["event_seq"] == 42
+    assert out["dispatch_outcome"] == "dispatched_failed"
+    assert out["event"]["seq"] == 42 and out["event"]["status"] == "failed"
 
 
-def test_endpoint_ok_zero_seq_has_no_event(monkeypatch):
-    """auto-select 无引擎/异常：事件 42 已被 _fail_event 置 failed，派发返回 ok/seq=0，
-    响应不得再补 event.status=running。"""
-    _patch_success_path(monkeypatch, {"status": "ok", "seq": 0, "agent": "qa"})
+def test_endpoint_zero_seq_failure_is_not_dispatched(monkeypatch):
+    """无事件（seq=0）→ not_dispatched，不补 event.status=running。"""
+    _patch_success_path(monkeypatch, {"status": "failed", "seq": 0, "agent": "qa"})
     body = A2AHandoffBody(agent="qa", payload={
-        "repository": "grape-dev/grape", "issue_number": "1691", "context": "review"})
+        "repository": "grape-dev/grape", "account": "u",
+        "issue_number": "1691", "context": "review"})
     out = asyncio.run(a2a_endpoint(None, body, None))
     assert out["seq"] == 0
-    assert "event" not in out
+    assert out["dispatch_outcome"] == "not_dispatched"
+    assert "event" not in out and "event_seq" not in out

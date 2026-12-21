@@ -49,6 +49,10 @@ class PlatformCard:
     api_auth: str
     webhook_verify: str = "hmac"
     webhook_dialect: str = ""
+    # webhook 鉴权是否走路径 B（用户 token + 随机密钥）。方言安全要求（gitlab_v4：
+    # PAT 经 X-Gitlab-Token 会外泄）与迁移中的平台（gitcode）在卡构建时统一派生，
+    # 调用点只读本字段，不各自写 provider/dialect 二元分支（provider 中立门禁）。
+    webhook_path_b: bool = False
     # D105-19：平台默认 workflows 写权限（三态回退位，替代 provider=="github" 硬分派）。
     # github=False（App token 无 workflow scope，push 前删 .github/workflows）；其余平台 True。
     workflows_write: bool = True
@@ -540,6 +544,11 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
                           or _dialect_default(dialect, "webhook_dialect", host) or "")
     if webhook_dialect and webhook_dialect not in _VALID_WEBHOOK_DIALECTS:
         raise PlatformCardError(f"{provider}: webhook_dialect 必须是 {'/'.join(_VALID_WEBHOOK_DIALECTS)}: {webhook_dialect!r}")
+    # webhook 路径 B 能力位（唯一定义源，provider 中立门禁 #5993）：gitlab_v4 方言
+    # 恒走 B（PAT 会外泄）；gitcode 正在随机密钥迁移（Gitee 后续迁移时在此追加，
+    # 或改由卡 raw 显式覆盖）。调用点只读 PlatformCard.webhook_path_b。
+    webhook_path_b = bool(raw.get("webhook_path_b", False)) or (webhook_dialect == "gitlab_v4") \
+        or (provider == "gitcode")
     clone_auth = (raw.get("clone_auth") or _dialect_default(dialect, "clone_auth", host)
                   or "x_access_token")
     if clone_auth not in _VALID_CLONE_AUTH:
@@ -583,6 +592,7 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         api_auth=api_auth,
         webhook_verify=webhook_verify,
         webhook_dialect=webhook_dialect,
+        webhook_path_b=webhook_path_b,
         workflows_write=bool(raw.get("workflows_write", True)),
         create_repo_options=bool(raw.get("create_repo_options", False)),
         clone_auth=clone_auth,

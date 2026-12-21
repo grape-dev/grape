@@ -286,7 +286,11 @@ def test_pr_subscription_dispatch_injects_pr_ticket_id():
     ep_mod._inject_issue_pr_env(
         env, {"issue_id": REF, "event_type": "a2a_event", "payload": {}}, RK)
     assert env.get("GRAPE_PR_TICKET_ID") == f"pr_{PR}_{SCENE}"
-    assert "ISSUE_NUMBER" not in env and "GRAPE_ISSUE_ID" not in env
+    # Issue #6944：票据载体与无关联置空语义并行保留
+    assert env.get("ISSUE_NUMBER") == ""
+    assert env.get("ISSUE_NUMBER_MISSING") == "1"
+    assert env.get("ISSUE_LINKED") == "0"
+    assert "GRAPE_ISSUE_ID" not in env
 
 
 def test_pr_ticket_id_in_acp_env_whitelist():

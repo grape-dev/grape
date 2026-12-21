@@ -11,7 +11,7 @@
 
 ## GET /api/plugins/installed — 已装插件清单（三档合并）
 
-> scope：user_only
+> scope：dual
 
 > 返回 org 全量 + repo 档（带 `repo` 参数时本仓）+ user 个人档合并清单（Issue #5509）。
 > `repo` 参数需为调用者可见仓库（成员校验，403 拒非成员）。
@@ -72,7 +72,7 @@
 
 ## GET /api/plugins/{name} — 插件详情（带档位上下文）
 
-> scope：user_only
+> scope：dual
 
 > 可选 `repo` 参数提供档位上下文（org/repo/user 三档同名行的精确解析，Issue #5509）；
 > `repo` 非空时成员校验（403 非成员）。
@@ -82,7 +82,7 @@
 
 ## GET /api/plugins/{name}/skills — 捆绑技能清单
 
-> scope：user_only
+> scope：dual
 
 > 返回插件捆绑技能与技能市场行关联（标注态）。`repo` 上下文与成员校验同上。
 
@@ -91,7 +91,7 @@
 
 ## GET /api/plugins/{name}/credentials — 凭据声明键查询
 
-> scope：user_only
+> scope：dual
 
 > 返回该插件已配置的凭据键名与完整性（**只回键名，不回值**；与 /api/credentials 同隐私口径）。
 
@@ -126,3 +126,14 @@
 | 入参 | `{source_type: "openapi_url"|"mcp_url"|"skill_id", source, overrides?{name,display_name,category,description,commands}}` |
 | 出参 | `{manifest, plugin_json, files, warnings, package_bytes}` |
 | 返回 | 200；4xx 源/文档/SSRF 类结构化错误 |
+
+
+---
+
+### DELETE /api/plugins/by-id/{plugin_id} — 删除插件登记（operationId: plugins_market_delete）
+
+> scope：user_only（会话 `tk_` → 403，`require_no_session_token`）。按插件 id 删除市场登记（软删——`status=revoked` 留痕，台账保留）。
+
+| 入参 | `{plugin_id}` |
+| 出参 | `{"message": str, "plugin_id": str, "status": "revoked"}` |
+| 返回 | 200；404 插件不存在；409 已 revoked 重复删 |

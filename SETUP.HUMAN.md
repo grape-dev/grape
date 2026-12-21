@@ -23,7 +23,7 @@ git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
 | Component | Requirement | Notes |
 | --- | --- | --- |
 | **Python** | >= 3.10 (required) | Main service and devbox sandbox both require Python 3.10+ (new-style type annotations/syntax); startup exits with an explicit message below 3.10 |
-| **Node.js** | >= 18 (for Agent CLI) | `npm install -g opencode` |
+| **Node.js** | >= 18 (Agent CLI and frontend build) | `npm install -g opencode`; also used to build the web UI |
 | **Git** | any recent version | |
 
 ## Windows (PowerShell)
@@ -43,8 +43,17 @@ python -m venv .venv
 pip install -r requirements.txt
 Copy-Item .env.example .env
 New-Item -ItemType Directory -Force -Path data
+
+# Frontend build (required): output src/api/frontend/static-dist is served at /static-vue
+cd src\api\frontend\app
+npm ci
+npm run build
+cd ..\..\..\..
+
 python -m src.api.run --dev    # Dev mode, opens http://localhost:3000
 ```
+
+> Without the frontend build, `/static-vue` is not mounted and the page renders unstyled because CSS/JS requests fall back to HTML.
 
 **Windows notes**
 
@@ -78,8 +87,14 @@ source .venv/bin/activate
 pip install -r requirements.txt                      # full set (OBS/MySQL/Feishu included)
 
 cp .env.example .env && mkdir -p data
+
+# Frontend build (required): output src/api/frontend/static-dist is served at /static-vue
+(cd src/api/frontend/app && npm ci && npm run build)
+
 python -m src.api.run --dev                          # http://localhost:3000
 ```
+
+> Without the frontend build, `/static-vue` is not mounted and the page renders unstyled because CSS/JS requests fall back to HTML.
 
 **macOS / Linux notes**
 

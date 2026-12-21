@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine.skill_materialize import SKILL_REPULL_CAUSE
 
 # 上游瞬时特征（小写匹配）。保守面：未命中任何特征 → 不重试。
 # 独命中，要求与网络/流/鉴权上下文佐证，避免普通业务失败文本误分类为可重试。
@@ -71,6 +72,11 @@ AUTH_CONFIG = "auth_config"
 CONFIG_ERROR = "config_error"
 QUOTA_EXHAUSTED = "quota_exhausted"
 TASK_FAILURE = "task_failure"
+#: Issue #6695：绑定技能未物化且注册源重拉未落地——技能在注册源里、只是本轮工位
+#: 没落下，换引擎或换 worker 重派会重新下发取包通道并重新物化，属派发途中的错误
+#: 而非任务内容错误（注册源根本没有该技能才落 TASK_FAILURE 终态）。
+#: 单一定义源在 skill_materialize（拒执行文案与归类必须同一个字符串，各写一份会静默漂移）。
+SKILL_MATERIALIZE = SKILL_REPULL_CAUSE
 
 MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
 #: 累计窗口（秒）：24h 内反复命中同一配置错位才算「配置故障」，跨窗重置
@@ -80,12 +86,17 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 #: 日志签名（Loki/值班可 `|= "[MODEL_CONFIG_ALERT]"` 检索，与 #1985 引擎离线熔断区分）
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
-_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE)
+_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE,
+              SKILL_MATERIALIZE)
+
+#: 重派预算耗尽的记录码子集。终态摘要挑选记录与收敛文案判定「预算已耗尽」
+#: 必须同源，各写一份字面量会在码表变更时静默漂移。
+EXHAUSTED_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED",
+                         "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")
 
 #: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
 #: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
-SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
-                       "DISPATCH_TRANSIENT_RETRY_EXHAUSTED",
+SUMMARY_ERROR_CODES = (*EXHAUSTED_ERROR_CODES, "TRANSIENT_RETRY",
                        "CONFIG_ERROR", "QUOTA_EXHAUSTED")
 
 
@@ -95,8 +106,7 @@ def resolve_failure_retry_record(errors) -> dict:
     if not _recs:
         return {}
     _ex = next((e for e in _recs
-                if e.get("error_code") in ("TRANSIENT_RETRY_EXHAUSTED",
-                                           "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")),
+                if e.get("error_code") in EXHAUSTED_ERROR_CODES),
                _recs[-1])
     return {
         "error_class": _ex.get("error_class") or "",
@@ -104,6 +114,7 @@ def resolve_failure_retry_record(errors) -> dict:
         "max": _ex.get("max") or len(_recs),
         "reason": _ex.get("reason") or "",
         "error_code": _ex.get("error_code") or "",
+        "exhausted": _ex.get("error_code") in EXHAUSTED_ERROR_CODES,
     }
 
 _NON_TRANSIENT_RECORD_CODES = {
@@ -191,6 +202,11 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                     "category": "config_error"}
     except Exception:
         pass
+    # Issue #6695：技能物化失败的原因码优先于文本永久特征——拒执行文案含
+    # "not materialized" 一类措辞，会被下面的 _PERMANENT_CAUSE_RE 误判成永久。
+    if _txt and SKILL_MATERIALIZE in _txt:
+        return {"error_class": SKILL_MATERIALIZE, "transient": True, "reason": _txt[:300],
+                "category": "skill_materialize"}
     # Issue #3820：模型名不存在（404 + Model not found）→ config_error，不可重试
     if _txt:
         try:
@@ -464,6 +480,15 @@ def _notify_retry(task_id, attempt: int, max_retries: int, error_class: str, rea
 
 TASK_ERROR_SLOTS = 5
 
+#: LINKED_WORKTREES_INJECT_FAILED 条目 reason 文本的存储截断长度（字符）。
+# 五源：① 代码默认 ② 环境变量（未接入）③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# 影响面：agent_tasks.errors 中注入失败原因的单条长度上界，决定截断后是否还够排障归因。
+# 回退路径：无 env 覆盖，改值须发版。
+# <undecided: 需要 LINKED_WORKTREES_INJECT_FAILED 原因文本长度分布 P99 与排障实际
+# 读取长度实测，才能把该值从 policy bound 收敛为实测上界；待决策项已在
+# docs/issue-6583/pending-values.md 登记>
+LINKED_WORKTREES_REASON_MAX_CHARS = 300
+
 
 def parse_task_errors(raw) -> list:
     if not raw:
@@ -499,6 +524,7 @@ def _prune_task_errors(entries, slots: int = TASK_ERROR_SLOTS) -> list:
 
 
 def _append_task_error(task_id, entry: dict):
+    """把一条瞬态错误追加到任务的 errors 日志。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
@@ -508,6 +534,25 @@ def _append_task_error(task_id, entry: dict):
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                   (json.dumps(_prune_task_errors(errs)), task_id))
         db.commit()
+
+
+def record_linked_worktrees_inject_failed(task_id, repo_key, agent_type, reason,
+                                          issue_number=""):
+    """记录一条 LINKED_WORKTREES_INJECT_FAILED 错误条目。
+
+    单一记录入口，避免 worker / direct 两处重复构造条目；结构化字段
+    ``error_code/repo_key/agent_type/issue_number/reason`` 与 ERROR 日志同源。
+    """
+    try:
+        if task_id:
+            _append_task_error(task_id, {
+                "error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                "repo_key": repo_key,
+                "agent_type": agent_type,
+                "issue_number": str(issue_number or ""),
+                "reason": str(reason)[:LINKED_WORKTREES_REASON_MAX_CHARS]})
+    except Exception as _le:
+        log.warning(f"linked repos error record failed: {_le}")
 
 
 def _is_model_config_alert(entry) -> bool:
@@ -644,7 +689,7 @@ def _do_requeue(task_id, expected_started_at=None):
                  datetime.now(timezone.utc).isoformat(),
                  json.dumps(_carried + [{
                      "error_code": "TRANSIENT_RETRY",
-                     "attempt": (attempts_hint or 0) + 1,
+                     "attempts": (attempts_hint or 0) + 1,
                      "retryable": True,
                      "suggested_action": ACTION_REDISPATCH,
                      "note": "prior-round errors archived to event agent_logs; "
@@ -811,6 +856,16 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
                 log.warning(f"transient_retry: task {task_id} transient degrade blocked "
                             f"by coding delivery verify (code={_dv.get('code')})")
                 return False
+            if _dv and _dv.get("pending_recheck"):
+                # Issue #6813：查询超时不判失败，落结构化待复核记录供复核钩子消费。
+                # Issue #6917：落库失败不能静默吞掉——记录丢失会让复核链断在这里，
+                # 与 service/direct_executor 同伴一致留 WARNING 可追溯。
+                from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+                try:
+                    _append_task_error(task_id, pending_recheck_entry(_dv))
+                except Exception as e:
+                    log.warning(f"transient_retry: pending recheck record failed for "
+                                f"{task_id}: {e}")
             _degrade_note = (f"收尾瞬时故障降级为完成：实质产出已留痕，收尾动作遇"
                              f"{_cls['error_class']}（{_cls['reason'][:150]}），未重试")
             try:
@@ -866,7 +921,7 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         return False
 
     _append_task_error(task_id, {
-        "error_code": "TRANSIENT_RETRY", "attempt": _attempts + 1,
+        "error_code": "TRANSIENT_RETRY", "attempts": _attempts + 1,
         "max": retry_max(), "error_class": _cls["error_class"],
         "reason": _cls["reason"][:200],
         **failure_hints(_cls["error_class"])})

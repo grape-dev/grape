@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import threading
 import time
+from collections import OrderedDict
 
+from src.kernel.config import log
+from src.kernel import im_seen_metrics as seen_metrics
 from src.kernel.owner_db import db_pair
 
 # bot_seen_messages 是 runtime 基表；本模块会被 mgmt 进程里的 IM 引擎调用，
@@ -10,10 +14,22 @@ db, db_lock = db_pair("runtime")
 
 _SEEN_MSG_TTL = 86400 * 2
 _SEEN_MSG_MAX_LOAD = 2000
+# 后台批量落库节拍（秒）：WS 引擎与 legacy BotManager 共用，热路径只入队不逐条写。
+# 值待决策：<undecided: 需要 IM 去重落库可容忍延迟与进程崩溃丢失窗口的测量>；
+# 该值决定重复消息可容忍窗口与进程崩溃后的丢失窗口，调整前先补齐测量。
+SEEN_FLUSH_INTERVAL_SECS = 3.0
+# 待写队列上界：与内存去重集合同界。待写 id 超出该上界时内存集合也已不再保留它们，
+# 继续排队只会无界占用内存；超界丢弃最旧并计数，DB 不可写期间队列规模有上界。
+_PENDING_MAX = _SEEN_MSG_MAX_LOAD
 _cutoff = None
 
 
-def _load_seen_msg_ids(app_id: str) -> set:
+def _load_seen_msg_ids(app_id: str):
+    """按 seen_at 从新到旧返回该 app 的最近去重消息（顺序供淘汰判定）。
+
+    DB 读失败返回 None：冷启动首次查询遇瞬时失败时不置 loaded，下条消息重新查库，
+    避免整段进程生命周期按空集判定而重复处理。
+    """
     try:
         cutoff = time.time() - _SEEN_MSG_TTL
         with db_lock:
@@ -22,9 +38,9 @@ def _load_seen_msg_ids(app_id: str) -> set:
                 "SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? "
                 "ORDER BY seen_at DESC LIMIT ?",
                 (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
-            return {r[0] for r in c.fetchall()}
+            return [r[0] for r in c.fetchall()]
     except Exception:
-        return set()
+        return None
 
 
 def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
@@ -40,6 +56,8 @@ def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
 
 
 def _cleanup_seen_msg_ids(app_id: str) -> None:
+    # 先落完待写再删过期，避免刚记下的消息被 DELETE 的 cutoff 竞态误删。
+    flush_seen_msg_ids(app_id)
     try:
         cutoff = time.time() - _SEEN_MSG_TTL
         with db_lock:
@@ -48,3 +66,108 @@ def _cleanup_seen_msg_ids(app_id: str) -> None:
             db.commit()
     except Exception:
         pass
+
+
+# ---------- 进程内有界去重集 + 后台批量落库（Issue #7100 R3） ----------
+#
+# 热路径（每条消息）只碰内存：查重、记入有界集合、排队待写，不做逐条 DB 写。
+# 冷启动后该 app 的首条消息仍先 `_ensure_loaded` 查 DB（LIMIT _SEEN_MSG_MAX_LOAD），
+# 进程重启不漏判。后台任务按批 flush（单次 executemany + commit），淘汰策略为
+# 超上界时丢弃集合中最旧的条目（OrderedDict 头部），上界即 _SEEN_MSG_MAX_LOAD。
+
+class _SeenState:
+    __slots__ = ("loaded", "ids")
+
+    def __init__(self):
+        self.loaded = False
+        self.ids: "OrderedDict[str, None]" = OrderedDict()
+
+
+_STATE_LOCK = threading.Lock()
+_STATES: dict[str, _SeenState] = {}
+_PENDING_LOCK = threading.Lock()
+_PENDING: dict[str, list] = {}
+
+
+def _state(app_id: str) -> _SeenState:
+    st = _STATES.get(app_id)
+    if st is None:
+        with _STATE_LOCK:
+            st = _STATES.get(app_id)
+            if st is None:
+                st = _STATES[app_id] = _SeenState()
+    return st
+
+
+def _ensure_loaded(app_id: str) -> _SeenState:
+    st = _state(app_id)
+    if st.loaded:
+        return st
+    ids = _load_seen_msg_ids(app_id)
+    if ids is None:
+        # DB 读失败：本次按空集判定，但不置 loaded，下条消息重新查库。
+        return st
+    with _STATE_LOCK:
+        if not st.loaded:
+            # 装载按新→旧返回；反转成旧→新，使超上界时 popitem(last=False) 淘汰最旧。
+            st.ids = OrderedDict((mid, None) for mid in reversed(ids))
+            st.loaded = True
+    return st
+
+
+def _remember(st: _SeenState, message_id: str) -> None:
+    st.ids[message_id] = None
+    st.ids.move_to_end(message_id)
+    while len(st.ids) > _SEEN_MSG_MAX_LOAD:
+        st.ids.popitem(last=False)
+
+
+def _enqueue_pending(app_id: str, ids: list) -> None:
+    """追加待写并按上界裁剪：超界丢弃最旧，丢弃条数计入指标。"""
+    with _PENDING_LOCK:
+        pending = _PENDING.setdefault(app_id, [])
+        pending.extend(ids)
+        overflow = len(pending) - _PENDING_MAX
+        if overflow > 0:
+            del pending[:overflow]
+    if overflow > 0:
+        seen_metrics.flush_inc("dropped", overflow)
+
+
+def check_and_mark_seen(app_id: str, message_id: str) -> bool:
+    """原子「未见则记录」：True=首次见到（应处理），False=重复（应跳过）。"""
+    if not message_id:
+        return True
+    st = _ensure_loaded(app_id)
+    with _STATE_LOCK:
+        if message_id in st.ids:
+            return False
+        _remember(st, message_id)
+    _enqueue_pending(app_id, [message_id])
+    return True
+
+
+def flush_seen_msg_ids(app_id: str) -> int:
+    """把该 app 的待写消息一次批量落库，返回写入条数；无待写返回 0。"""
+    with _PENDING_LOCK:
+        batch = _PENDING.pop(app_id, [])
+    if not batch:
+        return 0
+    now = time.time()
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.executemany(
+                "INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
+                [(app_id, mid, now) for mid in batch])
+            db.commit()
+    except Exception as exc:  # noqa: BLE001 - 落库失败保留待写，下轮重试
+        with _PENDING_LOCK:
+            pending_len = len(_PENDING.get(app_id, [])) + len(batch)
+        log.warning("flush seen msg ids failed app_id=%s batch=%d pending=%d: %s",
+                    app_id, len(batch), pending_len, exc)
+        seen_metrics.flush_inc("failed")
+        _enqueue_pending(app_id, batch)
+        return 0
+    seen_metrics.flush_inc("flushed", len(batch))
+    return len(batch)

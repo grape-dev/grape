@@ -18,6 +18,7 @@
 ## Out of Scope
 
 - 不改已实现的超时可配置（`GRAPE_GIT_CLONE_TIMEOUT`，默认 120s）与凭据归因。
+> 默认值已于后续变更上调为 600s（单一事实源：`src/kernel/git_limits.py`，登记见 `docs/issue-6499/pending-values.md`）；本段保留原始取值作为历史口径。
 - 不改 qa-cli runbook（技能文档仓）。
 - 不做运行时部署验证。
 

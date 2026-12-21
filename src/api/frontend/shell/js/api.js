@@ -79,15 +79,22 @@ try {
   }
 } catch (e) { _markedReady = false; }
 
-// 裸 URL 后紧跟 CJK/全角字符时在边界插入空格，让 GFM autolink 在此断开，
-// 避免全角字符被收进链接再 percent-encode（URL 匹配限定 RFC3986 ASCII 字符集，
-// 不会影响行内链接 [文字](URL)、图片 ![](…) 与英文半角括号）
-const BARE_URL_CJK_BOUNDARY = /(^|[^A-Za-z0-9:/@.\-_~#?&=%+])(https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+)(?=[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u3000-\u303F])/g;
+// 裸 URL 与紧随的说明文本之间插入空格，让 GFM autolink 在边界断开，
+// 避免说明文字被收进链接再 percent-encode（Issue #6835：`…/pull/1（head=…，base=…）`
+// 整串被当成路径 → 404）。URL 匹配限定 RFC3986 ASCII 字符集，边界只认 CJK/全角/
+// 中文标点（含破折号、省略号、间隔号与 CJK 扩展区），故行内链接 [文字](URL)、
+// 图片 ![](…) 与英文半角括号不受影响：ASCII 括号是链接自身的收尾符。
+const BARE_URL_CJK_BOUNDARY = /(^|[^A-Za-z0-9:/@.\-_~#?&=%+])(https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+)(?=[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u3000-\u303F\u00B7\u2010-\u2027\u2030-\u205E\uFE10-\uFE1F\uFE30-\uFE6F]|[\uD840-\uD87F][\uDC00-\uDFFF])/g;
+
+// 导出供 renderMarkdown 之外的渲染入口复用，保证同一条边界规则只有一份实现。
+function separateBareUrlDescription(text) {
+  if (!text) return '';
+  return String(text).replace(BARE_URL_CJK_BOUNDARY, '$1$2 ');
+}
 
 function renderMarkdown(text) {
   if (!text) return '';
-  const safe = String(text)
-    .replace(BARE_URL_CJK_BOUNDARY, '$1$2 ')
+  const safe = separateBareUrlDescription(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -1021,3 +1028,4 @@ const API = (() => {
 
 window.API = API; // Vue view chunks bridge (batch 2)
 window.renderMarkdown = renderMarkdown; // Vue view chunks bridge (batch 5)
+window.separateBareUrlDescription = separateBareUrlDescription; // Issue #6835：非 markdown 渲染入口复用同一段边界规则

@@ -8,16 +8,17 @@
 - `pipeline_trace_id = tr_<sha1(repo_key|issue_id)[:16]>` —— 同一 issue 的开发流程共享；
   没有 issue 的任务退回用自身 trace_id
 
-为什么用确定性 id + 惰性回填，而不是改三处 INSERT：`agent_tasks` 的写入点在
+为什么用确定性 id、由启动批次与后台循环分批回填，而不是改三处 INSERT：`agent_tasks` 的写入点在
 event_pipeline(×2)/runtime.service 三处，改动面大且容易漏；确定性 id 让**历史任务立刻有轨迹**
-（首次查询时批量回填），新任务也自动成立。若将来要给 worker/日志透传 trace_id，
+（由启动/后台循环分批回填），新任务也自动成立。若将来要给 worker/日志透传 trace_id，
 直接用这两个函数算即可（同一 input 恒等）。
 """
 
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta, timezone
+import os
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
@@ -65,21 +66,56 @@ def _iso(d) -> str:
 
 # ---------------------------------------------------------------- 回填
 
-def stamp_missing(limit: int = 5000) -> int:
+STAMP_LIMIT_DEFAULT = 200   # 单批回填上限：锁段远低于 5s 看门狗
+STAMP_LIMIT_HARD_CAP = 200  # env 可下调，不允许放宽到更长的持锁批次
+
+
+def _stamp_limit(limit: Optional[int] = None) -> int:
+    """解析单批上限：显式参数优先，其次 env，最终钳到硬上限。"""
+    raw = limit
+    if raw is None:
+        raw = os.environ.get("OBS_TRACE_STAMP_LIMIT", "")
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = STAMP_LIMIT_DEFAULT
+    if n <= 0:
+        n = STAMP_LIMIT_DEFAULT
+    return min(n, STAMP_LIMIT_HARD_CAP)
+
+
+def stamp_missing(limit: Optional[int] = None, trigger: str = "manual",
+                  op: str = "stamp_batch", raise_on_error: bool = False) -> int:
     """给还没 trace 的任务补上两个 id（幂等，可反复调用）。返回补齐行数。
 
     取数在 runtime 域（`agent_tasks` 归 runtime）：读走任意拓扑具名查询，写走
     `stamp_task_traces_any`；有自有 DSN 时仍先进跨域写意图队列（P3-5g 的整批语义）。
+    单次只处理一批（默认 200 行，env 可调但不超过硬上限），id 在锁外计算，
+    读与写各占一段短临界区，避免请求/后台线程长持全局 db_lock。
+
+    `raise_on_error=True` 让后台循环看到失败并上报 `loops.fail`；请求/启动路径保持吞异常、返回 0，
+    不改变对外契约。
     """
+    import time as _time
+
+    from src.domains.insight.observability import obs_trace_metrics as _tm
     from src.kernel.owner_db import owner_lock as _owner_lock
     db_lock = _owner_lock("insight")
     from src.domains.runtime import public as runtime_public
+    lim = _stamp_limit(limit)
     done = 0
     try:
+        _t0 = _time.monotonic()
         with db_lock:
-            rows = runtime_public.trace_unstamped_tasks(limit)
-            pairs = [(tid, task_trace_id(tid),
-                      pipeline_trace_id(rk or "", iss or "", tid)) for tid, rk, iss in rows]
+            rows = runtime_public.trace_unstamped_tasks(lim)
+        _tm.observe_lock_hold(op, _time.monotonic() - _t0)
+        if not rows:
+            _tm.record_stamp_rows(trigger, "ok", 0)
+            return 0
+        pairs = [(tid, task_trace_id(tid),
+                  pipeline_trace_id(rk or "", iss or "", tid)) for tid, rk, iss in rows]
+        _t1 = _time.monotonic()
+        with db_lock:
             # P3-5g：agent_tasks 在 runtime 域；insight 进程整批补写收成一条意图
             # （逐行 submit 会产生上千条意图行，且丢失"一批补完"的语义）
             from src.kernel.domain_read import runtime_lib as _rt_lib_sm
@@ -101,9 +137,14 @@ def stamp_missing(limit: int = 5000) -> int:
                     done = int(_sm_n.get("n") or 0)
             if not _sm_done:
                 done = runtime_public.stamp_task_traces_any(pairs)
+        _tm.observe_lock_hold(op, _time.monotonic() - _t1)
     except Exception as e:
         log.warning(f"obs trace stamp_missing failed: {e}")
+        _tm.record_stamp_rows(trigger, "failed")
+        if raise_on_error:
+            raise
         return 0
+    _tm.record_stamp_rows(trigger, "ok", done)
     return done
 
 
@@ -128,12 +169,15 @@ def _steps(task_id: str) -> List[Dict[str, Any]]:
 
 
 def _tokens_by_task(task_ids: List[str]) -> Dict[str, Dict[str, int]]:
+    import time as _time
+    from src.domains.insight.observability import obs_trace_metrics as _tm
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     out: Dict[str, Dict[str, int]] = {}
     if not task_ids:
         return out
     ph = ",".join("?" * len(task_ids))
+    _t0 = _time.monotonic()
     try:
         with db_lock:
             c = db.cursor()
@@ -150,6 +194,8 @@ def _tokens_by_task(task_ids: List[str]) -> Dict[str, Dict[str, int]]:
                                           + int(cw or 0) + int(rz or 0)}
     except Exception as e:
         log.warning(f"obs trace tokens failed: {e}")
+    finally:
+        _tm.observe_lock_hold("timeline", _time.monotonic() - _t0)
     return out
 
 
@@ -246,9 +292,10 @@ def timeline(user: Dict[str, Any], trace: str, with_steps: bool = True) -> Dict[
     """
     from src.domains.insight.observability.overview import visible_repo_keys
     from src.domains.runtime import public as runtime_public
+    from src.domains.insight.observability import obs_trace_metrics as _tm
+    import time as _time
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
-    stamp_missing()                                     # 保证历史任务也有 id
     rows = resolve_tasks(trace)
     visible = set(visible_repo_keys(user))
     rows = [r for r in rows if (r.get("repo_key") or "") in visible]
@@ -262,6 +309,7 @@ def timeline(user: Dict[str, Any], trace: str, with_steps: bool = True) -> Dict[
 
     # 内联日志命中：按任务 + ±30s 窗口
     logs: List[Dict[str, Any]] = []
+    _tl0 = _time.monotonic()
     try:
         with db_lock:
             c = db.cursor()
@@ -272,6 +320,8 @@ def timeline(user: Dict[str, Any], trace: str, with_steps: bool = True) -> Dict[
             logs = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs trace logs failed: {e}")
+    finally:
+        _tm.observe_lock_hold("timeline", _time.monotonic() - _tl0)
 
     # 事件（同一 issue 的流水线上下文）：事件表归 runtime，取数走 owner 侧具名原语
     events: List[Dict[str, Any]] = []

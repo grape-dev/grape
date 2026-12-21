@@ -215,7 +215,8 @@ def _sandbox_db():
         "CREATE TABLE grape_t_cloud_sandboxes (id TEXT, issue_id TEXT, repo_key TEXT, "
         "sandbox_id TEXT, provider TEXT, provider_id TEXT, state TEXT, created_at TEXT, "
         "last_refresh_at TEXT, agent_installed INTEGER, task_id TEXT, created_by INTEGER, "
-        "template_id TEXT, template_name TEXT, engine_type TEXT, last_error TEXT)")
+        "template_id TEXT, template_name TEXT, engine_type TEXT, last_error TEXT, "
+        "UNIQUE(sandbox_id))")
     return conn
 
 
@@ -238,9 +239,40 @@ def test_endpoint_accepts_int_ids_and_stores_str(monkeypatch):
         issue_id=4443, repo_key="r", sandbox_id="s1", state="running",
         provider="devbox", provider_id=1)
     out = runtime_routes.runtime_sandbox_status("t1", body, cred)
-    assert out == {"status": "ok"}
+    assert out == {"status": "ok", "applied": True, "state": "running"}
 
     row = conn.execute(
         "SELECT issue_id, provider_id, state FROM grape_t_cloud_sandboxes "
         "WHERE sandbox_id='s1'").fetchone()
     assert row == ("4443", "1", "running")
+
+
+def test_endpoint_never_revives_non_live_ledger_row(monkeypatch):
+    """CS7-10：续租上报只推进 live 行，kill_failed 等非 live 行不得被写回 running。"""
+    conn = _sandbox_db()
+
+    class _FakeDb:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    monkeypatch.setattr(runtime_routes, "db", _FakeDb())
+    monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+
+    conn.execute(
+        "INSERT INTO grape_t_cloud_sandboxes (id, sandbox_id, state, task_id) "
+        "VALUES ('row1', 's1', 'kill_failed', 't1')")
+    cred = runtime_routes.CredentialContext(
+        id=1, scope="global", owner_name="", owner_id="", repo_key="")
+    body = runtime_routes.SandboxStatusBody(
+        issue_id=4443, repo_key="r", sandbox_id="s1", state="running",
+        provider="devbox", provider_id=1, agent_installed=1)
+
+    out = runtime_routes.runtime_sandbox_status("t1", body, cred)
+    assert out == {"status": "ok", "applied": False, "state": "kill_failed"}
+    row = conn.execute(
+        "SELECT state, agent_installed FROM grape_t_cloud_sandboxes "
+        "WHERE sandbox_id='s1'").fetchone()
+    assert row == ("kill_failed", None), "非 live 行的状态与安装态都不得被上报覆盖"

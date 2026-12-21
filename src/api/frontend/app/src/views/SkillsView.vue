@@ -616,7 +616,7 @@
 
         <!-- 选择文件：选中后此框消失 -->
         <div
-          v-if="!uploadForm.file"
+          v-if="!uploadSelected"
           class="up-drop"
           :class="{ 'up-drop--over': dragOver }"
           @dragover.prevent="dragOver = true"
@@ -638,7 +638,7 @@
         </div>
 
         <!-- 文件卡 -->
-        <div v-if="uploadForm.file" class="up-file" :class="{ 'up-file--bad': uploadFailed }">
+        <div v-if="uploadSelected" class="up-file" :class="{ 'up-file--bad': uploadFailed }">
           <div class="up-file-fz">ZIP</div>
           <div class="up-file-main">
             <div class="up-file-fn">{{ uploadFileMeta.name }}</div>
@@ -658,7 +658,7 @@
           <div class="up-err-fmt">{{ tt2('v2.upload.failFmt') }}</div>
         </div>
 
-        <template v-if="uploadForm.file && uploadStage !== 'done'">
+        <template v-if="uploadSelected && uploadStage !== 'done'">
           <div class="up-divider"></div>
 
           <!-- 名称 + Agent 类型并排（均必填） -->
@@ -1481,6 +1481,7 @@ function onUploadFileChange(e) {
 }
 function resetUploadFile() {
   if (stageLocked.value) return
+  _draftClear()
   uploadForm.file = null
   uploadFileMeta.name = ''
   uploadFileMeta.sizeText = ''
@@ -1493,6 +1494,7 @@ function resetUploadFile() {
 function closeUpload() {
   if (stageLocked.value) return
   showUpload.value = false
+  _draftClear()
 }
 
 // ── 列表状态 ──
@@ -2480,6 +2482,10 @@ const uploadForm = reactive({
   aiAnalyze: true,
 })
 const uploadFileMeta = reactive({ name: '', sizeText: '' })
+// 整页刷新后 File 无法还原，只回填文件名；文件名在场即视为已选上传包，文件卡与字段必须保持可见
+const uploadSelected = computed(function () {
+  return !!(uploadForm.file || uploadFileMeta.name)
+})
 // 六态：idle（未选文件）→ ready → uploading → ai → done；失败时 uploadFailed=true 回到 ready
 const uploadStage = ref('idle')
 const uploadFailed = ref(false)
@@ -2546,6 +2552,7 @@ function validateDisplayName(v) {
   return t
 }
 function openUpload() {
+  _draftClear()
   uploadForm.displayName = ''
   uploadForm.agentType = ''
   uploadForm.file = null
@@ -2664,9 +2671,122 @@ function runUploadAiFill(sid) {
 function goUploadedDetail() {
   var id = uploadedId.value
   showUpload.value = false
+  _draftClear()
   if (id) openDetail(id)
   loadAll()
 }
+
+// ── 草稿保留（Issue #6916）──
+// renderSkills 每次调用都会新建 SkillsView，组件内 ref 不跨实例；草稿按仓库隔离，
+// 写 window.__grapeSkillsDraft（同页重挂载需保留 File 对象）与 sessionStorage
+// （整页刷新后 File 无法序列化，只回填文件名/字段）。
+const SKILLS_DRAFT_STORAGE_PREFIX = 'grape.skillsView.draft:'
+const SKILLS_DRAFT_MEM_KEY = '__grapeSkillsDraft'
+const SKILLS_DRAFT_TABS = ['official', 'repo', 'user']
+const SKILLS_DRAFT_STAGES = ['idle', 'ready', 'done']
+function _draftRepoKey() {
+  try {
+    var c = G.app && G.app.currentRepo ? G.app.currentRepo() : null
+    return c && c.fullName ? c.fullName : '-'
+  } catch (e) {
+    return '-'
+  }
+}
+function _draftMem() {
+  var all = G.window[SKILLS_DRAFT_MEM_KEY]
+  if (!all || typeof all !== 'object') {
+    all = {}
+    G.window[SKILLS_DRAFT_MEM_KEY] = all
+  }
+  var key = _draftRepoKey()
+  if (!all[key] || typeof all[key] !== 'object') all[key] = {}
+  return all[key]
+}
+function _draftRead() {
+  var mem = G.window[SKILLS_DRAFT_MEM_KEY]
+  var key = _draftRepoKey()
+  if (mem && mem[key]) return mem[key]
+  try {
+    var raw = G.window.sessionStorage.getItem(SKILLS_DRAFT_STORAGE_PREFIX + key)
+    if (!raw) return null
+    var d = JSON.parse(raw)
+    return d && typeof d === 'object' ? d : null
+  } catch (e) {
+    return null
+  }
+}
+// 已完成的上传不再是"未完成的操作"，只保留页签，不恢复完成态弹窗
+function _draftSnapshot() {
+  // 整页刷新后 file 为 null，选中态只剩 fileName（uploadSelected），必须计入 touched，
+  // 否则恢复后的 watcher 会把非空草稿当空覆盖掉
+  var touched = !!(uploadSelected.value || uploadForm.displayName || uploadForm.agentType || stageLocked.value)
+  var open = showUpload.value && uploadStage.value !== 'done' && touched
+  return {
+    tab: tab.value,
+    upload: open
+      ? {
+          displayName: uploadForm.displayName || '',
+          agentType: uploadForm.agentType || '',
+          aiAnalyze: uploadForm.aiAnalyze !== false,
+          stage: uploadStage.value,
+          uploadedId: uploadedId.value || 0,
+          fileName: (uploadForm.file && uploadForm.file.name) || uploadFileMeta.name || '',
+          fileSizeText: uploadFileMeta.sizeText || '',
+        }
+      : null,
+    // File 无法 JSON 序列化，只由内存层持有；sessionStorage 回退时保留字段与文件名
+    file: open ? uploadForm.file || null : null,
+  }
+}
+function _draftSave() {
+  var snap = _draftSnapshot()
+  var mem = _draftMem()
+  mem.tab = snap.tab
+  mem.upload = snap.upload
+  mem.file = snap.file
+  try {
+    G.window.sessionStorage.setItem(
+      SKILLS_DRAFT_STORAGE_PREFIX + _draftRepoKey(),
+      JSON.stringify({ tab: snap.tab, upload: snap.upload })
+    )
+  } catch (e) {}
+}
+// 上传完成、显式关闭或重新开始时清掉本仓库草稿，避免 File 引用常驻与旧表单复活
+function _draftClear() {
+  var key = _draftRepoKey()
+  var all = G.window[SKILLS_DRAFT_MEM_KEY]
+  if (all && typeof all === 'object') delete all[key]
+  try {
+    G.window.sessionStorage.removeItem(SKILLS_DRAFT_STORAGE_PREFIX + key)
+  } catch (e) {}
+}
+function _draftRestore() {
+  var d = _draftRead()
+  if (!d) return
+  if (SKILLS_DRAFT_TABS.indexOf(d.tab) >= 0) tab.value = d.tab
+  var u = d.upload
+  if (!u) return
+  uploadForm.displayName = u.displayName || ''
+  uploadForm.agentType = u.agentType || ''
+  uploadForm.aiAnalyze = u.aiAnalyze !== false
+  uploadForm.file = d.file || null
+  uploadFileMeta.name = u.fileName || (d.file && d.file.name) || ''
+  uploadFileMeta.sizeText = u.fileSizeText || ''
+  uploadedId.value = u.uploadedId || 0
+  var stage = u.stage
+  // 上传/分析中的请求已随原组件卸载断开，恢复成可再次操作的状态，避免按钮被永久锁死
+  if (stage === 'uploading' || stage === 'ai') stage = uploadForm.file ? 'ready' : 'idle'
+  if (stage === 'done' && !uploadedId.value) stage = uploadForm.file ? 'ready' : 'idle'
+  uploadStage.value = SKILLS_DRAFT_STAGES.indexOf(stage) >= 0 ? stage : (uploadForm.file ? 'ready' : 'idle')
+  // 只有草稿确实带着可展示的上传内容才重开弹窗，空草稿不复活
+  showUpload.value = !!(uploadSelected.value || uploadForm.displayName || uploadForm.agentType)
+}
+watch(tab, _draftSave)
+watch(showUpload, _draftSave)
+watch(uploadStage, _draftSave)
+watch(uploadedId, _draftSave)
+watch(uploadForm, _draftSave, { deep: true })
+watch(uploadFileMeta, _draftSave, { deep: true })
 
 // ── Issue #561：上传更新技能（覆盖当前内容，ID/场景引用/点赞保留） ──
 const updateCtx = reactive({
@@ -3137,6 +3257,8 @@ onMounted(function () {
     qDraft.value = G.window._skillMarketSearchInit
     G.window._skillMarketSearchInit = null
   }
+  // Issue #6916：回填草稿（页签与上传表单）后再取数，避免默认 official / 空表单覆盖草稿
+  _draftRestore()
   loadAll()
 })
 </script>

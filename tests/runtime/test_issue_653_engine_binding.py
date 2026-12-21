@@ -9,7 +9,7 @@
    - unbound / no_node → ""（全量广播，存量行为不变）
    - 场景查询异常 → None（fail-closed）
 3. strict_scene_engines=False：bound 解析为空回退 "" 广播 + 告警日志
-4. enqueue_task：pool_engine_ids="[]" scene 来源拒绝入队；auto 来源降级广播
+4. enqueue_task：pool_engine_ids="[]" 任何来源（含 auto）均拒绝入队（#6990 起不再降级广播）
 5. scene_dispatch_failure_reason：引擎注销 / 查询失败的新原因文案
 """
 import datetime
@@ -248,15 +248,11 @@ class TestEnqueueEmptyPoolGuard:
             svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
                              prompt="p", pool_engine_ids="[]")
 
-    def test_auto_source_empty_pool_degrades_to_broadcast(self):
-        """auto 来源空名单 → 降级 ""（全量广播），任务正常入队。"""
-        tid = svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
-                                prompt="p", pool_engine_ids="[]", pool_engine_source="auto")
-        assert tid
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT pool_engine_ids FROM agent_tasks WHERE id=?", (tid,))
-            assert c.fetchone()[0] == ""
+    def test_auto_source_empty_pool_rejected(self):
+        """Issue #6990：auto 来源空名单同样拒绝入队，不再降级 "" 全量广播。"""
+        with pytest.raises(ValueError, match="empty engine list"):
+            svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
+                             prompt="p", pool_engine_ids="[]", pool_engine_source="auto")
 
     def test_non_json_pool_unchanged(self):
         """非 JSON 值保持原语义（历史调用方兼容）。"""

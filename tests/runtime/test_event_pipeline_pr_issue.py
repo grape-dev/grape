@@ -5,9 +5,9 @@
 "取第一个" 解析为 #274（正文背景引用的旧 issue），#274 场景无 sre 节点 →
 场景校验 not_in_scene 丢弃事件 → SRE 断链 71 分钟。
 
-修复要点（src/api/event_pipeline.py）：
-1. resolve_pr_issue_id 优先级重排：分支名 issue-N → PR 标题 #N → issues 取最大 → PR 详情 API 兜底（同规则）
-2. resolve_issue_id 的 issues 兜底段同改"取最大"
+修复要点（src/domains/runtime/pipeline/event_pipeline.py）：
+1. resolve_pr_issue_id 优先级重排：分支名 issue-N → PR 标题 #N → PR 详情 API 兜底
+2. Issue #6944：issues 列表混有正文背景引用，不再作为关联证据（原「取最大」回退移除）
 3. _resolve_event_issue_id 统一入口：一次解析存 evt["_resolved_issue_id"]，全链复用
 4. _norm_issue_id：##274 双井号拼接缺陷修复
 """
@@ -40,12 +40,12 @@ class TestIncidentReplay:
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         assert resolve_pr_issue_id(_pr_merged_payload()) == "#282"
 
-    def test_issues_list_disordered_still_max(self):
-        """多 issue 列表乱序 [#274,#282] → #282（不依赖列表顺序）"""
+    def test_issues_list_is_background_reference_only(self):
+        """无分支/标题信号时，issues 列表 [#274,#282] 视为背景引用 → 空串"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="some work", branch="feat/x",
                                issues=[{"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#282"
+        assert resolve_pr_issue_id(p) == ""
 
     def test_branch_wins_over_body_background_ref(self):
         """分支名 feat/issue-282 + issues 列表仅含背景引用 #274 → 分支强信号 #282"""
@@ -62,7 +62,7 @@ class TestIncidentReplay:
         assert resolve_pr_issue_id(p) == "#282"
 
 
-# ===== 2. 优先级：分支 > 标题 > issues 最大 =====
+# ===== 2. 优先级：分支 > 标题；issues 列表不作证据 =====
 
 class TestPriorityOrder:
     def test_branch_beats_title_and_issues(self):
@@ -71,46 +71,47 @@ class TestPriorityOrder:
                                issues=[{"number": 274}])
         assert resolve_pr_issue_id(p) == "#282"
 
-    def test_title_beats_issues_max(self):
+    def test_title_and_issues_conflict_returns_empty(self):
+        """标题 #300 与 issues 列表 [#274,#282] 互相冲突 → fail-closed 返回空"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="fix #300", branch="feat/x",
                                issues=[{"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#300"
+        assert resolve_pr_issue_id(p) == ""
 
     def test_no_signal_returns_empty(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="no ref here", branch="feat/x", issues=[])
         assert resolve_pr_issue_id(p) == ""
 
-    def test_title_self_reference_skipped(self):
-        """title 自引用（/pulls/N == PR 自身编号）跳过 → issues 最大兜底"""
+    def test_title_self_reference_skipped_without_other_signal(self):
+        """title 自引用（/pulls/N == PR 自身编号）跳过；issues 背景引用不兜底 → 空串"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
-        p = _pr_merged_payload(title=f"see /pulls/116", branch="feat/x",
+        p = _pr_merged_payload(title="see /pulls/116", branch="feat/x",
                                issues=[{"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#282"
+        assert resolve_pr_issue_id(p) == ""
 
     def test_issues_containing_pr_self_number_skipped(self):
-        """issues 列表混入 PR 自身编号（116）→ 跳过，取剩余最大 #282"""
+        """issues 列表混入 PR 自身编号（116）→ 全部按背景引用忽略 → 空串"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         p = _pr_merged_payload(title="work", branch="feat/x",
                                issues=[{"number": 116}, {"number": 274}, {"number": 282}])
-        assert resolve_pr_issue_id(p) == "#282"
+        assert resolve_pr_issue_id(p) == ""
 
 
-# ===== 3. resolve_issue_id 的 issues 兜底段"取最大" =====
+# ===== 3. resolve_issue_id 不再以 issues 列表兜底（Issue #6944） =====
 
-class TestResolveIssueIdMaxFallback:
-    def test_issues_fallback_takes_max(self):
+class TestResolveIssueIdIssuesFallbackRemoved:
+    def test_multiple_issues_are_not_evidence(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id
         p = {"object_attributes": {"iid": 116, "source_branch": "feat/x"},
              "issues": [{"number": 274}, {"number": 282}]}
-        assert resolve_issue_id(p) == "#282"
+        assert resolve_issue_id(p) == ""
 
-    def test_single_issue_unchanged(self):
+    def test_single_issues_entry_is_not_evidence(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id
         p = {"object_attributes": {"iid": 116, "source_branch": "feat/x"},
              "issues": [{"number": 23}]}
-        assert resolve_issue_id(p) == "#23"
+        assert resolve_issue_id(p) == ""
 
     def test_non_pr_event_object_attributes_first(self):
         """Issue 类事件 object_attributes 优先（Issue #89 行为不变）"""
@@ -158,9 +159,8 @@ class TestNormIssueId:
         assert _norm_issue_id("abc") == ""
 
     def test_number_field_already_hashed(self):
-        """payload issue.number 字段自带 # 前缀 → 不再拼出 ##274"""
+        """payload issue_number 字段自带 # 前缀 → 不再拼出 ##5"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id
-        assert resolve_issue_id({"issues": [{"number": "#274"}]}) == "#274"
         assert resolve_issue_id({"issue_number": "#5"}) == "#5"
 
 
@@ -227,31 +227,31 @@ class TestUnifiedEventResolution:
 # ===== 7. QA review fixes: robustness of exclude_num & evt.issue_id fallback =====
 
 class TestQaReviewFixes:
-    def test_max_issue_non_numeric_exclude_does_not_raise(self):
+    def test_sole_issue_non_numeric_exclude_does_not_raise(self):
         """Issue #528: exclude_num 非数字（non-numeric pr_number）时不抛 ValueError"""
-        from src.domains.runtime.pipeline.event_pipeline import _max_issue_from_issues
+        from src.domains.runtime.pipeline.event_pipeline import _sole_linked_issue
         issues = [{"number": "#282"}, {"number": "#274"}]
-        # 不抛异常，非数字 exclude 视为无效（不排除任何编号）
-        assert _max_issue_from_issues(issues, exclude_num="abc") == "#282"
-        assert _max_issue_from_issues(issues, exclude_num="#!28") == "#282"
-        assert _max_issue_from_issues(issues, exclude_num=None) == "#282"
-        assert _max_issue_from_issues(issues, exclude_num="") == "#282"
+        # 多候选 → 空串；非数字 exclude 视为无效，不抛异常
+        assert _sole_linked_issue(issues, exclude_num="abc") == ""
+        assert _sole_linked_issue(issues, exclude_num="#!28") == ""
+        assert _sole_linked_issue(issues, exclude_num=None) == ""
+        assert _sole_linked_issue(issues, exclude_num="") == ""
 
-    def test_max_issue_exclude_with_hash_and_spaces(self):
-        from src.domains.runtime.pipeline.event_pipeline import _max_issue_from_issues
+    def test_sole_issue_exclude_with_hash_and_spaces(self):
+        from src.domains.runtime.pipeline.event_pipeline import _sole_linked_issue
         issues = [{"number": "#282"}, {"number": "#274"}]
-        # 带前缀/空白的合法 exclude 仍正确排除
-        assert _max_issue_from_issues(issues, exclude_num=" #282 ") == "#274"
-        assert _max_issue_from_issues(issues, exclude_num="282") == "#274"
+        # 带前缀/空白的合法 exclude 正确排除后只剩唯一候选
+        assert _sole_linked_issue(issues, exclude_num=" #282 ") == "#274"
+        assert _sole_linked_issue(issues, exclude_num="282") == "#274"
 
     def test_resolve_pr_issue_id_non_numeric_pr_number(self):
-        """Issue #528 复合场景：pr_number 非数字 + issues 非空 → 不抛异常"""
+        """Issue #528 复合场景：pr_number 非数字 + issues 非空 → 不抛异常，背景引用不采用"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
         payload = {
             "object_attributes": {"iid": "BUG-404", "title": "no ref", "source_branch": "feat/x"},
             "issues": [{"number": "#282"}, {"number": "#274"}],
         }
-        assert resolve_pr_issue_id(payload) == "#282"
+        assert resolve_pr_issue_id(payload) == ""
 
     def test_fallback_evt_issue_id_normalized(self):
         """QA review: evt["issue_id"] 兜底值统一过 _norm_issue_id（补 # 前缀）"""
@@ -308,6 +308,22 @@ class TestLinkedIssuesEndpointFallback:
         self._patch_client(monkeypatch, [])
         assert resolve_pr_issue_id(self._payload(), api_token="tok",
                                    repo_key="gitcode:o/r") == ""
+
+    def test_api_branch_wins_when_linked_endpoint_raises(self, monkeypatch):
+        """PR 详情 head.ref 命中 issue-N 时，关联端点异常不得吞掉分支号（Issue #7145）"""
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+
+        class _Client:
+            def get_pr(self, _n):
+                return {"title": "update skill", "head": {"ref": "feat/issue-282"}}
+
+            def pr_linked_issues(self, _n):
+                raise RuntimeError("endpoint missing")
+
+        monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                            lambda repo_key, token="": _Client())
+        assert resolve_pr_issue_id(self._payload(), api_token="tok",
+                                   repo_key="gitcode:o/r") == "#282"
 
 
 # ===== 9. 路由复用已解析的关联 Issue（PR 更新唤醒绑定流水线）=====
@@ -377,3 +393,68 @@ class TestLinkedIssuesClientBranches:
         assert client.pr_linked_issues(8) == []
         assert len(calls) == 1, "404 之后同一 provider 不应再发请求"
         assert ac._PR_LINKED_ISSUES_UNSUPPORTED.get("gitee") is True
+
+# ===== 12. GitCode Note Hook 形态：PR 号与分支只存在于 merge_request 对象 =====
+
+class TestGitCodeNoteHookShape:
+    """GitCode 的 MR 评论载荷把 PR 号与分支全部放在 merge_request 上。
+
+    object_attributes 只有评论自身字段（noteable_type/noteable_id/description），
+    title / source_branch / target_branch / iid / noteable_iid 一律缺键或为 null。
+    任何只读 object_attributes 的解析在该形态下都拿不到信号；漏掉 merge_request
+    回退时，关联 Issue 已存在的 PR 也会被判成「无关联」。
+    """
+
+    @staticmethod
+    def _note_payload(branch, title, target="dev", pr=78):
+        return {
+            "object_kind": "note",
+            "object_attributes": {
+                "noteable_type": "MergeRequest",
+                "noteable_id": 9867002,
+                "note": "对账评论",
+                "url": "https://gitcode.com/o/r/merge_requests/%d#note_abc" % pr,
+            },
+            "merge_request": {"iid": pr, "id": 9867002, "source_branch": branch,
+                              "target_branch": target, "title": title},
+            "repository": {"full_name": "o/r"},
+        }
+
+    def test_issue_from_merge_request_source_branch(self):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+        payload = self._note_payload("feat/issue-28", "docs(whitepaper): 承接语料边界口径")
+        assert resolve_pr_issue_id(payload) == "#28"
+
+    def test_api_fallback_uses_merge_request_iid(self, monkeypatch):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+
+        class _Client:
+            def __init__(self):
+                self.seen = []
+
+            def get_pr(self, n):
+                self.seen.append(str(n))
+                return {"title": "docs: 无编号标题", "head": {"ref": "docs/topic"}}
+
+            def pr_linked_issues(self, n):
+                return [{"number": "28"}]
+
+        client = _Client()
+        monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                            lambda repo_key, token="": client)
+        payload = self._note_payload("docs/topic", "docs: 无编号标题")
+        assert resolve_pr_issue_id(payload, api_token="tok", repo_key="gitcode:o/r") == "#28"
+        assert client.seen == ["78"]
+
+    def test_target_branch_from_merge_request(self):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_target_branch
+        payload = self._note_payload("feat/issue-28", "docs: x")
+        assert resolve_pr_target_branch({"payload": payload}) == "dev"
+
+    def test_issue_note_hook_stays_unresolved(self):
+        from src.domains.runtime.pipeline.event_pipeline import (resolve_pr_issue_id,
+                                                                 resolve_pr_target_branch)
+        payload = {"object_attributes": {"noteable_type": "Issue", "noteable_id": 1,
+                                         "noteable_iid": 12, "note": "hi"}}
+        assert resolve_pr_issue_id(payload) == ""
+        assert resolve_pr_target_branch({"payload": payload}) == ""

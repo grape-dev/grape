@@ -22,7 +22,7 @@
     ],
     "env_hook": "codearts_probe_env"
   },
-  "model_config_path": "~/.codeartsdoer/codearts_cli.json",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {

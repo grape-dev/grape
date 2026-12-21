@@ -21,6 +21,9 @@ from src.domains.runtime.engine.agent import _materialize_worker_skill
 from src.domains.runtime.pipeline.event_pipeline import _materialize_direct_workdir
 
 CARD = "# grape CLI 命令全集（coding）\n\ngrape tasks complete --json '{}'\n"
+POINTER_HEAD = "grape CLI 命令全集（本职责）"
+POINTER_TAIL = ("涉及平台操作（建 PR / 评论 / 查任务 / 收尾等）时，"
+                "一律用本卡中的 grape 命令执行。")
 
 
 def _assets(tmp_path, with_card=True):
@@ -47,8 +50,10 @@ def test_soul_only_worker_materializes_card_and_pointer(tmp_path, monkeypatch):
     with open(card, encoding="utf-8") as f:
         assert f.read() == CARD
     assert prompt.startswith("BASE")
-    assert prompt.count("grape CLI 命令全集（本职责）") == 1
+    assert prompt.count(POINTER_HEAD) == 1
     assert card in prompt
+    assert "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。" in prompt
+    assert POINTER_TAIL in prompt
     assert env["DEVOPS_SKILLS_DIR"] == skill_dir
 
 
@@ -56,12 +61,13 @@ def test_skill_node_has_no_card_or_pointer(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
     skill_dir = str(tmp_path / ".skills")
     env = {"GRAPE_SOUL_NODE": "1"}
-    files = {"demo": {"SKILL.md": "# demo"}}
+    files = {"demo": {"SKILL.md": "# demo",
+                      "references/grape-cli-reference.md": "# cli"}}
     prompt = _materialize_worker_skill(
         _task(skill="demo", skill_files=json.dumps(files)), env, "BASE", skill_dir)
 
     assert not os.path.isdir(os.path.join(skill_dir, "_cli-reference"))
-    assert "grape CLI 命令全集（本职责）" not in prompt
+    assert POINTER_HEAD not in prompt
 
 
 def test_old_scene_prompt_unchanged(tmp_path, monkeypatch):
@@ -100,7 +106,8 @@ def test_direct_soul_only_materializes_card(tmp_path, monkeypatch):
 
     card = os.path.join(ws, ".skills", "_cli-reference", "cli-reference-coding.md")
     assert os.path.isfile(card)
-    assert prompt.count("grape CLI 命令全集（本职责）") == 1
+    assert prompt.count(POINTER_HEAD) == 1
+    assert POINTER_TAIL in prompt
     assert "{{SKILL_DIR}}" not in prompt
     assert evt[sm.SKILL_CONSISTENCY_KEY]["ok"] is True
     assert evt[sm.SKILL_CONSISTENCY_KEY]["source"] == "unbound"

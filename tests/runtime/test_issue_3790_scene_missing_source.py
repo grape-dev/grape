@@ -229,7 +229,8 @@ class TestEnqueuePersistsSource:
         monkeypatch.setattr(ss, "guard_issue_session_pointer", lambda *a, **kw: "")
         monkeypatch.setattr(evs, "update_event_config", lambda *a, **kw: None)
         monkeypatch.setattr(pb, "build_devops_agent_prompt", lambda *a, **kw: "prompt-3790")
-        monkeypatch.setattr(pb, "resolve_task_server_env", lambda *a, **kw: {})
+        monkeypatch.setattr(pb, "resolve_task_server_env",
+                            lambda *a, **kw: {"GRAPE_SERVER_URL": "http://biz.3790"})
         monkeypatch.setattr("src.api.event_archive.init_event_json", lambda *a, **kw: None)
 
         def _fake_enqueue(**kwargs):

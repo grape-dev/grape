@@ -167,7 +167,7 @@ class TestInjectionSourcesNoLongerUseRepository:
     def test_run_pipeline_uses_resolver_not_owner_fallback(self):
         import inspect
         import src.domains.runtime.pipeline.event_pipeline as ep
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert 'split_owner_repo(evt["repository"])' not in src
         assert "resolve_actor_account(evt, repo_key)" in src
 

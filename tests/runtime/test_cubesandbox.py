@@ -13,7 +13,7 @@
 不依赖真实 CubeSandbox SDK 远程调用——用 Mock 对象验证逻辑分支。
 """
 import pytest
-import os, sys
+import os, sys, subprocess
 from unittest.mock import MagicMock, patch, call
 
 # PR#1507 QA 建议（2026-11-17 原子回归「环境缺 SDK」5 红）：本文件的
@@ -491,7 +491,8 @@ class TestUploadSkill:
         inst._REPO_DIR = "/home/user/repo"
         sdk.commands.run = MagicMock(return_value=MockCommandResult(0, "", ""))
         inst.upload_skill("https://obs.test/skill.zip")
-        assert inst._SKILL_DIR == "/home/user/repo/.skills"
+        # Issue #5452：skill 物化到 repo 外资产目录
+        assert inst._SKILL_DIR == "/home/user/.grape-assets/skills"
         # 验证命令含 curl + unzip
         run_cmd_str = sdk.commands.run.call_args.args[0]
         assert "curl" in run_cmd_str
@@ -519,7 +520,7 @@ class TestWorkspaceDirs:
     """建箱期不再 clone：工作目录路径状态由 _ensure_workspace_dirs 保证。"""
 
     def test_configure_repo_ensures_dirs_no_clone(self):
-        """configure_repo 不 clone，只建目录并设置 _REPO_DIR/_SKILL_DIR。"""
+        """configure_repo 不 clone，只建 repo + repo 外资产目录并设置路径属性。"""
         inst = make_instance()
         sdk = attach_mock_sandbox(inst)
         sdk.commands.run = MagicMock(return_value=MockCommandResult(0, "", ""))
@@ -529,10 +530,15 @@ class TestWorkspaceDirs:
             work_branch="main",
         )
         assert inst._REPO_DIR == "/home/user/repo"
-        assert inst._SKILL_DIR == "/home/user/repo/.skills"
+        # Issue #5452：资产迁出 repo 根
+        assert inst._SKILL_DIR == "/home/user/.grape-assets/skills"
+        assert inst.asset_dir == "/home/user/.grape-assets"
+        assert inst.project_info_dir == "/home/user/.grape-assets/project-info"
+        assert inst.knowledge_dir == "/home/user/.grape-assets/knowledge"
         cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
         # 只建目录，不 clone、不写 askpass、不 git config
-        assert any("mkdir -p /home/user/repo/.skills" in c for c in cmd_strs)
+        assert any("/home/user/.grape-assets/skills" in c for c in cmd_strs)
+        assert not any("/home/user/repo/.skills" in c for c in cmd_strs)
         assert not any("git clone" in c for c in cmd_strs)
         assert not any("askpass" in c.lower() for c in cmd_strs)
 
@@ -602,10 +608,10 @@ class TestCubeSandboxInstanceProperties:
         assert inst.skill_dir == ""
 
     def test_skill_dir_after_upload(self):
-        """upload_skill 后 skill_dir 返回路径。"""
+        """upload_skill 后 skill_dir 返回 repo 外资产路径。"""
         inst = make_instance()
-        inst._SKILL_DIR = "/home/user/repo/.skills"
-        assert inst.skill_dir == "/home/user/repo/.skills"
+        inst._SKILL_DIR = "/home/user/.grape-assets/skills"
+        assert inst.skill_dir == "/home/user/.grape-assets/skills"
 
     def test_cleanup_closes_sdk_connection(self):
         """cleanup 调 sandbox.close() 并清空 _sandbox。"""
@@ -706,3 +712,230 @@ class TestCubeSandboxProvider:
         result = provider.kill_sandbox("sb-stopped")
         assert result is True
         assert mock_sdk._killed is False  # 已停止不再 kill
+
+
+# ============================================================
+# Issue #5452：幂等 repo ensure + 资产路径解耦
+# ============================================================
+
+class TestEnsureRepo:
+    """ensure_repo：未克隆→空目录可 clone；已克隆→复用并校验分支；幂等。"""
+
+    def _inst(self, cloned: bool, branch_out: str = "main", *,
+              checkout_ec: int = 0, prepare_ec: int = 0):
+        inst = make_instance()
+        sdk = attach_mock_sandbox(inst)
+        inst._repo_url = "https://git.test/repo.git"
+        inst._bot_token = "bot-token"
+        inst._work_branch = "main"
+        state = {"cloned": cloned}
+
+        def _run(cmd, **kwargs):
+            cmd = str(cmd)
+            if "test -d /home/user/repo/.git" in cmd:
+                return MockCommandResult(0, "yes" if state["cloned"] else "no")
+            if "rev-parse --abbrev-ref HEAD" in cmd:
+                return MockCommandResult(0, branch_out)
+            if "git clone" in cmd:
+                state["cloned"] = True
+                return MockCommandResult(0, "")
+            if "checkout" in cmd or "switch" in cmd:
+                return MockCommandResult(checkout_ec, "")
+            if "migrating" in cmd:  # 遗留资产迁移脚本
+                return MockCommandResult(prepare_ec, "" if prepare_ec == 0 else "mv failed")
+            return MockCommandResult(0, "")
+
+        sdk.commands.run = MagicMock(side_effect=_run)
+        return inst, sdk
+
+    def test_ensure_repo_not_cloned_returns_empty_ready(self):
+        inst, sdk = self._inst(cloned=False)
+        assert inst.ensure_repo() is True
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        # 保证空目录可 clone：创建 repo + 迁移遗留平台资产，但默认不主动 clone
+        assert any("mkdir -p" in c for c in cmd_strs)
+        assert any('_src="$_repo_dir/$_old"' in c for c in cmd_strs)
+        assert not any("git clone" in c for c in cmd_strs)
+
+    def test_ensure_repo_cloned_reuses_and_checks_branch(self):
+        inst, sdk = self._inst(cloned=True, branch_out="feature-x")
+        assert inst.ensure_repo() is True
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        assert any("rev-parse --abbrev-ref HEAD" in c for c in cmd_strs)
+        assert any("git -C /home/user/repo checkout main" in c for c in cmd_strs)
+        # 已克隆不迁移、不 clone
+        assert not any("git clone" in c for c in cmd_strs)
+        assert not any("mv /home/user/repo/" in c for c in cmd_strs)
+
+    def test_ensure_repo_cloned_same_branch_no_checkout(self):
+        inst, sdk = self._inst(cloned=True, branch_out="main")
+        assert inst.ensure_repo() is True
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        assert not any("checkout" in c for c in cmd_strs)
+
+    def test_ensure_repo_clone_true_invokes_git_clone(self):
+        inst, sdk = self._inst(cloned=False)
+        assert inst.ensure_repo(clone=True) is True
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        assert any("git clone" in c for c in cmd_strs)
+        assert any("askpass" in c.lower() for c in cmd_strs)
+
+    def test_ensure_repo_idempotent_no_reclone(self):
+        inst, sdk = self._inst(cloned=False)
+        inst.ensure_repo()
+        calls_after_first = sdk.commands.run.call_count
+        inst.ensure_repo()
+        # 第二次调用幂等：不再重复 mkdir（资产属性已就绪），也不主动 clone
+        assert sdk.commands.run.call_count - calls_after_first == 2  # probe + prepare
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        assert not any("git clone" in c for c in cmd_strs)
+
+    def test_ensure_repo_no_sandbox_false(self):
+        inst = make_instance()
+        assert inst.ensure_repo() is False
+
+    def test_post_create_hook_readies_asset_dirs_before_materialize(self):
+        """复审 F1：建箱钩子即完成 ensure，物化（早于 configure_repo）拿到资产目录。"""
+        inst, sdk = self._inst(cloned=False)
+        inst._post_create_hook()
+        assert inst.asset_dir == "/home/user/.grape-assets"
+        assert inst.skill_dir == "/home/user/.grape-assets/skills"
+        assert inst.project_info_dir == "/home/user/.grape-assets/project-info"
+        assert inst.knowledge_dir == "/home/user/.grape-assets/knowledge"
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        assert any("migrating" in c for c in cmd_strs)
+
+    def test_post_create_hook_ensure_failure_ends_in_killed_state(self):
+        """钩子失败收尾走 kill()：_killed 置位 + 上报 killed + 账本结案。
+
+        只调 `_do_kill()` 时箱已死、状态行却停在 creating，服务端只能等租约收割。
+        """
+        states = []
+        inst, sdk = self._inst(cloned=True, branch_out="feature-x", checkout_ec=1)
+        inst._state_reporter = lambda **kw: states.append(kw.get("state"))
+        with pytest.raises(RuntimeError, match="repo ensure failed"):
+            inst._post_create_hook()
+        assert inst._killed is True
+        assert sdk._killed is True
+        assert "killed" in states
+
+    def test_probe_box_hook_skips_repo_ensure(self):
+        """探针箱只验模板、不消费 repo：钩子不跑 ensure，失败不会记成模板无引擎。"""
+        inst, sdk = self._inst(cloned=False)
+        inst._purpose = "probe"
+        inst._post_create_hook()
+        assert sdk.commands.run.call_count == 0
+        assert inst._killed is False
+
+    def test_connect_hook_dir_failure_does_not_kill(self):
+        """接管路径：目录就绪失败只留痕，不 kill 别处的箱、不跑遗留迁移。"""
+        inst, sdk = self._inst(cloned=False)
+        sdk.commands.run = MagicMock(return_value=MockCommandResult(1, "mkdir: denied"))
+        inst._post_connect_hook()
+        assert inst._killed is False
+        assert sdk._killed is False
+        cmd_strs = [str(c.args[0]) for c in sdk.commands.run.call_args_list]
+        assert not any("migrating" in c for c in cmd_strs)
+
+    # ---- 复审 F1：失败判定必须传染到调用面（不是只 warning）----
+
+    def test_ensure_repo_branch_switch_failure_returns_false(self):
+        """已克隆但工作分支切换失败：ensure_repo 必须 False，而非返回 True。"""
+        inst, sdk = self._inst(cloned=True, branch_out="feature-x", checkout_ec=1)
+        assert inst.ensure_repo() is False
+
+    def test_configure_repo_raises_when_ensure_repo_fails(self):
+        """唯一生产调用面 configure_repo 必须显式失败（异常），不得静默继续。"""
+        inst, sdk = self._inst(cloned=True, branch_out="feature-x", checkout_ec=1)
+        with pytest.raises(RuntimeError, match="repo ensure failed"):
+            inst.configure_repo(
+                repo_url="", bot_token="", work_branch="main",
+            )
+
+    # ---- 复审 F3：遗留资产迁移非原子 + 返回码未校验 ----
+
+    def test_ensure_repo_migration_failure_returns_false(self):
+        """run_cmd 非 0（迁移失败）时 ensure_repo 返回 False。"""
+        inst, sdk = self._inst(cloned=False, prepare_ec=1)
+        assert inst.ensure_repo() is False
+
+    def test_migration_script_is_atomic_with_rollback(self):
+        """迁移脚本：搬临时目录 → 移除空 dst → 就位，失败回滚原位，并以退出码汇报。"""
+        inst, sdk = self._inst(cloned=False)
+        inst.ensure_repo()
+        scripts = [str(c.args[0]) for c in sdk.commands.run.call_args_list
+                   if "migrating" in str(c.args[0])]
+        assert len(scripts) == 1
+        script = scripts[0]
+        # 先搬到临时目录，再就位（不再「先删后搬」）
+        assert '_tmp="${_dst}.migrating.$$"' in script
+        assert 'if ! mv "$_src" "$_tmp"; then' in script
+        # dst 由建箱钩子预建：就位前必须 rmdir 空 dst，否则 tmp 会嵌套进 dst
+        assert 'rmdir "$_dst"' in script
+        assert 'if ! mv "$_tmp" "$_dst"; then' in script
+        # 迁移后断言 SKILL.md 落点，失败回滚
+        assert 'SKILL.md' in script
+        assert 'mv "$_tmp" "$_src"' in script
+        assert "exit $_rc" in script
+        assert "mkdir -p" in script and "|| exit 1" in script
+
+    # ---- 复审 F1：真实 bash 执行迁移脚本（行为级，不只字符串匹配）----
+
+    def _real_migration_script(self, tmp_path):
+        """取出生产迁移脚本并把绝对路径替换到临时目录，预建建箱钩子目录。"""
+        inst, sdk = self._inst(cloned=False)
+        inst._prepare_empty_repo_dir()
+        scripts = [str(c.args[0]) for c in sdk.commands.run.call_args_list
+                   if "migrating" in str(c.args[0])]
+        assert len(scripts) == 1
+        repo = str(tmp_path / "repo")
+        assets = str(tmp_path / "assets")
+        script = scripts[0].replace("/home/user/repo", repo)
+        script = script.replace("/home/user/.grape-assets", assets)
+        for path in (
+            repo,
+            os.path.join(assets, "skills"),
+            os.path.join(assets, "project-info"),
+            os.path.join(assets, "knowledge"),
+        ):
+            os.makedirs(path, exist_ok=True)
+        return script, repo, assets
+
+    def _seed_legacy_skill(self, repo):
+        skill_dir = os.path.join(repo, ".skills", "demo")
+        os.makedirs(skill_dir, exist_ok=True)
+        with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("# demo\n")
+
+    def test_migration_real_script_lands_skill_without_nesting(self, tmp_path):
+        """真实执行：skills/demo/SKILL.md 必须落在目标目录，不得嵌套 migrating 目录。"""
+        script, repo, assets = self._real_migration_script(tmp_path)
+        self._seed_legacy_skill(repo)
+
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+        assert proc.returncode == 0, proc.stderr
+        landed = os.path.join(assets, "skills", "demo", "SKILL.md")
+        assert os.path.isfile(landed)
+        assert not os.path.exists(os.path.join(repo, ".skills"))
+        for root, dirs, _files in os.walk(assets):
+            assert not any(".migrating." in d for d in dirs), (root, dirs)
+
+    def test_migration_real_script_rolls_back_when_install_fails(self, tmp_path):
+        """就位失败必须回滚遗留资产到 repo 原位，进程退出非 0。"""
+        script, repo, assets = self._real_migration_script(tmp_path)
+        self._seed_legacy_skill(repo)
+        # 人为让「临时目录 → 目标目录」的 mv 失败（保持第一段 mv 与回滚逻辑不变）
+        forced = script.replace(
+            'if ! mv "$_tmp" "$_dst"; then',
+            'if ! false; then',
+            1,
+        )
+        assert forced != script
+
+        proc = subprocess.run(["bash", "-c", forced], capture_output=True, text=True)
+
+        assert proc.returncode != 0
+        assert os.path.isfile(os.path.join(repo, ".skills", "demo", "SKILL.md"))
+        for root, dirs, _files in os.walk(assets):
+            assert not any(".migrating." in d for d in dirs), (root, dirs)

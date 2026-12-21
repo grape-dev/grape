@@ -42,6 +42,18 @@ _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 #: Issue #4449：云沙箱建箱失败指标窗口（与种子规则 sandbox_setup_failed 的 window_sec 一致）；
 #: 阈值默认 2 次（同窗口同仓库），可由 `obs_alert_rules.threshold` 调整。
 SANDBOX_SETUP_WINDOW_SEC = 300
+#: Issue #4471：等待段告警阈值**不写死**——求值时经 ``runtime.public.waiting_claim_thresholds``
+#: 读 sweeper 同源 env（WAITING_CLAIM_TIMEOUT_SECONDS / WAITING_CLAIM_NO_SESSION_TIMEOUT_SECONDS），
+#: 避免「sweeper 阈值调低已发信号、告警仍按 900/600 不响」的口径分叉（默认值见 waiting_claim）。
+
+#: Issue #6809：db_lock 长持有 × 网关 5xx 联合事故规则名（kind='joint'，专用段求值）
+JOINT_RULE_NAME = "db_lock_5xx_joint"
+#: 事故台账表（去重键唯一）：同窗口同上游的事故只建一条，二次命中累计 replay_count
+JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
+#: 同事故族（同上游）的覆盖 issue 回查窗口：与 6h 兜底回扫同口径
+JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
+#: 兜底扫描的节拍（小时桶键 → 上次扫描时刻，跨轮持久于进程内）
+_joint_fallback_last_hour: str = ""
 
 SEED_RULES: List[Dict[str, Any]] = [
     {
@@ -129,6 +141,18 @@ SEED_RULES: List[Dict[str, Any]] = [
         "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 600,
         "severity": "warning", "seed_source": "GrapeTaskQueueBacklog",
         "description": "排队任务超过 10 个且持续 10 分钟",
+    },
+    # Issue #4471：等待段超时盲区——「已派发未认领 >900s」/「已认领未建会话 >600s」。
+    # 与 task_queue_backlog（只看排队数量）区分：本规则只看**单任务等待时长**，
+    # 因此 1 个任务卡住 66 分钟也会告警；只告警不判死，时间线见 /api/obs/queue-triage。
+    {
+        "name": "task_waiting_claim", "kind": "metric", "level": "user",
+        "metric": "task_waiting_claim",
+        "comparator": "gt", "threshold": 0, "window_sec": 600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeTaskWaitingClaim",
+        "description": "有任务派发后超过等待阈值（默认 900s，WAITING_CLAIM_TIMEOUT_SECONDS 可调）"
+                       "仍未被引擎认领，或认领后超过无会话阈值（默认 600s）未建立执行会话"
+                       "（排队/认领段超时盲区，Issue #4471；串行占槽不告警）",
     },
     {
         "name": "all_runtimes_offline", "kind": "metric", "level": "platform",
@@ -264,6 +288,35 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "且没有被原会话续跑兜底自愈（已自愈不计入）；持续升高说明续跑"
                        "不可用/被跳过或补派失败，需人工核查",
     },
+    # Issue #6742：GSB 非幂等写读相位超时 → 写结果不可判定，窗口累积即告警。
+    # 与 remote_timeout 区分：后者只说明没读到响应，本指标说明请求可能已落库。
+    {
+        "name": "gsb_write_ambiguous_repeat", "kind": "metric", "level": "platform",
+        "metric": "gsb_write_ambiguous",
+        "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeGsbWriteAmbiguous",
+        "description": "10 分钟窗口内 GSB 写歧义（非幂等写读超时）超过 10 次"
+                       "（写结果不可判定，需回读目标表对账/补偿）",
+    },
+    # Issue #6742：写歧义横跨 ≥2 实例 = 跨实例 brownout，与单实例劣化分开告警。
+    {
+        "name": "gsb_write_ambiguous_brownout", "kind": "metric", "level": "platform",
+        "metric": "gsb_write_ambiguous_instances",
+        "comparator": "gt", "threshold": 1, "window_sec": 600, "for_sec": 300,
+        "severity": "important", "seed_source": "GrapeGsbWriteAmbiguousBrownout",
+        "description": "写歧义发生在 ≥2 个 GSB 实例（跨实例 brownout，非单实例劣化）",
+    },
+    # Issue #6809：db_lock 长持有 × 网关 5xx 联合事故告警。kind='joint' 不走通用
+    # 指标求值（AND 条件跨两个指标源），由 evaluate_joint_incident 专用段求值；
+    # 去重键 = 10min 窗口桶 + 首个命中上游，同桶二次命中只累计不新建。
+    {
+        "name": JOINT_RULE_NAME, "kind": "joint", "level": "platform",
+        "metric": "db_lock_5xx_joint",
+        "comparator": "gt", "threshold": 0, "window_sec": 600, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeDbLock5xxJoint",
+        "description": "10 分钟窗口内网关 5xx 超 1,000 条且 db_lock 长持有（≥120s）采样 ≥3 次"
+                       "（联合事故：全局锁长持有把多上游一起拖成 5xx，需按事故建档处理）",
+    },
 ]
 
 #: Issue #7026 之前的 completed_no_handoff 默认描述。只用于识别还没刷新的存量行：
@@ -375,6 +428,41 @@ def _serial_pr_detail_text(repo_m: Dict[str, Dict], repo_key: str) -> str:
             f"reason={it.get('reason') or '?'} age={it.get('age_hours') or 0}h")
     more = f" 等 {len(items)} 条" if len(items) > 10 else ""
     return "阻塞明细: " + "; ".join(parts) + more
+
+
+def pr_family_alert_rows(rows: List[Dict[str, Any]], age_threshold_hours: float,
+                         promotion_threshold_hours: float) -> List[Dict[str, Any]]:
+    """Issue #6727：错误族巡检的告警分类（纯函数，不落库、不发通知）。
+
+    规则：被父 PR 阻塞的子 PR 不独立告警；父（晋升）PR 聚合一条升级告警（超阈值
+    或带阻塞码即报）；无父关系（base 分支没有在途出口 PR）的在途 PR 回退逐 PR 告警
+    （需超年龄阈值且带非年龄阻塞码）。
+    """
+    from src.domains.insight.observability import pr_family as _pf
+    alerts: List[Dict[str, Any]] = []
+    rows = list(rows or [])
+    for r in rows:
+        codes = list(r.get("blocking_codes") or [])
+        non_age = [c for c in codes if c != _pf.BLOCK_AGE]
+        age = float(r.get("age") or 0.0)
+        if r.get("parent_pr"):
+            continue                     # 阻塞于父 PR：不独立告警
+        base = {
+            "repo_key": r.get("repo_key") or "", "pr": int(r.get("pr") or 0),
+            "issue": r.get("issue") or "", "base": r.get("base") or "",
+            "head": r.get("head") or "", "age": r.get("age"),
+            "blocking_codes": codes, "needs_action_by": r.get("needs_action_by") or "",
+        }
+        if r.get("is_parent"):
+            if age > float(promotion_threshold_hours) or non_age:
+                blocked = sorted(int(x.get("pr") or 0) for x in rows
+                                  if x.get("parent_pr") == r.get("pr")
+                                  and x.get("repo_key") == r.get("repo_key"))
+                alerts.append({**base, "kind": "escalate", "blocked_children": blocked})
+        elif age > float(age_threshold_hours) and non_age:
+            alerts.append({**base, "kind": "pr_blocked"})
+    alerts.sort(key=lambda a: (-float(a.get("age") or 0.0), a["pr"], a["repo_key"]))
+    return alerts
 
 
 # ---------------------------------------------------------------- 工具
@@ -608,126 +696,149 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
 
     out: Dict[str, Dict[str, float]] = {}
     try:
-        with db_lock:
-            c = db.cursor()
-            # ① 在跑/排队：卡住数（dispatched/running 且 started_at 早于阈值）+ 排队数
-            for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(stuck_bound):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                _row(m)
-                m["task_queued"] += float(queued or 0)
-                m["task_stuck"] += float(stuck or 0)
-            # ② 终态任务按仓库×状态计数，带**时间下界**（失败率窗口）——聚合在 SQL 侧做
-            for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                cnt = float(n or 0)
-                m["_done"] += cnt
-                if (status or "").lower() != "completed":
-                    m["_bad"] += cnt
-            # ②b Issue #516 M3：超时失败计数（worker 超时 kill 上报的
-            # "timed out after" 签名，PR #722 起常量集中在 task_timeout.py），
-            # 按仓库聚合供 task_timeout 告警规则消费
-            for repo_key, n in _rt_alerts.alerts_task_timeout(fail_cutoff, _TIMEOUT_FAIL_SIGNATURE):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                m["task_timeout"] = m.get("task_timeout", 0.0) + float(n or 0)
-            # ②c Issue #3822 轨 C：模型配置故障（同一 task 24h 内 Model not found ≥2 次已升级）
-            # 按仓库聚合。窗口独立于 5 分钟失败率窗口（24h），与 task_timeout 同口径查询
-            # （status='failed' + completed_at 下界 + 签名 LIKE），不新增扫描形态。
-            for repo_key, n in _rt_alerts.alerts_task_model_config_alert(model_config_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
-            # ②e Issue #5484：完成时点缺交接（errors 的 HANDOFF_MISSING 条目），
-            # 按仓库、1h 窗口聚合；仓库维度按 2h 存在期保留，完成滑出窗口后计数为 0
-            # → 求值器走 resolved 分支（与 #3750 PRESENCE 同型）。独立 try/except：
-            # 旧库/查询失败只丢这一项。
-            try:
-                for repo_key, n in _rt_alerts.alerts_completed_no_handoff_split(
-                        _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_WINDOW_SEC)),
-                        _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_PRESENCE_SEC))):
+        # 每项指标各自取锁（public 原语内部 read_cursor_for / cursor_for），不再把整轮扫描
+        # 罩在同一个临界区里：一轮告警求值横跨多条聚合查询，整段持锁期间同进程的 HTTP
+        # 读请求（/internal/*）全部排在它后面。
+        # ① 在跑/排队：卡住数（dispatched/running 且 started_at 早于阈值）+ 排队数
+        for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(stuck_bound):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            _row(m)
+            m["task_queued"] += float(queued or 0)
+            m["task_stuck"] += float(stuck or 0)
+        # ①b Issue #4471：等待段盲区——已派发未认领 / 已认领未建会话。
+        # 阈值取 sweeper 同源 env（``waiting_claim_thresholds``，不写死 900/600）；
+        # 聚合本身复用 queue_baseline_epoch + 串行占槽豁免，与 sweeper 同一判据。
+        # 独立 try/except：旧库缺列或查询失败只丢这一项指标，不连带其它指标变空。
+        try:
+            # Issue #4471 复审 F4：WAITING_CLAIM_SWEEP=0 时扫描全停，告警聚合
+            # 也必须停（honor 同一开关），否则「停用扫描」仍会继续按阈值计数告警。
+            from src.domains.runtime.engine.waiting_claim import sweep_enabled
+            if sweep_enabled():
+                _wc_wait, _wc_no_session = _rt_alerts.waiting_claim_thresholds()
+                for repo_key, n in _rt_alerts.alerts_task_waiting_claim(
+                        _iso(now - timedelta(seconds=_wc_wait)),
+                        _iso(now - timedelta(seconds=_wc_no_session))):
                     m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
                                                   "_done": 0.0, "_bad": 0.0,
                                                   "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                                   "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
-            except Exception as cz:  # noqa: BLE001 - 单项指标失败不得连带其它指标
-                log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
-            # ②d Issue #3750：webhook 验签拒绝（近 60s 按仓库计数）——按仓库维度记账，
-            # 全局计数会被正常 webhook 流量稀释导致漏报。**独立 try/except**：旧库未建表
-            # 或查询失败只丢这一项指标，绝不能连带其它七项指标一起变空。
-            #
-            # 维度存在期（PRESENCE）比统计窗口长：本求值器只遍历「本轮有指标的仓库」，
-            # 若拒绝一到 0 就把仓库从维度集合里摘掉，已 firing 的事件永远等不到 resolved
-            # ——「把旧 secret 的 hook 删掉」这个修好动作反而看不到恢复。故按 15 分钟存在期
-            # 保留维度、指标值取 60s 计数（0 = 已恢复 → 正常走 resolved 分支）。
-            try:
-                from src.domains.insight.observability import webhook_rejects as _wr
-                # 一次条件聚合同时回答「哪些仓库仍在存在期内」与「各窗口内计数」：
-                # 原实现对 15 分钟/60 秒窗口各发一条全表范围扫描，两遍读同一批行。
-                # 结果里的每个 key 都处于存在期内，value=0 即「已恢复」→ 走 resolved 分支。
-                _split = _wr.count_recent_split(c, WEBHOOK_REJECT_WINDOW_SEC,
+                    m["task_waiting_claim"] = (m.get("task_waiting_claim", 0.0)
+                                               + float(n or 0))
+        except Exception as _e:
+            log.warning(f"obs waiting-claim metric skipped: {_e}")
+        # ② 终态任务按仓库×状态计数，带**时间下界**（失败率窗口）——聚合在 SQL 侧做
+        for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            cnt = float(n or 0)
+            m["_done"] += cnt
+            if (status or "").lower() != "completed":
+                m["_bad"] += cnt
+        # ②b Issue #516 M3：超时失败计数（worker 超时 kill 上报的
+        # "timed out after" 签名，PR #722 起常量集中在 task_timeout.py），
+        # 按仓库聚合供 task_timeout 告警规则消费
+        for repo_key, n in _rt_alerts.alerts_task_timeout(fail_cutoff, _TIMEOUT_FAIL_SIGNATURE):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m["task_timeout"] = m.get("task_timeout", 0.0) + float(n or 0)
+        # ②c Issue #3822 轨 C：模型配置故障（同一 task 24h 内 Model not found ≥2 次已升级）
+        # 按仓库聚合。窗口独立于 5 分钟失败率窗口（24h），与 task_timeout 同口径查询
+        # （status='failed' + completed_at 下界 + 签名 LIKE），不新增扫描形态。
+        for repo_key, n in _rt_alerts.alerts_task_model_config_alert(model_config_cutoff):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
+        # ②e Issue #5484：完成时点缺交接（errors 的 HANDOFF_MISSING 条目），
+        # 按仓库、1h 窗口聚合；仓库维度按 2h 存在期保留，完成滑出窗口后计数为 0
+        # → 求值器走 resolved 分支（与 #3750 PRESENCE 同型）。独立 try/except：
+        # 旧库/查询失败只丢这一项。
+        try:
+            for repo_key, n in _rt_alerts.alerts_completed_no_handoff_split(
+                    _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_WINDOW_SEC)),
+                    _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_PRESENCE_SEC))):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
+        except Exception as cz:  # noqa: BLE001 - 单项指标失败不得连带其它指标
+            log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
+        # ②d Issue #3750：webhook 验签拒绝（近 60s 按仓库计数）——按仓库维度记账，
+        # 全局计数会被正常 webhook 流量稀释导致漏报。**独立 try/except**：旧库未建表
+        # 或查询失败只丢这一项指标，绝不能连带其它七项指标一起变空。
+        #
+        # 维度存在期（PRESENCE）比统计窗口长：本求值器只遍历「本轮有指标的仓库」，
+        # 若拒绝一到 0 就把仓库从维度集合里摘掉，已 firing 的事件永远等不到 resolved
+        # ——「把旧 secret 的 hook 删掉」这个修好动作反而看不到恢复。故按 15 分钟存在期
+        # 保留维度、指标值取 60s 计数（0 = 已恢复 → 正常走 resolved 分支）。
+        try:
+            from src.domains.insight.observability import webhook_rejects as _wr
+            # 一次条件聚合同时回答「哪些仓库仍在存在期内」与「各窗口内计数」：
+            # 原实现对 15 分钟/60 秒窗口各发一条全表范围扫描，两遍读同一批行。
+            # 结果里的每个 key 都处于存在期内，value=0 即「已恢复」→ 走 resolved 分支。
+            with db_lock:
+                _split = _wr.count_recent_split(db.cursor(), WEBHOOK_REJECT_WINDOW_SEC,
                                                 WEBHOOK_REJECT_PRESENCE_SEC)
-                for repo_key, _n in _split.items():
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["webhook_token_mismatch"] = float(_n or 0)
-            except Exception as _e:
-                log.warning(f"obs webhook reject metrics skipped: {_e}")
-            # ②f Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
-            # 仓库维度取和）。errors 累计条目由 sandbox_setup_retry 写；独立 try/except，
-            # 查询失败只丢这两项指标，不连带其它指标变空。
-            try:
-                _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
-                for (repo_key, _reason, _provider, _failed, _retry, _exh) in \
-                        _rt_alerts.alerts_sandbox_setup_metrics(_sb_cutoff):
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["sandbox_setup_failed"] = m.get("sandbox_setup_failed", 0.0) + float(_failed or 0)
-                    m["sandbox_setup_retry_total"] = (m.get("sandbox_setup_retry_total", 0.0)
-                                                      + float(_retry or 0))
-                    m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
-                                                          + float(_exh or 0))
-            except Exception as _e:
-                log.warning(f"obs sandbox setup metrics skipped: {_e}")
-            # ②f Issue #4888：沙箱平台限流/资源不足回队（非引擎失败），按仓库取和。
-            try:
-                _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
-                for (repo_key, _reason, _provider, _rq, _thr, _res) in \
-                        _rt_alerts.alerts_sandbox_resource_metrics(_sr_cutoff):
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                    m["sandbox_resource_requeued"] = (
-                        m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
-            except Exception as _e:
-                log.warning(f"obs sandbox resource metrics skipped: {_e}")
-            # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
-            for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
+            for repo_key, _n in _split.items():
                 m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
                                               "_done": 0.0, "_bad": 0.0,
                                               "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                               "_mut1_tot": 0.0, "_mut1_bad": 0.0})
-                bad = (status or "").lower() != "completed"
-                m["_mut0_tot"] += float(n0 or 0)
-                m["_mut1_tot"] += float(n1 or 0)
-                if bad:
-                    m["_mut0_bad"] += float(n0 or 0)
-                    m["_mut1_bad"] += float(n1 or 0)
+                m["webhook_token_mismatch"] = float(_n or 0)
+        except Exception as _e:
+            log.warning(f"obs webhook reject metrics skipped: {_e}")
+        # ②f Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
+        # 仓库维度取和）。errors 累计条目由 sandbox_setup_retry 写；独立 try/except，
+        # 查询失败只丢这两项指标，不连带其它指标变空。
+        try:
+            _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+            for (repo_key, _reason, _provider, _failed, _retry, _exh) in \
+                    _rt_alerts.alerts_sandbox_setup_metrics(_sb_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["sandbox_setup_failed"] = m.get("sandbox_setup_failed", 0.0) + float(_failed or 0)
+                m["sandbox_setup_retry_total"] = (m.get("sandbox_setup_retry_total", 0.0)
+                                                  + float(_retry or 0))
+                m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
+                                                      + float(_exh or 0))
+        except Exception as _e:
+            log.warning(f"obs sandbox setup metrics skipped: {_e}")
+        # ②f Issue #4888：沙箱平台限流/资源不足回队（非引擎失败），按仓库取和。
+        try:
+            _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+            for (repo_key, _reason, _provider, _rq, _thr, _res) in \
+                    _rt_alerts.alerts_sandbox_resource_metrics(_sr_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["sandbox_resource_requeued"] = (
+                    m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
+        except Exception as _e:
+            log.warning(f"obs sandbox resource metrics skipped: {_e}")
+        # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
+        for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
+            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                          "_done": 0.0, "_bad": 0.0,
+                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            bad = (status or "").lower() != "completed"
+            m["_mut0_tot"] += float(n0 or 0)
+            m["_mut1_tot"] += float(n1 or 0)
+            if bad:
+                m["_mut0_bad"] += float(n0 or 0)
+                m["_mut1_bad"] += float(n1 or 0)
     except Exception as e:
         log.warning(f"obs repo metrics failed: {e}")
     # Issue #6274 问题 3：coding 同段在途 PR 阻塞指标。独立于 insight db_lock 段
@@ -911,6 +1022,17 @@ def _platform_metrics() -> Dict[str, float]:
             vals["agent_tasks_mb"] = round((pc or 0) * (ps or 0) / 1024 / 1024, 2)
     except Exception as e:
         log.warning(f"obs platform agent_tasks metrics failed: {e}")
+
+    # Issue #6742：GSB 写歧义（非幂等写读相位超时、结果不可判定）。
+    # GSB 客户端与告警同进程时可直接读数；跨进程部署下该值为 0（已知局限，见
+    # docs/issue-6742/plan.md），不虚构计数。
+    try:
+        from src.kernel.gsb import metrics as _gsb_metrics
+        snapshot = _gsb_metrics.write_ambiguous_snapshot()
+        vals["gsb_write_ambiguous"] = float(snapshot.get("total") or 0)
+        vals["gsb_write_ambiguous_instances"] = float(snapshot.get("instances") or 0)
+    except Exception as e:
+        log.debug(f"obs platform gsb write ambiguity metrics skipped: {e}")
 
     return vals
 
@@ -1170,8 +1292,347 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
+# ---------------------------------------------------------------- 联合事故段（Issue #6809）
+
+def _joint_rule_row() -> Optional[Dict[str, Any]]:
+    """联合规则的启用行（未 seed / 被停用 → None，本段整体跳过）。"""
+    try:
+        for r in list_rules():
+            if r.get("name") == JOINT_RULE_NAME and int(r.get("enabled") or 0) == 1:
+                return r
+    except Exception as e:
+        log.warning(f"obs joint rule load failed: {e}")
+    return None
+
+
+#: 采样 sink 是否已装（看门狗 → metric_rollup 进程内累加器）
+_joint_sink_installed: bool = False
+
+
+def _flush_joint_windows() -> int:
+    """告警轮驱动：观测本桶 5xx 计数 + 落库已闭合窗口桶（IO 只发生在这里，
+    绝不在看门狗/持锁线程上）。首轮顺带把默认采样 sink 接到看门狗。"""
+    global _joint_sink_installed
+    from src.domains.insight.observability import metric_rollup as _mr
+    if not _joint_sink_installed:
+        try:
+            from src.kernel import db_lock_metrics as _dlm
+            _dlm.register_sample_sink(_mr.record_lock_hold_sample)
+            _joint_sink_installed = True
+        except Exception as e:
+            log.warning(f"obs joint sample sink install failed: {e}")
+    try:
+        total = _mr.http_5xx_totals_now()
+        if total is not None:
+            _mr.observe_http_5xx_total(total)
+        return _mr.flush_closed_windows()
+    except Exception as e:
+        log.warning(f"obs joint windows flush failed: {e}")
+        return 0
+
+
+def _joint_firing_events(c, rule_id: int) -> List[Dict[str, Any]]:
+    c.execute("SELECT id, dim_key, value FROM obs_alert_events WHERE rule_id=? AND status='firing'",
+              (int(rule_id),))
+    return [{"id": int(r[0]), "dim_key": str(r[1] or ""), "value": r[2]} for r in c.fetchall()]
+
+
+def _joint_ledger_row(c, dedup_key: str) -> Optional[Dict[str, Any]]:
+    c.execute(f"SELECT id, replay_count, event_id, linked_issue FROM {JOINT_LEDGER_TABLE}"
+              " WHERE dedup_key=?", (str(dedup_key),))
+    row = c.fetchone()
+    if not row:
+        return None
+    return {"id": row[0], "replay_count": int(row[1] or 0), "event_id": int(row[2] or 0),
+            "linked_issue": str(row[3] or "")}
+
+
+def _covering_issue_link(c, bucket_start: str, first_upstream: str) -> str:
+    """同事故族已登记的「已覆盖该事故的 issue」链接（spec：避免重复建单）。
+
+    族 = 同 first_upstream 且桶起点落在回查窗口内；链接来源是 oncall 建单后的
+    回写（register_incident_issue），后续同族窗口的台账/告警沿用同一链接。
+    无登记返回 ''（不得伪造链接）。
+    """
+    try:
+        dt = _dt(bucket_start)
+        if not dt:
+            return ""
+        cutoff = _iso(dt - timedelta(seconds=JOINT_FAMILY_LOOKBACK_SEC))
+        c.execute(f"SELECT linked_issue FROM {JOINT_LEDGER_TABLE} "
+                  "WHERE first_upstream=? AND linked_issue<>'' AND bucket_start>=? "
+                  "ORDER BY bucket_start DESC LIMIT 1",
+                  (str(first_upstream), cutoff))
+        row = c.fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except Exception as e:
+        log.warning(f"obs joint covering issue lookup failed: {e}")
+        return ""
+
+
+def _joint_detail_text(inputs: Dict[str, Any], dedup: str, link: str) -> str:
+    """联合告警体：本窗口统计 + 台账去重键 + 已覆盖 issue 链接（有登记才附）。"""
+    text = (f"10min 5xx={inputs['http_5xx']}（首个上游 {inputs['first_upstream']}），"
+            f"锁长持有(≥120s) {inputs['lock_over']} 次、p99={inputs['lock_p99']}s；"
+            f"事故台账 {dedup}（同窗口二次命中只累计不新建）")
+    if link:
+        text += f"；已覆盖 issue：{link}"
+    return text
+
+
+def register_incident_issue(dedup_key: str, issue_url: str) -> int:
+    """回写「已覆盖该事故的 issue」链接：oncall 建单后登记到台账。
+
+    命中 dedup_key 的台账行与同族（同上游、回查窗口内）的其它空链接行一并回填，
+    让后续联合告警/兜底建档沿用同一链接（避免重复建单）。返回更新行数。
+    """
+    from src.kernel.owner_db import db_pair
+    url = str(issue_url or "").strip()
+    if not url:
+        return 0
+    n = 0
+    try:
+        db, db_lock = db_pair("insight")
+        with db_lock:
+            c = db.cursor()
+            c.execute(f"SELECT bucket_start, first_upstream FROM {JOINT_LEDGER_TABLE} "
+                      "WHERE dedup_key=?", (str(dedup_key),))
+            row = c.fetchone()
+            if not row:
+                return 0
+            dt = _dt(row[0])
+            cutoff = _iso(dt - timedelta(seconds=JOINT_FAMILY_LOOKBACK_SEC)) if dt else ""
+            c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET linked_issue=?, updated_at=? "
+                      "WHERE linked_issue='' AND (dedup_key=? OR (first_upstream=? "
+                      "AND bucket_start>=?))",
+                      (url, _iso(_now()), str(dedup_key), str(row[1] or ""), cutoff))
+            n = c.rowcount
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs incident issue register failed: {e}")
+        return 0
+    return int(n or 0)
+
+
+def _joint_dim_key(bucket_start: str, first_upstream: str) -> str:
+    return f"joint:{_policy.joint_dedup_key(bucket_start, first_upstream)}"
+
+
+def _joint_bucket_stats(bucket_dt) -> Dict[str, Any]:
+    """一个已闭合 10min 桶的联合判定输入：{http_5xx, lock_over, first_upstream, lock_p99}。
+
+    查询窗口取 [bucket, bucket]（闭区间等值匹配）：桶起点都是 10min 对齐串，
+    按区间查会把相邻桶的行一起卷进来。
+    """
+    from src.domains.insight.observability import metric_rollup as _mr
+    http_rows = _mr.http_5xx_windows(bucket_dt, bucket_dt)
+    lock_rows = _mr.lock_hold_windows(bucket_dt, bucket_dt)
+    http_5xx = sum(int(r.get("cnt") or 0) for r in http_rows)
+    lock_over = sum(int(r.get("holds_over_threshold") or 0) for r in lock_rows)
+    lock_p99 = max((float(r.get("lock_hold_p99") or 0) for r in lock_rows), default=0.0)
+    first_upstream = ""
+    for r in sorted(http_rows, key=lambda x: (-int(x.get("cnt") or 0), x.get("service") or "")):
+        first_upstream = str(r.get("service") or "")
+        break
+    return {"http_5xx": http_5xx, "lock_over": lock_over, "lock_p99": round(lock_p99, 3),
+            "first_upstream": first_upstream}
+
+
+def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """联合事故求值：读最近一个已闭合 10min 窗口桶，AND 判定后按去重键落台账。
+
+    返回 (stats, new_events)。同桶二次命中：台账 replay_count+1、事件只刷新
+    value/last_seen，不新建事件、不新建台账行。窗口桶推进后，旧桶的 firing 事件
+    本轮收口（桶是事实快照，不存在「恢复」语义）。
+    """
+    now = now or _now()
+    stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
+                             "alert_new": 0, "ledger_new": 0, "replay": 0}
+    new_events: List[Dict[str, Any]] = []
+    rule = _joint_rule_row()
+    if not rule:
+        return stats, new_events
+    from src.domains.insight.observability import metric_rollup as _mr
+    from src.kernel.owner_db import db_pair
+    try:
+        db, db_lock = db_pair("insight")
+    except Exception as e:
+        log.warning(f"obs joint evaluate unavailable: {e}")
+        return stats, new_events
+    bucket_dt = _mr.floor_ten_min(now) - timedelta(seconds=_mr.WINDOW_TEN_MIN_SEC)
+    bucket_iso = _mr._iso(bucket_dt)
+    stats["bucket"] = bucket_iso
+    inputs = _joint_bucket_stats(bucket_dt)
+    stats["http_5xx"] = inputs["http_5xx"]
+    stats["lock_over"] = inputs["lock_over"]
+    hit = _policy.joint_incident_hit(inputs["http_5xx"], inputs["lock_over"])
+    stats["hit"] = hit
+    cur_dim = _joint_dim_key(bucket_iso, inputs["first_upstream"]) if hit else ""
+    now_iso = _iso(now)
+    try:
+        with db_lock:
+            c = db.cursor()
+            for ev in _joint_firing_events(c, int(rule["id"])):
+                if hit and ev["dim_key"] == cur_dim:
+                    c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
+                              " WHERE id=?", (float(inputs["http_5xx"]), now_iso, now_iso, ev["id"]))
+                    continue
+                c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
+                          " last_seen_at=?, updated_at=? WHERE id=?",
+                          (now_iso, now_iso, now_iso, ev["id"]))
+            if not hit:
+                db.commit()
+                return stats, new_events
+            dedup = _policy.joint_dedup_key(bucket_iso, inputs["first_upstream"])
+            import uuid as _uuid
+            ledger = _joint_ledger_row(c, dedup)
+            if ledger:
+                if not ledger["linked_issue"]:
+                    _link = _covering_issue_link(c, bucket_iso, inputs["first_upstream"])
+                    if _link:
+                        c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET linked_issue=?,"
+                                  " updated_at=? WHERE id=? AND linked_issue=''",
+                                  (_link, now_iso, ledger["id"]))
+                c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET replay_count=replay_count+1,"
+                          " updated_at=? WHERE id=?", (now_iso, ledger["id"]))
+                stats["replay"] += 1
+                db.commit()
+                return stats, new_events
+            link = _covering_issue_link(c, bucket_iso, inputs["first_upstream"])
+            c.execute(
+                "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
+                " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
+                " last_seen_at) VALUES (?,?,?,?,'firing',?,?,?,?,?,?,?,?)",
+                (int(rule["id"]), JOINT_RULE_NAME, rule.get("level") or "platform",
+                 rule.get("severity") or "critical", "monitor", "db_lock_5xx_joint",
+                 float(inputs["http_5xx"]), float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                 cur_dim, "", now_iso, now_iso))
+            ev_id = c.lastrowid
+            c.execute(
+                f"INSERT INTO {JOINT_LEDGER_TABLE} (id, dedup_key, bucket_start, first_upstream,"
+                " http_5xx, lock_over, lock_p99, event_id, linked_issue, replay_count, source,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,'joint',?,?)",
+                (_uuid.uuid4().hex, dedup, bucket_iso, inputs["first_upstream"],
+                 int(inputs["http_5xx"]), int(inputs["lock_over"]), float(inputs["lock_p99"]),
+                 int(ev_id or 0), link, now_iso, now_iso))
+            db.commit()
+            stats["alert_new"] += 1
+            stats["ledger_new"] += 1
+            if ev_id:
+                new_events.append({
+                    "id": ev_id, "rule_name": JOINT_RULE_NAME, "level": rule.get("level") or "platform",
+                    "severity": rule.get("severity") or "critical", "metric": "db_lock_5xx_joint",
+                    "value": float(inputs["http_5xx"]), "threshold": float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                    "dim_key": cur_dim, "repo_key": "", "metric_name": "db_lock_5xx_joint",
+                    "detail": _joint_detail_text(inputs, dedup, link),
+                    "first_fired_at": now_iso, "silenced_until": "",
+                })
+    except Exception as e:
+        log.warning(f"obs joint evaluate failed: {e}")
+    return stats, new_events
+
+
+def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """6h 兜底回扫：把「5xx 合计 > 1k/10min 且台账无事故记录」的窗口补建档。
+
+    判定按窗口桶跨上游求和（与联合段同口径）：单上游不过千、多上游合计过千同样
+    成事故；同桶只建一条台账，首个上游取桶内计数最大者、仅作标签。规则停用
+    （无启用行）时整段跳过，不建档。同事故（同去重键）台账已存在则跳过建档。
+    """
+    now = now or _now()
+    out: Dict[str, Any] = {"window_start": "", "peak_bucket": "",
+                            "lock_over_total": 0, "hits": 0, "created": 0, "skipped": 0}
+    from src.domains.insight.observability import metric_rollup as _mr
+    out["window_start"] = _mr._iso(now - timedelta(seconds=_mr.FALLBACK_LOOKBACK_SEC))
+    rule = _joint_rule_row()
+    if not rule:
+        return out
+    from src.kernel.owner_db import db_pair
+    try:
+        db, db_lock = db_pair("insight")
+    except Exception as e:
+        log.warning(f"obs joint fallback unavailable: {e}")
+        return out
+    try:
+        with db_lock:
+            c = db.cursor()
+            http_rows = _mr.http_5xx_windows(now - timedelta(seconds=_mr.FALLBACK_LOOKBACK_SEC), now)
+            by_bucket: Dict[str, list] = {}
+            for r in http_rows:
+                by_bucket.setdefault(str(r.get("bucket") or ""), []).append(r)
+            peaks = []
+            for bucket, rows in by_bucket.items():
+                total = sum(int(r.get("cnt") or 0) for r in rows)
+                if total <= _policy.JOINT_HTTP_5XX_THRESHOLD:
+                    continue
+                # 首个上游取桶内计数最大者、并列取上游名升序首行：与联合段同一排序，
+                # 两段才对同一事故算出同一去重键
+                head = min(rows, key=lambda r: (-int(r.get("cnt") or 0), str(r.get("service") or "")))
+                peaks.append({"bucket": bucket, "total": total,
+                              "first_upstream": str(head.get("service") or "")})
+            peaks.sort(key=lambda p: p["bucket"])
+            out["hits"] = len(peaks)
+            if peaks:
+                out["peak_bucket"] = max(peaks, key=lambda p: p["total"])["bucket"]
+            now_iso = _iso(now)
+            import uuid as _uuid
+            for p in peaks:
+                bucket = p["bucket"]
+                service = p["first_upstream"]
+                dedup = _policy.joint_dedup_key(bucket, service)
+                _led = _joint_ledger_row(c, dedup)
+                if _led:
+                    # 同事故已建档：跳过建档；族内覆盖 issue 若后登记仍回填空链接行
+                    if not _led["linked_issue"]:
+                        _link = _covering_issue_link(c, bucket, service)
+                        if _link:
+                            c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET linked_issue=?,"
+                                      " updated_at=? WHERE dedup_key=? AND linked_issue=''",
+                                      (_link, now_iso, dedup))
+                    out["skipped"] += 1
+                    continue
+                link = _covering_issue_link(c, bucket, service)
+                dt = _dt(bucket)
+                lock_rows = _mr.lock_hold_windows(dt, dt) if dt else []
+                lock_over = sum(int(x.get("holds_over_threshold") or 0) for x in lock_rows)
+                lock_p99 = max((float(x.get("lock_hold_p99") or 0) for x in lock_rows), default=0.0)
+                out["lock_over_total"] += lock_over
+                dim = _joint_dim_key(bucket, service)
+                c.execute("SELECT id FROM obs_alert_events WHERE rule_id=? AND dim_key=?"
+                          " AND status='firing' ORDER BY id DESC LIMIT 1",
+                          (int(rule["id"]), dim))
+                row = c.fetchone()
+                ev_id = 0
+                if not row:
+                    c.execute(
+                        "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity,"
+                        " status, source, metric, value, threshold, dim_key, repo_key,"
+                        " first_fired_at, last_seen_at) VALUES (?,?,?,?,'firing','monitor',"
+                        "?,?,?,?,?,?,?)",
+                        (int(rule["id"]), JOINT_RULE_NAME, rule.get("level") or "platform",
+                         rule.get("severity") or "critical", "db_lock_5xx_joint",
+                         float(p["total"]), float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                         dim, "", now_iso, now_iso))
+                    ev_id = int(c.lastrowid or 0)
+                else:
+                    ev_id = int(row[0]) if row else 0
+                c.execute(
+                    f"INSERT OR IGNORE INTO {JOINT_LEDGER_TABLE} (id, dedup_key, bucket_start,"
+                    " first_upstream, http_5xx, lock_over, lock_p99, event_id, linked_issue,"
+                    " replay_count, source, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,0,'fallback',?,?)",
+                    (_uuid.uuid4().hex, dedup, bucket, service, int(p["total"]),
+                     int(lock_over), round(lock_p99, 3), int(ev_id or 0), link, now_iso, now_iso))
+                out["created"] += 1
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs joint fallback failed: {e}")
+    return out
+
+
 def evaluate_rules() -> Dict[str, Any]:
     """求值一轮：返回 {fired, resolved, evaluated, skipped}。由进程内定时器每 30s 调用。"""
+    global _joint_fallback_last_hour
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     now = _now()
@@ -1202,8 +1663,8 @@ def evaluate_rules() -> Dict[str, Any]:
     with db_lock:
         c = db.cursor()
         for r in rules:
-            if (r.get("kind") or "metric") == "gap":
-                continue                     # 数据缺失规则由 gap.probe_all() 探测
+            if (r.get("kind") or "metric") not in ("metric",):
+                continue                     # gap → gap.probe_all()；joint → 专用段求值
             name = r["name"]
             rule_id = int(r["id"])
             metric = r["metric"]
@@ -1392,13 +1853,39 @@ def evaluate_rules() -> Dict[str, Any]:
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
 
+    # Issue #6809：联合事故段（窗口桶 flush + AND 判定 + 台账去重）与 6h 兜底回扫。
+    # 兜底只在「本小时无新族」（本轮零新事件）时执行，且每小时至多一次。
+    joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
+                                    "alert_new": 0, "ledger_new": 0, "replay": 0}
+    fallback_stats: Dict[str, Any] = {}
+    try:
+        _flush_joint_windows()
+        joint_stats, joint_new = evaluate_joint_incident(now)
+        new_events.extend(joint_new)
+        _hour_key = now.strftime("%Y%m%d%H")
+        if (not joint_new and fired == 0 and not gap_stats.get("gap_fired")
+                and _joint_fallback_last_hour != _hour_key):
+            _joint_fallback_last_hour = _hour_key
+            fallback_stats = fallback_scan_6h(now)
+    except Exception as e:
+        log.warning(f"obs joint incident stage failed: {e}")
+    if joint_stats:
+        log.info("obs joint incident: bucket={bucket} http_5xx={http_5xx} lock_over={lock_over} "
+                 "hit={hit} alert_new={alert_new} ledger_new={ledger_new} replay={replay}"
+                 .format(**joint_stats))
+    if fallback_stats:
+        log.info("obs joint fallback6h: window={window_start} peak_bucket={peak_bucket} "
+                 "lock_over={lock_over_total} hits={hits} created={created} skipped={skipped}"
+                 .format(**fallback_stats))
+
     return {"fired": fired + gap_stats.get("gap_fired", 0),
             "resolved": resolved + gap_stats.get("gap_resolved", 0),
             "evaluated": evaluated + gap_stats.get("gap_evaluated", 0),
             "skipped": skipped, "new_events": new_events,
             "metric_fired": fired, "metric_resolved": resolved,
             "gap_fired": gap_stats.get("gap_fired", 0),
-            "gap_resolved": gap_stats.get("gap_resolved", 0)}
+            "gap_resolved": gap_stats.get("gap_resolved", 0),
+            "joint": joint_stats, "fallback_6h": fallback_stats}
 
 
 # ---------------------------------------------------------------- 通知

@@ -12,10 +12,13 @@ Issue #4295：新增 ``LockAcquireTimeout`` 专用处理器——进程级 ``db_
 是**本进程繁忙**（可重试），与「上游 VCS 故障」的 502 语义分离，统一返回
 **503 + ``Retry-After``** 并记录带 owner/holder 的 ERROR，前端据此做"稍后自动重试"。
 """
+import json
 import traceback
 import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
@@ -24,6 +27,10 @@ from src.domains.mgmt.repo_hosting import UnhostedRepoError
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 _INSTALLED_ATTR = "_grape_exception_handlers_installed"
+
+# Issue #7395：建单缺省 repo_key 由 FastAPI 校验成 422，需补稳定错误码。
+_AUTOPILOT_CREATE_PATH = "/api/autopilot/tasks"
+_REPO_KEY_REQUIRED = "REPO_KEY_REQUIRED"
 
 RETRY_AFTER_ENV = "DB_LOCK_RETRY_AFTER_S"
 # Issue #5439：锁重试预算耗尽后的建议回退间隔——2s 远短于实际拥塞窗口（约 6 分钟
@@ -37,6 +44,10 @@ _RETRY_AFTER_DEFAULT_S = 30
 _EXC_REPR_MAX = 800
 _STACK_FRAMES = 20
 _STACK_LINE_MAX = 240
+
+# Issue #7003：5xx 响应通用文案的唯一来源——路由自构造 HTTPException(500)、
+# 全局兜底处理器与 run_webhook 入口共用同一文案，客户端口径不分叉。
+INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
 
 
 def _request_id(request: Request) -> str:
@@ -76,6 +87,32 @@ def exception_log_fields(exc: BaseException) -> dict:
     }
 
 
+# Issue #6976：h11 在响应 send/EndOfMessage 阶段因客户端提前断开抛出的精确形态。
+# 仅白名单等值命中——``Too much data for declared Content-Length`` 等属服务端
+# 写超量的真实缺陷，必须仍走 500 + ERROR，不得借同类型被吞掉。
+_H11_CLIENT_ABORT_MESSAGES = frozenset({
+    "Too little data for declared Content-Length",
+})
+
+
+def is_client_abort_error(exc: BaseException) -> bool:
+    """客户端主动中止判定（Issue #6976）。
+
+    覆盖 ``starlette.requests.ClientDisconnect`` 与 h11 响应阶段中断形态
+    ``LocalProtocolError('Too little data for declared Content-Length')``。
+    判定只看异常类型与异常文本，不看请求路径——路径级静默会掩盖真实 5xx。
+    """
+    if isinstance(exc, ClientDisconnect):
+        return True
+    try:
+        import h11
+    except Exception:  # pragma: no cover - 无 h11 的环境无该形态可判
+        return False
+    if isinstance(exc, h11.LocalProtocolError) and str(exc) in _H11_CLIENT_ABORT_MESSAGES:
+        return True
+    return False
+
+
 def is_db_busy_error(exc: BaseException) -> bool:
     """数据库繁忙/锁竞争类异常判定（Issue #6292）。
 
@@ -110,7 +147,8 @@ def _retry_after_s() -> int:
     return max(1, val)
 
 
-def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> str:
+def log_api_error(request: Request, exc: BaseException, *, reason: str = "",
+                  cause: BaseException | None = None) -> str:
     """5xx 四项 ERROR 日志的唯一实现（exc_type / exc_repr / request_id / 截断堆栈）。
 
     Issue #4458 复审（Required-3）：路由在**自己**返回 500（不进全局处理器）时，
@@ -118,18 +156,33 @@ def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> 
     排障时既无异常类型也无 request_id。全局处理器与此处共用本函数，保证
     ``API error (<path>): exc_type=... exc_repr=... request_id=...`` 日志口径一致
     （Loki 规则 ``API error (/webhook/gitcode)`` 依赖该前缀）。返回 request_id。
+
+    Issue #7003：路由把 ``str(e)`` 换成通用文案后，原始异常是唯一根因线索——
+    ``cause`` 沿 ``__cause__``/``__context__`` 传入时，同一行 ERROR 追加
+    ``cause_type=``/``cause_repr=`` 与 cause 的截断堆栈，避免日志只剩外层
+    HTTPException 而根因丢失。
     """
     from src.kernel.config import log
     rid = _request_id(request)
     fields = exception_log_fields(exc)
     suffix = f" reason={reason}" if reason else ""
+    stack_lines = list(fields["exc_stack"])
+    extra = {"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
+             "request_id": rid, "exc_stack": fields["exc_stack"],
+             "http_path": request.url.path, "reason": reason}
+    if cause is not None and cause is not exc:
+        cause_fields = exception_log_fields(cause)
+        suffix += (f" cause_type={cause_fields['exc_type']}"
+                   f" cause_repr={cause_fields['exc_repr']}")
+        stack_lines += ["", "cause traceback:"] + cause_fields["exc_stack"]
+        extra.update({"cause_type": cause_fields["exc_type"],
+                      "cause_repr": cause_fields["exc_repr"],
+                      "cause_exc_stack": cause_fields["exc_stack"]})
     log.error(
         "API error (%s): exc_type=%s exc_repr=%s request_id=%s%s\n%s",
         request.url.path, fields["exc_type"], fields["exc_repr"], rid, suffix,
-        "\n".join(fields["exc_stack"]),
-        extra={"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
-               "request_id": rid, "exc_stack": fields["exc_stack"],
-               "http_path": request.url.path, "reason": reason},
+        "\n".join(stack_lines),
+        extra=extra,
     )
     return rid
 
@@ -174,6 +227,25 @@ def install_exception_handlers(app: FastAPI) -> None:
         # 与 HTTPException 的响应信封保持一致（错误体放在 detail 下）。
         return JSONResponse(status_code=403, content={"detail": exc.as_body()})
 
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error_handler(request: Request, exc: RequestValidationError):
+        """Issue #7395：autopilot 建单缺省 repo_key 的 422 追加稳定错误码。
+
+        仅命中 ``POST /api/autopilot/tasks`` 且校验错误定位到 ``repo_key`` 时补充
+        ``error_code``；其余校验错误委托 FastAPI 默认处理器，保持原有 422 契约不变。
+        默认响应体经 ``jsonable_encoder`` 序列化，直接复用可避免把 ``ctx`` 中的
+        异常对象原样输出。
+        """
+        if request.method == "POST" and request.url.path == _AUTOPILOT_CREATE_PATH:
+            for err in exc.errors():
+                loc = [str(part) for part in err.get("loc", ())]
+                if "repo_key" in loc:
+                    resp = await request_validation_exception_handler(request, exc)
+                    body = json.loads(resp.body.decode())
+                    body["error_code"] = _REPO_KEY_REQUIRED
+                    return JSONResponse(status_code=resp.status_code, content=body)
+        return await request_validation_exception_handler(request, exc)
+
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         """Issue #4811：A2A 失败信封顶层化，同时保留 ``detail`` 副本。
@@ -186,6 +258,13 @@ def install_exception_handlers(app: FastAPI) -> None:
         """
         detail = exc.detail
         headers = getattr(exc, "headers", None)
+        # status_code >= 500 统一经 log_api_error 落一条可诊断 ERROR（沿
+        # __cause__/__context__ 带出原始异常）；4xx 不落 ERROR。
+        if exc.status_code >= 500:
+            cause = exc.__cause__ or exc.__context__
+            rid = log_api_error(request, exc, reason="http_exception_500", cause=cause)
+            headers = dict(headers) if headers else {}
+            headers["X-Request-ID"] = rid
         if getattr(exc, "_grape_flat_envelope", False) and isinstance(detail, dict):
             content = dict(detail)
             content.setdefault("detail", detail)
@@ -198,16 +277,36 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def global_exception_handler(request: Request, exc: Exception):
         from src.kernel.config import log
         rid = _request_id(request)
-        # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
-        # 日志至少带上异常类名。
-        exc_name = type(exc).__name__
-        if isinstance(exc, ClientDisconnect):
-            # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
-            # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
-            log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+        if is_client_abort_error(exc):
+            # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
+            # 日志至少带上异常类名。
+            exc_name = type(exc).__name__
+            if isinstance(exc, ClientDisconnect):
+                # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
+                # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
+                log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+                return JSONResponse(
+                    status_code=499, headers={"X-Request-ID": rid},
+                    content={"code": 499, "message": "客户端已断开", "request_id": rid})
+            # Issue #6976：响应已 start 后 h11 在 EndOfMessage 抛
+            # LocalProtocolError('Too little data for declared Content-Length')——
+            # starlette ServerErrorMiddleware 先调用本 handler 再始终 re-raise，
+            # 故此处的 499 响应体在真实形态下发不出去（服务端另按 re-raise 记
+            # 带堆栈的 ERROR）。能落地的是这条 WARNING：前缀不含 "API error"、
+            # reason=client_abort，不进 log_api_error 的 5xx 口径，Loki 按 reason
+            # 单独聚合。exc_repr 与其它出口同口径写进正文，按正文 grep 不漏。
+            exc_repr = _truncate(repr(exc))
+            log.warning(
+                "API client aborted (%s): exc_type=%s exc_repr=%s request_id=%s reason=client_abort",
+                request.url.path, exc_name, exc_repr, rid,
+                extra={"exc_type": exc_name, "exc_repr": exc_repr,
+                       "request_id": rid, "http_path": request.url.path,
+                       "reason": "client_abort"},
+            )
             return JSONResponse(
                 status_code=499, headers={"X-Request-ID": rid},
-                content={"code": 499, "message": "客户端已断开", "request_id": rid})
+                content={"code": 499, "message": "客户端已断开",
+                         "reason": "client_abort", "request_id": rid})
         # Issue #6292：SQLite database is locked / MySQL 1205/1213 等 DB 繁忙是瞬时、
         # 可重试故障，统一降级 503 + Retry-After（含 reason=db_busy），不再以 500 外泄
         # 并污染错误率。日志带完整堆栈（log_api_error）便于定位持锁方。
@@ -231,5 +330,5 @@ def install_exception_handlers(app: FastAPI) -> None:
         rid = log_api_error(request, exc)
         return JSONResponse(
             status_code=500, headers={"X-Request-ID": rid},
-            content={"code": 500, "message": "服务器内部错误，请稍后重试",
+            content={"code": 500, "message": INTERNAL_ERROR_MESSAGE,
                      "request_id": rid})

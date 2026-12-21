@@ -117,8 +117,8 @@ window.openCreateRepoModal = function () {
   if (_lastVm && typeof _lastVm.openCreateModal === 'function') _lastVm.openCreateModal()
 }
 
-// hostAndSelect / unhostRepo are called via @click from inside the component itself,
-// but app.js/i18n may re-mount; expose them as globals too for parity with legacy.
+// hostAndSelect is called via @click from inside the component itself,
+// but app.js/i18n may re-mount; expose it as a global too for parity with legacy.
 // (renderSettings mounts the SettingsView into the same #pageContent.)
 
 // ---- settings view (same chunk; simple mount) ----

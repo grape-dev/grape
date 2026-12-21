@@ -173,13 +173,27 @@ class TestTemplateContract:
         """map / limit_req_zone 是 http 上下文指令：必须在首个 server 之前。"""
         conf = _read(rel)
         first_server = conf.index("server {")
-        for token in ("map $uri $grape_scan_path {", "map $request_uri $grape_scan_raw {",
-                      "limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s;"):
+        for token in ("map $uri $grape_scan_path {", "map $request_uri $grape_scan_raw {"):
             assert conf.index(token) < first_server, f"{token} 必须在 http 上下文（server 之前）"
+        # 限速 zone 键两代形态共存（four-process 用 map 键豁免 /llm-gw 前缀，
+        # 其余模板仍是 $binary_remote_addr 直键）——zone 行本体必须在 http 上下文
+        zone_lines = [ln for ln in conf.splitlines()
+                      if ln.strip().startswith("limit_req_zone ") and "zone=grape_perip" in ln]
+        assert zone_lines, "必须有 grape_perip 限速 zone 声明"
+        for ln in zone_lines:
+            assert conf.index(ln) < first_server, f"{ln.strip()} 必须在 http 上下文（server 之前）"
 
     def test_rate_limit_zone_and_status(self, rel):
         conf = _read(rel)
-        assert "limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s;" in conf
+        # 限速键两代形态（见 test_maps_and_zone_live_in_http_context）：直键或
+        # map 派生键（$grape_perip_key——/llm-gw 前缀空键免限速，见 four-process 注释）
+        assert ("limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s;" in conf
+                or "limit_req_zone $grape_perip_key zone=grape_perip:10m rate=20r/s;" in conf), \
+            "必须有 grape_perip 限速 zone（直键或 map 派生键形态）"
+        if "map $uri $grape_perip_key {" in conf:
+            # map 键形态的豁免规则必须完整：llm-gw 前缀空串免限速 + 默认回直键
+            assert '~^/llm-gw-r?/   "";' in conf, "map 键形态须豁免 /llm-gw 前缀（流式转发面）"
+            assert "default         $binary_remote_addr;" in conf, "map 键形态默认须回落直键"
         # 超限对外可见、可重试；日志别占 warn 通道（事故里 warn 已被探测刷满）
         assert "limit_req_status 429;" in conf
         assert "limit_req_log_level error;" in conf

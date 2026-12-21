@@ -486,6 +486,19 @@ def guard_terminal_dispatch(repo_key: str, issue_number, target_agent: str,
                  f"repo={repo_key} issue=#{issue_number} target={target_agent} "
                  f"followup={_followup}")
         return {}
+    # Issue #6466：复审轮仅格式类 Required 的退回不受 needs-human 终态折叠。
+    # 判定只看本次 A2A 载荷，非格式类复审仍走原短路（人工终态）。
+    try:
+        from src.api.review_format_gate import format_only_review_return
+
+        if format_only_review_return(payload, target_agent):
+            log.info(f"A2A #6466: format-only review return exempted from terminal "
+                     f"guard repo={repo_key} issue=#{issue_number} "
+                     f"target={target_agent}")
+            return {}
+    except Exception as _fmt_e:  # noqa: BLE001 - 判定失败保持原短路语义
+        log.warning(f"A2A #6466: format-only review gate failed repo={repo_key} "
+                    f"issue=#{issue_number}: {_fmt_e}")
     explicit_pr = 0
     for key in ("carrier_pr", "pr_number"):
         raw = payload.get(key)

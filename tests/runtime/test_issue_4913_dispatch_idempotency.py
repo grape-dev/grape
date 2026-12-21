@@ -62,7 +62,10 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
 
         dup = client.post("/api/a2a", json=self._body())
         data = dup.json()
-        assert data["skipped"] in ("duplicate_key", "duplicate_fingerprint"), data
+        # Issue #6531：跨窗同 payload 命中也按幂等成功返回（不再以失败码表达）。
+        assert data["already_dispatched"] is True, data
+        assert data["handoff_result"] == "ok", data
+        assert data["dedup_kind"] in ("duplicate_key", "duplicate_fingerprint"), data
         assert data["dup_of"] == first_seq, data
         assert data["handoff_seq"] == first_seq, data
         assert data["dedup_reason"] == "fingerprint", data
@@ -314,7 +317,9 @@ class TestSkipResponseSemantics4913(A2AGuardTestBase):
     def test_active_dispatch_marks_dedup_reason_active_without_dup_of(self):
         data = self._skip("active_dispatch",
                           {"seq": 77, "status": "running", "agent": "qa"})
-        assert data["skipped"] == "active_dispatch", data
+        # Issue #6531：活跃命中是幂等成功；仍保留 dedup_reason=active 归因。
+        assert data["already_dispatched"] is True, data
+        assert data["dedup_kind"] == "active_dispatch", data
         assert data["dedup_reason"] == "active", data
         assert "dup_of" not in data, data
         assert "handoff_seq" not in data, data

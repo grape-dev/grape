@@ -142,11 +142,12 @@ class TestResolveIssueIdPR:
         p = self._pr_payload(pr_number=114)
         assert resolve_issue_id(p) == "", "PR 事件不应把 PR 号当 issue_id"
 
-    def test_pr_linked_issues_extracted(self):
+    def test_pr_linked_issues_payload_not_evidence(self):
+        """Issue #6944：payload issues 列表混有正文背景引用，不再作为关联证据。"""
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id, resolve_pr_issue_id
         p = self._pr_payload(pr_number=114, issues=[{"number": 23, "iid": 23}])
-        assert resolve_issue_id(p) == "#23", resolve_issue_id(p)
-        assert resolve_pr_issue_id(p) == "#23", resolve_pr_issue_id(p)
+        assert resolve_issue_id(p) == "", resolve_issue_id(p)
+        assert resolve_pr_issue_id(p) == "", resolve_pr_issue_id(p)
 
     def test_issue_event_still_extracts_issue(self):
         from src.domains.runtime.pipeline.event_pipeline import resolve_issue_id

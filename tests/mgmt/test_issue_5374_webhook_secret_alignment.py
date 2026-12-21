@@ -937,7 +937,8 @@ def test_owner_rows_include_pending_without_hook_id(monkeypatch):
 
     def _fake_scan(sql, params=(), page_size=200):
         seen_sql.append(sql)
-        return [("github:o/r", 0)]
+        # (repo_key, webhook_id, host_status) —— host_status=pending 仍须被纳入（队尾重试）
+        return [("github:o/r", 0, "webhook_pending")]
 
     import src.domains.mgmt.user.repo_manager as rm_mod
     monkeypatch.setattr(align, "_paged_scan", _fake_scan)

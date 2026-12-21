@@ -134,7 +134,21 @@ def test_retry_scheduled_on_transient(monkeypatch):
     assert row[0] == "running"
     errs = _task_errors()
     assert any(isinstance(e, dict) and e.get("error_code") == "TRANSIENT_RETRY"
-               and e.get("attempt") == 1 for e in errs)
+               and e.get("attempts") == 1 for e in errs)
+
+
+def test_scheduled_retry_attempts_read_back_by_summary():
+    """摘要取重试记录声明的尝试数，而不是 errors 里的记录条数。
+
+    回炉轮次会把前轮记录归档（errors 有槽位上限），条数永远小于真实尝试数；
+    写侧键名（attempt）与摘要读取键名（attempts）不一致时声明值落空、摘要
+    回退成条数，长重试链的「自动重试 N/M 次」因此少计。
+    """
+    _seed_task()
+    assert tr.retry_transient_task(TID, -1, "connection reset by peer") is True
+    # 记录条数（2）多于记录声明的尝试数（1）——回退到条数即错值
+    errs = [{"error_code": "CONFIG_ERROR", "reason": "model not found"}] + _task_errors()
+    assert tr.resolve_failure_retry_record(errs)["attempts"] == 1
 
 
 # ── UC3-2：_do_requeue 字段复位 + 事件回 pending ──
@@ -710,7 +724,7 @@ def test_stale_transient_record_does_not_pollute_classification():
         c.execute("DELETE FROM agent_tasks WHERE id=?", (TID,))
         db.commit()
     _seed_task(attempts=0, errors=[
-        {"error_code": "TRANSIENT_RETRY", "attempt": 1,
+        {"error_code": "TRANSIENT_RETRY", "attempts": 1,
          "reason": "connection reset by peer"}])
     assert tr.retry_transient_task(TID, 1, "") is False  # 普通失败不重试
 
@@ -820,15 +834,15 @@ def test_do_requeue_clears_prior_round_errors():
     """UC7-9：requeue 归档本轮 errors——防 5 槽被重试记录灌满、
     防旧诊断（含瞬时词）反喂下一轮分类（P1-1 根治）。"""
     _seed_task(attempts=1, errors=[
-        {"error_code": "TRANSIENT_RETRY", "attempt": 1,
+        {"error_code": "TRANSIENT_RETRY", "attempts": 1,
          "reason": "connection reset by peer"},
         "old-diagnostic"])
     tr._do_requeue(TID)
     errs = _task_errors()
     assert _task_row()[0] == "queued" and _task_row()[1] == 2  # attempts 0→2? no: 1→2
-    # 旧记录清空，仅留本轮重试标记（attempt = requeue 后的 attempts = 2）
+    # 旧记录清空，仅留本轮重试标记（attempts = requeue 后的任务 attempts = 2）
     assert len(errs) == 1 and errs[0].get("error_code") == "TRANSIENT_RETRY"
-    assert errs[0].get("attempt") == 2
+    assert errs[0].get("attempts") == 2
     assert "old-diagnostic" not in _raw_errors()
 
 
@@ -854,7 +868,7 @@ def test_do_requeue_archives_prior_errors_to_agent_logs():
     _seed_task(event_seq=seq, errors=[
         {"error_code": "NO_TOKEN_AVAILABLE", "message": "no token"},
         "old-diagnostic",
-        {"error_code": "TRANSIENT_RETRY", "attempt": 1,
+        {"error_code": "TRANSIENT_RETRY", "attempts": 1,
          "reason": "connection reset by peer"}])
     tr._do_requeue(TID)
     # 任务侧 errors 已清空（只剩本轮标记）

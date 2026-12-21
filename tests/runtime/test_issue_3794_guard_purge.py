@@ -379,7 +379,7 @@ def test_bounded_lock_wait_degrades_when_set_is_rejected(monkeypatch, caplog):
     cur = _SetCursor(fail_set=1)
     ran = []
     with caplog.at_level("WARNING"):
-        with es._bounded_lock_wait(cur, 3):
+        with es.bounded_lock_wait(cur, 3):
             ran.append(1)
     assert ran == [1], "body must still run when the bound cannot be applied"
     assert not any("=50" in s for s in cur.statements), "must not restore what was never set"
@@ -394,7 +394,7 @@ def test_bounded_lock_wait_retries_restore_then_warns(monkeypatch, caplog):
     cur = _SetCursor(fail_restore=2)
     monkeypatch.setattr(es, "db", type("D", (), {"rollback": staticmethod(lambda: None)})())
     with caplog.at_level("WARNING"):
-        with es._bounded_lock_wait(cur, 3):
+        with es.bounded_lock_wait(cur, 3):
             pass
     assert cur.restore_attempts == 2, cur.restore_attempts
     assert any("keeps the bounded wait until reconnect" in r.message for r in caplog.records)
@@ -402,7 +402,7 @@ def test_bounded_lock_wait_retries_restore_then_warns(monkeypatch, caplog):
 
 # ── QA 原子回归 D1：MySQL 上批次删除返回值恒为 0 ──
 #
-# MySQLCompatCursor 每条语句都重置 rowcount；`_bounded_lock_wait` 退出时会再执行一条
+# MySQLCompatCursor 每条语句都重置 rowcount；`bounded_lock_wait` 退出时会再执行一条
 # `SET SESSION innodb_lock_wait_timeout=…` 还原语句，于是「在 with 之外读 c.rowcount」
 # 恒为 0（真库实测：删 3 行→立即读 3→跑一条 SET→读 0）。旧用例的假游标只在 DELETE 时
 # 置 rowcount、SET 不碰它，属测试盲区。下面这个游标按真 MySQL 语义重置 rowcount。
@@ -458,7 +458,7 @@ def test_delete_batch_returns_rows_under_mysql_rowcount_semantics(monkeypatch):
     cur = _MySQLRowcountCursor(deleted=3)
     _patch_mysql_backend(monkeypatch, cur)
     assert es._delete_guard_batch("2026-01-01 00:00:00", [1, 2, 3]) == 3, \
-        "在 _bounded_lock_wait 之外读 rowcount 会拿到 SET 的 0（QA D1）"
+        "在 bounded_lock_wait 之外读 rowcount 会拿到 SET 的 0（QA D1）"
     assert any(s.startswith("SET SESSION innodb_lock_wait_timeout=50")
                for s in cur.statements), "还原语句仍必须执行"
 

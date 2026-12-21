@@ -37,6 +37,16 @@ from src.kernel.config import log
 from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
                                span_id_var, trace_id_var, user_var)
 
+def _grape_version_script() -> str:
+    """window.GRAPE_VERSION：faro.js 的 app_version 用它归因到具体 commit。
+
+    sha 复用 openapi._source_commit（env 注入优先、attached-HEAD git 兜底、
+    否则 'unknown'，见 issue #5326 守卫）；前端拿不到时回落自身 'dev' 链。
+    """
+    from src.api.openapi import _source_commit
+    sha = _source_commit()
+    return f"window.GRAPE_VERSION={sha!r};"
+
 __all__ = [
     "ensure_python_version",
     "build_app",
@@ -540,6 +550,33 @@ def init_process_db() -> None:
     _run_assembly_selfcheck()
 
 
+def _gsb_selftest_snapshot() -> dict:
+    """GSB 自检快照：各服务最近结果、最近成功时间、连续失败轮数。
+
+    取不到（kernel 未加载/自检未启用）时返回空 dict——健康端点不因为读不到自检结果而失败。
+    """
+    try:
+        from src.kernel.gsb.selftest import selftest_snapshot
+        return selftest_snapshot()
+    except Exception as _e:  # noqa: BLE001
+        return {"error": str(_e)}
+
+
+def _gsb_selftest_strict_ready() -> bool:
+    """自检失败是否参与就绪判定（默认不参与）。"""
+    return os.environ.get("GRAPE_GSB_SELFTEST_STRICT_READY", "").strip().lower() in (
+        "1", "true", "on", "yes")
+
+
+def _gsb_selftest_failing() -> "list[str]":
+    """连续失败达阈值的服务名；阈值与轮次判定归自检模块，这里不重复算。"""
+    try:
+        from src.kernel.gsb.selftest import failing_services
+        return failing_services()
+    except Exception:  # noqa: BLE001 - 读不到自检结果时按「不摘流」处理
+        return []
+
+
 def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,
                   drain_file: "str | None" = None) -> None:
     """Liveness / readiness health endpoints.
@@ -578,6 +615,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "started_at": _PROCESS_STARTED_AT,
             "database": _db,
             "db_pool": _pools,
+            "gsb_selftest": _gsb_selftest_snapshot(),
         }
 
     if not readiness:
@@ -651,6 +689,14 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
+        # 严格就绪开关默认关闭：自检失败只暴露不摘流，否则一次总线抖动会让四实例同时下线。
+        if _gsb_selftest_strict_ready():
+            _failing = _gsb_selftest_failing()
+            if _failing:
+                checks["gsb_selftest"] = "error: " + ",".join(_failing)
+                if status == "ok":
+                    status = "not_ready"
+                http_status = 503
         resp = JSONResponse(
             status_code=http_status,
             content={"status": status, "checks": checks},
@@ -809,7 +855,11 @@ def attach_frontend(app: FastAPI) -> None:
     _api_dir = os.path.dirname(os.path.abspath(__file__))
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），先于 /static 注册；
     # 其它资源（html/img/locales/vendor）仍来自 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if os.path.isdir(STATIC_DIR):
         if STATIC_JS_DIR and not any(getattr(r, "name", None) == "static_js" for r in app.routes):
@@ -817,8 +867,10 @@ def attach_frontend(app: FastAPI) -> None:
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # Vue 构建产物（phase 1 Gate 0 方案 A 的临时挂载）：迁移前保持与 /static-vue 等价入口
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR):
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    else:
         class _VueSPAStaticFiles(StaticFiles):
             async def get_response(self, path, scope):
                 # SPA 兜底只兜「路径不存在」：其余异常（权限/IO/磁盘错）必须冒泡，
@@ -990,7 +1042,9 @@ document.documentElement.classList.remove('i18n-loading');})();
                 f'window.__OAUTH_CONFIGURED__={oauth_json};'
                 f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
                 f'window.__I18N_BOOST__={boost_json};'
-                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};</script>'
+                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};'
+                + _grape_version_script()
+                + '</script>'
             )
             html = html.replace('</head>', head_inject + '</head>', 1)
             html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)

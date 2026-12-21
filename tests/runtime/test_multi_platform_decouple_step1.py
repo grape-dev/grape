@@ -202,7 +202,7 @@ def test_s5_structure_guard_k1_k4_symbols_removed():
     src/api/deps.py 的基线兼容定义处存活 ×1。
     - 证据：arch 基线（pristine 1938d6591）在 src/api/deps.py 定义它，且两个 arch-native
       用例直接依赖该符号——tests/runtime/test_issue_372_round8_audit.py::TestT25GithubPatGuard
-      导入并调用它、tests/insight/test_probe_github_hooks_404.py::_run_probe patch 它；
+      导入并调用它、tests/mgmt/test_probe_github_hooks_404.py::_run_probe patch 它；
       删符号会把这两处基线用例变红（破坏 arch 既有行为，非本合并目标）。
     - 我方 ours@64144d06a 已把该分叉统一进 get_user_token_for（src/api/deps.py 无该符号）；
       合并树保留基线定义 = 基线语义保留；本守卫收紧为「除基线定义处之外零出现」，

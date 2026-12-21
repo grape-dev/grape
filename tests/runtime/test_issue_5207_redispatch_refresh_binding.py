@@ -120,7 +120,9 @@ def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
                         lambda *a, **k: ("gallery-fulltest", 42, "sc-qa", 0))
     monkeypatch.setattr(ev, "_rebuild_refreshed_prompt",
                         lambda *a, **k: "prompt gallery-fulltest")
-    monkeypatch.setattr(ev, "_reissue_task_session_token", lambda tid: "tk")
+    monkeypatch.setattr(svc, "reissue_task_session_token",
+                        lambda tid, **kw: {"ok": True, "token": "tk",
+                                     "snapshot": "reissued", "reason": ""})
     monkeypatch.setattr(ev, "_mark_reissue_success", lambda seq: None)
     captured = {}
 

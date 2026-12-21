@@ -38,6 +38,11 @@ CODE_EMPTY_DELIVERY = "RESULT_EMPTY_DELIVERY"
 # agent 正常可以只有短结论，避免把无需结构化交付的角色误杀）。
 DELIVERY_AGENT_TYPES = ("coding", "issue", "qa", "sre")
 
+# 交付物对应代码/分支的角色：身份复述校验只对它们保留。它们即使成功交办下游，
+# 交办副作用也不能替代本单编号/分支匹配，否则真正退化的代码交付会被放过
+# （Issue #7140）。
+CODE_DELIVERY_AGENT_TYPES = ("coding", "qa")
+
 # 结构化收尾字段（与 event_store.parse_agent_output_json 的已知字段同源）。
 KNOWN_OUTPUT_FIELDS = (
     "actions", "conclusion", "artifacts", "next_step", "issue_summary", "test_evidence",
@@ -179,7 +184,8 @@ def _result(outcome: str, code: str, reason: str, valid: bool) -> dict:
 
 def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="",
                            structured_output=None, agent_type="",
-                           skip_identity: bool = False) -> dict:
+                           skip_identity: bool = False,
+                           a2a_handoff_ok: bool = False) -> dict:
     """评估收尾结果是否与本单有效相关（纯函数）。
 
     Args:
@@ -188,10 +194,16 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
         pr_number: 本单 PR 编号（可选）。
         branch: 本单分支（可选，命中即视为相关）。
         structured_output: 已解析的结构化收尾 dict（``parse_agent_output_json``）。
-        agent_type: 任务 agent 类型（决定空结果是否属于「应交付」角色）。
+        agent_type: 任务 agent 类型（决定空结果是否属于「应交付」角色，以及成功
+            交办下游时是否放行身份复述校验）。
         skip_identity: 跳过编号匹配（身份复述）判定——交付核实已通过或任务无交付
             义务时由调用方置 True。schema 校验和空交付判定不受此 flag 影响（始终
             覆盖所有 DELIVERY_AGENT_TYPES），仅跳过 BLOCKED(UNRELATED) 结局。
+        a2a_handoff_ok: 本单是否已成功 A2A 交办下游（``handoff_guard`` 一手证据）。
+            路由/门控类节点的合法收尾就是「交办下游」，未必复述本单编号/分支；
+            成功交办即替代证据，放行身份复述校验。代码交付角色
+            （``CODE_DELIVERY_AGENT_TYPES``）不受此放行——交办不能替代分支/单号
+            匹配，否则真正退化的代码交付会被放过（Issue #7140）。
 
     Returns:
         ``{"applies", "valid", "outcome", "code", "reason"}``。``applies=False``
@@ -200,8 +212,11 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
     issue_number = _issue_number(issue_id)
     pr = _pr_number_of(issue_id, pr_number)
     has_identity = bool(issue_number or pr or (branch or "").strip())
-    # 身份复述判定是否生效：有目标身份且调用方未要求跳过。
-    check_identity = has_identity and not skip_identity
+    _agent = (agent_type or "").strip().lower()
+    # 成功交办下游只替代路由/门控类节点的身份复述，代码交付角色的身份匹配必须保留。
+    _handoff_released = a2a_handoff_ok and _agent not in CODE_DELIVERY_AGENT_TYPES
+    # 身份复述判定是否生效：有目标身份、调用方未要求跳过、且未由交办副作用放行。
+    check_identity = (has_identity and not skip_identity and not _handoff_released)
 
     # 结构化收尾块：字段类型不合 schema → 结构损坏（failed）；否则视为有效交付。
     if structured_output is not None:

@@ -20,7 +20,7 @@
     ],
     "impl": "aishell_dsh_acp"
   },
-  "model_config_path": "~/.aishell/profiles/acp",
+  
   "usage_retry": true,
   "device_known": false,
   "capabilities": {

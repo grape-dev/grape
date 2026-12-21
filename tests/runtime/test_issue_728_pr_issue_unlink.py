@@ -3,7 +3,7 @@
 覆盖：
 - 过滤纯函数三种非语义语境（fenced code / inline code / blockquote）
 - strict 模式显式关键字（Closes # / Related # / 关联 #）不回归
-- create_pull 自动提取：代码块内 #N 不入 inner_issue_nums，正文 #N 入
+- create_pull 自动提取：代码块内 #N 不入 inner_issue_nums，正文声明式引用入
 - unlink 端点：已关联（GET 校验 → PATCH 剩余）/ 未关联幂等 / github no-op
 """
 import pytest
@@ -155,6 +155,30 @@ def test_create_pull_no_issue_refs_no_inner_nums(monkeypatch, _client):
     })
     assert r.status_code == 200
     assert "inner_issue_nums" not in recorded[-1]["body"]
+
+
+def test_create_pull_body_mention_is_not_auto_related(monkeypatch, _client):
+    """Issue #7267：正文顺带提及的 #N 不自动登记为 inner_issue_nums。
+
+    否则解析侧会把该编号当成结构化关联，PR 打开事件绑定到无关 Issue。
+    """
+    recorded = []
+
+    def _fake_req(method, url, token="", body=None):
+        recorded.append({"method": method, "url": url, "body": body})
+        return {"ok": True, "number": 9, "title": "t"}
+
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
+    client = _client
+    r = client.post(f"/api/git-repo/{OWNER}/{REPO}/pulls", json={
+        "title": "feat", "head": "feat/x", "base": "main",
+        "body": "重建说明：原 PR #4078 被关闭；参见 #4078。",
+    })
+    assert r.status_code == 200
+    assert "inner_issue_nums" not in recorded[-1]["body"]
+    assert not (
+        recorded[-1]["body"].get("close_related_issue") or False
+    ), "背景提及不得登记为关闭关联"
 
 
 # ====== unlink 端点 ======

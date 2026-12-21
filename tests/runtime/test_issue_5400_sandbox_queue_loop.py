@@ -324,7 +324,9 @@ class TestWakeOnSlotRelease:
         """update_task_status 终态释放槽位处必须接唤醒器（源码级接线守卫）。"""
         import inspect
         from src.domains.runtime.engine import service as svc
-        src = inspect.getsource(svc.update_task_status)
+        # 终态写实现在重试包装内的 `_update_task_status_once`（Issue #6784）。
+        terminal_impl = getattr(svc, "_update_task_status_once", svc.update_task_status)
+        src = inspect.getsource(terminal_impl)
         idx_release = src.find("release_busy_slot(row[1], cursor=c)")
         idx_wake = src.find("wake_earliest_queued")
         assert idx_release > 0 and idx_wake > idx_release, \

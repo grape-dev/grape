@@ -5,7 +5,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from fastapi import FastAPI
 from src.domains.runtime.routes.webhook import router as webhook_router
 from src.api.db_setup import init_database
-from src.kernel.config import _load_accounts, log
+from src.kernel.config import _load_accounts
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE, log_api_error
 # Issue #2784：契约版本号单一来源（本入口此前写死 2.0.0，属同一漂移族）
 from src.api.contract_versioning import CONTRACT_VERSION
 
@@ -30,9 +31,12 @@ async def health():
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
-    log.warning(f"Webhook error: {exc}")
+    # Issue #7003：不回吐 str(exc)，改通用文案；日志走唯一实现 log_api_error
+    # （四项字段 + request_id），与本入口共用的 ERROR 口径一致。
+    rid = log_api_error(request, exc)
     from fastapi.responses import JSONResponse
-    return JSONResponse(status_code=500, content={"code": 500, "message": str(exc)})
+    return JSONResponse(status_code=500, headers={"X-Request-ID": rid},
+                         content={"code": 500, "message": INTERNAL_ERROR_MESSAGE})
 
 
 if __name__ == "__main__":

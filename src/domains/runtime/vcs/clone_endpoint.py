@@ -201,6 +201,20 @@ def is_vcs_token_env(name: str) -> bool:
     return bool(_VCS_TOKEN_ENV_RE.match(str(name or "")))
 
 
+#: askpass helper 直接读取的键，不是 BOT_<PROVIDER>_TOKEN 形态，但同样是长期凭据。
+_ASKPASS_BOT_TOKEN_ENV = "GIT_BOT_TOKEN"
+
+
+def is_long_lived_vcs_token_env(name: str) -> bool:
+    """执行环境出口是否必须剔除的长期 VCS 凭据键。
+
+    ACP 与云沙箱两个出口共用本谓词，避免一处按 ``is_vcs_token_env``、另一处再
+    额外硬编码 ``GIT_BOT_TOKEN``，新增凭据键时两边口径不再分叉。
+    """
+    _n = str(name or "")
+    return _n == _ASKPASS_BOT_TOKEN_ENV or is_vcs_token_env(_n)
+
+
 def vcs_token_env_names(repo_key: str) -> tuple[str, str]:
     bot = bot_token_env_name(repo_key)
     user = ("USER_" + bot[len("BOT_"):]) if bot.startswith("BOT_") else ""

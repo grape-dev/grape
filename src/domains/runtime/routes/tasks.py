@@ -337,6 +337,9 @@ class TaskSelfCompleteBody(BaseModel):
     conclusion: str = ""
     artifacts: list = []
     issue_summary: str = ""
+    # Issue #6926：qa 完成回执的结构化裁断（pass/fail/skipped），供 qa_gate
+    # 以 _normalize_verdict_token 取权威值；其它角色留空即不落该键。
+    verdict: str = ""
     issue_number: int = 0
     node: str = ""
     repository: str = ""
@@ -474,13 +477,18 @@ def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str
     """
     import json as _json
     result_text = (body.result_text or "").strip() or fallback
-    return _json.dumps({
+    _structured = {
         "actions": body.actions or [],
         "conclusion": body.conclusion or result_text,
         "artifacts": body.artifacts or [],
         "next_step": body.next_step,
         "issue_summary": body.issue_summary or result_text,
-    }, ensure_ascii=False)
+    }
+    # Issue #6926：只在显式给出 verdict 时落键，旧回执的结构不变。
+    _verdict = str(getattr(body, "verdict", "") or "").strip()
+    if _verdict:
+        _structured["verdict"] = _verdict
+    return _json.dumps(_structured, ensure_ascii=False)
 
 
 def _resolve_issue_task_id(repo_key: str, issue_number: str | int,

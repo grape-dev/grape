@@ -130,6 +130,10 @@
   "host_status_webhook_mismatch_compact": "signing secret mismatch",
   "host_status_partial": "Hosting setup for this project is incomplete; some Grape features are unavailable",
   "host_status_partial_compact": "Hosting partially completed",
+  "host_status_credential_expired": "The upstream rejected this project's push credential (expired or revoked); rebinding is required",
+  "host_status_credential_expired_compact": "Push credential expired",
+  "host_status_credential_denied": "This project's push credential has no write permission; re-authorize or add the account back as a collaborator",
+  "host_status_credential_denied_compact": "No write permission",
   "host_status_fallback": "Hosting setup for this project is incomplete; some Grape features are unavailable",
   "invalid_scene_param": "Scene parameters missing; returned to scene list"
 }

@@ -307,8 +307,11 @@ def test_contract_missing_is_counted_by_backend_agent_type_and_var():
             repo_key=REPO, label="[Agent:issue|repo:owner/test-3905|engine:hermes-1] ",
             backend_name="hermes")
     assert seen, "契约缺失必须结构化计数"
-    assert ("hermes", "issue", "ACCOUNT") in seen or ("hermes", "issue", "ACCOUNT") in [
-        (b.lower(), a.lower(), v.upper()) for b, a, v in seen]
+    assert (("hermes", "issue", "ACCOUNT") in seen or
+            ("hermes", "issue", "ACCOUNT") in [
+                (b.lower(), a.lower(), v.upper()) for b, a, v in seen])
+    # Issue #6419 合并后：无场景基线在 Issue 域任务上显式告警并计入缺失（不再按
+    # #5030 分级降级）；GRAPE_ISSUE_ID（issue 域任务无可解析卡片行）仍按缺失计数。
     assert {v for _b, _a, v in seen} == {"ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH"}
 
 
@@ -341,13 +344,14 @@ def test_autopilot_task_reports_only_event_type_and_account():
     assert "GRAPE_WORK_BRANCH" not in text
 
 
-def test_issue_scoped_task_still_reports_all_three_when_number_missing():
-    """issue 域任务缺 ISSUE_NUMBER 时仍须报三变量（缺陷可观测性不因 scope 收窄而丢失）。"""
+def test_issue_scoped_task_still_reports_account_and_card_when_number_missing():
+    """issue 域任务缺 ISSUE_NUMBER 时仍须报 ACCOUNT / GRAPE_ISSUE_ID（缺陷可观测性不因
+    scope 收窄而丢失）。Issue #6419 合并后 GRAPE_WORK_BRANCH 无场景基线亦显式告警。"""
     warnings = []
     with patch.object(ex.log, "warning", lambda msg, *a, **k: warnings.append(msg)):
         ex._apply_runtime_env_contract(
             {"DEVOPS_EVENT_TYPE": "issue_opened"}, event_type="issue_opened", repo_key=REPO,
-            label="[Agent:issue|repo:owner/test-3905|engine:hermes-1] ", backend_name="hermes")
+            label="[Agent:issue|repo:owner/test-3905-envcontract|engine:hermes-1] ", backend_name="hermes")
     text = " ".join(warnings)
     for name in ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH"):
         assert name in text

@@ -44,7 +44,7 @@
     "confirm_delete_selected": "Delete {{count}} selected tasks?",
     "confirm_delete_one": "Delete this task?",
     "not_dispatchable": "Not dispatchable (empty instruction)",
-    "not_dispatchable_payload": "Not dispatchable (instruction flagged as credential exfiltration risk)",
+    "not_dispatchable_payload": "Not dispatchable (instruction flagged by security payload review)",
     "not_dispatchable_payload_repeat": "Not dispatchable (same instruction rejected repeatedly; circuit open)"
   },
   "form": {
@@ -204,8 +204,8 @@
     "not_dispatchable_title": "Enabled but not dispatchable",
     "not_dispatchable_desc": "The instruction is empty. Fill it in to resume cron dispatch.",
     "not_dispatchable_fix": "Add instruction",
-    "not_dispatchable_payload_desc": "The instruction hit credential-exfiltration payload review (e.g. inline password, presigned upload link); dispatch is stopped. Remove credentials from the instruction and use platform-managed secrets instead.",
-    "not_dispatchable_payload_repeat_desc": "The same instruction has been rejected repeatedly and moved to dead-letter; dispatch is stopped. Edit the instruction (remove credentials / use managed secrets) and save to resume cron dispatch."
+    "not_dispatchable_payload_desc": "The instruction hit security payload review (e.g. reading sensitive paths, echoing sensitive content, inline passwords, presigned upload links); dispatch is stopped. Remove the sensitive reads and echo requests from the instruction and save.",
+    "not_dispatchable_payload_repeat_desc": "The same instruction has been rejected repeatedly by security payload review and moved to dead-letter; dispatch is stopped. Edit the instruction (remove sensitive reads and echo requests) and save to resume cron dispatch."
   },
   "advanced": {
     "save": "Save",

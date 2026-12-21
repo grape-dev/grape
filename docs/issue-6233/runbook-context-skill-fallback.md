@@ -18,5 +18,7 @@
 
 ## 平台升级后
 
-`agent_logs` 技能来源行会出现 `source=context_named`，`.skills` 目录与
-`a2a_event` / 任务书携带目标 `skill_id`，届时可移除本兜底动作。
+正文点名默认不参与绑定：`GRAPE_A2A_CONTEXT_NAMED_SKILL` 未显式开启时，下一棒技能
+一律取场景节点绑定，只有调用方在 payload 里显式传 `skill` / `skill_id` 才会覆盖。
+升级后不要按正文点名的技能开工，上面的「执行体兜底动作」只适用于未升级且确实需要
+按点名跑的实例；复盘旧行为时临时置 `GRAPE_A2A_CONTEXT_NAMED_SKILL=1` 即可。

@@ -42,6 +42,7 @@ REDISPATCH_FIELD = "base_sha_redispatched"
 
 SOURCE_API = "pulls.get:base.sha"
 SOURCE_PAYLOAD = "payload:base.sha"
+SOURCE_OPEN_PR = "open_pr:base.sha"
 SOURCE_BRANCH_TIP = "api:branch_tip"
 SOURCE_EXISTING_SNAPSHOT = "existing_snapshot"
 SOURCE_UNRESOLVED = "unresolved"
@@ -84,11 +85,16 @@ def snapshot_fields(base_sha: str, base_ref: str = "",
     at = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
     out = {
         SNAPSHOT_FIELD: sha,
-        SNAPSHOT_REF_FIELD: str(base_ref or "").strip(),
         SNAPSHOT_SOURCE_FIELD: (str(source or "").strip() or SOURCE_API)
         if sha else SOURCE_UNRESOLVED,
         SNAPSHOT_AT_FIELD: at if sha else "",
     }
+    # Issue #6874: omit target_base_ref when no candidate branch instead of
+    # writing an empty string — the contract enforces minLength:1 when the
+    # key is present; consumers use .get() or fallback for the missing case.
+    ref = str(base_ref or "").strip()
+    if ref:
+        out[SNAPSHOT_REF_FIELD] = ref
     if not sha:
         out[SNAPSHOT_ERROR_FIELD] = ERROR_NO_BASE_SHA
         out[SNAPSHOT_UNRESOLVED_FIELD] = True

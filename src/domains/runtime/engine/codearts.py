@@ -12,6 +12,7 @@ import subprocess
 import threading
 
 from .base import AgentRuntime
+from .prompt_argv import positional_prompt_args
 
 log = logging.getLogger("devops-bot")
 
@@ -201,7 +202,7 @@ class CodeArtsRuntime(AgentRuntime):
         if model:
             args.extend(["--model", model])
         if prompt:
-            args.append(prompt)
+            args.extend(positional_prompt_args(prompt))
         return args
 
     def get_env(self, account: str = "", user_id: str = "") -> dict:

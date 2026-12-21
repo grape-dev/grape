@@ -814,6 +814,23 @@ def test_classify_qa_conclusion_post_negation_count_zero_not_fail():
     assert classify_qa_conclusion("completed", "3 tests failed") == "fail"
 
 
+def test_classify_qa_conclusion_zero_count_negation_not_fail():
+    """零项声明后残留否定语境（无违规/无需修复/无阻塞项）不得误判 fail。
+
+    Issue CS3-08：零项段剔除后须先 _QA_NEGATION_RE.sub 再判失败词，
+    否则「0 项（Critical），无违规」残留「违规」被误读为真实失败命中。
+    """
+    from src.api.qa_gate import classify_qa_conclusion
+    _pass_cases = [
+        "0 项（Critical），无违规",
+        "Spec 0 项，无需修复",
+        "0 项（Required），无阻塞项",
+        "0 项（Critical），无违规，无需修复",
+    ]
+    for _case in _pass_cases:
+        assert classify_qa_conclusion("completed", _case) != "fail", _case
+
+
 def test_classify_qa_conclusion_pass_rate_non_full_is_fail():
     """中文“通过率非 100%”变体（不是/不足/未满/低于/仅/只）必须判 fail，不得绕过门禁。"""
     from src.api.qa_gate import classify_qa_conclusion

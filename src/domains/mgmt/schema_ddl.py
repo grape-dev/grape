@@ -822,8 +822,8 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     UNIQUE(user_id, engine_type))"""),
     ("grape_t_sandbox_templates", """CREATE TABLE IF NOT EXISTS grape_t_sandbox_templates (
     id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL DEFAULT '', -- uid-guard: allow FK to grape_t_sandbox_provider_config.id (mgmt.public resolves it with WHERE id=%s; settings JOINs t.provider_id = pc.id); the column name refers to the provider's id — not a platform slug, not the template row id
     name VARCHAR(255) NOT NULL,
-    provider VARCHAR(64) NOT NULL,
     template_id VARCHAR(255) NOT NULL,
     alias VARCHAR(255) DEFAULT '',
     description VARCHAR(512) DEFAULT '',
@@ -833,6 +833,7 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     enabled INTEGER DEFAULT 1,
     last_check_at VARCHAR(64) DEFAULT '',
     last_check_status VARCHAR(32) DEFAULT '',
+    template_uid VARCHAR(36) DEFAULT NULL,
     last_check_error VARCHAR(512) DEFAULT '',
     created_at VARCHAR(64) NOT NULL,
     updated_at VARCHAR(64) NOT NULL,
@@ -996,6 +997,23 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot (
     content_hash  TEXT NOT NULL DEFAULT '',
     total_bytes   INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT DEFAULT (datetime('now'))
+)
+"""
+
+
+# ===== 组织上下文快照正文（Issue #6570：脱离单实例磁盘，读侧 DB 优先）=====
+# 每条 manifest 条目一行正文；hash 用于读取时校验 DB/本地一致性。
+# content 用 MEDIUMTEXT：单文件预算 64KB + 截断标注会超过 TEXT 的 65,535 字节上限。
+_ORG_CONTEXT_SNAPSHOT_FILE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
+    snapshot_id  TEXT NOT NULL DEFAULT '',        -- 关联 grape_t_org_context_snapshot.id
+    rel          TEXT NOT NULL DEFAULT '',        -- manifest 相对路径（org-context/...）
+    section      TEXT NOT NULL DEFAULT '',        -- l0/l1/l2/l3/knowledge
+    size         INTEGER NOT NULL DEFAULT 0,
+    hash         TEXT NOT NULL DEFAULT '',        -- sha256(正文)
+    content      MEDIUMTEXT NOT NULL DEFAULT '',
+    created_at   TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (snapshot_id, rel)
 )
 """
 

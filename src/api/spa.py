@@ -22,6 +22,18 @@ from starlette.requests import ClientDisconnect
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
 
+
+def _grape_version_script() -> str:
+    """window.GRAPE_VERSION：faro.js 的 app_version 用它归因到具体 commit。
+
+    sha 复用 openapi._source_commit（env 注入优先、attached-HEAD git 兜底、
+    否则 'unknown'，见 issue #5326 守卫）；前端拿不到时回落自身 'dev' 链。
+    """
+    from src.api.openapi import _source_commit
+    sha = _source_commit()
+    return f"window.GRAPE_VERSION={sha!r};"
+
+
 log = logging.getLogger(__name__)
 
 # Faro 上报反代上游（Alloy faro.receiver）。必须经 GRAPE_FARO_UPSTREAM 显式配置，
@@ -99,7 +111,11 @@ def install_spa_routes(app: FastAPI) -> None:
     # Vue refactor: static root moved to frontend/shell (phase 1); keep serving under /static
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），必须先于 /static 挂载
     # （Starlette 按注册顺序匹配，更长的前缀先命中）；其它资源仍走 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if not os.path.isdir(STATIC_DIR):
         return
@@ -112,8 +128,10 @@ def install_spa_routes(app: FastAPI) -> None:
 
     # Vue refactor (phase 1): serve new Vue app build output under /static-vue/
     # (approved Gate 0 option A). Temporary mount — removed when migration completes.
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR) and "static_vue" not in _mounted:
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    elif "static_vue" not in _mounted:
         class _VueSPAStaticFiles(StaticFiles):
             """StaticFiles with history-mode fallback: 只吞 404，其余异常必须上抛。
 
@@ -293,7 +311,9 @@ document.documentElement.classList.remove('i18n-loading');})();
             f'window.__OAUTH_CONFIGURED__={oauth_json};'
             f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
             f'window.__FARO_ENABLED__={faro_flag};'
-            f'window.__I18N_BOOST__={boost_json};</script>'
+            f'window.__I18N_BOOST__={boost_json};'
+            + _grape_version_script()
+            + '</script>'
         )
         html = html.replace('</head>', head_inject + '</head>', 1)
         html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)

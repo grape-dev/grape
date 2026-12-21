@@ -1,14 +1,14 @@
-"""P2-4 沙箱审计查询 + P2-5 白名单管理 API。
+"""P2-4 沙箱审计查询 + P2-5 白名单管理 API（router prefix `/admin/sandbox`）。
 
 P2-4：审计查询
-- GET /api/admin/sandbox-audit/{task_id} — 查询沙箱审计记录
-- GET /api/admin/sandbox-audit/{task_id}/alerts — 查询告警
-- GET /api/admin/external-api-audit/{task_id} — 查询外部 API 审计
+- GET /admin/sandbox/audit/{task_id} — 查询沙箱审计记录
+- GET /admin/sandbox/audit/{task_id}/alerts — 查询告警
+- GET /admin/sandbox/external-api-audit/{task_id} — 查询外部 API 审计
 
 P2-5：白名单管理
-- GET/POST/PUT/DELETE /api/admin/sandbox/whitelist — 五维白名单 CRUD
-- GET/POST/PUT/DELETE /api/admin/sandbox/paths — 文件系统路径 CRUD
-- GET/PUT /api/admin/sandbox/config — 沙箱配置
+- GET/POST /admin/sandbox/whitelist，PUT/DELETE /admin/sandbox/whitelist/{rule_id}
+- GET/POST /admin/sandbox/paths，PUT/DELETE /admin/sandbox/paths/{path_id}
+- GET /admin/sandbox/config，PUT /admin/sandbox/config/{config_id}
 
 鉴权：require_no_session_token（禁止 session token，允许 API Key / JWT）。
 """
@@ -61,20 +61,44 @@ def _validate_task_id(task_id: str) -> None:
         raise HTTPException(status_code=400, detail="Invalid task_id format")
 
 
-def _get_sandbox_audit(request: Request):
-    """从 app.state 获取 sandbox FileAuditLogger 实例。"""
-    audit = getattr(request.app.state, "sandbox_audit", None)
-    if audit is None:
-        raise HTTPException(status_code=503, detail="Sandbox audit not initialized")
-    return audit
+def _audit_events(request: Request, state_attr: str, readonly_query, label: str,
+                  task_id: str) -> list:
+    """审计记录取用——app.state 优先（同进程已注入），缺失回退跨域只读查询。
+
+    mgmt 进程不初始化沙箱组件（init_sandbox_components 会建 runtime 属主表），只按
+    写侧发布的路径事实读 JSONL。取不到或读不了都不折成 200/total=0：路径未发布
+    （path_unpublished）与日志不可读（log_unreadable）各带独立 reason 返回 JSON 503，
+    否则「读不到」会被读成「该任务无审计事件」。
+    """
+    audit = getattr(request.app.state, state_attr, None)
+    if audit is not None:
+        return audit.get_events_by_task(task_id)
+    from src.domains.runtime.public import AuditQueryError
+    try:
+        return readonly_query(task_id)
+    except AuditQueryError as exc:
+        log.warning(f"{label} query failed [{exc.reason}]: {exc}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503,
+            "reason": exc.reason,
+            "message": f"{label} unavailable: {exc}",
+            "path": exc.path,
+        })
 
 
-def _get_external_api_audit(request: Request):
-    """从 app.state 获取 external-api-audit FileAuditLogger 实例。"""
-    audit = getattr(request.app.state, "external_api_audit", None)
-    if audit is None:
-        raise HTTPException(status_code=503, detail="External API audit not initialized")
-    return audit
+def _sandbox_audit_events(request: Request, task_id: str) -> list:
+    """沙箱审计记录：app.state 优先，回退 runtime 只读查询。"""
+    from src.domains.runtime.public import readonly_sandbox_audit_events
+    return _audit_events(
+        request, "sandbox_audit", readonly_sandbox_audit_events, "Sandbox audit", task_id)
+
+
+def _external_api_audit_events(request: Request, task_id: str) -> list:
+    """外部 API 审计记录：app.state 优先，回退 runtime 只读查询。"""
+    from src.domains.runtime.public import readonly_external_api_audit_events
+    return _audit_events(
+        request, "external_api_audit", readonly_external_api_audit_events,
+        "External API audit", task_id)
 
 
 # ===== P2-4: 审计查询 =====
@@ -89,8 +113,7 @@ def query_sandbox_audit(
     _require_admin(user)
     """查询某任务的沙箱审计记录。"""
     _validate_task_id(task_id)
-    audit = _get_sandbox_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _sandbox_audit_events(request, task_id)
     # 分页
     total = len(events)
     page = events[:limit]
@@ -107,8 +130,7 @@ def query_sandbox_alerts(
     _require_admin(user)
     """查询某任务的安全告警。"""
     _validate_task_id(task_id)
-    audit = _get_sandbox_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _sandbox_audit_events(request, task_id)
     alerts = [e for e in events if e.get("kind") == "security_alert"]
     total = len(alerts)
     page = alerts[:limit]
@@ -125,8 +147,7 @@ def query_external_api_audit(
     _require_admin(user)
     """查询某任务的外部 API 调用审计记录。"""
     _validate_task_id(task_id)
-    audit = _get_external_api_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _external_api_audit_events(request, task_id)
     total = len(events)
     page = events[:limit]
     return {"total": total, "events": page, "has_more": total > limit}

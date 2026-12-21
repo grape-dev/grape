@@ -1,4 +1,10 @@
-"""Session 管理：DB 初始化、Session CRUD、飞书绑定、Feishu 用户映射"""
+"""Session 管理：DB 初始化、Session CRUD、飞书绑定、Feishu 用户映射
+
+锁序契约（全仓权威说明见 `docs/lock-ordering.md`）：唯一顺序是
+`db_lock → event_lock → 域级 owner_lock`。已持 `event_lock` / `owner_lock` 的代码
+不得再回头获取 `db_lock`，否则与正向路径形成 ABBA（2026-11-19 两次全站卡死）。
+`db_lock` 是进程级互斥，临界区内只做 DB 短操作，外部 IO 一律放到锁外。
+"""
 from __future__ import annotations
 
 import sqlite3, json, threading, os, time, shutil
@@ -308,6 +314,41 @@ def new_sqlite_connection():
         except OSError:
             pass
     return _build_sqlite_db(path)
+
+
+def _build_mysql_readonly_connection():
+    """MySQL 只读会话：池外独立连接 + 会话级只读事务。
+
+    不走连接池，避免只读标记污染借出的共享连接；用完由调用方 close。
+    """
+    import pymysql
+    from src.kernel.mysql_compat import _dedicated_connect_params, mysql_config
+    conn = pymysql.connect(**_dedicated_connect_params(mysql_config()))
+    try:
+        conn.cursor().execute("SET SESSION TRANSACTION READ ONLY")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def new_readonly_connection():
+    """获取一条只读数据库连接（SQLite WAL / MySQL 只读会话）。
+
+    仅新增能力：不参与进程级 ``db_lock``，调用方用完自行 close，现有读写调用点不变。
+    SQLite 以 ``mode=ro`` URI 打开并置 ``query_only``；MySQL 以会话级只读事务打开。
+    写语句由数据库拒绝，读写分离的流量切换留给后续调用点。
+    """
+    if _is_mysql_backend():
+        return _build_mysql_readonly_connection()
+    path = os.path.abspath(os.environ.get("DEVOPS_DB_PATH", default_db_path()))
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+    except Exception as e:  # pragma: no cover - pragma 失败不改变只读事实
+        log.warning(f"readonly sqlite pragma failed: {e}")
+    return conn
 
 
 def reset_db_connection() -> None:

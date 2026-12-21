@@ -80,7 +80,7 @@ PY="$REPO/venv/bin/python"
 # （~/.local/bin、~/.local/npm-global/bin）。缺 HOME 时探测把引擎判成 healthy=0，
 # worker 认领闸门会永久拒绝（116 实测：claim_by_tag ... no verified executor，每 3s 刷屏）。
 export HOME="${HOME:-/root}"
-export PATH="$HOME/.local/bin:$HOME/.local/npm-global/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/bin:$PATH"
 
 _MODS="grape_server grape_event_server grape_worker_server grape_insight_server"
 

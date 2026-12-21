@@ -133,7 +133,12 @@ def _run_attempt(n: int, p: dict, attempts: int, base_delay=None) -> None:
         else:
             _schedule_attempt(n + 1, p, attempts, base_delay)
 
-def _claim_for_redispatch(seq: int) -> bool:
+def claim_for_redispatch(seq: int) -> bool:
+    """抢占一条 failed 事件用于重派：无在途任务时置回 running 并重新占用守卫。
+
+    延迟重派的共用抢占口径：事件仍在 failed、且该 seq 没有在跑的 agent_task 才抢占成功；
+    抢占后清掉上一次失败留下的结果与诊断，避免重派后事件仍显示旧失败原因。
+    """
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -144,7 +149,8 @@ def _claim_for_redispatch(seq: int) -> bool:
                 return False
             c.execute(
                 "UPDATE events SET status='running', exit_code=NULL, completed_at='', "
-                "structured_output=NULL, result='' WHERE seq=? AND status='failed'",
+                "structured_output=NULL, result='', failure_info='' "
+                "WHERE seq=? AND status='failed'",
                 (seq,))
             claimed = (c.rowcount or 0) > 0
             db.commit()
@@ -165,6 +171,10 @@ def _claim_for_redispatch(seq: int) -> bool:
     except Exception as e:
         log.warning(f"[496-retry] claim check seq={seq} failed: {e}")
         return False
+
+
+# 旧私有名（本模块与既有用例引用）。
+_claim_for_redispatch = claim_for_redispatch
 
 def _redispatch(p: dict, engine_id: int, pool: str) -> bool:
     seq = p["seq"]

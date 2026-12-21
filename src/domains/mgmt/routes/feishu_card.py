@@ -9,7 +9,7 @@ WS 断连期间，飞书会向卡片回调地址 POST card.action.trigger 事件
 注意：
   - WS 正常时，按钮事件走 WS 通道（实时推送）
   - WS 断连时，飞书自动走 HTTP 回调（本端点）
-  - 两个通道同时存在，通过 _seen_msg_ids 去重
+  - 两个通道同时存在，通过 seen_store 的进程内去重集去重
 """
 
 import json
@@ -62,8 +62,12 @@ async def handle_card_action(app_id: str, request: Request):
                 },
             )
 
+        # WS 与 HTTP 两条通道共用 seen_store 的进程内去重集（Issue #7100 R3），
+        # 原子「未见则记录」避免同一卡片动作在两条通道各处理一次。
+        from src.domains.runtime.im.seen_store import check_and_mark_seen
+
         msg_id = parsed.get("message_id", "")
-        if msg_id and msg_id in ctx._seen_msg_ids:
+        if msg_id and not check_and_mark_seen(app_id, msg_id):
             log.info(f"[card-callback] dedup: msg_id={msg_id}")
             return JSONResponse(
                 status_code=200,
@@ -73,9 +77,6 @@ async def handle_card_action(app_id: str, request: Request):
                     "data": {},
                 },
             )
-
-        if msg_id:
-            ctx._seen_msg_ids.add(msg_id)
 
         # 获取消息处理器
         from src.api.main import bot_manager as bm  # noqa: F811

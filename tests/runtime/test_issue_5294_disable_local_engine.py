@@ -425,7 +425,7 @@ class TestPipelineAutoPickGuard:
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert src.count("{_excl_local_5294}") == 4
 
 
@@ -501,7 +501,7 @@ class TestSmartRecommendBroadcastPool:
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert ("SELECT id FROM agent_runtimes WHERE name='opencode' \"" in src
                 or "name='opencode' " in src)
         assert "AND status='online'{_excl_local_5294}" in src
@@ -523,7 +523,7 @@ class TestSmartRecommendBroadcastPool:
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert "_rec_no_claimant_5294" in src
         assert "智能推荐任务无远端引擎可认领" in src
 
@@ -535,14 +535,14 @@ class TestFailureWordingMentionsSwitch:
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert "_fail_event(seq, _engine_unavailable_reason_5294())" in src
 
     def test_scene_all_offline_reason_appends_switch(self):
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert "_no_remote_online_engine_5294()" in src
         assert "本机直连引擎不参与派发，请配置 worker 引擎后重派" in src
 

@@ -40,7 +40,6 @@ PERMANENT_WS_ERROR_CODES = ("10002", "10003", "10014")
 PING_INTERVAL = 120.0
 
 IDLE_RECONNECT_SECS = float(os.getenv("FEISHU_IDLE_RECONNECT_SECS", "1800"))
-SEEN_MAX = 2000
 
 REPLY_ON_MENTION_ALL = os.getenv("FEISHU_REPLY_ON_MENTION_ALL", "0").strip() == "1"
 # 迟到事件丢弃阈值（秒）：飞书断连期间的群消息会在重连后补推，迟到几十秒正常，
@@ -90,7 +89,8 @@ def _ws_failure(app_id: str, exc: BaseException) -> ChannelError:
 from .wire import (_build_ack_frame, _get_header, _parse_card_action, _parse_event,
                     apply_card_chat_type)  # noqa: E402
 from ...seen_store import (  # noqa: E402
-    _cleanup_seen_msg_ids, _load_seen_msg_ids, _persist_seen_msg_id,
+    SEEN_FLUSH_INTERVAL_SECS, _cleanup_seen_msg_ids, check_and_mark_seen,
+    flush_seen_msg_ids,
 )
 
 EndpointFetcher = Callable[[str, str], Awaitable[tuple]]
@@ -144,9 +144,10 @@ class FeishuChannel(Channel):
         endpoint_fetcher: Optional[EndpointFetcher] = None,
         ws_connect: Optional[Callable] = None,
         lease_checker: Optional[LeaseChecker] = None,
-        seen_loader: Callable = _load_seen_msg_ids,
-        seen_persist: Callable = _persist_seen_msg_id,
-        seen_cleanup: Callable = _cleanup_seen_msg_ids,
+        seen_check: Callable[[str, str], bool] = check_and_mark_seen,
+        seen_flush: Callable[[str], int] = flush_seen_msg_ids,
+        seen_cleanup: Callable[[str], None] = _cleanup_seen_msg_ids,
+        seen_flush_interval: float = SEEN_FLUSH_INTERVAL_SECS,
         bot_info_fetcher: BotInfoFetcher | None = None,
         chat_kind_fetcher: Callable[[str], Any] | None = None,
         max_concurrent: int = 20,
@@ -158,9 +159,10 @@ class FeishuChannel(Channel):
         self._endpoint = endpoint_fetcher
         self._ws_connect = ws_connect or websockets.connect
         self._lease_checker = lease_checker
-        self._seen_loader = seen_loader
-        self._seen_persist = seen_persist
+        self._seen_check = seen_check
+        self._seen_flush = seen_flush
         self._seen_cleanup = seen_cleanup
+        self._seen_flush_interval = seen_flush_interval
         self._bot_info_fetcher = bot_info_fetcher
         self._chat_kind_fetcher = chat_kind_fetcher
         # 本 app 的 bot 身份（open_id/user_id）：@ 判定用，建连后解析一次并缓存
@@ -194,7 +196,6 @@ class FeishuChannel(Channel):
             except Exception as e:
                 log.warning("[feishu:%s] lease check error: %s", app_id, e)
 
-        seen: set = self._seen_loader(app_id)
         try:
             ws_url, err_code = await self._endpoint(app_id, app_secret)
         except ChannelError:
@@ -228,6 +229,8 @@ class FeishuChannel(Channel):
                          app_id, self._bot_open_id or "-", self._idle_reconnect_secs)
                 ping_task = asyncio.get_running_loop().create_task(
                     self._ping_keepalive(ws, _ws_service_id, ctx, app_id))
+                flush_task = asyncio.get_running_loop().create_task(
+                    self._flush_seen_periodically(ctx, app_id))
                 try:
                     async for raw in ws:
                         if ctx.cancelled:
@@ -305,13 +308,10 @@ class FeishuChannel(Channel):
                             continue
 
                         msg_id = parsed.get("message_id", "")
-                        if msg_id:
-                            if msg_id in seen:
-                                continue
-                            seen.add(msg_id)
-                            self._seen_persist(app_id, msg_id)
-                            if len(seen) > SEEN_MAX:
-                                seen = set(list(seen)[-int(SEEN_MAX / 2):])
+                        # 热路径只查进程内去重集（与 HTTP 卡片回调共用），不逐条写库；
+                        # 落库交给后台批量 flush。
+                        if msg_id and not self._seen_check(app_id, msg_id):
+                            continue
 
                         self._last_user_message_at = time.time()
                         t = asyncio.get_running_loop().create_task(
@@ -320,8 +320,13 @@ class FeishuChannel(Channel):
                         t.add_done_callback(self._handler_tasks.discard)
                 finally:
                     ping_task.cancel()
+                    flush_task.cancel()
                     try:
                         await ping_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    try:
+                        await flush_task
                     except (asyncio.CancelledError, Exception):
                         pass
         except asyncio.CancelledError:
@@ -333,6 +338,7 @@ class FeishuChannel(Channel):
             raise _ws_failure(app_id, e) from e
 
         if ctx.cancelled:
+            await asyncio.to_thread(self._seen_flush, app_id)
             return
         # 链路断开 → Supervisor 按退避重连（含空闲超时主动断开场景）
         self._seen_cleanup(app_id)
@@ -374,6 +380,17 @@ class FeishuChannel(Channel):
         if LATE_DROP_SECS <= 0 or not is_group or lag is None or lag <= LATE_DROP_SECS:
             return False
         return not (parsed.get("text") or "").strip().startswith("/")
+
+    async def _flush_seen_periodically(self, ctx: CancelContext, app_id: str) -> None:
+        # 后台把热路径入队的去重消息批量落库；写库放线程池，不阻塞事件循环。
+        while not ctx.cancelled:
+            try:
+                await asyncio.sleep(self._seen_flush_interval)
+            except asyncio.CancelledError:
+                return
+            if ctx.cancelled:
+                return
+            await asyncio.to_thread(self._seen_flush, app_id)
 
     async def _ping_keepalive(self, ws, service_id: int, ctx: CancelContext,
                               app_id: str = "") -> None:
@@ -441,6 +458,9 @@ class FeishuChannel(Channel):
         for t in list(self._handler_tasks):
             t.cancel()
         self._handler_tasks.clear()
+        app_id = str(self._cfg.raw.get("app_id", ""))
+        # 停机落一次待写，避免内存里已记下、尚未批量落库的消息丢失。
+        await asyncio.to_thread(self._seen_flush, app_id)
 
     async def send(self, out: OutboundMessage) -> SendResult:
         return await self._sender.send(out)

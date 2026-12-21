@@ -7,9 +7,11 @@
 2. 表名映射：table()/t_mgmt()/t_runtime()/t_insight()——SQLite 用前缀（mgmt_/rt_/ins_），
    MySQL 用 schema 限定名（grape_mgmt.xxx）。业务代码经此统一封装，对分 Schema 无感。
 3. 运行时 SQL 改写 qualify_sql()：把 SQL 中表名语法位置（FROM/JOIN/INTO/UPDATE/TABLE/TO 后）
-   的注册表表名自动映射为前缀/schema 限定名；跳过单引号字符串字面量，避免数据值误改写。
-4. 灰度开关 schema_mode_enabled()：GRAPE_SCHEMA_MODE=1 时启用改写（SQLite 前缀 / MySQL 限定），
-   默认关闭——存量库与全量测试零回归。t_*() 映射遵循开关：模式关闭返回裸表名，
+   的注册表表名自动映射为前缀/schema 限定名；索引 DDL 的 `CREATE [UNIQUE] INDEX ... ON <表>`
+   单独定向改写（ON 不进通用关键字表，避免误改 JOIN...ON）；跳过单引号字符串字面量，避免数据值误改写。
+4. 灰度开关 schema_mode_enabled()：开启时启用改写（SQLite 前缀 / MySQL 限定）。
+   显式 GRAPE_SCHEMA_MODE 最优先；未设时按后端与拓扑取默认（SQLite 关闭；MySQL
+   统一拓扑开启、领域分库关闭）。t_*() 映射遵循开关：模式关闭返回裸表名，
    模式开启返回前缀/限定名（保证 codemod 通道 B 产物在两种模式下均可用）。
 5. 迁移辅助：ensure_schemas()（MySQL CREATE SCHEMA IF NOT EXISTS）、
    migrate_sqlite_prefixes()（ALTER TABLE RENAME，保留数据）、migrate_mysql_schemas()（RENAME TABLE）。
@@ -106,10 +108,50 @@ def get_db_backend() -> str:
         return "sqlite"
 
 
-def schema_mode_enabled() -> bool:
-    """分 Schema 灰度开关：GRAPE_SCHEMA_MODE=1/true/on 开启运行时改写，默认关闭。"""
+def _unified_topology_hint() -> bool:
+    """当前部署是否为统一 Schema 拓扑（一台 MySQL 实例上三 schema）。
+
+    信号：
+    - 显式 ``GRAPE_DB_TOPOLOGY=unified|split``（unified→True，split→False，覆盖自动检测）；
+    - 否则主连接库名 ∈ SCHEMAS 判定为统一拓扑。库名取自 ``mysql_config()``，
+      与连接本身同源（``DEVOPS_DB_URL`` → ``DEVOPS_DB_*`` → ``configs/db-backend.json``）。
+
+    领域分库拓扑（一进程一库一实例，库名如 ``grape_dev_mgmt`` / ``grape_mgmt_db``）
+    两个信号都不命中——限定名指向的 schema 在本实例上不存在，开启 schema mode
+    必然 1142/1049。
+    """
     import os
-    return os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower() in ("1", "true", "on", "yes")
+    topo = os.environ.get("GRAPE_DB_TOPOLOGY", "").strip().lower()
+    if topo == "unified":
+        return True
+    if topo == "split":
+        return False
+    # 惰性 import：mysql_compat 的 execute 反向 import 本模块的 qualify_sql，模块级互引会成环。
+    from src.kernel.mysql_compat import mysql_config
+    return (mysql_config().get("database") or "").strip() in SCHEMAS
+
+
+def schema_mode_enabled() -> bool:
+    """分 Schema 灰度开关（拓扑感知默认）。
+
+    显式 GRAPE_SCHEMA_MODE 最优先（1/true/on/yes 开，0/false/off/no 关）；未设置时：
+    - SQLite 恒关（前缀模式无单机隔离收益，且裸表引用会找不到前缀表）；
+    - MySQL 且为统一 Schema 拓扑（``GRAPE_DB_TOPOLOGY=unified`` 或主连接库名
+      ∈ SCHEMAS）开启；
+    - MySQL 且为领域分库拓扑（库名不在 SCHEMAS 或未提供库名）关闭：限定名指向的
+      schema 在本实例不存在，开启即 DDL 失败（1142）。
+
+    统一拓扑但主连接库名非默认三名时需显式 ``GRAPE_DB_TOPOLOGY=unified`` 开启。
+    """
+    import os
+    raw = os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if get_db_backend() != "mysql":
+        return False
+    return _unified_topology_hint()
 
 
 def table(schema: str, table_name: str) -> str:
@@ -157,6 +199,8 @@ _LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
 
 # 表名语法位置：FROM/JOIN/INTO/UPDATE/TABLE/TO 之后（可带 IF NOT EXISTS）。
 # 仅在这些关键字后命中注册表才改写——列名/变量名（如与表同名的 agent_type 列）不改写。
+# `CREATE [UNIQUE] INDEX ... ON` 后的表名由 _CREATE_INDEX_ON_RE 单独锚定改写（ON 也出现在
+# JOIN ... ON <条件> 里，那里是列/条件，不能并入本关键字集）。
 _SQL_KEYWORDS = r"FROM|JOIN|INTO|UPDATE|TABLE|TO"
 _TABLE_POS_RE = re.compile(
     r"(?i)\b(" + _SQL_KEYWORDS + r")(\s+)(IF\s+NOT\s+EXISTS\s+)?([`\"\[]?)(\w+)([`\"\]]?)"
@@ -180,6 +224,15 @@ _SQLITE_MASTER_STRIP = (
     " ELSE name END AS name"
 )
 
+# CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ON <table>：ON 后是表名，须按
+# 注册表改写为前缀/限定名。不能把 ON 加进通用 _SQL_KEYWORDS（JOIN ... ON <条件>
+# 里 ON 后是列/条件，不是表名），故单独锚定「CREATE INDEX ... <name> ON」前缀后的表名位置。
+_CREATE_INDEX_ON_RE = re.compile(
+    r"(?i)\b(CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"[`\"\[\]]?[\w]+[`\"\[\]]?\s+ON\s+)"
+    r"([`\"\[\]]?)([\w]+)([`\"\[\]]?)"
+)
+
 
 def _qualify_segment(seg: str) -> str:
     """对不含字符串字面量的 SQL 片段做表名改写。"""
@@ -190,6 +243,13 @@ def _qualify_segment(seg: str) -> str:
             return m.group(0)
         mapped = table(target, name)
         return f"{kw}{ws}{ine or ''}{pre}{mapped}{post}"
+
+    def _create_index_sub(m: "re.Match[str]") -> str:
+        prefix, pre, name, post = m.groups()
+        target = TABLE_REGISTRY.get(name)
+        if not target:
+            return m.group(0)
+        return f"{prefix}{pre}{table(target, name)}{post}"
 
     if get_db_backend() == "sqlite":
         # PRAGMA table_info(逻辑名) → 物理前缀名
@@ -206,6 +266,8 @@ def _qualify_segment(seg: str) -> str:
                 lambda mm: mm.group(1) + _SQLITE_MASTER_STRIP + mm.group(2) + mm.group(3),
                 seg.strip(),
             )
+    # CREATE INDEX ... ON <table> 的表名位置（不能用通用 FROM/JOIN 集合锚定，见 _CREATE_INDEX_ON_RE）
+    seg = _CREATE_INDEX_ON_RE.sub(_create_index_sub, seg)
     return _TABLE_POS_RE.sub(_sub, seg)
 
 

@@ -22,7 +22,18 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 echo "[sync-templates] fetch ${TEMPLATES_REPO}@${TEMPLATES_REF}"
-git clone --depth 1 --branch "$TEMPLATES_REF" "$TEMPLATES_REPO" "$STAGE/templates" >/dev/null 2>&1
+
+# TEMPLATES_REF 可以是分支名、tag，或提交 sha。--branch 只认前两者，
+# 传 sha 会被当成不存在的分支而失败；sha 需要检出后 checkout，因此分两条路径。
+# 用 sha 固定模板可让同一 commit 的镜像构建得到相同内容。
+if [[ "$TEMPLATES_REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+  git init -q "$STAGE/templates"
+  git -C "$STAGE/templates" remote add origin "$TEMPLATES_REPO"
+  git -C "$STAGE/templates" fetch -q --depth 1 origin "$TEMPLATES_REF"
+  git -C "$STAGE/templates" checkout -q FETCH_HEAD
+else
+  git clone --depth 1 --branch "$TEMPLATES_REF" "$TEMPLATES_REPO" "$STAGE/templates" >/dev/null 2>&1
+fi
 
 # 1) 官方模板 → 部署根 examples/（只同步子目录，忽略 README/project-templates.json 等非模板文件）
 mkdir -p "$ROOT_DIR/examples"

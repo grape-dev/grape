@@ -17,7 +17,8 @@ CLAIM_REJECT_PROVIDER_AT_CAPACITY = "provider_at_capacity"
 def has_verified_executor(probe_status: str, worker_version: str,
                           credential_id: int = 0, installed=None,
                           healthy=None, backend_status: str = "",
-                          cooldown_gate_passed: bool = False) -> bool:
+                          cooldown_gate_passed: bool = False,
+                          status=None, last_seen_at=None) -> bool:
     """只读判定：引擎是否有可安全参与任务认领的执行器。
 
     Issue #6501：engine-status 不能只凭健康分断言可派发——认领链会因执行器未验证
@@ -26,12 +27,15 @@ def has_verified_executor(probe_status: str, worker_version: str,
     让探活硬失败 / 后端 degraded-unavailable / healthy=0 / 远端 pending 的口径
     只有一处真源。``cooldown_gate_passed`` 由认领侧冷却闸门给出：观测面没有冷却
     状态，按 False 处理（degraded 保守判为阻断，宁可少报可派发）。
+    ``status``/``last_seen_at`` 透传被观测引擎行，供 engine_health_ok 单点派生
+    installed/健康/可达（Issue #7586 R1）。
     """
     from src.domains.runtime.engine.service import _has_verified_executor
     return _has_verified_executor(
         probe_status, worker_version, credential_id=credential_id,
         installed=installed, healthy=healthy, backend_status=backend_status,
-        cooldown_gate_passed=cooldown_gate_passed)
+        cooldown_gate_passed=cooldown_gate_passed,
+        status=status, last_seen_at=last_seen_at)
 
 
 @dataclass(frozen=True)

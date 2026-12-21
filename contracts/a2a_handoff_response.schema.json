@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://grape.dev/contracts/a2a_handoff_response.schema.json",
   "title": "A2A structured handoff response",
-  "description": "Issue #2050: structured handoff response contract for POST /api/a2a. handoff_result is the machine-checkable outcome callers must inspect: ok = event created and dispatched; rejected = gate/policy/scene check intentionally blocked; failed = dispatch chain failed (no engine / event store failure / exception). source_seq echoes the effective source pipeline segment seq. Issue #2555: every skipped response (a blocked or rejected handoff) also carries ok=false, reason (why-skipped + next step) and detail (code-specific locator fields, possibly {}). Queued responses are not skipped responses: they set skipped=queued as a queue marker together with handoff_result=ok, and therefore do not carry ok/detail. Issue #2555 skip codes use human-readable Chinese reasons: task_cancelled (detail: issue_number/repository/status) | repo_mismatch (detail: issue_number/expected_repository/actual_repository; emitted only when this repo has no such DB row, another repo holds the number, and this repo's VCS also answers 404 — an unsynced new issue or an unknown VCS verdict never yields this code) | target_scene_not_found / target_scene_missing_node (detail: target_node) | target_scene_not_in_repo (answered as HTTP 409; detail: requested_scene_id/available_scenes/target_node; emitted only when the scene resolves but this repository has no applied copy, so the caller must either apply the scene here or hand off to an applied one) | not_in_scene (detail: agent) | pr_subscription_a2a_disabled / sre_subscribed (detail: issue_number). duplicate_handoff also uses a human-readable Chinese reason, but unlike the codes above its detail is {} and the prior event reference is carried in original_event (not detail.existing_seq). Pre-existing dedup/dispatch-guard codes keep their machine-readable reason format '<kind>[:<seq>]' for backward compatibility, and now also carry ok=false + detail: duplicate_a2a | downstream_running / duplicate_key / active_dispatch (detail: existing_seq, plus locator fields). Existing codes keep their meaning; new codes may be added, so skipped is intentionally not narrowed to an enum. Issue #4913: duplicate merges additionally carry dup_of, handoff_seq and dedup_reason. Closed/terminal issues are rejected before task creation with a readable reason and an event_skipped audit row. Issue #5357: lifecycle rejections are split into task_cancelled (current task terminated; response carries task_status=cancelled, issue_state and recovery guidance, error_code=A2A_TASK_CANCELLED) and issue_closed (issue itself closed; task_status/issue_state=closed, error_code=A2A_ISSUE_CLOSED, reopen/new-issue guidance), aligned with #5260. task_failed is reserved for the same family; failed issues stay retryable and are not blocked by this gate. Issue #6047: lifecycle rejections expose state_source (vcs = the VCS issue itself is closed; platform_task = the platform task lifecycle was cancelled/terminated) next to task_status/issue_state, and task_cancelled hints name the force=true escape hatch. force=true re-dispatches a cancelled task only while the VCS issue is still open; a VCS-closed issue is rejected even with force=true (state_source=vcs). Issue #5260: a closed Issue is only rejected when it carries no explicit follow-up semantics; the rejection is structured with error_code=A2A_ISSUE_CLOSED, hint, example and detail.alternatives (followup / force / reopen / PR-level handoff). With an explicit follow-up context marker or force=true the handoff is dispatched instead (payload carries _closed_followup and the terminal guard/reflow is exempted). Issue #6521: a closed Issue whose associated pr_number is still an open (reviewable) PR allows review-type agents (qa) to dispatch without a follow-up marker; the Issue stays closed and only the PR review is dispatched (payload carries _closed_followup=pr_open:PR#<n>). When the associated PR is merged/closed or cannot be confirmed, the rejection names detail.associated_pr_number / detail.associated_pr_state so callers can branch without guessing.",
+  "description": "Issue #2050: structured handoff response contract for POST /api/a2a. handoff_result is the machine-checkable outcome callers must inspect: ok = event created and dispatched; rejected = gate/policy/scene check intentionally blocked; failed = dispatch chain failed (no engine / event store failure / exception). source_seq echoes the effective source pipeline segment seq. Issue #2555: every skipped response (a blocked or rejected handoff) also carries ok=false, reason (why-skipped + next step) and detail (code-specific locator fields, possibly {}). Queued responses are not skipped responses: they set skipped=queued as a queue marker together with handoff_result=ok, and therefore do not carry ok/detail. Issue #2555 skip codes use human-readable Chinese reasons: task_cancelled (detail: issue_number/repository/status) | repo_mismatch (detail: issue_number/expected_repository/actual_repository; emitted only when this repo has no such DB row, another repo holds the number, and this repo's VCS also answers 404 — an unsynced new issue or an unknown VCS verdict never yields this code) | target_scene_not_found / target_scene_missing_node (detail: target_node) | target_scene_not_in_repo (answered as HTTP 409; detail: requested_scene_id/available_scenes/target_node; emitted only when the scene resolves but this repository has no applied copy, so the caller must either apply the scene here or hand off to an applied one) | not_in_scene (detail: agent) | pr_subscription_a2a_disabled / sre_subscribed (detail: issue_number). duplicate_handoff also uses a human-readable Chinese reason, but unlike the codes above its detail is {} and the prior event reference is carried in original_event (not detail.existing_seq). Pre-existing dedup/dispatch-guard codes keep their machine-readable reason format '<kind>[:<seq>]' for backward compatibility. Per Issue #6531, duplicate_key / active_dispatch / duplicate_fingerprint now return idempotent success (ok=true, already_dispatched=true, handoff_result=ok) instead of ok=false; only downstream_running / cross_channel_active still carry ok=false + detail (detail: existing_seq, plus locator fields). Existing codes keep their meaning. Issue #6871: skipped is now a closed enum (see skipped.enum and src/kernel/a2a_skip_contract.py): a new reason is registered there and in this enum before it may be emitted; an unregistered value is a server-side contract defect and is returned as a failure envelope (HTTP 500, handoff_result=failed, retryable=true, skipped=unregistered_skip_reason, raw value in detail.skipped_raw), never passed through as a skipped success. Issue #4913: duplicate merges additionally carry dup_of, handoff_seq and dedup_reason. Closed/terminal issues are rejected before task creation with a readable reason and an event_skipped audit row. Issue #5357: lifecycle rejections are split into task_cancelled (current task terminated; response carries task_status=cancelled, issue_state and recovery guidance, error_code=A2A_TASK_CANCELLED) and issue_closed (issue itself closed; task_status/issue_state=closed, error_code=A2A_ISSUE_CLOSED, reopen/new-issue guidance), aligned with #5260. task_failed is reserved for the same family; failed issues stay retryable and are not blocked by this gate. Issue #6047: lifecycle rejections expose state_source (vcs = the VCS issue itself is closed; platform_task = the platform task lifecycle was cancelled/terminated) next to task_status/issue_state, and task_cancelled hints name the force=true escape hatch. force=true re-dispatches a cancelled task only while the VCS issue is still open; a VCS-closed issue is rejected even with force=true (state_source=vcs). Issue #5260: a closed Issue is only rejected when it carries no explicit follow-up semantics; the rejection is structured with error_code=A2A_ISSUE_CLOSED, hint, example and detail.alternatives (followup / force / reopen / PR-level handoff). With an explicit follow-up context marker or force=true the handoff is dispatched instead (payload carries _closed_followup and the terminal guard/reflow is exempted). Issue #6521: a closed Issue whose associated pr_number is still an open (reviewable) PR allows review-type agents (qa) to dispatch without a follow-up marker; the Issue stays closed and only the PR review is dispatched (payload carries _closed_followup=pr_open:PR#<n>). When the associated PR is merged/closed or cannot be confirmed, the rejection names detail.associated_pr_number / detail.associated_pr_state so callers can branch without guessing. Issue #6531: a dedup hit on duplicate_key / active_dispatch / duplicate_fingerprint means the handoff is already on record or running; it now returns HTTP 200 with handoff_result=ok, already_dispatched=true, idempotent=true, retryable=false and the original existing_seq/existing_status (reason_code=already_dispatched) instead of a failure-shaped skip. Real dispatch failures keep failed/rejected plus retryable=true. Issue #6909: qa_verdict skip responses also carry conflict_reason and suggestion; a QA conclusion produced after an aligned pass on the same head, whose verdict is non-pass or still carries unresolved Required items, dispatches coding remediation with reason=qa_verdict_superseded_dispatch instead of blocking. Issue #7247: a dispatch failure that created an event echoes event_seq and the stored failure_info, and sets dispatch_outcome=dispatched_failed; a failure with no created event sets dispatch_outcome=not_dispatched and carries no event_seq.",
   "type": "object",
   "properties": {
     "status": {
@@ -29,6 +29,26 @@
     "idempotent": {
       "type": "boolean"
     },
+    "already_dispatched": {
+      "type": "boolean",
+      "description": "Issue #6531: true when the handoff was not dispatched again because the same handoff is already on record or running (dedup hit). Paired with handoff_result=ok, idempotent=true and retryable=false: callers must treat it as success and NOT retry. Distinguishes 'already dispatched' from a real dispatch failure (handoff_result=failed/rejected + retryable=true)."
+    },
+    "dedup_kind": {
+      "type": "string",
+      "description": "Issue #6531: the gate kind that produced the idempotent success: duplicate_key | active_dispatch | duplicate_fingerprint. Attribution only; readers should branch on already_dispatched / retryable."
+    },
+    "dispatch_state": {
+      "type": "string",
+      "enum": [
+        "absent",
+        "pending",
+        "running",
+        "completed",
+        "failed",
+        "unknown"
+      ],
+      "description": "Issue #6531: registration state returned by GET /api/a2a/status. pending/running/completed = already dispatched, do not re-dispatch; absent/failed = no effective dispatch yet, retry is reasonable."
+    },
     "existing_status": {
       "type": "string",
       "description": "Issue #2248: status of the existing event returned on an idempotency_key hit."
@@ -47,7 +67,65 @@
     },
     "skipped": {
       "type": "string",
-      "description": "Skip code; 'queued' is a queue marker for a queued (not skipped) handoff, see queued."
+      "description": "Skip code from the closed enum in src/kernel/a2a_skip_contract.py. 'queued' is a queue marker for a queued (not skipped) handoff, see queued. Status-gate rejections (issue_closed / task_cancelled / issue_closed_prematurely) use the same HTTP 200 + ok=false + skipped=<reason> envelope as the other skips. An unregistered code is a server-side contract defect: it is returned as a failure envelope (HTTP 500, handoff_result=failed, retryable=true, skipped=unregistered_skip_reason) with the raw value in detail.skipped_raw, never passed through as a skipped success.",
+      "enum": [
+        "active_dispatch",
+        "agent_disabled",
+        "already_dispatched",
+        "already_taken_over",
+        "cross_channel_active",
+        "dedup_by_reviewed_head",
+        "dispatch_failed",
+        "downstream_running",
+        "duplicate_a2a",
+        "duplicate_fingerprint",
+        "duplicate_handoff",
+        "duplicate_key",
+        "duplicate_root_cause",
+        "duplicate_same_source",
+        "event_store_failed",
+        "folded_terminal",
+        "forward_skip_rejected",
+        "issue_closed",
+        "issue_closed_prematurely",
+        "issue_status_drift",
+        "needs_human_terminal",
+        "needs_human_terminal_intersect",
+        "node_disabled",
+        "not_in_scene",
+        "pr_subscription_a2a_disabled",
+        "processing_failed",
+        "qa_infra_error_retry",
+        "qa_review_downstream_coding_active",
+        "qa_review_same_head_duplicate",
+        "qa_verdict_duplicate",
+        "qa_verdict_head_aligned",
+        "qa_verdict_infra_error_retry",
+        "qa_verdict_mustfix_duplicate",
+        "queued",
+        "redispatch_context_empty",
+        "repo_mismatch",
+        "skill_binding_mismatch",
+        "skill_unresolvable",
+        "sre_subscribed",
+        "target_repo_capability_mismatch",
+        "target_repo_fallback_issue",
+        "target_repo_requirements_unverified",
+        "target_scene_missing_node",
+        "target_scene_not_found",
+        "target_scene_not_in_repo",
+        "task_cancelled",
+        "task_failed",
+        "terminal_event_replay",
+        "terminal_sre_skip_finalize_failed",
+        "terminal_sre_skipped",
+        "trigger_pipeline_false",
+        "unregistered_skip_reason",
+        "watchdog_redispatch_delivered",
+        "watchdog_redispatch_limit",
+        "watchdog_redispatch_terminal",
+        "window_passed"
+      ]
     },
     "queued": {
       "type": "boolean",
@@ -95,7 +173,7 @@
     },
     "reason_code": {
       "type": "string",
-      "description": "Issue #4811: stable machine-readable sub-reason. Current emitted set: agent_not_in_scene | node_disabled | skill_unresolvable | target_scene_unresolvable | downstream_running | active_dispatch | duplicate_dispatch | duplicate_handoff | already_taken_over | agent_disabled | forward_skip_rejected | processing_failed | event_store_failed | repo_mismatch | task_cancelled | pr_subscription_a2a_disabled | sre_subscribed | dispatch_failed | invalid_event | missing_query | invalid_repository | invalid_issue | invalid_agent | missing_agent | missing_repository | missing_issue | invalid_idempotency_key | repo_forbidden | repo_not_bound | invalid_token | issue_not_found | missing_target_scene | status_lookup_failed, plus the A2A_* target-resolution codes (A2A_TARGET_NOT_MANAGED, A2A_TARGET_ACCOUNT_OWNER, A2A_TARGET_INVALID_KEY, A2A_TARGET_INVALID_PROVIDER, A2A_MANAGED_LOOKUP_FAILED, A2A_UPSTREAM_NOT_FOUND, A2A_UPSTREAM_FORBIDDEN, A2A_UPSTREAM_UNREACHABLE). Unregistered skip codes are passed through verbatim for forward compatibility; treat unknown codes as non-retryable."
+      "description": "Issue #4811: stable machine-readable sub-reason. Current emitted set: agent_not_in_scene | node_disabled | skill_unresolvable | target_scene_unresolvable | downstream_running | active_dispatch | duplicate_dispatch | duplicate_handoff | already_taken_over | agent_disabled | forward_skip_rejected | processing_failed | event_store_failed | repo_mismatch | task_cancelled | pr_subscription_a2a_disabled | sre_subscribed | dispatch_failed | invalid_event | missing_query | invalid_repository | invalid_issue | invalid_agent | missing_agent | missing_repository | missing_issue | invalid_idempotency_key | repo_forbidden | repo_not_bound | invalid_token | issue_not_found | missing_target_scene | status_lookup_failed, plus already_dispatched (Issue #6531: dedup hit returned as idempotent success, see already_dispatched), plus the A2A_* target-resolution codes (A2A_TARGET_NOT_MANAGED, A2A_TARGET_ACCOUNT_OWNER, A2A_TARGET_INVALID_KEY, A2A_TARGET_INVALID_PROVIDER, A2A_MANAGED_LOOKUP_FAILED, A2A_UPSTREAM_NOT_FOUND, A2A_UPSTREAM_FORBIDDEN, A2A_UPSTREAM_UNREACHABLE). An unregistered skipped value fails closed as a failure (see skipped); reason_code may still carry a branch-specific code such as the QA infra_error reason."
     },
     "retryable": {
       "type": "boolean",
@@ -171,6 +249,107 @@
     "reanchor": {
       "type": "object",
       "description": "Issue #6406: self-heal path - switch/placement/usage/boundary for supplying payload.head_sha to re-anchor the alignment decision."
+    },
+    "conflict_reason": {
+      "type": "string",
+      "description": "Issue #6909 / #6939: stable machine-readable reason for the qa_verdict dispatch gate decision. On a rejection this is the skip code (qa_verdict_head_aligned / qa_verdict_duplicate / qa_verdict_infra_error_retry / qa_verdict_mustfix_duplicate). On a mustfix-unresolved allow it is qa_verdict_mustfix_unresolved. Readable companion to skipped/error_code so callers need not parse free text."
+    },
+    "suggestion": {
+      "type": "array",
+      "description": "Issue #6909 / #6939: next action paired with conflict_reason. On a rejection it is a structured list of actionable items (action / params / description / expected_result) so callers can pick the applicable force / task_kind path without reading --help or guessing. On a mustfix-unresolved allow it is a single-element list with a human-readable description telling the caller to fix the unresolved must-fix items and re-run QA.",
+      "items": {
+        "type": "object",
+        "required": [
+          "action",
+          "params",
+          "description",
+          "expected_result"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "request_qa_review | reanchor_head | procedure_dispatch | force_dispatch | wait_existing | retry_qa"
+          },
+          "params": {
+            "type": "object",
+            "description": "Exact request fields/values to send for this action."
+          },
+          "description": {
+            "type": "string",
+            "description": "When this action applies."
+          },
+          "expected_result": {
+            "type": "string",
+            "description": "What the caller observes after sending the action."
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "duplicated": {
+      "type": "boolean",
+      "description": "Issue #6282: duplicate hit marker. ok=true family (idempotent dispatch success): duplicate_key / duplicate_fingerprint / active_dispatch. ok=false family (skip envelope, additive key for machine distinction per #6406/#5270/#6909 consumers): qa_verdict_duplicate / qa_verdict_head_aligned. Created responses omit this key."
+    },
+    "existing_seq": {
+      "description": "Issue #6282: seq of the original already-dispatched event (idempotent hits only). Base semantics preserved (round-92 A14): explicit gate value, default 0 — never the verdict event's seq. The machine distinction for idempotent hits rides on duplicated=true.",
+      "type": "integer"
+    },
+    "qa_verdict": {
+      "type": "string",
+      "description": "Issue #6939: normalized QA verdict used by the dispatch gate. Values: pass = clean pass (no unresolved Critical/must-fix); pass_with_mustfix = pass with unresolved Critical/must-fix; fail; infra_error = QA session interrupted by infrastructure, not a review verdict. Statistics/display surfaces count pass_with_mustfix as pass.",
+      "enum": [
+        "pass",
+        "pass_with_mustfix",
+        "fail",
+        "infra_error"
+      ]
+    },
+    "qa_verdict_seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Issue #6939: seq of the QA event (round) the gate decision is anchored to; also the idempotency round key for mustfix dispatches."
+    },
+    "qa_verdict_head_sha": {
+      "type": "string",
+      "description": "Issue #6939: PR head sha the QA verdict was anchored to."
+    },
+    "qa_round": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Issue #6939: QA review round number extracted from the verdict event (0 when unknown)."
+    },
+    "mustfix_unresolved": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Issue #6939: count of unresolved Critical/must-fix items in the current QA round. 0 = clean pass; >0 allows coding re-dispatch without force."
+    },
+    "mustfix_summary": {
+      "type": "string",
+      "description": "Issue #6939: excerpt of the QA conclusions that still carry unresolved Critical/must-fix items, carried into the coding context and gate response."
+    },
+    "degraded_actions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Issue #7056: executable degraded actions attached to a disabled-skip response (alternative channel or manual step), so the caller can recover without parsing free text."
+    },
+    "dispatch_outcome": {
+      "type": "string",
+      "enum": [
+        "not_dispatched",
+        "dispatched_failed"
+      ],
+      "description": "Issue #7247: whether a dispatch failure created an event. dispatched_failed = the event exists (event_seq present) and the dispatch phase failed; not_dispatched = a failure with no created event (event_seq absent). Gate/skip rejections use handoff_result=rejected without this field."
+    },
+    "event_seq": {
+      "type": "integer",
+      "description": "Issue #7247: seq of the event created for this handoff, echoed on a dispatch failure (dispatched_failed) together with failure_info. Absent when no event was created."
+    },
+    "failure_info": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Issue #7247: structured failure written to events.failure_info when a created event ends failed (error_type, error_code, retryable, manual_redispatch_required, failed_node/suggested_action, suggested_command, ...). Echoed as stored, without internal stack/credentials."
     }
   },
   "required": [

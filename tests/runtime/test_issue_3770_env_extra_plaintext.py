@@ -324,8 +324,15 @@ def test_write_channel_holds_only_owner_lock_in_three_db_topology(monkeypatch):
     from src.kernel.owner_db import owner_lock
     import src.kernel.session_manager as sm
 
+    class _OwnerConn:
+        pass
+
+    runtime_conn = _OwnerConn()
     monkeypatch.setattr(db_registry, "uses_own_dsn",
                         lambda domain: (domain or "").lower() == "runtime")
+    monkeypatch.setattr(db_registry, "domain_db",
+                        lambda domain: runtime_conn
+                        if (domain or "").lower() == "runtime" else None)
     rt_lock = owner_lock("runtime")
     assert not rt_lock._is_owned()
 

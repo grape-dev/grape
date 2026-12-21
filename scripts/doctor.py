@@ -12,6 +12,7 @@
   8. .env 编码安全性（是否含非 ASCII 字符、是否有 encoding 风险）
   9. 目录权限（data/ 可写）
  10. 公网 IP 探测开关状态
+ 11. 前端构建产物与关键静态资源 Content-Type
 
 用法：
   python scripts/doctor.py          # 全量检查（检查结果含修复建议）
@@ -31,6 +32,9 @@ import shutil
 # 确保项目根目录在 sys.path
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
+
+# 产物相对路径与构建命令的唯一来源（Issue #6752），避免与启动侧各自漂移。
+from src.api.frontend_assets import BUILD_COMMAND, VUE_DIST_RELPATH  # noqa: E402
 
 
 class CheckResult:
@@ -342,6 +346,80 @@ def check_auto_detect_url():
     )
 
 
+FRONTEND_DIST_RELPATH = ("src", "api", *VUE_DIST_RELPATH)
+# 关键静态资源及其可接受的 Content-Type。CSS 固定为 text/css；JS 的标准类型随
+# Python mimetypes / 系统 mime 库在 application/javascript 与 text/javascript
+# 之间变化，两者都接收；text/html 才是不挂载时 SPA 兜底的真实故障（Issue #6752）。
+FRONTEND_CONTENT_TYPES = (
+    ("assets/css/app.css", ("text/css",)),
+    ("viewjs/login-view.js", ("application/javascript", "text/javascript")),
+)
+FRONTEND_BUILD_FIX = f"{BUILD_COMMAND}（Node.js >= 18），然后重启服务"
+
+
+def _probe_static_content_type(base_url, relpath, timeout=2.0):
+    """请求一次静态资源，返回 (服务是否可达, Content-Type)。"""
+    import urllib.error
+    import urllib.request
+
+    url = f"{base_url.rstrip('/')}/static-vue/{relpath}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return True, resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        return True, f"HTTP {e.code}"
+    except Exception:
+        return False, ""
+
+
+def check_frontend_assets(project_root=None, base_url=None):
+    """11. 前端构建产物与关键静态资源 Content-Type 校验（Issue #6752）。"""
+    root = project_root or _PROJECT_ROOT
+    dist_dir = os.path.join(root, *FRONTEND_DIST_RELPATH)
+
+    if not os.path.isdir(dist_dir):
+        return CheckResult(
+            "前端静态产物", "warn",
+            "src/api/frontend/static-dist 缺失，/static-vue 不会挂载（CSS/JS 回落为 text/html）",
+            FRONTEND_BUILD_FIX
+        )
+
+    missing = [rel for rel, _ in FRONTEND_CONTENT_TYPES
+               if not os.path.isfile(os.path.join(dist_dir, rel))]
+    if missing:
+        return CheckResult(
+            "前端静态产物", "error",
+            f"构建产物缺件: {', '.join(missing)}",
+            "重新构建：" + FRONTEND_BUILD_FIX
+        )
+
+    base = (base_url or os.environ.get("GRAPE_DOCTOR_BASE_URL")
+            or f"http://127.0.0.1:{os.environ.get('GRAPE_PORT', '3000')}")
+    mismatches = []
+    reachable = False
+    for rel, allowed in FRONTEND_CONTENT_TYPES:
+        ok, content_type = _probe_static_content_type(base, rel)
+        reachable = reachable or ok
+        if ok and content_type.split(";")[0].strip().lower() not in allowed:
+            mismatches.append(f"{rel} -> {content_type or '<empty>'}（期望 {' / '.join(allowed)}）")
+
+    if mismatches:
+        return CheckResult(
+            "前端静态产物", "error",
+            "Content-Type 不符: " + "; ".join(mismatches),
+            "确认构建产物已生成并重启服务：" + FRONTEND_BUILD_FIX
+        )
+    if not reachable:
+        return CheckResult(
+            "前端静态产物", "skip",
+            "构建产物完整；服务未运行，启动后可用本项复检 Content-Type"
+        )
+    return CheckResult(
+        "前端静态产物", "ok",
+        "Content-Type 正确: " + ", ".join(rel for rel, _ in FRONTEND_CONTENT_TYPES)
+    )
+
+
 def run_all_checks():
     """运行全部检查，返回 (results, exit_code)。"""
     checks = [
@@ -355,6 +433,7 @@ def run_all_checks():
         check_env_encoding(),
         check_data_dir(),
         check_auto_detect_url(),
+        check_frontend_assets(),
     ]
 
     has_error = any(c.status == "error" for c in checks)

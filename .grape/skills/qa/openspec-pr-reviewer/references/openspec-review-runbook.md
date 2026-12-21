@@ -95,6 +95,7 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
 ```
 
 - **同一条评论内并列两份结论**，例如：`开源合规：✅ 通过（0 项不符合）` + `坏味道审查：5 项发现（1 Critical/2 Required/2 Suggestion）`；不得因坏味道结果改写合规结论，也不得只发其中一轨。
+- **405 / 已合入 MR（Issue #7056）**：PR 已合入/关闭后上游返回 405，`pulls comments create` 默认自动改投唯一关联 Issue 并返回 2xx + `degraded=true` / `comment_target.used=true`（无需传参）；无法解析唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue` / `pr_comment_linked_issue_unresolved`，body 明确「PR 评论未写入」，此时把结论写入 `tasks complete` 的 result_text。仅当显式传 `allow_merged_fallback=false` 时才 fail-closed 返回 422 + `error_code=pr_comment_channel_closed`。任何 422 都不得静默当作已发布。
 - **comment id 回读（Issue #585）**：`--json-out` 返回 JSON，取 `note_id`/`id` 字段记入 `tasks complete` 的 artifacts。
 - 发布失败重试 ≤3 次；仍失败 → Issue 评论说明 + 标注人工介入。
 
@@ -147,7 +148,8 @@ grape feedback submit --json '{
 |------|------|
 | `pulls files` 无 patch 字段 | 大 diff 被截断 → 用 `git-repo contents --ref {head_sha}` 拉全文；仍缺 → 标「需人工复核」 |
 | `pulls files` 文件清单不全 | Issue #585：不带 `--page` 时 CLI 自动翻页拉全（`_pagination.has_more` 可核验）；带 `--page N` 只取单页、页满 stderr 告警；超大 PR 用 `git-repo tree`（GitHub 可 `--depth recursive`）兜底核对清单 |
-| `pulls comments create` 返回 422 | Issue #585：仍失败 → 降级 `git-repo issues comments create --number {PR_NUMBER}`（PR=issue 语义等价）发布报告 |
+| `pulls comments create` 返回 422（非 `pr_comment_channel_closed`） | 请求体校验失败：按响应 `error_code`/`message` 修正 `--json` body 后重投 **同一 PR**；不要改投 `issues comments create --number {PR_NUMBER}`（PR 与 Issue 号段独立，会写到无关对象） |
+| `pulls comments create` 返回 405 / `pr_comment_channel_closed` | PR 已合入/关闭，PR 评论通道关闭（Issue #7056）：默认已自动回退到唯一关联 Issue（2xx + `degraded=true`/`comment_target`），无需传参；仅在显式 `allow_merged_fallback=false` 时才 422 未写入。无唯一关联 Issue（`pr_comment_no_linked_issue` / `pr_comment_linked_issue_unresolved`）→ 结论写 `tasks complete` 的 result_text，不静默当作已发布 |
 | `commits` 未含 PR head | 用 `pulls get` 的 head sha 过滤；per_page 不足加大分页 |
 | `pulls commits` 报「命令不存在」 | 预期行为：该子命令不存在，改用 `git-repo commits` + base..head sha 过滤 |
 | 坏味道条目判不出（阈值类写法上下文合理） | 标「需人工复核」，不判发现；不因无证据推测 |

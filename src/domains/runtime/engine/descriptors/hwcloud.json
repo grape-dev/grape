@@ -23,7 +23,7 @@
     ],
     "impl": "hwcloud_acp"
   },
-  "model_config_path": "",
+  
   "usage_retry": true,
   "device_known": false,
   "capabilities": {

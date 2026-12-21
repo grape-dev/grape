@@ -1,4 +1,4 @@
-"""Issue #2292：pre-push 守卫 canonical lock 导入 + fail-open 修复指引 + 冒烟自检回归。
+"""Issue #2292 / #7595：pre-push 守卫 canonical lock 导入 + fail-closed 修复指引 + 冒烟自检回归。
 
 背景（用户反馈 5479/5492/5493/5508）：worker 部署树不再保证存在顶层
 ``src/lock.py``（#2010 之后 canonical 实现在 ``src/kernel/lock.py``），
@@ -8,9 +8,9 @@ pre-push 钩子非零退出阻断**全部** ``grape git push``——每个 codin
 
 与 #2147（PR #1275，同根因）同修法，本用例固化：
 1. 租约三处导入走 canonical ``src.kernel.lock``，源码中旧顶层导入绝迹；
-2. 钩子自检依赖 ``HOOK_DEP_MODULES`` 与 canonical 路径对齐（部署树不再恒 fail-open）；
-3. 守卫自身异常（含 lock 模块缺失）fail-open：stderr 有 ``[branch-guard] WARNING``
-   + 可执行修复指引，push 不被阻断；真实违规（租约冲突/PR 已合并）仍 return 1；
+2. 钩子自检依赖 ``HOOK_DEP_MODULES`` 与 canonical 路径对齐（部署树不再恒按依赖缺失阻断）；
+3. 守卫自身异常（含 lock 模块缺失）fail-closed：stderr 有 ``[branch-guard] BLOCKED``
+   + 可执行修复指引，push 被阻断；真实违规（租约冲突/PR 已合并）仍 return 1；
 4. 钩子模板版本指纹随模板变化递增，存量 worktree 钩子自愈升级（#2028 教训）；
 5. ``scripts/install-worker.sh`` 冒烟自检覆盖 ``src.kernel.lock``（含旧别名
    ``src.lock``）与新布局 ``branch_guard``，坏包直接拒绝升级并指认缺失模块。
@@ -75,7 +75,7 @@ def test_branch_guard_source_has_no_legacy_top_level_lock_import():
 
 
 def test_hook_dep_modules_point_to_canonical_layout():
-    """钩子自检依赖必须直接校验新布局导入路径，否则部署树守卫恒 fail-open。"""
+    """钩子自检依赖必须直接校验新布局导入路径，否则部署树守卫自检失准。"""
     assert "src.kernel.lock" in bg.HOOK_DEP_MODULES
     assert "src.lock" not in bg.HOOK_DEP_MODULES
     assert bg._missing_hook_deps() == []
@@ -130,10 +130,10 @@ def test_existing_hook_usable_accepts_freshly_installed_hook(tmp_path):
     assert bg._existing_hook_usable(hook, "gitcode:other/repo") is False
 
 
-# ===================== 3. fail-open / fail-closed 边界（AC3） =====================
+# ===================== 3. fail-closed 边界（AC3） =====================
 
-def test_hook_entry_code_fail_open_with_repair_hint_when_lock_missing(tmp_path):
-    """模拟 lock 模块缺失的守卫：钩子进程必须 exit 0 且告警含可执行修复指引。"""
+def test_hook_entry_code_fail_closed_with_repair_hint_when_lock_missing(tmp_path):
+    """模拟 lock 模块缺失的守卫：钩子进程必须 exit 1 且告警含可执行修复指引。"""
     fake = tmp_path / "fake_guard.py"
     fake.write_text(
         "raise ImportError(\"cannot import name 'lock' from 'src'\")\n",
@@ -142,9 +142,9 @@ def test_hook_entry_code_fail_open_with_repair_hint_when_lock_missing(tmp_path):
     code = bg._hook_entry_code(str(tmp_path), str(fake))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr          # push 不被阻断
-    assert "[branch-guard] WARNING" in r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr          # 依赖缺失必须阻断
+    assert "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     # Issue #2923：只给可读中文结论，原始 ImportError 文案不得回流 stderr。
     assert "守卫自身异常" in r.stderr
     assert "cannot import name 'lock'" not in r.stderr
@@ -154,8 +154,8 @@ def test_hook_entry_code_fail_open_with_repair_hint_when_lock_missing(tmp_path):
     assert "Traceback" not in r.stderr           # 不给裸栈
 
 
-def test_hook_main_fail_open_on_kernel_lock_import_error(monkeypatch, capsys):
-    """线上形态：新布局 lock 导入失败不得阻断 push——告警 + return 0。"""
+def test_hook_main_fail_closed_on_kernel_lock_import_error(monkeypatch, capsys):
+    """线上形态：新布局 lock 导入失败必须阻断 push——告警 + return 1。"""
 
     def _boom(*a, **k):
         raise ModuleNotFoundError("No module named 'src.kernel.lock'",
@@ -163,11 +163,12 @@ def test_hook_main_fail_open_on_kernel_lock_import_error(monkeypatch, capsys):
 
     monkeypatch.setattr(bg, "acquire_branch_lease", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert "[branch-guard] WARNING" in err and "fail-open" in err
+    assert "[branch-guard] BLOCKED" in err
+    assert "reason_code=dependency-unavailable" in err
     # Issue #2923：只给可读中文结论，不回传模块名/异常原文。
-    assert "分支守卫运行异常" in err
+    assert "推送已阻断" in err
     assert "src.kernel.lock" not in err
 
 
@@ -182,19 +183,20 @@ def test_hook_main_missing_dependency_reports_repair_hint(monkeypatch, capsys):
 
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     # Issue #2923：只给可读中文结论，不回传模块名/ImportError 原文。
-    assert "分支守卫依赖缺失" in err and "fail-open" in err
+    assert "分支守卫依赖缺失" in err and "推送已阻断" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "src.kernel.lock" not in err
     assert "install-worker" in err or "升级" in err
 
 
-def test_hook_entry_code_fail_open_on_tree_missing_kernel_lock(tmp_path):
-    """端到端模拟「部署树缺 src/kernel/lock.py」：钩子进程 exit 0 + 可照做的告警。
+def test_hook_entry_code_fail_closed_on_tree_missing_kernel_lock(tmp_path):
+    """端到端模拟「部署树缺 src/kernel/lock.py」：钩子进程 exit 1 + 可照做的告警。
 
     这贴近用户反馈 5479 的真实形态：钩子按文件路径加载真实 branch_guard，但安装树
-    里没有 lock 模块。push 不得被阻断，且 stderr 必须能直接指向修复动作。
+    里没有 lock 模块。push 必须被阻断，且 stderr 必须能直接指向修复动作。
     """
     tree = tmp_path / "tree"
     engine = tree / "src" / "domains" / "runtime" / "engine"
@@ -211,9 +213,9 @@ def test_hook_entry_code_fail_open_on_tree_missing_kernel_lock(tmp_path):
     code = bg._hook_entry_code(str(tree), str(engine / "branch_guard.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input=_ref_line(), text=True, capture_output=True)
-    assert r.returncode == 0, r.stderr
-    assert "[branch-guard] WARNING" in r.stderr
-    assert "fail-open" in r.stderr
+    assert r.returncode == 1, r.stderr
+    assert "[branch-guard] BLOCKED" in r.stderr
+    assert "reason_code=dependency-unavailable" in r.stderr
     # Issue #2923：告警只给可读中文结论，原始模块名/异常原文不得回流。
     assert "分支守卫依赖缺失" in r.stderr
     assert "src.kernel.lock" not in r.stderr
@@ -221,7 +223,7 @@ def test_hook_entry_code_fail_open_on_tree_missing_kernel_lock(tmp_path):
 
 
 def test_hook_main_still_blocks_on_lease_conflict(monkeypatch, capsys):
-    """fail-open 只兜守卫自身异常：租约冲突等正常阻断仍 return 1。"""
+    """真实拦截边界：租约冲突等正常阻断仍 return 1。"""
     monkeypatch.setattr(
         bg, "acquire_branch_lease",
         lambda *a, **k: {"ok": False, "reason": "branch_locked",
@@ -234,7 +236,7 @@ def test_hook_main_still_blocks_on_lease_conflict(monkeypatch, capsys):
 
 
 def test_hook_main_still_blocks_when_pr_already_merged(monkeypatch, capsys):
-    """真实违规不因 fail-open 兜底而放行。"""
+    """真实违规不因降级兜底而放行。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",

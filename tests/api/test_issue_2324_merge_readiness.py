@@ -228,12 +228,15 @@ def test_merge_route_schema_all_missing_blocks():
 def test_merge_route_unknown_provider_fail_open():
     """非 gitcode → unknown，合入路径按原流程继续（fail-open）。"""
     resp, calls = _merge_with(_detail(), provider="github")
-    assert resp == {"merged": True, "sha": "abc"}
+    # Issue #7171：响应追加 landed_sha 对账字段（上游返回 sha 即实际落树 sha）。
+    assert resp["merged"] is True and resp["sha"] == "abc"
+    assert resp["landed_sha"] == "abc"
     assert any(m == "PUT" and url.endswith("/merge") for m, url in calls)
 
 
 def test_merge_route_ready_passes():
     """自动合入路径：判定可合入 → 正常调用上游 merge。"""
     resp, calls = _merge_with(_detail(approval_reviewers=[{"login": "alice"}]))
-    assert resp == {"merged": True, "sha": "abc"}
+    assert resp["merged"] is True and resp["sha"] == "abc"
+    assert resp["landed_sha"] == "abc"
     assert any(m == "PUT" and url.endswith("/merge") for m, url in calls)

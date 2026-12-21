@@ -18,6 +18,7 @@ import threading
 import time
 
 from src.kernel.config import log
+from src.domains.mgmt.user.credential_health import BOT_STATUS_INACTIVE
 
 STATUS_OK = "ok"
 STATUS_INVALID = "invalid"
@@ -27,7 +28,9 @@ BOT_TOKEN_INVALID_ERROR_CODE = "BOT_TOKEN_INVALID"
 # 重绑入口：仓库 bot token 与管理设置同页；账户类 token 仍走 /#account。
 REBIND_URL = "/#settings"
 
-_INVALID_STORED = frozenset({"expired", "invalid"})
+# 失效记忆值域：库内既有 ``invalid``/``expired`` 与新写侧 ``denied`` 同属失效，
+# 与凭据健康投影共用一份映射（单处定义见 credential_health.BOT_STATUS_INACTIVE）。
+_INVALID_STORED = BOT_STATUS_INACTIVE
 
 # 数值五源（QA F2）：TTL=300s 取 git-credential 端点 `expires_in` 刷新提示
 # （`_CREDENTIAL_TTL=600s`）的 1/2——探测结果在该窗口内复用，单仓凭据换券

@@ -28,6 +28,13 @@ from src.domains.runtime.engine import skill_materialize as sm
 from src.domains.runtime.engine.task_log_stream import build_skill_source_message, _to_payload
 
 
+@pytest.fixture(autouse=True)
+def _no_verify_wait(monkeypatch):
+    # Issue #6862：本文件用例验证的是判定口径，不验证等待时序——等待预算置 0 让判定
+    # 保持单次快照即时性（延迟注入与时序用例在 test_issue6862_skill_materialize_timing.py）。
+    monkeypatch.setenv(sm.VERIFY_WAIT_ENV, "0")
+
+
 def _mk_skill(skill_dir: str, name: str, with_md=True, fallback=False):
     d = os.path.join(skill_dir, name)
     os.makedirs(d, exist_ok=True)

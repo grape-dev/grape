@@ -432,7 +432,7 @@ def test_abort_redispatches_same_node_never_next(client, monkeypatch):
     # 重派的接缝是 abort 实际调用的服务内通道（Issue #2517 起 abort 走 redispatch_event_internal，
     # 它显式跳过 30s 用户级幂等门；公共 HTTP 路由不在 abort 路径上）
     monkeypatch.setattr(evmod, "redispatch_event_internal",
-                        lambda seq, user=None: seen.update(seq=seq) or
+                        lambda seq, user=None, **kw: seen.update(seq=seq) or
                         {"status": "redispatched", "task_id": "t_again_2", "event_seq": seq})
     r = client.post(f"/api/takeover/sessions/{sid}/abort", json={"reason": "环境不对"})
     assert r.status_code == 200, r.text
@@ -643,7 +643,7 @@ def test_abort_redispatches_node_by_default(client, monkeypatch):
 
     calls = {}
 
-    def _fake_redispatch(seq, user=None):
+    def _fake_redispatch(seq, user=None, **kw):
         calls.update({"seq": seq, "user": (user or {}).get("username")})
         from src.api.event_store import reset_event_terminal
         reset_event_terminal(seq)

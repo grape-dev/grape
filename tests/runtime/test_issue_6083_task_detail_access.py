@@ -174,7 +174,13 @@ class TestTakeoverContextAccessClosed:
             make_takeover_client({"id": "u6083-bob", "username": "bob"}), "9999")
         assert denied.status_code == 404
         assert missing.status_code == 404
-        assert denied.json() == missing.json() == {"detail": "not found"}
+        # 越权与空态同形同文：差异只允许是调用方自己传入的 issue_number 回显，
+        # 不能因「任务存在但不可见」而改变结构或 code。
+        assert set(denied.json()) == set(missing.json())
+        assert set(denied.json()["detail"]) == set(missing.json()["detail"])
+        assert denied.json()["detail"]["code"] == missing.json()["detail"]["code"] == 404
+        assert "6083" in denied.json()["detail"]["message"]
+        assert "9999" in missing.json()["detail"]["message"]
         flat = denied.text.lower()
         for key in ("alice", "env_extra", "grapkey", "token", "credential"):
             assert key not in flat

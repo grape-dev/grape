@@ -18,6 +18,7 @@ from src.domains.mgmt.user.org_db import (
     is_org_personal,
     list_bindable_repos,
     list_org_repos,
+    org_exists,
     set_managed_repo_analysis_branch,
     transfer_managed_repo_to_org,
     unbind_managed_repo_from_org,
@@ -71,9 +72,16 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
     # 立即把 AI 台账写成 queued，再进入短去抖（ANALYSIS_LINK_DEBOUNCE_SECONDS）。自动分析不是同步完成，
     # 前端若在去抖窗口内只看到旧的 ready，会误以为“没在分析”而停止轮询。
     try:
-        from src.domains.mgmt.org_repo_map import mark_ai_status
+        from src.domains.mgmt.org_repo_map import (
+            NO_ENGINE_ANALYSIS_ERROR, analysis_engine_ready, mark_ai_status)
 
-        mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
+        # 没有能认领分析的在线引擎时，排队不会前进：直接落 failed + 原因，
+        # 避免页面把「无人执行」显示成「排队中」。探测故障（None）按未知处理。
+        if analysis_engine_ready() is False:
+            mark_ai_status(org_id, repo_key, "failed", error=NO_ENGINE_ANALYSIS_ERROR,
+                           triggered_by="link")
+        else:
+            mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
     except Exception as exc:  # noqa: BLE001 - 状态写入失败不阻断绑定
         log.warning(f"org repo map mark queued failed org={org_id} repo={repo_key}: {exc}")
 
@@ -517,7 +525,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
         return _repo_payload(row)
     allowed_source_org_id = ""
     if current_org:
-        if is_org_personal(current_org):
+        if is_org_personal(current_org) or not org_exists(current_org):
+            # 个人组织或已删除组织的孤儿归属都可以从源组织转入。
             allowed_source_org_id = current_org
         else:
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")

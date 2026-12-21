@@ -176,6 +176,9 @@ def _fake_modules(tmp_path, captured, *, linked_repos, task_errors, done_event):
     repogit.WorkspaceBaselineError = type("WorkspaceBaselineError", (Exception,), {})
     repogit.is_git_agent.return_value = False
     repogit.issue_num_from.return_value = ""
+    repogit.repo_session_mismatch_block.return_value = None
+    repogit.target_linked_repos_from_env.return_value = []
+    repogit.target_repo_writable_block.return_value = (None, [])
     repogit._read_scene_work_branch.return_value = ""
     repogit.ensure_linked_repo_worktrees.return_value = []
     repogit.inject_git_write_context.side_effect = (
@@ -202,6 +205,8 @@ def _fake_modules(tmp_path, captured, *, linked_repos, task_errors, done_event):
     transient_retry = mock.MagicMock(name="transient_retry")
     transient_retry.retry_transient_task.return_value = False
     transient_retry.format_stream_failure_result.return_value = ""
+    transient_retry.TASK_ERROR_SLOTS = 5
+    transient_retry.resolve_failure_retry_record.return_value = {}
 
     failure_attribution = mock.MagicMock(name="failure_attribution")
     failure_attribution.failure_summary.return_value = "test failure summary"

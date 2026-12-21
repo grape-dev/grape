@@ -32,6 +32,7 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -43,6 +44,83 @@ COOLDOWN_SEC = 3600
 #: 对齐失败落库的 host_status / step（前端「待重试」可见，不阻塞其它仓）
 PENDING_STATUS = "webhook_pending"
 PENDING_STEP = "webhook_alignment"
+
+#: Issue #7037：平台上只有仓库 admin 才能建的 hook 在无托管人时落终态，
+#: 不再进入 15min 重试队列（GitHub 对无权限建 hook 回伪 404，重试必然失败）。
+ADMIN_REQUIRED_STATUS = "admin_required"
+ADMIN_REQUIRED_STEP = "webhook_admin_required"
+
+#: Issue #7037：对齐/重建失败的结构化载体。调用方按 ``error_code`` 分支，
+#: 不再对文案做 ``in`` 匹配——文案一改，分类就静默退回 502。
+WEBHOOK_ADMIN_REQUIRED = "REPO_ADMIN_REQUIRED"
+WEBHOOK_SECRET_NOT_APPLICABLE = "WEBHOOK_SECRET_NOT_APPLICABLE"
+WEBHOOK_URL_NOT_CONFIGURED = "WEBHOOK_URL_NOT_CONFIGURED"
+WEBHOOK_NO_CREDENTIAL = "WEBHOOK_NO_CREDENTIAL"
+
+
+class WebhookAlignError(RuntimeError):
+    """一次对齐/重建失败的分类结果；``str()`` 仍是给人看的那句话。"""
+
+    def __init__(self, error_code: str, message: str):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+from src.domains.mgmt.user.host_status import TERMINAL
+
+#: Issue #7037：对齐失败可归入结果语义时落终态，不再每轮重试写原始 404。
+#: 集合来自 ``host_status.TERMINAL``（唯一来源），不在本模块再手写一份——
+#: 终态词表原先在四处各自枚举，新增一种就要同步四处，漏一处会出现
+#: 「列表压平成缺凭据」或「重试队列永远不收敛」。
+_TERMINAL_ALIGN_ACTIONS = frozenset(TERMINAL)
+
+#: 可作为「仓库 admin 身份」的候选令牌来源。GitHub 用 bot token 建 hook 必 404；
+#: 只有托管人个人令牌 / 历史 admin OAuth 令牌 / rc webhook 行（或调用方显式注入的
+#: resolver 令牌）具备 admin 概率。bot 类候选不足以承担建 hook。
+_ADMIN_CAPABLE_SOURCES = frozenset(
+    {"host_user", "platform_column", "repo_credential", "resolver"})
+
+
+def _admin_token_available(candidates) -> bool:
+    """候选链里是否存在 admin 身份的令牌（按 source 判定，不读取令牌值）。"""
+    return any(str(src or "") in _ADMIN_CAPABLE_SOURCES
+               for src, _tok in (candidates or []))
+
+
+def _github_without_admin(repo_key: str, cfg: dict, candidates) -> bool:
+    """Issue #7037：GitHub 方言 + 无托管人 + 无 admin 令牌 → 需管理员授权。
+
+    只对 GitHub webhook 方言生效（``github_web``）：该平台 webhook 只能由仓库 admin
+    管理。其它平台（含 GitCode/Gitee/GitLab）保持既有路径，不改变行为。
+    """
+    if str((cfg or {}).get("webhook_dialect") or "") != "github_web":
+        return False
+    try:
+        from src.domains.mgmt.user.db import get_host_user_id
+
+        uid = str(get_host_user_id(repo_key) or "")
+    except Exception as e:  # noqa: BLE001 - 读不到托管人按「无托管人」处理
+        log.warning(f"webhook alignment: read host user failed ({repo_key}): {e}")
+        uid = ""
+    if uid and uid not in ("0", "None"):
+        return False
+    return not _admin_token_available(candidates)
+
+
+def terminal_align_status(repo_key: str) -> str | None:
+    """仓库已落的终态名（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒），未落则 None。
+
+    终态共享同一作用：重试队列与对账短路，避免每轮重写同一个失败。返回**具体**
+    终态而不是布尔——对账 items 要按原样回填，四个终态的原因不能都归成「需授权」。
+    """
+    try:
+        from src.domains.mgmt.user.db import get_host_status
+
+        status = str(get_host_status(repo_key) or "")
+        return status if status in _TERMINAL_ALIGN_ACTIONS else None
+    except Exception as e:  # noqa: BLE001 - 状态读失败按未落终态，走正常判定
+        log.warning(f"webhook alignment: read host status failed ({repo_key}): {e}")
+        return None
 
 #: 触发对账的「密钥类」reason。
 #: 落库实际值来自 `insight.webhook_rejects.reject_reason`（`absent` / `mismatch`），
@@ -289,6 +367,24 @@ def _default_token_candidates(repo_key: str) -> list[tuple[str, str]]:
     return out
 
 
+def candidates_with_caller_token(repo_key: str, token: str) -> list[tuple[str, str]]:
+    """调用方令牌置顶的候选链：其后接默认候选链（同令牌去重）。
+
+    调用方令牌只表达「这次操作的人也想试一次」，不代表该仓已有 admin 身份：
+    平台管理员代他人仓重建时，其个人令牌未必是仓库 admin，仍须回落到库内托管人
+    令牌；反之在有托管人的仓里，默认链首位就是托管人，也没有被遮蔽的理由。
+    """
+    out: list[tuple[str, str]] = []
+    _tok = str(token or "")
+    if _tok:
+        out.append(("resolver", _tok))
+    for source, cand in _default_token_candidates(repo_key):
+        if _tok and cand == _tok:
+            continue
+        out.append((str(source), str(cand)))
+    return out
+
+
 def _paged_scan(sql: str, params: tuple = (), page_size: int = _PAGED_SCAN_SIZE) -> list[tuple]:
     """分页扫描（短锁）：每页只持 db_lock 取一页，锁内不做全表 fetchall。
 
@@ -332,17 +428,23 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
         owner_webhook_mode,
         resolve_use_path_b,
     )
+    from src.domains.mgmt.user.host_status import TERMINAL
     from src.kernel.repo_key import parse_repo_key
 
     # Issue #5374 复审：失败分支会把 webhook_id 清 0（旧 hook 已删），若只按
     # webhook_id>0 选，该仓下一轮不再被选中 → 永远停在 pending。pending 行一并纳入。
+    # 但终态（admin_required / repo_moved / repo_deleted / credential_denied）不得再进
+    # 重试队列——否则持续占满有限批（limit）头部、饿死后面真正待迁的仓。
+    _terminal_ph = ",".join("?" for _ in TERMINAL)
     raw = _paged_scan(
-        "SELECT repo_key, webhook_id FROM managed_repos "
+        "SELECT repo_key, webhook_id, host_status FROM managed_repos "
         "WHERE (COALESCE(webhook_id, 0) > 0 OR COALESCE(host_status, '') = ?) "
+        "AND COALESCE(host_status, '') NOT IN (" + _terminal_ph + ") "
         "AND COALESCE(webhook_secret, '') = ''",
-        (PENDING_STATUS,))
+        (PENDING_STATUS, *TERMINAL))
+    _pending_rows: list[dict] = []
     rows: list[dict] = []
-    for repo_key, hook_id in raw:
+    for repo_key, hook_id, host_status in raw:
         try:
             provider, owner, repo = parse_repo_key(repo_key)
         except Exception as e:  # noqa: BLE001 - 脏 repo_key 跳过，不阻塞整批
@@ -358,9 +460,14 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
         if not owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
             # 路径 A：hook 密码由方言 bot token 承担，没有「随机密钥」概念
             continue
-        rows.append({"repo_key": repo_key, "provider": provider, "owner": owner,
-                     "repo": repo, "hook_id": int(hook_id or 0), "cfg": cfg})
-    return rows
+        _row = {"repo_key": repo_key, "provider": provider, "owner": owner,
+                "repo": repo, "hook_id": int(hook_id or 0), "cfg": cfg}
+        if host_status == PENDING_STATUS:
+            # 待重试的失败仓放队尾：先推进尚未尝试的仓，失败仓不阻塞队列头
+            _pending_rows.append(_row)
+        else:
+            rows.append(_row)
+    return rows + _pending_rows
 
 
 def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool = True,
@@ -380,6 +487,7 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
         owner_webhook_mode,
         resolve_use_path_b,
     )
+    from src.domains.mgmt.vcs.factory import webhook_secret_migration_protected
     from src.kernel.repo_key import parse_repo_key
 
     if rows_provider is not None:
@@ -399,8 +507,11 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
                 summary["skipped"] += 1
                 continue
             cfg = get_hosting_provider_config(provider)
-            if owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
-                # owner 模式：secret 是唯一真源，必须保留
+            if webhook_secret_migration_protected(provider) or owner_webhook_mode(
+                    cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
+                # 迁移保护（版本无关：vcs 层 webhook_secret_migration_protected 硬编码
+                # gitcode，新旧进程判定一致，可在切开关**之前**独立部署）或 owner 模式
+                # （含 webhook_path_b 的 gitlab_v4 / 迁移后 gitcode）：secret 是唯一真源，必须保留。
                 summary["skipped"] += 1
                 continue
         except Exception as e:  # noqa: BLE001 - 判不了就跳过，绝不误清
@@ -475,8 +586,17 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         # 候选令牌逐个尝试（托管人 → 平台列 → rc webhook → bot）：历史仓的
         # admin token 可能只落在其中一路，只试第一个会让整批落 pending。
         _candidates = _candidate_tokens(resolver, repo_key)
+        if _github_without_admin(repo_key, cfg, _candidates):
+            # Issue #7037：GitHub 无托管人且无 admin 令牌 → 建 hook 必然 404。
+            # 落终态「需管理员授权」并移出重试队列，不再尝试 bot token。
+            set_host_status(repo_key, ADMIN_REQUIRED_STATUS, ADMIN_REQUIRED_STEP,
+                            "repository admin authorization required")
+            log.info(f"webhook alignment: {repo_key} admin authorization required")
+            return {"repo_key": repo_key, "action": ADMIN_REQUIRED_STATUS,
+                    "provider": row["provider"], "old_hook_id": _hook_id}
         if not _candidates:
-            raise RuntimeError("no credential available (owner admin required)")
+            raise WebhookAlignError(WEBHOOK_NO_CREDENTIAL,
+                                    "no credential available (owner admin required)")
         try:
             from src.kernel.otel import feature_span as _fs
             with _fs("webhook.alignment.repo",
@@ -504,28 +624,66 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
             # 上游 hook 已被删、新 hook 没建成：库里必须退回「无 hook」，
             # 否则下一轮继续按旧 id 删旧 → 404 → pending 永久不收敛。
             clear_managed_webhook_state(repo_key)
-        log.warning(f"webhook alignment: {repo_key} pending ({e})")
+        # Issue #7037 D4：上游 404 能归入四类结果语义时落对应终态，
+        # 不再统一当「待重试」写入原始 404 文本（日志同样只写结果语义）。
+        _terminal = {}
         try:
-            set_host_status(repo_key, PENDING_STATUS, PENDING_STEP, str(e)[:_ERR_TEXT_MAX])
+            from src.domains.mgmt.user.upstream_error import (
+                classify_repo_failure, upstream_status_code,
+            )
+            # 只对 404 归类：GitHub 对「无权限」回伪 404，重试必然失败；403 在
+            # GitCode/Gitee/GitLab 上可能是一次可恢复的临时权限失败，保持原重试口径。
+            _code = upstream_status_code(e)
+            if _code == 404:
+                _terminal = classify_repo_failure(_code, str(e))
+        except Exception:  # noqa: BLE001 - 分类失败回落 pending
+            _terminal = {}
+        if _terminal:
+            log.warning(f"webhook alignment: {repo_key} terminal "
+                        f"result={_terminal['result']} ({_terminal['message']})")
+        else:
+            log.warning(f"webhook alignment: {repo_key} pending ({e})")
+        try:
+            if _terminal:
+                set_host_status(repo_key, _terminal["host_status"],
+                                "webhook_" + _terminal["result"],
+                                _terminal["message"])
+            else:
+                set_host_status(repo_key, PENDING_STATUS, PENDING_STEP,
+                                str(e)[:_ERR_TEXT_MAX])
         except Exception as _se:  # noqa: BLE001 - 状态落库失败不影响其余仓
             log.warning(f"webhook alignment: mark pending failed ({repo_key}): {_se}")
-        return {"repo_key": repo_key, "action": PENDING_STATUS, "provider": row["provider"],
-                "old_hook_id": _hook_id, "error": str(e)[:_ERR_TEXT_MAX]}
+        return {"repo_key": repo_key,
+                "action": (_terminal["host_status"] if _terminal else PENDING_STATUS),
+                "provider": row["provider"], "old_hook_id": _hook_id,
+                **({"result": _terminal["result"]} if _terminal else {}),
+                "error": str(e)[:_ERR_TEXT_MAX]}
 
 
 def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = True,
+                          limit: int | None = None,
                           token_resolver=None, webhook_url: str = "",
                           rows_provider=None) -> dict:
     """存量对齐任务：逐仓把错位 hook 收敛到「库内密钥 == 上游密钥」。
 
     `apply=False` 只做盘点（返回待对齐清单，不改任何状态），便于灰度前后核对。
+    `limit` 限定本轮最多处理的仓数（按 `_owner_mode_rows` 扫描顺序截断）——GitCode
+    随机密钥迁移要逐批重建存量仓，一轮全量会撞分布式锁 TTL / 上游 429；分批推进由
+    调度侧注入 `WEBHOOK_ALIGN_BATCH`。
     单仓任一步骤失败 → 记 `webhook_pending` 后继续下一个仓，绝不整批中断。
-    返回 `{"total", "aligned", "pending", "skipped", "items": [...]}`。
+    返回 `{"total", "aligned", "pending", "skipped", "admin_required", "terminal",
+    "items": [...]}`：`items` 每项为 `{repo_key, action, ...}`，`action` 取
+    `aligned` / `pending` / 具体终态（`admin_required` / `repo_moved` /
+    `repo_deleted` / `credential_denied`）/ `pending-align`（`apply=False` 盘点）。
+    `admin_required` 与 `terminal` 分列计数，其余终态不折进任何一个「还债」桶。
     """
     from src.domains.mgmt.user.db import get_webhook_url
 
     rows = rows_provider() if rows_provider else _owner_mode_rows(providers)
-    summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0, "items": []}
+    if limit is not None and limit > 0:
+        rows = rows[:limit]
+    summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0,
+               "admin_required": 0, "terminal": 0, "items": []}
     if not rows:
         return summary
 
@@ -547,7 +705,22 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
             summary["items"].append({"repo_key": repo_key, "action": "pending-align"})
             continue
         outcome = _align_one(row, _authority, resolver)
-        if outcome["action"] == "aligned":
+        if outcome["action"] in _TERMINAL_ALIGN_ACTIONS:
+            # Issue #7037：终态（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒）——
+            # 不计入 pending，不再进入下一轮。
+            if outcome["action"] == ADMIN_REQUIRED_STATUS:
+                summary["admin_required"] += 1
+            else:
+                summary["terminal"] += 1
+            summary["items"].append({"repo_key": repo_key,
+                                     "action": outcome["action"],
+                                     **({"result": outcome["result"]}
+                                        if outcome.get("result") else {})})
+            _record_outcome(outcome["provider"], outcome["action"])
+            _audit_webhook_event("webhook.align", {
+                "repo_key": repo_key, "provider": outcome["provider"],
+                "action": outcome["action"], "old_hook_id": outcome["old_hook_id"]})
+        elif outcome["action"] == "aligned":
             summary["aligned"] += 1
             summary["items"].append({"repo_key": repo_key, "action": "aligned",
                                      "webhook_id": outcome["hook_id"]})
@@ -609,6 +782,13 @@ def reconcile_signature_rejects(*, window_sec: float = RECONCILE_WINDOW_SEC,
         if managed_only and not _is_managed(repo_key):
             # 未托管仓的 403 属「平台没配该仓」，重建无从谈起
             summary["skipped"] += 1
+            continue
+        terminal = terminal_align_status(repo_key)
+        if terminal:
+            # Issue #7037：已落终态（需授权/已转移/已删除/凭据被拒），拒绝台账不再
+            # 触发重建重试；items 回填命中的那个终态，别把四种原因都说成「需授权」。
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key, "action": terminal})
             continue
         last = _cooldowns.get(repo_key, 0.0)
         if last and (_now_ts - last) < float(cooldown_sec):
@@ -683,7 +863,7 @@ def _is_managed(repo_key: str) -> bool:
 
 
 def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
-                            webhook_url: str = "") -> dict:
+                            webhook_url: str = "", operator: str = "") -> dict:
     """单仓 rebuild：删旧 hook → 用新密钥建 hook → 写库 → 清平台令牌列。
 
     与 `align_webhook_secrets` 共用同一套动作，区别只在「密钥是否为空」的筛选条件
@@ -709,17 +889,34 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     provider, owner, repo = parse_repo_key(repo_key)
     cfg = get_hosting_provider_config(provider)
     if not owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
-        raise RuntimeError("not owner-mode repo (path A webhook secret is the dialect token)")
+        raise WebhookAlignError(
+            WEBHOOK_SECRET_NOT_APPLICABLE,
+            "not owner-mode repo (path A webhook secret is the dialect token)")
     authority = webhook_url or get_webhook_url()
     if not authority:
-        raise RuntimeError("webhook_url not configured")
+        raise WebhookAlignError(WEBHOOK_URL_NOT_CONFIGURED, "webhook_url not configured")
     url = _rebuild_webhook_url_for_provider(authority, provider)
     old_id = _get_managed_webhook_id(repo_key)
     # F4：对账与对齐同一健壮性——候选逐个尝试（注入单令牌 resolver 时退化为 1 个）
     _resolver = token_resolver or _default_token_candidates
     _candidates = _candidate_tokens(_resolver, repo_key)
+    if _github_without_admin(repo_key, cfg, _candidates):
+        # Issue #7037：GitHub 无托管人时上游只认仓库 admin，bot token 建 hook 必 404。
+        # 落终态并短路，任何调用方都不再发起必然失败的上游请求。
+        set_host_status(repo_key, ADMIN_REQUIRED_STATUS, ADMIN_REQUIRED_STEP,
+                        "repository admin authorization required")
+        _record_outcome(provider, ADMIN_REQUIRED_STATUS)
+        _audit_webhook_event("webhook.rebuild", {
+            "repo_key": repo_key, "provider": provider,
+            "action": ADMIN_REQUIRED_STATUS, "old_hook_id": int(old_id or 0),
+            # 验签密钥重置属高价值写操作：留触发人，便于事后追责（C3 补充项）。
+            "operator": operator,
+        })
+        raise WebhookAlignError(WEBHOOK_ADMIN_REQUIRED,
+                                "repository admin authorization required")
     if not _candidates:
-        raise RuntimeError("no credential available (owner admin required)")
+        raise WebhookAlignError(WEBHOOK_NO_CREDENTIAL,
+                                "no credential available (owner admin required)")
     try:
         built = build_repo_webhook_with_candidates(
             cfg, repo_key, owner, repo, url, int(old_id or 0), _candidates)
@@ -730,6 +927,7 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
         _audit_webhook_event("webhook.rebuild", {
             "repo_key": repo_key, "provider": provider, "action": "failed",
             "old_hook_id": int(old_id or 0), "error": str(e)[:_ERR_TEXT_MAX],
+            "operator": operator,
         })
         raise
     new_id, secret = built["hook_id"], built["secret"]
@@ -741,6 +939,7 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     _audit_webhook_event("webhook.rebuild", {
         "repo_key": repo_key, "provider": provider, "action": "rebuilt",
         "old_hook_id": int(old_id or 0), "new_hook_id": new_id,
+        "operator": operator,
     })
     return {"repo_key": repo_key, "webhook_id": new_id}
 
@@ -764,24 +963,50 @@ ALIGN_LOCK_TTL_SEC = 4 * ALIGN_INTERVAL_SEC
 _BG_TASKS: set = set()
 
 
-def run_webhook_alignment_once(*, apply: bool = True) -> dict:
+def _align_batch_limit() -> int | None:
+    """读写调度侧每轮对齐仓数上限（env ``WEBHOOK_ALIGN_BATCH``）。
+
+    空（未设）→ None（不限，维持原全量行为）；正数 → 每轮只推进该数目的仓。
+    非法（非数字/0/负数）→ **显式抛错**（fail-closed，绝不静默退化成全量扫描——
+    那是本迁移要规避的撞锁/429 风险）；错误会冒泡到对齐阶段并被记日志，本轮不迁移。
+    """
+    raw = os.environ.get("WEBHOOK_ALIGN_BATCH", "").strip()
+    if not raw:
+        return None
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"WEBHOOK_ALIGN_BATCH 非法值 {raw!r}：必须是正整数（接受 None=不限）"
+        ) from None
+    if n <= 0:
+        raise ValueError(f"WEBHOOK_ALIGN_BATCH 非正值 {n}：必须是正整数")
+    return n
+
+
+def run_webhook_alignment_once(*, apply: bool = True, limit: int | None = None) -> dict:
     """执行一轮「存量对齐 + 拒绝台账对账」，供调度器与运维一次性重放共用。
 
     单仓失败已由两个子任务内部隔离；此处只做阶段兜底，任一阶段异常不阻断另一阶段。
+    `limit` 透传给对齐阶段（运维手动重放时可显式限量）；调度器入口用
+    ``_align_batch_limit()``（env ``WEBHOOK_ALIGN_BATCH``）注入。
     """
     out = {"align": {}, "stale_cleared": {}, "reconcile": {}}
+    if limit is None:
+        limit = _align_batch_limit()
     # A13（架构守护 F1）：新增的 15min 后台周期此前在 Tempo 完全不可见——「这轮跑没跑、
     # 跑到哪个仓」只能靠日志拼。整轮一个 span，逐仓 span 见 align/reconcile。
     from src.kernel.otel import feature_span as _feature_span
 
     with _feature_span("webhook.alignment.cycle", {"apply": bool(apply)}):
-        return _run_webhook_alignment_stages(out, apply=apply)
+        return _run_webhook_alignment_stages(out, apply=apply, limit=limit)
 
 
-def _run_webhook_alignment_stages(out: dict, *, apply: bool = True) -> dict:
+def _run_webhook_alignment_stages(out: dict, *, apply: bool = True,
+                                  limit: int | None = None) -> dict:
     """`run_webhook_alignment_once` 的阶段体（span 之外的部分，便于单测直接驱动）。"""
     try:
-        out["align"] = align_webhook_secrets(apply=apply)
+        out["align"] = align_webhook_secrets(apply=apply, limit=limit)
     except Exception as e:  # noqa: BLE001 - 对齐失败不阻断对账
         log.warning(f"webhook alignment cycle: align stage failed: {e}")
         out["align"] = {"error": str(e)[:_ERR_TEXT_MAX]}

@@ -59,6 +59,58 @@ class TestDeriveFinishReason:
     def test_cancelled(self):
         assert fr.derive_finish_reason(status="cancelled") == "cancelled"
 
+    # Issue #6692 R1: advisory error codes must not pollute finish_reason.
+    def test_advisory_linked_worktrees_error_does_not_block_completed(self):
+        errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                    "reason": "git clone failed: Permission denied"}]
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0, errors=errors) == "completed"
+
+    def test_advisory_linked_worktrees_error_timeout_reason(self):
+        errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                    "reason": "git clone timed out"}]
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0, errors=errors) == "completed"
+
+    def test_advisory_model_config_alert_does_not_block_completed(self):
+        errors = [{"error_code": "MODEL_CONFIG_ALERT",
+                    "reason": "model not found, permission denied"}]
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0, errors=errors) == "completed"
+
+    def test_non_advisory_permission_error_still_blocks(self):
+        errors = [{"error_code": "CLONE_FAILED",
+                    "reason": "Permission denied"}]
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0, errors=errors) == "blocked_permission"
+
+    # Issue CS3-08: advisory filtering must apply to non-completed path
+    # and derive_stalled, not just the completed/structured path.
+    def test_advisory_error_does_not_block_non_completed(self):
+        errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                    "reason": "git clone failed: Permission denied"}]
+        assert fr.derive_finish_reason(
+            status="failed", exit_code=-1, errors=errors) == "failed"
+
+    def test_advisory_error_does_not_cause_stalled_non_completed(self):
+        errors = [{"error_code": "MODEL_CONFIG_ALERT",
+                    "reason": "agent stalled no progress"}]
+        assert fr.derive_finish_reason(
+            status="failed", exit_code=-1, errors=errors) == "failed"
+
+    def test_advisory_error_filtered_in_derive_stalled_completed(self):
+        errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                    "reason": "[SELF_REPORTED_STREAM_LOST] stream silent"}]
+        # advisory error containing stream-lost hint must not trigger stalled
+        assert fr.derive_stalled(
+            finish_reason="completed", errors=errors) is False
+
+    def test_advisory_error_filtered_in_derive_stalled_non_completed(self):
+        errors = [{"error_code": "MODEL_CONFIG_ALERT",
+                    "reason": "agent stalled no progress"}]
+        assert fr.derive_stalled(
+            finish_reason="", errors=errors) is False
+
     def test_completed_exit_zero(self):
         terms = fr.terminal_fields(status="completed", exit_code=0)
         assert terms["finish_reason"] == "completed"

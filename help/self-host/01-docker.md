@@ -44,6 +44,10 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 其余项默认即可：`DEVOPS_DB_BACKEND=sqlite`（不需要 MySQL）、`OBS_ENABLED=false`。
 如果对外用 HTTPS，把 `COOKIE_SECURE=true`。
 
+`GRAPE_SCHEMA_MODE`（分 Schema 模式）**不要设**——留空时按后端自动取值：SQLite 关闭（裸表名），
+MySQL 开启（schema 限定）。SQLite 单机开前缀模式不会带来隔离收益，反而会让建索引 DDL 指向裸表、
+空库首启失败；只有已迁移成 `mgmt_/rt_/ins_` 前缀表的存量 SQLite 库才需要显式设 `GRAPE_SCHEMA_MODE=1`。
+
 ## 2.3 启动
 
 ```bash
@@ -104,6 +108,7 @@ curl -fs http://localhost/api/health          # 200 + status=ok
 | 构建卡在 `pip install` 或超时 | 访问 PyPI 慢 / 被墙 | 换网络或配代理；也可在 `deploy/Dockerfile` 的 `pip install` 后加 `-i https://mirrors.aliyun.com/pypi/simple/` 再构建 |
 | 启动报端口占用 | 宿主 `80` 已被 nginx 等占用 | 改 `deploy/docker-compose.yml` 里 `nginx` 服务的 `ports` 为 `"8080:80"`，改用 8080 访问 |
 | 容器一直 `unhealthy` | 应用启动异常（依赖缺失、目录权限） | `docker compose --env-file ../.env logs <服务名>` 看首个 traceback（服务名见 2.3 表） |
+| 启动报 `Create index failed` / `uq_active_email` 建索引失败 | SQLite 库是裸表，却在 `.env` 设了 `GRAPE_SCHEMA_MODE=1`（前缀模式） | 删掉 `.env` 里的 `GRAPE_SCHEMA_MODE`（或设 0）后重新 `up -d`；只有已迁移成前缀表的存量库才设 1 |
 | 页面能开但流水线不动 | 没有 Agent CLI，或它不在服务进程的 PATH 里 | 装 `opencode` / `codearts-cli`；在宿主机执行 `which opencode` 确认可执行，容器内则 `docker compose exec grape-worker-server which opencode` |
 
 ## 2.7 更新到新版本

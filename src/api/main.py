@@ -338,6 +338,8 @@ def _start_obs_rollup_task():
     """业务指标聚合循环（60s）——启动并返回 task。"""
     from src.kernel.config import log
     from src.domains.insight.observability import metric_rollup as _obs_mrollup
+    from src.domains.insight.observability import broker_ctrl_audit as _broker_audit
+    from src.domains.runtime import llm_broker_revocations as _revocations
     from src.domains.insight.observability import llm_usage as _obs_llm_usage
     from src.domains.insight.observability import loops as _obs_loops
 
@@ -357,6 +359,18 @@ def _start_obs_rollup_task():
                     if _ar.get("archived"):
                         log.info(f"Observability usage archive: {_ar}")
                     _obs_loops.beat("obs_usage_archive")
+                    # llm-broker 控制面审计表保留期清理（A7：诊断面非计费，超期直删）
+
+                    try:
+                        await asyncio.to_thread(_broker_audit.purge_old_rows)
+                    except Exception as _pe:
+                        log.warning(f"broker ctrl audit purge failed: {_pe}")
+                    # 吊销名单同轮清理（A7）：行龄超票据最长生命周期即无判读意义，
+                    # 只防单调增长。runtime 域走 db_pair。
+                    try:
+                        await asyncio.to_thread(_revocations.purge_old_rows)
+                    except Exception as _pe2:
+                        log.warning(f"broker revocations purge failed: {_pe2}")
                 _obs_loops.beat("obs_rollup")
             except Exception as e:
                 _obs_loops.fail("obs_rollup", e)
@@ -803,6 +817,17 @@ app.include_router(issues.router)
 
 app.include_router(runtime.router)
 
+# LLM broker 数据面/控制面路由：legacy 单进程同样挂——签票链在本进程
+# （runtime.router 的 /env），embedded 形态票据 rebase 后指向
+# {server_url}/api/llm-proxy/t1/<task>，只挂 worker server 会让单进程
+# embedded 功能性 404。门控：llm_proxy 走 bearer 票据 + wrong-door 判定
+# （external 时 embedded 门 410 指路）；控制面 /resolve /usage 走 ctrl 票
+# HMAC——**端点始终在线**（无 env secret 时由 credential key 派生），因此
+# 公网入口必须在网关层显式 404 屏蔽（四份 nginx conf 均有该块），环回直连不受影响。
+from src.domains.runtime.routes import llm_proxy, llm_broker_control
+app.include_router(llm_proxy.router)
+app.include_router(llm_broker_control.control_router)  # external 数据面的 /resolve /usage 拉取面
+
 # Issue #4362：run_id 只读反查端点（GET /api/runs/{run_id}）
 app.include_router(runs_routes.router)
 
@@ -830,6 +855,9 @@ app.include_router(autopilot.router)
 # [沙箱迁移] 沙箱管理后台路由（/api/admin/sandbox/*，i7 移植）
 from src.domains.mgmt.routes import sandbox_admin
 app.include_router(sandbox_admin.router)
+# [llm-broker 阶段 1] 形态管理（/api/admin/llm-broker，P4）
+from src.domains.mgmt.routes import llm_broker_admin
+app.include_router(llm_broker_admin.router)
 app.include_router(orgs.router)
 app.include_router(org_repos.router)
 app.include_router(org_dispatches.router)

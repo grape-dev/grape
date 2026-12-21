@@ -226,10 +226,16 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
                         "SELECT name FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
                     _eng_name = (_row[0] or "") if _row else ""
                 if _eng_name:
+                    # Issue #7041：本行 name 已收敛 canonical，但 sibling worker 行可能仍是
+                    # 存量别名；按 descriptor 归一后两侧同时命中，避免直连回退漏读。
+                    from src.domains.runtime.engine.instances import normalize_engine_name
+                    _eng_raw = str(_eng_name or "").strip().lower()
+                    _eng_norm = normalize_engine_name(_eng_raw)
                     with db_lock:
                         _wrow = db.cursor().execute(
-                            "SELECT id FROM agent_runtimes WHERE name=? AND credential_id>0 "
-                            "ORDER BY last_seen_at DESC LIMIT 1", (_eng_name,)).fetchone()
+                            "SELECT id FROM agent_runtimes WHERE lower(name) IN (?,?) AND credential_id>0 "
+                            "ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, last_seen_at DESC LIMIT 1",
+                            (_eng_norm, _eng_raw, _eng_norm)).fetchone()
                     if _wrow:
                         _w_report = _read_self_report_plugins(_wrow[0])
                         if _w_report:

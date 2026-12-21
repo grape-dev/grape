@@ -1019,3 +1019,154 @@ def test_parallel_host_path_b_when_bot_not_maintainer(monkeypatch):
     assert captured["setup"]["kw"]["path_b"] is True
     assert captured["managed"]["webhook_token"] == ""
     assert captured["managed"]["bot_token"] == ""
+
+
+def test_upgrade_reclaims_dangling_org_repo_binding(monkeypatch):
+    """存量组织升级：托管行归属的组织已不存在，属历史残留，应复用该行继续补齐。"""
+    import src.domains.mgmt.org_provision as provision
+    from src.domains.mgmt.user.db import add_managed_repo
+
+    calls = _patch_successful_vcs(monkeypatch)
+    org_id = _seed_team_org()
+    add_managed_repo(REPO_KEY, "issue2090", "org-team", webhook_id=999,
+                     org_id="org-gone-6639")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE managed_repos SET is_org_repo=1 WHERE repo_key=?", (REPO_KEY,))
+        db.commit()
+
+    result = provision.provision_org(org_id)
+
+    assert result["provision_status"] == "ready", result
+    assert calls == {"create": 1, "host": 1}
+    with db_lock:
+        c = db.cursor()
+        rows = c.execute(
+            "SELECT org_id, COALESCE(is_org_repo, 0), webhook_id FROM managed_repos "
+            "WHERE repo_key=?", (REPO_KEY,)
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == org_id and rows[0][1] == 1 and rows[0][2] == 4242
+    with db_lock:
+        audit = db.cursor().execute(
+            "SELECT COUNT(*) FROM audit_logs WHERE event_type='org_repo_bind_reclaim' "
+            "AND detail LIKE '%org-gone-6639%'").fetchone()
+    assert audit and audit[0] == 1, "归属回收必须落审计行（含前归属方）"
+
+
+def test_upgrade_after_repo_deleted_does_not_report_already_bound(monkeypatch):
+    """删除远端仓库后重试：残留托管行不得再把升级挡成 REPO_ALREADY_BOUND。"""
+    import src.domains.mgmt.org_provision as provision
+    from src.domains.mgmt.user.db import add_managed_repo
+
+    org_id = _seed_team_org()
+    add_managed_repo(REPO_KEY, "issue2090", "org-team", webhook_id=999,
+                     org_id="org-gone-6639")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE managed_repos SET is_org_repo=1 WHERE repo_key=?", (REPO_KEY,))
+        db.commit()
+
+    calls = {"create": 0, "host": 0}
+    _patch_failing_create(monkeypatch, calls)
+    _patch_claim_probe(monkeypatch, {
+        "exists": True, "full_name": "issue2090/org-team", "private": True,
+        "description": "user owned repo",
+    }, calls)
+    _patch_claim_host(monkeypatch, calls)
+    failed = provision.provision_org(org_id)
+    assert failed["provision_status"] == "failed"
+    assert "repository already exists" in failed["provision_error"]
+
+    calls = _patch_successful_vcs(monkeypatch)
+    retried = provision.provision_org(org_id)
+
+    assert retried["provision_status"] == "ready", retried
+    assert "REPO_ALREADY_BOUND" not in retried["provision_error"]
+    assert calls == {"create": 1, "host": 1}
+
+
+def test_upgrade_reports_real_occupying_org(monkeypatch):
+    """仓库仍是其它活跃组织的组织仓库：给明确原因，且不动对方的绑定。"""
+    import src.domains.mgmt.org_provision as provision
+    from src.domains.mgmt.user.db import add_managed_repo
+    from src.domains.mgmt.user.org_db import create_org, delete_org, get_org, update_org_provision_fields
+
+    _patch_successful_vcs(monkeypatch)
+    org_id = _seed_team_org()
+    occupant = create_org(name="Occupant Team", slug="issue6639-occupant",
+                          owner_id=663903, description="occupant")
+    occupant_id = occupant["id"]
+    try:
+        update_org_provision_fields(occupant_id, org_repo_key=REPO_KEY)
+        add_managed_repo(REPO_KEY, "issue2090", "org-team", webhook_id=4242,
+                         org_id=occupant_id)
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE managed_repos SET is_org_repo=1 WHERE repo_key=?", (REPO_KEY,))
+            db.commit()
+
+        result = provision.provision_org(org_id)
+
+        assert result["provision_status"] == "failed"
+        assert "REPO_ALREADY_BOUND" in result["provision_error"]
+        assert "Occupant Team" in result["provision_error"]
+        with db_lock:
+            c = db.cursor()
+            row = c.execute("SELECT org_id FROM managed_repos WHERE repo_key=?",
+                            (REPO_KEY,)).fetchone()
+        assert row[0] == occupant_id
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO_KEY,))
+            db.commit()
+        delete_org(occupant_id)
+
+
+def test_upgrade_is_idempotent_and_keeps_members_and_linked_repos(monkeypatch):
+    """重复升级幂等；成员、关联仓库与历史上下文零删除。"""
+    import src.domains.mgmt.org_provision as provision
+    from src.domains.mgmt.user.db import add_managed_repo
+    from src.domains.mgmt.user.org_db import add_org_member, get_org
+
+    calls = _patch_successful_vcs(monkeypatch)
+    org_id = _seed_team_org()
+    linked_key = "gitcode:issue2090/linked-repo"
+    add_managed_repo(linked_key, "issue2090", "linked-repo", webhook_id=77, org_id=org_id)
+    add_org_member(org_id, UID + 1, "member")
+    add_managed_repo(REPO_KEY, "issue2090", "org-team", webhook_id=999,
+                     org_id="org-gone-6639")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE managed_repos SET is_org_repo=1 WHERE repo_key=?", (REPO_KEY,))
+        db.commit()
+
+    try:
+        first = provision.provision_org(org_id)
+        assert first["provision_status"] == "ready", first
+        second = provision.provision_org(org_id)
+        assert second["provision_status"] == "ready", second
+        assert calls == {"create": 1, "host": 1}
+
+        with db_lock:
+            c = db.cursor()
+            member_rows = c.execute(
+                "SELECT user_id FROM org_member WHERE org_id=?", (org_id,)
+            ).fetchall()
+            linked = c.execute(
+                "SELECT org_id, is_org_repo FROM managed_repos WHERE repo_key=?",
+                (linked_key,)
+            ).fetchall()
+            org_rows = c.execute(
+                "SELECT COUNT(*) FROM managed_repos WHERE repo_key=?", (REPO_KEY,)
+            ).fetchone()[0]
+        assert str(UID + 1) in [str(r[0]) for r in member_rows]
+        assert linked == [(org_id, 0)]
+        assert org_rows == 1
+        assert get_org(org_id)["provision_status"] == "ready"
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM managed_repos WHERE repo_key=?", (linked_key,))
+            db.commit()

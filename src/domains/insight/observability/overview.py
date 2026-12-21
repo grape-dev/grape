@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.api.time_utils import normalize_event_time
+from src.domains.insight.observability.llm_usage import effective_model
 
 # range → (窗口秒数, 分桶秒数)。桶数上限约 60，避免柱条细如发丝（见总览设计 §5「点数上限」）
 RANGE_SPECS: Dict[str, Tuple[int, int]] = {
@@ -183,7 +184,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     db, db_lock = db_pair("insight")
     ph = ",".join("?" * len(repo_keys))
     sql = (
-        "SELECT model_key, source, created_at,"
+        "SELECT model_key, model_raw, source, created_at,"
         " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens"
         f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
     )
@@ -239,6 +240,29 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
         elif (status or "") == "online":
             online += 1
     return online, total
+
+
+# stale 归因只看最近一段：rollup 是否新鲜取决于近期事件写，与展示 range 长度无关。
+_STALE_ATTRIBUTION_WINDOW_SECONDS = 600.0
+
+
+def _stale_reason() -> str:
+    """Issue #6742：rollup 回退 live 时的滞后归因。
+
+    近期（600s）有非幂等写读超时未落定 → ``event_write_failure``，否则归 rollup
+    作业自身（``rollup_lag``）。写歧义按窗口读取，滑出窗口即恢复，不会在历史任意
+    一次歧义后永久停在 event_write_failure。读数失败一律回退 rollup_lag，不虚构归因。
+    """
+    try:
+        from src.kernel.gsb import metrics as _gsb_metrics
+        snapshot = _gsb_metrics.write_ambiguous_snapshot(
+            window_seconds=_STALE_ATTRIBUTION_WINDOW_SECONDS)
+        if int(snapshot.get("total") or 0) > 0:
+            return "event_write_failure"
+    except Exception as e:  # noqa: BLE001 - 归因失败不影响总览返回
+        log.debug(f"obs overview: stale reason probe failed: {e}")
+    return "rollup_lag"
+
 
 def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAULT_RANGE) -> Dict[str, Any]:
     """总览聚合。越权仓库抛 RepoNotVisible（路由层转 404）。"""
@@ -320,7 +344,8 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             continue
         tot = i_in + i_out + i_c + i_r
         tokens_total += tot
-        mk = u.get("model_key") or "unknown"
+        mk = effective_model(u.get("model_key"), u.get("model_raw"))
+        # 无有效模型的 token 折算到哨兵行（Issue #6456）——占比可见即可观测缺模型名的量级。
         model_agg[mk] = model_agg.get(mk, 0) + tot
         t_in[_i] += i_in
         t_out[_i] += i_out + i_r          # reasoning 并入 output（多数厂商按 output 计价）
@@ -346,16 +371,26 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
         "source": "live",           # live=直查原始表；rollup=读聚合表（P1-2）
     }
     # P1-2：趋势优先读 rollup（跨机可见、重启不丢、表大了也不慢）；无数据则回退直查
+    _rollup_used = False
+    _rollup_considered = len(repo_keys) <= 200
     try:
         from src.domains.insight.observability import metric_rollup
-        dims = [_repo_dim(k) for k in repo_keys] if len(repo_keys) <= 200 else []
+        dims = [_repo_dim(k) for k in repo_keys] if _rollup_considered else []
         rolled = metric_rollup.overview_trends(dims, start, bucket, nbuckets) if dims else None
         if rolled:
             charts["task_outcome"] = rolled["task_outcome"]
             charts["token_trend"] = rolled["token_trend"]
             charts["source"] = "rollup"
+            _rollup_used = True
     except Exception as e:
         log.warning(f"obs overview: rollup trends failed, fallback to live: {e}")
+
+    # Issue #6742：回退 live 时显式标注滞后原因，避免把「事件写失败导致 rollup 停摆」
+    # 误判成 rollup 作业自身问题。写歧义计数是事件写未落定的直接证据。
+    # 仅「本可读 rollup 却回退」才算 stale；仓库过多主动跳过 rollup、或可见仓库为空
+    # 都属正常 live 口径（空结果不是 lag）。
+    if _rollup_considered and repo_keys and not _rollup_used:
+        charts["stale_reason"] = _stale_reason()
 
     return {
         "range": range_str,

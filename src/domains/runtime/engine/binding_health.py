@@ -18,7 +18,8 @@ _FAST_FAIL_MIN = 60
 _FAST_FAIL_MAX = 900
 _FAST_FAIL_ENV = "BINDING_FAST_FAIL_SECONDS"
 
-# 连续 N 次 unclaimed 后自动降级的阈值（Spec 默认 3）。
+# 连续 N 次 unclaimed 的「留证」阈值（Spec 默认 3）。仅用于告警/WARNING 留痕，
+# 提示人工改绑或扩池；env 名保留兼容。
 _DEGRADE_DEFAULT = 3
 _DEGRADE_ENV = "BINDING_UNCLAIMED_DEGRADE_THRESHOLD"
 
@@ -32,9 +33,7 @@ _sweep_state: dict = {}
 _sweep_lock = threading.Lock()
 _sweep_last_at = 0.0
 
-# A13 观测接入（架构守护终审 2026-12-08）：绑定健康 unbound/degraded/fast-fail 三计数。
-# 注册失败降级 None 不阻断判定路径；重导入经 registry 锚点复用同一实例（模式对齐
-# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
+# 绑定健康 unbound/fast_fail 两计数；注册失败降级 None 不阻断判定路径。
 _BINDING_HEALTH_ANCHOR = "_grape_runtime_binding_health_total"
 
 
@@ -58,7 +57,7 @@ try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支�
     _binding_health_total = _obs_counter(
         _BINDING_HEALTH_ANCHOR,
         "grape_runtime_binding_health_total",
-        "scene binding health outcomes (issue #5512): unbound/degraded/fast_fail",
+        "scene binding health outcomes: unbound/fast_fail",
         ["outcome"])
 except Exception as _e:  # noqa: BLE001
     _binding_health_total = None
@@ -93,7 +92,8 @@ def fast_fail_seconds() -> int:
     return _int_env(_FAST_FAIL_ENV, _FAST_FAIL_DEFAULT, _FAST_FAIL_MIN, _FAST_FAIL_MAX)
 
 
-def degrade_threshold() -> int:
+def unclaimed_evidence_threshold() -> int:
+    """连续 unclaimed 留证阈值（仅用于 WARNING 归因留痕）。"""
     return _int_env(_DEGRADE_ENV, _DEGRADE_DEFAULT, 1, 100)
 
 

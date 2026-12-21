@@ -23,7 +23,7 @@ git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
 | 组件 | 版本要求 | 说明 |
 | --- | --- | --- |
 | **Python** | >= 3.10（必须） | 主服务与 devbox sandbox 均要求 Python 3.10+（新式类型注解/语法依赖；低于 3.10 启动会显式提示并退出） |
-| **Node.js** | >= 18（Agent CLI） | `npm install -g opencode` |
+| **Node.js** | >= 18（Agent CLI 与前端构建） | `npm install -g opencode`；同时用于构建 Web 前端 |
 | **Git** | 任意较新版本 | |
 
 ## Windows（PowerShell）
@@ -43,8 +43,17 @@ python -m venv .venv
 pip install -r requirements.txt
 Copy-Item .env.example .env
 New-Item -ItemType Directory -Force -Path data
+
+# 前端构建（必须）：产物 src/api/frontend/static-dist 由 /static-vue 提供
+cd src\api\frontend\app
+npm ci
+npm run build
+cd ..\..\..\..
+
 python -m src.api.run --dev    # 开发模式，打开 http://localhost:3000
 ```
+
+> 未构建前端时 /static-vue 不会挂载，CSS/JS 请求回落到 HTML，页面无样式。
 
 **Windows 注意事项**
 
@@ -78,8 +87,14 @@ source .venv/bin/activate
 pip install -r requirements.txt                      # 完整依赖（含 OBS/MySQL/飞书）
 
 cp .env.example .env && mkdir -p data
+
+# 前端构建（必须）：产物 src/api/frontend/static-dist 由 /static-vue 提供
+(cd src/api/frontend/app && npm ci && npm run build)
+
 python -m src.api.run --dev                          # http://localhost:3000
 ```
+
+> 未构建前端时 /static-vue 不会挂载，CSS/JS 请求回落到 HTML，页面无样式。
 
 **macOS / Linux 注意事项**
 

@@ -19,6 +19,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.domains.runtime.engine import task_activity as ta
 from src.domains.runtime.engine import task_timeout as tt
+from src.domains.runtime.engine import no_progress_policy as npp
 
 
 def test_tool_input_fingerprint_empty_input_not_repeated():
@@ -42,7 +43,7 @@ def test_no_progress_seconds_agent_type_override():
 
 def test_no_progress_seconds_default():
     got, src = tt.no_progress_timeout_sec({}, cfg={})
-    assert got == 600.0 and src == "default"
+    assert got == npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC and src == "default"
 
 
 def test_repeated_tool_steps_empty_input_returns_none():
@@ -239,7 +240,7 @@ def test_sweep_empty_input_not_repeated(monkeypatch):
 def test_sweep_agent_type_threshold_prevents_requeue(monkeypatch):
     """AC5：巡检侧接线 —— agent_type 从 SELECT 进入任务视图后，
     agent_defaults[agent_type].no_progress_timeout_sec（dict 形态）宽阈值生效，
-    已超全局默认 600s 的任务不回炉。"""
+    已超全局默认阈值（DEFAULT_NO_PROGRESS_TIMEOUT_SEC，当前 660s）的任务不回炉。"""
     tid, seq = "t_i6049_agent_override", _SEQ + 4
     _seed_runtime(busy=1)
     _seed_task(tid, seq, started_secs_ago=900, agent_type="coding")

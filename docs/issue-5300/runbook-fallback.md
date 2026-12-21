@@ -3,11 +3,17 @@
 适用于 coding/agent 任务中长命令（`git push`、`pytest`、安装类命令）超过阈值被
 后台化、返回 `[process: ...]` 快照但输出文件暂不可读的场景。
 
+> Issue #6260 起回读结果带 `[status: running|success|failure|unknown]`（见
+> `help/usage/cli.md`「长命令后台化与结果判读」）：`running` 表示仍在运行，稍后读
+> `[log: ...]` 即可；`unknown` 表示输出为空或无法确认终态，不得当成成功。下述判读
+> 顺序对 `running` / `unknown` 同样适用。
+
 ## 判读顺序
 
-1. **先看结果是否已落盘**：快照尾部是否出现 `[exit code: N]`。
-   - 有退出码 → 以退出码判定，无需重试。
-   - 无退出码 + `[result unknown]` → 进程可能仍在运行或等待超时，进入下一步。
+1. **先看状态与退出码**：快照尾部 `[status: ...]` 与 `[exit code: N]`。
+   - `success` / `failure` → 以结果为准，无需重试。
+   - `running` → 进程仍在运行，稍后读取 `[log: ...]`，不要重试。
+   - `unknown` 或无退出码 → 进入下一步核对。
 2. **核对真实状态，不要立刻重试**：
    - `git push`：`git ls-remote origin <branch>` 比对远端 ref 是否已更新；
      PR 场景用 `grape git-repo pulls get --owner <owner> --repo <repo> --number <PR>` 核对。

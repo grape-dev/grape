@@ -211,7 +211,7 @@ def test_resolver_trusted_source_skips_probe(monkeypatch):
 def test_replay_returns_identical_success_receipt(monkeypatch):
     calls = {"n": 0}
 
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         calls["n"] += 1
         return {"status": "redispatched", "task_id": "t_1", "event_seq": seq}
 
@@ -233,7 +233,7 @@ def test_replay_returns_identical_failure_receipt_not_409_flapping(monkeypatch):
               "source": "runtime_server_url_fallback", "upstream_status": 400,
               "reason": "上游返回 HTTP 400"}
 
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         calls["n"] += 1
         raise HTTPException(status_code=422, detail=dict(detail))
 
@@ -257,7 +257,7 @@ def test_replay_returns_identical_failure_receipt_not_409_flapping(monkeypatch):
 def test_failure_audit_marks_dispatch_failed_with_decision_fields(monkeypatch):
     captured = {}
 
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         raise HTTPException(status_code=422, detail={
             "reason": "上游返回 HTTP 400",
             "candidate_base_url": "https://www.grapedev.cn",
@@ -285,7 +285,7 @@ def test_failure_audit_marks_dispatch_failed_with_decision_fields(monkeypatch):
 
 
 def test_single_error_line_with_seq_and_no_ghost(monkeypatch, caplog):
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         raise HTTPException(status_code=422, detail={
             "reason": "上游返回 HTTP 400",
             "candidate_base_url": "https://www.grapedev.cn",

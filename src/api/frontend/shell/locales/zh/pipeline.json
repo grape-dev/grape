@@ -18,7 +18,6 @@
   "status_done": "完成",
   "status_in_progress": "进行中",
   "status_failed": "失败",
-  "status_failed_passed": "已越过（曾失败）",
   "status_pending": "待处理",
   "agent_vod": "VOD",
   "agent_issue": "Issue",

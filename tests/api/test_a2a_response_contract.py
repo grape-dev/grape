@@ -14,6 +14,7 @@ import os
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SRC = os.path.join(ROOT, "src", "domains", "runtime", "routes", "webhook.py")
+A2A_SRC = os.path.join(ROOT, "src", "domains", "runtime", "a2a_dispatch.py")
 
 # 这些 helper 内部统一补字段，端点只要 return 它们的调用即可。
 # （weekly 线合并后新增 _a2a_idempotent_hit_response / _queued_a2a_response 两个归一化出口）
@@ -43,8 +44,8 @@ INDIRECT = {
 REQUIRED_FIELDS = ("handoff_result", "source_seq")
 
 
-def _source() -> str:
-    with open(SRC, encoding="utf-8") as f:
+def _source(path: str = SRC) -> str:
+    with open(path, encoding="utf-8") as f:
         return f.read()
 
 
@@ -55,8 +56,8 @@ def _function(tree: ast.Module, name: str):
     raise AssertionError(f"{name} not found in {SRC}")
 
 
-def _returns(fn_name: str):
-    src = _source()
+def _returns(fn_name: str, path: str = SRC):
+    src = _source(path)
     fn = _function(ast.parse(src), fn_name)
     out = []
     for node in ast.walk(fn):
@@ -68,7 +69,7 @@ def _returns(fn_name: str):
 
 def _missing(fn_name: str, allow_indirect: bool):
     missing = []
-    for lineno, seg in _returns(fn_name):
+    for lineno, seg in _returns(fn_name, A2A_SRC):
         if all(f in seg for f in REQUIRED_FIELDS):
             continue
         if any(h in seg for h in NORMALIZED_HELPERS):
@@ -80,7 +81,7 @@ def _missing(fn_name: str, allow_indirect: bool):
 
 
 def test_every_a2a_return_carries_contract_fields():
-    segs = _returns("a2a_endpoint")
+    segs = _returns("a2a_endpoint", A2A_SRC)
     # 阈值只做「扫描是否还有效」的哨兵：本分支端点合并了 weekly 线的 A2A 结构
     # （返回点 25 个，原 arch 结构为 30+）。逐条字段校验仍是硬断言，未放宽。
     assert len(segs) >= 20, f"a2a_endpoint 返回点数量异常（{len(segs)}），扫描可能失效"
@@ -104,8 +105,10 @@ def test_session_source_seq_derivation_precedes_early_returns():
 
     否则这些响应里的 source_seq 恒为 0，跨流水线交棒又会匹配不到证据（假阳性断链）。
     """
-    src = _source()
-    body = ast.get_source_segment(src, _function(ast.parse(src), "a2a_endpoint")) or ""
+    src = _source(A2A_SRC)
+    fn = _function(ast.parse(src), "a2a_endpoint")
+    # 签名里的依赖注入参数不是执行顺序的一部分，从函数体首语句起算。
+    body = "\n".join(src.splitlines()[fn.body[0].lineno - 1:fn.end_lineno])
     anchor = body.index("_a2a_ref_seq = _a2a_source_event_seq(")
     assert anchor < body.index("_cross_pipeline_handoff"), \
         "跨流水线 redirect 早于会话兜底，source_seq 会落 0"

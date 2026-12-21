@@ -70,9 +70,10 @@ def _seed(c, tid, status="running", runtime_id=700, attempts=0,
     created = (now - dt.timedelta(seconds=created_seconds_ago)).isoformat()
     started = (now - dt.timedelta(seconds=started_seconds_ago)).isoformat()
     c.execute("INSERT INTO agent_tasks (id, status, runtime_id, attempts, agent_type, "
-              "pool_agent_type, agent_session_id, created_at, started_at) "
-              "VALUES (?,?,?,?,?,'',?,?,?)",
-              (tid, status, runtime_id, attempts, "coding", "s-" + tid, created, started))
+              "pool_agent_type, agent_session_id, runtime_session_id, created_at, started_at) "
+              "VALUES (?,?,?,?,?,'',?,?,?,?)",
+              (tid, status, runtime_id, attempts, "coding", "s-" + tid, "ses-" + tid,
+               created, started))
     if messages_ago is not None:
         ts = (now - dt.timedelta(seconds=messages_ago)).isoformat()
         c.execute("INSERT INTO task_messages (task_id, created_at, content) VALUES (?,?,?)",

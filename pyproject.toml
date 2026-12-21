@@ -41,6 +41,10 @@ dependencies = [
     "sqlalchemy>=2.0",
     "paramiko>=3.0",
     "prometheus_client>=0.20",
+    # pyroscope-io 2.x 只发布 Requires-Python >= 3.11 的轮子：标记后 3.10 环境
+    # 不装该包（SDK 惰性 import、endpoint 门控——3.10 上 profile 项保持零成本关闭，
+    # 不再让 pip 解析失败把整个安装面打崩）。
+    "pyroscope-io>=2.0; python_version >= \"3.11\"",
     "psutil>=5.9",
     "croniter>=3.0",
     # --- Plugin manifest schema validation (plugin_market validator, Draft 2020-12) ---

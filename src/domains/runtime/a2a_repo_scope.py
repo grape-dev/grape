@@ -17,6 +17,7 @@ __all__ = [
     "outbound_target_error",
     "bot_account_names",
     "IssueRepoScope",
+    "IssueRepoLookupError",
 ]
 
 #: 解析来源（``resolution_source``，与 Issue #4091 Spec 的枚举对齐）。
@@ -171,6 +172,14 @@ def outbound_target_error(repo_key: str, account_names=None, *,
                             or resolution_source == RESOLUTION_SOURCE_MANAGED))
 
 
+class IssueRepoLookupError(RuntimeError):
+    """跨仓归属反查不可用（读口异常 / 域库未就绪）。
+
+    与「本仓确无同号他仓 Issue」（返回 ``""``）区分：调用方据此 fail-close，
+    不得把数据库错误当成「无此 Issue」放行（Issue #7399）。
+    """
+
+
 class IssueRepoScope:
 
     def __init__(self, repo_key: str):
@@ -185,19 +194,17 @@ class IssueRepoScope:
             return ""
         num = native_issue_number(issue_number)
         try:
-            from src.kernel.session_manager import db, db_lock
-            with db_lock:
-                c = db.cursor()
-                c.execute(
-                    # 前缀相等用 substr，不用 LIKE：provider 允许下划线，而 `_` 是 LIKE
-                    # 的单字符通配 → `LIKE 'a_b:%'` 会误命中 `aXb:...`（P2-6 全仓纪律）。
-                    "SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? "
-                    "AND substr(repo_key, 1, ?) = ? LIMIT 1",
-                    (num, self.repo_key, len(self.provider) + 1,
-                     f"{self.provider}:"))
-                row = c.fetchone()
-                return str(row[0]) if row and row[0] else ""
+            # issue 表归 runtime 域：读必须走该域 public 读口（与 get_issue_bound_scene
+            # 的 rt.read_one_any 同源）。直连 kernel.session_manager 在 mgmt 进程里
+            # 打的是本进程主库，三库拓扑下恒 1146 → 反查恒空（Issue #7399）。
+            from src.domains.runtime import public as rt
+            row = rt.read_one_any(
+                "issue_other_repo_by_number",
+                (num, self.repo_key, len(self.provider) + 1, f"{self.provider}:"))
         except Exception as exc:
-            log.warning(f"A2A #2555: cross-repo issue lookup failed for "
-                        f"repo={self.repo_key!r} issue=#{issue_number}: {exc}")
-            return ""
+            log.error(f"A2A #7399: cross-repo issue lookup failed for "
+                      f"repo={self.repo_key!r} issue=#{issue_number}: {exc}")
+            raise IssueRepoLookupError(
+                f"cross-repo issue lookup unavailable for repo={self.repo_key!r} "
+                f"issue=#{issue_number}: {exc}") from exc
+        return str(row[0]) if row and row[0] else ""

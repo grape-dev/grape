@@ -4,7 +4,7 @@
 1. 绑定声明 vs 实例解析三态分类（no_binding/bound/partial/unbound）；
 2. 场景绑定全部解析不到 → engine-status 归入 unbound_nodes 且 all_offline 一致；
 3. 派发后绑定失效 → 120s 窗口内快速失败（`[unbound]` 原因，不再空等 900s）；
-4. 同场景连续 N 次 unclaimed → 自动降级留痕（释放全局池，source=degraded）；
+4. 同场景连续 N 次 unclaimed → 只留证，不释放绑定（Issue #6990 起不兜底广播）；
 5. 快速失败窗口可配置且有边界。
 """
 import json
@@ -230,8 +230,8 @@ def test_stale_queued_task_unbound_fast_fails(monkeypatch):
     assert "Issue #5512" in (errors or "")
 
 
-def test_binding_usable_but_never_claimed_degrades(monkeypatch):
-    """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值降级留痕。
+def test_binding_usable_but_never_claimed_keeps_binding(monkeypatch):
+    """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值只留证。
 
     历史失败行按未排序的引擎顺序写入（[55125, 55124] / [55124, 55125] 混排），
     走真实 SQL 聚合同一绑定集合，证明顺序无关（SP2/SP3）。不 monkeypatch streak。
@@ -259,16 +259,15 @@ def test_binding_usable_but_never_claimed_degrades(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, result_text, _e, pool, source = _row("t_i5512_never")
-    assert status == "queued", f"降级后应留队列待全局认领，实际 {status}"
-    assert pool in ("", None), f"降级须释放池绑定，实际 pool={pool!r}"
-    assert source == "degraded", f"降级须标记 source=degraded，实际 {source!r}"
-    assert "consecutive unclaimed" in (result_text or ""), (
-        f"第二态降级须留审计文案，实际 {result_text!r}")
+    # Issue #6990：连续无人认领不再释放池绑定改派全局池——绑定保持，source 不变。
+    assert sorted(json.loads(pool)) == [55124, 55125], f"绑定不得被撕掉，实际 pool={pool!r}"
+    assert source == "scene", f"来源不得被改写成 degraded，实际 {source!r}"
+    assert "degraded" not in (result_text or ""), f"不得写降级文案，实际 {result_text!r}"
 
 
-# ===== 5. 连续 N 次 unclaimed → 自动降级留痕 =====
+# ===== 5. 连续 N 次 unclaimed → 只留证，不解绑 =====
 
-def test_consecutive_unclaimed_degrades_to_global_pool(monkeypatch):
+def test_consecutive_unclaimed_keeps_binding(monkeypatch):
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import binding_health as bh
 
@@ -291,11 +290,11 @@ def test_consecutive_unclaimed_degrades_to_global_pool(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, result_text, errors, pool, source = _row("t_i5512_deg")
-    assert status == "queued", f"降级后应留队列待全局认领，实际 {status}"
-    assert pool in ("", None), f"降级须释放池绑定，实际 pool={pool!r}"
-    assert source == "degraded", f"降级须标记 source=degraded，实际 {source!r}"
-    assert "consecutive unclaimed" in (result_text or ""), (
-        f"降级须留审计文案，实际 {result_text!r}")
+    # Issue #6990：达阈值只留证，不释放绑定、不改派全局池；任务按归因口径收敛。
+    assert json.loads(pool) == [55121], f"绑定不得被撕掉，实际 pool={pool!r}"
+    assert source == "scene", f"来源不得被改写成 degraded，实际 {source!r}"
+    assert "degraded" not in (result_text or ""), f"不得写降级文案，实际 {result_text!r}"
+    assert status == "failed", f"宽限用尽应按归因诚实失败，实际 {status}"
 
 
 def test_below_threshold_unclaimed_still_fails(monkeypatch):

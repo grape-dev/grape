@@ -28,9 +28,10 @@ from src.kernel.env_values import env_float, env_int
 FAILED_TOTAL_METRIC = "grape_create_task_failed_total"
 CONSECUTIVE_METRIC = "grape_create_task_consecutive_failures"
 
-#: 失败原因（枚举）：插入失败 / 入队失败 / prompt 装配失败 / 失败收口自身写库失败 / 未知
+#: 失败原因（枚举）：插入失败 / 入队失败 / prompt 装配失败 / 派发前 env 注入失败 /
+#: 失败收口自身写库失败 / 未知
 FAIL_REASONS = (
-    "insert_failed", "enqueue_failed", "prompt_failed",
+    "insert_failed", "enqueue_failed", "prompt_failed", "task_env_inject_failed",
     "fail_event_write_failed", "unknown",
 )
 
@@ -80,7 +81,7 @@ def install(registry: Any) -> bool:
                     FAILED_TOTAL_METRIC,
                     "agent_tasks create/enqueue failures by enum reason "
                     "(insert_failed/enqueue_failed/prompt_failed/"
-                    "fail_event_write_failed/unknown).",
+                    "task_env_inject_failed/fail_event_write_failed/unknown).",
                     ["reason"],
                     registry=registry,
                 ),

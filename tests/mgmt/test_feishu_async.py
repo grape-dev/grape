@@ -37,13 +37,13 @@ class TestSeenMsgIds:
             ss._persist_seen_msg_id(app, "msg-1")  # 幂等
             ss._persist_seen_msg_id(app, "msg-2")
             loaded = ss._load_seen_msg_ids(app)
-            assert loaded == {"msg-1", "msg-2"}
+            assert set(loaded) == {"msg-1", "msg-2"}
         finally:
             self._clean(app)
 
     def test_load_returns_empty_when_none(self):
         app = _app_id()
-        assert ss._load_seen_msg_ids(app) == set()
+        assert ss._load_seen_msg_ids(app) == []
 
     def test_cleanup_removes_expired(self):
         app = _app_id()
@@ -51,7 +51,7 @@ class TestSeenMsgIds:
             with db_lock:
                 c = db.cursor()
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                          (app, "old", time.time() - fa._SEEN_MSG_TTL - 100))
+                          (app, "old", time.time() - ss._SEEN_MSG_TTL - 100))
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
                           (app, "new", time.time()))
                 db.commit()

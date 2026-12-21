@@ -641,7 +641,7 @@ class HermesACPBackend:
             # Issue #6128：prompt 是 fire-and-forget，错误应答不走 request()，
             # _pending_errors 没有自动 pop 点；收尾统一消费，并在 stopReason=error
             # 时把 result.error / turn_end error / pending 错误写入 error_events。
-            _pending_prompt_errors = client.consume_pending_errors()
+            _pending_prompt_errors = _consume_pending_prompt_errors(client, label)
             if stop_reason == "error":
                 for _pe in _prompt_error_events(prompt_result, _pending_prompt_errors):
                     if _pe not in error_events:
@@ -1127,6 +1127,19 @@ def _prompt_error_events(prompt_result, pending_errors=None,
             and prompt_result.get("stopReason") == "error":
         out.append("prompt error: engine returned stopReason=error without details")
     return out
+
+
+def _consume_pending_prompt_errors(client, label: str) -> list[str]:
+    """收尾消费 pending 错误（Issue #6128）是辅助能力，client 与 acp_client 版本
+    不一致时会缺该方法（Issue #6650）；缺失即跳过并留 warning，不因此把正文已
+    执行完成的任务判为 exit_code=-1。"""
+    consume = getattr(client, "consume_pending_errors", None)
+    if consume is None:
+        log.warning(f"{label}hermes ACP client {type(client).__module__}."
+                    f"{type(client).__name__} lacks consume_pending_errors; "
+                    f"skip pending error consumption")
+        return []
+    return list(consume() or [])
 
 
 def _check_state_db_before_resume(iso_home: str, session_id: str, label: str = "",
@@ -1910,7 +1923,7 @@ def _run_acp_session(
 
         # Issue #6128：与类方法 stream_execute 同口径——消费 pending，stopReason=error
         # 时把引擎错误载荷写入 error_events（云沙箱路径此前同样只置 -1 无详情）。
-        _pending_prompt_errors = client.consume_pending_errors()
+        _pending_prompt_errors = _consume_pending_prompt_errors(client, label)
         if stop_reason == "error":
             for _pe in _prompt_error_events(prompt_result, _pending_prompt_errors):
                 if _pe not in error_events:

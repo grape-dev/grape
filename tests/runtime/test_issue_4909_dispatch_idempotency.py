@@ -63,8 +63,12 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
         # gate-skip codes keep HTTP 200; attribution stays in reason_code.
         active_dup = client.post("/api/a2a", json=self._body())
         assert active_dup.status_code == 200, active_dup.text
-        assert active_dup.json()["skipped"] in (
-            "duplicate_a2a", "active_dispatch", "duplicate_fingerprint"), active_dup.json()
+        _active_data = active_dup.json()
+        # 活跃态重复：duplicate_a2a 仍走历史跳过码；active_dispatch /
+        # duplicate_fingerprint 已按 Issue #6531 改为幂等成功（no skipped）。
+        assert (_active_data.get("already_dispatched") is True
+                or _active_data.get("skipped") in (
+                    "duplicate_a2a", "active_dispatch", "duplicate_fingerprint")), _active_data
         assert len(self._events_for("coding")) == 1, "活跃态同 payload 不应建第二个 task"
 
         with db_lock:
@@ -73,11 +77,13 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
                 ("2026-11-28T00:00:00+00:00", first_seq))
             db.commit()
         # 完成后窗口内同 payload 仍幂等返回原事件（fingerprint 命中进入 detail）。
-        # oracle: platform A14 — duplicate_key keeps HTTP 200.
         dup = client.post("/api/a2a", json=self._body())
         assert dup.status_code == 200, dup.text
         data = dup.json()
-        assert data["skipped"] in ("duplicate_key", "duplicate_fingerprint"), data
+        # Issue #6531：已完成窗口重复 = 已派发幂等成功，不再输出失败码。
+        assert data["already_dispatched"] is True, data
+        assert data["handoff_result"] == "ok", data
+        assert data["dedup_kind"] in ("duplicate_key", "duplicate_fingerprint"), data
         assert data["existing_seq"] == first_seq
         assert (data.get("detail") or {}).get("fingerprint", "").startswith("a2afp:")
         assert len(self._events_for("coding")) == 1, "同 payload 重复派发不应建第二个 task"
