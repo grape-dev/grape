@@ -1,24 +1,24 @@
 """D105 主键 UUID 化通用迁移器（幂等 / 启动期一次性 / SQLite+MySQL 双后端）。
 
-每个批次只声明「哪张表、哪些引用列、新 DDL/拷贝列」，执行与幂等判定都在本模块内复用，
-不再按批次手写双后端分支。
+调用方只声明「哪张表、哪些引用列、新 DDL/拷贝列」，执行与幂等判定都在本模块内复用，
+不在调用点手写双后端分支。
 
 可选能力（默认关闭，仅显式声明时启用）：
-1. sentinel_rewrite_cols：哨兵列改写 0/'0'/NULL → ''（''=全局/未归属；双后端
-   同口径。MySQL 侧禁用 =0 数值比较——TEXT/VARCHAR 列与 0 比较会把非数字串
-   强转 0 误匹配，'abc'=0 为 TRUE）；
-2. sqlite_text_affinity_cols：SQLite 引用列亲和归一为 TEXT——纯 CAST 会被
-   INTEGER 亲和在落盘时翻回 integer（202611091000 实锤口径），必须整表重建
-   （DDL 原文改写保约束/默认值/UNIQUE）+ CAST 保值；清单含 pk_table 自身列
-   （覆盖「主键已迁移但引用列半迁移」的滚动升级中间态）；
-3. mysql_col_types：MySQL 按列目标型放宽（显式 (table, col, target) 清单；
-   主键/唯一键成员用 VARCHAR(36)——TEXT 不能进主键/索引（1170），核心表
-   org_id 用 TEXT 与全新库 ADD COLUMN 一致；已是字符串族且长度足够即达标，
-   不强转 TEXT→VARCHAR，全新库零改动）；
-4. destructive_ddl_hook：危险 DDL 钩子——MySQL MODIFY 与 SQLite 引用表 RENAME/DROP
-   过注入的 `db_setup._destructive_ddl`（cleanup 门槛）：被拦下（False）raise 不盖章
-   （下次启动重试）；未注入时同样回落 `db_setup._destructive_ddl`；
-   钩子对非 MDL 异常 fail-open 返回 True，故转换后必须复检列型，不误报成功。
+- sentinel_rewrite_cols：哨兵列改写 0/'0'/NULL → ''（''=全局/未归属；双后端
+  同口径。MySQL 侧禁用 =0 数值比较——TEXT/VARCHAR 列与 0 比较会把非数字串
+  强转 0 误匹配，'abc'=0 为 TRUE）；
+- sqlite_text_affinity_cols：SQLite 引用列亲和归一为 TEXT——纯 CAST 会被
+  INTEGER 亲和在落盘时翻回 integer（202611091000 实锤口径），必须整表重建
+  （DDL 原文改写保约束/默认值/UNIQUE）+ CAST 保值；清单含 pk_table 自身列
+  （覆盖「主键已迁移但引用列半迁移」的滚动升级中间态）；
+- mysql_col_types：MySQL 按列目标型放宽（显式 (table, col, target) 清单；
+  主键/唯一键成员用 VARCHAR(36)——TEXT 不能进主键/索引（1170），核心表
+  org_id 用 TEXT 与全新库 ADD COLUMN 一致；已是字符串族且长度足够即达标，
+  不强转 TEXT→VARCHAR，全新库零改动）；
+- destructive_ddl_hook：危险 DDL 统一入口——MySQL 的 MODIFY 与 SQLite 引用表的
+  RENAME/DROP 都经它下发。缺省（None）取 `db_setup._destructive_ddl`，即框架的
+  cleanup 门槛：被拦下（False）raise 不盖章（下次启动重试）；钩子对非 MDL 异常
+  fail-open 返回 True，故转换后必须复检列型，不误报成功。
 
 幂等判据（三态，二次跑零写入）：
 - fresh 库（表不存在）→ 各步骤逐项跳过，走新 DDL
@@ -72,6 +72,41 @@ def _is_string_decl(decl: str) -> bool:
     return d == "TEXT" or "CHAR" in d or "CLOB" in d
 
 
+def _mysql_table_type(c, table: str):
+    """MySQL 表类型（BASE TABLE / VIEW）；表不在本库返回 None。"""
+    c.execute(
+        "SELECT TABLE_TYPE FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
+    row = c.fetchone()
+    if not row:
+        return None
+    return str(row[0] or "").upper() or None
+
+
+def _mysql_column_meta(c, table: str, col: str, base_table_only: bool = False):
+    """MySQL 列形态 (IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COLUMN_DEFAULT)。
+
+    列不在本库返回 None。base_table_only 时跨域视图的同名列视同不存在——视图列型
+    是建视图时的快照，按它判「未转换」会让该域永不收敛。
+    """
+    if base_table_only:
+        c.execute(
+            "SELECT c.IS_NULLABLE, c.DATA_TYPE, c.CHARACTER_MAXIMUM_LENGTH, c.COLUMN_DEFAULT "
+            "FROM information_schema.columns c "
+            "JOIN information_schema.tables t "
+            "  ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME "
+            "WHERE c.TABLE_SCHEMA=DATABASE() AND c.TABLE_NAME=%s "
+            "  AND c.COLUMN_NAME=%s AND t.TABLE_TYPE='BASE TABLE'",
+            (table, col))
+    else:
+        c.execute(
+            "SELECT IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COLUMN_DEFAULT "
+            "FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
+            (table, col))
+    return c.fetchone()
+
+
 class UuidPkMigration:
     """声明式 UUID 主键迁移：一张主键表 + 可选的 user_id 族引用列放宽，
     + 可选能力（哨兵改写 / SQLite 引用列 TEXT 亲和 / MySQL 按列目标型 /
@@ -102,19 +137,18 @@ class UuidPkMigration:
                            与 pk_table 的主键改造互斥；仅支持自省模式（勿与声明式 DDL 混用），
                            与可选能力互斥（形态互斥，混用即 raise）
         sentinel_rewrite_cols:      哨兵改写列清单 ((table, col), ...)——0/'0'/NULL → ''
-                           （双后端、幂等；表/列不存在逐项跳过；MySQL 侧先 LIMIT 1 探测
-                           再写，避免每次启动全表 UPDATE 大表）
+                           （双后端、幂等；表/列不存在逐项跳过；写前先 LIMIT 1 探测，
+                           已收敛的库不在每次启动全表 UPDATE 大表）
         sqlite_text_affinity_cols:  SQLite 引用列 TEXT 亲和归一清单 ((table, col), ...)——
                            亲和非 TEXT/CHAR/CLOB 时整表重建 + CAST 保值；已是字符串族时
-                           仅 typeof 混型归一（Issue #3382 能力②）
+                           仅 typeof 混型归一
         mysql_col_types:  MySQL 按列目标型放宽 ((table, col, target_type), ...)——
                            information_schema 逐列判定，非字符串族才 MODIFY；含
                            (pk_table, 'id', ...) 覆盖时主键列型以本清单为准
-                           （Issue #3382 能力③）
         destructive_ddl_hook: 危险 DDL 钩子（callable(c, ddl, kind_hint='cleanup') -> bool，
                            传 db_setup._destructive_ddl）——MySQL MODIFY 与 SQLite
-                           RENAME/DROP 统一过 cleanup 门槛；被拦下（False）raise 不盖章
-                           （Issue #3382 能力④）
+                           RENAME/DROP 统一过 cleanup 门槛；缺省（None）回落
+                           `db_setup._destructive_ddl`；被拦下（False）raise 不盖章
         """
         self.pk_table = pk_table
         self.sqlite_create_sql = sqlite_create_sql
@@ -155,10 +189,11 @@ class UuidPkMigration:
             else:
                 self._run_sqlite(conn)
 
-    # ---- 危险 DDL 统一入口（能力④） --------------------------------------
-    def _sqlite_ddl(self, c, ddl: str) -> None:
-        """SQLite RENAME/DROP 危险 DDL：过注入钩子（缺省回落 db_setup._destructive_ddl
-        同一 cleanup 门槛）；被拦下 raise 不盖章，钩子异常向上传播。"""
+    # ---- 危险 DDL 统一入口 ----------------------------------------------
+    def _dangerous_ddl(self, c, ddl: str) -> None:
+        """危险 DDL（MODIFY / RENAME / DROP）下发：过钩子（缺省回落
+        `db_setup._destructive_ddl`，即框架 cleanup 门槛）；钩子自己执行语句并返回
+        是否放行，被拦下 raise 不盖章，钩子异常向上传播。"""
         hook = self.destructive_ddl_hook
         if hook is None:
             from src.api.db_setup import _destructive_ddl  # 调用期取用（db_setup 反向调用本模块，勿模块级固化）
@@ -168,34 +203,20 @@ class UuidPkMigration:
                 f"uuid-pk migration: 危险 DDL 被 cleanup 门槛拦下"
                 f"（本次不盖章，下次启动重试）: {ddl}")
 
-    def _mysql_exec_ddl(self, c, ddl: str) -> None:
-        """MySQL MODIFY：注入钩子时过 cleanup 门槛，被拦下 raise 不盖章；
-        未注入钩子时直接执行。"""
-        if self.destructive_ddl_hook is None:
-            c.execute(ddl)
-            return
-        if not self.destructive_ddl_hook(c, ddl, kind_hint="cleanup"):
-            raise RuntimeError(
-                f"uuid-pk migration: 危险 DDL 被 cleanup 门槛拦下"
-                f"（本次不盖章，下次启动重试）: {ddl}")
-
-    # ---- MySQL：ALTER MODIFY（COPY 重建，逐列幂等）-----------------------
+    # ---- MySQL：ALTER MODIFY（COPY 重建，逐列幂等）----------------------
     def _run_mysql(self, conn) -> None:
         c = conn.cursor()
         explicit = self.mysql_col_types
-        # 主键列显式声明了目标型 → 交由显式清单分支处理（按目标型与长度判定，
-        # 全新库 TEXT 主键不强转，保「全新库零改动」）；未声明时走下面的旧主键判定
+        # 主键列在 mysql_col_types 里声明了目标型 → 交由显式清单分支按目标型与长度判定
+        #（全新库 TEXT 主键不强转，保「全新库零改动」）；未声明时按 VARCHAR(36) 判据
         id_override = next((tgt for (t, col, tgt) in explicit
                             if t == self.pk_table and col == "id"), None)
         # ① 主键列型——判定"字符串且长度>=36"：varchar 但长度不足会静默截断 UUID
         #（非严格模式截 0/截断比报错更危险），必须视为未迁移形态重跑 MODIFY。
         # 纯引用表（sqlite_uid_pk_cols 模式，如 unified_user_mapping）无独立 id 列，跳过；
-        # 其 user_id 族列已由 0002 的 information_schema 扫描覆盖（INTEGER→VARCHAR(36)）
+        # 其 user_id 族列由 uid_widen_cols 的 information_schema 扫描覆盖（INTEGER→VARCHAR(36)）
         if self.sqlite_uid_pk_cols:
-            c.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='%s' AND COLUMN_NAME='id'" % self.pk_table)
-            if not c.fetchone()[0]:
+            if _mysql_column_meta(c, self.pk_table, "id") is None:
                 return                  # 纯引用表：MySQL 侧无需动作
         if id_override is None:
             c.execute(
@@ -204,7 +225,7 @@ class UuidPkMigration:
                 " AND COLUMN_NAME='id' AND DATA_TYPE='varchar'"
                 " AND CHARACTER_MAXIMUM_LENGTH>=36" % self.pk_table)
             if not c.fetchone()[0]:
-                self._mysql_exec_ddl(
+                self._dangerous_ddl(
                     c, f"ALTER TABLE {self.pk_table} MODIFY id VARCHAR(36) NOT NULL")
                 log.info(f"uuid-pk migration: {self.pk_table}.id -> VARCHAR(36) (MySQL)")
         # ② 引用列放宽（逐列判定，跳过已 varchar>=36——滚动升级期半迁移状态幂等；
@@ -231,45 +252,37 @@ class UuidPkMigration:
                 except Exception as _e:
                     log.warning(f"uuid-pk migration pre-check: {tbl} count failed: {_e}")
                 suffix = " NOT NULL" if nullable == "NO" else ""
-                self._mysql_exec_ddl(
+                self._dangerous_ddl(
                     c, f"ALTER TABLE {tbl} MODIFY {col} VARCHAR(36){suffix}")
             if targets:
                 conn.commit()
                 log.info(f"uuid-pk migration: widened {len(targets)} user-id cols -> VARCHAR(36) (MySQL)")
-        # ③ 显式按列目标型放宽（能力③；org 批主路径）
+        # ③ 显式按列目标型放宽（mysql_col_types 清单）
         if explicit:
             self._mysql_widen_explicit(c, conn)
-        # ④ 哨兵改写（能力①，MySQL 侧）
+        # ④ 哨兵改写（MySQL 侧）
         if self.sentinel_rewrite_cols:
             self._mysql_rewrite_sentinels(c, conn)
 
     def _mysql_widen_explicit(self, c, conn) -> None:
-        """显式 (table, col, target) 清单放宽（org 批）：逐列 information_schema 判定，
+        """显式 (table, col, target) 清单放宽：逐列 information_schema 判定，
         非字符串族或字符串族但长度不足目标 VARCHAR(N) 才 MODIFY；达标跳过——全新库零改动。
         跨域视图（非 owner 域）跳过：视图列是建视图时的快照，ALTER 必 1347，
         由 owner 域进程跑同一条登记迁移并盖章。"""
         altered = 0
         for table, col, target in self.mysql_col_types:
-            c.execute(
-                "SELECT TABLE_TYPE FROM information_schema.TABLES "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
-            trow = c.fetchone()
-            if not trow:
+            ttype = _mysql_table_type(c, table)
+            if ttype is None:
                 continue                  # 表不在本库（三库分域的另一半），跳过
-            if str(trow[0] or "").upper() != "BASE TABLE":
+            if ttype != "BASE TABLE":
                 log.info(f"uuid-pk migration (MySQL): {table} 非基表（跨域视图），"
                          f"跳过 {col} 转换（由 owner 域进程执行）")
                 continue
-            c.execute(
-                "SELECT IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COLUMN_DEFAULT "
-                "FROM information_schema.columns "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
-                (table, col))
-            row = c.fetchone()
-            if not row:
+            row = _mysql_column_meta(c, table, col)
+            if row is None:
                 continue                  # 列不在本库（_ensure_column 兜底前），跳过
-            nullable, dtype, max_len, default = (
-                row[0], (row[1] or "").lower(), row[2], row[3])
+            nullable, dtype, max_len, default = row
+            dtype = (dtype or "").lower()
             if _mysql_string_adequate(dtype, max_len, target):
                 continue                  # 已达标（幂等；全新库 TEXT 目标列原样保留）
             suffix = " NOT NULL" if nullable == "NO" else ""
@@ -278,7 +291,7 @@ class UuidPkMigration:
             # 上只接受表达式默认值（字面量 DEFAULT '0' 报 1101）——只对 VARCHAR 目标保留
             if default not in (None, "") and target.lower().startswith("varchar"):
                 suffix += f" DEFAULT '{default}'"
-            self._mysql_exec_ddl(c, f"ALTER TABLE {table} MODIFY {col} {target}{suffix}")
+            self._dangerous_ddl(c, f"ALTER TABLE {table} MODIFY {col} {target}{suffix}")
             # fail-open 兜底：_destructive_ddl 对非 MDL 异常只记 WARNING 仍返回 True——
             # 「转换成功」必须复检列型（含长度），否则把失败读成成功（不盖章靠这里 raise）
             c.execute(
@@ -287,7 +300,7 @@ class UuidPkMigration:
                 (table, col))
             got_row = c.fetchone() or ("", None)
             got = str(got_row[0] or "").lower()
-            got_len = got_row[1] if len(got_row) > 1 else None
+            got_len = got_row[1]
             if not _mysql_string_adequate(got, got_len, target):
                 shown = f"{got or '?'}({got_len})" if got_len is not None else (got or "?")
                 raise RuntimeError(
@@ -300,22 +313,14 @@ class UuidPkMigration:
             log.info(f"uuid-pk migration: {altered} explicit column(s) widened (MySQL)")
 
     def _mysql_rewrite_sentinels(self, c, conn) -> None:
-        """哨兵改写 0/'0'/NULL → ''（能力①，MySQL 侧）：先 LIMIT 1 探测再写，
-        已字符串化的库不在每次启动全表 UPDATE 大表（events/agent_tasks）。
+        """哨兵改写 0/'0'/NULL → ''（MySQL 侧）：先 LIMIT 1 探测再写，已收敛的库
+        不在每次启动全表 UPDATE 大表（events/agent_tasks）。
         ⚠️ 禁用 =0 数值比较：TEXT/VARCHAR 列与 0 比较会把非数字串强转 0 误匹配。"""
         rewritten = 0
         for table, col in self.sentinel_rewrite_cols:
-            c.execute(
-                "SELECT TABLE_TYPE FROM information_schema.TABLES "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
-            trow = c.fetchone()
-            if not trow or str(trow[0] or "").upper() != "BASE TABLE":
+            if _mysql_table_type(c, table) != "BASE TABLE":
                 continue                  # 表不在本库 / 跨域视图（UPDATE 会穿透改写别域基表）
-            c.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
-                (table, col))
-            if not c.fetchone()[0]:
+            if _mysql_column_meta(c, table, col) is None:
                 continue                  # 列不在本库（_ensure_column 兜底前），跳过
             c.execute(f"SELECT 1 FROM {table} WHERE {col}='0' OR {col} IS NULL LIMIT 1")
             if c.fetchone():
@@ -355,11 +360,11 @@ class UuidPkMigration:
                     needs_rebuild = "AUTOINCREMENT" in create_sql
                 if needs_rebuild:
                     self._sqlite_rebuild_pk(c, create_sql)
-        # 能力②：引用列 TEXT 亲和归一（含 pk_table 自身列——覆盖主键已迁移
-        # 但引用列半迁移的滚动升级中间态；表/列不存在逐项跳过）
+        # 引用列 TEXT 亲和归一（含 pk_table 自身列——覆盖主键已迁移但引用列
+        # 半迁移的滚动升级中间态；表/列不存在逐项跳过）
         if self.sqlite_text_affinity_cols:
             self._sqlite_normalize_ref_text(c)
-        # 能力①：哨兵改写 0/'0'/NULL → ''（TEXT 亲和无强转误匹配问题）
+        # 哨兵改写 0/'0'/NULL → ''（TEXT 亲和无强转误匹配问题）
         if self.sentinel_rewrite_cols:
             self._sqlite_rewrite_sentinels(c)
         conn.commit()
@@ -377,11 +382,11 @@ class UuidPkMigration:
             log.warning(f"uuid-pk migration: pre-rebuild backup failed (继续迁移): {e}")
         old = f"{table}_uuidmig_old"
         if drop_old_first:
-            c.execute(f"DROP TABLE IF EXISTS {old}")
-        self._sqlite_ddl(c, f"ALTER TABLE {table} RENAME TO {old}")
+            self._dangerous_ddl(c, f"DROP TABLE IF EXISTS {old}")
+        self._dangerous_ddl(c, f"ALTER TABLE {table} RENAME TO {old}")
         c.execute(create_stmt)
         c.execute(copy_stmt)
-        self._sqlite_ddl(c, f"DROP TABLE {old}")
+        self._dangerous_ddl(c, f"DROP TABLE {old}")
         for name, isql in index_sqls:
             # RENAME 会把索引 SQL 里的表名改写为旧表名，重建前替换回新表名
             isql = isql.replace(f'"{old}"', f'"{table}"').replace(f"'{old}'", f"'{table}'")
@@ -419,9 +424,10 @@ class UuidPkMigration:
                      f"{'auto' if self.sqlite_create_sql is None else 'declared'})"))
 
     def _sqlite_normalize_ref_text(self, c) -> None:
-        """引用列 TEXT 亲和归一（能力②）：亲和非字符串族时整表重建 + CAST 保值；
-        已是字符串族时仅 typeof 混型归一。纯 CAST 会被 INTEGER 亲和在落盘时
-        翻回 integer，重建是唯一根治口径（202611091000 实锤）。"""
+        """SQLite 引用列 TEXT 亲和归一：亲和非字符串族时整表重建 + CAST 保值；
+        已是字符串族时仅 typeof 混型归一（先 LIMIT 1 探测，无混型行不发 UPDATE）。
+        纯 CAST 会被 INTEGER 亲和在落盘时翻回 integer，重建是唯一根治口径
+        （202611091000 实锤）。"""
         for table, col in self.sqlite_text_affinity_cols:
             cols = c.execute(f"PRAGMA table_info({table})").fetchall()
             if not cols:
@@ -433,15 +439,17 @@ class UuidPkMigration:
             if _is_string_decl(decl_u):
                 # 已是字符串族（TEXT / VARCHAR(36) 等）——typeof 混型归一即可，
                 # 不能走重建（DDL 改写只认 INTEGER 声明，遇 VARCHAR 会 raise 中止）
-                c.execute(f"UPDATE {table} SET {col} = CAST({col} AS TEXT) "
-                          f"WHERE typeof({col}) != 'text'")
+                c.execute(f"SELECT 1 FROM {table} WHERE typeof({col}) != 'text' LIMIT 1")
+                if c.fetchone():
+                    c.execute(f"UPDATE {table} SET {col} = CAST({col} AS TEXT) "
+                              f"WHERE typeof({col}) != 'text'")
                 continue
             self._sqlite_rebuild_ref_table(c, table, col, cols)
 
     def _sqlite_rebuild_ref_table(self, c, table: str, col: str, cols) -> None:
         """引用表整表重建：目标列 INTEGER → TEXT（DDL 原文改写，列名容忍
         反引号/双引号/方括号——存量库建表风格不一，实锤踩过），CAST 保值拷贝，
-        显式索引跨重建不丢；RENAME/DROP 过危险 DDL 钩子（能力④）。"""
+        显式索引跨重建不丢；RENAME/DROP 过危险 DDL 钩子。"""
         import re as _re
         row = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
                         (table,)).fetchone()
@@ -467,14 +475,18 @@ class UuidPkMigration:
                      "(rebuilt, CAST preserved, SQLite)"))
 
     def _sqlite_rewrite_sentinels(self, c) -> None:
-        """哨兵改写 0/'0'/NULL → ''（能力①，SQLite 侧）：列已归一为 TEXT 亲和，
-        `col=0` 经亲和转换只命中 '0'，无误匹配问题。幂等：无匹配行零改动。"""
+        """哨兵改写 0/'0'/NULL → ''（SQLite 侧）：列已归一为 TEXT 亲和，
+        `col=0` 经亲和转换只命中 '0'，无误匹配问题。先 LIMIT 1 探测，无匹配行不发
+        UPDATE（二次启动零写入）。"""
         for table, col in self.sentinel_rewrite_cols:
             cols = c.execute(f"PRAGMA table_info({table})").fetchall()
             if not cols or not any(r[1] == col for r in cols):
                 continue                  # 表/列不存在，跳过
-            c.execute(f"UPDATE {table} SET {col}='' "
-                      f"WHERE {col}='0' OR {col}=0 OR {col} IS NULL")
+            c.execute(f"SELECT 1 FROM {table} "
+                      f"WHERE {col}='0' OR {col}=0 OR {col} IS NULL LIMIT 1")
+            if c.fetchone():
+                c.execute(f"UPDATE {table} SET {col}='' "
+                          f"WHERE {col}='0' OR {col}=0 OR {col} IS NULL")
 
     def _auto_sqlite_plan(self, c, create_sql: str, uid_pk_cols: tuple = ()) -> tuple[str, str, list[str]]:
         """自省生成重建三件套：CREATE（DDL 原文改主键形态）/ 拷贝 SELECT（PRAGMA 列清单，

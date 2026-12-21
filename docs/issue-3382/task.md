@@ -7,3 +7,5 @@
 - [x] T5 回归：迁移守卫（track_guard/no_baseline_collision）+ d105 家族 + account-fk + destructive_ddl 测试全绿
 - [x] T6 基线重挂：PR base 由 local-liufei 改指 dev-liufei 并补 DCO Signed-off-by
 - [x] T7 自审查（5 轴 + pre-pr 增量检查）→ PR 更新 → A2A QA
+- [x] T8 复审修复（Standards）：变更注释去外部编号/历史/数量/方位表述，自包含；information_schema 探测抽 `_mysql_table_type`/`_mysql_column_meta` 共用；删二元组游标 `len(row)>1` 兜底
+- [x] T9 复审修复（Spec）：危险 DDL 收口单一入口（MySQL 未注入钩子回落 `_destructive_ddl`，`DROP TABLE IF EXISTS` 过钩子）；SQLite 二次启动先探测再写；补 MySQL 二次运行零 ALTER 与钩子异常传播用例

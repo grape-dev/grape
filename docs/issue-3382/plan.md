@@ -10,9 +10,10 @@
 | pk_table 自身的亲和列 | 引用列归一循环不豁免 pk_table（首跑会二次重建 organization，表极小） | 覆盖「pk 已迁移但引用列半迁移」的滚动升级中间态，避免死角 |
 | SQLite PK 幂等判据 | 声明可选能力的迁移按 PRAGMA 主键列声明是否字符串族判定；未声明可选能力的调用保持 DDL 含 AUTOINCREMENT 判据 | 声明可选能力的迁移兼容 `INTEGER PRIMARY KEY AUTOINCREMENT` 与裸 `INTEGER PRIMARY KEY` 两种存量写法；旧调用语义不变 |
 | MySQL 列型达标判据 | 字符串族且长度达标（VARCHAR(N) 目标要求存量 varchar/char 长度>=N；TEXT 目标任意字符串族即达标，不强转 TEXT→VARCHAR） | 防 UUID 静默截断；全新库 MySQL 上组织域目标列不强转过 |
+| 二次启动零写 | SQLite 的 typeof 归一与哨兵改写先 `LIMIT 1` 探测再 UPDATE | 无匹配行的 UPDATE 不增 total_changes，只有探测才能保证「二次启动不发写语句」 |
 | MySQL 哨兵 SQL | `col='0' OR col IS NULL`，禁 `col=0` | TEXT/VARCHAR 列与 0 数值比较会把非数字串强转 0 误匹配（root-cause，TestNoZeroSentinelLiterals 锁定） |
 | SQLite 哨兵 SQL | 追加 `OR col IS NULL` | 上游 Spec 明确 NULL → ''；TEXT 亲和无强转误匹配问题 |
-| 危险 DDL | `destructive_ddl_hook` 为 None 时回落 `db_setup._destructive_ddl` | 与目标侧既有重建路径同口径，前两批行为不变 |
+| 危险 DDL | 单一入口 `_dangerous_ddl`：`destructive_ddl_hook` 为 None 时回落 `db_setup._destructive_ddl`（MySQL MODIFY 与 SQLite RENAME/DROP 同口径） | 危险 DDL 在全仓只有这一个门槛入口，两批 DDL 语句与幂等判据不变 |
 | `mysql_col_types` 含 id 覆盖 | 有 (pk_table,"id") 覆盖时跳过旧 varchar>=36 强制检查 | 旧检查会把全新库 TEXT 主键强转 VARCHAR，破坏幂等零改动 |
 | 两个版本号并存 | `202611183007`（SQLite 专用）与 `202611190100`（mgmt+runtime）均保留 | 迁移台账按版本号判已执行，改号/删号会让已盖章环境永久跳过 |
 

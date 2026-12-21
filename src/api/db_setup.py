@@ -2606,7 +2606,7 @@ _ORG_MYSQL_TEXT_COLS = (
     ("grape_t_org_context", "org_id", "TEXT"),
 ) + tuple((_t, "org_id", "TEXT") for _t in _ORG_ID_TABLES)
 
-# SQLite 侧同批 TEXT 化的引用列（能力②亲和归一 + 能力①哨兵改写共用同一份清单）：
+# SQLite 侧同批 TEXT 化的引用列（亲和归一与哨兵改写共用同一份清单）：
 # owner_id / org_id / inviter_id / invited_by + 核心表 org_id；organization.id 主键
 # 由 UuidPkMigration 按 pk_table 自省重建，不在此清单内。
 _ORG_TEXT_COLS = (
@@ -2615,25 +2615,25 @@ _ORG_TEXT_COLS = (
     ("org_member", "invited_by"),
     ("org_invitation", "org_id"),
     ("org_invitation", "inviter_id"),
-    # 组织下派/上下文表（本轮新增）：存量库旧 DDL 为 INTEGER org_id，随批 TEXT 化
+    # 组织下派/上下文表：存量库旧 DDL 为 INTEGER org_id，随本批 TEXT 化
     ("grape_t_org_dispatch", "org_id"),
     ("grape_t_org_context", "org_id"),
 ) + tuple((_t, "org_id") for _t in _ORG_ID_TABLES)
 
-# 版本号单点定义：登记处与日志/自检引用同一常量，避免两处字面量漂移（QA I3）。
+# 版本号单点定义：登记处与日志/自检引用同一常量，避免两处字面量漂移。
 _ORG_TEXT_MIGRATION_VERSION = "202611190100"
 
 
 def _org_columns_not_text(conn=None) -> list:
     """当前库里仍是数值型的 org 域列清单（迁移后校验用，不做 DDL）。
 
-    用途：注册式迁移 `d105-org-domain-text-normalize`（QA 命名）转换完成后自查——
-    `_destructive_ddl()` 对非 MDL 异常**抛出**（fail-closed，迁移不盖章），
-    「已达目标态」的重复/缺失错误码（1050/1051/1054/1060/1061/1091/1146）才放行；
-    即便如此，「ALTER 是否真生效」仍应落到列类型实查。
+    注册式迁移转换完成后自查：`_destructive_ddl()` 对非 MDL 异常**抛出**（fail-closed，
+    迁移不盖章），「已达目标态」的重复/缺失错误码
+    （1050/1051/1054/1060/1061/1091/1146）才放行；放行不等于生效，ALTER 是否真改到
+    列型仍须落到 information_schema 实查。
 
-    口径对称（QA I2）：两种后端都按 `_ORG_MYSQL_TEXT_COLS` 的同一份清单检查，
-    organization.id 在 SQLite 分支同样纳入。
+    两种后端都按 `_ORG_MYSQL_TEXT_COLS` 的同一份清单检查，organization.id 在 SQLite
+    分支同样纳入。
     """
     from src.kernel.mysql_compat import get_db_backend
     from src.kernel.session_manager import db as _pdb
@@ -2641,21 +2641,13 @@ def _org_columns_not_text(conn=None) -> list:
     c = conn.cursor()
     bad = []
     if get_db_backend() == "mysql":
-        from src.api.uuid_pk_migration import _mysql_string_adequate
+        from src.api.uuid_pk_migration import _mysql_column_meta, _mysql_string_adequate
         for table, col, target in _ORG_MYSQL_TEXT_COLS:
             # 只统计基表：非 owner 域库里这张表是跨域视图，列型是建视图时的快照，
             # 拿它判「转换未生效」会让该域永不盖章（在别域已转换的情况下反复 ERROR）。
-            c.execute(
-                "SELECT c.DATA_TYPE, c.CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns c "
-                "JOIN information_schema.tables t "
-                "  ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME "
-                "WHERE c.TABLE_SCHEMA=DATABASE() AND c.TABLE_NAME=%s "
-                "  AND c.COLUMN_NAME=%s AND t.TABLE_TYPE='BASE TABLE'",
-                (table, col))
-            row = c.fetchone()
-            if row and not _mysql_string_adequate(row[0], row[1] if len(row) > 1 else None,
-                                                   target):
-                bad.append((table, col, row[0]))
+            row = _mysql_column_meta(c, table, col, base_table_only=True)
+            if row and not _mysql_string_adequate(row[1], row[2], target):
+                bad.append((table, col, row[1]))
         return bad
     for table, col, _target in _ORG_MYSQL_TEXT_COLS:
         cols = c.execute(f"PRAGMA table_info({table})").fetchall()
@@ -2674,12 +2666,9 @@ def _mysql_view_base_table(c, table: str):
     解析不出时保守返回 None（调用方退化到原路径，不阻断启动）。
     """
     import re as _re_vbt
+    from src.api.uuid_pk_migration import _mysql_table_type
     try:
-        c.execute(
-            "SELECT TABLE_TYPE FROM information_schema.TABLES "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
-        row = c.fetchone()
-        if not row or str(row[0] or "").upper() != "VIEW":
+        if _mysql_table_type(c, table) != "VIEW":
             return None
         c.execute(
             "SELECT VIEW_DEFINITION FROM information_schema.VIEWS "
@@ -12443,19 +12432,17 @@ register_migration(**_M_CAT_COLLAPSE_RT)
 
 register_migration(**_M_SKILL_INTRO_OVERRIDE)
 
-# ===== D105 第三批 org 域 TEXT 化（声明式，Issue #3382）=====
+# ===== D105 第三批 org 域 TEXT 化（声明式）=====
 # `_migrate_add_org_id_columns()` 只在列缺失时 `ADD COLUMN org_id TEXT`，对存量库
 # 已存在的 INT 列既不报错也不转换；「老 schema + 新代码」的 MySQL 库里 org_id 会
 # 停在 INT，而新代码把未归属/个人组织写成 '' 哨兵 → 新建 runtime 凭据必报
 # (1366, "Incorrect integer value: '' for column 'org_id'")，前端「AI Devspace
 # 云开发环境」卡片点创建即失败。整批转换由 UuidPkMigration 单一声明承载，
-# 版本 202611183007（SQLite 专用）与 _ORG_TEXT_MIGRATION_VERSION 两条登记迁移共用。
-# 号段核对（提交前）：源码 register_migration 与四套目标库
-# grape_t_schema_migrations 均未占用 202611190100。
+# 版本 202611183007（SQLite 专用）与 _ORG_TEXT_MIGRATION_VERSION 的登记迁移共用。
 def _uuid_pk_org_domain_migration():
-    """D105 第三批 org 域字符串化声明（UuidPkMigration 单一声明点，Issue #3382）。
+    """D105 第三批 org 域字符串化声明（UuidPkMigration 单一声明点）。
 
-    口径全部收进本声明，两条登记迁移共用同一对象：
+    口径全部收进本声明，各登记迁移共用同一对象：
 
     - SQLite 引用列 TEXT 亲和归一（organization.owner_id / org_member.org_id·invited_by /
       org_invitation.org_id·inviter_id / 核心表 org_id）——纯 CAST 会被 INTEGER
@@ -12484,9 +12471,9 @@ def _fn_normalize_org_domain_text() -> None:
     runtime 进程改 runtime_credentials/agent_tasks 等，缺表/跨域视图按项跳过。
 
     转换后自查列类型：`_destructive_ddl()` 对 MDL 超时等异常抛出（不盖章），
-    「已达目标态」错误码才放行；但放行不等于生效，仍以列类型实查为准（QA M3/I2）。
-    发现仍有数值列 → ERROR + raise，执行器据此不盖章、下次启动重试——本函数属
-    注册式迁移，存量库每次启动都会跑到（QA M2）。
+    「已达目标态」错误码才放行；但放行不等于生效，仍以列类型实查为准。
+    发现仍有数值列 → ERROR + raise，执行器据此不盖章、下次启动重试——注册式迁移
+    在存量库每次启动都会跑到。
     """
     _uuid_pk_org_domain_migration().run(db)
     bad = _org_columns_not_text(db)

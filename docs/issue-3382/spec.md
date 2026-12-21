@@ -9,7 +9,7 @@
   2. `sqlite_text_affinity_cols`：SQLite 引用列亲和归一为 TEXT（整表重建 + CAST 保值，含 pk_table 自身列，覆盖半迁移态）；
   3. `mysql_col_types`：MySQL 按列目标型放宽（(table, col, target) 显式清单；核心表 org_id 用 TEXT，主键/唯一键成员用 VARCHAR(36)；已是字符串族且长度足够即达标（VARCHAR(36) 目标要求存量 varchar/char 的 CHARACTER_MAXIMUM_LENGTH>=36，TEXT 族无上限）——全新库零改动）；
   4. `destructive_ddl_hook`：危险 DDL 钩子（MySQL MODIFY——含 `mysql_col_types` 显式路径——与 SQLite 引用表 RENAME/DROP 统一过 `db_setup._destructive_ddl` cleanup 门槛；被拦下 raise 不盖章；fail-open 异常靠转换后复检列型兜底，不误报成功）。
-- 第一/二批调用参数不变、行为不变（新参数全部默认关闭；未注入钩子时回落 `db_setup._destructive_ddl`，与既有重建路径同口径）。
+- 第一/二批调用参数不变，DDL 语句与幂等判据不变（新参数全部默认关闭）；危险 DDL 统一经 `db_setup._destructive_ddl`——该函数是全仓 MODIFY/RENAME/DROP 的唯一入口，未注入钩子时同样回落它（MySQL 与 SQLite 同口径，SQLite 侧另含 `DROP TABLE IF EXISTS <旧表>`），门槛未过即跳过不盖章。
 - `db_setup.py` 第三批为**一次声明式 `UuidPkMigration(...)` 调用**（`_uuid_pk_org_domain_migration()` 单一声明点）：删净第三批手写双后端实现（`_normalize_org_domain_text` / `_rebuild_organization_text_pk` / `_widen_mysql_org_ids`）与专属常量（`_ORG_DOMAIN_TEXT_COLS` / `_ORG_SENTINEL_COLS`）；引用列清单收敛为 `_ORG_TEXT_COLS`，MySQL 目标型沿用 `_ORG_MYSQL_TEXT_COLS`；`uuid_pk_migration.py` 模块文档「第三批待做」表述更新。
 
 ## 实现口径差异（补充记录）
@@ -24,8 +24,8 @@
 
 ## 验收
 - 老库升级（SQLite）：organization.id/owner_id、org_member/org_invitation 引用列、核心表 org_id 全 TEXT 亲和，存量值 CAST 保值，哨兵 0/'0'/NULL → ''，UNIQUE/表达式默认值/显式索引跨重建不丢。
-- 二次启动：零数据写入（total_changes 增量为 0）。
+- 二次启动：零数据写入（total_changes 增量为 0），且不发任何 UPDATE/ALTER——SQLite 的 typeof 混型归一与哨兵改写同 MySQL 一样先 `LIMIT 1` 探测再写；真 MySQL 门禁用例对二次运行断言零 ALTER。
 - 全新库：init_database 后迁移三态自检直接返回（新 DDL 已是字符串亲和），零写入。
-- 危险 DDL 钩子被拦下 → raise、数据零改动、不盖章；钩子异常向上传播不误报成功；注册链在该异常下不写 `grape_t_schema_migrations`。
+- 危险 DDL 钩子被拦下 → raise、数据零改动、不盖章；钩子异常向上传播不误报成功（SQLite 与 MySQL 两侧各有用例）；注册链在该异常下不写 `grape_t_schema_migrations`。
 - 真 MySQL 1366 复现→转换→写入成功：information_schema 逐列、视图跳过、NOT NULL/数值 DEFAULT 保留、转换后复检；真库验收在 `GRAPE_GATE_TEST=1` 门禁环境执行（CI 无 MySQL 默认跳过）。
 - `db_setup.py` 不再有第三批手写实现；现有测试全通过。

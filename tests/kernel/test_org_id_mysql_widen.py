@@ -128,8 +128,18 @@ def test_org_domain_migration_converts_and_is_idempotent(scratch_db, monkeypatch
         c.execute("INSERT INTO runtime_credentials (token_hash, name, owner_name, org_id) "
                   "VALUES ('h3','c3','u3','')")
 
-    # 幂等：第二遍零改动（列型与数据都不再变化）
+    # 幂等：第二遍零改动（列型与数据都不再变化，且不再下发任何 ALTER）
+    from src.api.uuid_pk_migration import UuidPkMigration
+    traced = []
+    real = UuidPkMigration._dangerous_ddl
+
+    def spy(self, c_, ddl):
+        traced.append(ddl)
+        return real(self, c_, ddl)
+
+    monkeypatch.setattr(UuidPkMigration, "_dangerous_ddl", spy)
     _run(scratch_db)
+    assert not [d for d in traced if d.upper().startswith(("ALTER", "DROP"))], traced
     assert _col_types(scratch_db, "runtime_credentials")["org_id"] in (
         "text", "mediumtext", "longtext", "varchar")
     with scratch_db.cursor() as c:

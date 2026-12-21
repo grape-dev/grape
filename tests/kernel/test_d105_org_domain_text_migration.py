@@ -3,7 +3,7 @@
 背景：organization.id 旧 DDL 为 INTEGER PRIMARY KEY AUTOINCREMENT，owner_id/
 org_id/inviter_id/invited_by 及 13 张核心表 org_id 列为 INTEGER——grape_accounts.id
 已 uuid7 字符串，写入 organization.owner_id SQLite 混型互查不中、MySQL 严格模式
-写崩 1366 / 非严格截 0 错归属。Issue #3382 把第三批从 db_setup 手写双后端实现
+写崩 1366 / 非严格截 0 错归属。第三批由 `UuidPkMigration` 声明式承载，取代 db_setup 手写双后端实现
 收敛为 `UuidPkMigration` 声明式（db_setup._uuid_pk_org_domain_migration）：
 
 - 存量 int 保值（1 → '1' 字符串形态，不重编号不丢行）；
@@ -211,6 +211,23 @@ class TestOrgDomainTextNormalize:
         assert _decl(c, "organization", "id").upper() == "TEXT"
         assert _decl(c, "managed_repos", "org_id").upper() == "TEXT"
 
+    def test_second_run_issues_no_write_statement(self, tmp_path):
+        """二次启动零写入的行为锁：无匹配行的 UPDATE 不增 total_changes，
+        故须直接看执行期语句——重跑不得出现任何写语句。"""
+        db, c = _legacy_db(tmp_path)
+        _run(db)
+        db.commit()
+        traced = []
+        db.set_trace_callback(traced.append)
+        try:
+            _run(db)
+            db.commit()
+        finally:
+            db.set_trace_callback(None)
+        writes = [s for s in traced if s.strip().upper().startswith(
+            ("UPDATE", "INSERT", "DELETE", "ALTER", "DROP", "CREATE"))]
+        assert not writes, writes
+
     def test_missing_tables_and_cols_skipped(self, tmp_path):
         """空库（表不存在）不报错零改动。"""
         db = sqlite3.connect(str(tmp_path / "empty.db"))
@@ -226,7 +243,7 @@ class TestOrgDomainTextNormalize:
             ("organization", "owner_id"),
             ("org_member", "org_id"), ("org_member", "invited_by"),
             ("org_invitation", "org_id"), ("org_invitation", "inviter_id"),
-            # 组织下派/上下文表（Issue #2150/#2251）存量库旧 DDL 为 INTEGER org_id
+            # 组织下派/上下文表：存量库旧 DDL 为 INTEGER org_id
             ("grape_t_org_dispatch", "org_id"), ("grape_t_org_context", "org_id"),
             *[(t, "org_id") for t in _ORG_ID_TABLES],
         }
@@ -284,7 +301,7 @@ class TestNewCapabilitiesDefaultOff:
 
 
 class TestDestructiveDdlHook:
-    """危险 DDL 钩子（capability ④）：SQLite RENAME/DROP 统一过钩子；
+    """危险 DDL 钩子：SQLite RENAME/DROP 统一过钩子；
     被拦下（返回 False）→ raise 不盖章且数据零改动；钩子异常向上传播。"""
 
     @staticmethod
@@ -426,9 +443,9 @@ def _bind(monkeypatch, conn):
 def test_registered_fn_refuses_to_stamp_when_columns_stay_numeric(tmp_path, monkeypatch):
     """注册式迁移的转换后自查：仍有数值列 → ERROR + raise（执行器据此不盖章）。
 
-    这条守卫必须挂在 `_fn_normalize_org_domain_text` 而不是冻结老轨
-    `_migrate_add_org_id_columns()`（QA M2：老轨在存量库启动时根本不执行），
-    也用来兜住 `_destructive_ddl()` 对非 MDL 异常 fail-open 的问题（QA M3）。
+    这条守卫必须挂在 `_fn_normalize_org_domain_text`：`_migrate_add_org_id_columns()`
+    只在列缺失时补列，存量库启动时根本不执行，兜不住「转换没生效」；同时也兜住
+    `_destructive_ddl()` 对非 MDL 异常 fail-open 的问题。
     """
     from src.api import db_setup
     conn = _mk_sqlite(tmp_path)
@@ -502,7 +519,7 @@ class _ScriptedCursor:
     """最小游标替身：按 SQL 内容返回预设行，并记录执行过的语句。
 
     用于在没有 MySQL 的环境里验证「先判 TABLE_TYPE、再谈 ALTER」的分支顺序
-    （架构守护 A11/B-1 的常驻护栏；真库行为由 test_org_id_mysql_widen 的 gated
+    （无 MySQL 环境下的常驻护栏；真库行为由 test_org_id_mysql_widen 的 gated
     用例覆盖）。
     """
 
@@ -556,7 +573,7 @@ class _ScriptedConn:
 
 
 def test_cross_domain_view_never_reaches_alter(monkeypatch):
-    """非基表必须在 ALTER/UPDATE 之前被跳过（A11 护栏，无 MySQL 也能跑）。
+    """非基表必须在 ALTER/UPDATE 之前被跳过（无 MySQL 也能跑）。
 
     三库拓扑下非 owner 域库里这张表是跨域可更新视图：ALTER 必 1346/1347，
     UPDATE 会穿透改写别域基表。锚点是「TABLE_TYPE 探测发生在任何写语句之前」。
@@ -576,7 +593,7 @@ def test_cross_domain_view_never_reaches_alter(monkeypatch):
 
 
 def test_cleanup_gate_rejection_blocks_stamping(monkeypatch):
-    """危险 DDL 被 cleanup 门槛拦下时必须 raise（不盖章），不能静默放过（QA B4）。
+    """危险 DDL 被 cleanup 门槛拦下时必须 raise（不盖章），不能静默放过。
 
     三库蓝绿共存期：落后实例（自身版本 < meta.min_code_version）不该做 MODIFY；
     但「跳过」必须让执行器不盖章，否则版本号被盖死、列永远停在 INT。
@@ -597,8 +614,8 @@ def test_cleanup_gate_rejection_blocks_stamping(monkeypatch):
 def test_mysql_backend_dispatches_to_mysql_path(monkeypatch):
     """MySQL 后端必须分流到 `_run_mysql`（不是 SQLite 的 PRAGMA 重建路径）。
 
-    回归锚点：本迁移早期只有 SQLite 实现（PRAGMA / sqlite_master），在 MySQL 上
-    直接 1064；升级库的 org_id 因此停在 INT，新代码写 '' 哨兵时报
+    回归锚点：SQLite 路径（PRAGMA / sqlite_master）在 MySQL 上直接 1064，升级库的
+    org_id 会停在 INT，新代码写 '' 哨兵时报
     (1366, "Incorrect integer value: '' for column 'org_id'")。这里只锁「分流」，
     真类型转换由 tests/kernel/test_org_id_mysql_widen.py 在真 MySQL 上验。
     """
@@ -623,8 +640,8 @@ def test_cleanup_gate_blocks_modify_before_ddl_and_skips_stamp(monkeypatch):
     蓝绿共存期的落后实例（自身版本 < meta.min_code_version）：`_destructive_ddl()`
     的 False 分支必须让声明式迁移在**任何写语句之前** raise，执行器以「fn 抛错 =
     不盖章」为约定吞掉异常——否则 INT 列被盖章掩埋，下次启动不再重试，org_id 永远
-    停在 INT（'' 哨兵报 1366，QA M3）。三个锚点：
-    ① raise 文案点名 cleanup 门槛/不盖章（区别于 B3 的数值列自查）；
+    停在 INT（'' 哨兵报 1366）。锚点：
+    ① raise 文案点名 cleanup 门槛/不盖章（区别于数值列自查）；
     ② 注册式迁移整链执行后盖章表无 202611190100（异常被执行器吞掉）；
     ③ 拦截前只有 information_schema 只读探测（先判门槛后 DDL）。
     """
@@ -734,3 +751,46 @@ def test_declared_capabilities_rebuild_bare_integer_pk(tmp_path):
     db.commit()
     assert _decl(c, "organization", "id").upper() == "TEXT"
     assert c.execute("SELECT id FROM organization").fetchone()[0] == "1"
+
+
+def test_mysql_hook_exception_propagates(monkeypatch):
+    """MySQL 侧钩子异常向上传播：不吞错、不误报转换成功（执行器据此不盖章）。"""
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    cur = _ScriptedCursor(
+        {"organization": "BASE TABLE"},
+        {("organization", "id"): ("NO", "int", None, None)})
+
+    def exploding_hook(c_, ddl, kind_hint="cleanup"):
+        raise RuntimeError("mdl timeout boom")
+
+    with pytest.raises(RuntimeError, match="mdl timeout boom"):
+        UuidPkMigration(
+            pk_table="organization",
+            mysql_col_types=(("organization", "id", "VARCHAR(36)"),),
+            destructive_ddl_hook=exploding_hook,
+        ).run(_ScriptedConn(cur))
+    assert not [s for s in cur.sql if s.upper().startswith("ALTER")], cur.sql
+
+
+def test_mysql_dangerous_ddl_falls_back_to_cleanup_gate(monkeypatch):
+    """未注入钩子时 MySQL MODIFY 同样经 `db_setup._destructive_ddl` 下发。"""
+    from src.api import db_setup
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    seen = []
+
+    def recording(c_, ddl, kind_hint="cleanup"):
+        seen.append((kind_hint, ddl))
+        c_.execute(ddl)
+        return True
+
+    monkeypatch.setattr(db_setup, "_destructive_ddl", recording)
+    cur = _ScriptedCursor(
+        {"organization": "BASE TABLE"},
+        {("organization", "id"): ("NO", "int", None, None)},
+        recheck_row=("varchar", 36))
+    UuidPkMigration(
+        pk_table="organization",
+        mysql_col_types=(("organization", "id", "VARCHAR(36)"),),
+    ).run(_ScriptedConn(cur))
+    assert any(kind == "cleanup" and "MODIFY id VARCHAR(36)" in ddl
+               for kind, ddl in seen), seen

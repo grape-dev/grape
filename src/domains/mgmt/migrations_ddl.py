@@ -361,8 +361,8 @@ SQL_USER_CREDENTIALS = (
 # 静态扫描按路径把它们算成 api 消费 mgmt 表。搬到归属域后 SQL 与表同处一个模块；
 # 执行顺序仍由 db_setup 的迁移编排保证（本模块不含执行逻辑）。
 
-# （organization 文本重建 SQL 归 UuidPkMigration 声明式（Issue #3382），
-#  本模块不再保留对应的下沉常量/构造函数。）
+# （organization 文本重建 SQL 归 UuidPkMigration 声明式，
+#  本模块不保留对应的下沉常量/构造函数。）
 
 
 def login_whitelist_clear_null_literal(col: str) -> str:
