@@ -56,10 +56,18 @@ def _list_events():
     return {e["seq"]: e for e in r.json()["events"]}
 
 
+BACKFILL_MIGRATION_NAME = "backfill_events_terminal_completed_at_2233"
+BACKFILL_MIGRATION_VERSION = "202612210001"
+
+
 def _backfill():
-    from src.api.db_setup import _fn_backfill_events_terminal_completed_at_2233
+    """走注册表里的 2233 迁移执行回填（未登记即失败，不直接调私有 helper）。"""
+    from src.api.db_setup import _MIGRATIONS
     from src.kernel.session_manager import db
-    _fn_backfill_events_terminal_completed_at_2233(db)
+    entries = [m for m in _MIGRATIONS if m.name == BACKFILL_MIGRATION_NAME]
+    assert len(entries) == 1, f"迁移 {BACKFILL_MIGRATION_NAME} 未唯一登记"
+    assert entries[0].version == BACKFILL_MIGRATION_VERSION
+    entries[0].fn(db)
 
 
 def test_terminal_events_listed_with_completed_at():
@@ -91,3 +99,15 @@ def test_legacy_terminal_row_visible_after_backfill():
 
     _backfill()
     assert _list_events()[LEGACY_EMPTY_SEQ]["completed_at"] == "2026-12-01T10:00:00+00:00"
+
+
+def test_admin_confirm_convergence_writes_completed_at_visible_in_list():
+    """写入层：admin-confirm 收敛 running→completed 同点落 completed_at，列表立即可见。"""
+    running_seq = 22336
+    _seed(running_seq, "running", "")
+    from src.domains.runtime.routes.issues import _sync_issue_pipeline_terminal
+    _sync_issue_pipeline_terminal(REPO_KEY, 1)
+
+    row = _list_events()[running_seq]
+    assert row["status"] == "completed"
+    assert row["completed_at"], "收敛为 completed 必须同事务写 completed_at"
