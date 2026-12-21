@@ -31,10 +31,15 @@
   - 仅当表名出现在表名语法位置（关键字后）才改写（防列名/变量名误改，如列名 `agent_type` 与表同名）。
 - **通道 B（工具交付，渐进采用）**：`scripts/replace_table_refs.py` 批量替换脚本，供 Phase 5 契约收口时把热点模块 SQL 逐文件迁移为显式 `t_*()` 调用。
 
-### 2.2 灰度开关 `GRAPE_SCHEMA_MODE`
+### 2.2 灰度开关 `GRAPE_SCHEMA_MODE` / 拓扑声明 `GRAPE_DB_TOPOLOGY`
 
-- 默认 **off**（未设置或 0/false）：`qualify_sql` 直通不改写，现有库与全量测试零回归。
-- `GRAPE_SCHEMA_MODE=1`：启用前缀/schema 限定（对应 TC-2.3 单机模式 / TC-2.4 TC-2.5 集群模式行为）。
+- 显式 `GRAPE_SCHEMA_MODE`（1/true/on/yes 或 0/false/off/no）最优先。
+- 未设置时按后端与拓扑取默认：
+  - SQLite：恒关（`qualify_sql` 直通不改写）。
+  - MySQL 统一 Schema 拓扑（一台实例上的 `grape_mgmt` / `grape_runtime` / `grape_insight` 三 schema）：开启，表名限定为 `grape_mgmt.*` 等。
+  - MySQL 领域分库拓扑（一进程一库一实例，库名如 `<env>_mgmt` / `*_db`）：关闭，保持裸表名，避免限定成实例上不存在的 schema 触发 1142。
+- `GRAPE_DB_TOPOLOGY=unified|split` 可显式声明拓扑并覆盖自动检测；未声明时按主连接库名（`mysql_config()` 的 `database`，来源 `DEVOPS_DB_URL` → `DEVOPS_DB_*` → 配置文件）是否 ∈ `SCHEMAS` 自动判定，统一拓扑库名非上述三名时需显式声明 `unified`。
+- `GRAPE_SCHEMA_MODE=1` 启用前缀/schema 限定（对应 TC-2.3 单机模式 / TC-2.4 TC-2.5 集群模式行为）。
 - `t_mgmt()/t_runtime()/t_insight()` 遵循 schema_mode_enabled()：模式关闭返回裸表名（存量库零回归），
   模式开启返回前缀/限定名。这样 codemod 通道 B 产物在两种模式下均可用，灰度降级语义不断裂。
   迁移函数用 `_qualified_table()` 强制取目标前缀名（不受开关影响）。

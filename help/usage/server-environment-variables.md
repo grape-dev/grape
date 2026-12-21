@@ -48,6 +48,8 @@
 | `DEVOPS_DB_URL` | MySQL 连接 URL（可含用户名密码） | 空 | `mysql_compat.py` |
 | `DEVOPS_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | MySQL 连接拆分参数 | 从配置文件取默认 | `mysql_compat.py` |
 | `DEVOPS_DB_PATH` | SQLite 库路径 | `data/sessions.db` | `config.py` |
+| `GRAPE_SCHEMA_MODE` | 分 Schema 开关（`1`/`0`），显式值最优先；不设时按后端与拓扑取默认：SQLite 关闭，MySQL 统一 Schema 拓扑开启、领域分库拓扑关闭 | 按后端+拓扑自动判定（`db.py`） | `db.schema_mode_enabled()` |
+| `GRAPE_DB_TOPOLOGY` | 分 Schema 拓扑声明：`unified`（一实例三 schema）/ `split`（一进程一库一实例）；覆盖自动检测 | 空（按主连接库名 ∈ `grape_mgmt`/`grape_runtime`/`grape_insight` 判定统一，否则分库） | `db._unified_topology_hint()` |
 | `DB_POOL_MIN` / `MAX_CACHED` / `MAX_CONNECTIONS` | DB 连接池参数 | `2`/`16`/`32` | `mysql_compat.py` |
 | `DB_POOL_DISABLED` | 禁用连接池 | 继承环境 | `mysql_compat.py` |
 | `DB_BACKUP_KEEP` | 保留 DB 备份份数 | 代码默认 | `session_manager.py` |
