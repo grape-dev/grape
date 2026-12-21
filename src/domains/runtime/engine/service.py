@@ -4,12 +4,14 @@
 执行路径：业务层 enqueue_task → agent_tasks(status=queued) → 远端 RuntimeAgent claim（原子抢单+D9）
 → stream_runtime → report/complete/fail。本机引擎走 direct（`_execute_agent`），不走队列。
 """
-from src.kernel.user_ids import has_user_id
+from src.kernel.user_ids import has_user_id, norm_uid
+from src.kernel.db_errors import DB_ERRORS
 import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
-from src.kernel.config import log
+from src.kernel.config import log, env_int as _env_int
+from src.kernel.log_dedupe import alert_once, alert_state
 from src.kernel.lock import (
     acquire_lock_with_retry,
     release_lock,
@@ -204,7 +206,14 @@ _R16_ERROR_MESSAGES = {
 # （旧事件透传空 repo_key/agent_type）被误记为错误。
 SESSION_TOKEN_ISSUE_FAILED = "SESSION_TOKEN_ISSUE_FAILED"
 SESSION_TOKEN_CONTEXT_MISSING = "SESSION_TOKEN_CONTEXT_MISSING"
+# Issue #7006：自动 requeue 重签失败——已吊销的 token 从快照移除，下次执行前同步
+# 上下文完整则补签自愈，否则以无 token 起跑；清空结果见 detail 的 snapshot 字段。
+SESSION_TOKEN_REISSUE_FAILED = "SESSION_TOKEN_REISSUE_FAILED"
 _TOKEN_DIAG_MESSAGES = {
+    SESSION_TOKEN_REISSUE_FAILED: (
+        "session token reissue failed after requeue; a revoked snapshot token is "
+        "removed when possible and the next execution reissues one via sync or runs "
+        "without GRAPE_SESSION_TOKEN"),
     SESSION_TOKEN_ISSUE_FAILED: (
         "session token issue failed; task continues without GRAPE_SESSION_TOKEN "
         "(CLI falls back to GRAPE_AUTH_FILE/config)"),
@@ -408,6 +417,19 @@ def _credential_repo_keys_locked(c, credential_id: int) -> list:
     except DB_ERRORS as _e:
         log.warning(f"credential repo list failed cid={cid}: {_e}")
         return []
+# engine_scope_mismatch 告警的进程内去重状态（复用 kernel.log_dedupe 共享去重表）。
+# 判定点在逐任务×逐引擎调用链上，不去重时音量随队列深度×池内引擎数线性放大；
+# 多进程 worker 各自独立，每个进程对同一 (引擎, 用户, 仓库) 组合告警至多一次
+# （跨进程唯一性需平台级共享存储）。
+_ENGINE_SCOPE_MISMATCH_ALERTED: dict[str, float] = alert_state("engine_scope_mismatch")
+_ENGINE_SCOPE_MISMATCH_ALERT_TTL = _env_int(
+    "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL", 0, minimum=0,
+    why="engine scope 不匹配告警去重窗口")
+_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS = _env_int(
+    "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS", 512, minimum=1,
+    why="engine scope 不匹配告警去重表容量上限")
+
+
 def _alert_engine_scope_mismatch_once(eid, owner_name, engine_uid,
                                       task_user_id, repo_key: str = "") -> bool:
     """user scope 不匹配一次性告警（同 _alert_skill_scope_mismatch_once 先例形态）。
@@ -4268,9 +4290,6 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
 # Issue #6562：执行侧上报的 env 可见性闸门。判定口径刻意保守：
 #   未上报（空 verdict）/ ok / unknown / 结论过期 → 放行（老 worker 零回归）；
 #   显式 fail 且在 24h 内 → 拦截（消费者在 shell 里读不到凭据，派了也是白跑）。
-from src.kernel.config import env_int as _env_int  # 与全仓共用同一套 env 解析（S-12 收敛）
-
-
 # 新鲜度窗口 24h：取值依据见 docs/issue-6562/spec.md「运行参数」表（待实测项已标注）。
 # 旧注释称「与 runtime 隔离时长同口径」是自指（仓库并无该 24h 隔离常量），已删除以免误导出。
 _ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)
