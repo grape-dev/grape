@@ -162,6 +162,29 @@ class TestTtlPrune:
         assert st["skipped_touched"] == 1
         assert os.path.isdir(os.path.join(root, "1234"))
 
+    def test_ttl_exactly_7_days_kept(self, tmp_path, monkeypatch):
+        """恰好 7.0 天边界：``now - mtime <= ttl`` 保留（「超 N 天」不含等号）。"""
+        root = str(tmp_path / "archive")
+        now = 2_000_000_000.0
+        _stamp_issue(root, "66", now - 7.0 * DAY)
+        monkeypatch.delenv("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS", raising=False)
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
+
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
+        assert os.path.isdir(os.path.join(root, "66"))
+
+    def test_dash_pr_prefix_not_touched(self, tmp_path, monkeypatch):
+        """Spec 仅要求数字 issue 号与 ``pr_<num>_<uuid>``；``pr-`` 前缀不碰。"""
+        root = str(tmp_path / "archive")
+        now = 2_000_000_000.0
+        dash = _stamp_issue(root, "pr-123", now - 30 * DAY)
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
+
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
+        assert os.path.isdir(dash)
+
     def test_non_issue_entries_untouched(self, tmp_path, monkeypatch):
         """archive 根下的文件与非常规名目录（运维手工物）不碰。"""
         root = str(tmp_path / "archive")
@@ -201,7 +224,7 @@ class TestCapacityEnforce:
             wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        st = wg._enforce_archive_capacity(root, now=now)
+        st = wg._enforce_archive_capacity(root)
         assert st["dirs"] == 1                    # 只删最旧的 101 即回落到 100KB
         assert st["bytes"] > 0
         assert not os.path.exists(os.path.join(root, "101"))
@@ -220,7 +243,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        st = wg._enforce_archive_capacity(root, now=now)
+        st = wg._enforce_archive_capacity(root)
         assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "404"))
 
@@ -239,7 +262,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, {"501"}))
 
-        st = wg._enforce_archive_capacity(root, now=now)
+        st = wg._enforce_archive_capacity(root)
         assert st["dirs"] == 1
         assert st["skipped_active"] == 1
         assert os.path.isdir(os.path.join(root, "501"))
@@ -258,7 +281,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO", "0")
-        assert wg._enforce_archive_capacity(root, now=now)["dirs"] == 0
+        assert wg._enforce_archive_capacity(root)["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "601"))
 
     def test_negative_ratio_disables(self, tmp_path, monkeypatch):
@@ -275,7 +298,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO", "-0.1")
         assert wg._archive_capacity_ratio() <= 0
-        assert wg._enforce_archive_capacity(root, now=now)["dirs"] == 0
+        assert wg._enforce_archive_capacity(root)["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "602"))
 
     def test_capacity_aggregates_across_roots_same_fs(self, tmp_path, monkeypatch):
@@ -294,7 +317,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
         # 单 root 各自 ~30KB < 5%×1MB=50KB → 单独不触发
-        assert wg._enforce_archive_capacity(r1, now=now)["dirs"] == 0
+        assert wg._enforce_archive_capacity(r1)["dirs"] == 0
         stats = wg.archive_recycle_roots([r1, r2], now=now)
         assert stats["cap_dirs"] == 1                 # 合计 60KB 超 50KB → 删最旧
         assert not os.path.exists(os.path.join(r1, "901"))
@@ -312,7 +335,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (False, set()))
 
-        st = wg._enforce_archive_capacity(root, now=now)
+        st = wg._enforce_archive_capacity(root)
         assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "701"))
 
