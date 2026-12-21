@@ -1772,6 +1772,51 @@ def _empty_ids_warn_interval() -> float:
     return EMPTY_IDS_WARN_INTERVAL_DEFAULT
 
 
+# Issue #7470 QA（架构 A13）：重注册触发/成功/失败是设备重连可观测的核心事件，
+# 只有日志时无法按结果与触发原因做速率告警；补 Counter 可聚合序列。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断重注册主链路；
+# 重导入经 registry 锚点复用同一实例，避免 DuplicateTimeseries。
+_REREGISTER_ANCHOR = "_grape_runtime_reregister_event_total"
+_reregister_event_total = None
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception:  # noqa: BLE001
+        pass
+    return _counter
+
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _reregister_event_total = _obs_counter(
+        _REREGISTER_ANCHOR,
+        "grape_runtime_reregister_event_total",
+        "worker re-register events by event/trigger/result (issue #7470)",
+        ["event", "trigger", "result"])
+except Exception as _e:  # noqa: BLE001
+    _reregister_event_total = None
+    log.warning(f"reregister event counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_reregister(event: str, trigger: str = "", result: str = "") -> None:
+    """重注册事件计数（event=reregister_trigger/reregistered/reregister_failed）。"""
+    if _reregister_event_total is not None:
+        try:
+            _reregister_event_total.labels(
+                event=event, trigger=trigger or "unknown",
+                result=result or "unknown").inc()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _fast_install_triggered(installed, scan_fn=None) -> list:
     if scan_fn is None and _is_cloud_worker_mode():
         return []
@@ -1835,6 +1880,7 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
     log.info("runtime_reregister_event: " + json.dumps({
         "event": "reregister_trigger", "trigger": _state["triggered_by"],
         "engine_count": len(installed or [])}))
+    metrics_reregister("reregister_trigger", trigger=_state["triggered_by"])
     _rereg = reregister_fn or _reregister
     # Issue #3878：按状态码分流。401（CredentialRevokedError）/ 403 是**不可恢复**
     # 认证拒绝——凭据撤权不会自愈，重试只会放大 401 风暴（实测 24h 1,190 条）。
@@ -5642,6 +5688,7 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
             log.info("runtime_reregister_event: " + json.dumps({
                 "event": "reregistered", "result": "ok",
                 "runtime_ids": ids, "engines": len(installed or [])}))
+            metrics_reregister("reregistered", result="ok")
             return ids, engine_by_rid, installed
         if not installed:
             # C1：无引擎为正常状态——注册成功，ids 为空。
@@ -5660,6 +5707,7 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
             "event": "reregister_failed", "result": "failed",
             "error_type": type(e).__name__,
             "errno": getattr(e, "errno", None)}))
+        metrics_reregister("reregister_failed", result="failed")
     return None
 
 
@@ -6788,6 +6836,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 log.warning("runtime_reregister_event: " + json.dumps({
                     "event": "reregister_trigger", "reason": "heartbeat_expired",
                     "heartbeat_fail_streak": heartbeat_fail_streak}))
+                metrics_reregister("reregister_trigger", trigger="heartbeat_expired")
                 # Issue #2791：与周期档共用同一实现（force 档）；新装引擎同样立即进首探窗口
                 _hbrc = await _reregister_cycle(
                     client, installed, device_name, now=asyncio.get_running_loop().time(),

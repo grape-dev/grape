@@ -2227,12 +2227,15 @@ def machine_health_recalc(runtime_id: int, request: Request,
     写权限与角色标签/广播开关同矩阵：tk_ 会话 403，仅凭据所有者/组织管理员/平台管理员
     （本机直连引擎任意登录用户）可触发。
     """
-    from src.domains.runtime.engine.health_scorer import get_health_score
+    from src.domains.runtime.engine.health_scorer import (
+        get_health_score, metrics_machine_health_recalc)
     previous = get_health_score(runtime_id, allow_compute=False) or {}
     data = get_health_score(runtime_id, force_refresh=True)
     if not data:
+        metrics_machine_health_recalc("not_found")
         raise HTTPException(status_code=404,
                             detail={"code": 404, "message": "引擎不存在"})
+    metrics_machine_health_recalc("ok")
     reason = data.get("health_degrade_reason") or data.get("health_reason") or ""
     log.info(f"runtime health recalc: runtime={runtime_id} "
              f"score={data.get('health_score')} alive={data.get('heartbeat_alive')} "

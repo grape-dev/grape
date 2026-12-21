@@ -336,3 +336,71 @@ class TestHeartbeatIngestConcurrent:
             assert healthy == 0, "连续探活失败应摘除 healthy"
         finally:
             cleanup(cid)
+
+
+def _read_counter(counter, **labels):
+    return counter.labels(**labels)._value.get()
+
+
+class TestObservabilityMetrics:
+    """Issue #7470 QA（架构 A13）：健康跃迁/重算/重注册三事件应有可聚合 Counter。"""
+
+    def test_health_transition_increments_counter(self):
+        c = health_scorer._health_transition_total
+        if c is None:
+            pytest.skip("prometheus_client 不可用（降级形态）")
+        rid = 7470901
+        health_scorer._cache[rid] = {
+            "score": 0, "data": {"health_score": 0, "health_degraded": False},
+        }
+        try:
+            before = _read_counter(c, event="health_recovered", reason="unknown")
+            health_scorer._log_health_transition(rid, {
+                "health_score": 100, "health_degraded": False})
+            after = _read_counter(c, event="health_recovered", reason="unknown")
+        finally:
+            health_scorer._cache.pop(rid, None)
+        assert after == before + 1
+
+    def test_recalc_increments_counter_ok_and_not_found(self):
+        from fastapi import HTTPException
+
+        from src.domains.runtime.routes import runtime as runtime_routes
+        c = health_scorer._health_recalc_total
+        if c is None:
+            pytest.skip("prometheus_client 不可用（降级形态）")
+        ok_before = _read_counter(c, outcome="ok")
+        with patch("src.domains.runtime.engine.health_scorer.get_health_score",
+                   return_value={"health_score": 100, "heartbeat_alive": True,
+                                 "health_abnormal": False, "health_reason": "",
+                                 "health_degraded": False,
+                                 "health_degrade_reason": ""}), \
+             patch("src.domains.mgmt.public.log_audit"):
+            runtime_routes.machine_health_recalc(7470001, _request(), user={"id": 1})
+        assert _read_counter(c, outcome="ok") == ok_before + 1
+
+        nf_before = _read_counter(c, outcome="not_found")
+        with patch("src.domains.runtime.engine.health_scorer.get_health_score",
+                   return_value=None), pytest.raises(HTTPException):
+            runtime_routes.machine_health_recalc(7470001, _request(), user={"id": 1})
+        assert _read_counter(c, outcome="not_found") == nf_before + 1
+
+    def test_reregister_trigger_increments_counter(self):
+        import asyncio
+        from src.domains.runtime.engine import agent as agent_mod
+        c = agent_mod._reregister_event_total
+        if c is None:
+            pytest.skip("prometheus_client 不可用（降级形态）")
+
+        async def _fake_rereg(client, installed, device_name, cli_version=""):
+            return [7], {7: "coding"}, installed
+
+        before = _read_counter(c, event="reregister_trigger",
+                               trigger="forced", result="unknown")
+        asyncio.run(agent_mod._reregister_cycle(
+            object(), [{"name": "coding", "installed": True}], "dev",
+            now=1000.0, last_reregister=0.0, last_fast_scan=0.0, force=True,
+            reregister_fn=_fake_rereg, probe_fn=lambda *a, **k: None))
+        after = _read_counter(c, event="reregister_trigger",
+                              trigger="forced", result="unknown")
+        assert after == before + 1

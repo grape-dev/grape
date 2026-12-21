@@ -785,6 +785,71 @@ except Exception as _e:  # noqa: BLE001
     log.warning(f"sandbox health auto-reset counter unavailable: {type(_e).__name__}: {_e}")
 
 
+# Issue #7470 QA（架构 A13）：健康态跃迁与强制重算都是会改变派发资格的生产事件，
+# 只有结构化日志时无法按事件/原因做速率与告警；这里补 Counter 可聚合序列。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断健康分主链路；
+# 重导入经 registry 锚点复用同一实例，避免 DuplicateTimeseries。
+_HEALTH_TRANSITION_ANCHOR = "_grape_runtime_health_transition_total"
+_RECALC_ANCHOR = "_grape_runtime_machine_health_recalc_total"
+_health_transition_total = None
+_health_recalc_total = None
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception:  # noqa: BLE001
+        pass
+    return _counter
+
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _health_transition_total = _obs_counter(
+        _HEALTH_TRANSITION_ANCHOR,
+        "grape_runtime_health_transition_total",
+        "runtime health score/degraded transitions by event and reason (issue #7470)",
+        ["event", "reason"])
+except Exception as _e:  # noqa: BLE001
+    _health_transition_total = None
+    log.warning(f"health transition counter unavailable: {type(_e).__name__}: {_e}")
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _health_recalc_total = _obs_counter(
+        _RECALC_ANCHOR,
+        "grape_runtime_machine_health_recalc_total",
+        "forced runtime health recalc calls by outcome (issue #7470)",
+        ["outcome"])
+except Exception as _e:  # noqa: BLE001
+    _health_recalc_total = None
+    log.warning(f"machine health recalc counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_health_transition(event: str, reason: str) -> None:
+    """健康跃迁计数（event=health_zeroed/health_recovered/...，reason=原因码）。"""
+    if _health_transition_total is not None:
+        try:
+            _health_transition_total.labels(
+                event=event, reason=reason or "unknown").inc()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def metrics_machine_health_recalc(outcome: str) -> None:
+    """强制重算入口调用计数（outcome=ok/not_found）。"""
+    if _health_recalc_total is not None:
+        try:
+            _health_recalc_total.labels(outcome=outcome or "unknown").inc()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _sandbox_auto_reset_enabled() -> bool:
     """自愈总开关（HEALTH_SANDBOX_AUTO_RESET，默认开；0/false/off/no 关闭）。"""
     _v = str(os.environ.get("HEALTH_SANDBOX_AUTO_RESET", "1")).strip().lower()
@@ -987,15 +1052,17 @@ def _log_health_transition(runtime_id: int, data: dict) -> None:
         event = "health_degraded" if new_degraded else "health_degraded_cleared"
     else:
         return
+    _reason = (data.get("health_degrade_reason")
+               or data.get("health_reason") or "")
     log.warning("runtime_health_transition: " + json.dumps({
         "event": event,
         "runtime_id": runtime_id,
         "prev_score": prev_score,
         "new_score": new_score,
-        "reason": (data.get("health_degrade_reason")
-                   or data.get("health_reason") or ""),
+        "reason": _reason,
         "heartbeat_alive": bool(data.get("heartbeat_alive")),
     }, ensure_ascii=False))
+    metrics_health_transition(event, _reason)
 
 
 def _compute_and_persist(runtime_id: int) -> dict:
