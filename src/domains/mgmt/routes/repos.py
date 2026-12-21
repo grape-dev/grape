@@ -3168,30 +3168,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # org_provision 调用生效。不要误以为 X-Org-ID 仍参与托管归属校验。
     _host_owner_conflict(_to_rk_pre(body.full_name, provider=provider), user, _org_id)
 
-    # Issue #7632 越权收口：本接口此前对「未登记 / 无托管人」的仓**没有任何成员校验**，
-    # 任意登录用户点一次托管就能把别处仓库注册进平台并写入 host_user_id。现在无主仓的
-    # 认领要求该仓上游 maintainer 以上（与解除托管、接管修复同阈值）。
-    # `request is None` 是进程内装配路径（org_provision / 场景自动装配）——平台自己发起
-    # 的建仓流程，不经过人，也不该被「认领」语义拦住。
-    if request is not None:
-        _claim_rk = _to_rk_pre(body.full_name, provider=provider)
-        try:
-            from src.domains.mgmt.user.db import (
-                get_managed_repo_owner_row_strict as _claim_row_of)
-            _claim_row = _claim_row_of(_claim_rk) or {}
-        except Exception as _ce:  # noqa: BLE001 - 归属不可判定即拒绝（fail-closed）
-            log.warning(f"host_repo: claim gate lookup failed ({_claim_rk}): {_ce}")
-            raise HTTPException(status_code=503, detail={
-                "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
-                "message": "暂时无法确认该仓库的托管归属，请稍后重试",
-                "retryable": True})
-        _claim_uid = str(_claim_row.get("host_user_id") or "")
-        # 已有托管人（且不是本人）的情形由上面的 _host_owner_conflict 判定，这里只管
-        # 「无主」：未登记行、或历史路径 A 留下的 host_user_id=0/空。
-        if _claim_uid in ("", "0", "None") \
-                and not _claim_allowed(user, _claim_rk):
-            _raise_claim_forbidden(user, _claim_rk)
-
     # Issue #3427：凭据读侧单点解析优先——固定顺序「仓库级 bot（rc）→ 全局 bot
     # → 用户身份」。用户 token 仅作解析器全链未命中（TOKEN_MISSING /
     # TOKEN_DECRYPT_FAILED）后的身份层兜底，避免「可解密但已失效的用户 token」
@@ -3233,6 +3209,34 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # gitlab 预检）只用 _owner_token；缺失时结构化失败，绝不回落 bot 令牌。
     _cred_source = ((_cred.source or "") if (_cred is not None and _cred.ok) else "")
     _owner_token = _host_identity.resolve_owner_token(_legacy_user_token, _cred_source, api_token)
+
+    # Issue #7632 越权收口（复审 P1：必须排在凭据诊断之后）：无 token / 令牌失效的
+    # 调用者应当先拿到「去绑凭据」的 400/502 可操作出口（#3427 契约），而不是在这里被
+    # 改写成「你没有 maintainer 权限」的 403 认领失败。
+    # Issue #7632 越权收口：本接口此前对「未登记 / 无托管人」的仓**没有任何成员校验**，
+    # 任意登录用户点一次托管就能把别处仓库注册进平台并写入 host_user_id。现在无主仓的
+    # 认领要求该仓上游 maintainer 以上（与解除托管、接管修复同阈值）。
+    # `request is None` 是进程内装配路径（org_provision / 场景自动装配）——平台自己发起
+    # 的建仓流程，不经过人，也不该被「认领」语义拦住。
+    if request is not None:
+        _claim_rk = _to_rk_pre(body.full_name, provider=provider)
+        try:
+            from src.domains.mgmt.user.db import (
+                get_managed_repo_owner_row_strict as _claim_row_of)
+            _claim_row = _claim_row_of(_claim_rk) or {}
+        except Exception as _ce:  # noqa: BLE001 - 归属不可判定即拒绝（fail-closed）
+            log.warning(f"host_repo: claim gate lookup failed ({_claim_rk}): {_ce}")
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+                "message": "暂时无法确认该仓库的托管归属，请稍后重试",
+                "retryable": True})
+        _claim_uid = str(_claim_row.get("host_user_id") or "")
+        # 已有托管人（且不是本人）的情形由上面的 _host_owner_conflict 判定，这里只管
+        # 「无主」：未登记行、或历史路径 A 留下的 host_user_id=0/空。
+        if _claim_uid in ("", "0", "None") \
+                and not _claim_allowed(user, _claim_rk):
+            _raise_claim_forbidden(user, _claim_rk)
+
 
     def _path_b_owner_token() -> str:
         """路径 B（用户令牌模式）需要的所有者令牌；缺失即结构化失败（400，不触发登出）。"""

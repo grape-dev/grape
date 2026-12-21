@@ -79,6 +79,10 @@ def _patch_base(mp, rec):
     mp.setattr("src.domains.mgmt.user.repo_manager.setup_github_webhook", f_gh)
     mp.setattr("src.domains.mgmt.routes.repos.setup_webhook", f_gc)
     mp.setattr("src.domains.mgmt.routes.repos.find_existing_webhook", lambda *a, **k: None)
+    # Issue #7632 无主仓认领闸门：本文件测的是 provider 路由与错误码分层，认领资格另有
+    # tests/mgmt/test_issue_7632_claim_gate.py 专项。这里给出「上游 maintainer」等价前提，
+    # 否则探测会打到真实上游（测试环境无凭据）→ 403 把 HT01/02/03/05/06/07 全部改写成认领失败。
+    mp.setattr("src.domains.mgmt.routes.repos._claim_allowed", lambda user, rk: True)
     _mock_user_login(mp)
 
 
