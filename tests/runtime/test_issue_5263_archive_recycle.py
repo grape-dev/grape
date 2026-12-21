@@ -295,6 +295,67 @@ class TestCapacityEnforce:
         assert os.path.isdir(os.path.join(root, "701"))
 
 
+class TestProcInUseFailClosed:
+    def test_proc_absent_non_linux_returns_false(self, tmp_path, monkeypatch):
+        """非 Linux（无 /proc）：无引用概念 → 不视为在用。"""
+        d = tmp_path / "x"
+        d.mkdir()
+        real_isdir = os.path.isdir
+        monkeypatch.setattr(
+            wg.os.path, "isdir",
+            lambda p: False if str(p) == "/proc" else real_isdir(p))
+        assert wg._archive_dir_in_use(str(d)) is False
+
+    def test_proc_listdir_error_treated_in_use(self, tmp_path, monkeypatch):
+        """/proc 不可读/权限拒绝 → 保守按在用（不得 fail-open 误删）。"""
+        d = tmp_path / "x"
+        d.mkdir()
+
+        def _deny(_p):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(wg.os, "listdir", _deny)
+        assert wg._archive_dir_in_use(str(d)) is True
+
+    def test_proc_cwd_permission_error_treated_in_use(self, tmp_path, monkeypatch):
+        """单进程 cwd 读取权限拒绝 → 保守按在用（hidepid / 跨用户场景）。"""
+        d = tmp_path / "x"
+        d.mkdir()
+        monkeypatch.setattr(
+            wg.os, "listdir", lambda p: ["123"] if str(p) == "/proc" else [])
+
+        def _deny(_p):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(wg.os, "readlink", _deny)
+        assert wg._archive_dir_in_use(str(d)) is True
+
+    def test_proc_exited_process_continues(self, tmp_path, monkeypatch):
+        """进程已退出/僵尸（ProcessLookupError / FileNotFoundError）→ 无 cwd 可判。"""
+        d = tmp_path / "x"
+        d.mkdir()
+        monkeypatch.setattr(
+            wg.os, "listdir", lambda p: ["123"] if str(p) == "/proc" else [])
+
+        def _gone(_p):
+            raise ProcessLookupError()
+
+        monkeypatch.setattr(wg.os, "readlink", _gone)
+        assert wg._archive_dir_in_use(str(d)) is False
+
+    def test_proc_cwd_reference_detected(self, tmp_path, monkeypatch):
+        """正常路径：进程 cwd 位于目标目录之下 → 在用。"""
+        d = tmp_path / "x"
+        d.mkdir()
+        monkeypatch.setattr(
+            wg.os, "listdir", lambda p: ["123"] if str(p) == "/proc" else [])
+        real_readlink = os.readlink
+        monkeypatch.setattr(
+            wg.os, "readlink",
+            lambda p: str(d) if str(p) == "/proc/123/cwd" else real_readlink(p))
+        assert wg._archive_dir_in_use(str(d)) is True
+
+
 class TestRecycleOnce:
     def test_two_segment_stats(self, tmp_path, monkeypatch):
         """archive_recycle_once 返回 TTL 段与容量段两段独立计数。"""

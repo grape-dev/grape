@@ -936,20 +936,30 @@ def _archive_dir_in_use(path: str) -> bool:
 
     扫描异常（/proc 不可读、权限拒绝）**必须按「在用」返回**：把探测失败当
     「无引用」会在回收窗口内删掉正在使用的目录，保守跳过才是安全姿态。
-    ``/proc`` 本身不存在（非 Linux）→ 无引用概念，返回 False。
+    仅当 ``/proc`` 本身不存在（非 Linux）→ 无引用概念，返回 False。
+    单进程 cwd 只有「进程已退出/僵尸」（``ProcessLookupError`` / ``FileNotFoundError``）
+    才视为无 cwd 可判；权限拒绝或其它未知异常一律保守返回 True。
     """
+    if not os.path.isdir("/proc"):
+        return False
     try:
         entries = os.listdir("/proc")
-    except Exception:  # noqa: BLE001 - 非 Linux / proc 不可见 → 无引用可判
-        return False
+    except Exception as e:  # noqa: BLE001 - 无法枚举进程 → 保守按在用
+        log.warning(f"worktree reset guard: /proc scan failed, treating archive "
+                    f"dir as in-use: {e}")
+        return True
     target = os.path.realpath(path)
     for name in entries:
         if not name.isdigit():
             continue
         try:
-            cwd = os.path.realpath(f"/proc/{name}/cwd")
-        except Exception:  # noqa: BLE001 - 僵尸/无权限进程 → 该进程无 cwd 可判
-            continue
+            cwd = os.path.realpath(os.readlink(f"/proc/{name}/cwd"))
+        except (ProcessLookupError, FileNotFoundError):
+            continue    # 进程已退出/僵尸，无 cwd 可判
+        except Exception as e:  # noqa: BLE001 - 权限拒绝/未知 → 保守按在用
+            log.debug(f"worktree reset guard: /proc/{name}/cwd unreadable, "
+                      f"treating archive dir as in-use: {e}")
+            return True
         if cwd == target or cwd.startswith(target.rstrip(os.sep) + os.sep):
             return True
     return False
