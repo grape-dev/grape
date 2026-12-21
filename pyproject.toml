@@ -112,6 +112,9 @@ dev = [
     # 基线（configs/f811_baseline.json = 72）与 ruff 版本绑定；升级 ruff 必须
     # 同时跑 `python3 scripts/check_f811.py --update-baseline` 收紧/校准基线。
     "ruff>=0.6,<0.18",
+    # Issue #5428：deploy/alerts.yml 与 Grafana dashboard 的 PromQL 语法守卫
+    # （tests/deploy/test_issue_5428_alerts_backlog.py）；显式声明避免缺包时 skip。
+    "promql-parser>=0.6",
 ]
 # All optional features (equivalent to old requirements.txt)
 all = [
