@@ -922,17 +922,20 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
         _resp_body["missing_scopes"] = _missing_scopes
     return _resp_body
 
+DEFAULT_API_KEY_TTL_DAYS = 90
+
+
 class CreateApiKeyBody(BaseModel):
     name: str = ""
-    # UTC ISO；空串 = 永久（存量/旧客户端语义）
+    # UTC ISO；缺省/空串 = 新建默认 90 天（存量永久 Key 不受影响）
     valid_until: str = ""
 
 def _normalize_api_key_expiry(raw: str) -> str | None:
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     value = str(raw or "").strip()
     if not value:
-        return None
+        return (datetime.now(timezone.utc) + timedelta(days=DEFAULT_API_KEY_TTL_DAYS)).isoformat()
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
@@ -961,11 +964,6 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_jwt_only
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Key 名称不能超过 64 字符"})
 
     valid_until = _normalize_api_key_expiry(body.valid_until)
-    if not valid_until:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "VALID_UNTIL_REQUIRED",
-            "message": "新建 API Key 必须设置有效期（valid_until）",
-        })
     from datetime import datetime as _dt, timezone as _tz
     if _dt.fromisoformat(valid_until) <= _dt.now(_tz.utc):
         raise HTTPException(status_code=400, detail={

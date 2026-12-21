@@ -426,6 +426,10 @@ def install(app) -> None:
             # off = 该层 PEP 未激活：不解析认证、不判定、不写流水。
             return await _next()
 
+        # 写拦截可选：默认空；shadow 下显式配置的模块（含 API Key 通道）提升为 enforce。
+        if entry_mode == "shadow" and _is_strict_write(entry.capability, request.method):
+            entry_mode = "enforce"
+
         try:
             from src.api.deps import get_current_user_or_api_key_or_admin
             user = get_current_user_or_api_key_or_admin(request)
@@ -439,78 +443,47 @@ def install(app) -> None:
                            "message": "鉴权解析失败"}})
 
         if str(user.get("auth_type") or "") == "api_key":
-            # API Key 策略与全接口 PEP 共用档位（配置项控制）：
-            # shadow = 判定/落流水但不拦，enforce = 按策略 403/503。
-            try:
-                from src.api.authz_pep_guard import subject_for
-                _method = request.method.upper()
-                _write = _method in {"POST", "PUT", "PATCH", "DELETE"}
-                _aks_scope = _scope(entry, params, user)
-                if entry.scope_kind == "repo" and not _aks_scope:
-                    if entry_mode == "enforce":
-                        return JSONResponse(status_code=403, content={
-                            "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                                       "message": "API Key 缺少仓库作用域"}})
+            # API Key 专属策略：仓库作用域缺失 / 禁止写组织与平台配置。
+            # 其余（含仓库读写与 org/platform/self 读）走下面的统一判定：
+            # shadow 判定并落流水不拦（除已提升为 enforce 的写），enforce 按 PDP 403/503。
+            _method = request.method.upper()
+            _write = _method in {"POST", "PUT", "PATCH", "DELETE"}
+            _aks_scope = _scope(entry, params, user)
+            if entry.scope_kind == "repo" and not _aks_scope:
+                if entry_mode == "enforce":
+                    return JSONResponse(status_code=403, content={
+                        "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                                   "message": "API Key 缺少仓库作用域"}})
+                log.warning(
+                    f"[AUTHZ_GLOBAL] shadow api key missing scope "
+                    f"cap={entry.capability} path={path}"
+                )
+                try:
+                    from src.api.authz_pep_guard import subject_for
+                    _sub, _actor, _cred = subject_for(user)
+                    authz_pep.check(subject=_sub, capability=entry.capability, scope="",
+                                    actor=_actor, credential=_cred)
+                except Exception as exc:  # noqa: BLE001
                     log.warning(
-                        f"[AUTHZ_GLOBAL] shadow api key missing scope "
-                        f"cap={entry.capability} path={path}"
+                        f"[AUTHZ_GLOBAL] shadow api key missing-scope observe failed "
+                        f"path={path}: {exc}"
                     )
-                    return await _next()
-                if entry.scope_kind in ("org", "platform") and _write and entry_mode == "enforce":
+                return await _next()
+            if entry.scope_kind in ("org", "platform") and _write:
+                if entry_mode == "enforce":
                     return JSONResponse(status_code=403, content={
                         "detail": {"code": 403, "error_code": "API_KEY_WRITE_FORBIDDEN",
                                    "message": "API Key 不允许写组织/平台配置"}})
-                if entry.scope_kind == "repo":
-                    _sub, _actor, _cred = subject_for(user)
-                    _r = authz_pep.check(subject=_sub, capability=entry.capability,
-                                         scope=_aks_scope, actor=_actor, credential=_cred)
-                    if not _r.get("allow"):
-                        if entry_mode == "enforce":
-                            return JSONResponse(status_code=403, content={
-                                "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                                           "capability": entry.capability, "scope": _aks_scope,
-                                           "reason": _r.get("reason") or "DENY"}})
-                        log.warning(
-                            f"[AUTHZ_GLOBAL] shadow api key deny cap={entry.capability} "
-                            f"scope={_aks_scope} reason={_r.get('reason')} path={path}"
-                        )
-                elif entry.scope_kind in ("org", "platform") and _write:
-                    # shadow：写禁策略不拦；仍调一次判定落流水便于观察。
-                    if _aks_scope:
-                        try:
-                            _sub, _actor, _cred = subject_for(user)
-                            authz_pep.check(subject=_sub, capability=entry.capability,
-                                            scope=_aks_scope, actor=_actor, credential=_cred)
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning(f"[AUTHZ_GLOBAL] shadow api key check failed path={path}: {exc}")
-                    log.warning(
-                        f"[AUTHZ_GLOBAL] shadow api key write forbidden "
-                        f"cap={entry.capability} path={path}"
-                    )
-                return await _next()
-            except AuthzUnavailable as exc:
-                if entry_mode == "enforce":
-                    return JSONResponse(status_code=503, content={
-                        "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                                   "message": str(exc)[:200]}})
-                log.warning(f"[AUTHZ_GLOBAL] shadow api key unavailable path={path}: {exc}")
-                return await _next()
-            except Exception as exc:  # noqa: BLE001
-                log.warning(f"[AUTHZ_GLOBAL] api key policy failed path={path}: {exc}")
-                if entry_mode == "enforce":
-                    return JSONResponse(status_code=503, content={
-                        "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                                   "message": "API Key 权限校验失败"}})
-                return await _next()
+                log.warning(
+                    f"[AUTHZ_GLOBAL] shadow api key write forbidden "
+                    f"cap={entry.capability} path={path}"
+                )
 
         if entry.capability not in KNOWN_CODES:
             if path not in logged:
                 logged.add(path)
                 log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
             return await _next()
-        # 写拦截可选：默认空（shadow 纯观察），显式配置才提升为 enforce。
-        if entry_mode == "shadow" and _is_strict_write(entry.capability, request.method):
-            entry_mode = "enforce"
 
         try:
             from src.api.authz_pep_guard import subject_for

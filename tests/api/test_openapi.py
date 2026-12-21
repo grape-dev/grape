@@ -662,6 +662,9 @@ EXPECTED_PUBLIC = {
     "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
     # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
     "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
+    # 用户面新增端点：仓库 VCS 角色查询 / 组织 owner 转移
+    "repos_vcs_role": ("get", "/api/repos/{owner}/{repo}/vcs-role"),
+    "orgs_transfer_owner": ("post", "/api/orgs/{org_id}/transfer-owner"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

@@ -938,20 +938,23 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     if auth_type == "session_token":
         return  # 作用域已限定
     if auth_type == "api_key":
+        from src.api import authz_pep
         from src.api.authz_context import current_capability
         from src.api.authz_pep_guard import guard_repo
-        from src.kernel.repo_key import split_owner_repo
+        from src.kernel.repo_key import split_owner_repo, to_repo_key
         capability = current_capability.get()
         if not capability:
-            from src.api import authz_pep
             if authz_pep.mode() == "enforce":
                 raise HTTPException(status_code=403, detail={
                     "code": 403, "error_code": "PERMISSION_DENIED",
                     "message": "API Key 需要显式能力绑定才能访问仓库"})
             log.warning("[AUTHZ] shadow api key capability missing; allow (observe only)")
+            if authz_pep.mode() == "shadow":
+                try:
+                    _repo_capability_grants(user, "", to_repo_key(repo_key))
+                except Exception as exc:  # noqa: BLE001 —— shadow 观察失败不得影响请求
+                    log.warning(f"[AUTHZ] shadow api key capability observe failed: {exc}")
             return
-        from src.api.authz_pep_guard import guard_repo
-        from src.kernel.repo_key import split_owner_repo
         owner, repo = split_owner_repo(repo_key)
         guard_repo(user, capability, owner, repo)
         return
@@ -1009,6 +1012,11 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
             if authz_pep.mode() == "enforce":
                 raise _repo_write_denied("", rk, "API_KEY_CAPABILITY_REQUIRED")
             log.warning("[AUTHZ] shadow api key write capability missing; allow")
+            if authz_pep.mode() == "shadow":
+                try:
+                    _repo_capability_grants(user, "", rk)
+                except Exception as exc:  # noqa: BLE001 —— shadow 观察失败不得影响请求
+                    log.warning(f"[AUTHZ] shadow api key write capability observe failed: {exc}")
             return
         _allow, _reason = _repo_capability_grants(user, capability, rk)
         if _allow:
@@ -1023,6 +1031,11 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
         raise _repo_write_denied(capability, rk, _reason)
     if authz_pep.mode() != "enforce":
         log.warning("[AUTHZ] shadow repo write without capability; allow")
+        if authz_pep.mode() == "shadow":
+            try:
+                _repo_capability_grants(user, "", rk)
+            except Exception as exc:  # noqa: BLE001 —— shadow 观察失败不得影响请求
+                log.warning(f"[AUTHZ] shadow repo write capability observe failed: {exc}")
         return
     raise _repo_write_denied("", rk, "")
 

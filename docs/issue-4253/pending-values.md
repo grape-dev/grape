@@ -4,12 +4,15 @@
 
 - API Key 默认有效期：**90 天**（`src/api/frontend/app/src/views/AccountView.vue`
   `newKeyValidity = ref('90')`）。业务要求（2026-12-21 确认）；原分支新增的 80 天档位
-  已一并移除（模板选项与 shell locales `validity_80` 均已删除），下拉选项为：
-  当天 / 30 / 90 / 180 / 365 / 永久。
+  已一并移除（模板选项与 shell locales `validity_80` 均已删除），新建下拉选项为：
+  当天 / 30 / 90 / 180 / 365（不再提供「永久」）。
+- 新建接口有效期语义：`POST /api/settings/api-keys` 的 `valid_until` 可选；缺省或空串
+  按默认 **90 天** 签发（兼容未升级的旧客户端 / 脚本）；显式传入非 ISO-8601 或早于/等于
+  当前时间返回 400 `VALID_UNTIL_INVALID`。
 - 存量 API Key 有效期：**永久**。`api_tokens.valid_until` 为可空列（迁移
   `202612160005 api-tokens-valid-until-v1` 只加列，默认 NULL，无回填 UPDATE），
   存量行保持 NULL；`api_key_expired(None)` 为 False，列表接口状态为 `permanent`，
-  前端按 `status === 'permanent'` 展示「永久」。本次调整只改新建默认值，不回溯存量。
+  前端按 `status === 'permanent'` 展示「永久」。本次调整只改新建行为，不回溯存量。
 
 ## 说明
 

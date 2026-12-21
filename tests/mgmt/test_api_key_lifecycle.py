@@ -320,16 +320,33 @@ def test_plaintext_not_in_database():
     import hashlib
     assert stored_hash == hashlib.sha256(plaintext.encode()).hexdigest()
 
-def test_create_api_key_requires_valid_until():
-    """新建 API Key 必须设置有效期：缺省/空串 → 400 VALID_UNTIL_REQUIRED。"""
+def test_create_api_key_defaults_to_90_days_when_valid_until_absent():
+    """未传/空串 valid_until 兼容旧客户端：默认签发 90 天有效期。"""
+    from datetime import datetime, timedelta, timezone
+
     user = _make_user()
-    for body in ({"name": "no-expiry"}, {"name": "empty-expiry", "valid_until": ""}):
+    for i, body in enumerate(({"name": "no-expiry"}, {"name": "empty-expiry", "valid_until": ""})):
+        before = datetime.now(timezone.utc)
         resp = client.post(
             "/api/settings/api-keys", json=body,
             headers={"Authorization": f"Bearer {_jwt_token(user)}"},
         )
-        assert resp.status_code == 400
-        assert resp.json()["detail"]["error_code"] == "VALID_UNTIL_REQUIRED"
+        assert resp.status_code == 200
+        valid_until = datetime.fromisoformat(resp.json()["valid_until"])
+        assert before + timedelta(days=90) - timedelta(minutes=1) <= valid_until \
+            <= datetime.now(timezone.utc) + timedelta(days=90, minutes=1)
+
+
+def test_create_api_key_rejects_invalid_valid_until():
+    """非 ISO-8601 的有效期 → 400 VALID_UNTIL_INVALID。"""
+    user = _make_user()
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bad-expiry", "valid_until": "not-a-date"},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["error_code"] == "VALID_UNTIL_INVALID"
 
 
 def test_create_api_key_rejects_past_valid_until():

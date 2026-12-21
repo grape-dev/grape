@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 464,
-  "min_endpoint_count": 417,
+  "endpoint_count": 484,
+  "min_endpoint_count": 435,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #7401: union merge of weekly-mys batch 1217-2 (11 PRs) with dev security series",
-  "source_commit": "3bc6418fc"
+  "change_reason": "登记分支新增用户面端点 repos_vcs_role / orgs_transfer_owner；恢复 engines_meta 鉴权",
+  "source_commit": "c5c06ebecd"
 }

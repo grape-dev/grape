@@ -31,9 +31,13 @@ def test_expired_key_reports_explicit_error():
 
 
 def test_invalid_valid_until_is_rejected():
-    from src.domains.mgmt.routes.settings import _normalize_api_key_expiry
+    from src.domains.mgmt.routes.settings import DEFAULT_API_KEY_TTL_DAYS, _normalize_api_key_expiry
 
     with pytest.raises(HTTPException) as exc:
         _normalize_api_key_expiry("not-a-date")
     assert exc.value.detail["error_code"] == "VALID_UNTIL_INVALID"
-    assert _normalize_api_key_expiry("") is None
+    default_expiry = _normalize_api_key_expiry("")
+    assert default_expiry is not None
+    dt = datetime.fromisoformat(default_expiry)
+    expected = datetime.now(timezone.utc) + timedelta(days=DEFAULT_API_KEY_TTL_DAYS)
+    assert abs((dt - expected).total_seconds()) < 60

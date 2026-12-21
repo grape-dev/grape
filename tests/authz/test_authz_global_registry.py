@@ -124,7 +124,8 @@ def test_api_key_repo_policy_follows_configured_mode(monkeypatch, caplog):
             shadow = client.get("/api/issues/acme/web")
         assert shadow.status_code == 200
         assert len(calls) == 1
-        assert "shadow api key deny" in caplog.text
+        assert "shadow deny subject=key:key-owner" in caplog.text
+        assert "cap=repo.issue.read" in caplog.text
 
         # enforce：deny → 403；PDP 不可用 → 503
         monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "enforce")
@@ -140,3 +141,65 @@ def test_api_key_repo_policy_follows_configured_mode(monkeypatch, caplog):
         assert unavailable.status_code == 503
         assert unavailable.json()["detail"]["error_code"] == "AUTHZ_UNAVAILABLE"
 
+
+
+def test_api_key_non_repo_scopes_go_through_pdp_and_strict_write(monkeypatch, caplog):
+    """API Key 的 org/platform 读也走 PDP：shadow 放行落流水，enforce 403/写禁；strict-write 对 Key 生效。"""
+    from fastapi.testclient import TestClient
+    from src.api import authz_global, authz_pep, deps
+
+    router = APIRouter()
+
+    @router.get("/orgs/{org_id}/members")
+    def _list(org_id: str):
+        return {"org_id": org_id}
+
+    @router.post("/orgs/{org_id}/members")
+    def _add(org_id: str):
+        return {"org_id": org_id, "added": True}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+
+    user = {"id": "key-owner", "auth_type": "api_key", "username": "ci"}
+    monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin", lambda request: user)
+    calls: list[dict] = []
+
+    def _deny(**kw):
+        calls.append(kw)
+        return {"allow": False, "reason": "NO_GRANT"}
+
+    monkeypatch.setattr(authz_pep, "check", _deny)
+    authz_global.install(app)
+    with TestClient(app) as client:
+        monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "shadow")
+        with caplog.at_level("WARNING"):
+            r = client.get("/api/orgs/org-1/members")
+        assert r.status_code == 200
+        assert len(calls) == 1 and calls[0]["scope"] == "org:org-1"
+        assert calls[0]["capability"] == "org.member.read"
+        assert "shadow deny subject=key:key-owner" in caplog.text
+
+        # shadow 下 API Key 写组织配置：落一次判定流水后放行（不拦）
+        w = client.post("/api/orgs/org-1/members")
+        assert w.status_code == 200
+        assert len(calls) == 2
+        assert "shadow api key write forbidden" in caplog.text
+
+        # enforce：org 读按 PDP 拒 403；org 写走 API_KEY_WRITE_FORBIDDEN
+        monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "enforce")
+        denied = client.get("/api/orgs/org-1/members")
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["error_code"] == "PERMISSION_DENIED"
+        wdenied = client.post("/api/orgs/org-1/members")
+        assert wdenied.status_code == 403
+        assert wdenied.json()["detail"]["error_code"] == "API_KEY_WRITE_FORBIDDEN"
+
+        # strict-write：shadow 下显式配置模块的写也提升为 enforce（含 API Key 通道）
+        monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "shadow")
+        monkeypatch.setenv("GRAPE_AUTHZ_FAIL_CLOSED_WRITES", "org.member")
+        strict_w = client.post("/api/orgs/org-1/members")
+        assert strict_w.status_code == 403
+        assert strict_w.json()["detail"]["error_code"] == "API_KEY_WRITE_FORBIDDEN"
+        strict_r = client.get("/api/orgs/org-1/members")
+        assert strict_r.status_code == 200
