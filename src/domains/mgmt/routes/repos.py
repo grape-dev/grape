@@ -894,60 +894,6 @@ def _platform_api_get(provider: str, token: str, url: str, timeout: int = 5):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=timeout)
 
 
-def _error_body_contract(fn):
-    """A14 契约兼容：失败响应**默认**保持旧形 ``200 + status=error``，新语义显式开启。
-
-    架构守护 A14 的判定口径是「既有端点响应语义变更必须默认兼容」（同仓先例 #7056：
-    旧语义默认、fail-closed 改显式 opt-in）。因此：
-
-    - **默认**：失败仍返回 200，body 保持 ``{status:"error", error_code, message, ...}``，
-      另加增量字段 ``degraded=true`` / ``degraded_reason="error_body_legacy"``——按 2xx
-      判成功、从 body 读 ``status`` 的既有调用方行为不变；
-    - **显式 fail-closed**：``?strict_error_body=1`` 或请求头
-      ``X-Grape-Error-Contract: strict`` → 抛 403/409/429/502/503（前端与 CLI 走这条，
-      凭状态码分流，不再误把上游 403 当成功）；
-    - 成功路径完全不受影响。
-
-    契约登记在 ``contracts/required_operations.json`` 的 ``breaking_changes``（契约根
-    ``x-changelog.breaking`` 由它渲染）。旧形的退场时间由维护者定。
-    """
-    import functools
-    from fastapi.responses import JSONResponse
-
-    @functools.wraps(fn)
-    def _inner(*args, **kwargs):
-        _req = kwargs.get("request")
-        # 无 HTTP 上下文（进程内装配、单元测试直接调用）：没有「按 2xx 判成功」的旧
-        # 调用方，按严格语义抛，避免内部代码把失败吃掉。
-        _strict = _req is None
-        if _req is not None:
-            try:
-                _qv = str(_req.query_params.get("strict_error_body") or "").strip().lower()
-                _hv = str(_req.headers.get("x-grape-error-contract") or "").strip().lower()
-                _strict = _qv in ("1", "true", "yes", "on") or _hv == "strict"
-            except Exception:  # noqa: BLE001 - 判不出来就按默认（兼容）处理
-                _strict = False
-        try:
-            return fn(*args, **kwargs)
-        except HTTPException as _he:
-            if _strict:
-                raise
-            _det = _he.detail if isinstance(_he.detail, dict) else {"message": str(_he.detail or "")}
-            # 复审 CS2-05：旧形出口必须**原样保留** detail 的全部字段（host_status、
-            # retry_after、guidance、missing…）。此前只按白名单拷 6 个键，切到默认旧形
-            # 之后，按 2xx 判成功并读这些字段的既有调用方会静默丢信息。
-            _body = dict(_det)
-            _body["status"] = "error"
-            _body["degraded"] = True
-            _body["degraded_reason"] = "error_body_legacy"
-            _body.setdefault("message", str(_he.detail or ""))
-            _body.setdefault("error_code", _body.get("code") or "UNKNOWN_ERROR")
-            _body["legacy_status_code"] = _he.status_code
-            return JSONResponse(status_code=200, content=_body)
-
-    return _inner
-
-
 def _probe_repo_token(username: str, user_id, provider: str) -> str:
     """探活用平台 token（provider 无关：凭据域 PAT 优先 → OAuth，带预刷新）。"""
     try:
@@ -1107,12 +1053,17 @@ def _probe_stale_repos(user_id):
                     log.info(f"probe: {repo_key} expected hook url unavailable, skip judgement")
                     continue
                 _hit = 0
+                from src.kernel.hook_lookup import CONFIG_URL_FIELD, hook_url as _hook_url
+                _want_norm = _want.rstrip("/")
                 for _h in hooks:
                     if not isinstance(_h, dict):
                         continue
-                    _cfg = _h.get("config")
-                    _u = str(_cfg.get("url") or "") if isinstance(_cfg, dict) else ""
-                    if _want and _u.rstrip("/") == _want.rstrip("/"):
+                    # 复审 P1-1：GitCode/Gitee v5 把回调地址挂在**顶层 url**，GitHub 才是
+                    # ``config.url``。只认后者会让主力平台的存量行永远回填不到、还被误标
+                    # webhook_missing。两种口径都认（与 kernel.hook_lookup 同一实现）。
+                    _u1 = _hook_url(_h).rstrip("/")
+                    _u2 = _hook_url(_h, CONFIG_URL_FIELD).rstrip("/")
+                    if _want_norm and _want_norm in (_u1, _u2):
                         try:
                             _hit = int(_h.get("id") or 0)
                         except (TypeError, ValueError):
@@ -3190,7 +3141,6 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
                  503: {"description": "Hosting ownership could not be read "
                                      "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
-@_error_body_contract
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
     """托管仓库（建 webhook + 加 bot 为维护者 + 注册到 managed_repos）。
@@ -4146,9 +4096,8 @@ def get_repo_host_failure(owner: str, repo: str,
                  503: {"description": "Hosting ownership could not be read "
                                      "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
-@_error_body_contract
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
-                user: dict = Depends(require_no_session_token), request: Request = None):
+                user: dict = Depends(require_no_session_token)):
     """方案 F-4：自愈未完成的托管流程（bot 未加入 / webhook 未创建），幂等。
 
     流程：需要 owner token 邀请 + bot token 建 webhook；判定 bot 已是维护者则跳过邀请；

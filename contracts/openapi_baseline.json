@@ -43,5 +43,5 @@
     "version"
   ],
   "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev",
-  "source_commit": "1f64646770"
+  "source_commit": "b872bacb7f"
 }

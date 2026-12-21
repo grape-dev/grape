@@ -692,9 +692,7 @@ const API = (() => {
   // Issue #86: headers 改为 async——请求前先确保 token 有效（B 模式兜底）
   async function _makeHeaders(noOrg) {
     const token = await ensureTokenValid();
-    // Issue #7632 A14：托管/修复端点的失败响应默认保持旧形 200 + status=error（兼容既有
-    // 调用方）；Web 控制台按状态码分流，用这个头显式要 fail-closed 的 4xx/5xx。
-    const h = {'Content-Type': 'application/json', 'X-Grape-Error-Contract': 'strict'};
+    const h = {'Content-Type': 'application/json'};
     if (token) h['Authorization'] = 'Bearer ' + token;
     // 组织上下文：从 localStorage 读取当前组织 ID。
     // noOrg=true 时不带组织头（仓库清单/大厅这类「账号级」请求用：仓库下拉是全局

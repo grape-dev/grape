@@ -190,13 +190,12 @@
 前两者写长期凭据（bot token / 验签密钥），归属口径只认原托管人或平台管理员；若调用者是
 ### 契约兼容出口与探活自愈
 
-**失败响应契约（A14 兼容口径）**：`POST /api/repos/host` 与
-`POST /api/repos/{owner}/{repo}/repair-host` 的失败响应**默认仍是
-`200 + body.status=error`**——按 2xx 判成功、从 body 读 `status` 的既有调用方行为不变；
-body 新增 `degraded=true` / `degraded_reason=error_body_legacy`，另附 `legacy_status_code`
-便于对照。需要按状态码分流的调用方（Web 控制台已如此）显式传 `?strict_error_body=1`
-或请求头 `X-Grape-Error-Contract: strict`，此时失败返回 403/409/429/502/503 + `error_code`。
-旧形的退场时间由维护者定，变更登记在契约根 `x-changelog.breaking`。
+**失败响应契约**：`POST /api/repos/host` 与 `POST /api/repos/{owner}/{repo}/repair-host`
+的失败一律是**非 2xx**（400/403/404/409/422/429/502/503 + detail 全字段），与既有行为一致
+——这两个端点本来就没有 `200 + status=error` 的软失败出口，本 PR 不改变状态语义，因此
+不登记 breaking、也不提供兼容开关。调用方按 `status>=400` 判失败、按 `error_code` 分流即可
+（`retryable`/`retry_after` 决定是否退避）。成功响应仍是 200；半截托管用
+`is_hosted`/`host_status` 判定，不要仅凭状态码（见 #6425 的 `repos_host` 200 语义登记）。
 
 **探活自愈**：定时探活不再跳过 `webhook_id=0` 的托管行——托管过的行若上游已存在指向本平台
 回调的 hook，会把 id 回填（**不动验签密钥**，审计 `repos_webhook_backfill`）；没有才置

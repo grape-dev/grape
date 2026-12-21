@@ -131,9 +131,7 @@ def test_HT04_github_no_token_400_not_gitcode(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.routes.repos._claim_allowed",
                         lambda u, rk: claim_calls.append(rk) or True)
     _mock_user_tokens(monkeypatch, "", "")
-    # A14：失败默认回旧形 200（兼容既有调用方）；要验状态码分层，显式要 fail-closed
-    # ——与 Web 控制台一致（它在 _makeHeaders 统一带 X-Grape-Error-Contract: strict）。
-    r = client.post("/api/repos/host?provider=github&strict_error_body=1",
+    r = client.post("/api/repos/host?provider=github",
                     json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
     assert r.status_code == 400
     # Issue #3427：无凭据升级为分层错误码 TOKEN_MISSING（可行动文案指向显式绑定接口）
@@ -153,7 +151,7 @@ def test_HT05_gitcode_404_message(monkeypatch):
     # mock repos.setup_webhook 不再被调用——目标改网络缝 repo_manager 层
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.setup_webhook", f_gc)
     _mock_user_tokens(monkeypatch, "", "gc_tok")
-    r = client.post("/api/repos/host?provider=gitcode&strict_error_body=1",
+    r = client.post("/api/repos/host?provider=gitcode",
                     json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
     assert r.status_code == 502
     assert "不存在于 GitCode" in r.json()["detail"]["message"] or "Project not found" in r.json()["detail"]["message"]
@@ -176,8 +174,7 @@ def test_HT07_gitcode_token_401_message(monkeypatch):
         raise RuntimeError("GitCode API POST .../hooks failed (401): Bad credentials")
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.setup_webhook", f_gc)  # D85: 同 HT05, 委托层网络缝
     _mock_user_tokens(monkeypatch, "", "gc_tok")
-    # A14：失败默认回旧形 200；要验 502 分层必须显式 fail-closed（Web 控制台即如此）。
-    r = client.post("/api/repos/host?provider=gitcode&strict_error_body=1",
+    r = client.post("/api/repos/host?provider=gitcode",
                     json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
     assert r.status_code == 502
     assert "登录已失效" in r.json()["detail"]["message"] or "GitCode" in r.json()["detail"]["message"]

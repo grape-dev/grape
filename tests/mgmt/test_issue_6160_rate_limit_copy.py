@@ -288,6 +288,10 @@ def _patch_repair(monkeypatch, bot_err=None, find_err=None, setup_err=None):
     monkeypatch.setattr(
         "src.domains.mgmt.user.repo_manager.bot_is_maintainer",
         _raiser(bot_err) if bot_err is not None else (lambda *a, **k: True))
+    # Issue #7632：未注册仓的 repair 要走认领闸门（上游探测 admin/owner）。这些用例验的是
+    # 限流文案，不该被真实上游探测拦下——与 test_repos_host_provider.py 同口径直接放行。
+    monkeypatch.setattr("src.domains.mgmt.routes.repos._claim_allowed",
+                        lambda user, repo_key: True)
 
 
 def test_repair_host_429_is_rate_limited(monkeypatch):

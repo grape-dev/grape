@@ -44795,7 +44795,7 @@
     "track",
     "version"
   ],
-  "x-source-commit": "1f64646770",
+  "x-source-commit": "b872bacb7f",
   "x-generated-at": "2026-12-21T12:05:39.574899+00:00",
   "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev",
   "updated_at": "2026-12-21T12:06:12.616514+00:00"

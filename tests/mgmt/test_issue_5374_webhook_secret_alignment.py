@@ -632,6 +632,10 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
     monkeypatch.setattr(deps, "check_repo_access", lambda u, rk: None)
     monkeypatch.setattr(rm2, "get_hosting_provider_config", lambda p: cfg)
     monkeypatch.setattr(rm2, "bot_is_maintainer", lambda *a: True)
+    # Issue #7632：repair 现在对「无托管人 / 未注册」的行要过认领闸门（上游 admin/owner 探测）。
+    # 这些用例验的是 ping/重建/审计链路，与真实上游权限无关——同 test_repos_host_provider.py
+    # 口径直接放行，避免探测把要测的分支挡掉。
+    monkeypatch.setattr(repos_mod, "_claim_allowed", lambda user, repo_key: True)
     return added, cleared
 
 

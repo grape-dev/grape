@@ -177,38 +177,22 @@ webhook 地址跟着错。
 5. 显式解除托管、显式传 0 或空串时才发生清空。
 6. 既有测试通过，新增用例覆盖以上各条，并包含未注册平台拒绝、纯 PAT 链路不触 OAuth、
    本分支正向路径三类。
-## 契约变更的落地约定（架构守护 F2）
+## 契约变更：不做（A14 / 复审 P1-2 实测结论）
 
-失败出口从「`200` + `body.status=error`」改为非 2xx（`403`/`409`/`429`/`502`，
-参数校验仍是 `422`）。这是**对外契约的断代**，落地方案如下，不靠口头承诺：
+`dev@20f77464` 上这两个端点的失败出口**本来就是** 400/403/404/409/422/429/502/503；
+`host_repo` 内逐条 `raise HTTPException(status_code=...)` 可核，base 里根本没有
+`200 + status=error` 的软失败出口。所以「失败改成非 2xx」不是真实变更，本 PR 不做
+状态语义变更：
 
-1. **已适配方**：前端 `api.js` 走 catch + `detail` 分支；`help/api/openapi-baseline.json`
-   已为 `/api/repos/host`、`/api/repos/{owner}/{repo}/repair-host` 声明
-   `200/403/409/422/429/502`；`help/api/02-repos.md` 的返回码表同步。
-2. **需适配方**：任何「按 2xx 判成功、从 `body.status` 读失败」的外部调用方——它们的
-   失败分支会落进默认分支（读到 4xx 响应体而不是 `{status:error}`）。发布说明必须点名。
-3. **契约登记**：随下一次发版在 `contracts/released/<version>.json` 登记响应语义
-   （当前该文件只记 operationId，不表达响应体形态），发版说明列 breaking change。
-   本 PR 不擅自改 `contracts/released`，避免绕过发版流程。
-4. **回滚预案**：若出现未预料的强依赖，加 `?legacy_error_body=1`（或等价开关）
-   让指定调用方继续拿 `200 + status:error`；此前不实现——两条失败语义长期并存本身
-   就是 #7632 要消灭的东西（「按 200 判成功」是事故的放大器）。
-5. **不涉及数据迁移**：失败只影响响应形态；库内凭据的去留由对账决定，回滚不需要修数据。
-
-## 契约变更的落地方式（架构守护 F2，已落地）
-
-失败响应从「200 + body.status=error」改为 4xx/5xx 是对外 breaking change，落地面三处齐备：
-
-1. **单一事实源登记**：`contracts/required_operations.json` 的 `breaking_changes.changes`
-   增两条（`repos_host` field=失败响应、`repos_repair_host`），带 was/now/reason/migration/
-   since/pr；契约根 `x-changelog.breaking` 由它渲染，CLI 与发布公告同源。
-2. **默认兼容、fail-closed 显式开启**（同仓先例 #7056）：默认仍回 `200 + status=error`
-   （新增 `degraded`/`degraded_reason` 增量字段），按 2xx 判成功的既有调用方不受影响；
-   传 `?strict_error_body=1` 或请求头 `X-Grape-Error-Contract: strict` 才返回 4xx/5xx，
-   Web 控制台已在 `_makeHeaders` 统一带头。
-3. **发布期动作**：`contracts/released/{version}.json` 是发布产物，只在 promote 时由
-   `scripts/regenerate_openapi.py --release-snapshot` 冻结；本 PR 不动它，由发布负责人按
-   `since=2.3.1rc1` 随版本发布。兼容出口的退场时间同样由维护者定。
+1. **不登记 breaking**：`contracts/required_operations.json` 中本 PR 加的两条
+   （`repos_host`/`repos_repair_host` field=失败响应）已撤销。仍保留的
+   `repos_host #3572`「200 语义」是 #6425 半截托管的既有登记，与本 PR 无关。
+2. **不做兼容层**：任何「默认 200」的装饰器都会把既有 400/403/422/429/502/503 折成 200
+   ——那正是 A14 判定的「状态语义断代」，也是 #7632 要消灭的「上游失败被当成功」形态。
+   因此 `_error_body_contract`、`?strict_error_body=1`、`X-Grape-Error-Contract` 头一并移除。
+3. **不涉及 `contracts/released`**：没有需要冻结的 breaking，发布流程不受影响。
+4. **调用方口径不变**：按 `status>=400` 判失败、按 `error_code` 分流、`retryable`/
+   `retry_after` 决定退避；成功响应仍 200，半截托管看 `is_hosted`/`host_status`。
 
 ## 验收 2 已落地（探活覆盖 webhook_id=0）
 

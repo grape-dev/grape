@@ -135,13 +135,12 @@ host_step/host_error），不得按「webhook_id>0 即正常」清空；否则 p
 
 失败出口非 2xx 是对外断代。落地顺序固定，不靠口头：
 
-1. 本 PR：补 OpenAPI responses + `help/api/02-repos.md` 返回码表 + 前端错误码词条
+1. 本 PR：补 OpenAPI responses（含 503）+ `help/api/02-repos.md` 返回码表 + 前端错误码词条
    （已完成；`contracts/released` 不动）。
-2. 下一次发版：在 `contracts/released/<version>.json` 登记响应语义，发布说明列 breaking，
-   点名「按 2xx 判成功」的调用方需要适配。
-3. 回滚预案：需要时加 `?legacy_error_body=1` 让指定调用方继续拿 `200 + status:error`；
-   非必要不实现，避免两条失败语义长期并存。
-4. 无数据迁移：失败只影响响应形态，库内凭据由对账决定。
+2. **不做状态语义变更**：base 上这两个端点的失败出口已是 400/403/404/409/422/429/502/503，
+   没有 `200 + status=error` 软失败出口；因此不登记 breaking，也不做「默认 200」兼容层
+   （那会把既有 4xx 折成 200，正是 A14 判定的断代）。
+3. 无数据迁移：库内凭据由对账决定。
 
 ## 数值来源（复审 B2 补充）
 

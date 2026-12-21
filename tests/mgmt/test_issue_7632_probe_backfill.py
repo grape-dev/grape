@@ -212,3 +212,45 @@ def test_hosted_row_with_empty_status_is_still_probed(monkeypatch):
         assert wid == 88, "有托管人的空壳行应回填 id"
     finally:
         _cleanup(rk)
+
+
+def test_backfills_from_top_level_url_gitcode_shape(monkeypatch):
+    """复审 P1-1：GitCode/Gitee v5 的 hook URL 在**顶层 url**（GitHub 才是 config.url）。
+
+    只认 config.url 会让主力平台的存量行永远回填不到、还被误标 webhook_missing。
+    """
+    from src.domains.mgmt.routes import repos as R
+    rk = "gitcode:i7632c/repo-g"
+    _seed(rk, host_user_id="u-1", host_status="")
+    row = _row(rk)
+    row["host_status"] = ""
+    hooks = {"rows": [row], "hook_list": [
+        {"id": 999, "url": "https://grape.example.com/webhook/gitcode"}]}
+    _patch(monkeypatch, R, hooks=hooks)
+    try:
+        R._probe_stale_repos("u-1")
+        wid, sec, _ = _read(rk)
+        assert wid == 999, "顶层 url 形态（GitCode/Gitee）必须能回填"
+        from src.domains.mgmt.user.db import _decode_webhook_secret
+        assert _decode_webhook_secret(str(sec), repo_key=rk) == "sec-old"
+    finally:
+        _cleanup(rk)
+
+
+def test_top_level_url_other_platform_is_not_claimed(monkeypatch):
+    """顶层 url 指向别处时同样不能认领。"""
+    from src.domains.mgmt.routes import repos as R
+    rk = "gitcode:i7632c/repo-h"
+    _seed(rk, host_user_id="u-1", host_status="")
+    row = _row(rk)
+    row["host_status"] = ""
+    hooks = {"rows": [row], "hook_list": [
+        {"id": 5, "url": "https://other.example.com/hook"}]}
+    _patch(monkeypatch, R, hooks=hooks)
+    try:
+        R._probe_stale_repos("u-1")
+        wid, _, _ = _read(rk)
+        assert wid in (0, None), "别人的 hook 不能认领"
+    finally:
+        _cleanup(rk)
+
