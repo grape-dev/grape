@@ -327,7 +327,7 @@ def engine_search_paths(engine_name: str) -> list[str]:
         return []
     # Issue #7586：systemd 窄 PATH 下 CLI 常落在 PATH 外的安装位——
     # /usr/local/bin（make install / 手工放置）、npm global（~/.npm-global/bin 与
-    # `npm prefix -g` 指出的 prefix/bin）、bun（~/.bun/bin，root 形态 /root/.bun/bin）。
+    # `npm prefix -g` 指出的 prefix/bin）、bun（~/.bun/bin；root 形态按其 HOME 解析）。
     # 可执行性由 find_cli_candidates 的 isfile+X_OK 与 is_gui_desktop_host 排除负责，
     # 这里只列候选位。
     home = os.path.expanduser("~")
@@ -338,9 +338,9 @@ def engine_search_paths(engine_name: str) -> list[str]:
         os.path.join(home, ".bun", "bin", cli),
     ]
     candidates.extend(os.path.join(d, cli) for d in _npm_global_bin_dirs())
-    # /root 是 root 的 HOME；非 root 用户无权读取，按其身份加入只会引入无谓检查。
+    # root 形态按其 HOME 解析（非 root 用户无权读取该目录，不追加无谓检查）。
     if os.geteuid() == 0:
-        candidates.append(os.path.join("/root/.bun/bin", cli))
+        candidates.append(os.path.join(os.path.expanduser("~root"), ".bun", "bin", cli))
     # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
     # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
     # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
