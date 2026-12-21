@@ -4168,6 +4168,20 @@ def sandbox_providers_all() -> list[tuple]:
         return [tuple(r) for r in c.fetchall()]
 
 
+def sandbox_provider_id_by_platform(platform: str) -> str:
+    """平台唯一启用 Provider 的 id；无或同类多个返回空串（歧义不猜）。
+
+    只用于台账缺失 provider_id 的历史行归属解析：平台名相同（如 ``devbox-demo``）
+    但配置了多个接入实例时无法确定是哪一个，调用方须保留缺失并留痕。
+    """
+    name = str(platform or "").strip()
+    if not name:
+        return ""
+    matched = [row for row in sandbox_providers_all()
+               if str(row[1] or "").strip() == name]
+    return str(matched[0][0]) if len(matched) == 1 else ""
+
+
 def sandbox_provider_platform(provider_id: str) -> str:
     """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
     with db_registry.cursor("mgmt") as c:

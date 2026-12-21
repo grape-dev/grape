@@ -23,6 +23,8 @@ import time
 
 import pytest
 
+from nginx_map import gateway_prefixes, map_block, map_value
+
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 TEMPLATES = [
@@ -94,26 +96,9 @@ def _read(rel):
         return f.read()
 
 
-def _map_block(conf, header):
-    """按花括号配平截取 `map ... { }` 块（-1 表示该模板没有这个 map）。"""
-    i = conf.find(header)
-    if i < 0:
-        return None
-    j = conf.index("{", i)
-    depth = 0
-    for k in range(j, len(conf)):
-        if conf[k] == "{":
-            depth += 1
-        elif conf[k] == "}":
-            depth -= 1
-            if depth == 0:
-                return conf[i:k + 1]
-    raise AssertionError(f"unbalanced map block: {header}")
-
-
 def _map_patterns(conf, header):
     """取出 map 块里的正则键（`"~*<pattern>" 1;`），转成可求值的 Python 正则。"""
-    block = _map_block(conf, header)
+    block = map_block(conf, header)
     assert block is not None, f"缺少 map 块：{header}"
     out = []
     for line in block.splitlines():
@@ -190,10 +175,21 @@ class TestTemplateContract:
         assert ("limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s;" in conf
                 or "limit_req_zone $grape_perip_key zone=grape_perip:10m rate=20r/s;" in conf), \
             "必须有 grape_perip 限速 zone（直键或 map 派生键形态）"
-        if "map $uri $grape_perip_key {" in conf:
-            # map 键形态的豁免规则必须完整：llm-gw 前缀空串免限速 + 默认回直键
-            assert '~^/llm-gw-r?/   "";' in conf, "map 键形态须豁免 /llm-gw 前缀（流式转发面）"
-            assert "default         $binary_remote_addr;" in conf, "map 键形态默认须回落直键"
+        exempt_map = "map $uri $grape_perip_key"
+        if exempt_map + " {" in conf:
+            # 豁免规则按 map 语义求值（书写顺序首条命中 + default 兜底）：改模式的写法
+            # 或对齐空格不该让契约失效，能失效的只有「网关前缀不再拿到空 key」本身。
+            prefixes = gateway_prefixes(conf)
+            assert prefixes, "map 键形态的模板必须有 LLM 网关前缀 location"
+            for prefix in prefixes:
+                for uri in (prefix, prefix + "chat/completions"):
+                    assert map_value(conf, exempt_map, uri) == "", \
+                        f"{uri} 由 location {prefix} 转发却没拿到空 key——流式转发面会进 per-IP 限速"
+                # 豁免外沿：相邻前缀（/llm-gw-x/、/llm-gw-r-x/）不是网关转发面，必须仍限速
+                assert map_value(conf, exempt_map, prefix.rstrip("/") + "-x/") == \
+                    "$binary_remote_addr", f"{prefix} 的豁免不得波及相邻前缀"
+            assert map_value(conf, exempt_map, "/api/health") == "$binary_remote_addr", \
+                "map 键形态默认须回落直键（否则全站限速被豁免）"
         # 超限对外可见、可重试；日志别占 warn 通道（事故里 warn 已被探测刷满）
         assert "limit_req_status 429;" in conf
         assert "limit_req_log_level error;" in conf
@@ -223,12 +219,12 @@ class TestTemplateContract:
 def test_all_templates_share_same_scanner_maps():
     """四份形态必须同一套特征：漏改一份 = 该部署形态裸奔。"""
     ref = _read(TEMPLATES[0])
-    ref_path = _map_block(ref, "map $uri $grape_scan_path")
-    ref_raw = _map_block(ref, "map $request_uri $grape_scan_raw")
+    ref_path = map_block(ref, "map $uri $grape_scan_path")
+    ref_raw = map_block(ref, "map $request_uri $grape_scan_raw")
     for rel in TEMPLATES[1:]:
         conf = _read(rel)
-        assert _map_block(conf, "map $uri $grape_scan_path") == ref_path, rel
-        assert _map_block(conf, "map $request_uri $grape_scan_raw") == ref_raw, rel
+        assert map_block(conf, "map $uri $grape_scan_path") == ref_path, rel
+        assert map_block(conf, "map $request_uri $grape_scan_raw") == ref_raw, rel
 
 
 @pytest.mark.parametrize("rel", TEMPLATES)
@@ -252,7 +248,7 @@ def test_nul_byte_is_rejected_by_nginx_itself():
     conf = _read(TEMPLATES[1])
     # %00 仍留在原始串 map 里做纵深防御（配置回退/非标准解析时生效）；
     # 现在只匹配 path 段（^[^?]*），query 里的 %00 不误拦。
-    assert '"~*^[^?]*%00" 1;' in _map_block(conf, "map $request_uri $grape_scan_raw")
+    assert '"~*^[^?]*%00" 1;' in map_block(conf, "map $request_uri $grape_scan_raw")
 
 
 # --------------------------------------------------------------------------- 真实 nginx

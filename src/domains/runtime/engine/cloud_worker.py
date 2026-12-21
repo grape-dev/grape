@@ -987,7 +987,8 @@ def _task_cloud_platform(task):
             log.debug(f"task runtime_info not JSON, platform probe fallback: {_e}")
             _ri = {}
     if isinstance(_ri, dict):
-        _platform = str(_ri.get("platform") or "").strip()
+        from src.domains.runtime.public import runtime_info_platform
+        _platform = runtime_info_platform(_ri)
         if _platform:
             return _platform
         _pid = _ri.get("provider_id")
@@ -1451,6 +1452,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                     sandbox_id=sandbox_id,
                     state=state,
                     provider=provider,
+                    provider_id=coerce_provider_id(provider_id),
                     agent_installed=agent_installed or 0,
                 )
             )

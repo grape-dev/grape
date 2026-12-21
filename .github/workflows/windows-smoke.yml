@@ -548,7 +548,7 @@ jobs:
             tests/mgmt/test_issue3740_bot_cred_backfill.py \
             tests/kernel/test_issue_3897_repobot_fallback_log.py -v
 
-      - name: Gateway release-window 502 hardening tests (issues #3847, #4181)
+      - name: Gateway hardening + LLM gateway exempt tests (issues #3847, #4181, #7420)
         # Issue #3847 QA 审查修复（Required）：本用例此前未接入 linux-backend 门禁
         # （先例 #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771）。
         # 用例覆盖 compose include 挂载、upstream peer 数量、每个反代 location 的
@@ -560,6 +560,14 @@ jobs:
         # 此前未接入任何 CI job，四份模板一致性只能靠人工 pytest；与本 step
         # 同装 nginx，live 用例（444 只落 scanner.log、429 触发、业务路径透传）
         # 在此可真实执行，文本契约用例跨平台恒绿。
+        # Issue #7420 QA 审查（设备域 REQ-D15 🔴 告警）：新增用例
+        # tests/deploy/test_issue_7420_llm_gw_exempt.py 此前未注册进任何 CI 步骤
+        # （该 workflow 只跑显式列举的用例集，无全量 pytest 兜底；先例
+        # #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771/#3848 均由 QA 要求补齐）。
+        # 用例按 map 语义（书写顺序首条命中 + default 兜底）对四进程 conf 的限速
+        # 豁免求值，并校验豁免前缀集合与 location 前缀集合一致；豁免正则退回
+        # `~^/llm-gw-r?/` 会让 /llm-gw 主前缀重新落 20r/s per-IP 限速（沙箱模型探测 +
+        # 流式对话同源 IP 即 429、长流被掐），只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -567,7 +575,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends nginx
           nginx -v
           python -m pytest tests/contracts/test_issue_3847_gateway_graceful.py \
-            tests/contracts/test_issue_4181_gateway_protection.py -v
+            tests/contracts/test_issue_4181_gateway_protection.py \
+            tests/deploy/test_issue_7420_llm_gw_exempt.py -v
 
       - name: Branch guard runtime resolution tests (issue #3579)
         # Issue #3579 QA 复审（工作流审查·变更验证 Required）：pre-push 守卫钩子的

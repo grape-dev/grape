@@ -680,6 +680,17 @@ def test_issue_4888_new_public_primitives_registered():
         assert names <= registered, (domain, sorted(names - registered))
 
 
+def test_issue_7484_new_public_primitives_registered():
+    """Issue #7484 新增 public 原语必须登记（同上隔离基线存量漂移）。"""
+    expected = {
+        "mgmt": {"sandbox_provider_id_by_platform"},
+        "runtime": {"runtime_info_platform"},
+    }
+    for domain, names in expected.items():
+        registered = set(route_config.PUBLIC_PRIMITIVES[domain])
+        assert names <= registered, (domain, sorted(names - registered))
+
+
 def test_known_route_keys_shape():
     keys = route_config.known_route_keys()
     assert len(keys) == len(set(keys))

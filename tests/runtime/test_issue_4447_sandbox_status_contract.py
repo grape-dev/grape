@@ -276,3 +276,50 @@ def test_endpoint_never_revives_non_live_ledger_row(monkeypatch):
         "SELECT state, agent_installed FROM grape_t_cloud_sandboxes "
         "WHERE sandbox_id='s1'").fetchone()
     assert row == ("kill_failed", None), "非 live 行的状态与安装态都不得被上报覆盖"
+
+# ---------------------------------------------------------------------------
+# 5. Issue #7484：live 行续租补写 provider_id
+# ---------------------------------------------------------------------------
+
+def _patch_sandbox_db(monkeypatch):
+    conn = _sandbox_db()
+
+    class _FakeDb:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    monkeypatch.setattr(runtime_routes, "db", _FakeDb())
+    monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+    return conn
+
+
+def _cred():
+    return runtime_routes.CredentialContext(
+        id=1, scope="global", owner_name="", owner_id="", repo_key="")
+
+
+def test_live_update_backfills_empty_provider_id(monkeypatch):
+    """首报漏 provider_id 时，后续续租把它补上；已知值不被空上报抹掉。"""
+    conn = _patch_sandbox_db(monkeypatch)
+    conn.execute(
+        "INSERT INTO grape_t_cloud_sandboxes (id, sandbox_id, state, task_id, provider_id) "
+        "VALUES ('row1', 's1', 'running', 't1', '')")
+
+    body = runtime_routes.SandboxStatusBody(
+        issue_id="4443", repo_key="r", sandbox_id="s1", state="running",
+        provider="devbox-demo", provider_id="prov-7484")
+    runtime_routes.runtime_sandbox_status("t1", body, _cred())
+    row = conn.execute(
+        "SELECT provider_id FROM grape_t_cloud_sandboxes WHERE sandbox_id='s1'").fetchone()
+    assert row == ("prov-7484",)
+
+    body = runtime_routes.SandboxStatusBody(
+        issue_id="4443", repo_key="r", sandbox_id="s1", state="running",
+        provider="devbox-demo", provider_id="")
+    runtime_routes.runtime_sandbox_status("t1", body, _cred())
+    row = conn.execute(
+        "SELECT provider_id FROM grape_t_cloud_sandboxes WHERE sandbox_id='s1'").fetchone()
+    assert row == ("prov-7484",), "空上报不得清除已写入的 provider_id"

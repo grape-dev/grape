@@ -274,6 +274,24 @@ def runtime_info_provider_id(runtime_info) -> str:
     return str(data.get("provider_id") or "").strip()
 
 
+def runtime_info_platform(runtime_info) -> str:
+    """``agent_runtimes.runtime_info`` → platform（空/坏 JSON/非对象 → ""）。
+
+    platform 的**唯一解析实现**：运行时注册回显、云任务平台判定、沙箱上下文与
+    孤儿回收共用，禁止各处再写一份 json 解析。接受已解析的 dict，避免调用方
+    为取其它字段先解析后再重复解析。
+    """
+    if not runtime_info:
+        return ""
+    try:
+        data = json.loads(runtime_info) if isinstance(runtime_info, str) else runtime_info
+    except Exception:  # noqa: BLE001 - 坏 JSON 视为无平台名
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("platform") or "").strip()
+
+
 #: 「已认领、尚未建箱」的任务状态（认领写入 runtime_id 之后的窗口，Issue #4814）
 _INFLIGHT_TASK_STATES = ("dispatched", "running")
 
