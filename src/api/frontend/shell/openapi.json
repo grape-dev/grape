@@ -1230,6 +1230,21 @@
               }
             }
           },
+          "403": {
+            "description": "Permission or credential rejected by the upstream platform (token cannot manage hooks, or the repository is hosted by another account)."
+          },
+          "409": {
+            "description": "Webhook state conflict (webhook_mismatch): the upstream hook differs from the recorded one."
+          },
+          "429": {
+            "description": "Upstream platform rate limit hit; retry later."
+          },
+          "502": {
+            "description": "Other upstream failure while creating the webhook."
+          },
+          "503": {
+            "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -1377,6 +1392,21 @@
                 "schema": {}
               }
             }
+          },
+          "403": {
+            "description": "Permission or credential rejected by the upstream platform (token cannot manage hooks, or the repository is hosted by another account)."
+          },
+          "409": {
+            "description": "Webhook state conflict (webhook_mismatch): the upstream hook differs from the recorded one."
+          },
+          "429": {
+            "description": "Upstream platform rate limit hit; retry later."
+          },
+          "502": {
+            "description": "Other upstream failure while repairing the webhook."
+          },
+          "503": {
+            "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
           },
           "422": {
             "description": "Validation Error",
@@ -44720,6 +44750,26 @@
         "migration": "无需迁移——默认仍自动回退 200（顶层 degraded/degraded_reason 为增量字段）；需要 fail-closed 的调用方显式传 allow_merged_fallback=false",
         "since": "2.3.1rc1",
         "pr": "#7056"
+      },
+      {
+        "operationId": "repos_repair_host",
+        "response": "失败响应",
+        "was": "失败也返回 HTTP 200 + body.status=error（无开关）",
+        "now": "默认仍返回 200 + body.status=error，新增 degraded=true / degraded_reason=error_body_legacy；显式 strict_error_body=1 或请求头 X-Grape-Error-Contract: strict 时返回 403/409/429/502/503（503 REPO_OWNERSHIP_CHECK_UNAVAILABLE 带 retryable）",
+        "reason": "#7632 A14：同上；503 用于「归属读不出」的 fail-closed，调用方按 retryable 退避",
+        "migration": "默认无需迁移；fail-closed 调用方显式 opt-in，并把 503 当可重试",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
+      },
+      {
+        "operationId": "repos_host",
+        "field": "失败响应",
+        "was": "失败也返回 HTTP 200 + body.status=error（无开关）",
+        "now": "默认仍返回 200 + body.status=error，并新增增量字段 degraded=true / degraded_reason=error_body_legacy；显式传 ?strict_error_body=1 或请求头 X-Grape-Error-Contract: strict 时返回 403/409/429/502/503 + error_code",
+        "reason": "#7632 A14：默认兼容既有调用方（同仓先例 #7056），fail-closed 改显式 opt-in",
+        "migration": "无需迁移——默认行为不变；需要按状态码分流的调用方显式传 strict_error_body=1",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
       }
     ],
     "breaking_version": "2.3.1rc1"
@@ -44765,6 +44815,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "75f201b039",
-  "x-generated-at": "2026-12-21T12:05:04.864837+00:00"
+  "x-source-commit": "1f64646770",
+  "x-generated-at": "2026-12-21T16:08:55.060338+00:00"
 }

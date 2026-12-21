@@ -1230,6 +1230,21 @@
               }
             }
           },
+          "403": {
+            "description": "Permission or credential rejected by the upstream platform (token cannot manage hooks, or the repository is hosted by another account)."
+          },
+          "409": {
+            "description": "Webhook state conflict (webhook_mismatch): the upstream hook differs from the recorded one."
+          },
+          "429": {
+            "description": "Upstream platform rate limit hit; retry later."
+          },
+          "502": {
+            "description": "Other upstream failure while creating the webhook."
+          },
+          "503": {
+            "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -1377,6 +1392,21 @@
                 "schema": {}
               }
             }
+          },
+          "403": {
+            "description": "Permission or credential rejected by the upstream platform (token cannot manage hooks, or the repository is hosted by another account)."
+          },
+          "409": {
+            "description": "Webhook state conflict (webhook_mismatch): the upstream hook differs from the recorded one."
+          },
+          "429": {
+            "description": "Upstream platform rate limit hit; retry later."
+          },
+          "502": {
+            "description": "Other upstream failure while repairing the webhook."
+          },
+          "503": {
+            "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
           },
           "422": {
             "description": "Validation Error",
@@ -44765,7 +44795,7 @@
     "track",
     "version"
   ],
-  "x-source-commit": "75f201b039",
+  "x-source-commit": "1f64646770",
   "x-generated-at": "2026-12-21T12:05:39.574899+00:00",
   "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev",
   "updated_at": "2026-12-21T12:06:12.616514+00:00"
