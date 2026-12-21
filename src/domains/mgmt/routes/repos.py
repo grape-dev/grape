@@ -3267,11 +3267,13 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         _webhook_secret = _secrets.token_urlsafe(32)
                         _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
 
-            if not _use_path_b:
-                # bot 接受邀请
-                if not accept_invite_for_repo(global_bot_token, owner, repo_name):
-                    log.warning(f"host: no invite to accept for {owner}/{repo_name}, bot may already be member")
+            # Accepting the repository bot's invitation is independent of the webhook
+            # path: path B only picks which token builds the webhook, while GitCode is
+            # invite-based and the bot stays a non-member until this call succeeds.
+            if not accept_invite_for_repo(global_bot_token, owner, repo_name):
+                log.warning(f"host: no invite to accept for {owner}/{repo_name}, bot may already be member")
 
+            if not _use_path_b:
                 # 校验 bot 已是维护者（access_level>=40）——用 bot token；限流/失败允许降级继续（方案 B）
                 try:
                     bot_perm = get_member_permission(global_bot_token, owner, repo_name, global_bot_username)
