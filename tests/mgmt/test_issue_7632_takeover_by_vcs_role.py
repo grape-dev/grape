@@ -66,6 +66,22 @@ def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
     return R, calls
 
 
+def test_takeover_propagates_credential_error(monkeypatch):
+    """接管路径的令牌失效必须是 401 reauth，不是 403「先解除托管」（复审第 31 轮）。
+
+    ``_repo_takeover_override`` 原来只看 ``state != pass`` 就 return False，于是 OAuth
+    过期被翻成 ``/host`` 的 403 REPO_HOSTED_BY_OTHER、``/repair-host`` 的同款 403——
+    文案让用户去「先解除托管」，而真正要做的是重新授权。凭据类异常必须上抛。
+    """
+    from fastapi import HTTPException
+
+    R, _ = _patch_override(
+        monkeypatch, probe_exc=HTTPException(status_code=401, detail="no cred"))
+    with pytest.raises(HTTPException) as ei:
+        R._repo_takeover_override(USER, REPO_KEY)
+    assert ei.value.status_code == 401
+
+
 def test_vcs_admin_can_take_over(monkeypatch):
     """该仓 admin/owner 应能接管修复（maintainer 不够），并落一条接管审计。"""
     audit: list = []
@@ -90,11 +106,12 @@ def test_repo_owner_passes_without_permission_call(monkeypatch):
 
 
 def test_probe_failure_keeps_guard(monkeypatch):
-    """拿不到令牌 / 上游不可达 → 不是归属证据，保持 403（绝不放行）。"""
-    from fastapi import HTTPException
+    """上游不可达（非凭据类）→ 不是归属证据，保持 403（绝不放行）。
 
-    R, _ = _patch_override(
-        monkeypatch, probe_exc=HTTPException(status_code=401, detail="no token"))
+    凭据失效不在此列：那种情况必须上抛 401，见
+    ``test_takeover_propagates_credential_error``。
+    """
+    R, _ = _patch_override(monkeypatch, probe_exc=RuntimeError("upstream down"))
     assert R._repo_takeover_override(USER, REPO_KEY) is False
 
 

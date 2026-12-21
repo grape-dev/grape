@@ -23,7 +23,7 @@ import os
 from fastapi import HTTPException
 
 from src.api.deps import get_user_token_for
-from src.api.oauth_token import _is_token_error, with_oauth_token
+from src.api.oauth_token import _is_token_error, raise_reauth_required, with_oauth_token
 from src.domains.mgmt.auth.audit import log_audit
 
 #: 沿用路由模块的 logger 名：日志采集/过滤按 component 判定，拆分不改变现网口径。
@@ -191,7 +191,20 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         log.debug(f"vcs maintainer probe: pat unavailable ({provider}): {_e}")
 
     for _src, _tok in _tokens:
-        _r = _attempt(_tok)
+        try:
+            _r = _attempt(_tok)
+        except Exception as _e:  # noqa: BLE001 - 只有 token 失效会走到这里（其它已在 _attempt 内定级）
+            if not _is_token_error(_e):
+                raise
+            # PAT 不在 with_oauth_token 里，刷新链管不到它。这里给与 OAuth 分支
+            # 同形的出口：401 reauth 存进 exc 交上层透传，而不是裸异常变 5xx。
+            try:
+                raise_reauth_required(provider)
+            except HTTPException as _he:
+                out.update({"state": _VCS_UNKNOWN, "role": "", "reason": "no_credential",
+                            "provider_name": _pname, "exc": _he})
+                _source = _src
+                break
         out.update({k: v for k, v in _r.items()})
         out["provider_name"] = _pname
         _source = _src
@@ -356,6 +369,11 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         # 这是 Issue #7632 的常态而不是例外）：退回 VCS 事实判定。
         _probe = _probe_vcs_maintainer(
             user, *_parse_repo_key_for_probe(repo_key), require_admin=True)
+        if _probe.get("exc") is not None:
+            # 复审第 31 轮：与 _claim_allowed 同口径。判定 state 之前先看凭据异常——
+            # 否则 OAuth 过期被翻成 403 REPO_HOSTED_BY_OTHER「先解除托管」，
+            # 而用户真正要做的是重新授权（/host 接管与 /repair-host 都走这里）。
+            raise _probe["exc"]
         if _probe["state"] != _VCS_PASS:
             return False
         _audit_repo_takeover(repo_key, rec["row"], rec["uid"], tier="vcs_maintainer",
