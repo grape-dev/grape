@@ -47,6 +47,10 @@ def role_capabilities(code: str, org_id: str = "") -> dict:
     return service.bundle_capability_details(code, org_id)
 
 
+def role_capabilities_batch(codes: list[str], org_id: str = "") -> dict[str, dict]:
+    return service.bundle_capability_details_batch(codes, org_id)
+
+
 def upsert_role(code: str, org_id: str = "", selector: dict | None = None,
                 capabilities: list[str] | None = None) -> dict:
     if service.get_bundle(code, org_id):
@@ -57,6 +61,10 @@ def upsert_role(code: str, org_id: str = "", selector: dict | None = None,
 
 def delete_role(code: str, org_id: str = "") -> dict:
     return service.delete_bundle(code, org_id)
+
+
+def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None) -> list[dict]:
+    return service.list_bindings_for_subjects(subject_refs, limit=limit)
 
 
 def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None) -> list[dict]:

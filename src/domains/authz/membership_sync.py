@@ -2,7 +2,7 @@
 
 业务写入口：src/domains/mgmt/user/org_db.py 的 create_org / add_org_member /
 update_member_role / remove_org_member。失败只记日志，由每日对账兜底。
-auth 内嵌 mgmt 时始终启用（enabled() 恒为 True）。
+auth 内嵌 mgmt 时始终启用。
 """
 
 from __future__ import annotations
@@ -12,10 +12,6 @@ from src.kernel.config import log
 
 _ROLE_BUNDLE = {"owner": "org-owner", "admin": "org-admin", "member": "org-member"}
 _ORG_BUNDLES = tuple(_ROLE_BUNDLE.values())
-
-
-def enabled() -> bool:
-    return True
 
 
 def _subject(ref: str) -> dict | None:
@@ -80,7 +76,7 @@ def converge_role(ref: str, org_id: str, bundle: str) -> dict:
 
 
 def sync_owner(org_id: str, user_id: str) -> None:
-    if not enabled() or not org_id or not user_id:
+    if not org_id or not user_id:
         return
     try:
         converge_role(f"grape:{user_id}", org_id, "org-owner")
@@ -91,7 +87,7 @@ def sync_owner(org_id: str, user_id: str) -> None:
 def sync_member(org_id: str, user_id: str, role: str) -> None:
     """成员新增/角色变更：收敛到唯一组织角色（先授后撤，避免最后 owner 保护）。"""
     bundle = _ROLE_BUNDLE.get(str(role or "").lower())
-    if not enabled() or not bundle or not org_id or not user_id:
+    if not bundle or not org_id or not user_id:
         return
     try:
         converge_role(f"grape:{user_id}", org_id, bundle)
@@ -100,7 +96,7 @@ def sync_member(org_id: str, user_id: str, role: str) -> None:
 
 
 def remove_member(org_id: str, user_id: str) -> None:
-    if not enabled() or not org_id or not user_id:
+    if not org_id or not user_id:
         return
     try:
         ref = f"grape:{user_id}"
@@ -119,7 +115,7 @@ def remove_member(org_id: str, user_id: str) -> None:
 
 def purge_org(org_id: str) -> None:
     """删除组织后撤销该 org 及其仓库 scope 的所有 active 绑定。"""
-    if not enabled() or not org_id:
+    if not org_id:
         return
     try:
         c = db.conn()

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -33,6 +34,11 @@ def _env_positive_int(name: str) -> int | None:
 
 BINDING_SIMULATION_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_SIMULATION_LIMIT")
 BINDING_LIST_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_LIST_LIMIT")
+ROLE_CAPABILITIES_BATCH_LIMIT = (
+    _env_positive_int("GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT") or 200
+)
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/api/authz", tags=["authz"])
@@ -286,13 +292,25 @@ def role_capabilities_batch(codes: str = "", org_id: str = "",
     """一次返回多个角色的能力详情，避免前端逐角色请求扇出。"""
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
-        out: dict[str, list] = {}
-        for code in [c.strip() for c in codes.split(",") if c.strip()][:200]:
-            try:
-                out[code] = (authz_local.role_capabilities(code, org_id) or {}).get("items") or []
-            except Exception:  # noqa: BLE001
-                out[code] = []
-        return {"items": out}
+        wanted = list(dict.fromkeys(c.strip() for c in codes.split(",") if c.strip()))
+        if len(wanted) > ROLE_CAPABILITIES_BATCH_LIMIT:
+            raise ValueError(f"ROLE_BATCH_LIMIT_EXCEEDED:{ROLE_CAPABILITIES_BATCH_LIMIT}")
+        if not wanted:
+            return {"items": {}}
+        try:
+            items = authz_local.role_capabilities_batch(wanted, org_id)
+        except ValueError:
+            raise
+        except Exception:
+            logger.exception(
+                "authz role capabilities batch failed org=%s count=%d",
+                org_id, len(wanted),
+            )
+            raise HTTPException(status_code=503, detail={
+                "error_code": "AUTHZ_CAPABILITIES_UNAVAILABLE",
+                "message": "capability lookup failed",
+            })
+        return {"items": items}
 
     return _run(run)
 
@@ -308,11 +326,10 @@ def key_bindings(user: dict = Depends(get_current_user_or_api_key)):
                 "SELECT id FROM api_tokens WHERE user_id=? AND revoked=0",
                 (str(user.get("id") or ""),),
             ).fetchall()
-        refs = {f"key:{r[0]}" for r in rows}
+        refs = sorted({f"key:{r[0]}" for r in rows})
         if not refs:
             return {"items": []}
-        items = [b for b in authz_local.list_bindings(limit=BINDING_LIST_LIMIT)
-                 if str(b.get("subject_ref") or "") in refs]
+        items = authz_local.list_bindings_for_subjects(refs, limit=BINDING_LIST_LIMIT)
         return {"items": items}
 
     return _run(run)

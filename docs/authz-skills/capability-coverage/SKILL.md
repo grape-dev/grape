@@ -65,7 +65,7 @@ python scripts/authz_route_coverage.py
 ## 7. 验收
 
 ```bash
-python scripts/authz_demo.py --api-key-demo
+pytest -q tests/authz/test_authz_backfill.py tests/authz/test_authz_reconcile.py
 ```
 
 再加一条业务路由实测：有权限 200、无权限 403、撤销后 1s 内失效、`decisions` 有流水。

@@ -13,12 +13,8 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   let keyRowSeq = 0
 
   async function fetchKeyBindings() {
-    try {
-      const r = await API.get('/authz/key-bindings')
-      keyBindings = r.items || []
-    } catch (e) {
-      keyBindings = []
-    }
+    const r = await call('GET', '/authz/key-bindings')
+    keyBindings = r.items || []
     return keyBindings
   }
   async function toggleKey(id) {
@@ -30,11 +26,9 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     const uniq = [...new Set(active.map((b) => b.bundle_code))]
     const capMap = {}
     if (uniq.length) {
-      try {
-        const d = await call('GET', '/authz/role-capabilities-batch?codes='
-          + encodeURIComponent(uniq.join(',')) + '&org_id=' + encodeURIComponent(orgId.value))
-        Object.assign(capMap, d.items || {})
-      } catch (e) { /* empty caps fallback */ }
+      const d = await call('GET', '/authz/role-capabilities-batch?codes='
+        + encodeURIComponent(uniq.join(',')) + '&org_id=' + encodeURIComponent(orgId.value))
+      Object.assign(capMap, d.items || {})
     }
     keyDetail.value = active.map((b) => ({ ...b, caps: capMap[b.bundle_code] || [] }))
   }
@@ -131,11 +125,9 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       byOrg[org].add(code)
     }
     for (const [org, codes] of Object.entries(byOrg)) {
-      try {
-        const d = await call('GET', '/authz/role-capabilities-batch?codes='
-          + encodeURIComponent([...codes].join(',')) + '&org_id=' + encodeURIComponent(org))
-        for (const [code, items] of Object.entries(d.items || {})) capMap[org + '|' + code] = items
-      } catch (e) { /* empty capabilities fallback */ }
+      const d = await call('GET', '/authz/role-capabilities-batch?codes='
+        + encodeURIComponent([...codes].join(',')) + '&org_id=' + encodeURIComponent(org))
+      for (const [code, items] of Object.entries(d.items || {})) capMap[org + '|' + code] = items
     }
     const rows = []
     for (const b of active) {

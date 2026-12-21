@@ -124,3 +124,15 @@ export function useAccessGate(API, orgId) {
   }
   return { accessStates, canRole, canMember, canRead, loadAccess }
 }
+
+/** 权限页视图层包装：把标签/绑定/当前组织收敛为模板直接可用的小函数。 */
+export function createPermissionHelpers({ t, bindings, orgId, categoryLabel }) {
+  return {
+    grouped: (list) => groupedCaps(list, categoryLabel, t('other')),
+    scopeOf: (kind, repo) => scopeOfOrg(kind, repo, orgId.value),
+    roleName: (role) => roleName(role, t),
+    memberOrgExtras: (m) => memberOrgExtras(m, bindings.value),
+    memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value),
+    memberRepoGrants: (m) => memberRepoGrants(m, bindings.value),
+  }
+}

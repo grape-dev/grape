@@ -15,6 +15,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import time
 import uuid
 from typing import Any
 
@@ -370,10 +371,27 @@ def _validate_selector(selector: dict) -> None:
         raise ValueError("SELECTOR_MUTATING_INVALID")
 
 
+_CAPABILITY_CATALOG_TTL_SECONDS = float(os.environ.get("GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL", "60"))
+_capability_catalog_cache: dict[str, Any] = {"conn": None, "ts": 0.0, "map": None}
+
+
+def _invalidate_capability_catalog() -> None:
+    _capability_catalog_cache["conn"] = None
+    _capability_catalog_cache["ts"] = 0.0
+    _capability_catalog_cache["map"] = None
+
+
 def _capability_catalog() -> dict[str, dict]:
-    """一次取回能力目录，供判定热路径复用，避免逐能力 N 次查询。"""
-    rows = db.conn().execute("SELECT * FROM grape_t_auth_capability").fetchall()
-    return {str(r["code"]): dict(r) for r in rows}
+    """一次取回能力目录，短 TTL 缓存；目录写入时主动失效。"""
+    conn = db.conn()
+    cached = _capability_catalog_cache
+    if (cached["map"] is not None and cached["conn"] is conn
+            and time.monotonic() - cached["ts"] < _CAPABILITY_CATALOG_TTL_SECONDS):
+        return cached["map"]
+    rows = conn.execute("SELECT * FROM grape_t_auth_capability").fetchall()
+    cap_map = {str(r["code"]): dict(r) for r in rows}
+    cached.update({"conn": conn, "ts": time.monotonic(), "map": cap_map})
+    return cap_map
 
 
 def expand_selector(selector: dict, cap_map: dict[str, dict] | None = None) -> set[str]:
@@ -964,6 +982,7 @@ def registry_sync(module: str, capabilities: list[dict]) -> dict:
         applied.append(code)
     c.commit()
     if applied:
+        _invalidate_capability_catalog()
         _bump()
     return {"applied": applied, "retired": retired, "rejected": rejected}
 
@@ -1006,14 +1025,10 @@ def list_bundles(org_id: str = "") -> list[dict]:
     return out
 
 
-def bundle_capability_details(code: str, org_id: str = "") -> dict:
-    """角色详情：展开 selector 后的能力项（含中文名/分类/读写）。"""
-    bundle = get_bundle(code, org_id) or get_bundle(code, "")
-    if not bundle:
-        raise ValueError("UNKNOWN_BUNDLE")
+def _bundle_capability_items(bundle: dict, cap_map: dict[str, dict]) -> list[dict]:
     items = []
     for cap_code in sorted(bundle_caps(bundle)):
-        cap = get_capability(cap_code)
+        cap = cap_map.get(cap_code)
         if not cap:
             continue
         items.append({
@@ -1023,8 +1038,43 @@ def bundle_capability_details(code: str, org_id: str = "") -> dict:
             "category": CAP_CATEGORY_ZH.get(cap.get("resource", ""), "其他"),
             "domain": cap.get("domain", ""),
         })
+    return items
+
+
+def _bundle_detail(bundle: dict, cap_map: dict[str, dict]) -> dict:
     return {"code": bundle["code"], "is_system": int(bundle.get("is_system") or 0),
-            "items": items}
+            "items": _bundle_capability_items(bundle, cap_map)}
+
+
+def bundle_capability_details(code: str, org_id: str = "") -> dict:
+    """角色详情：展开 selector 后的能力项（含中文名/分类/读写）。"""
+    bundle = get_bundle(code, org_id) or get_bundle(code, "")
+    if not bundle:
+        raise ValueError("UNKNOWN_BUNDLE")
+    return _bundle_detail(bundle, _capability_catalog())
+
+
+def bundle_capability_details_batch(codes: list[str], org_id: str = "") -> dict[str, dict]:
+    """批量角色详情：角色与能力目录各查一次，避免逐角色 N 次查询。"""
+    if not codes:
+        return {}
+    rows = db.conn().execute(
+        "SELECT * FROM grape_t_auth_bundle WHERE org_id IN (?, '')", (org_id,)
+    ).fetchall()
+    bundles: dict[str, dict] = {}
+    for row in rows:
+        item = dict(row)
+        code = str(item["code"])
+        if code not in bundles or str(item.get("org_id") or "") == org_id:
+            bundles[code] = item
+    cap_map = _capability_catalog()
+    out: dict[str, dict] = {}
+    for code in codes:
+        bundle = bundles.get(code)
+        if not bundle:
+            raise ValueError(f"UNKNOWN_BUNDLE:{code}")
+        out[code] = _bundle_detail(bundle, cap_map)
+    return out
 
 
 def update_bundle(code: str, org_id: str = "", selector: dict | None = None,
@@ -1097,6 +1147,28 @@ def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None 
         sql += " AND s.external_ref=?"
         params.append(subject_ref)
     sql += " ORDER BY b.scope_ref, u.code"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+
+
+def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None) -> list[dict]:
+    """按一组 subject_ref 查询绑定（SQL IN，避免全量读取后过滤）。"""
+    refs = [str(x) for x in subject_refs if str(x)]
+    if not refs:
+        return []
+    placeholders = ",".join("?" for _ in refs)
+    sql = (
+        "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
+        " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until"
+        " FROM grape_t_auth_binding b"
+        " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
+        " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+        f" WHERE s.external_ref IN ({placeholders})"
+        " ORDER BY b.scope_ref, u.code"
+    )
+    params: list[Any] = list(refs)
     if limit is not None:
         sql += " LIMIT ?"
         params.append(int(limit))
@@ -1279,6 +1351,7 @@ def seed_min() -> None:
     if not c.execute("SELECT 1 FROM grape_t_auth_meta WHERE k='binding_version'").fetchone():
         c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES('binding_version','1')")
     c.commit()
+    _invalidate_capability_catalog()
 
     for code, actions, exclude in (
         ("repo-viewer", ["repo.*.read"], []),

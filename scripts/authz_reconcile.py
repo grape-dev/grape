@@ -1,4 +1,5 @@
-"""auth 对账：以 mgmt 业务事实为准，幂等收敛 subject / 组织角色 / 个人空间 owner。
+"""
+auth 对账：以 mgmt 业务事实为准，幂等收敛 subject / 组织角色 / 个人空间 owner。
 
 事实源：
 - grape_accounts(id,status)
@@ -24,7 +25,7 @@
 
 备份：`--backup-out <file>` 写入受影响 scope 的 active 绑定快照（可恢复 JSON）。
 退出码：0 成功；2 配置缺失（GRAPE_AUTHZ_DSN）；10 存在 LAST_OWNER_PROTECTED；
-20 备份失败/缺失前置。
+20 备份失败/缺失前置；30 执行失败。
 """
 
 from __future__ import annotations

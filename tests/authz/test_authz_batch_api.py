@@ -1,0 +1,77 @@
+"""Batch role capability / key binding APIs must query once and surface failures."""
+
+from __future__ import annotations
+
+import pytest
+
+
+def _seed(tmp_path, monkeypatch):
+    from src.domains.authz import db, service
+
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
+    db.reset()
+    db.init()
+    service.seed_min()
+    return db, service
+
+
+def test_bundle_batch_and_subject_bindings_query_once(tmp_path, monkeypatch):
+    db, service = _seed(tmp_path, monkeypatch)
+    try:
+        service.create_bundle("batch-role", "", selector=None,
+                              caps=["repo.code.read", "repo.code.push"], is_system=False)
+        service.upsert_subject("key:1", "service")
+        service.upsert_subject("key:2", "service")
+        service.grant(subject_ref="key:1", bundle_code="batch-role",
+                      scope_ref="org:acme", granted_by="system")
+        service.grant(subject_ref="key:2", bundle_code="batch-role",
+                      scope_ref="org:acme", granted_by="system")
+
+        out = service.bundle_capability_details_batch(["batch-role", "repo-viewer"], "acme")
+        assert set(out) == {"batch-role", "repo-viewer"}
+        assert {i["code"] for i in out["batch-role"]["items"]} == {
+            "repo.code.read", "repo.code.push",
+        }
+        with pytest.raises(ValueError, match="UNKNOWN_BUNDLE"):
+            service.bundle_capability_details_batch(["missing-role"], "acme")
+
+        rows = service.list_bindings_for_subjects(["key:1"], limit=None)
+        assert len(rows) == 1
+        assert rows[0]["subject_ref"] == "key:1"
+        assert rows[0]["bundle_code"] == "batch-role"
+        assert service.list_bindings_for_subjects([]) == []
+    finally:
+        db.reset()
+
+
+def test_role_batch_endpoint_limit_and_failure(tmp_path, monkeypatch):
+    db, service = _seed(tmp_path, monkeypatch)
+    from src.api import authz_config
+
+    monkeypatch.setattr(authz_config, "guard_scope", lambda *a, **k: None)
+    try:
+        ok = authz_config.role_capabilities_batch(
+            codes="repo-viewer", org_id="acme", user={"id": "u1"},
+        )
+        assert "repo-viewer" in ok["items"]
+
+        monkeypatch.setattr(authz_config, "ROLE_CAPABILITIES_BATCH_LIMIT", 1)
+        limited = authz_config.role_capabilities_batch(
+            codes="repo-viewer,org-owner", org_id="acme", user={"id": "u1"},
+        )
+        assert limited.status_code == 400
+        assert b"ROLE_BATCH_LIMIT_EXCEEDED" in limited.body
+
+        def boom(*_a, **_k):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(authz_config.authz_local, "role_capabilities_batch", boom)
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as raised:
+            authz_config.role_capabilities_batch(
+                codes="repo-viewer", org_id="acme", user={"id": "u1"},
+            )
+        assert raised.value.status_code == 503
+        assert raised.value.detail["error_code"] == "AUTHZ_CAPABILITIES_UNAVAILABLE"
+    finally:
+        db.reset()
