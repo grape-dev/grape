@@ -714,6 +714,8 @@
     "permission_settings_btn": "权限设置",
     "permissions_tab": "我的权限",
     "my_permissions_title": "我的权限",
+    "capability_count": "{n} 项能力",
+    "platform_scope": "平台",
     "my_permissions_org": "组织级",
     "my_permissions_repo": "仓库",
     "my_permissions_empty": "当前组织没有生效的角色绑定",

@@ -447,10 +447,10 @@
                 <details v-for="b in group.roles" :key="b.scope_ref + b.bundle_code" class="myperm-role">
                   <summary class="myperm-role-name">
                     {{ b.bundle_name || b.bundle_code }}
-                    <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
+                    <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
                   </summary>
                   <div class="myperm-caps">
-                    <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
+                    <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
                   </div>
                 </details>
                 <template v-for="(items, repo) in group.repos" :key="repo">
@@ -458,10 +458,10 @@
                   <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
                     <summary class="myperm-role-name">
                       {{ b.bundle_name || b.bundle_code }}
-                      <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
+                      <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
                     </summary>
                     <div class="myperm-caps">
-                      <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
+                      <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
                     </div>
                   </details>
                 </template>
@@ -615,6 +615,8 @@ const DEFAULTS = {
   my_permissions_org: '组织级',
   my_permissions_repo: '仓库',
   my_permissions_empty: '当前组织没有生效的角色绑定',
+  capability_count: '{n} 项能力',
+  platform_scope: '平台',
   basic_info: '基本信息',
   username: '用户名',
   email_label: '邮箱',
@@ -2118,6 +2120,10 @@ function selectLang(l) {
     })
 }
 
+function capName(c) {
+  const en = G.I18N.getLang && G.I18N.getLang() === 'en'
+  return en ? (c.name_en || c.code) : (c.name_zh || c.code)
+}
 // ── apikeys ──
 const apiKeys = ref([])
 const newKeyValidity = ref('80')
@@ -2376,7 +2382,7 @@ const myPermissionGroups = computed(function () {
     if (seen[key]) return
     seen[key] = true
     const orgName = String(b.scope_org || '').trim()
-      || (scope === 'platform' ? '平台' : orgNameOf(scope.startsWith('org:') ? scope.slice(4).split('/repo:')[0] : scope))
+      || (scope === 'platform' ? t('platform_scope') : orgNameOf(scope.startsWith('org:') ? scope.slice(4).split('/repo:')[0] : scope))
     if (!groups[orgName]) groups[orgName] = { roles: [], repos: {} }
     if (scope.indexOf('/repo:') >= 0) {
       const repo = String(b.scope_repo || scope.split('/repo:')[1] || scope)

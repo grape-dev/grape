@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -17,10 +19,20 @@ from src.api.authz_pep import AuthzUnavailable
 from src.api.authz_pep_guard import guard_scope
 from src.api.deps import get_current_user_or_api_key, require_jwt_only
 
-# <undecided: 需要绑定规模实测>；旧值为 10000。
-BINDING_SIMULATION_LIMIT = 10000
-# <undecided: 需要绑定规模实测>；旧值为 5000。
-BINDING_LIST_LIMIT = 5000
+# <undecided: 需要绑定规模实测>；未配置时不设上限。
+def _env_positive_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+        return value if value > 0 else None
+    except ValueError:
+        return None
+
+
+BINDING_SIMULATION_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_SIMULATION_LIMIT")
+BINDING_LIST_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_LIST_LIMIT")
 
 
 router = APIRouter(prefix="/api/authz", tags=["authz"])

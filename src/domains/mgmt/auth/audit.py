@@ -23,6 +23,7 @@ EVENT_TYPES = frozenset({
     "authz_bundle_created",
     "authz_legacy_api_key_backfill",
     "authz_subject_created",
+    "authz_subject_status_changed",
     "authz_org_default_changed",
     "authz_repo_default_changed",
     "authz_bundle_updated",

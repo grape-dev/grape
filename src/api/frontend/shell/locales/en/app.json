@@ -714,6 +714,8 @@
     "permission_settings_btn": "Permission settings",
     "permissions_tab": "My permissions",
     "my_permissions_title": "My permissions",
+    "capability_count": "{n} capabilities",
+    "platform_scope": "Platform",
     "my_permissions_org": "Organization",
     "my_permissions_repo": "Repository",
     "my_permissions_empty": "No active role bindings in this organization",

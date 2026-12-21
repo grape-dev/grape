@@ -599,6 +599,9 @@ def _record_fallback_metric(ok: bool, token=None) -> None:
 
 
 def _req(method: str, url: str, token: str = "", body: dict | None = None) -> dict:
+    import time as _time
+    _t0 = _time.monotonic()
+    _log_path = urllib.parse.urlparse(url).path or "/"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -627,6 +630,8 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
                                    headers=getattr(resp, "headers", None))
+        log.info(f"vcs upstream gitcode {method} {_log_path} -> {resp.status_code} "
+                 f"{(_time.monotonic() - _t0) * 1000:.0f}ms")
         if resp.text.strip():
             return resp.json()
         return {}
@@ -2489,6 +2494,8 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
     # httpx），ping / deliveries / hooks 这些上游调用在 Tempo 上完全不可见。这里是
     # GitHub HTTP 的唯一入口，插一次即覆盖全部调用点；target 只取 host 首段 + path
     # （token 在 header，不进 span）。
+    import time as _time
+    _t0 = _time.monotonic()
     from urllib.parse import urlparse as _urlparse
     _p = _urlparse(url)
     # host 全量保留（`api.github.com` 的首段只是 "api"，不足以定位依赖）；token 在
@@ -2518,6 +2525,8 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                         _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
                     except Exception:  # noqa: BLE001 - 属性写入绝不影响请求
                         pass
+                log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
+                         f"{getattr(resp, 'status', 0)} {(_time.monotonic() - _t0) * 1000:.0f}ms")
                 if raw.strip():
                     return json.loads(raw), resp_headers
                 return {}, resp_headers

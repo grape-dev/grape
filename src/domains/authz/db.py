@@ -27,14 +27,16 @@ _conn: Any = None
 _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
-# <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；允许部署覆盖。
-def _connect_timeout_seconds() -> int:
+# <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；未配置时沿用驱动默认。
+def _connect_timeout_seconds() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT_SECONDS",
-                         os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "10"))
+                         os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "")).strip()
+    if not raw:
+        return None
     try:
-        return max(1, int(str(raw).strip()))
+        return max(1, int(raw))
     except (TypeError, ValueError):
-        return 10
+        return None
 
 
 AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = _connect_timeout_seconds()
@@ -107,7 +109,7 @@ class _Conn:
             import pymysql
 
             u = urlparse(self.target)
-            self._raw = pymysql.connect(
+            kwargs = dict(
                 host=u.hostname,
                 port=u.port or 3306,
                 user=unquote(u.username or ""),
@@ -115,9 +117,11 @@ class _Conn:
                 database=(u.path or "").lstrip("/"),
                 charset="utf8mb4",
                 autocommit=False,
-                connect_timeout=AUTHZ_DB_CONNECT_TIMEOUT_SECONDS,
                 cursorclass=pymysql.cursors.DictCursor,
             )
+            if AUTHZ_DB_CONNECT_TIMEOUT_SECONDS is not None:
+                kwargs["connect_timeout"] = AUTHZ_DB_CONNECT_TIMEOUT_SECONDS
+            self._raw = pymysql.connect(**kwargs)
         else:
             self._raw = sqlite3.connect(self.target, check_same_thread=False)
             self._raw.row_factory = sqlite3.Row

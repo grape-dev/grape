@@ -93,8 +93,19 @@ class CheckRequest(BaseModel):
     task_id: str | None = None
 
 
-# <undecided: 需要单次判定批大小分布实测>；旧值为 200。
-CHECK_BATCH_MAX_ITEMS = 200
+# <undecided: 需要单次判定批大小分布实测>；未配置时不设批大小上限。
+def _env_positive_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+        return value if value > 0 else None
+    except ValueError:
+        return None
+
+
+CHECK_BATCH_MAX_ITEMS = _env_positive_int("GRAPE_AUTHZ_CHECK_BATCH_MAX_ITEMS")
 
 
 class CheckBatchRequest(BaseModel):

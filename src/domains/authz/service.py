@@ -536,14 +536,14 @@ def backfill_legacy_api_keys() -> dict:
         cutoff = int(row["v"] or 0)
     else:
         max_row = _main.execute("SELECT COALESCE(MAX(id),0) AS n FROM api_tokens").fetchone()
-        cutoff = int((max_row["n"] if max_row else 0) or 0)
+        cutoff = int((max_row[0] if max_row else 0) or 0)
         c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES('api_key_legacy_backfill_cutoff', ?)", (str(cutoff),))
         c.commit()
     import uuid as _uuid
     keys = _main.execute("SELECT id, user_id FROM api_tokens WHERE revoked=0 AND id <= ? ORDER BY id", (cutoff,)).fetchall()
     copied = 0
     for k in keys:
-        kid, owner = str(k["id"]), str(k["user_id"] or "")
+        kid, owner = str(k[0]), str(k[1] or "")
         if not owner:
             continue
         ref = f"key:{kid}"
@@ -1057,7 +1057,7 @@ def delete_bundle(code: str, org_id: str = "") -> dict:
     return {"deleted": 1, "code": code}
 
 
-def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int = 200) -> list[dict]:
+def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None) -> list[dict]:
     sql = (
         "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
         " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until"
@@ -1073,8 +1073,10 @@ def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int = 200) 
     if subject_ref:
         sql += " AND s.external_ref=?"
         params.append(subject_ref)
-    sql += " ORDER BY b.scope_ref, u.code LIMIT ?"
-    params.append(int(limit))
+    sql += " ORDER BY b.scope_ref, u.code"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 
@@ -1100,6 +1102,8 @@ def set_subject_status(external_ref: str, status: str) -> dict:
         "UPDATE grape_t_auth_subject SET status=? WHERE external_ref=?", (status, external_ref)
     )
     c.commit()
+    _audit_change("authz_subject_status_changed",
+                  {"subject": external_ref, "status": status})
     row = c.execute(
         "SELECT id FROM grape_t_auth_subject WHERE external_ref=?", (external_ref,)
     ).fetchone()
