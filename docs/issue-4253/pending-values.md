@@ -10,7 +10,7 @@
   按默认 **90 天** 签发（兼容未升级的旧客户端 / 脚本）；显式传入非 ISO-8601 或早于/等于
   当前时间返回 400 `VALID_UNTIL_INVALID`。
 - 存量 API Key 有效期：**永久**。`api_tokens.valid_until` 为可空列（迁移
-  `202612160005 api-tokens-valid-until-v1` 只加列，默认 NULL，无回填 UPDATE），
+  `202612210003 api-tokens-valid-until-v1` 只加列，默认 NULL，无回填 UPDATE），
   存量行保持 NULL；`api_key_expired(None)` 为 False，列表接口状态为 `permanent`，
   前端按 `status === 'permanent'` 展示「永久」。本次调整只改新建行为，不回溯存量。
 

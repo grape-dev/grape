@@ -41,9 +41,9 @@
 - enforce 模块：有权限 200；无权限 403 `PERMISSION_DENIED`（含 capability/scope/reason）。
 - shadow 模块：调用仍 200，`grape_t_auth_decision_log` 落 deny 记录，不静默放行，
   判定故障放行并记日志，不混成 403。
-- 判定流水留存：全接口 shadow 下每次命中写一行。<undecided: 留存窗口需业务要求或流水增长率实测>，
-  未配置 `GRAPE_AUTHZ_DECISION_RETENTION_DAYS` 时默认 0（不自动清理）；mgmt 进程小时级回收仅在配置窗口后生效。
-  分区/归档方案同样待留存要求确定后落地；在此之前表行数不声明上界。
+- 判定流水留存：全接口 shadow 下每次命中写一行；默认留存 30 天（`DECISION_RETENTION_DAYS=30`），
+  mgmt 进程小时级回收自动清理过期行；可通过 `GRAPE_AUTHZ_DECISION_RETENTION_DAYS` 调整，<=0 关闭回收。
+  行数随 30 天窗口有界；若后续流量增长需要归档/分区，再按实测增长率升级。
 - 白名单扁平映射的值不是映射时按理由兜底并 warning 降级；启动摘要异常只告警不阻塞装配。
 - 单模块回退：从 `GRAPE_AUTHZ_ENFORCE_MODULES` 移除并重启即回 shadow。
 
