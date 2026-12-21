@@ -1016,6 +1016,26 @@
         "migration": "调用方改为按 status>=400 判失败、按 error_code 分流；需要保留旧判定的调用方读 detail 里的 host_status/step（字段未删）。Web 控制台已按状态码分流",
         "since": "2.3.1rc1",
         "pr": "#4365"
+      },
+      {
+        "operationId": "repos_remove",
+        "field": "failure status when upstream permission data is unavailable",
+        "was": "an empty/failed permission lookup was reported as 403, the same code as an explicit deny",
+        "now": "explicit deny stays 403, rate limiting is 429, and an unavailable permission lookup returns 502",
+        "reason": "_ensure_vcs_maintainer was split into three states so that 'we could not read the permission' is no longer reported as 'you have no permission'",
+        "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
+      },
+      {
+        "operationId": "repos_migrate",
+        "field": "failure status when upstream permission data is unavailable",
+        "was": "an empty/failed permission lookup was reported as 403, the same code as an explicit deny",
+        "now": "explicit deny stays 403, rate limiting is 429, and an unavailable permission lookup returns 502",
+        "reason": "_ensure_vcs_maintainer was split into three states so that 'we could not read the permission' is no longer reported as 'you have no permission'",
+        "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
       }
     ]
   }

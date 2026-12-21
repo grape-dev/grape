@@ -7,7 +7,9 @@
   + ``{"status":"error",...}``；本 PR 改为抛 409/429/403/502。这是真实 breaking，已登记
   ``repos_repair_host``（``contracts/required_operations.json``，since=2.3.1rc1）。
 
-本文件所有失败语义都经**真实端点**触发；不定义本地桩函数自证（复审 CS8-03）。
+断言按 ``_host_failure_status`` 的登记映射写**精确状态码**，不写 ``>=400``：映射改错
+（例如 webhook_mismatch 从 409 变 502）必须在这里转红（复审 CS8-03）。所有失败语义都
+经真实入口触发，不定义本地桩函数自证。
 """
 import types
 
@@ -106,8 +108,8 @@ def test_repair_access_check_403(monkeypatch):
     assert ei.value.detail["error_code"] == "REPO_HOSTED_BY_OTHER"
 
 
-def test_repair_query_webhook_failure_is_non_2xx(monkeypatch):
-    """分支 1（base 上 200 软失败）：查询 hook 失败 → 非 2xx，detail 字段齐全。"""
+def test_repair_query_webhook_failure_is_502(monkeypatch):
+    """分支 1（base 上 200 软失败）：查询 hook 上游失败 → 502 upstream_unavailable。"""
     def _find(*a, **kw):
         raise RuntimeError("GitCode API GET .../hooks failed (500): boom")
 
@@ -115,14 +117,15 @@ def test_repair_query_webhook_failure_is_non_2xx(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         R.repair_host("o", "r", provider="gitcode", user=_USER)
     det = ei.value.detail
-    assert ei.value.status_code >= 400, "失败不得再折成 200"
+    assert ei.value.status_code == 502, "失败不得折成 200；上游不可用固定 502"
+    assert det.get("error_code") == "upstream_unavailable", det
     assert det.get("host_status") == "webhook_missing", det
-    assert det.get("step") in ("query_webhook", "precheck_permission"), det
-    assert "message" in det
+    assert det.get("step") == "query_webhook", det
+    assert det.get("message"), det
 
 
-def test_repair_create_webhook_failure_is_non_2xx(monkeypatch):
-    """分支 2（base 上 200 软失败）：没有 hook → 创建失败 → 非 2xx，字段集不变。"""
+def test_repair_create_webhook_failure_is_502(monkeypatch):
+    """分支 2（base 上 200 软失败）：没有 hook → 创建失败 → 502，字段集不变。"""
     def _setup(*a, **kw):
         raise RuntimeError("GitCode API POST .../hooks failed (500): boom")
 
@@ -130,24 +133,26 @@ def test_repair_create_webhook_failure_is_non_2xx(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         R.repair_host("o", "r", provider="gitcode", user=_USER)
     det = ei.value.detail
-    assert ei.value.status_code >= 400
+    assert ei.value.status_code == 502
+    assert det.get("error_code") == "upstream_unavailable", det
     assert det.get("step") == "create_webhook", det
     assert det.get("host_status") == "webhook_missing"
     assert "missing" in det and "message" in det
 
 
-def test_repair_still_no_hook_is_non_2xx(monkeypatch):
-    """分支 3（base 上 200 软失败）：创建返回空 → 仍无 hook → 非 2xx。"""
+def test_repair_still_no_hook_is_502(monkeypatch):
+    """分支 3（base 上 200 软失败）：创建返回空 → 仍无 hook → 502。"""
     R = _patch_repair(monkeypatch, find=lambda *a, **kw: None,
                       setup=lambda *a, **kw: 0)
     with pytest.raises(HTTPException) as ei:
         R.repair_host("o", "r", provider="gitcode", user=_USER)
-    assert ei.value.status_code >= 400
+    assert ei.value.status_code == 502
+    assert ei.value.detail.get("error_code") == "webhook_failed", ei.value.detail
     assert ei.value.detail.get("step") == "create_webhook"
 
 
-def test_repair_webhook_mismatch_is_non_2xx(monkeypatch):
-    """分支 4（base 上 200 软失败）：复用冲突 → 409/非 2xx + host_status。"""
+def test_repair_webhook_mismatch_is_409(monkeypatch):
+    """分支 4（base 上 200 软失败）：复用冲突 → 409 webhook_mismatch（不是 502）。"""
     from src.domains.mgmt.routes import repos as R
     _patch_repair(monkeypatch, find=lambda *a, **kw: 42)
     # WEBHOOK_REUSE_ERROR 常量值就是 "error"（repo_manager.webhook_alignment）
@@ -156,5 +161,22 @@ def test_repair_webhook_mismatch_is_non_2xx(monkeypatch):
                                           "secret": "sec-x", "reason": "mismatch"})
     with pytest.raises(HTTPException) as ei:
         R.repair_host("o", "r", provider="gitcode", user=_USER)
-    assert ei.value.status_code >= 400
-    assert ei.value.detail.get("host_status") in ("webhook_mismatch", "webhook_missing")
+    assert ei.value.status_code == 409, "状态冲突固定 409"
+    assert ei.value.detail.get("error_code") == "webhook_mismatch"
+    assert ei.value.detail.get("host_status") == "webhook_mismatch"
+
+
+def test_repair_rate_limited_is_429(monkeypatch):
+    """限流分支：上游 429 → 本端点 429 rate_limited（不折成 502、也不折成 200）。"""
+    from src.domains.mgmt.user.repo_manager import _RateLimitedError
+
+    def _find(*a, **kw):
+        # 真实形态：repo_manager 抛的是 "GitCode API rate limited: <上游报文>"，
+        # 状态码由 upstream_status_code 的 `HTTP 429` / `failed (429)` 正则兜底提取
+        raise _RateLimitedError("GitCode API rate limited: HTTP 429 Too Many Requests")
+
+    R = _patch_repair(monkeypatch, find=_find)
+    with pytest.raises(HTTPException) as ei:
+        R.repair_host("o", "r", provider="gitcode", user=_USER)
+    assert ei.value.status_code == 429, ei.value.detail
+    assert ei.value.detail.get("error_code") == "rate_limited", ei.value.detail
