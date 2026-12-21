@@ -200,7 +200,7 @@ def test_recover_batches_activity_and_kills_outside_lock(monkeypatch):
     monkeypatch.setattr(svc, "_sync_event_failed", lambda *a, **k: None)
     # 旧进程快照在回收 UPDATE 之前采集；回收后新启动的同 cwd 引擎不在快照内。
     monkeypatch.setattr(agent_mod, "_stale_engine_pids",
-                        lambda task, backend: [111] if task["id"] == "t_2" else [])
+                        lambda task, backend: [(111, 7)] if task["id"] == "t_2" else [])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
                         lambda task, backend, pids=None: killed.append(
                             (task["id"], state["depth"], pids)))
@@ -210,7 +210,7 @@ def test_recover_batches_activity_and_kills_outside_lock(monkeypatch):
     activity_sqls = [s for s in c.sqls if "FROM task_messages" in s]
     assert len(activity_sqls) == 1, f"活跃度必须一次批量查询, 实际 {len(activity_sqls)} 次"
     assert " IN (" in activity_sqls[0].upper()
-    assert killed == [("t_2", 0, [111])], \
+    assert killed == [("t_2", 0, [(111, 7)])], \
         f"只应杀快照到的未活跃任务旧 pid 且必须在锁外, 实际 {killed}"
     assert db.cur.updates == 1, "只应回收未活跃的那一条任务"
 
@@ -225,7 +225,7 @@ def test_recover_does_not_kill_when_reclaim_not_confirmed(monkeypatch):
     monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
     monkeypatch.setattr(svc, "_rt_db", db)
     monkeypatch.setattr(svc, "release_busy_slot", lambda *a, **k: None)
-    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [222])
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [(222, 7)])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
                         lambda task, backend, pids=None: killed.append(task["id"]))
 
@@ -244,7 +244,7 @@ def test_recover_skips_tasks_without_detail(monkeypatch):
     monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
     monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
     monkeypatch.setattr(svc, "_rt_db", db)
-    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [333])
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [(333, 7)])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
                         lambda task, backend, pids=None: killed.append(task["id"]))
 
@@ -340,10 +340,44 @@ def test_recover_skips_tasks_without_backend(monkeypatch):
 
 def test_stale_engine_pids_requires_cwd(monkeypatch):
     calls = []
-    monkeypatch.setattr(os_adapter, "probe_process_by_cwd",
+    monkeypatch.setattr(os_adapter, "probe_process_snapshots_by_cwd",
                         lambda *a, **k: calls.append(a) or [])
     assert agent_mod._stale_engine_pids({"cwd": "", "id": "t_1"}) is None
     assert calls == [], "空 cwd 不得回落到进程自身目录探测"
+
+
+def test_stale_engine_pids_attaches_start_ticks(monkeypatch):
+    """快照随 pid 保存探测时 start-ticks，供终止侧识别 pid 复用。"""
+    monkeypatch.setattr(os_adapter, "probe_process_by_cwd", lambda *a, **k: [100, 200])
+    monkeypatch.setattr(os_adapter, "_proc_start_ticks",
+                        lambda pid: {100: 11, 200: 22}[pid])
+    assert agent_mod._stale_engine_pids({"cwd": "/tmp/wt", "id": "t_1"}) == [
+        (100, 11), (200, 22)]
+
+
+def test_kill_engine_pid_skips_reused_pid_by_start_ticks(monkeypatch):
+    """快照 start-ticks 与当前不一致（pid 已被复用）时跳过初始终止，不误杀新进程。"""
+    terminated = []
+
+    def _fake_terminate(*a, **k):
+        terminated.append((a, k))
+        return {"killed": [4242], "escaped": [], "failed": [], "escalated": False}
+
+    monkeypatch.setattr(os_adapter, "is_windows", lambda: False)
+    monkeypatch.setattr(os_adapter, "proc_cwd", lambda pid: "/tmp/wt")
+    monkeypatch.setattr(os_adapter, "dir_within", lambda p, r: True)
+    monkeypatch.setattr(os_adapter, "_proc_start_ticks", lambda pid: 99)
+    monkeypatch.setattr(os_adapter, "terminate_process_tree", _fake_terminate)
+
+    # 快照记录的 start=10，当前 pid 4242 已是 start=99 的复用进程 → 跳过，不发信号。
+    assert agent_mod._kill_engine_pid(
+        4242, "/tmp/wt", "opencode", expected_start=10, rescan_workspace=False) is False
+    assert terminated == [], "pid 复用（start-ticks 变化）时不得发初始终止信号"
+
+    # start-ticks 一致（仍是快照里的旧进程）→ 正常走终止底层。
+    assert agent_mod._kill_engine_pid(
+        4242, "/tmp/wt", "opencode", expected_start=99, rescan_workspace=False) is True
+    assert len(terminated) == 1
 
 
 def test_pinned_kill_does_not_rescan_workspace(monkeypatch):

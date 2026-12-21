@@ -1007,6 +1007,20 @@ def probe_process_by_cwd(backend: str, cwd: str) -> list[int]:
     return pids
 
 
+def probe_process_snapshots_by_cwd(backend: str, cwd: str) -> list[tuple[int, int | None]]:
+    """像 ``probe_process_by_cwd`` 一样探测，但随每个 pid 附上探测时的 start-ticks。
+
+    start-ticks 是 pid 复用护栏：回收流程先快照旧引擎、锁内确认回收、锁外才终止，其间
+    旧进程可能已退出、同一 pid 被同 cwd 新引擎复用。终止侧在发初始终止信号前比对该
+    start-ticks，不一致即跳过，避免把复用进程当旧引擎误杀。Windows 无 ``/proc``，
+    start 恒为 None，调用方据此不做该护栏。
+
+    探测失败仍抛 ``ProcessProbeError``，语义同 ``probe_process_by_cwd``。
+    """
+    return [(pid, _proc_start_ticks(pid))
+            for pid in probe_process_by_cwd(backend, cwd)]
+
+
 def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
     """探测失败静默降级的兼容包装：失败按空列表返回。
 

@@ -4420,8 +4420,15 @@ def _recover_stale_dispatched() -> None:
     锁内只做「仍 dispatched」的原子 UPDATE 与槽位/事件同步；杀进程始终在锁外。
     读取走 ``_rt_read_ctx``：多库拓扑在读连接上完成，单库/SQLite 回落 db_lock 路径。
     """
+    # 回收窗口 600s：SRE 执行 terraform apply 等长命令可达 900s，期间无事件产出→
+    # task_messages 无新增→活跃度判定为空→会误回收重跑。300s 会误杀执行中的长命令，
+    # 600s 让其有足够时间完成；真死任务在本窗口后由 claim 前的兜底重排恢复。
+    # attempts 上限 50：与 600s 窗口配合，给偶发丢失 task_start 的重派留足重试余量，
+    # 累计多轮仍无有效认领才判死，避免短时抖动把任务过早判失败。
     _STALE_RECOVER_MAX_ATTEMPTS = 50
     _stale = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    # 活跃度窗口同为 600s：兼容长命令（terraform apply 可达 900s 无事件产出），
+    # 只有最近 600s 内无任何消息才判为不活跃。
     _active_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
     try:
         with _rt_read_ctx() as c:

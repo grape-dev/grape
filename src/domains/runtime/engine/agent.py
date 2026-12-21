@@ -3064,34 +3064,41 @@ def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
     return f"{prefix} | {_body}" if _body else prefix
 
 
-def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[int] | None:
-    """采集 task 工作区下匹配 backend 的引擎 pid 快照（锁外执行）。
+def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[tuple[int, int | None]] | None:
+    """采集 task 工作区下匹配 backend 的引擎 (pid, start-ticks) 快照（锁外执行）。
 
     调用方先在回收前快照旧进程，回收提交后再只终止这些 pid：回收把行置回
     queued 后，别的 claimer 可在同一 cwd 启动新引擎，新 pid 不在快照内，不会被误杀。
+    start-ticks 随 pid 一并保存：快照与终止之间旧 pid 退出并被同 cwd 新进程复用时，
+    终止前比对 start-ticks 不一致即跳过，闭环 cwd 复核挡不住的 pid 复用。
     返回 ``None`` 表示探测失败（pgrep/wmic 超时或异常）：调用方必须本轮跳过该行，
     否则「没探测到」会被当成「没有旧进程」而回收，旧引擎仍在跑就会新旧并跑。
     返回 ``[]`` 才是确认无匹配进程，此时回收无需杀进程。
     """
-    from src.domains.runtime.engine.os_adapter import probe_process_by_cwd
+    from src.domains.runtime.engine.os_adapter import probe_process_snapshots_by_cwd
     cwd = _remap_cwd(task.get("cwd") or "")
     if not cwd:
         # cwd 未知就没有归属判据：回落进程自身 cwd 会探测并终止宿主目录下的引擎。
         log.warning(f"_stale_engine_pids({backend}) no cwd, skip this round")
         return None
     try:
-        return list(probe_process_by_cwd(backend, cwd))
+        return list(probe_process_snapshots_by_cwd(backend, cwd))
     except Exception as e:
         log.warning(f"_stale_engine_pids({backend}) probe failed, skip this round: {e}")
         return None
 
 
 def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode", *,
+                     expected_start: int | None = None,
                      rescan_workspace: bool = True) -> bool:
     """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后走统一进程树终止底层。
 
     统一走 ``terminate_process_tree``：SIGTERM → ``TERM_GRACE_SECONDS`` 宽限 →
     仅对「同 start-ticks」的 survivor 升级 SIGKILL。
+
+    ``expected_start`` 是快照探测时记录的 start-ticks：发初始终止信号前比对当前值，
+    不一致说明 pid 已被复用（旧引擎退出、同 cwd 新引擎占用同一 pid），跳过该 pid，
+    否则初始 SIGTERM 会打到复用进程。``None``（sweep 现探路径/Windows）不做该护栏。
 
     ``rescan_workspace`` 决定是否让底层按 cwd 反查组外逃逸进程：sweep 路径按 cwd
     枚举候选，需要反查补齐；pinned 路径只终止回收前快照到的 pid——回收把行置回
@@ -3099,8 +3106,14 @@ def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode", *,
     Windows 探测按命令行匹配，不按 cwd 过滤（平台差异），故此处不做 cwd 复核。
     """
     from src.domains.runtime.engine.os_adapter import (
-        is_windows, terminate_process_tree, dir_within, proc_cwd, TERM_GRACE_SECONDS)
+        is_windows, terminate_process_tree, dir_within, proc_cwd, _proc_start_ticks,
+        TERM_GRACE_SECONDS)
     if not is_windows():
+        # pid 复用护栏：快照 start-ticks 与当前不一致即跳过初始终止；进程已退出时
+        # 当前值为 None，同样判为不一致而跳过（无需再杀）。
+        if expected_start is not None and _proc_start_ticks(pid) != expected_start:
+            log.debug(f"skip pinned pid={pid}: start-ticks changed (pid reused)")
+            return False
         proc_cwd_path = proc_cwd(pid)
         if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
             log.debug(f"skip pinned pid={pid}: cwd mismatch")
@@ -3161,7 +3174,7 @@ def _discover_stale_engine_pids(backend: str, cwd: str, patterns: list[str]) -> 
 
 
 def _kill_stale_engine(task: dict, backend: str = "opencode",
-                       pids: list[int] | None = None):
+                       pids: list[tuple[int, int | None]] | None = None):
     cwd = _remap_cwd(task.get("cwd") or os.getcwd())
     patterns = {
         "hermes": ["hermes acp", "hermes chat", "hermes -z"],
@@ -3172,14 +3185,19 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
     }.get(backend, ["opencode run"])
 
     # pids 给定：只终止回收前快照到的旧 pid，回收后新启动的同 cwd 引擎不在快照内，
-    # 底层也不得按 cwd 反查（否则会把新引擎并进名单）。
+    # 底层也不得按 cwd 反查（否则会把新引擎并进名单）。快照随 pid 带 start-ticks，
+    # 终止前据此识别 pid 复用。
     # 未给定（sweep 路径）：先按 cwd/命令行枚举，再走同一终止底层并保留 cwd 反查。
     _snapshot = pids is not None
-    _targets = pids if _snapshot else _discover_stale_engine_pids(backend, cwd, patterns)
+    if _snapshot:
+        _targets = list(pids)
+    else:
+        _targets = [(pid, None) for pid in _discover_stale_engine_pids(backend, cwd, patterns)]
     killed_any = False
-    for pid in _targets:
+    for pid, expected_start in _targets:
         try:
-            if _kill_engine_pid(pid, cwd, backend, rescan_workspace=not _snapshot):
+            if _kill_engine_pid(pid, cwd, backend, expected_start=expected_start,
+                                rescan_workspace=not _snapshot):
                 killed_any = True
         except Exception as e:
             log.debug(f"skip pid={pid}: {e}")
