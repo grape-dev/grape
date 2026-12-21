@@ -661,9 +661,10 @@ def _engine_facts_uncached(c, eid, pool_tag: str = "", repo_key: str = "", task_
         _facts["cred"], _facts["status"], _facts["healthy"], _facts["installed"],
         _facts["last_seen_at"], stale_seconds=_RUNTIME_STALE_SECONDS))
     # 认领侧对远端的附加关（既有口径，Issue #1487 未改）：probe 失败 = 引擎跑不了活。
-    # 本机直连不参与心跳/probe，豁免该关。
+    # 本机直连不参与心跳/probe，豁免该关。Issue #7470：并发占用是软占用，非失败。
+    from src.domains.runtime.engine.health import probe_status_allows_claim as _allows_claim
     _facts["probe_ok"] = not (
-        _facts["cred"] and _facts["probe"] not in ("ok", "pending", ""))
+        _facts["cred"] and not _allows_claim(_facts["probe"]))
     _facts["physical"] = _facts["health_ok"] and _facts["probe_ok"]
     if _facts["physical"]:
         try:
@@ -842,13 +843,14 @@ def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
                 _row_exists = True
             _place("engine_missing" if not _row_exists else "offline", str(_eid), _eid, None)
             continue
+        from src.domains.runtime.engine.health import probe_status_allows_claim as _allows_claim
         _name = _f["name"]
         if not _f["physical"]:
             if not _f["health_ok"]:
                 if _f["cred"] == 0 or _f["status"] not in ("online", "active"):
                     _place("offline", _name, _eid, _f)
                 elif (_f["healthy"] if _f["healthy"] is not None else 0) != 1 \
-                        or _f["probe"] not in ("ok", "pending", ""):
+                        or not _allows_claim(_f["probe"]):
                     _place("offline", _name, _eid, _f)
                 else:
                     _place("stale_heartbeat", _name, _eid, _f)
@@ -1938,9 +1940,11 @@ def _runtime_claimable_reason_locked(c, runtime_id: int) -> str:
                          stale_seconds=_RUNTIME_STALE_SECONDS):
         return _claim_reject_reason(r[2] or "", r[4] or 0, r[5], r[1])
     _probe = (r[2] or "").strip().lower()
-    if (r[4] or 0) and _probe not in ("ok", "pending", ""):
+    from src.domains.runtime.engine.health import probe_status_allows_claim as _allows_claim2
+    if (r[4] or 0) and not _allows_claim2(_probe):
         # 认领侧对远端的附加关（同 _check_pool_engines_reachable 既有口径）：
-        # probe 失败 = 引擎跑不了活（send 侧旧判据 _remote_runtime_ready 看不到这层）
+        # probe 失败 = 引擎跑不了活（send 侧旧判据 _remote_runtime_ready 看不到这层）。
+        # Issue #7470：并发占用是软占用，不在此关拒认领。
         return _claim_reject_reason(_probe, r[4] or 0, r[5], r[1])
     try:
         from src.domains.runtime.engine import backend_health as _bh4742
@@ -2498,6 +2502,7 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
         # 一轮引擎遍历共享归属集合解析（credential_id → 集合），同一凭据不逐个引擎重读。
         if repo_set_cache is None:
             repo_set_cache = {}
+        from src.domains.runtime.engine.health import probe_status_allows_claim as _probe_allows_claim
         for rid, status, healthy, probe, last_seen, cred_id in c.fetchall():
             if (status or "") != "online":
                 continue
@@ -2511,7 +2516,7 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
                 continue
             if (healthy if healthy is not None else 0) != 1:
                 continue
-            if (probe or "") not in ("ok", "pending", ""):
+            if not _probe_allows_claim(probe):
                 # Issue #4219：本机直连行的 degraded = 软探活失败未达阈值（仍可认领），
                 # 可达性判定必须与认领闸门同尺，否则池子会被误判「全不可达」→ 任务诚实失败。
                 if not ((probe or "") == "degraded" and not (cred_id or 0)):
@@ -5224,8 +5229,13 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     _bs = (backend_status or "").strip().lower()
     # Issue #5126：probe 硬失败判据以 health.PROBE_FAILURE_STATUSES 为唯一真源，
     # 与派发/健康分侧共用，避免 worker 上报的 ``fail`` 在某一侧漏判。
-    from src.domains.runtime.engine.health import PROBE_FAILURE_STATUSES as _probe_fail
-    if _ps in _probe_fail or _ps in ("degraded", "unavailable"):
+    from src.domains.runtime.engine.health import (
+        PROBE_FAILURE_STATUSES as _probe_fail,
+        is_concurrent_occupied as _is_concurrent,
+    )
+    # Issue #7470：并发占用不是跑不了活——放行 probe 硬失败分支，因其既不改 healthy
+    # 也不开熔断，认领后由真实任务成败给出证据。
+    if not _is_concurrent(_ps) and (_ps in _probe_fail or _ps in ("degraded", "unavailable")):
         # Issue #4219：本机直连行（credential_id=0）的 `degraded` = 软探活失败未达
         # 连续阈值（ACP 握手/模型超时/预算超时），语义是「可认领但降权」，与远端
         # worker 上报的 failed 分开——单次瞬时抖动不得封锁认领一整轮（现场实证：

@@ -1832,6 +1832,9 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
 
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
+    log.info("runtime_reregister_event: " + json.dumps({
+        "event": "reregister_trigger", "trigger": _state["triggered_by"],
+        "engine_count": len(installed or [])}))
     _rereg = reregister_fn or _reregister
     # Issue #3878：按状态码分流。401（CredentialRevokedError）/ 403 是**不可恢复**
     # 认证拒绝——凭据撤权不会自愈，重试只会放大 401 风暴（实测 24h 1,190 条）。
@@ -5636,6 +5639,9 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
             await _recover_orphans(client, ids, phase="reregister")
             engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device_name)
             log.info(f"re-registered successfully, new runtime ids: {ids}")
+            log.info("runtime_reregister_event: " + json.dumps({
+                "event": "reregistered", "result": "ok",
+                "runtime_ids": ids, "engines": len(installed or [])}))
             return ids, engine_by_rid, installed
         if not installed:
             # C1：无引擎为正常状态——注册成功，ids 为空。
@@ -5649,6 +5655,11 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         raise
     except Exception as e:
         log.warning(f"re-register failed: {e}")
+        # 结构化字段易被聚合检索放大，只落异常族与 errno，不落原始文本。
+        log.warning("runtime_reregister_event: " + json.dumps({
+            "event": "reregister_failed", "result": "failed",
+            "error_type": type(e).__name__,
+            "errno": getattr(e, "errno", None)}))
     return None
 
 
@@ -6774,6 +6785,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             if heartbeat_fail_streak >= HEARTBEAT_FAIL_THRESHOLD or \
                     client.heartbeat_offline(HEARTBEAT_FAIL_THRESHOLD):
                 log.warning(f"heartbeat failed {heartbeat_fail_streak} times in a row, triggering re-register")
+                log.warning("runtime_reregister_event: " + json.dumps({
+                    "event": "reregister_trigger", "reason": "heartbeat_expired",
+                    "heartbeat_fail_streak": heartbeat_fail_streak}))
                 # Issue #2791：与周期档共用同一实现（force 档）；新装引擎同样立即进首探窗口
                 _hbrc = await _reregister_cycle(
                     client, installed, device_name, now=asyncio.get_running_loop().time(),

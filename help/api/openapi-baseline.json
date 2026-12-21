@@ -11403,7 +11403,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -23851,6 +23851,79 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/issues/{owner}/{repo}/scene-options": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Repo scene filter options (full, deduped)",
+        "description": "Full, deduplicated scene options for the issue-list scene filter (Issue #6843). The value domain is aggregated from the repo's scene copies across its repo-key candidates (cross-provider aliases), deduplicated by scene id, and never paginated or truncated — deriving options from a paged issue window would hide every scene whose issues fall outside the current page. Optional `q` filters by display name / name / description (case-insensitive substring). Returns {scene_options:[{id,name,scene_name}], total}.",
+        "operationId": "issues_scene_options",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/issues/{owner}/{repo}/{number}": {
       "get": {
         "tags": [
@@ -24248,6 +24321,68 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/runtime/admin/machine-health/{runtime_id}/recalc": {
+      "post": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Recalculate runtime health score",
+        "description": "Issue #7470 explicit recovery entry: force-recomputes the runtime health score from current heartbeat/probe state so a stuck zero-score engine recovers once its heartbeat is back; degraded (transient probe failure / concurrent occupancy) keeps the previous score. Read-only against task history, does not write the health-reset pardon point.",
+        "operationId": "runtime_machine_health_recalc",
+        "parameters": [
+          {
+            "name": "runtime_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -39322,6 +39457,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           }
         },
         "type": "object",
@@ -39632,6 +39833,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           },
           "engine_uids": {
             "items": {
@@ -44217,245 +44484,9 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1rc1",
-    "added": [
-      "/api/a2a/base-sha/resolve",
-      "/api/auth/beta-apply/verified-identities",
-      "/api/chat/file/{conv_id}/{filename}",
-      "/api/devbox/credentials",
-      "/api/devbox/credentials/install-status",
-      "/api/devbox/credentials/status",
-      "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
-      "/api/git-repo/{owner}/{repo}/review-materials",
-      "/api/issues/{issue_id}/qa-conclusion",
-      "/api/issues/{issue_id}/reactivate",
-      "/api/issues/{issue_id}/workspace/rebuild",
-      "/api/issues/{issue_id}/workspace/repush",
-      "/api/issues/{issue_id}/workspace/reset",
-      "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
-      "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
-      "/api/obs/plugin-calls",
-      "/api/obs/plugin-calls/summary",
-      "/api/obs/plugin-coverage",
-      "/api/obs/queue-triage",
-      "/api/obs/sandbox-resource",
-      "/api/obs/sandbox-setup",
-      "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
-      "/api/orgs/{org_id}/provision/upgrade",
-      "/api/plugin-market/convert",
-      "/api/plugins/install-requests",
-      "/api/plugins/{name}/status",
-      "/api/repos/favorite",
-      "/api/repos/{owner}/{repo_name}/host-request",
-      "/api/repos/{owner}/{repo_name}/host-user",
-      "/api/repos/{owner}/{repo_name}/rehost",
-      "/api/repos/{owner}/{repo}/host-failure",
-      "/api/repos/{owner}/{repo}/issue-closed-autoclose",
-      "/api/repos/{owner}/{repo}/sre-merge-exempt",
-      "/api/runtime/credentials/{cid}/worker-instances",
-      "/api/runtime/pr-review-anchor",
-      "/api/runtime/runtimes/{runtime_id}/broadcast",
-      "/api/runtime/sandbox-lifecycle-events",
-      "/api/scenes/market/wishes",
-      "/api/scenes/market/{market_id}/comments",
-      "/api/scenes/market/{market_id}/practices",
-      "/api/scenes/market/{market_id}/reaction",
-      "/api/scenes/plugins/{agent_type}",
-      "/api/scenes/skill-scope-repair",
-      "/api/scenes/{scene_id}/custom-env/detect",
-      "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}",
-      "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
-      "/api/settings/agent-runtimes/{rid}/desired-plugins",
-      "/api/settings/llm-credentials/{cred_id}/toggle",
-      "/api/settings/runtime-credentials/{cid}/max-concurrent",
-      "/api/settings/runtime-credentials/{cid}/repos",
-      "/api/skills/by-id/{skill_id}/copy-to-repo",
-      "/api/tasks/commit-binding",
-      "/api/tasks/preflight",
-      "/api/track/collect",
-      "/api/track/device-token",
-      "/api/version-gate"
-    ],
-    "removed": [],
-    "deprecated": [
-      "/api/dashboard/efficiency"
-    ],
-    "baseline_available": true,
-    "breaking": [
-      {
-        "operationId": "gitrepo_issues_update",
-        "field": "labels",
-        "was": "str | list[str]（字符串逗号串透传）",
-        "now": "list[str] only（非数组 422）",
-        "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
-        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]",
-        "since": "2.3.1a1",
-        "pr": "#2561"
-      },
-      {
-        "operationId": "gitrepo_issues_comments_list",
-        "response": "顶层结构",
-        "was": "顶层数组（上游单页 20 条静默截断）",
-        "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
-        "reason": "#4092 静默截断与不可定位",
-        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡",
-        "since": "2.3.1a1",
-        "pr": "#2561"
-      },
-      {
-        "operationId": "gitrepo_contents_root",
-        "status": "错误 ref 行为",
-        "was": "200 + []（与空目录不可区分）",
-        "now": "404 + error_code=ref_not_found（回带 ref/path）",
-        "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
-        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref",
-        "since": "2.3.1a1",
-        "pr": "#2561"
-      },
-      {
-        "operationId": "gitrepo_pulls_comments_list",
-        "field": "order 默认值",
-        "was": "上游升序首页（最新评论在末页，列表最后一条=最新）",
-        "now": "默认按时间倒序回读最新一页（order=asc 显式保留旧行为）",
-        "reason": "#3608 create 假成功回验——默认读回最新评论，旧调用方显式 order=asc 完全兼容",
-        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）",
-        "since": "2.3.1a1",
-        "pr": "#2561"
-      },
-      {
-        "operationId": "skills_detail",
-        "field": "鉴权依赖",
-        "was": "get_current_user_or_api_key_or_admin + 管理台限官方技能守卫在 detail 局部（Issue #3855）",
-        "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
-        "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
-        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）",
-        "since": "2.3.1a1",
-        "pr": "#2561"
-      },
-      {
-        "operationId": "feedback_mine",
-        "field": "page 分页基数",
-        "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
-        "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
-        "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
-        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变",
-        "since": "2.3.1a1",
-        "pr": "#2561"
-      },
-      {
-        "operationId": "gitrepo_pulls_files",
-        "response": "顶层结构",
-        "was": "GitCode/GitHub 返回顶层数组；GitLab /changes 由服务端就地解包",
-        "now": "恒为信封 {files, _pagination:{page,per_page,changed_files}}（_pagination 无上游来源，由本服务产生）",
-        "reason": "#6022 变更统计需与 files 端口径一致；形态分叉导致 GitLab 形态静默取空、大 PR 重复翻页（#6031）",
-        "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
-        "since": "2.3.1b1",
-        "pr": "#3070"
-      },
-      {
-        "operationId": "issues_list",
-        "field": "number",
-        "was": "int（VCS Issue 编号，合成卡为 null）",
-        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
-        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
-        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
-        "since": "2.3.1rc1",
-        "pr": "#3624"
-      },
-      {
-        "operationId": "issues_mine",
-        "field": "number",
-        "was": "int（VCS Issue 编号，合成卡为 null）",
-        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
-        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
-        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
-        "since": "2.3.1rc1",
-        "pr": "#3624"
-      },
-      {
-        "operationId": "repos_member",
-        "field": "is_hosted",
-        "was": "webhook 已建即 true（webhook-only 半截态也算已托管）",
-        "now": "推送凭据完整才 true（webhook-only 半截态 => false，并由 host_status/credential_missing 表达）",
-        "reason": "#6425 半截托管需与可用推送凭据区分：界面显示已托管但无补绑入口不可接受",
-        "migration": "依赖 is_hosted 判断能否推送的调用方改看 host_status/credential_missing；只需 webhook 态的场景显式记录 webhook 标志",
-        "since": "2.3.1rc1",
-        "pr": "#3572"
-      },
-      {
-        "operationId": "repos_host",
-        "status": "200 语义",
-        "was": "HTTP 200 = 已托管（webhook 建成功即视为成功）",
-        "now": "HTTP 200 也可能 hosted=false + host_status=credential_missing（webhook 建成但缺推送凭据）",
-        "reason": "#6425 半截态需要显式可判定，避免 200 被当作完全成功",
-        "migration": "判断托管成功改看 is_hosted/host_status，不要仅凭 HTTP 200",
-        "since": "2.3.1rc1",
-        "pr": "#3572"
-      },
-      {
-        "operationId": "issues_awaiting-input",
-        "field": "non-transitionable state response",
-        "was": "非可迁移状态（completed/cancelled/failed）的失败行为未标准化——调用方无法区分终态与中间态",
-        "now": "409 ok:false + reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等，须先 reactivate）；detail 回带 current_status，无副作用（状态不变、不写会话、不发卡片）",
-        "reason": "#6583 派发链路闭环——awaiting-input 对终态/非可迁移态的失败须可区分，否则 agent 反复重试终态 issue 产生无效事件",
-        "migration": "调用方遇 409 检查 reason：terminal_status → 停止重试（issue 已完结）；not_transitionable → 先调 reactivate 再重试",
-        "since": "2.3.1rc1",
-        "pr": "#3671"
-      },
-      {
-        "operationId": "gitrepo_issues_comments_create",
-        "field": "评论持久化校验",
-        "was": "上游返回 2xx 即视为评论创建成功，不验证评论是否真正落库",
-        "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
-        "reason": "#6584 上游 2xx 但评论未落库的静默成功——agent 误判评论已发送，后续操作基于错误前提",
-        "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试；不可将 502 视为上游临时故障忽略",
-        "since": "2.3.1rc1",
-        "pr": "#3671"
-      },
-      {
-        "operationId": "gitrepo_pulls_comments_create",
-        "field": "405 回退语义",
-        "was": "405 (PR merged) 回退到同号 Issue 评论端点，PR 号当 Issue 号用",
-        "now": "405 回退先解析唯一关联 Issue（结构信号并集 + title #N，排除自号），无关联/歧义返回 422 + error_code=pr_comment_no_linked_issue；PR 详情拉取失败无法解析关联 Issue 时返回 422 + error_code=pr_comment_linked_issue_unresolved",
-        "reason": "#6615 PR 与 Issue 号段独立，同号回退可能写到无关 Issue——fail-closed",
-        "migration": "调用方遇 422 pr_comment_no_linked_issue → PR 无可回退的关联 Issue，须直接到 Issue 评论；遇 422 pr_comment_linked_issue_unresolved → PR 详情拉取失败，可稍后重试或直接到 Issue 评论",
-        "since": "2.3.1rc1",
-        "pr": "#3671"
-      },
-      {
-        "operationId": "gitrepo_pulls_comments_create",
-        "field": "评论持久化校验",
-        "was": "上游 2xx 即视为评论创建成功，不验证评论是否真正落库",
-        "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
-        "reason": "#3608/#6584 上游 2xx 但评论未落库的静默成功——agent 误判评论已发送",
-        "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试",
-        "since": "2.3.1rc1",
-        "pr": "#3671"
-      },
-      {
-        "operationId": "a2a_handoff",
-        "field": "状态门拒绝返回与 skipped 枚举",
-        "was": "issue_closed 走 rc=1 文本错误、task_cancelled 走 JSON skipped，两种口径并存；skipped 未登记取值原样透传",
-        "now": "issue_closed / task_cancelled / issue_closed_prematurely 统一为 HTTP 200 + {ok:false,skipped:<reason>}；skipped 收敛为封闭枚举（src/kernel/a2a_skip_contract.py + 契约 skipped.enum），未登记取值按失败信封收口（HTTP 500 + handoff_result=failed + retryable=true，原始值转存 detail.skipped_raw）",
-        "reason": "#6871 状态门拒绝是幂等的「无需派发」结论，不是故障；调用方须能按 skipped 归类，未知取值不得冒充跳过静默丢单",
-        "migration": "调用方按 skipped 枚举归类「无需派发/排队」，不再对 issue_closed 文本或退出码判失败；日志中的 Error: a2a handoff failed: issue_closed 不再产生",
-        "since": "2.3.1rc1",
-        "pr": "#3837"
-      },
-      {
-        "operationId": "gitrepo_pulls_comments_create",
-        "field": "allow_merged_fallback default",
-        "was": "PR 合入/关闭后上游 405 → 自动回退到唯一关联 Issue 评论流，返回 200 + comment_target.used=true（无顶层 degraded）；无 allow_merged_fallback 开关",
-        "now": "默认回退不变（405 → 自动回退关联 Issue，200 + comment_target.used=true），并在该 200 响应新增顶层 degraded=true / degraded_reason=pr_merged_405；另新增 allow_merged_fallback=false opt-in：显式 fail-closed 返回 422 + error_code=pr_comment_channel_closed",
-        "reason": "#7056 A14: 恢复旧语义为默认保持兼容；422 fail-closed 改为显式 opt-in（allow_merged_fallback=false），CLI 不可达问题消除",
-        "migration": "无需迁移——默认仍自动回退 200（顶层 degraded/degraded_reason 为增量字段）；需要 fail-closed 的调用方显式传 allow_merged_fallback=false",
-        "since": "2.3.1rc1",
-        "pr": "#7056"
-      }
-    ],
-    "breaking_version": "2.3.1rc1"
+    "error": "baseline snapshot unreadable: Expecting property name enclosed in double quotes: line 44694 column 1 (char 1221008)"
   },
-  "x-endpoint-count": 465,
+  "x-endpoint-count": 469,
   "x-groups": [
     "a2a",
     "agents",
@@ -44496,8 +44527,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "afee09cd3b",
-  "x-generated-at": "2026-12-21T07:00:00+00:00",
-  "change_reason": "Issue #6734 add worker max-concurrent credential endpoint; Issue #6859 document PUT review anchor auth (qa/sre, 403); Issue #6905 restrict reactivate to worker session and unify 409 reason mapping",
-  "updated_at": "2026-12-21T07:00:00+00:00"
+  "x-source-commit": "8bd82e6e2b",
+  "x-generated-at": "2026-12-21T09:06:07.541943+00:00",
+  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints",
+  "updated_at": "2026-12-21T09:06:26.362864+00:00"
 }
