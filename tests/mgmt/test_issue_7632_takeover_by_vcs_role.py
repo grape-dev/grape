@@ -192,3 +192,27 @@ def test_platform_admin_flag_still_bypasses(monkeypatch):
                         lambda *a, **k: pytest.fail("admin 不应触发归属探测"))
     assert R._require_repo_bot_token_owner(
         {"id": "1", "is_platform_admin": True}, "gitcode:o/r", "配置") is None
+
+
+def test_registered_org_rows_block_the_vcs_tier(monkeypatch):
+    """①②已登记归属（org_id / org_repo_key）但调用者不是该组织 owner/admin：
+    直接拒绝，**不触发上游探测**——否则该仓 VCS maintainer 会绕过组织边界放行，
+    与「跨组织不放宽」相反（#7661 验收第 4 条）。"""
+    audit: list = []
+    R, calls = _patch_override(monkeypatch, row_org="org-a", role="member",
+                               perm={"is_maintainer": True, "role": "admin"},
+                               audit=audit)
+    assert R._repo_takeover_override(USER, REPO_KEY) is False
+    assert calls["login"] == 0 and calls["perm"] == 0
+    assert audit == []
+
+
+def test_org_repo_key_row_alone_also_blocks(monkeypatch):
+    """只有 organization.org_repo_key（托管行 org_id 为空）同样算「已登记归属」。"""
+    audit: list = []
+    R, calls = _patch_override(monkeypatch, row_org="", org_ids=["org-b"],
+                               role="member",
+                               perm={"is_maintainer": True, "role": "admin"},
+                               audit=audit)
+    assert R._repo_takeover_override(USER, REPO_KEY) is False
+    assert calls["perm"] == 0

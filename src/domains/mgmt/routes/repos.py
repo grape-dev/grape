@@ -2138,9 +2138,14 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
             if get_member_role(uid, _oid) in ("owner", "admin"):
                 _audit_repo_takeover(repo_key, row, uid, tier="org_admin")
                 return True
+        # ①②**已登记归属**但调用者不是该组织 owner/admin → 直接 403，不退回上游探测。
+        # （#7661 验收第 4 条：有登记归属的仓走原判定、不触发 VCS 探测。否则「org_id=某组织 +
+        # 调用者是该仓 VCS maintainer」会绕过组织边界放行，与「跨组织不放宽」相反。）
+        if cands:
+            return False
         if not allow_vcs_tier:
             return False
-        # ①②都没有记录（VCS 组织命名空间下的仓在平台里没有 organization 行，
+        # ①②都没有任何记录（VCS 组织命名空间下的仓在平台里没有 organization 行，
         # 这是 Issue #7632 的常态而不是例外）：退回 VCS 事实判定。
         _probe = _probe_vcs_maintainer(
             user, *_parse_repo_key_for_probe(repo_key))
@@ -4026,9 +4031,15 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                           "retryable": True,
                           "retry_after": _upstream_retry_after(_fe)}
         else:
+            # P2-2 复审：缺 hooks 管理权限（403）等确定性失败要给**可操作**文案
+            # （与 host_repo 的 _HOST_FAILURE 文案同源），不能一律回「请稍后重试修复」——
+            # 用户重试一百次也还是 403。
+            _qe_text = (_HOST_ERROR_TEXT.get(_qe_code)
+                        if _qe_code in _HOST_PERMISSION_CODES
+                        else "查询现有 webhook 失败，未重复创建：请稍后重试修复")
             _qe_result = {"status": "error", "host_status": "webhook_missing",
                           "missing": ["webhook"], "step": "query_webhook",
-                          "message": "查询现有 webhook 失败，未重复创建：请稍后重试修复"}
+                          "message": _qe_text}
         # 落库口径（复审 Informational-2）：诊断文案按分类渲染（限流带真实分钟数），
         # 返回体在非限流分支仍用通用「查询失败，未重复创建」提示。
         _mark("webhook_missing", "query_webhook", _host_error_text_for(_qe_code, _fe))

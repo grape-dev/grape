@@ -288,6 +288,23 @@ def _reconcile_reason(reason: str) -> str:
     return f"；失败原因: {_reason}" if _reason else ""
 
 
+def _audit_reconcile_outcome(action: str, rk: str, provider: str = "",
+                             hook_id: int = 0, reason: str = "") -> None:
+    """对账结论审计（P2-1 复审：unknown / skipped_no_token 此前没有任何留痕）。
+
+    只有 ``reused`` / ``missing`` 会改库，但「没能判定」同样要能复盘：事故复盘时
+    要区分「上游确认无」和「压根没查成」——两者对凭据去留的结论完全相反。
+    """
+    try:
+        _audit_webhook_event("webhook.failure_reconcile", {
+            "repo_key": rk, "provider": provider, "action": action,
+            "webhook_id": int(hook_id or 0),
+            "reason": str(reason or "")[:_ERR_TEXT_MAX],
+        })
+    except Exception as _e:  # noqa: BLE001 - 审计失败不改对账结论
+        log.warning(f"webhook reconcile audit failed ({rk}/{action}): {_e}")
+
+
 def _apply_reconcile_missing(rk: str, owner: str, repo: str, provider: str,
                              reason: str) -> None:
     """确认无：只清 hook id，密钥保留为可恢复副本（CS1-01 拆出的落库/审计分支）。"""
@@ -368,6 +385,7 @@ def reconcile_after_host_failure(repo_key: str, *, token: str = "", owner: str =
     rk = to_repo_key(repo_key) or str(repo_key or "")
     _skip = {"repo_key": rk, "action": "skipped_no_token", "webhook_id": 0}
     if not rk or not token:
+        _audit_reconcile_outcome("skipped_no_token", rk, reason="no_token_or_repo_key")
         return _skip
     _prov, _rk_owner, _rk_repo = parse_repo_key(rk)
     owner = owner or _rk_owner
@@ -383,6 +401,8 @@ def reconcile_after_host_failure(repo_key: str, *, token: str = "", owner: str =
         _target = None
     if not _target:
         _release_reconcile_slot(rk, now)
+        _audit_reconcile_outcome("skipped_no_token", rk, _prov,
+                                 reason="reconcile_target_unresolved")
         return _skip
     _cfg, _find_fn, _url = _target
     try:
@@ -390,6 +410,7 @@ def reconcile_after_host_failure(repo_key: str, *, token: str = "", owner: str =
     except Exception as e:  # noqa: BLE001 - 查询失败≠不存在：不猜、不清、不改状态
         log.warning(f"webhook failure reconcile: query failed ({rk}): {e}")
         _record_outcome(_prov, "reconcile_unknown")
+        _audit_reconcile_outcome("unknown", rk, _prov, reason=str(e))
         if cool_unknown:
             # Issue #7632 复审：unknown 也要进冷却窗口，否则人工连点每次都会再打上游
             # （事故现场 8 分钟连点 15 次）。多令牌重试由 _reconcile_after_failed_build
@@ -415,6 +436,7 @@ def reconcile_after_host_failure(repo_key: str, *, token: str = "", owner: str =
         return {"repo_key": rk, "action": "reused", "webhook_id": _hook_id}
     except Exception as e:  # noqa: BLE001 - 对账落库失败不影响调用方的失败响应
         log.warning(f"webhook failure reconcile: apply failed ({rk}): {e}")
+        _audit_reconcile_outcome("unknown", rk, _prov, reason=f"apply_failed: {e}")
         _release_reconcile_slot(rk, now)
         return {"repo_key": rk, "action": "unknown", "webhook_id": 0}
 
