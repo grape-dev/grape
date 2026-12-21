@@ -15,6 +15,8 @@ maintainer/admin/owner（与解除托管、接管修复共用 ``_probe_vcs_maint
 """
 from __future__ import annotations
 
+from src.domains.mgmt.user import repo_ownership as O
+
 import pytest
 from fastapi import HTTPException
 
@@ -187,9 +189,9 @@ def test_pat_only_user_can_be_judged(monkeypatch):
     R, _ = _patch_override(monkeypatch,
                            perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     monkeypatch.setattr(
-        R, "with_oauth_token",
+        O, "with_oauth_token",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no oauth")))
-    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "pat-tok")
+    monkeypatch.setattr(O, "get_user_token_for", lambda *a, **k: "pat-tok")
     from src.domains.mgmt.user import repo_manager as RM
 
     used = []

@@ -11,6 +11,8 @@ hooks 所以修不了」+「同仓其他管理员点托管/修复被当外人挡
 """
 from __future__ import annotations
 
+from src.domains.mgmt.user import repo_ownership as O
+
 import pytest
 
 
@@ -45,7 +47,7 @@ def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
             raise probe_exc
         return fn("tok")
 
-    monkeypatch.setattr(R, "with_oauth_token", _with_token)
+    monkeypatch.setattr(O, "with_oauth_token", _with_token)
 
     def _login(provider, token):
         calls["login"] += 1
@@ -60,7 +62,7 @@ def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
     monkeypatch.setattr(RM, "vcs_user_login", _login)
     monkeypatch.setattr(RM, "vcs_user_permission", _perm)
     if audit is not None:
-        monkeypatch.setattr(R, "log_audit", lambda *a, **k: audit.append((a, k)))
+        monkeypatch.setattr(O, "log_audit", lambda *a, **k: audit.append((a, k)))
     return R, calls
 
 
