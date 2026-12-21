@@ -23,6 +23,8 @@ import time
 
 import pytest
 
+from nginx_map import gateway_prefixes, map_block, map_value
+
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 TEMPLATES = [
@@ -94,26 +96,9 @@ def _read(rel):
         return f.read()
 
 
-def _map_block(conf, header):
-    """按花括号配平截取 `map ... { }` 块（-1 表示该模板没有这个 map）。"""
-    i = conf.find(header)
-    if i < 0:
-        return None
-    j = conf.index("{", i)
-    depth = 0
-    for k in range(j, len(conf)):
-        if conf[k] == "{":
-            depth += 1
-        elif conf[k] == "}":
-            depth -= 1
-            if depth == 0:
-                return conf[i:k + 1]
-    raise AssertionError(f"unbalanced map block: {header}")
-
-
 def _map_patterns(conf, header):
     """取出 map 块里的正则键（`"~*<pattern>" 1;`），转成可求值的 Python 正则。"""
-    block = _map_block(conf, header)
+    block = map_block(conf, header)
     assert block is not None, f"缺少 map 块：{header}"
     out = []
     for line in block.splitlines():
@@ -131,58 +116,6 @@ def _hits(conf, sample):
             if rx.search(sample):
                 return True
     return False
-
-
-def _unquote(token):
-    if len(token) >= 2 and token[0] == token[-1] == '"':
-        return token[1:-1]
-    return token
-
-
-def _map_entries(conf, header):
-    """把 map 块解析成 (kind, key, value)，保持书写顺序（nginx 首条命中生效）。
-
-    kind：`regex`（`~` 区分大小写、`~*` 不区分，key 为预编译正则）/
-    `literal`（精确串键，key 为串本身）/ `default`（兜底键，key 为 None）。
-    """
-    block = _map_block(conf, header)
-    assert block is not None, f"缺少 map 块：{header}"
-    out = []
-    for line in block.splitlines():
-        line = line.split("#", 1)[0].strip()
-        m = re.match(r'^(?P<key>"[^"]*"|\S+)\s+(?P<value>.+?);$', line)
-        if not m:
-            continue
-        key, value = _unquote(m.group("key")), _unquote(m.group("value").strip())
-        if key == "default":
-            out.append(("default", None, value))
-        elif key.startswith("~*"):
-            out.append(("regex", re.compile(key[2:], re.I), value))
-        elif key.startswith("~"):
-            out.append(("regex", re.compile(key[1:]), value))
-        else:
-            out.append(("literal", key, value))
-    assert out, f"map 块里没有任何键：{header}"
-    return out
-
-
-def _map_value(conf, header, sample):
-    """按 nginx map 语义求值：键按书写顺序取首个命中，`default` 兜底。"""
-    entries = _map_entries(conf, header)
-    defaults = [v for kind, _, v in entries if kind == "default"]
-    assert defaults, f"{header} 缺 default 键：未命中的请求拿不到值"
-    for kind, key, value in entries:
-        if kind == "regex" and key.search(sample):
-            return value
-        if kind == "literal" and key == sample:
-            return value
-    return defaults[0]
-
-
-def _gateway_prefixes(conf):
-    """conf 里挂限速豁免的 LLM 网关前缀 location（精确前缀 location，非正则 location）。"""
-    return sorted({m.group(1) for m in re.finditer(r'^\s*location\s+(/[^\s{]*)\s*\{', conf, re.M)
-                   if m.group(1).startswith("/llm-gw")})
 
 
 def _alloy_blocks(conf, header):
@@ -246,16 +179,16 @@ class TestTemplateContract:
         if exempt_map + " {" in conf:
             # 豁免规则按 map 语义求值（书写顺序首条命中 + default 兜底）：改模式的写法
             # 或对齐空格不该让契约失效，能失效的只有「网关前缀不再拿到空 key」本身。
-            prefixes = _gateway_prefixes(conf)
+            prefixes = gateway_prefixes(conf)
             assert prefixes, "map 键形态的模板必须有 LLM 网关前缀 location"
             for prefix in prefixes:
                 for uri in (prefix, prefix + "chat/completions"):
-                    assert _map_value(conf, exempt_map, uri) == "", \
+                    assert map_value(conf, exempt_map, uri) == "", \
                         f"{uri} 由 location {prefix} 转发却没拿到空 key——流式转发面会进 per-IP 限速"
                 # 豁免外沿：相邻前缀（/llm-gw-x/、/llm-gw-r-x/）不是网关转发面，必须仍限速
-                assert _map_value(conf, exempt_map, prefix.rstrip("/") + "-x/") == \
+                assert map_value(conf, exempt_map, prefix.rstrip("/") + "-x/") == \
                     "$binary_remote_addr", f"{prefix} 的豁免不得波及相邻前缀"
-            assert _map_value(conf, exempt_map, "/api/health") == "$binary_remote_addr", \
+            assert map_value(conf, exempt_map, "/api/health") == "$binary_remote_addr", \
                 "map 键形态默认须回落直键（否则全站限速被豁免）"
         # 超限对外可见、可重试；日志别占 warn 通道（事故里 warn 已被探测刷满）
         assert "limit_req_status 429;" in conf
@@ -286,12 +219,12 @@ class TestTemplateContract:
 def test_all_templates_share_same_scanner_maps():
     """四份形态必须同一套特征：漏改一份 = 该部署形态裸奔。"""
     ref = _read(TEMPLATES[0])
-    ref_path = _map_block(ref, "map $uri $grape_scan_path")
-    ref_raw = _map_block(ref, "map $request_uri $grape_scan_raw")
+    ref_path = map_block(ref, "map $uri $grape_scan_path")
+    ref_raw = map_block(ref, "map $request_uri $grape_scan_raw")
     for rel in TEMPLATES[1:]:
         conf = _read(rel)
-        assert _map_block(conf, "map $uri $grape_scan_path") == ref_path, rel
-        assert _map_block(conf, "map $request_uri $grape_scan_raw") == ref_raw, rel
+        assert map_block(conf, "map $uri $grape_scan_path") == ref_path, rel
+        assert map_block(conf, "map $request_uri $grape_scan_raw") == ref_raw, rel
 
 
 @pytest.mark.parametrize("rel", TEMPLATES)
@@ -315,7 +248,7 @@ def test_nul_byte_is_rejected_by_nginx_itself():
     conf = _read(TEMPLATES[1])
     # %00 仍留在原始串 map 里做纵深防御（配置回退/非标准解析时生效）；
     # 现在只匹配 path 段（^[^?]*），query 里的 %00 不误拦。
-    assert '"~*^[^?]*%00" 1;' in _map_block(conf, "map $request_uri $grape_scan_raw")
+    assert '"~*^[^?]*%00" 1;' in map_block(conf, "map $request_uri $grape_scan_raw")
 
 
 # --------------------------------------------------------------------------- 真实 nginx
