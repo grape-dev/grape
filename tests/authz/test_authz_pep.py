@@ -50,3 +50,30 @@ def test_unavailable_fails_closed(monkeypatch):
     with pytest.raises(authz_pep.AuthzUnavailable):
         authz_pep.authorize(subject="grape:9", capability="repo.code.read",
                             scope="org:acme/repo:A")
+
+
+def test_non_mgmt_process_uses_gsb_authz_check(monkeypatch):
+    """A11：event/worker 进程不得本地 import facade，必须走 mgmt GSB 内部接口。"""
+    from src.kernel.gsb import provider
+    from src.kernel.gsb.client import GsbClient
+
+    monkeypatch.setattr(provider, "caller_domain", lambda: "runtime")
+    calls = []
+
+    class _FakeGsb:
+        def __init__(self, service_name, caller_name=""):
+            calls.append(("init", service_name))
+
+        def post(self, path, json_data=None, *, idempotent=None):
+            calls.append(("post", path, json_data, idempotent))
+            return {"allow": True, "reason": "OK", "matched": "test"}
+
+    monkeypatch.setattr("src.kernel.gsb.client.GsbClient", _FakeGsb)
+    res = authz_pep.check(subject="key:k1", capability="repo.issue.read",
+                          scope="org:acme/repo:web", credential={"kind": "key"})
+    assert res["allow"] is True
+    assert calls[0] == ("init", "mgmt")
+    assert calls[1][0:2] == ("post", "/internal/authz/check")
+    assert calls[1][2]["subject"] == "key:k1"
+    assert calls[1][2]["capability"] == "repo.issue.read"
+    assert calls[1][3] is True

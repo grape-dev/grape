@@ -135,6 +135,11 @@ class MgmtServiceLocal(MgmtService):
     """同实例模式：直接查 grape_mgmt schema（SQLite 用 mgmt_ 前缀）。"""
 
     @property
+
+    def authz_check(self, payload: dict) -> dict:
+        from src.domains.authz import facade
+        return facade.check(payload)
+
     def _own_dsn(self) -> bool:
         return db_registry.uses_own_dsn(_DOMAIN)
 

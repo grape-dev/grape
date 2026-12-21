@@ -1,8 +1,8 @@
-"""PEP 侧判定客户端：进程内调用 auth PDP。
+"""PEP 侧判定客户端。
 
-auth 已内嵌 mgmt，不再有独立 authz 进程或 HTTP 判定。
-PEP 只问一次 `facade.check`；判定不可用 → AuthzUnavailable → 503，不降级放行。
-off / shadow / enforce 三档保持不变；shadow 只记日志，enforce 真拦。
+authz 数据只归 mgmt 进程：mgmt 本地调用 facade.check；event/worker/insight
+通过 GSB 调 mgmt `/internal/authz/check`，不得直接初始化 authz DB。
+判定不可用 → AuthzUnavailable → 503，不降级放行。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import os
 from src.kernel.config import log
 
 MODES = ("off", "shadow", "enforce")
+_GSB_CLIENT = None
 
 
 class AuthzUnavailable(RuntimeError):
@@ -27,15 +28,26 @@ def check(*, subject: str, capability: str, scope: str,
           actor: str | None = None, credential: dict | None = None,
           task_id: str | None = None) -> dict:
     """单次判定；返回 {allow, reason, matched}。"""
-    from src.domains.authz import facade
-
     payload = {
         "subject": subject, "capability": capability, "scope": scope,
         "actor": actor, "credential": credential or {"kind": "jwt", "tier": "write"},
         "task_id": task_id,
     }
     try:
-        return facade.check(payload)
+        from src.kernel.gsb.provider import caller_domain
+        domain = caller_domain()
+    except Exception:
+        domain = None
+    try:
+        if domain in (None, "mgmt"):
+            from src.domains.authz import facade
+            return facade.check(payload)
+        # 2.2 / A11：runtime/insight 只能走 GSB，不在本进程访问 authz DB。
+        global _GSB_CLIENT
+        if _GSB_CLIENT is None:
+            from src.kernel.gsb.client import GsbClient
+            _GSB_CLIENT = GsbClient("mgmt", caller_name=os.environ.get("GRAPE_SERVICE_NAME", "authz-pep"))
+        return _GSB_CLIENT.post("/internal/authz/check", json_data=payload, idempotent=True)
     except AuthzUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 —— 判定链路异常一律按不可用处理

@@ -38,6 +38,9 @@ class MgmtServiceRemote(MgmtService):
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         return self.client.get(f"/internal/repos/{repo_key}/webhook-config")
 
+    def authz_check(self, payload: dict) -> dict:
+        return self.client.post("/internal/authz/check", json_data=payload)
+
     def get_agent_session(self, repo_key: str, agent_type: str) -> dict:
         return self.client.get(f"/internal/sessions/{repo_key}/{agent_type}")
 

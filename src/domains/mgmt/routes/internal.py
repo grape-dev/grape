@@ -36,6 +36,12 @@ xwrite_router = APIRouter(prefix="/internal", tags=["internal-mgmt-xwrite"],
 
 # ---------- 只读白名单 ----------
 
+@readonly_router.post("/authz/check", operation_id="mgmt_authz_check")
+async def authz_check(body: dict) -> dict:
+    """A11：非 mgmt 进程经 GSB 调用的授权判定入口（本进程内 facade）。"""
+    return _get_local("mgmt").authz_check(body or {})
+
+
 @readonly_router.get("/repos/{repo_key:path}/webhook-config",
                      operation_id="mgmt_repo_webhook_config")
 async def get_repo_webhook_config(repo_key: str) -> dict:
