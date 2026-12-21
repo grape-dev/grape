@@ -116,10 +116,15 @@ def test_active_task_probe_fails_closed_on_missing_schema(monkeypatch):
 
 def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
     from src.domains.runtime.engine.skill_materialize import (
+        SKILL_DETAIL_FILE,
         skill_fallback_notice_text,
         skill_recovery_hint_text,
     )
     from src.domains.runtime.agents.materializer.skill import SkillMaterializer
+
+    # 指引把 detail 输出写到哪里，恢复脚本就必须从哪里读；不配对时脚本
+    # 在解压阶段才失败，所以在这里断言两者的落盘路径一致。
+    reads_detail = f"json.load(open({SKILL_DETAIL_FILE!r}))"
 
     fallback = skill_fallback_notice_text("grape-skill-pr-merge", "obs down",
                                           "obs_url", str(tmp_path))
@@ -127,6 +132,8 @@ def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
     assert "skill name" in fallback
     assert "zip_url" in fallback
     assert "grape skills detail --skill_id grape-skill-pr-merge" in fallback
+    assert f"--json-out > {SKILL_DETAIL_FILE}\n" in fallback
+    assert reads_detail in fallback
     assert "zipfile.ZipFile" in fallback and "extractall" in fallback
     assert "external_attr" in fallback and "chmod" in fallback
     assert f"skills_root = {str(tmp_path)!r}" in fallback
@@ -136,9 +143,13 @@ def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
 
     hint = skill_recovery_hint_text("grape-skill-pr-merge", str(tmp_path))
     assert "zip_url" in hint and "manifest" in hint and "`content`" in hint
+    assert f"--json-out > {SKILL_DETAIL_FILE}" in hint
+    assert reads_detail in hint
     assert "external_attr" in hint and "chmod" in hint
     assert f"skills_root = {str(tmp_path)!r}" in hint
     notice = SkillMaterializer._degrade_notice(
         str(tmp_path), "obs down", ["grape-skill-pr-merge"], set(), set(),
         skill_name="grape-skill-pr-merge")
     assert "zip_url" in notice and "manifest" in notice and "`content`" in notice
+    assert f"--json-out > {SKILL_DETAIL_FILE}" in notice
+    assert reads_detail in notice

@@ -323,6 +323,10 @@ SKILL_DETAIL_CONTRACT_TEXT = (
     "(the archive has a top-level `<skill>/` directory)."
 )
 
+# 恢复脚本从这里读 `zip_url`：指引必须把 detail 输出重定向到同一路径，
+# 否则脚本找不到文件。
+SKILL_DETAIL_FILE = "/tmp/skill-detail.json"
+
 
 def _skill_recovery_target(skill_name: str, skill_dir: str) -> tuple[str, str]:
     """返回 (skills_root, 技能目录)：只用任务注入根，不以环境变量或 '.' 兜底。"""
@@ -339,7 +343,7 @@ def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "") -> str:
     return (
         "python3 - <<'PY'\n"
         "import io, json, os, urllib.request, zipfile\n"
-        "d = json.load(open('/tmp/skill-detail.json'))\n"
+        f"d = json.load(open({SKILL_DETAIL_FILE!r}))\n"
         f"skills_root = {root!r}\n"
         "data = urllib.request.urlopen(d['zip_url']).read()\n"
         "with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
@@ -370,7 +374,7 @@ def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
         "   directly to `--skill_id`, which resolves non-numeric names):\n\n"
         f"    grape skills search --q {q_name} --json-out      # -> skill_id\n\n"
         "2. Fetch the detail response (SKILL.md `content`, `files` manifest, `zip_url`):\n\n"
-        f"    grape skills detail --skill_id {detail_arg} --json-out > /tmp/skill-detail.json\n\n"
+        f"    grape skills detail --skill_id {detail_arg} --json-out > {SKILL_DETAIL_FILE}\n\n"
         f"3. Download the `zip_url` archive and extract it into the task-injected skills\n"
         f"   root `{root}` (restores `{dst}`; archive root is `{name}/`), preserving\n"
         "   Unix permission bits:\n\n"
@@ -389,8 +393,10 @@ def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
     script = _skill_zip_extract_script(skill_name, skill_dir)
     return (
         f"{SKILL_DETAIL_CONTRACT_TEXT} Steps: `grape skills search --q {q_name} "
-        f"--json-out` -> `grape skills detail --skill_id {detail_arg} --json-out` "
-        f"(a skill name also works; SKILL.md is in `content`) -> extract the "
+        f"--json-out` -> `grape skills detail --skill_id {detail_arg} --json-out "
+        f"> {SKILL_DETAIL_FILE}` "
+        f"(a skill name also works; SKILL.md is in `content`; the extractor below "
+        f"reads this file) -> extract the "
         f"`zip_url` archive into `{root}` to restore `{dst}` with Unix permission "
         f"bits preserved:\n{script}"
     )
