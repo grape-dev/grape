@@ -2206,6 +2206,7 @@ def _recorded_ownership(user: dict, repo_key: str) -> dict:
     except Exception as _e:  # noqa: BLE001
         out["lookup_failed"] = True
         log.warning(f"recorded ownership: org_repo_key lookup failed ({repo_key}): {_e}")
+    out["cands"] = list(dict.fromkeys(c for c in out["cands"] if c))
     for _oid in dict.fromkeys(c for c in out["cands"] if c):
         try:
             if get_member_role(out["uid"], _oid) in ("owner", "admin"):
