@@ -384,7 +384,6 @@
                 <select v-model="newKeyValidity" class="ac__validity" :aria-label="t('validity_label')">
                   <option value="today">{{ t('validity_today') }}</option>
                   <option value="30">{{ t('validity_30') }}</option>
-                  <option value="80">{{ t('validity_80') }}</option>
                   <option value="90">{{ t('validity_90') }}</option>
                   <option value="180">{{ t('validity_180') }}</option>
                   <option value="365">{{ t('validity_365') }}</option>
@@ -602,7 +601,6 @@ const DEFAULTS = {
   validity_label: '有效期',
   validity_today: '当天',
   validity_30: '30 天',
-  validity_80: '80 天',
   validity_90: '90 天',
   validity_180: '180 天',
   validity_365: '365 天',
@@ -2126,9 +2124,8 @@ function capName(c) {
 }
 // ── apikeys ──
 const apiKeys = ref([])
-// B2 数值五源：API Key 默认有效期 80 天无业务要求记录，登记见
-// docs/issue-4253/pending-values.md：<undecided: 需要 API Key 有效期业务要求登记后定案>。
-const newKeyValidity = ref('80')
+// 业务要求（2026-12-21 确认）：API Key 有效期默认 90 天。
+const newKeyValidity = ref('90')
 const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
 function apiKeyValidUntil() {
   const value = newKeyValidity.value
