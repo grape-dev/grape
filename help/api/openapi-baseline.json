@@ -44765,8 +44765,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fa7966c45f",
-  "x-generated-at": "2026-12-21T09:51:33.374684+00:00",
-  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev 3dcc62d92f",
-  "updated_at": "2026-12-21T09:52:03.742435+00:00"
+  "x-source-commit": "56aca77311",
+  "x-generated-at": "2026-12-21T09:59:07.543992+00:00",
+  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev",
+  "updated_at": "2026-12-21T09:59:37.822891+00:00"
 }
