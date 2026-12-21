@@ -76,6 +76,15 @@ def test_entry_fails_loud_when_explicit_interpreter_lacks_gate_deps(bare_interpr
     assert "Traceback" not in r.stderr
 
 
+def test_entry_fails_loud_when_probe_helper_cannot_run(bare_interpreter, tmp_path):
+    """探测不可用（无 bash/超时）不得当作通过继续：必须显式失败，不裸抛 import 错误。"""
+    r = _run_gate(bare_interpreter, PATH=str(tmp_path))
+    assert r.returncode == 1
+    assert "无法执行解释器探测" in r.stderr
+    assert "ModuleNotFoundError" not in r.stderr
+    assert "Traceback" not in r.stderr
+
+
 def test_helper_rejects_explicit_interpreter_without_gate_deps(bare_interpreter):
     r = _run_helper(GRAPE_PYTHON=bare_interpreter)
     assert r.returncode == 1
