@@ -214,7 +214,8 @@
     "grape_t_pr_intervention_ticket": "runtime",
     "grape_t_sandbox_lifecycle_events": "runtime",
     "grape_t_issue_external_sync": "runtime",
-    "grape_t_worker_instances": "runtime"
+    "grape_t_worker_instances": "runtime",
+    "grape_t_node_metrics": "runtime"
   },
   "views": {
     "admin_accounts": [

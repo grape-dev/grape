@@ -207,20 +207,28 @@ async def _handle_vod_selection(ctx: "BotContext", egress: "FeishuAsync", chat_i
 
 def _build_vod_prompt(evt: dict, skill_name: str, skill_path: str = "") -> str:
     from src.api.event_store import get_issue_summary
-    user_msg = evt.get("payload", {}).get("user_message", "")
-    user_name = evt.get("actor", "未知用户")
-    repo = evt.get("repository", "")
+    from src.kernel.prompt_builder import _UNTRUSTED_MEDIUM_TEXT_MAX_CHARS
+    from src.kernel.prompt_untrusted import (
+        sanitize_untrusted_inline,
+        sanitize_untrusted_issue_text,
+        sanitize_untrusted_media_analysis,
+    )
+    user_msg = sanitize_untrusted_issue_text(
+        str(evt.get("payload", {}).get("user_message", "") or ""),
+        _UNTRUSTED_MEDIUM_TEXT_MAX_CHARS)
+    user_name = sanitize_untrusted_inline(str(evt.get("actor", "未知用户") or ""))
+    repo = sanitize_untrusted_inline(str(evt.get("repository", "") or ""))
 
     parts = []
     parts.append(f"## 用户消息\n来自 {user_name} 在仓库 {repo}")
-    parts.append(f"消息内容: {user_msg[:2000]}")
+    parts.append(f"消息内容: {user_msg}")
     parts.append("")
 
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo)
     summary = get_issue_summary(repo_key)
     if summary:
-        parts.append(summary)
+        parts.append(sanitize_untrusted_media_analysis(str(summary)))
         parts.append("")
 
     try:
@@ -237,7 +245,7 @@ def _build_vod_prompt(evt: dict, skill_name: str, skill_path: str = "") -> str:
             from src.api.event_archive import build_issue_context
             _ctx = build_issue_context(repo_key, _iid.lstrip("#")) if _iid else ""
             if _ctx:
-                parts.append(f"\n## Issue 档案摘要\n{_ctx}")
+                parts.append(f"\n## Issue 档案摘要\n{sanitize_untrusted_media_analysis(str(_ctx))}")
         except Exception:
             pass
     except Exception:

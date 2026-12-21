@@ -1,6 +1,11 @@
+import contextlib
 import json
 import logging
 import os
+import shutil
+import socket
+import subprocess
+import sys
 from typing import Optional
 
 log = logging.getLogger("devops-bot")
@@ -227,3 +232,440 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None) -> Non
         raise DependencyError(missing)
 
     log.info(f"Workspace preflight OK for task={tid} agent={agent_type}")
+
+
+# ===================== Issue #7112：pre-push 环境依赖探测与降级 =====================
+# coding 工作区的 pre-push 会执行目标仓库自带的钩子（安装时保留为
+# ``pre-push.grape-local``，如 ``pnpm verify:fast``）。它依赖本机 pnpm /
+# PostgreSQL / 数据库凭据；工作区未预置时钩子必然失败，门禁按硬失败拦掉整条 push
+# （Issue #7112）。
+#
+# 探测事实只用于给「已经失败的本地钩子」归因，不用于执行前跳过：平台无从知道某个
+# 仓库的钩子是否真用得到这三类依赖，若按探测结果先跳过，「不用 DB 且 pnpm 缺失」的
+# 仓库会无差别丢掉本地检查。依赖齐全时的失败仍按真实代码/测试失败硬拦。
+PRE_PUSH_ENV_STRICT_ENV = "GRAPE_PRE_PUSH_ENV_STRICT"
+# 显式确认通道：失败输出无法佐证环境缺失时，人工确认后据此强制降级。
+PRE_PUSH_ENV_DEGRADE_ENV = "GRAPE_PRE_PUSH_ENV_DEGRADE"
+PRE_PUSH_PROBE_TIMEOUT_ENV = "GRAPE_PRE_PUSH_PROBE_TIMEOUT_S"
+PRE_PUSH_TCP_TIMEOUT_ENV = "GRAPE_PRE_PUSH_TCP_TIMEOUT_S"
+# [五源 rationale 2026-12-16 架构守护 B2] pnpm --version 的进程墙钟上限：Policy 初值
+# 10s（同 delivery_verify.py 的 CODEARTS_GIT_PROBE_TIMEOUT_SECONDS「冷启动/慢盘工作区
+# 未做 P99 实测前不收紧」口径）；env 可覆盖以便实测后按分布调参。
+PRE_PUSH_PROBE_TIMEOUT_DEFAULT = 10.0
+# [五源 rationale 2026-12-16 架构守护 B2] 0.4s = 本机 loopback 连接建立上界（探测只判
+# 「服务在不在」，无跨网段场景；对齐 install.py 的 _port_open 既有 0.4s 口径）。
+PRE_PUSH_TCP_TIMEOUT_DEFAULT = 0.4
+PRE_PUSH_PG_HOST_VARS = ("GRAPE_PG_HOST", "PGHOST")
+PRE_PUSH_PG_PORT_VARS = ("GRAPE_PG_PORT", "PGPORT")
+PRE_PUSH_PG_DEFAULT_HOST = "127.0.0.1"
+PRE_PUSH_PG_DEFAULT_PORT = 5432
+# 数据库连接凭据：URL 形态任一存在即算有凭据；`PGUSER`+`PGPASSWORD` 成对才算。
+PRE_PUSH_DB_URL_VARS = ("DATABASE_URL", "GRAPE_DB_URL", "GRAPE_PG_DSN")
+PRE_PUSH_DB_USER_VARS = ("PGUSER", "PGPASSWORD")
+PRE_PUSH_REASON_PNPM_MISSING = "pnpm_missing"
+PRE_PUSH_REASON_POSTGRES_MISSING = "postgres_missing"
+PRE_PUSH_REASON_DB_CREDENTIAL_MISSING = "db_credential_missing"
+# 门禁协议结论词：Python 子进程 stdout 产出、shell 层消费；两处引用同一常量来源。
+PRE_PUSH_PROBE_PRESENT = "present"
+PRE_PUSH_PROBE_MISSING = "missing"
+PRE_PUSH_GATE_SKIPPED = "skipped"
+PRE_PUSH_GATE_BLOCKED = "blocked"
+# 降级必须有失败侧一手证据：只有本地钩子输出命中「被缺的那一项自己」的服务/命令标识，
+# 才算本次失败由它引起。退出码 126/127（不可执行/命令不存在）本身即一手证据，无需匹配。
+# token 一律绑定缺失项自己的名字，不收 ``database`` / ``password`` / ``connection refused``
+# 这类任何失败都可能带上的泛词：泛词会把真实 lint/单测失败当成环境缺失放行（QA F1）。
+# 不产出 libpq 短语的客户端（如 node ``pg`` 的 ECONNREFUSED）其失败按证据不足硬拦，
+# 由显式确认通道 ``GRAPE_PRE_PUSH_ENV_DEGRADE=1`` 人工放行。
+PRE_PUSH_EVIDENCE_TOKENS = {
+    PRE_PUSH_REASON_PNPM_MISSING: ("pnpm: not found", "pnpm: command not found"),
+    PRE_PUSH_REASON_POSTGRES_MISSING: (
+        "psql:", "could not connect to server", "connection to server at",
+        "is the server running on"),
+    PRE_PUSH_REASON_DB_CREDENTIAL_MISSING: (
+        "password authentication failed", "no password supplied",
+        "database_url", "grape_db_url", "grape_pg_dsn", "pguser", "pgpassword"),
+}
+PRE_PUSH_EVIDENCE_RC = (126, 127)
+# 本地钩子输出尾部留存上限：只作事后归因复核，防止把整段测试日志塞进诊断槽。
+PRE_PUSH_OUTPUT_TAIL_MAX = 2000
+# env_degrade 事实的子项标识（任务诊断槽按 error_code 幂等覆盖）。
+PRE_PUSH_SUB_ITEM = "pre-push:local-hook"
+ENV_DEGRADE_ERROR_CODE = "env_degrade"
+# 写失败的可聚合 marker（固定前缀 + task/reason，后台可 grep/计数）。
+ENV_DEGRADE_WRITE_FAILED_MARKER = "env_degrade_write_failed"
+# 诊断槽按 error_code 幂等覆盖，只留最近若干条（与交付降级诊断同口径）。
+ENV_DEGRADE_KEEP = 5
+PRE_PUSH_REPAIR_VERIFY = "补齐后重跑 `grape git push` 复验（或单独跑一次本地钩子命令）"
+
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _truthy(value) -> bool:
+    return str(value or "").strip().lower() in _TRUTHY
+
+
+def pre_push_env_strict(env: dict | None = None) -> bool:
+    """严格模式开关：环境依赖缺失时恢复硬失败语义（``GRAPE_PRE_PUSH_ENV_STRICT=1``）。"""
+    env = os.environ if env is None else env
+    return _truthy(env.get(PRE_PUSH_ENV_STRICT_ENV))
+
+
+def pre_push_env_force_degrade(env: dict | None = None) -> bool:
+    """显式确认降级（``GRAPE_PRE_PUSH_ENV_DEGRADE=1``）：跳过失败侧证据校验。
+
+    仅用于失败输出无法佐证、但人工确认失败确由环境缺失引起的场景；严格模式优先。
+    """
+    env = os.environ if env is None else env
+    return _truthy(env.get(PRE_PUSH_ENV_DEGRADE_ENV))
+
+
+def _float_env(env: dict, name: str, default: float) -> float:
+    raw = str(env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _first_env(env: dict, names) -> str:
+    for name in names:
+        value = str(env.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _pg_endpoint(env: dict) -> tuple:
+    host = _first_env(env, PRE_PUSH_PG_HOST_VARS) or PRE_PUSH_PG_DEFAULT_HOST
+    raw = _first_env(env, PRE_PUSH_PG_PORT_VARS)
+    try:
+        port = int(raw) if raw else PRE_PUSH_PG_DEFAULT_PORT
+    except (TypeError, ValueError):
+        port = PRE_PUSH_PG_DEFAULT_PORT
+    return host, port
+
+
+def _db_credential_present(env: dict) -> bool:
+    if _first_env(env, PRE_PUSH_DB_URL_VARS):
+        return True
+    return all(_first_env(env, (name,)) for name in PRE_PUSH_DB_USER_VARS)
+
+
+def _probe_run(argv: list, timeout: float) -> tuple:
+    """跑一条探测命令，返回 ``(ok, 首行摘要)``；异常按失败返回（不向上抛）。"""
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                             check=False)
+    except Exception as e:  # noqa: BLE001 - 探测失败即「不可用」，不让异常逃逸
+        return False, f"{type(e).__name__}: {e}"
+    text = f"{out.stdout or ''}\n{out.stderr or ''}".strip()
+    # 诊断首行只取 120 字符：探测结论只需可辨认的首个错误行，完整输出留在失败侧。
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    return out.returncode == 0, (first[:120] or f"exit={out.returncode}")
+
+
+def _probe_tcp(host: str, port: int, timeout: float) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:  # noqa: BLE001 - 不可达即「缺失」，探测异常不得上抛
+        return False
+
+
+def _missing(code: str, item: str, detail: str, repair: str) -> dict:
+    return {"code": code, "item": item, "detail": detail, "repair": repair}
+
+
+def _pre_push_repair_hint(missing: list) -> str:
+    steps = [str(m.get("repair") or "").strip() for m in missing]
+    steps = [s for s in steps if s]
+    if not steps:
+        return ""
+    return "；".join(steps) + f"。{PRE_PUSH_REPAIR_VERIFY}"
+
+
+def probe_pre_push_dependencies(env: dict | None = None, which=None, run=None,
+                                tcp=None) -> tuple:
+    """探测 pre-push 本地钩子的环境依赖，返回 ``(ok, missing, repair_hint)``。
+
+    ``missing`` 每项为 ``{"code", "item", "detail", "repair"}``，``code`` 即 env_degrade
+    的 reason 枚举（``pnpm_missing`` / ``postgres_missing`` / ``db_credential_missing``）。
+    探测项按序：pnpm（可执行 + ``--version``）、PostgreSQL（``host:port`` 可达，复用
+    工作区已在跑的实例，本仓不做服务编排）、数据库凭据（PG 可达时要求连接凭据存在——
+    服务都没起时无法区分「没凭据」与「没库」两个事实，只报前者可达下的确定结论）。
+
+    ``which`` / ``run`` / ``tcp`` 为注入点（单测替换为确定性探针）。探测自身的失败
+    一律折成「该项缺失」并写进 ``detail``，绝不向上抛：探测故障不得把一次真实失败
+    变成降级放行。
+    """
+    env = os.environ if env is None else env
+    # ``os.environ`` 是 MutableMapping 而非 dict：按 dict 判定会把整份进程环境丢掉。
+    if not hasattr(env, "get"):
+        env = {}
+    which = which or shutil.which
+    run = run or _probe_run
+    tcp = tcp or _probe_tcp
+    timeout = _float_env(env, PRE_PUSH_PROBE_TIMEOUT_ENV, PRE_PUSH_PROBE_TIMEOUT_DEFAULT)
+    tcp_timeout = _float_env(env, PRE_PUSH_TCP_TIMEOUT_ENV, PRE_PUSH_TCP_TIMEOUT_DEFAULT)
+
+    missing: list = []
+    pnpm = (which("pnpm") or "").strip()
+    if not pnpm:
+        missing.append(_missing(
+            PRE_PUSH_REASON_PNPM_MISSING, "pnpm",
+            "PATH 中未找到 pnpm 可执行文件",
+            "安装 pnpm 并确认 `pnpm --version` 退出码 0（`corepack enable pnpm` 或 "
+            "`npm i -g pnpm`），确保它在 pre-push 进程的 PATH 中"))
+    else:
+        ok, detail = run([pnpm, "--version"], timeout)
+        if not ok:
+            missing.append(_missing(
+                PRE_PUSH_REASON_PNPM_MISSING, "pnpm",
+                f"pnpm 在 {pnpm} 但 `pnpm --version` 未通过（{detail}）",
+                "修复 pnpm 安装/Node 版本使 `pnpm --version` 退出码 0"))
+
+    host, port = _pg_endpoint(env)
+    if not tcp(host, port, tcp_timeout):
+        client = (which("pg_isready") or which("psql") or "").strip()
+        detail = (f"{host}:{port} 不可达"
+                  + (f"（{client} 客户端存在，但服务未起）" if client
+                     else "（且未找到 psql/pg_isready 客户端）"))
+        missing.append(_missing(
+            PRE_PUSH_REASON_POSTGRES_MISSING, "PostgreSQL", detail,
+            f"在 {host}:{port} 起一个可用的 PostgreSQL，或用 GRAPE_PG_HOST/GRAPE_PG_PORT "
+            f"指向工作区已就绪的实例，`pg_isready -h {host} -p {port}` 复验可达"))
+    elif not _db_credential_present(env):
+        missing.append(_missing(
+            PRE_PUSH_REASON_DB_CREDENTIAL_MISSING, "数据库凭据",
+            f"{host}:{port} 可达但未设置连接凭据（DATABASE_URL/GRAPE_DB_URL/"
+            f"GRAPE_PG_DSN 或 PGUSER+PGPASSWORD 均缺）",
+            f"export DATABASE_URL=postgres://<user>:<pass>@{host}:{port}/<db>"
+            f"（或 GRAPE_DB_URL / PGUSER+PGPASSWORD），供钩子里依赖数据库的用例连接"))
+
+    return (not missing), missing, _pre_push_repair_hint(missing)
+
+
+def read_hook_output_tail(path: str, limit: int = PRE_PUSH_OUTPUT_TAIL_MAX) -> str:
+    """读本地钩子输出尾部（失败侧一手证据）；读不到返回空串，不向上抛。"""
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except Exception:  # noqa: BLE001 - 取证失败按无证据处理（保持硬失败）
+        return ""
+    return data.strip()[-limit:]
+
+
+def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> bool:
+    """失败侧证据是否支撑「本次钩子失败由探测到的缺失项引起」。
+
+    ``local_rc`` 为 126/127 直接成立（shell 无法执行钩子/命令）；否则要求输出命中某
+    缺失项自己的服务/命令标识。无证据时由调用方维持硬失败，避免把真实代码/测试失败
+    误判成环境缺失放行（QA F1）。
+    """
+    try:
+        if int(local_rc) in PRE_PUSH_EVIDENCE_RC:
+            return True
+    except (TypeError, ValueError):
+        pass
+    tail = (output_tail or "").lower()
+    if not tail:
+        return False
+    for item in missing or []:
+        code = str((item or {}).get("code") or "")
+        if any(token in tail for token in PRE_PUSH_EVIDENCE_TOKENS.get(code, ())):
+            return True
+    return False
+
+
+def pre_push_degrade_report(missing: list, repair_hint: str = "",
+                            strict: bool = False, corroborated: bool = True,
+                            forced: bool = False, hook_exit_code=None,
+                            output_tail: str = "", record: dict | None = None) -> str:
+    """环境缺失的诊断文案（缺什么 / 怎么补 / 结果），单一产出口。
+
+    各装配点只调用本函数、不自行拼文案：诊断口径只在这里变化。``corroborated=False``
+    时输出「证据不足、维持硬失败」并给出显式确认通道；降级分支只在落库完成后打印，且
+    记录状态取自 ``record``（``record_env_degrade`` 的返回值）——未落库时不得声称已写入
+    （QA F2）。
+    """
+    missing = list(missing or [])
+    reasons = ",".join(str((m or {}).get("code") or "") for m in missing)
+    items = "；".join(
+        f"{(m or {}).get('item') or '?'}（{(m or {}).get('detail') or '?'}）"
+        for m in missing)
+    if strict:
+        head = (
+            "[pre-push-env] 本地 pre-push 钩子失败，工作区缺环境依赖，且严格模式"
+            f"（{PRE_PUSH_ENV_STRICT_ENV}=1）生效：本次 push 按硬失败阻断"
+            f"（{PRE_PUSH_GATE_SKIPPED}_env_missing 降级已关闭）")
+        outcome = ("  严格模式后果：本次 push 未放行（不降级、不写 "
+                   f"{ENV_DEGRADE_ERROR_CODE} 记录）")
+        tail = (f"  {PRE_PUSH_ENV_STRICT_ENV} 置 0/未设置时，同类缺失需失败侧证据"
+                "支撑后才降级并记录")
+        lines = [
+            head,
+            f"  缺什么：{items}",
+            f"  怎么补：{repair_hint or PRE_PUSH_REPAIR_VERIFY}",
+            outcome,
+            tail,
+        ]
+        return "\n".join(lines) + "\n"
+    if not corroborated and not forced:
+        lines = [
+            ("[pre-push-env] 本地 pre-push 钩子失败，工作区缺环境依赖，但失败输出未命中"
+             "缺失项、退出码也不是 126/127：无法确认该失败由环境缺失引起，"
+             "本次 push 按硬失败阻断（不降级、不写 "
+             f"{ENV_DEGRADE_ERROR_CODE} 记录）"),
+            (f"  失败侧证据：hook_exit={hook_exit_code}；"
+             f"输出尾部={output_tail or '<空>'}"),
+            f"  缺什么：{items}",
+            f"  怎么补：{repair_hint or PRE_PUSH_REPAIR_VERIFY}",
+            (f"  确认是环境缺失：设置 {PRE_PUSH_ENV_DEGRADE_ENV}=1 后重推，"
+             "显式按环境缺失降级放行"),
+        ]
+        return "\n".join(lines) + "\n"
+    lines = [
+        ("[pre-push-env] 本地 pre-push 钩子失败，工作区缺环境依赖 → "
+         f"{PRE_PUSH_GATE_SKIPPED}_env_missing（子项降级，本次 push 放行，分支守卫照常执行）"),
+        f"  缺什么：{items}",
+        f"  怎么补：{repair_hint or PRE_PUSH_REPAIR_VERIFY}",
+        ("  降级后失去什么：本次未通过本地钩子的代码检查（lint/类型/单测等），"
+         "推送已放行，代码质量由后续 qa 审查/CI 兜底"),
+        (f"  失败侧证据：hook_exit={hook_exit_code}；"
+         f"输出尾部={output_tail or '<空>'}"
+         + ("（人工确认强制降级）" if forced else "")),
+        f"  {ENV_DEGRADE_ERROR_CODE}：reasons={reasons} sub_item={PRE_PUSH_SUB_ITEM}",
+    ]
+    if (record or {}).get("persisted"):
+        lines.append("  记录：已写入任务诊断槽（error_code=env_degrade）")
+    elif (record or {}).get("persist_error"):
+        lines.append(
+            f"  记录：{ENV_DEGRADE_WRITE_FAILED_MARKER} "
+            f"reason={record.get('persist_error')}"
+            "（诊断槽写失败，已按 marker 留痕）")
+    else:
+        lines.append("  记录：未写入任务诊断槽（未取得 GRAPE_TASK_ID，"
+                     "降级事实只在本诊断输出里可见）")
+    lines.append(f"  恢复硬失败：设置 {PRE_PUSH_ENV_STRICT_ENV}=1 后重推")
+    return "\n".join(lines) + "\n"
+
+
+def _redact_env_values(text: str, env: dict) -> str:
+    """把钩子输出里出现的数据库凭据值替换成占位，避免原始输出把密钥带进诊断槽。"""
+    for name in PRE_PUSH_DB_URL_VARS + ("PGPASSWORD",):
+        value = str(env.get(name) or "").strip()
+        if value and len(value) >= 4:
+            text = text.replace(value, "***")
+    return text
+
+
+def record_env_degrade(missing: list, repo_key: str = "", task_id: str = "",
+                       hook_exit_code=None, hook_output_tail: str = "",
+                       env: dict | None = None) -> dict:
+    """回写 env_degrade 降级事实（stderr 诊断行 + 任务诊断槽，best-effort）。
+
+    降级事实必须可回溯：日志行 ``env_degrade: reasons=... sub_item=...`` 进 stderr/日志
+    便于后台按 reason 枚举聚合；任务诊断槽写 ``error_code=env_degrade`` 的一条（同
+    error_code 幂等覆盖），让任务上下文带着「这次推送是靠降级过的」跑下去。记录里保留
+    ``hook_exit_code`` 与钩子输出尾部，事后可复核归因是否成立。两条通道都失败时不影响
+    主流程——推送已放行，观测不得反过来阻断交付；诊断槽写失败会升级为固定 marker
+    ``env_degrade_write_failed``（不再 debug 静默）。
+    """
+    env = os.environ if env is None else env
+    # ``os.environ`` 是 MutableMapping 而非 dict：按 dict 判定会把整份进程环境丢掉。
+    if not hasattr(env, "get"):
+        env = {}
+    reasons = [str((m or {}).get("code") or "") for m in (missing or [])]
+    reasons = [r for r in reasons if r]
+    try:
+        from datetime import datetime, timezone
+        ts = datetime.now(timezone.utc).isoformat()
+    except Exception:  # noqa: BLE001 - 时间仅用于诊断，取不到留空
+        ts = ""
+    entry = {
+        "error_code": ENV_DEGRADE_ERROR_CODE,
+        "reasons": reasons,
+        "sub_item": PRE_PUSH_SUB_ITEM,
+        "repo_key": repo_key or "",
+        "hook_exit_code": hook_exit_code,
+        "hook_output_tail": _redact_env_values(
+            (hook_output_tail or "").strip()[-PRE_PUSH_OUTPUT_TAIL_MAX:], env),
+        "missing": [str((m or {}).get("detail") or "") for m in (missing or [])],
+        "diagnostic": True,
+        "ts": ts,
+    }
+    task_id = task_id or str(env.get("GRAPE_TASK_ID") or "").strip()
+    persist_error = ""
+    if task_id:
+        persist_error = _persist_env_degrade(task_id, entry)
+    entry["persisted"] = bool(task_id) and not persist_error
+    entry["persist_error"] = persist_error
+    # 落库之后再输出日志/marker：观测文案不得先于实际结果承诺「已记录」。
+    with contextlib.suppress(Exception):
+        log.warning(f"{ENV_DEGRADE_ERROR_CODE}: reasons={','.join(reasons)} "
+                    f"sub_item={PRE_PUSH_SUB_ITEM} repo={repo_key or '-'} "
+                    f"task={task_id or '-'} hook_exit={hook_exit_code}")
+    if persist_error:
+        _emit_env_degrade_write_failed(task_id, persist_error)
+    return entry
+
+
+def _emit_env_degrade_write_failed(task_id: str, reason: str) -> None:
+    """诊断槽写失败的固定可聚合 marker（stderr + 日志，不改变推送结果）。"""
+    marker = (f"{ENV_DEGRADE_WRITE_FAILED_MARKER} task={task_id or '-'} "
+              f"reason={reason}")
+    with contextlib.suppress(Exception):
+        log.warning(marker)
+    with contextlib.suppress(Exception):
+        sys.stderr.write(marker + "\n")
+        sys.stderr.flush()
+
+
+def _persist_env_degrade(task_id: str, entry: dict) -> str:
+    """把 env_degrade 追加进 ``agent_tasks.errors``（同 error_code 幂等覆盖）。
+
+    返回空串表示写入成功（或无需写）；非空为失败原因，由调用方升级成可聚合 marker。
+    写通道与交付降级诊断同源（``env_extra_security.runtime_agent_tasks_write``，单库/同域
+    拓扑只持 ``session_manager.db_lock``、三库拓扑只持 ``owner_lock("runtime")``）。刻意
+    不复用 ``repogit._persist_delivery_degraded_diag``：那是交付链路专用写点，pre-push
+    钩子进程导入 repogit 会把整条交付链路拖进每一次 push。
+
+    pre-push 钩子是独立进程、装配层可能缺端口，全程 best-effort：写失败上报 marker，
+    不拖垮推送；已在进程 db_lock / 域锁临界区内时不重入（锁序由调用方负责）。
+    """
+    try:
+        from src.domains.runtime.engine.env_extra_security import (
+            _nested_under_process_db_lock,
+            runtime_agent_tasks_write,
+        )
+        if _nested_under_process_db_lock():
+            return "nested_db_lock"
+        with runtime_agent_tasks_write() as _db:
+            cur = _db.cursor()
+            cur.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = cur.fetchone()
+            if not row:
+                # 钩子进程可能连到不含该任务的库（三库拓扑回落）：不能静默当成功。
+                return "task_row_missing"
+            existing: list = []
+            if row[0]:
+                try:
+                    parsed = json.loads(row[0])
+                    existing = parsed if isinstance(parsed, list) else [row[0]]
+                except Exception:  # noqa: BLE001 - 存量非 JSON 时按单条文本保留
+                    existing = [row[0]]
+            existing = [e for e in existing
+                        if not (isinstance(e, dict)
+                                and e.get("error_code") == ENV_DEGRADE_ERROR_CODE)]
+            existing = (existing + [entry])[-ENV_DEGRADE_KEEP:]
+            cur.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                        (json.dumps(existing, ensure_ascii=False), task_id))
+            _db.commit()
+        return ""
+    except Exception as e:  # noqa: BLE001 - 诊断写失败上报 marker，不拖垮推送
+        return f"{type(e).__name__}: {e}"

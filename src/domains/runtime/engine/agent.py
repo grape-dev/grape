@@ -2074,6 +2074,11 @@ def _collect_worker_metrics() -> dict:
         except Exception:
             pass
         try:
+            from src.kernel import policy_metrics as _policy_metrics
+            metrics.update(_policy_metrics.heartbeat_snapshot())
+        except Exception as _pm_e:
+            log.debug("policy metrics heartbeat snapshot skipped (windows): %s", type(_pm_e).__name__)
+        try:
             metrics.update(disk_capacity_snapshot())
         except Exception:
             pass
@@ -2194,6 +2199,11 @@ def _collect_worker_metrics() -> dict:
         metrics.update(worker_metrics_snapshot())
     except Exception:
         pass
+    try:
+        from src.kernel import policy_metrics as _policy_metrics
+        metrics.update(_policy_metrics.heartbeat_snapshot())
+    except Exception as _pm_e:
+        log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
     # /proc 读取失败兜底：心跳正常但 memory/disk 恒为 0.0 的 Linux worker（内存占用不可能
     # 真的是 0），用 psutil 补同一口径的数字；已有值的字段不动。
     if not metrics.get("memory_percent") or not metrics.get("disk_percent"):
@@ -7064,6 +7074,17 @@ def _start_cli_env_check(log_sink=None):
     return t
 
 
+def _ensure_policy_manager_or_exit():
+    """Fail-closed policy initialisation for the local worker."""
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        ensure_policy_manager()
+        log.info("policy manager initialized (non-Null)")
+    except Exception as _pe:
+        log.error("policy manager init failed (fail-closed): %s", type(_pe).__name__)
+        raise SystemExit(1)
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -7102,6 +7123,8 @@ def main():
     # 的重启循环在服务端看到的是零 401，直到换新 token（hash 变化）或人工删终态。
     if _startup_credential_guard(token):
         raise SystemExit(42)
+
+    _ensure_policy_manager_or_exit()
 
     _check_opencode_api_keys()
     _check_opencode_model_alignment()

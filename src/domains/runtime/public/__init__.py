@@ -4547,6 +4547,15 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, vcs_legacy_auth_failures_401,"
         " vcs_legacy_auth_failures_403, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 prompt policy 门禁累计量（insight/observability/node_policy.py）──
+    # 独立指标表 grape_t_node_metrics 按 metric_key 存计数，join 凭据表取 host
+    # 与 last_seen_at（失联陈旧判定）。worker 无 /metrics → 心跳落库是唯一通路。
+    "runtime_node_policy_metrics_rows": (
+        "SELECT m.credential_id, rc.device_name, rc.name, m.metric_key,"
+        " m.metric_value, rc.last_seen_at"
+        " FROM grape_t_node_metrics m"
+        " JOIN runtime_credentials rc ON rc.id = m.credential_id"
+        " WHERE rc.status != 'revoked' AND m.metric_key LIKE 'policy_%'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),

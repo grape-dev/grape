@@ -737,6 +737,8 @@ def _understand_image(image_data: str) -> str:
             result = f"## 用户上传了 {len(images)} 张图片\n\n{result}\n\n## 请基于以上图片信息回答用户问题"
         else:
             result = result + "\n\n## 请基于以上图片信息回答用户问题"
+        from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+        result = sanitize_untrusted_media_analysis(result)
         log.info(f"Web Chat: {len(images)} image(s) understood, {len(result)} chars total")
         return result
     except Exception as e:
@@ -761,6 +763,8 @@ def _understand_video(video_data: str) -> str:
         import base64 as _b64
         desc = _mod.understand_video_from_bytes(_b64.b64decode(raw))
         if desc:
+            from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+            desc = sanitize_untrusted_media_analysis(desc)
             log.info(f"Web Chat: video understood, {len(desc)} chars")
             return desc
         return "用户上传了一个视频，但未能提取有效信息。"

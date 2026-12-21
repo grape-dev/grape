@@ -42,8 +42,10 @@ from src.api.pipeline_constants import (
     HANDOFF_RESULT_PENDING_REVIEW,
     HANDOFF_RESULT_REJECTED,
     QA_INFRA_ERROR_RETRY_REASON,
+    QA_POLICY_BLOCKED_REASON,
     QA_VERDICT_INFRA_ERROR,
     QA_VERDICT_PASS_WITH_MUSTFIX,
+    QA_VERDICT_POLICY_BLOCKED,
 )
 # Issue #3758：模块级导入 = 符号缺失时进程启动即失败（fail-fast）；
 # 不再在请求内 import 后被 except Exception 吞成静默 WARNING（#1841 失效根因）。
@@ -1236,8 +1238,14 @@ def _qa_verdict_suggestions(kind: str, gate_reason: str, pr_number,
     每条含 action / params / description / expected_result，调用方无需读 --help
     或试错即可确定 force / task_kind 的适用条件。
     """
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_POLICY_BLOCKED,
+    )
+
     if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         return [_qa_verdict_suggestion_retry_qa()]
+    if gate_reason == REASON_POLICY_BLOCKED:
+        return []
     if kind == "dedupe":
         return [_qa_verdict_suggestion_wait(existing_seq),
                 _qa_verdict_suggestion_force()]
@@ -1265,6 +1273,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     """
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_POLICY_BLOCKED,
         REASON_VERDICT_MUSTFIX_DUPLICATE,
     )
 
@@ -1373,6 +1382,34 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "infra_signal": gate.get("infra_signal") or "",
                  "duration": gate.get("infra_duration"),
                  "next_step": "retry_qa",
+                 "conflict_reason": skipped,
+                 "suggestion": _suggestions,
+                 **_origin_extra}
+    elif gate_reason == REASON_POLICY_BLOCKED:
+        reason = f"qa_policy_blocked:{verdict_seq}"
+        skipped = "qa_policy_blocked"
+        error_code = "A2A_QA_VERDICT_POLICY_BLOCKED"
+        detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
+                  f"verdict=policy_blocked "
+                  f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
+        response_detail = {
+            "verdict": QA_VERDICT_POLICY_BLOCKED,
+            "reason_code": QA_POLICY_BLOCKED_REASON,
+            "next_step": "inspect_policy_audit",
+        }
+        skip_message = ("QA session was blocked by the platform policy gate "
+                        "(prompt injection / command guard), not a review "
+                        "finding; coding remediation was NOT dispatched.")
+        skip_reason_code = QA_POLICY_BLOCKED_REASON
+        skip_retryable = False
+        criterion = ("QA 会话被平台策略门禁确定性拦截，不是 QA 审查发现；"
+                     "不派发 coding 整改，请先检查策略审计")
+        extra = {"existing_seq": 0,
+                 "pr_number": str(pr_number or ""),
+                 "verdict_seq": verdict_seq,
+                 "verdict": QA_VERDICT_POLICY_BLOCKED,
+                 "criterion": criterion,
+                 "next_step": "inspect_policy_audit",
                  "conflict_reason": skipped,
                  "suggestion": _suggestions,
                  **_origin_extra}

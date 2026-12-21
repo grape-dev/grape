@@ -1632,7 +1632,8 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                            has_valid_session=has_valid_session,
                                            user_id=str(user_id or ""))
         if image_description:
-            prompt = prompt + "\n\n" + image_description
+            from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+            prompt = prompt + "\n\n" + sanitize_untrusted_media_analysis(image_description)
             log.info(f"Chat prompt with image desc injected ({len(prompt)} chars total)")
         log.info(f"Chat prompt ({len(prompt)} chars, repo={repository}, engine={_engine_name}, has_session={has_valid_session})")
 
