@@ -79,6 +79,9 @@ jobs:
           # Issue #6004: create-project platform set = identity bindings ∪ usable
           # PAT credentials (decoupled from the repo list), single-platform render.
           node tests/js/test_issue_6004_create_platform_set.js
+          # Issue #5404：壳页 onclick app.* 与 app.js 导出表符号对照（源级，
+          # 事故符号 toggleRepoPicker 三要素 + 全量内联 handler 对照 + 判红自证）
+          node tests/js/test_issue_5404_shell_inline_symbols.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -916,6 +919,12 @@ jobs:
         run: npm run build
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
+      - name: "Shell inline handler symbol gate (issue #5404)"
+        # 事故形态：壳页 html 引用的 app.X 不在实际下发的 app.js 产物里
+        # （旧 html + 未重建 bundle 的发布错配，线上 TypeError）。本步骤在
+        # 构建产物在场时对照 shell-dist/js（与 /static/js 运行期挂载同口径），
+        # 缺失符号即红，阻断同 CI 的错配产物通过。
+        run: python3 scripts/check_shell_inline_handlers.py --require-artifacts
       - name: "Baseline regression tests (issue #4338)"
         # 名称里的裸 `#` 前有空格，YAML 会把其后当注释 → CI 面板显示名截断成
         # 「…(issue」、单号丢失；整串加引号（与 base 的 #3878 step 同口径）。
