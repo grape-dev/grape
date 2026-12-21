@@ -164,13 +164,15 @@ class _SweepDb:
     与「杀箱期间不得持游标」两类时序。
     """
 
-    def __init__(self, sandbox_rows, task_rows, activity_rows, last_error=""):
+    def __init__(self, sandbox_rows, task_rows, activity_rows, last_error="",
+                 runtime_info=None):
         self.sandbox = [dict(zip(_SB_COLS, r)) for r in sandbox_rows]
         self.tasks = {str(t[0]): {"status": str(t[1] or ""),
                                   "event_seq": (t[2] if len(t) > 2 else 0),
                                   "runtime_id": (t[3] if len(t) > 3 else 0)}
                       for t in task_rows}
         self.activity = list(activity_rows or [])
+        self.runtime_info = dict(runtime_info or {})
         self.last_error = last_error
         self.log = []
         self.cursor_open = False
@@ -225,6 +227,10 @@ class _SweepDb:
         elif "from task_messages" in s:
             ids = set(args or ())
             self._rows = [(tid, ts) for tid, ts in self.activity if tid in ids]
+        elif "from agent_runtimes" in s:
+            ids = set(args or ())
+            self._rows = [(rid, self.runtime_info[rid])
+                          for rid in ids if rid in self.runtime_info]
         elif "from agent_tasks" in s and s.startswith("select"):
             ids = set(args or ())
             self._rows = [(tid, v["status"], v["event_seq"], v["runtime_id"])
@@ -242,6 +248,14 @@ class _SweepDb:
         elif s.startswith("update events"):
             self.event_updates.append(args)
             self.rowcount = 1
+        elif s.startswith("update grape_t_cloud_sandboxes set provider_id="):
+            hit = 0
+            for r in self.sandbox:
+                if r["id"] == args[1] and not r.get("provider_id"):
+                    r["provider_id"] = args[0]
+                    hit += 1
+            self.rowcount = hit
+            self._rows = []
         elif s.startswith("update grape_t_cloud_sandboxes"):
             allowed = set(str(x) for x in (args[3:] if len(args) > 3 else ()))
             rid = args[2]
@@ -250,6 +264,8 @@ class _SweepDb:
                 if r["id"] == rid and (not allowed or r["state"] in allowed):
                     r["state"] = "kill_failed" if "kill_failed" in s else "killed"
                     r["last_refresh_at"] = args[0]
+                    if "kill_attempts=coalesce" in s:
+                        r["kill_attempts"] = int(r.get("kill_attempts") or 0) + 1
                     hit += 1
             self.rowcount = hit
             self._rows = []
@@ -282,8 +298,10 @@ def _run_sweep(db, kill_fn=None, window_s=1800, max_rows=None, lookback_s=86400)
     return out, db.log
 
 
-def _mk(sandbox_rows, task_rows, activity_rows=None, last_error=""):
-    return _SweepDb(sandbox_rows, task_rows, activity_rows or [], last_error)
+def _mk(sandbox_rows, task_rows, activity_rows=None, last_error="",
+        runtime_info=None):
+    return _SweepDb(sandbox_rows, task_rows, activity_rows or [], last_error,
+                    runtime_info=runtime_info)
 
 
 def _task_updates(log):
@@ -1148,3 +1166,89 @@ def test_orphan_reason_window_default_derives_from_interval(monkeypatch):
     assert so.stale_running_orphan_reason(
         task_status="running", last_refresh_at=three_hours_ago,
         last_activity_at=three_hours_ago, now_iso=now) != ""
+
+
+# ── Issue #7484：台账 provider_id 缺失的解析与留痕 ─────────────────────
+
+def test_sweep_resolves_missing_provider_id_from_task_runtime_info():
+    """空 provider_id 行先按任务 runtime_info 锚解析，再杀箱并把归属回写台账。"""
+    import json
+
+    sandbox_rows = [("row_pid", "sbx_pid", "t_pid", "running",
+                     "2026-11-27T06:00:00+00:00", "", "")]
+    db = _mk(sandbox_rows, [("t_pid", "failed", 0, 42)],
+             runtime_info={42: json.dumps({"provider_id": "prov-7484",
+                                           "platform": "devbox-demo"})})
+    seen = []
+    out, _log = _run_sweep(
+        db, kill_fn=lambda r: seen.append(r.get("provider_id")) or True)
+    assert seen == ["prov-7484"], "解析出的 provider_id 必须传给 kill"
+    assert db.sandbox[0]["provider_id"] == "prov-7484", "解析结果必须回写台账"
+    assert db.sandbox[0]["state"] == "killed"
+    assert db.sandbox[0]["kill_attempts"] == 1, "成功回收也要留下尝试计数"
+    assert out["orphan_sandbox"] == 1
+
+
+def test_sweep_resolves_missing_provider_id_from_runtime_info_platform(monkeypatch):
+    """runtime_info 无 provider 锚时按平台名唯一匹配；台账 provider 列（凭据名）不作平台键。"""
+    import json
+
+    from src.domains.mgmt import public as mgmt_public
+
+    seen = []
+
+    def _by_platform(platform):
+        seen.append(platform)
+        return "prov-platform" if platform == "cubesandbox" else ""
+
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_id_by_platform", _by_platform)
+    sandbox_rows = [("row_plat", "sbx_plat", "t_plat", "running",
+                     "2026-11-27T06:00:00+00:00", "", "")]
+    db = _mk(sandbox_rows, [("t_plat", "failed", 0, 42)],
+             runtime_info={42: json.dumps({"platform": "cubesandbox"})})
+    killed = []
+    out, _log = _run_sweep(
+        db, kill_fn=lambda r: killed.append(r.get("provider_id")) or True)
+    assert seen == ["cubesandbox"]
+    assert killed == ["prov-platform"], "平台兜底解析结果必须传给 kill"
+    assert db.sandbox[0]["provider_id"] == "prov-platform"
+    assert out["orphan_sandbox"] == 1
+
+
+def test_resolve_empty_provider_ids_ignores_ledger_provider_name(monkeypatch):
+    """台账 provider 列是凭据名，不能喂给按 platform 列匹配的查询。"""
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.runtime.engine import sandbox_orphan_sweep as sw
+
+    seen = []
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_id_by_platform",
+                        lambda platform: seen.append(platform) or "prov-wrong")
+    monkeypatch.setattr(sw, "_runtime_info_anchors", lambda *a, **k: {})
+    rows = [{"id": "r1", "task_id": "t1", "provider_id": "",
+             "provider": "cubesandbox-cred"}]
+    resolved = sw._resolve_empty_provider_ids(rows, {"t1": {"runtime_id": 7}}, None)
+    assert resolved == []
+    assert seen == [], "无 runtime_info 平台名时不得用台账凭据名兜底"
+
+
+def test_sweep_unresolvable_provider_id_still_counts_kill_attempt():
+    """解析不出归属也必须尝试 kill 并计数留痕，不得静默留存（kill_attempts>0）。"""
+    sandbox_rows = [("row_nop", "sbx_nop", "t_nop", "running",
+                     "2026-11-27T06:00:00+00:00", "", "")]
+    db = _mk(sandbox_rows, [("t_nop", "failed", 0)])
+
+    def _kill(row):
+        assert row.get("provider_id") == "", "无锚时不得凭空填 provider_id"
+        return False, "missing_provider_or_sandbox_id"
+
+    out, _log = _run_sweep(db, kill_fn=_kill)
+    assert db.sandbox[0]["state"] == "kill_failed"
+    assert db.sandbox[0]["kill_attempts"] == 1
+    assert out["slot_leaked"] == 1
+
+
+def test_default_kill_fn_empty_provider_reports_missing_without_db():
+    from src.domains.runtime.engine import sandbox_orphan_sweep as sw
+
+    assert sw._default_kill_fn({"provider_id": "", "sandbox_id": "sbx"}) == (
+        False, "missing_provider_or_sandbox_id")

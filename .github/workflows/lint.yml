@@ -1536,6 +1536,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
 
+      - name: "Devbox sandbox ledger provider attribution regression (issue #7484)"
+        # Issue #7484：建箱对象漏 provider_id 会让台账行无归属，认领容量闸、僵尸箱
+        # 回收与吊销级联都定位不到该 Provider。本套件此前只在本地跑、未接 CI 白名单，
+        # async 直连上报分支的字段回归因此不可见。
+        run: |
+          python -m pytest -q tests/runtime/test_devbox_ledger_provider_id.py
+
       - name: "Sandbox engine probe cold-start timeout regression (issue #6212)"
         # Issue #6212：冷启动首次 `--version` 实测 12-15s，旧 15s 上限会撞边缘超时，
         # 超时又被静默折叠为「引擎不存在」并写 ok=true 负缓存。本步骤守住三条不变量：

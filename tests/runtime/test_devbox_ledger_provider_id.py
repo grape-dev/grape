@@ -42,3 +42,15 @@ def test_create_sandbox_carries_provider_config_id():
 def test_connect_sandbox_carries_provider_config_id():
     sandbox = _provider().connect_sandbox("sandbox-1", issue_id="issue-1")
     assert sandbox.provider_id == PROVIDER_ID
+
+def test_state_reporter_async_branch_forwards_provider_id():
+    """异步直连分支与 threadsafe 分支同口径：上报必须带 provider_id。"""
+    import inspect
+
+    from src.domains.runtime.engine import cloud_worker
+
+    src = inspect.getsource(cloud_worker)
+    start = src.index("task_obj = loop.create_task(")
+    branch = src[start:src.index("_pending_state_reports.add(task_obj)", start)]
+    assert "provider_id=coerce_provider_id(provider_id)" in branch, \
+        "async 直连上报漏传 provider_id 会让台账行永久失去 provider 归属"
