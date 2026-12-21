@@ -126,6 +126,24 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
    `is_worker_or_api_key` 的 API Key，等于让任意用户 API Key 绕过已托管归属。
    孤儿行改由第三档（上游 VCS maintainer/admin）接管，见第 2 点；仍是平台角色之外的事实。
 
+## 越权收口：无主仓的「认领」闸门（第六版）
+
+托管人为空（未登记，或历史路径 A 留下的 `host_user_id=0`）时，三个入口原本只要求
+「存在感」：
+
+- `/host` 对未登记仓没有任何成员校验——任意登录用户点一次托管就能把别处仓库注册进平台
+  并写 `host_user_id`；
+- 写长期凭据的闸门在 `host_user_id` 为空时直接放行——该仓任意成员（含只读协作者）都能
+  塞一个长期 bot 令牌；
+- 未注册仓的 `repair-host` 只自证「能读到仓」——公有仓对任何人都可读。
+
+统一口径（`_claim_allowed`）：①平台管理员，或②该仓已登记归属组织的 owner/admin
+（`_recorded_org_admin`，与接管前两档同源），或③该仓上游 maintainer/admin/owner
+（复用 `_probe_vcs_maintainer`，无结论即拒绝）。三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`。
+适用范围：`/host`、`repair-host`、`bot-token`、`webhook/rebuild`、`webhook/secret`、`rehost`。
+进程内装配路径（org_provision、场景自动装配，`request is None`）不受此闸——它们由平台
+自己发起建仓，不经过人。
+
 ## 本单不做（复审列出、明确留给后续）
 
 - **存量空壳行的自动发现**：探活（`repos.py` 的 `if not expected_wh: continue`）仍只扫

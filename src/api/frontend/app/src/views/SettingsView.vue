@@ -312,6 +312,7 @@ const _ERR_KEYS = {
   REPO_ADMIN_REQUIRED: 'settings.host.err_repo_admin_required',
   REPO_HOSTED_BY_OTHER: 'settings.host.err_hosted_by_other',
   REPO_OWNERSHIP_CHECK_UNAVAILABLE: 'settings.host.err_ownership_unavailable',
+  REPO_CLAIM_FORBIDDEN: 'settings.host.err_claim_forbidden',
   WEBHOOK_SECRET_NOT_APPLICABLE: 'settings.host.err_secret_not_applicable',
   WEBHOOK_URL_NOT_CONFIGURED: 'settings.host.err_url_not_configured',
   REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',

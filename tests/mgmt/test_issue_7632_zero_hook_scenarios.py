@@ -54,6 +54,12 @@ def teardown_module():
 def _patch_common(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "https://grape.example.com/webhook/gitcode")
+    # Issue #7632 越权收口：/host 对「无主仓」要求调用者是该仓上游 maintainer 以上，
+    # 探测由 _probe_vcs_maintainer 决定。本文件的场景前提就是「调用者能在该仓建 hook」，
+    # 即上游 admin/maintainer，故直接给出 pass（探测本身另有专项用例）。
+    monkeypatch.setattr("src.domains.mgmt.routes.repos._probe_vcs_maintainer",
+                        lambda *a, **k: {"state": "pass", "role": "admin", "reason": "",
+                                         "provider_name": "", "exc": None})
     monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
                         lambda *a, **k: None)
     monkeypatch.setattr("src.domains.mgmt.routes.repos.with_oauth_token",

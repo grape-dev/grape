@@ -239,6 +239,11 @@ def _stub_action_route(monkeypatch, repo_key=RK_GH):
     monkeypatch.setattr(deps, "check_repo_access", lambda user, rk: None)
     monkeypatch.setattr(deps, "get_user_token_for",
                         lambda *a, **k: "caller-token")
+    # Issue #7632 越权收口：无托管人（get_host_user_id=""）的仓写长期凭据要过「认领」
+    # 闸门。本文件测的是令牌链与错误码映射，认领判定另有
+    # tests/mgmt/test_issue_7632_claim_gate.py 专项覆盖。
+    monkeypatch.setattr("src.domains.mgmt.routes.repos._claim_allowed",
+                        lambda user, rk: True)
 
 
 def test_caller_token_heads_the_default_candidate_chain(monkeypatch):

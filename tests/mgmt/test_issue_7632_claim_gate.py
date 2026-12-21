@@ -1,0 +1,125 @@
+"""Issue #7632 越权收口：无主仓的「认领」必须有上游权限。
+
+收口前三条路都只要求「存在感」而不要求权限：
+
+- ``POST /repos/host`` 对未登记仓**没有任何成员校验**——任意登录用户点一次托管，
+  就能把别处仓库注册进平台并写入 ``host_user_id``；
+- ``PUT /repos/{o}/{r}/bot-token`` 在 ``host_user_id`` 为空时直接放行——该仓任意
+  成员（含只读协作者）都能塞一个长期 bot 令牌进来；
+- ``POST /repos/{o}/{r}/repair-host`` 对未注册仓只自证「能读到仓」——公有仓对任何
+  人都可读。
+
+三条统一到 ``_claim_allowed``：平台管理员直接通过；其余必须是该仓上游
+maintainer/admin/owner（与解除托管、接管修复共用 ``_probe_vcs_maintainer``）；
+探测拿不到结论一律拒绝（fail-closed）。
+"""
+from __future__ import annotations
+
+import pytest
+from fastapi import HTTPException
+
+from tests.mgmt.test_issue_7632_takeover_by_vcs_role import (
+    REPO_KEY, USER, _patch_override)
+
+
+# --- _claim_allowed ---------------------------------------------------------
+
+def test_plain_member_cannot_claim(monkeypatch):
+    """上游只有 developer：无主仓不能被认领。"""
+    R, calls = _patch_override(
+        monkeypatch, perm={"is_maintainer": False, "role": "developer"})
+    assert R._claim_allowed(USER, REPO_KEY) is False
+    assert calls["perm"] == 1
+
+
+def test_maintainer_can_claim(monkeypatch):
+    """上游 maintainer/admin：可以认领。"""
+    R, _ = _patch_override(
+        monkeypatch, perm={"is_maintainer": True, "role": "maintainer"})
+    assert R._claim_allowed(USER, REPO_KEY) is True
+
+
+def test_repo_owner_can_claim_without_permission_call(monkeypatch):
+    """本人就是仓库所有者：直接通过，不需要再查协作者权限。"""
+    R, calls = _patch_override(monkeypatch, login="example-org")
+    assert R._claim_allowed(USER, REPO_KEY) is True
+    assert calls["perm"] == 0
+
+
+@pytest.mark.parametrize("exc", [HTTPException(status_code=401, detail="no cred"),
+                                 RuntimeError("upstream down")])
+def test_unknown_probe_never_allows_claim(monkeypatch, exc):
+    """探测失败/无凭据：不得被当成「有权限」。"""
+    R, _ = _patch_override(monkeypatch, probe_exc=exc)
+    assert R._claim_allowed(USER, REPO_KEY) is False
+
+
+def test_platform_admin_skips_probe(monkeypatch):
+    """平台管理员不需要上游探测。"""
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": False, "role": "guest"})
+    assert R._claim_allowed({**USER, "role": "admin"}, REPO_KEY) is True
+    assert calls["login"] == 0 and calls["perm"] == 0
+
+
+def test_claim_forbidden_is_actionable_403(monkeypatch):
+    R, _ = _patch_override(monkeypatch)
+    with pytest.raises(HTTPException) as ei:
+        R._raise_claim_forbidden(USER, REPO_KEY)
+    assert ei.value.status_code == 403
+    detail = ei.value.detail
+    assert detail["error_code"] == "REPO_CLAIM_FORBIDDEN"
+    assert "maintainer" in detail["message"] or "管理员" in detail["message"]
+
+
+# --- 写长期凭据闸门：host_user_id 为空不再直接放行 ----------------------------
+
+def _patch_bot_token_owner(monkeypatch, *, host_uid: str, perm) -> "object":
+    R, calls = _patch_override(monkeypatch, perm=perm)
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda u, rk: None)
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_host_user_id",
+                        lambda rk: host_uid)
+    return R, calls
+
+
+def test_bot_token_blocked_for_plain_member_on_orphan_repo(monkeypatch):
+    """无托管人的仓 + 上游 developer：写长期 bot 令牌必须 403。"""
+    R, calls = _patch_bot_token_owner(
+        monkeypatch, host_uid="", perm={"is_maintainer": False, "role": "developer"})
+    with pytest.raises(HTTPException) as ei:
+        R._require_repo_bot_token_owner(USER, REPO_KEY, "配置")
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "REPO_CLAIM_FORBIDDEN"
+    assert calls["perm"] == 1
+
+
+def test_bot_token_allowed_for_maintainer_on_orphan_repo(monkeypatch):
+    """上游 maintainer 认领无主仓后可以写凭据（首次绑定的正常路径）。"""
+    R, _ = _patch_bot_token_owner(
+        monkeypatch, host_uid="0", perm={"is_maintainer": True, "role": "maintainer"})
+    R._require_repo_bot_token_owner(USER, REPO_KEY, "配置")  # 不抛即通过
+
+
+def test_bot_token_gate_untouched_when_host_is_someone_else(monkeypatch):
+    """已有他人托管：仍走原 NOT_REPO_OWNER（认领闸门不参与）。"""
+    R, calls = _patch_bot_token_owner(
+        monkeypatch, host_uid="u-9", perm={"is_maintainer": False, "role": "developer"})
+    with pytest.raises(HTTPException) as ei:
+        R._require_repo_bot_token_owner(USER, REPO_KEY, "配置")
+    assert ei.value.detail["error_code"] == "NOT_REPO_OWNER"
+    assert calls["perm"] == 0
+
+def test_org_admin_can_claim_orphan_repo(monkeypatch):
+    """已登记归属的组织 owner/admin：无主仓可认领（不误伤组织代管路径）。"""
+    R, calls = _patch_override(
+        monkeypatch, row_org="org-1", org_ids=["org-1"], role="admin")
+    assert R._claim_allowed(USER, REPO_KEY) is True
+    assert calls["login"] == 0, "组织归属成立时不应再打上游探测"
+
+
+def test_org_member_cannot_claim_orphan_repo(monkeypatch):
+    """组织里的普通成员不算组织管理员。"""
+    R, calls = _patch_override(
+        monkeypatch, row_org="org-1", org_ids=["org-1"], role="member",
+        perm={"is_maintainer": False, "role": "developer"})
+    assert R._claim_allowed(USER, REPO_KEY) is False
+    assert calls["perm"] == 1

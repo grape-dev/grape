@@ -2187,6 +2187,80 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         return False
 
 
+def _recorded_org_admin(user: dict, repo_key: str) -> bool:
+    """①②已登记归属里调用者是不是该组织 owner/admin（无主仓认领的一档）。
+
+    与 ``_repo_takeover_override`` 前两档同源：托管行 ``org_id`` 与
+    ``organization.org_repo_key`` 反查。反查异常按「没有证据」处理——调用方随后
+    还会走上游探测，最终仍然是 fail-closed。
+    """
+    uid = str((user or {}).get("id") or "")
+    if not uid:
+        return False
+    from src.domains.mgmt.user.db import get_managed_repo_owner_row
+    from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
+
+    cands: list[str] = []
+    try:
+        row = get_managed_repo_owner_row(repo_key) or {}
+        _o = str(row.get("org_id") or "").strip()
+        if _o:
+            cands.append(_o)
+        cands.extend(get_org_ids_by_repo_key(repo_key) or [])
+    except Exception as _e:  # noqa: BLE001 - 组织归属不可判定不等同于有权限
+        log.debug(f"claim gate: org owner lookup failed ({repo_key}): {_e}")
+        return False
+    for _oid in dict.fromkeys(c for c in cands if c):
+        try:
+            if get_member_role(uid, _oid) in ("owner", "admin"):
+                return True
+        except Exception as _e:  # noqa: BLE001
+            log.debug(f"claim gate: member role failed ({_oid}): {_e}")
+    return False
+
+
+def _claim_allowed(user: dict, repo_key: str) -> bool:
+    """无主仓认领资格（Issue #7632 越权收口）。
+
+    此前「没有托管人 / 没登记过」的仓是谁都能认领的：
+
+    - `/host` 不校验调用者与该仓的关系，任意登录用户点一次托管就能把别处的仓
+      注册进平台并写入托管人；
+    - 写 bot token 的闸门在 ``host_user_id`` 为空时直接放行，于是该仓任意成员
+      （含只读协作者）都能塞一个长期令牌进去；
+    - 未注册仓的 ``repair-host`` 只要求「能读到仓」，公有仓对任何人都可读。
+
+    三条都改成同一口径：认领一个无主仓，必须在该仓上游是 maintainer 以上
+    （或本人就是仓库所有者）。与解除托管、接管修复共用 ``_probe_vcs_maintainer``
+    的实现与阈值，探测拿不到结论一律不放行（fail-closed）。
+    """
+    if str((user or {}).get("role") or "") == "admin" \
+            or bool((user or {}).get("is_platform_admin")):
+        return True
+    # 已登记归属的组织 owner/admin 同样可以认领（与接管前两档一致），
+    # 否则「组织管理员代失联托管人操作」会被这次收紧误伤。
+    if _recorded_org_admin(user, repo_key):
+        log.info(f"repo claim via org admin: repo={repo_key} "
+                 f"user_id={str((user or {}).get('id') or '')}")
+        return True
+    _probe = _probe_vcs_maintainer(user, *_parse_repo_key_for_probe(repo_key))
+    log.info(f"repo claim probe: repo={repo_key} "
+             f"user_id={str((user or {}).get('id') or '')} "
+             f"state={_probe['state']} role={_probe['role'] or '-'} "
+             f"reason={_probe['reason'] or '-'}")
+    return _probe["state"] == _VCS_PASS
+
+
+def _raise_claim_forbidden(user: dict, repo_key: str) -> None:
+    """无主仓认领被拒：403 + 可操作文案（告诉调用者需要什么权限）。"""
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "REPO_CLAIM_FORBIDDEN",
+        "message": "该仓库尚未登记托管人，认领需要你在这个仓库的上游平台拥有"
+                   "仓库管理员（maintainer）及以上权限",
+        "repo_key": repo_key,
+    })
+
+
 def _host_failure_status(error_code: str) -> int:
     """托管/修复失败体的 HTTP 状态（Issue #7632）。
 
@@ -3043,6 +3117,30 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # org_provision 调用生效。不要误以为 X-Org-ID 仍参与托管归属校验。
     _host_owner_conflict(_to_rk_pre(body.full_name, provider=provider), user, _org_id)
 
+    # Issue #7632 越权收口：本接口此前对「未登记 / 无托管人」的仓**没有任何成员校验**，
+    # 任意登录用户点一次托管就能把别处仓库注册进平台并写入 host_user_id。现在无主仓的
+    # 认领要求该仓上游 maintainer 以上（与解除托管、接管修复同阈值）。
+    # `request is None` 是进程内装配路径（org_provision / 场景自动装配）——平台自己发起
+    # 的建仓流程，不经过人，也不该被「认领」语义拦住。
+    if request is not None:
+        _claim_rk = _to_rk_pre(body.full_name, provider=provider)
+        try:
+            from src.domains.mgmt.user.db import (
+                get_managed_repo_owner_row as _claim_row_of)
+            _claim_row = _claim_row_of(_claim_rk) or {}
+        except Exception as _ce:  # noqa: BLE001 - 归属不可判定即拒绝（fail-closed）
+            log.warning(f"host_repo: claim gate lookup failed ({_claim_rk}): {_ce}")
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+                "message": "暂时无法确认该仓库的托管归属，请稍后重试",
+                "retryable": True})
+        _claim_uid = str(_claim_row.get("host_user_id") or "")
+        # 已有托管人（且不是本人）的情形由上面的 _host_owner_conflict 判定，这里只管
+        # 「无主」：未登记行、或历史路径 A 留下的 host_user_id=0/空。
+        if _claim_uid in ("", "0", "None") \
+                and not _claim_allowed(user, _claim_rk):
+            _raise_claim_forbidden(user, _claim_rk)
+
     # Issue #3427：凭据读侧单点解析优先——固定顺序「仓库级 bot（rc）→ 全局 bot
     # → 用户身份」。用户 token 仅作解析器全链未命中（TOKEN_MISSING /
     # TOKEN_DECRYPT_FAILED）后的身份层兜底，避免「可解密但已失效的用户 token」
@@ -3880,16 +3978,12 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     except HTTPException:
         if managed_repo_exists(repo_key):
             raise
-        _self_ok = False
-        try:
-            from src.domains.runtime.public import VcsApiClient
-            _info = VcsApiClient(_provider, api_token, owner, repo).get_repo_info() or {}
-            _self_ok = not str(_info.get("error", "") or "")
-        except Exception as _ve:
-            log.warning(f"repair_host: unregistered repo VCS self-check failed: {_ve}")
-        if not _self_ok:
-            raise
-        log.info(f"repair_host: unregistered repo {repo_key} passed VCS self-check, allow repair")
+        # Issue #671 自愈入口。Issue #7632 越权收口：「能读到仓」不等于有权认领 ——
+        # 公有仓对任何人都可读，原判定等于任意持 PAT 的用户都能 repair 未注册仓
+        # 并把 host_user_id 写成自己。改为与接管同口径：该仓上游 maintainer 以上。
+        if not _claim_allowed(user, repo_key):
+            _raise_claim_forbidden(user, repo_key)
+        log.info(f"repair_host: unregistered repo {repo_key} passed claim gate, allow repair")
 
     # Issue #7632：已由**他人**托管的行，repair 成功后会写 host_user_id=调用者（路径 B）
     # 或清零（owner 路径），等于一次静默夺权。与 /host 同口径先过归属闸门：
@@ -4581,6 +4675,11 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
                 "host_request": ("POST /repos/{owner}/{repo}/host-request"
                                  " 可通知托管人处理"),
             })
+        # Issue #7632 越权收口：无托管人的仓原来直接放行 —— 该仓任意成员（含只读
+        # 协作者）都能写一个长期 bot token 进来。写长期凭据属「认领」，同样要求
+        # 该仓上游 maintainer 以上。
+        if _host_uid in ("", "0") and not _claim_allowed(user, repo_key):
+            _raise_claim_forbidden(user, repo_key)
 
 
 @router.put("/bot-token", operation_id="repos_bot_token_set", summary="Set repository bot token", description="Sets the repository DevOps bot token and automatically adds the repo bot as a maintainer.")

@@ -47,6 +47,10 @@
       开关状态随接管审计落 `vcs_tier_enabled`。
 - [x] **第三档作用域**：只到 `/host`、`/repair-host`；`bot-token` / `rebuild-webhook` /
       `generate-webhook-secret` 传 `allow_vcs_tier=False`。
+- [x] **无主仓「认领」闸门（第六版，越权收口）**：托管人为空（未登记或历史路径 A 的 `host_user_id=0`）
+      时，`/host`、`repair-host` 与写长期凭据的四个接口统一要求①平台管理员 /②已登记组织的
+      owner-admin /③该仓上游 maintainer 以上，否则 `403 REPO_CLAIM_FORBIDDEN`，探测无结论一律拒绝；
+      未注册仓的 repair 不再用「能读到仓」自证；进程内装配路径（`request is None`）不受此闸。
 - [x] **repair-host 归属闸门**：他人托管行上普通成员修复即夺权 → 现在同口径 403
       `REPO_HOSTED_BY_OTHER`（未注册/无托管人不拦，#671 自愈保持）。
 - [x] **通道身份不再算管理员**：`tk_`/`api_key` 不再被当平台管理员
