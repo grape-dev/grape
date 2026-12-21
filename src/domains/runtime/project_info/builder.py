@@ -8,6 +8,19 @@ _GRAPH_FILE = "project-graph.md"
 _CAP_FILE = "project-capabilities.md"
 _META_FILE = ".metadata.json"
 
+# Issue #2140：降级原因码（meta.degraded_reason，机器可读、稳定可枚举）。
+# - no_source: 仓库为空（无分支/无提交），属正常可预期状态，非分析失败；
+# - worktree_prepare_failed: 分析工作树准备失败（克隆/检出/权限/网络）；
+# - codegraph_unavailable: codegraph 二进制缺失或仓库未建索引（对齐 #1374 语义）；
+# - analysis_error: 分析过程自身异常；
+# - unknown: 无法归类时的兜底。
+# degraded=true 时必写；degraded=false 时为空串（不误报）。
+DEGRADED_REASON_NO_SOURCE = "no_source"
+DEGRADED_REASON_WORKTREE_PREPARE_FAILED = "worktree_prepare_failed"
+DEGRADED_REASON_CODEGRAPH_UNAVAILABLE = "codegraph_unavailable"
+DEGRADED_REASON_ANALYSIS_ERROR = "analysis_error"
+DEGRADED_REASON_UNKNOWN = "unknown"
+
 # 各节内容上限（env 可调，便于按库/部署调节 token 预算）
 _SECTION_CAP = int(os.environ.get("PROJECT_INFO_SECTION_CAP", "3000"))
 _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
@@ -735,13 +748,19 @@ def _docs_capability_sections(doc_index: dict) -> tuple[str, str, str, str]:
     return tech, features, api, skills_agents
 
 
-def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> tuple[list, str]:
+def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> "tuple[list | None, str]":
+    """拉真实分支列表 + 默认分支。
+
+    Issue #2140 三态：branches=None 表示探测失败（网络/权限/token 异常，≠ 空仓，
+    不得据此判 no_source）；[] 表示 API 确认无分支（空仓信号）；非空列表=正常。
+    default_branch 探测失败回落空串（best-effort，与历史行为一致）。
+    """
     try:
         from src.kernel.repo import Repo
         _repo = Repo(repo_key)
         tok = token or _repo.bot_token
         if not tok:
-            return [], ""
+            return None, ""
         import urllib.request, json as _json
         _api = _repo.api_base
         _headers = {"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"}
@@ -765,7 +784,57 @@ def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> t
             pass
         return branches, default_branch
     except Exception:
-        return [], ""
+        return None, ""
+
+
+def _fetch_latest_commit(repo_key: str, owner: str, rname: str, token: str = "") -> "str | None":
+    """Issue #2140：拉默认分支最新 commit sha。
+
+    返回值三态（调用方据此区分「确认无提交」与「探测失败」）：
+    - sha 非空：默认分支有提交；
+    - ''（空串）：API 成功返回但 commits 列表为空（空仓信号）；
+    - None：探测失败（网络/权限/token 异常）——不等于空仓，不得据此判 no_source。
+    """
+    try:
+        import urllib.request
+        from src.kernel.repo import Repo
+        _repo = Repo(repo_key)
+        tok = token or _repo.bot_token
+        if not tok:
+            return None
+        import json as _json
+        _api = _repo.api_base
+        req = urllib.request.Request(
+            f"{_api}/repos/{owner}/{rname}/commits?per_page=1",
+            headers={"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"})
+        commits = _json.load(urllib.request.urlopen(req, timeout=20))
+        if commits:
+            first = commits[0]
+            return first.get("sha", "") if isinstance(first, dict) else ""
+        return ""
+    except Exception:
+        return None
+
+
+def _is_empty_repo(branches: "list | None", default_branch: str, latest_commit: "str | None") -> bool:
+    """Issue #2140：空仓判定（三信号 OR 语义，用于 degraded_reason=no_source）。
+
+    信号（以 API 确认结果为准，非本地探测失败）：
+    - branches == []：API 确认无任何分支（新建空仓）；
+    - default_branch 非空但不在 branches 列表：远端初始化中/默认分支刚被删除；
+    - latest_commit == ''：API 确认默认分支无提交。
+    探测失败（branches is None / latest_commit is None）不算空仓信号：
+    仅按已确认的信号判定，防止网络抖动误判 no_source。
+    """
+    if branches is None and latest_commit is None:
+        return False
+    if branches == []:
+        return True
+    if branches is not None and default_branch and default_branch not in branches:
+        return True
+    if latest_commit == "":
+        return True
+    return False
 
 
 def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: str, key_files: str,
@@ -820,22 +889,41 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if not meta.get("engine_version"):
         meta["engine_version"] = _codegraph_engine_version()
 
+    # 获取 main HEAD sha（用于刷新判定）——Issue #2140 抽为 _fetch_latest_commit 复用；
+    # None=探测失败（保留旧值，不据此判空仓）；''=API 确认无提交（空仓信号）；sha=有提交
     try:
-        import urllib.request
-        from src.kernel.repo import Repo
-        _repo = Repo(repo_key)
-        tok = token or _repo.bot_token
-        _api_base = _repo.api_base
-        if tok:
-            req = urllib.request.Request(
-                f"{_api_base}/repos/{owner}/{rname}/commits?per_page=1",
-                headers={"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"})
-            import json as _json
-            commits = _json.load(urllib.request.urlopen(req, timeout=20))
-            if commits:
-                meta["last_commit_sha"] = commits[0].get("sha", meta.get("last_commit_sha", ""))
+        _latest = _fetch_latest_commit(repo_key, owner, rname, token)
+        if _latest:
+            meta["last_commit_sha"] = _latest
     except Exception:
-        pass
+        _latest = None
+
+    # 真实分支提前拉取：default_branch 驱动分析副本 checkout/fetch（候选分支优先用它）
+    branches, default_branch = _fetch_branches(repo_key, owner, rname, token)
+
+    # Issue #2140：空仓判定优先级最高（QA 复审：前置到 codegraph 门之前）——
+    # 空仓属正常可预期状态（no_source），不落入通用 worktree prepare failed 分支，
+    # 且不被 codegraph_unavailable 遮蔽（codegraph 缺失环境下空仓仍返回 no_source），
+    # 调用方（技能/Agent）凭 degraded_reason 即可确认空仓，无需额外 tree/contents 探测。
+    # 三信号 OR：branches 空 / default 不在 branches / API 确认无提交；
+    # _latest None（探测失败）不参与 commit 信号，防网络抖动误判。
+    if _is_empty_repo(branches, default_branch, _latest):
+        log.info(f"project-info: empty repo detected for {repo_key} (no source), skipping analysis worktree")
+        meta["degraded"] = True
+        meta["degraded_reason"] = DEGRADED_REASON_NO_SOURCE
+        note = "仓库为空（无分支/无提交），无可分析源码"
+        if default_branch:
+            note = f"仓库为空（默认分支 {default_branch} 无内容/无提交），无可分析源码"
+        meta["note"] = note
+        meta["branches_analyzed"] = branches or ([default_branch] if default_branch else [])
+        if default_branch:
+            meta["default_branch"] = default_branch
+        meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
+        _write_meta(repo_key, meta)
+        _write_file(repo_key, _GRAPH_FILE,
+                    _build_graph_md(repo_key, meta, "仓库为空，无架构信息", "N/A", "N/A", "N/A"))
+        _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "N/A", "N/A", "N/A"))
+        return {"ok": True, "degraded": True, "reason": "no source (empty repo)"}
 
     if not _codegraph_available():
         # Issue #666（M1）：显式告警（首次 generate 完整告警，含影响与恢复指引）
@@ -845,6 +933,8 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         if not cand_source:
             arch_md = "codegraph 不可用，降级生成"
         meta["degraded"] = True
+        # Issue #2140：机器可读原因码 + note 首句声明原因类别
+        meta["degraded_reason"] = DEGRADED_REASON_CODEGRAPH_UNAVAILABLE
         note = "codegraph unavailable, generated from README + GitCode API"
         if cand_source:
             note += f"; module candidates from {cand_source} (inferred)"
@@ -858,22 +948,33 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "N/A", "N/A", "N/A"))
         return {"ok": True, "degraded": True, "reason": "codegraph unavailable"}
 
-    # 真实分支提前拉取：default_branch 驱动分析副本 checkout/fetch（候选分支优先用它）
-    branches, default_branch = _fetch_branches(repo_key, owner, rname, token)
-
     work = _ensure_analysis_worktree(repo_key, token, default_branch=default_branch)
     if not work:
         meta["degraded"] = True
-        meta["note"] = "analysis worktree prepare failed"
+        # Issue #2140：克隆/检出/权限/网络等准备失败 → worktree_prepare_failed
+        meta["degraded_reason"] = DEGRADED_REASON_WORKTREE_PREPARE_FAILED
+        meta["note"] = "analysis worktree prepare failed (clone/checkout/permission/network)"
         _write_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "analysis worktree failed"}
 
     # codegraph 探索（Issue #103：每几步续期锁，防止大仓库 build 超时）
-    arch = _codegraph_explore(work, "main entry point application startup", 10)
-    modules = _codegraph_explore(work, "module import dependency", 15)
+    try:
+        arch = _codegraph_explore(work, "main entry point application startup", 10)
+        modules = _codegraph_explore(work, "module import dependency", 15)
+    except Exception as e:
+        # Issue #2140：分析过程自身异常 → analysis_error（区别于准备失败）
+        log.warning(f"project-info analysis failed for {repo_key}: {e}")
+        meta["degraded"] = True
+        meta["degraded_reason"] = DEGRADED_REASON_ANALYSIS_ERROR
+        meta["note"] = f"analysis error: {e}"
+        _write_meta(repo_key, meta)
+        return {"ok": False, "degraded": True, "reason": "analysis error"}
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
         meta["degraded"] = True
+        # Issue #2140（QA 复审）：lock lost 无法归入既有原因类别 → unknown 兜底，
+        # 兑现文档承诺「degraded=true 时 degraded_reason 非空」。
+        meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
         meta["note"] = "build aborted: distributed lock lost"
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
@@ -882,6 +983,9 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
         meta["degraded"] = True
+        # Issue #2140（QA 复审）：lock lost 无法归入既有原因类别 → unknown 兜底，
+        # 兑现文档承诺「degraded=true 时 degraded_reason 非空」。
+        meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
         meta["note"] = "build aborted: distributed lock lost"
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
@@ -890,6 +994,9 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
         meta["degraded"] = True
+        # Issue #2140（QA 复审）：lock lost 无法归入既有原因类别 → unknown 兜底，
+        # 兑现文档承诺「degraded=true 时 degraded_reason 非空」。
+        meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
         meta["note"] = "build aborted: distributed lock lost"
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
@@ -898,6 +1005,9 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
         meta["degraded"] = True
+        # Issue #2140（QA 复审）：lock lost 无法归入既有原因类别 → unknown 兜底，
+        # 兑现文档承诺「degraded=true 时 degraded_reason 非空」。
+        meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
         meta["note"] = "build aborted: distributed lock lost"
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
@@ -906,6 +1016,9 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
         meta["degraded"] = True
+        # Issue #2140（QA 复审）：lock lost 无法归入既有原因类别 → unknown 兜底，
+        # 兑现文档承诺「degraded=true 时 degraded_reason 非空」。
+        meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
         meta["note"] = "build aborted: distributed lock lost"
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
@@ -941,6 +1054,8 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         cfg = "N/A（文档型仓库，无配置项定义）"
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
+        # Issue #2140：非降级时原因码为空串（覆盖可能残留的旧值，不误报）
+        meta["degraded_reason"] = ""
         meta["note"] = _docs_note(doc_index)
         meta["doc_files_indexed"] = doc_index.get("doc_count", 0)
         meta["doc_headings_indexed"] = sum(len(d.get("headings", [])) for d in doc_index.get("docs", []))
@@ -949,10 +1064,14 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     elif unindexed:
         log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
         meta["degraded"] = True
-        meta["note"] = "codegraph index missing (no files listed)"
+        # Issue #2140：未建索引 → codegraph_unavailable（与二进制缺失同类，对齐 #1374）
+        meta["degraded_reason"] = DEGRADED_REASON_CODEGRAPH_UNAVAILABLE
+        meta["note"] = "codegraph unavailable: index missing (no files listed)"
         meta["baseline_kind"] = "code"
     else:
         meta["degraded"] = False
+        # Issue #2140：非降级时原因码为空串（不误报，向后兼容：字段始终存在）
+        meta["degraded_reason"] = ""
         meta["note"] = ""
         meta["baseline_kind"] = "code"
     meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
