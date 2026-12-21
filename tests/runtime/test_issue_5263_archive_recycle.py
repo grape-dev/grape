@@ -261,6 +261,23 @@ class TestCapacityEnforce:
         assert wg._enforce_archive_capacity(root, now=now)["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "601"))
 
+    def test_negative_ratio_disables(self, tmp_path, monkeypatch):
+        """负比例同 <=0 关闭容量段（不得回落默认 0.05 反而开启回收）。"""
+        root = str(tmp_path / "archive")
+        now = 2_000_000_000.0
+        _stamp_issue(root, "602", now - 1 * DAY, size=10 * 1024)
+
+        class _U:
+            total = 100 * 1024
+            used = 0
+            free = total
+        monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
+        monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO", "-0.1")
+        assert wg._archive_capacity_ratio() <= 0
+        assert wg._enforce_archive_capacity(root, now=now)["dirs"] == 0
+        assert os.path.isdir(os.path.join(root, "602"))
+
     def test_probe_failure_noop(self, tmp_path, monkeypatch):
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0

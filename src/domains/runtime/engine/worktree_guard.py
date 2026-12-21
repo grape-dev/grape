@@ -43,6 +43,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -883,14 +884,21 @@ def _archive_ttl_days() -> float:
 
 
 def _archive_capacity_ratio() -> float:
+    """容量兜底比例；非法/非有限值回落默认，``<=0`` 按 env 契约关闭容量段。
+
+    Issue #5263 QA：负值不得回落默认 0.05（会把关闭写成开启），必须原样返回负值
+    交由调用方 ``_ratio <= 0`` 关闭，与 ``GRAPE_WORKTREE_ARCHIVE_TTL_DAYS`` 同语义。
+    """
     raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO") or "").strip()
     if not raw:
         return _ARCHIVE_CAPACITY_RATIO_DEFAULT
     try:
         v = float(raw)
-        return v if v >= 0 else _ARCHIVE_CAPACITY_RATIO_DEFAULT
     except ValueError:
         return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    if not math.isfinite(v):
+        return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    return v
 
 
 def _active_issue_keys() -> tuple:
