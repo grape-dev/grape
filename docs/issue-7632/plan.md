@@ -137,9 +137,10 @@ host_step/host_error），不得按「webhook_id>0 即正常」清空；否则 p
 
 1. 本 PR：补 OpenAPI responses（含 503）+ `help/api/02-repos.md` 返回码表 + 前端错误码词条
    （已完成；`contracts/released` 不动）。
-2. **不做状态语义变更**：base 上这两个端点的失败出口已是 400/403/404/409/422/429/502/503，
-   没有 `200 + status=error` 软失败出口；因此不登记 breaking，也不做「默认 200」兼容层
-   （那会把既有 4xx 折成 200，正是 A14 判定的断代）。
+2. **契约按端点分开**：`/host` 既有失败出口全是 `raise`（非 2xx），本 PR 不改其语义；
+   `/repair-host` 的 query/mismatch/create/仍无 hook 四条分支既有是 `return dict` → 200 +
+   `status=error`，本次改为 409/429/403/502 —— 属真实 breaking，已登记
+   `repos_repair_host`（`since=2.3.1rc1`）。不做「默认 200」兼容层：那等于撤回本次修复。
 3. 无数据迁移：库内凭据由对账决定。
 
 ## 数值来源（复审 B2 补充）

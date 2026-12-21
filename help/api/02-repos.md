@@ -187,22 +187,33 @@
 | 返回（限流，Issue #6160） | **429**（bot 维护者/权限查询限流），`error_code=RATE_LIMITED` + `retryable` + `retry_after`，响应头 `Retry-After`；webhook 查/建阶段限流同样落 429，`detail` 带 `step=query_webhook\|create_webhook`、`retryable`、`retry_after`（不再回 `200 + status:error`） |
 
 设置页「一键修复」的调用顺序是 `webhook/rebuild` → `rehost` → **`repair-host`**：
-前两者写长期凭据（bot token / 验签密钥），归属口径只认原托管人或平台管理员；若调用者是
-### 契约兼容出口与探活自愈
+前两者写长期凭据（bot token / 验签密钥），归属口径只认原托管人或平台管理员；
+若调用者在该仓上游是 `admin`/`owner` 但不是原托管人，前两步会 403，前端**自动降级**到
+`/repair-host`（同一套三档归属闸门 + 失败后一次上游对账）。
 
-**失败响应契约**：`POST /api/repos/host` 与 `POST /api/repos/{owner}/{repo}/repair-host`
-的失败一律是**非 2xx**（400/403/404/409/422/429/502/503 + detail 全字段），与既有行为一致
-——这两个端点本来就没有 `200 + status=error` 的软失败出口，本 PR 不改变状态语义，因此
-不登记 breaking、也不提供兼容开关。调用方按 `status>=400` 判失败、按 `error_code` 分流即可
-（`retryable`/`retry_after` 决定是否退避）。成功响应仍是 200；半截托管用
-`is_hosted`/`host_status` 判定，不要仅凭状态码（见 #6425 的 `repos_host` 200 语义登记）。
+### 失败响应契约与探活自愈
+
+**失败响应契约**（两个端点**不一样**，别一概而论）：
+
+- `POST /api/repos/host`：**状态语义未变**。它的每条失败出口在既有实现里就是
+  `raise HTTPException(400/403/404/409/422/429/502/503)`，本 PR 只是把声明补进 OpenAPI。
+- `POST /api/repos/{owner}/{repo}/repair-host`：**有 breaking**。既有实现里
+  「查询 webhook 失败 / 复用冲突(`webhook_mismatch`) / 创建 webhook 失败 / 建完仍无 hook」
+  这四条分支是 `return {...status:"error"...}` → HTTP **200**；本 PR 改为抛
+  409/429/403/502（`detail` 字段集不变：`status/host_status/step/missing/message`，
+  限流另带 `retryable/retry_after`）。已登记 `repos_repair_host` 失败响应 breaking
+  （`contracts/required_operations.json`，`since=2.3.1rc1`，随发版进
+  `contracts/released/<version>.json`），发布说明须点名「按 2xx 判成功、从 body 读
+  `status`」的调用方需改为按状态码判失败、按 `error_code` 分流。
+
+**不做兼容开关**：把 `repair-host` 默认回 200 等于把本次修复（失败被当成功 → 对账在错误
+状态上决策）撤回去，是 #7632 的事故形态本身；所以只登记 breaking，不提供 legacy 出口。
+成功响应仍是 200；半截托管用 `is_hosted`/`host_status` 判定，不要仅凭状态码
+（见 #6425 的 `repos_host` 200 语义登记）。
 
 **探活自愈**：定时探活不再跳过 `webhook_id=0` 的托管行——托管过的行若上游已存在指向本平台
 回调的 hook，会把 id 回填（**不动验签密钥**，审计 `repos_webhook_backfill`）；没有才置
 `webhook_missing` 待修复。只登记/浏览过、从未托管的行不探，避免误报。
-
-该仓上游 `admin`/`owner` 但不是原托管人，前两步会 403，前端**自动降级**到
-`/repair-host`（同一套三档归属闸门 + 失败后一次上游对账）。
 
 ---
 
