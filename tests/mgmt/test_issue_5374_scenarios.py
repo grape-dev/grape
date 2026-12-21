@@ -498,7 +498,7 @@ def test_s16_host_repo_path_a_persists_random_secret_without_clearing(monkeypatc
                         lambda *a, **kw: added.append(kw) or True)
     monkeypatch.setattr(db, "clear_managed_repo_webhook_secret",
                         lambda rk, **kw: cleared.append(rk) or True)
-    monkeypatch.setattr(db, "get_managed_repo_owner_row", lambda rk: None)
+    monkeypatch.setattr(db, "get_managed_repo_owner_row_strict", lambda rk: None)
     monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
@@ -637,7 +637,7 @@ def test_s19_host_repo_path_b_permission_uses_owner_classifier(monkeypatch):
     monkeypatch.setattr(db, "set_host_status", lambda *a, **kw: None)
     monkeypatch.setattr(db, "upsert_host_status", lambda *a, **kw: None)
     monkeypatch.setattr(db, "add_managed_repo", lambda *a, **kw: True)
-    monkeypatch.setattr(db, "get_managed_repo_owner_row", lambda rk: None)
+    monkeypatch.setattr(db, "get_managed_repo_owner_row_strict", lambda rk: None)
     monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})

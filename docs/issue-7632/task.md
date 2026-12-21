@@ -71,7 +71,7 @@
 - [x] **GitLab 占位行** `webhook_id=None`（重托管不清既有 id）。
 - [x] **冷却表并发安全**：`_FAILURE_RECONCILE_AT` 读写/裁剪统一持 `threading.Lock`。
 - [x] **对账审计实证**：`tests/mgmt/test_issue_7632_audit.py` 断言
-      `grape_t_obs_track_audit` 有 `webhook.failure_reconcile` 行（该通道无 mgmt
+      自域审计表有 `webhook.failure_reconcile` 行（该通道无 mgmt
       `EVENT_TYPES` 白名单；`log_audit` 白名单不作用于 insight 自域审计）。
 - [ ] **本单不做（已登记，见 spec「本单不做」）**：验收 2 存量空壳行自动发现（探活仍
       `if not expected_wh: continue`）、验收 3 失败行写 org_id/is_org_repo、验收 4 的

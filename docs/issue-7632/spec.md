@@ -63,7 +63,7 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
    对账的 `missing` 分支因此恢复可达（真删场景清脏 id、密钥保留）。
 2. **归属接管（第四版：三档）**：`_repo_takeover_override` 不看请求体里的 `org_id`，
    也不接受「namespace 匹配」的旁证。归属证据三档：
-   - ① 托管行 `managed_repos.org_id` 非空 → 该组织 `owner`/`admin` 放行；
+   - ① 托管行 `org_id`（托管记录里的组织字段）非空 → 该组织 `owner`/`admin` 放行；
    - ② `organization.org_repo_key` 指向本仓（org_provision 的「归属回收 → 重托管」依赖
      这条记录）→ 同上；
    - ③ ①②都不成立时，调用者在该仓 VCS 侧是 `maintainer`/`admin`（或仓库所有者）→ 放行。
@@ -94,7 +94,7 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
      处理（直接 403、不进第三档），`repair_host` 的归属行读取异常返回 503
      `REPO_OWNERSHIP_CHECK_UNAVAILABLE`——DB 抖动不能让上游角色顶替组织边界。
    - 对账只改已注册行（CS5-16）：`webhook.failure_reconcile` 落库前判 `managed_repo_exists`，
-     未注册仓只写失败台账 `grape_t_repo_host_failures` + 审计，绝不 INSERT `managed_repos`
+     未注册仓只写托管失败台账 + 审计，绝不 INSERT 托管主表
      （否则 `managed_repo_exists` 由 False 变 True，短路 #671 未注册仓自愈与 bind 的 404 守卫）。
    - 通道身份不算权限身份：`tk_` 会话令牌与 `api_key` 不再被当作平台管理员
      （`_require_repo_bot_token_owner`、`repo_credential_guard._is_platform_admin`）；
@@ -115,7 +115,7 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
    `unknown` 也进 60s 冷却（单令牌 `cool_unknown=True`；多令牌整轮结束后记一次）。
 7. **对账审计的落库通道（复核结论：已在写，无需登记 mgmt 白名单）**：
    `_audit_webhook_event` 走 `insight.public.audit_track_event` →
-   `grape_t_obs_track_audit`（自域审计表，**没有** event_type 白名单）；mgmt
+   自域审计表（**没有** event_type 白名单）；mgmt
    `auth/audit.py` 的 `EVENT_TYPES` 只作用于 `log_audit`，不作用于这条通道。
    与 `webhook.rebuild` / `webhook.stale_clear` 同源。用例
    `test_issue_7632_audit.py` 直接断言目标表有一行，防止「以为留痕、实际零行」。

@@ -2071,6 +2071,31 @@ def get_managed_repo_owner_row(repo_key: str) -> "dict | None":
             "host_status": row[6] or ""}
 
 
+def get_managed_repo_owner_row_strict(repo_key: str) -> "dict | None":
+    """读单行托管归属；**读取失败向上抛**，不把 DB 故障伪装成「没有这一行」。
+
+    Issue #7632 复审 P2：``get_managed_repo_owner_row`` 在 except 里 return None，
+    调用方无法区分「未注册 / 无行」与「读失败」——归属闸门在 DB 抖动时会拿到空行，
+    把「不可判定」当成「无托管人」放行。需要 fail-closed 的守卫（接管/认领/修复
+    托管/写长期凭据）用本函数：行不存在仍返回 ``None``（这是确定结论），读取异常
+    向上抛，由调用方翻成 403/503。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "SELECT repo_key, repo_owner, repo_name, webhook_id, org_id, "
+            "host_user_id, host_status FROM managed_repos WHERE repo_key=? LIMIT 1",
+            (repo_key,))
+        row = c.fetchone()
+    if not row:
+        return None
+    return {"repo_key": row[0], "repo_owner": row[1], "repo_name": row[2],
+            "webhook_id": row[3], "org_id": row[4] or "", "host_user_id": row[5] or "",
+            "host_status": row[6] or ""}
+
+
 def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
                         error: str = "", provider: str = "") -> bool:
     """未注册仓库的托管失败诊断落库（Issue #5472）。

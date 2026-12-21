@@ -123,3 +123,36 @@ def test_org_member_cannot_claim_orphan_repo(monkeypatch):
         perm={"is_maintainer": False, "role": "developer"})
     assert R._claim_allowed(USER, REPO_KEY) is False
     assert calls["perm"] == 1
+
+
+# --- P2：归属读失败必须与「没有这一行」区分 -----------------------------------
+
+def _break_ownership_read(monkeypatch):
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.db.get_managed_repo_owner_row_strict",
+        lambda rk: (_ for _ in ()).throw(RuntimeError("db down")))
+
+
+def test_claim_denied_when_ownership_read_fails(monkeypatch):
+    """DB 读失败不得被当成「无托管人」放行认领。"""
+    R, _ = _patch_override(monkeypatch)
+    _break_ownership_read(monkeypatch)
+    assert R._claim_allowed(USER, REPO_KEY) is False
+
+
+def test_host_owner_conflict_read_failure_is_503(monkeypatch):
+    """/host 的前置归属校验：读失败 → 503（retryable），不是放行。"""
+    R, _ = _patch_override(monkeypatch)
+    _break_ownership_read(monkeypatch)
+    with pytest.raises(HTTPException) as ei:
+        R._host_owner_conflict(REPO_KEY, USER, "")
+    assert ei.value.status_code == 503
+    assert ei.value.detail["error_code"] == "REPO_OWNERSHIP_CHECK_UNAVAILABLE"
+
+
+def test_takeover_override_read_failure_denies(monkeypatch):
+    """接管判定读失败 → 不接管（外层 except 已按不放行处理）。"""
+    R, _ = _patch_override(monkeypatch,
+                           perm={"is_maintainer": True, "role": "admin"})
+    _break_ownership_read(monkeypatch)
+    assert R._repo_takeover_override(USER, REPO_KEY) is False

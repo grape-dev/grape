@@ -24,7 +24,7 @@ def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
     from src.domains.mgmt.routes import repos as R
 
     monkeypatch.setattr(
-        "src.domains.mgmt.user.db.get_managed_repo_owner_row",
+        "src.domains.mgmt.user.db.get_managed_repo_owner_row_strict",
         lambda rk: {"org_id": row_org, "host_user_id": "u-2"})
     monkeypatch.setattr(
         "src.domains.mgmt.user.org_db.get_org_ids_by_repo_key",
@@ -151,7 +151,7 @@ def test_repair_host_rejects_plain_member_takeover(monkeypatch):
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
-    monkeypatch.setattr(mdb, "get_managed_repo_owner_row",
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row_strict",
                         lambda rk: {"host_user_id": "999", "host_login": "other-user"})
     monkeypatch.setattr(R, "_repo_takeover_override", lambda *a, **k: False)
 
@@ -251,7 +251,7 @@ def test_repair_host_allows_vcs_maintainer(monkeypatch):
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
-    monkeypatch.setattr(mdb, "get_managed_repo_owner_row",
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row_strict",
                         lambda rk: {"host_user_id": "999", "host_login": "other-user"})
     monkeypatch.setattr(R, "_repo_takeover_override", lambda *a, **k: True)
     # 过了归属闸门后必然进入上游流程：让后续首个依赖直接抛，证明闸门已放行。
@@ -276,7 +276,7 @@ def test_repair_host_fails_closed_when_ownership_lookup_errors(monkeypatch):
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
-    monkeypatch.setattr(mdb, "get_managed_repo_owner_row",
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row_strict",
                         lambda rk: (_ for _ in ()).throw(RuntimeError("db locked")))
 
     with pytest.raises(HTTPException) as ei:

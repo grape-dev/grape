@@ -2137,10 +2137,10 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
     每次放行都落 ``repos_host_takeover`` 审计（旧/新托管人 + 依据档位 + vcs_role）。
     """
     try:
-        from src.domains.mgmt.user.db import get_managed_repo_owner_row
+        from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
         from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
 
-        row = get_managed_repo_owner_row(repo_key) or {}
+        row = get_managed_repo_owner_row_strict(repo_key) or {}
         uid = str((user or {}).get("id") or "")
         if not uid:
             return False
@@ -2197,12 +2197,12 @@ def _recorded_org_admin(user: dict, repo_key: str) -> bool:
     uid = str((user or {}).get("id") or "")
     if not uid:
         return False
-    from src.domains.mgmt.user.db import get_managed_repo_owner_row
+    from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
     from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
 
     cands: list[str] = []
     try:
-        row = get_managed_repo_owner_row(repo_key) or {}
+        row = get_managed_repo_owner_row_strict(repo_key) or {}
         _o = str(row.get("org_id") or "").strip()
         if _o:
             cands.append(_o)
@@ -2314,9 +2314,18 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
     同一用户/同一组织重复托管视为幂等重入（继续走后续流程，不额外建 hook）；
     历史路径 A 托管（host_user_id 为空）不拦，保持存量语义。
     """
-    from src.domains.mgmt.user.db import get_managed_repo_owner_row
+    from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
 
-    row = get_managed_repo_owner_row(repo_key)
+    # Issue #7632 复审 P2：读失败必须与「没有这一行」区分开——DB 抖动时把
+    # 「不可判定」当「无托管人」会直接放行一次托管。这里翻成 503（retryable）。
+    try:
+        row = get_managed_repo_owner_row_strict(repo_key)
+    except Exception as _e:  # noqa: BLE001 - 归属不可判定即拒绝
+        log.warning(f"host owner conflict: ownership lookup failed ({repo_key}): {_e}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+            "message": "暂时无法确认该仓库的托管归属，请稍后重试",
+            "retryable": True})
     if not row:
         return
     uid = str((user or {}).get("id") or "")
@@ -3126,7 +3135,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         _claim_rk = _to_rk_pre(body.full_name, provider=provider)
         try:
             from src.domains.mgmt.user.db import (
-                get_managed_repo_owner_row as _claim_row_of)
+                get_managed_repo_owner_row_strict as _claim_row_of)
             _claim_row = _claim_row_of(_claim_rk) or {}
         except Exception as _ce:  # noqa: BLE001 - 归属不可判定即拒绝（fail-closed）
             log.warning(f"host_repo: claim gate lookup failed ({_claim_rk}): {_ce}")
@@ -3990,8 +3999,8 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     # 组织 owner/admin 或该仓 VCS maintainer 以上才放行，其余 403（未注册/无托管人不拦，
     # 保住 Issue #671 的自愈路径）。
     try:
-        from src.domains.mgmt.user.db import get_managed_repo_owner_row
-        _row = get_managed_repo_owner_row(repo_key) or {}
+        from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
+        _row = get_managed_repo_owner_row_strict(repo_key) or {}
         _row_uid = str(_row.get("host_user_id") or "")
         if _row_uid and _row_uid not in ("0", "None") \
                 and _row_uid != str(user.get("id") or "") \

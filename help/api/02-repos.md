@@ -104,7 +104,8 @@
 请求体（RepoAction）：`{"full_name": "owner/repo"}`
 
 | 出参 | `{"full_name", "webhook_id", "host_warning", "message"}` |
-| 返回 | 200；托管失败不中断，返回 host_warning |
+| 返回 | 200 = 成功（`host_warning` 仅表示成功但有告警）；**托管失败不再以 2xx 返回**（Issue #7632）：403 权限/凭据 / 409 `webhook_mismatch` / 429 限流 / 502 其它上游失败，失败体在 `detail`，字段同 `{status, host_status, step, missing, message, code, error_code}` |
+| 返回（无主仓认领被拒） | 403 `REPO_CLAIM_FORBIDDEN`：托管人为空时，只有平台管理员、该仓已登记组织的 owner/admin、或该仓上游 `maintainer` 以上可以托管 |
 | 返回（限流，Issue #6160） | **429**，`detail={code:429, error_code:"RATE_LIMITED", retryable:true, retry_after:<秒，默认取上游 Retry-After 原值>, message, host_status, step}`，响应头带 `Retry-After`；文案「操作过于频繁，请 N 分钟后重试」|
 
 ---
