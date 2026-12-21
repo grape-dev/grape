@@ -543,9 +543,26 @@ def test_completed_after_a2a_writes_recovered_once(monkeypatch):
     assert _error_codes().count(RECOVERED) == 1
 
 
+def test_premature_end_keeps_missing_and_recovered(monkeypatch):
+    """疑似提前结束也写 errors：原始 MISSING 与自愈标记必须同时可见。
+
+    errors 是整列写入，收尾时的结构化错误项不得把先写的标记挤掉。
+    """
+    from src.domains.runtime.engine import service as svc
+
+    _seed()
+    _set_errors([{"error_code": "HANDOFF_MISSING", "attempt": 1}])
+    append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
+                 payload={"issue_number": ISSUE_NUM}, status="queued")
+    assert svc.complete_task(
+        TASK, f"{svc.premature_end_marker()} 未走到收尾", 0) is None
+    codes = _error_codes()
+    assert "HANDOFF_MISSING" in codes
+    assert codes.count(RECOVERED) == 1
+
+
 def test_endpoint_path_writes_recovered_only_via_complete(monkeypatch):
     """自报端点路径：终态仍由流结束定案 → RECOVERED 只在 complete_task 落一次。"""
-    from src.domains.runtime import handoff_guard
     from src.domains.runtime.engine import service as svc
 
     _seed()

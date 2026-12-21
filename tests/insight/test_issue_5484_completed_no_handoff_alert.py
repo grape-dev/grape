@@ -195,6 +195,31 @@ class TestSeedRule:
         assert "HANDOFF_MISSING" in text and "HANDOFF_RECOVERED" in text
         assert runtime_public.HANDOFF_RECOVERED_SIGNATURE == "HANDOFF_RECOVERED"
 
+    def test_seed_migrates_only_legacy_description(self):
+        """Issue #7026：存量行按旧文案定向迁移；运维改过的描述不被覆盖。"""
+        legacy = ("近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
+                  "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）")
+        custom = "本仓库自定义描述"
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM obs_alert_rules WHERE name=?", (RULE,))
+            c.execute(
+                "INSERT INTO obs_alert_rules (name, kind, level, metric, comparator, threshold,"
+                " window_sec, for_sec, severity, dim_filter, enabled, notify_channels,"
+                " description, seed_source) VALUES (?,?,?,?,?,?,?,?,?,'',1,'',?,?)",
+                (RULE, "metric", "user", RULE, "gt", 0, 3600, 0, "warning",
+                 legacy, "GrapeCompletedNoHandoff"))
+            db.commit()
+        assert al.seed_rules() >= 1
+        row = next(r for r in al.list_rules() if r["name"] == RULE)
+        assert "自动补派下游" not in row["description"] and "续跑" in row["description"]
+        assert al.seed_rules() == 0, "已迁移后不再重复计入"
+
+        _set_rule(description=custom)
+        al.seed_rules()
+        row = next(r for r in al.list_rules() if r["name"] == RULE)
+        assert row["description"] == custom
+
     def test_seed_is_idempotent(self):
         with db_lock:
             db.cursor().execute("DELETE FROM obs_alert_rules WHERE name=?", (RULE,))
