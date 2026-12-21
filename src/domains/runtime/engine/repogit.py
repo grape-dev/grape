@@ -11477,10 +11477,13 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 # 仅刷新 ref，不移动已对齐的 HEAD、不做 ff。只读/离线失败仅告警。
                 # `_bs_refreshed` 仅表示 fetch 成功（succeeded）；失败不抑制闸门内重试。
                 if is_inspector_agent(agent_type):
+                    # 共用 refs 的 worktree 锁外已刷新 origin/<base>，锁内只写本地 ref；
+                    # `clone --shared` 降级建树持有独立 origin refs，预取刷不到它，以及
+                    # 预刷新失败时，都必须回退锁内 fetch，否则会把陈旧 origin 写进本地基线。
                     _bs_origin, _bs_local = _refresh_baseline_ref(
                         issue_dir, base_branch, token=token, repo_key=repo_key,
-                        fetch=False)
-                    _bs_refreshed = bool(_bs_origin) and _base_ref_visible
+                        fetch=not _base_ref_visible)
+                    _bs_refreshed = bool(_bs_origin)
                     log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
                              f"agent={agent_type} baseline={base_branch} "
                              f"attempted=True succeeded={_bs_refreshed} "

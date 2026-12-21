@@ -42,6 +42,11 @@ HEAVY_CALLS = {
     "subprocess.call",
     "subprocess.check_output",
     "subprocess.check_call",
+    "terminate_process_tree",
+    "kill_process_tree",
+    "_kill_engine_pid",
+    "os.kill",
+    "os.killpg",
 }
 HEAVY_SUBSTR = ("kill_stale", "subprocess", "urlopen")
 # _run_git / _run_git_retry 只在字面参数做网络/重写动作时算重活。
@@ -72,6 +77,22 @@ def _prefetch_retry(node: ast.Call) -> bool:
         if (isinstance(kw.value, ast.UnaryOp) and isinstance(kw.value.op, ast.Not)
                 and isinstance(kw.value.operand, ast.Name)
                 and kw.value.operand.id == "_base_prefetched"):
+            return True
+    return False
+
+
+def _base_ref_visible_fetch(node: ast.Call) -> bool:
+    """``fetch=not _base_ref_visible``：共用 refs 已预取/预取失败时的锁内 fetch 例外。
+
+    共用 refs 且锁外预取成功时只读；`clone --shared` 独立 origin refs 或预取失败时
+    运行时确实会在锁内 fetch，故作为显式例外独立登记进 baseline 纳入棘轮。
+    """
+    for kw in node.keywords:
+        if kw.arg != "fetch":
+            continue
+        if (isinstance(kw.value, ast.UnaryOp) and isinstance(kw.value.op, ast.Not)
+                and isinstance(kw.value.operand, ast.Name)
+                and kw.value.operand.id == "_base_ref_visible"):
             return True
     return False
 
@@ -124,6 +145,10 @@ def _heavy_labels(body: list[ast.stmt]) -> list[str]:
             if short in _FETCH_HELPERS and _prefetch_retry(node):
                 # 显式例外：预刷新失败时的锁内重试，登记进 baseline 纳入棘轮。
                 labels.append(f"{short}:prefetch_retry")
+                continue
+            if short in _FETCH_HELPERS and _base_ref_visible_fetch(node):
+                # 显式例外：共享 refs 不可见（clone --shared / 预取失败）时的锁内 fetch。
+                labels.append(f"{short}:base_ref_visible_fetch")
                 continue
             if name in HEAVY_CALLS or short in HEAVY_CALLS or short in LOCK_NAMES:
                 if short in LOCK_NAMES:

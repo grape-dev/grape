@@ -3074,7 +3074,11 @@ def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[int] | Non
     返回 ``[]`` 才是确认无匹配进程，此时回收无需杀进程。
     """
     from src.domains.runtime.engine.os_adapter import probe_process_by_cwd
-    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
+    cwd = _remap_cwd(task.get("cwd") or "")
+    if not cwd:
+        # cwd 未知就没有归属判据：回落进程自身 cwd 会探测并终止宿主目录下的引擎。
+        log.warning(f"_stale_engine_pids({backend}) no cwd, skip this round")
+        return None
     try:
         return list(probe_process_by_cwd(backend, cwd))
     except Exception as e:
@@ -3082,12 +3086,17 @@ def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[int] | Non
         return None
 
 
-def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode") -> bool:
+def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode", *,
+                     rescan_workspace: bool = True) -> bool:
     """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后走统一进程树终止底层。
 
     统一走 ``terminate_process_tree``：SIGTERM → ``TERM_GRACE_SECONDS`` 宽限 →
-    仅对「同 start-ticks」的 survivor 升级 SIGKILL，并反查 cwd 内逃逸进程，避免
-    pinned 与 sweep 两条路径各自维护一份终止节奏。
+    仅对「同 start-ticks」的 survivor 升级 SIGKILL。
+
+    ``rescan_workspace`` 决定是否让底层按 cwd 反查组外逃逸进程：sweep 路径按 cwd
+    枚举候选，需要反查补齐；pinned 路径只终止回收前快照到的 pid——回收把行置回
+    queued 后，同一 cwd 可能已起新引擎，按 cwd 反查会把新引擎并进终止名单。
+    Windows 探测按命令行匹配，不按 cwd 过滤（平台差异），故此处不做 cwd 复核。
     """
     from src.domains.runtime.engine.os_adapter import (
         is_windows, terminate_process_tree, dir_within, proc_cwd, TERM_GRACE_SECONDS)
@@ -3096,7 +3105,9 @@ def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode") -> bool:
         if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
             log.debug(f"skip pinned pid={pid}: cwd mismatch")
             return False
-    facts = terminate_process_tree(pid, workspace=cwd, grace_seconds=TERM_GRACE_SECONDS)
+    facts = terminate_process_tree(
+        pid, workspace=cwd if rescan_workspace else None,
+        grace_seconds=TERM_GRACE_SECONDS)
     if facts["killed"]:
         log.info(f"killed {backend} pid={pid} killed={facts['killed']} "
                  f"escaped={facts['escaped']} escalated={facts['escalated']}")
@@ -3160,13 +3171,15 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
         "dsh": ["dsh headless"],
     }.get(backend, ["opencode run"])
 
-    # pids 给定：只终止回收前快照到的旧 pid，回收后新启动的同 cwd 引擎不在快照内。
-    # 未给定（sweep 路径）：先按 cwd/命令行枚举，再走同一终止底层。
-    _targets = pids if pids is not None else _discover_stale_engine_pids(backend, cwd, patterns)
+    # pids 给定：只终止回收前快照到的旧 pid，回收后新启动的同 cwd 引擎不在快照内，
+    # 底层也不得按 cwd 反查（否则会把新引擎并进名单）。
+    # 未给定（sweep 路径）：先按 cwd/命令行枚举，再走同一终止底层并保留 cwd 反查。
+    _snapshot = pids is not None
+    _targets = pids if _snapshot else _discover_stale_engine_pids(backend, cwd, patterns)
     killed_any = False
     for pid in _targets:
         try:
-            if _kill_engine_pid(pid, cwd, backend):
+            if _kill_engine_pid(pid, cwd, backend, rescan_workspace=not _snapshot):
                 killed_any = True
         except Exception as e:
             log.debug(f"skip pid={pid}: {e}")

@@ -803,13 +803,47 @@ def terminate_process_tree(pid: int, force: bool = False, *,
         return facts
     if _IS_WINDOWS:
         import subprocess as _sp
-        flags = ["/T", "/F"] if force else ["/T"]
-        try:
-            rc = _sp.run(["taskkill"] + flags + ["/PID", str(pid)],
-                         capture_output=True, timeout=10).returncode
-        except Exception:
+        import time as _time
+
+        def _taskkill(target: int, hard: bool) -> bool:
+            flags = ["/T", "/F"] if hard else ["/T"]
+            try:
+                return _sp.run(["taskkill"] + flags + ["/PID", str(target)],
+                               capture_output=True, timeout=10).returncode == 0
+            except Exception:
+                return False
+
+        def _alive(target: int) -> bool:
+            try:
+                out = _sp.run(["tasklist", "/FI", f"PID eq {target}", "/FO", "CSV", "/NH"],
+                              capture_output=True, text=True, timeout=10).stdout or ""
+            except Exception:
+                # 无法确认时按存活处理，让升级路径兜底，避免静默放过不响应关闭的进程。
+                return True
+            return f'"{target}"' in out
+
+        # Windows 同样遵守两级节奏：先 /T 发关闭，宽限到点仍在的再 /F 强杀；force
+        # 直接强杀。只发一次 /T 会把「不响应关闭消息」的引擎留在原地（旧实现三秒后
+        # 会 /F），回收行已置 queued 后旧引擎仍存活，新旧实例同 cwd 并跑。
+        if force:
+            if _taskkill(pid, True):
+                facts["killed"] = [pid]
+            else:
+                facts["failed"] = [pid]
             return facts
-        if rc == 0:
+        if not _taskkill(pid, False):
+            facts["failed"] = [pid]
+            return facts
+        facts["killed"] = [pid]
+        if grace_seconds is None or grace_seconds <= 0:
+            return facts
+        deadline = _time.monotonic() + float(grace_seconds)
+        while _alive(pid) and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        if not _alive(pid):
+            return facts
+        facts["escalated"] = True
+        if _taskkill(pid, True):
             facts["killed"] = [pid]
         else:
             facts["failed"] = [pid]
@@ -879,6 +913,9 @@ def probe_process_by_cwd(backend: str, cwd: str) -> list[int]:
     与 ``find_process_by_cwd`` 的区别只在失败口径：空列表仅表示「确实没有匹配
     进程」，pgrep/wmic 超时或异常必须抛出，让调用方无法把「没探测到」错当成
     「没有旧进程」进而回收任务（否则新旧引擎可能在同一 cwd 并跑）。
+
+    平台差异：POSIX 按 ``pgrep -f`` + ``/proc/<pid>/cwd`` 双重过滤；Windows 只有
+    ``wmic`` 命令行匹配，无 cwd 过滤（既有口径），调用方在 Windows 不做 cwd 复核。
     """
     if backend == "atomcode":
         from src.domains.runtime.agents.executor import active_task_processes

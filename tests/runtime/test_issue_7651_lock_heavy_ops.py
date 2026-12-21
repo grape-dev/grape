@@ -21,6 +21,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
 from src.domains.runtime.engine import agent as agent_mod  # noqa: E402
+from src.domains.runtime.engine import os_adapter  # noqa: E402
 from src.domains.runtime.engine import repogit  # noqa: E402
 from src.domains.runtime.engine import service as svc  # noqa: E402
 
@@ -85,11 +86,12 @@ def test_claim_recovers_and_enumerates_before_lock():
 
 class _ReadCursor:
     def __init__(self, stale_rows, active_ids=None, raise_activity=False,
-                 raise_detail=False):
+                 raise_detail=False, detail_cwd="/tmp/wt"):
         self.stale_rows = stale_rows
         self.active_ids = active_ids or []
         self.raise_activity = raise_activity
         self.raise_detail = raise_detail
+        self.detail_cwd = detail_cwd
         self.sqls: list[str] = []
 
     def execute(self, sql, params=()):
@@ -105,7 +107,7 @@ class _ReadCursor:
         elif "FROM agent_tasks" in sql and " IN (" in sql.upper():
             if self.raise_detail:
                 raise RuntimeError("agent_tasks detail unavailable")
-            self._rows = [(r[0], "/tmp/wt", r[1], "coding") for r in self.stale_rows]
+            self._rows = [(r[0], self.detail_cwd, r[1], "coding") for r in self.stale_rows]
         else:
             self._rows = []
 
@@ -294,6 +296,96 @@ def test_recover_recovers_when_probe_finds_no_process(monkeypatch):
     assert killed == [("t_1", [])], "空快照调 kill 但不带 pid"
 
 
+def test_recover_skips_tasks_without_cwd(monkeypatch):
+    """cwd 为空时没有归属判据，不得回落到进程自身目录探测后回收。"""
+    stale = [("t_1", 1, 0, 0)]
+    c = _ReadCursor(stale, detail_cwd="")
+    db = _Db()
+    state = {"depth": 0, "entered": 0}
+    killed = []
+    monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [])
+    monkeypatch.setattr(agent_mod, "_kill_stale_engine",
+                        lambda task, backend, pids=None: killed.append(task["id"]))
+
+    svc._recover_stale_dispatched()
+
+    assert db.cur.updates == 0, "cwd 未确认的任务不得 requeue"
+    assert killed == [], "cwd 未确认的任务不得杀进程"
+    assert state["entered"] == 0, "cwd 未确认时不应进入回收事务"
+
+
+def test_recover_skips_tasks_without_backend(monkeypatch):
+    """runtime_id 缺失导致 backend 映射不可用：跳过，不按 opencode 默认探测回收。"""
+    stale = [("t_1", 0, 0, 0)]
+    c = _ReadCursor(stale)
+    db = _Db()
+    state = {"depth": 0, "entered": 0}
+    killed = []
+    monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [])
+    monkeypatch.setattr(agent_mod, "_kill_stale_engine",
+                        lambda task, backend, pids=None: killed.append(task["id"]))
+
+    svc._recover_stale_dispatched()
+
+    assert db.cur.updates == 0, "backend 未确认的任务不得 requeue"
+    assert killed == [], "backend 未确认的任务不得杀进程"
+    assert state["entered"] == 0, "backend 未确认时不应进入回收事务"
+
+
+def test_stale_engine_pids_requires_cwd(monkeypatch):
+    calls = []
+    monkeypatch.setattr(os_adapter, "probe_process_by_cwd",
+                        lambda *a, **k: calls.append(a) or [])
+    assert agent_mod._stale_engine_pids({"cwd": "", "id": "t_1"}) is None
+    assert calls == [], "空 cwd 不得回落到进程自身目录探测"
+
+
+def test_pinned_kill_does_not_rescan_workspace(monkeypatch):
+    """快照 kill 关闭 cwd 反查：回收后同 cwd 新引擎不会被并进终止名单。"""
+    calls = []
+
+    def _fake(pid, force=False, *, grace_seconds=None, workspace=None, snapshot=None):
+        calls.append(workspace)
+        return {"killed": [pid], "escaped": [], "failed": [], "escalated": False}
+
+    monkeypatch.setattr(os_adapter, "terminate_process_tree", _fake)
+    monkeypatch.setattr(os_adapter, "is_windows", lambda: False)
+    monkeypatch.setattr(os_adapter, "proc_cwd", lambda pid: "/tmp/wt")
+    monkeypatch.setattr(os_adapter, "dir_within", lambda p, r: True)
+
+    agent_mod._kill_stale_engine({"cwd": "/tmp/wt"}, "opencode", pids=[123])
+    assert calls == [None], "pinned 路径不得让底层按 cwd 反查"
+
+
+def test_windows_terminate_escalates_to_force(monkeypatch):
+    """Windows 上不响应 /T 的引擎必须在宽限后升级 /F，否则回收后仍新旧并跑。"""
+    tasks = []
+
+    class _R:
+        def __init__(self, rc, out=""):
+            self.returncode = rc
+            self.stdout = out
+
+    def _run(argv, **kw):
+        tasks.append(argv)
+        if argv[0] == "taskkill":
+            return _R(0)
+        return _R(0, '"node.exe","4242","Console","1","10 K"\n')
+
+    monkeypatch.setattr(os_adapter, "_IS_WINDOWS", True)
+    monkeypatch.setattr(subprocess, "run", _run)
+
+    facts = os_adapter.terminate_process_tree(4242, grace_seconds=0.01)
+    assert facts["escalated"] is True
+    assert any("/F" in argv for argv in tasks if argv[0] == "taskkill")
+
+
 class _ClaimCursor:
     def __init__(self, row, update_rowcount=0):
         self.row = row
@@ -440,6 +532,28 @@ def test_gate_labels_prefetch_retry_as_explicit_exception():
         '        _branch_vs_baseline(a, b, c, fetch=not _base_prefetched)\n')
     body = tree.body[0].body[0].body
     assert "_branch_vs_baseline:prefetch_retry" in gate._heavy_labels(body)
+
+
+def test_gate_detects_terminate_process_tree():
+    """进程终止底层也是锁内重活：`_kill_engine_pid` 挪进锁内必须被棘轮拦截。"""
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with db_lock:\n'
+        '        terminate_process_tree(1)\n')
+    body = tree.body[0].body[0].body
+    assert "terminate_process_tree" in gate._heavy_labels(body)
+
+
+def test_gate_labels_base_ref_visible_fetch():
+    """``fetch=not _base_ref_visible`` 是共享 refs 不可见时的锁内 fetch 显式例外。"""
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with _repo_lock(x):\n'
+        '        _refresh_baseline_ref(a, b, fetch=not _base_ref_visible)\n')
+    body = tree.body[0].body[0].body
+    assert "_refresh_baseline_ref:base_ref_visible_fetch" in gate._heavy_labels(body)
 
 
 def test_gate_skips_literal_fetch_false():

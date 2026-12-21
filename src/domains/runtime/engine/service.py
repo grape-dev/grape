@@ -4487,11 +4487,40 @@ def _recover_stale_dispatched() -> None:
 
     # 未取到 cwd/backend 的任务无法杀旧进程；此时 requeue 会让新旧进程并跑，
     # 故本轮跳过、留 dispatched 待下一轮重新读取，避免无法确认就回收。
-    _without_detail = [r for r in to_recover if not detail.get(str(r[0]))]
+    def _has_cwd(row) -> bool:
+        _d = detail.get(str(row[0]))
+        return bool(_d) and bool(_d[0])
+
+    _without_detail = [r for r in to_recover if not _has_cwd(r)]
     if _without_detail:
-        log.warning(f"recover stale dispatched: detail unavailable for "
+        log.warning(f"recover stale dispatched: cwd unavailable for "
                     f"{len(_without_detail)}/{len(to_recover)} tasks, skip them this round")
-        to_recover = [r for r in to_recover if detail.get(str(r[0]))]
+        try:
+            from src.kernel.claim_metrics import record_rejected as _rr
+            _rr(0, "stale_cwd_unreadable")
+        except Exception:
+            pass
+        to_recover = [r for r in to_recover if _has_cwd(r)]
+    if not to_recover:
+        return
+
+    # backend 映射不可用（runtime_id 为 0、agent_runtimes 查询失败、或行未命中）时
+    # 只知道 opencode 一种探测模式，hermes/codearts 任务会被按 opencode 探测成空快照
+    # 而回收、旧引擎仍存活。与 cwd 未确认同口径：本轮跳过并记指标。
+    def _backend_of(row):
+        _rid = row[1]
+        return backend_by_rid.get(_rid) if _rid else None
+
+    _unconfirmed_backend = [r for r in to_recover if _backend_of(r) is None]
+    if _unconfirmed_backend:
+        log.warning(f"recover stale dispatched: backend unresolved for "
+                    f"{len(_unconfirmed_backend)}/{len(to_recover)} tasks, skip them this round")
+        try:
+            from src.kernel.claim_metrics import record_rejected as _rr
+            _rr(0, "stale_backend_unresolved")
+        except Exception:
+            pass
+        to_recover = [r for r in to_recover if _backend_of(r) is not None]
     if not to_recover:
         return
 
@@ -4501,7 +4530,7 @@ def _recover_stale_dispatched() -> None:
     _stale_pids = {
         str(_tid): _stale_engine_pids(
             {"cwd": detail[str(_tid)][0], "id": _tid},
-            backend_by_rid.get(detail[str(_tid)][1], "opencode"))
+            backend_by_rid[_rid])
         for _tid, _rid, _seq, _attempts in to_recover
     }
     # 探测失败（None）与「无匹配进程」（[]）必须分开：None 时拿不到旧 pid，回收会让
@@ -4572,17 +4601,31 @@ def _recover_stale_dispatched() -> None:
     # 只按快照 pid 终止，不按 cwd 重扫，避免杀掉回收后刚启动的新引擎。
     if not _actually_recovered:
         return
+    from src.domains.runtime.engine.os_adapter import TERM_GRACE_SECONDS
     _recovered_ids = {str(_tid) for _tid in _actually_recovered}
+    _kill_jobs = []
     for _tid, _rid, _seq, _attempts in to_recover:
         if str(_tid) not in _recovered_ids:
             continue
         _d = detail[str(_tid)]
+        _kill_jobs.append(({"cwd": _d[0], "id": _tid}, backend_by_rid[_rid],
+                           _stale_pids.get(str(_tid), [])))
+
+    def _run_kill(job):
         try:
-            _kill_stale_engine({"cwd": _d[0], "id": _tid},
-                               backend_by_rid.get(_d[1], "opencode"),
-                               pids=_stale_pids.get(str(_tid), []))
+            _kill_stale_engine(job[0], job[1], pids=job[2])
         except Exception as _ke:
-            log.warning(f"recover: kill stale engine failed for task {_tid}: {_ke}")
+            log.warning(f"recover: kill stale engine failed for task {job[0]['id']}: {_ke}")
+
+    # 多个 stale 任务的 TERM→宽限→SIGKILL 并行等待，claim 热路径延迟按
+    # TERM_GRACE_SECONDS 封顶，而不是按待回收任务数线性叠加。
+    _workers = [threading.Thread(target=_run_kill, args=(_j,), daemon=True)
+                for _j in _kill_jobs]
+    for _t in _workers:
+        _t.start()
+    _deadline = time.monotonic() + float(TERM_GRACE_SECONDS)
+    for _t in _workers:
+        _t.join(max(0.0, _deadline - time.monotonic()))
 
 
 def _paged_active_candidates(cursor, select_sql: str, where: str, params: tuple,

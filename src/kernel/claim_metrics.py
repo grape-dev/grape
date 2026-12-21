@@ -17,9 +17,12 @@ registry 调 ``install(registry)`` 注入，口径与 ``src/kernel/db_lock_metri
 （``not_installed`` / ``probe_pending`` / ``probe_failed`` / ``spawn_failed`` /
 ``degraded_denied`` / ``model_unreachable`` / ``backend_unavailable`` /
 ``backend_degraded`` / ``unhealthy`` / ``no_executor`` / ``sandbox_capacity`` /
-``stale_activity_unreadable``）。
+``stale_activity_unreadable`` / ``stale_probe_unreadable`` /
+``stale_cwd_unreadable`` / ``stale_backend_unresolved``）。
 其中 ``sandbox_capacity``（Issue #4814）表示「云沙箱引擎的 provider 容量已满，
 本轮不认领」——它是背压信号，不是引擎故障：任务保持 queued，等 provider 腾出槽位。
+``stale_*``（Issue #7651）是 stale dispatched 回收的 fail-closed 跳过原因：活跃度、
+进程探测、cwd 或 backend 任一无法确认时本轮不回收，旧引擎仍在跑时不与新旧并跑。
 
 install 前全部 no-op（worker 包不带 prometheus_client 也能 import）。
 """
