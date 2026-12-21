@@ -347,7 +347,7 @@
               <span class="ev__a2a-ic">{{ A2A_ICONS[a] }}</span>
               <span class="ev__a2a-name">{{ A2A_NAMES[a] }}</span>
               <span v-if="a2aRedo.hasSceneInfo && !a2aRedo.inScene.includes(a)" class="ev__a2a-hint"
-                >不在场景</span
+                >不在 Loop</span
               >
               <span v-else-if="a2aRedo.doneAgents.includes(a)" class="ev__a2a-warn"
                 >⚠ 已执行过，补发将重跑</span

@@ -939,7 +939,7 @@ const KEY_DEFAULTS = {
   view: '详情',
   loading: '加载中...',
   author_unknown: '未知作者',
-  scenes_in_use: '场景在用',
+  scenes_in_use: 'Loop 在用',
   items_count_suffix: '条',
   per_page_suffix: '/页',
   pager_nav: '分页',

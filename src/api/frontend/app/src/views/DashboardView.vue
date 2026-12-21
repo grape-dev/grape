@@ -121,7 +121,7 @@
         <div style="flex: 1; min-width: 0">
           <div class="dbv-prsub-t">PR 订阅</div>
           <div class="dbv-prsub-d">
-            开启后，QA Agent 将自动审查所有目标分支匹配本场景工作分支的 Pull
+            开启后，QA Agent 将自动审查所有目标分支匹配本 Loop 工作分支的 Pull
             Request，审查结果以评论形式回帖到对应 PR
           </div>
         </div>
@@ -514,7 +514,7 @@
           <div style="flex: 1; min-width: 0">
             <div class="dbv-prsub-t">PR 订阅</div>
             <div class="dbv-prsub-d">
-              开启后，QA Agent 将自动审查所有目标分支匹配本场景工作分支的 Pull
+              开启后，QA Agent 将自动审查所有目标分支匹配本 Loop 工作分支的 Pull
               Request，审查结果以评论形式回帖到对应 PR
             </div>
           </div>
@@ -2726,7 +2726,7 @@ function t(key, vars) {
     delete: '删除',
     edit: '编辑',
     create: '创建',
-    scene_center_title: '项目场景',
+    scene_center_title: 'Loop',
     execution_flow: '执行流程',
     advanced_options: '高级选项',
     stat_active: '活跃',
@@ -2753,7 +2753,7 @@ function t(key, vars) {
     branch_match_count: '命中 {n} / {total} 个分支',
     custom_config: '自定义配置',
     custom_config_hint:
-      '若该场景含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，',
+      '若该 Loop 含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，',
     custom_config_hint_entry: '去通用设置 / 仓库凭据',
     custom_config_hint_tail: '；如果已经配置，可以无需在这里填写 AK/SK。',
     ai_detect_config: '配置项智能识别',
@@ -2777,28 +2777,28 @@ function t(key, vars) {
     skill_unit: '项',
     leave_unsaved_title: '有未保存的改动',
     leave_unsaved_hint:
-      '这个场景的编辑还没保存，离开后刚才对技能、引擎和节点启用状态的修改会被丢弃，并退出编辑模式。',
+      '这个 Loop 的编辑还没保存，离开后刚才对技能、引擎和节点启用状态的修改会被丢弃，并退出编辑模式。',
     stay_editing: '继续编辑',
     discard_and_leave: '放弃并离开',
     skill_no_match: '无匹配技能',
     skill_search_placeholder: '搜索技能名称/描述',
-    not_needed_in_scene: '此场景下不需要',
+    not_needed_in_scene: '此 Loop 下不需要',
     agent_disabled: '已停用',
     hero_maintainer: '管理员',
     hero_member: '成员',
     webhook_ok: 'Webhook 配置正常',
-    market_intro_title: '探索场景中心',
+    market_intro_title: '探索 Loop',
     market_intro_desc:
-      '场景中心提供官方场景模板，涵盖云原生、IaC、Agent 开发等多种场景，一键应用到你的项目',
-    goto_market: '前往场景中心',
-    no_scene_title: '暂无场景',
-    no_scene_desc: '还没有配置任何场景',
-    no_scene_create: '创建新场景',
-    scene_search_placeholder: '搜索场景名称/描述',
-    scene_search_no_match: '没有匹配的场景',
+      '探索 Loop 提供官方模板，涵盖云原生、IaC、Agent 开发等多种类型，一键应用到你的项目',
+    goto_market: 'Loop 市场',
+    no_scene_title: '暂无 Loop',
+    no_scene_desc: '还没有配置任何 Loop',
+    no_scene_create: '创建新 Loop',
+    scene_search_placeholder: '搜索 Loop 名称/描述',
+    scene_search_no_match: '没有匹配的 Loop',
     scene_search_clear: '清除搜索',
-    add_scene: '添加场景',
-    scene_name_placeholder: '请输入场景名称',
+    add_scene: '添加 Loop',
+    scene_name_placeholder: '请输入 Loop 名称',
     desc_optional: '描述（可选）',
     scene_recommend_rules: '智能推荐规则',
     scene_view_card: '卡片',
@@ -2807,19 +2807,19 @@ function t(key, vars) {
     loop_kind_rd_tag: 'LOOP',
     scene_owner_title: 'LOOP 所有者：@{owner}',
     scene_branch_running: '当前在跑分支：{branch}',
-    copy_scene: '复制场景',
-    confirm_copy_scene: '复制场景',
-    copy_scene_hint: '将复制该场景的完整配置为可编辑副本，源场景不受影响。',
+    copy_scene: '复制 Loop',
+    confirm_copy_scene: '复制 Loop',
+    copy_scene_hint: '将复制该 Loop 的完整配置为可编辑副本，源 Loop 不受影响。',
     copy_scene_name_label: '副本名称',
-    confirm_delete_scene: '确认删除场景',
-    recommend_fallback: '兜底场景',
-    recommend_fallback_hint: '当任务无法精确匹配任何规则时，走此场景',
-    recommend_rules: '场景功能',
+    confirm_delete_scene: '确认删除 Loop',
+    recommend_fallback: '兜底 Loop',
+    recommend_fallback_hint: '当任务无法精确匹配任何规则时，走此 Loop',
+    recommend_rules: 'Loop 功能',
     recommend_add_rule: '添加规则',
-    recommend_rules_hint: 'key 从当前仓库已应用场景中选择，value 描述什么情况下推荐使用该场景',
+    recommend_rules_hint: 'key 从当前仓库已应用的 Loop 中选择，value 描述什么情况下推荐使用该 Loop',
     recommend_condition_value: '推荐条件',
-    recommend_fallback_required: '兜底场景不能为空',
-    recommend_rule_dup: '同一场景不能有多条规则',
+    recommend_fallback_required: '兜底 Loop 不能为空',
+    recommend_rule_dup: '同一 Loop 不能有多条规则',
     no_engine_broadcast: '暂无可用引擎，将使用广播模式',
     engines_available: '已注册引擎: {count}',
     engine_personal_scope_hint: '个人级引擎仅创建者可用',
@@ -3572,6 +3572,41 @@ const LOOP_PHASES = [
   { key: 'implement', slot: 'r', agents: ['coding'] },
   { key: 'verify', slot: 'l', agents: ['sre', 'qa'] },
 ]
+// 三段圆弧的起始角与渐变方向端点（中心线 r=47，弧长 103.3°）
+const LOOP_RING_ARCS = [
+  { start: -141.7, x1: 29.12, y1: 36.87, x2: 102.83, y2: 36.81 },
+  { start: -21.7, x1: 109.67, y1: 48.62, x2: 72.87, y2: 112.5 },
+  { start: 98.3, x1: 59.22, y1: 112.51, x2: 22.3, y2: 48.7 },
+]
+let loopRingSeq = 0
+// 圆弧由细到粗：半宽从 2 递增到 4，两端圆头（起点 r=2、终点 r=4）
+function loopArcPath(startDeg) {
+  const R = 47
+  const CX = 66
+  const CY = 66
+  const SPAN = 103.3
+  const STEPS = 36
+  const pt = (ang, rad) => [
+    CX + rad * Math.cos((ang * Math.PI) / 180),
+    CY + rad * Math.sin((ang * Math.PI) / 180),
+  ]
+  const fmt = (p) => p[0].toFixed(2) + ' ' + p[1].toFixed(2)
+  const outer = []
+  const inner = []
+  for (let k = 0; k <= STEPS; k++) {
+    const t = k / STEPS
+    const ang = startDeg + SPAN * t
+    const half = 2 + 2 * t
+    outer.push(pt(ang, R + half))
+    inner.push(pt(ang, R - half))
+  }
+  let d = 'M' + fmt(outer[0])
+  for (let k = 1; k <= STEPS; k++) d += 'L' + fmt(outer[k])
+  d += 'A4 4 0 0 1 ' + fmt(inner[STEPS])
+  for (let k = STEPS - 1; k >= 0; k--) d += 'L' + fmt(inner[k])
+  d += 'A2 2 0 0 1 ' + fmt(outer[0]) + 'Z'
+  return d
+}
 function loopNodeTag(n) {
   return String((n && (n.tag || n.id)) || '').toLowerCase()
 }
@@ -3599,50 +3634,21 @@ function loopRingHtml(s) {
       )
     })
     .join('')
-  const R = 47
-  const CX = 66
-  const CY = 66
-  const C = 2 * Math.PI * R
-  const arcLen = C / 3 - 10
-  const A0 = -143.9
-  const SEG = 360 / 3
-  const SPAN = (arcLen / C) * 360
-  const pt = (a, r) => {
-    const rad = (a * Math.PI) / 180
-    return [CX + r * Math.cos(rad), CY + r * Math.sin(rad)]
-  }
-  const arcD = (a1, a2) => {
-    const p1 = pt(a1, R)
-    const p2 = pt(a2, R)
-    return `M${p1[0].toFixed(2)} ${p1[1].toFixed(2)}A${R} ${R} 0 0 1 ${p2[0].toFixed(2)} ${p2[1].toFixed(2)}`
-  }
-  const mix = (a, b, k) =>
-    `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * k)).join(',')})`
-  const C_LIGHT = [181, 126, 209]
-  const C_DEEP = [129, 69, 181]
-  const arcs = [0, 1, 2]
-    .map((i) => {
-      const start = A0 + i * SEG
-      const end = start + SPAN
-      if (!phases[i].nodes.length) {
-        return `<path d="${arcD(start, end)}" fill="none" stroke="#d9d9e0" stroke-width="6" stroke-linecap="round"/>`
-      }
-      const parts = []
-      const N = 12
-      for (let k = 0; k < N; k++) {
-        const p1 = start + ((end - start) * k) / N
-        const p2 = start + ((end - start) * (k + 1)) / N
-        const g = ((((p1 + p2) / 2 - A0) % 360) + 360) % 360 / 360
-        parts.push(
-          `<path d="${arcD(p1, p2)}" fill="none" stroke="${mix(C_DEEP, C_LIGHT, g)}" stroke-width="6" stroke-linecap="round"/>`
-        )
-      }
-      return parts.join('')
-    })
-    .join('')
+  const ringUid = ++loopRingSeq
+  const defs = LOOP_RING_ARCS.map((g, i) => {
+    const on = phases[i].nodes.length > 0
+    return (
+      `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
+      `<stop offset="0" stop-color="${on ? '#c7a2e0' : '#e4e3ec'}"/>` +
+      `<stop offset="1" stop-color="${on ? '#8145b5' : '#c8c7d4'}"/></linearGradient>`
+    )
+  }).join('')
+  const arcs = LOOP_RING_ARCS.map(
+    (g, i) => `<path d="${loopArcPath(g.start)}" fill="url(#lp-ring-${ringUid}-${i})"/>`
+  ).join('')
   return (
     `<div class="wb-lr">` +
-    `<div class="wb-lr-gauge"><svg viewBox="0 0 132 132">${arcs}</svg>` +
+    `<div class="wb-lr-gauge"><svg viewBox="0 0 132 132"><defs>${defs}</defs>${arcs}</svg>` +
     `<div class="wb-lr-center"><b>${esc(t('loop_kind_rd_name'))}</b><span>${esc(t('loop_kind_rd_tag'))}</span></div></div>${stages}</div>`
   )
 }
@@ -4232,7 +4238,7 @@ const createCrumbs = computed(function () {
 const detailCrumbs = computed(function () {
   return [
     { label: 'Loop', onClick: function () { app().nav('dash') } },
-    { label: t('scene_detail') },
+    { label: t('loop_detail') },
   ]
 })
 function saveCreateScene() {

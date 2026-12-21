@@ -53,10 +53,6 @@
             :style="{
               borderColor: current === key ? p.color : undefined,
               background: current === key ? p.bg : undefined,
-              boxShadow:
-                current === key
-                  ? '0 8px 24px color-mix(in srgb, ' + p.color + ' 16%, transparent)'
-                  : undefined,
             }"
             @click="p.disabled ? null : (current = key)"
           >

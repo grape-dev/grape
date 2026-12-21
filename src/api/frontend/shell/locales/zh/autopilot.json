@@ -194,7 +194,7 @@
     "engine_unlimited": "不限定（广播）",
     "engine_count": "{{count}} 个引擎",
     "engine_detached_hint": "绑定的引擎 ",
-    "engine_detached_rebind": " 已离线（超 8 小时）被系统从场景移除，任务绑定仍保留，请自行调整或重新绑定。",
+    "engine_detached_rebind": " 已离线（超 8 小时）被系统从 Loop 移除，任务绑定仍保留，请自行调整或重新绑定。",
     "engine_detached_unavailable": "解绑信息暂不可用（引擎解绑记录查询失败），请稍后重试。",
     "max_retry_label": "最大重试:",
     "created_at_label": "创建时间:",
@@ -269,8 +269,8 @@
     "title": "派发为 Issue",
     "field_title": "标题",
     "field_desc": "描述",
-    "field_scene": "场景",
-    "scene_smart": "智能推荐（自动选场景）",
+    "field_scene": "Loop",
+    "scene_smart": "智能推荐（自动选 Loop）",
     "cancel": "取消",
     "confirm": "创建 Issue",
     "creating": "创建中...",
@@ -279,7 +279,7 @@
     "created": "已创建 Issue #{{n}}",
     "failed": "派发失败: {{msg}}",
     "not_found": "未找到问题详情",
-    "scenes_load_failed": "加载场景列表失败: {{msg}}"
+    "scenes_load_failed": "加载 Loop 列表失败: {{msg}}"
   },
   "trigger": {
     "done": "已触发",

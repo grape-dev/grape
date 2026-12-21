@@ -2025,7 +2025,7 @@ const engineDetachedHtml = computed(() => {
     esc(t.engine_detached.engines.join('、')) +
     '</b>' +
     (tt('detail.engine_detached_rebind') ||
-      ' 已离线（超 8 小时）被系统从场景移除，任务绑定仍保留，请自行调整或重新绑定。') +
+      ' 已离线（超 8 小时）被系统从 Loop 移除，任务绑定仍保留，请自行调整或重新绑定。') +
     '</div>'
   )
 })

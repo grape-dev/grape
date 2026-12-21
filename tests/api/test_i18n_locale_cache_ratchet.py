@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '94dc865de7bed0c3'
+LOCALE_FINGERPRINT = '9007701ce6df3ca8'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -45,11 +45,15 @@ LOCALE_FINGERPRINT = '94dc865de7bed0c3'
 # 2026-12-20：插件市场分页器改为 TinyVUE 外观，新增 plugins.pager_* 词条，四页同步抬档。
 # 2026-12-20：插件详情返回按钮文案改为「返回」，四页同步抬档。
 # 2026-12-20：运行时引擎列表新增分页器词条（runtimes.pager.*），四页同步抬档。
+# 2026-12-20：复制 Loop 按钮文案改为「复制Loop」/「Copy Loop」，详情面包屑新增 loop_detail，四页同步抬档。
+# 2026-12-20：Loop 环图三阶段英文文案改为 Planner / Generactor / Validator，四页同步抬档。
+# 2026-12-20：Loop 卡片环心类别词新增 ring_center_ops（按领域显示 研发/运营），四页同步抬档。
+# 2026-12-21：工作台文案统一把「场景」改称「Loop」，四页同步抬档。
 CACHE_VER = {
-    'index.html': ('249', '53'),
-    'admin.html': ('20261220-15', '20261114-23'),
-    'register.html': ('202', '45'),
-    'forgot.html': ('202', '45'),
+    'index.html': ('258', '53'),
+    'admin.html': ('20261220-24', '20261114-23'),
+    'register.html': ('211', '45'),
+    'forgot.html': ('211', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

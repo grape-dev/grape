@@ -204,13 +204,6 @@
               <AGButton class="sm__apply-btn" variant="plain" size="sm" @click="onApply(detail)">{{
                 tt('apply_scene')
               }}</AGButton>
-              <AGButton
-                v-if="detail.recommended_template"
-                variant="plain"
-                size="sm"
-                @click="onExperience(detail)"
-                >{{ tt('experience') }}</AGButton
-              >
             </div>
           </div>
         </div>
@@ -671,8 +664,8 @@ const keyDefaults = {
   skills_tab: '技能',
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
   market_intro_skill: '是单个 Agent 的能力包',
-  scene_scope_official: '场景市场',
-  scene_scope_repo: '仓库场景',
+  scene_scope_official: 'Loop 市场',
+  scene_scope_repo: '仓库 Loop',
   featured_scenes: '精选 Loop',
   shuffle_featured: '换一换',
   featured_all_shown: '精选 Loop 已全部展示',
@@ -687,10 +680,10 @@ const keyDefaults = {
   all_categories: '全部',
   apply_scene: '应用',
   experience: '体验',
-  back_to_scene_market: '返回场景市场',
+  back_to_scene_market: '返回 Loop 市场',
   retry: '重试',
-  error_param_missing: '场景参数缺失，已返回场景列表',
-  error_scene_not_found: '场景不存在',
+  error_param_missing: 'Loop 参数缺失，已返回 Loop 列表',
+  error_scene_not_found: 'Loop 不存在',
   execution_flow: '执行流程',
   slot_scope: '适用范围',
   slot_steps: '使用方法',
@@ -716,18 +709,18 @@ const keyDefaults = {
   featured_tag: '精选',
   repos_in_use: '个仓库在用',
   apply_confirm_title: '确认覆盖应用',
-  apply_confirm_desc: '当前仓库已应用过此场景',
-  apply_confirm_warning: '再次应用将覆盖更新已有的场景配置。',
+  apply_confirm_desc: '当前仓库已应用过此 Loop',
+  apply_confirm_warning: '再次应用将覆盖更新已有的 Loop 配置。',
   apply_confirm_btn: '确认覆盖',
-  scene_name_conflict_title: '场景名称冲突',
-  scene_name_conflict_desc: '仓库中已存在同名场景，请先修改已有场景名称',
-  goto_repo_scenes: '去修改场景',
-  exp_confirm_overwrite_title: '确认覆盖场景配置',
+  scene_name_conflict_title: 'Loop 名称冲突',
+  scene_name_conflict_desc: '仓库中已存在同名 Loop，请先修改已有 Loop 名称',
+  goto_repo_scenes: '去修改 Loop',
+  exp_confirm_overwrite_title: '确认覆盖 Loop 配置',
   exp_confirm_overwrite_desc: '项目',
-  exp_confirm_overwrite_warning: '已存在且已应用过此场景，再次体验将覆盖已有的场景配置。',
+  exp_confirm_overwrite_warning: '已存在且已应用过此 Loop，再次体验将覆盖已有的 Loop 配置。',
   exp_confirm_exists_title: '项目已存在',
   exp_confirm_exists_desc: '项目',
-  exp_confirm_exists_warning: '已存在，体验将在此项目上应用场景配置。',
+  exp_confirm_exists_warning: '已存在，体验将在此项目上应用 Loop 配置。',
   exp_confirm_btn: '继续体验',
 }
 // 详情页局部文案（老代码是硬编码中文，保持一致）
@@ -738,7 +731,7 @@ const D = {
   broadcast: '广播',
   secret: '密钥',
   default: '默认',
-  hw_hint: '华为云场景需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。',
+  hw_hint: '华为云 Loop 需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。',
   hw_goto_settings: '前往设置',
   value_ph: 'value',
 }
@@ -1629,7 +1622,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
     .then(function (r) {
       var sceneIdLocal = r.scene_id
       var navAfter = function (extraMsg) {
-        G.app.showToast((r.message || tf('toast.apply_success', '场景已应用')) + (extraMsg || ''))
+        G.app.showToast((r.message || tf('toast.apply_success', 'Loop 已应用')) + (extraMsg || ''))
         var curFull = currentRepoFullName()
         if (curFull !== repoFull) {
           selectRepoAndNav(repoFull).then(function () {
@@ -1640,7 +1633,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         }
       }
       if (!sceneIdLocal) {
-        G.app.showToast(r.message || tf('toast.apply_success', '场景已应用'))
+        G.app.showToast(r.message || tf('toast.apply_success', 'Loop 已应用'))
         G.app.nav('dash')
         return null
       }
@@ -1730,7 +1723,7 @@ const EXP_STEPS = [
   { pct: 50, text: 'templates.progress_downloading', def: '下载模板代码...' },
   { pct: 70, text: 'templates.progress_pushing', def: '推送代码到仓库...' },
   { pct: 85, text: 'templates.progress_hosting', def: '托管仓库...' },
-  { pct: 95, text: 'templates.progress_applying_scene', def: '应用场景配置...' },
+  { pct: 95, text: 'templates.progress_applying_scene', def: '应用 Loop 配置...' },
 ]
 function stepText(st) {
   var v = G.I18N.t(st.text)

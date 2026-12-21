@@ -118,9 +118,6 @@
 :is([data-workbench-view="scene-market"], [data-workbench-view="skills"], [data-workbench-view="plugins"]):not(:has(.sm__dhead, .skd-back, .det-head)) .wb-market-heading {
   display: block;
 }
-/* The market pages draw their own content flush with the heading column. */
-.wb-feature-heading.wb-market-heading { margin: 0 0 18px; padding: 0 var(--wb-pad); background: transparent; }
-.wb-feature-heading.wb-market-heading p { max-width: 640px; line-height: 1.55; }
 @media (max-width: 768px) {
   .wb-project-settings, .wb-feature-heading { padding-top: 16px; }
   .wb-project-settings h1,
@@ -985,10 +982,6 @@
   color: var(--wb-ink);
   box-shadow: none;
 }
-#pageContent .imc .imc__pcard.active {
-  border-color: var(--wb-blue);
-  box-shadow: 0 0 0 1px var(--wb-blue);
-}
 #pageContent .imc .imc__pcard-desc, #pageContent .imc .imc__cfg-desc { color: var(--wb-muted); }
 #pageContent .imc .imc__cfg-head { border-color: var(--wb-line); }
 #pageContent .imc .imc__cfg-actions .a-btn {
@@ -1248,41 +1241,7 @@
 }
 #pageContent .isk .isk-bcard:hover { border-color: #e7e7e7; box-shadow: none; transform: translateY(-1px); }
 #pageContent .isk .isk-bcard-top { display: flex; align-items: center; justify-content: flex-start; gap: 6px; margin: 0; }
-#pageContent .isk .isk-card-number {
-  flex: none;
-  color: #86868b;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  font-weight: 400;
-}
-#pageContent .isk .isk-bcard-title {
-  display: block;
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: #1a1a1a;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 700;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-  cursor: pointer;
-}
-#pageContent .isk .isk-card-status {
-  flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--isk-status-bg, #eeeef1);
-  color: var(--isk-status-text, var(--wb-muted));
-  font-size: 11px;
-  white-space: nowrap;
-}
-/* .isk-stage 的配色由 stageStyle 内联按 app 色 token 写入，这里按 token 映射回原型标签色。 */
+#pageContent .isk .isk-bcard-top .isk-bcard-right { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 #pageContent .isk .isk-stage {
   display: inline-flex;
   align-items: center;
@@ -1299,13 +1258,33 @@
 #pageContent .isk .isk-stage[style*="var(--pu)"] { color: #8b3fbf !important; background: #f6ecfc !important; }
 #pageContent .isk .isk-stage[style*="var(--or)"] { color: #1f8a3b !important; background: #e6f6ec !important; }
 #pageContent .isk .isk-stage[style*="var(--g)"] { color: #1f8a3b !important; background: #e6f6ec !important; }
-#pageContent .isk .isk-card-description {
-  margin: 5px 0 0;
-  color: var(--wb-muted);
+#pageContent .isk .isk-card-number {
+  flex: none;
+  color: #86868b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
+  font-weight: 400;
+}
+#pageContent .isk .isk-bcard-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  width: 100%;
+  min-width: 0;
+  margin: 6px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
+  text-align: left;
+  cursor: pointer;
 }
 #pageContent .isk .isk-bcard-meta { display: flex; align-items: center; gap: 6px; margin-top: 8px; min-width: 0; }
 #pageContent .isk .isk-owner-avatar {
@@ -1313,8 +1292,8 @@
   place-items: center;
   width: 20px;
   height: 20px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+  border-radius: 50%;
+  background: linear-gradient(135deg, #b57ed1, #8145b5);
   color: #fff;
   font-size: 10px;
   font-weight: 700;
@@ -1326,7 +1305,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #3f6fb5;
+  color: #1a1a1a;
   font-size: 11px;
 }
 /* 负责人与看板同一组零件：头像取 .isk-owner-avatar、名字取 .isk-card-owner，
@@ -2324,11 +2303,7 @@
 #pageContent .isk .wb-data-table .wb-table-title { color: #2b2b30; font-size: 12.5px; font-weight: 500; }
 #pageContent .isk .wb-data-table .wb-table-title:hover { color: #2b2b30; }
 #pageContent .isk .wb-data-table .isk-owner-cell { gap: 8px; }
-#pageContent .isk .wb-data-table .isk-owner-avatar {
-  border-radius: 50%;
-  background: linear-gradient(135deg, #a855f7, #ec4899);
-}
-#pageContent .isk .wb-data-table .isk-card-owner { color: #6e6e73; font-size: 12.5px; }
+#pageContent .isk .wb-data-table .isk-card-owner { font-size: 12.5px; }
 #pageContent .isk .wb-data-table td:last-child { color: #9a9aa1; white-space: nowrap; }
 #pageContent .isk .wb-data-table td:last-child::before {
   content: "";
@@ -7037,7 +7012,8 @@ body .ac__modal .ac__err {
 }
 #pageContent .imc .imc__left {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* 列宽下限取 240px 与六等分宽度中的较大值：一行最多 6 个，容器变窄时自动减列 */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(240px, calc((100% - 60px) / 6))), 1fr));
   gap: 12px;
   width: 100%;
   flex: none;
@@ -7056,21 +7032,21 @@ body .ac__modal .ac__err {
   position: relative;
   display: block;
   padding: 12px 14px !important;
-  border: 1px solid var(--wb-card-line, #e7e7e7) !important;
+  border-width: 1px !important;
+  border-style: solid !important;
+  border-color: var(--wb-card-line, #e7e7e7);
   border-radius: 12px !important;
-  background: var(--c) !important;
+  background: var(--c);
   box-shadow: none !important;
   overflow: visible;
   transition: border-color .14s ease, background-color .14s ease;
 }
 #pageContent .imc .imc__pcard:hover {
-  border-color: var(--wb-field-line, #e3e3e7) !important;
-  background: var(--wb-row-hover, #fafafa) !important;
+  border-color: var(--wb-field-line, #e3e3e7);
+  background: var(--wb-row-hover, #fafafa);
   box-shadow: none !important;
 }
 #pageContent .imc .imc__pcard.active {
-  border-color: var(--wb-ink, #1d1d1f) !important;
-  background: var(--wb-side, #f7f7f8) !important;
   box-shadow: none !important;
 }
 #pageContent .imc .imc__pcard-top { display: none !important; }
@@ -7088,10 +7064,9 @@ body .ac__modal .ac__err {
 #pageContent .imc .imc__pcard-head {
   display: flex;
   align-items: center;
-  gap: 0;
+  gap: 10px;
   margin: 0;
 }
-#pageContent .imc .imc__pcard-icon { display: none !important; }
 #pageContent .imc .imc__pcard-name-wrap { flex: 1; min-width: 0; }
 #pageContent .imc .imc__pcard-name {
   color: var(--wb-ink, #1d1d1f) !important;
@@ -7106,7 +7081,11 @@ body .ac__modal .ac__err {
   font-size: 12px !important;
   line-height: 1.5;
 }
+#pageContent .imc .imc__pcard-head { padding-right: 60px; }
 #pageContent .imc .imc__pcard-status {
+  position: absolute;
+  top: 0;
+  right: 0;
   display: flex;
   align-items: center;
   margin: 0;
@@ -7117,8 +7096,8 @@ body .ac__modal .ac__err {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px !important;
-  border-radius: 999px !important;
+  padding: 4px 10px !important;
+  border-radius: 0 12px 0 12px !important;
   font-size: 11px !important;
   font-weight: 400 !important;
   line-height: 1.5;
@@ -7331,12 +7310,6 @@ body .ac__modal .ac__err {
   cursor: pointer;
 }
 #pageContent .imc .imc__guide-link:hover { text-decoration: underline; }
-@media (max-width: 900px) {
-  #pageContent .imc .imc__left { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (max-width: 600px) {
-  #pageContent .imc .imc__left { grid-template-columns: minmax(0, 1fr); }
-}
 
 /* ═══ 创建新项目弹框：对齐工作台弹窗与表单规范（头 16/20、内容 18/20、底 14/20）═══ */
 :root body .create-repo-modal {

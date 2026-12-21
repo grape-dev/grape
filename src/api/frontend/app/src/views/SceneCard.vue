@@ -24,22 +24,15 @@
                 <stop offset="1" :stop-color="seg.on ? '#8145b5' : '#c8c7d4'" />
               </linearGradient>
             </defs>
-            <circle
+            <path
               v-for="seg in ringArcs"
-              :key="'c-' + seg.key"
-              cx="66"
-              cy="66"
-              r="47"
-              fill="none"
-              :stroke="'url(#ring-' + ringUid + '-' + seg.key + ')'"
-              stroke-width="6"
-              stroke-linecap="round"
-              :stroke-dasharray="RING_DASH"
-              :transform="'rotate(' + seg.rotate + ' 66 66)'"
+              :key="'p-' + seg.key"
+              :d="seg.d"
+              :fill="'url(#ring-' + ringUid + '-' + seg.key + ')'"
             />
           </svg>
           <div class="ring-center">
-            <b>{{ tf('ring_center') }}</b>
+            <b>{{ tf(ringCenterKey) }}</b>
             <span>{{ tf('ring_sub') }}</span>
           </div>
         </div>
@@ -59,13 +52,6 @@
           <b>{{ s.repo_count || 0 }}</b>{{ tf('repos_in_use') }}
         </span>
         <div class="scn-card-btns">
-          <button
-            v-if="s.recommended_template"
-            class="bt bt-o bt-s"
-            @click.stop="$emit('experience')"
-          >
-            {{ tf('experience') }}
-          </button>
           <button type="button" class="wb-scene-apply" @click.stop="$emit('apply')">{{ tf('apply_scene') }} →</button>
         </div>
       </div>
@@ -86,8 +72,6 @@ const props = defineProps({ s: { type: Object, required: true } })
 defineEmits(['open', 'apply', 'experience'])
 
 const ringUid = ++ringSeq
-// 圆心角 103.3° 的弧长与剩余周长差（r=47）
-const RING_DASH = '84.73 210.58'
 const STAGE_POS = ['t', 'r', 'l']
 
 const G = globalThis
@@ -120,6 +104,8 @@ const DEFAULTS = {
   all_offline: '全部离线',
   health_degraded: '健康数据降级',
   ring_center: '研发',
+  ring_center_ops: '运营',
+  ring_center_other: '其他',
   ring_sub: 'LOOP',
   ring_stage_understand: '需求理解',
   ring_stage_implement: '需求实施',
@@ -160,10 +146,39 @@ const STAGE_KEYS = ['understand', 'implement', 'validate']
 const ringStages = computed(() =>
   STAGE_KEYS.map((key, i) => ({ key, pos: STAGE_POS[i], skills: stageGroups.value[i] }))
 )
+// 圆弧由细到粗：中心线半径 47，半宽从 2 递增到 4，两端圆头（起点 r=2、终点 r=4）
+const RING_SPAN = 103.3
+const RING_STEPS = 36
+function taperedArcD(startDeg) {
+  const R = 47
+  const CX = 66
+  const CY = 66
+  const pt = (ang, rad) => [
+    CX + rad * Math.cos((ang * Math.PI) / 180),
+    CY + rad * Math.sin((ang * Math.PI) / 180),
+  ]
+  const fmt = (p) => p[0].toFixed(2) + ' ' + p[1].toFixed(2)
+  const outer = []
+  const inner = []
+  for (let k = 0; k <= RING_STEPS; k++) {
+    const t = k / RING_STEPS
+    const ang = startDeg + RING_SPAN * t
+    const half = 2 + 2 * t
+    outer.push(pt(ang, R + half))
+    inner.push(pt(ang, R - half))
+  }
+  let d = 'M' + fmt(outer[0])
+  for (let k = 1; k <= RING_STEPS; k++) d += 'L' + fmt(outer[k])
+  d += 'A4 4 0 0 1 ' + fmt(inner[RING_STEPS])
+  for (let k = RING_STEPS - 1; k >= 0; k--) d += 'L' + fmt(inner[k])
+  d += 'A2 2 0 0 1 ' + fmt(outer[0]) + 'Z'
+  return d
+}
+// 弧段与三段流程同位：有技能的阶段按浅→深渐变点亮，否则画灰弧
 const ringArcs = computed(() => [
-  { key: STAGE_KEYS[0], on: stageGroups.value[0].length > 0, rotate: -141.7, x1: 29.12, y1: 36.87, x2: 102.83, y2: 36.81 },
-  { key: STAGE_KEYS[1], on: stageGroups.value[1].length > 0, rotate: -21.7, x1: 109.67, y1: 48.62, x2: 72.87, y2: 112.50 },
-  { key: STAGE_KEYS[2], on: stageGroups.value[2].length > 0, rotate: 98.3, x1: 59.22, y1: 112.51, x2: 22.30, y2: 48.70 },
+  { key: STAGE_KEYS[0], on: stageGroups.value[0].length > 0, d: taperedArcD(-141.7), x1: 29.12, y1: 36.87, x2: 102.83, y2: 36.81 },
+  { key: STAGE_KEYS[1], on: stageGroups.value[1].length > 0, d: taperedArcD(-21.7), x1: 109.67, y1: 48.62, x2: 72.87, y2: 112.50 },
+  { key: STAGE_KEYS[2], on: stageGroups.value[2].length > 0, d: taperedArcD(98.3), x1: 59.22, y1: 112.51, x2: 22.30, y2: 48.70 },
 ])
 // 市场接口给的是分类路径字符串（如「IT研发 / 基础设施」），卡片只展示最末级分类。
 const catPath = computed(() => {
@@ -176,6 +191,23 @@ const catPath = computed(() => {
   const l1 = obj.l1 && obj.l1.name
   const l2 = obj.l2 && obj.l2.name
   return l2 || l1 || props.s.category_name || ''
+})
+// 环心类别词随一级领域变化：运营域显示「运营」、其他域显示「其他」，其余（IT研发 / 未分类）按研发口径。
+const ringCenterKey = computed(() => {
+  const c = props.s.category
+  let slug = ''
+  let name = ''
+  if (typeof c === 'string') {
+    name = c.split('/')[0].trim()
+    slug = name.toLowerCase()
+  } else if (c) {
+    const l1 = c.l1 || {}
+    slug = String(l1.slug || '').trim().toLowerCase()
+    name = String(l1.name || '').trim()
+  }
+  if (slug === 'operations' || name === '运营域' || name === 'Operations') return 'ring_center_ops'
+  if (slug === 'other' || name === '其他' || name === 'Other') return 'ring_center_other'
+  return 'ring_center'
 })
 const rawDesc = computed(() => props.s.market_description || props.s.description || '')
 const descFull = computed(() => plainTextSummary(rawDesc.value, 0))

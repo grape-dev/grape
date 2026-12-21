@@ -1082,9 +1082,9 @@ const KEY_DEFAULTS = {
   featured_skills: '精选技能',
   all_categories: '全部',
   filter_all_l1: '全部领域',
-  filter_all_l2: '全部场景',
+  filter_all_l2: '全部 Loop',
   upload_cat_l1: '领域',
-  upload_cat_l2: '场景',
+  upload_cat_l2: 'Loop',
   upload_tags: '标签（最多 5 个，每个 ≤12 字）',
   upload_tags_ph: '输入后回车或逗号确认',
   upload_summary: '摘要（必填，≤50 字）',
@@ -1115,7 +1115,7 @@ const KEY_DEFAULTS = {
   reset_filters: '重置',
   items_count_suffix: '条',
   per_page_suffix: '/页',
-  info_scenes: '所属场景',
+  info_scenes: '所属 Loop',
   info_tags: '分类',
   info_category: '分类',
   info_version: '版本',
@@ -1126,7 +1126,7 @@ const KEY_DEFAULTS = {
   updated_at: '更新于',
   downloads: '次下载',
   orchestrated_in: '已编排进',
-  scenes_unit: '个场景',
+  scenes_unit: '个 Loop',
   skill_intro: '技能介绍',
   skill_overview: '技能概述',
   user_comments: '用户评论',
@@ -1148,7 +1148,7 @@ const KEY_DEFAULTS = {
   ov_steps: '关键步骤链',
   ov_constraints: '约束简述',
   ov_review: '人工评审点',
-  ov_review_ph: '描述该技能哪些步骤或场景需要人工介入评估评审',
+  ov_review_ph: '描述该技能哪些步骤或环节需要人工介入评估评审',
   intro_edit_hint: '留空则按 SKILL.md 自动提取',
   ov_products: '产物说明',
   ov_scope: '适用范围',
@@ -1195,15 +1195,15 @@ const KEY2_DEFAULTS = {
   'action.confirm_update': '确认覆盖更新',
   'update.title': '上传更新技能',
   'update.tip':
-    '上传新 ZIP 覆盖当前技能内容，技能 ID、场景引用与点赞保留；ZIP 内目录名需与技能名一致',
+    '上传新 ZIP 覆盖当前技能内容，技能 ID、Loop 引用与点赞保留；ZIP 内目录名需与技能名一致',
   'toast.select_zip': '请选择技能 ZIP 文件',
   'toast.update_success': '更新成功',
   'toast.update_failed': '更新失败',
   // Issue #3976：scope 互转 / SKILL.md 在线编辑 / AI 填写
   'action.convert_to_user': '转为个人技能',
   'action.convert_to_repo': '转为仓库技能',
-  'action.convert_to_user_desc': '原地转为个人技能：技能 ID、历史版本与场景引用保持不变',
-  'action.convert_to_repo_desc': '原地转为仓库技能：技能 ID、历史版本与场景引用保持不变',
+  'action.convert_to_user_desc': '原地转为个人技能：技能 ID、历史版本与 Loop 引用保持不变',
+  'action.convert_to_repo_desc': '原地转为仓库技能：技能 ID、历史版本与 Loop 引用保持不变',
   'action.edit_skill_md': '编辑 SKILL.md',
   'action.ai_fill': 'AI 填写',
   'action.ai_filling': 'AI 填写中...',
@@ -2182,7 +2182,7 @@ function scopeSentence(d) {
   if (!at && !scs.length) return ''
   var parts = []
   if (at) parts.push(at + ' Agent')
-  if (scs.length) parts.push('场景：' + scs.slice(0, 4).join('、'))
+  if (scs.length) parts.push('Loop：' + scs.slice(0, 4).join('、'))
   var s = parts.join('；') + '。'
   if (s.length > 50) {
     s = cutAtPunct(s, 49).replace(/[，、；：,;:。]+$/, '') + '。'

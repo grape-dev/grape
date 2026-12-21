@@ -98,14 +98,14 @@
   "host": {
     "title": "托管仓库",
     "unhost_title": "解除托管",
-    "unhost_warning": "⚠️ 解除托管将移除托管时创建的 Webhook、清理 Grape 上的仓库级凭据（不影响你的平台账号授权），并删除该仓库在 Grape 上的全部相关数据（需求中心 Issue 卡片、任务与流水线/事件记录、项目知识基线、场景关联、会话、Agent 配置、仓库技能、工作区文件），且不可恢复。",
+    "unhost_warning": "⚠️ 解除托管将移除托管时创建的 Webhook、清理 Grape 上的仓库级凭据（不影响你的平台账号授权），并删除该仓库在 Grape 上的全部相关数据（需求中心 Issue 卡片、任务与流水线/事件记录、项目知识基线、Loop 关联、会话、Agent 配置、仓库技能、工作区文件），且不可恢复。",
     "confirm_remove": "确定要解除托管 {{name}} 吗？\n\n{{scope}}\n\n如需保留历史数据，请谨慎操作。",
     "unhost_done": "已解除托管",
     "unhost_failed": "解除托管失败: {{msg}}",
     "select_repo_first": "请先选择一个仓库",
     "select_repo": "选择仓库",
     "migrate_title": "迁移到其他组织",
-    "migrate_desc": "将仓库从当前组织迁移到目标组织（适用于仓库已在 GitCode 完成组织转移后换绑）。webhook/bot 配置沿用原配置，不重建；场景/Issue 历史随迁移保留。",
+    "migrate_desc": "将仓库从当前组织迁移到目标组织（适用于仓库已在 GitCode 完成组织转移后换绑）。webhook/bot 配置沿用原配置，不重建；Loop/Issue 历史随迁移保留。",
     "migrate_target_owner": "目标组织",
     "migrate_target_repo": "仓库名",
     "migrate_owner_placeholder": "请选择目标组织",
@@ -117,7 +117,7 @@
     "migrate_personal": "个人",
     "migrate_btn": "迁移",
     "migrate_owner_required": "请选择目标组织",
-    "migrate_confirm": "确定要将仓库迁移到 {{target}} 吗？\n\n迁移将原子改写 repo_key 及全部关联数据（托管记录、场景、Issue、知识基线、工作区目录）。webhook/bot 配置沿用原配置不重建。",
+    "migrate_confirm": "确定要将仓库迁移到 {{target}} 吗？\n\n迁移将原子改写 repo_key 及全部关联数据（托管记录、Loop、Issue、知识基线、工作区目录）。webhook/bot 配置沿用原配置不重建。",
     "migrate_done": "迁移成功：{{newKey}}",
     "migrate_failed": "迁移失败: {{msg}}",
     "repo_access_title": "仓库接入",
@@ -155,9 +155,9 @@
     "half_hosted_hint": "该仓库凭据未补全，点击前往设置页「仓库接入」"
   },
   "scene": {
-    "select_first": "请选择一个场景",
-    "applied": "场景已应用",
-    "apply_failed": "应用场景失败: {{msg}}"
+    "select_first": "请选择一个 Loop",
+    "applied": "Loop 已应用",
+    "apply_failed": "应用 Loop 失败: {{msg}}"
   },
   "notifications": {
     "title": "通知偏好",

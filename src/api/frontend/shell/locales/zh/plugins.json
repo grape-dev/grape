@@ -15,7 +15,7 @@
   "view": "详情",
   "loading": "加载中...",
   "author_unknown": "未知作者",
-  "scenes_in_use": "场景在用",
+  "scenes_in_use": "Loop 在用",
   "items_count_suffix": "条",
   "per_page_suffix": "/页",
   "pager_nav": "分页",
@@ -195,7 +195,7 @@
   "scenes_tab": "Loop",
   "skills_tab": "技能",
   "plugins_tab": "插件",
-  "market_intro_plugin": "是给 Agent 增加的功能包，可将 API/SDK/MCP/SKILL 封装为插件，在场景卡片、引擎、Chat 会话中配置使用。点击插件卡片查看详情与安装。",
+  "market_intro_plugin": "是给 Agent 增加的功能包，可将 API/SDK/MCP/SKILL 封装为插件，在 Loop 卡片、引擎、Chat 会话中配置使用。点击插件卡片查看详情与安装。",
   "detail_tab_overview": "概览",
   "detail_tab_bundle": "捆绑技能"
 }

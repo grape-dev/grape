@@ -203,7 +203,7 @@
     "history_title": "Run History",
     "load_failed": "Failed to load: {{msg}}",
     "engine_detached_hint": "Bound engine(s) ",
-    "engine_detached_rebind": " went offline (8h+) and were removed from the scene by the system. Task binding is kept; adjust or rebind manually.",
+    "engine_detached_rebind": " went offline (8h+) and were removed from the Loop by the system. Task binding is kept; adjust or rebind manually.",
     "engine_detached_unavailable": "Detach info temporarily unavailable (detach log query failed); retry later.",
     "subscribe": "Subscribe Feishu",
     "subscribed": "Subscribed",
@@ -269,8 +269,8 @@
     "title": "Dispatch as Issue",
     "field_title": "Title",
     "field_desc": "Description",
-    "field_scene": "Scene",
-    "scene_smart": "Smart recommend (auto-select scene)",
+    "field_scene": "Loop",
+    "scene_smart": "Smart recommend (auto-select Loop)",
     "cancel": "Cancel",
     "confirm": "Create Issue",
     "creating": "Creating...",
@@ -279,7 +279,7 @@
     "created": "Issue #{{n}} created",
     "failed": "Dispatch failed: {{msg}}",
     "not_found": "Issue details not found",
-    "scenes_load_failed": "Failed to load scenes: {{msg}}"
+    "scenes_load_failed": "Failed to load Loops: {{msg}}"
   },
   "trigger": {
     "done": "Triggered",

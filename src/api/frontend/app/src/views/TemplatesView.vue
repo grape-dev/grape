@@ -813,7 +813,7 @@ function forkOne() {
   const steps = [
     { pct: 15, text: tOr('templates.progress_forking', '正在 Fork 仓库...') },
     { pct: 50, text: tOr('templates.progress_hosting', '正在配置仓库托管...') },
-    { pct: 80, text: tOr('templates.progress_applying_scene', '正在应用开发场景...') },
+    { pct: 80, text: tOr('templates.progress_applying_scene', '正在应用 Loop...') },
   ]
   let step = 0
   if (forkTimer) clearInterval(forkTimer)

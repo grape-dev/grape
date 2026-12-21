@@ -15,7 +15,7 @@
   "view": "Detail",
   "loading": "Loading...",
   "author_unknown": "Unknown author",
-  "scenes_in_use": "scenes in use",
+  "scenes_in_use": "Loops in use",
   "items_count_suffix": " items",
   "per_page_suffix": "/page",
   "pager_nav": "Pagination",
@@ -195,7 +195,7 @@
   "scenes_tab": "Loops",
   "skills_tab": "Skills",
   "plugins_tab": "Plugins",
-  "market_intro_plugin": "are feature packs for Agents: wrap any API/SDK/MCP/SKILL into a plugin, configurable on scene cards, engines and chat sessions. Click a plugin card for detail and install.",
+  "market_intro_plugin": "are feature packs for Agents: wrap any API/SDK/MCP/SKILL into a plugin, configurable on Loop cards, engines and chat sessions. Click a plugin card for detail and install.",
   "detail_tab_overview": "Overview",
   "detail_tab_bundle": "Bundled Skills"
 }

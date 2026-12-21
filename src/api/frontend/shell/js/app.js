@@ -3815,7 +3815,7 @@ function loadEngineMeta() {
       if (window.console && console.warn) {
         console.warn('[scene-detail] missing scene id, fallback to scene market', param);
       }
-      showToast(I18N.t('common.invalid_scene_param') || '场景参数缺失，已返回场景列表');
+      showToast(I18N.t('common.invalid_scene_param') || 'Loop 参数缺失，已返回 Loop 列表');
       nav('scene-market');
       return;
     }

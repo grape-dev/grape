@@ -357,7 +357,7 @@ const crossSceneLabel = computed(function () {
   for (let i = 0; i < stages.length; i++) {
     const ev = (stages[i] && stages[i].latest_event) || {}
     if (ev.event_type === 'cross_scene_handoff') {
-      let label = t('pipeline.cross_scene_handoff') || '跨场景移交'
+      let label = t('pipeline.cross_scene_handoff') || '跨 Loop 移交'
       if (ev.scene_id) label += ' → ' + ev.scene_id
       return label
     }

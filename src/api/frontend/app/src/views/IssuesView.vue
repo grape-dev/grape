@@ -333,23 +333,23 @@
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
                   <span v-if="tk.issue_number" class="isk-card-number">#{{ tk.issue_number }}</span>
-                  <button type="button" class="isk-bcard-title" :title="tk.title" @click.stop="openDetailFromBoard(tk)">{{ tk.title || '—' }}</button>
-                  <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-                  <span v-else class="isk-card-status" :class="'isk-status-' + col.k">{{ col.lbl }}</span>
-                  <button
-                    v-if="takeoverOf(tk)"
-                    type="button"
-                    class="isk-tko-pill"
-                    :title="takeoverTitle(tk)"
-                    @click.stop="abortTakeover(tk)"
-                    >{{ t('takeover.active') }}</button
-                  >
+                  <span class="isk-bcard-right">
+                    <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
+                    <span v-else-if="tk.stage" class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
+                    <button
+                      v-if="takeoverOf(tk)"
+                      type="button"
+                      class="isk-tko-pill"
+                      :title="takeoverTitle(tk)"
+                      @click.stop="abortTakeover(tk)"
+                      >{{ t('takeover.active') }}</button
+                    >
+                  </span>
                 </div>
-                <p v-if="tk.task_description" class="isk-card-description" :title="tk.task_description">{{ tk.task_description }}</p>
+                <button type="button" class="isk-bcard-title" :title="tk.title" @click.stop="openDetailFromBoard(tk)">{{ tk.title || '—' }}</button>
                 <div class="isk-bcard-meta">
                   <span v-if="cardOwner(tk)" class="isk-owner-avatar" aria-hidden="true">{{ cardOwner(tk).charAt(0).toUpperCase() }}</span>
                   <span class="isk-card-owner" :title="cardOwner(tk) || bareRepo(tk.repo_key)">{{ cardOwner(tk) || bareRepo(tk.repo_key) }}</span>
-                  <span v-if="!tk.is_pr_event && tk.stage" class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
                   <time :title="fmtLocal(tk.created_at)">{{ boardCardTime(tk.created_at) }}</time>
                 </div>
               </div>
@@ -1192,15 +1192,15 @@ const ISSUE_DEFAULTS = {
   deploy_hint: '部署地址（可选）',
   deploy_placeholder: 'https://...',
   'cross_pipeline.issue_label': '需求',
-  'cross_pipeline.target_scene': '目标场景',
-  'cross_pipeline.scene_placeholder': '选择目标场景',
-  'cross_pipeline.assignee_hint': '移交后由目标场景的 Agent 接手',
-  'cross_pipeline.loading_scenes': '场景加载中...',
+  'cross_pipeline.target_scene': '目标 Loop',
+  'cross_pipeline.scene_placeholder': '选择目标 Loop',
+  'cross_pipeline.assignee_hint': '移交后由目标 Loop 的 Agent 接手',
+  'cross_pipeline.loading_scenes': 'Loop 加载中...',
   'dispatch.title': '任务派发详情',
   'dispatch.batch': '批次',
   'dispatch.targets': '个目标',
   'dispatch.repo': '仓库',
-  'dispatch.scene': '场景',
+  'dispatch.scene': 'Loop',
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
@@ -4221,7 +4221,7 @@ function submitCrossPipeline() {
   const tk = modal.task
   if (!tk) return
   if (!modal.sceneId) {
-    modal.error = td('cross_pipeline.err_no_scene') || '请选择目标场景'
+    modal.error = td('cross_pipeline.err_no_scene') || '请选择目标 Loop'
     return
   }
   const scene = modal.crossTargets.find((s) => s.id === modal.sceneId)
@@ -4251,9 +4251,9 @@ function doCrossPipelineSubmit(tk, targetSceneId, sceneName) {
         let skipMsg = td('cross_pipeline.skipped') || '移交已跳过'
         if (d.skipped === 'duplicate_handoff')
           skipMsg =
-            td('cross_pipeline.skipped_dup') || '该需求已在此场景有未完成事件，已拦截重复移交'
+            td('cross_pipeline.skipped_dup') || '该需求已在此 Loop 有未完成事件，已拦截重复移交'
         else if (d.skipped === 'target_scene_missing_node')
-          skipMsg = td('cross_pipeline.skipped_no_vod') || '目标场景不含 vod 节点'
+          skipMsg = td('cross_pipeline.skipped_no_vod') || '目标 Loop 不含 vod 节点'
         app().showToast(skipMsg)
       } else if (d.seq > 0) {
         app().showToast(
