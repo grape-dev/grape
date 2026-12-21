@@ -2649,13 +2649,22 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
     fallback = config.get("fallback_scene") or ""
     if fallback not in valid_ids:
         config["fallback_scene"] = scenes[0]["id"] if scenes else ""
+        if config.get("use_fallback_as_default"):
+            # 兜底失效 → 开关不可再依赖该场景，收敛 false 并留痕，避免死单。
+            config["use_fallback_as_default"] = False
+            from src.kernel.config import log
+            log.warning(f"RecommendConfig: use_fallback_as_default_unavailable "
+                        f"repo={repo_key} scene={fallback or '-'} -> switch off")
         changed = True
 
     if changed:
-        _tokens.set_scene_recommend_config(repo_key, config["fallback_scene"], config["rules"])
+        _tokens.set_scene_recommend_config(
+            repo_key, config["fallback_scene"], config["rules"],
+            use_fallback_as_default=bool(config.get("use_fallback_as_default")))
         from src.kernel.config import log
         log.info(f"RecommendConfig: auto-sanitized for {repo_key}, "
-                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}")
+                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}, "
+                 f"use_fallback_as_default={bool(config.get('use_fallback_as_default'))}")
         return config
     return None
 

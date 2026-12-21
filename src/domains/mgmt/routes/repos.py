@@ -5928,6 +5928,8 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
 class SceneRecommendConfigBody(BaseModel):
     fallback_scene: str = ""
     rules: list = []  # [{"scene_id": "", "condition": ""}]
+    # 默认场景开关：开启后未显式指定场景的新 issue 直接落 fallback_scene，跳过智能推荐。
+    use_fallback_as_default: bool = False
 
 
 def _resolve_scene_recommend_repo_key(owner: str, repo: str, provider: str = "") -> str:
@@ -5961,6 +5963,7 @@ def get_scene_recommend_config(owner: str, repo: str,
     """读取仓库智能推荐配置（兜底场景 + 路由规则）。"""
     from src.domains.mgmt.user.db import get_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
     return get_scene_recommend_config(repo_key)
 
 
@@ -5977,6 +5980,7 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     """
     from src.domains.mgmt.user.db import set_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
 
     # 校验 fallback_scene 非空
     if not body.fallback_scene or not body.fallback_scene.strip():
@@ -5991,12 +5995,21 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
         seen.add(sid)
 
     try:
-        saved = set_scene_recommend_config(repo_key, body.fallback_scene.strip(), body.rules or [])
+        saved = set_scene_recommend_config(
+            repo_key, body.fallback_scene.strip(), body.rules or [],
+            use_fallback_as_default=body.use_fallback_as_default)
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     if not saved:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "智能推荐配置保存失败（仓库行不存在或写入不满足），请稍后重试"})
+    log_audit(
+        "repos_scene_recommend_config_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "fallback_scene": body.fallback_scene.strip(),
+                "use_fallback_as_default": bool(body.use_fallback_as_default)},
+    )
     return {"message": "智能推荐规则已保存"}
 
 

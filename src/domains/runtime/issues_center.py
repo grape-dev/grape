@@ -7119,9 +7119,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         # （3576aaa 语义；此段曾在 to_thread 改造提交中被误删，QA A14 判 BLOCKED）
         _scene_is_explicit = bool(_scene_for_precheck)
         if not _scene_for_precheck:
+            # 默认场景开关开启且兜底有效 → 与写入口径一致，先按兜底场景预校验。
             try:
                 from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
-                _scene_for_precheck = get_repo_scene(repo_key) or ""
+                from src.domains.mgmt.user.db import get_default_fallback_scene
+                _scene_for_precheck = (get_default_fallback_scene(repo_key)
+                                       or get_repo_scene(repo_key) or "")
             except Exception as _rs_err:
                 log.warning(f"create_task: get_repo_scene for precheck failed: {_rs_err}")
                 _scene_for_precheck = ""
@@ -7588,13 +7591,23 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             _scene_to_write = body.scene_id
             _route_info["mode"] = "explicit"
         else:
-            # 无显式场景 → 仓库默认场景兜底（未配置则保持空，走智能推荐）
+            # 无显式场景 → 默认场景开关开启且兜底有效时优先落兜底；
+            # 否则回落到仓库默认场景（未配置则保持空，走智能推荐）。
             try:
-                from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
-                _scene_to_write = get_repo_scene(repo_key) or ""
-            except Exception as _re:
-                log.warning(f"create_task: get_repo_scene failed: {_re}")
+                from src.domains.mgmt.user.db import get_default_fallback_scene
+                _scene_to_write = get_default_fallback_scene(repo_key) or ""
+                if _scene_to_write:
+                    _route_info["mode"] = "fallback_default"
+            except Exception as _fb_err:
+                log.warning(f"create_task: get_default_fallback_scene failed: {_fb_err}")
                 _scene_to_write = ""
+            if not _scene_to_write:
+                try:
+                    from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
+                    _scene_to_write = get_repo_scene(repo_key) or ""
+                except Exception as _re:
+                    log.warning(f"create_task: get_repo_scene failed: {_re}")
+                    _scene_to_write = ""
             # Issue #6092 B：任务类型前缀约束 → 默认场景不满足节点链时改派到
             # 满足链路的场景（不废弃单据；显式场景已在建单前被严格校验）。
             if _route_info.get("prefix"):

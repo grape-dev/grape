@@ -5328,6 +5328,21 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
             except Exception as _re:
                 log.warning(f"Pipeline: issue_opened scene check failed: {_re}")
                 break
+        # 无场景绑定且仓库开启「默认场景」开关 → 直接落兜底场景并跳过智能推荐；
+        # 兜底为空/失效时 get_default_fallback_scene 返回空串并留痕，继续走推荐。
+        if not _existing_scene:
+            try:
+                from src.domains.mgmt.user.db import get_default_fallback_scene
+                from src.api.session_store import set_issue_scene
+                _fallback = get_default_fallback_scene(repo_key)
+                if _fallback:
+                    set_issue_scene(repo_key, _rid, _fallback)
+                    _existing_scene = _fallback
+                    _is_recommend = False
+                    log.info(f"Pipeline: issue_opened default fallback scene "
+                             f"{_fallback} bound for {_rid}, skip recommend")
+            except Exception as _fb_err:
+                log.warning(f"Pipeline: issue_opened default fallback failed: {_fb_err}")
     _entry = _scene_entry_role(repo_key, evt, scene_id=_existing_scene)
     return (_entry or "vod", _existing_scene, _is_recommend)
 

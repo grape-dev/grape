@@ -82,6 +82,16 @@ def _cleanup():
         c = db.cursor()
         c.execute("DELETE FROM managed_repos WHERE repo_key LIKE 'gitcode:sr/%' OR repo_key LIKE 'github:sr/%'")
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key LIKE 'gitcode:sr/%' OR repo_key LIKE 'github:sr/%'")
+        c.execute("DELETE FROM user_repos WHERE repo_key LIKE 'gitcode:sr/%' OR repo_key LIKE 'github:sr/%'")
+        db.commit()
+
+
+def _grant(user_id, repo_key):
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)",
+            (user_id, repo_key, repo_key.split("/", 1)[0].split(":", 1)[-1], repo_key.split("/", 1)[1]))
         db.commit()
 
 
@@ -99,6 +109,9 @@ def setup_function():
         c.execute("INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_NO_SCENE, "sr", "no-scene", "sr/no-scene"))
         db.commit()
+    _grant(_uid["id"], REPO_GH)
+    _grant(_uid["id"], REPO_GC)
+    _grant(_uid["id"], REPO_NO_SCENE)
     _set_scene(REPO_GH, "scene-a")
     _set_scene(REPO_GH, "scene-b")
     _set_scene(REPO_GC, "scene-gc")
@@ -112,7 +125,7 @@ def teardown_function():
 def test_get_default_when_not_saved():
     r = client.get("/api/repos/sr/repo-gh/scene-recommend-config", headers=_headers)
     assert r.status_code == 200
-    assert r.json() == {"fallback_scene": "", "rules": []}
+    assert r.json() == {"fallback_scene": "", "rules": [], "use_fallback_as_default": False}
 
 
 def test_save_then_readback_github_prefix():
@@ -175,3 +188,20 @@ def test_db_empty_scenes_raises_value_error():
     import pytest
     with pytest.raises(ValueError):
         user_db.set_scene_recommend_config(REPO_NO_SCENE, "any", [])
+
+
+def test_put_switch_on_invalid_fallback_returns_400():
+    r = client.put("/api/repos/sr/repo-gh/scene-recommend-config",
+                   json={"fallback_scene": "missing-scene", "rules": [],
+                         "use_fallback_as_default": True}, headers=_headers)
+    assert r.status_code == 400, r.text
+
+
+def test_put_switch_on_roundtrip_includes_flag():
+    body = {"fallback_scene": "scene-a", "rules": [], "use_fallback_as_default": True}
+    r = client.put("/api/repos/sr/repo-gh/scene-recommend-config", json=body, headers=_headers)
+    assert r.status_code == 200, r.text
+    g = client.get("/api/repos/sr/repo-gh/scene-recommend-config", headers=_headers)
+    assert g.status_code == 200
+    assert g.json()["fallback_scene"] == "scene-a"
+    assert g.json()["use_fallback_as_default"] is True
