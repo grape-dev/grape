@@ -130,12 +130,12 @@
           <tbody>
             <tr v-for="b in items" :key="b.id">
               <td>
-                <div>{{ b.subject_label || b.subject_ref }}</div>
+                <div>{{ subjectText(b) }}</div>
                 <small class="az-sub">{{ b.subject_kind || 'subject' }} · {{ b.subject_ref }}</small>
               </td>
               <td>{{ b.bundle_code }}</td>
               <td>
-                <div>{{ b.scope_label || b.scope_ref }}</div>
+                <div>{{ scopeText(b) }}</div>
                 <small class="az-sub">{{ b.scope_ref }}</small>
               </td>
               <td><span :class="['az-status', b.status]">{{ b.status }}</span></td>
@@ -270,6 +270,19 @@ async function runCheck() {
     + '&capability=' + encodeURIComponent(q.capability)
     + '&scope=' + encodeURIComponent(q.scope)
   checkResult.value = await props.api(p)
+}
+function subjectText(b) {
+  const kind = b.subject_kind || 'other'
+  if (kind === 'admin') return t('authz.subject_admin') + ' · ' + (b.subject_name || b.subject_ref || '')
+  if (kind === 'other' && !b.subject_name) return t('authz.subject_unknown')
+  if (kind === 'agent') return b.subject_name || b.subject_ref || 'Agent'
+  return b.subject_name || b.subject_label || b.subject_ref || ''
+}
+function scopeText(b) {
+  if (b.scope_kind === 'platform') return t('authz.scope_platform')
+  if (b.scope_kind === 'repo') return t('authz.scope_repo') + ' · ' + (b.scope_repo || '') + (b.scope_org ? ' · ' + t('authz.scope_org') + ' · ' + b.scope_org : '')
+  if (b.scope_kind === 'org') return t('authz.scope_org') + ' · ' + (b.scope_org || '')
+  return b.scope_ref || t('authz.scope_unknown')
 }
 onMounted(load)
 </script>

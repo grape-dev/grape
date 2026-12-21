@@ -66,7 +66,13 @@
     "yes": "是",
     "no": "否",
     "run_check": "执行判定",
-    "check_hint": "输入主体、能力码与作用域后执行只读判定。"
+    "check_hint": "输入主体、能力码与作用域后执行只读判定。",
+    "subject_admin": "管理员",
+    "subject_unknown": "未知主体",
+    "scope_platform": "平台",
+    "scope_repo": "仓库",
+    "scope_org": "组织",
+    "scope_unknown": "未知作用域"
   },
   "nav": {
     "config_center": "平台接入",

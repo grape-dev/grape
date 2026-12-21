@@ -262,6 +262,11 @@ if [ -f scripts/authz_reconcile.py ]; then
   echo "[3db] authz reconcile (only-add) ..."
   if GRAPE_AUTHZ_DSN="$GRAPE_DSN_MGMT" "$PY" scripts/authz_reconcile.py --only-add --apply; then
     echo "[3db] authz reconcile done"
+    # Re-run startup legacy-key backfill after owner bindings exist.
+    if [ "$_SYSTEMD_MODE" = "1" ]; then
+      systemctl restart grape@mgmt 2>/dev/null || true
+      _wait_healthy || true
+    fi
   else
     echo "[3db] WARN: authz reconcile failed（不阻断部署，需人工检查）" >&2
   fi

@@ -27,6 +27,8 @@ _conn: Any = None
 _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
+# <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；允许部署覆盖。
+AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "10"))
 
 
 def target() -> str:
@@ -104,7 +106,7 @@ class _Conn:
                 database=(u.path or "").lstrip("/"),
                 charset="utf8mb4",
                 autocommit=False,
-                connect_timeout=10,
+                connect_timeout=AUTHZ_DB_CONNECT_TIMEOUT_SECONDS,
                 cursorclass=pymysql.cursors.DictCursor,
             )
         else:

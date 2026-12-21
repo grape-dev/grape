@@ -66,7 +66,13 @@
     "yes": "Yes",
     "no": "No",
     "run_check": "Run check",
-    "check_hint": "Enter subject, capability and scope to run a read-only decision."
+    "check_hint": "Enter subject, capability and scope to run a read-only decision.",
+    "subject_admin": "Administrator",
+    "subject_unknown": "Unknown subject",
+    "scope_platform": "Platform",
+    "scope_repo": "Repository",
+    "scope_org": "Organization",
+    "scope_unknown": "Unknown scope"
   },
   "nav": {
     "config_center": "Platform Access",

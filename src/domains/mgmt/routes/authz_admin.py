@@ -79,30 +79,29 @@ def _binding_labels(items: list[dict]) -> list[dict]:
         if sub.startswith("grape:"):
             u = users.get(sub[6:]) or {}
             b["subject_kind"] = "user"
-            b["subject_label"] = str(u.get("nickname") or u.get("username") or sub[6:])
+            b["subject_name"] = str(u.get("nickname") or u.get("username") or sub[6:])
+            b["subject_label"] = b["subject_name"]
         elif sub.startswith("key:"):
             k = keys.get(sub[4:]) or {}
             b["subject_kind"] = "api_key"
-            b["subject_label"] = ("API Key · " + str(k.get("name") or sub[4:]))
+            b["subject_name"] = str(k.get("name") or sub[4:])
+            b["subject_label"] = "API Key · " + b["subject_name"]
         elif sub.startswith("agent:"):
             b["subject_kind"] = "agent"
+            b["subject_name"] = sub[6:]
             b["subject_label"] = sub[6:] or "Agent"
         elif sub.startswith("admin:"):
             b["subject_kind"] = "admin"
-            b["subject_label"] = "管理员 · " + sub[6:]
+            b["subject_name"] = sub[6:]
+            b["subject_label"] = sub
         else:
             b["subject_kind"] = "other"
-            b["subject_label"] = sub or "未知主体"
+            b["subject_name"] = sub
+            b["subject_label"] = sub
         b["scope_org"] = orgs.get(org_id, org_id)
         b["scope_repo"] = repo
-        if scope == "platform":
-            b["scope_label"] = "平台"
-        elif repo:
-            b["scope_label"] = "仓库：" + repo + ((" · 组织：" + b["scope_org"]) if b["scope_org"] else "")
-        elif org_id:
-            b["scope_label"] = "组织：" + (b["scope_org"] or org_id)
-        else:
-            b["scope_label"] = scope or "未知作用域"
+        b["scope_kind"] = "platform" if scope == "platform" else ("repo" if repo else ("org" if org_id else "other"))
+        b["scope_label"] = scope
     return items
 
 
