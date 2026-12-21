@@ -578,14 +578,17 @@ def test_endpoint_path_writes_recovered_only_via_complete(monkeypatch):
 
 
 def test_failed_completion_writes_no_recovered():
-    """失败收尾（exit!=0、无结构化产出）不写自愈标记。"""
+    """失败收尾（信号终止、无结构化产出）不写自愈标记。
+
+    非零正向退出在有完成证据时会按 completed 收口，故用信号终止取真失败终态。
+    """
     from src.domains.runtime.engine import service as svc
 
     _seed()
     _set_errors([{"error_code": "HANDOFF_MISSING", "attempt": 1}])
     append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
                  payload={"issue_number": ISSUE_NUM}, status="queued")
-    assert svc.complete_task(TASK, "boom: agent crashed", 1) is None
+    assert svc.complete_task(TASK, "boom: agent crashed", -15) is None
     assert RECOVERED not in _error_codes()
     with db_lock:
         status = db.cursor().execute(
