@@ -106,6 +106,8 @@ def _env_positive_int(name: str) -> int | None:
 
 
 CHECK_BATCH_MAX_ITEMS = _env_positive_int("GRAPE_AUTHZ_CHECK_BATCH_MAX_ITEMS")
+# <undecided: 需要单页规模实测>；未配置时不设默认上限（None）。
+LIST_DEFAULT_LIMIT = _env_positive_int("GRAPE_AUTHZ_LIST_LIMIT")
 
 
 class CheckBatchRequest(BaseModel):
@@ -201,7 +203,7 @@ def registry_sync(req: RegistrySync):
 # ---------------------------------------------------------------- 主体
 
 @secure.get("/v1/subjects")
-def subjects(kind: str = "", q: str = "", limit: int = 200):
+def subjects(kind: str = "", q: str = "", limit: int | None = LIST_DEFAULT_LIMIT):
     return _run(lambda: {"items": service.list_subjects(kind, q, limit),
                          "contract_version": CONTRACT_VERSION})
 
@@ -257,7 +259,7 @@ def role_delete(role_id: str, org_id: str = ""):
 # ---------------------------------------------------------------- 绑定
 
 @secure.get("/v1/bindings")
-def bindings(scope_ref: str = "", subject_ref: str = "", limit: int = 200):
+def bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = LIST_DEFAULT_LIMIT):
     return _run(lambda: {"items": service.list_bindings(scope_ref, subject_ref, limit),
                          "contract_version": CONTRACT_VERSION})
 
@@ -307,7 +309,7 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
 
 @secure.get("/v1/decisions")
 def decisions(scope: str = "", reason: str = "", since: float = 0.0,
-              limit: int = 200, subject_ref: str = ""):
+              limit: int | None = LIST_DEFAULT_LIMIT, subject_ref: str = ""):
     return _run(lambda: {"items": service.list_decisions(scope, reason, since, limit, subject_ref),
                          "contract_version": CONTRACT_VERSION})
 

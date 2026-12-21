@@ -109,7 +109,7 @@ def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
 @router.get("/repos")
 def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", _org(org_id))
+        guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         from src.domains.mgmt.user.org_db import is_org_personal
 
         if is_org_personal(org_id):
@@ -222,7 +222,7 @@ def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_
 @router.get("/roles")
 def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", _org(org_id))
+        guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         keep = {"org-owner", "org-admin", "org-member", "repo-admin", "repo-viewer"}
         items = []
         for r in authz_local.list_roles(org_id):
@@ -251,7 +251,7 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
 @router.get("/members")
 def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", _org(org_id))
+        guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         from src.api.db_setup import db, db_lock
 
         with db_lock:
@@ -274,7 +274,7 @@ def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 def role_capabilities(role_id: str, org_id: str = "",
                       user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.role.read", _org(org_id))
+        guard_scope(user, "org.role.read", _org(org_id), fail_closed=True)
         return authz_local.role_capabilities(role_id, org_id)
 
     return _run(run)
@@ -311,7 +311,7 @@ class SimulateBody(BaseModel):
 def simulate(req: SimulateBody, user: dict = Depends(get_current_user_or_api_key)):
     """权限变更影响模拟（只读，不写绑定）。"""
     def run():
-        guard_scope(user, "org.member.read", req.scope)
+        guard_scope(user, "org.member.read", req.scope, fail_closed=True)
         from scripts.authz_simulate import simulate as _sim
 
         return _sim(req.subject, req.scope, req.add_bundles, req.remove_bundles)
@@ -335,7 +335,7 @@ class SimulateKeyBody(BaseModel):
 def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_or_api_key)):
     """角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。"""
     def run():
-        guard_scope(user, "org.role.read", _org(req.org_id))
+        guard_scope(user, "org.role.read", _org(req.org_id), fail_closed=True)
         from src.domains.authz import service
 
         old = {c.get("code") for c in
@@ -362,7 +362,7 @@ def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_o
 @router.post("/simulate-key")
 def simulate_key(req: SimulateKeyBody, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", req.scope)
+        guard_scope(user, "org.member.read", req.scope, fail_closed=True)
         from src.domains.authz import service
 
         sub = service.get_subject(f"key:{req.key_id}")
@@ -448,11 +448,39 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
+def _self_subject_read(user: dict, subject_ref: str) -> bool:
+    """无作用域列绑定只允许本人 JWT 读本人主体（含本人 API Key）的自助路径。"""
+    if str(user.get("auth_type") or "") != "jwt" or not subject_ref:
+        return False
+    uid = str(user.get("id") or "")
+    if not uid:
+        return False
+    if subject_ref == f"grape:{uid}":
+        return True
+    if subject_ref.startswith("key:"):
+        token_id = subject_ref.split(":", 1)[1]
+        from src.api.db_setup import db, db_lock
+
+        with db_lock:
+            row = db.execute(
+                "SELECT user_id FROM api_tokens WHERE id=? AND revoked=0", (token_id,)
+            ).fetchone()
+        return bool(row and str(row[0]) == uid)
+    return False
+
+
 @router.get("/bindings", dependencies=[Depends(require_jwt_only)])
 def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
              scope_prefix: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.grant", scope_prefix or scope_ref or _org(""))
+        scope = scope_prefix or scope_ref
+        if scope:
+            guard_scope(user, "org.member.grant", scope, fail_closed=True)
+        elif not _self_subject_read(user, subject_ref):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SCOPE_REQUIRED",
+                "message": "列出绑定需要 scope_ref/scope_prefix；无作用域仅可查看本人主体",
+            })
         items = authz_local.list_bindings(scope_ref, subject_ref, limit=BINDING_LIST_LIMIT)
         if scope_prefix:
             items = [i for i in items if str(i.get("scope_ref") or "").startswith(scope_prefix)]
@@ -496,7 +524,7 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
 @router.get("/org-default")
 def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", _org(org_id))
+        guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         return authz_local.get_org_default(org_id)
 
     return _run(run)
@@ -516,7 +544,7 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
               credential_kind: str = "jwt", tier: str = "write",
               user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", scope)
+        guard_scope(user, "org.member.read", scope, fail_closed=True)
         return authz_local.get_effective(subject=subject, capability=capability, scope=scope,
                                        actor=actor, credential_kind=credential_kind, tier=tier)
 
@@ -524,10 +552,11 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
 
 
 @router.get("/decisions")
-def decisions(scope: str = "", reason: str = "", subject_ref: str = "", limit: int = 200,
+def decisions(scope: str = "", reason: str = "", subject_ref: str = "",
+              limit: int | None = None,
               user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.audit.read", scope or _org(""))
+        guard_scope(user, "org.audit.read", scope or _org(""), fail_closed=True)
         return {"items": authz_local.get_decisions(
             scope=scope, reason=reason, subject_ref=subject_ref, limit=limit)}
 

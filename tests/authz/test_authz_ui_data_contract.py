@@ -86,6 +86,8 @@ def test_roles_labels_custom_org_and_repo_roles(client, org_id):
     from src.api import authz_local
     from src.domains.authz import service
 
+    authz_local.upsert_subject(f"grape:{USER_ID}")
+    authz_local.grant(subject=f"grape:{USER_ID}", bundle="org-member", scope=f"org:{org_id}")
     service.create_bundle("org-auditor", org_id, caps=["org.audit.read"])
     service.create_bundle("repo-triager", org_id, caps=["repo.issue.read", "repo.issue.create"])
 
@@ -143,7 +145,7 @@ def test_bindings_scope_prefix_covers_org_and_repos_only(client, org_id):
     repo_scope = f"{org_scope}/repo:A"
     foreign_scope = f"org:{other_org}/repo:B"
     authz_local.upsert_subject(f"grape:{USER_ID}")
-    authz_local.grant(subject=f"grape:{USER_ID}", bundle="org-member", scope=org_scope)
+    authz_local.grant(subject=f"grape:{USER_ID}", bundle="org-admin", scope=org_scope)
     authz_local.grant(subject=f"grape:{USER_ID}", bundle="repo-admin", scope=repo_scope)
     authz_local.grant(subject=f"grape:{USER_ID}", bundle="repo-admin", scope=foreign_scope)
     authz_local.grant(subject=f"grape:{USER_ID}", bundle="platform-auditor", scope="platform")

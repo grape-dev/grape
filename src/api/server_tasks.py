@@ -472,9 +472,12 @@ async def start_mgmt_tasks(app) -> dict:
 
     # authz 判定流水留存：全接口 shadow 下每请求一行，按窗口回收避免无界增长（Issue #6922）
     try:
+        # Issue #6922 requirement: 留存回收循环为「小时级」（docs/issue-6922/spec.md）。
+        DECISION_RETENTION_LOOP_SECONDS = 3600
+
         async def _authz_decision_retention_loop():
             while True:
-                await asyncio.sleep(3600)
+                await asyncio.sleep(DECISION_RETENTION_LOOP_SECONDS)
                 try:
                     from src.domains.authz import service as _authz_service
                     removed = await asyncio.to_thread(_authz_service.prune_decisions)

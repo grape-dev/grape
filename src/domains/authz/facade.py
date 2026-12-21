@@ -74,7 +74,7 @@ def revoke(*, subject: str, bundle: str, scope: str, org_id: str = "") -> dict:
     return service.revoke(subject, bundle, scope, org_id=org_id)
 
 
-def list_subjects(kind: str = "", q: str = "", limit: int = 200) -> list[dict]:
+def list_subjects(kind: str = "", q: str = "", limit: int | None = None) -> list[dict]:
     return service.list_subjects(kind, q, limit)
 
 
@@ -103,7 +103,7 @@ def get_effective(*, subject: str, capability: str, scope: str,
 
 
 def list_decisions(*, scope: str = "", reason: str = "", subject_ref: str = "",
-                   limit: int = 200) -> list[dict]:
+                   limit: int | None = None) -> list[dict]:
     return service.list_decisions(scope, reason, 0.0, limit, subject_ref)
 
 

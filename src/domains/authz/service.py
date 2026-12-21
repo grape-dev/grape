@@ -853,8 +853,9 @@ def log_decision(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
-# <undecided: 需要留存周期业务要求或流水增长率实测>；未配置时不做自动清理。
-DECISION_RETENTION_DAYS = 0
+# Issue #6922 requirement: 判定流水留存窗口默认 90 天（docs/issue-6922/spec.md：全接口 shadow 下
+# 每请求写一行，按留存窗口回收，行数上界由留存窗口决定；GRAPE_AUTHZ_DECISION_RETENTION_DAYS 可调）。
+DECISION_RETENTION_DAYS = 90
 
 
 def decision_retention_days() -> int:
@@ -1080,7 +1081,8 @@ def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None 
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 
-def list_subjects(kind: str = "", q: str = "", limit: int = 200) -> list[dict]:
+# <undecided: 需要单页规模实测>；limit 为 None 时不附加 LIMIT（不设默认上限）。
+def list_subjects(kind: str = "", q: str = "", limit: int | None = None) -> list[dict]:
     sql = "SELECT id,kind,external_ref,status,accountable,origin FROM grape_t_auth_subject WHERE 1=1"
     params: list[Any] = []
     if kind:
@@ -1089,8 +1091,10 @@ def list_subjects(kind: str = "", q: str = "", limit: int = 200) -> list[dict]:
     if q:
         sql += " AND external_ref LIKE ?"
         params.append(f"{q}%")
-    sql += " ORDER BY external_ref LIMIT ?"
-    params.append(int(limit))
+    sql += " ORDER BY external_ref"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 
@@ -1110,8 +1114,9 @@ def set_subject_status(external_ref: str, status: str) -> dict:
     return {"updated": 1 if row else 0, "id": row["id"] if row else ""}
 
 
+# <undecided: 需要单页规模实测>；limit 为 None 时不附加 LIMIT（不设默认上限）。
 def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
-                   limit: int = 200, subject_ref: str = "") -> list[dict]:
+                   limit: int | None = None, subject_ref: str = "") -> list[dict]:
     sql = (
         "SELECT d.* FROM grape_t_auth_decision_log d"
         " LEFT JOIN grape_t_auth_subject s ON s.id=d.subject_id WHERE d.ts>=?"
@@ -1126,8 +1131,10 @@ def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
     if subject_ref:
         sql += " AND s.external_ref=?"
         params.append(subject_ref)
-    sql += " ORDER BY d.ts DESC LIMIT ?"
-    params.append(int(limit))
+    sql += " ORDER BY d.ts DESC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 

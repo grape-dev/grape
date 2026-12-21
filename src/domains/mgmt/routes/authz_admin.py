@@ -18,6 +18,25 @@ router = APIRouter(prefix="/api/admin/authz", tags=["admin-authz"])
 _ALLOWLIST = Path(__file__).resolve().parents[4] / "configs" / "authz-shadow-allowlist.json"
 
 
+def _env_positive_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+# <undecided: 需要绑定规模实测>；未配置时不设默认上限（None）。
+ADMIN_BINDINGS_LIMIT = _env_positive_int("GRAPE_AUTHZ_ADMIN_BINDINGS_LIMIT")
+# <undecided: 需要拒收原因分布实测>；未配置时不设 Top-N 截断。
+ADMIN_DENY_REASON_TOP_N = _env_positive_int("GRAPE_AUTHZ_ADMIN_DENY_REASON_TOP_N")
+# <undecided: 需要判定流水查询规模实测>；未配置时不设上限。
+ADMIN_DECISIONS_MAX_LIMIT = _env_positive_int("GRAPE_AUTHZ_ADMIN_DECISIONS_MAX_LIMIT")
+
+
 def _rows(sql: str, params: tuple = ()) -> list[dict]:
     from src.domains.authz import db
 
@@ -145,7 +164,7 @@ def roles(org_id: str = "", include_platform: bool = False,
 @router.get("/bindings")
 def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
              include_platform: bool = False, user: dict = Depends(require_admin)):
-    items = authz_local.list_bindings(scope_ref, subject_ref, limit=1000)
+    items = authz_local.list_bindings(scope_ref, subject_ref, limit=ADMIN_BINDINGS_LIMIT)
     if status:
         items = [i for i in items if str(i.get("status") or "") == status]
     if not include_platform:
@@ -195,10 +214,14 @@ def metrics(user: dict = Depends(require_admin)):
     from src.api.grape_server import app
 
     entries = build_registry(app)
-    by_reason = _rows(
+    by_reason_sql = (
         "SELECT reason, COUNT(*) AS n FROM grape_t_auth_decision_log"
-        " WHERE allow=0 GROUP BY reason ORDER BY n DESC LIMIT 20"
+        " WHERE allow=0 GROUP BY reason ORDER BY n DESC"
     )
+    if ADMIN_DENY_REASON_TOP_N is not None:
+        by_reason = _rows(by_reason_sql + " LIMIT ?", (int(ADMIN_DENY_REASON_TOP_N),))
+    else:
+        by_reason = _rows(by_reason_sql)
     by_module = _rows(
         "SELECT SUBSTR(capability, 1, INSTR(capability, '.') - 1) AS domain,"
         " COUNT(*) AS n FROM grape_t_auth_decision_log GROUP BY domain"
@@ -216,7 +239,7 @@ def metrics(user: dict = Depends(require_admin)):
 
 @router.get("/decisions")
 def decisions(since: float = 0, until: float = 0, scope: str = "", subject: str = "",
-              limit: int = 500, user: dict = Depends(require_admin)):
+              limit: int | None = None, user: dict = Depends(require_admin)):
     sql = ("SELECT ts, subject_id, capability, scope_ref, allow, reason, matched"
            " FROM grape_t_auth_decision_log WHERE 1=1")
     params: list = []
@@ -232,8 +255,13 @@ def decisions(since: float = 0, until: float = 0, scope: str = "", subject: str 
     if subject:
         sql += " AND subject_id=?"
         params.append(subject)
-    sql += " ORDER BY ts DESC LIMIT ?"
-    params.append(max(1, min(int(limit), 5000)))
+    if limit is not None:
+        cap = ADMIN_DECISIONS_MAX_LIMIT
+        cap = int(cap) if cap is not None else int(limit)
+        sql += " ORDER BY ts DESC LIMIT ?"
+        params.append(max(1, min(int(limit), cap)))
+    else:
+        sql += " ORDER BY ts DESC"
     items = _rows(sql, tuple(params))
     return {"items": items, "count": len(items), "note": "subject_id only; no names or credentials"}
 
