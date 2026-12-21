@@ -7114,6 +7114,8 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         # 显式场景直接校验；智能推荐（vod-auto）/留空时回落到仓库默认场景一并校验，
         # 与后续写入 issue 的 scene_id 口径一致，避免默认/推荐路径产生死单。
         _scene_for_precheck = body.scene_id if (body.scene_id and body.scene_id != "vod-auto") else ""
+        # 兜底场景在本请求预校验与写入两处口径一致，只需读一次（配置在请求内不变）。
+        _default_fallback_scene = None
         # 显式选择的场景严格拦单；以下回落的（仓库 dev_scene / 内置 default）
         # 只告警不拦——用户没有修复入口，拦了也只会得到无法处理的错误。
         # （3576aaa 语义；此段曾在 to_thread 改造提交中被误删，QA A14 判 BLOCKED）
@@ -7121,9 +7123,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         if not _scene_for_precheck:
             # 默认场景开关开启且兜底有效 → 与写入口径一致，先按兜底场景预校验。
             try:
-                from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
-                from src.domains.mgmt.user.db import get_default_fallback_scene
-                _scene_for_precheck = (get_default_fallback_scene(repo_key)
+                from src.domains.mgmt.public import (  # 跨域走 owner public
+                    get_repo_scene, get_default_fallback_scene)
+                _default_fallback_scene = get_default_fallback_scene(repo_key)
+                _scene_for_precheck = (_default_fallback_scene
                                        or get_repo_scene(repo_key) or "")
             except Exception as _rs_err:
                 log.warning(f"create_task: get_repo_scene for precheck failed: {_rs_err}")
@@ -7594,8 +7597,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             # 无显式场景 → 默认场景开关开启且兜底有效时优先落兜底；
             # 否则回落到仓库默认场景（未配置则保持空，走智能推荐）。
             try:
-                from src.domains.mgmt.user.db import get_default_fallback_scene
-                _scene_to_write = get_default_fallback_scene(repo_key) or ""
+                from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
+                if _default_fallback_scene is None:
+                    _default_fallback_scene = get_default_fallback_scene(repo_key)
+                _scene_to_write = _default_fallback_scene or ""
                 if _scene_to_write:
                     _route_info["mode"] = "fallback_default"
             except Exception as _fb_err:

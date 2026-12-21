@@ -164,6 +164,8 @@
   "scene_recommend_rules": "Smart Recommend Rules",
   "recommend_fallback": "Fallback Scene",
   "recommend_fallback_hint": "When no rule matches, use this scene",
+  "recommend_use_fallback_default": "Use the fallback scene for new issues by default",
+  "recommend_use_fallback_default_hint": "When on, new issues without an explicit scene go straight to the fallback scene and skip smart recommendation; explicitly chosen scenes are unaffected.",
   "recommend_rules": "Scene Functions",
   "recommend_add_rule": "Add Rule",
   "recommend_scene_key": "Scene",

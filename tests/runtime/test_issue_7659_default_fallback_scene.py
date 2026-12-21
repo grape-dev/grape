@@ -244,3 +244,32 @@ def test_sanitize_keeps_switch_when_fallback_valid(monkeypatch):
     assert out["fallback_scene"] == FB_SCENE
     assert out["use_fallback_as_default"] is True
     assert calls == [(FB_SCENE, [], True)]
+
+
+def test_config_api_readback_after_put(monkeypatch):
+    """接口回读证据：PUT 保存后 GET 能读到开关开/关与兜底场景。"""
+    from src.domains.mgmt.routes import repos as repos_routes
+
+    _add_scene(FB_SCENE)
+    _add_repo()
+    monkeypatch.setattr(repos_routes, "_require_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(repos_routes, "_resolve_scene_recommend_repo_key",
+                        lambda *a, **k: REPO)
+    user = {"id": 1, "username": "tester"}
+
+    repos_routes.save_scene_recommend_config(
+        "dfs", "o/r",
+        repos_routes.SceneRecommendConfigBody(
+            fallback_scene=FB_SCENE, rules=[], use_fallback_as_default=True),
+        user=user)
+    on = repos_routes.get_scene_recommend_config("dfs", "o/r", user=user)
+    assert on == {"fallback_scene": FB_SCENE, "rules": [],
+                  "use_fallback_as_default": True}
+
+    repos_routes.save_scene_recommend_config(
+        "dfs", "o/r",
+        repos_routes.SceneRecommendConfigBody(
+            fallback_scene=FB_SCENE, rules=[], use_fallback_as_default=False),
+        user=user)
+    off = repos_routes.get_scene_recommend_config("dfs", "o/r", user=user)
+    assert off["use_fallback_as_default"] is False

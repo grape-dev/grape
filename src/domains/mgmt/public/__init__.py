@@ -7579,6 +7579,13 @@ def repo_scene(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def default_fallback_scene(repo_key: str) -> str:
+    """取「默认场景」开关可直接落地的兜底场景（不可用返回空串）。"""
+    from src.domains.mgmt.user.db import get_default_fallback_scene as _impl
+
+    return _impl(repo_key)
+
+
 def resolve_skill_id(skill_name: str, owner_id: str = "", repo_key: str = "",
                      user_id: str | int = "", allow_user: bool = True) -> int:
     """按名称/归属解析 skill 的数值 id（allow_user=False 只认 repo→official）。"""
@@ -7614,6 +7621,7 @@ get_repo_token_with_refresh = repo_token_with_refresh
 get_github_token = github_token
 get_skill_by_id = skill_by_id
 get_repo_scene = repo_scene
+get_default_fallback_scene = default_fallback_scene
 get_all_bot_usernames = all_bot_usernames
 get_skill_path = skill_path
 get_server_base_url = server_base_url

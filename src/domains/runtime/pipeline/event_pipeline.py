@@ -5332,7 +5332,7 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
         # 兜底为空/失效时 get_default_fallback_scene 返回空串并留痕，继续走推荐。
         if not _existing_scene:
             try:
-                from src.domains.mgmt.user.db import get_default_fallback_scene
+                from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
                 from src.api.session_store import set_issue_scene
                 _fallback = get_default_fallback_scene(repo_key)
                 if _fallback:
