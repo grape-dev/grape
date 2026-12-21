@@ -1,4 +1,5 @@
 {
+  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_branch_vs_baseline:prefetch_retry": 3,
   "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_self_heal_diverged_branch": 1,
   "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_validate_issue_baseline": 1,
   "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::align_diverged_worktree": 1

@@ -253,6 +253,47 @@ def test_recover_skips_tasks_without_detail(monkeypatch):
     assert state["entered"] == 0, "无 detail 时不应进入回收事务"
 
 
+def test_recover_skips_tasks_when_pid_probe_fails(monkeypatch):
+    """探测失败（None）与「无匹配进程」（[]）必须分开：None 本轮不回收。"""
+    stale = [("t_1", 1, 0, 0)]
+    c = _ReadCursor(stale)
+    db = _Db()
+    state = {"depth": 0, "entered": 0}
+    killed = []
+    monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: None)
+    monkeypatch.setattr(agent_mod, "_kill_stale_engine",
+                        lambda task, backend, pids=None: killed.append(task["id"]))
+
+    svc._recover_stale_dispatched()
+
+    assert db.cur.updates == 0, "pid 探测失败的任务不得 requeue（否则旧引擎仍在跑）"
+    assert killed == [], "探测失败不得杀进程"
+    assert state["entered"] == 0, "探测失败时不应进入回收事务"
+
+
+def test_recover_recovers_when_probe_finds_no_process(monkeypatch):
+    """空快照（[]）表示确认无旧进程：可以回收且不杀进程。"""
+    stale = [("t_1", 1, 0, 0)]
+    c = _ReadCursor(stale)
+    db = _Db()
+    state = {"depth": 0, "entered": 0}
+    killed = []
+    monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [])
+    monkeypatch.setattr(agent_mod, "_kill_stale_engine",
+                        lambda task, backend, pids=None: killed.append((task["id"], pids)))
+
+    svc._recover_stale_dispatched()
+
+    assert db.cur.updates == 1, "确认无旧进程时应正常回收"
+    assert killed == [("t_1", [])], "空快照调 kill 但不带 pid"
+
+
 class _ClaimCursor:
     def __init__(self, row, update_rowcount=0):
         self.row = row
@@ -388,6 +429,27 @@ def test_gate_detects_validate_issue_baseline():
         '        _validate_issue_baseline(d, 1, "qa", "dev")\n')
     body = tree.body[0].body[0].body
     assert "_validate_issue_baseline" in gate._heavy_labels(body)
+
+
+def test_gate_labels_prefetch_retry_as_explicit_exception():
+    """``fetch=not _base_prefetched`` 运行时可能锁内 fetch，必须打独立标签纳入棘轮。"""
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with _repo_lock(x):\n'
+        '        _branch_vs_baseline(a, b, c, fetch=not _base_prefetched)\n')
+    body = tree.body[0].body[0].body
+    assert "_branch_vs_baseline:prefetch_retry" in gate._heavy_labels(body)
+
+
+def test_gate_skips_literal_fetch_false():
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with _repo_lock(x):\n'
+        '        _branch_vs_baseline(a, b, c, fetch=False)\n')
+    body = tree.body[0].body[0].body
+    assert gate._heavy_labels(body) == []
 
 
 def test_lock_heavy_gate_script_passes():

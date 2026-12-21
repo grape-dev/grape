@@ -4415,7 +4415,8 @@ def _recover_stale_dispatched() -> None:
     """回收超时未 start 的 dispatched 任务。
 
     活跃度批量查询失败时 **fail-closed**：本轮不回收并记告警/指标。cwd/backend
-    未确认的行本轮不回收——无法杀旧进程时 requeue 会让新旧进程并跑。
+    未确认、或旧引擎 pid 探测失败（非「无匹配」）的行本轮不回收——无法杀旧进程时
+    requeue 会让新旧进程并跑。
     锁内只做「仍 dispatched」的原子 UPDATE 与槽位/事件同步；杀进程始终在锁外。
     读取走 ``_rt_read_ctx``：多库拓扑在读连接上完成，单库/SQLite 回落 db_lock 路径。
     """
@@ -4503,6 +4504,21 @@ def _recover_stale_dispatched() -> None:
             backend_by_rid.get(detail[str(_tid)][1], "opencode"))
         for _tid, _rid, _seq, _attempts in to_recover
     }
+    # 探测失败（None）与「无匹配进程」（[]）必须分开：None 时拿不到旧 pid，回收会让
+    # 旧引擎与别的 claimer 新起的引擎同 cwd 并跑，故本轮不回收、留 dispatched 下轮重试。
+    _probe_failed = [r for r in to_recover if _stale_pids.get(str(r[0])) is None]
+    if _probe_failed:
+        log.warning(f"recover stale dispatched: pid probe failed for "
+                    f"{len(_probe_failed)}/{len(to_recover)} tasks, skip them this round")
+        try:
+            from src.kernel.claim_metrics import record_rejected as _rr
+            _rr(0, "stale_probe_unreadable")
+        except Exception:
+            pass
+        to_recover = [r for r in to_recover
+                      if _stale_pids.get(str(r[0])) is not None]
+    if not to_recover:
+        return
 
     # 锁内先用带 status='dispatched' 守卫的原子 UPDATE 认领回收：并发 recoverer
     # 或 task_start 已转 running 时 UPDATE 不生效，只有确认仍 dispatched 的行

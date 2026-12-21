@@ -26,6 +26,6 @@
 - [x] `claim()` 的 `db_lock` 临界区不含 `_kill_stale_engine`、子进程、fetch/rebase。
 - [x] stale 活跃度查询为单条批量 SQL；查询失败不回收且记告警/指标 `stale_activity_unreadable`。
 - [x] `claim()` 候选在 `db_lock` 外枚举，锁内只复核候选 + 原子 UPDATE。
-- [x] `_repo_lock` 内不再做网络 fetch（共用 refs 的 linked worktree：基线锁外预取，锁内只读/只写本地 ref）；例外是 `clone --shared` 降级建树——它各自持有独立 `origin/*` refs，base 侧预取无法刷新，只能回退锁内 fetch。
+- [x] `_repo_lock` 内不再做网络 fetch（共用 refs 的 linked worktree：基线锁外预取，锁内只读/只写本地 ref）；例外仅两处：`clone --shared` 降级建树——它各自持有独立 `origin/*` refs，base 侧预取无法刷新，只能回退锁内 fetch；以及锁外预刷新失败时的一次锁内 fetch 重试（`fetch=not _base_prefetched`，由静态门禁以独立 `prefetch_retry` 标签登记进 baseline）。
 - [x] 对外 API、状态字段、幂等/租约/重派语义不变。
 - [x] 新增静态门禁通过并纳入 `make lint`；回归用例通过。

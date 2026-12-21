@@ -3064,85 +3064,53 @@ def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
     return f"{prefix} | {_body}" if _body else prefix
 
 
-def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[int]:
+def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[int] | None:
     """采集 task 工作区下匹配 backend 的引擎 pid 快照（锁外执行）。
 
     调用方先在回收前快照旧进程，回收提交后再只终止这些 pid：回收把行置回
     queued 后，别的 claimer 可在同一 cwd 启动新引擎，新 pid 不在快照内，不会被误杀。
-    ``find_process_by_cwd`` 探测失败按空快照返回——宁可本轮不杀，不误杀。
+    返回 ``None`` 表示探测失败（pgrep/wmic 超时或异常）：调用方必须本轮跳过该行，
+    否则「没探测到」会被当成「没有旧进程」而回收，旧引擎仍在跑就会新旧并跑。
+    返回 ``[]`` 才是确认无匹配进程，此时回收无需杀进程。
     """
-    from src.domains.runtime.engine.os_adapter import find_process_by_cwd
+    from src.domains.runtime.engine.os_adapter import probe_process_by_cwd
     cwd = _remap_cwd(task.get("cwd") or os.getcwd())
     try:
-        return list(find_process_by_cwd(backend, cwd))
+        return list(probe_process_by_cwd(backend, cwd))
     except Exception as e:
-        log.warning(f"_stale_engine_pids({backend}) failed: {e}")
-        return []
+        log.warning(f"_stale_engine_pids({backend}) probe failed, skip this round: {e}")
+        return None
 
 
 def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode") -> bool:
-    """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后按进程组 SIGTERM/SIGKILL。"""
-    from src.domains.runtime.engine.os_adapter import (
-        is_windows, kill_process_tree, dir_within, proc_cwd)
-    import signal, threading, time as _time
-    if is_windows():
-        kill_process_tree(pid, force=False)
-        log.info(f"killed {backend} pid={pid} (pinned)")
+    """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后走统一进程树终止底层。
 
-        def _force_kill_win(p, delay=3):
-            _time.sleep(delay)
-            kill_process_tree(p, force=True)
-        threading.Thread(target=_force_kill_win, args=(pid,), daemon=True).start()
+    统一走 ``terminate_process_tree``：SIGTERM → ``TERM_GRACE_SECONDS`` 宽限 →
+    仅对「同 start-ticks」的 survivor 升级 SIGKILL，并反查 cwd 内逃逸进程，避免
+    pinned 与 sweep 两条路径各自维护一份终止节奏。
+    """
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, terminate_process_tree, dir_within, proc_cwd, TERM_GRACE_SECONDS)
+    if not is_windows():
+        proc_cwd_path = proc_cwd(pid)
+        if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
+            log.debug(f"skip pinned pid={pid}: cwd mismatch")
+            return False
+    facts = terminate_process_tree(pid, workspace=cwd, grace_seconds=TERM_GRACE_SECONDS)
+    if facts["killed"]:
+        log.info(f"killed {backend} pid={pid} killed={facts['killed']} "
+                 f"escaped={facts['escaped']} escalated={facts['escalated']}")
         return True
-    proc_cwd_path = proc_cwd(pid)
-    if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
-        log.debug(f"skip pinned pid={pid}: cwd mismatch")
-        return False
-    pgid = os.getpgid(pid)
-    os.killpg(pgid, signal.SIGTERM)
-    log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd_path}")
-    _time.sleep(0.1)
-    try:
-        os.killpg(pgid, 0)
-
-        def _force_kill(pg, delay=3):
-            _time.sleep(delay)
-            try:
-                os.killpg(pg, signal.SIGKILL)
-                log.warning(f"force killed pgid={pg} (SIGKILL after {delay}s)")
-            except Exception:
-                pass
-        threading.Thread(target=_force_kill, args=(pgid,), daemon=True).start()
-    except ProcessLookupError:
-        pass
-    return True
+    return False
 
 
-def _kill_stale_engine(task: dict, backend: str = "opencode",
-                       pids: list[int] | None = None):
+def _discover_stale_engine_pids(backend: str, cwd: str, patterns: list[str]) -> list[int]:
+    """未给定快照时按 cwd/命令行模式枚举当前引擎 pid（sweep 路径）。"""
     from src.domains.runtime.engine.os_adapter import (
-        is_windows, find_process_by_cwd, kill_process_tree, dir_within, proc_cwd)
-    import subprocess, signal, time as _time
-    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
-    patterns = {
-        "hermes": ["hermes acp", "hermes chat", "hermes -z"],
-        "hwcloud": ["hwcloud serve --acp"],
-        "codearts": ["codearts run"],
-        "codex": ["codex exec"],
-        "dsh": ["dsh headless"],
-    }.get(backend, ["opencode run"])
-
-    if pids is not None:
-        # 只终止回收前快照到的旧 pid；回收后新启动的同 cwd 引擎不在快照内。
-        for pid in pids:
-            try:
-                _kill_engine_pid(pid, cwd, backend)
-            except Exception as e:
-                log.debug(f"skip pinned pid={pid}: {e}")
-        return
-
+        is_windows, dir_within, proc_cwd)
+    import subprocess
+    pids: list[int] = []
     if is_windows():
-        killed_any = False
         for pattern in patterns:
             try:
                 out = subprocess.run(
@@ -3153,24 +3121,11 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
                 )
                 for line in (out.stdout or "").strip().split("\n"):
                     line = line.strip()
-                    if not line.isdigit():
-                        continue
-                    pid = int(line)
-                    kill_process_tree(pid, force=False)
-                    log.info(f"killed {backend} pid={pid} (pattern={pattern})")
-                    killed_any = True
-                    import threading
-                    def _force_kill_win(p, delay=3):
-                        _time.sleep(delay)
-                        kill_process_tree(p, force=True)
-                    threading.Thread(target=_force_kill_win, args=(pid,), daemon=True).start()
+                    if line.isdigit():
+                        pids.append(int(line))
             except Exception as e:
                 log.warning(f"_kill_stale_engine({backend}, pattern={pattern}) failed: {e}")
-        if not killed_any:
-            log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
-        return
-
-    killed_any = False
+        return pids
     user = _current_username()
     for pattern in patterns:
         try:
@@ -3186,29 +3141,35 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
                     pid = int(pid_str)
                     proc_cwd_path = proc_cwd(pid)
                     if proc_cwd_path and dir_within(proc_cwd_path, cwd):
-                        pgid = os.getpgid(pid)
-                        os.killpg(pgid, signal.SIGTERM)
-                        log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd_path}")
-                        killed_any = True
-                        # 3s 后检查进程是否还在，SIGKILL 兜底
-                        _time.sleep(0.1)
-                        try:
-                            os.killpg(pgid, 0)
-                            import threading
-                            def _force_kill(pg, delay=3):
-                                _time.sleep(delay)
-                                try:
-                                    os.killpg(pg, signal.SIGKILL)
-                                    log.warning(f"force killed pgid={pg} (SIGKILL after {delay}s)")
-                                except Exception:
-                                    pass
-                            threading.Thread(target=_force_kill, args=(pgid,), daemon=True).start()
-                        except ProcessLookupError:
-                            pass
+                        pids.append(pid)
                 except Exception as e:
                     log.debug(f"skip pid={pid}: {e}")
         except Exception as e:
             log.warning(f"_kill_stale_engine({backend}, pattern={pattern}) failed: {e}")
+    return pids
+
+
+def _kill_stale_engine(task: dict, backend: str = "opencode",
+                       pids: list[int] | None = None):
+    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
+    patterns = {
+        "hermes": ["hermes acp", "hermes chat", "hermes -z"],
+        "hwcloud": ["hwcloud serve --acp"],
+        "codearts": ["codearts run"],
+        "codex": ["codex exec"],
+        "dsh": ["dsh headless"],
+    }.get(backend, ["opencode run"])
+
+    # pids 给定：只终止回收前快照到的旧 pid，回收后新启动的同 cwd 引擎不在快照内。
+    # 未给定（sweep 路径）：先按 cwd/命令行枚举，再走同一终止底层。
+    _targets = pids if pids is not None else _discover_stale_engine_pids(backend, cwd, patterns)
+    killed_any = False
+    for pid in _targets:
+        try:
+            if _kill_engine_pid(pid, cwd, backend):
+                killed_any = True
+        except Exception as e:
+            log.debug(f"skip pid={pid}: {e}")
     if not killed_any:
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 

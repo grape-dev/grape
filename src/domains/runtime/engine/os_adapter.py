@@ -869,7 +869,17 @@ def kill_process_tree(pid: int, force: bool = False, *,
                                        workspace=workspace)["killed"])
 
 
-def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
+class ProcessProbeError(RuntimeError):
+    """进程探测本身失败（pgrep/wmic 超时或异常），区别于「探测成功但无匹配」。"""
+
+
+def probe_process_by_cwd(backend: str, cwd: str) -> list[int]:
+    """按 cwd 探测 backend 引擎 pid；探测失败抛 ``ProcessProbeError``。
+
+    与 ``find_process_by_cwd`` 的区别只在失败口径：空列表仅表示「确实没有匹配
+    进程」，pgrep/wmic 超时或异常必须抛出，让调用方无法把「没探测到」错当成
+    「没有旧进程」进而回收任务（否则新旧引擎可能在同一 cwd 并跑）。
+    """
     if backend == "atomcode":
         from src.domains.runtime.agents.executor import active_task_processes
         return [proc.pid for proc in active_task_processes(backend, cwd)]
@@ -889,12 +899,19 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                      "get", "ProcessId"],
                     capture_output=True, text=True, timeout=5
                 )
-                for line in (out.stdout or "").strip().split("\n"):
-                    line = line.strip()
-                    if line.isdigit():
-                        pids.append(int(line))
-            except Exception:
-                pass
+            except Exception as e:
+                raise ProcessProbeError(
+                    f"wmic probe failed backend={backend} pattern={pattern}: {e}") from e
+            # wmic 无实例通常 rc=0 且输出 "No Instance(s) Available."；非零只吞这种
+            # 「确实无匹配」，其它非零视为探测失败。
+            _out = out.stdout or ""
+            if out.returncode != 0 and "No Instance" not in _out:
+                raise ProcessProbeError(
+                    f"wmic probe rc={out.returncode} backend={backend} pattern={pattern}")
+            for line in _out.strip().split("\n"):
+                line = line.strip()
+                if line.isdigit():
+                    pids.append(int(line))
         return pids
     import subprocess as _sp
     patterns = {
@@ -915,18 +932,35 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                 ["pgrep", "-u", user, "-f", pattern],
                 capture_output=True, text=True, timeout=5
             )
-            for pid_str in out.stdout.strip().split():
-                if not pid_str:
-                    continue
-                try:
-                    pid = int(pid_str)
-                    if dir_within(proc_cwd(pid) or "", cwd):
-                        pids.append(pid)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        except Exception as e:
+            raise ProcessProbeError(
+                f"pgrep probe failed backend={backend} pattern={pattern}: {e}") from e
+        # pgrep 无匹配 rc=1；其它非零（如 rc=2/3）是探测错误，不能当成无进程。
+        if out.returncode not in (0, 1):
+            raise ProcessProbeError(
+                f"pgrep probe rc={out.returncode} backend={backend} pattern={pattern}")
+        for pid_str in out.stdout.strip().split():
+            if not pid_str:
+                continue
+            try:
+                pid = int(pid_str)
+                if dir_within(proc_cwd(pid) or "", cwd):
+                    pids.append(pid)
+            except Exception:
+                continue
     return pids
+
+
+def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
+    """探测失败静默降级的兼容包装：失败按空列表返回。
+
+    需要区分「无匹配」与「探测失败」的调用方用 ``probe_process_by_cwd``。
+    """
+    try:
+        return probe_process_by_cwd(backend, cwd)
+    except ProcessProbeError as e:
+        _log.warning(f"find_process_by_cwd degraded to []: {e}")
+        return []
 
 
 def sandbox_supported() -> bool:

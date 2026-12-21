@@ -51,12 +51,24 @@ _FETCH_HELPERS = {"_refresh_baseline_ref", "_branch_vs_baseline"}
 
 
 def _fetch_disabled(node: ast.Call) -> bool:
+    """只有字面 ``fetch=False``（锁外已刷新、锁内确定只读）才算禁用。
+
+    ``fetch=not _base_prefetched`` 是「预刷新成功才只读、失败则锁内重试」的动态形态：
+    运行时可能真的在锁内 fetch，不能当作禁用。它由 ``_prefetch_retry`` 打独立标签，
+    在 baseline 中登记为显式例外，从而进入棘轮统计。
+    """
+    for kw in node.keywords:
+        if kw.arg == "fetch" and isinstance(kw.value, ast.Constant) \
+                and kw.value.value is False:
+            return True
+    return False
+
+
+def _prefetch_retry(node: ast.Call) -> bool:
+    """``fetch=not _base_prefetched``：预刷新失败时锁内重试一次的显式例外形态。"""
     for kw in node.keywords:
         if kw.arg != "fetch":
             continue
-        if isinstance(kw.value, ast.Constant) and kw.value.value is False:
-            return True
-        # fetch=not _base_prefetched：锁外预刷新成功时锁内只读，失败时才重试一次。
         if (isinstance(kw.value, ast.UnaryOp) and isinstance(kw.value.op, ast.Not)
                 and isinstance(kw.value.operand, ast.Name)
                 and kw.value.operand.id == "_base_prefetched"):
@@ -108,6 +120,10 @@ def _heavy_labels(body: list[ast.stmt]) -> list[str]:
                 continue
             short = name.rsplit(".", 1)[-1]
             if short in _FETCH_HELPERS and _fetch_disabled(node):
+                continue
+            if short in _FETCH_HELPERS and _prefetch_retry(node):
+                # 显式例外：预刷新失败时的锁内重试，登记进 baseline 纳入棘轮。
+                labels.append(f"{short}:prefetch_retry")
                 continue
             if name in HEAVY_CALLS or short in HEAVY_CALLS or short in LOCK_NAMES:
                 if short in LOCK_NAMES:
