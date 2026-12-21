@@ -39,6 +39,10 @@ NOTE_MIN_INTERVAL_SECONDS = 30.0
 #: 进程内缓存 TTL（秒）。
 STATE_CACHE_TTL_SECONDS = 30.0
 
+#: 进程内缓存硬上限（防御异常高基数调用方导致常驻 worker 内存单调增长）。
+STATE_CACHE_MAX_ENTRIES = 4096
+NOTE_THROTTLE_MAX_ENTRIES = 4096
+
 STATE_MISSING = PR_STATUS_MISSING
 STATE_OK = PR_STATUS_OK
 
@@ -46,6 +50,32 @@ _STATE_CACHE: dict[str, tuple[float, dict]] = {}
 _LAST_NOTE_AT: dict[str, float] = {}
 _CACHE_LOCK = threading.Lock()
 _TABLE_ENSURED = False
+
+
+def _prune_state_cache_locked(now_mono: float) -> None:
+    """按 TTL 淘汰过期状态条目，并用最小时间戳兜底限制容量（调用方须持锁）。"""
+    stale = [k for k, (ts, _st) in _STATE_CACHE.items()
+             if now_mono - ts >= STATE_CACHE_TTL_SECONDS]
+    for k in stale:
+        _STATE_CACHE.pop(k, None)
+    excess = len(_STATE_CACHE) - STATE_CACHE_MAX_ENTRIES
+    if excess > 0:
+        oldest = sorted(_STATE_CACHE.items(), key=lambda item: item[1][0])[:excess]
+        for k, _entry in oldest:
+            _STATE_CACHE.pop(k, None)
+
+
+def _prune_note_throttle_locked(now_ts: float) -> None:
+    """按节流窗口淘汰写台账记录，并限制容量（调用方须持锁）。"""
+    stale = [k for k, ts in _LAST_NOTE_AT.items()
+             if now_ts - ts >= NOTE_MIN_INTERVAL_SECONDS]
+    for k in stale:
+        _LAST_NOTE_AT.pop(k, None)
+    excess = len(_LAST_NOTE_AT) - NOTE_THROTTLE_MAX_ENTRIES
+    if excess > 0:
+        oldest = sorted(_LAST_NOTE_AT.items(), key=lambda item: item[1])[:excess]
+        for k, _ts in oldest:
+            _LAST_NOTE_AT.pop(k, None)
 
 
 def _missing_threshold() -> int:
@@ -288,12 +318,14 @@ def state(repo_key: Any, pr_number: Any, caller: Any, operation: Any, *,
     mono = time.monotonic()
     if not fresh:
         with _CACHE_LOCK:
+            _prune_state_cache_locked(mono)
             entry = _STATE_CACHE.get(row_id)
         if entry and mono - entry[0] < STATE_CACHE_TTL_SECONDS:
             return dict(entry[1])
     row = _read_row(row_id)
     value = dict(row) if row is not None else {}
     with _CACHE_LOCK:
+        _prune_state_cache_locked(mono)
         _STATE_CACHE[row_id] = (mono, dict(value))
     return value
 
@@ -358,6 +390,7 @@ def blocked_pr_read(repo_key: Any, pr_number: Any, caller: Any, operation: Any, 
 
 def _throttled(row_id: str, now_ts: float) -> bool:
     with _CACHE_LOCK:
+        _prune_note_throttle_locked(now_ts)
         last = _LAST_NOTE_AT.get(row_id)
         if last is not None and 0 <= (now_ts - last) < NOTE_MIN_INTERVAL_SECONDS:
             return True
@@ -404,7 +437,9 @@ def note_pr_failure(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
     }
     ok = _write_row(row_id, fields)
     with _CACHE_LOCK:
-        _STATE_CACHE[row_id] = (time.monotonic(), dict(fields))
+        mono = time.monotonic()
+        _prune_state_cache_locked(mono)
+        _STATE_CACHE[row_id] = (mono, dict(fields))
     if not ok:
         log.debug(f"pr_read_ledger: state not persisted, process-local only ({rk}#{pr})")
     if status == PR_STATUS_MISSING:
@@ -436,7 +471,9 @@ def note_pr_recovery(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
         except Exception as exc:  # noqa: BLE001 - 恢复路径写失败只降级，不改变成功响应
             log.debug(f"pr_read_ledger: recovery delete failed {rk}#{pr}: {exc}")
     with _CACHE_LOCK:
-        _STATE_CACHE[row_id] = (time.monotonic(), {})
+        mono = time.monotonic()
+        _prune_state_cache_locked(mono)
+        _STATE_CACHE[row_id] = (mono, {})
         _LAST_NOTE_AT.pop(row_id, None)
     had = bool((row or {}).get("fail_count") or 0) or removed > 0
     if had:
@@ -451,6 +488,7 @@ def _ledger_rows(repo_key: str, pr_number: str) -> list[dict]:
     seen = {(str(r.get("caller_subject") or ""), str(r.get("operation") or ""))
             for r in rows}
     with _CACHE_LOCK:
+        _prune_state_cache_locked(time.monotonic())
         cached = [dict(st) for _ts, st in _STATE_CACHE.values() if st]
     for st in cached:
         if str(st.get("repo_key") or "").strip() != repo_key:

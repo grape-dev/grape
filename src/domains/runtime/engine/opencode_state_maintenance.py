@@ -18,7 +18,7 @@ import os
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 from src.kernel.config import log
@@ -328,99 +328,162 @@ def _apply_prune_plan(conn: sqlite3.Connection, db_path: str,
             break
 
 
-def prune_and_vacuum(db_path: str, retention_days: Optional[float] = None,
-                     min_sessions: Optional[int] = None,
-                     backup_dir: Optional[str] = None,
-                     target_bytes: Optional[int] = None,
-                     now: Optional[float] = None,
-                     lock_timeout: float = 0.0,
-                     protect_session_ids: Optional[list[str]] = None,
-                     force_min_idle_days: Optional[float] = None) -> MaintenanceResult:
+@dataclass
+class PruneOptions:
+    """opencode 状态库回收配置（替代长参数列表，集中默认值与语义）。"""
+    retention_days: Optional[float] = None
+    min_sessions: Optional[int] = None
+    backup_dir: Optional[str] = None
+    target_bytes: Optional[int] = None
+    now: Optional[float] = None
+    lock_timeout: float = 0.0
+    protect_session_ids: Optional[list[str]] = None
+    force_min_idle_days: Optional[float] = None
+
+
+_PRUNE_OPTION_FIELDS = frozenset(PruneOptions.__dataclass_fields__)
+
+
+def _coerce_prune_options(options: Optional[PruneOptions],
+                          legacy: dict[str, Any]) -> PruneOptions:
+    if options is None:
+        opts = PruneOptions()
+    elif isinstance(options, PruneOptions):
+        opts = replace(options)
+    else:
+        raise TypeError("options must be PruneOptions or None")
+    unknown = sorted(set(legacy) - _PRUNE_OPTION_FIELDS)
+    if unknown:
+        raise TypeError(f"unexpected prune options: {', '.join(unknown)}")
+    for key, value in legacy.items():
+        if value is not None:
+            setattr(opts, key, value)
+    return opts
+
+
+def _plan_prune_rounds(activity: list[tuple[str, float, float]], current: float,
+                       retention: float, keep_sessions: int,
+                       protect_ids: set[str], force_idle_days: float
+                       ) -> list[tuple[str, list[tuple[str, float, float]]]]:
+    cutoff = current - retention * 86400.0
+    older = _eligible_sessions(activity, keep_sessions, cutoff, protect_ids)
+    remaining = _eligible_sessions(activity, keep_sessions, None, protect_ids)
+    plan: list[tuple[str, list[tuple[str, float, float]]]] = []
+    if older:
+        plan.append(("retention", older))
+    older_ids = {sid for sid, _, _ in older}
+    force_cutoff = current - max(0.0, force_idle_days) * 86400.0
+    extra = [item for item in remaining
+             if item[0] not in older_ids and _forced_eligible(item, force_cutoff)]
+    if extra:
+        plan.append(("forced", extra))
+    return plan
+
+
+def _check_prune_preconditions(conn: sqlite3.Connection,
+                               result: MaintenanceResult
+                               ) -> Optional[list[tuple[str, float, float]]]:
+    result.integrity_before = _integrity_check(conn)
+    if result.integrity_before != "ok":
+        result.result = _RESULT_FAILED
+        result.reason = "integrity_before_failed"
+        result.error = result.integrity_before
+        _record_cleanup(_RESULT_FAILED)
+        return None
+    activity = _session_activity(conn)
+    if activity is None:
+        result.result = _RESULT_FAILED
+        result.reason = "schema_unrecognized"
+        _record_cleanup(_RESULT_FAILED)
+        return None
+    return activity
+
+
+def _backup_before_prune(db_path: str, backup_dir: str,
+                         result: MaintenanceResult) -> bool:
+    try:
+        result.backup_path = _backup_db(db_path, backup_dir)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 备份失败是显式失败结果，不吞异常
+        result.result = _RESULT_FAILED
+        result.reason = "backup_failed"
+        result.error = str(exc)[:300]
+        _record_cleanup(_RESULT_FAILED)
+        return False
+
+
+def _apply_and_finalize(conn: sqlite3.Connection, db_path: str,
+                        plan: list[tuple[str, list[tuple[str, float, float]]]],
+                        target_bytes: int, force_idle_days: float,
+                        result: MaintenanceResult) -> None:
+    try:
+        _apply_prune_plan(conn, db_path, plan, target_bytes, force_idle_days, result)
+        result.integrity_after = _integrity_check(conn)
+        _checkpoint(conn)
+        result.after_bytes = db_size_bytes(db_path)
+        result.freed_bytes = max(0, result.before_bytes - result.after_bytes)
+        if result.integrity_after != "ok":
+            raise RuntimeError(f"integrity_after_failed: {result.integrity_after}")
+        result.result = _RESULT_OK
+        _record_cleanup(_RESULT_OK, result.freed_bytes)
+    except Exception as exc:  # noqa: BLE001 - 巡检失败需落结构化原因，不静默
+        result.result = _RESULT_FAILED
+        result.error = str(exc)[:300]
+        _record_cleanup(_RESULT_FAILED)
+
+
+def prune_and_vacuum(db_path: str, options: Optional[PruneOptions] = None,
+                     **legacy: Any) -> MaintenanceResult:
+    """按保留窗口/最小会话数/水位回收 opencode 状态库（配置见 ``PruneOptions``）。"""
+    opts = _coerce_prune_options(options, legacy)
     result = MaintenanceResult(db_path=db_path)
     if not os.path.isfile(db_path):
         result.reason = _RESULT_NOT_FOUND
         _record_cleanup(_RESULT_SKIPPED)
         return result
 
-    retention = retention_days_default() if retention_days is None else float(retention_days)
-    keep_sessions = min_sessions_default() if min_sessions is None else max(0, int(min_sessions))
-    target = low_water_bytes_default() if target_bytes is None else max(0, int(target_bytes))
-    force_idle_days = (force_min_idle_days_default() if force_min_idle_days is None
-                       else float(force_min_idle_days))
-    protect_ids = {str(s).strip() for s in (protect_session_ids or []) if str(s).strip()}
-    current = time.time() if now is None else float(now)
+    retention = (retention_days_default() if opts.retention_days is None
+                 else float(opts.retention_days))
+    keep_sessions = (min_sessions_default() if opts.min_sessions is None
+                     else max(0, int(opts.min_sessions)))
+    target = (low_water_bytes_default() if opts.target_bytes is None
+              else max(0, int(opts.target_bytes)))
+    force_idle_days = (force_min_idle_days_default()
+                       if opts.force_min_idle_days is None
+                       else float(opts.force_min_idle_days))
+    protect_ids = {str(s).strip() for s in (opts.protect_session_ids or [])
+                   if str(s).strip()}
+    current = time.time() if opts.now is None else float(opts.now)
     result.before_bytes = db_size_bytes(db_path)
 
-    with _DbLock(db_path, timeout=lock_timeout) as locked:
+    with _DbLock(db_path, timeout=opts.lock_timeout) as locked:
         if not locked:
             result.reason = "locked"
             _record_cleanup(_RESULT_SKIPPED)
             return result
         try:
             conn = _connect(db_path)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 连接失败落结构化结果
             result.result = _RESULT_FAILED
             result.error = f"open_failed: {exc}"
             _record_cleanup(_RESULT_FAILED)
             return result
         try:
-            result.integrity_before = _integrity_check(conn)
-            if result.integrity_before != "ok":
-                result.result = _RESULT_FAILED
-                result.reason = "integrity_before_failed"
-                result.error = result.integrity_before
-                _record_cleanup(_RESULT_FAILED)
-                return result
-            activity = _session_activity(conn)
+            activity = _check_prune_preconditions(conn, result)
             if activity is None:
-                result.result = _RESULT_FAILED
-                result.reason = "schema_unrecognized"
-                _record_cleanup(_RESULT_FAILED)
                 return result
-
-            cutoff = current - retention * 86400.0
-            older = _eligible_sessions(activity, keep_sessions, cutoff, protect_ids)
-            remaining = _eligible_sessions(activity, keep_sessions, None, protect_ids)
-            plan: list[tuple[str, list[tuple[str, float, float]]]] = []
-            if older:
-                plan.append(("retention", older))
-            older_ids = {sid for sid, _, _ in older}
-            force_cutoff = current - max(0.0, force_idle_days) * 86400.0
-            extra = [item for item in remaining
-                     if item[0] not in older_ids and _forced_eligible(item, force_cutoff)]
-            if extra:
-                plan.append(("forced", extra))
-
-            try:
-                result.backup_path = _backup_db(db_path, backup_dir or backup_dir_default())
-            except Exception as exc:
-                result.result = _RESULT_FAILED
-                result.reason = "backup_failed"
-                result.error = str(exc)[:300]
-                _record_cleanup(_RESULT_FAILED)
+            plan = _plan_prune_rounds(activity, current, retention, keep_sessions,
+                                      protect_ids, force_idle_days)
+            if not _backup_before_prune(db_path, opts.backup_dir or backup_dir_default(),
+                                        result):
                 return result
-
-            try:
-                _apply_prune_plan(conn, db_path, plan, target, force_idle_days, result)
-                result.integrity_after = _integrity_check(conn)
-                _checkpoint(conn)
-                result.after_bytes = db_size_bytes(db_path)
-                result.freed_bytes = max(0, result.before_bytes - result.after_bytes)
-                if result.integrity_after != "ok":
-                    raise RuntimeError(f"integrity_after_failed: {result.integrity_after}")
-                result.result = _RESULT_OK
-                _record_cleanup(_RESULT_OK, result.freed_bytes)
-            except Exception as exc:
-                result.result = _RESULT_FAILED
-                result.error = str(exc)[:300]
-                _record_cleanup(_RESULT_FAILED)
+            _apply_and_finalize(conn, db_path, plan, target, force_idle_days, result)
             return result
         finally:
             try:
                 conn.close()
-            except Exception:
+            except Exception:  # noqa: BLE001 - 关闭失败不覆盖主结果
                 pass
-
 
 def scan_state_db_size(db_path: Optional[str] = None, now: Optional[float] = None) -> dict[str, Any]:
     current = time.time() if now is None else float(now)
@@ -501,9 +564,15 @@ def check_state_db_size(db_path: Optional[str] = None,
         return out
 
     cleanup = prune_and_vacuum(
-        target, retention_days=retention_days, min_sessions=min_sessions,
-        backup_dir=backup_dir, target_bytes=low_size, now=current,
-        protect_session_ids=protect_session_ids,
+        target,
+        PruneOptions(
+            retention_days=retention_days,
+            min_sessions=min_sessions,
+            backup_dir=backup_dir,
+            target_bytes=low_size,
+            now=current,
+            protect_session_ids=protect_session_ids,
+        ),
     )
     if cleanup.result in (_RESULT_FAILED, _RESULT_SKIPPED):
         # 失败/锁跳过时清 stamp，避免失败后 1 小时全部 throttle 扩大膨胀窗口。

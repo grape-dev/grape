@@ -171,6 +171,8 @@ def _scan_open_prs(repo_keys: List[str], now: datetime,
     """在途 PR 内部行（含归并所需的全部内部字段；终态 PR 不进表）。
 
     取数异常直接上抛：调用方据此返回 500，不能把「扫描坏了」降级成健康空表。
+    底层 ``pr_lifecycle_rows_any`` 默认按 seq 倒序 limit=20000 有界取数；
+    如后续需要更大历史窗口，应在底层 public 原语增加游标而不是在这里全量拉取。
     """
     from src.domains.runtime.public import pr_lifecycle_rows_any
     raw = pr_lifecycle_rows_any(repo_keys)
