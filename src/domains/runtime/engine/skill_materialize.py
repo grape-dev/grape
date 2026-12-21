@@ -7,6 +7,8 @@ import math
 
 import re
 
+import shlex
+
 import shutil
 
 import threading
@@ -310,53 +312,87 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
     except Exception as e:
         return _fail(f"local skill materialize failed: {e}")
 
-# `skills detail` 的 `files` 只是清单（路径+大小），不含 SKILL.md / scripts /
-# references 的正文；正文只能从同一响应里的 `zip_url` 整包下载解压恢复。
-SKILL_DETAIL_MANIFEST_ONLY = (
-    "`grape skills detail` returns only the `files` manifest (paths and sizes); "
-    "it does not include SKILL.md, script, or reference file bodies. Recover the "
-    "whole skill package from the `zip_url` in the detail response and extract it "
-    "into the skills directory to restore scripts and references."
+# `skills detail` 返回 SKILL.md 正文（content）与 `files` 清单（路径+大小，
+# 不含脚本/references 正文）；`--skill_id` 支持数字 id 或技能名。脚本/references
+# 只能从同一响应的 `zip_url` 整包下载解压恢复。
+SKILL_DETAIL_CONTRACT_TEXT = (
+    "`grape skills detail` returns the SKILL.md body in `content` and a `files` "
+    "manifest (paths and sizes) that does not include script or reference file "
+    "bodies; `--skill_id` accepts a numeric skill id or a skill name. Recover "
+    "scripts and references from the `zip_url` package in that detail response "
+    "(the archive has a top-level `<skill>/` directory)."
 )
 
 
-def skill_recovery_steps_text(skill_name: str = "") -> str:
+def _skill_recovery_target(skill_name: str, skill_dir: str) -> tuple[str, str]:
+    """返回 (skills_root, 技能目录)：只用任务注入根，不以环境变量或 '.' 兜底。"""
+    root = (skill_dir or "").strip()
+    name = (skill_name or "").strip()
+    if root:
+        return root, (os.path.join(root, name) if name else root)
+    placeholder = "<task-injected skills root>"
+    return placeholder, (os.path.join(placeholder, name) if name else placeholder)
+
+
+def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "") -> str:
+    root, _dst = _skill_recovery_target(skill_name, skill_dir)
+    return (
+        "python3 - <<'PY'\n"
+        "import io, json, os, urllib.request, zipfile\n"
+        "d = json.load(open('/tmp/skill-detail.json'))\n"
+        f"skills_root = {root!r}\n"
+        "data = urllib.request.urlopen(d['zip_url']).read()\n"
+        "with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
+        "    zf.extractall(skills_root)\n"
+        "    for info in zf.infolist():\n"
+        "        mode = info.external_attr >> 16\n"
+        "        if mode and not info.is_dir():\n"
+        "            p = os.path.join(skills_root, info.filename)\n"
+        "            if os.path.isfile(p):\n"
+        "                os.chmod(p, mode & 0o777)\n"
+        "PY"
+    )
+
+
+def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
     """降级恢复步骤（FALLBACK.md 与 prompt 降级说明共用的单一来源）。"""
     name = skill_name or "<skill>"
+    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    q_name = shlex.quote(skill_name) if skill_name else "<skill>"
+    detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
+    script = "\n".join("    " + line
+                       for line in _skill_zip_extract_script(skill_name, skill_dir)
+                       .splitlines())
     return (
         "## How to recover\n\n"
-        f"{SKILL_DETAIL_MANIFEST_ONLY}\n\n"
-        "1. Look the skill up by name to resolve `skill_id`:\n\n"
-        f"    grape skills search --q {name} --json-out      # -> skill_id\n\n"
-        "2. Fetch the detail response (file manifest + `zip_url`):\n\n"
-        "    grape skills detail --skill_id <skill_id> --json-out > /tmp/skill-detail.json\n\n"
-        "3. Download the `zip_url` archive and extract it into the skills directory\n"
-        "   (restores `SKILL.md`, `scripts/`, `references/`):\n\n"
-        "    python3 - <<'PY'\n"
-        "    import io, json, os, urllib.request, zipfile\n"
-        "    d = json.load(open('/tmp/skill-detail.json'))\n"
-        "    dest = os.environ.get('DEVOPS_SKILLS_DIR') or '.'\n"
-        "    data = urllib.request.urlopen(d['zip_url']).read()\n"
-        "    with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
-        "        zf.extractall(dest)\n"
-        "    PY\n\n"
-        "(`--skill` on `skills detail` is an alias of `--skill_id`, so a name passed\n"
-        "there returns 404; the search step resolves the name to the id.) Then follow\n"
-        "the recovered SKILL.md instructions. This matches the [Skill Materialization\n"
-        "Notice] in the task prompt, which names the same recovery path.\n"
+        f"{SKILL_DETAIL_CONTRACT_TEXT}\n\n"
+        "1. Look the skill up by name to resolve `skill_id` (or pass the skill name\n"
+        "   directly to `--skill_id`, which resolves non-numeric names):\n\n"
+        f"    grape skills search --q {q_name} --json-out      # -> skill_id\n\n"
+        "2. Fetch the detail response (SKILL.md `content`, `files` manifest, `zip_url`):\n\n"
+        f"    grape skills detail --skill_id {detail_arg} --json-out > /tmp/skill-detail.json\n\n"
+        f"3. Download the `zip_url` archive and extract it into the task-injected skills\n"
+        f"   root `{root}` (restores `{dst}`; archive root is `{name}/`), preserving\n"
+        "   Unix permission bits:\n\n"
+        f"{script}\n\n"
+        "Then follow the recovered SKILL.md instructions. This matches the [Skill\n"
+        "Materialization Notice] in the task prompt, which names the same recovery path.\n"
     )
 
 
 def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
     """prompt 降级说明用的紧凑恢复指引（与 FALLBACK.md 同源事实）。"""
     name = skill_name or "<skill>"
-    dest = skill_dir or "DEVOPS_SKILLS_DIR"
+    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    q_name = shlex.quote(skill_name) if skill_name else "<skill>"
+    detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
+    script = _skill_zip_extract_script(skill_name, skill_dir)
     return (
-        f"{SKILL_DETAIL_MANIFEST_ONLY} Steps: `grape skills search --q {name} "
-        f"--json-out` -> `grape skills detail --skill_id <skill_id> --json-out` -> "
-        f"download `zip_url` and extract the archive into {dest} "
-        f"(`python3 -m zipfile -e /tmp/skill.zip {dest}` after "
-        f"`curl -fsSL \"<zip_url>\" -o /tmp/skill.zip`)."
+        f"{SKILL_DETAIL_CONTRACT_TEXT} Steps: `grape skills search --q {q_name} "
+        f"--json-out` -> `grape skills detail --skill_id {detail_arg} --json-out` "
+        f"(a skill name also works; SKILL.md is in `content`) -> extract the "
+        f"`zip_url` archive into `{root}` to restore `{dst}` with Unix permission "
+        f"bits preserved:\n{script}"
     )
 
 
@@ -371,7 +407,7 @@ def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "
         f"- Failed stage: {stage or 'unknown'}\n"
         f"- Failure reason: {reason or 'unknown'}\n"
         f"- Local directory: {dst or 'unknown'}\n\n"
-        + skill_recovery_steps_text(skill_name)
+        + skill_recovery_steps_text(skill_name, skill_dir)
     )
 
 

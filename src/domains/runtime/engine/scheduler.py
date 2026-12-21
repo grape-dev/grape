@@ -361,9 +361,11 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
                      f"布局为 {skill_name}/SKILL.md（主文件）与 {skill_name}/references/ 参考文件（同目录下）。\n")
         parts.append("**必须先执行**：用 read tool 读取该 SKILL.md，并严格执行其中的指令。\n")
         parts.append("若技能目录为空或文件缺失（降级下发，见 [Skill Materialization Notice]），"
-                     "`grape skills detail` 只返回文件清单、不含脚本/references 正文；需用响应里的 "
-                     "`zip_url` 整包下载解压恢复（`grape skills search --q <skill>` -> `grape skills detail "
-                     "--skill_id <id> --json-out` -> 下载 `zip_url` 解压到技能目录），禁止无技能继续执行。\n")
+                     "`grape skills detail` 在 `content` 返回 SKILL.md 正文、`files` 仅为清单"
+                     "（不含脚本/references 正文），`--skill_id` 支持技能名或 id；需用响应里的 "
+                     "`zip_url` 整包下载解压恢复脚本与 references 并保留 Unix 权限位"
+                     "（`grape skills search --q <skill>` -> `grape skills detail --skill_id "
+                     "<skill> --json-out`），禁止无技能继续执行。\n")
 
     env_lines = []
     wb = task.get("work_branch", "")

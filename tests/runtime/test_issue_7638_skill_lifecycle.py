@@ -46,7 +46,7 @@ def _write_skills(ws):
 
 
 def test_worker_terminal_cleanup_keeps_skills_while_sibling_task_active(
-        tmp_path, monkeypatch):
+        tmp_path):
     from src.domains.runtime.engine import agent
     ws = tmp_path / "ws"
     _write_skills(str(ws))
@@ -102,6 +102,18 @@ def test_guard_issue_workdir_removal_keeps_active_materialized_dir(tmp_path, mon
                                            skip_if_dirty=True) is True
 
 
+def test_active_task_probe_fails_closed_on_missing_schema(monkeypatch):
+    from src.domains.runtime.engine import cleanup
+
+    def _reader_unavailable():
+        raise RuntimeError("no such table: agent_tasks")
+
+    monkeypatch.setattr("src.kernel.bulk_read.reader", _reader_unavailable)
+    ok, cwds = cleanup._query_active_task_cwds()
+    assert ok is False and cwds == set()
+    assert cleanup.workdir_has_active_task("/tmp/issue-7638-ws") is True
+
+
 def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
     from src.domains.runtime.engine.skill_materialize import (
         skill_fallback_notice_text,
@@ -111,14 +123,22 @@ def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
 
     fallback = skill_fallback_notice_text("grape-skill-pr-merge", "obs down",
                                           "obs_url", str(tmp_path))
-    assert "only the `files` manifest" in fallback
+    assert "`content`" in fallback and "`files` manifest" in fallback
+    assert "skill name" in fallback
     assert "zip_url" in fallback
-    assert "grape skills detail --skill_id" in fallback
+    assert "grape skills detail --skill_id grape-skill-pr-merge" in fallback
     assert "zipfile.ZipFile" in fallback and "extractall" in fallback
+    assert "external_attr" in fallback and "chmod" in fallback
+    assert f"skills_root = {str(tmp_path)!r}" in fallback
+    assert f"{tmp_path}/grape-skill-pr-merge" in fallback
+    assert "DEVOPS_SKILLS_DIR" not in fallback
+    assert "returns 404" not in fallback
 
     hint = skill_recovery_hint_text("grape-skill-pr-merge", str(tmp_path))
-    assert "zip_url" in hint and "manifest" in hint
+    assert "zip_url" in hint and "manifest" in hint and "`content`" in hint
+    assert "external_attr" in hint and "chmod" in hint
+    assert f"skills_root = {str(tmp_path)!r}" in hint
     notice = SkillMaterializer._degrade_notice(
         str(tmp_path), "obs down", ["grape-skill-pr-merge"], set(), set(),
         skill_name="grape-skill-pr-merge")
-    assert "zip_url" in notice and "manifest" in notice
+    assert "zip_url" in notice and "manifest" in notice and "`content`" in notice
