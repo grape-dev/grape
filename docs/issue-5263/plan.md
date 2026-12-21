@@ -10,7 +10,8 @@
   `GRAPE_WORKTREE_ARCHIVE_TTL_DAYS`（非法/空回落 7，<=0 视为关闭 TTL 段）。
 - `_ARCHIVE_CAPACITY_RATIO_DEFAULT = 0.05`；`_archive_capacity_ratio()` 读
   `GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO`（语义=archive 占 `shutil.disk_usage`
-  total 的比例上限；非法/空回落 0.05，<=0 视为关闭容量段）。
+  total 的比例上限；非法/非有限/空回落 0.05，**负值与 0 同语义 = 关闭容量段**，
+  与 `.env.example` / TTL 段一致，不回落默认值）。
 
 **活跃任务判定 `_active_issue_keys() -> (ok, set[str])`**：
 `src.kernel.bulk_read.reader()`（免 db_lock，对齐 cleanup._query_active_task_ids）
@@ -33,31 +34,36 @@ False 是不安全的，必须按「在用」处理（保守跳过）；扫描�
 3. 删除前重读 `os.path.getmtime(dir)` 与快照时一致（窗口期内被回写 → mtime 变新 → 跳过）。
 任一不满足 → 跳过并计数（skipped_active / skipped_in_use / skipped_touched）。
 
-**`_prune_expired_issue_archives(archive_root, ttl_days=None, active=None, now=None) -> (dirs, bytes)`**：
+**`_prune_expired_issue_archives(archive_root, ttl_days=None, active=None, now=None) -> dict`**：
 遍历 archive_root 下一层目录（issue 目录：数字或 `pr_*` 形态，跳过其它），mtime 超
-TTL → 过三重校验 → `shutil.rmtree`。返回删除目录数与回收字节数。
+TTL → 过三重校验 → `shutil.rmtree`。返回分段统计 dict
+`{"dirs", "bytes", "skipped_active", "skipped_in_use", "skipped_touched", "failed"}`。
 
-**`_enforce_archive_capacity(archive_root, ratio=None, active=None, now=None) -> (dirs, bytes)`**：
-`shutil.disk_usage(archive_root)` 取 total；archive 一层 issue 目录 mtime 升序排列，
-若 `sum(sizes) > ratio*total` 则由旧到新整目录淘汰（逐个过三重校验），直到回落
-阈值以下或无可删目录。返回删除目录数与回收字节数。
+**`_enforce_archive_capacity(archive_roots, ratio=None, active=None, now=None) -> dict`**：
+`archive_roots` 为同一文件系统上的 root 列表（也兼容单 root str）；`shutil.disk_usage`
+取 total，组内全部 root 的 archive issue 目录合计 mtime 升序，若
+`sum(sizes) > ratio*total` 则由旧到新整目录淘汰（逐个过三重校验），直到回落阈值
+以下或无可删目录。返回同款分段统计 dict。**按文件系统汇总**：多仓库共享盘各自
+<5% 但合计超 5% 时同样触发兜底。
 
-**公开入口 `archive_recycle_once(archive_root) -> dict`**：
-先 TTL 后容量，返回
+**公开入口 `archive_recycle_roots(archive_roots) -> dict` / `archive_recycle_once(archive_root) -> dict`**：
+TTL 段逐 root 独立，容量段先按 `os.stat(root).st_dev` 分组再汇总；`archive_recycle_once`
+= 单 root 的便捷入口（委托 `archive_recycle_roots([root])`）。返回
 `{"ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "skipped_active", "skipped_in_use",
- "skipped_touched", "failed", "active_probe_ok"}`——housekeeping/sweeper 分段打印
-「per-issue 快照淘汰」与「整目录 TTL/容量回收」两段用同一份数据。
+ "skipped_touched", "failed", "active_probe_ok"}`——跳过/失败与探活结果真实回传，
+housekeeping/sweeper 分段打印「per-issue 快照淘汰」与「整目录 TTL/容量回收」两段用同一份数据。
 
 ### 2. sweeper 接线（repo 侧驻留回收）
 
 `cleanup.py` 新增 `_prune_issue_archive_retention(workspace)`：对
-`_iter_reset_archives` 收集到的 archive root 去重，逐 root 先
-`worktree_guard._prune_archive_snapshots`（已有，per-issue 段）再
-`worktree_guard.archive_recycle_once`（整目录段），返回
-`(per_issue_n, per_issue_bytes, dir_n, dir_bytes)`；挂进 `sweep_disk_retention_once`
-的 retention 列表。日志分两段：
-`worktree archive per-issue snapshots pruned XMB n=N` 与
-`worktree archive issue dirs pruned YMB n=M (ttl=A capacity=B)`。
+`_iter_reset_archives` 收集到的 archive root 去重，逐 issue 目录用
+`worktree_guard._prune_archive_snapshots_stats`（per-issue 段，返回份数/字节/失败），
+再一次性把全部 root 交给 `worktree_guard.archive_recycle_roots`（整目录段，按文件系统
+汇总容量口径），返回 dict（含 `per_issue_dirs/per_issue_bytes`、`issue_dirs/issue_bytes`、
+`ttl_*`、`cap_*`、`skipped_*`、`failed`、`active_probe_ok`）；挂进
+`sweep_disk_retention_once` 的 retention 列表。日志分两段：
+`sweeper archive per-issue snapshots pruned N snapshot(s) XB` 与
+`sweeper archive issue dirs pruned M dir(s) YB (ttl=A capacity=B) skipped_* ... failed=... active_probe_ok=...`。
 
 ### 3. worker housekeeping 脚本（部署侧）
 

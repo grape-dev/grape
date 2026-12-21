@@ -1842,23 +1842,25 @@ def _prune_issue_archive_retention(workspace: str | None = None,
         res["per_issue_dirs"] += snap.get("dirs", 0)
         res["per_issue_bytes"] += snap.get("bytes", 0)
         res["failed"] += snap.get("failed", 0)
-    for root in sorted(roots):
+    if roots:
+        # 整目录段一次传入全部 root：容量兜底按文件系统汇总（多仓共享盘合计口径）
         try:
-            stats = worktree_guard.archive_recycle_once(root, now=now)
-        except Exception as e:  # noqa: BLE001 - 单 root 失败不阻断其余回收
+            stats = worktree_guard.archive_recycle_roots(sorted(roots), now=now)
+        except Exception as e:  # noqa: BLE001 - 失败不阻断其余回收
             res["failed"] += 1
             res["active_probe_ok"] = False
-            log.warning(f"sweeper archive recycle failed {root}: {e}")
-            continue
-        res["ttl_dirs"] += stats.get("ttl_dirs", 0)
-        res["ttl_bytes"] += stats.get("ttl_bytes", 0)
-        res["cap_dirs"] += stats.get("cap_dirs", 0)
-        res["cap_bytes"] += stats.get("cap_bytes", 0)
-        for key in ("skipped_active", "skipped_in_use", "skipped_touched",
-                    "failed"):
-            res[key] += stats.get(key, 0)
-        res["active_probe_ok"] = bool(
-            res["active_probe_ok"] and stats.get("active_probe_ok", True))
+            log.warning(f"sweeper archive recycle failed "
+                        f"roots={len(roots)}: {e}")
+        else:
+            res["ttl_dirs"] += stats.get("ttl_dirs", 0)
+            res["ttl_bytes"] += stats.get("ttl_bytes", 0)
+            res["cap_dirs"] += stats.get("cap_dirs", 0)
+            res["cap_bytes"] += stats.get("cap_bytes", 0)
+            for key in ("skipped_active", "skipped_in_use", "skipped_touched",
+                        "failed"):
+                res[key] += stats.get(key, 0)
+            res["active_probe_ok"] = bool(
+                res["active_probe_ok"] and stats.get("active_probe_ok", True))
     res["issue_dirs"] = res["ttl_dirs"] + res["cap_dirs"]
     res["issue_bytes"] = res["ttl_bytes"] + res["cap_bytes"]
     if res["per_issue_dirs"] or res["per_issue_bytes"]:

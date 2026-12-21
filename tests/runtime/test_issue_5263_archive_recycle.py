@@ -278,6 +278,28 @@ class TestCapacityEnforce:
         assert wg._enforce_archive_capacity(root, now=now)["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "602"))
 
+    def test_capacity_aggregates_across_roots_same_fs(self, tmp_path, monkeypatch):
+        """多仓共享盘：各 root 单独 <5%，合计超 5% 时按文件系统汇总口径触发淘汰。"""
+        now = 2_000_000_000.0
+        r1 = str(tmp_path / "r1" / ".grape" / "archive")
+        r2 = str(tmp_path / "r2" / ".grape" / "archive")
+        _stamp_issue(r1, "901", now - 3 * DAY, size=30 * 1024)
+        _stamp_issue(r2, "902", now - 1 * DAY, size=30 * 1024)
+
+        class _U:
+            total = 1024 * 1024
+            used = 0
+            free = total
+        monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
+
+        # 单 root 各自 ~30KB < 5%×1MB=50KB → 单独不触发
+        assert wg._enforce_archive_capacity(r1, now=now)["dirs"] == 0
+        stats = wg.archive_recycle_roots([r1, r2], now=now)
+        assert stats["cap_dirs"] == 1                 # 合计 60KB 超 50KB → 删最旧
+        assert not os.path.exists(os.path.join(r1, "901"))
+        assert os.path.isdir(os.path.join(r2, "902"))
+
     def test_probe_failure_noop(self, tmp_path, monkeypatch):
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
@@ -452,3 +474,27 @@ class TestSweeperWiring:
         assert res["skipped_active"] == 0
         assert os.path.isdir(d1)                # fresh 目录（mtime 被刷新）不整删
         assert not os.path.exists(d2)
+
+    def test_multi_repo_shared_disk_capacity_aggregated(self, tmp_path, monkeypatch):
+        """sweeper 多仓共享盘：容量段按文件系统汇总（不再逐 root 各自对照 total）。"""
+        import time
+        from src.domains.runtime.engine import cleanup
+
+        now = time.time()
+        ws = str(tmp_path)
+        r1 = os.path.join(ws, "gitcode", "o", "r1", ".grape", "archive")
+        r2 = os.path.join(ws, "gitcode", "o", "r2", ".grape", "archive")
+        d1 = _stamp_issue(r1, "1", now - 3 * DAY, size=30 * 1024)
+        d2 = _stamp_issue(r2, "2", now - 1 * DAY, size=30 * 1024)
+
+        class _U:
+            total = 1024 * 1024
+            used = 0
+            free = total
+        monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
+
+        res = cleanup._prune_issue_archive_retention(ws, now=now)
+        assert res["cap_dirs"] == 1             # 合计 60KB 超 50KB → 删最旧 r1
+        assert not os.path.exists(d1)
+        assert os.path.isdir(d2)
