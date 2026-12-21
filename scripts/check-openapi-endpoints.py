@@ -48,8 +48,8 @@ def _helper_verdict(*args: str) -> "subprocess.CompletedProcess[str] | None":
 def _reexec_adequate_interpreter() -> None:
     """当前解释器不满足门禁运行期依赖时，换用 scripts/grape-python.sh 选中的解释器。
 
-    候选顺序与探测面由该 helper 唯一实现。GRAPE_PYTHON 显式指定时 helper 原样透传，
-    即调用方已选好解释器。无可用候选时 helper 打印装包指引，本函数原样转出并以非 0
+    候选顺序、探测面与装包指引由该 helper 唯一实现。GRAPE_PYTHON 显式指定时 helper 校验
+    它是否满足依赖，不满足或不存在即失败并打印装包指引；本函数把该指引原样转出并以非 0
     退出，使门禁中止而不是在 import 链上裸抛 ModuleNotFoundError。
     """
     adequate = _helper_verdict("--adequate", sys.executable)
@@ -57,15 +57,17 @@ def _reexec_adequate_interpreter() -> None:
         return
     selected = _helper_verdict()
     if selected is None or selected.returncode != 0 or not selected.stdout.strip():
-        guide = (selected.stderr if selected is not None else "").rstrip()
-        print(guide or (
-            f"FAIL: 解释器探测失败（{_HELPER}）；"
-            "修复一：给候选解释器装依赖 python -m pip install -e '.[all]'；"
-            "修复二：设 GRAPE_PYTHON=/path/to/python 显式指定解释器。"), file=sys.stderr)
+        detail = (selected.stderr if selected is not None else "").strip()
+        print(detail or f"FAIL: 解释器探测失败（{_HELPER} 无输出）", file=sys.stderr)
         sys.exit(1)
     exe = shutil.which(selected.stdout.strip()) or selected.stdout.strip()
-    if os.path.realpath(exe) == os.path.realpath(sys.executable):
-        return
+    # 按「调用的解释器路径」比较而不是 realpath：两个 venv 常把 bin/python 软链到同一个基础
+    # 解释器，realpath 相同但 site-packages 不同，跳过 re-exec 会继续在缺依赖的 venv 里崩。
+    if os.path.abspath(exe) == os.path.abspath(sys.executable):
+        # 同一解释器再 exec 一遍只会循环，依赖面不会变：按探测结论中止。
+        print(f"FAIL: 当前解释器 {sys.executable} 缺门禁运行期依赖，且 {_HELPER} 选中的是同一"
+              "解释器；请按其指引装依赖后重跑。", file=sys.stderr)
+        sys.exit(1)
     try:
         os.execv(exe, [exe, *sys.argv])
     except OSError as exc:

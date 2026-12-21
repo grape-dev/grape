@@ -88,7 +88,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	"$$LINT_PYTHON" scripts/check_change_size.py --warn; \
 	"$$LINT_PYTHON" scripts/check_metric_collectable.py --warn; \
 	"$$LINT_PYTHON" scripts/check-secrets.py; \
-	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
+	"$$LINT_PYTHON" -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \
