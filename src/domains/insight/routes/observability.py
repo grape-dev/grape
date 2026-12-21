@@ -563,6 +563,17 @@ def obs_incident_issue_register(
         raise HTTPException(status_code=500, detail={"code": 500, "message": "incident-issue failed"})
     if not updated:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "incident not found"})
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _mgmt_public.log_audit(
+            "obs_incident_issue_register",
+            user_id=user.get("id") or user.get("user_id") or 0,
+            operator_id=user.get("id") or user.get("user_id") or 0,
+            detail={"dedup_key": payload.dedup_key, "issue_url": payload.issue_url,
+                    "updated_rows": int(updated)},
+        )
+    except Exception as audit_exc:  # noqa: BLE001 - 审计不可用只告警，不反向破坏已生效回写
+        log.warning(f"obs/incident-issue audit failed dedup_key={payload.dedup_key}: {audit_exc}")
     return {"ok": True, "dedup_key": payload.dedup_key, "updated": updated}
 
 
