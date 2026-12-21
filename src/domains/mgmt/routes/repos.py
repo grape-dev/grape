@@ -3858,6 +3858,28 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             raise
         log.info(f"repair_host: unregistered repo {repo_key} passed VCS self-check, allow repair")
 
+    # Issue #7632：已由**他人**托管的行，repair 成功后会写 host_user_id=调用者（路径 B）
+    # 或清零（owner 路径），等于一次静默夺权。与 /host 同口径先过归属闸门：
+    # 组织 owner/admin 或该仓 VCS maintainer 以上才放行，其余 403（未注册/无托管人不拦，
+    # 保住 Issue #671 的自愈路径）。
+    try:
+        from src.domains.mgmt.user.db import get_managed_repo_owner_row
+        _row = get_managed_repo_owner_row(repo_key) or {}
+        _row_uid = str(_row.get("host_user_id") or "")
+        if _row_uid and _row_uid not in ("0", "None") \
+                and _row_uid != str(user.get("id") or "") \
+                and not _repo_takeover_override(user, repo_key):
+            _repair_login = str(_row.get("host_login") or "") or "另一位用户"
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
+                "message": f"该仓库已由 {_repair_login} 托管，修复托管会变更归属；"
+                           "需要仓库管理员（maintainer 及以上）或所属组织管理员操作",
+                "host_user": _repair_login})
+    except HTTPException:
+        raise
+    except Exception as _re:  # noqa: BLE001 - 归属反查失败按原行为放行（不新增硬失败）
+        log.warning(f"repair_host: ownership gate lookup failed ({repo_key}): {_re}")
+
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]
     bot_username = _cfg["bot_username"]

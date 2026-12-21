@@ -136,3 +136,26 @@ def test_vcs_tier_is_scoped_out_of_credential_endpoints(monkeypatch):
     assert R._repo_takeover_override(USER, REPO_KEY, allow_vcs_tier=False) is False
     assert calls["perm"] == 0
     assert audit == []
+
+
+def test_repair_host_rejects_plain_member_takeover(monkeypatch):
+    """修复托管会改写/清零 host_user_id：他人托管行上的普通成员修复即夺权，
+    必须在入口被 REPO_HOSTED_BY_OTHER 拦住（与 /host 同口径）。"""
+    from fastapi import HTTPException
+    import src.domains.mgmt.user.db as mdb
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
+                        lambda full_name, provider="": (f"gitcode:{full_name}", []))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
+    monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
+    monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row",
+                        lambda rk: {"host_user_id": "999", "host_login": "other-user"})
+    monkeypatch.setattr(R, "_repo_takeover_override", lambda *a, **k: False)
+
+    with pytest.raises(HTTPException) as ei:
+        R.repair_host("o", "r", provider="gitcode", user=USER)
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "REPO_HOSTED_BY_OTHER"
