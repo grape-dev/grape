@@ -43,6 +43,7 @@ NEW_MODE = {new_mode!r}
 STOP = {stop!r}
 PERSISTED_ID = {persisted_id!r}
 NEW_ID = {new_id!r}
+PROMPT_FAIL_IDS = {prompt_fail_ids!r}
 
 def send(o):
     sys.stdout.write(json.dumps(o))
@@ -84,17 +85,25 @@ for line in sys.stdin:
             send({{"jsonrpc": "2.0", "id": msg["id"],
                    "error": {{"code": -32000, "message": "session create failed"}}}})
     elif m == "session/prompt":
-        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": STOP}}}})
+        sid = (msg.get("params") or {{}}).get("sessionId")
+        if sid in PROMPT_FAIL_IDS:
+            send({{"jsonrpc": "2.0", "id": msg["id"],
+                   "error": {{"code": -32000,
+                              "message": "Internal error [details=admitted_turn_failed]"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": STOP}}}})
 _log.close()
 '''
 
 
 def _make_fake_cli(tmp_path, *, request_log, resume_mode="ok", new_mode="ok",
-                   stop="end_turn", persisted_id="s-persisted", new_id="s-new-1"):
+                   stop="end_turn", persisted_id="s-persisted", new_id="s-new-1",
+                   prompt_fail_ids=()):
     path = tmp_path / "fake-acp-cli-6187"
     path.write_text(_FAKE_CLI_TEMPLATE.format(
         request_log=str(request_log), resume_mode=resume_mode, new_mode=new_mode,
         stop=stop, persisted_id=persisted_id, new_id=new_id,
+        prompt_fail_ids=tuple(prompt_fail_ids),
     ))
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return str(path)
@@ -179,6 +188,66 @@ class TestProbeSessionReuse:
         methods = [r["method"] for r in _read_requests(log)]
         assert methods == ["initialize", "session/resume", "session/new", "session/prompt"]
         assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-new-after-error"
+
+    def test_stale_resume_prompt_failure_discards_bucket_and_retries_fresh(self, tmp_path, _isolated_home):
+        """旧会话 resume 成功后 prompt 被拒（admitted_turn_failed）→ 删桶并重试 session/new。"""
+        from src.domains.runtime.engine import agent as ag
+
+        log = tmp_path / "requests.jsonl"
+        cli = _make_fake_cli(tmp_path, request_log=log, persisted_id="s-stale",
+                             new_id="s-fresh", prompt_fail_ids=("s-stale",))
+        _seed_state(_isolated_home, cli, "s-stale")
+        assert ag._probe_session_id_save("/fake/hermes-other", "s-other") is True
+
+        result = ag._probe_hermes_acp(cli)
+        assert result["status"] == "ok", result
+
+        reqs = _read_requests(log)
+        assert [r["method"] for r in reqs] == [
+            "initialize", "session/resume", "session/prompt",
+            "initialize", "session/new", "session/prompt"]
+        prompt_ids = [r["params"]["sessionId"] for r in reqs
+                      if r["method"] == "session/prompt"]
+        assert prompt_ids == ["s-stale", "s-fresh"]
+        state = _read_state(_isolated_home)["sessions"]
+        assert state[cli]["sessionId"] == "s-fresh"
+        assert state["/fake/hermes-other"]["sessionId"] == "s-other"
+
+    def test_fingerprint_change_skips_resume_and_rebuilds_bucket(self, tmp_path, _isolated_home):
+        from src.domains.runtime.engine import agent as ag
+
+        log = tmp_path / "requests.jsonl"
+        cli = _make_fake_cli(tmp_path, request_log=log, persisted_id="s-old",
+                             new_id="s-new-fp")
+        _seed_state(_isolated_home, cli, "s-old")
+        path = _state_path(_isolated_home)
+        state = _read_state(_isolated_home)
+        state["sessions"][cli]["fingerprint"] = "stale-fingerprint"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+        result = ag._probe_hermes_acp_once(cli)
+        assert result["status"] == "ok", result
+        assert [r["method"] for r in _read_requests(log)] == [
+            "initialize", "session/new", "session/prompt"]
+        entry = _read_state(_isolated_home)["sessions"][cli]
+        assert entry["sessionId"] == "s-new-fp"
+        assert entry["fingerprint"] == ag._probe_session_fingerprint(cli)
+
+    def test_persistent_prompt_failure_with_matching_fingerprint_does_not_churn(self, tmp_path, _isolated_home):
+        """模型整体不可用时，已匹配指纹的会话失败不应每轮再新建 Hermes 会话。"""
+        from src.domains.runtime.engine import agent as ag
+
+        log = tmp_path / "requests.jsonl"
+        cli = _make_fake_cli(tmp_path, request_log=log, persisted_id="s-same",
+                             prompt_fail_ids=("s-same",))
+        assert ag._probe_session_id_save(cli, "s-same") is True
+
+        result = ag._probe_hermes_acp(cli)
+        assert result["status"] == "fail"
+        assert [r["method"] for r in _read_requests(log)] == [
+            "initialize", "session/resume", "session/prompt"]
+        assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-same"
 
     def test_resume_without_session_id_falls_back_to_new(self, tmp_path, _isolated_home):
         """resume 无 error 但无 id（hermes 静默新建口径）→ 回落 new，不发 prompt 用陈旧 id。"""
