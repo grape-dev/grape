@@ -1000,20 +1000,20 @@
       {
         "operationId": "repos_repair_host",
         "response": "失败响应",
-        "was": "200 + body.status=error（失败也返回 2xx）",
-        "now": "403（REPO_CLAIM_FORBIDDEN / REPO_HOSTED_BY_OTHER / NOT_REPO_OWNER）/ 409 / 429 / 502 / 503（REPO_OWNERSHIP_CHECK_UNAVAILABLE，retryable）+ error_code；200 仅表示修复完成",
-        "reason": "#7632：同上；503 用于「归属读不出」的 fail-closed，调用方可重试",
-        "migration": "同 repos_host；不许把 503 当成功重试风暴——按 retryable 退避",
+        "was": "失败也返回 HTTP 200 + body.status=error（无开关）",
+        "now": "默认仍返回 200 + body.status=error，新增 degraded=true / degraded_reason=error_body_legacy；显式 strict_error_body=1 或请求头 X-Grape-Error-Contract: strict 时返回 403/409/429/502/503（503 REPO_OWNERSHIP_CHECK_UNAVAILABLE 带 retryable）",
+        "reason": "#7632 A14：同上；503 用于「归属读不出」的 fail-closed，调用方按 retryable 退避",
+        "migration": "默认无需迁移；fail-closed 调用方显式 opt-in，并把 503 当可重试",
         "since": "2.3.1rc1",
         "pr": "#4365"
       },
       {
         "operationId": "repos_host",
         "field": "失败响应",
-        "was": "失败也返回 HTTP 200 + body.status=error",
-        "now": "403（REPO_CLAIM_FORBIDDEN / REPO_HOSTED_BY_OTHER / NOT_REPO_OWNER）/ 409 / 429 / 502 + error_code；200 只表示托管成功（仍可能是半截态，见上一条）",
-        "reason": "#7632：失败与成功同为 2xx，调用方无法按状态码分流",
-        "migration": "按 2xx 判成功的调用方改为按 HTTP 状态码处理；过渡期可加 ?legacy_error_body=1 取回旧形 200（退场时间由维护者定）",
+        "was": "失败也返回 HTTP 200 + body.status=error（无开关）",
+        "now": "默认仍返回 200 + body.status=error，并新增增量字段 degraded=true / degraded_reason=error_body_legacy；显式传 ?strict_error_body=1 或请求头 X-Grape-Error-Contract: strict 时返回 403/409/429/502/503 + error_code",
+        "reason": "#7632 A14：默认兼容既有调用方（同仓先例 #7056），fail-closed 改显式 opt-in",
+        "migration": "无需迁移——默认行为不变；需要按状态码分流的调用方显式传 strict_error_body=1",
         "since": "2.3.1rc1",
         "pr": "#4365"
       }

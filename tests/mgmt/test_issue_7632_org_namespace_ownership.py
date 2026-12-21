@@ -59,7 +59,7 @@ def _seed_row(repo_key, org_id):
     _exec("INSERT INTO managed_repos (repo_key,repo_owner,repo_name,full_name,"
           "host_user_id,org_id,host_status) VALUES (?,?,?,?,?,?,?)",
           (repo_key, "i7632org", repo_key.split("/")[-1],
-           repo_key.split(":")[-1], "user-z", org_id, "webhook_ok"))
+           repo_key.split(":")[-1], "user-z", org_id, "webhook_missing"))
 
 
 def test_A_row_org_id_filled_owner_allowed(_env):

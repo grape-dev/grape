@@ -894,18 +894,22 @@ def _platform_api_get(provider: str, token: str, url: str, timeout: int = 5):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=timeout)
 
 
-def _legacy_error_body_compat(fn):
-    """F2 契约兼容出口：`?legacy_error_body=1` 时把失败响应还原成 200 + ``status=error``。
+def _error_body_contract(fn):
+    """A14 契约兼容：失败响应**默认**保持旧形 ``200 + status=error``，新语义显式开启。
 
-    Issue #7632 把 `/host`、`/repair-host` 的失败响应从「200 + body.status=error」改成
-    4xx/5xx（对齐 #3427 之后的失败契约）。对「按 2xx 判成功」的外部调用方这是 breaking
-    change，发版需要一个可切换的旧形出口：
+    架构守护 A14 的判定口径是「既有端点响应语义变更必须默认兼容」（同仓先例 #7056：
+    旧语义默认、fail-closed 改显式 opt-in）。因此：
 
-    - 不带该 query → 新契约（4xx/5xx + error_code），前端/CLI 按状态码处理；
-    - 带 ``legacy_error_body=1`` → 旧形 200，body 里仍是 ``status=error`` 与原 error_code，
-      另附 ``legacy_status_code`` 便于对照。
+    - **默认**：失败仍返回 200，body 保持 ``{status:"error", error_code, message, ...}``，
+      另加增量字段 ``degraded=true`` / ``degraded_reason="error_body_legacy"``——按 2xx
+      判成功、从 body 读 ``status`` 的既有调用方行为不变；
+    - **显式 fail-closed**：``?strict_error_body=1`` 或请求头
+      ``X-Grape-Error-Contract: strict`` → 抛 403/409/429/502/503（前端与 CLI 走这条，
+      凭状态码分流，不再误把上游 403 当成功）；
+    - 成功路径完全不受影响。
 
-    退场时间由维护者定，登记在 ``contracts/released/2.4.0.json`` 的 breaking_changes。
+    契约登记在 ``contracts/required_operations.json`` 的 ``breaking_changes``（契约根
+    ``x-changelog.breaking`` 由它渲染）。旧形的退场时间由维护者定。
     """
     import functools
     from fastapi.responses import JSONResponse
@@ -913,20 +917,24 @@ def _legacy_error_body_compat(fn):
     @functools.wraps(fn)
     def _inner(*args, **kwargs):
         _req = kwargs.get("request")
-        _legacy = False
+        # 无 HTTP 上下文（进程内装配、单元测试直接调用）：没有「按 2xx 判成功」的旧
+        # 调用方，按严格语义抛，避免内部代码把失败吃掉。
+        _strict = _req is None
         if _req is not None:
             try:
-                _qv = str(_req.query_params.get("legacy_error_body") or "").strip().lower()
-                _legacy = _qv in ("1", "true", "yes", "on")
-            except Exception:  # noqa: BLE001
-                _legacy = False
+                _qv = str(_req.query_params.get("strict_error_body") or "").strip().lower()
+                _hv = str(_req.headers.get("x-grape-error-contract") or "").strip().lower()
+                _strict = _qv in ("1", "true", "yes", "on") or _hv == "strict"
+            except Exception:  # noqa: BLE001 - 判不出来就按默认（兼容）处理
+                _strict = False
         try:
             return fn(*args, **kwargs)
         except HTTPException as _he:
-            if not _legacy:
+            if _strict:
                 raise
             _det = _he.detail if isinstance(_he.detail, dict) else {"message": str(_he.detail or "")}
-            _body = {"status": "error"}
+            _body = {"status": "error", "degraded": True,
+                     "degraded_reason": "error_body_legacy"}
             for _k in ("error_code", "message", "repo_key", "retryable", "step", "missing"):
                 if _k in _det:
                     _body[_k] = _det[_k]
@@ -1036,6 +1044,7 @@ def _probe_stale_repos(user_id):
     # 空壳行永远巡检不到，只能人工点修复。现在仍去查上游 hooks：有指向本平台的 hook 就
     # 回填 id（自愈），没有才置待修复；只登记/浏览过、从未托管的行仍跳过，避免误报。
     _backfill_hooks: list[tuple] = []  # (repo_key, provider, hook_id)
+    from src.domains.mgmt.user.host_status import KNOWN as _HOST_STATUS_KNOWN
     _hook_url_cache: dict[str, str] = {}
 
     def _expected_hook_url(provider: str) -> str:
@@ -1053,13 +1062,17 @@ def _probe_stale_repos(user_id):
         return _hook_url_cache[provider]
 
     def _looks_hosted(row) -> bool:
-        """该行是否「托管过」——只有这种行才值得在 webhook_id=0 时去上游找 hook。"""
+        """该行是否「托管过」——只有这种行才值得在 webhook_id=0 时去上游找 hook。
+
+        判据：仍有托管人，或落过**任一已知** ``host_status``。取值域只认
+        ``host_status.py`` 的 ``KNOWN``（单一来源），不在里面自建状态字面量——否则
+        漏掉真实状态会把存量行又静默排除掉，杜撰状态则永远不会命中。
+        """
         _uid = str(row.get("host_user_id") or "").strip()
         if _uid and _uid not in ("0", "None"):
             return True
         _st = str(row.get("host_status") or "").strip().lower()
-        return _st in ("webhook_ok", "webhook_missing", "webhook_pending",
-                       "webhook_mismatch", "failed", "host_failed", "pending")
+        return bool(_st) and _st in _HOST_STATUS_KNOWN
 
     for r in probe_targets:
         expected_wh = r.get("webhook_id", 0) or 0
@@ -1085,6 +1098,11 @@ def _probe_stale_repos(user_id):
             if not expected_wh:
                 # 存量空壳行：上游有指向本平台回调的 hook 就回填 id；没有才判丢失。
                 _want = _expected_hook_url(provider)
+                if not _want:
+                    # 取不到本平台回调地址 = 本次不可判定（复审 CS3-08）：不能当成
+                    # 「上游没有我们的 hook」去置 webhook_missing，否则误报待修复。
+                    log.info(f"probe: {repo_key} expected hook url unavailable, skip judgement")
+                    continue
                 _hit = 0
                 for _h in hooks:
                     if not isinstance(_h, dict):
@@ -2110,7 +2128,8 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
 
     **阈值分两档**（复审拍板）：``require_admin=False``（解除托管等既有路径）按
     maintainer 及以上；``require_admin=True``（接管他人托管行 / 认领无主仓）只认
-    **仓库管理员或组织所有者**（GitHub ``admin``、GitCode/Gitee ``access_level>=40``）。
+    **仓库管理员或组织所有者**（GitHub ``role in (admin, owner)``；GitCode/Gitee/GitLab
+    ``access_level >= 50``——40 是维护者，不够）。
     普通 ``maintain`` 不够——它在上游本来就没有管理 webhook 的权限，也就不该凭它拿走
     别人的托管行。
     - ``unknown``：无法判定（无令牌 / 无身份 / 限流 / 上游失败）。调用方决定把它翻成
@@ -2439,7 +2458,7 @@ def _raise_claim_forbidden(user: dict, repo_key: str) -> None:
     raise HTTPException(status_code=403, detail={
         "code": 403, "error_code": "REPO_CLAIM_FORBIDDEN",
         "message": "该仓库尚未登记托管人，认领需要你在这个仓库的上游平台拥有"
-                   "仓库管理员（maintainer）及以上权限",
+                   "仓库管理员或组织所有者（admin/owner）权限",
         "repo_key": repo_key,
     })
 
@@ -3166,7 +3185,7 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
                  503: {"description": "Hosting ownership could not be read "
                                      "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
-@_legacy_error_body_compat
+@_error_body_contract
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
     """托管仓库（建 webhook + 加 bot 为维护者 + 注册到 managed_repos）。
@@ -3354,12 +3373,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     _cred_source = ((_cred.source or "") if (_cred is not None and _cred.ok) else "")
     _owner_token = _host_identity.resolve_owner_token(_legacy_user_token, _cred_source, api_token)
 
-    # Issue #7632 越权收口（复审 P1：必须排在凭据诊断之后）：无 token / 令牌失效的
-    # 调用者应当先拿到「去绑凭据」的 400/502 可操作出口（#3427 契约），而不是在这里被
-    # 改写成「你没有 maintainer 权限」的 403 认领失败。
-    # Issue #7632 越权收口：本接口此前对「未登记 / 无托管人」的仓**没有任何成员校验**，
-    # 任意登录用户点一次托管就能把别处仓库注册进平台并写入 host_user_id。现在无主仓的
-    # 认领要求该仓上游仓库管理员/组织所有者（与接管同阈值；40=维护者不够）。
+    # Issue #7632 越权收口（位置由复审 P1 定死：必须排在凭据诊断之后，否则无 token /
+    # 令牌失效的调用者会先被告知「你没有权限」，而不是「去绑凭据」这个 400/502 出口）。
+    # 本接口此前对「未登记 / 无托管人」的仓没有任何成员校验，任意登录用户点一次托管就能
+    # 把别处仓库注册进平台并写入 host_user_id；现在无主仓的认领要求该仓上游仓库管理员或
+    # 组织所有者（与接管同阈值；40=维护者不够）。
     # `request is None` 是进程内装配路径（org_provision / 场景自动装配）——平台自己发起
     # 的建仓流程，不经过人，也不该被「认领」语义拦住。
     if request is not None:
@@ -4123,7 +4141,7 @@ def get_repo_host_failure(owner: str, repo: str,
                  503: {"description": "Hosting ownership could not be read "
                                      "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
-@_legacy_error_body_compat
+@_error_body_contract
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                 user: dict = Depends(require_no_session_token), request: Request = None):
     """方案 F-4：自愈未完成的托管流程（bot 未加入 / webhook 未创建），幂等。
@@ -4211,7 +4229,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
                 "message": f"该仓库已由 {_repair_login} 托管，修复托管会变更归属；"
-                           "需要仓库管理员（maintainer 及以上）或所属组织管理员操作",
+                           "需要该仓上游仓库管理员或组织所有者（admin/owner）操作",
                 "host_user": _repair_login})
     except HTTPException:
         raise

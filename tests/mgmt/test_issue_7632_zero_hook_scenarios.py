@@ -119,7 +119,8 @@ def test_host_github_hooks_query_403_is_actionable_403(monkeypatch):
     _patch_common(monkeypatch)
     _github_req_with_hooks(monkeypatch, None,
                            hooks_error="GitHub API GET /hooks failed (403): Forbidden")
-    r = client.post("/api/repos/host?provider=github",
+    # 默认失败语义是兼容旧形 200（A14）；这里要验「可操作的 403」，显式开启 fail-closed。
+    r = client.post("/api/repos/host?provider=github&strict_error_body=1",
                     json={"full_name": f"{_OWNER}/{_NAME}"}, headers=_HEADERS)
     assert r.status_code == 403, r.text
     detail = r.json()["detail"]

@@ -66,8 +66,11 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
    - ① 托管行 `org_id`（托管记录里的组织字段）非空 → 该组织 `owner`/`admin` 放行；
    - ② `organization.org_repo_key` 指向本仓（org_provision 的「归属回收 → 重托管」依赖
      这条记录）→ 同上；
-   - ③ ①②都不成立时，调用者在该仓 VCS 侧是 `maintainer`/`admin`（或仓库所有者）→ 放行。
-   第三档与解除托管闸门共用 `_probe_vcs_maintainer`（三态、同一阈值、**不缓存**）；
+   - ③ ①②都不成立时，调用者在该仓 VCS 侧是**仓库管理员或组织所有者**（GitHub
+     `role in (admin, owner)`；GitCode/Gitee/GitLab `access_level >= 50`，40=维护者不算），
+     或就是该仓所有者 → 放行。
+   第三档与解除托管闸门共用 `_probe_vcs_maintainer`（三态、**不缓存**；解除托管按
+maintainer 阈值，接管/认领按 admin/owner 阈值）；
    `deny`/`unknown`（无令牌 / 限流 / 上游不可达）一律 403，普通成员、跨组织一律 403。
    **第三档只服务「接管/修复托管」**：`bot-token` / `rebuild-webhook` /
    `generate-webhook-secret` 等写长期凭据的接口传 `allow_vcs_tier=False`，仍只认原托管人
@@ -199,8 +202,10 @@ webhook 地址跟着错。
 1. **单一事实源登记**：`contracts/required_operations.json` 的 `breaking_changes.changes`
    增两条（`repos_host` field=失败响应、`repos_repair_host`），带 was/now/reason/migration/
    since/pr；契约根 `x-changelog.breaking` 由它渲染，CLI 与发布公告同源。
-2. **兼容出口**：两个端点支持 `?legacy_error_body=1` 取回旧形 200（body 仍是 status=error，
-   附 legacy_status_code）。默认走新契约，前端/CLI 已按状态码分流。
+2. **默认兼容、fail-closed 显式开启**（同仓先例 #7056）：默认仍回 `200 + status=error`
+   （新增 `degraded`/`degraded_reason` 增量字段），按 2xx 判成功的既有调用方不受影响；
+   传 `?strict_error_body=1` 或请求头 `X-Grape-Error-Contract: strict` 才返回 4xx/5xx，
+   Web 控制台已在 `_makeHeaders` 统一带头。
 3. **发布期动作**：`contracts/released/{version}.json` 是发布产物，只在 promote 时由
    `scripts/regenerate_openapi.py --release-snapshot` 冻结；本 PR 不动它，由发布负责人按
    `since=2.3.1rc1` 随版本发布。兼容出口的退场时间同样由维护者定。

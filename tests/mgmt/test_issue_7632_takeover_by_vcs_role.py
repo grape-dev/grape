@@ -5,8 +5,8 @@
 hooks 所以修不了」+「同仓其他管理员点托管/修复被当外人挡成 403」形成死锁。
 
 本组用例锁定 override 的第三档：前两档归属记录都不存在时，调用者在该仓 VCS 侧是
-maintainer/admin（与 ``_check_unmanage_vcs_permission`` 同一阈值、同一 ``_probe_vcs_maintainer``
-实现）即可接管；探测无法判定（无令牌 / 上游不可达 / 限流）一律保持 403，
+**仓库管理员或组织所有者**（GitHub ``role in (admin, owner)``；GitCode/Gitee/GitLab
+``access_level >= 50``——40 的维护者不算；共用 ``_probe_vcs_maintainer`` 实现）即可接管；探测无法判定（无令牌 / 上游不可达 / 限流）一律保持 403，
 且刻意不缓存任何权限结论（避免权限收回后仍放行）。
 """
 from __future__ import annotations
