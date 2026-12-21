@@ -152,8 +152,12 @@ def persist_webhook_event(repo_key: str, provider: str, event_header: str,
     """
     from src.domains.runtime.webhook_inbox import enqueue_webhook
 
-    return enqueue_webhook(repo_key=repo_key, provider=provider,
-                           event_header=event_header, body=body, headers=headers)
+    result = enqueue_webhook(repo_key=repo_key, provider=provider,
+                             event_header=event_header, body=body, headers=headers)
+    from src.domains.runtime.grape_context_handoff import deliver_webhook
+
+    deliver_webhook(repo_key, provider, event_header, body, headers)
+    return result
 
 
 def _issue_opened_number(payload: dict) -> str:
@@ -1573,9 +1577,10 @@ def _qa_review_same_head_force_guide(ctx: dict) -> dict:
     """Issue #6540：``qa_review_same_head_duplicate`` 拒绝响应的可执行 ``force`` 指引。
 
     入参为单条结构化上下文（``repository`` / ``issue_number`` / ``pr_number`` /
-    ``agent`` / ``dedupe_reason`` / ``last_qa_seq`` / ``head_sha`` / ``round``），
-    输出字段名、放置位置、可复制示例与命令、判重原因与合规边界，调用方一次即可
-    正确重推，无需失败试错。force 只越过派发去重门禁，不改 QA 结论、不修复真实
+    ``agent`` / ``dedupe_reason`` / ``last_qa_seq`` / ``head_sha`` / ``round`` /
+    ``anchor_source``）；``anchor_source`` 在无 completed 事件（``last_qa_seq=0``）
+    时把判重原因归到审查锚点，输出字段名、放置位置、可复制示例与命令、判重原因与
+    合规边界，调用方一次即可正确重推，无需失败试错。force 只越过派发去重门禁，不改 QA 结论、不修复真实
     head 不一致。
     """
     repository = str(ctx.get("repository") or "").strip()
@@ -1586,6 +1591,15 @@ def _qa_review_same_head_force_guide(ctx: dict) -> dict:
     head_sha = str(ctx.get("head_sha") or "")
     round_number = int(ctx.get("round") or 0)
     reason = str(ctx.get("dedupe_reason") or "qa_review_same_head_duplicate")
+    anchor_source = str(ctx.get("anchor_source") or "").strip()
+    if last_qa_seq:
+        criterion = ("同一 (repo, pr, head_sha, round) 已有完成的 QA 结论"
+                     f"（last_qa_seq={last_qa_seq}）；")
+    elif anchor_source:
+        criterion = ("同一 (repo, pr, head_sha) 已由审查锚点记录为已审"
+                     f"（anchor_source={anchor_source}）；")
+    else:
+        criterion = "同一 (repo, pr, head_sha, round) 已有完成的 QA 结论；"
     example_body = {
         "agent": agent,
         "force": True,
@@ -1605,9 +1619,8 @@ def _qa_review_same_head_force_guide(ctx: dict) -> dict:
         "command": ("grape a2a handoff --json '%s'" % json.dumps(
             example_body, ensure_ascii=False, separators=(",", ":"))),
         "reason": reason,
-        "criterion": ("同一 (repo, pr, head_sha, round) 已有完成的 QA 结论"
-                      + (f"（last_qa_seq={last_qa_seq}）" if last_qa_seq else "")
-                      + "；若本次确为仅评论/登记类整改、未改代码，可在 context 显式"
+        "criterion": (criterion
+                      + "若本次确为仅评论/登记类整改、未改代码，可在 context 显式"
                       "声明「评论类整改/登记类整改」或「未改代码+复审」由守卫自动放行，"
                       "或显式 force=true 越过"),
         "boundary": ("force 只越过派发去重门禁，不改变 QA 结论、不修复真实 head 不一致；"
@@ -1625,7 +1638,10 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     """Issue #5132 / #5202：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
 
     - ``qa_review_same_head_duplicate``：同 ``(repo, pr, head_sha, round)`` 已
-      完成复审，重复触发不再产出审查报告、不再重复 A2A，直接复用既有结论；
+      完成复审，或（无已完成事件、``last_qa_seq=0``）同 head 已由审查锚点记为
+      已审时，重复触发不再产出审查报告、不再重复 A2A；事件命中直接复用既有
+      结论（``reuse_conclusion=true``），锚点单独命中不声称复用具体 QA 事件
+      结论（``reuse_conclusion=false``、``dedupe_kind=platform_anchor``）；
     - ``qa_review_downstream_coding_active``：下游 coding 仍 running/queued，
       本次复审合并/延迟，待其终态或 head/轮次变更后再触发。
 
@@ -1638,6 +1654,7 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     「仅评论/登记类整改、未改代码」的自动放行写法，调用方无需失败重试反推。
     """
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
+    from src.domains.runtime.pr_review_anchor import SOURCE_PLATFORM
 
     kind = str((gate or {}).get("action") or "")
     head = str((gate or {}).get("head_sha") or "")
@@ -1649,6 +1666,7 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     last_status = str((gate or {}).get("last_qa_status") or "")
     down_seq = int((gate or {}).get("downstream_seq") or 0)
     down_status = str((gate or {}).get("downstream_status") or "")
+    anchor_source = str((gate or {}).get("anchor_source") or "").strip()
     next_round = (cur_round or last_round) + 1
     if kind == "dedupe":
         skipped = "qa_review_same_head_duplicate"
@@ -1657,19 +1675,8 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
         detail = (f"target={agent_name} pr=#{pr_number} head={head[:12]} "
                   f"round={cur_round or last_round} last_qa_seq={last_seq} "
                   f"idempotency_key_hit={key_hit}")
-        message = ("same (repo, pr, head_sha, round) already reviewed by QA; "
-                   "duplicate review trigger dropped and existing conclusion reused.")
-        extra = {
-            "decision": "duplicate",
-            "duplicate": True,
-            "skip": True,
-            "skip_kind": "duplicate",
-            "dedupe_kind": "same_head_same_round",
-            "downstream_running": False,
-            "reuse_event_seq": last_seq,
-            "reuse_conclusion": True,
-            "action": "reuse_existing_qa_conclusion",
-        }
+        _anchor_only = last_seq <= 0
+        _anchor_label = anchor_source or SOURCE_PLATFORM
         _force_guide = _qa_review_same_head_force_guide({
             "repository": repository,
             "issue_number": issue_number,
@@ -1679,14 +1686,52 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
             "last_qa_seq": last_seq,
             "head_sha": head,
             "round": cur_round or last_round,
+            "anchor_source": _anchor_label if _anchor_only else "",
         })
+        if _anchor_only:
+            detail += f" anchor_source={_anchor_label}"
+            message = ("same PR head is already recorded in the review anchor "
+                       f"(source={_anchor_label}); duplicate review trigger dropped. "
+                       "No completed QA event conclusion is reused.")
+            extra = {
+                "decision": "duplicate",
+                "duplicate": True,
+                "skip": True,
+                "skip_kind": "duplicate",
+                "dedupe_kind": "platform_anchor",
+                "downstream_running": False,
+                "reuse_event_seq": 0,
+                "reuse_conclusion": False,
+                "anchor_source": _anchor_label,
+                "action": "dedupe_by_platform_anchor",
+            }
+            _hint = (f"PR #{pr_number} head={head[:12]} 已由审查锚点记为已审"
+                     f"（anchor_source={_anchor_label}），无需重复派发；该命中未复用具体 "
+                     f"QA 事件结论。如需合法开启新一轮复测，请带新轮次键（如 "
+                     f"...-qa-r{next_round}）重发。若本次确为仅评论/登记类整改且未改代码："
+                     f"在 payload.context 显式声明「评论类整改/登记类整改」会自动放行；"
+                     f"或按 force 字段显式重发：{_force_guide.get('command')}。")
+        else:
+            message = ("same (repo, pr, head_sha, round) already reviewed by QA; "
+                       "duplicate review trigger dropped and existing conclusion reused.")
+            extra = {
+                "decision": "duplicate",
+                "duplicate": True,
+                "skip": True,
+                "skip_kind": "duplicate",
+                "dedupe_kind": "same_head_same_round",
+                "downstream_running": False,
+                "reuse_event_seq": last_seq,
+                "reuse_conclusion": True,
+                "action": "reuse_existing_qa_conclusion",
+            }
+            _hint = (f"同一 (repo, pr, head_sha, round={cur_round or last_round}) 已有 QA "
+                     f"结论（seq={last_seq}），直接复用即可、无需重复回帖；如需合法开启"
+                     f"新一轮复测，请带新轮次键（如 ...-qa-r{next_round}）重发。若本次确为"
+                     f"仅评论/登记类整改且未改代码：在 payload.context 显式声明「评论类整改/"
+                     f"登记类整改」会自动放行；「未改代码」需与复审语义同现才放行。或按 "
+                     f"force 字段显式重发：{_force_guide.get('command')}。")
         extra["force"] = _force_guide
-        _hint = (f"同一 (repo, pr, head_sha, round={cur_round or last_round}) 已有 QA "
-                 f"结论（seq={last_seq}），直接复用即可、无需重复回帖；如需合法开启"
-                 f"新一轮复测，请带新轮次键（如 ...-qa-r{next_round}）重发。若本次确为"
-                 f"仅评论/登记类整改且未改代码：在 payload.context 显式声明「评论类整改/"
-                 f"登记类整改」会自动放行；「未改代码」需与复审语义同现才放行。或按 "
-                 f"force 字段显式重发：{_force_guide.get('command')}。")
         _retryable = False
         _queue = False
         _status = "ok"
@@ -1983,6 +2028,8 @@ _A2A_SKIP_RESERVED_KEYS = (
 # 避免两处各写一份 target_scene_id/target_node 而漂移。
 from src.kernel.a2a_handoff_hint import (
     CROSS_PIPELINE_HANDOFF_EXAMPLE as _CROSS_PIPELINE_HANDOFF_EXAMPLE,
+    PIPELINE_HANDOFF_PATH as _PIPELINE_HANDOFF_PATH,
+    build_handoff_endpoint_hint as _build_handoff_endpoint_hint,
 )
 
 # Issue #4922：跨流水线跳过码 → 结构化错误码 / 需补齐的字段。
@@ -2007,6 +2054,11 @@ def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
         "hint": ("请在 payload 同时提供 target_scene_id 与 target_node；"
                  "target_scene_id 为目标流水线 ID，target_node 为目标场景内起始节点"),
         "example": _CROSS_PIPELINE_HANDOFF_EXAMPLE,
+        # Issue #6986：可用端点提示由内核单点构造，mgmt 代理失败信封同字段。
+        # reason 由 _a2a_http_error 的 reason_code（missing_target_scene）占用，
+        # 这里剔除，否则 setdefault 前已存在的 reason 会覆盖顶层原因而漂移。
+        **{k: v for k, v in _build_handoff_endpoint_hint(
+            available_endpoint=_PIPELINE_HANDOFF_PATH).items() if k != "reason"},
     }
 
 
@@ -5541,6 +5593,7 @@ _A2A_DISPATCH_PARAMS = (
     "_CROSS_PIPELINE_HANDOFF_EXAMPLE",
     "_CROSS_PIPELINE_SKIP_CONTRACT",
     "_DEPLOY_TARGET_AGENTS",
+    "_PIPELINE_HANDOFF_PATH",
     "_REJECT_FORWARD_SKIP",
     "_a2a_attach_compensation_notice",
     "_a2a_close_skip_enum",
@@ -5575,6 +5628,7 @@ _A2A_DISPATCH_PARAMS = (
     "_attach_skipped_nodes",
     "_augment_a2a_dispatch_response",
     "_authorize_a2a",
+    "_build_handoff_endpoint_hint",
     "_cancel_superseded_queued_a2a",
     "_collect_node_terminal_states",
     "_compute_skipped_nodes",

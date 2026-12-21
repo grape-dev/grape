@@ -1170,6 +1170,21 @@ def _require_credential(request: Request) -> int:
     return _auth_credential(request)
 
 
+def _credential_max_concurrent(cursor, credential_id) -> int:
+    """凭据的 worker 总并发上限用于回显（0/缺列=不限额，Issue #6734）。
+
+    register/heartbeat/whoami 让 worker 端感知服务端下发的上限；未迁移老库缺列时回退
+    0（不限额），不阻断主链路。
+    """
+    try:
+        cursor.execute(
+            "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?",
+            (int(credential_id or 0),))
+        row = cursor.fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
 
 def _resolve_probe_fresh_window() -> int:
     """解析 register healthy-guard 探活新鲜窗口（秒）。
@@ -1693,6 +1708,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 pass
             registered.append({"id": rid, "name": name,
                                "desired_plugins": _desired_plugins, "engine_uid": _engine_uid})
+        _cred_max = _credential_max_concurrent(c, credential_id)
         db.commit()
     probe_url = ""
     try:
@@ -1707,7 +1723,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 probe_url = _storage.temporary_url(_row[0], expires=int(os.environ.get("RUNTIME_PROBE_URL_TTL", "300")))
     except Exception:
         pass
-    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url}
+    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url,
+             "max_concurrent": _cred_max}
     if instance_conflicts:
         _resp["instance_conflicts"] = instance_conflicts
     return _resp
@@ -2081,6 +2098,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  engine_type=_et_hb)
             except Exception as _at_e:
                 log.warning(f"heartbeat agent_tags derive failed: {_at_e}")
+        _cred_max = _credential_max_concurrent(c, credential_id)
         try:
             c.connection.commit()
         except Exception:
@@ -2146,7 +2164,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             if _c.get("task_id")]
 
     return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
-            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims}
+            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
+            "max_concurrent": _cred_max}
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
@@ -2285,6 +2304,9 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
+            "worker_active": _dec.get("worker_active"),
+            "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
         if _DISPATCH_BLOCK_CACHE_TTL > 0:
             with _DISPATCH_BLOCK_CACHE_LOCK:
@@ -2928,12 +2950,14 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     user_id, account, task_repo_key = row[0] or 0, row[1] or "", row[2] or ""
     env = _collect_server_env(user_id, account)
     _task_runtime_id = 0
+    _task_agent_type = ""
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
+            c.execute("SELECT runtime_id, agent_type FROM agent_tasks WHERE id=?", (task_id,))
             _r = c.fetchone()
             _task_runtime_id = (_r[0] or 0) if _r else 0
+            _task_agent_type = (_r[1] or "") if _r else ""
     except Exception:
         pass
     # Issue #1858：worker 执行前重拉任务 env 时，按任务 runtime 下发三面基址，
@@ -2981,6 +3005,18 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _ee_env = {}
     except Exception as _ee_err:  # noqa: BLE001 - 合并不成不影响既有 env 组装
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
+    # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
+    _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
+    if _scene_6913 and _task_runtime_id:
+        try:
+            from src.domains.runtime.engine.plugin_state import reconcile_declared_plugins
+            reconcile_declared_plugins(
+                [_task_runtime_id], _scene_6913, repo_key=task_repo_key,
+                agent_type=_task_agent_type, user_id=str(user_id or 0))
+        except Exception as _plg_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断任务执行
+            log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
 
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
     # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
@@ -4372,7 +4408,14 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         # 归属校验已对任务不存在抛 404；此处仅覆盖校验后瞬态删除的竞态，同形收口。
         raise HTTPException(status_code=404, detail="not found")
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
-    _env_extra = redact_env_extra(task.get("env_extra") or {})
+    _raw_env = task.get("env_extra") or {}
+    _env_extra = redact_env_extra(_raw_env)
+    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
+    from src.domains.runtime.pipeline.dispatch_env_declaration import (
+        parse_dispatch_env_audit,
+    )
+    _dispatch_audit = parse_dispatch_env_audit(_raw_env)
     from src.kernel.pr_scope import pr_number_from_env_extra
     _pr_cwd = pr_number_from_env_extra(task.get("env_extra"))
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
@@ -4387,6 +4430,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         "prompt": task.get("prompt") or "",
         "env_extra": _env_extra,
         "env_extra_error": task.get("env_extra_error") or "",
+        "dispatch_env_missing": _dispatch_audit.get("missing") or [],
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
         "issue_id": task.get("issue_id") or "",
@@ -5816,6 +5860,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
             "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
+        _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
@@ -5834,6 +5879,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "platform": platform,
         "scope": cred.scope,
         "credential_uid": _cred_uid,
+        "max_concurrent": _cred_max,
     }
 
 
@@ -7208,3 +7254,9 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"runtime_id={body.runtime_id or '-'} consecutive={body.consecutive} "
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
+
+# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
+from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
+
+router.include_router(_pr_review_anchor_routes.router)

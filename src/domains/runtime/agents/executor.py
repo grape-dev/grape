@@ -1024,6 +1024,11 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     if _guard_path:
         _task_env_file = _guard_path
 
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
+    _log_task_env_keys(env, label=label,
+                       backend_name=(getattr(backend, "name", "") or ""))
+
     # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
     # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
@@ -1566,6 +1571,50 @@ def _grade_contract_vars(env: dict, scope, not_applicable,
     return missing, skipped
 
 
+def _resolve_event_type(event_type: str, env: dict, event_seq: int = 0) -> str:
+    """Issue #6851：任务真实事件类型的统一取值口径（入参 → env 快照 → events 行）。
+
+    派发快照（env_extra）已是同源真值来源，worker 传参为空时不得把它一并抹成空串；
+    两者皆空再按 ``event_seq`` 回查 events 行，覆盖「任务行 event_type 为空」的遗留任务。
+    仍取不到返回空串，交由契约告警暴露，绝不臆造其它事件类型。
+
+    与派发侧 ``event_pipeline.resolve_dispatch_event_type`` 的分叉：本函数运行在已建好
+    任务之后，只认入参/快照/events 行这些可核对来源，不做 chat 内在来源兜底——此刻
+    丢失的 event_type 也可能是非 chat 任务（快照未持久化），据 agent_type 臆造 chat 会把
+    「派发丢值」伪装成正常；chat 的真实来源由派发侧在建任务时按内在来源写入快照。
+    """
+    _et = str(event_type or "").strip()
+    if not _et:
+        _et = str((env or {}).get("DEVOPS_EVENT_TYPE") or "").strip()
+    if not _et and event_seq:
+        try:
+            from src.domains.runtime.event_store import event_type_for_seq
+            _et = str(event_type_for_seq(event_seq) or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 查询失败只降级，不阻断任务
+            log.debug(f"event_type resolve skipped (seq={event_seq}): "
+                      f"{type(exc).__name__}: {exc}")
+    return _et
+
+
+def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> None:
+    """Issue #6851：任务启动日志记录注入的 env 键集合，供 agent/运维核对派发口径。
+
+    只列键名，敏感键也只留名字、绝不打印值；不阻断执行。缺失契约变量的诊断由
+    ``_apply_runtime_env_contract`` 的告警行负责，本函数只提供可对账的键清单。
+    """
+    if not env:
+        return
+    try:
+        from src.domains.runtime.engine.task_env_file import is_sensitive_name
+        keys = sorted(str(k) for k in env.keys())
+        sensitive = [k for k in keys if is_sensitive_name(k)]
+        plain = [k for k in keys if k not in sensitive]
+        log.info(f"{label}task env keys (backend={backend_name or '-'}): "
+                 f"plain={','.join(plain) or '-'} sensitive={','.join(sensitive) or '-'}")
+    except Exception as exc:  # noqa: BLE001 - 诊断日志失败不阻断执行
+        log.debug(f"{label}task env keys log skipped: {type(exc).__name__}: {exc}")
+
+
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
                                 backend_name: str = "", event_seq: int = 0) -> dict:
@@ -1590,6 +1639,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / GRAPE_WORK_BRANCH）缺失仍打
     WARNING，文案带 seq / task_id / issue / backend 便于定位。
     """
+    # Issue #6851：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
+    # 解析结果回写 env，保证 direct 与 worker 两条路径同源同口径。
+    event_type = _resolve_event_type(event_type, env, event_seq)
     if event_type:
         env["DEVOPS_EVENT_TYPE"] = event_type
     if not (env.get("ACCOUNT") or "").strip():
@@ -1669,6 +1721,15 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
     # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
     _agent_type = _runtime_agent_type(label)
+    # Issue #6890：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
+    if _agent_type.strip().lower() == "qa":
+        try:
+            from src.domains.runtime.pipeline.dispatch_env_declaration import (
+                validate_task_interpreter,
+            )
+            validate_task_interpreter(env, agent_type="qa")
+        except Exception as exc:  # noqa: BLE001 - interpreter check must not block execution
+            log.warning(f"{label}runtime env contract: GRAPE_PYTHON validation failed: {exc}")
     _is_chat_context = ((event_type or "").strip().lower() == "chat"
                         or _agent_type == "chat"
                         or _runtime_label_kind(label) == "chat")
@@ -1691,6 +1752,15 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                    f"issue_id={_alert_issue_id or '-'} repo={_alert_repo or '-'} "
                    f"backend={backend_name or '-'} agent_type={_agent_type} "
                    f"event_type={_alert_event_type or '-'}")
+    # Issue #6851：DEVOPS_EVENT_TYPE 是运行侧入口分档的唯一权威来源，缺值不再静默——
+    # 单独打一条稳定可检索的告警（marker=DEVOPS_EVENT_TYPE_MISSING + 任务/事件定位），
+    # 便于按 marker 聚合「哪条派发链路丢了事件类型」。该变量的缺失计数由下方
+    # _record_contract_missing 按 _missing 统一上报，此处不得再单独计数——否则
+    # grape_runtime_env_contract_missing_total{var="DEVOPS_EVENT_TYPE"} 每次 +2。
+    _event_type_missing = not (env.get("DEVOPS_EVENT_TYPE") or "").strip()
+    if _event_type_missing:
+        log.warning(f"{label}DEVOPS_EVENT_TYPE_MISSING: task continues with empty event "
+                    f"type, entry inference degraded ({_alert_dims})")
     if _skipped:
         # Issue #5030：不适用变量只留 debug（不参与 WARNING / 缺失计数）；
         # F1：另记独立结构化计数，保证「不适用」与「真缺失」在监控上可区分。
@@ -1698,8 +1768,14 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                   f"({_alert_dims})")
         _record_contract_not_applicable(_skipped, backend_name, label)
     if _missing:
-        log.warning(f"{label}runtime env contract missing: missing={','.join(_missing)} "
-                    f"({_alert_dims}); task continues with degraded env")
+        # DEVOPS_EVENT_TYPE 缺失已由上面的 marker 行告警，通用缺失行不再重复列出，
+        # 避免同一缺值打两条同义 WARNING；指标与连续全缺判定仍用完整 _missing。
+        _listed_missing = ([n for n in _missing if n != "DEVOPS_EVENT_TYPE"]
+                           if _event_type_missing else _missing)
+        if _listed_missing:
+            log.warning(f"{label}runtime env contract missing: "
+                        f"missing={','.join(_listed_missing)} "
+                        f"({_alert_dims}); task continues with degraded env")
         # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
         # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
         # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
@@ -2214,6 +2290,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _auth_state["auth_file"] = _auth_file
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
+
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
+    _log_task_env_keys(env, label=label,
+                       backend_name=(getattr(backend, "name", "") or ""))
 
     # Issue #6562：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,

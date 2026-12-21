@@ -168,6 +168,9 @@ def _handlers() -> dict:
                 int(p["task_id"]), p.get("last_run_at", ""), p.get("next_run_at", ""))
             out["autopilot_engine_ids_set"] = lambda p: mg.set_autopilot_engine_ids(
                 int(p["task_id"]), p.get("engine_runtime_ids", ""))
+            out["grape_context_webhook_enqueue"] = lambda p: mg.grape_context_webhook_enqueue(
+                p["repo_key"], p.get("provider", ""), p.get("event_header", ""),
+                p["delivery_id"], p.get("payload_json", "{}"))
     except Exception:  # noqa: BLE001
         pass
     # P3-5g：mgmt / insight 进程写 runtime 基表（会话、任务、trace 回填）

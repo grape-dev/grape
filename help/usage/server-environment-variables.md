@@ -130,6 +130,10 @@
 | `KNOWLEDGE_CACHE_MAX` | 知识库缓存条目上限 | `1000` | `api/knowledge.py` |
 | `KNOWLEDGE_MAX_CONTENT_BYTES` | 知识正文大小上限（默认 100KB） | `102400` | `api/routes/knowledge.py` |
 | `GRAPE_LINKED_REPOS` | 关联仓库信任域配置 | 空 | `prompt_builder.py` |
+| `GRAPE_ISSUE_TARGET_ALLOWED_ORGS` | Issue 正文声明目标仓的信任白名单（逗号分隔 `owner` 或 `provider:owner`，`*` 为显式全量风险）；超出「同平台同 org」的声明须在此登记才并入换券授权面 | 读 `runtime-config.json` `issue_target.allowed_orgs`，缺省空（预置信任须显式配置，示例文件含参考值） | `target_repo_dispatch.py`、`kernel/config.py` |
+| `GRAPE_ISSUE_TARGET_CACHE_S` | Issue 正文读取成功缓存 TTL（秒） | `300` | `target_repo_dispatch.py` |
+| `GRAPE_ISSUE_TARGET_FAIL_CACHE_S` | Issue 正文读取失败负缓存 TTL（秒），窗口内换券热路径不再同步重读 | `60` | `target_repo_dispatch.py` |
+| `GRAPE_ISSUE_TARGET_AUTH_TIMEOUT_S` | 换券（认证热路径）正文读取超时（秒） | `5` | `target_repo_dispatch.py` |
 
 ## 九、AI 模型 / VLM / 云凭据（服务端）
 

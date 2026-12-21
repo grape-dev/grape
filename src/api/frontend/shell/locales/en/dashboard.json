@@ -385,6 +385,7 @@
   "engine_blocked_capacity": "Not dispatchable (capacity/concurrency)",
   "engine_block_detail_concurrency": "Concurrency {active}/{max}",
   "engine_block_detail_capacity": "Capacity {active}/{max}",
+  "engine_block_detail_worker": "Worker concurrency {active}/{max}",
   "engine_block_detail_heartbeat": "Heartbeat {age}s / timeout {timeout}s",
   "engine_block_detail_low_score": "Health {score} / threshold {threshold}",
   "engine_block_detail_consecutive": "Consecutive failures {count} / threshold {threshold}",

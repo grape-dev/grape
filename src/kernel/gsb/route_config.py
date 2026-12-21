@@ -324,7 +324,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "delete_event_action_filter", "update_skill_content", "update_skill_obs",
         "insert_skill", "create_skill_row", "delete_skill_row", "delete_skill_by_id",
         "adjust_skill_like_count", "insert_runtime_credential",
-        "rename_runtime_credential", "set_runtime_credential_scope",
+        "rename_runtime_credential", "set_runtime_credential_max_concurrent",
+        "set_runtime_credential_scope",
         "delete_runtime_credential", "upsert_repo_credential", "clear_repo_credential",
         "ensure_device_credential", "touch_credential_metrics",
         # 本机指标上报任意拓扑版（api/server_tasks.py insight 进程 15s 心跳）

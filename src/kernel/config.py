@@ -631,6 +631,11 @@ _WL_CACHE_TTL = 60.0  # 60s TTL—meta 配置变更频率极低
 RUNTIME_CONFIG_PATH = os.path.join(CONFIG_DIR, "runtime-config.json")
 
 _DEFAULT_TASK_TIMEOUT = 3600
+# Issue 正文声明目标仓的默认白名单。[MR !4348 CS8-08 整改] 默认置空：换券授权的
+# 信任边界不得由源码字面量隐式预置（改 org 需发版、未配置部署默认信任该 org）。
+# 预置信任走部署配置：GRAPE_ISSUE_TARGET_ALLOWED_ORGS（env）或 runtime-config.json
+# issue_target.allowed_orgs（示例文件已含预置值）；同平台同 org 仍是默认信任边界。
+_DEFAULT_ISSUE_TARGET_ALLOWED_ORGS: tuple = ()
 _DEFAULT_DEVSTAGE = {
     "template_id": "4ef59a2b4d3d4909aacd80f6007c00b2",
     "flavor_id": "23ebdfe3b2d34cc4b34a1aaf03d27c54",
@@ -701,6 +706,26 @@ def _first_nonempty(*vals) -> str:
         if v is not None and str(v).strip():
             return str(v).strip()
     return ""
+
+
+def get_issue_target_allowed_orgs() -> tuple:
+    """Issue 正文声明目标仓的信任白名单（provider:owner 或裸 owner 条目）。
+
+    正文是外部可控输入，正文声明的目标内容仓仅在「与宿主仓同平台同 org」或落在
+    本白名单内才并入换券授权面（Issue #6853 安全边界）。优先级：env
+    ``GRAPE_ISSUE_TARGET_ALLOWED_ORGS``（逗号分隔，``*`` 表示显式接受全量风险）>
+    runtime-config.json ``issue_target.allowed_orgs`` > 默认空（CS8-08 整改：源码不预置信任 org）。
+    """
+    raw = os.environ.get("GRAPE_ISSUE_TARGET_ALLOWED_ORGS", "").strip()
+    if raw:
+        return tuple(part.strip() for part in raw.split(",") if part.strip())
+    _meta, cfg = _rt_cfg_sources()
+    items = (cfg.get("issue_target") or {}).get("allowed_orgs")
+    if isinstance(items, str) and items.strip():
+        return tuple(part.strip() for part in items.split(",") if part.strip())
+    if isinstance(items, list):
+        return tuple(str(x).strip() for x in items if str(x).strip())
+    return _DEFAULT_ISSUE_TARGET_ALLOWED_ORGS
 
 
 def get_runtime_task_timeout() -> int:

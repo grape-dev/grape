@@ -974,6 +974,9 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 ext["GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"] = fields["delivery_sha_resolved_at"]
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
+                # Issue #6873：派发卡片显式携带 PR head ref；与 GRAPE_REVIEW_HEAD_REF
+                # 同口径无条件覆盖，避免事件旧值在权威 delivery_ref 刷新后残留。
+                ext["GRAPE_PR_HEAD_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
         # Issue #5514/#6609：目标 base sha 快照进任务 env，下游 non_ff/conflict 以它为准。
         # Issue #6609：unresolved 刷新命中时必须覆盖旧 env 值，不得沿用陈旧快照。
@@ -1454,32 +1457,52 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             if isinstance(_rd, dict) and _rd.get("fold"):
                 _rd_head = str(_rd.get("reviewed_head_sha") or "")
                 _rd_covered = int(_rd.get("covered_by_seq") or 0)
+                # Issue #6859：锚点来源可为平台表（事件链缺失时补位）或事件侧 completed 记录。
+                _rd_source = str(_rd.get("anchor_source") or "reviewed_event")
                 try:
                     from src.api.event_store import update_event_complete
                     update_event_complete(
                         int(seq), "cancelled", exit_code=0,
                         result=(f"{REASON_DEDUP_BY_REVIEWED_HEAD}: anchor={_rd_anchor[:12]} "
                                 f"covered_by_seq={_rd_covered} "
-                                f"reviewed_head={_rd_head[:12]}"))
+                                f"reviewed_head={_rd_head[:12]} "
+                                f"anchor_source={_rd_source}"))
                 except Exception as _rd_ue:
                     log.warning(f"A2A #6675: mark folded event cancelled failed "
                                 f"seq={seq}: {_rd_ue}")
                 log.info(f"A2A #6675: reviewed-head dedupe folded seq={seq} "
                          f"pr=#{_rd_pr} anchor={_rd_anchor[:12]} "
                          f"reviewed_head={_rd_head[:12] or '-'} "
-                         f"covered_by_seq={_rd_covered}")
-                return {
+                         f"covered_by_seq={_rd_covered} source={_rd_source}")
+                _rd_anchor_only = _rd_covered <= 0
+                _rd_result = {
                     "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
                     "skipped": REASON_DEDUP_BY_REVIEWED_HEAD,
                     "reason": f"{REASON_DEDUP_BY_REVIEWED_HEAD}:{_rd_covered}",
                     "dedup_by_reviewed_head": True,
                     "reviewed_head_sha": _rd_head,
+                    "anchor_source": _rd_source,
                     "covered_by_seq": _rd_covered,
+                    "reuse_event_seq": _rd_covered,
+                    "reuse_conclusion": not _rd_anchor_only,
                     "handoff_result": "rejected",
-                    "message": ("the PR head was already reviewed by a completed "
-                                "qa event (reviewed_head_sha covers this anchor); "
-                                "dispatch folded without a second review"),
                 }
+                if _rd_anchor_only:
+                    _rd_result.update(
+                        dedupe_kind="platform_anchor",
+                        action="dedupe_by_platform_anchor",
+                        message=("the PR head is already recorded in the review "
+                                 f"anchor (source={_rd_source}); dispatch folded "
+                                 "without a second review. No completed QA event "
+                                 "conclusion is reused."))
+                else:
+                    _rd_result.update(
+                        dedupe_kind="reviewed_event",
+                        action="reuse_existing_qa_conclusion",
+                        message=("the PR head was already reviewed by a completed "
+                                 "qa event (reviewed_head_sha covers this anchor); "
+                                 "dispatch folded without a second review"))
+                return _rd_result
     # Issue #6407：出站派发准入。人工处置（force/reissue）不占窗口；排队补派
     # （admit=True）重新过准入，未获准入者原地回 queued 延后，不整批绕过窗口上限。
     if admit and not force and not _manual_replay:

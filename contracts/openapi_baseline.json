@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 484,
-  "min_endpoint_count": 435,
+  "endpoint_count": 495,
+  "min_endpoint_count": 445,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "登记分支新增用户面端点 repos_vcs_role / orgs_transfer_owner；恢复 engines_meta 鉴权",
-  "source_commit": "c5c06ebecd"
+  "change_reason": "合并 origin/dev 后重定基：含新增端点与权限灰度整改",
+  "source_commit": "f9965885f6"
 }

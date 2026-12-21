@@ -173,7 +173,7 @@ def _load_task_read_anchors(task_id: str):
         return task
 
 
-def _is_platform_admin(user: dict) -> bool:
+def is_platform_admin(user: dict) -> bool:
     return (str(user.get("token_type") or "") == "admin"
             or bool(user.get("is_platform_admin")))
 
@@ -226,7 +226,7 @@ def load_user_visibility(user: dict) -> dict:
     """
     user = user or {}
     vis = {
-        "admin": _is_platform_admin(user),
+        "admin": is_platform_admin(user),
         "user_id": str(user.get("id") or "").strip(),
         "username": str(user.get("username") or "").strip(),
         "credential_ids": set(),

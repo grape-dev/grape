@@ -1354,17 +1354,28 @@ def _enqueue_explicit_pool_reachability_gate(c, *, task_id: str, engine_ids: lis
 
 
 def _engine_has_free_slot(c, eid, *, fail_open: bool = True) -> bool:
-    """引擎是否仍有并发空槽（与 claim_by_tag 同一把 ``_real_active_count`` 尺子）。
+    """引擎是否仍可接取：引擎空槽 **且** 所属 worker（凭据）未饱和。
+
+    引擎维度复用 ``_real_active_count``；worker 维度复用
+    ``worker_capacity.worker_verdict``（与 claim_by_tag / 派发判定同尺子）——引擎
+    仍有空槽但同凭据下合计已达上限时，该引擎实际接不了活，归因必须据此判满载，否则
+    会把 worker 饱和误归 ``unclaimed``。
 
     ``fail_open`` 决定容量事实读取异常时的取向：归因侧默认 True（单次读失败不得把可
     认领引擎提前判满载）；优先级闸传 False（读不到容量不得据此压制低优引擎）。
     Lock contract：调用方已持有 db_lock。
     """
     try:
-        c.execute("SELECT max_concurrent FROM agent_runtimes WHERE id=?", (int(eid),))
+        c.execute("SELECT max_concurrent, credential_id FROM agent_runtimes WHERE id=?",
+                  (int(eid),))
         _r = c.fetchone()
-        if _r and _r[0] and _real_active_count(c, int(eid)) >= _r[0]:
-            return False
+        if _r:
+            _mc, _cid = _r[0], (_r[1] or 0)
+            if _mc and _real_active_count(c, int(eid)) >= _mc:
+                return False
+            _w = _worker_verdict(c, int(_cid))
+            if _w and _w.get("blocked"):
+                return False
         return True
     except Exception as e:  # noqa: BLE001 - 容量读失败按 fail_open 取向，留痕可排障
         log.warning(f"engine_has_free_slot: capacity read failed eid={eid} "
@@ -1373,12 +1384,12 @@ def _engine_has_free_slot(c, eid, *, fail_open: bool = True) -> bool:
 
 
 def _engines_free_slot_map(c, engine_ids) -> dict:
-    """批量取一轮扫描所需的容量事实：``{eid: 是否有空槽}``。
+    """批量取一轮扫描所需的容量事实：``{eid: 是否可接取}``。
 
-    与 ``_engine_has_free_slot`` 同一把尺子（``agent_runtimes.max_concurrent`` vs
-    ``_real_active_count`` 的 ``_SLOT_OCCUPYING_STATUSES``），但用两条 ``IN`` + 聚合
-    查询覆盖全部候选引擎，调用方按轮缓存结果，避免「任务数 × 引擎数」次 SQL 扇出。
-    读失败返回 ``{}``，调用方按 fail-open 取向处理而不是断言满载。
+    与 ``_engine_has_free_slot`` 同一判定（引擎 ``max_concurrent`` vs
+    ``_real_active_count``，且所属凭据 worker 未饱和），用聚合查询覆盖全部候选引擎，
+    调用方按轮缓存结果，避免「任务数 × 引擎数」次 SQL 扇出。读失败返回 ``{}``，调用方
+    按 fail-open 取向处理而不是断言满载。
     Lock contract：调用方已持有 db_lock。
     """
     ids: list[int] = []
@@ -1391,22 +1402,37 @@ def _engines_free_slot_map(c, engine_ids) -> dict:
             ids.append(v)
     if not ids:
         return {}
+    from src.domains.runtime.engine.worker_capacity import worker_verdicts as _wvs
     ph = ",".join("?" for _ in ids)
     _slot_ph = ",".join("?" for _ in _SLOT_OCCUPYING_STATUSES)
     try:
-        c.execute(f"SELECT id, max_concurrent FROM agent_runtimes WHERE id IN ({ph})",
-                  tuple(ids))
-        _cfg = {int(r[0]): r[1] for r in c.fetchall()}
+        c.execute(
+            f"SELECT id, max_concurrent, credential_id FROM agent_runtimes WHERE id IN ({ph})",
+            tuple(ids))
+        _cfg = {int(r[0]): (r[1], int(r[2] or 0)) for r in c.fetchall()}
         c.execute(
             "SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE runtime_id IN ("
             f"{ph}) AND status IN ({_slot_ph}) "
             "GROUP BY runtime_id", tuple(ids) + _SLOT_OCCUPYING_STATUSES)
         _active = {int(r[0]): int(r[1] or 0) for r in c.fetchall()}
+        _worker = _wvs(c, [cid for _mc, cid in _cfg.values()])
     except Exception as e:  # noqa: BLE001 - 读失败交调用方 fail-open
         log.warning(f"engines_free_slot_map: capacity batch read failed ids={ids}: {e}")
         return {}
-    return {eid: not (_cfg.get(eid) and _active.get(eid, 0) >= _cfg[eid])
-            for eid in ids}
+
+    def _free(eid: int) -> bool:
+        cfg = _cfg.get(eid)
+        if not cfg:
+            return True
+        mc, cid = cfg
+        if mc and _active.get(eid, 0) >= mc:
+            return False
+        w = _worker.get(cid)
+        if w and w.get("blocked"):
+            return False
+        return True
+
+    return {eid: _free(eid) for eid in ids}
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
@@ -2011,9 +2037,13 @@ from src.kernel.task_states import (  # noqa: E402
 TASK_TERMINAL_STATUSES = TERMINAL_TASK_STATUSES
 TASK_ACTIVE_STATUSES = ACTIVE_TASK_STATUSES
 TASK_PENDING_SELF_REPORT = "pending_self_report"
-# 占用并发槽的任务状态：queued 尚未占槽。空槽判定（_real_active_count /
-# _engines_free_slot_map）与面板在飞计数消费 kernel 的同一定义，避免 SQL 漂移。
-_SLOT_OCCUPYING_STATUSES = SLOT_OCCUPYING_TASK_STATUSES
+# 占用并发槽的任务状态：queued 尚未占槽，故不等于 ACTIVE_TASK_STATUSES。
+# 空槽判定（_real_active_count / _engines_free_slot_map）与派发判定共用本集合
+# （唯一真源在 worker_capacity，避免认领链与观测面 SQL 漂移）。
+from src.domains.runtime.engine.worker_capacity import (  # noqa: E402
+    SLOT_OCCUPYING_STATUSES as _SLOT_OCCUPYING_STATUSES,
+    worker_verdict as _worker_verdict,
+)
 TASK_TIMEOUT_FAILED = "timeout_failed"
 # Issue #4412：阻塞类错误终态（401/403/缺配置）——与慢/排队区分，修复后人工重试。
 TASK_BLOCKED = "blocked"
@@ -4397,6 +4427,13 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     Issue #3927（审查 R5）：claim 的锁口径归因——`lock_owner("claim")` 使
     db_lock 的慢等待/持有指标可按 claim 与 complete/update_task_status 区分，
     灰度前据此确认 17–50s 排队命中的是哪把锁/哪个 owner。
+
+    Issue #6734（双重校验）：本入口对引擎维度的容量不设服务端闸——直接 claim 是
+    worker 主动按 runtime_id 取活，worker 自身按 `agent_runtimes.max_concurrent` 只领
+    到自己槽位内的任务（领多丢弃由上方 stale-dispatched 回收兜底）；定向/绑定任务由
+    派发侧 engine_select 选引擎时已按空槽过滤。跨引擎的 worker（凭据）维度无法由单个
+    worker 自控，故本入口在此补 `_worker_saturated` 闸；claim_by_tag 则由引擎闸 + worker
+    闸共同构成双重校验。
     """
     from src.kernel.lock_instrument import lock_owner
     with lock_owner("claim"), db_lock:
@@ -4553,6 +4590,24 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             # 放在兜底回收之后：容量满不应减少陈旧 dispatched 任务的回收机会。
             if _claim_capacity_gate(c, runtime_id):
                 # 本段之前可能已有兜底回收写入 → 显式提交（与既有「无候选」分支同口径）
+                _rt_db.commit()
+                return None
+            # Issue #6734：worker（凭据）级总并发闸。同凭据下全部引擎合计到上限即
+            # 本轮不认领，任务留队列；credential_id=0/未配置上限 → 不生效。
+            # [MR !4348 CS3-01 整改] 读取失败不再静默置 0（fail-open 会让 #6734 要防的
+            # 超卖直接绕闸）：与 worker_verdict「计数不可读即判满载」同取向——
+            # 拒绝本轮认领、任务留队列，留 warning 可检索。
+            try:
+                c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?",
+                          (runtime_id,))
+                _wcred = c.fetchone()
+                _wcid = int(_wcred[0] or 0) if _wcred else 0
+            except Exception as _e_cid:
+                log.warning(f"claim: credential_id read failed runtime={runtime_id}, "
+                            f"worker concurrency gate fail-closed: {_e_cid}")
+                _rt_db.commit()
+                return None
+            if _wcid and _worker_saturated(c, _wcid):
                 _rt_db.commit()
                 return None
             # Issue #5400：容量预检停放未到期的任务不参与 FIFO 认领（退避不占认领线程）。
@@ -5857,6 +5912,10 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             _active_before = _real_active_count(c, runtime_id)
             if _max_concurrent and _active_before >= int(_max_concurrent):
                 return None  # 引擎已满载（真实 active >= max_concurrent）
+            # Issue #6734：worker（凭据）级总并发闸。引擎还有空槽，但同凭据下全部
+            # 引擎合计已到 worker 上限 → 本轮不认领（worker_saturated），任务留队列。
+            if _worker_saturated(c, _cred_id):
+                return None
 
             # Issue #4814：provider 容量闸（云沙箱引擎，与 claim() 同口径）。容量满 →
             # 本轮不认领，任务停留 queued 且 runtime_id 保持 0，由池内其它引擎认领；
@@ -6170,6 +6229,17 @@ def _real_active_count(cursor, runtime_id: int) -> int:
         (runtime_id,) + _SLOT_OCCUPYING_STATUSES)
     r = cursor.fetchone()
     return r[0] if r else 0
+
+
+def _worker_saturated(cursor, credential_id: int) -> bool:
+    """worker（凭据）总并发是否已达上限（认领链闸门，Issue #6734）。
+
+    规则唯一真源在 ``worker_capacity.worker_verdict``（与派发判定同尺子）：
+    0/空=不限额；>=1 时按该凭据下全部引擎 active 合计判定。缺列/行缺失→放行，
+    上限已配置但计数不可读→按满载拒绝。Lock contract：调用方已持有 db_lock。
+    """
+    _v = _worker_verdict(cursor, credential_id)
+    return bool(_v and _v.get("blocked"))
 
 
 def refresh_busy_snapshot(runtime_id: int, cursor=None):

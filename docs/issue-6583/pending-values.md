@@ -169,3 +169,55 @@
 3. 影响面——该数值控制的运行时行为窗口
 4. 回退路径——env 覆盖变量名
 5. 定案证据——<undecided: 需要什么实测来收敛>
+
+## MR !4348 R1 B2 新增数值（架构复审 Critical）——R2 已定案（引用替换 <undecided>）
+
+定案方法（MR !4337 先例同款：库默认值 + 仓内同类值众数，引用可查证）：
+- httpx 库默认：0.28.1 `Client().timeout` 全档（connect/read/write/pool）5s
+  （官方文档 https://www.python-httpx.org/advanced/timeouts/；本机实测四档均 5.0）。
+- 仓内众数（grep 排除本批两个文件与测试，2026-12-21）：timeout=30 共 53 处、
+  TTL=300 共 31 处、TTL=60 共 36 处、connect=5 先例 3 处。
+
+- `_UPSTREAM_TIMEOUT = 30`（`src/api/pipeline_handoff_proxy.py`，mgmt→event handoff
+  代理读超时，env `GRAPE_HANDOFF_UPSTREAM_TIMEOUT_S` 可覆盖）：
+  仓内 30s 上游 HTTP 读超时众数（53 处：`vcs/api_client.py`
+  CREATE_ISSUE_HTTP_TIMEOUT=30 / get_issue timeout=30.0、`event_pipeline.py`
+  `_vcs_get_issue` timeout=30.0、`card_contract.py` _TIMEOUT_MAX=30.0 等）；
+  handoff 上游同属「上游 API 单请求」档位，同档取同值，高于 httpx 库默认 5s。
+  env 保留为线上 P95 实测后的收敛出口（不改代码）。
+
+- `_CONNECT_TIMEOUT = 5`（`src/api/pipeline_handoff_proxy.py`，代理连接建立超时，env
+  `GRAPE_HANDOFF_CONNECT_TIMEOUT_S` 可覆盖）：
+  与 httpx 库默认 connect 超时一致（0.28.1 默认全档 5s，官方文档
+  https://www.python-httpx.org/advanced/timeouts/）；仓内 connect=5 同值先例：
+  `kernel/gsb/client.py` `httpx.Timeout(10.0, connect=5.0)`、
+  `im/feishu_async.py` aiohttp `ClientTimeout(total=15, connect=5)` ×2 处。
+
+- `_ISSUE_BODY_CACHE` TTL `300`（`src/domains/runtime/engine/target_repo_dispatch.py`，
+  Issue 正文目标仓解析缓存，env `GRAPE_ISSUE_TARGET_CACHE_S` 可覆盖）：
+  仓内正缓存 TTL 300s 众数（31 处：`issues_center.py` _ATTRIBUTION_POS_TTL_SEC=300.0、
+  `vcs/api_client.py` _REF_404_TTL_MAX=300、`im/channel_health.py`
+  LAST_OK_REFRESH_SECONDS=300.0 等）；「60s 负缓存 + 300s 正缓存」短负长正配对在
+  issues_center.py 与 vcs/api_client.py（_REF_404_TTL 夹取 [60,300]）已有两处
+  同型先例，本缓存同构沿用同配对。
+
+- `_ISSUE_BODY_FAIL_CACHE` TTL `60`（同文件，失败负缓存，env
+  `GRAPE_ISSUE_TARGET_FAIL_CACHE_S` 可覆盖）：
+  仓内负缓存 TTL 60s 众数（36 处），最直接同型先例 `vcs/api_client.py` 上游 404
+  负缓存 _REF_404_TTL_DEFAULT=60（夹取 [60,300]，语义一致：TTL 内不再打上游、
+  窗口后自动重探）；另 `issues_center.py` _ATTRIBUTION_NEG_TTL_SEC=60.0、
+  `_OPEN_TITLE_TTL_SECONDS`=60 同值。
+
+- `_issue_body_auth_timeout()` 默认 `5`（同文件，换券热路径正文读超时，env
+  `GRAPE_ISSUE_TARGET_AUTH_TIMEOUT_S` 可覆盖）：
+  与 httpx 库默认读超时一致（0.28.1 默认全档 5s，
+  https://www.python-httpx.org/advanced/timeouts/；本机实测 5.0）——即「不显式
+  设超时时的库默认行为」，热路径显式钉住库默认值而非继承派发档 30s。
+
+- `resolve_dispatch_context` / `_declared_target` 默认参数 `issue_fetch_timeout=30`
+  → `_ISSUE_FETCH_TIMEOUT`（同文件，派发路径正文读兜底超时，env
+  `GRAPE_ISSUE_FETCH_TIMEOUT_S` 可覆盖）：
+  仓内 issue 读超时 30s 众数（53 处），最直接同型先例为本仓既有 issue 读链路：
+  `vcs/api_client.py` get_issue timeout=30.0、CREATE_ISSUE_HTTP_TIMEOUT=30、
+  `event_pipeline.py` `_vcs_get_issue` timeout=30.0——同为「派发路径读 Issue 正文」
+  场景，同档取同值。env 保留为线上 P95 实测后的收敛出口（不改代码）。

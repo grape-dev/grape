@@ -9033,8 +9033,8 @@ def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str =
 
     与 inspector 的 ``align_worktree_to_delivery`` 不同：coding 需要在工位分支上
     继续提交/推送，因此用 ``reset --hard <sha>`` 同步**当前本地分支**（不 detach）；
-    本地分支名仍保持 PR 维度派生名 ``feat/issue-N-pr-P``（#3375），不与 Issue 维度
-    分支争抢。平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
+    本地分支名由物化层对齐到 PR head ref（Issue #6873），使推送直接写回 PR head。
+    平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
 
     Issue #2041 回归：干净工位但本地 HEAD 含 PR head 之外的未推送提交（非快进）时，
     ``reset --hard`` 会静默丢提交。重置前先走 ``archive_worktree_before_reset`` 保全
@@ -10688,8 +10688,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     elif _branch_delivered is not None and isinstance(delivery_info, dict):
         delivery_info["branch_delivered"] = True
     # Issue #5241：PR 优化场景（场景 B）承接到作者类（coding）时，worktree 预置的检出
-    # 内容必须对齐 PR head——独立 `feat/issue-N-pr-P` 分支基于 PR head tip 创建并
-    # tracking `origin/<PR head ref>`。PR head 无法解析/拉取时**显式告警降级**到基线，
+    # 内容必须对齐 PR head——本地分支基于 PR head tip 创建并 tracking
+    # `origin/<PR head ref>`。PR head 无法解析/拉取时**显式告警降级**到基线，
     # 不静默回退 origin/main（避免再次「读旧内容」）。非 PR（issue）工作流 pr_number
     # 为空，检出基准维持原行为不变。
     _pr_head_ref = (delivery_ref or "").strip()
@@ -10710,6 +10710,11 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
         if not _pr_head_sha:
             _pr_head_available = False
             _pr_head_reason = _pr_head_reason or "pr_head_unresolved"
+    # 分支 ref 归一成短名（去掉 `refs/heads/`）：工位分支名、tracking
+    # `origin/<ref>` 与 marker 共用同一形态，带前缀输入不再让 tracking 落空。
+    _pr_head_ref = _pr_head_ref.strip()
+    if _pr_head_ref.startswith("refs/heads/"):
+        _pr_head_ref = _pr_head_ref[len("refs/heads/"):].strip()
     # Issue #5241：PR head 提交对象拉取（远端 fetch + 本地对象/ref 写）是锁外重活，
     # 移出 `_repo_lock` 临界区；进锁后再用本地 `cat-file` 复核对象仍可用，不可用则按
     # 既有降级路径处理，不静默用 origin/main 冒充 PR head。
@@ -10742,6 +10747,20 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 log.info(f"issue5241: pr head checkout mode issue={issue_num} "
                          f"pr=#{pr_number} sha={_pr_head_sha[:12]} "
                          f"ref={_pr_head_ref or '-'} agent={agent_type}")
+            # Issue #6873：PR 优化工位的本地分支名必须等于被审 PR head ref（去掉
+            # `feat/issue-N-pr-P` 派生后缀），这样 `git push` 才会写回 PR head 而不是
+            # 在远端新建游离分支。会话隔离由 PR 维度独立 worktree 目录承担，不再靠
+            # 分支名区分；无法解析 head ref 时保持派生名（此时无目标可对齐）。
+            if _pr_head_mode and _pr_head_ref:
+                # 不把基线分支名当作工位分支（无效输入保护）：否则会把共享基线 checkout
+                # 进工位，reset 时会移动基线 ref。
+                if (_pr_head_ref not in ("HEAD", "detached")
+                        and _pr_head_ref != base_branch
+                        and _pr_head_ref != branch):
+                    log.info(f"issue6873: pr worktree branch aligned to head ref "
+                             f"issue={issue_num} pr=#{pr_number} "
+                             f"branch={_pr_head_ref} previous={branch}")
+                    branch = _pr_head_ref
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
             # 避免陈旧登记把分支/路径判定成「已占用」而升级为 refuse degrade；
             # prune 只清失效元数据，不影响活的工作树（Issue #4353 统一辅助函数）。
@@ -12688,10 +12707,19 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
                 repo_key, agent_type, issue_num, task_id=task_id,
                 pr_number=pr_number, reason="task_terminal"):
             return False
-        branch = _issue_branch(issue_num, pr_number)
         archive_label = _archive_workspace_label(issue_num, agent_type, task_id)
         # Issue #2514：脏树先存档（证据一次落全）；存档失败 → 保留工作区，不删
         dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
+        # Issue #6873：PR 优化工位的本地分支名等于 PR head ref（不再是派生名），
+        # 推送判定必须按工位真实分支核对，否则会把已推送提交误判为未推送。
+        # detached HEAD 时 marker 记录的 pr_head_ref 才是实际交付分支，优先于派生名。
+        branch = (_cur_branch or "").strip()
+        if not branch or branch == "HEAD":
+            _marker_head_ref = str(
+                _read_workspace_marker(issue_dir).get("pr_head_ref") or "").strip()
+            if _marker_head_ref.startswith("refs/heads/"):
+                _marker_head_ref = _marker_head_ref[len("refs/heads/"):].strip()
+            branch = _marker_head_ref or _issue_branch(issue_num, pr_number)
         if dirty > 0:
             if not _archive_workspace_patch(issue_dir, repo_key, task_id=archive_label,
                                             token=token, issue_num=issue_num,

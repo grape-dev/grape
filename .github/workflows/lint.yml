@@ -1306,6 +1306,19 @@ jobs:
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
 
+      - name: "Issue #7181 file service byte semantics / fs capability regression"
+        # PR #4054 复审 REQ-D15：本单新增套件与被改写的 test_hwcloud_acp 此前只在本地跑过
+        # ——本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：字节三态、仅
+        # 追加换行生效、新建文件权限（0666 & ~umask）、经符号链接写入落在目标上、硬链接
+        # 不断链、以及「声明了 fs 能力必须有 handler」被改坏都不会变红。与 PR 描述「测试」
+        # 段同一命令，PR 上可直接复算用例数。
+        # deselect：test_resolve_accepts_old_and_new_names 在目标基线 tip 4888d78260 即失败
+        # （aishell-worker 双名解析，instances 侧基线缺陷），与本单改动无交集；基线修复后删掉。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7181_file_byte_semantics.py \
+                            tests/runtime/test_hwcloud_acp.py \
+                            --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20

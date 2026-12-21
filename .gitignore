@@ -34,6 +34,7 @@ configs/cubesandbox-config.json
 configs/runtime-config.json
 configs/patrol-config.json
 configs/vlm-config.json
+configs/grape-context.json
 configs/SETUP-GUIDE.md
 skills/custom/
 skills/repo/
@@ -255,3 +256,4 @@ genapi.db*.json
 
 # 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
+e2e-tests/**/.work/

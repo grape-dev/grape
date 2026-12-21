@@ -13,6 +13,7 @@ from src.domains.runtime.agents.acp_tool_names import (  # noqa: F401
     resolve_tool_name,
     tool_name_from_call_id,
 )
+from src.domains.runtime.agents.file_bytes import read_text_exact, write_text_exact
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
 )
@@ -423,6 +424,37 @@ class _ACPSimpleClient:
     def _fs_write_text_file(self, raw: dict, req_id):
         self._write_response({"jsonrpc": "2.0", "id": req_id,
                               "error": {"code": -32601, "message": "method not found: fs/write_text_file"}})
+
+    # 声明了 fs 能力的引擎，经这两个 helper 落盘：字节口径只有这一份实现，
+    # 各引擎才行为一致（字节精确 + 写后校验 + 变更回执）。
+    def _serve_fs_read_text_file(self, params: dict, req_id):
+        path = (params or {}).get("path") or ""
+        try:
+            content = read_text_exact(path)
+        except Exception as e:
+            self._write_response({"jsonrpc": "2.0", "id": req_id,
+                                  "error": {"code": -32000, "message": f"read {path}: {e}"}})
+            return
+        self._write_response({"jsonrpc": "2.0", "id": req_id, "result": {"content": content}})
+
+    def _serve_fs_write_text_file(self, params: dict, req_id):
+        params = params or {}
+        path = params.get("path") or ""
+        content = params.get("content")
+        if not isinstance(content, str):
+            self._write_response({"jsonrpc": "2.0", "id": req_id,
+                                  "error": {"code": -32602,
+                                            "message": "fs/write_text_file requires string content"}})
+            return
+        try:
+            receipt = write_text_exact(path, content)
+        except Exception as e:
+            self._write_response({"jsonrpc": "2.0", "id": req_id,
+                                  "error": {"code": -32000, "message": f"write {path}: {e}"}})
+            return
+        self._write_response({"jsonrpc": "2.0", "id": req_id,
+                              "result": {"bytesWritten": receipt.bytes_written,
+                                         "change": receipt.change}})
 
     def _handle_notification(self, raw: dict):
         method = raw.get("method", "")

@@ -685,13 +685,13 @@ def append_task_message(task_id: str, actor: str, content: str,
 
 _CRED_COLS = ("id", "name", "device_name", "scope", "owner_id", "owner_name",
               "status", "last_seen_at", "last_ip", "repo_key", "org_id", "spec",
-              "cred_type", "platform")
+              "cred_type", "platform", "max_concurrent")
 
 
 def credential_ids_any() -> list[tuple]:
     """凭据 `(id, status)` 窄列读取（任意拓扑）。
 
-    告警收敛等场景只需判"这个设备还存在吗"，不必拉 `list_credential_rows()` 的 14 列
+    告警收敛等场景只需判"这个设备还存在吗"，不必拉 `list_credential_rows()` 的整行
     （含 `spec` 密文）。列序固定 `(id, status)`。
     """
     with _any_cursor() as c:
@@ -1738,7 +1738,8 @@ def adjust_skill_like_count(skill_id: int, delta: int) -> int:
 def insert_runtime_credential(token_hash: str, name: str, scope: str, owner_id: str,
                               owner_name: str, repo_key: str, org_id: str,
                               cred_type: str = "worker", platform: str = "",
-                              credential_uid: str = "") -> dict[str, Any]:
+                              credential_uid: str = "",
+                              max_concurrent: int = 0) -> dict[str, Any]:
     """新建 runtime 凭据。名称全局唯一：撞唯一约束时返回 duplicate（**不抛异常**），
     调用方据此回 400 —— 若这里抛异常，意图会被当成可重试失败而无限重放。
 
@@ -1761,6 +1762,14 @@ def insert_runtime_credential(token_hash: str, name: str, scope: str, owner_id: 
                                ("credential_uid", credential_uid or "")):
                 _rc_cols.append(_col)
                 _rc_vals.append(_val)
+            # Issue #6734：worker 总并发上限；仅显式配置（>0）才写，缺列老库不受影响。
+            try:
+                _mc_val = int(max_concurrent or 0)
+            except (TypeError, ValueError):
+                _mc_val = 0
+            if _mc_val > 0:
+                _rc_cols.append("max_concurrent")
+                _rc_vals.append(_mc_val)
             c.execute(f"INSERT INTO runtime_credentials ({', '.join(_rc_cols)}) "
                       f"VALUES ({','.join('?' * len(_rc_cols))})",
                       tuple(_rc_vals))
@@ -1827,6 +1836,17 @@ def rename_runtime_credential(cid: str, name: str) -> int:
     with _any_cursor(write=True) as c:
         c.execute("UPDATE runtime_credentials SET name=? WHERE id=? AND status='active'",
                   (name, str(cid)))
+        return int(c.rowcount or 0)
+
+
+def set_runtime_credential_max_concurrent(cid: str, max_concurrent: int) -> int:
+    """设置 worker（凭据）总并发上限（Issue #6734，仅 active 行），返回受影响行数。
+
+    ``0`` = 不限额；``>=1`` = 同凭据下全部引擎 active 合计上限。
+    """
+    with _any_cursor(write=True) as c:
+        c.execute("UPDATE runtime_credentials SET max_concurrent=? "
+                  "WHERE id=? AND status='active'", (int(max_concurrent), str(cid)))
         return int(c.rowcount or 0)
 
 
@@ -2453,6 +2473,52 @@ def set_desired_plugins(runtime_id: int, names: list[str]) -> int:
         return int(c.rowcount or 0)
 
 
+def _desired_plugin_list(raw) -> list[str]:
+    """期望插件列 → 保序去重名称列表（解码单点在 resolver.parse_plugin_names）。"""
+    from src.domains.mgmt.plugins.resolver import parse_plugin_names
+    return parse_plugin_names(raw)
+
+
+def merge_desired_plugins(runtime_id: int, names: list[str]) -> dict:
+    """CAS 合并期望插件列，保留控制台并发写入的既有声明（Issue #6913）。
+
+    读 current → 追加缺失 → ``UPDATE ... WHERE id=? AND COALESCE(desired_plugins,'')=?``；
+    控制台 PUT 在读取之后改写该列时 rowcount=0，重读重试，杜绝整列覆盖造成的丢失更新。
+    返回 ``{"found", "added", "desired_plugins"}``；行不存在 ``found=False``。
+    """
+    import json as _json
+    from datetime import datetime, timezone
+    rid = int(runtime_id or 0)
+    if rid <= 0:
+        return {"found": False, "added": [], "desired_plugins": []}
+    wanted = [str(n).strip() for n in (names or []) if str(n or "").strip()]
+    current: list[str] = []
+    # 每次 CAS 失败后重新开一条语句读取最新已提交值：MySQL 的 REPEATABLE READ 下
+    # 同一事务内重读只会看到旧快照，必须离开原事务才能真正读到控制台并发写入。
+    for _ in range(5):
+        row = read_one_any("agent_runtimes_plugin_state", (rid,))
+        if not row:
+            return {"found": False, "added": [], "desired_plugins": []}
+        raw = row[0] or ""
+        current = _desired_plugin_list(raw)
+        present = set(current)
+        added = [n for n in wanted if n not in present]
+        if not added:
+            return {"found": True, "added": [], "desired_plugins": current}
+        merged = current + added
+        with _any_cursor(write=True) as c:
+            c.execute(
+                "UPDATE agent_runtimes SET desired_plugins=?, updated_at=? "
+                "WHERE id=? AND COALESCE(desired_plugins,'')=?",
+                (_json.dumps(merged, ensure_ascii=False),
+                 datetime.now(timezone.utc).isoformat(), rid, raw))
+            updated = int(getattr(c, "rowcount", 0) or 0)
+        if updated == 1:
+            return {"found": True, "added": added, "desired_plugins": merged}
+    return {"found": True, "added": [], "desired_plugins": current,
+            "error": "cas_conflict"}
+
+
 def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                             drop_capabilities: bool = True) -> dict[str, Any]:
     """吊销凭据：删凭据行 + 级联其引擎行（可选摘绑会话 / 删能力），**一个事务**。
@@ -2680,7 +2746,7 @@ _READ_QUERIES: dict[str, str] = {
     "runtime_credentials_7431a6": "SELECT id FROM runtime_credentials WHERE name=%s",
     "runtime_credentials_3cd287": "SELECT owner_name FROM runtime_credentials WHERE id=%s",
     "runtime_credentials_ff9c0b": "SELECT owner_name, status FROM runtime_credentials WHERE id=%s",
-    "runtime_credentials_5b448f": "SELECT id, name, device_name, scope, owner_id, owner_name, status, last_seen_at, last_ip, repo_key, org_id, spec, cred_type, platform FROM runtime_credentials",
+    "runtime_credentials_5b448f": "SELECT id, name, device_name, scope, owner_id, owner_name, status, last_seen_at, last_ip, repo_key, org_id, spec, cred_type, platform, max_concurrent FROM runtime_credentials",
     "devops_agent_session_dcd716": "SELECT id FROM devops_agent_session WHERE repo_key=%s AND agent_type='vod'",
     "devops_agent_session_a36e5f": "SELECT runtime_id FROM devops_agent_session WHERE repo_key=%s AND agent_type=%s",
     "agent_tasks_29ab8e": "SELECT repo_key, agent_type, runtime_id, user_id, issue_id FROM agent_tasks WHERE id=%s",
@@ -2914,7 +2980,8 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "delete_skill_row", "delete_skill_by_id", "adjust_skill_like_count",
            "credential_id_by_uid_any",
            "insert_runtime_credential", "rename_runtime_credential",
-           "set_runtime_credential_scope", "delete_runtime_credential",
+           "set_runtime_credential_max_concurrent", "set_runtime_credential_scope",
+           "delete_runtime_credential",
            "upsert_repo_credential", "clear_repo_credential",
            "ensure_device_credential", "touch_credential_metrics",
            # 本机指标上报的任意拓扑版（api/server_tasks.py insight 进程 15s 心跳）
@@ -3395,7 +3462,7 @@ def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> lis
     `repo_keys` 为完整绑定集合（绑定表 ∪ 主仓库，Issue #5237）。
     """
     sql = ("SELECT id, name, device_name, scope, owner_id, owner_name, status, "
-           "last_seen_at, created_at, repo_key FROM runtime_credentials")
+           "last_seen_at, created_at, repo_key, max_concurrent FROM runtime_credentials")
     args: list[Any] = []
     if org_id and not personal_org:
         sql += " WHERE org_id=?"
@@ -3417,7 +3484,8 @@ def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> lis
         out.append({"id": r["id"], "name": r["name"], "device_name": r["device_name"] or "",
                     "scope": r["scope"], "owner_id": r["owner_id"], "owner": r["owner_name"] or "",
                     "status": r["status"], "last_seen_at": r["last_seen_at"],
-                    "created_at": r["created_at"], "repo_key": primary, "repo_keys": keys})
+                    "created_at": r["created_at"], "repo_key": primary, "repo_keys": keys,
+                    "max_concurrent": int(r.get("max_concurrent") or 0)})
     return out
 
 
@@ -3627,6 +3695,9 @@ _ANY_QUERIES: dict[str, str] = {
     'agent_runtime_name_by_uid': "SELECT name FROM agent_runtimes WHERE engine_uid=?",
     # Issue #4045：uid 重解析需要同时拿到 id（回写 runtime_id）与 name（backend 派生）
     'agent_runtime_row_by_uid': "SELECT id, name FROM agent_runtimes WHERE engine_uid=?",
+    # Issue #6913：声明插件 reconcile/信号比对需要的期望插件与角色标签（任意拓扑）。
+    'agent_runtimes_plugin_state': (
+        "SELECT desired_plugins, agent_tags FROM agent_runtimes WHERE id=?"),
     # Issue #4045：读路径 uid 重解析命中后回写配置行的 runtime_id。
     # CAS：带观测到的旧 runtime_id 守卫，防覆盖用户并发 upsert 写入的新值（0 行即放弃）。
     'chat_config_runtime_id_backfill': (
@@ -3890,16 +3961,19 @@ _ANY_QUERIES: dict[str, str] = {
     "scene_category_row": "SELECT id, name, slug, icon FROM scene_category WHERE id=?",
     "runtime_credentials_all": (
         "SELECT id, name, device_name, scope, owner_id, owner_name, status, last_seen_at, "
-        "last_ip, repo_key, org_id, spec, cred_type, platform FROM runtime_credentials"),
+        "last_ip, repo_key, org_id, spec, cred_type, platform, max_concurrent "
+        "FROM runtime_credentials"),
     "runtime_credentials_active_ids": (
         "SELECT id FROM runtime_credentials WHERE status='active' ORDER BY id DESC"),
     "runtime_credentials_list": (
         "SELECT id, name, device_name, scope, owner_id, owner_name, status, last_seen_at, "
-        "created_at, repo_key FROM runtime_credentials ORDER BY id DESC"),
+        "created_at, repo_key, max_concurrent FROM runtime_credentials ORDER BY id DESC"),
     "runtime_credentials_by_org": (
         "SELECT id, name, device_name, scope, owner_id, owner_name, status, last_seen_at, "
-        "created_at, repo_key FROM runtime_credentials WHERE org_id=? ORDER BY id DESC"),
+        "created_at, repo_key, max_concurrent FROM runtime_credentials "
+        "WHERE org_id=? ORDER BY id DESC"),
     "runtime_credential_exists": "SELECT id FROM runtime_credentials WHERE id=?",
+    "runtime_credential_name_status": "SELECT name, status FROM runtime_credentials WHERE id=?",
     # 本机指标上报（api/server_tasks.py 的 insight 进程 15s 心跳）：
     # 原实现在 insight 进程库里直查/直写 runtime 表 → 三库拓扑 1146 被 except 吞成
     # 「register/upload failed」，本机 device 常量从未登记也从未刷新。
@@ -3914,6 +3988,10 @@ _ANY_QUERIES: dict[str, str] = {
         "bandwidth_mbps=?, load_avg=? WHERE device_name=? AND scope='global'"),
     "runtime_credential_owner_status": (
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
+    # [架构守护 3.0 · #4348 A11] mgmt 审计旧值取数收敛为 runtime 具名查询，
+    # 禁止 mgmt 路由 db.cursor() 直连 runtime 表（三库拓扑下读不到且形成跨域通道）。
+    "runtime_credential_max_concurrent": (
+        "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?"),
     # Issue #5237：绑定集合变更端点需要 scope/归属/状态一次取（mgmt 不直连 runtime 表）
     "runtime_credential_scope_owner_status": (
         "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
@@ -8809,15 +8887,17 @@ def task_issue_repo(task_id: str):
         return c.fetchone()
 
 
-def resolve_target_repo_any(repo_key: str, issue_number="", scene_id: str = "") -> dict:
+def resolve_target_repo_any(repo_key: str, issue_number="", scene_id: str = "",
+                            carried: dict | None = None) -> dict:
     """场景声明的目标实现仓 ``{"repo_key","branch","source"}``（Issue #6471）。
 
     委托 ``target_repo_dispatch.resolve_target_repo``（唯一解析实现），让跨域调用方
     （mgmt 换券、api 会话作用域）复用同一解析口径：显式 ``target_repo`` > 标注 role
-    的 ``linked_repos`` > 回退宿主仓。解析异常一律回退宿主仓，绝不放宽授权。
+    的 ``linked_repos`` > ``carried`` > Issue 正文声明 > 回退宿主仓。解析异常一律
+    回退宿主仓，绝不放宽授权。
     """
     from src.domains.runtime.engine.target_repo_dispatch import resolve_target_repo
-    return resolve_target_repo(repo_key, scene_id, issue_number)
+    return resolve_target_repo(repo_key, scene_id, issue_number, carried=carried)
 
 
 def skills_by_ids(skill_ids) -> list[tuple]:
