@@ -28,11 +28,14 @@ from src.api.pipeline_constants import (
     QA_VERDICT_PASS_WITH_MUSTFIX,  # Issue #6939 单源
 )
 
+# 打回/驳回/整改族的唯一来源：零值否定、闭环豁免、项数对账与失败词表都由此派生。
+_QA_REWORK_WORDS = ("需整改", "需要整改", "被驳回", "打回", "驳回", "整改")
+_QA_REWORK_TERMS = r"(?:" + "|".join(_QA_REWORK_WORDS) + r")"
+
 # 失败语义（顺序：显式否定优先于泛化的“失败”）
 _QA_FAIL_TERMS = (
     "不通过", "未通过", "未达标", "不达标",
-    "驳回", "被驳回", "打回",
-    "整改", "需整改", "需要整改",
+    *_QA_REWORK_WORDS,
     "禁止合入", "禁止合并", "不可合并", "不能合入", "无法合入",
     "需人工复核", "需要人工复核", "待人工复核",
     "失败", "❌", "✗",
@@ -43,8 +46,24 @@ _QA_FAIL_TERMS = (
 
 # 单独词项需先剔除否定语境（无阻塞 / 非阻塞 / 无 Critical / 0 Required / no failure）
 _QA_FAIL_WORDS = ("阻塞", "阻断")
-# 英文词按词边界匹配（避免 "criticality" 之类子串误命中）
-_QA_FAIL_EN_WORD_RE = re.compile(r"\b(?:critical|required)\b", re.IGNORECASE)
+# 英文失败词根统一派生失败词扫描、闭环承接间隙停接与否定剔除。
+_QA_FAIL_EN_ROOTS = (
+    "fail", "failure", "error", "bug", "defect", "problem", "block", "issue",
+    "crash", "broke", "broken", "regress", "timeout", "exception", "missing",
+    "critical", "required",
+)
+# 中性可数名词词根：中性词根在失败词根内，裸失败词扫描不单独把中性词根判为失败，
+# 避免把中性指代（Issue #123）读成失败；事件类词根由事件形态的正则另行派生。
+_QA_FAIL_EN_NEUTRAL_ROOTS = ("bug", "defect", "problem", "block", "issue")
+# 英文失败词根拼接的唯一形态：否定剔除与失败词扫描都从它派生，新增词根后
+# 「无 crash / no exceptions / 0 crashes」等否定式缺席不会被读成失败。
+_QA_FAIL_EN_ROOT_PAT = r"(?:" + "|".join(_QA_FAIL_EN_ROOTS) + r")\w*"
+# 定量否定只认失败事件词根：轴名（critical/required）与可数缺陷名词不进入数量词后的
+# 否定收尾，避免「0 条 Required 未闭环」被截断成裸「未闭环」。
+_QA_FAIL_EN_EVENT_PAT = r"(?:" + "|".join(
+    _r for _r in _QA_FAIL_EN_ROOTS
+    if _r not in _QA_FAIL_EN_NEUTRAL_ROOTS and _r not in ("critical", "required")
+) + r")\w*"
 _QA_NEGATION_RE = re.compile(
     r"(?:无|非|不|未|没有|没|不存在|未见|未发现|无需|不需要|no|not|without|zero|none|(?<![\d.])0(?![\d]))\s*"
     # Issue #5034：复审通过常见写法「无新增阻塞 / 无新增 Critical」——新增修饰词
@@ -57,7 +76,10 @@ _QA_NEGATION_RE = re.compile(
     r"(?:(?:阻塞|阻断|冲突|critical|required|必修改|硬违规|失败|不通过|未通过|未达标|不达标|"
     r"问题|缺陷|违规|违反|越界|超出范围|最差|驳回|打回|"
     r"failures?|fails?|issues?|problems?|bugs?|blockers?|blocking|fixes?|"
-    r"整改|需修复|需要修复|待修复|修复)[\s、,，/和及:：]*)+"
+    r"整改|需修复|需要修复|待修复|修复|"
+    # 英文失败词根从 _QA_FAIL_EN_ROOTS 派生（crash/exception/missing/timeout/regress…），
+    # 保证新增词根后否定式缺席与既有 fail/error 同口径剔除。
+    + _QA_FAIL_EN_ROOT_PAT + r")[\s、,，/和及:：]*)+"
     r"(?:\s*[）)])?",
     re.IGNORECASE,
 )
@@ -68,10 +90,15 @@ _QA_NEG_TRAILING_RE = re.compile(
     r"\b(?:(?:critical|required|blocking|blocker|major|minor|any|all|"
     r"remaining|open|known)\s+)*"
     r"(?:critical|required|blockers?|blocking|failures?|fails?|issues?|fixes?|"
-    r"problems?|bugs?|findings?|changes?)"
+    r"problems?|bugs?|findings?|changes?|"
+    # 词根派生：crash/exception/missing/timeout/regress 等的「N: 0 / N: none」同属否定。
+    + _QA_FAIL_EN_ROOT_PAT + r")"
     r"\s*[:：=-]?\s*(?:none|zero|(?<![\d.])0(?![\d])|no)\b"
-    # 英文后置定量否定：0/no tests failed / 0 failures（实际为全部通过，不能判失败）
-    r"|\b(?:no|zero|(?<![\d.])0(?![\d]))\s+(?:\w+\s+){0,3}?(?:failures?|fails?|failed|errors?)\b",
+    # 英文后置定量否定：0/no tests failed / 0 failures（实际为全部通过，不能判失败）。
+    # 末位名词取失败事件词根，覆盖 0 crashes / no missing tests，同时不截断
+    # 「0 条 Required 未闭环」这类轴名后接未闭环谓语的形态。
+    r"|\b(?:no|zero|(?<![\d.])0(?![\d]))\s+(?:\w+\s+){0,3}?"
+    + _QA_FAIL_EN_EVENT_PAT + r"\b",
     re.IGNORECASE,
 )
 # 失败词根：违规/缺失/失败等。裸词只有在同句命中 _QA_RESIDUAL_HINT_RE 的残留
@@ -94,6 +121,49 @@ _QA_FAILURE_SIGNAL_LEADS = "需未待" + "".join(dict.fromkeys(w[0] for w in _QA
 #   当前 240 为临时工作值（覆盖 git commit subject 常规上限 72 + 中文描述冗余）。
 _QA_CLOSED_BRIDGE_PAT = (
     r"由\s*[^。;；，,\n" + _QA_FAILURE_SIGNAL_LEADS + r"]{0,240}?\s*")
+# 闭环上下文、闭环计数、缺陷计数与承接语停接复用闭环族、完成标记与总括副词的定义。
+_QA_CLOSED_FAMILY = r"(?:修复|闭环|闭合|处理|解决|关闭|完成)"
+_QA_CLOSED_MARKERS = ("均已经", "均已", "已经", "都已", "都", "已")
+_QA_CLOSED_SCOPES = ("全部", "都", "均", "皆")
+_QA_CLOSED_LEAD_ADVERB_PAT = (
+    r"(?:(?:目前|当前|现在|如今|现阶段|当下|眼下|昨日|昨天|日前|随后|事后|"
+    r"然后|接着|同时|并|且|也|又|则|现)\s*)?")
+_QA_CLOSED_PREFIX_PAT = (
+    _QA_CLOSED_LEAD_ADVERB_PAT
+    + r"(?:(?:"
+    + "|".join(_QA_CLOSED_SCOPES)
+    + r")\s*(?:(?:"
+    + "|".join(_QA_CLOSED_MARKERS)
+    + r")\s*)?|(?:"
+    + "|".join(_QA_CLOSED_MARKERS)
+    + r")\s*(?:(?:"
+    + "|".join(_QA_CLOSED_SCOPES)
+    + r")\s*)?)"
+    r"(?:(?:在|于)\s*(?:上一轮|上轮|此前|之前|本轮|历史)?)?\s*"
+)
+_QA_CLOSED_TAIL_PAT = r"\s*(?:了)?\s*(?:全部)?\s*(?:了)?"
+_QA_CLOSED_INPROGRESS_GUARD = r"(?![^\S\n]*(?:中|之中|阶段|stage|ing\b))"
+# 待修/未完成情态的中文词表：既是裸闭环动词的停接，也阻止闭环动作的承接间隙
+# 跨过待修情态词（「2 个问题预计修复 / 要修复 / 有望修复」仍是未完成项）。
+_QA_CLOSED_PENDING_ZH = (
+    "将要", "将会", "将", "即将", "会", "应该", "应当", "应",
+    "计划", "拟", "正在", "仍在", "还在", "尚在", "后续", "预计", "有望",
+)
+_QA_CLOSED_PENDING_GUARD = "".join(
+    r"(?<!" + _w + r")" for _w in _QA_CLOSED_PENDING_ZH)
+_QA_CLOSED_VERB_PAT = (
+    _QA_CLOSED_PREFIX_PAT
+    + r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
+    + _QA_CLOSED_FAMILY + _QA_CLOSED_TAIL_PAT
+)
+# 闭环承接间隙遇失败信号即止：中文失败词首字符见 _QA_FAILURE_SIGNAL_LEADS，
+# 英文失败词从 _QA_FAIL_EN_ROOTS 派生并用先行断言拦截。否则 `.sub` 会连带删除
+# 夹带在同句里的英文失败词（「驳回 fix crashed 已修复」被整段抹掉后误判 pass）。
+_QA_FAILURE_EN_LEADS = (
+    r"(?!(?:" + "|".join(_QA_FAIL_EN_ROOTS) + r")[A-Za-z]*)")
+_QA_CLOSED_GAP_PAT = (
+    r"(?:" + _QA_FAILURE_EN_LEADS + r"[^。;；\n"
+    + _QA_FAILURE_SIGNAL_LEADS + r"]){0,20}?")
 # Issue #2429：量词结构 + 已闭环上下文豁免。"上轮 2 条 Required 均已闭环" /
 # "N 条 Critical 已修复" / "Critical 1 项，Required 2 项，均已在上一轮闭环" 指代
 # 已处理项，英文词不得计入失败词。允许量词在名词前后，并允许闭环短语共享。
@@ -104,27 +174,27 @@ _QA_CLOSED_CTX_RE = re.compile(
     r"(?:\s*(?:问题|项|缺陷|items?|issues?|fix(?:es)?))?"
     r"(?:\s*(?:\d+|若干|[Nn]|几)\s*(?:条|项|个))?"
     # 共享闭环短语的间隔只允许列表连接词等中性字符；出现失败信号（需/未/待/违/缺/失/不）
-    # 即视为该段包含真实失败项，不得整体豁免。
+    # 即视为该段包含真实失败项，不得整体豁免。间隔可跨其它轴名（Critical … Required …），
+    # 故不复用按单个失败词根停接的承接间隙。
     r"[^。;；\n需未待违缺失不]{0,20}?"
     # Issue #5334：兼容「Required/Optional 全部闭合」列表形态（无「已」前缀），
     # 并补「闭合」动词，避免残留裸 required 命中英文失败词。
-    r"(?:(?:均已|均已经|已经|已)\s*(?:全部)?\s*|全部\s*)"
-    r"(?:(?:在|于)\s*(?:上一轮|上轮|此前|之前|本轮|历史)?)?\s*"
-    r"(?:全部)?\s*(?:闭环|修复|处理|解决|关闭|完成|闭合)"
-    # QA 第 3 轮：进行时尾缀（修复中/处理中/修复阶段/repairing）不算闭环。这条
-    # 前括号必须挡住，否则无数量表述（"Required 多项已在修复中"）会在规则 5 整体
-    # 豁免——规则 4c 只对带数量的句子生效，管不到这种形态。
-    r"(?![^\S\n]*(?:中|之中|阶段|stage|ing\b))",
+    + _QA_CLOSED_PREFIX_PAT
+    + _QA_CLOSED_FAMILY
+    # 进行时尾缀（修复中/处理中/修复阶段/repairing）不算闭环。
+    # 进行时守卫 _QA_CLOSED_INPROGRESS_GUARD 必须挡住，否则无数量表述（"Required 多项已在修复中"）
+    # 会在闭环豁免中被整笔跳过，而按数量对账的闭环判定只在显式正数量声明上生效。
+    + _QA_CLOSED_INPROGRESS_GUARD,
     re.IGNORECASE,
 )
 # Issue #2429：闭环词在名词之前（"已修复 2 条 Critical"）同样属已处理项豁免。
 _QA_CLOSED_LEAD_RE = re.compile(
-    r"(?:均已|均已经|已经|已)\s*(?:全部)?\s*"
+    _QA_CLOSED_PREFIX_PAT
     # Issue #6939：闭环数量前同样可经 commit/PR 交接（"已由 commit … 修复 N 项 Required"），
     # 与 _QA_CLOSED_VERB_RE 同构内嵌 bridge pattern，否则剥离阶段漏掉 commit 交接形态。
-    r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
-    r"(?:闭环|修复|处理|解决|关闭|完成|闭合)"
-    r"(?![^\S\n]*(?:中|之中|阶段|stage|ing\b))\s*"
+    + r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
+    + _QA_CLOSED_FAMILY
+    + _QA_CLOSED_INPROGRESS_GUARD + r"\s*"
     r"(?:\d+|若干|[Nn]|几)?\s*(?:条|项|个)?\s*"
     r"(?:\b(?:critical|required)\b|必修改)"
     r"(?:\s*(?:问题|项|缺陷|items?|issues?|fix(?:es)?))*",
@@ -144,6 +214,9 @@ _QA_DESCRIPTIVE_FAIL_EN_RE = re.compile(
     re.IGNORECASE)
 # 汇总项「最差：/违反：」标签：当该段确有描述性缺陷字面时，标签本身不构成硬失败。
 _QA_SUMMARY_LABEL_RE = re.compile(r"(?:最差|硬违规|违反|越界)\s*[:：]\s*")
+# 放行同义词族：否定式放行、显式通过结论与通过语义共用一个词表。
+_QA_ACQUIT_TERMS = ("通过", "放行", "准予合入", "可合入")
+_QA_ACQUIT_PAT = r"(?:" + "|".join(_QA_ACQUIT_TERMS) + r")"
 # Issue #2429：显式“不存在未闭环项”是双重否定（无 + 未修复），须先剔除再做
 # 未闭环判定，否则“无未处理项，结论通过”会被误判 fail。
 _QA_NEGATED_UNRESOLVED_RE = re.compile(
@@ -157,12 +230,26 @@ _QA_NEGATED_UNRESOLVED_RE = re.compile(
     r"(?:\s*(?:问题|项|缺陷|items?|issues?|fix(?:es)?))?"
     r"\s*(?:[/、和及与]|and)?\s*)*"
     r"未(?:被|全部|完全|能|曾|再)?\s*"
-    r"(?:修复|闭环|闭合|处理|解决|关闭|完成)",
+    + _QA_CLOSED_FAMILY,
     re.IGNORECASE,
 )
-# Issue #6939：失败信号词表的唯一来源。反向未闭环结构、同义残留信号、
-# 闭环承接语的停接字符与否定剔除都从这组常量派生，不各自维护子集。
-_QA_CLOSED_FAMILY = r"(?:修复|闭环|闭合|处理|解决|关闭|完成)"
+# Issue #7413：失败豁免族与「打回 / 驳回 / 整改」对齐。打回/驳回/整改是过程动作，历史叙述里的
+# 「已闭环 / 已修复」形态不构成本轮失败；承接语可经中立修饰连接到闭环动作（「历史
+# 打回项全部 head 实测闭环」），遇失败信号即止。闭环族与停接字符从 _QA_CLOSED_FAMILY /
+# _QA_FAILURE_SIGNAL_LEADS 派生，与 Critical/Required 的闭环豁免保持同一套闭环语法。
+_QA_CLOSED_REWORK_RE = re.compile(
+    r"(?:(?:上轮|上一轮|此前|本轮|之前|前轮|历史)\s*)?"
+    r"(?:(?:\d+|若干|[Nn]|几)\s*(?:条|项|个)\s*)?"
+    + _QA_REWORK_TERMS +
+    r"(?:\s*(?:问题|项|缺陷|意见|items?|issues?|fix(?:es)?))?"
+    r"(?:\s*(?:\d+|若干|[Nn]|几)\s*(?:条|项|个))?"
+    + _QA_CLOSED_GAP_PAT +
+    _QA_CLOSED_PREFIX_PAT +
+    _QA_CLOSED_GAP_PAT + r"\s*"
+    + _QA_CLOSED_FAMILY + _QA_CLOSED_TAIL_PAT +
+    _QA_CLOSED_INPROGRESS_GUARD,
+    re.IGNORECASE,
+)
 _QA_PENDING_VERBS = r"(?:修复|修改|处理|整改|完善|解决|确认|调整)"
 # 显式「尚未/未/没有 + 恢复族」反向结构（未修复/未闭环/未处理…）。
 _QA_UNRESOLVED_CORE_PAT = (
@@ -184,56 +271,114 @@ _QA_UNRESOLVED_RE = re.compile(_QA_UNRESOLVED_CORE_PAT)
 # Issue #2429：显式“不存在失败项”也属通过语义（无 Critical/Required、
 # no blocking issues、0 failures），在失败语义之后放行。数字 0 需词边界，
 # 避免“20 failures”里的 0 被当成“0 failures”放行。
+# 否定式放行词族：缺席判定（「无拒绝放行」）与否定式放行拦截共用同一份词表。
+_QA_NEG_RELEASE_WORDS = (
+    r"拒绝|禁止|严禁|反对|否决|不予|不批准|不准予|不准|不允许|不给|"
+    r"暂缓|暂不|不同意|不推荐|不建议|不认可|不赞同")
+_QA_ABSENCE_NEG_RELEASE_RE = re.compile(
+    r"(?:无|没有|没|不存在|未见|未发现|未出现|未看到)\s*"
+    r"(?:(?:发现|见到|看到|出现|存在|发生)\s*)?"
+    r"(?:过|到)?\s*(?:任何\s*)?"
+    r"(?:(?:发现|见到|看到|出现|存在|发生)\s*)?"
+    r"(?:" + _QA_NEG_RELEASE_WORDS + r")\s*"
+    r"(?:" + _QA_ACQUIT_PAT + r"|合入|合并)?",
+    re.IGNORECASE,
+)
 _QA_ABSENCE_RE = re.compile(
-    r"(?:无|没有|不存在|未见|未发现|无需|不需要|\bno\b|\bnot\b|\bwithout\b|"
+    r"(?:无|没有|没|不存在|未见|未发现|未出现|未看到|无需|不需要|\bno\b|\bnot\b|\bwithout\b|"
     r"\bzero\b|\bnone\b|(?<![\d.])0(?![\d]))\s*"
-    r"(?:任何|的|个|条|项)?\s*"
+    r"(?:(?:发现|见到|看到|出现|存在|发生)\s*)?"
+    r"(?:任何|的|个|条|项|过|到)*\s*"
+    r"(?:(?:发现|见到|看到|出现|存在|发生)\s*)?"
     r"(?:critical|required|必修改|阻塞|阻断|冲突|硬违规|失败|不通过|未通过|"
+    # Issue #7413：「无打回 / 0 条驳回」等零值形态属显式无失败项。
+    + _QA_REWORK_TERMS + r"|" + _QA_NEG_RELEASE_WORDS + r"|"
     r"failures?|fails?|issues?|problems?|bugs?|blockers?|blocking)",
     re.IGNORECASE,
 )
 # 中文后置否定（“阻塞为零 / 阻塞 0 / 阻断: 0 / 未通过项 0”）；动词须含闭环族，
-# 否则“未处理 0 项 / 未闭环 0 项”无法被剔除，会落到规则 4b 误拦（QA 第 2 轮）。
+# 否则“未处理 0 项 / 未闭环 0 项”无法被剔除，会落入否定式未闭环拦截。
 _QA_NEG_CN_TRAILING_RE = re.compile(
-    r"(?:阻塞|阻断|冲突|硬违规|失败|不通过|未通过|问题|缺陷|违规|整改|修复|闭环|闭合|必修改|处理|解决|关闭|完成)"
+    # Issue #7413：打回/驳回与既有整改同名对齐（「打回 0 条 / 驳回数为 0」）。
+    r"(?:阻塞|阻断|冲突|硬违规|失败|不通过|未通过|问题|缺陷|违规|必修改|"
+    + _QA_REWORK_TERMS + r"|" + _QA_CLOSED_FAMILY + r")"
     r"\s*(?:的)?\s*(?:项|个|条|例|处|次|数量|数)?\s*(?:[:：=]|为|是)?\s*"
     r"(?:零|(?<![\d.])0(?![\d]))\s*(?:项|个|条|例|处|次)?",
 )
-# 中文前置定量否定（“0 项未修复 / 零项待处理”）：数量在动词之前，上面的后置式匹配不到。
+# 中文前置定量否定（“0 项未修复 / 零项待处理”）：数量在动词之前，后置定量否定式匹配不到。
 _QA_NEG_CN_LEADING_RE = re.compile(
     r"(?:零|(?<![\d.])0(?![\d]))\s*(?:项|个|条|例|处|次)?\s*(?:的)?\s*"
-    r"(?:尚未|未|没有|没)\s*(?:被|全部|完全|能)?\s*(?:修复|闭环|闭合|处理|解决|关闭|完成)",
+    r"(?:(?:尚未|未|没有|没)\s*(?:被|全部|完全|能)?\s*"
+    + _QA_CLOSED_FAMILY
+    # Issue #7413：数量在前的「0 项驳回 / 0 条打回」同属显式无失败项。
+    + r"|" + _QA_REWORK_TERMS + r")",
 )
 
-# QA 第 2 轮：闭环豁免必须按项数对账，不能“命中即通过”。只对显式带正数量的
+# 闭环豁免必须按项数对账，不能“命中即通过”。只对显式带正数量的
 # Critical/Required 项计账（“required fixes: none” 这类无数量表述交给既有否定规则）：
 #   - 闭环动词后跟 中/阶段/ing → 在修复中，不算闭环；
 #   - 句内出现 只有/仅/部分/前者/后者/其中 → 无法证明全部闭环；
 #   - “已修复 N 项” 少于声明总数 → 差额计入未闭环。
 # Issue #5334：统一「需修改项计数」识别——兼容 N Required / Required N /
 # 必修改 N 项，全角半角数字、冒号、量词（条/项/个）均可选。
-_QA_ITEM_QTY_RE = re.compile(
+# 同一套项数结构供 Critical/Required 与打回/驳回/整改族复用，避免各立一份：
+#   {TERM} 为计账的词族，{NOUNS} 为可选名词修饰。
+_QA_QTY_RE_TEMPLATE = (
     # 前置数量不得是标识符内数字（PR/Issue 编号如 #2815/#618、单词尾部数字），
     # 否则“PR #2815 Required 0”会把 2815 误计为 Required 项数（#5334 回归）。
     # 仅排除 ASCII 标识符字符，中文前导计数（如“共20 Required”）仍需识别。
     r"(?:(?<![#A-Za-z0-9_])(?P<n>\d+)\s*(?:条|项|个)?\s*(?:的)?\s*)?"
-    r"(?:\b(?:critical|required)\b|必修改)"
-    r"(?:\s*(?:问题|项|缺陷|items?|issues?|fix(?:es)?))?"
-    r"(?:\s*[:：=]?\s*(?P<m>\d+)\s*(?:条|项|个)?)?",
+    r"(?:{TERM})"
+    r"(?:\s*(?:{NOUNS}))?"
+    r"(?:\s*[:：=]?\s*(?P<m>\d+)\s*(?:条|项|个)?)?")
+_QA_ITEM_QTY_RE = re.compile(
+    _QA_QTY_RE_TEMPLATE.format(
+        TERM=r"\b(?:critical|required)\b|必修改",
+        NOUNS=r"问题|项|缺陷|items?|issues?|fix(?:es)?"),
     re.IGNORECASE)
+# Issue #7413：打回/驳回/整改族的项数识别，用于闭环对账（与 Critical/Required
+# 同形）：声明 N 项而闭环项数不足时仍算残留，不能整句豁免。
+_QA_REWORK_QTY_RE = re.compile(
+    _QA_QTY_RE_TEMPLATE.format(
+        TERM=_QA_REWORK_TERMS,
+        NOUNS=r"问题|项|缺陷|意见|items?|issues?|fix(?:es)?"),
+    re.IGNORECASE)
+# 闭环动词从前缀、承接语、闭环族与尾缀的共享定义派生，词表增改不分裂。
 _QA_CLOSED_VERB_RE = re.compile(
-    r"(?:均已|均已经|已经|已)\s*(?:全部)?\s*"
-    r"(?:(?:在|于)\s*(?:上一轮|上轮|此前|之前|本轮|历史)?)?\s*"
-    # Issue #6939：闭环可经 commit/PR 交接完成（"已由 commit abc 闭环"），
-    # 中间承接语不得截断闭环判定，遇失败信号即止（字符集见 _QA_CLOSED_BRIDGE_PAT）。
-    r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
-    r"(?:全部)?\s*(?:闭环|修复|处理|解决|关闭|完成|闭合)")
-_QA_FIXED_QTY_RE = re.compile(
-    r"(?:已|均已|已经)\s*(?:全部)?\s*"
-    # Issue #6939：闭环数量同样可经 commit 交接（"已由 commit … 修复 N 项"）。
-    r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
-    r"(?:闭环|修复|处理|解决|关闭|完成|闭合)\s*(?:了)?\s*"
-    r"(\d+)\s*(?:条|项|个)")
+    _QA_CLOSED_VERB_PAT + _QA_CLOSED_INPROGRESS_GUARD)
+# 正数量与中文/英文拼写数词的唯一来源：缺陷计数、闭环计数与残余谓语共用同一份，
+# 阿拉伯数字、中文合数与英文数词按同一套解析取整。
+_QA_QTY_EN = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+}
+_QA_DEFECT_QTY = (
+    r"(?:[1-9]\d*|[零一二三四五六七八九十百千两]+|若干|several|[Nn]|几|"
+    + "|".join(_QA_QTY_EN) + r")")
+# 只声明已修复数量的计数（「已修复 1 个」「只修复了 1 个」）；前缀标记与闭环动词
+# 同源，只额外允许「只/仅」，数量段用于按项数对账。
+_QA_FIXED_QTY_PREFIX_PAT = (
+    r"(?:(?:(?:"
+    + "|".join(_QA_CLOSED_MARKERS)
+    + r"|只|仅)\s*(?:(?:"
+    + "|".join(_QA_CLOSED_SCOPES)
+    + r")\s*)?)|(?:(?:"
+    + "|".join(_QA_CLOSED_SCOPES)
+    + r")\s*)?)"
+)
+_QA_FIXED_QTY_PAT = (
+    _QA_FIXED_QTY_PREFIX_PAT
+    + r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
+    + _QA_CLOSED_FAMILY + _QA_CLOSED_TAIL_PAT
+    + r"\s*(?P<fqty>" + _QA_DEFECT_QTY + r")\s*(?:个|处|项|条)")
+_QA_FIXED_QTY_RE = re.compile(_QA_FIXED_QTY_PAT, re.IGNORECASE)
+# 数量在闭环动词之前（「1 条已闭环」「1 项已处理」）：与 _QA_FIXED_QTY_RE 的
+# 动词在前的形态互补，用于按项数抵扣（「打回 2 条，1 条已闭环」只闭环 1 条）。
+_QA_CLOSED_QTY_LEAD_RE = re.compile(
+    r"(?P<n>" + _QA_DEFECT_QTY + r")\s*(?:个|处|项|条)\s*" + _QA_CLOSED_VERB_PAT,
+    re.IGNORECASE)
 _QA_IN_PROGRESS_TAIL_RE = re.compile(r"(?:中|之中|阶段|stage|ing\b)")
 _QA_PARTIAL_SCOPE_RE = re.compile(r"(?:只有|仅有|仅|部分|其余|前者|后者|其中)")
 # Issue #6939：闭环承接语把需/待/违/缺/失/不 声明为失败信号停接符——同句出现这些
@@ -249,15 +394,19 @@ _QA_NEGATED_SIGNAL_RE = re.compile(
 )
 
 
-def _qa_unresolved_items(blob: str) -> int:
-    """按句统计仍未闭环的 Critical/Required 项数（0 = 无残留项）。"""
+def _qa_unresolved_items_for(blob: str, qty_re) -> int:
+    """按句对账：声明 N 项只闭环 M 项、处于修复中、仅部分闭环或同句另有残留
+    信号时，差额计入未闭环（0 = 无残留项）。``qty_re`` 决定计账的项族。
+    """
     _unresolved = 0
     for _sent in re.split(r"[。;；\n]", blob or ""):
         _total = 0
-        for _m in _QA_ITEM_QTY_RE.finditer(_sent):
+        _total_spans: list[tuple[int, int]] = []
+        for _m in qty_re.finditer(_sent):
             _qty = int(_m.group("n") or _m.group("m") or 0)
             if _qty > 0:
                 _total += _qty
+                _total_spans.append((_m.start(), _m.end()))
         if not _total:
             continue
         _closed = list(_QA_CLOSED_VERB_RE.finditer(_sent))
@@ -267,7 +416,14 @@ def _qa_unresolved_items(blob: str) -> int:
         if not _closed or _QA_PARTIAL_SCOPE_RE.search(_sent):
             _unresolved += _total
             continue
-        _fixed = sum(int(_x) for _x in _QA_FIXED_QTY_RE.findall(_sent))
+        _fixed = sum(_qa_qty_value(_m.group("fqty"))
+                     for _m in _QA_FIXED_QTY_RE.finditer(_sent))
+        # 数量在前的闭环计数只抵扣未被声明的项：「整改 2 项已修复 1 项」的
+        # 「2 项已修复」就是声明本身，不能重复计为已闭环数量。
+        _fixed += sum(
+            _qa_qty_value(_m.group("n")) for _m in _QA_CLOSED_QTY_LEAD_RE.finditer(_sent)
+            if not any(_m.start() < _e and _s < _m.end()
+                       for _s, _e in _total_spans))
         if _fixed and _fixed < _total:
             _unresolved += _total - _fixed
             continue
@@ -284,6 +440,16 @@ def _qa_unresolved_items(blob: str) -> int:
                     and _QA_RESIDUAL_HINT_RE.search(_signal_sent))):
             _unresolved += _total
     return _unresolved
+
+
+def _qa_unresolved_items(blob: str) -> int:
+    """按句统计仍未闭环的 Critical/Required 项数（0 = 无残留项）。"""
+    return _qa_unresolved_items_for(blob, _QA_ITEM_QTY_RE)
+
+
+def _qa_rework_unresolved_items(blob: str) -> int:
+    """按句统计仍未闭环的打回/驳回/整改项数（0 = 无残留项，Issue #7413）。"""
+    return _qa_unresolved_items_for(blob, _QA_REWORK_QTY_RE)
 
 
 # Issue #6939 / #6909：未闭环必修计数的唯一公开入口。写入侧（verdict 归一化）与
@@ -313,9 +479,22 @@ def summarize_unresolved_required(blob: str, max_len: int = 300) -> str:
         _summary = _summary[:max_len].rstrip() + "…"
     return _summary
 
-# 英文失败/通过按词边界识别（避免 "ok" 命中 "broken"、"fail" 命中 "failsafe" 之类子串误判）
+# 英文失败/通过按词边界识别（避免 "ok" 命中 "broken"、"fail" 命中 "failsafe" 之类子串误判）。
+# 事件名词（crash/exception/timeout/regression/missing）与 broke 只作为缺陷名词参与
+# 项数对账，裸词扫描不判失败，避免「timeout 配置已调整」这类说明性叙述被读成失败面。
 _QA_FAIL_EN_RE = re.compile(
-    r"\b(?:fail|failed|fails|failure|failures|failing|errors?)\b", re.IGNORECASE)
+    r"\b(?:fail(?:ed|s|ure|ures|ing)?|errors?|critical|required)\b",
+    re.IGNORECASE)
+# 事件名词作谓语描述时才是真实失败（「the build is broken」「tests timeout」
+# 「prod is down」），作修饰语的中性叙述（「timeout 配置」「crash 日志」）不判失败。
+_QA_FAIL_EN_PREDICATE_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|has|have|had)\s+"
+    r"(?:(?:still|currently|already)\s+)?"
+    r"(?:broken|failing|down|unstable|red)\b"
+    r"|\b(?:tests?|build|ci|pipeline|deploys?|deployments?|prod|production|"
+    r"service|server)\s+(?:is\s+|are\s+|was\s+|were\s+)?"
+    r"(?:broken|fail(?:s|ed|ing)?|time[sd]?\s*out|down)\b",
+    re.IGNORECASE)
 _QA_PASS_EN_RE = re.compile(r"\b(?:pass|passed|ok)\b", re.IGNORECASE)
 
 # 否定式“通过”= 实际未通过（“无法通过/没有通过/not passed”不能被下面的通过语义吞掉）。
@@ -323,22 +502,69 @@ _QA_PASS_EN_RE = re.compile(r"\b(?:pass|passed|ok)\b", re.IGNORECASE)
 # not all tests passed / not fully passed），但不能跨越无关子句（not required, tests
 # passed 中的 not 不得命中后面的 passed）。
 _QA_NEG_PASS_RE = re.compile(
-    r"(?:无法|不能|不可|未能|未|没有|没|不会|no\s+way\s+to|"
+    # Issue #7413：否定式放行（不予放行/暂缓放行/不准予合入）与否定式通过同口径拦截。
+    r"(?:无法|不能|不可|不予|不准予|不准|不给|不予以|不批准|不同意|不推荐|不建议|"
+    r"并非|不是|(?<!无)(?<!没)(?<!并非)(?<!不是)不|"
+    r"(?<!无)(?<!没)非(?!必|常|但|仅|只|阻塞|阻断|强制|核心|功能|典型|"
+    r"人为|生产|本次|当前|空|零)|"
+    r"拒绝|禁止|严禁|反对|否决|暂缓|暂不|未能|未|没有|没|不会|"
+    r"no\s+way\s+to|"
     r"not\s+(?:be\s+)?able\s+to|unable\s+to|cannot|can't|"
     r"did\s+not|does\s+not|didn't|doesn't|never|not|"
     # 英文量词否定：none of the tests passed / no tests passed / 0 tests passed
     r"none|no|zero|(?<![\d.])0(?![\d]))\s*"
-    r"(?:(?:全部|所有|全|完全|百分百|100%|能够|能|均|都|达到|达|满足|"
+    r"(?:(?:全部|所有|全|完全|百分百|100%|能够|能|均|都|达到|达|满足|的|"
+    r"建议|予以|给予|同意|批准|允许|推荐|支持|赞成|许可|给|决定|"
+    r"得|经|准予|获准|得到|"
+    r"(?:获|得到|经)[^，,。;；\n的]{0,4}?(?:批准|同意|允许|许可|准予|获准)|"
+    r"适(?:合|宜|用)?(?:[^，,。;；\n的]{0,4}?)?|"
+    r"(?:[宜应可该须必敢愿肯会要得当])(?:[^，,。;；\n的]{0,4}?)|"
+    r"(?:即|就|便|后|之后|以后)(?:[^，,。;；\n的]{0,4}?)?|"
     r"all|every|any|fully|completely|entirely|be|been|"
     r"have|has|had|are|is|were|was|of|the|them|these|those|do|does|did)\s*)*"
     r"(?:(?:测试|用例|检查|项|tests?|checks?|cases?)\s*)*"
-    # 测试名后允许助动词（not all tests have passed / tests are not passing）
-    r"(?:(?:have|has|had|are|is|were|was|been|be|do|does|did)\s*)*"
-    r"(?:通过|pass(?:ed)?|ok|succeed|approved|合并|合入)",
+    # 测试名后允许助动词与情态/被动式（not all tests have passed / tests can pass /
+    # tests 能够通过 / tests 得到了满足）。
+    r"(?:(?:have|has|had|are|is|were|was|been|be|do|does|did|"
+    r"can|could|will|would|should|may|might|must)\s*)*"
+    r"(?:(?:能够|能|可(?:以)?|会|得到|获得|被|获)\s*)*"
+    r"(?:(?:已|已经|均|都|全|全部|了)\s*)*"
+    r"(?:" + _QA_ACQUIT_PAT
+    + r"|pass(?:ed)?|ok|succeed|approved|合并|合入)",
     re.IGNORECASE,
 )
 # 未达标语义（否定词可能在通过词之后）：通过率未达 100% / 未达到通过标准 /
 # not reach the passing standard——这些都表示未通过，不能被“通过”一词吞成 pass。
+_QA_CONDITION_MODIFIER_PAT = r"(?:放行|合入|可合入|准入|验收|通过|关闭|发布|上线)"
+_QA_CONDITION_NOUN_PAT = r"(?:条件|标准|要求|门槛)"
+_QA_CONDITION_OBJECT_PAT = (
+    r"(?:(?:(?:" + _QA_CONDITION_MODIFIER_PAT + r")\s*)?"
+    + _QA_CONDITION_NOUN_PAT
+    + r"|(?:验收|检查|必改|整改|待办|遗留)项(?:目)?"
+    + r"|(?:(?:100\s*%|百分之百)\s*)?(?:通过率|达标率|合格率))")
+_QA_CONDITION_ADVERB_PAT = (
+    r"(?:(?:目前|当前|现在|如今|现阶段|当下|眼下|暂时|目下|现时|"
+    r"尚|还|仍|并|且|完全|全部|所有|全|每(?:一)?(?:个|项|条)|"
+    r"真正|充分|明显|根本|远|太|基本|已|已经|均|都)\s*)*")
+_QA_CONDITION_NEG_PAT = (
+    r"(?:尚未|还未|仍未|并未|未能|无法|并非|不是|未|没有|没|不|"
+    # 裸「非」只在直接否定全量范围/达成谓语时成立（非全部满足/非完全满足）；
+    # 「非必改项/非验收项」是否定修饰的名词短语，不构成否定谓语。
+    r"非(?=\s*(?:全部|所有|全|完全|均|都|每|能|可|被|得到|获得|满足|"
+    r"符合|达到|达标|就绪|通过|具备|成立)))")
+_QA_CONDITION_SATISFY_PRED_PAT = r"(?:满足|符合)"
+_QA_CONDITION_STATE_PRED_PAT = (
+    r"(?:达到|达|达标|具备|成熟|成立|就绪|齐备|就位|通过|实现|"
+    r"评估|确认|核实|验证|明确|确定|完善|合格|修复|闭环|解决|处理|关闭)")
+_QA_CONDITION_PRED_PAT = (
+    r"(?:" + _QA_CONDITION_SATISFY_PRED_PAT + r"|" + _QA_CONDITION_STATE_PRED_PAT + r")")
+_QA_CONDITION_SAT_LEAD_PAT = (
+    r"(?:(?:可(?:以)?|能(?:够)?|会|得到|得到了|获得|被|获|曾)\s*){0,2}")
+_QA_CONDITION_PARTIAL_PAT = (
+    r"(?:部分|部份|大部分|多数|少数|局部|基本(?:上)?|不完全|不完整|不充分|不够)")
+_QA_CONDITION_POSITIVE_RE = re.compile(
+    r"(?<![不未没非])" + _QA_CONDITION_SATISFY_PRED_PAT + r"\s*"
+    + _QA_CONDITION_OBJECT_PAT)
 _QA_UNMET_STANDARD_RE = re.compile(
     r"(?:通过率|合格率|达标率|pass\s+rate)\s*[^。;\n]{0,10}?"
     r"(?:未|没有|没|不)\s*(?:达到|达|到|满足|达标|符合)\s*"
@@ -347,17 +573,162 @@ _QA_UNMET_STANDARD_RE = re.compile(
     r"|(?:通过率|合格率|达标率|pass\s+rate)\s*[^。;\n]{0,10}?"
     r"(?:不是|不足|不满|未满|低于|少于|不够|仅为?|只有?|仅|只)\s*"
     r"(?:\d+\s*%|百分之百|标准|要求|门槛|预期|目标)"
-    r"|(?:未|没有|没|不|无法|未能)\s*(?:能)?\s*(?:达到|达|满足|符合|实现|到)\s*"
-    r"[^，,。;；\n]{0,16}?(?:通过率|通过标准|达标率|合格率|验收标准|标准|要求|合格|达标)"
-    r"|(?:未|没有|没|不)\s*(?:达到|达|满足|符合)\s*(?:通过|验收)?\s*(?:标准|要求|门槛)"
-    r"|(?:not|did\s+not|does\s+not|failed\s+to)\s+(?:reach|meet|achieve|satisfy)\s+"
+    # 后置否定的条件（放行条件未满足 / 可合入条件未满足）与前置否定的准入条件
+    # （尚不符合放行条件）同样表示未达成放行，不能落入通过词表。条件主语与未达成
+    # 谓语之间只允许程度/时态副词；否定谓语的宾语须是完整条件短语，不跨谓词连读。
+    r"|" + _QA_CONDITION_OBJECT_PAT + r"\s*"
+    + _QA_CONDITION_ADVERB_PAT
+    + r"(?:" + _QA_CONDITION_NEG_PAT + r"\s*" + _QA_CONDITION_ADVERB_PAT
+    + _QA_CONDITION_SAT_LEAD_PAT
+    + _QA_CONDITION_PRED_PAT
+    + r"|待(?:确认|评估|定|明确|验证|核实|完善|补充|满足|达到)"
+    + r"|离[^，,。;；\n]{1,8}?差)"
+    r"|(?<!发现)(?<!未见)(?<!存在)(?<!没有)(?<!没)(?<!无)"
+    + r"(?:"
+    + _QA_CONDITION_ADVERB_PAT + _QA_CONDITION_NEG_PAT + r"\s*"
+    + _QA_CONDITION_ADVERB_PAT + _QA_CONDITION_SAT_LEAD_PAT
+    + _QA_CONDITION_PRED_PAT + r"\s*"
+    + _QA_CONDITION_ADVERB_PAT
+    + _QA_CONDITION_OBJECT_PAT
+    + r"|" + _QA_CONDITION_ADVERB_PAT + _QA_CONDITION_NEG_PAT + r"\s*"
+    + _QA_CONDITION_ADVERB_PAT + _QA_CONDITION_OBJECT_PAT + r"\s*"
+    + _QA_CONDITION_ADVERB_PAT + _QA_CONDITION_SAT_LEAD_PAT
+    + _QA_CONDITION_PRED_PAT
+    + r"|" + _QA_CONDITION_PARTIAL_PAT + r"\s*(?:地)?\s*"
+    + _QA_CONDITION_PRED_PAT + r"\s*"
+    + _QA_CONDITION_OBJECT_PAT
+    + r"|(?:只|仅)\s*" + _QA_CONDITION_PRED_PAT + r"\s*"
+    + r"(?:部分|部份|大部分)(?:的)?\s*"
+    + _QA_CONDITION_OBJECT_PAT
+    + r")"
+    # 否定全量的满足/符合条件（并非所有测试都满足要求 / 不是所有检查项均符合标准）：
+    # 主语带「所有/全部」时未满足方是量词本身，不能落入通过语义。
+    + r"|(?:并非|不是|非|未必|没有|没|未|不)\s*(?:所有|全部|全)\s*(?:的)?\s*"
+    r"(?:测试|用例|检查|验收|必改|整改|待办|遗留)?(?:项(?:目)?)?\s*"
+    r"(?:都|均|已经|已|会|能够|能|可|得到|获得)*\s*"
+    r"(?:满足|符合)\s*"
+    r"(?:要求|条件|标准|门槛|放行条件|验收要求|验收标准)?"
+    + r"|(?:not|did\s+not|does\s+not|failed\s+to)\s+(?:reach|meet|achieve|satisfy)\s+"
     r"(?:the\s+)?(?:pass(?:ing)?\s+)?(?:standard|criteria|threshold|requirement)",
     re.IGNORECASE,
 )
+_QA_UNMET_ITEM_TAIL_RE = re.compile(
+    r"\s*(?:的\s*[^\s，,；;。！!？?\n]{1,12}|(?:问题|项|缺陷|事项|内容|条目|需求|规格|问题项))")
+_QA_UNMET_CLOSED_ITEM_RE = re.compile(
+    _QA_CLOSED_PREFIX_PAT
+    + r"(?:" + _QA_CLOSED_BRIDGE_PAT + r")?\s*"
+    + r"(?:" + _QA_CLOSED_FAMILY
+    + r"|移除|删除|下线|清理|清除|清退|剔除|排除|去除|除去|撤销|取消|废弃)"
+    + _QA_CLOSED_TAIL_PAT + _QA_CLOSED_INPROGRESS_GUARD)
+_QA_UNMET_DISCOVERY_NEG_RE = re.compile(
+    r"(?:未发现|未见|未出现|不存在|没有|没|无)[^，,。;；\n]{0,6}$")
+_QA_UNMET_CLAUSE_SEP_RE = re.compile(r"[，,；;。\n]")
+# 条件闭环后的待验证情态：闭环动作不表示放行条件已成立，未验证/未确认/待评估
+# 情态仍按未达成处理。
+_QA_PENDING_VERIFY_RE = re.compile(
+    r"(?:尚未|还未|未|没有|没|未经|未获|(?<!无)(?<!不)须(?:要)?)\s*"
+    r"(?:被|全部|完全|能|经)?\s*"
+    r"(?:验证|验|确认|核实|评估|明确|证实|检验|复核|复查)"
+    r"|(?<!无)(?<!不)需(?:要)?\s*"
+    r"(?:进一步|继续|再次|重新|再|补充|等待)?\s*"
+    r"(?:验证|验|确认|核实|评估|明确|证实|检验|复核|复查)"
+    r"|待\s*(?:重新|再次|进一步)?\s*"
+    r"(?:验证|验|确认|核实|评估|明确|证实|检验|复核|复查|补充|完成|进一步)"
+)
+_QA_CONCLUSION_MARK_RE = re.compile(r"结论\s*[:：]|verdict\s*[=:：]", re.IGNORECASE)
+_QA_STATEMENT_END_RE = re.compile(r"[。\n]|\.(?=\s|$)")
+
+
+def _qa_verify_guard_scope(text: str, start: int) -> str:
+    """否定短语之后的待验证守卫范围；结论判词所在陈述句之后不再纳入。
+
+    结论判词之前的条件闭环与待验证情态仍属同一判断；结论判词之后的线上事项
+    （监控确认、文档补充）不表示放行条件未成立。
+    """
+    _marker = _QA_CONCLUSION_MARK_RE.search(text, start)
+    if not _marker:
+        return text[start:]
+    _end = _QA_STATEMENT_END_RE.search(text, _marker.end())
+    return text[start:_end.start() if _end else len(text)]
+
+
+def _qa_clause_bounds(text: str, match: re.Match) -> tuple[int, int, str]:
+    """匹配片段所在子句的起止下标与子句文本。"""
+    _left = 0
+    for _sep in _QA_UNMET_CLAUSE_SEP_RE.finditer(text, 0, match.start()):
+        _left = _sep.end()
+    _right_m = _QA_UNMET_CLAUSE_SEP_RE.search(text, match.end())
+    _right = _right_m.start() if _right_m else len(text)
+    return _left, _right, text[_left:_right]
+
+
+def _qa_unmet_match_exempt(text: str, match: re.Match) -> bool:
+    """未达成条件短语是否修饰否定发现或已闭环项（不构成本轮未达成）。"""
+    _left, _right, _clause = _qa_clause_bounds(text, match)
+    _prefix = text[_left:match.start()]
+    _tail = text[match.end():_right]
+    if not _QA_UNMET_ITEM_TAIL_RE.match(_tail):
+        return False
+    if _QA_UNMET_DISCOVERY_NEG_RE.search(_prefix):
+        return True
+    return bool(_QA_UNMET_CLOSED_ITEM_RE.search(_clause))
+
+
+def _qa_unmet_standard_hits(text: str) -> list[str]:
+    """未满足条件短语命中；条件修饰的已闭环项与否定发现不算未达成。"""
+    _text = text or ""
+    _hits: list[str] = []
+    for _m in _QA_UNMET_STANDARD_RE.finditer(_text):
+        if _qa_unmet_match_exempt(_text, _m):
+            continue
+        _hits.append(_m.group(0).strip())
+    return list(dict.fromkeys(_h for _h in _hits if _h))
+
+
+def _qa_neg_pass_exempt(text: str, match: re.Match) -> bool:
+    """否定式通过短语实际是否定发现或已闭环项，不构成本轮未放行。
+
+    否定谓语作名词修饰的条件短语（「未满足的放行条件」），被否定发现（未发现/
+    不存在/没有任何）或闭环动作（已经闭环）交接时表示无未达成项，不能读成「未放行」；
+    同一子句随后仍有待验证/未确认情态时条件尚未成立，不适用该豁免。
+    """
+    _left, _right, _clause = _qa_clause_bounds(text, match)
+    # 条件闭环后到结论判词所在陈述句末仍带待验证/未确认情态时条件未成立。
+    if _QA_PENDING_VERIFY_RE.search(_qa_verify_guard_scope(text, match.end())):
+        return False
+    if _QA_UNMET_DISCOVERY_NEG_RE.search(text[_left:match.start()]):
+        return True
+    return bool(_QA_UNMET_CLOSED_ITEM_RE.search(_clause))
+
+
+def _qa_neg_pass_hits(text: str) -> list[str]:
+    """否定式通过命中；被否定发现/闭环交接的未达成条件短语不计数。"""
+    _hits: list[str] = []
+    for _m in _QA_NEG_PASS_RE.finditer(text or ""):
+        if _qa_neg_pass_exempt(text, _m):
+            continue
+        _hits.append(_m.group(0).strip())
+    return list(dict.fromkeys(_h for _h in _hits if _h))
+
+
+def _qa_summary_keyword_hits(text: str) -> list[str]:
+    """汇总失败词命中；落在未达成条件短语且已豁免的片段不算失败。"""
+    _text = text or ""
+    _condition_matches = [
+        _m for _m in _QA_UNMET_STANDARD_RE.finditer(_text)
+        if _qa_unmet_match_exempt(_text, _m)]
+    _hits: list[str] = []
+    for _m in _QA_SUMMARY_KEYWORD_RE.finditer(_text):
+        if any(_c.start() <= _m.start() < _c.end() for _c in _condition_matches):
+            continue
+        _hits.append(_m.group(0).strip())
+    return list(dict.fromkeys(_h for _h in _hits if _h))
+
+
 # 部分通过 = 未全部通过（部分用例通过 / tests partially passed）。
 _QA_PARTIAL_PASS_RE = re.compile(
-    r"(?:partially|partly)\s*(?:pass(?:ed)?|succeed(?:ed)?|ok)"
-    r"|(?:部分|部份)\s*(?:用例|测试|检查|项)?\s*(?:通过|合格)"
+    r"(?:partially|partly)\s*(?:pass(?:ed)?|succeed(?:ed)?|ok|approv(?:ed)?|accepted)"
+    r"|(?:部分|部份)\s*(?:用例|测试|检查|项)?\s*(?:通过|合格|放行|合入)"
     r"|(?:some|only\s+some)\s+(?:tests?|checks?|cases?)\s+(?:pass(?:ed)?|succeed(?:ed)?)",
     re.IGNORECASE,
 )
@@ -396,8 +767,9 @@ _QA_SUMMARY_SUGGEST_RE = re.compile(
     re.IGNORECASE,
 )
 # 显式通过结论：用于放行“仅含建议/低判断项”的项数汇总。
+# Issue #7413：显式「结论：放行 / 准予合入 / 可合入」与「结论：通过」等价。
 _QA_EXPLICIT_PASS_RE = re.compile(
-    r"结论\s*[:：]?\s*(?:为|是)?\s*(?:通过|pass(?:ed)?\b|✅)",
+    r"结论\s*[:：]?\s*(?:为|是)?\s*(?:" + _QA_ACQUIT_PAT + r"|pass(?:ed)?\b|✅)",
     re.IGNORECASE,
 )
 # 无轴标签的“N 项需修复”汇总（N > 0 即视为未通过）。
@@ -440,8 +812,563 @@ _QA_ZERO_FAIL_RATE_RE = re.compile(
     r"|(?:零|0)\s*(?:%|％)?\s*(?:的)?\s*(?:失败率|失败数|失败次数)"
 )
 
-# 通过语义（在失败语义之后判定）
-_QA_PASS_TERMS = ("通过", "✅")
+# 缺陷名词的唯一来源：残留缺陷计数与「已闭环计数」剔除共用同一份名词表，
+# 「缺失/失败」直接取自失败词根 _QA_SIGNAL_ROOTS，不另立子集。
+# 英文缺陷名词从 _QA_FAIL_EN_ROOTS 派生，不另立平行词表；block/issue 是可数状态
+# 与编号指代，不进入残留计数，避免「fix issue 2」被读成 2 个缺陷。
+# 可计数的事件缺陷（crash/exception/timeout/regression/missing）与 bug 等同列：
+# 事件缺陷的闭环叙述（「2 exceptions have been fixed」）必须进入项数对账，否则闭环动词
+# 无处抵扣，残留的英文失败词根会让整句判 fail。
+_QA_DEFECT_EN_NOUN_FORMS = {
+    "bug": "bugs?",
+    "defect": "defects?",
+    "problem": "problems?",
+    "error": "errors?",
+    # fail/failure 与中文「失败」同义；缺失会让「2 failures fixed」落回失败词扫描，
+    # 与「2 个失败已修复」判 pass 的口径分裂。
+    "fail": "fails?",
+    "failure": "failures?",
+    "crash": "crash(?:es)?",
+    "exception": "exceptions?",
+    "timeout": "timeouts?",
+    "regress": "regressions?",
+    "missing": "missing",
+}
+_QA_DEFECT_EN_NOUNS = tuple(
+    _r for _r in _QA_FAIL_EN_ROOTS if _r in _QA_DEFECT_EN_NOUN_FORMS)
+_QA_DEFECT_ZH_NOUNS = (
+    "缺陷", "漏洞", "问题", "故障", "异常",
+) + tuple(_r for _r in _QA_SIGNAL_ROOTS if _r in ("缺失", "失败"))
+# 英文缺陷名词接受复数（crashes/regressions/missing），否则「2 bugs have been fixed」
+# 的计数段只吃到「bug」，残留的 s 把闭环承接判断带离计数。
+# 缺陷/事件名词作另一产物名词的修饰语（「1 regression test」「1 crash test」）时，
+# 计数对象是产物而非缺陷，不计入缺陷面；只拦截后接产物名词的复合形态。
+_QA_EN_ARTIFACT_NOUNS_PAT = (
+    r"(?:tests?|testing|cases?|suites?|scenarios?|configs?|configurations?|logs?|"
+    r"reports?|messages?|docs?|documents?|fix(?:es)?|patch(?:es)?|scripts?|plans?|"
+    r"reviews?|checks?|runs?|results?|outputs?|handlers?|features?|builds?|"
+    r"coverage|files?|templates?|warnings?|metrics?|notifications?|examples?|"
+    r"samples?|fixtures?|mocks?|benchmarks?|datasets?|records?|entries?|tables?|"
+    r"maps?|fields?|labels?|tags?|values?|counts?|rates?|tools?|modules?|"
+    r"components?|utilities?|packages?|libraries|plugins?|frameworks?|systems?|"
+    r"services?|pipelines?|jobs?)(?!\w)")
+_QA_EN_NOUN_HEAD_GUARD = r"(?!\s+" + _QA_EN_ARTIFACT_NOUNS_PAT + r")"
+# 中文缺陷/事件名词后接产物名词（「异常测试」「缺陷用例」）时，计数对象是产物而非
+# 缺陷，与英文产物名词守卫同口径，避免把已闭环缺陷旁新增的测试/用例算作残留。
+_QA_ZH_ARTIFACT_NOUNS_PAT = (
+    r"(?:测试|用例|案例|场景|配置|日志|报告|消息|文档|修复|补丁|脚本|计划|"
+    r"评审|检查|运行|结果|输出|处理|功能|构建|覆盖|文件|模板|告警|警告|指标|"
+    r"通知|示例|样例|夹具|基准|数据集|记录|条目|字段|标签|数值|计数|速率)")
+_QA_ZH_NOUN_HEAD_GUARD = r"(?!" + _QA_ZH_ARTIFACT_NOUNS_PAT + r")"
+_QA_DEFECT_EN_NOUNS_PAT = (
+    r"(?:"
+    + "|".join(_QA_DEFECT_EN_NOUN_FORMS[_r] for _r in _QA_DEFECT_EN_NOUNS)
+    # 英文名词须止于词边界，避免「crash」前缀吞掉动词「crashed」，使计数段
+    # 截短后把词尾误当闭环承接。
+    + r")(?!\w)" + _QA_EN_NOUN_HEAD_GUARD
+)
+_QA_DEFECT_ZH_NOUNS_PAT = (
+    r"(?:" + "|".join(_QA_DEFECT_ZH_NOUNS) + r")" + _QA_ZH_NOUN_HEAD_GUARD)
+_QA_DEFECT_NOUNS_PAT = (
+    r"(?:" + _QA_DEFECT_ZH_NOUNS_PAT + r"|" + _QA_DEFECT_EN_NOUNS_PAT + r")"
+)
+# 残余项名词：缺陷造物之外，「item/issue」也是独立残余项的主语（「1 issue remains」），
+# 与残留谓语的识别共用同一份名词表，避免同一串名词在未闭环/否定剔除里各写一份。
+_QA_RESIDUE_EN_NOUN_FORMS = {
+    "item": "items?",
+    "issue": "issues?",
+    **_QA_DEFECT_EN_NOUN_FORMS,
+}
+_QA_RESIDUE_EN_NOUNS = ("item", "issue") + _QA_DEFECT_EN_NOUNS
+_QA_RESIDUE_EN_NOUNS_PAT = (
+    r"(?:"
+    + "|".join(_QA_RESIDUE_EN_NOUN_FORMS[_r] for _r in _QA_RESIDUE_EN_NOUNS)
+    + r")(?!\w)" + _QA_EN_NOUN_HEAD_GUARD
+)
+# 缺陷计数修饰语：数量与缺陷名词之间允许描述缺陷本身的形容词（「1 new bug」
+# 「2 个严重缺陷」），不改变计数本身的正数量语义。
+_QA_DEFECT_ADJ_PAT = (
+    r"\s*(?:(?:new|known|open|severe|serious|outstanding|remaining|"
+    r"新增|新|严重|重大|遗留|未修复的?)\s*)*")
+_QA_DEFECT_COUNT_PAT = (
+    _QA_DEFECT_QTY + r"\s*(?:个|处|项|条|类)?" + _QA_DEFECT_ADJ_PAT
+    + _QA_DEFECT_NOUNS_PAT)
+# 正数量缺陷计数（「2 个 bug」「缺陷 2 处」「本轮 2 个问题」）不依赖前导动词：
+# 任意正数量的缺陷计数都说明本轮仍有失败面，不能被零值/历史闭环豁免吞成通过。
+# 计数接受「数量+名词」与「名词+数量」的排布。
+_QA_RESIDUAL_DEFECT_RE = re.compile(
+    _QA_DEFECT_NOUNS_PAT + r"\s*" + _QA_DEFECT_QTY + r"\s*(?:个|处|项|条|类)?"
+    r"|" + _QA_DEFECT_COUNT_PAT,
+    re.IGNORECASE,
+)
+# 非失败限定语（「不阻塞/预期行为/可接受/误报…」）：残留缺陷的限定与承接锚点的
+# 词表。命中限定的计数仍属建议或既有预期，不构成本轮未闭环；
+# 「预期」须带正向限定词，裸「预期」会把「未达预期/超出预期」读成放行。
+_QA_NONFAIL_QUALIFIERS = (
+    r"不阻塞|不阻断|不阻挡|非阻塞|未阻塞|无阻塞|"
+    r"为预期|属预期|符合预期|预期行为|预期内|"
+    r"as\s+expected|expected\s+behavio(?:u)?r|by\s+design|acceptable|可接受|"
+    r"误报|误判|可忽略|已忽略|已排除")
+# 残留缺陷计数的非失败限定：建议/低判断项复用汇总语义同一份口径
+# （_QA_SUMMARY_SUGGEST_RE），另加 _QA_NONFAIL_QUALIFIERS。
+_QA_RESIDUAL_QUALIFIER_RE = re.compile(
+    _QA_SUMMARY_SUGGEST_RE.pattern + r"|" + _QA_NONFAIL_QUALIFIERS,
+    re.IGNORECASE,
+)
+# 承接限定的主语锚点：限定语所在子句以指代/总括副词（均/都/全部…）或限定语本身
+# 开篇时，限定作用于缺陷计数；另起主语的子句（「2 个缺陷，接口不阻塞」的「接口」）不承接。
+_QA_NEXT_CLAUSE_ANCHOR_RE = re.compile(
+    r"\s*(?:均|都|全部|皆|均属|均为|均不|均可|均未|这些|上述|以上|该|其|这"
+    r"|" + _QA_NONFAIL_QUALIFIERS + r"|" + _QA_SUMMARY_SUGGEST_RE.pattern + r")",
+    re.IGNORECASE,
+)
+# 已闭环的缺陷计数不是残留（「已修复 2 个问题」「2 个问题均已闭环」「2 bugs fixed」）。
+# 闭环动作复用 _QA_CLOSED_VERB_PAT / _QA_CLOSED_FAMILY / _QA_CLOSED_TAIL_PAT /
+# _QA_CLOSED_INPROGRESS_GUARD；动词与计数之间只接受不跨子句、不跨失败信号的中性
+# 修饰（「已修复本轮发现的 2 个问题」），英文动词接受助动词与复数名词。
+_QA_CLOSED_EN = r"(?:fixed|closed|resolved|addressed|handled|done)"
+# 未完成的闭环：not/never 落在助动链或中性间隙、un- 前缀（unfixed/unresolved…）
+# 与尾缀 yet，以及中文「无/没/未…修复」都表示未闭环，闭环动作及其间隙不得跨过。
+# 待修情态的中文与英文词表同时供闭环边界与承接间隙使用，避免只挡紧邻单字、
+# 被「will get fixed / need getting fixed / remain to get fixed」这类修饰链绕过。
+_QA_CLOSED_PENDING_EN = (
+    "will", "would", "shall", "should", "can", "could", "may", "might",
+    "must", "need", "needs", "remain", "remains", "remaining",
+    "expected", "scheduled", "being", "to", "get", "getting",
+)
+_QA_CLOSED_NEG_PAT = (
+    r"(?:\b(?:not|never|none|neither|nothing|no|zero)\b|\byet\b"
+    r"|un(?:fixed|resolved|closed|addressed|handled)\b"
+    # 缩写否定（haven't / didn't / weren't / cannot…）与完整形式同义：助动词 + n't
+    # 夹在计数与闭环动词之间时，闭环动作不成立（「2 bugs haven't been fixed」）。
+    r"|\b(?:have|has|had|is|are|was|were|do|does|did|ca|could|would|should|wo|ai)n['’]t\b"
+    r"|\bcannot\b"
+    # 情态/要求词（必须/须/要求/must）不是完成叙述：闭环动作不得越过情态/要求词，
+    # 否则「2 个问题必须修复」「2 bugs must be fixed」被读成已闭环。
+    r"|必须|须(?:要)?|要求"
+    # 「要修复」是待修；「主要/只要」不是，用后顾排除。
+    r"|(?<!主)(?<!只)要"
+    + "|" + "|".join(_QA_CLOSED_PENDING_ZH)
+    + r"|\b(?:" + "|".join(_QA_CLOSED_PENDING_EN) + r")\b"
+    r"|无法|没法|没能|没有|没|不能|不曾|尚未|未(?:能|曾)?)")
+_QA_CLOSED_EN_AUX_WORDS = ("have", "has", "had", "been", "is", "are", "were", "was", "be")
+# 闭环动词前的停接：否定词紧邻、助动链夹否定（have not been fixed）以及 un-
+# 前缀（unfixed）都不得成为闭环起点。将来/情态/不定式/进行中的主动词（will /
+# should / to / being…）同样不得成为起点，否则「2 bugs will be fixed」
+# 「2 bugs are to be fixed」「2 bugs being fixed」被读成已闭环。
+_QA_CLOSED_EN_BOUNDARY = (
+    "".join(r"(?<!\b" + _w + r"\s)" for _w in (
+        _QA_CLOSED_EN_AUX_WORDS + ("not", "never") + _QA_CLOSED_PENDING_EN))
+    + r"(?<![A-Za-z])")
+# 助动链之间可夹总括量词与时态副词（「they have all been fixed」
+# 「which is now fixed」）；否定词与待修情态词不进总括/时态副词集，
+# _QA_CLOSED_EN_BOUNDARY 的停接守卫继续拦截否定词与待修情态词。
+_QA_CLOSED_EN_SCOPE_WORDS = (
+    "all", "both", "each", "every", "now", "already", "finally", "subsequently",
+)
+_QA_CLOSED_EN_SCOPE = r"(?:" + "|".join(_QA_CLOSED_EN_SCOPE_WORDS) + r")\b"
+_QA_CLOSED_EN_AUX = (
+    r"(?:(?:(?:" + "|".join(_QA_CLOSED_EN_AUX_WORDS) + r")\b|"
+    + _QA_CLOSED_EN_SCOPE + r")\s+)*")
+# 指代/关系从句主语后的整笔闭环须带助动词或被动式（「they have been fixed」
+# 「which is fixed」），避免把另一主语的主动动作（「they fixed the build」）
+# 读成本批缺陷已闭环。
+_QA_CLOSED_EN_AUX_LEAD = (
+    r"(?:" + _QA_CLOSED_EN_SCOPE + r"\s+)*"
+    r"(?:" + "|".join(_QA_CLOSED_EN_AUX_WORDS) + r")\b\s+"
+    r"(?:(?:(?:" + "|".join(_QA_CLOSED_EN_AUX_WORDS) + r")\b|"
+    + _QA_CLOSED_EN_SCOPE + r")\s+)*")
+_QA_CLOSED_EN_PAT = _QA_CLOSED_EN_BOUNDARY + _QA_CLOSED_EN_AUX + _QA_CLOSED_EN
+_QA_CLOSED_EN_PASSIVE_PAT = (
+    _QA_CLOSED_EN_BOUNDARY + _QA_CLOSED_EN_AUX_LEAD + _QA_CLOSED_EN)
+# 闭环动词后接指代/总括宾语（「fixed them all」「fixed all of them」「fixed both」
+# 「fixed every one」）时，动作对象同指本批缺陷计数。
+_QA_EN_TOTAL_REF_OBJECT = (
+    r"(?:them\s+(?:all|both)"
+    r"|all\s+of\s+(?:them|which|these|those)"
+    r"|both\s+of\s+(?:them|which|these|those)"
+    r"|each\s+of\s+(?:them|which|these|those)"
+    r"|every\s+(?:one|of\s+(?:them|which|these|those))"
+    r"|all|both|each|them)(?![\w-])(?!\s+(?:of|all|both|each|every)\b)")
+# 同一「已闭环」动作作用于计数前或计数后时复用一份语法，避免各自复写导致停接集分裂。
+# 无前缀的裸闭环族（「修复 2 个」）仍须挡住紧邻的将来/在进行情态，
+# 否则「2 个问题将修复」会被读成已闭环。
+# 裸闭环动作后接另一宾语（「fixed the build」）时作用对象不是计数缺陷，
+# 该动作属于另一主语，不得抵扣同句缺陷计数。
+_QA_DEFECT_CLOSED_OBJECT_GUARD = (
+    r"(?!\s+(?:the|a|an|this|that|these|those|its|their|our|my|your|his|her|"
+    r"some|any|each|every)\s+[A-Za-z])")
+_QA_DEFECT_CLOSED_OBJECT_ACTION = (
+    _QA_CLOSED_EN_BOUNDARY + _QA_CLOSED_EN_AUX + _QA_CLOSED_EN
+    + r"\s+" + _QA_EN_TOTAL_REF_OBJECT)
+_QA_DEFECT_CLOSED_ACTION = (
+    r"(?:"
+    + _QA_CLOSED_VERB_PAT + _QA_CLOSED_INPROGRESS_GUARD
+    + r"|" + _QA_CLOSED_PENDING_GUARD + _QA_CLOSED_FAMILY
+    + _QA_CLOSED_TAIL_PAT + _QA_CLOSED_INPROGRESS_GUARD
+    + r"|" + _QA_CLOSED_EN_PAT
+    + r")" + _QA_DEFECT_CLOSED_OBJECT_GUARD)
+# 例外项数量后接名词同样是未闭环残余（「except 1 bug」「除 1 个外」）；数量后可接
+# 量词、描述缺陷的形容词与缺陷/项名词，也可收尾（「except 1」）。
+_QA_EXCEPTION_QTY_NOUN_PAT = (
+    _QA_DEFECT_QTY + r"\s*(?:个|处|项|条|类)?"
+    + _QA_DEFECT_ADJ_PAT
+    + r"(?:" + _QA_RESIDUE_EN_NOUNS_PAT + r"|" + _QA_DEFECT_NOUNS_PAT + r")?")
+# 整笔闭环后的例外项仍是残留（「all fixed except 1 bug」「both fixed apart from
+# the crash」）：例外短语引出剩余项时，整笔抵扣不成立。except/apart from/other
+# than/save 接受数量或「冠词+名词」；but 仅承接新增/未修复的缺陷计数（「but 1 new
+# bug found」），数量后须落到非产物修饰的缺陷名词，否则「but 20 tests pass」
+# 「but 1 regression test added」这类另起主语的后续事实会被误当例外；中文例外
+# 只认处于子句起始（前接标点、空白或转折/限定词）的「除/除了」并带外/以外/之外/
+# 除外/例外或子句边界收尾，复合动词后缀的「除」不作例外标记。
+_QA_CLOSED_EXCEPTION_EN_LEADS = r"(?:except(?:\s+for)?|apart\s+from|other\s+than)"
+_QA_CLOSED_EXCEPTION_ZH_MARK = r"(?:外|以外|之外|除外|例外)"
+_QA_CLOSED_EXCEPTION_ZH_LEAD = (
+    r"(?<![\u4e00-\u9fff])(?:(?:但是?|不过|只是|唯有|只有|甚至|而)\s*)?")
+_QA_BUT_RESIDUE_PAT = (
+    _QA_DEFECT_QTY + r"\s*(?:个|处|项|条|类)?"
+    + _QA_DEFECT_ADJ_PAT + _QA_DEFECT_NOUNS_PAT)
+_QA_CLOSED_EXCEPTION_PAT = (
+    r"(?:(?:" + _QA_CLOSED_EXCEPTION_EN_LEADS + r"\s+"
+    + r"(?:(?:the|a|an)\s+" + _QA_DEFECT_ADJ_PAT + r"[A-Za-z]+"
+    + r"|" + _QA_EXCEPTION_QTY_NOUN_PAT + r"))"
+    + r"|\bsave\s+" + _QA_DEFECT_QTY
+    + r"|\bbut\s+" + _QA_BUT_RESIDUE_PAT
+    + r"|" + _QA_CLOSED_EXCEPTION_ZH_LEAD + r"除了\s*" + _QA_EXCEPTION_QTY_NOUN_PAT
+    + r"(?:\s*" + _QA_CLOSED_EXCEPTION_ZH_MARK + r")?"
+    + r"|" + _QA_CLOSED_EXCEPTION_ZH_LEAD + r"除(?:去)?\s*" + _QA_EXCEPTION_QTY_NOUN_PAT
+    + r"(?:\s*" + _QA_CLOSED_EXCEPTION_ZH_MARK
+    + r"|\s*(?=[，,；;。.！!？?\n]|$))"
+    + r"|(?:只有|仅有|仅剩|只剩|只剩下?|唯独)\s*" + _QA_EXCEPTION_QTY_NOUN_PAT
+    + r"\s*" + _QA_CLOSED_EXCEPTION_ZH_MARK
+    + r")")
+# 中性修饰不得跨过否定/未完成形态，否则「2 bugs have not been fixed」的 not
+# 会被当修饰吞掉，把未修复读成已闭环。闭环动作与计数同子句时允许中性修饰链
+# （「were identified and resolved」）；跨逗号的后续子句须紧跟闭环动词，不得先出现
+# 另一主语名词，否则「2 个问题，构建已修复」会把「构建」的闭环读成本项已闭环。
+# 闭环动作后置时可跨较长的中性说明，前置时只跨短修饰以免越过另一主语；后置与
+# 前置间隙共用同一份中性修饰构造，长度上限按闭环动作在计数之前或之后的语义区分。
+# 闭环动作不得跨过引入/遗留/仍有类残留事件，否则「修复引入了 1 个新 bug」会被
+# 读成对新增缺陷的闭环。
+_QA_DEFECT_RESIDUE_EVENT_ZH = (
+    r"(?:引入|新增(?!的)|遗留|剩余|导致|产生|带来|出现|"
+    r"仍有|尚有|还有|仍存在|仍然存在|依然存在)"
+)
+_QA_DEFECT_CLOSED_GAP_BODY = (
+    r"(?:(?!" + _QA_CLOSED_NEG_PAT + r")"
+    r"(?!" + _QA_DEFECT_RESIDUE_EVENT_ZH + r")"
+    r"[^。.；;，,\n0-9" + _QA_FAILURE_SIGNAL_LEADS + r"]){0,%d}?")
+_QA_DEFECT_CLOSED_TAIL_GAP = _QA_DEFECT_CLOSED_GAP_BODY % 40
+_QA_DEFECT_CLOSED_LEAD_GAP = _QA_DEFECT_CLOSED_GAP_BODY % 16
+_QA_DEFECT_CLOSED_LEAD_RE = re.compile(
+    _QA_DEFECT_CLOSED_ACTION + _QA_DEFECT_CLOSED_LEAD_GAP + r"$",
+    re.IGNORECASE,
+)
+_QA_EN_BATCH_SUBJECT = (
+    r"(?:both|all|each|every)\b(?:\s+(?:the\s+)?" + _QA_DEFECT_ADJ_PAT
+    + _QA_RESIDUE_EN_NOUNS_PAT + r")?")
+_QA_EN_REF_OBJECT = (
+    r"(?:which|whom|them|these|those|the(?:\s+" + _QA_DEFECT_ADJ_PAT
+    + _QA_RESIDUE_EN_NOUNS_PAT + r")?)")
+_QA_EN_REF_SUBJECT = (
+    r"(?:(?:both|all|each|every)\s+of\s+" + _QA_EN_REF_OBJECT
+    + r"|(?:they['’]ve|they['’]re|it['’]s|that['’]s|which['’]s|"
+    + r"they|them|these|those|it|which|that)\b)")
+# 缩写主语（they're / it's）自带系动词，后续直接承接总括/时态副词与闭环动作
+# （「they're all fixed」）。
+_QA_EN_CONTRACTED_REF_SUBJECT = r"(?:they['’]re|it['’]s|that['’]s|which['’]s)\b"
+_QA_CLOSED_EN_CONTRACTED_PAT = (
+    _QA_CLOSED_EN_BOUNDARY
+    + r"(?:" + _QA_CLOSED_EN_SCOPE + r"\s+)*" + _QA_CLOSED_EN)
+# 零残留：否定/零数量主语后的残余谓语（「none remain」「neither remains」
+# 「none of the 2 issues are pending」）。整笔抵扣与否定剔除共用同一份口径。
+_QA_ZERO_RESIDUE_PAT = (
+    r"(?:none|neither|no|zero|nothing|(?<![\d.])0(?![\d]))\s+"
+    r"(?:of\s+)?(?:(?:them|these|those|the|which)\s+)?(?:" + _QA_DEFECT_QTY + r"\s+)?"
+    r"(?:" + _QA_DEFECT_ADJ_PAT + _QA_RESIDUE_EN_NOUNS_PAT + r"\s+)?"
+    r"(?:(?:are|is|were|was|been|be)\s+)?"
+    r"(?:still\s+|yet\s+)?"
+    r"(?:remain(?:s|ing)?|unresolved|unfixed|pending|open|outstanding|left)\b"
+)
+# 缺陷计数后由逗号/句号/分号/连词引出的整笔闭环（「2 bugs found, both were fixed」
+# 「introduced 2 bugs. Both have been fixed.」「2 bugs found; none remain」）；指代/
+# 关系从句主语须带助动词或被动式，避免把另一主语的主动动作读成同批缺陷已闭环。
+# 句号引出的子句由总括/指代主语、指代或同批宾语，或总括量词（均已/全部/都/皆）
+# 引出；句号后裸「修复了 X」的主体已换到另一事物（「发现 2 个问题。修复了构建」），
+# 不承接同句缺陷计数。
+_QA_PERIOD_CLOSED_ZH = (
+    _QA_CLOSED_LEAD_ADVERB_PAT
+    + r"(?:已\s*)?(?:" + "|".join(_QA_CLOSED_SCOPES) + r")\s*(?:已\s*)?"
+    + _QA_CLOSED_FAMILY + _QA_CLOSED_TAIL_PAT
+    + _QA_CLOSED_INPROGRESS_GUARD
+    + _QA_DEFECT_CLOSED_OBJECT_GUARD)
+# 闭环子句可由标点引出（可跟 and/then），也可由裸连词直接引出。
+_QA_TAIL_CONJ_TEMPLATE = (
+    r"(?:{punct}\s*(?:\b(?:and|then)\b\s*)?|\b(?:and|then)\b\s+)")
+_QA_CLOSED_TAIL_CONJ = _QA_TAIL_CONJ_TEMPLATE.format(punct=r"[,，;；]")
+_QA_ZERO_RESIDUE_CONJ = _QA_TAIL_CONJ_TEMPLATE.format(punct=r"[,，;；.。]")
+_QA_DEFECT_CLOSED_TAIL_RE = re.compile(
+    r"^\s*" + _QA_DEFECT_CLOSED_TAIL_GAP + r"\s*(?:"
+    # 逗号/无分隔：裸闭环动作可承接同子句计数（「2 bugs fixed」「2 bugs found, fixed」），
+    # 总括词（both/all/each/every）后置承接同句计数。
+    r"(?:[,，]\s*)?(?:" + _QA_EN_BATCH_SUBJECT + r"\s+)?"
+    + _QA_DEFECT_CLOSED_ACTION
+    # 分号只用于总括形态（「2 bugs found; both are resolved」）；分号后的裸闭环动作
+    # 属于另一主语（「; fixed the build」），不承接同句计数。
+    + r"|" + _QA_CLOSED_TAIL_CONJ + _QA_EN_BATCH_SUBJECT + r"\s+"
+    + _QA_DEFECT_CLOSED_ACTION
+    + r"|" + _QA_CLOSED_TAIL_CONJ + _QA_EN_REF_SUBJECT + r"\s+"
+    + _QA_CLOSED_EN_PASSIVE_PAT
+    + r"|" + _QA_CLOSED_TAIL_CONJ + _QA_EN_CONTRACTED_REF_SUBJECT + r"\s+"
+    + _QA_CLOSED_EN_CONTRACTED_PAT
+    + r"|" + _QA_CLOSED_TAIL_CONJ + _QA_DEFECT_CLOSED_OBJECT_ACTION
+    + r"|[.。]\s*(?:" + _QA_EN_BATCH_SUBJECT + r"\s+" + _QA_DEFECT_CLOSED_ACTION
+    + r"|" + _QA_EN_REF_SUBJECT + r"\s+" + _QA_CLOSED_EN_PASSIVE_PAT
+    + r"|" + _QA_EN_CONTRACTED_REF_SUBJECT + r"\s+" + _QA_CLOSED_EN_CONTRACTED_PAT
+    + r"|" + _QA_DEFECT_CLOSED_OBJECT_ACTION
+    + r"|" + _QA_PERIOD_CLOSED_ZH
+    + r")"
+    + r"|" + _QA_ZERO_RESIDUE_CONJ + r"(?:" + _QA_ZERO_RESIDUE_PAT + r")"
+    + r")(?!\s*[,，]?\s*" + _QA_CLOSED_EXCEPTION_PAT + r")",
+    re.IGNORECASE,
+)
+# 带显式数量的英文闭环（「2 bugs fixed」「2 were fixed」）：数量与可选缺陷名词之后
+# 接英文闭环动作，用于把发现数与被修复数按同一批缺陷对账（「2 bugs found, 2 were
+# fixed」只计发现数，不重复累加修复数）。
+_QA_CLOSED_QTY_EN_RE = re.compile(
+    r"(?<![#A-Za-z0-9_])(?P<n>" + _QA_DEFECT_QTY + r")\s*(?:个|处|项|条|类)?\s*"
+    r"(?:" + _QA_DEFECT_EN_NOUNS_PAT + r"\s+)?" + _QA_CLOSED_EN_PAT,
+    re.IGNORECASE,
+)
+# 部分闭环的英文分母（「1 of 2 bugs fixed」「1 out of the 2 bugs was fixed」）：
+# 已闭环数量是 of 前的分子，of 后的总数只界定声明规模，不得被当成已修复数。
+_QA_PARTIAL_OF_QTY_RE = re.compile(
+    r"(?P<n>" + _QA_DEFECT_QTY + r")\s+(?:of|out\s+of)\s+(?:the\s+)?$",
+    re.IGNORECASE,
+)
+# 残余谓语的带数量形态：数量 + 可选 of 指代 + 可选缺陷/项名词 + 可选 still/yet +
+# 未闭环谓语。没有正数量时只有 still 能构成残余，避免「pending deployment」
+# 这类中性叙述被读成本轮未闭环；open 仅接受「N <名词> open」或「N still open」，
+# 避免「2 open source libraries」被误判。数量取自 _QA_DEFECT_QTY 的同一份词表。
+# 残余谓语前可选系动词（「1 is still open」「1 issue is open」），与「1 item still
+# open」同属未闭环残余；open 分支的系动词不可省略，否则以 open 作前置修饰语的
+# 产物名词（「2 open source libraries」）会被读成未闭环项。
+_QA_RESIDUE_COPULA = r"(?:(?:are|is|were|was|be|been)\s+)?"
+_QA_RESIDUE_OF = (
+    r"(?:of\s+(?:(?:them|these|those|the)\s+)?(?:" + _QA_DEFECT_QTY + r"\s+)?)")
+# 残余项数量须为正；从 _QA_DEFECT_QTY 派生并排除中文「零」，否则「零个待处理」会被
+# 读成残余。与缺陷数量词表同源，避免平行词表各自漂移。
+_QA_RESIDUE_POSITIVE_QTY = _QA_DEFECT_QTY.replace("零", "")
+_QA_RESIDUE_QTY_PAT = (
+    r"\b" + _QA_DEFECT_QTY + r"\s+" + _QA_DEFECT_ADJ_PAT + _QA_RESIDUE_OF + r"?\s*(?:"
+    + _QA_RESIDUE_EN_NOUNS_PAT + r"\s+)?" + _QA_RESIDUE_COPULA
+    + r"(?:still\s+|yet\s+)?"
+    r"(?:remain(?:s|ing)?|unresolved|unfixed|pending)\b"
+    r"|\b" + _QA_DEFECT_QTY + r"\s+" + _QA_DEFECT_ADJ_PAT + r"(?:"
+    + _QA_RESIDUE_EN_NOUNS_PAT + r"\s+" + _QA_RESIDUE_COPULA + r"(?:still\s+)?open"
+    r"|still\s+open"
+    r"|(?:are|is|were|was|be|been)\s+(?:still\s+)?open"
+    r")\b"
+    # 前置残余形容词（「has 2 open issues」「two unresolved issues」）：残余语义由
+    # 形容词承担，数量后直接是缺陷/项名词。
+    r"|\b" + _QA_DEFECT_QTY + r"\s+(?:open|outstanding|unresolved|unfixed|pending|left)\s+"
+    + _QA_RESIDUE_EN_NOUNS_PAT
+    # 单数缺陷由冠词指代（「a crash remains」），与带数量的残余项同口径。
+    + r"|\b(?:the|a|an)\s+" + _QA_DEFECT_ADJ_PAT + _QA_RESIDUE_EN_NOUNS_PAT
+    + r"\s+" + _QA_RESIDUE_COPULA
+    + r"(?:still\s+|yet\s+)?"
+    r"(?:remain(?:s|ing)?|unresolved|unfixed|pending)\b"
+    # 无数词的裸残余谓词（「1 outstanding」「1 left」）只在子句收尾处成立；
+    # 后接缺陷名词的「1 outstanding bug」属于缺陷计数对账。
+    r"|\b" + _QA_RESIDUE_POSITIVE_QTY + r"\s+(?:outstanding|left)\b"
+    r"(?=\s*(?:[,，;；。.\n]|$))"
+    # 中文残余项：数量 + 量词 + 待修谓语/遗留，或无名词的「剩余/还有 N 个」。
+    # 谓词后接「的」是名词修饰（「1 个待处理的问题」），不算独立残余项。
+    r"|" + _QA_RESIDUE_POSITIVE_QTY + r"\s*(?:个|处|项|条)\s*(?:仍|尚|还)?\s*"
+    r"(?:待处理|待办|未处理|未解决|未修复|遗留|未闭环|待修复|待整改)(?!的)"
+    # 前置残余数量只在子句收尾成立：「剩余 1 个」「还有 1 个」是残留项，
+    # 「剩余 1 Optional 不阻断」「剩余 3 个文件」只是中性说明。
+    r"|(?:剩余|还有|还剩|还剩下|剩下|余下|仍有|尚有)\s*"
+    + _QA_RESIDUE_POSITIVE_QTY + r"\s*(?:个|处|项|条)?"
+    r"\s*(?=\s*(?:[，,；;。.\n]|$))"
+)
+# 残余谓语的缺陷名词须是名词短语中心词：后接实词（「crash reporting」
+# 「regression guards」）或在并列修饰语后落到产物名词（「crash and exception
+# handling」）时，缺陷名词只是修饰语，残余谓语指向产物；后接标点、语法功能词、
+# 副词（「bugs everywhere」）或谓语动词（「regression persists」）时缺陷名词是中心词。
+# 语法功能词含介词/连词与待修情态、助动词：情态与助动词从闭环词表派生，
+# 避免增改时同步遗漏。副词中的 -ly 形态由词尾识别，名词性 -ly 词不作副词截断短语；
+# 非名词性 -ly 词按副词收束短语（「bugs yesterday」「bugs severely affecting production」，
+# 而「anomaly detection」「family handling」中的 -ly 名词是复合名词修饰语）。
+_QA_EN_LY_NON_ADVERBS = (
+    "anomaly", "early", "family", "supply", "assembly", "reply", "ally", "belly", "jelly",
+    "lily", "monopoly", "penalty", "colony", "rally", "tally", "bully", "dolly",
+    "holly", "folly", "ply", "fly", "butterfly", "july", "italy", "sicily",
+    "friendly", "costly", "lively", "lovely", "ugly", "silly", "deadly", "elderly",
+    "lonely", "timely", "daily", "weekly", "monthly", "yearly", "curly", "chilly",
+    "holy", "orderly",
+)
+_QA_EN_LY_WORD = (
+    r"(?!(?:" + "|".join(_QA_EN_LY_NON_ADVERBS) + r")\b)[A-Za-z]+ly")
+_QA_EN_GRAMMAR_WORDS = (
+    r"(?:" + "|".join(dict.fromkeys((
+        "of", "in", "on", "at", "to", "for", "from", "with", "without",
+        "during", "after", "before", "under", "over", "into", "onto", "upon",
+        "against", "about", "across", "around", "through", "between", "among",
+        "within", "by", "as", "than", "like", "via", "per", "since", "until",
+        "despite", "except", "including", "that", "which", "who", "whom",
+        "whose", "where", "when", "while", "whereas", "because", "if", "unless",
+        "though", "although", "whether", "then", "do", "does", "did", "not",
+        "no", "never",
+        *_QA_CLOSED_EN_AUX_WORDS,
+        *_QA_CLOSED_PENDING_EN,
+    ))) + r")"
+)
+# 限定词/数量词标志名词短语结束（「bugs a lot」「bugs many times」）；后续成分属于
+# 状语短语，缺陷名词仍为残余谓语中心词。限定词属闭合语法类，不是副词枚举。
+_QA_EN_DETERMINER_WORDS = (
+    r"(?:a|an|the|this|that|these|those|some|any|no|many|much|more|most|few|"
+    r"fewer|several|multiple|numerous|each|every|another|other|such|lots|tons|"
+    r"plenty|all|both|half)"
+)
+_QA_EN_ADVERB_WORDS = (
+    r"(?:everywhere|anywhere|somewhere|nowhere|here|"
+    r"there|again|too|already|often|always|soon|now|later|together|downstream|"
+    r"upstream|instead|otherwise|meanwhile|anyway|however|therefore|thus|hence|"
+    r"still|also|just|even|ever|yet|yesterday|today|tonight|tomorrow|overnight|"
+    r"twice|once|thrice|earlier|sometimes|sometime|overall|afterwards|afterward|"
+    r"beforehand|onward|onwards|backward|backwards|forward|forwards|upward|"
+    r"upwards|downward|downwards|inward|inwards|outward|outwards|abroad|ahead|"
+    r"behind|apart|alone|away|back|home|inside|outside|upstairs|downstairs|"
+    r"recently|lately|formerly|previously|finally|eventually|immediately|"
+    r"suddenly|gradually|constantly|continuously|frequently|occasionally|"
+    r"rarely|seldom|usually|normally|typically|generally|basically|actually|"
+    r"really|truly|simply|merely|only|exactly|entirely|fully|completely|mostly|"
+    r"largely|partly|slightly|almost|nearly|perhaps|maybe|probably|certainly|"
+    r"definitely|especially|temporarily|permanently|separately|automatically|"
+    r"manually|explicitly|implicitly|unexpectedly|correctly|properly|safely|"
+    r"quickly|slowly|silently|very|quite|rather|somewhat|fairly|pretty|"
+    r"enough|less|least|so|"
+    r"time\s+and\s+again|over\s+and\s+over|again\s+and\s+again|"
+    r"now\s+and\s+then|from\s+time\s+to\s+time)"
+)
+_QA_EN_PHRASE_VERBS = (
+    r"(?:remain(?:s|ed|ing)?|exist(?:s|ed|ing)?|persist(?:s|ed|ing)?|"
+    r"occur(?:s|red|ring)?|appear(?:s|ed|ing)?|seem(?:s|ed|ing)?)"
+)
+_QA_EN_BASE_STOP = (
+    r"(?:" + _QA_EN_GRAMMAR_WORDS + r"|" + _QA_EN_ADVERB_WORDS
+    + r"|" + _QA_EN_DETERMINER_WORDS + r"|" + _QA_EN_PHRASE_VERBS + r")"
+)
+# 非名词性 -ly 词一律作副词收束短语：缺陷名词后接 -ly 副词时（「bugs severely
+# affecting production」「regression heavily impacting users」）缺陷名词是短语中心词；
+# 名词性 -ly 词由 _QA_EN_LY_NON_ADVERBS 排除，复合名词修饰语不截断。
+_QA_EN_LY_ADVERB_STOP = _QA_EN_LY_WORD
+_QA_EN_PHRASE_STOP = (
+    r"(?:" + _QA_EN_BASE_STOP + r"|" + _QA_EN_LY_ADVERB_STOP + r")"
+)
+_QA_DEFECT_COORD_SEP = r"(?:\s*[,，]\s*|\s+(?:and|or)\s+)"
+_QA_DEFECT_COORD_MODIFIER = (
+    r"(?:(?:the|a|an|some)\s+)?" + _QA_DEFECT_ADJ_PAT + _QA_DEFECT_EN_NOUNS_PAT)
+# 并列缺陷名词共同修饰产物名词（「crash and exception handling」）时仍以产物为
+# 中心词；紧邻的实词若不是短语边界即构成该并列修饰语的产物中心名词。
+_QA_DEFECT_COORD_HEAD = (
+    _QA_DEFECT_COORD_SEP + _QA_DEFECT_COORD_MODIFIER
+    + r"(?:" + _QA_DEFECT_COORD_SEP + _QA_DEFECT_COORD_MODIFIER + r")*"
+    + r"\s+(?!" + _QA_EN_PHRASE_STOP + r"\b)[A-Za-z]+"
+)
+# 短语边界按结构识别：复数缺陷名词只能作中心词；-less 量词、复数名词 + of、
+# 前置副词 + 方向粒子与带宾语的分词短语均为名词后的状语/后置修饰，不构成复合名词。
+_QA_EN_DIRECTIONAL_PARTICLES = (
+    r"(?:away|back|down|up|out|off|on|over|around|through|apart|ahead|behind|"
+    r"inside|outside|home|abroad|forward|backward|upward|downward|inward|outward)"
+)
+_QA_EN_PHRASE_STRUCTURE = (
+    r"(?<=s)\s+(?=[A-Za-z])"
+    r"|\s+(?=(?:[A-Za-z]+less|[A-Za-z]+s\s+of)\b)"
+    r"|\s+(?=[A-Za-z]+\s+" + _QA_EN_DIRECTIONAL_PARTICLES + r"\b)"
+    r"|\s+(?=[A-Za-z]{3,}ing\s+(?!(?:" + _QA_EN_ARTIFACT_NOUNS_PAT
+    + r"|" + _QA_EN_PHRASE_STOP + r"\b))[A-Za-z]+)"
+)
+_QA_EN_PHRASE_BREAK = (
+    r"(?=(?:"
+    r"\s*(?:[;；:：。.!?！？]|$)"
+    r"|(?!" + _QA_DEFECT_COORD_HEAD + r")"
+    r"(?:\s*[,，]|\s+(?:and|or|but|so|yet)\b)"
+    r"|\s+(?=(?P<rep>[A-Za-z]+)\s+(?:after|upon|by|and)\s+(?P=rep)\b)"
+    r"|" + _QA_EN_PHRASE_STRUCTURE
+    + r"|\s+" + _QA_EN_PHRASE_STOP + r"\b"
+    + r"))"
+)
+# 未带显式数量的英文残余谓语（「introduced new bugs」「has regression」
+# 「caused crashes」「has an open issue」）同属未闭环缺陷；缺陷名词须为短语中心词，
+# 产物名词守卫与短语边界共同拦截「regression test」「crash reporting」等修饰语。
+_QA_RESIDUE_EN_PREDICATE_PAT = (
+    r"\b(?:introduc(?:e[sd]?|ing)|caus(?:e[sd]?|ing)|creat(?:e[sd]?|ing)|"
+    r"produc(?:e[sd]?|ing)|add(?:s|ed|ing)?|leav(?:e[sd]?|ing)|"
+    r"has|have|had|contain(?:s|ed|ing)?)\s+"
+    r"(?:(?:a|an|the|some)\s+)?"
+    + _QA_DEFECT_ADJ_PAT + _QA_RESIDUE_EN_NOUNS_PAT + _QA_EN_PHRASE_BREAK)
+_QA_RESIDUE_EN_PREDICATE_RE = re.compile(
+    _QA_RESIDUE_EN_PREDICATE_PAT, re.IGNORECASE)
+_QA_RESIDUE_POST_CLOSURE_LEAD = (
+    r"(?:[\s,，;；]|"
+    r"(?:now|already|finally|subsequently|and|then|it)\b)*")
+# 后续子句的整笔闭环与零残留：总括主语（「all have been fixed」）可承接裸被动式，
+# 指代/关系从句主语（「they have all been fixed」「all of which have been fixed」
+# 「which is now fixed」）须经助动链闭合；整笔闭环后带例外项仍是残留。
+_QA_RESIDUE_POST_CLOSURE_RE = re.compile(
+    r"^" + _QA_RESIDUE_POST_CLOSURE_LEAD + r"(?:"
+    r"(?:" + _QA_EN_BATCH_SUBJECT + r"\s+)?"
+    + _QA_CLOSED_EN_PAT
+    + r"|" + _QA_EN_REF_SUBJECT + r"\s+"
+    + _QA_CLOSED_EN_PASSIVE_PAT
+    + r"|" + _QA_EN_CONTRACTED_REF_SUBJECT + r"\s+"
+    + _QA_CLOSED_EN_CONTRACTED_PAT
+    + r")(?!\s*[,，]?\s*" + _QA_CLOSED_EXCEPTION_PAT + r")",
+    re.IGNORECASE)
+# 缺陷计数句里显式「仍未验证/未确认/未核实」或英文「N remains / N unresolved」
+# 时，闭环数量的自述不能吞掉残留。
+_QA_DEFECT_UNRESOLVED_RE = re.compile(
+    _QA_UNRESOLVED_CORE_PAT
+    + r"|(?:尚未|未|没有|没)\s*(?:被|全部|完全|能|经)?\s*(?:验证|验|确认|核实)"
+    + r"|" + _QA_RESIDUE_QTY_PAT
+    + r"|" + _QA_RESIDUE_EN_PREDICATE_PAT
+    + r"|\bstill\s+(?:remain(?:s|ing)?|unresolved|unfixed|pending|open)\b",
+    re.IGNORECASE,
+)
+# 无缺陷计数的独立残余项（「1 remains」「1 issue still open」）：带缺陷计数的子句已按
+# 整笔闭环抵扣，残余项落在另一子句（分号/句号分隔）而该子句没有缺陷计数可对账时，须单独识别。
+# 复用 _QA_RESIDUE_QTY_PAT 的名词/谓语口径，使独立残余项与带计数的残余项共用同一套识别；
+# 整笔闭环后的例外项（「all fixed other than 1」）没有计数可对账，同样在此单独成残留。
+_QA_DEFECT_STANDALONE_OTHER_RE = re.compile(
+    _QA_RESIDUE_QTY_PAT + r"|" + _QA_CLOSED_EXCEPTION_PAT, re.IGNORECASE)
+# 无数量的单数闭环叙述（「the crash was fixed」）：带定冠词/不定冠词的缺陷名词
+# 直接接英文闭环动作，视为该缺陷已闭环，不落入 unknown。
+_QA_SINGLE_DEFECT_CLOSED_RE = re.compile(
+    r"\b(?:the|a|an)\s+" + _QA_DEFECT_EN_NOUNS_PAT + r"\s+" + _QA_CLOSED_EN_PAT,
+    re.IGNORECASE)
+# 「无未验证项 / 0 个未确认 / none remain / none of the bugs are pending」是双重否定，
+# 须先剔除再做残留判定；零残留谓语取 _QA_ZERO_RESIDUE_PAT，与整笔抵扣同源。
+_QA_NEGATED_VERIFY_RE = re.compile(
+    r"(?:无|没有|没|不存在|未见|未发现|(?<![\d.])0(?![\d]))\s*"
+    r"(?:任何|的|个|条|项|处)?\s*(?:未\s*)?(?:验证|验|确认|核实)"
+    r"|" + _QA_ZERO_RESIDUE_PAT,
+    re.IGNORECASE,
+)
+# 中文数量词只用于对账的整数化，不参与计数识别。合数按位权拼接：
+# 二十 → 20、十二 → 12、二十三 → 23。
+_QA_ZH_DIGITS = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_QA_ZH_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+# 通过语义（在失败语义之后判定）。
+# Issue #7413：「放行/准予合入/可合入」是 QA 对「可以合入」的肯定结论，与「通过」同义；
+# 未收录放行语义会让结论落到 fail/unknown，合入被 409 误拦。「其余正常」同为无残留项
+# 的放行叙述，仅在全部失败语义判定之后生效。
+_QA_PASS_TERMS = (*_QA_ACQUIT_TERMS, "✅", "其余正常")
 
 # Issue #6228：门禁三态（pass / skipped_degraded / fail）。仅 fail 阻断合入。
 # 「自动合入跳过/降级」（如 pr-auto-merge G4 在 checks total_count=0、statuses
@@ -683,9 +1610,226 @@ def _qa_fail_hits(text: str) -> list[str]:
     _hits: list[str] = []
     _hits.extend(_t for _t in _QA_FAIL_TERMS if _t in text)
     _hits.extend(_w for _w in _QA_FAIL_WORDS if _w in text)
-    _hits.extend(_m.group(0).lower() for _m in _QA_FAIL_EN_WORD_RE.finditer(text))
     _hits.extend(_m.group(0).lower() for _m in _QA_FAIL_EN_RE.finditer(text))
     return list(dict.fromkeys(_hits))
+
+
+_QA_CLAUSE_BOUNDARY_RE = re.compile(r"[，,；;。.\n]")
+
+
+def _qa_zh_qty(token: str) -> int:
+    """中文数量词整数化（支持合数：二十=20、十二=12、二十三=23）。"""
+    _section = 0
+    _digit = 0
+    for _ch in token:
+        if _ch in _QA_ZH_DIGITS:
+            _digit = _QA_ZH_DIGITS[_ch]
+        elif _ch in _QA_ZH_UNITS:
+            _section += (_digit or 1) * _QA_ZH_UNITS[_ch]
+            _digit = 0
+    return _section + _digit
+
+
+def _qa_qty_value(matched: str) -> int:
+    """取数量片段里的正数量（阿拉伯数字、英文拼写数词、中文数词同口径取整）。"""
+    _digits = re.search(r"\d+", matched)
+    if _digits:
+        return int(_digits.group(0))
+    _en = re.search(r"[A-Za-z]+", matched)
+    if _en:
+        return _QA_QTY_EN.get(_en.group(0).lower(), 1)
+    _zh = re.search(r"[零一二三四五六七八九十百千两]+", matched)
+    if _zh:
+        return _qa_zh_qty(_zh.group(0))
+    return 1
+
+
+def _qa_count_qualified(text: str, match: re.Match) -> bool:
+    """判断某个缺陷计数是否带非失败限定（建议/不阻塞/预期/误报…）。
+
+    限定语可落在计数之前（「建议项：2 个问题」）或本子句之后（「2 个问题均不阻塞」）；
+    也能落在紧邻的纯谓语子句里（「2 个问题，均不阻塞合入」），但该子句须以指代/总括
+    副词开篇且不得另起缺陷计数或主语（「2 个缺陷，接口不阻塞」的「接口」不承接），
+    避免跨子句吞掉正数量失败面。
+    """
+    _lead = _QA_CLAUSE_BOUNDARY_RE.split(text[:match.start()])[-1]
+    _rest = _QA_CLAUSE_BOUNDARY_RE.split(text[match.end():])
+    _tail = _rest[0]
+    if _QA_RESIDUAL_QUALIFIER_RE.search(_lead + _tail):
+        return True
+    _next = _rest[1] if len(_rest) > 1 else ""
+    return bool(
+        _next and not _QA_RESIDUAL_DEFECT_RE.search(_next)
+        and _QA_NEXT_CLAUSE_ANCHOR_RE.match(_next)
+        and _QA_RESIDUAL_QUALIFIER_RE.search(_next))
+
+
+def _qa_strip_negated_residue(text: str) -> str:
+    """剔除「无未闭环」与「否定式零残留」短语。
+
+    残留项对账与失败词扫描共用这一份剔除，否则同一否定形态（「none of the crashes
+    remain」）在残留账目里被认作零残留、在失败词扫描里仍会命中缺陷名词。
+    """
+    return _QA_NEGATED_VERIFY_RE.sub(
+        "", _QA_NEGATED_UNRESOLVED_RE.sub("", text or ""))
+
+
+def _qa_span_overlaps(spans: list[tuple[int, int]], match: re.Match) -> bool:
+    """判断匹配片段是否与给定区间相交。"""
+    return any(_s < match.end() and match.start() < _e for _s, _e in spans)
+
+
+def _qa_defect_closure_qty(sentence: str, match: re.Match) -> int | None:
+    """同一缺陷计数之后最近一处显式闭环数量，无显式数量返回 ``None``。
+
+    只认带数量的闭环（「已修复 1 个」「1 个已修复」「2 fixed」），用于区分整笔闭环
+    （无数量）与部分闭环；数量取数值、中文数词或英文拼写数词。
+    """
+    _tail = sentence[match.end():]
+    _m = _QA_FIXED_QTY_RE.search(_tail)
+    if _m:
+        return _qa_qty_value(_m.group("fqty"))
+    _m = _QA_CLOSED_QTY_LEAD_RE.search(_tail)
+    if _m:
+        return _qa_qty_value(_m.group("n"))
+    _m = _QA_CLOSED_QTY_EN_RE.search(_tail)
+    if _m:
+        return _qa_qty_value(_m.group("n"))
+    return None
+
+
+def _qa_defect_balance(sentence: str) -> tuple[list[re.Match], int]:
+    """单句缺陷计数按项数对账，返回 ``(未限定计数匹配, 残留项数)``。
+
+    每个计数按自身闭环情况记账：带显式闭环数量时按数量抵扣（「2 个缺陷，只修复了
+    1 个」差额仍算残留）；无数量但同句闭环动作交接本项时整笔抵扣；否则计入残留。
+    否定式零残留（「none of the 2 issues remain」）先剔除，不产生残留计数。
+    """
+    _neg_spans = [m.span() for m in _QA_NEGATED_VERIFY_RE.finditer(sentence)]
+    _counts = [m for m in _QA_RESIDUAL_DEFECT_RE.finditer(sentence)
+               if not _qa_count_qualified(sentence, m)
+               and not _qa_span_overlaps(_neg_spans, m)]
+    if not _counts:
+        return _counts, 0
+    _residual = 0
+    for _m in _counts:
+        _qty = _qa_qty_value(_m.group(0))
+        _fixed = _qa_defect_closure_qty(sentence, _m)
+        # 「N of M bugs fixed」的分子才是已修复数；分母 M 只是声明规模。
+        _partial = _QA_PARTIAL_OF_QTY_RE.search(sentence[:_m.start()])
+        if _partial and (_fixed is not None
+                         or _QA_DEFECT_CLOSED_LEAD_RE.search(sentence[:_m.start()])
+                         or _QA_DEFECT_CLOSED_TAIL_RE.search(sentence[_m.end():])):
+            _residual += max(0, _qty - _qa_qty_value(_partial.group("n")))
+            continue
+        if _fixed is not None:
+            _residual += max(0, _qty - _fixed)
+            continue
+        if (_QA_DEFECT_CLOSED_LEAD_RE.search(sentence[:_m.start()])
+                or _QA_DEFECT_CLOSED_TAIL_RE.search(sentence[_m.end():])):
+            continue
+        _residual += _qty
+    if _residual <= 0:
+        _neg_spans = _neg_spans + [
+            m.span() for m in _QA_NEGATED_UNRESOLVED_RE.finditer(sentence)]
+        _count_spans = [m.span() for m in _counts]
+        if any(
+            not _qa_span_overlaps(_count_spans, m)
+            and not _qa_span_overlaps(_neg_spans, m)
+            for m in _QA_DEFECT_UNRESOLVED_RE.finditer(sentence)
+        ):
+            _residual = 1
+    return _counts, _residual
+
+
+def _qa_predicate_residue_closed(sentence: str, end: int) -> bool:
+    """英文残余谓语之后的后续叙述是否已整笔闭环或声明零残留。"""
+    _tail = sentence[end:]
+    if _QA_NEGATED_VERIFY_RE.search(_tail):
+        return True
+    return bool(_QA_RESIDUE_POST_CLOSURE_RE.match(_tail))
+
+
+def _qa_defect_residual(text: str) -> tuple[list[str], bool]:
+    """通用缺陷计数按项数对账，返回 ``(残留命中, 是否存在已闭环计数)``。
+
+    逐句对账（口径见 ``_qa_defect_balance``）；残留 > 0 即命中，全部抵扣则记为
+    已闭环叙述。
+    """
+    _hits: list[str] = []
+    _closed = False
+    # 换行划定可对账的完整叙述；中文句号与英文句点的后续子句（「both are
+    # resolved」「none remain」）仍可回指同句计数。
+    for _sent in re.split(r"\n", text or ""):
+        _counts, _residual = _qa_defect_balance(_sent)
+        if _residual > 0:
+            _hits.extend(_m.group(0).strip() for _m in _counts)
+        elif _counts or _QA_NEGATED_VERIFY_RE.search(_sent):
+            # 已闭环计数或显式「none remain」零残留都记为放行叙述。
+            _closed = True
+        # 分号子句可能没有缺陷计数可对账（「1 outstanding」「the crash was fixed」），
+        # 逐子句识别独立残余项与单数闭环；带计数的子句已按整笔对账，不重复记账。
+        for _clause_m in re.finditer(r"[^;；]+", _sent):
+            _clause = _clause_m.group(0)
+            if _QA_RESIDUAL_DEFECT_RE.search(_clause):
+                continue
+            _neg_spans = [m.span() for m in _QA_NEGATED_VERIFY_RE.finditer(_clause)]
+            _neg_spans += [
+                m.span() for m in _QA_NEGATED_UNRESOLVED_RE.finditer(_clause)]
+            _standalone = next(
+                (m for m in _QA_DEFECT_STANDALONE_OTHER_RE.finditer(_clause)
+                 if not _qa_span_overlaps(_neg_spans, m)), None)
+            _found = False
+            if _standalone:
+                # 独立残余项后由逗号/句号/连词引出的后续子句给出整笔闭环或零残留
+                # （「1 open issue remains, now fixed」「2 open issues were found,
+                # both were fixed」「. Both have been fixed.」「; none remain」）时，
+                # 独立残余项按闭环抵扣；分号后的闭环落在当前子句之外，单独检查。
+                _stale_tail = _clause[_standalone.end():]
+                _later = _sent[_clause_m.end():]
+                if (_QA_NEGATED_VERIFY_RE.search(_stale_tail)
+                        or _QA_RESIDUE_POST_CLOSURE_RE.match(_stale_tail)
+                        or _QA_DEFECT_CLOSED_TAIL_RE.match(_stale_tail)
+                        or _QA_DEFECT_CLOSED_TAIL_RE.match(_later)):
+                    _closed = True
+                else:
+                    _hits.append(_standalone.group(0).strip())
+                    _found = True
+            for _pm in _QA_RESIDUE_EN_PREDICATE_RE.finditer(_clause):
+                if _qa_predicate_residue_closed(_sent, _clause_m.start() + _pm.end()):
+                    _closed = True
+                else:
+                    _hits.append(_pm.group(0).strip())
+                    _found = True
+            if not _found and _QA_SINGLE_DEFECT_CLOSED_RE.search(_clause):
+                _closed = True
+    return list(dict.fromkeys(_h for _h in _hits if _h)), _closed
+
+
+def _qa_strip_closed_defects(text: str) -> str:
+    """剔除「计数 + 已闭环动作」的缺陷计数段，供失败词扫描。
+
+    failure/error 等缺陷名词同时是裸失败词，若不先按项数对账剔除已闭环叙述，残留的
+    计数名词会把「2 failures fixed」扫成 fail。只在整句账目为 0 残留时剔除；差额仍
+    为正的句子保留原文，让未闭环项继续命中。
+    """
+    _spans: list[tuple[int, int]] = []
+    for _sent_m in re.finditer(r"[^。\n]+", text or ""):
+        _sent = _sent_m.group(0)
+        _counts, _residual = _qa_defect_balance(_sent)
+        if _residual > 0:
+            continue
+        _spans.extend((_sent_m.start() + _m.start(), _sent_m.start() + _m.end())
+                      for _m in _counts)
+    if not _spans:
+        return text
+    _out: list[str] = []
+    _last = 0
+    for _start, _end in _spans:
+        _out.append(text[_last:_start])
+        _last = _end
+    _out.append(text[_last:])
+    return "".join(_out)
 
 
 def _qa_status_fail_hits(status: str, text: str) -> list[str]:
@@ -699,6 +1843,7 @@ def _qa_status_fail_hits(status: str, text: str) -> list[str]:
 
 def _qa_pass_by_terms(text: str) -> bool:
     return (any(_t in text for _t in _QA_PASS_TERMS)
+            or bool(_QA_CONDITION_POSITIVE_RE.search(text))
             or bool(_QA_PASS_EN_RE.search(text)))
 
 
@@ -709,8 +1854,9 @@ def _qa_real_fail_hits(text: str) -> list[str]:
     真实失败（「驳回」「通过率未达 100%」「部分用例通过」）（Issue #6926）。
     """
     _hits = _qa_fail_hits(text)
-    _hits.extend(_qa_regex_hits(_QA_UNMET_STANDARD_RE, text))
+    _hits.extend(_qa_unmet_standard_hits(text))
     _hits.extend(_qa_regex_hits(_QA_PARTIAL_PASS_RE, text))
+    _hits.extend(_qa_regex_hits(_QA_FAIL_EN_PREDICATE_RE, text))
     return list(dict.fromkeys(_hits))
 
 
@@ -860,7 +2006,7 @@ def _qa_summary_verdict(blob: str) -> tuple[str | None, list[str]]:
         if _zero_spans:
             return _qa_zero_count_residual_verdict(blob, _zero_spans)
         return None, []
-    # R1 fix: 正项路径也走零项复核——逐零项区间独立复核，不能因有正项就跳过。
+    # 正项路径也走零项复核——逐零项区间独立复核，不能因有正项就跳过。
     if _zero_spans:
         _zv, _zh = _qa_zero_count_residual_verdict(blob, _zero_spans)
         if _zv == "fail":
@@ -895,13 +2041,16 @@ def _qa_suggestion_only_verdict(blob: str, pass_scoped: str,
 
 def _normalize_qa_text(blob: str) -> tuple[str, bool]:
     """分类前归一化 QA 文本，返回 ``(归一化文本, 是否剔除过后置定量否定)``。"""
-    # 规则 2：失败率/失败数为 0 表示全量通过。
+    # 失败率/失败数为 0 表示全量通过。
     _normalized = _QA_ZERO_FAIL_RATE_RE.sub("通过", blob)
-    # 规则 3：先剔除后置定量否定，否则"未通过 0 项"会被否定式通过误判。
+    # 否定式缺席（未发现拒绝放行 / 无拒绝放行）不构成负向放行。
+    _normalized = _QA_ABSENCE_NEG_RELEASE_RE.sub("", _normalized)
+    # 剔除后置定量否定，否则"未通过 0 项"会被否定式通过误判。
     _before_trailing = _normalized
     _normalized = _QA_NEG_TRAILING_RE.sub("", _normalized)
     _normalized = _QA_NEG_CN_TRAILING_RE.sub("", _normalized)
-    # QA 第 2 轮：前置定量否定（"0 项未修复"）与后置式同口径剔除。
+    # 前置定量否定（"0 项未修复"）与后置定量否定 _QA_NEG_TRAILING_RE /
+    # _QA_NEG_CN_TRAILING_RE 同口径剔除。
     _normalized = _QA_NEG_CN_LEADING_RE.sub("", _normalized)
     return _normalized, _normalized != _before_trailing
 
@@ -909,21 +2058,30 @@ def _normalize_qa_text(blob: str) -> tuple[str, bool]:
 def _check_early_fail_rules(normalized: str, stripped_blob: str) -> tuple[str, list[str]] | None:
     """否定式通过 / 未达标 / 部分通过 / 未闭环 → fail。
 
-    命中提前返回 ``(verdict, hits)``，未命中返回 ``None`` 交后续规则继续判定。
+    命中返回 ``(verdict, hits)``，未命中返回 ``None`` 由调用方继续判定。
     """
-    # 规则 4：否定式通过/未达标/部分通过优先于泛化的"通过"词。
-    if _QA_NEG_PASS_RE.search(normalized):
-        return "fail", _qa_regex_hits(_QA_NEG_PASS_RE, normalized)
-    if _QA_UNMET_STANDARD_RE.search(normalized):
-        return "fail", _qa_regex_hits(_QA_UNMET_STANDARD_RE, normalized)
+    # 否定式通过/未达标/部分通过优先于泛化的"通过"词；否定发现/已闭环交接的
+    # 未达成条件短语放行，交给未达标判定按已有豁免口径处理。
+    _neg_pass_hits = _qa_neg_pass_hits(normalized)
+    if _neg_pass_hits:
+        return "fail", _neg_pass_hits
+    _unmet_hits = _qa_unmet_standard_hits(normalized)
+    if _unmet_hits:
+        return "fail", _unmet_hits
     if _QA_PARTIAL_PASS_RE.search(normalized):
         return "fail", _qa_regex_hits(_QA_PARTIAL_PASS_RE, normalized)
-    # 规则 4b：先在剔除"无/没有 + 未修复/未闭环"双重否定后判定。
+    # 已闭环计数被剔除后，句内仍以谓语描述真实失败（「build is broken」）。
+    if _QA_FAIL_EN_PREDICATE_RE.search(normalized):
+        return "fail", _qa_regex_hits(_QA_FAIL_EN_PREDICATE_RE, normalized)
+    # 剔除"无/没有 + 未修复/未闭环"双重否定后再判未闭环。
     _unresolved_text = _QA_NEGATED_UNRESOLVED_RE.sub("", normalized)
     if _QA_UNRESOLVED_RE.search(_unresolved_text):
         return "fail", _qa_regex_hits(_QA_UNRESOLVED_RE, _unresolved_text)
-    # 规则 4c：闭环豁免按项数对账——句内仍有未闭环的 Critical/Required 项即 fail。
+    # 闭环豁免按项数对账——句内仍有未闭环的 Critical/Required 项即 fail。
     if _qa_unresolved_items(stripped_blob) > 0:
+        return "fail", ["未闭环"]
+    # Issue #7413：打回/驳回/整改按项数对账，部分闭环仍算残留。
+    if _qa_rework_unresolved_items(stripped_blob) > 0:
         return "fail", ["未闭环"]
     return None
 
@@ -931,66 +2089,76 @@ def _check_early_fail_rules(normalized: str, stripped_blob: str) -> tuple[str, l
 def _strip_closed_and_negation(normalized: str) -> tuple[str, bool]:
     """剔除已闭环上下文与否定语境，返回 ``(处理后文本, 是否有已闭环上下文)``。"""
     _closed_context = bool(_QA_CLOSED_CTX_RE.search(normalized)
-                           or _QA_CLOSED_LEAD_RE.search(normalized))
+                           or _QA_CLOSED_LEAD_RE.search(normalized)
+                           or _QA_CLOSED_REWORK_RE.search(normalized))
     _normalized = _QA_CLOSED_CTX_RE.sub("", normalized)
     _normalized = _QA_CLOSED_LEAD_RE.sub("", _normalized)
+    _normalized = _QA_CLOSED_REWORK_RE.sub("", _normalized)
     _normalized = _QA_NEGATION_RE.sub("", _normalized)
     return _normalized, _closed_context
 
 
 def _classify_qa_text_detail(blob: str) -> tuple[str, list[str]]:
-    """结论文本的有序规则判定，返回 ``(verdict, hit_terms)``。
+    """结论文本的有序判定，返回 ``(verdict, hit_terms)``。
 
-    ``hit_terms`` 随任一失败规则的实际命中片段一并给出，供门禁回执定位失败词；
-    通过/不可判定路径为空列表。规则顺序（避免多组正则隐式依赖命中顺序）：
-    1. 项数汇总（Standards/Spec N 项 / N 项需修复）→ 硬失败项 fail；描述性缺陷与
-       建议/低判断项且显式“结论：通过”→ pass；
-    2. 零失败率归一为“通过”（失败率为 0）；
-    3. 剔除后置定量否定（0 tests failed / 未通过项 0）；
-    4. 否定式通过 / 未达标 / 部分通过 / 反向未闭环 → fail；
-    5. 剔除“量词 + 已闭环”上下文与否定语境 → 失败/通过判定；
-    6. 汇总失败词 → fail；
-    7. 失败语义 → fail，其次显式无失败/通过语义 → pass；
-    8. 不可判定 → unknown（fail-open）。
-    描述性失败字面在规则 1 内由 ``_qa_summary_verdict`` 逐段剔除，规则 2 起对整段
-    前置剔除（``_qa_strip_descriptive``），不再单独作用于规则 5。
+    ``hit_terms`` 随任一失败判定的实际命中片段一并给出，供门禁回执定位失败词；
+    通过/不可判定路径为空列表。判定按语义优先级展开：项数汇总（Standards/Spec N 项 /
+    N 项需修复）优先识别硬失败项与显式通过的建议/低判断项；零失败率归一为通过并
+    剔除定量否定后，否定式通过、未达标、部分通过与反向未闭环直接判 fail；剔除已闭环
+    上下文与否定语境后，汇总失败词与失败语义优先于通过语义，显式无失败项或通过语义
+    判 pass，其余落入 unknown（fail-open）。描述性失败字面由 ``_qa_summary_verdict``
+    逐段剔除，其余判定在整段上通过 ``_qa_strip_descriptive`` 前置剔除后统一进行。
     """
     # Issue #5334：全角数字统一半角，确保「０ Required / 必修改：０项」与半角同口径。
     blob = (blob or "").translate(_FULLWIDTH_DIGIT_MAP)
     # Issue #6228：先剥离「未合入/未合并」——自动合入跳过形态不是质量 fail。
     blob = _QA_NOT_MERGED_RE.sub("", blob)
     # Issue #6466：仅格式类 Required（prettier/printWidth/缩进等）不阻断整链，
-    # 降级为 Consider；含功能/断言失败项时不降级，仍按原规则判 fail。
+    # 降级为 Consider；含功能/断言失败项时不降级，仍判 fail。
     try:
         from src.api.review_format_gate import is_format_only_review
 
         if is_format_only_review(blob):
             log.info("qa gate: format-only Required downgraded to Consider")
             return "pass", []
-    except Exception as _fmt_e:  # noqa: BLE001 - 判定失败走原规则
+    except Exception as _fmt_e:  # noqa: BLE001 - 判定失败时按非格式类继续
         log.warning(f"qa gate: format-only review check failed: {_fmt_e}")
-    # 规则 1：真实 qa 失败结论多为项数汇总，不能依赖“失败/不通过”字面；
+    # 真实 qa 失败结论多为项数汇总，不能依赖“失败/不通过”字面；
     # 但“仅建议/低判断项 + 显式通过”不应拦截正常关闭链路。
     _summary_verdict, _summary_hits = _qa_summary_verdict(blob)
     if _summary_verdict is not None:
         return _summary_verdict, (_summary_hits if _summary_verdict == "fail" else [])
     # 描述性失败字面（被修对象缺陷名）在后续全部失败语义规则前统一剔除。
     blob = _qa_strip_descriptive(blob)
-    # 规则 2-3：归一化（零失败率 + 剔除定量否定）。
+    # 归一化（零失败率 + 剔除定量否定）。
     _normalized, _zero_by_trailing = _normalize_qa_text(blob)
-    # 规则 4/4b/4c：否定式通过 / 未达标 / 部分通过 / 未闭环 → fail。
+    # 否定式通过 / 未达标 / 部分通过 / 未闭环 → fail。
     _early = _check_early_fail_rules(_normalized, blob)
     if _early is not None:
         return _early
-    # 规则 5：剔除“量词/闭环 + 已闭环”豁免与否定语境后做失败/通过判定。
+    # 剔除“量词/闭环 + 已闭环”豁免与否定语境后做失败/通过判定。
+    # 残留缺陷计数需在原句上判定，才能在否定剔除抹掉「不阻塞」前读到限定语；
+    # 缺陷计数同样在原句上按项数对账（声明数 - 闭环数），使用尚未剔除闭环与否定
+    # 语境的文本。
+    _pre_strip = _normalized
     _normalized, _closed_context = _strip_closed_and_negation(_normalized)
-    # 规则 6：汇总失败词（最差/违反/越界/需修复/未达）→ fail。
-    if _QA_SUMMARY_KEYWORD_RE.search(_normalized):
-        return "fail", _qa_regex_hits(_QA_SUMMARY_KEYWORD_RE, _normalized)
-    # 规则 7：失败语义优先于通过语义；已闭环上下文/显式无失败项也视为通过。
-    _fail_hits = _qa_fail_hits(_normalized)
+    # 汇总失败词（最差/违反/越界/需修复/未达）→ fail。
+    _keyword_hits = _qa_summary_keyword_hits(_normalized)
+    if _keyword_hits:
+        return "fail", _keyword_hits
+    # 失败语义优先于通过语义；已闭环上下文/显式无失败项也视为通过，
+    # 但同句仍有正数量缺陷计数时不得放行——零值/闭环只豁免它自己的项，不能吞掉
+    # 同句其余失败面（「驳回 0 项，但仍有 2 个 bug」）。缺陷计数按项数对账；
+    # 已闭环的事件计数（「2 exceptions have been fixed」）先按同一账目剔除再扫，
+    # 否则事件名词本身命中失败词根。
+    _fail_hits = _qa_fail_hits(
+        _qa_strip_closed_defects(_qa_strip_negated_residue(_normalized)))
     if _fail_hits:
         return "fail", _fail_hits
+    _residual_hits, _defect_closed = _qa_defect_residual(_pre_strip)
+    _closed_context = _closed_context or _defect_closed
+    if _residual_hits:
+        return "fail", _residual_hits
     if _closed_context or _zero_by_trailing or _QA_ABSENCE_RE.search(blob):
         return "pass", []
     if _qa_pass_by_terms(_normalized):
@@ -999,7 +2167,7 @@ def _classify_qa_text_detail(blob: str) -> tuple[str, list[str]]:
 
 
 def _classify_qa_text(blob: str) -> str:
-    """结论文本 verdict（规则与命中明细见 ``_classify_qa_text_detail``）。"""
+    """结论文本 verdict（判定与命中明细见 ``_classify_qa_text_detail``）。"""
     return _classify_qa_text_detail(blob)[0]
 
 

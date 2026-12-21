@@ -109,9 +109,9 @@ def test_real_dispatch_failure_still_records_failed(monkeypatch):
     assert recoveries == ["dispatch_failed"], recoveries
 
 
-def test_same_source_dispatched_twice_leaves_single_skipped(monkeypatch):
+def test_same_source_dispatched_twice_leaves_single_skipped(monkeypatch, patch_dispatch):
     """同源派发两次：首条获派发权，第二条 skipped，全程零 failed 事件。"""
-    _patch_dispatch(monkeypatch)
+    patch_dispatch()
     import src.api.session_store as session_store
     import src.api.issues_center as ic
     from src.domains.runtime.engine.service import _create_auto_advance_a2a
@@ -145,34 +145,6 @@ def test_same_source_dispatched_twice_leaves_single_skipped(monkeypatch):
     assert len(skips) == 1, skips
     assert "target=qa" in skips[0] and "dedup_reason=" in skips[0], skips
 
-
-def _patch_dispatch(monkeypatch):
-    """替换 run_a2a_dispatch 的引擎/入队重活，保留同源去重与事件记账真实路径。"""
-    import src.api.a2a_dispatch as ad
-    monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
-    monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.find_terminal_event_replay",
-                        lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.is_event_reissue", lambda *a, **k: False)
-    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode",
-                        lambda: False)
-    monkeypatch.setattr(
-        "src.domains.runtime.engine.engine_select.resolve_directive_engine",
-        lambda *a, **k: {"hit": False})
-    monkeypatch.setattr(
-        "src.domains.runtime.pipeline.event_pipeline._scene_pool_gate",
-        lambda *a, **k: ("pool", {"pool_engine_ids": "", "pool_engine_source": "",
-                                  "pool_explicit": 0}, None))
-    monkeypatch.setattr(
-        "src.domains.runtime.engine.engine_select.pick_engine", lambda *a, **k: 1)
-    monkeypatch.setattr(
-        "src.domains.runtime.engine.engine_select.engine_name", lambda *a, **k: "opencode")
-    monkeypatch.setattr(
-        "src.domains.runtime.engine.service.runtime_execution_kind",
-        lambda *a, **k: "queue_remote")
-    monkeypatch.setattr(
-        "src.domains.runtime.pipeline.event_pipeline._enqueue_pipeline_task",
-        lambda *a, **k: "t_fake_6671")
 
 
 def _event_statuses(repo, *seqs):

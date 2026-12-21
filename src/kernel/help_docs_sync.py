@@ -49,6 +49,9 @@ DOC_EXEMPT: frozenset[tuple[str, str]] = frozenset({
     # 无 Token 公开端点（UI 用），不进契约但仍属对外可用接口
     ("get", "/api/agents/types"),
     ("get", "/api/skills/template"),
+    # Issue #7401：内部 webhook 运维动作不进公开契约（设置页会话内调用；文档保留入口说明）
+    ("post", "/api/repos/{}/{}/webhook/rebuild"),
+    ("post", "/api/repos/{}/{}/webhook/secret"),
 })
 
 # 88 轮 F-5：admin 域（无 /api/ 前缀、admin 鉴权、历史无 md 块）整域放宽——

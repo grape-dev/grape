@@ -868,6 +868,30 @@ def _oom_kill_evidence() -> bool:
     return False
 
 
+def _attach_session_tmpdir_guard(env: dict, cwd: str, label: str) -> str:
+    """Issue #7320：为无 file-channel 落盘钩子的引擎生成任务环境文件并下发每调用复校验。
+
+    返回生成的任务环境文件路径（供调用方登记收尾回收），未生成时为空串。BASH_ENV 走
+    快路径，非 bash 解释器（sh/dash/zsh/ksh）由 PATH 垫片覆盖；任一步失败只告警不阻断。
+    """
+    guard_path = ""
+    if not (env.get(ENV_FILE_VAR) or "").strip() and (
+            env.get("TASK_TMPDIR") or env.get("SESSION_DIR")):
+        try:
+            from ..engine.task_env_file import apply_task_env_channel
+            path = apply_task_env_channel(env, cwd, {})
+            if path and os.path.basename(path).startswith(ENV_FILE_PREFIX):
+                guard_path = path
+        except Exception as _gfe:
+            log.warning(f"{label}session tmpdir guard attach failed: {_gfe}")
+    try:
+        from ..engine.session_tmpdir import install_shell_guards
+        install_shell_guards(env, workspace=cwd)
+    except Exception as _sge:
+        log.warning(f"{label}session tmpdir shell guard install failed: {_sge}")
+    return guard_path
+
+
 def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 account, user_id, env_extra, bot_token, user_token,
                 agent_name, agent_label, max_exec_seconds,
@@ -901,6 +925,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                   user_id=user_id, repo_key=repo_key)
     if agent_name:
         env["AGENT_NAME"] = agent_name
+    # Issue #7320：临时目录事件按引擎归属；引擎名随任务 env 下传，session_tmpdir
+    # 的事件不依赖调用方额外传参。
+    env.setdefault("GRAPE_ENGINE_NAME", getattr(acp, "name", "") or "")
     # Issue #3424：命中 dsh 清洗正则 /KEY|PASSWORD|SECRET|TOKEN/i 的任务级变量（场景自定义
     # 变量，如 VOD_API_TOKEN）不能并入 agent 父进程 env——那是 dsh 的 ambient 层，会被
     # scrubbedParentEnv() 抹成"不存在"，技能读到空串后整步跳过、流水线被末节点自动结单
@@ -966,19 +993,24 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         # 本任务起点——单看 env 变量会被继承/嵌套场景里别人的路径骗到，删掉不属于本任务的
         # 文件（审查 CS5-16）。
         _task_env_file = None
-        if _task_env_items:
-            _candidate = env.get(ENV_FILE_VAR) or ""
-            if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
-                try:
-                    # 1s 容差：mtime 是秒级精度（且部分文件系统写入延迟抖动），
-                    # 与本任务起点同秒内的文件仍算「本任务落盘」，避免误判为他人文件而不删。
-                    if os.path.getmtime(_candidate) >= task_started_at - 1:
-                        _task_env_file = _candidate
-                except OSError as _mtime_err:
-                    # 文件不在了（写失败/已被清理）→ 无需再删；但不能静默：
-                    # 静默 except 会越过 tests/silent_except_baseline.json 的 ratchet
-                    #（executor.py 基线 18），且排查「env 文件没删掉」时看不到这一跳。
-                    log.debug(f"task env file mtime probe skipped: {type(_mtime_err).__name__}: {_mtime_err}")
+        _candidate = env.get(ENV_FILE_VAR) or ""
+        if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
+            try:
+                # 1s 容差：mtime 是秒级精度（且部分文件系统写入延迟抖动），
+                # 与本任务起点同秒内的文件仍算「本任务落盘」，避免误判为他人文件而不删。
+                if os.path.getmtime(_candidate) >= task_started_at - 1:
+                    _task_env_file = _candidate
+            except OSError as _mtime_err:
+                # 文件不在了（写失败/已被清理）→ 无需再删；但不能静默：
+                # 静默 except 会越过 tests/silent_except_baseline.json 的 ratchet
+                #（executor.py 基线 18），且排查「env 文件没删掉」时看不到这一跳。
+                log.debug(f"task env file mtime probe skipped: {type(_mtime_err).__name__}: {_mtime_err}")
+
+    # Issue #7320：没有 file-channel 落盘钩子的引擎（hermes/codearts/opencode/atomcode）
+    # 也要拿到跨调用事实源与每调用复校验：在执行入口统一生成任务环境文件并下发。
+    _guard_path = _attach_session_tmpdir_guard(env, cwd, label)
+    if _guard_path:
+        _task_env_file = _guard_path
 
     # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
     # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
@@ -1445,6 +1477,15 @@ def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
     rk = (repo_key or "").strip()
     if rk.startswith("chat:"):
         return []
+    # Issue #7350：注入侧形态校验——REPO_FULL_NAME 剥前缀后不是 owner/name（账号名/
+    # 纯属主名）时拒绝该值，登记 grape_repo_identity_invalid_total 并按 repo_key 派生。
+    _injected_full = (env.get("REPO_FULL_NAME") or "").strip()
+    if _injected_full:
+        from src.kernel.repo_key import sanitize_injected_repo_full_name
+        _sanitized_full = sanitize_injected_repo_full_name(
+            _injected_full, rk, source="executor")
+        if _sanitized_full != _injected_full:
+            env["REPO_FULL_NAME"] = _sanitized_full
     # Issue #5407：改名后三元组可能「齐但旧」——补齐判据之前先按规范名回写。
     _canonicalize_repo_identity_env(env, repo_key=rk)
     if not all((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV):
@@ -2022,9 +2063,10 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
             _auth_state=_auth_state, event_seq=event_seq,
         )
     finally:
-        if _auth_state.get("prepare_env_attempted"):
+        if _auth_state.get("prepare_env_attempted") or _auth_state.get("task_env_file"):
             _cleanup_session_auth_file(
-                cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"))
+                cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"),
+                _auth_state.get("task_env_file"))
         _close_exec_scope(prev_scope)
 
 
@@ -2080,6 +2122,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         env["AGENT_NAME"] = agent_name
     if env_extra:
         env.update(env_extra)
+    # Issue #7320：临时目录事件按引擎归属。
+    env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（同 aishell 路径口径）。
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
@@ -2113,6 +2157,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
+
+    # Issue #7320：无 file-channel 钩子的引擎（opencode/codex/atomcode/codearts）在
+    # 执行入口生成任务环境文件并下发复校验；BASH_ENV 快路径 + 非 bash 解释器 PATH 垫片。
+    _guard_path = _attach_session_tmpdir_guard(env, cwd, label)
+    if _guard_path and _auth_state is not None:
+        _auth_state["task_env_file"] = _guard_path
 
     # 技能路径占位符：worker 侧已在物化时把 {{SKILL_DIR}} 替换为随任务下发的目录；
     # direct（服务端本地）执行在此按 skills/<agent_type>/<skill>/ 结构解析，使 read tool 能找到技能文件。

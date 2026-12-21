@@ -279,6 +279,43 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
     return {}
 
 
+def claim_issue_dispatch_lease(repo_key: str, issue_number,
+                               target_agent: str = "coding",
+                               current_seq: int = 0) -> dict:
+    """同 Issue coding 派发的原子租约（Issue #7290）。
+
+    以 ``event_active_guard`` 的 ``(repo_key, issue_id, agent_type)`` 唯一键为租约，
+    不用事件状态查询判定：抢到（或本事件已持有）即把租约绑定到 ``current_seq`` 并
+    返回 ``{}``；任一在跑 coding 派发持有租约时返回其持有者，调用方让位。抢占/回读/
+    陈旧回收复用既有 ``claim_stage_guard``，因此「高 seq 先跑、低 seq 补派」的乱序
+    路径也能看到对方，同一 Issue 至多一条 coding 派发通过。
+
+    返回持有者 ``{"seq", "agent", "status", "created_at", ...}``；无冲突返回 ``{}``。
+    查询/抢占异常 fail-open 返回 ``{}``（不误杀正常派发）。
+    """
+    try:
+        cur = int(current_seq or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    if not repo_key or not target_agent:
+        return {}
+    _issue_ref = f"#{issue_number}" if issue_number else "#0"
+    try:
+        from src.api.event_store import claim_stage_guard, update_event_guard_seq
+        ok, holder = claim_stage_guard(
+            repo_key, _issue_ref, target_agent, allow_seq=cur)
+        if not ok:
+            return holder or {}
+        if cur > 0:
+            # 新抢占的守卫行初始 seq=0，绑定到本事件；已绑定当前 seq 时为 no-op。
+            update_event_guard_seq(repo_key, _issue_ref, target_agent, cur)
+        return {}
+    except Exception as _e:  # noqa: BLE001 - 守卫故障 fail-open，不误杀正常派发
+        log.warning(f"A2A guard: claim issue dispatch lease failed "
+                    f"repo={repo_key} issue=#{issue_number} agent={target_agent}: {_e}")
+        return {}
+
+
 def find_active_duplicate(repo_key: str, issue_number, target_agent: str,
                           scene_id: str, context_key: str = "",
                           window_seconds: int | None = None,

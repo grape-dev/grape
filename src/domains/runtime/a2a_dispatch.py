@@ -2639,8 +2639,12 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         _failed_seq = int(seq or 0)
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(
+                # Issue #7269：失败信封必须自带 `ok=false` 与 `reason`，调用方
+                # 只读顶层即可判定失败并定位异常类型，不必回查 failure_info。
                 {"status": "failed", "seq": _failed_seq, "agent": agent_name,
                  "source_seq": _source_seq, "handoff_seq": _failed_seq,
+                 "ok": False,
+                 "reason": f"{type(_startup_error).__name__}: {str(_startup_error)[:200]}",
                  "error": f"A2A 派发启动异常: {str(_startup_error)[:150]}",
                  "error_code": "a2a_dispatch_exception"},
                 agent_name, _event_anchor,

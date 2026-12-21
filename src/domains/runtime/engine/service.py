@@ -1245,6 +1245,16 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         _parts.append(f"引擎行缺失（{', '.join(_buckets['engine_missing'])}）")
     if _buckets["unclassified"]:
         _parts.append(f"未归类（{', '.join(_buckets['unclassified'])}）")
+    # Issue #7400：整池没有任何引擎绑定该 tag（数学空集）→ 单独归因并计数，不再只
+    # 混在「无对应标签能力」的逐引擎明细里；仍按不可达路径诚实收敛。
+    try:
+        _tag_bucket = _classify_unclaimed_reason(
+            c, engine_ids, pool_tag, repo_key=repo_key, task_user_id=task_user_id)
+    except Exception:
+        _tag_bucket = ""
+    if _tag_bucket == "tag_map_empty":
+        _record_task_pool_tag_empty(pool_tag, repo_key, _tag_bucket)
+        _parts.append("标签映射空集（tag_map_empty）")
     _reason_detail = '；'.join(_parts) or '未知原因'
     _now = datetime.now(timezone.utc).isoformat()
     # Issue #5978：显式集合失败的文案指向「指定引擎集合不可用」，
@@ -1409,11 +1419,16 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
     广播），不预设调用方已确认可达：
 
     - physically_unreachable：池内没有任何「物理可达」引擎（在线 + 健康 + probe + 心跳）；
+    - tag_map_empty：物理可达但池内没有任何引擎绑定该 tag（数学空集，Issue #7400）；
     - backend_degraded：物理可达，但全部被后端健康态 claim_allowed 拒绝；
-    - capability_mismatch：物理可达且后端健康，但没有一个同时满足 tag 能力与 scope；
+    - capability_mismatch：物理可达且后端健康，有该 tag 引擎但没有一个满足 scope；
     - broadcast_disabled：tag/scope/后端均通过，但全部引擎关闭了广播（Issue #5935）；
     - all_busy：可用引擎（可达/后端/标签/scope/广播均通过）全部达到 max_concurrent 上限；
     - unclaimed：可用引擎有空槽却始终没有引擎来认领（claimer 未覆盖/进程未跑）。
+
+    Issue #7400：tag_map_empty 与 capability_mismatch 分开——前者是「该 tag 在池内
+    无映射」（capability_mismatch 家族的数学空集），不得落 unclaimed 也不得进入
+    unclaimed 宽限；口径与 queue_starve.REASON_NO_TAG_CAPABILITY 同源。
 
     Issue #5935：``require_broadcast`` 仅池/非定向语境为 True；定向 claim 传 False，
     此时不产生 ``broadcast_disabled``（定向认领不受开关影响，避免反向假信号）。
@@ -1430,6 +1445,7 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
     if not engine_ids:
         return "physically_unreachable"
     _physical = []
+    _tag_capable = False
     _usable = []
     _broadcast_off = []
     _backend_blocked = False
@@ -1445,6 +1461,8 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
         if not _f or not _f["physical"]:
             continue
         _physical.append(int(_eid))
+        if _f["tag_ok"]:
+            _tag_capable = True
         if not _f["backend_ok"]:
             _backend_blocked = True
             continue
@@ -1456,6 +1474,9 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
         _usable.append(int(_eid))
     if not _physical:
         return "physically_unreachable"
+    # Issue #7400：池内无任何引擎绑定该 tag → 数学空集，先于 backend/tag+scope 细分。
+    if not _tag_capable:
+        return "tag_map_empty"
     if not _usable:
         if _broadcast_off:
             # Issue #6719：广播关闭引擎在显式池语境仍可被集合认领，满载才是「等待」的
@@ -1494,7 +1515,10 @@ def _classify_unclaimed_engine_reason(c, eid, pool_tag: str = "", repo_key: str 
         return "physically_unreachable"
     if not _f["backend_ok"]:
         return "backend_degraded"
-    if not (_f["tag_ok"] and _f["scope_ok"]):
+    if not _f["tag_ok"]:
+        # Issue #7400：逐引擎归因同样拆出映射空集，避免与 scope 不符混记。
+        return "tag_map_empty"
+    if not _f["scope_ok"]:
         return "capability_mismatch"
     if require_broadcast and not _f["broadcast_ok"]:
         return ("broadcast_disabled" if _engine_has_free_slot(c, int(eid))
@@ -1502,11 +1526,22 @@ def _classify_unclaimed_engine_reason(c, eid, pool_tag: str = "", repo_key: str 
     return "unclaimed" if _engine_has_free_slot(c, int(eid)) else "all_busy"
 
 
+def _record_task_pool_tag_empty(pool_tag: str, repo_key: str,
+                                reason: str = "tag_map_empty") -> None:
+    """Issue #7400：映射空集指标——判死/收敛各计一次，埋点异常不阻断 sweeper。"""
+    try:
+        from src.domains.insight import observability as _obs
+        _obs.record_task_pool_tag_empty(pool_tag, repo_key, reason)
+    except Exception:  # noqa: BLE001 - 观测失败不得影响判死
+        return
+
+
 _UNCLAIMED_REASON_TEXT = {
     "all_busy": "池内引擎全部满载（all_busy）",
     "backend_degraded": "池内引擎后端健康降级（backend_degraded）",
     "broadcast_disabled": "引擎已关闭广播、未作为广播候选被认领（broadcast_disabled）",
-    "capability_mismatch": "池内引擎能力标签不匹配（capability_mismatch）",
+    "capability_mismatch": "池内引擎能力标签/scope 不匹配（capability_mismatch）",
+    "tag_map_empty": "池内不存在任何绑定该标签的引擎（tag_map_empty）",
     "physically_unreachable": "池内引擎物理不可达（physically_unreachable）",
     "unclaimed": "池内引擎空闲但无 claimer 认领（unclaimed）",
 }
@@ -1562,10 +1597,15 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
                                          repo_key=repo_key, task_user_id=task_user_id,
                                          require_broadcast=require_broadcast,
                                          facts_cache=_facts_cache)
+    if _bucket == "tag_map_empty":
+        _record_task_pool_tag_empty(pool_tag, repo_key, _bucket)
     _bucket_text = _UNCLAIMED_REASON_TEXT.get(_bucket, _bucket)
     if explicit and _bucket == "unclaimed":
         # Issue #5978：显式集合任务的判死归因口径（#5935）——指向集合，不表述为池内广播
         _bucket_text = "指定引擎集合内引擎空闲但无 claimer 认领（unclaimed）"
+    if explicit and _bucket == "tag_map_empty":
+        # Issue #7400：显式集合内没有任何引擎具备任务标签 → 数学空集，不落 unclaimed。
+        _bucket_text = "指定引擎集合内没有任何引擎具备该标签能力（tag_map_empty）"
     if explicit and _bucket == "broadcast_disabled":
         # Issue #6719：显式集合在认领侧仍可被集合内引擎认领（#5978 认同款），文案指向
         # 「集合已可认领但未被认领」；非显式（纯广播语境）沿用 _UNCLAIMED_REASON_TEXT 真源。
@@ -2500,6 +2540,30 @@ def _classify_selector_unclaimed_reason(c, selector: dict, tag: str, repo_key: s
         repo_sets=repo_sets)
     return _classify_unclaimed_reason(
         c, _ids, tag or "", repo_key=repo_key, task_user_id=task_user_id)
+
+
+def _pool_tag_capability_empty(c, tag: str) -> bool:
+    """Issue #7400：tag→引擎映射空集判定（与 queue_starve.REASON_NO_TAG_CAPABILITY 同尺）。
+
+    整张能力表没有任何启用行属瞬态（历史引擎只登记 role_tags、能力表尚未回填），
+    按「有映射」处理，不误归空集；查询异常同样 fail-open。
+    Lock contract：调用方已持有 db_lock。
+    """
+    _tag = (tag or "").strip()
+    if not _tag:
+        return False
+    try:
+        c.execute("SELECT COUNT(*) FROM engine_capabilities WHERE enabled=1")
+        _row = c.fetchone()
+        if int((_row[0] if _row else 0) or 0) <= 0:
+            return False
+        c.execute("SELECT 1 FROM engine_capabilities ec "
+                  "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
+                  "WHERE ec.enabled=1 AND (ec.tag=? OR ec.tag='all') LIMIT 1", (_tag,))
+        return c.fetchone() is None
+    except Exception as e:  # noqa: BLE001 - 探测失败不归空集（fail-open）
+        log.debug(f"_pool_tag_capability_empty probe failed tag={_tag}: {e}")
+        return False
 
 
 def _fail_task_selector(c, task_id: str, reason: str):
@@ -13412,8 +13476,16 @@ _UNCLAIMED_GRACE_ENABLED = (
     os.environ.get("HEALTH_STALE_QUEUED_GRACE_ENABLED", "1").strip().lower()
     not in ("0", "false", "off", "no"))
 
+# Issue #7400：900s 硬窗口判死前的服务端主动挑单补偿。宽限只是唤醒 claimer，
+# 引擎在别的机器或广播关闭时仍可能无人拉取；补偿用 bound claim 原子占位并定向
+# 唤醒目标引擎。默认开启，关掉即回到「宽限 + 判死」旧链。
+_SERVER_CLAIM_COMPENSATION_ENABLED = (
+    os.environ.get("GRAPE_SERVER_CLAIM_COMPENSATION", "1").strip().lower()
+    not in ("0", "false", "off", "no"))
+
 _UNCLAIMED_GRACE_EXHAUSTED_NOTE = (
-    "已复查同会话占槽与 claimer 可认领性并延长一次宽限，宽限用尽仍未被认领（Issue #5360）")
+    "[unclaimed_grace] exhausted 已复查同会话占槽与 claimer 可认领性并延长一次宽限，"
+    "宽限用尽仍未被认领（Issue #5360）")
 
 # ===== Issue #5470：all_busy 硬窗口判死前的容量宽限 =====
 # all_busy（可用引擎全部满载）判死前区分「满载但即将释放」与「容量真不足」：
@@ -13474,6 +13546,114 @@ def _request_claim_pull() -> bool:
     except Exception as _e:
         log.debug(f"_check_stale_queued_tasks: request_claim_now failed: {_e}")
         return False
+
+
+def _request_bound_claim_for_runtime(runtime_id: int, task_id: str, event_seq: int,
+                                     tag: str = "") -> bool:
+    """Issue #7400：把 bound claim 的 expected 身份投递给目标引擎（本机/远端）。"""
+    try:
+        from src.domains.runtime.engine.local_claimer import request_bound_claim_for_runtime
+        return bool(request_bound_claim_for_runtime(runtime_id, task_id, event_seq, tag))
+    except Exception as _e:
+        log.debug(f"_check_stale_queued_tasks: request_bound_claim_for_runtime "
+                  f"({runtime_id}, {task_id}) failed: {_e}")
+        return False
+
+
+def _server_claim_compensation(c, task_id: str, track: str) -> bool:
+    """Issue #7400：900s 硬窗口命中 unclaimed 后的服务端定向挑单补偿。
+
+    判死前按 tag/scope 选出可用且有空槽的目标引擎，把「由你认领并执行这条任务」的
+    bound claim 请求（expected_task_id + expected_event_seq）投递给它。补偿**不代替
+    引擎认领**——服务端认领后没有执行器，任务会停在 running 悬空，随后按「claim 后
+    未建会话」再判死，只是换了个失败桶。真正的认领与执行由目标引擎在自己的原子
+    claim（``claim_by_tag`` / ``claim`` bound 路径）里完成：本机引擎被 claimer 循环
+    唤醒后拉取，远端 worker 从心跳回执的 ``wake_claims`` 取身份后认领执行。
+
+    返回 True = 任务已离开 queued（本函数执行期间被其他主控认领），调用方跳过本轮
+    判死；False = 已投递唤醒或无可投递目标，交回既有宽限与判死链兜底。
+    仅 unclaimed 桶调用，all_busy/capability_mismatch/physically_unreachable/
+    broadcast_disabled 不进入。Lock contract：调用方已持有 db_lock。
+    """
+    if not _SERVER_CLAIM_COMPENSATION_ENABLED:
+        return False
+    try:
+        c.execute(
+            "SELECT status, COALESCE(pool_tag,''), COALESCE(pool_engine_ids,''), "
+            "COALESCE(pool_selector,''), COALESCE(repo_key,''), COALESCE(user_id,0), "
+            "COALESCE(runtime_id,0), COALESCE(pool_engine_source,''), COALESCE(event_seq,0) "
+            "FROM agent_tasks WHERE id=?", (task_id,))
+        _row = c.fetchone()
+    except Exception as _re:
+        log.debug(f"_server_claim_compensation: read task {task_id} failed: {_re}")
+        return False
+    if not _row:
+        return False
+    (_status, _tag, _peids, _psel, _repo, _uid, _rid,
+     _source, _seq) = _row
+    if (_status or "") != "queued":
+        return True
+    # bound claim 的原子校验需要 event_seq 精确匹配；无事件序号的存量任务没有可复用
+    # 的绑定身份，保留给既有宽限/判死链。
+    if not _seq:
+        return False
+    _directed = int(_rid or 0) > 0 or (_source or "") == "directed"
+    _explicit = (not _directed) and (_source or "") != "auto"
+    if track == "selector":
+        try:
+            _sel = json.loads(_psel) if _psel else None
+        except Exception:
+            _sel = None
+        if not isinstance(_sel, dict) or not (_sel.get("tags") or []):
+            return False
+        _candidates = _selector_candidate_engine_ids(
+            _sel, _tag or "", repo_key=_repo or "", task_user_id=_uid or 0)
+    elif track == "id":
+        # Issue #7400 范围：显式集合与 directed；auto 绑定继续由 claimer 兜底，
+        # 避免把服务端判死链扩成第二个调度器。
+        if not (_directed or _explicit):
+            return False
+        try:
+            _candidates = [int(_x) for _x in (json.loads(_peids) if _peids else [])]
+        except Exception:
+            _candidates = []
+        if not _candidates and _directed and int(_rid or 0) > 0:
+            _candidates = [int(_rid)]
+    else:
+        return False
+    _targets: list[int] = []
+    for _eid in _candidates:
+        try:
+            # 补偿请求走 bound claim（许可链对号入座），不受引擎广播开关限制：
+            # 开关只收窄 _claim_by_tag_plan 的广播抢单候选，bound 路径不看它。
+            _f = _engine_facts(c, _eid, _tag or "", _repo or "", _uid or 0,
+                               require_broadcast=False)
+        except Exception:
+            _f = None
+        if not _f or not _f.get("usable"):
+            continue
+        if not _engine_has_free_slot(c, int(_eid)):
+            continue
+        _targets.append(int(_eid))
+    if not _targets:
+        return False
+    _delivered: list[int] = []
+    for _eid in _targets:
+        if _request_bound_claim_for_runtime(_eid, task_id, int(_seq), _tag or ""):
+            _delivered.append(int(_eid))
+    if _delivered:
+        log.warning(f"_check_stale_queued_tasks: task {task_id} unclaimed past hard "
+                    f"window -> delivered bound-claim request to engine(s) {_delivered} "
+                    f"({track} track, Issue #7400)")
+    # 投递不等于已认领：任务仍是 queued，由目标引擎自行 claim 后进入 running。
+    # 这里只回报「本函数执行期间任务是否已被别方认领」，未认领则交回宽限/判死链，
+    # 让一次性宽限为这次投递兜底（引擎不拉取时仍会收敛，不会无限排空）。
+    try:
+        c.execute("SELECT status FROM agent_tasks WHERE id=?", (task_id,))
+        _st = c.fetchone()
+    except Exception:
+        _st = None
+    return bool(_st and (_st[0] or "") != "queued")
 
 
 def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> bool:
@@ -13885,6 +14065,17 @@ def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_rep
         c, engine_ids, task_tag or "",
         repo_key=task_repo or "", task_user_id=task_uid or 0,
         require_broadcast=require_broadcast)
+    if _bucket == "tag_map_empty":
+        # Issue #7400：池内没有任何引擎绑定该 tag → 映射空集（capability_mismatch 家族），
+        # 走 unclaimed 失败口径并计入 tag_empty 指标，不再落成笼统「物理不可达」。
+        log.warning(f"_check_stale_queued_tasks: engine(s) {engine_ids} have no tag "
+                    f"capability for {task_tag or '-'} -> fail task {task_id} (Issue #7400)")
+        _fail_task_pool_unclaimed(
+            c, task_id, engine_ids, task_tag or "",
+            waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+            repo_key=task_repo or "", task_user_id=task_uid or 0,
+            require_broadcast=require_broadcast, explicit=explicit)
+        return True
     if _bucket == "all_busy":
         # Issue #6719/#5470：满载是容量问题而非物理不可达。绑定引擎满载在硬窗口内
         # 继续等待，越过硬窗口按容量宽限收口，不能无条件 return True 让任务无限排队，
@@ -14275,6 +14466,10 @@ def _check_stale_queued_tasks():
                                             f"failed for {tid}: {_bs}")
                                 _sel_bucket = ""
                             if _sel_bucket == "unclaimed":
+                                # Issue #7400：宽限前先做一次服务端主动挑单补偿——
+                                # 绑定认领成功即进入已认领态，不再判死/宽限。
+                                if _server_claim_compensation(c, tid, "selector"):
+                                    continue
                                 _gd = _unclaimed_grace_decision(c, tid, "selector")
                                 if _gd in ("granted", "waiting"):
                                     continue
@@ -14302,6 +14497,16 @@ def _check_stale_queued_tasks():
                                 c, tid, _selector_hard_reason + "；" + _sel_note)
                             continue
                         _fail_task_selector(c, tid, _selector_hard_reason)
+                        continue
+                    # Issue #7400：池内没有该 tag 引擎（映射空集）→ 与入队闸门/queue_starve
+                    # 同桶归因并计数，不再只报笼统的「无引擎满足标签」。
+                    if _pool_tag_capability_empty(c, task_tag or ""):
+                        _record_task_pool_tag_empty(
+                            task_tag or "", task_repo or "", "tag_map_empty")
+                        _fail_task_selector(
+                            c, tid,
+                            f"{_reason}；原因=池内不存在任何绑定该标签的引擎（tag_map_empty），"
+                            f"任务停止派发（Issue #7400 排队超时安全网）")
                         continue
                     _fail_task_selector(c, tid, _reason)
             except Exception as _se1208:
@@ -14470,6 +14675,9 @@ def _check_stale_queued_tasks():
                         require_broadcast=_require_broadcast)
                     _note = ""
                     if _bucket == "unclaimed":
+                        # Issue #7400：宽限前先服务端主动挑单补偿（显式/directed 池）。
+                        if _server_claim_compensation(c, tid, "id"):
+                            continue
                         _gd = _unclaimed_grace_decision(c, tid, "id")
                         if _gd in ("granted", "waiting"):
                             continue

@@ -1069,6 +1069,23 @@ def _warn_if_report_rejected(result, sandbox_id: str) -> None:
                     f"ledger state={result.get('state') or '-'}")
 
 
+def _sanitize_env_repo_full_name(env: dict, repo_key: str) -> str:
+    """拒绝注入 env 里的非法 ``REPO_FULL_NAME``（Issue #7350），返回写入后的值。
+
+    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时落空串（拒绝
+    注入），不再保留原非法值。空/伪仓库原样返回，不计入指标。
+    """
+    if not isinstance(env, dict):
+        return ""
+    current = str(env.get("REPO_FULL_NAME") or "").strip()
+    if not current:
+        return current
+    from src.kernel.repo_key import sanitize_injected_repo_full_name
+    env["REPO_FULL_NAME"] = sanitize_injected_repo_full_name(
+        current, repo_key, source="cloud_worker")
+    return env["REPO_FULL_NAME"]
+
+
 from src.kernel.env_values import env_flag_on as _broker_env_flag_on
 
 
@@ -1236,6 +1253,14 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except Exception:
             pass
         return {"_error": _snap_msg}
+
+    # Issue #7350：快照/派发 env 里的 REPO_FULL_NAME 可能是账号名/纯属主名，注入前
+    # 拒绝该值并登记指标：按 repo_key 派生合法全名，repo_key 也派不出时落空串
+    # （拒绝注入），沙箱命令不再拿到非法 owner。
+    try:
+        _sanitize_env_repo_full_name(env, task.get("repo_key") or "")
+    except Exception as _rke:
+        log.warning(f"cloud_worker: repo identity sanitize skipped: {_rke}")
 
     # Issue #5398: 云沙箱无仓库 worktree，PR 订阅 QA 门禁不可复跑——显式降级。
     _head_sha_5398 = _degrade_delivery_head_check_for_no_worktree(task, env)

@@ -659,8 +659,6 @@ EXPECTED_PUBLIC = {
     "auth_beta_apply_verified_identities": (
         "get", "/api/auth/beta-apply/verified-identities"),
     # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
-    "repos_webhook_rebuild": ("post", "/api/repos/{owner}/{repo_name}/webhook/rebuild"),
-    "repos_webhook_secret_generate": ("post", "/api/repos/{owner}/{repo_name}/webhook/secret"),
     "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
     # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
     "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
@@ -674,6 +672,9 @@ NOT_IN_CONTRACT = [
     "/api/feedback/list",                # 管理类（require_admin）
     "/api/feedback/stats",               # 管理类（require_admin）
     "/api/feedback/{fid}/status",        # 管理类（require_admin）
+    # Issue #7401：内部 webhook 运维路由不进公开契约（仅群组内会话触发）
+    "/api/repos/{owner}/{repo_name}/webhook/rebuild",
+    "/api/repos/{owner}/{repo_name}/webhook/secret",
 ]
 
 def _schema():

@@ -2208,178 +2208,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/repos/{owner}/{repo_name}/webhook/rebuild": {
-      "post": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "Rebuild repository webhook",
-        "description": "Rebuilds the managed webhook (delete old + create new with a fresh signing secret). Reuses the hosting ownership permission check; never falls back to a bot token when the platform only accepts a repository admin.",
-        "operationId": "repos_webhook_rebuild",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Name"
-            }
-          },
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "平台（同名仓跨平台隔离用，可空）",
-              "default": "",
-              "title": "Provider"
-            },
-            "description": "平台（同名仓跨平台隔离用，可空）"
-          },
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
-              "default": "",
-              "title": "Repo Key"
-            },
-            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/repos/{owner}/{repo_name}/webhook/secret": {
-      "post": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "Generate repository webhook signing secret",
-        "description": "Generates a fresh signing secret for the managed webhook and applies it upstream by rebuilding the hook. Same ownership permission check as the other hosting actions.",
-        "operationId": "repos_webhook_secret_generate",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Name"
-            }
-          },
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "平台（同名仓跨平台隔离用，可空）",
-              "default": "",
-              "title": "Provider"
-            },
-            "description": "平台（同名仓跨平台隔离用，可空）"
-          },
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
-              "default": "",
-              "title": "Repo Key"
-            },
-            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/repos/{owner}/{repo_name}/rehost": {
       "post": {
         "tags": [
@@ -36578,7 +36406,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36593,7 +36420,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36608,7 +36434,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36628,7 +36453,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36673,7 +36497,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36724,7 +36547,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36739,7 +36561,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36800,7 +36621,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36882,7 +36702,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36897,7 +36716,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -44112,8 +43930,6 @@
       "/api/repos/{owner}/{repo_name}/host-request",
       "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo_name}/rehost",
-      "/api/repos/{owner}/{repo_name}/webhook/rebuild",
-      "/api/repos/{owner}/{repo_name}/webhook/secret",
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
@@ -44318,7 +44134,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 466,
+  "x-endpoint-count": 464,
   "x-groups": [
     "a2a",
     "agents",
@@ -44359,8 +44175,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "315552238b",
-  "x-generated-at": "2026-12-19T13:27:40.427977+00:00",
-  "change_reason": "Align request body schemas and provenance with the served OpenAPI contract",
-  "updated_at": "2026-12-19T13:27:54.288095+00:00"
+  "x-source-commit": "3bc6418fc",
+  "x-generated-at": "2026-12-21T02:21:07.413868+00:00",
+  "change_reason": "Issue #7401: union merge of weekly-mys batch 1217-2 (11 PRs) with dev security series",
+  "updated_at": "2026-12-21T02:21:38.141249+00:00"
 }

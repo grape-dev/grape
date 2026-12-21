@@ -39,6 +39,18 @@ def env_float(name: str, default: float, minimum: float | None = None) -> float:
     return max(minimum, v) if minimum is not None else v
 
 
+def env_positive_float(name: str, default: float) -> float:
+    """读 env 正浮点值：空/非法/非正回落 default（CS1-14 收口，两份拷贝合一）。"""
+    v = env_float(name, default)
+    return v if v > 0 else default
+
+
+def env_positive_int(name: str, default: int) -> int:
+    """读 env 正整数值：空/非法/非正回落 default。"""
+    v = env_int(name, default)
+    return v if v > 0 else default
+
+
 def env_flag_on(value) -> bool:
     """布尔入参原样返回；字符串按 1/true/on/yes（大小写不敏感）判真。"""
     if isinstance(value, bool):

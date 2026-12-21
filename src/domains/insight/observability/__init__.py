@@ -224,6 +224,13 @@ _install_handoff_metrics(registry)
 from src.kernel.provider_empty_metrics import install as _install_provider_empty_metrics
 
 _install_provider_empty_metrics(registry)
+# Issue #7350：非法 REPO_FULL_NAME 注入指标
+# （grape_repo_identity_invalid_total{source,provider}）。注入侧把账号名/纯属主名
+# 当成仓库全名时，此前只有下游 derive_repo_identity 回退 WARNING，/metrics 上没有
+# 可按来源归因的序列；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.repo_identity_metrics import install as _install_repo_identity_metrics
+
+_install_repo_identity_metrics(registry)
 # Issue #3906：webhook 投递/拒绝指标（grape_webhook_deliveries_total{provider} /
 # grape_webhook_rejected_total{provider,reason}）。此前「某仓 42% 投递被 403」只存在于日志，
 # 没有分母就没有比率，告警无从下手；收集器定义在 kernel，这里注册进本模块 registry。
@@ -587,6 +594,17 @@ TASK_QUEUE_STARVED = Counter(
     registry=registry,
 )
 
+# Issue #7400：tag→引擎映射空集——池内不存在任何绑定该 tag 的引擎（数学空集）。
+# 与 grape_task_queue_starved_total 区分：后者是「有该 tag 引擎但无候选」的宽信号，
+# 本指标只收窄到「该 tag 在池内没有任何引擎能力行」，归因口径与判死侧
+# tag_map_empty（capability_mismatch 家族）同源，不再混记 unclaimed。
+TASK_POOL_TAG_EMPTY = Counter(
+    "grape_task_pool_tag_empty_total",
+    "Queued pool tasks whose tag maps to zero engines (empty tag->engine set).",
+    ["pool_tag", "repo_key", "reason"],
+    registry=registry,
+)
+
 # Issue #4471：等待信号计数——任务在「已派发未认领」（waiting_claim）或
 # 「已认领未建会话」（claimed_no_session）段落越过阈值（900s / 600s）。
 # 这是**可观测性盲区补齐**：只告警不判死（默认），与 queue_starved 的「无候选」
@@ -864,6 +882,24 @@ def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
         TASK_QUEUE_STARVED.labels(
             pool_tag=(pool_tag or "unknown"),
             repo_key=(repo_key or "unknown"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def record_task_pool_tag_empty(pool_tag: str, repo_key: str,
+                               reason: str = "tag_map_empty") -> None:
+    """Issue #7400：观测一次「tag→引擎映射空集」判死/收敛。
+
+    reason 复用判死归因桶名（tag_map_empty），使 900s 安全网、入队闸门与 queued
+    sweeper 对同一事实使用同一词典；pool_tag/repo_key 缺失按 unknown 兜底，
+    异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_POOL_TAG_EMPTY.labels(
+            pool_tag=(pool_tag or "unknown"),
+            repo_key=(repo_key or "unknown"),
+            reason=(reason or "tag_map_empty"),
         ).inc()
     except Exception:  # noqa: BLE001
         return

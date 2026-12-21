@@ -565,10 +565,14 @@ def already_warned(errors_text: str) -> bool:
     return _WARN_MARKER in (errors_text or "")
 
 
-def _record_starved_metric(pool_tag: str, repo_key: str) -> None:
+def _record_starved_metric(pool_tag: str, repo_key: str, reason_code: str = "") -> None:
     try:
         from src.domains.insight import observability as _obs
         _obs.record_task_queue_starved(pool_tag, repo_key)
+        # Issue #7400：tag→引擎映射空集单列指标，与 900s 判死归因 tag_map_empty
+        # 同词典（probe 侧 reason_code 仍保留 no_tag_capability 作为结构判据）。
+        if reason_code == REASON_NO_TAG_CAPABILITY:
+            _obs.record_task_pool_tag_empty(pool_tag, repo_key, "tag_map_empty")
     except Exception as e:  # noqa: BLE001
         log.debug(f"queue_starve: metric record skipped: {e}")
 
@@ -682,7 +686,8 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                         if apply_structural_gate(c, task_id=tid, probe=probe,
                                                  waited_seconds=age, commit=commit):
                             converged += 1
-                            _record_starved_metric(probe.pool_tag, probe.repo_key)
+                            _record_starved_metric(probe.pool_tag, probe.repo_key,
+                                                   probe.reason_code)
                         continue
                     if age >= _cancel:
                         # Issue #6719：广播关闭/满载的收敛原因码与 900s 安全网/入队闸门一致，

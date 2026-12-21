@@ -4774,10 +4774,20 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        if engine_name:
+            env.setdefault("GRAPE_ENGINE_NAME", engine_name)
         ensure_session_tmpdir(env, tid, workspace=cwd)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env, workspace=cwd)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # 显式置 failed，不再把已消失/不可写的 TASK_TMPDIR 交给下游，任由 cannot stat 成为现场。
+        _tmp_msg = f"[session_tmpdir_unavailable] task {tid} 任务临时目录不可用：{_tmp_e}"
+        log.error(_tmp_msg)
+        _res.dispose()
+        return {"_error": _tmp_msg, "_started": False}
     except Exception as _tmp_e:
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #4996：目标实现仓建树/可写性必须在物化与 Agent 执行前完成；
@@ -5547,11 +5557,16 @@ async def _startup_liveness():
                         f"{type(_e).__name__}: {_e}")
 
 
-async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None:
+async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
+                                   on_heartbeat=None) -> None:
     while True:
         _touch_liveness_heartbeat()
         try:
-            await client.heartbeat(runtime_ids)
+            _resp = await client.heartbeat(runtime_ids)
+            # Issue #7400：心跳回执可能携带服务端定向 bound-claim 请求
+            # （wake_claims），与主循环心跳同口径吸收，避免只由主循环节拍消费时丢唤醒。
+            if on_heartbeat is not None:
+                on_heartbeat(_resp)
         except Exception as _e:
             log.debug(f"presence heartbeat failed (will retry): {_e}")
         await asyncio.sleep(interval)
@@ -5577,6 +5592,28 @@ def _claim_idle_interval(active: bool, poll_interval: float) -> float:
     return floor if active else max(floor, CLAIM_IDLE_BACKOFF_MAX_SECONDS)
 
 
+async def _claim_directed_task(client, rid, spec, *, supports_obs_url=False,
+                               prefer_fallback=False):
+    """Issue #7400：对服务端定向请求执行一次 bound claim（认领即执行入口）。
+
+    spec 携带服务端补偿投递的 expected 身份（task_id + event_seq + tag）：有 tag 走
+    claim-by-tag-bound，无 tag 走 claim-bound，都是原子对号认领，不回退 FIFO。返回
+    与普通 claim 同形的响应（含 ``task``），由主循环复用既有执行链。
+    """
+    _tid = str((spec or {}).get("task_id") or "")
+    _seq = int((spec or {}).get("event_seq") or 0)
+    if not _tid or not _seq:
+        return None
+    _tag = str((spec or {}).get("tag") or "")
+    if _tag:
+        return await client.claim_by_tag_bound(
+            rid, _tag, expected_task_id=_tid, expected_event_seq=_seq,
+            supports_obs_url=supports_obs_url, prefer_fallback=prefer_fallback)
+    return await client.claim_bound(
+        rid, expected_task_id=_tid, expected_event_seq=_seq,
+        supports_obs_url=supports_obs_url, prefer_fallback=prefer_fallback)
+
+
 async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_concurrent,
                     engine_by_rid: dict | None = None, installed=None, device_name="",
                     _test_execute=None, _test_active=None, _test_active_tasks=None,
@@ -5587,6 +5624,41 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     active_tasks = _test_active_tasks if _test_active_tasks is not None else {}
     active_task_objs = _test_active_task_objs if _test_active_task_objs is not None else {}
     active_run_tokens = (_test_active_run_tokens if _test_active_run_tokens is not None else {})
+    # Issue #7400：服务端定向 bound-claim 请求（心跳回执 wake_claims）：rid → 待认领
+    # 身份列表。引擎从心跳回执取到后立即 bound claim 并执行，而不是等服务端替它认领
+    # （服务端认领后本进程不会执行，任务会停在 running 悬空）。
+    _wake_claims: dict[int, list[dict]] = {}
+    _wake_event = asyncio.Event()
+
+    def _absorb_wake_claims(resp) -> None:
+        if not isinstance(resp, dict):
+            return
+        _items = resp.get("wake_claims")
+        if not _items:
+            return
+        _added = False
+        for _it in _items:
+            if not isinstance(_it, dict):
+                continue
+            try:
+                _wrid = int(_it.get("runtime_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            _wtid = str(_it.get("task_id") or "")
+            try:
+                _wseq = int(_it.get("event_seq") or 0)
+            except (TypeError, ValueError):
+                _wseq = 0
+            if _wrid <= 0 or not _wtid or not _wseq:
+                continue
+            _lst = _wake_claims.setdefault(_wrid, [])
+            if any(_x.get("task_id") == _wtid for _x in _lst):
+                continue
+            _lst.append({"task_id": _wtid, "event_seq": _wseq,
+                         "tag": str(_it.get("tag") or "")})
+            _added = True
+        if _added:
+            _wake_event.set()
     # 被回炉摘掉的旧执行轮标识 (tid, run_token)：旧协程稍后退出/上报时据此判定「已过期」，
     # 既不覆盖新一轮账本、也不把上一轮结果重复上报（服务端会按 run_token 409）。
     _restart_count = {}
@@ -5688,7 +5760,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     # 主循环里的心跳要等 claim/tags 跑完这一轮才轮到，于是 last_seen 的间隔等于主循环周期
     # （实测 18-79s，而同一端点直接压测只要 0.05s）；服务端按心跳间隔判活，漂到分钟级就是
     # 「凭据经常失联」。这里只发最小 payload 保活，日志/指标/probe/取消检查仍由主循环负责。
-    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval),
+    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval,
+                                                 on_heartbeat=_absorb_wake_claims),
                         name="worker-presence-heartbeat")
     heartbeat_fail_streak = 0
     HEARTBEAT_FAIL_THRESHOLD = 3
@@ -5805,7 +5878,24 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             f"hermes_active={len(hermes_active_tids)}), skip claim this round"
                             + _a2a_wait_parent_hint())
                     continue
-                if _db_tags:
+                # Issue #7400：先处理服务端随心跳下发的定向 bound-claim 请求——
+                # 补齐「服务端判死前补偿」的最后一公里：补偿只投递 expected 身份，
+                # 由本引擎原子认领并走下方既有执行链；认领成功就不再走普通 claim。
+                for _spec in _wake_claims.pop(rid, []):
+                    try:
+                        _wresp = await _claim_directed_task(
+                            client, rid, _spec,
+                            supports_obs_url=_OBS_SUPPORT, prefer_fallback=_OBS_FALLBACK)
+                    except Exception as _we:
+                        log.warning(f"directed bound claim rid={rid} "
+                                    f"task={_spec.get('task_id')} failed: {_we}")
+                        _wresp = None
+                    if _wresp and _wresp.get("task"):
+                        _claim_resp = _wresp
+                        log.info(f"task {(_wresp.get('task') or {}).get('id')} claimed via "
+                                 f"directed bound claim (rid={rid}, Issue #7400)")
+                        break
+                if _db_tags and not (_claim_resp and _claim_resp.get("task")):
                     for _tag in _db_tags:
                         # tag 探测保持非阻塞：逐 tag hold 会把一轮拉长到 N_tags×hold。
                         _resp = await client.claim_by_tag(rid, _tag,
@@ -6435,6 +6525,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _metrics = _collect_worker_metrics()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
+            # Issue #7400：服务端定向 bound-claim 请求随心跳回执下发，先吸收再判定。
+            _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
@@ -6683,8 +6775,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
         _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
         _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
-        if _idle_sleep > 0:
-            await asyncio.sleep(_idle_sleep + random.uniform(0, poll_interval * 0.3))
+        # Issue #7400：收到定向 bound-claim 唤醒时立即进入下一轮 claim，不空等
+        # 空转节律；无唤醒时按 `_idle_sleep` 抖动等待。
+        if _wake_event.is_set():
+            _wake_event.clear()
+        elif _idle_sleep > 0:
+            try:
+                await asyncio.wait_for(
+                    _wake_event.wait(),
+                    timeout=_idle_sleep + random.uniform(0, poll_interval * 0.3))
+            except asyncio.TimeoutError:
+                pass
+            _wake_event.clear()
 
 
 def _read_local_worker_version() -> str:

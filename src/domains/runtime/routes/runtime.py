@@ -1307,8 +1307,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _raw_name = (rt.get("name") or "").strip().lower()
             if not _raw_name:
                 continue
-            from src.domains.runtime.engine.instances import normalize_engine_name
+            from src.domains.runtime.engine.instances import normalize_engine_name, engine_display_name
             name = normalize_engine_name(_raw_name)
+            # 未上报 display_name 时不能把 canonical 名当展示名落库：旧 hwcloud
+            # 实例的展示名是 aishell（D1 旧名），直接落 name 会让它变成 hwcloud。
+            _display_fallback = engine_display_name(_raw_name)
             # CLI 同名防误识别（2026-11-10，QA #1190 I3 整改）：显式 installed 为假值
             # 的引擎（如经能力判别排除的非 dsh 版同名 aishell 工具）不建行、不点亮——
             # 旧循环会把它 UPDATE installed=1 status=online，假行成为派单黑洞（DevSpace
@@ -1496,7 +1499,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         # cloud sandbox, got BwrapSandbox（M1 E2E 引擎 30 实证：
                         # INSERT 空壳，靠第二轮 UPDATE 或手工修才转 cloud）。
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1507,13 +1510,24 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     # 未迁移旧库（缺 uid 列）降级 legacy 插入（保留 #654/#658/#865 语义）
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
                 rid = c.lastrowid
                 _row_desired_json = "[]"
+            # 未上报展示名时修复被 canonical 名污染的存量展示名（旧 hwcloud 行
+            # display_name 落成 hwcloud → 纠正回 aishell）；用户自定义展示名不动。
+            if not rt.get("display_name"):
+                try:
+                    c.execute(
+                        "UPDATE agent_runtimes SET display_name=? WHERE id=? "
+                        "AND (display_name IS NULL OR display_name='' "
+                        "OR lower(display_name)=?)",
+                        (_display_fallback, rid, name))
+                except Exception as _dn_e:  # noqa: BLE001 - 展示名修复失败不阻断注册
+                    log.debug(f"register: display_name repair failed for {name}: {_dn_e}")
             # Issue #4814 B：云引擎 max_concurrent 由 provider max_sandboxes 派生
             # （min(现值, max_sandboxes)，只向下收敛）——认领准入的容量闸按 provider
             # 容量判定，引擎并发上限与之对齐才不会有「准入 20 / provider 1」的空转。
@@ -2071,7 +2085,20 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     from src.kernel.worker_package import worker_code_version
     _latest_ver = worker_code_version()
 
-    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver}
+    # Issue #7400：服务端判死前补偿不直接认领（认领后无执行器会悬空），而是把 bound
+    # claim 的 expected 身份随本次心跳回执一次性下发给对应 runtime；新 worker 取
+    # wake_claims 自行 claim_by_tag_bound/claim_bound 并执行，旧 worker 忽略未知字段。
+    _wake_claims: list[dict] = []
+    try:
+        from src.domains.runtime.engine.local_claimer import take_directed_wake
+        _wake_claims = take_directed_wake(body.runtime_ids)
+    except Exception as _wce:
+        log.debug(f"heartbeat: directed claim wake skipped: {_wce}")
+    _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
+                            if _c.get("task_id")]
+
+    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
+            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims}
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")

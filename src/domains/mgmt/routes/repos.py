@@ -4933,6 +4933,7 @@ def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
 
 @router.post("/{owner}/{repo_name}/webhook/rebuild",
              operation_id="repos_webhook_rebuild",
+             include_in_schema=False,
              summary="Rebuild repository webhook",
              description="Rebuilds the managed webhook (delete old + create new with a "
                          "fresh signing secret). Reuses the hosting ownership permission "
@@ -4949,6 +4950,7 @@ def rebuild_repo_webhook_action(owner: str, repo_name: str,
 
 @router.post("/{owner}/{repo_name}/webhook/secret",
              operation_id="repos_webhook_secret_generate",
+             include_in_schema=False,
              summary="Generate repository webhook signing secret",
              description="Generates a fresh signing secret for the managed webhook and "
                          "applies it upstream by rebuilding the hook. Same ownership "

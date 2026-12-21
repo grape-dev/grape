@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 466,
-  "min_endpoint_count": 419,
+  "endpoint_count": 464,
+  "min_endpoint_count": 417,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Align request body schemas and provenance with the served OpenAPI contract",
-  "source_commit": "315552238b"
+  "change_reason": "Issue #7401: union merge of weekly-mys batch 1217-2 (11 PRs) with dev security series",
+  "source_commit": "3bc6418fc"
 }

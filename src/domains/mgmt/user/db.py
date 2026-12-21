@@ -381,7 +381,8 @@ def set_credential(user_id: "int | str", provider: str, config: dict, kind: str 
         log.warning(f"Set credential failed: {e}")
         return False
 
-def get_credentials(user_id: "int | str", include_unreadable: bool = False) -> list[dict]:
+def get_credentials(user_id: "int | str", include_unreadable: bool = False,
+                    read_only: bool = False) -> list[dict]:
     """获取用户凭据（D32-补丁：从 user_credentials 表 + external_identities 读，不查 user_accounts）
 
     A2：返回 kind 维度；双写期旧复合键行（provider 形如 `<name>_pat/_oauth` 且
@@ -392,14 +393,25 @@ def get_credentials(user_id: "int | str", include_unreadable: bool = False) -> l
     持老语义（调用方只看到"能用的凭据"），需要"配了但坏了"这个中间态的地方
     （平台关系/项目页/凭据页）显式打开——否则用户看到的是"你没配置"，而不是
     "你的配置坏了，请重新配置"。
+
+    read_only（Issue #7401）：请求只读路径传 True，user_credentials 段改走免锁
+    只读短连接，避免长事务持 ``db_lock`` 时把读请求一起排队；写事务内需同事务
+    可见性的调用保持默认 False。
     """
     result = []
     # 1. user_credentials 表（huawei_cloud/codearts/feishu 等非 OAuth 凭据）
-    with db_lock:
-        c = _mg_db.cursor()
-        c.execute("SELECT provider, COALESCE(kind,''), config_json, COALESCE(updated_at,'') "
-                  "FROM user_credentials WHERE user_id=?", (user_id,))
-        rows = c.fetchall()
+    if read_only:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
+            c.execute("SELECT provider, COALESCE(kind,''), config_json, COALESCE(updated_at,'') "
+                      "FROM user_credentials WHERE user_id=?", (user_id,))
+            rows = c.fetchall()
+    else:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT provider, COALESCE(kind,''), config_json, COALESCE(updated_at,'') "
+                      "FROM user_credentials WHERE user_id=?", (user_id,))
+            rows = c.fetchall()
     # QA R2（2026-11-13）：与 get_credential 同口径——归位行与旧复合键行按 updated_at
     # 取较新者。原实现"归位行存在就隐藏旧键行"，在回退窗口（旧实例只写旧键）会一直
     # 显示 stale 值，列表侧与单点读不一致。
@@ -1892,8 +1904,8 @@ def get_repo_scene(repo_key: str) -> str:
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
             c.execute("SELECT dev_scene FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
             _scene = (row[0] or "") if row else ""

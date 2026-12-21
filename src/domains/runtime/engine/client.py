@@ -962,6 +962,39 @@ class RuntimeClient:
             return None
         return data
 
+    async def claim_bound(self, runtime_id: int, expected_task_id: str,
+                          expected_event_seq: int, supports_obs_url: bool = False,
+                          prefer_fallback: bool = False) -> dict | None:
+        """Issue #7400：bound claim（claim-bound）——按 expected 身份原子领取指定任务。
+
+        服务端判死前补偿把这条请求随心跳下发（wake_claims），worker 取到后自行认领
+        并执行；未匹配返回 {"task": null}，不回退 FIFO/广播 claim。
+        """
+        runtime_id = self._guard_runtime_id(runtime_id, "claim_bound")
+        _poll = await self._poll_session()
+        data = await self._request(
+            "POST", f"/api/runtime/runtimes/{runtime_id}/tasks/claim-bound",
+            {"expected_task_id": expected_task_id,
+             "expected_event_seq": int(expected_event_seq),
+             "supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback},
+            retries=1, session=_poll)
+        return data or None
+
+    async def claim_by_tag_bound(self, runtime_id: int, tag: str, expected_task_id: str,
+                                 expected_event_seq: int, supports_obs_url: bool = False,
+                                 prefer_fallback: bool = False) -> dict | None:
+        """Issue #7400：tag + expected 身份的 bound claim（claim-by-tag-bound）。"""
+        runtime_id = self._guard_runtime_id(runtime_id, "claim_by_tag_bound")
+        _poll = await self._poll_session()
+        data = await self._request(
+            "POST",
+            f"/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag-bound/{tag}",
+            {"expected_task_id": expected_task_id,
+             "expected_event_seq": int(expected_event_seq),
+             "supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback},
+            retries=1, session=_poll)
+        return data or None
+
     async def get_tags(self, runtime_id: int) -> list[str]:
         tags, _reason = await self.probe_tags(runtime_id)
         return tags

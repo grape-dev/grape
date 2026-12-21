@@ -156,9 +156,10 @@ def _handoff_event_exists(repo_key: str, ident: str, event_seq: int) -> bool:
     return False
 
 
-def _scene_recommend_event(repo_key: str, event_seq: int) -> bool:
+def _event_payload(repo_key: str, event_seq: int) -> dict:
+    """读取事件 payload（dict）；读取失败/无行返回空 dict。"""
     if event_seq <= 0:
-        return False
+        return {}
     try:
         db, lock = _rt()
         with lock:
@@ -168,13 +169,18 @@ def _scene_recommend_event(repo_key: str, event_seq: int) -> bool:
             row = c.fetchone()
         raw = row[0] if row else None
         if not raw:
-            return False
+            return {}
         payload = json.loads(raw) if isinstance(raw, str) else raw
-        return bool(isinstance(payload, dict) and payload.get("scene_recommend"))
-    except Exception as e:  # noqa: BLE001 - 读不到标记按旧口径判定（不静默放宽）
-        log.warning(f"[handoff-guard] scene_recommend flag read failed "
+        return payload if isinstance(payload, dict) else {}
+    except Exception as e:  # noqa: BLE001 - 读不到按无基线标记处理（保持既有判定）
+        log.warning(f"[handoff-guard] event payload read failed "
                     f"repo={repo_key} seq={event_seq}: {e}")
-        return False
+        return {}
+
+
+def _scene_recommend_event(repo_key: str, event_seq: int) -> bool:
+    """事件 payload 是否带 ``scene_recommend`` 标记（读路径复用 ``_event_payload``）。"""
+    return bool(_event_payload(repo_key, event_seq).get("scene_recommend"))
 
 
 def _parse_dt_safe(value):
@@ -318,6 +324,15 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
                   else (task.get("event_seq") or 0) or 0)
         if _scene_recommend_event(repo_key, seq):
             report["reason"] = "scene_recommend_platform_handoff"
+            return report
+
+        # Issue #7290：派发卡片基线不可解析时该事件已被派发闸门阻断，不能按
+        # 「缺交接」追责 agent（同 node_unresolved 的 fail-open 拒绝分支）。
+        from src.kernel.sha_snapshot import SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD
+        _evt_payload = _event_payload(repo_key, seq)
+        if (_evt_payload.get(SNAPSHOT_UNRESOLVED_FIELD)
+                and not str(_evt_payload.get(SNAPSHOT_FIELD) or "").strip()):
+            report["reason"] = "target_base_sha_unresolved"
             return report
 
         node = resolve_node(repo_key, scene_id, agent_type)

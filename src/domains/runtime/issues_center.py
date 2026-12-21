@@ -597,7 +597,7 @@ def _get_feishu_open_id_by_user_id(user_id: str) -> str:
     from src.domains.runtime.im.channel_directory import resolve_open_id_by_user
     return resolve_open_id_by_user(user_id)
 
-def _get_gitcode_user_by_user_id(user_id) -> str:
+def _get_gitcode_user_by_user_id(user_id, read_only: bool = False) -> str:
     """按 user_id 反查平台用户名（身份域优先：external_identities，按 provider 挑选）。
 
     Issue #1337: 建 issue 卡片时回填 created_by 用；查不到返回空串（归入「未归属」）。
@@ -608,19 +608,24 @@ def _get_gitcode_user_by_user_id(user_id) -> str:
     存量两列，gitee/gitlab/华为 得空串。现身份优先（external_identities.
     external_login），provider 优先序 = grape 账号 login_provider →
     平台卡目录顺序 → 其余绑定。um 平台列仅作无身份行时的兜底。
+
+    read_only（Issue #7401）：请求只读路径（如 `/api/issues/mine`）传 True，身份、
+    账号与 um 兜底全部走免锁只读通道，避免长事务持 ``db_lock`` 时把读请求排队。
     """
     uid = str(user_id or "")
     if uid in ("", "0", "None"):
         return ""
     # ① 身份域（权威）
     try:
-        from src.domains.mgmt.public import list_platform_links, get_grape_account_by_id
+        from src.domains.mgmt import public as _mgmt_public
         # A 批：平台登录名解析取"身份行 ∪ PAT 凭据域"（PAT 的 login 同样有效）
-        _idents = [i for i in (list_platform_links(uid) or [])
+        _idents = [i for i in (_mgmt_public.list_platform_links(uid, read_only=read_only) or [])
                    if i.get("provider") and (i.get("external_login") or "").strip()]
         if _idents:
             try:
-                _login_provider = (get_grape_account_by_id(uid) or {}).get("login_provider") or ""
+                _acct = (_mgmt_public.get_grape_account_by_id_read(uid) if read_only
+                         else _mgmt_public.get_grape_account_by_id(uid)) or {}
+                _login_provider = _acct.get("login_provider") or ""
             except Exception:
                 _login_provider = ""
             try:
@@ -638,6 +643,8 @@ def _get_gitcode_user_by_user_id(user_id) -> str:
     # ② um 平台列兜底（存量行；新平台无列）
     try:
         from src.domains.mgmt import public as _mgmt_public_login
+        if read_only:
+            return _mgmt_public_login.platform_login_by_user_id_any_read(uid)
         return _mgmt_public_login.platform_login_by_user_id_any(uid)
     except Exception as e:
         log.warning(f"_get_gitcode_user_by_user_id({uid}) failed: {e}")
@@ -8323,8 +8330,7 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
         _ors = " OR ".join(["(repo_key=? AND issue_id=?)"] * len(_chunk))
         _flat = [v for k in _chunk for v in k]
         try:
-            with db_lock:
-                c = _rt_db.cursor()
+            with runtime_read(_rt_db) as c:
                 c.execute(
                     "SELECT repo_key, issue_id, agent_type, status, seq, title "
                     "FROM events WHERE " + _ors + " ORDER BY seq ASC",

@@ -25,6 +25,12 @@ DECISION_SKIP = "skip"
 PHASE_PRECHECK = "precheck"
 PHASE_NODE_CHECK = "node_check"
 PHASE_SCENE_ROUTING = "scene_routing"
+PHASE_BASE_SHA_CHECK = "base_sha_check"
+PHASE_ISSUE_LEASE = "issue_lease"
+
+# Issue #7290：派发卡片基线快照不可解析/同 Issue 重复在跑的可追溯原因码。
+REASON_TARGET_BASE_SHA_UNRESOLVED = "target_base_sha_unresolved"
+REASON_DUPLICATE_DISPATCH_INFLIGHT = "duplicate_dispatch_inflight"
 
 DISPATCH_RECEIPT_PAYLOAD_KEY = "dispatch_receipt"
 
@@ -123,6 +129,61 @@ def decision_from_scene_check(check: dict | None) -> dict:
     return decision_fail(
         f"任务类型 [{prefix}] 缺少必要节点 {', '.join(missing) or '-'}",
         PHASE_NODE_CHECK)
+
+
+def evaluate_target_base_sha_gate(payload: dict | None, *, agent_name: str = "") -> dict:
+    """派发前基线快照闸门（Issue #7290）：unresolved 且无可用 sha 即 fail-closed。
+
+    只对 **coding 建 PR 卡**生效：qa/issue/vod 不产出 PR，其 base 解析失败不应拦下
+    正常移交。``target_branch_unresolved`` 表示卡片没有声明目标分支（缺失的只是默认
+    分支候选提示，见 ``resolve_target_base_sha``），不是「已知基线解析失败」——这类
+    无快照卡片交下游 non_ff 按缺快照告警，不在此硬拦。反之 ``vcs_unreachable`` /
+    ``target_branch_not_found`` / ``repo_not_found`` 等是「已声明基线却解析失败」，
+    才是本闸要 fail-closed 的对象。已解析/已刷新（即便残留历史标记）或带既有快照
+    （本次刷新失败）照常放行。阻断走 fail 三态与 ``base_sha_check`` 阶段，原因码供
+    告警与追溯，调用方必须落显式失败事件。
+    """
+    from src.kernel.sha_snapshot import (
+        ERROR_TARGET_BRANCH_UNRESOLVED, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
+        SNAPSHOT_REF_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+    )
+
+    p = payload if isinstance(payload, dict) else {}
+    sha = str(p.get(SNAPSHOT_FIELD) or "").strip()
+    if sha or not bool(p.get(SNAPSHOT_UNRESOLVED_FIELD)):
+        return decision_proceed(PHASE_BASE_SHA_CHECK)
+    if str(agent_name or "").strip().lower() != "coding":
+        return decision_proceed(PHASE_BASE_SHA_CHECK)
+    err = str(p.get(SNAPSHOT_ERROR_FIELD) or "").strip()
+    if err == ERROR_TARGET_BRANCH_UNRESOLVED:
+        return decision_proceed(PHASE_BASE_SHA_CHECK)
+    ref = str(p.get(SNAPSHOT_REF_FIELD) or "").strip()
+    decision = decision_fail(
+        f"{REASON_TARGET_BASE_SHA_UNRESOLVED}: target_base_ref={ref or '-'} "
+        f"error={err or '-'} agent={agent_name or '-'}", PHASE_BASE_SHA_CHECK)
+    decision["reason_code"] = REASON_TARGET_BASE_SHA_UNRESOLVED
+    return decision
+
+
+def evaluate_issue_dispatch_lease(inflight: dict | None, *,
+                                  lease_key: str = "") -> dict:
+    """同 Issue 已有更早派发在跑 → skip（Issue #7290）。
+
+    ``inflight`` 由派发入口按 ``repo_key + issue_number`` 查出；命中时返回 skip 且
+    原因码固定为 ``duplicate_dispatch_inflight``，供调用方指向在跑会话。未命中返回
+    proceed。skip 与 fail 一样必须落显式事件，禁止被兜底吞成 ``status=ok``。
+    """
+    if not isinstance(inflight, dict) or not inflight:
+        return decision_proceed(PHASE_ISSUE_LEASE)
+    seq = int(inflight.get("seq") or 0)
+    decision = decision_skip(
+        f"{REASON_DUPLICATE_DISPATCH_INFLIGHT}: existing_seq={seq} "
+        f"status={inflight.get('status') or '-'} lease={lease_key or '-'}",
+        PHASE_ISSUE_LEASE)
+    decision["reason_code"] = REASON_DUPLICATE_DISPATCH_INFLIGHT
+    decision["existing_seq"] = seq
+    decision["existing_event"] = inflight
+    return decision
 
 
 def receipt_idempotency_key(issue: str, target_node: str, event_seq: int) -> str:

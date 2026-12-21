@@ -32,9 +32,14 @@ NODES_CODING_QA = [
 
 
 def _fresh(scene_id: str, nodes=NODES_CODING_QA):
-    """独立场景 + 独立 issue 号，避免 get_pipeline_config 的 (scene,repo) 缓存串用例。"""
+    """独立场景 + 独立 issue 号，避免 get_pipeline_config 的 (scene,repo) 缓存串用例。
+
+    同时清掉本仓库遗留事件：判定会按 ``(repo_key, seq)`` 读 payload，用例复用固定
+    ``event_seq`` 时不能读到上一个用例追加的事件。
+    """
     with db_lock:
         c = db.cursor()
+        c.execute("DELETE FROM events WHERE repo_key=?", (REPO,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
         c.execute(
             "INSERT INTO devops_pipeline_scene (scene_id, name, nodes_json, is_active, repo_key) "
@@ -108,6 +113,20 @@ def test_unresolved_node_is_fail_open():
     rep = hg.check_task_handoff(_task(n, agent_type="sre"))
     assert rep["status"] == hg.STATUS_NOT_REQUIRED
     assert rep["reason"] == "node_unresolved"
+
+
+def test_unresolved_target_base_sha_is_rejected():
+    scene = "scene-base-unresolved"
+    _fresh(scene)
+    n = _issue(scene, 1004)
+    seq = append_event(
+        repo_key=REPO, event_type="a2a_event", agent_type="coding",
+        payload={"issue_number": n, "target_base_sha_unresolved": True,
+                 "target_base_sha_error": "vcs_unreachable"},
+        status="failed")
+    rep = hg.check_task_handoff(_task(n, event_seq=seq))
+    assert rep["status"] == hg.STATUS_NOT_REQUIRED
+    assert rep["reason"] == "target_base_sha_unresolved"
 
 
 def test_pr_subscription_and_autopilot_are_exempt():
