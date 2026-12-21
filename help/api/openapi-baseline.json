@@ -42592,6 +42592,11 @@
             "type": "array",
             "title": "Rules",
             "default": []
+          },
+          "use_fallback_as_default": {
+            "type": "boolean",
+            "title": "Use Fallback As Default",
+            "default": false
           }
         },
         "type": "object",
