@@ -2044,7 +2044,6 @@ def set_host_status(repo_key: str, status: str = "", step: str = "", error: str 
         log.warning(f"Set host status failed: {e}")
 
 
-
 def get_managed_repo_owner_row_strict(repo_key: str) -> "dict | None":
     """读单行托管归属；**读取失败向上抛**，不把 DB 故障伪装成「没有这一行」。
 
@@ -2274,7 +2273,9 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             "COALESCE(m.vcs_status,''), COALESCE(m.vcs_missing_since,''), "
             "COALESCE(m.vcs_last_error_code,''), COALESCE(m.vcs_next_probe_at,''), "
             # Issue #4241：实际注册 hook 地址（webhook 三态判定基线）
-            "COALESCE(m.webhook_url,'') "
+            "COALESCE(m.webhook_url,''), "
+            # 复审 CS1-17：探活要判「是否托管过」，必须投影托管人，否则该条件恒假
+            "COALESCE(m.host_user_id,'') "
             "FROM managed_repos m "
             "LEFT JOIN user_repos u ON u.repo_key=m.repo_key AND u.user_id=? "
             "LEFT JOIN organization o ON o.id=m.org_id "
@@ -2295,7 +2296,7 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
                 "COALESCE(host_status,''), COALESCE(org_id,''), '', COALESCE(is_org_repo,0), "
                 "COALESCE(vcs_status,''), COALESCE(vcs_missing_since,''), "
                 "COALESCE(vcs_last_error_code,''), COALESCE(vcs_next_probe_at,''), "
-                "COALESCE(webhook_url,'') "
+                "COALESCE(webhook_url,''), COALESCE(host_user_id,'') "
                 "FROM managed_repos ORDER BY full_name")
         rows = c.fetchall()
         # autocommit=False 下 SELECT 会打开事务，同线程连接后续 SELECT 看到旧快照。
@@ -2323,6 +2324,8 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         "vcs_next_probe_at": (r[18] or "") if len(r) > 18 else "",
         # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
         "webhook_url": (r[19] or "") if len(r) > 19 else "",
+        # 复审 CS1-17：探活据此判「托管过」（缺列时降级为空，不误判为已托管）
+        "host_user_id": (r[20] or "") if len(r) > 20 else "",
     } for r in rows]
 
 
@@ -3746,6 +3749,7 @@ def set_managed_repo_webhook_id(repo_key: str, webhook_id: int) -> bool:
     except Exception as e:
         log.warning(f"set_managed_repo_webhook_id: write failed ({repo_key}): {e}")
         return False
+
 
 def _get_raw_managed_webhook_secret(repo_key: str) -> str:
     """读取 managed_repos.webhook_secret 原始值（不解密，供锁内比对快照是否过期）。"""

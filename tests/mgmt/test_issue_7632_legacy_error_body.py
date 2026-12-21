@@ -109,14 +109,56 @@ def test_host_endpoint_strict_is_4xx(monkeypatch):
     assert ei.value.status_code == 403
 
 
-def test_repair_endpoint_strict_is_4xx(monkeypatch):
-    """经真实端点：/repair-host 在 strict 下抛 4xx（CS8-03 + A14 opt-in）。"""
+def _patch_repair(monkeypatch):
+    """备好走到归属闸门所需的最小环境：有 token、未注册仓、访问校验 403。"""
     from src.domains.mgmt.routes import repos as R
+    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **kw: "tok")
     monkeypatch.setattr("src.api.deps.check_repo_access", _raise403)
     monkeypatch.setattr("src.domains.mgmt.user.db.managed_repo_exists", lambda rk: True)
+    return R
+
+
+def test_repair_endpoint_strict_is_4xx(monkeypatch):
+    """经真实端点：strict 下 repair 的失败必须是 403 + error_code（复审 CS8-03）。"""
+    R = _patch_repair(monkeypatch)
     with pytest.raises(HTTPException) as ei:
         R.repair_host("a", "b", provider="gitcode",
                       user={"id": "u-a", "username": "u-a"},
                       request=_req({"strict_error_body": "1"}))
-    # strict 模式下一切失败都是非 2xx（此处先命中凭据缺失 400，同样是可分流的状态码）
-    assert ei.value.status_code >= 400
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "REPO_HOSTED_BY_OTHER"
+
+
+def test_repair_endpoint_default_is_legacy_200(monkeypatch):
+    """同一端点默认仍是旧形 200 + status=error（A14 默认兼容）。"""
+    import json
+    R = _patch_repair(monkeypatch)
+    resp = R.repair_host("a", "b", provider="gitcode",
+                         user={"id": "u-a", "username": "u-a"}, request=_req())
+    assert resp.status_code == 200
+    body = json.loads(resp.body)
+    assert body["status"] == "error"
+    assert body["error_code"] == "REPO_HOSTED_BY_OTHER"
+    assert body["legacy_status_code"] == 403
+    assert body["degraded"] is True
+
+
+def test_legacy_body_keeps_every_detail_field():
+    """复审 CS2-05：旧形出口不能按白名单丢字段（host_status/retry_after/guidance）。"""
+    from src.domains.mgmt.routes import repos as R
+    import json
+
+    def _rich(**kw):
+        raise HTTPException(429, detail={
+            "code": 429, "error_code": "RATE_LIMITED", "message": "上游限流",
+            "retryable": True, "retry_after": 42, "host_status": "webhook_pending",
+            "guidance": "请稍后重试", "missing": ["hook"],
+        })
+
+    resp = R._error_body_contract(_rich)(request=_req())
+    body = json.loads(resp.body)
+    assert resp.status_code == 200
+    assert body["retry_after"] == 42
+    assert body["host_status"] == "webhook_pending"
+    assert body["guidance"] == "请稍后重试"
+    assert body["legacy_status_code"] == 429

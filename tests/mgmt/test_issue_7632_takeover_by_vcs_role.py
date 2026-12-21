@@ -65,7 +65,7 @@ def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
 
 
 def test_vcs_maintainer_can_take_over(monkeypatch):
-    """该仓 maintainer/admin 应能接管修复，并落一条接管审计。"""
+    """该仓 admin/owner 应能接管修复（maintainer 不够），并落一条接管审计。"""
     audit: list = []
     R, calls = _patch_override(
         monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40}, audit=audit)

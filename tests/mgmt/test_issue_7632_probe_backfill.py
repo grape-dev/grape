@@ -164,3 +164,52 @@ def test_rows_with_known_webhook_id_unchanged(monkeypatch):
         assert wid == 321
     finally:
         _cleanup(rk)
+
+
+def test_get_managed_repos_projects_host_user_id():
+    """复审 CS1-17：探活判据依赖 host_user_id，列表查询必须真的投影这一列。
+
+    此前 `get_managed_repos` 的 SELECT 不含该列，`_looks_hosted` 里
+    `row.get("host_user_id")` 恒为空 —— 「托管人有值但 host_status 为空」的存量行
+    永远进不了探活，验收 2 的盲区只补了一半。
+    """
+    from src.domains.mgmt.user import db as mdb
+    from src.kernel.repo_key import parse_repo_key
+    rk = "gitcode:i7632c/repo-e"
+    owner, name = parse_repo_key(rk)[1:3]
+    _exec("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+    _exec("DELETE FROM user_repos WHERE repo_key=? AND user_id=42", (rk,))
+    _exec("INSERT INTO managed_repos (repo_key,repo_owner,repo_name,full_name,webhook_id,"
+          "host_user_id,host_status) VALUES (?,?,?,?,0,'u-9','')",
+          (rk, owner, name, f"{owner}/{name}"))
+    _exec("INSERT INTO user_repos (user_id,repo_key,owner,name,role) VALUES (42,?,?,?,'owner')",
+          (rk, owner, name))
+    try:
+        rows = mdb.get_managed_repos(42)
+        mine = [r for r in rows if r["repo_key"] == rk]
+        assert mine, "该用户应能看到这条托管行"
+        assert mine[0]["host_user_id"] == "u-9", "列表查询必须投影 host_user_id"
+    finally:
+        _exec("DELETE FROM user_repos WHERE repo_key=? AND user_id=42", (rk,))
+        _cleanup(rk)
+
+
+def test_hosted_row_with_empty_status_is_still_probed(monkeypatch):
+    """托管人有值、host_status 为空、webhook_id=0 的行也必须纳入探活（原盲区）。"""
+    from src.domains.mgmt.routes import repos as R
+    rk = "gitcode:i7632c/repo-f"
+    _seed(rk, host_user_id="u-7", host_status="")
+    row = _row(rk)
+    row["host_user_id"] = "u-7"
+    row["host_status"] = ""
+    hooks = {"rows": [row], "hook_list": [
+        {"id": 88, "config": {"url": "https://grape.example.com/webhook/gitcode"}}]}
+    seen = _patch(monkeypatch, R, hooks=hooks)
+    try:
+        R._probe_stale_repos("u-1")
+        assert [u for u in seen if u.rstrip("/").endswith("/hooks")], "应查询上游 hooks"
+        wid, _, _ = _read(rk)
+        assert wid == 88, "有托管人的空壳行应回填 id"
+    finally:
+        _cleanup(rk)
+

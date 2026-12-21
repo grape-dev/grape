@@ -933,12 +933,15 @@ def _error_body_contract(fn):
             if _strict:
                 raise
             _det = _he.detail if isinstance(_he.detail, dict) else {"message": str(_he.detail or "")}
-            _body = {"status": "error", "degraded": True,
-                     "degraded_reason": "error_body_legacy"}
-            for _k in ("error_code", "message", "repo_key", "retryable", "step", "missing"):
-                if _k in _det:
-                    _body[_k] = _det[_k]
+            # 复审 CS2-05：旧形出口必须**原样保留** detail 的全部字段（host_status、
+            # retry_after、guidance、missing…）。此前只按白名单拷 6 个键，切到默认旧形
+            # 之后，按 2xx 判成功并读这些字段的既有调用方会静默丢信息。
+            _body = dict(_det)
+            _body["status"] = "error"
+            _body["degraded"] = True
+            _body["degraded_reason"] = "error_body_legacy"
             _body.setdefault("message", str(_he.detail or ""))
+            _body.setdefault("error_code", _body.get("code") or "UNKNOWN_ERROR")
             _body["legacy_status_code"] = _he.status_code
             return JSONResponse(status_code=200, content=_body)
 
@@ -2370,7 +2373,8 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
 
     ① 托管行 ``org_id`` 非空 → 该组织 ``owner``/``admin`` 放行；
     ② ``organization.org_repo_key`` 指向本仓（组织创建时登记的载体仓）→ 同上；
-    ③ 前两条**都没有任何记录**时，调用者在该仓 VCS 侧是 ``maintainer``/``admin`` → 放行。
+    ③ 前两条**都没有任何记录**时，调用者在该仓 VCS 侧是 ``admin``/``owner``(
+       GitHub 看 role，GitCode/Gitee 看 access_level>=50）→ 放行；普通 maintainer 不够。
 
     第三档是 Issue #7632 事故形态的解药：组织命名空间下的仓（owner 是 VCS 组织）在平台
     ``organization`` 表里没有对应行，①② 永远不成立，于是「原托管账号只有 Developer 权限
@@ -2382,7 +2386,7 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
     owner/admin）照常放行——它们是 DB 已记录的归属事实，不属于上游探测。所以写长期
     凭据的接口（``bot-token`` / ``rebuild-webhook`` / ``generate-webhook-secret``）的完整
     口径是「原托管人 / 已登记组织的 owner-admin / 平台管理员」，只是不再接受「该仓 VCS
-    maintainer」（CS2-05：注释与实现对齐）。
+    管理员」（CS2-05：注释与实现对齐）。
 
     普通成员、跨组织 403；请求体自报的 ``org_id`` 不参与判定（不是归属证据）。
     每次放行都落 ``repos_host_takeover`` 审计（旧/新托管人 + 依据档位 + vcs_role）。
@@ -2429,8 +2433,8 @@ def _claim_allowed(user: dict, repo_key: str) -> bool:
 
     口径与接管**同源同规则**（复审 CS5-16）：平台管理员 → 放行；已登记归属的组织
     owner/admin → 放行；**已登记归属但不是管理员（或归属读不出）→ 拒绝，不回落上游
-    探测**——否则「org_id 指向某组织 + 调用者是该仓 VCS maintainer」会绕过组织边界。
-    只有①②完全没有记录时，才用上游 ``maintainer`` 判定，且同样受
+    探测**——否则「org_id 指向某组织 + 调用者是该仓 VCS 管理员」会绕过组织边界。
+    只有①②完全没有记录时，才用上游 ``admin``/``owner`` 判定，且同样受
     ``GRAPE_REPO_TAKEOVER_VCS_TIER`` 开关控制（复审 CS8-05）。探测无结论一律拒绝。
     """
     if str((user or {}).get("role") or "") == "admin" \
@@ -2533,9 +2537,10 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
     uid = str((user or {}).get("id") or "")
     row_uid = str(row.get("host_user_id") or "")
     # Issue #7632：归属证据三档——托管行 org_id / organization.org_repo_key /
-    # 该仓上游仓库管理员/组织所有者（比解除托管的 maintainer 阈值更严）；三档都不成立才 403。
+    # 该仓上游仓库管理员/组织所有者（admin/owner，比解除托管的 maintainer 阈值更严）；
+    # 三档都不成立才 403。
     if row_uid and row_uid not in ("0", "None") and uid and row_uid != uid:
-        # 三档归属证据任一成立即放行（组织 owner/admin / 组织载体仓 / 该仓 VCS maintainer）；
+        # 三档归属证据任一成立即放行（组织 owner/admin / 组织载体仓 / 该仓 VCS admin/owner）；
         # 普通成员、跨组织维持 403。
         if not _repo_takeover_override(user, repo_key):
             raise HTTPException(status_code=403, detail={
@@ -4906,7 +4911,7 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
             })
         # Issue #7632 越权收口：无托管人的仓原来直接放行 —— 该仓任意成员（含只读
         # 协作者）都能写一个长期 bot token 进来。写长期凭据属「认领」，同样要求
-        # 该仓上游 maintainer 以上。
+        # 该仓上游仓库管理员/组织所有者（admin/owner）。
         if _host_uid in ("", "0") and not _claim_allowed(user, repo_key):
             _raise_claim_forbidden(user, repo_key)
 

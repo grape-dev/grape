@@ -128,7 +128,7 @@
     "missing_push_credential": "推送凭据缺失",
     "admin_required": "需管理员授权：平台账号不是该仓库管理员，请用仓库管理员的账号重新托管",
     "err_repo_admin_required": "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管后再试",
-    "err_hosted_by_other": "该仓库已由其他账号托管，需仓库管理员（maintainer 及以上）或所属组织管理员操作",
+    "err_hosted_by_other": "该仓库已由其他账号托管，需仓库管理员或组织所有者（admin/owner）操作",
     "err_ownership_unavailable": "暂时无法确认该仓库的托管归属，请稍后重试",
     "err_claim_forbidden": "该仓库尚无托管人；认领需要你在这个仓库所属平台拥有仓库管理员或组织所有者（admin/owner）权限",
     "err_secret_not_applicable": "该平台的验签密钥由推送凭据承担，请先绑定推送凭据或重新托管",
