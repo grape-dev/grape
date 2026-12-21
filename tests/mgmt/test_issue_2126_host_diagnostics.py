@@ -266,17 +266,24 @@ def test_repair_host_idempotent(monkeypatch):
 
 
 def test_repair_host_webhook_failure_is_structured(monkeypatch):
-    """失败原因分类 + 结构化返回（step/missing/host_status）。"""
+    """失败原因分类 + 结构化失败体（step/missing/host_status），且按非 2xx 返回。"""
+    from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as repos_mod
     state = {"bot_ok": True, "webhook": None}
     calls = {"add": 0, "setup": 0, "remove": 0}
     _patch_repair(monkeypatch, state, calls, setup_exc=_upstream_err(403))
 
-    res = repos_mod.repair_host("repair", "fail", "", {"username": "u", "id": 1})
+    # Issue #7632：200 带 status=error 会被调用方当成功，失败必须是非 2xx。
+    with pytest.raises(HTTPException) as ei:
+        repos_mod.repair_host("repair", "fail", "", {"username": "u", "id": 1})
+    exc = ei.value
+    assert exc.status_code == 403
+    res = exc.detail
     assert res["status"] == "error"
     assert res["host_status"] == "webhook_missing"
     assert res["missing"] == ["webhook"]
     assert res["step"] == "create_webhook"
+    assert res["error_code"] == "permission_denied"
     assert res["message"] == "权限不足：请使用仓库所有者凭据，或授予机器人管理员权限"
 
 

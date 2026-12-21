@@ -11,6 +11,7 @@ from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
     fetch_repos_with_role, setup_webhook, find_existing_webhook, create_repo,
     resolve_use_path_b, resolve_webhook_reuse, owner_webhook_mode,
+    ERR_TEXT_MAX as _ERR_TEXT_MAX,
     new_webhook_secret,
     resolve_hosting_webhook_secret,
     audit_webhook_write,
@@ -1668,7 +1669,8 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
             # 保证新仓库进入注册链路（repair-host / A2A / 事件可见），不再悬空。
             try:
                 _repo_key = to_repo_key(full_name, provider=provider)
-                user_db.add_managed_repo(_repo_key, owner, repo_name)
+                user_db.add_managed_repo(_repo_key, owner, repo_name, webhook_id=None,
+                                         dev_scene=None, bot_username=None)
                 user_db.mark_user_repo_join(user["id"], _repo_key, is_join=True, is_admin=True)
                 user_db.set_host_status(_repo_key, "webhook_missing", "configure_webhook_url", _host_error_text("webhook_url_missing"))
             except Exception as _reg_e:
@@ -1709,6 +1711,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         _last_err = None
         _reuse_failed = ""
         _webhook_verified = None
+        _wh_token = api_token
         for _idx in range(_max_attempts):
             _attempts = _idx + 1
             try:
@@ -1802,11 +1805,15 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
             _fail_step = "webhook_mismatch" if _reuse_failed else "create_webhook"
             log.warning(f"create_new_repo: host failed after {_attempts} attempts: {_host_err}")
             try:
-                user_db.add_managed_repo(_repo_key, owner, repo_name)
+                user_db.add_managed_repo(_repo_key, owner, repo_name, webhook_id=None,
+                                         dev_scene=None, bot_username=None)
                 user_db.mark_user_repo_join(user["id"], _repo_key, is_join=True, is_admin=True)
                 user_db.set_host_status(_repo_key, _fail_status, _fail_step, _host_err)
             except Exception as _reg_e:
                 log.warning(f"create_new_repo: fallback registration failed: {_reg_e}")
+            # Issue #7632：托管失败出口一次上游对账（带冷却，吞错，不改原始失败结论）。
+            _post_failure_reconcile(_repo_key, provider, owner, repo_name,
+                                    _wh_token, webhook_url, _host_err)
             _result = {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
                        "hosted": False, "host_status": _fail_status, "host_error": _host_err,
                        "retry_count": _retry_count,
@@ -1956,6 +1963,228 @@ _upstream_retry_after = _vcs_error_map.upstream_retry_after
 _rate_limited_message = _vcs_error_map.rate_limited_message
 
 
+def _post_failure_reconcile(repo_key: str, provider: str, owner: str, repo_name: str,
+                            webhook_token: str, webhook_url: str, reason: str) -> None:
+    """Issue #7632：托管/修复失败出口的一次上游对账（吞错，不影响原失败响应）。
+
+    先落失败诊断再调用本函数——对账成功时会把状态覆盖为更准确的结论（复用 /
+    上游确认无 hook），对账无法判定则维持调用方已落的失败态。
+    """
+    try:
+        from src.domains.mgmt.user.webhook_alignment import reconcile_after_host_failure
+        _outcome = reconcile_after_host_failure(
+            repo_key, token=webhook_token or "", owner=owner, repo=repo_name,
+            webhook_url=webhook_url or "", reason=reason or "",
+            cool_unknown=True)
+        log.info(f"host failure reconcile: {repo_key} provider={provider or '-'} "
+                 f"outcome={_outcome.get('action')}")
+    except Exception as _re:  # noqa: BLE001 - 对账失败不影响失败响应主链
+        log.warning(f"host failure reconcile failed ({repo_key}, "
+                    f"provider={provider or '-'}): {_re}")
+
+
+#: VCS 侧权限探测的三态（与解除托管闸门同口径，Issue #7632 A9/CS1-14）。
+_VCS_PASS = "pass"
+_VCS_DENY = "deny"
+_VCS_UNKNOWN = "unknown"
+
+
+def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
+                          repo_name: str) -> dict:
+    """VCS 侧 maintainer 三态探测——归属接管与解除托管共用同一实现与阈值。
+
+    返回 ``{"state": pass|deny|unknown, "role": str, "reason": str,
+    "provider_name": str, "exc": HTTPException|None}``：
+
+    - ``pass``：调用者对该仓是 maintainer/admin，或就是仓库所有者；
+    - ``deny``：拿到**确定性**权限响应但低于 maintainer；
+    - ``unknown``：无法判定（无令牌 / 无身份 / 限流 / 上游失败）。调用方决定把它翻成
+      403 还是 429/502，差异只在异常语义，不在阈值。
+
+    刻意**不做跨请求缓存**：托管/修复是低频人工动作，每次探测一次即可；而缓存窗口
+    本身会造成「权限收回后仍放行」的陈旧授权（A9/B2），任何 TTL 取值都需要权限变更
+    频率的实测支撑，当前没有。代价是每次点击多一次上游读请求（有既有速率保护）。
+
+    探测全程写结构化日志（provider/owner/repo/user_id/state/role/reason，不含 token），
+    接管争议与事故复盘时能证明「当时上游到底返回了什么」（C2）。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        _RateLimitedError, vcs_user_login, vcs_user_permission)
+    from src.domains.runtime.public import get_platform_card
+
+    _pc = get_platform_card(provider)
+    _pname = ((_pc.name if _pc is not None else "") or provider or "")
+    _uid = str((user or {}).get("id") or "")
+    out = {"state": _VCS_UNKNOWN, "role": "", "reason": "",
+           "provider_name": _pname, "exc": None}
+    try:
+        _login = with_oauth_token(user, provider, lambda t: vcs_user_login(provider, t))
+    except _RateLimitedError:
+        out["reason"] = "rate_limited"
+    except HTTPException as _he:
+        out["reason"] = ("no_credential" if _he.status_code in (401, 403)
+                         else "upstream_error")
+        out["exc"] = _he
+    except Exception as _e:  # noqa: BLE001 - 探测失败不是权限结论
+        out["reason"] = "upstream_error"
+        log.debug(f"vcs maintainer probe: login failed ({provider}): {_e}")
+    else:
+        if not _login:
+            out["reason"] = "no_identity"
+        elif _login == owner:
+            # 仓库所有者天然通过（与解除托管闸门同口径）。
+            out["state"], out["role"] = _VCS_PASS, "owner"
+        else:
+            try:
+                _perm = with_oauth_token(
+                    user, provider,
+                    lambda t: vcs_user_permission(provider, t, owner, repo_name, _login))
+            except _RateLimitedError:
+                out["reason"] = "rate_limited"
+            except HTTPException as _he:
+                out["reason"] = ("no_credential" if _he.status_code in (401, 403)
+                                 else "upstream_error")
+                out["exc"] = _he
+            except Exception as _e:  # noqa: BLE001
+                out["reason"] = "upstream_error"
+                log.debug(f"vcs maintainer probe: permission failed ({provider}): {_e}")
+            else:
+                if not _perm:
+                    out["reason"] = "no_permission_data"
+                else:
+                    out["role"] = str(_perm.get("role") or "")
+                    out["state"] = (_VCS_PASS if _perm.get("is_maintainer")
+                                    else _VCS_DENY)
+    log.info(
+        "vcs.maintainer.probe provider=%s owner=%s repo=%s user_id=%s "
+        "state=%s role=%s reason=%s",
+        provider or "-", owner or "-", repo_name or "-", _uid or "-",
+        out["state"], out["role"] or "-", out["reason"] or "-")
+    return out
+
+
+def _parse_repo_key_for_probe(repo_key: str) -> "tuple[str, str, str]":
+    """``repo_key`` → ``(provider, owner, repo)``；解析不出 owner/repo 时返回空串。"""
+    from src.kernel.repo_key import parse_repo_key
+
+    try:
+        provider, owner, repo = parse_repo_key(str(repo_key or ""))
+    except Exception as _e:  # noqa: BLE001 - 解析失败按「无证据」处理
+        log.debug(f"repo_key parse failed ({repo_key}): {_e}")
+        return "", "", ""
+    return provider or "", owner or "", repo or ""
+
+
+def _audit_repo_takeover(repo_key: str, row: dict, new_uid: str, *,
+                         tier: str, vcs_role: str = "") -> None:
+    """归属接管放行的审计（Issue #7632：静默夺权必须可归因）。
+
+    记录「谁把哪一行从谁手里接管、依据第几档、探测到的 VCS 角色」，不含任何令牌。
+    与原托管人的 ``host-request``（反向通知）互补：那条是「请人处理」，这条是「已经换人」。
+    """
+    try:
+        log_audit("repos_host_takeover", detail={
+            "repo_key": repo_key, "tier": tier,
+            "old_host_user_id": str(row.get("host_user_id") or ""),
+            "new_host_user_id": new_uid, "vcs_role": vcs_role or "",
+        })
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不改判定
+        log.warning(f"repo takeover audit failed ({repo_key}): {_ae}")
+
+
+def _repo_takeover_override(user: dict, repo_key: str, *,
+                            allow_vcs_tier: bool = True) -> bool:
+    """Issue #7632：托管行归属与他人时，谁还能接管/修复。
+
+    口径（三档，前两档是 DB 已记录的归属，第三档是 VCS 事实）：
+
+    ① 托管行 ``managed_repos.org_id`` 非空 → 该组织 ``owner``/``admin`` 放行；
+    ② ``organization.org_repo_key`` 指向本仓（组织创建时登记的载体仓）→ 同上；
+    ③ 前两条都没有记录时，调用者在该仓 VCS 侧是 ``maintainer``/``admin`` → 放行。
+
+    第三档是 Issue #7632 事故形态的解药：组织命名空间下的仓（owner 是 VCS 组织）在平台
+    ``organization`` 表里没有对应行，①② 永远不成立，于是「原托管账号只有 Developer 权限
+    修不了 + 同仓管理员被当外人」形成死锁。VCS 侧 maintainer 以上本来就能管 hooks、也能
+    解除托管，所以拿它作接管依据与既有闸门同口径（``_probe_vcs_maintainer``）。
+
+    **作用域限制**（安全评审）：③ 只对「接管/修复托管」生效，由调用方用
+    ``allow_vcs_tier=False`` 关掉——写入长期凭据或轮换验签密钥的接口
+    （bot-token / rebuild-webhook / generate-webhook-secret）仍只认原托管人或平台 admin，
+    避免把放行面从「能修托管」扩到「能换长期凭据」。
+
+    普通成员、跨组织 403；请求体自报的 ``org_id`` 不参与判定（不是归属证据）。
+    每次放行都落 ``repos_host_takeover`` 审计（旧/新托管人 + 依据档位 + vcs_role）。
+    """
+    try:
+        from src.domains.mgmt.user.db import get_managed_repo_owner_row
+        from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
+
+        row = get_managed_repo_owner_row(repo_key) or {}
+        uid = str((user or {}).get("id") or "")
+        if not uid:
+            return False
+        cands: list[str] = []
+        _row_org = str(row.get("org_id") or "").strip()
+        if _row_org:
+            cands.append(_row_org)
+        # 孤儿行：用组织载体仓记录（organization.org_repo_key）补一次「已记录归属」判定。
+        # 这保住 org_provision 的归属回收→重托管路径（目标组织在组织行里登记了本仓），
+        # 同时不会把「任意组织管理员」放进来。
+        try:
+            cands.extend(get_org_ids_by_repo_key(repo_key))
+        except Exception as _e:  # noqa: BLE001 - 反查失败按无归属证据处理
+            log.warning(f"org admin override: org_repo_key lookup failed ({repo_key}): {_e}")
+        for _oid in dict.fromkeys(c for c in cands if c):
+            if get_member_role(uid, _oid) in ("owner", "admin"):
+                _audit_repo_takeover(repo_key, row, uid, tier="org_admin")
+                return True
+        if not allow_vcs_tier:
+            return False
+        # ①②都没有记录（VCS 组织命名空间下的仓在平台里没有 organization 行，
+        # 这是 Issue #7632 的常态而不是例外）：退回 VCS 事实判定。
+        _probe = _probe_vcs_maintainer(
+            user, *_parse_repo_key_for_probe(repo_key))
+        if _probe["state"] != _VCS_PASS:
+            return False
+        _audit_repo_takeover(repo_key, row, uid, tier="vcs_maintainer",
+                             vcs_role=_probe["role"] or "")
+        return True
+    except Exception as e:  # noqa: BLE001 - 判定失败按不放行处理（保持守卫）
+        log.warning(f"org admin override check failed ({repo_key}): {e}")
+        return False
+
+
+def _host_failure_status(error_code: str) -> int:
+    """托管/修复失败体的 HTTP 状态（Issue #7632）。
+
+    前端凭非 2xx 即进失败分支；返回 200 带 `status: error` 的体会让调用方把上游
+    403 当成「修复完成」。限流 429、权限/凭据 403、状态冲突 409，其余上游失败 502。
+    """
+    _code = str(error_code or "")
+    if _code == "rate_limited":
+        return 429
+    if _code in _HOST_PERMISSION_CODES or _code in (
+            "token_missing", "token_decrypt_failed", "token_rejected_upstream",
+            "credential_invalid_auto_fixable", "permission_denied_user_action"):
+        return 403
+    if _code == "webhook_mismatch":
+        return 409
+    return 502
+
+
+def _raise_host_failure(result: dict, error_code: str) -> None:
+    """把结构化失败体按非 2xx 抛出，字段集不变（message/step/missing/host_status）。
+
+    `error_code` 供前端/日志按码判定（例如权限类可引导换凭据），`code` 与 HTTP
+    状态一致，与其它出口同形。
+    """
+    _status = _host_failure_status(error_code)
+    _detail = dict(result)
+    _detail["code"] = _status
+    _detail["error_code"] = str(error_code or "")
+    raise HTTPException(status_code=_status, detail=_detail)
+
+
 def _host_status_marker(repo_key: str, scope: str = "host_repo"):
     """返回托管诊断落库助手（失败仅告警，不阻断主流程；Issue #2126）。
 
@@ -1985,10 +2214,15 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
         return
     uid = str((user or {}).get("id") or "")
     row_uid = str(row.get("host_user_id") or "")
+    # Issue #7632：归属证据三档——托管行 org_id / organization.org_repo_key /
+    # 该仓 VCS maintainer|admin（与解除托管闸门同阈值）；三档都不成立才 403。
     if row_uid and row_uid not in ("0", "None") and uid and row_uid != uid:
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
-            "message": "该仓库已由其他账号托管；如需转移请先解除托管"})
+        # 三档归属证据任一成立即放行（组织 owner/admin / 组织载体仓 / 该仓 VCS maintainer）；
+        # 普通成员、跨组织维持 403。
+        if not _repo_takeover_override(user, repo_key):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
+                "message": "该仓库已由其他账号托管；如需转移请先解除托管"})
     row_org = str(row.get("org_id") or "")
     cur_org = "" if org_id in (None, "", 0, "0") else str(org_id)
     if row_org and cur_org and row_org != cur_org:
@@ -2621,7 +2855,16 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
     return _finalize(_repo_key, _payload) if _finalize else None
 
 
-@router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.")
+@router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.",
+             responses={
+                 403: {"description": "Permission or credential rejected by the upstream "
+                                      "platform (token cannot manage hooks, or the repository "
+                                      "is hosted by another account)."},
+                 409: {"description": "Webhook state conflict (webhook_mismatch): the upstream "
+                                      "hook differs from the recorded one."},
+                 429: {"description": "Upstream platform rate limit hit; retry later."},
+                 502: {"description": "Other upstream failure while creating the webhook."},
+             })
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
     """托管仓库（建 webhook + 加 bot 为维护者 + 注册到 managed_repos）。
@@ -2630,6 +2873,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     不传时自动选择（向后兼容）。
     """
     from src.kernel.repo_key import to_repo_key
+    # 调用方点名的平台：provider 判定会按 token 兜底改写它，这里先留原值供注册校验。
+    _provider_arg = str(provider or "").strip()
     # CS2-04：本次托管是否经历过「删旧重建」——建 hook 留痕的 reason 据此区分
     # 新建 / 替换（rebuild 后旧 hook 已删，不能声称「原本没有 hook」）。
     _hook_rebuilt = False
@@ -2698,6 +2943,19 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         且不得把 import 期冻结的「请 1 分钟后重试」写进台账）。
         """
         _mark_host(_status, _step, _host_error_text_for(_code, _err))
+
+    # 未注册平台显式拒绝（Issue #7632）：调用方点名的平台不在平台卡目录时，上面的
+    # provider 判定会按 token 兜底改成另一个平台——仓库被托管到错误平台，repo_key
+    # 前缀与 webhook 地址跟着全错。点名了要么按它办，要么明确拒绝。
+    _provider_arg = _provider_arg.lower()
+    if _provider_arg:
+        from src.domains.runtime.public import get_platform_card as _get_platform_card
+        if _get_platform_card(_provider_arg) is None:
+            _fail_record("hosting_not_implemented", "host_failed")
+            raise HTTPException(status_code=422, detail={
+                "code": 422, "error_code": "PLATFORM_NOT_REGISTERED",
+                "message": f"平台 {_provider_arg} 未在平台卡目录注册，无法托管；"
+                           f"请确认平台名或先在平台卡中注册该平台"})
 
     # 托管全流程未接入的平台：显式拒绝（不兜底成 github/gitcode，避免 webhook/前缀错配）
     if provider and provider not in _hosting_implemented_providers():
@@ -2907,6 +3165,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # bot 无关；_owner_webhook_mode 是该判定的单一来源，三个托管入口共用。
         _gh_owner_webhook = _owner_webhook_mode(_hcfg, _gh_use_path_b)
         _gh_webhook_secret = _secrets.token_urlsafe(32) if _gh_owner_webhook else ""
+        _gh_hook_token = ""
 
         try:
             # Issue #455: 托管前归属/权限前置校验（GitHub）——非所有者/无管理员权限
@@ -3094,6 +3353,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _he_detail = getattr(_he, "detail", None)
             _gh_mark("partial", _host_fail_step(_he_detail),
                      _host_error_text_for(_host_http_error_code(_he_detail), _he_detail))
+            # Issue #7632：失败出口一次上游对账（吞错，不改原始失败响应）。
+            _post_failure_reconcile(
+                repo_key, provider, owner, repo_name,
+                _gh_hook_token or _owner_token or api_token, webhook_url,
+                str(_he_detail or _he)[:_ERR_TEXT_MAX])
             raise
         except Exception as e:
             # Issue #455: 502 带上下文（stage/上游状态/retryable），原文仅落日志防泄露
@@ -3101,6 +3365,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _gh_code = _classify_host_failure(e, "github_web")
             _gh_mark("partial", "github_host", _host_error_text_for(_gh_code, e))
             log.warning(f"host_repo GitHub failed: {e}")
+            # Issue #7632：失败出口一次上游对账（带冷却，吞错，不改原始失败结论）。
+            _post_failure_reconcile(
+                repo_key, provider, owner, repo_name,
+                _gh_hook_token or _owner_token or api_token, webhook_url,
+                str(e)[:_ERR_TEXT_MAX])
             # Issue #5464：权限类 403 可操作，暂时性错误才 502 可重试
             raise _host_failure_exception("github_host", e, _gh_code)
 
@@ -3192,11 +3461,13 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # 裸 to_repo_key 恒默认 gitcode，gitee 仓 webhook 建对了但库内键写错前缀）
         # repo_key/_mark 已在上方 rc 校验前派生（Issue #5472 复审 minor）。
 
-        # Issue #3580 G2（对齐 PR #1854）：GitLab 先落占位行（webhook_id=0），
-        # 建 hook 成功后由下方 add_managed_repo 覆盖为真实 id；并发由 repo_key
-        # 唯一键 + 入口的归属校验兜住，失败态由 _mark 记为 partial/failed。
+        # Issue #3580 G2（对齐 PR #1854）：GitLab 先落占位行，建 hook 成功后由下方
+        # add_managed_repo 覆盖为真实 id；并发由 repo_key 唯一键 + 入口的归属校验兜住，
+        # 失败态由 _mark 记为 partial/failed。
+        # Issue #7632：占位传 None（保留哨兵）而不是显式 0——重托管已登记仓时，后续
+        # 任何一步失败都不得把既有 hook id 清零（新建行 INSERT 仍落默认 0）。
         if _dialect == "gitlab_v4":
-            user_db.add_managed_repo(repo_key, owner, repo_name, webhook_id=0,
+            user_db.add_managed_repo(repo_key, owner, repo_name, webhook_id=None,
                                      host_user_id=str(user["id"]), org_id=_org_id)
             _mark("hosting", "reserve", "")
 
@@ -3312,9 +3583,24 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # 查询现有 webhook 失败：绝不能当成"没有 hook"继续建（会重复挂同 URL 两条），
             # 也要给出结构化失败而不是裸 500（GitLab 适配器已不再吞异常）。
             log.warning(f"host: query existing webhook failed: {_fe}")
+            _fe_code = _classify_host_failure(
+                _fe, _hcfg.get("webhook_dialect", ""), use_path_b=_use_path_b)
             from src.domains.mgmt.user.db import set_host_status as _shs
             _shs(repo_key, "webhook_missing", "query_webhook",
-                 _host_error_text_for(_classify_host_error(_fe), _fe))
+                 _host_error_text_for(_fe_code, _fe))
+            # Issue #7632：失败后一次上游对账（带冷却）——查询失败≠hook 不存在，
+            # 对账内部对异常同样不猜不清，只在拿到明确结论时覆盖状态。
+            _post_failure_reconcile(repo_key, provider, owner, repo_name,
+                                    webhook_token, webhook_url, str(_fe)[:_ERR_TEXT_MAX])
+            # Issue #7632 复审：查询阶段的确定性失败（凭据失效 401 / 无 hooks 权限 403 /
+            # 仓库不存在 404 / 限流 429）必须保留可操作文案与正确状态码；只有真正
+            # 「说不清原因」的查询失败才回通用 502「请稍后重试」。
+            _fe_status = _upstream_status_code(_fe)
+            if _hcfg.get("webhook_dialect", "") == "gitee_v5" and _fe_status in (401, 404):
+                raise HTTPException(status_code=502,
+                                    detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
+            if _fe_code in _HOST_PERMISSION_CODES or _fe_code == "rate_limited":
+                raise _host_failure_exception("query_webhook", _fe, _fe_code)
             raise HTTPException(status_code=502, detail={
                 "code": 502, "error_code": "WEBHOOK_QUERY_FAILED",
                 "message": "查询现有 webhook 失败，未重复创建，请稍后重试托管",
@@ -3371,7 +3657,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _codes = _re.findall(r"\((\d{3})\)", _msg)
             _code = int(_codes[0]) if _codes else 0
             _mark("webhook_missing", "create_webhook",
-                  _host_error_text("permission_denied" if _code == 401 else "repo_not_found" if _code == 404 else "webhook_failed"))
+                  _host_error_text("permission_denied" if _code in (401, 403) else "repo_not_found" if _code == 404 else "webhook_failed"))
+            # Issue #7632：建 hook 失败后一次上游对账（find_webhook 已确认无 hook
+            # 的场景由对账复核；命中残留 hook 则复用写回，不静默丢弃本地凭据）。
+            _post_failure_reconcile(repo_key, provider, owner, repo_name,
+                                    webhook_token, webhook_url, _msg[:_ERR_TEXT_MAX])
             if _code in (401, 404):
                 raise HTTPException(status_code=502, detail=_gitcode_webhook_502_detail(_code, owner, repo_name))
             raise
@@ -3402,6 +3692,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         except Exception:
             pass
         log.warning(f"host_repo failed (outer): {e}")
+        # Issue #7632：失败即对账（带冷却）；webhook_token/webhook_url 在大 try
+        # 开始前已赋值（路径 A/B 分支各自完成），此处直接复用。
+        _post_failure_reconcile(repo_key, provider, owner, repo_name,
+                                webhook_token, webhook_url, str(e)[:_ERR_TEXT_MAX])
         # Issue #5464：权限/凭据类 → 403 可操作；网络/5xx → 502 可重试。
         # 不再把权限文案塞进 502「托管服务暂时不可用」的混合壳里。
         raise _host_failure_exception("host_setup", e, _outer_code)
@@ -3487,7 +3781,16 @@ def get_repo_host_failure(owner: str, repo: str,
             "host_step": "", "host_error": "", "updated_at": ""}
 
 
-@router.post("/{owner}/{repo}/repair-host", operation_id="repos_repair_host", summary="Repair hosting", description="Self-heals an unfinished hosting flow (bot not joined / webhook missing). Idempotent; uses owner-token invite + bot-token webhook, skipping the invite when the bot is already a maintainer.")
+@router.post("/{owner}/{repo}/repair-host", operation_id="repos_repair_host", summary="Repair hosting", description="Self-heals an unfinished hosting flow (bot not joined / webhook missing). Idempotent; uses owner-token invite + bot-token webhook, skipping the invite when the bot is already a maintainer.",
+             responses={
+                 403: {"description": "Permission or credential rejected by the upstream "
+                                      "platform (token cannot manage hooks, or the repository "
+                                      "is hosted by another account)."},
+                 409: {"description": "Webhook state conflict (webhook_mismatch): the upstream "
+                                      "hook differs from the recorded one."},
+                 429: {"description": "Upstream platform rate limit hit; retry later."},
+                 502: {"description": "Other upstream failure while repairing the webhook."},
+             })
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                 user: dict = Depends(require_no_session_token)):
     """方案 F-4：自愈未完成的托管流程（bot 未加入 / webhook 未创建），幂等。
@@ -3707,7 +4010,11 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         # 落库口径（复审 Informational-2）：诊断文案按分类渲染（限流带真实分钟数），
         # 返回体在非限流分支仍用通用「查询失败，未重复创建」提示。
         _mark("webhook_missing", "query_webhook", _host_error_text_for(_qe_code, _fe))
-        return _qe_result
+        # Issue #7632：修复失败后一次上游对账（带冷却，吞错）。
+        _post_failure_reconcile(repo_key, _provider, owner, repo, _wh_token,
+                                webhook_url, str(_fe)[:_ERR_TEXT_MAX])
+        # Issue #7632：失败走非 2xx——200 带 `status: error` 的体会被调用方当成修复完成。
+        _raise_host_failure(_qe_result, _qe_code)
     if hid:
         # Issue #2126 / Issue #5374 S1：幂等修复——复用判定收敛到 `resolve_webhook_reuse`。
         # owner 模式库内有密钥 → 原样复用（禁止轮换）；无密钥 = 旧 hook 按「令牌即密钥」
@@ -3727,9 +4034,14 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                   _host_error_text("webhook_mismatch"))
             log.warning(f"repair_host: webhook reuse failed ({_reuse['reason']}) "
                         f"repo={repo_key} hook={_reuse['hook_id']}, nothing written")
-            return {"status": "error", "host_status": "webhook_mismatch",
-                    "missing": ["webhook"], "step": "webhook_mismatch",
-                    "message": _host_error_text("webhook_mismatch")}
+            # Issue #7632：复用失败出口同样对账一次（吞错，不改变 409 失败结论）。
+            _post_failure_reconcile(
+                repo_key, _provider, owner, repo, _wh_token, webhook_url,
+                str(_reuse.get("reason") or "webhook_mismatch")[:_ERR_TEXT_MAX])
+            _raise_host_failure({"status": "error", "host_status": "webhook_mismatch",
+                                 "missing": ["webhook"], "step": "webhook_mismatch",
+                                 "message": _host_error_text("webhook_mismatch")},
+                                "webhook_mismatch")
         if _reuse["action"] != WEBHOOK_REUSE_CREATE and _reuse["action"] != WEBHOOK_REUSE_REBUILD:
             log.info(f"repair_host: reuse existing webhook {hid} "
                      f"(reason={_reuse['reason']}, rebuilt={_hook_rebuilt}) for {owner}/{repo}")
@@ -3746,6 +4058,10 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                 _we, _cfg.get("webhook_dialect", ""), use_path_b=_use_path_b)
             _we_text = _host_error_text_for(_we_code, _we)
             _mark("webhook_missing", "create_webhook", _we_text)
+            # Issue #7632：建 hook 失败后一次上游对账（带冷却，吞错）——确认上游
+            # 无 hook 时清 webhook_id、保留 webhook_secret 为可恢复副本。
+            _post_failure_reconcile(repo_key, _provider, owner, repo, _wh_token,
+                                    webhook_url, str(_we)[:_ERR_TEXT_MAX])
             _we_result = {"status": "error", "host_status": "webhook_missing",
                           "missing": ["webhook"], "step": "create_webhook",
                           "message": _we_text}
@@ -3754,12 +4070,15 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                 # `retryable` 即可判定可重试，不必按 step 特判
                 _we_result["retryable"] = True
                 _we_result["retry_after"] = _upstream_retry_after(_we)
-            return _we_result
+            _raise_host_failure(_we_result, _we_code)
     if not hid:
         _mark("webhook_missing", "create_webhook", _host_error_text("webhook_failed"))
-        return {"status": "error", "host_status": "webhook_missing",
-                "missing": ["webhook"], "step": "create_webhook",
-                "message": _host_error_text("webhook_failed")}
+        _post_failure_reconcile(repo_key, _provider, owner, repo, _wh_token,
+                                webhook_url, "setup_webhook returned no hook id")
+        _raise_host_failure({"status": "error", "host_status": "webhook_missing",
+                             "missing": ["webhook"], "step": "create_webhook",
+                             "message": _host_error_text("webhook_failed")},
+                            "webhook_failed")
 
     # 3) 完成 → 回写 webhook_id → 清状态
     try:
@@ -4161,7 +4480,9 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
 
     与存量 set_repo_bot_token / 新 PUT /{owner}/{repo}/bot-token 共用：
     1. check_repo_access（托管人/成员权限）；
-    2. 非 admin 只能是该仓库 host_user 本人（路径 B 防越权）。
+    2. 非 admin 只能是该仓库 host_user 本人（路径 B 防越权）；
+       Issue #7632：同组织 owner/admin 放行（组织仓托管人失联后其他管理员可接管
+       修复），跨组织与普通成员仍拦。
 
     Issue #7037 D3：403 文案分层——有托管人时点名「本仓托管人为 X，需 X 本人或平台
     管理员处理」并回 ``host_user_login``；无托管人时说明「尚未指定托管人」。``error_code``
@@ -4175,7 +4496,9 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
     if not _is_admin:
         # D105 后 host_user_id 是 UUID TEXT 域，按 ''/'0' 判未配置（勿用 > 0）。
         _host_uid = str(get_host_user_id(repo_key) or "")
-        if _host_uid not in ("", "0") and _host_uid != str(user.get("id") or ""):
+        if _host_uid not in ("", "0") and _host_uid != str(user.get("id") or "") \
+                and not _repo_takeover_override(user, repo_key,
+                                                allow_vcs_tier=False):
             try:
                 _host_login = get_host_vcs_username(repo_key) or ""
             except Exception:  # noqa: BLE001 - 登录名只用于文案
@@ -5116,38 +5439,27 @@ def _ensure_vcs_maintainer(user: dict, provider: str, owner: str, repo_name: str
                            scope: str, rate_msg: str) -> None:
     """VCS 侧 maintainer 及以上校验（B 批：卡驱动 login + 方言分派权限归一）。
 
-    规则与托管侧同口径：GitHub role in (admin, maintain)；Gitee 系
-    access_level>=40 或 permission=="admin"；仓库所有者天然通过。
-    失败不兜底：token 缺失 / API 不可达 / 无法判定 → 403 拒绝（绝不放行）。
+    规则与归属接管同口径，共用 ``_probe_vcs_maintainer`` 的三态结果：GitHub role in
+    (admin, maintain)；Gitee 系 access_level>=40 或 permission=="admin"；仓库所有者
+    天然通过。失败不兜底：token 缺失 / API 不可达 / 无法判定都不放行。
+    本函数只负责把三态翻成 HTTP 语义——deny → 403，限流 → 429，其余无法判定 → 502。
     """
-    from src.domains.mgmt.user.repo_manager import (
-        vcs_user_login, vcs_user_permission, _RateLimitedError)
-    from src.domains.runtime.public import get_platform_card
-
-    _pc = get_platform_card(provider)
-    _pname = ((_pc.name if _pc is not None else "") or provider)
-    try:
-        vcs_login = with_oauth_token(user, provider, lambda t: vcs_user_login(provider, t))
-    except HTTPException:
-        raise
-    if not vcs_login:
-        raise HTTPException(status_code=502, detail={
-            "code": 502, "message": f"无法获取当前用户 {_pname} 身份"})
-    if vcs_login == owner:
+    _probe = _probe_vcs_maintainer(user, provider, owner, repo_name)
+    if _probe["state"] == _VCS_PASS:
         return
-    try:
-        perm = with_oauth_token(
-            user, provider,
-            lambda t: vcs_user_permission(provider, t, owner, repo_name, vcs_login))
-    except _RateLimitedError:
+    _pname = _probe["provider_name"] or provider or ""
+    if _probe.get("exc") is not None:
+        # 令牌/身份类异常保持原状态码透传（与旧实现一致，不改变调用方语义）。
+        raise _probe["exc"]
+    if _probe["reason"] == "rate_limited":
         raise HTTPException(status_code=429, detail={"code": 429, "message": rate_msg})
-    except HTTPException:
-        raise
-    if not perm or not perm.get("is_maintainer"):
-        _role = str((perm or {}).get("role") or "未知")
+    if _probe["state"] == _VCS_DENY:
+        _role = _probe["role"] or "未知"
         raise HTTPException(status_code=403, detail={
             "code": 403,
             "message": f"{scope}需要 {_pname} maintainer 及以上权限（当前角色：{_role}）"})
+    raise HTTPException(status_code=502, detail={
+        "code": 502, "message": f"无法获取当前用户 {_pname} 身份"})
 
 
 def _check_unmanage_vcs_permission(user: dict, owner: str, repo_name: str, repo_provider: str) -> None:

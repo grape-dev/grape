@@ -1,0 +1,138 @@
+"""Issue #7632：接管死锁 —— VCS 权限即归属事实（三态探测）。
+
+事故形态：VCS 组织命名空间下的仓在平台 ``organization`` 表里没有对应行，托管行
+``org_id`` 也为空。于是「原托管账号只有 Developer 级权限、上游要求 Maintainer 才能管
+hooks 所以修不了」+「同仓其他管理员点托管/修复被当外人挡成 403」形成死锁。
+
+本组用例锁定 override 的第三档：前两档归属记录都不存在时，调用者在该仓 VCS 侧是
+maintainer/admin（与 ``_check_unmanage_vcs_permission`` 同一阈值、同一 ``_probe_vcs_maintainer``
+实现）即可接管；探测无法判定（无令牌 / 上游不可达 / 限流）一律保持 403，
+且刻意不缓存任何权限结论（避免权限收回后仍放行）。
+"""
+from __future__ import annotations
+
+import pytest
+
+
+REPO_KEY = "gitcode:example-org/example-repo"
+USER = {"id": "u-1", "username": "user-a"}
+
+
+def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
+                    row_org="", org_ids=(), role="member", audit=None):
+    """把 override 的三档依赖压到最小：DB 归属查询 + VCS 三态探测。"""
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.db.get_managed_repo_owner_row",
+        lambda rk: {"org_id": row_org, "host_user_id": "u-2"})
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.org_db.get_org_ids_by_repo_key",
+        lambda rk: list(org_ids))
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.org_db.get_member_role",
+        lambda uid, oid: role)
+    monkeypatch.setattr(
+        "src.kernel.repo_key.parse_repo_key",
+        lambda rk: ("gitcode", "example-org", "example-repo"))
+    monkeypatch.setattr(
+        "src.domains.runtime.public.get_platform_card", lambda provider: None)
+
+    calls = {"login": 0, "perm": 0}
+
+    def _with_token(user, provider, fn):
+        if probe_exc is not None:
+            raise probe_exc
+        return fn("tok")
+
+    monkeypatch.setattr(R, "with_oauth_token", _with_token)
+
+    def _login(provider, token):
+        calls["login"] += 1
+        return login
+
+    def _perm(provider, token, owner, repo, who):
+        calls["perm"] += 1
+        return perm
+
+    from src.domains.mgmt.user import repo_manager as RM
+
+    monkeypatch.setattr(RM, "vcs_user_login", _login)
+    monkeypatch.setattr(RM, "vcs_user_permission", _perm)
+    if audit is not None:
+        monkeypatch.setattr(R, "log_audit", lambda *a, **k: audit.append((a, k)))
+    return R, calls
+
+
+def test_vcs_maintainer_can_take_over(monkeypatch):
+    """该仓 maintainer/admin 应能接管修复，并落一条接管审计。"""
+    audit: list = []
+    R, calls = _patch_override(
+        monkeypatch, perm={"is_maintainer": True, "role": "admin"}, audit=audit)
+    assert R._repo_takeover_override(USER, REPO_KEY) is True
+    assert calls["perm"] == 1
+    assert audit and audit[0][0][0] == "repos_host_takeover"
+
+
+def test_vcs_member_still_blocked(monkeypatch):
+    """普通成员（管不了 hooks）仍然 403。"""
+    R, _ = _patch_override(monkeypatch, perm={"is_maintainer": False, "role": "developer"})
+    assert R._repo_takeover_override(USER, REPO_KEY) is False
+
+
+def test_repo_owner_passes_without_permission_call(monkeypatch):
+    """仓库所有者天然通过，不额外打权限接口。"""
+    R, calls = _patch_override(monkeypatch, login="example-org", perm=None)
+    assert R._repo_takeover_override(USER, REPO_KEY) is True
+    assert calls["perm"] == 0
+
+
+def test_probe_failure_keeps_guard(monkeypatch):
+    """拿不到令牌 / 上游不可达 → 不是归属证据，保持 403（绝不放行）。"""
+    from fastapi import HTTPException
+
+    R, _ = _patch_override(
+        monkeypatch, probe_exc=HTTPException(status_code=401, detail="no token"))
+    assert R._repo_takeover_override(USER, REPO_KEY) is False
+
+
+def test_no_cross_request_cache(monkeypatch):
+    """刻意不缓存权限结论：两次判定各探测一次（避免权限收回后仍放行）。"""
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True})
+    assert R._repo_takeover_override(USER, REPO_KEY) is True
+    assert R._repo_takeover_override(USER, REPO_KEY) is True
+    assert calls["perm"] == 2
+
+
+def test_registered_org_admin_still_wins_first(monkeypatch):
+    """①②有登记归属时走组织判定，不触发 VCS 探测（既有行为不回归）。"""
+    R, calls = _patch_override(
+        monkeypatch, row_org="org-1", role="admin", perm={"is_maintainer": False})
+    assert R._repo_takeover_override(USER, REPO_KEY) is True
+    assert calls["login"] == 0
+
+
+def test_probe_separates_deny_from_unknown(monkeypatch):
+    """三态：确定性拒绝 ≠ 无法判定（CS3-02）。"""
+    R, _ = _patch_override(monkeypatch, perm={"is_maintainer": False, "role": "developer"})
+    deny = R._probe_vcs_maintainer(USER, "gitcode", "example-org", "example-repo")
+    assert deny["state"] == R._VCS_DENY and deny["role"] == "developer"
+
+    R2, _ = _patch_override(monkeypatch, perm=None)
+    unknown = R2._probe_vcs_maintainer(USER, "gitcode", "example-org", "example-repo")
+    assert unknown["state"] == R2._VCS_UNKNOWN
+
+    R3, _ = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "maintainer"})
+    passed = R3._probe_vcs_maintainer(USER, "gitcode", "example-org", "example-repo")
+    assert passed["state"] == R3._VCS_PASS
+
+def test_vcs_tier_is_scoped_out_of_credential_endpoints(monkeypatch):
+    """第三档只服务「接管/修复托管」：写长期凭据的接口（bot-token /
+    rebuild-webhook / generate-webhook-secret）用 allow_vcs_tier=False，
+    即使调用者是该仓 maintainer 也不能接管。"""
+    audit: list = []
+    R, calls = _patch_override(
+        monkeypatch, perm={"is_maintainer": True, "role": "admin"}, audit=audit)
+    assert R._repo_takeover_override(USER, REPO_KEY, allow_vcs_tier=False) is False
+    assert calls["perm"] == 0
+    assert audit == []

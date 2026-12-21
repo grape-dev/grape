@@ -347,11 +347,16 @@ def test_rate_limited_error_carries_headers_from_upstream(monkeypatch):
 
 def test_repair_host_webhook_query_429_reports_retry_after(monkeypatch):
     """修复托管的「查询 webhook」出口限流时，返回统一文案 + retryable + retry_after。"""
+    from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as R
 
     _patch_repair(monkeypatch, None, find_err=_err(429, {"Retry-After": "120"}))
-    out = R.repair_host("owner", "repo", provider="gitcode", user={
-        "id": 1, "username": "u", "auth_type": "jwt"})
+    # Issue #7632：失败走非 2xx，detail 字段集不变
+    with pytest.raises(HTTPException) as ei:
+        R.repair_host("owner", "repo", provider="gitcode", user={
+            "id": 1, "username": "u", "auth_type": "jwt"})
+    assert ei.value.status_code == 429, ei.value.detail
+    out = ei.value.detail
     assert out["status"] == "error", out
     assert out["step"] == "query_webhook", out
     assert out["message"] == "操作过于频繁，请 2 分钟后重试", out
@@ -400,11 +405,16 @@ def test_persisted_copy_matches_detail_message_for_detail_dict_inputs():
 
 def test_repair_host_create_webhook_429_reports_retryable(monkeypatch):
     """修复托管的「创建 webhook」出口限流时，字段集与查询出口一致（复审 CS5-16）。"""
+    from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as R
 
     _patch_repair(monkeypatch, None, setup_err=_err(429, {"Retry-After": "120"}))
-    out = R.repair_host("owner", "repo", provider="gitcode", user={
-        "id": 1, "username": "u", "auth_type": "jwt"})
+    # Issue #7632：失败走非 2xx，且与查询出口同字段集
+    with pytest.raises(HTTPException) as ei:
+        R.repair_host("owner", "repo", provider="gitcode", user={
+            "id": 1, "username": "u", "auth_type": "jwt"})
+    assert ei.value.status_code == 429, ei.value.detail
+    out = ei.value.detail
     assert out["status"] == "error", out
     assert out["step"] == "create_webhook", out
     assert out["message"] == "操作过于频繁，请 2 分钟后重试", out

@@ -1638,9 +1638,10 @@ def get_skill_md(user_id: int, skill_name: str) -> str | None:
                 return f.read()
     return None
 
-def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id: int = 0,
+def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
+                     webhook_id: "int | None" = None,
                      bot_gitcode_token: str = "", gitcode_webhook_token: str = "",
-                     bot_username: str = "", dev_scene: str = "",
+                     bot_username: "str | None" = None, dev_scene: "str | None" = None,
                      github_webhook_token: str = "", bot_github_token: str = "",
                      org_id: str = "", host_user_id: str = "", webhook_secret: str = "",
                      webhook_url: str = "", **extra_cols) -> bool:
@@ -1651,6 +1652,10 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
     webhook_secret: Issue #372 路径 B webhook 验证密钥（随机生成，与 token 解耦）。
     webhook_url: Issue #4241 本次实际注册到 VCS 的 hook（全路径），作为地址漂移
         判定基线；传空串保留存量值（未迁移库无该列时静默跳过，不阻断主写）。
+    Issue #7632 保留哨兵：``webhook_id`` / ``dev_scene`` / ``bot_username`` 不传或传
+        ``None`` 表示「本次写入不改动存量值」（UPDATE 保留、INSERT 落默认空值）。
+        托管失败兜底注册与未涉及身份字段的写库不得清零既有值；显式 ``0`` / ``""``
+        仍是清零语义，彻底解除托管清空 hook 与密钥走 ``clear_managed_webhook_state``。
     """
     from src.kernel.repo_key import to_repo_key, from_repo_key
     repo_key = to_repo_key(repo_key)
@@ -1735,11 +1740,20 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             # 调用方传空串时保留已有值（防止 B→A 升级后二次调用覆盖 bot token / webhook 密钥）。
             c.execute(
                 "SELECT host_user_id, webhook_secret, bot_gitcode_token, bot_github_token, "
-                "COALESCE(org_id, '') "
+                "COALESCE(org_id, ''), COALESCE(webhook_id, 0), "
+                "COALESCE(dev_scene, ''), COALESCE(bot_username, '') "
                 "FROM managed_repos WHERE repo_key=?", (repo_key,))
             existing = c.fetchone()
             if existing:
                 _secret_before = str(existing[1] or "")
+                # Issue #7632：None 保留哨兵——失败兜底注册不得清零存量（清零不可逆，
+                # 正是托管失败仓永久不可用的根因）；显式 0/"" 仍是清零语义。
+                _hook_id_final = (int(existing[5] or 0) if webhook_id is None
+                                  else int(webhook_id or 0))
+                _dev_scene_final = (str(existing[6] or "") if dev_scene is None
+                                    else (dev_scene or ""))
+                _bot_username_final = (str(existing[7] or "") if bot_username is None
+                                       else (bot_username or ""))
                 # 已有记录——UPDATE（不覆盖 host_user_id/webhook_secret/bot_token，除非调用方显式传非空值）
                 _existing_host = existing[0] or ""
                 # R14.15: 路径 A 成功时（调用方传 bot_token 非空 + host_user_id 空）显式清空，
@@ -1781,8 +1795,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=?, host_user_id=?, webhook_secret=?"
                         f"{', ' + ', '.join(_extra_cols_sql) if _extra_cols_sql else ''} WHERE repo_key=?",
-                        (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, _final_org, _final_host, _final_secret,
+                        (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                         _bot_username_final, _final_org, _final_host, _final_secret,
                          *_extra_vals, repo_key))
                 except Exception:
                     # 列不存在时降级（兼容未迁移的库）——此时 webhook_secret 未写入，
@@ -1791,22 +1805,26 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     c.execute(
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=? WHERE repo_key=?",
-                        (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, _final_org, repo_key))
+                        (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                         _bot_username_final, _final_org, repo_key))
             else:
                 # 无记录——INSERT（S82：凭据列冻结，写 ''，凭据唯一权威=grape_t_repo_credentials）
+                # Issue #7632：INSERT 没有「保留已有值」语义，None 哨兵按默认空值落库。
+                _hook_id_insert = 0 if webhook_id is None else int(webhook_id or 0)
+                _dev_scene_insert = "" if dev_scene is None else (dev_scene or "")
+                _bot_username_insert = "" if bot_username is None else (bot_username or "")
                 try:
                     c.execute(
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id, host_user_id, webhook_secret"
                         f"{', ' + ', '.join(_extra.keys()) if _extra else ''}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                         f"{', ' + ', '.join(['?'] * len(_extra)) if _extra else ''})",
-                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
+                        (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
                 except Exception:
                     # 列不存在时降级——同上，webhook_secret 未写入
                     _final_secret = _secret_before
                     c.execute(
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id))
+                        (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id))
             # Issue #4241：记录本次实际注册的 hook 地址（漂移判定基线）。独立
             # UPDATE + 列缺失静默跳过——不改变主写语义，也不影响未迁移库。
             if webhook_url:

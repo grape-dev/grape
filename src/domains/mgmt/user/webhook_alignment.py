@@ -32,6 +32,7 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
 from __future__ import annotations
 
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -168,6 +169,303 @@ def _record_outcome(provider: str, outcome: str) -> None:
         # 同类形状）。只降级为 debug，不阻断任务。
         log.debug(f"webhook alignment metric skipped (provider={provider}, "
                   f"outcome={outcome}): {e}")
+
+
+# ===== Issue #7632：托管失败后的一次上游对账（带冷却） =====
+
+#: 失败对账冷却（秒）。来源：
+#: ① 上游配额推导：GitHub 认证 API 5000 请求/小时（GitHub Docs「Rate limits for the
+#:    REST API」authenticated 档）⇒ 1.39 req/s；单仓 60s 一查 = 60 次/小时，占该预算 1.2%。
+#: ② 现场观测：本次事故当天人工连点修复 8 分钟 15 次（≈32s 一次），60s 窗把同一波连点
+#:    收敛为每仓每分钟最多 1 次上游查询。
+#: 仍未测：单实例 60s 窗口内触发失败对账的**仓数**峰值（只影响冷启动抖动，不改变判定），
+#: 已登记 docs/issue-7632/plan.md 待决策清单。
+FAILURE_RECONCILE_COOLDOWN_SEC = 60
+
+#: 冷却表条数上限（条）。来源：2026-12-21 只读统计现网管理库 managed_repos 表约 1.2k 行、
+#: 仓数相当，其中绝大多数仓已有 hook。4096 = 该量级的数倍，单实例接管全量
+#: 仍有充足余量；越界按最近使用淘汰最旧条目，只降低节流命中率，不改变判定语义。
+_FAILURE_RECONCILE_MAX = 4096
+
+#: 冷却表条目保留期（秒）。下界可推导：10 × 冷却窗（600s），保证仍在冷却中的仓不会
+#: 被过期裁剪误淘汰而提前再对账一次；上界无需实测（条目过期即淘汰，内存有界）。
+_FAILURE_RECONCILE_TTL_SEC = 600
+
+#: 同仓最近一次失败对账占位时刻（进程内存：调用方都在请求路径，单实例语义；
+#: 重启后多对账一次无害——对账是只读的）。
+_FAILURE_RECONCILE_AT: dict[str, float] = {}
+
+#: 冷却表的互斥锁：对账入口是同步 def（FastAPI 线程池并发），判定 + 占位 + 裁剪必须
+#: 在同一把锁内完成。CS7-10：此前「查冷却」与「写冷却」分两次取锁，check-then-act 非
+#: 原子——同仓并发失败出口可同时通过冷却、重复打上游并重复写状态与审计。
+_FAILURE_RECONCILE_LOCK = threading.Lock()
+
+
+def _prune_failure_reconcile_locked(now: float) -> None:
+    """裁剪冷却表（调用方必须已持 ``_FAILURE_RECONCILE_LOCK``）。"""
+    if not _FAILURE_RECONCILE_AT:
+        return
+    stale = [k for k, t in _FAILURE_RECONCILE_AT.items()
+             if not t or (now - float(t)) > _FAILURE_RECONCILE_TTL_SEC]
+    for k in stale:
+        _FAILURE_RECONCILE_AT.pop(k, None)
+    if len(_FAILURE_RECONCILE_AT) > _FAILURE_RECONCILE_MAX:
+        keep = dict(sorted(list(_FAILURE_RECONCILE_AT.items()),
+                           key=lambda kv: kv[1])[-_FAILURE_RECONCILE_MAX:])
+        _FAILURE_RECONCILE_AT.clear()
+        _FAILURE_RECONCILE_AT.update(keep)
+
+
+def _failure_reconcile_last(rk: str) -> float:
+    with _FAILURE_RECONCILE_LOCK:
+        return float(_FAILURE_RECONCILE_AT.get(rk, 0.0) or 0.0)
+
+
+def _acquire_reconcile_slot(rk: str, now: float) -> bool:
+    """单锁内「判冷却 + 占位」：同仓并发失败出口只有一个能进对账（CS7-10）。
+
+    返回 False = 仍在冷却窗内（调用方回 ``cooled``，不碰上游）。占位时刻同时也
+    是对账完成后的冷却起点：结论需要冷却时不必二次写，只有「本次不冷却」的路径
+    才调用 :func:`_release_reconcile_slot` 归还。
+    """
+    if not rk:
+        return False
+    with _FAILURE_RECONCILE_LOCK:
+        _prune_failure_reconcile_locked(now)
+        last = float(_FAILURE_RECONCILE_AT.get(rk, 0.0) or 0.0)
+        if last and (now - last) < FAILURE_RECONCILE_COOLDOWN_SEC:
+            return False
+        _FAILURE_RECONCILE_AT[rk] = now
+        return True
+
+
+def _release_reconcile_slot(rk: str, stamp: float) -> None:
+    """归还本次占位（结论不冷却时调用）；只回收自己那一次，避免覆盖并发写入。"""
+    with _FAILURE_RECONCILE_LOCK:
+        if float(_FAILURE_RECONCILE_AT.get(rk, 0.0) or 0.0) == float(stamp):
+            _FAILURE_RECONCILE_AT.pop(rk, None)
+
+
+def _mark_failure_reconcile(rk: str, now: float | None = None) -> None:
+    """把冷却起点推到指定时刻（多令牌重试收尾用）。"""
+    if not rk:
+        return
+    with _FAILURE_RECONCILE_LOCK:
+        _FAILURE_RECONCILE_AT[rk] = time.time() if now is None else now
+
+
+def _prune_failure_reconcile(now: float) -> None:
+    """裁剪失败对账冷却表（兼容旧调用点；锁内实现见 ``_prune_failure_reconcile_locked``）。"""
+    with _FAILURE_RECONCILE_LOCK:
+        _prune_failure_reconcile_locked(now)
+
+
+def _reconcile_target(provider: str, owner: str, repo: str, webhook_url: str):
+    """解析对账所需的上游入口：``(cfg, find_fn, webhook_url)``；不可对账返回 None。
+
+    CS1-01：把「平台卡读取 / webhook 地址回退」从编排函数里拆出来，主函数只做三态编排。
+    """
+    from src.domains.mgmt.user.repo_manager import get_hosting_provider_config
+
+    cfg = get_hosting_provider_config(provider) or {}
+    find_fn = cfg.get("find_webhook")
+    if not callable(find_fn):
+        return None
+    if not webhook_url:
+        from src.domains.mgmt.user.db import (
+            _rebuild_webhook_url_for_provider, get_webhook_url,
+        )
+
+        _authority = get_webhook_url()
+        if not _authority:
+            return None
+        webhook_url = _rebuild_webhook_url_for_provider(_authority, provider)
+    return cfg, find_fn, webhook_url
+
+
+def _reconcile_reason(reason: str) -> str:
+    _reason = str(reason or "")[:_ERR_TEXT_MAX]
+    return f"；失败原因: {_reason}" if _reason else ""
+
+
+def _apply_reconcile_missing(rk: str, owner: str, repo: str, provider: str,
+                             reason: str) -> None:
+    """确认无：只清 hook id，密钥保留为可恢复副本（CS1-01 拆出的落库/审计分支）。"""
+    from src.domains.mgmt.user.db import add_managed_repo, set_host_status
+
+    add_managed_repo(rk, owner, repo, webhook_id=0,
+                     dev_scene=None, bot_username=None)
+    set_host_status(
+        rk, "webhook_missing", "webhook_reconcile_missing",
+        "上游确认无匹配 webhook，已清除本地 hook id（webhook_secret 保留为可恢复副本）"
+        f"{_reconcile_reason(reason)}")
+    _audit_webhook_event("webhook.failure_reconcile", {
+        "repo_key": rk, "provider": provider, "action": "missing",
+    })
+
+
+def _restore_reconcile_secret(cfg: dict, rk: str, token: str, owner: str, repo: str,
+                              hook_id: int) -> str:
+    """命中复用时的上游密钥回读（v5 方言能回读 password；读不到保持空，不伪造）。"""
+    try:
+        from src.domains.mgmt.user.db import get_webhook_secret
+
+        _reader = cfg.get("read_webhook_password")
+        if callable(_reader) and not (get_webhook_secret(rk) or ""):
+            _up = _reader(token, owner, repo, hook_id)
+            if isinstance(_up, str) and _up:
+                return _up
+    except Exception as _re:  # noqa: BLE001 - 回读失败不阻断复用
+        log.warning(f"webhook failure reconcile: read upstream secret failed ({rk}): {_re}")
+    return ""
+
+
+def _apply_reconcile_hit(rk: str, owner: str, repo: str, provider: str, hook_id: int,
+                         reason: str, secret_restored: str) -> None:
+    """命中：写回 hook id 落 ``webhook_pending``（复用待确认），凭据不丢。"""
+    from src.domains.mgmt.user.db import add_managed_repo, set_host_status
+
+    # Issue #7632：三列一起走保留哨兵——对账复用不得把 dev_scene /
+    # bot_username 顺手清空（与失败兜底同一约束）。
+    add_managed_repo(rk, owner, repo, webhook_id=hook_id,
+                     webhook_secret=secret_restored,
+                     dev_scene=None, bot_username=None)
+    set_host_status(
+        rk, PENDING_STATUS, "webhook_reconcile",
+        f"上游 webhook 仍存在（id={hook_id}），已复用本地记录"
+        f"{'，已从上游回读验签密钥' if secret_restored else ''}"
+        f"{_reconcile_reason(reason)}")
+    _audit_webhook_event("webhook.failure_reconcile", {
+        "repo_key": rk, "provider": provider, "action": "reused",
+        "webhook_id": hook_id, "secret_restored": bool(secret_restored),
+    })
+
+
+def reconcile_after_host_failure(repo_key: str, *, token: str = "", owner: str = "",
+                                 repo: str = "", webhook_url: str = "",
+                                 reason: str = "", cool_unknown: bool = False) -> dict:
+    """托管/修复失败出口的一次上游对账（Issue #7632）。
+
+    失败不得清凭据——本地与上游是否一致由这次对账给出结论：
+
+    ``find_webhook`` 三态契约：返回 id = 命中；返回 None = 已读到完整 hooks
+    列表且确认无匹配（**空列表同样算确认无**）；抛出异常 = 无法判定
+    （401/403/网络失败/重试耗尽）。
+
+    - 命中：写回 hook_id（复用，secret 保留库内值），host_status 落
+      ``webhook_pending``（复用待确认），error 带本次失败的可读原因；
+    - 确认无：只清 webhook_id、secret 留作可恢复副本，落 ``webhook_missing``；
+    - 无法判定：凭据与已有失败态一律保留，返回 ``unknown``。
+
+    ``token`` 为空或平台卡无 ``find_webhook`` 时无法对账（返回
+    ``skipped_no_token``，同样不动任何状态）。
+
+    返回 ``{"repo_key", "action", "webhook_id"}``，``action`` ∈
+    ``reused / missing / unknown / cooled / skipped_no_token``。
+    """
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+
+    rk = to_repo_key(repo_key) or str(repo_key or "")
+    _skip = {"repo_key": rk, "action": "skipped_no_token", "webhook_id": 0}
+    if not rk or not token:
+        return _skip
+    _prov, _rk_owner, _rk_repo = parse_repo_key(rk)
+    owner = owner or _rk_owner
+    repo = repo or _rk_repo
+    now = time.time()
+    # CS7-10：判定与占位在同一把锁内完成；拿不到即冷却，不再碰上游。
+    if not _acquire_reconcile_slot(rk, now):
+        return {"repo_key": rk, "action": "cooled", "webhook_id": 0}
+    try:
+        _target = _reconcile_target(_prov, owner, repo, webhook_url)
+    except Exception as e:  # noqa: BLE001 - 配置读取失败=无法判定，归还占位后不动状态
+        log.warning(f"webhook failure reconcile: resolve target failed ({rk}): {e}")
+        _target = None
+    if not _target:
+        _release_reconcile_slot(rk, now)
+        return _skip
+    _cfg, _find_fn, _url = _target
+    try:
+        _found = _find_fn(token, owner, repo, _url)
+    except Exception as e:  # noqa: BLE001 - 查询失败≠不存在：不猜、不清、不改状态
+        log.warning(f"webhook failure reconcile: query failed ({rk}): {e}")
+        _record_outcome(_prov, "reconcile_unknown")
+        if cool_unknown:
+            # Issue #7632 复审：unknown 也要进冷却窗口，否则人工连点每次都会再打上游
+            # （事故现场 8 分钟连点 15 次）。多令牌重试由 _reconcile_after_failed_build
+            # 逐把尝试并在循环收尾统一记冷却，单令牌路径（本参数）直接记。
+            _mark_failure_reconcile(rk, now)
+        else:
+            _release_reconcile_slot(rk, now)
+        return {"repo_key": rk, "action": "unknown", "webhook_id": 0}
+    try:
+        if _found is None:
+            # 契约：None 只表示读到了完整 hooks 列表且确认无匹配。
+            _apply_reconcile_missing(rk, owner, repo, _prov, reason)
+            _record_outcome(_prov, "reconcile_missing")
+            _mark_failure_reconcile(rk, now)
+            return {"repo_key": rk, "action": "missing", "webhook_id": 0}
+        _hook_id = int(_found)
+        if _hook_id <= 0:
+            raise ValueError(f"find_webhook returned non-positive id: {_found!r}")
+        _secret_restored = _restore_reconcile_secret(_cfg, rk, token, owner, repo, _hook_id)
+        _apply_reconcile_hit(rk, owner, repo, _prov, _hook_id, reason, _secret_restored)
+        _record_outcome(_prov, "reconcile_reused")
+        _mark_failure_reconcile(rk, now)
+        return {"repo_key": rk, "action": "reused", "webhook_id": _hook_id}
+    except Exception as e:  # noqa: BLE001 - 对账落库失败不影响调用方的失败响应
+        log.warning(f"webhook failure reconcile: apply failed ({rk}): {e}")
+        _release_reconcile_slot(rk, now)
+        return {"repo_key": rk, "action": "unknown", "webhook_id": 0}
+
+
+def _reconcile_after_failed_build(repo_key: str, owner: str, repo: str,
+                                  candidates, webhook_url: str, err) -> str:
+    """建 hook 失败后的统一收口（Issue #7632）：只按上游事实决定凭据去留。
+
+    此前三处失败出口都以本地推断（``removed`` / 删除接口返回 404）为依据直接
+    清空本地 hook 记录，于是「上游仍有一条同 URL hook（重建时 422）、本地却被
+    清空」这种发散每轮都会复现。本函数把结论交给一次 find_webhook：
+
+    - 命中 → 复用写回 hook id，落 ``webhook_pending``（凭据不丢）；
+    - 确认无 → 只清 hook id，密钥保留为可恢复副本；
+    - 无法判定 / 无可用令牌 → **不动任何凭据**，只保留调用方已落的失败态。
+
+    无条件返回 ``reused / missing / unknown / cooled / skipped_no_token`` 之一
+    （CS2-05：注释此前写「unverified」，与动作集不符）。
+    """
+    tokens: list[str] = []
+    if isinstance(candidates, str):
+        tokens = [candidates.strip()] if candidates.strip() else []
+    else:
+        for _item in candidates or []:
+            if isinstance(_item, str) and _item.strip():
+                tokens.append(_item.strip())
+            elif isinstance(_item, (tuple, list)) and len(_item) == 2 and _item[1]:
+                tokens.append(str(_item[1]).strip())
+    if not tokens:
+        return "skipped_no_token"
+    # 建 hook 刚刚可能就是因为第一把令牌无 hooks 权限而失败，对账必须换令牌再试：
+    # 逐把调用，拿到明确结论（reused / missing）即停；全是 unknown 则返回 unknown。
+    _last = "skipped_no_token"
+    for _tok in tokens:
+        if not _tok:
+            continue
+        out = reconcile_after_host_failure(
+            repo_key, token=_tok, owner=owner, repo=repo,
+            webhook_url=webhook_url or "", reason=str(err)[:_ERR_TEXT_MAX])
+        _action = str(out.get("action") or "")
+        _last = _action or _last
+        if _action in ("reused", "missing"):
+            return _action
+        # cooled：同仓刚对账过，换令牌也不会改变结论，直接返回
+        if _action == "cooled":
+            return _action
+    if _last == "unknown":
+        # 所有令牌都无法判定：整轮结束后记一次冷却（不在单令牌里记，否则第二把
+        # 令牌会被刚写入的冷却挡掉，跨令牌重试就失效了）。
+        _mark_failure_reconcile(repo_key)
+    return _last
 
 
 # ===== 3) GitHub ping 校验 =====
@@ -565,8 +863,9 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
     """单仓对齐（CS1-01：从 `align_webhook_secrets` 拆出的「一个仓」的处理）。
 
     成功返回 ``action="aligned"``（带 ``hook_id`` / ``old_hook_id`` / ``token_source``）；
-    任一步骤失败返回 ``action=PENDING_STATUS``（带 ``error``）：旧 hook 已被删、新 hook
-    没建成的仓会把库内 hook 状态退回空，避免下一轮按已不存在的 id 删旧 404。
+    任一步骤失败返回 ``action=PENDING_STATUS``（带 ``error``）。失败后**不再清零本地
+    hook 记录**（Issue #7632）：凭据去留由 ``_reconcile_after_failed_build`` 的上游对账
+    决定——命中复用、确认无才清 id、无法判定保留现状。
     本函数**不抛错、不记账**——汇总、指标与审计由调用方按 action 统一落，
     这样分支可单独驱动，也不会因为某个仓失败中断整批。
     """
@@ -574,17 +873,22 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         _rebuild_webhook_url_for_provider,
         add_managed_repo,
         clear_managed_repo_webhook_token,
-        clear_managed_webhook_state,
         set_host_status,
     )
     from src.domains.mgmt.user.repo_manager import (
-        HookBuildError,
         build_repo_webhook_with_candidates,
     )
 
     repo_key = row["repo_key"]
-    _removed = False
     _hook_id = 0
+    # Issue #7632 CS6-01：对账要用这四项，必须在进入 try 之前绑定。否则
+    # `_url` 重建（平台卡缺 webhook_path）或候选令牌解析先抛时，except 里的
+    # `_reconcile_after_failed_build(...)` 会撞 UnboundLocalError 逃出本函数，
+    # 把「单仓失败隔离」变成「整批中断」（调用方 for 循环没有逐仓 try）。
+    _owner = str(row.get("owner") or "")
+    _repo = str(row.get("repo") or "")
+    _url = ""
+    _candidates: list = []
     try:
         cfg = row["cfg"]
         _owner = row["owner"]
@@ -605,22 +909,18 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         if not _candidates:
             raise WebhookAlignError(WEBHOOK_NO_CREDENTIAL,
                                     "no credential available (owner admin required)")
-        try:
-            from src.kernel.otel import feature_span as _fs
-            with _fs("webhook.alignment.repo",
-                     {"repo_key": repo_key, "provider": row["provider"],
-                      "hook_id": _hook_id, "action": "align"}):
-                _built = build_repo_webhook_with_candidates(
-                    cfg, repo_key, _owner, _repo, _url, _hook_id, _candidates)
-        except HookBuildError as _be:
-            # 旧 hook 是否已被删掉决定失败分支要不要清库内 hook 状态
-            _removed = _be.removed
-            raise
+        from src.kernel.otel import feature_span as _fs
+        with _fs("webhook.alignment.repo",
+                 {"repo_key": repo_key, "provider": row["provider"],
+                  "hook_id": _hook_id, "action": "align"}):
+            _built = build_repo_webhook_with_candidates(
+                cfg, repo_key, _owner, _repo, _url, _hook_id, _candidates)
         new_id, secret = _built["hook_id"], _built["secret"]
         _src_used = _built["token_source"]
         log.info(f"webhook alignment: {repo_key} built with token source={_src_used}")
         add_managed_repo(repo_key, _owner, _repo, webhook_id=new_id,
-                         webhook_secret=secret, webhook_url=_url)
+                         webhook_secret=secret, webhook_url=_url,
+                         dev_scene=None, bot_username=None)
         # add_managed_repo 对空值是「保留已存值」→ 平台令牌列必须显式清
         clear_managed_repo_webhook_token(repo_key, row["provider"])
         set_host_status(repo_key, "")
@@ -628,10 +928,10 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         return {"repo_key": repo_key, "action": "aligned", "provider": row["provider"],
                 "hook_id": new_id, "old_hook_id": _hook_id, "token_source": _src_used}
     except Exception as e:  # noqa: BLE001 - 单仓失败隔离，绝不阻塞其余仓
-        if _removed:
-            # 上游 hook 已被删、新 hook 没建成：库里必须退回「无 hook」，
-            # 否则下一轮继续按旧 id 删旧 → 404 → pending 永久不收敛。
-            clear_managed_webhook_state(repo_key)
+        # Issue #7632：这里不再据 `_removed` 直接清凭据。
+        # 删旧返回 404 只说明「我们记的那个 id 不在了」，不等于上游没有同 URL
+        # 的 hook（重建时 422「同 URL 已存在」正是这种形态）；无证据就清空会
+        # 造成「本地无记录、上游仍在」的永久发散。凭据去留统一由下方对账决定。
         # Issue #7037 D4：上游 404 能归入四类结果语义时落对应终态，
         # 不再统一当「待重试」写入原始 404 文本（日志同样只写结果语义）。
         _terminal = {}
@@ -661,6 +961,14 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
                                 str(e)[:_ERR_TEXT_MAX])
         except Exception as _se:  # noqa: BLE001 - 状态落库失败不影响其余仓
             log.warning(f"webhook alignment: mark pending failed ({repo_key}): {_se}")
+        # Issue #7632：失败后一次上游对账——命中复用写回、确认无才清 id、
+        # 无法判定则保留现有凭据与失败态（结论会覆盖上面的通用 pending）。
+        # 终态（仓库已删除/迁移/无管理员）是仓库级结论，不再用 hook 级对账覆盖它。
+        if not _terminal:
+            _reconcile_action = _reconcile_after_failed_build(
+                repo_key, _owner, _repo, _candidates, _url, e)
+            if _reconcile_action:
+                log.info(f"webhook alignment: {repo_key} failure reconcile={_reconcile_action}")
         return {"repo_key": repo_key,
                 "action": (_terminal["host_status"] if _terminal else PENDING_STATUS),
                 "provider": row["provider"], "old_hook_id": _hook_id,
@@ -881,7 +1189,6 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
         _get_managed_webhook_id,
         add_managed_repo,
         clear_managed_repo_webhook_token,
-        clear_managed_webhook_state,
         get_webhook_url,
         set_host_status,
     )
@@ -928,9 +1235,11 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     try:
         built = build_repo_webhook_with_candidates(
             cfg, repo_key, owner, repo, url, int(old_id or 0), _candidates)
-    except Exception as e:  # noqa: BLE001 - 删旧成功、建新失败：库内退回「无 hook」
-        if getattr(e, "removed", False) and old_id:
-            clear_managed_webhook_state(repo_key)
+    except Exception as e:  # noqa: BLE001 - 删旧/建新失败：按上游事实收敛凭据
+        # Issue #7632：不再据 `removed` 清凭据（404=我们记的 id 不在，≠上游无
+        # hook）；交由一次对账决定复用或清理，无法判定则不动。
+        _reconcile_after_failed_build(repo_key, owner, repo,
+                                      _candidates, url, e)
         _record_outcome(provider, "failed")
         _audit_webhook_event("webhook.rebuild", {
             "repo_key": repo_key, "provider": provider, "action": "failed",
@@ -940,7 +1249,8 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
         raise
     new_id, secret = built["hook_id"], built["secret"]
     add_managed_repo(repo_key, owner, repo, webhook_id=new_id,
-                     webhook_secret=secret, webhook_url=url)
+                     webhook_secret=secret, webhook_url=url,
+                     dev_scene=None, bot_username=None)
     clear_managed_repo_webhook_token(repo_key, provider)
     set_host_status(repo_key, "")
     _record_outcome(provider, "rebuilt")

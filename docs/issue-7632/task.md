@@ -1,0 +1,74 @@
+# Issue #7632 任务分解
+
+## 写侧语义
+
+- [x] `add_managed_repo`：`webhook_id=None` 保留已存 hook id，`0` 仍是显式清空。
+- [x] `add_managed_repo`：`dev_scene` / `bot_username` 同为 `None` 保留哨兵——未传时 UPDATE
+      写回已存值（等价于不改），显式传值才覆盖。
+- [x] `webhook_pending` 列 + 写读助手（未迁移库按「可作准」降级）。
+
+## 归属回收
+
+- [x] `clear_managed_repo_org_binding` 不再清 `webhook_id`，落 `webhook_pending` 待确认。
+
+## 失败对账
+
+- [x] `reconcile_after_host_failure`：`reused` / `missing` / `unknown` / `cooled` /
+      `skipped_no_token` 五态，异常不外抛。
+- [x] `find_webhook` 三态契约：命中=int、确认无=None、无法判定=抛错；真实 finder
+      不再把 403/空列表/非列表/重试耗尽吞成 None，并补真实契约用例。
+- [x] `_post_failure_reconcile` 包一层日志，接入 `host_repo`（GitHub 与通用）、
+      `repair_host`（查询/复用 409/建 hook/无 id）与 `create_new_repo` 终态失败出口。
+
+## 修复入口非 2xx
+
+- [x] `_host_failure_status` / `_raise_host_failure`：429 / 403 / 409 / 502 分档，
+      `detail` 保留既有字段并补 `code`/`error_code`。
+- [x] `repair_host` 的查询失败、复用失败、建 hook 失败、无 hook id 兜底全部改走非 2xx。
+
+## 组织仓放行
+
+- [x] `_org_repo_admin_override`：读托管行 `org_id` 与当前用户角色，`owner`/`admin` 放行；
+      `_host_owner_conflict` 与 `_require_repo_bot_token_owner` 接入，跨组织不放宽。
+
+## 未注册平台
+
+- [x] `host_repo` 保留调用方点名的 provider，平台卡目录未注册时 422 `PLATFORM_NOT_REGISTERED`。
+
+## 复审修正（2026-12-21，第二轮）
+
+- [x] **空列表=确认无**：三个 finder（repo_manager 通用/GitHub、vcs.base Generic）恢复
+      空列表 → `None`；401/403、非列表、重试耗尽仍抛 `WebhookLookupUncertain`。
+- [x] **归属接管三档（第四版）**：`_repo_takeover_override` 认①托管行 org_id、②`organization.org_repo_key`、
+      ③该仓 VCS maintainer/admin（与解除托管同探测同阈值、不缓存）；`deny`/`unknown` 一律 403，
+      请求体 org_id / namespace 不作证据；接管落 `repos_host_takeover` 审计 + 探测日志。
+- [x] **撤回平台管理员接管（第三版更正，保留）**：删除 role=admin / is_platform_admin /
+      worker 分支。Grape 无平台管理员角色，原分支唯一实际命中 API Key，构成越权。
+- [x] **pending 读侧补登记**：`insight/routes/dashboard.py::_check_host_status` 保留
+      `webhook_pending` 及其诊断，不再按「webhook_id>0 即正常」清空。
+- [x] **查询阶段错误分档**：host_repo 查 hooks 的 401/403/404/429 保留既有可操作文案/状态码，
+      只有无法归类的查询失败回通用 502。
+- [x] **unknown 也进冷却**：单令牌路径 `cool_unknown=True`；多令牌整轮结束后记一次。
+- [x] **GitLab 占位行** `webhook_id=None`（重托管不清既有 id）。
+- [x] **冷却表并发安全**：`_FAILURE_RECONCILE_AT` 读写/裁剪统一持 `threading.Lock`。
+- [x] **对账审计实证**：`tests/mgmt/test_issue_7632_audit.py` 断言
+      `grape_t_obs_track_audit` 有 `webhook.failure_reconcile` 行（该通道无 mgmt
+      `EVENT_TYPES` 白名单；`log_audit` 白名单不作用于 insight 自域审计）。
+- [ ] **本单不做（已登记）**：存量空壳行自动发现、失败行写 org_id/is_org_repo。
+
+## 用例与文档
+
+- [x] `tests/mgmt/test_issue_7632_host_failure_preserve.py`：保留哨兵、归属回收、对账三态；
+      复审新增空列表/403 对账结论、unknown 冷却、看板保留 pending、组织放行四场景。
+- [x] `tests/mgmt/test_issue_7632_hosting_guard.py`：修复失败非 2xx、未注册平台拒绝、
+      纯 PAT 链路、复用上游 hook 的正向路径。
+- [x] `tests/mgmt/test_issue_7632_zero_hook_scenarios.py`：零 hook 首次托管 200（基线对拍：
+      base 200 / 首版分支 502）；查 hooks 403 → 403 + 可操作文案。
+- [x] 既有用例随契约同步：`test_issue_2126_host_diagnostics.py`、`test_issue_6160_rate_limit_copy.py`
+      的修复失败断言改为 `pytest.raises(HTTPException)` + `detail` 字段断言；
+      `test_s62_repos_hosting_migration.py` 的 Generic finder 空列表断言改为 `None`；
+      `test_org_provisioning.py` 的 fake host 按真实出口清 host_status；
+      `test_repos_host_provider.py` 的 hooks fake 返回 `[]`。
+- [x] `docs/issue-7632/{spec,plan,task}.md`。
+- [ ] `standards_check.py` 无 `missing`。
+- [ ] 提交 → 推送 `feat/issue-7632` → 建 PR（base=`arch-weekly-11-yaw`）→ Issue 评论 → A2A QA。

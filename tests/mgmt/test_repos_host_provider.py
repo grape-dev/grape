@@ -225,6 +225,10 @@ def test_host_repo_does_not_inherit_current_org_header(monkeypatch):
             return {"id": 101}
         if url.endswith("/user"):
             return {"login": "Jason7602"}
+        if url.endswith("/hooks"):
+            # Issue #7632：真实的 GET /hooks 在没有 hook 时返回 []；旧 fake 返回 dict
+            # 属于非法响应，会把「空列表＝没有 hook」的正常场景测成查询失败。
+            return []
         return {
             "full_name": "Jason7602/testhost",
             "owner": {"login": "Jason7602"},
