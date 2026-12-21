@@ -12,8 +12,6 @@
 """
 import os
 
-import pytest
-
 from src.domains.runtime.engine import worktree_guard as wg
 
 
@@ -52,8 +50,8 @@ class TestTtlPrune:
         monkeypatch.delenv("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS", raising=False)
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, nbytes = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 1 and nbytes > 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 1 and st["bytes"] > 0
         assert os.path.isdir(os.path.join(root, "11"))
         assert not os.path.exists(os.path.join(root, "22"))
 
@@ -64,8 +62,8 @@ class TestTtlPrune:
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS", "2")
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 1
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 1
         assert not os.path.exists(os.path.join(root, "33"))
 
     def test_ttl_env_invalid_falls_back_to_default(self, tmp_path, monkeypatch):
@@ -75,8 +73,8 @@ class TestTtlPrune:
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS", "abc")
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "44"))
 
     def test_ttl_zero_disables(self, tmp_path, monkeypatch):
@@ -86,8 +84,8 @@ class TestTtlPrune:
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS", "0")
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "55"))
 
     def test_pr_dir_name_supported(self, tmp_path, monkeypatch):
@@ -98,8 +96,8 @@ class TestTtlPrune:
                               now - 9 * DAY)
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 1
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 1
         assert not os.path.exists(pr_dir)
 
     def test_active_issue_skipped(self, tmp_path, monkeypatch):
@@ -108,8 +106,9 @@ class TestTtlPrune:
         _stamp_issue(root, "77", now - 9 * DAY)
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, {"77"}))
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
+        assert st["skipped_active"] == 1
         assert os.path.isdir(os.path.join(root, "77"))
 
     def test_active_probe_failure_deletes_nothing(self, tmp_path, monkeypatch):
@@ -119,8 +118,8 @@ class TestTtlPrune:
         _stamp_issue(root, "88", now - 9 * DAY)
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (False, set()))
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "88"))
 
     def test_proc_cwd_reference_skips(self, tmp_path, monkeypatch):
@@ -130,8 +129,8 @@ class TestTtlPrune:
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
         monkeypatch.setattr(wg, "_archive_dir_in_use", lambda p: True)
 
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "99"))
 
     def test_mtime_touched_during_window_skips(self, tmp_path, monkeypatch):
@@ -144,19 +143,23 @@ class TestTtlPrune:
         # 第一次 getmtime（扫描阶段）读旧值后，把目录 mtime 回写为 now：
         # 模拟扫描与删除之间有新归档写入（reset record 落盘会刷新目录 mtime）。
         real_getmtime = os.path.getmtime
-        seen: list = []
+        calls = {"n": 0}
 
         def _getmtime(p, *a, **kw):
             m = real_getmtime(p, *a, **kw)
-            if str(p).endswith("1234") and m == old and "1234" not in seen:
-                seen.append("1234")
-                os.utime(p, (now, now))   # 回写 → mtime 变新
-                m = now
+            if str(p).endswith("1234"):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return m          # 扫描阶段读旧值（已超 TTL）
+                if calls["n"] == 2:
+                    os.utime(p, (now, now))   # 删除前复核窗口回写 → mtime 变新
+                    return now
             return m
 
         monkeypatch.setattr(os.path, "getmtime", _getmtime)
-        dirs, _ = wg._prune_expired_issue_archives(root, now=now)
-        assert dirs == 0
+        st = wg._prune_expired_issue_archives(root, now=now)
+        assert st["dirs"] == 0
+        assert st["skipped_touched"] == 1
         assert os.path.isdir(os.path.join(root, "1234"))
 
     def test_non_issue_entries_untouched(self, tmp_path, monkeypatch):
@@ -177,14 +180,11 @@ class TestTtlPrune:
         assert os.path.isdir(manual)
 
     def test_missing_root_returns_zero(self, tmp_path):
-        dirs, nbytes = wg._prune_expired_issue_archives(
-            str(tmp_path / "nope"), now=1.0)
-        assert dirs == 0 and nbytes == 0
+        st = wg._prune_expired_issue_archives(str(tmp_path / "nope"), now=1.0)
+        assert st["dirs"] == 0 and st["bytes"] == 0
 
 
 class TestCapacityEnforce:
-    pass
-
     def test_over_ratio_evicts_oldest_until_below(self, tmp_path, monkeypatch):
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
@@ -201,9 +201,9 @@ class TestCapacityEnforce:
             wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, nbytes = wg._enforce_archive_capacity(root, now=now)
-        assert dirs == 1                    # 只删最旧的 101 即回落到 100KB
-        assert nbytes > 0
+        st = wg._enforce_archive_capacity(root, now=now)
+        assert st["dirs"] == 1                    # 只删最旧的 101 即回落到 100KB
+        assert st["bytes"] > 0
         assert not os.path.exists(os.path.join(root, "101"))
         assert os.path.isdir(os.path.join(root, "202"))
         assert os.path.isdir(os.path.join(root, "303"))
@@ -220,8 +220,8 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        dirs, _ = wg._enforce_archive_capacity(root, now=now)
-        assert dirs == 0
+        st = wg._enforce_archive_capacity(root, now=now)
+        assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "404"))
 
     def test_active_skipped_but_eviction_continues(self, tmp_path, monkeypatch):
@@ -239,8 +239,9 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, {"501"}))
 
-        dirs, _ = wg._enforce_archive_capacity(root, now=now)
-        assert dirs == 1
+        st = wg._enforce_archive_capacity(root, now=now)
+        assert st["dirs"] == 1
+        assert st["skipped_active"] == 1
         assert os.path.isdir(os.path.join(root, "501"))
         assert not os.path.exists(os.path.join(root, "502"))
         assert os.path.isdir(os.path.join(root, "503"))
@@ -257,7 +258,7 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO", "0")
-        assert wg._enforce_archive_capacity(root, now=now)[0] == 0
+        assert wg._enforce_archive_capacity(root, now=now)["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "601"))
 
     def test_probe_failure_noop(self, tmp_path, monkeypatch):
@@ -272,8 +273,8 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (False, set()))
 
-        dirs, _ = wg._enforce_archive_capacity(root, now=now)
-        assert dirs == 0
+        st = wg._enforce_archive_capacity(root, now=now)
+        assert st["dirs"] == 0
         assert os.path.isdir(os.path.join(root, "701"))
 
 
@@ -299,6 +300,44 @@ class TestRecycleOnce:
         assert stats["active_probe_ok"] is True
         assert not os.path.exists(os.path.join(root, "8001"))
         assert os.path.isdir(os.path.join(root, "8002"))
+
+    def test_skip_counts_reported(self, tmp_path, monkeypatch):
+        """跳过原因与探活结果真实回传（不再恒 0）。"""
+        root = str(tmp_path / "archive")
+        now = 2_000_000_000.0
+        _stamp_issue(root, "8101", now - 9 * DAY)     # active → skipped_active
+        _stamp_issue(root, "8102", now - 9 * DAY)     # in use → skipped_in_use
+        _stamp_issue(root, "8103", now - 9 * DAY)     # 可删
+
+        class _U:
+            total = 2 * 1024 * 1024
+            used = 0
+            free = total
+        monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, {"8101"}))
+        monkeypatch.setattr(wg, "_archive_dir_in_use",
+                            lambda p: str(p).endswith("8102"))
+
+        stats = wg.archive_recycle_once(root, now=now)
+        assert stats["ttl_dirs"] == 1
+        assert stats["skipped_active"] == 1
+        assert stats["skipped_in_use"] == 1
+        assert stats["active_probe_ok"] is True
+        assert os.path.isdir(os.path.join(root, "8101"))
+        assert os.path.isdir(os.path.join(root, "8102"))
+        assert not os.path.exists(os.path.join(root, "8103"))
+
+    def test_probe_failure_reports_flag(self, tmp_path, monkeypatch):
+        """探活真故障：active_probe_ok=False 且两段 0 删除。"""
+        root = str(tmp_path / "archive")
+        now = 2_000_000_000.0
+        _stamp_issue(root, "8201", now - 9 * DAY)
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (False, set()))
+
+        stats = wg.archive_recycle_once(root, now=now)
+        assert stats["active_probe_ok"] is False
+        assert stats["ttl_dirs"] == 0 and stats["cap_dirs"] == 0
+        assert os.path.isdir(os.path.join(root, "8201"))
 
 
 class TestSweeperWiring:
@@ -328,7 +367,10 @@ class TestSweeperWiring:
 
         res = cleanup._prune_issue_archive_retention(ws, now=now)
         assert res["per_issue_dirs"] == 1       # issue 1 的旧快照
+        assert res["per_issue_bytes"] > 0       # 字节数真实回传（不再恒 0）
         assert res["issue_dirs"] == 1           # issue 9999 整目录
         assert res["issue_bytes"] > 0
+        assert res["active_probe_ok"] is True
+        assert res["skipped_active"] == 0
         assert os.path.isdir(d1)                # fresh 目录（mtime 被刷新）不整删
         assert not os.path.exists(d2)

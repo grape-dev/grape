@@ -1820,42 +1820,60 @@ def _prune_issue_archive_retention(workspace: str | None = None,
       未被 /proc/*/cwd 引用 / mtime 未回写）。
 
     返回 ``{"per_issue_dirs", "per_issue_bytes", "issue_dirs", "issue_bytes",
-    "ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "failed"}``，调用方按两段
+    "ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "skipped_active",
+    "skipped_in_use", "skipped_touched", "failed", "active_probe_ok"}``：两段字节数
+    真实回传（不再手算/漏赋），跳过/失败计数与活跃探测结果同样回传，调用方按两段
     打印回收量（不再恒输出 0MB）。
     """
     res = {"per_issue_dirs": 0, "per_issue_bytes": 0, "issue_dirs": 0,
            "issue_bytes": 0, "ttl_dirs": 0, "ttl_bytes": 0, "cap_dirs": 0,
-           "cap_bytes": 0, "failed": 0}
+           "cap_bytes": 0, "skipped_active": 0, "skipped_in_use": 0,
+           "skipped_touched": 0, "failed": 0, "active_probe_ok": True}
     from src.domains.runtime.engine import worktree_guard
     roots: set = set()
     for issue_dir, _dirs in _iter_reset_archives(workspace):
         roots.add(os.path.dirname(issue_dir))   # archive root（多 issue 去重）
         try:
-            res["per_issue_dirs"] += worktree_guard._prune_archive_snapshots(
-                issue_dir)
+            snap = worktree_guard._prune_archive_snapshots_stats(issue_dir)
         except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
             res["failed"] += 1
             log.warning(f"sweeper archive keep prune failed {issue_dir}: {e}")
+            continue
+        res["per_issue_dirs"] += snap.get("dirs", 0)
+        res["per_issue_bytes"] += snap.get("bytes", 0)
+        res["failed"] += snap.get("failed", 0)
     for root in sorted(roots):
         try:
             stats = worktree_guard.archive_recycle_once(root, now=now)
         except Exception as e:  # noqa: BLE001 - 单 root 失败不阻断其余回收
             res["failed"] += 1
+            res["active_probe_ok"] = False
             log.warning(f"sweeper archive recycle failed {root}: {e}")
             continue
         res["ttl_dirs"] += stats.get("ttl_dirs", 0)
         res["ttl_bytes"] += stats.get("ttl_bytes", 0)
         res["cap_dirs"] += stats.get("cap_dirs", 0)
         res["cap_bytes"] += stats.get("cap_bytes", 0)
+        for key in ("skipped_active", "skipped_in_use", "skipped_touched",
+                    "failed"):
+            res[key] += stats.get(key, 0)
+        res["active_probe_ok"] = bool(
+            res["active_probe_ok"] and stats.get("active_probe_ok", True))
     res["issue_dirs"] = res["ttl_dirs"] + res["cap_dirs"]
     res["issue_bytes"] = res["ttl_bytes"] + res["cap_bytes"]
-    if res["per_issue_dirs"]:
+    if res["per_issue_dirs"] or res["per_issue_bytes"]:
         log.info(f"sweeper archive per-issue snapshots pruned "
-                 f"{res['per_issue_dirs']} snapshot(s)")
-    if res["issue_dirs"]:
+                 f"{res['per_issue_dirs']} snapshot(s) "
+                 f"{res['per_issue_bytes']}B")
+    if res["issue_dirs"] or not res["active_probe_ok"] or res["failed"]:
         log.info(f"sweeper archive issue dirs pruned {res['issue_dirs']} "
                  f"dir(s) {res['issue_bytes']}B "
-                 f"(ttl={res['ttl_dirs']} capacity={res['cap_dirs']})")
+                 f"(ttl={res['ttl_dirs']} capacity={res['cap_dirs']}) "
+                 f"skipped_active={res['skipped_active']} "
+                 f"skipped_in_use={res['skipped_in_use']} "
+                 f"skipped_touched={res['skipped_touched']} "
+                 f"failed={res['failed']} "
+                 f"active_probe_ok={res['active_probe_ok']}")
     return res
 
 

@@ -989,6 +989,19 @@ def _iter_issue_archive_dirs(archive_root: str) -> list:
     return out
 
 
+def _archive_segment_stats() -> dict:
+    """单个回收段的统计骨架（dirs/bytes + 跳过/失败计数）。"""
+    return {"dirs": 0, "bytes": 0, "skipped_active": 0, "skipped_in_use": 0,
+            "skipped_touched": 0, "failed": 0}
+
+
+def _archive_skip_summary(stats: dict) -> dict:
+    """日志用：只列非零的跳过/失败计数。"""
+    return {k: stats.get(k, 0) for k in
+            ("skipped_active", "skipped_in_use", "skipped_touched", "failed")
+            if stats.get(k)}
+
+
 def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
                            active_keys: set) -> tuple:
     """删除前三重活性校验（TTL/容量两路共用），返回 (可删, 跳过原因)。
@@ -1012,35 +1025,37 @@ def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
 
 def _prune_expired_issue_archives(archive_root: str, ttl_days: float | None = None,
                                   active: tuple | None = None,
-                                  now: float | None = None) -> tuple:
-    """超 TTL 的 issue 归档目录整目录删除，返回 (删除目录数, 回收字节数)。
+                                  now: float | None = None) -> dict:
+    """超 TTL 的 issue 归档目录整目录删除。
+
+    返回分段统计 dict：``{"dirs", "bytes", "skipped_active", "skipped_in_use",
+    "skipped_touched", "failed"}``（跳过/失败计数真实回传，供调用方汇总）。
 
     - ``ttl_days`` 缺省读 ``GRAPE_WORKTREE_ARCHIVE_TTL_DAYS``（默认 7）；<=0 关闭；
     - 目录 mtime 作 last-touch（新快照 / reset record 写入都会刷新，回写活跃即
       自动续期）；超期目录逐个过三重活性校验，任一不满足跳过并计数（原因入日志）；
     - 活跃探测失败（``_active_issue_keys`` 返回 ok=False）→ 本轮 0 删除。
     """
+    stats = _archive_segment_stats()
     if not archive_root or not os.path.isdir(archive_root):
-        return 0, 0
+        return stats
     _ttl = _archive_ttl_days() if ttl_days is None else float(ttl_days)
     if _ttl <= 0:
-        return 0, 0
+        return stats
     if active is None:
         active = _active_issue_keys()
     ok, active_keys = active
     if not ok:
-        return 0, 0
+        return stats
     if now is None:
         import time
         now = time.time()
-    removed = bytes_freed = 0
-    skipped: dict = {}
     for name, path, mtime in _iter_issue_archive_dirs(archive_root):
         if now - mtime <= _ttl * 86400.0:
             continue
         deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
         if not deletable:
-            skipped[reason] = skipped.get(reason, 0) + 1
+            stats[reason] = stats.get(reason, 0) + 1
             continue
         size = _issue_dir_size_bytes(path)
         try:
@@ -1048,38 +1063,42 @@ def _prune_expired_issue_archives(archive_root: str, ttl_days: float | None = No
         except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
             log.warning(f"worktree reset guard: archive TTL rmtree failed "
                         f"{path}: {e}")
-            skipped["failed"] = skipped.get("failed", 0) + 1
+            stats["failed"] += 1
             continue
-        removed += 1
-        bytes_freed += size
-    if removed or skipped:
-        log.info(f"worktree reset guard: archive TTL pruned {removed} issue "
-                 f"dir(s) ({bytes_freed}B, ttl={_ttl}d) under {archive_root}"
+        stats["dirs"] += 1
+        stats["bytes"] += size
+    skipped = _archive_skip_summary(stats)
+    if stats["dirs"] or skipped:
+        log.info(f"worktree reset guard: archive TTL pruned {stats['dirs']} issue "
+                 f"dir(s) ({stats['bytes']}B, ttl={_ttl}d) under {archive_root}"
                  + (f" skipped={skipped}" if skipped else ""))
-    return removed, bytes_freed
+    return stats
 
 
 def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
                               active: tuple | None = None,
-                              now: float | None = None) -> tuple:
+                              now: float | None = None) -> dict:
     """容量兜底：archive 总量超 ``ratio × disk total`` 按 mtime 由旧到新整目录淘汰。
 
     ``shutil.disk_usage(archive_root)`` 取所在文件系统 total（比例而非绝对上限，
     适配不同盘型）；逐目录过三重活性校验后 rmtree，直到回落阈值以下或无可删目录。
     活跃/引用目录被跳过后继续淘汰次旧目录（floor 只保护「不可删」，不是「必须
     保留最新」）。探测失败 → 本轮 0 删除（fail-closed 同 TTL 段）。
+
+    返回分段统计 dict（同 ``_prune_expired_issue_archives``）。
     """
+    stats = _archive_segment_stats()
     if not archive_root or not os.path.isdir(archive_root):
-        return 0, 0
+        return stats
     _ratio = _archive_capacity_ratio() if ratio is None else float(ratio)
     if _ratio <= 0:
-        return 0, 0
+        return stats
     try:
         usage = shutil.disk_usage(archive_root)
     except OSError as e:
         log.warning(f"worktree reset guard: archive disk_usage failed "
                     f"{archive_root}: {e}")
-        return 0, 0
+        return stats
     entries = _iter_issue_archive_dirs(archive_root)
     total_bytes = 0
     sizes: dict = {}
@@ -1088,47 +1107,47 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
         total_bytes += sizes[path]
     cap = usage.total * _ratio
     if total_bytes <= cap:
-        return 0, 0
+        return stats
     if active is None:
         active = _active_issue_keys()
     ok, active_keys = active
     if not ok:
-        return 0, 0
+        return stats
     if now is None:
         import time
         now = time.time()
-    removed = bytes_freed = 0
-    skipped: dict = {}
     for name, path, mtime in entries:
         if total_bytes <= cap:
             break
         deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
         if not deletable:
-            skipped[reason] = skipped.get(reason, 0) + 1
+            stats[reason] = stats.get(reason, 0) + 1
             continue
         try:
             shutil.rmtree(path, ignore_errors=False)
         except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
             log.warning(f"worktree reset guard: archive capacity rmtree failed "
                         f"{path}: {e}")
-            skipped["failed"] = skipped.get("failed", 0) + 1
+            stats["failed"] += 1
             continue
-        removed += 1
-        bytes_freed += sizes.get(path, 0)
+        stats["dirs"] += 1
+        stats["bytes"] += sizes.get(path, 0)
         total_bytes -= sizes.get(path, 0)
-    if removed or skipped:
-        log.info(f"worktree reset guard: archive capacity pruned {removed} "
-                 f"issue dir(s) ({bytes_freed}B, {total_bytes}B > "
+    skipped = _archive_skip_summary(stats)
+    if stats["dirs"] or skipped:
+        log.info(f"worktree reset guard: archive capacity pruned {stats['dirs']} "
+                 f"issue dir(s) ({stats['bytes']}B, {total_bytes}B > "
                  f"{cap:.0f}B cap) under {archive_root}"
                  + (f" skipped={skipped}" if skipped else ""))
-    return removed, bytes_freed
+    return stats
 
 
 def archive_recycle_once(archive_root: str, now: float | None = None) -> dict:
     """issue 目录级回收公开入口（sweeper / worker housekeeping 共用）。
 
     先 TTL 后容量兜底（串联：TTL 先删明显过期项，容量段只需处理剩余超额），
-    活跃探测两段共用同一次结果。返回分段统计供调用方两段打印：
+    活跃探测两段共用同一次结果。返回分段统计供调用方两段打印（跳过/失败与
+    探活结果真实回传，不再恒 0）：
 
     ``{"ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "skipped_active",
     "skipped_in_use", "skipped_touched", "failed", "active_probe_ok"}``
@@ -1142,10 +1161,14 @@ def archive_recycle_once(archive_root: str, now: float | None = None) -> dict:
         log.warning("worktree reset guard: archive recycle skipped this round "
                     "(active-issue probe failed)")
         return stats
-    stats["ttl_dirs"], stats["ttl_bytes"] = _prune_expired_issue_archives(
-        archive_root, active=active, now=now)
-    stats["cap_dirs"], stats["cap_bytes"] = _enforce_archive_capacity(
-        archive_root, active=active, now=now)
+    ttl = _prune_expired_issue_archives(archive_root, active=active, now=now)
+    cap = _enforce_archive_capacity(archive_root, active=active, now=now)
+    stats["ttl_dirs"] = ttl.get("dirs", 0)
+    stats["ttl_bytes"] = ttl.get("bytes", 0)
+    stats["cap_dirs"] = cap.get("dirs", 0)
+    stats["cap_bytes"] = cap.get("bytes", 0)
+    for key in ("skipped_active", "skipped_in_use", "skipped_touched", "failed"):
+        stats[key] = ttl.get(key, 0) + cap.get(key, 0)
     return stats
 
 
@@ -1466,19 +1489,30 @@ def _prune_archive_snapshots(issue_archive_dir: str) -> int:
     会分叉）。快照目录名形如 ``20261124T045905Z-1b625ca2``，字典序即时间序；只处理
     本 issue 归档目录下一层，不动 bundle/patch/manifest 文件与其它目录。
     """
+    return _prune_archive_snapshots_stats(issue_archive_dir)["dirs"]
+
+
+def _prune_archive_snapshots_stats(issue_archive_dir: str) -> dict:
+    """per-issue 快照淘汰的带体积版本（Issue #5263：sweeper 需回传 per_issue_bytes）。
+
+    返回 ``{"dirs": 删除份数, "bytes": 回收字节数, "failed": 失败数}``。
+    """
     snapshots = archive_snapshot_dirs(issue_archive_dir)
     keep = _archive_keep_limit()
-    removed = 0
+    stats = {"dirs": 0, "bytes": 0, "failed": 0}
     for path in snapshots[:-keep]:
+        size = _issue_dir_size_bytes(path)
         try:
             shutil.rmtree(path, ignore_errors=True)
-            removed += 1
+            stats["dirs"] += 1
+            stats["bytes"] += size
         except Exception as e:  # noqa: BLE001 - 清理失败不影响归档主流程
+            stats["failed"] += 1
             log.warning(f"worktree reset guard: prune snapshot failed {path}: {e}")
-    if removed:
-        log.info(f"worktree reset guard: pruned {removed} old snapshot(s) under "
-                 f"{issue_archive_dir} (keep={keep})")
-    return removed
+    if stats["dirs"]:
+        log.info(f"worktree reset guard: pruned {stats['dirs']} old snapshot(s) "
+                 f"({stats['bytes']}B) under {issue_archive_dir} (keep={keep})")
+    return stats
 
 
 def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
