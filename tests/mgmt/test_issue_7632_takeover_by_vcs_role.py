@@ -68,7 +68,7 @@ def test_vcs_maintainer_can_take_over(monkeypatch):
     """该仓 maintainer/admin 应能接管修复，并落一条接管审计。"""
     audit: list = []
     R, calls = _patch_override(
-        monkeypatch, perm={"is_maintainer": True, "role": "admin"}, audit=audit)
+        monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40}, audit=audit)
     assert R._repo_takeover_override(USER, REPO_KEY) is True
     assert calls["perm"] == 1
     assert audit and audit[0][0][0] == "repos_host_takeover"
@@ -98,7 +98,7 @@ def test_probe_failure_keeps_guard(monkeypatch):
 
 def test_no_cross_request_cache(monkeypatch):
     """刻意不缓存权限结论：两次判定各探测一次（避免权限收回后仍放行）。"""
-    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True})
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     assert R._repo_takeover_override(USER, REPO_KEY) is True
     assert R._repo_takeover_override(USER, REPO_KEY) is True
     assert calls["perm"] == 2
@@ -122,7 +122,7 @@ def test_probe_separates_deny_from_unknown(monkeypatch):
     unknown = R2._probe_vcs_maintainer(USER, "gitcode", "example-org", "example-repo")
     assert unknown["state"] == R2._VCS_UNKNOWN
 
-    R3, _ = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "maintainer"})
+    R3, _ = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     passed = R3._probe_vcs_maintainer(USER, "gitcode", "example-org", "example-repo")
     assert passed["state"] == R3._VCS_PASS
 
@@ -132,7 +132,7 @@ def test_vcs_tier_is_scoped_out_of_credential_endpoints(monkeypatch):
     即使调用者是该仓 maintainer 也不能接管。"""
     audit: list = []
     R, calls = _patch_override(
-        monkeypatch, perm={"is_maintainer": True, "role": "admin"}, audit=audit)
+        monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40}, audit=audit)
     assert R._repo_takeover_override(USER, REPO_KEY, allow_vcs_tier=False) is False
     assert calls["perm"] == 0
     assert audit == []
@@ -200,7 +200,7 @@ def test_registered_org_rows_block_the_vcs_tier(monkeypatch):
     与「跨组织不放宽」相反（#7661 验收第 4 条）。"""
     audit: list = []
     R, calls = _patch_override(monkeypatch, row_org="org-a", role="member",
-                               perm={"is_maintainer": True, "role": "admin"},
+                               perm={"is_maintainer": True, "role": "admin", "access_level": 40},
                                audit=audit)
     assert R._repo_takeover_override(USER, REPO_KEY) is False
     assert calls["login"] == 0 and calls["perm"] == 0
@@ -212,7 +212,7 @@ def test_org_repo_key_row_alone_also_blocks(monkeypatch):
     audit: list = []
     R, calls = _patch_override(monkeypatch, row_org="", org_ids=["org-b"],
                                role="member",
-                               perm={"is_maintainer": True, "role": "admin"},
+                               perm={"is_maintainer": True, "role": "admin", "access_level": 40},
                                audit=audit)
     assert R._repo_takeover_override(USER, REPO_KEY) is False
     assert calls["perm"] == 0
@@ -222,7 +222,7 @@ def test_vcs_tier_can_be_switched_off(monkeypatch):
     """架构守护 F1 的回退手段：GRAPE_REPO_TAKEOVER_VCS_TIER=0 时第三档整档失效，
     只保留①②，不需要改代码或发版就能把授权模型收回到平台组织角色。"""
     audit: list = []
-    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin"},
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40},
                                audit=audit)
     monkeypatch.setenv("GRAPE_REPO_TAKEOVER_VCS_TIER", "0")
     assert R._repo_takeover_override(USER, REPO_KEY) is False
@@ -232,7 +232,7 @@ def test_vcs_tier_can_be_switched_off(monkeypatch):
 
 def test_vcs_tier_default_on(monkeypatch):
     """默认开启（未设环境变量）：生产靠它解死锁，不能被误默认关掉。"""
-    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin"})
+    R, calls = _patch_override(monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     monkeypatch.delenv("GRAPE_REPO_TAKEOVER_VCS_TIER", raising=False)
     assert R._repo_takeover_override(USER, REPO_KEY) is True
     assert calls["perm"] == 1
@@ -311,3 +311,11 @@ def test_repair_host_gates_registered_orphan_row(monkeypatch, host_uid):
         R.repair_host("o", "r", provider="gitcode", user=USER)
     assert ei.value.status_code == 403
     assert ei.value.detail["error_code"] == "REPO_CLAIM_FORBIDDEN"
+
+
+def test_upstream_maintainer_cannot_take_over(monkeypatch):
+    """拍板口径：接管同样只认仓库管理员/组织所有者，普通 maintainer 不够。"""
+    R, calls = _patch_override(
+        monkeypatch, perm={"is_maintainer": True, "role": "maintain"})
+    assert R._repo_takeover_override(USER, REPO_KEY) is False
+    assert calls["perm"] == 1

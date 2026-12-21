@@ -105,7 +105,7 @@
 
 | 出参 | `{"full_name", "webhook_id", "host_warning", "message"}` |
 | 返回 | 200 = 成功（`host_warning` 仅表示成功但有告警）；**托管失败不再以 2xx 返回**（Issue #7632）：403 权限/凭据 / 409 `webhook_mismatch` / 429 限流 / 502 其它上游失败，失败体在 `detail`，字段同 `{status, host_status, step, missing, message, code, error_code}` |
-| 返回（无主仓认领被拒） | 403 `REPO_CLAIM_FORBIDDEN`：托管人为空时，只有平台管理员、该仓已登记组织的 owner/admin、或该仓上游 `maintainer` 以上可以托管 |
+| 返回（无主仓认领被拒） | 403 `REPO_CLAIM_FORBIDDEN`：托管人为空时，只有平台管理员、该仓已登记组织的 owner/admin、或该仓上游**仓库管理员/组织所有者**（admin/owner）可以托管 |
 | 返回（限流，Issue #6160） | **429**，`detail={code:429, error_code:"RATE_LIMITED", retryable:true, retry_after:<秒，默认取上游 Retry-After 原值>, message, host_status, step}`，响应头带 `Retry-After`；文案「操作过于频繁，请 N 分钟后重试」|
 
 ---
@@ -156,7 +156,7 @@
 
 | 凭据 | 托管人归属校验（`NOT_REPO_OWNER`） | 说明 |
 |---|---|---|
-| 浏览器 JWT | 会校验：非该仓 `host_user`、也非该仓 VCS `maintainer`/`admin`、也非平台管理员 → 403 | 人点界面的主路径 |
+| 浏览器 JWT | 会校验：非该仓 `host_user`、也非该仓上游 `admin`/`owner`、也非平台管理员 → 403 | 人点界面的主路径 |
 | `grape_` API Key | **同样校验**（Issue #7632：API Key / `tk_` 是服务凭据，不再视为平台管理员级） | 只有 `role=admin` 令牌或 `is_platform_admin` 才免检；调用仍写审计行 |
 | `tk_` 会话令牌 | 不进这层（作用域校验直接 403） | agent 任务用 |
 
@@ -169,7 +169,7 @@
 **无主仓的「认领」另有一道闸（Issue #7632 越权收口）**：托管人为空（未登记，或历史路径 A
 留下的 `host_user_id=0`）时，`/host`、`repair-host`、以及写长期凭据的
 `bot-token` / `webhook/rebuild` / `webhook/secret` / `rehost` 都要求调用者是
-①平台管理员，或②该仓已登记归属组织的 owner/admin，或③该仓上游 `maintainer` 以上；
+①平台管理员，或②该仓已登记归属组织的 owner/admin，或③该仓上游**仓库管理员/组织所有者**（`admin`/`owner`，普通 maintainer 不够）；
 三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`，探测拿不到结论同样拒绝。
 进程内的装配路径（组织装配、场景自动装配，不走 HTTP）不受这道闸限制。
 
@@ -185,7 +185,7 @@
 
 设置页「一键修复」的调用顺序是 `webhook/rebuild` → `rehost` → **`repair-host`**：
 前两者写长期凭据（bot token / 验签密钥），归属口径只认原托管人或平台管理员；若调用者是
-该仓 VCS `maintainer` 以上但不是原托管人，前两步会 403，前端**自动降级**到
+该仓上游 `admin`/`owner` 但不是原托管人，前两步会 403，前端**自动降级**到
 `/repair-host`（同一套三档归属闸门 + 失败后一次上游对账）。
 
 ---

@@ -1990,14 +1990,20 @@ _VCS_UNKNOWN = "unknown"
 
 
 def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
-                          repo_name: str) -> dict:
+                          repo_name: str, *, require_admin: bool = False) -> dict:
     """VCS 侧 maintainer 三态探测——归属接管与无主仓认领共用同一实现与阈值。
 
     返回 ``{"state": pass|deny|unknown, "role": str, "reason": str,
     "provider_name": str, "exc": HTTPException|None}``：
 
     - ``pass``：调用者对该仓是 maintainer/admin，或就是仓库所有者；
-    - ``deny``：拿到**确定性**权限响应但低于 maintainer；
+    - ``deny``：拿到**确定性**权限响应但低于阈值；
+
+    **阈值分两档**（复审拍板）：``require_admin=False``（解除托管等既有路径）按
+    maintainer 及以上；``require_admin=True``（接管他人托管行 / 认领无主仓）只认
+    **仓库管理员或组织所有者**（GitHub ``admin``、GitCode/Gitee ``access_level>=40``）。
+    普通 ``maintain`` 不够——它在上游本来就没有管理 webhook 的权限，也就不该凭它拿走
+    别人的托管行。
     - ``unknown``：无法判定（无令牌 / 无身份 / 限流 / 上游失败）。调用方决定把它翻成
       403 还是 429/502，差异只在异常语义，不在阈值。
 
@@ -2062,7 +2068,14 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
             res["reason"] = "no_permission_data"
             return res
         res["role"] = str(_perm.get("role") or "")
-        res["state"] = _VCS_PASS if _perm.get("is_maintainer") else _VCS_DENY
+        _role = res["role"].lower()
+        try:
+            _lvl = int(_perm.get("access_level") or 0)
+        except (TypeError, ValueError):
+            _lvl = 0
+        _is_admin = _role in ("admin", "owner") or _lvl >= 40
+        _ok = _is_admin if require_admin else bool(_perm.get("is_maintainer"))
+        res["state"] = _VCS_PASS if _ok else _VCS_DENY
         return res
 
     # 候选令牌：OAuth（平台登录身份）→ 用户 PAT（只有令牌的用户也能被判定）。
@@ -2245,7 +2258,7 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         # ①②都没有任何记录（VCS 组织命名空间下的仓在平台里没有 organization 行，
         # 这是 Issue #7632 的常态而不是例外）：退回 VCS 事实判定。
         _probe = _probe_vcs_maintainer(
-            user, *_parse_repo_key_for_probe(repo_key))
+            user, *_parse_repo_key_for_probe(repo_key), require_admin=True)
         if _probe["state"] != _VCS_PASS:
             return False
         _audit_repo_takeover(repo_key, rec["row"], rec["uid"], tier="vcs_maintainer",
@@ -2286,7 +2299,8 @@ def _claim_allowed(user: dict, repo_key: str) -> bool:
         return False
     if not _vcs_tier_enabled():
         return False
-    _probe = _probe_vcs_maintainer(user, *_parse_repo_key_for_probe(repo_key))
+    _probe = _probe_vcs_maintainer(user, *_parse_repo_key_for_probe(repo_key),
+                                   require_admin=True)
     log.info(f"repo claim probe: repo={repo_key} user_id={rec['uid']} "
              f"state={_probe['state']} role={_probe['role'] or '-'} "
              f"reason={_probe['reason'] or '-'}")

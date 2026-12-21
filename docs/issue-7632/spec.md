@@ -124,7 +124,7 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
    `grape_accounts` 没有 role 列；`is_platform_admin` 只由 `_resolve_user_or_platform_admin`
    注入，`host_repo` 走 `require_no_session_token` 的依赖链产不出它；剩余唯一命中的是
    `is_worker_or_api_key` 的 API Key，等于让任意用户 API Key 绕过已托管归属。
-   孤儿行改由第三档（上游 VCS maintainer/admin）接管，见第 2 点；仍是平台角色之外的事实。
+   孤儿行改由第三档（上游 VCS **仓库管理员/组织所有者**，普通 maintainer 不够）接管，见第 2 点；仍是平台角色之外的事实。
 
 ## 越权收口：无主仓的「认领」闸门（第六版）
 
@@ -140,7 +140,7 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
 统一口径（`_claim_allowed`），与接管共用 `_recorded_ownership`（同源同规则）：①平台管理员，
 或②该仓已登记归属组织的 owner/admin。**①②有登记归属但不是管理员、或归属读不出 → 直接
 拒绝，不回落上游探测**——否则「`org_id` 指向某组织 + 调用者是该仓上游 maintainer」会绕过
-组织边界。只有①②完全没有记录（真无主仓）时，才用上游 maintainer/admin/owner 判定，且该
+组织边界。只有①②完全没有记录（真无主仓）时，才用上游 **admin/owner**（仓库管理员或组织所有者）判定，且该
 第三档同样受 `GRAPE_REPO_TAKEOVER_VCS_TIER` 控制（开关关闭即整档收回，与文档承诺一致）。
 三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`。
 适用范围：`/host`、`repair-host`（**含已注册但 `host_user_id` 为 `0`/空的历史路径 A 行**，

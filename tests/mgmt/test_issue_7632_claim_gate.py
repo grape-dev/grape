@@ -32,10 +32,10 @@ def test_plain_member_cannot_claim(monkeypatch):
     assert calls["perm"] == 1
 
 
-def test_maintainer_can_claim(monkeypatch):
-    """上游 maintainer/admin：可以认领。"""
+def test_repo_admin_can_claim(monkeypatch):
+    """上游仓库管理员/组织所有者（admin）：可以认领。"""
     R, _ = _patch_override(
-        monkeypatch, perm={"is_maintainer": True, "role": "maintainer"})
+        monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     assert R._claim_allowed(USER, REPO_KEY) is True
 
 
@@ -92,10 +92,10 @@ def test_bot_token_blocked_for_plain_member_on_orphan_repo(monkeypatch):
     assert calls["perm"] == 1
 
 
-def test_bot_token_allowed_for_maintainer_on_orphan_repo(monkeypatch):
-    """上游 maintainer 认领无主仓后可以写凭据（首次绑定的正常路径）。"""
+def test_bot_token_allowed_for_repo_admin_on_orphan_repo(monkeypatch):
+    """上游仓库管理员认领无主仓后可以写凭据（首次绑定的正常路径）。"""
     R, _ = _patch_bot_token_owner(
-        monkeypatch, host_uid="0", perm={"is_maintainer": True, "role": "maintainer"})
+        monkeypatch, host_uid="0", perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     R._require_repo_bot_token_owner(USER, REPO_KEY, "配置")  # 不抛即通过
 
 
@@ -125,7 +125,7 @@ def test_org_member_cannot_claim_orphan_repo(monkeypatch):
     """
     R, calls = _patch_override(
         monkeypatch, row_org="org-1", org_ids=["org-1"], role="member",
-        perm={"is_maintainer": True, "role": "maintainer"})
+        perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     assert R._claim_allowed(USER, REPO_KEY) is False
     assert calls["perm"] == 0, "有登记归属即拒绝，不得回退上游探测"
 
@@ -158,7 +158,7 @@ def test_host_owner_conflict_read_failure_is_503(monkeypatch):
 def test_takeover_override_read_failure_denies(monkeypatch):
     """接管判定读失败 → 不接管（外层 except 已按不放行处理）。"""
     R, _ = _patch_override(monkeypatch,
-                           perm={"is_maintainer": True, "role": "admin"})
+                           perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     _break_ownership_read(monkeypatch)
     assert R._repo_takeover_override(USER, REPO_KEY) is False
 
@@ -170,7 +170,7 @@ def test_claim_respects_the_tier_switch(monkeypatch):
     按文档收权会留下一条未关闭的放行面。
     """
     R, calls = _patch_override(
-        monkeypatch, perm={"is_maintainer": True, "role": "maintainer"})
+        monkeypatch, perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     monkeypatch.setenv("GRAPE_REPO_TAKEOVER_VCS_TIER", "0")
     assert R._claim_allowed(USER, REPO_KEY) is False
     assert calls["perm"] == 0, "开关关闭时不应再打上游探测"
@@ -185,7 +185,7 @@ def test_pat_only_user_can_be_judged(monkeypatch):
     关在门外。`_probe_vcs_maintainer` 现在 OAuth 优先、PAT 兜底。
     """
     R, _ = _patch_override(monkeypatch,
-                           perm={"is_maintainer": True, "role": "maintainer"})
+                           perm={"is_maintainer": True, "role": "admin", "access_level": 40})
     monkeypatch.setattr(
         R, "with_oauth_token",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no oauth")))
@@ -200,6 +200,17 @@ def test_pat_only_user_can_be_judged(monkeypatch):
 
     monkeypatch.setattr(RM, "vcs_user_login", _login)
     monkeypatch.setattr(RM, "vcs_user_permission",
-                        lambda p, t, o, r, w: {"is_maintainer": True, "role": "maintainer"})
+                        lambda p, t, o, r, w: {"is_maintainer": True, "role": "admin", "access_level": 40})
     assert R._claim_allowed(USER, REPO_KEY) is True
     assert "pat-tok" in used, "OAuth 不可用时应回落到用户 PAT"
+
+
+def test_upstream_maintainer_is_not_enough(monkeypatch):
+    """拍板口径：接管/认领只认**仓库管理员或组织所有者**，普通 maintainer 不够。
+
+    `maintain` 在上游本来无权管理 webhook，凭它拿走别人的托管行是越权。
+    """
+    R, calls = _patch_override(
+        monkeypatch, perm={"is_maintainer": True, "role": "maintain"})
+    assert R._claim_allowed(USER, REPO_KEY) is False
+    assert calls["perm"] == 1

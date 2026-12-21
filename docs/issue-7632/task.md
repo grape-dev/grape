@@ -40,7 +40,7 @@
 - [x] **空列表=确认无**：三个 finder（repo_manager 通用/GitHub、vcs.base Generic）恢复
       空列表 → `None`；401/403、非列表、重试耗尽仍抛 `WebhookLookupUncertain`。
 - [x] **归属接管三档（第五版）**：`_repo_takeover_override` 认①托管行 org_id、②`organization.org_repo_key`、
-      ③该仓 VCS maintainer/admin（与解除托管同探测同阈值、不缓存）；`deny`/`unknown` 一律 403，
+      ③该仓 VCS **admin/owner**（仓库管理员/组织所有者；比解除托管的 maintainer 阈值更严，不缓存）；`deny`/`unknown` 一律 403，
       请求体 org_id / namespace 不作证据；接管落 `repos_host_takeover` 审计 + 探测日志。
 - [x] **①②有记录即 403、不探测**：已登记归属的组织不能被上游角色绕过（两条反例用例锁定）。
 - [x] **第三档可回退**：`GRAPE_REPO_TAKEOVER_VCS_TIER`（默认 1），关闭即只保留①②；
@@ -51,7 +51,7 @@
       `host_user_id=0/None`）时，`/host`、`repair-host`（含已注册行，复审 CS3-08）与写长期凭据的
       四个接口统一过 `_claim_allowed`：平台管理员 / 该仓已登记组织的 owner-admin 放行；**有登记
       归属但不是管理员或归属读不出 → 拒绝且不回落上游探测**（与接管共用 `_recorded_ownership`，
-      复审 CS5-16）；只有真无主仓才用上游 maintainer 判定，且同受 `GRAPE_REPO_TAKEOVER_VCS_TIER`
+      复审 CS5-16）；只有真无主仓才用上游 admin/owner 判定，且同受 `GRAPE_REPO_TAKEOVER_VCS_TIER`
       控制（复审 CS8-05）；失败一律 `403 REPO_CLAIM_FORBIDDEN`。进程内装配路径（`request is None`）
       不受此闸。
 - [x] **repair-host 归属闸门**：他人托管行上普通成员修复即夺权 → 现在同口径 403
