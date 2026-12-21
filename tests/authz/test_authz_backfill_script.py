@@ -38,8 +38,12 @@ def test_backfill_script_uses_translation_layer(tmp_path):
     env["GRAPE_AUTHZ_DB"] = str(db_path)
     env.pop("GRAPE_AUTHZ_DSN", None)
     env["PYTHONPATH"] = str(root)
-    cmd = [sys.executable, str(root / "scripts" / "authz_backfill_api_keys.py"), "--apply"]
-    first = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    script = [sys.executable, str(root / "scripts" / "authz_backfill_api_keys.py")]
+    dry = subprocess.run(script, cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert dry.returncode == 0, dry.stderr
+    assert "unbound_keys_to_backfill=1" in dry.stdout
+    assert "applied=" not in dry.stdout
+    first = subprocess.run(script + ["--apply"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
     assert first.returncode == 0, first.stderr
     assert "applied=1" in first.stdout
 
@@ -51,6 +55,6 @@ def test_backfill_script_uses_translation_layer(tmp_path):
     assert row is not None
     raw.close()
 
-    second = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    second = subprocess.run(script + ["--apply"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
     assert second.returncode == 0, second.stderr
     assert "unbound_keys_to_backfill=0" in second.stdout

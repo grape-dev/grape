@@ -34,8 +34,9 @@ def _env_positive_int(name: str) -> int | None:
 
 BINDING_SIMULATION_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_SIMULATION_LIMIT")
 BINDING_LIST_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_LIST_LIMIT")
-ROLE_CAPABILITIES_BATCH_LIMIT = (
-    _env_positive_int("GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT") or 200
+# <undecided: 需要角色能力批量查询规模实测>；未配置时不设上限。
+ROLE_CAPABILITIES_BATCH_LIMIT = _env_positive_int(
+    "GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT"
 )
 
 logger = logging.getLogger(__name__)
@@ -293,8 +294,9 @@ def role_capabilities_batch(codes: str = "", org_id: str = "",
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         wanted = list(dict.fromkeys(c.strip() for c in codes.split(",") if c.strip()))
-        if len(wanted) > ROLE_CAPABILITIES_BATCH_LIMIT:
-            raise ValueError(f"ROLE_BATCH_LIMIT_EXCEEDED:{ROLE_CAPABILITIES_BATCH_LIMIT}")
+        limit = ROLE_CAPABILITIES_BATCH_LIMIT
+        if limit is not None and len(wanted) > limit:
+            raise ValueError(f"ROLE_BATCH_LIMIT_EXCEEDED:{limit}")
         if not wanted:
             return {"items": {}}
         try:

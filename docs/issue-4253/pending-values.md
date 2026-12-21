@@ -14,6 +14,12 @@
   存量行保持 NULL；`api_key_expired(None)` 为 False，列表接口状态为 `permanent`，
   前端按 `status === 'permanent'` 展示「永久」。本次调整只改新建行为，不回溯存量。
 
+## 待决策
+
+- 角色能力批量查询上限 `GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT`：
+  `<undecided: 需要角色能力批量查询规模实测>`；未配置时不设上限（与绑定列表/模拟上限口径一致），
+  待前端实际批量规模与 PDP 查询耗时测量后定案。
+
 ## 说明
 
 - 本文件用于登记该需求下的非来源数值与定案结果；定案后保留记录，代码注释同步更新。
