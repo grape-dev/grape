@@ -15156,7 +15156,7 @@ def _postcheck_create_folded_terminal_table() -> None:
 
 
 register_migration(
-    version="202612140001",
+    version="202612140003",
     name="issue2075-folded-terminal-table",
     kind="safe",
     domains=("runtime",),
@@ -15635,13 +15635,13 @@ register_migration(
 # 「窗口桶 + 首个命中上游」去重，同一事故二次命中只累计不新建。
 # 表归 insight（写路径 metric_rollup.py / alerts.py 同域读写），新装库由
 # _NEW_TABLES 登记同一批 DDL 常量；存量库靠本条 safe 迁移补建。
-# 取号 202612170003：202612150001/0002 与 202612170001/0002 均已被占用，顺延取空闲号。
+# 取号 202612170009：202612170003 与 ensure-pr-review-dedupe-keys-table 撞号，顺延取空闲号。
 from src.domains.insight.migrations.incident_windows import (  # noqa: E402
     ensure_incident_tables as _fn_ensure_incident_tables,
     verify_incident_tables as _postcheck_incident_tables,
 )
 register_migration(
-    version="202612170003",
+    version="202612170009",
     name="issue6809-incident-obs-tables",
     kind="safe",
     domains=("insight",),
@@ -15649,7 +15649,7 @@ register_migration(
     post_check=_postcheck_incident_tables,
 )
 
-# ===== [Issue #7595] 分支守卫锁库两表补齐（202612190001）=====
+# ===== [Issue #7595] 分支守卫锁库两表补齐（202612190004）=====
 # distributed_locks 此前仅在新装库建表清单；branch_guard_state 由 202611110001
 # （缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。存量库与 worker
 # 下发库由本迁移在 runtime 域 owner 连接上幂等补建两表，post_check 验表与主键。
@@ -15657,14 +15657,14 @@ from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # 
     MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
 )
 register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)
-# ===== Issue #7549：PR 详情/评论读路径资源级台账表（202612190001）=====
+# ===== Issue #7549：PR 详情/评论读路径资源级台账表（202612190005）=====
 # 存量库启动补建；新装库由 _NEW_TABLES 同 DDL 建表，两处幂等。
 from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
     ensure_pr_read_ledger_table as _fn_pr_read_ledger,
     verify_pr_read_ledger_table as _post_pr_read_ledger,
 )
 register_migration(
-    version="202612190002",
+    version="202612190005",
     name="issue7549-pr-read-ledger-table",
     kind="safe",
     domains=("runtime",),
@@ -15773,14 +15773,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210001",
+            "migration": "202612210003",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210001",
+    version="202612210003",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),

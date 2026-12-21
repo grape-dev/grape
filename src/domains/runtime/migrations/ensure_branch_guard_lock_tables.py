@@ -1,4 +1,4 @@
-"""分支守卫锁库两表补齐（迁移 202612190001，Issue #7595）。
+"""分支守卫锁库两表补齐（迁移 202612190004，Issue #7595）。
 
 `distributed_locks` 此前只在新装库建表清单里；`branch_guard_state` 由历史
 `202611110001`（缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。
@@ -46,7 +46,7 @@ def _ensure_branch_guard_lock_tables(conn=None) -> None:
         for _name, ddl in _ddl_pairs():
             c.execute(ddl)
         conn.commit()
-    log.info("202612190001: ensured distributed_locks / branch_guard_state")
+    log.info("202612190004: ensured distributed_locks / branch_guard_state")
 
 
 def _sqlite_pk(c, table: str) -> tuple:
@@ -83,14 +83,14 @@ def _verify_branch_guard_lock_tables(conn=None) -> None:
                 bad_pk.append(f"{table}:{list(pk)}!={list(want_pk)}")
         if missing or bad_pk:
             raise RuntimeError(
-                "202612190001 post_check 未收敛："
+                "202612190004 post_check 未收敛："
                 f"缺表={missing} 主键异常={bad_pk}（不盖章，下次启动重试）")
-    log.info("202612190001 post_check 通过：distributed_locks / "
+    log.info("202612190004 post_check 通过：distributed_locks / "
              "branch_guard_state 及主键在位")
 
 
 MIGRATION = {
-    "version": "202612190001",
+    "version": "202612190004",
     "name": "ensure-branch-guard-lock-tables",
     "kind": "safe",
     "fn": _ensure_branch_guard_lock_tables,

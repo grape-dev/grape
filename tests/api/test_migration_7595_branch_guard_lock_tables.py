@@ -1,4 +1,4 @@
-"""Issue #7595：分支守卫锁库两表 DDL + 迁移 202612190001 幂等/盖章/主键校验。
+"""Issue #7595：分支守卫锁库两表 DDL + 迁移 202612190004 幂等/盖章/主键校验。
 
 覆盖两层：
 - 迁移函数本身（`_ensure` / `_verify`）在两表缺失的 sqlite 库上幂等建表并验主键；
@@ -15,7 +15,7 @@ from src.domains.runtime.schema_ddl import (
     BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
 from src.api import db_setup as ds
 
-MIG_VERSION = "202612190001"
+MIG_VERSION = "202612190004"
 MIG_NAME = "ensure-branch-guard-lock-tables"
 
 

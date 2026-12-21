@@ -6,7 +6,7 @@
 （401/403/422）仍由 ``issue_poll_breaker`` 的 ``(repo_key, operation)`` 键负责，
 本模块不写仓库级 ``vcs_missing``。
 
-台账行落 runtime 域 ``grape_t_pr_read_ledger``（迁移 202612190001）；写入按
+台账行落 runtime 域 ``grape_t_pr_read_ledger``（迁移 202612190005）；写入按
 ``NOTE_MIN_INTERVAL_SECONDS`` 节流并有进程内缓存。台账不可读/不可写时读路径按
 「无记录」放行（fail-open），不改变上游读写语义。
 """

@@ -1,4 +1,4 @@
-"""PR 读台账表（迁移 202612190001，Issue #7549）。
+"""PR 读台账表（迁移 202612190005，Issue #7549）。
 
 ``grape_t_pr_read_ledger`` 按 ``(repo_key, pr_number, caller_subject, operation)``
 记录 PR 详情/评论读路径的资源级永久失败（404/410）与退避：连续失败升级为
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-VERSION = "202612190001"
+VERSION = "202612190005"
 TABLE = "grape_t_pr_read_ledger"
 
 
