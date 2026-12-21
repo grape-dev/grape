@@ -310,8 +310,25 @@ const G = globalThis
 const API = G.API
 function t(key, params) { return G.I18N.t('permissions.' + key, params) || key }
 function isEn() { return G.I18N.getLang && G.I18N.getLang() === 'en' }
+const CATEGORY_EN = {
+  '需求中心': 'Issue center', '评审中心': 'Review center', '代码中心': 'Code center',
+  '评论互动': 'Comments', '流水线': 'Pipeline', '场景中心': 'Scenes', '产物': 'Artifacts',
+  '仓库设置': 'Repository settings', '组织与成员': 'Organization & members',
+  '仓库管理': 'Repository management', '知识库': 'Knowledge base', '上下文': 'Context',
+  '场景市场': 'Scene market', '自动化': 'Automation', 'IM 渠道': 'IM channels',
+  '设备中心': 'Devices', '可观测性': 'Observability', '审计': 'Audit',
+  '跨仓调度': 'Cross-repository dispatch', '平台凭据': 'Platform credentials',
+  '权限角色': 'Permission roles', '权限目录': 'Permission catalog', '其他': 'Other'
+}
+const ROLE_EN = {
+  'repo-viewer': 'Repository viewer', 'repo-admin': 'Repository admin',
+  'org-member': 'Organization member', 'org-admin': 'Organization admin',
+  'org-owner': 'Organization owner', 'platform-admin': 'Platform admin',
+  'platform-operator': 'Platform operator', 'platform-auditor': 'Platform auditor'
+}
+function categoryLabel(name) { return isEn() ? (CATEGORY_EN[name] || name) : name }
 function capName(c) { return isEn() ? (c.name_en || c.code) : (c.name_zh || c.code) }
-function roleLabel(r) { return isEn() ? (r.name_en || r.code) : (r.name_zh || r.code) }
+function roleLabel(r) { return isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code) }
 function reasonText(r) { return isEn() ? (r.reason || r.reason_zh || '') : (r.reason_zh || r.reason || '') }
 function roleDomainLabel(domain) { return domain === 'org' ? t('role_domain_org') : domain === 'repo' ? t('role_domain_repo') : t('role_domain_mixed') }
 
@@ -408,7 +425,7 @@ function grouped(list) {
   const out = []
   const by = new Map()
   for (const c of list) {
-    const name = c.category || c.resource || t('other')
+    const name = categoryLabel(c.category || c.resource || t('other'))
     if (!by.has(name)) { by.set(name, []); out.push({ name, items: by.get(name) }) }
     by.get(name).push(c)
   }
