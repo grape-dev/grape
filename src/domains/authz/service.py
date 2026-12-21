@@ -892,9 +892,10 @@ def log_decision(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
-# 判定流水留存窗口：默认 30 天，限制 shadow 全接口下 append-only 流水线性增长；
-# 可通过 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 覆盖，<=0 表示关闭回收。
-DECISION_RETENTION_DAYS = 30
+# 判定流水留存窗口：<undecided: 需要业务留存要求或流水增长率实测>；
+# 未配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时默认 0（不自动清理），
+# mgmt 进程小时级回收仅在显式配置窗口后生效。
+DECISION_RETENTION_DAYS = 0
 
 
 def decision_retention_days() -> int:
