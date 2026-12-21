@@ -701,7 +701,8 @@ def cmdline_has_task_marker(cmdline: str) -> bool:
 
 
 def escaped_process_pids(pid: int, *, workspace: str | None = None,
-                         snapshot: dict | None = None) -> list:
+                         snapshot: dict | None = None,
+                         rescan_workspace: bool = True) -> list:
     """必须逐个发信号的进程：killpg 覆盖不到的那部分。
 
     子孙自行 setsid 就脱离目标进程组，SIGTERM 到不了；父链已断（父进程先退出、被
@@ -711,6 +712,10 @@ def escaped_process_pids(pid: int, *, workspace: str | None = None,
 
     目标是进程组组长时 killpg 覆盖整组，只需要组外的；不是组长时 killpg 会打到同组的
     无关进程（宿主自身也可能在这个组里），信号只能逐个发，子孙全部算进来。
+
+    ``rescan_workspace=False`` 只保留快照里的子孙，不做 cwd 反查：调用方持有的是回收前
+    的旧 pid 快照，回收把行置回 queued 后同一 cwd 已可能起新引擎，按 cwd 反查会把新进程
+    并入终止名单。``workspace=None`` 不再等于关闭反查——缺省取目标进程 cwd。
     """
     if _IS_WINDOWS or not pid or pid <= 0:
         return []
@@ -732,7 +737,7 @@ def escaped_process_pids(pid: int, *, workspace: str | None = None,
     if group_leader:
         escaped = {p for p in escaped if snap.get(p, {}).get("pgid") != own_pgid}
     root = workspace or own.get("cwd") or ""
-    if root:
+    if rescan_workspace and root:
         mine = ancestor_pids(os.getpid())
         for cand, info in snap.items():
             if cand in escaped or cand == pid or cand in mine:
@@ -786,7 +791,8 @@ def _signal_targets(targets, sig: int, *, group_leader: bool = False, pgid: int 
 def terminate_process_tree(pid: int, force: bool = False, *,
                            grace_seconds: float | None = None,
                            workspace: str | None = None,
-                           snapshot: dict | None = None) -> dict:
+                           snapshot: dict | None = None,
+                           rescan_workspace: bool = True) -> dict:
     """两级终止 pid 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
 
     目标是进程组组长时 SIGTERM 发给整组，外加 cwd 反查出的组外逃逸进程；不是组长时信号
@@ -797,7 +803,8 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     killed 只含信号确实送达的 pid；发送失败进 failed——回收计数以「已发信号」为准会高估。
     ``snapshot``（pid→info 索引）允许调用方复用本轮已有快照（单轮多候选不再
     逐候选全量扫 /proc）；缺省时现场自取。快照偏旧只影响逃逸反查的完备性，
-    每轮巡检单次快照是既定口径。"""
+    每轮巡检单次快照是既定口径。``rescan_workspace=False`` 只终止 pid 与快照子孙，
+    不做 cwd 反查——持有旧 pid 快照的调用方不得按 cwd 把同目录新进程并入名单。"""
     facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     if not pid or pid <= 0:
         return facts
@@ -823,8 +830,8 @@ def terminate_process_tree(pid: int, force: bool = False, *,
             return f'"{target}"' in out
 
         # Windows 同样遵守两级节奏：先 /T 发关闭，宽限到点仍在的再 /F 强杀；force
-        # 直接强杀。只发一次 /T 会把「不响应关闭消息」的引擎留在原地（旧实现三秒后
-        # 会 /F），回收行已置 queued 后旧引擎仍存活，新旧实例同 cwd 并跑。
+        # 直接强杀。不响应关闭消息的引擎留到宽限结束由 /F 收敛；只发 /T 会让回收行
+        # 已置 queued 后旧引擎仍存活，新旧实例同 cwd 并跑。
         if force:
             if _taskkill(pid, True):
                 facts["killed"] = [pid]
@@ -854,7 +861,8 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     snap = snapshot or {info["pid"]: info for info in _proc_snapshot()}
     pgid = (snap.get(pid) or {}).get("pgid")
     group_leader = bool(pgid) and pgid == pid
-    facts["escaped"] = escaped_process_pids(pid, workspace=workspace, snapshot=snap)
+    facts["escaped"] = escaped_process_pids(
+        pid, workspace=workspace, snapshot=snap, rescan_workspace=rescan_workspace)
     # killpg 送达的对象可能不在 [pid]+escaped 名单: 对全组登记 starttime,
     # 但不扩大信号名单——escalate 侧只对「登记过且仍同 start」的 survivor 升级。
     _targets = [pid] + facts["escaped"]
@@ -981,10 +989,21 @@ def probe_process_by_cwd(backend: str, cwd: str) -> list[int]:
                 continue
             try:
                 pid = int(pid_str)
-                if dir_within(proc_cwd(pid) or "", cwd):
-                    pids.append(pid)
-            except Exception:
+            except ValueError:
                 continue
+            cwd_path = proc_cwd(pid)
+            if cwd_path is None:
+                # cwd 读不到必须区分两种形态：进程已退出（或僵尸）则本就不是候选；
+                # 仍存活则归属无法确认——同「探测失败」口径，本轮不得当作无匹配而回收，
+                # 否则旧引擎仍在跑时会与别的 claimer 新起的引擎同 cwd 并跑。
+                tail = _proc_stat_tail(pid)
+                if tail and tail[_STATE_FIELD] not in ("Z", "X"):
+                    raise ProcessProbeError(
+                        f"pgrep probe: cwd unreadable for live pid={pid} "
+                        f"backend={backend} cwd={cwd}")
+                continue
+            if dir_within(cwd_path, cwd):
+                pids.append(pid)
     return pids
 
 

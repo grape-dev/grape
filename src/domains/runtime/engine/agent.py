@@ -3106,7 +3106,7 @@ def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode", *,
             log.debug(f"skip pinned pid={pid}: cwd mismatch")
             return False
     facts = terminate_process_tree(
-        pid, workspace=cwd if rescan_workspace else None,
+        pid, workspace=cwd, rescan_workspace=rescan_workspace,
         grace_seconds=TERM_GRACE_SECONDS)
     if facts["killed"]:
         log.info(f"killed {backend} pid={pid} killed={facts['killed']} "

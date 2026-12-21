@@ -348,19 +348,47 @@ def test_stale_engine_pids_requires_cwd(monkeypatch):
 
 def test_pinned_kill_does_not_rescan_workspace(monkeypatch):
     """快照 kill 关闭 cwd 反查：回收后同 cwd 新引擎不会被并进终止名单。"""
-    calls = []
-
-    def _fake(pid, force=False, *, grace_seconds=None, workspace=None, snapshot=None):
-        calls.append(workspace)
-        return {"killed": [pid], "escaped": [], "failed": [], "escalated": False}
-
-    monkeypatch.setattr(os_adapter, "terminate_process_tree", _fake)
-    monkeypatch.setattr(os_adapter, "is_windows", lambda: False)
-    monkeypatch.setattr(os_adapter, "proc_cwd", lambda pid: "/tmp/wt")
+    # 快照：目标 100 与同 cwd、父链已断、带执行器标记的进程 200。
+    snap = {
+        100: {"pid": 100, "state": "S", "ppid": 1, "pgid": 100,
+              "cwd": "/tmp/wt", "cmdline": "opencode run", "age": 1, "start": 10},
+        200: {"pid": 200, "state": "S", "ppid": 1, "pgid": 200,
+              "cwd": "/tmp/wt", "cmdline": "opencode run", "age": 1, "start": 20},
+    }
+    monkeypatch.setattr(os_adapter, "_IS_WINDOWS", False)
     monkeypatch.setattr(os_adapter, "dir_within", lambda p, r: True)
 
-    agent_mod._kill_stale_engine({"cwd": "/tmp/wt"}, "opencode", pids=[123])
-    assert calls == [None], "pinned 路径不得让底层按 cwd 反查"
+    # pinned 路径：只保留快照子孙，不按 cwd 反查 → 同 cwd 新进程 200 不得并入。
+    assert os_adapter.escaped_process_pids(
+        100, snapshot=snap, rescan_workspace=False) == []
+    # sweep 路径：缺省反查补齐组外逃逸进程。
+    assert os_adapter.escaped_process_pids(100, snapshot=snap) == [200]
+
+
+def test_probe_fails_closed_when_live_cwd_unreadable(monkeypatch):
+    """pgrep 命中但存活进程 cwd 读不到：探测失败，不得返回空列表当作无匹配。"""
+    class _R:
+        returncode = 0
+        stdout = "4242\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
+    monkeypatch.setattr(os_adapter, "proc_cwd", lambda pid: None)
+    monkeypatch.setattr(os_adapter, "_proc_stat_tail",
+                        lambda pid: ["S", 1, 1] + [0] * 17)
+    with pytest.raises(os_adapter.ProcessProbeError):
+        os_adapter.probe_process_by_cwd("opencode", "/tmp/wt")
+
+
+def test_probe_skips_exited_pid(monkeypatch):
+    """pgrep 命中但进程已退出：不是候选，返回空列表而非探测失败。"""
+    class _R:
+        returncode = 0
+        stdout = "4242\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
+    monkeypatch.setattr(os_adapter, "proc_cwd", lambda pid: None)
+    monkeypatch.setattr(os_adapter, "_proc_stat_tail", lambda pid: None)
+    assert os_adapter.probe_process_by_cwd("opencode", "/tmp/wt") == []
 
 
 def test_windows_terminate_escalates_to_force(monkeypatch):

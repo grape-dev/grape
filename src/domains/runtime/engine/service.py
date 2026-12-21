@@ -4787,18 +4787,8 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             # 对号入座、不是广播抢单，仍按池骨架匹配
             # （复审 F2：与端点 description/PR 自述「bound/directed 不受影响」一致）。
             _allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
-            # Issue #6719：关闭广播时放行「pool_engine_ids 非空」的池任务，判据只用集合
-            # 非空与逐任务成员校验。pool_explicit 列在老 worker schema 可能缺失（灰度期），
-            # 不得据此收回集合内引擎的认领面。空集合/无集合是无约束广播，按 #5326 不认领
-            #（成员校验对它失效）。
-            if _allow_broadcast:
-                _pool_where_claim = "runtime_id=0 AND pool_agent_type != ''"
-            else:
-                # Issue #6719：``'[]'`` 是已入库的空集合形态（enqueue 拒绝新写入），成员校验
-                # 对它短路（json.loads=[] 视为放行），必须在 SQL 侧排除，否则关闭广播的
-                # 引擎会重新拿到无约束认领面。空串与 '[]' 同属无集合广播。
-                _pool_where_claim = ("runtime_id=0 AND pool_agent_type != '' "
-                                     "AND COALESCE(pool_engine_ids,'') NOT IN ('', '[]')")
+            # 池认领条件（关闭广播时排除空集合/无集合）由 _claim_runtime_candidates 在
+            # 锁外枚举时施加；此处 bound 骨架只按定向/池骨架匹配，成员校验在下方逐任务复核。
             if expected_task_id is not None or _allow_broadcast:
                 _pool_match_sql = "(runtime_id=? OR (runtime_id=0 AND pool_agent_type != ''))"
             else:
