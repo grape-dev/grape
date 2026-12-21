@@ -4074,7 +4074,7 @@ function loadEngineMeta() {
       var _accSb = $('sidebar'); if (_accSb) _accSb.style.display = 'none';
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
     } else if (view === 'permissions') {
-      title.textContent = '权限设置';
+      title.textContent = I18N.t('permissions.title');
       repoTitle.textContent = '';
       var _permSb = $('sidebar'); if (_permSb) _permSb.style.display = 'none';
       _ensureViewFn('renderPermissions', function () { renderPermissions(param || 'org'); });

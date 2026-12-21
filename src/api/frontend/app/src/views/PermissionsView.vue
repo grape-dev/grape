@@ -2,32 +2,32 @@
   <div class="ac">
     <div class="cd">
       <div class="cd-h">
-        <h2>权限设置</h2>
-        <button class="bt bt-o ac__back" @click="goBack">← 返回工作台</button>
+        <h2>{{ t('title') }}</h2>
+        <button class="bt bt-o ac__back" @click="goBack">{{ t('back') }}</button>
       </div>
       <div class="stabs">
-        <a :class="{ ac: tab === 'org' }" @click="setTab('org')">组织</a>
-        <a :class="{ ac: tab === 'personal' }" @click="setTab('personal')">个人</a>
+        <a :class="{ ac: tab === 'org' }" @click="setTab('org')">{{ t('org') }}</a>
+        <a :class="{ ac: tab === 'personal' }" @click="setTab('personal')">{{ t('personal') }}</a>
       </div>
 
       <div v-if="error" class="perm-err">{{ error }}</div>
 
       <template v-if="tab === 'org'">
         <div class="cd" v-if="canRole">
-          <div class="cd-h"><h2>角色与权限</h2></div>
-          <p class="tx t2">系统角色只读；自定义角色只能从已有权限点中勾选。</p>
+          <div class="cd-h"><h2>{{ t('roles_permissions') }}</h2></div>
+          <p class="tx t2">{{ t('roles_readonly_hint') }}</p>
 
           <div class="cd">
-            <div class="cd-h"><h2>新建 / 更新自定义角色</h2></div>
+            <div class="cd-h"><h2>{{ t('custom_role_title') }}</h2></div>
             <div class="srow">
-              <label>角色编码</label>
-              <input v-model.trim="roleCode" class="ipt" placeholder="例如 frontend-reader" />
+              <label>{{ t('role_code') }}</label>
+              <input v-model.trim="roleCode" class="ipt" :placeholder="t('role_code_placeholder')" />
             </div>
             <div class="srow">
-              <label>权限点域</label>
+              <label>{{ t('permission_domain') }}</label>
               <select v-model="roleDomain" class="ipt">
-                <option value="org">组织</option>
-                <option value="repo">仓库</option>
+                <option value="org">{{ t('domain_org') }}</option>
+                <option value="repo">{{ t('domain_repo') }}</option>
               </select>
             </div>
             <div class="perm-caps">
@@ -35,75 +35,75 @@
                 <div class="perm-cat">{{ g.name }}</div>
                 <label v-for="c in g.items" :key="c.code" class="perm-cap">
                   <input type="checkbox" :value="c.code" v-model="picked" />
-                  <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+                  <span>{{ capName(c) }}<small>{{ c.code }} · {{ c.mutating ? t('write') : t('read') }}</small></span>
                 </label>
               </template>
             </div>
             <div class="perm-actions">
-              <button class="bt bt-p" :disabled="!roleCode || !picked.length" @click="saveRole">保存角色</button>
-              <button class="bt bt-o" :disabled="!roleCode" @click="previewRole">预览影响</button>
-              <button class="bt bt-o" @click="selectAllRoleCaps">全部勾选</button>
-              <button class="bt bt-o" @click="picked = []">清空勾选</button>
-              <span class="tx t2">已选 {{ picked.length }}</span>
+              <button class="bt bt-p" :disabled="!roleCode || !picked.length" @click="saveRole">{{ t('save_role') }}</button>
+              <button class="bt bt-o" :disabled="!roleCode" @click="previewRole">{{ t('preview_impact') }}</button>
+              <button class="bt bt-o" @click="selectAllRoleCaps">{{ t('select_all') }}</button>
+              <button class="bt bt-o" @click="picked = []">{{ t('clear_selection') }}</button>
+              <span class="tx t2">{{ t('selected_count', { n: picked.length }) }}</span>
             </div>
             <p v-if="previewRoleResult" class="tx t2">
-              受影响主体 {{ previewRoleResult.affected_subjects }} 个；新增 {{ previewRoleResult.added.length }} 项能力，移除 {{ previewRoleResult.removed.length }} 项。
+              {{ t('role_preview', { subjects: previewRoleResult.affected_subjects, added: previewRoleResult.added.length, removed: previewRoleResult.removed.length }) }}
             </p>
           </div>
 
           <div class="cd">
-            <div class="cd-h"><h2>角色列表</h2></div>
+            <div class="cd-h"><h2>{{ t('role_list') }}</h2></div>
             <table class="tbl">
-              <thead><tr><th>角色</th><th>类型</th><th>操作</th></tr></thead>
+              <thead><tr><th>{{ t('col_role') }}</th><th>{{ t('col_type') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
               <tbody>
                 <tr v-for="r in roles" :key="r.code">
-                  <td>{{ r.name_zh || r.code }} <code>{{ r.code }}</code></td>
-                  <td>{{ r.is_system ? '系统' : '自定义' }} · {{ r.role_domain === 'org' ? '组织级' : r.role_domain === 'repo' ? '仓库级' : '混合' }}</td>
+                  <td>{{ roleLabel(r) }} <code>{{ r.code }}</code></td>
+                  <td>{{ r.is_system ? t('role_system') : t('role_custom') }} · {{ roleDomainLabel(r.role_domain) }}</td>
                   <td>
-                    <button class="bt bt-s bt-o" @click="showRole(r.code)">详情</button>
-                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="editRole(r)">编辑</button>
-                    <button class="bt bt-s bt-o" @click="copyRole(r.code)">复制</button>
-                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="removeRole(r.code)">删除</button>
+                    <button class="bt bt-s bt-o" @click="showRole(r.code)">{{ t('detail') }}</button>
+                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="editRole(r)">{{ t('edit') }}</button>
+                    <button class="bt bt-s bt-o" @click="copyRole(r.code)">{{ t('copy') }}</button>
+                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="removeRole(r.code)">{{ t('delete') }}</button>
                   </td>
                 </tr>
               </tbody>
             </table>
             <div v-if="roleDetail" class="perm-detail">
-              <b>{{ roleDetail.name_zh || roleDetail.code }}</b>
-              <span v-for="c in roleDetail.items" :key="c.code" class="perm-chip">{{ c.name_zh || c.code }}</span>
+              <b>{{ roleLabel(roleDetail) }}</b>
+              <span v-for="c in roleDetail.items" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
             </div>
           </div>
         </div>
 
         <div class="cd">
-          <div class="cd-h"><h2>成员管理</h2></div>
+          <div class="cd-h"><h2>{{ t('member_management') }}</h2></div>
           <p class="tx t2">{{ orgDesc }}</p>
           <div class="cd">
-            <div class="cd-h"><h2>成员列表</h2></div>
+            <div class="cd-h"><h2>{{ t('member_list') }}</h2></div>
             <table class="tbl">
-              <thead><tr><th>成员</th><th>组织角色</th><th>仓库角色</th><th>操作</th></tr></thead>
+              <thead><tr><th>{{ t('col_member') }}</th><th>{{ t('col_org_role') }}</th><th>{{ t('col_repo_role') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
               <tbody>
                 <tr v-for="m in members" :key="m.user_id">
                   <td>{{ m.username || m.user_id }}</td>
                   <td>
                     <span class="perm-chip">{{ roleName(m.role) }}</span>
-                    <span v-if="memberOrgConflicts(m).length" class="perm-chip perm-warn">角色绑定冲突</span>
+                    <span v-if="memberOrgConflicts(m).length" class="perm-chip perm-warn">{{ t('role_conflict') }}</span>
                     <span v-for="b in memberOrgExtras(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">移除</a>
+                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
                     </span>
                   </td>
                   <td>
                     <span v-for="b in memberRepoGrants(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}<small class="perm-scope"> · {{ scopeRepo(b.scope_ref) }}</small>
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">移除</a>
+                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
                     </span>
-                    <span v-if="!memberRepoGrants(m).length" class="tx t2">无</span>
+                    <span v-if="!memberRepoGrants(m).length" class="tx t2">{{ t('none') }}</span>
                   </td>
                   <td>
-                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空附加角色</button>
+                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">{{ t('clear_additional_roles') }}</button>
                     <button v-if="canChangeRole && m.role !== 'owner'" class="bt bt-s bt-o" @click="changeMemberRole(m)">
-                      {{ m.role === 'admin' ? '设为成员' : '设为管理员' }}
+                      {{ m.role === 'admin' ? t('set_as_member') : t('set_as_admin') }}
                     </button>
                   </td>
                 </tr>
@@ -112,67 +112,67 @@
           </div>
 
           <div class="cd" v-if="canMember">
-            <div class="cd-h"><h2>授权角色</h2></div>
+            <div class="cd-h"><h2>{{ t('grant_role') }}</h2></div>
             <div class="srow">
-              <label>成员</label>
+              <label>{{ t('member') }}</label>
               <select v-model="grantMember" class="ipt">
-                <option value="">选择成员</option>
+                <option value="">{{ t('select_member') }}</option>
                 <option v-for="m in members" :key="m.user_id" :value="m.user_id">{{ m.username || m.user_id }}</option>
               </select>
             </div>
             <div class="srow">
-              <label>作用范围</label>
+              <label>{{ t('scope') }}</label>
               <select v-model="grantKind" class="ipt" @change="onGrantKindChange">
-                <option value="org">本组织</option>
-                <option value="repo">指定仓库</option>
+                <option value="org">{{ t('this_org') }}</option>
+                <option value="repo">{{ t('specified_repo') }}</option>
               </select>
               <select v-if="grantKind === 'repo'" v-model="grantRepo" class="ipt">
-                <option value="__all__">全部仓库</option>
+                <option value="__all__">{{ t('all_repos') }}</option>
                 <option v-for="repo in repos" :key="repo" :value="repo">{{ repo }}</option>
               </select>
             </div>
             <div class="srow">
-              <label>角色</label>
+              <label>{{ t('role') }}</label>
               <select v-model="grantRoleCode" class="ipt">
-                <option value="">选择角色</option>
-                <option v-for="r in grantRoles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
+                <option value="">{{ t('select_role') }}</option>
+                <option v-for="r in grantRoles" :key="r.code" :value="r.code">{{ roleLabel(r) }}</option>
               </select>
             </div>
             <div class="perm-actions">
-              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && (!grantRepo || grantRepo === '__all__')) || (grantRepo === '__all__' && !repos.length)" @click="previewGrant">预览影响</button>
-              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo) || (grantRepo === '__all__' && !repos.length)" @click="grantSelected">授权</button>
+              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && (!grantRepo || grantRepo === '__all__')) || (grantRepo === '__all__' && !repos.length)" @click="previewGrant">{{ t('preview_impact') }}</button>
+              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo) || (grantRepo === '__all__' && !repos.length)" @click="grantSelected">{{ t('grant') }}</button>
             </div>
             <p v-if="previewResult" class="tx t2">
-              将获得 {{ previewResult.added.length }} 项能力，将失去 {{ previewResult.removed.length }} 项；库中绑定未改变。
+              {{ t('grant_preview', { added: previewResult.added.length, removed: previewResult.removed.length }) }}
             </p>
           </div>
 
           <div class="cd">
-            <div class="cd-h"><h2>生效验证</h2></div>
-            <p class="tx t2">只做判定解释，不改变任何权限。</p>
+            <div class="cd-h"><h2>{{ t('effective_verify') }}</h2></div>
+            <p class="tx t2">{{ t('effective_hint') }}</p>
             <div class="srow">
-              <label>成员</label>
+              <label>{{ t('member') }}</label>
               <select v-model="orgVerifyMember" class="ipt">
-                <option value="">选择成员</option>
+                <option value="">{{ t('select_member') }}</option>
                 <option v-for="m in members" :key="m.user_id" :value="m.user_id">{{ m.username || m.user_id }}</option>
               </select>
             </div>
             <div class="srow">
-              <label>作用范围</label>
+              <label>{{ t('scope') }}</label>
               <select v-model="orgVerifyKind" class="ipt" @change="onOrgVerifyKindChange">
-                <option value="org">本组织</option>
-                <option value="repo">指定仓库</option>
+                <option value="org">{{ t('this_org') }}</option>
+                <option value="repo">{{ t('specified_repo') }}</option>
               </select>
-              <input v-if="orgVerifyKind === 'repo'" v-model.trim="orgVerifyRepo" class="ipt" list="orgRepoList" placeholder="仓库名" />
+              <input v-if="orgVerifyKind === 'repo'" v-model.trim="orgVerifyRepo" class="ipt" list="orgRepoList" :placeholder="t('repo_name')" />
             </div>
             <div class="srow">
-              <label>权限点</label>
+              <label>{{ t('permission_point') }}</label>
               <select v-model="orgVerifyCap" class="ipt">
-                <option v-for="c in orgVerifyCaps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}（{{ c.code }}）</option>
+                <option v-for="c in orgVerifyCaps" :key="c.code" :value="c.code">{{ capName(c) }}（{{ c.code }}）</option>
               </select>
             </div>
             <div class="perm-actions">
-              <button class="bt bt-p" :disabled="!orgVerifyMember || !orgVerifyCap" @click="verifyOrg">验证</button>
+              <button class="bt bt-p" :disabled="!orgVerifyMember || !orgVerifyCap" @click="verifyOrg">{{ t('verify') }}</button>
             </div>
             <div v-if="orgVerifyResult" class="perm-result">{{ orgVerifyResult }}</div>
             <datalist id="orgRepoList"><option v-for="r in repos" :key="r" :value="r" /></datalist>
@@ -182,23 +182,23 @@
 
       <template v-else>
         <div class="cd">
-          <div class="cd-h"><h2>API Key</h2></div>
-          <p class="tx t2">API Key 在 auth 中是 service 主体（key:&lt;token_id&gt;），必须显式授权。</p>
+          <div class="cd-h"><h2>{{ t('key') }}</h2></div>
+          <p class="tx t2">{{ t('apikey_intro') }}</p>
           <div class="cd">
-            <div class="cd-h"><h2>API Key 列表</h2></div>
+            <div class="cd-h"><h2>{{ t('apikey_list') }}</h2></div>
             <table class="tbl">
-              <thead><tr><th>名称</th><th>授权范围</th><th>创建时间</th><th>操作</th></tr></thead>
+              <thead><tr><th>{{ t('col_name') }}</th><th>{{ t('col_grant_scope') }}</th><th>{{ t('col_created') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
               <tbody>
                 <tr v-for="k in tokens" :key="k.id">
-                  <td>{{ k.name || '未命名' }}</td>
+                  <td>{{ k.name || t('unnamed') }}</td>
                   <td>
                     <span v-for="s in keyScopes[k.id] || []" :key="s" class="perm-chip">{{ scopeLabel(s) }}</span>
-                    <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">未授权</span>
+                    <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">{{ t('ungranted') }}</span>
                   </td>
                   <td class="tx t2">{{ k.created_at || '—' }}</td>
                   <td>
-                    <button class="bt bt-s bt-o" @click="toggleKey(k.id)">查看</button>
-                    <button v-if="canMember" class="bt bt-s bt-o" @click="editKey(k.id)">编辑</button>
+                    <button class="bt bt-s bt-o" @click="toggleKey(k.id)">{{ t('view') }}</button>
+                    <button v-if="canMember" class="bt bt-s bt-o" @click="editKey(k.id)">{{ t('edit') }}</button>
                   </td>
                 </tr>
               </tbody>
@@ -206,36 +206,36 @@
             <div v-if="keyDetailId" class="perm-detail">
               <div v-for="g in keyDetail" :key="g.scope_ref + g.bundle_code" class="perm-kv">
                 <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
-                <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ c.name_zh || c.code }}</span>
+                <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
               </div>
             </div>
           </div>
 
           <div class="cd" v-if="keyEditorOpen && canMember">
-            <div class="cd-h"><h2>授权 API Key</h2></div>
+            <div class="cd-h"><h2>{{ t('grant_apikey') }}</h2></div>
             <div class="srow">
-              <label>API Key</label>
+              <label>{{ t('key') }}</label>
               <select v-model="keyId" class="ipt" @change="loadKeySelection">
-                <option v-for="k in tokens" :key="k.id" :value="String(k.id)">{{ k.name || '未命名' }}</option>
+                <option v-for="k in tokens" :key="k.id" :value="String(k.id)">{{ k.name || t('unnamed') }}</option>
               </select>
             </div>
 
             <div v-for="row in keyRows" :key="row.uid" class="key-scope">
               <div class="srow">
-                <label>组织</label>
+                <label>{{ t('organization') }}</label>
                 <select v-model="row.org_id" class="ipt" @change="loadKeyOrgRepos(row.org_id)">
                   <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name || o.slug || o.id }}</option>
                 </select>
               </div>
               <div class="srow">
-                <label>范围</label>
+                <label>{{ t('scope_short') }}</label>
                 <select v-model="row.kind" class="ipt" @change="row.repo = ''">
-                  <option value="org">组织级</option>
-                  <option value="repo">仓库级</option>
+                  <option value="org">{{ t('org_level') }}</option>
+                  <option value="repo">{{ t('repo_level') }}</option>
                 </select>
                 <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt">
-                  <option value="">选择仓库</option>
-                  <option value="__all__">全部仓库</option>
+                  <option value="">{{ t('select_repo') }}</option>
+                  <option value="__all__">{{ t('all_repos') }}</option>
                   <option v-for="repo in keyOrgRepos[row.org_id] || []" :key="repo" :value="repo">{{ repo }}</option>
                 </select>
               </div>
@@ -245,45 +245,45 @@
                   <div class="perm-cat">{{ g.name }}</div>
                   <label v-for="c in g.items" :key="c.code" class="perm-cap">
                     <input type="checkbox" :value="c.code" v-model="row.capabilities" />
-                    <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+                    <span>{{ capName(c) }}<small>{{ c.code }} · {{ c.mutating ? t('write') : t('read') }}</small></span>
                   </label>
                 </template>
               </div>
               <div class="perm-actions">
-                <button class="bt bt-p" @click="saveKeyRow(row)">保存该范围</button>
-                <button class="bt bt-o" @click="selectAllKeyRow(row)">全部勾选</button>
-                <button class="bt bt-o" @click="row.capabilities = []">清空勾选</button>
-                <button class="bt bt-o" @click="removeKeyRow(row)">移除该范围</button>
+                <button class="bt bt-p" @click="saveKeyRow(row)">{{ t('save_scope') }}</button>
+                <button class="bt bt-o" @click="selectAllKeyRow(row)">{{ t('select_all') }}</button>
+                <button class="bt bt-o" @click="row.capabilities = []">{{ t('clear_selection') }}</button>
+                <button class="bt bt-o" @click="removeKeyRow(row)">{{ t('remove_scope') }}</button>
               </div>
             </div>
 
             <div class="perm-actions">
-              <button class="bt bt-o" @click="addKeyRow">+ 添加授权范围</button>
+              <button class="bt bt-o" @click="addKeyRow">{{ t('add_scope') }}</button>
             </div>
           </div>
 
           <div class="cd">
-            <div class="cd-h"><h2>API Key 生效验证</h2></div>
+            <div class="cd-h"><h2>{{ t('apikey_effective') }}</h2></div>
             <div class="srow">
-              <label>API Key</label>
-              <select v-model="verifyKey" class="ipt"><option v-for="k in tokens" :key="k.id" :value="String(k.id)">{{ k.name || '未命名' }}</option></select>
+              <label>{{ t('key') }}</label>
+              <select v-model="verifyKey" class="ipt"><option v-for="k in tokens" :key="k.id" :value="String(k.id)">{{ k.name || t('unnamed') }}</option></select>
             </div>
             <div class="srow">
-              <label>作用范围</label>
+              <label>{{ t('scope') }}</label>
               <select v-model="verifyKind" class="ipt" @change="onVerifyKindChange">
-                <option value="org">本组织</option>
-                <option value="repo">指定仓库</option>
+                <option value="org">{{ t('this_org') }}</option>
+                <option value="repo">{{ t('specified_repo') }}</option>
               </select>
-              <input v-if="verifyKind === 'repo'" v-model.trim="verifyRepo" class="ipt" list="keyVerifyRepoList" placeholder="仓库名" />
+              <input v-if="verifyKind === 'repo'" v-model.trim="verifyRepo" class="ipt" list="keyVerifyRepoList" :placeholder="t('repo_name')" />
             </div>
             <div class="srow">
-              <label>权限点</label>
+              <label>{{ t('permission_point') }}</label>
               <select v-model="verifyCap" class="ipt">
-                <option v-for="c in keyVerifyCaps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}（{{ c.code }}）</option>
+                <option v-for="c in keyVerifyCaps" :key="c.code" :value="c.code">{{ capName(c) }}（{{ c.code }}）</option>
               </select>
             </div>
             <div class="perm-actions">
-              <button class="bt bt-p" @click="verify">验证</button>
+              <button class="bt bt-p" @click="verify">{{ t('verify') }}</button>
             </div>
             <div v-if="verifyResult" class="perm-result">{{ verifyResult }}</div>
             <datalist id="keyVerifyRepoList"><option v-for="r in repos" :key="r" :value="r" /></datalist>
@@ -308,6 +308,12 @@ import {
 const props = defineProps({ initialTab: { type: String, default: 'org' } })
 const G = globalThis
 const API = G.API
+function t(key, params) { return G.I18N.t('permissions.' + key, params) || key }
+function isEn() { return G.I18N.getLang && G.I18N.getLang() === 'en' }
+function capName(c) { return isEn() ? (c.name_en || c.code) : (c.name_zh || c.code) }
+function roleLabel(r) { return isEn() ? (r.name_en || r.code) : (r.name_zh || r.code) }
+function reasonText(r) { return isEn() ? (r.reason || r.reason_zh || '') : (r.reason_zh || r.reason || '') }
+function roleDomainLabel(domain) { return domain === 'org' ? t('role_domain_org') : domain === 'repo' ? t('role_domain_repo') : t('role_domain_mixed') }
 
 const tab = ref(props.initialTab === 'personal' ? 'personal' : 'org')
 const orgs = ref([])
@@ -360,7 +366,7 @@ const verifyResult = ref('')
 const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) || {})
 const canChangeRole = computed(() => currentOrg.value.role === 'owner')
 const isPersonal = computed(() => !!currentOrg.value.is_personal)
-const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
+const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? t('personal_space_suffix') : ''))
 function orgNameOf(orgId) {
   const org = orgs.value.find((o) => String(o.id) === String(orgId))
   return (org && (org.name || org.slug)) || String(orgId || '')
@@ -371,11 +377,11 @@ function scopeLabel(scope) {
     const left = s.split('/repo:')[0]
     const repo = s.split('/repo:')[1]
     const orgId = left.startsWith('org:') ? left.slice(4) : ''
-    return '仓库：' + repo + ' · ' + orgNameOf(orgId)
+    return t('scope_repo_label', { repo: repo, org: orgNameOf(orgId) })
   }
-  if (s.startsWith('org:')) return '组织：' + orgNameOf(s.slice(4))
-  if (s === 'platform') return '平台级'
-  return s || '未知范围'
+  if (s.startsWith('org:')) return t('scope_org_label', { org: orgNameOf(s.slice(4)) })
+  if (s === 'platform') return t('scope_platform')
+  return s || t('unknown_scope')
 }
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const grantRoles = computed(() => roles.value.filter((r) => {
@@ -402,7 +408,7 @@ function grouped(list) {
   const out = []
   const by = new Map()
   for (const c of list) {
-    const name = c.category || c.resource || '其他'
+    const name = c.category || c.resource || t('other')
     if (!by.has(name)) { by.set(name, []); out.push({ name, items: by.get(name) }) }
     by.get(name).push(c)
   }
@@ -419,9 +425,9 @@ function scopeRepo(scope) {
 }
 const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
 function roleName(role) {
-  if (role === 'owner') return '组织所有者'
-  if (role === 'admin') return '组织管理员'
-  if (role === 'member') return '组织成员'
+  if (role === 'owner') return t('org_owner')
+  if (role === 'admin') return t('org_admin')
+  if (role === 'member') return t('org_member')
   return role || ''
 }
 const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
@@ -465,9 +471,9 @@ function goBack() {
 function _apiErrorText(e) {
   const detail = e && e.detail
   if (detail && typeof detail === 'object') {
-    return String(detail.message || detail.error_code || '') || '请求失败'
+    return String(detail.message || detail.error_code || '') || t('request_failed')
   }
-  return String((e && (e.error_code || e.message)) || detail || '请求失败')
+  return String((e && (e.error_code || e.message)) || detail || t('request_failed'))
 }
 async function call(method, url, body) {
   try {
@@ -567,18 +573,18 @@ async function previewRole() {
 async function saveRole() {
   const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
   await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: picked.value })
-  G.app.showToast('角色已保存：' + roleCode.value)
+  G.app.showToast(t('role_saved', { code: roleCode.value }))
   picked.value = []
   previewRoleResult.value = null
   await loadOrg()
 }
 async function removeRole(code) {
-  if (!window.confirm('删除角色 ' + code + '？')) return
+  if (!window.confirm(t('confirm_delete_role', { code: code }))) return
   let failed = ''
   try {
     await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
   } catch (e) {
-    failed = e && (e.error_code || e.message) || '删除失败'
+    failed = e && (e.error_code || e.message) || t('delete_failed')
   }
   await loadOrg()
   if (failed) error.value = failed
@@ -636,19 +642,19 @@ async function grantSelected() {
   }
   if (ok) {
     G.app.showToast(allRepos
-      ? `授权成功：${grantRoleCode.value} → ${ok} 个仓库`
-      : `授权成功：${grantRoleCode.value} → ${scopes[0]}`)
+      ? t('grant_success_repo', { code: grantRoleCode.value, n: ok })
+      : t('grant_success_scope', { code: grantRoleCode.value, scope: scopes[0] }))
   }
-  if (failed.length) G.app.showToast('部分仓库授权失败：' + failed.join(', '))
+  if (failed.length) G.app.showToast(t('grant_partial', { failed: failed.join(', ') }))
   previewResult.value = null
   await loadOrg()
 }
 async function changeMemberRole(m) {
   const next = m.role === 'admin' ? 'member' : 'admin'
-  const label = next === 'admin' ? '管理员' : '成员'
-  if (!window.confirm(`把 ${m.username || m.user_id} 设为组织${label}？`)) return
+  const label = next === 'admin' ? t('admin_role') : t('member_role')
+  if (!window.confirm(t('confirm_set_role', { name: m.username || m.user_id, label: label }))) return
   await call('PATCH', '/orgs/' + encodeURIComponent(orgId.value) + '/members/' + encodeURIComponent(m.user_id), { role: next })
-  G.app.showToast('成员角色已更新为' + label)
+  G.app.showToast(t('role_updated', { label: label }))
   await loadOrg()
 }
 async function removeMemberGrants(uid) {
@@ -691,8 +697,8 @@ async function verifyOrg() {
   const r = await effectiveCall('/authz/effective?subject=' + encodeURIComponent('grape:' + member)
     + '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope))
   if (member !== orgVerifyMember.value || cap !== orgVerifyCap.value) return
-  orgVerifyResult.value = cap + ': ' + (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
-    + (r.matched ? ' · 命中：' + r.matched : '')
+  orgVerifyResult.value = cap + ': ' + (r.allow ? t('allow') : t('deny')) + ' · ' + reasonText(r)
+    + (r.matched ? ' · ' + t('matched', { matched: r.matched }) : '')
 }
 async function revoke(uid, code, scope) {
   await call('POST', '/authz/bindings', {
@@ -747,7 +753,7 @@ function keyRowScope(row) {
 }
 function keyRowLabel(row) {
   if (row.kind === 'repo' && row.repo === '__all__') {
-    return '仓库级 · 全部仓库 · ' + orgNameOf(row.org_id)
+    return t('repo_all_label', { org: orgNameOf(row.org_id) })
   }
   return scopeLabel(keyRowScope(row))
 }
@@ -773,11 +779,11 @@ function selectAllKeyRow(row) {
 }
 async function saveKeyRow(row) {
   if (!keyId.value || !row.org_id) return
-  if (row.kind === 'repo' && !row.repo) return G.app.showToast('请选择仓库')
+  if (row.kind === 'repo' && !row.repo) return G.app.showToast(t('select_repo_first'))
   let repos = [row.repo]
   if (row.kind === 'repo' && row.repo === '__all__') {
     repos = keyOrgRepos.value[row.org_id] || []
-    if (!repos.length) return G.app.showToast('该空间没有可授权的仓库')
+    if (!repos.length) return G.app.showToast(t('no_repo_grantable'))
   }
   const scopes = row.kind === 'repo'
     ? repos.map((repo) => `org:${row.org_id}/repo:${repo}`)
@@ -787,7 +793,7 @@ async function saveKeyRow(row) {
       org_id: row.org_id, scope, capabilities: row.capabilities || [],
     })
   }
-  G.app.showToast('授权已保存：' + keyRowLabel(row))
+  G.app.showToast(t('grant_saved', { label: keyRowLabel(row) }))
   await loadKeySelection()
   await loadKeyScopes(tokens.value)
 }
@@ -834,7 +840,7 @@ async function verify() {
     + '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope)
     + '&credential_kind=key')
   if (key !== verifyKey.value || cap !== verifyCap.value) return
-  verifyResult.value = cap + ': ' + (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
+  verifyResult.value = cap + ': ' + (r.allow ? t('allow') : t('deny')) + ' · ' + reasonText(r)
 }
 watch([orgVerifyMember, orgVerifyCap, orgVerifyKind, orgVerifyRepo], () => {
   orgVerifyResult.value = ''
@@ -845,7 +851,7 @@ watch([verifyKey, verifyCap, verifyKind, verifyRepo], () => {
 async function refreshAccess() {
   error.value = ''
   await loadAccess()
-  if (!canRead.value) { error.value = '你没有访问该组织权限的权限'; return }
+  if (!canRead.value) { error.value = t('no_access'); return }
   await loadOrg()
 }
 onMounted(async () => {
@@ -853,7 +859,7 @@ onMounted(async () => {
     preselectKey.value = localStorage.getItem('permission_preselect_key') || ''
     preselectMember.value = localStorage.getItem('permission_preselect_member') || ''
     const el = document.getElementById('pageTitle')
-    if (el) el.textContent = '权限设置'
+    if (el) el.textContent = t('title')
     const r = await call('GET', '/orgs')
     orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
     const next = orgs.value.some((o) => o.id === orgId.value)

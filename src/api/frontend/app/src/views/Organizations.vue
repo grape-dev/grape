@@ -377,7 +377,7 @@
               size="sm"
               @click="openMemberPermissions(m.user_id)"
             >
-              权限
+              {{ t('detail.member_permissions') }}
             </AGButton>
             <AGButton
               v-if="detail && detail.role === 'owner' && !detail.is_personal && m.role !== 'owner'"

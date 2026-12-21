@@ -384,6 +384,7 @@
                 <select v-model="newKeyValidity" class="ac__validity" :aria-label="t('validity_label')">
                   <option value="today">{{ t('validity_today') }}</option>
                   <option value="30">{{ t('validity_30') }}</option>
+                  <option value="80">{{ t('validity_80') }}</option>
                   <option value="90">{{ t('validity_90') }}</option>
                   <option value="180">{{ t('validity_180') }}</option>
                   <option value="365">{{ t('validity_365') }}</option>
@@ -601,6 +602,7 @@ const DEFAULTS = {
   validity_label: '有效期',
   validity_today: '当天',
   validity_30: '30 天',
+  validity_80: '80 天',
   validity_90: '90 天',
   validity_180: '180 天',
   validity_365: '365 天',
@@ -2118,7 +2120,7 @@ function selectLang(l) {
 
 // ── apikeys ──
 const apiKeys = ref([])
-const newKeyValidity = ref('today')
+const newKeyValidity = ref('80')
 const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
 function apiKeyValidUntil() {
   const value = newKeyValidity.value
