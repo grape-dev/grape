@@ -19,7 +19,13 @@
 
 ### 切片 2：文档口径
 - `help/api/02-repos.md`（权威）+ `docs/openapi/02-repos.md`：project-info 出参补 `degraded_reason` 枚举说明。
-- 技能侧 grape-cli-reference.md 属 grape-skills 独立仓（本仓 .gitignore 排除），评论中说明移交 #2143 一并处理。
+- 技能侧 grape-cli-reference.md 属 grape-skills 独立仓；本仓 `.grape/skills/**/grape-cli-reference.md` 为技能包快照，不在本单修改范围，字段说明移交 #2143 在 grape-skills 仓一并补齐。
+
+## QA 复审修正（2026-12-21）
+- `_fetch_branches` 翻页取全分支（返回 None 表示探测失败/列表不完整，不判空仓）；`_is_empty_repo` 移除死守卫。
+- 分析阶段整体纳入异常归类：`_codegraph_explore` / `_codegraph_files` / `_scan_markdown` 及文档段处理均归 `analysis_error`；lock lost 抽为 `_abort_lock_lost` + `_LockLost`。
+- `should_refresh` 复用 `_fetch_latest_commit`；worktree/unindexed 的 note 文案恢复基线原文，codegraph 缺失 + 文档型仓库的 note 以 `codegraph unavailable` 开头。
+- commit 补 DCO `Signed-off-by`。
 
 ## 验收核对
 - [x] 空仓 → degraded=true + degraded_reason=no_source，note 首句「仓库为空」，无 "analysis worktree prepare failed"

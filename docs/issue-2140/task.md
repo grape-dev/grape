@@ -6,5 +6,6 @@
 - [x] 适配 `tests/runtime/test_project_info_builder.py` 分支探测失败语义
 - [x] 更新 `help/api/02-repos.md` + `docs/openapi/02-repos.md` 字段说明
 - [x] 运行 project-info 相关测试回归
-- [ ] 推送分支并创建 PR（base=`dev-liufei`）
-- [ ] Issue 评论告知 + A2A 通知 QA
+- [x] 推送分支并创建 PR（base=`dev-liufei`）
+- [x] Issue 评论告知 + A2A 通知 QA
+- [x] 按 QA 复审修正并重签 DCO 后重新推送
