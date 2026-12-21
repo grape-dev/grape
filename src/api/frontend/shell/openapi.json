@@ -1255,6 +1255,80 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-role": {
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get the current user's VCS role in a repository",
+        "description": "Queries the provider with the current user's own credential. Returns canonical role plus explicit known/none/unknown state; never uses the bot token.",
+        "operationId": "repos_vcs_role",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台；空则按 managed_repos 解析",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台；空则按 managed_repos 解析"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/repos/{owner}/{repo}/host-failure": {
       "get": {
         "tags": [
@@ -10062,7 +10136,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -10112,7 +10186,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/api-keys/{key_id}": {
@@ -10165,7 +10239,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/notifications": {
@@ -11403,7 +11477,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -24304,7 +24378,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/admin/machine-health": {
@@ -24336,7 +24410,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/admin/machine-health/{runtime_id}": {
@@ -24421,7 +24495,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/runtimes/{runtime_id}/tags": {
@@ -29730,6 +29804,69 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/transfer-owner": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Transfer organization ownership",
+        "description": "唯一 owner 的转移入口：目标必须是 active 成员；原 owner 降为 admin。",
+        "operationId": "orgs_transfer_owner",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferOwnerBody"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -36253,6 +36390,13 @@
             "type": "string",
             "title": "Role",
             "default": "member"
+          },
+          "additional_roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Additional Roles"
           }
         },
         "type": "object",
@@ -36746,7 +36890,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36761,7 +36904,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36776,7 +36918,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36796,7 +36937,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36841,7 +36981,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36892,7 +37031,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36907,7 +37045,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36968,7 +37105,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -37050,7 +37186,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -37065,7 +37200,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -37787,6 +37921,11 @@
           "name": {
             "type": "string",
             "title": "Name",
+            "default": ""
+          },
+          "valid_until": {
+            "type": "string",
+            "title": "Valid Until",
             "default": ""
           }
         },
@@ -39405,6 +39544,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           }
         },
         "type": "object",
@@ -39715,6 +39920,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           },
           "engine_uids": {
             "items": {
@@ -42723,6 +42994,19 @@
         "title": "TransferBindBody",
         "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
       },
+      "TransferOwnerBody": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id"
+        ],
+        "title": "TransferOwnerBody"
+      },
       "TransferRepoBody": {
         "properties": {
           "target_org_id": {
@@ -44326,6 +44610,7 @@
       "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
       "/api/orgs/{org_id}/provision/upgrade",
+      "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
       "/api/plugins/install-requests",
       "/api/plugins/{name}/status",
@@ -44336,6 +44621,7 @@
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/repos/{owner}/{repo}/vcs-role",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
@@ -44539,7 +44825,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 468,
+  "x-endpoint-count": 470,
   "x-groups": [
     "a2a",
     "agents",
@@ -44580,6 +44866,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "afee09cd3b",
-  "x-generated-at": "2026-12-21T06:17:55.889843+00:00"
+  "x-source-commit": "ffcff71d44",
+  "x-generated-at": "2026-12-21T09:15:36.848416+00:00"
 }
