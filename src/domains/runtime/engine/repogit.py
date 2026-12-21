@@ -2251,7 +2251,7 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
 
 
 def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
-                          repo_key: str = "") -> tuple:
+                          repo_key: str = "", fetch: bool = True) -> tuple:
     """Issue #5286：刷新基线 ref（`origin/<expected>` 与本地 `<expected>`）。
 
     只刷新 ref，**不移动 HEAD、不做 ff/checkout**：inspector（qa/sre）工作区 HEAD 对齐
@@ -2263,12 +2263,15 @@ def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
     """
     if not expected:
         return "", False
-    fetch = _run_git_retry(["-C", issue_dir, "fetch", "origin", expected],
-                           token=token, timeout=120, repo_key=repo_key)
-    if fetch is None or fetch.returncode != 0:
-        log.warning(f"workspace.baseline_ref_fetch_failed path={issue_dir} "
-                    f"baseline={expected} (keep existing refs)")
-        return "", False
+    # Issue #7651：调用方在 `_repo_lock` 内传 fetch=False——网络刷新已在锁外完成，
+    # 锁内只基于已刷新的 origin ref 做本地 ref 写（不移动 HEAD）。
+    if fetch:
+        _f = _run_git_retry(["-C", issue_dir, "fetch", "origin", expected],
+                            token=token, timeout=120, repo_key=repo_key)
+        if _f is None or _f.returncode != 0:
+            log.warning(f"workspace.baseline_ref_fetch_failed path={issue_dir} "
+                        f"baseline={expected} (keep existing refs)")
+            return "", False
     tip = _run_git(["-C", issue_dir, "rev-parse", "--verify", "--quiet",
                     f"origin/{expected}"], token=token)
     origin_sha = (tip.stdout or "").strip() if tip is not None and tip.returncode == 0 else ""
@@ -2377,8 +2380,11 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     # B2 数值来源（架构守护整改 2026-11-28）：fetch timeout=120/retries=2/
     # base_delay=0.5 继承本文件既有镜像拉取口径（_BRANCH_MIRROR_FETCH_TIMEOUT
     # 同族的慢镜像预算），非本批新策略值；保留原值不改行为。
-    _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
-                   repo_key=repo_key)
+    # Issue #7651：调用方已在 `_repo_lock` 之外预刷新 origin/<expected> 时跳过网络 fetch，
+    # 锁内只做本地 rev-list/ff 判定（baseline_refreshed 复用为「ref 已刷新」标志）。
+    if not baseline_refreshed:
+        _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
+                       repo_key=repo_key)
     tip_info = _baseline_tip_info(issue_dir, expected, token)
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
@@ -9218,7 +9224,7 @@ def _align_author_pr_delivery(issue_dir: str, base: str, issue_num,
 
 
 def _branch_vs_baseline(base: str, branch: str, base_branch: str,
-                        token: str = "", repo_key: str = "") -> dict:
+                        token: str = "", repo_key: str = "", fetch: bool = True) -> dict:
     """本地分支相对 origin/<base> 的分叉状态（复用判据用）。
 
     sre/qa 这类「检测-发布」环节不应继承 coding 未合并的本地提交：一旦本地
@@ -9233,8 +9239,11 @@ def _branch_vs_baseline(base: str, branch: str, base_branch: str,
     st = {"exists": False, "ahead": -1, "behind": -1, "pushed": False}
     if not base or not branch or not base_branch:
         return st
-    _run_git(["-C", base, "fetch", "origin", base_branch], token=token, timeout=30,
-             repo_key=repo_key)
+    # Issue #7651：调用方在 `_repo_lock` 内应传 fetch=False——网络刷新已在锁外完成；
+    # 本函数只读已刷新的 refs，避免持 repo 锁做 fetch。
+    if fetch:
+        _run_git(["-C", base, "fetch", "origin", base_branch], token=token, timeout=30,
+                 repo_key=repo_key)
     r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
                   f"refs/heads/{branch}"], token=token)
     st["exists"] = r is not None and r.returncode == 0
@@ -10728,6 +10737,15 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             _pr_head_available = False
             _pr_head_reason = (_ph_avail.get("reason")
                                or _pr_head_reason or "pr_head_unreachable")
+    # Issue #7651：基线 ref 的网络刷新在 `_repo_lock` 之外完成一次；锁内各消费点
+    # 只读已刷新的 refs（fetch=False），避免持 repo 锁做 fetch。
+    _base_prefetched = False
+    try:
+        _pf = _run_git(["-C", base, "fetch", "origin", base_branch], token=token,
+                       timeout=30, repo_key=repo_key)
+        _base_prefetched = _pf is not None and _pf.returncode == 0
+    except Exception as _pfe:  # noqa: BLE001 - 预刷新失败沿用已有 refs
+        log.warning(f"repogit baseline prefetch failed {repo_key} base={base_branch}: {_pfe}")
     with _repo_lock(base):
         try:
             # 复核：锁外 fetch 后有并发建树/清理可能使 PR head 对象不再可用
@@ -10855,7 +10873,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     # 禁止按基线的 ahead/behind 判 diverged（否则会把 PR head 内容
                     # rebase 回基线）。
                     if not _pr_head_mode:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                         if (_st["ahead"] > 0 and _st["behind"] > 0
                                 and not is_inspector_agent(agent_type)
                                 and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
@@ -10968,7 +10986,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                         # tip 存 refs/grape-preserved/ 再把分支对齐基线，用干净树建树；
                         # 作者类 coding 且提交未推 → #4410 起改为「建树后先 preserve 再
                         # rebase 对齐」（见下方 _align_diverged 段），不再按设计阻断。
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                         if _st["ahead"] > 0 and _st["behind"] > 0:
                             if not is_inspector_agent(agent_type) and (
                                     agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
@@ -10977,7 +10995,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 if _pres_ref and _reset_branch_to_baseline(
                                         base, branch, base_branch, issue_num,
                                         token=token, agent_type=agent_type):
-                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                                 if _st["behind"] == 0:
                                     _metric_bump("reuse_branch_aligned")
                                 log.warning(
@@ -11438,7 +11456,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 # `_bs_refreshed` 仅表示 fetch 成功（succeeded）；失败不抑制闸门内重试。
                 if is_inspector_agent(agent_type):
                     _bs_origin, _bs_local = _refresh_baseline_ref(
-                        issue_dir, base_branch, token=token, repo_key=repo_key)
+                        issue_dir, base_branch, token=token, repo_key=repo_key,
+                        fetch=False)
                     _bs_refreshed = bool(_bs_origin)
                     log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
                              f"agent={agent_type} baseline={base_branch} "
@@ -11559,7 +11578,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                          expected_branch=branch,
                                          pre_align_failed=_align_failed,
                                          skip_for_author_pr=_author_pr,
-                                         baseline_refreshed=_bs_refreshed,
+                                         baseline_refreshed=(_bs_refreshed or _base_prefetched),
                                          baseline_source=_baseline_source,
                                          task_id=task_id, event_seq=event_seq)
             # Issue #5221：工位准备阶段校验场景绑定仓库 vs origin；不一致输出显式

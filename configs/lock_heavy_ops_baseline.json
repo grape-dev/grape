@@ -1,0 +1,4 @@
+{
+  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_self_heal_diverged_branch": 1,
+  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::align_diverged_worktree": 1
+}
