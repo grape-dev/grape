@@ -2149,9 +2149,13 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         # 孤儿行：用组织载体仓记录（organization.org_repo_key）补一次「已记录归属」判定。
         # 这保住 org_provision 的归属回收→重托管路径（目标组织在组织行里登记了本仓），
         # 同时不会把「任意组织管理员」放进来。
+        # 复审 CS3-02：反查异常 ≠ 确认无归属。异常一律 fail-closed（不进第三档），
+        # 否则 DB 抖动/锁超时会把「已登记归属」读成「无归属」，让 VCS 探测顶替掉组织边界。
+        _lookup_failed = False
         try:
             cands.extend(get_org_ids_by_repo_key(repo_key))
-        except Exception as _e:  # noqa: BLE001 - 反查失败按无归属证据处理
+        except Exception as _e:  # noqa: BLE001 - 反查失败按「归属未知」处理
+            _lookup_failed = True
             log.warning(f"org admin override: org_repo_key lookup failed ({repo_key}): {_e}")
         for _oid in dict.fromkeys(c for c in cands if c):
             if get_member_role(uid, _oid) in ("owner", "admin"):
@@ -2160,7 +2164,9 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
         # ①②**已登记归属**但调用者不是该组织 owner/admin → 直接 403，不退回上游探测。
         # （#7661 验收第 4 条：有登记归属的仓走原判定、不触发 VCS 探测。否则「org_id=某组织 +
         # 调用者是该仓 VCS maintainer」会绕过组织边界放行，与「跨组织不放宽」相反。）
-        if cands:
+        # CS3-02：反查失败同样按「归属存在但不可判定」处理 —— 不知道有没有归属时，
+        # 上游角色不能顶替组织边界（fail-closed）。
+        if cands or _lookup_failed:
             return False
         if not allow_vcs_tier or not _vcs_tier_enabled():
             return False
@@ -3902,8 +3908,12 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                 "host_user": _repair_login})
     except HTTPException:
         raise
-    except Exception as _re:  # noqa: BLE001 - 归属反查失败按原行为放行（不新增硬失败）
+    except Exception as _re:  # noqa: BLE001 - 归属反查失败按「不可判定」拒绝（CS3-02 fail-closed）
         log.warning(f"repair_host: ownership gate lookup failed ({repo_key}): {_re}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+            "message": "暂时无法确认该仓库的托管归属，请稍后重试修复",
+            "retryable": True})
 
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]

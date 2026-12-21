@@ -236,3 +236,50 @@ def test_vcs_tier_default_on(monkeypatch):
     monkeypatch.delenv("GRAPE_REPO_TAKEOVER_VCS_TIER", raising=False)
     assert R._repo_takeover_override(USER, REPO_KEY) is True
     assert calls["perm"] == 1
+
+
+def test_repair_host_allows_vcs_maintainer(monkeypatch):
+    """设置页一键修复在 rebuild/rehost 403 后降级到 /repair-host：
+    该仓 VCS maintainer 必须能通过归属闸门（不抛 REPO_HOSTED_BY_OTHER）。"""
+    from fastapi import HTTPException
+    import src.domains.mgmt.user.db as mdb
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
+                        lambda full_name, provider="": (f"gitcode:{full_name}", []))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
+    monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
+    monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row",
+                        lambda rk: {"host_user_id": "999", "host_login": "other-user"})
+    monkeypatch.setattr(R, "_repo_takeover_override", lambda *a, **k: True)
+    # 过了归属闸门后必然进入上游流程：让后续首个依赖直接抛，证明闸门已放行。
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
+        lambda p: (_ for _ in ()).throw(RuntimeError("reached-upstream")))
+
+    with pytest.raises(RuntimeError) as ei:
+        R.repair_host("o", "r", provider="gitcode", user=USER)
+    assert "reached-upstream" in str(ei.value)
+
+
+def test_repair_host_fails_closed_when_ownership_lookup_errors(monkeypatch):
+    """CS3-02：归属反查异常不能 fail-open —— 返回 503 而不是放行。"""
+    from fastapi import HTTPException
+    import src.domains.mgmt.user.db as mdb
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
+                        lambda full_name, provider="": (f"gitcode:{full_name}", []))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
+    monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
+    monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mdb, "get_managed_repo_owner_row",
+                        lambda rk: (_ for _ in ()).throw(RuntimeError("db locked")))
+
+    with pytest.raises(HTTPException) as ei:
+        R.repair_host("o", "r", provider="gitcode", user=USER)
+    assert ei.value.status_code == 503
+    assert ei.value.detail["error_code"] == "REPO_OWNERSHIP_CHECK_UNAVAILABLE"

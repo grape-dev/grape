@@ -307,12 +307,21 @@ def _audit_reconcile_outcome(action: str, rk: str, provider: str = "",
 
 def _apply_reconcile_missing(rk: str, owner: str, repo: str, provider: str,
                              reason: str) -> None:
-    """确认无：只清 hook id，密钥保留为可恢复副本（CS1-01 拆出的落库/审计分支）。"""
-    from src.domains.mgmt.user.db import add_managed_repo, set_host_status
+    """确认无：只清 hook id，密钥保留为可恢复副本（CS1-01 拆出的落库/审计分支）。
 
-    add_managed_repo(rk, owner, repo, webhook_id=0,
-                     dev_scene=None, bot_username=None)
-    set_host_status(
+    CS5-16：对账只改**已注册**的托管行。未注册仓本来就没有 hook 记录可清，
+    ``add_managed_repo`` 会给它 INSERT 一行主表记录，把 ``managed_repo_exists``
+    从 False 变成 True —— 短路 Issue #671 未注册仓自愈、绕过 bind bot-token 的
+    404 守卫。未注册仓的诊断只走 ``upsert_host_status``（失败台账表）。
+    """
+    from src.domains.mgmt.user.db import (
+        add_managed_repo, managed_repo_exists, upsert_host_status,
+    )
+
+    if managed_repo_exists(rk):
+        add_managed_repo(rk, owner, repo, webhook_id=0,
+                         dev_scene=None, bot_username=None)
+    upsert_host_status(
         rk, "webhook_missing", "webhook_reconcile_missing",
         "上游确认无匹配 webhook，已清除本地 hook id（webhook_secret 保留为可恢复副本）"
         f"{_reconcile_reason(reason)}")
@@ -339,15 +348,24 @@ def _restore_reconcile_secret(cfg: dict, rk: str, token: str, owner: str, repo: 
 
 def _apply_reconcile_hit(rk: str, owner: str, repo: str, provider: str, hook_id: int,
                          reason: str, secret_restored: str) -> None:
-    """命中：写回 hook id 落 ``webhook_pending``（复用待确认），凭据不丢。"""
-    from src.domains.mgmt.user.db import add_managed_repo, set_host_status
+    """命中：写回 hook id 落 ``webhook_pending``（复用待确认），凭据不丢。
 
-    # Issue #7632：三列一起走保留哨兵——对账复用不得把 dev_scene /
-    # bot_username 顺手清空（与失败兜底同一约束）。
-    add_managed_repo(rk, owner, repo, webhook_id=hook_id,
-                     webhook_secret=secret_restored,
-                     dev_scene=None, bot_username=None)
-    set_host_status(
+    CS5-16：与 ``_apply_reconcile_missing`` 同一约束——未注册仓不写主表
+    （``add_managed_repo`` 的 INSERT 会把 ``managed_repo_exists`` 从 False 变 True，
+    短路 #671 自愈与 bind bot-token 的 404 守卫）。命中结论只进失败台账与审计。
+    """
+    from src.domains.mgmt.user.db import (
+        add_managed_repo, managed_repo_exists, upsert_host_status,
+    )
+
+    _registered = managed_repo_exists(rk)
+    if _registered:
+        # Issue #7632：三列一起走保留哨兵——对账复用不得把 dev_scene /
+        # bot_username 顺手清空（与失败兜底同一约束）。
+        add_managed_repo(rk, owner, repo, webhook_id=hook_id,
+                         webhook_secret=secret_restored,
+                         dev_scene=None, bot_username=None)
+    upsert_host_status(
         rk, PENDING_STATUS, "webhook_reconcile",
         f"上游 webhook 仍存在（id={hook_id}），已复用本地记录"
         f"{'，已从上游回读验签密钥' if secret_restored else ''}"
@@ -355,6 +373,7 @@ def _apply_reconcile_hit(rk: str, owner: str, repo: str, provider: str, hook_id:
     _audit_webhook_event("webhook.failure_reconcile", {
         "repo_key": rk, "provider": provider, "action": "reused",
         "webhook_id": hook_id, "secret_restored": bool(secret_restored),
+        "registered": _registered,
     })
 
 

@@ -177,3 +177,23 @@ class TestSecondRoundRequiredFixes:
 
         assert out["action"] == wa.PENDING_STATUS
         assert out["repo_key"] == "gitcode:o/r"
+
+
+def test_cs5_16_reconcile_never_registers_unmanaged_repo():
+    """CS5-16：失败对账不得给未注册仓 INSERT managed_repos 行——那会让
+    managed_repo_exists 由 False 变 True，短路 #671 未注册仓自愈与 bind 的 404 守卫。"""
+    from src.domains.mgmt.user import webhook_alignment as wa
+    from src.domains.mgmt.user.db import managed_repo_exists
+
+    _rk = "gitcode:probe-owner/probe-unregistered-7632"
+    if managed_repo_exists(_rk):
+        import pytest as _p
+        _p.skip("probe repo already registered in this test db")
+
+    wa._apply_reconcile_missing(_rk, "probe-owner", "probe-unregistered-7632",
+                                "gitcode", "probe-missing")
+    assert managed_repo_exists(_rk) is False, "对账 missing 把未注册仓写成了已托管"
+
+    wa._apply_reconcile_hit(_rk, "probe-owner", "probe-unregistered-7632",
+                            "gitcode", 4242, "probe-hit", "")
+    assert managed_repo_exists(_rk) is False, "对账 reused 把未注册仓写成了已托管"

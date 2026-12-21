@@ -129,6 +129,7 @@
     "admin_required": "需管理员授权：平台账号不是该仓库管理员，请用仓库管理员的账号重新托管",
     "err_repo_admin_required": "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管后再试",
     "err_hosted_by_other": "该仓库已由其他账号托管，需仓库管理员（maintainer 及以上）或所属组织管理员操作",
+    "err_ownership_unavailable": "暂时无法确认该仓库的托管归属，请稍后重试",
     "err_secret_not_applicable": "该平台的验签密钥由推送凭据承担，请先绑定推送凭据或重新托管",
     "err_url_not_configured": "服务地址尚未配置，暂时无法重建 webhook，请联系管理员",
     "err_credential_incomplete": "该仓库托管凭据不完整，请先补齐后再试",
