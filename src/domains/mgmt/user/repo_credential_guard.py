@@ -74,15 +74,16 @@ def repo_credential_incomplete(repo_key: str,
 
 
 def _is_platform_admin(user) -> bool:
+    """平台管理员判定（Issue #7632 A9：只认真管理员身份，不认「通道身份」）。
+
+    ``is_worker_or_api_key``（tk_ 会话令牌 / api_key）是服务凭据，任何持钥者都能自称；
+    拿它当管理员会让人用一把自己的 key 换到「凭据不完整仍可写仓」的豁免。
+    """
     if not isinstance(user, dict):
         return False
-    if str(user.get("role") or "") == "admin":
+    if bool(user.get("is_platform_admin")):
         return True
-    try:
-        from src.api.deps import is_worker_or_api_key
-        return bool(is_worker_or_api_key(user))
-    except Exception:  # noqa: BLE001
-        return False
+    return str(user.get("role") or "") == "admin"
 
 
 def require_repo_credentials_complete(repo_key: str, action_label: str = "",

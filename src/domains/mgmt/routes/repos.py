@@ -4513,8 +4513,12 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
     from src.api.deps import check_repo_access
     from src.domains.mgmt.user.db import get_host_user_id, get_host_vcs_username
     check_repo_access(user, repo_key)
-    _is_admin = (user.get("role") == "admin"
-                 or is_worker_or_api_key(user))
+    # Issue #7632 A9：只有真平台管理员（admin 令牌 / is_platform_admin）能越过归属。
+    # ``is_worker_or_api_key`` 不再是管理员身份——tk_ 会话令牌与 api_key 是**服务凭据**，
+    # 任何持有者都能自称，拿它免检等于「任意 API Key 可给他人托管的仓换长期凭据」。
+    # 与 ``_host_owner_conflict`` 的同口径修正保持一致：通道身份不等于权限身份。
+    _is_admin = (str(user.get("role") or "") == "admin"
+                 or bool(user.get("is_platform_admin")))
     if not _is_admin:
         # D105 后 host_user_id 是 UUID TEXT 域，按 ''/'0' 判未配置（勿用 > 0）。
         _host_uid = str(get_host_user_id(repo_key) or "")

@@ -159,3 +159,36 @@ def test_repair_host_rejects_plain_member_takeover(monkeypatch):
         R.repair_host("o", "r", provider="gitcode", user=USER)
     assert ei.value.status_code == 403
     assert ei.value.detail["error_code"] == "REPO_HOSTED_BY_OTHER"
+
+
+def test_api_key_channel_is_not_platform_admin(monkeypatch):
+    """tk_ 会话令牌 / api_key 不是管理员身份：拿它给他人托管的仓写 bot token 必须 403
+    （旧口径把通道身份当管理员，等于任意 API Key 可换长期凭据）。"""
+    from fastapi import HTTPException
+    import src.domains.mgmt.user.db as mdb
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.is_worker_or_api_key", lambda u: True)
+    monkeypatch.setattr(mdb, "get_host_user_id", lambda rk: "999")
+    monkeypatch.setattr(mdb, "get_host_vcs_username", lambda rk: "other-user")
+    monkeypatch.setattr(R, "_repo_takeover_override", lambda *a, **k: False)
+
+    _tk_user = {"id": "1", "username": "agent-a", "auth_type": "tk"}
+    with pytest.raises(HTTPException) as ei:
+        R._require_repo_bot_token_owner(_tk_user, "gitcode:o/r", "配置")
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "NOT_REPO_OWNER"
+
+
+def test_platform_admin_flag_still_bypasses(monkeypatch):
+    """真平台管理员（is_platform_admin）仍可越过归属，口径不能被误伤。"""
+    import src.domains.mgmt.user.db as mdb
+    from src.domains.mgmt.routes import repos as R
+
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(mdb, "get_host_user_id", lambda rk: "999")
+    monkeypatch.setattr(R, "_repo_takeover_override",
+                        lambda *a, **k: pytest.fail("admin 不应触发归属探测"))
+    assert R._require_repo_bot_token_owner(
+        {"id": "1", "is_platform_admin": True}, "gitcode:o/r", "配置") is None

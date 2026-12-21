@@ -128,6 +128,7 @@
     "missing_push_credential": "Push credential missing",
     "admin_required": "Repository administrator authorization required: the platform account is not an admin of this repository. Re-host with a repository administrator account.",
     "err_repo_admin_required": "The platform account is not an administrator of this repository; re-host it with a repository administrator account.",
+    "err_hosted_by_other": "This repository is hosted by another account; a repository maintainer (or above) or an organization administrator must perform the action.",
     "err_secret_not_applicable": "This platform signs webhooks with the push credential; bind the push credential or re-host first.",
     "err_url_not_configured": "The service URL is not configured, so the webhook cannot be rebuilt yet. Contact an administrator.",
     "err_credential_incomplete": "This repository's hosting credentials are incomplete; fill them in and try again.",
