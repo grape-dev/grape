@@ -174,8 +174,9 @@ def test_recover_fail_closed_on_activity_query_error(monkeypatch):
     monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
     monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
     monkeypatch.setattr(svc, "_rt_db", _Db())
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
-                        lambda task, backend: killed.append(task["id"]))
+                        lambda task, backend, pids=None: killed.append(task["id"]))
 
     svc._recover_stale_dispatched()
 
@@ -195,15 +196,20 @@ def test_recover_batches_activity_and_kills_outside_lock(monkeypatch):
     monkeypatch.setattr(svc, "_rt_db", db)
     monkeypatch.setattr(svc, "release_busy_slot", lambda *a, **k: None)
     monkeypatch.setattr(svc, "_sync_event_failed", lambda *a, **k: None)
+    # 旧进程快照在回收 UPDATE 之前采集；回收后新启动的同 cwd 引擎不在快照内。
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids",
+                        lambda task, backend: [111] if task["id"] == "t_2" else [])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
-                        lambda task, backend: killed.append((task["id"], state["depth"])))
+                        lambda task, backend, pids=None: killed.append(
+                            (task["id"], state["depth"], pids)))
 
     svc._recover_stale_dispatched()
 
     activity_sqls = [s for s in c.sqls if "FROM task_messages" in s]
     assert len(activity_sqls) == 1, f"活跃度必须一次批量查询, 实际 {len(activity_sqls)} 次"
     assert " IN (" in activity_sqls[0].upper()
-    assert killed == [("t_2", 0)], f"只应杀未活跃任务且必须在锁外, 实际 {killed}"
+    assert killed == [("t_2", 0, [111])], \
+        f"只应杀快照到的未活跃任务旧 pid 且必须在锁外, 实际 {killed}"
     assert db.cur.updates == 1, "只应回收未活跃的那一条任务"
 
 
@@ -217,8 +223,9 @@ def test_recover_does_not_kill_when_reclaim_not_confirmed(monkeypatch):
     monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
     monkeypatch.setattr(svc, "_rt_db", db)
     monkeypatch.setattr(svc, "release_busy_slot", lambda *a, **k: None)
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [222])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
-                        lambda task, backend: killed.append(task["id"]))
+                        lambda task, backend, pids=None: killed.append(task["id"]))
 
     svc._recover_stale_dispatched()
 
@@ -235,8 +242,9 @@ def test_recover_skips_tasks_without_detail(monkeypatch):
     monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
     monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
     monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(agent_mod, "_stale_engine_pids", lambda *a, **k: [333])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
-                        lambda task, backend: killed.append(task["id"]))
+                        lambda task, backend, pids=None: killed.append(task["id"]))
 
     svc._recover_stale_dispatched()
 

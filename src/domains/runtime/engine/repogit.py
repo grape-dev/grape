@@ -10891,7 +10891,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     # 禁止按基线的 ahead/behind 判 diverged（否则会把 PR head 内容
                     # rebase 回基线）。
                     if not _pr_head_mode:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
                         if (_st["ahead"] > 0 and _st["behind"] > 0
                                 and not is_inspector_agent(agent_type)
                                 and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
@@ -11004,7 +11004,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                         # tip 存 refs/grape-preserved/ 再把分支对齐基线，用干净树建树；
                         # 作者类 coding 且提交未推 → #4410 起改为「建树后先 preserve 再
                         # rebase 对齐」（见下方 _align_diverged 段），不再按设计阻断。
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
                         if _st["ahead"] > 0 and _st["behind"] > 0:
                             if not is_inspector_agent(agent_type) and (
                                     agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
@@ -11013,7 +11013,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 if _pres_ref and _reset_branch_to_baseline(
                                         base, branch, base_branch, issue_num,
                                         token=token, agent_type=agent_type):
-                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
+                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
                                 if _st["behind"] == 0:
                                     _metric_bump("reuse_branch_aligned")
                                 log.warning(
@@ -11400,8 +11400,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # #6038：author PR（coding）按同一 head sha 同步本地 PR 分支（不 detach），
             # 就绪后 HEAD == head.sha；不一致/不可刷新显式失败。
             # Issue #5286：`_bs_refreshed` 仅表示 inspector 基线 ref 已刷新；
-            # 失败不抑制闸门内重试。base 侧预刷新只对共用 refs 的 worktree 可见，
-            # clone --shared 建树各自持有 origin refs，此时回退锁内 fetch。
+            # 失败不抑制闸门内重试。base 侧预刷新只对共用 refs 的 worktree 可见；
+            # `clone --shared` 降级建树各自持有独立 origin refs，base 预取无法刷新，
+            # 只能回退 `_validate_issue_baseline` 锁内 fetch（棘轮登记的例外，非回归）。
             _base_ref_visible = bool(_base_prefetched
                                      and _shares_ref_store(base, issue_dir))
             _bs_refreshed = False

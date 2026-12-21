@@ -3064,7 +3064,62 @@ def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
     return f"{prefix} | {_body}" if _body else prefix
 
 
-def _kill_stale_engine(task: dict, backend: str = "opencode"):
+def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[int]:
+    """采集 task 工作区下匹配 backend 的引擎 pid 快照（锁外执行）。
+
+    调用方先在回收前快照旧进程，回收提交后再只终止这些 pid：回收把行置回
+    queued 后，别的 claimer 可在同一 cwd 启动新引擎，新 pid 不在快照内，不会被误杀。
+    ``find_process_by_cwd`` 探测失败按空快照返回——宁可本轮不杀，不误杀。
+    """
+    from src.domains.runtime.engine.os_adapter import find_process_by_cwd
+    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
+    try:
+        return list(find_process_by_cwd(backend, cwd))
+    except Exception as e:
+        log.warning(f"_stale_engine_pids({backend}) failed: {e}")
+        return []
+
+
+def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode") -> bool:
+    """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后按进程组 SIGTERM/SIGKILL。"""
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, kill_process_tree, dir_within, proc_cwd)
+    import signal, threading, time as _time
+    if is_windows():
+        kill_process_tree(pid, force=False)
+        log.info(f"killed {backend} pid={pid} (pinned)")
+
+        def _force_kill_win(p, delay=3):
+            _time.sleep(delay)
+            kill_process_tree(p, force=True)
+        threading.Thread(target=_force_kill_win, args=(pid,), daemon=True).start()
+        return True
+    proc_cwd_path = proc_cwd(pid)
+    if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
+        log.debug(f"skip pinned pid={pid}: cwd mismatch")
+        return False
+    pgid = os.getpgid(pid)
+    os.killpg(pgid, signal.SIGTERM)
+    log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd_path}")
+    _time.sleep(0.1)
+    try:
+        os.killpg(pgid, 0)
+
+        def _force_kill(pg, delay=3):
+            _time.sleep(delay)
+            try:
+                os.killpg(pg, signal.SIGKILL)
+                log.warning(f"force killed pgid={pg} (SIGKILL after {delay}s)")
+            except Exception:
+                pass
+        threading.Thread(target=_force_kill, args=(pgid,), daemon=True).start()
+    except ProcessLookupError:
+        pass
+    return True
+
+
+def _kill_stale_engine(task: dict, backend: str = "opencode",
+                       pids: list[int] | None = None):
     from src.domains.runtime.engine.os_adapter import (
         is_windows, find_process_by_cwd, kill_process_tree, dir_within, proc_cwd)
     import subprocess, signal, time as _time
@@ -3076,6 +3131,15 @@ def _kill_stale_engine(task: dict, backend: str = "opencode"):
         "codex": ["codex exec"],
         "dsh": ["dsh headless"],
     }.get(backend, ["opencode run"])
+
+    if pids is not None:
+        # 只终止回收前快照到的旧 pid；回收后新启动的同 cwd 引擎不在快照内。
+        for pid in pids:
+            try:
+                _kill_engine_pid(pid, cwd, backend)
+            except Exception as e:
+                log.debug(f"skip pinned pid={pid}: {e}")
+        return
 
     if is_windows():
         killed_any = False

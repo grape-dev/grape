@@ -13,8 +13,10 @@
 1. `_branch_vs_baseline(..., fetch=)` 与 `_refresh_baseline_ref(..., fetch=)` 支持
    关闭内部网络刷新。
 2. `ensure_issue_worktree_impl()` 在进入 `_repo_lock` 前预刷新一次 `origin/<base>`；
-   锁内三处 `_branch_vs_baseline` 与 inspector 基线刷新传 `fetch=False`。
-3. `_validate_issue_baseline()` 复用 `baseline_refreshed` 标志跳过锁内重复 fetch。
+   锁内三处 `_branch_vs_baseline` 传 `fetch=not _base_prefetched`（预刷新失败才重试一次），
+   inspector 基线刷新传 `fetch=False`。
+3. `_validate_issue_baseline()` 复用 `baseline_refreshed` 标志跳过锁内重复 fetch；
+   `clone --shared` 降级建树的 refs 不被 base 预取覆盖，保留锁内 fetch 回退（棘轮登记）。
 4. `align_diverged_worktree` / `_self_heal_diverged_branch` 仍保留在锁内：它们是 worktree
    原子改写而非网络 fetch，拆锁需决策/租约设计，登记为后续独立项。
 

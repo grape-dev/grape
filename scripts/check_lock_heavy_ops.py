@@ -52,7 +52,14 @@ _FETCH_HELPERS = {"_refresh_baseline_ref", "_branch_vs_baseline"}
 
 def _fetch_disabled(node: ast.Call) -> bool:
     for kw in node.keywords:
-        if kw.arg == "fetch" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+        if kw.arg != "fetch":
+            continue
+        if isinstance(kw.value, ast.Constant) and kw.value.value is False:
+            return True
+        # fetch=not _base_prefetched：锁外预刷新成功时锁内只读，失败时才重试一次。
+        if (isinstance(kw.value, ast.UnaryOp) and isinstance(kw.value.op, ast.Not)
+                and isinstance(kw.value.operand, ast.Name)
+                and kw.value.operand.id == "_base_prefetched"):
             return True
     return False
 

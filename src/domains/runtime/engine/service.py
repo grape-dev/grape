@@ -4494,6 +4494,16 @@ def _recover_stale_dispatched() -> None:
     if not to_recover:
         return
 
+    # 锁外先快照旧引擎 pid：回收 UPDATE 把行置回 queued 后，别的 claimer 可立即
+    # 认领并在同一 cwd 启动新引擎；提交后只终止快照到的旧 pid，新 pid 不在其中。
+    from src.domains.runtime.engine.agent import _kill_stale_engine, _stale_engine_pids
+    _stale_pids = {
+        str(_tid): _stale_engine_pids(
+            {"cwd": detail[str(_tid)][0], "id": _tid},
+            backend_by_rid.get(detail[str(_tid)][1], "opencode"))
+        for _tid, _rid, _seq, _attempts in to_recover
+    }
+
     # 锁内先用带 status='dispatched' 守卫的原子 UPDATE 认领回收：并发 recoverer
     # 或 task_start 已转 running 时 UPDATE 不生效，只有确认仍 dispatched 的行
     # 才在锁外杀旧进程，避免误杀已由新 worker 接管的进程、也避免重复 kill。
@@ -4542,10 +4552,10 @@ def _recover_stale_dispatched() -> None:
             _actually_recovered = []
             log.warning(f"recover stale dispatched failed: {_e}")
 
-    # 只对锁内确认回收成功的行杀旧进程（锁外执行，避免持锁做进程 IO）。
+    # 只对锁内确认回收成功的行杀旧进程（锁外执行，避免持锁做进程 IO）；
+    # 只按快照 pid 终止，不按 cwd 重扫，避免杀掉回收后刚启动的新引擎。
     if not _actually_recovered:
         return
-    from src.domains.runtime.engine.agent import _kill_stale_engine
     _recovered_ids = {str(_tid) for _tid in _actually_recovered}
     for _tid, _rid, _seq, _attempts in to_recover:
         if str(_tid) not in _recovered_ids:
@@ -4553,22 +4563,27 @@ def _recover_stale_dispatched() -> None:
         _d = detail[str(_tid)]
         try:
             _kill_stale_engine({"cwd": _d[0], "id": _tid},
-                               backend_by_rid.get(_d[1], "opencode"))
+                               backend_by_rid.get(_d[1], "opencode"),
+                               pids=_stale_pids.get(str(_tid), []))
         except Exception as _ke:
             log.warning(f"recover: kill stale engine failed for task {_tid}: {_ke}")
 
 
-def _claim_scan_candidates(cursor, where: str, params: tuple, active_issue: set,
-                           active_agent: set, limit: int) -> list:
-    """分页枚举候选并按活跃会话快照过滤（FIFO 顺序）。"""
+def _paged_active_candidates(cursor, select_sql: str, where: str, params: tuple,
+                             order_sql: str, active_issue: set, active_agent: set,
+                             limit: int, label: str) -> list:
+    """分页枚举候选并按活跃会话快照过滤（FIFO 顺序），返回最多 ``limit`` 个 id。
+
+    ``claim()`` 与 ``claim_by_tag()`` 的候选枚举共用本函数，避免分页/过滤/截断
+    告警两份实现分叉；两者仅 SELECT/WHERE/ORDER 的表别名不同。
+    """
     out: list = []
     _offset = 0
     _scanned = 0
     _truncated = False
     for _page in range(_CLAIM_CANDIDATE_SCAN_PAGES):
         cursor.execute(
-            f"SELECT id, issue_session_id, agent_session_id FROM agent_tasks "
-            f"WHERE {where} ORDER BY created_at ASC, id ASC "
+            f"{select_sql} WHERE {where} ORDER BY {order_sql} "
             f"LIMIT {_CLAIM_CANDIDATE_SCAN_LIMIT} OFFSET {_offset}", params)
         rows = cursor.fetchall() or []
         if not rows:
@@ -4591,11 +4606,20 @@ def _claim_scan_candidates(cursor, where: str, params: tuple, active_issue: set,
             _truncated = True
     if _truncated and len(out) < limit:
         log.warning(
-            f"claim: scan truncated scanned={_scanned} picked={len(out)} "
+            f"{label}: scan truncated scanned={_scanned} picked={len(out)} "
             f"limit={limit} page={_CLAIM_CANDIDATE_SCAN_LIMIT} "
             f"pages={_CLAIM_CANDIDATE_SCAN_PAGES}"
             f" — 队列深于扫描窗口，可调 GRAPE_CLAIM_SCAN_PAGES/GRAPE_CLAIM_SCAN_PAGE")
     return out
+
+
+def _claim_scan_candidates(cursor, where: str, params: tuple, active_issue: set,
+                           active_agent: set, limit: int) -> list:
+    """``claim()`` 定向/池任务候选枚举（无表别名，FIFO）。"""
+    return _paged_active_candidates(
+        cursor, "SELECT id, issue_session_id, agent_session_id FROM agent_tasks",
+        where, params, "created_at ASC, id ASC",
+        active_issue, active_agent, limit, "claim")
 
 
 def _claim_runtime_candidates(runtime_id, deterministic_only: bool = False) -> list:
@@ -5594,46 +5618,12 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     _active = cursor.fetchall() or []
     active_issue = {str(r[0]) for r in _active if r[0]}
     active_agent = {str(r[1] or "") for r in _active}
-    out: list = []
-    _offset = 0
-    _scanned = 0
-    _truncated = False
     # 分页扫：队首可能整段被串行槽挡住（实测阻塞占比 50%~74%），只扫第一页会让排在
     # 页外的合格任务这一轮根本看不到（SQL 反连接写法是「先过滤、不占名额」）。
-    for _page in range(_CLAIM_CANDIDATE_SCAN_PAGES):
-        cursor.execute(
-            f"SELECT t.id, t.issue_session_id, t.agent_session_id FROM agent_tasks t "
-            f"WHERE {where} ORDER BY t.created_at ASC, t.id ASC "
-            f"LIMIT {_CLAIM_CANDIDATE_SCAN_LIMIT} OFFSET {_offset}",
-            _where_params)
-        queued = cursor.fetchall() or []
-        if not queued:
-            break
-        _scanned += len(queued)
-        for _id, _isid, _asid in queued:
-            _isid = str(_isid or "")
-            if _isid:
-                if _isid in active_issue:
-                    continue
-            elif str(_asid or "") in active_agent:
-                continue
-            out.append(_id)
-            if len(out) >= limit:
-                return out
-        if len(queued) < _CLAIM_CANDIDATE_SCAN_LIMIT:
-            break
-        _offset += _CLAIM_CANDIDATE_SCAN_LIMIT
-        if _page == _CLAIM_CANDIDATE_SCAN_PAGES - 1:
-            _truncated = True
-    if _truncated and len(out) < limit:
-        # 队列深于扫描窗口：本轮只看到前 N 页（审查 M-01）。留日志便于按需调页数，
-        # 不做无限翻页——那会重新把「一次 claim 扫全表」的老毛病带回来。
-        log.warning(
-            f"claim_by_tag: scan truncated scanned={_scanned} picked={len(out)} "
-            f"limit={limit} page={_CLAIM_CANDIDATE_SCAN_LIMIT} "
-            f"pages={_CLAIM_CANDIDATE_SCAN_PAGES}"
-            f" — 队列深于扫描窗口，可调 GRAPE_CLAIM_SCAN_PAGES/GRAPE_CLAIM_SCAN_PAGE")
-    return out
+    return _paged_active_candidates(
+        cursor, "SELECT t.id, t.issue_session_id, t.agent_session_id FROM agent_tasks t",
+        where, _where_params, "t.created_at ASC, t.id ASC",
+        active_issue, active_agent, limit, "claim_by_tag")
 
 
 def _prefetch_placeholder_stages(candidate_ids, allow_queue: bool) -> None:
