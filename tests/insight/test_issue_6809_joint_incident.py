@@ -446,6 +446,40 @@ def test_register_incident_issue_unknown_dedup():
     assert al.register_incident_issue("", ISSUE_LINK) == 0
 
 
+def test_register_incident_issue_route_writes_audit(monkeypatch):
+    """POST /api/obs/incident-issue 成功回写后必须落审计（事件名/详情/操作者）。"""
+    _setup()
+    now = _now_utc()
+    bucket = _ten_min(now) - timedelta(seconds=600)
+    _fabricate_bucket(bucket, http_5xx=4755, lock_samples=[365.0, 200.0, 150.0])
+    al.evaluate_joint_incident(now=bucket + timedelta(minutes=15))
+    dedup = _ledger_rows()[0]["dedup_key"]
+
+    from src.domains.insight.routes import observability as obs_routes
+    from src.domains.mgmt import public as mgmt_public
+
+    captured = []
+    def _capture(event_type, **kwargs):
+        captured.append((event_type, kwargs))
+
+    monkeypatch.setattr(mgmt_public, "log_audit", _capture)
+    resp = obs_routes.obs_incident_issue_register(
+        obs_routes.IncidentIssueBody(dedup_key=dedup, issue_url=ISSUE_LINK),
+        user={"id": "user-6809", "username": "oncall"},
+    )
+    assert resp["ok"] is True and resp["updated"] == 1
+    assert len(captured) == 1
+    event_type, kwargs = captured[0]
+    assert event_type == "obs_incident_issue_register"
+    assert kwargs["user_id"] == "user-6809"
+    assert kwargs["operator_id"] == "user-6809"
+    assert kwargs["detail"] == {
+        "dedup_key": dedup,
+        "issue_url": ISSUE_LINK,
+        "updated_rows": 1,
+    }
+
+
 # ---------------------------------------------------------------- 上报链（QA 复审补齐）
 
 def test_mgmt_reporter_wires_lock_sink_and_flushes_hold_samples():

@@ -1054,11 +1054,13 @@ _PLATFORM_DIM_METRICS = frozenset({"runtime_credential_rejected"})
 
 
 def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
-    """清理超过留存期的告警事件，返回删除行数。
+    """清理超过留存期的告警事件与事故观测窗口/台账，返回删除总行数。
 
     **只删 `status='resolved'`（已恢复）的事件**：仍在 `firing` 的事件即使很旧也必须保留——
     它是"这个维度当前还在告警"的唯一依据，删了会导致重复开一条新事件（还会重发通知）。
-    时间比较用 ISO 字符串（`resolved_at` 由本模块统一写 ISO(UTC)，字典序=时间序）。
+    时间比较用 ISO 字符串（`resolved_at` 由本模块统一写 ISO(UTC)，字典序=时间序）；
+    事故窗口桶/事故台账（Issue #6809）沿用同一 90 天事件留存窗口（EVENT_RETENTION_DAYS），
+    按 bucket_start/created_at 淘汰过期行。
     """
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
@@ -1070,10 +1072,23 @@ def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
                       " AND resolved_at IS NOT NULL AND resolved_at != '' AND resolved_at < ?",
                       (cutoff,))
             n = int(c.rowcount or 0)
+            extra = 0
+            for table, col in (
+                ("grape_t_obs_incident_windows", "bucket_start"),
+                ("grape_t_obs_incident_issues", "created_at"),
+            ):
+                try:
+                    c.execute(f"DELETE FROM {table} WHERE {col} IS NOT NULL"
+                              f" AND {col} != '' AND {col} < ?", (cutoff,))
+                    extra += int(c.rowcount or 0)
+                except Exception as te:  # noqa: BLE001 - 旧库尚未建表时跳过该表
+                    log.debug(f"obs cleanup skipped {table}: {te}")
             db.commit()
-        if n:
-            log.info(f"obs alert events cleanup: removed {n} resolved events older than {days}d")
-        return n
+        total = n + extra
+        if total:
+            log.info(f"obs cleanup: removed {n} resolved events + {extra} incident rows "
+                     f"older than {days}d")
+        return total
     except Exception as e:
         log.warning(f"obs alert events cleanup failed: {e}")
         return 0
