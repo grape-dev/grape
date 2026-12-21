@@ -18,19 +18,13 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.domains.authz.dsn import mysql_connect_kwargs, resolve_dsn
 
 
 def _dsn() -> str:
-    env = os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
-    if env:
-        return env
-    path = Path("/etc/grape-authz/env")
-    if path.exists():
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("GRAPE_AUTHZ_DSN="):
-                return line.split("=", 1)[1].strip()
-    return ""
+    return resolve_dsn()
 
 
 def _rows(cur, sql, params=()):
@@ -49,10 +43,7 @@ def main() -> int:
         return 2
     import pymysql
 
-    u = urlparse(dsn)
-    c = pymysql.connect(host=u.hostname, port=u.port or 3306,
-                        user=unquote(u.username or ""), password=unquote(u.password or ""),
-                        database=(u.path or "").lstrip("/"), cursorclass=pymysql.cursors.DictCursor)
+    c = pymysql.connect(**mysql_connect_kwargs(dsn, cursorclass=pymysql.cursors.DictCursor))
     try:
         with c.cursor() as cur:
             cur.execute("SELECT v FROM grape_t_auth_meta WHERE k='api_key_legacy_backfill_cutoff'")

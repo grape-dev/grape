@@ -1,4 +1,4 @@
-﻿"""Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
+"""Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
 
 import copy
 import json

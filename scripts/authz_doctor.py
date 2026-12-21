@@ -1,4 +1,4 @@
-﻿"""authz_doctor：升级前体检 / 故障自检（只读）。
+"""authz_doctor：升级前体检 / 故障自检（只读）。
 
 退出码：0=PASS；1=有 warning；2=有 critical。`--preflight` 有 critical 即阻断。
 """

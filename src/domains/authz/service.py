@@ -1,4 +1,4 @@
-﻿"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
+"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
 
 对应 `permission-model-v2.md`：
 - 授予 = 绑定并集 ∪ 组织默认档 ∪ 系统授予；
@@ -370,10 +370,14 @@ def _validate_selector(selector: dict) -> None:
         raise ValueError("SELECTOR_MUTATING_INVALID")
 
 
-def expand_selector(selector: dict) -> set[str]:
-    rows = db.conn().execute(
-        "SELECT code, mutating, lifecycle FROM grape_t_auth_capability"
-    ).fetchall()
+def _capability_catalog() -> dict[str, dict]:
+    """一次取回能力目录，供判定热路径复用，避免逐能力 N 次查询。"""
+    rows = db.conn().execute("SELECT * FROM grape_t_auth_capability").fetchall()
+    return {str(r["code"]): dict(r) for r in rows}
+
+
+def expand_selector(selector: dict, cap_map: dict[str, dict] | None = None) -> set[str]:
+    rows = list((cap_map if cap_map is not None else _capability_catalog()).values())
     explicit = selector.get("capabilities")
     if explicit is not None:
         out = {str(x) for x in explicit if str(x)}
@@ -394,10 +398,10 @@ def expand_selector(selector: dict) -> set[str]:
     return out
 
 
-def bundle_caps(bundle: dict) -> set[str]:
+def bundle_caps(bundle: dict, cap_map: dict[str, dict] | None = None) -> set[str]:
     sel = bundle.get("selector")
     if sel:
-        return expand_selector(json.loads(sel))
+        return expand_selector(json.loads(sel), cap_map)
     rows = db.conn().execute(
         "SELECT capability_code FROM grape_t_auth_bundle_capability WHERE bundle_id=?",
         (bundle["id"],),
@@ -542,6 +546,7 @@ def backfill_legacy_api_keys() -> dict:
     import uuid as _uuid
     keys = _main.execute("SELECT id, user_id FROM api_tokens WHERE revoked=0 AND id <= ? ORDER BY id", (cutoff,)).fetchall()
     copied = 0
+    failed = 0
     for k in keys:
         kid, owner = str(k[0]), str(k[1] or "")
         if not owner:
@@ -573,12 +578,21 @@ def backfill_legacy_api_keys() -> dict:
                      b["template_version"], b["caps_snapshot"], b["valid_from"], b["valid_until"], b["layer"]),
                 )
                 copied += 1
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001 - keep backfilling other rows, but surface failures
+                failed += 1
+                from src.kernel.config import log as _log
+                _log.warning(
+                    f"[AUTHZ] legacy api key backfill failed key={ref} owner=grape:{owner} "
+                    f"bundle={b['bundle_id']} scope={b['scope_ref']}: {exc}")
     c.commit()
-    if copied:
-        _audit_change("authz_legacy_api_key_backfill", {"copied": copied, "cutoff": cutoff})
-    return {"skipped": False, "copied": copied}
+    if copied or failed:
+        _audit_change("authz_legacy_api_key_backfill",
+                      {"copied": copied, "failed": failed, "cutoff": cutoff})
+    if failed:
+        from src.kernel.config import log as _log
+        _log.warning(
+            f"[AUTHZ] legacy api key backfill completed with failures: copied={copied} failed={failed} cutoff={cutoff}")
+    return {"skipped": False, "copied": copied, "failed": failed}
 
 
 def set_org_default(org_id: str, mode: str) -> None:
@@ -674,10 +688,10 @@ def _active_bindings(subject_id: str, scope_ref: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _binding_caps(row: dict) -> set[str]:
+def _binding_caps(row: dict, cap_map: dict[str, dict] | None = None) -> set[str]:
     snap = row.get("caps_snapshot")
     caps = set(_json_list(snap)) if snap else bundle_caps(
-        {"id": row["bundle_id"], "selector": row.get("selector")}
+        {"id": row["bundle_id"], "selector": row.get("selector")}, cap_map
     )
     return caps - set(_json_list(row.get("exclusions")))
 
@@ -687,10 +701,10 @@ def caps_for(subject_id: str, scope_ref: str) -> set[str]:
     return _caps_from_rows(_active_bindings(subject_id, scope_ref))
 
 
-def _caps_from_rows(rows: list[dict]) -> set[str]:
+def _caps_from_rows(rows: list[dict], cap_map: dict[str, dict] | None = None) -> set[str]:
     caps: set[str] = set()
     for row in rows:
-        caps |= _binding_caps(row)
+        caps |= _binding_caps(row, cap_map)
     return caps
 
 
@@ -713,7 +727,8 @@ def _is_member(subject: dict, org_id: str) -> bool:
     return row is not None
 
 
-def default_caps(subject: dict, scope_ref: str) -> set[str]:
+def default_caps(subject: dict, scope_ref: str,
+                 cap_map: dict[str, dict] | None = None) -> set[str]:
     """组织默认档：只读基线，只给 repo 域 mutating=0 的能力；服务主体不吃（FR-16）。"""
     if subject.get("kind") == "service":
         return set()
@@ -735,6 +750,10 @@ def default_caps(subject: dict, scope_ref: str) -> set[str]:
         return set()
     if not _is_member(subject, org):
         return set()
+    if cap_map is not None:
+        return {str(c["code"]) for c in cap_map.values()
+                if c.get("domain") == "repo" and int(c.get("mutating") or 0) == 0
+                and (c.get("lifecycle") or "active") == "active"}
     rows = db.conn().execute(
         "SELECT code FROM grape_t_auth_capability"
         " WHERE domain='repo' AND mutating=0 AND lifecycle='active'"
@@ -750,7 +769,8 @@ def _credential_allowed(cap: dict, credential: dict) -> bool:
     return kind in {x.strip() for x in need.split("|") if x.strip()}
 
 
-def narrow(caps: set[str], scope_ref: str, credential: dict) -> tuple[set[str], str, str]:
+def narrow(caps: set[str], scope_ref: str, credential: dict,
+           cap_map: dict[str, dict] | None = None) -> tuple[set[str], str, str]:
     """三轴收窄：范围 → 档位 → 凭据类型。返回 (caps, reason, matched)。"""
     scopes = credential.get("scopes") or []
     if scopes and scope_ref not in scopes:
@@ -760,7 +780,7 @@ def narrow(caps: set[str], scope_ref: str, credential: dict) -> tuple[set[str], 
         return set(), CREDENTIAL_NARROWED, "凭据档位=deny"
     out: set[str] = set()
     for code in caps:
-        cap = get_capability(code)
+        cap = cap_map.get(code) if cap_map is not None else get_capability(code)
         if not cap:
             continue
         if tier == "read" and int(cap.get("mutating") or 0):
@@ -777,6 +797,7 @@ def narrow(caps: set[str], scope_ref: str, credential: dict) -> tuple[set[str], 
 
 def decide(req: dict) -> dict:
     """判定链 0–6。req: subject / actor? / capability / scope / credential? / task_id?"""
+    cap_map = _capability_catalog()
     subject = get_subject(req.get("subject", ""))
     if not subject or subject.get("status") != "active":
         return _d(False, SUBJECT_DISABLED)
@@ -787,7 +808,7 @@ def decide(req: dict) -> dict:
         return _d(False, ACTOR_MISSING)
     eff = actor or subject
 
-    cap = get_capability(req.get("capability", ""))
+    cap = cap_map.get(str(req.get("capability", "")))
     if not cap:
         return _d(False, UNKNOWN_CAPABILITY)
     if cap.get("lifecycle") != "active":
@@ -812,12 +833,12 @@ def decide(req: dict) -> dict:
         return _d(False, SCOPE_INVALID)
 
     rows = _active_bindings_nearest(eff["id"], scope_ref)
-    caps = _caps_from_rows(rows)
+    caps = _caps_from_rows(rows, cap_map)
     # 资源层绑定存在时，它就是最近一层，默认档不再并入；否则默认档兜底。
     repo_bound = any(_scope_layer(r["scope_ref"]) == "resource" for r in rows)
     has_binding = repo_bound
     if domain == "repo" and not repo_bound:
-        caps |= default_caps(eff, scope_ref)
+        caps |= default_caps(eff, scope_ref, cap_map)
 
     if cap["code"] not in caps:
         # 只有「该 scope 一条绑定都没有 + 默认档 none」才归因到默认档；
@@ -826,7 +847,7 @@ def decide(req: dict) -> dict:
             return _d(False, ORG_DEFAULT_NONE, "组织默认档为 none 且无匹配包")
         return _d(False, TIER_INSUFFICIENT, f"未命中包：{cap['code']}")
 
-    narrowed, reason, matched = narrow(caps, scope_ref, credential)
+    narrowed, reason, matched = narrow(caps, scope_ref, credential, cap_map)
     if reason:
         return _d(False, reason, matched)
     if cap["code"] not in narrowed:

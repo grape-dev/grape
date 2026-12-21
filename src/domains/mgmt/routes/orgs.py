@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field  # Field：#2423 M2b 移植
 from src.api.deps import get_user_token_for, require_no_session_token, require_org_admin
 from src.domains.mgmt.user.org_db import (
     create_org, get_org, get_org_by_slug, list_user_orgs, update_org, delete_org,
-    get_org_members, add_org_member, update_member_role, remove_org_member,
+    get_org_members, add_org_member, update_member_role, transfer_owner_atomic, remove_org_member,
     claim_org_provision_retry, get_member_role, is_org_member,
     update_org_provision_fields,
 )
@@ -760,7 +760,6 @@ def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
 def transfer_owner(org_id: str, body: TransferOwnerBody,
                    user: dict = Depends(require_no_session_token)):
     """唯一 owner 的转移入口：目标必须是 active 成员；原 owner 降为 admin。"""
-    from src.domains.mgmt.user.org_db import db as _org_db, db_lock as _org_db_lock
 
     current = get_member_role(user["id"], org_id)
     if current != "owner":
@@ -783,13 +782,19 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
     if target_role == "owner":
         return {"ok": True, "noop": True}
 
-    ok = update_member_role(org_id, target, "owner")
-    if not ok:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "Target member not found"})
-    update_member_role(org_id, user["id"], "admin")
-    with _org_db_lock:
-        _org_db.execute("UPDATE organization SET owner_id=? WHERE id=?", (target, org_id))
-        _org_db.commit()
+    outcome = transfer_owner_atomic(org_id, str(user["id"]), target)
+    if outcome == "not_owner":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Only the current owner can transfer ownership",
+        })
+    if outcome == "target_not_member":
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "MEMBER_NOT_FOUND",
+            "message": "Target is not a member of this organization",
+        })
+    if outcome == "target_is_owner":
+        return {"ok": True, "noop": True}
     try:
         from src.domains.mgmt.auth.audit import log_audit
         log_audit("org_member_role_changed", user_id=str(target), operator_id=str(user.get("id") or ""),

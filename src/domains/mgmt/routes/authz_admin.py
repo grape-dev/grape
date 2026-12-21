@@ -68,12 +68,12 @@ def _binding_labels(items: list[dict]) -> list[dict]:
     keys: dict[str, dict] = {}
     orgs: dict[str, str] = {}
     try:
-        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
-
-        for uid in uids:
-            u = get_grape_account_by_id(uid)
-            if u:
-                users[uid] = u
+        if uids:
+            ph = ",".join("?" * len(uids))
+            for r in _mgmt_rows(
+                    f"SELECT id, username, nickname FROM grape_accounts WHERE id IN ({ph})",
+                    tuple(uids)):
+                users[str(r.get("id"))] = r
     except Exception:  # noqa: BLE001
         users = {}
     if kids:
@@ -84,10 +84,11 @@ def _binding_labels(items: list[dict]) -> list[dict]:
         except Exception:  # noqa: BLE001
             keys = {}
     try:
-        from src.domains.mgmt.user.org_db import get_org
-
-        for oid in oids:
-            orgs[oid] = str((get_org(oid) or {}).get("name") or "")
+        if oids:
+            ph = ",".join("?" * len(oids))
+            for r in _mgmt_rows(
+                    f"SELECT id, name FROM organization WHERE id IN ({ph})", tuple(oids)):
+                orgs[str(r.get("id"))] = str(r.get("name") or "")
     except Exception:  # noqa: BLE001
         orgs = {}
     for b in items:

@@ -1,4 +1,4 @@
-﻿# auth 能力覆盖：复盘与规则
+# auth 能力覆盖：复盘与规则
 
 ## 现象
 
@@ -48,8 +48,8 @@ curl -s "$BASE/api/authz/capabilities" -H "Authorization: Bearer $TOKEN" | jq '.
 # 路由覆盖（需在 mgmt 环境跑，避免连错库）
 python scripts/authz_route_coverage.py
 
-# 演示链路
-python scripts/authz_demo.py --api-key-demo
+# 对账与回填自动化测试
+pytest -q tests/authz/test_authz_backfill.py tests/authz/test_authz_reconcile.py
 ```
 
 ## 当前结果

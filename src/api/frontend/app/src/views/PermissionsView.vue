@@ -298,39 +298,24 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import {
-  VISIBLE,
-  projectionKey,
-  projectEffective,
-  fetchEffective,
-  subjectRef,
-} from '../lib/authzProjection.js'
+  createPermissionLabels,
+  groupedCaps,
+  scopeRepo as _scopeRepo,
+  scopeOfOrg,
+  roleName as _roleName,
+  memberOrgExtras as _memberOrgExtras,
+  memberOrgConflicts as _memberOrgConflicts,
+  memberRepoGrants as _memberRepoGrants,
+  useAccessGate,
+} from './permissions/helpers.js'
+import { useKeyAdmin } from './permissions/useKeyAdmin.js'
 
 const props = defineProps({ initialTab: { type: String, default: 'org' } })
 const G = globalThis
 const API = G.API
 function t(key, params) { return G.I18N.t('permissions.' + key, params) || key }
 function isEn() { return G.I18N.getLang && G.I18N.getLang() === 'en' }
-const CATEGORY_EN = {
-  '需求中心': 'Issue center', '评审中心': 'Review center', '代码中心': 'Code center',
-  '评论互动': 'Comments', '流水线': 'Pipeline', '场景中心': 'Scenes', '产物': 'Artifacts',
-  '仓库设置': 'Repository settings', '组织与成员': 'Organization & members',
-  '仓库管理': 'Repository management', '知识库': 'Knowledge base', '上下文': 'Context',
-  '场景市场': 'Scene market', '自动化': 'Automation', 'IM 渠道': 'IM channels',
-  '设备中心': 'Devices', '可观测性': 'Observability', '审计': 'Audit',
-  '跨仓调度': 'Cross-repository dispatch', '平台凭据': 'Platform credentials',
-  '权限角色': 'Permission roles', '权限目录': 'Permission catalog', '其他': 'Other'
-}
-const ROLE_EN = {
-  'repo-viewer': 'Repository viewer', 'repo-admin': 'Repository admin',
-  'org-member': 'Organization member', 'org-admin': 'Organization admin',
-  'org-owner': 'Organization owner', 'platform-admin': 'Platform admin',
-  'platform-operator': 'Platform operator', 'platform-auditor': 'Platform auditor'
-}
-function categoryLabel(name) { return isEn() ? (CATEGORY_EN[name] || name) : name }
-function capName(c) { return isEn() ? (c.name_en || c.code) : (c.name_zh || c.code) }
-function roleLabel(r) { return isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code) }
-function reasonText(r) { return isEn() ? (r.reason || r.reason_zh || '') : (r.reason_zh || r.reason || '') }
-function roleDomainLabel(domain) { return domain === 'org' ? t('role_domain_org') : domain === 'repo' ? t('role_domain_repo') : t('role_domain_mixed') }
+const { categoryLabel, capName, roleLabel, reasonText, roleDomainLabel } = createPermissionLabels(isEn, t)
 
 const tab = ref(props.initialTab === 'personal' ? 'personal' : 'org')
 const orgs = ref([])
@@ -343,11 +328,7 @@ const tokens = ref([])
 const repos = ref([])
 const error = ref('')
 // 首帧一律不可见：effective 返回 allow=true 前，页面不渲染可操作态（fail-closed）。
-const ACCESS_CAPABILITIES = ['org.role.grant', 'org.member.grant', 'org.member.read']
-const accessStates = ref({})
-const canRole = computed(() => accessStates.value['org.role.grant'] === VISIBLE)
-const canMember = computed(() => accessStates.value['org.member.grant'] === VISIBLE)
-const canRead = computed(() => accessStates.value['org.member.read'] === VISIBLE)
+const { accessStates, canRole, canMember, canRead, loadAccess } = useAccessGate(API, orgId)
 const roleCode = ref('')
 const roleDomain = ref('org')
 const picked = ref([])
@@ -358,22 +339,12 @@ const previewRoleResult = ref(null)
 const grantMember = ref('')
 const grantKind = ref('org')
 const grantRepo = ref('')
-const keyEditorOpen = ref(false)
 const orgVerifyMember = ref('')
 const orgVerifyCap = ref('')
 const orgVerifyKind = ref('org')
 const orgVerifyRepo = ref('')
 const orgVerifyResult = ref('')
 
-const keyId = ref('')
-const preselectKey = ref('')
-const preselectMember = ref('')
-const keyRows = ref([])
-const keyOrgRepos = ref({})
-let keyRowSeq = 0
-const keyDetailId = ref('')
-const keyDetail = ref([])
-const keyScopes = ref({})
 const verifyKey = ref('')
 const verifyCap = ref('')
 const verifyKind = ref('org')
@@ -400,6 +371,8 @@ function scopeLabel(scope) {
   if (s === 'platform') return t('scope_platform')
   return s || t('unknown_scope')
 }
+const preselectKey = ref('')
+const preselectMember = ref('')
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const grantRoles = computed(() => roles.value.filter((r) => {
   if (!r.is_system) {
@@ -422,51 +395,17 @@ function onOrgVerifyKindChange() { orgVerifyCap.value = pickCap(orgVerifyCaps.va
 function onVerifyKindChange() { verifyCap.value = pickCap(keyVerifyCaps.value, verifyCap.value) }
 
 function grouped(list) {
-  const out = []
-  const by = new Map()
-  for (const c of list) {
-    const name = categoryLabel(c.category || c.resource || t('other'))
-    if (!by.has(name)) { by.set(name, []); out.push({ name, items: by.get(name) }) }
-    by.get(name).push(c)
-  }
-  return out
+  return groupedCaps(list, categoryLabel, t('other'))
 }
 
 function scopeOf(kind, repo) {
-  if (kind === 'repo') return repo ? `org:${orgId.value}/repo:${repo}` : ''
-  return `org:${orgId.value}`
+  return scopeOfOrg(kind, repo, orgId.value)
 }
-function scopeRepo(scope) {
-  const s = String(scope || '')
-  return s.indexOf('/repo:') >= 0 ? s.split('/repo:')[1] : ''
-}
-const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
-function roleName(role) {
-  if (role === 'owner') return t('org_owner')
-  if (role === 'admin') return t('org_admin')
-  if (role === 'member') return t('org_member')
-  return role || ''
-}
-const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
-function memberAdditionalGrants(m) {
-  const primary = ORG_PRIMARY[m.role] || ''
-  return bindings.value.filter((b) =>
-    b.subject_ref === `grape:${m.user_id}` && b.status === 'active' && b.bundle_code !== primary
-  )
-}
-function memberOrgExtras(m) {
-  return memberAdditionalGrants(m).filter((b) =>
-    !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) < 0
-  )
-}
-function memberOrgConflicts(m) {
-  return memberAdditionalGrants(m).filter((b) =>
-    !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) >= 0
-  )
-}
-function memberRepoGrants(m) {
-  return memberAdditionalGrants(m).filter((b) => !!scopeRepo(b.scope_ref))
-}
+const scopeRepo = _scopeRepo
+function roleName(role) { return _roleName(role, t) }
+function memberOrgExtras(m) { return _memberOrgExtras(m, bindings.value) }
+function memberOrgConflicts(m) { return _memberOrgConflicts(m, bindings.value) }
+function memberRepoGrants(m) { return _memberRepoGrants(m, bindings.value) }
 function setTab(name) {
   tab.value = name
   if (location.pathname.indexOf('/app/permissions/') >= 0) {
@@ -505,39 +444,6 @@ async function call(method, url, body) {
     if (G.app && typeof G.app.showToast === 'function') G.app.showToast(msg)
     throw e
   }
-}
-function currentUid() {
-  try {
-    const token = localStorage.getItem('token') || ''
-    const part = token.split('.')[1]
-    if (!part) return ''
-    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
-    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
-  } catch (e) { return '' }
-}
-const accessCache = new Map()
-let accessGeneration = 0
-async function loadAccess() {
-  const uid = currentUid()
-  const oid = orgId.value
-  const generation = ++accessGeneration
-  // 切 scope 先清空：新判定回来前保持隐藏，且上一 scope 的结果不得回填。
-  accessStates.value = {}
-  if (!uid || !oid) return
-  const subject = subjectRef(uid)
-  const scope = 'org:' + oid
-  const states = {}
-  await Promise.all(ACCESS_CAPABILITIES.map(async (capability) => {
-    const key = projectionKey(subject, capability, scope)
-    if (accessCache.has(key)) { states[capability] = accessCache.get(key); return }
-    const decision = await fetchEffective((url) => API.get(url), { subject, capability, scope })
-    const state = projectEffective(decision)
-    // 失败结果不缓存：下次进入同一 scope 重新判定，避免一次抖动永久隐藏。
-    if (!decision.error) accessCache.set(key, state)
-    states[capability] = state
-  }))
-  if (generation !== accessGeneration) return
-  accessStates.value = states
 }
 async function loadOrg() {
   error.value = ''
@@ -724,131 +630,12 @@ async function revoke(uid, code, scope) {
   })
   await loadOrg()
 }
-async function toggleKey(id) {
-  keyEditorOpen.value = false
-  if (keyDetailId.value === id) { keyDetailId.value = ''; return }
-  keyDetailId.value = id
-  const r = await call('GET', '/authz/bindings?subject_ref=' + encodeURIComponent('key:' + id))
-  const active = (r.items || []).filter((b) => b.status === 'active')
-  const uniq = [...new Set(active.map((b) => b.bundle_code))]
-  const capMap = {}
-  await Promise.all(uniq.map(async (item) => {
-    const b = active.find((x) => x.bundle_code === item)
-    const scope = String((b && b.scope_ref) || '')
-    const left = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[0] : scope
-    const org = left.startsWith('org:') ? left.slice(4) : orgId.value
-    try {
-      const d = await call('GET', '/authz/roles/' + encodeURIComponent(item) + '/capabilities?org_id=' + encodeURIComponent(org))
-      capMap[item] = d.items || []
-    } catch (e) { capMap[item] = [] }
-  }))
-  keyDetail.value = active.map((b) => ({ ...b, caps: capMap[b.bundle_code] || [] }))
-}
-async function loadKeyScopes(list) {
-  const out = {}
-  await Promise.all((list || []).map(async (k) => {
-    try {
-      const r = await API.get('/authz/bindings?subject_ref=' + encodeURIComponent('key:' + k.id))
-      const scopes = [...new Set((r.items || [])
-        .filter((b) => b.status === 'active')
-        .map((b) => String(b.scope_ref || '')))]
-      out[k.id] = scopes.filter(Boolean)
-    } catch (e) {
-      out[k.id] = []
-    }
-  }))
-  keyScopes.value = out
-}
-function keyNewRow(org, kind) {
-  keyRowSeq += 1
-  return { uid: 'kr' + keyRowSeq, org_id: org || orgId.value, kind: kind || 'org', repo: '', capabilities: [], bundle_code: '' }
-}
-function keyRowScope(row) {
-  return row.kind === 'repo'
-    ? `org:${row.org_id}/repo:${row.repo || ''}`
-    : `org:${row.org_id}`
-}
-function keyRowLabel(row) {
-  if (row.kind === 'repo' && row.repo === '__all__') {
-    return t('repo_all_label', { org: orgNameOf(row.org_id) })
-  }
-  return scopeLabel(keyRowScope(row))
-}
-function keyCapsFor(row) {
-  return caps.value.filter((c) => c.domain === row.kind)
-}
-async function loadKeyOrgRepos(org) {
-  if (!org || keyOrgRepos.value[org]) return
-  try {
-    const d = await API.get('/authz/repos?org_id=' + encodeURIComponent(org))
-    keyOrgRepos.value = { ...keyOrgRepos.value, [org]: (d.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean) }
-  } catch (e) {
-    keyOrgRepos.value = { ...keyOrgRepos.value, [org]: [] }
-  }
-}
-function addKeyRow() {
-  const row = keyNewRow(orgId.value, 'org')
-  keyRows.value = [...keyRows.value, row]
-  loadKeyOrgRepos(row.org_id)
-}
-function selectAllKeyRow(row) {
-  row.capabilities = keyCapsFor(row).map((c) => c.code)
-}
-async function saveKeyRow(row) {
-  if (!keyId.value || !row.org_id) return
-  if (row.kind === 'repo' && !row.repo) return G.app.showToast(t('select_repo_first'))
-  let repos = [row.repo]
-  if (row.kind === 'repo' && row.repo === '__all__') {
-    repos = keyOrgRepos.value[row.org_id] || []
-    if (!repos.length) return G.app.showToast(t('no_repo_grantable'))
-  }
-  const scopes = row.kind === 'repo'
-    ? repos.map((repo) => `org:${row.org_id}/repo:${repo}`)
-    : [`org:${row.org_id}`]
-  for (const scope of scopes) {
-    await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
-      org_id: row.org_id, scope, capabilities: row.capabilities || [],
-    })
-  }
-  G.app.showToast(t('grant_saved', { label: keyRowLabel(row) }))
-  await loadKeySelection()
-  await loadKeyScopes(tokens.value)
-}
-async function removeKeyRow(row) {
-  if (row.bundle_code) {
-    await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
-      org_id: row.org_id, scope: keyRowScope(row), capabilities: [],
-    })
-  }
-  keyRows.value = keyRows.value.filter((x) => x.uid !== row.uid)
-  await loadKeyScopes(tokens.value)
-}
-async function loadKeySelection() {
-  if (!keyId.value) return
-  const r = await call('GET', '/authz/bindings?subject_ref=' + encodeURIComponent('key:' + keyId.value))
-  const active = (r.items || []).filter((b) => b.status === 'active')
-  const rows = []
-  for (const b of active) {
-    const scope = String(b.scope_ref || '')
-    const repo = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[1] : ''
-    const left = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[0] : scope
-    const org = left.startsWith('org:') ? left.slice(4) : orgId.value
-    let capabilities = []
-    try {
-      const d = await call('GET', '/authz/roles/' + encodeURIComponent(b.bundle_code) + '/capabilities?org_id=' + encodeURIComponent(org))
-      capabilities = (d.items || []).map((x) => x.code)
-    } catch (e) { capabilities = [] }
-    rows.push({ ...keyNewRow(org, repo ? 'repo' : 'org'), repo, capabilities, bundle_code: b.bundle_code })
-  }
-  keyRows.value = rows.length ? rows : [keyNewRow(orgId.value, 'org')]
-  for (const row of keyRows.value) loadKeyOrgRepos(row.org_id)
-}
-function editKey(id) {
-  keyEditorOpen.value = true
-  keyId.value = String(id)
-  setTab('personal')
-  loadKeySelection()
-}
+const {
+  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyScopes,
+  fetchKeyBindings, toggleKey, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
+  keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
+  loadKeySelection, editKey,
+} = useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab })
 async function verify() {
   const scope = scopeOf(verifyKind.value, verifyRepo.value)
   const key = verifyKey.value

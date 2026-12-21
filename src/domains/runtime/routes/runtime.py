@@ -1,4 +1,4 @@
-﻿"""Runtime API 路由。
+"""Runtime API 路由。
 
 M2：任务状态轮询 / 取消（用户 token）。
 M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_ 凭据可过（D2 凭据隔离）。

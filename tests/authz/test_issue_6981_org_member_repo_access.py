@@ -224,6 +224,20 @@ def test_member_with_repo_admin_binding_can_write(tmp_path, monkeypatch):
         authz_db.reset()
 
 
+def test_issue_list_rejects_cross_org_repo_in_off_mode(monkeypatch):
+    """A9 阻断回归：off/shadow 下 /api/issues 列表仍须校验目标仓库归属，禁止跨组织读。"""
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
+    from src.domains.runtime.routes.issues import list_repo_issues
+
+    user = {"id": MEMBER_UID, "org_id": ORG, "auth_type": "jwt"}
+    resp = _denied(
+        list_repo_issues, "org6981other", "foreign", status="", sort_order="desc",
+        mode="time", assignees="", creators="", q="", statuses="", page=1,
+        per_page=50, recent_terminal=None, include_deleted=0, user=user,
+    )
+    assert resp.status_code == 403
+
+
 def test_pdp_unavailable_fails_closed_with_503(monkeypatch):
     """写判定不降级：PDP 不可用 → 503，不混成 403、更不放行。"""
     monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")

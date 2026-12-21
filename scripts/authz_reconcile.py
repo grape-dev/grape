@@ -36,7 +36,6 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 ROLE_MAP = {"owner": "org-owner", "admin": "org-admin", "member": "org-member"}
 ORG_BUNDLES = tuple(sorted(set(ROLE_MAP.values())))
@@ -46,27 +45,20 @@ EXIT_OK = 0
 EXIT_CONFIG = 2
 EXIT_PROTECTED = 10
 EXIT_BACKUP = 20
+EXIT_FAILED = 30
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.domains.authz.dsn import mysql_connect_kwargs, resolve_dsn
 
 
 def _dsn() -> str:
-    env = os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
-    if env:
-        return env
-    path = Path("/etc/grape-authz/env")
-    if path.exists():
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("GRAPE_AUTHZ_DSN="):
-                return line.split("=", 1)[1].strip()
-    return ""
+    return resolve_dsn()
 
 
 def _facts(dsn: str) -> dict:
     import pymysql
 
-    u = urlparse(dsn)
-    c = pymysql.connect(host=u.hostname, port=u.port or 3306,
-                        user=unquote(u.username or ""), password=unquote(u.password or ""),
-                        database=(u.path or "").lstrip("/"), cursorclass=pymysql.cursors.DictCursor)
+    c = pymysql.connect(**mysql_connect_kwargs(dsn, cursorclass=pymysql.cursors.DictCursor))
     with c.cursor() as cur:
         cur.execute("SELECT id,status FROM grape_accounts")
         accounts = list(cur.fetchall())
@@ -220,8 +212,9 @@ def _write_json(path: str, data: dict) -> bool:
         return False
 
 
-def _apply_subjects(service, plan: list[dict]) -> dict:
+def _apply_subjects(service, plan: list[dict]) -> tuple[dict, int]:
     counts = {"subject_create": 0, "subject_activate": 0, "subject_disable": 0}
+    failed = 0
     for item in plan:
         ref = item["subject"]
         op = item["op"]
@@ -237,13 +230,15 @@ def _apply_subjects(service, plan: list[dict]) -> dict:
                 service.set_subject_status(ref, "disabled")
                 counts["subject_disable"] += 1
         except Exception as exc:  # noqa: BLE001
+            failed += 1
             print(f"  WARN subject {op} {ref}: {exc}")
-    return counts
+    return counts, failed
 
 
-def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict]]:
+def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict], int]:
     counts = {"add": 0, "remove": 0}
     protected: list[dict] = []
+    failed = 0
     for ch in changes:
         ref, code, scope = ch["subject"], ch["bundle"], ch["scope"]
         if ch["action"] == "add":
@@ -253,6 +248,7 @@ def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict]]:
                 service.grant(ref, code, scope, granted_by="system")
                 counts["add"] += 1
             except Exception as exc:  # noqa: BLE001
+                failed += 1
                 print(f"  WARN grant {ref} {code} {scope}: {exc}")
             continue
         try:
@@ -263,10 +259,12 @@ def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict]]:
                 protected.append({"scope": scope, "subject": ref, "bundle": code,
                                   "reason": "LAST_OWNER_PROTECTED"})
                 continue
+            failed += 1
             print(f"  WARN revoke {ref} {code} {scope}: {exc}")
         except Exception as exc:  # noqa: BLE001
+            failed += 1
             print(f"  WARN revoke {ref} {code} {scope}: {exc}")
-    return counts, protected
+    return counts, protected, failed
 
 
 def _restore(service, conn, path: str) -> int:
@@ -279,7 +277,7 @@ def _restore(service, conn, path: str) -> int:
     if not isinstance(bindings, list):
         print(f"备份格式非法 {path}（缺 bindings）")
         return EXIT_BACKUP
-    restored = skipped = 0
+    restored = skipped = failed = 0
     for item in bindings:
         bundle = str(item.get("bundle") or "")
         scope = str(item.get("scope") or "")
@@ -302,10 +300,11 @@ def _restore(service, conn, path: str) -> int:
                           granted_by="system", valid_until=item.get("valid_until"))
             restored += 1
         except Exception as exc:  # noqa: BLE001
+            failed += 1
             print(f"  WARN restore {ref} {bundle} {scope}: {exc}")
-    print(json.dumps({"mode": "restore", "from": path, "restored": restored, "skipped": skipped},
-                     ensure_ascii=False, indent=2))
-    return EXIT_OK
+    print(json.dumps({"mode": "restore", "from": path, "restored": restored, "skipped": skipped,
+                      "failed": failed}, ensure_ascii=False, indent=2))
+    return EXIT_FAILED if failed else EXIT_OK
 
 
 def main() -> int:
@@ -370,15 +369,17 @@ def main() -> int:
 
     action_counts = {"add": 0, "remove": 0}
     subject_counts = {"subject_create": 0, "subject_activate": 0, "subject_disable": 0}
+    failed = 0
     if write:
-        subject_counts = _apply_subjects(service, subject_plan)
-        action_counts, actual = _apply_changes(service, changes)
+        subject_counts, subject_failed = _apply_subjects(service, subject_plan)
+        action_counts, actual, change_failed = _apply_changes(service, changes)
+        failed += subject_failed + change_failed
         seen = {(p["scope"], p["subject"], p["bundle"]) for p in protected}
         protected.extend(p for p in actual
                          if (p["scope"], p["subject"], p["bundle"]) not in seen)
 
         if args.with_personal_repo_admin:
-            _apply_personal_repo_admin(service, conn, facts, owner_of)
+            failed += _apply_personal_repo_admin(service, conn, facts, owner_of)
 
     report = {
         "ts": time.time(),
@@ -390,6 +391,7 @@ def main() -> int:
             "add": action_counts["add"] if write else sum(c["action"] == "add" for c in changes),
             "remove": action_counts["remove"] if write else sum(c["action"] == "remove" for c in changes),
             "protected": len(protected),
+            "failed": failed,
             **subject_counts,
         },
         "changes": changes,
@@ -398,10 +400,13 @@ def main() -> int:
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if args.report_out and not _write_json(args.report_out, report):
         print("报告写入失败，但收敛动作已按上述结果执行")
-    return EXIT_PROTECTED if protected else EXIT_OK
+    if protected:
+        return EXIT_PROTECTED
+    return EXIT_FAILED if failed else EXIT_OK
 
 
-def _apply_personal_repo_admin(service, conn, facts: dict, owner_of: dict) -> None:
+def _apply_personal_repo_admin(service, conn, facts: dict, owner_of: dict) -> int:
+    failed = 0
     for r in facts["personal_repos"]:
         org_id = str(r.get("org_id") or "")
         repo = str(r.get("repo_name") or "")
@@ -423,7 +428,9 @@ def _apply_personal_repo_admin(service, conn, facts: dict, owner_of: dict) -> No
         try:
             service.grant(ref, "repo-admin", scope, granted_by="system")
         except Exception as exc:  # noqa: BLE001
+            failed += 1
             print(f"  WARN repo grant {ref} {scope}: {exc}")
+    return failed
 
 
 if __name__ == "__main__":

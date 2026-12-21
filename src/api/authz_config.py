@@ -280,6 +280,44 @@ def role_capabilities(role_id: str, org_id: str = "",
     return _run(run)
 
 
+@router.get("/role-capabilities-batch")
+def role_capabilities_batch(codes: str = "", org_id: str = "",
+                            user: dict = Depends(get_current_user_or_api_key)):
+    """一次返回多个角色的能力详情，避免前端逐角色请求扇出。"""
+    def run():
+        guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
+        out: dict[str, list] = {}
+        for code in [c.strip() for c in codes.split(",") if c.strip()][:200]:
+            try:
+                out[code] = (authz_local.role_capabilities(code, org_id) or {}).get("items") or []
+            except Exception:  # noqa: BLE001
+                out[code] = []
+        return {"items": out}
+
+    return _run(run)
+
+
+@router.get("/key-bindings")
+def key_bindings(user: dict = Depends(get_current_user_or_api_key)):
+    """一次返回当前用户 API Key 的全部绑定，供前端在内存分组，替代逐 Key 请求。"""
+    def run():
+        from src.api.db_setup import db, db_lock
+
+        with db_lock:
+            rows = db.execute(
+                "SELECT id FROM api_tokens WHERE user_id=? AND revoked=0",
+                (str(user.get("id") or ""),),
+            ).fetchall()
+        refs = {f"key:{r[0]}" for r in rows}
+        if not refs:
+            return {"items": []}
+        items = [b for b in authz_local.list_bindings(limit=BINDING_LIST_LIMIT)
+                 if str(b.get("subject_ref") or "") in refs]
+        return {"items": items}
+
+    return _run(run)
+
+
 @router.put("/roles/{role_id}")
 def role_upsert(role_id: str, req: BundleUpsert,
                 user: dict = Depends(get_current_user_or_api_key)):

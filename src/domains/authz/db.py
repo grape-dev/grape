@@ -14,8 +14,7 @@ import os
 import sqlite3
 import threading
 from typing import Any
-from urllib.parse import unquote, urlparse
-
+from src.domains.authz.dsn import mysql_connect_kwargs
 from src.domains.authz.schema import (
     DDL_STATEMENTS,
     INDEX_STATEMENTS,
@@ -108,17 +107,8 @@ class _Conn:
         if self.dialect == "mysql":
             import pymysql
 
-            u = urlparse(self.target)
-            kwargs = dict(
-                host=u.hostname,
-                port=u.port or 3306,
-                user=unquote(u.username or ""),
-                password=unquote(u.password or ""),
-                database=(u.path or "").lstrip("/"),
-                charset="utf8mb4",
-                autocommit=False,
-                cursorclass=pymysql.cursors.DictCursor,
-            )
+            kwargs = mysql_connect_kwargs(
+                self.target, autocommit=False, cursorclass=pymysql.cursors.DictCursor)
             if AUTHZ_DB_CONNECT_TIMEOUT_SECONDS is not None:
                 kwargs["connect_timeout"] = AUTHZ_DB_CONNECT_TIMEOUT_SECONDS
             self._raw = pymysql.connect(**kwargs)

@@ -1,4 +1,4 @@
-﻿"""authz 域 · HTTP 路由（第 5 进程 :38085）。
+"""authz 域 · HTTP 路由（第 5 进程 :38085）。
 
 16 个端点：
 - 判定 2：check / check_batch（热路径）

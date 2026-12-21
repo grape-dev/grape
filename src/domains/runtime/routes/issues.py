@@ -5563,7 +5563,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     elif status:
         clauses.append("status=?")
         params.append(status)
-    if scene_id:
+    if isinstance(scene_id, str) and scene_id:
         clauses.append("scene_id=?")
         params.append(scene_id.strip())
     # Issue #926：q 服务端过滤（与 issues_list 同口径：标题/编号 LIKE，参数化）
@@ -5651,7 +5651,7 @@ def _filter_pr_items(pr_items: list[dict], q: str, statuses_set: set,
         out = [it for it in out
                if _needle in str(it.get("title") or "").lower()
                or _needle in str(it.get("issue_number") or "")]
-    if scene_id:
+    if isinstance(scene_id, str) and scene_id:
         _scene = scene_id.strip()
         out = [it for it in out if str(it.get("scene_id") or "").strip() == _scene]
     return out
@@ -5903,8 +5903,10 @@ def list_repo_issues(owner: str, repo: str,
       审计旁路返回并标记 is_synthetic/synthetic_kind。PR 订阅伪卡片（is_pr_event）不受影响。
     """
     from src.api.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
-    from src.domains.mgmt.public import is_org_personal
-    # 会话 token（tk_）只能读其绑定仓库；该路由历史上无仓库门禁，曾导致跨仓读。
+    from src.api.deps import check_repo_access
+    from src.api.authz_pep_guard import guard_repo
+    # 会话 token（tk_）只能读其绑定仓库；check_repo_access 对 session_token 直接放行，
+    # 故此处必须保留显式作用域校验，防止跨仓读。
     if str(user.get("auth_type") or "") == "session_token":
         _session_repo = str(user.get("repo_key") or "")
         _session_bare = _session_repo.split(":", 1)[1] if ":" in _session_repo else _session_repo
@@ -5914,12 +5916,14 @@ def list_repo_issues(owner: str, repo: str,
                 "message": "session token 只能访问其绑定仓库",
                 "session_repo": _session_repo, "target_repo": f"{owner}/{repo}",
             })
-    from src.api.authz_pep_guard import guard_repo
+    # A9 阻断项：列表查询不能再以「活跃组织上下文」或 `_filter_org_id=0` 代替仓库归属校验。
+    # 真实请求经 require_org_member → get_current_user_or_api_key，user 必带 auth_type；有凭据上下文时
+    # 强制走 check_repo_access（JWT/API Key 均校验目标 owner/repo 的可见性，off/shadow 也不能跨组织读）。
+    # 直接调用本函数且无凭据上下文的内部单测仍由 guard_repo 的 off/shadow 模式保持兼容。
+    if user.get("auth_type") and user.get("auth_type") != "session_token":
+        check_repo_access(user, f"{owner}/{repo}")
     # 仓库列表是仓库级读；模式由 GRAPE_AUTHZ_MODE 控制：shadow 记录放行，enforce 才拦。
     guard_repo(user, "repo.issue.read", owner, repo)
-    _org_id = user.get("org_id", 0)
-    _is_personal = is_org_personal(_org_id) if _org_id else True
-    _filter_org_id = 0
     repo_keys = _repo_keys_of(owner, repo)
     # Issue #926 性能补丁（2026-11-04 压测）：repo 可能同时映射 gitcode/github 两个 key
     # （镜像仓），而 `repo_key IN (a,b)` 会让排序退化成"两个分支各自有序再归并"——
@@ -5977,7 +5981,7 @@ def list_repo_issues(owner: str, repo: str,
     elif status:
         clauses.append("status=?")
         params.append(status)
-    if scene_id:
+    if isinstance(scene_id, str) and scene_id:
         clauses.append("scene_id=?")
         params.append(scene_id.strip())
     # Issue #926：q 搜索（标题/编号子串，大小写不敏感）
@@ -5985,10 +5989,8 @@ def list_repo_issues(owner: str, repo: str,
         clauses.append("(LOWER(title) LIKE ? OR CAST(issue_number AS TEXT) LIKE ?)")
         _like = f"%{q.lower()}%"
         params.extend([_like, _like])
-    # 组织隔离
-    if _filter_org_id:
-        clauses.append("org_id=?")
-        params.append(_filter_org_id)
+    # 仓库归属已由 check_repo_access 按 user_repos ∪ 所属组织托管仓对齐校验；
+    # 不再按请求的活跃组织上下文二次过滤 issue.org_id（否则会与 #6981 组织读可见冲突）。
     _build_assignee_filter(assignees, clauses, params)
     where = " AND ".join(clauses)
     _order_dir = "DESC" if sort_order == "desc" else "ASC"

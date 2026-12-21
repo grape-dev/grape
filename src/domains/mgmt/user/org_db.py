@@ -354,6 +354,48 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
         return ok
 
 
+def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: str) -> str:
+    """原子转移组织 owner：目标升 owner、原 owner 降 admin、organization.owner_id 同事务提交。
+
+    返回 ``ok`` / ``not_owner`` / ``target_not_member`` / ``target_is_owner``；
+    任何一步失败回滚，避免出现多 owner 或 owner_id 与成员角色不一致。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+                  (org_id, current_owner_id))
+        row = c.fetchone()
+        if not row or row[0] != "owner":
+            return "not_owner"
+        c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+                  (org_id, target_user_id))
+        tr = c.fetchone()
+        if not tr:
+            return "target_not_member"
+        if tr[0] == "owner":
+            return "target_is_owner"
+        try:
+            c.execute("UPDATE org_member SET role='owner' WHERE org_id=? AND user_id=?",
+                      (org_id, target_user_id))
+            if c.rowcount == 0:
+                db.rollback()
+                return "target_not_member"
+            c.execute("UPDATE org_member SET role='admin' WHERE org_id=? AND user_id=?",
+                      (org_id, current_owner_id))
+            c.execute("UPDATE organization SET owner_id=? WHERE id=?", (target_user_id, org_id))
+            if c.rowcount == 0:
+                raise RuntimeError("ORGANIZATION_NOT_FOUND")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    sync = _authz_sync()
+    if sync:
+        sync.sync_member(org_id, target_user_id, "owner")
+        sync.sync_member(org_id, current_owner_id, "admin")
+    return "ok"
+
+
 def remove_org_member(org_id: str, user_id: str) -> bool:
     """移除成员（owner 不可移除）。"""
     with db_lock:

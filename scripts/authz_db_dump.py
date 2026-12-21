@@ -19,20 +19,18 @@ import argparse
 import json
 import sqlite3
 import sys
-from urllib.parse import unquote, urlparse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.domains.authz.dsn import mysql_connect_kwargs
 
 
 def _connect(target: str):
     if target.startswith("mysql://"):
         import pymysql
 
-        u = urlparse(target)
-        conn = pymysql.connect(
-            host=u.hostname, port=u.port or 3306,
-            user=unquote(u.username or ""), password=unquote(u.password or ""),
-            database=(u.path or "").lstrip("/"), charset="utf8mb4",
-            cursorclass=pymysql.cursors.DictCursor,
-        )
+        kwargs = mysql_connect_kwargs(target, cursorclass=pymysql.cursors.DictCursor)
+        conn = pymysql.connect(**kwargs)
         return conn, "mysql"
     conn = sqlite3.connect(target)
     conn.row_factory = sqlite3.Row

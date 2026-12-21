@@ -2,7 +2,7 @@
 
 业务写入口：src/domains/mgmt/user/org_db.py 的 create_org / add_org_member /
 update_member_role / remove_org_member。失败只记日志，由每日对账兜底。
-仅 GRAPE_AUTHZ_LOCAL=1 时生效（auth 内嵌 mgmt）。
+auth 内嵌 mgmt 时始终启用（enabled() 恒为 True）。
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-﻿"""API Token 认证内核（Issue-45 方式 A / 方式 B）。
+"""API Token 认证内核（Issue-45 方式 A / 方式 B）。
 
 - 方式 A（会话级临时 token，前缀 `tk_`）：按 (repo_key, agent_type[, user_id for chat]) 签发，
   经 `session_key`（task_id / conv_id）定位；**存在即有效，删除即失效**。
