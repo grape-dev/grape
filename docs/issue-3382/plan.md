@@ -8,8 +8,8 @@
 | 四能力载体 | `UuidPkMigration.__init__` 新增 4 个可选参数（默认 `()`/`None`） | 前两批调用点零改动即保证行为不变；单一实现收敛 |
 | 测试 seam | `run(conn=None)` 可选连接参数（默认仍取 session_manager.db） | 手写实现收 `conn` 的测试口径可直接迁移；生产调用不变 |
 | pk_table 自身的亲和列 | 引用列归一循环不豁免 pk_table（首跑会二次重建 organization，表极小） | 覆盖「pk 已迁移但引用列半迁移」的滚动升级中间态，避免死角 |
-| SQLite PK 幂等判据 | PRAGMA 主键列声明是否已字符串族 | 兼容 `INTEGER PRIMARY KEY AUTOINCREMENT` 与裸 `INTEGER PRIMARY KEY` 两种存量写法 |
-| MySQL 列型达标判据 | 字符串族（char/varchar/text 系）即达标，不强转 TEXT→VARCHAR | 全新库 MySQL 上 organization.id/core org_id 为 TEXT，强转会破坏「全新库零改动」 |
+| SQLite PK 幂等判据 | 声明可选能力的迁移按 PRAGMA 主键列声明是否字符串族判定；未声明可选能力的调用保持 DDL 含 AUTOINCREMENT 判据 | 声明可选能力的迁移兼容 `INTEGER PRIMARY KEY AUTOINCREMENT` 与裸 `INTEGER PRIMARY KEY` 两种存量写法；旧调用语义不变 |
+| MySQL 列型达标判据 | 字符串族且长度达标（VARCHAR(N) 目标要求存量 varchar/char 长度>=N；TEXT 目标任意字符串族即达标，不强转 TEXT→VARCHAR） | 防 UUID 静默截断；全新库 MySQL 上组织域目标列不强转过 |
 | MySQL 哨兵 SQL | `col='0' OR col IS NULL`，禁 `col=0` | TEXT/VARCHAR 列与 0 数值比较会把非数字串强转 0 误匹配（root-cause，TestNoZeroSentinelLiterals 锁定） |
 | SQLite 哨兵 SQL | 追加 `OR col IS NULL` | 上游 Spec 明确 NULL → ''；TEXT 亲和无强转误匹配问题 |
 | 危险 DDL | `destructive_ddl_hook` 为 None 时回落 `db_setup._destructive_ddl` | 与目标侧既有重建路径同口径，前两批行为不变 |

@@ -316,11 +316,9 @@ def test_registered_versions_format():
 def test_org_domain_text_migration_registered_for_both_domains():
     """D105 org 域字符串化必须注册，且 domains 同时覆盖 mgmt 与 runtime。
 
-    为什么锁死这条：该迁移的前身 `_normalize_org_domain_text` 只是 db_setup 里
-    一个「未注册」的函数，靠单测直接调用，MySQL 分支也缺，导致存量库 org_id
-    永远是 INT，新代码写 '' 哨兵时新建凭据报 1366。只登记一个域同样会复发：
-    mgmt 进程只跑 mgmt 库，runtime 库的 runtime_credentials/agent_tasks 等
-    8 张表没人转换。
+    为什么锁死这条：只登记一个域会复发：mgmt 进程只跑 mgmt 库，runtime 库的
+    runtime_credentials/agent_tasks 等表没人转换，存量库 org_id 停在数值列，
+    新代码写 '' 哨兵时报 1366。domains 必须同时覆盖 mgmt 与 runtime。
     """
     found = []
     for node in ast.walk(_tree()):

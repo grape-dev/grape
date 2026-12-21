@@ -166,3 +166,22 @@ def test_cross_domain_view_is_skipped_not_written(scratch_db, monkeypatch):
 
     # 视图列快照不得把「转换未完成」判出来（否则非 owner 域永不盖章）
     assert not [b for b in _org_columns_not_text(scratch_db) if b[0] == "events"]
+
+def test_mysql_varchar_shorter_than_36_is_widened(scratch_db, monkeypatch):
+    """存量字符串族但长度 <36 的主键/唯一键成员必须加宽，防 UUID 静默截断。"""
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    with scratch_db.cursor() as c:
+        c.execute("ALTER TABLE organization MODIFY id VARCHAR(10) NOT NULL")
+        c.execute("ALTER TABLE org_member MODIFY org_id VARCHAR(10) NOT NULL")
+    _run(scratch_db)
+    with scratch_db.cursor() as c:
+        c.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH "
+            "FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() "
+            "AND ((TABLE_NAME='organization' AND COLUMN_NAME='id') "
+            "  OR (TABLE_NAME='org_member' AND COLUMN_NAME='org_id'))")
+        lengths = {(r[0], r[1]): r[2] for r in c.fetchall()}
+        assert lengths[("organization", "id")] >= 36, lengths
+        assert lengths[("org_member", "org_id")] >= 36, lengths
+        c.execute("SELECT id FROM organization ORDER BY id")
+        assert c.fetchall() == (("1",), ("2",))

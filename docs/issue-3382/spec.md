@@ -7,7 +7,7 @@
 - `UuidPkMigration`（src/api/uuid_pk_migration.py）扩展四项**默认关闭**的可选能力：
   1. `sentinel_rewrite_cols`：哨兵列改写 `0`/`'0'`/`NULL` → `''`（双后端、幂等）；
   2. `sqlite_text_affinity_cols`：SQLite 引用列亲和归一为 TEXT（整表重建 + CAST 保值，含 pk_table 自身列，覆盖半迁移态）；
-  3. `mysql_col_types`：MySQL 按列目标型放宽（(table, col, target) 显式清单；核心表 org_id 用 TEXT，主键/唯一键成员用 VARCHAR(36)；已是字符串族（含 TEXT）即达标——全新库零改动）；
+  3. `mysql_col_types`：MySQL 按列目标型放宽（(table, col, target) 显式清单；核心表 org_id 用 TEXT，主键/唯一键成员用 VARCHAR(36)；已是字符串族且长度足够即达标（VARCHAR(36) 目标要求存量 varchar/char 的 CHARACTER_MAXIMUM_LENGTH>=36，TEXT 族无上限）——全新库零改动）；
   4. `destructive_ddl_hook`：危险 DDL 钩子（MySQL MODIFY——含 `mysql_col_types` 显式路径——与 SQLite 引用表 RENAME/DROP 统一过 `db_setup._destructive_ddl` cleanup 门槛；被拦下 raise 不盖章；fail-open 异常靠转换后复检列型兜底，不误报成功）。
 - 第一/二批调用参数不变、行为不变（新参数全部默认关闭；未注入钩子时回落 `db_setup._destructive_ddl`，与既有重建路径同口径）。
 - `db_setup.py` 第三批为**一次声明式 `UuidPkMigration(...)` 调用**（`_uuid_pk_org_domain_migration()` 单一声明点）：删净第三批手写双后端实现（`_normalize_org_domain_text` / `_rebuild_organization_text_pk` / `_widen_mysql_org_ids`）与专属常量（`_ORG_DOMAIN_TEXT_COLS` / `_ORG_SENTINEL_COLS`）；引用列清单收敛为 `_ORG_TEXT_COLS`，MySQL 目标型沿用 `_ORG_MYSQL_TEXT_COLS`；`uuid_pk_migration.py` 模块文档「第三批待做」表述更新。
@@ -15,7 +15,7 @@
 ## 实现口径差异（补充记录）
 - **保留目标侧既有口径**（dev-liufei 手写版已验证的行为，不做回退）：MySQL 跨域视图跳过（非 owner 域由 owner 进程转换并盖章）、MODIFY 后逐列复检列型未生效即 raise 不盖章、存量数值 DEFAULT 随 VARCHAR 目标列保留、`202611183007`（SQLite 专用老号，各环境已盖章）继续登记。
 - **TEXT 目标列不保留数值 DEFAULT**：MySQL TEXT/BLOB 系列物理上只接受表达式默认值，字面量 `DEFAULT '0'` 报 1101（`_mysql_widen_explicit` 只对 VARCHAR 目标回填存量数值 DEFAULT）。因此 13 张核心表 org_id（TEXT 目标）MODIFY 后存量数值 DEFAULT（如 `invited_by DEFAULT 0`）被丢弃、隐式默认变 NULL——与上游「NOT NULL/数值 DEFAULT 保留」口径的已知偏差，属 MySQL 物理限制而非实现遗漏；哨兵列由 `sentinel_rewrite_cols` 兜底改写，不依赖列默认值。
-- **SQLite 幂等判据按列声明**：主键列已字符串族即达标（覆盖 `INTEGER PRIMARY KEY AUTOINCREMENT` 与裸 `INTEGER PRIMARY KEY` 两种存量写法），不再只看 DDL 是否含 AUTOINCREMENT。
+- **SQLite 幂等判据**：声明可选能力的迁移按 PRAGMA 主键列声明是否为字符串族判定（覆盖 `INTEGER PRIMARY KEY AUTOINCREMENT` 与裸 `INTEGER PRIMARY KEY` 两种存量写法）；未声明可选能力的调用保持 DDL 含 AUTOINCREMENT 判据，行为不变。
 - **版本号**：`202611183007`（SQLite 专用）与 `202611190100`（domains mgmt+runtime，`_ORG_TEXT_MIGRATION_VERSION`）均保持原号——迁移台账按版本号判已执行，改号/删号会让已盖章环境永久跳过。
 
 ## 范围

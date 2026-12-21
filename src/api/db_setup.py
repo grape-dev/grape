@@ -2601,6 +2601,9 @@ _ORG_MYSQL_TEXT_COLS = (
     ("org_member", "invited_by", "VARCHAR(36)"),
     ("org_invitation", "org_id", "VARCHAR(36)"),
     ("org_invitation", "inviter_id", "VARCHAR(36)"),
+    # 组织下派/上下文表与 _ORG_TEXT_COLS 同清单（老库旧 DDL 为 INTEGER org_id）
+    ("grape_t_org_dispatch", "org_id", "TEXT"),
+    ("grape_t_org_context", "org_id", "TEXT"),
 ) + tuple((_t, "org_id", "TEXT") for _t in _ORG_ID_TABLES)
 
 # SQLite 侧同批 TEXT 化的引用列（能力②亲和归一 + 能力①哨兵改写共用同一份清单）：
@@ -2638,19 +2641,20 @@ def _org_columns_not_text(conn=None) -> list:
     c = conn.cursor()
     bad = []
     if get_db_backend() == "mysql":
-        for table, col, _target in _ORG_MYSQL_TEXT_COLS:
+        from src.api.uuid_pk_migration import _mysql_string_adequate
+        for table, col, target in _ORG_MYSQL_TEXT_COLS:
             # 只统计基表：非 owner 域库里这张表是跨域视图，列型是建视图时的快照，
             # 拿它判「转换未生效」会让该域永不盖章（在别域已转换的情况下反复 ERROR）。
             c.execute(
-                "SELECT c.DATA_TYPE FROM information_schema.columns c "
+                "SELECT c.DATA_TYPE, c.CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns c "
                 "JOIN information_schema.tables t "
                 "  ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME "
                 "WHERE c.TABLE_SCHEMA=DATABASE() AND c.TABLE_NAME=%s "
                 "  AND c.COLUMN_NAME=%s AND t.TABLE_TYPE='BASE TABLE'",
                 (table, col))
             row = c.fetchone()
-            if row and (row[0] or "").lower() not in (
-                    "char", "varchar", "tinytext", "text", "mediumtext", "longtext"):
+            if row and not _mysql_string_adequate(row[0], row[1] if len(row) > 1 else None,
+                                                   target):
                 bad.append((table, col, row[0]))
         return bad
     for table, col, _target in _ORG_MYSQL_TEXT_COLS:

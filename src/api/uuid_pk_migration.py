@@ -1,12 +1,9 @@
 """D105 主键 UUID 化通用迁移器（幂等 / 启动期一次性 / SQLite+MySQL 双后端）。
 
-抽象动机：第一批（external_identities）、第二批（grape_accounts + 29 张引用表）、
-第三批（organization/org_member + 核心表 org_id，Issue #3382 声明式接入）是同一套
-迁移形态——主键整型→字符串化保留、引用列 INTEGER→字符串族放宽。收敛为一个
-声明式对象，每批只声明"哪张表、哪些引用列、新 DDL/拷贝列"，执行与幂等判定全部
-复用，不再每批手写一遍双后端分支（D105 三批均已声明式接入，无"第三批待做"）。
+每个批次只声明「哪张表、哪些引用列、新 DDL/拷贝列」，执行与幂等判定都在本模块内复用，
+不再按批次手写双后端分支。
 
-四项可选能力（第三批起用，默认关闭，前两批行为不变）：
+可选能力（默认关闭，仅显式声明时启用）：
 1. sentinel_rewrite_cols：哨兵列改写 0/'0'/NULL → ''（''=全局/未归属；双后端
    同口径。MySQL 侧禁用 =0 数值比较——TEXT/VARCHAR 列与 0 比较会把非数字串
    强转 0 误匹配，'abc'=0 为 TRUE）；
@@ -16,17 +13,17 @@
    （覆盖「主键已迁移但引用列半迁移」的滚动升级中间态）；
 3. mysql_col_types：MySQL 按列目标型放宽（显式 (table, col, target) 清单；
    主键/唯一键成员用 VARCHAR(36)——TEXT 不能进主键/索引（1170），核心表
-   org_id 用 TEXT 与全新库 ADD COLUMN 一致；已是字符串族（含 TEXT）即达标，
+   org_id 用 TEXT 与全新库 ADD COLUMN 一致；已是字符串族且长度足够即达标，
    不强转 TEXT→VARCHAR，全新库零改动）；
 4. destructive_ddl_hook：危险 DDL 钩子——MySQL MODIFY 与 SQLite 引用表 RENAME/DROP
    过注入的 `db_setup._destructive_ddl`（cleanup 门槛）：被拦下（False）raise 不盖章
-   （下次启动重试）；未注入时同样回落 `db_setup._destructive_ddl`（前两批口径不变）；
+   （下次启动重试）；未注入时同样回落 `db_setup._destructive_ddl`；
    钩子对非 MDL 异常 fail-open 返回 True，故转换后必须复检列型，不误报成功。
 
 幂等判据（三态，二次跑零写入）：
 - fresh 库（表不存在）→ 各步骤逐项跳过，走新 DDL
-- 已是目标形态（SQLite 主键列已字符串族 / MySQL id 已 varchar / 引用列已
-  字符串族）→ 直接返回
+- 已是目标形态（SQLite 主键列已字符串族 / MySQL id 与引用列已是字符串族且长度足够）
+  → 直接返回
 - 存量形态 → 执行重建/放宽
 
 耗时说明（MySQL）：MODIFY int→varchar 走 ALGORITHM=COPY 整表重建+重建索引，
@@ -41,6 +38,28 @@ from src.kernel.config import log
 # MySQL「已是字符串族」幂等达标口径（TEXT 也算——全新库 DDL 翻译后主键/核心表
 # org_id 为 TEXT，强转 VARCHAR 会破坏「全新库零改动」）
 _MYSQL_STRING_TYPES = ("char", "varchar", "tinytext", "text", "mediumtext", "longtext")
+_MYSQL_TEXT_TYPES = ("tinytext", "text", "mediumtext", "longtext")
+
+
+def _mysql_string_adequate(dtype, max_len, target=None) -> bool:
+    """MySQL 列是否已达目标形态。
+
+    VARCHAR(N) 目标（主键/唯一键成员）要求字符串族且可容纳 N 字符；TEXT 族无长度
+    上限，存量 varchar/char 必须 CHARACTER_MAXIMUM_LENGTH>=N——否则 UUID 会被静默
+    截断。TEXT（或未指定目标）时任意字符串族即达标，不强转 TEXT→VARCHAR。
+    """
+    dtype = (dtype or "").lower()
+    if dtype not in _MYSQL_STRING_TYPES:
+        return False
+    if target is None or not str(target).lower().startswith("varchar"):
+        return True
+    if dtype in _MYSQL_TEXT_TYPES:
+        return True
+    try:
+        need = int(str(target).split("(", 1)[1].split(")", 1)[0])
+    except (IndexError, ValueError):
+        need = 36
+    return int(max_len or 0) >= need
 
 
 def _is_string_decl(decl: str) -> bool:
@@ -55,7 +74,7 @@ def _is_string_decl(decl: str) -> bool:
 
 class UuidPkMigration:
     """声明式 UUID 主键迁移：一张主键表 + 可选的 user_id 族引用列放宽，
-    + 四项可选能力（哨兵改写 / SQLite 引用列 TEXT 亲和 / MySQL 按列目标型 /
+    + 可选能力（哨兵改写 / SQLite 引用列 TEXT 亲和 / MySQL 按列目标型 /
     危险 DDL 钩子），全部默认关闭。"""
 
     def __init__(self, pk_table: str, sqlite_create_sql: str = None,
@@ -67,7 +86,7 @@ class UuidPkMigration:
                  mysql_col_types: tuple = (),
                  destructive_ddl_hook=None):
         """
-        pk_table:          主键表名（如 grape_accounts / external_identities）
+        pk_table:          主键表名（如 grape_accounts / organization）
         sqlite_create_sql: SQLite 重建表用的目标形态 CREATE TABLE（TEXT PRIMARY KEY）；
                            **可省略**——缺省时自省生成（sqlite_master DDL 原文改造 +
                            PRAGMA 列清单，见 _auto_sqlite_plan）
@@ -81,7 +100,7 @@ class UuidPkMigration:
                            字符串报 datatype mismatch，普通 INTEGER 列的亲和规则不适用——
                            必须整表重建为 TEXT PRIMARY KEY。此类表是纯引用表（无独立 id 主键），
                            与 pk_table 的主键改造互斥；仅支持自省模式（勿与声明式 DDL 混用），
-                           亦不支持下列四项可选能力（形态互斥，混用即 raise）
+                           与可选能力互斥（形态互斥，混用即 raise）
         sentinel_rewrite_cols:      哨兵改写列清单 ((table, col), ...)——0/'0'/NULL → ''
                            （双后端、幂等；表/列不存在逐项跳过；MySQL 侧先 LIMIT 1 探测
                            再写，避免每次启动全表 UPDATE 大表）
@@ -151,7 +170,7 @@ class UuidPkMigration:
 
     def _mysql_exec_ddl(self, c, ddl: str) -> None:
         """MySQL MODIFY：注入钩子时过 cleanup 门槛，被拦下 raise 不盖章；
-        未注入钩子时直接执行（前两批路径不变）。"""
+        未注入钩子时直接执行。"""
         if self.destructive_ddl_hook is None:
             c.execute(ddl)
             return
@@ -164,8 +183,8 @@ class UuidPkMigration:
     def _run_mysql(self, conn) -> None:
         c = conn.cursor()
         explicit = self.mysql_col_types
-        # 主键列显式声明了目标型（org 批）→ 交由显式清单分支处理（字符串族即达标，
-        # 全新库 TEXT 主键不强转，保「全新库零改动」）；未声明时沿用原判定（前两批不变）
+        # 主键列显式声明了目标型 → 交由显式清单分支处理（按目标型与长度判定，
+        # 全新库 TEXT 主键不强转，保「全新库零改动」）；未声明时走下面的旧主键判定
         id_override = next((tgt for (t, col, tgt) in explicit
                             if t == self.pk_table and col == "id"), None)
         # ① 主键列型——判定"字符串且长度>=36"：varchar 但长度不足会静默截断 UUID
@@ -226,7 +245,7 @@ class UuidPkMigration:
 
     def _mysql_widen_explicit(self, c, conn) -> None:
         """显式 (table, col, target) 清单放宽（org 批）：逐列 information_schema 判定，
-        非字符串族才 MODIFY；已是字符串族（含 TEXT）跳过——全新库零改动。
+        非字符串族或字符串族但长度不足目标 VARCHAR(N) 才 MODIFY；达标跳过——全新库零改动。
         跨域视图（非 owner 域）跳过：视图列是建视图时的快照，ALTER 必 1347，
         由 owner 域进程跑同一条登记迁移并盖章。"""
         altered = 0
@@ -242,15 +261,17 @@ class UuidPkMigration:
                          f"跳过 {col} 转换（由 owner 域进程执行）")
                 continue
             c.execute(
-                "SELECT IS_NULLABLE, DATA_TYPE, COLUMN_DEFAULT FROM information_schema.columns "
+                "SELECT IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COLUMN_DEFAULT "
+                "FROM information_schema.columns "
                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
                 (table, col))
             row = c.fetchone()
             if not row:
                 continue                  # 列不在本库（_ensure_column 兜底前），跳过
-            nullable, dtype, default = row[0], (row[1] or "").lower(), row[2]
-            if dtype in _MYSQL_STRING_TYPES:
-                continue                  # 已是字符串族（幂等；全新库 TEXT 目标列原样保留）
+            nullable, dtype, max_len, default = (
+                row[0], (row[1] or "").lower(), row[2], row[3])
+            if _mysql_string_adequate(dtype, max_len, target):
+                continue                  # 已达标（幂等；全新库 TEXT 目标列原样保留）
             suffix = " NOT NULL" if nullable == "NO" else ""
             # 存量列的数值默认值（invited_by DEFAULT 0 一类）跟着列一起保留，否则
             # 未显式赋值的 INSERT 从 0 变 NULL，哨兵口径不一致。TEXT 系列在 MySQL
@@ -259,15 +280,18 @@ class UuidPkMigration:
                 suffix += f" DEFAULT '{default}'"
             self._mysql_exec_ddl(c, f"ALTER TABLE {table} MODIFY {col} {target}{suffix}")
             # fail-open 兜底：_destructive_ddl 对非 MDL 异常只记 WARNING 仍返回 True——
-            # 「转换成功」必须复检列型，否则把失败读成成功（不盖章靠这里 raise）
+            # 「转换成功」必须复检列型（含长度），否则把失败读成成功（不盖章靠这里 raise）
             c.execute(
-                "SELECT DATA_TYPE FROM information_schema.columns "
+                "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns "
                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
                 (table, col))
-            got = str((c.fetchone() or [""])[0] or "").lower()
-            if got not in _MYSQL_STRING_TYPES:
+            got_row = c.fetchone() or ("", None)
+            got = str(got_row[0] or "").lower()
+            got_len = got_row[1] if len(got_row) > 1 else None
+            if not _mysql_string_adequate(got, got_len, target):
+                shown = f"{got or '?'}({got_len})" if got_len is not None else (got or "?")
                 raise RuntimeError(
-                    f"uuid-pk migration: {table}.{col} MODIFY 未生效（仍为 {got or '?'}）"
+                    f"uuid-pk migration: {table}.{col} MODIFY 未生效（仍为 {shown}）"
                     "→ 本次不盖章，下次启动重试（COPY 锁写，需低峰/维护窗口）")
             altered += 1
             log.info(f"uuid-pk migration (MySQL): {table}.{col} {dtype} -> {target}{suffix}")
@@ -319,11 +343,17 @@ class UuidPkMigration:
                                          "勿声明 DDL/拷贝 SQL（uid pk 列与 id 主键改造互斥）")
                     self._sqlite_rebuild_pk(c, create_sql)
             else:
-                # 幂等判定看主键列声明是否已字符串族（存量 DDL 可能是
-                # AUTOINCREMENT 或裸 INTEGER PRIMARY KEY 两种写法）
-                decl = next((r[2] or "" for r in c.execute(
-                    f"PRAGMA table_info({self.pk_table})").fetchall() if r[1] == "id"), None)
-                if decl is not None and not _is_string_decl(decl):
+                if (self.sqlite_text_affinity_cols or self.sentinel_rewrite_cols
+                        or self.mysql_col_types):
+                    # 声明可选能力的迁移按 PRAGMA 主键列声明判定（兼容
+                    # AUTOINCREMENT 与裸 INTEGER PRIMARY KEY 两种存量写法）
+                    decl = next((r[2] or "" for r in c.execute(
+                        f"PRAGMA table_info({self.pk_table})").fetchall() if r[1] == "id"), None)
+                    needs_rebuild = decl is not None and not _is_string_decl(decl)
+                else:
+                    # 未声明可选能力的调用保持既有判据：DDL 含 AUTOINCREMENT 才重建
+                    needs_rebuild = "AUTOINCREMENT" in create_sql
+                if needs_rebuild:
                     self._sqlite_rebuild_pk(c, create_sql)
         # 能力②：引用列 TEXT 亲和归一（含 pk_table 自身列——覆盖主键已迁移
         # 但引用列半迁移的滚动升级中间态；表/列不存在逐项跳过）
@@ -334,16 +364,39 @@ class UuidPkMigration:
             self._sqlite_rewrite_sentinels(c)
         conn.commit()
 
-    def _sqlite_rebuild_pk(self, c, create_sql: str) -> None:
-        """主键表整表重建（自省/声明式三件套），RENAME/DROP 过危险 DDL 钩子。"""
-        # 部署全自动守则：判定过幂等（必有改动）后先自动备份再重建；备份失败不阻断迁移
+    def _sqlite_rebuild(self, c, table: str, create_stmt: str, copy_stmt: str,
+                        index_sqls, *, backup_tag: str, log_msg: str,
+                        drop_old_first: bool = False) -> None:
+        """SQLite 整表重建公共骨架：备份 → RENAME 旧表 → CREATE 新表 → COPY 数据 →
+        DROP 旧表 → 重建显式索引。RENAME/DROP 过危险 DDL 钩子；备份失败不阻断迁移。"""
         try:
             from src.kernel.session_manager import _db_path, _backup_db
-            bak = _backup_db(_db_path, tag=f"pre-uuid-{self.pk_table}")
+            bak = _backup_db(_db_path, tag=backup_tag)
             log.info(f"uuid-pk migration: pre-rebuild backup -> {bak}")
         except Exception as e:
             log.warning(f"uuid-pk migration: pre-rebuild backup failed (继续迁移): {e}")
-        old = f"{self.pk_table}_uuidmig_old"
+        old = f"{table}_uuidmig_old"
+        if drop_old_first:
+            c.execute(f"DROP TABLE IF EXISTS {old}")
+        self._sqlite_ddl(c, f"ALTER TABLE {table} RENAME TO {old}")
+        c.execute(create_stmt)
+        c.execute(copy_stmt)
+        self._sqlite_ddl(c, f"DROP TABLE {old}")
+        for name, isql in index_sqls:
+            # RENAME 会把索引 SQL 里的表名改写为旧表名，重建前替换回新表名
+            isql = isql.replace(f'"{old}"', f'"{table}"').replace(f"'{old}'", f"'{table}'")
+            try:
+                c.execute(isql)
+            except Exception:
+                try:
+                    c.execute(f'DROP INDEX IF EXISTS "{name}"')
+                    c.execute(isql)
+                except Exception as e:
+                    log.warning(f"uuid-pk migration: index rebuild failed on {table}.{name}: {e}")
+        log.info(log_msg)
+
+    def _sqlite_rebuild_pk(self, c, create_sql: str) -> None:
+        """主键表整表重建（自省/声明式三件套），RENAME/DROP 过危险 DDL 钩子。"""
         # 自省模式：未显式声明 DDL 时从 sqlite_master 原文 + PRAGMA 自动生成——
         # DDL 原文改造保证约束/默认值/UNIQUE 零丢失；显式索引（CREATE INDEX）
         # 挂在被 RENAME 的旧表上，DROP 前必须捞出原文、拷贝完成后重建
@@ -356,20 +409,14 @@ class UuidPkMigration:
             create_stmt = create_stmt or gen_create
             copy_stmt = copy_stmt or gen_copy
         else:
+            old = f"{self.pk_table}_uuidmig_old"
             copy_stmt = copy_stmt.replace("__OLD__", old)   # 声明式：占位符替换
-        self._sqlite_ddl(c, f"ALTER TABLE {self.pk_table} RENAME TO {old}")
-        c.execute(create_stmt)
-        c.execute(copy_stmt)
-        self._sqlite_ddl(c, f"DROP TABLE {old}")
-        for isql in index_sqls:
-            # RENAME 会把索引 SQL 里的表名改写为旧表名，重建前替换回新表名
-            isql = isql.replace(f'"{old}"', f'"{self.pk_table}"').replace(f"'{old}'", f"'{self.pk_table}'")
-            try:
-                c.execute(isql)
-            except Exception as e:
-                log.warning(f"uuid-pk migration: index rebuild failed on {self.pk_table}: {e}")
-        log.info(f"uuid-pk migration: {self.pk_table} rebuilt with TEXT PK, "
-                 f"legacy ids stringified (SQLite, {'auto' if self.sqlite_create_sql is None else 'declared'})")
+        self._sqlite_rebuild(
+            c, self.pk_table, create_stmt, copy_stmt, index_sqls,
+            backup_tag=f"pre-uuid-{self.pk_table}",
+            log_msg=(f"uuid-pk migration: {self.pk_table} rebuilt with TEXT PK, "
+                     f"legacy ids stringified (SQLite, "
+                     f"{'auto' if self.sqlite_create_sql is None else 'declared'})"))
 
     def _sqlite_normalize_ref_text(self, c) -> None:
         """引用列 TEXT 亲和归一（能力②）：亲和非字符串族时整表重建 + CAST 保值；
@@ -406,37 +453,18 @@ class UuidPkMigration:
         new_create, _n = _re.subn(_pat, lambda m: m.group(1) + "TEXT", ddl, count=1)
         if _n != 1:
             raise ValueError(f"{table}: DDL 中未找到 {col} INTEGER 列声明，重建中止")
-        # 部署全自动守则：判定过幂等（必有改动）后先自动备份再重建
-        try:
-            from src.kernel.session_manager import _db_path, _backup_db
-            bak = _backup_db(_db_path, tag=f"pre-uuid-{table}")
-            log.info(f"uuid-pk migration: pre-rebuild backup -> {bak}")
-        except Exception as e:
-            log.warning(f"uuid-pk migration: pre-rebuild backup failed (继续迁移): {e}")
-        old = f"{table}_uuidmig_old"
-        c.execute(f"DROP TABLE IF EXISTS {old}")
-        self._sqlite_ddl(c, f"ALTER TABLE {table} RENAME TO {old}")
-        c.execute(new_create)
         _names = ", ".join(r[1] for r in cols)
         _sel = ", ".join(f"CAST({col} AS TEXT)" if r[1] == col else r[1] for r in cols)
-        c.execute(f"INSERT INTO {table} ({_names}) SELECT {_sel} FROM {old}")
+        old = f"{table}_uuidmig_old"
+        copy_stmt = f"INSERT INTO {table} ({_names}) SELECT {_sel} FROM {old}"
         _idx = c.execute("SELECT name, sql FROM sqlite_master "
-                         f"WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
-                         (old,)).fetchall()
-        self._sqlite_ddl(c, f"DROP TABLE {old}")
-        for _name, _isql in _idx:
-            # RENAME 会把索引 SQL 里的表名改写为旧表名（带引号），重建前替换回新表名
-            _isql = _isql.replace(f'"{old}"', f'"{table}"').replace(f"'{old}'", f"'{table}'")
-            try:
-                c.execute(_isql)
-            except Exception:
-                try:
-                    c.execute(f'DROP INDEX IF EXISTS "{_name}"')
-                    c.execute(_isql)
-                except Exception as e:
-                    log.warning(f"uuid-pk migration: index rebuild failed on {table}.{_name}: {e}")
-        log.info(f"uuid-pk migration: {table}.{col} affinity -> TEXT "
-                 f"(rebuilt, CAST preserved, SQLite)")
+                         "WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+                         (table,)).fetchall()
+        self._sqlite_rebuild(
+            c, table, new_create, copy_stmt, _idx,
+            backup_tag=f"pre-uuid-{table}", drop_old_first=True,
+            log_msg=(f"uuid-pk migration: {table}.{col} affinity -> TEXT "
+                     "(rebuilt, CAST preserved, SQLite)"))
 
     def _sqlite_rewrite_sentinels(self, c) -> None:
         """哨兵改写 0/'0'/NULL → ''（能力①，SQLite 侧）：列已归一为 TEXT 亲和，
@@ -479,7 +507,8 @@ class UuidPkMigration:
         copy_sql = (f"INSERT INTO {self.pk_table} ({', '.join(cols)}) "
                     f"SELECT {sel} FROM {self.pk_table}_uuidmig_old")
         # ③ 显式索引原文（sqlite_autoindex 开头的是 UNIQUE 约束自带索引，DDL 已含，跳过）
-        index_sqls = [r[0] for r in c.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? "
-            "AND sql IS NOT NULL AND name NOT LIKE 'sqlite_autoindex%'", (self.pk_table,)).fetchall()]
+        index_sqls = c.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name=? "
+            "AND sql IS NOT NULL AND name NOT LIKE 'sqlite_autoindex%'",
+            (self.pk_table,)).fetchall()
         return new_create, copy_sql, index_sqls

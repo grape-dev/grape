@@ -11,7 +11,7 @@ org_id/inviter_id/invited_by 及 13 张核心表 org_id 列为 INTEGER——grap
   强转 0 误匹配，'abc'=0 为 TRUE——根因级哨兵更替）；
 - uuid 写入 owner_id 可查（混型互查根因消除）；
 - 危险 DDL（RENAME/DROP/MODIFY）经 _destructive_ddl 钩子：被拦下 raise 不盖章；
-- 四项新能力默认关闭：前两批（external_identities / grape_accounts）行为不变；
+- 可选能力默认关闭，仅显式声明时启用；
 - 幂等：二次执行亲和判定命中 TEXT 分支且无混型行 → 零写入。
 """
 import os, sqlite3
@@ -243,6 +243,8 @@ class TestOrgDomainTextNormalize:
             assert mysql_types[pair] == "VARCHAR(36)", pair
         for t in _ORG_ID_TABLES:
             assert mysql_types[(t, "org_id")] == "TEXT", t
+        for t in ("grape_t_org_dispatch", "grape_t_org_context"):
+            assert mysql_types[(t, "org_id")] == "TEXT", t
         # 危险 DDL 钩子必须接入 db_setup._destructive_ddl（cleanup 门槛）
         from src.api import db_setup as _ds
         assert mig.destructive_ddl_hook == _ds._destructive_ddl
@@ -253,8 +255,8 @@ class TestOrgDomainTextNormalize:
 
 
 class TestNewCapabilitiesDefaultOff:
-    """四项新能力默认关闭：不带新参数的 UuidPkMigration（前两批形态）
-    不做哨兵改写/引用列亲和归一/危险 DDL 钩子——前两批行为不变锁。"""
+    """可选能力默认关闭：不带新参数的 UuidPkMigration 不做哨兵改写/引用列亲和
+    归一/危险 DDL 钩子，只走主键重建。"""
 
     def test_default_params_empty(self):
         mig = UuidPkMigration(pk_table="organization")
@@ -264,7 +266,7 @@ class TestNewCapabilitiesDefaultOff:
         assert mig.destructive_ddl_hook is None
 
     def test_default_off_no_sentinel_no_affinity(self, tmp_path):
-        """默认关闭：只走主键重建（前两批语义），引用列/哨兵原样不动。"""
+        """默认关闭：只走主键重建，引用列/哨兵原样不动。"""
         db, c = _legacy_db(tmp_path)
         UuidPkMigration(pk_table="organization").run(db)
         db.commit()
@@ -277,7 +279,7 @@ class TestNewCapabilitiesDefaultOff:
                          ).fetchone()[0] == 1
         assert c.execute("SELECT COUNT(*) FROM org_member WHERE invited_by=0"
                          ).fetchone()[0] == 1
-        # owner_id 也不随主键重建改亲和（第三批声明 sqlite_text_affinity_cols 才改）
+        # owner_id 也不随主键重建改亲和（仅显式声明 sqlite_text_affinity_cols 才改）
         assert _decl(c, "organization", "owner_id").upper() == "INTEGER"
 
 
@@ -287,7 +289,7 @@ class TestDestructiveDdlHook:
 
     @staticmethod
     def _declared():
-        """与声明式第三批同参数，但钩子可注入。"""
+        """与 org 域声明同参数，但钩子可注入。"""
         from src.api import db_setup as _ds
         cols = tuple(_ds._uuid_pk_org_domain_migration().sqlite_text_affinity_cols)
         types = tuple(_ds._uuid_pk_org_domain_migration().mysql_col_types)
@@ -395,6 +397,12 @@ def test_new_ddl_declares_text(tmp_path, monkeypatch):
         decl_id = _decl(c, "organization", "id")
         assert decl_id.strip().upper() == "TEXT", decl_id
     assert not bad, f"新 DDL 未字符串亲和化: {bad}"
+    # 全新库迁移三态自检行已达标 → 零数据写入
+    before = db.total_changes
+    _uuid_pk_org_domain_migration().run(db)
+    with db_lock:
+        db.commit()
+    assert db.total_changes == before, "全新库迁移自检应零写入"
 
 
 def _mk_sqlite(tmp_path, table="runtime_credentials", org_decl="INTEGER", name="orgfn.db"):
@@ -498,9 +506,10 @@ class _ScriptedCursor:
     用例覆盖）。
     """
 
-    def __init__(self, table_types, column_rows=None):
+    def __init__(self, table_types, column_rows=None, recheck_row=("varchar", 191)):
         self.table_types = table_types       # {table_name: "VIEW"|"BASE TABLE"}
-        self.column_rows = column_rows or {}  # {(table, col): (IS_NULLABLE, DATA_TYPE, DEFAULT)}
+        self.column_rows = column_rows or {}  # {(table, col): (IS_NULLABLE, DATA_TYPE, MAXLEN, DEFAULT)}
+        self.recheck_row = recheck_row        # MODIFY 后复检返回 (DATA_TYPE, CHARACTER_MAXIMUM_LENGTH)
         self.sql = []
         self.executed = []                    # [(规范化 sql, params)] 逐条记录（含 UPSERT 参数）
         self.rowcount = 0
@@ -517,10 +526,12 @@ class _ScriptedCursor:
             self._rows = [(tt,)] if tt else []
         elif "information_schema.columns" in sql and "IS_NULLABLE" in sql:
             key = tuple((params or (None, None))[:2])
-            row = self.column_rows.get(key, ("YES", "int", "0"))
+            row = self.column_rows.get(key, ("YES", "int", None, "0"))
             self._rows = [row]                      # 存量 int 列（可覆写）
+        elif "information_schema.columns" in sql and "CHARACTER_MAXIMUM_LENGTH" in sql:
+            self._rows = [self.recheck_row]         # 类型复检
         elif "information_schema.columns" in sql:
-            self._rows = [("int",)]                 # 类型复检
+            self._rows = [("int",)]                 # 列存在性探测
         return self
 
     def fetchone(self):
@@ -627,7 +638,7 @@ def test_cleanup_gate_blocks_modify_before_ddl_and_skips_stamp(monkeypatch):
     # ①+③ 拦截路径：首列（organization.id）探测为 INT 基表列 → 门槛拦下 → raise
     cur = _ScriptedCursor(
         {"organization": "BASE TABLE"},
-        {("organization", "id"): ("NO", "int", None)})
+        {("organization", "id"): ("NO", "int", None, None)})
     with pytest.raises(RuntimeError) as ei:
         db_setup._uuid_pk_org_domain_migration().run(_ScriptedConn(cur))
     msg = str(ei.value)
@@ -644,7 +655,7 @@ def test_cleanup_gate_blocks_modify_before_ddl_and_skips_stamp(monkeypatch):
     # ② 注册式迁移整链：同一 fn 抛错 → 执行器吞掉 → 盖章表无该版本
     cur2 = _ScriptedCursor(
         {"organization": "BASE TABLE"},
-        {("organization", "id"): ("NO", "int", None)})
+        {("organization", "id"): ("NO", "int", None, None)})
     conn2 = _ScriptedConn(cur2)
     monkeypatch.setattr(db_setup, "db", conn2)
     registry = [Migration(
@@ -663,3 +674,63 @@ def test_cleanup_gate_blocks_modify_before_ddl_and_skips_stamp(monkeypatch):
     assert not stamped, f"门槛拦截后不得盖章: {stamped}"
     assert not [s for s, _ in cur2.executed
                 if "ALTER" in s.upper() or "MODIFY" in s.upper()], cur2.sql
+
+def test_mysql_explicit_varchar_shorter_than_36_is_widened(monkeypatch):
+    """主键/唯一键成员存量 VARCHAR(<36) 必须 MODIFY——否则 UUID 静默截断。"""
+    from src.api.uuid_pk_migration import UuidPkMigration
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    cur = _ScriptedCursor(
+        {"organization": "BASE TABLE"},
+        {("organization", "id"): ("NO", "varchar", 10, None)},
+        recheck_row=("varchar", 36))
+    UuidPkMigration(
+        pk_table="organization",
+        mysql_col_types=(("organization", "id", "VARCHAR(36)"),),
+    ).run(_ScriptedConn(cur))
+    assert [s for s in cur.sql
+            if s.upper().startswith("ALTER TABLE ORGANIZATION MODIFY ID VARCHAR(36)")], cur.sql
+
+
+def test_mysql_explicit_varchar_36_is_skipped(monkeypatch):
+    """存量 VARCHAR(36) 已达标：不重复 MODIFY（幂等）。"""
+    from src.api.uuid_pk_migration import UuidPkMigration
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    cur = _ScriptedCursor(
+        {"organization": "BASE TABLE"},
+        {("organization", "id"): ("NO", "varchar", 36, None)},
+        recheck_row=("varchar", 36))
+    UuidPkMigration(
+        pk_table="organization",
+        mysql_col_types=(("organization", "id", "VARCHAR(36)"),),
+    ).run(_ScriptedConn(cur))
+    assert not [s for s in cur.sql if s.upper().startswith("ALTER TABLE")], cur.sql
+
+
+def test_undeclared_capabilities_keep_legacy_pk_criterion(tmp_path):
+    """未声明可选能力的迁移沿用 DDL 含 AUTOINCREMENT 判据，不重建裸 INTEGER PK。"""
+    db = sqlite3.connect(str(tmp_path / "legacy_bare.db"))
+    c = db.cursor()
+    c.execute("CREATE TABLE grape_accounts (id INTEGER PRIMARY KEY, name TEXT)")
+    c.execute("INSERT INTO grape_accounts (id, name) VALUES (1, 'a')")
+    db.commit()
+    before = db.total_changes
+    UuidPkMigration(pk_table="grape_accounts").run(db)
+    db.commit()
+    assert _decl(c, "grape_accounts", "id").upper() == "INTEGER"
+    assert db.total_changes == before
+
+
+def test_declared_capabilities_rebuild_bare_integer_pk(tmp_path):
+    """声明可选能力的迁移按 PRAGMA 主键列声明判定，裸 INTEGER PK 老表同样重建。"""
+    db = sqlite3.connect(str(tmp_path / "declared_bare.db"))
+    c = db.cursor()
+    c.execute("CREATE TABLE organization (id INTEGER PRIMARY KEY, name TEXT)")
+    c.execute("INSERT INTO organization (id, name) VALUES (1, 'a')")
+    db.commit()
+    UuidPkMigration(
+        pk_table="organization",
+        sqlite_text_affinity_cols=(("organization", "id"),),
+    ).run(db)
+    db.commit()
+    assert _decl(c, "organization", "id").upper() == "TEXT"
+    assert c.execute("SELECT id FROM organization").fetchone()[0] == "1"
