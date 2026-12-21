@@ -472,7 +472,7 @@ async def start_mgmt_tasks(app) -> dict:
 
     # authz 判定流水留存：全接口 shadow 下每请求一行，按窗口回收避免无界增长（Issue #6922）
     try:
-        # docs/issue-6922/spec.md「不变量与拒绝路径」：mgmt 进程小时级回收，仅在配置窗口后生效；
+        # docs/issue-6922/spec.md requirement「不变量与拒绝路径」：mgmt 进程小时级回收，仅在配置窗口后生效；
         # 未配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时 prune_decisions 不回收（窗口 0）。
         DECISION_RETENTION_LOOP_SECONDS = 3600
 
