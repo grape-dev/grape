@@ -86,9 +86,10 @@ hook 被真删后的修复全部在「查询 webhook」阶段失败（GitHub 基
      可确认线上实际生效的档位。
    - 作用域：第三档只服务 `/host` 与 `/repair-host`；写长期凭据与轮换验签密钥的接口
      （`bot-token` / `rebuild-webhook` / `generate-webhook-secret`）传
-     `allow_vcs_tier=False`，仍只认原托管人或**真**平台管理员。设置页「一键修复」因此
-     排成 `webhook/rebuild` → `rehost` → `repair-host` 三级降级：前两步 403 时前端自动
-     落到 `/repair-host`，保证「同仓管理员点一键修复」这条路通。
+     `allow_vcs_tier=False`——关掉的只是第三档，①②（已登记组织归属的 owner/admin）
+     照常放行，完整口径是「原托管人 / 已登记组织 owner-admin / 平台管理员」。设置页
+     「一键修复」因此排成 `webhook/rebuild` → `rehost` → `repair-host` 三级降级：前两步
+     403 时前端自动落到 `/repair-host`，保证「同仓管理员点一键修复」这条路通。
    - 失败即拒绝，不 fail-open：归属反查（`organization.org_repo_key`）异常按「归属未知」
      处理（直接 403、不进第三档），`repair_host` 的归属行读取异常返回 503
      `REPO_OWNERSHIP_CHECK_UNAVAILABLE`——DB 抖动不能让上游角色顶替组织边界。

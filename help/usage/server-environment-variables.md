@@ -189,6 +189,7 @@
 | `GRAPE_REPO_404_BREAKER_COOLDOWN_S` | 仓库身份 404 短熔断：开后冷却秒（冷却期内直接 404 不打上游） | `30` | `api/git_repo_api.py` |
 | `GRAPE_REPO_404_STATE_MAX` | 仓库身份 404 状态表条目上界，超限清理窗口外且未熔断条目（防无界增长） | `4096` | `api/git_repo_api.py` |
 | `GRAPE_REPO_BOT_NAMES_CACHE_TTL_S` | bot 账号名单进程内缓存 TTL（秒） | `60` | `api/git_repo_api.py` |
+| `GRAPE_REPO_TAKEOVER_VCS_TIER` | 托管归属第三档开关（Issue #7632）：是否允许「该仓 VCS maintainer 以上」接管孤儿托管行；`0/false/no/off` 关闭整档，只保留平台组织归属两档（关闭后组织命名空间仓的接管死锁会复现） | `1` | `domains/mgmt/routes/repos.py` |
 | `GRAPE_BOT_IDENTITY_CACHE_MAX` | bot 账号身份事实缓存条目上限（防无界增长；峰值规模与 /user 时延待测） | `1024` | `api/git_repo_api.py` |
 | `GRAPE_LATEST_MSG_WARN_WINDOW` | `latest_task_messages` 失败留痕节流窗口秒（同 task 窗口内最多一条 WARNING） | `600`（`<undecided: pending-values>`） | `domains/runtime/public/__init__.py` |
 | `GRAPE_LATEST_MSG_WARN_MAX_KEYS` | `latest_task_messages` 告警节流表条目上界（超限淘汰最早，防无界增长；超过硬顶 65536 按硬顶收敛） | `1024`（`<undecided: pending-values>`） | `domains/runtime/public/__init__.py` |

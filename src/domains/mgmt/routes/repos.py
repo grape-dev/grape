@@ -2127,9 +2127,11 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
     解除托管，所以拿它作接管依据与既有闸门同口径（``_probe_vcs_maintainer``）。
 
     **作用域限制**（安全评审）：③ 只对「接管/修复托管」生效，由调用方用
-    ``allow_vcs_tier=False`` 关掉——写入长期凭据或轮换验签密钥的接口
-    （bot-token / rebuild-webhook / generate-webhook-secret）仍只认原托管人或平台 admin，
-    避免把放行面从「能修托管」扩到「能换长期凭据」。
+    ``allow_vcs_tier=False`` 关掉。关掉的只是**第三档**：①②（托管行 ``org_id`` /
+    ``organization.org_repo_key`` 指向的组织 owner/admin）照常放行——它们是 DB 已登记的
+    归属事实，不属于上游探测。所以写长期凭据的接口（``bot-token`` / ``rebuild-webhook`` /
+    ``generate-webhook-secret``）的完整口径是「原托管人 / 已登记组织的 owner-admin /
+    平台管理员」，只是不再接受「该仓 VCS maintainer」（CS2-05：注释与实现对齐）。
 
     普通成员、跨组织 403；请求体自报的 ``org_id`` 不参与判定（不是归属证据）。
     每次放行都落 ``repos_host_takeover`` 审计（旧/新托管人 + 依据档位 + vcs_role）。

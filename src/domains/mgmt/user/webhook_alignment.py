@@ -182,8 +182,8 @@ def _record_outcome(provider: str, outcome: str) -> None:
 #: 已登记 docs/issue-7632/plan.md 待决策清单。
 FAILURE_RECONCILE_COOLDOWN_SEC = 60
 
-#: 冷却表条数上限（条）。来源：2026-12-21 只读统计现网管理库 managed_repos 表约 1.2k 行、
-#: 仓数相当，其中绝大多数仓已有 hook。4096 = 该量级的数倍，单实例接管全量
+#: 冷却表条数上限（条）。来源：2026-12-21 只读统计生产托管表约千行量级、仓数相当，
+#: 其中绝大多数仓已有 hook。4096 = 该量级的数倍，单实例接管全量
 #: 仍有充足余量；越界按最近使用淘汰最旧条目，只降低节流命中率，不改变判定语义。
 _FAILURE_RECONCILE_MAX = 4096
 
@@ -460,8 +460,8 @@ def reconcile_after_host_failure(repo_key: str, *, token: str = "", owner: str =
         return {"repo_key": rk, "action": "unknown", "webhook_id": 0}
 
 
-def _reconcile_after_failed_build(repo_key: str, owner: str, repo: str,
-                                  candidates, webhook_url: str, err) -> str:
+def _reconcile_after_failed_build(repo_key: str, candidates, webhook_url: str,
+                                  err) -> str:
     """建 hook 失败后的统一收口（Issue #7632）：只按上游事实决定凭据去留。
 
     此前三处失败出口都以本地推断（``removed`` / 删除接口返回 404）为依据直接
@@ -474,6 +474,9 @@ def _reconcile_after_failed_build(repo_key: str, owner: str, repo: str,
 
     无条件返回 ``reused / missing / unknown / cooled / skipped_no_token`` 之一
     （CS2-05：注释此前写「unverified」，与动作集不符）。
+
+    CS1-04：owner/repo 不再作为独立入参——它们总能从 ``repo_key`` 解析出来，
+    两个入参只制造「传错一个就静默对账错仓」的空间。
     """
     tokens: list[str] = []
     if isinstance(candidates, str):
@@ -493,7 +496,7 @@ def _reconcile_after_failed_build(repo_key: str, owner: str, repo: str,
         if not _tok:
             continue
         out = reconcile_after_host_failure(
-            repo_key, token=_tok, owner=owner, repo=repo,
+            repo_key, token=_tok,
             webhook_url=webhook_url or "", reason=str(err)[:_ERR_TEXT_MAX])
         _action = str(out.get("action") or "")
         _last = _action or _last
@@ -1007,7 +1010,7 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         # 终态（仓库已删除/迁移/无管理员）是仓库级结论，不再用 hook 级对账覆盖它。
         if not _terminal:
             _reconcile_action = _reconcile_after_failed_build(
-                repo_key, _owner, _repo, _candidates, _url, e)
+                repo_key, _candidates, _url, e)
             if _reconcile_action:
                 log.info(f"webhook alignment: {repo_key} failure reconcile={_reconcile_action}")
         return {"repo_key": repo_key,
@@ -1279,8 +1282,7 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     except Exception as e:  # noqa: BLE001 - 删旧/建新失败：按上游事实收敛凭据
         # Issue #7632：不再据 `removed` 清凭据（404=我们记的 id 不在，≠上游无
         # hook）；交由一次对账决定复用或清理，无法判定则不动。
-        _reconcile_after_failed_build(repo_key, owner, repo,
-                                      _candidates, url, e)
+        _reconcile_after_failed_build(repo_key, _candidates, url, e)
         _record_outcome(provider, "failed")
         _audit_webhook_event("webhook.rebuild", {
             "repo_key": repo_key, "provider": provider, "action": "failed",

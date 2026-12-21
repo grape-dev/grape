@@ -583,7 +583,7 @@ class TestAlignFailureExitReconciled:
         try:
             _seed_row(repo_key, webhook_id=321, secret="s3cret")
             assert wa._reconcile_after_failed_build(
-                repo_key, owner, "repo", [("bot", "")],
+                repo_key, [("bot", "")],
                 "https://grape.example.com/webhook/gitcode", "boom") == "skipped_no_token"
             row = _row(repo_key)
             assert row[0] == 321
@@ -614,7 +614,7 @@ class TestReconcileCandidateFallback:
             with patch("src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
                        lambda provider: _hcfg(_find)):
                 action = wa._reconcile_after_failed_build(
-                    repo_key, owner, "repo",
+                    repo_key,
                     [("bot", "bad"), ("owner", "good")],
                     "https://grape.example.com/webhook/gitcode", "boom")
             assert action == "reused"
