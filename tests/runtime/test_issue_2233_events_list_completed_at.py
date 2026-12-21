@@ -57,7 +57,7 @@ def _list_events():
 
 
 BACKFILL_MIGRATION_NAME = "backfill_events_terminal_completed_at_2233"
-BACKFILL_MIGRATION_VERSION = "202612210001"
+BACKFILL_MIGRATION_VERSION = "202612210004"
 
 
 def _backfill():
@@ -111,3 +111,26 @@ def test_admin_confirm_convergence_writes_completed_at_visible_in_list():
     row = _list_events()[running_seq]
     assert row["status"] == "completed"
     assert row["completed_at"], "收敛为 completed 必须同事务写 completed_at"
+
+
+def test_timeout_convergence_writes_completed_at_visible_in_list():
+    """写入层：timeout 属终态，经统一出口收敛后同样落 completed_at 并在列表可见。
+
+    `from_statuses` 传生成器：占位符与参数须取自同一份物化结果，否则 `IN ()`
+    匹配不到行、completed_at 留空。
+    """
+    running_seq = 22337
+    _seed(running_seq, "running", "")
+    from src.domains.runtime.event_terminal import finalize_events_terminal
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        finalized = finalize_events_terminal(
+            c, status="timeout", from_statuses=(s for s in ("running",)),
+            repo_key=REPO_KEY, issue_id="#1")
+        db.commit()
+
+    assert finalized == 1
+    row = _list_events()[running_seq]
+    assert row["status"] == "timeout"
+    assert row["completed_at"], "timeout 终态必须同事务写 completed_at"
