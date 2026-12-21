@@ -45,6 +45,12 @@ class UpstreamAPIError(RuntimeError):
         self.status_code = int(status_code)
         self.message = message or ""
         self.provider = provider
+        # Issue #7347：PAT 403 → 同用户 OAuth 回落的结果标记（默认「未触发」）。
+        # retry_uncertain=True 表示写请求的回落重试以 5xx/超时/网络异常告终——
+        # 这次写可能已被上游受理，api 层据此按写超时契约（#1940/#2084）转 504 + uncertain。
+        self.retry_uncertain = False
+        self.retry_error = ""
+        self.retry_status = 0
         # Issue #6045：保留上游 request-id（响应头优先，其次错误文本内嵌），
         # 供 repo_archived 结构化错误与失败证据留痕使用。
         try:
@@ -339,6 +345,259 @@ def upstream_timeout_seconds(default: float = 25.0) -> float:
     return v if v > 0 else default
 
 
+# Issue #7347：上游把「无仓库作用域的 PAT」当匿名处理的 403 特征（GitCode 实测
+# `{"error_code_name":"UN_KNOW","error_message":"403 Forbidden - Unauthorized access"}`）。
+# CS3-08 复审：英文特征串是上游**辨识度最高的匿名签名**，直接命中即可；
+# 裸「未授权」单独出现时区分度低（可能只是文案里的一句话），必须同时带 403 才算数，
+# 避免把「账号/仓库权限不足」的中文提示误判成「令牌无作用域」而多打一次上游。
+_PAT_SCOPE_DENIED_HINTS = ("un_know", "unauthorized access")
+_PAT_SCOPE_DENIED_WEAK_HINTS = ("未授权",)
+
+
+def _repo_key_from_api_url(url: str, provider: str) -> str:
+    """从上游 API URL 取 ``<provider>:<owner>/<repo>``（取不到就空串，仅用于审计字段）。
+
+    CS1-18 复审：provider 由**调用方显式传入**，不再按主机名子串猜平台——回落只接在
+    GitCode 的两条通道上，猜出来的 github/gitee/gitlab 分支既不可达，也会把自建域名
+    （github.<corp>、自建 GitLab）错标成 gitcode。
+    """
+    try:
+        import re as _re
+        m = _re.search(r"/repos/([^/]+)/([^/?#]+)", str(url or ""))
+        if not m:
+            return ""
+        return f"{provider}:{m.group(1)}/{m.group(2)}"
+    except Exception:  # noqa: BLE001 - 审计字段派生失败不影响主流程
+        return ""
+
+
+def _audit_pat_scope_fallback(token, url: str, ok: bool, write: bool = False) -> None:
+    """记一条「PAT 无仓库作用域 → 回落 OAuth」的凭据使用审计（只增不改，失败不阻断）。
+
+    用于事后盘点「谁还在用弱 PAT」：operation 区分 ok / failed，user_id 是凭据归属者，
+    repo_key 是本次打到的仓库。走既有 credential_usage_log 异步队列，主流程零阻塞。
+
+    CS8-08 复审（隐性契约显式化）：本审计**只到用户级**——``credential_id`` 恒为空串，
+    因为取令牌的层（``get_user_token_for`` → ``get_credential``）只返回凭据内容、不返回
+    凭据行 id。同一用户有多条 PAT 时本审计无法指认是哪一条；要指认需把凭据行 id 与令牌
+    一起上移（与「凭据替换」决策同源），当前刻意不做，避免为此改动取令牌契约。
+    """
+    try:
+        from src.kernel.persistence.credential_usage_log import log_usage
+        log_usage(
+            "",
+            user_id=str(getattr(token, "user_id", "") or ""),
+            credential_kind="user_credentials",
+            operation="pat_403_oauth_fallback_" + ("ok" if ok else "failed"),
+            # 读写分开记：写请求被同一账号的登录授权「代做」必须事后可查（#7347 需求口径
+            # 就是读写都要回落）。operation 值保持不变——告警与「谁还在用弱 PAT」的既有
+            # 查询按 operation 精确匹配；写与否放进 executor_context，那里本来就没有
+            # 精确匹配的消费方。
+            executor_context="vcs_proxy_write" if write else "vcs_proxy",
+            repo_key=_repo_key_from_api_url(url, "gitcode"))
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断业务（与 log_usage 自身语义一致）
+        log.debug(f"pat_403_fallback audit skipped: {e}")
+
+
+def _note_unmatched(token, text: str) -> None:
+    """记一次「403 但报文不像匿名」的未命中（同一令牌对象只记一次）。
+
+    这不是错误：真实权限拒绝就该不重试。计量它只为回答「回落是不是已经不生效了」——
+    上游改文案时，ok/failed 会掉到 0 而本序列上涨。
+    """
+    try:
+        if getattr(token, "_pat_fb_unmatched", False):
+            return
+        token._pat_fb_unmatched = True
+    except Exception:  # noqa: BLE001 - 只读令牌打不了标记时照常计量
+        pass
+    try:
+        from src.kernel.pat_fallback_metrics import record as _record
+        _record("unmatched")
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"pat_403_fallback unmatched metric skipped: {e}")
+    log.debug(f"pat_403_fallback_unmatched user={getattr(token, 'user_id', '') or '-'} "
+              f"excerpt={(text or '')[:120]!r}")
+
+
+def pat_403_fallback_token(token, status_code, message) -> str:
+    """Issue #7347：上游 403 且本次凭据是「凭据域 PAT」→ 返回同一用户的备用令牌。
+
+    背景：平台取用户令牌的解析序是「① 凭据域 PAT 优先 → ② 登录域 OAuth 兜底」，但两条
+    令牌的上游权限并不等价——用户手工建的 PAT 可能只带身份、没有仓库作用域
+    （`GET /user` 200、`GET /user/repos` 200，但读 issue/评论/PR 一律 403，公开仓也 403），
+    上游返回体与完全匿名请求逐字一致。此时把 403 解释成「账号没权限」会把人引去改仓库
+    成员关系，而真正的处置是「换一条有仓库作用域的令牌」。
+
+    只在以下前提下返回备用令牌（其余一律返回空串 = 行为与改动前完全一致）：
+      - 403；
+      - token 明确标注 ``credential_kind == "pat"`` 且带惰性备用回调；
+      - 403 既不是「仓库已归档」（CH.00905403 等特征）也不是「账号安全策略」——这两类与
+        令牌无关，重试用另一条令牌也不会好，只会多打一次上游；
+      - 备用令牌存在且与当前令牌不同。
+    写操作在 403 下必然未落地，因此重试对 POST/PUT/PATCH/DELETE 同样安全。
+
+    可关闭：``GRAPE_PAT_403_OAUTH_FALLBACK=0``（或 false/off/no）→ 任何 403 都不回落，
+    行为退回未引入本机制之前的样子（回滚不需要改代码）。
+    """
+    if str(os.environ.get("GRAPE_PAT_403_OAUTH_FALLBACK", "1")).strip().lower() in (
+            "0", "false", "off", "no"):
+        return ""
+    try:
+        if int(status_code or 0) != 403:
+            return ""
+    except Exception:
+        return ""
+    if str(getattr(token, "credential_kind", "") or "") != "pat":
+        return ""
+    text = str(message or "")
+    try:
+        from src.kernel.repo_archive import classify as _archive_classify
+        if _archive_classify(403, text):
+            return ""
+    except Exception as e:  # noqa: BLE001 - 分类器不可用不得成为重试的阻塞理由
+        log.debug(f"pat_403_fallback: archive classify skipped: {e}")
+    try:
+        from src.kernel.account_security import is_account_security_blocked
+        if is_account_security_blocked(403, text):
+            return ""
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"pat_403_fallback: account security classify skipped: {e}")
+    # 只认「这条令牌根本没被当作有权限的凭据」这一种 403 形态（上游把请求当匿名处理）。
+    # 真实的仓库权限拒绝（需要维护者权限 / CH.xxx 业务码等）不重试——换令牌也不会过，
+    # 只会多打一次上游并掩盖原始原因。
+    getter = getattr(token, "pat_fallback", None)
+    if not callable(getter):
+        return ""
+    _low = text.lower()
+    _signature = any(_hint in _low for _hint in _PAT_SCOPE_DENIED_HINTS) or (
+        any(_hint in text for _hint in _PAT_SCOPE_DENIED_WEAK_HINTS) and "403" in text)
+    if not _signature:
+        # 403 + 是 PAT + 有备用令牌，但报文不像「匿名」→ 按真实权限拒绝处理，不重试。
+        # 单独计量：上游哪天改文案，ok/failed 会归零而这条会涨，判据漂移才看得见。
+        _note_unmatched(token, text)
+        return ""
+    try:
+        alt = str(getter() or "")
+    except Exception as e:  # noqa: BLE001 - 备用令牌取不到就按原样失败
+        log.warning(f"pat_403_fallback: alternate token lookup failed: {e}")
+        return ""
+    return "" if not alt or alt == str(token) else alt
+
+
+def retry_pat_scope_403(method: str, url: str, token, resp, send):
+    """Issue #7347 回落的**唯一入口**（JSON 与 form 两条通道共用）。
+
+    架构守护 A8：此前 JSON 通道（`_req`）与 form 通道（`gitcode_req_form`）各自实现一份
+    「判据 → 日志 → 审计 → 异常重建」，四处都要人工同步，且 form 侧重抛的异常不带响应头
+    （`request-id` 留证只剩 JSON 侧）。现在判据、留痕、审计、指标、异常重建全在本函数内，
+    两个通道只传自己的发送回调。
+
+    返回 send(备用令牌) 的结果；判据未命中返回 ``None``（调用方按原样抛原始 403）。
+
+    回落再次失败时抛原始 403（带上游响应头），失败状态码与报文与首个 403 一致；
+    例外是**写请求**且重试以 5xx/超时/网络异常告终：那时写可能已在上游落地，
+    异常带 ``retry_uncertain``，由 api 层按写超时契约（#1940/#2084）转 504 + uncertain。
+    读请求无副作用，始终维持原 403。
+    """
+    _alt = pat_403_fallback_token(token, resp.status_code, resp.text)
+    if not _alt:
+        return None
+    _path = str(url).split("?", 1)[0]
+    _is_write = str(method).upper() != "GET"
+    # 一次逻辑请求（如一次全量翻页 = 多个上游请求）只留一条 WARNING、一行审计、
+    # 一个「受影响请求」计数；每次回落仍各记一个 attempt 计数。
+    _first = _mark_first_fallback(token)
+    _line = (f"pat_403_fallback_oauth method={method} path={_path} status=403 "
+             f"write={1 if _is_write else 0} "
+             f"reason=pat_without_repo_scope user={getattr(token, 'user_id', '') or '-'}")
+    if _first:
+        log.warning(_line)
+    else:
+        log.debug(_line + " repeat=1")
+    try:
+        _data = send(_alt)
+    except Exception as _fe:  # noqa: BLE001 - 回落只为「救回成功」
+        # 回落再次失败：**读请求**对外错误与改动前逐字一致（同一个 403 + 上游原文），
+        # 不把备用令牌那条的新错误（可能是 404/其它状态码）透出去；写请求若重试以
+        # 5xx/超时/网络异常告终，由下方 `retry_uncertain` 标记交给 api 层转 504 + uncertain。
+        log.warning(f"pat_403_fallback_failed method={method} path={_path} "
+                    f"write={1 if _is_write else 0} "
+                    f"err={type(_fe).__name__} status={getattr(_fe, 'status_code', '')} "
+                    f"user={getattr(token, 'user_id', '') or '-'}")
+        if _first:
+            _audit_pat_scope_fallback(token, url, ok=False, write=_is_write)
+        _record_fallback_metric(ok=False, token=token)
+        _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                 headers=getattr(resp, "headers", None))
+        # 写请求的「可能已落地」：首个 403 确实表示未被受理，但重试用的是另一条凭据，
+        # 若它返回 5xx / 超时 / 网络异常，这次写**可能已被上游受理**、只是结果没回来。
+        # 此时仍对外报 403「未被受理」会诱导客户端重复提交（重复标签/重复评论），
+        # 故打 retry_uncertain 标记，由 api 层按既有写超时契约（#1940/#2084）转成
+        # 504 + uncertain + request_id + 回读指引。读请求无副作用，维持原 403 不变。
+        _fe_status = getattr(_fe, "status_code", None)
+        if str(method).upper() != "GET" and (_fe_status is None or int(_fe_status) >= 500):
+            _orig.retry_uncertain = True
+            _orig.retry_error = type(_fe).__name__
+            _orig.retry_status = _fe_status if _fe_status is not None else 0
+        raise _orig
+    if _first:
+        _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
+    _record_fallback_metric(ok=True, token=token)
+    # Issue #7347：救回来的同时把「本次用了备用凭据」带上去，端点据此给用户一次提示——
+    # 否则静默兜底会让用户永远不知道要修那条 PAT。只记「谁」，仓库/平台由端点按自己的
+    # owner/repo 补全（URL 里的 owner-only 形态拼不出可信 repo_key，见 _repo_key_from_api_url）。
+    try:
+        from src.kernel.pat_fallback_notice import record_notice as _notice
+        _notice(getattr(token, "user_id", ""))
+    except Exception as e:  # noqa: BLE001 - 提示失败不影响救回本身
+        log.debug(f"pat_403_fallback notice skipped: {e}")
+    return _data
+
+
+def _claim_once(token, attr: str) -> bool:
+    """在同一令牌对象上把 ``attr`` 标记为已用，返回本次是否为首次。
+
+    令牌对象 ≈ 一次调用链（``get_user_token_for`` 每次取值新建，翻页循环里复用同一个），
+    所以这是「按逻辑请求去重」的可用近似。拿不到可写令牌时按「每次都记」处理：
+    多一条日志或一次计数可以接受，吞掉信号不行。
+    """
+    try:
+        if getattr(token, attr, False):
+            return False
+        setattr(token, attr, True)
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _mark_first_fallback(token) -> bool:
+    """本次是否为该令牌对象上的第一次回落（决定日志与审计行是否落）。"""
+    return _claim_once(token, "_pat_fb_logged")
+
+
+def _record_fallback_metric(ok: bool, token=None) -> None:
+    """回落结果 → Prometheus 计数（A13：静默兜底必须可观测；失败不阻断）。
+
+    两个口径同时记：
+      - attempt（``_record``）：每次 HTTP 回落 +1，用于诊断放大倍数；
+      - logical request（``_record_request``）：同一令牌对象上每个 outcome 至多 +1，用于告警。
+
+    request 口径按**结果**记，不按「第几次尝试」记：同一调用链里先救回、后失败的，
+    ``failed`` 必须记上——否则挂在该计数器上的失败告警对多页读整段静默。代价是
+    「既有救回又有失败」的链在 ok / failed 各计一次；宁可多计一次，不可漏报失败。
+    """
+    _outcome = "ok" if ok else "failed"
+    try:
+        from src.kernel.pat_fallback_metrics import record as _record
+        _record(_outcome)
+        from src.kernel.pat_fallback_metrics import record_request as _record_request
+        if _claim_once(token, "_pat_fb_req_" + _outcome):
+            _record_request(_outcome)
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"pat_403_fallback metric skipped: {e}")
+
+
 def _req(method: str, url: str, token: str = "", body: dict | None = None) -> dict:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
@@ -357,6 +616,13 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
         else:
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
+            # Issue #7347：凭据域 PAT 没有仓库作用域时上游 403（与匿名同体）→ 用同一用户的
+            # OAuth 令牌重试一次（403 表示未被受理，写操作重试安全）；仍失败则按原样抛原始错误。
+            # 判据/留痕/审计/指标/异常重建都在共享入口里（架构守护 A8）。
+            _retried = retry_pat_scope_403(
+                method, url, token, resp, lambda _t: _req(method, url, _t, body))
+            if _retried is not None:
+                return _retried
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
@@ -1484,11 +1750,11 @@ def get_hosting_provider_config(provider: str) -> dict:
         # bot_token 置空 → 所有调用点 _use_path_b=True。
         # 单一 bot_token，按用途取用（不再"置空即路径 B"）：
         #   bot_token      —— 全局 bot token：邀请协作者 + 落库回帖凭据 + 路径 A 的 webhook token
-        #   webhook_path_b —— webhook 鉴权是否走路径 B（用户 token + 随机密钥）。
-        # gitlab_v4 必须走 B（PAT 经 X-Gitlab-Token 会外泄给维护者），这是方言的安全
-        # 要求，不该连带关掉「邀 bot / bot 回帖」这两件与 webhook 无关的事。
+        # webhook 鉴权是否走路径 B（用户 token + 随机密钥）由平台卡能力位
+        # `webhook_path_b` 决定（gitlab_v4 方言 + 迁移中的 gitcode 在卡构建时已设为
+        # True），此处只读，不写 provider/dialect 二元分支（provider 中立门禁 #5993）。
         "bot_token": get_global_bot_token_for(provider),
-        "webhook_path_b": _wd == "gitlab_v4",
+        "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
         # 方言标识：host/repair 的 webhook 鉴权需按方言判定（github_web 恒用
         # 仓库所有者令牌建 hook——GitHub 只允许仓库 admin 管理 webhook）。
         "webhook_dialect": _wd,

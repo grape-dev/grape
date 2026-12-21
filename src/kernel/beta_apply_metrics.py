@@ -43,6 +43,7 @@ SUBMIT_RESULTS = (
     "code_invalid",           # 验证码不正确/为空
     "rate_limited",           # 提交频率闸
     "verify_invalid",         # 核验凭据无效/过期/重放/失配（Issue #6300，400 不转发不烧码）
+    "crypto_unavailable",     # 服务端加密密钥缺失（Issue #6300，503 CRYPTO_UNAVAILABLE，基础设施故障非配置缺失）
     "forward_failed",         # 转发失败或上游业务拒绝（不烧码、不留痕）
     "not_configured",         # Admin Console 未配置
     "failed",
@@ -72,7 +73,8 @@ VERIFY_RESULTS = (
     "reused",         # 凭据重放（单次性命中）
     "mismatch",       # 凭据与提交的渠道/账号名不一致
     "accepted",       # 验签+核对全通过
-    "present",        # 提交未携带凭据（未核验路径，仍放行）
+    "crypto_unavailable",  # 服务端加密密钥缺失（基础设施故障，非凭据本身问题）
+    "present",         # 提交未携带凭据（未核验路径，仍放行）
 )
 
 # ===== 收集器（install 前为 None，调用点全部 no-op）=====

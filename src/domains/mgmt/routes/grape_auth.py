@@ -1691,9 +1691,11 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
     不消耗 refresh_token**——申请人完成一次第三方授权，只为了向服务端证明
     「我是这个 login 的主人」。
 
-    回页方式与预填票据同模式：重定向到申请页并带 ``verify_token``（URL 只
-    出现服务端签名的凭据，第三方用户名不进 URL——#3054 XSS 口径不变）。
-    凭据是无状态签名（beta_apply_verify），四台主控任一台提交都能验。
+    回页重定向到申请页并带 ``verify_token`` 与 ``verify_login``（后者展示
+    「已核验的账号名」用）。**注意口径**：与 #3054 的「第三方用户名不进 URL」
+    不同——这里 login 由服务端从第三方 userinfo 取回（非用户可控输入，不
+    构成反射型 XSS 面），凭据短 TTL + 单次性收敛暴露窗口。凭据本身是无状态
+    签名（beta_apply_verify），四台主控任一台提交都能验。
     """
     from fastapi.responses import RedirectResponse
     from src.domains.mgmt.auth.beta_apply_verify import issue_verify_credential

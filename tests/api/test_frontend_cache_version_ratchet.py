@@ -21,10 +21,9 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '241',
+        'all-views.css': '247',
         'api.js': '46',
-        'app.css': '15',
-        'app.js': '357',
+        'app.css': '16',        'app.js': '359',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -49,14 +48,14 @@ FROZEN = {
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '15',
+        'app.css': '16',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '15',
+        'app.css': '16',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -157,7 +156,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('241', '2fa2845a58265e71')
+ALL_VIEWS = ('247', '6e1948cb5fd55a31')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -165,10 +164,13 @@ ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"
 def _all_views_sources() -> list:
     srcs = [APP / "styles" / "bridge.css"]
     srcs += sorted(
-        p for p in APP.rglob("*.vue")
-        if "<style" in p.read_text(encoding="utf-8")
-        and p.relative_to(APP).parts[0] != "pages"
-        and p.name not in ALL_VIEWS_EXCLUDED
+        (
+            p for p in APP.rglob("*.vue")
+            if "<style" in p.read_text(encoding="utf-8")
+            and p.relative_to(APP).parts[0] != "pages"
+            and p.name not in ALL_VIEWS_EXCLUDED
+        ),
+        key=lambda p: p.relative_to(APP).as_posix(),
     )
     return srcs
 
@@ -176,7 +178,7 @@ def _all_views_sources() -> list:
 def _all_views_fingerprint() -> str:
     h = hashlib.sha1()
     for s in _all_views_sources():
-        h.update(str(s.relative_to(APP)).encode())
+        h.update(s.relative_to(APP).as_posix().encode())
         h.update(b"\0")
         h.update(s.read_bytes())
         h.update(b"\0")
@@ -186,8 +188,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('357', 'edf5735dd526951e')
-
+APP_JS = ('359', '246b28350ac50db4')
 
 def _app_js_fingerprint() -> str:
     import hashlib

@@ -637,6 +637,12 @@ from src.domains.mgmt.routes import sandbox_admin
 
 app.include_router(sandbox_admin.router)
 
+# [llm-broker 阶段 1 P4] 形态管理（/api/admin/llm-broker）——四进程只有 mgmt 挂载；
+# 只挂单体 main.py 的教训见本文件 im/engines 两处注释（四进程下整块 404）。
+from src.domains.mgmt.routes import llm_broker_admin as _llm_broker_admin
+
+app.include_router(_llm_broker_admin.router)
+
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo）
 from src.api.git_repo_api import router as git_repo_router
 from src.api.git_proxy import router as git_proxy_router

@@ -24,6 +24,7 @@ from src.kernel.owner_db import db_pair
 # 单库/无 DSN 拓扑自动回落 session_manager.db，零回归。
 db, db_lock = db_pair("runtime")
 
+from src.domains.runtime.im import feishu_async_repo as _fs_repo
 from src.domains.runtime.im.lark_md import to_lark_elements
 # Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
 # ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
@@ -36,9 +37,15 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 
 WS_ENDPOINT_URL = "https://open.feishu.cn/callback/ws/endpoint"
 
-_SEEN_MSG_TTL = 86400 * 2
-
-_SEEN_MSG_MAX_LOAD = 2000
+# Issue #7100 R3：去重助手由 seen_store 单一持有。
+# 本模块只消费：热路径 check_and_mark_seen（内存），后台 flush_seen_msg_ids（批量落库），
+# 过期清理 _cleanup_seen_msg_ids；冷启动由 seen_store 在首条消息时查 DB。
+from src.domains.runtime.im.seen_store import (
+    _cleanup_seen_msg_ids,
+    SEEN_FLUSH_INTERVAL_SECS,
+    check_and_mark_seen,
+    flush_seen_msg_ids,
+)
 
 # 飞书卡片消息请求体上限 30KB（超了报 230025 消息体长度超限）。
 # 10000 字回复 ≈ 30KB UTF-8 正文，json 后必然溢出 → 正文按 6000 字符切多张卡片顺序发送。
@@ -70,37 +77,6 @@ def _card_text_parts(text: str, budget: int = FEISHU_CARD_TEXT_CHARS) -> list[st
     if buf:
         parts.append("\n".join(buf))
     return parts or [""]
-
-def _load_seen_msg_ids(app_id: str) -> set:
-    try:
-        cutoff = time.time() - _SEEN_MSG_TTL
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? ORDER BY seen_at DESC LIMIT ?",
-                      (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
-            return {r[0] for r in c.fetchall()}
-    except Exception:
-        return set()
-
-def _persist_seen_msg_id(app_id: str, message_id: str):
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                      (app_id, message_id, time.time()))
-            db.commit()
-    except Exception:
-        pass
-
-def _cleanup_seen_msg_ids(app_id: str):
-    try:
-        cutoff = time.time() - _SEEN_MSG_TTL
-        with db_lock:
-            c = db.cursor()
-            c.execute("DELETE FROM bot_seen_messages WHERE app_id=? AND seen_at<?", (app_id, cutoff))
-            db.commit()
-    except Exception:
-        pass
 
 class BotState(Enum):
     IDLE = "idle"
@@ -161,15 +137,11 @@ class BotContext:
     _session: Optional[aiohttp.ClientSession] = None
     _running: bool = False
     _handle_tasks: set = field(default_factory=set)
-    _seen_msg_ids: set = field(default_factory=set)
 
     def __post_init__(self):
         if not self.name:
             self.name = f"{self.bot_type}_{self.app_id[:12]}"
         self.semaphore = asyncio.Semaphore(self.max_concurrent)
-        self._seen_msg_ids = _load_seen_msg_ids(self.app_id)
-        if self._seen_msg_ids:
-            log.info(f"[{self.name}] loaded {len(self._seen_msg_ids)} seen msg ids from DB")
 
     @property
     def is_connected(self) -> bool:
@@ -1152,8 +1124,7 @@ async def _disable_bot(app_id: str):
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("UPDATE global_im_bot_config SET is_active=0, lease_token=NULL, lease_expires_at=NULL, lease_owner=NULL, lease_acquired_at=NULL WHERE bot_app_id=?", (app_id,))
-            if c.rowcount > 0:
+            if _fs_repo.disable_bot(c, app_id) > 0:
                 db.commit()
                 log.info(f"BotManager: disabled bot {app_id}")
     except Exception as e:
@@ -1199,6 +1170,16 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                 _cleanup_seen_msg_ids(ctx.app_id)
 
     cleanup_task = asyncio.create_task(_periodic_cleanup(), name=f"cleanup-{ctx.name}")
+
+    async def _periodic_seen_flush():
+        # 后台批量把内存去重集的待写消息落库；热路径本身不逐条写。
+        while ctx._running:
+            await asyncio.sleep(SEEN_FLUSH_INTERVAL_SECS)
+            if ctx._running:
+                await asyncio.to_thread(flush_seen_msg_ids, ctx.app_id)
+
+    seen_flush_task = asyncio.create_task(
+        _periodic_seen_flush(), name=f"seen-flush-{ctx.name}")
 
     while ctx._running:
         try:
@@ -1247,11 +1228,7 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                     try:
                         with db_lock:
                             c = db.cursor()
-                            c.execute(
-                                "SELECT lease_token FROM global_im_bot_config WHERE bot_app_id=?",
-                                (ctx.app_id,),
-                            )
-                            row = c.fetchone()
+                            row = _fs_repo.select_lease_token(c, ctx.app_id)
                             db_token = row[0] if row else None
                         if db_token != ctx._lease_token:
                             log.warning(f"[{ctx.name}] lease lost during reconnect, disconnecting")
@@ -1366,13 +1343,9 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                             await _resolve_card_chat_type(ctx, api, parsed)
 
                         msg_id = parsed.get("message_id", "")
-                        if msg_id:
-                            if msg_id in ctx._seen_msg_ids:
-                                continue
-                            ctx._seen_msg_ids.add(msg_id)
-                            _persist_seen_msg_id(ctx.app_id, msg_id)
-                            if len(ctx._seen_msg_ids) > 2000:
-                                ctx._seen_msg_ids = set(list(ctx._seen_msg_ids)[-1000:])
+                        # 热路径只碰内存：原子查重 + 记入有界集合，落库交给后台批量 flush。
+                        if msg_id and not check_and_mark_seen(ctx.app_id, msg_id):
+                            continue
 
                         log.info(f"[{ctx.name}] received message: chat={parsed.get('chat_id','')[:20]} text={parsed.get('text','')[:50]}")
                         ctx.metrics.messages_received += 1
@@ -1419,6 +1392,9 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
     ctx.metrics.disconnect_reasons[_reason] = ctx.metrics.disconnect_reasons.get(_reason, 0) + 1
     ctx.stop_reason = ""
     cleanup_task.cancel()
+    seen_flush_task.cancel()
+    # 收尾落一次待写，避免停机丢掉内存里已记下、尚未批量落库的消息。
+    await asyncio.to_thread(flush_seen_msg_ids, ctx.app_id)
     log.info(f"[{ctx.name}] stopped")
 
 async def _safe_handle(ctx: BotContext, api: FeishuAsync,
@@ -1556,12 +1532,7 @@ class BotManager:
         with db_lock:
             c = db.cursor()
             try:
-                c.execute(
-                    "SELECT im_app_id, im_app_secret FROM chat_agent_session "
-                    "WHERE im_app_id!='' AND im_app_secret!='' AND user_id IS NOT NULL "
-                    "AND user_id NOT IN ('', '0') AND (repo_key='' OR repo_key IS NULL)"
-                )
-                for cid, csec in c.fetchall():
+                for cid, csec in _fs_repo.select_user_chat_bot_secrets(c):
                     if cid and cid not in bots:
                         bots[cid] = "chat_bot"
                         secrets[cid] = csec or ""
@@ -1571,8 +1542,7 @@ class BotManager:
         # 2) global_im_bot_config 登记表（chat 兜底 + vod 全部）
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT bot_app_id, bot_type FROM global_im_bot_config WHERE is_active=1")
-            rows = c.fetchall()
+            rows = _fs_repo.select_active_bot_configs(c)
 
         for bot_app_id, bot_type in rows:
             if not bot_app_id:
@@ -1583,16 +1553,14 @@ class BotManager:
                     continue
                 with db_lock:
                     c2 = db.cursor()
-                    c2.execute("SELECT im_app_secret FROM chat_agent_session WHERE im_app_id=? AND im_app_secret!='' AND (repo_key='' OR repo_key IS NULL) LIMIT 1", (bot_app_id,))
-                    srow = c2.fetchone()
+                    srow = _fs_repo.select_chat_bot_secret(c2, bot_app_id)
                 if srow and srow[0]:
                     bots[bot_app_id] = "chat_bot"
                     secrets[bot_app_id] = srow[0]
             else:
                 with db_lock:
                     c2 = db.cursor()
-                    c2.execute("SELECT im_app_secret FROM devops_agent_session WHERE im_app_id=? AND im_app_secret!='' LIMIT 1", (bot_app_id,))
-                    srow = c2.fetchone()
+                    srow = _fs_repo.select_devops_bot_secret(c2, bot_app_id)
                 if srow and srow[0]:
                     bots[bot_app_id] = bot_type
                     secrets[bot_app_id] = srow[0]
@@ -1600,12 +1568,8 @@ class BotManager:
         for bot_app_id, bot_type in bots.items():
             with db_lock:
                 c = db.cursor()
-                c.execute("SELECT bot_app_id FROM global_im_bot_config WHERE bot_app_id=?", (bot_app_id,))
-                if not c.fetchone():
-                    c.execute(
-                        "INSERT OR IGNORE INTO global_im_bot_config (bot_app_id, bot_type, is_active) VALUES (?, ?, 1)",
-                        (bot_app_id, bot_type),
-                    )
+                if not _fs_repo.select_bot_config(c, bot_app_id):
+                    _fs_repo.insert_bot_config(c, bot_app_id, bot_type)
                     db.commit()
 
         if self._lease_store:
@@ -1837,10 +1801,6 @@ class BotManager:
             "bots": {app_id: ctx.to_dict() for app_id, ctx in self._bots.items()},
             "lease": lease_status,
         }
-
-from src.domains.runtime.im.seen_store import (
-    _SEEN_MSG_MAX_LOAD, _SEEN_MSG_TTL, _cleanup_seen_msg_ids, _load_seen_msg_ids, _persist_seen_msg_id,
-)
 
 """纯异步飞书多Bot连接管理器 — 支持100+Bot单进程隔离运行
 

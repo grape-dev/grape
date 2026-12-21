@@ -1731,11 +1731,28 @@ function loadEngineMeta() {
   }
 
   // ===== 工作台右上角组织下拉菜单 =====
+  // 顶栏下拉菜单跟随触发器定位：菜单原来是 right:0（贴视口右边），
+  // 但组织按钮不是最右侧（用户按钮在其右），菜单会偏到按钮右边不相干的位置。
+  // 注意：.tb 带 backdrop-filter，会成为 position:fixed 子元素的包含块，
+  // 因此 left/top 必须换算成相对 .tb 的坐标，不能用视口坐标直接赋值。
+  function _positionTbMenu(menu, btn) {
+    if (!menu || !btn) return;
+    var r = btn.getBoundingClientRect();
+    var host = menu.closest('.tb') || menu.parentElement || document.body;
+    var h = host.getBoundingClientRect();
+    var w = menu.offsetWidth || parseInt(menu.style.minWidth, 10) || 260;
+    var left = Math.max(8, Math.min(r.left - h.left, h.width - w - 8));
+    menu.style.right = 'auto';
+    menu.style.left = left + 'px';
+    menu.style.top = (r.bottom - h.top + 6) + 'px';
+  }
+
   function _toggleOrgDropdown() {
     var menu = document.getElementById('tbOrgMenu');
     if (!menu) return;
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbOrgs();
+      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
       menu.style.display = 'block';
       setTimeout(function() {
         document.addEventListener('click', _closeOrgDropdownOnOutside);
@@ -2106,17 +2123,12 @@ function loadEngineMeta() {
     });
   }
   function _updateLobbyOrgName() {
-    // 延迟读取，等 switchOrg 写完 localStorage
+    // 大厅头部的空间名由 Vue 从组织上下文派生；壳层只保证组织列表就绪并通知刷新。
     setTimeout(function() {
-      var nameEl = document.getElementById('lobbyOrgName');
-      if (!nameEl) return;
       _fetchOrgs().then(function(orgs) {
         if (!orgs || orgs.length === 0) return;
-        var currentId = _ensureOrgContext(orgs);
-        var current = orgs.find(function(o) { return String(o.id) === String(currentId); });
-        if (current) {
-          nameEl.textContent = current.name;
-        }
+        _ensureOrgContext(orgs);
+        try { window.dispatchEvent(new CustomEvent('grape:lobby-space')); } catch (e) {}
       }).catch(function() {});
     }, 200);
   }
@@ -2330,6 +2342,7 @@ function loadEngineMeta() {
     if (!menu) return;
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbUserMenu();
+      _positionTbMenu(menu, document.getElementById('tbUserBtn'));
       menu.style.display = 'block';
       setTimeout(function() {
         document.addEventListener('click', _closeTbUserMenuOnOutside);
@@ -2386,6 +2399,9 @@ function loadEngineMeta() {
         sessionStorage.setItem('currentRepo', JSON.stringify(_firstState));
         // 更新侧边栏仓库下拉
         initSidebarRepos();
+        // 路径跟随仓库：nav 可能因作用域未就绪而不补仓/不换 URL，同步放在 nav 之前，
+        // 保证切回个人空间后地址栏不再停在团队组织仓库路径。
+        _syncAppPath();
         // 刷新当前页面数据（切换组织后所有视图都重新加载）
         if (window._currentView === 'repos') {
           selectRepo(first.full_name, first.owner, first.name, first.repo_key || '');
@@ -2401,6 +2417,8 @@ function loadEngineMeta() {
         // 与其它空态入口共用 _clearRepoContextForEmpty，清空当前仓库与视图参数；
         // 再用 orgEmpty 标记让 nav 跳过补仓。
         _clearRepoContextForEmpty();
+        // 无仓库上下文：路径回到根，否则刷新仍按旧仓库路径解析回上一个组织。
+        _syncAppPathToRoot();
         _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
@@ -2498,6 +2516,28 @@ function loadEngineMeta() {
           repos.filter(function(r) { return r.is_hosted || r.is_joined; }), _switchCtx);
         API.get('/repos/managed').then(function(md) {
           var orgRepos = _scopedRepoList(_orgScopedRepos(md), _switchCtx);
+          if (_isPersonal) {
+            // 个人空间优先落在「自己的」仓库（无组织归属或个人组织）：
+            // 团队组织仓库会写在地址栏里，刷新时被仓库归属拉回团队组织。
+            var _pid = String(orgId);
+            var _all = orgRepos.concat(memberScoped);
+            var _seenFull = {};
+            var _own = [];
+            _all.forEach(function(r) {
+              var _full = String((r && (r.full_name || ((r.repo_owner || r.owner || '') + '/' + (r.repo_name || r.name || '')))) || '');
+              if (!_full || _seenFull[_full]) return;
+              _seenFull[_full] = true;
+              var _oid = String((r && (r.org_id || r.orgId)) || '');
+              if (!_oid || _oid === _pid) _own.push(r);
+            });
+            if (_own.length) { _applyOrgRepoSelection(_own); return; }
+            // 个人空间没有自己的仓库：回仓库大堂，地址栏不指向任何组织的仓库
+            _clearRepoContextForEmpty();
+            _syncAppPathToRoot();
+            initSidebarRepos();
+            goToRepos();
+            return;
+          }
           _applyOrgRepoSelection(orgRepos.length ? orgRepos : memberScoped);
         }).catch(function() {
           _applyOrgRepoSelection(memberScoped);
@@ -3213,6 +3253,23 @@ function loadEngineMeta() {
     } catch (e) {}
     _syncAppPathToRoot();
     _pushHistory('repos', null);
+    // 仓库大厅 = 个人空间入口：不继承上一个团队组织，否则大厅头部显示组织名，
+    // 且从这里托管的新仓库会被绑到那个组织。
+    (function() {
+      var _pid = _personalOrgId(window.__orgsList || []);
+      if (_pid) {
+        try { localStorage.setItem('current_org_id', String(_pid)); } catch (e) {}
+        return;
+      }
+      _fetchOrgs().then(function(orgs) {
+        var p = _personalOrgId(orgs || []);
+        if (p) {
+          try { localStorage.setItem('current_org_id', String(p)); } catch (e) {}
+        }
+        _updateTbOrgName();
+        _updateLobbyOrgName();
+      }).catch(function() {});
+    })();
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     localStorage.setItem('sidebarTab', 'projects');
     window._currentView = 'repos';
@@ -4382,6 +4439,7 @@ function openBetaApply() {
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_undergraduate')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_undergraduate')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_master')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_master')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_phd')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_phd')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_teacher')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_teacher')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
@@ -4908,13 +4966,17 @@ function baVerifyAccount() {
 function _baConsumeVerifyParams() {
   // 回页 URL 带 verify_token（登录页/SPA 根落地时）：存 sessionStorage 供弹窗消费，
   // 清 URL 参数防刷新重复消费。
-  var m = window.location.search.match(/[?&]verify_token=([^&]+)/);
-  if (!m) return;
+  // 与 SPA（BetaApply.vue）同一消费口径：URLSearchParams 统一单次解码
+  //（正则原串不解码，凭据带 %3D/%40 补齐字符时进 verify_token
+  // 会被服务端判 malformed——两套实现分叉，此处收敛为同一读法）。
+  var sp = new URLSearchParams(window.location.search);
+  var tok = sp.get('verify_token');
+  if (!tok) return;
   try {
-    sessionStorage.setItem('ba_verify_token', m[1]);
-    var prov = window.location.search.match(/[?&]verify_provider=([^&]+)/);
-    if (prov) sessionStorage.setItem('ba_verify_provider', prov[1]);
-    var login = new URLSearchParams(window.location.search).get('verify_login');
+    sessionStorage.setItem('ba_verify_token', tok);
+    var prov = sp.get('verify_provider');
+    if (prov) sessionStorage.setItem('ba_verify_provider', prov);
+    var login = sp.get('verify_login');
     if (login) sessionStorage.setItem('ba_verify_login', login);
   } catch (e) {}
   try { window.history.replaceState(null, '', window.location.pathname); } catch (e) {}

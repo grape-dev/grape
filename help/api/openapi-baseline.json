@@ -574,6 +574,38 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/auth/beta-apply/verified-identities": {
+      "get": {
+        "tags": [
+          "grape-auth"
+        ],
+        "summary": "Beta-apply identity prefill for logged-in users",
+        "description": "Issue #6300 B 档：已登录用户进申请页时，取该账号已绑定的第三方身份自动带入（无需再走一次授权）。多绑定时返回全部由前端让用户选，不自动猜；未绑定返回空列表。",
+        "operationId": "auth_beta_apply_verified_identities",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/auth/me": {
       "get": {
         "tags": [
@@ -2039,6 +2071,367 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/host-request": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Request the repository host to repair credentials",
+        "description": "Notifies the repository host (managed_repos.host_user_id) that a member cannot complete a credential write. Reuses the existing notification channel and writes an audit row; no new table. The caller must be able to open the repository (user_repos row exists), and cannot request themselves.",
+        "operationId": "repos_host_request",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键（可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键（可空）"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HostRequestBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/webhook/rebuild": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Rebuild repository webhook",
+        "description": "Rebuilds the managed webhook (delete old + create new with a fresh signing secret). Reuses the hosting ownership permission check; never falls back to a bot token when the platform only accepts a repository admin.",
+        "operationId": "repos_webhook_rebuild",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/webhook/secret": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Generate repository webhook signing secret",
+        "description": "Generates a fresh signing secret for the managed webhook and applies it upstream by rebuilding the hook. Same ownership permission check as the other hosting actions.",
+        "operationId": "repos_webhook_secret_generate",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/rehost": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Re-host repository with current account",
+        "description": "Binds the current account as host (same ownership + credential verification as the host-user bind action), then repairs hosting immediately so the missing webhook / signing secret are rebuilt within the same request.",
+        "operationId": "repos_rehost_self",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -6018,7 +6411,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the PR's linked Issue comments channel. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); pass allow_merged_fallback=false to fail closed with 422 + error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the linked Issue number when resolvable). With the default (true) the response carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -7848,7 +8241,7 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "default": false,
+              "default": true,
               "title": "Refresh Binding"
             }
           }
@@ -8610,10 +9003,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Issue #6537: filter by engine type (descriptor canonical, e.g. atomcode/codearts/codearts-acp; display aliases such as aishell accepted). Matches the event's executing engine from agent_tasks.runtime_id → agent_runtimes.name; events with no recorded engine (historical) are excluded.",
+              "description": "Issue #6537: filter by engine type (descriptor canonical, e.g. atomcode/codearts/codearts-acp; display aliases such as aishell accepted). Matches the event's executing engine from agent_tasks.runtime_id → agent_runtimes.name; events with no recorded engine (historical) are excluded. Issue #6831: this filter uses the task-level anchor only, so it is narrower than the row's fallback attribution (scene/session/instance-name); a row may display an engine_type that this filter would not select.",
               "title": "Engine Type"
             },
-            "description": "Issue #6537: filter by engine type (descriptor canonical, e.g. atomcode/codearts/codearts-acp; display aliases such as aishell accepted). Matches the event's executing engine from agent_tasks.runtime_id → agent_runtimes.name; events with no recorded engine (historical) are excluded."
+            "description": "Issue #6537: filter by engine type (descriptor canonical, e.g. atomcode/codearts/codearts-acp; display aliases such as aishell accepted). Matches the event's executing engine from agent_tasks.runtime_id → agent_runtimes.name; events with no recorded engine (historical) are excluded. Issue #6831: this filter uses the task-level anchor only, so it is narrower than the row's fallback attribution (scene/session/instance-name); a row may display an engine_type that this filter would not select."
           },
           {
             "name": "runtime_id",
@@ -8629,10 +9022,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Issue #6537: filter by executing engine runtime_id (agent_tasks.runtime_id of the event's latest tasked run). ANDed with the other filters.",
+              "description": "Issue #6537: filter by executing engine runtime_id (agent_tasks.runtime_id of the event's latest tasked run). ANDed with the other filters. Issue #6831: same task-level anchor as engine_type, narrower than the row's fallback attribution.",
               "title": "Runtime Id"
             },
-            "description": "Issue #6537: filter by executing engine runtime_id (agent_tasks.runtime_id of the event's latest tasked run). ANDed with the other filters."
+            "description": "Issue #6537: filter by executing engine runtime_id (agent_tasks.runtime_id of the event's latest tasked run). ANDed with the other filters. Issue #6831: same task-level anchor as engine_type, narrower than the row's fallback attribution."
           }
         ],
         "responses": {
@@ -13037,7 +13430,7 @@
           "settings"
         ],
         "summary": "Delete Repo Llm Credential",
-        "description": "删除。仅仓库管理员。",
+        "description": "删除仓库共享 LLM 凭据。不存在即成功（删除天然幂等，不新建任何记录）。",
         "operationId": "settings_repo_llm_credential_delete",
         "parameters": [
           {
@@ -17036,7 +17429,7 @@
           "a2a"
         ],
         "summary": "Resolve target base sha for a dispatch card (Issue #6609)",
-        "description": "Resolves the target base sha for a build-PR dispatch card (pr_number=0): PR base.sha -> target branch tip -> existing snapshot. A hit is written back to the latest a2a_event of the issue/pr anchor (clearing target_base_sha_unresolved); a miss returns an explicit error code and never falls back to the repo default branch. Accepts JWT/session token/API key (public).",
+        "description": "Resolves the target base sha for a build-PR dispatch card (pr_number=0): PR base.sha -> same-Issue open PR base.sha -> open PR base.ref tip -> target branch tip -> existing snapshot. A hit is written back to the latest a2a_event of the issue/pr anchor (clearing target_base_sha_unresolved); a miss returns an explicit error code with the repo default branch as the candidate target_base_ref, and never resolves the sha from that default. Accepts JWT/session token/API key (public).",
         "operationId": "a2a_base_sha_resolve",
         "requestBody": {
           "content": {
@@ -17089,7 +17482,7 @@
           "a2a"
         ],
         "summary": "Hand off to another agent (A2A)",
-        "description": "Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token.",
+        "description": "Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token. A status-gate rejection (issue_closed / task_cancelled / issue_closed_prematurely) returns HTTP 200 with ok=false and skipped=<reason>, the same envelope as other skipped handoffs; skipped is a closed enum documented in contracts/a2a_handoff_response.schema.json and an unregistered code is returned as a failure (HTTP 500, handoff_result=failed), never as a skipped success.",
         "operationId": "a2a_handoff",
         "requestBody": {
           "content": {
@@ -18989,6 +19382,16 @@
               "type": "string",
               "default": "",
               "title": "Repo Key"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
             }
           }
         ],
@@ -22386,7 +22789,7 @@
           "issues"
         ],
         "summary": "Agent declares issue pending_review (阶段审核点)",
-        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。",
+        "description": "devops 流水线 Agent（agent_type ∈ DISPATCHABLE_AGENTS）在仓库作用域 + review 动作 scope + owner 门禁通过后显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；越权 403 附带 error_code（常见码：review_scope_denied/repo_session_required/repo_scope_missing/repo_scope_mismatch/takeover_review_only/takeover_issue_mismatch/review_owner_mismatch/agent_not_devops/pr_review_requires_pr_subscription/pr_ticket_scope_mismatch，非穷举）与可执行 next_step；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。",
         "operationId": "issues_pending-review",
         "parameters": [
           {
@@ -23315,7 +23718,7 @@
           "issues"
         ],
         "summary": "Create issue (unified entry)",
-        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
+        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
         "operationId": "issues_create",
         "parameters": [
           {
@@ -23343,10 +23746,81 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": true,
-                "title": "Body"
+                "title": "Body",
+                "properties": {
+                  "repo_key": {
+                    "type": "string",
+                    "description": "Repository key; defaults to {owner}/{repo} with the managed/user prefix resolved."
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Issue title."
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "Issue description; persists as the issue body."
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "Equivalent to `description`; either one persists as the issue body (description wins when both are set)."
+                  },
+                  "assignee": {
+                    "type": "string",
+                    "description": "Assignee username."
+                  },
+                  "scene_id": {
+                    "type": "string",
+                    "description": "Scene id to bind the pipeline."
+                  },
+                  "scene_name": {
+                    "type": "string",
+                    "description": "Scene name; wins over the registry name when set."
+                  },
+                  "is_subtask_mode": {
+                    "type": "integer",
+                    "description": "1 creates the ticket in subtask mode."
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Attachment references copied onto the issue."
+                  },
+                  "trigger_pipeline": {
+                    "type": "boolean",
+                    "description": "Default true; false creates the ticket without starting the pipeline (stage=created)."
+                  },
+                  "pr_intervention": {
+                    "type": "object",
+                    "description": "Marks an intervention-created ticket; context completeness is enforced and the same (PR, failed event) reuses the existing ticket.",
+                    "properties": {
+                      "pr_number": {
+                        "type": "integer"
+                      },
+                      "event_seq": {
+                        "type": "integer"
+                      },
+                      "action": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "string"
+                      },
+                      "acceptance": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              },
+              "example": {
+                "title": "Add per-route retry budget to the gateway",
+                "description": "Under load the gateway retries every upstream error; document the retry budget and enforce it per route."
               }
             }
-          }
+          },
+          "required": false
         },
         "responses": {
           "200": {
@@ -23803,7 +24277,7 @@
           "runtime"
         ],
         "summary": "Single runtime health detail",
-        "description": "Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability. Issue #6770: a worker session (tk_) reads only the runtime its own task runs on.",
+        "description": "Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability. Issue #6770: a worker session (tk_) reads only the runtime its own task runs on. Issue #6831: the payload now states its counting caliber — stats_window_days / stats_window_start / counted_statuses / excluded_failure_categories — and last_failure_task_id, so health.total_tasks and last_failure_at can be reconciled with the enumerable task rows (the task list view is unfiltered by task status and includes rows outside the health window).",
         "operationId": "runtime_machine_health_detail",
         "parameters": [
           {
@@ -24240,7 +24714,7 @@
           "runtime"
         ],
         "summary": "List runtime tasks",
-        "description": "Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied.",
+        "description": "Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied. Issue #6831: the response carries `total`/`has_more` alongside `limit`/`offset`, so callers can page the full task set instead of guessing from a silently truncated view; `total` counts the matching rows before the per-row visibility filter and `filtered_out` reports how many rows the current page dropped, so page the raw set by advancing `offset` by `limit` (not by `len(tasks)`).",
         "operationId": "runtime_tasks_list",
         "parameters": [
           {
@@ -24275,6 +24749,19 @@
               "title": "Limit"
             },
             "description": "最多返回条数，1-500"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "原始行集合的偏移（Issue #6831）；按 limit 步进，不要按本页 visible 行数步进，否则 filtered_out>0 时会漏行",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "原始行集合的偏移（Issue #6831）；按 limit 步进，不要按本页 visible 行数步进，否则 filtered_out>0 时会漏行"
           },
           {
             "name": "repo",
@@ -25234,7 +25721,7 @@
           "runtime"
         ],
         "summary": "Kill cloud sandbox",
-        "description": "Force kill a cloud sandbox by sandbox_id.",
+        "description": "Kill a cloud sandbox by sandbox_id. Terminal sandbox states return 200 already_killed; kill_failed returns 200 kill_pending (retry in progress); orphaned rows return 409 not_killable (no live sandbox to kill).",
         "operationId": "runtime_cloud_sandbox_kill",
         "parameters": [
           {
@@ -25249,12 +25736,15 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "killed / already_killed / kill_pending",
             "content": {
               "application/json": {
                 "schema": {}
               }
             }
+          },
+          "409": {
+            "description": "not_killable: sandbox row is orphaned, nothing to kill"
           },
           "422": {
             "description": "Validation Error",
@@ -30302,6 +30792,16 @@
               "default": "",
               "title": "Org Issue Number"
             }
+          },
+          {
+            "name": "org_repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Repo Key"
+            }
           }
         ],
         "responses": {
@@ -30446,6 +30946,94 @@
                 "schema": {}
               }
             }
+          },
+          "403": {
+            "description": "Dispatch context is not visible to this organization"
+          },
+          "404": {
+            "description": "Organization dispatch not found"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Get one dispatch context snapshot file",
+        "operationId": "org_dispatches_context_file",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "dispatch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dispatch Id"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "manifest 相对路径",
+              "title": "Path"
+            },
+            "description": "manifest 相对路径"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Dispatch context is not visible to this organization"
+          },
+          "404": {
+            "description": "Dispatch context file not found"
+          },
+          "410": {
+            "description": "Organization context snapshot is unavailable"
           },
           "422": {
             "description": "Validation Error",
@@ -32230,6 +32818,124 @@
               "type": "string",
               "default": "24h",
               "title": "Range"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/queue-triage": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Queue triage: waiting tasks timeline + idle runtimes",
+        "description": "Issue #4471: makes the 'dispatched-but-unclaimed' segment observable. Returns waiting tasks (queued/dispatched, not yet started) with their four-point timeline (enqueued / queue baseline / session created / task started) and derived queue_wait_seconds, plus online-but-idle runtimes and the 'waiting while idle' correlation. Results are restricted to repositories visible to the caller; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_queue_triage",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "wait_threshold_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait Threshold Seconds"
+            }
+          },
+          {
+            "name": "no_session_timeout_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "No Session Timeout Seconds"
+            }
+          },
+          {
+            "name": "idle_threshold_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idle Threshold Seconds"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
             }
           }
         ],
@@ -35764,6 +36470,11 @@
             "type": "string",
             "title": "Code",
             "default": ""
+          },
+          "verifyToken": {
+            "type": "string",
+            "title": "Verifytoken",
+            "default": ""
           }
         },
         "type": "object",
@@ -36422,6 +37133,15 @@
             "title": "Allow platform event fallback when the VCS issue is missing",
             "description": "平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），false=返回 404 + error_code=VCS_ISSUE_MISSING",
             "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "allow_merged_fallback": {
+            "type": "boolean",
+            "title": "Allow merged-PR comment fallback to the linked Issue",
+            "description": "PR 已合入/关闭导致上游 405 时，true（默认）=改投唯一关联 Issue 评论流并返回 degraded=true；false=返回 422 + error_code=pr_comment_channel_closed（fail-closed opt-in）",
+            "default": true,
             "examples": [
               true
             ]
@@ -37302,8 +38022,7 @@
           },
           "repo_key": {
             "type": "string",
-            "title": "Repo Key",
-            "default": ""
+            "title": "Repo Key"
           },
           "instruction": {
             "type": "string",
@@ -37356,7 +38075,8 @@
         },
         "type": "object",
         "required": [
-          "name"
+          "name",
+          "repo_key"
         ],
         "title": "CreateTaskBody"
       },
@@ -38385,6 +39105,50 @@
             ],
             "title": "Codearts Tasks Residual Bytes"
           },
+          "proc_orphan_removed_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Removed Total"
+          },
+          "proc_orphan_kept_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Kept Total"
+          },
+          "proc_orphan_escalated_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Escalated Total"
+          },
+          "proc_orphan_failed_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Failed Total"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -38629,6 +39393,50 @@
             ],
             "title": "Codearts Tasks Residual Bytes"
           },
+          "proc_orphan_removed_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Removed Total"
+          },
+          "proc_orphan_kept_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Kept Total"
+          },
+          "proc_orphan_escalated_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Escalated Total"
+          },
+          "proc_orphan_failed_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proc Orphan Failed Total"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -38680,6 +39488,18 @@
         "type": "object",
         "title": "HeartbeatBodyV2",
         "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
+      },
+      "HostRequestBody": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "HostRequestBody",
+        "description": "Issue #7037 D3：申请托管人处理的说明（可选）。"
       },
       "HostUserBindBody": {
         "properties": {
@@ -39813,6 +40633,35 @@
         "type": "object",
         "title": "PolishBody"
       },
+      "ProbeIn": {
+        "properties": {
+          "broker_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Broker Url"
+          },
+          "dataplane_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataplane Path"
+          }
+        },
+        "type": "object",
+        "title": "ProbeIn",
+        "description": "探测草稿：填了未保存的新配置时按草稿探（先验通再保存）。\n\n字段语义：None=调用方没带（回落已保存配置，兼容 API 老用法）；\n非空=草稿值；空串=**显式空着**——external 下拦住（「origin 未填」），\n与保存口径一致（保存时必填校验拦空串，探测也不该静默偷用旧 origin\n造成「不填也能探通→以为能保存」的假阳性）。"
+      },
       "ProgressBodyV2": {
         "properties": {
           "summary": {
@@ -40345,6 +41194,11 @@
             "type": "boolean",
             "title": "Allow Queue",
             "default": false
+          },
+          "wait_seconds": {
+            "type": "number",
+            "title": "Wait Seconds",
+            "default": 0.0
           }
         },
         "type": "object",
@@ -40377,6 +41231,11 @@
             "type": "boolean",
             "title": "Allow Queue",
             "default": false
+          },
+          "wait_seconds": {
+            "type": "number",
+            "title": "Wait Seconds",
+            "default": 0.0
           },
           "runtime_id": {
             "type": "integer",
@@ -41100,6 +41959,35 @@
         ],
         "title": "SetPasswordBody"
       },
+      "SettingsIn": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "broker_url": {
+            "type": "string",
+            "title": "Broker Url",
+            "default": ""
+          },
+          "dataplane_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataplane Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "SettingsIn"
+      },
       "SkillContentRequest": {
         "properties": {
           "content": {
@@ -41352,6 +42240,11 @@
           "issue_summary": {
             "type": "string",
             "title": "Issue Summary",
+            "default": ""
+          },
+          "verdict": {
+            "type": "string",
+            "title": "Verdict",
             "default": ""
           },
           "issue_number": {
@@ -43038,6 +43931,7 @@
     "version": "2.3.1rc1",
     "added": [
       "/api/a2a/base-sha/resolve",
+      "/api/auth/beta-apply/verified-identities",
       "/api/chat/file/{conv_id}/{filename}",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
@@ -43053,14 +43947,20 @@
       "/api/obs/plugin-calls",
       "/api/obs/plugin-calls/summary",
       "/api/obs/plugin-coverage",
+      "/api/obs/queue-triage",
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
+      "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/plugin-market/convert",
       "/api/plugins/install-requests",
       "/api/plugins/{name}/status",
       "/api/repos/favorite",
+      "/api/repos/{owner}/{repo_name}/host-request",
       "/api/repos/{owner}/{repo_name}/host-user",
+      "/api/repos/{owner}/{repo_name}/rehost",
+      "/api/repos/{owner}/{repo_name}/webhook/rebuild",
+      "/api/repos/{owner}/{repo_name}/webhook/secret",
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
@@ -43241,11 +44141,31 @@
         "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试",
         "since": "2.3.1rc1",
         "pr": "#3671"
+      },
+      {
+        "operationId": "a2a_handoff",
+        "field": "状态门拒绝返回与 skipped 枚举",
+        "was": "issue_closed 走 rc=1 文本错误、task_cancelled 走 JSON skipped，两种口径并存；skipped 未登记取值原样透传",
+        "now": "issue_closed / task_cancelled / issue_closed_prematurely 统一为 HTTP 200 + {ok:false,skipped:<reason>}；skipped 收敛为封闭枚举（src/kernel/a2a_skip_contract.py + 契约 skipped.enum），未登记取值按失败信封收口（HTTP 500 + handoff_result=failed + retryable=true，原始值转存 detail.skipped_raw）",
+        "reason": "#6871 状态门拒绝是幂等的「无需派发」结论，不是故障；调用方须能按 skipped 归类，未知取值不得冒充跳过静默丢单",
+        "migration": "调用方按 skipped 枚举归类「无需派发/排队」，不再对 issue_closed 文本或退出码判失败；日志中的 Error: a2a handoff failed: issue_closed 不再产生",
+        "since": "2.3.1rc1",
+        "pr": "#3837"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_create",
+        "field": "allow_merged_fallback default",
+        "was": "PR 合入/关闭后上游 405 → 自动回退到唯一关联 Issue 评论流，返回 200 + comment_target.used=true（无顶层 degraded）；无 allow_merged_fallback 开关",
+        "now": "默认回退不变（405 → 自动回退关联 Issue，200 + comment_target.used=true），并在该 200 响应新增顶层 degraded=true / degraded_reason=pr_merged_405；另新增 allow_merged_fallback=false opt-in：显式 fail-closed 返回 422 + error_code=pr_comment_channel_closed",
+        "reason": "#7056 A14: 恢复旧语义为默认保持兼容；422 fail-closed 改为显式 opt-in（allow_merged_fallback=false），CLI 不可达问题消除",
+        "migration": "无需迁移——默认仍自动回退 200（顶层 degraded/degraded_reason 为增量字段）；需要 fail-closed 的调用方显式传 allow_merged_fallback=false",
+        "since": "2.3.1rc1",
+        "pr": "#7056"
       }
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 459,
+  "x-endpoint-count": 466,
   "x-groups": [
     "a2a",
     "agents",
@@ -43286,8 +44206,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "013d86e5c8",
-  "x-generated-at": "2026-12-15T04:32:58.470650+00:00",
-  "change_reason": "Add _WorkspaceRepushBody schema with dry_run field to contract baseline",
-  "updated_at": "2026-12-15T04:32:58.474065+00:00"
+"x-source-commit": "a908e40a4",
+  "x-generated-at": "2026-12-18T01:24:41.698899+00:00",
+  "change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
+  "updated_at": "2026-12-17T08:57:07.299001+00:00"
 }

@@ -39,6 +39,10 @@ KNOWN_LOCAL_CLI_COMMANDS: tuple[str, ...] = (
     "tasks wait",  # 本地阻塞等待（仅见 `grape tasks --help`）
 )
 
+# 88 轮 F-5：admin 域（无 /api/ 前缀、admin 鉴权、内部管理面）整域豁免——
+# 前缀级匹配替代逐端点枚举（枚举会随 admin 端点增长漏项）。
+DOC_EXEMPT_PREFIXES: tuple[str, ...] = ("/admin/",)
+
 DOC_EXEMPT: frozenset[tuple[str, str]] = frozenset({
     # 事件流程重置（events.py，内部 worker/前端面板用，不走契约标注）
     ("post", "/api/events/{seq}/flow/reset"),
@@ -47,8 +51,23 @@ DOC_EXEMPT: frozenset[tuple[str, str]] = frozenset({
     ("get", "/api/skills/template"),
 })
 
+# 88 轮 F-5：admin 域（无 /api/ 前缀、admin 鉴权、历史无 md 块）整域放宽——
+# 不再逐端点豁免（豁免表会随 admin 端点增长漏项），与 /api/ 契约面互补。
+
+def is_exempt(method: str, path: str, *, _exempt: set | None = None) -> bool:
+    """文档同步豁免判定（88 轮 F-5，测试与 compare() 共用单一逻辑）。
+
+    admin 域（`/admin/` 前缀，无 /api/ 前缀、admin 鉴权的内部管理面）整域豁免；
+    其余按 DOC_EXEMPT 精确条目。占位符形态差异（`{}` vs `{id}`）由前缀豁免吸收。
+    """
+    if any(path.startswith(_pfx) for _pfx in DOC_EXEMPT_PREFIXES):
+        return True
+    if _exempt is None:
+        _exempt = {(m_.lower(), _normalize(p)) for m_, p in DOC_EXEMPT}
+    return (method.lower(), path) in _exempt
+
 _METHOD_HEAD = re.compile(
-    r"^#{2,4}\s+((?:GET|POST|PUT|PATCH|DELETE)(?:/(?:GET|POST|PUT|PATCH|DELETE))*)\s+(/api/[^\s`]+)"
+    r"^#{2,4}\s+((?:GET|POST|PUT|PATCH|DELETE)(?:/(?:GET|POST|PUT|PATCH|DELETE))*)\s+((?:/api|/admin)/[^\s`]+)"
     r"(?:\s+[—\-–]?\s*(.*))?$"
 )
 
@@ -118,12 +137,12 @@ def compare():
     missing = sorted(
         (m, p, op_id)
         for (m, p), op_id in contract.items()
-        if (m, p) not in docs and (m, p) not in exempt
+        if (m, p) not in docs and not is_exempt(m, p, _exempt=exempt)
     )
     extra = sorted(
         (m, p)
         for m, p in docs
-        if (m, p) not in contract and (m, p) not in exempt
+        if (m, p) not in contract and not is_exempt(m, p, _exempt=exempt)
     )
     return missing, extra
 

@@ -66,9 +66,12 @@ def test_pull_comment_405_falls_back_to_linked_issue(monkeypatch, _client):
     monkeypatch.setattr("src.kernel.outbound_ledger.record_outbound",
                         lambda *a, **k: ledger.append((a, k)) or True)
 
-    r = _client.post(f"{base}/pulls/9/comments", json={"body": "post-merge trace"})
+    r = _client.post(f"{base}/pulls/9/comments",
+                     json={"body": "post-merge trace", "allow_merged_fallback": True})
     assert r.status_code == 200
     assert r.json()["id"] == 424242
+    assert r.json()["degraded"] is True
+    assert r.json()["comment_target"]["degraded"] is True
 
     posts = [c for c in recorded if c["method"] == "POST"]
     assert any(c["url"].endswith("/pulls/9/comments") for c in posts)
@@ -89,7 +92,7 @@ def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_405_req(recorded, detail))
 
-    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 422
     assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
     assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
@@ -103,7 +106,7 @@ def test_pull_comment_405_branch_resolves_unique_issue(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_405_req(recorded, detail))
 
-    r = _client.post(f"{base}/pulls/292/comments", json={"body": "trace"})
+    r = _client.post(f"{base}/pulls/292/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 200
     assert [c["url"] for c in recorded
             if c["method"] == "POST" and "/issues/" in c["url"]] == [
@@ -117,7 +120,7 @@ def test_pull_comment_405_title_resolves_unique_issue(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_405_req(recorded, detail))
 
-    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 200
     assert [c["url"] for c in recorded
             if c["method"] == "POST" and "/issues/" in c["url"]] == [
@@ -131,7 +134,7 @@ def test_pull_comment_405_title_self_number_not_linked(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_405_req(recorded, detail))
 
-    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 422
     assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
     assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
@@ -145,7 +148,7 @@ def test_pull_comment_405_conflicting_signals_fail_closed(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_405_req(recorded, detail))
 
-    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 422
     assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
     assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
@@ -158,9 +161,47 @@ def test_pull_comment_405_multiple_links_fail_closed(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_405_req(recorded, detail))
 
-    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 422
     assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
+    assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
+
+
+def test_pull_comment_405_default_falls_back(monkeypatch, _client):
+    """Issue #7056 A14：默认（不传 allow_merged_fallback）时 405 自动回退到关联 Issue，保持兼容。"""
+    recorded = []
+    detail = {"number": 9, "issues": [{"number": 88}],
+              "head": {"ref": "feat/x"}, "body": "trace"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+    ledger = []
+    monkeypatch.setattr("src.kernel.outbound_ledger.record_outbound",
+                        lambda *a, **k: ledger.append((a, k)) or True)
+
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "post-merge trace"})
+    assert r.status_code == 200
+    assert r.json()["id"] == 424242
+    assert r.json()["degraded"] is True
+    fallback = [c for c in recorded if c["method"] == "POST" and "/issues/88/comments" in c["url"]]
+    assert fallback
+
+
+def test_pull_comment_405_explicit_false_fails_closed(monkeypatch, _client):
+    """Issue #7056 A14：显式 allow_merged_fallback=false 时 405 fail-closed，不写任何对象。"""
+    recorded = []
+    detail = {"number": 9, "issues": [{"number": 88}],
+              "head": {"ref": "feat/x"}, "body": "trace"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/9/comments",
+                     json={"body": "post-merge trace", "allow_merged_fallback": False})
+    assert r.status_code == 422
+    payload = r.json()["detail"]
+    assert payload["error_code"] == "pr_comment_channel_closed"
+    assert payload["linked_issue"] == 88
+    assert payload["comment_target"]["used"] is False
+    assert payload["comment_target"]["suggested_issue"] == 88
     assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
 
 

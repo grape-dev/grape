@@ -45,6 +45,8 @@ A2A_SKIP_REASONS = frozenset({
     "duplicate_handoff",
     "cross_channel_active",
     "duplicate_same_source",
+    # 历史兼容：Issue #5220 的在途根因复核移除后，本取值已无生产者；保留它只为
+    # 兼容历史 event_skipped / 响应回放记录，勿再新增写入方。
     "duplicate_root_cause",
     "dedup_by_reviewed_head",
     "already_dispatched",
@@ -55,6 +57,7 @@ A2A_SKIP_REASONS = frozenset({
     "qa_verdict_duplicate",
     "qa_verdict_head_aligned",
     "qa_verdict_infra_error_retry",
+    "qa_verdict_mustfix_duplicate",
     "qa_review_same_head_duplicate",
     "qa_review_downstream_coding_active",
     # ── 目标实现仓能力 ──

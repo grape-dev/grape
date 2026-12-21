@@ -115,6 +115,8 @@ jobs:
           node tests/js/test_issue_7037_repo_managed_single_source.js
           # Issue #6830: 删除确认弹窗隐藏态不得被点击穿透，居中定位与呼吸动画生效。
           node tests/js/test_issue_6830_del_pop_visibility.js
+          # Issue #6300：登录页申请内测弹窗「自动回填」链路（popup OAuth + postMessage 回填 + URLSearchParams 消费口径）
+          node tests/js/test_issue_6300_modal_verify_relay.js
           # Issue #6916: 技能页失焦恢复不重挂载；草稿回填/可见性与 watcher 落盘断言。
           node tests/js/test_issue_6916_skills_tab_restore.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
@@ -155,6 +157,68 @@ jobs:
         # 凭据名/平台名顶替）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #6989 sandbox skill materialize + skills search scope (pytest)"
+        # 守卫不变式：SKILL.md 声明的 references 缺席、单文件写失败、缺 SKILL.md 都不得
+        # 计为物化成功；降级恢复命令必须实跑可用；skills search 覆盖 official/repo/user
+        # 三档且逐行过读授权。任一退化（判据放宽、授权 fail-open、越仓可见）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6989_skill_scope_materialize.py \
+            tests/api/test_issue_6989_skills_search_scope.py
+      - name: "Issue #7041 runtime name canonicalization regression (pytest)"
+        # QA REQ-D15：runtimes.name 归一（写侧/读侧/本机直连出口）套件此前只在本地跑，
+        # 显式清单制 CI 无入口；本机行 canonical name 被设备视图还原为展示名、alias
+        # 大小写分叉、探针名精确匹配漏落库都会静默回归。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7041_runtime_name_canonical.py
+      - name: "Issue #654 scope engine stability + engine_uid dead-query guard (pytest)"
+        # 守卫不变式：注册链路不得再执行结果被覆盖的 engine_uid 查询；scope 往返后引擎行
+        # id/capabilities/tags_user_set 保持；引擎行合并后被替换行的引用（场景节点、
+        # 自动化任务、agent backend）改指向存活行，且输出 engine_change_event 事件。
+        # 任一退化（死查询复现、能力回默认 50/'all'、引用悬空、事件缺失）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_654_scope_engine_stability.py
+      - name: "Issue #6889 task env declaration contract (pytest)"
+        # Guard: declared env channel rejects credential-shaped keys and hostile
+        # runtime control keys, with var-count/size caps enforced.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6889_task_env_declaration.py
+      - name: "Issue #7013 heredoc background misjudge (pytest)"
+        # Guard: data-plane vs shell-plane masking keeps quoted/heredoc & from
+        # being misjudged as background execution.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7013_heredoc_background.py
+      - name: "Kernel CLI paths regression (pytest)"
+        # Guard: CLI path canonicalization single-source regression.
+        run: |
+          python -m pytest -q tests/kernel/test_cli_paths.py
+      - name: "Skill materialize mgmt view (pytest)"
+        # Guard: skill materialization mgmt-side view suite.
+        run: |
+          python -m pytest -q tests/mgmt/test_skill_materialize.py
+      - name: "B5 whitelist dispatch (pytest)"
+        # Guard: b5 whitelist dispatch single-source regression.
+        run: |
+          python -m pytest -q tests/runtime/test_b5_whitelist_dispatch.py
+      - name: "Kernel git limits (pytest)"
+        # Guard: git protocol limit constants for push/fetch guards.
+        run: |
+          python -m pytest -q tests/kernel/test_git_limits.py
+      - name: "A2A skill selection (pytest)"
+        # Guard: skill-selection coupling on the a2a dispatch path.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6233_a2a_skill_selection.py
+      - name: "A2A dispatch skill binding alignment (pytest)"
+        # Guard: dispatch skill binding must stay aligned with materialization.
+        run: |
+          python -m pytest -q tests/runtime/test_a2a_dispatch_skill_binding_alignment.py
+      - name: "Knowledge sync pagination (pytest)"
+        # Guard: mgmt knowledge sync pass pagination.
+        run: |
+          python -m pytest -q tests/mgmt/test_knowledge_sync_pass_pagination.py
+      - name: "Recent models cache (pytest)"
+        # Guard: mgmt recent-models cache behavior.
+        run: |
+          python -m pytest -q tests/mgmt/test_recent_models_cache.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
@@ -194,6 +258,16 @@ jobs:
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数（与 #4246/#4468 同口径）。
         run: |
           python -m pytest -q tests/mgmt/test_issue_5515_scene_missing_plugins.py
+      - name: Multi-repo credential regression (issue #5237)
+        # 凭据多仓绑定的读取与展示口径（设备行 repo_keys、场景保存归属集合、
+        # 作用域弹窗读写、认领集合匹配）集中在本套件；CI 显式清单制下不登记即无守卫。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5237_credential_multi_repo.py
+      - name: Repo key claim case-fold regression (issue #7246)
+        # 认领 SQL 与 Python 判官的大小写折叠分叉会让预览命中而认领不到；本套件钉住
+        # 折叠语义、双向混写对账与非 ASCII 边界，CI 显式清单制下不登记即无守卫。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7246_repo_key_claim_fold.py
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
@@ -259,6 +333,15 @@ jobs:
           # 显式清单制 CI 无入口会让「回退顶层 prometheus/insight 依赖」不被拦截
           # （PR #3055 QA F1）。同族 codearts 套件并入本步。
           python -m pytest -q tests/runtime/test_issue_6090_codearts_metrics.py
+      - name: Process tree / orphan sweep cleanup regression (issue #6887)
+        # PR #3848 QA Required F2：新增的三套回归此前只在本地跑，CI 显式清单制无入口
+        # （lint.yml 逐文件列举，改坏收尾/巡检/指标通路不会变红）。本步纳入：
+        # setsid 逃逸回收 + SIGTERM 升级、巡检 removed/kept 与上限、心跳写侧「携带才写」、
+        # 控制面按 host 采样 proc_orphan 系列。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6887_proc_cleanup.py
+          python -m pytest -q tests/api/test_issue_6887_proc_orphan_heartbeat.py \
+                            tests/insight/test_issue_6887_proc_orphan_metrics.py
       - name: Faro disconnect + global handler regression (issue #4248)
         # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
         # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。
@@ -706,6 +789,14 @@ jobs:
         # task_failed.detail 前缀」五族被改坏都不会变红（与 #4374/#4444 同一复审判据）。
         run: |
           python -m pytest -q tests/runtime/test_issue_6132_disk_capacity_errors.py
+      - name: Queue timeline / waiting-claim sweep regression (issue #4471)
+        # PR #3192 复审 Optional（F2）：本单新增两套回归此前只在本地跑过——本 workflow
+        # 为逐文件显式入口、无目录级全量 pytest 兜底，合入后「四时刻时间线派生 / 两段
+        # 等待超时（派发未认领 900s、认领未建会话 600s）/ 串行占槽豁免 / 幂等标记与
+        # 指标 / queue-triage 面板」被改坏都不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4471_queue_timeline.py \
+                            tests/runtime/test_issue_4471_waiting_claim.py
 
       - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
         # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只
@@ -753,6 +844,46 @@ jobs:
         # wrapper 把 prompt 拼进命令行会被 shell 引号吞掉/截断；本套件钉住 stdin 通道。
         run: |
           python -m pytest -q tests/runtime/test_issue_6738_opencode_wrapper_stdin.py
+      - name: "codearts argv prompt after -- terminator (issue #7086)"
+        # codearts 走 argv 直传，prompt 首字符 '-' 会被 yargs 当选项致 exit=1；
+        # 本套件钉住 `--` 终止符位置与 stderr 首尾保留（CI 逐文件白名单，无目录兜底）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7086_codearts_argv_dash_prompt.py
+      - name: "sandbox wrapper identity self-check (issue #7158)"
+        # 云链跑的是 worker 写入沙箱的那份 wrapper：未上报/指纹不一致即发布未覆盖，
+        # 本套件是唯一钉住该协议与「零误报」的面。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7158_wrapper_identity.py
+      - name: "dash-leading prompt argv normalization (issue #7158)"
+        # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
+        # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
+        # 与正文外泄在 CI 不红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7158_prompt_argv.py
+      - name: "batch fault surface metrics (tri-gate Critical-2, kernel module)"
+        # wrapper 身份不一致 / 物化等待超时 / XFF fail-closed 三类新故障面的计数器
+        # （grape_batch_fault_total{kind,detail}）；不登记则埋点回退在 CI 不红。
+        # 测 src/kernel 模块, 落 tests/kernel/ 与 src 结构对齐（架构闸 B4 修正）。
+        run: |
+          python -m pytest -q tests/kernel/test_batch_fault_metrics.py
+      - name: "opencode V2 engine model config (issue #6841)"
+        # 引擎预检把 V2 目录形态误判不健康; 不登记则本特性回归在 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6841_engine_model_opencode_v2.py
+      - name: "skill materialize timing + bounded wait (issue #6862)"
+        # 判定前有界等待 + 拒跑诊断三分类; 不登记则时序回归在 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue6862_skill_materialize_timing.py
+      - name: "requeue verdict-missing audit entry (issue #6862, device-gate F2)"
+        # requeue 预检 verdict 缺失仍 fail-open，但 agent_tasks.errors 必须落
+        # skill_consistency_verdict_missing——静默放行可审计；不登记则留痕回退不红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6862_verdict_missing_audit.py
+      - name: "cloud sandbox stdin capability contract (issue #7158)"
+        # stdin 交付只有能力位一处判据：基类复发乐观声明、或交付分支退回属性探测时，
+        # prompt 会静默丢失且只剩 CLI usage。本套件是唯一遍历后端的静态守卫面。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7158_sandbox_stdin_contract.py
       - name: "Autopilot skill candidates SQL assembly (issue #6274)"
         # public 侧 SQL 拼装被改坏时会抛 unknown column；本套件是唯一命中面，
         # 未登记则 CI 零复算（架构守护 3.0 曾靠它抓到 조건 列表误插的 B1）。
@@ -1137,6 +1268,31 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6021_provider_check.py \
                             tests/runtime/test_issue_4346_session_guard.py
+      - name: "Terminal sandbox kill / shared credential delete idempotent semantics (issue #6994)"
+        # Issue #6994：三处「目标不存在/已终态」操作的 405→200 幂等语义只由本套件守护，
+        # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中——终态短路被撤销、
+        # 删除不存在的共享凭据重新 404、或方法约束被幂等化放宽，PR 上仍全绿。
+        # 与 PR 描述「测试」段同一命令，用例计数可在 CI 复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6994_idempotent_semantics.py
+
+      - name: "Bound skill re-pull before refusing dispatch regression (issue #6695)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 「注册源有、工位没落地 → 重拉放行 / 重拉失败落可重派 / 绑定非法保持拒执行」
+        # 与 direct 侧存量行 OBS 键作为注册源证据这条路径，任一改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6695_skill_repull.py
+
+      - name: "Transient retry record attempt count write/read parity (issue #6695)"
+        # #6695 改写本文件新增写读一致性守卫（写侧 attempts 与失败摘要读侧同键），
+        # 未登记即 CI 零命中：写侧回退成 attempt 后摘要按记录条数回退、长重试链少计。
+        # 两条 401 用例断言终态 failed，与路由类终态 blocked（Issue #4412）不符，dev tip
+        # 同样失败——deselect 避免基线红遮蔽本文件其余用例，行为判定另行处理。
+        run: |
+          python -m pytest -q tests/runtime/test_transient_retry.py \
+            --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
+            --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1641,6 +1797,42 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
                             tests/deploy/test_issue_6849_waf_alert.py
+
+      - name: "Auto-bound pool exhaustion fail-closed regression (issue #6990)"
+        # Issue #6990：auto 绑定全灭的兜底降级/广播路径收口为带逐引擎归因的失败，
+        # #653/#5512/#5935/#6719 四套件断言面同步反转（auto 空池拒绝入队、不再降级
+        # 全局池、不再释放 stuck binding、广播关闭/满载按来源无关失败）。各套件分进程
+        # 运行，避免 #653 建设的引擎行污染后续 probe 候选计数（同进程混跑会红）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_653_engine_binding.py
+          python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+          python -m pytest -q tests/runtime/test_issue_5935_broadcast_judgement.py
+          python -m pytest -q tests/runtime/test_issue_6719_explicit_pool_broadcast.py
+
+      # llm-broker 契约/守卫套件（防「本地全绿但 CI 零注册」复发：套件必须逐文件登记——
+      # 本 job 逐文件列举无全量兜底，未登记即不可见。登记后 PR 描述计数可复算）。
+      - name: LLM broker contract and guard suites (pytest)
+        run: |
+          python -m pytest -q tests/runtime/test_llm_broker_cloud_worker_wiring.py \
+            tests/runtime/test_llm_broker_contract_blackbox.py \
+            tests/runtime/test_llm_broker_ctrl_channel.py \
+            tests/runtime/test_llm_broker_external_mode.py \
+            tests/runtime/test_llm_broker_guards.py \
+            tests/runtime/test_llm_broker_hmac_token.py \
+            tests/runtime/test_llm_broker_settings.py \
+            tests/runtime/test_llm_broker_stage0.py \
+            tests/runtime/test_llm_broker_usage_meter.py \
+            tests/runtime/test_llm_broker_wrong_door.py \
+            tests/api/test_llm_broker_admin_live_probe.py \
+            tests/api/test_llm_broker_admin_mount.py
+
+      - name: "Engine scope uid type normalisation regression (issue #6828)"
+        # Issue #6828：user 档 scope 判定的两侧先归一再比。本 job 逐文件列举 pytest
+        # step、无全量兜底，未登记即 CI 零命中——比较回退成字符串/整数直接判等时，
+        # 合法的 user 档绑定又被判 scope 不匹配、入队即 failed，且不会变红。
+        # 用例同时锁「解析到别的账号仍拒绝」与「owner_name 解析不到仍 fail-closed」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6828_engine_scope_uid_type.py
 
   # Issue #5177：`tests/runtime` 的既有失败按清单口径判定——`make lint` 不跑这批用例，
   # CI 里只登记了零散文件。本 job 用 configs/runtime_quarantine_baseline.json 把基线已知

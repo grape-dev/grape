@@ -368,8 +368,16 @@ _GROUP_ALIAS = {"gitrepo": "git-repo"}
 _source_commit_cache: str | None = None
 
 
+def _build_commit_file() -> str:
+    """包根 BUILD_COMMIT：出包时写入的基线 sha；源码检出无此文件。"""
+    try:
+        return _pl.Path(_REPO_ROOT, "BUILD_COMMIT").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def _source_commit() -> str:
-    """契约产物来源 commit：环境注入优先，git rev-parse 兜底，未知则 'unknown'。
+    """契约产物来源 commit：环境注入优先，包内 BUILD_COMMIT 次之，git rev-parse 兜底，未知则 'unknown'。
 
     git 兜底仅在「HEAD 钉在分支上」时采信：rebase 中途（HEAD detached 于
     注定被改写的中间 commit）生成契约会把悬空 sha 写进 x-source-commit
@@ -384,7 +392,8 @@ def _source_commit() -> str:
     """
     global _source_commit_cache
     if _source_commit_cache is None:
-        v = os.environ.get("GRAPE_SOURCE_COMMIT") or os.environ.get("GIT_COMMIT")
+        v = (os.environ.get("GRAPE_SOURCE_COMMIT") or os.environ.get("GIT_COMMIT")
+             or _build_commit_file())
         if not v:
             try:
                 # 未完成 rebase/拣选中 HEAD detached：symbolic-ref 失败即放弃兜底

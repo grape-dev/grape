@@ -16,6 +16,11 @@
 .rs-tab-act:hover{color:#fff;background:linear-gradient(135deg,var(--a),#4f46e5)}
 .lobby-avatar{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--a),var(--pu));display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0;color:#fff;box-shadow:0 3px 10px rgba(49,104,224,.28)}
 .lobby-user-name{font-size:13px;font-weight:600;color:var(--t)}
+/* 顶栏三段等宽：品牌与右侧控件各占一份，中间 tab 组才是真居中
+   （两侧内容宽度不等时，只靠 margin:auto 会被长的一侧挤偏）。 */
+.lobby-head>.lobby-brand{flex:1 1 0;min-width:0}
+.lobby-head>.rv-head-right{flex:1 1 0;justify-content:flex-end;min-width:0}
+@media(max-width:768px){.lobby-head>.lobby-brand,.lobby-head>.rv-head-right{flex:0 1 auto}}
 .lobby-main{flex:1;position:relative;z-index:2;display:flex;flex-direction:column;overflow-y:auto}
 .lobby-content{max-width:1400px;width:100%;margin:0 auto;padding:52px 40px 56px}
 .lobby-card-status.in{background:rgba(28,164,76,.08);color:#1a9c52}

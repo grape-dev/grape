@@ -42,6 +42,9 @@ _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 #: Issue #4449：云沙箱建箱失败指标窗口（与种子规则 sandbox_setup_failed 的 window_sec 一致）；
 #: 阈值默认 2 次（同窗口同仓库），可由 `obs_alert_rules.threshold` 调整。
 SANDBOX_SETUP_WINDOW_SEC = 300
+#: Issue #4471：等待段告警阈值**不写死**——求值时经 ``runtime.public.waiting_claim_thresholds``
+#: 读 sweeper 同源 env（WAITING_CLAIM_TIMEOUT_SECONDS / WAITING_CLAIM_NO_SESSION_TIMEOUT_SECONDS），
+#: 避免「sweeper 阈值调低已发信号、告警仍按 900/600 不响」的口径分叉（默认值见 waiting_claim）。
 
 #: Issue #6809：db_lock 长持有 × 网关 5xx 联合事故规则名（kind='joint'，专用段求值）
 JOINT_RULE_NAME = "db_lock_5xx_joint"
@@ -138,6 +141,18 @@ SEED_RULES: List[Dict[str, Any]] = [
         "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 600,
         "severity": "warning", "seed_source": "GrapeTaskQueueBacklog",
         "description": "排队任务超过 10 个且持续 10 分钟",
+    },
+    # Issue #4471：等待段超时盲区——「已派发未认领 >900s」/「已认领未建会话 >600s」。
+    # 与 task_queue_backlog（只看排队数量）区分：本规则只看**单任务等待时长**，
+    # 因此 1 个任务卡住 66 分钟也会告警；只告警不判死，时间线见 /api/obs/queue-triage。
+    {
+        "name": "task_waiting_claim", "kind": "metric", "level": "user",
+        "metric": "task_waiting_claim",
+        "comparator": "gt", "threshold": 0, "window_sec": 600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeTaskWaitingClaim",
+        "description": "有任务派发后超过等待阈值（默认 900s，WAITING_CLAIM_TIMEOUT_SECONDS 可调）"
+                       "仍未被引擎认领，或认领后超过无会话阈值（默认 600s）未建立执行会话"
+                       "（排队/认领段超时盲区，Issue #4471；串行占槽不告警）",
     },
     {
         "name": "all_runtimes_offline", "kind": "metric", "level": "platform",
@@ -669,6 +684,27 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
             _row(m)
             m["task_queued"] += float(queued or 0)
             m["task_stuck"] += float(stuck or 0)
+        # ①b Issue #4471：等待段盲区——已派发未认领 / 已认领未建会话。
+        # 阈值取 sweeper 同源 env（``waiting_claim_thresholds``，不写死 900/600）；
+        # 聚合本身复用 queue_baseline_epoch + 串行占槽豁免，与 sweeper 同一判据。
+        # 独立 try/except：旧库缺列或查询失败只丢这一项指标，不连带其它指标变空。
+        try:
+            # Issue #4471 复审 F4：WAITING_CLAIM_SWEEP=0 时扫描全停，告警聚合
+            # 也必须停（honor 同一开关），否则「停用扫描」仍会继续按阈值计数告警。
+            from src.domains.runtime.engine.waiting_claim import sweep_enabled
+            if sweep_enabled():
+                _wc_wait, _wc_no_session = _rt_alerts.waiting_claim_thresholds()
+                for repo_key, n in _rt_alerts.alerts_task_waiting_claim(
+                        _iso(now - timedelta(seconds=_wc_wait)),
+                        _iso(now - timedelta(seconds=_wc_no_session))):
+                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                                  "_done": 0.0, "_bad": 0.0,
+                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                    m["task_waiting_claim"] = (m.get("task_waiting_claim", 0.0)
+                                               + float(n or 0))
+        except Exception as _e:
+            log.warning(f"obs waiting-claim metric skipped: {_e}")
         # ② 终态任务按仓库×状态计数，带**时间下界**（失败率窗口）——聚合在 SQL 侧做
         for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
             m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,

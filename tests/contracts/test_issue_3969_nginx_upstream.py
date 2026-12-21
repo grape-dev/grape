@@ -68,7 +68,7 @@ class TestWorkerUpstream:
 @pytest.mark.parametrize("path", [_FOUR, _CLUSTER])
 def test_runtime_location_has_next_upstream_and_keepalive(path):
     conf = _conf(path)
-    block = _block(conf, "location /api/runtime/")
+    block = _block(conf, "location /api/runtime/ {")
     assert _NEXT_UPSTREAM in block
     assert "proxy_next_upstream_tries 2;" in block
     assert "proxy_next_upstream_timeout 5s;" in block
@@ -134,7 +134,7 @@ def test_worker_upstream_snippet_passes_nginx_t():
     """把真实 worker upstream 块 + 关键 location 组装为最小配置，交给 nginx -t 校验语法。"""
     conf = _conf(_FOUR)
     upstream = _block(conf, "upstream grape_worker_server")
-    runtime = _block(conf, "location /api/runtime/")
+    runtime = _block(conf, "location /api/runtime/ {")
     idem = _block(conf, 'location ~ ^/api/runtime/(heartbeat')
     snippet = f"""
 {upstream}
@@ -181,7 +181,7 @@ def test_every_conf_with_worker_upstream_has_failover(path):
 
 def test_compose_worker_runtime_has_next_upstream():
     conf = _conf(os.path.join(_REPO_ROOT, "deploy/nginx-grape-compose.conf"))
-    block = _block(conf, "location /api/runtime/")
+    block = _block(conf, "location /api/runtime/ {")
     assert _NEXT_UPSTREAM in block
     assert "proxy_http_version 1.1;" in block
     assert 'proxy_set_header Connection "";' in block

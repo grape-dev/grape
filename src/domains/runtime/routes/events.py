@@ -11,6 +11,7 @@ from src.kernel.issue_ident import (
     native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
 )
 from src.kernel.event_scope import LEDGER_EVENT_TYPES as _LEDGER_EVENT_TYPES
+from src.domains.runtime.vcs.event_types import resolve_event_title
 
 
 def _task_pr_number(task) -> str:
@@ -878,9 +879,10 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "event_type": row[3],
         "source": row[4],
         "agent_type": row[5] or "",
-        "title": row[6] or row[3],
+        "title": resolve_event_title(row[3], row[6]),
         "actor": row[7] or "",
-        "summary": row[8] or row[6] or row[3],
+        # Issue #7048：summary 兜底同样走标题映射，避免空 summary 透出未纠正的失败回执文案。
+        "summary": row[8] or resolve_event_title(row[3], row[6]),
         # Issue #6563：a2a_event/cross_scene_handoff 透出「移交来源 → 交办目标」，
         # 历史事件缺字段时以 agent_type 作为目标兜底（来源不可判定返回空串）。
         "source_agent": _a2a_source_agent,
@@ -899,6 +901,61 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "result": row[19] or "",
         "scene_id": (row[21] if len(row) > 21 else "") or "",
     }
+    # Issue #4471：排队时间线（enqueued / queue_baseline / session_created / task_started
+    # + queue_wait_seconds）。事件 started_at 与 duration 的双时钟问题由此在详情侧可解释；
+    # 历史行允许回退事件侧字段并用 estimated 标注，绝不把估算值伪装成实测值。
+    try:
+        from src.domains.runtime.engine.queue_timeline import build_timeline
+        _task_row = None
+        _first_msg = ""
+        with db_lock:
+            _cq = db.cursor()
+            try:
+                _cq.execute(
+                    "SELECT id, status, created_at, "
+                    "COALESCE(NULLIF(serial_wait_since,''),''), COALESCE(started_at,''), "
+                    "COALESCE(completed_at,''), COALESCE(runtime_session_id,'') "
+                    "FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC LIMIT 1",
+                    (seq,))
+                _task_row = _cq.fetchone()
+            except Exception:
+                # 旧库/精简 schema 无 serial_wait_since：按空串降级，基线回落 created_at
+                _cq.execute(
+                    "SELECT id, status, created_at, '', COALESCE(started_at,''), "
+                    "COALESCE(completed_at,''), COALESCE(runtime_session_id,'') "
+                    "FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC LIMIT 1",
+                    (seq,))
+                _task_row = _cq.fetchone()
+            if _task_row:
+                try:
+                    _msg_row = _cq.execute(
+                        "SELECT MIN(created_at) FROM task_messages WHERE task_id=?",
+                        (_task_row[0],)).fetchone()
+                    _first_msg = (_msg_row[0] if _msg_row else "") or ""
+                except Exception:  # noqa: BLE001 - 无子表/无消息按缺失降级
+                    _first_msg = ""
+        if _task_row:
+            result["queue_timeline"] = build_timeline(
+                created_at=_task_row[2], serial_wait_since=_task_row[3],
+                task_started_at=_task_row[4], completed_at=_task_row[5],
+                first_message_at=_first_msg,
+                event_started_at=row[17] or "", event_completed_at=row[18] or "",
+                duration=row[15])
+            result["queue_timeline"]["task_id"] = _task_row[0]
+            result["queue_timeline"]["task_status"] = _task_row[1] or ""
+        else:
+            # 管理/变更类事件无任务行：仅用事件侧字段给出可解释时间线（estimated=True）
+            result["queue_timeline"] = build_timeline(
+                event_started_at=row[17] or "", event_completed_at=row[18] or "",
+                duration=row[15])
+        # 平铺三项（Spec 验收：详情接口直接可读）
+        _qt = result["queue_timeline"] or {}
+        result["enqueued_at"] = _qt.get("enqueued_at", "")
+        result["task_started_at"] = _qt.get("task_started_at", "")
+        result["queue_wait_seconds"] = _qt.get("queue_wait_seconds")
+    except Exception as _qt_e:  # noqa: BLE001 - 展示增强不得影响详情读取
+        log.debug(f"event detail queue timeline skipped seq={seq}: {_qt_e!r}")
+        result["queue_timeline"] = None
     if _a2a_sha_echo:
         result["a2a_sha_authority"] = _a2a_sha_echo
     if _task_id_fallback is not None:
@@ -1457,29 +1514,6 @@ def _mark_event_redispatched(seq: int, new_seq, channel: str):
     update_event_complete(
         seq, "cancelled", exit_code=None,
         result=f"事件已重新派发（{channel}{_ref}，原事件已取消）")
-
-
-def _reissue_task_session_token(task_id: str) -> str:
-    """人工重派后签发任务级新 tk_（Issue #2508）。
-
-    经 ``sync_task_session_token(force=True)`` 强制轮换：重派意味着旧进程手里的
-    凭据立即作废，不能因为快照 token 还「看起来有效」就继续复用——那正是
-    「点了重派还是 401」的成因之一。旧 token 由 rotate_session_token 在同一事务
-    内作废，新 token 回写 env_extra，运行时拉 /tasks/{id}/env 即拿到新值。
-    """
-    if not task_id or task_id == "(new)":
-        return ""
-    try:
-        from src.domains.runtime.engine.service import sync_task_session_token
-        token = sync_task_session_token(task_id, force=True)
-        if token:
-            log.info(f"[redispatch] task {task_id} session token reissued via sync_task_session_token")
-        else:
-            log.warning(f"[redispatch] task {task_id} session token reissue skipped (sync returned empty)")
-        return token
-    except Exception as e:
-        log.warning(f"[redispatch] task {task_id} session token reissue failed: {e}")
-        return ""
 
 
 def _mark_reissue_success(seq: int) -> None:
@@ -2848,7 +2882,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         log.warning(f"[redispatch] seq={seq} local_only: queued reuse direct failed: {e}")
                 from src.api.event_store import reset_event_terminal
                 reset_event_terminal(seq)
-                _tok_reissued = _reissue_task_session_token(task_id)
+                from src.domains.runtime.engine.service import reissue_task_session_token
+                _tok_reissue = reissue_task_session_token(task_id, clear_on_failure=False)
                 try:
                     from src.domains.mgmt.public import set_meta_value
                     import time as _time
@@ -2858,7 +2893,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 log.info(f"[redispatch] seq={seq} local_only: queued task {task_id} reused on rid={_orig_rid} by={user.get('username','')}")
                 _mark_reissue_success(seq)
                 return _redispatch_success(task_id, seq, local_only=True,
-                                           token_reissued=bool(_tok_reissued),
+                                           token_reissued=bool(_tok_reissue.get("token")),
+                                           token_snapshot=_tok_reissue.get("snapshot"),
                                            **_redispatch_binding_extra(_binding_info, _orig_rid))
 
 
@@ -2927,7 +2963,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         # 事件状态回写 running（redispatch 语义：重置终态，允许重跑成功后 complete 覆盖）
         from src.api.event_store import reset_event_terminal
         reset_event_terminal(seq)
-        _tok_reissued = _reissue_task_session_token(_new_task_id)
+        from src.domains.runtime.engine.service import reissue_task_session_token
+        _tok_reissue = reissue_task_session_token(_new_task_id, clear_on_failure=False)
         try:
             from src.domains.mgmt.public import set_meta_value
             import time as _time
@@ -2938,7 +2975,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         _mark_reissue_success(seq)
         return _redispatch_success(_new_task_id, seq, local_only=True,
                                    prior_task=old,
-                                   token_reissued=bool(_tok_reissued),
+                                   token_reissued=bool(_tok_reissue.get("token")),
+                                   token_snapshot=_tok_reissue.get("snapshot"),
                                    **_redispatch_binding_extra(_binding_info, _orig_rid))
 
     if task_id and task_status in ("dispatched", "running"):
@@ -3642,7 +3680,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     reset_event_terminal(seq)
 
     # Issue #2508：人工重派后重签任务级 tk_，不复用旧任务快照 token。
-    _tok_reissued = _reissue_task_session_token(_effective_task_id)
+    from src.domains.runtime.engine.service import reissue_task_session_token
+    _tok_reissue = reissue_task_session_token(_effective_task_id, clear_on_failure=False)
 
     # 5) 记录幂等时间戳
     try:
@@ -3663,11 +3702,13 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     if not _effective_task_id:
         return _redispatch_success(None, seq,
                                    note="重派未产生新 agent 任务（事件级/引导级重建路径）",
-                                   token_reissued=bool(_tok_reissued),
+                                   token_reissued=bool(_tok_reissue.get("token")),
+                                   token_snapshot=_tok_reissue.get("snapshot"),
                                    **_redispatch_binding_extra(_binding_info, _effective_engine_id))
     return _redispatch_success(_effective_task_id, seq,
                                prior_task=_prior_task,
-                               token_reissued=bool(_tok_reissued),
+                               token_reissued=bool(_tok_reissue.get("token")),
+                               token_snapshot=_tok_reissue.get("snapshot"),
                                **_redispatch_binding_extra(_binding_info, _effective_engine_id))
 
 
@@ -5007,8 +5048,10 @@ def list_events(owner: str, repo: str,
                     _source_agent, _target_agent = read_a2a_identity(_p, r[2])
                 _att = _attrib.resolve(r[0])
                 events.append(
-                    {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
-                     "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6]),
+                    {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "",
+                     "title": resolve_event_title(r[1], r[3]),
+                     "summary": r[4] or resolve_event_title(r[1], r[3]),
+                     "status": r[5], "created_at": normalize_event_time(r[6]),
                      "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or "",
                      "runtime_id": _att.get("runtime_id"), "engine_type": _att.get("engine_type", ""),
                      "source_agent": _source_agent, "target_agent": _target_agent})

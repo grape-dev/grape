@@ -44,6 +44,15 @@ function _orgpEsc(value) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// provision_error 只带稳定码；已知码走语言包，其余原样展示。
+function _orgpProvisionErr(msg) {
+  var code = String(msg || '').split(':')[0].trim();
+  if (code === 'REPO_ALREADY_BOUND') {
+    return I18N.t('organizations.errors.repo_already_bound');
+  }
+  return String(msg || '');
+}
+
 function _orgCanWrite(role) {
   return ['owner', 'admin'].indexOf(String(role || '').toLowerCase()) >= 0;
 }
@@ -109,7 +118,7 @@ function _orgProvisionCard(org) {
     ? '<button id="orgProvisionRetry" onclick="_orgRetryProvision()" style="padding:5px 10px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.provision.retry") + '</button>'
     : '';
   var error = org.provision_error
-    ? '<div style="font-size:11px;color:var(--r);margin-top:8px;word-break:break-word">' + _orgpEsc(org.provision_error) + '</div>' : '';
+    ? '<div style="font-size:11px;color:var(--r);margin-top:8px;word-break:break-word">' + _orgpEsc(_orgpProvisionErr(org.provision_error)) + '</div>' : '';
   return _orgCardShell(I18N.t("organizations.workbench.cards.provision"), _orgStatusBadge(status) + error, action);
 }
 

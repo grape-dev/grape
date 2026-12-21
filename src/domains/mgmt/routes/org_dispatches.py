@@ -1,7 +1,7 @@
 """Organization demand cross-repo dispatch APIs (Issue #2112)."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -107,7 +107,11 @@ def list_items(org_id: str, limit: int = 50, offset: int = 0,
 
 @router.get("/{org_id}/dispatches/{dispatch_id}/context",
             operation_id="org_dispatches_context",
-            summary="Get dispatch context snapshot")
+            summary="Get dispatch context snapshot",
+            responses={
+                403: {"description": "Dispatch context is not visible to this organization"},
+                404: {"description": "Organization dispatch not found"},
+            })
 def context(org_id: str, dispatch_id: str,
             user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
@@ -125,7 +129,44 @@ def context(org_id: str, dispatch_id: str,
             403, "ORG_DISPATCH_FORBIDDEN",
             "Dispatch context is not visible to this organization",
         )
+    # 既有端点保持 200：快照缺失由 degraded/warnings 表达，既有 CLI/集成以
+    # 非 2xx 判失败，改成 410 会把「空上下文降级继续」变成整链报错。
     return bundle
+
+
+@router.get("/{org_id}/dispatches/{dispatch_id}/context/files",
+            operation_id="org_dispatches_context_file",
+            summary="Get one dispatch context snapshot file",
+            responses={
+                403: {"description": "Dispatch context is not visible to this organization"},
+                404: {"description": "Dispatch context file not found"},
+                410: {"description": "Organization context snapshot is unavailable"},
+            })
+def context_file(org_id: str, dispatch_id: str,
+                 path: str = Query(..., min_length=1, description="manifest 相对路径"),
+                 user: dict = Depends(require_org_api_user)):
+    _require_team_org(org_id)
+    _require_member(user["id"], org_id)
+    from src.domains.mgmt.org_context_snapshot import (
+        DispatchContextStatus,
+        dispatch_context_file_read,
+    )
+
+    entry, status = dispatch_context_file_read(org_id, dispatch_id, path)
+    if status == DispatchContextStatus.NOT_FOUND:
+        raise _error(404, "ORG_DISPATCH_CONTEXT_FILE_NOT_FOUND",
+                     "Dispatch context file not found")
+    if status == DispatchContextStatus.FORBIDDEN:
+        raise _error(
+            403, "ORG_DISPATCH_FORBIDDEN",
+            "Dispatch context is not visible to this organization",
+        )
+    if status == DispatchContextStatus.SNAPSHOT_MISSING:
+        raise _error(
+            410, "ORG_CONTEXT_SNAPSHOT_UNAVAILABLE",
+            "Organization context snapshot is unavailable",
+        )
+    return entry
 
 
 @router.get("/{org_id}/dispatches/{dispatch_id}", operation_id="org_dispatches_detail",

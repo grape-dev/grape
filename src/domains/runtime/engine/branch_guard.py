@@ -62,6 +62,22 @@ log = _LazyLog()
 # 无收集器（服务端 preflight_push 等）时维持原有 warning 语义。
 _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
+# Issue #7056：hook_main 的结果上下文——区分「真实校验通过」与失败兜底，
+# 避免两者都只表现为 exit 0/1。checked=本次确有分支被判定。
+_guard_outcome_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "branch_guard_outcome", default=None)
+
+
+def _mark_guard_fail_open() -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["fail_open"] = True
+
+
+def _mark_guard_checked() -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["checked"] = True
 
 
 def _safe_debug(message: str) -> None:
@@ -2365,7 +2381,9 @@ def hook_main(argv: list | None = None) -> int:
     _set_current_guard_repo(repo_key)
     issues: list = []
     rc = 0
+    outcome: dict = {}
     token = _guard_issue_sink.set(issues)
+    outcome_token = _guard_outcome_ctx.set(outcome)
     try:
         try:
             rc = _hook_main(argv)
@@ -2401,6 +2419,7 @@ def hook_main(argv: list | None = None) -> int:
             rc = 1
     finally:
         _guard_issue_sink.reset(token)
+        _guard_outcome_ctx.reset(outcome_token)
     # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加降级聚合提示；
     # 但守卫异常明细不能因此丢失（同一 push 里可能既有阻断分支又有守卫异常分支），
     # 此时降为一条 WARNING 日志留痕，不进 stderr 结论行。
@@ -2417,6 +2436,9 @@ def hook_main(argv: list | None = None) -> int:
                 # 日志通道故障而整体丢失。
                 sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
                                  f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
+    elif rc == 0 and outcome.get("checked") and not outcome.get("fail_open"):
+        # Issue #7056：真实完成校验才输出 passed；fail-open/失败路径已由各自标记说明。
+        sys.stderr.write("[branch-guard] guard=passed\n")
     return rc
 
 
@@ -2498,6 +2520,7 @@ def _hook_main(argv: list | None = None) -> int:
         refs.append((pushed, local_sha, remote_sha))
     if not refs:
         return 0
+    _mark_guard_checked()
 
     # 依赖自检放在快路径（tag 推送/删分支/空 stdin）之后：#993 R8 的快路径不触发
     # config 链，自检的 import 开销只在确有分支要判定时才支付（Issue #2028 复审）。

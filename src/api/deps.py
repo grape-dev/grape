@@ -949,35 +949,54 @@ def check_repo_access(user: dict, repo_key: str) -> None:
 # 置于两个实现定义之后，模块导入时完成注册）
 from src.kernel.auth_sdk.provider_link import register_refresh_implementation as _register_refresh_impl
 
-def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcode") -> str:
-    """统一取用户平台 token（D3/K1 消除）：provider 无关，预刷新语义一致。
 
-    D105k 解耦收口：解析序 = ①凭据域 <p>_pat（用户显式配置=明确意图，命中即返，
-    PAT 无刷新语义）→ ② external_identities OAuth（带预刷新）。
-    - token 只从 external_identities 读（登录凭据域），不按登录身份全局匹配
-      旧凭据（K4 兜底已删，S22 检测工具负责存量错位数据的报告与人工修复）
-    - 无 refresh_token 的凭据（PAT/导入）不刷新（R2 语义，S3 用例锁）
-    - 临近过期预刷新（提前 10 分钟；无 token_expires_at 降级 fetched_at+30min）
-    - 刷新失败标记 identity expired（FR-7.1），返回旧 token
-    - 无 token 时尝试刷新一次（D32：不再 fallback 老表）
+class UserToken(str):
+    """用户级平台令牌：带上「令牌来自凭据域 PAT 还是登录域 OAuth」与同用户的备用令牌。
+
+    Issue #7347：平台解析序是「① 凭据域 PAT 优先 → ② 登录域 OAuth 兜底」，但两条令牌的
+    上游权限并**不等价**——用户手工建的 PAT 可能只带身份、没有仓库作用域（/user 200、
+    读 issue/评论 403），而同一账号的 OAuth 令牌能正常读。此时把 403 当成「账号没权限」
+    会把人引去改仓库成员关系。
+
+    做法：备用令牌随 token 一起往下传（``pat_fallback`` 惰性回调，正常路径零额外查询），
+    由最底层 HTTP（repo_manager._req）在 403 时用同一用户的 OAuth 令牌重试一次。
+    """
+
+    # 类型声明（str 子类实例属性；Pyright 需显式声明）
+    credential_kind: str
+    pat_fallback: object
+    identifier: str
+    user_id: str
+
+    def __new__(cls, token: str, *, credential_kind: str = "",
+                pat_fallback=None, identifier: str = "", user_id: str = ""):
+        obj = super().__new__(cls, token or "")
+        obj.credential_kind = credential_kind   # "pat" / "oauth" / ""（未标注）
+        obj.pat_fallback = pat_fallback         # callable() -> str；仅 403 时调用
+        obj.identifier = identifier             # 账号标识（排障用，不参与权限判定）
+        obj.user_id = str(user_id or "")         # 平台用户主键（回落日志用，不含凭据）
+        return obj
+
+
+def _resolve_oauth_token(username: str, user_id: str, provider: str) -> str:
+    """登录域 OAuth 令牌**带预刷新判定**的取用入口（``get_user_token_for`` 的唯一实现）。
+
+    Issue #7347 复审 CS1-11：PAT 的 403 备用令牌与常规取用必须同一口径——早前 PAT 分支
+    里直调 ``_get_oauth_token_from_identity``（只读库里的值，跳过预刷新判断），与 OAuth
+    分支形成了两处「怎么取 OAuth 令牌」的实现。现在这两处合并为本函数：正常取用与
+    PAT 403 回落都只调它。
+
+    CS2-05 复审（表述收窄）：本函数**不是**全仓「唯一」的登录令牌读取点，历史上还有两处
+    刻意保留的例外，改动它们会动到既有契约，因此按原样说明而不硬并入：
+
+    - ``get_user_github_token``：GitHub 专用遗留符号，语义是「只读 external_identities，
+      不做预刷新、不回落凭据域 PAT」（D32 契约），需要预刷新时走 ``get_user_token_for``；
+    - ``_legacy_token_resolver``：由平台卡的 ``legacy_token_symbol`` 声明的遗留符号，
+      语义与 arch 基线一致——库里已有 token 且无 refresh_token 时直接返回，其余委托
+      ``get_user_token_for``。
     """
     import time as _time
-    # D105：user_id 统一字符串化（UUID 主键），空串即"未提供"，替代旧 int <= 0 判定
     user_id = str(user_id or "").strip()
-    # D105k ①：凭据域 PAT（显式配置优先于 OAuth 供给——与 token_resolver
-    # fetch_user_token 单序口径一致）。无 user_id 无法定位凭据归属 → 跳过。
-    if user_id:
-        try:
-            from src.domains.mgmt.user.db import get_credential
-            _pat = str((get_credential(user_id, provider, kind="pat") or {}).get("token", "") or "")
-            if _pat:
-                return _pat
-        except Exception as e:
-            log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
-                        f"(user={user_id}, provider={provider}): {e}")
-    # OAuth 与 PAT 两种模式并存（2026-11-14 用户口径）：PAT 缺席时正常回落登录令牌。
-    # 渠道↔平台关系配置（channel-repo-links.json）**不参与这里的判定**，它只决定
-    # "登录成功之后要不要写用户↔平台仓库关系"（hooks.on_oauth_login）。
     token = _get_oauth_token_from_identity(username, provider)
     if not token and user_id == "":
         return ""
@@ -985,15 +1004,10 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
         if not _has_refresh_token(user_id, provider):
             return token
-        # D100（2026-11-08）R1：预刷新判定改读 external_identities.token_expires_at
-        # （权威存储；原读 user_credentials <p>_oauth 快照的 fetched_at/
-        # token_expires_at——快照已清退 W1 双写消灭，此处同步改道）。
-        # expires 格式为 gmtime UTC TEXT（update_external_identity_tokens 写入
-        # 口径），_parse_utc_timestamp 按 UTC 解释；解析失败=0 → 走 30 分钟
-        # fetched_at fallback 不可用（ei 无 fetched_at），退化为不预刷新
-        # （token 真实过期由 401 兜底链 oauth_401_retry 接管，语义安全）。
-        # 归位：external_identities 归 mgmt，走任意拓扑原语（api 进程库无该表，
-        # 视图 0 → 1146，被下方 except 吞成「不预刷新」）
+        # D100（2026-11-08）R1：预刷新判定读 external_identities.token_expires_at
+        # （权威存储；expires 为 gmtime UTC TEXT，由 _parse_utc_timestamp 按 UTC 解释）。
+        # 归位：external_identities 归 mgmt，走任意拓扑原语（api 进程库无该表时视图为 0，
+        # 被下方 except 吞成「不预刷新」，token 真实过期由 401 兜底链接管，语义安全）。
         from src.domains.mgmt.public import token_expires_at_any
         try:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username as _gbau
@@ -1019,6 +1033,64 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
     if user_id != "" and not token:
         return _try_refresh_user_token(user_id, provider) or ""
     return token
+
+
+def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcode") -> str:
+    """统一取用户平台 token（D3/K1 消除）：provider 无关，预刷新语义一致。
+
+    D105k 解耦收口：解析序 = ①凭据域 <p>_pat（用户显式配置=明确意图，命中即返，
+    PAT 无刷新语义）→ ② external_identities OAuth（带预刷新）。
+    - token 只从 external_identities 读（登录凭据域），不按登录身份全局匹配
+      旧凭据（K4 兜底已删，S22 检测工具负责存量错位数据的报告与人工修复）
+    - 无 refresh_token 的凭据（PAT/导入）不刷新（R2 语义，S3 用例锁）
+    - 临近过期预刷新（提前 10 分钟；无 token_expires_at 降级 fetched_at+30min）
+    - 刷新失败标记 identity expired（FR-7.1），返回旧 token
+    - 无 token 时尝试刷新一次（D32：不再 fallback 老表）
+    """
+    # D105：user_id 统一字符串化（UUID 主键），空串即"未提供"，替代旧 int <= 0 判定
+    user_id = str(user_id or "").strip()
+    # D105k ①：凭据域 PAT（显式配置优先于 OAuth 供给——与 token_resolver
+    # fetch_user_token 单序口径一致）。无 user_id 无法定位凭据归属 → 跳过。
+    if user_id:
+        try:
+            from src.domains.mgmt.user.db import get_credential
+            _pat = str((get_credential(user_id, provider, kind="pat") or {}).get("token", "") or "")
+            if _pat:
+                # Issue #7347：PAT 是显式意图但不是「更多权限」——同一用户的 OAuth 令牌可能
+                # 才是有仓库作用域的那条。把 OAuth 作为备用令牌随 token 传下去（惰性读取，
+                # 仅上游 403 时取），由最底层 HTTP 重试一次；此处不改解析优先级。
+                #
+                # 解析结果在闭包里记忆一次：一次逻辑读（如评论区全量翻页）由多次上游请求组成，
+                # 回落在最底层 HTTP 层触发，不记忆就是每页都查一次库、临近过期时每页都打一次
+                # 刷新接口，翻页越多放大越厉害。备用令牌在一次调用链内不会变（user_id +
+                # provider 固定），因此记忆与「每次重新解析」等价，只是不重复付费。
+                _fallback_memo: list[str] = []
+
+                def _pat_403_fallback(_u=user_id, _n=username, _p=provider, _own=_pat):
+                    if _fallback_memo:
+                        return _fallback_memo[0]
+                    try:
+                        _alt = str(_resolve_oauth_token(_n, _u, _p) or "")
+                    except Exception as _fe:
+                        log.warning(f"get_user_token_for: PAT 403 fallback lookup failed "
+                                    f"(user={_u}, provider={_p}): {_fe}")
+                        return ""     # 失败不记忆：下一次上层请求重新尝试
+                    _alt = "" if not _alt or _alt == _own else _alt
+                    _fallback_memo.append(_alt)
+                    return _alt
+
+                return UserToken(_pat, credential_kind="pat",
+                                 pat_fallback=_pat_403_fallback, identifier=username,
+                                 user_id=user_id)
+        except Exception as e:
+            log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
+                        f"(user={user_id}, provider={provider}): {e}")
+    # OAuth 与 PAT 两种模式并存（2026-11-14 用户口径）：PAT 缺席时正常回落登录令牌。
+    # 渠道↔平台关系配置（channel-repo-links.json）**不参与这里的判定**，它只决定
+    # "登录成功之后要不要写用户↔平台仓库关系"（hooks.on_oauth_login）。
+    # 取用与预刷新统一走 _resolve_oauth_token（CS1-11 收敛后唯一入口），这里只标注凭据来源。
+    return UserToken(_resolve_oauth_token(username, user_id, provider),
+                     credential_kind="oauth", identifier=username, user_id=user_id)
 
 def get_user_token_with_refresh(username: str, user_id: int = 0) -> str:
     """兼容入口：GitCode token + 临近过期预刷新。

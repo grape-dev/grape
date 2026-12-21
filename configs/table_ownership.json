@@ -131,6 +131,7 @@
     "org_member": "mgmt",
     "grape_t_org_context": "mgmt",
     "grape_t_org_context_snapshot": "mgmt",
+    "grape_t_org_context_snapshot_file": "mgmt",
     "grape_t_org_dispatch": "mgmt",
     "grape_t_org_dispatch_aggregate": "mgmt",
     "grape_t_org_dispatch_target": "mgmt",

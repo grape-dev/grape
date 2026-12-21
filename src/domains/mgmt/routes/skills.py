@@ -4,6 +4,7 @@ from src.kernel.domain_db import cursor as _domain_cursor
 import io as _io
 
 import hashlib, os, re, tempfile, zipfile, json, shutil, stat as _stat
+import collections
 import logging
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Response, Query, Body, Path
@@ -1173,6 +1174,8 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
     先按 skill_name 精确匹配，匹配到则按名称过滤；
     匹配不到则按 description + display_name + agent_type 做关键词匹配。
     不调 LLM（第一期简单实现）——分词后匹配技能描述。
+    取数覆盖 official / repo / user 三档（Issue #6989），结果按调用方读授权过滤
+    （repo 档 `_skill_repo_readable`、user 档只认本人），不可读的技能不出现。
     返回 [{skill_id, name, display_name, description, category_id, category_name, match_reason}]
     """
     from src.kernel.session_manager import db, db_lock
@@ -1182,6 +1185,27 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
     if not q:
         return {"skills": []}
 
+    # 读授权判定输入（uid / 可读仓库集合 / tk_ 绑定仓库）每请求预取一次
+    # （Issue #6989）：repo 档沿用 `_skill_repo_readable`，user 档只认本人。
+    # 不可读的行不出现在检索结果里——检索不该暴露其他仓库的技能名与描述。
+    _read_ctx = _skill_read_context(user)
+
+    def _row(r):
+        # 列序契约与 skill_scope_exact/skill_scope_all 的 SELECT 对齐(单一解析点, 防列序漂移)
+        return (int(r[0]), str(r[1] or ""), str(r[2] or ""), str(r[3] or ""),
+                str(r[4] or ""), (int(r[5]) if r[5] is not None else 0),
+                str(r[6] or ""), str(r[7] or ""), str(r[8] or ""))
+
+    _SkillRow = collections.namedtuple(
+        "_SkillRow", "id name display_name description agent_type category_id scope owner_id created_by")
+
+    def _readable(rows: list) -> list:
+        return [
+            r for r in (_SkillRow(*_row(x)) for x in rows)
+            if _skill_read_access(r.scope, r.owner_id, r.id, user,
+                                  created_by=r.created_by, ctx=_read_ctx)[0]
+        ]
+
     # 批量查分类名称（在 db_lock 外查，避免 SQLite cursor 复用）
     cat_map = {}
     try:
@@ -1190,21 +1214,22 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
     except Exception:
         pass
 
-    # 1. 先按 skill_name 精确匹配
+    # 1. 先按 skill_name 精确匹配（official / repo / user 三档，official 行优先）
     with db_lock:
         c = db.cursor()
-        from src.kernel.domain_read import runtime_lib as _ru_lib_4e3919_f
-        _ru_lib_4e3919 = _ru_lib_4e3919_f(foreign_only=True)
-        if _ru_lib_4e3919 is not None:
-            exact_rows = _ru_lib_4e3919.read_all("skill_4e3919", (q, q),)
+        from src.kernel.domain_read import runtime_lib as _ru_lib_scope_exact_f
+        _ru_lib_scope_exact = _ru_lib_scope_exact_f(foreign_only=True)
+        if _ru_lib_scope_exact is not None:
+            exact_rows = _ru_lib_scope_exact.read_all("skill_scope_exact", (q, q),)
         else:
-            exact_rows = _rt_skills.read_all_any("skill_official_exact", (q, q))
+            exact_rows = _rt_skills.read_all_any("skill_scope_exact", (q, q))
 
+    exact_rows = _readable(exact_rows)
     if exact_rows:
         return {"skills": [
-            {"skill_id": r[0], "name": r[1], "display_name": r[2] or r[1],
-             "description": r[3] or "", "category_id": r[5] or 0,
-             "category_name": cat_map.get(r[5] or 0, ""), "match_reason": "名称精确匹配"}
+            {"skill_id": r.id, "name": r.name, "display_name": r.display_name or r.name,
+             "description": r.description, "category_id": r.category_id or 0,
+             "category_name": cat_map.get(r.category_id or 0, ""), "match_reason": "名称精确匹配"}
             for r in exact_rows
         ]}
 
@@ -1218,16 +1243,16 @@ def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)
 
     with db_lock:
         c = db.cursor()
-        from src.kernel.domain_read import runtime_lib as _ru_lib_ded9f4_f
-        _ru_lib_ded9f4 = _ru_lib_ded9f4_f(foreign_only=True)
-        if _ru_lib_ded9f4 is not None:
-            all_skills = _ru_lib_ded9f4.read_all("skill_ded9f4", ())
+        from src.kernel.domain_read import runtime_lib as _ru_lib_scope_all_f
+        _ru_lib_scope_all = _ru_lib_scope_all_f(foreign_only=True)
+        if _ru_lib_scope_all is not None:
+            all_skills = _ru_lib_scope_all.read_all("skill_scope_all", ())
         else:
-            all_skills = _rt_skills.read_all_any("skill_official_all")
+            all_skills = _rt_skills.read_all_any("skill_scope_all")
 
     results = []
-    for r in all_skills:
-        skill_id, name, display_name, desc, agent_type, cat_id = r
+    for r in _readable(all_skills):
+        skill_id, name, display_name, desc, agent_type, cat_id = (r.id, r.name, r.display_name, r.description, r.agent_type, r.category_id)
         display_name = display_name or name
         desc = desc or ""
         # 计算命中关键词

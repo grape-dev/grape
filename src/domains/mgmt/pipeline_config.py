@@ -12,6 +12,7 @@ import threading
 from typing import Optional
 
 from src.kernel.config import CONFIG_DIR, log
+from src.kernel.scene_cache_defaults import SCENE_CACHE_TTL_SECONDS
 
 # File-based fallback (used during migration or if DB not ready)
 _PIPELINES_PATH = os.path.join(CONFIG_DIR, "pipelines.json")
@@ -32,7 +33,7 @@ NODE_COLORS = {
 # each doing SHOW COLUMNS + scene query + market fallback = ~1000 DB round-trips.
 # Cache TTL 60s (scenes are low-frequency config; write paths invalidate immediately).
 
-_SCENE_CACHE_TTL = 60.0  # seconds
+_SCENE_CACHE_TTL = SCENE_CACHE_TTL_SECONDS  # seconds
 _SCENE_CACHE: dict[tuple, tuple] = {}  # (scene_id, repo_key) → (result_dict|None, expiry_ts)
 _SCENE_CACHE_LOCK = threading.Lock()
 
@@ -149,20 +150,28 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
     with _SCENE_CACHE_LOCK:
         if not scene_id and not repo_key:
             _SCENE_CACHE.clear()
-            return
-        keys_to_del = []
-        for key in _SCENE_CACHE:
-            if scene_id and repo_key:
-                if key == (scene_id, repo_key):
-                    keys_to_del.append(key)
-            elif repo_key:
-                if key[1] == repo_key:
-                    keys_to_del.append(key)
-            elif scene_id:
-                if key[0] == scene_id:
-                    keys_to_del.append(key)
-        for key in keys_to_del:
-            del _SCENE_CACHE[key]
+        else:
+            keys_to_del = []
+            for key in _SCENE_CACHE:
+                if scene_id and repo_key:
+                    if key == (scene_id, repo_key):
+                        keys_to_del.append(key)
+                elif repo_key:
+                    if key[1] == repo_key:
+                        keys_to_del.append(key)
+                elif scene_id:
+                    if key[0] == scene_id:
+                        keys_to_del.append(key)
+            for key in keys_to_del:
+                del _SCENE_CACHE[key]
+    # Issue #7100 R1：runtime 场景节点缓存与本缓存分处两域，写路径统一经
+    # runtime.public 门面失效，避免保存场景后派发在 TTL 窗口内读到未失效的 nodes_json。
+    # 失效失败仅告警，TTL 兜底；模块导入失败不影响主缓存。
+    try:
+        from src.domains.runtime.public import invalidate_scene_cache as _invalidate_runtime_scene_cache
+        _invalidate_runtime_scene_cache(scene_id, repo_key)
+    except Exception as exc:  # noqa: BLE001 - 失效失败仅告警，TTL 兜底
+        log.warning("invalidate runtime scene_cache failed: %s", exc)
 
 
 def _db():

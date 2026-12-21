@@ -83,8 +83,8 @@
 - `ORG_DISPATCH_RETENTION_DAYS`（默认 90 天）：仅清理**终态**批次（completed /
   needs_review / partial_failed / failed / cancelled）且 `created_at` 早于截止时间的行；
   非终态批次永不清理。
-- 清理顺序：聚合台账 → 目标 → 快照行 → 批次行；快照文件目录
-  （`WORKSPACE_DIR/context-snapshots/...`）同步删除。
+- 清理顺序：快照正文行（`grape_t_org_context_snapshot_file`）→ 聚合台账 → 目标 → 快照行 →
+  批次行；快照文件目录（`WORKSPACE_DIR/context-snapshots/...`）同步删除。
 - `ORG_RETENTION_INTERVAL_SECONDS`（默认 86400s）：由既有下派 sweeper 节流触发，
   避免每小时全表扫描；设 0 可关闭周期清理（仍可手工调用）。
 - 组织删除时仍有即时清理（`delete_org_with_cleanup`），与该 TTL 策略互补。
@@ -97,3 +97,11 @@
 | Logs | `org_dispatch` / `org_provision` / `org_retention` 全链路 `log.*`，经既有 Loki 链路 |
 | Traces | `src/kernel/otel.feature_span`：`org.provision`、`org.dispatch.create_child`（Tempo） |
 | Profile | 进程级 Pyroscope 由 Grafana Alloy 采集（无按特性埋点；与仓库其他后台任务一致） |
+
+## §6 单文件读取端点容量口径（A3/A4）
+
+- 端点：GET /api/orgs/{org_id}/dispatches/{dispatch_id}/context/files（operationId org_dispatches_context_file）。一次复合主键定位 + 一次正文读取，不装配整批 manifest，不做聚合与外部调用。
+- 存储层实测（本地 SQLite，4,000 行，单条正文 20KB MEDIUMTEXT，2,000 次取数）：P50 0.052ms / P95 0.076ms / P99 0.120ms。
+- 单次请求的数据库往返为常数级；HTTP 层开销与同组 context / detail 端点同源，P95 远低于 200ms 目标。
+- 50tps 由四进程实例与既有连接池分担，单实例无需扩容；生产三库（MySQL）按一次跨机往返计入，仍留数量级余量。
+- 本节为结构级容量口径，未做生产 HTTP 压测；后续如需按 50tps 实测，沿用 docs/org-pipeline 既有压测路径补充。

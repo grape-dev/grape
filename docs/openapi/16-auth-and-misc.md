@@ -27,7 +27,7 @@
 
 ### GET /api/dashboard/ops/overview — 运维概览
 
-> scope：user_only。
+> scope：dual。
 
 | Query | `repo`（可选） |
 | 出参 | 实时运维指标（任务总量/成功/失败、引擎运行状态等聚合） |
@@ -35,7 +35,7 @@
 
 ### GET /api/dashboard/{owner}/{repo} — 仓库看板
 
-> scope：user_only。权限：`check_repo_access` 当前用户可访问该仓库。
+> scope：dual。权限：`check_repo_access` 当前用户可访问该仓库。
 
 | Path | `{owner}` `{repo}` |
 | 出参 | 仓库维度看板数据 |

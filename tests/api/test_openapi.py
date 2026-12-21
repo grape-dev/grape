@@ -37,6 +37,7 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
     "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
     # r4 契约登记完整化：入列白名单依赖链（get_current_user_or_api_key 系）的新端点。
@@ -154,6 +155,9 @@ EXPECTED_PUBLIC = {
     "agents_detail": ("get", "/api/agents/{name}/{owner}/{repo}"),
     "agents_update": ("put", "/api/agents/{name}/{owner}/{repo}"),
     "auth_beta_eligibility": ("get", "/api/auth/beta-eligibility"),
+    # [基址刷新 2026-12-16] beta-apply 身份预填只读端点（实现已带 operation_id/
+    # summary/security，基线重定时同步纳入）——补录以对齐 live OpenAPI，消除登记缺口。
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "auth_logout": ("post", "/api/auth/logout"),
     "auth_profile": ("get", "/api/auth/profile"),
     "bind_provider_api_auth_bind__provider__get": ("get", "/api/auth/bind/{provider}"),
@@ -320,6 +324,8 @@ EXPECTED_PUBLIC = {
     # Issue #6727：错误族 PR 滞留巡检（只读）+ 建单前复发判定
     "obs_pr_family": ("get", "/api/obs/pr-family"),
     "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),
+    # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）
+    "obs_queue_triage": ("get", "/api/obs/queue-triage"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
     # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),
@@ -540,6 +546,7 @@ EXPECTED_PUBLIC = {
     "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
     "unbind_provider_api_auth_bind__provider__delete": ("delete", "/api/auth/bind/{provider}"),
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     # 组织（org）特性 + weekly-11 期间新增的公开端点：一并锁进契约白名单
     # （此前 EXPECTED_PUBLIC 与实现漂移，本表补齐后该门禁重新可拦回归）。
     "auth_platform_links": ("get", "/api/auth/platform-links"),
@@ -554,6 +561,7 @@ EXPECTED_PUBLIC = {
     "org_context_update": ("put", "/api/orgs/{org_id}/context/{ctx_id}"),
     "org_dispatches_cancel": ("post", "/api/orgs/{org_id}/dispatches/{dispatch_id}/cancel"),
     "org_dispatches_context": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}/context"),
+    "org_dispatches_context_file": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files"),
     "org_dispatches_create": ("post", "/api/orgs/{org_id}/dispatches"),
     "org_dispatches_detail": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}"),
     "org_dispatches_list": ("get", "/api/orgs/{org_id}/dispatches"),

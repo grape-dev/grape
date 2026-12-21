@@ -235,6 +235,14 @@ def test_upgrade_map_declared_in_http_context(tpl):
 # compose：容器内 include 的片段必须真的挂载（否则启动即 emerg）
 # ---------------------------------------------------------------------------
 
+_NGINX_CONF_DIR = "/etc/nginx/conf.d"
+# nginx 官方镜像的 envsubst 入口把 /etc/nginx/templates/*.template 渲染到
+# NGINX_ENVSUBST_OUTPUT_DIR（默认 conf.d）；模板按片段占位值渲染后应与直挂片段同值。
+_ENVSUBST_TEMPLATE_DIR = "/etc/nginx/templates"
+_TEMPLATE_SUFFIX = ".template"
+_TEMPLATE_PROBE_ENV = {"TRUSTED_PROXY_MARK": "CHANGE_ME"}
+
+
 def _compose_nginx_mounts():
     yaml = pytest.importorskip("yaml")
     data = yaml.safe_load(_read(COMPOSE))
@@ -258,25 +266,60 @@ def _resolve_mount(mounts, target):
     return None
 
 
+def _render_envsubst(text, env):
+    """复刻 nginx 官方 20-envsubst-on-templates.sh：只替换 env 已定义的 ${VAR}。"""
+    return re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+        lambda m: env.get(m.group(1), m.group(0)),
+        text,
+    )
+
+
+def _nginx_directives(text):
+    """有效指令行；模板与直挂片段的说明性注释可以不同。"""
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
 def test_compose_nginx_mounts_cover_every_include():
     """grape.conf 里 include 的片段在容器内解析到 /etc/nginx/conf.d/*.inc。
 
     原先只挂载了 grape.conf，新增的 upstream*.inc 未挂载 → 容器启动 [emerg]
-    open() failed（审查问题 1）。这里逐个 include 解析挂载并比对内容。
+    open() failed（审查问题 1）。片段既可直接挂到 conf.d，也可挂成
+    /etc/nginx/templates/<name>.template 由 nginx 官方 envsubst 入口渲染到
+    conf.d——后者按渲染值比对，模板与直挂片段漂移即红。
     """
     conf = _read("deploy/nginx-grape-compose.conf")
     includes = re.findall(r"^\s*include\s+conf\.d/([^;]+);", conf, re.M)
     assert includes, "compose 模板未见 include"
     mounts = _compose_nginx_mounts()
-    nginx_prefix = "/etc/nginx"
     for name in includes:
-        target = f"{nginx_prefix}/conf.d/{name}"
+        expected = _read(f"deploy/{name}")
+        target = f"{_NGINX_CONF_DIR}/{name}"
         src = _resolve_mount(mounts, target)
-        assert src, f"{COMPOSE}: nginx 服务未挂载 {target}（容器内 include 会 open() failed）"
+        if src:
+            host_path = os.path.normpath(os.path.join(_REPO_ROOT, "deploy", src))
+            assert os.path.isfile(host_path), f"{COMPOSE}: 挂载源 {src} 不存在"
+            assert expected.strip() == open(host_path, encoding="utf-8").read().strip(), (
+                f"{COMPOSE}: 挂到 {target} 的文件与 deploy/{name} 不一致"
+            )
+            continue
+        template_target = f"{_ENVSUBST_TEMPLATE_DIR}/{name}{_TEMPLATE_SUFFIX}"
+        src = _resolve_mount(mounts, template_target)
+        assert src, (
+            f"{COMPOSE}: nginx 服务既未挂载 {target}，也未挂载模板 {template_target}"
+            "（容器内 include 会 open() failed）"
+        )
         host_path = os.path.normpath(os.path.join(_REPO_ROOT, "deploy", src))
         assert os.path.isfile(host_path), f"{COMPOSE}: 挂载源 {src} 不存在"
-        assert _read(f"deploy/{name}").strip() == open(host_path, encoding="utf-8").read().strip(), (
-            f"{COMPOSE}: 挂到 {target} 的文件与 deploy/{name} 不一致"
+        rendered = _render_envsubst(
+            open(host_path, encoding="utf-8").read(), _TEMPLATE_PROBE_ENV
+        )
+        assert _nginx_directives(rendered) == _nginx_directives(expected), (
+            f"{COMPOSE}: 模板 {src} 渲染后与 deploy/{name} 的指令不一致"
         )
 
 

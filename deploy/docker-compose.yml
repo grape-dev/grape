@@ -7,7 +7,7 @@
 #   grape-insight-server Insight :38083（可观测性 / 仪表盘）
 # 外加 nginx 容器按路径分流（nginx-grape-compose.conf）。
 #
-# 单机模式默认（SQLite + 表前缀，grape-data 卷共享）；
+# 单机模式默认（SQLite，裸表名，grape-data 卷共享）；
 # 集群模式把 DEVOPS_DB_BACKEND=mysql + DEVOPS_DB_* 写入 .env 后 up。
 #
 # 跨进程共享的文件必须落在同一个命名卷上（容器之间不共享可写层）：
@@ -34,7 +34,8 @@ services:
       - GRAPE_PROCESS_ROLE=server
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
@@ -75,7 +76,8 @@ services:
       - GRAPE_PROCESS_ROLE=event
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
@@ -109,7 +111,8 @@ services:
       - GRAPE_PROCESS_ROLE=worker
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
@@ -120,7 +123,10 @@ services:
       - grape-data:/app/data
       # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
-      - ../configs:/app/configs
+      # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
+      # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
+      # entrypoint 对 worker 跳过写盘。
+      - ../configs:/app/configs:ro
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
     # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
@@ -146,7 +152,8 @@ services:
       - GRAPE_PROCESS_ROLE=insight
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
-      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-1}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
+      - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
@@ -175,8 +182,14 @@ services:
     ports:
       - "80:80"
     volumes:
-      # 四进程分流配置（upstream 指向 compose 服务名）
-      - ./nginx-grape-compose.conf:/etc/nginx/conf.d/grape.conf:ro
+      # 四进程分流配置（upstream 指向 compose 服务名）。
+      # 挂载目标故意取 `default.conf`：nginx:alpine 镜像自带 /etc/nginx/conf.d/default.conf
+      # （欢迎页，listen 80 + server_name localhost）。若按原名挂成 grape.conf，则
+      # conf.d/*.conf 按字母序 include，default.conf(d) 排在 grape.conf(g) 之前成为
+      # 「默认 server」，把 listen 80 的请求全劫走 → 访问首页只吐 nginx 欢迎页、
+      # 且健康检查 wget /api/health 落在 default.conf 上 404 → 容器永远 unhealthy。
+      # 用 default.conf 覆盖欢迎页后，grape 分流配置是唯一 server 块，诉求/探活才走得通。
+      - ./nginx-grape-compose.conf:/etc/nginx/conf.d/default.conf:ro
       # Issue #3847：grape.conf 内 include 的公共片段必须一并挂进容器，否则 nginx
       # 启动即 [emerg] open() failed（include 路径相对 prefix /etc/nginx 解析）。
       # 只能逐个挂载 .inc：整目录挂载会把 nginx-grape*.conf 一并纳入 conf.d/*.conf

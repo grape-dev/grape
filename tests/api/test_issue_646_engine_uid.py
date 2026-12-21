@@ -298,6 +298,34 @@ class TestMigrationBackfill:
         finally:
             conn.close()
 
+    def test_alias_and_canonical_rows_converge(self, tmp_path):
+        """归一后 alias 行与 canonical 行同库共存：回填仍能盖章，引擎身份唯一。
+
+        自然键与 uid 派生同用 canonical 种子（`engine_uid_seed_name`），两行判为同一
+        逻辑引擎；`engine_uid` 唯一索引已在回填前建成，任何撞索引的 UPDATE 都会让整段
+        回填抛错、不盖章、每次启动重试 —— 因此重行必须前置收敛。
+        """
+        conn = _legacy_db(tmp_path)
+        try:
+            c = conn.cursor()
+            c.execute("INSERT INTO runtime_credentials (id, token_hash, name) VALUES (10, 'h1', 'worker-a')")
+            c.execute("INSERT INTO agent_runtimes (id, credential_id, name, scope, owner_id) "
+                      "VALUES (1, 10, 'hwcloud', 'global', '')")
+            c.execute("INSERT INTO agent_runtimes (id, credential_id, name, scope, owner_id) "
+                      "VALUES (2, 10, 'aishell', 'global', '')")
+            conn.commit()
+            db_setup._migration_646_add_uid_columns(conn)
+            report = db_setup._migration_646_backfill_uids(conn)
+            u1 = conn.execute("SELECT engine_uid FROM agent_runtimes WHERE id=1").fetchone()[0]
+            u2 = conn.execute("SELECT engine_uid FROM agent_runtimes WHERE id=2").fetchone()[0]
+            assert is_uid_str(u1), "canonical 行应拿到 uid"
+            assert u2 is None, "alias 重行应让出 uid（否则撞唯一索引）"
+            assert any(d["id"] == 2 and d["kept_id"] == 1 for d in report["duplicated_engine_rows"])
+            assert conn.execute(
+                "SELECT COUNT(DISTINCT engine_uid) FROM agent_runtimes").fetchone()[0] == 1
+        finally:
+            conn.close()
+
     def test_backfill_idempotent_uids_stable(self, tmp_path):
         conn = self._migrated(tmp_path)
         try:

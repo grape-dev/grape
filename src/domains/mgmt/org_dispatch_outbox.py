@@ -52,6 +52,9 @@ def _target_comment_body(row: dict) -> str:
     elif int(row.get("pr_number") or 0):
         lines.append(f"- PR：#{int(row.get('pr_number') or 0)}")
     err = str(row.get("error") or "").strip()
+    # target.error 只带稳定码；组织 Issue 评论是中文正文，这里映射回可读文案。
+    if err.startswith("sre_failed:"):
+        err = f"SRE 节点状态 {err.split(':', 1)[1]}，不影响父需求收口"
     if err:
         lines.append(f"- 备注：{err[:300]}")
     lines += ["", "> 系统自动通知；完整结果见该批次详情。"]
@@ -238,5 +241,4 @@ async def org_dispatch_comment_loop() -> None:
             await asyncio.to_thread(drain_comment_outbox)
         except Exception as exc:
             log.warning(f"org-dispatch comment outbox error: {exc}")
-
 

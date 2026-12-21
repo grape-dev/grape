@@ -173,6 +173,9 @@ from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
 # （同 #4219 的教训）。install 前 record 是 no-op，worker 包不带 prometheus_client 也能 import。
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
+# Issue #7100 R3：IM seen-message 批量落库结果（grape_im_seen_flush_total{outcome}）。
+# 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
+from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
@@ -197,6 +200,8 @@ _install_chat_queue_metrics(registry)
 _install_beta_apply_metrics(registry)
 # Issue #4362/#4385：runs 反查端点 + PR 审查去重守卫（架构闸 B-4）。
 _install_runs_dedupe_metrics(registry)
+# Issue #7100 R3：IM 去重批量落库结果。
+_install_im_seen_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
@@ -231,6 +236,11 @@ _install_provider_empty_metrics(registry)
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)
+# 运行期故障面计数器（grape_batch_fault_total{kind,detail} —— wrapper 身份不一致 /
+# 物化等待超时），只落日志时 Grafana 无面板可观测。
+from src.kernel.batch_fault_metrics import install as _install_batch_fault_metrics
+
+_install_batch_fault_metrics(registry)
 # Issue #6125：需求归属解析指标（grape_user_attribution_total{outcome,provider,repo}）——
 # 「归因两跳全 miss → user_id 永久落 0」此前只有一行进程 WARNING，没有命中/未命中比例
 # 就没有告警；用户名不进 label（无界基数），明细落日志与待认领台账
@@ -244,6 +254,13 @@ _install_user_attribution_metrics(registry)
 from src.kernel.credential_health_metrics import install as _install_credential_health_metrics
 
 _install_credential_health_metrics(registry)
+# Issue #7347（架构守护 A13）：PAT 403 → 同用户 OAuth 回落指标
+# （grape_pat_403_oauth_fallback_total{outcome}）。该回落是静默兜底——命中时错误码不变、
+# 换凭据再打一次上游、成功即把 403 吞成 200；审计行走异步队列且会丢最旧、只能到用户级，
+# 既有 credential_health 计数器又不覆盖 vcs 读路径，于是「是否真在生效」在 /metrics 上不可见。
+from src.kernel.pat_fallback_metrics import install as _install_pat_fallback_metrics
+
+_install_pat_fallback_metrics(registry)
 # Issue #6849：CloudWAF 拦截环境阻断指标（grape_waf_blocked_total{status,source}）——
 # 418 此前被上报降级层当批次级失败拆批后静默 dropped，/metrics 上没有该失败类别；
 # 收集器定义在 kernel，这里注册进本模块 registry，deploy/alerts.yml 的
@@ -256,6 +273,18 @@ _install_waf_blocked_metrics(registry)
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability
 
 _install_repo_bot_observability(registry)
+# Issue #7171：合入结果一致性（landed_sha）对账指标
+# （grape_landed_sha_status_total{status,decision} /
+# grape_landed_sha_source_snapshot_total{outcome}）——合入分叉/快照失配的比例与趋势
+# 在 /metrics 上按状态聚合；收集器定义在 kernel，这里注册进本模块 registry，
+# deploy/alerts.yml 的 GrapeLandedShaMismatch 以此为源。
+from src.kernel.landed_sha_metrics import install as _install_landed_sha_metrics
+
+_install_landed_sha_metrics(registry)
+
+from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
+
+_install_vcs_token_metrics(registry)
 
 # Issue #4203：进程级内存指标（worker 主进程 + 引擎子进程 RSS + cgroup 限额）。
 # gauge 定义在 process_memory（install 模式，与 kernel metrics 一致），这里注册进
@@ -290,6 +319,22 @@ from src.domains.insight.observability.codearts_tasks import (
 )
 
 _install_codearts_tasks(registry)
+
+# Issue #6887（PR #3848 架构守护 A13）：进程 orphan 巡检计数指标（拉取时采样）。
+from src.domains.insight.observability.proc_orphan import (
+    install as _install_proc_orphan,
+    collect_proc_orphan_metrics,
+)
+
+_install_proc_orphan(registry)
+
+# Issue #7455 R5：worker 节点 legacy_env 通道 401/403 累计量（拉取时采样，心跳落库通路）。
+from src.domains.insight.observability.vcs_token_legacy import (
+    install as _install_vcs_token_legacy,
+    collect_vcs_legacy_auth_metrics,
+)
+
+_install_vcs_token_legacy(registry)
 
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
@@ -554,6 +599,17 @@ TASK_QUEUE_STARVED = Counter(
     "grape_task_queue_starved_total",
     "Queued pool tasks whose tag+scope matched zero claimable engines (starved queue).",
     ["pool_tag", "repo_key"],
+    registry=registry,
+)
+
+# Issue #4471：等待信号计数——任务在「已派发未认领」（waiting_claim）或
+# 「已认领未建会话」（claimed_no_session）段落越过阈值（900s / 600s）。
+# 这是**可观测性盲区补齐**：只告警不判死（默认），与 queue_starved 的「无候选」
+# 语义区分——本指标说明「有引擎/有认领方，但任务迟迟未启动」。
+TASK_WAITING_CLAIM = Counter(
+    "grape_task_waiting_claim_total",
+    "Tasks stuck in dispatched-but-unclaimed / claimed-without-session past their timeout.",
+    ["phase", "agent_type", "repo_key"],
     registry=registry,
 )
 
@@ -822,6 +878,22 @@ def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
     try:
         TASK_QUEUE_STARVED.labels(
             pool_tag=(pool_tag or "unknown"),
+            repo_key=(repo_key or "unknown"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def record_task_waiting_claim(phase: str, agent_type: str, repo_key: str) -> None:
+    """Issue #4471：观测一次等待信号（waiting_claim / claimed_no_session）。
+
+    去重由 ``waiting_claim.SIGNAL_MARKER`` 的持久化标记保证（每任务每阶段一次）；
+    phase/agent_type/repo_key 缺失按 unknown 兜底，异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_WAITING_CLAIM.labels(
+            phase=(phase or "unknown"),
+            agent_type=(agent_type or "unknown"),
             repo_key=(repo_key or "unknown"),
         ).inc()
     except Exception:  # noqa: BLE001
@@ -1597,5 +1669,9 @@ def on_metrics_scrape():
     collect_tmp_usage()
     # Issue #5370（第 4 轮复审 F1）：codearts per-task 目录残留（拉取时采样，心跳落库通路）
     collect_codearts_tasks_metrics()
+    # Issue #6887：进程 orphan 巡检计数（拉取时采样，心跳落库通路）
+    collect_proc_orphan_metrics()
+    # Issue #7455 R5：worker 节点 legacy_env 通道 401/403（心跳落库通路）
+    collect_vcs_legacy_auth_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()

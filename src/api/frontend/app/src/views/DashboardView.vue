@@ -976,18 +976,6 @@
           <button class="ap-btn" @click="clearSceneSearch()">{{ t('scene_search_clear') }}</button>
         </div>
         <template v-else>
-          <div class="apple-card dbv-marketcard">
-            <div class="dbv-marketrow">
-              <div style="font-size: 32px; flex-shrink: 0">🏪</div>
-              <div style="flex: 1; min-width: 0">
-                <div class="dbv-market-t">{{ t('market_intro_title') }}</div>
-                <div class="dbv-market-d">{{ t('market_intro_desc') }}</div>
-              </div>
-              <button class="ap-btn" @click="G.app.nav('scene-market')">
-                {{ t('goto_market') }} →
-              </button>
-            </div>
-          </div>
           <div class="dbv-emptycard">
             <div class="dbv-empty-ic">📋</div>
             <div class="dbv-empty-t">{{ t('no_scene_title') }}</div>

@@ -243,9 +243,14 @@ class TestRepoTokenOutboundValidation:
         assert e.detail.get("error_code") == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT
 
     def test_valid_identity_passes_validation(self):
-        # 合法 owner/repo → 越过身份校验，因非会话 token 而 403（证明未被 400 误拦）
+        # 合法 owner/repo → 越过身份校验：非会话 token 时 403，凭据链无可用凭据时 424。
+        # 断言「不是身份守卫的 400」而不是单一状态码，避免让环境（有无凭据）决定结论。
         e = self._token_call("qq_44826240", "eos-cloud-album", ["grape_dev_bot"])
-        assert e is not None and e.status_code == 403
+        assert e is not None
+        assert e.status_code in (403, 424), e.status_code
+        detail = e.detail if isinstance(e.detail, dict) else {}
+        assert detail.get("error_code") not in (
+            rk.REPO_IDENTITY_ERR_INVALID, rk.REPO_IDENTITY_ERR_OWNER_IS_BOT)
 
     def test_reserved_owner_rejected_400(self):
         e = self._token_call("pulls", "get", ["grape_dev_bot"])

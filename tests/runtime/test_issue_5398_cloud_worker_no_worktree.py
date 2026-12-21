@@ -89,16 +89,16 @@ def test_prompt_builder_has_cloud_no_worktree_branch(monkeypatch):
     qa_prompt = prompt_builder.build_devops_agent_prompt(
         evt, [], "", [], agent_type="qa")
     for marker in ("`GRAPE_DELIVERY_HEAD_CHECK=degraded`",
-                   "**先尝试自举物化仓库**",
+                   "try to bootstrap a materialized repo first",
                    "grape git clone --depth 1 <repo>.git .",
-                   "降级后自愈检出",
-                   "以下降级分支仅当自举失败时生效",
-                   "结论中必须记录被审 head sha"):
+                   "self-healed checkout after degradation",
+                   'The following degraded branches apply only when bootstrap fails',
+                   "the conclusion must record the reviewed head sha"):
         assert marker in qa_prompt, f"QA prompt 缺降级段标记: {marker}"
     assert "复跑门禁" not in qa_prompt
     coding_prompt = prompt_builder.build_devops_agent_prompt(
         evt, [], "", [], agent_type="coding")
-    assert "**先尝试自举物化仓库**" not in coding_prompt, \
+    assert "try to bootstrap a materialized repo first" not in coding_prompt, \
         "降级段是 QA 专属，不得写入 coding prompt"
 
 

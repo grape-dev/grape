@@ -2911,7 +2911,8 @@ def _terminate_local_engine(cwd: str, engine_name: str) -> tuple[bool, bool | No
 
 def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAULT_REASON,
                           actor: str = "system/requeue", revoke_worker: bool = True,
-                          expected_started_at: str | None = None) -> dict:
+                          expected_started_at: str | None = None,
+                          reissue_token: bool = True) -> dict:
     out: dict = {
         "task_id": str(task_id or ""),
         "reason": str(reason or REQUEUE_TERMINATE_DEFAULT_REASON)[:200],
@@ -2920,6 +2921,8 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
         "takeover_session_id": "",
         "generation": None,
         "worker_token_revoked": False,
+        "token_reissued": None,
+        "token_snapshot": "",
         "process_killed": False,
         "process_exited": None,
         "handoff_path": "",
@@ -3011,6 +3014,23 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             out["worker_token_revoked"] = bool(revoke_session_token_immediate(tid))
         except Exception as e:  # noqa: BLE001
             log.warning(f"takeover: requeue terminate revoke tk_ failed task={tid}: {e}")
+    # 3b) 重派前的旧 tk_ 已被即时吊销，requeue 的新执行必须换发并回写新 token
+    # （Issue #7006）。重签失败时快照里的废 token 由共享实现移除（结果记入
+    # token_snapshot），token_reissued=False 让调用方/上游可见；下一次执行前 sync
+    # 上下文完整则补签自愈，缺上下文则不带废 token 起跑，首个平台调用失败即被归因。
+    if revoke_worker and reissue_token:
+        try:
+            from src.domains.runtime.engine.service import reissue_task_session_token
+            _reissue = reissue_task_session_token(tid)
+            out["token_reissued"] = bool(_reissue.get("token"))
+            out["token_snapshot"] = str(_reissue.get("snapshot") or "")
+        except Exception as e:  # noqa: BLE001 - 换发失败不阻断重派，但必须留痕
+            out["token_reissued"] = False
+            log.warning(f"takeover: requeue terminate reissue tk_ failed task={tid}: {e}")
+        if not out["token_reissued"]:
+            log.warning(f"takeover: requeue terminate task={tid} has no reissued token "
+                        f"(snapshot={out['token_snapshot'] or 'unknown'}); next execution "
+                        "self-heals via env sync or fails fast without a usable token")
     # 4) 尽力终止本机旧引擎进程并等待退出（远端 worker 由 token/run_token 失效兜底）。
     if revoke_worker:
         out["process_killed"], out["process_exited"] = _terminate_local_engine(
@@ -3042,6 +3062,8 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
                 summary=(f"重派前终止旧实例（reason={out['reason']}, "
                          f"takeover_session={sid or 'none'}, generation={out['generation']}, "
                          f"worker_tk_revoked={out['worker_token_revoked']}, "
+                         f"token_reissued={out['token_reissued']}, "
+                         f"token_snapshot={out['token_snapshot'] or 'none'}, "
                          f"process_exited={out['process_exited']}）"),
                 payload={
                     "action": REQUEUE_TERMINATE_ACTION,
@@ -3052,6 +3074,8 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
                     "generation": out["generation"],
                     "reason": out["reason"],
                     "worker_token_revoked": out["worker_token_revoked"],
+                    "token_reissued": out["token_reissued"],
+                    "token_snapshot": out["token_snapshot"],
                     "process_killed": out["process_killed"],
                     "process_exited": out["process_exited"],
                     "scratch_handoff_path": out["handoff_path"],
@@ -3068,11 +3092,12 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
 
 def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAULT_REASON,
                                actor: str = "system/requeue", revoke_worker: bool = True,
-                               expected_started_at: str | None = None) -> dict:
+                               expected_started_at: str | None = None,
+                               reissue_token: bool = True) -> dict:
     try:
         return terminate_for_requeue(
             task_id, reason=reason, actor=actor, revoke_worker=revoke_worker,
-            expected_started_at=expected_started_at)
+            expected_started_at=expected_started_at, reissue_token=reissue_token)
     except Exception as e:  # noqa: BLE001 - 终止失败不阻断调用方重派主路径
         log.warning(f"takeover: terminate_for_requeue_safe failed task={task_id}: {e}")
         return {"task_id": str(task_id or ""), "terminated": False, "skipped": "error",

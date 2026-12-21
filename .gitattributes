@@ -1,0 +1,3 @@
+# Normalize text to LF in the repository and in checkouts, so editors and
+# build steps on any OS cannot re-introduce whole-file newline churn.
+* text=auto eol=lf

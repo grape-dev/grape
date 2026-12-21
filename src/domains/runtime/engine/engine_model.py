@@ -608,6 +608,7 @@ def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None
 MODEL_CHECK_DISABLED_ENV = "GRAPE_MODEL_CHECK_DISABLED"
 MODEL_CHECK_SKIPPED_MARKER = "模型检查已跳过（人工指定）"
 _OPENCODE_ENV_REF = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
+_OPENCODE_FILE_REF = re.compile(r"^\{file:([^}]+)\}$")
 _TRUTHY = ("1", "true", "yes", "on")
 _MODEL_MISSING_RE = re.compile(r"model[\s_-]*(?:is\s+)?not[\s_-]*found", re.I)
 _MODEL_CODE_RE = re.compile(r"model[_\-]not[_\-]?found|model[_\-]?not[_\-]found", re.I)
@@ -667,7 +668,27 @@ def _strip_jsonc(text: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", "\n".join(lines))
 
 
-def _resolve_opencode_key(raw, env) -> str:
+def _read_opencode_key_file(ref: str, config_dir: str | None, warnings: list | None) -> str:
+    """读取 `{file:path}` 引用的密钥文件内容。
+
+    相对路径按配置文件所在目录解析（opencode 自身规则）；读不到时与 opencode
+    一致按空密钥处理，并留一条可诊断告警——单个引用失败不阻断其余网关的校验。
+    """
+    path = os.path.expanduser(ref.strip())
+    if not os.path.isabs(path):
+        path = os.path.join(config_dir or "", path)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        if warnings is not None:
+            warnings.append("opencode apiKey file %s cannot be read (%s); its gateway is not validated"
+                            % (path, e))
+        return ""
+
+
+def _resolve_opencode_key(raw, env, config_dir: str | None = None,
+                          warnings: list | None = None) -> str:
     if raw is None:
         return ""
     s = str(raw).strip()
@@ -675,6 +696,9 @@ def _resolve_opencode_key(raw, env) -> str:
         m = pattern.match(s)
         if m:
             return env.get(m.group(1), "")
+    m = _OPENCODE_FILE_REF.match(s)
+    if m:
+        return _read_opencode_key_file(m.group(1), config_dir, warnings)
     return s
 
 
@@ -759,7 +783,11 @@ def read_opencode_model_config(config_path: str | None = None,
         return {"config_path": path, "default_model": "", "targets": [], "local_issues": [],
                 "warnings": ["opencode config root is not an object; validation skipped"]}
 
-    providers_cfg = cfg.get("provider")
+    # V2 把 provider 表放在 `providers`（复数）、端点/密钥放在 provider 的 `settings`；
+    # V1 是 `provider`（单数）+ `options`。两者解析到同一份 providers/字段视图，下游一致。
+    providers_cfg = cfg.get("providers")
+    if not isinstance(providers_cfg, dict) or not providers_cfg:
+        providers_cfg = cfg.get("provider")
     providers: dict = providers_cfg if isinstance(providers_cfg, dict) else {}
     provider_ids = {str(k) for k in providers}
 
@@ -805,10 +833,16 @@ def read_opencode_model_config(config_path: str | None = None,
     for pid, provider in providers.items():
         if not isinstance(provider, dict):
             continue
+        settings_cfg = provider.get("settings")
+        settings: dict = settings_cfg if isinstance(settings_cfg, dict) else {}
         opts_cfg = provider.get("options")
         options: dict = opts_cfg if isinstance(opts_cfg, dict) else {}
-        base_url = str(options.get("baseURL") or options.get("base_url") or "").strip().rstrip("/")
-        api_key = _resolve_opencode_key(options.get("apiKey") or options.get("api_key"), env)
+        base_url = str(settings.get("baseURL") or settings.get("base_url")
+                       or options.get("baseURL") or options.get("base_url") or "").strip().rstrip("/")
+        api_key = _resolve_opencode_key(
+            settings.get("apiKey") or settings.get("api_key")
+            or options.get("apiKey") or options.get("api_key"),
+            env, os.path.dirname(path), warnings)
         raw_models = _opencode_models(provider)
         models: list[str] = []
         for raw_id in raw_models:

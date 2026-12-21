@@ -72,7 +72,7 @@ for pid in "${PIDS[@]}"; do
     _home_dir="${_home:-/home/grape}"
     # PATH 顺序：部署目录 venv 在前；随后是该用户的 CLI 目录（opencode 在 .opencode/bin，
     # hermes/opencode npm 装在 .local/npm-global/bin），最后系统路径。
-    _PATH="$REPO/venv/bin:$_home_dir/.local/bin:$_home_dir/.local/npm-global/bin:$_home_dir/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
+    _PATH="$REPO/venv/bin:$_home_dir/.local/bin:$_home_dir/.local/npm-global/bin:$_home_dir/.local/share/pnpm:$_home_dir/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
     # 必须保持原属主身份启动：以 root 跑会改写工作区与 ~/.hermes（属主错乱、后续引擎
     # spawn 到 /root 下）。env 文件临时给该用户可读，启动后立即删除。
     chown "$_user": "$_env_file" 2>/dev/null || true
