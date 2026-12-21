@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import logging
 import os
 import stat
@@ -14,6 +15,13 @@ CHANGE_CREATED = "created"
 CHANGE_IDENTICAL = "identical"
 CHANGE_TRAILING = "trailing_whitespace_only"
 CHANGE_CONTENT = "content"
+
+#: errno values a filesystem answers when it carries no such attribute: there
+#: is nothing to preserve rather than a failure to preserve it.
+_XATTR_UNSUPPORTED = frozenset(
+    getattr(errno, name) for name in ("EOPNOTSUPP", "ENOTSUP", "ENODATA")
+    if hasattr(errno, name)
+)
 
 
 class FileByteMismatch(RuntimeError):
@@ -75,7 +83,50 @@ def _write_denied_by_target_mode(target: str, owner: tuple[int, int]) -> bool:
     return not os.access(target, os.W_OK, effective_ids=True)
 
 
+def _copy_xattrs(target: str, tmp: str) -> None:
+    """Copy the extended attributes of ``target`` onto the replacement ``tmp``.
+
+    A POSIX ACL lives in the ``system.posix_acl_access`` attribute, so the
+    attribute copy carries ACL entries together with user and security names.
+    Raises ``OSError`` when the target has an attribute that does not land on
+    ``tmp``: the caller keeps the original inode instead of replacing it with
+    one that lost permissions metadata.
+    """
+    if not hasattr(os, "listxattr"):
+        # No attribute API on this platform: a replacement drops nothing the
+        # service could have carried.
+        return
+    try:
+        names = os.listxattr(target)
+    except OSError as err:
+        if err.errno in _XATTR_UNSUPPORTED:
+            return
+        raise
+    for name in names:
+        try:
+            value = os.getxattr(target, name)
+        except OSError as err:
+            if err.errno in _XATTR_UNSUPPORTED:
+                # The attribute disappeared between listing and reading.
+                continue
+            raise
+        os.setxattr(tmp, name, value)
+
+
 def _atomic_write_bytes(path: str, data: bytes) -> None:
+    """Write ``data`` to the file ``path`` names, keeping that file's identity.
+
+    ``path`` is resolved before the rename: replacing a symlink's own entry
+    would leave the link pointing at the old target, so the caller would read
+    back untouched content. An existing file keeps its mode, owner, extended
+    attributes and ACL entries; a new one gets what ``open()`` would create. A
+    file with other hard links is rewritten in place, since replacing it would
+    detach every other name of the same inode.
+
+    The rename needs a writable directory: a read-only one cannot hold the
+    temp file, so an existing file is rewritten in place instead. Creating a
+    new file there still fails, since there is nowhere to put it.
+    """
     target = os.path.realpath(path)
     directory = os.path.dirname(target) or "."
     os.makedirs(directory, exist_ok=True)
@@ -128,6 +179,20 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
                     _write_in_place(target, data)
                     return
             os.chmod(tmp, mode)
+            try:
+                _copy_xattrs(target, tmp)
+            except OSError as err:
+                # Replacing the inode would drop an attribute or ACL entry the
+                # target still carries; keep that inode instead.
+                _log.warning(
+                    "%s: extended attributes rejected (errno=%s); "
+                    "falling back to in-place write",
+                    target, err.errno,
+                )
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                _write_in_place(target, data)
+                return
         os.replace(tmp, target)
     except BaseException:
         with contextlib.suppress(OSError):

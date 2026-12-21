@@ -1,9 +1,11 @@
 import ast
+import errno
 import importlib
 import json
 import os
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 
@@ -158,6 +160,114 @@ def test_write_keeps_the_file_hard_links(tmp_path):
     file_bytes.write_text_exact(str(first), "new\n")
     assert second.read_bytes() == b"new\n"
     assert os.stat(first).st_ino == os.stat(second).st_ino
+
+
+# ── file_bytes：元数据随 inode 保留（Issue #7643） ────────────────────
+
+_ACL_USER_OBJ, _ACL_USER, _ACL_GROUP_OBJ, _ACL_MASK, _ACL_OTHER = (
+    0x01, 0x02, 0x04, 0x10, 0x20)
+_ACL_UNDEFINED_ID = 0xFFFFFFFF
+
+
+def _posix_acl(extra_uid):
+    """POSIX ACL 内核 xattr 形态：一个命名用户条目 + 基础条目。"""
+    entries = (
+        (_ACL_USER_OBJ, 0o6, _ACL_UNDEFINED_ID),
+        (_ACL_USER, 0o4, extra_uid),
+        (_ACL_GROUP_OBJ, 0o4, _ACL_UNDEFINED_ID),
+        (_ACL_MASK, 0o4, _ACL_UNDEFINED_ID),
+        (_ACL_OTHER, 0o4, _ACL_UNDEFINED_ID),
+    )
+    return struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, perm, ident) for tag, perm, ident in entries)
+
+
+def _set_acl(target):
+    """给 target 挂一条命名用户 ACL；文件系统不支持 ACL 时跳过。"""
+    acl = _posix_acl(65534 if os.getuid() != 65534 else 65533)
+    try:
+        os.setxattr(str(target), "system.posix_acl_access", acl)
+    except OSError as err:
+        pytest.skip(f"filesystem carries no POSIX ACL (errno={err.errno})")
+    return acl
+
+
+def _dir_with_user_xattrs(tmp_path):
+    """落在支持 user.* 属性的文件系统上的临时目录（tmpfs 可能不支持）。"""
+    for base in (str(tmp_path), "/var/tmp"):
+        directory = tempfile.mkdtemp(prefix="fs-xattr-", dir=base)
+        probe = os.path.join(directory, "probe")
+        with open(probe, "wb"):
+            pass
+        try:
+            os.setxattr(probe, "user.probe", b"1")
+        except OSError:
+            shutil.rmtree(directory, ignore_errors=True)
+            continue
+        os.remove(probe)
+        return directory
+    pytest.skip("no temporary directory on a filesystem with user.* xattr")
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="platform has no xattr API")
+def test_write_keeps_the_target_posix_acl(tmp_path):
+    """原子替换的新 inode 只带 mode 位：目标原有的 ACL 条目会随替换消失。"""
+    target = tmp_path / "acl.txt"
+    target.write_bytes(b"old\n")
+    acl = _set_acl(target)
+    inode = os.stat(target).st_ino
+    file_bytes.write_text_exact(str(target), "new\n")
+    assert target.read_bytes() == b"new\n"
+    assert os.stat(target).st_ino != inode
+    assert os.getxattr(str(target), "system.posix_acl_access") == acl
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="platform has no xattr API")
+def test_write_keeps_the_target_extended_attributes(tmp_path):
+    """扩展属性同样挂在 inode 上：替换 inode 前必须一并复制到临时文件。"""
+    directory = _dir_with_user_xattrs(tmp_path)
+    try:
+        target = os.path.join(directory, "tagged.txt")
+        with open(target, "wb") as f:
+            f.write(b"old\n")
+        os.setxattr(target, "user.origin", b"engine")
+        inode = os.stat(target).st_ino
+        file_bytes.write_text_exact(target, "new\n")
+        with open(target, "rb") as f:
+            assert f.read() == b"new\n"
+        assert os.stat(target).st_ino != inode
+        assert os.getxattr(target, "user.origin") == b"engine"
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="platform has no xattr API")
+def test_rejected_attribute_copy_falls_back_to_in_place(tmp_path, monkeypatch):
+    """属性复制被拒：替换 inode 会静默丢元数据，就地重写保留原 inode 与属性。"""
+    target = tmp_path / "keep-inode.txt"
+    target.write_bytes(b"old\n")
+    acl = _set_acl(target)
+    inode = os.stat(target).st_ino
+
+    def refuse(*_args):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(file_bytes.os, "setxattr", refuse)
+    receipt = file_bytes.write_text_exact(str(target), "new\n")
+    assert receipt.change == file_bytes.CHANGE_CONTENT
+    assert target.read_bytes() == b"new\n"
+    assert os.stat(target).st_ino == inode
+    assert os.getxattr(str(target), "system.posix_acl_access") == acl
+
+
+def test_plain_file_write_still_replaces_the_inode(tmp_path):
+    """无属性的常规文件保持原子替换，不退化成就地重写。"""
+    target = tmp_path / "plain.txt"
+    target.write_bytes(b"old\n")
+    inode = os.stat(target).st_ino
+    file_bytes.write_text_exact(str(target), "new\n")
+    assert target.read_bytes() == b"new\n"
+    assert os.stat(target).st_ino != inode
 
 
 @pytest.mark.skipif(not hasattr(os, "chown"), reason="platform has no os.chown")
