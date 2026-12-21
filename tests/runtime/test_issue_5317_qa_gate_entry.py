@@ -103,8 +103,10 @@ def test_dispatch_paths_wire_python_injection():
 
 
 def test_check_all_includes_deploy_venv_candidate():
-    text = (ROOT / "scripts" / "check-all.sh").read_text(encoding="utf-8")
-    assert '"/opt/grape/.venv/bin/python"' in text
-    deploy_pos = text.index('"/opt/grape/.venv/bin/python"')
-    fallback_pos = text.index('"python3"')
+    helper = (ROOT / "scripts" / "grape-python.sh").read_text(encoding="utf-8")
+    assert '"/opt/grape/.venv/bin/python"' in helper
+    deploy_pos = helper.index('"/opt/grape/.venv/bin/python"')
+    fallback_pos = helper.index('"python3"')
     assert deploy_pos < fallback_pos
+    check_all = (ROOT / "scripts" / "check-all.sh").read_text(encoding="utf-8")
+    assert "grape-python.sh" in check_all

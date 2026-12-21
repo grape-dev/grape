@@ -1,32 +1,8 @@
 #!/bin/bash
-# >>> pick-python:begin
-# 解释器选择（QA #1272 I2）：守卫脚本 import 运行期依赖（fastapi 等），
-# 系统 python3 缺依赖时会 ModuleNotFoundError 崩溃；旧版脚本无 `|| exit 1`，
-# check-all 仍然 EXIT=0 → 门禁空转。探测面 = fastapi + ruff（Issue #6518：部署
-# venv 常有 fastapi 无 ruff，只按 fastapi 选会把 F811 判成代码违规）：
-# 齐备者优先，无齐备者退回 fastapi-only（其余守卫只需 fastapi；F811 步骤对
-# 缺 ruff 以退出码 2 记 SKIP）。全不可用输出为空，由调用方 fail-loud。
-_gr_pick() {
-  _any=""
-  for _cand in "$@"; do
-    [ -n "$_cand" ] || continue
-    "$_cand" -c "import fastapi" >/dev/null 2>&1 || continue
-    [ -z "$_any" ] && _any="$_cand"
-    if "$_cand" -m ruff --version >/dev/null 2>&1; then echo "$_cand"; return 0; fi
-  done
-  [ -n "$_any" ] && echo "$_any"
-  return 0
-}
-# <<< pick-python:end
-if [ -z "${PY:-}" ]; then
-  _repo="$(cd "$(dirname "$0")/.." && pwd)"
-  # Issue #5317：候选含部署 venv（/opt/grape/.venv）；不存在的候选会被探测自动跳过。
-  PY="$(_gr_pick "${GRAPE_PYTHON:-}" "/opt/grape/.venv/bin/python" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3")"
-fi
-if [ -z "${PY:-}" ]; then
-  echo "[FATAL] 找不到可 import fastapi 的 Python；请设 GRAPE_PYTHON=/path/to/python" >&2
-  exit 1
-fi
+# 解释器选择统一走 scripts/grape-python.sh（公共探测 helper）：守卫脚本 import 运行期
+# 依赖（fastapi 等），解释器缺依赖会在门禁中途 ModuleNotFoundError；helper 按候选链
+# 探测，全不可用时打印装包指引并 exit 1，本脚本据此中止。
+PY="${PY:-$(bash "$(dirname "$0")/grape-python.sh")}" || exit 1
 echo "=== Running all contract checks ==="
 ./scripts/check-shared-versions.sh || exit 1
 "$PY" scripts/check-i18n-keys.py || exit 1

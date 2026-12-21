@@ -29,7 +29,53 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+
+_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grape-python.sh")
+
+
+def _helper_verdict(*args: str) -> "subprocess.CompletedProcess[str] | None":
+    """执行 scripts/grape-python.sh；平台无 bash 时返回 None（无法探测）。"""
+    try:
+        return subprocess.run(["bash", _HELPER, *args], capture_output=True,
+                              text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _reexec_adequate_interpreter() -> None:
+    """当前解释器不满足门禁运行期依赖时，换用 scripts/grape-python.sh 选中的解释器。
+
+    候选顺序与探测面由该 helper 唯一实现。GRAPE_PYTHON 显式指定时 helper 原样透传，
+    即调用方已选好解释器。无可用候选时 helper 打印装包指引，本函数原样转出并以非 0
+    退出，使门禁中止而不是在 import 链上裸抛 ModuleNotFoundError。
+    """
+    adequate = _helper_verdict("--adequate", sys.executable)
+    if adequate is None or adequate.returncode == 0:
+        return
+    selected = _helper_verdict()
+    if selected is None or selected.returncode != 0 or not selected.stdout.strip():
+        guide = (selected.stderr if selected is not None else "").rstrip()
+        print(guide or (
+            f"FAIL: 解释器探测失败（{_HELPER}）；"
+            "修复一：给候选解释器装依赖 python -m pip install -e '.[all]'；"
+            "修复二：设 GRAPE_PYTHON=/path/to/python 显式指定解释器。"), file=sys.stderr)
+        sys.exit(1)
+    exe = shutil.which(selected.stdout.strip()) or selected.stdout.strip()
+    if os.path.realpath(exe) == os.path.realpath(sys.executable):
+        return
+    try:
+        os.execv(exe, [exe, *sys.argv])
+    except OSError as exc:
+        print(f"FAIL: 无法用 {exe} 重新执行本脚本（{exc}）；"
+              "修复：设 GRAPE_PYTHON 指向已装依赖的解释器后重跑。", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    _reexec_adequate_interpreter()
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
