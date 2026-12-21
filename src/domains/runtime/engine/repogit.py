@@ -2320,6 +2320,24 @@ def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
     return origin_sha, True
 
 
+def _shares_ref_store(base: str, issue_dir: str) -> bool:
+    """issue_dir 与 base 是否共用 refs 库。
+
+    linked worktree（common dir 相同）可见 base 侧预刷新的 ``origin/<base>``；
+    ``clone --shared`` 降级建树各自持有 ``origin/*`` refs，base fetch 不会刷新它。
+    探测失败按不共享处理，让消费方回退锁内 fetch，避免用陈旧基线判定。
+    """
+    try:
+        # base 多为 bare mirror（无 .git），其自身即共享 gitdir。
+        _base_common = git_common_dir(resolve_gitdir(base) or base)
+        _dir_common = git_common_dir(resolve_gitdir(issue_dir))
+        return bool(_base_common) and bool(_dir_common) and (
+            os.path.realpath(_base_common) == os.path.realpath(_dir_common))
+    except Exception as _e:
+        log.debug(f"repogit: shared refs probe failed base={base} dir={issue_dir}: {_e}")
+        return False
+
+
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              token: str = "", requested: str = "", repo_key: str = "",
                              strict_override=None, expected_branch: str = "",
@@ -11381,8 +11399,11 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
             # #6038：author PR（coding）按同一 head sha 同步本地 PR 分支（不 detach），
             # 就绪后 HEAD == head.sha；不一致/不可刷新显式失败。
-            # Issue #5286：`_bs_refreshed` 仅表示 inspector 基线 ref fetch 成功；
-            # 失败不抑制闸门内重试。
+            # Issue #5286：`_bs_refreshed` 仅表示 inspector 基线 ref 已刷新；
+            # 失败不抑制闸门内重试。base 侧预刷新只对共用 refs 的 worktree 可见，
+            # clone --shared 建树各自持有 origin refs，此时回退锁内 fetch。
+            _base_ref_visible = bool(_base_prefetched
+                                     and _shares_ref_store(base, issue_dir))
             _bs_refreshed = False
             if _author_pr:
                 _align_res = _align_author_pr_delivery(
@@ -11458,7 +11479,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     _bs_origin, _bs_local = _refresh_baseline_ref(
                         issue_dir, base_branch, token=token, repo_key=repo_key,
                         fetch=False)
-                    _bs_refreshed = bool(_bs_origin)
+                    _bs_refreshed = bool(_bs_origin) and _base_ref_visible
                     log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
                              f"agent={agent_type} baseline={base_branch} "
                              f"attempted=True succeeded={_bs_refreshed} "
@@ -11578,7 +11599,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                          expected_branch=branch,
                                          pre_align_failed=_align_failed,
                                          skip_for_author_pr=_author_pr,
-                                         baseline_refreshed=(_bs_refreshed or _base_prefetched),
+                                         baseline_refreshed=(_bs_refreshed or _base_ref_visible),
                                          baseline_source=_baseline_source,
                                          task_id=task_id, event_seq=event_seq)
             # Issue #5221：工位准备阶段校验场景绑定仓库 vs origin；不一致输出显式

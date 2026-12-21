@@ -1,9 +1,11 @@
 """Issue #7651：claim / 仓库工作区锁内重活收敛的回归门禁。
 
-钉住三件事：
-1. ``claim()`` 的 ``db_lock`` 临界区不再出现 kill/子进程/fetch/rebase；
-2. stale 回收的活跃度查询失败时 **fail-closed**（不回收、不杀进程、不进锁）；
-3. 活跃度查询是一次批量 SQL，杀进程发生在 ``db_lock`` 之外。
+钉住：
+- ``claim()`` 的 ``db_lock`` 临界区不出现 kill/子进程/fetch/rebase，且锁内复核
+  候选状态/路由身份/同会话串行槽，原子 UPDATE 带停放守卫；
+- stale 回收活跃度查询失败时 fail-closed，且先原子确认仍 dispatched 再杀进程；
+- 活跃度查询为批量 SQL，杀进程在 ``db_lock`` 之外；
+- 静态门禁识别列表字面量里的 git fetch 与 ``_validate_issue_baseline``。
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
 from src.domains.runtime.engine import agent as agent_mod  # noqa: E402
+from src.domains.runtime.engine import repogit  # noqa: E402
 from src.domains.runtime.engine import service as svc  # noqa: E402
 
 
@@ -81,10 +84,12 @@ def test_claim_recovers_and_enumerates_before_lock():
 
 
 class _ReadCursor:
-    def __init__(self, stale_rows, active_ids=None, raise_activity=False):
+    def __init__(self, stale_rows, active_ids=None, raise_activity=False,
+                 raise_detail=False):
         self.stale_rows = stale_rows
         self.active_ids = active_ids or []
         self.raise_activity = raise_activity
+        self.raise_detail = raise_detail
         self.sqls: list[str] = []
 
     def execute(self, sql, params=()):
@@ -98,6 +103,8 @@ class _ReadCursor:
         elif "FROM agent_runtimes" in sql:
             self._rows = [(1, "opencode")]
         elif "FROM agent_tasks" in sql and " IN (" in sql.upper():
+            if self.raise_detail:
+                raise RuntimeError("agent_tasks detail unavailable")
             self._rows = [(r[0], "/tmp/wt", r[1], "coding") for r in self.stale_rows]
         else:
             self._rows = []
@@ -110,15 +117,19 @@ class _ReadCursor:
 
 
 class _DbCursor:
-    def __init__(self):
+    def __init__(self, update_rowcount=1):
         self.updates = 0
+        self.update_rowcount = update_rowcount
+        self.rowcount = 0
         self._rows = []
 
     def execute(self, sql, params=()):
         if sql.lstrip().upper().startswith("UPDATE AGENT_TASKS"):
             self.updates += 1
+            self.rowcount = self.update_rowcount
             self._rows = []
         else:
+            self.rowcount = 0
             self._rows = []
 
     def fetchall(self):
@@ -129,8 +140,8 @@ class _DbCursor:
 
 
 class _Db:
-    def __init__(self):
-        self.cur = _DbCursor()
+    def __init__(self, cur=None):
+        self.cur = cur or _DbCursor()
         self.commits = 0
 
     def cursor(self):
@@ -166,7 +177,7 @@ def test_recover_fail_closed_on_activity_query_error(monkeypatch):
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
                         lambda task, backend: killed.append(task["id"]))
 
-    svc._recover_stale_dispatched(1)
+    svc._recover_stale_dispatched()
 
     assert killed == [], "活跃度查询失败时不得杀进程"
     assert state["entered"] == 0, "活跃度查询失败时应 fail-closed，不进 db_lock 回收"
@@ -187,13 +198,188 @@ def test_recover_batches_activity_and_kills_outside_lock(monkeypatch):
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
                         lambda task, backend: killed.append((task["id"], state["depth"])))
 
-    svc._recover_stale_dispatched(1)
+    svc._recover_stale_dispatched()
 
     activity_sqls = [s for s in c.sqls if "FROM task_messages" in s]
     assert len(activity_sqls) == 1, f"活跃度必须一次批量查询, 实际 {len(activity_sqls)} 次"
     assert " IN (" in activity_sqls[0].upper()
     assert killed == [("t_2", 0)], f"只应杀未活跃任务且必须在锁外, 实际 {killed}"
     assert db.cur.updates == 1, "只应回收未活跃的那一条任务"
+
+
+def test_recover_does_not_kill_when_reclaim_not_confirmed(monkeypatch):
+    stale = [("t_1", 1, 0, 0)]
+    c = _ReadCursor(stale)
+    db = _Db(_DbCursor(update_rowcount=0))
+    state = {"depth": 0, "entered": 0}
+    killed = []
+    monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(svc, "release_busy_slot", lambda *a, **k: None)
+    monkeypatch.setattr(agent_mod, "_kill_stale_engine",
+                        lambda task, backend: killed.append(task["id"]))
+
+    svc._recover_stale_dispatched()
+
+    assert db.cur.updates == 1, "应尝试原子回收"
+    assert killed == [], "并发 recoverer/task_start 已处理后不得再杀进程"
+
+
+def test_recover_skips_tasks_without_detail(monkeypatch):
+    stale = [("t_1", 1, 0, 0)]
+    c = _ReadCursor(stale, raise_detail=True)
+    db = _Db()
+    state = {"depth": 0, "entered": 0}
+    killed = []
+    monkeypatch.setattr(svc, "_rt_read_ctx", lambda: contextlib.nullcontext(c))
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", db)
+    monkeypatch.setattr(agent_mod, "_kill_stale_engine",
+                        lambda task, backend: killed.append(task["id"]))
+
+    svc._recover_stale_dispatched()
+
+    assert db.cur.updates == 0, "无法确认 cwd/backend 的任务不得 requeue"
+    assert killed == [], "未确认的任务不得杀进程"
+    assert state["entered"] == 0, "无 detail 时不应进入回收事务"
+
+
+class _ClaimCursor:
+    def __init__(self, row, update_rowcount=0):
+        self.row = row
+        self.update_rowcount = update_rowcount
+        self.rowcount = 0
+        self.sqls: list[str] = []
+        self._rows = []
+
+    def execute(self, sql, params=()):
+        self.sqls.append(sql)
+        if "SELECT credential_id FROM agent_runtimes" in sql:
+            self._rows = [(0,)]
+        elif "SELECT status, runtime_id, pool_agent_type, pool_engine_ids" in sql:
+            self._rows = [self.row]
+        elif sql.lstrip().upper().startswith("UPDATE AGENT_TASKS"):
+            self.rowcount = self.update_rowcount
+            self._rows = []
+        else:
+            self.rowcount = 0
+            self._rows = []
+
+    def fetchall(self):
+        return self._rows
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _ClaimDb:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def cursor(self):
+        return self.cur
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+def _run_claim(monkeypatch, row, holder="", update_rowcount=0):
+    import src.kernel.lock_instrument as lock_mod
+    from src.domains.runtime.engine import backend_health
+
+    cur = _ClaimCursor(row, update_rowcount)
+    state = {"depth": 0, "entered": 0}
+    monkeypatch.setattr(lock_mod, "lock_owner",
+                        lambda name: contextlib.nullcontext())
+    monkeypatch.setattr(backend_health, "claim_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(svc, "_recover_stale_dispatched", lambda: None)
+    monkeypatch.setattr(svc, "_claim_runtime_candidates", lambda *a, **k: ["t_1"])
+    monkeypatch.setattr(svc, "_env_visibility_allows", lambda *a, **k: True)
+    monkeypatch.setattr(svc, "_runtime_broadcast_enabled", lambda *a, **k: True)
+    monkeypatch.setattr(svc, "_claim_capacity_gate", lambda *a, **k: False)
+    monkeypatch.setattr(svc, "_claim_park_fragment", lambda *a, **k: (
+        " AND (queue_parked_until IS NULL OR queue_parked_until <= ?)", ("2099",)))
+    monkeypatch.setattr(svc, "_selector_guard_blocks", lambda *a, **k: False)
+    monkeypatch.setattr(svc, "_disk_guard_blocks", lambda *a, **k: False)
+    monkeypatch.setattr(svc, "_session_serial_holder", lambda *a, **k: holder)
+    monkeypatch.setattr(svc, "db_lock", _LockProbe(state))
+    monkeypatch.setattr(svc, "_rt_db", _ClaimDb(cur))
+
+    out = svc.claim(1)
+    updates = [s for s in cur.sqls
+               if s.lstrip().upper().startswith("UPDATE AGENT_TASKS")]
+    return out, updates
+
+
+def test_claim_skips_candidate_no_longer_queued(monkeypatch):
+    out, updates = _run_claim(monkeypatch, ("running", 1, "", ""))
+    assert out is None and updates == []
+
+
+def test_claim_skips_candidate_reassigned_to_other_runtime(monkeypatch):
+    out, updates = _run_claim(monkeypatch, ("queued", 2, "", ""))
+    assert out is None and updates == []
+
+
+def test_claim_skips_candidate_when_session_slot_taken(monkeypatch):
+    out, updates = _run_claim(monkeypatch, ("queued", 1, "", ""),
+                              holder="t_sibling")
+    assert out is None and updates == []
+
+
+def test_claim_update_carries_park_guard(monkeypatch):
+    _, updates = _run_claim(monkeypatch, ("queued", 1, "", ""),
+                            update_rowcount=0)
+    assert updates and "queue_parked_until" in updates[0]
+
+
+def test_shares_ref_store_distinguishes_linked_worktree(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    admin = base / "worktrees" / "wt"
+    admin.mkdir(parents=True)
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    assert repogit._shares_ref_store(str(base), str(wt)) is True
+
+    clone = tmp_path / "clone"
+    (clone / ".git").mkdir(parents=True)
+    assert repogit._shares_ref_store(str(base), str(clone)) is False
+
+
+def _load_gate_module():
+    import importlib.util
+    path = os.path.join(ROOT, "scripts", "check_lock_heavy_ops.py")
+    spec = importlib.util.spec_from_file_location("lock_heavy_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_gate_detects_list_literal_git_fetch():
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with db_lock:\n'
+        '        _run_git(["-C", d, "fetch", "origin", "dev"])\n')
+    body = tree.body[0].body[0].body
+    assert "_run_git:fetch" in gate._heavy_labels(body)
+
+
+def test_gate_detects_validate_issue_baseline():
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with _repo_lock(x):\n'
+        '        _validate_issue_baseline(d, 1, "qa", "dev")\n')
+    body = tree.body[0].body[0].body
+    assert "_validate_issue_baseline" in gate._heavy_labels(body)
 
 
 def test_lock_heavy_gate_script_passes():

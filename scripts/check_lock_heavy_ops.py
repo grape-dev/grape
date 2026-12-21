@@ -3,8 +3,8 @@
 
 ``db_lock`` 与 ``_repo_lock`` 的临界区里不得再做子进程、网络 fetch / rebase、
 进程 kill 或已知慢 helper。``scripts/check_db_lock_external_io.py`` 只匹配名字里带
-IO 关键词的调用，抓不到 ``_refresh_baseline_ref`` / ``_branch_vs_baseline`` 这类
-「普通名字、内部 fetch」的慢 helper——Issue #7651 现场就是由此产生的长持锁。
+IO 关键词的调用，抓不到 ``_refresh_baseline_ref`` / ``_branch_vs_baseline`` /
+``_validate_issue_baseline`` 这类「普通名字、内部 fetch」的慢 helper。
 
 本脚本按「锁块 → 外层函数 → 调用名 / _run_git 字面参数」收集违规，存量用
 ``configs/lock_heavy_ops_baseline.json`` 棘轮登记（键为 ``path::func::label``），
@@ -34,6 +34,7 @@ HEAVY_CALLS = {
     "_kill_stale_engine",
     "_refresh_baseline_ref",
     "_branch_vs_baseline",
+    "_validate_issue_baseline",
     "align_diverged_worktree",
     "_self_heal_diverged_branch",
     "subprocess.run",
@@ -54,6 +55,17 @@ def _fetch_disabled(node: ast.Call) -> bool:
         if kw.arg == "fetch" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
             return True
     return False
+
+
+def _git_heavy_verbs(node: ast.Call) -> list[str]:
+    verbs: list[str] = []
+    for arg in node.args:
+        for sub in ast.walk(arg):
+            if (isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                    and sub.value in GIT_HEAVY_VERBS
+                    and sub.value not in verbs):
+                verbs.append(sub.value)
+    return verbs
 
 
 def _call_name(node: ast.Call) -> str:
@@ -100,10 +112,8 @@ def _heavy_labels(body: list[ast.stmt]) -> list[str]:
                 labels.append(short)
                 continue
             if short in ("_run_git", "_run_git_retry"):
-                for arg in node.args:
-                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                        if arg.value in GIT_HEAVY_VERBS:
-                            labels.append(f"{short}:{arg.value}")
+                for verb in _git_heavy_verbs(node):
+                    labels.append(f"{short}:{verb}")
     return labels
 
 
