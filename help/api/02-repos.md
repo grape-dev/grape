@@ -161,7 +161,7 @@
 | `tk_` 会话令牌 | 不进这层（作用域校验直接 403） | agent 任务用 |
 
 也就是说：API Key 不再能「以服务身份」越过「托管人是谁」这道判定；需要由他人处理时走
-`host-request` 通知托管人，或由该仓 VCS `maintainer` 以上经归属闸门接管
+`host-request` 通知托管人，或由该仓 VCS 管理员/组织所有者（admin/owner）经归属闸门接管
 （`/host`、`/repair-host`，落 `repos_host_takeover` 审计）。
 `repo_credential_guard` 的 409 `REPO_CREDENTIAL_INCOMPLETE` 是这些动作的**消费侧**守卫
 （流水线派发前拦），不是写入口。

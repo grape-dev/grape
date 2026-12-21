@@ -368,8 +368,8 @@ function repairHosting() {
       if (d) return d
       // Issue #7661：webhook/rebuild 与 rehost 都写长期凭据（bot token / 验签密钥），
       // 归属口径只认原托管人或平台管理员，所以「同仓 VCS 管理员」在这一步会 403。
-      // 降级走 /repair-host：它用同一套三档归属闸门（组织 owner/admin 或该仓
-      // maintainer 以上），且失败出口自带一次上游对账——「能解除托管的人就能修」。
+      // 降级走 /repair-host：它用同一套三档归属闸门（组织 owner/admin，或该仓 VCS
+      // 管理员/组织所有者 admin/owner），且失败出口自带一次上游对账。
       return G.API.post(_actionUrl('repair-host'), {})
         .catch((e) => { errs.push(_errText(e)); return null })
     })

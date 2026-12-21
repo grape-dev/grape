@@ -212,4 +212,3 @@ def test_hosted_row_with_empty_status_is_still_probed(monkeypatch):
         assert wid == 88, "有托管人的空壳行应回填 id"
     finally:
         _cleanup(rk)
-

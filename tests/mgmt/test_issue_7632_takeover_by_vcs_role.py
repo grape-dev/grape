@@ -64,7 +64,7 @@ def _patch_override(monkeypatch, *, login="user-a", perm=None, probe_exc=None,
     return R, calls
 
 
-def test_vcs_maintainer_can_take_over(monkeypatch):
+def test_vcs_admin_can_take_over(monkeypatch):
     """该仓 admin/owner 应能接管修复（maintainer 不够），并落一条接管审计。"""
     audit: list = []
     R, calls = _patch_override(
@@ -196,7 +196,7 @@ def test_platform_admin_flag_still_bypasses(monkeypatch):
 
 def test_registered_org_rows_block_the_vcs_tier(monkeypatch):
     """①②已登记归属（org_id / org_repo_key）但调用者不是该组织 owner/admin：
-    直接拒绝，**不触发上游探测**——否则该仓 VCS maintainer 会绕过组织边界放行，
+    直接拒绝，**不触发上游探测**——否则该仓 VCS 管理员会绕过组织边界放行，
     与「跨组织不放宽」相反（#7661 验收第 4 条）。"""
     audit: list = []
     R, calls = _patch_override(monkeypatch, row_org="org-a", role="member",
@@ -238,9 +238,9 @@ def test_vcs_tier_default_on(monkeypatch):
     assert calls["perm"] == 1
 
 
-def test_repair_host_allows_vcs_maintainer(monkeypatch):
+def test_repair_host_allows_vcs_admin(monkeypatch):
     """设置页一键修复在 rebuild/rehost 403 后降级到 /repair-host：
-    该仓 VCS maintainer 必须能通过归属闸门（不抛 REPO_HOSTED_BY_OTHER）。"""
+    该仓 VCS 管理员（admin/owner）必须能通过归属闸门（不抛 REPO_HOSTED_BY_OTHER）。"""
     from fastapi import HTTPException
     import src.domains.mgmt.user.db as mdb
     from src.domains.mgmt.routes import repos as R

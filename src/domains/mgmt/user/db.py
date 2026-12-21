@@ -8191,4 +8191,3 @@ def get_host_detail(repo_key: str) -> dict:
     except Exception as e:
         log.warning(f"Get host detail failed: {e}")
         return empty
-

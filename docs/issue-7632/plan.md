@@ -56,7 +56,8 @@
   ① 托管行 `org_id` 非空 → 该组织 `owner`/`admin` 放行；
   ② `organization.org_repo_key` 指向本仓（组织创建时登记的载体仓）→ 同上；
   ③ ①②都不成立时（VCS 组织命名空间下的仓在平台 `organization` 里没有对应行，这是
-     常态而非例外），调用者在该仓 VCS 侧是 `maintainer`/`admin`（或仓库所有者）→ 放行。
+     常态而非例外），调用者在该仓 VCS 侧是 `admin`/`owner`（GitHub 看 role，
+     GitCode/Gitee 看 access_level>=50）→ 放行；普通 maintainer 不够。
 - 第三档与「解除托管」闸门 `_check_unmanage_vcs_permission` 共用 `_probe_vcs_maintainer`
   三态探测与同一阈值：能解除托管的人就能接管修复，不会出现「能拆不能修」的错配。
 - 三态口径：`pass` 放行；`deny`（确定性低于 maintainer）403；`unknown`（无令牌 / 无身份 /
