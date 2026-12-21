@@ -102,10 +102,10 @@ class TestNoSourceEmptyRepo:
         assert meta["note"].startswith("仓库为空")
 
     def test_default_branch_missing_in_branches_marks_no_source(self, _tmp_workspace, monkeypatch):
-        """default_branch 存在但不在 branches 列表（远端刚删/初始化中）→ no_source。"""
+        """default_branch 存在但不在非空 branches 列表（远端刚删/初始化中）→ no_source。"""
         monkeypatch.setattr(
             "src.domains.runtime.project_info.builder._fetch_branches",
-            lambda repo_key, owner, rname, token="": ([], "main"),
+            lambda repo_key, owner, rname, token="": (["develop"], "main"),
         )
         monkeypatch.setattr(
             "src.domains.runtime.project_info.builder._fetch_latest_commit",
@@ -118,20 +118,16 @@ class TestNoSourceEmptyRepo:
         assert meta["degraded_reason"] == "no_source"
 
     def test_latest_commit_probe_failure_not_no_source(self, _tmp_workspace, monkeypatch):
-        """latest commit 探测抛异常（网络/权限）≠ 空仓——不能误判 no_source，
+        """latest commit 探测失败（helper 返回 None）≠ 空仓——不能误判 no_source，
         应回落正常流程（此处 worktree 失败 → worktree_prepare_failed）。
         branches 探测成功返回 main，排除 branches 信号干扰。"""
         monkeypatch.setattr(
             "src.domains.runtime.project_info.builder._fetch_branches",
             lambda repo_key, owner, rname, token="": (["main"], "main"),
         )
-
-        def _boom(*a, **k):
-            raise RuntimeError("network down")
-
         monkeypatch.setattr(
             "src.domains.runtime.project_info.builder._fetch_latest_commit",
-            _boom,
+            lambda repo_key, owner, rname, token="": None,
         )
         _patch_common(monkeypatch, codegraph=True, worktree=None)
         from src.domains.runtime.project_info.builder import build_project_info
@@ -200,7 +196,33 @@ class TestCodegraphUnavailableReason:
         assert r["degraded"] is True
         meta = _read_meta()
         assert meta["degraded_reason"] == "codegraph_unavailable"
-        assert "codegraph unavailable" in meta["note"]
+        assert meta["note"].startswith("codegraph unavailable")
+
+    def test_codegraph_missing_docs_only_note_states_reason(self, _tmp_workspace, monkeypatch):
+        """codegraph 缺失 + 文档型仓库：note 首句仍以原因类别开头。"""
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._fetch_branches",
+            lambda repo_key, owner, rname, token="": (["main"], "main"),
+        )
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._fetch_latest_commit",
+            lambda repo_key, owner, rname, token="": "abc123",
+        )
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._degraded_candidates_md",
+            lambda repo_key, token="": ("", "", "", "git-tree"),
+        )
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._git_tree_paths_full",
+            lambda repo_key: ["README.md", "docs/guide.md"],
+        )
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = _read_meta()
+        assert meta["degraded_reason"] == "codegraph_unavailable"
+        assert meta["note"].startswith("codegraph unavailable")
+        assert "无代码文件，仅文档结构" in meta["note"]
 
     def test_codegraph_index_missing_reason_code(self, _tmp_workspace, monkeypatch):
         """codegraph 装了但仓库未建索引 → codegraph_unavailable。"""
@@ -283,3 +305,25 @@ class TestAnalysisErrorAndUnknown:
         assert "lock lost" in meta.get("note", "")
         # QA 复审：文档承诺 degraded=true 时 degraded_reason 非空 → lock lost 走 unknown 兜底
         assert meta["degraded_reason"] == "unknown"
+
+    def test_scan_failure_marks_analysis_error(self, _tmp_workspace, monkeypatch):
+        """目录扫描阶段异常（非 explore）同样归 analysis_error。"""
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._fetch_branches",
+            lambda repo_key, owner, rname, token="": (["main"], "main"),
+        )
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._fetch_latest_commit",
+            lambda repo_key, owner, rname, token="": "abc123",
+        )
+        _patch_common(monkeypatch, codegraph=True, worktree="/fake/work")
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._scan_markdown",
+            lambda work, parse=True: (_ for _ in ()).throw(RuntimeError("walk failed")),
+        )
+        from src.domains.runtime.project_info.builder import build_project_info
+        r = build_project_info("gitcode:org/test")
+        assert r["degraded"] is True
+        meta = _read_meta()
+        assert meta["degraded_reason"] == "analysis_error"
+        assert "walk failed" in meta["note"]
