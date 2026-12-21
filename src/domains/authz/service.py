@@ -853,9 +853,10 @@ def log_decision(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
-# Issue #6922 requirement: 判定流水留存窗口默认 90 天（docs/issue-6922/spec.md：全接口 shadow 下
-# 每请求写一行，按留存窗口回收，行数上界由留存窗口决定；GRAPE_AUTHZ_DECISION_RETENTION_DAYS 可调）。
-DECISION_RETENTION_DAYS = 90
+# 判定流水留存窗口（docs/issue-6922/spec.md「不变量与拒绝路径」原文）：
+# <undecided: 留存窗口需业务要求或流水增长率实测>，未配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时
+# 默认 0（不自动清理）；mgmt 进程小时级回收仅在配置窗口后生效。
+DECISION_RETENTION_DAYS = 0
 
 
 def decision_retention_days() -> int:
