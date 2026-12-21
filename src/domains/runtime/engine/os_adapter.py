@@ -454,6 +454,29 @@ def temp_dir() -> str:
     return os.environ.get("TMPDIR", "/tmp")
 
 
+def dir_writable(path: str, *, create: bool = False, mode: int = 0o700) -> bool:
+    """path 能否作为任务的临时根被读写。
+
+    临时根判定只有一条：`mkdir -p` 后能在目录内写探针并删除。仅判 `os.access`
+    会把「存在、可访问、但已满盘/只读挂载」当成可用，任务执行到一半才 ENOSPC。
+    `create=False` 时要求目录已存在。
+    """
+    if not path:
+        return False
+    try:
+        if create:
+            os.makedirs(path, mode=mode, exist_ok=True)
+        if not os.path.isdir(path):
+            return False
+        probe = os.path.join(path, ".grape-write-probe-%s" % os.getpid())
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
 def proc_cwd(pid: int) -> str | None:
     if _IS_WINDOWS:
         return None

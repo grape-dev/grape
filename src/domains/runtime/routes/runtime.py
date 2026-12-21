@@ -1307,8 +1307,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _raw_name = (rt.get("name") or "").strip().lower()
             if not _raw_name:
                 continue
-            from src.domains.runtime.engine.instances import normalize_engine_name
+            from src.domains.runtime.engine.instances import normalize_engine_name, engine_display_name
             name = normalize_engine_name(_raw_name)
+            # 未上报 display_name 时不能把 canonical 名当展示名落库：旧 hwcloud
+            # 实例的展示名是 aishell（D1 旧名），直接落 name 会让它变成 hwcloud。
+            _display_fallback = engine_display_name(_raw_name)
             # CLI 同名防误识别（2026-11-10，QA #1190 I3 整改）：显式 installed 为假值
             # 的引擎（如经能力判别排除的非 dsh 版同名 aishell 工具）不建行、不点亮——
             # 旧循环会把它 UPDATE installed=1 status=online，假行成为派单黑洞（DevSpace
@@ -1496,7 +1499,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         # cloud sandbox, got BwrapSandbox（M1 E2E 引擎 30 实证：
                         # INSERT 空壳，靠第二轮 UPDATE 或手工修才转 cloud）。
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1507,13 +1510,24 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     # 未迁移旧库（缺 uid 列）降级 legacy 插入（保留 #654/#658/#865 语义）
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
                 rid = c.lastrowid
                 _row_desired_json = "[]"
+            # 未上报展示名时修复被 canonical 名污染的存量展示名（旧 hwcloud 行
+            # display_name 落成 hwcloud → 纠正回 aishell）；用户自定义展示名不动。
+            if not rt.get("display_name"):
+                try:
+                    c.execute(
+                        "UPDATE agent_runtimes SET display_name=? WHERE id=? "
+                        "AND (display_name IS NULL OR display_name='' "
+                        "OR lower(display_name)=?)",
+                        (_display_fallback, rid, name))
+                except Exception as _dn_e:  # noqa: BLE001 - 展示名修复失败不阻断注册
+                    log.debug(f"register: display_name repair failed for {name}: {_dn_e}")
             # Issue #4814 B：云引擎 max_concurrent 由 provider max_sandboxes 派生
             # （min(现值, max_sandboxes)，只向下收敛）——认领准入的容量闸按 provider
             # 容量判定，引擎并发上限与之对齐才不会有「准入 20 / provider 1」的空转。
@@ -2071,7 +2085,20 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     from src.kernel.worker_package import worker_code_version
     _latest_ver = worker_code_version()
 
-    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver}
+    # Issue #7400：服务端判死前补偿不直接认领（认领后无执行器会悬空），而是把 bound
+    # claim 的 expected 身份随本次心跳回执一次性下发给对应 runtime；新 worker 取
+    # wake_claims 自行 claim_by_tag_bound/claim_bound 并执行，旧 worker 忽略未知字段。
+    _wake_claims: list[dict] = []
+    try:
+        from src.domains.runtime.engine.local_claimer import take_directed_wake
+        _wake_claims = take_directed_wake(body.runtime_ids)
+    except Exception as _wce:
+        log.debug(f"heartbeat: directed claim wake skipped: {_wce}")
+    _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
+                            if _c.get("task_id")]
+
+    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
+            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims}
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
@@ -2757,6 +2784,9 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
                     "llm_cred_hint": "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试"}
 
 
+from src.kernel.env_values import env_flag_on as _broker_env_flag_on
+
+
 def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -> bool:
     """[llm-broker §6.4.5 换票前移服务端] broker=on 时在 env 下发前换票+签发。
 
@@ -2881,6 +2911,29 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     except Exception as _scene_e:
         log.warning(f"runtime_task_env scene reconcile failed for task={task_id}: {_scene_e}")
 
+    # 2026-12-19 worker 侧解密收敛：把任务 env 快照（env_extra）解出来随 /env 下发。
+    # 必须放在 sync_task_session_token 之后：token 轮换会回写 env_extra，早解密会下发旧 token。
+    _env_extra_included = False
+    _ee_env: dict = {}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT env_extra FROM agent_tasks WHERE id=?", (task_id,))
+            _er = c.fetchone()
+        _raw_ee = (_er[0] if _er else "") or ""
+        if _raw_ee:
+            _ee_env, _ee_status = decrypt_env_extra_with_status(
+                _raw_ee, task_id=task_id, row_kind="agent_tasks",
+                plaintext_policy="report", credential_id=credential_id)
+            if isinstance(_ee_env, dict) and not _ee_status:
+                # 不直接并进 env：/env 仅含本次新鲜 env；快照由 worker 自行合并（#990 契约）。
+                _env_extra_included = True
+            else:
+                _ee_env = {}
+    except Exception as _ee_err:  # noqa: BLE001 - 合并不成不影响既有 env 组装
+        log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
     # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
     # 结构化记录（可按 task_id 检索），真缺凭据（LLM_CRED_MISSING，文案不变）
@@ -2889,7 +2942,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     # LLMCredentialInjectionError 统一产出），worker 据此对 env_error 有限重试。
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
     if _llm_payload is not None:
-        return {"env": env, **_llm_payload}
+        return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, **_llm_payload}
     # [llm-broker §6.4.5 换票前移服务端] 注入成功后、下发前完成换票——真实 key
     # 不出服务端进程；签发失败=env_error（不 fallback 直连，worker 侧有重试语义）。
     _engine_type = ""
@@ -2904,13 +2957,19 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             _engine_type = json.loads(_ri[0]).get("engine_type", "") or ""
     except Exception:
         pass
+    # broker=on 时换票/签发失败不得下发真实 key：cloud_worker 见 llm_cred_missing 直接
+    # fail-closed；本地 agent 拿不到 key 也无法直连。非敏感元数据（provider/model/base）
+    # 保留，便于定位。
+    _broker_requested = (
+        os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
+        or _broker_env_flag_on(env.get("GRAPE_LLM_BROKER_ENABLED")))
     if not _apply_broker_token_server_side(env, task_id, _engine_type):
-        if env.get("GRAPE_LLM_BROKER_ENABLED") is None and env.get("_LLM_API_KEY") \
-                and os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true"):
-            return {"env": env, "llm_cred_missing": True, "llm_cred_source": "env_error",
+        if _broker_requested and env.get("_LLM_API_KEY"):
+            env.pop("_LLM_API_KEY", None)
+            return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, "llm_cred_missing": True, "llm_cred_source": "env_error",
                     "env_error": True, "error_code": "LLM_BROKER_TOKEN_ISSUE_FAILED",
                     "llm_cred_hint": "任务环境准备失败（LLM broker 票据签发阶段），请查看平台日志后重试"}
-    return {"env": env}
+    return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env}
 
 
 def _load_autopilot_custom_fields(task_id: str, issue_id: str = "") -> tuple[list, bool]:

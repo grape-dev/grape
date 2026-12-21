@@ -8,6 +8,7 @@
 
 import contextvars
 import logging
+import threading
 
 from src.kernel.ports import vcs_cards as _vcs_cards
 
@@ -394,6 +395,58 @@ def _identity_warn(msg: str) -> None:
         pass
 
 
+# Issue #7350：非法 REPO_FULL_NAME 是批量账号错位（实测 22 种取值，单窗峰值
+# 156 条/10 分钟），逐任务告警会把同一条事实刷成刷屏噪声。回退 WARNING 按
+# (非法取值, repo_key) 每窗口一条，计数交给 grape_repo_identity_invalid_total。
+_IDENTITY_FALLBACK_DEDUPE_WINDOW_SECONDS = 3600.0
+_IDENTITY_FALLBACK_DEDUPE_MAX_KEYS = 4096
+_identity_fallback_deduper = None
+_identity_fallback_deduper_lock = threading.Lock()
+
+
+def _get_identity_fallback_deduper():
+    global _identity_fallback_deduper
+    if _identity_fallback_deduper is None:
+        with _identity_fallback_deduper_lock:
+            if _identity_fallback_deduper is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                _identity_fallback_deduper = WindowDeduper(
+                    _IDENTITY_FALLBACK_DEDUPE_WINDOW_SECONDS,
+                    max_keys=_IDENTITY_FALLBACK_DEDUPE_MAX_KEYS)
+    return _identity_fallback_deduper
+
+
+def reset_repo_identity_fallback_dedupe() -> None:
+    """清空回退告警去重窗口（测试/运维用；不触碰任何业务状态）。"""
+    with _identity_fallback_deduper_lock:
+        if _identity_fallback_deduper is not None:
+            _identity_fallback_deduper.reset()
+
+
+def _warn_identity_fallback(repository: str, repo_key: str) -> None:
+    """回退告警按 (非法取值, repo_key) 去重：窗口内首条输出完整告警。"""
+    decision = _get_identity_fallback_deduper().note(f"{repository!r}\x1f{repo_key!r}")
+    if not decision.emit_full:
+        return
+    _suffix = (f" ({decision.folded} repeats in previous window)"
+               if decision.folded else "")
+    _identity_warn(f"derive_repo_identity: REPO_FULL_NAME missing/invalid "
+                   f"(repository={repository!r}), fallback to repo_key={repo_key!r}"
+                   f"{_suffix}")
+
+
+def _metric_provider(provider: str) -> str:
+    """指标 provider 标签：只放行平台卡白名单，未知前缀折叠为 ``other``。"""
+    p = str(provider or "").strip().lower()
+    if not p:
+        return "gitcode"
+    try:
+        allowed = provider_prefixes()
+    except Exception:
+        allowed = {"gitcode"}
+    return p if p in allowed else "other"
+
+
 def _identity_provider(repository: str = "", repo_key: str = "") -> str:
     """身份切分所用的 provider 方言：取带 `provider:` 前缀的那一侧，缺省 gitcode。
 
@@ -456,8 +509,7 @@ def _resolve_identity(repository: str = "", repo_key: str = "", bot_accounts=())
             owner, name = _split_owner_name(from_repo_key(rk), provider)
             if owner and name:
                 source = REPO_IDENTITY_SOURCE_FALLBACK
-                _identity_warn(f"derive_repo_identity: REPO_FULL_NAME missing/invalid "
-                               f"(repository={repository!r}), fallback to repo_key={rk!r}")
+                _warn_identity_fallback(repository, rk)
             else:
                 owner, name = "", ""
     _repository = (repository or "").strip()
@@ -488,6 +540,52 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     """
     res = _resolve_identity(repository, repo_key)
     return res["full_name"], res["owner"], res["name"]
+
+
+def is_repo_full_name_form(value: str, provider: str = "") -> bool:
+    """剥 provider 前缀后是否形如 ``owner/name``（GitLab 子组 owner 可含 ``/``）。
+
+    纯属主名/账号名（无 ``/``）、空段、``.``/``..`` 与多段仓库名都不是合法全名。
+    provider 缺省从值自身前缀解析，无前缀按 gitcode 方言（首个 ``/`` 切分）。
+    """
+    raw = str(value or "").strip()
+    if not raw or raw.startswith("chat:"):
+        return False
+    prov = provider or _identity_provider(raw)
+    owner, name = _split_owner_name(from_repo_key(raw), prov)
+    if not (owner and name):
+        return False
+    return validate_owner_repo(owner, name, provider=prov) == ""
+
+
+def sanitize_injected_repo_full_name(repository: str, repo_key: str = "", *,
+                                     source: str = "", provider: str = "") -> str:
+    """注入侧拒绝非法 ``REPO_FULL_NAME``，返回应注入的合法裸全名（Issue #7350）。
+
+    注入层的唯一校验入口：剥 provider 前缀后必须形如 ``owner/name``。账号名/纯属主名
+    （``grape_bot``、``XOcto`` 等无 ``/`` 的值）一律不进 env——它们不是仓库身份，
+    让下游按 ``repo_key`` 派生三元组才是正确仓库。非法取值登记
+    ``grape_repo_identity_invalid_total{source,provider}`` 后可归因，而不再只靠下游
+    WARNING 回退。
+
+    返回：
+    - 合法：剥前缀后的裸全名（``gitcode:Owner/Repo`` → ``Owner/Repo``）；
+    - 非法：``repo_key`` 派生出的合法全名（repo_key 也拆不出时为空串）；
+    - 空/伪仓库（``chat:``）：原样返回，不计数（无仓库上下文，不属于非法注入）。
+    """
+    raw = str(repository or "").strip()
+    if not raw or raw.startswith("chat:"):
+        return raw
+    prov = provider or _identity_provider(raw, repo_key)
+    if is_repo_full_name_form(raw, prov):
+        return from_repo_key(raw)
+    try:
+        from src.kernel.repo_identity_metrics import record_invalid
+        record_invalid(source, _metric_provider(prov))
+    except Exception:
+        pass
+    full, _, _ = derive_repo_identity(repo_key, repo_key)
+    return full or ""
 
 
 REPO_IDENTITY_ENV_KEYS = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")

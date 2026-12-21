@@ -76,6 +76,7 @@ temp/
 # Backup files
 *.bak
 *.bak-*
+*.rotation.lock
 
 # Duplicate skills (moved to skills/)
 .codeartsdoer/skills/
@@ -125,6 +126,7 @@ scripts/clear_*.py
 scripts/find_*.py
 scripts/phase1_*.py
 scripts/sync_*.py
+!scripts/sync_templates.py
 scripts/trigger_*.py
 scripts/upgrade_*.py
 !scripts/upgrade_autopilot_engine_uids.py
@@ -165,6 +167,9 @@ skills/
 !.grape/skills/org/**
 !.grape/skills/qa/
 !.grape/skills/qa/**
+# 由 grape-skills 同步，源码在上游维护。
+/.grape/skills/qa/auto-testing/proj-qa/
+/.grape/skills/qa/code-quality/open-source-compliance-review/
 trace_*.py
 diag_*.py
 configs/scene-sync.json

@@ -239,3 +239,41 @@ def test_endpoint_top_level_queue_false_is_explicit(monkeypatch):
         db.commit()
     undeclared = client.post("/api/a2a", json=base)
     assert undeclared.json().get("status") == "queued", undeclared.text
+
+
+def test_endpoint_top_level_exception_returns_failed_envelope(monkeypatch):
+    """Issue #7269：兜底 except 不得把内部异常吞成 status=ok+seq=0 假成功。
+
+    注入 TypeError 时响应体必须可机检出 `status=failed`、`error_code` 与
+    `reason`（异常类型:摘要）。
+    """
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+
+    _clean()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?, 'owner', 'repo6586', ?)", (REPO_KEY, REPO_FULL))
+        db.commit()
+    monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
+    monkeypatch.delenv("DEVOPS_EXECUTION_MODE", raising=False)
+
+    def _raise_type_error(*a, **k):
+        raise TypeError("'int' object has no attribute 'get'")
+
+    monkeypatch.setattr(
+        "src.domains.runtime.routes.webhook.run_a2a_dispatch", _raise_type_error)
+    client = TestClient(app)
+    body = {"agent": "qa", "queue": False, "payload": {
+        "repository": REPO_FULL, "account": REPO_FULL,
+        "issue_number": "5", "context": "c"}}
+
+    resp = client.post("/api/a2a", json=body)
+    data = resp.json()
+    assert data.get("status") == "failed", resp.text
+    assert data.get("ok") is False, resp.text
+    assert data.get("error_code") == "a2a_dispatch_exception", resp.text
+    assert "TypeError" in str(data.get("reason") or ""), resp.text
+    assert data.get("handoff_result") == "failed", resp.text

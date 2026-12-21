@@ -150,10 +150,11 @@ def register_git_exclude(cwd: str, patterns) -> bool:
         return False
 
 
-def write_task_env_file(cwd: str, items: dict, suffix: str = "") -> "str | None":
-    if not items and not suffix:
+def write_task_env_file(cwd: str, items: dict, suffix: str = "",
+                        prefix: str = "") -> "str | None":
+    if not items and not suffix and not prefix:
         return None
-    content = render_env_lines(items)
+    content = prefix + render_env_lines(items)
     if suffix:
         # Issue #6872：可执行尾段（会话临时目录每调用复校验）追加在 export 之后，
         # 这样尾段能看到声明值并在需要时覆盖为持久目录。
@@ -208,11 +209,18 @@ def apply_task_env_channel(env: dict, cwd: str, items: dict) -> "str | None":
         log.warning("task_env_file: session tmpdir fact source failed: %s", exc)
     if not items and not suffix:
         return None
-    path = write_task_env_file(cwd, items, suffix=suffix)
+    # Issue #7320：引擎自带 BASH_ENV 时串联而非覆盖——新文件先 source 原文件再落
+    # 事实项与复校验尾段，原引擎初始化语义保持不变；链式文件不再嵌套。
+    existing = str(env.get("BASH_ENV") or "").strip()
+    prefix = ""
+    if suffix and existing and not os.path.basename(existing).startswith(ENV_FILE_PREFIX):
+        prefix = "if [ -r %s ]; then . %s 2>/dev/null || true; fi\n" % (
+            shlex.quote(existing), shlex.quote(existing))
+    path = write_task_env_file(cwd, items, suffix=suffix, prefix=prefix)
     if not path:
         env.update(items)
         return None
     env[ENV_FILE_VAR] = path
-    if not (env.get("BASH_ENV") or "").strip():
+    if not existing or suffix:
         env["BASH_ENV"] = path
     return path

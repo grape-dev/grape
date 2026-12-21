@@ -251,18 +251,37 @@ def _register_pr_review_dedupe_keys(c, repo_key: str, payload, event_seq: int) -
         log.warning(f"PR review dedupe keys register failed repo={repo_key} seq={event_seq}: {e}")
 
 
+def _resolve_org_id_before_lock(repo_key: str) -> str | None:
+    """在取 runtime 域锁之前解析组织 id（内部要取进程主锁，不能与域锁嵌套）。
+
+    失败返回 ``None`` 并记 warning，由调用方按既有写入失败语义返回 0，不向调用方
+    抛出锁外解析引入的新异常。
+    """
+    try:
+        from src.domains.mgmt.public import get_org_id_by_repo_key
+        return get_org_id_by_repo_key(repo_key)
+    except Exception as e:  # noqa: BLE001 - 保持 append_* 既有「异常返回 0」契约
+        log.warning(f"resolve org_id before event lock failed repo={repo_key}: {e}")
+        return None
+
+
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
                       entity_type: str, idempotency_key: str,
-                      completed_at: str) -> int:
+                      completed_at: str, org_id: str) -> int:
     """在调用方已持 db_lock/事务内 INSERT 一条事件，返回 seq（失败返回 0）。
 
     不 commit：由调用方统一提交，便于排队幂等「查重 + 插入」在同一事务内原子完成
     （Issue #1667 审查修复②）。
+
+    ``org_id`` 必填：调用方必须在持有 runtime 域锁**之前**解析并传入——
+    ``get_org_id_by_repo_key`` 要取进程主锁，在 runtime 域锁内取它会把两把锁的获取
+    顺序倒置成 runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
     """
-    from src.domains.mgmt.public import get_org_id_by_repo_key
-    _org_id = get_org_id_by_repo_key(repo_key)
+    if org_id is None:
+        raise ValueError("org_id must be resolved before acquiring the runtime lock")
+    _org_id = org_id
     _payload_json = json.dumps(payload or {})
     # Issue #4339：超 MEDIUMTEXT 上限直接拒绝（返回 0 = 既有写入失败语义），绝不截断落库。
     if not payload_size_guard(len(_payload_json.encode("utf-8")),
@@ -880,6 +899,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
+    _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return 0
     with db_lock:
         _replay_round = 0
         while True:
@@ -888,7 +910,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                 _seq = _insert_event_row(
                     c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                     summary, payload, status, result, scene_id, entity_type,
-                    idempotency_key, completed_at)
+                    idempotency_key, completed_at, org_id=_org_id_pre)
                 if _seq:
                     # Issue #6583：回执幂等键必须用真实 event seq，落盘后同事务补写。
                     if (event_type in ("a2a_event", "cross_scene_handoff")
@@ -964,6 +986,9 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
         _qmeta = {}
     _qmeta["context_key"] = context_key
     _payload["_a2a_queue"] = _qmeta
+    _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return 0
     with db_lock:
         _replay_round = 0
         while True:
@@ -990,7 +1015,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                         return -int(_seq)
                 _seq = _insert_event_row(
                     c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
-                    summary, _payload, "queued", "", "", "", idempotency_key, "")
+                    summary, _payload, "queued", "", "", "", idempotency_key, "",
+                    org_id=_org_id_pre)
                 if _seq:
                     # Issue #6583：排队事件 accepted 回执带真实 seq 落盘。
                     from src.domains.runtime.pipeline.dispatch_closure import (
@@ -2312,13 +2338,16 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
         }
     }
     _seq = 0
+    _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return 0
     with db_lock:
         try:
             c = db.cursor()
             _seq = _insert_event_row(
                 c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                 evidence, payload, "skipped", DUPLICATE_COMMENT_CONTENT_REASON, scene_id,
-                entity_type, "", "")
+                entity_type, "", "", org_id=_org_id_pre)
             db.commit()
         except Exception as e:
             log.warning(f"append_comment_dedup_event failed: {e}")

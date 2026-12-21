@@ -3,6 +3,9 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/start-worker.sh"
 WORKER_DIR="${GRAPE_WORKER_DIR:-$SCRIPT_DIR}"
+if [ -z "${GRAPE_WORKER_DIR:-}" ] && [ -f "$SCRIPT_DIR/../quickstart.py" ]; then
+  WORKER_DIR="$(dirname "$SCRIPT_DIR")"
+fi
 PYTHON="${GRAPE_PYTHON:-$WORKER_DIR/.venv/bin/python}"
 MAX_RESTARTS=10
 RESTART_WINDOW=3600
@@ -13,7 +16,7 @@ if [ "$1" != "--no-daemon" ]; then
   WINDOW_START=$(date +%s)
   while true; do
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting worker (attempt $((RESTART_COUNT + 1)))..."
-    "$SCRIPT_PATH" --no-daemon &
+    bash "$SCRIPT_PATH" --no-daemon &
     WORKER_PID=$!
     wait $WORKER_PID
     EXIT_CODE=$?
@@ -65,6 +68,7 @@ fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
+# 单机混合部署可在 runtime.env 设置 OTLP_RELAY_TARGET，由 set -a 导出。
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
 # 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：
 # scripts/codearts_cli_data_provision.sh。

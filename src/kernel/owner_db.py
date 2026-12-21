@@ -34,6 +34,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from src.kernel.db_health import is_sqlite_conn
 from src.kernel.db_lock_metrics import TrackedRLock
 
 _VALID = ("mgmt", "runtime", "insight")
@@ -109,6 +110,11 @@ class _OwnerDB:
 
     def __repr__(self) -> str:
         return f"<owner_db {self.domain}>"
+
+
+@is_sqlite_conn.register(_OwnerDB)
+def _is_owner_sqlite(conn: _OwnerDB) -> bool:
+    return is_sqlite_conn(conn._conn())
 
 
 def _is_disconnect(exc: BaseException) -> bool:

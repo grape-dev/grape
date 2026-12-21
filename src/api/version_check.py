@@ -3,7 +3,7 @@
 主服务要求 Python >= 3.10（新式类型注解/语法依赖）。低于下限时在 import 任何业务模块
 之前显式提示并退出，避免 3.9 环境下导入阶段即报语法错误、排查成本高。
 
-run.py / main.py / start_server.py 均调用 ensure_python_version()。
+run.py / main.py 均调用 ensure_python_version()。
 """
 
 import os

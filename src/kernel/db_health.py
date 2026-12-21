@@ -26,6 +26,7 @@ inode** 的 fd → 任何读写报 ``disk I/O error``，接口持续 500，且�
 """
 from __future__ import annotations
 
+from functools import singledispatch
 import os
 import sqlite3
 import threading
@@ -72,13 +73,9 @@ def is_stale_error(exc: BaseException) -> bool:
     return any(m in msg for m in _STALE_MARKERS)
 
 
+@singledispatch
 def is_sqlite_conn(conn: Any) -> bool:
-    """SQLite 连接判别（含 SelfHealingSQLiteDB 代理）。
-
-    迁移脚本等按 ``isinstance(conn, sqlite3.Connection)`` 分叉双方言；自愈代理
-    接入后 engine_wiring._connect 对 SQLite 返回代理对象，老判据会把 SQLite
-    误判成 MySQL 走 information_schema → no such table。统一经此判别。
-    """
+    """迁移 SQL 取决于底层数据库，连接代理需注册对应的判别方式。"""
     return isinstance(conn, (sqlite3.Connection, SelfHealingSQLiteDB))
 
 

@@ -6,6 +6,7 @@ import time
 from collections import OrderedDict
 
 from src.kernel.config import log
+from src.domains.runtime.engine.a2a_sha_authority import DELIVERY_SHA_SOURCE_API
 
 _ZERO_SHA = "0" * 40
 
@@ -102,6 +103,53 @@ _BRANCH_LOCK = threading.Lock()
 _BRANCH_TIPS = _BoundedTTLCache()
 _CONTEXT_LOCK = threading.Lock()
 _CONTEXTS = _BoundedTTLCache()
+# PR 订阅 head 权威解析缓存（Issue #7397）：同一 PR 的 fan-out 事件共用一次
+# `pulls.get` 结果。成功值窗口与读侧 tip 缓存同量级；降级值窗口更短，让恢复
+# 后能尽快重新回读（否则一次抖动会把整窗派发压在滞后 head 上）。
+_PR_HEAD_LOCK = threading.Lock()
+_PR_HEADS = _BoundedTTLCache()
+_DEFAULT_PR_HEAD_LIVE_TTL = 300.0
+# 数值五源（架构守护 MR !4337 B2 Critical，登记：docs/issue-7397/pending-values.md）：
+#   1. 取值来源：Issue #7397 PR head 权威解析缓存新增的降级档 TTL，非既有配置迁移
+#   2. 上游约束：GitCode pulls.get 恢复后 head 应尽快重新回读（降级窗=陈旧 head 派发窗）
+#   3. 影响面：降级值缓存窗口=值本身（15s 内恢复后的 PR 事件仍用滞后 head 派发）
+#   4. 回退路径：env GRAPE_PR_RESYNC_DEGRADE_TTL 可覆盖（默认保留现值 15）
+#   5. 定案证据：<undecided: 需要降级触发频率与恢复后 head 回读延迟 p50/p95 实测来收敛
+#      （窗口过长把整窗派发压在滞后 head 上，过短放大 pulls.get 调用）>
+_DEFAULT_PR_HEAD_DEGRADED_TTL = 15.0  # <undecided: pending-values>
+
+
+# _env_positive_float 收敛（架构守护 MR !4337 第 2 轮 CS1-14）：与
+# local_claimer 各持一份同构拷贝，收敛到 src/kernel/env_values.py 共享实现。
+from src.kernel.env_values import env_positive_float as _env_positive_float
+
+
+def pr_head_authority_ttl_seconds(live: bool) -> float:
+    if live:
+        return _env_positive_float("GRAPE_PR_HEAD_AUTHORITY_TTL",
+                                   _DEFAULT_PR_HEAD_LIVE_TTL)
+    if os.environ.get("GRAPE_PR_HEAD_AUTHORITY_DEGRADED_TTL"):
+        return _env_positive_float("GRAPE_PR_HEAD_AUTHORITY_DEGRADED_TTL",
+                                   _DEFAULT_PR_HEAD_DEGRADED_TTL)
+    # 数值五源第 4 条回退路径（MR !4337 B2）：新档 env 覆盖，默认保留现值 15。
+    if os.environ.get("GRAPE_PR_RESYNC_DEGRADE_TTL"):
+        return _env_positive_float("GRAPE_PR_RESYNC_DEGRADE_TTL",
+                                   _DEFAULT_PR_HEAD_DEGRADED_TTL)
+    # 单配 live 档时按默认短窗比例缩放降级档，避免一次配置把「降级窗口更短」
+    # 的语义抹平（Issue #7397 QA）。
+    return _env_positive_float("GRAPE_PR_HEAD_AUTHORITY_TTL",
+                               _DEFAULT_PR_HEAD_LIVE_TTL) * (
+        _DEFAULT_PR_HEAD_DEGRADED_TTL / _DEFAULT_PR_HEAD_LIVE_TTL)
+
+
+def clear_pr_head_authority_cache() -> None:
+    with _PR_HEAD_LOCK:
+        _PR_HEADS.clear()
+
+
+def _invalidate_pr_head_authority(repo_key: str) -> None:
+    with _PR_HEAD_LOCK:
+        _PR_HEADS.drop_prefix(f"{_clean(repo_key)}|#")
 
 
 def _clean(value) -> str:
@@ -285,6 +333,64 @@ def mark_head_unresolved(detail: dict) -> dict:
     return detail
 
 
+def resolve_pr_subscription_head(repo_key: str, pr_number, recorded_sha: str = "",
+                                 head_ref: str = "") -> dict:
+    """PR 订阅事件 head 权威解析（Issue #7397）。
+
+    事件 payload 的 head 在 squash 合并后会滞后于真实 tip，而派发/去重锚点与注入
+    env 必须与审查实际检出的 head 同源。这里以现场 ``pulls.get`` 的 ``head.sha`` 为
+    唯一权威：成功即以现场值覆盖（漂移标注复用 ``head_sync_fields``），失败 fail-open
+    保留 payload 值并显式标注 ``payload:degraded:<reason>``，不阻断派发。
+    成功/降级结果按 (repo, pr, recorded head) 短窗缓存：只有携带同一 payload head 的
+    fan-out 事件才复用一次回读，新 head 的推送事件必然重新回读（否则会在窗口内把
+    更新的 head 回退成缓存的旧现场值）。
+    """
+    recorded = _clean(recorded_sha)
+    ref = _clean(head_ref)
+    try:
+        n = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return {"sha": recorded, "ref": ref, "live": False,
+                "source": "payload:degraded:invalid_pr_number", "stale": {}}
+    if n <= 0:
+        return {"sha": recorded, "ref": ref, "live": False,
+                "source": "payload:degraded:invalid_pr_number", "stale": {}}
+    # 缓存键纳入 recorded head：同一 payload head 的 fan-out 复用，新 payload head
+    # 不能命中旧键，从而强制重新回读（Issue #7397 QA）。
+    cache_key = f"{_context_key(repo_key, n)}|{recorded}"
+    with _PR_HEAD_LOCK:
+        cached = _PR_HEADS.get(cache_key)
+    if not isinstance(cached, dict):
+        try:
+            from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
+            live = resolve_pr_head_from_api(repo_key, n) or {}
+        except Exception as e:  # noqa: BLE001 - 现场回读失败按降级保留 payload 值
+            live = {"sha": "", "ref": "", "reason": f"pr_query_failed: {e}"}
+        cached = {
+            "live": bool(_clean(live.get("sha"))),
+            "sha": _clean(live.get("sha")),
+            "ref": _clean(live.get("ref")),
+            "reason": _clean(live.get("reason")),
+        }
+        ttl = pr_head_authority_ttl_seconds(cached["live"])
+        if ttl > 0:
+            with _PR_HEAD_LOCK:
+                _PR_HEADS.put(cache_key, time.monotonic() + ttl, dict(cached))
+    # 漂移标注依赖本次 payload 的 recorded head——缓存只存现场解析结果，
+    # 避免同一 PR 的下一条事件复用上一条事件的 recorded 值产生假漂移。
+    if cached.get("live"):
+        live_sha = _clean(cached.get("sha"))
+        live_ref = _clean(cached.get("ref")) or ref
+        synced = apply_head_sync({"head": {"sha": recorded, "ref": live_ref}},
+                                 live_sha, live_ref, True)
+        return {"sha": _clean((synced.get("head") or {}).get("sha")) or live_sha,
+                "ref": live_ref, "live": True, "source": DELIVERY_SHA_SOURCE_API,
+                "stale": synced.get("stale") or {}}
+    reason = _clean(cached.get("reason")) or "no_head_sha"
+    return {"sha": recorded, "ref": ref, "live": False,
+            "source": f"payload:degraded:{reason}", "stale": {}}
+
+
 def _tip_key(repo_key: str, branch: str) -> str:
     return f"{_clean(repo_key)}|{_clean(branch)}"
 
@@ -302,6 +408,9 @@ def note_push_event(repo_key: str, payload: dict) -> dict:
         _TIPS.put(_tip_key(repo_key, branch), now + push_tip_ttl_seconds(), sha)
     # push 改变 tip → 丢弃该仓库的 PR 上下文读侧缓存，避免 files 复用旧上下文。
     _invalidate_pull_contexts(repo_key)
+    # 同时丢弃现场 head 权威缓存：窗口内可能已有按旧 payload head 缓存的现场值，
+    # 新 tip 落地后必须重新回读，不能把旧现场值套到更新的事件上（Issue #7397 QA）。
+    _invalidate_pr_head_authority(repo_key)
     out["recorded"] = True
     log.info(f"PR resync: push tip recorded repo={repo_key} branch={branch} "
              f"sha={sha[:12]}")

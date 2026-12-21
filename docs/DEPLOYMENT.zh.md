@@ -6,12 +6,16 @@
 
 上线前先确定运行方式：生产为**双进程**（主 API 3000 + Webhook 8080），开发为**单端口热加载**。
 
-```bash
-python -m src.api.run          # 生产：主 API 3000 + Webhook 8080
-python -m src.api.run --dev    # 开发：单端口 3000，热加载
-```
+从源码部署时，在仓库根目录运行以下命令。首次启动需要 [Python、Node.js 和 npm](../SETUP.HUMAN.zh.md)，启动脚本会按需构建前端。Linux 和 macOS 可将 `python` 换成 `python3`。
 
-nginx 反向代理 / systemd / Docker 等生产部署示例随代码放在 `deploy/` 下：nginx 配置（`deploy/nginx-grape*.conf`）、systemd 单元（`deploy/systemd/`）、编排文件（`deploy/docker-compose.yml`）；文档地图见 `docs/DOCUMENTATION-GUIDE.md`，告警规则在 `deploy/alerts.yml`。
+| 场景 | 前台启动命令 |
+| --- | --- |
+| 生产 | `python quickstart.py --native --production --foreground` |
+| 开发 | `python quickstart.py --native --foreground` |
+
+若由进程管理器直接调用 `python -m src.api.run`，请在部署阶段按[手动安装步骤](../SETUP.HUMAN.zh.md)准备依赖并构建前端。
+
+nginx 反向代理 / systemd / Docker 等生产部署示例随代码放在 `deploy/` 下：nginx 配置（`deploy/nginx-grape*.conf`）、systemd 单元（`deploy/systemd/`）、编排文件（`deploy/docker-compose.yml`）；文档地图见 [docs/README.md](README.md)，告警规则在 `deploy/alerts.yml`。
 
 ## 数据库
 

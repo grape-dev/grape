@@ -44,3 +44,58 @@ def _never_drive_real_systemd(monkeypatch):
         return _real_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(worker_retire.subprocess, "run", _guarded)
+
+
+@pytest.fixture
+def patch_dispatch(monkeypatch):
+    """把 ``run_a2a_dispatch`` 的引擎/入队重活替换为可控假派发。
+
+    817/6227/6671/7290 的派发用例共用同一脚手架，避免每个文件各抄一份。默认把
+    ``apply_a2a_sha_authority`` 也替换为 no-op；``stub_apply=False`` 保留真实 apply，
+    用于 Issue #7290「解析失败→unresolved 阻断、重新解析→放行」的集成路径（用例只需
+    替换其内部解析器，让 apply 真正把快照/标记写回 payload）。
+    """
+
+    def _patch(*, enqueued=None, stub_apply=True, task_id="t_fake_dispatch"):
+        import src.api.a2a_dispatch as ad
+
+        if stub_apply:
+            monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
+        monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
+        monkeypatch.setattr("src.api.event_store.find_terminal_event_replay",
+                            lambda *a, **k: {})
+        monkeypatch.setattr("src.api.event_store.is_event_reissue",
+                            lambda *a, **k: False)
+        monkeypatch.setattr("src.api.a2a_terminal_guard.guard_terminal_dispatch",
+                            lambda *a, **k: {})
+        monkeypatch.setattr("src.api.a2a_dispatch_rate_limit.admit",
+                            lambda *a, **k: {"allowed": True})
+        monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode",
+                            lambda: False)
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.engine_select.resolve_directive_engine",
+            lambda *a, **k: {"hit": False})
+        monkeypatch.setattr(
+            "src.domains.runtime.pipeline.event_pipeline._scene_pool_gate",
+            lambda *a, **k: ("pool", {"pool_engine_ids": "",
+                                      "pool_engine_source": "",
+                                      "pool_explicit": 0}, None))
+        monkeypatch.setattr("src.domains.runtime.engine.engine_select.pick_engine",
+                            lambda *a, **k: 1)
+        monkeypatch.setattr("src.domains.runtime.engine.engine_select.engine_name",
+                            lambda *a, **k: "opencode")
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.service.runtime_execution_kind",
+            lambda *a, **k: "queue_remote")
+
+        def _enqueue(*a, **k):
+            if enqueued is not None:
+                enqueued.append(1)
+            return task_id
+
+        monkeypatch.setattr(
+            "src.domains.runtime.pipeline.event_pipeline._enqueue_pipeline_task",
+            _enqueue)
+        return _enqueue
+
+    return _patch

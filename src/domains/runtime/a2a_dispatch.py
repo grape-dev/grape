@@ -2,6 +2,61 @@
 from __future__ import annotations
 
 
+def _a2a_session_route(_runtime_db, repo_key, agent_name, runtime_id, _skill_origin,
+                       skill_name, skill_id, skill_path):
+    """同步查询 A2A session 路由绑定（持 db_lock 的短查询，避免 async 内直接持锁）。"""
+    from src.kernel.session_manager import db_lock
+    backend = ""
+    with db_lock:
+        c = _runtime_db().cursor()
+        # payload 未指定 runtime_id 时，从 session 表查绑定的引擎
+        if not runtime_id:
+            c.execute("SELECT runtime_id, skill, skill_id FROM devops_agent_session WHERE repo_key=? AND agent_type=?", (repo_key, agent_name))
+            row = c.fetchone()
+        else:
+            # payload 指定了 runtime_id：只查 skill/skill_id
+            c.execute("SELECT 0, skill, skill_id FROM devops_agent_session WHERE repo_key=? AND agent_type=?", (repo_key, agent_name))
+            row = c.fetchone()
+        if row:
+            # payload 指定了 runtime_id 时不覆盖；否则用 session 表的值
+            if not runtime_id:
+                runtime_id = row[0] or 0
+            if row[0]:
+                c.execute("SELECT name FROM agent_runtimes WHERE id=?", (row[0],))
+                brow = c.fetchone()
+                if brow and brow[0]:
+                    backend = brow[0]
+            # payload 指定 runtime_id 时查该 runtime 的 backend 名
+            if runtime_id and not backend:
+                c.execute("SELECT name FROM agent_runtimes WHERE id=?", (runtime_id,))
+                brow = c.fetchone()
+                if brow and brow[0]:
+                    backend = brow[0]
+            # Issue #6233：context 点名/显式目标技能优先，节点绑定仅在未点名时兜底。
+            if not _skill_origin:
+                skill_name = row[1] or ""
+                skill_id = row[2] or 0
+                if row[2]:
+                    from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
+                    _sk = get_skill_by_id(row[2])
+                    if _sk:
+                        skill_name = _sk.get("skill_name") or skill_name
+                        skill_path = _sk.get("skill_path") or skill_name
+    return runtime_id, backend, skill_name, skill_id, skill_path
+
+
+def _a2a_sre_subscribed(_runtime_db, repo_key):
+    """同步读取 SRE 订阅配置；无行返回 None。"""
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _runtime_db().cursor()
+        c.execute(
+            "SELECT subscribe_events FROM devops_agent_session WHERE repo_key=? AND agent_type='sre'",
+            (repo_key,))
+        row = c.fetchone()
+    return (row[0] or "") if row else None
+
+
 async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALREADY_TAKEN_OVER=None, A2A_ISSUE_CLOSED=None, A2A_ISSUE_STATUS_DRIFT=None, A2A_TARGET_LOOKUP_FAILED=None, A2A_TARGET_NOT_MANAGED=None, A2A_TASK_CANCELLED=None, A2A_TASK_FAILED=None, DISPATCHABLE_AGENTS=None, HANDOFF_RESULT_FAILED=None, HANDOFF_RESULT_PENDING_REVIEW=None, HANDOFF_RESULT_REJECTED=None, HTTPException=None, JSONResponse=None, REASON_NOT_IN_SCENE=None, _A2A_REPLAYABLE_STATUSES=None, _A2A_REPO_VERDICT_CODES=None, _A2A_SKIP_REASON_CODES=None, _A2A_TERMINAL_STATUSES=None, _CROSS_PIPELINE_HANDOFF_EXAMPLE=None, _CROSS_PIPELINE_SKIP_CONTRACT=None, _DEPLOY_TARGET_AGENTS=None, _REJECT_FORWARD_SKIP=None, _a2a_attach_compensation_notice=None, _a2a_close_skip_enum=None, _a2a_closed_issue_pending_review=None, _a2a_compensation_intent=None, _a2a_context_key=None, _a2a_event_store_failed_response=None, _a2a_guard_skip_response=None, _a2a_http_error=None, _a2a_idempotent_hit_response=None, _a2a_issue_cancelled=None, _a2a_issue_has_merged_pr=None, _a2a_issue_vcs_check=None, _a2a_lifecycle_hint=None, _a2a_manual_compensation=None, _a2a_pr_number=None, _a2a_qa_review_skip_response=None, _a2a_qa_verdict_skip_response=None, _a2a_register_repo=None, _a2a_repo_fallback_check=None, _a2a_resolve_replay_successor=None, _a2a_skip_binding_mismatch=None, _a2a_skip_reason=None, _a2a_skip_response=None, _a2a_source_event_seq=None, _a2a_stamp_degraded=None, _a2a_supersede_old_event=None, _a2a_target_failure=None, _a2a_target_repo_skip_response=None, _active_a2a_event_seqs=None, _advance_a2a_issue_stage=None, _attach_skipped_nodes=None, _augment_a2a_dispatch_response=None, _authorize_a2a=None, _cancel_superseded_queued_a2a=None, _collect_node_terminal_states=None, _compute_skipped_nodes=None, _copy_redispatch_markers=None, _cross_pipeline_handoff=None, _duplicate_a2a_skip_response=None, _enqueue_a2a_queued=None, _force_round_idempotency_key=None, _handoff_result_of=None, _has_active_a2a_event=None, _is_deploy_class=None, _is_legal_forward_skip=None, _is_valid_issue_number=None, _issue_exists_in_db=None, _issue_repo_mismatch=None, _node_id=None, _notify_skipped_nodes=None, _qa_verdict_dispatch_markers=None, _queued_a2a_response=None, _repo_key_to_repository=None, _resolve_a2a_current_stage=None, _resolve_a2a_repo_scope=None, _resolve_cross_repo_issue_number=None, _runtime_db=None, _scene_node_check=None, is_jwt_or_api_key=None, json=None, log=None, native_issue_number=None, os=None, qa_review_gate_markers=None, resolve_actor_account=None, run_a2a_dispatch=None, **_extra):
     """Agent-to-Agent 业务派发体：搬自路由层，路由层仅保留解析/鉴权/委托。"""
     from src.domains.mgmt.public import skill_dispatch_binding_error as _skill_binding_error_type
@@ -1523,42 +1578,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 raise
             log.warning(f"A2A: target skill selection failed: {_ts_e}")
         try:
-            with db_lock:
-                c = _runtime_db().cursor()
-                # payload 未指定 runtime_id 时，从 session 表查绑定的引擎
-                if not runtime_id:
-                    c.execute("SELECT runtime_id, skill, skill_id FROM devops_agent_session WHERE repo_key=? AND agent_type=?", (repo_key, agent_name))
-                    row = c.fetchone()
-                else:
-                    # payload 指定了 runtime_id：只查 skill/skill_id
-                    c.execute("SELECT 0, skill, skill_id FROM devops_agent_session WHERE repo_key=? AND agent_type=?", (repo_key, agent_name))
-                    row = c.fetchone()
-                if row:
-                    # payload 指定了 runtime_id 时不覆盖；否则用 session 表的值
-                    if not runtime_id:
-                        runtime_id = row[0] or 0
-                    backend = ""
-                    if row[0]:
-                        c.execute("SELECT name FROM agent_runtimes WHERE id=?", (row[0],))
-                        brow = c.fetchone()
-                        if brow and brow[0]:
-                            backend = brow[0]
-                    # payload 指定 runtime_id 时查该 runtime 的 backend 名
-                    if runtime_id and not backend:
-                        c.execute("SELECT name FROM agent_runtimes WHERE id=?", (runtime_id,))
-                        brow = c.fetchone()
-                        if brow and brow[0]:
-                            backend = brow[0]
-                    # Issue #6233：context 点名/显式目标技能优先，节点绑定仅在未点名时兜底。
-                    if not _skill_origin:
-                        skill_name = row[1] or ""
-                        skill_id = row[2] or 0
-                        if row[2]:
-                            from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
-                            _sk = get_skill_by_id(row[2])
-                            if _sk:
-                                skill_name = _sk.get("skill_name") or skill_name
-                                skill_path = _sk.get("skill_path") or skill_name
+            runtime_id, backend, skill_name, skill_id, skill_path = _a2a_session_route(
+                _runtime_db, repo_key, agent_name, runtime_id,
+                _skill_origin, skill_name, skill_id, skill_path)
         except Exception:
             pass
 
@@ -2143,25 +2165,20 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         # 但无 pr_number 的直接部署请求（Issue A2A 交办、非 PR 场景）不跳过，需正常创建任务。
         if agent_name == "sre" and issue_number and pr_number:
             try:
-                with db_lock:
-                    c = _runtime_db().cursor()
-                    c.execute(
-                        "SELECT subscribe_events FROM devops_agent_session WHERE repo_key=? AND agent_type='sre'",
-                        (repo_key,))
-                    row = c.fetchone()
-                    if row:
-                        _raw = (row[0] or "").strip()
-                        if _raw and _raw != "[]" and _raw != "null":
-                            log.info(
-                                f"A2A: sre subscribed + pr_number={pr_number}, skip task "
-                                f"creation (stage=sre, code=sre_subscribed "
-                                f"issue=#{issue_number} repository={repository} "
-                                f"reason={_a2a_skip_reason('sre_subscribed')})")
-                            return _a2a_stamp_degraded(_a2a_skip_response(
-                                "sre_subscribed", agent=agent_name,
-                                source_seq=_source_seq,
-                                detail={"issue_number": native_issue_number(issue_number)}),
-                                _a2a_degraded)
+                _sub_raw = _a2a_sre_subscribed(_runtime_db, repo_key)
+                if _sub_raw is not None:
+                    _raw = _sub_raw.strip()
+                    if _raw and _raw != "[]" and _raw != "null":
+                        log.info(
+                            f"A2A: sre subscribed + pr_number={pr_number}, skip task "
+                            f"creation (stage=sre, code=sre_subscribed "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"reason={_a2a_skip_reason('sre_subscribed')})")
+                        return _a2a_stamp_degraded(_a2a_skip_response(
+                            "sre_subscribed", agent=agent_name,
+                            source_seq=_source_seq,
+                            detail={"issue_number": native_issue_number(issue_number)}),
+                            _a2a_degraded)
             except Exception:
                 pass
 
@@ -2622,8 +2639,12 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         _failed_seq = int(seq or 0)
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(
+                # Issue #7269：失败信封必须自带 `ok=false` 与 `reason`，调用方
+                # 只读顶层即可判定失败并定位异常类型，不必回查 failure_info。
                 {"status": "failed", "seq": _failed_seq, "agent": agent_name,
                  "source_seq": _source_seq, "handoff_seq": _failed_seq,
+                 "ok": False,
+                 "reason": f"{type(_startup_error).__name__}: {str(_startup_error)[:200]}",
                  "error": f"A2A 派发启动异常: {str(_startup_error)[:150]}",
                  "error_code": "a2a_dispatch_exception"},
                 agent_name, _event_anchor,

@@ -87,8 +87,12 @@ class VerifyTokenBody(BaseModel):
 def admin_login(body: AdminLoginBody, response: Response, request: Request):
     from src.domains.mgmt.auth import login_throttle
     from src.domains.mgmt.auth.audit import log_audit
-    _ip = request.client.host if request.client else ""
-    _identifier = "admin:" + body.username.strip()
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+    _ip = get_client_ip(request)
+    _username = body.username.strip()
+    # 账号维度限流桶按小写用户名归一化：admin 查库本身 LOWER(username) 不区分大小写，
+    # 否则 Admin/admin 会各自计数，锁定与解锁桶分裂。
+    _identifier = "admin:" + _username.lower()
     # P0-2: 暴力破解防护——复用 login_throttle（账号维度 + IP 维度）
     throttle = login_throttle.check_throttle(_identifier, _ip)
     if not throttle.get("allowed"):
@@ -96,14 +100,14 @@ def admin_login(body: AdminLoginBody, response: Response, request: Request):
         _retry = throttle.get("retry_after", 0)
         # P2-5: 账号锁定审计日志
         log_audit("admin_login_failed", operator_id=0, ip=_ip,
-                  detail={"identifier": body.username.strip(), "locked": True,
+                  detail={"identifier": _identifier, "locked": True,
                           "retry_after": _retry})
         raise HTTPException(status_code=429, detail={"code": 429, "message": _msg, "retry_after": _retry})
-    admin = admin_db.verify_admin(body.username.strip(), body.password)
+    admin = admin_db.verify_admin(_username, body.password)
     if not admin:
         login_throttle.record_failure(_identifier, _ip)
         log_audit("admin_login_failed", operator_id=0, ip=_ip,
-                  detail={"identifier": body.username.strip()})
+                  detail={"identifier": _identifier})
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "INVALID_CREDENTIALS", "message": "Invalid username or password"})
     login_throttle.clear_failures(_identifier, _ip)
     from src.kernel.auth_sdk.jwt_utils import create_access_token, create_refresh_token, ADMIN_SCOPE_PWD_CHANGE
@@ -155,9 +159,17 @@ def admin_refresh(request: Request, response: Response):
     uid = int(payload.get("sub", 0))
     username = payload.get("username", "")
     token_ver = int(payload.get("ver", 0))
-    db_ver = admin_db.get_admin_token_version(uid)
+    # 与 require_admin 同口径：账号存在性与 token_version 均以 admin_accounts 为准。
+    try:
+        auth_state = admin_db.get_admin_auth_state(uid)
+    except Exception:
+        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "ADMIN_AUTH_UNAVAILABLE", "message": "Admin auth backend unavailable"})
+    if not auth_state:
+        raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "Admin not found"})
+    db_ver = int(auth_state.get("token_version") or 0)
     if token_ver != db_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_EXPIRED", "message": "Session expired"})
+    username = auth_state.get("username") or username
     # Issue #4224：受限作用域必须随轮换继续携带——否则「受限 token → /refresh → 全权 token」
     # 构成绕过路径。双重判定：旧 refresh token 已受限 OR meta 仍标记初始口令，任一成立即受限
     # （改密后 meta=0 且 token_version+1，旧 refresh 版本失配，状态自然自愈）。
@@ -537,6 +549,7 @@ class EditUserBody(BaseModel):
 
 class ResetPasswordBody(BaseModel):
     password: str
+    admin_password: str  # 管理员当前密码（敏感操作二次确认，必填）
 
 
 @router.post("/users", operation_id="admin_user_create",
@@ -591,8 +604,42 @@ def admin_edit_user(user_id: str, body: EditUserBody, admin: dict = Depends(requ
 
 @router.post("/users/{user_id}/reset-password", operation_id="admin_user_reset_password",
               summary="Reset user password")
-def admin_reset_password(user_id: str, body: ResetPasswordBody, admin: dict = Depends(require_admin)):
+def admin_reset_password(user_id: str, body: ResetPasswordBody, request: Request,
+                         admin: dict = Depends(require_admin)):
     """Issue #332: Reset user password (invalidates old tokens)."""
+    # 敏感操作要求管理员当前密码二次确认（step-up）：仅凭被窃/伪造的 admin token 不能重置
+    # 任意用户密码。二次确认尝试与 admin 登录共用 login_throttle，防拿到 token 后爆破密码。
+    from src.domains.mgmt.admin.db import verify_admin_password_by_id as _verify_admin_pw
+    from src.domains.mgmt.auth import login_throttle
+    from src.domains.mgmt.auth.audit import log_audit
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+    _ip = get_client_ip(request)
+    _ident = "admin-reauth:" + str(admin.get("id") or 0)
+    _throttle = login_throttle.check_throttle(_ident, _ip)
+    if not _throttle.get("allowed"):
+        log_audit("admin_password_reset_reauth_failed", operator_id=admin.get("id") or 0, user_id=user_id,
+                  ip=_ip, detail={"reason": "rate_limited"})
+        raise HTTPException(status_code=429, detail={"code": 429,
+                          "message": _throttle.get("message", "Too many attempts"),
+                          "retry_after": _throttle.get("retry_after", 0)})
+    if not (body.admin_password or "").strip():
+        log_audit("admin_password_reset_reauth_failed", operator_id=admin.get("id") or 0, user_id=user_id,
+                  ip=_ip, detail={"reason": "missing_admin_password"})
+        raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ADMIN_REAUTH_REQUIRED", "message": "需要管理员密码二次确认"})
+    try:
+        _pw_ok = _verify_admin_pw(int(admin.get("id") or 0), body.admin_password)
+    except Exception as _reauth_err:
+        log.warning(f"admin reset-password reauth backend unavailable: "
+                    f"{type(_reauth_err).__name__}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "ADMIN_AUTH_UNAVAILABLE",
+            "message": "管理员二次确认服务暂不可用，请稍后重试"})
+    if not _pw_ok:
+        login_throttle.record_failure(_ident, _ip)
+        log_audit("admin_password_reset_reauth_failed", operator_id=admin.get("id") or 0, user_id=user_id,
+                  ip=_ip, detail={"reason": "bad_admin_password"})
+        raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ADMIN_REAUTH_FAILED", "message": "管理员密码校验失败"})
+    login_throttle.clear_failures(_ident, _ip)
     if len(body.password) < 8:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "PASSWORD_TOO_SHORT", "message": "password min 8 chars"})
     # P1-3: 接入密码强度校验（补传 username 保持三个密码操作一致）
@@ -605,7 +652,6 @@ def admin_reset_password(user_id: str, body: ResetPasswordBody, admin: dict = De
     ok = admin_db.reset_grape_user_password(user_id, body.password)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "error_code": "USER_NOT_FOUND", "message": "User not found"})
-    from src.domains.mgmt.auth.audit import log_audit
     log_audit("admin_password_reset", operator_id=admin["id"], user_id=user_id)
     return {"message": "Password reset"}
 

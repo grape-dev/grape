@@ -59,6 +59,7 @@ _MGMT_TABLES = (
     # 4.1 附加/兼容表
     "user_credentials", "outbound_content_ledger",
     "grape_t_credential_reveal_log", "grape_t_schema_migrations", "unified_user_mapping",
+    "grape_t_security_keyring",
 )
 _RUNTIME_TABLES = (
     # 4.2 1-25（devops_agent_session runtime 视图复用 mgmt 物理表，不重复注册；

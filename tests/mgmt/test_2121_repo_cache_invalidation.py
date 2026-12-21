@@ -294,8 +294,8 @@ def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhoo
                         (lambda *a, **kw: existing_webhook,
                          lambda *a, **kw: 7778,
                          lambda *a, **kw: True))
-    monkeypatch.setattr(repos_route, "ensure_github_hook_consistent",
-                        lambda *a, **kw: {"action": "ok"})
+    monkeypatch.setattr(repo_manager, "ensure_github_hook_consistent",
+                        lambda *a, **kw: {"action": "healthy"})
     monkeypatch.setattr(user_db, "get_webhook_secret", lambda repo_key: "stored-secret")
     monkeypatch.setattr(repos_route, "_try_github_bot_collaborator",
                         lambda *a, **kw: {"bot_collaborator_needed": False})

@@ -8,11 +8,15 @@
 | S1 | 存量 GitHub 仓没有托管人令牌时，对齐仍能用历史 admin token 重建 | test_s1_* |
 | S2 | 第一个候选令牌 404（bot 无 hooks 权限）时自动换下一个候选 | test_s2_* |
 | S3 | 所有候选都失败 → 记 webhook_pending，且不写新密钥 | test_s3_* |
-| S4 | path A（非 owner）仓残留 secret → 清掉，且不碰 hook | test_s4_* |
-| S5 | 全局换发 bot token：GitHub 用随机密钥、path A 仍用 token | test_s5_* |
+| S4 | clear_path_a_stale_secrets 默认只读（legacy_clear 显式启用） | test_s4_* |
+| S5 | 全局换发 bot token：GitHub / path A 均用仓库级随机密钥 | test_s5_* |
 | S6 | 复用已有 hook 时 ping 自愈：健康不动 / 不一致重建一次 / 重建失败 loud fail | test_s6_* |
 | S7 | 纯复用不需要所有者令牌（缺令牌不再 400），重建才取令牌 | test_s7_* |
 | S8 | owner 模式重建失败（webhook_id=0）不清掉库内 hook id | test_s8_* |
+| S17 | 修复后 /create 路由仍绑定 create_new_repo（不能被 helper 抢走装饰器） | test_s17_* |
+| S18 | 全局换发兜底路径 webhook 凭据写随机 secret，不写访问 token | test_s18_* |
+| S19 | host_repo 路径 B 建 hook 403 走 owner 权限文案分类 | test_s19_* |
+| S20 | 路径 A 已有库内 secret 时复用，不再每轮删建 hook | test_s20_* |
 """
 from __future__ import annotations
 
@@ -100,10 +104,15 @@ def test_s4_path_a_stale_secret_is_cleared_only_for_non_owner(monkeypatch):
         "bot_token": "global-bot"})
     rows = [{"repo_key": "gitcode:acme/pathA"}, {"repo_key": "github:acme/owner"},
             {"repo_key": "gitee:acme/pathA"}]
+    # 2026-12-19（无灰度）：路径 A 的随机密钥是验签真源 → 默认一律不清且不扫表
     out = align.clear_path_a_stale_secrets(rows_provider=lambda: rows)
-    # gitcode 迁移保护恒保留（版本无关）+ github owner 保留；只有 gitee（仍路径 A）被清。
-    assert out["cleared"] == 1 and out["skipped"] == 2
-    assert cleared == ["gitee:acme/pathA"], "gitcode 的 secret 迁移期间必须保留（版本无关），不得误清"
+    assert out["cleared"] == 0 and cleared == []
+    assert out.get("disabled") is True and out["items"] == [] and out["total"] == 0
+    # 历史行为只在显式 legacy_clear=True 下可用（供排查，不得进常规调度）
+    monkeypatch.setattr(db, "clear_managed_repo_webhook_secret",
+                        lambda rk, **kw: cleared.append(rk) or True)
+    out = align.clear_path_a_stale_secrets(rows_provider=lambda: rows, legacy_clear=True)
+    assert out["cleared"] == 1 and cleared == ["gitee:acme/pathA"]
 
 
 def test_s5_global_swap_uses_random_secret_for_github(monkeypatch):
@@ -115,8 +124,10 @@ def test_s5_global_swap_uses_random_secret_for_github(monkeypatch):
     assert owner is True and secret != "new-bot-token" and len(secret) >= 32
     owner2, secret2 = cfg_store._swap_webhook_secret("gitcode", "new-bot-token")
     assert owner2 is True and secret2 != "new-bot-token", "gitcode 已切路径 B，走随机密钥"
+    # 2026-12-19：默认 random → 路径 A（gitee）也用随机密钥
     owner3, secret3 = cfg_store._swap_webhook_secret("gitee", "new-bot-token")
-    assert owner3 is False and secret3 == "new-bot-token", "gitee 仍路径 A，token 语义"
+    assert owner3 is False and secret3 != "new-bot-token" and len(secret3) >= 32
+
 
 
 def test_s6_reuse_ping_self_heals(monkeypatch):
@@ -224,22 +235,41 @@ def test_s9_alignment_result_has_metric_and_audit(monkeypatch):
 
 
 def test_s10_github_reuse_route_wiring(monkeypatch):
-    """CS8-02/CS8-04：host_repo 的 GitHub 复用分支必须接自愈 helper 且常量已导入。
-
-    本轮曾漏导入 `WEBHOOK_REUSE_REUSE` 导致该分支必 NameError；这条用例守 import 面
-    与接线面（行为层由 S6 覆盖）。
-    """
-    import inspect
-
+    """复用接线行为：verify 阶段只求值 verify_args_provider，不触发删旧 provider。"""
     from src.domains.mgmt.routes import repos as repos_mod
 
     for name in ("WEBHOOK_REUSE_CREATE", "WEBHOOK_REUSE_REUSE",
                  "WEBHOOK_REUSE_REBUILD", "WEBHOOK_REUSE_ERROR"):
         assert getattr(repos_mod, name, None) is not None, f"缺失导入 {name}"
-    src = inspect.getsource(repos_mod.host_repo)
-    assert "ensure_github_hook_consistent" in src, "复用分支未接自愈 helper"
-    assert "WEBHOOK_REUSE_REUSE" in src, "复用分支未判定 action"
 
+    called = {"verify": 0, "rebuild": 0}
+
+    def _verify(cfg, token, owner, repo, url, hid, sec, **kw):
+        called["verify"] += 1
+        return {"action": "healthy"}
+
+    def _rebuild_provider():
+        called["rebuild"] += 1
+        return ("tok", "o", "r")
+
+    hcfg = {"webhook_dialect": "github_web", "verify_webhook_reuse": _verify}
+    out = repos_mod._apply_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="S",
+        remove_args=None, remove_args_provider=_rebuild_provider,
+        verify_args_provider=lambda: ("tok", "o", "r"),
+        webhook_url="https://g/hook")
+    assert out["action"] == "reuse" and out["verified"] is True
+    assert out["hook_id"] == 7 and out["rebuilt"] is False
+    assert called == {"verify": 1, "rebuild": 0}
+
+    # ping 自愈重建结果必须透出 rebuilt=True，供路由审计/文案识别
+    hcfg["verify_webhook_reuse"] = lambda *a, **kw: {
+        "action": "rebuilt", "hook_id": 88, "secret": "NEW-S"}
+    out2 = repos_mod._apply_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="S",
+        remove_args=("tok", "o", "r"), webhook_url="https://g/hook")
+    assert out2["action"] == "reuse" and out2["rebuilt"] is True
+    assert out2["hook_id"] == 88 and out2["secret"] == "NEW-S"
 
 def test_s11_alignment_metric_is_registered(monkeypatch):
     """A13：指标必须真正注册进 registry（不能只有常量与写入函数）。"""
@@ -343,21 +373,60 @@ def test_s13_reconcile_rebuild_retries_candidates(monkeypatch):
     assert used == ["tok1", "tok2"], "首个候选失败后必须换下一个"
 
 
-def test_s14_repair_host_uses_tri_state_probe():
-    """N4：repair_host 的破坏性决策必须用 probe（unavailable 不得重建）。
+@pytest.mark.parametrize("health_action,verified,rebuilt,removed", [
+    ("healthy", True, False, False),
+    ("rebuilt", True, True, False),
+    ("unavailable", False, False, False),
+    ("unknown", False, False, False),
+])
+def test_s14_github_ping_verify_is_tri_state(monkeypatch, health_action,
+                                             verified, rebuilt, removed):
+    """verify 三态行为：健康复用、自愈重建、不可判定保留原 hook 且不删。"""
+    removed_calls = []
 
-    旧的布尔兼容层（`verify_github_webhook_ping`）会把 unavailable 压成 False；repair
-    一旦沿用它，读不到投递就会删健康 hook 再重建，并在同请求内二次校验失败 → 假
-    「修复失败」。复审 S1 已把该兼容层整体删除，本用例同时锁住「不得再引入」。
-    """
-    import inspect
+    def _verify(cfg, token, owner, repo, url, hid, sec, **kw):
+        if health_action == "rebuilt":
+            return {"action": "rebuilt", "hook_id": 88, "secret": "NEW-S"}
+        return {"action": health_action}
 
-    from src.domains.mgmt.routes import repos as repos_mod
+    def _remove(*a, **kw):
+        removed_calls.append(a)
+        return True
 
-    src = inspect.getsource(repos_mod.repair_host)
-    assert "probe_github_webhook_ping" in src, "repair_host 必须用三态探测"
-    assert "PING_MISMATCH" in src, "只有 mismatch 才允许重建"
-    assert "verify_github_webhook_ping" not in src, "repair_host 不得再用布尔兼容层"
+    hcfg = {"webhook_dialect": "github_web", "verify_webhook_reuse": _verify,
+            "remove_webhook": _remove}
+    out = rm.resolve_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="OLD-S",
+        remove_args=("tok", "o", "r"), webhook_url="https://g/hook")
+    assert out["verified"] is verified
+    assert out["rebuilt"] is rebuilt
+    assert bool(removed_calls) is removed
+    if health_action == "rebuilt":
+        assert out["hook_id"] == 88 and out["secret"] == "NEW-S"
+    elif health_action in ("unavailable", "unknown"):
+        assert out["action"] == "reuse" and out["hook_id"] == 7
+        assert out["secret"] == "OLD-S"
+
+
+def test_s14b_verify_does_not_evaluate_rebuild_token_provider():
+    """纯校验必须用无副作用的 verify_args_provider，不得求值删旧用的 provider。"""
+    called = {"rebuild_provider": 0}
+
+    def _rebuild_provider():
+        called["rebuild_provider"] += 1
+        return ("tok", "o", "r")
+
+    def _verify(cfg, token, owner, repo, url, hid, sec, **kw):
+        return {"action": "healthy"}
+
+    hcfg = {"webhook_dialect": "github_web", "verify_webhook_reuse": _verify}
+    out = rm.resolve_webhook_reuse(
+        hcfg, "github:o/r", 7, False, stored_secret="S",
+        remove_args=None, remove_args_provider=_rebuild_provider,
+        verify_args_provider=lambda: ("tok", "o", "r"),
+        webhook_url="https://g/hook")
+    assert out["action"] == "reuse" and out["verified"] is True
+    assert called["rebuild_provider"] == 0
 
 
 def test_s15_hook_missing_only_accepts_structured_404():
@@ -380,23 +449,23 @@ def test_s15_hook_missing_only_accepts_structured_404():
         rm.remove_repo_webhook({"remove_webhook": _raise_text_only}, "tok", "o", "r", 7)
 
 
-def test_s16_host_repo_path_a_clear_failure_is_loud(monkeypatch):
-    """复审 R3：host_repo 路径 A 清 stale secret 失败 → 502 loud fail，不返回「已托管」。
+def test_s16_host_repo_path_a_persists_random_secret_without_clearing(monkeypatch):
+    """2026-12-19（无灰度）：路径 A 的验签真源是随机密钥——host_repo 不再清 secret，
+    且落库必须带非空 webhook_secret（否则验签退回旧值）。
 
-    GitCode 已切路径 B，此处用仍走路径 A 的 gitee 作为「路径 A」示例。
+    旧用例（token 当 password + 清 secret + 清失败 502）随缺陷一起退役。
     """
-    from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as repos_mod
     from src.domains.mgmt.vcs import GiteeProvider
     import src.domains.mgmt.user.db as db
+    import src.domains.mgmt.auth.credential_resolver as cred_mod
+    import src.domains.mgmt.user.repo_manager as rm2
 
     class _Body:
         full_name = "owner/repo"
 
     user = {"id": 1, "username": "tester", "auth_type": "session_token"}
-    marked = []
-
-    import src.domains.mgmt.auth.credential_resolver as cred_mod
+    cleared, added = [], []
 
     class _Cred:
         ok = True
@@ -404,20 +473,14 @@ def test_s16_host_repo_path_a_clear_failure_is_loud(monkeypatch):
         source = "global"
         degraded = ()
 
-    monkeypatch.setattr(cred_mod, "resolve_credential_detailed",
-                        lambda rk, probe=True: _Cred())
-    monkeypatch.setattr(repos_mod._host_identity, "resolve_owner_token",
-                        lambda *a, **kw: "user_tok")
+    monkeypatch.setattr(cred_mod, "resolve_credential_detailed", lambda rk, probe=True: _Cred())
+    monkeypatch.setattr(repos_mod._host_identity, "resolve_owner_token", lambda *a, **kw: "user_tok")
     monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "user_tok")
-    monkeypatch.setattr(repos_mod, "with_oauth_token",
-                        lambda u, p, fn, *a, **k: fn("user_tok"))
+    monkeypatch.setattr(repos_mod, "with_oauth_token", lambda u, p, fn, *a, **k: fn("user_tok"))
     monkeypatch.setattr(GiteeProvider, "get_user_login", lambda self, tok: "owner")
     monkeypatch.setattr(db, "get_webhook_url", lambda: "http://wh/webhook/gitee")
     monkeypatch.setattr(db, "get_global_bot_token_for", lambda p: "gbt")
     monkeypatch.setattr(rm, "resolve_bot_username", lambda p: "hwc-dev-bot")
-    # 平台卡按方言族取函数指针（functools.partial 绑定 api_base），故替换注册表：
-    # find 返回已存在 hook → 走「复用」分支（路径 A 下才触发 stale secret 清理）。
-    import src.domains.mgmt.user.repo_manager as rm2
 
     fam = dict(rm2._WEBHOOK_FUNC_FAMILIES)
     fam["gitee_v5"] = (
@@ -426,27 +489,25 @@ def test_s16_host_repo_path_a_clear_failure_is_loud(monkeypatch):
         lambda token, owner, repo, hook_id, api_base="": None,
     )
     monkeypatch.setattr(rm2, "_WEBHOOK_FUNC_FAMILIES", fam)
-    monkeypatch.setattr(rm, "_req",
-                        lambda method, url, token="", body=None:
+    monkeypatch.setattr(rm, "_req", lambda method, url, token="", body=None:
                         {"login": "owner"} if url.endswith("/user")
                         else {"access_level": 40, "permission": "admin"})
     monkeypatch.setattr(db, "set_host_status", lambda *a, **kw: None)
-    monkeypatch.setattr(db, "upsert_host_status", lambda *a, **kw: marked.append(a))
-    monkeypatch.setattr(db, "add_managed_repo", lambda *a, **kw: True)
-    monkeypatch.setattr(db, "clear_managed_repo_webhook_secret", lambda rk, **kw: False)
+    monkeypatch.setattr(db, "upsert_host_status", lambda *a, **kw: None)
+    monkeypatch.setattr(db, "add_managed_repo",
+                        lambda *a, **kw: added.append(kw) or True)
+    monkeypatch.setattr(db, "clear_managed_repo_webhook_secret",
+                        lambda rk, **kw: cleared.append(rk) or True)
     monkeypatch.setattr(db, "get_managed_repo_owner_row", lambda rk: None)
     monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
-    monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
-                        lambda *a, **kw: None)
+    monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
     monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
 
-    with pytest.raises(HTTPException) as exc:
-        repos_mod.host_repo(_Body(), user, provider="gitee")
-    assert exc.value.status_code == 502, exc.value
-    assert exc.value.detail["error_code"] == "WEBHOOK_SECRET_CLEAR_FAILED"
-    assert marked and marked[-1][1] == "webhook_mismatch", "必须落 webhook_mismatch 诊断态"
+    repos_mod.host_repo(_Body(), user, provider="gitee")
+    assert cleared == [], "路径 A 不得再清 secret（secret 即验签真源）"
+    assert added and len(str(added[-1].get("webhook_secret") or "")) > 20
 
 
 def test_align_batch_limit_env_parsing(monkeypatch):
@@ -470,3 +531,133 @@ def test_align_webhook_secrets_limit_truncates(monkeypatch):
         webhook_url="http://wh/webhook/gitcode")
     assert out["total"] == 2
     assert [it["repo_key"] for it in out["items"]] == ["gitcode:acme/r0", "gitcode:acme/r1"]
+
+
+def test_s17_repos_create_route_is_bound_to_create_new_repo():
+    from src.domains.mgmt.routes import repos as repos_mod
+
+    routes = [r for r in repos_mod.router.routes
+              if getattr(r, "operation_id", "") == "repos_create"]
+    assert len(routes) == 1
+    assert routes[0].endpoint is repos_mod.create_new_repo
+
+
+def test_s18_global_swap_fallback_persists_random_webhook_secret(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    import src.domains.mgmt.user.db as db
+    import src.domains.mgmt.vcs as vcs_mod
+    from src.domains.insight import public as insight_public
+
+    captured = []
+    monkeypatch.setattr(insight_public, "repo_bot_credential_pairs",
+                        lambda: [("gitee:acme/web", "ENC_OLD")])
+    monkeypatch.setattr(insight_public, "upsert_repo_credentials",
+                        lambda rk, creds, ts: captured.extend(creds))
+    cursor = MagicMock()
+    cursor.fetchall.return_value = [("gitee:acme/web", "old_bot")]
+
+    class _Db:
+        def cursor(self):
+            return cursor
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr("src.kernel.session_manager.db", _Db())
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", nullcontext())
+    monkeypatch.setattr("src.kernel.domain_read.runtime_lib", lambda *a, **kw: None)
+
+    prov = MagicMock()
+    prov.verify_token.return_value = {"login": "new_bot"}
+    prov.setup_webhook.return_value = 456
+    monkeypatch.setattr(vcs_mod, "create_provider", lambda p: prov)
+    monkeypatch.setattr(db, "get_webhook_url", lambda: "https://example.com/webhook/gitee")
+    monkeypatch.setattr(db, "_get_managed_webhook_id", lambda rk: 0)
+    monkeypatch.setattr(db, "_rebuild_webhook_url_for_provider", lambda u, p: u)
+    monkeypatch.setattr(db, "_decrypt_repo_secret",
+                        lambda raw: "old_tok" if raw == "ENC_OLD" else raw)
+    monkeypatch.setattr(db, "_encrypt_repo_secret", lambda v: v)
+    monkeypatch.setattr(db, "_encode_webhook_secret", lambda v: v)
+    monkeypatch.setattr(cfg_store, "_swap_webhook_secret",
+                        lambda p, t: (False, "WEBHOOK-SECRET"))
+
+    cfg_store.global_bot_token_swap("gitee", "old_tok", "new_tok")
+
+    creds = dict(captured)
+    assert creds.get("bot") == "new_tok"
+    assert creds.get("webhook") == "WEBHOOK-SECRET"
+    assert creds["webhook"] != "new_tok", "换发兜底路径不得把访问 token 当 webhook 凭据"
+
+
+def test_s19_host_repo_path_b_permission_uses_owner_classifier(monkeypatch):
+    """行为级：路径 B 建 hook 403 → host_repo 返回 403 且文案指向「本人 hooks 权限」。"""
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.vcs import GiteeProvider
+    import src.domains.mgmt.user.db as db
+    import src.domains.mgmt.auth.credential_resolver as cred_mod
+    import src.domains.mgmt.user.repo_manager as rm2
+
+    class _Body:
+        full_name = "owner/repo"
+
+    user = {"id": 1, "username": "tester", "auth_type": "session_token"}
+
+    class _Cred:
+        ok = True
+        token = "user_tok"
+        source = "global"
+        degraded = ()
+
+    monkeypatch.setattr(cred_mod, "resolve_credential_detailed", lambda rk, probe=True: _Cred())
+    monkeypatch.setattr(repos_mod._host_identity, "resolve_owner_token", lambda *a, **kw: "user_tok")
+    monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "user_tok")
+    monkeypatch.setattr(repos_mod, "with_oauth_token", lambda u, p, fn, *a, **k: fn("user_tok"))
+    monkeypatch.setattr(repos_mod, "resolve_use_path_b", lambda *a, **kw: True)
+    monkeypatch.setattr(GiteeProvider, "get_user_login", lambda self, tok: "owner")
+    monkeypatch.setattr(db, "get_webhook_url", lambda: "http://wh/webhook/gitee")
+    monkeypatch.setattr(db, "get_global_bot_token_for", lambda p: "")
+    monkeypatch.setattr(rm, "resolve_bot_username", lambda p: "hwc-dev-bot")
+
+    def _forbidden(*a, **kw):
+        raise RuntimeError("POST /repos/owner/repo/hooks failed (403)")
+
+    fam = dict(rm2._WEBHOOK_FUNC_FAMILIES)
+    fam["gitee_v5"] = (
+        lambda token, owner, repo, url, api_base="": 0,      # find
+        _forbidden,                                            # setup
+        lambda token, owner, repo, hook_id, api_base="": None, # remove
+    )
+    monkeypatch.setattr(rm2, "_WEBHOOK_FUNC_FAMILIES", fam)
+    monkeypatch.setattr(rm, "_req", lambda method, url, token="", body=None:
+                        {"login": "owner"} if url.endswith("/user")
+                        else {"access_level": 40, "permission": "admin"})
+    monkeypatch.setattr(db, "set_host_status", lambda *a, **kw: None)
+    monkeypatch.setattr(db, "upsert_host_status", lambda *a, **kw: None)
+    monkeypatch.setattr(db, "add_managed_repo", lambda *a, **kw: True)
+    monkeypatch.setattr(db, "get_managed_repo_owner_row", lambda rk: None)
+    monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
+    monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
+    monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
+    monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
+
+    with pytest.raises(HTTPException) as ei:
+        repos_mod.host_repo(_Body(), user, provider="gitee")
+    assert ei.value.status_code == 403
+    detail = ei.value.detail
+    body = str(detail)
+    assert "hooks" in body and ("本人" in body or "hook" in body)
+
+
+def test_s20_path_a_stored_secret_is_reused_without_rebuild():
+    removed = []
+    cfg = {"remove_webhook": lambda *a: removed.append(a[-1])}
+    out = rm.resolve_webhook_reuse(
+        cfg, "gitee:acme/web", 9, False,
+        stored_secret="RANDOM-SECRET", remove_args=("tok", "acme", "web"))
+    assert out["action"] == rm.WEBHOOK_REUSE_REUSE
+    assert out["secret"] == "RANDOM-SECRET" and out["hook_id"] == 9
+    assert removed == []

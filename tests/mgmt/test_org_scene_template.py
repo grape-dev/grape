@@ -881,3 +881,62 @@ def test_set_org_scene_work_branch_is_idempotent():
             (ORG_SCENE_ID, ORG_REPO_KEY),
         ).fetchone()
     assert row and json.loads(row[0])["work_branch"] == "grape-org"
+
+
+def test_missing_org_template_node_is_filled_and_skip_variant_untouched():
+    """Issue #7401：3 节点存量组织场景补到标准 4 节点；2 节点（含无 skip）不动。"""
+    from src.api.pipeline_config import ORG_SCENE_NODES
+    from src.domains.mgmt import public as mgmt_public
+
+    _seed_managed_repo(ORG_REPO_KEY)
+    short_scene = "custom-org-short-7401"
+    simplified_scene = "custom-org-simplified-7401"
+    plain_two_scene = "custom-org-two-plain-7401"
+    short_nodes = [dict(n) for n in ORG_SCENE_NODES[1:]]      # 缺 org_vod
+    simplified_nodes = [dict(n) for n in ORG_SCENE_NODES[2:]]
+    for n in simplified_nodes:
+        n["skip"] = ["org_intake"]
+    plain_two_nodes = [dict(n) for n in ORG_SCENE_NODES[1:3]]  # 2 节点标准 id、无 skip
+    for n in plain_two_nodes:
+        n["skip"] = []
+    with db_lock:
+        c = db.cursor()
+        for sid, nodes in ((short_scene, short_nodes),
+                           (simplified_scene, simplified_nodes),
+                           (plain_two_scene, plain_two_nodes)):
+            c.execute(
+                "INSERT INTO devops_pipeline_scene "
+                "(scene_id, name, repo_key, nodes_json, is_active, scene_type) "
+                "VALUES (?,?,?,?,1,'org')",
+                (sid, sid, ORG_REPO_KEY, json.dumps(nodes, ensure_ascii=False)))
+        db.commit()
+    try:
+        changes = mgmt_public.fill_org_scene_template_nodes()
+        assert any(c["scene_id"] == short_scene and c["added"] == ["org_vod"]
+                   for c in changes)
+        assert not any(c["scene_id"] == plain_two_scene for c in changes), \
+            "2 节点标准子集不属于 3→4 补齐范围"
+        with db_lock:
+            c = db.cursor()
+            filled = json.loads(c.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+                (short_scene,)).fetchone()[0])
+            untouched = json.loads(c.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+                (simplified_scene,)).fetchone()[0])
+            plain_two = json.loads(c.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+                (plain_two_scene,)).fetchone()[0])
+        assert [n["id"] for n in filled] == [
+            "org_vod", "org_intake", "org_dispatch", "org_aggregate"]
+        assert [n["id"] for n in untouched] == ["org_dispatch", "org_aggregate"]
+        assert [n["id"] for n in plain_two] == ["org_intake", "org_dispatch"], \
+            "2 节点无 skip 场景不得被补到 4 节点"
+        assert mgmt_public.fill_org_scene_template_nodes() == []
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM devops_pipeline_scene WHERE scene_id IN (?,?,?)",
+                (short_scene, simplified_scene, plain_two_scene))
+            db.commit()

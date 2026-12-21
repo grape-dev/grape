@@ -737,13 +737,21 @@
             :placeholder="t('users.create_nickname')"
           />
         </template>
-        <input
-          v-else-if="userModal.mode === 'reset'"
-          v-model="um.password"
-          class="ipt mbox-ipt"
-          type="password"
-          :placeholder="t('users.reset_new_password')"
-        />
+        <template v-else-if="userModal.mode === 'reset'">
+          <input
+            v-model="um.password"
+            class="ipt mbox-ipt"
+            type="password"
+            :placeholder="t('users.reset_new_password')"
+          />
+          <input
+            v-model="um.adminPassword"
+            class="ipt mbox-ipt"
+            type="password"
+            autocomplete="current-password"
+            :placeholder="t('users.admin_password_confirm')"
+          />
+        </template>
         <template v-else>
           <input v-model="um.email" class="ipt mbox-ipt" :placeholder="t('users.edit_email')" />
           <input
@@ -832,7 +840,14 @@ const lwProviders = ref([])
 // Issue #4224：forced=服务端受限态（初始/默认口令未改密），弹窗不可跳过
 const pwdModal = reactive({ open: false, forced: false, old: '', new_: '', confirm: '' })
 const userModal = reactive({ open: false, mode: 'create', user: null })
-const um = reactive({ username: '', email: '', password: '', nickname: '' })
+const um = reactive({ username: '', email: '', password: '', adminPassword: '', nickname: '' })
+// 关闭弹窗（成功/取消/点遮罩）都清空管理员确认密码，避免残留在内存里
+watch(
+  () => userModal.open,
+  (open) => {
+    if (!open) um.adminPassword = ''
+  },
+)
 const userModalTitle = computed(() =>
   userModal.mode === 'create'
     ? t('users.create_user')
@@ -1423,9 +1438,17 @@ function submitUserModal() {
       toast(t('users.password_required'), false)
       return
     }
-    api('/users/' + userModal.user.id + '/reset-password', { method: 'POST', body: { password } })
+    if (!um.adminPassword.trim()) {
+      toast(t('users.admin_password_required'), false)
+      return
+    }
+    api('/users/' + userModal.user.id + '/reset-password', {
+      method: 'POST',
+      body: { password, admin_password: um.adminPassword },
+    })
       .then(() => {
         toast(t('users.password_reset'), true)
+        um.adminPassword = ''
         userModal.open = false
       })
       .catch((e) => {

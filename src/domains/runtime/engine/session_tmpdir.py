@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -22,6 +23,8 @@ ENV_FALLBACK = "GRAPE_SESSION_TMPDIR_FALLBACK"
 ENV_SCOPE = "GRAPE_SESSION_TMPDIR_SCOPE"
 ENV_ORIGINAL = "GRAPE_TASK_TMPDIR_ORIGINAL"
 ENV_WORKSPACE = "GRAPE_SESSION_TMPDIR_WORKSPACE"
+# 任务所用引擎名：由 executor/agent 在启动前写入，切换/初始化事件据此归属构建。
+ENV_ENGINE = "GRAPE_ENGINE_NAME"
 STAGING_DIR_NAME = "opencode"
 WORKSPACE_TMP_DIR_NAME = ".tmp"
 _MARKER_NAME = ".grape-session-tmpdir"
@@ -33,6 +36,16 @@ _NONPERSIST_FLAG_NAME = ".grape-session-nonpersist"
 # 切换原因字面量：Python（日志/回退）与 shell 复校验尾段共用同一份，避免两处判定分叉。
 _REASON_CLEARED = "cleared-between-calls"
 _REASON_TMPFS = "sandbox-tmpfs"
+# Issue #7492：锚点（持久探针令牌）缺失不等于只读。先在工作区持久目录写探针证明可写，
+# 成功即按可写继续；探针写入失败才回落只读并记该原因，供 obs 按 task_id 回查。
+_REASON_ANCHOR_MISSING = "anchor-missing"
+_REASON_ANCHOR_PROBE_FAILED = "anchor-missing-probe-failed"
+# 失效原因三分类（Issue #7320）：结构事件与 obs 检索共用这一份字面量。
+FAILURE_DECLARED_RECLAIMED = "declared_reclaimed"
+FAILURE_TMPFS_NONPERSISTENT = "tmpfs_nonpersistent"
+FAILURE_FALLBACK_FAILED = "fallback_failed"
+_SHELL_GUARD_DIR_NAME = ".grape-shell-guard"
+_SHELL_NAMES = ("sh", "dash", "zsh", "ksh")
 # 切换后回写到持久目录的状态文件名（与探针同目录，供外部巡检与下一次调用判读）。
 _STATE_NAME = ".grape-session-tmpdir-state"
 _PROBE_SEEN: dict[str, str] = {}
@@ -102,17 +115,117 @@ def _declared_path(env: dict) -> str:
     return ""
 
 
+class SessionTmpdirFallbackError(RuntimeError):
+    """声明目录失效且全部回退档都不可用时，向调用方返回的显式失败。
+
+    静默返回一个已消失/不可写的路径会让下游只看到 `cannot stat`，任务在错误的
+    临时根上继续跑。异常携带决策字段，调用方可落任务错误并保留可检索事件。
+    """
+
+    def __init__(self, task_id: str, original: str, reason: str = "") -> None:
+        self.task_id = str(task_id or "")
+        self.original = str(original or "")
+        self.reason = str(reason or FAILURE_FALLBACK_FAILED)
+        detail = {
+            "event": "session tmpdir unavailable",
+            "task_id": self.task_id,
+            "task_key": _safe_name(task_id),
+            "original": self.original,
+            "reason": self.reason,
+            "class": FAILURE_FALLBACK_FAILED,
+            "component": "worker",
+        }
+        super().__init__(json.dumps(detail, ensure_ascii=False, sort_keys=True))
+
+
+def failure_class(reason: str) -> str:
+    """把内部原因归一到三分类：声明目录回收 / tmpfs 不可持久 / 回退失败。"""
+    text = str(reason or "").strip()
+    if text in (FAILURE_FALLBACK_FAILED, _REASON_ANCHOR_PROBE_FAILED):
+        return FAILURE_FALLBACK_FAILED
+    if text in (_REASON_TMPFS, "nonpersistent-previous", FAILURE_TMPFS_NONPERSISTENT):
+        return FAILURE_TMPFS_NONPERSISTENT
+    return FAILURE_DECLARED_RECLAIMED
+
+
+def _worker_version() -> str:
+    explicit = (os.environ.get("GRAPE_WORKER_VERSION") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        from src.kernel.worker_package import worker_code_version
+        return str(worker_code_version() or "")
+    except Exception:
+        return ""
+
+
+def _engine_of(env: dict) -> str:
+    return str((env or {}).get(ENV_ENGINE) or os.environ.get(ENV_ENGINE) or "").strip()
+
+
+def _emit_tmpdir_event(event: str, *, task_id: str = "", task_key: str = "",
+                       original: str = "", new: str = "", reason: str = "",
+                       scope: str = "", fallback: str = "", env: dict | None = None,
+                       level: str = "warning", extra: dict | None = None) -> None:
+    """写结构化会话临时目录事件（component=worker）。
+
+    迁移排查依赖 obs logs 按 task_id 或 `session tmpdir` 回查；字段名固定，
+    值只放路径/原因码，不放 env 内容。
+    """
+    env = env if isinstance(env, dict) else {}
+    payload = {
+        "event": "session tmpdir %s" % event,
+        "class": (failure_class(reason)
+                  if (event in ("switched", "switch failed", "unavailable")
+                      or event.startswith("fallback")
+                      or event.startswith("non-persistent")
+                      or event.startswith("anchor")
+                      or event.startswith("shell guard"))
+                  else ""),
+        "component": "worker",
+        "task_id": str(task_id or ""),
+        "task_key": str(task_key or _safe_name(task_id)),
+        "original": str(original or ""),
+        "new": str(new or ""),
+        "reason": str(reason or ""),
+        "scope": str(scope or env.get(ENV_SCOPE) or ""),
+        "fallback": str(fallback if fallback != "" else env.get(ENV_FALLBACK) or ""),
+        "engine": _engine_of(env),
+        "worker_version": _worker_version(),
+        "issue": 7320,
+    }
+    if extra:
+        payload.update({str(k): v for k, v in extra.items()})
+    line = "session tmpdir %s %s" % (event, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    writer = getattr(log, level, None) or log.warning
+    writer(line)
+
+
 def _try_prepare(path: str, *, private: bool = False) -> bool:
     if not path:
         return False
+    mode = 0o700 if private else 0o777
+    # Issue #7320：可写性判定收口到 os_adapter（存在 ≠ 可写），避免回退到
+    # 「可 stat 但写不进去」的目录后才在工具调用里暴露 ENOSPC/EACCES。
     try:
-        os.makedirs(path, mode=0o700 if private else 0o777, exist_ok=True)
+        from src.domains.runtime.engine.os_adapter import dir_writable
+        if not dir_writable(path, create=True, mode=mode):
+            return False
         if private:
             os.chmod(path, 0o700)
-        probe = os.path.join(path, f".grape-write-probe-{os.getpid()}")
-        with open(probe, "w", encoding="utf-8") as fh:
-            fh.write("ok")
-        os.remove(probe)
+    except Exception:
+        # os_adapter 不可用（极早启动/测试替身）时保持原有探测语义。
+        try:
+            os.makedirs(path, mode=mode, exist_ok=True)
+            if private:
+                os.chmod(path, 0o700)
+            probe = os.path.join(path, f".grape-write-probe-{os.getpid()}")
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            os.remove(probe)
+        except Exception:
+            return False
+    try:
         marker = os.path.join(path, _MARKER_NAME)
         if not os.path.isfile(marker):
             with open(marker, "w", encoding="utf-8") as fh:
@@ -133,12 +246,19 @@ def _apply_fallback(env: dict, key: str, path: str, scope: str, *,
     env[ENV_SCOPE] = scope
     _CREATED[key] = path
     if scope != "declared":
-        # Issue #6872 A3：切换必须产结构化告警（task_id + 原路径 + 新路径 + 原因），
-        # 不让下游 `cannot stat` 成为第一现场。
-        log.warning(
-            "session tmpdir switched: task_id=%s original=%s new=%s scope=%s reason=%s "
-            "(issue #6872)", task_id or key, env.get(ENV_ORIGINAL) or "", path, scope,
-            reason or "unclassified")
+        # Issue #6872 A3 / #7320：切换必须产结构化告警（task_id + 原路径 + 新路径 +
+        # 原因三分类），不让下游 `cannot stat` 成为第一现场。
+        _emit_tmpdir_event(
+            "switched", task_id=task_id or key, task_key=key,
+            original=env.get(ENV_ORIGINAL) or "", new=path,
+            reason=reason or "unclassified", scope=scope,
+            fallback=env.get(ENV_FALLBACK) or "", env=env)
+    else:
+        # Issue #7320 A5：初始化事件与切换同字段口径，可按 task_id 反查构建。
+        _emit_tmpdir_event(
+            "ready", task_id=task_id or key, task_key=key, new=path,
+            reason="declared", scope=scope, fallback=env.get(ENV_FALLBACK) or "",
+            env=env, level="info")
     return env
 
 
@@ -231,6 +351,44 @@ def _ensure_expect_dir(ws_tmp: str, key: str = "") -> str:
     return ""
 
 
+def _probe_workspace_anchor(env: dict, key: str, declared: str, ws_tmp: str, *,
+                            task_id: str = "", trigger: str = "") -> str:
+    """锚点缺失时先在工作区持久目录写探针，成功返回可写目录，失败留结构化原因。
+
+    锚点（期望令牌/探针文件）缺失只说明本任务没读到令牌，不能据此认定会话只读：
+    目录可能只是被回收后重建、或在换挂载。持久目录写入探针成功即可继续按可写会话
+    执行；只有写入失败才回落只读，并写 ``anchor-missing-probe-failed`` 事件供检索。
+    """
+    label = task_id or key
+    if not ws_tmp or not _try_prepare(ws_tmp, private=True):
+        _emit_tmpdir_event(
+            "anchor missing", task_id=label, task_key=key, original=declared,
+            new=ws_tmp, env=env, reason=_REASON_ANCHOR_PROBE_FAILED,
+            extra={"detail": "workspace dir not writable for anchor probe",
+                   "trigger": trigger or "unknown", "readonly": True})
+        return ""
+    token = _new_probe_token()
+    if not _try_write_persist_probe(ws_tmp, token) or not _write_expect(ws_tmp, token):
+        _emit_tmpdir_event(
+            "anchor missing", task_id=label, task_key=key, original=declared,
+            new=ws_tmp, env=env, reason=_REASON_ANCHOR_PROBE_FAILED,
+            extra={"detail": "workspace anchor probe write failed",
+                   "trigger": trigger or "unknown", "readonly": True})
+        return ""
+    _WORKSPACE_CREATED.add(os.path.realpath(ws_tmp))
+    _EXPECT_DIRS[key] = ws_tmp
+    # 回写声明目录：它若仍可写就用同一令牌恢复锚点，下一轮准备无需再切；已被回收则
+    # 本次继续落在持久目录，探针与期望令牌已建立。
+    if declared:
+        _try_write_persist_probe(declared, token)
+    _emit_tmpdir_event(
+        "anchor recovered", task_id=label, task_key=key, original=declared,
+        new=ws_tmp, env=env, reason=_REASON_ANCHOR_MISSING,
+        extra={"detail": "workspace anchor probe writable, session stays writable",
+               "trigger": trigger or "unknown", "readonly": False})
+    return ws_tmp
+
+
 def _sandbox_tmpfs_nonpersistent(path: str) -> bool:
     if not path:
         return False
@@ -288,42 +446,79 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
     elif prior_nonpersist:
         fallback_reason = "nonpersistent-previous"
 
-    if not declared:
-        log.warning(
-            "session tmpdir missing: TASK_TMPDIR/SESSION_DIR not injected, "
-            "falling back to worker-local session dir (task=%s, issue #2225)", task_id)
-    elif fallback_reason == "cleared-between-prepares":
-        log.warning(
-            "session tmpdir non-persistent: declared %s was cleared between prepares, "
-            "falling back to workspace .tmp (task=%s, issue #6285)", declared, task_id)
-    elif fallback_reason == _REASON_TMPFS:
-        log.warning(
-            "session tmpdir non-persistent: declared %s lives on sandbox tmpfs (/tmp), "
-            "falling back to workspace .tmp (task=%s, issue #6285)", declared, task_id)
-    elif fallback_reason == "nonpersistent-previous":
-        log.warning(
-            "session tmpdir non-persistent: workspace fallback already marked for this task, "
-            "keep workspace .tmp instead of declared %s (task=%s, issue #6285)",
-            declared, task_id)
-    else:
-        log.warning(
-            "session tmpdir fallback: declared %s unusable, falling back to "
-            "workspace .tmp / worker-local session dir (task=%s, issue #6017)",
-            declared, task_id)
+    if fallback_reason == "cleared-between-prepares":
+        # Issue #7492：锚点缺失先在工作区持久目录写探针——写成功即按可写会话继续；
+        # 只有写探针失败才进入回退链的不可用分支，并已留下 anchor-missing-probe-failed。
+        recovered = _probe_workspace_anchor(
+            env, key, declared, ws_tmp, task_id=task_id, trigger="ensure")
+        if recovered:
+            env[ENV_ORIGINAL] = declared
+            return _apply_fallback(env, key, recovered, "workspace",
+                                   task_id=task_id, reason=_REASON_ANCHOR_MISSING)
 
+    if not declared:
+        _emit_tmpdir_event(
+            "missing", task_id=task_id, task_key=key, env=env,
+            reason="not-injected", extra={"detail": "TASK_TMPDIR/SESSION_DIR not injected"})
+    elif fallback_reason == "cleared-between-prepares":
+        _emit_tmpdir_event(
+            "non-persistent", task_id=task_id, task_key=key, original=declared,
+            env=env, reason="cleared-between-prepares",
+            extra={"detail": "declared dir was cleared between prepares"})
+    elif fallback_reason == _REASON_TMPFS:
+        _emit_tmpdir_event(
+            "non-persistent", task_id=task_id, task_key=key, original=declared,
+            env=env, reason=_REASON_TMPFS,
+            extra={"detail": "declared dir lives on sandbox tmpfs (/tmp)"})
+    elif fallback_reason == "nonpersistent-previous":
+        _emit_tmpdir_event(
+            "non-persistent", task_id=task_id, task_key=key, original=declared,
+            env=env, reason="nonpersistent-previous",
+            extra={"detail": "workspace fallback already marked for this task"})
+    else:
+        _emit_tmpdir_event(
+            "fallback", task_id=task_id, task_key=key, original=declared,
+            env=env, reason=fallback_reason or "unusable",
+            extra={"detail": "declared dir unusable; trying workspace .tmp then worker-local"})
+
+    # Issue #6017 / #6285 / #7320：声明目录不可用时的回退链。
+    return _resolve_fallback(
+        env, task_id, key, declared, workspace=workspace or "", root=root,
+        fallback_reason=fallback_reason,
+        mark_nonpersist=fallback_reason in ("cleared-between-prepares", _REASON_TMPFS))
+
+
+def _resolve_fallback(env: dict, task_id: str, key: str, declared: str, *,
+                      workspace: str = "", root: str | None = None,
+                      fallback_reason: str = "", mark_nonpersist: bool = False) -> dict:
+    """声明目录不可用时逐档回退：工作区 `.tmp` → worker 本地 → mktemp。
+
+    每档先 `dir_writable` 探针（存在 ≠ 可写），失败结构化记 fallback failed。工作区档
+    随 worktree 持久，是同任务多次调用共享同一路径的首选；全部档不可用时抛
+    SessionTmpdirFallbackError，绝不把死路径交给下游。
+    """
     # 第二档（Issue #6017）：平台变量已注入但不可写（典型：只读卷）→ 回退到任务
     # 工作区 `.tmp`。它随 worktree 持久，保证同任务多次 bash 调用共享同一路径。
     # Issue #6285：可写但跨块被清空 / 沙箱 tmpfs 同样回退到此，并留持久标记。
     if declared and workspace:
+        ws_tmp = workspace_session_tmpdir(workspace, key)
         if _try_prepare(ws_tmp, private=True):
             _WORKSPACE_CREATED.add(os.path.realpath(ws_tmp))
-            if fallback_reason in ("cleared-between-prepares", _REASON_TMPFS):
+            if mark_nonpersist:
                 _mark_workspace_nonpersist(ws_tmp, declared)
             env[ENV_ORIGINAL] = declared
-            log.warning("session tmpdir fallback to workspace dir: %s (task=%s, issue #6017)",
-                        ws_tmp, task_id)
+            _emit_tmpdir_event(
+                "fallback to workspace dir", task_id=task_id, task_key=key,
+                original=declared, new=ws_tmp, env=env,
+                reason=fallback_reason or "workspace")
             return _apply_fallback(env, key, ws_tmp, "workspace", task_id=task_id,
                                    reason=fallback_reason or "workspace")
+        # Issue #7320：工作区 `.tmp/<task-key>` 不可建/不可写时不得静默跳到下一档，
+        # 结构化记 fallback_failed（含原路径与失败原因），便于按 task_id 回查。
+        _emit_tmpdir_event(
+            "fallback failed", task_id=task_id, task_key=key, original=declared,
+            new=ws_tmp, env=env, reason=FAILURE_FALLBACK_FAILED,
+            extra={"detail": "workspace .tmp not creatable/writable"})
 
     # 第三档：worker 本地确定性会话目录 `{临时目录}/opencode/{task_id}`——会话唯一
     # （不与固定名平铺文件共享），可被 sweeper 覆盖、也可按 task key 清理。
@@ -331,8 +526,10 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
     if _try_prepare(local):
         if declared:
             env[ENV_ORIGINAL] = declared
-        log.warning("session tmpdir fallback to worker-local dir: %s (task=%s, issue #2225)",
-                    local, task_id)
+        _emit_tmpdir_event(
+            "fallback to worker-local dir", task_id=task_id, task_key=key,
+            original=declared, new=local, env=env,
+            reason=fallback_reason or "unusable")
         return _apply_fallback(env, key, local, "worker-local", task_id=task_id,
                                reason=fallback_reason or "unusable")
 
@@ -340,16 +537,25 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
     try:
         fallback = tempfile.mkdtemp(prefix=f"opencode-{key}-")
     except Exception as e:
-        log.error("session tmpdir mktemp failed (task=%s): %s", task_id, e)
-        return env
+        _emit_tmpdir_event(
+            "unavailable", task_id=task_id, task_key=key, original=declared,
+            env=env, reason=FAILURE_FALLBACK_FAILED, level="error",
+            extra={"detail": "mktemp failed: %s" % e})
+        raise SessionTmpdirFallbackError(task_id, declared, FAILURE_FALLBACK_FAILED) from e
     if _try_prepare(fallback):
         if declared:
             env[ENV_ORIGINAL] = declared
-        log.warning("session tmpdir fallback to mktemp: %s (task=%s, issue #2225)",
-                    fallback, task_id)
+        _emit_tmpdir_event(
+            "fallback to mktemp", task_id=task_id, task_key=key,
+            original=declared, new=fallback, env=env,
+            reason=fallback_reason or "unusable")
         return _apply_fallback(env, key, fallback, "mktemp", task_id=task_id,
                                reason=fallback_reason or "unusable")
-    return env
+    _emit_tmpdir_event(
+        "unavailable", task_id=task_id, task_key=key, original=declared,
+        new=fallback, env=env, reason=FAILURE_FALLBACK_FAILED, level="error",
+        extra={"detail": "mktemp dir not writable"})
+    raise SessionTmpdirFallbackError(task_id, declared, FAILURE_FALLBACK_FAILED)
 
 
 def verify_session_tmpdir(env: dict, *, root: str | None = None,
@@ -365,19 +571,36 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
     expect_dir = workspace_session_tmpdir(ws, key)
     expected = _read_expect(expect_dir)
     if not expected:
+        # Issue #7492：锚点（期望令牌）缺失不等于只读。先在工作区持久目录写探针，
+        # 写入成功即恢复锚点并按可写会话继续；写入失败已记 anchor-missing-probe-failed。
+        recovered = _probe_workspace_anchor(
+            env, key, path, expect_dir, task_id=key, trigger="pre-exec-verify")
+        if recovered and _read_persist_probe(path) != _read_expect(expect_dir):
+            # 声明目录的锚点没能恢复（已回收/不可写）→ 本次改用持久目录。
+            env[ENV_ORIGINAL] = path
+            return _apply_fallback(env, key, recovered, "workspace",
+                                   task_id=key, reason=_REASON_ANCHOR_MISSING)
         return env
     if _read_persist_probe(path) == expected:
         return env
-    fallback = _ensure_expect_dir(expect_dir, key)
-    if not fallback:
-        return env
-    _mark_workspace_nonpersist(fallback, path)
-    env[ENV_ORIGINAL] = path
-    log.warning(
-        "session tmpdir non-persistent (pre-exec verify): declared %s cleared, "
-        "switch to workspace %s (task=%s, issue #6285)", path, fallback, key)
-    return _apply_fallback(env, key, fallback, "workspace", task_id=key,
-                           reason=_REASON_CLEARED)
+    if _ensure_expect_dir(expect_dir, key):
+        _mark_workspace_nonpersist(expect_dir, path)
+        env[ENV_ORIGINAL] = path
+        _emit_tmpdir_event(
+            "non-persistent (pre-exec verify)", task_id=key, task_key=key,
+            original=path, new=expect_dir, env=env, reason=_REASON_CLEARED,
+            extra={"detail": "declared dir cleared before execution"})
+        return _apply_fallback(env, key, expect_dir, "workspace", task_id=key,
+                               reason=_REASON_CLEARED)
+    # Issue #7320：预执行校验已确认声明目录消失。回退链与 ensure 同口径逐档尝试，
+    # 全部不可用时抛 SessionTmpdirFallbackError——不能把死路径静默交给下游工具调用。
+    _emit_tmpdir_event(
+        "non-persistent (pre-exec verify)", task_id=key, task_key=key,
+        original=path, new=expect_dir, env=env, reason=_REASON_CLEARED,
+        extra={"detail": "declared dir cleared before execution"})
+    return _resolve_fallback(
+        env, key, key, path, workspace=ws, root=root,
+        fallback_reason=_REASON_CLEARED, mark_nonpersist=True)
 
 
 def session_tmpdir_fact_items(env: dict) -> dict:
@@ -427,17 +650,39 @@ def render_session_tmpdir_guard(env: dict) -> str:
     scope = str(env.get(ENV_SCOPE) or "declared")
     probe_file = os.path.join(declared, _PERSIST_PROBE_NAME)
     state_file = os.path.join(fallback, _STATE_NAME)
+    # Issue #7492：锚点缺失时先在工作区持久目录写探针；令牌缺失则先在本次渲染定一个，
+    # 探针与期望令牌写入成功即按可写会话继续，写入失败才记只读原因。
+    token = expect or _new_probe_token()
+    fallback_probe = os.path.join(fallback, _PERSIST_PROBE_NAME)
+    fallback_expect = os.path.join(fallback, _PERSIST_EXPECT_NAME)
     q = shlex.quote
+    engine = _engine_of(env)
+    worker_version = _worker_version()
+    anchor_missing_event = (
+        "        printf '{\"event\":\"session tmpdir anchor missing\",\"class\":\""
+        + FAILURE_FALLBACK_FAILED + "\",\"component\":\"worker\",\"task_id\":\"%s\","
+        "\"task_key\":\"%s\",\"original\":\"%s\",\"new\":\"%s\",\"reason\":\""
+        + _REASON_ANCHOR_PROBE_FAILED + "\",\"scope\":\"declared\",\"fallback\":\"1\","
+        "\"readonly\":true,\"engine\":\"%s\",\"worker_version\":\"%s\","
+        "\"detail\":\"workspace anchor probe write failed\",\"issue\":7492}\\n' "
+        '"$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
+        '"$__grape_fallback" "$__grape_engine" "$__grape_worker_version" >&2'
+    )
     # 每一行都以 if/fi 收口（不用 `[ ] && cmd`），避免复校验段在 `set -e` 的 shell 里
     # 因条件为假返回非零而中断本次工具调用。
     lines = [
-        "# Issue #6872: re-verify session tmpdir before every shell tool call (sourced via BASH_ENV).",
+        "# Issue #6872 / #7320: re-verify session tmpdir before every shell tool call.",
         "__grape_task_id=%s" % q(key),
         "__grape_declared=%s" % q(declared),
         "__grape_fallback=%s" % q(fallback),
         "__grape_expect=%s" % q(expect),
         "__grape_scope=%s" % q(scope),
         "__grape_probe_file=%s" % q(probe_file),
+        "__grape_fb_probe=%s" % q(fallback_probe),
+        "__grape_fb_expect=%s" % q(fallback_expect),
+        "__grape_token=%s" % q(token),
+        "__grape_engine=%s" % q(engine),
+        "__grape_worker_version=%s" % q(worker_version),
         'if [ "$__grape_scope" = "workspace" ]; then',
         '  if [ ! -d "$__grape_fallback" ]; then mkdir -p -m 700 "$__grape_fallback" 2>/dev/null || true; fi',
         "else",
@@ -447,11 +692,24 @@ def render_session_tmpdir_guard(env: dict) -> str:
         '  if [ "$__grape_probe" != "$__grape_expect" ] || [ "$__grape_expect" = "" ] '
         '|| [ "$__grape_fstype" = "tmpfs" ]; then',
         '    __grape_reason=%s' % q(_REASON_CLEARED),
-        '    if [ "$__grape_fstype" = "tmpfs" ]; then __grape_reason=%s; fi' % q(_REASON_TMPFS),
+        '    __grape_class=%s' % q(FAILURE_DECLARED_RECLAIMED),
+        '    if [ "$__grape_fstype" = "tmpfs" ]; then '
+        '__grape_reason=%s; __grape_class=%s; fi'
+        % (q(_REASON_TMPFS), q(FAILURE_TMPFS_NONPERSISTENT)),
         '    if mkdir -p -m 700 "$__grape_fallback" 2>/dev/null; then',
-        "      printf '{\"event\":\"session tmpdir switched\",\"task_id\":\"%s\","
-        "\"original\":\"%s\",\"new\":\"%s\",\"reason\":\"%s\"}\\n' "
-        '"$__grape_task_id" "$__grape_declared" "$__grape_fallback" "$__grape_reason" >&2',
+        '      __grape_anchor_ok=0',
+        "      if printf '%s' \"$__grape_token\" > \"$__grape_fb_probe\" 2>/dev/null; then",
+        "        if printf '%s' \"$__grape_token\" > \"$__grape_fb_expect\" 2>/dev/null; "
+        'then __grape_anchor_ok=1; fi',
+        '      fi',
+        '      if [ "$__grape_anchor_ok" = "1" ]; then',
+        "      printf '{\"event\":\"session tmpdir switched\",\"class\":\"%s\","
+        "\"component\":\"worker\",\"task_id\":\"%s\",\"task_key\":\"%s\","
+        "\"original\":\"%s\",\"new\":\"%s\",\"reason\":\"%s\","
+        "\"scope\":\"workspace\",\"fallback\":\"1\",\"engine\":\"%s\","
+        "\"worker_version\":\"%s\",\"issue\":7320}\\n' "
+        '"$__grape_class" "$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
+        '"$__grape_fallback" "$__grape_reason" "$__grape_engine" "$__grape_worker_version" >&2',
         '      export TASK_TMPDIR="$__grape_fallback" SESSION_DIR="$__grape_fallback" '
         'GRAPE_TASK_TMPDIR_ORIGINAL="$__grape_declared" GRAPE_SESSION_TMPDIR_SCOPE=workspace '
         "GRAPE_SESSION_TMPDIR_FALLBACK=1",
@@ -459,17 +717,105 @@ def render_session_tmpdir_guard(env: dict) -> str:
         "GRAPE_SESSION_TMPDIR_FALLBACK=1\\nGRAPE_TASK_TMPDIR_ORIGINAL=%s\\n' "
         '"$__grape_fallback" "$__grape_fallback" "$__grape_declared" '
         "> " + q(state_file) + " 2>/dev/null || true",
+        "      else",
+        anchor_missing_event,
+        "      fi",
         "    else",
-        "      printf '{\"event\":\"session tmpdir switch failed\",\"task_id\":\"%s\","
-        "\"original\":\"%s\",\"new\":\"%s\",\"reason\":\"%s\",\"detail\":\"fallback dir not creatable\"}\\n' "
-        '"$__grape_task_id" "$__grape_declared" "$__grape_fallback" "$__grape_reason" >&2',
+        "      printf '{\"event\":\"session tmpdir switch failed\",\"class\":\"%s\","
+        "\"component\":\"worker\",\"task_id\":\"%s\",\"task_key\":\"%s\","
+        "\"original\":\"%s\",\"new\":\"%s\",\"reason\":\"%s\","
+        "\"engine\":\"%s\",\"worker_version\":\"%s\","
+        "\"detail\":\"fallback dir not creatable\",\"issue\":7320}\\n' "
+        '"$__grape_class" "$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
+        '"$__grape_fallback" "$__grape_reason" "$__grape_engine" "$__grape_worker_version" >&2',
         "    fi",
         "  fi",
         "fi",
         "unset __grape_task_id __grape_declared __grape_fallback __grape_expect "
-        "__grape_scope __grape_probe __grape_probe_file __grape_fstype __grape_reason 2>/dev/null || true",
+        "__grape_scope __grape_probe __grape_probe_file __grape_fstype __grape_reason "
+        "__grape_engine __grape_worker_version __grape_class __grape_fb_probe "
+        "__grape_fb_expect __grape_token __grape_anchor_ok 2>/dev/null || true",
     ]
     return "\n".join(lines) + "\n"
+
+
+def shell_guard_dir(env: dict, *, root: str | None = None,
+                    workspace: str | None = None) -> str:
+    """shell 复校验垫片所在目录：优先工作区 `.tmp`（跨块持久），否则 worker 暂存根。"""
+    key = str((env or {}).get(ENV_SESSION_KEY) or "").strip()
+    ws = str(workspace or (env or {}).get(ENV_WORKSPACE) or "").strip()
+    if not key:
+        return ""
+    base = workspace_session_tmpdir(ws, key) if ws else platform_tmpdir(
+        key, root=_worker_temp_root(root))
+    return os.path.join(base, _SHELL_GUARD_DIR_NAME)
+
+
+def install_shell_guards(env: dict, *, root: str | None = None,
+                         workspace: str | None = None) -> str:
+    """Issue #7320：让非 bash 解释器（sh/dash/zsh/ksh）也在每次调用前复校验。
+
+    BASH_ENV 只覆盖 bash 非交互启动；工具层用 `sh -c`/`dash` 时声明目录消失不会触发
+    切换。这里在任务持久目录下生成同名 shell 垫片并置于 PATH 首位：垫片先 source
+    任务环境文件（含复校验尾段）再 exec 真实解释器，复校验与 shell 初始化解耦。
+    返回垫片目录（未安装时为空串）；安装失败不阻断执行，由调用方留痕。
+    """
+    if os.name == "nt":
+        return ""
+    env = env if isinstance(env, dict) else {}
+    guard = str(env.get("GRAPE_TASK_ENV_FILE") or "").strip()
+    if not guard or not os.path.isfile(guard):
+        return ""
+    target = shell_guard_dir(env, root=root, workspace=workspace)
+    if not target:
+        return ""
+    q = shlex.quote
+    try:
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        os.chmod(target, 0o700)
+    except Exception as exc:
+        _emit_tmpdir_event(
+            "shell guard install failed", task_id=str(env.get(ENV_SESSION_KEY) or ""),
+            env=env, reason=FAILURE_FALLBACK_FAILED, new=target,
+            extra={"detail": str(exc)})
+        return ""
+    real_dir = os.path.realpath(target)
+    # 垫片落在工作区 `.tmp` 下；登记除外规则，避免 agent 的 `git status` 把它当未跟踪
+    # 产物（用户仓不一定自带 `.tmp/` 忽略项）。
+    ws = str(workspace or (env or {}).get(ENV_WORKSPACE) or "").strip()
+    if ws:
+        try:
+            from src.domains.runtime.engine.task_env_file import register_git_exclude
+            register_git_exclude(ws, ["%s/" % WORKSPACE_TMP_DIR_NAME])
+        except Exception as exc:
+            log.debug("session tmpdir: workspace .tmp exclude skipped: %s", exc)
+    for name in _SHELL_NAMES:
+        real = shutil.which(name)
+        if not real:
+            continue
+        real = os.path.realpath(real)
+        if os.path.dirname(real) == real_dir:
+            continue
+        script = (
+            "#!/bin/sh\n"
+            "# Issue #7320: shell-independent session tmpdir re-verify before each tool call.\n"
+            "if [ -r %s ]; then . %s || true; fi\n"
+            "exec %s \"$@\"\n" % (q(guard), q(guard), q(real))
+        )
+        try:
+            path = os.path.join(target, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(script)
+            os.chmod(path, 0o755)
+        except Exception as exc:
+            _emit_tmpdir_event(
+                "shell guard install failed", task_id=str(env.get(ENV_SESSION_KEY) or ""),
+                env=env, reason=FAILURE_FALLBACK_FAILED, new=target,
+                extra={"detail": "shell=%s: %s" % (name, exc)})
+    # 垫片目录在任务工作区 `.tmp` 下时登记，会话结束随回退目录一起回收。
+    _WORKSPACE_CREATED.add(real_dir)
+    env["PATH"] = target + os.pathsep + str(env.get("PATH") or "")
+    return target
 
 
 def _staging_roots(root: str | None = None) -> list[str]:
