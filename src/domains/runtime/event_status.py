@@ -11,11 +11,13 @@ from __future__ import annotations
 import re
 from src.kernel.task_states import SLOT_OCCUPYING_TASK_STATUSES
 from src.kernel.time_utils import normalize_event_time
+from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
 
 EVENT_STATUS_SOURCE = "events.status"
 TASK_STATUS_SOURCE = "agent_tasks.status"
 
-_TERMINAL_EVENT_STATUSES = frozenset({"completed", "failed", "cancelled", "superseded"})
+# superseded 可重放（不是 completed_at 强制非空集合）：展示态仍按终态处理。
+_TERMINAL_EVENT_STATUSES = frozenset({*TERMINAL_EVENT_STATUSES, "superseded"})
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "timeout_failed", "cancelled"})
 # 已占槽的活动态：这些状态的「最近更新时刻」取 started_at，queued 取 created_at。
 _SLOT_OCCUPYING_STATUSES = frozenset(SLOT_OCCUPYING_TASK_STATUSES)

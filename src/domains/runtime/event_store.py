@@ -18,6 +18,7 @@ from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
 from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
+from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES, COMPLETED_AT_FILL
 from src.domains.runtime.agents.failure_info import (
     finalize_failure_info,
     failure_info_json,
@@ -533,8 +534,7 @@ def close_inflight_events_for_handoff_on_cursor(
                  + (f": {reason[:100]}" if reason else ""))
         c.execute(
             "UPDATE events SET status='superseded', payload=?, result=?, "
-            "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-            "THEN ? ELSE completed_at END WHERE seq=?",
+            f"{COMPLETED_AT_FILL} WHERE seq=?",
             (json.dumps(_payload), _note[:200], _now, _seq))
         release_event_guard_on_cursor(c, repo_key, _issue, str(agent_type or ""), _seq)
         snapshots.append({
@@ -1536,7 +1536,7 @@ def release_event_guard(repo_key: str, issue_id: str, agent_type: str, seq: int)
 # 各起一个 runtime。这里把抢占/持有者读取/陈旧回收收敛成共用原语，供 a2a 直派、
 # 排队 drain 与巡检复用。
 _GUARD_TERMINAL_EVENT_STATUSES = frozenset(
-    {"completed", "failed", "cancelled", "timeout_failed", "skipped"})
+    {*TERMINAL_EVENT_STATUSES, "timeout_failed", "skipped"})
 _GUARD_MISSING_EVENT = "__missing__"
 # seq=0 残留守卫的 in-band 回收年龄：与 purge_stale_event_guards 的 30min TTL 同口径。
 # purge 的 keyset 从 seq>0 起扫，seq=0（已抢占但事件尚未回填即崩溃）永远不会被它清掉。
@@ -3437,7 +3437,8 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
     Issue #3433：failed 终态写结构化 failure_info（异常类型/失败阶段/报错摘要/runtime/agent）；
     调用方未提供时按 result/exit_code 自动兜底，历史裸调用同样获得可读归因。
     """
-    _TERMINAL = ("completed", "failed", "cancelled", "superseded")
+    # superseded 为可重放终态（见 REPLAYABLE_EVENT_STATUSES），不属于 completed_at 回填集合。
+    _TERMINAL = (*TERMINAL_EVENT_STATUSES, "superseded")
     _FALLBACK_REASON = "[E-FAIL-NODIAG] 事件置 failed 但未携带诊断信息（update_event_status 裸调用，见 #476）"
     from datetime import datetime, timezone as _tz
     _notify_repo = _notify_issue = _notify_agent = ""
@@ -3547,9 +3548,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     #（终态⇔completed_at 非空不变量）；已有非空值不覆盖。
                     _now = datetime.now(_tz.utc).isoformat()
                     c.execute(
-                        "UPDATE events SET status=?, "
-                        "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-                        "THEN ? ELSE completed_at END WHERE seq=?",
+                        f"UPDATE events SET status=?, {COMPLETED_AT_FILL} WHERE seq=?",
                         (status, _now, seq))
                 else:
                     c.execute("UPDATE events SET status=? WHERE seq=?", (status, seq))

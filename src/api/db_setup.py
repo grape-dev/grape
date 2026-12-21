@@ -147,6 +147,7 @@ from src.domains.runtime.schema_ddl import (
 from src.domains.mgmt import migrations_ddl as mgmt_mig
 from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
 from src.domains.runtime import migrations_ddl as runtime_mig
+from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES as _TERMINAL_EVENT_STATUSES
 from src.domains.insight import migrations_ddl as insight_mig
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
@@ -3984,48 +3985,71 @@ register_migration(
 )
 
 
-def _fn_backfill_events_terminal_completed_at(conn=None) -> None:
-    """Issue #1105：存量回填——终态（completed/failed/cancelled）且 completed_at
-    为空的 events 行，取 created_at 回填（created_at 为空则兜底当前时间），
-    恢复「终态 ⇔ completed_at 非空」不变量。
+#: 终态集合的唯一来源见 `src.domains.runtime.event_terminal`（components 同源）。
+#: 回填分批上限：单批过大时 UPDATE 会长时间持有行锁。
+_TERMINAL_BACKFILL_BATCH = 500
+#: #1105 首轮回填早于 timeout 并入终态（#1497 才补齐）。已发布迁移的集合是历史口径，
+#: 冻结为显式元组：共享集合以后新增终态时不得改写这一轮回填的范围。
+_TERMINAL_EVENT_STATUSES_1105 = ("completed", "failed", "cancelled")
 
-    幂等：只更新 completed_at 为空的行，重跑无副作用。
-    分批回填（每批 500 条，按 seq 升序推进），避免大表单条 UPDATE 长事务/锁。
-    conn 可选：测试注入独立连接；缺省用全局 db（受 db_lock 保护）。
+
+def _backfill_events_terminal_completed_at(conn=None, *, terminals,
+                                           prefer_updated_at: bool = False) -> None:
+    """终态且 completed_at 为空的事件补写 completed_at（幂等、分批、按 seq 升序）。
+
+    值口径（与 Spec 文本 `COALESCE(completed_at, updated_at)` 的显式对齐）：行选择已
+    由 WHERE `completed_at IS NULL OR completed_at=''` 排除已有值；值取
+    `COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), 当前时间)`——先取
+    `updated_at`（终态写入时被同语句刷新的最近更新时间），历史库无该列或为空时退到
+    `created_at`，两者皆空再取当前时间。Spec 决策表要求写入点用独立 `now()`；
+    回填只处理历史行，按上述回退链保证非空。
+
+    updated_at 是否存在按游标列名探测（events 老库无该列），探测口径必须与
+    后端一致，否则占位符/时间函数对不上。
+
+    conn 注入（测试、迁移执行器自持连接）时沿用调用方连接、不抢全局 db_lock：全局锁
+    保护的是模块级 db，别人的连接不在它保护范围内。事务粒度仍由本函数掌握——每批
+    UPDATE 后自行 commit，让行锁随批释放；调用方拿回的连接处于已提交状态，不需要再
+    提交一次。
+
+    异常一律抛出：register_migration 约定「抛错=不盖章」，吞掉会让版本号被盖章而
+    数据未回填，下次启动也不会重试。
     """
-    _TERMINALS = ("completed", "failed", "cancelled")
-    _BATCH = 500
-    _own = conn is None
-    if _own:
+    if conn is None:
         conn = db
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-    except Exception:
-        _is_mysql_backend = lambda: False  # noqa: E731
-    _mysql = _is_mysql_backend()
+    _mysql = _mysql_backend()
     _ph = "%s" if _mysql else "?"
     _now_fn = "NOW()" if _mysql else "datetime('now')"
-    with db_lock:
+    with (db_lock if conn is db else nullcontext()):
         c = conn.cursor()
-        _placeholders = ",".join(_ph for _ in _TERMINALS)
+        _has_updated_at = (prefer_updated_at
+                           and "updated_at" in _ddl_safety.table_columns(c, "events"))
+        _val_expr = (
+            f"COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), {_now_fn})"
+            if _has_updated_at else
+            f"COALESCE(NULLIF(created_at,''), {_now_fn})")
+        _status_ph = ",".join(_ph for _ in terminals)
         while True:
-            try:
-                c.execute(runtime_mig.events_pending_terminal_select(_placeholders, _BATCH),
-                          _TERMINALS)
-                rows = c.fetchall()
-                if not rows:
-                    break
-                seqs = [r[0] for r in rows]
-                _in = ",".join(_ph for _ in seqs)
-                c.execute(
-                    runtime_mig.events_backfill_completed_at(_in, _placeholders, _now_fn),
-                    (*seqs, *_TERMINALS))
-                conn.commit()
-                if len(seqs) < _BATCH:
-                    break
-            except Exception as e:
-                log.warning(f"backfill_events_terminal_completed_at failed: {e}")
+            c.execute(
+                runtime_mig.events_pending_terminal_select(_status_ph, _TERMINAL_BACKFILL_BATCH),
+                terminals)
+            rows = c.fetchall()
+            if not rows:
                 break
+            seqs = [r[0] for r in rows]
+            c.execute(
+                runtime_mig.events_backfill_completed_at_valued(
+                    ",".join(_ph for _ in seqs), _status_ph, _val_expr),
+                (*seqs, *terminals))
+            conn.commit()
+            if len(seqs) < _TERMINAL_BACKFILL_BATCH:
+                break
+
+
+def _fn_backfill_events_terminal_completed_at(conn=None) -> None:
+    """Issue #1105：首轮存量回填（completed/failed/cancelled，按 created_at）。"""
+    _backfill_events_terminal_completed_at(
+        conn, terminals=_TERMINAL_EVENT_STATUSES_1105)
 
 
 register_migration(
@@ -4041,60 +4065,9 @@ register_migration(
 
 
 def _fn_backfill_events_terminal_completed_at_1497(conn=None) -> None:
-    """Issue #1497：存量回填（第二轮）——终态（completed/failed/cancelled/timeout）
-    且 completed_at 为空的 events 行补写 completed_at。
-
-    口径：completed_at = COALESCE(已有非空值, updated_at, created_at, 当前时间)。
-    events 表当前无 updated_at 列（列存在时优先取，语义为「最后更新时间」兜底口径），
-    缺列时按 created_at 回填——与 #1105 第一轮迁移口径一致并记录于此。
-    幂等：只更新 completed_at 为空的行，重跑无副作用；分批（每批 500 条，按 seq 升序）。
-    conn 可选：测试注入独立连接；缺省用全局 db（受 db_lock 保护）。
-    """
-    _TERMINALS = ("completed", "failed", "cancelled", "timeout")
-    _BATCH = 500
-    _own = conn is None
-    if _own:
-        conn = db
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-    except Exception:
-        _is_mysql_backend = lambda: False  # noqa: E731
-    _mysql = _is_mysql_backend()
-    _ph = "%s" if _mysql else "?"
-    _now_fn = "NOW()" if _mysql else "datetime('now')"
-    with db_lock:
-        c = conn.cursor()
-        # updated_at 列存在性探测（events 老库无该列）
-        _has_updated_at = False
-        try:
-            _cols = [r[1] for r in c.execute("PRAGMA table_info(events)").fetchall()]
-            _has_updated_at = "updated_at" in _cols
-        except Exception:
-            _has_updated_at = False
-        _val_expr = (
-            "COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), " + _now_fn + ")"
-            if _has_updated_at else
-            "COALESCE(NULLIF(created_at,''), " + _now_fn + ")")
-        while True:
-            try:
-                c.execute(
-                    runtime_mig.events_pending_terminal_select(
-                        ",".join(_ph for _ in _TERMINALS), _BATCH), _TERMINALS)
-                rows = c.fetchall()
-                if not rows:
-                    break
-                seqs = [r[0] for r in rows]
-                _in = ",".join(_ph for _ in seqs)
-                c.execute(
-                    runtime_mig.events_backfill_completed_at_valued(
-                        _in, ",".join(_ph for _ in _TERMINALS), _val_expr),
-                    (*seqs, *_TERMINALS))
-                conn.commit()
-                if len(seqs) < _BATCH:
-                    break
-            except Exception as e:
-                log.warning(f"backfill_events_terminal_completed_at_1497 failed: {e}")
-                break
+    """Issue #1497：第二轮存量回填（补 timeout，值链优先 updated_at）。"""
+    _backfill_events_terminal_completed_at(
+        conn, terminals=_TERMINAL_EVENT_STATUSES, prefer_updated_at=True)
 
 
 register_migration(
@@ -4102,6 +4075,28 @@ register_migration(
     name="backfill_events_terminal_completed_at_1497",
     kind="safe",
     fn=_fn_backfill_events_terminal_completed_at_1497,
+)
+
+
+def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
+    """Issue #2233：第三轮存量回填。
+
+    前两轮的版本号早已盖章，执行器不会重跑，因此这两轮之后新落库的、缺
+    completed_at 的终态行（#2233 复现的 seq 8301-8305 即此类）不会被它们覆盖；
+    本迁移按当前终态全集再收一次。实现与值口径复用同一个回填例程，不复制一份。
+    """
+    _backfill_events_terminal_completed_at(
+        conn, terminals=_TERMINAL_EVENT_STATUSES, prefer_updated_at=True)
+
+
+register_migration(
+    # 202612210001~202612210003 已被 node-metrics / 组织模板节点等迁移占用（rebase 到
+    # dev-liufei 后同号不同名，执行器按 version 判定会把本迁移当「已执行」永久跳过），
+    # 顺延到空闲号 202612210004。
+    version="202612210004",
+    name="backfill_events_terminal_completed_at_2233",
+    kind="safe",
+    fn=_fn_backfill_events_terminal_completed_at_2233,
 )
 
 
