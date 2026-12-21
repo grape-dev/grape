@@ -53,7 +53,12 @@ def _reexec_adequate_interpreter() -> None:
     退出，使门禁中止而不是在 import 链上裸抛 ModuleNotFoundError。
     """
     adequate = _helper_verdict("--adequate", sys.executable)
-    if adequate is None or adequate.returncode == 0:
+    if adequate is None:
+        print(f"FAIL: 无法执行解释器探测（{_HELPER}：缺少 bash 或超时），无法确认当前解释器 "
+              f"是否具备门禁运行期依赖；修复：安装 bash 后重跑，或设 GRAPE_PYTHON 指向"
+              "已装依赖的解释器后重跑。", file=sys.stderr)
+        sys.exit(1)
+    if adequate.returncode == 0:
         return
     selected = _helper_verdict()
     if selected is None or selected.returncode != 0 or not selected.stdout.strip():
