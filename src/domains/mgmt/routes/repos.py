@@ -2104,7 +2104,8 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
     返回 ``{"state": pass|deny|unknown, "role": str, "reason": str,
     "provider_name": str, "exc": HTTPException|None}``：
 
-    - ``pass``：调用者对该仓是 maintainer/admin，或就是仓库所有者；
+    - ``pass``：调用者对该仓达到阈值——``require_admin=False`` 时是 maintainer/admin，
+      ``require_admin=True`` 时只认仓库管理员/组织所有者（admin/owner）；或就是仓库所有者；
     - ``deny``：拿到**确定性**权限响应但低于阈值；
 
     **阈值分两档**（复审拍板）：``require_admin=False``（解除托管等既有路径）按
@@ -2181,7 +2182,11 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
             _lvl = int(_perm.get("access_level") or 0)
         except (TypeError, ValueError):
             _lvl = 0
-        _is_admin = _role in ("admin", "owner") or _lvl >= 40
+        # 拍板口径「仓库管理员或组织所有者」：40 在上游是**维护者**（GitCode/Gitee/
+        # GitLab 枚举见 repo_manager._check_collaborator_admin：30 开发者 / 40 维护者 /
+        # >=50 管理员），拿它当管理员等于把普通 maintainer 放进来，与文档口径矛盾
+        # （架构复审 F1）。GitHub 走 role，admin/owner 才是管理员。宁可少放不可错放。
+        _is_admin = _role in ("admin", "owner") or _lvl >= 50
         _ok = _is_admin if require_admin else bool(_perm.get("is_maintainer"))
         res["state"] = _VCS_PASS if _ok else _VCS_DENY
         return res
@@ -2312,6 +2317,9 @@ def _recorded_ownership(user: dict, repo_key: str) -> dict:
         out["ok"] = False
         return out
     if not out["uid"]:
+        # 调用者没有可用 id（装配/系统路径）：无从判定归属，也不该拿"无候选"去触发
+        # 上游探测（复审 CS3-08）。标成不可判定，调用方按 fail-closed 处理。
+        out["ok"] = False
         return out
     from src.domains.mgmt.user.org_db import get_member_role, get_org_ids_by_repo_key
 
@@ -2325,8 +2333,7 @@ def _recorded_ownership(user: dict, repo_key: str) -> dict:
     except Exception as _e:  # noqa: BLE001
         out["lookup_failed"] = True
         log.warning(f"recorded ownership: org_repo_key lookup failed ({repo_key}): {_e}")
-    out["cands"] = list(dict.fromkeys(c for c in out["cands"] if c))
-    for _oid in dict.fromkeys(c for c in out["cands"] if c):
+    for _oid in out["cands"]:
         try:
             if get_member_role(out["uid"], _oid) in ("owner", "admin"):
                 out["is_org_admin"] = True
@@ -2348,7 +2355,7 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
 
     第三档是 Issue #7632 事故形态的解药：组织命名空间下的仓（owner 是 VCS 组织）在平台
     ``organization`` 表里没有对应行，①② 永远不成立，于是「原托管账号只有 Developer 权限
-    修不了 + 同仓管理员被当外人」形成死锁。VCS 侧 maintainer 以上本来就能管 hooks、也能
+    修不了 + 同仓管理员被当外人」形成死锁。VCS 侧仓库管理员/组织所有者本来就能管 hooks、也能
     解除托管，所以拿它作接管依据与既有闸门同口径（``_probe_vcs_maintainer``）。
 
     **作用域限制**（安全评审）：③ 只对「接管/修复托管」生效，由调用方用
@@ -2507,7 +2514,7 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
     uid = str((user or {}).get("id") or "")
     row_uid = str(row.get("host_user_id") or "")
     # Issue #7632：归属证据三档——托管行 org_id / organization.org_repo_key /
-    # 该仓 VCS maintainer|admin（与解除托管闸门同阈值）；三档都不成立才 403。
+    # 该仓上游仓库管理员/组织所有者（比解除托管的 maintainer 阈值更严）；三档都不成立才 403。
     if row_uid and row_uid not in ("0", "None") and uid and row_uid != uid:
         # 三档归属证据任一成立即放行（组织 owner/admin / 组织载体仓 / 该仓 VCS maintainer）；
         # 普通成员、跨组织维持 403。
@@ -3156,6 +3163,8 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
                                       "hook differs from the recorded one."},
                  429: {"description": "Upstream platform rate limit hit; retry later."},
                  502: {"description": "Other upstream failure while creating the webhook."},
+                 503: {"description": "Hosting ownership could not be read "
+                                     "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
 @_legacy_error_body_compat
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
@@ -3350,7 +3359,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # 改写成「你没有 maintainer 权限」的 403 认领失败。
     # Issue #7632 越权收口：本接口此前对「未登记 / 无托管人」的仓**没有任何成员校验**，
     # 任意登录用户点一次托管就能把别处仓库注册进平台并写入 host_user_id。现在无主仓的
-    # 认领要求该仓上游 maintainer 以上（与解除托管、接管修复同阈值）。
+    # 认领要求该仓上游仓库管理员/组织所有者（与接管同阈值；40=维护者不够）。
     # `request is None` 是进程内装配路径（org_provision / 场景自动装配）——平台自己发起
     # 的建仓流程，不经过人，也不该被「认领」语义拦住。
     if request is not None:
@@ -4111,6 +4120,8 @@ def get_repo_host_failure(owner: str, repo: str,
                                       "hook differs from the recorded one."},
                  429: {"description": "Upstream platform rate limit hit; retry later."},
                  502: {"description": "Other upstream failure while repairing the webhook."},
+                 503: {"description": "Hosting ownership could not be read "
+                                     "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
 @_legacy_error_body_compat
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
@@ -4182,12 +4193,21 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         _me = str(user.get("id") or "")
         if _row_uid in ("", "0", "None"):
             # 无托管人：未注册行，或历史路径 A 留下的 0/None。认领资格与 /host、
-            # bot-token 同口径（组织 owner/admin / 平台管理员 / 该仓上游 maintainer）。
+            # bot-token 同口径（平台管理员 / 组织 owner-admin / 该仓上游**仓库管理员或
+            # 组织所有者**——40=维护者不够，见复审 F1）。
             if not _claim_allowed(user, repo_key):
                 _raise_claim_forbidden(user, repo_key)
             log.info(f"repair_host: {repo_key} passed claim gate (no host recorded)")
         elif _row_uid != _me and not _repo_takeover_override(user, repo_key):
-            _repair_login = str(_row.get("host_login") or "") or "另一位用户"
+            # strict 行只带 host_user_id（不含 host_login），直接用会让文案恒回退
+            # 「另一位用户」；托管人 VCS 用户名从既有 helper 取（复审补充观察 1）。
+            _repair_login = str(_row.get("host_login") or "").strip() or "另一位用户"
+            if _repair_login == "另一位用户":
+                try:
+                    from src.domains.mgmt.user.db import get_host_vcs_username
+                    _repair_login = get_host_vcs_username(repo_key) or "另一位用户"
+                except Exception:  # noqa: BLE001 - 文案取不到不影响判定
+                    pass
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
                 "message": f"该仓库已由 {_repair_login} 托管，修复托管会变更归属；"

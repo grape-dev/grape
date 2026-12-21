@@ -125,6 +125,11 @@ def test_HT03_managed_github_prefix_routes_github(monkeypatch):
 def test_HT04_github_no_token_400_not_gitcode(monkeypatch):
     rec = _records()
     _patch_base(monkeypatch, rec)
+    # Issue #7632 CS8-02：认领闸门必须排在凭据诊断之后——这里把闸门换成「记录调用」，
+    # 断言它在无凭据的请求里根本没被调用，否则 400 TOKEN_MISSING 会被改写成 403 认领失败。
+    claim_calls = []
+    monkeypatch.setattr("src.domains.mgmt.routes.repos._claim_allowed",
+                        lambda u, rk: claim_calls.append(rk) or True)
     _mock_user_tokens(monkeypatch, "", "")
     r = client.post("/api/repos/host?provider=github",
                     json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
@@ -132,6 +137,7 @@ def test_HT04_github_no_token_400_not_gitcode(monkeypatch):
     # Issue #3427：无凭据升级为分层错误码 TOKEN_MISSING（可行动文案指向显式绑定接口）
     assert r.json()["detail"].get("error_code") == "TOKEN_MISSING"
     assert "未检测到任何可用凭据" in r.json()["detail"]["message"]
+    assert not claim_calls, "凭据诊断先于认领闸门（否则用户看到的是『没有权限』而不是『去绑凭据』）"
     assert rec["gh"] == 0 and rec["gc"] == 0, "github 无 token 不得回退 gitcode"
 
 def test_HT05_gitcode_404_message(monkeypatch):

@@ -319,3 +319,27 @@ def test_upstream_maintainer_cannot_take_over(monkeypatch):
         monkeypatch, perm={"is_maintainer": True, "role": "maintain"})
     assert R._repo_takeover_override(USER, REPO_KEY) is False
     assert calls["perm"] == 1
+
+
+@pytest.mark.parametrize("lvl,role,expect", [
+    (40, "maintainer", False),   # GitCode/Gitee/GitLab 维护者——不是管理员
+    (50, "", True),              # 管理员/所有者
+    (60, "", True),
+])
+def test_access_level_threshold_is_admin_only(monkeypatch, lvl, role, expect):
+    """复审 F1：接管阈值必须是管理员（>=50），40 的维护者一律不放行。
+
+    枚举单一来源 repo_manager._check_collaborator_admin：30 开发者 / 40 维护者 /
+    >=50 管理员。此前用 `>=40` 等于把普通 maintainer 当管理员，与文档口径矛盾。
+    """
+    R, _ = _patch_override(monkeypatch, perm={
+        "is_maintainer": True, "role": role, "access_level": lvl})
+    assert R._repo_takeover_override(USER, REPO_KEY) is expect
+
+
+@pytest.mark.parametrize("lvl,expect", [(40, False), (50, True)])
+def test_claim_gate_access_level_threshold(monkeypatch, lvl, expect):
+    """同一阈值在认领闸门（/host、repair-host、写长期凭据）上一致。"""
+    R, _ = _patch_override(monkeypatch, perm={
+        "is_maintainer": True, "role": "", "access_level": lvl})
+    assert R._claim_allowed(USER, REPO_KEY) is expect
