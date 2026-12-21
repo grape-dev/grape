@@ -345,6 +345,8 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
             fields[SNAPSHOT_ERROR_FIELD] = base_error or ERROR_NO_BASE_SHA
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
+        # Issue #6873：显式携带 PR head ref，供下游工具核对本地分支与目标一致性。
+        fields["pr_head_ref"] = delivery_ref
     if original_sha:
         fields["context_sha_original"] = original_sha
     if delivery_sha:
@@ -363,7 +365,7 @@ def build_event_sha_echo(payload: dict) -> dict | None:
     if not isinstance(payload, dict):
         return None
     keys = ("context_sha", "delivery_sha", "sha_authority_note",
-            "context_sha_original", "delivery_sha_error",
+            "context_sha_original", "delivery_sha_error", "pr_head_ref",
             "target_base_sha", "target_base_sha_error",
             "target_base_sha_unresolved", "base_sha_mismatch",
             "reviewed_head_sha")
@@ -381,6 +383,8 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "delivery_sha_resolved_at": str(payload.get("delivery_sha_resolved_at") or ""),
         "delivery_sha_error": str(payload.get("delivery_sha_error") or ""),
         "delivery_ref": str(payload.get("delivery_ref") or ""),
+        "pr_head_ref": str(payload.get("pr_head_ref")
+                           or payload.get("delivery_ref") or ""),
         "authoritative_sha": ("delivery_sha" if delivery_sha
                               else ("context_sha" if context_sha else "")),
         "authority_note": str(payload.get("sha_authority_note") or ""),

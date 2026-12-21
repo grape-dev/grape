@@ -6014,43 +6014,49 @@ def _issue_implementation_repo_key(user: dict) -> str:
         return ""
 
 
-def _session_scene_linked_repo_keys(user: dict) -> frozenset:
-    """会话任务绑定场景的关联仓库 + 目标实现仓 repo_key 集合（Issue #4393/#6471）。
+def _session_scene_linked_repo_keys(user: dict, carried: str = "") -> dict:
+    """会话的换券授权集合：``{repo_key: 来源}``（Issue #4393/#6471/#6853）。
 
     链路：session_key → agent_tasks(issue_id, repo_key) → issue 绑定场景 →
     devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）+ 场景
-    声明的目标实现仓（``target_repo`` / role=target 的 linked_repos，Issue #6101）。
+    声明的目标实现仓（``target_repo`` / role=target 的 linked_repos，Issue #6101）
+    + Issue 上下文声明的目标内容仓（A2A carried_context / Issue 正文，Issue #6853）。
+    值是该成员进入集合的来源，随签发日志与 403 诊断下发，供审计追溯。
 
     容错口径：解析失败的放宽面仅限任务行的 Issue 归属仓——无会话/无任务行返回空集合
     （换券按原「仅本仓」作用域拒绝）；有任务行即纳入其 ``repo_key``，``scene_id`` 缺失
     或场景仓库读取异常时仍保留该归属仓，绝不因场景解析失败而丢弃它。takeover 会话 key
-    带 `takeover:` 前缀，先剥离再查任务。
+    带 `takeover:` 前缀，先剥离再查任务。``scene_id`` 缺失时不解析场景/上下文目标仓
+    （无场景即无其来源），避免认证热路径为无关会话同步读 Issue 正文。
     """
     try:
         session_key = str(user.get("session_key") or "").strip()
         if session_key.startswith("takeover:"):
             session_key = session_key[len("takeover:"):]
         if not session_key:
-            return frozenset()
+            return {}
         from src.domains.runtime import public as _rt_public
         row = _rt_public.task_issue_repo(session_key)
         if not row:
-            return frozenset()
+            return {}
         issue_id = str(row[0] or "")
         repo_key = str(user.get("repo_key") or row[1] or "")
         if not repo_key:
-            return frozenset()
+            return {}
         from src.kernel.repo_key import to_repo_key
-        keys = set()
+        members: dict[str, str] = {}
         # Issue #6471：任务行的 repo_key 是 Issue 实际归属仓（跨仓实现时会话仓 ≠ 归属仓）。
         # 归属仓必须可换券，否则 agent 只能在会话仓开工、目标仓仅 patch 降级。
         _task_repo = str(row[1] or "").strip()
         if _task_repo:
-            keys.add(to_repo_key(_task_repo))
+            members.setdefault(to_repo_key(_task_repo), "task_repo")
         from src.api.session_store import resolve_scene_id
         scene_id = resolve_scene_id(repo_key, issue_id)
+        # 无场景即无场景关联仓、也无场景内 Issue 目标仓的来源，且换券是认证热路径：
+        # 直接返回任务归属仓，避免对无关会话做同步正文网络读（目标仓解析只在场景内
+        # 未显式声明时才回退正文）。读取失败另有短 TTL 负缓存，热路径不重复付费。
         if not scene_id:
-            return frozenset(keys)
+            return members
         from src.domains.mgmt import public as _mgmt_public
         scene_row = _mgmt_public.scene_linked_repos_any(scene_id, repo_key)
         if scene_row:
@@ -6069,18 +6075,23 @@ def _session_scene_linked_repo_keys(user: dict) -> frozenset:
                 rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
                 rk = str(rk).strip()
                 if rk:
-                    keys.add(to_repo_key(rk))
-        # Issue #6471：场景声明的目标实现仓也在换券授权面内。此前只认 linked_repos，
-        # 跨仓任务（target_repo ≠ 会话仓）换券恒 403「仓库作用域不匹配」，目标仓只能
-        # 只读、无法 clone/push。目标仓与 linked 一样受限：仅按本仓凭据写，不越权。
-        _target = _rt_public.resolve_target_repo_any(repo_key, issue_id, scene_id) or {}
+                    members.setdefault(to_repo_key(rk), "scene_linked_repos")
+        # Issue #6471/#6853：场景目标仓与 Issue 声明目标仓也在换券授权面内。跨仓任务
+        # （target_repo ≠ 会话仓）需要目标仓换券才能 clone/push，否则恒 403「仓库作用域
+        # 不匹配」、只能只读。目标仓与 linked 一样受限：仅按本仓凭据写。carried_context
+        # 优先于正文声明，故随目标仓解析一并传入。
+        _carried = str(carried or "").strip() or _issue_implementation_repo_key(user)
+        _target = _rt_public.resolve_target_repo_any(
+            repo_key, issue_id, scene_id,
+            carried={"repo_key": _carried} if _carried else None) or {}
         _trk = str(_target.get("repo_key") or "").strip()
         if _trk:
-            keys.add(to_repo_key(_trk))
-        return frozenset(keys)
+            members.setdefault(
+                to_repo_key(_trk), str(_target.get("source") or "scene_target_repo"))
+        return members
     except Exception as e:
         log.debug(f"scene linked repos resolve skipped: {e}")
-        return frozenset()
+        return {}
 def _bare_owner_repo_from_path(path: str) -> str:
     """从 `/api/repos/{owner}/{repo}/...` 取 `owner/repo`（去掉 provider 前缀）。
 
@@ -6271,27 +6282,53 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
 
     _target_rk = _trk(f"{provider}:{_strip_provider_prefix(owner)}/{repo}")
-    # Issue #4393/#4996：换券授权 = 本仓 ∪ 场景 linked_repos ∪ Issue 声明实现仓
-    # （takeover 分支上面已做仓级严格校验，这里只对 worker 会话生效）。
+    # Issue #4393/#4996/#6853：换券授权 = 本仓 ∪ 场景 linked_repos ∪ 场景目标仓 ∪
+    # Issue 上下文声明的实现仓（takeover 会话已做仓级严格校验，这里只对 worker
+    # 会话生效）。集合成员带来源，随签发日志与 403 诊断下发，供审计追溯。
     _linked_repo_keys: set = set()
+    _scope_members: dict = {}
     _implementation_repo = ""
     if user.get("auth_type") != "takeover":
-        _linked_repo_keys = set(_session_scene_linked_repo_keys(user))
         _implementation_repo = _issue_implementation_repo_key(user)
+        _scope_members = dict(
+            _session_scene_linked_repo_keys(user) or {})
+        _linked_repo_keys = set(_scope_members)
         if _implementation_repo:
+            _implementation_repo = _trk(_implementation_repo)
+            _scope_members.setdefault(_implementation_repo, "carried_context")
             _linked_repo_keys.add(_implementation_repo)
     _session_repo_key = str(user.get("repo_key") or "").strip()
     _scope = _decide_scene(_Scene.GIT_CREDENTIAL, user.get("repo_key") or "", _target_rk,
                            target_provider=provider, linked_repos=sorted(_linked_repo_keys))
+    _scope_audit = [{"repo_key": k, "source": v}
+                    for k, v in sorted(_scope_members.items())]
+    _issued_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if not _scope.ok:
         _authorized_scope = "linked_repos" if _linked_repo_keys else "repo_bound"
+        log.warning("git_credential_scope_denied", extra={
+            "event": "git_credential_scope_denied",
+            "target_repo_key": _target_rk,
+            "session_repo_key": _session_repo_key,
+            "error_code": _scope.code,
+            "scope_members": _scope_audit,
+            "issued_at": _issued_at,
+        })
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": _scope.code,
             "target_repo_key": _target_rk,
             "session_repo_key": _session_repo_key,
             "authorized_scope": _authorized_scope,
             "missing": list(_scope.missing or ()),
+            "scope_members": _scope_audit,
+            "issued_at": _issued_at,
             "message": f"无权使用该仓库的 git 凭据（{_scope.message}）"})
+    log.info("git_credential_scope_granted", extra={
+        "event": "git_credential_scope_granted",
+        "target_repo_key": _target_rk,
+        "session_repo_key": _session_repo_key,
+        "scope_members": _scope_audit,
+        "issued_at": _issued_at,
+    })
     _start = time.monotonic()
 
     def _fail(stage: str, exc: Exception):

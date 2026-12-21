@@ -1,11 +1,12 @@
-"""跨流水线交办的可复制样例与 mgmt 重定向指引（Issue #6438）。
+"""跨流水线交办的可复制样例与端点提示（Issue #6438 / #6986）。
 
-mgmt 进程不承载 ``POST /api/pipeline/handoff``——权威实现是 event 进程 webhook
-路由（与 ``POST /api/a2a`` 同一实现，仅要求 ``payload.target_scene_id``）。请求落到
-mgmt 时必须回结构化、可直接改道的 a2a 指引，而不是一段裸 405 文本。
+跨流水线 handoff 的权威实现是 event 进程的 ``POST /api/pipeline/handoff``（与
+``POST /api/a2a`` 同一实现，仅额外要求 ``payload.target_scene_id``）。mgmt 进程对该
+路径做反向代理：把请求透传给 event 并回传其状态码，代理不可达时返回带
+``available_endpoint`` 的 502 结构化信封，调用方据此改道到 event 侧入口。
 
-样例形状由本模块单点维护：event 侧 400/409 错误信封与 mgmt 侧 405 重定向引用同一
-份常量，避免两处各写 target_scene_id / target_node / carried_context 而漂移。
+样例形状由本模块单点维护：event 侧 400 错误信封与 mgmt 侧代理失败信封引用同一份
+常量，避免两处各写 target_scene_id / target_node / carried_context 而漂移。
 """
 from __future__ import annotations
 
@@ -23,29 +24,77 @@ CROSS_PIPELINE_HANDOFF_EXAMPLE: dict[str, Any] = {
     },
 }
 
-PIPELINE_HANDOFF_REQUIRED_FIELDS: tuple[str, str] = ("target_scene_id", "target_node")
+PIPELINE_HANDOFF_UPSTREAM_UNAVAILABLE = "A2A_PIPELINE_HANDOFF_UPSTREAM_UNAVAILABLE"
 
-MGMT_PIPELINE_HANDOFF_ERROR_CODE = "A2A_PIPELINE_HANDOFF_NOT_ROUTED"
+#: 跨流水线交办的权威路径（event 进程承载）。端点提示字段在 mgmt 代理失败与
+#: event 侧 400/409 错误信封里共用同一份，调用方据此定位可直达的入口。
+PIPELINE_HANDOFF_PATH = "/api/pipeline/handoff"
 
 
-def build_mgmt_pipeline_handoff_redirect() -> dict[str, Any]:
-    """mgmt 命中 ``POST /api/pipeline/handoff`` 时的结构化 405 响应体。
+def build_handoff_endpoint_hint(*, available_endpoint: str,
+                                reason: str = "") -> dict[str, Any]:
+    """统一「可用端点提示」字段（Issue #6986）。
 
-    保留 405 语义（该 POST 由 event 进程承载），同时给出字段名与可复制样例，调用方
-    无需猜测即可改走 ``POST /api/a2a``；网关补齐 event 上游后同一路径直接生效。
+    mgmt 代理不可用与 event 侧跨流水线字段校验失败共用本构造函数，字段口径对齐
+    可排队冲突提示（action / params / expected_result），调用方一次读到的
+    ``available_endpoint`` + ``retry_hint`` + ``reason`` 即构成改道依据。
     """
     return {
-        "code": 405,
-        "error_code": MGMT_PIPELINE_HANDOFF_ERROR_CODE,
+        "available_endpoint": available_endpoint,
+        "retry_hint": {
+            "action": "retry_available_endpoint",
+            "method": "POST",
+            "url": available_endpoint,
+            "params": {"target_scene_id": "<target scene id>",
+                       "target_node": "<target node>"},
+            "expected_result": "handoff dispatched against the event process",
+        },
+        "reason": reason,
+    }
+
+
+def build_mgmt_pipeline_handoff_unavailable(event_base_url: str, *,
+                                            detail: str = "") -> dict[str, Any]:
+    """mgmt 反向代理 event 失败时的结构化 502 响应体（Issue #6986）。
+
+    代理不可达/超时时不再裸 502：``available_endpoint`` 给出 event 侧可直达基址，
+    ``retry_hint`` 给出改道样例，调用方按字段重试即可闭环。event 基址本身解析不出时
+    不伪造相对端点，改给不可解析的原因与配置指引。
+    """
+    _base = (event_base_url or "").rstrip("/")
+    if not _base:
+        return {
+            "code": 502,
+            "error_code": PIPELINE_HANDOFF_UPSTREAM_UNAVAILABLE,
+            "error_message": (
+                "mgmt 无法解析 event 进程入口"
+                + (f"（{detail}）" if detail else "")),
+            "message": ("pipeline handoff upstream (event process) endpoint "
+                        "could not be resolved"),
+            "available_endpoint": None,
+            "retry_hint": {
+                "action": "resolve_event_endpoint",
+                "method": "POST",
+                "params": {"target_scene_id": "<target scene id>",
+                           "target_node": "<target node>"},
+                "expected_result": "handoff dispatched against the event process",
+                "guidance": ("set GRAPE_EVENT_URL to the event process base URL "
+                             "or register the event service in GSB, then retry"),
+            },
+            "reason": "event_endpoint_unresolved",
+            "example": CROSS_PIPELINE_HANDOFF_EXAMPLE,
+        }
+    _hint = build_handoff_endpoint_hint(
+        available_endpoint=f"{_base}{PIPELINE_HANDOFF_PATH}",
+        reason="event_upstream_unavailable")
+    _hint["retry_hint"]["headers"] = "keep the original Authorization header"
+    return {
+        "code": 502,
+        "error_code": PIPELINE_HANDOFF_UPSTREAM_UNAVAILABLE,
         "error_message": (
-            "跨流水线 handoff 在 event 进程处理，当前 mgmt 进程未路由该 POST"
-            "（网关缺少 /api/pipeline/handoff 的 event 上游配置）"),
-        "message": "pipeline handoff is served by the event process, not mgmt",
-        "missing_fields": list(PIPELINE_HANDOFF_REQUIRED_FIELDS),
-        "hint": (
-            "改用 POST /api/a2a 并在 payload 同时提供 target_scene_id 与 target_node"
-            "（跨场景上下文放 carried_context）；或由运维把 /api/pipeline/handoff 的 "
-            "nginx location 指向 event 进程"),
-        "alternative": "POST /api/a2a with payload.target_scene_id + payload.target_node",
+            "mgmt 无法把跨流水线 handoff 转发到 event 进程"
+            + (f"（{detail}）" if detail else "")),
+        "message": "pipeline handoff upstream (event process) is unavailable",
+        **_hint,
         "example": CROSS_PIPELINE_HANDOFF_EXAMPLE,
     }

@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from src.api import server_common, server_tasks
 # Issue #2784：契约版本号单一来源——修复前本入口写死 2.2.2，与其它三个进程的
@@ -718,20 +718,15 @@ app.include_router(chat.router)          # 聊天对话、SSE 流式发送
 
 app.include_router(pipeline.router)      # 仓库流水线展示
 
-# Issue #4922：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程只有
-# 误判为「a2a endpoint is not routed」）。显式兜底返回可执行替代提示，网关漏配 exact
-# Issue #4922 / #6438：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程
-# 只有 /api/pipeline 的 GET 展示路由，POST 会落到 Starlette 的裸 405（无 detail，调用方
-# 误判为「a2a endpoint is not routed」）。显式兜底返回结构化、可直接改道的 a2a 指引
-# （字段名 + 可复制样例，含 carried_context），网关漏配 exact location 时调用方也能一次
-# 定位（正确部署由 deploy/nginx-grape-*.conf 的 `location = /api/pipeline/handoff`
-# 转 event 进程）。
+# Issue #4922 / #6438 / #6986：pipeline handoff 的权威实现是 event 进程的
+# webhook.router；本进程只有 /api/pipeline 的 GET 展示路由。仅持 mgmt 基址的调用方
+# 无法直达 event，这里按 nginx 同源路由把 POST 反代到 event 进程并回传上游状态码；
+# 上游不可达时返回带 available_endpoint/retry_hint 的结构化 502，调用方可编程改道。
+# event 进程挂载或网关 exact location 到位时，同一入口直接透传。
 @app.post("/api/pipeline/handoff", include_in_schema=False)
-async def _pipeline_handoff_mgmt_hint():
-    from fastapi.responses import JSONResponse
-
-    from src.kernel.a2a_handoff_hint import build_mgmt_pipeline_handoff_redirect
-    return JSONResponse(status_code=405, content=build_mgmt_pipeline_handoff_redirect())
+async def _pipeline_handoff_mgmt_proxy(request: Request):
+    from src.api.pipeline_handoff_proxy import proxy_pipeline_handoff
+    return await proxy_pipeline_handoff(request)
 
 app.include_router(task_logs.router)     # 任务日志查看 / SSE 流（TC-4.10）
 

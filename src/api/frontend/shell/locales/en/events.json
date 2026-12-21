@@ -90,6 +90,7 @@
   "log_kill_title": "Force terminate the running task",
   "log_close": "✕ Close",
   "log_count_suffix": " records",
+  "log_env_missing": "Missing variable",
   "status_connecting": "⏳ Connecting…",
   "status_connected": "🟢 Connected (live)",
   "status_stream_end": "🔚 Log stream ended",

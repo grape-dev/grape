@@ -120,6 +120,32 @@
                   {{ a }} <span class="isk-cnt">{{ countAssignee(a) }}</span>
                 </label>
               </div>
+              <div v-if="repoOf() && viewMode === 'repo_all'" class="isk-pop-sec" @click="sceneExpanded = !sceneExpanded">
+                {{ t('filter_scene') }}<span>{{ sceneExpanded ? '▾' : '▸' }}</span>
+              </div>
+              <div v-if="repoOf() && viewMode === 'repo_all' && sceneExpanded" class="isk-pop-body isk-pop-scroll">
+                <input
+                  v-model="sceneQuery"
+                  class="isk-scene-search"
+                  :placeholder="t('filter_scene_search')"
+                />
+                <label class="isk-chk" @click="clearSceneFilter">
+                  <span class="isk-box"></span>
+                  {{ t('tab.all') }}
+                </label>
+                <label
+                  v-for="s in sceneOptionRows"
+                  :key="s.id"
+                  class="isk-chk"
+                  :class="{ on: filterScene === s.id }"
+                  @click="toggleFilterScene(s.id)"
+                >
+                  <span class="isk-box" :class="{ on: filterScene === s.id }">
+                    <i v-if="filterScene === s.id">✓</i>
+                  </span>
+                  {{ s.name }} <span class="isk-cnt">{{ countScene(s.id) }}</span>
+                </label>
+              </div>
               <button class="isk-sort-btn" @click="toggleSort">
                 {{ t('sort.time') }} {{ sortOrder === 'desc' ? '↓' : '↑' }}
               </button>
@@ -1135,10 +1161,17 @@ const repoScopeKey = ref(currentRepoKey())
 const sortOrder = ref('desc')
 const filterStatuses = ref([])
 const filterAssignees = ref([])
+const filterScene = ref('')
 const filterPopover = ref(false)
 const viewPopover = ref(false)
 const statusExpanded = ref(false)
 const creatorExpanded = ref(false)
+const sceneExpanded = ref(false)
+const sceneQuery = ref('')
+const sceneOptions = ref([])
+// Issue #6843：选项多到一屏放不下时用搜索收窄；与后端全量返回配合，不靠分页截断。
+// 搜索框常显（无条数阈值），长列表由 .isk-pop-scroll 的 CSS max-height+滚动兜底。
+let sceneOptionsRepo = ''
 const loadError = ref('')
 // Issue #3734：会话失效态（横幅 + 停轮询）；连续失败计数与当前轮询节奏
 const sessionExpired = ref(false)
@@ -1658,6 +1691,9 @@ const filtered = computed(() => {
     // Issue #805：值域改为创建人（cardOwner），与后端 creators= 过滤同口径
     list = list.filter((tk) => filterAssignees.value.includes(cardOwner(tk)))
   }
+  if (filterScene.value) {
+    list = list.filter((tk) => String(tk.scene_id || '') === filterScene.value)
+  }
   if (query.value) {
     const q = query.value.toLowerCase().trim()
     if (q) {
@@ -1814,16 +1850,58 @@ const filterSummary = computed(() => {
   if (filterAssignees.value.length) {
     parts.push(t('filter_creator') + ' ' + filterAssignees.value.join(' / '))
   }
+  if (filterScene.value) {
+    const scene = sceneOptions.value.find((s) => String(s.id) === String(filterScene.value))
+    parts.push(t('filter_scene') + (scene ? ' ' + scene.name : ''))
+  }
   return parts.length ? t('filter_summary', { text: parts.join(' · ') }) : ''
 })
+// Issue #6843：选项来自服务端全量去重集，不从已加载 issue 行反推；本地只做搜索收窄。
+const sceneOptionRows = computed(() => {
+  const needle = sceneQuery.value.trim().toLowerCase()
+  const rows = sceneOptions.value.filter((s) => s && s.id)
+  if (!needle) return rows
+  return rows.filter((s) => String(s.name || '').toLowerCase().includes(needle))
+})
 const filterActive = computed(
-  () => filterStatuses.value.length > 0 || filterAssignees.value.length > 0
+  () =>
+    filterStatuses.value.length > 0 ||
+    filterAssignees.value.length > 0 ||
+    !!filterScene.value
 )
 function countStatus(k) {
   return tasks.value.filter((tk) => mapStatusL(tk) === k).length
 }
 function countAssignee(a) {
   return tasks.value.filter((tk) => cardOwner(tk) === a).length
+}
+function countScene(id) {
+  return tasks.value.filter((tk) => String(tk.scene_id || '') === String(id)).length
+}
+function toggleFilterScene(id) {
+  filterScene.value = filterScene.value === id ? '' : id
+  page.value = 1
+  // 场景过滤由服务端 scene_id= 下发，避免只对已加载分页做本地过滤而漏卡
+  if (repoOf()) resetAndLoad()
+  else loadTasks()
+}
+function clearSceneFilter() {
+  filterScene.value = ''
+  page.value = 1
+  if (repoOf()) resetAndLoad()
+}
+// 场景选项随列表响应下发（服务端按仓库关联场景全量去重）；换仓库时清空旧选项与选中项，
+// 避免同名场景在另一个仓库被误用。
+function syncSceneOptions(list) {
+  const repo = repoOf()
+  const key = repo ? repo.repoKey || repo.fullName || '' : ''
+  if (key !== sceneOptionsRepo) {
+    sceneOptionsRepo = key
+    sceneOptions.value = []
+    filterScene.value = ''
+    sceneQuery.value = ''
+  }
+  if (Array.isArray(list)) sceneOptions.value = list
 }
 function toggleFilterStatus(k) {
   const i = filterStatuses.value.indexOf(k)
@@ -1858,6 +1936,8 @@ function clearStatusFilter() {
 function clearAllFilters() {
   filterStatuses.value = []
   filterAssignees.value = []
+  filterScene.value = ''
+  sceneQuery.value = ''
   saveFilters()
   page.value = 1
   if (repoOf()) resetAndLoad()
@@ -1891,6 +1971,9 @@ function switchViewMode(mode) {
   sel.value = null
   page.value = 1
   // Issue #6832：视图切换保留筛选口径（筛选按仓库持久化，不随视图切换清空）
+  // Issue #6843：场景选项随仓库/视图取数刷新，切换视图时清掉选择避免沿用另一视图的取值域
+  filterScene.value = ''
+  sceneQuery.value = ''
   loadTasks()
 }
 
@@ -2014,6 +2097,10 @@ function resetRepoScopedState(nextRepoKey) {
   queryDraft.value = ''
   filterStatuses.value = []
   filterAssignees.value = []
+  filterScene.value = ''
+  sceneQuery.value = ''
+  sceneOptions.value = []
+  sceneOptionsRepo = ''
   // 「仓库全部」不是跨仓范围：换仓即回到当前仓库默认范围，并持久化到新仓库名下，
   // 否则返回原仓时 loadViewMode 仍会读回 repo_all（重置只活在内存里）。
   viewMode.value = 'mine'
@@ -2100,6 +2187,7 @@ function boardFetch(key, opts) {
   if (query.value) url += '&q=' + encodeURIComponent(query.value)
   if (filterAssignees.value.length)
     url += '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
+  if (filterScene.value) url += '&scene_id=' + encodeURIComponent(filterScene.value)
   return API()
     .get(url)
     .then(function (d) {
@@ -2112,6 +2200,7 @@ function boardFetch(key, opts) {
       }
       cur.loading = false
       notePollSuccess() // Issue #3734：任一列成功即复位失败计数与 30s 节奏
+      syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       // 游标推进：整刷（含渐进）与滚动追加都要推进——否则滚到底永远重拉 page=1
       if (!merge || round) cur.page = page + 1
@@ -4321,6 +4410,7 @@ function loadTasks(opts) {
     if (apiStatuses) apiUrl += '&statuses=' + encodeURIComponent(apiStatuses)
     if (filterAssignees.value.length)
       apiUrl += '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
+    if (filterScene.value) apiUrl += '&scene_id=' + encodeURIComponent(filterScene.value)
   } else {
     // mine 分页后状态过滤必须下推服务端：本地 filtered 只作用于已加载页，
     // 30 条里没有该状态时会显示成空列表（曾出现「只显示处理中，其余列全空」）
@@ -4366,6 +4456,7 @@ function loadTasks(opts) {
       notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
       tasksAppendLoading.value = false
       tasksLoading.value = false
+      syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       if (append || merge) {
         // 第 1 屏对账：未滚动时按第 1 屏清理已删除项（口径只覆盖已加载的第 1 屏）
@@ -4991,6 +5082,22 @@ onBeforeUnmount(function () {
   flex-direction: column;
   gap: 3px;
   margin-bottom: 12px;
+}
+/* 场景筛选等长选项列表：超出可视高度改为内部滚动，替代旧的条数阈值（SCENE_SEARCH_MIN） */
+.isk-pop-scroll {
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.isk-scene-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  margin-bottom: 3px;
+  border: 0.5px solid var(--b, #e5e5ea);
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--bg, #f5f5f7);
+  color: var(--t, #1d1d1f);
 }
 .isk-chk {
   display: flex;

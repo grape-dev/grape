@@ -550,6 +550,34 @@ def event_type_from_evt(evt: dict) -> str:
     return str(evt.get("type") or evt.get("event_type") or "").strip()
 
 
+def resolve_dispatch_event_type(evt: dict, seq=None, agent_type: str = "") -> str:
+    """派发侧真实事件类型（Issue #6851）：evt → events 行 → 内在来源兜底。
+
+    direct 与 worker（入队/重派）共用的唯一取值口径。evt 缺 ``type``/``event_type``
+    时按 ``seq`` 回查 events 行；chat 任务无事件行，按其内在来源回填 ``chat``，避免
+    DEVOPS_EVENT_TYPE 落空让运行侧反推入口、误判身份。解析不到返回空串，交由
+    executor 契约告警暴露，绝不臆造其它事件类型。
+
+    与运行侧 ``executor._resolve_event_type`` 的分叉：派发侧在**建任务之前**能确认
+    chat 任务的确无事件行，故可按其内在来源回填 ``chat``；运行侧只面对已建任务，
+    无法区分「chat 且快照丢了 chat」与「非 chat 任务丢了值」，故不做该兜底。
+    """
+    _et = event_type_from_evt(evt)
+    if _et:
+        return _et
+    if seq:
+        try:
+            from src.domains.runtime.event_store import event_type_for_seq
+            _et = str(event_type_for_seq(seq) or "").strip()
+        except Exception as e:  # noqa: BLE001 - 查询失败只降级，不阻断派发
+            log.warning(f"resolve_dispatch_event_type: events lookup failed seq={seq}: {e}")
+        if _et:
+            return _et
+    if str(agent_type or "").strip().lower() == "chat":
+        return "chat"
+    return ""
+
+
 def _a2a_actor_for(evt: dict, issue_id: str, repo_key: str) -> str:
     """Issue #1668: 解析派生 a2a_event 的触发人账号。
 
@@ -1264,14 +1292,8 @@ def resolve_pr_head_ref(evt: dict) -> str:
     ``object_attributes.source_branch``；取不到返回空串。
     """
     payload = evt.get("payload", {}) or {}
-    if not isinstance(payload, dict):
-        return ""
-    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
-    obj = payload.get("object_attributes", {}) or {}
-    head = pr_obj.get("head", {}) or {}
-    ref = (head.get("ref") or pr_obj.get("source_branch")
-           or obj.get("source_branch") or "")
-    return str(ref or "").strip()
+    from src.kernel.pr_scope import source_branch_from_payload
+    return source_branch_from_payload(payload)
 
 
 def _overwrite_event_head_sha(payload: dict, sha: str, ref: str = "") -> None:
@@ -2039,12 +2061,9 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     # 等于让整条 issue 任务链在消费端「degraded env」（ACCOUNT / GRAPE_ISSUE_ID /
     # GRAPE_WORK_BRANCH 全缺）。改为与 build_task_env 同源组装，再补事件级扩展与
     # Issue/PR 编号（含内部卡片 id），杜绝第二套实现漂移。
-    # Issue #6190：事件类型解析（type/event_type，空则按 seq 回查 events），
-    # 同时用于 env 快照与任务行，避免 DEVOPS_EVENT_TYPE 随复派发丢失。
-    _direct_event_type = str(evt.get("type") or evt.get("event_type") or "").strip()
-    if not _direct_event_type and seq:
-        from src.domains.runtime.event_store import event_type_for_seq
-        _direct_event_type = event_type_for_seq(seq)
+    # Issue #6190 / #6851：事件类型解析（type/event_type → events 行按 seq → chat 内在
+    # 来源），同时用于 env 快照与任务行，避免 DEVOPS_EVENT_TYPE 随复派发丢失。
+    _direct_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
     _snapshot_env = {}
     try:
         from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
@@ -3750,16 +3769,22 @@ def _resolve_task_python() -> str:
 def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
     """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
 
-    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约；调用方已注入
-    GRAPE_PYTHON（场景 custom_fields / 事件 _env_extra）时保持原值。
+    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约。
+    Issue #6890：派发侧只注入候选路径，存在性/可执行性由执行侧 ``validate_task_interpreter``
+    在真正运行任务的主机上校验——派发主机与 worker/沙箱不一定是同一台，按派发主机判定会
+    误回退到沙箱里不存在的路径。
     """
     if str(agent_type or "").strip().lower() != "qa":
         return
-    if (env_extra.get("GRAPE_PYTHON") or "").strip():
+    from src.domains.runtime.pipeline.dispatch_env_declaration import (
+        append_dispatch_env_audit,
+        runtime_interpreter_record,
+    )
+    _py = (env_extra.get("GRAPE_PYTHON") or "").strip() or _resolve_task_python()
+    if not _py:
         return
-    _py = _resolve_task_python()
-    if _py:
-        env_extra["GRAPE_PYTHON"] = _py
+    env_extra.setdefault("GRAPE_PYTHON", _py)
+    append_dispatch_env_audit(env_extra, runtime_interpreter_record(interpreter=_py))
 
 
 def _pr_num_for_evt(evt: dict) -> str:
@@ -7759,6 +7784,11 @@ def _stage_dispatch_3(COMMENT_DISPATCH_IDEMPOTENT_REASON=None, EXEC_MODE_DIRECT=
             # 智能推荐的 opencode 限定是系统自动选择 → 'auto'（全灭时同样诚实失败）
             # Issue #3790：门禁上抛的来源优先（scene_missing 不得被改写为 scene）
             _pes = _pool_source or ("auto" if _is_scene_recommend else "scene")
+            _rec_6913 = _reconcile_scene_plugin_declarations(
+                seq, _issue_scene, agent_type, repo_key, engine_id, _pool_engine_ids,
+                user_id=_issue_scene_uid)
+            if _rec_6913.get("declared_not_loaded"):
+                result["plugin_declared_not_loaded"] = _rec_6913["declared_not_loaded"]
             _enqueue_pipeline_task(repo_key, seq, agent_type, _be, skill_name, evt,
                                    skill_id, skill_path, engine_id, issue_id,
                                    pool_engine_ids=_pool_engine_ids, user_id=_issue_scene_uid,
@@ -7891,6 +7921,11 @@ def _stage_dispatch_4(_be=None, _bind_names_253=None, _c=None, _dbl=None, _de=No
         # 入队（status=queued）；本机引擎任务由 local_claimer 确定性认领（≤3s），
         # 广播/远端任务由 worker 认领。智能推荐模式 skill_name 可为空（纯 prompt）。
         if _be and seq > 0 and (skill_name or _is_scene_recommend):
+            _rec_6913 = _reconcile_scene_plugin_declarations(
+                seq, _issue_scene, agent_type, repo_key, engine_id, _pool_engine_ids,
+                user_id=_issue_scene_uid)
+            if _rec_6913.get("declared_not_loaded"):
+                result["plugin_declared_not_loaded"] = _rec_6913["declared_not_loaded"]
             _enqueue_pipeline_task(repo_key, seq, agent_type, _be, skill_name, evt,
                                    skill_id, skill_path, engine_id, issue_id,
                                    pool_engine_ids=_pool_engine_ids, user_id=_issue_scene_uid,
@@ -9574,6 +9609,44 @@ def _prompt_build_failure_fields(repo_key, seq, issue_id, agent_type, evt, e):
     }
 
 
+def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
+                                         engine_id, pool_engine_ids, user_id=0):
+    """把场景节点声明的插件合并进本次派发目标 runtime 的期望插件列（Issue #6913）。
+
+    必须在引擎/池最终确定之后调用：智能推荐路径的池在推荐分支才派生，提前调用会
+    漏掉推荐派发的目标。合并幂等且走 CAS，失败不阻断派发主链。目标集为空（默认
+    未绑定场景）时由 reconcile 按角色广播候选解析。返回显式信号
+    ``{"reconciled", "declared_not_loaded"}``，供派发结果留痕。
+    """
+    out = {"reconciled": 0, "declared_not_loaded": []}
+    if not scene_id:
+        return out
+    ids = []
+    try:
+        from src.domains.runtime.engine.plugin_state import (
+            parse_runtime_ids, reconcile_declared_plugins)
+        # parse_runtime_ids 自身接受 JSON 串/列表且丢弃脏条目，不抛异常；
+        # 非法的 engine_id 解析为空后回落 pool_engine_ids，不静默丢掉池目标。
+        if engine_id:
+            ids = parse_runtime_ids([engine_id])
+        if not ids and pool_engine_ids:
+            ids = parse_runtime_ids(pool_engine_ids)
+        rec = reconcile_declared_plugins(
+            ids, scene_id, repo_key=repo_key, agent_type=agent_type, user_id=user_id)
+        out["reconciled"] = rec.get("reconciled") or 0
+        out["declared_not_loaded"] = rec.get("declared_not_loaded") or []
+        if out["reconciled"]:
+            log.info(f"Pipeline: scene plugins reconciled seq={seq} scene={scene_id} "
+                     f"agent={agent_type} runtimes={ids} added={out['reconciled']}")
+        if out["declared_not_loaded"]:
+            log.warning(f"Pipeline: scene plugins declared-not-loaded seq={seq} "
+                        f"scene={scene_id} agent={agent_type} "
+                        f"plugins={out['declared_not_loaded']}")
+    except Exception as _rec_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断派发
+        log.warning(f"Pipeline: scene plugin reconcile failed (allow) seq={seq}: {_rec_e}")
+    return out
+
+
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
                            is_scene_recommend=False, pool_engine_source="", pool_selector="",
@@ -10037,7 +10110,10 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         # Issue #5030 / #6190：取键口径统一 type / event_type——从 events 表重建的 evt
         # 只有 event_type 键，单读 type 会让直派/重派的任务行 event_type 落空，进而使
         # DEVOPS_EVENT_TYPE 为空（enqueue_task 内部另有按 event_seq 兜底，两者互补）。
-        _task_event_type = event_type_from_evt(evt)
+        # Issue #6851：改用统一解析（evt → events 行 → chat 内在来源），把真值同时写进
+        # 任务行与 env 快照，使 direct 与 worker 同源——快照带值后即使任务行/回查都落空，
+        # 运行侧仍能拿到事件类型，不再反推入口。
+        _task_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
         if takeover_placeholder:
             # Issue #4360：接管占位 task——绑定本机引擎的 queued 占位。
             # 占位创建本身就是「显式 allow_queue 请求」的落点（调用方已校验），
@@ -10071,6 +10147,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                 runtime_id = 0
         except Exception as _re:
             log.warning(f"Pipeline: direct-engine broadcast rewrite failed seq={seq}: {_re}")
+        # Issue #6851：任务行与 env 快照同源写入真实事件类型（空值不写空串，交由
+        # executor 契约告警），worker/direct 直接从快照读取，无需再反查。接管占位
+        # 任务用的是占位事件类型而非真实来源，不写入快照。
+        if _task_event_type and not takeover_placeholder:
+            env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=runtime_id,
@@ -10147,6 +10228,59 @@ def _resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
     return resolve_scene_id(repo_key, issue_id)
 
 
+def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id: str,
+                                     agent_type: str, scene_id: str, fields) -> None:
+    """Issue #6890：在场景注入之后统一执行「声明→注入→校验→审计」。
+
+    部署/模型声明来自场景 custom_fields；组织成对注入按场景归属判定。
+    审计记录（仅变量名/状态）并入同一份快照，任务详情无需回查场景即可展示。
+    """
+    from src.domains.runtime.pipeline.dispatch_env_declaration import (
+        append_dispatch_env_audit,
+        apply_dispatch_env_declarations,
+        apply_org_env,
+    )
+    try:
+        records = apply_dispatch_env_declarations(
+            env_extra, repo_key=repo_key, agent_type=agent_type,
+            custom_fields=fields)
+    except Exception as _de:
+        log.warning(f"dispatch env declaration apply failed repo={repo_key or '-'}: {_de}")
+        records = []
+    org_scoped = False
+    org_id = ""
+    if scene_id:
+        try:
+            from src.api.pipeline_config import scene_is_org_scoped
+            org_scoped = bool(scene_is_org_scoped(scene_id))
+            if org_scoped:
+                from src.domains.mgmt.public import get_org_id_by_repo_key
+                org_id = get_org_id_by_repo_key(repo_key) or ""
+        except Exception as _oe:
+            log.warning(f"dispatch env org resolve failed scene={scene_id}: {_oe}")
+    try:
+        records = list(records) + apply_org_env(
+            env_extra, org_scoped=org_scoped, org_id=org_id, issue_number=issue_id)
+    except Exception as _oae:
+        log.warning(f"dispatch env org apply failed scene={scene_id}: {_oae}")
+    append_dispatch_env_audit(env_extra, records)
+    # 组装出的 AI_MODELS 携带密钥组件，名字不带敏感后缀，hermes ACP 白名单不会按
+    # GRAPE_/REPO_ 前缀放行；登记到注入侧 allow 清单才能到达执行侧。
+    if env_extra.get("AI_MODELS"):
+        try:
+            import json as _allow_json
+            from src.kernel.scene_custom_env import CUSTOM_ENV_ALLOW_KEY
+            raw = env_extra.get(CUSTOM_ENV_ALLOW_KEY)
+            allow = _allow_json.loads(raw) if raw else {}
+            if not isinstance(allow, dict):
+                allow = {}
+            allow["AI_MODELS"] = env_extra["AI_MODELS"]
+            env_extra[CUSTOM_ENV_ALLOW_KEY] = _allow_json.dumps(
+                allow, ensure_ascii=False)
+        except Exception as _ae:  # noqa: BLE001 - allow list failure must not block dispatch
+            log.warning(f"dispatch env AI_MODELS allow-list failed scene={scene_id}: {_ae}")
+
+
 def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                       agent_type: str = "", scene_id_override: str = "",
                       target_scene_id: str = "", target_scene_name: str = "") -> None:
@@ -10169,6 +10303,8 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
     （`reconcile_task_scene_env` 仍跳过 PR 订阅任务：订阅场景语义由订阅配置决定，
     不按 Issue 归属改写，属本 Issue 范围外的显式豁免，见同名回归用例。）
     """
+    scene_id = ""
+    fields: list = []
     try:
         if scene_id_override:
             try:
@@ -10186,24 +10322,13 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             if target_scene_name:
                 env_extra["TARGET_SCENE"] = str(target_scene_name)
         if not scene_id:
+            _apply_dispatch_declaration_tail(
+                env_extra, repo_key=repo_key, issue_id=issue_id,
+                agent_type=agent_type, scene_id="", fields=[])
             return
-        # Issue #2266：组织流水线技能需要 org 上下文。此前只注入 GRAPE_SCENE_ID，
-        # org-intake/org-dispatch 拿不到 ORG_ID，只能猜（实测 agent 请求
-        # /api/orgs/1|2|3|test_team|testteam/... → 400/404，自动下派失效）。
-        try:
-            from src.api.pipeline_config import scene_is_org_scoped
-            if scene_is_org_scoped(scene_id):
-                from src.domains.mgmt.public import get_org_id_by_repo_key
-                _org_id = get_org_id_by_repo_key(repo_key)
-                if _org_id:
-                    env_extra["GRAPE_ORG_ID"] = _org_id
-                    env_extra["ORG_ID"] = _org_id
-                _num = str(issue_id or "").lstrip("#").strip()
-                if _num.isdigit():
-                    env_extra["ORG_ISSUE_NUMBER"] = _num
-        except Exception as _oe:
-            from src.kernel.config import log as _log
-            _log.warning(f"inject org env failed: {_oe}")
+        # Issue #2266：组织流水线技能需要 org 上下文（org-intake/org-dispatch 读 ORG_ID）。
+        # 成对注入统一在 _apply_dispatch_declaration_tail 的 apply_org_env 单点完成，此处不再
+        # 重复解析，否则同一份 ORG_ID/GRAPE_ORG_ID 会被写两次、口径分散。
         from src.kernel.scene_custom_env import (
             audit_custom_field_injection,
             is_upper_name,
@@ -10230,6 +10355,9 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         # 读 advanced_options 的 custom_fields（统一口径，避免重复裸 SQL）
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
+            _apply_dispatch_declaration_tail(
+                env_extra, repo_key=repo_key, issue_id=issue_id,
+                agent_type=agent_type, scene_id=scene_id, fields=[])
             return
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
         _audited_fields = []
@@ -10321,6 +10449,10 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         # 会把 log 变成整个函数的局部变量，循环内的 log.warning 触发
         # UnboundLocalError，导致首个被拒字段后所有 custom_fields 全部丢失。
         log.warning(f"inject scene env failed: {_e}")
+        fields = []
+    _apply_dispatch_declaration_tail(
+        env_extra, repo_key=repo_key, issue_id=issue_id, agent_type=agent_type,
+        scene_id=scene_id, fields=fields)
 
 
 def _merge_linked_repo_tokens(env: dict, tokens: dict) -> None:
@@ -10455,7 +10587,8 @@ def _task_linked_repos(repo_key: str, issue_id: str, evt: dict,
             resolve_dispatch_context,
         )
         _ctx = context if context is not None else resolve_dispatch_context(
-            repo_key, issue_id, "")
+            repo_key, issue_id, "",
+            carried=carried_implementation or implementation)
         linked = augment_linked_repos_with_target(
             linked, (_ctx or {}).get("target") or {}, repo_key)
     except Exception as _te:  # noqa: BLE001 - 目标仓解析失败不阻断派发，回退普通关联仓
@@ -10543,7 +10676,9 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
             augment_and_inject_target,
             resolve_dispatch_context,
         )
-        _tctx = resolve_dispatch_context(repo_key, issue_id, "")
+        # Issue #6853：Issue 级实现仓声明（carried_context）也要成为目标落点。
+        _tctx = resolve_dispatch_context(
+            repo_key, issue_id, "", carried=_issue_implementation_repo(repo_key, issue_id))
         _linked = _task_linked_repos(repo_key, issue_id, {}, _tctx)
         _tres = augment_and_inject_target(
             repo_key, issue_id, agent_type, env, _linked, "", _tctx)

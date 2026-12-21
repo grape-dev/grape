@@ -92,6 +92,7 @@
   "log_kill_title": "强行终止正在运行的任务",
   "log_close": "✕ 关闭",
   "log_count_suffix": " 条记录",
+  "log_env_missing": "缺失变量",
   "status_connecting": "⏳ 连接中…",
   "status_connected": "🟢 已连接（实时）",
   "status_stream_end": "🔚 日志流结束",

@@ -248,19 +248,139 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
     return _read_registry_plugins(repo_key, user_id)
 
 
-def get_declared_plugins(scene_id: str = "", repo_key: str = "") -> list:
+def _plugin_names(raw) -> list:
+    """期望/已装插件列 → 保序去重的名称列表（解码单点在 resolver.parse_plugin_names）。"""
+    from src.domains.mgmt.plugins.resolver import parse_plugin_names
+    return parse_plugin_names(raw)
+
+
+def parse_runtime_ids(values) -> list[int]:
+    """任意 runtime id 集合（列表 / JSON 串）→ 正整数、保序去重（脏条目丢弃）。"""
+    if isinstance(values, str):
+        try:
+            values = json.loads(values) if values.strip() else []
+        except (TypeError, ValueError):
+            values = [values]
+    out: list[int] = []
+    for value in values or []:
+        try:
+            rid = int(value)
+        except (TypeError, ValueError):
+            rid = 0
+        if rid > 0 and rid not in out:
+            out.append(rid)
+    return out
+
+
+def _installed_plugin_names(repo_key: str = "", runtime_id: int = 0,
+                            user_id: str = "") -> set | None:
+    """目标 runtime 已装载/已安装插件名；无法判定返回 None（未知≠未装载）。
+
+    生产库没有 ``agent_runtimes.installed_plugins`` 自报列（B5 #1088 契约未落库），
+    因此已装事实改走 ``get_installed_plugins``——B5 物化表 → worker 自报 → 安装注册表
+    的既有口径。空结果既可能来自「确实无插件」也可能来自「来源全不可读」，用注册表
+    可读性区分：注册表都读不到才是「未知」，不得当作「未装载」。
+    """
+    try:
+        items = get_installed_plugins(repo_key, runtime_id, _resolve_user_id(user_id))
+    except Exception as _e:  # noqa: BLE001 - 读取失败降级为未知，不误报
+        log.warning(f"plugin_state: installed plugins read failed "
+                    f"(runtime={runtime_id}, repo={repo_key or '-'}): {_e}")
+        return None
+    names = {p["name"] for p in items if p and p.get("name")}
+    if names:
+        return names
+    try:
+        from src.kernel.session_manager import db
+        db.cursor().execute("SELECT 1 FROM grape_t_plugin_registry LIMIT 1").fetchone()
+    except Exception as _e:  # noqa: BLE001 - 注册表不可读 = 事实未知
+        log.warning(f"plugin_state: install registry unavailable -> installed unknown "
+                    f"(runtime={runtime_id}, repo={repo_key or '-'}): {_e}")
+        return None
+    return set()
+
+
+def _runtime_plugin_state(runtime_id: int, repo_key: str = "",
+                          user_id: str = "") -> dict | None:
+    """目标 runtime 的期望与已装插件（角色标签种子并入期望）。
+
+    行不存在或读库失败返回 None（与「无插件」区分）；已装取
+    ``_installed_plugin_names``（B5/注册表口径）；无法判定时为 None（未知），
+    调用方不得当作「已装载」。
+    """
+    if not runtime_id or runtime_id <= 0:
+        return None
+    try:
+        from src.domains.runtime import public as _rt
+        row = _rt.read_one_any("agent_runtimes_plugin_state", (int(runtime_id),))
+    except Exception as _e:  # noqa: BLE001 - 读失败降级为「未知」，不阻断能力清单
+        log.warning(f"plugin_state: plugin state read failed (runtime={runtime_id}): {_e}")
+        return None
+    if row is None:
+        return None
+    desired = set(_plugin_names(row[0]))
+    try:
+        tags = row[1]
+        if isinstance(tags, str):
+            tags = json.loads(tags) if tags else []
+        if not isinstance(tags, list):
+            tags = []
+        from src.domains.mgmt.plugins.resolver import desired_plugins_for_tags
+        desired.update(desired_plugins_for_tags(tags))
+    except Exception as _e:  # noqa: BLE001 - 种子派生失败只丢种子，不误判已装
+        log.warning(f"plugin_state: desired_plugin seed derive failed (runtime={runtime_id}): {_e}")
+    installed = _installed_plugin_names(repo_key, int(runtime_id), user_id)
+    return {"desired": desired, "installed": installed}
+
+
+def _node_pending_names(node: dict) -> set:
+    """节点保存时被降级为 ``plugin_pending`` 的插件名（未安装/不在市场）。"""
+    from src.domains.mgmt.plugins.resolver import normalize_plugin_names
+    return set(normalize_plugin_names(node.get("plugin_pending") or []))
+
+
+def _node_matches_role(node: dict, agent_type: str) -> bool:
+    if not agent_type:
+        return False
+    return node.get("id") == agent_type or node.get("tag") == agent_type
+
+
+def get_declared_plugins(scene_id: str = "", repo_key: str = "",
+                         runtime_id: int = 0, agent_type: str = "",
+                         include_pending: bool = True,
+                         fallback_all: bool = True,
+                         user_id: str = "") -> list:
+    """场景节点声明的插件（status=declared / pending_load / declared_not_loaded）。
+
+    传入 runtime_id 时按目标 runtime 的已装口径（B5/注册表；见
+    ``_installed_plugin_names``）判定是否已装载：期望列里有、尚未装载的标
+    ``pending_load``；期望列里也没有的标 ``declared_not_loaded``——「声明已保存但
+    执行侧不会装载」的显式信号，只有真正装载后才消除。已装事实无法判定时
+    ``loaded_unknown=True``（status 保持 declared），与「已装载」不混同。agent_type
+    非空时只取该角色节点；fallback_all=True 时无匹配节点回落全场景（存量自定义 tag
+    只读展示），写/信号路径传 False 只认本角色节点，避免把其它节点的声明写进该
+    runtime。include_pending=False 跳过保存时已降级的 ``plugin_pending`` 项（未安装/
+    不在市场，执行侧本就不会装载）。
+    """
     if not scene_id:
         return []
     try:
         from src.api.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id, repo_key=repo_key) or {}
-        nodes = cfg.get("nodes") or []
+        nodes = [n for n in (cfg.get("nodes") or []) if isinstance(n, dict)]
     except Exception:
         return []
+    if agent_type:
+        matched = [n for n in nodes if _node_matches_role(n, agent_type)]
+        if matched:
+            nodes = matched
+        elif not fallback_all:
+            return []
+    state = _runtime_plugin_state(runtime_id, repo_key, user_id) if runtime_id else None
+    installed = state["installed"] if state else None
     items, seen = [], set()
     for node in nodes:
-        if not isinstance(node, dict):
-            continue
+        pending = set() if include_pending else _node_pending_names(node)
         plugins = node.get("plugins") or []
         if isinstance(plugins, str):
             plugins = [plugins]
@@ -268,15 +388,27 @@ def get_declared_plugins(scene_id: str = "", repo_key: str = "") -> list:
             if not isinstance(p, str) or not p.strip():
                 continue
             name = p.strip()
-            if name in seen:
+            if name in seen or name in pending:
                 continue
             seen.add(name)
+            unknown = installed is None
+            not_loaded = installed is not None and name not in installed
+            pending_load = (not_loaded and name in state["desired"])
+            if pending_load:
+                status = "pending_load"
+            elif not_loaded:
+                status = "declared_not_loaded"
+            else:
+                status = "declared"
             items.append({
                 "name": name,
                 "version": "",
                 "capabilities": "",
                 "hooks": ["scene_node"],
-                "status": "declared",
+                "status": status,
+                "declared_not_loaded": not_loaded,
+                "pending_load": pending_load,
+                "loaded_unknown": unknown,
                 "health": "unknown",
                 "fingerprint": "",
                 "source": "node_plugins",
@@ -286,6 +418,170 @@ def get_declared_plugins(scene_id: str = "", repo_key: str = "") -> list:
         if len(items) >= PLUGIN_LIST_MAX:
             break
     return items
+
+
+def _scene_target_runtime_ids(scene_id: str, agent_type: str, repo_key: str = "",
+                              user_id="") -> tuple[list, bool]:
+    """场景节点当前可执行的 runtime id 列表 + 是否绑定但无健康引擎。
+
+    返回 ``(ids, bound_unresolved)``：``bound_unresolved=True`` 表示节点配置了引擎
+    绑定但解析不到可用实例（全离线）——此时声明插件必然无法装载。
+    """
+    try:
+        uid = int(user_id or 0)
+    except (TypeError, ValueError):
+        uid = 0
+    try:
+        from src.domains.runtime.public import get_scene_pool_engine_ids
+        raw = get_scene_pool_engine_ids(scene_id, agent_type, repo_key=repo_key, user_id=uid)
+    except Exception as _e:  # noqa: BLE001 - 解析失败按无目标处理，不误报
+        log.warning(f"plugin_state: scene pool resolve failed (scene={scene_id}): {_e}")
+        return [], False
+    if isinstance(raw, str):
+        if not raw.strip():
+            return [], False
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return [], False
+        return parse_runtime_ids(parsed), False
+    if raw is None:
+        return [], True
+    return [], False
+
+
+def _role_broadcast_runtime_ids(agent_type: str, repo_key: str = "",
+                               user_id="") -> list:
+    """可认领该角色的在线广播候选引擎（未绑定节点的目标集），范围与派发同尺。
+
+    仅取 current repo/user scope 内的引擎（``_selector_scope_blocks``）——否则
+    跨仓库/跨用户的同角色引擎会被算进目标集，未装载信号对其永久误报。
+    """
+    try:
+        from src.domains.runtime.engine.engine_select import (
+            broadcast_claim_role_runtime_ids)
+        try:
+            uid = int(user_id or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        return broadcast_claim_role_runtime_ids(agent_type, repo_key=repo_key, user_id=uid)
+    except Exception as _e:  # noqa: BLE001 - 探测失败按无法确认目标集处理
+        log.warning(f"plugin_state: role broadcast candidates resolve failed "
+                    f"(agent={agent_type}): {_e}")
+        return []
+
+
+def _resolve_target_runtime_ids(scene_id: str, agent_type: str, repo_key: str = "",
+                                user_id="", runtime_ids=None) -> tuple[list, bool]:
+    """声明插件的目标 runtime 集合 + 是否存在可装载目标。
+
+    顺序（与派发同源）：显式 runtime_ids > 节点绑定引擎 > 可认领该角色的在线广播
+    候选（同 repo/user scope）。``bound_unresolved``（绑定节点但全部离线/解析为空）
+    **不回落广播**——绑定是硬约束，回落会把声明写进未绑定引擎。返回
+    ``(rids, resolved)``：resolved=False 表示没有任何目标能装载，调用方须按
+    「全部声明未装载」处理（与 ``declared_not_loaded_plugins`` 同口径）。
+    """
+    rids = parse_runtime_ids(runtime_ids)
+    if rids:
+        return rids, True
+    if not agent_type:
+        return [], False
+    rids, bound_unresolved = _scene_target_runtime_ids(
+        scene_id, agent_type, repo_key, user_id)
+    if rids:
+        return rids, True
+    if bound_unresolved:
+        return [], False
+    rids = _role_broadcast_runtime_ids(agent_type, repo_key, user_id)
+    return rids, bool(rids)
+
+
+def _declared_not_loaded_for_targets(names: list, rids: list, repo_key: str,
+                                     user_id="") -> list:
+    """名字在目标 runtime 中未装载的子集；已装事实全部无法判定 → 未知，返回 []。"""
+    installed_sets = []
+    for rid in rids:
+        state = _runtime_plugin_state(rid, repo_key, user_id)
+        if state is None or state["installed"] is None:
+            continue
+        installed_sets.append(state["installed"])
+    if not installed_sets:
+        return []
+    loaded = set.intersection(*installed_sets)
+    return [n for n in names if n not in loaded]
+
+
+def declared_not_loaded_plugins(scene_id: str, agent_type: str = "", repo_key: str = "",
+                                runtime_ids=None, user_id="") -> list:
+    """场景节点声明但目标 runtime 未装载的插件名（显式 declared-not-loaded）。
+
+    目标集：显式 runtime_ids > 节点绑定引擎 > 可认领该角色的在线广播候选（同
+    repo/user scope；见 ``_resolve_target_runtime_ids``）。已装取目标 runtime 的已装
+    口径（B5/注册表）；任一**可判定**的目标未装载即列出。目标集无法解析（节点绑定
+    全灭 / 无候选引擎）→ 全部声明——没有引擎能装载，属实打实的未装载。目标已装事实
+    无法判定（未知）→ 不计入信号，未知不得当作未装载。
+    """
+    declared = get_declared_plugins(scene_id, repo_key, agent_type=agent_type,
+                                    include_pending=False, fallback_all=False)
+    names = [d["name"] for d in declared]
+    if not names:
+        return []
+    rids, resolved = _resolve_target_runtime_ids(
+        scene_id, agent_type, repo_key, user_id, runtime_ids=runtime_ids)
+    if not resolved:
+        return names
+    return _declared_not_loaded_for_targets(names, rids, repo_key, user_id)
+
+
+def reconcile_declared_plugins(runtime_ids, scene_id: str, repo_key: str = "",
+                               agent_type: str = "", user_id="") -> dict:
+    """派发/任务环境组装时把场景节点声明插件合并进目标 runtime 的期望插件列。
+
+    只追加缺失项，跳过保存时已降级的 ``plugin_pending`` 项；合并走单条 CAS 写，
+    保留控制台并发写入的既有声明。目标集与 ``declared_not_loaded_plugins`` 共用
+    ``_resolve_target_runtime_ids``：显式 id 池优先，未绑定节点按可认领该角色的
+    在线广播候选解析，绑定节点全部离线（``bound_unresolved``）不回落广播。返回
+    ``{"reconciled", "runtimes", "declared_not_loaded"}``——``declared_not_loaded``
+    与 ``declared_not_loaded_plugins`` 同口径，无任何目标引擎可装载时即全部声明。
+    """
+    result = {"reconciled": 0, "runtimes": {}, "declared_not_loaded": []}
+    declared = get_declared_plugins(scene_id, repo_key, agent_type=agent_type,
+                                    include_pending=False, fallback_all=False)
+    names = [d["name"] for d in declared]
+    if not names:
+        return result
+    rids, resolved = _resolve_target_runtime_ids(
+        scene_id, agent_type, repo_key, user_id, runtime_ids=runtime_ids)
+    if not resolved:
+        result["declared_not_loaded"] = names
+        return result
+    from src.domains.runtime import public as _rt
+    for rid in rids:
+        try:
+            merged = _rt.merge_desired_plugins(rid, names)
+            if not merged.get("found"):
+                result["runtimes"][rid] = {"added": [], "desired_plugins": [],
+                                           "error": "runtime_not_found"}
+                continue
+            if merged.get("error"):
+                # CAS 重试耗尽：声明未进期望列，必须留痕，不能当作成功（added=[] 同形）
+                log.warning(f"plugin_state: reconcile cas conflict (runtime={rid}, "
+                            f"scene={scene_id}, names={names})")
+                result["runtimes"][rid] = {"added": [], "desired_plugins": [],
+                                           "error": merged["error"]}
+                continue
+            result["runtimes"][rid] = {
+                "added": merged["added"],
+                "desired_plugins": merged["desired_plugins"]}
+            result["reconciled"] += len(merged["added"])
+        except Exception as _e:  # noqa: BLE001 - 单个 runtime 失败不阻断派发链
+            log.warning(f"plugin_state: reconcile failed (runtime={rid}, scene={scene_id}): {_e}")
+            result["runtimes"][rid] = {"added": [], "desired_plugins": [], "error": str(_e)}
+    if result["reconciled"]:
+        invalidate_plugin_cache()
+    result["declared_not_loaded"] = _declared_not_loaded_for_targets(
+        names, rids, repo_key, user_id)
+    return result
 
 
 def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
@@ -312,7 +608,8 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     except Exception:
         installed = []
     try:
-        declared = get_declared_plugins(scene_id, repo_key)
+        declared = get_declared_plugins(
+            scene_id, repo_key, runtime_id=runtime_id, user_id=user_id)
     except Exception:
         declared = []
     merged, seen = [], set()

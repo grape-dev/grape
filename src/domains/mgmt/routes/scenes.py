@@ -818,6 +818,9 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
+            "worker_active": _dec.get("worker_active"),
+            "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         })
         if health_score is None and _dec.get("health_score") is not None:
             entry["health_score"] = int(_dec.get("health_score"))
@@ -5709,6 +5712,23 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
                        if target in (str(n.get("id") or ""),
                                      str(n.get("tag") or ""))), None)
     pending = list((node_after or {}).get("plugin_pending") or [])
+    # Issue #6913：声明不等于装载——保存后显式标出目标 runtime 不会装载的插件，
+    # 避免「保存成功、无 pending、无错误」的静默失效（派发时会 reconcile 进期望插件）。
+    # 解析失败保持 None 并附错误位：空列表是「全部已装载」，不能与「无法判定」同形。
+    declared_not_loaded = None
+    declared_not_loaded_error = ""
+    try:
+        from src.domains.runtime.engine.plugin_state import declared_not_loaded_plugins
+        # 角色 = 派发阶段的 tag（engine_capabilities 标签匹配的角色），节点 id 只是
+        # 场景内唯一键，标准场景 id≠tag（如 id=org_dispatch/tag=coding），用 id 会把
+        # 已绑定引擎误判为角色无候选，声明被无条件报为不会装载。
+        _role = ((node_after or {}).get("tag") or (node_after or {}).get("id")
+                 or target)
+        declared_not_loaded = declared_not_loaded_plugins(
+            scene_id, _role, repo_key=repo_key, user_id=user.get("id") or "")
+    except Exception as _dnl:
+        declared_not_loaded_error = str(_dnl)
+        log.warning(f"scene_node_plugins_set declared-not-loaded resolve failed: {_dnl}")
     log.info(f"scene node plugins set: scene={scene_id} repo={repo_key} node={target} "
              f"{before.get('plugins')}->{plugins} by={user.get('username')}")
     try:
@@ -5719,6 +5739,7 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
                     "before_plugins": before.get("plugins"),
                     "after_plugins": plugins,
                     "plugin_pending": pending,
+                    "plugin_declared_not_loaded": declared_not_loaded,
                     "operator": user.get("username") or ""})
     except Exception as _ae:  # noqa: BLE001 - 审计失败不回滚写操作
         log.warning(f"scene_node_plugins_set audit failed (write kept): {_ae}")
@@ -5730,6 +5751,8 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
         "before": before,
         "plugins": plugins,
         "plugin_pending": pending,
+        "plugin_declared_not_loaded": declared_not_loaded,
+        "plugin_declared_not_loaded_error": declared_not_loaded_error,
         "nodes": after_nodes,
     }
 
@@ -6127,6 +6150,7 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                 "default_value": _pdecl.get("default_value", ""),
                 "description": _pdecl.get("description", ""),
                 "bind_repo": _pdecl.get("bind_repo", ""),
+                "declaration": _pdecl.get("declaration", ""),
             })
     # 2) preset 项字段锁定：name/scope/is_secret/preset 以声明为准，仅 value 取前端提交（或旧值）
     for _f in _custom_fields:
@@ -6141,6 +6165,7 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
             _f["is_secret"] = _pdecl.get("is_secret", False)
         _f["description"] = _pdecl.get("description", "")
         _f["bind_repo"] = _pdecl.get("bind_repo", "")
+        _f["declaration"] = _pdecl.get("declaration", "")
         if not _f.get("value") or _f.get("value") in ("********", "#####"):
             _f["value"] = _old_v or _pdecl.get("default_value", "")
     # 3) 非 preset 项显式标注 preset=false

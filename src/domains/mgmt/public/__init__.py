@@ -8426,6 +8426,17 @@ def scene_list(repo_key: str = "", limit: int = None, offset: int = 0, q: str = 
                  sort=sort, minimal=minimal) or []
 
 
+def scene_options_for_repos(repo_keys: list, q: str = "") -> list:
+    """仓库关联场景的全量去重选项（issue 列表场景筛选取值域）。
+
+    跨域单点：调用方传入仓库键候选集（可含跨平台别名副本），按 scene_id 去重，
+    q 过滤展示名/名称/描述，不分页。返回 [{id, name, scene_name}]。
+    """
+    from src.domains.mgmt.pipeline_config import get_scene_options_for_repos as _impl
+
+    return _impl(repo_keys, q=q) or []
+
+
 def scene_by_id(scene_id: str, repo_key: str = "") -> dict:
     """按 scene_id 取单个仓库场景（缺省回退官方模板）。"""
     from src.domains.mgmt.pipeline_config import _query_scene_by_id as _impl

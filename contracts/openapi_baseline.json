@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 464,
-  "min_endpoint_count": 417,
+  "endpoint_count": 465,
+  "min_endpoint_count": 418,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #7401: union merge of weekly-mys batch 1217-2 (11 PRs) with dev security series",
-  "source_commit": "3bc6418fc"
+  "change_reason": "Issue #6734 add worker max-concurrent credential endpoint; Issue #6859 document PUT review anchor auth (qa/sre, 403); Issue #6905 restrict reactivate to worker session and unify 409 reason mapping",
+  "source_commit": "afee09cd3b"
 }

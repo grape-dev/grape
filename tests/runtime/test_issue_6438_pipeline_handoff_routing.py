@@ -85,27 +85,46 @@ def test_event_pipeline_handoff_forwards_target_fields_and_carried_context(monke
     assert payload["carried_context"] == {"spec_ref": "spec-6438", "rating": "ready"}
 
 
-# ─────────────── 路径 2：mgmt 命中返回可执行 a2a redirect 指引 ───────────────
+# ─────────────── 路径 2：mgmt 命中改为反代 event；失败给出可改道端点 ───────────────
 
-def test_mgmt_pipeline_handoff_returns_executable_a2a_redirect():
-    from src.api import grape_server
+def test_mgmt_pipeline_handoff_reverse_proxies_to_event():
+    """Issue #6986：mgmt 路由不再返回 405，而是反代 event 并回传上游结果。"""
+    import httpx
+    from src.api import pipeline_handoff_proxy as proxy
 
-    handler = next(
-        r.endpoint for r in grape_server.app.routes
-        if getattr(r, "path", "") == "/api/pipeline/handoff"
-        and "POST" in (getattr(r, "methods", set()) or set()))
-    resp = asyncio.run(handler())
-    assert resp.status_code == 405
-    body = json.loads(resp.body)
+    captured = {}
 
-    assert body["error_code"] == "A2A_PIPELINE_HANDOFF_NOT_ROUTED"
-    assert body["alternative"].startswith("POST /api/a2a")
-    assert set(body["missing_fields"]) == {"target_scene_id", "target_node"}
-    example = body["example"]
-    assert example["payload"]["target_scene_id"]
-    assert example["payload"]["target_node"]
-    assert "carried_context" in example["payload"]
-    assert "target_scene_id" in body["hint"] and "target_node" in body["hint"]
+    def _upstream(request):
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"status": "ok", "seq": 9})
+
+    proxy._UPSTREAM_TRANSPORT = httpx.MockTransport(_upstream)
+    try:
+        from src.api import grape_server
+        handler = next(
+            r.endpoint for r in grape_server.app.routes
+            if getattr(r, "path", "") == "/api/pipeline/handoff"
+            and "POST" in (getattr(r, "methods", set()) or set()))
+        scope = {
+            "type": "http", "method": "POST", "path": "/api/pipeline/handoff",
+            "headers": [(b"authorization", b"Bearer tk_x"),
+                        (b"content-type", b"application/json")],
+            "query_string": b"",
+        }
+
+        async def _receive():
+            return {"type": "http.request", "body": b'{"agent":"coding"}',
+                    "more_body": False}
+
+        from starlette.requests import Request
+        resp = asyncio.run(handler(Request(scope, _receive)))
+        assert resp.status_code == 200
+        assert json.loads(resp.body) == {"status": "ok", "seq": 9}
+        assert captured["url"].endswith("/api/pipeline/handoff")
+        assert captured["auth"] == "Bearer tk_x"
+    finally:
+        proxy._UPSTREAM_TRANSPORT = None
 
 
 # ─────────────── 路径 3：mgmt live 契约与静态契约对齐 ───────────────

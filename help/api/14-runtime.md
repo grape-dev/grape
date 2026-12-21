@@ -166,6 +166,22 @@
 | 出参 | `[{name, display_name, roles: ["vod","issue","coding","qa","sre"]}, ...]` |
 | 返回 | 200 |
 
+### GET /api/runtime/pr-review-anchor — 查询逐 PR 审查锚点
+
+> scope：`grape_` API Key / JWT，或绑定仓库作用域的 `tk_` 会话 token
+
+| Query | `repo_key`（可选；会话 token 省略取绑定仓）、`pr_number` int |
+| 出参 | `{"ok": true, "anchor": {repo_key, pr_number, reviewed_head_sha, anchor_source, updated_by, updated_at}}` |
+| 返回 | 200；404 + `error_code=PR_REVIEW_ANCHOR_NOT_FOUND`；503 读失败 |
+
+### PUT /api/runtime/pr-review-anchor — 写入逐 PR 审查锚点
+
+> scope：`grape_` API Key / JWT，或绑定仓库作用域且 `agent_type ∈ {qa, sre}` 的 `tk_` 会话 token
+
+| 请求体 | `{repo_key?, pr_number, reviewed_head_sha (40 位 sha), anchor_source?, updated_by?}`（非管理员忽略 `updated_by` 与 `anchor_source`：写入方取当前身份、来源固定 `platform_anchor`） |
+| 出参 | `{"ok": true, "anchor": {repo_key, pr_number, reviewed_head_sha, anchor_source, updated_by, updated_at}}` |
+| 返回 | 200；400 + `error_code=PR_REVIEW_ANCHOR_INVALID`；403（会话 `agent_type` 非 qa/sre，或用户级身份无仓库权限）；503 读/写失败 |
+
 ---
 
 ## 错误返回（全端点通用）

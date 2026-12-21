@@ -156,7 +156,7 @@ def _sha_aligned(a: str, b: str) -> bool:
     return same_commit(a, b)
 
 
-def _extract_sha_from_text(*texts) -> str:
+def extract_sha_from_text(*texts) -> str:
     for text in texts:
         if not text:
             continue
@@ -251,10 +251,10 @@ def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
             if val:
                 return val
         ctx = str(payload.get("context") or "")
-        sha = _extract_sha_from_text(ctx)
+        sha = extract_sha_from_text(ctx)
         if sha:
             return sha
-    return _extract_sha_from_text(result, summary)
+    return extract_sha_from_text(result, summary)
 
 
 # Issue #5202：轮次维度与幂等键解析（QA 派发门禁 / 结论读路径共用）。

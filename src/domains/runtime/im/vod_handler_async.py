@@ -309,6 +309,9 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     # DEVOPS_EVENT_TYPE/GRAPE_WORK_BRANCH）。ACCOUNT=触发人账号（≠ repo_key）；
     # ISSUE_NUMBER 供 executor 解析内部 GRAPE_ISSUE_ID，work_branch 由 executor 按场景回退。
     _contract_env = {}
+    # Issue #6851：VOD 真实事件来源随快照下发（空 type 键不再吞掉真值，回退 vod_signal）。
+    _vod_event_type = str(evt.get("type") or evt.get("event_type") or "vod_signal").strip()
+    _contract_env["DEVOPS_EVENT_TYPE"] = _vod_event_type
     _vod_actor = str(evt.get("actor") or "").strip()
     if _vod_actor:
         _contract_env["ACCOUNT"] = _vod_actor
@@ -339,7 +342,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                 repo_key=repo_key, agent_type="vod", skill=skill,
                 prompt=prompt, cwd=wsd,
                 runtime_session_id=runtime_session_id,
-                event_type=evt.get("type", "vod_signal"),
+                event_type=_vod_event_type,
                 account=repo_key, user_id=0,
                 repo_gitcode_token=_queue_repo_token,
                 skill_path=skill_path or "",
@@ -385,7 +388,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                               "engine_id": int(engine_id or 0)})
         _mu.start()
         async for event_type, data in consume_stream_async(prompt, wsd, runtime_session_id, skill,
-                                                           event_type=str(evt.get("type") or "vod_signal"),
+                                                           event_type=_vod_event_type,
                                                            backend_name=_be, account=repo_key,
                                                            bot_token=repo_token, user_token=_user_token,
                                                            agent_name="VOD Agent",

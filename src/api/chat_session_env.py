@@ -49,13 +49,18 @@ def chat_session_env_extra(user_id: int, conv_id: str, repo_key: str, *,
                            runtime_id: int = 0, issue_number="") -> dict:
     """任务会话（真实仓库）chat 会话凭据注入。
 
-    返回 env dict：恒含 USER_ID / CONVERSATION_ID / GRAPE_SERVER_URL；repo_key 为真实仓库时
+    返回 env dict：恒含 USER_ID / CONVERSATION_ID / DEVOPS_EVENT_TYPE(=chat) / GRAPE_SERVER_URL；repo_key 为真实仓库时
     附加 REPO_FULL_NAME / REPO_OWNER / REPO_NAME、GRAPE_SESSION_TOKEN（tk_，
     session_key=`conv:{conv_id}`）与 GRAPE_CLI_MODE=WORKER；任务会话且 Issue 编号为纯数字时
     附加 ISSUE_NUMBER。伪仓库/空仓库不注入 REPO_* / ISSUE_NUMBER（键不出现）。
     各外部解析抛异常时仅缺对应字段、不抛，chat 仍可正常回复。
     """
-    env = {"USER_ID": str(user_id), "CONVERSATION_ID": conv_id or ""}
+    # Issue #6851：会话（chat）任务的真实事件来源就是一条会话消息，统一注入 chat。
+    # 会话 env 快照此前不含 DEVOPS_EVENT_TYPE，其取值全靠各调用方另行透传
+    # task.event_type / event_type；集中在此注入后，worker 与直连都从同一快照
+    # 读取，缺值时 executor 契约层另有结构化告警，不再静默降级。
+    env = {"USER_ID": str(user_id), "CONVERSATION_ID": conv_id or "",
+           "DEVOPS_EVENT_TYPE": "chat"}
 
     # 恒注入业务 API 基址（Issue #1577：GRAPE_SERVER_URL 承载业务端点，非 runtime 回连地址）；
     # 解析失败仅缺该键，不中断聊天。

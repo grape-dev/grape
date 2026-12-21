@@ -205,6 +205,7 @@
     "grape_t_task_commit_bindings": "runtime",
     "grape_t_pr_failure_disposition": "runtime",
     "grape_t_pr_intervention_ticket": "runtime",
+    "grape_t_pr_review_anchor": "runtime",
     "grape_t_sandbox_lifecycle_events": "runtime",
     "grape_t_issue_external_sync": "runtime",
     "grape_t_worker_instances": "runtime",
