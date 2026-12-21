@@ -210,6 +210,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 
 const props = defineProps({ api: { type: Function, required: true }, t: { type: Function, required: true } })
+const t = props.t
 const tabs = [
   { id: 'overview', labelKey: 'authz.tab_overview' },
   { id: 'metrics', labelKey: 'authz.tab_metrics' },

@@ -17,6 +17,12 @@ from src.api.authz_pep import AuthzUnavailable
 from src.api.authz_pep_guard import guard_scope
 from src.api.deps import get_current_user_or_api_key, require_jwt_only
 
+# <undecided: 需要绑定规模实测>；旧值为 10000。
+BINDING_SIMULATION_LIMIT = 10000
+# <undecided: 需要绑定规模实测>；旧值为 5000。
+BINDING_LIST_LIMIT = 5000
+
+
 router = APIRouter(prefix="/api/authz", tags=["authz"])
 
 
@@ -324,7 +330,7 @@ def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_o
                ((authz_local.role_capabilities(req.role_code, req.org_id) or {}).get("items") or [])
                if c.get("code")}
         new = set(req.capabilities or [])
-        bindings = [b for b in service.list_bindings(limit=10000)
+        bindings = [b for b in service.list_bindings(limit=BINDING_SIMULATION_LIMIT)
                     if b.get("bundle_code") == req.role_code and b.get("status") == "active"]
         added: set[str] = set()
         removed: set[str] = set()
@@ -435,7 +441,7 @@ def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
              scope_prefix: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.grant", scope_prefix or scope_ref or _org(""))
-        items = authz_local.list_bindings(scope_ref, subject_ref, limit=5000)
+        items = authz_local.list_bindings(scope_ref, subject_ref, limit=BINDING_LIST_LIMIT)
         if scope_prefix:
             items = [i for i in items if str(i.get("scope_ref") or "").startswith(scope_prefix)]
         if status:

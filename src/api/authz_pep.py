@@ -39,9 +39,11 @@ def check(*, subject: str, capability: str, scope: str,
     except Exception:
         domain = None
     try:
-        if domain in (None, "mgmt"):
+        if domain == "mgmt":
             from src.domains.authz import facade
             return facade.check(payload)
+        if domain not in ("runtime", "insight"):
+            raise AuthzUnavailable(f"AUTHZ_PROCESS_DOMAIN_UNKNOWN: {domain!r}")
         # 2.2 / A11：runtime/insight 只能走 GSB，不在本进程访问 authz DB。
         global _GSB_CLIENT
         if _GSB_CLIENT is None:

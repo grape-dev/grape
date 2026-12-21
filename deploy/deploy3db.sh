@@ -123,6 +123,11 @@ start_one() {
     insight) _mig_owner="insight" ;;
     *)       _mig_owner="" ;;
   esac
+  if [ "$role" = "mgmt" ]; then
+    export GRAPE_AUTHZ_DSN="${GRAPE_AUTHZ_DSN:-$dsn}"
+  else
+    unset GRAPE_AUTHZ_DSN
+  fi
   # 主库也指向该角色的 stage 库（三库模式下进程主库=本域库，*_any 原语再走各自 DSN）
   _c=${dsn#mysql://}; _u=${_c%%:*}; _r=${_c#*:}; _p=${_r%%@*}; _hp=${_r#*@}
   _h=${_hp%%:*}; _pp=${_hp#*:}; _pp=${_pp%%/*}; _d=${_hp#*/}
@@ -266,6 +271,8 @@ if [ -f scripts/authz_reconcile.py ]; then
     if [ "$_SYSTEMD_MODE" = "1" ]; then
       systemctl restart grape@mgmt 2>/dev/null || true
       _wait_healthy || true
+    else
+      GRAPE_AUTHZ_DSN="$GRAPE_DSN_MGMT" "$PY" scripts/authz_backfill_api_keys.py --apply || true
     fi
   else
     echo "[3db] WARN: authz reconcile failed（不阻断部署，需人工检查）" >&2

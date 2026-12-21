@@ -28,7 +28,16 @@ _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
 # <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；允许部署覆盖。
-AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "10"))
+def _connect_timeout_seconds() -> int:
+    raw = os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT_SECONDS",
+                         os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "10"))
+    try:
+        return max(1, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 10
+
+
+AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = _connect_timeout_seconds()
 
 
 def target() -> str:

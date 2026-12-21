@@ -524,6 +524,10 @@ def backfill_legacy_api_keys() -> dict:
     The meta marker makes this run once; keys created afterwards stay ungranted.
     """
     c = db.conn()
+    # api_tokens belongs to the mgmt main DB; authz tables may live in their own
+    # sqlite connection in local/test setups, so read token facts from the main DB.
+    from src.kernel import session_manager as _sm
+    _main = _sm.db
     # The cutoff freezes the legacy key set; later-created keys are never auto-granted.
     # No completion marker: reconcile may add owner bindings after startup, so each
     # startup retries keys still lacking active bindings.
@@ -531,14 +535,15 @@ def backfill_legacy_api_keys() -> dict:
     if row:
         cutoff = int(row["v"] or 0)
     else:
-        cutoff = int((c.execute("SELECT COALESCE(MAX(id),0) AS n FROM api_tokens").fetchone() or {}).get("n") or 0)
+        max_row = _main.execute("SELECT COALESCE(MAX(id),0) AS n FROM api_tokens").fetchone()
+        cutoff = int((max_row["n"] if max_row else 0) or 0)
         c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES('api_key_legacy_backfill_cutoff', ?)", (str(cutoff),))
         c.commit()
     import uuid as _uuid
-    keys = c.execute("SELECT id, user_id FROM api_tokens WHERE revoked=0 AND id <= ? ORDER BY id", (cutoff,)).fetchall()
+    keys = _main.execute("SELECT id, user_id FROM api_tokens WHERE revoked=0 AND id <= ? ORDER BY id", (cutoff,)).fetchall()
     copied = 0
     for k in keys:
-        kid, owner = str(k["id"]), str(k.get("user_id") or "")
+        kid, owner = str(k["id"]), str(k["user_id"] or "")
         if not owner:
             continue
         ref = f"key:{kid}"

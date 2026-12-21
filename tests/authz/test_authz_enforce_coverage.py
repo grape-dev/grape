@@ -81,6 +81,7 @@ def test_allowlist_flat_string_value_degrades(monkeypatch, tmp_path, caplog):
 def test_shadow_deny_writes_decision_log(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
     monkeypatch.setenv("GRAPE_AUTHZ_MODE", "shadow")
+    monkeypatch.setenv("GRAPE_PROCESS_ROLE", "mgmt")
     from src.api import authz_pep
     from src.domains.authz import db, service
 
@@ -109,6 +110,7 @@ def test_enforce_modules_deny_org_member_write(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
     monkeypatch.setenv("GRAPE_AUTHZ_MODE", "shadow")
     monkeypatch.setenv("GRAPE_AUTHZ_ENFORCE_MODULES", "org.member,org.role")
+    monkeypatch.setenv("GRAPE_PROCESS_ROLE", "mgmt")
     from fastapi.testclient import TestClient
 
     from src.api import authz_config

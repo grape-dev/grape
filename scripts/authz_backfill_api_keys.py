@@ -55,7 +55,14 @@ def main() -> int:
                         database=(u.path or "").lstrip("/"), cursorclass=pymysql.cursors.DictCursor)
     try:
         with c.cursor() as cur:
-            keys = _rows(cur, "SELECT id, user_id, name FROM api_tokens WHERE revoked=0 ORDER BY id")
+            cur.execute("SELECT v FROM grape_t_auth_meta WHERE k='api_key_legacy_backfill_cutoff'")
+            cut = cur.fetchone()
+            if cut:
+                cutoff = int(cut.get("v") or 0)
+            else:
+                cur.execute("SELECT COALESCE(MAX(id),0) AS n FROM api_tokens")
+                cutoff = int((cur.fetchone() or {}).get("n") or 0)
+            keys = _rows(cur, "SELECT id, user_id, name FROM api_tokens WHERE revoked=0 AND id <= ? ORDER BY id", (cutoff,))
             if args.limit:
                 keys = keys[:args.limit]
             planned = []

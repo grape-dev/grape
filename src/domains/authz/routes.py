@@ -93,8 +93,12 @@ class CheckRequest(BaseModel):
     task_id: str | None = None
 
 
+# <undecided: 需要单次判定批大小分布实测>；旧值为 200。
+CHECK_BATCH_MAX_ITEMS = 200
+
+
 class CheckBatchRequest(BaseModel):
-    items: list[CheckRequest] = Field(default_factory=list, max_length=200)
+    items: list[CheckRequest] = Field(default_factory=list, max_length=CHECK_BATCH_MAX_ITEMS)
 
 
 class SubjectUpsert(BaseModel):
