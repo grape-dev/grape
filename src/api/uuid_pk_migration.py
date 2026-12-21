@@ -17,8 +17,10 @@
   不强转 TEXT→VARCHAR，全新库零改动）；
 - destructive_ddl_hook：危险 DDL 统一入口——MySQL 的 MODIFY 与 SQLite 引用表的
   RENAME/DROP 都经它下发。缺省（None）取 `db_setup._destructive_ddl`，即框架的
-  cleanup 门槛：被拦下（False）raise 不盖章（下次启动重试）；钩子对非 MDL 异常
-  fail-open 返回 True，故转换后必须复检列型，不误报成功。
+  cleanup 门槛：门槛未过返回 False → 本模块 raise 不盖章（下次启动重试）；执行
+  异常（含 MDL 超时）向上抛出；仅「已达目标态」的错误码（重复删列/建列、列
+  不存在等）记日志后返回 True。该 True 由错误码推定、不代表列型已变，故 MODIFY
+  后必须复检列型与长度，未变即 raise，不误报成功。
 
 幂等判据（三态，二次跑零写入）：
 - fresh 库（表不存在）→ 各步骤逐项跳过，走新 DDL
@@ -292,8 +294,8 @@ class UuidPkMigration:
             if default not in (None, "") and target.lower().startswith("varchar"):
                 suffix += f" DEFAULT '{default}'"
             self._dangerous_ddl(c, f"ALTER TABLE {table} MODIFY {col} {target}{suffix}")
-            # fail-open 兜底：_destructive_ddl 对非 MDL 异常只记 WARNING 仍返回 True——
-            # 「转换成功」必须复检列型（含长度），否则把失败读成成功（不盖章靠这里 raise）
+            # _destructive_ddl 对「已达目标态」错误码返回 True：该判定只看错误码、
+            # 不看列型，故 MODIFY 后必须复检列型（含长度），列型未变即 raise 不盖章。
             c.execute(
                 "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns "
                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
@@ -447,8 +449,8 @@ class UuidPkMigration:
             self._sqlite_rebuild_ref_table(c, table, col, cols)
 
     def _sqlite_rebuild_ref_table(self, c, table: str, col: str, cols) -> None:
-        """引用表整表重建：目标列 INTEGER → TEXT（DDL 原文改写，列名容忍
-        反引号/双引号/方括号——存量库建表风格不一，实锤踩过），CAST 保值拷贝，
+        """引用表整表重建：目标列 INTEGER → TEXT（DDL 原文改写；列名可能带
+        反引号/双引号/方括号，改写按三种引用形态匹配），CAST 保值拷贝，
         显式索引跨重建不丢；RENAME/DROP 过危险 DDL 钩子。"""
         import re as _re
         row = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",

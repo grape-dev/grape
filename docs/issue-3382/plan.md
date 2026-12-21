@@ -26,4 +26,4 @@
 ## 风险
 - 重构迁移器影响前两批：新参数默认关闭 + 前两批测试回归（test_schema_fk_type_invariant 等）。
 - MySQL 大表 MODIFY 锁写：保留启动期执行与日志口径（同手写版）。
-- 钩子 fail-open：MySQL 转换后逐列复检列型，未达标 raise 不盖章；`_org_columns_not_text` 全量复检作为第二道闸。
+- 钩子返回值不等于列型已变：MySQL 转换后逐列复检列型，未达标 raise 不盖章；`_org_columns_not_text` 全量复检作为第二道闸。

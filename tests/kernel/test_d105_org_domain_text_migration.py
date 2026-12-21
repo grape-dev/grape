@@ -3,8 +3,8 @@
 背景：organization.id 旧 DDL 为 INTEGER PRIMARY KEY AUTOINCREMENT，owner_id/
 org_id/inviter_id/invited_by 及 13 张核心表 org_id 列为 INTEGER——grape_accounts.id
 已 uuid7 字符串，写入 organization.owner_id SQLite 混型互查不中、MySQL 严格模式
-写崩 1366 / 非严格截 0 错归属。第三批由 `UuidPkMigration` 声明式承载，取代 db_setup 手写双后端实现
-收敛为 `UuidPkMigration` 声明式（db_setup._uuid_pk_org_domain_migration）：
+写崩 1366 / 非严格截 0 错归属。第三批由 `UuidPkMigration` 声明式承载
+（db_setup._uuid_pk_org_domain_migration）：
 
 - 存量 int 保值（1 → '1' 字符串形态，不重编号不丢行）；
 - 哨兵 0/'0'/NULL → ''（''=全局/未归属；MySQL TEXT 列与 0 数值比较会把非数字串
@@ -445,7 +445,7 @@ def test_registered_fn_refuses_to_stamp_when_columns_stay_numeric(tmp_path, monk
 
     这条守卫必须挂在 `_fn_normalize_org_domain_text`：`_migrate_add_org_id_columns()`
     只在列缺失时补列，存量库启动时根本不执行，兜不住「转换没生效」；同时也兜住
-    `_destructive_ddl()` 对非 MDL 异常 fail-open 的问题。
+    `_destructive_ddl()` 对「已达目标态」错误码返回 True（不看列型）的盲区。
     """
     from src.api import db_setup
     conn = _mk_sqlite(tmp_path)

@@ -8,7 +8,7 @@
   1. `sentinel_rewrite_cols`：哨兵列改写 `0`/`'0'`/`NULL` → `''`（双后端、幂等）；
   2. `sqlite_text_affinity_cols`：SQLite 引用列亲和归一为 TEXT（整表重建 + CAST 保值，含 pk_table 自身列，覆盖半迁移态）；
   3. `mysql_col_types`：MySQL 按列目标型放宽（(table, col, target) 显式清单；核心表 org_id 用 TEXT，主键/唯一键成员用 VARCHAR(36)；已是字符串族且长度足够即达标（VARCHAR(36) 目标要求存量 varchar/char 的 CHARACTER_MAXIMUM_LENGTH>=36，TEXT 族无上限）——全新库零改动）；
-  4. `destructive_ddl_hook`：危险 DDL 钩子（MySQL MODIFY——含 `mysql_col_types` 显式路径——与 SQLite 引用表 RENAME/DROP 统一过 `db_setup._destructive_ddl` cleanup 门槛；被拦下 raise 不盖章；fail-open 异常靠转换后复检列型兜底，不误报成功）。
+  4. `destructive_ddl_hook`：危险 DDL 钩子（MySQL MODIFY——含 `mysql_col_types` 显式路径——与 SQLite 引用表 RENAME/DROP 统一过 `db_setup._destructive_ddl` cleanup 门槛；门槛未过返回 False → raise 不盖章；执行异常向上抛出；「已达目标态」错误码返回 True 但不代表列型已变，靠转换后复检列型兜底，不误报成功）。
 - 第一/二批调用参数不变，DDL 语句与幂等判据不变（新参数全部默认关闭）；危险 DDL 统一经 `db_setup._destructive_ddl`——该函数是全仓 MODIFY/RENAME/DROP 的唯一入口，未注入钩子时同样回落它（MySQL 与 SQLite 同口径，SQLite 侧另含 `DROP TABLE IF EXISTS <旧表>`），门槛未过即跳过不盖章。
 - `db_setup.py` 第三批为**一次声明式 `UuidPkMigration(...)` 调用**（`_uuid_pk_org_domain_migration()` 单一声明点）：删净第三批手写双后端实现（`_normalize_org_domain_text` / `_rebuild_organization_text_pk` / `_widen_mysql_org_ids`）与专属常量（`_ORG_DOMAIN_TEXT_COLS` / `_ORG_SENTINEL_COLS`）；引用列清单收敛为 `_ORG_TEXT_COLS`，MySQL 目标型沿用 `_ORG_MYSQL_TEXT_COLS`；`uuid_pk_migration.py` 模块文档「第三批待做」表述更新。
 
