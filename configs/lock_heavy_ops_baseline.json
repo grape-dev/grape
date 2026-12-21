@@ -1,10 +1,4 @@
 {
-  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_branch_vs_baseline:prefetch_retry": 3,
-  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_refresh_baseline_ref:base_ref_visible_fetch": 1,
-  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_run_git:reset": 1,
-  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_self_heal_diverged_branch": 1,
-  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::_validate_issue_baseline": 1,
-  "src/domains/runtime/engine/repogit.py::_ensure_issue_worktree_impl::align_diverged_worktree": 1,
   "src/domains/runtime/engine/service.py::_recover_stale_dispatched::per_candidate_sql": 1,
   "src/domains/runtime/engine/service.py::claim_by_tag::per_candidate_sql": 3,
   "src/domains/runtime/routes/runtime.py::runtime_recover_orphans::per_candidate_sql": 1

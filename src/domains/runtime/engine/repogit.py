@@ -10,6 +10,7 @@
 """
 
 import base64, contextlib, errno, glob, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from functools import partial
 from datetime import datetime, timezone
 
 from src.kernel import config
@@ -2436,6 +2437,255 @@ def _repo_lock(base: str) -> threading.Lock:
     """
     return _lock_for(os.path.realpath(base))
 
+class _RepoLockStateChanged(RuntimeError):
+    """Raised when state changes while the repo lock was released."""
+
+
+@contextlib.contextmanager
+def _repo_lock_released(base: str):
+    """Release the repo lock held by the caller around a slow operation."""
+    lock = _repo_lock(base)
+    lock.release()
+    try:
+        yield
+    finally:
+        lock.acquire()
+
+
+def _repo_lock_released_retry(base: str, operation, revalidate):
+    """Run a slow operation outside the repo lock and revalidate its result."""
+    for _attempt in range(1, _REPO_LOCK_RELEASE_MAX_ATTEMPTS + 1):
+        with _repo_lock_released(base):
+            result = operation()
+        if revalidate(result):
+            return result
+    raise _RepoLockStateChanged("repo lock state changed while released")
+
+
+def _reset_pr_head_lock_released(base: str, issue_dir: str, branch: str,
+                                 expected_head: str, token: str = "") -> bool:
+    for _attempt in range(1, _REPO_LOCK_RELEASE_MAX_ATTEMPTS + 1):
+        with _repo_lock_released(base):
+            _run_git(["-C", issue_dir, "reset", "--hard", expected_head], token=token)
+        if not _worktree_present(issue_dir, token=token):
+            continue
+        if worktree_head_sha(issue_dir, token=token) == expected_head:
+            return True
+    if not _worktree_present(issue_dir, token=token):
+        raise _RepoLockStateChanged("repo lock state changed during PR head reset")
+    return False
+
+
+def _repo_ref_sha(base: str, ref: str, token: str = "") -> str:
+    r = _run_git(["-C", base, "rev-parse", "--verify", "--quiet", ref], token=token)
+    if r is None or r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def _worktree_present(work_dir: str, token: str = "") -> bool:
+    if not work_dir or not os.path.isdir(work_dir):
+        return False
+    marker = os.path.join(work_dir, ".git")
+    if not (os.path.isfile(marker) or os.path.isdir(marker)):
+        return False
+    return bool(worktree_head_sha(work_dir, token=token))
+
+
+def _precheck_result_valid(result, base: str, branch: str, base_branch: str,
+                           work_dir: str = "", token: str = "") -> bool:
+    if work_dir and not _worktree_present(work_dir, token=token):
+        return False
+    st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
+    action = result.get("action")
+    if action == "aligned":
+        return bool(st.get("exists")) and st.get("behind") == 0
+    if action in ("not_needed", "skipped"):
+        return (st.get("ahead") == result.get("ahead")
+                and st.get("behind") == result.get("behind"))
+    if action == "failed" and work_dir:
+        current = worktree_head_ref(work_dir, token=token)
+        return not current or current == branch
+    return True
+
+
+def _align_result_valid(result, issue_dir: str, base: str, branch: str,
+                        base_branch: str, expected_branch: str = "",
+                        token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if expected_branch and worktree_head_ref(issue_dir, token=token) != expected_branch:
+        return False
+    if result.get("ok"):
+        if result.get("head_sha") and worktree_head_sha(issue_dir, token=token) != result["head_sha"]:
+            return False
+        st = _branch_vs_baseline(base, expected_branch or branch, base_branch,
+                                 token=token, fetch=False)
+        return bool(st.get("exists")) and st.get("behind") == 0
+    return True
+
+
+def _self_heal_result_valid(result: bool, issue_dir: str, base: str, branch: str,
+                            base_branch: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    current = worktree_head_ref(issue_dir, token=token)
+    if current and current != branch:
+        return False
+    if result:
+        st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
+        return bool(st.get("exists")) and st.get("behind") == 0
+    return True
+
+
+def _restore_result_valid(result: dict, issue_dir: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if result.get("ok") and result.get("head"):
+        return worktree_head_sha(issue_dir, token=token) == result["head"]
+    return True
+
+
+def _delivery_result_valid(result, issue_dir: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if not isinstance(result, dict):
+        return True
+    head = (result.get("new_sha") or "").strip()
+    if result.get("aligned") and head:
+        return worktree_head_sha(issue_dir, token=token) == head
+    if result.get("head_check") == DELIVERY_HEAD_CHECK_VERIFIED and result.get("sha"):
+        return worktree_head_sha(issue_dir, token=token) == result["sha"]
+    return True
+
+
+def _baseline_refresh_result_valid(result: tuple, issue_dir: str,
+                                   base_branch: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    origin_sha, local_updated = result
+    if not origin_sha:
+        return True
+    if _repo_ref_sha(issue_dir, f"origin/{base_branch}", token) != origin_sha:
+        return False
+    if local_updated and _repo_ref_sha(
+            issue_dir, f"refs/heads/{base_branch}", token) != origin_sha:
+        return False
+    return True
+
+
+def _baseline_validation_valid(result, issue_dir: str, base: str, branch: str,
+                               base_branch: str, token: str = "",
+                               check_baseline: bool = True) -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if check_baseline and base and branch and base_branch:
+        st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
+        if (st.get("exists") and st.get("ahead", -1) <= 0
+                and st.get("behind", 0) > 0):
+            return False
+    return True
+
+
+def _precheck_baseline_alignment_locked(base, repo_key, agent_type, issue_num, base_branch, *,
+                                        work_branch, token, work_dir, pr_number, task_id, event_seq):
+    return _repo_lock_released_retry(
+        base,
+        partial(precheck_baseline_alignment, repo_key, agent_type, issue_num, base_branch,
+                base=base, work_branch=work_branch, token=token, work_dir=work_dir,
+                pr_number=pr_number, task_id=task_id, event_seq=event_seq),
+        partial(_precheck_result_valid, base=base, branch=_issue_branch(issue_num, pr_number),
+                base_branch=base_branch, work_dir=work_dir, token=token))
+
+
+def _restore_worktree_from_bundle_locked(base, issue_dir, repo_key, issue_num, agent_type,
+                                         token, base_branch):
+    return _repo_lock_released_retry(
+        base,
+        partial(restore_worktree_from_bundle, issue_dir, repo_key, issue_num, agent_type,
+                token=token, base_branch=base_branch),
+        partial(_restore_result_valid, issue_dir=issue_dir, token=token))
+
+
+def _align_diverged_worktree_locked(base, issue_dir, issue_num, agent_type, base_branch, *,
+                                    token, repo_key, source, expected_branch, task_id, event_seq):
+    return _repo_lock_released_retry(
+        base,
+        partial(align_diverged_worktree, issue_dir, issue_num, agent_type, base_branch,
+                token=token, repo_key=repo_key, source=source,
+                expected_branch=expected_branch, task_id=task_id, event_seq=event_seq),
+        partial(_align_result_valid, issue_dir=issue_dir, base=base,
+                branch=expected_branch, base_branch=base_branch,
+                expected_branch=expected_branch, token=token))
+
+
+def _self_heal_diverged_branch_locked(base, issue_dir, issue_num, agent_type, base_branch,
+                                      branch, ahead, behind, *, token, task_id, event_seq,
+                                      repo_key):
+    return _repo_lock_released_retry(
+        base,
+        partial(_self_heal_diverged_branch, issue_dir, issue_num, agent_type, base_branch,
+                branch, "", ahead, behind, token=token, task_id=task_id,
+                event_seq=event_seq, repo_key=repo_key),
+        partial(_self_heal_result_valid, issue_dir=issue_dir, base=base,
+                branch=branch, base_branch=base_branch, token=token))
+
+
+def _align_author_pr_delivery_locked(base, issue_dir, base_repo, issue_num, *,
+                                     delivery_info, token, delivery_sha, delivery_ref,
+                                     pr_number, repo_key, agent_type, base_branch, task_id):
+    return _repo_lock_released_retry(
+        base,
+        partial(_align_author_pr_delivery, issue_dir, base_repo, issue_num,
+                delivery_info=delivery_info, token=token, delivery_sha=delivery_sha,
+                delivery_ref=delivery_ref, pr_number=pr_number, repo_key=repo_key,
+                agent_type=agent_type, base_branch=base_branch, task_id=task_id),
+        partial(_delivery_result_valid, issue_dir=issue_dir, token=token))
+
+
+def _align_inspector_delivery_locked(base, issue_dir, base_repo, issue_num, delivery_branch,
+                                     agent_type, delivery_info, token, delivery_sha,
+                                     delivery_ref, pr_number, repo_key, strict_delivery,
+                                     branch_missing, event_seq, anchor_attempt):
+    inspector = is_inspector_agent(agent_type)
+    return _repo_lock_released_retry(
+        base,
+        partial(_align_inspector_delivery, issue_dir, base_repo, issue_num, delivery_branch,
+                delivery_info=delivery_info, token=token,
+                delivery_sha=(delivery_sha if inspector else ""),
+                delivery_ref=(delivery_ref if inspector else ""),
+                pr_number=(pr_number if inspector else ""),
+                repo_key=repo_key, strict_delivery=strict_delivery,
+                branch_missing=branch_missing, event_seq=event_seq,
+                anchor_attempt=anchor_attempt),
+        partial(_delivery_result_valid, issue_dir=issue_dir, token=token))
+
+
+def _refresh_baseline_ref_locked(base, issue_dir, base_branch, *, token, repo_key, fetch):
+    return _repo_lock_released_retry(
+        base,
+        partial(_refresh_baseline_ref, issue_dir, base_branch, token=token,
+                repo_key=repo_key, fetch=fetch),
+        partial(_baseline_refresh_result_valid, issue_dir=issue_dir,
+                base_branch=base_branch, token=token))
+
+
+def _validate_issue_baseline_locked(base, issue_dir, issue_num, agent_type, base_branch, *,
+                                    token, requested, strict_override, expected_branch,
+                                    pre_align_failed, skip_for_author_pr, baseline_refreshed,
+                                    baseline_source, task_id, event_seq, check_baseline):
+    return _repo_lock_released_retry(
+        base,
+        partial(_validate_issue_baseline, issue_dir, issue_num, agent_type, base_branch,
+                token=token, requested=requested, strict_override=strict_override,
+                expected_branch=expected_branch, pre_align_failed=pre_align_failed,
+                skip_for_author_pr=skip_for_author_pr,
+                baseline_refreshed=baseline_refreshed, baseline_source=baseline_source,
+                task_id=task_id, event_seq=event_seq),
+        partial(_baseline_validation_valid, issue_dir=issue_dir, base=base,
+                branch=expected_branch, base_branch=base_branch, token=token,
+                check_baseline=check_baseline))
+
 def issue_num_from(issue_id: str) -> str:
     """"#5" / "5" → "5"；#0/空 → ''。"""
     s = (issue_id or "").strip().lstrip("#")
@@ -2981,6 +3231,7 @@ GIT_FETCH_TIMEOUT_NETWORK = "network"
 GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
 
 _BASE_PREPARE_MAX_ATTEMPTS = 3
+_REPO_LOCK_RELEASE_MAX_ATTEMPTS = _BASE_PREPARE_MAX_ATTEMPTS
 
 
 DEFAULT_GIT_CLONE_TIMEOUT_RETRIES = int(
@@ -10166,7 +10417,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 f"agent={agent_type} path={issue_dir} (git status failed)")
                 if not reason:
                     if not _pr_head_mode:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                         if (_st["ahead"] > 0 and _st["behind"] > 0
                                 and not is_inspector_agent(agent_type)
                                 and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
@@ -10183,10 +10434,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     if (not is_inspector_agent(agent_type) and not _author_pr
                             and not _pr_head_mode):
                         try:
-                            _pre = precheck_baseline_alignment(
-                                repo_key, agent_type, issue_num, base_branch, base=base,
-                                work_branch=work_branch, token=token, work_dir=issue_dir,
-                                pr_number=pr_number, task_id=task_id, event_seq=event_seq)
+                            _pre = _precheck_baseline_alignment_locked(base, repo_key, agent_type, issue_num, base_branch, work_branch=work_branch, token=token, work_dir=issue_dir, pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                             if _pre.get("action") == "aligned":
                                 _diverged_st = None
                             elif _pre.get("action") == "failed":
@@ -10198,6 +10446,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                          f"baseline={base_branch} behind={_pre.get('behind')} "
                                          f"threshold={_pre.get('threshold')} "
                                          f"reason={_pre.get('reason') or '-'}")
+                        except _RepoLockStateChanged:
+                            raise
                         except Exception as _pre_e:  # noqa: BLE001 - 预检失败不阻断建树
                             log.warning(f"workspace.precheck_failed issue={issue_num} "
                                         f"agent={agent_type}: {_pre_e}")
@@ -10207,16 +10457,15 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             elif (not is_inspector_agent(agent_type) and not _author_pr
                     and not _pr_head_mode):
                 try:
-                    _pre = precheck_baseline_alignment(
-                        repo_key, agent_type, issue_num, base_branch, base=base,
-                        work_branch=work_branch, token=token, work_dir="",
-                        pr_number=pr_number, task_id=task_id, event_seq=event_seq)
+                    _pre = _precheck_baseline_alignment_locked(base, repo_key, agent_type, issue_num, base_branch, work_branch=work_branch, token=token, work_dir="", pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                     if _pre.get("action") not in ("not_needed",):
                         log.info(f"workspace.precheck issue={issue_num} agent={agent_type} "
                                  f"action={_pre.get('action')} baseline={base_branch} "
                                  f"behind={_pre.get('behind')} "
                                  f"threshold={_pre.get('threshold')} "
                                  f"reason={_pre.get('reason') or '-'}")
+                except _RepoLockStateChanged:
+                    raise
                 except Exception as _pre_e:  # noqa: BLE001
                     log.warning(f"workspace.precheck_failed issue={issue_num} "
                                 f"agent={agent_type}: {_pre_e}")
@@ -10253,7 +10502,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                    f"refs/heads/{branch}"], token=token)
                     _branch_reused = br is not None and br.returncode == 0
                     if _branch_reused:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                         if _st["ahead"] > 0 and _st["behind"] > 0:
                             if not is_inspector_agent(agent_type) and (
                                     agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
@@ -10262,7 +10511,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 if _pres_ref and _reset_branch_to_baseline(
                                         base, branch, base_branch, issue_num,
                                         token=token, agent_type=agent_type):
-                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
+                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                                 if _st["behind"] == 0:
                                     _metric_bump("reuse_branch_aligned")
                                 log.warning(
@@ -10392,8 +10641,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     _pdirty, _pbranch, _ = _worktree_state(issue_dir, token=token)
                     if _pdirty == 0 and _pbranch == branch:
                         _preserve_diverged_branch(base, branch, issue_num, token=token)
-                        _run_git(["-C", issue_dir, "reset", "--hard", _pr_head_sha],
-                                 token=token)
+                        _reset_pr_head_lock_released(base, issue_dir, branch, _pr_head_sha, token=token)
                         _cur_pr_head = worktree_head_sha(issue_dir, token=token)
                         log.warning(f"issue5241: worktree reset to pr head issue={issue_num} "
                                     f"pr=#{pr_number} path={issue_dir} "
@@ -10459,9 +10707,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                           if _br_head is not None and _br_head.returncode == 0 else ""),
                     source="branch")
             elif not reuse and not _baseline_checkout and not _pr_head_mode:
-                _restore = restore_worktree_from_bundle(
-                    issue_dir, repo_key, issue_num, agent_type, token=token,
-                    base_branch=base_branch)
+                _restore = _restore_worktree_from_bundle_locked(base, issue_dir, repo_key, issue_num, agent_type, token, base_branch)
                 _archive_stale = bool(_restore.get("stale"))
                 if _restore.get("ok"):
                     _mark_auto_restored(repo_key, issue_num, agent_type,
@@ -10521,25 +10767,23 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _align_ok = False
                 _fail_reason = "rebase_conflict"
                 try:
-                    _align_res = align_diverged_worktree(
-                        issue_dir, issue_num, agent_type, base_branch, token=token,
-                        repo_key=repo_key, source="reuse", expected_branch=branch,
-                        task_id=task_id, event_seq=event_seq)
+                    _align_res = _align_diverged_worktree_locked(base, issue_dir, issue_num, agent_type, base_branch, token=token, repo_key=repo_key, source="reuse", expected_branch=branch, task_id=task_id, event_seq=event_seq)
                     _align_ok = bool(_align_res.get("ok"))
                     _fail_reason = _align_res.get("reason") or "rebase_conflict"
+                except _RepoLockStateChanged:
+                    raise
                 except Exception as _al_e:  # noqa: BLE001 - 对齐失败交给闸门判定
                     log.warning(f"workspace.diverged_align_failed issue={issue_num} "
                                 f"agent={agent_type} reason=exception: {_al_e}")
                 if not _align_ok:
                     try:
-                        if _self_heal_diverged_branch(
-                                issue_dir, issue_num, agent_type, base_branch, branch,
-                                "", _diverged_st.get("ahead"), _diverged_st.get("behind"),
-                                token=token, task_id=task_id, event_seq=event_seq,
-                                repo_key=repo_key):
+                        _self_heal_ok = _self_heal_diverged_branch_locked(base, issue_dir, issue_num, agent_type, base_branch, branch, _diverged_st.get("ahead"), _diverged_st.get("behind"), token=token, task_id=task_id, event_seq=event_seq, repo_key=repo_key)
+                        if _self_heal_ok:
                             _align_ok = True
                         else:
                             _align_failed = _fail_reason
+                    except _RepoLockStateChanged:
+                        raise
                     except Exception as _sh_e:  # noqa: BLE001 - 兜底失败按原语义阻断
                         _align_failed = _fail_reason
                         log.warning(f"workspace.diverged_self_heal_failed issue={issue_num} "
@@ -10572,13 +10816,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                      and _shares_ref_store(base, issue_dir))
             _bs_refreshed = False
             if _author_pr:
-                _align_res = _align_author_pr_delivery(
-                    issue_dir, base, issue_num,
-                    delivery_info=delivery_info, token=token,
-                    delivery_sha=delivery_sha, delivery_ref=delivery_ref,
-                    pr_number=pr_number, repo_key=repo_key,
-                    agent_type=agent_type, base_branch=base_branch,
-                    task_id=task_id)
+                _align_res = _align_author_pr_delivery_locked(base, issue_dir, base, issue_num, delivery_info=delivery_info, token=token, delivery_sha=delivery_sha, delivery_ref=delivery_ref, pr_number=pr_number, repo_key=repo_key, agent_type=agent_type, base_branch=base_branch, task_id=task_id)
                 if not foreign_kept and isinstance(_align_res, dict) and (
                         _align_res.get("aligned")):
                     try:
@@ -10591,20 +10829,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _anchor_attempt = 0
                 while True:
                     try:
-                        _align_res = _align_inspector_delivery(
-                            issue_dir, base, issue_num, delivery_branch,
-                            delivery_info=delivery_info, token=token,
-                            delivery_sha=(delivery_sha
-                                          if is_inspector_agent(agent_type) else ""),
-                            delivery_ref=(delivery_ref
-                                          if is_inspector_agent(agent_type) else ""),
-                            pr_number=(pr_number
-                                       if is_inspector_agent(agent_type) else ""),
-                            repo_key=repo_key,
-                            strict_delivery=strict_delivery,
-                            branch_missing=_baseline_checkout,
-                            event_seq=event_seq,
-                            anchor_attempt=_anchor_attempt)
+                        _align_res = _align_inspector_delivery_locked(base, issue_dir, base, issue_num, delivery_branch, agent_type, delivery_info, token, delivery_sha, delivery_ref, pr_number, repo_key, strict_delivery, _baseline_checkout, event_seq, _anchor_attempt)
                         break
                     except WorkspaceBaselineError as _abe:
                         if (getattr(_abe, "anchor_fallback", False)
@@ -10631,9 +10856,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                             continue
                         raise
                 if is_inspector_agent(agent_type):
-                    _bs_origin, _bs_local = _refresh_baseline_ref(
-                        issue_dir, base_branch, token=token, repo_key=repo_key,
-                        fetch=not _base_ref_visible)
+                    _bs_origin, _bs_local = _refresh_baseline_ref_locked(base, issue_dir, base_branch, token=token, repo_key=repo_key, fetch=not _base_ref_visible)
                     _bs_refreshed = bool(_bs_origin)
                     log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
                              f"agent={agent_type} baseline={base_branch} "
@@ -10722,15 +10945,8 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         workspace_identity=_ws_identity)
                 _exclude_marker_in_git(issue_dir, token=token)
             if not _pr_head_mode:
-                _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
-                                         token=token, requested=requested_branch,
-                                         strict_override=strict_override,
-                                         expected_branch=branch,
-                                         pre_align_failed=_align_failed,
-                                         skip_for_author_pr=_author_pr,
-                                         baseline_refreshed=(_bs_refreshed or _base_ref_visible),
-                                         baseline_source=_baseline_source,
-                                         task_id=task_id, event_seq=event_seq)
+                _check_baseline = not (is_inspector_agent(agent_type) or _author_pr or is_local_baseline_sentinel(base_branch))
+                _validate_issue_baseline_locked(base, issue_dir, issue_num, agent_type, base_branch, token=token, requested=requested_branch, strict_override=strict_override, expected_branch=branch, pre_align_failed=_align_failed, skip_for_author_pr=_author_pr, baseline_refreshed=(_bs_refreshed or _base_ref_visible), baseline_source=_baseline_source, task_id=task_id, event_seq=event_seq, check_baseline=_check_baseline)
             try:
                 _srb = scene_repo_binding_status(repo_key, issue_dir, issue_num)
                 if not _srb.get("ok"):
