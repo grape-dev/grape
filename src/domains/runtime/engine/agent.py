@@ -31,6 +31,7 @@ _CODEARTS_ALLOW_PERMS = [
 ]
 
 from src.kernel.config import log, CHAT_CWD_BASE, log_context
+from src.kernel.security_audit import strip_keyring_local_admin_env
 from src.domains.runtime.engine.client import CredentialRevokedError
 from src.domains.runtime.engine.metrics_collect import (
     _unix_metrics_psutil_fill, _windows_metrics_fallback, disk_capacity_snapshot,
@@ -680,8 +681,11 @@ def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
         else:
             retry = _probe_hermes_acp_once(cli_path, deadline=_retry_deadline)
         if retry.get("status") != "fail":
-            retry["output"] = (str(retry.get("output", "")) +
-                               " (retried after cold-start timeout)").strip()
+            _retry_suffix = (
+                " (retried after stale probe session reset)"
+                if result.get("retry_reason") == "stale_probe_session"
+                else " (retried after cold-start timeout)")
+            retry["output"] = (str(retry.get("output", "")) + _retry_suffix).strip()
             retry["latency"] = round(float(retry.get("latency", 0) or 0), 1)
             return retry
         # 两次都失败：把第一次的原因保留下来（第二次可能只是排队更久）
@@ -741,6 +745,76 @@ def _probe_session_key(cli_path: str) -> str:
     return (cli_path or "").strip() or "hermes"
 
 
+def _probe_session_fingerprint(cli_path: str) -> str:
+    """探针会话的凭据/配置指纹：只随“当前 Hermes 实际读取的配置/凭据”变化。
+
+    指纹 = config.yaml/.env 原文 + Hermes 配置引用到的变量（以及常见 provider
+    API key）的当前环境值。无关环境变量抖动不会触发会话重建；config/env 变了
+    旧会话的 launch credentials 就不再有效，需要作废重建。
+    """
+    import hashlib as _hashlib
+    import re as _re
+    h = _hashlib.sha256()
+    h.update((cli_path or "").encode("utf-8", errors="replace"))
+    hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    h.update(hermes_home.encode("utf-8", errors="replace"))
+    names = {
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "QWEN_API_KEY",
+        "DASHSCOPE_API_KEY", "OPENROUTER_API_KEY",
+    }
+    for name in ("config.yaml", ".env"):
+        fp = os.path.join(hermes_home, name)
+        try:
+            with open(fp, "rb") as _f:
+                raw = _f.read()
+        except OSError:
+            continue
+        h.update(name.encode("ascii"))
+        h.update(raw)
+        text = raw.decode("utf-8", errors="replace")
+        for m in _re.finditer(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                text):
+            names.add(m.group(1) or m.group(2))
+        if name == ".env":
+            for line in text.splitlines():
+                m = _re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+                if m:
+                    names.add(m.group(1))
+    for k in sorted(names):
+        val = os.environ.get(k)
+        if val is not None:
+            h.update(k.encode("utf-8", errors="replace"))
+            h.update(b"=")
+            h.update(val.encode("utf-8", errors="replace"))
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def _probe_session_entry_load(cli_path: str) -> dict:
+    """读取某个 cli_path 的持久化会话条目（含 sessionId/fingerprint）；缺失→{}。"""
+    import json as _json
+    path = _probe_session_state_path()
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as _f:
+            data = _json.load(_f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as _e:
+        log.debug(f"probe session state unreadable ({path}): {type(_e).__name__}: {_e}")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    buckets = data.get("sessions")
+    if not isinstance(buckets, dict):
+        return {}
+    entry = buckets.get(_probe_session_key(cli_path))
+    return entry if isinstance(entry, dict) else {}
+
+
 def _probe_extract_session_id(result) -> str:
     """从 ACP 响应中提取 sessionId（对齐 hermes_acp._extract_session_id 口径）。
 
@@ -767,69 +841,19 @@ def _probe_extract_session_id(result) -> str:
 
 
 def _probe_session_id_load(cli_path: str) -> str:
-    """读取持久化的探针 sessionId；任何异常/缺失 → ``""``（静默降级）。
-
-    降级语义 = 本轮走 ``session/new``（现状行为），探活不因状态文件故障而失败。
-    """
-    import json as _json
-    path = _probe_session_state_path()
-    if not path:
-        return ""
-    try:
-        with open(path, "r", encoding="utf-8") as _f:
-            data = _json.load(_f)
-    except FileNotFoundError:
-        return ""
-    except (OSError, ValueError) as _e:
-        # 文件不可读/损坏（半写、手工编辑）→ 降级为每轮新建，留调试线索
-        log.debug(f"probe session state unreadable ({path}): {type(_e).__name__}: {_e}")
-        return ""
-    if not isinstance(data, dict):
-        log.debug(f"probe session state malformed ({path}): top-level {type(data).__name__}")
-        return ""
-    buckets = data.get("sessions")
-    if not isinstance(buckets, dict):
-        return ""
-    entry = buckets.get(_probe_session_key(cli_path))
-    if not isinstance(entry, dict):
-        return ""
+    """读取持久化的探针 sessionId；任何异常/缺失 → ``""``（静默降级）。"""
+    entry = _probe_session_entry_load(cli_path)
     sid = entry.get("sessionId")
     return sid if isinstance(sid, str) else ""
 
 
-def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
-    """写回探针 sessionId（原子替换）；失败只 ``log.debug``，返回 False。
-
-    原子性：先写临时文件再 ``os.replace``——并发探针（worker 周期探测 + insight
-    循环）不会读到半截 JSON。复审 F5：临时文件用 ``tempfile.mkstemp`` 在目标目录内
-    生成，名字含进程 + 线程 + 随机后缀（此前仅 pid，同进程两个线程并发写会撞同名
-    tmp）。失败不抛：探活语义不受状态文件影响。
-    """
+def _probe_session_state_write(path: str, data: dict) -> bool:
+    """原子写回整个 probe-session.json；调用方需持有 ``_probe_session_state_lock``。"""
     import json as _json
     import tempfile as _tempfile
-    if not session_id:
-        return False
-    path = _probe_session_state_path()
-    if not path:
-        return False
     parent = os.path.dirname(path)
     tmp = ""
     try:
-        data: dict = {"version": 1, "sessions": {}}
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as _f:
-                    _existing = _json.load(_f)
-                if isinstance(_existing, dict) and isinstance(_existing.get("sessions"), dict):
-                    data["sessions"].update(_existing["sessions"])
-            except (OSError, ValueError) as _e:
-                # 既有文件损坏/不可读：放弃合并（只保留本次桶），不让写回失败
-                log.debug(f"probe session state merge skipped ({path}): "
-                          f"{type(_e).__name__}: {_e}")
-        data["sessions"][_probe_session_key(cli_path)] = {
-            "sessionId": session_id,
-            "updatedAt": _time_mod.strftime("%Y-%m-%dT%H:%M:%SZ", _time_mod.gmtime()),
-        }
         if parent:
             os.makedirs(parent, exist_ok=True)
         _fd, tmp = _tempfile.mkstemp(
@@ -841,13 +865,105 @@ def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
         tmp = ""
         return True
     except (OSError, TypeError, ValueError) as _e:
-        # 目录不可写/磁盘满/家目录只读 → 降级为每轮 session/new（现状语义）
-        log.debug(f"probe session state not writable ({path}): {type(_e).__name__}: {_e}")
+        log.debug(f"probe session state write failed ({path}): {type(_e).__name__}: {_e}")
         if tmp:
             try:
                 os.unlink(tmp)
             except OSError as _ce:
                 log.debug(f"probe session state tmp cleanup skipped: {type(_ce).__name__}: {_ce}")
+        return False
+
+
+def _probe_session_state_lock(path: str):
+    """跨进程互斥锁（独立 .lock 文件 + flock），保护状态文件的读-改-写。"""
+    import contextlib as _contextlib
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+
+    @_contextlib.contextmanager
+    def _locked():
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    return _locked()
+
+
+def _probe_session_id_save(cli_path: str, session_id: str, fingerprint: str = "") -> bool:
+    """写回探针 sessionId（锁内读-改-写 + 原子替换）；失败只 debug 并返回 False。
+
+    ``fingerprint`` 可由调用方传入（单次探活只算一次）；不传时按当前配置计算。
+    """
+    import json as _json
+    if not session_id:
+        return False
+    path = _probe_session_state_path()
+    if not path:
+        return False
+    _fp = fingerprint or _probe_session_fingerprint(cli_path)
+    try:
+        with _probe_session_state_lock(path):
+            data: dict = {"version": 1, "sessions": {}}
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as _f:
+                        _existing = _json.load(_f)
+                    if isinstance(_existing, dict) and isinstance(_existing.get("sessions"), dict):
+                        data["sessions"].update(_existing["sessions"])
+                except (OSError, ValueError) as _e:
+                    log.debug(f"probe session state merge skipped ({path}): "
+                              f"{type(_e).__name__}: {_e}")
+            data["sessions"][_probe_session_key(cli_path)] = {
+                "sessionId": session_id,
+                "fingerprint": _fp,
+                "updatedAt": _time_mod.strftime("%Y-%m-%dT%H:%M:%SZ", _time_mod.gmtime()),
+            }
+            return _probe_session_state_write(path, data)
+    except OSError as _e:
+        log.debug(f"probe session state not writable ({path}): {type(_e).__name__}: {_e}")
+        return False
+
+
+def _probe_session_id_delete(cli_path: str) -> bool:
+    """删除状态文件里某个 cli_path 的会话桶（锁内读-改-写 + 原子替换）。"""
+    import json as _json
+    path = _probe_session_state_path()
+    if not path or not os.path.exists(path):
+        return False
+    key = _probe_session_key(cli_path)
+    try:
+        with _probe_session_state_lock(path):
+            try:
+                with open(path, "r", encoding="utf-8") as _f:
+                    data = _json.load(_f)
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError) as _e:
+                log.debug(f"probe session state unreadable on delete ({path}): "
+                          f"{type(_e).__name__}: {_e}")
+                return False
+            if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+                return False
+            if key not in data["sessions"]:
+                return False
+            data["sessions"].pop(key, None)
+            return _probe_session_state_write(path, data)
+    except OSError as _e:
+        log.debug(f"probe session state delete failed ({path}): {type(_e).__name__}: {_e}")
         return False
 
 
@@ -880,6 +996,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
                 "retryable": False}
 
     start = _time_mod.time()
+    _probe_fp = _probe_session_fingerprint(agent_cmd)
     proc = None
     # 探针 cwd（try 内赋值，finally 清理需判空）。Issue #6187：正常走固定目录
     # （is_temp=False，绝不删除）；仅家目录不可写时回落临时目录并由 finally 回收。
@@ -897,6 +1014,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
@@ -995,6 +1113,16 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         _probe_cwd, _probe_cwd_is_temp = _probe_workspace_ensure()
         _sid = ""
         _persisted_sid = _probe_session_id_load(agent_cmd)
+        _persisted_entry = _probe_session_entry_load(agent_cmd) if _persisted_sid else {}
+        _persisted_fp = str(_persisted_entry.get("fingerprint") or "")
+        if _persisted_sid and _persisted_fp and _persisted_fp != _probe_fp:
+            # 凭据/配置已变，旧 session 的 launch credentials 不再有效；直接换新会话，
+            # 不去 resume 一个注定被拒的旧会话。
+            log.info(f"hermes probe credential/config fingerprint changed for {agent_cmd}; "
+                     f"discarding persisted session before resume")
+            _probe_session_id_delete(agent_cmd)
+            _persisted_sid = ""
+            _persisted_fp = ""
         if _persisted_sid:
             _send({"jsonrpc": "2.0", "id": 2, "method": "session/resume",
                    "params": {"cwd": _probe_cwd, "sessionId": _persisted_sid,
@@ -1031,7 +1159,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
                         "error": "ACP session/new: response missing sessionId",
                         "retryable": False}
             # 持久化新 id：下一轮起走 resume（写失败静默降级为每轮新建，不影响本次结果）
-            _probe_session_id_save(agent_cmd, _sid)
+            _probe_session_id_save(agent_cmd, _sid, _probe_fp)
 
         # 3. session/prompt "hi" — 端到端验证 provider + 模型推理（真实 sessionId）
         _send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
@@ -1051,8 +1179,24 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             _tail = _acp_stderr_tail(proc)
             if _tail:
                 _err = f"{_err} | stderr: {_tail}"
-            return {"status": "fail", "latency": latency,
-                    "error": f"ACP prompt error: {_err}", "retryable": False}
+            _stale_reuse = _session_step == "session/resume"
+            _retry_fresh = False
+            if _stale_reuse:
+                if not _persisted_fp or _persisted_fp != _probe_fp:
+                    # 旧状态（无指纹）或指纹已变：允许清一次并回退 session/new；
+                    # 新桶会带上指纹，后续即使 provider 持续故障也不会每轮新建会话。
+                    log.info(f"hermes probe stale session/resume rejected ({_err[:160]}); "
+                             f"discarding bucket for {agent_cmd} and retrying fresh session")
+                    _probe_session_id_delete(agent_cmd)
+                    _retry_fresh = True
+                else:
+                    log.info("hermes probe resumed session prompt failed with matching "
+                             "credential fingerprint; keeping session to avoid session churn")
+            _fail = {"status": "fail", "latency": latency,
+                     "error": f"ACP prompt error: {_err}", "retryable": _retry_fresh}
+            if _retry_fresh:
+                _fail["retry_reason"] = "stale_probe_session"
+            return _fail
 
         latency = round(_time_mod.time() - start, 1)
         _stop = (_prompt_resp.get("result") or {}).get("stopReason", "unknown")
@@ -1134,6 +1278,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
@@ -1299,6 +1444,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.DEVNULL,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         lines: "_queue.Queue" = _queue.Queue()
 
@@ -2006,6 +2152,11 @@ def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
         metrics.update(probe_failure_metrics_snapshot())
     except Exception:
         pass
+    try:
+        from src.kernel import policy_metrics as _policy_metrics
+        metrics.update(_policy_metrics.heartbeat_snapshot())
+    except Exception as _pm_e:
+        log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
 
 
 def _collect_worker_metrics() -> dict:
@@ -2084,6 +2235,11 @@ def _collect_worker_metrics() -> dict:
         _windows_metrics_fallback(metrics)
 
         _merge_state_db_and_probe_metrics(metrics)
+        try:
+            from src.kernel import policy_metrics as _policy_metrics
+            metrics.update(_policy_metrics.heartbeat_snapshot())
+        except Exception as _pm_e:
+            log.debug("policy metrics heartbeat snapshot skipped (windows): %s", type(_pm_e).__name__)
         try:
             metrics.update(disk_capacity_snapshot())
         except Exception:
@@ -2459,7 +2615,8 @@ def _discover_local_runtimes() -> list[dict]:
                 import subprocess
                 # Windows 冷启动慢（hermes.exe 实测 8s+，注册表/WMI/插件扫描），5s 会误判
                 # healthy=False → 服务端 engine_select 不派任务。放宽到 20s（仍远小于探活超时）。
-                res = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
+                res = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+                                     env=strip_keyring_local_admin_env())
                 healthy = res.returncode == 0
                 if healthy:
                     version = (res.stdout or "").strip().split("\n")[0][:60]
@@ -4426,18 +4583,72 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     from src.domains.runtime.engine.context_compaction import should_compact, compact_messages
 
     env = {}
+    _fresh_env = {}
+    _claim_env_extra_error = str(task.get("env_extra_error") or "")
+    _env_snapshot_present = bool(task.get("env_extra")) or bool(_claim_env_extra_error)
+    _snapshot_ok = False
+    _snapshot_status = ""
+    _ee_plain = {}
+    _env_extra_included = False
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-        env = decrypt_env_extra(task.get("env_extra"), task_id=str(task.get("id") or tid),
-                                credential_id=task.get("credential_id"))
-    except Exception:
-        pass
-    try:
-        _fresh_env = await client.get_task_env(tid)
+        _get_extra = getattr(client, "get_task_env_with_extra", None)
+        if _get_extra is not None:
+            _fresh_env, _env_extra_included, _ee_plain = await _get_extra(tid)
+        else:  # 兼容只实现旧 get_task_env 的调用方/测试 stub
+            _fresh_env, _env_extra_included, _ee_plain = await client.get_task_env(tid), False, {}
+        _fresh_env = _fresh_env or {}
+        _ee_plain = _ee_plain if isinstance(_ee_plain, dict) else {}
         if _fresh_env:
             env.update(_fresh_env)
     except Exception:
-        pass
+        _fresh_env, _env_extra_included, _ee_plain = {}, False, {}
+    from src.domains.runtime.engine.env_extra_security import use_api_env_snapshot
+    _api_snap, _use_api_snap = use_api_env_snapshot(_env_extra_included, _ee_plain)
+    if _use_api_snap:
+        # 新服务端已在 /env 里给明文 env 快照（空 dict 也是合法快照）：worker 不再本地解。
+        _snap = dict(_api_snap)
+        _snap.update(env)   # /env 的新鲜值优先，与旧顺序一致
+        env = _snap
+        # 下游（sandbox_context / deploy_evidence 等）读 task["env_extra"]：
+        # 换成明文 dict（它们的 decrypt_env_extra 收到 dict 会直接返回），不再需要密钥。
+        task["env_extra"] = dict(_api_snap)
+        task.pop("env_extra_error", None)  # /env 已给可用快照，claim 期错误不再适用
+        _snapshot_ok = True
+    elif _env_snapshot_present:
+        if _claim_env_extra_error and not task.get("env_extra"):
+            # claim 出口已把不可解的信封压成 env_extra={}；拿空值本地解密会被判成
+            # 合法空快照，跳过显式失败守卫，所以这里直接按 claim 失败处理。
+            _snapshot_status = f"claim:{_claim_env_extra_error}"
+        else:
+            # 旧服务端没有 env_extra_plain：仍本地解兜底（这条路径才需要 credential key）。
+            # 必须用 with_status 版本：decrypt_env_extra 会吞异常返回 {}，无法判定失败。
+            try:
+                from src.domains.runtime.engine.env_extra_security import resolve_env_extra_snapshot
+                _local_env, _local_ok, _snapshot_status = resolve_env_extra_snapshot(
+                    task.get("env_extra"), task_id=str(task.get("id") or tid),
+                    credential_id=task.get("credential_id"))
+                if _local_ok:
+                    _local_env.update(env)
+                    env = _local_env
+                    _snapshot_ok = True
+            except Exception as _se:
+                _snapshot_status = f"resolve_error:{type(_se).__name__}"
+    if _env_snapshot_present and not _snapshot_ok:
+        # 新 worker 不再必然持有 credential key：/env 没给 env_extra_plain，且本地
+        # 解不了或 claim 出口已解密失败时，不能带着空 env 继续跑（症状会是
+        # workspace baseline mismatch 之类难查的失败），必须显式失败。
+        try:
+            _res.dispose()
+        except Exception:
+            pass
+        _why = (f"claim 出口解密失败（env_extra_error={_claim_env_extra_error}）"
+                if _claim_env_extra_error else "本地解密失败")
+        _msg = (f"任务 env 无法获取：/env 未返回可用的 env_extra_plain，且{_why}"
+                f"（status={_snapshot_status or 'unknown'}）。"
+                f"请升级服务端到返回 env_extra_plain 的版本，或检查 claim/worker 侧凭据密钥"
+                f"（credential_keys）；task={tid}")
+        log.error(_msg)
+        return {"_error": _msg, "_started": False}
     # Issue #4479：任务 env 快照不得携带 PYTHONHOME/PYTHONPATH——子进程里的 grape 会按
     # 外部 PYTHONHOME 加载异版本标准库，启动即 SRE module mismatch（早于 CLI 用户代码）。
     # 进程级净化见 _start_cli_env_check；此处防 env_extra 显式下发污染变量。
@@ -4726,10 +4937,20 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        if engine_name:
+            env.setdefault("GRAPE_ENGINE_NAME", engine_name)
         ensure_session_tmpdir(env, tid, workspace=cwd)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env, workspace=cwd)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # 显式置 failed，不再把已消失/不可写的 TASK_TMPDIR 交给下游，任由 cannot stat 成为现场。
+        _tmp_msg = f"[session_tmpdir_unavailable] task {tid} 任务临时目录不可用：{_tmp_e}"
+        log.error(_tmp_msg)
+        _res.dispose()
+        return {"_error": _tmp_msg, "_started": False}
     except Exception as _tmp_e:
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #4996：目标实现仓建树/可写性必须在物化与 Agent 执行前完成；
@@ -5499,11 +5720,16 @@ async def _startup_liveness():
                         f"{type(_e).__name__}: {_e}")
 
 
-async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None:
+async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
+                                   on_heartbeat=None) -> None:
     while True:
         _touch_liveness_heartbeat()
         try:
-            await client.heartbeat(runtime_ids)
+            _resp = await client.heartbeat(runtime_ids)
+            # Issue #7400：心跳回执可能携带服务端定向 bound-claim 请求
+            # （wake_claims），与主循环心跳同口径吸收，避免只由主循环节拍消费时丢唤醒。
+            if on_heartbeat is not None:
+                on_heartbeat(_resp)
         except Exception as _e:
             log.debug(f"presence heartbeat failed (will retry): {_e}")
         await asyncio.sleep(interval)
@@ -5529,6 +5755,28 @@ def _claim_idle_interval(active: bool, poll_interval: float) -> float:
     return floor if active else max(floor, CLAIM_IDLE_BACKOFF_MAX_SECONDS)
 
 
+async def _claim_directed_task(client, rid, spec, *, supports_obs_url=False,
+                               prefer_fallback=False):
+    """Issue #7400：对服务端定向请求执行一次 bound claim（认领即执行入口）。
+
+    spec 携带服务端补偿投递的 expected 身份（task_id + event_seq + tag）：有 tag 走
+    claim-by-tag-bound，无 tag 走 claim-bound，都是原子对号认领，不回退 FIFO。返回
+    与普通 claim 同形的响应（含 ``task``），由主循环复用既有执行链。
+    """
+    _tid = str((spec or {}).get("task_id") or "")
+    _seq = int((spec or {}).get("event_seq") or 0)
+    if not _tid or not _seq:
+        return None
+    _tag = str((spec or {}).get("tag") or "")
+    if _tag:
+        return await client.claim_by_tag_bound(
+            rid, _tag, expected_task_id=_tid, expected_event_seq=_seq,
+            supports_obs_url=supports_obs_url, prefer_fallback=prefer_fallback)
+    return await client.claim_bound(
+        rid, expected_task_id=_tid, expected_event_seq=_seq,
+        supports_obs_url=supports_obs_url, prefer_fallback=prefer_fallback)
+
+
 async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_concurrent,
                     engine_by_rid: dict | None = None, installed=None, device_name="",
                     _test_execute=None, _test_active=None, _test_active_tasks=None,
@@ -5539,6 +5787,41 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     active_tasks = _test_active_tasks if _test_active_tasks is not None else {}
     active_task_objs = _test_active_task_objs if _test_active_task_objs is not None else {}
     active_run_tokens = (_test_active_run_tokens if _test_active_run_tokens is not None else {})
+    # Issue #7400：服务端定向 bound-claim 请求（心跳回执 wake_claims）：rid → 待认领
+    # 身份列表。引擎从心跳回执取到后立即 bound claim 并执行，而不是等服务端替它认领
+    # （服务端认领后本进程不会执行，任务会停在 running 悬空）。
+    _wake_claims: dict[int, list[dict]] = {}
+    _wake_event = asyncio.Event()
+
+    def _absorb_wake_claims(resp) -> None:
+        if not isinstance(resp, dict):
+            return
+        _items = resp.get("wake_claims")
+        if not _items:
+            return
+        _added = False
+        for _it in _items:
+            if not isinstance(_it, dict):
+                continue
+            try:
+                _wrid = int(_it.get("runtime_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            _wtid = str(_it.get("task_id") or "")
+            try:
+                _wseq = int(_it.get("event_seq") or 0)
+            except (TypeError, ValueError):
+                _wseq = 0
+            if _wrid <= 0 or not _wtid or not _wseq:
+                continue
+            _lst = _wake_claims.setdefault(_wrid, [])
+            if any(_x.get("task_id") == _wtid for _x in _lst):
+                continue
+            _lst.append({"task_id": _wtid, "event_seq": _wseq,
+                         "tag": str(_it.get("tag") or "")})
+            _added = True
+        if _added:
+            _wake_event.set()
     # 被回炉摘掉的旧执行轮标识 (tid, run_token)：旧协程稍后退出/上报时据此判定「已过期」，
     # 既不覆盖新一轮账本、也不把上一轮结果重复上报（服务端会按 run_token 409）。
     _restart_count = {}
@@ -5640,7 +5923,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     # 主循环里的心跳要等 claim/tags 跑完这一轮才轮到，于是 last_seen 的间隔等于主循环周期
     # （实测 18-79s，而同一端点直接压测只要 0.05s）；服务端按心跳间隔判活，漂到分钟级就是
     # 「凭据经常失联」。这里只发最小 payload 保活，日志/指标/probe/取消检查仍由主循环负责。
-    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval),
+    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval,
+                                                 on_heartbeat=_absorb_wake_claims),
                         name="worker-presence-heartbeat")
     heartbeat_fail_streak = 0
     HEARTBEAT_FAIL_THRESHOLD = 3
@@ -5757,7 +6041,24 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             f"hermes_active={len(hermes_active_tids)}), skip claim this round"
                             + _a2a_wait_parent_hint())
                     continue
-                if _db_tags:
+                # Issue #7400：先处理服务端随心跳下发的定向 bound-claim 请求——
+                # 补齐「服务端判死前补偿」的最后一公里：补偿只投递 expected 身份，
+                # 由本引擎原子认领并走下方既有执行链；认领成功就不再走普通 claim。
+                for _spec in _wake_claims.pop(rid, []):
+                    try:
+                        _wresp = await _claim_directed_task(
+                            client, rid, _spec,
+                            supports_obs_url=_OBS_SUPPORT, prefer_fallback=_OBS_FALLBACK)
+                    except Exception as _we:
+                        log.warning(f"directed bound claim rid={rid} "
+                                    f"task={_spec.get('task_id')} failed: {_we}")
+                        _wresp = None
+                    if _wresp and _wresp.get("task"):
+                        _claim_resp = _wresp
+                        log.info(f"task {(_wresp.get('task') or {}).get('id')} claimed via "
+                                 f"directed bound claim (rid={rid}, Issue #7400)")
+                        break
+                if _db_tags and not (_claim_resp and _claim_resp.get("task")):
                     for _tag in _db_tags:
                         # tag 探测保持非阻塞：逐 tag hold 会把一轮拉长到 N_tags×hold。
                         _resp = await client.claim_by_tag(rid, _tag,
@@ -6387,6 +6688,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _metrics = _collect_worker_metrics()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
+            # Issue #7400：服务端定向 bound-claim 请求随心跳回执下发，先吸收再判定。
+            _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
@@ -6635,8 +6938,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
         _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
         _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
-        if _idle_sleep > 0:
-            await asyncio.sleep(_idle_sleep + random.uniform(0, poll_interval * 0.3))
+        # Issue #7400：收到定向 bound-claim 唤醒时立即进入下一轮 claim，不空等
+        # 空转节律；无唤醒时按 `_idle_sleep` 抖动等待。
+        if _wake_event.is_set():
+            _wake_event.clear()
+        elif _idle_sleep > 0:
+            try:
+                await asyncio.wait_for(
+                    _wake_event.wait(),
+                    timeout=_idle_sleep + random.uniform(0, poll_interval * 0.3))
+            except asyncio.TimeoutError:
+                pass
+            _wake_event.clear()
 
 
 def _read_local_worker_version() -> str:
@@ -6752,7 +7065,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         # 安装进默认目录），避免把开发树当安装根。
         _install_has_version = os.path.isfile(os.path.join(_install_dir, "VERSION"))
 
-        _upgrade_env = dict(os.environ)
+        _upgrade_env = strip_keyring_local_admin_env()
         _upgrade_env["TOKEN"] = token
 
         if is_win:
@@ -6914,6 +7227,17 @@ def _start_cli_env_check(log_sink=None):
     return t
 
 
+def _ensure_policy_manager_or_exit():
+    """Fail-closed policy initialisation for the local worker."""
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        ensure_policy_manager()
+        log.info("policy manager initialized (non-Null)")
+    except Exception as _pe:
+        log.error("policy manager init failed (fail-closed): %s", type(_pe).__name__)
+        raise SystemExit(1)
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -6952,6 +7276,8 @@ def main():
     # 的重启循环在服务端看到的是零 401，直到换新 token（hash 变化）或人工删终态。
     if _startup_credential_guard(token):
         raise SystemExit(42)
+
+    _ensure_policy_manager_or_exit()
 
     _check_opencode_api_keys()
     _check_opencode_model_alignment()

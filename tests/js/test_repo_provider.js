@@ -25,7 +25,7 @@ async function loadLib() {
   const { providerFromRepoKey, repoKeyOf, platformChoices } = await loadLib();
 
   // 1. 任何在册平台都能取到（含 gitee/gitlab/未来新平台）
-  assert.strictEqual(providerFromRepoKey('gitee:yang-aiwu-new/demo'), 'gitee');
+  assert.strictEqual(providerFromRepoKey('gitee:demo-owner/demo'), 'gitee');
   assert.strictEqual(providerFromRepoKey('gitcode:a/b'), 'gitcode');
   assert.strictEqual(providerFromRepoKey('github:a/b'), 'github');
   assert.strictEqual(providerFromRepoKey('gitlab:f/g/r'), 'gitlab');

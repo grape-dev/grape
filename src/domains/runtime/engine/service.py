@@ -4,12 +4,14 @@
 执行路径：业务层 enqueue_task → agent_tasks(status=queued) → 远端 RuntimeAgent claim（原子抢单+D9）
 → stream_runtime → report/complete/fail。本机引擎走 direct（`_execute_agent`），不走队列。
 """
-from src.kernel.user_ids import has_user_id
+from src.kernel.user_ids import has_user_id, norm_uid
+from src.kernel.db_errors import DB_ERRORS
 import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
-from src.kernel.config import log
+from src.kernel.config import log, env_int as _env_int
+from src.kernel.log_dedupe import alert_once, alert_state
 from src.kernel.lock import (
     acquire_lock_with_retry,
     release_lock,
@@ -204,7 +206,14 @@ _R16_ERROR_MESSAGES = {
 # （旧事件透传空 repo_key/agent_type）被误记为错误。
 SESSION_TOKEN_ISSUE_FAILED = "SESSION_TOKEN_ISSUE_FAILED"
 SESSION_TOKEN_CONTEXT_MISSING = "SESSION_TOKEN_CONTEXT_MISSING"
+# Issue #7006：自动 requeue 重签失败——已吊销的 token 从快照移除，下次执行前同步
+# 上下文完整则补签自愈，否则以无 token 起跑；清空结果见 detail 的 snapshot 字段。
+SESSION_TOKEN_REISSUE_FAILED = "SESSION_TOKEN_REISSUE_FAILED"
 _TOKEN_DIAG_MESSAGES = {
+    SESSION_TOKEN_REISSUE_FAILED: (
+        "session token reissue failed after requeue; a revoked snapshot token is "
+        "removed when possible and the next execution reissues one via sync or runs "
+        "without GRAPE_SESSION_TOKEN"),
     SESSION_TOKEN_ISSUE_FAILED: (
         "session token issue failed; task continues without GRAPE_SESSION_TOKEN "
         "(CLI falls back to GRAPE_AUTH_FILE/config)"),
@@ -391,6 +400,8 @@ def _session_serial_holder(c, task_id: str) -> str:
     except Exception as _e:
         log.warning(f"_session_serial_holder failed for task {task_id}: {_e}")
         return None
+
+
 def _credential_repo_keys_locked(c, credential_id: int) -> list:
     """凭据的多仓绑定集合（与 ``public.credential_repo_keys`` 同源，复用调用方游标）。
 
@@ -408,6 +419,29 @@ def _credential_repo_keys_locked(c, credential_id: int) -> list:
     except DB_ERRORS as _e:
         log.warning(f"credential repo list failed cid={cid}: {_e}")
         return []
+
+
+# engine_scope_mismatch 告警的进程内去重状态（复用 kernel.log_dedupe 共享去重表）。
+# 判定点在逐任务×逐引擎调用链上，不去重时音量随队列深度×池内引擎数线性放大；
+# 多进程 worker 各自独立，每个进程对同一 (引擎, 用户, 仓库) 组合告警至多一次
+# （跨进程唯一性需平台级共享存储）。
+# 五源（_ENGINE_SCOPE_MISMATCH_ALERT_TTL / _ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS）：
+#   Spec=暂用值声明（去重窗口与容量上限，防无界增长）；
+#   实测=<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>；
+#   推导=3600s TTL 覆盖单轮扫描的引擎遍历窗口，512 keys 覆盖单进程常驻引擎数上限；
+#   默认=0 / 512（去重默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
+#           TTL=0 即每次都告警，去重关）；
+#   覆盖=GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL（设 >0 开启去重）/
+#        GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS。
+_ENGINE_SCOPE_MISMATCH_ALERTED: dict[str, float] = alert_state("engine_scope_mismatch")
+_ENGINE_SCOPE_MISMATCH_ALERT_TTL = _env_int(
+    "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL", 0, minimum=0,
+    why="engine scope 不匹配告警去重窗口")
+_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS = _env_int(
+    "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_MAX_KEYS", 512, minimum=1,
+    why="engine scope 不匹配告警去重表容量上限")
+
+
 def _alert_engine_scope_mismatch_once(eid, owner_name, engine_uid,
                                       task_user_id, repo_key: str = "") -> bool:
     """user scope 不匹配一次性告警（同 _alert_skill_scope_mismatch_once 先例形态）。
@@ -1211,6 +1245,16 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         _parts.append(f"引擎行缺失（{', '.join(_buckets['engine_missing'])}）")
     if _buckets["unclassified"]:
         _parts.append(f"未归类（{', '.join(_buckets['unclassified'])}）")
+    # Issue #7400：整池没有任何引擎绑定该 tag（数学空集）→ 单独归因并计数，不再只
+    # 混在「无对应标签能力」的逐引擎明细里；仍按不可达路径诚实收敛。
+    try:
+        _tag_bucket = _classify_unclaimed_reason(
+            c, engine_ids, pool_tag, repo_key=repo_key, task_user_id=task_user_id)
+    except Exception:
+        _tag_bucket = ""
+    if _tag_bucket == "tag_map_empty":
+        _record_task_pool_tag_empty(pool_tag, repo_key, _tag_bucket)
+        _parts.append("标签映射空集（tag_map_empty）")
     _reason_detail = '；'.join(_parts) or '未知原因'
     _now = datetime.now(timezone.utc).isoformat()
     # Issue #5978：显式集合失败的文案指向「指定引擎集合不可用」，
@@ -1310,17 +1354,28 @@ def _enqueue_explicit_pool_reachability_gate(c, *, task_id: str, engine_ids: lis
 
 
 def _engine_has_free_slot(c, eid, *, fail_open: bool = True) -> bool:
-    """引擎是否仍有并发空槽（与 claim_by_tag 同一把 ``_real_active_count`` 尺子）。
+    """引擎是否仍可接取：引擎空槽 **且** 所属 worker（凭据）未饱和。
+
+    引擎维度复用 ``_real_active_count``；worker 维度复用
+    ``worker_capacity.worker_verdict``（与 claim_by_tag / 派发判定同尺子）——引擎
+    仍有空槽但同凭据下合计已达上限时，该引擎实际接不了活，归因必须据此判满载，否则
+    会把 worker 饱和误归 ``unclaimed``。
 
     ``fail_open`` 决定容量事实读取异常时的取向：归因侧默认 True（单次读失败不得把可
     认领引擎提前判满载）；优先级闸传 False（读不到容量不得据此压制低优引擎）。
     Lock contract：调用方已持有 db_lock。
     """
     try:
-        c.execute("SELECT max_concurrent FROM agent_runtimes WHERE id=?", (int(eid),))
+        c.execute("SELECT max_concurrent, credential_id FROM agent_runtimes WHERE id=?",
+                  (int(eid),))
         _r = c.fetchone()
-        if _r and _r[0] and _real_active_count(c, int(eid)) >= _r[0]:
-            return False
+        if _r:
+            _mc, _cid = _r[0], (_r[1] or 0)
+            if _mc and _real_active_count(c, int(eid)) >= _mc:
+                return False
+            _w = _worker_verdict(c, int(_cid))
+            if _w and _w.get("blocked"):
+                return False
         return True
     except Exception as e:  # noqa: BLE001 - 容量读失败按 fail_open 取向，留痕可排障
         log.warning(f"engine_has_free_slot: capacity read failed eid={eid} "
@@ -1329,12 +1384,12 @@ def _engine_has_free_slot(c, eid, *, fail_open: bool = True) -> bool:
 
 
 def _engines_free_slot_map(c, engine_ids) -> dict:
-    """批量取一轮扫描所需的容量事实：``{eid: 是否有空槽}``。
+    """批量取一轮扫描所需的容量事实：``{eid: 是否可接取}``。
 
-    与 ``_engine_has_free_slot`` 同一把尺子（``agent_runtimes.max_concurrent`` vs
-    ``_real_active_count`` 的 ``_SLOT_OCCUPYING_STATUSES``），但用两条 ``IN`` + 聚合
-    查询覆盖全部候选引擎，调用方按轮缓存结果，避免「任务数 × 引擎数」次 SQL 扇出。
-    读失败返回 ``{}``，调用方按 fail-open 取向处理而不是断言满载。
+    与 ``_engine_has_free_slot`` 同一判定（引擎 ``max_concurrent`` vs
+    ``_real_active_count``，且所属凭据 worker 未饱和），用聚合查询覆盖全部候选引擎，
+    调用方按轮缓存结果，避免「任务数 × 引擎数」次 SQL 扇出。读失败返回 ``{}``，调用方
+    按 fail-open 取向处理而不是断言满载。
     Lock contract：调用方已持有 db_lock。
     """
     ids: list[int] = []
@@ -1347,22 +1402,37 @@ def _engines_free_slot_map(c, engine_ids) -> dict:
             ids.append(v)
     if not ids:
         return {}
+    from src.domains.runtime.engine.worker_capacity import worker_verdicts as _wvs
     ph = ",".join("?" for _ in ids)
     _slot_ph = ",".join("?" for _ in _SLOT_OCCUPYING_STATUSES)
     try:
-        c.execute(f"SELECT id, max_concurrent FROM agent_runtimes WHERE id IN ({ph})",
-                  tuple(ids))
-        _cfg = {int(r[0]): r[1] for r in c.fetchall()}
+        c.execute(
+            f"SELECT id, max_concurrent, credential_id FROM agent_runtimes WHERE id IN ({ph})",
+            tuple(ids))
+        _cfg = {int(r[0]): (r[1], int(r[2] or 0)) for r in c.fetchall()}
         c.execute(
             "SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE runtime_id IN ("
             f"{ph}) AND status IN ({_slot_ph}) "
             "GROUP BY runtime_id", tuple(ids) + _SLOT_OCCUPYING_STATUSES)
         _active = {int(r[0]): int(r[1] or 0) for r in c.fetchall()}
+        _worker = _wvs(c, [cid for _mc, cid in _cfg.values()])
     except Exception as e:  # noqa: BLE001 - 读失败交调用方 fail-open
         log.warning(f"engines_free_slot_map: capacity batch read failed ids={ids}: {e}")
         return {}
-    return {eid: not (_cfg.get(eid) and _active.get(eid, 0) >= _cfg[eid])
-            for eid in ids}
+
+    def _free(eid: int) -> bool:
+        cfg = _cfg.get(eid)
+        if not cfg:
+            return True
+        mc, cid = cfg
+        if mc and _active.get(eid, 0) >= mc:
+            return False
+        w = _worker.get(cid)
+        if w and w.get("blocked"):
+            return False
+        return True
+
+    return {eid: _free(eid) for eid in ids}
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
@@ -1375,11 +1445,16 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
     广播），不预设调用方已确认可达：
 
     - physically_unreachable：池内没有任何「物理可达」引擎（在线 + 健康 + probe + 心跳）；
+    - tag_map_empty：物理可达但池内没有任何引擎绑定该 tag（数学空集，Issue #7400）；
     - backend_degraded：物理可达，但全部被后端健康态 claim_allowed 拒绝；
-    - capability_mismatch：物理可达且后端健康，但没有一个同时满足 tag 能力与 scope；
+    - capability_mismatch：物理可达且后端健康，有该 tag 引擎但没有一个满足 scope；
     - broadcast_disabled：tag/scope/后端均通过，但全部引擎关闭了广播（Issue #5935）；
     - all_busy：可用引擎（可达/后端/标签/scope/广播均通过）全部达到 max_concurrent 上限；
     - unclaimed：可用引擎有空槽却始终没有引擎来认领（claimer 未覆盖/进程未跑）。
+
+    Issue #7400：tag_map_empty 与 capability_mismatch 分开——前者是「该 tag 在池内
+    无映射」（capability_mismatch 家族的数学空集），不得落 unclaimed 也不得进入
+    unclaimed 宽限；口径与 queue_starve.REASON_NO_TAG_CAPABILITY 同源。
 
     Issue #5935：``require_broadcast`` 仅池/非定向语境为 True；定向 claim 传 False，
     此时不产生 ``broadcast_disabled``（定向认领不受开关影响，避免反向假信号）。
@@ -1396,6 +1471,7 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
     if not engine_ids:
         return "physically_unreachable"
     _physical = []
+    _tag_capable = False
     _usable = []
     _broadcast_off = []
     _backend_blocked = False
@@ -1411,6 +1487,8 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
         if not _f or not _f["physical"]:
             continue
         _physical.append(int(_eid))
+        if _f["tag_ok"]:
+            _tag_capable = True
         if not _f["backend_ok"]:
             _backend_blocked = True
             continue
@@ -1422,6 +1500,9 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
         _usable.append(int(_eid))
     if not _physical:
         return "physically_unreachable"
+    # Issue #7400：池内无任何引擎绑定该 tag → 数学空集，先于 backend/tag+scope 细分。
+    if not _tag_capable:
+        return "tag_map_empty"
     if not _usable:
         if _broadcast_off:
             # Issue #6719：广播关闭引擎在显式池语境仍可被集合认领，满载才是「等待」的
@@ -1435,6 +1516,8 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
         if _engine_has_free_slot(c, _eid):
             return "unclaimed"
     return "all_busy"
+
+
 def _classify_unclaimed_engine_reason(c, eid, pool_tag: str = "", repo_key: str = "",
                                       task_user_id=0, *, require_broadcast: bool = True,
                                       facts: dict | None = None) -> str:
@@ -1458,7 +1541,10 @@ def _classify_unclaimed_engine_reason(c, eid, pool_tag: str = "", repo_key: str 
         return "physically_unreachable"
     if not _f["backend_ok"]:
         return "backend_degraded"
-    if not (_f["tag_ok"] and _f["scope_ok"]):
+    if not _f["tag_ok"]:
+        # Issue #7400：逐引擎归因同样拆出映射空集，避免与 scope 不符混记。
+        return "tag_map_empty"
+    if not _f["scope_ok"]:
         return "capability_mismatch"
     if require_broadcast and not _f["broadcast_ok"]:
         return ("broadcast_disabled" if _engine_has_free_slot(c, int(eid))
@@ -1466,11 +1552,22 @@ def _classify_unclaimed_engine_reason(c, eid, pool_tag: str = "", repo_key: str 
     return "unclaimed" if _engine_has_free_slot(c, int(eid)) else "all_busy"
 
 
+def _record_task_pool_tag_empty(pool_tag: str, repo_key: str,
+                                reason: str = "tag_map_empty") -> None:
+    """Issue #7400：映射空集指标——判死/收敛各计一次，埋点异常不阻断 sweeper。"""
+    try:
+        from src.domains.insight import observability as _obs
+        _obs.record_task_pool_tag_empty(pool_tag, repo_key, reason)
+    except Exception:  # noqa: BLE001 - 观测失败不得影响判死
+        return
+
+
 _UNCLAIMED_REASON_TEXT = {
     "all_busy": "池内引擎全部满载（all_busy）",
     "backend_degraded": "池内引擎后端健康降级（backend_degraded）",
     "broadcast_disabled": "引擎已关闭广播、未作为广播候选被认领（broadcast_disabled）",
-    "capability_mismatch": "池内引擎能力标签不匹配（capability_mismatch）",
+    "capability_mismatch": "池内引擎能力标签/scope 不匹配（capability_mismatch）",
+    "tag_map_empty": "池内不存在任何绑定该标签的引擎（tag_map_empty）",
     "physically_unreachable": "池内引擎物理不可达（physically_unreachable）",
     "unclaimed": "池内引擎空闲但无 claimer 认领（unclaimed）",
 }
@@ -1526,10 +1623,15 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
                                          repo_key=repo_key, task_user_id=task_user_id,
                                          require_broadcast=require_broadcast,
                                          facts_cache=_facts_cache)
+    if _bucket == "tag_map_empty":
+        _record_task_pool_tag_empty(pool_tag, repo_key, _bucket)
     _bucket_text = _UNCLAIMED_REASON_TEXT.get(_bucket, _bucket)
     if explicit and _bucket == "unclaimed":
         # Issue #5978：显式集合任务的判死归因口径（#5935）——指向集合，不表述为池内广播
         _bucket_text = "指定引擎集合内引擎空闲但无 claimer 认领（unclaimed）"
+    if explicit and _bucket == "tag_map_empty":
+        # Issue #7400：显式集合内没有任何引擎具备任务标签 → 数学空集，不落 unclaimed。
+        _bucket_text = "指定引擎集合内没有任何引擎具备该标签能力（tag_map_empty）"
     if explicit and _bucket == "broadcast_disabled":
         # Issue #6719：显式集合在认领侧仍可被集合内引擎认领（#5978 认同款），文案指向
         # 「集合已可认领但未被认领」；非显式（纯广播语境）沿用 _UNCLAIMED_REASON_TEXT 真源。
@@ -1869,8 +1971,11 @@ def chat_target_claimable_reason(runtime_id: int) -> str:
         return _runtime_claimable_reason_locked(_rt_db.cursor(), runtime_id)
 
 
-def runtime_execution_kind(runtime_id: int) -> str:
+def runtime_execution_kind(runtime_id: int, credential_id=None) -> str:
     """返回该任务的有效执行通道（auto 语义下的推导 / 强制模式直接生效）：
+
+    ``credential_id``：调用方已查过的宿主 credential_id 可直接传入，避免同请求
+    重复执行 ``runtime_credential_id`` 查询（None=未提供，按 runtime_id 现查）。
 
     - 全局显式 direct/queue_remote → 直接返回该强制值（向后兼容；历史遗留
       queue_local 已废除，归为 direct 本机执行）
@@ -1885,7 +1990,7 @@ def runtime_execution_kind(runtime_id: int) -> str:
         if mode == "queue_local":      # queue_local 已废除（无本地 worker），按本机 direct 处理
             return EXEC_MODE_DIRECT
         return mode
-    cid = runtime_credential_id(runtime_id)
+    cid = runtime_credential_id(runtime_id) if credential_id is None else credential_id
     if cid is None:
         return EXEC_MODE_DIRECT
     if cid > 0:
@@ -1925,6 +2030,7 @@ _TASK_COLUMNS = (
 # which cannot import domains (check-arch R1), so it lives in kernel.task_states.
 from src.kernel.task_states import (  # noqa: E402
     ACTIVE_TASK_STATUSES,
+    SLOT_OCCUPYING_TASK_STATUSES,
     TERMINAL_TASK_STATUSES,
 )
 
@@ -1932,8 +2038,12 @@ TASK_TERMINAL_STATUSES = TERMINAL_TASK_STATUSES
 TASK_ACTIVE_STATUSES = ACTIVE_TASK_STATUSES
 TASK_PENDING_SELF_REPORT = "pending_self_report"
 # 占用并发槽的任务状态：queued 尚未占槽，故不等于 ACTIVE_TASK_STATUSES。
-# 空槽判定（_real_active_count / _engines_free_slot_map）共用本集合，避免两处 SQL 漂移。
-_SLOT_OCCUPYING_STATUSES = ("running", "dispatched", "pending_self_report")
+# 空槽判定（_real_active_count / _engines_free_slot_map）与派发判定共用本集合
+# （唯一真源在 worker_capacity，避免认领链与观测面 SQL 漂移）。
+from src.domains.runtime.engine.worker_capacity import (  # noqa: E402
+    SLOT_OCCUPYING_STATUSES as _SLOT_OCCUPYING_STATUSES,
+    worker_verdict as _worker_verdict,
+)
 TASK_TIMEOUT_FAILED = "timeout_failed"
 # Issue #4412：阻塞类错误终态（401/403/缺配置）——与慢/排队区分，修复后人工重试。
 TASK_BLOCKED = "blocked"
@@ -2460,6 +2570,30 @@ def _classify_selector_unclaimed_reason(c, selector: dict, tag: str, repo_key: s
         repo_sets=repo_sets)
     return _classify_unclaimed_reason(
         c, _ids, tag or "", repo_key=repo_key, task_user_id=task_user_id)
+
+
+def _pool_tag_capability_empty(c, tag: str) -> bool:
+    """Issue #7400：tag→引擎映射空集判定（与 queue_starve.REASON_NO_TAG_CAPABILITY 同尺）。
+
+    整张能力表没有任何启用行属瞬态（历史引擎只登记 role_tags、能力表尚未回填），
+    按「有映射」处理，不误归空集；查询异常同样 fail-open。
+    Lock contract：调用方已持有 db_lock。
+    """
+    _tag = (tag or "").strip()
+    if not _tag:
+        return False
+    try:
+        c.execute("SELECT COUNT(*) FROM engine_capabilities WHERE enabled=1")
+        _row = c.fetchone()
+        if int((_row[0] if _row else 0) or 0) <= 0:
+            return False
+        c.execute("SELECT 1 FROM engine_capabilities ec "
+                  "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
+                  "WHERE ec.enabled=1 AND (ec.tag=? OR ec.tag='all') LIMIT 1", (_tag,))
+        return c.fetchone() is None
+    except Exception as e:  # noqa: BLE001 - 探测失败不归空集（fail-open）
+        log.debug(f"_pool_tag_capability_empty probe failed tag={_tag}: {e}")
+        return False
 
 
 def _fail_task_selector(c, task_id: str, reason: str):
@@ -4171,9 +4305,6 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
 # Issue #6562：执行侧上报的 env 可见性闸门。判定口径刻意保守：
 #   未上报（空 verdict）/ ok / unknown / 结论过期 → 放行（老 worker 零回归）；
 #   显式 fail 且在 24h 内 → 拦截（消费者在 shell 里读不到凭据，派了也是白跑）。
-from src.kernel.config import env_int as _env_int  # 与全仓共用同一套 env 解析（S-12 收敛）
-
-
 # 新鲜度窗口 24h：取值依据见 docs/issue-6562/spec.md「运行参数」表（待实测项已标注）。
 # 旧注释称「与 runtime 隔离时长同口径」是自指（仓库并无该 24h 隔离常量），已删除以免误导出。
 _ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)
@@ -4296,6 +4427,13 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     Issue #3927（审查 R5）：claim 的锁口径归因——`lock_owner("claim")` 使
     db_lock 的慢等待/持有指标可按 claim 与 complete/update_task_status 区分，
     灰度前据此确认 17–50s 排队命中的是哪把锁/哪个 owner。
+
+    Issue #6734（双重校验）：本入口对引擎维度的容量不设服务端闸——直接 claim 是
+    worker 主动按 runtime_id 取活，worker 自身按 `agent_runtimes.max_concurrent` 只领
+    到自己槽位内的任务（领多丢弃由上方 stale-dispatched 回收兜底）；定向/绑定任务由
+    派发侧 engine_select 选引擎时已按空槽过滤。跨引擎的 worker（凭据）维度无法由单个
+    worker 自控，故本入口在此补 `_worker_saturated` 闸；claim_by_tag 则由引擎闸 + worker
+    闸共同构成双重校验。
     """
     from src.kernel.lock_instrument import lock_owner
     with lock_owner("claim"), db_lock:
@@ -4452,6 +4590,24 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             # 放在兜底回收之后：容量满不应减少陈旧 dispatched 任务的回收机会。
             if _claim_capacity_gate(c, runtime_id):
                 # 本段之前可能已有兜底回收写入 → 显式提交（与既有「无候选」分支同口径）
+                _rt_db.commit()
+                return None
+            # Issue #6734：worker（凭据）级总并发闸。同凭据下全部引擎合计到上限即
+            # 本轮不认领，任务留队列；credential_id=0/未配置上限 → 不生效。
+            # [MR !4348 CS3-01 整改] 读取失败不再静默置 0（fail-open 会让 #6734 要防的
+            # 超卖直接绕闸）：与 worker_verdict「计数不可读即判满载」同取向——
+            # 拒绝本轮认领、任务留队列，留 warning 可检索。
+            try:
+                c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?",
+                          (runtime_id,))
+                _wcred = c.fetchone()
+                _wcid = int(_wcred[0] or 0) if _wcred else 0
+            except Exception as _e_cid:
+                log.warning(f"claim: credential_id read failed runtime={runtime_id}, "
+                            f"worker concurrency gate fail-closed: {_e_cid}")
+                _rt_db.commit()
+                return None
+            if _wcid and _worker_saturated(c, _wcid):
                 _rt_db.commit()
                 return None
             # Issue #5400：容量预检停放未到期的任务不参与 FIFO 认领（退避不占认领线程）。
@@ -4884,8 +5040,7 @@ def get_task(task_id) -> dict | None:
 
 def _has_verified_executor(probe_status: str, worker_version: str,
                            credential_id: int = 0, installed=None, healthy=None,
-                           backend_status: str = "", cooldown_gate_passed: bool = False,
-                           status=None, last_seen_at=None) -> bool:
+                           backend_status: str = "", cooldown_gate_passed: bool = False) -> bool:
     """引擎是否有可信的执行器（可安全参与任务认领）。
 
     本机 CLI 探测注册的引擎 worker_version 为空；在探活通过之前它们只是"展示用"
@@ -4899,11 +5054,6 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     Issue #3928：probe_status 的 fail/failed/spawn_failed/model_unreachable 与
     backend_status 的 degraded/unavailable、healthy=0 一律拒绝认领（worker_version
     不再短路放行）；pending/unknown 保留旧兼容，避免老 worker 全量停摆。
-
-    Issue #7586 R1：已安装/健康/可达统一由 engine_health_ok 单点派生。生产认领链
-    传入 status+last_seen_at 时只消费该结果——远端 installed=0 与本地同尺即时拒绝，
-    不会被健康分 TTL 缓存窗口放过。未传 status 的旧调用方保留既有 installed/healthy
-    口径（installed=None fail-open 与 engine_health_ok 同规）。
     """
     # Issue #3928：后端能力为 degraded/unavailable → 认领即失败，必须先挡在闸门外。
     # 同时收紧 #2133 的 probe 黑名单：worker 实际上报 ``fail``（不是 ``failed``），
@@ -4931,20 +5081,9 @@ def _has_verified_executor(probe_status: str, worker_version: str,
         # ——它同时把 healthy 置 0，需 ok 探活才恢复。
         if not (cooldown_gate_passed and _bs == "degraded"):
             return False
-    if status is not None:
-        # Issue #7586 R1：可达/已安装/健康单点派生（engine_health_ok 内 None fail-open）。
-        from src.domains.runtime.engine.health import engine_health_ok as _health_ok
-        if not _health_ok(credential_id, status, healthy, installed,
-                          last_seen_at or ""):
-            return False
-        if not (credential_id or 0):
-            return True
-        return bool(worker_version) or _ps not in ("pending",)
-    # 旧调用方未提供 status/last_seen_at：保留既有口径，installed=None 与
-    # engine_health_ok 同规 fail-open，显式 0 一律拒（远端/本地同尺）。
+    # healthy 显式为 0 的实例不得认领（远端心跳/探活已判定跑不了活）；
+    # healthy=None 保留旧兼容（老库缺列 / 老调用方未传）。
     if healthy is not None and not bool(healthy):
-        return False
-    if installed is not None and not int(installed or 0):
         return False
     if not (credential_id or 0):
         return bool(installed) and bool(healthy)
@@ -5015,16 +5154,13 @@ def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
     # 幽灵执行器闸：与 claim_by_tag（service.py 认领守卫）同口径，pending 无执行器的
     # 远端引擎不得参与优先级压制（否则池内低优会被压到 120s 超时旁路才可接）。
     try:
-        cursor.execute("SELECT probe_status, credential_id, installed, healthy, "
-                       "status, last_seen_at FROM agent_runtimes WHERE id=?", (engine_id,))
+        cursor.execute("SELECT probe_status, credential_id, installed, healthy "
+                      "FROM agent_runtimes WHERE id=?", (engine_id,))
         _pv = cursor.fetchone()
         _probe_status = (_pv[0] or "") if _pv else ""
         _cred_id = (_pv[1] or 0) if _pv else 0
-        # 保留 NULL 语义（None = 旧库/缺列 fail-open），不提前 bool() 成 0。
-        _installed = _pv[2] if _pv else None
-        _healthy_flag = _pv[3] if _pv else None
-        _status = (_pv[4] if _pv and len(_pv) > 4 else None)
-        _last_seen = (_pv[5] if _pv and len(_pv) > 5 else None)
+        _installed = bool(_pv[2]) if _pv else False
+        _healthy_flag = bool(_pv[3]) if _pv else False
         _worker_version = ""
         try:
             cursor.execute("SELECT worker_version FROM agent_runtimes WHERE id=?", (engine_id,))
@@ -5034,8 +5170,7 @@ def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
             _worker_version = ""
         if not _has_verified_executor(_probe_status, _worker_version,
                                        credential_id=_cred_id,
-                                       installed=_installed, healthy=_healthy_flag,
-                                       status=_status, last_seen_at=_last_seen):
+                                       installed=_installed, healthy=_healthy_flag):
             return False
     except Exception:
         return False
@@ -5275,6 +5410,8 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
         f"AND {_session_serial_guard_sql('agent_tasks', 'a2')} "
         f"ORDER BY created_at ASC LIMIT {int(limit)}"
     ), params
+
+
 def _claim_repo_key_expr(alias: str = "t") -> str:
     """认领 repo 比较列：SQLite 用 ``LOWER()`` 对齐 ASCII 折叠，MySQL 用原列。
 
@@ -5710,14 +5847,12 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 锁内往返；现在优先合成一条读回全部字段。旧库/测试替身缺列时退回窄查询
             # （绝不因为缺一列就把整条闸门判成「不可信执行器」）。
             _probe_status = ""
-            _cred_id, _installed, _healthy = 0, None, None
+            _cred_id, _installed, _healthy = 0, False, False
             _backend_status, _worker_version, _max_concurrent = "", "", None
-            _status, _last_seen = None, None
             try:
                 c.execute(
                     "SELECT probe_status, credential_id, installed, healthy, "
-                    "COALESCE(backend_status,''), worker_version, max_concurrent, "
-                    "status, last_seen_at "
+                    "COALESCE(backend_status,''), worker_version, max_concurrent "
                     "FROM agent_runtimes WHERE id=?", (runtime_id,))
                 _pv = c.fetchone()
             except Exception:
@@ -5731,20 +5866,16 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             if _pv:
                 _probe_status = _pv[0] or ""
                 _cred_id = _pv[1] or 0
-                # 保留 NULL（None = 旧库/缺列 fail-open），交 engine_health_ok 判。
-                _installed = _pv[2]
-                _healthy = _pv[3]
+                _installed = bool(_pv[2])
+                _healthy = bool(_pv[3])
                 _backend_status = (_pv[4] or "") if len(_pv) > 4 else ""
                 _worker_version = (_pv[5] or "") if len(_pv) > 5 else ""
                 _max_concurrent = _pv[6] if len(_pv) > 6 else None
-                _status = _pv[7] if len(_pv) > 7 else None
-                _last_seen = _pv[8] if len(_pv) > 8 else None
             if not _has_verified_executor(_probe_status, _worker_version,
                                           credential_id=_cred_id,
                                           installed=_installed, healthy=_healthy,
                                           backend_status=_backend_status,
-                                          cooldown_gate_passed=_cooldown_gate_passed,
-                                          status=_status, last_seen_at=_last_seen):
+                                          cooldown_gate_passed=_cooldown_gate_passed):
                 # Issue #4219：拒绝原因归一枚举 + 每 (runtime, reason) 每窗口 1 条 WARNING
                 # （现场逐候选刷屏 3.9 条/秒）；计数进 grape_claim_rejected_total。
                 _reject_reason = _claim_reject_reason(
@@ -5781,6 +5912,10 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             _active_before = _real_active_count(c, runtime_id)
             if _max_concurrent and _active_before >= int(_max_concurrent):
                 return None  # 引擎已满载（真实 active >= max_concurrent）
+            # Issue #6734：worker（凭据）级总并发闸。引擎还有空槽，但同凭据下全部
+            # 引擎合计已到 worker 上限 → 本轮不认领（worker_saturated），任务留队列。
+            if _worker_saturated(c, _cred_id):
+                return None
 
             # Issue #4814：provider 容量闸（云沙箱引擎，与 claim() 同口径）。容量满 →
             # 本轮不认领，任务停留 queued 且 runtime_id 保持 0，由池内其它引擎认领；
@@ -6096,6 +6231,17 @@ def _real_active_count(cursor, runtime_id: int) -> int:
     return r[0] if r else 0
 
 
+def _worker_saturated(cursor, credential_id: int) -> bool:
+    """worker（凭据）总并发是否已达上限（认领链闸门，Issue #6734）。
+
+    规则唯一真源在 ``worker_capacity.worker_verdict``（与派发判定同尺子）：
+    0/空=不限额；>=1 时按该凭据下全部引擎 active 合计判定。缺列/行缺失→放行，
+    上限已配置但计数不可读→按满载拒绝。Lock contract：调用方已持有 db_lock。
+    """
+    _v = _worker_verdict(cursor, credential_id)
+    return bool(_v and _v.get("blocked"))
+
+
 def refresh_busy_snapshot(runtime_id: int, cursor=None):
     """把 busy_slots 列重算为真实 active 数（展示快照，不参与调度决策）。
 
@@ -6378,91 +6524,16 @@ _SOURCELESS_ALERTED_SEQS: set = set()
 _SOURCELESS_ALERTED_LOCK = threading.Lock()
 
 
-def _sha_from_code_version(version: str) -> str:
-    """从 ``g-<date>-<hash>`` 版本串取短哈希；``fp-`` 指纹等形态返回空串。
-
-    指纹无法映射到 commit，因此不能用来判定「是否已部署」——只报「构建信息缺失」。
-    """
-    _parts = str(version or "").strip().rsplit("-", 2)
-    if len(_parts) == 3 and _parts[0] == "g" and _parts[2]:
-        return _parts[2]
-    return ""
-
-
-def _version_key(version: str) -> tuple:
-    """版本串的数值点分键（``g-2026.12.01-abc123`` → ``(2026, 12, 1)``）。
-
-    无数值段的形态（``fp-<指纹>``）返回空元组：指纹无法映射到 commit 先后，
-    不能用来判定「是否已部署」。
-    """
-    return tuple(int(p) for p in str(version or "").replace("-", ".").split(".")
-                 if p.isdigit())
-
-
-def _expected_code_version() -> str:
-    """集群期望版本（部署结论的比较基准）。
-
-    优先显式覆盖 ``GRAPE_EXPECTED_CODE_VERSION``；未注入时取部署脚本在全部集群
-    升级完成后写入的 ``meta.min_code_version``（与 DB 同源，多节点读到同一值）。
-    """
-    _env = (os.environ.get("GRAPE_EXPECTED_CODE_VERSION") or "").strip()
-    if _env:
-        return _env
-    try:
-        from src.api.db_setup import get_min_code_version
-        return str(get_min_code_version() or "").strip()
-    except Exception:  # noqa: BLE001 - 期望版本读取失败按缺失处理，不阻断巡检
-        return ""
-
-
-def build_deploy_state() -> dict:
-    """当前构建相对集群期望版本是否落后（Issue #6869）。
-
-    只按版本串的数值点分前缀比较先后：``deploy_lag`` 仅在「构建版本 < 期望版本」
-    成立——构建比期望新（本地热修/预发）不是「修复未部署」。任一侧缺失或只有
-    指纹时无法定序，报 ``build_unknown``，不猜「未部署」。
-    """
-    try:
-        from src.api.code_version import current_code_version
-        _ver = str(current_code_version() or "")
-    except Exception:  # noqa: BLE001 - 版本探测失败按缺失处理，不阻断巡检
-        _ver = ""
-    _expected = _expected_code_version()
-    _ver_key = _version_key(_ver)
-    _expected_key = _version_key(_expected)
-    if not _ver_key or not _expected_key:
-        _state = "build_unknown"
-    elif _ver_key < _expected_key:
-        _state = "deploy_lag"
-    else:
-        _state = "deployed"
-    return {"state": _state, "version": _ver, "sha": _sha_from_code_version(_ver),
-            "expected": _expected}
-
-
-def _deploy_state_hint(deploy: dict) -> str:
-    """告警文案里的构建结论（只有 ``deploy_lag`` 允许出现「未部署」措辞）。"""
-    _state = (deploy or {}).get("state") or "build_unknown"
-    if _state == "deploy_lag":
-        return (f"build {deploy.get('version') or '?'} 落后于期望 "
-                f"{deploy.get('expected') or '?'}：修复未部署")
-    if _state == "deployed":
-        return "当前构建与期望一致，收敛路径仍未覆盖"
-    return "构建信息缺失（未暴露可映射 commit 的 sha），无法判定部署状态"
-
-
 def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WINDOW_HOURS,
                                            limit: int = CASCADE_AUDIT_SCAN_LIMIT) -> dict:
-    """发布校验：按归因分桶统计窗口内的合成补偿终态。
+    """发布校验：窗口内出现「无原始错误」的合成补偿终态即告警。
 
-    扫描覆盖全部终态（``completed``/``failed``/``cancelled``）：四类终态都可能产出
-    合成补偿，只盯 ``failed`` 会漏掉 completed 无结论的补偿。
+    合成补偿本身是最后兜底；若它既无原任务错误也无真实结论，说明主收敛路径仍
+    漏路径或修复未部署。扫描覆盖全部终态（``completed``/``failed``/``cancelled``）：
+    四类终态都可能产出合成补偿，只盯 ``failed`` 会漏掉 completed 无结论的补偿。
 
-    分桶（Issue #6869）：``unattributed`` 是真正无源的补偿（回归信号）；
-    ``lock_aborted`` 已有显式未收敛归因（任务已终态、事件终态写被行锁打断），
-    不是「原始回报丢失」。无源补偿再按部署结论落入且仅落入其中一桶——
-    ``deploy_lag`` 是构建落后于期望、``build_unknown`` 是无法判定，只有前者允许
-    「修复未部署」措辞；各桶互斥，同一批 seq 只计入其所属的一桶。
+    指标用窗口存量（Gauge 覆盖写）而非累加；告警按 seq 集合变化只对新命中 seq
+    打 ERROR。返回 ``{scanned, sourceless, seqs, new_seqs}``。
     """
     _hours = max(1, int(window_hours or CASCADE_AUDIT_WINDOW_HOURS))
     _cutoff = (datetime.now(timezone.utc) - timedelta(hours=_hours)).isoformat()
@@ -6483,21 +6554,14 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
     except Exception as _e:  # noqa: BLE001 - 发布校验失败不阻断巡检
         log.warning(f"audit_sourceless_cascade_compensations: scan failed: {_e}")
         return {"scanned": 0, "sourceless": 0, "seqs": [], "new_seqs": [],
-                "buckets": {"unattributed": 0, "lock_aborted": 0,
-                            "deploy_lag": 0, "build_unknown": 0},
-                "build": {"state": "build_unknown"}, "error": str(_e)}
+                "error": str(_e)}
     _seqs = []
-    _lock_aborted: list = []
     try:
         from src.domains.runtime.agents.failure_info import parse_failure_info
     except Exception:  # noqa: BLE001 - 归因解析不可用时只按 result 判
         parse_failure_info = None
     for _seq, _result, _fi_raw, _reason in _rows or ():
         _info = (parse_failure_info(_fi_raw) if parse_failure_info else {}) or {}
-        if _cascade.is_lock_aborted_compensation(result_text=_result or "",
-                                                 failure_info=_info):
-            _lock_aborted.append(int(_seq))
-            continue
         if _cascade.is_sourceless_compensation(
                 result_text=_result or "", cascade_reason=_reason or "",
                 failure_info=_info):
@@ -6509,33 +6573,14 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
         # 只保留当前窗口内的 seq：滑出窗口的旧 seq 从告警基线释放。
         _SOURCELESS_ALERTED_SEQS.clear()
         _SOURCELESS_ALERTED_SEQS.update(_seqs)
-    _deploy = build_deploy_state()
-    _state = _deploy.get("state") or "build_unknown"
-    # 各桶互斥：未被锁类打断的无源补偿按部署结论只归入一桶。只有 deploy_lag
-    # 能说明「修复未部署」（构建落后于期望），build_unknown 是判不了，deployed
-    # 下仍无源才是收敛路径的真回归。
-    _unattributed = len(_seqs)
-    _buckets = {
-        "unattributed": _unattributed if _state == "deployed" else 0,
-        "lock_aborted": len(_lock_aborted),
-        "deploy_lag": _unattributed if _state == "deploy_lag" else 0,
-        "build_unknown": _unattributed if _state == "build_unknown" else 0,
-    }
     if _new_seqs:
         log.error(
-            f"cascade release check: buckets unattributed={_buckets['unattributed']} "
-            f"lock_aborted={_buckets['lock_aborted']} deploy_lag={_buckets['deploy_lag']} "
-            f"build_unknown={_buckets['build_unknown']} in last {_hours}h "
-            f"(issue #6669) | {_deploy_state_hint(_deploy)}; new_seqs={_new_seqs[:20]}")
-    elif _lock_aborted:
-        # 已归因的锁类打断：可见但不计入无源，也不得再用「未部署」措辞。
-        log.warning(
-            f"cascade release check: {len(_lock_aborted)} lock-aborted compensation "
-            f"terminal(s) in last {_hours}h carry cascade_converge attribution "
-            f"(not unattributed); seqs={_lock_aborted[:20]}")
+            f"cascade release check: {len(_new_seqs)} new sourceless compensation "
+            f"terminal(s) in last {_hours}h (issue #6669), {len(_seqs)} in window — "
+            f"convergence path still incomplete or fix not deployed; "
+            f"new_seqs={_new_seqs[:20]}")
     return {"scanned": len(_rows or ()), "sourceless": len(_seqs),
-            "seqs": _seqs, "new_seqs": _new_seqs,
-            "buckets": _buckets, "build": _deploy}
+            "seqs": _seqs, "new_seqs": _new_seqs}
 
 
 def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int = None,
@@ -6707,14 +6752,11 @@ def _cascade_in_backoff(event_seq) -> bool:
         return False
 
 
-def _cascade_note_failure(event_seq, task_status: str, reason: str, *,
-                          lock: bool = False) -> tuple:
+def _cascade_note_failure(event_seq, task_status: str, reason: str) -> tuple:
     """登记一次收敛失败，返回 ``(should_log, attempt, delay)``。
 
     ``should_log`` 只在「首次失败」或「失败原因/任务终态发生变化」时为 True——
     同一恒定失败的重复尝试不再刷屏，但**失败原因一变立即告警**（不静默新故障）。
-    ``lock`` 标记本次是否行锁类（1205/1213）失败，调用方据此决定是否启用
-    锁类独立退避预算（Issue #6869）。
     """
     try:
         with _CASCADE_FAIL_LOCK:
@@ -6726,56 +6768,16 @@ def _cascade_note_failure(event_seq, task_status: str, reason: str, *,
                 except Exception:  # noqa: BLE001
                     _CASCADE_FAIL_STATE.clear()
             _st = _CASCADE_FAIL_STATE.setdefault(
-                int(event_seq), {"n": 0, "next": 0.0, "reason": "", "status": "",
-                                 "lock": False})
+                int(event_seq), {"n": 0, "next": 0.0, "reason": "", "status": ""})
             _st["n"] = int(_st.get("n") or 0) + 1
             _delay = _cascade_backoff_delay(_st["n"])
             _st["next"] = time.monotonic() + _delay
             _changed = (_st.get("reason") != reason) or (_st.get("status") != task_status)
             _st["reason"] = reason
             _st["status"] = task_status
-            _st["lock"] = bool(lock)
             return (bool(_changed or _st["n"] == 1), _st["n"], _delay)
     except Exception:  # noqa: BLE001
         return (True, 0, 0.0)
-
-
-def _cascade_last_failure_is_lock(event_seq) -> bool:
-    """该 seq 最近一次收敛失败是否行锁类（状态缺失按非锁类，沿用计次重试）。"""
-    try:
-        with _CASCADE_FAIL_LOCK:
-            _st = _CASCADE_FAIL_STATE.get(int(event_seq))
-            return bool(_st and _st.get("lock"))
-    except Exception:  # noqa: BLE001 - 状态异常不得阻断收敛
-        return False
-
-
-def _cascade_retry_decision(event_seq, attempt: int, lock_deadline: float,
-                            attempts: int) -> tuple:
-    """下一次是否继续重试、退避秒数、更新后的锁类预算截止时刻。
-
-    非锁类失败按 ``atomic_retry_attempts()`` 计次；行锁类失败走独立墙钟预算
-    （``lock_retry_total_seconds()``）：计次序列的最坏总退避 ≈1.55s 远小于生产
-    行锁等待，会在锁释放前就耗尽。退避一律由调用方在 db_lock/event_lock 之外
-    sleep——这里只算时长，不 sleep，也不延长任何一次持锁。
-    """
-    if _cascade_last_failure_is_lock(event_seq):
-        _now = time.monotonic()
-        if not lock_deadline:
-            lock_deadline = _now + _cascade.lock_retry_total_seconds()
-        _delay = _cascade.lock_retry_delay(attempt)
-        _retry = ((_now + _delay) < lock_deadline
-                  and attempt < _cascade.lock_retry_attempts())
-        return _retry, _delay, lock_deadline
-    return attempt < attempts, _cascade.atomic_retry_delay(attempt), lock_deadline
-
-
-def _cascade_retry_sleep(event_seq, attempt: int, delay: float, *, what: str) -> None:
-    """锁外退避（Issue #6869）：调用方已回滚并释放 db_lock / 事件行锁。"""
-    log.warning(f"{what}: seq={event_seq} cascade not converged (attempt {attempt}), "
-                f"retry in {delay:.2f}s")
-    if delay > 0:
-        time.sleep(delay)
 
 
 def _cascade_clear_failure(event_seq) -> None:
@@ -6812,14 +6814,21 @@ def _event_needs_convergence(cursor, event_seq) -> bool:
         return True
 
 
-def _write_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
-    """单次写入 ``phase=cascade_converge`` 归因；``failure_info`` 列不存在返回 False。
+def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
+    """把同事务收敛未完成阶段写入 events.failure_info（Issue #5166 AC4）。
 
-    异常向上抛给调用方分流：锁类失败可在锁外重试，恒定失败（缺列/错配）不能。
+    重试耗尽后任务终态仍需提交（否则 worker 回报整体丢失、最终被超时判死），
+    但必须让 sweeper / 看板能区分「级联写失败」与「原始回报丢失」：这里落
+    ``phase=cascade_converge`` 与机器可读 ``error_code``，后续收敛路径保留该阶段。
+
+    只在事件仍未终态时写：退避窗口内 sweeper 可能已把同一事件收敛成功，覆写其
+    ``failure_info`` 会丢掉并发得到的原始归因。``UPDATE`` 带终态条件关闭读写竞态。
+    返回 ``True`` 表示无需再写（已落库或事件已终态）；DB 异常向上抛出，交由调用方
+    分类（锁等待 1205/1213 归为 ``lock_conflict``）。
     """
     from src.api.event_store import _events_column_exists
     if not _events_column_exists(cursor, "failure_info"):
-        return False
+        return True
     from src.domains.runtime.agents.failure_info import (
         build_failure_info, failure_info_json, parse_failure_info)
     row = cursor.execute("SELECT status, failure_info FROM events WHERE seq=?",
@@ -6837,29 +6846,12 @@ def _write_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool
     for _key in ("finish_reason", "terminal", "stalled"):
         if _key in _prev:
             _info[_key] = _prev[_key]
-    cursor.execute("UPDATE events SET failure_info=? WHERE seq=?",
-                   (failure_info_json(_info), event_seq))
+    cursor.execute(
+        "UPDATE events SET failure_info=? WHERE seq=? AND status NOT IN (?,?,?)",
+        (failure_info_json(_info), event_seq, *_TERMINAL_STATUSES))
     return True
 
 
-def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
-    """锁内单次尝试写入归因（Issue #6869：单次持锁时长不增加）。
-
-    调用方持有 db_lock 与事件行锁；每次 UPDATE 都可能等满
-    ``innodb_lock_wait_timeout``，锁内重试会把一次持锁成倍拉长且不受墙钟预算约束。
-    行锁类失败在此只记 warning，由调用方提交后走
-    :func:`_persist_cascade_failure_phase_deferred` 在锁外独立事务重试。
-    """
-    try:
-        _ok = _write_cascade_failure_phase(cursor, event_seq, reason=reason)
-    except Exception as _e:  # noqa: BLE001 - 归因写入失败不得拆掉终态提交
-        log.warning(f"_persist_cascade_failure_phase: failed for seq={event_seq}: {_e}")
-        return False
-    if not _ok:
-        _cascade_metrics.observe_failed("unknown_column", stage="cascade_failure_phase")
-        log.warning(f"_persist_cascade_failure_phase: no failure_info column for "
-                    f"seq={event_seq}; attribution not persisted")
-    return _ok
 def _event_failure_phase(cursor, event_seq) -> str:
     """读取事件已有的 failure_info.phase（无列/无值/读失败返回空串）。"""
     try:
@@ -6872,6 +6864,8 @@ def _event_failure_phase(cursor, event_seq) -> str:
         return str(parse_failure_info(row[0] if row else None).get("phase") or "")
     except Exception:  # noqa: BLE001 - 归因读取失败不阻断收敛
         return ""
+
+
 def _persist_cascade_failure_phase_with_retry(event_seq, *, reason: str = "") -> bool:
     """终态提交后独立事务写 failure_phase，锁等待类错误短退避重试。
 
@@ -6906,68 +6900,6 @@ def _persist_cascade_failure_phase_with_retry(event_seq, *, reason: str = "") ->
     log.error(f"_persist_cascade_failure_phase_with_retry: exhausted for seq={event_seq}; "
               f"failure_phase={_cascade.FAILURE_PHASE_CASCADE_CONVERGE} not persisted "
               f"after {_attempts} attempts")
-    return False
-
-
-def _persist_cascade_failure_phase_deferred(event_seq, *, reason: str = "") -> bool:
-    """锁外补写归因：每次尝试一个独立短事务，按锁类墙钟预算退避后重试。
-
-    调用方的终态事务已提交、db_lock 已释放；补写只占自己的短临界区，退避 sleep
-    在锁外，不延长任何一次持锁。写失败只影响归因字段，不影响任务终态。最终失败
-    升为结构化告警——归因丢失本身就是故障。
-    """
-    # 首次尝试委托 _persist_cascade_failure_phase（锁内只尝试一次的同一实现）。
-    try:
-        with db_lock:
-            _c0 = _rt_db.cursor()
-            if _persist_cascade_failure_phase(_c0, event_seq, reason=reason):
-                _rt_db.commit()
-                return True
-            _rt_db.rollback()
-    except Exception:  # noqa: BLE001 - 交给下方按锁类分流重试
-        try:
-            _rt_db.rollback()
-        except Exception:
-            pass
-    _deadline = time.monotonic() + _cascade.lock_retry_total_seconds()
-    _attempt = 0
-    _last: BaseException | None = None
-    while True:
-        _attempt += 1
-        _exc: BaseException | None = None
-        _ok = False
-        with db_lock:
-            _c = _rt_db.cursor()
-            try:
-                _ok = _write_cascade_failure_phase(_c, event_seq, reason=reason)
-                _rt_db.commit()
-            except Exception as _e:  # noqa: BLE001 - 交由下方按锁类分流
-                _exc = _e
-                try:
-                    _rt_db.rollback()
-                except Exception:  # noqa: BLE001 - 回滚失败不掩盖首个异常
-                    pass
-        if _exc is None:
-            if _ok:
-                return True
-            _cascade_metrics.observe_failed("unknown_column",
-                                            stage="cascade_failure_phase")
-            log.warning(f"_persist_cascade_failure_phase: no failure_info column for "
-                        f"seq={event_seq}; attribution not persisted")
-            return False
-        _last = _exc
-        if not _cascade.is_db_lock_error(_exc):
-            break
-        _delay = _cascade.lock_retry_delay(_attempt)
-        if (time.monotonic() + _delay >= _deadline
-                or _attempt >= _cascade.lock_retry_attempts()):
-            break
-        time.sleep(_delay)
-    _reason = _cascade_metrics.classify_failure(_last)
-    _cascade_metrics.observe_failed(_reason, stage="cascade_failure_phase")
-    log.error(f"_persist_cascade_failure_phase: still failing for seq={event_seq} "
-              f"after {_attempt} attempt(s) outside the terminal transaction | "
-              f"reason={_reason} | error={_last}")
     return False
 
 
@@ -7178,29 +7110,12 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             return CASCADE_SKIPPED
         _orig_missing = (not _orig_terminal_errors
                          and not str(_orig.get("result_text") or "").strip())
-        # Issue #6869：事件既有归因必须先于收敛结论读出。同事务收敛被行锁打断后，
-        # 事件身上已带 phase=cascade_converge（#5166）；后续收敛若不带它，
-        # 结果文案退化成「原始回报丢失」，与真·无源回报混在一起无法分桶。
-        _prev_phase = ""
-        _prev_error_code = ""
-        if not _real:
-            try:
-                from src.domains.runtime.agents.failure_info import parse_failure_info
-                _pf_row = cursor.execute(
-                    "SELECT failure_info FROM events WHERE seq=?",
-                    (event_seq,)).fetchone()
-                _prev_info = parse_failure_info(_pf_row[0] if _pf_row else None) or {}
-                _prev_phase = str(_prev_info.get("phase", "") or "")
-                _prev_error_code = str(_prev_info.get("error_code", "") or "")
-            except Exception:  # noqa: BLE001 - 归因补读失败不阻断收敛
-                _prev_phase = ""
-                _prev_error_code = ""
-        # 机器码是 phase 之外的独立证据：只落 error_code 的事件同样要进自证分支。
-        _prev_unconverged = (
-            _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
-            or _prev_error_code == _cascade.ERROR_CODE_CASCADE_CONVERGE)
-        _cascade_attr = bool(_prev_unconverged
-                             or failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
+        # 事件此前记为 cascade_converge（终态写被行锁打断、任务终态已提交）时，
+        # 补偿结果与 failure_info 都取该归因：原始回报并未丢失，只是收敛未完成；
+        # 归因优先级高于 stall/显式 phase，避免 result 与 failure_info 口径分叉。
+        _prev_phase = _event_failure_phase(cursor, event_seq)
+        _cascade_attr = (failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+                         or _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
         if _cascade_attr:
             _comp_reason = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
         elif failure_phase:
@@ -7275,7 +7190,6 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                     failure_info=_pre_fi, stalled=stalled)
                 if (_event_status == "failed" or _pre_terms.get("stalled")
                         or _explicit_reason
-                        or _prev_unconverged
                         or _pre_terms.get("finish_reason") in _terminal_reasons):
                     _agent = _runtime = ""
                     _has_runtime = _events_column_exists(cursor, "runtime")
@@ -7309,17 +7223,17 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         original_stalled=(_orig_stall.get("stalled") or None),
                         original_finish_reason=_explicit_reason or "",
                         original_terminal=True)
+                    # 已带 cascade_converge 归因的事件，补偿不得再把它改写成「原始回报
+                    # 丢失」——回报已到，失败的是终态收敛写入。
+                    if _cascade_attr:
+                        _fi["error_code"] = _cascade.ERROR_CODE_CASCADE_CONVERGE
+                        _fi["phase"] = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+                        _fi["original_report_missing"] = False
                     # Issue #4902：终态语义随失败归因落库（读取侧无需再猜测）。
                     _terms = terminal_fields(
                         status=_task_status, exit_code=_event_exit, result=_result,
                         failure_info=_fi, stalled=stalled)
                     _fi.update(_terms)
-                    # Issue #6869：显式未收敛归因必须自证——保留机器码并标明这不是
-                    # 「原始回报丢失」，发布校验据此分桶，而不是与真·无源混计。
-                    if _cascade_attr:
-                        _fi["error_code"] = _cascade.ERROR_CODE_CASCADE_CONVERGE
-                        _fi["phase"] = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
-                        _fi["original_report_missing"] = False
                     # Issue #6507：调度侧显式归因（如引擎启动失败）优先于按文案推导，
                     # 避免「引擎没起来」被补偿归因落成 UnclassifiedFailure。
                     if failure_error_type:
@@ -7341,8 +7255,7 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             # 复审 Optional：reason 只到 classify_failure 的 4 值枚举会把新故障类
             # 误判成「原因未变」而吞掉告警；补上异常类名区分（驱动 TypeError / 连接断开等）。
             event_seq, (task_status or status or ""),
-            f"prepare:{_reason}:{type(_e).__name__}",
-            lock=_cascade.is_db_lock_error(_e))
+            f"prepare:{_reason}:{type(_e).__name__}")
         if _should_log:
             log.error(f"_cascade_event_terminal: failed for event {event_seq} -> {status} "
                       f"| stage=prepare reason={_reason} | attempt={_attempt} "
@@ -7380,8 +7293,7 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         _reason = _cascade_metrics.classify_failure(_e)
         _cascade_metrics.observe_failed(_reason, stage="update")
         _should_log, _attempt, _delay = _cascade_note_failure(
-            event_seq, _task_status, f"update:{_reason}:{type(_e).__name__}",
-            lock=_cascade.is_db_lock_error(_e))
+            event_seq, _task_status, f"update:{_reason}:{type(_e).__name__}")
         if _should_log:
             log.error(f"_cascade_event_terminal: failed for event {event_seq} -> {status} "
                       f"| stage=update reason={_reason} "
@@ -7395,6 +7307,10 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         # 1054 时整段跳过 → 守卫残留 30min）。
         _release_event_active_guard(cursor, event_seq, triggered_by, _task_status)
     _cascade_clear_failure(event_seq)
+    # 终态回报落库成功即按结论分桶计数（回报成功率 / 补偿行占比可查）。
+    _cascade_metrics.observe_report(
+        backfilled=(_reason == _cascade.REASON_BACKFILLED),
+        attributed=bool(_comp_reason))
     # Issue #4238：级联判失败（超时/孤儿/引擎离线兜底）同样回写需求层 failed，
     # 与 _fail_event/update_event_status 口径一致；无其它在跑节点才迁移。
     if _event_status == "failed":
@@ -7616,13 +7532,10 @@ def converge_event_to_task(task_id: str) -> dict:
     converged = False
     _after_row = None
     _retry_exhausted = False
-    _lock_deadline = 0.0
-    _phase_pending_reason = ""
-    _attempt = 0
-    while True:
-        _attempt += 1
+    _failure_phase_reason = ""
+    for _attempt in range(1, _attempts + 1):
+        _final_attempt = _attempt >= _attempts
         _rollback = False
-        _retry_delay = 0.0
         with db_lock:
             c = _rt_db.cursor()
             c.execute("SELECT status FROM events WHERE seq=?", (_seq,))
@@ -7649,28 +7562,28 @@ def converge_event_to_task(task_id: str) -> dict:
                 status=_task_status, exit_code=task.get("exit_code"),
                 errors=task.get("errors"), result=task.get("result_text") or "",
                 task_status=_task_status)
+            # 把事件此前的 cascade_converge 归因带入本次收敛，合成文案写明
+            # 「未收敛原因」而不是笼统的「原始回报丢失」；其它历史 phase 不透传。
+            _prev_failure_phase = _event_failure_phase(c, _seq)
+            if _prev_failure_phase != _cascade.FAILURE_PHASE_CASCADE_CONVERGE:
+                _prev_failure_phase = ""
             converged = bool(_cascade_event_terminal(
                 c, _seq, _task_status, exit_code=task.get("exit_code"),
                 triggered_by=_cascade.TRIGGER_CONVERGE_EVENT,
                 task_result_text=task.get("result_text") or "",
                 task_id=task_id,
+                failure_phase=_prev_failure_phase,
                 finish_reason=_terms["finish_reason"],
                 stalled=_terms["stalled"],
                 ignore_backoff=True))
             if _event_needs_convergence(c, _seq):
-                _retry, _retry_delay, _lock_deadline = _cascade_retry_decision(
-                    _seq, _attempt, _lock_deadline, _attempts)
-                if _retry:
-                    _rollback = True
-                else:
-                    _phase_reason = (
+                if _final_attempt:
+                    _failure_phase_reason = (
                         f"task={task_id} terminal={_task_status} but event "
-                        f"terminal cascade failed after {_attempt} attempts")
-                    if not _persist_cascade_failure_phase(c, _seq,
-                                                          reason=_phase_reason):
-                        # 锁内只许一次尝试；失败交给提交后的锁外独立事务补写。
-                        _phase_pending_reason = _phase_reason
+                        f"terminal cascade failed after {_attempts} attempts")
                     _retry_exhausted = True
+                else:
+                    _rollback = True
             if _rollback:
                 db.rollback()
             else:
@@ -7684,11 +7597,19 @@ def converge_event_to_task(task_id: str) -> dict:
                     log.warning(f"converge_event_to_task: attribution readback failed seq={_seq}: {_re}")
                     _after_row = None
                 break
-        # 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
-        _cascade_retry_sleep(_seq, _attempt, _retry_delay, what="converge_event_to_task")
-    if _phase_pending_reason:
-        _persist_cascade_failure_phase_deferred(_seq, reason=_phase_pending_reason)
+        if _attempt < _attempts:
+            _delay = _cascade.atomic_retry_delay(_attempt)
+            log.warning(f"converge_event_to_task: seq={_seq} cascade not converged "
+                        f"(attempt {_attempt}/{_attempts}), rolled back, retry in {_delay:.2f}s")
+            time.sleep(_delay)
     _after = (_after_row[0] if _after_row else before)
+    # 任务终态已提交后再用独立事务补写归因，避免与失败的 events 终态
+    # UPDATE 共用行锁而双双抛 1205（归因与终态一起丢）。
+    if _failure_phase_reason:
+        if not _persist_cascade_failure_phase_with_retry(
+                _seq, reason=_failure_phase_reason):
+            log.warning(f"converge_event_to_task: failure_phase attribution "
+                        f"not persisted for seq={_seq}")
     # Issue #1667：直接 SQL 收敛终态后补挂排队 drain（旁路兜底）
     if converged:
         try:
@@ -8077,14 +7998,12 @@ def _update_task_status_once(task_id, status, **kw):
     _cascade_attempts = _cascade.atomic_retry_attempts()
     _cascaded_seq = 0
     _cascade_retry_exhausted = False
-    _cascade_lock_deadline = 0.0
-    _cascade_phase_pending_reason = ""
+    _cascade_failure_phase_reason = ""
+    _cascade_failure_seq = 0
     row = None
-    _attempt = 0
-    while True:
-        _attempt += 1
+    for _attempt in range(1, _cascade_attempts + 1):
+        _final_attempt = _attempt >= _cascade_attempts
         _rollback = False
-        _retry_delay = 0.0
         _cascaded_seq = 0
         with lock_owner(f"update_task_status:{task_id}"), db_lock:
             c = _rt_db.cursor()
@@ -8271,30 +8190,34 @@ def _update_task_status_once(task_id, status, **kw):
             # Issue #5166 原子性校验：终态任务必须同时拿到终态事件（或本无事件）。
             # 事件仍活跃 = 本次级联未成功，除最后一次外整事务回滚后重试。
             if _event_seq and _event_needs_convergence(c, _event_seq):
-                _retry, _retry_delay, _cascade_lock_deadline = _cascade_retry_decision(
-                    _event_seq, _attempt, _cascade_lock_deadline, _cascade_attempts)
-                if _retry:
-                    _rollback = True
-                else:
-                    _phase_reason = (
+                if _final_attempt:
+                    _cascade_failure_seq = _event_seq
+                    _cascade_failure_phase_reason = (
                         f"task={task_id} terminal={status} but event terminal "
-                        f"cascade failed after {_attempt} attempts")
-                    if not _persist_cascade_failure_phase(c, _event_seq,
-                                                          reason=_phase_reason):
-                        # 锁内只许一次尝试；失败交给提交后的锁外独立事务补写。
-                        _cascade_phase_pending_reason = _phase_reason
+                        f"cascade failed after {_cascade_attempts} attempts")
                     _cascade_retry_exhausted = True
+                else:
+                    _rollback = True
             if _rollback:
                 _rt_db.rollback()
             else:
                 _rt_db.commit()
                 break
         # 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
-        _cascade_retry_sleep(_event_seq or 0, _attempt, _retry_delay,
-                             what=f"update_task_status task={task_id}")
-    if _cascade_phase_pending_reason:
-        _persist_cascade_failure_phase_deferred(
-            _event_seq, reason=_cascade_phase_pending_reason)
+        if _attempt < _cascade_attempts:
+            _delay = _cascade.atomic_retry_delay(_attempt)
+            log.warning(
+                f"update_task_status: task {task_id} terminal convergence not atomic "
+                f"(attempt {_attempt}/{_cascade_attempts}), rolled back, retry in "
+                f"{_delay:.2f}s")
+            time.sleep(_delay)
+    # 任务终态提交后，用独立事务补写 failure_phase 归因；与失败的
+    # events 终态 UPDATE 解耦，遇 1205 行锁可短退避重试，不再把归因一起丢掉。
+    if _cascade_failure_seq and _cascade_failure_phase_reason:
+        if not _persist_cascade_failure_phase_with_retry(
+                _cascade_failure_seq, reason=_cascade_failure_phase_reason):
+            log.warning(f"update_task_status: failure_phase attribution not persisted "
+                        f"for event {_cascade_failure_seq} (task {task_id})")
     if _cascade_retry_exhausted:
         log.error(f"update_task_status: terminal convergence retries exhausted for task "
                   f"{task_id} (event still active); committed task {status} with "
@@ -13623,8 +13546,16 @@ _UNCLAIMED_GRACE_ENABLED = (
     os.environ.get("HEALTH_STALE_QUEUED_GRACE_ENABLED", "1").strip().lower()
     not in ("0", "false", "off", "no"))
 
+# Issue #7400：900s 硬窗口判死前的服务端主动挑单补偿。宽限只是唤醒 claimer，
+# 引擎在别的机器或广播关闭时仍可能无人拉取；补偿用 bound claim 原子占位并定向
+# 唤醒目标引擎。默认开启，关掉即回到「宽限 + 判死」旧链。
+_SERVER_CLAIM_COMPENSATION_ENABLED = (
+    os.environ.get("GRAPE_SERVER_CLAIM_COMPENSATION", "1").strip().lower()
+    not in ("0", "false", "off", "no"))
+
 _UNCLAIMED_GRACE_EXHAUSTED_NOTE = (
-    "已复查同会话占槽与 claimer 可认领性并延长一次宽限，宽限用尽仍未被认领（Issue #5360）")
+    "[unclaimed_grace] exhausted 已复查同会话占槽与 claimer 可认领性并延长一次宽限，"
+    "宽限用尽仍未被认领（Issue #5360）")
 
 # ===== Issue #5470：all_busy 硬窗口判死前的容量宽限 =====
 # all_busy（可用引擎全部满载）判死前区分「满载但即将释放」与「容量真不足」：
@@ -13685,6 +13616,114 @@ def _request_claim_pull() -> bool:
     except Exception as _e:
         log.debug(f"_check_stale_queued_tasks: request_claim_now failed: {_e}")
         return False
+
+
+def _request_bound_claim_for_runtime(runtime_id: int, task_id: str, event_seq: int,
+                                     tag: str = "") -> bool:
+    """Issue #7400：把 bound claim 的 expected 身份投递给目标引擎（本机/远端）。"""
+    try:
+        from src.domains.runtime.engine.local_claimer import request_bound_claim_for_runtime
+        return bool(request_bound_claim_for_runtime(runtime_id, task_id, event_seq, tag))
+    except Exception as _e:
+        log.debug(f"_check_stale_queued_tasks: request_bound_claim_for_runtime "
+                  f"({runtime_id}, {task_id}) failed: {_e}")
+        return False
+
+
+def _server_claim_compensation(c, task_id: str, track: str) -> bool:
+    """Issue #7400：900s 硬窗口命中 unclaimed 后的服务端定向挑单补偿。
+
+    判死前按 tag/scope 选出可用且有空槽的目标引擎，把「由你认领并执行这条任务」的
+    bound claim 请求（expected_task_id + expected_event_seq）投递给它。补偿**不代替
+    引擎认领**——服务端认领后没有执行器，任务会停在 running 悬空，随后按「claim 后
+    未建会话」再判死，只是换了个失败桶。真正的认领与执行由目标引擎在自己的原子
+    claim（``claim_by_tag`` / ``claim`` bound 路径）里完成：本机引擎被 claimer 循环
+    唤醒后拉取，远端 worker 从心跳回执的 ``wake_claims`` 取身份后认领执行。
+
+    返回 True = 任务已离开 queued（本函数执行期间被其他主控认领），调用方跳过本轮
+    判死；False = 已投递唤醒或无可投递目标，交回既有宽限与判死链兜底。
+    仅 unclaimed 桶调用，all_busy/capability_mismatch/physically_unreachable/
+    broadcast_disabled 不进入。Lock contract：调用方已持有 db_lock。
+    """
+    if not _SERVER_CLAIM_COMPENSATION_ENABLED:
+        return False
+    try:
+        c.execute(
+            "SELECT status, COALESCE(pool_tag,''), COALESCE(pool_engine_ids,''), "
+            "COALESCE(pool_selector,''), COALESCE(repo_key,''), COALESCE(user_id,0), "
+            "COALESCE(runtime_id,0), COALESCE(pool_engine_source,''), COALESCE(event_seq,0) "
+            "FROM agent_tasks WHERE id=?", (task_id,))
+        _row = c.fetchone()
+    except Exception as _re:
+        log.debug(f"_server_claim_compensation: read task {task_id} failed: {_re}")
+        return False
+    if not _row:
+        return False
+    (_status, _tag, _peids, _psel, _repo, _uid, _rid,
+     _source, _seq) = _row
+    if (_status or "") != "queued":
+        return True
+    # bound claim 的原子校验需要 event_seq 精确匹配；无事件序号的存量任务没有可复用
+    # 的绑定身份，保留给既有宽限/判死链。
+    if not _seq:
+        return False
+    _directed = int(_rid or 0) > 0 or (_source or "") == "directed"
+    _explicit = (not _directed) and (_source or "") != "auto"
+    if track == "selector":
+        try:
+            _sel = json.loads(_psel) if _psel else None
+        except Exception:
+            _sel = None
+        if not isinstance(_sel, dict) or not (_sel.get("tags") or []):
+            return False
+        _candidates = _selector_candidate_engine_ids(
+            _sel, _tag or "", repo_key=_repo or "", task_user_id=_uid or 0)
+    elif track == "id":
+        # Issue #7400 范围：显式集合与 directed；auto 绑定继续由 claimer 兜底，
+        # 避免把服务端判死链扩成第二个调度器。
+        if not (_directed or _explicit):
+            return False
+        try:
+            _candidates = [int(_x) for _x in (json.loads(_peids) if _peids else [])]
+        except Exception:
+            _candidates = []
+        if not _candidates and _directed and int(_rid or 0) > 0:
+            _candidates = [int(_rid)]
+    else:
+        return False
+    _targets: list[int] = []
+    for _eid in _candidates:
+        try:
+            # 补偿请求走 bound claim（许可链对号入座），不受引擎广播开关限制：
+            # 开关只收窄 _claim_by_tag_plan 的广播抢单候选，bound 路径不看它。
+            _f = _engine_facts(c, _eid, _tag or "", _repo or "", _uid or 0,
+                               require_broadcast=False)
+        except Exception:
+            _f = None
+        if not _f or not _f.get("usable"):
+            continue
+        if not _engine_has_free_slot(c, int(_eid)):
+            continue
+        _targets.append(int(_eid))
+    if not _targets:
+        return False
+    _delivered: list[int] = []
+    for _eid in _targets:
+        if _request_bound_claim_for_runtime(_eid, task_id, int(_seq), _tag or ""):
+            _delivered.append(int(_eid))
+    if _delivered:
+        log.warning(f"_check_stale_queued_tasks: task {task_id} unclaimed past hard "
+                    f"window -> delivered bound-claim request to engine(s) {_delivered} "
+                    f"({track} track, Issue #7400)")
+    # 投递不等于已认领：任务仍是 queued，由目标引擎自行 claim 后进入 running。
+    # 这里只回报「本函数执行期间任务是否已被别方认领」，未认领则交回宽限/判死链，
+    # 让一次性宽限为这次投递兜底（引擎不拉取时仍会收敛，不会无限排空）。
+    try:
+        c.execute("SELECT status FROM agent_tasks WHERE id=?", (task_id,))
+        _st = c.fetchone()
+    except Exception:
+        _st = None
+    return bool(_st and (_st[0] or "") != "queued")
 
 
 def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> bool:
@@ -14079,23 +14118,6 @@ def _task_pool_engine_source(c, task_id: str) -> str:
         return ""
 
 
-def _degrade_pool_source_to_global(c, task_id: str, engine_ids: list, reason_code: str):
-    """Issue #5512/#5935：系统自动绑定（source=auto）不可认领 → 释放名单改派全局池。
-
-    只降一次（置 pool_engine_source='degraded'，清空 pool_engine_ids）；result_text
-    记录降级原因（``broadcast_disabled`` 等）供审计。调用方已持有 db_lock。
-    """
-    _now = datetime.now(timezone.utc).isoformat()
-    c.execute(
-        "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
-        "result_text=COALESCE(NULLIF(result_text,''), ?) WHERE id=? AND status='queued'",
-        (f"[degraded] bound engines {engine_ids} {reason_code or 'unclaimable'} at "
-         f"{_now}; released to global pool (source=auto, local-claimer design)", task_id))
-    _rt_db.commit()
-    log.info(f"_check_stale_queued_tasks: engine(s) {engine_ids} {reason_code or 'unclaimable'}, "
-             f"source=auto -> degraded release task {task_id} to global pool")
-
-
 def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_repo, task_uid,
                                       task_source, require_broadcast,
                                       explicit=False, hard_expired=False) -> bool:
@@ -14113,6 +14135,17 @@ def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_rep
         c, engine_ids, task_tag or "",
         repo_key=task_repo or "", task_user_id=task_uid or 0,
         require_broadcast=require_broadcast)
+    if _bucket == "tag_map_empty":
+        # Issue #7400：池内没有任何引擎绑定该 tag → 映射空集（capability_mismatch 家族），
+        # 走 unclaimed 失败口径并计入 tag_empty 指标，不再落成笼统「物理不可达」。
+        log.warning(f"_check_stale_queued_tasks: engine(s) {engine_ids} have no tag "
+                    f"capability for {task_tag or '-'} -> fail task {task_id} (Issue #7400)")
+        _fail_task_pool_unclaimed(
+            c, task_id, engine_ids, task_tag or "",
+            waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+            repo_key=task_repo or "", task_user_id=task_uid or 0,
+            require_broadcast=require_broadcast, explicit=explicit)
+        return True
     if _bucket == "all_busy":
         # Issue #6719/#5470：满载是容量问题而非物理不可达。绑定引擎满载在硬窗口内
         # 继续等待，越过硬窗口按容量宽限收口，不能无条件 return True 让任务无限排队，
@@ -14279,42 +14312,6 @@ def _consecutive_unclaimed_streak_by_binding(c, engine_ids, agent_type: str,
         else:
             break
     return streak
-
-
-def _release_stuck_binding_to_global(c, task_id: str, streak: int, threshold: int,
-                                     engine_ids, scene_id: str, agent_type: str,
-                                     reason_bucket: str) -> bool:
-    """Issue #5512：绑定可用但持续无人 claim → 释放池绑定为全局池并留痕。
-
-    仅在绑定已有连续 unclaimed 史（>= 阈值）时调用，避免首轮抖动误降级；保留
-    ``source=degraded`` 审计标记，不暂停订阅。Lock contract：调用方已持有 db_lock。
-    """
-    try:
-        c.execute("SELECT pool_engine_source FROM agent_tasks WHERE id=?", (task_id,))
-        _r = c.fetchone()
-        _src = (_r[0] or "") if _r else ""
-        if _src not in ("scene", ""):
-            return False
-        _where = (f"scene={scene_id}" if scene_id else
-                  f"engines={_binding_key(engine_ids)}")
-        c.execute(
-            "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
-            "result_text=COALESCE(NULLIF(result_text,''), ?) "
-            "WHERE id=? AND status='queued'",
-            (f"[degraded] {streak} consecutive unclaimed (>= {threshold}) for {_where} "
-             f"agent={agent_type}, reason={reason_bucket} at "
-             f"{datetime.now(timezone.utc).isoformat()}; rebind available engines "
-             f"(Issue #5512)", task_id))
-        if c.rowcount <= 0:
-            return False
-        _rt_db.commit()
-        log.warning(f"_check_stale_queued_tasks: {_where} agent={agent_type} "
-                    f"{streak} consecutive unclaimed -> degrade task {task_id} to global pool "
-                    f"(Issue #5512)")
-        return True
-    except Exception as e:
-        log.warning(f"_release_stuck_binding_to_global failed for {task_id}: {e}")
-        return False
 
 
 def _iter_locked_rows(ids, fetch_row):
@@ -14539,6 +14536,10 @@ def _check_stale_queued_tasks():
                                             f"failed for {tid}: {_bs}")
                                 _sel_bucket = ""
                             if _sel_bucket == "unclaimed":
+                                # Issue #7400：宽限前先做一次服务端主动挑单补偿——
+                                # 绑定认领成功即进入已认领态，不再判死/宽限。
+                                if _server_claim_compensation(c, tid, "selector"):
+                                    continue
                                 _gd = _unclaimed_grace_decision(c, tid, "selector")
                                 if _gd in ("granted", "waiting"):
                                     continue
@@ -14566,6 +14567,16 @@ def _check_stale_queued_tasks():
                                 c, tid, _selector_hard_reason + "；" + _sel_note)
                             continue
                         _fail_task_selector(c, tid, _selector_hard_reason)
+                        continue
+                    # Issue #7400：池内没有该 tag 引擎（映射空集）→ 与入队闸门/queue_starve
+                    # 同桶归因并计数，不再只报笼统的「无引擎满足标签」。
+                    if _pool_tag_capability_empty(c, task_tag or ""):
+                        _record_task_pool_tag_empty(
+                            task_tag or "", task_repo or "", "tag_map_empty")
+                        _fail_task_selector(
+                            c, tid,
+                            f"{_reason}；原因=池内不存在任何绑定该标签的引擎（tag_map_empty），"
+                            f"任务停止派发（Issue #7400 排队超时安全网）")
                         continue
                     _fail_task_selector(c, tid, _reason)
             except Exception as _se1208:
@@ -14734,6 +14745,9 @@ def _check_stale_queued_tasks():
                         require_broadcast=_require_broadcast)
                     _note = ""
                     if _bucket == "unclaimed":
+                        # Issue #7400：宽限前先服务端主动挑单补偿（显式/directed 池）。
+                        if _server_claim_compensation(c, tid, "id"):
+                            continue
                         _gd = _unclaimed_grace_decision(c, tid, "id")
                         if _gd in ("granted", "waiting"):
                             continue
@@ -15226,6 +15240,8 @@ def renew_task_session_token(task_id: str, *, force: bool = True,
     return {"ok": True, "task_id": task_id, "token": token,
             "expires_at": int(state.get("expires_at") or 0),
             "status": str(state.get("status") or "")}
+
+
 def _read_task_env_extra_for_clear(c, task_id: str, is_mysql: bool):
     """读取任务 env_extra 行（清空快照前置）。
 
@@ -15249,6 +15265,8 @@ def _read_task_env_extra_for_clear(c, task_id: str, is_mysql: bool):
     if not row:
         return None
     return row[0], row[1] or "", row[2] or ""
+
+
 def _snapshot_token_is_valid_new(snapshot_token: str, task_id: str,
                                   task_repo_key: str, task_agent_type: str) -> bool:
     """快照 token 是否为并发路径刚补签的有效新 token（作用域全匹配）。
@@ -15266,6 +15284,8 @@ def _snapshot_token_is_valid_new(snapshot_token: str, task_id: str,
         and _same_rk_clear(info.get("repo_key"), task_repo_key)
         and info.get("agent_type") == task_agent_type
     )
+
+
 def _cas_clear_snapshot_token(c, task_id: str, env: dict, raw) -> str:
     """原值 CAS 移除 env_extra 中的 GRAPE_SESSION_TOKEN 并回写。
 
@@ -15282,6 +15302,8 @@ def _cas_clear_snapshot_token(c, task_id: str, env: dict, raw) -> str:
         return "cleared"
     _rt_db.rollback()
     return "not_cleared"
+
+
 def _clear_task_session_token_snapshot(task_id: str) -> str:
     """清空任务 env_extra 快照里的 GRAPE_SESSION_TOKEN（重签失败时防废 token 起跑）。
 
@@ -15349,6 +15371,8 @@ def _clear_task_session_token_snapshot(task_id: str) -> str:
     finally:
         if lock_conn is not None:
             _release_task_token_lock(lock_conn, lock_name)
+
+
 def reissue_task_session_token(task_id: str, *, clear_on_failure: bool = True) -> dict:
     """重派/requeue 后强制轮换任务级 tk_（Issue #7006）。
 

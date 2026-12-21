@@ -1,5 +1,6 @@
 @echo off
-cd /d "%~dp0"
-echo Starting Agentic DevOps API on http://localhost:3000
-python -m uvicorn src.api.main:app --host 0.0.0.0 --port 3000 --reload
-pause
+cd /d "%~dp0" || exit /b 1
+python quickstart.py --foreground %*
+set "rc=%errorlevel%"
+if not "%rc%"=="0" pause
+exit /b %rc%

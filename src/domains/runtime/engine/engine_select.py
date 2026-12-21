@@ -232,33 +232,40 @@ def _all_engines_snapshot() -> list:
     查询异常返回空列表（零候选 → fail-closed 语义）。
     """
     db, lock = _db()
+    _cols_joined = (
+        "r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, "
+        "r.last_seen_at, COALESCE(r.scope,'global'), COALESCE(r.owner_id,''), "
+        "COALESCE(r.role_tags,''), COALESCE(rc.scope,''), COALESCE(rc.owner_id,'')")
+    _cols_plain = (
+        "r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, "
+        "r.last_seen_at, COALESCE(r.scope,'global'), COALESCE(r.owner_id,''), "
+        "COALESCE(r.role_tags,'')")
+    _join = (" FROM agent_runtimes r LEFT JOIN runtime_credentials rc "
+             "ON rc.id=r.credential_id ORDER BY r.id")
+    # 逐级降级：凭据联表 + 广播开关 → 缺 broadcast_enabled 列时补空（fail-open）→
+    # 缺 runtime_credentials 时退回镜像列。任一缺列都不得把候选集退化成空。
+    _attempts = (
+        (_cols_joined + ", COALESCE(r.broadcast_enabled,'')" + _join, ()),
+        (_cols_joined + _join, ("",)),
+        (_cols_plain + " FROM agent_runtimes r ORDER BY r.id", ("", "", "")),
+    )
     with lock:
         c = db.cursor()
-        try:
-            c.execute(
-                "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, "
-                "r.last_seen_at, COALESCE(r.scope,'global'), COALESCE(r.owner_id,''), "
-                "COALESCE(r.role_tags,''), COALESCE(rc.scope,''), COALESCE(rc.owner_id,'') "
-                "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
-                "ORDER BY r.id")
-            rows = c.fetchall()
-        except Exception as e:
-            # 旧库/精简测试 schema 缺 runtime_credentials：退回镜像列（不阻断候选集）
-            log.warning(f"_all_engines_snapshot credential join failed, fallback to mirror columns: {e}")
+        rows = None
+        for _select, _pad in _attempts:
             try:
-                c.execute(
-                    "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, "
-                    "r.last_seen_at, COALESCE(r.scope,'global'), COALESCE(r.owner_id,''), "
-                    "COALESCE(r.role_tags,'') FROM agent_runtimes r ORDER BY r.id")
-                rows = [tuple(r) + ("", "") for r in c.fetchall()]
-            except Exception as e2:
-                log.warning(f"_all_engines_snapshot failed: {e2}")
-                return []
+                c.execute("SELECT " + _select)
+                rows = [tuple(r) + _pad for r in c.fetchall()]
+                break
+            except Exception as e:
+                log.warning(f"_all_engines_snapshot query degraded ({e}), retrying fallback")
+        if rows is None:
+            return []
     out = [{"runtime_id": r[0], "name": r[1] or "", "status": r[2] or "offline",
             "healthy": bool(r[3]), "installed": bool(r[4]), "credential_id": r[5] or 0,
             "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
             "owner_id": (r[11] or r[8] or ""),
-            "role_tags": r[9] or ""} for r in rows]
+            "role_tags": r[9] or "", "broadcast_enabled": r[12]} for r in rows]
     # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
     # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
     # 判定在列表外取一次，避免逐成员重复读配置文件（快照是列表/派发热路径）。
@@ -519,6 +526,36 @@ def engine_allows_role(runtime_id: int, agent_type: str) -> bool:
     return at in tags or "all" in tags
 
 
+def broadcast_claim_role_runtime_ids(agent_type: str, repo_key: str = "",
+                                     user_id: int = 0) -> list[int]:
+    """可认领该角色的在线广播候选引擎 runtime id（未绑定节点解析目标集用）。
+
+    非已知角色 / 空角色返回 []（自定义路由 tag 不是角色，不做角色过滤）。
+    查询异常由 ``_all_engines_snapshot`` 降级为空快照。
+
+    Issue #6913：候选必须与派发/认领同尺——健康不足（``_health_ok``：离线/心跳过期/
+    不健康）或关闭广播（``_broadcast_on_member``）的引擎认领不到本任务的池分支，
+    不能被算进「该节点的目标引擎」，否则它们的缺失会让未装载信号永久为真。
+    候选再按 claim 的 scope 隔离同尺过滤（``_selector_scope_blocks``）——跨仓库/
+    跨用户的同角色引擎同样认领不到本仓任务。
+    """
+    at = (agent_type or "").strip().lower()
+    if not at or not is_agent_role(at):
+        return []
+    out = []
+    for m in _all_engines_snapshot():
+        rid = m.get("runtime_id") or 0
+        if not _health_ok(m):
+            continue
+        if not _broadcast_on_member(m):
+            continue
+        if _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id):
+            continue
+        if engine_allows_role(rid, at):
+            out.append(int(rid))
+    return out
+
+
 def _member_role_tags(m: dict) -> list:
     """从候选引擎成员读有效角色集（Issue #3396：engine_capabilities 单一事实源；空 = fail-closed）。"""
     return engine_capability_tags(m.get("runtime_id") or 0)
@@ -563,19 +600,43 @@ _DEFAULT_CFG = {
     "strict_scene_engines": True,
 }
 
-def load_engine_selection() -> dict:
-    """读 configs/engine-selection.json；缺失/损坏回默认（默认也是"必选已注册引擎"，不回落 opencode）。"""
+#: 配置读取缓存：按 (path, mtime_ns, size) 复用解析结果，避免 chat 热路径每条消息都
+#: open + json.load。文件内容/修改时间变化时下一次调用即失效，语义仍是"改配置下一轮生效"。
+_SELECTION_CACHE: dict = {"key": None, "cfg": None}
+_SELECTION_CACHE_LOCK = threading.Lock()
+
+
+def _selection_cache_key():
     try:
-        if os.path.exists(_ENGINE_SELECTION_PATH):
+        st = os.stat(_ENGINE_SELECTION_PATH)
+        return (_ENGINE_SELECTION_PATH, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (_ENGINE_SELECTION_PATH, None, None)
+
+
+def load_engine_selection() -> dict:
+    """读 configs/engine-selection.json；缺失/损坏回默认（默认也是"必选已注册引擎"，不回落 opencode）。
+
+    读取结果按 mtime/size 缓存；只 stat 不重复 open/json.load，改文件立即失效。
+    """
+    key = _selection_cache_key()
+    with _SELECTION_CACHE_LOCK:
+        if _SELECTION_CACHE["key"] == key and _SELECTION_CACHE["cfg"] is not None:
+            return dict(_SELECTION_CACHE["cfg"])
+    cfg = dict(_DEFAULT_CFG)
+    try:
+        if key[1] is not None:
             with open(_ENGINE_SELECTION_PATH, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                cfg = dict(_DEFAULT_CFG)
                 cfg.update(data)
-                return cfg
     except Exception as e:
         log.warning(f"load_engine_selection failed: {e}")
-    return dict(_DEFAULT_CFG)
+        cfg = dict(_DEFAULT_CFG)
+    with _SELECTION_CACHE_LOCK:
+        _SELECTION_CACHE["key"] = key
+        _SELECTION_CACHE["cfg"] = dict(cfg)
+    return dict(cfg)
 
 _DISABLE_LOCAL_ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
 _TRUTHY_FLAGS = {"1", "true", "on", "yes", "y"}
@@ -599,17 +660,29 @@ def _flag_true(value) -> bool:
 def disable_recognize_local_engine(cfg: dict | None = None) -> bool:
     """Issue #5294 单一真源：是否关闭「本机直连引擎」（``credential_id=0`` 行）的识别。
 
-    生效顺序（前者优先，任一为真即关闭；全仓只有本函数读这两个来源）：
+    生效顺序（前者优先，任一为真即关闭；全仓只有本函数读这些来源）：
 
     1. 进程环境变量 ``GRAPE_DISABLE_LOCAL_ENGINE``（部署级，容器/进程环境注入即可）；
     2. ``configs/engine-selection.json`` 顶层 ``disable_recognize_local_engine``
-       （复用引擎域既有配置文件，不新增独立文件）。
+       （复用引擎域既有配置文件，不新增独立文件）；
+    3. 部署形态：``GRAPE_MODE=cluster``，或现网四主控已有的
+       ``GRAPE_ENV=prod`` / ``GRAPE_PROVIDER_MODE=remote``。这些形态均由远程 worker
+       承载任务，不允许控制面执行本机直连 agent；不再只认 ``GRAPE_MODE`` 一个部署
+       变量（2026-12-20 复核：现网只有后两者，单看 GRAPE_MODE 会让 P0 闸门失效）。
+       自部署单机模式若三者都未设置，维持原行为。
 
-    未设置 / ``0`` / ``false`` / ``off`` / 空 → **不关闭**，行为与现状完全一致。
-    配置文件每次调用都读（``load_engine_selection`` 无缓存），因此改配置在下一轮
-    读取即生效；本机探活/落库属周期任务，下一轮探测周期自然收敛。
+    未设置 / ``0`` / ``false`` / ``off`` / 空且不是上述集群形态 → **不关闭**，行为与原
+    本地/单机模式一致。配置文件每次调用都读（``load_engine_selection`` 无缓存），因此
+    改配置在下一轮读取即生效；本机探活/落库属周期任务，下一轮探测周期自然收敛。
     """
     if _flag_true(os.environ.get(_DISABLE_LOCAL_ENV)):
+        return True
+    # 先看部署形态：生产/集群/remote 直接为真，零文件读取（原顺序会每条 chat 请求读盘）。
+    mode = (os.environ.get("GRAPE_MODE", "") or "").strip().lower()
+    env_name = (os.environ.get("GRAPE_ENV", "") or "").strip().lower()
+    provider_mode = (os.environ.get("GRAPE_PROVIDER_MODE", "") or "").strip().lower()
+    if (mode == "cluster" or env_name in ("prod", "production")
+            or provider_mode == "remote"):
         return True
     if cfg is None:
         cfg = load_engine_selection()

@@ -11,6 +11,7 @@ log = logging.getLogger(__name__)
 # dispatch_decision 与 routes 共用，避免两处各写一套字面量。
 CLAIM_REJECT_EXECUTOR_UNVERIFIED = "executor_unverified"
 CLAIM_REJECT_ENGINE_SATURATED = "engine_saturated"
+CLAIM_REJECT_WORKER_SATURATED = "worker_saturated"
 CLAIM_REJECT_PROVIDER_AT_CAPACITY = "provider_at_capacity"
 
 

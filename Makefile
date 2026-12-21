@@ -67,7 +67,7 @@ test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
 
 run: ## Start the API server (dev mode)
-	$(PYTHON) start_server.py
+	$(PYTHON) quickstart.py --native --foreground
 
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh

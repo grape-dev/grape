@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
 <link rel="stylesheet" href="/static-vue/assets/css/app.css?v=16">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=247">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=248">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
 <script>
@@ -22,7 +22,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='229';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='234';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -175,7 +175,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <div class="grp" data-i18n="app.sidebar.device_center">设备中心</div>
 <a id="nav-runtimes" onclick="app.nav('runtimes')"><span class="ic">⚡</span><span data-i18n="app.nav.runtimes">Agent 运行时</span></a>
 <div class="grp" data-i18n="app.sidebar.observability">可观测性</div>
-<a id="nav-obs-cockpit" onclick="app.nav('observability')"><span class="ic">🧭</span><span data-i18n="app.nav.obs_cockpit">运行驾驶舱</span></a>
+<a id="nav-observability" onclick="app.nav('observability')"><span class="ic">🧭</span><span data-i18n="app.nav.obs_cockpit">运行驾驶舱</span></a>
 <div class="grp" data-i18n="app.sidebar.settings">设置</div>
 <a id="nav-settings-gitcode" onclick="app.nav('settings','gitcode')"><span class="ic">⎘</span><span data-i18n="app.nav.gitcode_repo">仓库设置</span></a>
 </div>
@@ -401,18 +401,18 @@ function _toggleAppLang(){
 <script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=543f865f"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=174ee6ac"></script>
 <script type="module" src="/static-vue/viewjs/pipeline.js?v=ec0cfd91"></script>
 <script type="module" src="/static-vue/viewjs/agent-view.js?v=4d90bf26"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=ac04303e"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=3e428d77"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=c1354ca2"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=e515ff16"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=3e428d77"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=c1354ca2"></script>
 <script type="module" src="/static-vue/viewjs/repos-view.js?v=06f7da6e"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=808aeb87"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=b55a4625"></script>
 <script type="module" src="/static-vue/viewjs/account-view.js?v=d186e035"></script>
 <script type="module" src="/static-vue/viewjs/scene-market.js?v=76ca91b7"></script>
 <script type="module" src="/static-vue/viewjs/skills-view.js?v=c9ad3b7f"></script>
 <script type="module" src="/static-vue/viewjs/plugins.js?v=8a120455"></script>
 <script type="module" src="/static-vue/viewjs/knowledge-view.js?v=8502511d"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=fb258b93"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=37b645df"></script>
 <script type="module" src="/static-vue/viewjs/observability-view.js?v=5a7d35bf"></script>
 <script type="module" src="/static-vue/viewjs/organizations.js?v=db5c6697"></script>
 <script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=6ba2053b"></script>

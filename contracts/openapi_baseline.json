@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 466,
-  "min_endpoint_count": 419,
+  "endpoint_count": 465,
+  "min_endpoint_count": 418,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-"change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
-  "source_commit": "a908e40a4"
+  "change_reason": "Issue #6734 add worker max-concurrent credential endpoint; Issue #6859 document PUT review anchor auth (qa/sre, 403); Issue #6905 restrict reactivate to worker session and unify 409 reason mapping",
+  "source_commit": "afee09cd3b"
 }

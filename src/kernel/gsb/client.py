@@ -564,6 +564,10 @@ class GsbClient:
         self._cached_url, self._cached_at = url, time.time()
         return url
 
+    def service_base_url(self) -> str:
+        """当前解析到的服务基址（环境变量 > 注册表 > 本机回退）。"""
+        return self._resolve_url()
+
     # ---------- 冷却与在途统计 ----------
 
     def _mark_failure(self, url: str) -> None:

@@ -140,6 +140,8 @@ from src.domains.runtime.schema_ddl import (
     _PR_INTERVENTION_TICKET_DDL,
     # Issue #7549：PR 详情/评论读路径资源级台账
     _PR_READ_LEDGER_DDL,
+    # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
+    _PR_REVIEW_ANCHOR_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -644,6 +646,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
     # Issue #7549：PR 详情/评论读路径资源级台账
     ("grape_t_pr_read_ledger", _PR_READ_LEDGER_DDL),
+    # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
+    ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -3490,13 +3494,7 @@ def _fn_add_agent_tasks_trace_context() -> None:
     """
     with db_lock:
         c = db.cursor()
-        # 非 owner 库（mgmt/insight）的 agent_tasks 是跨库可更新视图：ALTER 必然 1346/1347，
-        # 列只能加在 owner 基表上（grape_runtime_db），可见性由 scripts/sync_domain_views.py
-        # 重建视图保证。视图场景直接跳过，避免每次启动刷 ERROR。
-        _row = c.execute(
-            "SELECT TABLE_TYPE FROM information_schema.tables "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_tasks'").fetchone()
-        if _row and str(_row[0]).upper() == "VIEW":
+        if not _is_base_table(c, "agent_tasks"):
             log.info("agent_tasks 在本库为跨库视图，trace_context 归属 owner 基表，跳过 ALTER")
             return
         _ensure_column(c, "agent_tasks", "trace_context", "TEXT",
@@ -9297,6 +9295,28 @@ from src.domains.mgmt.migrations.encrypt_platform_bot_tokens import MIGRATION as
 
 register_migration(**_M_ENCRYPT_BOT)
 
+# ===== 2026-12-19：managed_repos 平台凭据列明文存量就地加密（幂等 backfill）=====
+# 背景：S82「列冻结」只冻结写入，存量值仍是明文（线上 218/165/14 行全明文）；
+# 迁移内容住 owner 域：src/domains/mgmt/migrations/encrypt_managed_repo_secrets.py
+from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
+    MIGRATION as _M_ENCRYPT_REPO_SECRETS,
+)
+
+register_migration(**_M_ENCRYPT_REPO_SECRETS)
+
+# ===== 2026-12-19 批次 2：活表退役列清理 + 会话令牌加密 =====
+# 死表（user_accounts / repo_platform_tokens）不在此处理：整表 DROP 属破坏性 DDL，
+# 见 src/domains/mgmt/migrations/dead_table_retirement.py（人工执行）。
+from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
+    MIGRATION as _M_SCRUB_RETIRED_SECRETS,
+)
+from src.domains.runtime.migrations.encrypt_session_repo_tokens import (
+    MIGRATION as _M_ENCRYPT_SESSION_TOKENS,
+)
+
+register_migration(**_M_SCRUB_RETIRED_SECRETS)
+register_migration(**_M_ENCRYPT_SESSION_TOKENS)
+
 
 # ===== 甲方案：可见性真源收敛到平台行 enabled，退役部署级隐藏名单 =====
 
@@ -13638,6 +13658,14 @@ register_migration(
     post_check=_post_vcs_legacy_auth_metrics_columns,
 )
 
+# Worker node metrics (prompt policy counters etc.): dedicated key-value table via
+# registered migration, keeping observation data out of runtime_credentials and
+# avoiding a schema change for every new metric.
+from src.domains.runtime.migrations.node_metrics_table import (
+    MIGRATION as _M_NODE_METRICS,
+)
+register_migration(**_M_NODE_METRICS)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
@@ -15732,3 +15760,97 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210001）=====
+# 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
+# 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
+# 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
+def _fn_fill_org_scene_template_nodes() -> None:
+    if _owned_skip("devops_pipeline_scene", "fill org scene template nodes"):
+        return
+    from src.domains.mgmt import public as _mgmt_public
+
+    _changes = _mgmt_public.fill_org_scene_template_nodes()
+    if _changes:
+        log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
+        _audit_ops_event("fill_org_scene_template_nodes", {
+            "migration": "202612210001",
+            "changed": len(_changes),
+            "scenes": _changes,
+        })
+
+
+register_migration(
+    version="202612210001",
+    name="issue7401-fill-org-scene-template-nodes",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_fill_org_scene_template_nodes,
+)
+
+
+# ===== 安全密钥环表归 mgmt（A11 复审整改）：mgmt 表 + 旧 runtime meta 行一次性搬移 =====
+# 原实现把 platform 级 security_keyring 密文行放进 runtime 域 meta 表，mgmt 进程
+# 直接读 runtime 表违反表归属；新表 grape_t_security_keyring 归 mgmt，主键 UUID。
+from src.domains.mgmt.migrations.security_keyring_table import (  # noqa: E402
+    ensure_table as _fn_security_keyring_table,
+    verify_table as _postcheck_security_keyring_table,
+)
+register_migration(
+    version="202612200001",
+    name="create-security-keyring-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_security_keyring_table,
+    post_check=_postcheck_security_keyring_table,
+)
+from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
+_NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
+
+# ===== Issue #6734：runtime_credentials worker 总并发上限列（202612210002）=====
+# 引擎级 agent_runtimes.max_concurrent 之外，凭据（worker）维度补总并发上限：
+# 同 credential_id 下全部引擎 active 合计达上限即 worker_saturated 拒绝新认领。
+# 0/空=不限额，存量行为不变。新装库由 runtime/schema_ddl.runtime_credentials 带列，
+# 存量库靠本条登记式迁移补列。
+from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  # noqa: E402
+    add_runtime_credential_max_concurrent as _fn_rt_cred_max_concurrent,
+    verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
+)
+register_migration(
+    version="202612210002",
+    name="issue6734-runtime-credential-max-concurrent",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_rt_cred_max_concurrent,
+    post_check=_post_rt_cred_max_concurrent,
+)
+# ===== Issue #6859：逐 (repo, PR) 审查锚点表（202612160007）=====
+# 锚点持久化「最近被审 head」，独立于工作区、跨会话可读。新装库由 runtime/schema_ddl
+# 的 _PR_REVIEW_ANCHOR_DDL 首跑建表；存量库靠本条登记式迁移补建（IF NOT EXISTS 幂等）。
+from src.domains.runtime.migrations.pr_review_anchor_table import (  # noqa: E402
+    MIGRATION as _M_PR_REVIEW_ANCHOR,
+)
+register_migration(**_M_PR_REVIEW_ANCHOR)
+
+# ===== grape-context target + unit queue tables (mgmt owner) =====
+from src.domains.mgmt.migrations.grape_context_tables import (  # noqa: E402
+    ensure_grape_context_tables as _fn_grape_context_tables,
+    verify_grape_context_tables as _post_grape_context_tables,
+)
+register_migration(
+    version="202612200002",
+    name="create-grape-context-tables",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_grape_context_tables,
+    post_check=_post_grape_context_tables,
+)
+from src.domains.mgmt.schema_ddl import (  # noqa: E402
+    _GRAPE_CONTEXT_TARGET_DDL,
+    _GRAPE_CONTEXT_UNIT_DDL,
+    _GRAPE_CONTEXT_WEBHOOK_DDL,
+)
+_NEW_TABLES.extend([
+    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
+    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
+    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
+])

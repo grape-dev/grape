@@ -77,6 +77,9 @@
     "grape_t_merge_gate_log": "insight",
     "grape_t_oauth_channels": "mgmt",
     "grape_t_patrol_findings": "mgmt",
+    "grape_t_grape_context_target": "mgmt",
+    "grape_t_grape_context_unit": "mgmt",
+    "grape_t_grape_context_webhook": "mgmt",
     "grape_t_plugin": "mgmt",
     "grape_t_plugin_registry": "mgmt",
     "grape_t_plugin_call_logs": "mgmt",
@@ -95,6 +98,7 @@
     "grape_t_webhook_inbox": "runtime",
     "grape_t_webhook_inbox_archive": "runtime",
     "grape_t_schema_migrations": "mgmt",
+    "grape_t_security_keyring": "mgmt",
     "grape_t_system_credentials": "runtime",
     "grape_t_user_repo_platform_link": "mgmt",
     "grape_t_user_attribution_pending": "mgmt",
@@ -205,9 +209,11 @@
     "grape_t_task_commit_bindings": "runtime",
     "grape_t_pr_failure_disposition": "runtime",
     "grape_t_pr_intervention_ticket": "runtime",
+    "grape_t_pr_review_anchor": "runtime",
     "grape_t_sandbox_lifecycle_events": "runtime",
     "grape_t_issue_external_sync": "runtime",
-    "grape_t_worker_instances": "runtime"
+    "grape_t_worker_instances": "runtime",
+    "grape_t_node_metrics": "runtime"
   },
   "views": {
     "admin_accounts": [

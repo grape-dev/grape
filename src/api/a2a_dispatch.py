@@ -974,6 +974,9 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 ext["GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"] = fields["delivery_sha_resolved_at"]
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
+                # Issue #6873：派发卡片显式携带 PR head ref；与 GRAPE_REVIEW_HEAD_REF
+                # 同口径无条件覆盖，避免事件旧值在权威 delivery_ref 刷新后残留。
+                ext["GRAPE_PR_HEAD_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
         # Issue #5514/#6609：目标 base sha 快照进任务 env，下游 non_ff/conflict 以它为准。
         # Issue #6609：unresolved 刷新命中时必须覆盖旧 env 值，不得沿用陈旧快照。
@@ -1045,6 +1048,93 @@ def _dispatch_result_after_empty_task(seq: int, agent_name: str,
                 "error": "agent task create/enqueue failed (see event failure_info)"}
     return {"status": "skipped", "seq": seq, "agent": agent_name,
             "reason": skipped_reason}
+
+
+def _enforce_dispatch_pre_gates(repo_key: str, seq: int, agent_name: str,
+                                evt_payload: dict, issue_number,
+                                *, force: bool, manual_replay: bool,
+                                ref_seq: int = 0) -> dict | None:
+    """派发前双闸（Issue #7290）：基线快照 fail-closed + 同 Issue coding 原子租约。
+
+    返回阻断响应（``failed`` / ``skipped``），``None`` 表示放行。闸门必须在建会话
+    前收口，结果落显式失败/跳过事件，不得被后续兜底吞成 ``status=ok``。``force`` /
+    人工重派越过租约，保留人工覆盖能力。
+    """
+    from src.domains.runtime.pipeline import dispatch_closure as _dc
+
+    _base_gate = _dc.evaluate_target_base_sha_gate(
+        evt_payload, agent_name=agent_name)
+    if _dc.is_blocking(_base_gate):
+        _reason = _base_gate.get("reason") or _dc.REASON_TARGET_BASE_SHA_UNRESOLVED
+        _gate_diag = _dispatch_fail_diag(
+            _dc.REASON_TARGET_BASE_SHA_UNRESOLVED, agent_name=agent_name,
+            phase=_base_gate.get("phase") or _dc.PHASE_PRECHECK,
+            ref_seq=ref_seq, retryable=True,
+            suggested_action="重新解析目标基线 target_base_sha 成功后重派")
+        log.warning(f"A2A #7290: base sha unresolved, dispatch blocked seq={seq} "
+                    f"agent={agent_name} phase={_base_gate.get('phase')} reason={_reason}")
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import _fail_event
+            _fail_event(int(seq or 0), _reason, diag=_gate_diag)
+        except Exception as _bfe:  # noqa: BLE001 - 留痕失败不吞阻断结果
+            log.warning(f"A2A #7290: mark base-unresolved failed event seq={seq}: {_bfe}")
+        return {"status": "failed", "seq": int(seq or 0), "agent": agent_name,
+                "error": _reason,
+                "error_code": _dc.REASON_TARGET_BASE_SHA_UNRESOLVED,
+                "failure_info": _gate_diag,
+                "handoff_result": "rejected",
+                "message": ("target base sha is unresolved on the dispatch card; "
+                            "dispatch was blocked before any session was created. "
+                            "Re-resolve the base and redispatch.")}
+    if not (int(seq or 0) > 0 and not manual_replay and not force
+            and str(agent_name or "").strip().lower() == "coding" and issue_number):
+        return None
+    from src.api.a2a_dispatch_guard import (
+        claim_issue_dispatch_lease as _claim_lease,
+        record_skip as _record_lease_skip,
+    )
+    from src.domains.runtime.pipeline.dispatch_identity import (
+        issue_dispatch_lease_key as _lease_key_fn,
+    )
+    _lease_key = _lease_key_fn(repo_key, issue_number)
+    _holder = _claim_lease(
+        repo_key, issue_number, agent_name, current_seq=int(seq))
+    _lease_gate = _dc.evaluate_issue_dispatch_lease(_holder, lease_key=_lease_key)
+    if not _dc.is_blocking(_lease_gate):
+        return None
+    _dup_reason = _dc.REASON_DUPLICATE_DISPATCH_INFLIGHT
+    _existing = int(_lease_gate.get("existing_seq") or 0)
+    _detail = _record_lease_skip(
+        repo_key, issue_number, agent_name, _dup_reason,
+        detail=(f"target={agent_name} existing_seq={_existing} "
+                f"status={(_holder or {}).get('status') or '-'} lease={_lease_key}"))
+    try:
+        from src.api.event_store import update_event_status
+        update_event_status(
+            int(seq), "skipped",
+            result=(f"{_dup_reason}: same issue coding dispatch already "
+                    f"in flight at seq={_existing} ({_detail})")[:500],
+            exit_code=0,
+            failure_info={"code": _dup_reason,
+                          "phase": _dc.PHASE_ISSUE_LEASE,
+                          "existing_seq": _existing})
+    except Exception as _lse:  # noqa: BLE001
+        log.warning(f"A2A #7290: mark duplicate-inflight skipped failed "
+                    f"seq={seq}: {_lse}")
+    log.warning(f"A2A #7290: duplicate dispatch in flight, skipped seq={seq} "
+                f"agent={agent_name} issue=#{issue_number} existing_seq={_existing}")
+    return {"status": "skipped", "seq": int(seq or 0), "agent": agent_name,
+            "skipped": _dup_reason,
+            "reason": f"{_dup_reason}:{_existing}",
+            "dup_of": _existing, "existing_seq": _existing,
+            "existing_event": _holder or {},
+            "failure_info": {"code": _dup_reason,
+                             "phase": _dc.PHASE_ISSUE_LEASE,
+                             "existing_seq": _existing},
+            "handoff_result": "rejected",
+            "message": ("a coding dispatch for the same issue is already in "
+                        "flight; this dispatch was skipped to avoid a duplicate "
+                        "session. Use force=true or reissue to override manually.")}
 
 
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
@@ -1261,12 +1351,29 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     # 原子性由 fingerprint 台账 UNIQUE(repo_key, fingerprint) 跨进程占位承担（claim 即
     # 绑定 running），force / reissue（人工强制/重派）保持越过语义。
     if int(seq or 0) > 0 and not _manual_replay and not force:
+        # Issue #7406：目标场景参与同源键，同源扇往不同场景的交棒各自派发。
+        # payload 显式场景优先，缺失时回落 Issue 当前场景（跨场景交棒 payload 已带
+        # target_scene_id，无需再读库）。
+        _src_scene = ""
+        for _scene_key in ("target_scene_id", "target_scene", "scene_id"):
+            _src_scene = str(_evt_payload.get(_scene_key) or "").strip()
+            if _src_scene:
+                break
+        if not _src_scene and issue_number:
+            try:
+                from src.api.session_store import get_issue_scene
+                _src_scene = str(
+                    get_issue_scene(repo_key, f"#{issue_number}")[0] or "").strip()
+            except Exception as _sce:  # noqa: BLE001 - 场景回落失败按旧格式放行
+                log.debug(f"A2A #7406: same-source scene fallback failed "
+                          f"issue=#{issue_number}: {_sce}")
         try:
             from src.api.a2a_dispatch_idempotency import (
                 claim_source_dispatch, record_same_source_skip,
                 A2A_SOURCE_DUPLICATE_REASON)
             _src_kind, _src_info = claim_source_dispatch(
-                repo_key, issue_number or _issue_ref, agent_name, _evt_payload, int(seq))
+                repo_key, issue_number or _issue_ref, agent_name, _evt_payload, int(seq),
+                target_scene_id=_src_scene)
         except Exception as _sge:
             log.warning(f"A2A #6227: same-source claim failed (fail-open) seq={seq}: {_sge}")
             _src_kind, _src_info = "degraded", {}
@@ -1311,6 +1418,13 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return _hold
     # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
     apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
+    # Issue #7290：派发前双闸——目标基线不可解析即 fail-closed 阻断；同 Issue 已有
+    # coding 派发在跑则让位。两者都在建会话前收口并落显式失败/跳过事件。
+    _gate_block = _enforce_dispatch_pre_gates(
+        repo_key, seq, agent_name, _evt_payload, issue_number,
+        force=bool(force), manual_replay=bool(_manual_replay), ref_seq=ref_seq)
+    if _gate_block is not None:
+        return _gate_block
     # Issue #6675：QA 复审派发前按「实际已审 head」去重——比较本次锚点
     # （apply 后解析的 delivery_sha）与已完成 QA 事件回写的 reviewed_head_sha。
     # 锚点已被覆盖（等值或祖先）→ 折叠为 no-op，不新派任务、不追加 PR 审查评论。
@@ -1343,32 +1457,52 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             if isinstance(_rd, dict) and _rd.get("fold"):
                 _rd_head = str(_rd.get("reviewed_head_sha") or "")
                 _rd_covered = int(_rd.get("covered_by_seq") or 0)
+                # Issue #6859：锚点来源可为平台表（事件链缺失时补位）或事件侧 completed 记录。
+                _rd_source = str(_rd.get("anchor_source") or "reviewed_event")
                 try:
                     from src.api.event_store import update_event_complete
                     update_event_complete(
                         int(seq), "cancelled", exit_code=0,
                         result=(f"{REASON_DEDUP_BY_REVIEWED_HEAD}: anchor={_rd_anchor[:12]} "
                                 f"covered_by_seq={_rd_covered} "
-                                f"reviewed_head={_rd_head[:12]}"))
+                                f"reviewed_head={_rd_head[:12]} "
+                                f"anchor_source={_rd_source}"))
                 except Exception as _rd_ue:
                     log.warning(f"A2A #6675: mark folded event cancelled failed "
                                 f"seq={seq}: {_rd_ue}")
                 log.info(f"A2A #6675: reviewed-head dedupe folded seq={seq} "
                          f"pr=#{_rd_pr} anchor={_rd_anchor[:12]} "
                          f"reviewed_head={_rd_head[:12] or '-'} "
-                         f"covered_by_seq={_rd_covered}")
-                return {
+                         f"covered_by_seq={_rd_covered} source={_rd_source}")
+                _rd_anchor_only = _rd_covered <= 0
+                _rd_result = {
                     "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
                     "skipped": REASON_DEDUP_BY_REVIEWED_HEAD,
                     "reason": f"{REASON_DEDUP_BY_REVIEWED_HEAD}:{_rd_covered}",
                     "dedup_by_reviewed_head": True,
                     "reviewed_head_sha": _rd_head,
+                    "anchor_source": _rd_source,
                     "covered_by_seq": _rd_covered,
+                    "reuse_event_seq": _rd_covered,
+                    "reuse_conclusion": not _rd_anchor_only,
                     "handoff_result": "rejected",
-                    "message": ("the PR head was already reviewed by a completed "
-                                "qa event (reviewed_head_sha covers this anchor); "
-                                "dispatch folded without a second review"),
                 }
+                if _rd_anchor_only:
+                    _rd_result.update(
+                        dedupe_kind="platform_anchor",
+                        action="dedupe_by_platform_anchor",
+                        message=("the PR head is already recorded in the review "
+                                 f"anchor (source={_rd_source}); dispatch folded "
+                                 "without a second review. No completed QA event "
+                                 "conclusion is reused."))
+                else:
+                    _rd_result.update(
+                        dedupe_kind="reviewed_event",
+                        action="reuse_existing_qa_conclusion",
+                        message=("the PR head was already reviewed by a completed "
+                                 "qa event (reviewed_head_sha covers this anchor); "
+                                 "dispatch folded without a second review"))
+                return _rd_result
     # Issue #6407：出站派发准入。人工处置（force/reissue）不占窗口；排队补派
     # （admit=True）重新过准入，未获准入者原地回 queued 延后，不整批绕过窗口上限。
     if admit and not force and not _manual_replay:

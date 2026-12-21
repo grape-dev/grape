@@ -429,6 +429,10 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     credential_uid VARCHAR(36) DEFAULT NULL,-- Issue #646 凭据稳定键(UUIDv4,一次性终身不变;与迁移 202611080011 _ensure_column 同形,新库免迁移即带)
     cred_type    VARCHAR(32) NOT NULL DEFAULT 'worker', -- worker(普通设备)/sandbox(沙箱 worker)
     platform     VARCHAR(32) NOT NULL DEFAULT '',        -- cred_type=sandbox 时的沙箱平台(cubesandbox/devbox)
+    -- Issue #6734：worker（凭据）维度总并发上限。同 credential_id 下全部引擎的
+    -- running/dispatched 合计达到本值即拒绝新认领（worker_saturated）。0=不限额，
+    -- 存量未配置行为不变。老库由迁移 202612210002 补列，新库建表即带。
+    max_concurrent INTEGER DEFAULT 0,
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,
     last_ip      TEXT DEFAULT '',           -- 最近注册/心跳来源 IP(展示用,不入唯一键)
@@ -971,5 +975,21 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
     created_at         DOUBLE       NOT NULL DEFAULT 0,
     updated_at         DOUBLE       NOT NULL DEFAULT 0,
     UNIQUE (repo_key, pr_number, caller_subject, operation)
+)
+"""
+
+# Issue #6859：逐 (repo_key, pr_number) 的审查锚点表。
+# 持久化「最近一次被审 head sha」，独立于任务工作区、跨会话可读；复评据此做增量
+# diff，任务重建工作区后无需退回首审。唯一键 (repo_key, pr_number) 保证每 PR 一行，
+# 重复 upsert 覆盖同一行；anchor_source/updated_by/updated_at 供来源与写入方追溯。
+_PR_REVIEW_ANCHOR_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_review_anchor (
+    repo_key          VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number         BIGINT       NOT NULL DEFAULT 0,
+    reviewed_head_sha VARCHAR(64)  NOT NULL DEFAULT '',
+    anchor_source     VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_by        VARCHAR(191) NOT NULL DEFAULT '',
+    updated_at        VARCHAR(64)  NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_key, pr_number)
 )
 """

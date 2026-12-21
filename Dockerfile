@@ -158,7 +158,8 @@ RUN chmod 0755 /app/docker-entrypoint.sh
 ARG TEMPLATES_REF=6c57364d1b4bc16504e7c6b3d20f103fd29fcb11
 RUN TEMPLATES_REF=${TEMPLATES_REF} bash scripts/sync_templates.sh \
     && test -s configs/project-templates.json \
-    && test -d examples/
+    && test -d examples/ \
+    && chown -R grape:grape examples/
 
 # 运行期目录由 entrypoint 在启动时创建，这里只建立必须随镜像分发的软链：
 # Community 上传目录按 src/api/ 同目录的 data/ 生成，源码树只读，软链到可写卷。

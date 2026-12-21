@@ -18,13 +18,15 @@
 
 | 环境变量 | 作用 | 默认 | 出处 |
 |----------|------|------|------|
-| `JWT_SECRET` | JWT 签名密钥（HS256）。未配置时生产拒绝启动（fail-closed）；开发/测试回退进程内随机密钥 | 空 | `api/jwt_utils.py` |
+| `JWT_SECRET` | JWT 签名密钥（HS256）。`configs/security.json` 的 `jwt` 池优先且严格校验（池非法时任何环境 mgmt 启动失败、签发 fail-closed，不回退本 env/随机）；**生产判据（`env=production` 或 DB/主机 prod 标记）命中且无池时，本 env 再强也不得签发**（生产启动门禁要求配池）；非生产无池时未配置则回退进程内随机密钥。池内 <32 的 kid 验签直接拒绝；无 kid 旧 token 保留本 env 回退（生产下不能据此签发） | 空 | `api/jwt_utils.py` |
+| `GRAPE_HOST_ENV` | 生产主机显式标记（`prod`/`production`，词边界匹配）：命中生产判据，与 `security.json` 的 `env=production`、prod DSN/库名/主机叠加；生产部署建议显式设置，作为首次启动 `security.json` 缺失/坏 JSON 时的判据兜底（last-known-good 首次无缓存时按空配置，见 key-rotation §6） | 空 | `api/security_config.py` |
+| `GRAPE_FORBID_DERIVED_CREDENTIAL_READ` | 派生只读开关（默认关；`1/true/yes/on` 开启；env 变更需重启）：开启后凭据密钥环未命中不再按 `JWT_SECRET` 派生回落（`UnknownKeyError`/凭据缺失）；须等 011 清零+未登记扫描通过后逐台 canary 开启（`--no-scan-unlisted` 不证明覆盖完整；目标 kid 材料复用/dev 公钥/DB 异常等见 credential-key-separation） | 空（关） | `domains/mgmt/auth/credential_crypto.py` |
 | `COOKIE_SECURE` | refresh_token cookie 的 Secure 标志。生产 HTTPS 必须 `true`；开发 HTTP 配 `false` | `true` | `config.py`、`api/main.py` |
 | `TRUSTED_HOSTS` | Host 白名单（逗号分隔）。OAuth redirect_uri fallback 时校验 Host header，防开放重定向；不在白名单回退首个可信 Host | 空（不校验） | `auth/providers.py` |
 | `TRUSTED_PROXY_IPS` | 可信反向代理 IP（用于客户端来源判定） | 空 | `api/routes/grape_auth.py` |
 | `GRAPE_DEV_VERIFICATION_CODE` | 开发/测试固定验证码（非生产可用）；生产启用会绕过真实邮件验证码 | 空 | `config.py`、`auth/email_service.py` |
 
-> 生产安全门禁（`api/main.py`）按 `configs/security.json` 的 `env` 字段判定：仅字面 `production` 触发全量检查（JWT 强密钥 + 密钥轮换池 + 邮件 + 凭据加密 + COOKIE_SECURE + OAuth redirect_uri）。`JWT_SECRET` 与 `security.json` 相互独立：前者决定签名密钥是否稳定，后者决定门禁开关。
+> 安全启动门禁只在 mgmt（`api/main.py` / `api/grape_server.py`）执行：用户 `jwt` 池配置非法在**任何环境**都拒绝启动；生产判据 = `configs/security.json` 的 `env=production` **或** DB/主机 prod 标记（`GRAPE_HOST_ENV`、prod DSN/库名/主机），命中时检查 JWT 池/强密钥、管理端密钥（池或 env）、凭据加密、邮件、COOKIE_SECURE、OAuth redirect_uri 等；**生产判据且无 `jwt` 池禁止签发、生产门禁要求配池（强 `JWT_SECRET` 也不放行）**。管理端运行时签发/验签/热加载复用 `admin_jwt_config_error` 材料校验；凭据运行时（含未经启动门禁的 worker/runtime）拒绝复用 JWT 材料/dev 公钥/非法环签发（`KeyringConfigError`）。runtime/event/insight 不跑该门禁，缺凭据密钥/坏池在首次读写/签发验签时才失败；**last-known-good**：已成功加载后，读取/解析失败、文件缺失、顶层非对象或字段类型错误会保留旧配置（不清空/不降级），首次启动无 last-good 时缺失按空配置、坏 JSON 返回空并重试。上线前需逐进程核对配置一致（见 `docs/security/credential-key-separation.md` §3.5、`docs/security/key-rotation.md` §6/§9）。`JWT_SECRET` 与 `security.json` 相互独立：前者决定签名密钥是否稳定，后者决定判据/门禁配置。
 
 ## 二、邮件服务（生产门禁必需）
 
@@ -46,6 +48,8 @@
 | `DEVOPS_DB_URL` | MySQL 连接 URL（可含用户名密码） | 空 | `mysql_compat.py` |
 | `DEVOPS_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | MySQL 连接拆分参数 | 从配置文件取默认 | `mysql_compat.py` |
 | `DEVOPS_DB_PATH` | SQLite 库路径 | `data/sessions.db` | `config.py` |
+| `GRAPE_SCHEMA_MODE` | 分 Schema 开关（`1`/`0`），显式值最优先；不设时按后端与拓扑取默认：SQLite 关闭，MySQL 统一 Schema 拓扑开启、领域分库拓扑关闭 | 按后端+拓扑自动判定（`db.py`） | `db.schema_mode_enabled()` |
+| `GRAPE_DB_TOPOLOGY` | 分 Schema 拓扑声明：`unified`（一实例三 schema）/ `split`（一进程一库一实例）；覆盖自动检测 | 空（按主连接库名 ∈ `grape_mgmt`/`grape_runtime`/`grape_insight` 判定统一，否则分库） | `db._unified_topology_hint()` |
 | `DB_POOL_MIN` / `MAX_CACHED` / `MAX_CONNECTIONS` | DB 连接池参数 | `2`/`16`/`32` | `mysql_compat.py` |
 | `DB_POOL_DISABLED` | 禁用连接池 | 继承环境 | `mysql_compat.py` |
 | `DB_BACKUP_KEEP` | 保留 DB 备份份数 | 代码默认 | `session_manager.py` |
@@ -72,7 +76,7 @@
 | `RUNTIME_SERVER_URL` | Worker 回连服务端地址 | 空 | `runtime/agent.py` |
 | `RUNTIME_INSTALL_DIR` | Worker 安装目录 | 空 | `runtime/agent.py` |
 | `RUNTIME_STALE_SECONDS` | Worker 心跳过期秒 | 代码默认 | `runtime/service.py` |
-| `RUNTIME_TASK_TIMEOUT` | 单任务超时秒 | `3600` | `agent/hermes_acp.py` |
+| `RUNTIME_TASK_TIMEOUT` | 单任务超时秒；LLM 用户票 TTL = 本值 + 300s（默认 3900s/65 分钟）；`llm_broker` 轮换宽限省略时默认按票 TTL+300s 余量推导（默认 70 分钟），显式小于当前票 TTL 时拒绝轮换（`--status` 给 `grace_ttl_error`/`warnings`；调大本值后默认随之放大） | `3600` | `agent/hermes_acp.py` |
 | `RUNTIME_TEXT_SILENT_TIMEOUT` / `RUNTIME_TOOL_SILENT_TIMEOUT` | 沉默/工具超时 | 代码默认 | `agent/hermes_acp.py`、`agent/hwcloud_acp.py` |
 | `RUNTIME_OBS_FETCH_TIMEOUT` / `RETRIES` | Worker 拉取技能/场景超时与重试 | 代码默认 | `runtime/agent.py` |
 | `RUNTIME_PROBE_INTERVAL` | Worker 探活间隔 | 代码默认 | `runtime/agent.py` |
@@ -128,6 +132,10 @@
 | `KNOWLEDGE_CACHE_MAX` | 知识库缓存条目上限 | `1000` | `api/knowledge.py` |
 | `KNOWLEDGE_MAX_CONTENT_BYTES` | 知识正文大小上限（默认 100KB） | `102400` | `api/routes/knowledge.py` |
 | `GRAPE_LINKED_REPOS` | 关联仓库信任域配置 | 空 | `prompt_builder.py` |
+| `GRAPE_ISSUE_TARGET_ALLOWED_ORGS` | Issue 正文声明目标仓的信任白名单（逗号分隔 `owner` 或 `provider:owner`，`*` 为显式全量风险）；超出「同平台同 org」的声明须在此登记才并入换券授权面 | 读 `runtime-config.json` `issue_target.allowed_orgs`，缺省空（预置信任须显式配置，示例文件含参考值） | `target_repo_dispatch.py`、`kernel/config.py` |
+| `GRAPE_ISSUE_TARGET_CACHE_S` | Issue 正文读取成功缓存 TTL（秒） | `300` | `target_repo_dispatch.py` |
+| `GRAPE_ISSUE_TARGET_FAIL_CACHE_S` | Issue 正文读取失败负缓存 TTL（秒），窗口内换券热路径不再同步重读 | `60` | `target_repo_dispatch.py` |
+| `GRAPE_ISSUE_TARGET_AUTH_TIMEOUT_S` | 换券（认证热路径）正文读取超时（秒） | `5` | `target_repo_dispatch.py` |
 
 ## 九、AI 模型 / VLM / 云凭据（服务端）
 

@@ -660,6 +660,40 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
     return out
 
 
+def get_scene_options_for_repos(repo_keys: list[str], q: str = "") -> list[dict]:
+    """仓库关联场景的全量去重选项（issue 列表场景筛选取值域）。
+
+    取值域必须与 issue 行分页解耦：按仓库键候选集（含跨平台/别名副本）批量取场景，
+    同一 ``scene_id`` 只保留首份副本，否则分页窗口决定了下拉能看见哪些场景。
+    ``q`` 按展示名/名称/描述做不区分大小写的子串过滤；不分页、不截断。
+    """
+    ordered = [str(k or "").strip() for k in (repo_keys or []) if str(k or "").strip()]
+    if not ordered:
+        return []
+    groups = get_scenes_for_repos(ordered, minimal=True)
+    needle = (q or "").strip().lower()
+    seen: dict[str, dict] = {}
+    for repo_key in ordered:
+        for s in groups.get(repo_key) or []:
+            scene_id = str(s.get("id") or "")
+            if not scene_id or scene_id in seen:
+                continue
+            display_name = s.get("display_name") or s.get("name") or scene_id
+            if needle:
+                haystack = " ".join((
+                    str(display_name), str(s.get("name") or ""),
+                    str(s.get("description") or ""),
+                )).lower()
+                if needle not in haystack:
+                    continue
+            seen[scene_id] = {
+                "id": scene_id,
+                "name": display_name,
+                "scene_name": s.get("name") or scene_id,
+            }
+    return sorted(seen.values(), key=lambda o: (o["name"].lower(), o["id"]))
+
+
 def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
                         use_cache: bool = True) -> Optional[dict]:
     """Return pipeline config for a repo-scoped scene: {name, nodes: [...], onboarding}.

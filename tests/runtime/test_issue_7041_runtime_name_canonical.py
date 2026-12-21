@@ -271,3 +271,59 @@ class TestByNameResolutionConsumesCanonicalForm:
         assert "hwcloud" in types, "别名存量行归一到 canonical 后进入值域"
         assert "aishell" not in types, "同一引擎的别名拼写不得另立值域项"
         assert types.count("hwcloud") == 1, "值域须归一后去重"
+
+
+def test_register_without_display_keeps_old_hwcloud_display_name():
+    """Issue #7401：旧 hwcloud 未上报 display_name 时展示名落 aishell，不落 canonical。"""
+    import types
+
+    from src.domains.runtime.routes.runtime import RuntimeRegBody, runtime_register
+
+    with db_lock:
+        cid = db.cursor().execute(
+            "SELECT id FROM runtime_credentials WHERE name=?", (_CRED,)).fetchone()[0]
+    body = RuntimeRegBody(device_name="wc-7041", runtimes=[{"name": "hwcloud", "version": "v1"}])
+    runtime_register(body, types.SimpleNamespace(headers={}, client=None), credential_id=cid)
+
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT name, display_name FROM agent_runtimes "
+            "WHERE credential_id=? AND lower(name)='hwcloud'", (cid,)).fetchone()
+    assert row and row[0] == "hwcloud"
+    assert row[1] == "aishell", "旧实例展示名不得被 canonical 名 hwcloud 覆盖"
+
+
+def test_register_repairs_preexisting_canonical_polluted_display_name():
+    """Issue #7401：存量被 canonical 名污染的展示名在再次注册时被纠正回 aishell。"""
+    import types
+
+    from src.domains.runtime.routes.runtime import RuntimeRegBody, runtime_register
+
+    with db_lock:
+        c = db.cursor()
+        cid = c.execute(
+            "SELECT id FROM runtime_credentials WHERE name=?", (_CRED,)).fetchone()[0]
+        c.execute(
+            "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, healthy, "
+            "scope, owner_id, org_id, status, runtime_info) "
+            "VALUES (?,?,?,1,1,'global','','','online','{}')",
+            (cid, "hwcloud", "hwcloud"))
+        polluted_id = c.lastrowid
+        db.commit()
+    try:
+        body = RuntimeRegBody(device_name="wc-7041",
+                              runtimes=[{"name": "hwcloud", "version": "v1"}])
+        runtime_register(body, types.SimpleNamespace(headers={}, client=None), credential_id=cid)
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT name, display_name FROM agent_runtimes WHERE id=?",
+                (polluted_id,)).fetchone()
+        assert row and row[0] == "hwcloud"
+        assert row[1] == "aishell", "再次注册须纠正预置的 canonical 污染展示名"
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM agent_runtimes WHERE id=?", (polluted_id,))
+            db.commit()

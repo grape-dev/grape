@@ -2208,178 +2208,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/repos/{owner}/{repo_name}/webhook/rebuild": {
-      "post": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "Rebuild repository webhook",
-        "description": "Rebuilds the managed webhook (delete old + create new with a fresh signing secret). Reuses the hosting ownership permission check; never falls back to a bot token when the platform only accepts a repository admin.",
-        "operationId": "repos_webhook_rebuild",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Name"
-            }
-          },
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "平台（同名仓跨平台隔离用，可空）",
-              "default": "",
-              "title": "Provider"
-            },
-            "description": "平台（同名仓跨平台隔离用，可空）"
-          },
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
-              "default": "",
-              "title": "Repo Key"
-            },
-            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/repos/{owner}/{repo_name}/webhook/secret": {
-      "post": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "Generate repository webhook signing secret",
-        "description": "Generates a fresh signing secret for the managed webhook and applies it upstream by rebuilding the hook. Same ownership permission check as the other hosting actions.",
-        "operationId": "repos_webhook_secret_generate",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Name"
-            }
-          },
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "平台（同名仓跨平台隔离用，可空）",
-              "default": "",
-              "title": "Provider"
-            },
-            "description": "平台（同名仓跨平台隔离用，可空）"
-          },
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
-              "default": "",
-              "title": "Repo Key"
-            },
-            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/repos/{owner}/{repo_name}/rehost": {
       "post": {
         "tags": [
@@ -5196,6 +5024,24 @@
                         "truncated": {
                           "type": "boolean",
                           "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
+                        },
+                        "credential_source": {
+                          "type": "string",
+                          "description": "本次原本使用的凭据域（user=用户本人凭据）"
+                        },
+                        "credential_used": {
+                          "type": "string",
+                          "description": "实际生效的凭据域（oauth=同账号登录授权）"
+                        },
+                        "provider": {
+                          "type": "string"
+                        },
+                        "repo_key": {
+                          "type": "string"
+                        },
+                        "recovery": {
+                          "type": "string",
+                          "description": "给人看的一句话，agent 原样转述即可，勿改写归因"
                         }
                       }
                     },
@@ -6212,7 +6058,7 @@
           "git-repo"
         ],
         "summary": "Merge pull request",
-        "description": "Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
+        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
         "operationId": "gitrepo_pulls_merge",
         "parameters": [
           {
@@ -11459,6 +11305,69 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RuntimeCredBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/settings/runtime-credentials/{cid}/max-concurrent": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Set worker max concurrency",
+        "description": "Sets the worker-level total concurrency cap for a credential (0 = unlimited). Independent of rename; owner/scope unchanged.",
+        "operationId": "settings_runtime_credential_max_concurrent",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeCredMaxConcurrentBody"
               }
             }
           }
@@ -22288,6 +22197,74 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/issues/{issue_id}/reactivate": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Reactivate a waiting or failed issue (Agent)",
+        "description": "Issue #6905: worker session-only (tk_) Agent recovery for middle waiting states. Moves awaiting_input / pending_review / failed -> processing through the single transition implementation (stage falls back out of pending_review). Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed/cancelled are terminal and are refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/resume landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed/cancelled next_action names reopen/resume as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
+        "operationId": "issues_reactivate",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok:true; changed:true on a real transition to processing, or changed:false reason=already_active when already active/processing.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "missing repo scope/issue number, no transition attempted"
+          },
+          "403": {
+            "description": "not a worker session token (tk_), or repo scope mismatch"
+          },
+          "404": {
+            "description": "issue card does not exist"
+          },
+          "409": {
+            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed."
+          },
+          "500": {
+            "description": "internal transition error; no state written, ok is never true"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/issues/{issue_id}/reopen": {
       "post": {
         "tags": [
@@ -22685,7 +22662,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed) which must be reactivated first; the failing branch echoes current_status and has no side effects (status unchanged, no conversation write, no card).",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -22717,8 +22694,14 @@
               }
             }
           },
+          "400": {
+            "description": "missing repo scope/issue number, no transition attempted"
+          },
+          "404": {
+            "description": "issue card or VCS issue does not exist"
+          },
           "409": {
-            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; message asks to reactivate the task first; no side effects (status unchanged, no conversation write, no card).",
+            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
             "content": {
               "application/json": {
                 "schema": {
@@ -22745,6 +22728,15 @@
                         "current_status": {
                           "type": "string"
                         },
+                        "allowed_transitions": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "next_action": {
+                          "type": "string"
+                        },
                         "message": {
                           "type": "string"
                         },
@@ -22757,6 +22749,9 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "internal transition error; no state written, ok is never true"
           },
           "422": {
             "description": "Validation Error",
@@ -25801,6 +25796,124 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/runtime/pr-review-anchor": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Read per-PR review anchor",
+        "description": "按 (repo_key, pr_number) 返回最近一次被审 head 的持久化锚点：reviewed_head_sha / anchor_source / updated_by / updated_at。锚点缺失返回 404 + error_code=PR_REVIEW_ANCHOR_NOT_FOUND（不静默返回空）。",
+        "operationId": "runtime_pr_review_anchor_get",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "仓库 key；会话 token 可省略",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "仓库 key；会话 token 可省略"
+          },
+          {
+            "name": "pr_number",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "PR 号",
+              "default": 0,
+              "title": "Pr Number"
+            },
+            "description": "PR 号"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Upsert per-PR review anchor",
+        "description": "写入 (repo_key, pr_number) 最近被审 head（40 位 sha）与来源。唯一键 (repo_key, pr_number) 保证每 PR 一行，重复写幂等。会话 token（tk_/tko_）仅 agent_type ∈ {qa, sre} 可写，其余返回 403；用户级身份需对仓库有访问权限，否则返回 403。",
+        "operationId": "runtime_pr_review_anchor_put",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewAnchorBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/runs/{run_id}": {
@@ -39149,6 +39262,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39437,6 +39572,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39512,6 +39669,82 @@
         "type": "object",
         "title": "HostUserBindBody",
         "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
+      "InstallHostBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "max_instances": {
+            "type": "integer",
+            "title": "Max Instances",
+            "default": 1
+          },
+          "server_url": {
+            "type": "string",
+            "title": "Server Url",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "InstallHostBody"
+      },
+      "InstallHostUpdate": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "max_instances": {
+            "type": "integer",
+            "title": "Max Instances",
+            "default": 0
+          },
+          "enabled": {
+            "type": "integer",
+            "title": "Enabled",
+            "default": -1
+          }
+        },
+        "type": "object",
+        "title": "InstallHostUpdate"
+      },
+      "InstallReportBody": {
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "title": "Record Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": ""
+          },
+          "exit_code": {
+            "type": "integer",
+            "title": "Exit Code",
+            "default": 0
+          },
+          "log_lines": {
+            "items": {},
+            "type": "array",
+            "title": "Log Lines",
+            "default": []
+          },
+          "failure_reason": {
+            "type": "string",
+            "title": "Failure Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "record_id"
+        ],
+        "title": "InstallReportBody"
       },
       "InstallationStatusBody": {
         "properties": {
@@ -41021,13 +41254,53 @@
           "password": {
             "type": "string",
             "title": "Password"
+          },
+          "admin_password": {
+            "type": "string",
+            "title": "Admin Password"
           }
         },
         "type": "object",
         "required": [
-          "password"
+          "password",
+          "admin_password"
         ],
         "title": "ResetPasswordBody"
+      },
+      "ReviewAnchorBody": {
+        "properties": {
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "pr_number": {
+            "type": "integer",
+            "title": "Pr Number",
+            "description": "PR 号（正整数，缺省 0 非法）",
+            "default": 0
+          },
+          "reviewed_head_sha": {
+            "type": "string",
+            "title": "Reviewed Head Sha",
+            "description": "最近被审 head（40 位 sha）",
+            "default": ""
+          },
+          "anchor_source": {
+            "type": "string",
+            "title": "Anchor Source",
+            "description": "锚点来源（缺省 platform_anchor）",
+            "default": ""
+          },
+          "updated_by": {
+            "type": "string",
+            "title": "Updated By",
+            "description": "写入方；缺省取当前身份",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "ReviewAnchorBody"
       },
       "ReviewConclusionBody": {
         "properties": {
@@ -41301,6 +41574,11 @@
             "type": "integer",
             "title": "Max Sandboxes",
             "default": 10
+          },
+          "max_concurrent": {
+            "type": "integer",
+            "title": "Max Concurrent",
+            "default": -1
           }
         },
         "type": "object",
@@ -41308,6 +41586,17 @@
           "name"
         ],
         "title": "RuntimeCredBody"
+      },
+      "RuntimeCredMaxConcurrentBody": {
+        "properties": {
+          "max_concurrent": {
+            "type": "integer",
+            "title": "Max Concurrent",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "RuntimeCredMaxConcurrentBody"
       },
       "RuntimeRegBody": {
         "properties": {
@@ -43939,6 +44228,7 @@
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
       "/api/issues/{issue_id}/qa-conclusion",
+      "/api/issues/{issue_id}/reactivate",
       "/api/issues/{issue_id}/workspace/rebuild",
       "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
@@ -43959,12 +44249,11 @@
       "/api/repos/{owner}/{repo_name}/host-request",
       "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo_name}/rehost",
-      "/api/repos/{owner}/{repo_name}/webhook/rebuild",
-      "/api/repos/{owner}/{repo_name}/webhook/secret",
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/runtime/credentials/{cid}/worker-instances",
+      "/api/runtime/pr-review-anchor",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
       "/api/runtime/sandbox-lifecycle-events",
       "/api/scenes/market/wishes",
@@ -43978,6 +44267,7 @@
       "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
       "/api/settings/agent-runtimes/{rid}/desired-plugins",
       "/api/settings/llm-credentials/{cred_id}/toggle",
+      "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
       "/api/skills/by-id/{skill_id}/copy-to-repo",
       "/api/tasks/commit-binding",
@@ -44165,7 +44455,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 466,
+  "x-endpoint-count": 465,
   "x-groups": [
     "a2a",
     "agents",
@@ -44206,8 +44496,8 @@
     "track",
     "version"
   ],
-"x-source-commit": "a908e40a4",
-  "x-generated-at": "2026-12-18T01:24:41.698899+00:00",
-  "change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
-  "updated_at": "2026-12-17T08:57:07.299001+00:00"
+  "x-source-commit": "afee09cd3b",
+  "x-generated-at": "2026-12-21T07:00:00+00:00",
+  "change_reason": "Issue #6734 add worker max-concurrent credential endpoint; Issue #6859 document PUT review anchor auth (qa/sre, 403); Issue #6905 restrict reactivate to worker session and unify 409 reason mapping",
+  "updated_at": "2026-12-21T07:00:00+00:00"
 }

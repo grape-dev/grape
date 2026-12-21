@@ -13,8 +13,9 @@
   <p>
     <a href="https://www.grapedev.cn/">▶ 立即体验</a> ·
     <a href="#五快速开始">快速开始</a> ·
+    <a href="docs/README.md">文档导航</a> ·
     <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
-    <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md">参与贡献</a>
+    <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.zh.md">参与贡献</a>
   </p>
   <p>
     <a href="https://github.com/grape-dev/grape/%62lob/main/LICENSE"><img src="https://img.shields.io/github/license/grape-dev/grape?color=blue&style=flat-square" alt="License: MIT"></a>
@@ -125,35 +126,39 @@ Agent 任务的 59% 集中于流水线两端：VOD 将模糊需求收敛为可�
 
 执行引擎与模型配置、托管首个仓库、环境自检、上线部署等其余事项，见 **[SETUP.AGENT.md](SETUP.AGENT.md)**。
 
-前置依赖：Python ≥ 3.10（脚本会自动创建 `venv`）；国内网络默认走阿里云 PyPI 镜像（`mirrors.aliyun.com`）。完整步骤见 [SETUP.HUMAN.zh.md](SETUP.HUMAN.zh.md)。
+### ② 本地启动
 
-首次上线？按自检清单逐项过一遍：[docs/0-to-1-checklist.md](docs/0-to-1-checklist.md)。
+准备好 Git、Python ≥ 3.10 和自带 npm 的 Node.js（推荐 22.12 或更高版本，也支持 20.19 至 20.x）。
+
+**首次下载**时，在终端或 Windows PowerShell 中任选一个仓库克隆。已下载源码可直接进入项目根目录。
+
+```bash
+git clone https://gitcode.com/grape-dev/grape.git
+cd grape
+```
+
+也可以将仓库地址换成 [GitHub](https://github.com/grape-dev/grape.git)。
+
+**启动服务**时，Windows 用户可直接双击 `start.bat`，或在项目根目录运行以下命令。
+
+| 环境 | 前台启动 |
+| --- | --- |
+| Windows PowerShell | `python quickstart.py --foreground` |
+| macOS / Linux | `python3 quickstart.py --foreground` |
+
+首次启动会创建 `.venv`、安装依赖并构建前端。服务就绪后打开 **[http://localhost:3000](http://localhost:3000)**。按 `Ctrl+C` 停止服务。后续启动会复用已有构建，前端源码更新或登录页资源缺失时自动重建。
 
 <details>
-<summary><strong>② 人工安装（一条命令）</strong></summary>
+<summary>启动选项与白屏排查</summary>
 
-**GitHub**
-
-```bash
-git clone https://github.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**GitCode**
-
-```bash
-git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**Windows PowerShell**（5.1 不支持 `&&`，用 `;` 代替，仓库地址换成 GitHub 的亦可）：
-
-```powershell
-git clone https://github.com/grape-dev/grape.git ; python grape/quickstart.py
-git clone https://gitcode.com/grape-dev/grape.git ; python grape/quickstart.py
-```
-
-首次登录、平台对外配置、上线部署等其余事项，见 **[SETUP.HUMAN.zh.md](SETUP.HUMAN.zh.md)**。
+- **仅检查环境**：运行 `python quickstart.py --check`，不会安装依赖。
+- **后台运行**：去掉 `--foreground`，启动日志在 `logs/start.log`。
+- **Python 依赖下载慢**：加上 `--mirror` 使用阿里云 PyPI 镜像（`mirrors.aliyun.com`）。
+- **页面空白**：先检查 [服务健康状态](http://localhost:3000/api/health)。如果服务正常，但[登录脚本](http://localhost:3000/static-vue/viewjs/login-view.js)返回 HTML，停止旧服务，用上面的启动命令重新启动，再强制刷新页面。
 
 </details>
+
+首次登录和部署配置见 [人工安装指南](SETUP.HUMAN.zh.md)。上线前请核对[自检清单](docs/0-to-1-checklist.md)。
 
 ### 装完必做两步（自建部署）
 
@@ -162,13 +167,25 @@ git clone https://gitcode.com/grape-dev/grape.git ; python grape/quickstart.py
 | **配置 OAuth 应用凭据** | GitCode / GitHub 登录返回 400（`not_configured`），登录按钮灰 | `configs/oauth-providers.json` 填两个 provider 的 `client_id` / `client_secret`，回调须为 `https://<域名>/api/auth/callback/{gitcode,github}` |
 | **配置对外可访问基址** | 回退 `localhost:3000`，OAuth 回调无法回访，登录与托管不可用 | `configs/server-config.json` 的 `server_base_url` 与 `webhook_url` 改成对外地址 |
 
+### 生产部署前的安全配置
+
+生产判据（`configs/security.json` 的 `env=production`、`GRAPE_HOST_ENV=production`，或目标库名/DSN 含 `prod` 段）命中后，上线前还要配好：
+
+- `jwt.secret_keys` + `jwt.kid_current`（生产判据下必填，`configs/security.json`）：用户面签名密钥轮换池（`kid:secret,...`，每个 secret ≥32 字符、`kid_current` 命中、不能只写 `kid_current` 无池）；**池配置非法时 mgmt 在任意环境启动门禁拒绝、用户 token 签发 fail-closed**（不回退 `JWT_SECRET`/随机）；**生产判据含 `env=production` 与 DB/主机 prod 标记**；命中且无池时强 `JWT_SECRET` 也不得签发（生产启动门禁要求配池），非生产无池才保留 env/开发回退；池内 <32 的 kid 验签直接拒绝，无 `kid` 旧 token 保留 env 回退（生产下不能据此签发）；
+- `admin_jwt.secret_keys` + `admin_jwt.kid_current`（首选，`configs/security.json`）：管理端 token 独立签名密钥轮换池（`kid:secret,...`，每个 secret ≥32 字符且不得等于 `JWT_SECRET` / `jwt.secret_keys`）；env `ADMIN_JWT_SECRET` 是可选单密钥兼容回退（**首次上线直接用池时可省略**；仅已上过 env-only 中间版本的环境需验旧无 kid token）；
+- `configs/security.json` 的 `credential_keys`：与 `JWT_SECRET` 无关的独立凭据加密密钥（`kid:base64-32B`）；kid 先去空白且仅允许 `[A-Za-z0-9_.-]`，密钥须为合法 32 字节 base64；独立 kid 不得复用 `JWT_SECRET`/`jwt.secret_keys` 的原文/base64/sha256/HKDF 材料，也不得等于内置 dev 公钥 `b"0"*32`（运行时与 011 同样拒绝；非法 kid/坏 base64/长度会整环拒绝签发，读侧/audit 保留有效项）。存量派生信封需在维护窗口停写后跑 011 重封（默认未登记表列扫描；目标 kid 须通过材料校验；DB 连接/拓扑/计划/备份/改写/复核异常统一 exit 2；`--no-scan-unlisted` 不再声称「自检通过」，而是明确「未登记扫描已跳过，覆盖未证明」；`--apply` 后复核/dry-run 干净才算覆盖自证通过），随后按 canary 开启 `GRAPE_FORBID_DERIVED_CREDENTIAL_READ`（默认关），详见 [docs/security/credential-key-separation.md](docs/security/credential-key-separation.md)；
+- `llm_broker.secret_keys` + `llm_broker.kid_current`（首选，`configs/security.json`）：启用 LLM broker 时的票据 HMAC 密钥轮换池（格式/约束同上；`tkh1` 票据格式不变，验签依次尝试池内全部密钥）；env `GRAPE_LLM_TOKEN_SECRET` 是可选单密钥兼容回退（首次上线/直接用池可省略；分支前已在用 env 时，首次切池把旧 secret 作为旧 kid 纳入池，或短暂保留 env 至旧票过期）；
+- `key_rotation`（可选，默认全关）：Grape 内置自动轮换策略（`configs/security.json`）：需显式 `mode`（`single_host` 单机；多实例/多主 `shared`，且所有签发/验签方共享同一份 `security.json` 的同一 realpath/挂载，否则保持关闭）；仅「全局 + 域开启 + 显式合法 mode + 已配 config 池」的三域自动轮换，mgmt 进程内调度（无需外部 cron）；`shared` 用 DB leader + 两阶段（stage pending → 传播等待 → finalize），leader TTL 按启用域数放大，独立 CLI 的 shared 操作需先绑定 kernel ports（失败退出 1，leader 忙/DB 锁异常仍 fail-safe 退出 0；`--status`/`--dry-run`/无待办不绑定；通配 `--rotate` 全域名无池/`security.json` 缺失/非法 mode 退出 1；shared `--prune` 无到期 key 不抢 leader）；首轮只写基线、到期轮换、宽限后 prune（`llm_broker` 省略时宽限按票 TTL+余量推导，默认 70 分钟；显式小于票 TTL 拒绝轮换）；文件锁/属主保留等写入保护见文档；`credential_keys` 不自动轮换。**`single_host` 不等待传播**（默认 systemd `--workers 2` 请设单 worker 或改 `shared`）。启用、状态与 CLI 见 [docs/security/key-rotation.md](docs/security/key-rotation.md)。
+
+升级顺序：**先配密钥 → 升级代码（派生读开关保持关）→ 维护窗口停写并跑 011 迁移（未登记扫描通过/复核 0）→ 校验 → 逐台 canary 开启派生读开关 → 最后轮换 `JWT_SECRET`**。密钥轮换：加入新 key → 切 `kid_current` → 等旧 token/旧票过期（管理端 access 15 分钟 / refresh 滚动 7 天；LLM 票 `RUNTIME_TASK_TIMEOUT+300s`，默认 65 分钟）→ 移除旧 key（可用内置自动轮换或 CLI 手动，见上述文档）。**首次上线直接配池即可，无需 env**；`configs/security.json` 的池/`key_rotation` 策略约 1s 内热加载，`credential_keys` 与 env（含 `GRAPE_FORBID_DERIVED_CREDENTIAL_READ`）变更仍需重启进程。**last-known-good**：已成功加载过配置后，读取/解析失败、缺失或字段类型错误会保留旧配置（不清空/不降级），首次启动无 last-good 的边界与生产标记兜底见 key-rotation §6。**上线前证据项未关闭**：B-01（011 回滚演练与规模测量）、B-02（轮换 Metrics/Traces/告警）、C-05（shared 真实 DB leader/共享盘/多实例演练）——详见 [docs/security/key-rotation.md](docs/security/key-rotation.md) §9 与 [docs/security/credential-key-separation.md](docs/security/credential-key-separation.md) §4；完成前不要声称已回滚演练/已监控/shared 已验收。细节见 [SETUP.HUMAN.zh.md](SETUP.HUMAN.zh.md#生产与安全配置)、[docs/security/key-rotation.md](docs/security/key-rotation.md)、[docs/security/admin-auth-and-xff-hardening.md](docs/security/admin-auth-and-xff-hardening.md)、[docs/llm-broker-dataplane-contract-v1.md](docs/llm-broker-dataplane-contract-v1.md) 与 [docs/security/credential-key-separation.md](docs/security/credential-key-separation.md)。
+
 ## 社区与贡献
 
 - **官网**：[grapedev.cn](https://www.grapedev.cn/)
 - **场景与案例**：[社区与场景实践](https://www.grapedev.cn/community.html)
 - **问题反馈**：[Issues](https://github.com/grape-dev/grape/issues)
 - **交流**：<a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/feishu.svg" width="18" height="18" alt="飞书">&nbsp;飞书</a> · <a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/wechat.svg" width="18" height="18" alt="微信">&nbsp;微信</a>
-- **贡献**：修 bug、加需求、写 Skill 都欢迎 —— 见 [CONTRIBUTING.md](https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md)
+- **贡献**：修 bug、加需求、写 Skill 都欢迎 —— 见 [CONTRIBUTING.zh.md](https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.zh.md)
 
 ## 安全与隐私
 

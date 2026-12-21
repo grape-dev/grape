@@ -8,6 +8,11 @@ from src.kernel.repo_key import (
     REPO_IDENTITY_ENV_KEYS as _REPO_IDENTITY_ENV,
     write_repo_identity_env,
 )
+from src.kernel.policy_metrics import record_policy_error, record_untrusted_blocked
+from src.kernel.prompt_untrusted import (
+    COMMAND_BLOCKED_ERROR_CODE,
+    POLICY_BLOCKED_ERROR_CODE,
+)
 from .base import AgentBackend
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
@@ -23,6 +28,13 @@ from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR,
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
+# 数值五源（云沙箱策略不可用/启动失败回执的 stderr 上限）：
+#   1. 取值来源：本批新增的命名预算，沿用既有 executor stderr 截断口径 500
+#   2. 上游约束：下游 done/error 事件体未承诺长度上限，但过长会膨胀事件体
+#   3. 影响面：过短→缺关键模块名/栈线索；过长→单条事件体膨胀
+#   4. 回退路径：改值须发版，无 env 覆盖
+#   5. 定案证据：<undecided: 需要 stderr 回执长度分布与事件体预算评估>
+POLICY_BLOCK_STDERR_MAX_CHARS = 500  # <undecided: pending-values>
 # 正常任务最长也远低于该阈值；只有崩溃后长期残留的 token 才会被清扫，
 # 避免同 cwd 并发任务仍在运行时被后续任务误删。
 _SESSION_AUTH_FILE_STALE_SECONDS = 6 * 60 * 60
@@ -868,6 +880,30 @@ def _oom_kill_evidence() -> bool:
     return False
 
 
+def _attach_session_tmpdir_guard(env: dict, cwd: str, label: str) -> str:
+    """Issue #7320：为无 file-channel 落盘钩子的引擎生成任务环境文件并下发每调用复校验。
+
+    返回生成的任务环境文件路径（供调用方登记收尾回收），未生成时为空串。BASH_ENV 走
+    快路径，非 bash 解释器（sh/dash/zsh/ksh）由 PATH 垫片覆盖；任一步失败只告警不阻断。
+    """
+    guard_path = ""
+    if not (env.get(ENV_FILE_VAR) or "").strip() and (
+            env.get("TASK_TMPDIR") or env.get("SESSION_DIR")):
+        try:
+            from ..engine.task_env_file import apply_task_env_channel
+            path = apply_task_env_channel(env, cwd, {})
+            if path and os.path.basename(path).startswith(ENV_FILE_PREFIX):
+                guard_path = path
+        except Exception as _gfe:
+            log.warning(f"{label}session tmpdir guard attach failed: {_gfe}")
+    try:
+        from ..engine.session_tmpdir import install_shell_guards
+        install_shell_guards(env, workspace=cwd)
+    except Exception as _sge:
+        log.warning(f"{label}session tmpdir shell guard install failed: {_sge}")
+    return guard_path
+
+
 def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 account, user_id, env_extra, bot_token, user_token,
                 agent_name, agent_label, max_exec_seconds,
@@ -901,6 +937,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                   user_id=user_id, repo_key=repo_key)
     if agent_name:
         env["AGENT_NAME"] = agent_name
+    # Issue #7320：临时目录事件按引擎归属；引擎名随任务 env 下传，session_tmpdir
+    # 的事件不依赖调用方额外传参。
+    env.setdefault("GRAPE_ENGINE_NAME", getattr(acp, "name", "") or "")
     # Issue #3424：命中 dsh 清洗正则 /KEY|PASSWORD|SECRET|TOKEN/i 的任务级变量（场景自定义
     # 变量，如 VOD_API_TOKEN）不能并入 agent 父进程 env——那是 dsh 的 ambient 层，会被
     # scrubbedParentEnv() 抹成"不存在"，技能读到空串后整步跳过、流水线被末节点自动结单
@@ -966,19 +1005,29 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         # 本任务起点——单看 env 变量会被继承/嵌套场景里别人的路径骗到，删掉不属于本任务的
         # 文件（审查 CS5-16）。
         _task_env_file = None
-        if _task_env_items:
-            _candidate = env.get(ENV_FILE_VAR) or ""
-            if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
-                try:
-                    # 1s 容差：mtime 是秒级精度（且部分文件系统写入延迟抖动），
-                    # 与本任务起点同秒内的文件仍算「本任务落盘」，避免误判为他人文件而不删。
-                    if os.path.getmtime(_candidate) >= task_started_at - 1:
-                        _task_env_file = _candidate
-                except OSError as _mtime_err:
-                    # 文件不在了（写失败/已被清理）→ 无需再删；但不能静默：
-                    # 静默 except 会越过 tests/silent_except_baseline.json 的 ratchet
-                    #（executor.py 基线 18），且排查「env 文件没删掉」时看不到这一跳。
-                    log.debug(f"task env file mtime probe skipped: {type(_mtime_err).__name__}: {_mtime_err}")
+        _candidate = env.get(ENV_FILE_VAR) or ""
+        if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
+            try:
+                # 1s 容差：mtime 是秒级精度（且部分文件系统写入延迟抖动），
+                # 与本任务起点同秒内的文件仍算「本任务落盘」，避免误判为他人文件而不删。
+                if os.path.getmtime(_candidate) >= task_started_at - 1:
+                    _task_env_file = _candidate
+            except OSError as _mtime_err:
+                # 文件不在了（写失败/已被清理）→ 无需再删；但不能静默：
+                # 静默 except 会越过 tests/silent_except_baseline.json 的 ratchet
+                #（executor.py 基线 18），且排查「env 文件没删掉」时看不到这一跳。
+                log.debug(f"task env file mtime probe skipped: {type(_mtime_err).__name__}: {_mtime_err}")
+
+    # Issue #7320：没有 file-channel 落盘钩子的引擎（hermes/codearts/opencode/atomcode）
+    # 也要拿到跨调用事实源与每调用复校验：在执行入口统一生成任务环境文件并下发。
+    _guard_path = _attach_session_tmpdir_guard(env, cwd, label)
+    if _guard_path:
+        _task_env_file = _guard_path
+
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
+    _log_task_env_keys(env, label=label,
+                       backend_name=(getattr(backend, "name", "") or ""))
 
     # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
     # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
@@ -1282,12 +1331,8 @@ def _runtime_label_head(label: str) -> tuple:
 
 
 def _runtime_agent_type(label: str) -> str:
-    """从执行标签解析 agent_type（低基数维度）。失败归 ``unknown``。
-
-    Issue #7005：标签尾部的 ``]`` 一并剥掉（``[Agent:coding]`` 解析出
-    ``coding]`` 会让按 agent_type 的域分级判据永远 miss）。
-    """
-    return _runtime_label_head(label)[1].strip("]").strip()
+    """从执行标签解析 agent_type（低基数维度）。失败归 ``unknown``。"""
+    return _runtime_label_head(label)[1]
 
 
 def _record_contract_missing(missing: list, backend_name: str, label: str,
@@ -1449,6 +1494,15 @@ def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
     rk = (repo_key or "").strip()
     if rk.startswith("chat:"):
         return []
+    # Issue #7350：注入侧形态校验——REPO_FULL_NAME 剥前缀后不是 owner/name（账号名/
+    # 纯属主名）时拒绝该值，登记 grape_repo_identity_invalid_total 并按 repo_key 派生。
+    _injected_full = (env.get("REPO_FULL_NAME") or "").strip()
+    if _injected_full:
+        from src.kernel.repo_key import sanitize_injected_repo_full_name
+        _sanitized_full = sanitize_injected_repo_full_name(
+            _injected_full, rk, source="executor")
+        if _sanitized_full != _injected_full:
+            env["REPO_FULL_NAME"] = _sanitized_full
     # Issue #5407：改名后三元组可能「齐但旧」——补齐判据之前先按规范名回写。
     _canonicalize_repo_identity_env(env, repo_key=rk)
     if not all((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV):
@@ -1517,6 +1571,50 @@ def _grade_contract_vars(env: dict, scope, not_applicable,
     return missing, skipped
 
 
+def _resolve_event_type(event_type: str, env: dict, event_seq: int = 0) -> str:
+    """Issue #6851：任务真实事件类型的统一取值口径（入参 → env 快照 → events 行）。
+
+    派发快照（env_extra）已是同源真值来源，worker 传参为空时不得把它一并抹成空串；
+    两者皆空再按 ``event_seq`` 回查 events 行，覆盖「任务行 event_type 为空」的遗留任务。
+    仍取不到返回空串，交由契约告警暴露，绝不臆造其它事件类型。
+
+    与派发侧 ``event_pipeline.resolve_dispatch_event_type`` 的分叉：本函数运行在已建好
+    任务之后，只认入参/快照/events 行这些可核对来源，不做 chat 内在来源兜底——此刻
+    丢失的 event_type 也可能是非 chat 任务（快照未持久化），据 agent_type 臆造 chat 会把
+    「派发丢值」伪装成正常；chat 的真实来源由派发侧在建任务时按内在来源写入快照。
+    """
+    _et = str(event_type or "").strip()
+    if not _et:
+        _et = str((env or {}).get("DEVOPS_EVENT_TYPE") or "").strip()
+    if not _et and event_seq:
+        try:
+            from src.domains.runtime.event_store import event_type_for_seq
+            _et = str(event_type_for_seq(event_seq) or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 查询失败只降级，不阻断任务
+            log.debug(f"event_type resolve skipped (seq={event_seq}): "
+                      f"{type(exc).__name__}: {exc}")
+    return _et
+
+
+def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> None:
+    """Issue #6851：任务启动日志记录注入的 env 键集合，供 agent/运维核对派发口径。
+
+    只列键名，敏感键也只留名字、绝不打印值；不阻断执行。缺失契约变量的诊断由
+    ``_apply_runtime_env_contract`` 的告警行负责，本函数只提供可对账的键清单。
+    """
+    if not env:
+        return
+    try:
+        from src.domains.runtime.engine.task_env_file import is_sensitive_name
+        keys = sorted(str(k) for k in env.keys())
+        sensitive = [k for k in keys if is_sensitive_name(k)]
+        plain = [k for k in keys if k not in sensitive]
+        log.info(f"{label}task env keys (backend={backend_name or '-'}): "
+                 f"plain={','.join(plain) or '-'} sensitive={','.join(sensitive) or '-'}")
+    except Exception as exc:  # noqa: BLE001 - 诊断日志失败不阻断执行
+        log.debug(f"{label}task env keys log skipped: {type(exc).__name__}: {exc}")
+
+
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
                                 backend_name: str = "", event_seq: int = 0) -> dict:
@@ -1541,6 +1639,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / GRAPE_WORK_BRANCH）缺失仍打
     WARNING，文案带 seq / task_id / issue / backend 便于定位。
     """
+    # Issue #6851：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
+    # 解析结果回写 env，保证 direct 与 worker 两条路径同源同口径。
+    event_type = _resolve_event_type(event_type, env, event_seq)
     if event_type:
         env["DEVOPS_EVENT_TYPE"] = event_type
     if not (env.get("ACCOUNT") or "").strip():
@@ -1598,42 +1699,37 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         except Exception as exc:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
-    _agent_type = _runtime_agent_type(label)
-    # Issue #7005：双缺失支的域分级与补齐/覆盖两支共用同一份 agent_type 解析，
-    # 不在两处分别实现（同一判据多处实现即语义分叉）。
     if _issue_ctx:
         if _declared_wb and not _injected_wb:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
                         f"using declared scene baseline '{_declared_wb}' instead of repo default "
                         f"branch (backend={backend_name or '-'})")
             env["GRAPE_WORK_BRANCH"] = _declared_wb
-            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
         elif _declared_wb and _injected_wb != _declared_wb:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
                         f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
                         f"using declared scene baseline (backend={backend_name or '-'})")
             env["GRAPE_WORK_BRANCH"] = _declared_wb
-            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
         elif not _declared_wb and not _injected_wb:
-            # 双缺失不再静默回落：实际分支落点写入结构化字段供下游（技能/事件摘要/
-            # 观测）追溯；coding/qa 是基线敏感域（默认分支上提交会误改主干），保留
-            # WARNING；vod/spec 等无基线需求域降级 info，消除每任务一条的噪声。
-            env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
-            _fallback_note = (f"{label}runtime env contract: no declared scene baseline and no "
-                             f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
-                             f"default branch (work_branch_source=repo_default, "
-                             f"backend={backend_name or '-'})")
-            if _agent_type in ("coding", "qa"):
-                log.warning(_fallback_note)
-            else:
-                log.info(_fallback_note)
+            log.warning(f"{label}runtime env contract: no declared scene baseline and no "
+                        f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo default "
+                        f"branch (backend={backend_name or '-'})")
     elif _declared_wb and not _injected_wb:
         # 非 Issue 域任务（autopilot/chat）沿用原场景回退，缺失不告警噪声。
         env["GRAPE_WORK_BRANCH"] = _declared_wb
-        env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
     # Issue #4363 / #4819：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
     # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
     # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
+    _agent_type = _runtime_agent_type(label)
+    # Issue #6890：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
+    if _agent_type.strip().lower() == "qa":
+        try:
+            from src.domains.runtime.pipeline.dispatch_env_declaration import (
+                validate_task_interpreter,
+            )
+            validate_task_interpreter(env, agent_type="qa")
+        except Exception as exc:  # noqa: BLE001 - interpreter check must not block execution
+            log.warning(f"{label}runtime env contract: GRAPE_PYTHON validation failed: {exc}")
     _is_chat_context = ((event_type or "").strip().lower() == "chat"
                         or _agent_type == "chat"
                         or _runtime_label_kind(label) == "chat")
@@ -1656,6 +1752,15 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                    f"issue_id={_alert_issue_id or '-'} repo={_alert_repo or '-'} "
                    f"backend={backend_name or '-'} agent_type={_agent_type} "
                    f"event_type={_alert_event_type or '-'}")
+    # Issue #6851：DEVOPS_EVENT_TYPE 是运行侧入口分档的唯一权威来源，缺值不再静默——
+    # 单独打一条稳定可检索的告警（marker=DEVOPS_EVENT_TYPE_MISSING + 任务/事件定位），
+    # 便于按 marker 聚合「哪条派发链路丢了事件类型」。该变量的缺失计数由下方
+    # _record_contract_missing 按 _missing 统一上报，此处不得再单独计数——否则
+    # grape_runtime_env_contract_missing_total{var="DEVOPS_EVENT_TYPE"} 每次 +2。
+    _event_type_missing = not (env.get("DEVOPS_EVENT_TYPE") or "").strip()
+    if _event_type_missing:
+        log.warning(f"{label}DEVOPS_EVENT_TYPE_MISSING: task continues with empty event "
+                    f"type, entry inference degraded ({_alert_dims})")
     if _skipped:
         # Issue #5030：不适用变量只留 debug（不参与 WARNING / 缺失计数）；
         # F1：另记独立结构化计数，保证「不适用」与「真缺失」在监控上可区分。
@@ -1663,8 +1768,14 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                   f"({_alert_dims})")
         _record_contract_not_applicable(_skipped, backend_name, label)
     if _missing:
-        log.warning(f"{label}runtime env contract missing: missing={','.join(_missing)} "
-                    f"({_alert_dims}); task continues with degraded env")
+        # DEVOPS_EVENT_TYPE 缺失已由上面的 marker 行告警，通用缺失行不再重复列出，
+        # 避免同一缺值打两条同义 WARNING；指标与连续全缺判定仍用完整 _missing。
+        _listed_missing = ([n for n in _missing if n != "DEVOPS_EVENT_TYPE"]
+                           if _event_type_missing else _missing)
+        if _listed_missing:
+            log.warning(f"{label}runtime env contract missing: "
+                        f"missing={','.join(_listed_missing)} "
+                        f"({_alert_dims}); task continues with degraded env")
         # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
         # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
         # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
@@ -2040,10 +2151,38 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
             _auth_state=_auth_state, event_seq=event_seq,
         )
     finally:
-        if _auth_state.get("prepare_env_attempted"):
+        if _auth_state.get("prepare_env_attempted") or _auth_state.get("task_env_file"):
             _cleanup_session_auth_file(
-                cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"))
+                cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"),
+                _auth_state.get("task_env_file"))
         _close_exec_scope(prev_scope)
+
+
+def _policy_blocked_text(message: str,
+                         error_code: str = POLICY_BLOCKED_ERROR_CODE) -> str:
+    """Explicit result text for a deterministic policy rejection.
+
+    Empty result text made the event store backfill signal termination from a
+    negative exit code; a non-empty marked text plus exit_code=1 keeps the
+    outcome a platform policy block on every downstream reader.  Command-guard
+    denials use COMMAND_BLOCKED instead of POLICY_BLOCKED so machine readers can
+    distinguish the two policy sources.
+    """
+    return f"{error_code}: {message}"
+
+
+def _policy_denied_done(session_id: str, message: str,
+                        error_code: str = POLICY_BLOCKED_ERROR_CODE,
+                        stderr: str = "") -> dict:
+    """Single source for the fail-closed policy-denied ``done`` payload."""
+    return {
+        "exit_code": 1,
+        "text": _policy_blocked_text(message, error_code),
+        "error_code": error_code,
+        "oc_session_id": session_id or "",
+        "errors": [message],
+        "stderr": str(stderr or "")[:POLICY_BLOCK_STDERR_MAX_CHARS],
+    }
 
 
 def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
@@ -2070,6 +2209,32 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     线程模型更简单，不触发 CLI 模式的 futex 死锁。
     """
     label = f"{agent_label} " if agent_label else ""
+    # P0 security: the local/CLI/ACP path must enforce the same prompt policy as
+    # the cloud-sandbox path. Issue/comment prompts are untrusted input; a
+    # detector denial stops the agent before any tool or shell is started.
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        from src.domains.runtime.agents.policy.types import InputDecision
+        _policy = ensure_policy_manager()
+        _input_result = _policy.check_input(prompt, task_id=session_id or "")
+        if _input_result.decision is InputDecision.DENY:
+            record_untrusted_blocked()
+            _msg = f"prompt injection detected: {_input_result.detail}"
+            log.error(f"{label}{backend_name or 'agent'} blocked: {_msg}")
+            yield ("done", _policy_denied_done(session_id, _msg))
+            return
+    except ImportError as _ie:
+        record_policy_error("prompt_injection")
+        _msg = f"prompt policy unavailable (fail-closed): {type(_ie).__name__}"
+        log.error(f"{label}{backend_name or 'agent'} blocked: {_msg}")
+        yield ("done", _policy_denied_done(session_id, _msg))
+        return
+    except Exception as _pe:  # noqa: BLE001 - security policy failure must not break the generator
+        record_policy_error("prompt_injection")
+        _msg = f"prompt policy check failed (fail-closed): {type(_pe).__name__}"
+        log.error(f"{label}{backend_name or 'agent'} blocked: {_msg}")
+        yield ("done", _policy_denied_done(session_id, _msg))
+        return
     backend = get_backend(backend_name)
     # text_separator 是 AgentRuntime 基类的新增能力；自定义后端可能没有——缺失按换行拼接。
     _text_sep = getattr(backend, "text_separator", "\n")
@@ -2098,6 +2263,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         env["AGENT_NAME"] = agent_name
     if env_extra:
         env.update(env_extra)
+    # Issue #7320：临时目录事件按引擎归属。
+    env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（同 aishell 路径口径）。
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
@@ -2124,6 +2291,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
 
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
+    _log_task_env_keys(env, label=label,
+                       backend_name=(getattr(backend, "name", "") or ""))
+
     # Issue #6562：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
@@ -2131,6 +2303,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
+
+    # Issue #7320：无 file-channel 钩子的引擎（opencode/codex/atomcode/codearts）在
+    # 执行入口生成任务环境文件并下发复校验；BASH_ENV 快路径 + 非 bash 解释器 PATH 垫片。
+    _guard_path = _attach_session_tmpdir_guard(env, cwd, label)
+    if _guard_path and _auth_state is not None:
+        _auth_state["task_env_file"] = _guard_path
 
     # 技能路径占位符：worker 侧已在物化时把 {{SKILL_DIR}} 替换为随任务下发的目录；
     # direct（服务端本地）执行在此按 skills/<agent_type>/<skill>/ 结构解析，使 read tool 能找到技能文件。
@@ -2401,7 +2579,7 @@ def _run_once_env(_ctx, _pe_err=None, _popen_kwargs=None, _serve_env=None, _serv
             yield ("done", {
                 "exit_code": -1, "text": "", "oc_session_id": use_session_id,
                 "errors": [f"{backend.name} engine startup failed: {_pe_err}"],
-                "stderr": str(_pe_err)[:500],
+                "stderr": str(_pe_err)[:POLICY_BLOCK_STDERR_MAX_CHARS],
             })
             _ctx["_halt"] = True
             _ctx.update(_ro_snap(locals()))
@@ -3435,23 +3613,39 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     """
     # BUG-8 修复：云沙箱路径命令预检 + 提示注入检测（与 _run_acp_session 入口一致）
     try:
-        from src.domains.runtime.agents.policy import policy_manager
+        from src.domains.runtime.agents.policy import ensure_policy_manager
         from src.domains.runtime.agents.policy.errors import CommandBlocked
         from src.domains.runtime.agents.policy.types import Decision, InputDecision
-        _acp_cmd = [getattr(backend, "binary", "agent"), "acp"]
-        _guard_result = policy_manager.check_command(_acp_cmd, task_id=session_id or "")
-        if _guard_result.decision is Decision.DENY:
-            raise CommandBlocked(f"dangerous command: {_guard_result.reason}")
-        _input_result = policy_manager.check_input(prompt, task_id=session_id or "")
+        _policy = ensure_policy_manager()
+        # cloud_worker calls dispatch_execution directly and never traverses
+        # _stream_agent_impl, so the input gate must also run at this entry.
+        _input_result = _policy.check_input(prompt, task_id=session_id or "")
         if _input_result.decision is InputDecision.DENY:
-            raise CommandBlocked(f"prompt injection detected: {_input_result.detail}")
+            record_untrusted_blocked()
+            raise CommandBlocked(
+                f"prompt injection detected: {_input_result.detail}",
+                kind="prompt_injection")
+        _acp_cmd = [getattr(backend, "binary", "agent"), "acp"]
+        _guard_result = _policy.check_command(_acp_cmd, task_id=session_id or "")
+        if _guard_result.decision is Decision.DENY:
+            raise CommandBlocked(
+                f"dangerous command: {_guard_result.reason}",
+                kind="command_guard")
     except CommandBlocked as _e:
         log.error(f"{label}cloud sandbox blocked: {_e}")
-        yield ("done", {"exit_code": -1, "text": "", "oc_session_id": session_id,
-                        "errors": [str(_e)], "stderr": ""})
+        _msg = str(_e)
+        _code = (POLICY_BLOCKED_ERROR_CODE
+                 if getattr(_e, "kind", "") == "prompt_injection"
+                 else COMMAND_BLOCKED_ERROR_CODE)
+        yield ("done", _policy_denied_done(session_id, _msg, _code))
         return
-    except ImportError:
-        pass  # policy 模块不可用时跳过（Null 模式）
+    except ImportError as _ie:
+        record_policy_error("prompt_injection")
+        log.error(f"{label}cloud sandbox blocked: policy unavailable (fail-closed): {_ie}")
+        _msg = f"policy unavailable (fail-closed): {_ie}"
+        yield ("done", _policy_denied_done(
+            session_id, _msg, stderr=str(_ie)[:POLICY_BLOCK_STDERR_MAX_CHARS]))
+        return
 
     import time as _time
     import threading as _threading
@@ -4224,7 +4418,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
         "exit_code": exit_code,
         "text": final_text,
         "oc_session_id": session_id,
-        "errors": [] if exit_code == 0 else [stderr[:500]],
+        "errors": [] if exit_code == 0 else [stderr[:POLICY_BLOCK_STDERR_MAX_CHARS]],
         "stderr": stderr,
         "sandbox_id": _sandbox_id,
     })

@@ -247,6 +247,74 @@ def _collect_rows(cursor_factory, max_rows: int, now_iso: str,
     return out
 
 
+def _runtime_info_anchors(cursor_factory, runtime_ids: list[int]) -> dict[int, tuple[str, str]]:
+    """runtime_id → (provider_id, platform)，来源 ``agent_runtimes.runtime_info``。
+
+    provider 锚的解析复用 ``runtime.public.runtime_info_provider_id``，平台名复用
+    ``runtime.public.runtime_info_platform``；平台名只在需要走 provider 表兜底时使用。
+    读失败只告警，返回已解析部分（缺失行照常尝试回收）。
+    """
+    if not runtime_ids:
+        return {}
+    from src.domains.runtime.public import runtime_info_platform, runtime_info_provider_id
+
+    ph = _placeholders(len(runtime_ids))
+    try:
+        raw = _fetch_rows(cursor_factory,
+                          f"SELECT id, runtime_info FROM agent_runtimes WHERE id IN ({ph})",
+                          tuple(runtime_ids))
+    except Exception as _e:  # noqa: BLE001 - 锚解析失败不阻断本轮回收
+        log.warning(f"orphan sweep: runtime_info anchors read failed: {_e}")
+        return {}
+    out: dict[int, tuple[str, str]] = {}
+    for rid, rinfo in raw:
+        out[int(rid)] = (runtime_info_provider_id(rinfo), runtime_info_platform(rinfo))
+    return out
+
+
+def _resolve_empty_provider_ids(rows: list[dict], tasks: dict,
+                                cursor_factory) -> list[dict]:
+    """为台账缺失 ``provider_id`` 的行解析归属；返回已补写的行。
+
+    优先级：任务 runtime_info 的 provider 锚（认领容量闸同款单一解析）→ runtime_info
+    的平台名在 provider 配置表唯一匹配。台账 ``provider`` 列存的是凭据名（非平台键），
+    不能喂给按 ``platform`` 列匹配的查询，否则跨平台会解析到错误 Provider。
+    仍解析不出的行保持空串，由杀箱段按 ``missing...`` 记失败并递增 ``kill_attempts``
+    ——不静默跳过，也不会因歧义误杀。
+    """
+    unresolved = [r for r in rows if not str(r.get("provider_id") or "")]
+    if not unresolved:
+        return []
+    runtime_ids = {int(tasks.get(str(r.get("task_id") or ""), {}).get("runtime_id") or 0)
+                   for r in unresolved}
+    runtime_ids.discard(0)
+    anchors = _runtime_info_anchors(cursor_factory, sorted(runtime_ids))
+    platform_cache: dict[str, str] = {}
+    resolved: list[dict] = []
+    for r in unresolved:
+        tid = str(r.get("task_id") or "")
+        rid = int(tasks.get(tid, {}).get("runtime_id") or 0)
+        pid, platform = anchors.get(rid, ("", ""))
+        if not pid and platform:
+            if platform not in platform_cache:
+                try:
+                    from src.domains.mgmt import public as _mgmt
+                    platform_cache[platform] = _mgmt.sandbox_provider_id_by_platform(platform)
+                except Exception as _e:  # noqa: BLE001 - 契约不可用不阻断，留空重试
+                    log.warning(
+                        f"orphan sweep: platform provider lookup failed ({platform}): {_e}")
+                    platform_cache[platform] = ""
+            pid = platform_cache[platform]
+        if not pid:
+            continue
+        r["provider_id"] = pid
+        r["_provider_backfilled"] = True
+        resolved.append(r)
+    if resolved:
+        log.info(f"orphan sweep: resolved provider_id for {len(resolved)} ledger row(s)")
+    return resolved
+
+
 def _decide(rows: list[dict], tasks: dict, now_iso: str, window_s: int) -> list[dict]:
     """只读决策：返回 ``[{"kind","row","task_status","reason"}]``（不改任何状态）。"""
     # 同 task 存在 live（creating/running）沙箱行 = 新箱在跑、任务活着 → desync 一律
@@ -494,6 +562,12 @@ def _write_ledger(c, item: dict, outcome: _KillOutcome, now_iso: str,
     row = item["row"]
     kind = item["kind"]
     reason = item["reason"]
+    # 本轮解析出的 provider_id 先落库：即使后续杀箱失败，下一轮也能从台账直接定位，
+    # 不必重复走任务/平台解析；空值条件保证不覆盖并发上报写入的值。
+    if row.get("_provider_backfilled"):
+        c.execute("UPDATE grape_t_cloud_sandboxes SET provider_id=? "
+                  "WHERE id=? AND (provider_id IS NULL OR provider_id='')",
+                  (str(row.get("provider_id") or ""), row.get("id")))
     _detail_base = {
         "source": "sandbox_orphan_sweep",
         "sandbox_row_id": row.get("id"),
@@ -507,7 +581,8 @@ def _write_ledger(c, item: dict, outcome: _KillOutcome, now_iso: str,
     if outcome.destroyed:
         c.execute(
             "UPDATE grape_t_cloud_sandboxes SET state='killed', "
-            "last_refresh_at=?, last_error=? WHERE id=? "
+            "last_refresh_at=?, last_error=?, "
+            "kill_attempts=COALESCE(kill_attempts,0)+1 WHERE id=? "
             f"AND state IN ({_ph_state})",
             (now_iso, f"reclaimed by orphan sweep ({reason})",
              row.get("id")) + _reclaim_states)
@@ -611,6 +686,10 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
         tasks = _load_tasks(cursor_factory, task_ids)
     except Exception as _e:  # noqa: BLE001
         return _fail(stats, "task_read", _e, len(rows))
+
+    # 历史行可能从未写入 provider_id（旧 worker 漏报 / 异步上报分支漏传）。决策前
+    # 补解析，让孤儿行能真正定位平台箱；解析失败的仍在杀箱段计数留痕。
+    _resolve_empty_provider_ids(rows, tasks, cursor_factory)
 
     plan = _decide(rows, tasks, now_iso, _window)
     if not plan:

@@ -542,6 +542,18 @@ def _resolve_autopilot_account(task: dict, repo_key: str, exec_id: int,
     return ""
 
 
+def _sanitize_autopilot_repository(repository: str, repo_key: str) -> str:
+    """拒绝注入的非法 ``REPO_FULL_NAME``（Issue #7350），返回应收敛到的全名。
+
+    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时返回空串
+    （拒绝注入并登记 ``grape_repo_identity_invalid_total{source="scheduler"}``），
+    不再回填原非法值。合法值与空/伪仓库原样返回。
+    """
+    from src.kernel.repo_key import sanitize_injected_repo_full_name
+    return sanitize_injected_repo_full_name(
+        repository, repo_key, source="scheduler")
+
+
 def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     from src.kernel.repo_key import from_repo_key, split_owner_repo
     from src.domains.runtime.engine.engine_select import pick_engine, engine_name
@@ -554,6 +566,9 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     agent_type = _FIXED_AGENT_TYPE
     skill_name = task.get("skill_name", "")
     repository = from_repo_key(repo_key) or repo_key
+    # Issue #7350：注入侧形态校验——repo_key 拆出的全名不合法（畸形的纯属主名）时
+    # 拒绝注入并登记指标，repository 落空串（repo_key 也派不出时），后续三元组保持空。
+    repository = _sanitize_autopilot_repository(repository, repo_key)
 
     engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
     # legacy 模式 / 无场景绑定时，按任务级 engine_runtime_ids 随机选健康引擎。
@@ -892,10 +907,20 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
 
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        env_extra.setdefault("GRAPE_ENGINE_NAME", backend or "")
         ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}", workspace=ws)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env_extra, workspace=ws)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # 置 failed 并回写执行结果，不再把已消失/不可写的 TASK_TMPDIR 交给下游工具调用。
+        _tmp_msg = f"[session_tmpdir_unavailable] 任务临时目录不可用：{_tmp_e}"
+        log.error(f"Autopilot exec {exec_id}: {_tmp_msg}")
+        _finalize_autopilot_task(task_id, exec_id, 1, _tmp_msg)
+        _update_execution_result(exec_id, "failed", error=_tmp_msg)
+        return
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: ensure session tmpdir failed: {_tmp_e}")
     try:

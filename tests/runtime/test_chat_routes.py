@@ -488,3 +488,80 @@ def _clean_inst(*app_ids):
 反馈、chat 配置（GET/PUT、app_id 占用校验、技能解析）、内部辅助函数。
 通过 patch get_chat_config 确定性控制 backend/runtime_id；stream_agent / BotManager 用 mock。
 """
+
+class TestLocalDirectExecutionBoundary:
+    """报告链 #1：集群模式不得从控制面 Pod 直接执行本机 chat 引擎。"""
+
+    @staticmethod
+    def _cluster(monkeypatch):
+        monkeypatch.setenv("GRAPE_MODE", "cluster")
+        monkeypatch.delenv("GRAPE_DISABLE_LOCAL_ENGINE", raising=False)
+
+    def test_send_rejects_local_direct_in_prod_env(self, _client, monkeypatch):
+        """现网只有 GRAPE_ENV=prod / GRAPE_PROVIDER_MODE=remote，也必须拒绝本机直连。"""
+        monkeypatch.delenv("GRAPE_MODE", raising=False)
+        monkeypatch.delenv("GRAPE_DISABLE_LOCAL_ENGINE", raising=False)
+        monkeypatch.setenv("GRAPE_ENV", "prod")
+        monkeypatch.setenv("GRAPE_PROVIDER_MODE", "remote")
+        rid = _local_engine_id()
+        cid = _new_conv(_client)
+        with patch("src.domains.runtime.routes.chat._get_chat_config",
+                   return_value={"backend": "opencode", "runtime_id": rid}), \
+             patch("src.domains.runtime.engine.executor.stream_chat_agent") as m_stream:
+            r = _client.post("/api/chat/send", json={"message": "pwd; id -un",
+                                                     "conversation_id": cid})
+        assert r.status_code == 403, r.text
+        assert "本机直连引擎已禁用" in r.text
+        m_stream.assert_not_called()
+
+    def test_send_rejects_local_direct(self, _client, monkeypatch):
+        self._cluster(monkeypatch)
+        rid = _local_engine_id()
+        cid = _new_conv(_client)
+        with patch("src.domains.runtime.routes.chat._get_chat_config",
+                   return_value={"backend": "opencode", "runtime_id": rid}), \
+             patch("src.domains.runtime.engine.executor.stream_chat_agent") as m_stream:
+            r = _client.post("/api/chat/send", json={"message": "pwd; id -un", "conversation_id": cid})
+        assert r.status_code == 403, r.text
+        assert "本机直连引擎已禁用" in r.text
+        m_stream.assert_not_called()
+
+    def test_guard_fails_closed_when_credential_lookup_raises(self, monkeypatch):
+        """凭据反查异常不可判定时必须 fail-closed（不能放行本机直连）。"""
+        self._cluster(monkeypatch)
+        from src.domains.runtime.routes import chat as chat_mod
+        import src.domains.runtime.engine.service as svc
+
+        def _boom(rid):
+            raise RuntimeError("db unavailable")
+
+        monkeypatch.setattr(svc, "runtime_credential_id", _boom)
+        assert chat_mod._chat_local_direct_blocked(5) is True
+
+    def test_send_stream_rejects_local_direct(self, _client, monkeypatch):
+        self._cluster(monkeypatch)
+        rid = _local_engine_id()
+        cid = _new_conv(_client)
+        with patch("src.domains.runtime.routes.chat._get_chat_config",
+                   return_value={"backend": "opencode", "runtime_id": rid}), \
+             patch("src.domains.runtime.engine.executor.stream_chat_agent") as m_stream:
+            r = _client.post("/api/chat/send/stream", json={"message": "pwd; id -un", "conversation_id": cid})
+        assert r.status_code == 403, r.text
+        m_stream.assert_not_called()
+
+    def test_submit_rejects_local_direct(self, _client, monkeypatch):
+        self._cluster(monkeypatch)
+        rid = _local_engine_id()
+        with patch("src.domains.runtime.routes.chat._get_chat_config",
+                   return_value={"backend": "opencode", "runtime_id": rid}):
+            r = _client.post("/api/chat/submit", json={"message": "pwd; id -un"})
+        assert r.status_code == 403, r.text
+
+    def test_send_async_rejects_local_direct(self, _client, monkeypatch):
+        self._cluster(monkeypatch)
+        rid = _local_engine_id()
+        with patch("src.domains.runtime.routes.chat._get_chat_config",
+                   return_value={"backend": "opencode", "runtime_id": rid}):
+            r = _client.post("/api/chat/send/async", json={"message": "pwd; id -un"})
+        assert r.status_code == 403, r.text
+

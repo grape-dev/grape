@@ -377,6 +377,18 @@ async def start_mgmt_tasks(app) -> dict:
         h["webhook_alignment_started"] = bool(start_webhook_alignment_scheduler())
     except Exception as e:
         log.warning(f"Webhook alignment scheduler start failed: {e}")
+    try:
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            log.info("Local direct engine recognition disabled (explicit flag or cluster/prod env/config)")
+    except Exception as _le:
+        log.warning(f"Local engine disable startup probe failed: {_le}")
+    # Issue #5374：存量 webhook password 自动轮换（15min，按平台游标小批推进，无人工入口）
+    try:
+        from src.domains.mgmt.user.webhook_secret_rotation import start_webhook_rotation_scheduler
+        h["webhook_rotation_started"] = bool(start_webhook_rotation_scheduler())
+    except Exception as e:
+        log.warning(f"Webhook rotation scheduler start failed: {e}")
 
     # Issue #190：知识库 obs_key/file_path 归一化迁移（异步，不阻塞启动）
     try:
@@ -459,6 +471,27 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"GSB selftest start failed: {e}")
 
+    try:
+        async def _grape_context_loop():
+            # Override: GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS.
+            # <undecided: due-work latency requirement and idle scan cost measurement>
+            try:
+                interval = float(os.environ.get("GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS", "60") or 60)
+            except ValueError:
+                interval = 60.0
+            while True:
+                try:
+                    from src.api.grape_context_wiring import get_service
+                    service = get_service()
+                    await asyncio.to_thread(service.due_scan)
+                except Exception as exc:
+                    log.warning(f"grape-context due scan failed: {exc}")
+                await asyncio.sleep(max(1.0, interval))
+
+        h["grape_context_task"] = asyncio.create_task(_grape_context_loop())
+    except Exception as e:
+        log.warning(f"grape-context scheduler start failed: {e}")
+
     return h
 
 
@@ -470,6 +503,13 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         try:
             await _gsb_selftest
         except (asyncio.CancelledError, Exception):
+            pass
+    _grape_context_task = h.get("grape_context_task")
+    if _grape_context_task:
+        _grape_context_task.cancel()
+        try:
+            await asyncio.wait_for(_grape_context_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
     # 问题 H：先 cancel lease_sweep_task（不再抢新锁）→ 再 stop bot_manager（停 bot + 释放 lease）
     _lease_sweep_task = h.get("lease_sweep_task")
@@ -556,6 +596,13 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         await stop_webhook_alignment_scheduler()
     except Exception as _ws:
         log.warning(f"Webhook alignment scheduler stop failed: {_ws}")
+    try:
+        from src.domains.mgmt.user.webhook_secret_rotation import (
+            stop_webhook_rotation_scheduler,
+        )
+        await stop_webhook_rotation_scheduler()
+    except Exception as _rs:
+        log.warning(f"Webhook rotation scheduler stop failed: {_rs}")
 
     _h5 = h.get("http_5xx_report_task")
     if _h5:

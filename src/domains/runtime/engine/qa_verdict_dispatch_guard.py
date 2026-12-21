@@ -7,6 +7,7 @@ from src.api.pipeline_constants import (
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
     QA_VERDICT_PASS_WITH_MUSTFIX,
+    QA_VERDICT_POLICY_BLOCKED,
 )
 from src.kernel.config import log
 from src.kernel.issue_ident import normalize_issue_ident
@@ -51,6 +52,9 @@ _PROCEDURE_OP_RE = re.compile(
 # infra_error（可重试），不得按 verdict=fail 触发 coding 整改式重派。
 # 两个常量单源定义于 src.api.pipeline_constants，本模块保留别名供既有调用方使用。
 REASON_INFRA_ERROR_RETRY = QA_INFRA_ERROR_RETRY_REASON
+# Platform policy block (prompt injection / command guard) is a deterministic
+# terminal distinct from QA fail: never dispatch coding remediation from it.
+REASON_POLICY_BLOCKED = "qa_policy_blocked"
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
 # 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
@@ -152,7 +156,7 @@ def _sha_aligned(a: str, b: str) -> bool:
     return same_commit(a, b)
 
 
-def _extract_sha_from_text(*texts) -> str:
+def extract_sha_from_text(*texts) -> str:
     for text in texts:
         if not text:
             continue
@@ -247,10 +251,10 @@ def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
             if val:
                 return val
         ctx = str(payload.get("context") or "")
-        sha = _extract_sha_from_text(ctx)
+        sha = extract_sha_from_text(ctx)
         if sha:
             return sha
-    return _extract_sha_from_text(result, summary)
+    return extract_sha_from_text(result, summary)
 
 
 # Issue #5202：轮次维度与幂等键解析（QA 派发门禁 / 结论读路径共用）。
@@ -672,6 +676,14 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                      f"(repo={repo_key} pr=#{_pr}); block coding remediation, retry qa")
             out["action"] = "block"
             out["reason"] = REASON_INFRA_ERROR_RETRY
+            return out
+        if verdict == QA_VERDICT_POLICY_BLOCKED:
+            log.info(f"qa verdict guard: policy_blocked seq={out['verdict_seq']} "
+                     f"issue=#{out['verdict_issue_number'] or '-'} "
+                     f"(repo={repo_key} pr=#{_pr}); not a review finding, "
+                     f"block coding remediation")
+            out["action"] = "block"
+            out["reason"] = REASON_POLICY_BLOCKED
             return out
         if verdict not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
             if verdict == "unknown":

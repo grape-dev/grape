@@ -1,17 +1,21 @@
 # Deployment
 
-The go-live steps both paths share: start shape, database, configuration.
+Choose a startup mode, prepare the database and check the configuration before deployment.
 
 ## Start methods
 
 Decide how the service runs before going live: production uses **two processes** (main API 3000 + Webhook 8080); development uses a **single port with hot reload**.
 
-```bash
-python -m src.api.run          # Production: main API 3000 + Webhook 8080
-python -m src.api.run --dev    # Development: single port 3000, hot-reload
-```
+For a source deployment, run the launcher from the repository root. Install [Python, Node.js and npm](../SETUP.HUMAN.md) before the first launch. The launcher builds the frontend as needed. Use `python3` on macOS or Linux if required.
 
-Production deployment examples ship with the code under `deploy/`: nginx configs (`deploy/nginx-grape*.conf`), systemd units (`deploy/systemd/`), and the compose file (`deploy/docker-compose.yml`). The documentation map is `docs/DOCUMENTATION-GUIDE.md`; alert rules ship in `deploy/alerts.yml`.
+| Mode | Foreground command |
+| --- | --- |
+| Production | `python quickstart.py --native --production --foreground` |
+| Development | `python quickstart.py --native --foreground` |
+
+If a process manager invokes `python -m src.api.run` directly, install dependencies and build the frontend during deployment using the [manual setup steps](../SETUP.HUMAN.md).
+
+Production deployment examples ship with the code under `deploy/`: nginx configs (`deploy/nginx-grape*.conf`), systemd units (`deploy/systemd/`), and the compose file (`deploy/docker-compose.yml`). The documentation map is [docs/README.md](README.md); alert rules ship in `deploy/alerts.yml`.
 
 ## Database
 

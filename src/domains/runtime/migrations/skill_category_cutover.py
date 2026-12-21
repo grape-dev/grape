@@ -25,18 +25,24 @@ domains=("runtime",)：三库模式由 runtime 进程执行（进程库即 runti
 """
 from __future__ import annotations
 
-#: 官方技能 → 二级分类 slug 映射（76 条）。
-#: 口径：76 = 映射表基数；74 = 生产注册表内 official 基数。差值 2 条
-#: （cce-terrapilot / egress-test）为 QA B2 dev-only 补录、生产注册表未发布，
-#: 启动时仅聚合告警不阻断盖章（去留需产品决策，另单跟踪，不在此删条目）。
-#: 归属口径 = 用户逐条拍板的《官方技能分类清单》（2026-11-22）：组织仓库 AI 分析
-#: → 测试与质量；分布：工程29 / AI应用14 / 基础设施10 / 内容商品7 / grape平台6 /
-#: 运维观测4 / 个人生活3 / 安全1 / 测试质量2。
-#: 单一真源在本模块（tests/api/test_skill_category_cutover.py 直接 import 断言，
-#: 不再从 db_setup.py 正则提取）。
 OFFICIAL_SKILL_L2_MAP = [
     ("_template", "it-rd-ai-app"),
     ("ai-blog-generation", "ops-content-goods"),
+    ("article-coding", "ops-content-goods"),
+    ("article-issue", "ops-content-goods"),
+    ("article-qa", "ops-content-goods"),
+    ("article-sre", "ops-content-goods"),
+    ("article-vod", "ops-content-goods"),
+    ("grape-skill-coding", "it-rd-grape-platform"),
+    ("open-source-compliance-review", "it-rd-security-compliance"),
+    ("org-aggregate-cli", "it-rd-engineering"),
+    ("org-dispatch-cli", "it-rd-engineering"),
+    ("org-intake-cli", "it-rd-engineering"),
+    ("proj-coding", "it-rd-engineering"),
+    ("proj-issue", "it-rd-engineering"),
+    ("proj-qa", "it-rd-engineering"),
+    ("proj-sre", "it-rd-engineering"),
+    ("proj-vod", "it-rd-engineering"),
     ("auto-review-pr", "it-rd-engineering"),
     ("blog-issue", "ops-content-goods"),
     ("blog-manager", "ops-content-goods"),
@@ -115,16 +121,16 @@ OFFICIAL_SKILL_L2_MAP = [
 
 #: 挂靠分布钉子（用户拍板口径；tests 断言用，勿随手改）。
 EXPECTED_DISTRIBUTION = {
-    "it-rd-engineering": 29,
+    "it-rd-engineering": 37,
     "it-rd-ai-app": 14,
     # QA B2（PR #1955）：dev official 在库的 cce-terrapilot（CCE/Terraform 部署）
     # 与 egress-test（出站域名声明验证）补进名单后 infra 9→10、test-quality 1→2。
     "it-rd-infra": 10,
-    "ops-content-goods": 7,
-    "it-rd-grape-platform": 6,
+    "ops-content-goods": 12,
+    "it-rd-grape-platform": 7,
     "it-rd-ops-observability": 4,
     "other-personal-life": 3,
-    "it-rd-security-compliance": 1,
+    "it-rd-security-compliance": 2,
     "it-rd-test-quality": 2,
 }
 

@@ -30,13 +30,15 @@ from fastapi import APIRouter, HTTPException, Depends, Query, File, UploadFile, 
 from pydantic import BaseModel, Field
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
-                                has_capability, has_scope, is_worker_session)
+                                bound_repo_key, has_capability, has_scope,
+                                is_worker_session, session_can_write_repo)
 
 from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
                           require_no_session_token, require_org_member)
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.id_gen import uuid7_str
 from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
@@ -1550,6 +1552,20 @@ def _repo_keys_of(owner: str, repo: str) -> list[str]:
         return [f"{_p}:{strip_provider_prefix(owner)}/{repo}"]
     from src.kernel.repo_key import repo_key_candidates_ci
     return repo_key_candidates_ci(f"{owner}/{repo}")
+
+
+def _repo_scene_options(owner: str, repo: str, q: str = "") -> list[dict]:
+    """仓库关联场景的全量去重选项（issue 列表场景筛选取值域，Issue #6843）。
+
+    与 issue 行分页/筛选解耦：取值域按仓库键候选集一次性聚合，不能从当前页的 issue
+    行反推——反推时只有出现在本页的场景能进入下拉。读取失败返回空列表，不阻断列表。
+    """
+    try:
+        from src.domains.mgmt.public import scene_options_for_repos
+        return scene_options_for_repos(_repo_keys_of(owner, repo), q=q)
+    except DB_ERRORS as exc:
+        log.warning(f"issue scene options degraded {owner}/{repo}: {exc}")
+        return []
 
 
 def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None,
@@ -3505,8 +3521,13 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
         except Exception as _e:
             log.warning(f"admin-confirm: sync agent_tasks failed: {_e}")
         try:
+            # 终态⇔completed_at 非空不变量（Issue #1105）：admin 终审直接 SQL 收口
+            # 必须同写 completed_at，否则 completed 行缺完成时间、事件线程与对账扫描
+            # 无法判定真实收口时刻。已有非空值不覆盖（幂等）。
             c.execute(
-                "UPDATE events SET status='completed' "
+                "UPDATE events SET status='completed', "
+                "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
+                "THEN datetime('now') ELSE completed_at END "
                 "WHERE repo_key=? AND issue_id=? AND status='running'",
                 (repo_key, _issue_id))
         except Exception as _e:
@@ -3692,6 +3713,157 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
                             detail=out.get("error_detail") or {})
     log.info(f"Issue #{issue_id} resumed by user")
     return {"ok": True, "issue_id": issue_id, "status": "processing"}
+
+def _issue_transition_refusal(current_status: str, reason: str, next_action: str,
+                              message: str, suggestion: str,
+                              allowed=None) -> dict:
+    """构造迁移拒绝的 409 detail：``allowed_transitions`` 由迁移矩阵派生。
+
+    ``allowed`` 显式传入时覆盖矩阵结果（交付终态抑制：状态可迁但被主动抑制）。
+    """
+    from src.api.issues_center import issue_transition_targets
+    return {
+        "code": 409,
+        "ok": False,
+        "reason": reason,
+        "current_status": current_status,
+        "allowed_transitions": (list(issue_transition_targets(current_status))
+                                if allowed is None else list(allowed)),
+        "next_action": next_action,
+        "message": message,
+        "suggestion": suggestion,
+    }
+
+
+def _terminal_resume_hint(current_status: str, card_id: int) -> dict:
+    """终态（completed/cancelled）的 409 指引：落到 processing 的 reopen/resume。
+
+    reopen/resume 为 user_only 人工通道，均把终态拉回 processing；
+    ``allowed_transitions`` 在矩阵目标上并入 ``processing``，使 allowed 与
+    ``next_action`` 指向同一目标。命令需用户/维护者执行，会话 token 无权调用。
+    """
+    from src.api.issues_center import issue_transition_targets
+    allowed = list(issue_transition_targets(current_status))
+    if "processing" not in allowed:
+        allowed.append("processing")
+    if current_status == "completed":
+        next_action = (f"需用户/维护者执行：grape issues reopen --issue_id {card_id}"
+                       "（completed → processing，随后可再声明待澄清）")
+        suggestion = "completed 终态可经 reopen 退回处理中，会话 token 无权调用"
+    else:
+        next_action = (f"需用户/维护者执行：grape issues resume --issue_id {card_id}"
+                       "（cancelled → processing，随后可再声明待澄清）")
+        suggestion = "cancelled 终态可经 resume 恢复，会话 token 无权调用"
+    return {
+        "next_action": next_action,
+        "suggestion": suggestion,
+        "message": f"当前状态 {current_status} 为终态，不可直接回迁",
+        "allowed": allowed,
+    }
+
+
+def _raise_transition_reason_error(reason: str, action_label: str) -> None:
+    """参数/数据/内部异常 reason → 400/404/500；非这三类 reason 不抛，交由调用方走 409。"""
+    if reason == "missing_repo_or_issue":
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": reason,
+            "message": f"需求缺少仓库/编号，无法{action_label}"})
+    if reason == "issue_not_found":
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "reason": reason, "message": "需求不存在"})
+    if reason == "error":
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "reason": reason,
+            "message": f"{action_label}执行异常，未写入状态；请确认 Issue 当前状态后重试"})
+
+
+def _issue_transition_conflict(reason: str, current_status: str, card_id: int,
+                               fallback_next: str, fallback_message: str,
+                               fallback_suggestion: str) -> HTTPException:
+    """不可迁移 reason → 409：终态/交付终态抑制共用指引，其余用调用方兜底文案。"""
+    from src.domains.runtime.issues_center import TERMINAL_DELIVERY_SUPPRESS_REASON
+    allowed = None
+    if reason == "terminal_status":
+        hint = _terminal_resume_hint(current_status, card_id)
+        next_action, suggestion = hint["next_action"], hint["suggestion"]
+        message, allowed = hint["message"], hint["allowed"]
+    elif reason == TERMINAL_DELIVERY_SUPPRESS_REASON:
+        next_action = "无需回迁：交付已完成；如需继续处理，请在 Issue 页面重开后重新派发"
+        message = ("承载 PR 已合入且 Issue 已关闭（交付终态），状态回迁被抑制，"
+                   f"当前状态 {current_status or '未知'} 无需再激活")
+        suggestion = "交付已完成，无回迁动作；后续处理请重开 Issue 后重新派发"
+        allowed = []
+    else:
+        next_action, message, suggestion = fallback_next, fallback_message, fallback_suggestion
+    return HTTPException(status_code=409, detail=_issue_transition_refusal(
+        current_status, reason, next_action, message, suggestion, allowed=allowed))
+
+
+@router.post("/{issue_id}/reactivate", operation_id="issues_reactivate",
+             summary="Reactivate a waiting or failed issue (Agent)",
+             description="Issue #6905: worker session-only (tk_) Agent recovery for middle waiting states. Moves awaiting_input / pending_review / failed -> processing through the single transition implementation (stage falls back out of pending_review). Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed/cancelled are terminal and are refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/resume landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed/cancelled next_action names reopen/resume as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
+             responses={
+                 200: {"description": "ok:true; changed:true on a real transition to processing, or changed:false reason=already_active when already active/processing."},
+                 400: {"description": "missing repo scope/issue number, no transition attempted"},
+                 403: {"description": "not a worker session token (tk_), or repo scope mismatch"},
+                 404: {"description": "issue card does not exist"},
+                 409: {"description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed.",},
+                 500: {"description": "internal transition error; no state written, ok is never true"},
+             })
+async def reactivate_issue_endpoint(issue_id: int,
+                                    user: dict = Depends(get_current_user_or_api_key)):
+    """把中转/失败态回迁可处理态（Agent 显式回迁入口，Issue #6905）。
+
+    awaiting_input / pending_review / failed → processing；迁移复用
+    ``issues_center.reactivate_issue``（内部仍是 ``_resume_issue_rows`` 单源）。
+    终态 completed/cancelled 返回 409，不改状态、不写会话、不发卡。
+    """
+    from src.domains.runtime.issues_center import (
+        reactivate_issue, TERMINAL_DELIVERY_SUPPRESS_REASON)
+    from src.kernel.session_manager import db_lock as _dl
+
+    if not is_worker_session(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": "仅会话 token（tk_）可调用（Agent 回迁中转/失败态）"})
+    if not bound_repo_key(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "会话 token 缺少仓库作用域"})
+
+    with _dl:
+        c = _rt_db.cursor()
+        c.execute("SELECT id, repo_key, issue_number, status FROM issue WHERE id=?",
+                  (issue_id,))
+        row = c.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+    card_id, repo_key, issue_number, cur_status = row[0], row[1] or "", row[2] or 0, row[3] or ""
+    if not session_can_write_repo(user, repo_key):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
+
+    result = reactivate_issue(
+        repo_key, issue_number, operator_id=user.get("id") or 0,
+        operator=str(user.get("login") or user.get("name") or ""))
+    reason = result.get("reason") or ""
+    current_status = result.get("status") or cur_status
+    _raise_transition_reason_error(reason, "回迁")
+    if reason in ("terminal_status", "not_transitionable",
+                  TERMINAL_DELIVERY_SUPPRESS_REASON):
+        # 各不可回迁情形的兜底动作不同：终态（completed/cancelled）、交付终态抑制
+        # （PR merged + Issue closed）、来源态本就不支持。reactivate 即回迁通道，
+        # next_action 不得指向自身。
+        raise _issue_transition_conflict(
+            reason, current_status, card_id, "",
+            f"当前状态 {current_status or '未知'} 不在可回迁来源"
+            "（awaiting_input/pending_review/failed）内",
+            "该状态没有可用的回迁通道，请确认 Issue 当前状态后再处理")
+    log.info(f"Issue reactivate: {repo_key}/#{issue_number} issue={card_id} "
+             f"status={result.get('status')} changed={result.get('changed')} "
+             f"reason={reason or 'ok'} (agent={user.get('agent_type') or '-'})")
+    return {"ok": True, "issue_id": card_id,
+            "status": result.get("status") or cur_status,
+            "changed": bool(result.get("changed")),
+            "reason": reason}
 
 @router.post("/{issue_id}/reopen", operation_id="issues_reopen", summary="Reopen completed issue", description="Reverts a mistakenly completed requirement back to processing: clears completed_at/completed_reason and blanks stage so it stops reading as done. Does NOT auto redispatch (re-dispatch from the event page when you want the pipeline to continue). Owner-only, multi-row idempotent; the platform Issue itself is not reopened.")
 def reopen_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
@@ -4242,10 +4414,12 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
 
 @router.post("/{issue_id}/awaiting-input", operation_id="issues_awaiting-input",
              summary="Agent declares issue awaiting-input (待澄清)",
-             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed) which must be reactivated first; the failing branch echoes current_status and has no side effects (status unchanged, no conversation write, no card).",
+             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
              responses={
                  200: {"description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting."},
-                 409: {"description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; message asks to reactivate the task first; no side effects (status unchanged, no conversation write, no card).",
+                 400: {"description": "missing repo scope/issue number, no transition attempted"},
+                 404: {"description": "issue card or VCS issue does not exist"},
+                 409: {"description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
                        "content": {"application/json": {"schema": {
                            "type": "object",
                            "properties": {"detail": {
@@ -4256,8 +4430,12 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
                                    "reason": {"type": "string",
                                               "enum": ["terminal_status", "not_transitionable"]},
                                    "current_status": {"type": "string"},
+                                   "allowed_transitions": {"type": "array",
+                                                           "items": {"type": "string"}},
+                                   "next_action": {"type": "string"},
                                    "message": {"type": "string"},
                                    "suggestion": {"type": "string"}}}}}}}},
+                 500: {"description": "internal transition error; no state written, ok is never true"},
              })
 async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -4269,7 +4447,8 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
     - 不终态化、不钉住 task；任务随引擎流结束由 finalize_by_stream_end 照常收尾。
     - **不做**：不触发 ChatAgent / 不执行 opencode / 不注入用户个人 token（§十）。
     """
-    from src.api.issues_center import declare_issue_awaiting_input
+    from src.api.issues_center import (declare_issue_awaiting_input,
+                                       issue_transition_targets)
     from src.kernel.session_manager import db_lock as _dl
 
     questions = (body.questions or "").strip()
@@ -4339,18 +4518,22 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                                           issue_id=issue_card_id)
     reason = result.get("reason") or ""
     current_status = result.get("current_status") or (result.get("status") or cur_status)
+    _raise_transition_reason_error(reason, "声明待澄清")
     if reason in ("terminal_status", "not_transitionable"):
         # 不可迁移态：无副作用（状态不变、未写会话、未发卡片），显式 409 供调用方判别。
-        raise HTTPException(status_code=409, detail={
-            "code": 409,
-            "ok": False,
-            "reason": reason,
-            "current_status": current_status,
-            "message": (f"当前状态 {current_status or '未知'} 不可置 awaiting-input；"
-                        "需先重新激活任务后再声明待澄清"),
-            "suggestion": ("completed/cancelled 需重开单据；failed 等可先经 "
-                           "`grape issues status` 或流水线重派重新激活任务"),
-        })
+        # 可迁目标由迁移矩阵派生；next_action 指向该状态的唯一迁移通道。
+        if "processing" in issue_transition_targets(current_status):
+            _next = f"grape issues reactivate --issue_id {issue_card_id}"
+            _message = (f"当前状态 {current_status or '未知'} 不可置 awaiting-input；"
+                        "需先重新激活任务后再声明待澄清")
+            _suggestion = ("failed 等可先经 `grape issues reactivate` 或流水线重派"
+                           "重新激活任务")
+        else:
+            _next = ""
+            _message = f"当前状态 {current_status or '未知'} 不可置 awaiting-input"
+            _suggestion = "该状态没有可用的迁移通道，请确认 Issue 当前状态后再处理"
+        raise _issue_transition_conflict(
+            reason, current_status, issue_card_id, _next, _message, _suggestion)
     log.info(f"Issue awaiting-input: {repo_key}/#{issue_number} -> {result.get('status') or 'awaiting_input'} "
              f"issue={issue_card_id} changed={result.get('changed')} reason={reason or 'ok'} "
              f"(agent={session_agent}, questions={questions[:60]})")
@@ -5331,18 +5514,17 @@ def _count_issues(where: str, params: list, label: str = "issues") -> int | None
     `issue` 归 runtime 域（`configs/table_ownership.json`），而本路由由 mgmt 进程服务：
     直连进程库（`session_manager.db`）在三库拓扑下会打到 mgmt 库的同名视图（生产恒 1146），
     异常再被吞成 0 → 分页 `total` / `has_more` 双双失真（1,693 条/小时 WARNING）。
-    取连接一律走 `_rt_db`（与 `_query_tasks`、`list_repo_issues` 同口径，三种拓扑都正确），
-    issue 表的任何 COUNT 都必须经过本函数，不再出现第三处裸 SQL。
+    取连接一律走 `runtime_read(_rt_db)`（与 `_query_tasks`、`list_repo_issues` 同口径，
+    三种拓扑都正确），issue 表的任何 COUNT 都必须经过本函数，不再出现第三处裸 SQL。
 
     COUNT 失败返回 None（不抛、不回 0）：调用方按 `issues_list` 既有降级口径返回
     `total=None`，`has_more` 交给「本页是否满页」推断；WARNING 文案保留 `label` 前缀，
     线上监控口径（`issues mine: count failed`）不受影响。
     """
-    from src.kernel.session_manager import db_lock
     try:
-        with db_lock:
-            c = _rt_db.cursor()
-            c.execute(f"SELECT COUNT(*) FROM issue WHERE {where}", params)
+        sql = f"SELECT COUNT(*) FROM issue WHERE {where}"
+        with runtime_read(_rt_db) as c:
+            c.execute(sql, params)
             return c.fetchone()[0]
     except Exception as e:
         log.warning(f"{label}: count failed: {e} [{_count_failure_context()}]")
@@ -5376,9 +5558,9 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     """
     from src.api.issues_center import (_query_tasks, _build_assignee_filter, _build_creator_filter,
                                        resolve_issues_page_params, _get_gitcode_user_by_user_id)
-    from src.domains.mgmt.public import is_org_personal
+    from src.domains.mgmt.public import is_org_personal_read
     _org_id = user.get("org_id", 0)
-    _is_personal = is_org_personal(_org_id) if _org_id else True
+    _is_personal = is_org_personal_read(_org_id) if _org_id else True
     _filter_org_id = 0 if _is_personal else _org_id
     clauses = []
     params = []
@@ -5394,7 +5576,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
             params.extend(_rk_list)
     # Issue #827: 绑定集合兜底——user_id 直接命中 OR created_by/assignee 命中当前用户平台用户名
     # （按 user_id 身份域反查登录名；查不到时退回原单一 user_id 口径，不放大可见范围）
-    _login = _get_gitcode_user_by_user_id(user["id"])
+    _login = _get_gitcode_user_by_user_id(user["id"], read_only=True)
     if _login:
         clauses.append("(user_id=? OR created_by=? OR assignee=?)")
         params.extend([user["id"], _login, _login])
@@ -5502,8 +5684,9 @@ def _merge_sort_items(items: list[dict], mode: str, sort_order: str) -> None:
     if mode != "time":
         items.sort(key=lambda it: _STATUS_PRIORITY.get(it.get("status") or "", 4))
 
-def _filter_pr_items(pr_items: list[dict], q: str, statuses_set: set) -> list[dict]:
-    """Issue #926：PR 伪卡片与 issue 行同口径的服务端过滤（q / statuses）。"""
+def _filter_pr_items(pr_items: list[dict], q: str, statuses_set: set,
+                     scene_id: str = "") -> list[dict]:
+    """Issue #926：PR 伪卡片与 issue 行同口径的服务端过滤（q / statuses / scene_id）。"""
     out = pr_items
     if statuses_set:
         out = [it for it in out if (it.get("status") or "pending") in statuses_set]
@@ -5512,6 +5695,9 @@ def _filter_pr_items(pr_items: list[dict], q: str, statuses_set: set) -> list[di
         out = [it for it in out
                if _needle in str(it.get("title") or "").lower()
                or _needle in str(it.get("issue_number") or "")]
+    if scene_id:
+        _scene = scene_id.strip()
+        out = [it for it in out if str(it.get("scene_id") or "").strip() == _scene]
     return out
 
 # 分块上限 500：主键 IN 回读的批大小（来源 docs/issue-4022/plan.md:34「主键 IN、2 列、
@@ -5857,7 +6043,8 @@ def list_repo_issues(owner: str, repo: str,
     # failed 的 PR 卡，total 随之虚高；单值/多值同口径后返回集合才与 statuses 一致。
     # statuses 优先于 status（与 issue 行 where 子句的互斥判定保持同一优先级）。
     _pr_status_filter = statuses_set or ({status} if status else set())
-    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True), q, _pr_status_filter)
+    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True),
+                                q, _pr_status_filter, scene_id)
     for _pit in pr_items:
         _pit.setdefault("attachments", [])
         # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
@@ -5994,14 +6181,40 @@ def list_repo_issues(owner: str, repo: str,
         it.setdefault("synthetic_kind", "")
 
     # Issue #542：分页模式返回服务端分页元数据；非分页模式 total 维持 len(issues)（兼容旧语义）
+    # Issue #6843：场景筛选选项与列表分页/筛选无关，恒返回仓库关联场景的全量去重集，
+    # 否则调用方只能从本页 issue 行反推出被截断的下拉取值域。
+    _scene_options = _repo_scene_options(owner, repo)
     if _total is not None:
         return {"issues": issues, "total": _total, "page": page, "per_page": per_page,
-                "has_more": (page - 1) * per_page + (_page_row_count or 0) < _total}
+                "has_more": (page - 1) * per_page + (_page_row_count or 0) < _total,
+                "scene_options": _scene_options}
     if per_page > 0:
         # q 模式（不精确 total）：满页即认为还有下一页，最多多探一次空页
         return {"issues": issues, "total": None, "page": page, "per_page": per_page,
-                "has_more": (_page_row_count or 0) >= per_page}
-    return {"issues": issues, "total": len(issues)}
+                "has_more": (_page_row_count or 0) >= per_page,
+                "scene_options": _scene_options}
+    return {"issues": issues, "total": len(issues), "scene_options": _scene_options}
+
+
+@router.get("/{owner}/{repo}/scene-options", operation_id="issues_scene_options",
+            summary="Repo scene filter options (full, deduped)",
+            description="Full, deduplicated scene options for the issue-list scene filter (Issue #6843). "
+                        "The value domain is aggregated from the repo's scene copies across its repo-key candidates "
+                        "(cross-provider aliases), deduplicated by scene id, and never paginated or truncated — deriving "
+                        "options from a paged issue window would hide every scene whose issues fall outside the current page. "
+                        "Optional `q` filters by display name / name / description (case-insensitive substring). "
+                        "Returns {scene_options:[{id,name,scene_name}], total}.")
+def list_repo_scene_options(owner: str, repo: str,
+                            q: str = Query("", max_length=100),
+                            user: dict = Depends(require_org_member)):
+    """issue 列表场景筛选的全量去重选项（与列表分页/筛选解耦）。
+
+    取值域 = 仓库键候选集（跨 provider/别名副本）下的全部已应用场景，按 scene_id 去重。
+    读取失败降级为空列表而非 5xx：筛选下拉缺项不应让整个列表页打不开。
+    """
+    options = _repo_scene_options(owner, repo, q=q)
+    return {"scene_options": options, "total": len(options)}
+
 
 def _parse_bool_field(value, field_name: str, default: bool = False) -> bool:
     """显式布尔解析（不把字符串 "false" 强转成 True）。

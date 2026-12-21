@@ -1376,6 +1376,16 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
                            project_files: list[str] | None = None,
                            knowledge_files: list[str] | None = None,
                            host_os: str = "") -> str:
+    from src.kernel.prompt_untrusted import (
+        DEFAULT_HISTORY_ITEM_MAX_CHARS,
+        DEFAULT_INLINE_FIELD_MAX_CHARS,
+        sanitize_untrusted_inline,
+        sanitize_untrusted_issue_text,
+        sanitize_untrusted_media_analysis,
+    )
+    a2a_context = sanitize_untrusted_media_analysis(str(a2a_context or ""))
+    carried_context = sanitize_untrusted_media_analysis(str(carried_context or ""))
+    original_prompt = sanitize_untrusted_media_analysis(str(original_prompt or ""))
     _win = normalize_host_os(host_os) == "windows"
     _env_file = ".grape-takeover-env.ps1" if _win else ".grape-takeover-env.sh"
     _env_load = script_invocation(host_os, "env")
@@ -1420,7 +1430,8 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
          f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 而目录里没有时，"
          "用 `grape skills detail` 取回。"),
     ]
-    _pf = [x for x in (project_files or []) if x]
+    _pf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
+           for x in (project_files or []) if x]
     if _pf:
         lines.append(
             "4) 项目图谱已放在工作目录根部（由平台 codegraph 生成，**开工前先读前两个**）："
@@ -1432,7 +1443,8 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         )
     lines.append("")
 
-    _kf = [x for x in (knowledge_files or []) if x]
+    _kf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
+           for x in (knowledge_files or []) if x]
     if _kf:
         lines += ["## 项目知识（已沉淀）", "以下文件已放在工作目录，按需阅读：", ""]
         lines += [f"- `{rel}`" for rel in _kf[:20]]
@@ -1463,8 +1475,10 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
             t = (m.get("type") or "").strip()
             who = "用户" if (m.get("actor") or "") not in ("", "agent") else ""
             tool = (m.get("tool") or "").strip()
-            content = str(m.get("content") or "")[:500]
-            output = str(m.get("output") or "")[:500]
+            content = sanitize_untrusted_issue_text(
+                str(m.get("content") or ""), DEFAULT_HISTORY_ITEM_MAX_CHARS)
+            output = sanitize_untrusted_issue_text(
+                str(m.get("output") or ""), DEFAULT_HISTORY_ITEM_MAX_CHARS)
             prefix = f"[{who}] " if who else ""
             if t == "step_start":
                 rendered.append(f"\n--- {content} ---")
@@ -1530,6 +1544,23 @@ def _derive_task_cwd(repo_key: str, agent_type: str, task: dict) -> str:
     except Exception as e:
         log.warning(f"takeover: derive cwd failed: {e}")
         return ""
+
+
+def _sanitize_env_repo_full_name(env: dict, repo_key: str) -> str:
+    """拒绝注入 env 里的非法 ``REPO_FULL_NAME``（Issue #7350），返回写入后的值。
+
+    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时落空串（拒绝
+    注入），不再保留原非法值。空/伪仓库原样返回，不计入指标。
+    """
+    if not isinstance(env, dict):
+        return ""
+    current = str(env.get("REPO_FULL_NAME") or "").strip()
+    if not current:
+        return current
+    from src.kernel.repo_key import sanitize_injected_repo_full_name
+    env["REPO_FULL_NAME"] = sanitize_injected_repo_full_name(
+        current, repo_key, source="takeover")
+    return env["REPO_FULL_NAME"]
 
 
 def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: int,
@@ -1610,6 +1641,9 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     # gitlab:grp/sub/proj 会切成 owner=grp、name=sub/proj，gitcode:owner/ 会得到空
     # REPO_NAME（正是 #4087 的 404/405 根因）。env 内已有值（入队快照）时不覆盖。
     from src.kernel.repo_key import derive_repo_identity, from_repo_key
+    # Issue #7350：快照里的 REPO_FULL_NAME 可能是账号名/纯属主名（旧任务的非法注入），
+    # 注入前拒绝该值并登记指标：由 repo_key 派生合法全名，派不出时落空串。
+    _sanitize_env_repo_full_name(env, repo_key)
     _tko_full, _tko_owner, _tko_name = derive_repo_identity(from_repo_key(repo_key), repo_key)
     env.update({
         "GRAPE_SERVER_URL": base,

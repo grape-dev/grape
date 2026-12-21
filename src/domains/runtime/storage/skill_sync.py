@@ -256,6 +256,10 @@ def _sync_skills_to_db(data: dict) -> int:
         # 构建 slug → category_id 缓存（skill_category 归 mgmt：取映射走 owner 域 public，
         # 本域只留 skill 表的 SQL。原语句 `WHERE is_active=1` 的口径由原语保留）。
         # 字典不可用/为空 → 每轮 1 条 ERROR + 启动降级打点（Issue #3798，不再静默）
+        from src.domains.runtime.migrations.skill_category_cutover import OFFICIAL_SKILL_L2_MAP
+        from src.kernel.category import lookup_slug
+
+        official_categories = dict(OFFICIAL_SKILL_L2_MAP)
         cat_map = _load_skill_category_map()
         dict_map = {}
         try:
@@ -273,12 +277,16 @@ def _sync_skills_to_db(data: dict) -> int:
                 skill_path_val = info.get("path", skill_name)
                 sub_scene = info.get("sub_scene", "")
                 category_id = cat_map.get(sub_scene, 0)
-                if sub_scene and category_id == 0:
+                new_l1, new_l2 = _resolve_skill_category(info, dict_map)
+                if not new_l1 and skill_name in official_categories:
+                    new_l1, new_l2 = lookup_slug(dict_map, official_categories[skill_name])
+                if new_l2:
+                    category_id = 0
+                elif sub_scene and category_id == 0:
                     # Issue #3798：逐技能明细降 DEBUG 并进轮级 sink（轮末 1 条聚合 WARNING）
                     _record_unresolved(miss_sink, sub_scene, skill_name)
                     logger.debug(f"skill sync: skill '{skill_name}' sub_scene='{sub_scene}' "
                                  "unresolved in skill_category (aggregated per round)")
-                new_l1, new_l2 = _resolve_skill_category(info, dict_map)
                 raw_tags = info.get("tags")
                 if isinstance(raw_tags, str):
                     raw_tags = [t for t in raw_tags.replace("，", ",").split(",") if t.strip()]

@@ -41,6 +41,7 @@ EVENT_TYPES = frozenset({
     "admin_user_created",          # admin 手动创建用户
     "admin_user_edited",           # admin 编辑用户信息
     "admin_password_reset",        # admin 重置用户密码
+    "admin_password_reset_reauth_failed",  # reset-password 管理员密码二次确认拒绝（缺失/错误/限流；detail 只记 reason，不落密码）
     "admin_whitelist_added",       # admin 添加登录白名单
     "admin_whitelist_deleted",     # admin 删除登录白名单
     "admin_whitelist_toggled",     # admin 切换白名单开关
@@ -50,6 +51,7 @@ EVENT_TYPES = frozenset({
     "admin_signup_whitelist_deleted", # admin 删除注册白名单
     "admin_allow_signup_toggled",     # admin 切换开放注册开关
     "admin_password_changed",        # admin 修改自己的密码
+    "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
     "admin_config_saved",            # admin 保存平台凭据配置
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
@@ -70,6 +72,7 @@ EVENT_TYPES = frozenset({
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
+    "dead_table_retirement",        # 死表退役 DROP（detail: dry_run/tables/dropped/backups/result，不落凭据值）
     # Issue #6562：会话令牌生命周期（issue/extend/revoke/leak/rotate）——明细只含
     # session_key / sha 前缀 / actor / 说明，明文令牌写出前已脱敏。未登记的类型会被
     # log_audit 直接 return（见上方 warning 分支），审计会静默为零，故必须在此枚举。
@@ -92,6 +95,7 @@ EVENT_TYPES = frozenset({
     "sandbox_slot_leaked",            # 回收后杀箱失败，槽位仍泄漏（行置 kill_failed，下轮重试）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
+    "runtime_credential_max_concurrent_set",  # 凭据并发上限修改留痕（MR !4348 C3）
     "runtime_credential_repos_updated",  # 凭据绑定仓库集合全量替换（Issue #5237 C3：直接改变授权/派发边界，必须可归因；detail 只记 cred_id/旧新集合/operator，不落密钥）
     "runtime_credential_scope_changed",  # 凭据 scope 切换（Issue #5237 C3：切 scope 全量重写绑定集合，同样改变授权/派发边界；detail 只记 cred_id/scope/旧新集合/operator，不落密钥）
     "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
@@ -202,6 +206,7 @@ EVENT_TYPES = frozenset({
     "beta_apply_verify_accepted",       # 提交端凭据验签通过（Issue #6300；detail 含 provider/脱敏 login）
     "beta_apply_verify_rejected",        # 提交端凭据验签拒绝（Issue #6300；detail 含 reason/provider/脱敏 login）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
+    "issue_reactivated",                 # 中转/失败态回迁可处理态（Issue #6905：awaiting_input/pending_review/failed → processing，detail 含 from/to）
     "issue_comment_attachment_transfer",  # 评论附件转存结果留痕（Issue #5316 / 架构闸 C3：detail 含 repo_key/issue_number/ok/failed 列表（comment_id/file_key/filename/reason），不含 token/下载内容）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）
     "rebind",                       # 第三方重新绑定（grape_auth.py）
@@ -564,3 +569,28 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
         "limit": limit,
         "offset": offset,
     }
+
+
+# C3 复审整改：安全密钥轮换/密钥环写入/退役明文清理的审计事件注册（追加在文件末尾，
+# 避免改动上方行号导致既有审计行漂移；detail 只记 operation/domain/trigger/outcome/counts）。
+EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
+    "security_key_rotation",
+    "security_key_rotation_error",
+    "security_keyring_import",
+    "security_plaintext_scrub",
+    # Issue #6859：逐 PR 审查锚点 PUT 写入留痕（未登记的类型会被 log_audit 丢弃）。
+    "pr_review_anchor_set",
+    "grape_context_target_update",
+    "grape_context_unit_refresh",
+    "grape_context_due_scan",
+    "grape_context_consolidate",
+    "grape_context_governance_inspect",
+    "grape_context_evolution_decide",
+})
+
+# kernel 安全轮换/密钥环写入通过审计桥写审计；mgmt 进程加载本模块即注册。
+try:
+    from src.kernel.security_audit import register_writer as _register_security_audit_writer
+    _register_security_audit_writer(log_audit)
+except Exception:  # pragma: no cover - 审计桥异常不影响审计模块导入
+    pass

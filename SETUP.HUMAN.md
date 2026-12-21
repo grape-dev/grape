@@ -1,43 +1,44 @@
 # Human Installation Guide
 
-This file covers the **manual step-by-step install**: concrete steps for each environment (Windows / macOS / Linux / Docker), mirroring what the install script does.
-
-**Install and start with one command:**
-
-**GitHub**
-
-```bash
-git clone https://github.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-**GitCode**
-
-```bash
-git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
-```
-
-> The manual steps below use the GitHub URL; for the GitCode mirror just swap `https://github.com/grape-dev/grape.git` for `https://gitcode.com/grape-dev/grape.git`.
-
 ## Prerequisites
 
 | Component | Requirement | Notes |
 | --- | --- | --- |
 | **Python** | >= 3.10 (required) | Main service and devbox sandbox both require Python 3.10+ (new-style type annotations/syntax); startup exits with an explicit message below 3.10 |
-| **Node.js** | >= 18 (Agent CLI and frontend build) | `npm install -g opencode`; also used to build the web UI |
+| **Node.js + npm** | `^20.19.0` / `>=22.12.0` | Required to build the frontend from source |
 | **Git** | any recent version | |
 
-## Windows (PowerShell)
+## Local quick start
+
+Clone from [GitHub](https://github.com/grape-dev/grape.git) or [GitCode](https://gitcode.com/grape-dev/grape.git) and open the project root. Skip cloning if you already have the source.
+
+```sh
+git clone https://github.com/grape-dev/grape.git
+cd grape
+```
+
+- **Windows** — Double-click `start.bat` or run `python quickstart.py --foreground` in PowerShell.
+- **macOS / Linux** — Run `python3 quickstart.py --foreground`.
+
+The launcher creates `.venv`, installs dependencies, builds the frontend as needed and runs preflight checks. Open the [sign-in page](http://localhost:3000) once the server is ready. Press `Ctrl+C` to stop it. Omit `--foreground` to run in the background with logs in `logs/start.log`. Add `--mirror` to use the Aliyun PyPI mirror.
+
+To adjust how long the launcher waits, set these environment variables before running it. Values must be positive, finite numbers of seconds.
+
+| Environment variable | Default | How the launcher uses it |
+| --- | --- | --- |
+| `GRAPE_QUICKSTART_POLL_INTERVAL` | 1 | Delay between retries, matching the [local multi-process launcher](scripts/dev_four_process.sh). |
+| `GRAPE_QUICKSTART_PROBE_TIMEOUT` | 5 | Timeout per health check, matching the [Compose management service](compose.yaml). Each probe is limited to the time left for startup. |
+| `GRAPE_QUICKSTART_STOP_TIMEOUT` | 45 | Time to wait for a native process to stop after startup times out, matching the [main systemd service](deploy/systemd/grape-server.service). With draining enabled, production defaults allow 5 seconds to drain, then up to 20 seconds each for the main and webhook processes in sequence. |
+
+If you change production shutdown settings, allow at least `GRAPE_DRAIN_SECONDS + 2 × GRAPE_STOP_TIMEOUT`. On Windows, the launcher stops the process tree immediately with `taskkill /T /F`.
+
+The manual steps below are for users who manage their own environment. If you used the launcher, continue to [platform configuration](docs/CONFIGURATION.md).
+
+## Manual installation on Windows (PowerShell)
 
 ```powershell
 git clone https://github.com/grape-dev/grape.git
 cd grape
-
-# One-click setup: venv + deps + .env + preflight check + start
-.\start.ps1                    # Local dev (minimal deps, SQLite)
-.\start.ps1 -Full              # Full deps (OBS/MySQL/Feishu)
-.\start.ps1 -SkipDoctor        # Skip preflight, just start
-
-# or manually:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
@@ -50,14 +51,10 @@ npm ci
 npm run build
 cd ..\..\..\..
 
-python -m src.api.run --dev    # Dev mode, opens http://localhost:3000
+python -m src.api.run --dev    # Dev mode, visit http://localhost:3000
 ```
 
 > Without the frontend build, `/static-vue` is not mounted and the page renders unstyled because CSS/JS requests fall back to HTML.
-
-**Windows notes**
-
-- If execution policy blocks the script, run first: `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
 
 **`git clone` fails with `not found`, URL shows a proxy domain like `gh-proxy`**
 
@@ -75,9 +72,7 @@ git config --global --unset-all "url.https://gh-proxy.com/https://github.ab.com/
 
 If the rule lives in `--system`, use `--system` instead (elevated PowerShell); if it lives in a repo's `.git/config`, run `git config --unset-all` inside that repo without a scope.
 
-## macOS / Linux
-
-**Or manually** (same steps as the script):
+## Manual installation on macOS / Linux
 
 ```bash
 git clone https://github.com/grape-dev/grape.git && cd grape

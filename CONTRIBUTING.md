@@ -1,367 +1,362 @@
-# Grape 开源贡献指南（CONTRIBUTING）
+# Contributing to Grape
 
-> Grape —— AI Native DevOps，把任意 Git 项目变成「AI 驱动、人把关」的自主开发工作流。
-> 本文件定义协作、分支、发布与质量标准。**先读再提交，5 分钟即可上手。**
+> Grape — AI Native DevOps: turn any Git project into an AI-driven development workflow where people set requirements and review, while agents handle delivery.
+> This guide covers collaboration, branching, releases, and quality standards. **Read it before your first PR — it takes about five minutes.**
 
-快速导航
+**English** | [中文](CONTRIBUTING.zh.md)
 
-| 你想做什么 | 看这里 |
-|------------|--------|
-| 第一个贡献（新手） | [新手路线](#16-新手路线good-first-issue) |
-| 提 Bug / 建议 | [Issue 规范](#3-issue--讨论先行) |
-| 开始写代码 | [分支模型](#2-分支模型) → [贡献流程](#4-贡献流程从-issue-到合入) |
-| 提交信息怎么写 | [提交信息规范](#5-提交信息规范) |
-| 测试怎么跑 | [质量要求](#7-代码质量要求) |
-| 每天几点发版 | [每日构建与发版节奏](#9-每日构建与发版节奏) |
-| 严重缺陷 | [严重缺陷通道](#10-严重缺陷通道) |
-| 不写代码 | [不写代码也能贡献](#174-不写代码也能贡献) |
+**Quick navigation**
+
+| What you want to do | Where to look |
+|---------------------|---------------|
+| Make your first contribution (newcomer) | [Newcomer path](#16-newcomer-path-good-first-issue) |
+| Report a bug or propose an idea | [Issues](#3-issues-discuss-first) |
+| Start coding | [Branch model](#2-branch-model) → [Contribution workflow](#4-contribution-workflow-from-issue-to-merge) |
+| Write a commit message | [Commit message conventions](#5-commit-message-conventions) |
+| Run the tests | [Code quality requirements](#7-code-quality-requirements) |
+| Release schedule | [Daily builds and release cadence](#9-daily-builds-and-release-cadence) |
+| Critical defects | [Critical defect hotfix channel](#10-critical-defect-hotfix-channel) |
+| Contribute without code | [Contributing without code](#174-contributing-without-code) |
 
 ---
 
-## 1. 工作流总览
+## 1. Workflow at a Glance
 
 ```
-外部 PR ──────────────▶ dev（开发主干，人和 Agent 都往这里提）
-                        │
-                        │ 每天 15:00 强刷
-                        ▼
-                    daily（日版本，固定分支名 + tag 区分版本）
-                        │                    │
-       每天 15:00 部署测试环境        每天 19:00 部署生产环境
-                        │
-                        │ 每天 15:00 强推（grape_bot）
-                        ▼
-                    main（稳定分支，对外唯一版本，不接受 PR）
-                        │
-                        │ 每天 15:00 同步 / 周二 09:00 拉周版本
-                        ▼
-              GitHub：main + dev（只保留这两条）
+External PRs ──────────▶ dev   development trunk; humans and agents open PRs here
+                          │
+                          │ force-pushed daily at 15:00
+                          ▼
+                        daily   daily build; fixed branch name, versions tracked by tag
+                          │                     │
+         15:00 deployed to test env     19:00 deployed to production
+                          │
+                          │ force-pushed daily at 15:00 by grape_bot
+                          ▼
+                         main   stable branch; sole public release, no PRs accepted
+                          │
+                          │ synced daily at 15:00; weekly release cut Tuesdays 09:00
+                          ▼
+                GitHub: main + dev (these two branches only)
 ```
 
-- **`dev` 是人机共同开发的主干**，也是唯一随时接受 PR 的分支。
-- **`daily` 是日构建分支**：分支名固定，靠 **tag** 区分不同天的版本，回退时切 tag 即可。
-- **`main` 是稳定分支**：只由 `grape_bot` 从 `daily` 强推合入，**不对外接受 PR**，供外部开发者取用最新可用版本。
-- GitHub 侧只同步 `main` 与 `dev`；`dev` 在 GitHub 保留接受合入的能力。
+- **`dev` is the shared development trunk** for humans and agents, and the only branch that accepts pull requests at any time.
+- **`daily` is the daily build branch**: the branch name is fixed and each day's version is distinguished by a **tag**, so rolling back means checking out that tag.
+- **`main` is the stable branch**: only `grape_bot` force-pushes to it from `daily`, and it does not accept pull requests. It gives external developers the latest verified release.
+- On GitHub, only `main` and `dev` are mirrored; `dev` stays open to merges on GitHub.
 
-## 2. 分支模型
+## 2. Branch Model
 
-### 2.1 分支一览（常驻分支）
+### 2.1 Permanent Branches
 
-| 分支 | 定位 | 生命周期 | 谁能改动 | 是否接受 PR |
-|------|------|----------|----------|-------------|
-| `main` | 稳定分支：对外发布版本，与「前一天验证过的最新 `daily`」一致 | 永久 | `grape_bot` 强推 | ❌ 不接受 PR |
-| `dev` | 开发主干：人和 Agent 的日常开发分支 | 永久 | 维护者 + 贡献者 + Agent | ✅ 随时接受 PR |
-| `daily` | 日版本构建分支：对应测试环境与生产环境 | 永久（名字固定） | 维护者 / `grape_bot` 强刷 | ⚠️ 原则上不收 PR，仅严重缺陷例外 |
-| `grape_weekly-xx` | 周版本快照（GitHub `main` 上拉出的发布基线） | 每周 | 维护者 | ❌ 只读快照 |
+| Branch | Role | Lifetime | Who can change it | Accepts PRs |
+|--------|------|----------|-------------------|-------------|
+| `main` | Stable branch: the public release, matching the latest `daily` verified the previous day | Permanent | Force-pushed by `grape_bot` | ❌ No |
+| `dev` | Development trunk: day-to-day work by humans and agents | Permanent | Maintainers, contributors, and agents | ✅ Always |
+| `daily` | Daily build branch backing the test and production environments | Permanent (fixed name) | Maintainers; force-pushed by `grape_bot` | ⚠️ No, except critical hotfixes |
+| `grape_weekly-xx` | Weekly release snapshot (release baseline cut from GitHub `main`) | Weekly | Maintainers | ❌ Read-only snapshot |
 
-### 2.2 临时工作分支（不是常驻分支）
+### 2.2 Temporary Working Branches
 
-`feat/xxx`、`fix/xxx` 这类分支**不是仓库的长期结构**，只存在于一次改动的生命周期内：从 `dev` 拉出 → 改完提 MR → 合入后立即删除。所以它们不出现在「常驻分支」的管理范围内，但**每个改动都必须经由它们提 MR**——`dev` / `daily` / `main` 都不允许直接 push。
+Branches such as `feat/xxx` and `fix/xxx` are **not part of the repository's permanent structure**. They live only for the lifetime of one change: branch from `dev`, open a PR, and delete the branch after merge. They therefore do not appear under permanent branch management, but **every change still has to go through one of them** — direct pushes to `dev`, `daily`, and `main` are not allowed.
 
-| 前缀 | 用途 | 从哪拉 | MR 目标 |
-|------|------|--------|---------|
-| `feat/` | 新功能 | `dev` | `dev` |
-| `fix/` | 一般缺陷修复（不影响正常使用） | `dev` | `dev` |
-| `docs/` | 文档、示例 | `dev` | `dev` |
-| `refactor/` | 不改变行为的重构 | `dev` | `dev` |
-| `chore/` | 构建、依赖、工具链 | `dev` | `dev` |
-| `hotfix/` | **严重缺陷**（影响开发者正常使用、线上不可用、数据损坏风险） | **`daily`** | **`daily`**，并回提 PR 到 `dev` |
+| Prefix | Purpose | Branch from | PR target |
+|--------|---------|-------------|-----------|
+| `feat/` | New features | `dev` | `dev` |
+| `fix/` | General bug fixes (do not affect normal use) | `dev` | `dev` |
+| `docs/` | Documentation and examples | `dev` | `dev` |
+| `refactor/` | Behavior-preserving refactoring | `dev` | `dev` |
+| `chore/` | Build, dependencies, and tooling | `dev` | `dev` |
+| `hotfix/` | **Critical defects** (blocks development, causes a production outage, or risks data corruption) | **`daily`** | **`daily`**, plus a PR back to `dev` |
 
-- **命名**：`<前缀>/<issue 号>-<简短描述>`，小写 kebab-case，例：`feat/issue-37-repo-template`。
-- **唯一例外是 `hotfix/`**：它是唯一直挂 `daily` 的临时分支；合入 `daily` 后**必须**把同一份改动回提 PR 到 `dev`，否则次日 `dev → daily` 的强刷会把修复覆盖掉。
-- 合入后请删除远端分支，避免分支列表膨胀；历史通过 MR 与 tag 追溯即可。
+- **Naming**: `<prefix>/<issue-number>-<short-description>` in lowercase kebab-case, for example `feat/issue-37-repo-template`.
+- **`hotfix/` is the only exception**: it is the only temporary branch based directly on `daily`. After merging into `daily`, you **must** open a PR with the same change to `dev`; otherwise the next day's `dev → daily` force-push will overwrite the fix.
+- Delete the remote branch after merge to keep the branch list clean; history stays traceable through PRs and tags.
 
-### 2.3 核心规则
+### 2.3 Core Rules
 
-- **`main` 不接受 PR**：所有变更经 `daily` 汇入 `main`，由 `grape_bot` 每天定时强推，保证外部开发者拿到的永远是「前一天验证过的版本」。
-- **`dev` 是唯一 PR 入口**：一般特性、文档、重构、常规缺陷修复，一律从 `dev` 拉分支、MR 回 `dev`。
-- **`daily` 名字固定，版本靠 tag 区分**：例如 `daily-2026-12-01`、`daily-2026-12-02`；需要回退时直接按 tag 检出，不要依赖分支名区分版本。
-- **一般 bug 修在 `dev`**：走常规 MR，随当天的 `daily` 构建进入测试与生产。
-- **严重 bug 修在 `daily`**：影响开发者正常使用的缺陷，直接从 `daily` 拉 `hotfix/xxx` 修复并合入 `daily`，**同时向 `dev` 提交 PR 同步同一修复**，避免下次 `dev → daily` 刷新时把修复覆盖掉。
-- 分支名用 `前缀/简短描述`（小写 kebab-case），例：`feat/issue-37-repo-template`。
+- **`main` does not accept PRs**: all changes reach `main` through `daily`, which `grape_bot` force-pushes on schedule so external developers always get the previous day's verified version.
+- **`dev` is the only PR entry point**: features, documentation, refactoring, and routine bug fixes all branch from `dev` and open a PR back to `dev`.
+- **`daily` has a fixed name and uses tags for versions**: for example `daily-2026-12-01`, `daily-2026-12-02`. To roll back, check out the tag directly rather than relying on the branch name to distinguish versions.
+- **Fix general bugs in `dev`**: follow the normal PR flow; they reach test and production with the same day's `daily` build.
+- **Fix severe bugs in `daily`**: when a defect blocks normal developer use, branch `hotfix/xxx` from `daily`, merge the fix into `daily`, and **open a PR to `dev` with the same fix** so the next `dev → daily` refresh does not overwrite it.
+- Branch names use `prefix/short-description` in lowercase kebab-case, for example `feat/issue-37-repo-template`.
 
-### 2.4 每日节奏
+### 2.4 Daily Schedule
 
-| 时点（北京时间） | 动作 |
-|------------------|------|
-| 每天 15:00 | `daily` 强推 → `main`；`main` 同步到 GitHub `main` |
-| 每天 15:00 | `dev` 同步到 GitHub `dev`；从 `dev` 强刷 `daily`；`daily` 部署测试环境并开启场景用例测试 |
-| 每天 19:00 | `daily` 部署到生产环境 |
-| 每周二 09:00 | 从 GitHub `main` 拉 `grape_weekly-xx`，打 tag 并发布 Release Note |
+| Time (Beijing Time, UTC+8) | Action |
+|----------------------------|--------|
+| Every day 15:00 | Force-push `daily` → `main`; sync `main` to GitHub `main` |
+| Every day 15:00 | Sync `dev` to GitHub `dev`; force-reset `daily` from `dev`; deploy `daily` to the test environment and start scenario tests |
+| Every day 19:00 | Deploy `daily` to production |
+| Every Tuesday 09:00 | Cut `grape_weekly-xx` from GitHub `main`, tag it, and publish Release Notes |
 
-> 时间点由 `grape_bot` 定时执行，节假日不停；如遇线上阻断，由维护者手动插队 hotfix（见 [§10](#10-严重缺陷通道)）。
+> `grape_bot` runs these jobs on schedule, including public holidays. If production is blocked, maintainers can manually expedite a hotfix (see [§10](#10-critical-defect-hotfix-channel)).
 
-## 3. Issue —— 讨论先行
+## 3. Issues: Discuss First
 
-**先提 Issue，确认方向再写代码**，避免白做。
+**Open an issue and agree on the direction before writing code**, so no work is wasted.
 
-- **Bug 报告**：写明「运行环境（OS/Python 版本）、复现步骤、期望 vs 实际、相关日志」。
-- **功能建议**：描述「使用场景、预期行为、可选的实现思路」。建议尽量落到「哪一个 Skill / Agent / 模块」。
-- 每个 Issue 会用到的标签建议：`bug`、`feature`、`good-first-issue`、`help-wanted`、`p3`（低优先级）、`p2`、`p1`（高）等。
-- 写代码前，在 Issue 下认领或留言，避免与人撞车。
+- **Bug reports**: include the runtime environment (OS / Python version), steps to reproduce, expected vs. actual behavior, and relevant logs.
+- **Feature requests**: describe the use case, expected behavior, and, optionally, an implementation idea. Where possible, name the Skill / Agent / module involved.
+- Suggested issue labels: `bug`, `feature`, `good-first-issue`, `help-wanted`, `p1` (high), `p2`, `p3` (low), and so on.
+- Before writing code, claim the issue or leave a comment to avoid duplicated work.
 
-## 4. 贡献流程（从 Issue 到合入）
+## 4. Contribution Workflow: From Issue to Merge
 
 ```
-Issue 确认 → 认领 → 从 dev 拉分支 → 开发+提交 → 本地测试
-   → 推远端 → 提 MR 到 dev → 审查（人 + QA Agent）→ CI 绿 → 合入 dev
-   → 次日 15:00 随 daily 构建进入测试环境 → 19:00 上生产
+Issue confirmed → claim → branch from dev → implement and commit → test locally
+   → push → open PR to dev → review (human + QA Agent) → CI green → merge into dev
+   → next day 15:00 enters the test environment via daily build → 19:00 production
 ```
 
-1. **在 `dev` 上建分支**：
+1. **Create your branch from `dev`**:
    ```bash
    git checkout dev
    git pull origin dev
    git checkout -b feat/issue-37-repo-template
    ```
-2. **开发 + 提交**（规范见 [§5]）。
-3. **本地质量自检**（命令见 [§7]），全部通过再提交。
-4. **推送并提 MR**，目标分支选 **`dev`**，用 [§6] 模板写清楚：
-   - 改动是什么、为什么、怎么测的、关联 Issue 号。
-5. **等审查**：
-   - 项目负责人（`MAINTAINER` 中的 owner，当前为 `@Jason7602`）或维护者 approve；
-   - Grape 自身的 **QA Agent 会辅助审查**（自动跑测试、静态检查）——它是辅助，无法替代人工把关；
-   - 有修改意见 → 在**同一分支**继续提交；**合入后不要再改原 MR**。
-6. **CI 全绿 + 审查通过** → 由维护者 squash/merge 进 `dev`。
-7. 合入后等当天的 `daily` 构建（15:00）进入测试环境，**贡献者建议在测试环境自测一轮**（验证清单见 [§8]）。
+2. **Implement and commit** (see [§5](#5-commit-message-conventions)).
+3. **Run the local quality checks** (commands in [§7](#7-code-quality-requirements)) and make sure everything passes before you submit.
+4. **Push and open a PR** targeting **`dev`**, and fill in the template in [§6](#6-pull-request-template):
+   - what changed, why, how it was tested, and the related issue number.
+5. **Wait for review**:
+   - approval from the project owner (the owner in `MAINTAINER`, currently `@Jason7602`) or a maintainer;
+   - Grape's own **QA Agent assists with review** by running tests and static checks automatically. It assists review but does not replace human approval;
+   - address feedback on the **same branch**; do not keep editing a PR after it has been merged.
+6. **Once CI is green and the review is approved**, a maintainer merges the PR into `dev` via a squash or merge commit.
+7. After merge, wait for that day's `daily` build (15:00) to reach the test environment. **Contributors are encouraged to verify their change there** (checklist in [§8](#8-test-environment-based-on-the-daily-branch)).
 
-> 协作者与外部贡献者最大区别只是「建分支 vs fork」：外部贡献者 fork 后，MR 从 `你的用户名/fork分支` → `dev` 即可，流程一致。
+> The only difference between collaborators and external contributors is whether they branch directly or fork: external contributors fork the repository and open a PR from `your-username/fork-branch` → `dev`. The rest of the flow is identical.
 
-## 5. 提交信息规范
+## 5. Commit Message Conventions
 
-**提交信息统一使用英文**，采用 **Conventional Commits** + 关联 Issue：
+**Commit messages are written in English** and follow **Conventional Commits**, with an issue reference where applicable:
 
 ```
 <type>(<scope>): <subject>
 
-<body 解释做了什么 / 为什么>
+<body explaining what changed and why>
 ```
 
-- type：`feat`、`fix`、`refactor`、`docs`、`chore`、`style`、`test`、`perf`、`security`。
-- scope 可选（模块/后台），subject 全部小写、简洁、动词开头。
-- **关联 Issue**（推荐）：`fix(issue-37): fix template auth`。
-- 一条提交只做一件事；不做「顺手改别处」。
+- Types: `feat`, `fix`, `refactor`, `docs`, `chore`, `style`, `test`, `perf`, `security`.
+- The scope is optional and names the module or backend area. The subject is concise, lowercase, and starts with an imperative verb.
+- **Reference the issue** (recommended): `fix(issue-37): fix template auth`.
+- One commit does one thing; do not bundle unrelated changes.
 
 ```bash
-# 用法举例
+# Usage example
 git commit -s -m "feat(skill): add xxx skill description
 
 Closes #37"
 ```
 
-- **签署者（DCO）**：每个提交尾部带 `Signed-off-by`：
+- **Sign-off (DCO)**: every commit ends with a `Signed-off-by` trailer:
   ```
   Signed-off-by: Your Name <your.email@example.com>
   ```
-  （`git commit -s` 自动加，含义见 [§17]）。
+  (`git commit -s` adds it automatically; see [§17](#171-developer-certificate-of-origin-dco).)
 
-正面 / 反面示例：
+Good and bad examples:
 
-``` 
-# 好
+```
+# Good
 feat(skill): add xxx skill description
-fix(issue-37): 修复模板鉴权缺陷
-docs: 新增双语 README
+fix(issue-37): fix template auth
+docs: add bilingual README
 ```
+
 ```bash
-# 不好
-# "update stuff"、大提交混着 UI+DB+文档、没有 issue 引用、没有说明
+# Bad
+# "update stuff", a huge commit mixing UI + DB + docs, no issue reference, no explanation
 ```
 
-> 注：本节曾要求「提交信息统一使用英文」，与仓库全中文提交的既有实践长期冲突
-> （Issue #2547 QA 复审 Standards 硬违规项裁决为「修订文档」，基线实践保持不变）。
+> Note: This section has long required English commit messages, which conflicts with the repository's established practice of Chinese commit messages. Issue #2547's QA re-review ruled that the Standards hard violation should be resolved by revising this documentation, leaving the established practice unchanged.
 
-## 6. MR 描述模板
+## 6. Pull Request Template
 
 ```markdown
-## 关联 Issue
+## Related Issue
 Closes #37
 
-## 改动内容
-- 简述……
+## What Changed
+- Briefly describe ...
 
-## 测试情况
-- [ ] 本地 pytest 全部通过（命令见 §7）
-- [ ] 覆盖了新增/改动代码
-- [ ] 合入 dev 后，在次日 daily 测试环境验证过
+## Testing
+- [ ] All local pytest tests pass (command in §7)
+- [ ] New and changed code is covered
+- [ ] Verified in the daily test environment after merging to dev
 
-## 影响范围 / 风险
-- 涉及的 Skill / Agent / 配置……
+## Impact / Risks
+- Affected Skills / Agents / configuration ...
 ```
 
-## 7. 代码质量要求
+## 7. Code Quality Requirements
 
-| 项 | 要求 |
-|----|------|
-| 单测 | 新增/改动必须有测试 | 
-| 测试命令 | `python -m pytest tests/ -v`（默认跳过 e2e_ui、保证确定性；含 `e2e_ui` 场景用 `python -m pytest tests/ -m e2e_ui`） |
-| 覆盖率 | `python -m pytest tests/ --cov`；当前门槛**行覆盖率 ≥ 70%**（`.coveragerc` `fail_under=70`，稳定后再上调） |
-| 代码风格 | 与相邻代码一致；不引入未用依赖；不提交敏感信息（token/凭据一律走 `.env`/配置文件，已 gitignore） |
-| 安全性 | 不弱化鉴权、不新增外部输入直接拼接 SQL/命令（留意 .env.example 与 configs 权限） |
+| Item | Requirement |
+|------|-------------|
+| Unit tests | New and changed code must have tests |
+| Test command | `python -m pytest tests/ -v` (by default `e2e_ui`, `integration`, and `engine_real` tests are excluded for determinism; run e2e_ui scenarios with `python -m pytest tests/ -m e2e_ui`) |
+| Coverage | `python -m pytest tests/ --cov`; the current threshold is **line coverage ≥ 70%** (`.coveragerc` `fail_under=70`, to be raised once stable) |
+| Code style | Match the surrounding code; do not introduce unused dependencies; never commit secrets (tokens and credentials belong in `.env` or config files, which are gitignored) |
+| Security | Do not weaken authentication; never interpolate external input into SQL queries or shell commands (mind `.env.example` and `configs` permissions) |
 
-CI 会在每次 MR push 自动执行：lint + 单测 + 覆盖率门槛 + 构建。
+CI runs lint, unit tests, the coverage gate, and a build on every push to a PR branch.
 
-## 8. 测试环境（基于 daily 分支）
+## 8. Test Environment (Based on the `daily` Branch)
 
-- 每天 15:00 `daily` 从 `dev` 强刷后，**自动构建并部署到测试环境**，同时开启场景用例测试。
-- 测试环境只跟 `daily`，**不跟特性分支**，保证测的是「明天要进 main 的那一份」。
-- 验证清单（回归）：
-  - [ ] 多 Agent 流水线跑通（VOD→Issue→Coding→QA→SRE）
-  - [ ] 三大入口（GitCode Webhook / 飞书 / WebUI）各自关键路径
-  - [ ] 本版本新增特性的端到端场景
-  - [ ] 数据迁移/配置变更影响面（如有）
+- At 15:00 every day, `daily` is force-reset from `dev`, then **built and deployed to the test environment automatically**, and scenario tests are started.
+- The test environment tracks `daily` only, **never feature branches**, so what is tested is "the build going into `main` tomorrow".
+- Regression checklist:
+  - [ ] The multi-Agent pipeline passes end to end (VOD → Issue → Coding → QA → SRE)
+  - [ ] Key paths of the three main entry points (GitCode Webhook / Feishu / WebUI)
+  - [ ] End-to-end scenarios for the new features in this release
+  - [ ] Impact of data migrations or configuration changes (if any)
 
-## 9. 每日构建与发版节奏
+## 9. Daily Builds and Release Cadence
 
-### 9.1 契约版本号策略
+### 9.1 Prerelease Baseline and Release Snapshots
 
-- 预发布 a/b 不入基线（默认写盘口拒绝）；rc 允许随演进线入基线（`formal_only` 通道拒绝一切预发布）。
-- 冻结发布快照（`contracts/released/`，如 2.2.0.json / 2.3.0.json）只随正式转正落盘，不高于当时基线；水位以快照集内 `info.version` 最大值 + `src/api/contract_versioning.py::PRODUCTION_VERSION` 对账（单一事实源口径，见 §9.4）。
+- Prerelease `a`/`b` versions are not admitted to the baseline (the default write path rejects them); `rc` versions may enter the baseline along the evolution line (the `formal_only` channel rejects all prereleases).
+- Frozen release snapshots (`contracts/released/`, such as `2.2.0.json` and `2.3.0.json`) are written only when a version is promoted to a formal release and never exceed the current baseline. The watermark is derived as the highest `info.version` in the snapshot set and reconciled against `src/api/contract_versioning.py::PRODUCTION_VERSION` (single source of truth; see §9.4).
 
-### 9.1b 每天 15:00：构建与同步
+### 9.1b Daily 15:00: Build and Sync
 
-1. **`daily` → `main`**：由 `grape_bot` 强推（`main` 内容与前一天验证过的最新 `daily` 一致），不经过 PR。
-2. **`main` → GitHub `main`**：同步到 GitHub，作为外部开发者与周版本发布的唯一来源。
-3. **`dev` → GitHub `dev`**：同步开发主干，保留 GitHub 侧接受 `dev` 合入的能力。
-4. **`dev` → `daily`**：强刷日构建分支，并把 `daily` 部署到测试环境，开启场景用例测试。
+1. **`daily` → `main`**: force-pushed by `grape_bot` (`main` matches the latest `daily` verified the previous day), without a PR.
+2. **`main` → GitHub `main`**: synced to GitHub, the only source for external developers and weekly releases.
+3. **`dev` → GitHub `dev`**: syncs the development trunk while keeping GitHub-side merges into `dev` open.
+4. **`dev` → `daily`**: force-resets the daily build branch and deploys `daily` to the test environment, starting scenario tests.
 
-### 9.2 每天 19:00：生产发布
+### 9.2 Daily 19:00: Production Release
 
-- 将当天 `daily` 部署到生产环境；打 `daily-YYYY-MM-DD` tag 便于回退。
+- Deploy that day's `daily` to production and tag it `daily-YYYY-MM-DD` for rollback.
 
-### 9.3 每周二 09:00：周版本与 Release Note
+### 9.3 Tuesdays 09:00: Weekly Release and Release Notes
 
-1. 从 **GitHub `main`** 拉出 `grape_weekly-xx`（xx = 周序号）。
-2. 打 tag 并生成 `Release Note`（用 Grape `changelog-gen` Skill 或手写），关联本期收编的 Issue。
-3. 归档：周版本分支可只保留在 GitHub，GitCode 侧以 tag 追溯即可。
+1. Cut `grape_weekly-xx` from **GitHub `main`** (xx = week number).
+2. Tag it and generate Release Notes (with Grape's `changelog-gen` Skill or by hand), linking the issues included in the release.
+3. Archive: weekly branches may be kept on GitHub only; on GitCode, they are tracked by tag.
 
-### 9.4 契约版本号策略
+### 9.4 Contract Version Policy
 
-对外契约（`/openapi.json` 的 `info.version`）的版本号只有一个事实源：
-`src/api/contract_versioning.py::CONTRACT_VERSION`。进程入口、契约聚合、健康探针、
-部署脚本都不得自带一份版本字面量（`tests/api/test_contract_version_guard.py` 扫
-`src/api/` 全包，命中即红）。
+The external contract's version (`info.version` in `/openapi.json`) has exactly one source of truth:
+`src/api/contract_versioning.py::CONTRACT_VERSION`. Process entry points, contract aggregation, health probes, and deployment scripts must not carry their own copy of the version literal (`tests/api/test_contract_version_guard.py` scans all of `src/api/` and fails on any hit).
 
-- **禁跳版**：新版本必须是现网发布快照（`help/api/openapi-baseline.json`）的合法递进，
-  禁止出现「2.2.0 → 2.5.0」这类从未上过现网的跳版号——跳版号会让 CLI 收到一次伪升级提醒。
-- **预发布后缀**：测试线契约必须带 `a`/`b`/`rc` 后缀（例 `2.3.0a1`），现网契约去掉后缀；
-  CLI 靠后缀区分测试契约与现网契约，不带后缀即视为现网。
-- **变更通知入口**：契约根 `x-changelog` 给出相对现网快照的 `added` / `removed` / `deprecated`，
-  bump 版本与刷新基线 `help/api/openapi-baseline.json` 必须在同一次发布构建里完成。
-- **测试契约通道**：预发布契约只在测试通道（域名按部署环境注入，见 `deploy/README.md`
-  「契约版本与测试契约通道」节）可查，不得对现网用户发布。
+- **No version skipping**: a new version must be a valid successor to the production release snapshot (`help/api/openapi-baseline.json`). Skipping versions, such as `2.2.0 → 2.5.0`, is forbidden because the CLI would receive a spurious upgrade notice.
+- **Prerelease suffix**: test-line contracts must carry an `a`/`b`/`rc` suffix (e.g. `2.3.0a1`); production contracts drop the suffix. The CLI uses the suffix to tell test contracts from production contracts, so no suffix means production.
+- **Change notification entry point**: the contract root `x-changelog` lists the `added` / `removed` / `deprecated` entries relative to the production snapshot. Bumping the version and refreshing the baseline `help/api/openapi-baseline.json` must happen in the same release build.
+- **Test contract channel**: prerelease contracts are available only through the test channel (the domain is injected per deployment environment; see the "契约版本与测试契约通道" section of `deploy/README.md`) and must not be served to production users.
 
-判据与实现位置：`src/api/contract_versioning.py`（`check_successor` / `is_prerelease`）、
-门禁 `tests/api/test_contract_version_guard.py`。
+Criteria and implementation: `src/api/contract_versioning.py` (`check_successor` / `is_prerelease`). CI gate: `tests/api/test_contract_version_guard.py`.
 
-## 10. 严重缺陷通道
+## 10. Critical Defect Hotfix Channel
 
-**先分级，再选通道**——只有当缺陷「影响到开发者正常使用」时才走 `daily`。
+**Grade the defect first, then choose the channel.** Only defects that "affect normal developer use" go through `daily`.
 
-| 缺陷级别 | 修复落点 | 后续动作 |
-|----------|----------|----------|
-| 一般缺陷（不影响正常使用） | `dev` | 常规 PR → 随次日 `daily` 构建进入测试/生产 |
-| 严重缺陷（阻断开发、线上不可用、数据损坏风险） | `daily` | 修复直接合入 `daily`；**同时提 PR 到 `dev`** 同步同一修复 |
+| Defect severity | Where to fix | Follow-up |
+|-----------------|--------------|-----------|
+| General defect (does not affect normal use) | `dev` | Regular PR → enters test/production with the next day's `daily` build |
+| Critical defect (blocks development, causes a production outage, or risks data corruption) | `daily` | Fix is merged directly into `daily`; **also open a PR to `dev`** with the same fix |
 
 ```
-严重缺陷：main ─(bot 强推)─ daily ◀── hotfix/xxx（从 daily 拉，直接修复）
-                              ▲
-                              └── 同一提交再向 dev 提 PR（保证下次强刷不被覆盖）
+Critical defect: main ─(bot force-push)─ daily ◀── hotfix/xxx (branched from daily, fixed directly)
+                                               ▲
+                                               └── open a PR to dev with the same commit (prevents the next force-push from reverting it)
 ```
 
-- 修在 `daily` 后，当天 19:00 的生产发布会带上该修复；如已到发布窗口之后，由维护者手动补发。
-- **不要为了进 `main` 而向 `main` 提 PR**：`main` 不接受 PR，只能由 bot 从 `daily` 强推。
-- 回提 `dev` 的 PR 必须与 `daily` 上的修复一致（同一份改动），避免 `dev → daily` 下次刷新时回退。
+- After fixing in `daily`, that day's 19:00 production release includes the fix. If the release window has already passed, a maintainer publishes it manually.
+- **Do not open a PR to `main` just to get a fix in**: `main` does not accept PRs and is only force-pushed from `daily` by the bot.
+- The back-PR to `dev` must match the fix in `daily` (the same change), so the next `dev → daily` refresh does not roll it back.
 
-## 11. 权限、保护与自动化
+## 11. Permissions, Protection, and Automation
 
-### 11.1 默认职责清单
+### 11.1 Default Responsibilities
 
-| 负责人 | 职责 |
-|--------|------|
-| 维护者（owner，见 MAINTAINER） | 审核/合并 MR、执行 daily 构建与生产发布、周版本发布、分支保护管理 |
-| 贡献者 | 特性/一般修复开发（MR → `dev`）、严重缺陷可协助修 `daily` |
-| `grape_bot` | 每天 15:00 强推 `daily → main`、同步 GitHub `main`/`dev`、强刷 `daily` |
-| QA Agent（Grape） | 每个 MR 自动辅助审查：测试、静态检查、安全扫描 |
+| Role | Responsibilities |
+|------|------------------|
+| Maintainer (owner, see MAINTAINER) | Review and merge PRs, run daily builds and production releases, manage weekly releases and branch protection |
+| Contributors | Feature and general-fix development (PR → `dev`); may help with critical fixes on `daily` |
+| `grape_bot` | Force-push `daily → main`, sync GitHub `main`/`dev`, and force-reset `daily` at 15:00 daily |
+| QA Agent (Grape) | Automated review assistance on every PR: tests, static checks, security scans |
 
-### 11.2 权限与保护
+### 11.2 Permissions and Protection
 
-- `main`：**禁止任何 PR 与直推**，只有 `grape_bot` 可强推；开启分支保护。
-- `dev`：接受 PR；要求审查（≥1 人 approve、MAINTAINER 对应模块 owner 可收尾）、CI 全绿后由维护者合并。
-- `daily`：只允许维护者 / `grape_bot` 强刷与 hotfix 合入，不开放外部 PR。
-- `feat/*` `fix/*` 等：贡献者自建自治，合入必须走 MR。
+- `main`: **no PRs and no direct pushes**; only `grape_bot` may force-push. Branch protection is enabled.
+- `dev`: accepts PRs; review is required (≥1 approval; the module owner in MAINTAINER can sign off), and a maintainer merges after CI is green.
+- `daily`: only maintainers / `grape_bot` may force-push and merge hotfixes; not open to external PRs.
+- `feat/*`, `fix/*`, and similar branches: contributors manage them freely, but merging must go through a PR.
 
-### 11.3 建议的自动化
+### 11.3 Suggested Automation
 
-- CI：MR push 触发 lint + 单测 + 覆盖率 + 构建；`daily` 构建后触发测试环境部署与场景用例。
-- 定时任务（`grape_bot` / 定时流水线）：15:00 强推与同步、15:00 测试环境部署、19:00 生产部署、周二 09:00 周版本发布。
-- 依赖更新机器人（如需）：禁用自动合并，人工 review DCO/语义后再合，避免周中突增失败。
+- CI: PR pushes trigger lint, unit tests, coverage, and build; a `daily` build triggers test environment deployment and scenario tests.
+- Scheduled jobs (`grape_bot` / scheduled pipelines): 15:00 force-push and sync, 15:00 test environment deployment, 19:00 production deployment, Tuesday 09:00 weekly release.
+- Dependency update bot (optional): disable auto-merge; review DCO sign-off and semantics manually before merging to avoid mid-week failures.
 
-## 12. 行为准则
+## 12. Code of Conduct
 
-我们采纳 [Contributor Covenant 2.1](http://www.contributor-covenant.org/version/2/1/code_of_conduct/)（见仓库 `CODE_OF_CONDUCT.md`）。要点：
+We adopt the [Contributor Covenant 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/) (see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)). In short:
 
-- 友善、尊重、就事论事；禁止人身攻击、骚扰、歧视。
-- 分歧用公开讨论 + 维护者裁定解决；合入争议由维护者拍板。
-- 遇违反请私下联系维护者，避免公开对线。
+- Be friendly, respectful, and stay on topic. No personal attacks, harassment, or discrimination.
+- Resolve disagreements through public discussion and maintainer decisions; maintainers have the final say on merge disputes.
+- Report violations privately to the maintainers rather than arguing in public.
 
-## 13. 安全漏洞披露
+## 13. Security Vulnerability Disclosure
 
-**安全漏洞不要提公开 Issue**（会让所有人一起处于风险）：
+**Do not report security vulnerabilities in a public issue** — that puts everyone at risk.
 
-- 通过 GitCode **站内私信**联系维护者（`MAINTAINER` 中的 owner），或按 `SECURITY.md` 指引提交。
-- 说明：影响面、触发条件、复现、建议修复；**不公开 PoC**。
-- 维护者会在不泄露信息的前提下评估、修复（随当天 `daily` 生产发布或下个周版本），并在版本说明中致谢。
+- Contact a maintainer (the owner in `MAINTAINER`) via GitCode direct message, or follow the instructions in `SECURITY.md`.
+- Describe the impact, trigger conditions, steps to reproduce, and a suggested fix; **do not publish a proof of concept**.
+- Maintainers will assess and fix the issue without disclosing details (shipping the fix in that day's production release or the next weekly release) and will credit reporters in the release notes.
 
-## 14. 社区支持与沟通
+## 14. Community and Support
 
-- 主仓库：gitcode.com/grape-dev/grape ；Issue/讨论见仓库 Issue 区。
-- 镜像：github.com/grape-dev/grape（只同步 `main` 与 `dev`）。
-- 相关仓库：官方技能 `grape-dev/grape-skills`、项目模板 `grape-dev/grape-template`。
-- 飞书群：接入 Grape 的组织在绑定群内直接反馈。
+- Main repository: [gitcode.com/grape-dev/grape](https://gitcode.com/grape-dev/grape); issues and discussions live in the repository's Issues section.
+- Mirror: [github.com/grape-dev/grape](https://github.com/grape-dev/grape) (only `main` and `dev` are synced).
+- Related repositories: official skills at `grape-dev/grape-skills`, project templates at `grape-dev/grape-template`.
+- Feishu group: organizations running Grape can give feedback in their bound group.
 
-## 15. FAQ / 常见问题
+## 15. FAQ
 
-- **我的 MR 应该提到哪个分支？** —— 一律提到 `dev`；`main` 不接受 PR。
-- **为什么 `main` 不能提 PR？** —— `main` 是稳定分支，只由 `grape_bot` 每天 15:00 从 `daily` 强推，保证外部取到的都是验证过的版本。
-- **严重 bug 怎么修？** —— 修在 `daily`（可直接合入），并**同时提一个 PR 到 `dev`** 同步同一改动。
-- **一般 bug 修在哪？** —— `dev`，随次日 `daily` 构建进入测试与生产。
-- **什么时候能看到我的改动上线？** —— 合入 `dev` 后，次日 15:00 进测试环境，19:00 进生产环境。
-- **怎么回退某个版本？** —— `daily` 分支名固定，按 `daily-YYYY-MM-DD` tag 检出回退。
-- **周版本在哪拿？** —— 每周二 09:00 从 GitHub `main` 拉 `grape_weekly-xx` 并发布 Release Note。
-- **改了代码但 Issue 没认领？** —— 补在 MR 描述里，审查时统一定。
-- **觉得被卡住了？** —— 在 Issue/MR 留言 @维护者，别单打独斗。
+- **Which branch should my PR target?** Always `dev`; `main` does not accept PRs.
+- **Why can't I open a PR to `main`?** `main` is the stable branch, force-pushed by `grape_bot` from `daily` at 15:00 daily, so external users always get a verified version.
+- **How do I fix a critical bug?** Fix it in `daily` (can be merged directly) and **also open a PR to `dev`** with the same change.
+- **Where do general bug fixes go?** `dev`; they enter test and production with the next day's `daily` build.
+- **When will my change be live?** After merging to `dev`, it reaches the test environment at 15:00 the next day and production at 19:00.
+- **How do I roll back a version?** The `daily` branch name is fixed; check out the `daily-YYYY-MM-DD` tag to roll back.
+- **Where do I get weekly releases?** Every Tuesday 09:00, `grape_weekly-xx` is cut from GitHub `main` with Release Notes.
+- **I changed code without claiming the issue first.** Mention it in the PR description; it will be settled during review.
+- **Stuck?** Comment on the issue or PR and @mention a maintainer. Don't hesitate to ask.
 
-## 16. 新手路线（good first issue）
+## 16. Newcomer Path (Good First Issue)
 
-1. 在 Issue 区找带 `good-first-issue` 标签的任务（多为：文档、测试补齐、小工具、边界用例）。
-2. 不摸代码也能贡献：见 [§17.4](#174-不写代码也能贡献)。
-3. 从「小」开始：一个 docs/测试/工具类 MR 就足够建立协作手感。
+1. Look for issues labeled `good-first-issue` (usually documentation, missing tests, small tools, or edge cases).
+2. You can contribute without touching code: see [§17.4](#174-contributing-without-code).
+3. Start small: a docs, test, or tooling PR is enough to get comfortable with the collaboration flow.
 
-## 17. 贡献者须知
+## 17. Contributor Notes
 
-### 17.1 签署者（DCO）
+### 17.1 Developer Certificate of Origin (DCO)
 
-采用 **Developer Certificate of Origin（DCO）** 模式：每个提交 `Signed-off-by: <姓名> <邮箱>`（`git commit -s`），即表示你确认「这是你原创或你有权贡献、可按项目 License（MIT）分发」。维护者会校验 MR 中每个提交都有签署。
+We use the [**Developer Certificate of Origin (DCO)**](https://developercertificate.org/): every commit carries `Signed-off-by: <Name> <Email>` (`git commit -s`), certifying that you wrote the contribution or otherwise have the right to submit it under the project's license (MIT). Maintainers verify that every commit in a PR is signed off.
 
-### 17.2 版权与许可
+### 17.2 Copyright and License
 
-代码遵循本仓库 `LICENSE`（MIT）。贡献即同意按此许可分发。
+Code is licensed under the repository's `LICENSE` (MIT). By contributing, you agree to distribute your contribution under that license.
 
-### 17.3 一致性建议
+### 17.3 Consistency Guidelines
 
-- 新增文档建议中英双语或至少中文；术语与 README 一致（Skill / Agent / Pipeline 等）。
-- 仓库设计文档见 `docs/`（设计文档命名 `xxx-design.md`），改动大模块前先读对应设计文档。
+- New documentation should be written in both English and Chinese, or at least in one of the two; terminology should match the README (Skill / Agent / Pipeline, etc.).
+- Design documents live in `docs/` and are named `xxx-design.md`. Read the relevant design document before changing a large module.
 
-### 17.4 不写代码也能贡献
+### 17.4 Contributing Without Code
 
-- **文档**：改进 README、补充 / 修正设计文档与注释。
-- **Skills**：向 `grape-dev/grape-skills` 贡献新 Skill（`skills/<agent_type>/<skill>/`，Markdown 即可，无需改后端）—— 这是本项目的「低门槛高价值」方向。
-- **项目模板**：为 `configs/project-templates.json` 补一键可创建的模板。
-- **Bug 报告**：清晰复现 + 日志（见 §3）。
-- **测试用例**：补覆盖边界场景的用例（提升覆盖率即是直接贡献）。
-- **社区**：回答问题、写教程、维护非代码资产。
+- **Documentation**: improve the README, fix design docs and comments.
+- **Skills**: contribute new Skills to `grape-dev/grape-skills` (`skills/<agent_type>/<skill>/`; written in Markdown, no backend changes required) — a low-barrier, high-value way to contribute.
+- **Project templates**: add one-click templates to `configs/project-templates.json`.
+- **Bug reports**: clear reproduction steps and logs (see §3).
+- **Test cases**: add coverage for edge cases (raising coverage is a direct contribution).
+- **Community**: answer questions, write tutorials, and maintain non-code assets.
 
 ---
 
-有问题：开 Issue 或在飞书群直接问。期待你的贡献，欢迎成为 Grape 贡献者。
+Questions? Open an issue or ask in the Feishu group. We look forward to your contributions and to welcoming you as a Grape contributor.

@@ -150,9 +150,9 @@ def test_gate_prefers_explicit_issue_chain(monkeypatch):
 
     def _fake_collect(repo_key, nums):
         captured["nums"] = list(nums)
-        return []
+        return {"failures": [], "policy_blocks": []}
 
-    monkeypatch.setattr(qa_gate, "collect_qa_failures", _fake_collect)
+    monkeypatch.setattr(qa_gate, "collect_qa_gate_blockers", _fake_collect)
     detail = {
         "number": 183,
         "body": "口径同 Issue #214 + PR #178，本 PR 不实现 #214。",

@@ -14,7 +14,7 @@
 ## 3. 契约/文档
 - `help/api/17-feedback.md`：CLI 行 `[--page 1]`、Query 行标注 1-based 与 `total_pages` 合法范围。
 - `src/api/frontend/shell/openapi.json`：`/api/feedback/mine` page 参数 default 1、minimum 1、补 description。
-- `src/api/contract_versioning.py`：`CONTRACT_VERSION` 由 `2.3.0` 递进 `2.3.1a1`——`page=0` 由「返回首页」变 422 属公开契约语义变更，按 CONTRIBUTING §9.1「bump 版本与刷新基线必须在同一次发布构建里完成」执行（`PRODUCTION_VERSION` 仍 2.3.0，`contracts/released/` 只在转正发布时冻结正式版）。
+- `src/api/contract_versioning.py`：`CONTRACT_VERSION` 由 `2.3.0` 递进 `2.3.1a1`——`page=0` 由「返回首页」变 422 属公开契约语义变更，按 CONTRIBUTING §9.4「bump 版本与刷新基线必须在同一次发布构建里完成」执行（`PRODUCTION_VERSION` 仍 2.3.0，`contracts/released/` 只在转正发布时冻结正式版）。
 - `help/api/openapi-baseline.json` + `contracts/openapi_baseline.json`：`--update-baseline` 刷新（change_reason 留痕），冻结 2.3.1a1 基线快照。
 - `contracts/required_operations.json`：`breaking_changes` 段登记 `feedback_mine` 的 page 基数迁移（version=2.3.1a1），经契约根 `x-changelog.breaking` 透出给 CLI。
 

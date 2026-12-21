@@ -12,7 +12,8 @@ from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, create_model, field_validator, model_validator
+from src.kernel.policy_metrics import POLICY_METRIC_KEYS
 from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
                            require_runtime_read, get_current_user_or_api_key)
@@ -23,6 +24,11 @@ from src.kernel.domain_db import cursor as _domain_cursor
 from src.domains.runtime.engine import stale_uid as _stale_uid
 
 from src.domains.runtime.routes.runtime_id_validation import RuntimeIdGuardRoute
+
+# One-time degradation guard for policy node metrics (P1): the metrics table is
+# observability-only and must never fail a worker heartbeat when its migration
+# is missing/broken.  Warn once per process, keep heartbeating.
+_POLICY_NODE_METRICS_DEGRADED_WARNED = False
 
 # Issue #4347：鉴权失败 IP 失败预算（>10/min → 429；>60/h → 短期封禁）
 # + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
@@ -982,7 +988,7 @@ class LogLineBody(BaseModel):
     message: str = ""
 
 
-class HeartbeatBody(BaseModel):
+class _HeartbeatBodyBase(BaseModel):
     """心跳 body。
 
     Issue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，
@@ -1047,6 +1053,18 @@ class HeartbeatBody(BaseModel):
     host_name: str = ""
     workdir: str = ""
     pid: int = 0
+
+
+# Prompt policy gate cumulative counts are derived from the single canonical key
+# list in kernel.policy_metrics. Stored in grape_t_node_metrics (migration
+# 202612210001), not on runtime_credentials. None = not carried by this
+# heartbeat => keep the previous value.
+HeartbeatBody = create_model(
+    "HeartbeatBody",
+    __base__=_HeartbeatBodyBase,
+    __doc__=_HeartbeatBodyBase.__doc__,
+    **{metric_key: (int | None, None) for metric_key in POLICY_METRIC_KEYS},
+)
 
 
 def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
@@ -1163,6 +1181,21 @@ def _require_credential(request: Request) -> int:
     return _auth_credential(request)
 
 
+def _credential_max_concurrent(cursor, credential_id) -> int:
+    """凭据的 worker 总并发上限用于回显（0/缺列=不限额，Issue #6734）。
+
+    register/heartbeat/whoami 让 worker 端感知服务端下发的上限；未迁移老库缺列时回退
+    0（不限额），不阻断主链路。
+    """
+    try:
+        cursor.execute(
+            "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?",
+            (int(credential_id or 0),))
+        row = cursor.fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
 
 def _resolve_probe_fresh_window() -> int:
     """解析 register healthy-guard 探活新鲜窗口（秒）。
@@ -1194,13 +1227,9 @@ def _resolve_probe_fresh_window() -> int:
 
 
 def _parse_ri_platform(ri_raw) -> str:
-    """[沙箱迁移] 从 runtime_info JSON 提取 platform（cloud_worker 注册的云引擎元数据，i7 移植）。"""
-    try:
-        import json as _json
-        _ri = _json.loads(ri_raw) if isinstance(ri_raw, str) and ri_raw.strip() else (ri_raw or {})
-        return (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
-    except Exception:
-        return ""
+    """[沙箱迁移] 从 runtime_info JSON 提取 platform（委托 runtime.public 单点实现）。"""
+    from src.domains.runtime.public import runtime_info_platform
+    return runtime_info_platform(ri_raw)
 
 @router.post("/register", operation_id="runtime_register", summary="Register worker engines", description="Worker credential auth + idempotent agent_runtimes upsert by instance key; returns authoritative runtime ids.")
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
@@ -1318,8 +1347,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _raw_name = (rt.get("name") or "").strip().lower()
             if not _raw_name:
                 continue
-            from src.domains.runtime.engine.instances import normalize_engine_name
+            from src.domains.runtime.engine.instances import normalize_engine_name, engine_display_name
             name = normalize_engine_name(_raw_name)
+            # 未上报 display_name 时不能把 canonical 名当展示名落库：旧 hwcloud
+            # 实例的展示名是 aishell（D1 旧名），直接落 name 会让它变成 hwcloud。
+            _display_fallback = engine_display_name(_raw_name)
             # CLI 同名防误识别（2026-11-10，QA #1190 I3 整改）：显式 installed 为假值
             # 的引擎（如经能力判别排除的非 dsh 版同名 aishell 工具）不建行、不点亮——
             # 旧循环会把它 UPDATE installed=1 status=online，假行成为派单黑洞（DevSpace
@@ -1514,7 +1546,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         # cloud sandbox, got BwrapSandbox（M1 E2E 引擎 30 实证：
                         # INSERT 空壳，靠第二轮 UPDATE 或手工修才转 cloud）。
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1525,13 +1557,24 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     # 未迁移旧库（缺 uid 列）降级 legacy 插入（保留 #654/#658/#865 语义）
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (credential_id, name, rt.get("display_name") or _raw_name, name, rt.get("version", ""),
+                        (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
                          1 if rt.get("healthy", True) else 0, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
                 rid = c.lastrowid
                 _row_desired_json = "[]"
+            # 未上报展示名时修复被 canonical 名污染的存量展示名（旧 hwcloud 行
+            # display_name 落成 hwcloud → 纠正回 aishell）；用户自定义展示名不动。
+            if not rt.get("display_name"):
+                try:
+                    c.execute(
+                        "UPDATE agent_runtimes SET display_name=? WHERE id=? "
+                        "AND (display_name IS NULL OR display_name='' "
+                        "OR lower(display_name)=?)",
+                        (_display_fallback, rid, name))
+                except Exception as _dn_e:  # noqa: BLE001 - 展示名修复失败不阻断注册
+                    log.debug(f"register: display_name repair failed for {name}: {_dn_e}")
             # Issue #4814 B：云引擎 max_concurrent 由 provider max_sandboxes 派生
             # （min(现值, max_sandboxes)，只向下收敛）——认领准入的容量闸按 provider
             # 容量判定，引擎并发上限与之对齐才不会有「准入 20 / provider 1」的空转。
@@ -1679,6 +1722,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 pass
             registered.append({"id": rid, "name": name,
                                "desired_plugins": _desired_plugins, "engine_uid": _engine_uid})
+        _cred_max = _credential_max_concurrent(c, credential_id)
         db.commit()
     probe_url = ""
     try:
@@ -1693,7 +1737,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 probe_url = _storage.temporary_url(_row[0], expires=int(os.environ.get("RUNTIME_PROBE_URL_TTL", "300")))
     except Exception:
         pass
-    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url}
+    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url,
+             "max_concurrent": _cred_max}
     if instance_conflicts:
         _resp["instance_conflicts"] = instance_conflicts
     return _resp
@@ -1814,6 +1859,36 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _vals.append(_vc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
+        # Prompt policy counters live in the dedicated node metrics table (not
+        # runtime_credentials): None = not carried => keep old value.
+        # P1: observability write must be isolated from the heartbeat path.  A
+        # missing/broken metrics table degrades policy metrics only; it must not
+        # turn every heartbeat into HTTP 500 and mark healthy workers offline.
+        try:
+            for _pp_key in POLICY_METRIC_KEYS:
+                _pp_val = getattr(body, _pp_key, None)
+                if _pp_val is None:
+                    continue
+                c.execute(
+                    "INSERT INTO grape_t_node_metrics"
+                    " (credential_id, metric_key, metric_value, updated_at)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(credential_id, metric_key) DO UPDATE SET"
+                    " metric_value=excluded.metric_value, updated_at=excluded.updated_at",
+                    (credential_id, _pp_key, int(_pp_val), now),
+                )
+        except Exception as _ppm_err:
+            global _POLICY_NODE_METRICS_DEGRADED_WARNED
+            if not _POLICY_NODE_METRICS_DEGRADED_WARNED:
+                _POLICY_NODE_METRICS_DEGRADED_WARNED = True
+                log.warning(
+                    "runtime_heartbeat: policy node metrics degraded "
+                    "(write skipped, heartbeat continues) credential=%s: %s",
+                    credential_id, _ppm_err)
+            else:
+                log.debug(
+                    "runtime_heartbeat: policy node metrics still degraded "
+                    "credential=%s: %s", credential_id, _ppm_err)
         # Issue #6759：心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
         # 活跃实例租约提前过期；实例行缺失时不由心跳重建（注册缺失不应被心跳掩盖）。
         if body.instance_id or body.workdir or body.host_name:
@@ -2068,6 +2143,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  engine_type=_et_hb)
             except Exception as _at_e:
                 log.warning(f"heartbeat agent_tags derive failed: {_at_e}")
+        _cred_max = _credential_max_concurrent(c, credential_id)
         try:
             c.connection.commit()
         except Exception:
@@ -2120,7 +2196,21 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     from src.kernel.worker_package import worker_code_version
     _latest_ver = worker_code_version()
 
-    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver}
+    # Issue #7400：服务端判死前补偿不直接认领（认领后无执行器会悬空），而是把 bound
+    # claim 的 expected 身份随本次心跳回执一次性下发给对应 runtime；新 worker 取
+    # wake_claims 自行 claim_by_tag_bound/claim_bound 并执行，旧 worker 忽略未知字段。
+    _wake_claims: list[dict] = []
+    try:
+        from src.domains.runtime.engine.local_claimer import take_directed_wake
+        _wake_claims = take_directed_wake(body.runtime_ids)
+    except Exception as _wce:
+        log.debug(f"heartbeat: directed claim wake skipped: {_wce}")
+    _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
+                            if _c.get("task_id")]
+
+    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
+            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
+            "max_concurrent": _cred_max}
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
@@ -2259,6 +2349,9 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
+            "worker_active": _dec.get("worker_active"),
+            "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
         if _DISPATCH_BLOCK_CACHE_TTL > 0:
             with _DISPATCH_BLOCK_CACHE_LOCK:
@@ -2806,6 +2899,9 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
                     "llm_cred_hint": "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试"}
 
 
+from src.kernel.env_values import env_flag_on as _broker_env_flag_on
+
+
 def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -> bool:
     """[llm-broker §6.4.5 换票前移服务端] broker=on 时在 env 下发前换票+签发。
 
@@ -2899,12 +2995,14 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     user_id, account, task_repo_key = row[0] or 0, row[1] or "", row[2] or ""
     env = _collect_server_env(user_id, account)
     _task_runtime_id = 0
+    _task_agent_type = ""
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
+            c.execute("SELECT runtime_id, agent_type FROM agent_tasks WHERE id=?", (task_id,))
             _r = c.fetchone()
             _task_runtime_id = (_r[0] or 0) if _r else 0
+            _task_agent_type = (_r[1] or "") if _r else ""
     except Exception:
         pass
     # Issue #1858：worker 执行前重拉任务 env 时，按任务 runtime 下发三面基址，
@@ -2930,6 +3028,41 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     except Exception as _scene_e:
         log.warning(f"runtime_task_env scene reconcile failed for task={task_id}: {_scene_e}")
 
+    # 2026-12-19 worker 侧解密收敛：把任务 env 快照（env_extra）解出来随 /env 下发。
+    # 必须放在 sync_task_session_token 之后：token 轮换会回写 env_extra，早解密会下发旧 token。
+    _env_extra_included = False
+    _ee_env: dict = {}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT env_extra FROM agent_tasks WHERE id=?", (task_id,))
+            _er = c.fetchone()
+        _raw_ee = (_er[0] if _er else "") or ""
+        if _raw_ee:
+            _ee_env, _ee_status = decrypt_env_extra_with_status(
+                _raw_ee, task_id=task_id, row_kind="agent_tasks",
+                plaintext_policy="report", credential_id=credential_id)
+            if isinstance(_ee_env, dict) and not _ee_status:
+                # 不直接并进 env：/env 仅含本次新鲜 env；快照由 worker 自行合并（#990 契约）。
+                _env_extra_included = True
+            else:
+                _ee_env = {}
+    except Exception as _ee_err:  # noqa: BLE001 - 合并不成不影响既有 env 组装
+        log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
+    # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
+    _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
+    if _scene_6913 and _task_runtime_id:
+        try:
+            from src.domains.runtime.engine.plugin_state import reconcile_declared_plugins
+            reconcile_declared_plugins(
+                [_task_runtime_id], _scene_6913, repo_key=task_repo_key,
+                agent_type=_task_agent_type, user_id=str(user_id or 0))
+        except Exception as _plg_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断任务执行
+            log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
+
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
     # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
     # 结构化记录（可按 task_id 检索），真缺凭据（LLM_CRED_MISSING，文案不变）
@@ -2938,7 +3071,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     # LLMCredentialInjectionError 统一产出），worker 据此对 env_error 有限重试。
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
     if _llm_payload is not None:
-        return {"env": env, **_llm_payload}
+        return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, **_llm_payload}
     # [llm-broker §6.4.5 换票前移服务端] 注入成功后、下发前完成换票——真实 key
     # 不出服务端进程；签发失败=env_error（不 fallback 直连，worker 侧有重试语义）。
     _engine_type = ""
@@ -2953,13 +3086,19 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             _engine_type = json.loads(_ri[0]).get("engine_type", "") or ""
     except Exception:
         pass
+    # broker=on 时换票/签发失败不得下发真实 key：cloud_worker 见 llm_cred_missing 直接
+    # fail-closed；本地 agent 拿不到 key 也无法直连。非敏感元数据（provider/model/base）
+    # 保留，便于定位。
+    _broker_requested = (
+        os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
+        or _broker_env_flag_on(env.get("GRAPE_LLM_BROKER_ENABLED")))
     if not _apply_broker_token_server_side(env, task_id, _engine_type):
-        if env.get("GRAPE_LLM_BROKER_ENABLED") is None and env.get("_LLM_API_KEY") \
-                and os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true"):
-            return {"env": env, "llm_cred_missing": True, "llm_cred_source": "env_error",
+        if _broker_requested and env.get("_LLM_API_KEY"):
+            env.pop("_LLM_API_KEY", None)
+            return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, "llm_cred_missing": True, "llm_cred_source": "env_error",
                     "env_error": True, "error_code": "LLM_BROKER_TOKEN_ISSUE_FAILED",
                     "llm_cred_hint": "任务环境准备失败（LLM broker 票据签发阶段），请查看平台日志后重试"}
-    return {"env": env}
+    return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env}
 
 
 def _load_autopilot_custom_fields(task_id: str, issue_id: str = "") -> tuple[list, bool]:
@@ -4314,7 +4453,14 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         # 归属校验已对任务不存在抛 404；此处仅覆盖校验后瞬态删除的竞态，同形收口。
         raise HTTPException(status_code=404, detail="not found")
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
-    _env_extra = redact_env_extra(task.get("env_extra") or {})
+    _raw_env = task.get("env_extra") or {}
+    _env_extra = redact_env_extra(_raw_env)
+    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
+    from src.domains.runtime.pipeline.dispatch_env_declaration import (
+        parse_dispatch_env_audit,
+    )
+    _dispatch_audit = parse_dispatch_env_audit(_raw_env)
     from src.kernel.pr_scope import pr_number_from_env_extra
     _pr_cwd = pr_number_from_env_extra(task.get("env_extra"))
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
@@ -4329,6 +4475,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         "prompt": task.get("prompt") or "",
         "env_extra": _env_extra,
         "env_extra_error": task.get("env_extra_error") or "",
+        "dispatch_env_missing": _dispatch_audit.get("missing") or [],
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
         "issue_id": task.get("issue_id") or "",
@@ -5758,6 +5905,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
             "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
+        _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
@@ -5776,6 +5924,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "platform": platform,
         "scope": cred.scope,
         "credential_uid": _cred_uid,
+        "max_concurrent": _cred_max,
     }
 
 
@@ -5932,12 +6081,17 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
             # 杀箱失去对象（CS7-10）。词表取 kernel 单一来源，新增状态自动覆盖。
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
+                # 首报可能漏 provider_id（旧 worker / 异步上报分支），后续续租必须能补写；
+                # 已有值不被覆盖，避免一次空上报把已知归属抹掉。
+                "provider_id=CASE WHEN (provider_id IS NULL OR provider_id='') AND ?!='' "
+                "THEN ? ELSE provider_id END, "
                 "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
                 "template_name=CASE WHEN template_name='' THEN ? ELSE template_name END, "
                 "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END, "
                 "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
                 f"WHERE sandbox_id=? AND state IN ({_ph_live})",
                 (body.provider, body.state, _now, body.agent_installed,
+                 body.provider_id or "", body.provider_id or "",
                  body.template_id, body.template_name, body.engine_type,
                  body.error or "", body.error or "", body.sandbox_id) + _live_states)
             _applied = int(getattr(c, "rowcount", 0) or 0) > 0
@@ -7150,3 +7304,9 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"runtime_id={body.runtime_id or '-'} consecutive={body.consecutive} "
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
+
+# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
+from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
+
+router.include_router(_pr_review_anchor_routes.router)

@@ -281,7 +281,9 @@ class TestStateMachine:
 
     def test_pending_review_flows_intact(self):
         from src.api.issues_center import _TASK_STATUS_FLOWS
-        assert set(_TASK_STATUS_FLOWS["pending_review"]) == {"processing", "completed", "cancelled"}
+        # Issue #6905：pending_review 可回落到 awaiting_input（澄清属用户决策）。
+        assert set(_TASK_STATUS_FLOWS["pending_review"]) == {
+            "processing", "awaiting_input", "completed", "cancelled"}
 
 
 class TestAuthGuard:

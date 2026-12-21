@@ -802,6 +802,32 @@ _SOURCE_SEQ_KEYS = ("source_event_seq", "source_seq", "ref_seq")
 # 这些是落库时显式写入的业务幂等标识。
 _SOURCE_BIZ_KEYS = ("idempotency_key", "dispatch_fingerprint", "fingerprint")
 
+# Issue #7406：同一源事件可扇往不同目标场景/节点，目标维度和 source_seq 一起
+# 描述一次派发；缺这两维时交棒会被折叠成同源重复。
+_SOURCE_SCENE_KEYS = ("target_scene_id", "target_scene", "scene_id")
+_SOURCE_NODE_KEYS = ("target_node", "node_id", "node")
+
+
+def _source_target_scope(payload, target_scene_id: str = "",
+                         target_node: str = "") -> tuple:
+    """取源派发的目标场景/节点：payload 显式优先，入参作为缺省回落。"""
+    _p = payload if isinstance(payload, dict) else {}
+    scene = ""
+    for _key in _SOURCE_SCENE_KEYS:
+        scene = str(_p.get(_key) or "").strip()
+        if scene:
+            break
+    if not scene:
+        scene = str(target_scene_id or "").strip()
+    node = ""
+    for _key in _SOURCE_NODE_KEYS:
+        node = str(_p.get(_key) or "").strip()
+        if node:
+            break
+    if not node:
+        node = str(target_node or "").strip()
+    return scene, node
+
 
 def _source_seq_and_scope(payload) -> tuple:
     """从 payload 取源事件 seq 与其 scope（无则返回 ``(0, "")``）。
@@ -824,7 +850,9 @@ def _source_seq_and_scope(payload) -> tuple:
     return 0, ""
 
 
-def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str:
+def compute_source_dispatch_key(repository, issue_number, agent, payload,
+                                target_scene_id: str = "",
+                                target_node: str = "") -> str:
     """同源派发去重键：``a2asrc:<sha256(repo|issue|agent|basis)>``。
 
     ``basis`` 取值优先级：
@@ -834,11 +862,21 @@ def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str
        ``fingerprint`` 非空 → ``biz:<key>``；
     3. 两者皆无 → 返回空串（无法判定同源，不拦截；title/summary 仅佐证）。
 
+    Issue #7406：目标场景/节点（payload 显式优先，缺省用入参回落）追加到 basis，
+    使同一 source_seq 扇往不同场景的交棒各自成键；目标维度缺失时 basis 与旧格式
+    一致，缺场景的旧 payload 行为不变。
+
     命名空间 ``a2asrc:`` 与落库侧 ``a2afp:`` 指纹台账隔离，互不复用。
     """
     seq, scope = _source_seq_and_scope(payload)
+    scene, node = _source_target_scope(payload, target_scene_id, target_node)
+    dims = ""
+    if scene:
+        dims += f":scene:{scene}"
+    if node:
+        dims += f":node:{node}"
     if seq > 0:
-        basis = f"seq:{scope}:{seq}"
+        basis = f"seq:{scope}:{seq}{dims}"
     else:
         _p = payload if isinstance(payload, dict) else {}
         biz = ""
@@ -848,7 +886,7 @@ def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str
                 break
         if not biz:
             return ""
-        basis = f"biz:{biz}"
+        basis = f"biz:{biz}{dims}"
     repo = str(repository or "").strip().lower()
     num = _issue_num(issue_number)
     role = str(agent or "").strip().lower()
@@ -857,7 +895,9 @@ def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str
 
 
 def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict,
-                          event_seq: int, window_seconds: int | None = None) -> tuple:
+                          event_seq: int, window_seconds: int | None = None,
+                          target_scene_id: str = "",
+                          target_node: str = "") -> tuple:
     """原子抢占「同源派发权」；返回 ``(kind, info)``。
 
     - ``("claimed", 0)``：本事件获得派发权（已绑定事件 seq）；
@@ -867,7 +907,9 @@ def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict
 
     同源判据只取派发入口已携带的 ``payload``（``evt`` 的 payload/payload_raw），
     不再回读 ``events``：evt 未带同源键即视为无法判定同源（no_key 放行），避免
-    多余的事件直读。同源键复用 ``claim_dispatch_fingerprint`` 的
+    多余的事件直读。Issue #7406：``target_scene_id`` / ``target_node`` 作为
+    payload 缺场景时的回落值参与同源键，调用方通常传解析后的目标场景。
+    同源键复用 ``claim_dispatch_fingerprint`` 的
     ``UNIQUE(repo_key, fingerprint)`` 跨进程原子占位，并以 ``bind_event_seq`` 把
     「校验 + 置 running」合并进同一台账事务，杜绝 claim→bind 分属两事务期间崩溃
     残留 ``event_seq=0`` 空占位阻塞合法重派。同一事件 seq 再次到达时台账指向
@@ -879,7 +921,9 @@ def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict
         _seq = 0
     if _seq <= 0:
         return "no_key", 0
-    key = compute_source_dispatch_key(repo_key, issue_number, agent, payload)
+    key = compute_source_dispatch_key(
+        repo_key, issue_number, agent, payload,
+        target_scene_id=target_scene_id, target_node=target_node)
     if not key:
         return "no_key", 0
     kind, info = claim_dispatch_fingerprint(
@@ -902,7 +946,8 @@ def record_same_source_skip(repo_key: str, issue_number, agent: str, info: dict,
         _seq = 0
     detail = (f"target={agent} existing_seq={_seq} "
               f"status={(info or {}).get('status', '')} "
-              f"dedup_reason={(info or {}).get('dedup_reason') or 'same_source'}")
+              f"dedup_reason={(info or {}).get('dedup_reason') or 'same_source'} "
+              f"dedup_of_seq={_seq}")
     _t = str(title or "").strip()
     _s = str(summary or "").strip()
     if _t:

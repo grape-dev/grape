@@ -8,11 +8,12 @@
    MySQL 用 schema 限定名（grape_mgmt.xxx）。业务代码经此统一封装，对分 Schema 无感。
 3. 运行时 SQL 改写 qualify_sql()：把 SQL 中表名语法位置（FROM/JOIN/INTO/UPDATE/TABLE/TO 后）
    的注册表表名自动映射为前缀/schema 限定名；索引 DDL 的 `CREATE [UNIQUE] INDEX ... ON <表>`
-   单独定向改写（ON 不进通用关键字表，避免误改 JOIN...ON）；跳过单引号字符串字面量，避免数据值误改写。
-4. 灰度开关 schema_mode_enabled()：开启时启用改写（SQLite 前缀 / MySQL 限定）。
-   显式 GRAPE_SCHEMA_MODE 最优先；未设时按后端与拓扑取默认（SQLite 关闭；MySQL
-   统一拓扑开启、领域分库关闭）。t_*() 映射遵循开关：模式关闭返回裸表名，
-   模式开启返回前缀/限定名（保证 codemod 通道 B 产物在两种模式下均可用）。
+   单独定向改写（ON 不进通用关键字表，避免误改 JOIN...ON）；跳过单引号字符串字面量。
+4. 灰度开关 schema_mode_enabled()：显式 GRAPE_SCHEMA_MODE 最优先；未设置时按后端与
+   拓扑取默认（SQLite 关闭；MySQL 统一 Schema 拓扑开启、领域分库拓扑关闭，
+   拓扑可由 GRAPE_DB_TOPOLOGY=unified|split 显式声明或按主连接库名自动判定）。
+   t_*() 映射遵循开关：模式关闭返回裸表名，模式开启返回前缀/限定名
+   （保证 codemod 通道 B 产物在两种模式下均可用）。
 5. 迁移辅助：ensure_schemas()（MySQL CREATE SCHEMA IF NOT EXISTS）、
    migrate_sqlite_prefixes()（ALTER TABLE RENAME，保留数据）、migrate_mysql_schemas()（RENAME TABLE）。
 6. SQLite 连接代理 SchemaSQLiteDB：execute 入口统一过 qualify_sql（唯一写路径挂接点）。
@@ -60,6 +61,7 @@ _MGMT_TABLES = (
     # 4.1 附加/兼容表
     "user_credentials", "outbound_content_ledger",
     "grape_t_credential_reveal_log", "grape_t_schema_migrations", "unified_user_mapping",
+    "grape_t_security_keyring",
 )
 _RUNTIME_TABLES = (
     # 4.2 1-25（devops_agent_session runtime 视图复用 mgmt 物理表，不重复注册；
@@ -113,12 +115,12 @@ def _unified_topology_hint() -> bool:
 
     信号：
     - 显式 ``GRAPE_DB_TOPOLOGY=unified|split``（unified→True，split→False，覆盖自动检测）；
-    - 否则主连接库名 ∈ SCHEMAS 判定为统一拓扑。库名取自 ``mysql_config()``，
-      与连接本身同源（``DEVOPS_DB_URL`` → ``DEVOPS_DB_*`` → ``configs/db-backend.json``）。
+    - 否则主连接库名 ∈ SCHEMAS（``grape_mgmt`` / ``grape_runtime`` / ``grape_insight``）
+      判定为统一拓扑；库名取自 ``mysql_config()``，与实际连接同源
+      （``DEVOPS_DB_URL`` → ``DEVOPS_DB_*`` → ``configs/db-backend.json``）。
 
-    领域分库拓扑（一进程一库一实例，库名如 ``grape_dev_mgmt`` / ``grape_mgmt_db``）
-    两个信号都不命中——限定名指向的 schema 在本实例上不存在，开启 schema mode
-    必然 1142/1049。
+    领域分库拓扑（一进程一库一实例，库名如 ``<env>_mgmt`` / ``*_db``）两个信号都不命中：
+    这类拓扑下限定名指向的 schema 在本实例上不存在，开启 schema mode 必然 1142/1049。
     """
     import os
     topo = os.environ.get("GRAPE_DB_TOPOLOGY", "").strip().lower()
@@ -137,11 +139,11 @@ def schema_mode_enabled() -> bool:
     显式 GRAPE_SCHEMA_MODE 最优先（1/true/on/yes 开，0/false/off/no 关）；未设置时：
     - SQLite 恒关（前缀模式无单机隔离收益，且裸表引用会找不到前缀表）；
     - MySQL 且为统一 Schema 拓扑（``GRAPE_DB_TOPOLOGY=unified`` 或主连接库名
-      ∈ SCHEMAS）开启；
-    - MySQL 且为领域分库拓扑（库名不在 SCHEMAS 或未提供库名）关闭：限定名指向的
-      schema 在本实例不存在，开启即 DDL 失败（1142）。
+      ∈ SCHEMAS）默认开启；
+    - MySQL 且为领域分库拓扑（主连接库名不在 SCHEMAS 或未提供库名）默认关闭：
+      限定名指向的 schema 在本实例不存在，开启即 DDL 失败（1142）。
 
-    统一拓扑但主连接库名非默认三名时需显式 ``GRAPE_DB_TOPOLOGY=unified`` 开启。
+    统一拓扑但主连接库名非默认三名时，需显式 ``GRAPE_DB_TOPOLOGY=unified`` 开启。
     """
     import os
     raw = os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower()

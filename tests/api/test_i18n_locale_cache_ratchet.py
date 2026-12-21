@@ -23,7 +23,9 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '9c69cf00899031f4'# 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
+LOCALE_FINGERPRINT = '470628341db8c724'
+
+# 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
@@ -31,11 +33,19 @@ LOCALE_FINGERPRINT = '9c69cf00899031f4'# 页面 → (当前 cacheVer, 历史下�
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 # 2026-12-17：#7105 events 词条（fail_*_hint / btn_contact_human）改动入库，四页同步抬档。
+# 2026-12-19：管理端 reset-password 二次确认新增 users.admin_password_confirm /
+# users.admin_password_required，四页同步抬档并重算指纹。
+# 管理端 error.ADMIN_AUTH_UNAVAILABLE（admin_refresh/require_admin 503）与
+# error.ADMIN_REAUTH_REQUIRED / error.ADMIN_REAUTH_FAILED（reset-password step-up）词条入库，
+# 四页同步抬档并重算指纹。
 CACHE_VER = {
-    'index.html': ('229', '53'),
-    'admin.html': ('20261217-9', '20261114-23'),
-    'register.html': ('182', '45'),
-    'forgot.html': ('182', '45'),}
+    # 2026-12-21 轮1218-1 R1（MR !4348 D1 整改）：events 补 log_env_missing zh/en 两键，
+    # 四页同步抬档并重算指纹（key 此前只写在视图中文 DEFAULTS，语言包缺键）。
+    'index.html': ('234', '53'),
+    'admin.html': ('20261221-3', '20261114-23'),
+    'register.html': ('187', '45'),
+    'forgot.html': ('187', '45'),
+}
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
     "index.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",

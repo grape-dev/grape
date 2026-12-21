@@ -1963,13 +1963,16 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
     cred_map = {}
     def _put_row(r) -> None:
         (cid, cname, cdev, cscope, cowner_id, cowner_name, cstatus, clast,
-         clast_ip, crepo_key, corg_id, cspec, ccred_type, cplatform) = r
+         clast_ip, crepo_key, corg_id, cspec, ccred_type, cplatform) = r[:14]
         cred_map[cid] = {"name": cname, "device_name": cdev or "", "scope": cscope,
                          "owner_id": cowner_id or "", "owner_name": cowner_name or "",
                          "status": cstatus, "last_seen_at": clast, "last_ip": clast_ip or "",
                          "repo_key": crepo_key or "", "org_id": corg_id or "",
                          "spec": cspec or "",
-                         "cred_type": ccred_type or "worker", "platform": cplatform or ""}
+                         "cred_type": ccred_type or "worker", "platform": cplatform or "",
+                         # 远端 runtime 服务未升级时仍是旧列宽：缺列按「不限额」兜底，
+                         # 与存量默认值一致。
+                         "max_concurrent": int(r[14] or 0) if len(r) > 14 else 0}
 
     for r in rows:
         _put_row(r)
@@ -2184,6 +2187,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                         "health": _device_health(cred.get("status", "active"), cred.get("last_seen_at"), now),
                         "worker_version": _dev_wv,
                         "worker_version_stale": _dev_wv_stale,
+                        "max_concurrent": cred.get("max_concurrent", 0) or 0,
                         "runtimes": runtimes})
 
     # 本机直连引擎（credential_id=0）：关联到 runtime_credentials 中已有的主控机设备
@@ -2710,6 +2714,9 @@ class RuntimeCredBody(BaseModel):
     # 写 Provider；范围 1~20（与 sandbox-providers 面同口径，越界回落 10）。
     # 缺省 10；devbox 第四卡与通用沙箱凭据表单共用本通道。
     max_sandboxes: int = 10
+    # Issue #6734：worker（凭据）维度总并发上限。0=不限额；>=1=同凭据下全部引擎
+    # active 合计上限。创建时生效；-1=未提供（创建按 0 不限额，改名时不修改）。
+    max_concurrent: int = -1
 
 def _apply_credential_repo_keys(cid, repo_keys, scope: str = "") -> list[str]:
     """把绑定集合落到 runtime 域（Issue #5237），返回生效后的集合（已剥平台前缀）。
@@ -2833,6 +2840,13 @@ def create_runtime_credential(body: RuntimeCredBody,
     # 覆盖 '' 行，口径自洽。
     _cred_org_id = "" if _is_personal else str(_org_id or "")
     token = "rta_" + secrets.token_urlsafe(32)
+    # Issue #6734：worker 总并发上限（-1=未提供 → 0 不限额；负数一律归 0）。
+    try:
+        _wmc_cred = int(getattr(body, "max_concurrent", -1) or 0)
+    except (TypeError, ValueError):
+        _wmc_cred = 0
+    if _wmc_cred < 0:
+        _wmc_cred = 0
     # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
     # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
     from src.kernel.domain_read import runtime_lib as _rt_lib_cc
@@ -2853,7 +2867,8 @@ def create_runtime_credential(body: RuntimeCredBody,
                 _cc_hash, name, scope, _cc_owner_id, owner, repo_key, _cred_org_id,
                 cred_type=getattr(body, "cred_type", "worker") or "worker",
                 platform=getattr(body, "platform", "") or "",
-                credential_uid=_npuid_sb()))
+                credential_uid=_npuid_sb(),
+                max_concurrent=_wmc_cred))
             _cc_done = True
         except Exception as _e_cc:
             log.warning(f"create_runtime_credential via lib failed, fallback to local SQL: {_e_cc}")
@@ -2871,7 +2886,8 @@ def create_runtime_credential(body: RuntimeCredBody,
                 repo_key if scope == "repo" else "", owner, repo_key, _cred_org_id,
                 cred_type=getattr(body, "cred_type", "worker") or "worker",
                 platform=getattr(body, "platform", "") or "",
-                credential_uid=_npuid_sb2())
+                credential_uid=_npuid_sb2(),
+                max_concurrent=_wmc_cred)
         except Exception as e:
             raise HTTPException(status_code=500, detail={"code": 500, "message": f"生成失败: {e}"})
         if _cc_res.get("action") == "duplicate":
@@ -2996,6 +3012,20 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
             # P3-5f-3：runtime_credentials 在 runtime 域（改名仅动 active 行）
             from src.kernel.domain_read import runtime_lib as _rt_lib_rn
             from src.kernel import cross_write as _xw_rn
+            def _assert_rename_ok(_rn_rc: int) -> None:
+                """受影响行=0 时区分「不存在 / 非 active / 同名幂等」。
+                MySQL 只计数**实际变更**的行，把名字改成同值是 0 行；不能据此判失败，
+                否则「只改 max_concurrent」的 PUT 会先撞 400。
+                """
+                if _rn_rc:
+                    return
+                st = _rt.read_one_any("runtime_credential_name_status", (cid,))
+                if not st:
+                    raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+                if (st[1] or "") != "active":
+                    raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改名"})
+                # active 且 0 行 = 名称未变（同名幂等）→ 放行，继续同步 max_concurrent。
+
             _rn_n: dict = {}
             _rn_done = False
             _rt_rn = _rt_lib_rn(foreign_only=True)
@@ -3009,19 +3039,18 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
                     _rt_rn_ok, "runtime", "runtime_credential_rename", f"rc-rename:{cid}:{name}",
                     {"cid": str(cid), "name": name}, _apply_rn, log)
             if _rn_done:
-                _rn_rc = int(_rn_n.get("n") or 0)
-                if _rn_rc == 0:
-                    row = _rt.read_one_any("runtime_credential_exists", (cid,))
-                    if not row:
-                        raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
-                    raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改名"})
+                _assert_rename_ok(int(_rn_n.get("n") or 0))
             else:
                 # runtime_credentials 归运行域：改名写原语返回受影响行（任意拓扑）
-                if _rt.rename_runtime_credential(str(cid), name) == 0:
-                    row = _rt.read_one_any("runtime_credential_exists", (cid,))
-                    if not row:
-                        raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
-                    raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改名"})
+                _assert_rename_ok(_rt.rename_runtime_credential(str(cid), name))
+            # Issue #6734：同一 PUT 通道可同步 worker 总并发上限（-1=未提供→不修改，
+            # 0=不限额）。不能写 `x or -1`：0 会被吞成 -1 导致无法清空上限。
+            try:
+                _mc_new = int(getattr(body, "max_concurrent", -1))
+            except (TypeError, ValueError):
+                _mc_new = -1
+            if _mc_new >= 0:
+                _rt.set_runtime_credential_max_concurrent(str(cid), _mc_new)
             db.commit()
         except HTTPException:
             raise
@@ -3033,6 +3062,69 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
                 raise HTTPException(status_code=400, detail={"code": 400, "message": f"凭据名称已存在（全局唯一）: {name}"})
             raise HTTPException(status_code=500, detail={"code": 500, "message": f"改名失败: {e}"})
     return {"message": f"凭据已改名为 {name}"}
+
+class RuntimeCredMaxConcurrentBody(BaseModel):
+    # Issue #6734：worker（凭据）维度总并发上限。0=不限额；>=1=同凭据下全部引擎 active
+    # 合计上限。独立更新入口，不与改名耦合（避免 MySQL 同名改名 affected=0 的 400）。
+    max_concurrent: int = 0
+
+@router.put("/runtime-credentials/{cid}/max-concurrent", operation_id="settings_runtime_credential_max_concurrent", summary="Set worker max concurrency", description="Sets the worker-level total concurrency cap for a credential (0 = unlimited). Independent of rename; owner/scope unchanged.")
+def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurrentBody, user: dict = Depends(require_org_member)):
+    """设置凭据的 worker 维度总并发上限（0=不限额）。仅凭据 owner 可改，仅 active 凭据可改。
+
+    独立于改名通道：走 ``_any_cursor(write=True)``（单库/三库同一路由），不再复用改名
+    结果做影响行判定。
+    [架构守护 3.0 · #4348 A9 整改] 鉴权链与同文件 scope 端点同口径：
+    ``require_org_member`` + 凭据归属校验（owner_name 必须等于调用方 username），
+    修复先前仅 ``require_no_session_token``、任意已认证用户可改他人凭据并发上限
+    （设 1 满载 / 设 0 解除限额引发 OOM）的越权面。
+    """
+    from src.kernel.session_manager import db, db_lock
+    val = int(body.max_concurrent or 0)
+    if val < 0:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "max_concurrent 不能为负数"})
+    with db_lock:
+        st = _rt.read_one_any("runtime_credential_owner_status", (cid,))
+        if not st:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+        # [架构守护 3.0 · #4348 A9] 归属校验与 scope/revoke 端点同款：仅 owner 可改。
+        if (st[0] or "") != (user.get("username") or ""):
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改并发上限"})
+        if (st[1] or "") != "active":
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改并发上限"})
+        # [架构守护 3.0 · #4348 C3] 写前取旧值供审计（old/new）；缺列（未迁移老库）
+        # 时旧值按 0 记录，不阻断写。
+        # [架构守护 3.0 · #4348 A11 整改] 旧值取数改走 runtime owner 的具名查询
+        # `runtime_credential_max_concurrent`（_rt.read_one_any），禁止 mgmt 路由
+        # `db.cursor()` 直连 runtime_credentials 表：三库拓扑下 mgmt 连接读不到
+        # 该表，异常被吞后 old 值静默失真为 0，且形成 mgmt→runtime 跨域通道。
+        _mc_old = 0
+        try:
+            _r_old = _rt.read_one_any("runtime_credential_max_concurrent", (cid,))
+            if _r_old:
+                _mc_old = int(_r_old[0] or 0)
+        except Exception as _e_old:  # noqa: BLE001 - 审计旧值读取失败不阻断主写
+            log.warning(f"set_runtime_credential_max_concurrent: old value read failed "
+                        f"cid={cid}: {_e_old}")
+        try:
+            _rt.set_runtime_credential_max_concurrent(str(cid), val)
+            db.commit()
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail={"code": 500, "message": f"保存并发上限失败: {e}"})
+    # [架构守护 3.0 · #4348 C3 整改] 写操作落审计（口径对齐 runtime_credential_issued）：
+    # 记 cid、old/new、operator；审计失败不阻断写、只留 warning。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("runtime_credential_max_concurrent_set",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cid": str(cid), "old": _mc_old, "new": val})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断写
+        log.warning("runtime credential max-concurrent audit log failed: %s", _ae)
+    return {"message": f"并发上限已设为 {val}", "max_concurrent": val}
 
 class CredScopeBody(BaseModel):
     scope: str = "user"
@@ -3269,6 +3361,7 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
                  "last_seen_at": normalize_event_time(r[7]),
                  "created_at": normalize_event_time(r[8]),
                  "repo_key": from_repo_key(r[9] or ""),
+                 "max_concurrent": int(r[10] or 0) if len(r) > 10 else 0,
                  "repo_keys": _bare_repo_keys(_keys)})
         return {"credentials": _rc_out}
 

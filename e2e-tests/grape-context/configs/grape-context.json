@@ -1,0 +1,22 @@
+{
+  "min_regeneration_interval": 0,
+  "aggregate_interval_seconds": 86400,
+  "governance_interval_seconds": 3600,
+  "retry_backoff_base": 1,
+  "retry_backoff_cap": 5,
+  "publish_backoff_base": 1,
+  "publish_backoff_cap": 5,
+  "lock_ttl": 30,
+  "claim_lease_seconds": 60,
+  "scan_time_limit_seconds": 300,
+  "asset_timeout_seconds": 5,
+  "asset_max_images": 8,
+  "extractor_backend": "llm",
+  "llm": {
+    "base_url": "http://mock:8000/v1",
+    "model": "e2e-model",
+    "api_key_env": "GRAPE_CONTEXT_LLM_API_KEY",
+    "timeout": 30,
+    "max_images": 4
+  }
+}

@@ -65,8 +65,12 @@ EXPECTED_PUBLIC = {
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
     "issues_qa-conclusion": ("post", "/api/issues/{issue_id}/qa-conclusion"),
+    "issues_reactivate": ("post", "/api/issues/{issue_id}/reactivate"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
+    # Issue #6859：逐 (repo, PR) 审查锚点读写
+    "runtime_pr_review_anchor_get": ("get", "/api/runtime/pr-review-anchor"),
+    "runtime_pr_review_anchor_put": ("put", "/api/runtime/pr-review-anchor"),
     "a2a_handoff": ("post", "/api/a2a"),
     "a2a_status": ("get", "/api/a2a/status"),
     "a2a_base_sha_resolve": ("post", "/api/a2a/base-sha/resolve"),
@@ -276,6 +280,7 @@ EXPECTED_PUBLIC = {
     "issues_handoff_targets": ("get", "/api/issues/{issue_id}/handoff/targets"),
     "issues_list": ("get", "/api/issues/{owner}/{repo}"),
     "issues_list_attachments": ("get", "/api/issues/{issue_id}/attachments"),
+    "issues_scene_options": ("get", "/api/issues/{owner}/{repo}/scene-options"),
     "issues_mine": ("get", "/api/issues/mine"),
     "issues_pending-review": ("post", "/api/issues/{issue_id}/pending-review"),
     "issues_pipeline": ("get", "/api/issues/{owner}/{repo}/{number}/pipeline"),
@@ -499,6 +504,8 @@ EXPECTED_PUBLIC = {
     "settings_pipeline_mode_set": ("put", "/api/settings/pipeline-mode"),
     "settings_runtime_credential_create": ("post", "/api/settings/runtime-credentials"),
     "settings_runtime_credential_rename": ("put", "/api/settings/runtime-credentials/{cid}"),
+    # Issue #6734：worker（凭据）维度总并发上限独立更新入口
+    "settings_runtime_credential_max_concurrent": ("put", "/api/settings/runtime-credentials/{cid}/max-concurrent"),
     "settings_runtime_credential_revoke": ("post", "/api/settings/runtime-credentials/{cid}/revoke"),
     "settings_runtime_credential_scope": ("put", "/api/settings/runtime-credentials/{cid}/scope"),
     "settings_runtime_credentials": ("get", "/api/settings/runtime-credentials"),
@@ -662,8 +669,6 @@ EXPECTED_PUBLIC = {
     "auth_beta_apply_verified_identities": (
         "get", "/api/auth/beta-apply/verified-identities"),
     # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
-    "repos_webhook_rebuild": ("post", "/api/repos/{owner}/{repo_name}/webhook/rebuild"),
-    "repos_webhook_secret_generate": ("post", "/api/repos/{owner}/{repo_name}/webhook/secret"),
     "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
     # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
     "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
@@ -677,6 +682,9 @@ NOT_IN_CONTRACT = [
     "/api/feedback/list",                # 管理类（require_admin）
     "/api/feedback/stats",               # 管理类（require_admin）
     "/api/feedback/{fid}/status",        # 管理类（require_admin）
+    # Issue #7401：内部 webhook 运维路由不进公开契约（仅群组内会话触发）
+    "/api/repos/{owner}/{repo_name}/webhook/rebuild",
+    "/api/repos/{owner}/{repo_name}/webhook/secret",
 ]
 
 def _schema():

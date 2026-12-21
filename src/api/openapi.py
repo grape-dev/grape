@@ -143,6 +143,9 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     # review-pass / review-reject（Issue #4359）：session 族 = tk_ ∪ 接管 tko_（仅本仓+本 issue、
     # 仅 pass/reject），与 git-repo 传输端点同口径（#3620 先例）；用户级 grape_/JWT 仍 403。
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
+    # Issue #6905：中转/失败态回迁（awaiting_input/pending_review/failed → processing），
+    # 体内仅放行仓库作用域 worker 会话（tk_，AGENT_SELF），tko_/grape_/JWT 403。
+    "issues_reactivate",
     # QA 结论重登记/解除（Issue #6530）：体内 _session_devops_issue 强制 session（qa/sre），
     # 用户级 grape_/JWT 403——与 review-pass/reject 同口径，未登记会被 token_scope 误标 dual。
     "issues_qa-conclusion",

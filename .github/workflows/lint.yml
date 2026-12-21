@@ -768,6 +768,18 @@ jobs:
                             tests/mgmt/test_issue4301_workflows_scope_precheck.py \
                             tests/mgmt/test_d105m_workflows_capability.py \
                             tests/mgmt/test_github_oauth_scope.py
+      - name: Prompt boundary / policy gate regression (issue #7607/#7626)
+        # 本分支新增/修改的 prompt 边界、策略门禁、心跳指标与 insight 节点序列用例
+        # 必须进 CI 白名单；本 workflow 逐文件枚举、无全量 pytest 兜底。
+        run: |
+          python -m pytest -q tests/kernel/test_prompt_untrusted.py \
+                            tests/kernel/test_prompt_builder.py \
+                            tests/runtime/test_policy_fail_closed_and_metrics.py \
+                            tests/runtime/test_policy_heartbeat_metrics.py \
+                            tests/runtime/test_prompt_policy_runtime.py \
+                            tests/runtime/test_untrusted_prompt_other_paths.py \
+                            tests/insight/test_node_policy_observability.py
+
       - name: Node disk waterline / retention / claim guard regression (issue #4374)
         # PR #2259 第四轮复审 Required：本单 35 例新增回归（5 个文件）此前只在本地跑过，
         # lint.yml 逐族白名单与 worktree-archive-regression.yml 都按文件显式登记、全仓无
@@ -1294,6 +1306,19 @@ jobs:
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
 
+      - name: "Issue #7181 file service byte semantics / fs capability regression"
+        # PR #4054 复审 REQ-D15：本单新增套件与被改写的 test_hwcloud_acp 此前只在本地跑过
+        # ——本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：字节三态、仅
+        # 追加换行生效、新建文件权限（0666 & ~umask）、经符号链接写入落在目标上、硬链接
+        # 不断链、以及「声明了 fs 能力必须有 handler」被改坏都不会变红。与 PR 描述「测试」
+        # 段同一命令，PR 上可直接复算用例数。
+        # deselect：test_resolve_accepts_old_and_new_names 在目标基线 tip 4888d78260 即失败
+        # （aishell-worker 双名解析，instances 侧基线缺陷），与本单改动无交集；基线修复后删掉。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7181_file_byte_semantics.py \
+                            tests/runtime/test_hwcloud_acp.py \
+                            --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1511,6 +1536,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
 
+      - name: "Devbox sandbox ledger provider attribution regression (issue #7484)"
+        # Issue #7484：建箱对象漏 provider_id 会让台账行无归属，认领容量闸、僵尸箱
+        # 回收与吊销级联都定位不到该 Provider。本套件此前只在本地跑、未接 CI 白名单，
+        # async 直连上报分支的字段回归因此不可见。
+        run: |
+          python -m pytest -q tests/runtime/test_devbox_ledger_provider_id.py
+
       - name: "Sandbox engine probe cold-start timeout regression (issue #6212)"
         # Issue #6212：冷启动首次 `--version` 实测 12-15s，旧 15s 上限会撞边缘超时，
         # 超时又被静默折叠为「引擎不存在」并写 ok=true 负缓存。本步骤守住三条不变量：
@@ -1670,6 +1702,20 @@ jobs:
         # PR 声明的用例数也无法在 CI 上复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_6872_session_tmpdir_cross_call.py
+
+      - name: "Session tmpdir per-engine tool-call guard regression (issue #7320)"
+        # Issue #7320：guard 交付覆盖全部引擎（含自带 BASH_ENV 的串联）与非 bash 解释器
+        # （sh/dash/zsh/ksh 的 PATH 垫片）；块间删除声明目录即切换、事件按 task_id 可检索。
+        # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7320_session_tmpdir_guard_matrix.py
+
+      - name: "Session tmpdir anchor probe fallback regression (issue #7492)"
+        # Issue #7492：锚点（持久探针令牌）缺失不直接判只读——先在工作区持久目录写探针，
+        # 写成功按可写会话继续；写失败才输出可检索的只读原因；终态清理无临时目录/探针遗留。
+        # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7492_session_tmpdir_anchor_probe.py
 
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
