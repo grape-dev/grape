@@ -1829,7 +1829,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             f"**MANDATORY**: Read this SKILL.md with the read tool and strictly follow its instructions (do not skip reading or guess from the name).\n"
             f"If the SKILL.md instructs reading reference files under references/, read them as needed before you proceed.\n"
             f"If the skill directory is empty or files are missing (degraded delivery, see [Skill Materialization Notice] if present), "
-            f"fetch the skill content via `grape skills detail` or the platform skills API instead of proceeding without the skill.\n"
+            f"note that `grape skills detail` returns only the file manifest (`files`: paths/sizes), not script/reference bodies; "
+            f"recover the whole package via the `zip_url` in that detail response (download and extract it into the skills directory) "
+            f"instead of proceeding without the skill.\n"
             f"Execute the instructions directly - do not analyze or propose; just execute."
         )
 

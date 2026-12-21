@@ -10362,6 +10362,11 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
     try:
         if not issue_dir or not os.path.isdir(issue_dir):
             return False
+        from src.domains.runtime.engine.cleanup import workdir_has_active_task
+        if workdir_has_active_task(issue_dir, exclude_task_id=task_id):
+            log.info(f"workspace.cleanup PR dir deferred (active task reference) "
+                     f"pr={pr_number} agent={agent_type} path={issue_dir}")
+            return False
         _git_marker = os.path.join(issue_dir, ".git")
         _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
         if _has_git and is_git_agent(agent_type):

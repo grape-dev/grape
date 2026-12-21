@@ -1465,8 +1465,10 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         (f"3) 技能已物化到 `.grape-takeover-skills/{skill}/`（含 references/），直接读 SKILL.md 并遵守其中规则"
          f"（`.skills/` 是 worker 的目录，可能已过期或被清理，不要用；下文原始 prompt 里的 `.skills/` 路径请按此条替换）。"
          if (skill_ok and has_references) else
-         f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 而目录里没有时，"
-         "用 `grape skills detail` 取回。"),
+         f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 或 scripts/ "
+         "而目录里没有时，`grape skills detail` 只返回文件清单、不含正文，需用响应里的 `zip_url` "
+         "整包下载解压恢复（`grape skills search --q <skill>` -> `grape skills detail --skill_id "
+         "<id> --json-out` -> 下载 `zip_url` 解压到技能目录）。"),
     ]
     _pf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
            for x in (project_files or []) if x]

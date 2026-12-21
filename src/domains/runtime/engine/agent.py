@@ -3119,13 +3119,23 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
     cwd = task.get("cwd") or ""
     if not cwd or not _os.path.isdir(cwd):
         return
-    for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
-        _p = _os.path.join(cwd, _sub)
-        try:
-            if _os.path.isdir(_p):
-                _shutil.rmtree(_p, ignore_errors=True)
-        except Exception:
-            pass
+    # 同一 cwd 仍有其它未终态任务（共享工位/后继会话）→ 不删 .skills 等物化目录：
+    # 运行中任务的技能与脚本必须持续可读，清理只在该目录引用归零后执行。
+    _platform_keep = True
+    try:
+        from src.domains.runtime.engine.cleanup import workdir_has_active_task
+        _platform_keep = workdir_has_active_task(
+            cwd, exclude_task_id=task.get("id") or "")
+    except Exception:
+        _platform_keep = True
+    if not _platform_keep:
+        for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
+            _p = _os.path.join(cwd, _sub)
+            try:
+                if _os.path.isdir(_p):
+                    _shutil.rmtree(_p, ignore_errors=True)
+            except Exception:
+                pass
     try:
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(task.get("issue_id") or "")
@@ -3358,6 +3368,7 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     from src.domains.runtime.engine.skill_materialize import (
         emit_cli_card_pointer,
         is_soul_only_task,
+        skill_recovery_hint_text,
         write_skill_fallback,
     )
     if is_soul_only_task(task.get("skill") or "", env=env):
@@ -3490,7 +3501,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     f"({_fb_status.get('status')}): zip materialize failed ({_reason}); "
                     f"{_fb_status.get('detail', '')}. If skill files under this path are "
                     f"missing, fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"skills API before proceeding. "
+                    f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
                 if _fb_status.get("status") == "degraded":
                     write_skill_fallback(skill_dir, _target_skill,
                                          f"zip materialize failed: {_reason}",
@@ -3542,7 +3554,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     f"({_fb_status.get('status')}): skill_files materialize failed ({_reason}); "
                     f"{_fb_status.get('detail', '')}. If skill files under this path are "
                     f"missing, fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"skills API before proceeding. "
+                    f"{skill_recovery_hint_text(task.get('skill') or '', skill_dir)}")
                 if _fb_status.get("status") == "degraded":
                     write_skill_fallback(skill_dir, task.get("skill") or "",
                                          _reason, stage="skill_files")
@@ -3679,13 +3692,15 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
                     f"{_authoritative_root}/{_eff_name}/SKILL.md directly.")
             return prompt
         _fallback_dir = _env_dir or skill_dir
+        from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
         prompt += (
             f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_fallback_dir} "
             f"(degraded): skill '{_skill_name}' SKILL.md is not readable under the "
             f"injected skill path or DEVOPS_SKILLS_DIR on this worker; the injected "
             f"path may point to a directory that was never materialized here. "
             f"Fetch the skill via `grape skills detail` or the platform skills API "
-            f"before proceeding.")
+            f"before proceeding. "
+            f"{skill_recovery_hint_text(_skill_name, _fallback_dir)}")
         log.warning(f"[skill] #4186 no readable SKILL.md for '{_skill_name}' "
                     f"(skill_dir={skill_dir}, DEVOPS_SKILLS_DIR={_env_dir or 'unset'})")
         return prompt
@@ -3695,12 +3710,18 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             _exc_dir = str((env or {}).get("DEVOPS_SKILLS_DIR") or "").strip() \
                 or skill_dir
             if "[Skill Materialization Notice]" not in prompt:
+                from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
+                try:
+                    _exc_skill = str(task.get("skill") or "").strip()
+                except Exception:
+                    _exc_skill = ""
                 prompt += (
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_exc_dir} "
                     f"(degraded): prompt skill path normalization failed "
                     f"({_e}); the injected skill path may be unreadable. "
                     f"Fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"skills API before proceeding. "
+                    f"{skill_recovery_hint_text(_exc_skill, _exc_dir)}")
         except Exception as _e2:
             log.warning(f"[skill] #4186 degraded note append failed: {_e2}")
         return prompt

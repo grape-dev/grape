@@ -9411,10 +9411,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 if _mat.get("skill_id"):
                     _id_hint = (f" (fallback checker: "
                                 f"`grape skills detail --skill_id {_mat.get('skill_id')}`)")
+                from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
                 _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                          f"({_mat.get('status')}): {_mat.get('detail')}.{_id_hint} "
                          f"If skill files under this path are missing, fetch the skill via "
-                         f"`grape skills detail` or the platform skills API before proceeding.")
+                         f"`grape skills detail` or the platform skills API before proceeding. "
+                         f"{skill_recovery_hint_text(skill_name, skill_dir)}")
                 prompt += _note
                 log.warning(f"direct skill materialize {skill_name}: {_mat.get('status')} "
                             f"({_mat.get('detail')})")
@@ -9627,13 +9629,21 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
     try:
         ws = get_agent_workdir(repo_key, agent_type, issue_id or "", pr_number)
         import shutil as _shutil
-        for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
-            _p = os.path.join(ws, _sub)
-            try:
-                if os.path.isdir(_p):
-                    _shutil.rmtree(_p, ignore_errors=True)
-            except Exception:
-                pass
+        # 运行中任务仍引用该工位（含共享 cwd/后继会话）→ 保留 .skills 等物化目录。
+        _platform_keep = True
+        try:
+            from src.domains.runtime.engine.cleanup import workdir_has_active_task
+            _platform_keep = workdir_has_active_task(ws, exclude_task_id=task_id or "")
+        except Exception:
+            _platform_keep = True
+        if not _platform_keep:
+            for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
+                _p = os.path.join(ws, _sub)
+                try:
+                    if os.path.isdir(_p):
+                        _shutil.rmtree(_p, ignore_errors=True)
+                except Exception:
+                    pass
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(issue_id or "")
         _pr = _numeric_value(pr_number)
