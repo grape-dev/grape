@@ -753,7 +753,7 @@ def get_pipeline(owner: str, repo: str,
         from src.api.authz_pep_guard import guard_repo
         from src.kernel.repo_key import split_owner_repo
         _o, _r = split_owner_repo(repo_key)
-        guard_repo(user, "repo.pipeline.read", _o, _r, fail_closed=True)
+        guard_repo(user, "repo.pipeline.read", _o, _r)
     else:
         check_repo_access(user, repo_key)
 

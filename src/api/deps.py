@@ -943,11 +943,17 @@ def check_repo_access(user: dict, repo_key: str) -> None:
         from src.kernel.repo_key import split_owner_repo
         capability = current_capability.get()
         if not capability:
-            raise HTTPException(status_code=403, detail={
-                "code": 403, "error_code": "PERMISSION_DENIED",
-                "message": "API Key 需要显式能力绑定才能访问仓库"})
+            from src.api import authz_pep
+            if authz_pep.mode() == "enforce":
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "PERMISSION_DENIED",
+                    "message": "API Key 需要显式能力绑定才能访问仓库"})
+            log.warning("[AUTHZ] shadow api key capability missing; allow (observe only)")
+            return
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
         owner, repo = split_owner_repo(repo_key)
-        guard_repo(user, capability, owner, repo, fail_closed=True)
+        guard_repo(user, capability, owner, repo)
         return
     # ADR-2 注：takeover（tko_）**故意不在此列** → 走下面的真实 repo 校验。
     # 它带真实 user_id，managed_repos 可查；这样"接管 token 只能碰自己的仓库"由归属校验兜底，
@@ -992,6 +998,7 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
     if not uid or not repo_key:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to write this repository"})
     from src.kernel.repo_key import to_repo_key
+    from src.api import authz_pep
     rk = to_repo_key(repo_key)
     if auth_type == "api_key":
         # API Key 的写权威只看 Key 自己的能力绑定，不继承所有者的人类仓库关系。
@@ -999,7 +1006,10 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
             from src.api.authz_context import current_capability
             capability = current_capability.get()
         if not capability:
-            raise _repo_write_denied("", rk, "API_KEY_CAPABILITY_REQUIRED")
+            if authz_pep.mode() == "enforce":
+                raise _repo_write_denied("", rk, "API_KEY_CAPABILITY_REQUIRED")
+            log.warning("[AUTHZ] shadow api key write capability missing; allow")
+            return
         _allow, _reason = _repo_capability_grants(user, capability, rk)
         if _allow:
             return
@@ -1011,6 +1021,9 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
         if _allow:
             return
         raise _repo_write_denied(capability, rk, _reason)
+    if authz_pep.mode() != "enforce":
+        log.warning("[AUTHZ] shadow repo write without capability; allow")
+        return
     raise _repo_write_denied("", rk, "")
 
 
@@ -1034,27 +1047,28 @@ def _repo_scope(repo_key: str) -> str:
 
 
 def _repo_capability_grants(user: dict, capability: str, repo_key: str) -> tuple[bool, str]:
-    """按 authz 判定该用户对仓库的写能力；只认 PDP 结论，不看 shadow/off 的兜底放行。
+    """按 `GRAPE_AUTHZ_MODE` 判定写能力：off/shadow 放行（shadow 落流水），enforce 才按 PDP 结论。
 
-    shadow 模式的「记录但放行」是全局 PEP 的灰度手段，不是写权威的来源：这里直接问 PDP，
-    deny 即 deny；PDP 不可用按 503 上抛（fail-closed，不把 auth 故障混成 403）。
+    写闸门与全接口 PEP 共用配置档位：观察期 shadow 不拦业务写，转为 enforce 后恢复拦截。
+    PDP 不可用：shadow 记日志放行；enforce 按 503 上抛（不混成 403/放行）。
     """
     from src.api import authz_pep
     from src.api.authz_pep_guard import subject_for
-    from src.api.authz_pep import AuthzUnavailable
 
     subject, actor, credential = subject_for(user)
+    scope = _repo_scope(repo_key)
     try:
-        res = authz_pep.check(subject=subject, capability=capability,
-                             scope=_repo_scope(repo_key), actor=actor,
-                             credential=credential)
-    except AuthzUnavailable as exc:
+        allow, res = authz_pep.authorize(
+            subject=subject, capability=capability, scope=scope,
+            actor=actor, credential=credential,
+        )
+    except authz_pep.AuthzUnavailable as exc:
         raise HTTPException(status_code=503, detail={
             "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
             "message": str(exc)[:200], "capability": capability,
-            "scope": _repo_scope(repo_key),
+            "scope": scope,
         }) from exc
-    return bool(res.get("allow")), str(res.get("reason") or "")
+    return bool(allow), str(res.get("reason") or "")
 
 # D40/S60：刷新实现注册（渠道能力声明集中一处，替代调用点字符串相等；
 # 置于两个实现定义之后，模块导入时完成注册）

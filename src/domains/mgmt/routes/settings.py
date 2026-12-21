@@ -961,6 +961,17 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_jwt_only
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Key 名称不能超过 64 字符"})
 
     valid_until = _normalize_api_key_expiry(body.valid_until)
+    if not valid_until:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "VALID_UNTIL_REQUIRED",
+            "message": "新建 API Key 必须设置有效期（valid_until）",
+        })
+    from datetime import datetime as _dt, timezone as _tz
+    if _dt.fromisoformat(valid_until) <= _dt.now(_tz.utc):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "VALID_UNTIL_INVALID",
+            "message": "valid_until 必须晚于当前时间",
+        })
     result = generate_api_token(user["id"], name, valid_until=valid_until)
     if not result:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})

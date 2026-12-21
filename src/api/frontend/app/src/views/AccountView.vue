@@ -387,7 +387,7 @@
                   <option value="90">{{ t('validity_90') }}</option>
                   <option value="180">{{ t('validity_180') }}</option>
                   <option value="365">{{ t('validity_365') }}</option>
-                  <option value="forever">{{ t('validity_forever') }}</option>
+                  <!-- 新建 Key 必须设置有效期；存量永久 Key 的展示仍用 validity_forever -->
                 </select>
                 <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
                   {{ t('generate_key_btn') }}

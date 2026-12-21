@@ -274,7 +274,7 @@ def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 def role_capabilities(role_id: str, org_id: str = "",
                       user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.role.read", _org(org_id), fail_closed=True)
+        guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         return authz_local.role_capabilities(role_id, org_id)
 
     return _run(run)
@@ -335,7 +335,7 @@ class SimulateKeyBody(BaseModel):
 def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_or_api_key)):
     """角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。"""
     def run():
-        guard_scope(user, "org.role.read", _org(req.org_id), fail_closed=True)
+        guard_scope(user, "org.role.grant", _org(req.org_id), fail_closed=True)
         from src.domains.authz import service
 
         old = {c.get("code") for c in

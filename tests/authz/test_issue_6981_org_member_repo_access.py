@@ -182,16 +182,26 @@ def test_external_collaborator_keeps_user_repos_path():
     assert listed == {COLLAB_REPO}
 
 
-def test_read_only_member_write_is_denied_with_capability_scope():
-    """AC-03：org-member 调写接口 → 403 PERMISSION_DENIED，带 capability/scope。"""
+def test_read_only_member_write_is_denied_with_capability_scope(tmp_path, monkeypatch):
+    """AC-03：enforce 下 org-member 调写接口 → 403 PERMISSION_DENIED，带 capability/scope。"""
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
     from src.api.deps import check_repo_write_access
+    from src.domains.authz import db as authz_db, membership_sync, service
 
-    user = {"id": MEMBER_UID, "auth_type": "jwt"}
-    resp = _denied(check_repo_write_access, user, MEMBER_EMPTY_REPO, "repo.settings.write")
-    assert resp.status_code == 403
-    assert resp.detail["error_code"] == "PERMISSION_DENIED"
-    assert resp.detail["capability"] == "repo.settings.write"
-    assert resp.detail["scope"] == f"org:{ORG}/repo:member-empty"
+    authz_db.reset()
+    authz_db.init()
+    service.seed_min()
+    try:
+        membership_sync.sync_member(ORG, MEMBER_UID, "member")
+        user = {"id": MEMBER_UID, "auth_type": "jwt"}
+        resp = _denied(check_repo_write_access, user, MEMBER_EMPTY_REPO, "repo.settings.write")
+        assert resp.status_code == 403
+        assert resp.detail["error_code"] == "PERMISSION_DENIED"
+        assert resp.detail["capability"] == "repo.settings.write"
+        assert resp.detail["scope"] == f"org:{ORG}/repo:member-empty"
+    finally:
+        authz_db.reset()
 
 
 def test_member_with_repo_admin_binding_can_write(tmp_path, monkeypatch):

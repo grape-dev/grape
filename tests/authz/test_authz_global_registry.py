@@ -92,27 +92,45 @@ def _repo_middleware_app() -> FastAPI:
     return app
 
 
-def test_off_mode_api_key_repo_policy_and_context(monkeypatch):
-    """off 模式仍保持 API Key 显式授权语义，并写入路由能力上下文。"""
+def test_api_key_repo_policy_follows_configured_mode(monkeypatch, caplog):
+    """API Key 策略受 GRAPE_AUTHZ_GLOBAL 控制：off 跳过、shadow 记流水放行、enforce 才拦。"""
     from fastapi.testclient import TestClient
     from src.api import authz_global, authz_pep, deps
 
-    monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "off")
-    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
     user = {"id": "key-owner", "auth_type": "api_key", "username": "ci"}
     monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin", lambda request: user)
+    calls: list[dict] = []
     verdict = {"allow": True, "reason": "OK"}
-    monkeypatch.setattr(authz_pep, "check", lambda **kw: verdict)
+
+    def _check(**kw):
+        calls.append(kw)
+        return dict(verdict)
+
+    monkeypatch.setattr(authz_pep, "check", _check)
     app = _repo_middleware_app()
     authz_global.install(app)
     with TestClient(app) as client:
+        # off：不判定、不拦，仍写入路由能力上下文
+        monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "off")
         r = client.get("/api/issues/acme/web")
         assert r.status_code == 200
         assert r.json()["capability"] == "repo.issue.read"
-        verdict.clear()
+        assert calls == []
+
+        # shadow：判定 deny 也只记录（落流水 + warning），不拦
+        monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "shadow")
         verdict.update({"allow": False, "reason": "NO_GRANT"})
+        with caplog.at_level("WARNING"):
+            shadow = client.get("/api/issues/acme/web")
+        assert shadow.status_code == 200
+        assert len(calls) == 1
+        assert "shadow api key deny" in caplog.text
+
+        # enforce：deny → 403；PDP 不可用 → 503
+        monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "enforce")
         denied = client.get("/api/issues/acme/web")
         assert denied.status_code == 403
+        assert denied.json()["detail"]["error_code"] == "PERMISSION_DENIED"
 
         def _unavailable(**kw):
             raise authz_pep.AuthzUnavailable("pdp down")

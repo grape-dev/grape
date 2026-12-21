@@ -4305,7 +4305,7 @@ def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_
         from src.api.authz_pep_guard import guard_repo
         from src.kernel.repo_key import split_owner_repo
         _o, _r = split_owner_repo(repo_key)
-        guard_repo(user, "repo.settings.read", _o, _r, fail_closed=True)
+        guard_repo(user, "repo.settings.read", _o, _r)
     else:
         _check_repo_read(user, repo_key)
     _has = bool(repo_has_bot_credential(repo_key))

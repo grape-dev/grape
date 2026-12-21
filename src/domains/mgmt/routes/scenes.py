@@ -236,7 +236,7 @@ def _require_scene_repo_read(user: dict, repo_key: str) -> None:
         from src.api.authz_pep_guard import guard_repo
         from src.kernel.repo_key import split_owner_repo
         owner, repo = split_owner_repo(repo_key)
-        guard_repo(user, "repo.scene.read", owner, repo, fail_closed=True)
+        guard_repo(user, "repo.scene.read", owner, repo)
         return
     from src.api.deps import check_repo_access
     check_repo_access(user, repo_key)
@@ -249,7 +249,7 @@ def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo
         from src.api.authz_pep_guard import guard_repo
         from src.kernel.repo_key import split_owner_repo
         owner, repo = split_owner_repo(repo_key)
-        guard_repo(user, capability, owner, repo, fail_closed=True)
+        guard_repo(user, capability, owner, repo)
         return
     from src.api.deps import check_repo_write_access
     check_repo_write_access(user, repo_key, capability)
