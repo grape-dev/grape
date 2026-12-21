@@ -9329,8 +9329,22 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             result_validity_error_entry)
         _err_items.append(result_validity_error_entry(
             _rv_result, (task or {}).get("skill") or ""))
-    _err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
-               if _err_items else {})
+    # errors 是整列替换：先把库里已写的条目读回来合并，否则交接闸门早先写下的
+    # HANDOFF_MISSING 会被本次结构化错误项挤掉。槽位仍由同一裁剪器约束。
+    _err_kw = {}
+    if _err_items:
+        from src.domains.runtime.engine.transient_retry import (
+            _prune_task_errors, parse_task_errors)
+        _prior = []
+        try:
+            with db_lock:
+                _row = _rt_db.cursor().execute(
+                    "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            _prior = parse_task_errors(_row[0] if _row else None)
+        except Exception as _ep:  # noqa: BLE001 - 读不到就只写本次条目，不阻断收尾
+            log.warning(f"complete_task: read prior errors failed task={task_id}: {_ep}")
+        _merged = _prior + [e for e in _err_items if e not in _prior]
+        _err_kw = {"errors": json.dumps(_prune_task_errors(_merged), ensure_ascii=False)}
     # Issue #6026：账号安全策略拦截 → 终态「需人工处理」(blocked)，不得为 completed；
     # 事件侧仍按 failed 归档（失败归因通道不变）。
     # Issue #6405：疑似退化输出同样转 blocked 人工复核；结构损坏/零交付按 failed。
@@ -9345,19 +9359,18 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             result_validity_demotion)
         _category_kw["failure_category"] = (
             result_validity_demotion(_rv_result).get("failure_category") or "")
-    # Issue #7026：缺交接自愈终态标记——唯一收口点（成功终态且终态写入前，保证
-    # 「任务已 completed」与「已恢复」对下一次指标求值同时可见）；失败/blocked/
-    # 瞬时重试回队不经过（终态非 completed 或已提前 return）。端点与流收尾路径
-    # 均汇总到这里，禁止在 routes/tasks.py 或 _finalize_stream_end_locked 另写一份。
+    update_task_status(task_id, _task_terminal_status,
+                       exit_code=exit_code, result_text=result_text or "",
+                       usage_json=json.dumps(usage or {}), **_err_kw, **_category_kw)
+    # Issue #7026：缺交接自愈终态标记——唯一收口点。errors 整列写入会覆盖本标记，
+    # 所以只在终态与 errors 都已落库之后追加；仅成功终态（completed）需要判定，
+    # 失败 / blocked / 瞬时重试回队不在此列。
     if _task_terminal_status == "completed" and task:
         try:
             from src.domains.runtime.handoff_guard import mark_handoff_recovered
             mark_handoff_recovered(task)
         except Exception as _hr:  # noqa: BLE001 - 标记失败只影响可见性，不阻断收尾
             log.warning(f"complete_task: handoff recovered mark failed task={task_id}: {_hr}")
-    update_task_status(task_id, _task_terminal_status,
-                       exit_code=exit_code, result_text=result_text or "",
-                       usage_json=json.dumps(usage or {}), **_err_kw, **_category_kw)
     # Issue #4023：任务成功完成即打断「同 issue 连续失败」链（下一轮失败重新计数）。
     if exit_code == 0 and task:
         try:

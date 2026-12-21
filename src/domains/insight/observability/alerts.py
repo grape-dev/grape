@@ -266,6 +266,12 @@ SEED_RULES: List[Dict[str, Any]] = [
     },
 ]
 
+#: Issue #7026 之前的 completed_no_handoff 默认描述。只用于识别还没刷新的存量行：
+#: 与 SEED_RULES 的当前描述逐字不同，运维改过的其它文案不匹配、不覆盖。
+COMPLETED_NO_HANDOFF_LEGACY_DESC = (
+    "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
+    "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）")
+
 _COMPARATORS = {
     "gt": lambda v, t: v > t,
     "gte": lambda v, t: v >= t,
@@ -421,6 +427,23 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule legacy migrate failed: {e}")
+        # Issue #7026 迁移：completed_no_handoff 口径从「平台自动补派」改为「原会话续跑自愈」。
+        # seed 只插不改，已部署行仍是旧文案；仅在 description 仍等于旧默认值时刷新，
+        # 运维改过的描述不动（同 5xx 迁移的约定）。
+        try:
+            c.execute("SELECT id, description FROM obs_alert_rules "
+                      "WHERE name='completed_no_handoff'")
+            stale = c.fetchone()
+            current = next((r["description"] for r in SEED_RULES
+                            if r["name"] == "completed_no_handoff"), "")
+            if stale and current and stale[1] == COMPLETED_NO_HANDOFF_LEGACY_DESC:
+                c.execute("UPDATE obs_alert_rules SET description=? WHERE id=?",
+                          (current, stale[0]))
+                if c.rowcount:
+                    log.warning("obs alert rule completed_no_handoff description migrated")
+                    n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule completed_no_handoff migrate failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))
