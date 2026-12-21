@@ -681,8 +681,11 @@ def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
         else:
             retry = _probe_hermes_acp_once(cli_path, deadline=_retry_deadline)
         if retry.get("status") != "fail":
-            retry["output"] = (str(retry.get("output", "")) +
-                               " (retried after cold-start timeout)").strip()
+            _retry_suffix = (
+                " (retried after stale probe session reset)"
+                if result.get("retry_reason") == "stale_probe_session"
+                else " (retried after cold-start timeout)")
+            retry["output"] = (str(retry.get("output", "")) + _retry_suffix).strip()
             retry["latency"] = round(float(retry.get("latency", 0) or 0), 1)
             return retry
         # 两次都失败：把第一次的原因保留下来（第二次可能只是排队更久）
@@ -743,32 +746,48 @@ def _probe_session_key(cli_path: str) -> str:
 
 
 def _probe_session_fingerprint(cli_path: str) -> str:
-    """探针会话的凭据/配置指纹：配置或模型 key 变了，旧会话就不能复用。
+    """探针会话的凭据/配置指纹：只随“当前 Hermes 实际读取的配置/凭据”变化。
 
-    Hermes 会话绑定创建时的 launch credentials；key/env 轮换或 config 改动后，
-    复用旧会话会在 prompt 被拒。指纹只用于判断“这个桶还属于当前配置吗”，
-    不改变任何探活网络行为。
+    指纹 = config.yaml/.env 原文 + Hermes 配置引用到的变量（以及常见 provider
+    API key）的当前环境值。无关环境变量抖动不会触发会话重建；config/env 变了
+    旧会话的 launch credentials 就不再有效，需要作废重建。
     """
     import hashlib as _hashlib
+    import re as _re
     h = _hashlib.sha256()
     h.update((cli_path or "").encode("utf-8", errors="replace"))
     hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    h.update(hermes_home.encode("utf-8", errors="replace"))
+    names = {
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "QWEN_API_KEY",
+        "DASHSCOPE_API_KEY", "OPENROUTER_API_KEY",
+    }
     for name in ("config.yaml", ".env"):
         fp = os.path.join(hermes_home, name)
         try:
             with open(fp, "rb") as _f:
-                h.update(name.encode("ascii"))
-                h.update(_f.read())
+                raw = _f.read()
         except OSError:
-            pass
-    for k in sorted(os.environ):
-        ku = k.upper()
-        if ("API_KEY" in ku or ku.startswith(
-                ("HERMES_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "GEMINI_",
-                 "QWEN_", "CUSTOM_"))):
+            continue
+        h.update(name.encode("ascii"))
+        h.update(raw)
+        text = raw.decode("utf-8", errors="replace")
+        for m in _re.finditer(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                text):
+            names.add(m.group(1) or m.group(2))
+        if name == ".env":
+            for line in text.splitlines():
+                m = _re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+                if m:
+                    names.add(m.group(1))
+    for k in sorted(names):
+        val = os.environ.get(k)
+        if val is not None:
             h.update(k.encode("utf-8", errors="replace"))
             h.update(b"=")
-            h.update(os.environ[k].encode("utf-8", errors="replace"))
+            h.update(val.encode("utf-8", errors="replace"))
             h.update(b"\0")
     return h.hexdigest()
 
@@ -828,40 +847,13 @@ def _probe_session_id_load(cli_path: str) -> str:
     return sid if isinstance(sid, str) else ""
 
 
-def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
-    """写回探针 sessionId（原子替换）；失败只 ``log.debug``，返回 False。
-
-    原子性：先写临时文件再 ``os.replace``——并发探针（worker 周期探测 + insight
-    循环）不会读到半截 JSON。复审 F5：临时文件用 ``tempfile.mkstemp`` 在目标目录内
-    生成，名字含进程 + 线程 + 随机后缀（此前仅 pid，同进程两个线程并发写会撞同名
-    tmp）。失败不抛：探活语义不受状态文件影响。
-    """
+def _probe_session_state_write(path: str, data: dict) -> bool:
+    """原子写回整个 probe-session.json；调用方需持有 ``_probe_session_state_lock``。"""
     import json as _json
     import tempfile as _tempfile
-    if not session_id:
-        return False
-    path = _probe_session_state_path()
-    if not path:
-        return False
     parent = os.path.dirname(path)
     tmp = ""
     try:
-        data: dict = {"version": 1, "sessions": {}}
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as _f:
-                    _existing = _json.load(_f)
-                if isinstance(_existing, dict) and isinstance(_existing.get("sessions"), dict):
-                    data["sessions"].update(_existing["sessions"])
-            except (OSError, ValueError) as _e:
-                # 既有文件损坏/不可读：放弃合并（只保留本次桶），不让写回失败
-                log.debug(f"probe session state merge skipped ({path}): "
-                          f"{type(_e).__name__}: {_e}")
-        data["sessions"][_probe_session_key(cli_path)] = {
-            "sessionId": session_id,
-            "fingerprint": _probe_session_fingerprint(cli_path),
-            "updatedAt": _time_mod.strftime("%Y-%m-%dT%H:%M:%SZ", _time_mod.gmtime()),
-        }
         if parent:
             os.makedirs(parent, exist_ok=True)
         _fd, tmp = _tempfile.mkstemp(
@@ -873,8 +865,7 @@ def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
         tmp = ""
         return True
     except (OSError, TypeError, ValueError) as _e:
-        # 目录不可写/磁盘满/家目录只读 → 降级为每轮 session/new（现状语义）
-        log.debug(f"probe session state not writable ({path}): {type(_e).__name__}: {_e}")
+        log.debug(f"probe session state write failed ({path}): {type(_e).__name__}: {_e}")
         if tmp:
             try:
                 os.unlink(tmp)
@@ -883,54 +874,96 @@ def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
         return False
 
 
-def _probe_session_id_delete(cli_path: str) -> bool:
-    """删除探针会话状态中某个 cli_path 的持久化 sessionId（原子替换）。
+def _probe_session_state_lock(path: str):
+    """跨进程互斥锁（独立 .lock 文件 + flock），保护状态文件的读-改-写。"""
+    import contextlib as _contextlib
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
 
-    用途：复用的会话在 prompt 阶段被服务端拒绝（典型：凭据/模型路由轮换后
-    Hermes 报 launch_credentials_unavailable，ACP 只回 admitted_turn_failed）。
-    此时必须丢掉旧桶，下一轮（或同一次探活的回退重试）走 session/new 重建，
-    不能让陈旧 sessionId 反复把探活钉在 fail。未命中/文件损坏/不可写均静默
-    返回 False，不影响探活主流程。
+    @_contextlib.contextmanager
+    def _locked():
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    return _locked()
+
+
+def _probe_session_id_save(cli_path: str, session_id: str, fingerprint: str = "") -> bool:
+    """写回探针 sessionId（锁内读-改-写 + 原子替换）；失败只 debug 并返回 False。
+
+    ``fingerprint`` 可由调用方传入（单次探活只算一次）；不传时按当前配置计算。
     """
     import json as _json
-    import tempfile as _tempfile
+    if not session_id:
+        return False
     path = _probe_session_state_path()
     if not path:
         return False
+    _fp = fingerprint or _probe_session_fingerprint(cli_path)
+    try:
+        with _probe_session_state_lock(path):
+            data: dict = {"version": 1, "sessions": {}}
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as _f:
+                        _existing = _json.load(_f)
+                    if isinstance(_existing, dict) and isinstance(_existing.get("sessions"), dict):
+                        data["sessions"].update(_existing["sessions"])
+                except (OSError, ValueError) as _e:
+                    log.debug(f"probe session state merge skipped ({path}): "
+                              f"{type(_e).__name__}: {_e}")
+            data["sessions"][_probe_session_key(cli_path)] = {
+                "sessionId": session_id,
+                "fingerprint": _fp,
+                "updatedAt": _time_mod.strftime("%Y-%m-%dT%H:%M:%SZ", _time_mod.gmtime()),
+            }
+            return _probe_session_state_write(path, data)
+    except OSError as _e:
+        log.debug(f"probe session state not writable ({path}): {type(_e).__name__}: {_e}")
+        return False
+
+
+def _probe_session_id_delete(cli_path: str) -> bool:
+    """删除状态文件里某个 cli_path 的会话桶（锁内读-改-写 + 原子替换）。"""
+    import json as _json
+    path = _probe_session_state_path()
+    if not path or not os.path.exists(path):
+        return False
     key = _probe_session_key(cli_path)
     try:
-        with open(path, "r", encoding="utf-8") as _f:
-            data = _json.load(_f)
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError) as _e:
-        log.debug(f"probe session state unreadable on delete ({path}): {type(_e).__name__}: {_e}")
-        return False
-    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
-        return False
-    if key not in data["sessions"]:
-        return False
-    data["sessions"].pop(key, None)
-    parent = os.path.dirname(path)
-    tmp = ""
-    try:
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        _fd, tmp = _tempfile.mkstemp(
-            dir=parent or ".", prefix=".probe-session-", suffix=".tmp")
-        os.close(_fd)
-        with open(tmp, "w", encoding="utf-8") as _f:
-            _json.dump(data, _f)
-        os.replace(tmp, path)
-        tmp = ""
-        return True
-    except (OSError, TypeError, ValueError) as _e:
-        log.debug(f"probe session state delete failed ({path}): {type(_e).__name__}: {_e}")
-        if tmp:
+        with _probe_session_state_lock(path):
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                with open(path, "r", encoding="utf-8") as _f:
+                    data = _json.load(_f)
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError) as _e:
+                log.debug(f"probe session state unreadable on delete ({path}): "
+                          f"{type(_e).__name__}: {_e}")
+                return False
+            if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+                return False
+            if key not in data["sessions"]:
+                return False
+            data["sessions"].pop(key, None)
+            return _probe_session_state_write(path, data)
+    except OSError as _e:
+        log.debug(f"probe session state delete failed ({path}): {type(_e).__name__}: {_e}")
         return False
 
 
@@ -963,6 +996,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
                 "retryable": False}
 
     start = _time_mod.time()
+    _probe_fp = _probe_session_fingerprint(agent_cmd)
     proc = None
     # 探针 cwd（try 内赋值，finally 清理需判空）。Issue #6187：正常走固定目录
     # （is_temp=False，绝不删除）；仅家目录不可写时回落临时目录并由 finally 回收。
@@ -1081,7 +1115,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         _persisted_sid = _probe_session_id_load(agent_cmd)
         _persisted_entry = _probe_session_entry_load(agent_cmd) if _persisted_sid else {}
         _persisted_fp = str(_persisted_entry.get("fingerprint") or "")
-        if _persisted_sid and _persisted_fp and _persisted_fp != _probe_session_fingerprint(agent_cmd):
+        if _persisted_sid and _persisted_fp and _persisted_fp != _probe_fp:
             # 凭据/配置已变，旧 session 的 launch credentials 不再有效；直接换新会话，
             # 不去 resume 一个注定被拒的旧会话。
             log.info(f"hermes probe credential/config fingerprint changed for {agent_cmd}; "
@@ -1125,7 +1159,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
                         "error": "ACP session/new: response missing sessionId",
                         "retryable": False}
             # 持久化新 id：下一轮起走 resume（写失败静默降级为每轮新建，不影响本次结果）
-            _probe_session_id_save(agent_cmd, _sid)
+            _probe_session_id_save(agent_cmd, _sid, _probe_fp)
 
         # 3. session/prompt "hi" — 端到端验证 provider + 模型推理（真实 sessionId）
         _send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
@@ -1148,8 +1182,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             _stale_reuse = _session_step == "session/resume"
             _retry_fresh = False
             if _stale_reuse:
-                _cur_fp = _probe_session_fingerprint(agent_cmd)
-                if not _persisted_fp or _persisted_fp != _cur_fp:
+                if not _persisted_fp or _persisted_fp != _probe_fp:
                     # 旧状态（无指纹）或指纹已变：允许清一次并回退 session/new；
                     # 新桶会带上指纹，后续即使 provider 持续故障也不会每轮新建会话。
                     log.info(f"hermes probe stale session/resume rejected ({_err[:160]}); "
@@ -1159,8 +1192,11 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
                 else:
                     log.info("hermes probe resumed session prompt failed with matching "
                              "credential fingerprint; keeping session to avoid session churn")
-            return {"status": "fail", "latency": latency,
-                    "error": f"ACP prompt error: {_err}", "retryable": _retry_fresh}
+            _fail = {"status": "fail", "latency": latency,
+                     "error": f"ACP prompt error: {_err}", "retryable": _retry_fresh}
+            if _retry_fresh:
+                _fail["retry_reason"] = "stale_probe_session"
+            return _fail
 
         latency = round(_time_mod.time() - start, 1)
         _stop = (_prompt_resp.get("result") or {}).get("stopReason", "unknown")
