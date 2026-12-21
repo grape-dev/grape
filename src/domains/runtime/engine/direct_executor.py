@@ -1215,11 +1215,31 @@ if (_delivery_ctx or _pr_num) else "",
     # Issue #2225：direct 模式与 worker 同机执行，直接落会话级唯一暂存目录（缺失回退 mktemp）。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, inject_session_tmpdir_env, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir,
+            inject_session_tmpdir_env, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        env_extra.setdefault("GRAPE_ENGINE_NAME", backend or inst_name or "")
         inject_session_tmpdir_env(env_extra, task_id or f"d_{seq}")
         ensure_session_tmpdir(env_extra, task_id or f"d_{seq}", workspace=ws)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env_extra, workspace=ws)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # fail-closed 置 failed，不再把已消失/不可写的 TASK_TMPDIR 交给下游工具调用。
+        _tmp_msg = (f"[session_tmpdir_unavailable] Issue #{_gnum or '?'} {agent_type} "
+                    f"任务临时目录不可用：{_tmp_e}")
+        log.error(f"Exec agent: {_tmp_msg}")
+        if task_id:
+            try:
+                from src.domains.runtime.engine.service import fail_task as _fail_tmp
+                _fail_tmp(task_id, _tmp_msg, exit_code=1)
+            except Exception as _ft_e:
+                log.warning(f"Exec agent: fail_task for session tmpdir failed: {_ft_e}")
+        _fail_event(seq, _tmp_msg, diag={
+            "code": "session_tmpdir_unavailable", "agent_type": agent_type,
+            "repo_key": repo_key, "issue_number": str(_gnum),
+            "reason": str(_tmp_e)[:300]})
+        return
     except Exception as _tmp_e:
         log.warning(f"Exec agent: session tmpdir ensure failed: {_tmp_e}")
 

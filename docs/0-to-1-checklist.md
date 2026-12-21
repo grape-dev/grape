@@ -11,23 +11,28 @@
 | 检查项 | 操作 | 期望结果 | 失败排查 |
 |--------|------|----------|----------|
 | Python 版本 | `python3 --version` | `>= 3.10`（如 3.10.x / 3.11.x / 3.12.x） | 低于 3.10 升级：`apt install python3.12` 等；启动时会有显式提示 |
-| Node.js（Agent CLI 可选） | `node --version` | `>= 18` | 不装 Node 时可用 Python 版 CLI |
+| Node.js 与 npm | `node --version`、`npm --version` | Node.js `^20.19.0` 或 `>=22.12.0`，npm 可用 | 从源码构建前端需要两者，见[环境要求](../SETUP.HUMAN.zh.md) |
 | Git | `git --version` | 任意较新版本 | 安装 git |
 
 ## 阶段 1 · 拉取代码与依赖
 
+克隆并进入仓库后，可直接运行 `python3 quickstart.py --foreground`。脚本会安装依赖、构建前端并启动服务。仅试运行时，保持终端打开，在另一个终端执行阶段 3 的健康检查。要使用 OAuth 登录，请先完成阶段 2 的配置，再启动服务。手动安装时按阶段 1 至 3 逐项执行。
+
 | 检查项 | 操作 | 期望结果 | 失败排查 |
 |--------|------|----------|----------|
-| 拉取仓库 | `git clone https://github.com/grape-dev/grape.git && cd grape` | 仓库文件齐全 | 网络抖动时重试；或配置代理/镜像（见 README「国内镜像加速」与下方「网络建议」） |
+| 拉取仓库 | `git clone https://github.com/grape-dev/grape.git && cd grape` | 仓库文件齐全 | 网络不稳定时可换用 [GitCode](https://gitcode.com/grape-dev/grape.git) |
 | 创建虚拟环境 | `python3 -m venv .venv && source .venv/bin/activate` | venv 创建成功 | 确认 Python >= 3.10 |
-| 安装依赖 | `pip install -r requirements-local.txt`（最小集）/ `-r requirements.txt`（完整） | 无报错 | 网络慢：`-i https://mirrors.aliyun.com/pypi/simple/`；或 `pip config set global.index-url` |
+| 安装依赖 | `python -m pip install -r requirements.txt` | 无报错 | 网络慢时加 `-i https://mirrors.aliyun.com/pypi/simple/` |
+| 构建前端 | `(cd src/api/frontend/app && npm ci && npm run build)` | 生成 `static-dist` 和 `shell-dist` | 核对 Node.js 版本和 npm 错误输出 |
 
 > 网络建议：git 拉取偶发 HTTP/2 / 连接超时属正常抖动，平台已做有限次自动重试（3 次退避）。
 > 仍失败可降级 HTTP/1.1：`git config --global http.version HTTP/1.1`；或配置镜像/代理（如
 > `git config --global url."https://ghproxy.com/https://github.com/".insteadOf "https://github.com/"`，
 > 请按你的网络环境选择可信代理）。
 
-## 阶段 2 · 配置（必做三项）
+## 阶段 2 · 配置自托管登录
+
+仅在目标文件不存在时复制示例，已有配置请直接编辑。
 
 | 检查项 | 操作 | 期望结果 | 失败排查 |
 |--------|------|----------|----------|
@@ -41,6 +46,7 @@
 |--------|------|----------|----------|
 | 启动服务 | `python -m src.api.run --dev`（开发）或 `python -m src.api.run`（生产双进程） | 日志出现 API 启动成功；无版本报错 | Python < 3.10 会显式提示并退出——升级后重试 |
 | 健康检查 | `curl -s http://localhost:3000/api/health` | `{"server":"ok", ...}` | 服务未启动：查看日志 |
+| 登录页资源 | `curl -s -o /dev/null -w '%{http_code} %{content_type}' http://localhost:3000/static-vue/viewjs/login-view.js` | 200 且类型为 JavaScript | 若返回 HTML，检查构建结果并重启服务 |
 | 基址告警 | 查看启动日志 | 无 `[CONFIG]` WARNING（或已按阶段 2 配置） | 按 WARNING 文案配置 `configs/server-config.json` |
 
 ## 阶段 4 · OAuth 登录

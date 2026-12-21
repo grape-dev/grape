@@ -6325,7 +6325,9 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                     f"is fail for issue(s) {_all_ids} "
                     f"(seq={_first['info'].get('event_seq')}, "
                     f"source={_verdict_source or '-'}{_hit_text}); {_sha_text}; "
-                    f"fix and re-run qa before merge. reason: "
+                    f"fix and re-run qa before merge. If the conclusion is actually a "
+                    f"pass, qa can declare it explicitly in the conclusion text with "
+                    f"verdict=PASS or in the structured output with verdict=pass. reason: "
                     f"{(_first['info'].get('reason') or '')[:200]}"),
         "reason": "qa_gate_fail",
         "issue_number": _first["issue"],

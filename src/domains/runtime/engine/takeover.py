@@ -1532,6 +1532,23 @@ def _derive_task_cwd(repo_key: str, agent_type: str, task: dict) -> str:
         return ""
 
 
+def _sanitize_env_repo_full_name(env: dict, repo_key: str) -> str:
+    """拒绝注入 env 里的非法 ``REPO_FULL_NAME``（Issue #7350），返回写入后的值。
+
+    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时落空串（拒绝
+    注入），不再保留原非法值。空/伪仓库原样返回，不计入指标。
+    """
+    if not isinstance(env, dict):
+        return ""
+    current = str(env.get("REPO_FULL_NAME") or "").strip()
+    if not current:
+        return current
+    from src.kernel.repo_key import sanitize_injected_repo_full_name
+    env["REPO_FULL_NAME"] = sanitize_injected_repo_full_name(
+        current, repo_key, source="takeover")
+    return env["REPO_FULL_NAME"]
+
+
 def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: int,
                  user: dict, platform_meta: dict | None = None,
                  cancel_ok: bool = True, cancel_error: str = "",
@@ -1610,6 +1627,9 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     # gitlab:grp/sub/proj 会切成 owner=grp、name=sub/proj，gitcode:owner/ 会得到空
     # REPO_NAME（正是 #4087 的 404/405 根因）。env 内已有值（入队快照）时不覆盖。
     from src.kernel.repo_key import derive_repo_identity, from_repo_key
+    # Issue #7350：快照里的 REPO_FULL_NAME 可能是账号名/纯属主名（旧任务的非法注入），
+    # 注入前拒绝该值并登记指标：由 repo_key 派生合法全名，派不出时落空串。
+    _sanitize_env_repo_full_name(env, repo_key)
     _tko_full, _tko_owner, _tko_name = derive_repo_identity(from_repo_key(repo_key), repo_key)
     env.update({
         "GRAPE_SERVER_URL": base,

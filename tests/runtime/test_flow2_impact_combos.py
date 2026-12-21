@@ -376,9 +376,10 @@ def env_c4(monkeypatch):
 
 class TestCombo4ClaimGraceIdleEngine:
 
-    def test_queued_900s_idle_engine_grace_and_claim_now_triggered(self, env_c4):
+    def test_queued_900s_idle_engine_grace_and_claim_now_triggered(self, env_c4, monkeypatch):
         from src.domains.runtime.engine import service as svc
         import src.domains.runtime.engine.local_claimer as lc
+        monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
         with db_lock:
             c = db.cursor()
             c.execute(

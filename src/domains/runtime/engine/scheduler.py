@@ -538,6 +538,18 @@ def _resolve_autopilot_account(task: dict, repo_key: str, exec_id: int,
     return ""
 
 
+def _sanitize_autopilot_repository(repository: str, repo_key: str) -> str:
+    """拒绝注入的非法 ``REPO_FULL_NAME``（Issue #7350），返回应收敛到的全名。
+
+    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时返回空串
+    （拒绝注入并登记 ``grape_repo_identity_invalid_total{source="scheduler"}``），
+    不再回填原非法值。合法值与空/伪仓库原样返回。
+    """
+    from src.kernel.repo_key import sanitize_injected_repo_full_name
+    return sanitize_injected_repo_full_name(
+        repository, repo_key, source="scheduler")
+
+
 def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     from src.kernel.repo_key import from_repo_key, split_owner_repo
     from src.domains.runtime.engine.engine_select import pick_engine, engine_name
@@ -550,6 +562,9 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     agent_type = _FIXED_AGENT_TYPE
     skill_name = task.get("skill_name", "")
     repository = from_repo_key(repo_key) or repo_key
+    # Issue #7350：注入侧形态校验——repo_key 拆出的全名不合法（畸形的纯属主名）时
+    # 拒绝注入并登记指标，repository 落空串（repo_key 也派不出时），后续三元组保持空。
+    repository = _sanitize_autopilot_repository(repository, repo_key)
 
     engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
     # legacy 模式 / 无场景绑定时，按任务级 engine_runtime_ids 随机选健康引擎。
@@ -888,10 +903,20 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
 
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        env_extra.setdefault("GRAPE_ENGINE_NAME", backend or "")
         ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}", workspace=ws)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env_extra, workspace=ws)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # 置 failed 并回写执行结果，不再把已消失/不可写的 TASK_TMPDIR 交给下游工具调用。
+        _tmp_msg = f"[session_tmpdir_unavailable] 任务临时目录不可用：{_tmp_e}"
+        log.error(f"Autopilot exec {exec_id}: {_tmp_msg}")
+        _finalize_autopilot_task(task_id, exec_id, 1, _tmp_msg)
+        _update_execution_result(exec_id, "failed", error=_tmp_msg)
+        return
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: ensure session tmpdir failed: {_tmp_e}")
     try:
@@ -1676,6 +1701,65 @@ _AUTOPILOT_SINGLE_FLIGHT_LOCK_TIMEOUT = 10
 def _autopilot_run_active_clause(alias: str = "e") -> str:
     return (f"{alias}.status NOT IN (" +
             ",".join("?" * len(_EXEC_TERMINAL_STATUSES)) + ")")
+
+
+def _active_autopilot_run(task_id: int) -> dict:
+    """同任务是否还有未收口的执行（与库级单飞同一判据）。
+
+    单飞在派发协程里拒绝时，触发接口早已返回成功，用户既看不到新记录、也不知道是谁
+    占着槽位；把同一判据前移到触发入口，才能把占用方直接告诉调用方。
+
+    两张表都归 runtime 域（configs/table_ownership.json：agent_tasks / autopilot_executions），
+    一律走 `_rt_cursor_for("runtime")` 与 `_single_flight_insert` 同源；三库拓扑下进程库
+    没有 agent_tasks，走进程库会查空/1146，探测永远落空。
+
+    探针仅作提示：两次读不在同一快照内，窗口期间新建的执行仍由派发侧库级单飞
+    （`_single_flight_insert`）权威拒绝；探测失败同样 fail-open 交回单飞。
+    """
+    _exec_ph = ",".join("?" * len(_EXEC_TERMINAL_STATUSES))
+    _task_ph = ",".join("?" * len(ACTIVE_TASK_STATUSES))
+    try:
+        with _rt_cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT id, status, started_at, created_at FROM autopilot_executions "
+                f"WHERE task_id=? AND status NOT IN ({_exec_ph}) "
+                "ORDER BY id DESC LIMIT 1",
+                (int(task_id), *_EXEC_TERMINAL_STATUSES)).fetchone()
+    except Exception as e:
+        log.warning(f"Autopilot: active-run probe failed for task {task_id}: {e}")
+        return {}
+    if row:
+        return {"kind": "execution", "id": int(row[0]), "status": row[1] or "",
+                "since": row[2] or row[3] or ""}
+    try:
+        with _rt_cursor_for("runtime") as c:
+            at = c.execute(
+                "SELECT id, status, started_at FROM agent_tasks "
+                f"WHERE issue_id=? AND status IN ({_task_ph}) "
+                "ORDER BY created_at DESC LIMIT 1",
+                (f"{_AUTOPILOT_ISSUE_ID_PREFIX}{int(task_id)}", *ACTIVE_TASK_STATUSES)
+            ).fetchone()
+    except Exception as e:
+        log.warning(f"Autopilot: active agent-task probe failed for task {task_id}: {e}")
+        return {}
+    if at:
+        return {"kind": "agent_task", "id": str(at[0]), "status": at[1] or "",
+                "since": at[2] or ""}
+    return {}
+
+
+# 「YYYY-MM-DDTHH:MM:SS」前 19 字符即秒精度时间戳（去掉微秒/时区尾巴供提示展示）
+_ISO_TS_SECONDS_LEN = 19
+
+
+def _active_run_message(active: dict) -> str:
+    """未收口运行的对外文案（前端直接展示在触发失败的提示里）。"""
+    _since = str(active.get("since") or "")[:_ISO_TS_SECONDS_LEN].replace("T", " ")
+    _who = (f"agent 任务 {active.get('id')}" if active.get("kind") == "agent_task"
+            else f"执行记录 {active.get('id')}")
+    _tail = f"，开始于 {_since}" if _since else ""
+    return (f"该任务仍有未结束的运行（{_who}，状态 {active.get('status') or '未知'}{_tail}）；"
+            "等它结束或先终止后再触发")
 
 
 def _single_flight_lock_name(task_id: int) -> str:
@@ -4960,6 +5044,11 @@ async def trigger_task_now(task_id: int, params: dict | None = None) -> dict:
         return {"ok": False, "message": _scan_reason}
     if task["id"] in _RUNNING_TASKS:
         return {"ok": False, "message": "task already running"}
+    _active = _active_autopilot_run(task["id"])
+    if _active:
+        _msg = _active_run_message(_active)
+        log.info(f"Autopilot: task {task['id']} manual trigger refused: {_msg}")
+        return {"ok": False, "message": _msg}
     task["_run_params"] = dict(params or {})
     asyncio.create_task(_execute_task(task))
     return {"ok": True, "message": "task triggered"}

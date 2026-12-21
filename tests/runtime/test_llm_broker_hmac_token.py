@@ -225,12 +225,12 @@ def test_revocations_module_roundtrip():
 
 
 def test_ctrl_secret_is_derived_from_single_authority(monkeypatch):
-    """同源守卫：控制面 ctrl 票密钥必须由 token.shared_secret() 单点派生。
+    """同源守卫：控制面 ctrl 票签发密钥必须由 token.shared_secret() 单点派生。
 
-    数据面自签 ctrl 票与用户票据共用同一 HMAC 密钥；两侧公式（env 优先
-    回落凭据签名钥派生）一旦漂移，数据面自签的 ctrl 票恒验签失败（401
-    风暴，症状伪装成凭据故障）。本用例行为级钉住：同一 env 下两函数派生
-    结果逐字节一致。"""
+    数据面自签 ctrl 票与用户票据共用同一当前签发密钥（config 轮换池 kid_current >
+    env GRAPE_LLM_TOKEN_SECRET > 开发 keyring 派生）；两侧公式一旦漂移，数据面
+    自签的 ctrl 票恒验签失败（401 风暴，症状伪装成凭据故障）。本用例行为级钉住：
+    同一 env 下两函数派生结果逐字节一致。"""
     from src.domains.runtime.agents.sandbox import token as tk
     from src.domains.runtime.routes import llm_broker_control as ctrl
 

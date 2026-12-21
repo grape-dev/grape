@@ -69,7 +69,9 @@ def test_contract_methods_implemented_both_sides():
                        "get_runtime_credential_meta", "get_meta_namespace", "event_seq_page",
                        "get_tasks_batch", "get_task_stats")
     mgmt_methods = ("get_repo_bundle", "get_account", "get_knowledge",
-                    "get_user_mapping_batch", "get_repo_platform_cards")
+                    "get_user_mapping_batch", "get_repo_platform_cards",
+                    "get_security_keyring_raw", "save_security_keyring_raw",
+                    "ensure_security_keyring_table", "verify_security_keyring_table")
     for name in runtime_methods:
         assert name in RuntimeService.__abstractmethods__, f"RuntimeService 缺 {name}"
         assert hasattr(RuntimeServiceLocal, name), f"Local 缺 {name}"
@@ -87,6 +89,8 @@ def test_mgmt_mounts_only_readonly_whitelist_and_xwrite():
     unexpected = internal - allowed
     assert not unexpected, f"mgmt 挂载了白名单外的 /internal 路由：{sorted(unexpected)}"
     assert MGMT_XWRITE <= internal, "N13 xwrite/apply 未挂载"
+    assert ("/internal/security-keyring", "GET") not in routes, \
+        "密钥环密文不得经 /internal HTTP 暴露"
 
 
 def test_runtime_mounts_p2_endpoints():

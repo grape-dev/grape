@@ -27,7 +27,7 @@ LEGACY_ENTRY_SRC = ROOT / "packaging" / "legacy-entry-src" / "runtime"
 
 
 def test_start_worker_template_uses_canonical_module():
-    exec_lines = [ln for ln in (ROOT / "start-worker.sh").read_text().splitlines()
+    exec_lines = [ln for ln in (ROOT / "scripts" / "start-worker.sh").read_text().splitlines()
                   if ln.startswith("exec ") and "-m src." in ln]
     assert exec_lines, "start-worker.sh 必须 exec 一个模块入口"
     assert all(CANONICAL_MODULE in ln for ln in exec_lines), exec_lines

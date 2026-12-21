@@ -11,6 +11,7 @@ import sqlite3, json, threading, os, time, shutil
 from datetime import datetime
 from pathlib import Path
 from src.kernel.config import log
+from src.kernel.db_health import is_sqlite_conn, wrap_with_health_tracking
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 from src.api.time_utils import normalize_event_time
 # 能力端口：kernel 不 import src.domains；域实现在装配层 src/api/contracts_wiring.py 绑定。
@@ -260,7 +261,6 @@ class _LazyDB:
         # inode 周期校验双条件）后自动重建连接，factory=完整初始化（PRAGMA 与
         # Schema 包装随连接重放）。446 处调用点均为 `from session_manager import
         # db` 的对象引用传递，代理一经建立即全局生效。
-        from src.kernel.db_health import wrap_with_health_tracking
         return wrap_with_health_tracking(lambda: _build_sqlite_db(path), path)
 
     def get(self):
@@ -292,6 +292,11 @@ class _LazyDB:
         real = object.__getattribute__(self, "_real")
         state = "connected" if real is not None else "not-yet-connected"
         return f"<LazyDB {state}>"
+
+
+@is_sqlite_conn.register(_LazyDB)
+def _is_lazy_sqlite(conn: _LazyDB) -> bool:
+    return is_sqlite_conn(conn.raw)
 
 
 db = _LazyDB()

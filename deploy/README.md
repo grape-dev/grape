@@ -165,7 +165,7 @@ python3 /opt/grape/scripts/deploy_preflight.py \
   发布产物，随发布构建刷新；部署副本若不带 `help/`，`x-changelog.baseline_available`
   为 `false`、清单为空，属预期降级，不是故障。
 - 规则全文（禁跳版、预发布后缀、单一事实源、`x-changelog` 通知）见
-  [`CONTRIBUTING.md` §9.1「契约版本号策略」](../CONTRIBUTING.md)。
+  [`CONTRIBUTING.zh.md` §9.4「契约版本号策略」](../CONTRIBUTING.zh.md)。
 
 ## 三库模式冷启动（全新实例）
 

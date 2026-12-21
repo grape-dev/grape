@@ -3512,8 +3512,13 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
         except Exception as _e:
             log.warning(f"admin-confirm: sync agent_tasks failed: {_e}")
         try:
+            # 终态⇔completed_at 非空不变量（Issue #1105）：admin 终审直接 SQL 收口
+            # 必须同写 completed_at，否则 completed 行缺完成时间、事件线程与对账扫描
+            # 无法判定真实收口时刻。已有非空值不覆盖（幂等）。
             c.execute(
-                "UPDATE events SET status='completed' "
+                "UPDATE events SET status='completed', "
+                "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
+                "THEN datetime('now') ELSE completed_at END "
                 "WHERE repo_key=? AND issue_id=? AND status='running'",
                 (repo_key, _issue_id))
         except Exception as _e:
@@ -5287,18 +5292,17 @@ def _count_issues(where: str, params: list, label: str = "issues") -> int | None
     `issue` 归 runtime 域（`configs/table_ownership.json`），而本路由由 mgmt 进程服务：
     直连进程库（`session_manager.db`）在三库拓扑下会打到 mgmt 库的同名视图（生产恒 1146），
     异常再被吞成 0 → 分页 `total` / `has_more` 双双失真（1,693 条/小时 WARNING）。
-    取连接一律走 `_rt_db`（与 `_query_tasks`、`list_repo_issues` 同口径，三种拓扑都正确），
-    issue 表的任何 COUNT 都必须经过本函数，不再出现第三处裸 SQL。
+    取连接一律走 `runtime_read(_rt_db)`（与 `_query_tasks`、`list_repo_issues` 同口径，
+    三种拓扑都正确），issue 表的任何 COUNT 都必须经过本函数，不再出现第三处裸 SQL。
 
     COUNT 失败返回 None（不抛、不回 0）：调用方按 `issues_list` 既有降级口径返回
     `total=None`，`has_more` 交给「本页是否满页」推断；WARNING 文案保留 `label` 前缀，
     线上监控口径（`issues mine: count failed`）不受影响。
     """
-    from src.kernel.session_manager import db_lock
     try:
-        with db_lock:
-            c = _rt_db.cursor()
-            c.execute(f"SELECT COUNT(*) FROM issue WHERE {where}", params)
+        sql = f"SELECT COUNT(*) FROM issue WHERE {where}"
+        with runtime_read(_rt_db) as c:
+            c.execute(sql, params)
             return c.fetchone()[0]
     except Exception as e:
         log.warning(f"{label}: count failed: {e} [{_count_failure_context()}]")
@@ -5332,9 +5336,9 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     """
     from src.api.issues_center import (_query_tasks, _build_assignee_filter, _build_creator_filter,
                                        resolve_issues_page_params, _get_gitcode_user_by_user_id)
-    from src.domains.mgmt.public import is_org_personal
+    from src.domains.mgmt.public import is_org_personal_read
     _org_id = user.get("org_id", 0)
-    _is_personal = is_org_personal(_org_id) if _org_id else True
+    _is_personal = is_org_personal_read(_org_id) if _org_id else True
     _filter_org_id = 0 if _is_personal else _org_id
     clauses = []
     params = []
@@ -5350,7 +5354,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
             params.extend(_rk_list)
     # Issue #827: 绑定集合兜底——user_id 直接命中 OR created_by/assignee 命中当前用户平台用户名
     # （按 user_id 身份域反查登录名；查不到时退回原单一 user_id 口径，不放大可见范围）
-    _login = _get_gitcode_user_by_user_id(user["id"])
+    _login = _get_gitcode_user_by_user_id(user["id"], read_only=True)
     if _login:
         clauses.append("(user_id=? OR created_by=? OR assignee=?)")
         params.extend([user["id"], _login, _login])

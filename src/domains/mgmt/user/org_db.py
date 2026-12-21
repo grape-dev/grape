@@ -408,8 +408,26 @@ def get_personal_org_id(user_id: str) -> str:
         return str(row[0]) if row else ""
 
 
+def _read_personal_flag(org_id: str) -> bool:
+    """读组织个人标记的免锁通道（``reader("mgmt")``：短连接只读，不取进程级 db_lock）。"""
+    from src.kernel.bulk_read import reader
+
+    with reader("mgmt") as c:
+        c.execute(
+            "SELECT is_personal FROM organization WHERE id=?",
+            (org_id,)
+        )
+        row = c.fetchone()
+        return bool(row and row[0])
+
+
 def is_org_personal(org_id: str) -> bool:
-    """判断指定组织是否是个人组织。"""
+    """判断指定组织是否是个人组织。
+
+    写事务内（如 provisioning 刚写入组织行）必须走本函数：``db_lock`` 内的共享连接
+    才能看到同事务未提交的行。请求只读路径用 :func:`is_org_personal_read`，避免长事务
+    持锁时把只读请求一起排队。
+    """
     if not org_id:
         return False
     with db_lock:
@@ -420,6 +438,13 @@ def is_org_personal(org_id: str) -> bool:
         )
         row = c.fetchone()
         return bool(row and row[0])
+
+
+def is_org_personal_read(org_id: str) -> bool:
+    """判断指定组织是否是个人组织（只读免锁版本，供请求读路径使用）。"""
+    if not org_id:
+        return False
+    return _read_personal_flag(org_id)
 
 
 def org_exists(org_id: str) -> bool:

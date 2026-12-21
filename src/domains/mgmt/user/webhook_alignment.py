@@ -31,7 +31,7 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
 
 from __future__ import annotations
 
-import asyncio
+import os
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -427,18 +427,23 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
         owner_webhook_mode,
         resolve_use_path_b,
     )
+    from src.domains.mgmt.user.host_status import TERMINAL
     from src.kernel.repo_key import parse_repo_key
 
     # Issue #5374 复审：失败分支会把 webhook_id 清 0（旧 hook 已删），若只按
     # webhook_id>0 选，该仓下一轮不再被选中 → 永远停在 pending。pending 行一并纳入。
+    # 但终态（admin_required / repo_moved / repo_deleted / credential_denied）不得再进
+    # 重试队列——否则持续占满有限批（limit）头部、饿死后面真正待迁的仓。
+    _terminal_ph = ",".join("?" for _ in TERMINAL)
     raw = _paged_scan(
-        "SELECT repo_key, webhook_id FROM managed_repos "
+        "SELECT repo_key, webhook_id, host_status FROM managed_repos "
         "WHERE (COALESCE(webhook_id, 0) > 0 OR COALESCE(host_status, '') = ?) "
-        "AND COALESCE(host_status, '') <> ? "
+        "AND COALESCE(host_status, '') NOT IN (" + _terminal_ph + ") "
         "AND COALESCE(webhook_secret, '') = ''",
-        (PENDING_STATUS, ADMIN_REQUIRED_STATUS))
+        (PENDING_STATUS, *TERMINAL))
+    _pending_rows: list[dict] = []
     rows: list[dict] = []
-    for repo_key, hook_id in raw:
+    for repo_key, hook_id, host_status in raw:
         try:
             provider, owner, repo = parse_repo_key(repo_key)
         except Exception as e:  # noqa: BLE001 - 脏 repo_key 跳过，不阻塞整批
@@ -454,13 +459,18 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
         if not owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
             # 路径 A：hook 密码由方言 bot token 承担，没有「随机密钥」概念
             continue
-        rows.append({"repo_key": repo_key, "provider": provider, "owner": owner,
-                     "repo": repo, "hook_id": int(hook_id or 0), "cfg": cfg})
-    return rows
+        _row = {"repo_key": repo_key, "provider": provider, "owner": owner,
+                "repo": repo, "hook_id": int(hook_id or 0), "cfg": cfg}
+        if host_status == PENDING_STATUS:
+            # 待重试的失败仓放队尾：先推进尚未尝试的仓，失败仓不阻塞队列头
+            _pending_rows.append(_row)
+        else:
+            rows.append(_row)
+    return rows + _pending_rows
 
 
 def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool = True,
-                               rows_provider=None) -> dict:
+                               rows_provider=None, legacy_clear: bool = False) -> dict:
     """清掉 path A（非 owner 模式）仓的 ``webhook_secret`` 残留。
 
     Issue #5374 复审：切读后 secret 优先，path A 仓的 hook 密码其实是方言 token，
@@ -468,14 +478,24 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
     rebuild 对非 owner 直接 raise，这批仓没有任何自愈路径。这里只做「清 secret」
     （不动 hook、不重建），幂等且无网络调用。
 
+    2026-12-19（无灰度）语义变更：**路径 A 也合法持有随机密钥**（它是验签单一真源），
+    「有 secret 就是残留」的判据已被推翻 → 默认不再清理任何行（``legacy_clear=False``），
+    仅保留历史行为用于紧急排查（显式 ``legacy_clear=True``，且仍豁免迁移保护平台）。
+
     返回 ``{"total", "cleared", "skipped", "items"}``；`apply=False` 只盘点。
     """
+    if not legacy_clear:
+        # 新口径：path A 的随机密钥必须保留；本任务不再是自愈手段（改由轮换引擎重建）。
+        # 直接早退，不做全表扫描/列表构造——该阶段仍挂在 15min 调度里。
+        return {"total": 0, "cleared": 0, "skipped": 0, "items": [],
+                "disabled": True, "reason": "legacy_clear_disabled"}
     from src.domains.mgmt.user.db import clear_managed_repo_webhook_secret
     from src.domains.mgmt.user.repo_manager import (
         get_hosting_provider_config,
         owner_webhook_mode,
         resolve_use_path_b,
     )
+    from src.domains.mgmt.vcs.factory import webhook_secret_migration_protected
     from src.kernel.repo_key import parse_repo_key
 
     if rows_provider is not None:
@@ -495,8 +515,11 @@ def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool
                 summary["skipped"] += 1
                 continue
             cfg = get_hosting_provider_config(provider)
-            if owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
-                # owner 模式：secret 是唯一真源，必须保留
+            if webhook_secret_migration_protected(provider) or owner_webhook_mode(
+                    cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
+                # 迁移保护（版本无关：vcs 层 webhook_secret_migration_protected 硬编码
+                # gitcode，新旧进程判定一致，可在切开关**之前**独立部署）或 owner 模式
+                # （含 webhook_path_b 的 gitlab_v4 / 迁移后 gitcode）：secret 是唯一真源，必须保留。
                 summary["skipped"] += 1
                 continue
         except Exception as e:  # noqa: BLE001 - 判不了就跳过，绝不误清
@@ -646,11 +669,15 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
 
 
 def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = True,
+                          limit: int | None = None,
                           token_resolver=None, webhook_url: str = "",
                           rows_provider=None) -> dict:
     """存量对齐任务：逐仓把错位 hook 收敛到「库内密钥 == 上游密钥」。
 
     `apply=False` 只做盘点（返回待对齐清单，不改任何状态），便于灰度前后核对。
+    `limit` 限定本轮最多处理的仓数（按 `_owner_mode_rows` 扫描顺序截断）——GitCode
+    随机密钥迁移要逐批重建存量仓，一轮全量会撞分布式锁 TTL / 上游 429；分批推进由
+    调度侧注入 `WEBHOOK_ALIGN_BATCH`。
     单仓任一步骤失败 → 记 `webhook_pending` 后继续下一个仓，绝不整批中断。
     返回 `{"total", "aligned", "pending", "skipped", "admin_required", "terminal",
     "items": [...]}`：`items` 每项为 `{repo_key, action, ...}`，`action` 取
@@ -661,6 +688,8 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
     from src.domains.mgmt.user.db import get_webhook_url
 
     rows = rows_provider() if rows_provider else _owner_mode_rows(providers)
+    if limit is not None and limit > 0:
+        rows = rows[:limit]
     summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0,
                "admin_required": 0, "terminal": 0, "items": []}
     if not rows:
@@ -942,24 +971,50 @@ ALIGN_LOCK_TTL_SEC = 4 * ALIGN_INTERVAL_SEC
 _BG_TASKS: set = set()
 
 
-def run_webhook_alignment_once(*, apply: bool = True) -> dict:
+def _align_batch_limit() -> int | None:
+    """读写调度侧每轮对齐仓数上限（env ``WEBHOOK_ALIGN_BATCH``）。
+
+    空（未设）→ None（不限，维持原全量行为）；正数 → 每轮只推进该数目的仓。
+    非法（非数字/0/负数）→ **显式抛错**（fail-closed，绝不静默退化成全量扫描——
+    那是本迁移要规避的撞锁/429 风险）；错误会冒泡到对齐阶段并被记日志，本轮不迁移。
+    """
+    raw = os.environ.get("WEBHOOK_ALIGN_BATCH", "").strip()
+    if not raw:
+        return None
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"WEBHOOK_ALIGN_BATCH 非法值 {raw!r}：必须是正整数（接受 None=不限）"
+        ) from None
+    if n <= 0:
+        raise ValueError(f"WEBHOOK_ALIGN_BATCH 非正值 {n}：必须是正整数")
+    return n
+
+
+def run_webhook_alignment_once(*, apply: bool = True, limit: int | None = None) -> dict:
     """执行一轮「存量对齐 + 拒绝台账对账」，供调度器与运维一次性重放共用。
 
     单仓失败已由两个子任务内部隔离；此处只做阶段兜底，任一阶段异常不阻断另一阶段。
+    `limit` 透传给对齐阶段（运维手动重放时可显式限量）；调度器入口用
+    ``_align_batch_limit()``（env ``WEBHOOK_ALIGN_BATCH``）注入。
     """
     out = {"align": {}, "stale_cleared": {}, "reconcile": {}}
+    if limit is None:
+        limit = _align_batch_limit()
     # A13（架构守护 F1）：新增的 15min 后台周期此前在 Tempo 完全不可见——「这轮跑没跑、
     # 跑到哪个仓」只能靠日志拼。整轮一个 span，逐仓 span 见 align/reconcile。
     from src.kernel.otel import feature_span as _feature_span
 
     with _feature_span("webhook.alignment.cycle", {"apply": bool(apply)}):
-        return _run_webhook_alignment_stages(out, apply=apply)
+        return _run_webhook_alignment_stages(out, apply=apply, limit=limit)
 
 
-def _run_webhook_alignment_stages(out: dict, *, apply: bool = True) -> dict:
+def _run_webhook_alignment_stages(out: dict, *, apply: bool = True,
+                                  limit: int | None = None) -> dict:
     """`run_webhook_alignment_once` 的阶段体（span 之外的部分，便于单测直接驱动）。"""
     try:
-        out["align"] = align_webhook_secrets(apply=apply)
+        out["align"] = align_webhook_secrets(apply=apply, limit=limit)
     except Exception as e:  # noqa: BLE001 - 对齐失败不阻断对账
         log.warning(f"webhook alignment cycle: align stage failed: {e}")
         out["align"] = {"error": str(e)[:_ERR_TEXT_MAX]}
@@ -981,22 +1036,17 @@ def _run_webhook_alignment_stages(out: dict, *, apply: bool = True) -> dict:
 
 async def _webhook_alignment_worker(interval: float = ALIGN_INTERVAL_SEC):
     from src.domains.runtime.public import distributed_lock
+    from src.domains.mgmt.user.periodic_worker import run_blocking_cycle, run_periodic_loop
 
-    await asyncio.sleep(_INITIAL_DELAY_SEC)
-    while True:
-        try:
-            async with distributed_lock("webhook_alignment",
-                                        ttl=int(max(ALIGN_LOCK_TTL_SEC, 4 * interval))) as acquired:
-                if acquired:
-                    summary = await asyncio.to_thread(run_webhook_alignment_once)
-                    log.info(f"webhook alignment cycle: align={summary.get('align')} "
-                             f"reconcile={summary.get('reconcile')}")
-        except asyncio.CancelledError:
-            log.info("webhook alignment worker cancelled")
-            raise
-        except Exception as e:  # noqa: BLE001 - 单轮失败不终止调度
-            log.warning(f"webhook alignment worker error: {e}")
-        await asyncio.sleep(interval)
+    async def _cycle():
+        async with distributed_lock("webhook_alignment",
+                                    ttl=int(max(ALIGN_LOCK_TTL_SEC, 4 * interval))) as acquired:
+            if acquired:
+                summary = await run_blocking_cycle(run_webhook_alignment_once)
+                log.info(f"webhook alignment cycle: align={summary.get('align')} "
+                         f"reconcile={summary.get('reconcile')}")
+
+    await run_periodic_loop("webhook alignment worker", interval, _INITIAL_DELAY_SEC, _cycle)
 
 
 def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
@@ -1006,22 +1056,16 @@ def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
     ``stop_webhook_alignment_scheduler``（同一组 shutdown 段）；无运行中的事件循环时
     只告警不抛错（脚本/测试导入安全）。
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        log.warning("webhook alignment scheduler: no running event loop, skipped")
-        return None
-    t = loop.create_task(_webhook_alignment_worker(interval), name="webhook-alignment")
-    _BG_TASKS.add(t)
-    t.add_done_callback(_BG_TASKS.discard)
-    log.info(f"Webhook alignment scheduler started (interval={interval}s)")
-    return t
+    from src.domains.mgmt.user.periodic_worker import start_periodic_task
+    return start_periodic_task(
+        "webhook-alignment",
+        lambda: _webhook_alignment_worker(interval),
+        _BG_TASKS,
+        f"Webhook alignment scheduler (interval={interval}s)",
+    )
 
 
 async def stop_webhook_alignment_scheduler():
-    """优雅关闭：cancel 所有定时任务并等待退出。"""
-    for t in list(_BG_TASKS):
-        t.cancel()
-    if _BG_TASKS:
-        await asyncio.gather(*list(_BG_TASKS), return_exceptions=True)
-    log.info("Webhook alignment scheduler stopped")
+    """优雅关闭：cancel 所有定时任务，等待在飞同步批次收尾后退出。"""
+    from src.domains.mgmt.user.periodic_worker import stop_periodic_tasks
+    await stop_periodic_tasks(_BG_TASKS, "Webhook alignment scheduler")

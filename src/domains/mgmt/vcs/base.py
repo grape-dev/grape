@@ -565,16 +565,26 @@ class GenericVcsProvider(VCSProvider):
         resp = self._http("POST", f"/repos/{owner}/{repo}/hooks", api_token, _body)
         return int(resp.get("id", 0) or 0)
 
-    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url):
+    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url, webhook_secret=""):
         """D38/S58 端口：托管仓库 webhook 创建（bot token 鉴权）。
 
-        凭据形态由适配器内聚（D36 同款"能力/形态在适配器，调用方零分支"）：
-        Gitee 系 v5 password=bot_token；GitHub secret=""（存量语义）；
-        卡平台走基座 generic 形态。调用方（user/db 升级链）只传
-        (bot_token, owner, repo, url)，不感知平台。
+        凭据形态由适配器内聚（D36 同款"能力/形态在适配器，调用方零分支）：
+        Gitee 系 v5 password=webhook_secret；GitHub secret=webhook_secret（可空）。
+        调用方（user/db 升级链）只传 (bot_token, owner, repo, url[, secret])，不感知平台。
+
+        2026-12-19：新增 ``webhook_secret``。调用方**必须**给随机密钥——为空直接抛错
+        （fail-closed，禁止退化成 bot token 当 password），不再有 legacy 回落。
         """
+        secret = webhook_secret or self._require_rebuild_secret()
         return self.setup_webhook(bot_token, owner, repo, webhook_url,
-                                  webhook_secret=bot_token)
+                                  webhook_secret=secret)
+
+    @staticmethod
+    def _require_rebuild_secret() -> str:
+        """空密钥一律 fail-closed（无灰度）：禁止退化成访问凭据当 hook password。"""
+        raise RuntimeError(
+            "setup_repo_webhook: webhook_secret 为空（禁止用访问凭据充当 hook password；"
+            "调用方须生成仓库级随机密钥并落库）")
 
     def remove_webhook(self, api_token, owner, repo, hook_id):
         try:

@@ -17,6 +17,10 @@ from src.domains.runtime.engine.cli_env_guard import (
     GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
     GIT_IDENTITY_FALLBACK_NAME as _BOT_FALLBACK_USERNAME,
 )
+from src.domains.runtime.engine.a2a_sha_authority import (
+    DELIVERY_SHA_SOURCE_API,
+    DELIVERY_SHA_SOURCE_ANCHOR,
+)
 
 
 class _OwnedCursor:
@@ -1192,6 +1196,36 @@ def _pr_review_dedupe_window_seconds() -> int:
     return val
 
 
+def _head_sha_slots(payload: dict):
+    """按优先级产出 head sha 的定位槽：``(container, sha_keys, ref_target)``。
+
+    读（``resolve_pr_head_sha``）与写（``_overwrite_event_head_sha``）共用这一份
+    形态映射，新增 provider 形态只改这里，避免读写两处各自演进后漂移。
+    ``ref_target`` 为该槽对应的分支 ref 写入位置 ``(container, key)``，无则 ``None``。
+    """
+    for container_name in ("pull_request", "merge_request"):
+        pr_obj = payload.get(container_name)
+        if not isinstance(pr_obj, dict):
+            continue
+        head = pr_obj.get("head")
+        if isinstance(head, dict):
+            yield head, ("sha",), (head, "ref")
+        ref_target = ((pr_obj, "source_branch")
+                      if container_name == "merge_request" else None)
+        yield pr_obj, ("sha",), ref_target
+    obj = payload.get("object_attributes")
+    if isinstance(obj, dict):
+        last = obj.get("last_commit")
+        if isinstance(last, dict):
+            yield last, ("id", "sha"), (obj, "source_branch")
+        yield obj, ("sha",), (obj, "source_branch")
+    commits = payload.get("commits")
+    if isinstance(commits, list) and commits:
+        last = commits[-1]
+        if isinstance(last, dict):
+            yield last, ("id", "sha"), None
+
+
 def resolve_pr_head_sha(evt: dict) -> str:
     """PR 事件 head sha 解析（Issue #4385 T1）。
 
@@ -1199,7 +1233,8 @@ def resolve_pr_head_sha(evt: dict) -> str:
     `pull_request.sha`（GitLab merge_request）/ `object_attributes.last_commit.id|.sha` /
     `object_attributes.sha` / `commits[-1].id`（update 事件 last-commit 回退）。
     结果缓存 `evt["_pr_sub_head_sha"]`，同一事件两通道（1.5 预匹配 + 主路由）口径一致。
-    取不到返回空串（闸门关闭，行为与现状一致）。
+    Issue #7397：PR 订阅闸门会先以现场 ``pulls.get`` 的 head.sha 收敛并写入该缓存，
+    此时返回的是现场权威值（不是滞后的 payload 值）。取不到返回空串。
     """
     cached = str(evt.get("_pr_sub_head_sha", "") or "").strip()
     if cached:
@@ -1207,20 +1242,15 @@ def resolve_pr_head_sha(evt: dict) -> str:
     payload = evt.get("payload", {}) or {}
     if not isinstance(payload, dict):
         return ""
-    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
-    obj = payload.get("object_attributes", {}) or {}
-    head = pr_obj.get("head", {}) or {}
-    last_commit = obj.get("last_commit", {}) or {}
-    sha = (head.get("sha") or pr_obj.get("sha")
-           or last_commit.get("id") or last_commit.get("sha")
-           or obj.get("sha") or "")
-    if not sha:
-        commits = payload.get("commits") or []
-        if isinstance(commits, list) and commits:
-            _last = commits[-1]
-            if isinstance(_last, dict):
-                sha = _last.get("id") or _last.get("sha") or ""
-    sha = str(sha or "").strip()
+    sha = ""
+    for container, keys, _ref in _head_sha_slots(payload):
+        for key in keys:
+            value = str(container.get(key) or "").strip()
+            if value:
+                sha = value
+                break
+        if sha:
+            break
     if sha:
         evt["_pr_sub_head_sha"] = sha
     return sha
@@ -1242,6 +1272,85 @@ def resolve_pr_head_ref(evt: dict) -> str:
     ref = (head.get("ref") or pr_obj.get("source_branch")
            or obj.get("source_branch") or "")
     return str(ref or "").strip()
+
+
+def _overwrite_event_head_sha(payload: dict, sha: str, ref: str = "") -> None:
+    """把现场 head 写回事件 payload 中承载 head 叙事的字段（Issue #7397）。
+
+    只覆盖原本就承载 head 的字段，不新建 ``pull_request.head`` 等结构若其不存在，
+    避免改变其它消费方的解析口径。定位与读取共用 ``_head_sha_slots``；同一 payload
+    同时带多个非空 head 槽时全部刷新，避免残留旧值。
+    """
+    for container, keys, ref_target in _head_sha_slots(payload):
+        for key in keys:
+            if not str(container.get(key) or "").strip():
+                continue
+            container[key] = sha
+            if ref and ref_target:
+                ref_obj, ref_key = ref_target
+                ref_obj[ref_key] = ref
+
+
+def _reconcile_pr_subscription_head(repo_key: str, evt: dict, event_type: str,
+                                    force: bool = False) -> None:
+    """PR 订阅 head 权威收敛（Issue #7397）。
+
+    现场 ``pulls.get`` 的 ``head.sha`` 是正文 head、派发/去重锚点、注入 env 的唯一
+    权威。squash 后 payload head 滞后时以现场值覆盖正文并落漂移标注（复用
+    ``pr_resync`` 的 ``head_sync_fields``）；回读失败 fail-open 保留 payload 值并以
+    ``payload:degraded:<reason>`` 作为 ``_pr_sub_head_sha_source`` 暴露降级来源。
+
+    结果缓存 ``evt["_pr_sub_head_sha"]`` / ``_pr_sub_head_sha_source``，同一事件的
+    去重闸门与 env 注入同源消费。仅 PR 实体事件触发；合并事件不再审查，跳过。
+    ``force`` 供重派路径（事件类型已被改写为 a2a_event）从 payload 识别 PR。
+    """
+    try:
+        payload = evt.get("payload")
+        if not isinstance(payload, dict):
+            return
+        is_pr_event = event_type in PR_EVENT_TYPES or (
+            force and _is_pr_entity_event(event_type, payload))
+        if not is_pr_event or event_type == "pull_request_merged":
+            return
+        cached_sha = str(evt.get("_pr_sub_head_sha") or "").strip()
+        if cached_sha and str(evt.get("_pr_sub_head_sha_source") or "").strip() \
+                == DELIVERY_SHA_SOURCE_API:
+            return
+        pr_number, _ = _extract_pr_number(evt, payload, event_type)
+        if not pr_number:
+            return
+        recorded = resolve_pr_head_sha(evt)
+        head_ref = resolve_pr_head_ref(evt)
+        from src.domains.runtime.vcs.pr_resync import resolve_pr_subscription_head
+        result = resolve_pr_subscription_head(repo_key, pr_number, recorded, head_ref)
+        sha = str(result.get("sha") or "").strip()
+        source = str(result.get("source") or "").strip()
+        if not sha and not recorded:
+            return
+        payload["head_sha_source"] = source
+        if result.get("live"):
+            evt["_pr_sub_head_sha"] = sha
+            evt["_pr_sub_head_sha_source"] = source
+            if result.get("ref"):
+                evt["_pr_sub_head_ref"] = result["ref"]
+            _overwrite_event_head_sha(payload, sha, str(result.get("ref") or ""))
+            payload["_review_head_sha"] = sha
+            stale = result.get("stale") or {}
+            if stale:
+                payload["head_stale"] = True
+                payload["head_stale_reason"] = stale.get("head_stale_reason") or ""
+                payload["recorded_head_sha"] = stale.get("recorded_head_sha") or ""
+                payload["remote_head_sha"] = stale.get("remote_head_sha") or ""
+                log.info(f"Pipeline: PR #{pr_number} subscription head drift corrected "
+                         f"payload={recorded[:12] or '-'} live={sha[:12]} "
+                         f"reason={payload['head_stale_reason']} repo={repo_key}")
+        else:
+            evt["_pr_sub_head_sha_source"] = source
+            log.warning(f"Pipeline: PR #{pr_number} subscription live head unresolved "
+                        f"({source}); keep payload head {recorded[:12] or '-'} as narrative")
+    except Exception as _e:  # noqa: BLE001 - head 收敛失败不得阻断事件派发
+        log.warning(f"Pipeline: PR subscription head reconcile failed "
+                    f"(repo={repo_key}, type={event_type}): {_e}")
 
 
 def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str,
@@ -1335,6 +1444,8 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
     if not matches:
         return matches
     try:
+        # Issue #7397：派发/去重锚点与正文、env 同源取现场 pulls.get head.sha。
+        _reconcile_pr_subscription_head(repo_key, evt, event_type)
         head_sha = resolve_pr_head_sha(evt)
         if not head_sha:
             return matches
@@ -2087,6 +2198,10 @@ def _repo_identity_env(repo_key, repository, where=""):
     `(canonical_repo_key, {"REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME"})`。
     """
     from src.kernel.repo_key import derive_repo_identity as _derive_ident
+    from src.kernel.repo_key import sanitize_injected_repo_full_name as _sanitize_ident
+    # Issue #7350：注入侧形态校验——账号名/纯属主名不得作为 REPO_FULL_NAME 进 env，
+    # 非法取值登记指标后按 repo_key 派生，下游不再被动回退。
+    repository = _sanitize_ident(repository, repo_key, source="event_pipeline")
     _env_repo_key, _env_repository = _canonical_repo_identity(
         repo_key, repository, where=where)
     _full_name, _owner, _repo_name = _derive_ident(_env_repository, _env_repo_key)
@@ -3453,10 +3568,17 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 _inspector = bool(is_inspector_agent(agent_type))
             except Exception:  # noqa: BLE001 - 判定失败按非 inspector，沿用 payload
                 _inspector = False
+            # Issue #7397：事件级 head 权威收敛（闸门/去重同源）已把现场 pulls.get
+            # 值缓存在 `_pr_sub_head_sha`；仅当该缓存完全为空才由 inspector 现场解析。
+            # 降级结果同样直接采信——再次回读成功会让 env 用现场 head、而锚点/正文
+            # 仍是 payload 旧 head，破坏正文与注入 env 的同源，也与「同一事件不重复
+            # 外呼」相悖。
+            _cached_source = str(evt.get("_pr_sub_head_sha_source") or "").strip()
+            _cached_ref = str(evt.get("_pr_sub_head_ref") or "").strip()
             _live_sha = ""
-            _live_ref = ""
-            _head_source = "payload"
-            if _inspector:
+            _live_ref = _cached_ref
+            _head_source = _cached_source or "payload"
+            if _inspector and not _cached_source:
                 try:
                     from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
                     _live = resolve_pr_head_from_api(repo_key, _pr_num) or {}
@@ -4826,6 +4948,12 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
             _extra_evt["_pr_sub_pr_number"] = _pr_num
         if _linked_issue:
             _extra_evt["_pr_sub_linked_issue"] = _linked_issue
+
+        # Issue #7397：重派同样以现场 pulls.get head 收敛正文/锚点/env（事件类型已是
+        # a2a_event，force 从 payload 识别 PR 实体）。
+        _reconcile_pr_subscription_head(
+            repo_key, _extra_evt,
+            str(evt.get("type") or evt.get("event_type") or ""), force=True)
 
         # Phase 3 (#699)：direct 即时执行已移除，统一入队（status=queued）由本机引擎
         # local_claimer 认领执行；broadcast 与 direct 分派收敛为同一条 _enqueue_pipeline_task。

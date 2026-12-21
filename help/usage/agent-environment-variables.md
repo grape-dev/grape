@@ -129,6 +129,23 @@ printf '%s' "$BODY" > "$TMP/body.md"
   `stat -f` 判文件系统类型；声明目录消失或落在 tmpfs（私有命名空间、每次调用新挂载）即切到工作区
   `<workspace>/.tmp/<task-key>` 并回写状态，向 stderr 输出结构化告警（`task_id` + 原路径 + 新路径 +
   原因 `sandbox-tmpfs` / `cleared-between-calls`）。该判定不依赖 `GRAPE_AGENT_SANDBOX` 单一开关。
+- **交付通道（Issue #7320）**：guard 不再只挂 dsh 的 file-channel——所有引擎都在执行入口生成任务
+  环境文件并下发；引擎自带 `BASH_ENV` 时串联（先 source 原文件再落事实项与复校验尾段），不覆盖原语义。
+  `sh`/`dash`/`zsh`/`ksh` 不读 `BASH_ENV`，由任务持久目录下的同名 PATH 垫片在每次工具调用前 source
+  同一份复校验尾段，因此复校验不依赖具体 shell 的初始化解法。
+- **事件三分类（Issue #7320）**：失效/切换写 WARNING 结构化事件，`class` 为 `declared_reclaimed`
+  （声明目录被回收）/ `tmpfs_nonpersistent`（tmpfs 不可持久）/ `fallback_failed`（回退不可建/不可写，
+  含显式失败 `SessionTmpdirFallbackError`）；字段含 `component=worker`、`task_id`、`task_key`、原路径、
+  新路径、`engine`、`worker_version`，可按 `task_id` 或 `session tmpdir` 检索并归属构建。
+- **锚点缺失探针兜底（Issue #7492）**：持久探针令牌缺失不等于会话只读。准备/校验与复校验尾段
+  先在工作区持久目录 `<workspace>/.tmp/<task-key>` 写探针，写入成功即按可写继续（事件
+  `anchor recovered`，`class=declared_reclaimed`）；写入失败才回落只读，事件
+  `anchor missing` 带 `reason=anchor-missing-probe-failed`、`class=fallback_failed`、`readonly=true`，
+  可按 `task_id` 检索。
+- **复校验边界（Issue #7320）**：复校验挂在 shell 启动——`bash` 经 `BASH_ENV`、`sh`/`dash`/`zsh`/`ksh`
+  经 PATH 垫片。不经过 shell 的工具调用、以绝对路径 `/bin/sh` 直调、或 shebang 不经 PATH 解析的执行
+  （如 `env -i sh`、`#!/bin/bash` 脚本自身）不触发 `BASH_ENV`/垫片，声明根在其内部消失时仍以原路径运行；
+  锚点读写应优先走 `bash`/PATH 解析的 shell，并自行校验 `$TASK_TMPDIR` 存在。
 - 平台变量已注入但路径不可写（只读 `/tmp` 等）或**可写但不持久** → 回退工作区
   `<workspace>/.tmp/<task-key>`：0o700、随 worktree 生命周期持久、跨 bash 调用同路径；
   交付判定统一按 `.tmp/` 排除，不会把临时产物当成交付证据。原下发值写入

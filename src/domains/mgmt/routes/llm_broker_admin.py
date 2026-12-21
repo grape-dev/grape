@@ -47,7 +47,11 @@ class ProbeIn(BaseModel):
 
 
 def _secret_configured() -> bool:
+    """config 轮换池或 env 任一已配置（只回布尔，绝不回显或比较 secret 值）。"""
     import os as _os
+    from src.kernel.security_config import get_llm_broker_secret_keys
+    if (get_llm_broker_secret_keys() or "").strip():
+        return True
     return bool((_os.environ.get("GRAPE_LLM_TOKEN_SECRET") or "").strip())
 
 

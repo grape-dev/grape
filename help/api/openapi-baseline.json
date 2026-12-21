@@ -2208,178 +2208,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/repos/{owner}/{repo_name}/webhook/rebuild": {
-      "post": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "Rebuild repository webhook",
-        "description": "Rebuilds the managed webhook (delete old + create new with a fresh signing secret). Reuses the hosting ownership permission check; never falls back to a bot token when the platform only accepts a repository admin.",
-        "operationId": "repos_webhook_rebuild",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Name"
-            }
-          },
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "平台（同名仓跨平台隔离用，可空）",
-              "default": "",
-              "title": "Provider"
-            },
-            "description": "平台（同名仓跨平台隔离用，可空）"
-          },
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
-              "default": "",
-              "title": "Repo Key"
-            },
-            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/repos/{owner}/{repo_name}/webhook/secret": {
-      "post": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "Generate repository webhook signing secret",
-        "description": "Generates a fresh signing secret for the managed webhook and applies it upstream by rebuilding the hook. Same ownership permission check as the other hosting actions.",
-        "operationId": "repos_webhook_secret_generate",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Name"
-            }
-          },
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "平台（同名仓跨平台隔离用，可空）",
-              "default": "",
-              "title": "Provider"
-            },
-            "description": "平台（同名仓跨平台隔离用，可空）"
-          },
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
-              "default": "",
-              "title": "Repo Key"
-            },
-            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/repos/{owner}/{repo_name}/rehost": {
       "post": {
         "tags": [
@@ -5196,6 +5024,24 @@
                         "truncated": {
                           "type": "boolean",
                           "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
+                        },
+                        "credential_source": {
+                          "type": "string",
+                          "description": "本次原本使用的凭据域（user=用户本人凭据）"
+                        },
+                        "credential_used": {
+                          "type": "string",
+                          "description": "实际生效的凭据域（oauth=同账号登录授权）"
+                        },
+                        "provider": {
+                          "type": "string"
+                        },
+                        "repo_key": {
+                          "type": "string"
+                        },
+                        "recovery": {
+                          "type": "string",
+                          "description": "给人看的一句话，agent 原样转述即可，勿改写归因"
                         }
                       }
                     },
@@ -6212,7 +6058,7 @@
           "git-repo"
         ],
         "summary": "Merge pull request",
-        "description": "Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
+        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
         "operationId": "gitrepo_pulls_merge",
         "parameters": [
           {
@@ -39149,6 +38995,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39437,6 +39305,28 @@
             ],
             "title": "Proc Orphan Failed Total"
           },
+          "vcs_legacy_auth_failures_401": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 401"
+          },
+          "vcs_legacy_auth_failures_403": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcs Legacy Auth Failures 403"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -39512,6 +39402,82 @@
         "type": "object",
         "title": "HostUserBindBody",
         "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
+      "InstallHostBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "max_instances": {
+            "type": "integer",
+            "title": "Max Instances",
+            "default": 1
+          },
+          "server_url": {
+            "type": "string",
+            "title": "Server Url",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "InstallHostBody"
+      },
+      "InstallHostUpdate": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "max_instances": {
+            "type": "integer",
+            "title": "Max Instances",
+            "default": 0
+          },
+          "enabled": {
+            "type": "integer",
+            "title": "Enabled",
+            "default": -1
+          }
+        },
+        "type": "object",
+        "title": "InstallHostUpdate"
+      },
+      "InstallReportBody": {
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "title": "Record Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": ""
+          },
+          "exit_code": {
+            "type": "integer",
+            "title": "Exit Code",
+            "default": 0
+          },
+          "log_lines": {
+            "items": {},
+            "type": "array",
+            "title": "Log Lines",
+            "default": []
+          },
+          "failure_reason": {
+            "type": "string",
+            "title": "Failure Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "record_id"
+        ],
+        "title": "InstallReportBody"
       },
       "InstallationStatusBody": {
         "properties": {
@@ -41021,11 +40987,16 @@
           "password": {
             "type": "string",
             "title": "Password"
+          },
+          "admin_password": {
+            "type": "string",
+            "title": "Admin Password"
           }
         },
         "type": "object",
         "required": [
-          "password"
+          "password",
+          "admin_password"
         ],
         "title": "ResetPasswordBody"
       },
@@ -43959,8 +43930,6 @@
       "/api/repos/{owner}/{repo_name}/host-request",
       "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo_name}/rehost",
-      "/api/repos/{owner}/{repo_name}/webhook/rebuild",
-      "/api/repos/{owner}/{repo_name}/webhook/secret",
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
@@ -44165,7 +44134,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 466,
+  "x-endpoint-count": 464,
   "x-groups": [
     "a2a",
     "agents",
@@ -44206,8 +44175,8 @@
     "track",
     "version"
   ],
-"x-source-commit": "a908e40a4",
-  "x-generated-at": "2026-12-18T01:24:41.698899+00:00",
-  "change_reason": "rebase onto dev 4c2723d8 (docker deploy, owner identity); issue #7056 A14 PR comment 405 default restored to auto-fallback (non-breaking, additive: allow_merged_fallback=false opt-in for 422)",
-  "updated_at": "2026-12-17T08:57:07.299001+00:00"
+  "x-source-commit": "3bc6418fc",
+  "x-generated-at": "2026-12-21T02:21:07.413868+00:00",
+  "change_reason": "Issue #7401: union merge of weekly-mys batch 1217-2 (11 PRs) with dev security series",
+  "updated_at": "2026-12-21T02:21:38.141249+00:00"
 }

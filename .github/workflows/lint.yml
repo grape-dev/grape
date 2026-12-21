@@ -1671,6 +1671,20 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6872_session_tmpdir_cross_call.py
 
+      - name: "Session tmpdir per-engine tool-call guard regression (issue #7320)"
+        # Issue #7320：guard 交付覆盖全部引擎（含自带 BASH_ENV 的串联）与非 bash 解释器
+        # （sh/dash/zsh/ksh 的 PATH 垫片）；块间删除声明目录即切换、事件按 task_id 可检索。
+        # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7320_session_tmpdir_guard_matrix.py
+
+      - name: "Session tmpdir anchor probe fallback regression (issue #7492)"
+        # Issue #7492：锚点（持久探针令牌）缺失不直接判只读——先在工作区持久目录写探针，
+        # 写成功按可写会话继续；写失败才输出可检索的只读原因；终态清理无临时目录/探针遗留。
+        # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7492_session_tmpdir_anchor_probe.py
+
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。

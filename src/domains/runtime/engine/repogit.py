@@ -5544,6 +5544,9 @@ def _reflow_credential_use(repo_key: str, http_status) -> None:
     """
     if not repo_key:
         return
+    if str(http_status) in ("401", "403"):
+        from src.kernel.vcs_token_metrics import record_auth_failure_safe
+        record_auth_failure_safe("legacy_env", http_status)
     try:
         from src.domains.mgmt.public import record_repo_credential_failure_any
         record_repo_credential_failure_any(repo_key, http_status)

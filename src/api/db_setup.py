@@ -3478,13 +3478,7 @@ def _fn_add_agent_tasks_trace_context() -> None:
     """
     with db_lock:
         c = db.cursor()
-        # 非 owner 库（mgmt/insight）的 agent_tasks 是跨库可更新视图：ALTER 必然 1346/1347，
-        # 列只能加在 owner 基表上（grape_runtime_db），可见性由 scripts/sync_domain_views.py
-        # 重建视图保证。视图场景直接跳过，避免每次启动刷 ERROR。
-        _row = c.execute(
-            "SELECT TABLE_TYPE FROM information_schema.tables "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_tasks'").fetchone()
-        if _row and str(_row[0]).upper() == "VIEW":
+        if not _is_base_table(c, "agent_tasks"):
             log.info("agent_tasks 在本库为跨库视图，trace_context 归属 owner 基表，跳过 ALTER")
             return
         _ensure_column(c, "agent_tasks", "trace_context", "TEXT",
@@ -9301,6 +9295,28 @@ from src.domains.mgmt.migrations.encrypt_platform_bot_tokens import MIGRATION as
 
 register_migration(**_M_ENCRYPT_BOT)
 
+# ===== 2026-12-19：managed_repos 平台凭据列明文存量就地加密（幂等 backfill）=====
+# 背景：S82「列冻结」只冻结写入，存量值仍是明文（线上 218/165/14 行全明文）；
+# 迁移内容住 owner 域：src/domains/mgmt/migrations/encrypt_managed_repo_secrets.py
+from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
+    MIGRATION as _M_ENCRYPT_REPO_SECRETS,
+)
+
+register_migration(**_M_ENCRYPT_REPO_SECRETS)
+
+# ===== 2026-12-19 批次 2：活表退役列清理 + 会话令牌加密 =====
+# 死表（user_accounts / repo_platform_tokens）不在此处理：整表 DROP 属破坏性 DDL，
+# 见 src/domains/mgmt/migrations/dead_table_retirement.py（人工执行）。
+from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
+    MIGRATION as _M_SCRUB_RETIRED_SECRETS,
+)
+from src.domains.runtime.migrations.encrypt_session_repo_tokens import (
+    MIGRATION as _M_ENCRYPT_SESSION_TOKENS,
+)
+
+register_migration(**_M_SCRUB_RETIRED_SECRETS)
+register_migration(**_M_ENCRYPT_SESSION_TOKENS)
+
 
 # ===== 甲方案：可见性真源收敛到平台行 enabled，退役部署级隐藏名单 =====
 
@@ -13610,6 +13626,22 @@ register_migration(
     post_check=_post_proc_orphan_metrics_columns,
 )
 
+# Issue #7455 R5：legacy_env 通道 401/403 计数列。该通道由 worker 直连上游 git 时记录，
+# worker 无 /metrics 且 install() 未调用 → prometheus 计数是静默 no-op；按 #4445/#5370
+# 同型改心跳落库，insight 转 grape_node_vcs_legacy_auth_failures_total{host,status} 序列。
+from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
+    add_vcs_legacy_auth_metrics_columns as _fn_vcs_legacy_auth_metrics_columns,
+    verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
+)
+register_migration(
+    version="202612180001",
+    name="issue7455-vcs-legacy-auth-metrics-columns",
+    kind="safe",
+    fn=_fn_vcs_legacy_auth_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_vcs_legacy_auth_metrics_columns,
+)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
@@ -15663,3 +15695,48 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210001）=====
+# 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
+# 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
+# 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
+def _fn_fill_org_scene_template_nodes() -> None:
+    if _owned_skip("devops_pipeline_scene", "fill org scene template nodes"):
+        return
+    from src.domains.mgmt import public as _mgmt_public
+
+    _changes = _mgmt_public.fill_org_scene_template_nodes()
+    if _changes:
+        log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
+        _audit_ops_event("fill_org_scene_template_nodes", {
+            "migration": "202612210001",
+            "changed": len(_changes),
+            "scenes": _changes,
+        })
+
+
+register_migration(
+    version="202612210001",
+    name="issue7401-fill-org-scene-template-nodes",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_fill_org_scene_template_nodes,
+)
+
+
+# ===== 安全密钥环表归 mgmt（A11 复审整改）：mgmt 表 + 旧 runtime meta 行一次性搬移 =====
+# 原实现把 platform 级 security_keyring 密文行放进 runtime 域 meta 表，mgmt 进程
+# 直接读 runtime 表违反表归属；新表 grape_t_security_keyring 归 mgmt，主键 UUID。
+from src.domains.mgmt.migrations.security_keyring_table import (  # noqa: E402
+    ensure_table as _fn_security_keyring_table,
+    verify_table as _postcheck_security_keyring_table,
+)
+register_migration(
+    version="202612200001",
+    name="create-security-keyring-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_security_keyring_table,
+    post_check=_postcheck_security_keyring_table,
+)
+from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
+_NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))

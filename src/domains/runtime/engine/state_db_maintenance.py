@@ -581,6 +581,14 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         snapshot.update(proc_orphan_metrics_snapshot())
     except Exception as e:
         log.debug(f"proc_orphan metrics snapshot skipped: {e}")
+    # Issue #7455：legacy_env 通道 401/403 累计量。该通道由 worker 直连上游 git 时
+    # 记录，worker 无 /metrics 也无法 install prometheus，故只能随心跳落库供
+    # insight 转序列（同 #4445/#5370）。
+    try:
+        from src.kernel.vcs_token_metrics import legacy_snapshot
+        snapshot.update(legacy_snapshot())
+    except Exception as e:
+        log.debug(f"vcs legacy auth metrics snapshot skipped: {e}")
     return snapshot
 
 

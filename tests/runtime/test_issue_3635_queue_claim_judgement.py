@@ -129,6 +129,8 @@ def test_reachable_pool_unclaimed_at_hard_window(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+    # 隔离 #7400 服务端补偿，覆盖宽限→判死链。
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
 
     _mk_engine(36352)
     _mk_task("t_i3635_idle", "queued", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
@@ -226,6 +228,7 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
 
     _mk_engine(36356)
     _mk_task("t_i3635_hold3", "running", ago=5, isid=SID + "-reset")
@@ -366,6 +369,7 @@ def test_requeue_old_task_gets_full_hard_window(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
 
     _mk_engine(36370, tag="coding")
     _mk_task("t_i3635_req", "dispatched", ago=7200, pool=[36370], tag="coding",
@@ -445,6 +449,7 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
 
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
 
     # Issue #5360：分类尺子依赖真实候选引擎，空闲引擎存在才判为 unclaimed（可宽限）。
     _mk_engine(36356, tag="coding")

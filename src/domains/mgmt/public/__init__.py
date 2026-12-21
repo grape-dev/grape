@@ -576,6 +576,72 @@ def normalize_org_scene_node_names() -> int:
     return changed
 
 
+def fill_org_scene_template_nodes() -> list[dict]:
+    """补齐存量组织场景缺失的标准模板节点（幂等）。
+
+    判定只认 ``scene_type='org'``、恰好少一个标准节点的子集场景（标准模板 4 节点，
+    即 3 节点）、且节点 id 全部落在标准集合内、无任何节点用 ``skip`` 声明「有意
+    省略」。2 节点精简模板/自定义编排（无论是否写 ``skip``）都不在此处改动。
+    插入的节点取 ``ORG_SCENE_NODES`` 对应项并按标准顺序重排。
+    返回每条实际改写记录（scene_id / repo_key / 补入的节点 id），供启动迁移审计。
+    """
+    import json as _json  # noqa: PLC0415
+
+    from src.domains.mgmt.pipeline_config import (  # noqa: PLC0415
+        ORG_SCENE_NODES,
+        fill_scene_nodes_skill_id,
+    )
+
+    canonical = {str(n["id"]): n for n in ORG_SCENE_NODES}
+    order = {str(n["id"]): i for i, n in enumerate(ORG_SCENE_NODES)}
+    changes: list[dict] = []
+    touched: list[tuple[str, str]] = []
+    with _mgmt_cursor(write=True) as c:
+        rows = c.execute(
+            "SELECT id, scene_id, repo_key, nodes_json "
+            "FROM devops_pipeline_scene WHERE scene_type='org'"
+        ).fetchall()
+        for row in rows:
+            try:
+                nodes = _json.loads(row[3] or "[]")
+            except Exception as _e:  # noqa: BLE001 - a broken nodes_json row is left untouched
+                log.debug(f"fill_org_scene_template_nodes: skip scene {row[1]!r}: {_e}")
+                continue
+            if not isinstance(nodes, list) or len(nodes) != len(canonical) - 1:
+                continue
+            ids = [str(n.get("id") or "") for n in nodes if isinstance(n, dict)]
+            if len(ids) != len(nodes) or set(ids) - set(canonical) or len(set(ids)) != len(ids):
+                continue
+            if any(n.get("skip") for n in nodes if isinstance(n, dict)):
+                continue
+            missing = [nid for nid in canonical if nid not in ids]
+            if not missing:
+                continue
+            by_id = {str(n.get("id")): dict(n) for n in nodes if isinstance(n, dict)}
+            for nid in missing:
+                by_id[nid] = dict(canonical[nid])
+            merged = fill_scene_nodes_skill_id(
+                [by_id[nid] for nid in sorted(by_id, key=lambda x: order[x])],
+                repo_key=str(row[2] or ""))
+            c.execute(
+                "UPDATE devops_pipeline_scene SET nodes_json=?, "
+                "updated_at=datetime('now') WHERE id=?",
+                (_json.dumps(merged, ensure_ascii=False), row[0]),
+            )
+            changes.append({"scene_id": str(row[1] or ""),
+                            "repo_key": str(row[2] or ""),
+                            "added": missing})
+            touched.append((str(row[1] or ""), str(row[2] or "")))
+    if touched:
+        try:
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: PLC0415
+            for scene_id, repo_key in touched:
+                invalidate_scene_cache(scene_id, repo_key)
+        except Exception as _e:  # noqa: BLE001 - cache invalidation failure must not mask the migration result
+            log.debug(f"fill_org_scene_template_nodes: cache invalidation failed: {_e}")
+    return changes
+
+
 def refresh_official_org_scene_template(pipelines_path: str) -> int:
     """刷新 ``scene_market`` 中的官方组织模板行（幂等，注册式迁移专用）。
 
@@ -3260,6 +3326,14 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
         return list(c.fetchall() or [])
 
 
+def read_one_any_read(name: str, params: tuple = ()) -> Any | None:
+    """按具名查询读单行（只读免锁通道，供请求读路径使用）。"""
+    from src.kernel.bulk_read import reader as _reader
+    with _reader("mgmt") as c:
+        c.execute(_any_sql(name), params)
+        return c.fetchone()
+
+
 def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
     """按具名查询执行写语句（任意拓扑，自提交），返回影响行数。
 
@@ -4054,7 +4128,8 @@ def nicknames_by_usernames(usernames) -> dict:
     from src.kernel.session_manager import _is_mysql_backend
     _use_lower_col = db_registry.uses_own_dsn("mgmt") or _is_mysql_backend()
     out: dict = {}
-    with _any_cursor() as c:
+    from src.kernel.bulk_read import reader as _reader
+    with _reader("mgmt") as c:
         if _use_lower_col:
             ph = ",".join(["?"] * len(keys))
             c.execute(f"SELECT username_lower, nickname FROM grape_accounts "
@@ -5215,6 +5290,15 @@ def platform_login_by_user_id_any(user_id: Any) -> str:
     if uid in ("", "0"):
         return ""
     row = read_one_any("um_platform_login_by_user", (uid,))
+    return str(row[0] or "") if row else ""
+
+
+def platform_login_by_user_id_any_read(user_id: Any) -> str:
+    """平台登录名读取的只读免锁版本（请求读路径用，避免 db_lock 排队）。"""
+    uid = str(user_id or "")
+    if uid in ("", "0"):
+        return ""
+    row = read_one_any_read("um_platform_login_by_user", (uid,))
     return str(row[0] or "") if row else ""
 
 
@@ -7528,11 +7612,12 @@ get_server_base_url = server_base_url
 # 这里把这一批统一收敛成 public 具名入口，调用方只依赖契约面；实现仍只有一份。
 
 
-def credential_list(user_id: "int | str", include_unreadable: bool = False) -> list[dict]:
+def credential_list(user_id: "int | str", include_unreadable: bool = False,
+                    read_only: bool = False) -> list[dict]:
     """某用户的凭据列表（kind 维度；不含历史旧复合键行）。"""
     from src.domains.mgmt.user.db import get_credentials as _impl
 
-    return _impl(user_id, include_unreadable)
+    return _impl(user_id, include_unreadable, read_only)
 
 
 def gitcode_token(repo_key: str = "", user_id: str = "") -> str:
@@ -7608,6 +7693,17 @@ def repo_secret_decrypt(raw: str) -> str:
     return _impl(raw)
 
 
+def repo_secret_encrypt(plain: str) -> str:
+    """repo 凭据写侧统一加密（空串直通）。
+
+    供跨域写点使用（如 runtime 的 devops_agent_session.repo_gitcode_token），
+    避免各域自拼 `_encrypt_repo_secret` 造成编码口径漂移。
+    """
+    from src.domains.mgmt.user.db import _encrypt_repo_secret as _impl
+
+    return _impl(plain)
+
+
 # 原名别名：调用点只换模块路径，函数名与 `as` 别名一律不动。
 get_credentials = credential_list
 get_gitcode_token = gitcode_token
@@ -7633,6 +7729,13 @@ get_task_token = task_token
 def is_org_personal(org_id) -> bool:
     """组织是否为个人组织（个人组织不隔离其他个人组织）。"""
     from src.domains.mgmt.user.org_db import is_org_personal as _impl
+
+    return _impl(org_id)
+
+
+def is_org_personal_read(org_id) -> bool:
+    """组织是否为个人组织（只读免锁通道，供请求读路径使用）。"""
+    from src.domains.mgmt.user.org_db import is_org_personal_read as _impl
 
     return _impl(org_id)
 
@@ -8156,6 +8259,13 @@ def get_grape_account_by_id(user_id: 'str | int') -> Any:
     return _impl(user_id)
 
 
+def get_grape_account_by_id_read(user_id: 'str | int') -> Any:
+    """按主键取 grape 账号（只读免锁通道，供请求读路径使用）。"""
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id_read as _impl
+
+    return _impl(user_id)
+
+
 def get_grape_account_by_username(username: str) -> Any:
     """按用户名取 grape 账号（dict | None）。"""
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username as _impl
@@ -8170,11 +8280,12 @@ def get_user_identities(grape_user_id: 'str | int', strict: bool = False) -> lis
     return _impl(grape_user_id, strict)
 
 
-def list_platform_links(grape_user_id: 'str | int', strict: bool = False) -> list:
+def list_platform_links(grape_user_id: 'str | int', strict: bool = False,
+                        read_only: bool = False) -> list:
     """取账号的平台登录名绑定列表。"""
     from src.domains.mgmt.auth.grape_account_db import list_platform_links as _impl
 
-    return _impl(grape_user_id, strict)
+    return _impl(grape_user_id, strict, read_only)
 
 
 def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> Any:

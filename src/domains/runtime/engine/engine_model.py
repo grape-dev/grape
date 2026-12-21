@@ -1074,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
             if a == "--hermes-home" and i + 1 < len(args):
                 hermes_home = args[i + 1]
     else:
-        print("usage: python -m src.runtime.engine_model --check [--hermes-home <dir>]")
+        print("usage: python -m src.domains.runtime.engine.engine_model --check [--hermes-home <dir>]")
         return 2
     # Issue #4526（A 档）：安装期逃生门必须在 CLI 入口生效。
     # 此前 GRAPE_MODEL_CHECK_DISABLED 只在 validate_engine_model / probe_engine_model_call

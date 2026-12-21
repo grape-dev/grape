@@ -6,6 +6,7 @@
 启用方式：设置环境变量 METRICS_ADDR（如 127.0.0.1:9090）。
 默认禁用——不设置则不启动 metrics server，中间件也不挂载（零开销）。
 """
+import logging
 import os
 import time
 
@@ -223,6 +224,13 @@ _install_handoff_metrics(registry)
 from src.kernel.provider_empty_metrics import install as _install_provider_empty_metrics
 
 _install_provider_empty_metrics(registry)
+# Issue #7350：非法 REPO_FULL_NAME 注入指标
+# （grape_repo_identity_invalid_total{source,provider}）。注入侧把账号名/纯属主名
+# 当成仓库全名时，此前只有下游 derive_repo_identity 回退 WARNING，/metrics 上没有
+# 可按来源归因的序列；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.repo_identity_metrics import install as _install_repo_identity_metrics
+
+_install_repo_identity_metrics(registry)
 # Issue #3906：webhook 投递/拒绝指标（grape_webhook_deliveries_total{provider} /
 # grape_webhook_rejected_total{provider,reason}）。此前「某仓 42% 投递被 403」只存在于日志，
 # 没有分母就没有比率，告警无从下手；收集器定义在 kernel，这里注册进本模块 registry。
@@ -275,6 +283,10 @@ from src.kernel.landed_sha_metrics import install as _install_landed_sha_metrics
 
 _install_landed_sha_metrics(registry)
 
+from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
+
+_install_vcs_token_metrics(registry)
+
 # Issue #4203：进程级内存指标（worker 主进程 + 引擎子进程 RSS + cgroup 限额）。
 # gauge 定义在 process_memory（install 模式，与 kernel metrics 一致），这里注册进
 # 本模块 registry；采样在 on_metrics_scrape 拉取时执行。
@@ -309,6 +321,14 @@ from src.domains.insight.observability.proc_orphan import (
 )
 
 _install_proc_orphan(registry)
+
+# Issue #7455 R5：worker 节点 legacy_env 通道 401/403 累计量（拉取时采样，心跳落库通路）。
+from src.domains.insight.observability.vcs_token_legacy import (
+    install as _install_vcs_token_legacy,
+    collect_vcs_legacy_auth_metrics,
+)
+
+_install_vcs_token_legacy(registry)
 
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
@@ -571,6 +591,17 @@ TASK_QUEUE_STARVED = Counter(
     "grape_task_queue_starved_total",
     "Queued pool tasks whose tag+scope matched zero claimable engines (starved queue).",
     ["pool_tag", "repo_key"],
+    registry=registry,
+)
+
+# Issue #7400：tag→引擎映射空集——池内不存在任何绑定该 tag 的引擎（数学空集）。
+# 与 grape_task_queue_starved_total 区分：后者是「有该 tag 引擎但无候选」的宽信号，
+# 本指标只收窄到「该 tag 在池内没有任何引擎能力行」，归因口径与判死侧
+# tag_map_empty（capability_mismatch 家族）同源，不再混记 unclaimed。
+TASK_POOL_TAG_EMPTY = Counter(
+    "grape_task_pool_tag_empty_total",
+    "Queued pool tasks whose tag maps to zero engines (empty tag->engine set).",
+    ["pool_tag", "repo_key", "reason"],
     registry=registry,
 )
 
@@ -851,6 +882,24 @@ def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
         TASK_QUEUE_STARVED.labels(
             pool_tag=(pool_tag or "unknown"),
             repo_key=(repo_key or "unknown"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def record_task_pool_tag_empty(pool_tag: str, repo_key: str,
+                               reason: str = "tag_map_empty") -> None:
+    """Issue #7400：观测一次「tag→引擎映射空集」判死/收敛。
+
+    reason 复用判死归因桶名（tag_map_empty），使 900s 安全网、入队闸门与 queued
+    sweeper 对同一事实使用同一词典；pool_tag/repo_key 缺失按 unknown 兜底，
+    异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_POOL_TAG_EMPTY.labels(
+            pool_tag=(pool_tag or "unknown"),
+            repo_key=(repo_key or "unknown"),
+            reason=(reason or "tag_map_empty"),
         ).inc()
     except Exception:  # noqa: BLE001
         return
@@ -1163,6 +1212,29 @@ ENV_EXTRA_DECRYPT_FAILURES = Counter(
     ["code", "kid"],
     registry=registry,
 )
+
+
+# ===== repo/webhook 凭据解密失败 =====
+# 读取入口此前各自 try/except 后静默返回空串，密钥环变更时表现为「全平台 token
+# 变空、投递全 403」却无指标可告警。已迁移的读侧入口（webhook_secret/bot 配置、
+# rc 凭据、平台验签列等）走 decrypt_field_or_empty，失败按 (field, provider) 计数
+# 并打 WARNING；其余历史直接解密点仍需逐步收拢。field/provider 为低基数字典值。
+REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC = "grape_repo_credential_decrypt_failures_total"
+
+REPO_CREDENTIAL_DECRYPT_FAILURES = Counter(
+    REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC,
+    "Repo/webhook credential field decrypt failures handled as empty, by field/provider. "
+    "Increase after keyring change means tokens/webhook secrets are being read as unset.",
+    ["field", "provider"],
+    registry=registry,
+)
+
+
+def record_repo_credential_decrypt_failure(field: str = "unknown", provider: str = "unknown"):
+    """凭据字段解密失败计数（超长/未知标签归一，防高基数）。"""
+    f = (field or "").strip()[:40] or "unknown"
+    p = (provider or "").strip().lower()[:40] or "unknown"
+    REPO_CREDENTIAL_DECRYPT_FAILURES.labels(field=f, provider=p).inc()
 
 
 def record_env_extra_decrypt_failure(code: str = "env_extra_decrypt_failed", kid: str = ""):
@@ -1567,6 +1639,33 @@ def collect_rollup_metrics():
         pass
 
 
+_log = logging.getLogger("devops-bot")
+_ROTATION_PENDING_WARN_INTERVAL_SECONDS = 300.0
+_rotation_pending_warn_last: float | None = None
+
+
+def _refresh_security_rotation_pending() -> None:
+    """刷新 shared pending 时长指标；失败按 5 分钟限频告警，不再静默吞掉。"""
+    global _rotation_pending_warn_last
+    stage = "rotation_status"
+    try:
+        from src.kernel.security_rotation import rotation_status
+        status = rotation_status()
+        stage = "record_pending_status"
+        from src.kernel.security_rotation_metrics import record_pending_status
+        record_pending_status(status)
+    except Exception as exc:  # noqa: BLE001 - 指标抓取不能拖垮 /metrics，但必须留信号
+        now = time.monotonic()
+        if (_rotation_pending_warn_last is not None
+                and now - _rotation_pending_warn_last < _ROTATION_PENDING_WARN_INTERVAL_SECONDS):
+            return
+        _rotation_pending_warn_last = now
+        _log.warning(
+            "security rotation pending metrics refresh failed at %s: %s: %s",
+            stage, type(exc).__name__, exc,
+        )
+
+
 def on_metrics_scrape():
     """在 /metrics 端点被 scrape 时调用，触发 MySQL 指标采集 + BusinessSampler。
 
@@ -1585,5 +1684,16 @@ def on_metrics_scrape():
     collect_codearts_tasks_metrics()
     # Issue #6887：进程 orphan 巡检计数（拉取时采样，心跳落库通路）
     collect_proc_orphan_metrics()
+    # Issue #7455 R5：worker 节点 legacy_env 通道 401/403（心跳落库通路）
+    collect_vcs_legacy_auth_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
+    # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。
+    # rotation_status() 保持纯只读；这里只做单一刷新点，失败时按限频记录阶段与异常类型。
+    _refresh_security_rotation_pending()
+
+# A13：安全密钥轮换/密钥环写入指标（runs/errors/duration/last_success/pending/keyring_writes）——
+# 轮换此前只有日志；deploy/alerts.yml 的 GrapeSecurityRotationFailed / Stale / PendingStale 以此为源。
+from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+
+_install_security_rotation_metrics(registry)
