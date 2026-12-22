@@ -30,4 +30,4 @@ The suite verifies:
 - concurrent webhook, admin refresh, and due-scan requests across processes with a second scheduler process, including queue upsert races, publisher serialization, and aggregate consolidation;
 - final manifest/file hash integrity, Prometheus metric exposure, management audit rows, interface and scheduler logs, and checks that generated tokens and secrets do not appear in container logs.
 
-Prerequisites are Docker with Compose v2 and `openssl` on the host. Runtime files live in `e2e-tests/grape-context/.work/` (ignored by git) and are removed after a successful cleaned run.
+Prerequisites are Docker with Compose v2 (any release supporting `up --wait`, including the v2.29 line where a disabled healthcheck is treated as missing; verified with Docker 26.1.4 and Compose v2.29.7) and `openssl` on the host. Every service declares a real healthcheck: `mock` is probed at `http://127.0.0.1:8000/health` and `scheduler2` at `http://127.0.0.1:18080/health`. Runtime files live in `e2e-tests/grape-context/.work/` (ignored by git) and are removed after a successful cleaned run.
