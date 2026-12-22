@@ -24,10 +24,11 @@
 
 统一函数 `resolve_issue_card_ids(repo_key, issue_number)`（放 issues_center.py，runtime 域）：
 - 查询 `SELECT id FROM issue WHERE repo_key=? AND issue_number=? ORDER BY id` 取全部行。
-- 唯一行 → 返回该 id；多行 → 按**稳定口径 `ORDER BY id`（最小 id 优先）**选取，同时**暴露** `duplicate_card_count`（重复数）与 `duplicate_card_ids`（全部重复 id）。
-- 替换两处读点：
-  1. `issue_id_by_repo_number` SQL 查询（public 层）补 `ORDER BY id`（SQL 层稳定口径）；
-  2. `_issue_stage_map` 的 issue 表查询按 `ORDER BY id` 排序，保证重复行时 map 恒取最小 id 行（先写不被后写覆盖）。
+- 唯一行 → 返回该 id；多行 → 按**稳定口径 `ORDER BY id`（最小 id 优先）**选取，并**暴露**诊断字段：`duplicate_card_count` = 除权威（最小 id）行外的重复行数（`len(rows)-1`），`duplicate_card_ids` = 重复行 id（`rows[1:]`，不含权威行，`len == count`）。
+- 全仓读点（event_pipeline `resolve_issue_card_id`、routes.tasks `_resolve_issue_task_id`、`issue_id_by_repo_number`、`_issue_stage_map`）统一复用最小 id 口径：
+  1. `issue_id_by_repo_number`（public 层）补 `ORDER BY id`，且 %s/? 双栈共享单源 SQL 常量；
+  2. `_issue_stage_map` 的 issue 表查询已有 repo_keys 优先级 + id 升序稳定顺序；
+  3. `event_pipeline.resolve_issue_card_id` 与 `routes.tasks._resolve_issue_task_id` 直接复用 `resolve_issue_card_ids`（消除无 ORDER BY 与 `ORDER BY id DESC` 两种相反口径）。
 
 ### 改动二：detail / status get 返回体补作用域字段
 
@@ -44,9 +45,8 @@ def data_scope() -> dict       # {"data_domain": ..., "deployment_id": ...}
 
 `get_issue_status` 缺行时改为结构化 404：
 - `reason=issue_id_not_found`：id 在当前数据域不存在（原语义，向后兼容路径——仍 404）。
-- detail 里附 `issue_id`、`suggestion`（「该 id 可能来自其它数据域/部署：优先用 issues detail --owner/--repo/--number 重新解析本域 id」）。
-- 权限不足分支：`_enforce_session_repo_scope` 已有 403 拦截（tk_ 跨仓库），status get 保持不动（403 语义已可判定）。
-- 跨域判定（id 属其它数据域）：单库内**无法从 id 本身判定归属域**，但可通过「id 存在 + 会话 repo_key 不匹配」识别：status get 命中行后校验 tk_ 会话 token 的 repo_key 与行的 repo_key 一致，不一致 → 403 `reason=session_scope_denied`（无权限/跨仓库），与 detail 的 `_enforce_session_repo_scope` 对齐（现状 status get **没有**做这个校验——补齐）。
+- detail 保留原 `code=404` / `message="需求不存在"`（逐字向后兼容），增量附结构化 `issue_id`、`suggestion`（「该 id 可能来自其它数据域/部署：优先用 issues detail --owner/--repo/--number 重新解析本域 id」）。
+- 权限不足分支：复用 `_enforce_session_repo_scope` 作为唯一作用域判定（与 detail 同口径）；行 repo_key 经 `to_repo_key` + `repo_key_candidates` 归一为跨平台候选集（裸键/带前缀差异不再误 403）；文案不回显仓库标识，附 `reason=session_scope_denied`，与「id 不存在」的 404 可区分。
 
 ### 改动四：docs 说明 list 视图口径
 

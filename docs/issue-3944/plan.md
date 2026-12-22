@@ -8,10 +8,12 @@
 - `data_domain()`: GRAPE_DATA_DOMAIN env > server_base_url host > "default"
 - `deployment_id()`: GRAPE_DEPLOYMENT_ID env > engine_host() > "unknown"
 - `data_scope()`: {"data_domain","deployment_id"}，读侧单次快照
+- R1：server_base_url 经 `src.kernel.ports.tokens` / `src.kernel.config.read_server_config`
+  读取，不 import `src.domains.*`（check-arch R1 PASS）
 
 ### 2. `src/domains/runtime/issues_center.py`
 - 新增 `resolve_issue_card_ids(repo_key, issue_number) -> dict`：
-  - 返回 `{"issue_id": 最小id, "duplicate_card_count": N, "duplicate_card_ids": [...]}`
+  - 返回 `{"issue_id": 最小id, "duplicate_card_count": 重复行数(len-1), "duplicate_card_ids": 重复行id(不含权威行)}`
   - `ORDER BY id` 稳定口径；无行 → issue_id=None
 - `ensure_issue_task` 复用 SELECT 已按 `ORDER BY id LIMIT 1`，与口径一致（无需改动，核对即可）
 
