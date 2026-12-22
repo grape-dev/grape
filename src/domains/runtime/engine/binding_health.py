@@ -82,7 +82,7 @@ try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支�
         "grape_runtime_binding_health_total",
         "scene binding health outcomes: "
         "unbound/fast_fail/unbound_new/unbound_reemit/unbound_stable/"
-        "unbound_reappear/unbound_recovered",
+        "unbound_reappear/unbound_recovered/unbound_not_holder",
         ["outcome"])
 except Exception as _e:  # noqa: BLE001
     _binding_health_total = None
@@ -427,6 +427,14 @@ def alert_binding_unbound(repo_key: str, scene_id: str, agent_type: str,
     with _replica_guard() as held:
         if not held:
             # 其它副本持有巡检锁：由该副本的巡检轮负责本轮 emit，避免跨副本重复。
+            # 快速失败调用点不消费返回值，非持锁分支必须自行留痕并计数，
+            # 否则该键不在巡检 rows 时告警静默消失（Issue #6683 QA CS3-01）。
+            metrics_binding_inc("unbound_not_holder")
+            log.warning(
+                f"[binding_health] unbound alert deferred to lock holder (Issue #6683): "
+                f"scene={scene_id} repo={repo_key} agent={agent_type} "
+                f"declared={state.get('declared_count')} "
+                f"resolved={state.get('resolved_count')}")
             return {"emitted": False, "suppressed": 0, "total_count": 0,
                     "kind": "not_holder"}
         result = _mutate_state(

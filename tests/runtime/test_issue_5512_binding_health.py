@@ -230,6 +230,41 @@ def test_stale_queued_task_unbound_fast_fails(monkeypatch):
     assert "Issue #5512" in (errors or "")
 
 
+def test_fast_fail_alert_runs_after_task_failure_commit(monkeypatch):
+    """告警落共享 meta 在判死提交之后：独立连接应已看到 failed，而非未提交的 queued。"""
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+    from src.kernel.session_manager import new_sqlite_connection
+
+    tid = "t_i5512_ff_order"
+    _mk_task(tid, "queued", ago=svc._STALE_QUEUED_THRESHOLD + 10,
+             pool=[55120], seq=EVT_BASE + 14, scene=SCENE, tag="qa")
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.UNBOUND,
+        "declared_count": 2, "resolved_count": 0,
+        "declared_uids": ["u1", "u2"], "unresolved_uids": ["u1", "u2"],
+    }, raising=True)
+    seen = {}
+
+    def _alert(*a, **kw):
+        conn = new_sqlite_connection()
+        try:
+            c = conn.cursor()
+            c.execute("SELECT status FROM agent_tasks WHERE id=?", (tid,))
+            row = c.fetchone()
+            seen["status"] = row[0] if row else ""
+        finally:
+            conn.close()
+        return {"emitted": False}
+
+    monkeypatch.setattr(bh, "alert_binding_unbound", _alert, raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    assert seen.get("status") == "failed", (
+        f"告警必须发生在判死提交之后，独立连接所见状态应为 failed，实际 {seen.get('status')!r}")
+
+
 def test_binding_usable_but_never_claimed_keeps_binding(monkeypatch):
     """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值只留证。
 
@@ -591,6 +626,39 @@ def test_suppression_survives_replica_rotation(monkeypatch):
     clock.now += 60
     res = bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)
     assert res["emitted"] is False, "新持有者必须继承共享存储中的 24h 静默基线"
+
+
+def test_unbound_alert_non_holder_is_observable(monkeypatch, caplog):
+    """非持锁副本跳过 emit 时必须留痕 + 计数，不得静默丢失快速失败告警。"""
+    import logging
+    from src.domains.runtime.engine import cleanup as _cleanup
+
+    bh = _reset_bh_state(monkeypatch)
+
+    class _RejectLock:
+        def __init__(self, key: str):
+            self.key = key
+
+        def acquire(self) -> bool:
+            return False
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(_cleanup, "_ReplicaLock", _RejectLock, raising=True)
+    outcomes = []
+    monkeypatch.setattr(bh, "metrics_binding_inc",
+                        lambda outcome: outcomes.append(outcome), raising=False)
+    caplog.set_level(logging.WARNING, logger="devops-bot")
+
+    res = bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa",
+                                   dict(_UNBOUND_STATE))
+
+    assert res["kind"] == "not_holder" and res["emitted"] is False
+    assert "unbound_not_holder" in outcomes, "非持锁分支必须计入可见 outcome"
+    assert any("deferred to lock holder" in r.getMessage()
+               for r in caplog.records if r.levelno == logging.WARNING), (
+        "非持锁分支必须输出 WARNING 留痕")
 
 
 def test_replica_lock_legacy_and_own_modes(monkeypatch):

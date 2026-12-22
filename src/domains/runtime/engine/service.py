@@ -14567,16 +14567,18 @@ def _fail_task_binding_unbound(c, task_id: str, state: dict, repo_key: str = "",
     scene_id = (state or {}).get("scene_id") or ""
     reason = unbound_fast_fail_reason(state or {}, repo_key=repo_key)
     reason += f"（快速失败窗口 {fast_fail_seconds()}s）"
-    if alert_binding_unbound is not None and scene_id:
-        try:
-            alert_binding_unbound(repo_key, scene_id, agent_type, state or {})
-        except Exception as _ae:
-            log.warning(f"_fail_task_binding_unbound: alert failed for {task_id}: {_ae}")
     _now = datetime.now(timezone.utc).isoformat()
     _fail_task_with_reason(
         c, task_id, reason, _now,
         log_msg=f"task {task_id} failed: scene binding unbound (Issue #5512) "
                 f"scene={scene_id} agent={agent_type}")
+    # 告警要落共享 meta；放在判死提交之后，避免单库拓扑下进程主连接的内部 commit
+    # 提前提交调用方事务（Issue #6683 QA CS5-16）。
+    if alert_binding_unbound is not None and scene_id:
+        try:
+            alert_binding_unbound(repo_key, scene_id, agent_type, state or {})
+        except Exception as _ae:
+            log.warning(f"_fail_task_binding_unbound: alert failed for {task_id}: {_ae}")
 
 
 def _consecutive_unclaimed_streak(c, scene_id: str, agent_type: str,
