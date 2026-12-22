@@ -31,7 +31,8 @@ NORMALIZED_HELPERS = ("_a2a_guard_skip_response(", "_augment_a2a_dispatch_respon
                       # Issue #6101 / #6386 的目标仓能力与 closed→pending-review 出口，
                       # 同样在 _a2a_skip_response 统一补 handoff_result / source_seq。
                       "_a2a_target_repo_skip_response(",
-                      "_a2a_closed_issue_pending_review(")
+                      "_a2a_closed_issue_pending_review(",
+                      "_a2a_skip_binding_mismatch(")
 
 # 端点里返回「别处构造好的响应体」的写法 → 保证字段的函数。
 INDIRECT = {
