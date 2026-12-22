@@ -1841,6 +1841,14 @@ jobs:
         run: |
           python -m pytest -q tests/deploy/test_issue_6618_audit_volume.py
 
+      - name: "Worker Gradle 8.13 / Android SDK 35 toolchain wiring (issue #7697)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 预检的 .ok 判据、安装脚本的 wrapper 缓存目录/hash 口径、build-arg→运行期 ENV、
+        # 以及两个 worker 入口是否真的调用预检，任一处回退（回到「目录 glob 即算可用」、
+        # 用 all.zip 的 hash 配 bin.zip、预检挂在托管惰性短路之后）都会被这里判红。
+        run: |
+          python -m pytest -q tests/deploy/test_issue_7697_android_toolchain.py
+
       - name: "CloudWAF 418 env-blocked placeholder regression (issue #6849)"
         # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
         # 418 与 413 的错误分类、413 拆批后子批次 418 仍走环境阻断占位（不回落

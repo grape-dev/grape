@@ -19,14 +19,24 @@ worker 镜像预置 OpenJDK 17 + Gradle 分发包缓存 + Android SDK 35，
 
 ### In Scope
 - `deploy/Dockerfile`：apt 层补 `openjdk-17-jdk-headless` 与 `unzip`；新增独立预置层调用
-  `scripts/install-android-toolchain.sh`；`build-arg` 参数化版本 / 端点 / 超时重试及开关。
+  `scripts/install-android-toolchain.sh`；`build-arg` 参数化版本 / 端点 / 超时重试及开关，
+  版本类 build-arg 同时写运行期 `ENV`（预检读 ENV，不读 build-arg）。
+- `Dockerfile`（compose.yaml worker 镜像）：同一预置层只在 `GRAPE_PROCESS=worker` 时执行，
+  落点与 `ENV` 与 `deploy/Dockerfile` 一致；运行用户 `grape` 需写 `GRADLE_USER_HOME`，
+  只读根文件的编排把该目录挂成卷（`compose.yaml` 的 `grape-gradle-cache`）。
 - `scripts/install-android-toolchain.sh`（新增）：幂等、离线优先，镜像层与主机安装共用；
+  wrapper 缓存目录按**实际使用的归档**推导（`dists/<归档名>/<该归档 URL 的 hash>/`）并写 `.ok`；
   失败打印显式 warning 并落 `$ANDROID_HOME/.install-failed` 标记（禁止静默）。
 - `scripts/check_gradle_android_env.py`（新增）：`--json`，退出码 0/1/2，缺失输出
-  `code=env_missing` 与 component/expected/hint；失败标记存在直接报缺。
-- `docker/entrypoint.sh`：worker 角色导出 `GRADLE_USER_HOME`/`ANDROID_HOME`/`ANDROID_SDK_ROOT`
-  默认值；启动时调用预检，只告警不阻断。
-- `deploy/docker-compose.yml`：worker 服务注入上述变量与缓存卷，全部 `${VAR:-默认}` 向后兼容。
+  `code=env_missing` 与 component/expected/hint；只认 wrapper 布局且要求 `.ok` 标记，
+  失败标记存在直接报缺；全部本地检查，不做网络探测。
+- `scripts/android_preflight.sh`（新增）：`android_toolchain_preflight <role>` 单一实现，
+  两个 worker 入口共用；只告警不阻断，脚本位置固定 `$GRAPE_APP_ROOT/scripts`（镜像内 `/app/scripts`）。
+- `deploy/hosted/entrypoint.sh`（`deploy/Dockerfile` 的实际入口）：角色解析与预检置于托管惰性
+  短路之前，worker 在自建/四服务形态下同样执行预检。
+- `docker/entrypoint.sh`（`Dockerfile` 的实际入口）：source 同一 helper，不再按入口目录
+  相对定位（入口在 `/usr/bin/tini`/`/app`，相对路径会指到不存在的 `/scripts`）。
+- `deploy/docker-compose.yml`：worker 服务注入预检读取的路径/版本键与缓存卷，全部 `${VAR:-默认}`。
 - `scripts/install-worker.sh`：可选步骤（`--with-android-toolchain`）调用同一安装脚本。
 
 ### Out of Scope
