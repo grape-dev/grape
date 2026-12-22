@@ -126,3 +126,19 @@ def test_bindings_for_subjects_can_carry_their_own_capabilities(tmp_path, monkey
     finally:
         db.reset()
 
+def test_list_bindings_can_include_capabilities(tmp_path, monkeypatch):
+    db, service = _seed(tmp_path, monkeypatch)
+    try:
+        service.create_bundle("admin-view-role", "", selector=None,
+                              caps=["repo.code.read", "repo.code.push"], is_system=False)
+        service.upsert_subject("grape:u1", "human")
+        service.grant(subject_ref="grape:u1", bundle_code="admin-view-role",
+                      scope_ref="org:acme", granted_by="system")
+        rows = service.list_bindings(subject_ref="grape:u1", with_capabilities=True)
+        assert len(rows) == 1 and rows[0]["bundle_id"]
+        assert {c["code"] for c in rows[0]["capabilities"]} == {"repo.code.read", "repo.code.push"}
+        plain = service.list_bindings(subject_ref="grape:u1")
+        assert "capabilities" not in plain[0]
+    finally:
+        db.reset()
+

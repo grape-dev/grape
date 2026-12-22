@@ -69,8 +69,10 @@ def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None
                                              with_capabilities=with_capabilities)
 
 
-def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None) -> list[dict]:
-    return service.list_bindings(scope_ref, subject_ref, limit)
+def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None,
+                  *, with_capabilities: bool = False) -> list[dict]:
+    return service.list_bindings(scope_ref, subject_ref, limit,
+                                 with_capabilities=with_capabilities)
 
 
 def grant(*, subject: str, bundle: str, scope: str,

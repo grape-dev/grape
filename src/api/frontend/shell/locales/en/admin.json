@@ -72,7 +72,9 @@
     "scope_platform": "Platform",
     "scope_repo": "Repository",
     "scope_org": "Organization",
-    "scope_unknown": "Unknown scope"
+    "scope_unknown": "Unknown scope",
+    "cap_count": "{n} capabilities",
+    "no_capabilities": "No capability details"
   },
   "nav": {
     "config_center": "Platform Access",

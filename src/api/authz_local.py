@@ -13,8 +13,10 @@ def list_roles(org_id: str = "") -> list[dict]:
     return facade.list_roles(org_id)
 
 
-def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None) -> list[dict]:
-    return facade.list_bindings(scope_ref, subject_ref, limit)
+def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None,
+                  *, with_capabilities: bool = False) -> list[dict]:
+    return facade.list_bindings(scope_ref, subject_ref, limit,
+                                with_capabilities=with_capabilities)
 
 
 def list_subjects(kind: str = "", q: str = "", limit: int | None = None) -> list[dict]:

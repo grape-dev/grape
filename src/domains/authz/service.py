@@ -1152,9 +1152,11 @@ def delete_bundle(code: str, org_id: str = "") -> dict:
     return {"deleted": 1, "code": code}
 
 
-def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None) -> list[dict]:
+def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None,
+                  *, with_capabilities: bool = False) -> list[dict]:
     sql = (
-        "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
+        "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, b.bundle_id,"
+        " u.code AS bundle_code,"
         " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until,"
         " b.granted_by"
         " FROM grape_t_auth_binding b"
@@ -1173,7 +1175,8 @@ def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None 
     if limit is not None:
         sql += " LIMIT ?"
         params.append(int(limit))
-    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+    items = [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+    return _attach_binding_capabilities(items) if with_capabilities else items
 
 
 def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None,

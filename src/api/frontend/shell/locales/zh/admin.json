@@ -72,7 +72,9 @@
     "scope_platform": "平台",
     "scope_repo": "仓库",
     "scope_org": "组织",
-    "scope_unknown": "未知作用域"
+    "scope_unknown": "未知作用域",
+    "cap_count": "{n} 项能力",
+    "no_capabilities": "暂无能力明细"
   },
   "nav": {
     "config_center": "平台接入",

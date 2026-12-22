@@ -165,7 +165,8 @@ def roles(org_id: str = "", include_platform: bool = False,
 @router.get("/bindings")
 def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
              include_platform: bool = False, user: dict = Depends(require_admin)):
-    items = authz_local.list_bindings(scope_ref, subject_ref, limit=ADMIN_BINDINGS_LIMIT)
+    items = authz_local.list_bindings(scope_ref, subject_ref, limit=ADMIN_BINDINGS_LIMIT,
+                                        with_capabilities=True)
     if status:
         items = [i for i in items if str(i.get("status") or "") == status]
     if not include_platform:
