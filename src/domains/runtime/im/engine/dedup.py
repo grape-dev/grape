@@ -2,29 +2,20 @@ from __future__ import annotations
 
 import enum
 import logging
-import sqlite3
 import threading
 import uuid
 from collections import OrderedDict
 from typing import Optional, Protocol
 
-from ..adapters.common.seen import SEEN_MAX
+from ..adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS, SEEN_MAX
 from ..channel.message import InboundMessage
 from src.kernel import im_dedup_metrics as dedup_metrics
+from src.kernel import im_seen_metrics as seen_metrics
 
 log = logging.getLogger(__name__)
 
-# 后台批量落库节拍与 seen_store 同口径（Issue #7100 R3 / #7728）。
-SEEN_FLUSH_INTERVAL_SECS = 3.0
 _PARTITION_MAX = SEEN_MAX
 _PENDING_MAX = SEEN_MAX
-
-_DB_ERRORS: tuple = (sqlite3.Error,)
-try:  # pragma: no cover - pymysql 缺失时（纯 sqlite 环境）不影响
-    from pymysql import err as _pymysql_err
-    _DB_ERRORS = _DB_ERRORS + (_pymysql_err.MySQLError,)
-except Exception:  # pragma: no cover
-    pass
 
 
 class Verdict(str, enum.Enum):
@@ -85,13 +76,12 @@ class SqliteDedupStore:
 
     Key semantics match seen_store: (installation/app identity, message_id).
     Cold start loads that partition from ``grape_t_channel_inbound_dedup`` once;
-    claim/mark/release mutate memory and queue a bounded batch that the daemon
-    flushes in one transaction per interval. Claim/lease semantics are preserved
-    for non-Feishu takeover dedup.
+    claim is an atomic DB insert shared across processes, while mark/release
+    update memory and queue bounded batch mutations the daemon flushes in one
+    transaction per interval.
     """
 
-    def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
+    def __init__(self, db_path: str = "") -> None:
         self._memory: dict[str, OrderedDict] = {}
         self._loaded: set[str] = set()
         self._pending: dict[str, OrderedDict] = {}
@@ -105,43 +95,50 @@ class SqliteDedupStore:
     # ---- memory / cold start ----
 
     def _ensure_loaded(self, installation_id: str, channel: str = "") -> OrderedDict:
-        st = self._memory.get(installation_id)
-        if st is None:
-            with self._state_lock:
-                st = self._memory.get(installation_id)
-                if st is None:
-                    st = self._memory[installation_id] = OrderedDict()
-        if installation_id in self._loaded:
-            return st
+        with self._state_lock:
+            if channel:
+                self._channels[installation_id] = channel
+            st = self._memory.get(installation_id)
+            if st is None:
+                st = self._memory[installation_id] = OrderedDict()
+            if installation_id in self._loaded:
+                return st
         rows = self._load_rows(installation_id)
         if rows is None:
             return st
         with self._state_lock:
-            if installation_id not in self._loaded:
-                # rows 新→旧；反转成旧→新，超上界时 popitem(last=False) 淘汰最旧。
-                merged: OrderedDict = OrderedDict()
-                for mid, state, token in reversed(rows):
-                    merged[mid] = (state or "marked", token or "")
-                for mid, val in st.items():
-                    merged[mid] = val
-                    merged.move_to_end(mid)
-                while len(merged) > _PARTITION_MAX:
-                    merged.popitem(last=False)
-                self._memory[installation_id] = merged
-                self._loaded.add(installation_id)
-                st = merged
-        return st
+            if installation_id in self._loaded:
+                return self._memory.get(installation_id, st)
+            # rows 新→旧；反转成旧→新，超上界时 popitem(last=False) 淘汰最旧。
+            merged: OrderedDict = OrderedDict()
+            for mid, state, token in reversed(rows):
+                merged[mid] = (state or "marked", token or "")
+            for mid, val in st.items():
+                merged[mid] = val
+                merged.move_to_end(mid)
+            while len(merged) > _PARTITION_MAX:
+                merged.popitem(last=False)
+            self._memory[installation_id] = merged
+            self._loaded.add(installation_id)
+            return merged
 
     def _load_rows(self, installation_id: str):
-        try:
-            from src.domains.mgmt import public as _mgmt_public
-            rows = _mgmt_public.inbound_dedup_load(installation_id, limit=_PARTITION_MAX)
-        except Exception as exc:  # noqa: BLE001 - DB 读失败不置 loaded，下条重试
-            log.debug("dedup cold load failed inst=%s: %r", installation_id, exc)
-            return None
-        dedup_metrics.roundtrip_inc(
-            self._channels.get(installation_id) or "shared", "cold_load")
-        return rows
+        with self._state_lock:
+            ch = self._channels.get(installation_id) or "shared"
+        from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
+        with feature_span("im.dedup.cold_load", {"channel": ch}), \
+                feature_profile({"feature": "im.dedup", "operation": "cold_load"}):
+            try:
+                from src.domains.mgmt import public as _mgmt_public
+                rows = _mgmt_public.inbound_dedup_load(
+                    installation_id, limit=_PARTITION_MAX)
+            except Exception as exc:  # noqa: BLE001 - DB 读失败不置 loaded，下条重试
+                log.warning("dedup cold load failed inst=%s: %r",
+                            installation_id, exc)
+                return None
+            dedup_metrics.roundtrip_inc(ch, "cold_load")
+            return rows
 
     @staticmethod
     def _remember(st: OrderedDict, message_id: str, state: str, token: str) -> None:
@@ -153,18 +150,25 @@ class SqliteDedupStore:
     # ---- bounded pending batch ----
 
     def _enqueue(self, installation_id: str, message_id: str, state: str,
-                 token: str, channel: str, *, persisted: bool = False) -> None:
+                 token: str, channel: str) -> None:
+        dropped = 0
+        with self._state_lock:
+            effective_channel = channel or self._channels.get(installation_id, "")
         with self._pending_lock:
             queue = self._pending.setdefault(installation_id, OrderedDict())
             if message_id in queue:
                 queue.move_to_end(message_id)
-            queue[message_id] = (state, token, channel or self._channels.get(installation_id, ""))
+            queue[message_id] = (state, token, effective_channel)
             overflow = len(queue) - _PENDING_MAX
             if overflow > 0:
                 for _ in range(overflow):
                     queue.popitem(last=False)
-        if not persisted:
-            self._ensure_flusher()
+                dropped = overflow
+        if dropped:
+            seen_metrics.flush_inc("dropped", dropped)
+            log.warning("im dedup pending overflow, dropped=%d inst=%s",
+                        dropped, installation_id)
+        self._ensure_flusher()
 
     def _discard_pending(self, installation_id: str, message_id: str) -> None:
         with self._pending_lock:
@@ -206,28 +210,42 @@ class SqliteDedupStore:
         for installation_id, items in snapshot.items():
             for message_id, (state, token, channel) in items:
                 ops.append((installation_id, message_id, state, token))
-                ch = str(channel or self._channels.get(installation_id) or "shared")
+                with self._state_lock:
+                    fallback_ch = self._channels.get(installation_id)
+                ch = str(channel or fallback_ch or "shared")
                 channel_counts[ch] = channel_counts.get(ch, 0) + 1
-        try:
-            from src.domains.mgmt import public as _mgmt_public
-            applied = _mgmt_public.inbound_dedup_apply_batch(ops)
-        except Exception as exc:  # noqa: BLE001 - 落库失败保留待写下轮重试
-            log.warning("im dedup batch flush failed ops=%d: %r", len(ops), exc)
-            self._requeue(snapshot)
-            return 0
+        from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
+        with feature_span("im.dedup.flush", {"ops": len(ops)}), \
+                feature_profile({"feature": "im.dedup", "operation": "flush"}):
+            try:
+                from src.domains.mgmt import public as _mgmt_public
+                applied = _mgmt_public.inbound_dedup_apply_batch(ops)
+            except Exception as exc:  # noqa: BLE001 - 落库失败保留待写下轮重试
+                log.warning("im dedup batch flush failed ops=%d: %r",
+                            len(ops), exc)
+                self._requeue(snapshot)
+                return 0
         for ch in channel_counts:
             dedup_metrics.roundtrip_inc(ch, "flush")
         return int(applied)
 
     def _requeue(self, snapshot: dict) -> None:
+        dropped = 0
         with self._pending_lock:
             for installation_id, items in snapshot.items():
                 queue = self._pending.setdefault(installation_id, OrderedDict())
                 for message_id, val in reversed(items):
                     if message_id not in queue:
                         queue[message_id] = val
-                while len(queue) > _PENDING_MAX:
-                    queue.popitem(last=False)
+                overflow = len(queue) - _PENDING_MAX
+                if overflow > 0:
+                    for _ in range(overflow):
+                        queue.popitem(last=False)
+                    dropped += overflow
+        if dropped:
+            seen_metrics.flush_inc("dropped", dropped)
+            log.warning("im dedup requeue dropped=%d", dropped)
 
     def close(self) -> None:
         """Stop the background flusher and flush remaining mutations."""
@@ -244,37 +262,45 @@ class SqliteDedupStore:
 
     def seen(self, installation_id: str, message_id: str,
              *, channel: str = "") -> bool:
-        if channel:
-            self._channels[installation_id] = channel
         st = self._ensure_loaded(installation_id, channel)
-        return message_id in st
+        with self._state_lock:
+            st = self._memory.get(installation_id, st)
+            return message_id in st
 
     def try_claim(self, installation_id: str, message_id: str, token: str,
                   *, channel: str = "") -> bool:
-        if channel:
-            self._channels[installation_id] = channel
-        dedup_metrics.message_inc(channel or "shared")
         st = self._ensure_loaded(installation_id, channel)
         with self._state_lock:
             if message_id in st:
                 return False
+            ch = channel or self._channels.get(installation_id) or "shared"
+        dedup_metrics.message_inc(ch)
+        try:
+            from src.domains.mgmt import public as _mgmt_public
+            claimed = _mgmt_public.inbound_dedup_claim(
+                installation_id, message_id, token)
+        except Exception as exc:  # noqa: BLE001 - DB 不可用时不重复处理
+            log.warning("im dedup claim failed inst=%s: %r", installation_id, exc)
+            return False
+        dedup_metrics.roundtrip_inc(ch, "claim")
+        with self._state_lock:
+            if not claimed:
+                if message_id not in st:
+                    self._remember(st, message_id, "marked", "")
+                return False
             self._remember(st, message_id, "claimed", token)
-        self._enqueue(installation_id, message_id, "claimed", token, channel)
         return True
 
     def mark(self, installation_id: str, message_id: str, *,
              persisted: bool = False, channel: str = "") -> bool:
-        if channel:
-            self._channels[installation_id] = channel
         st = self._ensure_loaded(installation_id, channel)
         with self._state_lock:
             if message_id not in st:
                 return False
             _state, token = st[message_id]
             self._remember(st, message_id, "marked", token)
-        # persisted=True: append_message 已在同事务把 dedup 位推进到 marked，
-        # 正常路径不再额外写库（热路径 DB 往返保持 ≤1）；claim 阶段入队的
-        # pending 也一并撤掉，避免 flush 重复写已落库的 marked 位。
+        # persisted=True: append_message 已在同事务把 dedup 位推进到 marked；
+        # 正常路径不再额外写库（热路径 DB 往返保持 ≤1）；未落库时保留待写。
         if persisted:
             self._discard_pending(installation_id, message_id)
         else:
@@ -283,12 +309,18 @@ class SqliteDedupStore:
 
     def release(self, installation_id: str, message_id: str,
                 *, channel: str = "") -> None:
-        if channel:
-            self._channels[installation_id] = channel
         st = self._ensure_loaded(installation_id, channel)
         with self._state_lock:
             st.pop(message_id, None)
-        self._enqueue(installation_id, message_id, "deleted", "", channel)
+            ch = channel or self._channels.get(installation_id) or "shared"
+        self._discard_pending(installation_id, message_id)
+        try:
+            from src.domains.mgmt import public as _mgmt_public
+            _mgmt_public.inbound_dedup_release(installation_id, message_id)
+            dedup_metrics.roundtrip_inc(ch, "release")
+        except Exception as exc:  # noqa: BLE001 - 删除失败暂存待下轮重试
+            log.warning("im dedup release failed inst=%s: %r", installation_id, exc)
+            self._enqueue(installation_id, message_id, "deleted", "", channel)
 
 
 class InboundDedup:
@@ -296,6 +328,11 @@ class InboundDedup:
     def __init__(self, store: DedupStore) -> None:
         self._store = store
         self._tokens: dict[tuple, str] = {}
+
+    def close(self) -> None:
+        close = getattr(self._store, "close", None)
+        if callable(close):
+            close()
 
     @staticmethod
     def _channel_of(msg: InboundMessage) -> str:

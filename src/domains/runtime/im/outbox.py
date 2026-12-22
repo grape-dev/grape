@@ -23,12 +23,21 @@ _TABLE = "grape_t_channel_outbound_card"
 POLL_INTERVAL = float(os.environ.get("GRAPE_IM_OUTBOX_POLL_INTERVAL", "1.0") or 1.0)
 # 空闲退避上限（Issue #7728）：连续空轮询后 polling 间隔逐步拉长到此上界，
 # 有新行入队（同进程推送唤醒）或认领到行时立即恢复 POLL_INTERVAL。
-MAX_IDLE_POLL_INTERVAL = float(os.environ.get("GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL", "5.0") or 5.0)
+# 值待决策：<undecided: 需要空轮询占比与跨进程投递延迟分布测量>；
+# 登记见 docs/issue-7728/pending-values.md。
+MAX_IDLE_POLL_INTERVAL = float(
+    os.environ.get("GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL", "5.0") or 5.0)
 # 租约归属读缓存 TTL：空转轮询每秒重查 lease_owned_installations_by_owner 没有收益，
 # 租约变更最迟在 TTL 后生效（远小于租约扫描 30s 周期）。
-OWNED_CACHE_TTL_SECONDS = 5.0
+# 值待决策：<undecided: 需要租约变更频率与错认领影响测量>；
+# 登记见 docs/issue-7728/pending-values.md。
+OWNED_CACHE_TTL_SECONDS = float(
+    os.environ.get("GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS", "5.0") or 5.0)
 # 过期行翻转在 run_once 中按轮降频；TTL_SECONDS=600s，无需每秒扫全表。
-EXPIRE_EVERY_ROUNDS = 10
+# 值待决策：<undecided: 需要过期行等待时间分布测量>；
+# 登记见 docs/issue-7728/pending-values.md。
+EXPIRE_EVERY_ROUNDS = int(
+    os.environ.get("GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS", "10") or 10)
 BATCH_LIMIT = 50
 MAX_ATTEMPTS = 5
 RETRY_BACKOFF = (1, 2, 4, 8)
@@ -148,8 +157,9 @@ def notify_outbox_wake() -> None:
     for loop, ev in targets:
         try:
             loop.call_soon_threadsafe(ev.set)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - 轮询兜底，失败留痕与计数
+            log.warning("[outbox] wake notify failed: %r", exc)
+            dedup_metrics.outbox_poll_inc("wake_failed")
 
 
 def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
@@ -735,12 +745,18 @@ class OutboxConsumer:
                     wait = consumer_backoff_seconds(self._poll_interval,
                                                      self._fail_streak)
                 self._wake.clear()
+                stop_wait = asyncio.create_task(self._stopped.wait())
+                wake_wait = asyncio.create_task(self._wake.wait())
                 try:
                     await asyncio.wait(
-                        {self._stopped.wait(), self._wake.wait()},
+                        {stop_wait, wake_wait},
                         timeout=wait, return_when=asyncio.FIRST_COMPLETED)
-                except Exception as _e:
-                    log.debug(f"src/domains/runtime/im/outbox.py best-effort skipped: {_e}")
+                finally:
+                    for task in (stop_wait, wake_wait):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(stop_wait, wake_wait,
+                                         return_exceptions=True)
                 if self._wake.is_set():
                     self._idle_streak = 0
                     self._wake.clear()
@@ -749,6 +765,14 @@ class OutboxConsumer:
         log.info("[outbox] consumer stopped")
 
     async def run_once(self) -> int:
+        from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
+        with feature_span("im.outbox.run_once", {
+                "instance_id": self.instance_id or "unknown",
+        }), feature_profile({"feature": "im.outbox", "operation": "run_once"}):
+            return await self._run_once_impl()
+
+    async def _run_once_impl(self) -> int:
         self._round = getattr(self, "_round", 0) + 1
         if self._round % EXPIRE_EVERY_ROUNDS == 1:
             expire_overdue()

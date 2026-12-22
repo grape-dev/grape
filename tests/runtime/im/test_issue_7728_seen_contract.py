@@ -4,7 +4,7 @@ import uuid
 
 from src.domains.runtime.im import seen_store
 from src.domains.runtime.im.adapters.common.seen import (
-    SEEN_MAX, mark_seen, prune_seen, seen_key, trim_seen,
+    SEEN_MAX, mark_seen, prune_seen, trim_seen,
 )
 from src.domains.runtime.im.channel import (
     ChatType, InboundMessage, MsgType, Source, Type,
@@ -79,6 +79,7 @@ def test_takeover_claim_lease_semantics_unchanged():
         store.release(inst, mid, channel="dingtalk")
         assert store.seen(inst, mid, channel="dingtalk") is False
         assert store.try_claim(inst, mid, "tok-3", channel="dingtalk") is True
+        assert store.mark(inst, mid, channel="dingtalk") is True
         store.flush()
         assert store.seen(inst, mid, channel="dingtalk") is True
     finally:
@@ -93,6 +94,7 @@ def test_persisted_mark_adds_no_extra_flush_write(monkeypatch):
     calls = {"batch": 0, "load": 0}
 
     monkeypatch.setattr(mgmt_public, "inbound_dedup_load", lambda *_a, **_k: [])
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_claim", lambda *_a, **_k: True)
     monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch",
                         lambda ops: calls.__setitem__("batch", calls["batch"] + 1) or len(ops))
     store = SqliteDedupStore("")
@@ -146,7 +148,6 @@ def test_shared_helper_ttl_and_bound():
     trim_seen(full, 8)
     assert list(full) == ["m6", "m7", "m8", "m9"]
     assert SEEN_MAX >= 2000
-    assert seen_key("inst", "mid") == ("inst", "mid")
 
 
 def test_outbox_idle_poll_caches_owner_and_throttles_expire(monkeypatch):
@@ -180,3 +181,237 @@ def test_outbox_idle_poll_caches_owner_and_throttles_expire(monkeypatch):
     for _ in range(5):
         assert asyncio.run(consumer.run_once()) == 0
     assert calls == {"owned": 1, "pending": 5, "expire": 1}
+
+
+def test_takeover_claim_atomic_across_processes():
+    inst, mid = _uid("xproc"), _uid("m-xproc")
+    store1, store2 = SqliteDedupStore(""), SqliteDedupStore("")
+    try:
+        assert store1.try_claim(inst, mid, "tok-1", channel="dingtalk") is True
+        assert store2.try_claim(inst, mid, "tok-2", channel="dingtalk") is False
+        assert store2.seen(inst, mid, channel="dingtalk") is True
+    finally:
+        store1.close()
+        store2.close()
+        _cleanup_dedup(inst, mid)
+
+
+def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
+    from src.domains.mgmt import public as mgmt_public
+    inst, mid = _uid("rt"), _uid("m-rt")
+    calls = {"load": 0, "claim": 0, "batch": 0}
+
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_load",
+                        lambda *_a, **_k: calls.__setitem__("load", calls["load"] + 1) or [])
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_claim",
+                        lambda *_a, **_k: calls.__setitem__("claim", calls["claim"] + 1) or True)
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch",
+                        lambda ops: calls.__setitem__("batch", calls["batch"] + 1) or len(ops))
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_release", lambda *_a, **_k: None)
+    store = SqliteDedupStore("")
+    try:
+        assert store.try_claim(inst, mid, "tok", channel="feishu") is True
+        assert store.mark(inst, mid, persisted=True, channel="feishu") is True
+        assert store.flush() == 0
+        # 冷启动一次摊销后，正常路径去重 DB 往返仅 claim 1 次、无额外 flush。
+        assert calls["claim"] == 1
+        assert calls["batch"] == 0
+    finally:
+        store.close()
+
+
+def test_mark_not_persisted_requeues_until_flush(monkeypatch):
+    from src.domains.mgmt import public as mgmt_public
+    inst, mid = _uid("requeue"), _uid("m-requeue")
+    batches = []
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_load", lambda *_a, **_k: [])
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_claim", lambda *_a, **_k: True)
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch",
+                        lambda ops: batches.append(list(ops)) or len(ops))
+    store = SqliteDedupStore("")
+    try:
+        assert store.try_claim(inst, mid, "tok", channel="slack") is True
+        assert store.mark(inst, mid, persisted=False, channel="slack") is True
+        assert store.flush() == 1
+        assert batches and batches[0][0][:3] == (inst, mid, "marked")
+        assert store.seen(inst, mid, channel="slack") is True
+    finally:
+        store.close()
+
+
+def test_inbound_dedup_close_forwards_to_store():
+    closed = []
+
+    class _Store:
+        def seen(self, *a, **k):
+            return False
+
+        def try_claim(self, *a, **k):
+            return True
+
+        def mark(self, *a, **k):
+            return True
+
+        def release(self, *a, **k):
+            return None
+
+        def close(self):
+            closed.append(True)
+
+    dedup = InboundDedup(_Store())
+    dedup.close()
+    assert closed == [True]
+
+
+async def test_router_append_failure_keeps_claim_pending():
+    from types import SimpleNamespace
+    from src.domains.runtime.im.engine.router import Installation, Identity, Router
+    from src.domains.runtime.im.engine.session import SessionBinding
+
+    marked = []
+
+    class _Dedup:
+        def try_claim(self, inst_id, msg):
+            return Verdict.CLAIM
+
+        def mark(self, inst_id, msg, *, persisted=False):
+            marked.append(persisted)
+
+        def release(self, inst_id, msg):
+            pass
+
+    inst = Installation(installation_id="inst-a", channel_type="slack",
+                        scope="user")
+    binding = SessionBinding(installation_id="inst-a", binding_key="c1",
+                             chat_type="p2p", scope="user")
+
+    async def installations(_msg):
+        return inst
+
+    async def identity(_inst, _msg):
+        return Identity(user_id="u1", unbound=False)
+
+    async def append_message(_session, _msg):
+        return False
+
+    class _Bindings:
+        def get(self, *_a):
+            return binding
+
+        def upsert(self, b):
+            return b
+
+    msg = _msg("m-router-append-fail", Type.SLACK)
+    msg.skip_agent_run = True
+    router = Router(
+        installations=installations,
+        identity=identity,
+        bindings=_Bindings(),
+        dedup=_Dedup(),
+        replier=SimpleNamespace(),
+        append_message=append_message,
+    )
+    assert await router.handle(SimpleNamespace(), msg) is None
+    assert marked == [False], "append 未确认落库时不得以 persisted=True 丢弃 claim 待写"
+
+
+def test_mark_seen_persist_failure_logged(caplog):
+    seen = {}
+
+    def _boom(_key):
+        raise RuntimeError("db down")
+
+    with caplog.at_level("WARNING"):
+        assert mark_seen(seen, "m-persist-fail", persist=_boom) is True
+    assert "m-persist-fail" in seen
+    assert any("seen persist callback failed" in r.message for r in caplog.records)
+
+
+def test_load_seen_entries_expire_with_shared_ttl():
+    from src.domains.runtime.im.adapters.common.seen import (
+        SEEN_TTL_SECS, load_seen,
+    )
+    seen = load_seen(["m-old", "m-new"])
+    assert isinstance(seen["m-old"], float)
+    later = time.time() + SEEN_TTL_SECS + 1
+    assert mark_seen(seen, "m-old", now=later) is True
+    assert "m-new" not in seen
+
+
+def test_seen_store_background_flush_and_cleanup_mapping(monkeypatch):
+    app, mid = _uid("seen-bg"), _uid("m-seen-bg")
+    seen_store._STATES.pop(app, None)
+    seen_store._PENDING.pop(app, None)
+    try:
+        assert seen_store.check_and_mark_seen(app, mid, channel="slack") is True
+        assert seen_store._FLUSH_THREAD is not None
+        assert seen_store._FLUSH_THREAD.is_alive()
+        seen_store.flush_all_pending()
+        assert mid in seen_store.load_seen_ids(app, channel="slack")
+        seen_store._CHANNEL_BY_APP[app] = "slack"
+        seen_store.cleanup_seen_msg_ids(app, channel="slack")
+        assert app not in seen_store._CHANNEL_BY_APP
+    finally:
+        seen_store._STATES.pop(app, None)
+        seen_store._PENDING.pop(app, None)
+        seen_store._CHANNEL_BY_APP.pop(app, None)
+        with seen_store.db_lock:
+            c = seen_store.db.cursor()
+            c.execute("DELETE FROM bot_seen_messages WHERE app_id=?", (app,))
+            seen_store.db.commit()
+
+
+def test_outbox_run_backs_off_to_cap(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import src.domains.runtime.im.outbox as OB
+
+    timeouts = []
+    consumer = OB.OutboxConsumer(SimpleNamespace(instance_id="inst-b"),
+                                 "inst-b", poll_interval=0.01)
+
+    async def _run_once():
+        return 0
+
+    async def _fake_wait(tasks, *, timeout, return_when):
+        timeouts.append(round(timeout, 4))
+        if len(timeouts) >= 4:
+            consumer._stopped.set()
+        return set(), set(tasks)
+
+    monkeypatch.setattr(consumer, "run_once", _run_once)
+    monkeypatch.setattr(OB, "MAX_IDLE_POLL_INTERVAL", 0.04)
+    monkeypatch.setattr(OB.asyncio, "wait", _fake_wait)
+    asyncio.run(asyncio.wait_for(consumer.run(), 2.0))
+    assert timeouts == [0.01, 0.02, 0.04, 0.04]
+
+
+def test_outbox_run_wake_resumes_polling():
+    import asyncio
+    from types import SimpleNamespace
+    import src.domains.runtime.im.outbox as OB
+
+    calls = []
+    consumer = OB.OutboxConsumer(SimpleNamespace(instance_id="inst-w"),
+                                 "inst-w", poll_interval=5.0)
+
+    async def _run_once():
+        calls.append(time.time())
+        return 0
+
+    consumer.run_once = _run_once
+
+    async def _main():
+        task = asyncio.create_task(consumer.run())
+        try:
+            await asyncio.sleep(0.05)
+            assert len(calls) == 1
+            OB.notify_outbox_wake()
+            await asyncio.sleep(0.05)
+            assert len(calls) >= 2
+        finally:
+            consumer._stopped.set()
+            OB.notify_outbox_wake()
+            await asyncio.wait_for(task, 1.0)
+
+    asyncio.run(_main())

@@ -55,7 +55,7 @@ class TestSeenMsgIds:
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
                           (app, "new", time.time()))
                 db.commit()
-            ss._cleanup_seen_msg_ids(app)
+            ss.cleanup_seen_msg_ids(app)
             loaded = ss._load_seen_msg_ids(app)
             assert "old" not in loaded and "new" in loaded
         finally:

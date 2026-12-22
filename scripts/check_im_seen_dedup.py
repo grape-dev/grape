@@ -10,7 +10,6 @@
 用法：
   python3 scripts/check_im_seen_dedup.py
   python3 scripts/check_im_seen_dedup.py --list
-  python3 scripts/check_im_seen_dedup.py --update-baseline
 """
 from __future__ import annotations
 
@@ -76,16 +75,8 @@ def load_baseline() -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="IM channel private seen ratchet")
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--update-baseline", action="store_true")
     args = ap.parse_args(argv)
     current = scan()
-    if args.update_baseline:
-        BASELINE.parent.mkdir(parents=True, exist_ok=True)
-        BASELINE.write_text(
-            json.dumps(dict(sorted(current.items())), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
-        print(f"check-im-seen-dedup: baseline updated ({len(current)} entries)")
-        return 0
     baseline = load_baseline()
     if args.list:
         for key in sorted(set(current) | set(baseline)):
@@ -97,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         if n > base:
             errors.append(f"{key}: 新增/复制私有 seen 实现（{base} -> {n}），请改用 adapters/common/seen.py")
     for key in sorted(set(baseline) - set(current)):
-        print(f"[ratchet] {key} 已清理（baseline={baseline[key]}），可用 --update-baseline 收紧",
+        print(f"[ratchet] {key} 已清理（baseline={baseline[key]}），请人工收紧基线",
               file=sys.stderr)
     if errors:
         for e in errors:

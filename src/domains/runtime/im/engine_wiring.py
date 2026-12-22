@@ -677,13 +677,16 @@ class _TypedBindingStore:
         return self._inner.upsert(binding, channel_type=self._type)
 
 
-def _append_message_sync(db_path: str, installation_id: str, msg: InboundMessage) -> None:
+def _append_message_sync(db_path: str, installation_id: str, msg: InboundMessage) -> bool:
     mid = msg.message_id or msg.event_id
     try:
         _mgmt_public.inbound_message_save_and_mark(
             installation_id, mid, msg.source.chat_id, msg.source.sender_id, msg.text or "")
-    except _DB_ERRORS:
-        pass
+        return True
+    except _DB_ERRORS as e:
+        log.warning("[im-engine] append_message failed inst=%s mid=%s: %s",
+                    installation_id, mid, e)
+        return False
 
 
 
@@ -1339,7 +1342,7 @@ class ImEngine:
                 seen_store.check_and_mark_seen(identity, mid, channel=channel_type)
 
         def cleanup(*_args):
-            seen_store._cleanup_seen_msg_ids(identity, channel=channel_type)
+            seen_store.cleanup_seen_msg_ids(identity, channel=channel_type)
 
         return loader, persist, cleanup
 
@@ -1796,8 +1799,8 @@ class ImEngine:
             bindings = _TypedBindingStore(engine._bindings, channel_type)
         dedup = engine._dedup
 
-        async def append_message(session: SessionBinding, msg: InboundMessage) -> None:
-            await asyncio.to_thread(
+        async def append_message(session: SessionBinding, msg: InboundMessage) -> bool:
+            return await asyncio.to_thread(
                 _append_message_sync, engine.db_path,
                 session.installation_id, msg)
 

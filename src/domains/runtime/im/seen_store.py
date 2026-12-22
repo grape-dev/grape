@@ -7,7 +7,9 @@ from collections import OrderedDict
 from src.kernel.config import log
 from src.kernel import im_seen_metrics as seen_metrics
 from src.kernel import im_dedup_metrics as dedup_metrics
-from src.domains.runtime.im.adapters.common.seen import SEEN_TTL_SECS
+from src.domains.runtime.im.adapters.common.seen import (
+    SEEN_FLUSH_INTERVAL_SECS, SEEN_MAX, SEEN_TTL_SECS,
+)
 from src.kernel.owner_db import db_pair
 
 # bot_seen_messages 是 runtime 基表；本模块会被 mgmt 进程里的 IM 引擎调用，
@@ -15,15 +17,10 @@ from src.kernel.owner_db import db_pair
 db, db_lock = db_pair("runtime")
 
 _SEEN_MSG_TTL = SEEN_TTL_SECS
-_SEEN_MSG_MAX_LOAD = 2000
-# 后台批量落库节拍（秒）：WS 引擎与 legacy BotManager 共用，热路径只入队不逐条写。
-# 值待决策：<undecided: 需要 IM 去重落库可容忍延迟与进程崩溃丢失窗口的测量>；
-# 该值决定重复消息可容忍窗口与进程崩溃后的丢失窗口，调整前先补齐测量。
-SEEN_FLUSH_INTERVAL_SECS = 3.0
+_SEEN_MSG_MAX_LOAD = SEEN_MAX
 # 待写队列上界：与内存去重集合同界。待写 id 超出该上界时内存集合也已不再保留它们，
 # 继续排队只会无界占用内存；超界丢弃最旧并计数，DB 不可写期间队列规模有上界。
 _PENDING_MAX = _SEEN_MSG_MAX_LOAD
-_cutoff = None
 
 
 def _load_seen_msg_ids(app_id: str, channel: str = "feishu"):
@@ -32,34 +29,27 @@ def _load_seen_msg_ids(app_id: str, channel: str = "feishu"):
     DB 读失败返回 None：冷启动首次查询遇瞬时失败时不置 loaded，下条消息重新查库，
     避免整段进程生命周期按空集判定而重复处理。
     """
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
     try:
-        cutoff = time.time() - _SEEN_MSG_TTL
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? "
-                "ORDER BY seen_at DESC LIMIT ?",
-                (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
-            rows = [r[0] for r in c.fetchall()]
+        with feature_span("im.seen.cold_load", {"channel": channel or "shared"}), \
+                feature_profile({"feature": "im.seen", "operation": "cold_load"}):
+            cutoff = time.time() - _SEEN_MSG_TTL
+            with db_lock:
+                c = db.cursor()
+                c.execute(
+                    "SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? "
+                    "ORDER BY seen_at DESC LIMIT ?",
+                    (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
+                rows = [r[0] for r in c.fetchall()]
         dedup_metrics.roundtrip_inc(channel or "shared", "cold_load")
         return rows
     except Exception:
         return None
 
 
-def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                (app_id, message_id, time.time()))
-            db.commit()
-    except Exception:
-        pass
-
-
-def _cleanup_seen_msg_ids(app_id: str, channel: str = "") -> None:
+def cleanup_seen_msg_ids(app_id: str, channel: str = "") -> None:
+    """清理该 app 的过期 seen 行；同时释放 app→channel 映射，避免只增不减。"""
     # 先落完待写再删过期，避免刚记下的消息被 DELETE 的 cutoff 竞态误删。
     flush_seen_msg_ids(app_id, channel=channel)
     try:
@@ -72,6 +62,8 @@ def _cleanup_seen_msg_ids(app_id: str, channel: str = "") -> None:
             channel or _CHANNEL_BY_APP.get(app_id) or "shared", "cleanup")
     except Exception:
         pass
+    finally:
+        _CHANNEL_BY_APP.pop(app_id, None)
 
 
 # ---------- 进程内有界去重集 + 后台批量落库（Issue #7100 R3） ----------
@@ -94,6 +86,43 @@ _STATES: dict[str, _SeenState] = {}
 _PENDING_LOCK = threading.Lock()
 _PENDING: dict[str, list] = {}
 _CHANNEL_BY_APP: dict[str, str] = {}
+_FLUSH_THREAD: "threading.Thread | None" = None
+_FLUSH_THREAD_LOCK = threading.Lock()
+_FLUSH_STOP = threading.Event()
+
+
+def _ensure_flush_thread() -> None:
+    """非飞书五渠道只入队不连接 flush；统一后台线程按节拍把全部待写落库。"""
+    global _FLUSH_THREAD
+    t = _FLUSH_THREAD
+    if t is not None and t.is_alive():
+        return
+    with _FLUSH_THREAD_LOCK:
+        t = _FLUSH_THREAD
+        if t is not None and t.is_alive():
+            return
+        _FLUSH_STOP.clear()
+        _FLUSH_THREAD = threading.Thread(
+            target=_flush_loop, name="im-seen-flush", daemon=True)
+        _FLUSH_THREAD.start()
+
+
+def _flush_loop() -> None:
+    while not _FLUSH_STOP.wait(SEEN_FLUSH_INTERVAL_SECS):
+        try:
+            flush_all_pending()
+        except Exception as exc:  # noqa: BLE001 - 后台线程不得退出
+            log.warning("seen flush loop failed: %r", exc)
+
+
+def flush_all_pending() -> int:
+    """把当前所有 app 的待写消息批量落库（后台调度与测试共用）。"""
+    with _PENDING_LOCK:
+        apps = list(_PENDING.keys())
+    total = 0
+    for app_id in apps:
+        total += flush_seen_msg_ids(app_id)
+    return total
 
 
 def _state(app_id: str) -> _SeenState:
@@ -139,6 +168,8 @@ def _enqueue_pending(app_id: str, ids: list) -> None:
             del pending[:overflow]
     if overflow > 0:
         seen_metrics.flush_inc("dropped", overflow)
+    if ids:
+        _ensure_flush_thread()
 
 
 def check_and_mark_seen(app_id: str, message_id: str, channel: str = "feishu") -> bool:
@@ -147,7 +178,6 @@ def check_and_mark_seen(app_id: str, message_id: str, channel: str = "feishu") -
         return True
     if channel:
         _CHANNEL_BY_APP[app_id] = channel
-    dedup_metrics.message_inc(channel or "shared")
     st = _ensure_loaded(app_id, channel=channel)
     with _STATE_LOCK:
         if message_id in st.ids:
@@ -173,13 +203,17 @@ def flush_seen_msg_ids(app_id: str, channel: str = "") -> int:
     if not batch:
         return 0
     now = time.time()
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
     try:
-        with db_lock:
-            c = db.cursor()
-            c.executemany(
-                "INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                [(app_id, mid, now) for mid in batch])
-            db.commit()
+        with feature_span("im.seen.flush", {"batch": len(batch)}), \
+                feature_profile({"feature": "im.seen", "operation": "flush"}):
+            with db_lock:
+                c = db.cursor()
+                c.executemany(
+                    "INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
+                    [(app_id, mid, now) for mid in batch])
+                db.commit()
     except Exception as exc:  # noqa: BLE001 - 落库失败保留待写，下轮重试
         with _PENDING_LOCK:
             pending_len = len(_PENDING.get(app_id, [])) + len(batch)

@@ -8,7 +8,7 @@
     grape_im_dedup_db_roundtrip_total{channel,op}        Counter
         op: cold_load / flush / claim / mark / release
     grape_im_outbox_poll_total{outcome}                  Counter
-        outcome: idle / claimed / error
+        outcome: idle / claimed / error / wake_failed
 
 标签基数有界：channel 为六渠道固定枚举（未知为 shared），op/outcome 同样固定。
 install 前全部 no-op。
