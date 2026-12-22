@@ -3,6 +3,7 @@ import sys
 import shutil
 import platform
 import logging
+import ntpath as _ntpath
 import re as _re
 
 
@@ -14,6 +15,19 @@ _IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
 
 def is_windows() -> bool:
     return _IS_WINDOWS
+
+
+def platform_type() -> str:
+    if _IS_WINDOWS:
+        return "windows"
+    raw = (sys.platform or "").lower()
+    if raw.startswith("win"):
+        return "windows"
+    if raw.startswith("darwin"):
+        return "darwin"
+    if raw.startswith("linux"):
+        return "linux"
+    return raw or "unknown"
 
 
 def home_dir() -> str:
@@ -448,9 +462,115 @@ def hostname() -> str:
     return platform.node() or "host"
 
 
+_WIN_DRIVE_RE = _re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+
+
+def _looks_like_windows_path(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_WIN_DRIVE_RE.match(text)) or text.startswith("\\\\") or text.startswith("//")
+
+
+def _convert_msys_drive_path(text: str) -> str:
+    if not text:
+        return ""
+    for pattern in (r"^/cygdrive/([A-Za-z])(?:/(.*))?$",
+                    r"^/mnt/([A-Za-z])(?:/(.*))?$",
+                    r"^/([A-Za-z])(?:/(.*))?$"):
+        m = _re.match(pattern, text)
+        if not m:
+            continue
+        drive = m.group(1).upper() + ":\\"
+        rest = (m.group(2) or "").replace("/", "\\")
+        if not rest:
+            return drive
+        return _ntpath.normpath(_ntpath.join(drive, *[p for p in rest.split("\\") if p]))
+    return ""
+
+
+def _windows_temp_root() -> str:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetTempPathW(len(buf), buf)
+            cand = (buf.value or "").strip()
+            if n and cand:
+                if _looks_like_windows_path(cand):
+                    return _ntpath.normpath(cand.replace("/", "\\"))
+                conv = _convert_msys_drive_path(cand)
+                if conv:
+                    return conv
+        except Exception:
+            pass
+    for key in ("TEMP", "TMP"):
+        val = (os.environ.get(key) or "").strip()
+        if not val:
+            continue
+        if _looks_like_windows_path(val):
+            return _ntpath.normpath(val.replace("/", "\\"))
+        conv = _convert_msys_drive_path(val)
+        if conv:
+            return conv
+    for key, suffix in (("LOCALAPPDATA", ("Temp",)),
+                        ("USERPROFILE", ("AppData", "Local", "Temp"))):
+        val = (os.environ.get(key) or "").strip()
+        if not val:
+            continue
+        if _looks_like_windows_path(val):
+            return _ntpath.normpath(_ntpath.join(val.replace("/", "\\"), *suffix))
+        conv = _convert_msys_drive_path(val)
+        if conv:
+            return _ntpath.normpath(_ntpath.join(conv, *suffix))
+    return "C:\\Temp"
+
+
+def normalize_windows_path(path: str) -> str:
+    """Windows 下把 POSIX/MSYS 风格路径归一为原生可写路径；其他平台原样返回。"""
+    if not path or not _IS_WINDOWS:
+        return path
+    text = str(path).strip()
+    if not text:
+        return text
+    if text.startswith("\\\\?\\") or text.startswith("\\\\.\\"):
+        return _ntpath.normpath(text)
+    if _looks_like_windows_path(text):
+        return _ntpath.normpath(text.replace("/", "\\"))
+    conv = _convert_msys_drive_path(text)
+    if conv:
+        return conv
+    low = text.lower()
+    if low == "/tmp" or low.startswith("/tmp/") or low.startswith("/tmp\\"):
+        root = _windows_temp_root()
+        suffix = text[4:].lstrip("/\\")
+        if not suffix:
+            return _ntpath.normpath(root)
+        parts = [p for p in suffix.replace("\\", "/").split("/") if p]
+        return _ntpath.normpath(_ntpath.join(root, *parts))
+    return text
+
+
+def normalize_temp_path(path: str) -> str:
+    return normalize_windows_path(path)
+
+
+def to_msys_path(path: str) -> str:
+    """原生 Windows 路径转 MSYS 习惯路径（/c/...），供可选兼容变量使用。"""
+    if not path or not _IS_WINDOWS:
+        return path
+    norm = normalize_windows_path(path)
+    m = _re.match(r"^([A-Za-z]):(?:[\\/](.*))?$", norm)
+    if m:
+        rest = (m.group(2) or "").replace("\\", "/").strip("/")
+        return "/%s%s" % (m.group(1).lower(), "/" + rest if rest else "")
+    if norm.startswith("\\\\"):
+        return "//" + norm.lstrip("\\").replace("\\", "/")
+    return norm.replace("\\", "/")
+
+
 def temp_dir() -> str:
     if _IS_WINDOWS:
-        return os.environ.get("TEMP", os.environ.get("TMP", "."))
+        return _windows_temp_root()
     return os.environ.get("TMPDIR", "/tmp")
 
 

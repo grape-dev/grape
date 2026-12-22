@@ -6,12 +6,15 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 
 from src.kernel.config import log
 
 ENV_TASK_TMPDIR = "TASK_TMPDIR"
 ENV_SESSION_DIR = "SESSION_DIR"
+ENV_TASK_TMPDIR_MSYS = "GRAPE_TASK_TMPDIR_MSYS"
+ENV_SESSION_DIR_MSYS = "GRAPE_SESSION_DIR_MSYS"
 # 标准临时目录变量：`mktemp`、Python `tempfile`、`git` 等默认读 `TMPDIR`（Windows 读
 # `TMP`/`TEMP`），只注入 TASK_TMPDIR/SESSION_DIR 时它们仍落到共享 `/tmp`，同主机并行
 # 任务会用同一路径互相覆写（Issue #6896）。任务目录必须同时写进这些标准变量，隔离才生效。
@@ -95,6 +98,63 @@ _CREATED: dict[str, str] = {}
 _WORKSPACE_CREATED: set[str] = set()
 
 
+def _is_windows_platform() -> bool:
+    try:
+        from src.domains.runtime.engine.os_adapter import is_windows
+        return bool(is_windows())
+    except Exception:
+        return os.name == "nt"
+
+
+def _platform_type() -> str:
+    try:
+        from src.domains.runtime.engine.os_adapter import platform_type
+        return str(platform_type() or sys.platform or "unknown")
+    except Exception:
+        if _is_windows_platform():
+            return "windows"
+        return sys.platform or os.name or "unknown"
+
+
+def _normalize_tmp_path(path: str) -> str:
+    if not path:
+        return path
+    try:
+        from src.domains.runtime.engine.os_adapter import normalize_temp_path
+        return normalize_temp_path(path)
+    except Exception:
+        return path
+
+
+def _msys_path(path: str) -> str:
+    if not path:
+        return path
+    try:
+        from src.domains.runtime.engine.os_adapter import to_msys_path
+        return to_msys_path(path)
+    except Exception:
+        return path
+
+
+def _write_tmpdir_vars(env: dict, path: str) -> None:
+    env[ENV_TASK_TMPDIR] = path
+    env[ENV_SESSION_DIR] = path
+    for key in ENV_STANDARD_TMP_KEYS:
+        env[key] = path
+    if _is_windows_platform():
+        msys = _msys_path(path)
+        env[ENV_TASK_TMPDIR_MSYS] = msys
+        env[ENV_SESSION_DIR_MSYS] = msys
+
+
+def _self_check_dir_writable(path: str) -> bool:
+    try:
+        from src.domains.runtime.engine.os_adapter import dir_writable
+        return bool(dir_writable(path, create=True))
+    except Exception:
+        return False
+
+
 def _worker_temp_root(root: str | None = None) -> str:
     if root:
         return root
@@ -116,7 +176,9 @@ def _safe_name(task_id: str) -> str:
 
 
 def platform_tmpdir(task_id: str, root: str = "/tmp") -> str:
-    return os.path.join(root, STAGING_DIR_NAME, _safe_name(task_id))
+    root_norm = _normalize_tmp_path(root)
+    path = os.path.join(root_norm, STAGING_DIR_NAME, _safe_name(task_id))
+    return _normalize_tmp_path(path)
 
 
 def workspace_tmpdir(workspace: str) -> str:
@@ -132,15 +194,41 @@ def inject_session_tmpdir_env(env: dict, task_id: str, *, root: str | None = Non
         env = {}
     # Issue #6872：声明根取 worker 临时根（_worker_temp_root → os_adapter.temp_dir/TMPDIR），
     # 不硬编码 /tmp——否则 TMPDIR 被重定向时注入值与环境里真实临时根不一致。
-    path = platform_tmpdir(task_id, root=_worker_temp_root(root))
-    env[ENV_TASK_TMPDIR] = path
-    env[ENV_SESSION_DIR] = path
+    windows = _is_windows_platform()
+    if windows:
+        declared_before = _declared_path(env)
+        if declared_before:
+            raw_path = declared_before
+        else:
+            raw_path = os.path.join(
+                _worker_temp_root(root), STAGING_DIR_NAME, _safe_name(task_id))
+        path = _normalize_tmp_path(raw_path)
+    else:
+        raw_path = platform_tmpdir(task_id, root=_worker_temp_root(root))
+        path = raw_path
+    if windows and path != raw_path:
+        # Issue #7691：Windows 上 POSIX/MSYS 声明值必须先归一为原生路径，原始值留档可查。
+        env.setdefault(ENV_ORIGINAL, raw_path)
+        _emit_tmpdir_event(
+            "normalized", task_id=task_id, task_key=_safe_name(task_id),
+            original=raw_path, new=path, env=env, reason="posix-path-normalized",
+            level="info", extra={"platform": _platform_type()})
+    _write_tmpdir_vars(env, path)
     env[ENV_SESSION_KEY] = _safe_name(task_id)
     # 注入即登记初始决策，供跨调用事实源（任务环境文件）落盘，避免下游只看到路径而无 scope/fallback。
     env.setdefault(ENV_SCOPE, "declared")
     env.setdefault(ENV_FALLBACK, "0")
-    for key in ENV_STANDARD_TMP_KEYS:
-        env[key] = path
+    if windows and not _self_check_dir_writable(path):
+        # Issue #7691：Windows 装配期创建+写探针失败时显式报错，避免长链路跑到落盘阶段才暴露。
+        _emit_tmpdir_event(
+            "unavailable", task_id=task_id, task_key=_safe_name(task_id),
+            original=raw_path, new=path, env=env, reason=FAILURE_FALLBACK_FAILED,
+            level="error", extra={"platform": _platform_type(),
+                                  "resolved_path": path,
+                                  "detail": "临时目录不可写"})
+        raise SessionTmpdirFallbackError(
+            task_id, raw_path, FAILURE_FALLBACK_FAILED,
+            platform=_platform_type(), resolved_path=path)
     return env
 
 
@@ -159,19 +247,25 @@ class SessionTmpdirFallbackError(RuntimeError):
     临时根上继续跑。异常携带决策字段，调用方可落任务错误并保留可检索事件。
     """
 
-    def __init__(self, task_id: str, original: str, reason: str = "",
-                 probes: list | None = None) -> None:
+    def __init__(self, task_id: str, original: str, reason: str = "", *,
+                 probes: list | None = None,
+                 platform: str = "", resolved_path: str = "") -> None:
         self.task_id = str(task_id or "")
         self.original = str(original or "")
         self.reason = str(reason or FAILURE_FALLBACK_FAILED)
         self.probes = list(probes or [])
+        self.platform = str(platform or _platform_type())
+        self.resolved_path = str(resolved_path or self.original)
         detail = {
             "event": "session tmpdir unavailable",
             "task_id": self.task_id,
             "task_key": _safe_name(task_id),
             "original": self.original,
+            "resolved_path": self.resolved_path,
+            "platform": self.platform,
             "reason": self.reason,
             "class": FAILURE_FALLBACK_FAILED,
+            "detail": "临时目录不可写",
             "component": "worker",
         }
         if self.probes:
@@ -406,11 +500,8 @@ def _try_prepare(path: str, *, private: bool = False) -> bool:
 
 def _apply_fallback(env: dict, key: str, path: str, scope: str, *,
                     task_id: str = "", reason: str = "") -> dict:
-    env[ENV_TASK_TMPDIR] = path
-    env[ENV_SESSION_DIR] = path
+    _write_tmpdir_vars(env, path)
     env[ENV_SESSION_KEY] = key
-    for tmp_key in ENV_STANDARD_TMP_KEYS:
-        env[tmp_key] = path
     env[ENV_FALLBACK] = "0" if scope == "declared" else "1"
     env[ENV_SCOPE] = scope
     _CREATED[key] = path
@@ -594,7 +685,22 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
                           workspace: str | None = None) -> dict:
     env = env if isinstance(env, dict) else {}
     key = _safe_name(task_id)
+    windows = _is_windows_platform()
     declared = _declared_path(env)
+    if declared and windows:
+        normalized = _normalize_tmp_path(declared)
+        if normalized and normalized != declared:
+            # Issue #7691：外部下发的 POSIX/MSYS 声明值在 Windows 装配期归一为原生路径。
+            env.setdefault(ENV_ORIGINAL, declared)
+            declared = normalized
+            _emit_tmpdir_event(
+                "normalized", task_id=task_id, task_key=key,
+                original=str(env.get(ENV_ORIGINAL) or ""), new=declared, env=env,
+                reason="posix-path-normalized", level="info",
+                extra={"platform": _platform_type(),
+                       "raw": str(env.get(ENV_ORIGINAL) or "")})
+        if declared:
+            _write_tmpdir_vars(env, declared)
     ws_tmp = workspace_session_tmpdir(workspace, key) if (declared and workspace) else ""
     if workspace:
         env[ENV_WORKSPACE] = workspace
@@ -618,6 +724,17 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
                 return _apply_fallback(env, key, declared, "declared", task_id=task_id)
             else:
                 fallback_reason = "cleared-between-prepares"
+        elif windows:
+            # Issue #7691：Windows 装配期可写自检失败必须显式报错，携带平台类型与解析后路径。
+            original = str(env.get(ENV_ORIGINAL) or declared)
+            _emit_tmpdir_event(
+                "unavailable", task_id=task_id, task_key=key, original=original,
+                new=declared, env=env, reason=FAILURE_FALLBACK_FAILED, level="error",
+                extra={"platform": _platform_type(), "resolved_path": declared,
+                       "detail": "临时目录不可写"})
+            raise SessionTmpdirFallbackError(
+                task_id, original, FAILURE_FALLBACK_FAILED,
+                platform=_platform_type(), resolved_path=declared)
         else:
             fallback_reason = "unusable"
             probes.append({"tier": "declared", "path": declared, "ok": False,
@@ -865,6 +982,10 @@ def session_tmpdir_fact_items(env: dict) -> dict:
     original = str(env.get(ENV_ORIGINAL) or "").strip()
     if original:
         items[ENV_ORIGINAL] = original
+    for key_name in (ENV_TASK_TMPDIR_MSYS, ENV_SESSION_DIR_MSYS):
+        msys_val = str(env.get(key_name) or "").strip()
+        if msys_val:
+            items[key_name] = msys_val
     return items
 
 
@@ -1129,6 +1250,8 @@ def cleanup_session_tmpdir(env: dict, *, root: str | None = None) -> bool:
     env.pop(ENV_SESSION_KEY, None)
     for tmp_key in ENV_STANDARD_TMP_KEYS:
         env.pop(tmp_key, None)
+    env.pop(ENV_TASK_TMPDIR_MSYS, None)
+    env.pop(ENV_SESSION_DIR_MSYS, None)
     env.pop(ENV_SCOPE, None)
     env.pop(ENV_ORIGINAL, None)
     env.pop(ENV_WORKSPACE, None)
