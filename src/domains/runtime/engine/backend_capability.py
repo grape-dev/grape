@@ -150,6 +150,11 @@ def status_from_probe(engine_name: str, probe_status: str, error: str = "") -> s
         return STATUS_UNKNOWN
     ps = (probe_status or "").strip().lower()
     err = str(error or "")
+    # Issue #7470：启动期并发占用不是后端不可用。归 unknown（既不阻断认领、也不清
+    # 已有熔断），与健康分级/认领闸同读 health.is_concurrent_occupied。
+    from src.domains.runtime.engine.health import is_concurrent_occupied
+    if is_concurrent_occupied(ps, "", err):
+        return STATUS_UNKNOWN
     if ps == "ok":
         return STATUS_AVAILABLE
     if ps in ("spawn_failed", "model_unreachable"):

@@ -41,6 +41,7 @@ from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
 # Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
 # 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
+from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 # Issue #4423：worker 侧 QA 交付环境装配与 direct 共用 repogit 交付段的唯一实现
 # （顶层符号导入 → tests/test_import_symbol_integrity.py 覆盖缺符号；此前 worker 侧
 #  `delivery_info` / `GRAPE_DELIVERY_*` 全文 0 命中，交付环境只存在于 direct 的注释里）。
@@ -1772,6 +1773,32 @@ def _empty_ids_warn_interval() -> float:
     return EMPTY_IDS_WARN_INTERVAL_DEFAULT
 
 
+# Issue #7470 QA（架构 A13）：重注册触发/成功/失败是设备重连可观测的核心事件，
+# 只有日志时无法按结果与触发原因做速率告警；补 Counter 可聚合序列。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断重注册主链路；
+# 重导入经 registry 锚点复用同一实例，避免 DuplicateTimeseries。
+_REREGISTER_ANCHOR = "_grape_runtime_reregister_event_total"
+_reregister_event_total = None
+
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _reregister_event_total = _obs_counter_mod.register(
+        _REREGISTER_ANCHOR,
+        "grape_runtime_reregister_event_total",
+        "worker re-register events by event/trigger/result (issue #7470)",
+        ["event", "trigger", "result"])
+except Exception as _e:  # noqa: BLE001
+    _reregister_event_total = None
+    log.warning(f"reregister event counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_reregister(event: str, trigger: str = "", result: str = "") -> None:
+    """重注册事件计数（event=reregister_trigger/reregistered/reregister_failed）。"""
+    _obs_counter_mod.increment(
+        _reregister_event_total, event=event, trigger=trigger or "unknown",
+        result=result or "unknown")
+
+
 def _fast_install_triggered(installed, scan_fn=None) -> list:
     if scan_fn is None and _is_cloud_worker_mode():
         return []
@@ -1812,6 +1839,27 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
                             fast_interval: float | None = None,
                             reregister_interval: float | None = None,
                             scan_fn=None, reregister_fn=None, probe_fn=None) -> dict:
+    # A13：一次重注册在 Tempo 是一条可检索 span，在 Pyroscope 按 feature 归因；
+    # 未启用 OTel/Pyroscope 时两者都是零开销空上下文。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.reregister.cycle", {
+            "force": bool(force),
+            "engine_count": len(installed or []),
+    }), feature_profile({"feature": "runtime.reregister", "operation": "cycle"}):
+        return await _reregister_cycle_impl(
+            client, installed, device_name, now=now,
+            last_reregister=last_reregister, last_fast_scan=last_fast_scan,
+            cli_version=cli_version, force=force, fast_interval=fast_interval,
+            reregister_interval=reregister_interval, scan_fn=scan_fn,
+            reregister_fn=reregister_fn, probe_fn=probe_fn)
+
+
+async def _reregister_cycle_impl(client, installed, device_name, *, now, last_reregister,
+                                 last_fast_scan, cli_version: str = "", force: bool = False,
+                                 fast_interval: float | None = None,
+                                 reregister_interval: float | None = None,
+                                 scan_fn=None, reregister_fn=None, probe_fn=None) -> dict:
     _fast_iv = _FAST_DISCOVER_INTERVAL if fast_interval is None else fast_interval
     _rr_iv = _REREGISTER_INTERVAL if reregister_interval is None else reregister_interval
     _state = {"did": False, "triggered_by": "", "ok": True,
@@ -1832,6 +1880,13 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
 
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
+    from src.kernel.otel import annotate_current_span as _annotate_span
+    _annotate_span(trigger=_state["triggered_by"],
+                   engine_count=len(installed or []))
+    log.info("runtime_reregister_event: " + json.dumps({
+        "event": "reregister_trigger", "trigger": _state["triggered_by"],
+        "engine_count": len(installed or [])}))
+    metrics_reregister("reregister_trigger", trigger=_state["triggered_by"])
     _rereg = reregister_fn or _reregister
     # Issue #3878：按状态码分流。401（CredentialRevokedError）/ 403 是**不可恢复**
     # 认证拒绝——凭据撤权不会自愈，重试只会放大 401 风暴（实测 24h 1,190 条）。
@@ -1885,6 +1940,10 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
     if _state.get("partial_invalid_ids"):
         # 部分回填：把「下次周期重注册到期时刻」提前到 backoff 之后（见常量注释）
         _state["last_reregister"] = now - _rr_iv + min(_rr_iv, _PARTIAL_ID_REREGISTER_BACKOFF)
+    from src.kernel.otel import annotate_current_span as _annotate_span
+    _annotate_span(ok=bool(_state.get("ok")),
+                   runtime_ids=_state.get("runtime_ids"),
+                   partial_invalid_ids=_state.get("partial_invalid_ids"))
     return _state
 
 
@@ -3075,21 +3134,77 @@ def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
     return f"{prefix} | {_body}" if _body else prefix
 
 
-def _kill_stale_engine(task: dict, backend: str = "opencode"):
-    from src.domains.runtime.engine.os_adapter import (
-        is_windows, find_process_by_cwd, kill_process_tree, dir_within, proc_cwd)
-    import subprocess, signal, time as _time
-    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
-    patterns = {
-        "hermes": ["hermes acp", "hermes chat", "hermes -z"],
-        "hwcloud": ["hwcloud serve --acp"],
-        "codearts": ["codearts run"],
-        "codex": ["codex exec"],
-        "dsh": ["dsh headless"],
-    }.get(backend, ["opencode run"])
+def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[tuple[int, int | None]] | None:
+    """采集 task 工作区下匹配 backend 的引擎 (pid, start-ticks) 快照（锁外执行）。
 
+    调用方先在回收前快照旧进程，回收提交后再只终止这些 pid：回收把行置回
+    queued 后，别的 claimer 可在同一 cwd 启动新引擎，新 pid 不在快照内，不会被误杀。
+    start-ticks 随 pid 一并保存：快照与终止之间旧 pid 退出并被同 cwd 新进程复用时，
+    终止前比对 start-ticks 不一致即跳过，闭环 cwd 复核挡不住的 pid 复用。
+    返回 ``None`` 表示探测失败（pgrep/wmic 超时或异常）：调用方必须本轮跳过该行，
+    否则「没探测到」会被当成「没有旧进程」而回收，旧引擎仍在跑就会新旧并跑。
+    返回 ``[]`` 才是确认无匹配进程，此时回收无需杀进程。
+    """
+    from src.domains.runtime.engine.os_adapter import probe_process_snapshots_by_cwd
+    cwd = _remap_cwd(task.get("cwd") or "")
+    if not cwd:
+        # cwd 未知就没有归属判据：回落进程自身 cwd 会探测并终止宿主目录下的引擎。
+        log.warning(f"_stale_engine_pids({backend}) no cwd, skip this round")
+        return None
+    try:
+        return list(probe_process_snapshots_by_cwd(backend, cwd))
+    except Exception as e:
+        log.warning(f"_stale_engine_pids({backend}) probe failed, skip this round: {e}")
+        return None
+
+
+def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode", *,
+                     expected_start: int | None = None,
+                     rescan_workspace: bool = True) -> bool:
+    """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后走统一进程树终止底层。
+
+    统一走 ``terminate_process_tree``：SIGTERM → ``TERM_GRACE_SECONDS`` 宽限 →
+    仅对「同 start-ticks」的 survivor 升级 SIGKILL。
+
+    ``expected_start`` 是快照探测时记录的 start-ticks：发初始终止信号前比对当前值，
+    不一致说明 pid 已被复用（旧引擎退出、同 cwd 新引擎占用同一 pid），跳过该 pid，
+    否则初始 SIGTERM 会打到复用进程。``None``（sweep 现探路径/Windows）不做该护栏。
+
+    ``rescan_workspace`` 决定是否让底层按 cwd 反查组外逃逸进程：sweep 路径按 cwd
+    枚举候选，需要反查补齐；pinned 路径只终止回收前快照到的 pid——回收把行置回
+    queued 后，同一 cwd 可能已起新引擎，按 cwd 反查会把新引擎并进终止名单。
+    Windows 探测按命令行匹配，不按 cwd 过滤（平台差异），故此处不做 cwd 复核。
+    """
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, terminate_process_tree, dir_within, proc_cwd, _proc_start_ticks,
+        TERM_GRACE_SECONDS)
+    if not is_windows():
+        # pid 复用护栏：快照 start-ticks 与当前不一致即跳过初始终止；进程已退出时
+        # 当前值为 None，同样判为不一致而跳过（无需再杀）。
+        if expected_start is not None and _proc_start_ticks(pid) != expected_start:
+            log.debug(f"skip pinned pid={pid}: start-ticks changed (pid reused)")
+            return False
+        proc_cwd_path = proc_cwd(pid)
+        if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
+            log.debug(f"skip pinned pid={pid}: cwd mismatch")
+            return False
+    facts = terminate_process_tree(
+        pid, workspace=cwd, rescan_workspace=rescan_workspace,
+        grace_seconds=TERM_GRACE_SECONDS)
+    if facts["killed"]:
+        log.info(f"killed {backend} pid={pid} killed={facts['killed']} "
+                 f"escaped={facts['escaped']} escalated={facts['escalated']}")
+        return True
+    return False
+
+
+def _discover_stale_engine_pids(backend: str, cwd: str, patterns: list[str]) -> list[int]:
+    """未给定快照时按 cwd/命令行模式枚举当前引擎 pid（sweep 路径）。"""
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, dir_within, proc_cwd)
+    import subprocess
+    pids: list[int] = []
     if is_windows():
-        killed_any = False
         for pattern in patterns:
             try:
                 out = subprocess.run(
@@ -3100,24 +3215,11 @@ def _kill_stale_engine(task: dict, backend: str = "opencode"):
                 )
                 for line in (out.stdout or "").strip().split("\n"):
                     line = line.strip()
-                    if not line.isdigit():
-                        continue
-                    pid = int(line)
-                    kill_process_tree(pid, force=False)
-                    log.info(f"killed {backend} pid={pid} (pattern={pattern})")
-                    killed_any = True
-                    import threading
-                    def _force_kill_win(p, delay=3):
-                        _time.sleep(delay)
-                        kill_process_tree(p, force=True)
-                    threading.Thread(target=_force_kill_win, args=(pid,), daemon=True).start()
+                    if line.isdigit():
+                        pids.append(int(line))
             except Exception as e:
                 log.warning(f"_kill_stale_engine({backend}, pattern={pattern}) failed: {e}")
-        if not killed_any:
-            log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
-        return
-
-    killed_any = False
+        return pids
     user = _current_username()
     for pattern in patterns:
         try:
@@ -3133,29 +3235,42 @@ def _kill_stale_engine(task: dict, backend: str = "opencode"):
                     pid = int(pid_str)
                     proc_cwd_path = proc_cwd(pid)
                     if proc_cwd_path and dir_within(proc_cwd_path, cwd):
-                        pgid = os.getpgid(pid)
-                        os.killpg(pgid, signal.SIGTERM)
-                        log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd_path}")
-                        killed_any = True
-                        # 3s 后检查进程是否还在，SIGKILL 兜底
-                        _time.sleep(0.1)
-                        try:
-                            os.killpg(pgid, 0)
-                            import threading
-                            def _force_kill(pg, delay=3):
-                                _time.sleep(delay)
-                                try:
-                                    os.killpg(pg, signal.SIGKILL)
-                                    log.warning(f"force killed pgid={pg} (SIGKILL after {delay}s)")
-                                except Exception:
-                                    pass
-                            threading.Thread(target=_force_kill, args=(pgid,), daemon=True).start()
-                        except ProcessLookupError:
-                            pass
+                        pids.append(pid)
                 except Exception as e:
                     log.debug(f"skip pid={pid}: {e}")
         except Exception as e:
             log.warning(f"_kill_stale_engine({backend}, pattern={pattern}) failed: {e}")
+    return pids
+
+
+def _kill_stale_engine(task: dict, backend: str = "opencode",
+                       pids: list[tuple[int, int | None]] | None = None):
+    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
+    patterns = {
+        "hermes": ["hermes acp", "hermes chat", "hermes -z"],
+        "hwcloud": ["hwcloud serve --acp"],
+        "codearts": ["codearts run"],
+        "codex": ["codex exec"],
+        "dsh": ["dsh headless"],
+    }.get(backend, ["opencode run"])
+
+    # pids 给定：只终止回收前快照到的旧 pid，回收后新启动的同 cwd 引擎不在快照内，
+    # 底层也不得按 cwd 反查（否则会把新引擎并进名单）。快照随 pid 带 start-ticks，
+    # 终止前据此识别 pid 复用。
+    # 未给定（sweep 路径）：先按 cwd/命令行枚举，再走同一终止底层并保留 cwd 反查。
+    _snapshot = pids is not None
+    if _snapshot:
+        _targets = list(pids)
+    else:
+        _targets = [(pid, None) for pid in _discover_stale_engine_pids(backend, cwd, patterns)]
+    killed_any = False
+    for pid, expected_start in _targets:
+        try:
+            if _kill_engine_pid(pid, cwd, backend, expected_start=expected_start,
+                                rescan_workspace=not _snapshot):
+                killed_any = True
+        except Exception as e:
+            log.debug(f"skip pid={pid}: {e}")
     if not killed_any:
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
@@ -5591,6 +5706,10 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
             await _recover_orphans(client, ids, phase="reregister")
             engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device_name)
             log.info(f"re-registered successfully, new runtime ids: {ids}")
+            log.info("runtime_reregister_event: " + json.dumps({
+                "event": "reregistered", "result": "ok",
+                "runtime_ids": ids, "engines": len(installed or [])}))
+            metrics_reregister("reregistered", result="ok")
             return ids, engine_by_rid, installed
         if not installed:
             # C1：无引擎为正常状态——注册成功，ids 为空。
@@ -5604,6 +5723,12 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         raise
     except Exception as e:
         log.warning(f"re-register failed: {e}")
+        # 结构化字段易被聚合检索放大，只落异常族与 errno，不落原始文本。
+        log.warning("runtime_reregister_event: " + json.dumps({
+            "event": "reregister_failed", "result": "failed",
+            "error_type": type(e).__name__,
+            "errno": getattr(e, "errno", None)}))
+        metrics_reregister("reregister_failed", result="failed")
     return None
 
 
@@ -6729,6 +6854,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             if heartbeat_fail_streak >= HEARTBEAT_FAIL_THRESHOLD or \
                     client.heartbeat_offline(HEARTBEAT_FAIL_THRESHOLD):
                 log.warning(f"heartbeat failed {heartbeat_fail_streak} times in a row, triggering re-register")
+                log.warning("runtime_reregister_event: " + json.dumps({
+                    "event": "reregister_trigger", "reason": "heartbeat_expired",
+                    "heartbeat_fail_streak": heartbeat_fail_streak}))
+                metrics_reregister("reregister_trigger", trigger="heartbeat_expired")
                 # Issue #2791：与周期档共用同一实现（force 档）；新装引擎同样立即进首探窗口
                 _hbrc = await _reregister_cycle(
                     client, installed, device_name, now=asyncio.get_running_loop().time(),
@@ -7276,6 +7405,14 @@ def main():
     # 的重启循环在服务端看到的是零 401，直到换新 token（hash 变化）或人工删终态。
     if _startup_credential_guard(token):
         raise SystemExit(42)
+
+    # A13：runtime 进程内 Pyroscope feature 级采集入口（未设 GRAPE_PYROSCOPE_ENDPOINT
+    # 时零开销 no-op）；重注册/健康分路径的 feature_profile 标签据此生效。
+    try:
+        from src.kernel.profiling import configure_from_env as _configure_profile
+        _configure_profile("grape-runtime")
+    except Exception as _pe:
+        log.warning(f"profiling setup skipped: {_pe}")
 
     _ensure_policy_manager_or_exit()
 

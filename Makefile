@@ -85,6 +85,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	"$$LINT_PYTHON" scripts/check_f811.py; \
 	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
 	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
+	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
 	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
 	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \
 	"$$LINT_PYTHON" scripts/check_frontend_syntax_target.py; \

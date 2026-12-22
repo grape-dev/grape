@@ -34,6 +34,14 @@ async def lifespan(app: FastAPI):
     # Issue #3969：清理上次停机残留的排空标记，避免重启后 /readyz 永久 not_ready。
     drain_state.clear_drain()
 
+    # A13：worker 进程内 Pyroscope feature 级采集入口（未设 GRAPE_PYROSCOPE_ENDPOINT
+    # 时零开销 no-op）；健康分重算/跃迁的 feature_profile 标签据此生效。
+    try:
+        from src.kernel.profiling import configure_from_env as _configure_profile
+        _configure_profile("grape-worker")
+    except Exception as _pe:
+        log.warning(f"profiling setup skipped: {_pe}")
+
     # Issue #4203：启动自检——打印自身 cgroup 生效内存限额（无限额打 WARNING）。
     # 004 上 OOM 后只能靠 dmesg 反查受害者归属；生效值进日志，值班一眼可查。
     try:

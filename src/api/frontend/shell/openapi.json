@@ -11403,7 +11403,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -24339,6 +24339,68 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/admin/machine-health/{runtime_id}/recalc": {
+      "post": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Recalculate runtime health score",
+        "description": "Issue #7470 explicit recovery entry: force-recomputes the runtime health score from current heartbeat/probe state so a stuck zero-score engine recovers once its heartbeat is back; degraded (transient probe failure / concurrent occupancy) keeps the previous score. Read-only against task history, does not write the health-reset pardon point.",
+        "operationId": "runtime_machine_health_recalc",
+        "parameters": [
+          {
+            "name": "runtime_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/runtime/admin/machine-health/{runtime_id}": {
       "get": {
         "tags": [
@@ -36746,7 +36808,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36761,7 +36822,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36776,7 +36836,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36796,7 +36855,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36841,7 +36899,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36892,7 +36949,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36907,7 +36963,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36968,7 +37023,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -37050,7 +37104,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -37065,7 +37118,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39405,6 +39457,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           }
         },
         "type": "object",
@@ -39715,6 +39833,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           },
           "engine_uids": {
             "items": {
@@ -44336,6 +44520,7 @@
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
@@ -44539,7 +44724,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 468,
+  "x-endpoint-count": 469,
   "x-groups": [
     "a2a",
     "agents",
@@ -44580,6 +44765,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "afee09cd3b",
-  "x-generated-at": "2026-12-21T06:17:55.889843+00:00"
+  "x-source-commit": "75f201b039",
+  "x-generated-at": "2026-12-21T12:05:04.864837+00:00"
 }

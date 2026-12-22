@@ -43,6 +43,12 @@ from src.domains.runtime.engine.finish_reason import counts_as_success
 from src.domains.runtime.engine.sandbox_resource import (
     PROBE_EVIDENCE_TTL_SECONDS as PROBE_EVIDENCE_TTL_SECONDS_SHARED,
 )
+# Issue #7470：并发占用的唯一判据与状态值登记在 health，健康分级只引用，不另持字面量。
+from src.domains.runtime.engine.health import (
+    PROBE_CONCURRENT_STATUS as _PROBE_CONCURRENT_STATUS,
+    is_concurrent_occupied as _is_concurrent_occupied,
+)
+from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 
 # ===== 配置（可环境变量调优）=====
 
@@ -66,6 +72,11 @@ _HEARTBEAT_STALE_SECONDS = int(os.environ.get("HEALTH_HEARTBEAT_STALE_SECONDS", 
 # max(100, 15×3)=100 保持现网行为不变。
 _HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "15"))
 _HEARTBEAT_MISSES_THRESHOLD = int(os.environ.get("HEALTH_HEARTBEAT_MISSES_THRESHOLD", "3"))
+# Issue #7470：探活单次/瞬时失败（启动并发占用、一次超时）不等于引擎不可用。
+# probe_fail_count 未达此数时只标 degraded 并保留原分；达到后视为结构性失败置 0。
+# 默认 2 与心跳落库 probe_fail_count+1>=2 → healthy=0 同尺。
+_HEARTBEAT_PROBE_TRANSIENT_FAILS = int(os.environ.get(
+    "HEALTH_PROBE_TRANSIENT_FAILS", "2"))
 
 
 def _heartbeat_stale_threshold() -> int:
@@ -501,29 +512,25 @@ def _fetch_task_stats(runtime_id: int) -> dict:
     return stats
 
 
-def _fetch_heartbeat(runtime_id: int) -> bool:
-    """查询 agent_runtimes 的可达性（心跳 + 状态 + 探活；Issue #135 / #5126）。
+def _heartbeat_state(runtime_id: int) -> dict:
+    """查询 agent_runtimes 的可达性分级（心跳 + 状态 + 探活；Issue #135 / #5126 / #7470）。
 
-    本机直连引擎（credential_id=0）与远端 worker（credential_id>0）判定口径不同：
-    - 本机 direct 引擎：其 last_seen_at 只由 local probe 每 600s 刷新一次，若按心跳超时
-      阈值（_HEARTBEAT_STALE_SECONDS，默认 100s）判定会长期误判失联 → 健康分强制 0 →
-      claim_by_tag 永不认领本机引擎（seq#2310 队列停摆根因）。localhost 探活写侧
-      （public.upsert_local_runtimes）无论成败都写 status=online，硬失败只落
-      healthy=0 + probe_status=failed——故此分支 6 列行可用时按 installed+healthy
-      真值判定并叠加探活硬失败闸（与远端同一 `PROBE_FAILURE_STATUSES` 口径）；
-      仅 3 列旧库回退保留 status==online 口径（不因列缺失判死）。
-    - 远端 worker：复用 `health.is_engine_reachable` 单一真源——status ∈ {online,active}
-      + healthy==1 + 心跳新鲜 + probe_status 非失败。旧实现只判 last_seen_at，
-      导致「status=offline / 探活失败 + last_seen 新鲜 → 心跳 True → total=0 → 100 分」
-      掩盖真实不可用（Issue #5126 现场 18049/18050）。
+    返回 {"alive": bool, "state": "online"|"degraded"|"offline", "reason": str}：
+    - `heartbeat_expired`：远端 last_seen 超过阈值（默认 max(100s, 15s×3)）→ 真离线，健康分置 0。
+    - `probe_transient`：心跳新鲜、探活单次失败（probe_fail_count 未达阈值）→ 瞬时不可达，
+      alive=True 保留原分。
+    - `concurrent_occupied`：探活失败原因是启动期并发占用 → 降级保留原分。
+    - `heartbeat_lost` / `probe_failed`：status 非在线、healthy≠1 或结构性探活失败 → 离线。
+    - `online`：可达。
 
-    返回 True 表示可达，False 表示失联/不可用。旧库缺 healthy/installed/probe_status
-    列时回退 3 列快照（只判心跳，行为与改动前一致），不因列缺失把全部引擎判死。
+    本机 direct 引擎（credential_id=0）的 last_seen_at 只由 local probe 每 600s 刷新，
+    不按远端心跳阈值判死；6 列以上行按 installed+healthy 真值判定（探活瞬时失败降级），
+    3 列旧库回退保留 status==online 口径。远端沿用 `health.is_engine_reachable` 的
+    status/healthy/last_seen 口径，并把探活失败按瞬时/结构性分流。
     """
     from src.domains.runtime.engine.health import (
         PROBE_FAILURE_STATUSES,
-        engine_health_ok,
-        is_engine_reachable,
+        parse_dt,
     )
     try:
         with _lock():
@@ -531,48 +538,96 @@ def _fetch_heartbeat(runtime_id: int) -> bool:
             try:
                 c.execute(
                     "SELECT credential_id, status, last_seen_at, healthy, installed, "
-                    "probe_status FROM agent_runtimes WHERE id=?",
-                    (runtime_id,))
-            except Exception:
-                c.execute(
-                    "SELECT credential_id, status, last_seen_at "
+                    "probe_status, COALESCE(probe_fail_count,0), "
+                    "COALESCE(probe_reason,''), COALESCE(probe_error,'') "
                     "FROM agent_runtimes WHERE id=?",
                     (runtime_id,))
+            except Exception:
+                try:
+                    c.execute(
+                        "SELECT credential_id, status, last_seen_at, healthy, installed, "
+                        "probe_status FROM agent_runtimes WHERE id=?",
+                        (runtime_id,))
+                except Exception:
+                    c.execute(
+                        "SELECT credential_id, status, last_seen_at "
+                        "FROM agent_runtimes WHERE id=?",
+                        (runtime_id,))
             row = c.fetchone()
         if not row:
-            return False  # 引擎不存在 → 失联
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
         credential_id = row[0] or 0
         status = (row[1] or "") if row[1] is not None else ""
         last_seen_at = row[2]
-        # 旧库回退（3 列）→ healthy/installed/probe 未知，仅此旧口径补 healthy=1
-        # 跳过健康闸，维持改动前的 last_seen 心跳口径；新库列存在但值为 NULL 属
-        # 「列缺失值」而非「旧库」，交 engine_health_ok 判 unhealthy（Issue #5126
-        # Optional：避免 NULL 被 fail-open 归为健康）。
         if len(row) > 3:
             healthy = row[3]
             installed = row[4] if len(row) > 4 else None
             probe_status = row[5] if len(row) > 5 else None
         else:
             healthy, installed, probe_status = 1, None, None
+        # 探活失败计数/原因：旧库或缺列 → None 表示「不可知」，按结构性失败处理，
+        # 保持 #5126 的「探活失败优先于心跳」语义不被旧库降级悄悄放宽。
+        probe_fail_count = row[6] if len(row) > 6 else None
+        probe_reason = (row[7] or "") if len(row) > 7 else ""
+        probe_error = (row[8] or "") if len(row) > 8 else ""
+        probe_status_norm = (probe_status or "").strip().lower()
+        concurrent = _is_concurrent_occupied(probe_status_norm, probe_reason, probe_error)
+        probe_failed = probe_status_norm in PROBE_FAILURE_STATUSES or concurrent
+        if probe_fail_count is None:
+            transient = False
+        else:
+            transient = (probe_failed and not concurrent
+                         and int(probe_fail_count) < _HEARTBEAT_PROBE_TRANSIENT_FAILS)
+
+        def _degraded(reason: str) -> dict:
+            return {"alive": True, "state": "degraded", "reason": reason}
+
         if credential_id == 0:
-            # 本机直连引擎：last_seen_at 写节奏慢（local probe 600s），不按心跳超时判失联。
-            # 6 列行可用时改用 installed+healthy 真值（online 状态由 local probe 维护但
-            # 探活硬失败仍写 online，故不能只看 status），并叠加探活硬失败闸；3 列旧库
-            # 回退保留 status==online 口径，不因列缺失判死（Issue #5126 Required）。
+            # 本机直连：status 由 local probe 维护（失败也写 online），真值看 installed/healthy。
             if len(row) <= 3:
-                return status == "online"
-            if (probe_status or "").strip().lower() in PROBE_FAILURE_STATUSES:
-                return False
-            return engine_health_ok(
-                0, status, healthy, installed, last_seen_at,
-                stale_seconds=_heartbeat_stale_threshold())
-        return is_engine_reachable(
-            credential_id, status, healthy, installed, last_seen_at,
-            probe_status=probe_status,
-            stale_seconds=_heartbeat_stale_threshold())
+                ok = status == "online"
+                return {"alive": ok, "state": "online" if ok else "offline",
+                        "reason": "" if ok else "heartbeat_lost"}
+            if installed is not None and not installed:
+                return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            if (healthy if healthy is not None else 0) != 1:
+                return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            if probe_failed:
+                if concurrent:
+                    return _degraded(_PROBE_CONCURRENT_STATUS)
+                if transient:
+                    return _degraded("probe_transient")
+                return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            return {"alive": True, "state": "online", "reason": ""}
+
+        # 远端 worker：status/healthy/心跳新鲜度是真离线判据。
+        if status not in ("online", "active"):
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        if (healthy if healthy is not None else 0) != 1:
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        ts = parse_dt(last_seen_at or "")
+        if ts is None:
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        if (_utcnow().timestamp() - ts) > _heartbeat_stale_threshold():
+            return {"alive": False, "state": "offline", "reason": "heartbeat_expired"}
+        if probe_failed:
+            if concurrent:
+                return _degraded(_PROBE_CONCURRENT_STATUS)
+            if transient:
+                return _degraded("probe_transient")
+            return {"alive": False, "state": "offline", "reason": "probe_failed"}
+        return {"alive": True, "state": "online", "reason": ""}
     except Exception as e:
         log.warning(f"health_scorer: fetch_heartbeat failed for runtime={runtime_id}: {e}")
-        return False
+        return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+
+
+def _fetch_heartbeat(runtime_id: int) -> bool:
+    """可达性布尔结果（分级判定见 `_heartbeat_state`）。
+
+    瞬时探活失败 / 并发占用属 degraded：alive=True，保留原分。
+    """
+    return bool(_heartbeat_state(runtime_id).get("alive"))
 
 
 def _derive_health_flag(data: dict) -> dict:
@@ -729,6 +784,48 @@ try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支�
 except Exception as _e:  # noqa: BLE001
     _sandbox_auto_reset_total = None
     log.warning(f"sandbox health auto-reset counter unavailable: {type(_e).__name__}: {_e}")
+
+
+# Issue #7470 QA（架构 A13）：健康态跃迁与强制重算都是会改变派发资格的生产事件，
+# 只有结构化日志时无法按事件/原因做速率与告警；这里补 Counter 可聚合序列。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断健康分主链路；
+# 重导入经 registry 锚点复用同一实例，避免 DuplicateTimeseries。
+_HEALTH_TRANSITION_ANCHOR = "_grape_runtime_health_transition_total"
+_RECALC_ANCHOR = "_grape_runtime_machine_health_recalc_total"
+_health_transition_total = None
+_health_recalc_total = None
+
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _health_transition_total = _obs_counter_mod.register(
+        _HEALTH_TRANSITION_ANCHOR,
+        "grape_runtime_health_transition_total",
+        "runtime health score/degraded transitions by event and reason (issue #7470)",
+        ["event", "reason"])
+except Exception as _e:  # noqa: BLE001
+    _health_transition_total = None
+    log.warning(f"health transition counter unavailable: {type(_e).__name__}: {_e}")
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _health_recalc_total = _obs_counter_mod.register(
+        _RECALC_ANCHOR,
+        "grape_runtime_machine_health_recalc_total",
+        "forced runtime health recalc calls by outcome (issue #7470)",
+        ["outcome"])
+except Exception as _e:  # noqa: BLE001
+    _health_recalc_total = None
+    log.warning(f"machine health recalc counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_health_transition(event: str, reason: str) -> None:
+    """健康跃迁计数（event=health_zeroed/health_recovered/...，reason=原因码）。"""
+    _obs_counter_mod.increment(
+        _health_transition_total, event=event, reason=reason or "unknown")
+
+
+def metrics_machine_health_recalc(outcome: str) -> None:
+    """强制重算入口调用计数（outcome=ok/not_found）。"""
+    _obs_counter_mod.increment(_health_recalc_total, outcome=outcome or "unknown")
 
 
 def _sandbox_auto_reset_enabled() -> bool:
@@ -908,7 +1005,65 @@ def _stats_caliber_fields(window_start: str = "") -> dict:
     }
 
 
+def _log_health_transition(runtime_id: int, data: dict) -> None:
+    """健康度跃迁写结构化日志（Issue #7470）。
+
+    只记录非 0↔0 的跃迁与 degraded 状态变化，打上原因码（heartbeat_expired /
+    probe_transient / concurrent_occupied 等），供重连与误清零排障检索。
+    """
+    with _cache_lock:
+        prev = dict(_cache.get(runtime_id, {}).get("data") or {})
+    if not prev:
+        return
+    try:
+        prev_score = int(prev.get("health_score") or 0)
+        new_score = int(data.get("health_score") or 0)
+        prev_degraded = bool(prev.get("health_degraded"))
+        new_degraded = bool(data.get("health_degraded"))
+    except (TypeError, ValueError):
+        return
+    if prev_score > 0 and new_score == 0:
+        event = "health_zeroed"
+    elif prev_score == 0 and new_score > 0:
+        event = "health_recovered"
+    elif prev_degraded != new_degraded:
+        event = "health_degraded" if new_degraded else "health_degraded_cleared"
+    else:
+        return
+    _reason = (data.get("health_degrade_reason")
+               or data.get("health_reason") or "")
+    # A13：一次健康跃迁在 Tempo 是一条可检索 span，在 Pyroscope 按 feature 归因；
+    # OTel/Pyroscope 未启用时两者都是零开销空上下文。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.health.transition", {
+            "runtime_id": runtime_id,
+            "event": event,
+            "reason": _reason or "unknown",
+            "prev_score": prev_score,
+            "new_score": new_score,
+    }), feature_profile({"feature": "runtime.health", "operation": "transition"}):
+        log.warning("runtime_health_transition: " + json.dumps({
+            "event": event,
+            "runtime_id": runtime_id,
+            "prev_score": prev_score,
+            "new_score": new_score,
+            "reason": _reason,
+            "heartbeat_alive": bool(data.get("heartbeat_alive")),
+        }, ensure_ascii=False))
+        metrics_health_transition(event, _reason)
+
+
 def _compute_and_persist(runtime_id: int) -> dict:
+    """健康分重算的一次性 span/profile 包装（A13）；未启用时零开销。"""
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.health.compute", {"runtime_id": runtime_id}), \
+            feature_profile({"feature": "runtime.health", "operation": "compute"}):
+        return _compute_and_persist_impl(runtime_id)
+
+
+def _compute_and_persist_impl(runtime_id: int) -> dict:
     """计算健康分并持久化到 DB + 更新内存缓存。返回健康度数据 dict。
 
     Issue #135: 心跳判定优先于失败率计算。
@@ -925,7 +1080,10 @@ def _compute_and_persist(runtime_id: int) -> dict:
     当轮按新窗口重算；平台侧拒绝（failed_platform）单列透出，不计入失败预算。
     """
     stats = _fetch_task_stats(runtime_id)
-    heartbeat_alive = _fetch_heartbeat(runtime_id)
+    # Issue #7470：分级与计分共用同一次心跳读取。两次读会让 heartbeat_alive 与
+    # health_degraded 来自不同观测瞬间，data 内字段可自相矛盾。
+    _hb_state = _heartbeat_state(runtime_id)
+    heartbeat_alive = bool(_hb_state.get("alive"))
     # 自锁解除：consecutive_failures 是任务层面的连败，惩罚 + 拒领组合起来会形成死结 ——
     # 引擎因数次失败被判 unhealthy → claim 拒绝它 → 它永远拿不到任务 → 永远无法"成功一次"
     # 来清零连败。本机探测（probe）成功是引擎可用性的独立强证据：CLI 起得来、版本答得出。
@@ -1009,7 +1167,10 @@ def _compute_and_persist(runtime_id: int) -> dict:
     }
     data.update(_stats_caliber_fields(stats.get("window_start", "")))
     data.update(_derive_health_flag(data))
+    data["health_degraded"] = _hb_state.get("state") == "degraded"
+    data["health_degrade_reason"] = _hb_state.get("reason", "") if data["health_degraded"] else ""
     data.update(_session_fields(runtime_id))
+    _log_health_transition(runtime_id, data)
     # 平台侧拒绝计数变化时留一条可检索日志（不逐轮刷屏：值未变不再打）。
     _plat = int(stats.get("failed_platform") or 0)
     if _plat > 0:

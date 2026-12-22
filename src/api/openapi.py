@@ -983,7 +983,12 @@ def custom_openapi(app, check_baseline: bool = True):
         schema["x-changelog"] = build_changelog(
             paths, _baseline_paths, version=app.version, meta=_snap.get("info") or {})
     except Exception as _ce:
-        schema["x-changelog"] = {"error": f"baseline snapshot unreadable: {_ce}"}
+        # 基线不可读（损坏/半截写盘）仍按 build_changelog 的「不知道」口径降级：契约根
+        # 必须保持 version/added/removed 的形态（CLI `refresh --diff` 直接消费），而
+        # `--update-baseline` 会把渲染结果落成审计基线——把 unreadable 写进基线后，
+        # 下一次渲染读它照样成功，错误对象就此固化，新增清单永久丢失且无从自愈。
+        log.warning("x-changelog diff baseline unreadable: %s", _ce)
+        schema["x-changelog"] = build_changelog(paths, None, version=app.version)
     # Issue #2837（等价 #2783）：挂牌登记表 → deprecated / x-deprecated-since /
     # x-deprecated-replacement（挂牌态随契约发布，可从冻结发布快照机器读取；
     # 登记漂移在契约域 fail-fast）。空登记表时本调用是 no-op。

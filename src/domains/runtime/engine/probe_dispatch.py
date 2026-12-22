@@ -6,6 +6,13 @@ import subprocess
 import time
 
 from src.kernel.config import log
+# Issue #7470：启动期并发占用（引擎正被其它会话/流水线占用）不是引擎不可用。
+# 状态值与文本标记统一登记在 health（PROBE_CONCURRENT_* / is_concurrent_occupied），
+# 这里只复用同一判据，不另持一份字面量。
+from src.domains.runtime.engine.health import (
+    PROBE_CONCURRENT_STATUS as _PROBE_FAIL_CONCURRENT,
+    is_concurrent_occupied as _is_concurrent_occupied,
+)
 
 # cli_run 深探超时预算（秒）：按引擎可配置、带上下界，解析与 clamp 见
 # probe_timeout_budget。五源登记（templates/numerical-recommendation.md）：
@@ -73,6 +80,10 @@ def _classify_probe_failure(error: str, returncode: int | None = None) -> str:
     if returncode in _PROBE_AUTH_CODES:
         return _PROBE_FAIL_AUTH
     text = (error or "").lower()
+    # 并发占用的文本信号先于启动/网络/超时分类：同一引擎被启动期探活撞上正在跑的
+    # 会话时 CLI 常返回「busy / in use / at capacity」，这是占用而非故障。
+    if _is_concurrent_occupied(error=text):
+        return _PROBE_FAIL_CONCURRENT
     if _PROBE_AUTH_CODE_RE.search(text) or any(m in text for m in _PROBE_AUTH_MARKERS):
         return _PROBE_FAIL_AUTH
     if any(m in text for m in _PROBE_NETWORK_MARKERS):

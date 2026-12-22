@@ -649,9 +649,10 @@ def _engine_facts_uncached(c, eid, pool_tag: str = "", repo_key: str = "", task_
         _facts["cred"], _facts["status"], _facts["healthy"], _facts["installed"],
         _facts["last_seen_at"], stale_seconds=_RUNTIME_STALE_SECONDS))
     # 认领侧对远端的附加关（既有口径，Issue #1487 未改）：probe 失败 = 引擎跑不了活。
-    # 本机直连不参与心跳/probe，豁免该关。
+    # 本机直连不参与心跳/probe，豁免该关。Issue #7470：并发占用是软占用，非失败。
+    from src.domains.runtime.engine.health import probe_status_allows_claim as _allows_claim
     _facts["probe_ok"] = not (
-        _facts["cred"] and _facts["probe"] not in ("ok", "pending", ""))
+        _facts["cred"] and not _allows_claim(_facts["probe"]))
     _facts["physical"] = _facts["health_ok"] and _facts["probe_ok"]
     if _facts["physical"]:
         try:
@@ -830,13 +831,14 @@ def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
                 _row_exists = True
             _place("engine_missing" if not _row_exists else "offline", str(_eid), _eid, None)
             continue
+        from src.domains.runtime.engine.health import probe_status_allows_claim as _allows_claim
         _name = _f["name"]
         if not _f["physical"]:
             if not _f["health_ok"]:
                 if _f["cred"] == 0 or _f["status"] not in ("online", "active"):
                     _place("offline", _name, _eid, _f)
                 elif (_f["healthy"] if _f["healthy"] is not None else 0) != 1 \
-                        or _f["probe"] not in ("ok", "pending", ""):
+                        or not _allows_claim(_f["probe"]):
                     _place("offline", _name, _eid, _f)
                 else:
                     _place("stale_heartbeat", _name, _eid, _f)
@@ -1924,9 +1926,11 @@ def _runtime_claimable_reason_locked(c, runtime_id: int) -> str:
                          stale_seconds=_RUNTIME_STALE_SECONDS):
         return _claim_reject_reason(r[2] or "", r[4] or 0, r[5], r[1])
     _probe = (r[2] or "").strip().lower()
-    if (r[4] or 0) and _probe not in ("ok", "pending", ""):
+    from src.domains.runtime.engine.health import probe_status_allows_claim as _allows_claim2
+    if (r[4] or 0) and not _allows_claim2(_probe):
         # 认领侧对远端的附加关（同 _check_pool_engines_reachable 既有口径）：
-        # probe 失败 = 引擎跑不了活（send 侧旧判据 _remote_runtime_ready 看不到这层）
+        # probe 失败 = 引擎跑不了活（send 侧旧判据 _remote_runtime_ready 看不到这层）。
+        # Issue #7470：并发占用是软占用，不在此关拒认领。
         return _claim_reject_reason(_probe, r[4] or 0, r[5], r[1])
     try:
         from src.domains.runtime.engine import backend_health as _bh4742
@@ -2483,6 +2487,7 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
         # 一轮引擎遍历共享归属集合解析（credential_id → 集合），同一凭据不逐个引擎重读。
         if repo_set_cache is None:
             repo_set_cache = {}
+        from src.domains.runtime.engine.health import probe_status_allows_claim as _probe_allows_claim
         for rid, status, healthy, probe, last_seen, cred_id in c.fetchall():
             if (status or "") != "online":
                 continue
@@ -2496,7 +2501,7 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
                 continue
             if (healthy if healthy is not None else 0) != 1:
                 continue
-            if (probe or "") not in ("ok", "pending", ""):
+            if not _probe_allows_claim(probe):
                 # Issue #4219：本机直连行的 degraded = 软探活失败未达阈值（仍可认领），
                 # 可达性判定必须与认领闸门同尺，否则池子会被误判「全不可达」→ 任务诚实失败。
                 if not ((probe or "") == "degraded" and not (cred_id or 0)):
@@ -4396,6 +4401,332 @@ def _backfill_claim_event_type(task: dict | None, source: str) -> dict | None:
     return task
 
 
+def _recover_stale_dispatched() -> None:
+    """回收超时未 start 的 dispatched 任务。
+
+    活跃度批量查询失败时 **fail-closed**：本轮不回收并记告警/指标。cwd/backend
+    未确认、或旧引擎 pid 探测失败（非「无匹配」）的行本轮不回收——无法杀旧进程时
+    requeue 会让新旧进程并跑。
+    锁内只做「仍 dispatched」的原子 UPDATE 与槽位/事件同步；杀进程始终在锁外。
+    读取走 ``_rt_read_ctx``：多库拓扑在读连接上完成，单库/SQLite 回落 db_lock 路径。
+    """
+    # 回收窗口 600s：SRE 执行 terraform apply 等长命令可达 900s，期间无事件产出→
+    # task_messages 无新增→活跃度判定为空→会误回收重跑。300s 会误杀执行中的长命令，
+    # 600s 让其有足够时间完成；真死任务在本窗口后由 claim 前的兜底重排恢复。
+    # attempts 上限 50：与 600s 窗口配合，给偶发丢失 task_start 的重派留足重试余量，
+    # 累计多轮仍无有效认领才判死，避免短时抖动把任务过早判失败。
+    _STALE_RECOVER_MAX_ATTEMPTS = 50
+    _stale = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    # 活跃度窗口同为 600s：兼容长命令（terraform apply 可达 900s 无事件产出），
+    # 只有最近 600s 内无任何消息才判为不活跃。
+    _active_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    try:
+        with _rt_read_ctx() as c:
+            c.execute(
+                "SELECT id, runtime_id, event_seq, attempts FROM agent_tasks "
+                "WHERE status='dispatched' AND started_at < ? AND started_at IS NOT NULL",
+                (_stale,))
+            stale_rows = c.fetchall() or []
+            if not stale_rows:
+                return
+            _ids = [r[0] for r in stale_rows]
+            _marks = ",".join("?" for _ in _ids)
+            # Issue #7651：单条批量活跃度查询替代逐任务 N+1；查询失败 fail-closed，
+            # 不能沿用「宁可误回收」——误杀运行中的长命令会丢整轮任务。
+            try:
+                c.execute(
+                    f"SELECT DISTINCT task_id FROM task_messages "
+                    f"WHERE task_id IN ({_marks}) AND created_at > ?",
+                    tuple(_ids) + (_active_cutoff,))
+                active = {str(r[0]) for r in (c.fetchall() or [])}
+            except Exception as _ae:
+                log.warning(f"recover stale dispatched: activity query failed, "
+                            f"fail-closed skip all ({len(_ids)} tasks): {_ae}")
+                try:
+                    from src.kernel.claim_metrics import record_rejected as _rr
+                    _rr(0, "stale_activity_unreadable")
+                except Exception:
+                    pass
+                return
+            to_recover = [r for r in stale_rows if str(r[0]) not in active]
+            if not to_recover:
+                log.info(f"recover stale dispatched: 0/{len(stale_rows)} tasks "
+                         f"(all active)")
+                return
+            _rids = [r for r in to_recover if r[1]]
+            _rrids = {r[1] for r in _rids}
+            _rmarks = ",".join("?" for _ in _rrids)
+            backend_by_rid = {}
+            if _rrids:
+                try:
+                    c.execute(f"SELECT id, name FROM agent_runtimes WHERE id IN ({_rmarks})",
+                              tuple(_rrids))
+                    for _rid, _name in (c.fetchall() or []):
+                        _n = (_name or "").lower()
+                        backend_by_rid[_rid] = (
+                            "hermes" if "hermes" in _n else
+                            "codearts" if "codearts" in _n else "opencode")
+                except Exception:
+                    pass
+            detail = {}
+            _dmarks = ",".join("?" for _ in to_recover)
+            try:
+                c.execute(
+                    f"SELECT id, cwd, runtime_id, agent_type FROM agent_tasks "
+                    f"WHERE id IN ({_dmarks})", tuple(r[0] for r in to_recover))
+                for _tid, _cwd, _rid, _atype in (c.fetchall() or []):
+                    detail[str(_tid)] = (_cwd, _rid, _atype)
+            except Exception:
+                pass
+    except Exception as _e:
+        log.warning(f"recover stale dispatched read failed: {_e}")
+        return
+
+    # 未取到 cwd/backend 的任务无法杀旧进程；此时 requeue 会让新旧进程并跑，
+    # 故本轮跳过、留 dispatched 待下一轮重新读取，避免无法确认就回收。
+    def _has_cwd(row) -> bool:
+        _d = detail.get(str(row[0]))
+        return bool(_d) and bool(_d[0])
+
+    _without_detail = [r for r in to_recover if not _has_cwd(r)]
+    if _without_detail:
+        log.warning(f"recover stale dispatched: cwd unavailable for "
+                    f"{len(_without_detail)}/{len(to_recover)} tasks, skip them this round")
+        try:
+            from src.kernel.claim_metrics import record_rejected as _rr
+            _rr(0, "stale_cwd_unreadable")
+        except Exception:
+            pass
+        to_recover = [r for r in to_recover if _has_cwd(r)]
+    if not to_recover:
+        return
+
+    # backend 映射不可用（runtime_id 为 0、agent_runtimes 查询失败、或行未命中）时
+    # 只知道 opencode 一种探测模式，hermes/codearts 任务会被按 opencode 探测成空快照
+    # 而回收、旧引擎仍存活。与 cwd 未确认同口径：本轮跳过并记指标。
+    def _backend_of(row):
+        _rid = row[1]
+        return backend_by_rid.get(_rid) if _rid else None
+
+    _unconfirmed_backend = [r for r in to_recover if _backend_of(r) is None]
+    if _unconfirmed_backend:
+        log.warning(f"recover stale dispatched: backend unresolved for "
+                    f"{len(_unconfirmed_backend)}/{len(to_recover)} tasks, skip them this round")
+        try:
+            from src.kernel.claim_metrics import record_rejected as _rr
+            _rr(0, "stale_backend_unresolved")
+        except Exception:
+            pass
+        to_recover = [r for r in to_recover if _backend_of(r) is not None]
+    if not to_recover:
+        return
+
+    # 锁外先快照旧引擎 pid：回收 UPDATE 把行置回 queued 后，别的 claimer 可立即
+    # 认领并在同一 cwd 启动新引擎；提交后只终止快照到的旧 pid，新 pid 不在其中。
+    from src.domains.runtime.engine.agent import _kill_stale_engine, _stale_engine_pids
+    _stale_pids = {
+        str(_tid): _stale_engine_pids(
+            {"cwd": detail[str(_tid)][0], "id": _tid},
+            backend_by_rid[_rid])
+        for _tid, _rid, _seq, _attempts in to_recover
+    }
+    # 探测失败（None）与「无匹配进程」（[]）必须分开：None 时拿不到旧 pid，回收会让
+    # 旧引擎与别的 claimer 新起的引擎同 cwd 并跑，故本轮不回收、留 dispatched 下轮重试。
+    _probe_failed = [r for r in to_recover if _stale_pids.get(str(r[0])) is None]
+    if _probe_failed:
+        log.warning(f"recover stale dispatched: pid probe failed for "
+                    f"{len(_probe_failed)}/{len(to_recover)} tasks, skip them this round")
+        try:
+            from src.kernel.claim_metrics import record_rejected as _rr
+            _rr(0, "stale_probe_unreadable")
+        except Exception:
+            pass
+        to_recover = [r for r in to_recover
+                      if _stale_pids.get(str(r[0])) is not None]
+    if not to_recover:
+        return
+
+    # 锁内先用带 status='dispatched' 守卫的原子 UPDATE 认领回收：并发 recoverer
+    # 或 task_start 已转 running 时 UPDATE 不生效，只有确认仍 dispatched 的行
+    # 才在锁外杀旧进程，避免误杀已由新 worker 接管的进程、也避免重复 kill。
+    _actually_recovered = []
+    with db_lock:
+        c = _rt_db.cursor()
+        try:
+            for _tid, _rid, _seq, _attempts in to_recover:
+                _d = detail[str(_tid)]
+                _pool_fill = _d[2] or ""
+                _att = (_attempts or 0) + 1
+                c.execute(
+                    "UPDATE agent_tasks SET attempts=?, "
+                    "status=CASE WHEN ? >= ? THEN 'failed' ELSE 'queued' END, "
+                    "runtime_id=CASE WHEN ? >= ? THEN runtime_id ELSE 0 END, "
+                    "pool_tag=CASE WHEN ? < ? AND pool_tag='' "
+                    "THEN ? ELSE pool_tag END, "
+                    "pool_agent_type=CASE WHEN ? < ? AND pool_agent_type='' "
+                    "THEN ? ELSE pool_agent_type END, "
+                    "started_at=NULL, "
+                    "result_text=CASE WHEN ? >= ? THEN '回收超限(dispatched 超时 50 次)' ELSE result_text END "
+                    "WHERE id=? AND status='dispatched'",
+                    (_att,
+                     _att, _STALE_RECOVER_MAX_ATTEMPTS,
+                     _att, _STALE_RECOVER_MAX_ATTEMPTS,
+                     _att, _STALE_RECOVER_MAX_ATTEMPTS, _pool_fill,
+                     _att, _STALE_RECOVER_MAX_ATTEMPTS, _pool_fill,
+                     _att, _STALE_RECOVER_MAX_ATTEMPTS, _tid))
+                if c.rowcount:
+                    _actually_recovered.append(_tid)
+                    if _rid:
+                        release_busy_slot(_rid, cursor=c)
+                    if _seq:
+                        c.execute("SELECT status FROM agent_tasks WHERE id=?", (_tid,))
+                        _after = c.fetchone()
+                        if _after and _after[0] == "failed":
+                            _sync_event_failed(
+                                _seq,
+                                "回收超限：dispatched 超时回收 50 次仍无有效认领，任务判死")
+            _rt_db.commit()
+            if _actually_recovered:
+                log.info(f"recover stale dispatched: {len(_actually_recovered)}/{len(stale_rows)} "
+                         f"tasks ({len(stale_rows) - len(_actually_recovered)} skipped: active)")
+        except Exception as _e:
+            _rt_db.rollback()
+            _actually_recovered = []
+            log.warning(f"recover stale dispatched failed: {_e}")
+
+    # 只对锁内确认回收成功的行杀旧进程（锁外执行，避免持锁做进程 IO）；
+    # 只按快照 pid 终止，不按 cwd 重扫，避免杀掉回收后刚启动的新引擎。
+    if not _actually_recovered:
+        return
+    from src.domains.runtime.engine.os_adapter import TERM_GRACE_SECONDS
+    _recovered_ids = {str(_tid) for _tid in _actually_recovered}
+    _kill_jobs = []
+    for _tid, _rid, _seq, _attempts in to_recover:
+        if str(_tid) not in _recovered_ids:
+            continue
+        _d = detail[str(_tid)]
+        _kill_jobs.append(({"cwd": _d[0], "id": _tid}, backend_by_rid[_rid],
+                           _stale_pids.get(str(_tid), [])))
+
+    def _run_kill(job):
+        try:
+            _kill_stale_engine(job[0], job[1], pids=job[2])
+        except Exception as _ke:
+            log.warning(f"recover: kill stale engine failed for task {job[0]['id']}: {_ke}")
+
+    # 多个 stale 任务的 TERM→宽限→SIGKILL 并行等待，claim 热路径延迟按
+    # TERM_GRACE_SECONDS 封顶，而不是按待回收任务数线性叠加。
+    _workers = [threading.Thread(target=_run_kill, args=(_j,), daemon=True)
+                for _j in _kill_jobs]
+    for _t in _workers:
+        _t.start()
+    _deadline = time.monotonic() + float(TERM_GRACE_SECONDS)
+    for _t in _workers:
+        _t.join(max(0.0, _deadline - time.monotonic()))
+
+
+def _paged_active_candidates(cursor, select_sql: str, where: str, params: tuple,
+                             order_sql: str, active_issue: set, active_agent: set,
+                             limit: int, label: str) -> list:
+    """分页枚举候选并按活跃会话快照过滤（FIFO 顺序），返回最多 ``limit`` 个 id。
+
+    ``claim()`` 与 ``claim_by_tag()`` 的候选枚举共用本函数，避免分页/过滤/截断
+    告警两份实现分叉；两者仅 SELECT/WHERE/ORDER 的表别名不同。
+    """
+    out: list = []
+    _offset = 0
+    _scanned = 0
+    _truncated = False
+    for _page in range(_CLAIM_CANDIDATE_SCAN_PAGES):
+        cursor.execute(
+            f"{select_sql} WHERE {where} ORDER BY {order_sql} "
+            f"LIMIT {_CLAIM_CANDIDATE_SCAN_LIMIT} OFFSET {_offset}", params)
+        rows = cursor.fetchall() or []
+        if not rows:
+            break
+        _scanned += len(rows)
+        for _id, _isid, _asid in rows:
+            _isid = str(_isid or "")
+            if _isid:
+                if _isid in active_issue:
+                    continue
+            elif str(_asid or "") in active_agent:
+                continue
+            out.append(_id)
+            if len(out) >= limit:
+                return out
+        if len(rows) < _CLAIM_CANDIDATE_SCAN_LIMIT:
+            break
+        _offset += _CLAIM_CANDIDATE_SCAN_LIMIT
+        if _page == _CLAIM_CANDIDATE_SCAN_PAGES - 1:
+            _truncated = True
+    if _truncated and len(out) < limit:
+        log.warning(
+            f"{label}: scan truncated scanned={_scanned} picked={len(out)} "
+            f"limit={limit} page={_CLAIM_CANDIDATE_SCAN_LIMIT} "
+            f"pages={_CLAIM_CANDIDATE_SCAN_PAGES}"
+            f" — 队列深于扫描窗口，可调 GRAPE_CLAIM_SCAN_PAGES/GRAPE_CLAIM_SCAN_PAGE")
+    return out
+
+
+def _claim_scan_candidates(cursor, where: str, params: tuple, active_issue: set,
+                           active_agent: set, limit: int) -> list:
+    """``claim()`` 定向/池任务候选枚举（无表别名，FIFO）。"""
+    return _paged_active_candidates(
+        cursor, "SELECT id, issue_session_id, agent_session_id FROM agent_tasks",
+        where, params, "created_at ASC, id ASC",
+        active_issue, active_agent, limit, "claim")
+
+
+def _claim_runtime_candidates(runtime_id, deterministic_only: bool = False) -> list:
+    """为 ``claim()`` 枚举候选：定向任务优先，其次池任务（FIFO）。
+
+    多库拓扑下走锁外只读连接；单库/SQLite 拓扑回落 db_lock 路径，枚举仍在锁内，
+    只降低单次枚举工作量、不改锁口径。锁内再复核候选并原子 UPDATE。
+    """
+    try:
+        with _rt_read_ctx() as c:
+            c.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
+                      "WHERE status IN ('dispatched','running')")
+            _act = c.fetchall() or []
+            active_issue = {str(r[0]) for r in _act if r[0]}
+            active_agent = {str(r[1] or "") for r in _act}
+            _pk_sql, _pk_param = _claim_park_fragment(c)
+            _limit = _CLAIM_CANDIDATE_LIMIT
+            out = _claim_scan_candidates(
+                c, f"runtime_id=? AND status='queued'{_pk_sql}",
+                (runtime_id,) + tuple(_pk_param), active_issue, active_agent, _limit)
+            if len(out) >= _limit or deterministic_only:
+                return out
+            _is_plugin = False
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
+                _is_plugin = is_plugin_mode()
+            except Exception:
+                pass
+            if _is_plugin:
+                return out
+            if _runtime_broadcast_enabled(c, runtime_id):
+                _pool_where = "runtime_id=0 AND pool_agent_type != ''"
+            else:
+                _pool_where = ("runtime_id=0 AND pool_agent_type != '' "
+                               "AND COALESCE(pool_engine_ids,'') NOT IN ('', '[]')")
+            _pool = _claim_scan_candidates(
+                c, f"{_pool_where} AND status='queued'{_pk_sql}",
+                tuple(_pk_param), active_issue, active_agent, _limit + len(out))
+            _seen = set(out)
+            for _tid in _pool:
+                if _tid in _seen:
+                    continue
+                out.append(_tid)
+                if len(out) >= _limit:
+                    break
+            return out
+    except Exception as _e:
+        log.warning(f"claim: lock-free candidate enumeration failed: {_e}")
+        return []
+
+
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
     """原子抢单 + 串行槽（见 multi-issue-isolation-design.md §3.3 / concurrency-design.md §2.3）。
 
@@ -4421,6 +4752,11 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     闸共同构成双重校验。
     """
     from src.kernel.lock_instrument import lock_owner
+    # Issue #7651：stale 回收与候选枚举不占 db_lock 写事务（多库拓扑下读走独立连接；
+    # 单库/SQLite 回落锁内读路径）。锁内只做复核 + 原子抢单 UPDATE。
+    _recover_stale_dispatched()
+    _claim_candidates = ([] if expected_task_id is not None
+                         else _claim_runtime_candidates(runtime_id, deterministic_only))
     with lock_owner("claim"), db_lock:
         c = _rt_db.cursor()
         try:
@@ -4448,126 +4784,12 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             # 对号入座、不是广播抢单，仍按池骨架匹配
             # （复审 F2：与端点 description/PR 自述「bound/directed 不受影响」一致）。
             _allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
-            # Issue #6719：关闭广播时放行「pool_engine_ids 非空」的池任务，判据只用集合
-            # 非空与逐任务成员校验。pool_explicit 列在老 worker schema 可能缺失（灰度期），
-            # 不得据此收回集合内引擎的认领面。空集合/无集合是无约束广播，按 #5326 不认领
-            #（成员校验对它失效）。
-            if _allow_broadcast:
-                _pool_where_claim = "runtime_id=0 AND pool_agent_type != ''"
-            else:
-                # Issue #6719：``'[]'`` 是已入库的空集合形态（enqueue 拒绝新写入），成员校验
-                # 对它短路（json.loads=[] 视为放行），必须在 SQL 侧排除，否则关闭广播的
-                # 引擎会重新拿到无约束认领面。空串与 '[]' 同属无集合广播。
-                _pool_where_claim = ("runtime_id=0 AND pool_agent_type != '' "
-                                     "AND COALESCE(pool_engine_ids,'') NOT IN ('', '[]')")
+            # 池认领条件（关闭广播时排除空集合/无集合）由 _claim_runtime_candidates 在
+            # 锁外枚举时施加；此处 bound 骨架只按定向/池骨架匹配，成员校验在下方逐任务复核。
             if expected_task_id is not None or _allow_broadcast:
                 _pool_match_sql = "(runtime_id=? OR (runtime_id=0 AND pool_agent_type != ''))"
             else:
                 _pool_match_sql = "runtime_id=?"
-            # ---- 兜底回收（M1：dispatched 超时自动重排，防 worker 丢弃任务死循环）----
-            # worker 端 max_concurrent 满时 claim 后可能丢弃任务（不 start 不释放），
-            # 导致 dispatched 任务永久卡死、busy_slots 泄漏。这里在每次 claim 前
-            # 将超时未 start 的任务回池重排；attempts>=3 直接置 failed。
-            try:
-                # 回收窗口 600s：SRE 执行 terraform apply 等长命令可达 900s，
-                # 期间无事件产出→task_messages 无新增→活跃度检查失败→误回收重跑。
-                # 300s 窗口会误杀执行中长任务；600s 窗口让长命令有足够时间完成。
-                # worker 端 claim 后 task_start 置 running 可彻底规避；本窗口作为
-                # 不依赖 worker 端的兜底（真死任务 10 分钟内恢复重排）。
-                _stale = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
-                c.execute(
-                    "SELECT id, runtime_id, event_seq, attempts FROM agent_tasks "
-                    "WHERE status='dispatched' AND started_at < ? AND started_at IS NOT NULL",
-                    (_stale,))
-                _stale_rows = c.fetchall()
-                _actually_recovered = []
-                for _tid, _rid, _seq, _attempts in _stale_rows:
-                    # 活跃度检查（2026-08-21 修复）：task_start 失败时 status 留在 dispatched
-                    # 但 agent 实际在跑（有 task_messages 产出）。查最近 600s 是否有消息，
-                    # 有则跳过回收——agent 活跃说明只是 task_start 回调丢了，不该重跑。
-                    # 600s 窗口兼容长命令（terraform apply 可达 900s 无事件产出）。
-                    try:
-                        _active_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
-                        c.execute(
-                            "SELECT 1 FROM task_messages WHERE task_id=? AND created_at > ? LIMIT 1",
-                            (_tid, _active_cutoff))
-                        if c.fetchone():
-                            continue  # 最近 60s 有消息，agent 在跑，跳过回收
-                    except Exception:
-                        pass  # 查询失败不阻塞回收（保守：宁可误回收也不留死任务）
-                    _actually_recovered.append((_tid, _rid, _seq))
-                    # 杀掉旧进程：recover 重新入队后会有新 worker claim 启动新进程，
-                    # 旧进程不杀会继续执行（tf-infra7 出现过 2 个进程同时跑同一 task）
-                    try:
-                        c.execute("SELECT cwd, runtime_id FROM agent_tasks WHERE id=?", (_tid,))
-                        _old = c.fetchone()
-                        if _old:
-                            _backend = "opencode"
-                            try:
-                                c.execute("SELECT name FROM agent_runtimes WHERE id=?", (_old[1],))
-                                _rn = c.fetchone()
-                                if _rn and "hermes" in (_rn[0] or "").lower():
-                                    _backend = "hermes"
-                                elif _rn and "codearts" in (_rn[0] or "").lower():
-                                    _backend = "codearts"
-                            except Exception:
-                                pass
-                            from src.domains.runtime.engine.agent import _kill_stale_engine
-                            _kill_stale_engine({"cwd": _old[0], "id": _tid}, _backend)
-                    except Exception as _ke:
-                        log.warning(f"recover: kill stale engine failed for task {_tid}: {_ke}")
-                    # 定向任务（pool_agent_type=''）回收归零 runtime_id 后变无主：
-                    # claim 池匹配不命中、定向(runtime_id)也失配 → 永久死任务
-                    # （实测 seq#264 issue#4 卡死 71 分钟）。归零时回填 agent_type
-                    # 转为池任务，池内任意引擎可再领。
-                    _pool_fill = ""
-                    try:
-                        c.execute("SELECT agent_type FROM agent_tasks WHERE id=?", (_tid,))
-                        _row = c.fetchone()
-                        if _row and _row[0]:
-                            _pool_fill = _row[0]
-                    except Exception:
-                        pass
-                    # 2026-10-20 MySQL attempts 语义修复（与 runtime.py recover-orphans
-                    # 同款病根）：原写法 SET attempts=attempts+1 且 CASE 里 attempts+1
-                    # —— MySQL 后赋值读新值（等效 +2），SQLite 读旧值，两库分叉导致
-                    # 封顶轮数不一致。此处判死后有 SELECT status 复核（1058-1061 行）
-                    # 所以事件不会悬空，但语义仍需统一。参数化传 _att 强制一致。
-                    _att = (_attempts or 0) + 1
-                    _STALE_RECOVER_MAX_ATTEMPTS = 50
-                    c.execute(
-                        "UPDATE agent_tasks SET attempts=?, "
-                        "status=CASE WHEN ? >= ? THEN 'failed' ELSE 'queued' END, "
-                        "runtime_id=CASE WHEN ? >= ? THEN runtime_id ELSE 0 END, "
-                        "pool_tag=CASE WHEN ? < ? AND pool_tag='' "
-                        "THEN ? ELSE pool_tag END, "
-                        "pool_agent_type=CASE WHEN ? < ? AND pool_agent_type='' "
-                        "THEN ? ELSE pool_agent_type END, "
-                        "started_at=NULL, "
-                        "result_text=CASE WHEN ? >= ? THEN '回收超限(dispatched 超时 50 次)' ELSE result_text END "
-                        "WHERE id=? AND status='dispatched'",
-                        (_att,
-                         _att, _STALE_RECOVER_MAX_ATTEMPTS,
-                         _att, _STALE_RECOVER_MAX_ATTEMPTS,
-                         _att, _STALE_RECOVER_MAX_ATTEMPTS, _pool_fill,
-                         _att, _STALE_RECOVER_MAX_ATTEMPTS, _pool_fill,
-                         _att, _STALE_RECOVER_MAX_ATTEMPTS, _tid))
-                    if c.rowcount and _rid:
-                        release_busy_slot(_rid, cursor=c)
-                    # 回收置 failed（attempts 超限）→ 同步事件终态，避免事件永远 running；
-                    # Issue #369：完整回写事件诊断字段（result/exit_code/completed_at）
-                    if c.rowcount and _seq:
-                        c.execute("SELECT status FROM agent_tasks WHERE id=?", (_tid,))
-                        _after = c.fetchone()
-                        if _after and _after[0] == "failed":
-                            _sync_event_failed(
-                                _seq,
-                                "回收超限：dispatched 超时回收 50 次仍无有效认领，任务判死")
-                if _actually_recovered:
-                    log.info(f"recover stale dispatched: {len(_actually_recovered)}/{len(_stale_rows)} tasks "
-                             f"({len(_stale_rows) - len(_actually_recovered)} skipped: active messages)")
-            except Exception as _e:
-                log.warning(f"recover stale dispatched failed: {_e}")
 
             # Issue #4814：provider 容量闸（云沙箱引擎）——容量满则本轮不认领：不写
             # runtime_id、不增 attempts，任务保持 queued 由池内有容量的引擎认领。
@@ -4631,47 +4853,19 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                         pass
                 task_id = row[0]
             else:
-                # 确定路由：① 定向任务（runtime_id=?）② 池任务（runtime_id=0 + pool_agent_type，
-                # pool_engine_ids 为空或包含本引擎即可领；
-                # 回收逻辑会把 dispatched 超时任务归零转池任务，claim 必须兼容，否则永久死任务）
-                #
-                # 插件模式：广播任务只能走 claim_by_tag（标签匹配），legacy claim 不认领广播任务，
-                # 避免标签不匹配的机器通过兜底渠道抢到任务。
-                # Issue #5400：容量预检停放未到期的任务不参与认领（退避不占认领线程）。
-                c.execute(f"""
-                    SELECT id FROM agent_tasks
-                    WHERE runtime_id=? AND status='queued'
-                      AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql}
-                    ORDER BY created_at ASC LIMIT 1
-                """, (runtime_id, *_pk_param))
-                row = c.fetchone()
-            if not row:
-                _is_plugin = False
-                try:
-                    from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
-                    _is_plugin = is_plugin_mode()
-                except Exception:
-                    pass
-                if not _is_plugin and not deterministic_only and _pool_where_claim:
-                    c.execute(f"""
-                        SELECT id FROM agent_tasks
-                        WHERE {_pool_where_claim} AND status='queued'
-                          AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql}
-                        ORDER BY created_at ASC LIMIT 1
-                    """, (*_pk_param,))
-                    row = c.fetchone()
-            if not row:
-                _rt_db.commit()
-                return None
-            task_id = row[0]
+                # Issue #7651：候选已在 db_lock 外枚举（_claim_runtime_candidates），
+                # 锁内只复核候选是否仍可认领 + 原子 UPDATE。
+                _candidate_ids = _claim_candidates
+                if not _candidate_ids:
+                    _rt_db.commit()
+                    return None
 
-            # pool_engine_ids 限定广播范围：非空时只有列表中的引擎能认领
-            # 修复（2026-08-29）：原代码 return None 会阻塞队列——与 claim_by_tag 同一 bug。
-            # 改为循环跳过不匹配的任务，继续尝试下一个。
-            _tried_ids = [task_id]
-            _max_tries = 20
-            while True:
-                if expected_task_id is not None:
+            _is_bound = expected_task_id is not None
+            _cand = [task_id] if _is_bound else _candidate_ids[:_CLAIM_CANDIDATE_LIMIT]
+            claimed = False
+            _evt_seq = None
+            for task_id in _cand:
+                if _is_bound:
                     # Issue #1208 ③：selector 守卫（bound 分支 fail-closed，与 claim_by_tag 对齐；
                     # 否则 expected 定向认领可绕过 selector 圈池）
                     if _selector_guard_blocks(c, task_id, runtime_id):
@@ -4681,118 +4875,90 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     if _disk_guard_blocks(c, task_id, runtime_id):
                         db.commit()
                         return None
-                    break  # Issue #520 bound claim：目标已原子校验（含 pool_engine_ids 守卫），不进入 FIFO 跳过循环
-                c.execute("SELECT pool_engine_ids FROM agent_tasks WHERE id=?", (task_id,))
-                _pe_row = c.fetchone()
-                _skip = False
-                # Issue #1208 ③：selector 守卫（同 claim_by_tag，FIFO 跳过不阻塞）
-                if _selector_guard_blocks(c, task_id, runtime_id):
-                    _skip = True
-                # Issue #4374 ⑦：磁盘容量守卫（FIFO 跳过该任务、继续尝试下一个）
-                if not _skip and _disk_guard_blocks(c, task_id, runtime_id):
-                    _skip = True
-                if not _skip and _pe_row and _pe_row[0]:
-                    import json as _json
-                    try:
-                        _allowed = _json.loads(_pe_row[0])
-                        if _allowed and runtime_id not in _allowed:
-                            # Issue #1011 UC-C1：uid 池轨等价守卫（uid 在 pool_engine_uids
-                            # 名单内 → 放行，ids 镜像缺失/不同步不误杀 uid 池任务）
-                            if _pool_filter_allows_uid(c, task_id, runtime_id):
-                                _allowed = None
-                        if _allowed and runtime_id not in _allowed:
-                            # 兜底：检查 pool_engine_ids 中的引擎是否全部不可达
-                            # 不可达 = 离线 / 无对应 tag 能力 / scope 不匹配
-                            # 全部不可达时清空 pool_engine_ids，让 task 可被任意引擎认领
-                            _task_tag = ""
-                            _task_repo = ""
-                            _task_uid = 0
-                            try:
-                                c.execute("SELECT pool_tag, repo_key, user_id FROM agent_tasks WHERE id=?", (task_id,))
-                                _trow = c.fetchone()
-                                if _trow:
-                                    _task_tag = _trow[0] or ""
-                                    _task_repo = _trow[1] or ""
-                                    _task_uid = _trow[2] or 0
-                            except Exception:
-                                pass
-                            # Issue #1487 改动C：认领侧不再凭单次可达性快照判死——池内全
-                            # 不可达时保持 queued，交由 _check_stale_queued_tasks 限时窗口裁决
-                            # （Issue #3635：判死前还会先核查同会话串行占槽）。
-                            _log_pool_skip_once(task_id, runtime_id, _allowed)
-                            _skip = True
-                    except Exception:
-                        pass
-                if not _skip:
-                    break
-
-                # 跳过当前，尝试下一个定向任务
-                _tried_str = ','.join(["'"+x+"'" for x in _tried_ids])
+                else:
+                    # 锁内复核候选行：枚举在锁外完成，期间行可能被其它 claim 领走、
+                    # 重指派 runtime 或清空池集合。重读状态与路由身份，任一变化即跳过。
+                    c.execute(
+                        "SELECT status, runtime_id, pool_agent_type, pool_engine_ids "
+                        "FROM agent_tasks WHERE id=?", (task_id,))
+                    _row = c.fetchone()
+                    if not _row or _row[0] != "queued":
+                        continue
+                    _task_rid = int(_row[1] or 0)
+                    if _task_rid != runtime_id:
+                        # 只接仍绑定本引擎的定向任务，或仍属可认领池的池任务。
+                        if _task_rid != 0 or not (_row[2] or ""):
+                            continue
+                        if (not _allow_broadcast
+                                and str(_row[3] or "").strip() in ("", "[]")):
+                            continue
+                    _pe_row = (_row[3],)
+                    _skip = False
+                    # Issue #1208 ③：selector 守卫（同 claim_by_tag，FIFO 跳过不阻塞）
+                    if _selector_guard_blocks(c, task_id, runtime_id):
+                        _skip = True
+                    # Issue #4374 ⑦：磁盘容量守卫（FIFO 跳过该任务、继续尝试下一个）
+                    if not _skip and _disk_guard_blocks(c, task_id, runtime_id):
+                        _skip = True
+                    if not _skip and _pe_row and _pe_row[0]:
+                        import json as _json
+                        try:
+                            _allowed = _json.loads(_pe_row[0])
+                            if _allowed and runtime_id not in _allowed:
+                                # Issue #1011 UC-C1：uid 池轨等价守卫（uid 在 pool_engine_uids
+                                # 名单内 → 放行；ids 镜像缺失/不同步时不误杀 uid 池任务）
+                                if _pool_filter_allows_uid(c, task_id, runtime_id):
+                                    _allowed = None
+                            if _allowed and runtime_id not in _allowed:
+                                _log_pool_skip_once(task_id, runtime_id, _allowed)
+                                _skip = True
+                        except Exception:
+                            pass
+                    if _skip:
+                        continue
+                    # 同 claim_by_tag：锁外活跃会话快照之后，另一 claimer 可能已认领
+                    # 同一 session 的兄弟行。锁内复核串行槽，异常/被占一律跳过（fail-closed）。
+                    _holder = _session_serial_holder(c, task_id)
+                    if _holder is None or _holder:
+                        log.debug(f"claim: task {task_id} blocked by same-session "
+                                  f"holder {_holder}, skip")
+                        continue
+                # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
+                _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
+                # Issue #5400：非绑定认领的原子 UPDATE 复核停放期（枚举后 requeue_task
+                # 仍可能把该行写入停放期）；bound 是许可链对号入座，不过停放过滤。
+                _park_sql = "" if _is_bound else _pk_sql
+                _park_param = () if _is_bound else tuple(_pk_param)
                 c.execute(
-                    f"SELECT id FROM agent_tasks "
-                    f"WHERE runtime_id=? AND status='queued' "
-                    f"AND id NOT IN ({_tried_str}) "
-                    f"AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql} "
-                    f"ORDER BY created_at ASC LIMIT 1",
-                    (runtime_id, *_pk_param)
-                )
-                row = c.fetchone()
-                if not row:
-                    # 定向任务都试过了，尝试池任务（非插件模式）
-                    _is_plugin = False
+                    "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
+                    + _qbc_sql + " WHERE id=? AND status='queued'" + _park_sql,
+                    (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param
+                    + (task_id,) + _park_param)
+                claimed = c.rowcount > 0
+                if claimed:
+                    # Issue #6445：新执行代次认领 → 清除本进程内的 tool 进度登记。执行计数
+                    # 登记在 worker 进程，跨进程/重派的不继承由 checkpoint 的 attempt
+                    # 代次比对承担，不依赖本处清理。
                     try:
-                        from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
-                        _is_plugin = is_plugin_mode()
-                    except Exception:
-                        pass
-                    if not _is_plugin and not deterministic_only and _pool_where_claim:
-                        c.execute(
-                            f"SELECT id FROM agent_tasks "
-                            f"WHERE {_pool_where_claim} AND status='queued' "
-                            f"AND id NOT IN ({_tried_str}) "
-                            f"AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql} "
-                            f"ORDER BY created_at ASC LIMIT 1",
-                            (*_pk_param,)
-                        )
-                        row = c.fetchone()
-                    if not row:
-                        _rt_db.commit()
-                        return None
-                task_id = row[0]
-                _tried_ids.append(task_id)
-                if len(_tried_ids) >= _max_tries:
-                    _rt_db.commit()
-                    return None
-            # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
-            _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
-            c.execute(
-                "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
-                + _qbc_sql + " WHERE id=? AND status='queued'",
-                (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param + (task_id,))
-            claimed = c.rowcount > 0
-            if claimed:
-                # Issue #6445：新执行代次认领 → 清除本进程内的 tool 进度登记。执行计数
-                # 登记在 worker 进程，跨进程/重派的不继承由 checkpoint 的 attempt
-                # 代次比对承担，不依赖本处清理。
-                try:
-                    from src.domains.runtime.engine.checkpoint import clear_tool_progress
-                    clear_tool_progress(task_id)
-                except Exception as _cte:
-                    log.debug(f"claim: clear tool progress skipped for {task_id}: {_cte}")
-                # Issue #3928：半开试探占位（冷却结束后的首次认领）
-                try:
-                    from src.domains.runtime.engine import backend_health as _bh_half2
-                    _bh_half2.note_claim_started(c, runtime_id)
-                except Exception as _bhe:
-                    log.debug(f"claim: half-open mark failed for {runtime_id}: {_bhe}")
-                # 方案 D：展示快照重算（真实 active）；决策点已改读 _real_active_count，本段旧对账/递增不再承担正确性。
-                refresh_busy_snapshot(runtime_id, cursor=c)
-                # 方案 E：真正被引擎认领才把事件置 running（入队时是 pending）
-                try:
-                    c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
-                    _evt_seq = c.fetchone()
-                except Exception as _ee:
-                    log.warning(f"claim: sync event running failed for task {task_id}: {_ee}")
+                        from src.domains.runtime.engine.checkpoint import clear_tool_progress
+                        clear_tool_progress(task_id)
+                    except Exception as _cte:
+                        log.debug(f"claim: clear tool progress skipped for {task_id}: {_cte}")
+                    # Issue #3928：半开试探占位（冷却结束后的首次认领）
+                    try:
+                        from src.domains.runtime.engine import backend_health as _bh_half2
+                        _bh_half2.note_claim_started(c, runtime_id)
+                    except Exception as _bhe:
+                        log.debug(f"claim: half-open mark failed for {runtime_id}: {_bhe}")
+                    # 方案 D：展示快照重算（真实 active）；决策点已改读 _real_active_count，本段旧对账/递增不再承担正确性。
+                    refresh_busy_snapshot(runtime_id, cursor=c)
+                    # 方案 E：真正被引擎认领才把事件置 running（入队时是 pending）
+                    try:
+                        c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
+                        _evt_seq = c.fetchone()
+                    except Exception as _ee:
+                        log.warning(f"claim: sync event running failed for task {task_id}: {_ee}")
+                    break
             _rt_db.commit()
         except Exception as e:
             log.warning(f"claim failed: {e}")
@@ -5054,8 +5220,13 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     _bs = (backend_status or "").strip().lower()
     # Issue #5126：probe 硬失败判据以 health.PROBE_FAILURE_STATUSES 为唯一真源，
     # 与派发/健康分侧共用，避免 worker 上报的 ``fail`` 在某一侧漏判。
-    from src.domains.runtime.engine.health import PROBE_FAILURE_STATUSES as _probe_fail
-    if _ps in _probe_fail or _ps in ("degraded", "unavailable"):
+    from src.domains.runtime.engine.health import (
+        PROBE_FAILURE_STATUSES as _probe_fail,
+        is_concurrent_occupied as _is_concurrent,
+    )
+    # Issue #7470：并发占用不是跑不了活——放行 probe 硬失败分支，因其既不改 healthy
+    # 也不开熔断，认领后由真实任务成败给出证据。
+    if not _is_concurrent(_ps) and (_ps in _probe_fail or _ps in ("degraded", "unavailable")):
         # Issue #4219：本机直连行（credential_id=0）的 `degraded` = 软探活失败未达
         # 连续阈值（ACP 握手/模型超时/预算超时），语义是「可认领但降权」，与远端
         # worker 上报的 failed 分开——单次瞬时抖动不得封锁认领一整轮（现场实证：
@@ -5517,46 +5688,12 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     _active = cursor.fetchall() or []
     active_issue = {str(r[0]) for r in _active if r[0]}
     active_agent = {str(r[1] or "") for r in _active}
-    out: list = []
-    _offset = 0
-    _scanned = 0
-    _truncated = False
     # 分页扫：队首可能整段被串行槽挡住（实测阻塞占比 50%~74%），只扫第一页会让排在
     # 页外的合格任务这一轮根本看不到（SQL 反连接写法是「先过滤、不占名额」）。
-    for _page in range(_CLAIM_CANDIDATE_SCAN_PAGES):
-        cursor.execute(
-            f"SELECT t.id, t.issue_session_id, t.agent_session_id FROM agent_tasks t "
-            f"WHERE {where} ORDER BY t.created_at ASC, t.id ASC "
-            f"LIMIT {_CLAIM_CANDIDATE_SCAN_LIMIT} OFFSET {_offset}",
-            _where_params)
-        queued = cursor.fetchall() or []
-        if not queued:
-            break
-        _scanned += len(queued)
-        for _id, _isid, _asid in queued:
-            _isid = str(_isid or "")
-            if _isid:
-                if _isid in active_issue:
-                    continue
-            elif str(_asid or "") in active_agent:
-                continue
-            out.append(_id)
-            if len(out) >= limit:
-                return out
-        if len(queued) < _CLAIM_CANDIDATE_SCAN_LIMIT:
-            break
-        _offset += _CLAIM_CANDIDATE_SCAN_LIMIT
-        if _page == _CLAIM_CANDIDATE_SCAN_PAGES - 1:
-            _truncated = True
-    if _truncated and len(out) < limit:
-        # 队列深于扫描窗口：本轮只看到前 N 页（审查 M-01）。留日志便于按需调页数，
-        # 不做无限翻页——那会重新把「一次 claim 扫全表」的老毛病带回来。
-        log.warning(
-            f"claim_by_tag: scan truncated scanned={_scanned} picked={len(out)} "
-            f"limit={limit} page={_CLAIM_CANDIDATE_SCAN_LIMIT} "
-            f"pages={_CLAIM_CANDIDATE_SCAN_PAGES}"
-            f" — 队列深于扫描窗口，可调 GRAPE_CLAIM_SCAN_PAGES/GRAPE_CLAIM_SCAN_PAGE")
-    return out
+    return _paged_active_candidates(
+        cursor, "SELECT t.id, t.issue_session_id, t.agent_session_id FROM agent_tasks t",
+        where, _where_params, "t.created_at ASC, t.id ASC",
+        active_issue, active_agent, limit, "claim_by_tag")
 
 
 def _prefetch_placeholder_stages(candidate_ids, allow_queue: bool) -> None:

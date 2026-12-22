@@ -11403,7 +11403,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -23851,6 +23851,79 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/issues/{owner}/{repo}/scene-options": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Repo scene filter options (full, deduped)",
+        "description": "Full, deduplicated scene options for the issue-list scene filter (Issue #6843). The value domain is aggregated from the repo's scene copies across its repo-key candidates (cross-provider aliases), deduplicated by scene id, and never paginated or truncated — deriving options from a paged issue window would hide every scene whose issues fall outside the current page. Optional `q` filters by display name / name / description (case-insensitive substring). Returns {scene_options:[{id,name,scene_name}], total}.",
+        "operationId": "issues_scene_options",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/issues/{owner}/{repo}/{number}": {
       "get": {
         "tags": [
@@ -24248,6 +24321,68 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/runtime/admin/machine-health/{runtime_id}/recalc": {
+      "post": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Recalculate runtime health score",
+        "description": "Issue #7470 explicit recovery entry: force-recomputes the runtime health score from current heartbeat/probe state so a stuck zero-score engine recovers once its heartbeat is back; degraded (transient probe failure / concurrent occupancy) keeps the previous score. Read-only against task history, does not write the health-reset pardon point.",
+        "operationId": "runtime_machine_health_recalc",
+        "parameters": [
+          {
+            "name": "runtime_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -39322,6 +39457,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           }
         },
         "type": "object",
@@ -39632,6 +39833,72 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           },
           "engine_uids": {
             "items": {
@@ -44234,6 +44501,7 @@
       "/api/issues/{issue_id}/workspace/reset",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
+      "/api/issues/{owner}/{repo}/scene-options",
       "/api/obs/plugin-calls",
       "/api/obs/plugin-calls/summary",
       "/api/obs/plugin-coverage",
@@ -44252,6 +44520,7 @@
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
@@ -44455,7 +44724,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 465,
+  "x-endpoint-count": 469,
   "x-groups": [
     "a2a",
     "agents",
@@ -44496,8 +44765,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "afee09cd3b",
-  "x-generated-at": "2026-12-21T07:00:00+00:00",
-  "change_reason": "Issue #6734 add worker max-concurrent credential endpoint; Issue #6859 document PUT review anchor auth (qa/sre, 403); Issue #6905 restrict reactivate to worker session and unify 409 reason mapping",
-  "updated_at": "2026-12-21T07:00:00+00:00"
+  "x-source-commit": "75f201b039",
+  "x-generated-at": "2026-12-21T12:05:39.574899+00:00",
+  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev",
+  "updated_at": "2026-12-21T12:06:12.616514+00:00"
 }

@@ -767,7 +767,8 @@ def cmdline_has_task_marker(cmdline: str) -> bool:
 
 
 def escaped_process_pids(pid: int, *, workspace: str | None = None,
-                         snapshot: dict | None = None) -> list:
+                         snapshot: dict | None = None,
+                         rescan_workspace: bool = True) -> list:
     """必须逐个发信号的进程：killpg 覆盖不到的那部分。
 
     子孙自行 setsid 就脱离目标进程组，SIGTERM 到不了；父链已断（父进程先退出、被
@@ -777,6 +778,10 @@ def escaped_process_pids(pid: int, *, workspace: str | None = None,
 
     目标是进程组组长时 killpg 覆盖整组，只需要组外的；不是组长时 killpg 会打到同组的
     无关进程（宿主自身也可能在这个组里），信号只能逐个发，子孙全部算进来。
+
+    ``rescan_workspace=False`` 只保留快照里的子孙，不做 cwd 反查：调用方持有的是回收前
+    的旧 pid 快照，回收把行置回 queued 后同一 cwd 已可能起新引擎，按 cwd 反查会把新进程
+    并入终止名单。``workspace=None`` 不再等于关闭反查——缺省取目标进程 cwd。
     """
     if _IS_WINDOWS or not pid or pid <= 0:
         return []
@@ -798,7 +803,7 @@ def escaped_process_pids(pid: int, *, workspace: str | None = None,
     if group_leader:
         escaped = {p for p in escaped if snap.get(p, {}).get("pgid") != own_pgid}
     root = workspace or own.get("cwd") or ""
-    if root:
+    if rescan_workspace and root:
         mine = ancestor_pids(os.getpid())
         for cand, info in snap.items():
             if cand in escaped or cand == pid or cand in mine:
@@ -852,7 +857,8 @@ def _signal_targets(targets, sig: int, *, group_leader: bool = False, pgid: int 
 def terminate_process_tree(pid: int, force: bool = False, *,
                            grace_seconds: float | None = None,
                            workspace: str | None = None,
-                           snapshot: dict | None = None) -> dict:
+                           snapshot: dict | None = None,
+                           rescan_workspace: bool = True) -> dict:
     """两级终止 pid 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
 
     目标是进程组组长时 SIGTERM 发给整组，外加 cwd 反查出的组外逃逸进程；不是组长时信号
@@ -863,19 +869,54 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     killed 只含信号确实送达的 pid；发送失败进 failed——回收计数以「已发信号」为准会高估。
     ``snapshot``（pid→info 索引）允许调用方复用本轮已有快照（单轮多候选不再
     逐候选全量扫 /proc）；缺省时现场自取。快照偏旧只影响逃逸反查的完备性，
-    每轮巡检单次快照是既定口径。"""
+    每轮巡检单次快照是既定口径。``rescan_workspace=False`` 只终止 pid 与快照子孙，
+    不做 cwd 反查——持有旧 pid 快照的调用方不得按 cwd 把同目录新进程并入名单。"""
     facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     if not pid or pid <= 0:
         return facts
     if _IS_WINDOWS:
         import subprocess as _sp
-        flags = ["/T", "/F"] if force else ["/T"]
-        try:
-            rc = _sp.run(["taskkill"] + flags + ["/PID", str(pid)],
-                         capture_output=True, timeout=10).returncode
-        except Exception:
+        import time as _time
+
+        def _taskkill(target: int, hard: bool) -> bool:
+            flags = ["/T", "/F"] if hard else ["/T"]
+            try:
+                return _sp.run(["taskkill"] + flags + ["/PID", str(target)],
+                               capture_output=True, timeout=10).returncode == 0
+            except Exception:
+                return False
+
+        def _alive(target: int) -> bool:
+            try:
+                out = _sp.run(["tasklist", "/FI", f"PID eq {target}", "/FO", "CSV", "/NH"],
+                              capture_output=True, text=True, timeout=10).stdout or ""
+            except Exception:
+                # 无法确认时按存活处理，让升级路径兜底，避免静默放过不响应关闭的进程。
+                return True
+            return f'"{target}"' in out
+
+        # Windows 同样遵守两级节奏：先 /T 发关闭，宽限到点仍在的再 /F 强杀；force
+        # 直接强杀。不响应关闭消息的引擎留到宽限结束由 /F 收敛；只发 /T 会让回收行
+        # 已置 queued 后旧引擎仍存活，新旧实例同 cwd 并跑。
+        if force:
+            if _taskkill(pid, True):
+                facts["killed"] = [pid]
+            else:
+                facts["failed"] = [pid]
             return facts
-        if rc == 0:
+        if not _taskkill(pid, False):
+            facts["failed"] = [pid]
+            return facts
+        facts["killed"] = [pid]
+        if grace_seconds is None or grace_seconds <= 0:
+            return facts
+        deadline = _time.monotonic() + float(grace_seconds)
+        while _alive(pid) and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        if not _alive(pid):
+            return facts
+        facts["escalated"] = True
+        if _taskkill(pid, True):
             facts["killed"] = [pid]
         else:
             facts["failed"] = [pid]
@@ -886,7 +927,8 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     snap = snapshot or {info["pid"]: info for info in _proc_snapshot()}
     pgid = (snap.get(pid) or {}).get("pgid")
     group_leader = bool(pgid) and pgid == pid
-    facts["escaped"] = escaped_process_pids(pid, workspace=workspace, snapshot=snap)
+    facts["escaped"] = escaped_process_pids(
+        pid, workspace=workspace, snapshot=snap, rescan_workspace=rescan_workspace)
     # killpg 送达的对象可能不在 [pid]+escaped 名单: 对全组登记 starttime,
     # 但不扩大信号名单——escalate 侧只对「登记过且仍同 start」的 survivor 升级。
     _targets = [pid] + facts["escaped"]
@@ -935,7 +977,20 @@ def kill_process_tree(pid: int, force: bool = False, *,
                                        workspace=workspace)["killed"])
 
 
-def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
+class ProcessProbeError(RuntimeError):
+    """进程探测本身失败（pgrep/wmic 超时或异常），区别于「探测成功但无匹配」。"""
+
+
+def probe_process_by_cwd(backend: str, cwd: str) -> list[int]:
+    """按 cwd 探测 backend 引擎 pid；探测失败抛 ``ProcessProbeError``。
+
+    与 ``find_process_by_cwd`` 的区别只在失败口径：空列表仅表示「确实没有匹配
+    进程」，pgrep/wmic 超时或异常必须抛出，让调用方无法把「没探测到」错当成
+    「没有旧进程」进而回收任务（否则新旧引擎可能在同一 cwd 并跑）。
+
+    平台差异：POSIX 按 ``pgrep -f`` + ``/proc/<pid>/cwd`` 双重过滤；Windows 只有
+    ``wmic`` 命令行匹配，无 cwd 过滤（既有口径），调用方在 Windows 不做 cwd 复核。
+    """
     if backend == "atomcode":
         from src.domains.runtime.agents.executor import active_task_processes
         return [proc.pid for proc in active_task_processes(backend, cwd)]
@@ -955,12 +1010,19 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                      "get", "ProcessId"],
                     capture_output=True, text=True, timeout=5
                 )
-                for line in (out.stdout or "").strip().split("\n"):
-                    line = line.strip()
-                    if line.isdigit():
-                        pids.append(int(line))
-            except Exception:
-                pass
+            except Exception as e:
+                raise ProcessProbeError(
+                    f"wmic probe failed backend={backend} pattern={pattern}: {e}") from e
+            # wmic 无实例通常 rc=0 且输出 "No Instance(s) Available."；非零只吞这种
+            # 「确实无匹配」，其它非零视为探测失败。
+            _out = out.stdout or ""
+            if out.returncode != 0 and "No Instance" not in _out:
+                raise ProcessProbeError(
+                    f"wmic probe rc={out.returncode} backend={backend} pattern={pattern}")
+            for line in _out.strip().split("\n"):
+                line = line.strip()
+                if line.isdigit():
+                    pids.append(int(line))
         return pids
     import subprocess as _sp
     patterns = {
@@ -981,18 +1043,60 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                 ["pgrep", "-u", user, "-f", pattern],
                 capture_output=True, text=True, timeout=5
             )
-            for pid_str in out.stdout.strip().split():
-                if not pid_str:
-                    continue
-                try:
-                    pid = int(pid_str)
-                    if dir_within(proc_cwd(pid) or "", cwd):
-                        pids.append(pid)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        except Exception as e:
+            raise ProcessProbeError(
+                f"pgrep probe failed backend={backend} pattern={pattern}: {e}") from e
+        # pgrep 无匹配 rc=1；其它非零（如 rc=2/3）是探测错误，不能当成无进程。
+        if out.returncode not in (0, 1):
+            raise ProcessProbeError(
+                f"pgrep probe rc={out.returncode} backend={backend} pattern={pattern}")
+        for pid_str in out.stdout.strip().split():
+            if not pid_str:
+                continue
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                continue
+            cwd_path = proc_cwd(pid)
+            if cwd_path is None:
+                # cwd 读不到必须区分两种形态：进程已退出（或僵尸）则本就不是候选；
+                # 仍存活则归属无法确认——同「探测失败」口径，本轮不得当作无匹配而回收，
+                # 否则旧引擎仍在跑时会与别的 claimer 新起的引擎同 cwd 并跑。
+                tail = _proc_stat_tail(pid)
+                if tail and tail[_STATE_FIELD] not in ("Z", "X"):
+                    raise ProcessProbeError(
+                        f"pgrep probe: cwd unreadable for live pid={pid} "
+                        f"backend={backend} cwd={cwd}")
+                continue
+            if dir_within(cwd_path, cwd):
+                pids.append(pid)
     return pids
+
+
+def probe_process_snapshots_by_cwd(backend: str, cwd: str) -> list[tuple[int, int | None]]:
+    """像 ``probe_process_by_cwd`` 一样探测，但随每个 pid 附上探测时的 start-ticks。
+
+    start-ticks 是 pid 复用护栏：回收流程先快照旧引擎、锁内确认回收、锁外才终止，其间
+    旧进程可能已退出、同一 pid 被同 cwd 新引擎复用。终止侧在发初始终止信号前比对该
+    start-ticks，不一致即跳过，避免把复用进程当旧引擎误杀。Windows 无 ``/proc``，
+    start 恒为 None，调用方据此不做该护栏。
+
+    探测失败仍抛 ``ProcessProbeError``，语义同 ``probe_process_by_cwd``。
+    """
+    return [(pid, _proc_start_ticks(pid))
+            for pid in probe_process_by_cwd(backend, cwd)]
+
+
+def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
+    """探测失败静默降级的兼容包装：失败按空列表返回。
+
+    需要区分「无匹配」与「探测失败」的调用方用 ``probe_process_by_cwd``。
+    """
+    try:
+        return probe_process_by_cwd(backend, cwd)
+    except ProcessProbeError as e:
+        _log.warning(f"find_process_by_cwd degraded to []: {e}")
+        return []
 
 
 def sandbox_supported() -> bool:
