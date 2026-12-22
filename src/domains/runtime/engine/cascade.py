@@ -482,14 +482,9 @@ def record_compensation(*, agent_type: str, scene_id: str, triggered_by: str,
     return None
 
 
-# ===== Issue #4522：详写终态提交中标记 =====
-# 完成路径必须事件终态先行：update_event_complete 携带真实 agent_logs/结构化产出
-# 落终态后，update_task_status 事务内的级联收敛才会把已终态事件当 no-op。若任务
-# 终态先落，级联会把仍活跃的事件提前收敛成「回报丢失补偿」（report_missing=1），
-# 随后详写被「已终态 → skip overwrite」挡掉，真实 payload 整体丢弃。
-# 标记让级联在详写提交期间让位：详写立即落事件终态，真实丢报路径
-# （sweeper/timeout/converge）无标记、不受影响。
-# 标记是进程级状态——级联与详写同进程才有意义（本机 direct 执行即如此）。
+# Issue #4522：同一 task 的详写事件终态提交中标记（进程内）。持有期间级联与
+# 原子收敛门让位，避免任务终态先落时把仍活跃事件提前收敛成回报丢失补偿；详写
+# 未确认落库时调用方撤销标记，由任务终态级联兜底。级联与详写须同进程才有意义。
 _detailed_terminal_lock = threading.Lock()
 #: task_id -> 登记计数（嵌套登记时减到 0 才清除）
 _detailed_terminal_tasks: Dict[str, int] = {}

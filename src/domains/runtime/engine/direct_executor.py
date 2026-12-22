@@ -117,37 +117,86 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         post_fallback_for_exception(
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
+        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
+        from src.api.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.api.event_store import update_event_complete
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_msg)
+            except Exception as _fe:
+                log.warning(f"Exec agent: baseline block event terminal write failed #{seq}: {_fe}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: baseline block event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
             else:
                 _update_direct_task(seq, "failed", exit_code=1, result_text=_msg)
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=_msg)
         except Exception as _fe:
             log.warning(f"Exec agent: report workspace baseline block failed: {_fe}")
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     except Exception as e:
         import traceback
         _tb = traceback.format_exc()
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
+        _crash_result = f"执行崩溃：{e}"
+        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
+        from src.api.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        from src.domains.runtime.agents.failure_info import failure_info_from_exception
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.api.event_store import update_event_complete
-            from src.domains.runtime.agents.failure_info import failure_info_from_exception
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_crash_result,
+                                     failure_info=failure_info_from_exception(e, _tb))
+            except Exception as _ee:
+                log.warning(f"Exec agent: crash event terminal write failed #{seq}: {_ee}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: crash event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
-                update_task_status(task_id, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+                update_task_status(task_id, "failed", exit_code=1, result_text=_crash_result)
             else:
-                _update_direct_task(seq, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=f"执行崩溃：{e}",
-                                 failure_info=failure_info_from_exception(e, _tb))
+                _update_direct_task(seq, "failed", exit_code=1, result_text=_crash_result)
         except Exception:
             pass
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     finally:
         # 清理 Future 记录
         with _DIRECT_FUTURES_LOCK:
@@ -1898,28 +1947,29 @@ if (_delivery_ctx or _pr_num) else "",
     # 事件已终态时级联按既有语义 no-op，正常本地完成零补偿标记。
     from src.domains.runtime.engine.cascade import (
         detailed_terminal_begin, detailed_terminal_end)
+    from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
     _dt_marked = detailed_terminal_begin(task_id) if task_id else False
     try:
-        _event_terminal_written = False
-        try:
-            _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
-        except Exception as _ce:
-            log.warning(f"Exec agent: event config write failed for seq={seq}: {_ce}")
+        _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
         try:
             _terminal_side_write(update_event_complete, seq, _event_status, exit_code=exit_code,
                                  duration=duration, agent_logs=agent_logs,
                                  completed_at=completed_at, result=result_text,
                                  task_id=task_id or "", failure_info=_failure_info_arg)
-            # update_event_complete 内部吞异常（只记 WARNING），是否真落库须回读确认；
-            # 未落库时撤短路标记，让下方任务终态的级联兜底收敛事件（真实丢报口径）。
+        except Exception as _ee:
+            log.error(f"Exec agent: event terminal write failed for seq={seq}: {_ee}")
+        # update_event_complete 内部吞异常（只记 WARNING），是否真落库须回读确认；
+        # 未落库时撤短路标记，由任务终态的级联兜底收敛事件（真实丢报口径）。
+        _event_terminal_written = False
+        try:
             from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
             with _ev_lock:
                 _ev_row = _ev_db.cursor().execute(
                     "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
             _event_terminal_written = bool(
-                _ev_row and _ev_row[0] in ("completed", "failed", "cancelled"))
-        except Exception as _ee:
-            log.error(f"Exec agent: event terminal write failed for seq={seq}: {_ee}")
+                _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+        except Exception as _re:
+            log.warning(f"Exec agent: event terminal readback failed for seq={seq}: {_re}")
         if not _event_terminal_written and _dt_marked:
             detailed_terminal_end(task_id)
             _dt_marked = False

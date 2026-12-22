@@ -7440,11 +7440,7 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     if not ignore_backoff and _cascade_in_backoff(event_seq):
         log.debug(f"_cascade_event_terminal: event {event_seq} in failure backoff window, skip")
         return CASCADE_SKIPPED
-    # Issue #4522：同一 task 的详写终态正在本进程提交中 → 让位，不写补偿。
-    # 「任务终态先、事件详写后」的调用顺序会让级联把仍活跃的事件提前收敛成
-    # report_missing=1 + 补偿结论，随后详写被「已终态 → skip overwrite」丢弃。
-    # 该 task 的事件终态马上由详写路径携带真实 payload 落库；详写失败时调用方
-    # 先撤标记再写任务终态，级联兜底不受影响。
+    # Issue #4522：同 task 的详写终态提交中 → 级联让位，不写回报丢失补偿。
     if task_id and _cascade.is_detailed_terminal_in_progress(task_id):
         log.info(f"_cascade_event_terminal: skip cascade for event {event_seq} "
                  f"(task {task_id} detailed terminal write in progress, Issue #4522)")
