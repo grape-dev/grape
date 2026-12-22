@@ -74,7 +74,16 @@
     "scope_org": "组织",
     "scope_unknown": "未知作用域",
     "cap_count": "{n} 项能力",
-    "no_capabilities": "暂无能力明细"
+    "no_capabilities": "暂无能力明细",
+    "search_bindings": "搜索主体 / 权限包 / 能力名或能力码",
+    "page_size": "每页条数",
+    "page_size_option": "每页 {n} 条",
+    "total_count": "共 {n} 条",
+    "page_info": "第 {page} / {pages} 页",
+    "prev_page": "上一页",
+    "next_page": "下一页",
+    "no_match": "没有匹配的绑定"
+
   },
   "nav": {
     "config_center": "平台接入",

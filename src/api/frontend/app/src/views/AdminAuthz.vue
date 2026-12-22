@@ -125,10 +125,17 @@
 
     <template v-else-if="tab === 'bindings'">
       <div class="az-panel">
+        <div class="az-toolbar az-bind-toolbar">
+          <input v-model="bindingQuery" class="az-input az-bind-search" type="search" :placeholder="t('authz.search_bindings')" :aria-label="t('authz.search_bindings')" />
+          <select v-model.number="bindingPageSize" class="az-input az-bind-size" :aria-label="t('authz.page_size')">
+            <option v-for="n in bindingPageSizes" :key="n" :value="n">{{ t('authz.page_size_option', { n: n }) }}</option>
+          </select>
+          <span class="az-count" aria-live="polite">{{ t('authz.total_count', { n: filteredBindings.length }) }}</span>
+        </div>
         <table class="az-tbl">
           <thead><tr><th>{{ t('authz.col_subject') }}</th><th>{{ t('authz.col_bundle') }}</th><th>{{ t('authz.col_status') }}</th><th>{{ t('authz.col_until') }}</th></tr></thead>
           <tbody>
-            <tr v-for="b in items" :key="b.id">
+            <tr v-for="b in pagedBindings" :key="b.id">
               <td>
                 <div>{{ subjectText(b) }}</div>
                 <small class="az-sub">{{ b.subject_kind || 'subject' }} · {{ b.subject_ref }}</small>
@@ -144,9 +151,14 @@
               <td><span :class="['az-status', b.status]">{{ b.status }}</span></td>
               <td>{{ b.valid_until || '-' }}</td>
             </tr>
-            <tr v-if="!items.length"><td colspan="4" class="az-empty">{{ t('authz.empty') }}</td></tr>
+            <tr v-if="!pagedBindings.length"><td colspan="4" class="az-empty">{{ bindingQuery ? t('authz.no_match') : t('authz.empty') }}</td></tr>
           </tbody>
         </table>
+        <div v-if="filteredBindings.length" class="az-pager">
+          <button class="az-refresh" :disabled="bindingPage <= 1" @click="bindingPage = bindingPage - 1">{{ t('authz.prev_page') }}</button>
+          <span class="az-count">{{ t('authz.page_info', { page: bindingPage, pages: bindingPageCount }) }}</span>
+          <button class="az-refresh" :disabled="bindingPage >= bindingPageCount" @click="bindingPage = bindingPage + 1">{{ t('authz.next_page') }}</button>
+        </div>
       </div>
     </template>
 
@@ -210,7 +222,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 const props = defineProps({ api: { type: Function, required: true }, t: { type: Function, required: true } })
 const t = props.t
@@ -238,6 +250,34 @@ const filteredCaps = computed(() => {
   return items.value.filter((c) => String(c.code || '').toLowerCase().includes(s)
     || String(c.resource || '').toLowerCase().includes(s))
 })
+const bindingQuery = ref('')
+const bindingPage = ref(1)
+const bindingPageSize = ref(20)
+const bindingPageSizes = [10, 20, 50]
+function bindingHaystack(b) {
+  const caps = (b.capabilities || []).flatMap((c) => [c.code || '', c.name_zh || '', c.category || ''])
+  return [
+    subjectText(b), b.subject_ref || '', b.subject_name || '', b.subject_label || '', b.subject_kind || '',
+    b.bundle_code || '', b.status || '', b.scope_ref || '', b.scope_org || '', b.scope_repo || '',
+    ...caps,
+  ].join(' ').toLowerCase()
+}
+const filteredBindings = computed(() => {
+  const terms = String(bindingQuery.value || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return items.value
+  return items.value.filter((b) => {
+    const hay = bindingHaystack(b)
+    return terms.every((term) => hay.includes(term))
+  })
+})
+const bindingPageCount = computed(() => Math.max(1, Math.ceil(filteredBindings.value.length / bindingPageSize.value)))
+const pagedBindings = computed(() => {
+  const start = (bindingPage.value - 1) * bindingPageSize.value
+  return filteredBindings.value.slice(start, start + bindingPageSize.value)
+})
+watch(bindingQuery, () => { bindingPage.value = 1 })
+watch(bindingPageSize, () => { bindingPage.value = 1 })
+watch(bindingPageCount, (n) => { if (bindingPage.value > n) bindingPage.value = n })
 const modeLabel = computed(() => {
   const m = String(data.value.mode || '').toLowerCase()
   if (m === 'enforce') return props.t('authz.mode_enforce')
@@ -323,6 +363,10 @@ onMounted(load)
 .az-cap { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--glass-border); background: var(--c-bg-elevated); color: var(--c-text-2); font-size: 10px; line-height: 1.7; white-space: nowrap; }
 .az-cap-count { margin-top: 5px; color: var(--c-text-2); font-size: 10px; }
 .az-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+.az-bind-toolbar { flex-wrap: wrap; }
+.az-bind-search { flex: 1 1 300px; width: auto; max-width: 500px; }
+.az-bind-size { width: auto; min-width: 112px; }
+.az-pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 12px; }
 .az-input { width: 100%; min-height: 32px; padding: 6px 9px; border: 1px solid var(--glass-border); border-radius: 7px; background: var(--c-bg-elevated); color: var(--c-text); font-size: 12px; box-sizing: border-box; }
 .az-count { color: var(--c-text-2); font-size: 11px; white-space: nowrap; }
 .az-status { font-size: 11px; color: var(--c-text-2); }

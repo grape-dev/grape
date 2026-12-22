@@ -74,7 +74,16 @@
     "scope_org": "Organization",
     "scope_unknown": "Unknown scope",
     "cap_count": "{n} capabilities",
-    "no_capabilities": "No capability details"
+    "no_capabilities": "No capability details",
+    "search_bindings": "Search subject, bundle, capability name or code",
+    "page_size": "Page size",
+    "page_size_option": "{n} per page",
+    "total_count": "{n} total",
+    "page_info": "Page {page} / {pages}",
+    "prev_page": "Previous",
+    "next_page": "Next",
+    "no_match": "No matching bindings"
+
   },
   "nav": {
     "config_center": "Platform Access",
