@@ -15,6 +15,9 @@ from src.kernel.config import log
 # Issue #2695（#2695 移植）：部署门常量复用 kernel.cli_version 单一事实源
 #（worker_package/安装脚本/启动核对三方共用同一对象，禁止各自硬编码）。
 from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION  # noqa: F401  re-export for packager/tests
+# pre-push 分支守卫依赖清单单源（branch_guard 同源 re-export）；构建期覆盖校验与
+# import 冒烟取同一常量，避免打包清单与守卫自检漂移。
+from src.kernel.hook_deps import HOOK_DEP_MODULES
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 CACHE_DIR = os.path.join(ROOT, "data", "cache", "worker-package")
@@ -1520,6 +1523,9 @@ WORKER_REQUIRED_IMPORTS = (
     # 懒加载它，不在 agent 顶层 import 闭包里；漏列 = 钩子恒 cannot-verify，
     # 全量 push 被 fail-closed 阻断，故列入打包期 fail-fast。
     "src.api.contracts_wiring",
+    # pre-push 守卫运行期自检依赖（HOOK_DEP_MODULES 单源）：钩子在独立进程懒加载，
+    # 不在 agent 顶层 import 闭包内；漏列即 worker 端所有 push 被依赖缺失阻断。
+    *HOOK_DEP_MODULES,
 )
 
 
@@ -1543,6 +1549,56 @@ def assert_worker_import_coverage(manifest=None) -> None:
         raise RuntimeError(
             "worker_package: MANIFEST 未覆盖运行期必需模块：" + ", ".join(missing)
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+
+
+def _verify_hook_dep_closure(pkg_path: str) -> None:
+    """构建期 import 冒烟：打出的包里分支守卫依赖必须可导入，缺失即中止构建。
+
+    MANIFEST 覆盖校验只看清单文本；本函数把包内 ``src/`` 解到临时目录，用隔离
+    解释器（``-I``，不继承本进程 sys.path/PYTHONPATH/用户 site）逐项 import
+    ``HOOK_DEP_MODULES``。失败会把缺模块的坏包止于出厂前，避免 worker 端钩子
+    运行时报依赖缺失而阻断全部推送。
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="worker-pkg-verify-") as tmp:
+        try:
+            with tarfile.open(pkg_path, "r:gz") as tar:
+                members = [m for m in tar.getmembers()
+                           if m.name.startswith("grape-worker/src/")]
+                if not members:
+                    raise RuntimeError(
+                        "worker package closure check failed: package ships no src/ tree")
+                try:
+                    tar.extractall(tmp, members=members, filter="data")
+                except TypeError:  # Python <3.10.12 无 filter 参数（自产包，安全）
+                    tar.extractall(tmp, members=members)
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(
+                f"worker package closure check failed: cannot open/extract {pkg_path}: "
+                f"{e.__class__.__name__}: {e}") from e
+        code = (
+            "import importlib, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "for _m in sys.argv[2:]:\n"
+            "    importlib.import_module(_m)\n"
+        )
+        try:
+            r = subprocess.run(
+                [sys.executable, "-I", "-c", code, os.path.join(tmp, "grape-worker"),
+                 *HOOK_DEP_MODULES],
+                check=False, capture_output=True, text=True, timeout=180,
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"worker package closure check failed: verify interpreter error "
+                f"({e.__class__.__name__}: {e})") from e
+        if r.returncode != 0:
+            raise RuntimeError(
+                "worker package closure check failed: hook deps "
+                f"{HOOK_DEP_MODULES} not importable from built package "
+                f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()[-500:]}")
 
 
 def _cache_is_current() -> bool:
@@ -1775,6 +1831,10 @@ def build_package(*, validate_manifest: bool = True) -> str:
                     except Exception as e:
                         log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
             _write_sha256sums(tar, members)
+        # 构建期 import 冒烟：默认清单产物必须可导入分支守卫依赖，坏包不得出厂
+        # （异常由下方 except 清理 tmp 后上抛）。
+        if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
+            _verify_hook_dep_closure(tmp)
         # 包内 VERSION 戳在锁外读好（解压整包的读，属重活）：锁内只做文件比对。
         # 一并取 PKG 文件身份令牌，且取戳前后各取一次——取戳期间被并发替换则无法
         # 证明戳描述的是当前文件，置为未命中（交给锁内原子覆盖）。

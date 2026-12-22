@@ -170,12 +170,13 @@ HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
 # 回收后失效正是本 Issue 要根治的形态；仅匹配路径尾部三段，不误伤同名子目录。
 _ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
 # 钩子运行时自检依赖：缺失时阻断并输出可定位告警（避免 Agent 反复盲重试）。
-# Issue #2292（同 #2147）：lock 随 #2010 布局收敛到 ``src.kernel.lock``，部署树不再保证
-# 顶层 ``src/lock.py``（现存别名仅由 ``src/__init__.py`` 一跳解析）。自检必须直接校验
-# canonical 路径，否则真缺模块时自检恒通过、租约处才抛 ImportError。
-# Issue #3414：自检依赖保持 canonical 路径（旧 ``src.lock`` 别名依赖部署树
-# src/__init__.py 垫片保持最新，过期部署树会在 pre-push 钩子抛 ImportError）。
-HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
+# 清单单源在 ``src.kernel.hook_deps``（worker_package 构建期校验取同一常量；
+# kernel 不得 import domains）。残缺树缺该模块时回退本字面量，让自检仍能报告
+# 缺失项而非在模块加载阶段直接抛 ImportError。
+try:
+    from src.kernel.hook_deps import HOOK_DEP_MODULES
+except Exception:  # noqa: BLE001
+    HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
 # Issue #2292：fail-open 告警必须带可执行修复动作。此前只打印异常 repr，Agent 只能
 # 手工 ``--no-verify`` 绕行并丢失租约/漂移校验，且每回合重复踩同一个包缺陷。
 # 指引须声明 ``--no-verify`` 仅限故障期临时使用，避免被当成日常推送方式。
@@ -2674,9 +2675,11 @@ def _hook_main(argv: list | None = None) -> int:
     # config 链，自检的 import 开销只在确有分支要判定时才支付（Issue #2028 复审）。
     missing = _missing_hook_deps()
     if missing:
+        missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing)
         _fail_closed(
             "branch guard dependency missing: " + "; ".join(missing),
-            "分支守卫依赖缺失，推送已阻断",
+            f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
+            "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
             reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
             stage="dependency_check")
         return 1
