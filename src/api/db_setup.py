@@ -15690,7 +15690,7 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
-# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210001）=====
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210003）=====
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
 # 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
@@ -15703,14 +15703,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210001",
+            "migration": "202612210003",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210001",
+    version="202612210003",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -15736,7 +15736,7 @@ register_migration(
 from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
 
-# ===== Issue #6734：runtime_credentials worker 总并发上限列（202612210002）=====
+# ===== Issue #6734：runtime_credentials worker 总并发上限列（202612210004）=====
 # 引擎级 agent_runtimes.max_concurrent 之外，凭据（worker）维度补总并发上限：
 # 同 credential_id 下全部引擎 active 合计达上限即 worker_saturated 拒绝新认领。
 # 0/空=不限额，存量行为不变。新装库由 runtime/schema_ddl.runtime_credentials 带列，
@@ -15746,7 +15746,7 @@ from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
 register_migration(
-    version="202612210002",
+    version="202612210004",
     name="issue6734-runtime-credential-max-concurrent",
     kind="safe",
     domains=("runtime",),

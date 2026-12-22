@@ -2354,7 +2354,7 @@
    app.css 给 :root .tsk-btn 锁了 36px 胶囊，页头按钮取 32px 方角，同档 !important 才压得住；
    字段卡只靠描边分界，卡片阴影由通用卡样式带回，这里收掉。
    Agent 节点卡与流水线卡的 .isk-card 在各自容器内，不受下面的卡片规则影响。 */
-#pageContent .isk .isk-detailpage { max-width: 1200px; }
+#pageContent .isk .isk-detailpage { max-width: none; width: 100%; margin: 0; }
 #pageContent .isk .isk-dp-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
