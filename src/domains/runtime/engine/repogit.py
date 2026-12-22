@@ -1512,10 +1512,52 @@ def _active_workspace_sessions():
         return None
 
 
+def _active_task_workdirs(exclude_task_id: str = "") -> set:
+    """未终态任务的工作目录全集（真实路径）；探测失败 → 空集。
+
+    Issue #6875：会话集合按 (repo/agent/issue) 保护，看不见免会话任务与租约已被
+    清理改写的现场；任务行自己的 ``cwd`` 是第三条判据。失败只丢这条附加判据——
+    同一次扫描里会话探测同源失败时先一步 fail-closed。
+
+    ``exclude_task_id`` 非空 = 复用/重置面：排除当前任务自身并只认 dispatched/running
+    （口径见 ``cleanup._active_task_workdirs``）。扫描面不传，保留全量非终态任务。
+    """
+    try:
+        from src.domains.runtime.engine.cleanup import _active_task_workdirs as _probe
+        return _probe(exclude_task_id=exclude_task_id)
+    except Exception as e:
+        log.debug(f"workspace patrol active task cwd probe skipped: {e}")
+        return set()
+
+
+def _dir_under(path: str, roots) -> bool:
+    """``path`` 是否落在 ``roots`` 任一目录内（含自身）；按真实路径比较。
+
+    **单向包含**：判的是「``path`` 在某个 root 之内」，不判「某个 root 在 ``path``
+    之内」——调用方的 ``path`` 是待删除的 Issue 级 agent 目录，``roots`` 是在飞任务的
+    ``agent_tasks.cwd``。两者同名（cwd 就是该工位）取等号命中，cwd 是工位内的更深
+    子目录同样命中；cwd 更浅（工作区根、仓库共用父目录）不命中，否则一次命中会让
+    整个仓库的回收失效。
+
+    真实路径用于消掉 symlink 与 ``..`` 变形，避免同一工作区换个写法绕过保护。
+    """
+    if not roots:
+        return False
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        return True
+    for root in roots:
+        if real == root or real.startswith(root + os.sep):
+            return True
+    return False
+
+
 def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_type: str,
                                active=_ACTIVE_UNSET, now: float | None = None,
                                exclude_task_id: str = "", pr_number="",
-                               collect_successors: bool = False) -> dict:
+                               collect_successors: bool = False,
+                               active_workdirs=_ACTIVE_UNSET) -> dict:
     """``workspace_in_flight`` 的单次探测详情：在飞原因与同工位 successor 任务。
 
     Issue #6508：保留现场时需要同时记录「为何推迟、由谁终态后重置」，布尔谓词无法
@@ -1524,6 +1566,10 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
 
     ``collect_successors=False`` 命中任一在飞判据即返回；守卫需要完整原因时才置
     True，避免同一工位重复 DB 探测。
+
+    ``active_workdirs``：未终态任务 cwd 全集（Issue #6875）。扫描型调用方一轮只探测
+    一次并显式传入，逐目录调用留空由本函数惰性探测。传了 ``exclude_task_id`` 时该
+    实参不适用——那份是含当前任务自身的回收面全集，复用面按自身排除重新探测。
     """
     state = {"in_flight": False, "reasons": [], "successor_tasks": [],
              "db_unknown": False}
@@ -1532,6 +1578,15 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
     # workspace_children_live 内部已兜底异常（返回 False），此处不再重复 try。
     if workspace_children_live(agent_dir, now=now):
         state["reasons"].append("child_process")
+    # 未终态任务占用的 cwd（含免会话任务）：任务行未终态即证明目录仍被写。
+    # 复用/重置面必须排除当前任务自身并收窄到 dispatched/running——当前任务在
+    # ensure 阶段已是 running 且 cwd 就是待处理的工位，不排除即把自己判成「别人在写」。
+    if tid:
+        active_workdirs = _active_task_workdirs(exclude_task_id=tid)
+    elif active_workdirs is _ACTIVE_UNSET:
+        active_workdirs = _active_task_workdirs()
+    if _dir_under(agent_dir, active_workdirs):
+        state["reasons"].append("active_task_cwd")
     try:
         if tid:
             live, holder = _lease_live_holder(agent_dir, now=now)
@@ -1573,14 +1628,17 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
 
 def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
                         active=_ACTIVE_UNSET, now: float | None = None,
-                        exclude_task_id: str = "", pr_number="") -> bool:
-    """统一 in-flight 谓词（cleanup/patrol 共用）：租约有效 或 DB 有活跃任务。
+                        exclude_task_id: str = "", pr_number="",
+                        active_workdirs=_ACTIVE_UNSET) -> bool:
+    """统一 in-flight 谓词（cleanup/patrol 共用）：存活子进程 / 任务 cwd / 租约 / DB 活跃任务。
 
     fail-closed 口径：租约探测异常 / DB 探测失败（active=None）→ 返回 True，
     保留工作区；只有「租约明确过期 + 活跃集合明确为空」才允许回收。
 
     Issue #6118：建树复用路径需要判断「**别的**任务是否正在写此工位」，而当前
     任务在 ensure 阶段已是 running。传 ``exclude_task_id`` 时排除自身：
+    - 任务 cwd 判据按 ``exclude_task_id`` 排除自身行，且只认 dispatched/running
+      （queued 未落盘、pending_self_report 已结束执行，不阻塞复用）；
     - 租约 task_id 等于自身 → 不据此判忙（继续查 DB）；
     - DB 改用 `_active_issue_sibling_tasks` 返回**其他**活跃任务 id 集合，并按
       当前工位的 ``pr_number`` 过滤（同 Issue 不同 PR 是不同工位，不能互相判忙）；
@@ -1588,7 +1646,8 @@ def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: st
     """
     return _workspace_in_flight_state(
         agent_dir, repo_key, issue_num, agent_type, active=active, now=now,
-        exclude_task_id=exclude_task_id, pr_number=pr_number)["in_flight"]
+        exclude_task_id=exclude_task_id, pr_number=pr_number,
+        active_workdirs=active_workdirs)["in_flight"]
 
 
 def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False) -> list:
@@ -12510,7 +12569,8 @@ def _persist_worktree_archive_evidence(repo_key: str, agent_type: str, issue_num
 def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                            token: str = "", base_branch: str = "",
                            reason: str = "", task_id: str = "",
-                           pr_number="", force: bool = False) -> bool:
+                           pr_number="", force: bool = False,
+                           active_workdirs=_ACTIVE_UNSET) -> bool:
     """移除 Issue 级 worktree + 删除目录（sweeper 用）。
 
     Issue #2041：删除/重置前过保全守卫——存在未推送提交或白名单外的未提交/
@@ -12529,6 +12589,11 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     顺带清掉 worktree 外的保真基线兄弟文件。`token` 只用于本地 remove，
     `reason`/`task_id` 进结构化日志便于追溯清理来源。
 
+    Issue #6875：未终态任务占用的 cwd 一律保留（``active_workdirs`` 由扫描方一轮
+    探测一次传入，逐目录调用留空则本函数惰性探测）。``active_workdirs`` 只服务无
+    ``task_id`` 的扫描面：带 ``task_id`` 时恒按自身排除重探，两参并用以 ``task_id``
+    为准。force=True 只用于人工显式重置，人工处置优先于在飞判据。
+
     返回 True=已删除；False=保留（守卫拒绝/未删除）。
     """
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
@@ -12541,6 +12606,23 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                      f"issue={issue_num} agent={agent_type} path={issue_dir} "
                      f"reason={reason or 'unspecified'}")
             return False
+        # Issue #6875：未终态任务（含免会话任务）仍以此目录为 cwd → 仍在被写，保留。
+        # 带 task_id 的删除/重置面与复用闸门同契约：排除当前任务自身（当前任务 running
+        # 且 cwd 就是该工位，不排除会把交付基线自动重置自锁成「别人在写」）。
+        if not force:
+            if task_id:
+                # 带 task_id 时恒按自身排除重探：调用方传入的 active_workdirs 是含当前任务
+                # 自身的扫描面全集，沿用即覆盖自身排除（与 _workspace_in_flight_state 同向）。
+                _dirs = _active_task_workdirs(exclude_task_id=task_id)
+            elif active_workdirs is _ACTIVE_UNSET:
+                _dirs = _active_task_workdirs()
+            else:
+                _dirs = active_workdirs or set()
+            if _dir_under(issue_dir, _dirs):
+                log.info(f"workspace.cleanup deferred (active task cwd) "
+                         f"issue={issue_num} agent={agent_type} path={issue_dir} "
+                         f"reason={reason or 'unspecified'}")
+                return False
         # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
         # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
         # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
@@ -12896,11 +12978,13 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
 
     worker 启动时与派发前（节流）调用：
     - 逐 repo `git worktree list --porcelain` 对账 + `git worktree prune` 失效条目；
-    - 回收「无活跃任务 + 目录超 GRAPE_WORKSPACE_TTL_HOURS（默认 24）」的带标记 Issue 目录
+    - 回收「无在飞任务 + 目录超 GRAPE_WORKSPACE_TTL_HOURS（默认 24）」的带标记 Issue 目录
       （只回收带 .grape-workspace.json 标记的目录，防误删人工 worktree）；
+    - 回收前过统一保全闸 reclaim_issue_workdir：未推送提交与未提交改动先归档
+      （bundle/dirty.patch/manifest），归档不完整即拒绝删除（Issue #6875）；
     - 无 .git 且为空的目录（跨 Issue 空残留形态）归类 orphan 一并回收；
     - 无标记的非空目录只计 orphan、保留（宁可残留，不可误删）；
-    - 在跑任务的 cwd 通过 active_dirs 白名单保护（in-flight 工作树不误删）。
+    - 在跑任务的 cwd 通过 active_dirs 白名单 + 未终态任务 cwd 保护（in-flight 不误删）。
     返回 {"removed": N, "kept": N, "orphan": N}；日志 `workspace.patrol removed= kept= orphan=`。
     """
     from src.kernel.config import WORKSPACE_DIR
@@ -12914,13 +12998,33 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
         return stats
 
     # Issue #5044：DB 活跃任务集合只探测一次（租约之外的第二道闸），不可用 → 空集。
-    _inflight_cache: dict = {"loaded": False, "set": None}
+    # Issue #6875：同轮一并探测未终态任务的 cwd，两条判据共享一次扫描。
+    _inflight_cache: dict = {"loaded": False, "set": None, "dirs": set()}
 
     def _inflight():
         if not _inflight_cache["loaded"]:
             _inflight_cache["set"] = _active_workspace_sessions()
+            _inflight_cache["dirs"] = _active_task_workdirs()
             _inflight_cache["loaded"] = True
         return _inflight_cache["set"]
+
+    def _inflight_dirs():
+        _inflight()
+        return _inflight_cache["dirs"]
+
+    # 单轮巡检每仓只解析一次 token：回收前的归档闸要 `ls-remote` 复核未推送提交，
+    # 无 token 时远端不可核对 → 每份超期工作区都被判风险并多打一份 bundle。
+    _token_cache: dict = {}
+
+    def _repo_token(key: str) -> str:
+        if key not in _token_cache:
+            try:
+                from src.domains.runtime.engine.cleanup import _resolve_repo_git_token
+                _token_cache[key] = _resolve_repo_git_token(key)
+            except Exception as e:
+                log.debug(f"workspace patrol token resolve skipped {key}: {e}")
+                _token_cache[key] = ""
+        return _token_cache[key]
 
     def _scan_repo(repo_dir: str, base: str | None, repo_key: str = "") -> None:
         issues_root = os.path.join(repo_dir, "issues")
@@ -12945,10 +13049,12 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 if os.path.realpath(agent_dir) in _active_real:
                     stats["kept"] += 1
                     continue
-                # Issue #5044：执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
-                # 执行期工作区绝不能因 mtime 超 TTL 被巡检删除。
+                # Issue #5044：执行态保护——租约有效、有未终态任务（会话集合或任务
+                # cwd）、或派生进程仍存活 → 跳过。执行期工作区绝不能因 mtime 超 TTL
+                # 被巡检删除。
                 if workspace_in_flight(agent_dir, repo_key, num, agent,
-                                       active=_inflight(), now=now):
+                                       active=_inflight(), now=now,
+                                       active_workdirs=_inflight_dirs()):
                     stats["kept"] += 1
                     continue
                 try:
@@ -12961,29 +13067,33 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 marker = _read_workspace_marker(agent_dir)
                 has_git = os.path.exists(os.path.join(agent_dir, ".git"))
                 if marker:
-                    # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
-                    # 超期脏目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
-                        # 状态不可读 → 无法确认可安全删除，保留（宁可残留）
-                    # Issue #6447：超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
-                    # 交由任务正常收尾或人工显式释放，避免在途改动随目录删除丢失。
                     from src.domains.runtime.engine.worktree_guard import (
-                        workspace_reclaim_guard)
-                    _decision = workspace_reclaim_guard(agent_dir, now=now)
-                    if not _decision["allow"]:
-                        stats["kept"] += 1
-                        continue
-                            # 证据存档失败 → 不删（保留 worktree 待人工处理）
-                    # 带归属标记、超期、无活跃任务且工作区干净 → 回收。
-                    # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
-                    # 超期目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
-                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
+                        reclaim_issue_workdir)
                     # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
-                    # 看不到；删除前做文件系统级快照，归档不完整即拒绝删除。
+                    # 看不到；删除前做文件系统级快照（artifacts 侧车按 task_id 可恢复），
+                    # 归档不完整即拒绝删除。存档标签优先 marker.task_id，缺省用
+                    # issue+agent，避免同轮多份超期目录互相覆盖。
+                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
                     _snap = archive_workspace_platform_assets(
                         agent_dir, repo_key, task_id=label, suffix="-patrol")
                     if _snap is None:
                         stats["kept"] += 1
                         continue
+                    # 超期 + 无在飞任务 → 过统一保全闸：dirty/租约有效保留现场；未提交
+                    # 与未推送改动先归档（bundle + dirty.patch + manifest 记
+                    # reset_reason/bundle_path/archived_at），归档不完整即拒绝删除
+                    # （fail-closed，Issue #6875）。
+                    _reclaim = reclaim_issue_workdir(
+                        agent_dir, reason="patrol_ttl",
+                        token=_repo_token(repo_key), skip_if_dirty=True, now=now)
+                    if not _reclaim["allow"]:
+                        stats["kept"] += 1
+                        continue
+                    if _reclaim["bundle_path"]:
+                        log.warning(f"workspace patrol archived before reclaim "
+                                    f"issue={num} agent={agent} "
+                                    f"bundle={_reclaim['bundle_path']} "
+                                    f"archived_at={_reclaim['archived_at'] or '-'}")
                     if base and has_git:
                         with _repo_lock(_lock_base):
                             _run_git(["-C", base, "worktree", "remove", "--force", agent_dir])
@@ -12994,6 +13104,10 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                     else:
                         stats["removed"] += 1
                         _clear_deferred_reset_for_removed_workdir(agent_dir)
+                        _record_workspace_disposal(
+                            repo_key, num, agent, action_type="workspace_reclaim",
+                            trigger="auto", actor="system", reason="patrol_ttl",
+                            task_id=str(marker.get("task_id") or ""))
                 elif not has_git and not os.listdir(agent_dir):
                     # 跨 Issue 空目录残留（无 .git、无内容、超 TTL）→ orphan 回收
                     shutil.rmtree(agent_dir, ignore_errors=True)

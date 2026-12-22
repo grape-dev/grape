@@ -2155,44 +2155,70 @@ def workspace_reclaim_guard(path: str, token: str = "",
         return out
 
 
-def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
-                                token: str = "", skip_if_dirty: bool = False) -> bool:
-    """僵尸/兜底目录删除前的保全闸（cleanup._zombie_issue_dirs 调用）。
+def reclaim_issue_workdir(path: str, reason: str = "zombie_ttl",
+                          token: str = "", skip_if_dirty: bool = False,
+                          now: float | None = None) -> dict:
+    """僵尸/巡检 TTL 兜底删除前的统一保全处置。
 
-    - 非 git 工作树（无 .git）→ 直接放行（保持既有清理行为，不误伤垃圾残留）；
-    - ``skip_if_dirty``（Issue #6447）：删除前先过 ``workspace_reclaim_guard``，
-      租约有效 / dirty / untracked / status 不可读 → 跳过回收并保留现场；
+    返回 ``{"allow", "reason", "bundle_path", "archive_dir", "archived_at", "error"}``：
+    ``allow=True`` 才可删除；``bundle_path`` 非空表示删前已落归档——manifest 里带
+    ``reset_reason``/``bundle_path``/``archived_at``，调用方据此把「清理动作」追溯到
+    归档位置（Issue #6875）。
+
+    - 非 git 工作树（无 .git）→ allow=True（无版本库内容可丢，保持垃圾残留回收）；
+    - ``skip_if_dirty``（Issue #6447）：先过 ``workspace_reclaim_guard``，租约有效 /
+      dirty / untracked / status 不可读 → allow=False 保留现场；
     - 含 .git 但无法解析归属（布局未知）→ 无法证明其无未推送内容，保守保留
       + log.warning（宁可残留，不可静默 rmtree 掉带 .git 的现场）；
-    - 解析成功 → archive_worktree_before_reset（归档失败/不完整拒绝删除）；
-    - 守卫自身异常 → 拒绝删除（保守保留现场）。
-    返回 True=允许删除，False=保留。
+    - 解析成功 → ``archive_worktree_before_reset``（未推送提交/未提交改动先归档；
+      归档失败或不完整 → allow=False）；
+    - 守卫自身异常 → allow=False（保守保留现场）。
     """
+    out = {"allow": False, "reason": "", "bundle_path": "", "archive_dir": "",
+           "archived_at": "", "error": ""}
     try:
         if not (os.path.isfile(os.path.join(path, ".git"))
                 or os.path.isdir(os.path.join(path, ".git"))):
-            return True
+            out.update(allow=True, reason="no_git")
+            return out
         if skip_if_dirty:
-            decision = workspace_reclaim_guard(path, token=token)
+            decision = workspace_reclaim_guard(path, token=token, now=now)
             if not decision["allow"]:
                 log.warning(f"worktree reclaim guard: keep {path} "
                             f"reason={decision['reason']}")
-                return False
+                out.update(allow=False, reason=decision["reason"])
+                return out
         repo_key, issue_num, agent = parse_issue_workdir(path)
         if not repo_key or not issue_num or not agent:
             log.warning(f"worktree reset guard: unparsable workdir with .git, "
                         f"keep it for manual inspection: {path}")
-            return False
+            out.update(allow=False, reason="unparsable_workdir")
+            return out
         res = archive_worktree_before_reset(path, repo_key, issue_num, agent,
                                             token=token, reason=reason)
         if res.get("risk") and not res.get("ok"):
-            log.warning(f"worktree reset guard: zombie removal refused {path}: "
+            log.warning(f"worktree reset guard: removal refused {path}: "
                         f"{res.get('error', '')}")
-            return False
-        return True
+            out.update(allow=False, reason="archive_incomplete",
+                       error=str(res.get("error") or ""))
+            return out
+        record = res.get("record") or {}
+        out.update(allow=True, reason=reason if res.get("archived") else "clean",
+                   bundle_path=str(res.get("bundle_path") or ""),
+                   archive_dir=str(res.get("archive_dir") or ""),
+                   archived_at=str(record.get("archived_at") or ""))
+        return out
     except Exception as e:
-        log.warning(f"worktree reset guard: zombie guard failed {path}: {e}")
-        return False
+        log.warning(f"worktree reset guard: reclaim guard failed {path}: {e}")
+        out.update(allow=False, reason="guard_error", error=str(e))
+        return out
+
+
+def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
+                                token: str = "", skip_if_dirty: bool = False) -> bool:
+    """``reclaim_issue_workdir`` 的布尔出口（旧调用方契约不变）。"""
+    return bool(reclaim_issue_workdir(path, reason=reason, token=token,
+                                      skip_if_dirty=skip_if_dirty)["allow"])
 
 
 def restore_platform_assets(archive_dir: str, wt_dir: str) -> dict:
