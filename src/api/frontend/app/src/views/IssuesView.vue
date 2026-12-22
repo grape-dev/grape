@@ -219,11 +219,20 @@
               </tbody>
             </table>
           </div>
-          <div v-else class="tsk-empty">
-            <div>🗒</div>
-            <h3>{{ t('empty.no_tasks_title') }}</h3>
-            <p>{{ t('empty.no_tasks_desc') }}</p>
-          </div>
+          <EmptyState
+            v-else
+            class="tsk-empty"
+            :kind="searchEmpty ? 'search' : 'empty'"
+            :title="searchEmpty ? t('empty.search_title') : t('empty.no_tasks_title')"
+            :desc="searchEmpty ? t('empty.search_desc') : t('empty.no_tasks_desc')"
+          >
+            <button v-if="searchEmpty" type="button" class="tsk-btn tsk-btn-ghost" @click="clearEmptyState">
+              {{ t('filter_clear') }}
+            </button>
+            <button v-else type="button" class="tsk-btn tsk-btn-primary" @click="openCreateModal">
+              {{ t('create.btn_new') }}
+            </button>
+          </EmptyState>
           <div v-if="pagerVisible" class="tiny-pager tiny-pager__number" role="navigation" :aria-label="t('pager.nav')">
             <div class="tiny-pager__group tiny-pager__pull-left">
               <div class="tiny-pager__total">
@@ -316,6 +325,21 @@
             ↻ {{ t('board.retry') }}
           </button>
         </div>
+        <EmptyState
+          v-if="boardEmpty"
+          class="isk-board-emp"
+          :kind="searchEmpty ? 'search' : 'empty'"
+          :title="searchEmpty ? t('empty.search_title') : t('empty.no_tasks_title')"
+          :desc="searchEmpty ? t('empty.search_desc') : t('empty.no_tasks_desc')"
+        >
+          <button v-if="searchEmpty" type="button" class="tsk-btn tsk-btn-ghost" @click="clearEmptyState">
+            {{ t('filter_clear') }}
+          </button>
+          <button v-else type="button" class="tsk-btn tsk-btn-primary" @click="openCreateModal">
+            {{ t('create.btn_new') }}
+          </button>
+        </EmptyState>
+        <template v-else>
         <div
           v-for="col in boardCols"
           :key="col.k"
@@ -393,6 +417,7 @@
             </div>
           </div>
         </div>
+        </template>
       </div>
     </template>
 
@@ -997,6 +1022,7 @@ import {
   h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
 import {
@@ -1804,6 +1830,22 @@ const filterActive = computed(
     filterAssignees.value.length > 0 ||
     !!filterScene.value
 )
+const searchEmpty = computed(() => filterActive.value || !!query.value.trim())
+const boardEmpty = computed(
+  () => loaded.value && !tasksLoading.value && filtered.value.length === 0
+)
+function clearEmptyState() {
+  if (query.value || queryDraft.value) {
+    query.value = ''
+    queryDraft.value = ''
+    if (!filterActive.value) {
+      page.value = 1
+      resetAndLoad()
+      return
+    }
+  }
+  clearAllFilters()
+}
 function countStatus(k) {
   return tasks.value.filter((tk) => mapStatusL(tk) === k).length
 }

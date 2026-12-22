@@ -160,13 +160,22 @@
 
         <div class="sm__gridwrap">
           <!-- repo 无当前仓库提示 -->
-          <div v-if="tab === 'repo' && !currentRepo" class="ts t2 sk__norepo">
-            {{ tt2('empty.no_repo_selected') }}
-          </div>
+          <EmptyState
+            v-if="tab === 'repo' && !currentRepo"
+            :title="tt2('empty.no_repo_title')"
+            :desc="tt2('empty.no_repo_desc')"
+          />
           <TinyLoadingTip v-else-if="listLoading" :text="tc('loading')" />
-          <div v-else-if="!skills.length" class="ts t3 sk__empty">
-            {{ tt2('empty.no_skills') }}
-          </div>
+          <EmptyState
+            v-else-if="!skills.length"
+            :kind="skillFilterActive ? 'search' : 'empty'"
+            :title="skillFilterActive ? tt2('empty.search_title') : tt2('empty.no_skills')"
+            :desc="skillFilterActive ? tt2('empty.search_desc') : tt2('empty.no_skills_desc')"
+          >
+            <button v-if="skillFilterActive" class="bt bt-o" @click="clearSkillFilters">
+              {{ tt2('empty.clear_filters') }}
+            </button>
+          </EmptyState>
           <div v-else class="rgrid">
             <article
               v-for="s in skills"
@@ -1032,6 +1041,7 @@ import AGModal from '@/components/ui/AGModal.vue'
 import AGDrawer from '@/components/ui/AGDrawer.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import { pluginsEnabled } from '@/lib/features'
 
 const G = globalThis
@@ -1177,7 +1187,13 @@ const KEY2_DEFAULTS = {
   'action.upload': '上传',
   'action.download_template': '下载模板',
   'empty.no_repo_selected': '请先选择仓库',
+  'empty.no_repo_title': '请先选择仓库',
+  'empty.no_repo_desc': '请先在仓库页面选择当前仓库，再查看技能。',
   'empty.no_skills': '暂无技能',
+  'empty.no_skills_desc': '当前范围内还没有技能，上传或安装技能后会显示在这里。',
+  'empty.search_title': '没有匹配的结果',
+  'empty.search_desc': '当前筛选条件下没有结果，试试放宽筛选条件再搜索。',
+  'empty.clear_filters': '清空筛选',
   'upload.title': '上传技能',
   'upload.type': '类型',
   'upload.repo': '仓库',
@@ -1668,6 +1684,18 @@ function resetFilters() {
 }
 function setSort(s) {
   sort.value = s
+  page.value = 1
+  loadSkills()
+}
+const skillFilterActive = computed(function () {
+  return !!(q.value.trim() || activeL1.value || activeL2.value || activeAgent.value >= 0)
+})
+function clearSkillFilters() {
+  qDraft.value = ''
+  q.value = ''
+  activeL1.value = 0
+  activeL2.value = 0
+  activeAgent.value = -1
   page.value = 1
   loadSkills()
 }

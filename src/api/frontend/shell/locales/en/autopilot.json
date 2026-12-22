@@ -37,6 +37,8 @@
     "empty_desc": "Pick a template to get started quickly, or create from scratch",
     "empty_create": "+ Create from Scratch",
     "no_match": "No matching tasks",
+    "no_match_desc": "No tasks match the current filters. Try broadening them and searching again.",
+    "clear_filters": "Clear Filters",
     "load_failed": "Failed to load: {{msg}}",
     "col_name": "Name",
     "col_work_branch": "Work Branch",

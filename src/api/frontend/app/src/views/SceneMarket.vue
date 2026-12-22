@@ -98,7 +98,16 @@
           </div>
           <div class="sm__gridwrap">
             <TinyLoadingTip v-if="listLoading" :text="tc('loading')" />
-            <div v-else-if="!scenes.length" class="ts t3 sm__empty">{{ tt('no_scenes') }}</div>
+            <EmptyState
+              v-else-if="!scenes.length"
+              :kind="marketFilterActive ? 'search' : 'empty'"
+              :title="marketFilterActive ? tt('empty.search_title') : tt('no_scenes')"
+              :desc="marketFilterActive ? tt('empty.search_desc') : tt('no_scenes_desc')"
+            >
+              <button v-if="marketFilterActive" class="bt bt-o" @click="clearMarketFilters">
+                {{ tt('empty.clear_filters') }}
+              </button>
+            </EmptyState>
             <div v-else class="rgrid">
               <SceneCard
                 v-for="s in scenes"
@@ -641,6 +650,7 @@ import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
@@ -917,6 +927,17 @@ function loadMarket() {
   loadList()
 }
 
+const marketFilterActive = computed(function () {
+  return !!(q.value.trim() || activeL1.value || activeL2.value)
+})
+function clearMarketFilters() {
+  qDraft.value = ''
+  q.value = ''
+  activeL1.value = 0
+  activeL2.value = 0
+  page.value = 1
+  loadList()
+}
 function doSearch() {
   q.value = qDraft.value
   page.value = 1

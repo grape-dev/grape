@@ -8,7 +8,10 @@
     <!-- llm 子页签 -->
     <div v-if="curTab === 'llm'" class="cd">
       <template v-if="!repo">
-        <div class="ts t2">{{ t('settings.host.select_repo_first') }}</div>
+        <EmptyState
+          :title="t('settings.host.select_repo_first')"
+          :desc="t('settings.host.select_repo_desc')"
+        />
       </template>
       <template v-else>
         <LlmCredManager mode="repo" :repo-key="repoKey" />
@@ -19,7 +22,10 @@
         <h2>{{ t('settings.host.title') }}</h2>
       </div>
       <template v-if="!repo">
-        <div class="ts t2">{{ t('settings.host.select_repo_first') }}</div>
+        <EmptyState
+          :title="t('settings.host.select_repo_first')"
+          :desc="t('settings.host.select_repo_desc')"
+        />
       </template>
       <template v-else-if="!loaded">
         <TinyLoadingTip :text="t('settings.common.loading')" />
@@ -138,6 +144,7 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis

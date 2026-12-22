@@ -37,6 +37,8 @@
     "empty_desc": "选择一个模板快速创建，或从空白开始",
     "empty_create": "+ 从空白创建",
     "no_match": "无匹配任务",
+    "no_match_desc": "当前筛选条件下没有任务，试试放宽筛选条件再搜索。",
+    "clear_filters": "清空筛选",
     "load_failed": "加载失败: {{msg}}",
     "col_name": "名称",
     "col_work_branch": "工作分支",

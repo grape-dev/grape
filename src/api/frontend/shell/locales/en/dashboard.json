@@ -124,6 +124,7 @@
   "no_scene_title": "No Loops",
   "no_scene_desc": "No Loops configured. Please create a new Loop.",
   "no_scene_create": "Create New Loop",
+  "scene_search_desc": "No results match your search. Try broadening the criteria.",
   "scene_search_placeholder": "Search Loop name / description",
   "scene_search_no_hit": "No Matching Loop",
   "scene_search_no_hit_desc": "no Loop matched (searched by name / description)",

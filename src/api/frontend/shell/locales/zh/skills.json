@@ -66,7 +66,13 @@
   },
   "empty": {
     "no_repo_selected": "未选择仓库，请先在仓库页面选择当前仓库。",
+    "no_repo_title": "请先选择仓库",
+    "no_repo_desc": "请先在仓库页面选择当前仓库，再查看技能。",
     "no_skills": "当前分类暂无技能",
+    "no_skills_desc": "当前范围内还没有技能，上传或安装技能后会显示在这里。",
+    "search_title": "没有匹配的结果",
+    "search_desc": "当前筛选条件下没有结果，试试放宽筛选条件再搜索。",
+    "clear_filters": "清空筛选",
     "no_sub_skills": "（暂无子技能）",
     "no_content": "(无内容)",
     "no_detail": "(无详细内容)"
@@ -135,6 +141,7 @@
   "all_scenes": "全部 Loop",
   "all_categories": "全部",
   "no_scenes": "暂无 Loop",
+  "no_scenes_desc": "当前还没有可用的 Loop，可以浏览下方推荐或提交一个心愿。",
   "no_description": "暂无描述",
   "all_offline": "全部离线",
   "health_degraded": "健康数据降级",

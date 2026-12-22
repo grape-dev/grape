@@ -1161,6 +1161,7 @@
   overflow-x: auto;
   overflow-y: hidden;
 }
+#pageContent .isk .isk-boardwrap > .wb-emp { flex: 1 0 100%; }
 #pageContent .isk .isk-board-col {
   display: flex;
   flex-direction: column;
@@ -4646,6 +4647,7 @@ body .modal.kb-scene-modal .kv-footer-btns .bt.bt-s:not(:disabled):active {
   gap: 10px;
   margin: 0 0 12px;
 }
+#pageContent .obv .obv-wkgrid > .wb-emp { grid-column: 1 / -1; }
 #pageContent .obv .obv-wkcard {
   margin: 0;
   padding: 12px 14px;
@@ -7640,6 +7642,47 @@ body .ac__modal .ac__err {
   line-height: 1.55;
 }
 #pageContent .wb-empty-btn { margin-top: 24px; }
+
+/* 通用空态：配图收至平台卡片内尺度，标题与说明沿用工作台正文层级和文本色 */
+#pageContent .wb-emp {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 28px 16px 24px;
+  text-align: center;
+}
+#pageContent .wb-emp-art {
+  width: 160px;
+  height: 120px;
+  margin: 0 auto 6px;
+  line-height: 0;
+}
+#pageContent .wb-emp-art svg { display: block; width: 100%; height: 100%; }
+#pageContent .wb-emp-title {
+  margin: 0;
+  color: var(--wb-ink);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+#pageContent .wb-emp-desc {
+  margin: 4px auto 0;
+  max-width: 320px;
+  color: var(--wb-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+#pageContent .wb-emp-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+}
+@media (max-width: 768px) {
+  #pageContent .wb-emp-art { width: 136px; height: 102px; }
+}
 
 /* OpenTiny TinyLoading 加载态：遮罩只覆盖宿主容器，深浅主题共用平台文本色 */
 #pageContent .tiny-loading-tip {

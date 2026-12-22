@@ -59,9 +59,9 @@
         <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
         <!-- 空态只在卡片视图呈现（模板引导是卡片形态）；表格视图仍需给出列结构 -->
         <div v-else-if="tasks.length === 0 && listLayout !== 'table'" class="apv-empty">
-          <div class="apv-empty-ic">⏰</div>
-          <p class="apv-empty-t">{{ tt('list.empty_title') }}</p>
-          <p class="apv-empty-d">{{ tt('list.empty_desc') }}</p>
+          <EmptyState :title="tt('list.empty_title')" :desc="tt('list.empty_desc')">
+            <button class="bt bt-p" @click="showCreate()">{{ tt('list.empty_create') }}</button>
+          </EmptyState>
           <div class="apv-tplgrid">
             <button
               v-for="tpl in TEMPLATES"
@@ -76,11 +76,16 @@
               </div>
             </button>
           </div>
-          <button class="bt bt-o apv-tpl-more" @click="showCreate()">
-            {{ tt('list.empty_create') }}
-          </button>
         </div>
-        <div v-else-if="filtered.length === 0 && tasks.length > 0" class="apv-nomatch">{{ tt('list.no_match') }}</div>
+        <div v-else-if="filtered.length === 0 && tasks.length > 0" class="apv-empty">
+          <EmptyState
+            kind="search"
+            :title="tt('list.no_match')"
+            :desc="tt('list.no_match_desc')"
+          >
+            <button class="bt bt-o" @click="clearFilters()">{{ tt('list.clear_filters') }}</button>
+          </EmptyState>
+        </div>
         <div v-else class="apv-grid" :class="{ 'apv-grid--cards': listLayout === 'cards' }">
           <div class="apv-gridrow apv-gridhead">
             <div class="apv-c-name apv-th" @click="sortBy('name')">
@@ -166,7 +171,14 @@
               <button class="apv-kebab" @click.stop="toggleRowMenu(t.id, $event)">⋯</button>
             </div>
           </div>
-          <div v-if="tasks.length === 0" class="apv-gridempty">{{ tt('list.empty_title') }}</div>
+          <EmptyState
+            v-if="tasks.length === 0"
+            class="apv-gridempty"
+            :title="tt('list.empty_title')"
+            :desc="tt('list.empty_desc')"
+          >
+            <button class="bt bt-p" @click="showCreate()">{{ tt('list.empty_create') }}</button>
+          </EmptyState>
         </div>
         <!-- 卡片 / 表格共用同一客户端分页口径 -->
         <div
@@ -1114,6 +1126,7 @@ import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 
@@ -2667,6 +2680,10 @@ function confirmDispatch() {
 }
 
 // ═══ 创建/编辑弹窗 ═══
+function clearFilters() {
+  scope.value = 'all'
+  search.value = ''
+}
 function showCreate(templateId) {
   const tpl = templateId ? TEMPLATES.find((t) => t.id === templateId) : null
   dlg.open = true
@@ -3328,22 +3345,8 @@ onBeforeUnmount(function () {
 }
 /* 空状态 */
 .apv-empty {
-  padding: 40px 0;
+  padding: 8px 0 24px;
   text-align: center;
-}
-.apv-empty-ic {
-  font-size: 32px;
-  margin-bottom: 8px;
-}
-.apv-empty-t {
-  font-size: 14px;
-  color: var(--t2);
-  margin-bottom: 4px;
-}
-.apv-empty-d {
-  font-size: 12px;
-  color: var(--t3);
-  margin-bottom: 24px;
 }
 .apv-tplgrid {
   display: grid;
@@ -3351,6 +3354,7 @@ onBeforeUnmount(function () {
   gap: 10px;
   max-width: 720px;
   margin: 0 auto;
+  text-align: left;
 }
 .apv-tplcard {
   display: flex;
@@ -3382,14 +3386,8 @@ onBeforeUnmount(function () {
   color: var(--t2);
   margin-top: 2px;
 }
-.apv-tpl-more {
-  margin-top: 16px;
-}
 .apv-gridempty {
   grid-column: 1 / -1;
-  padding: 32px 8px;
-  text-align: center;
-  color: var(--t3);
 }
 .apv-nomatch {
   padding: 24px;

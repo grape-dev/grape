@@ -66,7 +66,13 @@
   },
   "empty": {
     "no_repo_selected": "No repo selected. Please select a current repo on the Repos page.",
+    "no_repo_title": "Select a repository first",
+    "no_repo_desc": "Choose a current repository on the Repos page to view skills.",
     "no_skills": "No skills in this category",
+    "no_skills_desc": "No skills in this scope yet. Upload or install skills to see them here.",
+    "search_title": "No matching results",
+    "search_desc": "No results match the current filters. Try broadening them and searching again.",
+    "clear_filters": "Clear Filters",
     "no_sub_skills": "(No sub-skills)",
     "no_content": "(No content)",
     "no_detail": "(No detailed content)"
@@ -135,6 +141,7 @@
   "all_scenes": "All Loops",
   "all_categories": "All",
   "no_scenes": "No Loops available",
+  "no_scenes_desc": "No Loops available yet. Browse the recommendations below or submit a wish.",
   "no_description": "No description",
   "all_offline": "All offline",
   "health_degraded": "Health data degraded",

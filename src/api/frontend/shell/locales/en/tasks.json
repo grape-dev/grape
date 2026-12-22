@@ -95,7 +95,9 @@
   },
   "empty": {
     "no_tasks_title": "No requirements",
-    "no_tasks_desc": "No matching requirements under current filters.",
+    "no_tasks_desc": "No requirements in this view yet. Create one to start collaborating.",
+    "search_title": "No matching results",
+    "search_desc": "No requirements match the current filters. Try broadening them and searching again.",
     "select_task_title": "Select a requirement",
     "select_task_desc": "Select a requirement from the list to view details."
   },

@@ -103,6 +103,7 @@
     "unhost_done": "Unhosted successfully",
     "unhost_failed": "Unhost failed: {{msg}}",
     "select_repo_first": "Please select a repository first",
+    "select_repo_desc": "Select a current repository in the sidebar to configure repository access and LLM credentials.",
     "select_repo": "Select Repository",
     "migrate_title": "Migrate to Another Org",
     "migrate_desc": "Migrate the repo from the current org to a target org (use after the repo has been transferred on GitCode). Webhook/bot config is preserved (not rebuilt); Loop/issue history follows the migration.",

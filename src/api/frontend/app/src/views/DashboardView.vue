@@ -1164,20 +1164,17 @@
         </div>
       <!-- 空场景 -->
       <template v-if="!scenes.length">
-        <div v-if="sceneQuery.trim()" class="dbv-emptycard">
-          <div class="dbv-empty-ic">🔍</div>
-          <div class="dbv-empty-t">{{ t('scene_search_no_match') }}</div>
-          <div class="dbv-empty-d">{{ sceneQuery }}</div>
-          <button class="ap-btn" @click="clearSceneSearch()">{{ t('scene_search_clear') }}</button>
-        </div>
-        <template v-else>
-          <div class="dbv-emptycard">
-            <div class="dbv-empty-ic">📋</div>
-            <div class="dbv-empty-t">{{ t('no_scene_title') }}</div>
-            <div class="dbv-empty-d">{{ t('no_scene_desc') }}</div>
-            <button class="ap-btn" @click="enterCreateMode()">➕ {{ t('no_scene_create') }}</button>
-          </div>
-        </template>
+        <EmptyState
+          class="dbv-emp"
+          :kind="sceneQuery.trim() ? 'search' : 'empty'"
+          :title="sceneQuery.trim() ? t('scene_search_no_match') : t('no_scene_title')"
+          :desc="sceneQuery.trim() ? t('scene_search_desc') : t('no_scene_desc')"
+        >
+          <button v-if="sceneQuery.trim()" class="ap-btn" @click="clearSceneSearch()">
+            {{ t('scene_search_clear') }}
+          </button>
+          <button v-else class="ap-btn" @click="enterCreateMode()">＋ {{ t('no_scene_create') }}</button>
+        </EmptyState>
       </template>
     </template>
 
@@ -1838,6 +1835,7 @@ import {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
@@ -6464,29 +6462,8 @@ onBeforeUnmount(function () {
   border: 1px solid rgba(175, 82, 222, 0.2);
 }
 /* 空态 */
-.dbv-emptycard {
-  background: var(--c);
-  border: 1px solid #d2d2d7;
-  border-radius: 18px;
-  padding: 48px 24px;
+.dbv-emp {
   margin-bottom: 16px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-  text-align: center;
-}
-.dbv-empty-ic {
-  font-size: 40px;
-  margin-bottom: 12px;
-}
-.dbv-empty-t {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--t);
-  margin-bottom: 6px;
-}
-.dbv-empty-d {
-  font-size: 12px;
-  color: var(--t3);
-  margin-bottom: 20px;
 }
 /* 头卡（创建/详情） */
 .dbv-headcard {

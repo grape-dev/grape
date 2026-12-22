@@ -156,9 +156,15 @@
               </div>
             </div>
             <div class="obv-wkgrid">
-              <div v-if="!sortedWorkers.length" class="ts t2" style="padding: 12px">
-                {{ opsWorkers.total === null ? t('obs_no_data') : t('no_remote_worker') }}
-              </div>
+              <EmptyState
+                v-if="!sortedWorkers.length"
+                :title="
+                  opsWorkers.total === null ? t('empty_worker_unavailable_title') : t('empty_worker_title')
+                "
+                :desc="
+                  opsWorkers.total === null ? t('empty_worker_unavailable_desc') : t('empty_worker_desc')
+                "
+              />
               <div
                 v-else-if="!pageWorkers.length"
                 class="ts t2"
@@ -314,8 +320,20 @@
                   </tbody>
                 </table>
               </div>
-              <div v-else class="ts t2" style="padding: 12px">{{ t('no_matching_engine') }}</div>
-              <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+              <EmptyState
+                v-else
+                kind="search"
+                :title="t('empty_search_title')"
+                :desc="t('empty_search_desc')"
+              >
+                <button class="bt bt-o" @click="clearRuntimeFilters">{{ t('empty_clear') }}</button>
+              </EmptyState>
+              <div
+                v-if="filteredRuntimes.length"
+                class="tiny-pager tiny-pager__number"
+                role="navigation"
+                aria-label="分页"
+              >
                 <div class="tiny-pager__group tiny-pager__pull-left">
                   <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ filteredRuntimes.length }}</span></div>
                 </div>
@@ -354,7 +372,7 @@
                 </div>
               </div>
             </template>
-            <div v-else class="ts t2" style="padding: 12px">{{ t('no_engine') }}</div>
+            <EmptyState v-else :title="t('no_engine')" :desc="t('empty_engine_desc')" />
           </template>
 </template>
       <template v-else>
@@ -377,9 +395,16 @@
           <button class="bt bt-o bt-s" @click="sbxFilter()">{{ t('sbx.sbx_search_btn') }}</button>
           <button class="bt bt-o bt-s" @click="sbxLoad()">{{ t('sbx.sbx_refresh') }}</button>
         </div>
-        <div v-if="!sbx.rows.length" class="ts t2" style="padding: 24px; text-align: center">
-          {{ t('sbx.sbx_empty') }}
-        </div>
+        <EmptyState
+          v-if="!sbx.rows.length"
+          :kind="sbxFilterActive ? 'search' : 'empty'"
+          :title="sbxFilterActive ? t('empty_search_title') : t('sbx.sbx_empty')"
+          :desc="sbxFilterActive ? t('empty_search_desc') : t('sbx.sbx_empty_desc')"
+        >
+          <button v-if="sbxFilterActive" class="bt bt-o" @click="clearSbxFilters">
+            {{ t('empty_clear') }}
+          </button>
+        </EmptyState>
         <div v-else class="tw">
           <table>
             <thead>
@@ -430,7 +455,12 @@
             </tbody>
           </table>
         </div>
-        <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+        <div
+          v-if="sbx.rows.length"
+          class="tiny-pager tiny-pager__number"
+          role="navigation"
+          aria-label="分页"
+        >
           <div class="tiny-pager__group tiny-pager__pull-left">
             <div class="tiny-pager__total">
               <span>总条数：</span><span class="tiny-pager__total-num">{{ sbx.total }}</span>
@@ -555,9 +585,7 @@
               <div class="cd-h">
                 <h2 class="ts t2">{{ t('pg.stats_title') }}</h2>
               </div>
-              <div v-if="!pgStatsRows.length" class="ts t2" style="padding: 20px; text-align: center">
-                {{ t('pg.empty') }}
-              </div>
+              <EmptyState v-if="!pgStatsRows.length" :title="t('pg.empty')" :desc="t('pg.empty_desc')" />
               <div v-else class="tw">
                 <table>
                   <thead>
@@ -620,13 +648,16 @@
                 }}</span>
               </div>
               <TinyLoadingTip v-if="pgDetailLoading" :text="t('loading')" />
-              <div
+              <EmptyState
                 v-else-if="!pgItems.length"
-                class="ts t2"
-                style="padding: 20px; text-align: center"
+                :kind="pgFilterActive ? 'search' : 'empty'"
+                :title="pgFilterActive ? t('empty_search_title') : t('pg.empty')"
+                :desc="pgFilterActive ? t('empty_search_desc') : t('pg.empty_desc')"
               >
-                {{ t('pg.empty') }}
-              </div>
+                <button v-if="pgFilterActive" class="bt bt-o" @click="clearPgFilters">
+                  {{ t('empty_clear') }}
+                </button>
+              </EmptyState>
               <div v-else class="tw">
                 <table>
                   <thead>
@@ -676,7 +707,12 @@
                 </table>
               </div>
             </div>
-            <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+            <div
+              v-if="pgItems.length"
+              class="tiny-pager tiny-pager__number"
+              role="navigation"
+              aria-label="分页"
+            >
               <div class="tiny-pager__group tiny-pager__pull-left">
                 <div class="tiny-pager__total">
                   <span>总条数：</span><span class="tiny-pager__total-num">{{ pgTotal }}</span>
@@ -748,20 +784,12 @@
                 <h2 class="ts t2">{{ t('pg.cov_title') }}</h2>
                 <span class="ts t3">{{ t('pg.cov_hint') }}</span>
               </div>
-              <div
-                v-if="!pgCovRows.length"
-                class="ts t2"
-                style="padding: 20px; text-align: center"
-              >
-                {{ t('pg.cov_empty') }}
-              </div>
-              <div
+              <EmptyState v-if="!pgCovRows.length" :title="t('pg.cov_empty')" :desc="t('pg.cov_empty_desc')" />
+              <EmptyState
                 v-else-if="!pgCovEngines.length"
-                class="ts t2"
-                style="padding: 20px; text-align: center"
-              >
-                {{ t('pg.cov_no_engines') }}
-              </div>
+                :title="t('pg.cov_no_engines_title')"
+                :desc="t('pg.cov_no_engines')"
+              />
               <div v-else class="tw">
                 <table>
                   <thead>
@@ -871,13 +899,16 @@
                 class="obv-tlsearch"
                 :placeholder="t('search_tasks_placeholder')"
               />
-              <div
+              <EmptyState
                 v-if="!filteredIssues.length"
-                class="ts t2"
-                style="padding: 20px; text-align: center"
+                :kind="timelineSearch.trim() ? 'search' : 'empty'"
+                :title="timelineSearch.trim() ? t('empty_search_title') : t('no_tasks')"
+                :desc="timelineSearch.trim() ? t('empty_search_desc') : t('empty_tasks_desc')"
               >
-                {{ t('no_matching_tasks') }}
-              </div>
+                <button v-if="timelineSearch.trim()" class="bt bt-o" @click="timelineSearch = ''">
+                  {{ t('empty_clear') }}
+                </button>
+              </EmptyState>
               <template v-else>
                 <div v-for="iss in pageIssues" :key="iss.issueId" class="obv-issuecard">
                   <div class="obv-issue-head" @click="toggleIssue(iss.issueId)">
@@ -1031,7 +1062,7 @@
 
           <!-- efficiency 子 Tab（Issue #1229 能效看板 2.0，flow efficiency） -->
           <template v-else-if="tab === 'efficiency'">
-            <div v-if="!effRepoLabel" class="ts t3 eff-norepo">{{ t('eff2.no_repo') }}</div>
+            <EmptyState v-if="!effRepoLabel" :title="t('eff2.no_repo_title')" :desc="t('eff2.no_repo')" />
             <TinyLoadingTip v-else-if="effLoading" :text="t('loading')" />
             <div v-else-if="effError" class="error">{{ effError }}</div>
             <template v-else-if="effState.data">
@@ -1274,13 +1305,16 @@
             </div>
 
             <TinyLoadingTip v-if="eventsLoading" :text="t('loading')" />
-            <div
+            <EmptyState
               v-else-if="!(eventsData.events || []).length"
-              class="ts t2"
-              style="padding: 20px; text-align: center"
+              :kind="evFilterActive ? 'search' : 'empty'"
+              :title="evFilterActive ? t('empty_search_title') : t('no_events')"
+              :desc="evFilterActive ? t('empty_search_desc') : t('empty_events_desc')"
             >
-              {{ t('no_events') }}
-            </div>
+              <button v-if="evFilterActive" class="bt bt-o" @click="clearEvFilters">
+                {{ t('empty_clear') }}
+              </button>
+            </EmptyState>
             <div v-else class="obv-evtablewrap">
               <table class="obv-evtable">
                 <thead>
@@ -1437,13 +1471,16 @@
             </div>
             <div class="ts t3" style="margin-bottom: 10px">{{ t('log_scope_hint') }}</div>
             <TinyLoadingTip v-if="logsLoading" :text="t('loading')" />
-            <div
+            <EmptyState
               v-else-if="!logItems.length"
-              class="ts t2"
-              style="padding: 20px; text-align: center"
+              :kind="logFilterActive ? 'search' : 'empty'"
+              :title="logFilterActive ? t('empty_search_title') : t('no_logs_title')"
+              :desc="logFilterActive ? t('empty_search_desc') : t('empty_logs_desc')"
             >
-              {{ t('no_matching_log') }}
-            </div>
+              <button v-if="logFilterActive" class="bt bt-o" @click="clearLogFilters">
+                {{ t('empty_clear') }}
+              </button>
+            </EmptyState>
             <div v-else class="obv-logbox">
               <div v-for="(e, i) in logItems" :key="i" class="obv-logline">
                 <span class="obv-logtime">{{
@@ -2173,6 +2210,7 @@ const ECHARTS_INIT_OPTS = {
 
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
@@ -2273,6 +2311,11 @@ const runtimePage = ref(0)
 const runtimePageSize = ref(10)
 const rtSearch = ref('')
 const rtDeviceFilter = ref('')
+function clearRuntimeFilters() {
+  rtSearch.value = ''
+  rtDeviceFilter.value = ''
+  runtimePage.value = 0
+}
 // 资源曲线
 const resRange = ref('6h')
 const resRt = ref('')
@@ -2592,6 +2635,15 @@ async function sbxLoad() {
 function sbxFilter() {
   sbx.page = 1
   sbxLoad()
+}
+const sbxFilterActive = computed(
+  () => !!sbx.searchQ.trim() || sbx.providerFilter !== 0 || !!sbx.stateFilter
+)
+function clearSbxFilters() {
+  sbx.searchQ = ''
+  sbx.providerFilter = 0
+  sbx.stateFilter = ''
+  sbxFilter()
 }
 function sbxGoto(n) {
   if (n < 1 || n > sbxTotalPages.value || n === sbx.page) return
@@ -3800,6 +3852,16 @@ function clearLogTask() {
   logTask.value = ''
   loadLogs()
 }
+const logFilterActive = computed(
+  () => !!logLevel.value || !!logSource.value || !!logQ.value.trim() || !!logTask.value
+)
+function clearLogFilters() {
+  logLevel.value = ''
+  logSource.value = ''
+  logQ.value = ''
+  logTask.value = ''
+  loadLogs()
+}
 function pickResRange(r) {
   resRange.value = r
   loadResHistory()
@@ -3820,6 +3882,13 @@ function eventReload() {
   evPage.value = 0
   evGotoDraft.value = ''
   loadEvents(false)
+}
+const evFilterActive = computed(() => !!evSource.value || !!evState.value || !!evQ.value.trim())
+function clearEvFilters() {
+  evSource.value = ''
+  evState.value = ''
+  evQ.value = ''
+  eventReload()
 }
 function evGoPage(delta) {
   const np = evPage.value + delta
@@ -4185,6 +4254,15 @@ function loadPgCoverage() {
 function pgApplyFilters() {
   pgPage.value = 0
   loadPgDetail()
+}
+const pgFilterActive = computed(
+  () => !!pgFacetPlugin.value || !!pgOutcome.value || !!pgQ.value.trim()
+)
+function clearPgFilters() {
+  pgFacetPlugin.value = ''
+  pgOutcome.value = ''
+  pgQ.value = ''
+  pgApplyFilters()
 }
 function pgGoPage(delta) {
   const np = pgPage.value + delta

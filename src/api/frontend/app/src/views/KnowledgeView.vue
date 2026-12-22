@@ -88,7 +88,20 @@
 
           <div class="apple-card wb-knowledge-table">
             <TinyLoadingTip v-if="loading" :text="t('loading')" />
-            <div v-if="!loading" class="wb-table-scroll">
+            <EmptyState
+              v-else-if="!filteredList.length"
+              :kind="listSearchEmpty ? 'search' : 'empty'"
+              :title="listSearchEmpty ? t('empty_search_title') : t('empty_title')"
+              :desc="listSearchEmpty ? t('empty_search_desc') : t('empty_desc')"
+            >
+              <button v-if="listSearchEmpty" class="bt bt-o" @click="clearListFilters">
+                {{ t('empty_clear') }}
+              </button>
+              <button v-else-if="activeTab === 'user'" class="bt bt-p" @click="openEntryModal">
+                {{ t('entry_create') }}
+              </button>
+            </EmptyState>
+            <div v-else class="wb-table-scroll">
               <table class="wb-data-table">
                 <thead><tr>
                   <th scope="col">{{ t('workbench_columns.name') }}</th>
@@ -112,15 +125,17 @@
                       <button v-if="k.source === 'manual' && !k.archived" class="bt bt-o bt-s kv-del-btn" :disabled="submitting" @click.stop="quickDelete(k)">{{ t('delete') }}</button>
                     </td>
                   </tr>
-                  <tr v-if="!filteredList.length">
-                    <td colspan="5" class="wb-table-empty">{{ t('empty') }}</td>
-                  </tr>
                 </tbody>
               </table>
             </div>
           </div>
           <!-- 分页器（表格下方） -->
-          <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+          <div
+            v-if="!loading && filteredList.length"
+            class="tiny-pager tiny-pager__number"
+            role="navigation"
+            aria-label="分页"
+          >
               <div class="tiny-pager__group tiny-pager__pull-left">
                 <div class="tiny-pager__total">
                   <span>总条数：</span>
@@ -191,6 +206,11 @@
               </div>
             </div>
         </template>
+        <EmptyState
+          v-else-if="!loading && !currentRepo()"
+          :title="t('empty_title')"
+          :desc="t('no_repo_selected')"
+        />
       </template>
 
       <!-- ===== 详情视图 ===== -->
@@ -679,6 +699,7 @@
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
@@ -780,6 +801,13 @@ const pageButtons = computed(() => {
   return out
 })
 
+const listSearchEmpty = computed(() => !!(filter.query.trim() || filter.refStatus))
+function clearListFilters() {
+  filter.query = ''
+  filter.refStatus = ''
+  page.value = 1
+  loadList()
+}
 const filteredList = computed(() => {
   let result = list.value
   if (filter.refStatus === 'linked') {

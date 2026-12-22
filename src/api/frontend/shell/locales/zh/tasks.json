@@ -95,7 +95,9 @@
   },
   "empty": {
     "no_tasks_title": "暂无需求",
-    "no_tasks_desc": "当前筛选下没有匹配的需求。",
+    "no_tasks_desc": "当前范围内还没有需求，新建一个需求开始协作。",
+    "search_title": "没有匹配的结果",
+    "search_desc": "当前筛选条件下没有需求，试试放宽筛选条件再搜索。",
     "select_task_title": "选择一项需求",
     "select_task_desc": "从左侧列表选择需求查看详情。"
   },

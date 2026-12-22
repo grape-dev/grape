@@ -463,9 +463,11 @@
 
       <div class="sm__gridwrap">
         <!-- repo 无当前仓库提示 -->
-        <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
-          {{ tp('no_repo_selected') }}
-        </div>
+        <EmptyState
+          v-if="tab === 'repo' && !currentRepo"
+          :title="tp('no_repo_title')"
+          :desc="tp('no_repo_desc')"
+        />
         <template v-else>
           <TinyLoadingTip v-if="listLoading" :text="tp('loading')" />
           <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
@@ -489,9 +491,16 @@
               </div>
             </div>
           </div>
-          <div v-else-if="!plugins.length" class="ts t3 pm__empty">
-            {{ tp('no_plugins') }}
-          </div>
+          <EmptyState
+            v-else-if="!plugins.length"
+            :kind="pluginFilterActive ? 'search' : 'empty'"
+            :title="pluginFilterActive ? tp('search_title') : tp('no_plugins')"
+            :desc="pluginFilterActive ? tp('search_desc') : tp('no_plugins_desc')"
+          >
+            <button v-if="pluginFilterActive" class="bt bt-o" @click="resetFilters">
+              {{ tp('clear_filters') }}
+            </button>
+          </EmptyState>
           <div v-else class="rgrid">
             <div
               v-for="p in plugins"
@@ -883,6 +892,7 @@ import AGButton from '@/components/ui/AGButton.vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
@@ -935,7 +945,13 @@ const KEY_DEFAULTS = {
   upload_plugin: '上传插件',
   create_plugin: '创建',
   no_repo_selected: '请先选择仓库',
+  no_repo_title: '请先选择仓库',
+  no_repo_desc: '请先在仓库页面选择当前仓库，再查看插件。',
   no_plugins: '暂无插件',
+  no_plugins_desc: '当前范围内还没有插件，上传或创建插件后会显示在这里。',
+  search_title: '没有匹配的结果',
+  search_desc: '当前搜索条件下没有插件，试试换个关键词或重置筛选。',
+  clear_filters: '清空筛选',
   all_categories: '全部分类',
   view: '详情',
   loading: '加载中...',
@@ -1283,6 +1299,9 @@ function doSearch() {
       loadPlugins()
     })
 }
+const pluginFilterActive = computed(function () {
+  return !!(q.value.trim() || activeTagId.value)
+})
 function resetFilters() {
   activeTagId.value = ''
   q.value = ''

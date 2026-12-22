@@ -128,6 +128,7 @@
   "no_scene_title": "暂无 Loop",
   "no_scene_desc": "当前未设置 Loop，请创建新 Loop",
   "no_scene_create": "创建新 Loop",
+  "scene_search_desc": "当前搜索条件下没有结果，试试放宽条件再搜索。",
   "scene_search_placeholder": "搜索Loop 名称/描述",
   "scene_search_no_hit": "无匹配 Loop",
   "scene_search_no_hit_desc": "未命中任何 Loop（按名称/描述检索）",

@@ -103,6 +103,7 @@
     "unhost_done": "已解除托管",
     "unhost_failed": "解除托管失败: {{msg}}",
     "select_repo_first": "请先选择一个仓库",
+    "select_repo_desc": "请在侧边栏选择当前仓库，再配置仓库接入与 LLM 凭据。",
     "select_repo": "选择仓库",
     "migrate_title": "迁移到其他组织",
     "migrate_desc": "将仓库从当前组织迁移到目标组织（适用于仓库已在 GitCode 完成组织转移后换绑）。webhook/bot 配置沿用原配置，不重建；Loop/Issue 历史随迁移保留。",

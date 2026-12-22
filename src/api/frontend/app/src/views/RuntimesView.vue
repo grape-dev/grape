@@ -54,11 +54,9 @@
     <!-- ═══ 加载/错误/空态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
-    <div v-else-if="isEmpty" class="rtv-empty">
-      <div class="rtv-empty-ic">🔧</div>
-      <div class="rtv-empty-t">暂无引擎</div>
-      <div class="rtv-empty-d">当前组织下暂无接入的引擎或设备</div>
-    </div>
+    <EmptyState v-else-if="isEmpty" :title="t('empty.no_engines_title')" :desc="t('empty.no_engines_sub')">
+      <button class="rtv-addbtn" @click="openAddDevicePanel()">{{ t('action.add_device') }}</button>
+    </EmptyState>
 
     <!-- ═══ 主内容 ═══ -->
     <template v-else>
@@ -196,14 +194,18 @@
       <!-- Engines 卡片网格 -->
       <template v-if="tab === 'engines'">
         <div v-if="!filteredEngines.length">
-          <!-- Issue #1167：有筛选 → 内联「暂无引擎」（筛选栏保留）；无筛选 → 接入引导 -->
-          <div v-if="hasActiveFilters" class="ts t2" style="padding: 12px">
-            {{ t('empty.no_engines') }}
-          </div>
-          <div v-else class="rtv-empty-guide">
-            <div class="rtv-empty-guide-t">{{ t('empty.no_engines_title') }}</div>
-            <div class="rtv-empty-guide-s">{{ t('empty.no_engines_sub') }}</div>
-          </div>
+          <EmptyState
+            :kind="hasActiveFilters ? 'search' : 'empty'"
+            :title="hasActiveFilters ? t('empty.search_title') : t('empty.no_engines_title')"
+            :desc="hasActiveFilters ? t('empty.search_desc') : t('empty.no_engines_sub')"
+          >
+            <button v-if="hasActiveFilters" class="bt bt-o" @click="clearFilters">
+              {{ t('empty.clear_filters') }}
+            </button>
+            <button v-else class="rtv-addbtn" @click="openAddDevicePanel()">
+              {{ t('action.add_device') }}
+            </button>
+          </EmptyState>
         </div>
         <section v-if="filteredEngines.length" class="wb-runtime-list">
           <header>
@@ -451,9 +453,19 @@
 
       <!-- Workers 卡片网格 -->
       <template v-else>
-        <div v-if="!devices.length" class="ts t2" style="padding: 12px">
-          {{ t('empty.no_workers') }}
-        </div>
+        <EmptyState
+          v-if="!devices.length"
+          :kind="hasActiveFilters ? 'search' : 'empty'"
+          :title="hasActiveFilters ? t('empty.search_title') : t('empty.no_workers')"
+          :desc="hasActiveFilters ? t('empty.search_desc') : t('empty.no_workers_sub')"
+        >
+          <button v-if="hasActiveFilters" class="bt bt-o" @click="clearFilters">
+            {{ t('empty.clear_filters') }}
+          </button>
+          <button v-else class="rtv-addbtn" @click="openAddDevicePanel()">
+            {{ t('action.add_device') }}
+          </button>
+        </EmptyState>
         <div v-else class="rtv-grid">
           <div
             v-for="d in sortedDevices"
@@ -1758,6 +1770,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
