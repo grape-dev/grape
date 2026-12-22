@@ -446,6 +446,75 @@ def test_fetch_repos_survives_same_name_group_across_page_boundary():
     assert len(names) == len(set(names)) == 102, f"应去重且全量 102 条，实际 {len(names)}"
     assert not any("sort=" in u for u in urls), "请求不能带 sort（上游同名组跨页会丢条）"
 
+def test_fetch_repos_tops_up_when_page_fetch_falls_short():
+    """去重后仍少于 total_count 时，per_page=50 复核必须把缺的仓补回来。
+
+    上游漏条是真实故障（同名分组跨页），复核兜底就是为它存在的；这段逻辑若被删掉，
+    这里必须变红。
+    """
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    full = [{"full_name": f"owner{i}/repo{i}", "name": f"repo{i}",
+             "owner": {"login": f"owner{i}"}, "permission": {}} for i in range(100)]
+    full += [{"full_name": "x/missing-a", "name": "missing-a", "owner": {"login": "x"},
+              "permission": {}},
+             {"full_name": "x/missing-b", "name": "missing-b", "owner": {"login": "x"},
+              "permission": {}}]
+    urls = []
+
+    def fake_req(method, url, token="", body=None, with_headers=False):
+        urls.append(url)
+        if url.endswith("/user"):
+            payload = {"login": "probe-login"}
+        else:
+            import urllib.parse
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            page, per = int(q["page"][0]), int(q["per_page"][0])
+            if per == 100:
+                # 第二页空返回：模拟上游只给了 100 条
+                payload = full[:100] if page == 1 else []
+            else:
+                payload = full[(page - 1) * per: page * per]
+        return (payload, {"total_count": "102"}) if with_headers else payload
+
+    with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req):
+        result = fetch_repos_with_role("tok")
+
+    names = [r["full_name"] for r in result]
+    assert len(names) == 102, f"复核应补齐到 102 条，实际 {len(names)}"
+    assert "x/missing-a" in names and "x/missing-b" in names, "缺的仓必须通过 per_page=50 补回"
+    assert any("per_page=50" in u for u in urls), "只有真发过复核请求才算补齐"
+
+
+def test_req_with_headers_keeps_headers_after_pat_scope_fallback():
+    """PAT 作用域 403 回落成功后仍要带响应头，否则 total_count 校验被静默跳过。"""
+    from src.domains.mgmt.user import repo_manager as rm
+
+    class _Resp:
+        def __init__(self, code, text, payload):
+            self.status_code = code
+            self.text = text
+            self.headers = {"total_count": "7"} if code == 200 else {}
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    first = _Resp(403, "forbidden", None)
+    second = _Resp(200, '[{"full_name": "a/b"}]', [{"full_name": "a/b"}])
+
+    def fake_retry(method, url, token, resp, send):
+        return send("alt-token")
+
+    with patch.object(rm._requests, "get", side_effect=[first, second]), \
+            patch.object(rm, "retry_pat_scope_403", side_effect=fake_retry):
+        data, headers = rm._req("GET", "https://gitcode.com/api/v5/user/repos",
+                                token="pat", with_headers=True)
+
+    assert data == [{"full_name": "a/b"}]
+    assert headers == {"total_count": "7"}, f"回落丢了响应头：{headers!r}"
+
+
 def _host_repo_mocks():
     from src.domains.mgmt.vcs import GitCodeProvider
     return [

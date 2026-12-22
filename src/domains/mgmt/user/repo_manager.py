@@ -637,9 +637,12 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
             # OAuth 令牌重试一次（403 表示未被受理，写操作重试安全）；仍失败则按原样抛原始错误。
             # 判据/留痕/审计/指标/异常重建都在共享入口里（架构守护 A8）。
             _retried = retry_pat_scope_403(
-                method, url, token, resp, lambda _t: _req(method, url, _t, body))
+                method, url, token, resp,
+                lambda _t: _req(method, url, _t, body, with_headers=with_headers))
             if _retried is not None:
-                return (_retried, None) if with_headers else _retried
+                # 回落成功时同样带上响应头：调用方按 total_count 校验条数的，
+                # 拿到 None 会把校验当成「上游没报数」静默跳过。
+                return _retried
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
@@ -960,8 +963,8 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             break
         page += 1
 
-    if expected and len(repos) != expected:
-        log.warning(f"fetch_repos 条数不符 total_count={expected} unique={len(repos)} "
+    if expected and len(repos) < expected:
+        log.warning(f"fetch_repos 条数少于 total_count={expected} unique={len(repos)} "
                     f"(current_user={current_user})，换 per_page=50 复核补齐")
         page = 1
         while len(repos) < expected:
@@ -974,9 +977,13 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             if len(items) < 50:
                 break
             page += 1
-        if len(repos) != expected:
+        if len(repos) < expected:
             log.error(f"fetch_repos 复核后仍缺条 total_count={expected} unique={len(repos)} "
                       f"(current_user={current_user})")
+    elif expected and len(repos) > expected:
+        # 只可能是上游 total_count 报小了；这里不去补拉，留在日志里供对账。
+        log.info(f"fetch_repos 去重后条数多于 total_count={expected} unique={len(repos)} "
+                 f"(current_user={current_user})，按上游实际返回为准")
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
 
