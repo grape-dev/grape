@@ -110,9 +110,12 @@ def test_session_source_seq_derivation_precedes_early_returns():
     # 签名里的依赖注入参数不是执行顺序的一部分，从函数体首语句起算。
     body = "\n".join(src.splitlines()[fn.body[0].lineno - 1:fn.end_lineno])
     anchor = body.index("_a2a_ref_seq = _a2a_source_event_seq(")
-    assert anchor < body.index("_cross_pipeline_handoff"), \
+    # 显式依赖容器把依赖绑定在函数头部；从会话兜底之后起算顺序，避免头部绑定
+    # （`_cross_pipeline_handoff = deps._cross_pipeline_handoff`）干扰锚点定位。
+    tail = body[anchor:]
+    assert 0 < tail.index("_cross_pipeline_handoff"), \
         "跨流水线 redirect 早于会话兜底，source_seq 会落 0"
-    assert anchor < body.index("if _idem_key:"), \
+    assert tail.index("if _idem_key:") > 0, \
         "幂等命中查库早于会话兜底，命中响应拿不到 source_seq"
-    assert anchor < body.index("_a2a_guard_skip_response("), \
+    assert tail.index("_a2a_guard_skip_response(") > 0, \
         "门禁跳过早于会话兜底，跳过响应拿不到 source_seq"
