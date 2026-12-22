@@ -40,7 +40,9 @@ NOTE_MIN_INTERVAL_SECONDS = 30.0
 STATE_CACHE_TTL_SECONDS = 30.0
 
 #: 进程内缓存硬上限（防御异常高基数调用方导致常驻 worker 内存单调增长）。
+#: 来源=五源登记：<undecided: 需要常驻进程活跃键基数与单条状态内存峰值实测>。
 STATE_CACHE_MAX_ENTRIES = 4096
+#: 来源=五源登记：<undecided: 需要写台账节流键基数峰值实测>。
 NOTE_THROTTLE_MAX_ENTRIES = 4096
 
 STATE_MISSING = PR_STATUS_MISSING

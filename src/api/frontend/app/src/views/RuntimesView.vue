@@ -3076,11 +3076,19 @@ function isBroadcastEnabled(rt) {
   return Number(rt.broadcast_enabled) !== 0
 }
 // Issue #7586：安装态按后端派生的 install_state 显示（旧后端无该字段时退回 installed 布尔），
-// 未安装时把引擎自身报的缺失原因一并标出，省得运维只看到「否」还要去翻注册日志。
+// 未安装时把后端稳定原因码映射到 i18n 文案，绝不直接把后端自由诊断文本拼进界面。
+function installReasonText(rt) {
+  if (!rt) return ''
+  const code = String(rt.reason_code || '')
+  const allowed = ['cli_missing', 'permission_denied', 'probe_timeout', 'probe_failed', 'unavailable']
+  const key = allowed.indexOf(code) >= 0 ? code : (rt.reason ? 'unavailable' : '')
+  return key ? t('label.install_reason.' + key) : ''
+}
 function installStateText(rt) {
   if (!rt) return t('label.no')
   if (rt.install_state === 'missing') {
-    return rt.reason ? t('label.not_installed') + ' · ' + rt.reason : t('label.not_installed')
+    const reasonText = installReasonText(rt)
+    return reasonText ? t('label.not_installed') + ' · ' + reasonText : t('label.not_installed')
   }
   return rt.installed ? t('label.yes') : t('label.no')
 }

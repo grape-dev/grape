@@ -16,6 +16,22 @@ from src.kernel.db import t_runtime
 from src.domains.contracts.runtime_service import RuntimeService
 
 
+def derive_install_reason_code(reason: Any) -> str:
+    """把后端 backend_reason 自由文本收敛成稳定枚举码，供前端 i18n 文案映射（Issue #7586）。"""
+    text = str(reason or "").strip().lower()
+    if not text:
+        return ""
+    if any(k in text for k in ("cli not found", "not found in path", "engine not installed", "not installed", "missing")):
+        return "cli_missing"
+    if any(k in text for k in ("permission", "denied", "forbidden")):
+        return "permission_denied"
+    if any(k in text for k in ("timeout", "timed out")):
+        return "probe_timeout"
+    if any(k in text for k in ("probe", "failed", "error", "unavailable")):
+        return "probe_failed"
+    return "unavailable"
+
+
 class RuntimeServiceLocal(RuntimeService):
     """同实例模式：直接查 grape_runtime schema（SQLite 用 rt_ 前缀）。"""
 
@@ -127,6 +143,7 @@ class RuntimeServiceLocal(RuntimeService):
             for row in out:
                 row["install_state"] = derive_install_state(row.get("installed"))
                 row["reason"] = row.get("backend_reason") or ""
+                row["reason_code"] = derive_install_reason_code(row["reason"])
             return out
 
     def get_issue_state(self, repo_key: str, issue_number: int) -> dict:

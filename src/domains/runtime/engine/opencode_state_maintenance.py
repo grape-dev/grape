@@ -90,6 +90,7 @@ class _ScanCache:
 
 _growth_state = _GrowthState()
 _SCAN_CACHE = _ScanCache()
+#: 来源=五源登记：<undecided: 需要默认库体积扫描调用频率与单次成本实测>。
 _SCAN_TTL = 60.0
 
 
