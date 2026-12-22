@@ -284,9 +284,10 @@ class TestBuildProjectInfoTokenPassing:
 class TestCapHelper:
     def test_empty_returns_na(self):
         from src.domains.runtime.project_info.builder import _cap
-        assert _cap("", 100) == "N/A"
-        assert _cap(None, 100) == "N/A"
-        assert _cap("   ", 100) == "N/A"
+        # Issue #3439：非降级真空占位从裸 N/A 改为「N/A（无对应内容）」
+        assert _cap("", 100) == "N/A（无对应内容）"
+        assert _cap(None, 100) == "N/A（无对应内容）"
+        assert _cap("   ", 100) == "N/A（无对应内容）"
 
     def test_within_limit_returns_original(self):
         from src.domains.runtime.project_info.builder import _cap
