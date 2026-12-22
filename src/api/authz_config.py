@@ -120,23 +120,40 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
         from src.domains.mgmt.user.org_db import is_org_personal
 
         if is_org_personal(org_id):
-            # 个人空间的仓库在 managed_repos.org_id 为空；按当前用户个人仓口径取。
+            # 个人空间：展示该用户全部可见托管仓（含已关联团队），scope 取统一解析。
             from src.domains.mgmt.user import db as user_db
 
             rows = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=True)
-            names = sorted({str(r.get("repo_name") or r.get("full_name") or "").split("/")[-1]
-                            for r in rows
-                            if (r.get("repo_name") or r.get("full_name"))
-                            and not str(r.get("org_id") or "").strip()})
-            return {"items": [{"name": n} for n in names if n]}
+            from src.api.authz_pep_guard import resolve_repo_scope
+            items, seen = [], set()
+            for r in rows:
+                name = str(r.get("repo_name") or "").split("/")[-1]
+                if not name or name in seen:
+                    continue
+                rk = str(r.get("repo_key") or "")
+                scope = resolve_repo_scope(rk) if rk else ""
+                items.append({"name": name, "repo_key": rk,
+                              "scope": scope or f"org:{org_id}/repo:{name}"})
+                seen.add(name)
+            return {"items": items}
         from src.api.db_setup import db, db_lock
+        from src.api.authz_pep_guard import resolve_repo_scope
 
         with db_lock:
             rows = db.execute(
-                "SELECT DISTINCT repo_name FROM managed_repos WHERE org_id=? ORDER BY repo_name",
+                "SELECT DISTINCT repo_key, repo_name FROM managed_repos"
+                " WHERE org_id=? ORDER BY repo_name",
                 (org_id,),
             ).fetchall()
-        return {"items": [{"name": str(r[0])} for r in rows if r and r[0]]}
+        items = []
+        for r in rows:
+            if not r or not r[1]:
+                continue
+            rk = str(r[0] or "")
+            name = str(r[1])
+            items.append({"name": name, "repo_key": rk,
+                          "scope": resolve_repo_scope(rk) if rk else f"org:{org_id}/repo:{name}"})
+        return {"items": items}
 
     return _run(run)
 
@@ -230,7 +247,8 @@ def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_
 def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
-        keep = {"org-owner", "org-admin", "org-member", "repo-admin", "repo-viewer"}
+        keep = {"personal-owner", "org-owner", "org-admin", "org-member",
+                "repo-viewer", "repo-developer", "repo-maintainer", "repo-admin"}
         items = []
         for r in authz_local.list_roles(org_id):
             code = str(r.get("code") or "")
@@ -248,7 +266,8 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
                 except Exception:  # noqa: BLE001
                     r["role_domain"] = "unknown"
             else:
-                r["role_domain"] = "org" if code.startswith("org-") else "repo"
+                r["role_domain"] = ("org" if code.startswith(("org-", "personal-"))
+                                    else "repo")
             items.append(r)
         return {"items": items}
 
@@ -478,6 +497,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
                 names[org_id] = {str(r.get("code") or ""): str(r.get("name_zh") or r.get("code") or "")
                                  for r in authz_local.list_roles(org_id)}
             b["bundle_name"] = names.get(org_id, {}).get(key[1], key[1])
+            b["granted_by"] = str(b.get("granted_by") or "")
             b["scope_org"] = ""
             b["scope_repo"] = ""
             if org_id:
@@ -556,17 +576,28 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
             return authz_local.revoke(subject=req.subject, bundle=req.bundle,
                                     scope=req.scope, org_id=req.org_id)
         # 角色域必须与作用域一致：组织级作用域不能授仓库角色，反之亦然。
-        if "/repo:" not in req.scope and str(req.bundle).startswith("repo-"):
+        # 个人空间是组织作用域携带仓库读基线，允许其保留 repo 角色（仍不经 API 授 owner）。
+        org_scope_id = req.org_id
+        if not org_scope_id and str(req.scope).startswith("org:"):
+            org_scope_id = str(req.scope)[4:].split("/repo:", 1)[0]
+        personal_org = False
+        if req.scope.startswith("org:") and "/repo:" not in req.scope and str(req.bundle).startswith("repo-"):
+            try:
+                from src.domains.mgmt.user.org_db import is_org_personal
+                personal_org = bool(org_scope_id and is_org_personal(org_scope_id))
+            except Exception:  # noqa: BLE001
+                personal_org = False
+        if "/repo:" not in req.scope and str(req.bundle).startswith("repo-") and not personal_org:
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "BUNDLE_SCOPE_MISMATCH",
                 "message": "仓库角色必须授到 org:<id>/repo:<name> 作用域",
             })
-        if "/repo:" in req.scope and str(req.bundle).startswith("org-"):
+        if "/repo:" in req.scope and str(req.bundle).startswith(("org-", "personal-")):
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "BUNDLE_SCOPE_MISMATCH",
                 "message": "组织角色不能授到仓库作用域",
             })
-        if req.bundle == "org-owner":
+        if req.bundle in ("org-owner", "personal-owner"):
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "OWNER_TRANSFER_REQUIRED",
                 "message": "Owner can only be changed through organization ownership transfer",

@@ -162,3 +162,18 @@ def test_missing_dsn_exits_config(authz, monkeypatch):
     monkeypatch.setattr(reconcile, "_dsn", lambda: "")
     monkeypatch.setattr(sys, "argv", ["authz_reconcile.py", "--diff"])
     assert reconcile.main() == 2
+
+def test_personal_org_owner_converges_to_personal_owner(authz, monkeypatch, tmp_path):
+    service = authz
+    facts = {
+        "accounts": [{"id": "u-1", "status": 1}],
+        "orgs": [{"id": "o-p", "owner_id": "u-1", "is_personal": 1}],
+        "members": [],
+        "personal_repos": [],
+    }
+    rc = _run(monkeypatch, facts, ["--apply-full", "--backup-out", str(tmp_path / "b.json")])
+    assert rc == 0
+    assert _active(service, "org:o-p", "grape:u-1") == ["personal-owner"]
+    diff_path = tmp_path / "d.json"
+    assert _run(monkeypatch, facts, ["--diff", "--report-out", str(diff_path)]) == 0
+    assert _report(diff_path)["changes"] == []

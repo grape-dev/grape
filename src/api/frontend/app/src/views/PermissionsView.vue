@@ -13,7 +13,15 @@
       <div v-if="error" class="perm-err">{{ error }}</div>
 
       <template v-if="tab === 'org'">
-        <div class="cd" v-if="canRole">
+        <div class="cd" v-if="isPersonal">
+          <div class="cd-h"><h2>{{ t('personal_space_title') }}</h2></div>
+          <p class="tx t2">{{ t('personal_space_owner_hint') }}</p>
+          <div v-if="repos.length" class="perm-caps">
+            <span v-for="repo in repos" :key="repo" class="perm-chip">{{ repo }}</span>
+          </div>
+          <p v-else class="tx t2">{{ t('personal_space_no_repos') }}</p>
+        </div>
+        <div class="cd" v-if="canRole && !isPersonal">
           <div class="cd-h"><h2>{{ t('roles_permissions') }}</h2></div>
           <p class="tx t2">{{ t('roles_readonly_hint') }}</p>
 
@@ -111,7 +119,7 @@
             </table>
           </div>
 
-          <div class="cd" v-if="canMember">
+          <div class="cd" v-if="canMember && !isPersonal">
             <div class="cd-h"><h2>{{ t('grant_role') }}</h2></div>
             <div class="srow">
               <label>{{ t('member') }}</label>
@@ -323,6 +331,7 @@ const caps = ref([])
 const bindings = ref([])
 const tokens = ref([])
 const repos = ref([])
+const repoScopeMap = ref({})
 const error = ref('')
 // 首帧一律不可见：effective 返回 allow=true 前，页面不渲染可操作态（fail-closed）。
 const { accessStates, canRole, canMember, canRead, loadAccess } = useAccessGate(API, orgId)
@@ -349,8 +358,11 @@ function scopeLabel(scope) {
 const preselectKey = ref('')
 const preselectMember = ref('')
 const scopeRepo = _scopeRepo
-const { grouped, scopeOf, roleName, memberOrgExtras, memberOrgConflicts, memberRepoGrants } =
+const { grouped, scopeOf: _fallbackScopeOf, roleName, memberOrgExtras, memberOrgConflicts, memberRepoGrants } =
   createPermissionHelpers({ t, bindings, orgId, categoryLabel })
+const scopeOf = (kind, repo) => (
+  (kind === 'repo' && repo && repoScopeMap.value[repo]) || _fallbackScopeOf(kind, repo)
+)
 function setTab(name) {
   tab.value = name
   if (location.pathname.indexOf('/app/permissions/') >= 0) {
@@ -403,7 +415,12 @@ async function loadOrg() {
   members.value = m.items || []
   caps.value = c.items || []
   if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
-  repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
+  const rpItems = rp.items || []
+  repos.value = rpItems.map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
+  repoScopeMap.value = Object.fromEntries(
+    rpItems.filter((x) => (x.name || x.repo_name) && x.scope)
+      .map((x) => [x.name || x.repo_name, x.scope]),
+  )
   tokens.value = tk.items || []
   await loadKeyScopes(tokens.value)
   if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {

@@ -790,7 +790,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     # 仍查不到则在 404 里回带 task_id_fallback 结构化提示，不静默丢失定位线索。
     # 回退数据与成功分支同口径：写入 detail 前先按任务所属仓库校验访问权，未授权
     # 随 403 收口，不把 repo_key/resolved_seq 暴露给无权用户。
-    from src.api.deps import check_repo_access
+    from src.api.deps import guard_repo_read
     _task_id_fallback = None
     if not row and task_id:
         _task_id_fallback = {"requested_seq": seq, "task_id": task_id,
@@ -803,7 +803,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 if _tr:
                     _fb_repo = _tr[0] or ""
                     _fb_seq = int(_tr[1] or 0)
-                    check_repo_access(user, _fb_repo)
+                    if _fb_repo:
+                        guard_repo_read(user, "repo.pipeline.read", _fb_repo)
                     _task_id_fallback.update({"repo_key": _fb_repo, "resolved_seq": _fb_seq})
                     if _fb_seq > 0:
                         c.execute(f"SELECT {_select_cols} FROM events WHERE seq=?", (_fb_seq,))
@@ -835,7 +836,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             _detail["task_id_fallback"] = _task_id_fallback
         raise HTTPException(status_code=404, detail=_detail)
 
-    check_repo_access(user, row[1] or "")
+    if row[1]:
+        guard_repo_read(user, "repo.pipeline.read", row[1] or "")
 
     import json
     from src.kernel.repo_key import from_repo_key
@@ -3732,8 +3734,9 @@ class A2ARedoBody(BaseModel):
 def a2a_redo_scene(seq: int, user: dict = Depends(require_no_session_token)):
     """A2A 补发弹窗的场景信息（a2a-redo-button-design.md §2）。"""
     evt = _load_event(seq)
-    from src.api.deps import check_repo_access
-    check_repo_access(user, evt.get("repo_key", "") or "")
+    from src.api.deps import guard_repo_read
+    if evt.get("repo_key"):
+        guard_repo_read(user, "repo.pipeline.read", evt.get("repo_key", "") or "")
     issue_id = (evt.get("issue_id") or "").lstrip("#")
     repo_key = evt.get("repo_key", "") or ""
     agents_in_scene: list = []
@@ -4926,8 +4929,8 @@ def list_events(owner: str, repo: str,
         if _tok_repo and not any(same_repo_key(_tok_repo, _k) for _k in _cand):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
 
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import guard_repo_read
+    guard_repo_read(user, "repo.pipeline.read", repo_key)
 
     from src.kernel.session_manager import db_lock
 

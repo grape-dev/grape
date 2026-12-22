@@ -636,6 +636,9 @@ CREATE TABLE IF NOT EXISTS user_repos (
     is_admin INTEGER DEFAULT 0,
     is_join INTEGER DEFAULT 0,            -- 该用户是否已「加入」该仓库（用户级状态）
     created_at TEXT DEFAULT '',           -- GitCode 仓库创建时间（同级内按新建时间倒序用）
+    vcs_role TEXT DEFAULT '',             -- 上游 VCS 角色快照（admin/maintainer/developer/read/none）
+    vcs_role_state TEXT DEFAULT '',       -- 快照三态：ok/denied/unknown/none
+    vcs_role_at TEXT DEFAULT '',          -- 快照时间
     synced_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY (user_id, repo_key)
 )
@@ -5358,6 +5361,15 @@ def init_user_repos_table():
         return
     with db_lock:
         db.execute(_USER_REPOS_DDL)
+        for _col, _ddl in (
+            ("vcs_role", "ALTER TABLE user_repos ADD COLUMN vcs_role TEXT DEFAULT ''"),
+            ("vcs_role_state", "ALTER TABLE user_repos ADD COLUMN vcs_role_state TEXT DEFAULT ''"),
+            ("vcs_role_at", "ALTER TABLE user_repos ADD COLUMN vcs_role_at TEXT DEFAULT ''"),
+        ):
+            try:
+                db.execute(_ddl)
+            except Exception:  # noqa: BLE001 - 列已存在（SQLite/MySQL 两侧幂等）
+                pass
         _mg_db.commit()
 
 def _ensure_favorites_user_id_text():

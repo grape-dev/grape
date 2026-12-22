@@ -319,10 +319,9 @@ def _scope(entry: Entry, params: dict, user: dict) -> str:
         repo = params.get("repo") or params.get("repo_name") or ""
         if not owner or not repo:
             return ""
-        from src.api.authz_pep_guard import _resolve_org_id
+        from src.api.authz_pep_guard import resolve_scope
 
-        org = _resolve_org_id(owner, repo) or owner
-        return f"org:{org}/repo:{repo}"
+        return resolve_scope(owner, repo)
     if entry.scope_kind == "self":
         return f"self:{user.get('id') or ''}"
     return "platform"

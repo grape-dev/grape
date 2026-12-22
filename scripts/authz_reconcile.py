@@ -39,7 +39,9 @@ from collections import defaultdict
 from pathlib import Path
 
 ROLE_MAP = {"owner": "org-owner", "admin": "org-admin", "member": "org-member"}
-ORG_BUNDLES = tuple(sorted(set(ROLE_MAP.values())))
+ROLE_MAP_PERSONAL = {"owner": "personal-owner", "admin": "org-admin", "member": "org-member"}
+_OWNER_BUNDLES = ("org-owner", "personal-owner")
+ORG_BUNDLES = tuple(sorted(set(ROLE_MAP.values()) | {"personal-owner"}))
 ORG_BUNDLE_SQL = ",".join("?" for _ in ORG_BUNDLES)
 
 EXIT_OK = 0
@@ -77,19 +79,25 @@ def _facts(dsn: str) -> dict:
 def _desired(facts: dict) -> tuple[dict, dict]:
     """业务事实 → subject 在组织 scope 的期望角色（owner 优先）。"""
     desired: dict[str, dict[str, str]] = defaultdict(dict)
-    owner_of = {str(o["id"]): str(o.get("owner_id") or "") for o in facts["orgs"]}
+    owner_of, personal = {}, {}
+    for o in facts["orgs"]:
+        org_id = str(o["id"])
+        owner_of[org_id] = str(o.get("owner_id") or "")
+        personal[org_id] = bool(int(o.get("is_personal") or 0))
     for org_id, uid in owner_of.items():
         if uid:
-            desired[f"grape:{uid}"][org_id] = "org-owner"
+            desired[f"grape:{uid}"][org_id] = (
+                "personal-owner" if personal.get(org_id) else "org-owner")
     for m in facts["members"]:
         uid = str(m.get("user_id") or "")
         org_id = str(m.get("org_id") or "")
         if not uid or not org_id:
             continue
-        role = ROLE_MAP.get(str(m.get("role") or "member").lower())
+        role_key = str(m.get("role") or "member").lower()
+        role = (ROLE_MAP_PERSONAL if personal.get(org_id) else ROLE_MAP).get(role_key)
         if not role:
             continue
-        if desired[f"grape:{uid}"].get(org_id) == "org-owner":
+        if desired[f"grape:{uid}"].get(org_id) in _OWNER_BUNDLES:
             continue
         desired[f"grape:{uid}"][org_id] = role
     return desired, owner_of
@@ -128,7 +136,7 @@ def _mark_protected(changes: list[dict], owner_counts: dict[str, int]) -> tuple[
     kept: list[dict] = []
     protected: list[dict] = []
     for ch in changes:
-        if ch["bundle"] == "org-owner":
+        if ch["bundle"] in _OWNER_BUNDLES:
             count = owner_counts.get(ch["scope"], 0)
             if ch["action"] == "add":
                 owner_counts[ch["scope"]] = count + 1
@@ -153,7 +161,7 @@ def _build_plan(membership_sync, desired: dict, orgs: list, conn, only_add: bool
         owner_counts[scope] = 0
         for r in rows:
             current[str(r["external_ref"])].append(str(r["code"]))
-            if str(r["code"]) == "org-owner":
+            if str(r["code"]) in _OWNER_BUNDLES:
                 owner_counts[scope] += 1
         refs = set(current)
         for ref, roles in desired.items():

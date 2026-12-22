@@ -64,4 +64,5 @@ def test_seed_keeps_system_bundles_present(authz_db):
 
     authz_db.seed_min()
     codes = {r["code"] for r in facade.list_roles("")}
-    assert {"org-owner", "org-admin", "org-member", "repo-admin", "repo-viewer"} <= codes
+    assert {"org-owner", "org-admin", "org-member",
+            "repo-viewer", "repo-developer", "repo-maintainer", "repo-admin"} <= codes

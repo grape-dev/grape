@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from src.domains.authz import db, service
+from src.domains.authz import db, membership_sync, service
 
 
 def init() -> dict:
@@ -93,6 +93,27 @@ def upsert_subject(external_ref: str, kind: str = "human", op: str = "upsert") -
     if op == "enable":
         service.set_subject_status(external_ref, "active")
     return {"id": sid, "status": "active"}
+
+
+def owner_bundle_for_org(org_id: str) -> str:
+    """个人空间 owner 默认角色 = personal-owner；团队 = org-owner。"""
+    return membership_sync.owner_bundle_for_org(org_id)
+
+
+def sync_owner_binding(org_id: str, user_id: str) -> None:
+    """mgmt 组织/成员变更后收敛 owner 绑定（个人空间写 personal-owner）。"""
+    membership_sync.sync_owner(org_id, user_id)
+
+
+def sync_vcs_role(user_id, repo_key: str, *, trigger: str = "") -> dict:
+    """按上游 VCS 角色快照收敛仓库级 sync 绑定（best-effort）。"""
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.sync_user_repo(user_id, repo_key, trigger=trigger)
+
+
+def backfill_vcs_roles(*, dry_run: bool = False, limit: int = 0) -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.backfill_vcs_roles(dry_run=dry_run, limit=limit)
 
 
 def get_org_default(org_id: str) -> dict:

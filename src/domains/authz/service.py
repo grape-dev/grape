@@ -143,12 +143,11 @@ CAP_LABELS_ZH: dict[str, str] = {
 }
 
 BUNDLE_LABELS_ZH: dict[str, str] = {
+    "personal-owner": "个人空间所有者",
     "repo-viewer": "浏览者（只读）",
+    "repo-developer": "开发者（内容写入）",
+    "repo-maintainer": "维护者（内容治理）",
     "repo-admin": "仓库管理员（全部）",
-    "repo-reporter": "参与者（可提 Issue / 评论）",
-    "repo-writer": "开发者（可推送代码）",
-    "repo-maintainer": "维护者（可合并 / 评审）",
-    "repo-owner": "管理员（仓库所有者）",
 
     "org-owner": "组织所有者",
     "org-admin": "组织管理员",
@@ -427,6 +426,13 @@ def bundle_caps(bundle: dict, cap_map: dict[str, dict] | None = None) -> set[str
     return {r["capability_code"] for r in rows}
 
 
+_OWNER_BUNDLES = {"org-owner", "personal-owner"}
+
+
+def _is_owner_bundle(bundle: dict | None) -> bool:
+    return bool(bundle and str(bundle.get("code") or "") in _OWNER_BUNDLES)
+
+
 def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
           exclusions: list[str] | None = None, granted_by: str = "system",
           org_id: str = "", valid_until: float | None = None,
@@ -440,7 +446,7 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     bundle = get_bundle(bundle_code, org_id) or get_bundle(bundle_code, "")
     if not bundle:
         raise ValueError(f"UNKNOWN_BUNDLE: {bundle_code}")
-    if bundle.get("code") == "org-owner":
+    if _is_owner_bundle(bundle):
         _gb = str(granted_by or "")
         if _gb and _gb != "system":
             for _k in ("external_ref", "id"):
@@ -518,11 +524,12 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     ).fetchone()
     if not cur:
         return {"revoked": 0}
-    if bundle.get("code") == "org-owner" and "/repo:" not in scope_ref:
+    if _is_owner_bundle(bundle) and "/repo:" not in scope_ref:
         row = c.execute(
             "SELECT COUNT(*) AS n FROM grape_t_auth_binding b"
             " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
-            " WHERE b.scope_ref=? AND b.status='active' AND u.code='org-owner'",
+            " WHERE b.scope_ref=? AND b.status='active'"
+            " AND u.code IN ('org-owner','personal-owner')",
             (scope_ref,),
         ).fetchone()
         if int((dict(row).get("n") if row else 0) or 0) <= 1:
@@ -1148,7 +1155,8 @@ def delete_bundle(code: str, org_id: str = "") -> dict:
 def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = None) -> list[dict]:
     sql = (
         "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
-        " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until"
+        " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until,"
+        " b.granted_by"
         " FROM grape_t_auth_binding b"
         " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
         " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
@@ -1176,7 +1184,8 @@ def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None
     placeholders = ",".join("?" for _ in refs)
     sql = (
         "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
-        " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until"
+        " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until,"
+        " b.granted_by"
         " FROM grape_t_auth_binding b"
         " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
         " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
@@ -1271,6 +1280,9 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.code.read", "repo", "code", "read", 0, "any"),
     ("repo.code.push", "repo", "code", "push", 1, "any"),
     ("repo.code.delete", "repo", "code", "delete", 1, "any"),
+    # 标签 / 里程碑治理（maintainer 及以上）
+    ("repo.label.write", "repo", "label", "write", 1, "jwt|key"),
+    ("repo.milestone.write", "repo", "milestone", "write", 1, "jwt|key"),
     ("repo.issue.read", "repo", "issue", "read", 0, "any"),
     ("repo.issue.create", "repo", "issue", "create", 1, "any"),
     ("repo.issue.delete", "repo", "issue", "delete", 1, "any"),
@@ -1370,10 +1382,28 @@ def seed_min() -> None:
 
     for code, actions, exclude in (
         ("repo-viewer", ["repo.*.read"], []),
+        ("repo-developer", [
+            "repo.*.read",
+            "repo.code.push",
+            "repo.issue.create", "repo.issue.update",
+            "repo.comment.create", "repo.comment.update",
+            "repo.pull_request.create", "repo.pull_request.update",
+        ], []),
+        ("repo-maintainer", [
+            "repo.*.read",
+            "repo.code.push", "repo.code.delete",
+            "repo.issue.create", "repo.issue.update",
+            "repo.issue.close", "repo.issue.delete",
+            "repo.comment.create", "repo.comment.update", "repo.comment.delete",
+            "repo.pull_request.create", "repo.pull_request.update",
+            "repo.pull_request.merge", "repo.pull_request.delete",
+            "repo.label.write", "repo.milestone.write",
+        ], []),
         ("repo-admin", ["repo.*"], []),
         ("org-member", ["org.member.read", "repo.*.read"], []),
-        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.*"], []),
+        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.*", "repo.*.read"], []),
         ("org-owner", ["org.*", "repo.*.read"], []),
+        ("personal-owner", ["org.*", "repo.*.read"], []),
         ("platform-admin", ["platform.*"], []),
         ("platform-operator", ["platform.audit.read", "platform.patrol.invoke"], []),
         ("platform-auditor", ["platform.audit.read"], []),

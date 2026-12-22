@@ -105,5 +105,8 @@
   "member_role": "member",
   "admin_role": "admin",
   "key": "API Key",
-  "other": "Other"
+  "other": "Other",
+  "personal_space_title": "Personal space permissions",
+  "personal_space_owner_hint": "You own this space: space management plus read-only baseline on all repos. Write access is layered by VCS role.",
+  "personal_space_no_repos": "No managed repositories yet"
 }

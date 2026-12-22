@@ -95,8 +95,10 @@ def _repo_middleware_app() -> FastAPI:
 def test_api_key_repo_policy_follows_configured_mode(monkeypatch, caplog):
     """API Key 策略受 GRAPE_AUTHZ_GLOBAL 控制：off 跳过、shadow 记流水放行、enforce 才拦。"""
     from fastapi.testclient import TestClient
-    from src.api import authz_global, authz_pep, deps
+    from src.api import authz_global, authz_pep, authz_pep_guard, deps
 
+    monkeypatch.setattr(authz_pep_guard, "resolve_scope",
+                        lambda owner, repo: f"org:{owner}/repo:{repo}")
     user = {"id": "key-owner", "auth_type": "api_key", "username": "ci"}
     monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin", lambda request: user)
     calls: list[dict] = []
