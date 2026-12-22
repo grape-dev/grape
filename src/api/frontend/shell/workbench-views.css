@@ -338,7 +338,7 @@
 #pageContent .cv #chatModelBtn.active { color: var(--wb-ink); background: var(--wb-hover); }
 #pageContent .cv #chatModelBtn > svg { flex: none; }
 #pageContent .cv .cv__engine-chevron { width: 12px; height: 12px; margin-left: -2px; color: var(--wb-subtle, var(--t3)); opacity: .9; }
-#pageContent .cv .cv__engine-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; }
+
 #pageContent .cv .cv__engine-name {
   display: inline-flex;
   align-items: baseline;

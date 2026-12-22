@@ -178,11 +178,6 @@
             :aria-label="engineAriaLabel"
             @click="togglePicker('model')"
           >
-            <span
-              v-if="engineDot(selectedEngine)"
-              class="cv__engine-dot"
-              :style="{ background: engineDot(selectedEngine) }"
-            ></span>
             <span class="cv__engine-name">
               <span class="cv__engine-primary">{{ enginePrimary || t('engine_label') }}</span>
               <span v-if="engineQualifier" class="cv__engine-qual">{{ engineQualifier }}</span>
@@ -426,7 +421,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { pluginsEnabled } from '@/lib/features'
-import { engineDotOf, loadEngineMeta } from '@/lib/engineMeta.js'
+
 import { ONBOARD_POLL_MS } from '@/lib/onboard.js'
 import { POPOVER_READY_DELAY_MS } from '@/lib/constants.js'
 
@@ -1660,13 +1655,6 @@ const engineAriaLabel = computed(function () {
   const tip = t('engine_config_tip')
   return engineLabel.value ? tip + '：' + engineLabel.value : tip
 })
-// 引擎身份色点由 /api/engines/meta 派生（前端不硬编码引擎名/颜色）。
-// state 非响应式，meta 到达后靠这个标记重算；缺色时退回纯文字。
-const engineMetaReady = ref(false)
-function engineDot(b) {
-  if (!engineMetaReady.value || !b) return ''
-  return engineDotOf(b.name || b.display_name || '')
-}
 const backends = ref([])
 // Issue: chat engine picker showed "loading..." forever when the engine list
 // legitimately came back empty (pure-scheduler deployment with no engines at
@@ -2280,9 +2268,6 @@ onMounted(function () {
   G.window._currentView = 'chat'
   loadConversations(true)
   loadConfigData()
-  loadEngineMeta().then(function () {
-    engineMetaReady.value = true
-  })
   G.window.addEventListener('resize', onPickerResize)
   G.document.addEventListener('click', onPickerDocClick, true)
   // Issue #5445：监听消息容器滚动，维护底部判定与「回到底部」按钮显隐。
