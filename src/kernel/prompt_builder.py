@@ -2649,12 +2649,13 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
 
     fallback = config.get("fallback_scene") or ""
     if fallback not in valid_ids:
-        config["fallback_scene"] = scenes[0]["id"] if scenes else ""
         if config.get("use_fallback_as_default"):
-            # 兜底失效 → 开关不可再依赖该场景，收敛 false 并留痕，避免死单。
-            config["use_fallback_as_default"] = False
+            # 开关开启时不再静默回退/自动改选：保留原兜底配置与开关状态，
+            # 由建单/派发链路直接报错，直到管理员修复兜底场景。
             log.warning(f"RecommendConfig: use_fallback_as_default_unavailable "
-                        f"repo={repo_key} scene={fallback or '-'} -> switch off")
+                        f"repo={repo_key} scene={fallback or '-'} switch stays on (no auto fallback)")
+            return None
+        config["fallback_scene"] = scenes[0]["id"] if scenes else ""
         changed = True
 
     if changed:

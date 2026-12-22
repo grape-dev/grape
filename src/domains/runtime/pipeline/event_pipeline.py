@@ -5333,31 +5333,68 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
             except Exception as _re:
                 log.warning(f"Pipeline: issue_opened scene check failed: {_re}")
                 break
-        # 无真实绑定且仓库开启「默认场景」开关 → 直接落兜底场景并跳过智能推荐；
-        # 兜底为空/失效时 get_default_fallback_scene 返回空串并留痕。
+        # 无真实绑定：开关开启时必须命中兜底场景，否则报错；开关关闭时走智能推荐
+        # （不再用仓库 dev_scene 作隐式默认）。两条路径最终都没有可用场景时一律阻断。
+        _scene_error = ""
+        _scene_error_code = ""
         if not _has_bound_scene:
             try:
-                from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
-                from src.api.session_store import set_issue_scene
-                _fallback = get_default_fallback_scene(repo_key)
-                if _fallback:
-                    set_issue_scene(repo_key, _rid, _fallback)
-                    _existing_scene = _fallback
-                    _is_recommend = False
-                    log.info(f"Pipeline: issue_opened default fallback scene "
-                             f"{_fallback} bound for {_rid}, skip recommend")
-            except Exception as _fb_err:
-                log.warning(f"Pipeline: issue_opened default fallback failed: {_fb_err}")
-        # 开关关闭/兜底失效 → 保持原行为：回落到仓库默认 dev_scene（无则走推荐）。
-        if not _existing_scene:
-            try:
-                from src.api.session_store import get_issue_scene
-                _existing_scene, _ = get_issue_scene(repo_key, _rid)
-                if _existing_scene:
-                    _is_recommend = False
-                    log.info(f"Pipeline: issue_opened 回退仓库默认场景 {_existing_scene}，跳过推荐")
-            except Exception as _re:
-                log.warning(f"Pipeline: issue_opened dev_scene fallback failed: {_re}")
+                from src.domains.mgmt.public import get_scene_recommend_config  # 跨域走 owner public
+                _rcfg = get_scene_recommend_config(repo_key) or {}
+                _switch_on = bool(_rcfg.get("use_fallback_as_default"))
+            except Exception as _ce:
+                log.warning(f"Pipeline: issue_opened scene switch read failed: {_ce}")
+                _switch_on = None
+                _scene_error = f"读取仓库默认场景开关配置失败，已阻止派发：{_ce}"
+                _scene_error_code = "scene_config_unavailable"
+            if not _scene_error and _switch_on:
+                try:
+                    from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
+                    from src.api.session_store import set_issue_scene
+                    _fallback = get_default_fallback_scene(repo_key)
+                    if _fallback:
+                        set_issue_scene(repo_key, _rid, _fallback)
+                        _existing_scene = _fallback
+                        _is_recommend = False
+                        log.info(f"Pipeline: issue_opened default fallback scene "
+                                 f"{_fallback} bound for {_rid}, skip recommend")
+                    else:
+                        _scene_error = ("仓库已开启默认场景开关，但兜底场景为空或已失效；"
+                                        "已阻止派发（不再回退 dev_scene 或智能推荐）")
+                        _scene_error_code = "fallback_scene_unavailable"
+                except Exception as _fb_err:
+                    log.warning(f"Pipeline: issue_opened default fallback failed: {_fb_err}")
+                    _scene_error = f"兜底场景绑定失败，已阻止派发：{_fb_err}"
+                    _scene_error_code = "scene_config_unavailable"
+            elif not _scene_error:
+                # 开关关闭：一律走智能推荐（不再用仓库 dev_scene 作隐式默认）；
+                # 仓库没有任何场景时直接阻断，不派发空转的推荐。
+                try:
+                    from src.api.pipeline_config import get_scenes
+                    _scenes = get_scenes(repo_key=repo_key)
+                except Exception as _se:
+                    log.warning(f"Pipeline: issue_opened scenes check failed: {_se}")
+                    _scenes = []
+                    _scene_error = f"读取仓库场景列表失败，已阻止派发：{_se}"
+                    _scene_error_code = "scene_config_unavailable"
+                if not _scene_error and not _scenes:
+                    _scene_error = ("仓库没有任何可用场景；已阻止派发"
+                                    "（不再执行空转的智能推荐）")
+                    _scene_error_code = "no_available_scene"
+        if _scene_error:
+            # 还缺一个可落事件的安全通道：仍以 vod + 推荐态的形态走到 dispatch_2，
+            # 建出事件后由其中的 scene_required 守卫立即 _fail_event，绝不创建任务。
+            _is_recommend = True
+            _existing_scene = ""
+            evt["_scene_required_error"] = _scene_error
+            evt["_scene_required_code"] = _scene_error_code or "scene_required"
+            log.warning(f"Pipeline: issue_opened 无可用场景，将阻断派发: {_scene_error}")
+    if evt.get("_scene_required_error"):
+        # 报错路径不再用 dev_scene 等任何场景推导入口角色，统一走通用 slot 到派发守卫失败。
+        return ("vod", "", True)
+    if _is_recommend:
+        # 智能推荐模式固定由 vod 启动（不再按仓库 dev_scene 推导入口角色）。
+        return ("vod", "", True)
     _entry = _scene_entry_role(repo_key, evt, scene_id=_existing_scene)
     return (_entry or "vod", _existing_scene, _is_recommend)
 
@@ -7206,6 +7243,10 @@ def _stage_route(state):
     return _PIPELINE_GO, state
 
 def _stage_guard(state):
+    # issue_opened 无可用场景（开关开启兜底失效 / 仓库零场景）：已在解析阶段打标，
+    # 必须跳过 agent/场景节点检查，直达派发入口落一条失败事件（不建任务、不空转推荐）。
+    if isinstance(getattr(state, "evt", None), dict) and state.evt.get("_scene_required_error"):
+        return _PIPELINE_GO, state
     # 3.3 Agent 启用检查（阶段路由后的最终 agent）
     from src.api.session_store import is_agent_enabled
     if not is_agent_enabled(state.repo_key, state.agent_type):
@@ -7215,8 +7256,12 @@ def _stage_guard(state):
         return _PIPELINE_STOP, state
     # 3.4 场景节点校验：webhook 事件路由的 agent 不在当前 Issue 场景的 pipeline nodes 里 → 拦截
     # 防止 issue_comment 等事件被路由到场景未配置的 agent（如"需求方案分析"场景只有 vod+issue，
-    # 但评论内容含 [Coding Agent] 前缀时被路由到 coding，绕过了 A2A 的 not_in_scene 检查）
-    if state._pre_issue_id and state.agent_type and state.event_type not in ("a2a_event", "cross_scene_handoff"):
+    # 但评论内容含 [Coding Agent] 前缀时被路由到 coding，绕过了 A2A 的 not_in_scene 检查）。
+    # 智能推荐模式例外：此时场景尚未确定（由 vod 启动推荐），不能按仓库 dev_scene
+    # 做 not_in_scene 拦截，否则 dev_scene 首节点不是 vod 时会误杀推荐事件。
+    if (not getattr(state, "_is_scene_recommend", False)
+            and state._pre_issue_id and state.agent_type
+            and state.event_type not in ("a2a_event", "cross_scene_handoff")):
         try:
             from src.domains.runtime.routes.webhook import _scene_node_check
             state._scene_ck = _scene_node_check(state.repo_key, state._pre_issue_id.lstrip("#"), state.agent_type)
@@ -7858,6 +7903,17 @@ def _stage_dispatch_2(state):
                    "backend": state.backend, "skill_name": state.skill_name,
                    "repo_key": from_repo_key(state.repo_key), "ok": True, "issue_id": state.issue_id,
                    "repository": state.evt["repository"]})
+
+    # issue_opened 无可用场景（开关开启兜底失效 / 仓库零场景）：事件已落库即直接置失败，
+    # 不创建任何任务，也不走智能推荐空转。该失败同样经 _fail_event 回写 issue.status。
+    _scene_required_err = str((getattr(state, "evt", None) or {}).get("_scene_required_error") or "")
+    if _scene_required_err:
+        _scene_required_code = str((getattr(state, "evt", None) or {}).get("_scene_required_code") or "scene_required")
+        _fail_event(state.seq, _scene_required_err, diag={
+            "code": _scene_required_code, "phase": "dispatch"})
+        state.result.update({"ok": False, "skipped": _scene_required_code,
+                             "error": _scene_required_err})
+        return _PIPELINE_STOP, state
 
     # Issue #3201：接管守门放在分派入口，先于引擎可用性判定。
     # 否则「引擎不可用 / 场景引擎全部离线 / 自动选机失败」等早退分支仍会建 failed task，

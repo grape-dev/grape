@@ -2037,8 +2037,9 @@ def get_default_fallback_scene(repo_key: str) -> str:
     """返回「默认场景」开关下可直接落地的兜底场景，不可用时返回空串。
 
     仅当 ``use_fallback_as_default`` 开启且兜底场景非空、仍在当前场景列表内时
-    返回该场景；否则返回空串并落 ``use_fallback_as_default_unavailable`` 日志，
-    调用方据此回落 dev_scene → 智能推荐，避免死单。
+    返回该场景；否则返回空串并落 ``use_fallback_as_default_unavailable`` 日志。
+    调用方在开关开启但本函数返回空串时必须直接阻断/报错，不得再回退到
+    dev_scene 或智能推荐（不再提供 fallback 兜底路径）。
     """
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)

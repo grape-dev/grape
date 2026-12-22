@@ -7116,21 +7116,55 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         _scene_for_precheck = body.scene_id if (body.scene_id and body.scene_id != "vod-auto") else ""
         # 兜底场景在本请求预校验与写入两处口径一致，只需读一次（配置在请求内不变）。
         _default_fallback_scene = None
+        _default_switch_on = False
         # 显式选择的场景严格拦单；以下回落的（仓库 dev_scene / 内置 default）
         # 只告警不拦——用户没有修复入口，拦了也只会得到无法处理的错误。
         # （3576aaa 语义；此段曾在 to_thread 改造提交中被误删，QA A14 判 BLOCKED）
         _scene_is_explicit = bool(_scene_for_precheck)
         if not _scene_for_precheck:
-            # 默认场景开关开启且兜底有效 → 与写入口径一致，先按兜底场景预校验。
+            # 开关开启时必须命中兜底场景；开关关闭时走智能推荐（不再用仓库
+            # dev_scene 作隐式默认）。两条路径若最终没有可用场景，一律直接报错，
+            # 不再回退到其他场景/智能推荐空转。
             try:
                 from src.domains.mgmt.public import (  # 跨域走 owner public
-                    get_repo_scene, get_default_fallback_scene)
-                _default_fallback_scene = get_default_fallback_scene(repo_key)
-                _scene_for_precheck = (_default_fallback_scene
-                                       or get_repo_scene(repo_key) or "")
+                    get_default_fallback_scene, get_scene_recommend_config)
+                _rcfg = get_scene_recommend_config(repo_key) or {}
+                _default_switch_on = bool(_rcfg.get("use_fallback_as_default"))
+                if _default_switch_on:
+                    _default_fallback_scene = get_default_fallback_scene(repo_key)
+                    if not _default_fallback_scene:
+                        raise HTTPException(status_code=400, detail={
+                            "code": 400,
+                            "message": ("仓库已开启默认场景开关，但兜底场景为空或已失效；"
+                                        "请先在仓库「智能推荐规则」中配置有效的兜底场景，"
+                                        "或显式选择场景后再建单。"),
+                            "reason_code": "fallback_scene_unavailable",
+                            "trace_id": _trace_id,
+                        })
+                    _scene_for_precheck = _default_fallback_scene
+                else:
+                    # 开关关闭：走智能推荐，不取 dev_scene；仓库零场景时下面直接报错。
+                    _scene_for_precheck = ""
+                if not _scene_for_precheck:
+                    from src.api.pipeline_config import get_scenes
+                    if not get_scenes(repo_key=repo_key):
+                        raise HTTPException(status_code=400, detail={
+                            "code": 400,
+                            "message": ("仓库当前没有任何可用场景，已阻止建单；"
+                                        "请先配置场景，或显式选择场景后再试。"),
+                            "reason_code": "no_available_scene",
+                            "trace_id": _trace_id,
+                        })
+            except HTTPException:
+                raise
             except Exception as _rs_err:
-                log.warning(f"create_task: get_repo_scene for precheck failed: {_rs_err}")
-                _scene_for_precheck = ""
+                log.warning(f"create_task: scene availability check failed: {_rs_err}")
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": f"仓库场景配置读取失败，已阻止建单：{_rs_err}",
+                    "reason_code": "scene_config_unavailable",
+                    "trace_id": _trace_id,
+                })
         # 内部字段只允许组织下派内部身份使用；外部用户即使传了也不能绕过 SRE 预检查。
         _skip_terminal_sre = bool(body.skip_terminal_sre) and is_internal(user)
         _precheck_skip_sre = bool(
@@ -7580,9 +7614,8 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                                             body.title.strip(), issue_num,
                                             trace_id=_trace_id)
     # 2) 场景选择：用户选了具体场景 → 写入 scene_id（issue_opened 读到有值则跳过推荐）
-    #    选智能推荐（vod-auto）或留空 → 仓库无默认场景时不写 scene_id → issue_opened 走智能推荐
-    #    Issue #415: 无显式场景且仓库配置默认场景（managed_repos.dev_scene）→ 回退写入，
-    #    保证对话通道创建的 Issue 详情页「流水线场景」不显示 --。
+    #    选智能推荐（vod-auto）或留空 → 开关关闭时保持空 → issue_opened 走智能推荐；
+    #    开关开启时才写入已校验的兜底场景（不再用 dev_scene 作隐式默认）。
     _scene_written = ""
     _scene_to_write = ""
     try:
@@ -7594,25 +7627,13 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             _scene_to_write = body.scene_id
             _route_info["mode"] = "explicit"
         else:
-            # 无显式场景 → 默认场景开关开启且兜底有效时优先落兜底；
-            # 否则回落到仓库默认场景（未配置则保持空，走智能推荐）。
-            try:
-                from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
-                if _default_fallback_scene is None:
-                    _default_fallback_scene = get_default_fallback_scene(repo_key)
+            # 无显式场景 → 开关开启时只使用已校验的兜底场景（写入口径与预校验一致）；
+            # 开关关闭时保持空，由 issue_opened 走智能推荐（不再写 dev_scene）。
+            # 预校验已保证：开关开启且兜底为空/失效、或仓库没有任何场景时不会到这里。
+            if _default_switch_on:
                 _scene_to_write = _default_fallback_scene or ""
                 if _scene_to_write:
                     _route_info["mode"] = "fallback_default"
-            except Exception as _fb_err:
-                log.warning(f"create_task: get_default_fallback_scene failed: {_fb_err}")
-                _scene_to_write = ""
-            if not _scene_to_write:
-                try:
-                    from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
-                    _scene_to_write = get_repo_scene(repo_key) or ""
-                except Exception as _re:
-                    log.warning(f"create_task: get_repo_scene failed: {_re}")
-                    _scene_to_write = ""
             # Issue #6092 B：任务类型前缀约束 → 默认场景不满足节点链时改派到
             # 满足链路的场景（不废弃单据；显式场景已在建单前被严格校验）。
             if _route_info.get("prefix"):

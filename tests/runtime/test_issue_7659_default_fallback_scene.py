@@ -1,8 +1,9 @@
 """Issue #7659: 仓库级「默认场景」开关（use_fallback_as_default）。
 
 覆盖：配置读写含字段/旧配置默认关闭/开启时校验、API 建单优先落兜底、
-显式场景优先、开关关闭保持原逻辑、失效回落 dev_scene 并留痕、issue_opened
-路由写绑定跳过推荐、自检不丢字段且失效收敛。
+显式场景优先、开关关闭走智能推荐（不用 dev_scene 兜底）、开关开启兜底失效时直接报错
+（不再回退）、仓库无任何场景时直接报错（不再空转智能推荐）、issue_opened 路由写绑定跳过推荐、
+自检不丢字段且不静默关开关。
 """
 import json
 import os
@@ -151,21 +152,44 @@ def test_create_task_explicit_scene_wins_over_fallback():
     assert calls and calls[-1][2] == "explicit-scene"
 
 
-def test_create_task_flag_off_keeps_dev_scene():
+def test_create_task_flag_off_ignores_dev_scene_for_recommend():
+    """开关关闭：不写 dev_scene 作为默认，保持空由 issue_opened 走智能推荐。"""
     _add_scene(DEV_SCENE)
     _add_repo(dev_scene=DEV_SCENE)
     _raw_config({"fallback_scene": "", "rules": [], "use_fallback_as_default": False})
     calls = _create_task("")
-    assert calls and calls[-1][2] == DEV_SCENE
+    assert calls == []
 
 
-def test_create_task_flag_on_invalid_fallback_falls_back_to_dev_scene():
+def test_create_task_flag_on_invalid_fallback_errors_even_with_dev_scene():
+    from fastapi import HTTPException
     _add_scene(DEV_SCENE)
     _add_repo(dev_scene=DEV_SCENE)
     _raw_config({"fallback_scene": "deleted-scene", "rules": [], "use_fallback_as_default": True})
     assert user_db.get_default_fallback_scene(REPO) == ""
-    calls = _create_task("")
-    assert calls and calls[-1][2] == DEV_SCENE
+    with pytest.raises(HTTPException) as ei:
+        _create_task("")
+    assert ei.value.status_code == 400
+    assert ei.value.detail.get("reason_code") == "fallback_scene_unavailable"
+
+
+def test_create_task_no_scenes_errors_even_when_switch_off():
+    from fastapi import HTTPException
+    _add_repo()
+    _raw_config({"fallback_scene": "", "rules": [], "use_fallback_as_default": False})
+    with pytest.raises(HTTPException) as ei:
+        _create_task("vod-auto")
+    assert ei.value.status_code == 400
+    assert ei.value.detail.get("reason_code") == "no_available_scene"
+
+
+def test_create_task_explicit_scene_ignores_invalid_fallback():
+    """显式场景优先：开关开启但兜底失效时，显式选择仍应成功。"""
+    _add_scene("explicit-scene")
+    _add_repo()
+    _raw_config({"fallback_scene": "deleted-scene", "rules": [], "use_fallback_as_default": True})
+    calls = _create_task("explicit-scene")
+    assert calls and calls[-1][2] == "explicit-scene"
 
 
 def test_issue_opened_binds_fallback_and_skips_recommend(monkeypatch):
@@ -178,6 +202,9 @@ def test_issue_opened_binds_fallback_and_skips_recommend(monkeypatch):
     monkeypatch.setattr(pipeline_config, "get_pipeline_config",
                         lambda *a, **k: {"nodes": nodes})
     monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: FB_SCENE)
+    monkeypatch.setattr(user_db, "get_scene_recommend_config",
+                        lambda rk: {"fallback_scene": FB_SCENE, "rules": [],
+                                    "use_fallback_as_default": True})
     bound = []
     monkeypatch.setattr(session_store, "set_issue_scene",
                         lambda rk, rid, sid, **k: bound.append((rid, sid)))
@@ -193,17 +220,110 @@ def test_issue_opened_binds_fallback_and_skips_recommend(monkeypatch):
 
 def test_issue_opened_without_fallback_keeps_recommend(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import session_store
+    from src.api import session_store, pipeline_config
 
     monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: "")
+    monkeypatch.setattr(user_db, "get_scene_recommend_config",
+                        lambda rk: {"fallback_scene": "", "rules": [],
+                                    "use_fallback_as_default": False})
+    monkeypatch.setattr(pipeline_config, "get_scenes",
+                        lambda *a, **k: [{"id": FB_SCENE}])
     evt = {"issue_id": "#43", "payload": {"issue": {"number": 43}}}
     agent, scene, is_recommend = ep._resolve_issue_opened_agent(
         REPO, evt, attempts=1, interval=0)
     assert scene == ""
     assert is_recommend is True
     assert agent == "vod"
+    assert not evt.get("_scene_required_error")
+
+
+def test_issue_opened_switch_on_invalid_fallback_errors(monkeypatch):
+    """开关开、兜底失效：直接阻断，不再回退 dev_scene 或智能推荐。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    from src.api import session_store
+
+    monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
+    monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: (DEV_SCENE, 0))
+    monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: "")
+    monkeypatch.setattr(user_db, "get_scene_recommend_config",
+                        lambda rk: {"fallback_scene": "gone", "rules": [],
+                                    "use_fallback_as_default": True})
+    bound = []
+    monkeypatch.setattr(session_store, "set_issue_scene",
+                        lambda rk, rid, sid, **k: bound.append((rid, sid)))
+
+    evt = {"issue_id": "#46", "payload": {"issue": {"number": 46}}}
+    agent, scene, is_recommend = ep._resolve_issue_opened_agent(
+        REPO, evt, attempts=1, interval=0)
+    assert scene == ""
+    assert agent == "vod"
+    assert bound == []
+    assert evt.get("_scene_required_error")
+    assert evt.get("_scene_required_code") == "fallback_scene_unavailable"
+
+
+def test_issue_opened_no_scenes_errors_even_when_switch_off(monkeypatch):
+    """开关关但仓库零场景：不空转智能推荐，直接阻断。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    from src.api import session_store, pipeline_config
+
+    monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
+    monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: ("", 0))
+    monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: "")
+    monkeypatch.setattr(user_db, "get_scene_recommend_config",
+                        lambda rk: {"fallback_scene": "", "rules": [],
+                                    "use_fallback_as_default": False})
+    monkeypatch.setattr(pipeline_config, "get_scenes", lambda *a, **k: [])
+
+    evt = {"issue_id": "#47", "payload": {"issue": {"number": 47}}}
+    agent, scene, is_recommend = ep._resolve_issue_opened_agent(
+        REPO, evt, attempts=1, interval=0)
+    assert scene == ""
+    assert agent == "vod"
+    assert evt.get("_scene_required_error")
+    assert evt.get("_scene_required_code") == "no_available_scene"
+
+
+def test_stage_guard_skips_scene_node_check_for_recommend(monkeypatch):
+    """智能推荐模式（场景未定）不能按仓库 dev_scene 做 not_in_scene 拦截。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    from src.api import session_store
+    import src.domains.runtime.routes.webhook as wh
+
+    monkeypatch.setattr(session_store, "is_agent_enabled", lambda *a, **k: True)
+    called = []
+    monkeypatch.setattr(wh, "_scene_node_check",
+                        lambda *a, **k: called.append("check") or {
+                            "in_scene": False, "scene_id": DEV_SCENE, "nodes": []})
+    state = ep.PipelineState(
+        raw_body=b"{}", headers={}, repo_key=REPO,
+        agent_type="vod", event_type="issue_opened", result={"ok": True},
+        _pre_issue_id="#9415", _is_scene_recommend=True, evt={})
+    tag, ns = ep._stage_guard(state)
+    assert tag is ep._PIPELINE_GO
+    assert ns is state
+    assert called == []
+
+
+def test_stage_guard_bypasses_checks_for_scene_required_error(monkeypatch):
+    """已打 scene_required 标记的事件必须绕过 not_in_scene/agent 检查，确保落失败事件。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    from src.api import session_store
+
+    called = []
+    monkeypatch.setattr(session_store, "is_agent_enabled",
+                        lambda *a, **k: called.append("agent_enabled") or False)
+    state = ep.PipelineState(
+        raw_body=b"{}", headers={}, repo_key=REPO,
+        agent_type="vod", event_type="issue_opened", result={"ok": True},
+        evt={"_scene_required_error": "无可用场景",
+             "_scene_required_code": "no_available_scene"})
+    tag, ns = ep._stage_guard(state)
+    assert tag is ep._PIPELINE_GO
+    assert ns is state
+    assert called == []
 
 
 def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
@@ -217,6 +337,9 @@ def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
     monkeypatch.setattr(pipeline_config, "get_pipeline_config",
                         lambda *a, **k: {"nodes": nodes})
     monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: FB_SCENE)
+    monkeypatch.setattr(user_db, "get_scene_recommend_config",
+                        lambda rk: {"fallback_scene": FB_SCENE, "rules": [],
+                                    "use_fallback_as_default": True})
     bound = []
     monkeypatch.setattr(session_store, "set_issue_scene",
                         lambda rk, rid, sid, **k: bound.append((rid, sid)))
@@ -230,8 +353,8 @@ def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
     assert agent == "coding"
 
 
-def test_issue_opened_switch_off_keeps_dev_scene(monkeypatch):
-    """开关关/兜底失效时保持原行为：回退仓库 dev_scene。"""
+def test_issue_opened_switch_off_goes_recommend_even_with_dev_scene(monkeypatch):
+    """开关关：一律走智能推荐，不再用仓库 dev_scene 作隐式默认。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.api import session_store, pipeline_config
 
@@ -241,6 +364,11 @@ def test_issue_opened_switch_off_keeps_dev_scene(monkeypatch):
     monkeypatch.setattr(pipeline_config, "get_pipeline_config",
                         lambda *a, **k: {"nodes": nodes})
     monkeypatch.setattr(user_db, "get_default_fallback_scene", lambda rk: "")
+    monkeypatch.setattr(user_db, "get_scene_recommend_config",
+                        lambda rk: {"fallback_scene": "", "rules": [],
+                                    "use_fallback_as_default": False})
+    monkeypatch.setattr(pipeline_config, "get_scenes",
+                        lambda *a, **k: [{"id": DEV_SCENE}])
     bound = []
     monkeypatch.setattr(session_store, "set_issue_scene",
                         lambda rk, rid, sid, **k: bound.append((rid, sid)))
@@ -249,12 +377,14 @@ def test_issue_opened_switch_off_keeps_dev_scene(monkeypatch):
     agent, scene, is_recommend = ep._resolve_issue_opened_agent(
         REPO, evt, attempts=1, interval=0)
     assert bound == []
-    assert scene == DEV_SCENE
-    assert is_recommend is False
-    assert agent == "coding"
+    assert scene == ""
+    assert is_recommend is True
+    assert agent == "vod"
+    assert not evt.get("_scene_required_error")
 
 
-def test_sanitize_preserves_switch_and_converges_on_invalid(monkeypatch):
+def test_sanitize_keeps_switch_on_when_fallback_invalid(monkeypatch):
+    """场景被删导致兜底失效时不自动改选/关开关：保留开关状态，由建单/派发直接报错。"""
     from src.kernel import prompt_builder as pb
 
     calls = []
@@ -269,9 +399,8 @@ def test_sanitize_preserves_switch_and_converges_on_invalid(monkeypatch):
     monkeypatch.setattr("src.api.pipeline_config.get_scenes", lambda *a, **k: [{"id": FB_SCENE}])
 
     out = pb._sanitize_recommend_config(REPO)
-    assert out["fallback_scene"] == FB_SCENE
-    assert out["use_fallback_as_default"] is False
-    assert calls == [(FB_SCENE, [], False)]
+    assert out is None
+    assert calls == []
 
 
 def test_sanitize_keeps_switch_when_fallback_valid(monkeypatch):

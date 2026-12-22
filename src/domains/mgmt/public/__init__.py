@@ -7586,6 +7586,13 @@ def default_fallback_scene(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def scene_recommend_config(repo_key: str) -> dict:
+    """读取仓库智能推荐配置（含 use_fallback_as_default 开关状态）。"""
+    from src.domains.mgmt.user.db import get_scene_recommend_config as _impl
+
+    return _impl(repo_key)
+
+
 def resolve_skill_id(skill_name: str, owner_id: str = "", repo_key: str = "",
                      user_id: str | int = "", allow_user: bool = True) -> int:
     """按名称/归属解析 skill 的数值 id（allow_user=False 只认 repo→official）。"""
@@ -7622,6 +7629,7 @@ get_github_token = github_token
 get_skill_by_id = skill_by_id
 get_repo_scene = repo_scene
 get_default_fallback_scene = default_fallback_scene
+get_scene_recommend_config = scene_recommend_config
 get_all_bot_usernames = all_bot_usernames
 get_skill_path = skill_path
 get_server_base_url = server_base_url
