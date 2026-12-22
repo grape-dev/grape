@@ -16,6 +16,8 @@ log = logging.getLogger("devops-bot")
 _PREFIX = "enc:v2:"
 _CONTEXT = b"grape-audit:field:v1:"
 _FIELDS = ("user_id", "operator_id", "ip", "actor_id", "subject_id")
+_UNPROTECT_FIELDS = _FIELDS + ("target_id",)
+_USER_TARGET_TYPES = frozenset({"user"})
 _KEY_WARNED = False
 _NO_KEY = object()
 
@@ -67,12 +69,15 @@ def protect_row(row: dict[str, Any]) -> dict[str, Any]:
     for field in _FIELDS:
         if field in out:
             out[field] = encrypt_field(out[field])
+    if ("target_id" in out
+            and str(out.get("target_type") or "") in _USER_TARGET_TYPES):
+        out["target_id"] = encrypt_field(out["target_id"])
     return out
 
 
 def unprotect_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
-    for field in _FIELDS:
+    for field in _UNPROTECT_FIELDS:
         if field in out:
             out[field] = decrypt_field(out[field])
     return out

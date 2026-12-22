@@ -230,17 +230,22 @@ def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
         event_type="http_write", route="/api/privacy", method="POST", domain="mgmt",
         actor=Actor(id="user-123", type="user"), subject_id="subject-456",
         target=Target(type="user", id="user-123"), ip="203.0.113.7",
+        detail={"path_params": {"user_id": "user-123"}},
         event_uid=uuid.uuid4().hex,
     )
     store.write(event)
     raw = conn.execute(
-        "SELECT actor_id, subject_id, ip, operator_id, user_id FROM audit_logs"
+        "SELECT actor_id, subject_id, ip, operator_id, user_id, target_id, detail FROM audit_logs"
     ).fetchone()
-    assert all(str(value).startswith("enc:v2:") for value in raw)
+    assert all(str(value).startswith("enc:v2:") for value in raw[:6])
     assert "203.0.113.7" not in " ".join(map(str, raw))
+    assert "user-123" not in str(raw[5])
     item = query(conn, limit=10)["items"][0]
     assert item["ip"] == "203.0.113.7"
     assert item["actor_id"] == "user-123"
+    assert item["target_id"] == "user-123"
+    assert "user-123" not in str(item["detail"])
+    assert query(conn, limit=10, target_id="user-123")["items"][0]["id"] == item["id"]
     assert query(conn, limit=10, actor="user-123")["items"][0]["id"] == item["id"]
 
     spool = tmp_path / "spool"

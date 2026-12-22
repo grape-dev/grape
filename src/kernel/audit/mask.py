@@ -71,6 +71,8 @@ def _kind(key: Any, value: Any = None) -> str:
         return "phone"
     if any(t in IDENT_TOKENS for t in toks):
         return "identifier"
+    if compact in {"userid", "actorid", "subjectid", "operatorid", "targetid"}:
+        return "identifier"
     return ""
 
 

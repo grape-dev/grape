@@ -69,16 +69,16 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
                           ("target_id", target_id), ("trace_id", trace_id),
                           ("request_id", request_id)):
         if value:
-            if column == "actor_id":
+            if column in ("actor_id", "target_id"):
                 from src.kernel.audit.privacy import encrypt_field
 
                 encrypted = encrypt_field(value)
                 raw = str(value)
                 if encrypted and encrypted != raw:
-                    where.append("(actor_id = ? OR actor_id = ?)")
+                    where.append(f"({column} = ? OR {column} = ?)")
                     params.extend([encrypted, raw])
                 else:
-                    where.append("actor_id = ?")
+                    where.append(f"{column} = ?")
                     params.append(raw)
             else:
                 where.append(f"{column} = ?")
