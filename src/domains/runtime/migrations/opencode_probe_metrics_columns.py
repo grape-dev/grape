@@ -1,4 +1,4 @@
-"""runtime_credentials 的 opencode 状态库 / 探活失败归因指标列（迁移 202612140003）。
+"""runtime_credentials 的 opencode 状态库 / 探活失败归因指标列（迁移 202612220001）。
 
 Issue #6708：worker 在 ``/api/runtime/heartbeat`` 上报 opencode 共享状态库治理指标
 （体积/WAL/增长/清理明细/失败计数）与引擎探活失败归因计数，落 ``runtime_credentials``
@@ -61,14 +61,14 @@ def verify_opencode_metrics_columns(conn=None) -> None:
     missing = [col for col, _ in COLUMNS if col not in present]
     if missing:
         raise RuntimeError(
-            f"202612140003 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612220001 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612140003 post_check 通过：{TABLE} opencode/probe 指标列齐全"
+    log.info(f"202612220001 post_check 通过：{TABLE} opencode/probe 指标列齐全"
              f"（{len(COLUMNS)} 列）")
 
 
 MIGRATION = {
-    "version": "202612140003",
+    "version": "202612220001",
     "name": "issue6708-opencode-probe-metrics-columns",
     "kind": "safe",
     "fn": add_opencode_metrics_columns,

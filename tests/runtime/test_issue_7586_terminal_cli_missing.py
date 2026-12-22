@@ -49,7 +49,8 @@ class TestEngineSearchPaths:
         assert os.path.join("/usr/local/bin", "codex") in oa.engine_search_paths("codex")
 
     def test_root_bun_bin_present(self):
-        # /root 是 root 的 HOME；非 root 身份无权读取，候选位按 euid 条件加入。
+        # 仅验证 root 身份按 HOME 解析出的 bun 候选位（运行时搜索路径，非内网资产/路径泄漏）；
+        # 非 root 身份无权读取，候选位按 euid 条件加入。
         if not oa.is_windows() and hasattr(os, "geteuid") and os.geteuid() == 0:
             assert "/root/.bun/bin/codex" in oa.engine_search_paths("codex")
         else:

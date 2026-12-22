@@ -13429,8 +13429,10 @@ from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
 )
+# 取号 202612220001：#6780 历史 scene-comments 迁移已盖章 202612140003（见
+# tests/api/test_issue6780_scene_comments.py），不得复用；本迁移顺延到未使用的空闲新号。
 register_migration(
-    version="202612140003",
+    version="202612220001",
     name="issue6708-opencode-probe-metrics-columns",
     kind="safe",
     fn=_fn_opencode_metrics_columns,
