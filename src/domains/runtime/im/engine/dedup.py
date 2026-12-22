@@ -32,8 +32,8 @@ _PARTITION_IDLE_SECS = env_positive_float(
 # 登记见 docs/issue-7728/pending-values.md。
 _PARTITION_LOCK_STRIPES = env_positive_int(
     "GRAPE_IM_DEDUP_PARTITION_LOCK_STRIPES", 64)
-# 装载窗口内并发写入/淘汰导致快照代次失效时的重读次数；rationale:
-# 冲突只存在于极短装载窗口，重读一次即可避开；持续冲突由下次触达重新冷启动。
+# 装载窗口内并发写入/淘汰导致快照代次失效时的装载尝试次数（首次 + 一次重读）；rationale:
+# 冲突只存在于极短装载窗口，多试一次即可避开；持续冲突由下次触达重新冷启动。
 _COLD_LOAD_ATTEMPTS = 2
 
 
@@ -106,8 +106,8 @@ class SqliteDedupStore:
         self._memory: dict[str, OrderedDict] = {}
         self._loaded: set[str] = set()
         self._activity: dict[str, float] = {}
-        self._generation: dict[str, int] = {}
-        self._epoch = 0
+        self._partition_generation: dict[str, int] = {}
+        self._generation_seq = 0
         self._pending: dict[str, OrderedDict] = {}
         self._inflight: dict[str, OrderedDict] = {}
         self._channels: dict[str, str] = {}
@@ -127,14 +127,14 @@ class SqliteDedupStore:
     def _touch_locked(self, installation_id: str) -> None:
         self._activity[installation_id] = time.monotonic()
 
-    def _next_epoch_locked(self) -> int:
-        self._epoch += 1
-        return self._epoch
+    def _next_generation_locked(self) -> int:
+        self._generation_seq += 1
+        return self._generation_seq
 
     def _bump_generation_locked(self, installation_id: str) -> None:
-        # 代次取自单调不复用的进程内 epoch：分区淘汰 pop 后重新装载也不会
+        # 代次取自单调不复用的进程内序号：分区淘汰 pop 后重新装载也不会
         # 回到旧代次，避免在途旧快照因代次相等而被接受。
-        self._generation[installation_id] = self._next_epoch_locked()
+        self._partition_generation[installation_id] = self._next_generation_locked()
 
     def _existing_or_empty_locked(self, installation_id: str) -> OrderedDict:
         self._touch_locked(installation_id)
@@ -158,10 +158,10 @@ class SqliteDedupStore:
                 st = self._memory.get(installation_id)
                 if st is not None and installation_id in self._loaded:
                     return st
-                gen = self._generation.get(installation_id)
+                gen = self._partition_generation.get(installation_id)
                 if gen is None:
-                    gen = self._next_epoch_locked()
-                    self._generation[installation_id] = gen
+                    gen = self._next_generation_locked()
+                    self._partition_generation[installation_id] = gen
             rows = self._load_rows(installation_id)
             if rows is None:
                 with self._state_lock:
@@ -184,7 +184,8 @@ class SqliteDedupStore:
         with self._lock_for(installation_id):
             with self._state_lock:
                 if expected_generation is not None and \
-                        self._generation.get(installation_id, 0) != expected_generation:
+                        self._partition_generation.get(
+                            installation_id, 0) != expected_generation:
                     return None
                 with self._pending_lock:
                     pending = list(
@@ -221,7 +222,7 @@ class SqliteDedupStore:
             with self._state_lock:
                 if installation_id not in self._loaded:
                     continue
-                gen = self._generation.get(installation_id, 0)
+                gen = self._partition_generation.get(installation_id, 0)
             rows = self._load_rows(installation_id, op="refresh")
             if rows is None:
                 continue
@@ -253,7 +254,7 @@ class SqliteDedupStore:
                     self._loaded.discard(installation_id)
                     self._activity.pop(installation_id, None)
                     self._channels.pop(installation_id, None)
-                    self._generation.pop(installation_id, None)
+                    self._partition_generation.pop(installation_id, None)
                     evicted += 1
         return evicted
 
@@ -450,10 +451,9 @@ class SqliteDedupStore:
                 st = self._memory.get(installation_id)
                 if st is not None:
                     return message_id in st
-        st = self._ensure_loaded(installation_id, channel)
+        self._ensure_loaded(installation_id, channel)
         with self._state_lock:
-            self._touch_locked(installation_id)
-            st = self._memory.get(installation_id, st)
+            st = self._existing_or_empty_locked(installation_id)
             return message_id in st
 
     def try_claim(self, installation_id: str, message_id: str, token: str,
@@ -461,11 +461,7 @@ class SqliteDedupStore:
         self._ensure_loaded(installation_id, channel)
         with self._lock_for(installation_id):
             with self._state_lock:
-                self._touch_locked(installation_id)
-                st = self._memory.get(installation_id)
-                if st is None:
-                    st = self._memory.setdefault(
-                        installation_id, OrderedDict())
+                st = self._existing_or_empty_locked(installation_id)
                 if message_id in st:
                     return False
                 ch = channel or self._channels.get(installation_id) or "shared"

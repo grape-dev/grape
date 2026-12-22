@@ -340,16 +340,24 @@ def test_idle_partition_stops_refresh_and_is_evicted(monkeypatch):
     monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 3600.0)
     monkeypatch.setattr(dedup_mod, "_PARTITION_IDLE_SECS", 0.1)
     inst, mid = _uid("idle"), _uid("m-idle")
-    calls = {"load": 0}
+    calls = {"load": 0, "claim": 0}
     real_load = mgmt_public.inbound_dedup_load
+    real_claim = mgmt_public.inbound_dedup_claim
 
     def _load(installation_id, *args, **kwargs):
         if installation_id == inst:
             calls["load"] += 1
         return real_load(installation_id, *args, **kwargs)
 
+    def _claim(installation_id, *args, **kwargs):
+        if installation_id == inst:
+            calls["claim"] += 1
+        return real_claim(installation_id, *args, **kwargs)
+
     monkeypatch.setattr(mgmt_public, "inbound_dedup_load", _load)
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_claim", _claim)
     store = SqliteDedupStore()
+    fresh_mid = _uid("m-idle-fresh")
     try:
         assert store.seen(inst, mid, channel="slack") is False
         assert calls["load"] == 1
@@ -360,8 +368,15 @@ def test_idle_partition_stops_refresh_and_is_evicted(monkeypatch):
         assert calls["load"] == 2
         assert store.seen(inst, mid, channel="slack") is False
         assert calls["load"] == 3
+        # 空闲淘汰后新消息仍走文档化冷启动例外：load + claim 共 2 次 DB 往返。
+        time.sleep(0.15)
+        assert store.refresh_loaded() == 0
+        calls["load"] = 0
+        assert store.try_claim(inst, fresh_mid, "tok", channel="slack") is True
+        assert calls == {"load": 1, "claim": 1}
     finally:
         store.close()
+        _cleanup_dedup(inst, fresh_mid)
 
 
 def test_failed_append_restart_does_not_replay(monkeypatch):
