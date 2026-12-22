@@ -23,7 +23,9 @@ worker 镜像预置 OpenJDK 17 + Gradle 分发包缓存 + Android SDK 35，
   GRAPE_PROCESS=server` 跳过）；`build-arg` 参数化版本 / 端点 / 超时重试及开关，
   版本类 build-arg 同时写运行期 `ENV`（预检读 ENV，不读 build-arg）。包安装失败即构建失败。
 - `src/domains/runtime/engine/dependency_check.py`：Android 构建任务的运行期硬判定——工作区
-  Gradle 脚本声明 `com.android.*` 插件时，任务启动前消费 `check_gradle_android_env.py` 的
+  Gradle 脚本声明 `com.android.*` 插件（字面量 `id` 或经版本目录别名
+  `alias(libs.plugins.android.*)`，别名按 `gradle/libs.versions.toml` 里登记的 id 判定）时，
+  任务启动前消费 `check_gradle_android_env.py` 的
   退出码，缺失按依赖失败收口（`code=env_missing`）。普通 JVM Gradle 工程不判定。
 - `Dockerfile`（compose.yaml worker 镜像）：同一预置层只在 `GRAPE_PROCESS=worker` 时执行，
   落点与 `ENV` 与 `deploy/Dockerfile` 一致；运行用户 `grape` 需写 `GRADLE_USER_HOME`，

@@ -31,7 +31,9 @@
    - 预检非零只输出一行 `warning:`，恒返回 0——启动阶段缺工具链不是阻断条件。
 
 3b. `src/domains/runtime/engine/dependency_check.py`（运行期的硬判定）
-   - 工作区是 Android 构建（Gradle 脚本声明 `com.android.*` 插件）时，任务启动前消费
+   - 工作区是 Android 构建（Gradle 脚本声明 `com.android.*` 插件，字面量 `id` 或经版本目录
+     别名 `alias(libs.plugins.android.*)`——后者按 `gradle/libs.versions.toml` 里登记的 id 判定）时，
+     任务启动前消费
      `check_gradle_android_env.py` 的退出码；缺失按 `DependencyError` 收口并带
      `code=env_missing`/`component`/`expected`/`hint`。普通 JVM Gradle 工程不判定。
    - 两个装配点（`agent.py` / `direct_executor.py`）共用 `validate_workspace_execution_env`，
