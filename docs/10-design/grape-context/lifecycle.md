@@ -96,7 +96,7 @@ Image descriptions are part of the same extraction pass as the issue text; there
    - serializes the logical `Manifest` to `manifest.json` only inside this adapter.
 7. Verifies the returned `PublishedState` with `core.verify_published(published)` (manifest entries and file hashes).
 8. Calls `QueuePort.complete_batch(keys)` to delete the published ready rows and updates target publish state.
-9. On failure or `Conflict`, records publish backoff (attempts, next retry time, sanitized truncated error) and retains `ready + generated + files + aggregate_delta` so a retry does not re-run extraction. A failed merge is retried with backoff and never bypassed by writing the default branch. The lock is always released by its holder.
+9. On failure or `Conflict`, records publish backoff (attempts, next retry time, sanitized truncated error) and retains `ready + generated + files + aggregate_delta` so a retry does not re-run extraction. A failed merge is retried with backoff and never bypassed by writing the base branch. A configured base branch that does not exist fails publish explicitly and blocks further publish retries until the target configuration changes. The lock is always released by its holder.
 
 ## Manifest and Change Detection
 
