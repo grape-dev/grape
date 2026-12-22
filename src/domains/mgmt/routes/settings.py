@@ -999,20 +999,24 @@ def list_api_keys(user: dict = Depends(require_jwt_only)):
     from src.kernel.auth_sdk.auth_token import list_api_tokens, API_KEY_PREFIX, api_key_expired
 
     tokens = list_api_tokens(user["id"])
+    # 一次取回当前用户全部 API Key 的绑定，避免按 Key 逐个查库（N+1）。
+    by_ref: dict[str, list[dict]] = {}
+    refs = [f"key:{t['id']}" for t in tokens]
+    if refs:
+        try:
+            from src.api import authz_local
+            for b in authz_local.list_bindings_for_subjects(refs):
+                if (b.get("status") or "") == "active":
+                    by_ref.setdefault(str(b.get("subject_ref") or ""), []).append(b)
+        except Exception as exc:  # noqa: BLE001 - 状态展示失败不阻断密钥列表
+            log.warning(f"api key grant status lookup failed: err={exc}")
     items = []
     for t in tokens:
         valid_until = t.get("valid_until") or None
         status = "permanent" if not valid_until else ("expired" if api_key_expired(valid_until) else "active")
-        grant_count = 0
-        granted_scopes: list[str] = []
-        try:
-            from src.api import authz_local
-            binds = authz_local.list_bindings(subject_ref=f"key:{t['id']}")
-            active = [b for b in binds if (b.get("status") or "") == "active"]
-            grant_count = len(active)
-            granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
-        except Exception as exc:  # noqa: BLE001 - 状态展示失败不阻断密钥列表
-            log.warning(f"api key grant status lookup failed: id={t.get('id')} err={exc}")
+        active = by_ref.get(f"key:{t['id']}", [])
+        grant_count = len(active)
+        granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
         items.append({
             "id": t["id"],
             "name": t["name"],

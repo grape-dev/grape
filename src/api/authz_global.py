@@ -493,11 +493,21 @@ def install(app) -> None:
                 return await _next()
             scope = _scope(entry, params, user)
             if not scope:
+                # enforce 档位下作用域解析失败必须 fail-closed，不能放行绕过判定。
+                if entry_mode == "enforce":
+                    log.warning(f"[AUTHZ_GLOBAL] scope unresolved path={path} cap={entry.capability}")
+                    return JSONResponse(status_code=503, content={
+                        "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                                   "message": "鉴权作用域解析失败"}})
                 return await _next()
         except HTTPException:
             return await _next()
         except Exception as exc:  # noqa: BLE001 —— 认证解析异常交给路由自己的 401
             log.warning(f"[AUTHZ_GLOBAL] auth resolve failed path={path}: {exc}")
+            if entry_mode == "enforce":
+                return JSONResponse(status_code=503, content={
+                    "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                               "message": "鉴权解析失败"}})
             return await _next()
 
         try:

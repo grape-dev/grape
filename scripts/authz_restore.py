@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -24,6 +25,24 @@ TABLES = [
     "grape_t_auth_meta",
     "grape_t_auth_decision_log",
 ]
+
+
+def _table_columns() -> dict[str, set[str]]:
+    """从 authz schema DDL 派生各表合法列名白名单（备份文件列名不得直入 SQL）。"""
+    from src.domains.authz import schema as _schema
+    out: dict[str, set[str]] = {}
+    for stmt in _schema.DDL_STATEMENTS:
+        m = re.search(r"CREATE TABLE IF NOT EXISTS (\w+)\s*\((.*)\)", stmt, re.S)
+        if not m:
+            continue
+        cols: set[str] = set()
+        for line in m.group(2).splitlines():
+            stripped = line.strip().rstrip(",")
+            if not stripped or stripped.startswith(("PRIMARY", "UNIQUE", "CHECK")):
+                continue
+            cols.add(stripped.split()[0])
+        out[m.group(1)] = cols
+    return out
 
 
 def main() -> int:
@@ -57,15 +76,22 @@ def main() -> int:
 
     db.init()
     c = db.conn()
+    allowed = _table_columns()
     try:
         for table in reversed(TABLES):
             c.execute(f"DELETE FROM {table}")
         for table in TABLES:
             rows = (tables.get(table) or {}).get("rows") or []
+            valid_cols = allowed.get(table) or set()
             for row in rows:
                 if not isinstance(row, dict) or not row:
                     continue
                 cols = [k for k in row if k]
+                unknown = [k for k in cols if k not in valid_cols]
+                if unknown:
+                    print(f"restore failed: unknown columns for {table}: {unknown}",
+                          file=sys.stderr)
+                    return 2
                 sql = (f"INSERT INTO {table} ({', '.join(cols)}) "
                        f"VALUES ({', '.join('?' for _ in cols)})")
                 c.execute(sql, tuple(row[k] for k in cols))

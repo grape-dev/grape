@@ -6,6 +6,7 @@
     "a2a",
     "agents",
     "auth",
+    "authz",
     "categories",
     "chat",
     "dashboard",
@@ -42,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync origin/dev into dev-ch: add issue context endpoints and unify contract baselines",
-  "source_commit": "2d0fffa61a"
+  "change_reason": "A2: expose /api/authz/* user-facing endpoints in public OpenAPI contract",
+  "source_commit": "44475eae46"
 }

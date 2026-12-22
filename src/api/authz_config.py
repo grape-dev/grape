@@ -97,7 +97,8 @@ class KeyGrant(BaseModel):
     capabilities: list[str] = []
 
 
-@router.get("/api-tokens")
+@router.get("/api-tokens", operation_id="authz_api_tokens",
+            summary="List user API tokens")
 def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
     def run():
         from src.api.db_setup import db, db_lock
@@ -113,7 +114,8 @@ def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.get("/repos")
+@router.get("/repos", operation_id="authz_repos",
+            summary="List authorized repositories")
 def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
@@ -158,7 +160,8 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.post("/subjects/upsert")
+@router.post("/subjects/upsert", operation_id="authz_subject_upsert",
+             summary="Upsert authz subject")
 def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.grant", _org(req.org_id), fail_closed=True)
@@ -167,7 +170,8 @@ def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_
     return _run(run)
 
 
-@router.put("/api-keys/{token_id}/grants")
+@router.put("/api-keys/{token_id}/grants", operation_id="authz_api_key_grants",
+            summary="Update API key capability grants")
 def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_current_user_or_api_key)):
     """原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。
 
@@ -235,7 +239,8 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
     return _run(run)
 
 
-@router.get("/capabilities")
+@router.get("/capabilities", operation_id="authz_capabilities",
+            summary="List authz capabilities")
 def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
         return {"items": authz_local.list_capabilities(domain)}
@@ -243,28 +248,40 @@ def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_
     return _run(run)
 
 
-@router.get("/roles")
+@router.get("/roles", operation_id="authz_roles", summary="List authz roles")
 def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         keep = {"personal-owner", "org-owner", "org-admin", "org-member",
                 "repo-viewer", "repo-developer", "repo-maintainer", "repo-admin"}
+        roles = authz_local.list_roles(org_id)
+        custom_codes = [
+            str(r.get("code") or "") for r in roles
+            if not r.get("is_system")
+            and not str(r.get("code") or "").startswith(("key-", "platform-"))
+        ]
+        details: dict = {}
+        if custom_codes:
+            try:
+                details = authz_local.role_capabilities_batch(custom_codes, org_id) or {}
+            except Exception:  # noqa: BLE001 - 单角色能力明细不可用降级为 unknown
+                details = {}
         items = []
-        for r in authz_local.list_roles(org_id):
+        for r in roles:
             code = str(r.get("code") or "")
             if code.startswith("key-") or code.startswith("platform-"):
                 continue
             if r.get("is_system") and code not in keep:
                 continue
             if not r.get("is_system"):
-                try:
-                    caps = (authz_local.role_capabilities(code, org_id) or {}).get("items") or []
+                if code not in details:
+                    r["role_domain"] = "unknown"
+                else:
+                    caps = (details.get(code) or {}).get("items") or []
                     domains = {str(c.get("domain") or "") for c in caps if c.get("domain")}
                     r["role_domain"] = ("org" if domains == {"org"}
                                         else "repo" if domains == {"repo"}
                                         else "mixed" if domains else "empty")
-                except Exception:  # noqa: BLE001
-                    r["role_domain"] = "unknown"
             else:
                 r["role_domain"] = ("org" if code.startswith(("org-", "personal-"))
                                     else "repo")
@@ -274,7 +291,8 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.get("/members")
+@router.get("/members", operation_id="authz_members",
+            summary="List organization members")
 def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
@@ -296,7 +314,8 @@ def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.get("/roles/{role_id}/capabilities")
+@router.get("/roles/{role_id}/capabilities", operation_id="authz_role_capabilities",
+            summary="Get role capabilities")
 def role_capabilities(role_id: str, org_id: str = "",
                       user: dict = Depends(get_current_user_or_api_key)):
     def run():
@@ -306,7 +325,8 @@ def role_capabilities(role_id: str, org_id: str = "",
     return _run(run)
 
 
-@router.get("/role-capabilities-batch")
+@router.get("/role-capabilities-batch", operation_id="authz_role_capabilities_batch",
+            summary="Batch get role capabilities")
 def role_capabilities_batch(codes: str = "", org_id: str = "",
                             user: dict = Depends(get_current_user_or_api_key)):
     """一次返回多个角色的能力详情，避免前端逐角色请求扇出。"""
@@ -336,7 +356,8 @@ def role_capabilities_batch(codes: str = "", org_id: str = "",
     return _run(run)
 
 
-@router.get("/key-bindings")
+@router.get("/key-bindings", operation_id="authz_key_bindings",
+            summary="List API key bindings")
 def key_bindings(user: dict = Depends(get_current_user_or_api_key)):
     """一次返回当前用户 API Key 的全部绑定，供前端在内存分组，替代逐 Key 请求。"""
     def run():
@@ -357,7 +378,8 @@ def key_bindings(user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.put("/roles/{role_id}")
+@router.put("/roles/{role_id}", operation_id="authz_role_upsert",
+            summary="Upsert authz role")
 def role_upsert(role_id: str, req: BundleUpsert,
                 user: dict = Depends(get_current_user_or_api_key)):
     def run():
@@ -367,7 +389,8 @@ def role_upsert(role_id: str, req: BundleUpsert,
     return _run(run)
 
 
-@router.delete("/roles/{role_id}")
+@router.delete("/roles/{role_id}", operation_id="authz_role_delete",
+               summary="Delete authz role")
 def role_delete(role_id: str, org_id: str = "",
                 user: dict = Depends(get_current_user_or_api_key)):
     def run():
@@ -384,7 +407,8 @@ class SimulateBody(BaseModel):
     remove_bundles: list[str] = []
 
 
-@router.post("/simulate")
+@router.post("/simulate", operation_id="authz_simulate",
+             summary="Simulate permission change impact")
 def simulate(req: SimulateBody, user: dict = Depends(get_current_user_or_api_key)):
     """权限变更影响模拟（只读，不写绑定）。"""
     def run():
@@ -408,7 +432,8 @@ class SimulateKeyBody(BaseModel):
     capabilities: list[str] = []
 
 
-@router.post("/simulate-role")
+@router.post("/simulate-role", operation_id="authz_simulate_role",
+             summary="Simulate role capability change impact")
 def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_or_api_key)):
     """角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。"""
     def run():
@@ -436,7 +461,8 @@ def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_o
     return _run(run)
 
 
-@router.post("/simulate-key")
+@router.post("/simulate-key", operation_id="authz_simulate_key",
+             summary="Simulate API key capability change impact")
 def simulate_key(req: SimulateKeyBody, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", req.scope, fail_closed=True)
@@ -453,7 +479,8 @@ def simulate_key(req: SimulateKeyBody, user: dict = Depends(get_current_user_or_
     return _run(run)
 
 
-@router.get("/my-roles")
+@router.get("/my-roles", operation_id="authz_my_roles",
+            summary="Get current user roles")
 def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     """当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。"""
     def run():
@@ -473,7 +500,8 @@ def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)
     return _run(run)
 
 
-@router.get("/my-bindings")
+@router.get("/my-bindings", operation_id="authz_my_bindings",
+            summary="Get current user bindings")
 def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
     """当前用户自己的有效绑定；登录即可读，不要求组织管理能力。"""
     def run():
@@ -547,7 +575,8 @@ def _self_subject_read(user: dict, subject_ref: str) -> bool:
     return False
 
 
-@router.get("/bindings", dependencies=[Depends(require_jwt_only)])
+@router.get("/bindings", dependencies=[Depends(require_jwt_only)],
+            operation_id="authz_bindings", summary="List authz bindings")
 def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
              scope_prefix: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
@@ -569,7 +598,9 @@ def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
     return _run(run)
 
 
-@router.post("/bindings", dependencies=[Depends(require_jwt_only)])
+@router.post("/bindings", dependencies=[Depends(require_jwt_only)],
+             operation_id="authz_bindings_create",
+             summary="Grant or revoke authz binding")
 def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.grant", req.scope, fail_closed=True)
@@ -610,7 +641,8 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
     return _run(run)
 
 
-@router.get("/org-default")
+@router.get("/org-default", operation_id="authz_org_default_get",
+            summary="Get organization default permission mode")
 def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
@@ -619,7 +651,8 @@ def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
-@router.put("/org-default")
+@router.put("/org-default", operation_id="authz_org_default_put",
+            summary="Set organization default permission mode")
 def org_default_put(req: OrgDefault, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.settings.write", _org(req.org_id), fail_closed=True)
@@ -628,7 +661,8 @@ def org_default_put(req: OrgDefault, user: dict = Depends(get_current_user_or_ap
     return _run(run)
 
 
-@router.get("/effective")
+@router.get("/effective", operation_id="authz_effective",
+            summary="Explain effective permission")
 def effective(subject: str, capability: str, scope: str, actor: str = "",
               credential_kind: str = "jwt", tier: str = "write",
               user: dict = Depends(get_current_user_or_api_key)):
@@ -640,7 +674,8 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
     return _run(run)
 
 
-@router.get("/decisions")
+@router.get("/decisions", operation_id="authz_decisions",
+            summary="List authz decisions")
 def decisions(scope: str = "", reason: str = "", subject_ref: str = "",
               limit: int | None = None,
               user: dict = Depends(get_current_user_or_api_key)):
