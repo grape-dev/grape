@@ -370,7 +370,7 @@
                   <span v-if="tk.issue_number" class="isk-card-number">#{{ tk.issue_number }}</span>
                   <span class="isk-bcard-right">
                     <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-                    <span v-else-if="tk.stage" class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
+                    <span v-else-if="hasStage(tk)" class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
                     <button
                       v-if="takeoverOf(tk)"
                       type="button"
@@ -1561,6 +1561,7 @@ const STAGE_LABELS = computed(() => ({
   sre: 'SRE',
   pending_review: t('status.tag_pending_review') || '待审核',
   done: t('status.tag_completed') || '已完成',
+  created: '—',
   '': '—',
 }))
 // 阶段标签色同走语义 token：vod=粉、issue=红、coding=accent、qa=紫、sre=橙、
@@ -2368,6 +2369,10 @@ function isRunning(tk) {
     ['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage || '')
   )
 }
+// created 是待处理占位哨兵，需求尚未进入流水线，卡片不展示 Stage 胶囊。
+function hasStage(tk) {
+  return !!tk.stage && tk.stage !== 'created'
+}
 function stageLabel(tk) {
   const st = tk.stage || ''
   return STAGE_LABELS.value[st] || st || '—'
@@ -2437,6 +2442,7 @@ const detailCardHtml = computed(() => {
     ? ' · ' + t('parent_task') + ' #' + tk.parent_issue_number
     : ''
   const issueLink = vcsUrl(tk.repo_key, (tk.is_pr ? '/pull/' : '/issues/') + tk.issue_number)
+  const stageC = stageColor(tk)
   // 状态胶囊的底色与字色取自看板同一组 isk-status-* 变量，文案沿用 tagText。
   return `
     <div class="isk-card isk-card-rel">
@@ -2445,7 +2451,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b title="${esc(cardOwner(tk))}">${esc(displayPerson(cardOwner(tk), cardOwnerNickname(tk)))}</b></div>
       <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a></b></div>
       <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
-      <div class="isk-row"><span>Stage</span><b><span class="isk-scene-badge">${esc(stageLabel(tk))}</span></b></div>
+      <div class="isk-row"><span>Stage</span><b><span class="isk-stage" style="color:${stageC};background:color-mix(in srgb, ${stageC} 9%, transparent)">${esc(stageLabel(tk))}</span></b></div>
       <div class="isk-row"><span>${esc(t('pipeline_scene'))}</span><b>${esc(sceneName)}${sceneBadge}</b></div>
       <div class="isk-row"><span>${esc(t('task_mode'))}</span><b>${subtaskBadge}${esc(parentIssue)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.created_at'))}</span><b>${esc(fmtLocal(tk.created_at).substring(0, 16))}</b></div>

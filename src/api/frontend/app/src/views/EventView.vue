@@ -27,28 +27,14 @@
               ⧉
             </button></span
           >
-          <!-- Issue #5415：阶段徽标 + 迷你进度条（仅流水线事件） -->
+          <!-- Issue #5415：阶段徽标（仅流水线事件） -->
           <span
             v-if="isPipelineEvent"
             class="ev__stagebadge"
-            :style="{ color: stageBadgeColor, borderColor: stageBadgeColor }"
+            :class="'ev__stagebadge--' + pipelineStage"
             :title="stageHoverTitle"
           >
-            <span class="ev__stagedot" :style="{ background: stageBadgeColor }"></span>
             {{ stageBadgeLabel }}
-          </span>
-          <span
-            v-if="isPipelineEvent"
-            class="ev__ministage"
-            :title="t('stage_progress_title')"
-          >
-            <span
-              v-for="(node, i) in stageNodes"
-              :key="nodeTag(node) || i"
-              :class="['ev__minidot', 'ev__minidot--' + miniKind(node, i)]"
-              :style="{ background: miniColor(node, i) }"
-              :title="miniTitle(node)"
-            ></span>
           </span>
           <span v-else class="ev__nonpipeline">{{ t('non_pipeline_event') }}</span>
           <span v-if="data.nav_scope === 'issue' && data.nav_issue_id" class="ts t3 ev__navscope"
@@ -455,20 +441,10 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } 
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller } from '../lib/pollGuard.js'
-// Issue #5415：repo_key 前缀剥离统一走前端唯一入口（与 Pipeline 同口径）
-import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
 import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
-import {
-  STAGE_ORDER,
-  TAG_COLORS,
-  normalizeStage,
-  nodeTag,
-  stageColor,
-  stageLabel,
-  stageIndexOf,
-} from '../lib/stage-meta.js'
+import { normalizeStage, stageLabel } from '../lib/stage-meta.js'
 import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
 
 const G = globalThis
@@ -760,7 +736,6 @@ const issueUrl = computed(() => {
 const pipelineStage = computed(() => normalizeStage(data.value.agent_type))
 const pipelineIssueNum = computed(() => parseIssueNumber(data.value.issue_id))
 const isPipelineEvent = computed(() => !!pipelineStage.value && !!pipelineIssueNum.value)
-const stageBadgeColor = computed(() => stageColor(pipelineStage.value))
 const stageBadgeLabel = computed(
   () => stageLabel(pipelineStage.value, (k) => G.I18N.t(k)) || data.value.agent_type || ''
 )
@@ -770,73 +745,8 @@ const stageHoverTitle = computed(() => {
   return stageSkillName.value ? name + ' · ' + stageSkillName.value : name
 })
 
-// Scene node list: reuse the page's existing scene/pipeline payload when available
-// (so custom scenes without sre render only their real nodes); degrade to the
-// standard five stages when it cannot be resolved. No backend interface change.
-const sceneNodesByScene = ref({})
-let sceneLoadRepo = ''
-let sceneLoadPromise = null
-function loadSceneNodes() {
-  if (isPR.value) {
-    sceneNodesByScene.value = {}
-    return
-  }
-  const repo = String(data.value.repo_key || '')
-  const bare = stripRepoPrefix(repo)
-  if (!bare) return
-  if (sceneLoadRepo === bare && sceneLoadPromise) return
-  sceneLoadRepo = bare
-  sceneLoadPromise = G.API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(bare))
-    .then(function (res) {
-      // 慢响应可能在本事件已切到别的仓库/PR 后返回：仅在仓库与 PR 态仍一致时回填，
-      // 否则丢弃，避免用旧仓场景节点覆盖当前进度。
-      const nowBare = stripRepoPrefix(String(data.value.repo_key || ''))
-      if (isPR.value || nowBare !== bare) return
-      const map = {}
-      const scenes = (res && res.scenes) || []
-      scenes.forEach(function (s) {
-        const nodes = (s && s.pipeline && s.pipeline.nodes) || []
-        if (s && s.id && nodes.length) map[s.id] = nodes
-      })
-      sceneNodesByScene.value = map
-    })
-    .catch(function () {
-      /* 场景节点不可得时退化为标准五阶段，不阻断事件页 */
-    })
-    .then(function () {
-      sceneLoadPromise = null
-    })
-}
-const stageNodes = computed(() => {
-  const sceneId = String(data.value.scene_id || '')
-  const found = sceneId ? sceneNodesByScene.value[sceneId] : null
-  if (found && found.length) return found
-  return STAGE_ORDER.map(function (id) {
-    return { id: id, tag: id, skill: '' }
-  })
-})
-const stageCurrentIndex = computed(() => stageIndexOf(stageNodes.value, pipelineStage.value))
-function miniKind(node, i) {
-  const cur = stageCurrentIndex.value
-  if (cur < 0) return 'dim'
-  if (i === cur) {
-    if (data.value.status === 'completed') return 'done'
-    if (data.value.status === 'failed') return 'failed'
-    return 'run'
-  }
-  return i < cur ? 'done' : 'dim'
-}
-function miniColor(node, i) {
-  if (miniKind(node, i) === 'dim') return 'var(--c-text-3)'
-  const tag = nodeTag(node)
-  return stageColor(tag) || TAG_COLORS[STAGE_ORDER[i]] || 'var(--a)'
-}
-function miniTitle(node) {
-  const tag = nodeTag(node)
-  const name = stageLabel(tag, (k) => G.I18N.t(k)) || tag
-  const skill = node.skill_display_name || node.skill || ''
-  return skill ? name + ' · ' + skill : name
-}
+
+
 function goPipeline() {
   if (!isPipelineEvent.value) return
   const nav = G.app && G.app.nav
@@ -1100,16 +1010,6 @@ watch(
   () => data.value && data.value.seq,
   () => {
     failExpanded.value = false
-  }
-)
-// Issue #5415: repo or PR/Issue mode changed → reload that repo's scene nodes for the mini progress.
-// (PR→non-PR in the same repo must also reload, so track isPR as well.)
-watch(
-  () => [data.value && data.value.repo_key, isPR.value],
-  () => {
-    sceneLoadRepo = ''
-    sceneLoadPromise = null
-    loadSceneNodes()
   }
 )
 const logRowText = computed(() => {
@@ -2617,7 +2517,6 @@ onBeforeUnmount(function () {
 
 onMounted(function () {
   document.addEventListener('keydown', onFsKeydown)
-  loadSceneNodes()
   // Issue #3812：api.js 401 清 token 后广播；本页收到即停机 + 亮横幅（幂等），
   // 重新登录（失效→恢复跳变）后仅回启仍处于打开态的详情/日志。
   G.window.addEventListener('grape:session-expired', markSessionExpired)
@@ -2692,7 +2591,7 @@ onMounted(function () {
 .ev__feedback {
   margin-left: auto;
 }
-/* Issue #5415：阶段徽标 + 迷你进度条 + 流水线入口 */
+/* Issue #5415：阶段徽标 + 流水线入口 */
 .ev__navactions {
   margin-left: auto;
   display: inline-flex;
@@ -2702,50 +2601,22 @@ onMounted(function () {
 .ev__stagebadge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border: 1px solid;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: color-mix(in srgb, currentColor 12%, transparent);
-}
-.ev__stagedot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.ev__ministage {
-  display: inline-flex;
-  align-items: center;
   gap: 3px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--wb-muted, #6e6e73);
+  background: #eeeef1;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.55;
+  white-space: nowrap;
 }
-.ev__minidot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  transition: transform 0.15s;
-}
-.ev__minidot--run {
-  animation: evStagePulse 1.2s ease-in-out infinite;
-}
-.ev__minidot--failed {
-  box-shadow: 0 0 0 2px rgba(220, 40, 40, 0.35);
-}
-@keyframes evStagePulse {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(1.35);
-    opacity: 0.65;
-  }
-}
+.ev__stagebadge--vod { color: #1d5db3; background: #e8f1fd; }
+.ev__stagebadge--issue { color: #c53030; background: #fdecec; }
+.ev__stagebadge--coding { color: #b26a00; background: #fff4e3; }
+.ev__stagebadge--qa { color: #8b3fbf; background: #f6ecfc; }
+.ev__stagebadge--sre { color: #1f8a3b; background: #e6f6ec; }
 .ev__nonpipeline {
   font-size: 11px;
   color: var(--t3);
@@ -3332,14 +3203,6 @@ onMounted(function () {
   transition: background-color .14s ease, color .14s ease;
 }
 .ev__seqcopy:hover { background: var(--wb-side, #f7f7f8); color: var(--wb-ink, #1d1d1f); }
-.ev__stagebadge {
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
-}
 .ev__nonpipeline,
 .ev__navscope {
   padding: 2px 8px;
@@ -3643,18 +3506,6 @@ onMounted(function () {
   color: var(--wb-muted, #6e6e73) !important;
   font-size: 12px !important;
 }
-.ev__stagebadge {
-  padding: 2px 8px !important;
-  border-color: transparent !important;
-  border-radius: 4px !important;
-  background: color-mix(in srgb, currentColor 12%, transparent) !important;
-  font-size: 11px !important;
-  font-weight: 500 !important;
-  line-height: 1.5 !important;
-}
-.ev__stagebadge .ev__stagedot { width: 6px; height: 6px; }
-.ev__ministage { gap: 4px; }
-.ev__minidot { width: 7px; height: 7px; }
 .ev__nonpipeline,
 .ev__navscope {
   padding: 2px 8px !important;

@@ -2613,6 +2613,9 @@
 }
 #pageContent .isk .isk-detail-card > .isk-card .isk-scene-badge,
 #pageContent .isk .isk-detailpage > .isk-card .isk-scene-badge { margin-left: 0; }
+/* 详情行的 b 继承行高高于看板胶囊字阶，固定胶囊行高以对齐看板。 */
+#pageContent .isk .isk-detail-card > .isk-card .isk-row .isk-stage,
+#pageContent .isk .isk-detailpage > .isk-card .isk-row .isk-stage { line-height: 1.55; }
 @media (max-width: 900px) {
   /* 窄屏操作组独占一行,组内按钮允许内部换行并保持左对齐。 */
   #pageContent .isk .isk-dp-actions { width: 100%; }
