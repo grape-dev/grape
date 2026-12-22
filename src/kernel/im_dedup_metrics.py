@@ -6,7 +6,7 @@
 
     grape_im_dedup_messages_total{channel}               Counter
     grape_im_dedup_db_roundtrip_total{channel,op}        Counter
-        op: cold_load / flush / claim / mark / release
+        op: cold_load / refresh / flush / claim / mark / release
     grape_im_outbox_poll_total{outcome}                  Counter
         outcome: idle / claimed / error / wake_failed
 

@@ -22,15 +22,19 @@ _PENDING_MAX = SEEN_MAX
 # 在该周期后可见（最终一致，默认与落库节拍 3s 相同）；热路径 seen() 只读内存。
 _LOAD_REFRESH_SECS = SEEN_FLUSH_INTERVAL_SECS
 # 分区空闲阈值：超过该时长未触达的分区停止刷新并从内存/已装载集淘汰，下次触达
-# 重新冷启动装载，使后台刷新只覆盖近期活跃分区。值待决策（登记见
-# docs/issue-7728/pending-values.md）。
+# 重新冷启动装载，使后台刷新只覆盖近期活跃分区。
+# 值待决策：<undecided: 需要分区活跃间隔分布与淘汰后冷启动重装成本测量>；
+# 登记见 docs/issue-7728/pending-values.md。
 _PARTITION_IDLE_SECS = env_positive_float(
     "GRAPE_IM_DEDUP_PARTITION_IDLE_SECS", 60.0)
-# 分区锁按固定条带分桶，避免每个历史 installation 永久占用一把锁。值待决策：
-# 活跃 installation 并发分布与哈希条带碰撞等待尚未实测，登记见
-# docs/issue-7728/pending-values.md。
+# 分区锁按固定条带分桶，避免每个历史 installation 永久占用一把锁。
+# 值待决策：<undecided: 需要活跃 installation 并发分布与哈希条带碰撞等待测量>；
+# 登记见 docs/issue-7728/pending-values.md。
 _PARTITION_LOCK_STRIPES = env_positive_int(
     "GRAPE_IM_DEDUP_PARTITION_LOCK_STRIPES", 64)
+# 装载窗口内并发写入/淘汰导致快照代次失效时的重读次数；rationale:
+# 冲突只存在于极短装载窗口，重读一次即可避开；持续冲突由下次触达重新冷启动。
+_COLD_LOAD_ATTEMPTS = 2
 
 
 class Verdict(str, enum.Enum):
@@ -103,6 +107,7 @@ class SqliteDedupStore:
         self._loaded: set[str] = set()
         self._activity: dict[str, float] = {}
         self._generation: dict[str, int] = {}
+        self._epoch = 0
         self._pending: dict[str, OrderedDict] = {}
         self._inflight: dict[str, OrderedDict] = {}
         self._channels: dict[str, str] = {}
@@ -122,16 +127,30 @@ class SqliteDedupStore:
     def _touch_locked(self, installation_id: str) -> None:
         self._activity[installation_id] = time.monotonic()
 
+    def _next_epoch_locked(self) -> int:
+        self._epoch += 1
+        return self._epoch
+
     def _bump_generation_locked(self, installation_id: str) -> None:
-        self._generation[installation_id] = \
-            self._generation.get(installation_id, 0) + 1
+        # 代次取自单调不复用的进程内 epoch：分区淘汰 pop 后重新装载也不会
+        # 回到旧代次，避免在途旧快照因代次相等而被接受。
+        self._generation[installation_id] = self._next_epoch_locked()
+
+    def _existing_or_empty_locked(self, installation_id: str) -> OrderedDict:
+        self._touch_locked(installation_id)
+        existing = self._memory.get(installation_id)
+        if existing is not None:
+            return existing
+        empty: OrderedDict = OrderedDict()
+        self._memory[installation_id] = empty
+        return empty
 
     # ---- memory / cold start ----
 
     def _ensure_loaded(self, installation_id: str, channel: str = "") -> OrderedDict:
         # 代次变化说明装载窗口内发生了并发写入/淘汰：有内存直接用（本地变更更新），
         # 无内存则重读一次 DB，避免把空 setdefault 当成已装载快照。
-        for _attempt in range(2):
+        for _attempt in range(_COLD_LOAD_ATTEMPTS):
             with self._state_lock:
                 if channel:
                     self._channels[installation_id] = channel
@@ -139,13 +158,14 @@ class SqliteDedupStore:
                 st = self._memory.get(installation_id)
                 if st is not None and installation_id in self._loaded:
                     return st
-                gen = self._generation.get(installation_id, 0)
+                gen = self._generation.get(installation_id)
+                if gen is None:
+                    gen = self._next_epoch_locked()
+                    self._generation[installation_id] = gen
             rows = self._load_rows(installation_id)
             if rows is None:
                 with self._state_lock:
-                    self._touch_locked(installation_id)
-                    return self._memory.setdefault(
-                        installation_id, OrderedDict())
+                    return self._existing_or_empty_locked(installation_id)
             merged = self._merge_snapshot(installation_id, rows,
                                           expected_generation=gen)
             if merged is not None:
@@ -157,11 +177,7 @@ class SqliteDedupStore:
                     self._ensure_worker()
                     return existing
         with self._state_lock:
-            self._touch_locked(installation_id)
-            existing = self._memory.get(installation_id)
-            if existing is not None:
-                return existing
-            return self._memory.setdefault(installation_id, OrderedDict())
+            return self._existing_or_empty_locked(installation_id)
 
     def _merge_snapshot(self, installation_id: str, rows,
                         *, expected_generation: Optional[int] = None):
@@ -206,7 +222,7 @@ class SqliteDedupStore:
                 if installation_id not in self._loaded:
                     continue
                 gen = self._generation.get(installation_id, 0)
-            rows = self._load_rows(installation_id)
+            rows = self._load_rows(installation_id, op="refresh")
             if rows is None:
                 continue
             if self._merge_snapshot(installation_id, rows,
@@ -241,22 +257,22 @@ class SqliteDedupStore:
                     evicted += 1
         return evicted
 
-    def _load_rows(self, installation_id: str):
+    def _load_rows(self, installation_id: str, *, op: str = "cold_load"):
         with self._state_lock:
             ch = self._channels.get(installation_id) or "shared"
         from src.kernel.otel import feature_span
         from src.kernel.profiling import feature_profile
-        with feature_span("im.dedup.cold_load", {"channel": ch}), \
-                feature_profile({"feature": "im.dedup", "operation": "cold_load"}):
+        with feature_span(f"im.dedup.{op}", {"channel": ch}), \
+                feature_profile({"feature": "im.dedup", "operation": op}):
             try:
                 from src.domains.mgmt import public as _mgmt_public
                 rows = _mgmt_public.inbound_dedup_load(
                     installation_id, limit=_PARTITION_MAX)
             except Exception as exc:  # noqa: BLE001 - DB 读失败不置 loaded，下条重试
-                log.warning("dedup cold load failed inst=%s: %r",
-                            installation_id, exc)
+                log.warning("dedup %s failed inst=%s: %r",
+                            op, installation_id, exc)
                 return None
-            dedup_metrics.roundtrip_inc(ch, "cold_load")
+            dedup_metrics.roundtrip_inc(ch, op)
             return rows
 
     @staticmethod
