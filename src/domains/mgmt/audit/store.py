@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -18,6 +19,7 @@ from src.kernel.audit.model import AuditEvent
 
 TABLE = "audit_logs"
 HASH_VERSION = 2
+log = logging.getLogger("devops-bot")
 
 _V2_COLUMNS = {
     "ts_utc": "CHAR(24) DEFAULT ''",
@@ -164,6 +166,7 @@ class MemoryStore(_BaseStore):
         self.rows: list[dict[str, Any]] = []
         self._seq = 0
         self._last_hash = ""
+        self._head_ready = False
         self.failures = 0
 
     def write(self, event: AuditEvent) -> None:
@@ -203,7 +206,7 @@ class AuditStore(_BaseStore):
         self._refresh_head()
 
     # ── 链头 ────────────────────────────────────────────────────────────
-    def _refresh_head(self) -> None:
+    def _refresh_head(self) -> bool:
         try:
             with self._lock:
                 cur = self._conn.cursor()
@@ -211,8 +214,18 @@ class AuditStore(_BaseStore):
                 row = cur.fetchone()
                 cur.close()
             self._seq, self._last_hash = (int(row[0]), row[1] or "") if row else (0, "")
-        except Exception:
-            self._seq, self._last_hash = 0, ""
+            self._head_ready = True
+            return True
+        except Exception as exc:  # noqa: BLE001 - 链头不可读时 fail-closed 停写，不得重置为 0
+            self._head_ready = False
+            _inc("errors", {"phase": "head_refresh"})
+            log.warning(f"audit chain head refresh failed, writes fail-closed: {exc}")
+            if self._on_error:
+                try:
+                    self._on_error("audit_head_refresh_failed", exc)
+                except Exception:
+                    pass
+            return False
 
     # ── 写入 ────────────────────────────────────────────────────────────
     def write(self, event: AuditEvent) -> None:
@@ -232,6 +245,12 @@ class AuditStore(_BaseStore):
             with self._lock:
                 if dedupe_uid and self._has_event_uid_unlocked(dedupe_uid):
                     return False
+                if not self._head_ready and not self._refresh_head():
+                    self._failed += 1
+                    _inc("write", {"result": "chain_unavailable"})
+                    self._spool(prepared)
+                    _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
+                    return True
                 for attempt in range(WRITE_RETRIES):
                     row = self._rechain(prepared)
                     try:
@@ -244,7 +263,8 @@ class AuditStore(_BaseStore):
                         self._rollback()
                         _inc("write", {"result": "retry"})
                         if attempt < WRITE_RETRIES - 1:
-                            self._refresh_head()
+                            if not self._refresh_head():
+                                break
                             continue
                         self._failed += 1
                         _inc("write", {"result": "failed"})
@@ -256,6 +276,11 @@ class AuditStore(_BaseStore):
                         self._spool(row)
                         _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
                         return True
+                self._failed += 1
+                _inc("write", {"result": "failed"})
+                self._spool(prepared)
+                _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
+                return True
 
     def _prepare_event(self, event: AuditEvent) -> dict[str, Any]:
         """锁外的 CPU 准备（脱敏/摘要/序列化）；不分配 seq/链头。"""
@@ -292,6 +317,8 @@ class AuditStore(_BaseStore):
             "audit.batch": len(events),
         }), feature_profile({"feature": "audit", "operation": "store_write_batch"}):
             with self._lock:
+                if not self._head_ready and not self._refresh_head():
+                    raise RuntimeError("audit chain head unavailable")
                 uids = {event.event_uid for event in events if event.event_uid}
                 existing = self._existing_event_uids_unlocked(uids)
                 pending: list[tuple[AuditEvent, dict[str, Any], str]] = []
@@ -412,6 +439,9 @@ class AuditStore(_BaseStore):
             replayed = 0
             pending: list[tuple[str, AuditEvent, dict[str, Any], str]] = []
             with self._lock:
+                if not self._head_ready and not self._refresh_head():
+                    self._spooled = len(kept) + len(valid)
+                    return 0
                 uids = {event.event_uid for _text, event, _row in valid if event.event_uid}
                 existing = self._existing_event_uids_unlocked(uids)
                 seen: set[str] = set()

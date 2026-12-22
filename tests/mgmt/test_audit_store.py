@@ -255,3 +255,19 @@ def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
     assert "queue-user" not in queue_text
     assert "198.51.100.8" not in queue_text
     assert drain_once(store, str(spool))["applied"] == 1
+
+
+def test_head_refresh_failure_fails_closed_and_spools(tmp_path, monkeypatch):
+    conn, store = _store(tmp_path)
+    store._spool_dir = str(tmp_path)
+    original = store._refresh_head
+    store._head_ready = False
+    monkeypatch.setattr(store, "_refresh_head", lambda: False)
+    event = AuditEvent(event_type="http_write", route="/api/head-down",
+                       method="POST", domain="mgmt", event_uid=uuid.uuid4().hex)
+    store.write(event)
+    assert conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 0
+    assert (tmp_path / "audit_spool.jsonl").exists()
+    monkeypatch.setattr(store, "_refresh_head", original)
+    assert store.replay_spool() >= 1
+    assert conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 1
