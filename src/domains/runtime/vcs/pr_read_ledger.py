@@ -40,10 +40,11 @@ NOTE_MIN_INTERVAL_SECONDS = 30.0
 STATE_CACHE_TTL_SECONDS = 30.0
 
 #: 进程内缓存硬上限（防御异常高基数调用方导致常驻 worker 内存单调增长）。
-#: 来源=五源登记：<undecided: 需要常驻进程活跃键基数与单条状态内存峰值实测>。
-STATE_CACHE_MAX_ENTRIES = 4096
-#: 来源=五源登记：<undecided: 需要写台账节流键基数峰值实测>。
-NOTE_THROTTLE_MAX_ENTRIES = 4096
+#: 来源=五源①既有实现同值：与 pr_resync.py:42 `_DEFAULT_CACHE_MAX_ENTRIES=4096` 同值同口径
+#: （docs/issue-5204/pending-values.md 登记）；可用环境变量覆盖。
+STATE_CACHE_MAX_ENTRIES = max(1, int(os.environ.get("GRAPE_PR_READ_LEDGER_CACHE_MAX_ENTRIES", "4096")))
+#: 来源=五源①既有实现同值：沿用同一 4096 档位（PR 读路径节流表与状态缓存键基数同源）；可用环境变量覆盖。
+NOTE_THROTTLE_MAX_ENTRIES = max(1, int(os.environ.get("GRAPE_PR_READ_LEDGER_NOTE_CACHE_MAX_ENTRIES", "4096")))
 
 STATE_MISSING = PR_STATUS_MISSING
 STATE_OK = PR_STATUS_OK

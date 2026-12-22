@@ -90,7 +90,7 @@ class _ScanCache:
 
 _growth_state = _GrowthState()
 _SCAN_CACHE = _ScanCache()
-#: 来源=五源登记：<undecided: 需要默认库体积扫描调用频率与单次成本实测>。
+#: 来源=五源①既有实现同值：同域 state_db_maintenance.py:602 的 _SCAN_TTL 同为 60.0s。
 _SCAN_TTL = 60.0
 
 

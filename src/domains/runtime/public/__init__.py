@@ -10175,6 +10175,12 @@ def instance_name(engine_type: str, device_name: str, credential_id) -> str:
     return _impl(engine_type, device_name, credential_id)
 
 
+def derive_install_reason_code(reason) -> str:
+    """把 backend_reason 自由文本收敛为前端 i18n 原因码（Issue #7586）。"""
+    from src.domains.contracts.local.runtime_local import derive_install_reason_code as _derive
+    return _derive(reason)
+
+
 def derive_install_state(installed) -> str:
     """列表侧的安装态派生（``installed`` / ``missing``），与 ``engine_health_ok`` 同尺。
 

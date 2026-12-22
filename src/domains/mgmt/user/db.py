@@ -6020,6 +6020,7 @@ def _rows_to_runtimes(rows) -> list[dict]:
         return json.loads(raw) if raw else default
 
     from src.domains.runtime.public import derive_install_state as _install_state
+    from src.domains.runtime.public import derive_install_reason_code as _install_reason_code
 
     return [
         {"id": r[0], "name": _td(_col(r, "name")),
@@ -6027,6 +6028,7 @@ def _rows_to_runtimes(rows) -> list[dict]:
          "installed": _install_state(_col(r, "installed", None)) != "missing",
          "install_state": _install_state(_col(r, "installed", None)),
          "reason": _col(r, "backend_reason"),
+         "reason_code": _install_reason_code(_col(r, "backend_reason")),
          "cli_path": _col(r, "cli_path"), "version": _col(r, "version"),
          "healthy": bool(_col(r, "healthy", 0)),
          "pip_package": _col(r, "pip_package"), "updated_at": _col(r, "updated_at"),
