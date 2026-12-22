@@ -863,33 +863,10 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         return update_type_norm in _IGNORED_UPDATE_TYPES
 
     def _fs_read_text_file(self, raw: dict, req_id):
-        params = raw.get("params") or {}
-        path = params.get("path") or ""
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": content}}
-        except Exception as e:
-            resp = {"jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32000, "message": f"read {path}: {e}"}}
-        self._write_response(resp)
+        self._serve_fs_read_text_file(raw.get("params") or {}, req_id)
 
     def _fs_write_text_file(self, raw: dict, req_id):
-        import os as _os
-        params = raw.get("params") or {}
-        path = params.get("path") or ""
-        content = params.get("content") or ""
-        try:
-            _pd = _os.path.dirname(path)
-            if _pd:
-                _os.makedirs(_pd, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
-        except Exception as e:
-            resp = {"jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32000, "message": f"write {path}: {e}"}}
-        self._write_response(resp)
+        self._serve_fs_write_text_file(raw.get("params") or {}, req_id)
 
     def _decorate_tool_output(self, output_text: str, update: dict) -> tuple[str, dict]:
         if getattr(self, "no_wrap_all", False):

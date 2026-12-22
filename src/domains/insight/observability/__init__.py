@@ -218,6 +218,12 @@ _install_issue_card_metrics(registry)
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
+# Prompt/tool policy gate counters (untrusted content blocked, policy deny /
+# shadow / tool-deny / error). Collectors live in kernel; registered here so
+# shadow-rule tuning and fail-closed behaviour are visible on /metrics.
+from src.kernel.policy_metrics import install as _install_policy_metrics
+
+_install_policy_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。
@@ -287,6 +293,10 @@ from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
 
 _install_vcs_token_metrics(registry)
 
+from src.kernel.grape_context_metrics import install as _install_grape_context_metrics
+
+_install_grape_context_metrics(registry)
+
 # Issue #4203：进程级内存指标（worker 主进程 + 引擎子进程 RSS + cgroup 限额）。
 # gauge 定义在 process_memory（install 模式，与 kernel metrics 一致），这里注册进
 # 本模块 registry；采样在 on_metrics_scrape 拉取时执行。
@@ -329,6 +339,15 @@ from src.domains.insight.observability.vcs_token_legacy import (
 )
 
 _install_vcs_token_legacy(registry)
+
+# Worker-side prompt policy gate counters: heartbeat-carried cumulative sums in
+# grape_t_node_metrics, exported as grape_node_policy_* series at scrape time.
+from src.domains.insight.observability.node_policy import (
+    install as _install_node_policy,
+    collect_node_policy_metrics,
+)
+
+_install_node_policy(registry)
 
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
@@ -1686,6 +1705,8 @@ def on_metrics_scrape():
     collect_proc_orphan_metrics()
     # Issue #7455 R5：worker 节点 legacy_env 通道 401/403（心跳落库通路）
     collect_vcs_legacy_auth_metrics()
+    # Worker-side prompt policy gate counters (heartbeat DB path)
+    collect_node_policy_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
     # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。

@@ -3595,6 +3595,8 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     # - R4：SQLite/单库由 _write_guard 保留短临界区（锁序固定：db_lock → event_lock
     #   → task_lock，与 reset_event_terminal 一致，无交叉死锁面）。
     _owner_label = f"complete:{task_id or seq}"
+    # Issue #6859：QA 实审 head 的平台锚点回写放在锁外执行，避免嵌套事务提前提交事件写。
+    _anchor_writeback = None
     with lock_owner(_owner_label):
         with _write_guard():
             with event_lock(seq):
@@ -3839,6 +3841,13 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                         log.info(
                                             f"Event {seq}: reviewed_head_sha={_reviewed[:12]} "
                                             f"(qa completion)")
+                                    # Issue #6859：标记平台锚点回写，在完成事务外执行。
+                                    if _reviewed:
+                                        _pr_num = str(_pv.get("pr_number") or "").strip()
+                                        _rk = _repo_key or repo_key or str(
+                                            _pv.get("repo_key") or "")
+                                        if _rk and _pr_num:
+                                            _anchor_writeback = (_rk, _pr_num, _reviewed)
                             except Exception:  # noqa: BLE001 - 回写失败不阻断完成，但保留堆栈
                                 log.exception(
                                     f"Event {seq}: persist reviewed_head_sha failed")
@@ -3865,6 +3874,18 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         # 此前无此口子导致 _fail_event 依赖抛错的补偿路径在生产不可达。
                         if raise_on_error:
                             raise
+    # Issue #6859：任务收尾把实审 head 回写平台锚点，供跨会话/工作区重建后的复评做
+    # 增量 diff。锁外执行、写失败不阻断完成（锚点缺失时复评回退 PR 评论解析）。
+    if _anchor_writeback:
+        _wrk, _wpr, _wsha = _anchor_writeback
+        try:
+            from src.domains.runtime.pr_review_anchor import (
+                SOURCE_PLATFORM, upsert_anchor as _upsert_anchor)
+            _upsert_anchor(_wrk, _wpr, _wsha, anchor_source=SOURCE_PLATFORM,
+                           updated_by=f"qa_completion:event:{seq}")
+        except Exception:  # noqa: BLE001 - 回写失败不阻断完成
+            log.warning(f"Event {seq}: persist pr review anchor failed "
+                        f"({_wrk} #{_wpr})")
     # Issue #2432：失败终态（执行失败/超时/重试耗尽）→ 异步通知飞书群，异常不阻断
     if _terminal_written and status == "failed" and _repo_key:
         mark_issue_failed_after_event(_repo_key, _issue_id, seq, _agent_type)

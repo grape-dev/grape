@@ -3421,7 +3421,7 @@ const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
 const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
-const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity']
+const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity', 'worker_saturated']
 function dispatchBlockCategory(h) {
   if (!h || h.dispatch_blocked !== true) return ''
   const r = h.dispatch_block_reason || ''
@@ -3450,6 +3450,11 @@ function dispatchBlockDetailText(h) {
     return t('engine_block_detail_capacity', {
       active: d.active != null ? d.active : '-',
       max: d.max_sandboxes != null ? d.max_sandboxes : '-',
+    })
+  if (r === 'worker_saturated')
+    return t('engine_block_detail_worker', {
+      active: d.active != null ? d.active : '-',
+      max: d.max_concurrent != null ? d.max_concurrent : '-',
     })
   if (r === 'heartbeat_lost') {
     const hb = d.heartbeat || {}

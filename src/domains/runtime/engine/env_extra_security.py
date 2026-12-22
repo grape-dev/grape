@@ -55,11 +55,34 @@ def is_sensitive_env_key(name: str) -> bool:
     return any(s in n for s in _SENSITIVE_ENV_SUBSTRINGS)
 
 
+def _redact_embedded_json(text: str):
+    """Redact a JSON object/array string in place, or pass a plain string through.
+
+    A component object can carry a secret under a non-sensitive-looking parent key
+    (``AI_MODELS`` → ``{"image": {"key": ...}}``); redacting only the top-level key
+    names would let the secret out. Non-JSON strings are ordinary values and are kept.
+    """
+    stripped = text.strip()
+    if not stripped or stripped.startswith(ENVELOPE_PREFIX):
+        return text
+    if stripped[0] not in "{[":
+        return text
+    try:
+        parsed = json.loads(stripped)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(_redact_env_value(parsed), ensure_ascii=False)
+    return text
+
+
 def _redact_env_value(value):
     if isinstance(value, dict):
         return _redact_env_mapping(value)
     if isinstance(value, list):
         return [_redact_env_value(v) for v in value]
+    if isinstance(value, str):
+        return _redact_embedded_json(value)
     return value
 
 

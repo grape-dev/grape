@@ -333,10 +333,16 @@ def _patch_host_network(monkeypatch, rec):
                         lambda *a, **k: 1000)
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.find_existing_webhook",
                         lambda *a, **k: None)
-    monkeypatch.setattr(
-        "src.domains.mgmt.user.repo_manager._github_req",
-        lambda *a, **k: {"id": 999, "permissions": {"admin": True},
-                         "owner": {"login": "i3427-user"}})
+
+    def _fake_gh_req(method, url, token=None, *a, **k):
+        # Issue #7632：GET /hooks 在仓库没有 hook 时返回 []（合法响应）；旧 fake 对
+        # 所有 URL 返回 dict 属非真实形态，会让「空列表＝没有 hook」被判成查询失败。
+        if method == "GET" and str(url).endswith("/hooks"):
+            return []
+        return {"id": 999, "permissions": {"admin": True},
+                "owner": {"login": "i3427-user"}}
+
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _fake_gh_req)
 
 
 def test_host_no_credentials_400_token_missing_and_host_error(monkeypatch):

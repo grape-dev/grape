@@ -79,6 +79,10 @@ def _patch_base(mp, rec):
     mp.setattr("src.domains.mgmt.user.repo_manager.setup_github_webhook", f_gh)
     mp.setattr("src.domains.mgmt.routes.repos.setup_webhook", f_gc)
     mp.setattr("src.domains.mgmt.routes.repos.find_existing_webhook", lambda *a, **k: None)
+    # Issue #7632 无主仓认领闸门：本文件测的是 provider 路由与错误码分层，认领资格另有
+    # tests/mgmt/test_issue_7632_claim_gate.py 专项。这里给出「上游 maintainer」等价前提，
+    # 否则探测会打到真实上游（测试环境无凭据）→ 403 把 HT01/02/03/05/06/07 全部改写成认领失败。
+    mp.setattr("src.domains.mgmt.routes.repos._claim_allowed", lambda user, rk: True)
     _mock_user_login(mp)
 
 
@@ -121,6 +125,11 @@ def test_HT03_managed_github_prefix_routes_github(monkeypatch):
 def test_HT04_github_no_token_400_not_gitcode(monkeypatch):
     rec = _records()
     _patch_base(monkeypatch, rec)
+    # Issue #7632 CS8-02：认领闸门必须排在凭据诊断之后——这里把闸门换成「记录调用」，
+    # 断言它在无凭据的请求里根本没被调用，否则 400 TOKEN_MISSING 会被改写成 403 认领失败。
+    claim_calls = []
+    monkeypatch.setattr("src.domains.mgmt.routes.repos._claim_allowed",
+                        lambda u, rk: claim_calls.append(rk) or True)
     _mock_user_tokens(monkeypatch, "", "")
     r = client.post("/api/repos/host?provider=github",
                     json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
@@ -128,6 +137,7 @@ def test_HT04_github_no_token_400_not_gitcode(monkeypatch):
     # Issue #3427：无凭据升级为分层错误码 TOKEN_MISSING（可行动文案指向显式绑定接口）
     assert r.json()["detail"].get("error_code") == "TOKEN_MISSING"
     assert "未检测到任何可用凭据" in r.json()["detail"]["message"]
+    assert not claim_calls, "凭据诊断先于认领闸门（否则用户看到的是『没有权限』而不是『去绑凭据』）"
     assert rec["gh"] == 0 and rec["gc"] == 0, "github 无 token 不得回退 gitcode"
 
 def test_HT05_gitcode_404_message(monkeypatch):
@@ -225,6 +235,10 @@ def test_host_repo_does_not_inherit_current_org_header(monkeypatch):
             return {"id": 101}
         if url.endswith("/user"):
             return {"login": "Jason7602"}
+        if url.endswith("/hooks"):
+            # Issue #7632：真实的 GET /hooks 在没有 hook 时返回 []；旧 fake 返回 dict
+            # 属于非法响应，会把「空列表＝没有 hook」的正常场景测成查询失败。
+            return []
         return {
             "full_name": "Jason7602/testhost",
             "owner": {"login": "Jason7602"},

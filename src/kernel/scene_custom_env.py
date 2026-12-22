@@ -76,6 +76,16 @@ _BIND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SCOPE_AGENTS = ("all", "vod", "issue", "coding", "qa", "sre")
 _SCOPE_SET = set(_SCOPE_AGENTS)
 
+# 声明项类型（Issue #6890）：区分部署业务变量 / 组织上下文 / 模型配置 / 运行期变量。
+# 未显式声明时由变量名前缀推断，存量场景无需改写即可参与派发注入。
+_DECLARATION_KINDS = ("deploy", "org", "model", "runtime")
+
+
+def normalize_declaration(value) -> str:
+    """归一化声明项类型：仅认白名单枚举，其余（含缺省/非法）返回空串。"""
+    kind = str(value or "").strip().lower()
+    return kind if kind in _DECLARATION_KINDS else ""
+
 # Issue #6146：任务自定义变量显式放行清单（平台注入，值为本次 env_extra 中实际
 # 注入的自定义变量名 JSON 数组）。executor 的 ACP 白名单据此放行 is_secret=true
 # 的自定义字段——自定义字段名不受 GRAPE_/REPO_ 前缀约束，不能靠谓词识别；该清单
@@ -219,11 +229,13 @@ def normalize_custom_field(f: dict) -> dict:
     default_value = (f.get("default_value") or "") if isinstance(f, dict) else ""
     description = (f.get("description") or "") if isinstance(f, dict) else ""
     bind_repo = normalize_bind_repo(f.get("bind_repo") if isinstance(f, dict) else None)
+    declaration = normalize_declaration(f.get("declaration") if isinstance(f, dict) else None)
     name = name.strip()
     return {
         "name": name, "value": value, "is_secret": is_secret,
         "scope": scope, "preset": preset, "default_value": default_value,
         "description": description, "bind_repo": bind_repo,
+        "declaration": declaration,
     }
 
 

@@ -136,6 +136,8 @@ from src.domains.runtime.schema_ddl import (
     # Issue #6789：PR 订阅失败处置登记 + 介入建单票据（新装库首跑建表；存量库 IF NOT EXISTS 兼得）
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
+    # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
+    _PR_REVIEW_ANCHOR_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -638,6 +640,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     # Issue #6789：PR 失败处置登记 + 介入建单票据
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
+    # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
+    ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -13625,6 +13629,14 @@ register_migration(
     post_check=_post_vcs_legacy_auth_metrics_columns,
 )
 
+# Worker node metrics (prompt policy counters etc.): dedicated key-value table via
+# registered migration, keeping observation data out of runtime_credentials and
+# avoiding a schema change for every new metric.
+from src.domains.runtime.migrations.node_metrics_table import (
+    MIGRATION as _M_NODE_METRICS,
+)
+register_migration(**_M_NODE_METRICS)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
@@ -15723,3 +15735,52 @@ register_migration(
 )
 from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
+
+# ===== Issue #6734：runtime_credentials worker 总并发上限列（202612210002）=====
+# 引擎级 agent_runtimes.max_concurrent 之外，凭据（worker）维度补总并发上限：
+# 同 credential_id 下全部引擎 active 合计达上限即 worker_saturated 拒绝新认领。
+# 0/空=不限额，存量行为不变。新装库由 runtime/schema_ddl.runtime_credentials 带列，
+# 存量库靠本条登记式迁移补列。
+from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  # noqa: E402
+    add_runtime_credential_max_concurrent as _fn_rt_cred_max_concurrent,
+    verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
+)
+register_migration(
+    version="202612210002",
+    name="issue6734-runtime-credential-max-concurrent",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_rt_cred_max_concurrent,
+    post_check=_post_rt_cred_max_concurrent,
+)
+# ===== Issue #6859：逐 (repo, PR) 审查锚点表（202612160007）=====
+# 锚点持久化「最近被审 head」，独立于工作区、跨会话可读。新装库由 runtime/schema_ddl
+# 的 _PR_REVIEW_ANCHOR_DDL 首跑建表；存量库靠本条登记式迁移补建（IF NOT EXISTS 幂等）。
+from src.domains.runtime.migrations.pr_review_anchor_table import (  # noqa: E402
+    MIGRATION as _M_PR_REVIEW_ANCHOR,
+)
+register_migration(**_M_PR_REVIEW_ANCHOR)
+
+# ===== grape-context target + unit queue tables (mgmt owner) =====
+from src.domains.mgmt.migrations.grape_context_tables import (  # noqa: E402
+    ensure_grape_context_tables as _fn_grape_context_tables,
+    verify_grape_context_tables as _post_grape_context_tables,
+)
+register_migration(
+    version="202612200002",
+    name="create-grape-context-tables",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_grape_context_tables,
+    post_check=_post_grape_context_tables,
+)
+from src.domains.mgmt.schema_ddl import (  # noqa: E402
+    _GRAPE_CONTEXT_TARGET_DDL,
+    _GRAPE_CONTEXT_UNIT_DDL,
+    _GRAPE_CONTEXT_WEBHOOK_DDL,
+)
+_NEW_TABLES.extend([
+    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
+    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
+    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
+])

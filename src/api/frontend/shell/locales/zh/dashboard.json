@@ -386,6 +386,7 @@
   "engine_blocked_capacity": "暂不可派（容量/并发）",
   "engine_block_detail_concurrency": "并发 {active}/{max}",
   "engine_block_detail_capacity": "容量 {active}/{max}",
+  "engine_block_detail_worker": "凭据总并发 {active}/{max}",
   "engine_block_detail_heartbeat": "心跳 {age}s / 阈值 {timeout}s",
   "engine_block_detail_low_score": "健康分 {score} / 阈值 {threshold}",
   "engine_block_detail_consecutive": "连败 {count} / 阈值 {threshold}",

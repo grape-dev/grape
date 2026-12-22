@@ -9,9 +9,11 @@
 3. 运行时 SQL 改写 qualify_sql()：把 SQL 中表名语法位置（FROM/JOIN/INTO/UPDATE/TABLE/TO 后）
    的注册表表名自动映射为前缀/schema 限定名；索引 DDL 的 `CREATE [UNIQUE] INDEX ... ON <表>`
    单独定向改写（ON 不进通用关键字表，避免误改 JOIN...ON）；跳过单引号字符串字面量。
-4. 灰度开关 schema_mode_enabled()：显式 GRAPE_SCHEMA_MODE 优先；未设置时按后端取默认
-   （MySQL 开启、SQLite 单机关闭）。t_*() 映射遵循开关：模式关闭返回裸表名，模式开启
-   返回前缀/限定名（保证 codemod 通道 B 产物在两种模式下均可用）。
+4. 灰度开关 schema_mode_enabled()：显式 GRAPE_SCHEMA_MODE 最优先；未设置时按后端与
+   拓扑取默认（SQLite 关闭；MySQL 统一 Schema 拓扑开启、领域分库拓扑关闭，
+   拓扑可由 GRAPE_DB_TOPOLOGY=unified|split 显式声明或按主连接库名自动判定）。
+   t_*() 映射遵循开关：模式关闭返回裸表名，模式开启返回前缀/限定名
+   （保证 codemod 通道 B 产物在两种模式下均可用）。
 5. 迁移辅助：ensure_schemas()（MySQL CREATE SCHEMA IF NOT EXISTS）、
    migrate_sqlite_prefixes()（ALTER TABLE RENAME，保留数据）、migrate_mysql_schemas()（RENAME TABLE）。
 6. SQLite 连接代理 SchemaSQLiteDB：execute 入口统一过 qualify_sql（唯一写路径挂接点）。
@@ -108,12 +110,40 @@ def get_db_backend() -> str:
         return "sqlite"
 
 
-def schema_mode_enabled() -> bool:
-    """分 Schema 灰度开关。
+def _unified_topology_hint() -> bool:
+    """当前部署是否为统一 Schema 拓扑（一台 MySQL 实例上三 schema）。
 
-    显式 GRAPE_SCHEMA_MODE 优先（1/true/on/yes 开启，0/false/off/no 关闭）；
-    未设置时按后端取默认：MySQL 需要 schema 限定，默认开启；SQLite 单机默认关闭
-    （前缀模式下 DDL 建前缀表，裸表引用会找不到；单机前缀无隔离收益）。
+    信号：
+    - 显式 ``GRAPE_DB_TOPOLOGY=unified|split``（unified→True，split→False，覆盖自动检测）；
+    - 否则主连接库名 ∈ SCHEMAS（``grape_mgmt`` / ``grape_runtime`` / ``grape_insight``）
+      判定为统一拓扑；库名取自 ``mysql_config()``，与实际连接同源
+      （``DEVOPS_DB_URL`` → ``DEVOPS_DB_*`` → ``configs/db-backend.json``）。
+
+    领域分库拓扑（一进程一库一实例，库名如 ``<env>_mgmt`` / ``*_db``）两个信号都不命中：
+    这类拓扑下限定名指向的 schema 在本实例上不存在，开启 schema mode 必然 1142/1049。
+    """
+    import os
+    topo = os.environ.get("GRAPE_DB_TOPOLOGY", "").strip().lower()
+    if topo == "unified":
+        return True
+    if topo == "split":
+        return False
+    # 惰性 import：mysql_compat 的 execute 反向 import 本模块的 qualify_sql，模块级互引会成环。
+    from src.kernel.mysql_compat import mysql_config
+    return (mysql_config().get("database") or "").strip() in SCHEMAS
+
+
+def schema_mode_enabled() -> bool:
+    """分 Schema 灰度开关（拓扑感知默认）。
+
+    显式 GRAPE_SCHEMA_MODE 最优先（1/true/on/yes 开，0/false/off/no 关）；未设置时：
+    - SQLite 恒关（前缀模式无单机隔离收益，且裸表引用会找不到前缀表）；
+    - MySQL 且为统一 Schema 拓扑（``GRAPE_DB_TOPOLOGY=unified`` 或主连接库名
+      ∈ SCHEMAS）默认开启；
+    - MySQL 且为领域分库拓扑（主连接库名不在 SCHEMAS 或未提供库名）默认关闭：
+      限定名指向的 schema 在本实例不存在，开启即 DDL 失败（1142）。
+
+    统一拓扑但主连接库名非默认三名时，需显式 ``GRAPE_DB_TOPOLOGY=unified`` 开启。
     """
     import os
     raw = os.environ.get("GRAPE_SCHEMA_MODE", "").strip().lower()
@@ -121,7 +151,9 @@ def schema_mode_enabled() -> bool:
         return True
     if raw in ("0", "false", "off", "no"):
         return False
-    return get_db_backend() == "mysql"
+    if get_db_backend() != "mysql":
+        return False
+    return _unified_topology_hint()
 
 
 def table(schema: str, table_name: str) -> str:

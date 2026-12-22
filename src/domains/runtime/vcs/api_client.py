@@ -1168,6 +1168,10 @@ class VcsApiClient:
 
         if self._dialect_is_gitlab():
             rinfo = self._card_request("GET", f"/projects/{self._project_path}")
+            if isinstance(rinfo, dict) and rinfo.get("error"):
+                return {"content": "", "endpoint": "",
+                        "error": rinfo.get("error"),
+                        "status_code": rinfo.get("status_code")}
             default_branch = (
                 (rinfo or {}).get("default_branch", "main")
                 if isinstance(rinfo, dict) else "main"
@@ -1178,19 +1182,28 @@ class VcsApiClient:
                 f"/projects/{self._project_path}/repository/files/"
                 f"{quote(path, safe='')}?ref={branch}",
             )
+            if isinstance(data, dict) and data.get("error"):
+                return {"content": "", "endpoint": "",
+                        "error": data.get("error"),
+                        "status_code": data.get("status_code")}
             content = (data or {}).get("content", "") if isinstance(data, dict) else ""
             if content:
                 try:
                     return {"content": base64.b64decode(content).decode("utf-8"),
                             "endpoint": "gitlab_file"}
                 except Exception:
-                    return {"content": "", "endpoint": ""}
+                    return {"content": "", "endpoint": "",
+                            "error": "file decode failed"}
             return {"content": "", "endpoint": ""}
 
         suffix = f"?ref={ref}" if ref else ""
         data = self._card_request(
             "GET", f"/repos/{self.owner}/{self.repo}/contents/{path}{suffix}")
-        if not isinstance(data, dict) or data.get("error"):
+        if isinstance(data, dict) and data.get("error"):
+            return {"content": "", "endpoint": "",
+                    "error": data.get("error"),
+                    "status_code": data.get("status_code")}
+        if not isinstance(data, dict):
             return {"content": "", "endpoint": ""}
         content = data.get("content", "")
         if not content:
@@ -1199,7 +1212,7 @@ class VcsApiClient:
             return {"content": base64.b64decode(content).decode("utf-8"),
                     "endpoint": "contents"}
         except Exception:
-            return {"content": "", "endpoint": ""}
+            return {"content": "", "endpoint": "", "error": "file decode failed"}
 
     def get_readme(self) -> dict:
         if self._dialect_is_gitlab():

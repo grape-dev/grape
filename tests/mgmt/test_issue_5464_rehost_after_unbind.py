@@ -185,6 +185,8 @@ class TestRepairHostUnbindResidue:
             return 654
 
         monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **k: "owner-token")
+        # 无托管人 → 会先过认领闸门；本用例只验残留 hook 的重建路径
+        monkeypatch.setattr(repos_mod, "_claim_allowed", lambda *a, **k: True)
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com/webhook/gitcode")

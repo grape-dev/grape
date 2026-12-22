@@ -48,6 +48,8 @@
 | `DEVOPS_DB_URL` | MySQL 连接 URL（可含用户名密码） | 空 | `mysql_compat.py` |
 | `DEVOPS_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | MySQL 连接拆分参数 | 从配置文件取默认 | `mysql_compat.py` |
 | `DEVOPS_DB_PATH` | SQLite 库路径 | `data/sessions.db` | `config.py` |
+| `GRAPE_SCHEMA_MODE` | 分 Schema 开关（`1`/`0`），显式值最优先；不设时按后端与拓扑取默认：SQLite 关闭，MySQL 统一 Schema 拓扑开启、领域分库拓扑关闭 | 按后端+拓扑自动判定（`db.py`） | `db.schema_mode_enabled()` |
+| `GRAPE_DB_TOPOLOGY` | 分 Schema 拓扑声明：`unified`（一实例三 schema）/ `split`（一进程一库一实例）；覆盖自动检测 | 空（按主连接库名 ∈ `grape_mgmt`/`grape_runtime`/`grape_insight` 判定统一，否则分库） | `db._unified_topology_hint()` |
 | `DB_POOL_MIN` / `MAX_CACHED` / `MAX_CONNECTIONS` | DB 连接池参数 | `2`/`16`/`32` | `mysql_compat.py` |
 | `DB_POOL_DISABLED` | 禁用连接池 | 继承环境 | `mysql_compat.py` |
 | `DB_BACKUP_KEEP` | 保留 DB 备份份数 | 代码默认 | `session_manager.py` |
@@ -130,6 +132,10 @@
 | `KNOWLEDGE_CACHE_MAX` | 知识库缓存条目上限 | `1000` | `api/knowledge.py` |
 | `KNOWLEDGE_MAX_CONTENT_BYTES` | 知识正文大小上限（默认 100KB） | `102400` | `api/routes/knowledge.py` |
 | `GRAPE_LINKED_REPOS` | 关联仓库信任域配置 | 空 | `prompt_builder.py` |
+| `GRAPE_ISSUE_TARGET_ALLOWED_ORGS` | Issue 正文声明目标仓的信任白名单（逗号分隔 `owner` 或 `provider:owner`，`*` 为显式全量风险）；超出「同平台同 org」的声明须在此登记才并入换券授权面 | 读 `runtime-config.json` `issue_target.allowed_orgs`，缺省空（预置信任须显式配置，示例文件含参考值） | `target_repo_dispatch.py`、`kernel/config.py` |
+| `GRAPE_ISSUE_TARGET_CACHE_S` | Issue 正文读取成功缓存 TTL（秒） | `300` | `target_repo_dispatch.py` |
+| `GRAPE_ISSUE_TARGET_FAIL_CACHE_S` | Issue 正文读取失败负缓存 TTL（秒），窗口内换券热路径不再同步重读 | `60` | `target_repo_dispatch.py` |
+| `GRAPE_ISSUE_TARGET_AUTH_TIMEOUT_S` | 换券（认证热路径）正文读取超时（秒） | `5` | `target_repo_dispatch.py` |
 
 ## 九、AI 模型 / VLM / 云凭据（服务端）
 
@@ -183,6 +189,7 @@
 | `GRAPE_REPO_404_BREAKER_COOLDOWN_S` | 仓库身份 404 短熔断：开后冷却秒（冷却期内直接 404 不打上游） | `30` | `api/git_repo_api.py` |
 | `GRAPE_REPO_404_STATE_MAX` | 仓库身份 404 状态表条目上界，超限清理窗口外且未熔断条目（防无界增长） | `4096` | `api/git_repo_api.py` |
 | `GRAPE_REPO_BOT_NAMES_CACHE_TTL_S` | bot 账号名单进程内缓存 TTL（秒） | `60` | `api/git_repo_api.py` |
+| `GRAPE_REPO_TAKEOVER_VCS_TIER` | 托管归属第三档开关（Issue #7632）：是否允许「该仓上游仓库管理员或组织所有者（admin/owner）」接管孤儿托管行与**认领无主仓**（两个闸门同受控；普通 maintainer 不够）；`0/false/no/off` 关闭整档，只保留平台组织归属两档（关闭后组织命名空间仓的接管死锁会复现） | `1` | `domains/mgmt/routes/repos.py` |
 | `GRAPE_BOT_IDENTITY_CACHE_MAX` | bot 账号身份事实缓存条目上限（防无界增长；峰值规模与 /user 时延待测） | `1024` | `api/git_repo_api.py` |
 | `GRAPE_LATEST_MSG_WARN_WINDOW` | `latest_task_messages` 失败留痕节流窗口秒（同 task 窗口内最多一条 WARNING） | `600`（`<undecided: pending-values>`） | `domains/runtime/public/__init__.py` |
 | `GRAPE_LATEST_MSG_WARN_MAX_KEYS` | `latest_task_messages` 告警节流表条目上界（超限淘汰最早，防无界增长；超过硬顶 65536 按硬顶收敛） | `1024`（`<undecided: pending-values>`） | `domains/runtime/public/__init__.py` |

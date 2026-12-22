@@ -63,6 +63,12 @@ jobs:
           python -m pytest -q tests/runtime/test_worker_auto_upgrade.py \
             tests/runtime/test_os_adapter.py \
             tests/scripts/test_issue_3602_root_engine_env.py
+      - name: Runtime heartbeat grading and concurrent occupancy regression (issue #7470)
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中：心跳三态分级、
+        # 并发占用不进入连败链/不触发后端熔断、端口冲突仍判失败、0 分恢复入口任一回归
+        # 都会静默。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_7470_health_regrade_reconnect.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -768,6 +774,18 @@ jobs:
                             tests/mgmt/test_issue4301_workflows_scope_precheck.py \
                             tests/mgmt/test_d105m_workflows_capability.py \
                             tests/mgmt/test_github_oauth_scope.py
+      - name: Prompt boundary / policy gate regression (issue #7607/#7626)
+        # 本分支新增/修改的 prompt 边界、策略门禁、心跳指标与 insight 节点序列用例
+        # 必须进 CI 白名单；本 workflow 逐文件枚举、无全量 pytest 兜底。
+        run: |
+          python -m pytest -q tests/kernel/test_prompt_untrusted.py \
+                            tests/kernel/test_prompt_builder.py \
+                            tests/runtime/test_policy_fail_closed_and_metrics.py \
+                            tests/runtime/test_policy_heartbeat_metrics.py \
+                            tests/runtime/test_prompt_policy_runtime.py \
+                            tests/runtime/test_untrusted_prompt_other_paths.py \
+                            tests/insight/test_node_policy_observability.py
+
       - name: Node disk waterline / retention / claim guard regression (issue #4374)
         # PR #2259 第四轮复审 Required：本单 35 例新增回归（5 个文件）此前只在本地跑过，
         # lint.yml 逐族白名单与 worktree-archive-regression.yml 都按文件显式登记、全仓无
@@ -1294,6 +1312,19 @@ jobs:
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
 
+      - name: "Issue #7181 file service byte semantics / fs capability regression"
+        # PR #4054 复审 REQ-D15：本单新增套件与被改写的 test_hwcloud_acp 此前只在本地跑过
+        # ——本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：字节三态、仅
+        # 追加换行生效、新建文件权限（0666 & ~umask）、经符号链接写入落在目标上、硬链接
+        # 不断链、以及「声明了 fs 能力必须有 handler」被改坏都不会变红。与 PR 描述「测试」
+        # 段同一命令，PR 上可直接复算用例数。
+        # deselect：test_resolve_accepts_old_and_new_names 在目标基线 tip 4888d78260 即失败
+        # （aishell-worker 双名解析，instances 侧基线缺陷），与本单改动无交集；基线修复后删掉。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7181_file_byte_semantics.py \
+                            tests/runtime/test_hwcloud_acp.py \
+                            --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1510,6 +1541,13 @@ jobs:
         # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
+
+      - name: "Devbox sandbox ledger provider attribution regression (issue #7484)"
+        # Issue #7484：建箱对象漏 provider_id 会让台账行无归属，认领容量闸、僵尸箱
+        # 回收与吊销级联都定位不到该 Provider。本套件此前只在本地跑、未接 CI 白名单，
+        # async 直连上报分支的字段回归因此不可见。
+        run: |
+          python -m pytest -q tests/runtime/test_devbox_ledger_provider_id.py
 
       - name: "Sandbox engine probe cold-start timeout regression (issue #6212)"
         # Issue #6212：冷启动首次 `--version` 实测 12-15s，旧 15s 上限会撞边缘超时，

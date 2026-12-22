@@ -12,7 +12,8 @@ from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, create_model, field_validator, model_validator
+from src.kernel.policy_metrics import POLICY_METRIC_KEYS
 from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
                            require_runtime_read, get_current_user_or_api_key)
@@ -23,6 +24,11 @@ from src.kernel.domain_db import cursor as _domain_cursor
 from src.domains.runtime.engine import stale_uid as _stale_uid
 
 from src.domains.runtime.routes.runtime_id_validation import RuntimeIdGuardRoute
+
+# One-time degradation guard for policy node metrics (P1): the metrics table is
+# observability-only and must never fail a worker heartbeat when its migration
+# is missing/broken.  Warn once per process, keep heartbeating.
+_POLICY_NODE_METRICS_DEGRADED_WARNED = False
 
 # Issue #4347：鉴权失败 IP 失败预算（>10/min → 429；>60/h → 短期封禁）
 # + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
@@ -982,7 +988,7 @@ class LogLineBody(BaseModel):
     message: str = ""
 
 
-class HeartbeatBody(BaseModel):
+class _HeartbeatBodyBase(BaseModel):
     """心跳 body。
 
     Issue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，
@@ -1036,6 +1042,18 @@ class HeartbeatBody(BaseModel):
     host_name: str = ""
     workdir: str = ""
     pid: int = 0
+
+
+# Prompt policy gate cumulative counts are derived from the single canonical key
+# list in kernel.policy_metrics. Stored in grape_t_node_metrics (migration
+# 202612210001), not on runtime_credentials. None = not carried by this
+# heartbeat => keep the previous value.
+HeartbeatBody = create_model(
+    "HeartbeatBody",
+    __base__=_HeartbeatBodyBase,
+    __doc__=_HeartbeatBodyBase.__doc__,
+    **{metric_key: (int | None, None) for metric_key in POLICY_METRIC_KEYS},
+)
 
 
 def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
@@ -1152,6 +1170,21 @@ def _require_credential(request: Request) -> int:
     return _auth_credential(request)
 
 
+def _credential_max_concurrent(cursor, credential_id) -> int:
+    """凭据的 worker 总并发上限用于回显（0/缺列=不限额，Issue #6734）。
+
+    register/heartbeat/whoami 让 worker 端感知服务端下发的上限；未迁移老库缺列时回退
+    0（不限额），不阻断主链路。
+    """
+    try:
+        cursor.execute(
+            "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?",
+            (int(credential_id or 0),))
+        row = cursor.fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
 
 def _resolve_probe_fresh_window() -> int:
     """解析 register healthy-guard 探活新鲜窗口（秒）。
@@ -1183,13 +1216,9 @@ def _resolve_probe_fresh_window() -> int:
 
 
 def _parse_ri_platform(ri_raw) -> str:
-    """[沙箱迁移] 从 runtime_info JSON 提取 platform（cloud_worker 注册的云引擎元数据，i7 移植）。"""
-    try:
-        import json as _json
-        _ri = _json.loads(ri_raw) if isinstance(ri_raw, str) and ri_raw.strip() else (ri_raw or {})
-        return (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
-    except Exception:
-        return ""
+    """[沙箱迁移] 从 runtime_info JSON 提取 platform（委托 runtime.public 单点实现）。"""
+    from src.domains.runtime.public import runtime_info_platform
+    return runtime_info_platform(ri_raw)
 
 @router.post("/register", operation_id="runtime_register", summary="Register worker engines", description="Worker credential auth + idempotent agent_runtimes upsert by instance key; returns authoritative runtime ids.")
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
@@ -1675,6 +1704,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 pass
             registered.append({"id": rid, "name": name,
                                "desired_plugins": _desired_plugins, "engine_uid": _engine_uid})
+        _cred_max = _credential_max_concurrent(c, credential_id)
         db.commit()
     probe_url = ""
     try:
@@ -1689,7 +1719,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 probe_url = _storage.temporary_url(_row[0], expires=int(os.environ.get("RUNTIME_PROBE_URL_TTL", "300")))
     except Exception:
         pass
-    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url}
+    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url,
+             "max_concurrent": _cred_max}
     if instance_conflicts:
         _resp["instance_conflicts"] = instance_conflicts
     return _resp
@@ -1798,6 +1829,36 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _vals.append(_vc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
+        # Prompt policy counters live in the dedicated node metrics table (not
+        # runtime_credentials): None = not carried => keep old value.
+        # P1: observability write must be isolated from the heartbeat path.  A
+        # missing/broken metrics table degrades policy metrics only; it must not
+        # turn every heartbeat into HTTP 500 and mark healthy workers offline.
+        try:
+            for _pp_key in POLICY_METRIC_KEYS:
+                _pp_val = getattr(body, _pp_key, None)
+                if _pp_val is None:
+                    continue
+                c.execute(
+                    "INSERT INTO grape_t_node_metrics"
+                    " (credential_id, metric_key, metric_value, updated_at)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(credential_id, metric_key) DO UPDATE SET"
+                    " metric_value=excluded.metric_value, updated_at=excluded.updated_at",
+                    (credential_id, _pp_key, int(_pp_val), now),
+                )
+        except Exception as _ppm_err:
+            global _POLICY_NODE_METRICS_DEGRADED_WARNED
+            if not _POLICY_NODE_METRICS_DEGRADED_WARNED:
+                _POLICY_NODE_METRICS_DEGRADED_WARNED = True
+                log.warning(
+                    "runtime_heartbeat: policy node metrics degraded "
+                    "(write skipped, heartbeat continues) credential=%s: %s",
+                    credential_id, _ppm_err)
+            else:
+                log.debug(
+                    "runtime_heartbeat: policy node metrics still degraded "
+                    "credential=%s: %s", credential_id, _ppm_err)
         # Issue #6759：心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
         # 活跃实例租约提前过期；实例行缺失时不由心跳重建（注册缺失不应被心跳掩盖）。
         if body.instance_id or body.workdir or body.host_name:
@@ -1830,6 +1891,14 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # 运维据此区分鉴权过期/网络/模型响应慢，不必读被截断的错误串。
                     _preason = ((str(_pdata.get("reason") or "")
                                 if isinstance(_pdata, dict) else ""))[:32]
+                    # Issue #7470：启动期并发占用不是引擎失败。按唯一判据归一为
+                    # concurrent_occupied 落库，使健康分级、后端能力闸与认领闸读到同一状态。
+                    from src.domains.runtime.engine.health import (
+                        PROBE_CONCURRENT_STATUS as _CONCURRENT_STATUS,
+                        is_concurrent_occupied as _is_concurrent)
+                    _concurrent = _is_concurrent(_pstatus, _preason, _perror)
+                    if _concurrent:
+                        _pstatus = _CONCURRENT_STATUS
                     # Issue #7041：注册写已把 name 收敛为 canonical，探针上报可能仍是
                     # 别名（如 AISHELL）；匹配前按同一 descriptor 归一，canonical 与原值
                     # 同时命中，避免别名上报时探活状态静默漏落库。
@@ -1858,7 +1927,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         continue
                     # Issue #3928：新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
                     # ok 清熔断；degraded 只挡认领不碰 #1982 healthy 阈值）。
-                    if _prid:
+                    # Issue #7470：并发占用观测不驱动能力闸——它既不能摘认领资格，
+                    # 也不能改写已有熔断（缺的是可用性证据，不是失败证据）。
+                    if _prid and not _concurrent:
                         try:
                             _cap_status = str(_pdata.get("backend_status") or "").strip().lower()
                             _cap_reason = str(_pdata.get("backend_reason") or _perror or "")
@@ -1875,6 +1946,16 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # 新观测（last_probe 不同 / 旧 Worker 无 last_probe 回退 now 每次不同）：
                     # probe_status 联动 healthy：ok→升级（纠正 --version 误判），fail→降级（实际不能干活）
                     # skip/pending/refused 不动 healthy，保留 --version 的结果
+                    # Issue #7470：启动期并发占用（concurrent_occupied）不是引擎失败——
+                    # 只刷新探活观测，不加 probe_fail_count、不改 healthy，避免开流水线瞬间清零。
+                    if _concurrent:
+                        c.execute(
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, "
+                            "probe_last=?, probe_error=?, probe_reason=? WHERE id=?",
+                            (_pstatus, _platency, _plast, _perror, _preason, _prid))
+                        log.info(f"runtime probe concurrent_occupied (not counted as failure): "
+                                 f"engine={_pname} credential={credential_id}")
+                        continue
                     if _pstatus == "ok":
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
@@ -2033,6 +2114,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  engine_type=_et_hb)
             except Exception as _at_e:
                 log.warning(f"heartbeat agent_tags derive failed: {_at_e}")
+        _cred_max = _credential_max_concurrent(c, credential_id)
         try:
             c.connection.commit()
         except Exception:
@@ -2098,7 +2180,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             if _c.get("task_id")]
 
     return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
-            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims}
+            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
+            "max_concurrent": _cred_max}
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
@@ -2129,6 +2212,53 @@ def machine_health_overview(user: dict = Depends(require_no_session_token)):
         s["engine_name"] = runtime_instance_name(s.get("runtime_id", 0))
     _attach_dispatch_block(scores)
     return {"engines": scores}
+
+
+@router.post("/admin/machine-health/{runtime_id}/recalc",
+             operation_id="runtime_machine_health_recalc",
+             summary="Recalculate runtime health score",
+             description="Issue #7470 explicit recovery entry: force-recomputes the runtime health score from current heartbeat/probe state so a stuck zero-score engine recovers once its heartbeat is back; degraded (transient probe failure / concurrent occupancy) keeps the previous score. Read-only against task history, does not write the health-reset pardon point.")
+def machine_health_recalc(runtime_id: int, request: Request,
+                          user: dict = Depends(require_runtime_owner_or_admin)):
+    """Issue #7470：0 分引擎的自愈重算入口（显式恢复）。
+
+    与 `reset_health` 的区别：本端点只按现状强制重算，不写赦免点——用于心跳恢复后
+    把粘死的 0 分立即拉回；历史失败赦免仍走 settings 的 health-reset。
+    写权限与角色标签/广播开关同矩阵：tk_ 会话 403，仅凭据所有者/组织管理员/平台管理员
+    （本机直连引擎任意登录用户）可触发。
+    """
+    from src.domains.runtime.engine.health_scorer import (
+        get_health_score, metrics_machine_health_recalc)
+    previous = get_health_score(runtime_id, allow_compute=False) or {}
+    data = get_health_score(runtime_id, force_refresh=True)
+    if not data:
+        metrics_machine_health_recalc("not_found")
+        raise HTTPException(status_code=404,
+                            detail={"code": 404, "message": "引擎不存在"})
+    metrics_machine_health_recalc("ok")
+    reason = data.get("health_degrade_reason") or data.get("health_reason") or ""
+    log.info(f"runtime health recalc: runtime={runtime_id} "
+             f"score={data.get('health_score')} alive={data.get('heartbeat_alive')} "
+             f"degraded={data.get('health_degraded')} reason={reason}")
+    try:
+        from src.domains.mgmt.public import log_audit as _log_audit
+        _log_audit("engine_health_recalc", operator_id=user.get("id") or 0,
+                   ip=_client_ip(request),
+                   detail={"runtime_id": runtime_id,
+                           "operator": user.get("username") or "",
+                           "old_score": previous.get("health_score"),
+                           "new_score": data.get("health_score"),
+                           "reason": reason,
+                           "source": "runtime_machine_health_recalc"})
+    except Exception as _ae:
+        log.warning(f"Runtime health recalc audit failed: rid={runtime_id}: {_ae}")
+    return {"runtime_id": runtime_id,
+            "health_score": data.get("health_score"),
+            "heartbeat_alive": data.get("heartbeat_alive"),
+            "health_abnormal": data.get("health_abnormal"),
+            "health_reason": data.get("health_reason"),
+            "health_degraded": data.get("health_degraded", False),
+            "health_degrade_reason": data.get("health_degrade_reason", "")}
 
 
 def _cache_env_float(name: str, default: float) -> float:
@@ -2237,6 +2367,9 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
+            "worker_active": _dec.get("worker_active"),
+            "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
         if _DISPATCH_BLOCK_CACHE_TTL > 0:
             with _DISPATCH_BLOCK_CACHE_LOCK:
@@ -2880,12 +3013,14 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     user_id, account, task_repo_key = row[0] or 0, row[1] or "", row[2] or ""
     env = _collect_server_env(user_id, account)
     _task_runtime_id = 0
+    _task_agent_type = ""
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
+            c.execute("SELECT runtime_id, agent_type FROM agent_tasks WHERE id=?", (task_id,))
             _r = c.fetchone()
             _task_runtime_id = (_r[0] or 0) if _r else 0
+            _task_agent_type = (_r[1] or "") if _r else ""
     except Exception:
         pass
     # Issue #1858：worker 执行前重拉任务 env 时，按任务 runtime 下发三面基址，
@@ -2933,6 +3068,18 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _ee_env = {}
     except Exception as _ee_err:  # noqa: BLE001 - 合并不成不影响既有 env 组装
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
+    # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
+    _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
+    if _scene_6913 and _task_runtime_id:
+        try:
+            from src.domains.runtime.engine.plugin_state import reconcile_declared_plugins
+            reconcile_declared_plugins(
+                [_task_runtime_id], _scene_6913, repo_key=task_repo_key,
+                agent_type=_task_agent_type, user_id=str(user_id or 0))
+        except Exception as _plg_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断任务执行
+            log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
 
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
     # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
@@ -4324,7 +4471,14 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         # 归属校验已对任务不存在抛 404；此处仅覆盖校验后瞬态删除的竞态，同形收口。
         raise HTTPException(status_code=404, detail="not found")
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
-    _env_extra = redact_env_extra(task.get("env_extra") or {})
+    _raw_env = task.get("env_extra") or {}
+    _env_extra = redact_env_extra(_raw_env)
+    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
+    from src.domains.runtime.pipeline.dispatch_env_declaration import (
+        parse_dispatch_env_audit,
+    )
+    _dispatch_audit = parse_dispatch_env_audit(_raw_env)
     from src.kernel.pr_scope import pr_number_from_env_extra
     _pr_cwd = pr_number_from_env_extra(task.get("env_extra"))
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
@@ -4339,6 +4493,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         "prompt": task.get("prompt") or "",
         "env_extra": _env_extra,
         "env_extra_error": task.get("env_extra_error") or "",
+        "dispatch_env_missing": _dispatch_audit.get("missing") or [],
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
         "issue_id": task.get("issue_id") or "",
@@ -5768,6 +5923,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
             "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
+        _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
@@ -5786,6 +5942,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "platform": platform,
         "scope": cred.scope,
         "credential_uid": _cred_uid,
+        "max_concurrent": _cred_max,
     }
 
 
@@ -5942,12 +6099,17 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
             # 杀箱失去对象（CS7-10）。词表取 kernel 单一来源，新增状态自动覆盖。
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
+                # 首报可能漏 provider_id（旧 worker / 异步上报分支），后续续租必须能补写；
+                # 已有值不被覆盖，避免一次空上报把已知归属抹掉。
+                "provider_id=CASE WHEN (provider_id IS NULL OR provider_id='') AND ?!='' "
+                "THEN ? ELSE provider_id END, "
                 "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
                 "template_name=CASE WHEN template_name='' THEN ? ELSE template_name END, "
                 "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END, "
                 "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
                 f"WHERE sandbox_id=? AND state IN ({_ph_live})",
                 (body.provider, body.state, _now, body.agent_installed,
+                 body.provider_id or "", body.provider_id or "",
                  body.template_id, body.template_name, body.engine_type,
                  body.error or "", body.error or "", body.sandbox_id) + _live_states)
             _applied = int(getattr(c, "rowcount", 0) or 0) > 0
@@ -7160,3 +7322,9 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"runtime_id={body.runtime_id or '-'} consecutive={body.consecutive} "
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
+
+# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
+from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
+
+router.include_router(_pr_review_anchor_routes.router)

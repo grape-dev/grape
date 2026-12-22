@@ -7,7 +7,7 @@ PR head 实际另有提交，Agent 必须自行 checkout+reset 才能开工。�
 1. 派发侧把 `pull_request.head.sha` / `head.ref` 注入任务 env
    （`GRAPE_REVIEW_HEAD_SHA` / `GRAPE_REVIEW_HEAD_REF`），coding 与 qa 同源；
 2. 物化层对 PR 维度 coding 工位按 head.sha fetch + reset --hard，就绪后
-   `HEAD == head.sha`（本地分支仍是 PR 维度派生名，供继续提交）；
+   `HEAD == head.sha`（本地分支名对齐 PR head ref，Issue #6873）；
 3. 无 PR 的单仓 Issue 工位行为不变（仍基于基线创建）；
 4. 无法刷新 / HEAD 不一致在非只读场景显式失败（fail-closed，#3482/#2245）。
 
@@ -85,8 +85,8 @@ def test_coding_pr_worktree_lands_on_pr_head_sha(src_repo):
         delivery_sha=pr_head, delivery_ref="feat/pr")
     assert wt
     assert _head(wt) == pr_head
-    # 不破坏 PR 维度本地分支（#3375）：仍在 feat/issue-N-pr-P，可继续提交/推送
-    assert _branch(wt) == f"feat/issue-{ISSUE}-pr-{PR}"
+    # Issue #6873：本地分支名对齐 PR head ref（去掉 -pr-N 派生后缀），直接 push 回写 PR head
+    assert _branch(wt) == "feat/pr"
     assert _git(["merge-base", "--is-ancestor", base_sha, pr_head],
                 str(src_repo)).returncode == 0
 
@@ -151,13 +151,17 @@ def test_coding_issue_worktree_without_pr_stays_on_baseline(src_repo):
 
 
 def test_related_repo_does_not_inherit_main_pr_head(src_repo, monkeypatch):
-    """关联仓（strict_delivery=False）不得继承主仓 PR head 去对齐。"""
+    """关联仓（strict_delivery=False）不得继承主仓 PR head 去对齐。
+
+    关联仓工位分支保持 PR 维度派生名 `feat/issue-{N}-pr-{P}`，不是主仓 PR head ref。
+    """
     base_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     pr_head = _branch_commit(src_repo, "feat/pr", "linked.txt", "linked\n")
     wt = repogit.ensure_issue_worktree(
         RK, "coding", ISSUE, pr_number=PR, delivery_sha=pr_head,
         delivery_ref="feat/pr", strict_delivery=False)
     assert _head(wt) == base_sha
+    assert _branch(wt) == f"feat/issue-{ISSUE}-pr-{PR}"
 
 
 def test_author_realign_archives_unpushed_commits_before_reset(src_repo):
@@ -224,3 +228,193 @@ def test_dispatch_paths_inject_pr_head_for_coding():
         assert "GRAPE_REVIEW_HEAD_REF" in src
         assert '_delivery_ctx' in src
         assert 'agent_type == "coding"' in src or '_wt_agent == "coding"' in src
+
+
+def test_issue6873_direct_push_updates_pr_head_without_stray_branch(src_repo):
+    """Issue #6873：PR head ref=feat/issue-N 时工位分支同名，直接 push 回写 PR head，
+    不再新建 `feat/issue-N-pr-P` 游离分支。"""
+    head_ref = f"feat/issue-{ISSUE}"
+    pr_head = _branch_commit(src_repo, head_ref, "pr.txt", "pr change\n")
+    wt = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref=head_ref)
+    assert wt
+    assert _branch(wt) == head_ref, "本地分支名必须等于 PR head ref"
+
+    with open(os.path.join(wt, "fix.txt"), "w", encoding="utf-8") as f:
+        f.write("fix\n")
+    assert _git(["add", "fix.txt"], wt).returncode == 0
+    assert _git(["commit", "-m", "fix"], wt).returncode == 0
+    new_sha = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+
+    r = _git(["push", "origin", head_ref], wt)
+    assert r.returncode == 0, r.stderr
+    tip = _git(["rev-parse", "--verify", head_ref], str(src_repo)).stdout.strip()
+    assert tip == new_sha, "直接 push 后 PR head 必须前进"
+
+    branches = _git(["branch", "--list"], str(src_repo)).stdout
+    assert f"{head_ref}-pr-{PR}" not in branches, \
+        "不得出现 -pr-N 游离分支"
+
+
+def test_issue6873_terminal_cleanup_uses_real_pr_head_branch(src_repo, monkeypatch):
+    """Issue #6873：工位分支=PR head ref 时回收按真实分支核对推送。
+
+    已推送（远程 ref tip==本地 HEAD）不得误产生 `-unpushed` 归档、直接移除；
+    未推送则落 `-unpushed` 归档后再移除（证据不丢）。
+    """
+    from src.domains.runtime.engine import cleanup
+    from src.kernel.repo_key import workspace_repo_dir
+
+    monkeypatch.setattr(repogit, "_active_workspace_sessions", lambda: set())
+    monkeypatch.setattr(cleanup, "_active_issue_sibling_tasks", lambda *a, **k: set())
+    head_ref = f"feat/issue-{ISSUE}"
+    pr_head = _branch_commit(src_repo, head_ref, "pr.txt", "pr change\n")
+
+    # 已推送态：工位分支同名提交并 push 回写远程，tip 与本地 HEAD 一致。
+    wt = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref=head_ref)
+    assert wt and _branch(wt) == head_ref
+    assert _git(["commit", "--allow-empty", "-m", "pushed work"], wt).returncode == 0
+    pushed_head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+    assert _git(["push", "origin", head_ref], wt).returncode == 0
+
+    assert repogit.remove_issue_worktree_if_pushed(
+        RK, "coding", ISSUE, pr_number=PR) is True
+    assert not os.path.isdir(wt)
+
+    artifacts = os.path.join(workspace_repo_dir(RK), "artifacts")
+    un_arch = os.path.join(artifacts, f"workspace-issue{ISSUE}-coding-unpushed.patch")
+    assert not os.path.exists(un_arch), \
+        "已推送提交不得被误判为未推送而归档"
+
+    # 未推送态：同名分支本地新提交未 push，回收前必须落 `-unpushed` 归档。
+    wt2 = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pushed_head, delivery_ref=head_ref)
+    assert wt2 and _branch(wt2) == head_ref
+    assert _git(["commit", "--allow-empty", "-m", "unpushed work"], wt2).returncode == 0
+
+    assert repogit.remove_issue_worktree_if_pushed(
+        RK, "coding", ISSUE, pr_number=PR) is True
+    assert not os.path.isdir(wt2)
+    assert os.path.isfile(un_arch), "未推送提交必须落 -unpushed 归档后再移除"
+
+
+def test_issue6873_dispatch_card_carries_pr_head_ref():
+    """Issue #6873：coding 派发卡片显式携带 PR head ref 与 push 兜底指引。"""
+    from src.kernel.prompt_builder import build_devops_agent_prompt
+
+    evt = {
+        "type": "pull_request_updated",
+        "repository": "owner/repo",
+        "repo_key": RK,
+        "issue_id": f"#{ISSUE}",
+        "payload": {"pull_request": {"number": int(PR)},
+                    "pr_head_ref": f"feat/issue-{ISSUE}"},
+    }
+    prompt = build_devops_agent_prompt(evt, [], "", [], agent_type="coding")
+    assert "PR head 分支（派发卡片一致性锚点" in prompt
+    assert f"feat/issue-{ISSUE}" in prompt
+    assert "HEAD:<ref>" in prompt
+    # Issue #6873 复审：锚点仅对主仓 PR 生效，必须显式排除关联仓，避免把主仓
+    # head ref 推送到关联仓；关联仓分支是派生名，指引必须按其当前实际分支推送。
+    assert "关联仓" in prompt and "禁止把该 ref 推到关联仓" in prompt
+    assert "关联仓 worktree 当前实际分支" in prompt
+    assert "git branch --show-current" in prompt
+    assert "按各自 `feat/issue-{N}` 分支推送" not in prompt
+
+
+def test_issue6873_apply_injects_and_refreshes_pr_head_env(monkeypatch):
+    """Issue #6873：派发 env 注入 GRAPE_PR_HEAD_REF，并刷新事件旧值。"""
+    from src.api.a2a_dispatch import apply_a2a_sha_authority
+
+    head_sha = "a" * 40
+    monkeypatch.setattr(
+        repogit, "resolve_pr_head_from_api",
+        lambda *a, **k: {"sha": head_sha, "ref": "feat/live", "reason": "",
+                         "base_sha": "b" * 40, "base_ref": "weekly-mys"})
+    evt = {
+        "type": "a2a_event",
+        "payload": {"pr_number": str(PR), "context": "review PR head"},
+        "_env_extra": {},
+    }
+    fields = apply_a2a_sha_authority(RK, 0, "coding", evt, evt["payload"])
+    assert fields["delivery_ref"] == "feat/live"
+    assert fields["pr_head_ref"] == "feat/live"
+    assert evt["payload"]["pr_head_ref"] == "feat/live"
+    assert evt["_env_extra"]["GRAPE_PR_HEAD_REF"] == "feat/live"
+    assert evt["_env_extra"]["GRAPE_REVIEW_HEAD_REF"] == "feat/live"
+
+    stale_evt = {
+        "type": "a2a_event",
+        "payload": {"pr_number": str(PR), "context": "review PR head"},
+        "_env_extra": {"GRAPE_PR_HEAD_REF": "feat/old",
+                       "GRAPE_REVIEW_HEAD_REF": "feat/old"},
+    }
+    apply_a2a_sha_authority(RK, 0, "coding", stale_evt, stale_evt["payload"])
+    assert stale_evt["_env_extra"]["GRAPE_PR_HEAD_REF"] == "feat/live", \
+        "事件已带旧值时，权威 delivery_ref 刷新后 GRAPE_PR_HEAD_REF 不得残留旧 ref"
+    assert stale_evt["_env_extra"]["GRAPE_REVIEW_HEAD_REF"] == "feat/live"
+
+
+def test_issue6873_sha_authority_payload_and_echo_carry_pr_head_ref():
+    """Issue #6873：sha authority payload 与 event echo 均透出 pr_head_ref。"""
+    from src.domains.runtime.engine.a2a_sha_authority import (
+        build_event_sha_echo, build_sha_authority_payload)
+
+    fields = build_sha_authority_payload(
+        "review", PR, RK, "coding", capture_base=True,
+        resolver=lambda repo_key, pr: {
+            "sha": "c" * 40, "ref": "feat/pr",
+            "base_sha": "d" * 40, "base_ref": "weekly-mys"})
+    assert fields["delivery_ref"] == "feat/pr"
+    assert fields["pr_head_ref"] == "feat/pr"
+
+    echo = build_event_sha_echo(fields)
+    assert echo and echo["delivery_ref"] == "feat/pr"
+    assert echo["pr_head_ref"] == "feat/pr"
+
+
+def test_issue6873_prefixed_pr_head_ref_tracks_normalized_branch(src_repo):
+    """Issue #6873：带 refs/heads/ 前缀的 head ref 归一后用于分支与 tracking。"""
+    head_ref = "feat/prefixed"
+    pr_head = _branch_commit(src_repo, head_ref, "pr.txt", "pr change\n")
+    wt = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref=f"refs/heads/{head_ref}")
+    assert wt
+    assert _branch(wt) == head_ref
+    upstream = _git(
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], wt)
+    assert upstream.returncode == 0, upstream.stderr
+    assert upstream.stdout.strip() == f"origin/{head_ref}"
+    assert repogit.read_workspace_pr_head(wt)["ref"] == head_ref
+
+
+def test_issue6873_terminal_cleanup_detached_prefers_marker_pr_head_ref(
+        src_repo, monkeypatch):
+    """Issue #6873：detached HEAD 回收按 marker pr_head_ref 判定，不误归档。"""
+    from src.domains.runtime.engine import cleanup
+    from src.kernel.repo_key import workspace_repo_dir
+
+    monkeypatch.setattr(repogit, "_active_workspace_sessions", lambda: set())
+    monkeypatch.setattr(cleanup, "_active_issue_sibling_tasks", lambda *a, **k: set())
+    head_ref = f"feat/issue-{ISSUE}"
+    pr_head = _branch_commit(src_repo, head_ref, "pr.txt", "pr change\n")
+    wt = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref=head_ref)
+    assert wt and _branch(wt) == head_ref
+    assert _git(["push", "origin", head_ref], wt).returncode == 0
+    assert _git(["checkout", "--detach", "HEAD"], wt).returncode == 0
+    assert _branch(wt) == "HEAD"
+
+    assert repogit.remove_issue_worktree_if_pushed(
+        RK, "coding", ISSUE, pr_number=PR) is True
+    assert not os.path.isdir(wt)
+    artifacts = os.path.join(workspace_repo_dir(RK), "artifacts")
+    un_arch = os.path.join(artifacts, f"workspace-issue{ISSUE}-coding-unpushed.patch")
+    assert not os.path.exists(un_arch), \
+        "detached 工位已推送提交不得按派生分支误判为未推送而归档"

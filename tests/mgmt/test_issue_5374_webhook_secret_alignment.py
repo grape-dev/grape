@@ -413,8 +413,9 @@ def test_align_backfills_secret_and_isolates_failures(monkeypatch):
     # 失败仓记 webhook_pending（不写密钥）
     assert ("github:o/bad", align.PENDING_STATUS, align.PENDING_STEP) in status
     assert all(a[0][0] != "gitcode:x" for a in added)
-    # 删旧成功、建新失败 → 库内状态退回「无 hook」，下一轮走 create 而不是删 404
-    assert _state == ["github:o/bad"]
+    # Issue #7632：凭据去留只由上游对账决定——本例平台卡没有 find_webhook，
+    # 对账无法判定，库内 hook 记录与密钥保留，不得按本地推断清空。
+    assert _state == [], "无法确认上游状态时不得清空库内 hook 记录"
 
 
 def test_align_keeps_state_when_remove_itself_fails(monkeypatch):
@@ -631,6 +632,10 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
     monkeypatch.setattr(deps, "check_repo_access", lambda u, rk: None)
     monkeypatch.setattr(rm2, "get_hosting_provider_config", lambda p: cfg)
     monkeypatch.setattr(rm2, "bot_is_maintainer", lambda *a: True)
+    # Issue #7632：repair 现在对「无托管人 / 未注册」的行要过认领闸门（上游 admin/owner 探测）。
+    # 这些用例验的是 ping/重建/审计链路，与真实上游权限无关——同 test_repos_host_provider.py
+    # 口径直接放行，避免探测把要测的分支挡掉。
+    monkeypatch.setattr(repos_mod, "_claim_allowed", lambda user, repo_key: True)
     return added, cleared
 
 
@@ -854,7 +859,9 @@ def test_rebuild_managed_webhook_clears_state_when_create_fails(monkeypatch):
     with pytest.raises(RuntimeError):
         align.rebuild_managed_webhook("github:o/r", token_resolver=lambda rk: "tok",
                                       webhook_url="https://grape.example.com")
-    assert state == ["github:o/r"], "删旧后建新失败必须清 webhook_id/secret"
+    assert state == [], (
+        "删旧后建新失败不得据本地推断清 webhook_id/secret——上游可能仍有同 URL hook，"
+        "凭据去留只能由失败后的上游对账决定")
     assert added == [], "失败时不得写新密钥"
 
 
@@ -1094,7 +1101,7 @@ def test_add_managed_repo_audits_secret_change_only(monkeypatch):
     """常规托管写入走 `add_managed_repo`（CS8-05）：值变了必须留痕，同值复用不刷链。"""
     import src.domains.mgmt.user.db as mgmt_db
 
-    _row = ("", "S-OLD", "", "", "")   # host_user_id, webhook_secret, bot tokens, org_id
+    _row = ("", "S-OLD", "", "", "", 0, "", "")   # + webhook_id / dev_scene / bot_username
     rows = _capture_audit(monkeypatch)
     db = _RecDb([])
     db.cursor = lambda: _SelectCursor([], _row)
@@ -1408,7 +1415,7 @@ def test_add_managed_repo_audits_outside_db_lock(monkeypatch):
 
     real_lock = mgmt_db.db_lock
     db = _RecDb([])
-    db.cursor = lambda: _SelectCursor([], ("", "S-OLD", "", "", ""))
+    db.cursor = lambda: _SelectCursor([], ("", "S-OLD", "", "", "", 0, "", ""))
     monkeypatch.setattr(mgmt_db, "_mg_db", db)
     monkeypatch.setattr(mgmt_db, "db_lock", _CountingLock(real_lock))
 

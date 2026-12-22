@@ -98,8 +98,22 @@ def test_s62_port_find_existing_webhook_generic(gitee_card):
     with patch.object(GenericVcsProvider, "_http", return_value=[
         {"id": 5, "url": "http://other"}, {"id": 7, "url": "http://wh"}]):
         assert prov.find_existing_webhook("T", "o", "r", "http://wh") == 7
-    with patch.object(GenericVcsProvider, "_http", return_value={"error": "x"}):
+    with patch.object(GenericVcsProvider, "_http", return_value=[
+            {"id": 5, "url": "http://other"}]):
         assert prov.find_existing_webhook("T", "o", "r", "http://wh") is None
+    # 空列表 = 确认无匹配（尚无 hook，首次托管常态），不抛错
+    with patch.object(GenericVcsProvider, "_http", return_value=[]):
+        assert prov.find_existing_webhook("T", "o", "r", "http://wh") is None
+    with patch.object(GenericVcsProvider, "_http", return_value={"error": "x"}):
+        import pytest
+        with pytest.raises(RuntimeError):
+            prov.find_existing_webhook("T", "o", "r", "http://wh")
+    # 命中同 URL 但响应缺 id：无法判定，与另两个 finder 同口径抛错
+    with patch.object(GenericVcsProvider, "_http", return_value=[
+            {"url": "http://wh"}]):
+        import pytest
+        with pytest.raises(RuntimeError):
+            prov.find_existing_webhook("T", "o", "r", "http://wh")
 
 
 def test_s62_port_fetch_repos_with_role_generic(gitee_card):

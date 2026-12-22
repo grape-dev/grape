@@ -22,6 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Final, Literal
 
 from src.api.deps import get_current_user_or_api_key
+from src.api.pipeline_constants import (
+    QA_POLICY_BLOCKED_REASON,
+    QA_VERDICT_POLICY_BLOCKED,
+)
 from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
                                 PR_UPDATE,
                                 REPO_MERGE, REPO_READ, auth_type_of,
@@ -6225,13 +6229,17 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     - 查询异常（PR 详情 404/502 等）fail-open，不破坏合入可用性。
     """
     from src.api.merge_gate import record_gate_log
-    from src.api.qa_gate import annotate_qa_failures, collect_qa_failures
+    from src.api.qa_gate import (
+        annotate_qa_failures,
+        collect_qa_gate_blockers,
+    )
     from src.domains.runtime.vcs.issue_ref_filter import (
         extract_declarative_issue_nums,
     )
     from src.kernel.sha_snapshot import same_commit
 
     _failures: list[dict] = []
+    _policy_blocks: list[dict] = []
     _current_head = ""
     try:
         _pr = pr_detail if detail_loaded else _fetch_pull_detail(
@@ -6258,11 +6266,14 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                 _rel_nums.extend(extract_declarative_issue_nums(_pr_body))
         _rel_nums = list(dict.fromkeys(_rel_nums))
         if _rel_nums:
-            _failures = collect_qa_failures(_repo_key_for(p, owner, repo), _rel_nums)
+            _qa_rk_rel = _repo_key_for(p, owner, repo)
+            _gate_res = collect_qa_gate_blockers(_qa_rk_rel, _rel_nums) or {}
+            _failures = _gate_res.get("failures") or []
+            _policy_blocks = _gate_res.get("policy_blocks") or []
     except Exception as _e:
         log.warning(f"qa gate: merge pre-check failed (fail-open) {owner}/{repo}#{number}: {_e}")
         return
-    if not _failures:
+    if not _failures and not _policy_blocks:
         return
     _qa_rk = _repo_key_for(p, owner, repo)
     # Issue #6585：逐单比对被审 head 与 PR 当前 head。rebase 后旧 head 的 fail
@@ -6291,6 +6302,43 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                  f"{_current_head or '-'} issues="
                  f"{[s['issue'] for s in _stale]}")
     if not _blocking:
+        if _policy_blocks:
+            _pb_first = _policy_blocks[0]
+            _pb_info = _pb_first.get("info") or {}
+            _pb_ids = ", ".join(f"#{f['issue']}" for f in _policy_blocks)
+            record_gate_log(repo_key, number, "pre_merge_qa", "policy_blocked", {
+                "policy_blocked_issues": [f["issue"] for f in _policy_blocks],
+                "issue": _pb_first.get("issue"),
+                "event_seq": _pb_info.get("event_seq"),
+                "reason_code": _pb_info.get("reason_code") or QA_POLICY_BLOCKED_REASON,
+                "verdict": QA_VERDICT_POLICY_BLOCKED,
+                "reviewed_head": _pb_info.get("reviewed_head") or "",
+                "current_head": _current_head or "",
+            })
+            raise HTTPException(status_code=409, detail={
+                "code": 409,
+                "message": (
+                    f"merge blocked by QA policy gate: latest qa conclusion for "
+                    f"issue(s) {_pb_ids} is platform policy_blocked, not a QA "
+                    f"review failure; no valid QA conclusion exists, so coding "
+                    f"remediation is not the fix. Inspect policy audit, fix the "
+                    f"blocked prompt/command input and rerun QA before merge. "
+                    f"reason: {QA_POLICY_BLOCKED_REASON}"),
+                "issue_number": _pb_first.get("issue"),
+                "verdict": QA_VERDICT_POLICY_BLOCKED,
+                "seq": _pb_info.get("event_seq"),
+                "reviewed_head": _pb_info.get("reviewed_head") or "",
+                "current_head": _current_head or "",
+                "stale": False,
+                "next_step": "inspect_policy_audit_and_rerun_qa",
+                "gate": {
+                    "phase": "pre_merge_qa",
+                    "reason": QA_VERDICT_POLICY_BLOCKED,
+                    "policy_blocked_issues": [f["issue"] for f in _policy_blocks],
+                    "reason_code": _pb_info.get("reason_code") or QA_POLICY_BLOCKED_REASON,
+                    "next_step": "inspect_policy_audit_and_rerun_qa",
+                },
+            })
         return
     _failures = _blocking
     annotate_qa_failures(_qa_rk, _failures, pr_number=number)

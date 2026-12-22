@@ -119,7 +119,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
             """SELECT ar.name, ar.version, rc.name, rc.last_ip, rc.owner_name, t.prompt,
                       t.created_at, t.started_at, t.completed_at, t.status, t.issue_id, t.event_seq, t.repo_key,
                       rc.cpu_percent, rc.memory_percent, rc.disk_percent, rc.load_avg, rc.spec, t.runtime_id,
-                      COALESCE(rc.credential_uid,'')
+                      COALESCE(rc.credential_uid,''), t.env_extra
                FROM agent_tasks t
                LEFT JOIN agent_runtimes ar ON ar.id = t.runtime_id
                LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id
@@ -137,6 +137,19 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     # （install-worker.sh:112-113 sandbox-worker-<cred_uid8>）。credential_id 不下发（跨主控撞号，
     # 且服务名不按 id 命名——spec 2026-11-14-eventview-cred-uid8-fix 拍板①）。
     _cred_uid8 = ((row[19] or "") if len(row) > 19 else "")[:8]
+    # Issue #6890：派发期声明注入审计（仅变量名/状态）供任务日志信息条展示缺失变量。
+    _dispatch_audit = {"items": [], "missing": []}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        from src.domains.runtime.pipeline.dispatch_env_declaration import (
+            parse_dispatch_env_audit,
+        )
+        _raw_env = (row[20] if len(row) > 20 else None)
+        if _raw_env:
+            _dec = decrypt_env_extra(_raw_env, task_id=task_id, plaintext_policy="report")
+            _dispatch_audit = parse_dispatch_env_audit(_dec if isinstance(_dec, dict) else {})
+    except Exception as _da_e:  # noqa: BLE001 - 审计读取失败不阻断任务信息展示
+        log.warning("task_logs: dispatch env audit read failed task=%s: %s", task_id, _da_e)
     # 云引擎四段名派生 provider（与 dashboard.py:1789 同口径，[沙箱迁移 i7]）；普通引擎为空
     _sandbox_provider = (agent_name or "").split(":")[2] if (agent_name or "").count(":") >= 3 else ""
     # Issue #1255：执行模型（用量优先、配置模型回落，与事件详情同一取值函数，口径一致）
@@ -181,6 +194,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
         "credential_uid8": _cred_uid8,
         "sandbox_provider": _sandbox_provider,
         "wrote_files": list_wrote_files(task_id),
+        "dispatch_env_missing": _dispatch_audit.get("missing") or [],
         "model": model_summary.get("model", ""),
         "model_source": model_summary.get("source", "unknown"),
         "models": model_summary.get("models", []),

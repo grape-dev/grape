@@ -26,7 +26,7 @@ Grape 侧已落地 A+B+D（会话复用/固定 cwd/降频），可把**新增会
 | `initialize.params.clientInfo.name` | `grape-probe` | 每轮固定（探针专用，不复用任务执行路径的 clientInfo） |
 | `session/new` / `session/resume` 的 `cwd` | `<config_dir>/probe-workspace`（创建失败才回落 `/tmp/hermes-probe-*`） | 跨轮稳定（B 项），Hermes 可按 cwd 前缀识别「这台机器上的 Grape 探针目录」；目录按实例分（见下） |
 | `mcpServers` | 恒为 `[]`（空数组，非 `{}`——传 `{}` 会 `-32602`） | 固定 |
-| 会话 id 持久化 | `<config_dir>/state/probe-session.json`（按 cli 维度） | 跨进程/重启稳定，稳态只有 1 个 id；文件按实例分（见下） |
+| 会话 id 持久化 | `<config_dir>/state/probe-session.json`（按 cli 维度；桶内 `sessionId`/`fingerprint`/`updatedAt`） | 跨进程/重启稳定，稳态只有 1 个 id；文件按实例分（见下） |
 | 请求序列 | `initialize` → `session/resume`（失败回落 `session/new`）→ `session/prompt` | 固定 |
 
 **实例口径**：`config_dir` 是实例解析入口（`os_adapter.config_dir()`）——默认目录安装
@@ -35,6 +35,19 @@ Grape 侧已落地 A+B+D（会话复用/固定 cwd/降频），可把**新增会
 既不串用会话，也不共用 cwd（不同 `HERMES_HOME` 下不会出现「A 的 id 在 B 不存在 → 每轮
 回落 `session/new`」的静默失效）。Hermes 侧按 cwd 识别探针时，须把 cwd 视为**实例维度**
 的稳定值，不能假设同机只有一份 `/probe-workspace`。
+
+### 凭据/配置指纹与失效自愈
+
+每个 cli 桶保存 `fingerprint` = SHA-256（cli_path + Hermes home + `config.yaml`/`.env`
+原文 + 其中引用到的环境变量与常见 provider API key 的当前值）。判定口径：
+
+- 指纹变化（模型 key/配置轮换）：探活前直接作废该桶，走 `session/new` 建新会话；
+- `session/resume` 成功但 `session/prompt` 被拒（`admitted_turn_failed`，旧会话
+  launch credentials 失效）：无指纹旧桶允许清桶并重试一次 `session/new`；
+- 指纹匹配但 prompt 持续失败（provider 整体不可用）：保留现有会话并返回失败，
+  不每轮新建会话（避免故障期间刷满 Hermes 会话列表）；
+- 状态文件读-改-写经独立 `.lock` 文件的跨进程 flock 串行化，保存/删除共用同一
+  原子写回函数，避免并发探针覆盖彼此的桶。
 
 ## 3. 请求 Hermes 侧配合（二选一，按实现成本取低）
 
@@ -88,7 +101,7 @@ A 项的代价是**同一条会话被反复续接**：hermes 的 `session/resume
 - 本单不做自动轮换：Spec 的验收口径是「`sessions` 新增 0 / 稳态 1 条」，自动轮换会在
   轮换时刻产生新会话行，与验收口径冲突（属另一决策面，需 Spec 改口径后再做）；
 - 运维缓解：删除 `<config_dir>/state/probe-session.json`（该实例的）即强制下一轮 `session/new` 重开
-  （旧会话留在 Hermes 侧，可按下方运维单清理）；
+  （旧会话留在 Hermes 侧，可按下方运维单清理）；凭据/配置变化由上述指纹自动作废一次，无需手工删文件；
 - 治本：C 项 ephemeral/hidden 落地后，上下文成本问题一并消解（探针会话不持久化）。
 
 ## 5. 非目标

@@ -163,6 +163,15 @@ _EXAMPLE_HINTS_EN = {
     "HUAWEI_AK": "20-char AK string", "HUAWEI_SK": "40-char SK string",
     "HUAWEICLOUD_SDK_AK": "Huawei Cloud SDK AK", "HUAWEICLOUD_SDK_SK": "Huawei Cloud SDK SK",
     "BLOG_HOST": "http(s)://host", "DEPLOY_PORT": "e.g. 8080",
+    "DEPLOY_APP_NAME": "app name (defaults to repo name)",
+    "ARTIFACT_SOURCE": "artifact source (defaults to git)",
+    "GIT_REPO_URL": "repository clone URL",
+    "OUTPUT_DIR": "build output directory",
+    "DEPLOY_PATH": "deployment target directory",
+    "BUILD_COMMAND": "build command",
+    "AI_MODELS_IMAGE_URL": "model service URL",
+    "AI_MODELS_IMAGE_MODEL": "model name",
+    "AI_MODELS_IMAGE_KEY": "model service key",
 }
 # 单次模型调用超时：交互式点击，宁可 60s 后降级回退，也不让页面等默认 180s
 _LLM_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TIMEOUT", "60"))
@@ -406,6 +415,16 @@ _EXAMPLE_HINTS = {
     "CLAWHUB_TOKEN": "ClawHub 令牌",
     "BLOG_HOST": "http://blog.example.com",
     "ECS_IP": "203.0.113.10",
+    # Issue #6890：部署业务变量与模型配置缺省值的填写提示
+    "DEPLOY_APP_NAME": "应用名（默认取仓库名）",
+    "ARTIFACT_SOURCE": "产物来源（默认 git）",
+    "GIT_REPO_URL": "仓库 clone 地址",
+    "OUTPUT_DIR": "构建产物目录",
+    "DEPLOY_PATH": "部署目标目录",
+    "BUILD_COMMAND": "构建命令",
+    "AI_MODELS_IMAGE_URL": "模型服务地址",
+    "AI_MODELS_IMAGE_MODEL": "模型名",
+    "AI_MODELS_IMAGE_KEY": "模型服务密钥",
 }
 
 _FILL_HINTS_EN = {

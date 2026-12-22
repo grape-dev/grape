@@ -34,6 +34,7 @@ configs/cubesandbox-config.json
 configs/runtime-config.json
 configs/patrol-config.json
 configs/vlm-config.json
+configs/grape-context.json
 configs/SETUP-GUIDE.md
 skills/custom/
 skills/repo/
@@ -147,6 +148,8 @@ scripts/check-*-*.py
 !scripts/check_grape_cli_drift.py
 # Issue #3796：场景分类 slug 门禁（linux-backend CI 引用，须入库）
 !scripts/check_category_slugs.py
+# Issue #7651：锁内重活门禁（Makefile lint 引用）
+!scripts/check_lock_heavy_ops.py
 scripts/verify-*-*.py
 scripts/install-worker.sh.bak.*
 start-cluster.sh
@@ -255,3 +258,4 @@ genapi.db*.json
 
 # 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
+e2e-tests/**/.work/

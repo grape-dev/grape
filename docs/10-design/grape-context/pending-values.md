@@ -1,0 +1,34 @@
+# Numeric Values and Pending Evidence
+
+The configuration defaults in `src/domains/grape_context/adapters/config_clock.py` and `configs/grape-context.example.json` are provisional operating values. Each value is overridable in `grape-context.json` (or the named environment variable where one exists), and the `<undecided: ...>` markers in code identify the measurement still needed before a value is treated as final. This ledger records those decisions; no value below is claimed as measured unless a measurement is named.
+
+| Setting | Default | Override | Current status | Measurement needed |
+|---|---:|---|---|---|
+| `min_regeneration_interval` | 60 s | `GRAPE_CONTEXT_MIN_REGENERATION_INTERVAL` | Provisional coalescing window | Issue webhook burst interval and acceptable regeneration latency on a busy repository |
+| `aggregate_interval_seconds` | 86400 s | `GRAPE_CONTEXT_AGGREGATE_INTERVAL_SECONDS` | Provisional consolidation cadence | Required freshness of `similar.md` and issue-set churn rate |
+| `governance_interval_seconds` | 3600 s | `GRAPE_CONTEXT_GOVERNANCE_INTERVAL_SECONDS` | Provisional drift check cadence | Tolerated duration of undetected manual edits to published context files |
+| `evolution_interval_seconds` | 3600 s | `GRAPE_CONTEXT_EVOLUTION_INTERVAL_SECONDS` | Provisional evolution check cadence | Tolerated propagation delay for configuration and rendering changes |
+| `retry_backoff_base` | 30 s | config file | Provisional exponential backoff base | Source and extraction dependency recovery-time distribution |
+| `retry_backoff_cap` | 3600 s | config file | Provisional exponential backoff cap | Maximum acceptable retry delay during dependency outages |
+| `publish_backoff_base` | 60 s | config file | Provisional publish backoff base | VCS merge and commit failure recovery-time distribution |
+| `publish_backoff_cap` | 3600 s | config file | Provisional publish backoff cap | Maximum acceptable delay before republishing a ready batch |
+| `lock_ttl` | 120 s | `GRAPE_CONTEXT_LOCK_TTL` | Provisional distributed lock TTL; renewal runs at one third TTL | P99 publish duration for target repository sizes |
+| `claim_lease_seconds` | 900 s | config file | Floor is `max(configured, 1.5 x extraction budget)`; extraction budget is `max(worker timeout, LLM timeout + asset timeout x asset_max_images)` | P99 end-to-end unit evaluation duration and slowest configured backend |
+| `scan_time_limit_seconds` | 300 s | `GRAPE_CONTEXT_SCAN_TIME_LIMIT_SECONDS` | Provisional due-scan wall-clock budget | Due-scan P99 duration at production target volume |
+| `per_target_scan_limit` | 50 | config file | Provisional per-target claim budget | Per-scan throughput and fairness across enabled targets |
+| `list_ready_limit` | 50 | config file | Provisional ready-batch read limit | Publish batch size versus Git commit/tree size and VCS limits |
+| `webhook_max_attempts` | 5 | config file | Provisional management webhook inbox retry cap; matches the platform webhook inbox retry budget | Sustained webhook failure rate and dead-letter retention requirement |
+| `webhook_retention_seconds` | 604800 s (7 days) | config file | Consumed delivery-ID retention matching platform webhook inbox dead/archive retention | Platform webhook replay window requirement |
+| `asset_timeout_seconds` | 20 s | config file | Provisional per-image download timeout | Image host response-time P99 |
+| `asset_max_images` | 8 | config file | Provisional image count cap | Issue image count distribution and vision token budget |
+| `asset_max_bytes` | 10485760 B (10 MiB) | config file | Provisional image byte cap | Issue image size distribution and memory budget under concurrent extraction |
+| `llm.timeout` | 120 s | config file | Provisional LLM request timeout | Configured LLM provider response-time P99 |
+| `llm.max_images` | 8 | config file | Provisional vision image cap | Vision token budget and issue image count distribution |
+| `worker.timeout_seconds` | 600 s | config file | Provisional worker task timeout | Worker extraction P99 duration and task timeout policy |
+| `worker.poll_interval` | 2 s | config file | Provisional result polling interval | Acceptable task-result latency versus poll load on `agent_tasks` |
+| `published_fetch_concurrency` | 4 | config file | Provisional VCS parallel read limit | Upstream VCS API rate-limit budget and published file count per target |
+| `git_timeout_seconds` | 300 s | config file | Provisional git clone/fetch/push timeout | Git operation P99 duration over target repository sizes |
+| `GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS` | 60 s | environment | Provisional scheduler loop interval | Due-work latency requirement and idle scan cost |
+| `GRAPE_CONTEXT_RELEVANCE_CACHE_SECONDS` | 5 s | environment | Event-process cache for configured target-bindings check; collapses burst webhooks to one management query per window | Target-config propagation delay requirement versus webhook query load |
+| `_CONFIRM_ATTEMPTS` / `_CONFIRM_INTERVAL_SECONDS` | 5 / 1 s | code constant | Bounded read-after-merge confirmation | VCS default-branch visibility lag after merge |
+| Linked PR pagination (`max_pages=2`) | 2 pages | code constant | Bound on upstream reads | Linked PR page distribution per issue |

@@ -1655,7 +1655,38 @@ def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
         return None
 
 
-_AWAITING_INPUT_SOURCE_STATUSES = ("active", "processing")
+# Issue #6905：issue 状态迁移矩阵（来源态 → 合法目标态，唯一事实源）。
+# awaiting-input 与 reactivate 的合法来源态都由本矩阵反向派生，PUT /status 也按本矩阵校验。
+# - awaiting_input：澄清属用户决策，pending_review（阶段审核点）也可回落到等用户；
+# - processing：reactivate 把中转/失败态拉回可处理态，active 已在处理中不重复迁移。
+_TASK_STATUS_FLOWS = {
+    "active": ("processing", "awaiting_input", "pending_review", "cancelled", FAILED_ISSUE_STATUS),
+    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", FAILED_ISSUE_STATUS),
+    "awaiting_input": ("processing", "pending_review", "cancelled"),
+    "pending_review": ("processing", "awaiting_input", "completed", "cancelled"),
+    "completed": ("pending_review",),
+    "cancelled": ("active",),
+    # failed 为可恢复终态：可回到 processing（重派/恢复）、cancelled（人工取消）
+    # 或 pending_review（迟到审核点结算）；禁止直接 completed。
+    FAILED_ISSUE_STATUS: ("processing", "cancelled", "pending_review"),
+}
+
+
+def issue_transition_sources(target_status: str) -> tuple:
+    """返回迁入 ``target_status`` 的合法来源态（迁移矩阵反向查询，未知目标态返回空元组）。"""
+    _t = str(target_status or "").strip()
+    return tuple(s for s, targets in _TASK_STATUS_FLOWS.items() if _t in targets)
+
+
+def issue_transition_targets(source_status: str) -> tuple:
+    """返回从 ``source_status`` 可合法迁入的目标态（迁移矩阵正向查询）。"""
+    return _TASK_STATUS_FLOWS.get(str(source_status or "").strip(), ())
+
+
+_AWAITING_INPUT_SOURCE_STATUSES = issue_transition_sources("awaiting_input")
+# reactivate 只承接真正需要回迁的态；active/processing 已在可处理态，按幂等处理。
+_REACTIVATABLE_STATUSES = issue_transition_sources("processing")
+_REACTIVATE_IDEMPOTENT_STATUSES = ("active", "processing")
 
 
 def declare_issue_awaiting_input(repo_key: str, issue_number: int,
@@ -1664,8 +1695,9 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
     """把需要用户判断的等待显式落到既有 ``awaiting_input`` 状态（唯一实现）。
 
     「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
-    **共用同一实现**（Issue #5454 复审 Standards 1/5）：只做 active/processing →
-    awaiting_input 的幂等条件更新，不新增状态枚举；真实变更时补齐 ``conversation_id``
+    **共用同一实现**（Issue #5454 复审 Standards 1/5）：只做矩阵合法来源态
+    （active/processing/pending_review，Issue #6905）→ awaiting_input 的幂等条件
+    更新，不新增状态枚举；真实变更时补齐 ``conversation_id``
     并复用既有实现 ``maybe_notify_review_point_status`` → ``_run_awaiting_notify``
     卡片/会话通知，等待期不推进、不自行收尾。
 
@@ -1676,7 +1708,7 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
     - ``""``：真实迁移到 awaiting_input；
     - ``already_awaiting_input``：已处于 awaiting_input，幂等无需变更；
     - ``terminal_status``：completed/cancelled，已收敛单据不可再迁移；
-    - ``not_transitionable``：其余非 active/processing 态（如 failed），需先重新激活任务；
+    - ``not_transitionable``：不在合法来源态的其它态（如 failed），需先重新激活任务；
     - ``missing_repo_or_issue`` / ``missing_questions`` / ``issue_not_found`` / ``error``：
       参数或数据缺失（不改状态，不发通知）。
     """
@@ -1757,6 +1789,70 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
     except Exception as e:
         log.warning(f"Issue awaiting-input declare failed {repo_key}/#{num}: {e}")
         return {"changed": False, "status": "", "current_status": "", "reason": "error"}
+
+
+def reactivate_issue(repo_key: str, issue_number, operator_id=0,
+                     operator: str = "") -> dict:
+    """中转/失败态回迁可处理态 ``processing``（幂等，复用既有单一迁移实现）。
+
+    合法来源态取迁移矩阵 ``issue_transition_sources("processing")``：awaiting_input /
+    pending_review 复用 ``_resume_issue_waiting``（含 pending_review 的 stage 回落），
+    failed 复用 ``resume_issue_from_failed``；两者最终都落到 ``_resume_issue_rows``
+    的条件更新，不另写一份迁移 SQL。completed/cancelled 等终态拒绝且不写状态。
+
+    返回 ``{"changed", "status", "reason"}``：
+    ``""`` 真实迁移、``already_active``（active/processing 幂等）、``terminal_status``、
+    ``terminal_delivery_suppressed``（交付终态 PR merged + Issue closed 抑制回迁）、
+    ``not_transitionable``、``issue_not_found``、``missing_repo_or_issue``、``error``。
+    """
+    num = native_issue_number(issue_number)
+    if not repo_key or num in ("", None):
+        return {"changed": False, "status": "", "reason": "missing_repo_or_issue"}
+    cur = _read_issue_status(repo_key, num)
+    if not cur:
+        return {"changed": False, "status": "", "reason": "issue_not_found"}
+    if cur in _ISSUE_TERMINAL_STATUSES:
+        return {"changed": False, "status": cur, "reason": "terminal_status"}
+    if cur in _REACTIVATE_IDEMPOTENT_STATUSES:
+        return {"changed": False, "status": cur, "reason": "already_active"}
+    if cur not in _REACTIVATABLE_STATUSES:
+        return {"changed": False, "status": cur, "reason": "not_transitionable"}
+    try:
+        if cur == FAILED_ISSUE_STATUS:
+            changed = resume_issue_from_failed(repo_key, num)
+        else:
+            changed = _resume_issue_waiting(repo_key, num)
+    except Exception as e:  # noqa: BLE001 - 与其它迁移入口一致不上抛
+        log.warning(f"Issue reactivate failed {repo_key}/#{num}: {e}")
+        return {"changed": False, "status": cur, "reason": "error"}
+    status = _read_issue_status(repo_key, num) or cur
+    if changed:
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("issue_reactivated", operator_id=operator_id or 0,
+                      detail={"repo_key": repo_key,
+                              "issue_number": str(num),
+                              "from_status": cur,
+                              "to_status": status,
+                              "operator": operator or ""})
+        except Exception as e:  # noqa: BLE001 - 审计失败不阻断已落地的迁移
+            log.warning(f"Issue reactivate audit failed {repo_key}/#{num}: {e}")
+        log.info(f"Issue reactivated: {repo_key}/#{num} {cur} -> processing "
+                 f"(operator={operator or '-'})")
+        return {"changed": True, "status": status, "reason": ""}
+    # 未翻转：交付终态抑制（PR merged + Issue closed）或并发改写。
+    # ``_resume_issue_waiting`` 在交付终态时直接短路（状态仍是 awaiting_input/
+    # pending_review），必须与「来源态本就不支持」区分，否则 409 会把抑制误报为
+    # not_transitionable，给出自指的回迁指引。
+    if status in _ISSUE_TERMINAL_STATUSES:
+        reason = "terminal_status"
+    elif status in _REACTIVATE_IDEMPOTENT_STATUSES:
+        reason = "already_active"
+    elif is_issue_delivery_terminal(repo_key, num):
+        reason = TERMINAL_DELIVERY_SUPPRESS_REASON
+    else:
+        reason = "not_transitionable"
+    return {"changed": False, "status": status, "reason": reason}
 
 # Issue #2381：末节点判据统一口径——`next=="done"` 与空串（无下游）均视为末节点。
 # 此前 _is_last_stage_node 仅认 "done"、_pipeline_last_node_check 同时认 ""，CLI 流水线
@@ -2217,10 +2313,17 @@ def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
     """Issue #4238：失败事件重派成功后把需求从 failed 恢复为 processing。
 
     幂等：仅 failed 命中，其它状态（含并发完成的 completed/cancelled）一律不动。
+    交付终态（PR merged + Issue closed）不恢复：与 ``_resume_issue_waiting`` 共用
+    ``is_issue_delivery_terminal`` 单点判定，否则 failed + 已交付会绕过终态抑制重新
+    进入 processing（Issue #4170 承诺的 delivery-terminal refused）。
     """
     from src.kernel.issue_ident import card_ident_number
     num = card_ident_number(issue_ref)
     if not num:
+        return False
+    if is_issue_delivery_terminal(repo_key, num):
+        log.info(f"Issue #{num} resume from failed suppressed: {repo_key} "
+                 f"delivery terminal (PR merged + issue closed)")
         return False
     try:
         changed, _stage, _owner = _resume_issue_rows(repo_key, num, ("failed",))
@@ -4205,18 +4308,6 @@ class TaskCreateBody(BaseModel):
 class TaskStatusBody(BaseModel):
     status: str = ""
 
-_TASK_STATUS_FLOWS = {
-    "active": ("processing", "awaiting_input", "pending_review", "cancelled", FAILED_ISSUE_STATUS),
-    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", FAILED_ISSUE_STATUS),
-    "awaiting_input": ("processing", "pending_review", "cancelled"),
-    "pending_review": ("processing", "completed", "cancelled"),
-    "completed": ("pending_review",),
-    "cancelled": ("active",),
-    # Issue #4238：failed 为可恢复终态，允许回到 processing（重派/恢复）、cancelled（人工取消）
-    # 或 pending_review（迟到审核点结算）；禁止直接 completed（confirm-done/admin-confirm-done
-    # 另有 400 拦截）。
-    FAILED_ISSUE_STATUS: ("processing", "cancelled", "pending_review"),
-}
 
 class TaskConfirmBody(BaseModel):
     confirmation: str = "user_confirmed"
@@ -8917,13 +9008,16 @@ def _analyze_media_attachment(kind: str, content: bytes, ext: str = "") -> str:
     try:
         if kind == "image":
             from src.domains.runtime.agents.image_understanding import understand_image_from_bytes
-            return understand_image_from_bytes(content, ext or ".png")
-        if kind == "video":
+            text = understand_image_from_bytes(content, ext or ".png")
+        elif kind == "video":
             from src.domains.runtime.agents.image_understanding import understand_video_from_bytes
             text = understand_video_from_bytes(content, ext or ".mp4")
             if text and "## 用户上传的视频分析" not in text:
                 text = f"## 用户上传的视频分析\n{text}\n\n## 请基于以上视频信息回答用户问题"
-            return text
+        else:
+            return ""
+        from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+        return sanitize_untrusted_media_analysis(text or "")
     except Exception as e:
         log.warning(f"_analyze_media_attachment failed ({kind}): {e}")
     return ""

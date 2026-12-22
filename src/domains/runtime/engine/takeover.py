@@ -1376,6 +1376,16 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
                            project_files: list[str] | None = None,
                            knowledge_files: list[str] | None = None,
                            host_os: str = "") -> str:
+    from src.kernel.prompt_untrusted import (
+        DEFAULT_HISTORY_ITEM_MAX_CHARS,
+        DEFAULT_INLINE_FIELD_MAX_CHARS,
+        sanitize_untrusted_inline,
+        sanitize_untrusted_issue_text,
+        sanitize_untrusted_media_analysis,
+    )
+    a2a_context = sanitize_untrusted_media_analysis(str(a2a_context or ""))
+    carried_context = sanitize_untrusted_media_analysis(str(carried_context or ""))
+    original_prompt = sanitize_untrusted_media_analysis(str(original_prompt or ""))
     _win = normalize_host_os(host_os) == "windows"
     _env_file = ".grape-takeover-env.ps1" if _win else ".grape-takeover-env.sh"
     _env_load = script_invocation(host_os, "env")
@@ -1420,7 +1430,8 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
          f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 而目录里没有时，"
          "用 `grape skills detail` 取回。"),
     ]
-    _pf = [x for x in (project_files or []) if x]
+    _pf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
+           for x in (project_files or []) if x]
     if _pf:
         lines.append(
             "4) 项目图谱已放在工作目录根部（由平台 codegraph 生成，**开工前先读前两个**）："
@@ -1432,7 +1443,8 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         )
     lines.append("")
 
-    _kf = [x for x in (knowledge_files or []) if x]
+    _kf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
+           for x in (knowledge_files or []) if x]
     if _kf:
         lines += ["## 项目知识（已沉淀）", "以下文件已放在工作目录，按需阅读：", ""]
         lines += [f"- `{rel}`" for rel in _kf[:20]]
@@ -1463,8 +1475,10 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
             t = (m.get("type") or "").strip()
             who = "用户" if (m.get("actor") or "") not in ("", "agent") else ""
             tool = (m.get("tool") or "").strip()
-            content = str(m.get("content") or "")[:500]
-            output = str(m.get("output") or "")[:500]
+            content = sanitize_untrusted_issue_text(
+                str(m.get("content") or ""), DEFAULT_HISTORY_ITEM_MAX_CHARS)
+            output = sanitize_untrusted_issue_text(
+                str(m.get("output") or ""), DEFAULT_HISTORY_ITEM_MAX_CHARS)
             prefix = f"[{who}] " if who else ""
             if t == "step_start":
                 rendered.append(f"\n--- {content} ---")

@@ -95,6 +95,7 @@ EVENT_TYPES = frozenset({
     "sandbox_slot_leaked",            # 回收后杀箱失败，槽位仍泄漏（行置 kill_failed，下轮重试）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
+    "runtime_credential_max_concurrent_set",  # 凭据并发上限修改留痕（MR !4348 C3）
     "runtime_credential_repos_updated",  # 凭据绑定仓库集合全量替换（Issue #5237 C3：直接改变授权/派发边界，必须可归因；detail 只记 cred_id/旧新集合/operator，不落密钥）
     "runtime_credential_scope_changed",  # 凭据 scope 切换（Issue #5237 C3：切 scope 全量重写绑定集合，同样改变授权/派发边界；detail 只记 cred_id/scope/旧新集合/operator，不落密钥）
     "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
@@ -185,11 +186,14 @@ EVENT_TYPES = frozenset({
     "skill_version_created",         # 技能版本行写入（Issue #3168：detail 含 skill_id/version，上传/更新/重传共用）
     "engine_tag_change",            # 引擎角色标签写入（Issue #3396 F2：add/update/delete/set，detail 含 runtime_id/tag(s)/enabled/priority，不含凭据）
     "engine_broadcast_change",      # 引擎级广播开关写入（Issue #5326：detail 含 runtime_id/action/broadcast_enabled/operator/source，不含凭据）
+    "engine_health_recalc",         # 引擎健康分强制重算（Issue #7470：detail 含 runtime_id/operator/old_score/new_score/reason/source，不含凭据）
     # C3 收口（2026-11-24 架构闸）：以下事件此前在调用点已埋 log_audit，但未登记进白名单，
     # 一律被「Unknown audit event type」丢弃 = 写了等于没写。逐条按调用点用途登记。
     "repos_connection_bind",        # 平台 PAT 绑定（repos.py::put_connection，写 user_repos/path A）
     "repos_connection_clear",       # 平台 PAT 解绑（repos.py::delete_connection）
     "repos_unmanage",               # 解除托管 + 仓库级凭据清理（Issue #5464 审计补齐）
+    "repos_host_takeover",          # 托管归属被他人接管放行（Issue #7632：detail 含旧/新托管人、依据档位 org_admin|vcs_maintainer、vcs_role，不含 token）
+    "repos_webhook_backfill",       # 探活把上游已存在的 hook id 回填到 webhook_id=0 的存量行（Issue #7632 验收 2：detail 记 repo_key/provider/hook_id/source，不动验签密钥）
     "repos_bot_token_bind",         # 仓库级 bot token 显式绑定（Issue #3427：PUT /{owner}/{repo}/bot-token）
     "repo_workflows_capability_set",  # 能力落键（Issue #4301：/repos/bot-token 与 /settings/gitcode-repo 两入口）
     "admin_repo_platform_bot_bind",   # 平台级 bot 置位/轮换（Issue #4301 审计补齐；仓库级已有 repos_bot_token_bind）
@@ -205,6 +209,7 @@ EVENT_TYPES = frozenset({
     "beta_apply_verify_accepted",       # 提交端凭据验签通过（Issue #6300；detail 含 provider/脱敏 login）
     "beta_apply_verify_rejected",        # 提交端凭据验签拒绝（Issue #6300；detail 含 reason/provider/脱敏 login）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
+    "issue_reactivated",                 # 中转/失败态回迁可处理态（Issue #6905：awaiting_input/pending_review/failed → processing，detail 含 from/to）
     "issue_comment_attachment_transfer",  # 评论附件转存结果留痕（Issue #5316 / 架构闸 C3：detail 含 repo_key/issue_number/ok/failed 列表（comment_id/file_key/filename/reason），不含 token/下载内容）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）
     "rebind",                       # 第三方重新绑定（grape_auth.py）
@@ -576,6 +581,14 @@ EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "security_key_rotation_error",
     "security_keyring_import",
     "security_plaintext_scrub",
+    # Issue #6859：逐 PR 审查锚点 PUT 写入留痕（未登记的类型会被 log_audit 丢弃）。
+    "pr_review_anchor_set",
+    "grape_context_target_update",
+    "grape_context_unit_refresh",
+    "grape_context_due_scan",
+    "grape_context_consolidate",
+    "grape_context_governance_inspect",
+    "grape_context_evolution_decide",
 })
 
 # kernel 安全轮换/密钥环写入通过审计桥写审计；mgmt 进程加载本模块即注册。

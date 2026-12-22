@@ -987,7 +987,8 @@ def _task_cloud_platform(task):
             log.debug(f"task runtime_info not JSON, platform probe fallback: {_e}")
             _ri = {}
     if isinstance(_ri, dict):
-        _platform = str(_ri.get("platform") or "").strip()
+        from src.domains.runtime.public import runtime_info_platform
+        _platform = runtime_info_platform(_ri)
         if _platform:
             return _platform
         _pid = _ri.get("provider_id")
@@ -1451,6 +1452,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                     sandbox_id=sandbox_id,
                     state=state,
                     provider=provider,
+                    provider_id=coerce_provider_id(provider_id),
                     agent_installed=agent_installed or 0,
                 )
             )
@@ -2733,6 +2735,16 @@ def _startup_engine_by_rid(client, ids, runtimes, device_name):
     return engine_by_rid
 
 
+def _init_sandbox_components_or_raise():
+    """Fail-closed sandbox/policy initialisation for the cloud worker."""
+    try:
+        from src.domains.runtime.agents.sandbox.bootstrap import init_sandbox_components
+        init_sandbox_components()
+    except Exception as e:
+        log.error("sandbox/policy init failed (fail-closed): %s", type(e).__name__)
+        raise
+
+
 def main():
     os.environ.setdefault("GRAPE_RUNTIME_MODE", "cloud_worker")
 
@@ -2771,12 +2783,9 @@ def main():
     if _startup_credential_guard(worker_key):
         raise SystemExit(42)
 
-    # 沙箱组件初始化（和 agent.py 一致）
-    try:
-        from src.domains.runtime.agents.sandbox.bootstrap import init_sandbox_components
-        init_sandbox_components()
-    except Exception as e:
-        log.warning(f"sandbox init failed: {e}")
+    # 沙箱组件初始化（和 agent.py 一致）；失败必须 fail-closed，不能让
+    # worker 在 Null policy / 无审计状态下继续接任务。
+    _init_sandbox_components_or_raise()
 
     async def _probe_templates_engines(adapter, pcfg, tpl_list, device) -> tuple[list, int]:
         import asyncio as _aio

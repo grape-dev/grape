@@ -38,7 +38,8 @@ def _is_completed(status) -> bool:
 
 
 def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
-                      exclude_seq: int) -> tuple[bool, int, str, int, str]:
+                      exclude_seq: int,
+                      fallback_head: str = "") -> tuple[bool, int, str, int, str]:
     if not candidate:
         return False, 0, "", 0, ""
     seq = int(candidate.get("seq") or 0)
@@ -49,6 +50,8 @@ def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
     payload = candidate.get("payload") or {}
     head = _event_head_sha(payload, candidate.get("result") or "",
                            candidate.get("summary") or "")
+    if not head and fallback_head:
+        head = str(fallback_head).strip().lower()
     cand_key = str(candidate.get("idempotency_key") or "").strip()
     if not cand_key:
         cand_key = event_idempotency_key(payload)
@@ -84,7 +87,7 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
     即便 head 已审也不折叠（与 ``evaluate_qa_review_dispatch`` 的轮次语义一致）。
     """
     out = {"fold": False, "reason": "", "anchor_sha": "",
-           "reviewed_head_sha": "", "covered_by_seq": 0}
+           "reviewed_head_sha": "", "covered_by_seq": 0, "anchor_source": ""}
     _pr = _normalize_pr(pr_number)
     _anchor = (anchor_sha or "").strip().lower()
     if not (repo_key and _pr and _anchor):
@@ -126,6 +129,36 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                        reviewed_head_sha=head,
                        covered_by_seq=int(evt.get("seq") or 0))
             return out
+    # Issue #6859：仅当事件侧完全无记录（事件被清理 / 工作区重建后事件链缺失）时才用
+    # 平台锚点补位——事件在场时按事件的轮次语义判定，锚点无轮次不足以区分 r5→r6 合法
+    # 新轮，不能越过事件侧折叠。锚点保存最近被审 head，本次派发锚点是其同一提交或祖先
+    # 即视为已审，避免同 head 重复派发静默退化为全量审查。带显式轮次的派发在事件缺失时
+    # 同样无法与锚点比对轮次，fail-open 放行并留日志，避免把合法新轮不可逆地折叠掉。
+    if not events:
+        if _cur_round:
+            log.info(f"qa review dedupe: skip platform anchor fallback "
+                     f"(round={_cur_round}, no completed events to compare; "
+                     f"fail-open) repo={repo_key} pr=#{_pr}")
+            return out
+        try:
+            from src.domains.runtime.pr_review_anchor import (
+                SOURCE_PLATFORM,
+                read_anchor as _read_pr_anchor,
+            )
+            _pa = _read_pr_anchor(repo_key, _pr)
+        except Exception as e:  # noqa: BLE001 - 锚点读取失败 fail-open 派发
+            log.warning(f"qa review dedupe: platform anchor read failed "
+                        f"(repo={repo_key} pr=#{_pr}): {e}")
+            _pa = None
+        if _pa and _pa.get("reviewed_head_sha"):
+            _pa_head = str(_pa.get("reviewed_head_sha") or "").strip().lower()
+            if _sha_aligned(_anchor, _pa_head) or (
+                    repo_dir and _ancestor_relation(_anchor, _pa_head, repo_dir) is True):
+                out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
+                           reviewed_head_sha=_pa_head, covered_by_seq=0,
+                           anchor_source=str(
+                               _pa.get("anchor_source") or SOURCE_PLATFORM))
+                return out
     return out
 
 
@@ -154,7 +187,8 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
            "idempotency_key": "", "last_qa_idempotency_key": "",
            "idempotency_key_hit": False, "last_qa_status": "",
            "downstream_seq": 0, "downstream_status": "",
-           "blocking_seqs": [], "rectification_source": ""}
+           "blocking_seqs": [], "rectification_source": "",
+           "anchor_source": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         out["reason"] = REASON_NO_PR
@@ -198,19 +232,49 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                 str(latest.get("idempotency_key") or ""))
             out["last_qa_status"] = str(latest.get("status") or "")
 
+        # Issue #6859：事件侧缺失被审 head 时（工作区重建 / 历史事件无回写），复评锚点
+        # 优先读平台表、缺失回退 PR [QA Agent] 评论，回填 last_qa_head_sha 供判重并
+        # 记录 anchor_source 供审计。
+        _event_head = out["last_qa_head_sha"]
+        _anchor_head = ""
+        if not out["last_qa_head_sha"]:
+            try:
+                from src.domains.runtime.pr_review_anchor import resolve_reviewed_head
+                _ra = resolve_reviewed_head(repo_key, _pr)
+            except Exception as e:  # noqa: BLE001 - 锚点解析失败不阻断门禁
+                log.warning(f"qa review guard: resolve reviewed anchor failed "
+                            f"(repo={repo_key} pr=#{_pr}): {e}")
+                _ra = {}
+            if _ra.get("reviewed_head_sha"):
+                _anchor_head = str(_ra.get("reviewed_head_sha") or "").strip().lower()
+                out["last_qa_head_sha"] = _anchor_head
+                out["anchor_source"] = str(_ra.get("anchor_source") or "")
+
         # 四元组判定：仅当最新事件的轮次已知（非 0）且与当前轮不同时，才取「同轮」
         # 最近事件，避免把更早的 r5→r6 合法新轮误判成已完成。最新事件无轮次
         # （last_qa_round==0，兼容旧历史事件）时退回最新事件，按 head 对齐去重——
         # 否则 find_latest_qa_event_by_pr(round=N) 会把无轮次的旧事件过滤成 {}，
         # 绕过同 head 已完成结论的去重（Issue #5202 QA 复审 Required）。
         _last_round = int(out["last_qa_round"] or 0)
+        # 显式轮次遇到最新事件无轮次（last_qa_round==0）时，锚点没有轮次可比，
+        # 不进入去重 fallback（_anchor_dedupe 置空）：last_qa_head_sha 与
+        # anchor_source 仍保留供响应与审计，仅不据锚点折叠同 head 的新轮。
+        _anchor_dedupe = _anchor_head if (not _cur_round or _last_round) else ""
         candidate = latest
         if _cur_round and _last_round and _last_round != _cur_round:
             candidate = find_latest_qa_event_by_pr(
                 repo_key, _pr, round_number=_cur_round)
 
         _hit, _hit_seq, _hit_head, _hit_round, _hit_key = _candidate_dedupe(
-            candidate, _cur_key, live_sha, _exclude)
+            candidate, _cur_key, live_sha, _exclude, fallback_head=_anchor_dedupe)
+        if (not _hit and not latest and _anchor_dedupe and not _cur_round
+                and live_sha and _sha_aligned(_anchor_dedupe, live_sha)):
+            # 事件链缺失且本次无显式轮次：平台锚点已覆盖当前 head → 按同 head 重复折叠。
+            _hit = True
+            _hit_seq = 0
+            _hit_head = _anchor_dedupe
+            _hit_round = 0
+            _hit_key = ""
         if (not _hit and _cur_key and latest
                 and _hit_seq != int(latest.get("seq") or 0)):
             # 同轮查询未命中但最新事件幂等键相同（历史事件缺 round 字段）→
@@ -219,7 +283,7 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                 latest.get("payload") or {},
                 str(latest.get("idempotency_key") or ""))
             _latest_seq = int(latest.get("seq") or 0)
-            _latest_head = out["last_qa_head_sha"]
+            _latest_head = _event_head or _anchor_dedupe
             _head_mismatch = bool(
                 _latest_head and live_sha
                 and not _sha_aligned(_latest_head, live_sha))
@@ -350,4 +414,7 @@ def qa_review_gate_markers(gate: dict) -> dict:
                         if int(s or 0) > 0})
     if _blocking:
         markers["_qa_review_blocking_seqs"] = _blocking
+    _anchor_source = str(gate.get("anchor_source") or "").strip()
+    if _anchor_source:
+        markers["_qa_review_anchor_source"] = _anchor_source
     return markers

@@ -143,6 +143,9 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     # review-pass / review-reject（Issue #4359）：session 族 = tk_ ∪ 接管 tko_（仅本仓+本 issue、
     # 仅 pass/reject），与 git-repo 传输端点同口径（#3620 先例）；用户级 grape_/JWT 仍 403。
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
+    # Issue #6905：中转/失败态回迁（awaiting_input/pending_review/failed → processing），
+    # 体内仅放行仓库作用域 worker 会话（tk_，AGENT_SELF），tko_/grape_/JWT 403。
+    "issues_reactivate",
     # QA 结论重登记/解除（Issue #6530）：体内 _session_devops_issue 强制 session（qa/sre），
     # 用户级 grape_/JWT 403——与 review-pass/reject 同口径，未登记会被 token_scope 误标 dual。
     "issues_qa-conclusion",
@@ -980,7 +983,12 @@ def custom_openapi(app, check_baseline: bool = True):
         schema["x-changelog"] = build_changelog(
             paths, _baseline_paths, version=app.version, meta=_snap.get("info") or {})
     except Exception as _ce:
-        schema["x-changelog"] = {"error": f"baseline snapshot unreadable: {_ce}"}
+        # 基线不可读（损坏/半截写盘）仍按 build_changelog 的「不知道」口径降级：契约根
+        # 必须保持 version/added/removed 的形态（CLI `refresh --diff` 直接消费），而
+        # `--update-baseline` 会把渲染结果落成审计基线——把 unreadable 写进基线后，
+        # 下一次渲染读它照样成功，错误对象就此固化，新增清单永久丢失且无从自愈。
+        log.warning("x-changelog diff baseline unreadable: %s", _ce)
+        schema["x-changelog"] = build_changelog(paths, None, version=app.version)
     # Issue #2837（等价 #2783）：挂牌登记表 → deprecated / x-deprecated-since /
     # x-deprecated-replacement（挂牌态随契约发布，可从冻结发布快照机器读取；
     # 登记漂移在契约域 fail-fast）。空登记表时本调用是 no-op。

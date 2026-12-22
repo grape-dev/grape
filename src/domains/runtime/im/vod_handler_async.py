@@ -207,20 +207,28 @@ async def _handle_vod_selection(ctx: "BotContext", egress: "FeishuAsync", chat_i
 
 def _build_vod_prompt(evt: dict, skill_name: str, skill_path: str = "") -> str:
     from src.api.event_store import get_issue_summary
-    user_msg = evt.get("payload", {}).get("user_message", "")
-    user_name = evt.get("actor", "未知用户")
-    repo = evt.get("repository", "")
+    from src.kernel.prompt_builder import _UNTRUSTED_MEDIUM_TEXT_MAX_CHARS
+    from src.kernel.prompt_untrusted import (
+        sanitize_untrusted_inline,
+        sanitize_untrusted_issue_text,
+        sanitize_untrusted_media_analysis,
+    )
+    user_msg = sanitize_untrusted_issue_text(
+        str(evt.get("payload", {}).get("user_message", "") or ""),
+        _UNTRUSTED_MEDIUM_TEXT_MAX_CHARS)
+    user_name = sanitize_untrusted_inline(str(evt.get("actor", "未知用户") or ""))
+    repo = sanitize_untrusted_inline(str(evt.get("repository", "") or ""))
 
     parts = []
     parts.append(f"## 用户消息\n来自 {user_name} 在仓库 {repo}")
-    parts.append(f"消息内容: {user_msg[:2000]}")
+    parts.append(f"消息内容: {user_msg}")
     parts.append("")
 
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo)
     summary = get_issue_summary(repo_key)
     if summary:
-        parts.append(summary)
+        parts.append(sanitize_untrusted_media_analysis(str(summary)))
         parts.append("")
 
     try:
@@ -237,7 +245,7 @@ def _build_vod_prompt(evt: dict, skill_name: str, skill_path: str = "") -> str:
             from src.api.event_archive import build_issue_context
             _ctx = build_issue_context(repo_key, _iid.lstrip("#")) if _iid else ""
             if _ctx:
-                parts.append(f"\n## Issue 档案摘要\n{_ctx}")
+                parts.append(f"\n## Issue 档案摘要\n{sanitize_untrusted_media_analysis(str(_ctx))}")
         except Exception:
             pass
     except Exception:
@@ -301,6 +309,9 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     # DEVOPS_EVENT_TYPE/GRAPE_WORK_BRANCH）。ACCOUNT=触发人账号（≠ repo_key）；
     # ISSUE_NUMBER 供 executor 解析内部 GRAPE_ISSUE_ID，work_branch 由 executor 按场景回退。
     _contract_env = {}
+    # Issue #6851：VOD 真实事件来源随快照下发（空 type 键不再吞掉真值，回退 vod_signal）。
+    _vod_event_type = str(evt.get("type") or evt.get("event_type") or "vod_signal").strip()
+    _contract_env["DEVOPS_EVENT_TYPE"] = _vod_event_type
     _vod_actor = str(evt.get("actor") or "").strip()
     if _vod_actor:
         _contract_env["ACCOUNT"] = _vod_actor
@@ -331,7 +342,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                 repo_key=repo_key, agent_type="vod", skill=skill,
                 prompt=prompt, cwd=wsd,
                 runtime_session_id=runtime_session_id,
-                event_type=evt.get("type", "vod_signal"),
+                event_type=_vod_event_type,
                 account=repo_key, user_id=0,
                 repo_gitcode_token=_queue_repo_token,
                 skill_path=skill_path or "",
@@ -377,7 +388,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                               "engine_id": int(engine_id or 0)})
         _mu.start()
         async for event_type, data in consume_stream_async(prompt, wsd, runtime_session_id, skill,
-                                                           event_type=str(evt.get("type") or "vod_signal"),
+                                                           event_type=_vod_event_type,
                                                            backend_name=_be, account=repo_key,
                                                            bot_token=repo_token, user_token=_user_token,
                                                            agent_name="VOD Agent",

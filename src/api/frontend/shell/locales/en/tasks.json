@@ -37,6 +37,8 @@
   "filter_creator": "Creator",
   "filter_summary": "Filtered: {{text}}",
   "filter_clear": "Clear filters",
+  "filter_scene": "Scene",
+  "filter_scene_search": "Search scenes",
   "confirm_done": "Confirm Done",
   "admin_confirm_done": "Admin Confirm Done",
   "admin_confirm_done_message": "Confirm this requirement as done with repository admin authority? The requirement and its pipeline will be finalized, and an audit log entry will be recorded.",

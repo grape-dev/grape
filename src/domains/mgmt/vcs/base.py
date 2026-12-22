@@ -13,6 +13,8 @@
 from abc import ABC, abstractmethod
 
 from src.kernel.config import log
+# Issue #7632 CS1-14/CS2-05：三态 hook 查询解析与异常类共用 kernel 单点。
+from src.kernel.hook_lookup import CONFIG_URL_FIELD, hook_url, pick_hook_id
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import im as _im
 from src.kernel.ports import repos as _repos
@@ -431,14 +433,19 @@ class GenericVcsProvider(VCSProvider):
     def find_existing_webhook(self, api_token, owner, repo, webhook_url):
         """D42/S62 端口：查指向 webhook_url 的已有 webhook（id 或 None）。
 
-        FR-5.1 同语义：hooks 列表为空（token 权限不足）返回 None 不误判。
+        三态契约：返回 id = 命中；返回 None = 读到完整 hooks 列表且无匹配（空列表
+        代表尚无 hook，首次托管常态）；非列表响应、权限/网络错误抛出（无法判定——
+        权限不足由上游以状态码拒绝，不会被折成空列表）。命中同 URL 但响应缺 id
+        属于无法判定的畸形响应，与通用/GitHub/GitLab finder 同口径抛错，不得当成
+        「确认不存在」。
         """
         hooks = self._http("GET", f"/repos/{owner}/{repo}/hooks?per_page=100", api_token)
-        if not isinstance(hooks, list):
-            return None
-        ids = [h.get("id") for h in hooks if isinstance(h, dict)
-               and (h.get("url") == webhook_url or h.get("config", {}).get("url") == webhook_url)]
-        return ids[0] if ids else None
+        # Issue #7632 CS1-14：三态解析共用 kernel 单点，platform 只给匹配器。
+        return pick_hook_id(
+            hooks,
+            lambda h: (hook_url(h) == webhook_url
+                       or hook_url(h, CONFIG_URL_FIELD) == webhook_url),
+            label="find_existing_webhook", owner=owner, repo=repo)
 
     def fetch_repos_with_role(self, api_token) -> "list[dict]":
         """D42/S62 端口：拉用户仓库列表（含 is_admin 标注）。

@@ -259,7 +259,7 @@ class TestPermissionAutoApprove:
         assert resp["result"]["content"] == "hello grape"
 
     def test_fs_write_text_file_writes_disk(self, tmp_path):
-        """Agent→Client fs/write_text_file：内容落盘且返回空 result。"""
+        """Agent→Client fs/write_text_file：内容落盘，回执带字节数与变更类型。"""
         target = tmp_path / "sub" / "out.txt"
         client, _, _ = _make_client()
         client.handle_line(json.dumps({
@@ -268,8 +268,8 @@ class TestPermissionAutoApprove:
         }))
         resp = json.loads(client.stdin.written[0])
         assert resp["id"] == 10
-        assert resp["result"] == {}
-        assert target.read_text(encoding="utf-8") == "written"
+        assert resp["result"] == {"bytesWritten": 7, "change": "created"}
+        assert target.read_bytes() == b"written"
 
     def test_fs_read_missing_file_returns_error(self, tmp_path):
         client, _, _ = _make_client()

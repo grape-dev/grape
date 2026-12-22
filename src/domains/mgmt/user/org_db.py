@@ -192,6 +192,26 @@ def get_org_by_slug(slug: str) -> dict | None:
         return dict(zip(cols, row))
 
 
+def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
+    """按载体仓反查组织 id（Issue #7632：孤儿行放行只认 DB 已记录的归属事实）。
+
+    ``organization.org_repo_key`` 是组织创建时写入的载体仓记录，是「该仓属于该组织」
+    的既有事实来源；``managed_repos.org_id`` 为空（托管失败/归属回收）时用它判定，
+    不引入新字段、也不采信请求体自报的 org_id。
+    """
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return []
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT id FROM organization "
+            "WHERE LOWER(COALESCE(org_repo_key,''))=LOWER(?) AND COALESCE(id,'')<>''",
+            (rk,),
+        )
+        return [str(r[0]) for r in c.fetchall() if r and r[0]]
+
+
 def list_user_orgs(user_id: str) -> list[dict]:
     """列出用户加入的所有组织（含角色和成员数）。"""
     with db_lock:
@@ -539,13 +559,14 @@ def claim_org_provision_retry(org_id: str) -> bool:
 
 
 def get_managed_repo_binding(repo_key: str) -> dict | None:
-    """读取 managed_repos 的组织关联字段。"""
+    """读取 managed_repos 的组织关联字段（含 host_status，Issue #7632 待核对判定用）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
             "org_id, is_org_repo, linked_by, linked_at, created_at, "
-            "COALESCE(analysis_branch,'') AS analysis_branch "
+            "COALESCE(analysis_branch,'') AS analysis_branch, "
+            "COALESCE(host_status,'') AS host_status "
             "FROM managed_repos WHERE repo_key=?",
             (repo_key,),
         )
@@ -580,6 +601,9 @@ def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
                 "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
                 "m.org_id, m.is_org_repo, m.linked_by, m.linked_at, m.created_at, "
                 "COALESCE(m.analysis_branch,'') AS analysis_branch, "
+                # Issue #7632：批量投影必须带上 host_status，否则列表页按
+                # webhook_id>0 判就绪，会把 webhook_pending 误判为可用（详情页却未就绪）。
+                "COALESCE(m.host_status,'') AS host_status, "
                 "COALESCE(o.name,'') AS org_name, COALESCE(o.slug,'') AS org_slug, "
                 "COALESCE(o.is_personal,0) AS org_personal "
                 "FROM managed_repos m LEFT JOIN organization o ON o.id = m.org_id "
@@ -621,14 +645,18 @@ def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
 def clear_managed_repo_org_binding(repo_key: str, org_id: str) -> int:
     """把托管行的归属退回未归属（只改归属字段，不删行、不删凭据与历史数据）。
 
-    webhook_id 一并清零：归属残留往往伴随远端仓库已删除重建，旧 hook 记录
-    已失效，清零让托管重新登记，避免沿用失效 hook 把升级判成已就绪。
+    Issue #7632：webhook_id 不再清零——清零不可逆，重托管一旦失败（上游 5xx /
+    超时），本地 hook 记录已永久丢失，组织仓就此不可用。改为保留 id 并落
+    ``webhook_pending``（待与上游核对）：重托管路径的 find_webhook 对账决定复用
+    或重建，只有对账确认上游无 hook 才清 id（secret 始终保留为可恢复副本）。
     """
     with db_lock:
         c = db.cursor()
         c.execute(
             "UPDATE managed_repos SET org_id='', is_org_repo=0, linked_by='', "
-            "linked_at='', webhook_id=0 WHERE repo_key=? AND org_id=?",
+            "linked_at='', host_status='webhook_pending', host_step='org_reclaim', "
+            "host_error='组织归属回收，webhook 待与上游核对', "
+            "host_updated_at=datetime('now') WHERE repo_key=? AND org_id=?",
             (repo_key, org_id),
         )
         db.commit()

@@ -141,21 +141,19 @@ def test_cross_pipeline_skip_exposes_structured_error_body():
     assert data["example"]["payload"]["target_scene_id"]
 
 
-# ─────────────── 路径 2：405 可执行替代提示 + 网关路由 ───────────────
+# ─────────────── 路径 2：mgmt 代理失败可改道提示 + 网关路由 ───────────────
 
-def test_mgmt_pipeline_handoff_returns_actionable_405():
-    from src.api import grape_server
+def test_mgmt_pipeline_handoff_fallback_exposes_reachable_endpoint():
+    """Issue #6986：mgmt 不再回裸 405，代理失败时给出 event 可直达端点。"""
+    from src.kernel.a2a_handoff_hint import build_mgmt_pipeline_handoff_unavailable
 
-    handler = next(
-        r.endpoint for r in grape_server.app.routes
-        if getattr(r, "path", "") == "/api/pipeline/handoff"
-        and "POST" in (getattr(r, "methods", set()) or set()))
-    resp = asyncio.run(handler())
-    assert resp.status_code == 405
-    body = json.loads(resp.body)
-    assert body["error_code"] == "A2A_PIPELINE_HANDOFF_NOT_ROUTED"
-    assert "hint" in body and "target_scene_id" in body["hint"]
-    assert body["alternative"].startswith("POST /api/a2a")
+    body = build_mgmt_pipeline_handoff_unavailable(
+        "http://event.internal:38081", detail="ConnectError")
+    assert body["code"] == 502
+    assert body["error_code"] == "A2A_PIPELINE_HANDOFF_UPSTREAM_UNAVAILABLE"
+    assert body["available_endpoint"] == "http://event.internal:38081/api/pipeline/handoff"
+    assert body["retry_hint"]["url"] == body["available_endpoint"]
+    assert body["reason"] == "event_upstream_unavailable"
 
 
 @pytest.mark.parametrize("name", [
@@ -181,12 +179,15 @@ def _call_pipeline(body):
 def test_pipeline_handoff_missing_target_node_defaults_to_vod():
     """oracle: 原「缺 target_node → 400」断言依据架构守护 A14 裁决（2026-11-28
     平台审查报告，MR !2523）重写为兼容口径：缺省 vod 不再 400。"""
-    body = A2AHandoffBody(agent="coding", payload={
-        "repository": "o/r", "issue_number": "1", "target_scene_id": "custom-abc"})
-    # 缺 target_node 不再 400：a2a_endpoint 恢复缺省 vod（见 webhook.py A14 整改）。
-    # 该用例只验证 handoff 入口放行，缺省行为由 a2a 侧用例覆盖。
-    resp = asyncio.run(pipeline_handoff_endpoint(None, body, None))
-    assert resp is not None  # 不再抛 400；后续由 a2a_endpoint 处理
+    body = _body()
+    body["payload"]["target_scene_id"] = "custom-abc"
+    # 缺 target_node 不再 400：入口放行并交给 a2a_endpoint（其恢复缺省 vod）。
+    with patch("src.domains.runtime.routes.webhook._cross_pipeline_handoff",
+               return_value={"ok": False, "reason": "scene_not_found"}), \
+            patch("src.domains.runtime.routes.webhook._authorize_a2a",
+                  return_value={"session_key": "s", "user_id": 0, "username": ""}):
+        resp = _client().post("/api/pipeline/handoff", json=body)
+    assert resp.status_code != 400, resp.text  # 入口放行，缺省由 a2a 侧处理
 
 
 def test_pipeline_handoff_missing_both_fields_lists_both():

@@ -2251,7 +2251,7 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
 
 
 def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
-                          repo_key: str = "") -> tuple:
+                          repo_key: str = "", fetch: bool = True) -> tuple:
     """Issue #5286：刷新基线 ref（`origin/<expected>` 与本地 `<expected>`）。
 
     只刷新 ref，**不移动 HEAD、不做 ff/checkout**：inspector（qa/sre）工作区 HEAD 对齐
@@ -2263,12 +2263,15 @@ def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
     """
     if not expected:
         return "", False
-    fetch = _run_git_retry(["-C", issue_dir, "fetch", "origin", expected],
-                           token=token, timeout=120, repo_key=repo_key)
-    if fetch is None or fetch.returncode != 0:
-        log.warning(f"workspace.baseline_ref_fetch_failed path={issue_dir} "
-                    f"baseline={expected} (keep existing refs)")
-        return "", False
+    # Issue #7651：调用方在 `_repo_lock` 内传 fetch=False——网络刷新已在锁外完成，
+    # 锁内只基于已刷新的 origin ref 做本地 ref 写（不移动 HEAD）。
+    if fetch:
+        _f = _run_git_retry(["-C", issue_dir, "fetch", "origin", expected],
+                            token=token, timeout=120, repo_key=repo_key)
+        if _f is None or _f.returncode != 0:
+            log.warning(f"workspace.baseline_ref_fetch_failed path={issue_dir} "
+                        f"baseline={expected} (keep existing refs)")
+            return "", False
     tip = _run_git(["-C", issue_dir, "rev-parse", "--verify", "--quiet",
                     f"origin/{expected}"], token=token)
     origin_sha = (tip.stdout or "").strip() if tip is not None and tip.returncode == 0 else ""
@@ -2315,6 +2318,24 @@ def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
                     f"baseline={expected} sha={origin_sha[:12]}")
         return origin_sha, False
     return origin_sha, True
+
+
+def _shares_ref_store(base: str, issue_dir: str) -> bool:
+    """issue_dir 与 base 是否共用 refs 库。
+
+    linked worktree（common dir 相同）可见 base 侧预刷新的 ``origin/<base>``；
+    ``clone --shared`` 降级建树各自持有 ``origin/*`` refs，base fetch 不会刷新它。
+    探测失败按不共享处理，让消费方回退锁内 fetch，避免用陈旧基线判定。
+    """
+    try:
+        # base 多为 bare mirror（无 .git），其自身即共享 gitdir。
+        _base_common = git_common_dir(resolve_gitdir(base) or base)
+        _dir_common = git_common_dir(resolve_gitdir(issue_dir))
+        return bool(_base_common) and bool(_dir_common) and (
+            os.path.realpath(_base_common) == os.path.realpath(_dir_common))
+    except Exception as _e:
+        log.debug(f"repogit: shared refs probe failed base={base} dir={issue_dir}: {_e}")
+        return False
 
 
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
@@ -2377,8 +2398,11 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     # B2 数值来源（架构守护整改 2026-11-28）：fetch timeout=120/retries=2/
     # base_delay=0.5 继承本文件既有镜像拉取口径（_BRANCH_MIRROR_FETCH_TIMEOUT
     # 同族的慢镜像预算），非本批新策略值；保留原值不改行为。
-    _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
-                   repo_key=repo_key)
+    # Issue #7651：调用方已在 `_repo_lock` 之外预刷新 origin/<expected> 时跳过网络 fetch，
+    # 锁内只做本地 rev-list/ff 判定（baseline_refreshed 复用为「ref 已刷新」标志）。
+    if not baseline_refreshed:
+        _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
+                       repo_key=repo_key)
     tip_info = _baseline_tip_info(issue_dir, expected, token)
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
@@ -9033,8 +9057,8 @@ def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str =
 
     与 inspector 的 ``align_worktree_to_delivery`` 不同：coding 需要在工位分支上
     继续提交/推送，因此用 ``reset --hard <sha>`` 同步**当前本地分支**（不 detach）；
-    本地分支名仍保持 PR 维度派生名 ``feat/issue-N-pr-P``（#3375），不与 Issue 维度
-    分支争抢。平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
+    本地分支名由物化层对齐到 PR head ref（Issue #6873），使推送直接写回 PR head。
+    平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
 
     Issue #2041 回归：干净工位但本地 HEAD 含 PR head 之外的未推送提交（非快进）时，
     ``reset --hard`` 会静默丢提交。重置前先走 ``archive_worktree_before_reset`` 保全
@@ -9218,7 +9242,7 @@ def _align_author_pr_delivery(issue_dir: str, base: str, issue_num,
 
 
 def _branch_vs_baseline(base: str, branch: str, base_branch: str,
-                        token: str = "", repo_key: str = "") -> dict:
+                        token: str = "", repo_key: str = "", fetch: bool = True) -> dict:
     """本地分支相对 origin/<base> 的分叉状态（复用判据用）。
 
     sre/qa 这类「检测-发布」环节不应继承 coding 未合并的本地提交：一旦本地
@@ -9233,8 +9257,11 @@ def _branch_vs_baseline(base: str, branch: str, base_branch: str,
     st = {"exists": False, "ahead": -1, "behind": -1, "pushed": False}
     if not base or not branch or not base_branch:
         return st
-    _run_git(["-C", base, "fetch", "origin", base_branch], token=token, timeout=30,
-             repo_key=repo_key)
+    # Issue #7651：调用方在 `_repo_lock` 内应传 fetch=False——网络刷新已在锁外完成；
+    # 本函数只读已刷新的 refs，避免持 repo 锁做 fetch。
+    if fetch:
+        _run_git(["-C", base, "fetch", "origin", base_branch], token=token, timeout=30,
+                 repo_key=repo_key)
     r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
                   f"refs/heads/{branch}"], token=token)
     st["exists"] = r is not None and r.returncode == 0
@@ -10688,8 +10715,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     elif _branch_delivered is not None and isinstance(delivery_info, dict):
         delivery_info["branch_delivered"] = True
     # Issue #5241：PR 优化场景（场景 B）承接到作者类（coding）时，worktree 预置的检出
-    # 内容必须对齐 PR head——独立 `feat/issue-N-pr-P` 分支基于 PR head tip 创建并
-    # tracking `origin/<PR head ref>`。PR head 无法解析/拉取时**显式告警降级**到基线，
+    # 内容必须对齐 PR head——本地分支基于 PR head tip 创建并 tracking
+    # `origin/<PR head ref>`。PR head 无法解析/拉取时**显式告警降级**到基线，
     # 不静默回退 origin/main（避免再次「读旧内容」）。非 PR（issue）工作流 pr_number
     # 为空，检出基准维持原行为不变。
     _pr_head_ref = (delivery_ref or "").strip()
@@ -10710,6 +10737,11 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
         if not _pr_head_sha:
             _pr_head_available = False
             _pr_head_reason = _pr_head_reason or "pr_head_unresolved"
+    # 分支 ref 归一成短名（去掉 `refs/heads/`）：工位分支名、tracking
+    # `origin/<ref>` 与 marker 共用同一形态，带前缀输入不再让 tracking 落空。
+    _pr_head_ref = _pr_head_ref.strip()
+    if _pr_head_ref.startswith("refs/heads/"):
+        _pr_head_ref = _pr_head_ref[len("refs/heads/"):].strip()
     # Issue #5241：PR head 提交对象拉取（远端 fetch + 本地对象/ref 写）是锁外重活，
     # 移出 `_repo_lock` 临界区；进锁后再用本地 `cat-file` 复核对象仍可用，不可用则按
     # 既有降级路径处理，不静默用 origin/main 冒充 PR head。
@@ -10723,6 +10755,15 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             _pr_head_available = False
             _pr_head_reason = (_ph_avail.get("reason")
                                or _pr_head_reason or "pr_head_unreachable")
+    # Issue #7651：基线 ref 的网络刷新在 `_repo_lock` 之外完成一次；锁内各消费点
+    # 只读已刷新的 refs（fetch=False），避免持 repo 锁做 fetch。
+    _base_prefetched = False
+    try:
+        _pf = _run_git(["-C", base, "fetch", "origin", base_branch], token=token,
+                       timeout=30, repo_key=repo_key)
+        _base_prefetched = _pf is not None and _pf.returncode == 0
+    except Exception as _pfe:  # noqa: BLE001 - 预刷新失败沿用已有 refs
+        log.warning(f"repogit baseline prefetch failed {repo_key} base={base_branch}: {_pfe}")
     with _repo_lock(base):
         try:
             # 复核：锁外 fetch 后有并发建树/清理可能使 PR head 对象不再可用
@@ -10742,6 +10783,20 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 log.info(f"issue5241: pr head checkout mode issue={issue_num} "
                          f"pr=#{pr_number} sha={_pr_head_sha[:12]} "
                          f"ref={_pr_head_ref or '-'} agent={agent_type}")
+            # Issue #6873：PR 优化工位的本地分支名必须等于被审 PR head ref（去掉
+            # `feat/issue-N-pr-P` 派生后缀），这样 `git push` 才会写回 PR head 而不是
+            # 在远端新建游离分支。会话隔离由 PR 维度独立 worktree 目录承担，不再靠
+            # 分支名区分；无法解析 head ref 时保持派生名（此时无目标可对齐）。
+            if _pr_head_mode and _pr_head_ref:
+                # 不把基线分支名当作工位分支（无效输入保护）：否则会把共享基线 checkout
+                # 进工位，reset 时会移动基线 ref。
+                if (_pr_head_ref not in ("HEAD", "detached")
+                        and _pr_head_ref != base_branch
+                        and _pr_head_ref != branch):
+                    log.info(f"issue6873: pr worktree branch aligned to head ref "
+                             f"issue={issue_num} pr=#{pr_number} "
+                             f"branch={_pr_head_ref} previous={branch}")
+                    branch = _pr_head_ref
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
             # 避免陈旧登记把分支/路径判定成「已占用」而升级为 refuse degrade；
             # prune 只清失效元数据，不影响活的工作树（Issue #4353 统一辅助函数）。
@@ -10836,7 +10891,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     # 禁止按基线的 ahead/behind 判 diverged（否则会把 PR head 内容
                     # rebase 回基线）。
                     if not _pr_head_mode:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
                         if (_st["ahead"] > 0 and _st["behind"] > 0
                                 and not is_inspector_agent(agent_type)
                                 and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
@@ -10949,7 +11004,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                         # tip 存 refs/grape-preserved/ 再把分支对齐基线，用干净树建树；
                         # 作者类 coding 且提交未推 → #4410 起改为「建树后先 preserve 再
                         # rebase 对齐」（见下方 _align_diverged 段），不再按设计阻断。
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
                         if _st["ahead"] > 0 and _st["behind"] > 0:
                             if not is_inspector_agent(agent_type) and (
                                     agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
@@ -10958,7 +11013,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 if _pres_ref and _reset_branch_to_baseline(
                                         base, branch, base_branch, issue_num,
                                         token=token, agent_type=agent_type):
-                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
                                 if _st["behind"] == 0:
                                     _metric_bump("reuse_branch_aligned")
                                 log.warning(
@@ -11344,8 +11399,12 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
             # #6038：author PR（coding）按同一 head sha 同步本地 PR 分支（不 detach），
             # 就绪后 HEAD == head.sha；不一致/不可刷新显式失败。
-            # Issue #5286：`_bs_refreshed` 仅表示 inspector 基线 ref fetch 成功；
-            # 失败不抑制闸门内重试。
+            # Issue #5286：`_bs_refreshed` 仅表示 inspector 基线 ref 已刷新；
+            # 失败不抑制闸门内重试。base 侧预刷新只对共用 refs 的 worktree 可见；
+            # `clone --shared` 降级建树各自持有独立 origin refs，base 预取无法刷新，
+            # 只能回退 `_validate_issue_baseline` 锁内 fetch（棘轮登记的例外，非回归）。
+            _base_ref_visible = bool(_base_prefetched
+                                     and _shares_ref_store(base, issue_dir))
             _bs_refreshed = False
             if _author_pr:
                 _align_res = _align_author_pr_delivery(
@@ -11418,8 +11477,12 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 # 仅刷新 ref，不移动已对齐的 HEAD、不做 ff。只读/离线失败仅告警。
                 # `_bs_refreshed` 仅表示 fetch 成功（succeeded）；失败不抑制闸门内重试。
                 if is_inspector_agent(agent_type):
+                    # 共用 refs 的 worktree 锁外已刷新 origin/<base>，锁内只写本地 ref；
+                    # `clone --shared` 降级建树持有独立 origin refs，预取刷不到它，以及
+                    # 预刷新失败时，都必须回退锁内 fetch，否则会把陈旧 origin 写进本地基线。
                     _bs_origin, _bs_local = _refresh_baseline_ref(
-                        issue_dir, base_branch, token=token, repo_key=repo_key)
+                        issue_dir, base_branch, token=token, repo_key=repo_key,
+                        fetch=not _base_ref_visible)
                     _bs_refreshed = bool(_bs_origin)
                     log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
                              f"agent={agent_type} baseline={base_branch} "
@@ -11540,7 +11603,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                          expected_branch=branch,
                                          pre_align_failed=_align_failed,
                                          skip_for_author_pr=_author_pr,
-                                         baseline_refreshed=_bs_refreshed,
+                                         baseline_refreshed=(_bs_refreshed or _base_ref_visible),
                                          baseline_source=_baseline_source,
                                          task_id=task_id, event_seq=event_seq)
             # Issue #5221：工位准备阶段校验场景绑定仓库 vs origin；不一致输出显式
@@ -12688,10 +12751,19 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
                 repo_key, agent_type, issue_num, task_id=task_id,
                 pr_number=pr_number, reason="task_terminal"):
             return False
-        branch = _issue_branch(issue_num, pr_number)
         archive_label = _archive_workspace_label(issue_num, agent_type, task_id)
         # Issue #2514：脏树先存档（证据一次落全）；存档失败 → 保留工作区，不删
         dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
+        # Issue #6873：PR 优化工位的本地分支名等于 PR head ref（不再是派生名），
+        # 推送判定必须按工位真实分支核对，否则会把已推送提交误判为未推送。
+        # detached HEAD 时 marker 记录的 pr_head_ref 才是实际交付分支，优先于派生名。
+        branch = (_cur_branch or "").strip()
+        if not branch or branch == "HEAD":
+            _marker_head_ref = str(
+                _read_workspace_marker(issue_dir).get("pr_head_ref") or "").strip()
+            if _marker_head_ref.startswith("refs/heads/"):
+                _marker_head_ref = _marker_head_ref[len("refs/heads/"):].strip()
+            branch = _marker_head_ref or _issue_branch(issue_num, pr_number)
         if dirty > 0:
             if not _archive_workspace_patch(issue_dir, repo_key, task_id=archive_label,
                                             token=token, issue_num=issue_num,

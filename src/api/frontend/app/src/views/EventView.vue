@@ -569,6 +569,7 @@ const DEFAULTS = {
   log_title_realtime: '实时运行日志',
   log_title_inline: '事件日志',
   log_count_suffix: ' 条',
+  log_env_missing: '缺失变量',
   seq_copy_title: '复制事件序号',
   seq_copied: '已复制事件序号 #{seq}',
   seq_copy_failed: '复制失败',
@@ -2297,6 +2298,14 @@ function openTaskLogModal(taskId, title) {
         bits.push('📊 CPU ' + Number(info.cpu_percent).toFixed(1) + '%')
       if (info.memory_percent && !info.sandbox_provider)
         bits.push('💾 MEM ' + Number(info.memory_percent).toFixed(1) + '%')
+      // 派发期声明的变量缺失/不可用（仅变量名，任务详情快照携带）
+      if (info.dispatch_env_missing && info.dispatch_env_missing.length)
+        bits.push(
+          '⚠️ ' +
+            esc(t('log_env_missing')) +
+            ': ' +
+            esc(info.dispatch_env_missing.join(', '))
+        )
       taskLog.infoHtml = bits
         .map(function (b) {
           return '<span>' + b + '</span>'

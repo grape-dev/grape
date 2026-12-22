@@ -491,6 +491,13 @@
               >
                 {{ t('action.rename') }}
               </button>
+              <button
+                v-if="d.credential_id && isOwner(d)"
+                class="bt bt-o rtv-wbtn"
+                @click="setWorkerMaxConcurrent(d)"
+              >
+                {{ t('credential.max_concurrent') }}
+              </button>
             </div>
             <div class="rtv-wcard-meta">
               <div class="rtv-wcard-cols">
@@ -503,6 +510,10 @@
                     :style="{ color: d.credential_status === 'revoked' ? 'var(--r)' : 'var(--g)' }"
                     >{{ d.credential_status || '' }}</b
                   >
+                </div>
+                <div v-if="d.credential_id" class="rtv-kv">
+                  <span class="rtv-k">{{ t('credential.max_concurrent') }}</span>
+                  <span :title="t('credential.max_concurrent_desc')">{{ workerMaxLabel(d) }}</span>
                 </div>
                 <div v-if="(d.scope || 'global') === 'repo'" class="rtv-kv rtv-kv-repos">
                   <span class="rtv-k">{{ t('label.repo_keys') }}</span>
@@ -1164,6 +1175,16 @@
                       v-model="credForm.name"
                       class="rtv-cred-input"
                       :placeholder="t('label.cred_name_placeholder')"
+                    />
+                  </div>
+                  <div class="rtv-cred-fld">
+                    <label>{{ t('credential.max_concurrent') }}</label>
+                    <input
+                      v-model.number="credForm.maxConcurrent"
+                      type="number"
+                      min="0"
+                      class="rtv-cred-input"
+                      :placeholder="t('credential.max_concurrent_desc')"
                     />
                   </div>
                   <div class="rtv-cred-fld">
@@ -2110,7 +2131,7 @@ function doDevboxAutoCreate() {
       dbxBusy.value = false
     })
 }
-const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '' })
+const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
 const credResult = ref(null)
 // AI Devspace
 const devspaces = ref([])
@@ -3409,6 +3430,35 @@ function renameCredential(cid) {
     },
   })
 }
+// Issue #6734：卡片展示凭据当前总并发上限；0 = 不限额。
+function workerMaxLabel(d) {
+  const n = d && d.max_concurrent != null ? Number(d.max_concurrent) : 0
+  return n > 0 ? String(n) : '∞'
+}
+// Issue #6734：设置 worker（凭据）维度总并发上限（0=不限额），独立于改名。
+function setWorkerMaxConcurrent(d) {
+  const cur = d && d.max_concurrent != null ? d.max_concurrent : 0
+  app().showPrompt({
+    title: t('credential.max_concurrent_prompt'),
+    value: String(cur),
+    onConfirm: function (nn) {
+      const val = parseInt(nn, 10)
+      if (isNaN(val) || val < 0) {
+        app().showToast(t('credential.toast_max_invalid'))
+        return
+      }
+      API()
+        .put('/settings/runtime-credentials/' + d.credential_id + '/max-concurrent', {
+          max_concurrent: val,
+        })
+        .then(() => {
+          app().showToast(t('credential.toast_max_saved'))
+          refreshRuntimes()
+        })
+        .catch((e) => app().showToast(t('credential.toast_max_failed', { msg: e.message })))
+    },
+  })
+}
 function revokeCredential(cid) {
   app().showConfirm(
     t('credential.revoke_confirm'),
@@ -3663,6 +3713,7 @@ function openAddDevicePanel() {
   credForm.name = ''
   credForm.scope = 'user'
   credForm.repoKey = (currentRepo() || {}).fullName || ''
+  credForm.maxConcurrent = 0
   sbCredResult.value = null
   sbCredForm.name = ''
   sbCredForm.scope = 'user'
@@ -3697,6 +3748,7 @@ function doCreateCredential() {
       scope: scope,
       repo_key: scope === 'repo' ? repoKey : userRepoKey,
       repo_keys: repoKeys,
+      max_concurrent: parseInt(credForm.maxConcurrent, 10) || 0,
     })
     .then((d) => {
       const token = d.token || ''

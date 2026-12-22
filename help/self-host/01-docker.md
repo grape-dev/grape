@@ -44,9 +44,12 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 其余项默认即可：`DEVOPS_DB_BACKEND=sqlite`（不需要 MySQL）、`OBS_ENABLED=false`。
 如果对外用 HTTPS，把 `COOKIE_SECURE=true`。
 
-`GRAPE_SCHEMA_MODE`（分 Schema 模式）**不要设**——留空时按后端自动取值：SQLite 关闭（裸表名），
-MySQL 开启（schema 限定）。SQLite 单机开前缀模式不会带来隔离收益，反而会让建索引 DDL 指向裸表、
-空库首启失败；只有已迁移成 `mgmt_/rt_/ins_` 前缀表的存量 SQLite 库才需要显式设 `GRAPE_SCHEMA_MODE=1`。
+`GRAPE_SCHEMA_MODE`（分 Schema 模式）**不要设**——留空时按后端与拓扑自动取值：SQLite 关闭（裸表名）；
+MySQL 统一 Schema 拓扑（主连接库名是 `grape_mgmt`/`grape_runtime`/`grape_insight` 三个之一）开启（schema 限定），
+领域分库拓扑（一进程一库一实例，库名形如 `<env>_mgmt` / `*_db`）关闭。SQLite 单机开前缀模式不会带来隔离收益，
+反而会让建索引 DDL 指向裸表、空库首启失败；只有已迁移成 `mgmt_/rt_/ins_` 前缀表的存量 SQLite 库才需要显式设
+`GRAPE_SCHEMA_MODE=1`。统一 Schema 拓扑但库名不是上述三名时，用 `GRAPE_DB_TOPOLOGY=unified` 显式声明；
+领域分库可用 `GRAPE_DB_TOPOLOGY=split` 固定关闭。显式 `GRAPE_SCHEMA_MODE` 始终最优先。
 
 ## 2.3 启动
 

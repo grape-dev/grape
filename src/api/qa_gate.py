@@ -20,12 +20,15 @@ import threading
 from collections import OrderedDict
 
 from src.kernel.config import log
+from src.kernel.prompt_untrusted import is_policy_blocked
 from src.kernel.issue_ident import (
     native_issue_number, is_actionable_issue_number,
 )  # Issue #3055
 from src.api.pipeline_constants import (
+    QA_POLICY_BLOCKED_REASON,
     QA_VERDICT_INFRA_ERROR,  # Issue #6133 单源
     QA_VERDICT_PASS_WITH_MUSTFIX,  # Issue #6939 单源
+    QA_VERDICT_POLICY_BLOCKED,
 )
 
 # 打回/驳回/整改族的唯一来源：零值否定、闭环豁免、项数对账与失败词表都由此派生。
@@ -2426,8 +2429,8 @@ def detect_qa_infra_termination(status: str, text: str = "",
     SIGHUP/SIGKILL/SIGTERM、或负数 exit_code）时置 ``infra=True``；工作区/仓库
     状态类失败不在此列（Issue #5380/#6045 口径）。
     """
-    out = {"infra": False, "cause": "", "signal": "", "duration": None,
-           "reason_code": ""}
+    out = {"infra": False, "policy_blocked": False, "cause": "", "signal": "",
+           "duration": None, "reason_code": ""}
     _st = (status or "").strip().lower()
     if _st not in ("failed", "failure", "error"):
         return out
@@ -2440,6 +2443,15 @@ def detect_qa_infra_termination(status: str, text: str = "",
     for _k in ("cause", "signal", "exit_code", "duration", "message", "error_type"):
         if info.get(_k) is None and _struct.get(_k) is not None:
             info[_k] = _struct.get(_k)
+    # Deterministic policy rejection is not an infra/signal termination.  It can
+    # arrive with a legacy negative exit_code, so check the explicit marker
+    # before cause/signal/exit-code classification.
+    if is_policy_blocked(
+            text, info.get("error_code"), info.get("message"),
+            info.get("error_type"), _struct.get("error_code"),
+            _struct.get("message"), _struct.get("error_type")):
+        out["policy_blocked"] = True
+        return out
     # 工作区/仓库归档属前置或外部状态故障，不按设备驱逐归一（#5380/#6045）。
     if (str(info.get("error_type") or "") == "WorkspaceSetupError"
             or str(info.get("phase") or "") == "workspace"
@@ -2527,6 +2539,10 @@ def evaluate_qa_conclusion(status: str, text: str,
         _infra = detect_qa_infra_termination(
             status, text, structured=structured, failure_info=failure_info,
             exit_code=exit_code, duration=duration)
+        if _infra.get("policy_blocked"):
+            return {"verdict": QA_VERDICT_POLICY_BLOCKED, "infra": None,
+                    "source": "policy", "hit_terms": [],
+                    "mustfix_unresolved": 0, "mustfix_summary": ""}
         if _infra.get("infra") and not _qa_has_review_finding(structured, text):
             return {"verdict": QA_VERDICT_INFRA_ERROR, "infra": _infra,
                     "source": "infra", "hit_terms": [],
@@ -2602,8 +2618,9 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
     拦截关闭）。``hit_terms`` 为结论文本命中的失败词，供合入门禁 409 回执定位。
     """
     _result = {"blocked": False, "qa_present": False, "event_seq": 0,
-               "status": "", "conclusion": "", "conclusion_text": "",
-               "verdict": "", "verdict_source": "", "reason": "", "reason_code": "",
+               "policy_blocked": False, "status": "", "conclusion": "",
+               "conclusion_text": "", "verdict": "", "verdict_source": "",
+               "reason": "", "reason_code": "",
                "infra_cause": "", "duration": None, "terminal": False,
                "skip_reason": "", "reviewed_head": "", "pr_number": 0,
                "hit_terms": [], "mustfix_unresolved": 0, "mustfix_summary": ""}
@@ -2656,7 +2673,13 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
                      f"{repo_key}/#{issue_number} seq={_result['event_seq']} "
                      f"reason_code={_result['reason_code'] or '-'}")
         _result["verdict"] = _verdict
-        if _verdict == "fail":
+        if _verdict == QA_VERDICT_POLICY_BLOCKED:
+            _result["policy_blocked"] = True
+            _result["reason_code"] = QA_POLICY_BLOCKED_REASON
+            _result["reason"] = "platform policy blocked (not a QA review finding)"
+            log.info(f"qa gate: policy_blocked (not QA fail) "
+                     f"{repo_key}/#{issue_number} seq={_result['event_seq']}")
+        elif _verdict == "fail":
             _reason = _verdict_consistent_reason(_verdict, _conclusion_text)
             _result["blocked"] = True
             _result["reason"] = _reason or f"qa {_result['status']}"
@@ -2690,10 +2713,15 @@ def gate_or_annotate(repo_key: str, issue_number, pr_number: int = 0,
     _info = qa_gate_check(repo_key, issue_number)
     _annotate_info = None
     if node_failure:
-        if str(_info.get("conclusion") or "") == QA_VERDICT_INFRA_ERROR:
-            # Issue #6133：节点失败若属 infra 中断（SIGHUP/sandbox_evict），
-            # 不是审查不通过，不落「QA 未通过」标注、不触发整改语义。
-            log.info(f"qa gate: node failure is infra_error (retryable), "
+        if str(_info.get("conclusion") or "") in (
+                QA_VERDICT_INFRA_ERROR, QA_VERDICT_POLICY_BLOCKED):
+            # Issue #6133 / security policy P2: infra interruption and platform
+            # policy blocks are not review findings — skip fail annotation and
+            # coding-remediation semantics.
+            _why = ("infra_error (retryable)"
+                    if str(_info.get("conclusion") or "") == QA_VERDICT_INFRA_ERROR
+                    else "policy_blocked (not a review finding)")
+            log.info(f"qa gate: node failure is {_why}, "
                      f"skip fail annotation {repo_key}/#{issue_number} "
                      f"reason_code={_info.get('reason_code') or '-'}")
             return _info
@@ -2719,23 +2747,37 @@ def gate_or_annotate(repo_key: str, issue_number, pr_number: int = 0,
     return _info
 
 
-def collect_qa_failures(repo_key: str, issue_numbers) -> list[dict]:
-    """批量校验多个关联 Issue，返回全部 qa fail 项（``[{issue, info}]``）。
+def collect_qa_gate_blockers(repo_key: str, issue_numbers) -> dict:
+    """一次遍历收集合入门禁需要的结果：qa fail 与 policy_blocked 分开返回。
 
-    PR 建单/合入都是“多 Issue 一并判定”，此处统一收集逻辑，调用方不再各自
-    手写 check→收集循环（Issue #1739 审查：门禁样板重复）。
+    同一个 Issue 只调用一次 ``qa_gate_check``（避免 fail / policy_block 两条
+    收集路径重复查询）；策略拦截是确定性平台终态，不是 QA 审查不通过，调用方
+    不得写 QA fail 标注或派发 coding 整改，但合入门禁必须阻断以免无 QA 结论合入。
     """
     _failures: list[dict] = []
+    _blocks: list[dict] = []
     for _num in issue_numbers or []:
         try:
             _info = qa_gate_check(repo_key, _num)
         except Exception as _e:
-            log.warning(f"qa gate: collect check failed (fail-open) "
+            log.warning(f"qa gate: collect gate check failed (fail-open) "
                         f"{repo_key}/#{_num}: {_e}")
             continue
         if _info.get("blocked"):
             _failures.append({"issue": _num, "info": _info})
-    return _failures
+        if _info.get("policy_blocked"):
+            _blocks.append({"issue": _num, "info": _info})
+    return {"failures": _failures, "policy_blocks": _blocks}
+
+
+def collect_qa_failures(repo_key: str, issue_numbers) -> list[dict]:
+    """批量校验多个关联 Issue，返回全部 qa fail 项（``[{issue, info}]``）。"""
+    return collect_qa_gate_blockers(repo_key, issue_numbers)["failures"]
+
+
+def collect_qa_policy_blocks(repo_key: str, issue_numbers) -> list[dict]:
+    """兼容入口：返回最新 QA 为 policy_blocked 的 Issue 项。"""
+    return collect_qa_gate_blockers(repo_key, issue_numbers)["policy_blocks"]
 
 
 def annotate_qa_failures(repo_key: str, failures, pr_number: int = 0) -> None:
