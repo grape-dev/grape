@@ -20,7 +20,7 @@ import json
 
 from src.kernel.config import log
 
-VERSION = "202612220001"
+VERSION = "202612220002"
 NAME = "issue7715-events-pr-number-ledger"
 TABLE = "events"
 COLUMN = "pr_number"

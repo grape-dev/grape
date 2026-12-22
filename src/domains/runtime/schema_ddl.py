@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS events (
     cascade_prev_event_status TEXT DEFAULT '',
     failure_info TEXT DEFAULT '',
     -- Issue #7715：PR 账本结构化影子列（应用写入时由 payload 提取；存量回填见
-    -- migration 202612220001），配套 (repo_key, pr_number, seq) 索引。
+    -- migration 202612220002），配套 (repo_key, pr_number, seq) 索引。
     pr_number VARCHAR(32) DEFAULT ''
 )
 """

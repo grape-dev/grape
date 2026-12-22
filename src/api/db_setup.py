@@ -4099,10 +4099,10 @@ def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
 
 
 register_migration(
-    # 202612210001~202612210003 已被 node-metrics / 组织模板节点等迁移占用（rebase 到
-    # dev-liufei 后同号不同名，执行器按 version 判定会把本迁移当「已执行」永久跳过），
-    # 顺延到空闲号 202612210004。
-    version="202612210004",
+    # 202612210001~202612210004 已被 node-metrics / 组织模板节点 / session-tmpdir 指标列等
+    # 迁移占用（同号不同名时执行器按 version 判定会把本迁移当「已执行」永久跳过），
+    # 顺延到空闲号 202612210006。
+    version="202612210006",
     name="backfill_events_terminal_completed_at_2233",
     kind="safe",
     fn=_fn_backfill_events_terminal_completed_at_2233,
@@ -15619,7 +15619,7 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
-# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210001）=====
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210005）=====
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
 # 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
@@ -15632,14 +15632,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210003",
+            "migration": "202612210005",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210003",
+    version="202612210005",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -15730,7 +15730,7 @@ register_migration(
     post_check=_post_review_pass_record,
 )
 
-# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220001）=====
+# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220002）=====
 # QA/PR 账本查询从 payload LIKE 全串扫迁到 (repo_key, pr_number, seq) 索引；
 # 新装库由 runtime/schema_ddl 带列，存量库由本迁移补列/回填/建索引（含回滚函数）。
 from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E402

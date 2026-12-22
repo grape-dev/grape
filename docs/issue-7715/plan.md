@@ -26,7 +26,7 @@
 - 索引 `idx_events_repo_pr_seq(repo_key, pr_number, seq)`。
 - QA/coding PR 查询优先 `pr_number=?`，并用 `UNION ALL` 保留 `pr_number='' AND payload LIKE ?`
   回退分支；列缺失时退化为纯 LIKE；Python 侧保持精确复核与 LIMIT 兜底。
-- 迁移：`src/domains/runtime/migrations/events_pr_number_column.py`（版本 202612220001，
+- 迁移：`src/domains/runtime/migrations/events_pr_number_column.py`（版本 202612220002，
   幂等补列/建索引/回填，`rollback_events_pr_number` 删索引与列）；
   独立脚本 `scripts/migrations/012_events_pr_number_ledger.py` 支持 dry-run/apply/rollback。
   迁移函数与独立脚本均不获取进程级 `db_lock`（MySQL 独立脚本用命名锁串行化）。
