@@ -17,6 +17,7 @@ router = APIRouter(prefix="/api/grape-context", tags=["grape-context"])
 class TargetBody(BaseModel):
     enabled: bool = True
     sources: list[dict] = []
+    base_branch: str = ""
 
 
 class RefreshBody(BaseModel):
@@ -179,12 +180,14 @@ def put_target(target_key: str, body: TargetBody, request: Request,
     normalized = _require_target_access(user, target_key, body.sources)
     detail = {
         "enabled": bool(body.enabled),
+        "base_branch": sanitize_error(body.base_branch, 255),
         "source_count": len(body.sources),
         "short_names": [sanitize_error(str(s.get("short_name") or ""), 64)
                         for s in body.sources[:50] if isinstance(s, dict)],
     }
     try:
-        result = get_service().update_target(normalized, body.enabled, body.sources)
+        result = get_service().update_target(
+            normalized, body.enabled, body.sources, body.base_branch)
     except Exception as exc:
         err = _err(exc)
         _audit(request, user, "grape_context_target_update",

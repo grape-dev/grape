@@ -9,6 +9,7 @@ from src.domains.grape_context.domain.models import (
     SCHEMA_VERSION,
     FileSet,
     Manifest,
+    ManifestEntry,
     PublishedState,
     SourceBinding,
 )
@@ -99,8 +100,8 @@ def verify_published(published: PublishedState) -> bool:
     return True
 
 
-def apply_batch(manifest: Manifest, entries: dict[str, "ManifestEntry"]) -> Manifest:
-    from src.domains.grape_context.domain.models import Manifest as _Manifest, ManifestEntry
+def apply_batch(manifest: Manifest, entries: dict[str, ManifestEntry]) -> Manifest:
+    from src.domains.grape_context.domain.models import Manifest as _Manifest
 
     result = _Manifest.from_dict(manifest.to_dict())
     for unit_key, entry in (entries or {}).items():

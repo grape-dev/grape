@@ -81,8 +81,8 @@ Its responsibilities are:
 
 The current `KnowledgeStorePort` implementation is `GitStoreAdapter`:
 
-- `load_manifest` reads `manifest.json` from the branch baseline; `load_published` returns `Manifest + FileSet`.
-- `publish(target, change)` validates `change.base_manifest_hash`, builds the baseline tree from the default branch plus the rolling branch when an open pull request exists, maps logical `FileSet` paths under `grape-context/` (for example `issue/<unit_key>/issue.md` → `grape-context/issue/<unit_key>/issue.md`), creates one commit, pushes with lease semantics, creates or reuses the rolling pull request, merges it, and confirms the default-branch manifest.
+- `load_manifest` reads `manifest.json` from the configured base branch (`base_branch`, falling back to the platform default branch); `load_published` returns `Manifest + FileSet`.
+- `publish(target, change)` validates `change.base_manifest_hash`, verifies the base branch exists, builds the baseline tree from the base branch plus the rolling branch (`grape-context/<base>`) when an open pull request matches both head and base, maps logical `FileSet` paths under `grape-context/` (for example `issue/<unit_key>/issue.md` → `grape-context/issue/<unit_key>/issue.md`), creates one commit, pushes with lease semantics, creates or reuses the rolling pull request against the base branch, merges it, and confirms the base-branch manifest.
 - `Manifest` is the logical domain object; `manifest.json` is the current Git adapter serialization. A different storage adapter persists the same logical state through the same port.
 
 Publishing conflict, lost lock, push rejection, or merge failure aborts the batch or triggers publish backoff; queue rows remain ready with their generated payload/files for a retry.

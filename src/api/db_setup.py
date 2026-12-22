@@ -15672,3 +15672,17 @@ _NEW_TABLES.extend([
     ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
     ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
 ])
+
+# ===== grape-context target base_branch column (Issue #7716) =====
+from src.domains.mgmt.migrations.grape_context_target_base_branch import (  # noqa: E402
+    ensure_grape_context_target_base_branch as _fn_gc_target_base_branch,
+    verify_grape_context_target_base_branch as _post_gc_target_base_branch,
+)
+register_migration(
+    version="202612220002",
+    name="issue7716-grape-context-target-base-branch",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_gc_target_base_branch,
+    post_check=_post_gc_target_base_branch,
+)

@@ -24,11 +24,34 @@ from src.domains.grape_context.orchestration.governance import GovernanceChecker
 from src.domains.grape_context.orchestration.publisher import Publisher
 from src.domains.grape_context.orchestration.trigger_handler import TriggerHandler
 from src.domains.grape_context.scheduler.due_scan import DueScanScheduler
+from src.kernel import grape_context_metrics as metrics
 from src.kernel.config import log
 
 
 _PROVIDER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_BRANCH_MAX_LEN = 255
+_BRANCH_FORBIDDEN = set(" ~^:?*[\\\x7f")
+
+
+def normalize_base_branch(raw: str | None) -> str:
+    """Validate a configured base branch ref name; empty keeps the API default."""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    if len(value) > _BRANCH_MAX_LEN or value.startswith(("-", "/", ".")):
+        raise ValidationError(f"invalid base_branch: {raw!r}")
+    if value.endswith(("/", ".", ".lock")) or ".." in value:
+        raise ValidationError(f"invalid base_branch: {raw!r}")
+    if "//" in value or "@{" in value or value == "@":
+        raise ValidationError(f"invalid base_branch: {raw!r}")
+    for ch in value:
+        if ord(ch) < 0x20 or ch in _BRANCH_FORBIDDEN:
+            raise ValidationError(f"invalid base_branch: {raw!r}")
+    for part in value.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            raise ValidationError(f"invalid base_branch: {raw!r}")
+    return value
 
 
 def normalize_target_key(raw_key: str) -> str:
@@ -229,6 +252,7 @@ class GrapeContextService:
             "target_key": target.target_key,
             "enabled": target.enabled,
             "sources": [s.to_dict() for s in target.sources],
+            "base_branch": getattr(target, "base_branch", ""),
             "publish_state": target.publish_state,
             "publish_attempts": target.publish_attempts,
             "publish_next_retry_at": target.publish_next_retry_at,
@@ -236,8 +260,10 @@ class GrapeContextService:
         }
 
     def update_target(self, target_key: str, enabled: bool = True,
-                      sources: list[dict] | None = None):
+                      sources: list[dict] | None = None,
+                      base_branch: str = ""):
         normalized = normalize_target_key(target_key)
+        branch = normalize_base_branch(base_branch)
         bindings: list[SourceBinding] = []
         seen: set[str] = set()
         for raw in sources or []:
@@ -248,7 +274,7 @@ class GrapeContextService:
             kind = self.kinds.resolve(binding.kind)
             kind.validate_binding(binding)
             bindings.append(binding)
-        target = self.config.save_target(normalized, bool(enabled), bindings)
+        target = self.config.save_target(normalized, bool(enabled), bindings, branch)
         return self._target_dict(target)
 
     def due_scan(self, now: float | None = None) -> dict:

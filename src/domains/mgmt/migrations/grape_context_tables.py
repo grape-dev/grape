@@ -3,7 +3,7 @@ from __future__ import annotations
 
 TABLES = {
     "grape_t_grape_context_target": (
-        "id", "target_key", "enabled", "sources_json", "publish_state",
+        "id", "target_key", "enabled", "sources_json", "base_branch", "publish_state",
         "publish_attempts", "publish_next_retry_at", "last_error",
         "aggregate_state_json", "evolution_fingerprint", "created_at", "updated_at",
     ),

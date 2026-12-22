@@ -36,6 +36,7 @@ def _target(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "target_key": row.get("target_key", ""),
         "enabled": bool(int(row.get("enabled") or 0)),
         "sources_json": row.get("sources_json") or "[]",
+        "base_branch": row.get("base_branch") or "",
         "publish_state": row.get("publish_state") or "",
         "publish_attempts": int(row.get("publish_attempts") or 0),
         "publish_next_retry_at": float(row.get("publish_next_retry_at") or 0),
@@ -48,7 +49,7 @@ def _target(row: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 _TARGET_COLS = (
-    "id, target_key, enabled, sources_json, publish_state, publish_attempts, "
+    "id, target_key, enabled, sources_json, base_branch, publish_state, publish_attempts, "
     "publish_next_retry_at, last_error, aggregate_state_json, evolution_fingerprint, "
     "created_at, updated_at"
 )
@@ -81,7 +82,7 @@ def grape_context_target_list(enabled_only: bool = False) -> list[dict[str, Any]
 
 
 def grape_context_target_upsert(target_key: str, enabled: bool,
-                                sources_json: str) -> dict[str, Any]:
+                                sources_json: str, base_branch: str = "") -> dict[str, Any]:
     from src.kernel.owner_db import db_pair
 
     db, lock = db_pair("mgmt")
@@ -94,19 +95,20 @@ def grape_context_target_upsert(target_key: str, enabled: bool,
             existing = _row(c)
             if existing:
                 c.execute(
-                    "UPDATE grape_t_grape_context_target SET enabled=?, sources_json=?, updated_at=? "
-                    "WHERE target_key=?", (1 if enabled else 0, sources_json, now, target_key))
+                    "UPDATE grape_t_grape_context_target SET enabled=?, sources_json=?, "
+                    "base_branch=?, updated_at=? WHERE target_key=?",
+                    (1 if enabled else 0, sources_json, base_branch, now, target_key))
                 db.commit()
                 return grape_context_target_get(target_key) or _empty_target(target_key, now)
             try:
                 c.execute(
                     "INSERT INTO grape_t_grape_context_target "
-                    "(id, target_key, enabled, sources_json, publish_state, publish_attempts, "
-                    " publish_next_retry_at, last_error, aggregate_state_json, "
-                    "evolution_fingerprint, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (uuid7_str(), target_key, 1 if enabled else 0, sources_json, "", 0, 0.0,
-                     "", "{}", "", now, now))
+                    "(id, target_key, enabled, sources_json, base_branch, publish_state, "
+                    " publish_attempts, publish_next_retry_at, last_error, "
+                    " aggregate_state_json, evolution_fingerprint, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uuid7_str(), target_key, 1 if enabled else 0, sources_json, base_branch,
+                     "", 0, 0.0, "", "{}", "", now, now))
                 db.commit()
                 return grape_context_target_get(target_key) or _empty_target(target_key, now)
             except Exception:
@@ -119,6 +121,7 @@ def grape_context_target_upsert(target_key: str, enabled: bool,
 def _empty_target(target_key: str, now: str) -> dict[str, Any]:
     return {
         "id": "", "target_key": target_key, "enabled": False, "sources_json": "[]",
+        "base_branch": "",
         "publish_state": "", "publish_attempts": 0, "publish_next_retry_at": 0.0,
         "last_error": "", "aggregate_state_json": "{}", "evolution_fingerprint": "",
         "created_at": now, "updated_at": now,

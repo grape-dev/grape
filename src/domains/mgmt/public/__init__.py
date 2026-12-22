@@ -8649,10 +8649,10 @@ def grape_context_target_list(*args, **kwargs):
 
     return _impl(*args, **kwargs)
 
-def grape_context_target_upsert(target_key, enabled, sources_json):
+def grape_context_target_upsert(target_key, enabled, sources_json, base_branch=""):
     from src.domains.mgmt.grape_context_store import grape_context_target_upsert as _impl
 
-    return _impl(target_key, enabled, sources_json)
+    return _impl(target_key, enabled, sources_json, base_branch)
 
 def grape_context_target_publish_next_retry_at(*args, **kwargs):
     from src.domains.mgmt.grape_context_store import grape_context_target_publish_next_retry_at as _impl
