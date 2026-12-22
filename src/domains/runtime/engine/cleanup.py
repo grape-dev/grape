@@ -444,13 +444,15 @@ def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
         return c.fetchall()
 
 
-def _active_issue_sessions() -> set[tuple[str, str, str]]:
-    """有未到终态任务的 (repo_key, agent_type, issue_num) 集合（不清理）。"""
+def _active_issue_sessions_full() -> set[tuple[str, str, str, str]]:
+    """有未到终态任务的 (repo_key, agent_type, issue_num, pr_number) 集合。"""
     from src.api.session_store import split_issue_session_key
+    from src.kernel.pr_scope import normalize_pr_number
     active = set()
     for _tid, rk, ag, iid in _query_active_issue_sessions():
         _issue_id, _pr = split_issue_session_key(iid or "")
-        active.add((rk, ag, str(_issue_id).lstrip("#")))
+        active.add((rk, ag, str(_issue_id).lstrip("#"),
+                    normalize_pr_number(_pr)))
     return active
 
 
@@ -494,6 +496,10 @@ def _active_task_workdirs(exclude_task_id: str = "") -> set[str]:
             out.add(os.path.realpath(cwd))
     return out
 
+
+def _active_issue_sessions() -> set[tuple[str, str, str]]:
+    """有未到终态任务的 (repo_key, agent_type, issue_num) 集合（不清理）。"""
+    return {(rk, ag, issue) for rk, ag, issue, _pr in _active_issue_sessions_full()}
 
 def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
                                 task_id: str, pr_number="") -> set | None:

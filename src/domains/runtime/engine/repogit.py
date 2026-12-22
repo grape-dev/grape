@@ -1393,16 +1393,25 @@ def clear_workspace_children(issue_dir: str) -> bool:
 _ACTIVE_UNSET = object()
 
 
+class _ActiveWorkspaceSessions(set):
+    """活跃工位集合：3 元组保持既有接口，``pr_keys`` 承载精确到 PR 的键。"""
+
+    def __init__(self, rows=()):
+        rows = list(rows)
+        super().__init__((rk, ag, issue) for rk, ag, issue, _pr in rows)
+        self.pr_keys = set(rows)
+
+
 def _active_workspace_sessions():
-    """有 dispatched/running 任务的 (repo_key, agent_type, issue_num) 集合。
+    """有 dispatched/running 任务的活跃工位集合。
 
     Issue #5044：巡检回收闸门的第二道判据（第一道=执行态租约）。repogit 侧惰性
-    复用 cleanup._active_issue_sessions，避免模块级循环依赖。DB 不可用 → None
+    复用 cleanup 的活跃会话查询，避免模块级循环依赖。DB 不可用 → None
     （未知，调用方 fail-closed 保留工作区），不再以空集放行删除。
     """
     try:
-        from src.domains.runtime.engine.cleanup import _active_issue_sessions
-        return _active_issue_sessions()
+        from src.domains.runtime.engine.cleanup import _active_issue_sessions_full
+        return _ActiveWorkspaceSessions(_active_issue_sessions_full())
     except Exception as e:
         log.debug(f"workspace patrol active-session probe skipped: {e}")
         return None
@@ -1513,9 +1522,17 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
         if active is None:
             state["db_unknown"] = True
             state["reasons"].append("db_unknown")
-        elif (str(repo_key or ""), str(agent_type or ""),
-              str(issue_num or "").lstrip("#")) in active:
-            state["reasons"].append("active_session")
+        else:
+            key = (str(repo_key or ""), str(agent_type or ""),
+                   str(issue_num or "").lstrip("#"))
+            pr_keys = getattr(active, "pr_keys", None)
+            if pr_keys is not None:
+                from src.kernel.pr_scope import normalize_pr_number
+                hit = key + (normalize_pr_number(pr_number),) in pr_keys
+            else:
+                hit = key in active
+            if hit:
+                state["reasons"].append("active_session")
     state["in_flight"] = bool(state["reasons"])
     return state
 
@@ -1554,14 +1571,19 @@ def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False)
             if flag == "?" and not _is_ignored_dirt(path)]
 
 
-def _archive_workspace_label(issue_num, agent_type, task_id: str = "") -> str:
-    """证据存档文件名标签：优先 task_id，缺省用 issue+agent 保证跨目录唯一。
+def _archive_workspace_label(issue_num, agent_type, task_id: str = "",
+                             pr_number: str = "") -> str:
+    """证据存档文件名标签：优先 task_id，缺省用 issue+PR+agent 保证跨目录唯一。
 
     同一仓库多份超期脏工作区在同一轮巡检/清理时若都落到 `workspace-unknown*.patch`，
-    会互相覆盖、仅最后一份留存；这里以 issue/agent 兜底，杜绝同名覆盖。
+    会互相覆盖、仅最后一份留存；这里以 issue/PR/agent 兜底，杜绝同名覆盖。
     """
     tid = str(task_id or "").strip()
-    return tid or f"issue{issue_num}-{agent_type}"
+    if tid:
+        return tid
+    pr = str(pr_number or "").strip()
+    suffix = f"-pr{pr}" if pr else ""
+    return f"issue{issue_num}{suffix}-{agent_type}"
 
 
 def _record_workspace_archive_notice(repo_key: str, issue_num, agent_type: str,
@@ -12256,87 +12278,139 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 _run_git(["-C", base, "worktree", "prune"])
         if not os.path.isdir(issues_root):
             return
+        def _has_commits_since_marker(agent_dir: str, marker: dict) -> bool:
+            identity = marker.get("workspace_identity")
+            expected = ""
+            if isinstance(identity, dict):
+                expected = str(identity.get("head_sha") or "").strip()
+            if not expected:
+                expected = str(marker.get("head_sha") or "").strip()
+            if expected:
+                r = _run_git(["-C", agent_dir, "rev-parse", "HEAD"])
+                if r is None or r.returncode != 0 or not (r.stdout or "").strip():
+                    return True
+                return (r.stdout or "").strip() != expected
+            from src.domains.runtime.engine.worktree_guard import collect_reset_risk
+            _risk = collect_reset_risk(
+                agent_dir, base_branch=str(marker.get("baseline") or ""),
+                repo_key=repo_key)
+            return bool(_risk.get("scan_failed") or _risk.get("head_missing")
+                        or _risk.get("unpushed_count") != 0)
+
+        def _scan_workspace(agent_dir: str, num: str, agent: str,
+                            pr_number: str = "") -> None:
+            if not os.path.isdir(agent_dir):
+                return
+            if os.path.realpath(agent_dir) in _active_real:
+                stats["kept"] += 1
+                return
+            # Issue #5044：执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
+            # 执行期工作区绝不能因 mtime 超 TTL 被巡检删除。
+            if workspace_in_flight(agent_dir, repo_key, num, agent,
+                                   active=_inflight(), now=now,
+                                   pr_number=pr_number,
+                                   active_workdirs=_inflight_dirs()):
+                stats["kept"] += 1
+                return
+            try:
+                age = now - os.path.getmtime(agent_dir)
+            except Exception:
+                age = 0
+            if age <= ttl:
+                stats["kept"] += 1
+                return
+            marker = _read_workspace_marker(agent_dir)
+            has_git = os.path.exists(os.path.join(agent_dir, ".git"))
+            if marker:
+                _owner_issue = str(marker.get("issue_number") or "").lstrip("#")
+                if (_owner_issue != str(num)
+                        or str(marker.get("agent") or "") != agent):
+                    stats["kept"] += 1  # 归属不明：不确认属于当前工位，保留
+                    return
+                # Issue #6447：超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
+                # 交由任务正常收尾或人工显式释放，避免在途改动随目录删除丢失。
+                from src.domains.runtime.engine.worktree_guard import (
+                    reclaim_issue_workdir, workspace_reclaim_guard)
+                _token = _repo_token(repo_key)
+                _decision = workspace_reclaim_guard(
+                    agent_dir, token=_token, now=now)
+                if not _decision["allow"]:
+                    stats["kept"] += 1
+                    return
+                # 有独有提交（工位创建基线之外的新提交）→ 保留现场，避免回收丢码。
+                # 仅对 PR 工位生效：issue 级工位沿用 #6875 的「归档 bundle 后回收」
+                # 语义（两层语义各自保留，互不覆盖）。
+                if pr_number and _has_commits_since_marker(agent_dir, marker):
+                    stats["kept"] += 1
+                    return
+                # 带归属标记、超期、无活跃任务且工作区干净 → 回收。
+                # 存档标签优先 marker.task_id，缺省用 issue+PR+agent：同一轮巡检多份
+                # 超期目录不得都落到 workspace-unknown-patrol.patch 互相覆盖。
+                label = _archive_workspace_label(
+                    num, agent, marker.get("task_id"), pr_number=pr_number)
+                # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
+                # 看不到；删除前做文件系统级快照，归档不完整即拒绝删除。
+                _snap = archive_workspace_platform_assets(
+                    agent_dir, repo_key, task_id=label, suffix="-patrol")
+                if _snap is None:
+                    stats["kept"] += 1
+                    return
+                # 超期且无在飞任务时过统一保全闸：未提交与未推送改动先归档
+                # （bundle + dirty.patch + manifest），归档不完整即拒绝删除；
+                # reclaim 内部会再跑一次纯判定，状态变化时按更保守的一次保留现场。
+                _reclaim = reclaim_issue_workdir(
+                    agent_dir, reason="patrol_ttl",
+                    token=_token, skip_if_dirty=True, now=now)
+                if not _reclaim["allow"]:
+                    stats["kept"] += 1
+                    return
+                if _reclaim["bundle_path"]:
+                    log.warning(f"workspace patrol archived before reclaim "
+                                f"issue={num} agent={agent} "
+                                f"bundle={_reclaim['bundle_path']} "
+                                f"archived_at={_reclaim['archived_at'] or '-'}")
+                if base and has_git:
+                    with _repo_lock(_lock_base):
+                        _run_git(["-C", base, "worktree", "remove", "--force", agent_dir])
+                shutil.rmtree(agent_dir, ignore_errors=True)
+                _drop_fidelity_baseline(agent_dir)
+                if os.path.isdir(agent_dir):
+                    stats["kept"] += 1  # 移除失败（#1891 只读卷）→ 保留计数
+                else:
+                    stats["removed"] += 1
+                    _clear_deferred_reset_for_removed_workdir(agent_dir)
+                    _record_workspace_disposal(
+                        repo_key, num, agent, action_type="workspace_reclaim",
+                        trigger="auto", actor="system", reason="patrol_ttl",
+                        task_id=str(marker.get("task_id") or ""))
+            elif not has_git and not os.listdir(agent_dir):
+                # 跨 Issue 空目录残留（无 .git、无内容、超 TTL）→ orphan 回收
+                shutil.rmtree(agent_dir, ignore_errors=True)
+                stats["orphan"] += 1
+                if not os.path.isdir(agent_dir):
+                    _clear_deferred_reset_for_removed_workdir(agent_dir)
+            else:
+                stats["orphan"] += 1  # 无标记非空目录：计 orphan、保留（人工 worktree 防误删）
+
         for num in os.listdir(issues_root):
             issue_dir = os.path.join(issues_root, num)
             if not os.path.isdir(issue_dir):
                 continue
-            for agent in os.listdir(issue_dir):
-                if agent not in _GIT_AGENTS:
+            for agent in _GIT_AGENTS:
+                _scan_workspace(os.path.join(issue_dir, agent), num, agent)
+            for sub in os.listdir(issue_dir):
+                if not sub.startswith("pr-") or _pr_dir_key(sub[3:]) != sub:
                     continue
-                agent_dir = os.path.join(issue_dir, agent)
-                if not os.path.isdir(agent_dir):
+                pr_dir = os.path.join(issue_dir, sub)
+                if not os.path.isdir(pr_dir):
                     continue
-                if os.path.realpath(agent_dir) in _active_real:
-                    stats["kept"] += 1
-                    continue
-                # 执行态保护：租约有效、有未终态任务、或派生进程仍存活时跳过。
-                if workspace_in_flight(agent_dir, repo_key, num, agent,
-                                       active=_inflight(), now=now,
-                                       active_workdirs=_inflight_dirs()):
-                    stats["kept"] += 1
-                    continue
-                try:
-                    age = now - os.path.getmtime(agent_dir)
-                except Exception:
-                    age = 0
-                if age <= ttl:
-                    stats["kept"] += 1
-                    continue
-                marker = _read_workspace_marker(agent_dir)
-                has_git = os.path.exists(os.path.join(agent_dir, ".git"))
-                if marker:
-                    from src.domains.runtime.engine.worktree_guard import (
-                        reclaim_issue_workdir, workspace_reclaim_guard)
-                    # 先在无归档副作用的纯判定里确定是否允许回收：dirty/租约有效/
-                    # 状态不可读的目录直接保留，避免每轮先做一次全量 copytree 快照。
-                    _token = _repo_token(repo_key)
-                    _decision = workspace_reclaim_guard(
-                        agent_dir, token=_token, now=now)
-                    if not _decision["allow"]:
-                        stats["kept"] += 1
-                        continue
-                    # .skills 等物化目录被 gitignore 忽略，删除前做文件系统级快照，归档不完整则保留。
-                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
-                    _snap = archive_workspace_platform_assets(
-                        agent_dir, repo_key, task_id=label, suffix="-patrol")
-                    if _snap is None:
-                        stats["kept"] += 1
-                        continue
-                    # 超期且无在飞任务时过统一保全闸：未提交与未推送改动先归档
-                    # （bundle + dirty.patch + manifest），归档不完整即拒绝删除；
-                    # reclaim 内部会再跑一次纯判定，状态变化时按更保守的一次保留现场。
-                    _reclaim = reclaim_issue_workdir(
-                        agent_dir, reason="patrol_ttl",
-                        token=_token, skip_if_dirty=True, now=now)
-                    if not _reclaim["allow"]:
-                        stats["kept"] += 1
-                        continue
-                    if _reclaim["bundle_path"]:
-                        log.warning(f"workspace patrol archived before reclaim "
-                                    f"issue={num} agent={agent} "
-                                    f"bundle={_reclaim['bundle_path']} "
-                                    f"archived_at={_reclaim['archived_at'] or '-'}")
-                    if base and has_git:
-                        with _repo_lock(_lock_base):
-                            _run_git(["-C", base, "worktree", "remove", "--force", agent_dir])
-                    shutil.rmtree(agent_dir, ignore_errors=True)
-                    _drop_fidelity_baseline(agent_dir)
-                    if os.path.isdir(agent_dir):
-                        stats["kept"] += 1
-                    else:
-                        stats["removed"] += 1
-                        _clear_deferred_reset_for_removed_workdir(agent_dir)
-                        _record_workspace_disposal(
-                            repo_key, num, agent, action_type="workspace_reclaim",
-                            trigger="auto", actor="system", reason="patrol_ttl",
-                            task_id=str(marker.get("task_id") or ""))
-                elif not has_git and not os.listdir(agent_dir):
-                    shutil.rmtree(agent_dir, ignore_errors=True)
-                    stats["orphan"] += 1
-                    if not os.path.isdir(agent_dir):
-                        _clear_deferred_reset_for_removed_workdir(agent_dir)
-                else:
-                    stats["orphan"] += 1
+                pr_number = sub[3:]
+                for agent in _GIT_AGENTS:
+                    _scan_workspace(os.path.join(pr_dir, agent), num, agent,
+                                     pr_number=pr_number)
+                if os.path.isdir(pr_dir) and not os.listdir(pr_dir):
+                    shutil.rmtree(pr_dir, ignore_errors=True)
+        # 清理空的 issue 目录壳（worktree 回收后的空壳，避免目录树无限增长）
         try:
             for num in os.listdir(issues_root):
                 issue_dir = os.path.join(issues_root, num)
