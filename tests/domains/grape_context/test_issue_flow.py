@@ -67,8 +67,9 @@ class FakeConfig:
     def settings(self):
         return dict(self._settings)
 
-    def save_target(self, target_key, enabled, sources):
-        target = TargetConfig(target_key=target_key, enabled=enabled, sources=list(sources))
+    def save_target(self, target_key, enabled, sources, base_branch=""):
+        target = TargetConfig(target_key=target_key, enabled=enabled, sources=list(sources),
+                              base_branch=base_branch)
         self.targets[target_key] = target
         return copy.deepcopy(target)
 
