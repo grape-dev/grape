@@ -374,3 +374,61 @@ class TestAtomcodeArgsHook:
         assert d["probe"]["command"] == ["atomcode", "-p", "Reply OK"], \
             "版本相关可选开关不得固化进 probe.command"
         assert set(d["probe"].get("optional_flags", [])) == {"--no-tools", "--ephemeral"}
+
+
+class TestProbeSubprocessUtf8Decode:
+    """探活子进程输出按 UTF-8 + replace 解码。
+
+    Windows 默认 locale 是 GBK，CLI（Node/Python）输出常为 UTF-8 字节（或反之），
+    text=True 缺省按 locale 严格解码会抛 UnicodeDecodeError，探测报出空错误并丢文案。
+    """
+
+    @staticmethod
+    def _write_script(tmp_path, name, body):
+        import os
+        p = tmp_path / name
+        p.write_text("#! /usr/bin/env python3\n" + body, encoding="utf-8")
+        os.chmod(p, 0o755)
+        return str(p)
+
+    def test_non_utf8_warning_keeps_error_text(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import probe_dispatch
+        script = self._write_script(
+            tmp_path, "cursor-warn",
+            "import sys\n"
+            "sys.stdout.buffer.write("
+            "b'\\xbe\\xaf\\xb8\\xe6 Warning: Cursor not running\\n')\n",
+        )
+        r = probe_dispatch.probe_deep("cursor", cli_path=script)
+        assert r["status"] == "fail"
+        assert r["reason"] == "startup"
+        assert r["error"].startswith("unexpected output: "), r["error"]
+        assert "Warning: Cursor not running" in r["error"], r["error"]
+        assert "UnicodeDecodeError" not in r["error"]
+
+    def test_non_utf8_stderr_on_failure_keeps_error_text(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import probe_dispatch
+        script = self._write_script(
+            tmp_path, "cursor-fail",
+            "import sys\n"
+            "sys.stderr.buffer.write("
+            "b'\\xbe\\xaf\\xb8\\xe6 Error: token expired\\n')\n"
+            "sys.exit(1)\n",
+        )
+        r = probe_dispatch.probe_deep("cursor", cli_path=script)
+        assert r["status"] == "fail"
+        assert r["error"].startswith("exit=1: "), r["error"]
+        assert "Error: token expired" in r["error"], r["error"]
+        assert "UnicodeDecodeError" not in r["error"]
+
+    def test_help_probe_decodes_non_utf8_output(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import probe_dispatch
+        script = self._write_script(
+            tmp_path, "atomcode-help",
+            "import sys\n"
+            "sys.stdout.buffer.write("
+            "b'\\xbe\\xaf\\xb8\\xe6 --ephemeral --no-tools\\n')\n",
+        )
+        cmd = probe_dispatch._append_optional_flags_by_help(
+            [script, "-p", "Reply OK"], ["--ephemeral", "--no-tools"])
+        assert "--ephemeral" in cmd and "--no-tools" in cmd, cmd
