@@ -1175,7 +1175,7 @@ class ImEngine:
         self._repliers.clear()
         close_dedup = getattr(self._dedup, "close", None)
         if callable(close_dedup):
-            close_dedup()
+            await asyncio.to_thread(close_dedup)
         if get_current_engine() is self:
             set_current_engine(None)
         log.info("IM engine: stopped")

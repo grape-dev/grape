@@ -6863,13 +6863,9 @@ def inbound_message_save_and_mark(installation_id: str, message_id: str, chat_id
             "INSERT OR IGNORE INTO grape_t_channel_inbound_message "
             "(installation_id, message_id, chat_id, sender_id, text) VALUES (?,?,?,?,?)",
             (installation_id, message_id, chat_id, sender_id, (text or "")[:8000]))
-        # marked 用「存在则更新、不存在则插入」的两段式，避开 MySQL 的 ON CONFLICT 语法
-        cur = c.execute("UPDATE grape_t_channel_inbound_dedup SET state='marked' "
-                        "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
-        if int(getattr(cur, "rowcount", 0) or 0) <= 0:
-            c.execute("INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "
-                      "(installation_id, message_id, state, claim_token) "
-                      "VALUES (?,?, 'marked', '')", (installation_id, message_id))
+        # 仅推进已存在的 claim 行：不存在说明已被跨进程 release 删除，不得复活。
+        c.execute("UPDATE grape_t_channel_inbound_dedup SET state='marked' "
+                  "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
 
 
 def chat_binding_get(installation_id: str, channel_chat_id: str) -> tuple | None:

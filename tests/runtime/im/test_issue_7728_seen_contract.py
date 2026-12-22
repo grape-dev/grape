@@ -221,6 +221,9 @@ def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
     monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch", _batch)
     store = SqliteDedupStore()
     try:
+        assert store.seen(inst, _uid("warm"), channel="feishu") is False
+        assert calls == {"load": 1, "claim": 0, "batch": 0}
+        calls.update(load=0, claim=0, batch=0)
         for mid in mids:
             assert store.try_claim(inst, mid, "tok", channel="feishu") is True
             assert store.mark(inst, mid, persisted=True, channel="feishu") is True
@@ -231,8 +234,9 @@ def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
         store.close()
         _cleanup_dedup(inst, *mids)
     # 真实 DB 往返实测（按目标 installation 统计 mgmt 公共原语调用，不依赖拓扑）：
-    # 首条冷启动 1 次 load，每条消息 1 次原子 claim，persisted mark 0 次 batch flush。
-    assert calls == {"load": 1, "claim": len(mids), "batch": 0}
+    # 冷启动 1 次 load（装载分区）；之后正常路径每条消息仅 1 次原子 claim，
+    # 0 次热路径 load（分区刷新走后台线程），persisted mark 0 次 batch flush。
+    assert calls == {"load": 0, "claim": len(mids), "batch": 0}
 
 
 def test_failed_append_restart_does_not_replay(monkeypatch):
@@ -409,6 +413,29 @@ def test_seen_store_background_flush_and_cleanup_mapping(monkeypatch):
             seen_store.db.commit()
 
 
+def test_seen_store_load_merges_ids_added_during_db_failure(monkeypatch):
+    app = _uid("seen-merge")
+    mid_old, mid_local, mid_new = _uid("db-old"), _uid("local"), _uid("new")
+    seen_store._reset_for_tests(app)
+    loads = {"n": 0}
+
+    def _load(_app, channel="feishu"):
+        loads["n"] += 1
+        if loads["n"] == 1:
+            return None
+        return [mid_old]
+
+    monkeypatch.setattr(seen_store, "_load_seen_msg_ids", _load)
+    try:
+        assert seen_store.check_and_mark_seen(app, mid_local, channel="slack") is True
+        assert seen_store.check_and_mark_seen(app, mid_new, channel="slack") is True
+        ids = seen_store.load_seen_ids(app, channel="slack")
+        assert mid_old in ids and mid_local in ids and mid_new in ids
+        assert seen_store.check_and_mark_seen(app, mid_local, channel="slack") is False
+    finally:
+        seen_store._reset_for_tests(app)
+
+
 def test_outbox_run_backs_off_to_cap(monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -498,7 +525,10 @@ def test_outbox_run_keeps_wake_arriving_during_run_once():
 
 def test_cross_process_release_becomes_visible(monkeypatch):
     import src.domains.runtime.im.engine.dedup as dedup_mod
-    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 0.0)
+    from src.domains.runtime.im.adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS
+    # 生产默认刷新窗口与落库节拍一致；用例注入更短周期以验证后台刷新节拍本身。
+    assert dedup_mod._LOAD_REFRESH_SECS == SEEN_FLUSH_INTERVAL_SECS
+    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 0.05)
     inst, mid = _uid("xrelease"), _uid("m-xrelease")
     store1, store2 = SqliteDedupStore(), SqliteDedupStore()
     try:
@@ -506,6 +536,9 @@ def test_cross_process_release_becomes_visible(monkeypatch):
         assert store2.try_claim(inst, mid, "tok-2", channel="dingtalk") is False
         assert store2.seen(inst, mid, channel="dingtalk") is True
         store1.release(inst, mid, channel="dingtalk")
+        deadline = time.monotonic() + 1.0
+        while store2.seen(inst, mid, channel="dingtalk") and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert store2.seen(inst, mid, channel="dingtalk") is False
         assert store2.try_claim(inst, mid, "tok-3", channel="dingtalk") is True
     finally:
@@ -534,6 +567,11 @@ def test_released_row_not_resurrected_by_flush_or_apply_batch(monkeypatch):
         mgmt_public.inbound_dedup_claim(inst, mid, "tok-2")
         mgmt_public.inbound_dedup_release(inst, mid)
         mgmt_public.inbound_dedup_apply_batch([(inst, mid, "marked", "")])
+        assert mgmt_public.inbound_dedup_seen(inst, mid) is False
+        # 入站保存 + marked 同样只推进已存在 claim，不复活已释放行。
+        mgmt_public.inbound_dedup_claim(inst, mid, "tok-3")
+        mgmt_public.inbound_dedup_release(inst, mid)
+        mgmt_public.inbound_message_save_and_mark(inst, mid, "c1", "u1", "hi")
         assert mgmt_public.inbound_dedup_seen(inst, mid) is False
     finally:
         _cleanup_dedup(inst, mid)

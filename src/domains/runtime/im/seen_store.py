@@ -173,7 +173,18 @@ def _ensure_loaded(app_id: str, channel: str = "feishu") -> _SeenState:
     with _STATE_LOCK:
         if not st.loaded:
             # 装载按新→旧返回；反转成旧→新，使超上界时 popitem(last=False) 淘汰最旧。
-            st.ids = OrderedDict((mid, None) for mid in reversed(ids))
+            merged = OrderedDict((mid, None) for mid in reversed(ids))
+            with _PENDING_LOCK:
+                pending = list(_PENDING.get(app_id) or ())
+            # DB 读失败窗口内本地已记入/待写的 id 保留在最新端，不被 DB 快照覆盖。
+            for mid in list(st.ids) + pending:
+                if mid in merged:
+                    merged.move_to_end(mid)
+                else:
+                    merged[mid] = None
+            while len(merged) > _SEEN_MSG_MAX_LOAD:
+                merged.popitem(last=False)
+            st.ids = merged
             st.loaded = True
     return st
 

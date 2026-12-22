@@ -8,3 +8,14 @@
 | `MAX_IDLE_POLL_INTERVAL` | 5.0s | `GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL` | 空轮询占比 + 跨进程投递延迟分布 |
 | `OWNED_CACHE_TTL_SECONDS` | 5.0s | `GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS` | 租约变更频率 + 错认领影响 |
 | `EXPIRE_EVERY_ROUNDS` | 10 轮 | `GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS` | 过期行等待时间分布 |
+
+## outbox 空闲上界说明（`MAX_IDLE_POLL_INTERVAL`）
+
+在无待投递行的稳态下，每个 `OutboxConsumer` 的 DB 查询上界可推算为：
+
+- `owned_installations` 查询受 `OWNED_CACHE_TTL_SECONDS`（默认 5s）节流，≤ 0.2 次/s；
+- `claim_batch` 索引查询每轮一次，空轮询退避封顶 `MAX_IDLE_POLL_INTERVAL`（默认 5s），≤ 0.2 次/s；
+- `expire_overdue` 每 `EXPIRE_EVERY_ROUNDS`（默认 10 轮）一次，≤ 0.02 次/s。
+
+合计 ≤ ~0.42 次 DB 查询/s/consumer，其余时间阻塞在 `asyncio.wait(timeout=wait)` 定时等待，
+无忙轮询。上界由上述三个已登记节拍常量决定；CPU/DB 实测仍待补齐后固化默认值。

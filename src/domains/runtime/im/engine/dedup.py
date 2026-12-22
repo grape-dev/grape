@@ -17,7 +17,8 @@ log = logging.getLogger(__name__)
 
 _PARTITION_MAX = SEEN_MAX
 _PENDING_MAX = SEEN_MAX
-# 已装载分区刷新周期：跨进程 release/claim 变更最迟在该周期后可见。
+# 已装载分区刷新周期：后台线程按该周期重建分区，跨进程 release/claim 变更最迟
+# 在该周期后可见（最终一致，默认与落库节拍 3s 相同）；热路径 seen() 只读内存。
 _LOAD_REFRESH_SECS = SEEN_FLUSH_INTERVAL_SECS
 
 
@@ -78,17 +79,17 @@ class SqliteDedupStore:
     """Unified engine dedup store: bounded memory hot path + background batch flush.
 
     Key semantics match seen_store: (installation/app identity, message_id).
-    Installed partitions are loaded from ``grape_t_channel_inbound_dedup`` and
-    refreshed on a short interval, so cross-process claim/release changes become
-    visible. Claim is an atomic DB insert shared across processes; mark/release
-    mutate memory, queue bounded batch mutations, and serialize with flush so a
-    stale snapshot cannot resurrect a released row.
+    Installed partitions are loaded from ``grape_t_channel_inbound_dedup``;
+    the background worker rebuilds them on a short interval so cross-process
+    claim/release changes become visible, while ``seen()`` reads memory only.
+    Claim is an atomic DB insert shared across processes; mark/release mutate
+    memory, queue bounded batch mutations, and serialize with flush so a stale
+    snapshot cannot resurrect a released row.
     """
 
     def __init__(self) -> None:
         self._memory: dict[str, OrderedDict] = {}
         self._loaded: set[str] = set()
-        self._loaded_at: dict[str, float] = {}
         self._pending: dict[str, OrderedDict] = {}
         self._channels: dict[str, str] = {}
         self._state_lock = threading.RLock()
@@ -106,21 +107,22 @@ class SqliteDedupStore:
                 if channel:
                     self._channels[installation_id] = channel
                 st = self._memory.get(installation_id)
-                if st is None:
-                    st = self._memory[installation_id] = OrderedDict()
-                loaded = installation_id in self._loaded
-                fresh = loaded and (
-                    time.monotonic() - self._loaded_at.get(installation_id, 0.0)
-                    < _LOAD_REFRESH_SECS)
-                if fresh:
+                if st is not None and installation_id in self._loaded:
                     return st
             rows = self._load_rows(installation_id)
             if rows is None:
-                return st
+                with self._state_lock:
+                    return self._memory.setdefault(installation_id, OrderedDict())
+            st = self._merge_snapshot(installation_id, rows)
+            self._ensure_worker()
+            return st
+
+    def _merge_snapshot(self, installation_id: str, rows) -> OrderedDict:
+        with self._apply_lock:
             with self._state_lock:
                 with self._pending_lock:
                     pending = list((self._pending.get(installation_id) or {}).items())
-                # DB 是跨进程权威，本地未落库变更叠加其上；已释放的行不因旧内存复活。
+                # DB 是跨进程权威，本地未落库变更叠加其上；已释放的行不因旧快照复活。
                 merged: OrderedDict = OrderedDict()
                 for mid, state, token in reversed(rows):
                     merged[mid] = (state or "marked", token or "")
@@ -134,8 +136,21 @@ class SqliteDedupStore:
                     merged.popitem(last=False)
                 self._memory[installation_id] = merged
                 self._loaded.add(installation_id)
-                self._loaded_at[installation_id] = time.monotonic()
                 return merged
+
+    def refresh_loaded(self) -> int:
+        """Reload every loaded partition from DB; called by the background worker."""
+        with self._apply_lock:
+            with self._state_lock:
+                installed = list(self._loaded)
+            refreshed = 0
+            for installation_id in installed:
+                rows = self._load_rows(installation_id)
+                if rows is None:
+                    continue
+                self._merge_snapshot(installation_id, rows)
+                refreshed += 1
+            return refreshed
 
     def _load_rows(self, installation_id: str):
         with self._state_lock:
@@ -183,7 +198,7 @@ class SqliteDedupStore:
             seen_metrics.flush_inc("dropped", dropped)
             log.warning("im dedup pending overflow, dropped=%d inst=%s",
                         dropped, installation_id)
-        self._ensure_flusher()
+        self._ensure_worker()
 
     def _discard_pending(self, installation_id: str, message_id: str) -> None:
         with self._state_lock:
@@ -194,7 +209,7 @@ class SqliteDedupStore:
                     if not queue:
                         self._pending.pop(installation_id, None)
 
-    def _ensure_flusher(self) -> None:
+    def _ensure_worker(self) -> None:
         t = self._thread
         if t is not None and t.is_alive():
             return
@@ -204,15 +219,32 @@ class SqliteDedupStore:
                 return
             self._stop.clear()
             self._thread = threading.Thread(
-                target=self._flush_loop, name="im-dedup-flush", daemon=True)
+                target=self._worker_loop, name="im-dedup-worker", daemon=True)
             self._thread.start()
 
-    def _flush_loop(self) -> None:
-        while not self._stop.wait(SEEN_FLUSH_INTERVAL_SECS):
-            try:
-                self.flush()
-            except Exception as exc:  # noqa: BLE001 - 后台线程不得退出
-                log.warning("im dedup flush loop failed: %r", exc)
+    def _worker_loop(self) -> None:
+        last_refresh = last_flush = time.monotonic()
+        while True:
+            now = time.monotonic()
+            flush_at = last_flush + SEEN_FLUSH_INTERVAL_SECS
+            refresh_at = (last_refresh + _LOAD_REFRESH_SECS
+                          if _LOAD_REFRESH_SECS > 0 else float("inf"))
+            wait = max(0.0, min(flush_at, refresh_at) - now)
+            if self._stop.wait(wait):
+                return
+            now = time.monotonic()
+            if _LOAD_REFRESH_SECS > 0 and now - last_refresh >= _LOAD_REFRESH_SECS:
+                last_refresh = time.monotonic()
+                try:
+                    self.refresh_loaded()
+                except Exception as exc:  # noqa: BLE001 - 后台线程不得退出
+                    log.warning("im dedup refresh loop failed: %r", exc)
+            if now - last_flush >= SEEN_FLUSH_INTERVAL_SECS:
+                last_flush = time.monotonic()
+                try:
+                    self.flush()
+                except Exception as exc:  # noqa: BLE001 - 后台线程不得退出
+                    log.warning("im dedup flush loop failed: %r", exc)
 
     def flush(self) -> int:
         """Persist all queued mutations in one transaction; requeue on failure."""
@@ -268,11 +300,19 @@ class SqliteDedupStore:
             log.warning("im dedup requeue dropped=%d", dropped)
 
     def close(self) -> None:
-        """Stop the background flusher and flush remaining mutations."""
+        """Stop the background worker and flush remaining mutations within a bound."""
         self._stop.set()
         t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.0)
+        flusher = threading.Thread(
+            target=self._flush_for_close, name="im-dedup-close-flush", daemon=True)
+        flusher.start()
+        flusher.join(timeout=1.0)
+        if flusher.is_alive():
+            log.warning("im dedup close flush timed out; unflushed mutations dropped")
+
+    def _flush_for_close(self) -> None:
         try:
             self.flush()
         except Exception as exc:  # noqa: BLE001
@@ -282,11 +322,17 @@ class SqliteDedupStore:
 
     def seen(self, installation_id: str, message_id: str,
              *, channel: str = "") -> bool:
-        with self._apply_lock:
-            st = self._ensure_loaded(installation_id, channel)
-            with self._state_lock:
-                st = self._memory.get(installation_id, st)
-                return message_id in st
+        with self._state_lock:
+            if channel:
+                self._channels[installation_id] = channel
+            if installation_id in self._loaded:
+                st = self._memory.get(installation_id)
+                if st is not None:
+                    return message_id in st
+        st = self._ensure_loaded(installation_id, channel)
+        with self._state_lock:
+            st = self._memory.get(installation_id, st)
+            return message_id in st
 
     def try_claim(self, installation_id: str, message_id: str, token: str,
                   *, channel: str = "") -> bool:

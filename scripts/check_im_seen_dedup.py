@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """IM 渠道私有 seen 集合复制门禁（Issue #7728，棘轮）。
 
-六渠道 `channel.py` 的入站去重统一走 `adapters/common/seen.py`：
+所有渠道 `channel.py`（扫描 adapters 目录，不绑定渠道名单）的入站去重统一走
+`adapters/common/seen.py`：
   - 禁止再定义 `_trim_seen` / `_mark_seen`（存量已清零，任何新增即失败）；
-  - 禁止在 channel.py 再手写 `in seen` 会员判断；
+  - 禁止在 channel.py 再手写 `in seen` / `not in seen` 会员判断；
+  - 禁止在 channel.py 对 `seen` / `_seen` 直接调用 `.get` / `.pop` / `.setdefault`；
   - 各 channel.py 里 `seen` / `_seen` 字典占位数量按棘轮登记（存量在
     `configs/im_seen_dedup_baseline.json`），只允许减少，新增私有 seen 集合即失败。
 
@@ -23,8 +25,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ADAPTERS = ROOT / "src" / "domains" / "runtime" / "im" / "adapters"
 BASELINE = ROOT / "configs" / "im_seen_dedup_baseline.json"
-CHANNELS = ("feishu", "dingtalk", "slack", "telegram", "wechat", "wecom")
 FORBIDDEN_FUNCS = {"_trim_seen", "_mark_seen"}
+FORBIDDEN_METHODS = {"get", "pop", "setdefault"}
 
 
 def _is_seen_target(node: ast.AST) -> bool:
@@ -41,11 +43,8 @@ def _is_seen_expr(node: ast.AST) -> bool:
 
 def scan() -> Counter:
     counts: Counter = Counter()
-    for name in CHANNELS:
-        path = ADAPTERS / name / "channel.py"
+    for path in sorted(ADAPTERS.glob("*/channel.py")):
         rel = str(path.relative_to(ROOT))
-        if not path.exists():
-            continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -60,6 +59,12 @@ def scan() -> Counter:
                     operands = [node.left] + list(node.comparators)
                     if any(_is_seen_expr(x) for x in operands):
                         counts[f"{rel}::private_seen_membership"] += 1
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Attribute)
+                        and func.attr in FORBIDDEN_METHODS
+                        and _is_seen_expr(func.value)):
+                    counts[f"{rel}::private_seen_container_op"] += 1
     return counts
 
 
