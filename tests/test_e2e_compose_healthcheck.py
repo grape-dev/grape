@@ -48,7 +48,14 @@ def test_scheduler_health_reflects_scan_freshness():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        # Neither the sentinel (no completed scan) nor an expired timestamp may read as fresh.
         assert _get(port, "/health") == 503
+        sl._last_scan_at = time.monotonic() - (sl._stale_seconds + 5)
+        assert _get(port, "/health") == 503
+        # A due_scan() may legitimately outlast _stale_seconds; the running scan stays healthy.
+        sl._scan_in_progress = True
+        assert _get(port, "/health") == 200
+        sl._scan_in_progress = False
         sl._last_scan_at = time.monotonic()
         assert _get(port, "/health") == 200
         assert _get(port, "/other") == 404
