@@ -15842,6 +15842,43 @@ register_migration(
     post_check=_post_review_pass_record,
 )
 
+# ===== Issue #7179：A2A 事件派发幂等台账（202612210005）=====
+# 同一 (repo, pr, head_sha) 的 a2a 复审被并发派发到多个副本时，派发层以该
+# 台账折叠为一次执行；无 head 锚点的事件回落事件 seq 键。新表只登记式迁移
+# 对存量库生效。取号：本树既有最大号 202612210004 已被占用（202612170005/6
+# 为 llm-broker 迁移占用），本表与单槽台账顺延取 202612210005，单槽台账后改号 202612220002（原 202612210006 与 !4447 撞号），
+# 避免同号异名被版本表判已执行而永久跳过。
+from src.domains.runtime.migrations.a2a_event_dispatch_dedupe import (  # noqa: E402
+    ensure_a2a_event_dispatch_dedupe_table as _fn_a2a_event_dispatch_dedupe,
+    verify_a2a_event_dispatch_dedupe_table as _post_a2a_event_dispatch_dedupe,
+)
+register_migration(
+    version="202612210005",
+    name="issue7179-a2a-event-dispatch-dedupe-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_a2a_event_dispatch_dedupe,
+    post_check=_post_a2a_event_dispatch_dedupe,
+)
+
+# ===== Issue #7179：报告发布单槽台账（202612220002）=====
+# 同一幂等键的报告按 marker 归到单槽，并发发布只落地一条评论。
+# 迁移号改自 202612210006：与 MR !4447（dev 侧另一迁移）撞号，改取本日
+# 未占用顺延号 202612220002（本 MR 已用 202612210005 / 202612220001，
+# dev 侧既有最大号 202612210004，均不撞）。
+from src.domains.runtime.migrations.report_slot import (  # noqa: E402
+    ensure_report_slot_table as _fn_report_slot,
+    verify_report_slot_table as _post_report_slot,
+)
+register_migration(
+    version="202612220002",
+    name="issue7179-report-slot-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_report_slot,
+    post_check=_post_report_slot,
+)
+
 # ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220001）=====
 # QA/PR 账本查询从 payload LIKE 全串扫迁到 (repo_key, pr_number, seq) 索引；
 # 新装库由 runtime/schema_ddl 带列，存量库由本迁移补列/回填/建索引（含回滚函数）。

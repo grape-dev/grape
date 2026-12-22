@@ -642,26 +642,37 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
         pass
     try:
         from src.domains.runtime.engine.service import _create_auto_advance_a2a
+        # Issue #7178：同轮判定 + 落库 + 取代旧事件由 _create_auto_advance_a2a 在
+        # 同一把 db_lock 内原子完成（与并发 handoff 不会双落）。回执里的
+        # superseded_old 取锁内实际取代成功列表（round_report），不在锁外预读。
+        _round_report = {}
         seq = _create_auto_advance_a2a(
             dispatch_task, hop, scene_id, transition,
-            payload_extra={"lightweight_handoff": True, "handoff_source": source})
+            payload_extra={"lightweight_handoff": True, "handoff_source": source},
+            dedup_round=True, round_report=_round_report)
+        _supersede_seqs = [int(s) for s in (_round_report.get("superseded_seqs") or [])]
     except Exception as e:  # noqa: BLE001 - 交棒失败只回传，不改自报结果
         log.warning(f"next_hop: dispatch failed issue={issue_id} hop={hop}: {e}")
         return {"ok": False, "seq": 0, "next_hop": hop, "reason": f"dispatch_error:{type(e).__name__}"}
     if seq is None:
         seq = 0
     if seq < 0:
-        # append_event 撞幂等键 → 已有同一 task+hop 的 a2a_event，轻量交棒幂等命中，
-        # 不重复落事件/产物（这才是「产物不重复」的保证）。
-        log.info(f"next_hop: idempotent hit issue={issue_id} hop={hop} "
-                 f"existing_seq={abs(int(seq))}")
-        return {"ok": True, "seq": abs(int(seq)), "next_hop": hop, "reason": "",
-                "deduplicated": True}
+        # append_event 撞幂等键 / 同轮命中 → 复用既有 a2a_event，轻量交棒幂等命中，
+        # 不重复落事件/产物。其余在途旧事件已由 _create_auto_advance_a2a 在锁内取代
+        # （Issue #7178），回执披露锁内实际取代成功的旧 seq。
+        _reused_seq = abs(int(seq))
+        log.info(f"next_hop: reused issue={issue_id} hop={hop} "
+                 f"existing_seq={_reused_seq}")
+        return {"ok": True, "seq": _reused_seq, "next_hop": hop, "reason": "",
+                "deduplicated": True, "reused": True,
+                "superseded_old": _supersede_seqs}
     if not seq:
-        return {"ok": False, "seq": 0, "next_hop": hop, "reason": "dispatch_failed"}
+        return {"ok": False, "seq": 0, "next_hop": hop, "reason": "dispatch_failed",
+                "superseded_old": _supersede_seqs}
     log.info(f"next_hop: lightweight handoff issue={issue_id} {task.get('agent_type')}"
              f"→{hop} seq={seq} source={source}")
-    return {"ok": True, "seq": int(seq), "next_hop": hop, "reason": ""}
+    return {"ok": True, "seq": int(seq), "next_hop": hop, "reason": "",
+            "reused": False, "superseded_old": _supersede_seqs}
 
 
 def _handoff_alert(task: dict) -> dict | None:

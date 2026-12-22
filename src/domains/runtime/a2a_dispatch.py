@@ -2086,6 +2086,11 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
         _event_scene = ""
         # Issue #1962：手动补发的源事件自排除（0 = 不过滤），预检与原子复查共用。
         _exclude_seq = 0
+        try:
+            _exclude_seq = int(payload.get("exclude_event_seq") or 0)
+        except (TypeError, ValueError):
+            _exclude_seq = 0
+        _round_dedup_active = False
         _issue_sync_claimed = False
 
         # Issue #2075：折叠承载 PR 已合入的 Issue 统一短路，优先于其它门禁且不受
@@ -2140,6 +2145,21 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 find_active_duplicate, resolve_scene)
             _guard_scene, _guard_nodes = resolve_scene(repo_key, issue_number)
             _event_scene = _guard_scene
+            # Issue #7178：带源段 seq 的派发把同轮复用/新轮取代放在活跃与时间窗预检
+            # 之前（由 append_guarded_a2a_event 在原子段内裁决），否则同源段二次 handoff
+            # 与新轮 handoff 会被预检截成 duplicate/active_dispatch，既无 reused 也不取代
+            # 旧在途事件。queue/force 保持原有语义，不参与该预排。
+            if not _queue and not _issue_sync_anchor:
+                from src.api.event_store import prepare_a2a_round_dedup
+                _round_probe = dict(payload) if isinstance(payload, dict) else {}
+                if not _round_probe.get("source_event_seq") and _source_seq:
+                    _round_probe["source_event_seq"] = int(_source_seq)
+                if not _round_probe.get("ref_seq") and _a2a_ref_seq:
+                    _round_probe["ref_seq"] = int(_a2a_ref_seq)
+                _round_plan = prepare_a2a_round_dedup(
+                    repo_key, f"#{issue_number}", agent_name, _round_probe,
+                    exclude_seq=_exclude_seq, allow_supersede=True)
+                _round_dedup_active = bool(_round_plan.get("round"))
             # Issue #2816：折叠进已终态载体 PR 的单不再重派 coding。命中
             # needs-human 标签或载体 PR 的 needs-human-terminal 标记行即短路，
             # 并把 Issue 置人工态（awaiting_input），巡检据此不再补偿派发。
@@ -2405,13 +2425,11 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             # Issue #1962：手动补发（a2a-redo）显式排除源事件自身，避免同 Issue
             # 同 agent 的 completed 源事件在 120s 窗内把补发再次拦成 duplicate_key。
             # 仅作用于时间窗/活跃去重，find_running_downstream 下游保护不受影响。
-            try:
-                _exclude_seq = int(payload.get("exclude_event_seq") or 0)
-            except (TypeError, ValueError):
-                _exclude_seq = 0
-            _dup = (None if _issue_sync_claimed else find_window_duplicate(
-                repo_key, issue_number, agent_name, _guard_scene,
-                exclude_seq=_exclude_seq, idempotency_key=_idem_key))
+            # Issue #7178：带源段的派发由 guard 原子段先裁同轮复用/新轮取代，预检让位。
+            _dup = (None if (_issue_sync_claimed or _round_dedup_active)
+                    else find_window_duplicate(
+                        repo_key, issue_number, agent_name, _guard_scene,
+                        exclude_seq=_exclude_seq, idempotency_key=_idem_key))
             if _dup:
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _a2a_guard_skip_response(
@@ -2420,7 +2438,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             # Issue #1770（审查 P3）：同 issue+scene+agent 短窗活跃事件即使 context
             # 不同也拦截，避免 coding 已 running 时再次派发空跑（force 仍可越过；
             # queue=true 走 #1667 排队语义，不在此拦截）。
-            if not _queue and not _issue_sync_claimed:
+            if not _queue and not _issue_sync_claimed and not _round_dedup_active:
                 _active = find_active_duplicate(
                     repo_key, issue_number, agent_name, _guard_scene,
                     _a2a_ctx_key, exclude_seq=_exclude_seq)
@@ -2565,7 +2583,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                         message="terminal idempotency key hit; replay is queued and will be "
                                 "dispatched automatically after the old event is superseded"),
                     _compensation_info), _a2a_degraded)
-            _existing_seq = _has_active_a2a_event(
+            _existing_seq = 0 if _round_dedup_active else _has_active_a2a_event(
                 repo_key, f"#{issue_number}", agent_name, context_key=_a2a_ctx_key,
                 degraded=_a2a_degraded)
             if _existing_seq and _force:
@@ -2716,6 +2734,32 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
         # 分支的 verdict 不是本次派发依据，不得污染幂等键。
         if agent_name == "coding" and _qa_gate_markers:
             _a2a_payload.update(_qa_gate_markers)
+        # Issue #7179：a2a_event 派发业务幂等键（repo, pr, head_sha；无 head 时由
+        # 派发层回落事件 seq）。仅在常规交办时登记——force / 显式补发 / 幂等键重派 /
+        # 同 head 仅评论整改各自有合法后续语义，不能被并发闸吞掉。
+        _a2a_dispatch_key = ""
+        try:
+            from src.domains.runtime.a2a_event_dispatch_dedupe import (
+                DISPATCH_KEY_PAYLOAD_FIELD as _DK_FIELD,
+                a2a_dispatch_identity as _dk_identity,
+                compute_a2a_event_dispatch_key as _dk_compute,
+            )
+            from src.api.a2a_dispatch_idempotency import (
+                detect_comment_only_rectification as _dk_rect,
+            )
+            _dk = _dk_identity(_a2a_payload)
+            _dk_rectified = bool(_dk_rect(_a2a_payload))
+            if (not _force and _dk["pr_number"] and _dk["head_sha"]
+                    and not _dk_rectified and not _compensation_info
+                    and not _replay_supersede_seq and not _queue_replay_old_seq
+                    and "-fr-" not in str(_idem_key or "")):
+                _a2a_dispatch_key = _dk_compute(
+                    repo_key, _dk["pr_number"], _dk["head_sha"], agent_name,
+                    round_number=_dk["round"])
+                if _a2a_dispatch_key:
+                    _a2a_payload[_DK_FIELD] = _a2a_dispatch_key
+        except Exception as _dk_e:  # noqa: BLE001 - 幂等键计算失败不阻断交办
+            log.warning(f"A2A #7179: dispatch key build failed (allow): {_dk_e}")
         if _event_anchor and not _force:
             # Issue #1770（审查 P4）：门禁复查 + 事件落库在同一 db_lock 内原子完成，
             # 消除并发同键「查询都未命中 → 双落库」的 TOCTOU。
@@ -2729,8 +2773,9 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 payload=_a2a_payload, actor=account, status="running",
                 context_key=_a2a_ctx_key, idempotency_key=_idem_key,
                 exclude_seq=_exclude_seq, fingerprint=_dispatch_fp,
+                dispatch_key=_a2a_dispatch_key,
                 entity_type=("pull_request" if _pr_anchor else ""),
-                skill=skill_name)
+                skill=skill_name, allow_round_supersede=not _queue)
             # Issue #6892：Issue 级在途互斥命中时，queue=true 不得入队——入队会再落
             # 一个 queued issue 节点，同单在途数变 2（原双节点缺陷在排队下重现）。
             # 直接走下方拒绝分支，待旧节点终态后由调用方重派。
@@ -2808,7 +2853,13 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                                     "automatically after that event reaches a terminal state"),
                         _compensation_info), _a2a_degraded)
             if _guard_kind in ("duplicate_key", "active_dispatch",
-                               "duplicate_fingerprint", "cross_channel_active"):
+                               "duplicate_fingerprint", "duplicate_dispatch_key",
+                               "cross_channel_active"):
+                if _guard_kind == "duplicate_dispatch_key":
+                    log.info(f"A2A #7179: duplicate (repo,pr,head) dispatch collapsed "
+                             f"repo={repo_key} pr={_pr_anchor or pr_number} "
+                             f"agent={agent_name} existing_seq="
+                             f"{(_guard_dict or {}).get('seq') or 0}")
                 # 门禁未派发本次交办 → 释放锚占位，避免空占位挡住后续重派。
                 _release_sync_claim()
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
@@ -2919,6 +2970,11 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             queue_requested=bool(_queue),
             queue_explicit=_queue_explicit,
         )
+        if isinstance(_dispatch_result, dict):
+            _dispatch_result.setdefault("reused", False)
+            _dispatch_result.setdefault(
+                "superseded_old",
+                [int(s) for s in (_a2a_payload.get("superseded_old") or [])])
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(
                 _dispatch_result, agent_name, _event_anchor, source_seq=_source_seq,
@@ -2975,5 +3031,8 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
         {"status": "ok", "seq": seq, "agent": agent_name,
          "source_seq": _source_seq,
          "handoff_seq": int(seq or 0),
+         # Issue #7178：新事件即新一轮，未复用；被取代的旧在途事件显式回传。
+         "reused": False,
+         "superseded_old": [int(s) for s in (_a2a_payload.get("superseded_old") or [])],
          "handoff_result": _handoff_result_of("ok", seq)}, _compensation_info),
         _a2a_degraded)

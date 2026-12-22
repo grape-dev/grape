@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 
+from src.domains.runtime.engine import native_arch
 from src.kernel.config import log
 
 ENV_MAVEN_OPTS = "MAVEN_OPTS"
@@ -193,3 +194,66 @@ def maybe_inject_maven_env(env: dict, workdir: str, *,
     if not out["readonly"]:
         out["preseed"] = preseed_maven_repo(env, workdir, seed_home=seed_home, deps=deps)
     return out
+
+
+# Issue #7358：原生二进制缓存/分发按架构分目录——架构进入缓存身份，异架构存量
+# 缓存不会被复用。puppeteer / playwright 只认各自的缓存根变量，故直接把这些变量
+# 指向 `.native-cache/<arch>/`。目录布局与清理口径统一由 native_arch 定义。
+ENV_PUPPETEER_CACHE_DIR = "PUPPETEER_CACHE_DIR"
+ENV_PLAYWRIGHT_BROWSERS_PATH = "PLAYWRIGHT_BROWSERS_PATH"
+NATIVE_CACHE_DIRNAME = native_arch.NATIVE_CACHE_DIRNAME
+
+
+def native_cache_root(workdir: str) -> str:
+    return native_arch.native_cache_root(workdir)
+
+
+def native_cache_dir(workdir: str, arch: str | None = None) -> str:
+    return native_arch.native_cache_dir(workdir, arch)
+
+
+def inject_native_cache_env(env: dict, workdir: str) -> dict:
+    env = env if isinstance(env, dict) else {}
+    out = {"applicable": False, "arch": "", "root": "", "dir": ""}
+    if not workdir:
+        return out
+    arch = native_arch.host_arch()
+    cache_dir = native_cache_dir(workdir, arch)
+    framework_dirs = native_arch.native_framework_cache_dirs(workdir, arch)
+    out.update({
+        "applicable": True,
+        "arch": arch or native_arch.cache_arch_tag(),
+        "root": native_cache_root(workdir),
+        "dir": cache_dir,
+    })
+    env[ENV_PUPPETEER_CACHE_DIR] = framework_dirs["puppeteer"]
+    env[ENV_PLAYWRIGHT_BROWSERS_PATH] = framework_dirs["playwright"]
+    return out
+
+
+def prune_mismatched_native_cache(workdir: str, arch: str | None = None) -> dict:
+    return native_arch.cleanup_mismatched_cache(native_cache_root(workdir), host=arch)
+
+
+def maybe_inject_native_cache_env(env: dict, workdir: str, *,
+                                  prune: bool = True) -> dict:
+    out = inject_native_cache_env(env, workdir)
+    if not out["applicable"] or not prune:
+        return out
+    # prune 时删除与本机架构不符的 .native-cache 子目录，返回 root/hits/removed 结果。
+    out["pruned"] = prune_mismatched_native_cache(workdir, out["arch"])
+    return out
+
+
+def maybe_inject_native_cache_env_logged(env: dict, workdir: str,
+                                         log, tag: str) -> dict:
+    """Wire the native cache roots into a task env with one log line, never raising."""
+    try:
+        out = maybe_inject_native_cache_env(env, workdir)
+        if out.get("applicable"):
+            log.info(f"{tag}: native cache wired arch={out.get('arch')} "
+                     f"dir={out.get('dir')}")
+        return out
+    except Exception as exc:
+        log.warning(f"{tag}: native cache env inject failed: {exc}")
+        return {}

@@ -3887,6 +3887,18 @@ _ANY_QUERIES: dict[str, str] = {
     'message_user_deleted': (
         "SELECT deleted FROM chat_messages WHERE task_id=? AND role='user' "
         "ORDER BY id DESC LIMIT 1"),
+    # Issue #7346：停止生成与撤回解耦——撤回靠 deleted，停止靠 generate_status=4
+    # （4=中断/已停止）。归属主控轮询与 agent 收尾都读这一份共享标记，跨主控可见。
+    # 两个标记同一行，合并读取避免流式循环每事件两次查库。
+    'message_user_state': (
+        "SELECT deleted, generate_status FROM chat_messages WHERE task_id=? AND role='user' "
+        "ORDER BY id DESC LIMIT 1"),
+    'message_user_stop_by_task': (
+        "UPDATE chat_messages SET generate_status=4 "
+        "WHERE task_id=? AND role='user' AND deleted=0 AND generate_status=1 "
+        "AND NOT EXISTS (SELECT 1 FROM (SELECT task_id, role, generate_status FROM chat_messages) m "
+        "WHERE m.task_id=? AND m.role IN ('agent','assistant') "
+        "AND m.generate_status IN (2,3))"),
     'messages_page_before': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? AND id<? "
         "AND deleted=0 ORDER BY id DESC LIMIT ?"),
@@ -6957,6 +6969,17 @@ def clone_url(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    """自举 clone 指令（完整 URL，平台卡派生；供 prompt/takeover 共用）。
+
+    裸 `owner/repo.git` 会被 git 当本地相对路径。
+    """
+    from src.domains.runtime.vcs.clone_endpoint import bootstrap_clone_command as _impl
+
+    return _impl(repo_key, depth=depth, dest=dest, url=url)
+
+
 def username_for_token(provider: str, token: str, repo_key: str = "") -> tuple:
     """令牌所属账号名（basic_password 平台用；返回 (username, source)）。"""
     from src.domains.runtime.vcs.clone_identity import username_for_token as _impl
@@ -6976,6 +6999,13 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _impl
 
     return _impl(repo_key, base_url)
+
+
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    """clone 实际地址：配置代理时走代理，代理不可用时回落平台卡直连地址。"""
+    from src.domains.runtime.vcs.clone_endpoint import resolve_clone_url as _impl
+
+    return _impl(repo_key, proxy_base)
 
 
 def clone_auth_header(repo_key: str, token: str) -> str:

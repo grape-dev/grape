@@ -86,6 +86,24 @@
       ]
     },
     {
+      "operationId": "a2a_supersede",
+      "method": "post",
+      "path": "/api/a2a/supersede",
+      "command": "grape a2a supersede",
+      "sources": [
+        "issue:#7178 a2a supersede/cancel self-healing exits"
+      ]
+    },
+    {
+      "operationId": "a2a_cancel",
+      "method": "post",
+      "path": "/api/a2a/cancel",
+      "command": "grape a2a cancel",
+      "sources": [
+        "issue:#7178 a2a supersede/cancel self-healing exits"
+      ]
+    },
+    {
       "operationId": "a2a_base_sha_resolve",
       "method": "post",
       "path": "/api/a2a/base-sha/resolve",

@@ -1016,6 +1016,12 @@ if (_delivery_ctx or _pr_num) else "",
     # 先被物化占住 → worktree add 报 already exists。
     # agent_logs 随调用传入：#564/#887 标注在物化之后写入（读侧随写侧，复审 Required）。
     try:
+        from src.domains.runtime.engine.prerender_skip import apply_skip_prerender_logged
+        prompt = apply_skip_prerender_logged(None, env_extra, prompt, log,
+                                             f"Exec agent: seq={seq}")
+    except Exception as _pre_e:
+        log.warning(f"Exec agent: seq={seq} prerender degrade marker skipped: {_pre_e}")
+    try:
         prompt, _mat_ok = _materialize_workdir_and_skill_gate(
             ws=ws, repo_key=repo_key, agent_type=agent_type, skill_name=skill_name,
             evt=evt, issue_id=issue_id, prompt=prompt,
@@ -1112,13 +1118,22 @@ if (_delivery_ctx or _pr_num) else "",
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
+    # Issue #7358：direct 路径同样按架构分目录并清理异架构存量浏览器缓存。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            maybe_inject_native_cache_env_logged,
+        )
+        maybe_inject_native_cache_env_logged(env_extra, ws, log, f"Exec agent: seq={seq}")
+    except Exception as _nc_e:
+        log.warning(f"Exec agent: seq={seq} native cache env inject failed: {_nc_e}")
     # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引（fail-closed）。
     try:
         from src.domains.runtime.engine.dependency_check import (
             DependencyError as _WsDepError, validate_workspace_execution_env,
         )
         validate_workspace_execution_env(
-            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id}, env_extra)
+            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
+             "worktree_dir": ws}, env_extra)
     except _WsDepError as _wsde:
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")
@@ -1351,17 +1366,9 @@ if (_delivery_ctx or _pr_num) else "",
                 # 合成诊断（退出码标注 / OOM / 尾部采集等）以 synthetic 标记保留，
                 # 仅作失败原因兜底，不作为一手错误证据。
                 _exec_done_diagnostics = d.get("diagnostics") or []
-                # Issue #6696：信号终止归因作为结构化帧随收口落库，failure_info/重派共用。
+                # Issue #6696：信号终止归因的唯一生产点是 executor，error_frames
+                # 由调用方消费。
                 _exec_term_attr = d.get("termination_attribution")
-                if isinstance(_exec_term_attr, dict) and _exec_term_attr:
-                    # Issue #6696：归因只经结构化帧与 failure_info 承载，不追加到
-                    # final_text——尾部散文会破坏 parse_agent_output_json，使已产出
-                    # 结构化结论的信号终任务被判失败并重跑（违反 #4448）。
-                    from src.domains.runtime.agents.termination_attribution import (
-                        attribution_entry)
-                    _attr_entry = attribution_entry(_exec_term_attr)
-                    if _attr_entry:
-                        _exec_done_error_frames = [_attr_entry] + list(_exec_done_error_frames)
                 if _exec_done_diagnostics:
                     _exec_done_error_frames = (list(_exec_done_error_frames)
                                                + list(_exec_done_diagnostics))
@@ -1498,6 +1505,12 @@ if (_delivery_ctx or _pr_num) else "",
                     result_text = _stored
         except Exception as _e:
             log.warning(f"Exec agent: self-reported result merge failed for {task_id}: {_e}")
+    # Issue #7358：降级跳过预渲染时强制在结果摘要前标注原因与受影响步骤。
+    try:
+        from src.domains.runtime.engine.prerender_skip import annotate_result_text
+        result_text = annotate_result_text(env_extra, result_text or "")
+    except Exception as _ann_e:
+        log.warning(f"Exec agent: seq={seq} prerender degrade annotation failed: {_ann_e}")
     completed_at = datetime.utcnow().isoformat()
     duration = None
     try:

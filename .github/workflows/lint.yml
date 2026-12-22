@@ -85,6 +85,8 @@ jobs:
           node tests/js/test_issue_4919_agent_event_search_restore.js
           node tests/js/test_issue_5394_pipeline_event_highlight.js
           node tests/js/test_chat_dedupe_empty_task_id.js
+          # Issue #7346：对话进行中停止生成——按钮切换 / cancelled 事件收敛 / 已停止标记
+          node tests/js/test_chat_task_cancel_7346.js
           # Issue #4481 补修：内联 handler 必须挂在 window.app 导出表上
           # （线上事故：申请内测弹窗 app.sendBetaApplyCode is not a function）
           node tests/js/test_beta_apply_inline_handlers.js
@@ -217,6 +219,13 @@ jobs:
         # Guard: dispatch skill binding must stay aligned with materialization.
         run: |
           python -m pytest -q tests/runtime/test_a2a_dispatch_skill_binding_alignment.py
+      - name: "Issue #7179 a2a_event dispatch idempotency + report single slot (pytest)"
+        # Guard: same (repo, pr, head_sha) / event-seq a2a dispatch folds into one
+        # execution; report marker keeps one slot under concurrent publish; failed
+        # or expired claims stay reclaimable. Any regression (double dispatch,
+        # duplicate report, non-reclaimable claim) turns this step red.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7179_a2a_event_dispatch.py
       - name: "Knowledge sync pagination (pytest)"
         # Guard: mgmt knowledge sync pass pagination.
         run: |

@@ -43,6 +43,13 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
     "read-only session: provision a preset worktree with a valid .git, or rebuild the "
     "workspace before running git/build commands (Issue #3482).")
 
+# Issue #7358：原生二进制架构校验的显式探测目标（os.pathsep 或逗号分隔，
+# 相对路径按工作区解析）。扫描范围是浏览器工具实际写入的缓存根与环境显式目标，
+# 不做全树扫描。
+ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
+# 显式开启时把 home 缓存（puppeteer/playwright 默认下载点）也纳入校验。
+ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
+
 
 class LLMCredentialInjectionError(Exception):
 
@@ -190,6 +197,61 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     log.info(f"Dependency check OK for task={tid} agent={agent_type} engine={engine_name}")
 
 
+def _workspace_dir(task: dict, env: dict) -> str:
+    for key in ("cwd", "worktree_dir"):
+        candidate = task.get(key) or ""
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    candidate = env.get("GRAPE_WORKSPACE_DIR") or ""
+    return candidate if candidate and os.path.isdir(candidate) else ""
+
+
+def _native_targets(env: dict) -> list:
+    raw = str(env.get(ENV_NATIVE_BINARY_TARGETS) or "")
+    return [item.strip() for item in raw.replace(",", os.pathsep).split(os.pathsep)
+            if item.strip()]
+
+
+def _native_arch_missing(task: dict, env: dict) -> list:
+    workdir = _workspace_dir(task, env)
+    if not workdir:
+        return []
+    from src.domains.runtime.engine import native_arch
+    from src.domains.runtime.engine.workspace_cache_env import (
+        ENV_PLAYWRIGHT_BROWSERS_PATH,
+        ENV_PUPPETEER_CACHE_DIR,
+    )
+
+    cache_dirs = [env.get(ENV_PUPPETEER_CACHE_DIR),
+                  env.get(ENV_PLAYWRIGHT_BROWSERS_PATH)]
+    cache_dirs = [d for d in cache_dirs if d]
+    home = env.get("HOME") or os.path.expanduser("~")
+    check_home = str(env.get(ENV_NATIVE_ARCH_CHECK_HOME) or "").strip().lower() in (
+        "1", "true", "yes", "on", "y")
+    findings = native_arch.scan_native_arch(
+        workdir, extra_targets=_native_targets(env),
+        home=home if check_home else None, cache_dirs=cache_dirs or None)
+    for item in findings["declared_anomalies"]:
+        log.warning(
+            "native binary runs on host but sits under a wrong-arch label: "
+            "path=%s declared=%s actual=%s host=%s (Issue #7358)",
+            item["path"], item.get("declared") or "unknown",
+            item["actual"], item["host"])
+    missing: list = []
+    for item in findings["mismatches"]:
+        declared = item.get("declared") or "unknown"
+        missing.append(
+            f"native binary architecture mismatch: path={item['path']} "
+            f"declared={declared} actual={item['actual']} host={item['host']} "
+            f"(Issue #7358)")
+        missing.append(
+            f"cleanup: `{native_arch.cleanup_hint(item['path'], workdir)}` then "
+            f"reinstall the browser for {item['host']} "
+            f"(`npx puppeteer browsers install chrome-headless-shell` or "
+            f"`npx playwright install chromium`)")
+    return missing
+
+
 def validate_workspace_execution_env(task: dict, env: dict | None = None) -> None:
     env = env if isinstance(env, dict) else {}
     tid = task.get("id", "")
@@ -225,6 +287,11 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None) -> Non
             f"(task={tid}, repo={env.get('GRAPE_MAVEN_REPO_LOCAL') or '?'}, "
             f"reason={env.get('GRAPE_MAVEN_REPO_READONLY_REASON') or 'read-only'})")
         missing.append(_MAVEN_READONLY_DEGRADE_HINT)
+    try:
+        missing.extend(_native_arch_missing(task, env))
+    except Exception as _nae:  # noqa: BLE001 - 校验器故障按跳过处理，不阻断任务
+        # 探测失败不等于产物架构错误，校验器自身故障不阻断任务。
+        log.warning(f"native arch preflight skipped (task={tid}): {_nae}")
 
     if missing:
         log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "

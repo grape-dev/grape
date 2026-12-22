@@ -854,6 +854,13 @@ def join_feishu_chat(chat_id: str, conv_id: str, user_id: "int | str") -> bool:
 
 # ====== chat_messages CRUD ======
 
+# chat_messages.generate_status 取值（schema_ddl.py：1=生成中 2=成功 3=失败 4=中断/已停止）
+GEN_STATUS_RUNNING = 1
+GEN_STATUS_DONE = 2
+GEN_STATUS_FAILED = 3
+GEN_STATUS_STOPPED = 4
+
+
 def add_message(conversation_id: str, role: str, content: str, task_id: str = "", generate_status: int = None,
                 plugins=None) -> int:
     # chat_messages 归运行域：写原语返回自增主键（任意拓扑，两条插入分支保持在 owner 域）
@@ -903,6 +910,41 @@ def is_task_recalled(task_id: str) -> bool:
         return False
     row = _im.read_one_any("message_user_deleted", (task_id,))
     return bool(row and row[0])
+
+
+def is_task_stopped(task_id: str) -> bool:
+    """该轮次是否已被用户停止（Issue #7346：generate_status=4，与撤回解耦）。
+
+    标记写在共享库，跨主控的归属主控轮询/收尾都能读到；撤回（deleted=1）不走这里。
+    """
+    if not task_id:
+        return False
+    row = _im.read_one_any("message_user_state", (task_id,))
+    return bool(row and int(row[1] or 0) == GEN_STATUS_STOPPED)
+
+
+def get_task_stop_state(task_id: str) -> tuple[bool, bool]:
+    """一次读出该轮用户消息的 (已撤回, 已停止)。
+
+    流式循环每个事件都要复查两个标记，分成两次读库会把每事件成本翻倍。
+    """
+    if not task_id:
+        return (False, False)
+    row = _im.read_one_any("message_user_state", (task_id,))
+    if not row:
+        return (False, False)
+    return (bool(row[0]), int(row[1] or 0) == GEN_STATUS_STOPPED)
+
+
+def mark_task_stopped(task_id: str) -> int:
+    """把该轮用户消息置为已停止（generate_status=4），供刷新后状态一致（Issue #7346）。
+
+    仅当用户行仍为生成中（1）且该轮尚无 done/failed 的回复行时转换，返回实际转换行数；
+    0 表示任务已终态或已停止，调用方据此幂等收口而非覆盖已完成结果。
+    """
+    if not task_id:
+        return 0
+    return _im.exec_any("message_user_stop_by_task", (task_id, task_id))
 
 
 def get_messages(conversation_id: str, limit: int = 50, before_id: int = 0) -> list[dict]:

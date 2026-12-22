@@ -25,6 +25,7 @@ from src.domains.grape_context.orchestration.publisher import Publisher
 from src.domains.grape_context.orchestration.trigger_handler import TriggerHandler
 from src.domains.grape_context.scheduler.due_scan import DueScanScheduler
 from src.kernel.config import log
+from src.kernel import grape_context_metrics as metrics
 
 
 _PROVIDER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")

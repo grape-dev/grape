@@ -71,6 +71,8 @@ from src.kernel.session_manager import (
     set_chat_config as _set_chat_config,
     mark_task_processing_by_conversation,
     get_message, recall_message, recall_agent_replies_by_task, is_task_recalled,
+    get_task_stop_state, is_task_stopped, mark_task_stopped,
+    GEN_STATUS_DONE, GEN_STATUS_FAILED, GEN_STATUS_STOPPED,
 )
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -388,8 +390,134 @@ def list_messages(conv_id: str, before: int = Query(0, ge=0), user: dict = Depen
     msgs = get_messages(conv_id, before_id=before)
     return {"messages": msgs, "conversation": conv}
 
-# Issue #442: chat_task_id → 远端 enqueue_tid 映射（撤回时经 #136 cancel_task 终止远端任务）
+# Issue #442: chat_task_id → 远端 enqueue_tid 映射（撤回/停止时经 #136 cancel_task 终止远端任务）
 _CHAT_ENQUEUE_MAP: dict[str, str] = {}
+
+# 一轮回复可能落 agent 行（现役）或 assistant 行（旧版），状态判定对两者一致。
+_AGENT_ROLES = ("agent", "assistant")
+
+
+def _status_from_generate_status(gen_status) -> tuple[str, str]:
+    """generate_status → (任务状态, 错误文案)；1=生成中由调用方单独处理。
+
+    交互方式（SSE 事件类型）与状态查询共用同一张映射，避免两处各写一份分叉。
+    """
+    try:
+        status = int(gen_status or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if status == GEN_STATUS_DONE:
+        return ("done", "")
+    if status == GEN_STATUS_STOPPED:
+        return ("cancelled", "")
+    return ("error", "生成失败")
+
+
+def _enqueue_tid_for(task_id: str) -> str:
+    """该轮 chat_task_id 对应的远端任务 id（进程内映射；已是远端 id 时直接用）。"""
+    enqueue_tid = _CHAT_ENQUEUE_MAP.get(task_id, "")
+    if not enqueue_tid and task_id and not str(task_id).startswith("chat_"):
+        enqueue_tid = task_id
+    return enqueue_tid
+
+
+def _terminate_chat_task(task_id: str, reason: str = "", cancel_local: bool = True,
+                         cause: str = "stop") -> bool:
+    """终止该轮执行（复用 #136 两条链路，撤回/停止共用一份实现）。
+
+    - direct 任务：ChatTaskManager.cancel 置中断标记，执行侧感知后收尾
+    - remote 任务：service.cancel_task 让 worker 心跳杀引擎
+    - 跨主控时进程内映射缺失；由归属主控的轮询循环感知共享库标记后自行终止
+    cancel_local=False 供归属主控的轮询循环使用：它自己会补发 cancelled 终态，
+    不能再走 ChatTaskManager.cancel（否则事件被提前截断）。
+    cause 随 cancelled 终态事件下发（stop/recall），供前端区分停止与撤回。
+    """
+    from src.api.chat_task_manager import ChatTaskManager
+
+    terminated = False
+    if cancel_local:
+        terminated = ChatTaskManager.cancel(task_id, reason=reason, cause=cause)
+    enqueue_tid = _enqueue_tid_for(task_id)
+    if enqueue_tid:
+        try:
+            from src.domains.runtime.engine.service import cancel_task as _svc_cancel_task
+            _svc_cancel_task(enqueue_tid)
+            terminated = True
+        except Exception as e:
+            log.warning(f"[Chat terminate] cancel remote task failed: task={task_id} "
+                        f"enqueue_tid={enqueue_tid} err={e}")
+    return terminated
+
+
+def _is_task_stopped(task_id: str) -> bool:
+    """本轮是否已停止：共享库标记（跨主控）或本进程内存终态（同主控）。"""
+    if is_task_stopped(task_id):
+        return True
+    from src.api.chat_task_manager import ChatTaskManager
+    st = ChatTaskManager.get_status(task_id)
+    return bool(st and st.get("status") == "cancelled")
+
+@router.post("/tasks/{task_id}/cancel", operation_id="chat_task_cancel", summary="Cancel a running chat task", description="Stops the current reply generation without deleting messages (reuses #136 termination). Owner-only, idempotent for terminal tasks.")
+def cancel_chat_task(task_id: str, request: Request,
+                      user: dict = Depends(require_no_session_token)):
+    """停止本人会话当前一轮生成（Issue #7346，与 #442 撤回解耦）。
+
+    - 仅限本人会话：按 task_id 找到该轮 user 消息 → 校验 conversation 归属
+    - 先置共享库终止标记 generate_status=4（跨主控的归属主控据此中断），再复用
+      #136 两条终止链路：direct=`ChatTaskManager.cancel`；remote=`service.cancel_task`
+    - 不删除消息（消息保留），已终态任务幂等返回 200
+    """
+    from src.api.chat_task_manager import ChatTaskManager
+
+    rows = [tuple(r) for r in _rt.read_all_any("messages_by_task", (task_id,))]
+    user_rows = [r for r in rows if r[1] == "user"]
+    if not user_rows:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    conv_id = user_rows[-1][4] or ""
+    conv = get_conversation(conv_id)
+    if not conv or str(conv["user_id"]) != str(user["id"]):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+
+    agent_rows = [r for r in rows if r[1] in _AGENT_ROLES]
+    mem = ChatTaskManager.get_status(task_id)
+    if (mem and mem["status"] in ("done", "error")) or \
+            any(int(r[2] or 0) in (GEN_STATUS_DONE, GEN_STATUS_FAILED) for r in agent_rows):
+        # 已自然完成/失败 → 保持终态，不覆盖
+        return {"cancelled": False, "task_id": task_id, "terminated": False}
+    if (mem and mem["status"] == "cancelled") or int(user_rows[-1][2] or 0) == GEN_STATUS_STOPPED or \
+            any(int(r[2] or 0) == GEN_STATUS_STOPPED for r in agent_rows):
+        # 已停止 → 幂等
+        return {"cancelled": True, "task_id": task_id, "terminated": False}
+
+    converted = mark_task_stopped(task_id) > 0
+    if not converted:
+        agent_rows = [r for r in rows if r[1] in _AGENT_ROLES]
+        mem = ChatTaskManager.get_status(task_id)
+        already_stopped = (mem and mem["status"] == "cancelled") or \
+            int(user_rows[-1][2] or 0) == GEN_STATUS_STOPPED or \
+            any(int(r[2] or 0) == GEN_STATUS_STOPPED for r in agent_rows)
+        if already_stopped:
+            return {"cancelled": True, "task_id": task_id, "terminated": False}
+        return {"cancelled": False, "task_id": task_id, "terminated": False}
+    # 同主控 remote 停止交给归属主控轮询收尾（yield cancelled 携带部分文本），
+    # 若此处再走 ChatTaskManager.cancel 会提前 flush 空文本终态并丢弃部分文本。
+    enqueue_tid = _enqueue_tid_for(task_id)
+    terminated = _terminate_chat_task(task_id, reason="用户停止生成",
+                                      cancel_local=not bool(enqueue_tid))
+    log.info(f"[Chat cancel] task={task_id} conv={conv_id} terminated={terminated} "
+             f"user={user['username']}")
+    # C3 审计（MR !4448 架构守护）：cancel 是新增写接口（置终止标记+终止执行），
+    # 必须落 log_audit 留痕；detail 只放 task_id/conv_id/terminated，不落消息内容。
+    try:
+        mgmt_public.log_audit(
+            "chat_task_cancelled", user_id=user.get("id") or 0,
+            operator_id=user.get("id") or 0,
+            ip=(request.client.host if request and request.client else "") or "",
+            detail={"task_id": str(task_id), "conv_id": str(conv_id),
+                    "terminated": bool(terminated)})
+    except Exception as _audit_err:
+        log.warning(f"[Chat cancel] audit log failed: {_audit_err}")
+    return {"cancelled": True, "task_id": task_id, "terminated": terminated}
 
 @router.post("/messages/{msg_id}/recall", operation_id="chat_recall_message", summary="Recall a message", description="Soft-deletes own user message and terminates the agent execution it triggered (reuses #136 stop mechanism). The original text is kept for re-editing.")
 async def recall_chat_message(msg_id: int, user: dict = Depends(require_no_session_token)):
@@ -402,8 +530,6 @@ async def recall_chat_message(msg_id: int, user: dict = Depends(require_no_sessi
       - remote 模式：service.cancel_task(enqueue_tid)（复用 #136，worker 心跳感知杀引擎）
     - 幂等：已撤回消息重复调用返回 200 {recalled: true}
     """
-    from src.api.chat_task_manager import ChatTaskManager
-
     msg = get_message(msg_id)
     if not msg:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "消息不存在"})
@@ -420,21 +546,11 @@ async def recall_chat_message(msg_id: int, user: dict = Depends(require_no_sessi
     # 1) 先置撤回状态（竞态防护：推送侧/落库侧据此丢弃）
     recall_message(msg_id)
     recall_agent_replies_by_task(task_id)
-    terminated = ChatTaskManager.cancel(task_id, reason="用户撤回消息，终止执行")
+    terminated = _terminate_chat_task(task_id, reason="用户撤回消息，终止执行", cause="recall")
     # 远端模式终止（复用 #136）：进程内映射是同主控的快路径；跨主控时映射缺失，此时
     # 由任务归属主控的轮询循环（remote_agent_fn）感知撤回标记后自行 cancel_task（≤0.5s）。
     # 若消息 task_id 本身就是 agent_tasks.id（如 t_xxx），直接 DB 置 cancelled（跨节点安全）。
-    enqueue_tid = _CHAT_ENQUEUE_MAP.get(task_id, "")
-    if not enqueue_tid and task_id and not str(task_id).startswith("chat_"):
-        enqueue_tid = task_id
-    if enqueue_tid:
-        try:
-            from src.domains.runtime.engine.service import cancel_task as _svc_cancel_task
-            _svc_cancel_task(enqueue_tid)
-            terminated = True
-        except Exception as e:
-            log.warning(f"[Chat recall] cancel remote task failed: enqueue_tid={enqueue_tid} err={e}")
-    elif task_id:
+    if task_id and not _enqueue_tid_for(task_id):
         # 跨主控：撤回请求落在非归属主控（进程内映射不可见）→ 无法在此终止。
         # 由归属主控的轮询循环（remote_agent_fn）感知共享库撤回标记后 cancel_task（≤0.5s）。
         log.info(f"[Chat recall] cross-master recall: local map miss task_id={task_id}; "
@@ -2217,6 +2333,18 @@ def _format_chat_failure_text(enqueue_tid: str) -> str:
 _EMPTY_RESULT_TEXT = "本轮未生成答复（引擎返回了空结果），请重试或检查引擎配置"
 
 
+def _persist_stopped_reply(conv_id: str, chat_task_id: str, text: str, plugins, source: str) -> None:
+    """停止生成时落 agent 行（generate_status=4）：保留已输出部分，刷新后仍带「已停止」标记。"""
+    try:
+        add_message(conv_id, "agent", text, task_id=chat_task_id,
+                    generate_status=GEN_STATUS_STOPPED, plugins=plugins)
+        touch_conversation(conv_id)
+        log.info(f"[Chat submit {source}] task stopped, saved partial output "
+                 f"task_id={chat_task_id} len={len(text)}")
+    except Exception as _de:
+        log.warning(f"[Chat submit {source}] stopped DB save failed: {_de}")
+
+
 @router.post("/submit", operation_id="chat_submit", summary="Submit (task scenario)", description="Submits a chat query and immediately returns {task_id, conversation_id, status}; the agent runs in the background.")
 async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     """提交 chat 查询 → 立即返回 {task_id, conversation_id, status}。
@@ -2367,8 +2495,14 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                     # Issue #442 跨主控兜底：撤回请求可能落在另一台主控（ChatTaskManager 是进程内
                     # 状态），此时本地 cancel 不会触发。撤回标记写在共享库（chat_messages.deleted），
                     # 因此每个事件都复查一次，感知到即中断本轮生成（direct 模式生成即本循环）。
-                    if is_task_recalled(chat_task_id):
+                    # Issue #7346：停止生成（generate_status=4）与撤回解耦，同一行一次读出。
+                    _recalled, _stop_requested = get_task_stop_state(chat_task_id)
+                    if _recalled:
                         log.info(f"[Chat submit] task recalled, break direct generation "
+                                 f"task_id={chat_task_id}")
+                        break
+                    if _stop_requested:
+                        log.info(f"[Chat submit] task stopped by user, break direct generation "
                                  f"task_id={chat_task_id}")
                         break
                     _mu.feed(evt_type, data)
@@ -2445,6 +2579,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                         yield (evt_type, data)
             finally:
                 # DB 写入（finally 保证，连接断开也不丢）
+                _stopped = _is_task_stopped(chat_task_id)
                 # R20.8.7: 401 标记——防止 token 过期后用户重发死循环
                 if repo_key and _ctm_error_detail:
                     _err_lower = _ctm_error_detail.lower()
@@ -2457,19 +2592,22 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                                 log.warning(f"[Chat submit] token expired (error_code={_ctm_error_code}), repo={repo_key}")
                         except Exception as _ce:
                             log.warning(f"[Chat submit] 401 detect failed: {_ce}")
-                if _final_text:
-                    # Issue #442: 用户消息已撤回 → 不落库、不推送（执行已被终止）
-                    if is_task_recalled(chat_task_id):
-                        log.info(f"[Chat submit] task recalled, skip DB save task_id={chat_task_id}")
-                    else:
-                        try:
-                            add_message(conv_id, "agent", _final_text,
-                                        task_id=chat_task_id, generate_status=2, plugins=_plugins)
-                            touch_conversation(conv_id)
-                            log.info(f"[Chat submit] DB saved task_id={chat_task_id} len={len(_final_text)}")
-                        except Exception as _de:
-                            log.warning(f"[Chat submit] DB save failed: {_de}")
-                elif not is_task_recalled(chat_task_id):
+                # Issue #442: 用户消息已撤回 → 不落库、不推送（执行已被终止）
+                # Issue #7346: 用户停止生成 → 保留已输出部分（无输出也落「已停止」行，
+                # 刷新后 renderMsg 靠 generate_status=4 展示标记）
+                if is_task_recalled(chat_task_id):
+                    log.info(f"[Chat submit] task recalled, skip DB save task_id={chat_task_id}")
+                elif _stopped:
+                    _persist_stopped_reply(conv_id, chat_task_id, _final_text, _plugins, "direct")
+                elif _final_text:
+                    try:
+                        add_message(conv_id, "agent", _final_text,
+                                    task_id=chat_task_id, generate_status=GEN_STATUS_DONE, plugins=_plugins)
+                        touch_conversation(conv_id)
+                        log.info(f"[Chat submit] DB saved task_id={chat_task_id} len={len(_final_text)}")
+                    except Exception as _de:
+                        log.warning(f"[Chat submit] DB save failed: {_de}")
+                else:
                     # 空输出必须留诊断线索：否则线上只能看到「（无返回内容）」，
                     # 分不清是引擎没吐字、session 失效还是 401（2026-11-15 Issue #81/#82 复现）。
                     log.warning(
@@ -2477,13 +2615,13 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                         f"repo={repo_key} detail={(_ctm_error_detail or '(no engine detail)')[:300]}")
                     try:
                         add_message(conv_id, "agent", "（无返回内容）",
-                                    task_id=chat_task_id, generate_status=3, plugins=_plugins)
+                                    task_id=chat_task_id, generate_status=GEN_STATUS_FAILED, plugins=_plugins)
                         touch_conversation(conv_id)
                     except Exception as _de:
                         log.warning(f"[Chat submit] DB save (empty) failed: {_de}")
                 # 用量落台账：**放在最后**——累计型账本那次 1s 短重试不该拖慢"回复落库/推送"（用户可见）
                 _mu.finish(session_id=_new_sid)
-                if _final_text and not is_task_recalled(chat_task_id):
+                if _final_text and not is_task_recalled(chat_task_id) and not _stopped:
                     try:
                         import asyncio as _aio
                         _dispatch_push_to_main_loop(_push_reply_to_feishu(conv, user, _final_text))
@@ -2494,6 +2632,9 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                         update_conversation(conv_id, runtime_session_id=_new_sid)
                     except Exception:
                         pass
+            if _stopped:
+                # 跨主控停止：本进程内存未置 cancelled，向订阅方补一条带部分内容的终态事件
+                yield ("cancelled", {"text": _final_text, "cause": "stop"})
 
         ChatTaskManager.submit(chat_task_id, conv_id, user["id"], user["username"], agent_fn)
     else:
@@ -2529,19 +2670,34 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
             from src.domains.runtime.engine.service import get_task
             _final_text = ""
             last_seq = 0
+            _stopped = False
+            _recalled = False
             while True:
                 _t.sleep(0.5)
                 # Issue #442 跨主控兜底：撤回请求可能落在另一台主控（_CHAT_ENQUEUE_MAP 是进程内
-                # 状态，跨节点不可见）。撤回标记写在共享库，因此本循环（任务归属主控）复查后
-                # 主动终止远端任务 → worker 心跳感知杀引擎，不再依赖撤回方那台机器的内存映射。
-                if is_task_recalled(chat_task_id):
+                # 状态，跨节点不可见）。撤回/停止标记写在共享库，因此本循环（任务归属主控）
+                # 复查后主动终止远端任务 → worker 心跳感知杀引擎。
+                _recalled, _stop_requested = get_task_stop_state(chat_task_id)
+                if _recalled:
+                    _terminate_chat_task(chat_task_id, reason="用户撤回消息，终止执行",
+                                         cancel_local=False)
+                    log.info(f"[Chat submit remote] task recalled, cancelled remote task "
+                             f"enqueue_tid={enqueue_tid} chat_task_id={chat_task_id}")
+                    break
+                # Issue #7346：停止生成（generate_status=4）同样走共享库标记，
+                # 跨主控时由归属主控在这里终止远端任务。
+                if _stop_requested:
+                    _stopped = True
+                    # 先取远端已产出的部分内容，再终止；否则刷新后正文丢失（Spec #2）
                     try:
-                        from src.domains.runtime.engine.service import cancel_task as _svc_cancel_task
-                        _svc_cancel_task(enqueue_tid)
-                        log.info(f"[Chat submit remote] task recalled, cancelled remote task "
-                                 f"enqueue_tid={enqueue_tid} chat_task_id={chat_task_id}")
+                        _partial_task = get_task(enqueue_tid) or {}
+                        _final_text = str(_partial_task.get("result_text") or "") or _final_text
                     except Exception as _rce:
-                        log.warning(f"[Chat submit remote] cancel recalled task failed: {_rce}")
+                        log.warning(f"[Chat submit remote] read partial output failed: {_rce}")
+                    _terminate_chat_task(chat_task_id, reason="用户停止生成",
+                                         cancel_local=False)
+                    log.info(f"[Chat submit remote] task stopped by user, cancelled remote task "
+                             f"enqueue_tid={enqueue_tid} chat_task_id={chat_task_id}")
                     break
                 tk = get_task(enqueue_tid)
                 if tk and tk.get("status") in ("completed", "failed", "cancelled"):
@@ -2550,14 +2706,21 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                         _final_text = _EMPTY_RESULT_TEXT
                     elif tk.get("status") == "failed":
                         _final_text = _format_chat_failure_text(enqueue_tid)
+                    elif tk.get("status") == "cancelled":
+                        _stopped = True
                     break
-            # DB 写入（Issue #442: 已撤回则跳过）
-            if is_task_recalled(chat_task_id):
+            # DB 写入（Issue #442: 已撤回则跳过；Issue #7346: 已停止保留部分输出但记终态 4）
+            if _recalled or is_task_recalled(chat_task_id):
                 log.info(f"[Chat submit remote] task recalled, skip DB save task_id={chat_task_id}")
+                return
+            if _stopped:
+                # 停止也落 agent 行（无部分内容也落），刷新后 renderMsg 才能显示「已停止」标记
+                _persist_stopped_reply(conv_id, chat_task_id, _final_text, _plugins, "remote")
+                yield ("cancelled", {"text": _final_text, "cause": "stop"})
                 return
             try:
                 add_message(conv_id, "agent", _final_text,
-                           task_id=chat_task_id, generate_status=2, plugins=_plugins)
+                           task_id=chat_task_id, generate_status=GEN_STATUS_DONE, plugins=_plugins)
                 touch_conversation(conv_id)
             except Exception as _de:
                 log.warning(f"[Chat submit remote] DB save failed: {_de}")
@@ -2608,17 +2771,25 @@ async def chat_task_stream(task_id: str, user: dict = Depends(require_no_session
                 if not rows:
                     yield f"data: {json.dumps({'type': 'error', 'text': '任务不存在', 'task_id': task_id})}\n\n"
                     return
-                has_agent = any(r[1] == "agent" for r in rows)
+                has_agent = any(r[1] in _AGENT_ROLES for r in rows)
                 if has_agent:
                     for r in rows:
-                        if r[1] == "agent":
+                        if r[1] in _AGENT_ROLES:
                             content = r[3] or ""
                             conv_id = r[4] or ""
-                            gen_status = r[2]
-                            evt_type = "done" if gen_status == 2 else "error"
-                            yield f"data: {json.dumps({'type': evt_type, 'text': content, 'conversation_id': conv_id, 'task_id': task_id})}\n\n"
+                            # Issue #7346：停止生成 → 保留已输出部分，推 cancelled 终态
+                            evt_type, _err = _status_from_generate_status(r[2])
+                            _payload = {'type': evt_type, 'text': content,
+                                        'conversation_id': conv_id, 'task_id': task_id}
+                            if evt_type == 'cancelled':
+                                _payload['cause'] = 'stop'
+                            yield f"data: {json.dumps(_payload)}\n\n"
                             return
                 conv_id = rows[0][4] if rows else ""
+                # Issue #7346：用户已停止且尚无 agent 行 → 立即收敛，不再等超时
+                if rows and int(rows[0][2] or 0) == GEN_STATUS_STOPPED:
+                    yield f"data: {json.dumps({'type': 'cancelled', 'text': '', 'cause': 'stop', 'conversation_id': conv_id, 'task_id': task_id})}\n\n"
+                    return
                 # 等待期间周期性推送「思考中」心跳（Issue #399）
                 if _t.time() - last_heartbeat >= _hb_interval:
                     yield f"data: {json.dumps({'type': '思考中', 'text': '仍在处理，请稍候…'})}\n\n"
@@ -2660,7 +2831,10 @@ async def chat_task_stream(task_id: str, user: dict = Depends(require_no_session
                 break
             yield f"data: {item}\n\n"
         final_text = task.final_text if task else ""
-        yield f"data: {json.dumps({'type': 'done', 'text': final_text, 'task_id': task_id})}\n\n"
+        # Issue #7346：已停止 → cancelled 终态事件已在缓冲里，不再补 done（否则前端
+        # 会把它当正常完成覆盖「已停止」定格的文本）。
+        if not (task and task.status == "cancelled"):
+            yield f"data: {json.dumps({'type': 'done', 'text': final_text, 'task_id': task_id})}\n\n"
         ChatTaskManager.unsubscribe(task_id, q)
 
     return StreamingResponse(
@@ -3036,19 +3210,24 @@ def chat_task_status(task_id: str, user: dict = Depends(require_no_session_token
         log.warning(f"chat task status db fallback failed ({task_id}): {_e}")
         rows = []
     has_user = any(r[1] == "user" for r in rows)
-    has_assistant = any(r[1] == "agent" for r in rows)
+    has_assistant = any(r[1] in _AGENT_ROLES for r in rows)
     if has_assistant:
         for r in rows:
-            if r[1] == "agent":
-                gen_status = r[2]
+            if r[1] in _AGENT_ROLES:
                 content = r[3] or ""
                 conv_id = r[4] or ""
-                status = "done" if gen_status == 2 else "error"
+                # Issue #7346：停止生成（generate_status=4）→ 终态 cancelled，刷新后不再显示 running
+                status, err = _status_from_generate_status(r[2])
                 return {"task_id": task_id, "status": status, "result": content,
                         "text": content,
-                        "conversation_id": conv_id, "error": "" if gen_status == 2 else "生成失败",
+                        "conversation_id": conv_id, "error": err,
                         "source": "db"}
     if has_user and not has_assistant:
+        # Issue #7346：用户已停止且尚无 agent 行 → 终态 cancelled，不再按孤儿等待
+        if int(rows[0][2] or 0) == GEN_STATUS_STOPPED:
+            return {"task_id": task_id, "status": "cancelled", "result": "",
+                    "text": "", "conversation_id": rows[0][4] or "", "error": "",
+                    "source": "db"}
         # user 已写但 assistant 未写 → agent 可能仍在另一台机器执行
         # 返回 running 让前端继续等待 + 重连 SSE 轮询 DB（跨机器容灾）
         #

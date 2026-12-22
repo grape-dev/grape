@@ -1861,6 +1861,9 @@ def get_hosting_provider_config(provider: str) -> dict:
         # True），此处只读，不写 provider/dialect 二元分支（provider 中立门禁 #5993）。
         "bot_token": get_global_bot_token_for(provider),
         "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
+        # Issue #5993 能力位透传：gitee_v5 家族（gitcode/gitee）v5 hooks 查询
+        # 401/404 需上报可操作 502 详情（卡派生，调用方不写方言分支）。
+        "webhook_query_40x_detail": bool(getattr(_pc, "webhook_query_40x_detail", False)),
         # 方言标识：host/repair 的 webhook 鉴权需按方言判定（github_web 恒用
         # 仓库所有者令牌建 hook——GitHub 只允许仓库 admin 管理 webhook）。
         "webhook_dialect": _wd,
@@ -1868,20 +1871,26 @@ def get_hosting_provider_config(provider: str) -> dict:
         "find_webhook": _find_w,
         "setup_webhook": _setup_w,
         "remove_webhook": _remove_w,
-        # gitee_v5 方言 hooks 列表回显 password：复用已有 hook 前先回读比对；
-        # github_web 无此字段，改用 ping 自愈（方言级校验下沉到 resolve_webhook_reuse，
-        # 三个托管入口走同一条路径，避免只有 host_repo 生效）。
+        # Issue #5993 能力位：v5 家族（gitee_v5）hooks 列表回显 password——复用已有
+        # hook 前先回读比对（卡能力位 webhook_password_echo）；github_web 无此字段，
+        # 改用 ping 自愈。方言级校验下沉到 resolve_webhook_reuse，三个托管入口走同
+        # 一条路径，避免只有 host_repo 生效。调用方不写方言分支（provider 中立门禁）。
         "read_webhook_password": (
             functools.partial(get_webhook_password, api_base=_ab)
-            if _wd == "gitee_v5" else None
+            if bool(getattr(_pc, "webhook_password_echo", False)) else None
         ),
+        # Issue #5993 能力位：github_web 家族走 ping 自愈复用校验
+        # （卡能力位 webhook_ping_selfheal），不写方言分支。
         "verify_webhook_reuse": (
             (lambda cfg, token, owner, repo, webhook_url, hook_id, secret,
                     repo_key="", actor_user_id="": ensure_github_hook_consistent(
                         cfg, owner, repo, webhook_url, hook_id, secret, token,
                         repo_key=repo_key, actor_user_id=actor_user_id))
-            if _wd == "github_web" else None
+            if bool(getattr(_pc, "webhook_ping_selfheal", False)) else None
         ),
+        # 卡能力位透传：resolve_webhook_reuse 的兜底校验器装配按能力位判
+        # （github_web 家族），调用方不写方言分支。
+        "webhook_ping_selfheal": bool(getattr(_pc, "webhook_ping_selfheal", False)),
         # 卡派生回调后缀（卡缺失已被上方 fail-closed 拦截，fallback 恒不触发）
         "webhook_url_suffix": _webhook_path_from_card(provider, f"/webhook/{provider}"),
         # D105-17：db 字段名从卡派生（内置卡缺省=存量列名）。
@@ -2292,7 +2301,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
             _upstream_mismatch = True
         else:
             _verify = cfg.get("verify_webhook_reuse")
-            if not callable(_verify) and cfg.get("webhook_dialect") == "github_web":
+            if not callable(_verify) and cfg.get("webhook_ping_selfheal"):
                 _verify = (lambda c, token, owner, repo, url, hid, sec,
                                   repo_key="", actor_user_id="": ensure_github_hook_consistent(
                                       c, owner, repo, url, hid, sec, token,

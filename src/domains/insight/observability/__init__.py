@@ -224,6 +224,12 @@ _install_handoff_metrics(registry)
 from src.kernel.policy_metrics import install as _install_policy_metrics
 
 _install_policy_metrics(registry)
+# Issue #7178：A2A 同轮复用 / 取代计数（grape_a2a_dedup_hit_total{path} /
+# grape_a2a_superseded_total{reason}）。此前这两条路径只有 log.info，无法观测
+# 去重是否真的在收敛并列 running。收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
+
+_install_a2a_round_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。

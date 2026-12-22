@@ -90,7 +90,7 @@ def test_prompt_builder_has_cloud_no_worktree_branch(monkeypatch):
         evt, [], "", [], agent_type="qa")
     for marker in ("`GRAPE_DELIVERY_HEAD_CHECK=degraded`",
                    "try to bootstrap a materialized repo first",
-                   "grape git clone --depth 1 <repo>.git .",
+                   "grape git clone --depth 1 https://gitcode.com/org/repo.git .",
                    "self-healed checkout after degradation",
                    'The following degraded branches apply only when bootstrap fails',
                    "the conclusion must record the reviewed head sha"):
