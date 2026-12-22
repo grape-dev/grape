@@ -6,9 +6,11 @@
 - Windows 反斜杠/盘符形态路径归一化后可写入；
 - 守卫返回非零（校验拦截）时钩子原样阻断，不再静默 fail-open；
 - 所有候选目录不可写时输出结构化错误并 exit 1；
-- 旧模板版本（2028-13）被识别并重装为当前版本（2028-14）。
+- mktemp 不可用时 set -C 唯一文件兜底可用，名称碰撞时递增序号而不误判目录不可写；
+- 旧模板版本（2028-13）被识别并重装为当前版本。
 """
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +76,16 @@ def _bad_file(tmp_path, name):
     p = tmp_path / name
     p.write_text("not-a-dir", encoding="utf-8")
     return str(p)
+
+
+def _path_without_mktemp(tmp_path):
+    bin_dir = tmp_path / "bin-no-mktemp"
+    bin_dir.mkdir()
+    for name in ("sh", "git", "tr", "mkdir", "rm", "cat", "dirname"):
+        src = shutil.which(name)
+        assert src, f"missing command {name}"
+        (bin_dir / name).symlink_to(src)
+    return bin_dir
 
 
 def test_platform_task_tmpdir_is_initialized_and_used(tmp_path, monkeypatch):
@@ -157,6 +169,51 @@ def test_all_candidates_unwritable_blocks_with_structured_error(tmp_path, monkey
     assert "fail-open" not in r.stderr
 
 
+def test_set_c_fallback_when_mktemp_unavailable(tmp_path, monkeypatch):
+    repo, hook, marker = _install(tmp_path, monkeypatch)
+    temp_dir = tmp_path / "no-mktemp-tmp"
+    temp_dir.mkdir()
+    env = _env(TMPDIR=str(temp_dir), PATH=str(_path_without_mktemp(tmp_path)))
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert marker.read_text(encoding="utf-8") == REF_LINE
+    assert not list(temp_dir.iterdir())
+    assert "fail-open" not in r.stderr
+
+
+def test_set_c_fallback_skips_colliding_names(tmp_path, monkeypatch):
+    repo, hook, marker = _install(tmp_path, monkeypatch)
+    temp_dir = tmp_path / "collide-tmp"
+    temp_dir.mkdir()
+    outside = tmp_path / "outside-worktree"
+    outside.mkdir()
+    wrapper = tmp_path / "run-hook-with-collisions.sh"
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'tmpdir="$1"\n'
+        'shift\n'
+        'i=0\n'
+        'while [ "$i" -le 8 ]; do\n'
+        '    : > "$tmpdir/grape-pre-push-in.$$.$i"\n'
+        '    i=$((i + 1))\n'
+        'done\n'
+        'exec sh "$@"\n',
+        encoding="utf-8")
+    env = _env(TMPDIR=str(temp_dir), PATH=str(_path_without_mktemp(tmp_path)))
+
+    r = subprocess.run(
+        ["sh", str(wrapper), str(temp_dir), hook, "origin", "url"],
+        input=REF_LINE, text=True, capture_output=True, env=env, cwd=str(outside))
+
+    assert r.returncode == 0, r.stderr
+    assert marker.read_text(encoding="utf-8") == REF_LINE
+    remaining = [p.name for p in temp_dir.iterdir()]
+    assert len(remaining) == 9, remaining
+    assert all(name.startswith("grape-pre-push-in.") for name in remaining)
+
+
 def test_legacy_2028_13_hook_is_reinstalled_to_current_version(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -176,4 +233,3 @@ def test_legacy_2028_13_hook_is_reinstalled_to_current_version(tmp_path, monkeyp
     assert bg.HOOK_VERSION_LINE in content
     assert "# hook-template-version: 2028-13" not in content
     assert "reason=pre_push_tmpdir_unwritable" in content
-    assert "_grape_select_tmpdir" in content

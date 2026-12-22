@@ -144,8 +144,8 @@ def test_hook_template_version_bumped():
     # 版本递增到 2028-11。
     # Issue #7112：本地钩子执行前探测 pnpm/PostgreSQL/数据库凭据、失败后按探测事实
     # 归因（skipped_env_missing 降级 / 严格模式硬失败），模板递增到 2028-12/2028-13。
-    # Issue #7740：临时目录多档回退 + 全不可写阻断，模板递增到 2028-14。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-14"
+    # Issue #7740：临时目录多档回退 + 全不可写阻断，模板递增到 2028-14/2028-15。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-15"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 
