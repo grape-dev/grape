@@ -13034,6 +13034,16 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     skill_id = int(_res.get("skill_id") or 0)
     skill_path = _res.get("skill_path") or _entry_skill
 
+    # 事件在解析前已建，降级来源只能回填；与其余派发路径写入同一对 payload 键。
+    try:
+        from src.domains.runtime.event_store import merge_event_payload
+        merge_event_payload(seq, {
+            "skill_source": _res.get("skill_source") or "",
+            "skill_degrade_reason": _res.get("degrade_reason") or "",
+        })
+    except Exception as _e:
+        log.warning(f"智能推荐重派: land skill dispatch payload failed seq={seq}: {_e}")
+
     # 构建 evt 副本（_enqueue_pipeline_task 内部会构建 prompt）
     evt_copy = dict(evt)
     evt_copy["repo_key"] = repo_key

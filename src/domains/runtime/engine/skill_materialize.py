@@ -167,11 +167,13 @@ def skill_md_readable(skill_md_path: str) -> bool:
 
     引用清单只能从 SKILL.md 正文解析；读不出正文时引用集合为空，
     「引用齐全」就成了空真（压缩包把 SKILL.md 解出 0000 权限即命中此路径），
-    校验必须把它当作缺失项而不是通过。
+    校验必须把它当作缺失项而不是通过。空白正文同样不可用——与内存态
+    ``validate_skill_files`` 的 ``.strip()`` 判据同口径，否则同一份包在两条
+    物化路径上得出相反结论。
     """
     try:
         with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
-            return bool(f.read())
+            return bool(f.read().strip())
     except Exception:
         return False
 

@@ -81,6 +81,21 @@ def test_unreadable_skill_md_is_not_treated_as_complete(skills_root, monkeypatch
     assert any(m == "SKILL.md:unreadable" for m in missing)
 
 
+def test_whitespace_only_skill_md_is_incomplete_on_both_paths(skills_root):
+    # 空白正文在引擎侧与云侧必须是同一结论：都不当作可用技能。
+    files = {"SKILL.md": "  \n\t\n"}
+    ok, missing = sm.validate_skill_files(files)
+    assert not ok and missing == ["SKILL.md"]
+
+    skill_dir = os.path.join(skills_root, "blank-skill")
+    os.makedirs(skill_dir)
+    with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as f:
+        f.write("  \n\t\n")
+    ok, missing, _extra, _vd = sm.validate_skill_dir(skill_dir)
+    assert not ok
+    assert "SKILL.md:unreadable" in missing
+
+
 # ── ③ 残留清理（__obs_key__ / 空壳 / 临时目录） ────────────
 
 def test_obs_key_metadata_is_not_written_as_file(skills_root):
