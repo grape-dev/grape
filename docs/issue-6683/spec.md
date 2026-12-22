@@ -16,7 +16,7 @@
 ## Technical Approach
 1. 状态机：per key 记录 phase（unbound/recovered）、first_seen、last_emit、suppressed；首见/恢复后再现/静默期满 emit 一行 `+`，恢复到 bound 输出一行 `-`，稳态仅 suppressed++。抑制状态落 `meta` 共享存储（键 `binding_health_sweep_state`），持锁副本轮换或进程重启后读回同一基线，不按「首见」重发。
 2. 窗口自洽：`sweep_alert_window()` 作为「同键最短重述间隔 = max(配置值, 巡检间隔)」下限与 24h 静默共同参与 emit 判定；24h 抑制由状态机 `last_emit` 判定。
-3. TTL 默认 3600 → 86400（对齐 24h 静默），上界放宽至 604800；容量淘汰降级为影子记录（保留 phase/first_seen/last_emit 续算静默），重建键继承先前 last_emit，不因淘汰按「首见」重发。
+3. TTL 由静默期派生（= 24h，来源为验收口径「同键 24h emit ≤ 1」），不再设无出处上界；容量淘汰降级为影子记录（保留 phase/first_seen/last_emit 续算静默），重建键继承先前 last_emit，不因淘汰按「首见」重发。
 4. 跨副本单发：巡检整轮包裹 `cleanup.replica_lock`（MySQL GET_LOCK，name=`grape:sweeper:binding-health`）；仅持锁副本输出明细与汇总行，未持锁副本静默跳过；快速失败路径的 `alert_binding_unbound` 同样经该锁，非持有副本跳过 emit；锁不可用按既有 fail-open 放行。**生效前提**：跨进程互斥依赖 `SWEEPER_LOCK_MODE=own` 且 runtime 配置独立 DSN；legacy 模式下 `acquire()` 恒放行，退化为「每副本各发」（抑制基线仍共享，仅并发竞态无法完全消除）。
 5. 计数：复用 `grape_runtime_binding_health_total`，新增 outcome `unbound_new` / `unbound_reemit` / `unbound_stable` / `unbound_reappear` / `unbound_recovered`（恢复 `-` 与恢复后再现 `+` 分列）。
 6. 汇总行严格一行/轮：`binding_health sweep: N unbound key(s) new=C recovered=R stable=S emitted=E suppressed=K (Issue #5512)`，附 3 个 sample key；无 unbound 且无恢复时 0 行。

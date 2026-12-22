@@ -7,9 +7,10 @@
 
 ## 待决策数值
 
-以下三值归属 binding_health 模块（Issue #5512 引入，Issue #6683 语义重定义，
-本 MR 批次伞 Issue #5469 一族），已 env 化（`BINDING_SWEEP_ALERT_WINDOW` /
-`BINDING_SWEEP_ALERT_TTL` / `BINDING_SWEEP_MAX_KEYS`，越界回落默认）：
+以下数值归属 binding_health 模块（Issue #5512 引入，Issue #6683 语义重定义，
+本 MR 批次伞 Issue #5469 一族）。`_SWEEP_ALERT_WINDOW` 与 `_SWEEP_MAX_KEYS`
+已 env 化（`BINDING_SWEEP_ALERT_WINDOW` / `BINDING_SWEEP_MAX_KEYS`，越界回落
+默认）；`_SWEEP_ALERT_TTL` 已定案为静默期派生值，不再 env 化：
 
 - `_SWEEP_ALERT_WINDOW = 300`（`src/domains/runtime/engine/binding_health.py`，
   `sweep_alert_window()` 定义处）：
@@ -20,11 +21,12 @@
   <undecided: 需要巡检告警频次与告警重复率测量（重述间隔的抑制收益
   vs 新事件被延迟暴露的时延）>。当前 300s 为临时工程占位（非 measured 值），
   上界 3600 同为工程占位。
-- `_SWEEP_ALERT_TTL = 86400`（同上，`sweep_alert_ttl()` 定义处）：
-  #6683 起默认 3600→86400（对齐 24h 同键静默期），语义改为「淘汰前同键
-  静默驻留时长」，上界放宽至 604800。
-  <undecided: 需要 (repo, scene, agent) 组合规模分布与巡检状态驻留内存的
-  测量定案>。
+- `_SWEEP_ALERT_TTL`（同上，`sweep_alert_ttl()` 定义处）：
+  #6683 起语义改为「淘汰前同键静默驻留时长」。**已定案**：取值由静默期派生
+  （`_silence_seconds()` = 24h），来源为明确业务要求——Issue #6683 验收口径
+  「同键 24h emit ≤ 1」（`docs/issue-6683/spec.md`）。静默未满即淘汰会让键按
+  「首见」重发，超过静默期则无抑制收益，且条目数已由 `sweep_max_keys()` 封顶；
+  故不再设 604800 上界，也不再 env 化。
 - `_SWEEP_MAX_KEYS = 512`（同上，`sweep_max_keys()` 定义处）：
   #6683 起容量淘汰的键降级为影子记录（保留 phase/first_seen/last_emit），
   重建键继承先前 last_emit 续算静默，不再因淘汰按「首见」重发。

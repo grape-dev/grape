@@ -28,10 +28,9 @@ _DEGRADE_ENV = "BINDING_UNCLAIMED_DEGRADE_THRESHOLD"
 
 # 周期巡检告警（Issue #6683）：emit 语义为「状态边沿触发 + 24h 同键静默」，
 # 稳态只输出每轮一行汇总；跨副本经 cleanup._ReplicaLock（MySQL GET_LOCK）单发。
-# 三个数值均为临时工程占位（非 measured），env 可覆盖；定案证据缺口见
-# docs/issue-5469/pending-values.md。
+# 窗口/容量为临时工程占位（非 measured），env 可覆盖；定案证据缺口见
+# docs/issue-5469/pending-values.md。TTL 由静默期派生（见 sweep_alert_ttl），不再 env 化。
 _SWEEP_ALERT_WINDOW_ENV = "BINDING_SWEEP_ALERT_WINDOW"
-_SWEEP_ALERT_TTL_ENV = "BINDING_SWEEP_ALERT_TTL"
 _SWEEP_MAX_KEYS_ENV = "BINDING_SWEEP_MAX_KEYS"
 _SWEEP_INTERVAL_ENV = "BINDING_HEALTH_SWEEP_INTERVAL"
 
@@ -130,10 +129,12 @@ def sweep_alert_window() -> int:
     return max(cfg, interval)
 
 
-# <undecided: TTL 语义已在 #6683 改为「淘汰前同键静默驻留时长」，默认对齐 24h
-# 静默期；数值定案仍缺测量证据，见 docs/issue-5469/pending-values.md>
+# TTL = 淘汰前同键静默驻留时长。它只承担静默状态驻留：静默未满即淘汰会让键
+# 按「首见」重发，超过静默期则无额外抑制收益（活跃/影子条目数已由
+# sweep_max_keys() 另行封顶）。故取值锚定静默期本身，来源为 Issue #6683 验收
+# 口径「同键 24h emit ≤ 1」（docs/issue-6683/spec.md），不再保留无出处的 604800 上界。
 def sweep_alert_ttl() -> int:
-    return _int_env(_SWEEP_ALERT_TTL_ENV, 86400, 600, 604800)
+    return _silence_seconds()
 
 
 def sweep_max_keys() -> int:

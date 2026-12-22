@@ -468,6 +468,19 @@ class _FakeClock:
         return self.now
 
 
+def test_sweep_alert_ttl_anchored_to_silence(monkeypatch):
+    """TTL 取值须锚定静默期（业务要求 24h），不得是无出处的 604800 上界。
+
+    回归 B2 数值闸门：TTL 只承担静默驻留，若重新引入可放大的上界占位，
+    淘汰前驻留时长会脱离验收口径。
+    """
+    bh = _reset_bh_state(monkeypatch)
+    monkeypatch.delenv("BINDING_SWEEP_ALERT_TTL", raising=False)
+    assert bh.sweep_alert_ttl() == bh._silence_seconds() == 86400
+    monkeypatch.setenv("BINDING_SWEEP_ALERT_TTL", "604800")
+    assert bh.sweep_alert_ttl() == bh._silence_seconds()
+
+
 def test_same_key_emits_once_within_24h(monkeypatch):
     """6 轮稳态同一键：首见 emit 1 次，其余全部静默累计 suppressed。"""
     bh = _reset_bh_state(monkeypatch)

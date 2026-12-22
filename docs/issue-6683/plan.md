@@ -15,7 +15,7 @@
 - 单测以可注入的 FakeLock 模拟 4 副本 × 6 轮竞争，并覆盖 legacy/own 两种锁语义与副本轮换后继承共享基线。
 
 ## 常量
-- `sweep_alert_ttl()` 默认 86400（上界 604800）；`sweep_alert_window()` = max(配置, 巡检间隔)，接入 emit 静默下限；`_SWEEP_SILENCE_SECONDS=86400` 为代码常量（验收口径，非配置面）。
+- `sweep_alert_ttl()` 由静默期派生（= `_silence_seconds()` = 24h，来源为验收口径），不再 env 化或无出处上界；`sweep_alert_window()` = max(配置, 巡检间隔)，接入 emit 静默下限；`_SWEEP_SILENCE_SECONDS=86400` 为代码常量（验收口径，非配置面）。
 
 ## 观测
 - 汇总行（WARNING，仅持锁副本、每轮 ≤1 行）：
