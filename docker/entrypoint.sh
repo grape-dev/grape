@@ -31,6 +31,10 @@ case "$ROLE" in
     # uvicorn 多 worker 会让每个子进程各起一套认领器与线程池，同一任务被重复认领；
     # 并发调执行池，不调 uvicorn worker 数。
     WORKERS="${GRAPE_WORKERS:-1}"
+    # Issue #7697：Android/Gradle 工具链默认落点，与镜像预置层、compose 注入一致
+    export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/opt/gradle-user-home}"
+    export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+    export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
     ;;
   insight)
     APP="src.api.grape_insight_server:app"; PORT="${GRAPE_PORT:-38084}"
@@ -103,6 +107,25 @@ if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
   printf '{"server_base_url":"%s","webhook_url":"%s"}\n' "${PUBLIC_BASE_URL%/}" "$_webhook" \
     > /app/configs/server-config.json
   echo "[entrypoint] server-config.json written from PUBLIC_BASE_URL" >&2
+fi
+
+# Issue #7697：worker 启动时检查 Gradle 8.13 / Android SDK 35 可用性。缺失只告警不阻断启动
+# （预检自身快速返回，避免把环境缺失留到构建超时）；非 worker 角色不检查。
+if [ "$ROLE" = "worker" ]; then
+  _ENTRY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  _ANDROID_CHECK="$_ENTRY_DIR/../scripts/check_gradle_android_env.py"
+  if [ -f "$_ANDROID_CHECK" ] && command -v python3 >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      _ANDROID_PREFLIGHT=(timeout 10 python3 "$_ANDROID_CHECK" --json)
+    else
+      _ANDROID_PREFLIGHT=(python3 "$_ANDROID_CHECK" --json)
+    fi
+    if _ANDROID_PREFLIGHT_OUT="$("${_ANDROID_PREFLIGHT[@]}" 2>&1)"; then
+      :
+    else
+      echo "[entrypoint] warning: android toolchain preflight failed: ${_ANDROID_PREFLIGHT_OUT}" >&2
+    fi
+  fi
 fi
 
 # shellcheck disable=SC2086

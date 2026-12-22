@@ -10,6 +10,7 @@
 #     [--root] \
 #     [--engine auto|opencode|hermes|none]
 #     [--service-name <unit-name>]
+#     [--with-android-toolchain]   # Issue #7697：可选预置 Gradle 8.13 / Android SDK 35
 #
 # 同机多 worker（Issue #3418）：每个安装目录是一个独立实例。systemd unit 名默认按实例
 # 派生（普通 worker: runtime-agent-<dir 哈希>，沙箱: sandbox-worker-<cred_uid8>），
@@ -63,6 +64,7 @@ DEVICE=""
 INSTALL_DIR=""
 ROOT_MODE=0
 SERVICE_NAME_ARG="${SERVICE_NAME:-}"
+WITH_ANDROID_TOOLCHAIN="${GRAPE_INSTALL_ANDROID_TOOLCHAIN:-0}"
 _DIR_ARG_EXPLICIT=0
 
 while [ $# -gt 0 ]; do
@@ -72,6 +74,7 @@ while [ $# -gt 0 ]; do
     --device)  DEVICE="$2"; shift 2 ;;
     --dir)     INSTALL_DIR="$2"; _DIR_ARG_EXPLICIT=1; shift 2 ;;
     --service-name) SERVICE_NAME_ARG="$2"; shift 2 ;;
+    --with-android-toolchain) WITH_ANDROID_TOOLCHAIN=1; shift ;;
     --root)    ROOT_MODE=1; shift ;;
     # [spec §4.2] --type/--platform 已删除（whoami 派生）——显式报错引导而非
     # 静默忽略，防旧文档命令装错形态。--dir 保留（原有参数，2026-11-12 裁定）。
@@ -1421,6 +1424,35 @@ if command -v codegraph >/dev/null 2>&1; then
 else
   log "Warning: codegraph check FAILED ('codegraph --version' not available); worker runs fine, knowledge baseline will be degraded"
 fi
+
+# ===== 5.9b Android/Gradle 工具链（可选，Issue #7697）=====
+# 默认不安装（主机形态按需启用）；显式 --with-android-toolchain 或
+# GRAPE_INSTALL_ANDROID_TOOLCHAIN=1 时调用随包幂等安装脚本，并把结果路径写入
+# runtime.env 供 worker 进程继承。失败只告警不阻断注册，运行期预检显式报 env_missing。
+install_android_toolchain() {
+  if [ "$WITH_ANDROID_TOOLCHAIN" != "1" ]; then
+    log "Android/Gradle toolchain not requested (pass --with-android-toolchain to preinstall)"
+    return 0
+  fi
+  if [ ! -f "$INSTALL_DIR/scripts/install-android-toolchain.sh" ]; then
+    log "Warning: scripts/install-android-toolchain.sh missing from package (skip optional Android toolchain install)"
+    return 0
+  fi
+  log "Installing Android/Gradle toolchain (Gradle ${GRADLE_VERSION:-8.13}, Android SDK ${ANDROID_COMPILE_SDK:-35})..."
+  if bash "$INSTALL_DIR/scripts/install-android-toolchain.sh" --prefix "${ANDROID_TOOLCHAIN_PREFIX:-/opt}"; then
+    log "Android/Gradle toolchain installed"
+    if ! grep -q '^ANDROID_HOME=' "$ENV_FILE" 2>/dev/null; then
+      printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nGRADLE_USER_HOME=%s\n' \
+        "${ANDROID_HOME:-${ANDROID_TOOLCHAIN_PREFIX:-/opt}/android-sdk}" \
+        "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_TOOLCHAIN_PREFIX:-/opt}/android-sdk}}" \
+        "${GRADLE_USER_HOME:-${ANDROID_TOOLCHAIN_PREFIX:-/opt}/gradle-user-home}" >> "$ENV_FILE"
+    fi
+  else
+    log "Warning: Android/Gradle toolchain install failed; run scripts/install-android-toolchain.sh manually, preflight will report env_missing until then"
+  fi
+  return 0
+}
+install_android_toolchain
 
 
 # ===== 后台启动：真脱离父会话（容器 `curl | bash` 场景必修，2026-11-20）=====

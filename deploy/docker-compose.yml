@@ -176,6 +176,18 @@ services:
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
+      # Issue #7697：Android/Gradle 工具链（镜像预置层）与依赖缓存；全部带默认值，
+      # 未配置时行为与现状一致。
+      - GRADLE_USER_HOME=${GRADLE_USER_HOME:-/opt/gradle-user-home}
+      - ANDROID_HOME=${ANDROID_HOME:-/opt/android-sdk}
+      - ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/opt/android-sdk}
+      - GRADLE_DIST_URL=${GRADLE_DIST_URL:-}
+      - GRADLE_MIRROR=${GRADLE_MIRROR:-}
+      - ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK:-35}
+      - ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-35.0.0}
+      - ANDROID_CMDLINE_TOOLS_URL=${ANDROID_CMDLINE_TOOLS_URL:-}
+      - HTTP_TIMEOUT=${HTTP_TIMEOUT:-120}
+      - HTTP_RETRY=${HTTP_RETRY:-3}
     env_file:
       - path: ../.env
         required: false
@@ -183,6 +195,8 @@ services:
       - grape-data:/app/data
       # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
+      # Issue #7697：Gradle 依赖/分发包缓存卷（首次创建由镜像预置层复制内容）
+      - grape-gradle-cache:/opt/gradle-user-home
       # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
       # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
       # entrypoint 对 worker 跳过写盘。
@@ -270,3 +284,4 @@ services:
 volumes:
   grape-data:
   grape-audit:
+  grape-gradle-cache:
