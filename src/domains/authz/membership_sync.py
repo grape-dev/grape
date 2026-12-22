@@ -11,7 +11,51 @@ from src.domains.authz import db, service
 from src.kernel.config import log
 
 _ROLE_BUNDLE = {"owner": "org-owner", "admin": "org-admin", "member": "org-member"}
-_ORG_BUNDLES = tuple(_ROLE_BUNDLE.values())
+_ORG_BUNDLES = tuple(_ROLE_BUNDLE.values()) + ("personal-owner",)
+
+
+def _owner_bundle(org_id: str) -> str:
+    """个人空间 owner 用 personal-owner（仅 org.* + repo.*.read），团队保持 org-owner。"""
+    try:
+        from src.domains.mgmt.user.org_db import is_org_personal
+        if is_org_personal(org_id):
+            return "personal-owner"
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"authz owner bundle lookup failed org={org_id}: {exc}")
+    return "org-owner"
+
+
+def owner_bundle_for_org(org_id: str) -> str:
+    return _owner_bundle(org_id)
+
+
+def migrate_personal_owners(*, dry_run: bool = False) -> dict:
+    """存量个人空间 owner 从 org-owner 切到 personal-owner（幂等；不挂启动）。"""
+    try:
+        from src.domains.mgmt.user import org_db
+        with org_db.db_lock:
+            c = org_db.db.cursor()
+            c.execute(
+                "SELECT id, owner_id FROM organization"
+                " WHERE is_personal=1 AND COALESCE(owner_id,'')!=''"
+            )
+            rows = c.fetchall()
+            org_db.db.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"personal owner migration scan failed: {exc}")
+        return {"dry_run": dry_run, "candidates": 0, "switched": 0, "failed": 0, "error": str(exc)}
+    candidates = [(str(r[0]), str(r[1])) for r in rows if r and r[0] and r[1]]
+    out = {"dry_run": dry_run, "candidates": len(candidates), "switched": 0, "failed": 0}
+    if dry_run:
+        return out
+    for org_id, owner_id in candidates:
+        try:
+            sync_owner(org_id, owner_id)
+            out["switched"] += 1
+        except Exception as exc:  # noqa: BLE001
+            out["failed"] += 1
+            log.warning(f"personal owner migration failed org={org_id}: {exc}")
+    return out
 
 
 def _subject(ref: str) -> dict | None:
@@ -79,7 +123,7 @@ def sync_owner(org_id: str, user_id: str) -> None:
     if not org_id or not user_id:
         return
     try:
-        converge_role(f"grape:{user_id}", org_id, "org-owner")
+        converge_role(f"grape:{user_id}", org_id, _owner_bundle(org_id))
     except Exception as exc:  # noqa: BLE001
         log.warning(f"authz sync_owner failed org={org_id} user={user_id}: {exc}")
 
@@ -87,6 +131,8 @@ def sync_owner(org_id: str, user_id: str) -> None:
 def sync_member(org_id: str, user_id: str, role: str) -> None:
     """成员新增/角色变更：收敛到唯一组织角色（先授后撤，避免最后 owner 保护）。"""
     bundle = _ROLE_BUNDLE.get(str(role or "").lower())
+    if str(role or "").lower() == "owner":
+        bundle = _owner_bundle(org_id)
     if not bundle or not org_id or not user_id:
         return
     try:

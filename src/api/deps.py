@@ -984,6 +984,158 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to access this repository"})
 
 
+
+# 读守卫影子观察缓存：仅用于 shadow 模式去重，不影响任何判定结果。
+_READ_SHADOW_TTL_S = 60
+_READ_SHADOW_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_READ_SHADOW_LOCK = threading.Lock()
+
+
+def _observe_read_shadow(user: dict, capability: str, repo_key: str, source: str) -> None:
+    """关系/成员命中时记录“如按 authz 判定会怎样”，只观察不拦截。"""
+    from src.api import authz_pep
+    from src.api.authz_pep_guard import resolve_repo_scope, subject_for
+
+    if authz_pep.mode_for(capability) != "shadow":
+        return
+    subject, actor, credential = subject_for(user)
+    cache_key = (subject, capability, str(repo_key or "").lower())
+    now = time.time()
+    with _READ_SHADOW_LOCK:
+        cached = _READ_SHADOW_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return
+    scope = resolve_repo_scope(repo_key)
+    if not scope:
+        log.warning(f"[AUTHZ_READ] shadow scope unresolved cap={capability} repo={repo_key} source={source}")
+        return
+    try:
+        res = authz_pep.check(
+            subject=subject, capability=capability, scope=scope,
+            actor=actor, credential=credential,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 影子观察失败不得影响请求
+        log.warning(f"[AUTHZ_READ] shadow observe failed cap={capability} repo={repo_key}: {exc}")
+        return
+    with _READ_SHADOW_LOCK:
+        if len(_READ_SHADOW_CACHE) > 1024:
+            _READ_SHADOW_CACHE.clear()
+        _READ_SHADOW_CACHE[cache_key] = (now + _READ_SHADOW_TTL_S, res)
+    if not res.get("allow"):
+        log.warning(
+            f"[AUTHZ_READ] shadow would-deny subject={subject} cap={capability} "
+            f"scope={scope} source={source} reason={res.get('reason')}"
+        )
+
+
+def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
+    """仓库读统一守卫：关系 ∪ 组织成员 ∪ authz 绑定，影子期记录但不破坏现状。
+
+    顺序：
+    1. session_token：直接放行，仓库作用域由业务层 session_repo_scope 负责；
+    2. api_key：只走 authz 能力，不继承 user_repos / 成员关系；
+    3. user_repos 关系命中 → 放行（shadow 下额外观察 PDP 结论）；
+    4. 所属组织成员且本组织托管仓 → 放行（同上观察）；
+    5. 前两步未命中：已托管才解析 scope 走 authz；未托管报 unhosted；scope 解析失败 fail-closed。
+    """
+    from src.api import authz_pep
+    from src.api.authz_context import current_capability
+    from src.api.auth_caps import API_KEY, SESSION_TOKEN, auth_type_of
+    from src.api.authz_pep_guard import resolve_repo_scope, subject_for, _unresolved_scope_error
+    from src.kernel.repo_key import to_repo_key
+
+    auth = auth_type_of(user)
+    cap = str(capability or current_capability.get() or "").strip()
+    rk = to_repo_key(repo_key)
+
+    if auth == SESSION_TOKEN:
+        # 会话 token 的仓库作用域属于业务层：既有 session_repo_scope 负责
+        # 「会话仓 ∪ 场景关联仓」及历史空绑定兼容，本守卫不重复判断。
+        return
+
+    if auth == API_KEY:
+        if not cap:
+            if authz_pep.mode() == "enforce":
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "API_KEY_CAPABILITY_REQUIRED",
+                    "message": "API Key 需要显式能力绑定才能访问仓库",
+                })
+            log.warning("[AUTHZ] shadow api key capability missing; allow (observe only)")
+            return
+        scope = resolve_repo_scope(rk)
+        if not scope:
+            if authz_pep.mode() == "off":
+                return
+            raise _unresolved_scope_error(cap)
+        # API Key 只走 authz，不继承关系/成员；沿用 authorize 的 off/shadow/enforce 档位。
+        subject, actor, credential = subject_for(user)
+        try:
+            allow, res = authz_pep.authorize(
+                subject=subject, capability=cap, scope=scope,
+                actor=actor, credential=credential,
+            )
+        except authz_pep.AuthzUnavailable as exc:
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                "message": str(exc)[:200], "capability": cap, "scope": scope,
+            }) from exc
+        if not allow:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "PERMISSION_DENIED",
+                "reason": res.get("reason") or "DENY",
+                "capability": cap, "scope": scope,
+            })
+        return
+
+    uid = str(user.get("id") or "")
+    if not uid or not repo_key:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "No permission to access this repository",
+        })
+
+    if _mgmt_pub.has_user_repo_relation(uid, rk):
+        _observe_read_shadow(user, cap, rk, "user_repos")
+        return
+    if _mgmt_pub.repo_readable_by_membership(uid, rk):
+        _observe_read_shadow(user, cap, rk, "org_member")
+        return
+
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(rk):
+        raise UnhostedRepoError(repo_key=repo_key)
+    scope = resolve_repo_scope(rk)
+    if not scope:
+        raise _unresolved_scope_error(cap)
+    m = authz_pep.mode_for(cap)
+    if m == "off":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "No permission to access this repository",
+        })
+    subject, actor, credential = subject_for(user)
+    try:
+        res = authz_pep.check(
+            subject=subject, capability=cap, scope=scope,
+            actor=actor, credential=credential,
+        )
+    except authz_pep.AuthzUnavailable as exc:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+            "message": str(exc)[:200], "capability": cap, "scope": scope,
+        }) from exc
+    if not res.get("allow"):
+        if m == "shadow":
+            log.warning(
+                f"[AUTHZ_READ] shadow deny subject={subject} cap={cap} "
+                f"scope={scope} reason={res.get('reason')}"
+            )
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "reason": res.get("reason") or "DENY",
+            "capability": cap, "scope": scope,
+        })
+
 def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> None:
     """仓库写闸门：可见不等于可写（Issue #6981 · ORG-02）。
 
@@ -1052,11 +1204,9 @@ def _repo_write_denied(capability: str, repo_key: str, reason: str) -> HTTPExcep
 
 
 def _repo_scope(repo_key: str) -> str:
-    """repo_key → authz 作用域 `org:<org_id>/repo:<repo>`（组织解析与 PEP 同源）。"""
-    from src.api.authz_pep_guard import _resolve_org_id
-    from src.kernel.repo_key import parse_repo_key
-    _provider, owner, repo = parse_repo_key(repo_key)
-    return f"org:{_resolve_org_id(owner, repo) or owner}/repo:{repo}"
+    """repo_key → authz 作用域 `org:<org_id>/repo:<repo>`（唯一解析算法，失败返回空串）。"""
+    from src.api.authz_pep_guard import resolve_repo_scope
+    return resolve_repo_scope(repo_key)
 
 
 def _repo_capability_grants(user: dict, capability: str, repo_key: str) -> tuple[bool, str]:

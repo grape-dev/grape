@@ -234,14 +234,8 @@ def _is_api_key(user: dict) -> bool:
 def _require_scene_repo_read(user: dict, repo_key: str) -> None:
     if not repo_key:
         return
-    if _is_api_key(user):
-        from src.api.authz_pep_guard import guard_repo
-        from src.kernel.repo_key import split_owner_repo
-        owner, repo = split_owner_repo(repo_key)
-        guard_repo(user, "repo.scene.read", owner, repo)
-        return
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import guard_repo_read
+    guard_repo_read(user, "repo.scene.read", repo_key)
 
 
 def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo.scene.update") -> None:

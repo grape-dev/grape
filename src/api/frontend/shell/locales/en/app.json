@@ -828,7 +828,12 @@
     "beta_hint_text": "This capability is in beta. Please apply for the beta whitelist before using it.",
     "beta_hint_apply": "Apply for beta whitelist",
     "beta_email_synced": "Your beta application email {email} has been linked as your account security email and can be used for email login and password recovery.",
-    "beta_email_conflict": "Your beta application email {email} was not automatically applied to your current security email (another usable email already exists, or this email is taken). Change your email manually if you want to use it."
+    "beta_email_conflict": "Your beta application email {email} was not automatically applied to your current security email (another usable email already exists, or this email is taken). Change your email manually if you want to use it.",
+    "source_vcs": "VCS role sync",
+    "source_link_org": "Org link (legacy)",
+    "source_personal": "Personal default",
+    "source_system": "System",
+    "source_manual": "Manual grant"
   },
   "error": {
     "TOKEN_EXPIRED": "Your token has expired or been revoked. Please re-bind your token in Settings.",

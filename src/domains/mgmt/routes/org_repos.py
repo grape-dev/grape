@@ -570,6 +570,11 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     )
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
+    try:
+        from src.domains.authz.vcs_role_sync import sync_user_repo
+        sync_user_repo(user["id"], repo_key, trigger="org-bind")
+    except Exception as exc:  # noqa: BLE001 - 权限同步不得阻断关联业务
+        log.warning(f"org repo bind vcs role sync failed org={org_id} repo={repo_key}: {exc}")
     return _repo_payload(row)
 
 

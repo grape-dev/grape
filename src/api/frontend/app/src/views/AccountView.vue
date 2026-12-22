@@ -446,6 +446,7 @@
                 <details v-for="b in group.roles" :key="b.scope_ref + b.bundle_code" class="myperm-role">
                   <summary class="myperm-role-name">
                     {{ b.bundle_name || b.bundle_code }}
+                    <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
                     <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
                   </summary>
                   <div class="myperm-caps">
@@ -457,6 +458,7 @@
                   <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
                     <summary class="myperm-role-name">
                       {{ b.bundle_name || b.bundle_code }}
+                      <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
                       <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
                     </summary>
                     <div class="myperm-caps">
@@ -613,6 +615,11 @@ const DEFAULTS = {
   my_permissions_org: '组织级',
   my_permissions_repo: '仓库',
   my_permissions_empty: '当前组织没有生效的角色绑定',
+  source_vcs: 'VCS 角色同步',
+  source_link_org: '组织关联（历史）',
+  source_personal: '个人空间默认',
+  source_system: '系统',
+  source_manual: '手工授权',
   capability_count: '{n} 项能力',
   platform_scope: '平台',
   basic_info: '基本信息',
@@ -2392,6 +2399,14 @@ const myPermissionGroups = computed(function () {
   })
   return groups
 })
+function bindingSource(grantedBy) {
+  const g = String(grantedBy || '')
+  if (g === 'vcs-role-sync') return t('source_vcs')
+  if (g === 'link-org') return t('source_link_org')
+  if (g === 'personal-default') return t('source_personal')
+  if (g === 'system' || !g) return t('source_system')
+  return t('source_manual')
+}
 function loadMyPermissions() {
   tabLoading.value = true
   tabError.value = ''
@@ -2842,6 +2857,13 @@ onMounted(function () {
   font-size: 11px;
   font-weight: 400;
   color: var(--c-text-2);
+}
+.myperm-source {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--c-text-2);
+  opacity: 0.85;
 }
 .myperm-caps {
   display: flex;

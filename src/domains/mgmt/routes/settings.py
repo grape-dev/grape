@@ -1146,9 +1146,9 @@ def _credential_state_fields(repo_key: str) -> dict:
 def get_gitcode_repo_config(owner: str, repo: str,
                             provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                             user: dict = Depends(require_no_session_token)):
-    from src.api.deps import check_repo_access as _check_repo_read
+    from src.api.deps import guard_repo_read as _guard_repo_read
     from src.kernel.repo_key import to_repo_key as _to_repo_key
-    _check_repo_read(user, _to_repo_key(f"{owner}/{repo}"))
+    _guard_repo_read(user, "repo.settings.read", _to_repo_key(f"{owner}/{repo}"))
     # Issue #4246：仓库级读接口统一先做托管校验——未托管一律 403 code=unhosted。
     from src.domains.mgmt.repo_hosting import ensure_repo_hosted
     ensure_repo_hosted(owner, repo)
@@ -5979,8 +5979,8 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
     from src.kernel.session_manager import db, db_lock
     if not repo_key:
         return {"credentials": []}
-    from src.api.deps import check_repo_access as _check_repo_read
-    _check_repo_read(user, repo_key)
+    from src.api.deps import guard_repo_read as _guard_repo_read
+    _guard_repo_read(user, "repo.settings.read", repo_key)
     from src.kernel.bulk_read import reader
     with reader() as c:
         rows = c.execute("SELECT id, engine_type, provider, api_key_enc, base_url, model, enabled, updated_by, updated_at "
