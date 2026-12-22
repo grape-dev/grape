@@ -25,21 +25,21 @@
   定案所需证据：单进程常驻内存预算（每键开销 × 容量上限）+ 生产缓存键基数峰值
   测量；定案后本条改为定案记录，代码注释同步移除 `<undecided: …>` 占位。
 
-- `STATE_CACHE_MAX_ENTRIES = 4096`（`src/domains/runtime/vcs/pr_read_ledger.py`，
+- `STATE_CACHE_MAX_ENTRIES = 4096`（`src/domains/runtime/vcs/pr_read_ledger.py:45`，
   定义处，env `GRAPE_PR_READ_LEDGER_CACHE_MAX_ENTRIES` 可覆盖）：
   `<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>`——与 pr_resync 的
   4096 档位一致，暂作临时工作值。来源：Issue #7549 PR 读台账缓存上限（B2 取证）。
   定案所需证据：单进程常驻内存预算（每键开销 × 容量上限）+ 生产缓存键基数峰值
   测量；定案后本条改为定案记录，代码注释同步移除 `<undecided: …>` 占位。
 
-- `NOTE_THROTTLE_MAX_ENTRIES = 4096`（`src/domains/runtime/vcs/pr_read_ledger.py`，
+- `NOTE_THROTTLE_MAX_ENTRIES = 4096`（`src/domains/runtime/vcs/pr_read_ledger.py:49`，
   定义处，env `GRAPE_PR_READ_LEDGER_NOTE_CACHE_MAX_ENTRIES` 可覆盖）：
   `<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>`——台账写节流表按
   稳态键基数设容量上限，暂作临时工作值。
   定案所需证据：单进程常驻内存预算（每键开销 × 容量上限）+ 生产写台账键基数峰值
   测量；定案后本条改为定案记录，代码注释同步移除 `<undecided: …>` 占位。
 
-- `_SCAN_TTL = 60.0`（`src/domains/runtime/engine/opencode_state_maintenance.py`，
+- `_SCAN_TTL = 60.0`（`src/domains/runtime/engine/opencode_state_maintenance.py:95`，
   定义处）：`<undecided: 需要单进程状态库扫描耗时与调用频率测量>`——扫描结果
   进程内 TTL 缓存窗口，暂作临时工作值。
   定案所需证据：单进程状态库扫描耗时（目录/文件规模 × 单次扫描耗时）+ 指标采集
