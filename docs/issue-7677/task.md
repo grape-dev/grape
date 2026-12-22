@@ -2,7 +2,7 @@
 
 | 项 | 状态 | 落点 |
 |---|---|---|
-| 锁外候选字段批量预取 + runtime 守卫快照 | 完成 | `service.py` `_claim_review_rows` / `_claim_guard_snapshot` / `_claim_busy_sessions` |
+| 锁外候选字段批量预取 + runtime 守卫快照 | 完成 | `service.py` `_claim_review_rows` / `_claim_guard_snapshot` / `_active_session_snapshot` |
 | 纯 Python 预筛有序队列（fail-closed） | 完成 | `service.py` `_claim_row_skip_reason` / `_claim_prepare_candidates` |
 | 锁内批量复核 + 原子条件 UPDATE | 完成 | `service.py` `claim()` 非 bound 分支 |
 | 门禁：逐候选 SQL 放大规则 | 完成 | `scripts/check_lock_heavy_ops.py` |

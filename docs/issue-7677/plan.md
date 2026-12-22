@@ -9,12 +9,12 @@
   issue_session_id/agent_session_id`。
 - `_claim_guard_snapshot(cursor, runtime_id)`：`engine_uid`、`load_engine_tags`、
   `_disk_guard_decision` 各一次。
-- `_claim_busy_sessions(cursor)`：一条快照，按 `_session_serial_conds_split` 的两支互斥
+- `_active_session_snapshot(cursor)`：一条快照，按 `_session_serial_conds_split` 的两支互斥
   口径拆成 issue/agent 集合。
 - `_claim_row_skip_reason(row, runtime_id, allow_broadcast, snapshot)`：纯 Python 判定
   状态/路由/广播/selector/磁盘/名单/uid/会话串行槽，锁外预筛与锁内复核共用。
 - `_claim_prepare_candidates`：锁外取数 + 快照 + 预筛；异常返回空队列（fail-closed）。
-- `claim()` 锁内：`_claim_review_rows(c, _cand)` + `_claim_busy_sessions(c)` 后逐候选
+- `claim()` 锁内：`_claim_review_rows(c, _cand)` + `_active_session_snapshot(c)` 后逐候选
   纯 Python 复核，首个通过者执行既有条件 UPDATE；失败内存顺延。
 
 磁盘判定与候选无关，锁外按 runtime 记账一次；锁内复核不再重复计数。
