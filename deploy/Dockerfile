@@ -19,6 +19,13 @@ ARG HTTP_TIMEOUT=120
 ARG HTTP_RETRY=3
 ARG INSTALL_ANDROID_TOOLCHAIN=true
 
+# 版本口径必须同时落到运行期：安装层吃 build-arg，运行期预检
+# （scripts/check_gradle_android_env.py）只读 ENV。缺这几行时用 build-arg 改了版本/SDK
+# 的镜像，预检仍按脚本默认值判定并误报 env_missing。
+ENV GRADLE_VERSION=${GRADLE_VERSION} \
+    ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK} \
+    ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}
+
 # 系统依赖——gcc/g++ 编译 C 扩展（bcrypt/cffi 等）
 # git/curl/ca-certificates：模板同步（scripts/sync_templates.sh 走 git clone）、
 # 配置种子兜底下载、TLS 证书链

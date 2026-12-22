@@ -172,6 +172,39 @@ RUN mkdir -p /app/data/community_uploads /home/grape/.config/opencode \
     && chmod 0750 /home/grape \
     && chmod -R 0750 /app/data
 
+# Issue #7697：worker 镜像预置 OpenJDK 17 + Gradle 8.13 分发包 + Android SDK 35。
+# 只有 GRAPE_PROCESS=worker 的镜像装这一层：其余角色不需要 JVM 与 SDK，装了白占体积。
+# 安装脚本失败只告警并落 .install-failed 标记，构建继续；运行期预检据此报 env_missing。
+# 运行用户是 grape（UID 10001），wrapper 缓存与依赖缓存都写在 GRADLE_USER_HOME 下，
+# 因此整棵树改归属；只读根文件的编排必须把 GRADLE_USER_HOME 挂成卷（compose.yaml worker）。
+# 版本口径同时落 ENV：安装层吃 build-arg，运行期预检只读 ENV，只写一半会误报 env_missing。
+ARG GRADLE_VERSION=8.13
+ARG ANDROID_COMPILE_SDK=35
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG GRADLE_DIST_URL=
+ARG ANDROID_CMDLINE_TOOLS_URL=
+ARG HTTP_TIMEOUT=120
+ARG HTTP_RETRY=3
+ARG INSTALL_ANDROID_TOOLCHAIN=true
+ENV GRADLE_USER_HOME=/opt/gradle-user-home \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    GRADLE_VERSION=${GRADLE_VERSION} \
+    ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK} \
+    ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}
+
+RUN if [ "${GRAPE_PROCESS}" = "worker" ] && [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip \
+      && rm -rf /var/lib/apt/lists/*; \
+      GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
+      ANDROID_CMDLINE_TOOLS_URL="${ANDROID_CMDLINE_TOOLS_URL}" \
+      HTTP_TIMEOUT="${HTTP_TIMEOUT}" HTTP_RETRY="${HTTP_RETRY}" \
+        bash /app/scripts/install-android-toolchain.sh --prefix /opt \
+        || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; \
+      chown -R grape:grape /opt/gradle-user-home /opt/android-sdk 2>/dev/null || true; \
+    fi
+
 USER grape
 
 # 不声明 VOLUME：卷由编排接管（compose.yaml 的 volumes 段）。镜像层声明会让

@@ -176,18 +176,15 @@ services:
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
-      # Issue #7697：Android/Gradle 工具链（镜像预置层）与依赖缓存；全部带默认值，
-      # 未配置时行为与现状一致。
+      # Issue #7697：Android/Gradle 工具链路径与版本口径。运行期只有一个消费点——
+      # worker 启动预检（scripts/check_gradle_android_env.py）按这些值判定工具链，
+      # 因此只注入它读的键；下载端点/超时重试属构建期 build-arg，不进运行期环境。
       - GRADLE_USER_HOME=${GRADLE_USER_HOME:-/opt/gradle-user-home}
       - ANDROID_HOME=${ANDROID_HOME:-/opt/android-sdk}
       - ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/opt/android-sdk}
-      - GRADLE_DIST_URL=${GRADLE_DIST_URL:-}
-      - GRADLE_MIRROR=${GRADLE_MIRROR:-}
+      - GRADLE_VERSION=${GRADLE_VERSION:-8.13}
       - ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK:-35}
       - ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-35.0.0}
-      - ANDROID_CMDLINE_TOOLS_URL=${ANDROID_CMDLINE_TOOLS_URL:-}
-      - HTTP_TIMEOUT=${HTTP_TIMEOUT:-120}
-      - HTTP_RETRY=${HTTP_RETRY:-3}
     env_file:
       - path: ../.env
         required: false
