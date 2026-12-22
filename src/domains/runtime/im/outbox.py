@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from src.kernel.issue_ident import native_issue_number
 from typing import Any, Optional
@@ -14,11 +15,20 @@ log = logging.getLogger(__name__)
 # 本模块只传「自己这条连接」当执行上下文（单库/测试拓扑复用，自有 DSN 由该域接管）。
 from src.domains.mgmt import public as _mgmt_public
 from src.kernel.user_ids import norm_uid
+from src.kernel import im_dedup_metrics as dedup_metrics
 
 _TABLE = "grape_t_channel_outbound_card"
 
 # 保留期（20261113 性能整改）：sent/failed/expired 超过 N 天物理删除，防止表无限增长。
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = float(os.environ.get("GRAPE_IM_OUTBOX_POLL_INTERVAL", "1.0") or 1.0)
+# 空闲退避上限（Issue #7728）：连续空轮询后 polling 间隔逐步拉长到此上界，
+# 有新行入队（同进程推送唤醒）或认领到行时立即恢复 POLL_INTERVAL。
+MAX_IDLE_POLL_INTERVAL = float(os.environ.get("GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL", "5.0") or 5.0)
+# 租约归属读缓存 TTL：空转轮询每秒重查 lease_owned_installations_by_owner 没有收益，
+# 租约变更最迟在 TTL 后生效（远小于租约扫描 30s 周期）。
+OWNED_CACHE_TTL_SECONDS = 5.0
+# 过期行翻转在 run_once 中按轮降频；TTL_SECONDS=600s，无需每秒扫全表。
+EXPIRE_EVERY_ROUNDS = 10
 BATCH_LIMIT = 50
 MAX_ATTEMPTS = 5
 RETRY_BACKOFF = (1, 2, 4, 8)
@@ -117,6 +127,31 @@ def _conn():
 
 
 
+_WAKE_LOCK = threading.Lock()
+_WAKE_EVENTS: set = set()
+
+
+def _register_wake(loop, ev) -> None:
+    with _WAKE_LOCK:
+        _WAKE_EVENTS.add((loop, ev))
+
+
+def _unregister_wake(loop, ev) -> None:
+    with _WAKE_LOCK:
+        _WAKE_EVENTS.discard((loop, ev))
+
+
+def notify_outbox_wake() -> None:
+    """同进程入队推送唤醒：本进程 consumer 立即醒来，跨进程由轮询兜底。"""
+    with _WAKE_LOCK:
+        targets = list(_WAKE_EVENTS)
+    for loop, ev in targets:
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except Exception:
+            pass
+
+
 def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
             channel_chat_id: str, payload: dict, expires_at: str,
             status: str = "pending", last_error: str = "",
@@ -136,9 +171,12 @@ def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
              now, expires_at, last_error, now, now),
         )
         conn.commit()
-        return (getattr(cur, "rowcount", 0) or 0) > 0
+        ok = (getattr(cur, "rowcount", 0) or 0) > 0
     finally:
         conn.close()
+    if ok:
+        notify_outbox_wake()
+    return ok
 
 
 def _row_to_dict(row) -> dict:
@@ -204,9 +242,11 @@ def owned_installations(instance_id: str) -> list[tuple]:
     return [(str(r[0]), str(r[1] or "")) for r in rows or []]
 
 
-def claim_batch(instance_id: str, *, now: Optional[str] = None, limit: int = BATCH_LIMIT) -> list[dict]:
+def claim_batch(instance_id: str, *, now: Optional[str] = None,
+                limit: int = BATCH_LIMIT, owned: Optional[list] = None) -> list[dict]:
     now = now or _now_str()
-    owned = owned_installations(instance_id)
+    if owned is None:
+        owned = owned_installations(instance_id)
     if not owned:
         return []
     rows = _pending_rows(now, limit, owned)
@@ -635,6 +675,10 @@ class OutboxConsumer:
         self.instance_id = instance_id or getattr(engine, "instance_id", "") or ""
         self._poll_interval = poll_interval
         self._fail_streak = 0
+        self._idle_streak = 0
+        self._owned_cache: list = []
+        self._owned_at = 0.0
+        self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self._stopped = asyncio.Event()
         # 暂停期 deferral INFO 的窗口状态（积压行数变化或窗口滚动才再打一条）
@@ -661,33 +705,53 @@ class OutboxConsumer:
         # WAL/SHM 失效场景下 DB 操作经 stale-aware 连接自动重连；若重建后仍失败
         # （库本体暂不可用），退避避免空转打日志。认领态（pending→sending）持久
         # 化在库中，重连恢复后从上次位点继续，不会重复投递。
-        while not self._stopped.is_set():
-            wait = self._poll_interval
-            try:
-                await self.run_once()
-                self._fail_streak = 0
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                # Issue #3251：DB 打开失败已在 _connect 层按路径一次性 ERROR，
-                # 消费轮不再逐轮 WARNING 刷屏（曾 2.5h 刷 5005 条拖死事件循环）。
-                if getattr(e, "_db_open_logged", False):
-                    log.debug("[outbox] consumer round skipped (db open failure already reported): %s", e)
-                else:
-                    log.warning("[outbox] consumer round failed: %s", e)
-                # Issue #3588：连续失败退避（1x/2x/4x 封顶），成功时在 run() 头部复位。
-                self._fail_streak += 1
-                wait = consumer_backoff_seconds(self._poll_interval,
-                                                 self._fail_streak)
-            try:
-                await asyncio.wait_for(self._stopped.wait(), timeout=wait)
-            except Exception as _e:
-                log.debug(f"src/domains/runtime/im/outbox.py best-effort skipped: {_e}")
+        loop = asyncio.get_running_loop()
+        _register_wake(loop, self._wake)
+        try:
+            while not self._stopped.is_set():
+                wait = self._poll_interval
+                try:
+                    n = await self.run_once()
+                    self._fail_streak = 0
+                    if n:
+                        self._idle_streak = 0
+                    else:
+                        self._idle_streak += 1
+                        factor = 2 ** min(self._idle_streak - 1, 4)
+                        wait = min(self._poll_interval * factor,
+                                   MAX_IDLE_POLL_INTERVAL)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    dedup_metrics.outbox_poll_inc("error")
+                    # Issue #3251：DB 打开失败已在 _connect 层按路径一次性 ERROR，
+                    # 消费轮不再逐轮 WARNING 刷屏（曾 2.5h 刷 5005 条拖死事件循环）。
+                    if getattr(e, "_db_open_logged", False):
+                        log.debug("[outbox] consumer round skipped (db open failure already reported): %s", e)
+                    else:
+                        log.warning("[outbox] consumer round failed: %s", e)
+                    # Issue #3588：连续失败退避（1x/2x/4x 封顶），成功时在 run() 头部复位。
+                    self._fail_streak += 1
+                    wait = consumer_backoff_seconds(self._poll_interval,
+                                                     self._fail_streak)
+                self._wake.clear()
+                try:
+                    await asyncio.wait(
+                        {self._stopped.wait(), self._wake.wait()},
+                        timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                except Exception as _e:
+                    log.debug(f"src/domains/runtime/im/outbox.py best-effort skipped: {_e}")
+                if self._wake.is_set():
+                    self._idle_streak = 0
+                    self._wake.clear()
+        finally:
+            _unregister_wake(loop, self._wake)
         log.info("[outbox] consumer stopped")
 
     async def run_once(self) -> int:
         self._round = getattr(self, "_round", 0) + 1
-        expire_overdue()
+        if self._round % EXPIRE_EVERY_ROUNDS == 1:
+            expire_overdue()
         if PURGE_EVERY_ROUNDS > 0 and self._round % PURGE_EVERY_ROUNDS == 0:
             try:
                 deleted = await asyncio.to_thread(purge_old_rows)
@@ -708,9 +772,17 @@ class OutboxConsumer:
         instance_id = self.instance_id or getattr(engine, "instance_id", "")
         if not instance_id:
             return 0
-        rows = await asyncio.to_thread(claim_batch, instance_id)
+        now = time.monotonic()
+        if now - self._owned_at >= OWNED_CACHE_TTL_SECONDS:
+            self._owned_cache = await asyncio.to_thread(
+                owned_installations, instance_id)
+            self._owned_at = now
+        rows = await asyncio.to_thread(
+            claim_batch, instance_id, owned=self._owned_cache)
         if not rows:
+            dedup_metrics.outbox_poll_inc("idle")
             return 0
+        dedup_metrics.outbox_poll_inc("claimed")
         from src.domains.runtime.im.notify import _deliver, build_cards_from_payload
         sent: list[str] = []
         failed: list[tuple[str, str]] = []

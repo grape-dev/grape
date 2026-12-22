@@ -66,7 +66,7 @@ from src.domains.runtime.im.channel.message import InboundMessage
 from src.domains.runtime.im.channel.registry import ChannelRegistry, default_registry
 from src.domains.runtime.im.channel.types import ChatType, MsgType, Scope, Type
 
-from src.domains.runtime.im.engine.dedup import InboundDedup
+from src.domains.runtime.im.engine.dedup import InboundDedup, SqliteDedupStore
 from src.domains.runtime.im.engine.egress import EGRESS_ENV, HandlerEgress, egress_mode, legacy_send_card_reply
 from src.domains.runtime.im.engine.metrics import CountingSender, EngineMetrics
 from src.domains.runtime.im.engine.router import Identity, Installation, Router
@@ -631,39 +631,6 @@ def supersede_prior_wechat_installs(owner_user_id: str, keep_app_id: str,
 
 
 
-class SqliteDedupStore:
-
-    def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
-
-    def _conn(self):
-        return _connect(self._db_path)
-
-    def seen(self, installation_id: str, message_id: str) -> bool:
-        try:
-            return _mgmt_public.inbound_dedup_seen(installation_id, message_id)
-        except _DB_ERRORS:
-            return False
-
-    def try_claim(self, installation_id: str, message_id: str, token: str) -> bool:
-        try:
-            return _mgmt_public.inbound_dedup_claim(installation_id, message_id, token)
-        except _DB_ERRORS:
-            return False
-
-    def mark(self, installation_id: str, message_id: str) -> bool:
-        try:
-            return _mgmt_public.inbound_dedup_set_state(installation_id, message_id, "marked")
-        except _DB_ERRORS:
-            return False
-
-    def release(self, installation_id: str, message_id: str) -> None:
-        try:
-            _mgmt_public.inbound_dedup_release(installation_id, message_id)
-        except _DB_ERRORS:
-            pass
-
-
 class SqliteBindingStore:
 
     def __init__(self, db_path: str) -> None:
@@ -1203,6 +1170,9 @@ class ImEngine:
         # 否则 aiohttp 在 GC 时才打 Unclosed client session）。
         await self._close_cached_apis()
         self._repliers.clear()
+        close_dedup = getattr(self._dedup, "close", None)
+        if callable(close_dedup):
+            close_dedup()
         if get_current_engine() is self:
             set_current_engine(None)
         log.info("IM engine: stopped")
@@ -1353,12 +1323,37 @@ class ImEngine:
 
         return self._channel_factory(cfg, "feishu", FeishuSender, _build_channel)
 
+    def _seen_callbacks(self, app_id: str, channel_type: str):
+        """非飞书渠道接入统一 seen_store：按 installation/app 分区 + 批量落库。"""
+        from src.domains.runtime.im import seen_store
+        inst = _lookup_installation_by_app_sync(
+            getattr(self, "db_path", ""), app_id)
+        identity = str((inst or {}).get("installation_id") or app_id)
+
+        def loader(*_args):
+            return seen_store.load_seen_ids(identity, channel=channel_type)
+
+        def persist(*args):
+            mid = str(args[-1]) if args else ""
+            if mid:
+                seen_store.check_and_mark_seen(identity, mid, channel=channel_type)
+
+        def cleanup(*_args):
+            seen_store._cleanup_seen_msg_ids(identity, channel=channel_type)
+
+        return loader, persist, cleanup
+
     def _dingtalk_factory(self, cfg: ChannelConfig):
         from src.domains.runtime.im.adapters.dingtalk.outbound import DingtalkSender
 
+        app_id = str((getattr(cfg, "raw", {}) or {}).get("app_id", "") or "")
+        seen_loader, seen_persist, seen_cleanup = self._seen_callbacks(app_id, "dingtalk")
+
         def _build_channel(cfg_, sender):
             from src.domains.runtime.im.adapters.dingtalk.channel import DingtalkChannel
-            return DingtalkChannel(cfg_, sender)
+            return DingtalkChannel(
+                cfg_, sender, seen_loader=seen_loader, seen_persist=seen_persist,
+                seen_cleanup=seen_cleanup)
 
         return self._channel_factory(cfg, "dingtalk", DingtalkSender, _build_channel)
 
@@ -1389,10 +1384,14 @@ class ImEngine:
             engine._drop_cached_ctx(app_id)
             return sender
 
+        seen_loader, seen_persist, seen_cleanup = self._seen_callbacks(bot_id, "wecom")
+
         def _build_channel(cfg_, sender):
-            return WecomChannel(cfg_, sender, transport=transport,
-                                reply_registry=reply_registry,
-                                media_resolver=media_resolver)
+            return WecomChannel(
+                cfg_, sender, transport=transport,
+                reply_registry=reply_registry, media_resolver=media_resolver,
+                seen_loader=seen_loader, seen_persist=seen_persist,
+                seen_cleanup=seen_cleanup)
 
         return self._channel_factory(cfg, "wecom", None, _build_channel,
                                      sender_factory=_make_sender)
@@ -1433,8 +1432,13 @@ class ImEngine:
             engine._drop_cached_ctx(app_id)
             return sender
 
+        seen_loader, seen_persist, seen_cleanup = self._seen_callbacks(bot_token, "slack")
+
         def _build_channel(cfg_, sender):
-            return SlackChannel(cfg_, sender, route_registry=route_registry)
+            return SlackChannel(
+                cfg_, sender, route_registry=route_registry,
+                seen_loader=seen_loader, seen_persist=seen_persist,
+                seen_cleanup=seen_cleanup)
 
         return self._channel_factory(cfg, "slack", None, _build_channel,
                                      sender_factory=_make_sender)
@@ -1475,12 +1479,16 @@ class ImEngine:
             engine._drop_cached_ctx(inst_app_id)
             return sender
 
+        seen_loader, seen_persist, seen_cleanup = self._seen_callbacks(app_id, "telegram")
+
         def _build_channel(cfg_, sender):
             return TelegramChannel(
                 cfg_, sender, client=client, route_registry=route_registry,
                 users=users, ledger=ledger,
                 offset_loader=_telegram_offset_loader(db_path, app_id),
                 offset_persist=_telegram_offset_persist(db_path, app_id),
+                seen_loader=seen_loader, seen_persist=seen_persist,
+                seen_cleanup=seen_cleanup,
             )
 
         return self._channel_factory(cfg, "telegram", None, _build_channel,
@@ -1528,6 +1536,8 @@ class ImEngine:
             engine._drop_cached_ctx(inst_app_id)
             return sender
 
+        seen_loader, seen_persist, seen_cleanup = self._seen_callbacks(app_id, "wechat")
+
         def _build_channel(cfg_, sender):
             return WechatChannel(
                 cfg_, sender, client=client, route_registry=route_registry,
@@ -1535,6 +1545,8 @@ class ImEngine:
                 health=engine.health_tracker,
                 cursor_loader=_wechat_cursor_loader(db_path, app_id),
                 cursor_persist=_wechat_cursor_persist(db_path, app_id),
+                seen_loader=seen_loader, seen_persist=seen_persist,
+                seen_cleanup=seen_cleanup,
             )
 
         return self._channel_factory(cfg, "wechat", None, _build_channel,

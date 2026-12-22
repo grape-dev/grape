@@ -6,13 +6,15 @@ from collections import OrderedDict
 
 from src.kernel.config import log
 from src.kernel import im_seen_metrics as seen_metrics
+from src.kernel import im_dedup_metrics as dedup_metrics
+from src.domains.runtime.im.adapters.common.seen import SEEN_TTL_SECS
 from src.kernel.owner_db import db_pair
 
 # bot_seen_messages 是 runtime 基表；本模块会被 mgmt 进程里的 IM 引擎调用，
 # 必须走 runtime owner 连接（单库拓扑自动回落 session_manager.db）。
 db, db_lock = db_pair("runtime")
 
-_SEEN_MSG_TTL = 86400 * 2
+_SEEN_MSG_TTL = SEEN_TTL_SECS
 _SEEN_MSG_MAX_LOAD = 2000
 # 后台批量落库节拍（秒）：WS 引擎与 legacy BotManager 共用，热路径只入队不逐条写。
 # 值待决策：<undecided: 需要 IM 去重落库可容忍延迟与进程崩溃丢失窗口的测量>；
@@ -24,7 +26,7 @@ _PENDING_MAX = _SEEN_MSG_MAX_LOAD
 _cutoff = None
 
 
-def _load_seen_msg_ids(app_id: str):
+def _load_seen_msg_ids(app_id: str, channel: str = "feishu"):
     """按 seen_at 从新到旧返回该 app 的最近去重消息（顺序供淘汰判定）。
 
     DB 读失败返回 None：冷启动首次查询遇瞬时失败时不置 loaded，下条消息重新查库，
@@ -38,7 +40,9 @@ def _load_seen_msg_ids(app_id: str):
                 "SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? "
                 "ORDER BY seen_at DESC LIMIT ?",
                 (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
-            return [r[0] for r in c.fetchall()]
+            rows = [r[0] for r in c.fetchall()]
+        dedup_metrics.roundtrip_inc(channel or "shared", "cold_load")
+        return rows
     except Exception:
         return None
 
@@ -55,15 +59,17 @@ def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
         pass
 
 
-def _cleanup_seen_msg_ids(app_id: str) -> None:
+def _cleanup_seen_msg_ids(app_id: str, channel: str = "") -> None:
     # 先落完待写再删过期，避免刚记下的消息被 DELETE 的 cutoff 竞态误删。
-    flush_seen_msg_ids(app_id)
+    flush_seen_msg_ids(app_id, channel=channel)
     try:
         cutoff = time.time() - _SEEN_MSG_TTL
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM bot_seen_messages WHERE app_id=? AND seen_at<?", (app_id, cutoff))
             db.commit()
+        dedup_metrics.roundtrip_inc(
+            channel or _CHANNEL_BY_APP.get(app_id) or "shared", "cleanup")
     except Exception:
         pass
 
@@ -87,6 +93,7 @@ _STATE_LOCK = threading.Lock()
 _STATES: dict[str, _SeenState] = {}
 _PENDING_LOCK = threading.Lock()
 _PENDING: dict[str, list] = {}
+_CHANNEL_BY_APP: dict[str, str] = {}
 
 
 def _state(app_id: str) -> _SeenState:
@@ -99,11 +106,11 @@ def _state(app_id: str) -> _SeenState:
     return st
 
 
-def _ensure_loaded(app_id: str) -> _SeenState:
+def _ensure_loaded(app_id: str, channel: str = "feishu") -> _SeenState:
     st = _state(app_id)
     if st.loaded:
         return st
-    ids = _load_seen_msg_ids(app_id)
+    ids = _load_seen_msg_ids(app_id, channel=channel)
     if ids is None:
         # DB 读失败：本次按空集判定，但不置 loaded，下条消息重新查库。
         return st
@@ -134,11 +141,14 @@ def _enqueue_pending(app_id: str, ids: list) -> None:
         seen_metrics.flush_inc("dropped", overflow)
 
 
-def check_and_mark_seen(app_id: str, message_id: str) -> bool:
+def check_and_mark_seen(app_id: str, message_id: str, channel: str = "feishu") -> bool:
     """原子「未见则记录」：True=首次见到（应处理），False=重复（应跳过）。"""
     if not message_id:
         return True
-    st = _ensure_loaded(app_id)
+    if channel:
+        _CHANNEL_BY_APP[app_id] = channel
+    dedup_metrics.message_inc(channel or "shared")
+    st = _ensure_loaded(app_id, channel=channel)
     with _STATE_LOCK:
         if message_id in st.ids:
             return False
@@ -147,7 +157,16 @@ def check_and_mark_seen(app_id: str, message_id: str) -> bool:
     return True
 
 
-def flush_seen_msg_ids(app_id: str) -> int:
+def load_seen_ids(app_id: str, channel: str = "feishu") -> list:
+    """冷启动读取该 app 的已见消息（旧→新），供渠道侧 seen_loader 复用。"""
+    if channel:
+        _CHANNEL_BY_APP[app_id] = channel
+    st = _ensure_loaded(app_id, channel=channel)
+    with _STATE_LOCK:
+        return list(st.ids)
+
+
+def flush_seen_msg_ids(app_id: str, channel: str = "") -> int:
     """把该 app 的待写消息一次批量落库，返回写入条数；无待写返回 0。"""
     with _PENDING_LOCK:
         batch = _PENDING.pop(app_id, [])
@@ -170,4 +189,6 @@ def flush_seen_msg_ids(app_id: str) -> int:
         _enqueue_pending(app_id, batch)
         return 0
     seen_metrics.flush_inc("flushed", len(batch))
+    dedup_metrics.roundtrip_inc(
+        channel or _CHANNEL_BY_APP.get(app_id) or "feishu", "flush")
     return len(batch)

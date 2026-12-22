@@ -6810,6 +6810,56 @@ def inbound_dedup_release(installation_id: str, message_id: str) -> None:
                   "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
 
 
+def inbound_dedup_load(installation_id: str, limit: int = 2000) -> list[tuple]:
+    """冷启动装载该 installation 已落库的去重位（message_id, state, claim_token）。
+
+    按 created_at 从新到旧返回；调用方反转后得到旧→新顺序，供有界内存集淘汰最旧。
+    """
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT message_id, state, claim_token FROM grape_t_channel_inbound_dedup "
+            "WHERE installation_id=? ORDER BY created_at DESC, message_id DESC LIMIT ?",
+            (installation_id, int(limit)))
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def inbound_dedup_apply_batch(ops: list[tuple]) -> int:
+    """批量落库去重位变更，单事务提交。
+
+    ops 每项为 (installation_id, message_id, state, claim_token)；
+    state='deleted' 删除该位，'marked' 存在则更新、不存在则插入，'claimed' 幂等插入。
+    """
+    if not ops:
+        return 0
+    applied = 0
+    with _any_tx() as c:
+        for installation_id, message_id, state, token in ops:
+            if state == "deleted":
+                c.execute(
+                    "DELETE FROM grape_t_channel_inbound_dedup "
+                    "WHERE installation_id=? AND message_id=?",
+                    (installation_id, message_id))
+            elif state == "marked":
+                cur = c.execute(
+                    "UPDATE grape_t_channel_inbound_dedup SET state='marked', claim_token='' "
+                    "WHERE installation_id=? AND message_id=?",
+                    (installation_id, message_id))
+                if int(getattr(cur, "rowcount", 0) or 0) <= 0:
+                    c.execute(
+                        "INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "
+                        "(installation_id, message_id, state, claim_token) "
+                        "VALUES (?,?, 'marked', '')",
+                        (installation_id, message_id))
+            else:
+                c.execute(
+                    "INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "
+                    "(installation_id, message_id, state, claim_token) "
+                    "VALUES (?,?,?,?)",
+                    (installation_id, message_id, state or "claimed", token or ""))
+            applied += 1
+    return applied
+
+
 def inbound_message_save_and_mark(installation_id: str, message_id: str, chat_id: str,
                                   sender_id: str, text: str) -> None:
     """落库入站消息 + 去重位推进到 marked（同一事务：崩溃重投不丢不重）。"""

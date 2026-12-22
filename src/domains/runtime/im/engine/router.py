@@ -156,7 +156,8 @@ class Router:
             self.calls.append(("media_enqueued", msg.event_id))
 
         await self._append_message(session, msg)
-        self._dedup.mark(inst.installation_id, msg)
+        # append_message 已在同事务把 dedup 位推进到 marked；不再重复入批量写队列。
+        self._dedup.mark(inst.installation_id, msg, persisted=True)
 
         command = self._parse_command(msg.command_text or msg.text)
         if command is not None:

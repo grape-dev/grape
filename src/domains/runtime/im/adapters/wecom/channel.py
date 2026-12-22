@@ -17,6 +17,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import ChatType, Type
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import (
     CMD_PING,
@@ -53,18 +54,9 @@ _install_ws_lost_guard()
 SUBSCRIBE_ACK_TIMEOUT = 10.0
 PING_INTERVAL = 30.0
 READ_TIMEOUT = 90.0
-SEEN_MAX = 2000
 OPEN_TIMEOUT = 10.0
 
 LeaseChecker = Callable[[], bool]
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
 
 
 def _is_permanent_credentials_error(errcode: Any) -> bool:
@@ -162,7 +154,7 @@ class WecomChannel(Channel):
                 url, ping_interval=None, ping_timeout=None,
                 open_timeout=OPEN_TIMEOUT, close_timeout=5, max_size=2 ** 23)
 
-        seen: dict = {mid: None for mid in self._seen_loader(bot_id)}
+        seen: dict = load_seen(self._seen_loader(bot_id))
         try:
             async with self._ws_connect(ws_url) as ws:
                 self._conn_seq += 1
@@ -351,13 +343,10 @@ class WecomChannel(Channel):
         msg_id = str(body.get("msgid") or "")
         # 去重先于下载（并发帧任务下仍只处理一次）；下载失败/解析失败也保持已声称语义，
         # 避免同一 msgid 因重投重复触发下载。
-        if msg_id:
-            if msg_id in seen:
-                return
-            seen[msg_id] = None
-            self._seen_persist(bot_id, msg_id)
-            if len(seen) > SEEN_MAX:
-                _trim_seen(seen, SEEN_MAX)
+        if not mark_seen(
+                seen, msg_id, max_size=SEEN_MAX,
+                persist=lambda mid: self._seen_persist(bot_id, mid)):
+            return
 
         items = media_items(payload)
         media_keys: list[str] = []
@@ -383,11 +372,10 @@ class WecomChannel(Channel):
         # 卡片事件没有回复窗口：只能主动推送（事件 req_id 不能当回复令牌，
         # 见 WecomReplyRegistry.push_only —— 11-06 实障：拿它发 respond_msg 会被静默丢弃）
         self._remember_push_route(msg)
-        if msg.message_id and msg.message_id in seen:
+        if not mark_seen(
+                seen, msg.message_id, max_size=SEEN_MAX,
+                persist=lambda mid: self._seen_persist(bot_id, mid)):
             return
-        if msg.message_id:
-            seen[msg.message_id] = None
-            self._seen_persist(bot_id, msg.message_id)
         log.info("[wecom] card event → dispatch chat=%s action=%s",
                  (msg.source.chat_id or "")[-12:], (msg.text or "")[:24])
         self._dispatch(ctx, msg)
