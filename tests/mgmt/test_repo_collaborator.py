@@ -382,13 +382,11 @@ def test_fetch_repos_uses_permission_field_no_nplus1():
     ]
 
     calls = []
-    def fake_req(method, url, token="", body=None):
+    def fake_req(method, url, token="", body=None, with_headers=False):
         calls.append(url)
-        if url.endswith("/user"):
-            return {"login": "me"}
-        if "/user/repos" in url:
-            return repos_payload
-        return {}
+        payload = {"login": "me"} if url.endswith("/user") else (
+            repos_payload if "/user/repos" in url else {})
+        return (payload, {"total_count": str(len(repos_payload))}) if with_headers else payload
 
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req) as mock_req:
         result = fetch_repos_with_role("tok")
@@ -401,6 +399,52 @@ def test_fetch_repos_uses_permission_field_no_nplus1():
     assert by_name["me/own-repo"] is True        # owner -> admin
     assert by_name["org/repo-admin"] is True     # permission.admin -> admin
     assert by_name["org/repo-member"] is False   # permission.admin=false -> member
+
+
+def test_fetch_repos_survives_same_name_group_across_page_boundary():
+    """同名仓横跨页边界：上游两页给同一条时，去重后仍要拿回全量。
+
+    上游按仓名分组排序时，`a/grape` 组跨第 100 条边界会让两页重复返回 `a/grape`、
+    漏掉组内的 `grape-dev/grape`；total_count 报的是全集数。请求带 sort 就会静默
+    丢仓（user_repos 缺行 → 该仓在界面上不存在），所以请求不能带 sort，且落库
+    集合必须按 full_name 去重。
+    """
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    page1 = [{"full_name": f"owner{i}/repo{i}", "name": f"repo{i}",
+              "owner": {"login": f"owner{i}"}, "permission": {}} for i in range(99)]
+    page1.append({"full_name": "a/grape", "name": "grape",
+                  "owner": {"login": "a"}, "permission": {}})
+    page2 = [{"full_name": "a/grape", "name": "grape", "owner": {"login": "a"},
+              "permission": {}},
+             {"full_name": "grape-dev/grape", "name": "grape",
+              "owner": {"login": "grape-dev"}, "permission": {}},
+             {"full_name": "z/last", "name": "last", "owner": {"login": "z"},
+              "permission": {}}]
+    pages = {1: page1, 2: page2}
+    urls = []
+
+    def fake_req(method, url, token="", body=None, with_headers=False):
+        urls.append(url)
+        if url.endswith("/user"):
+            payload = {"login": "probe-login"}
+        elif "per_page=100" in url:
+            payload = pages.get(_page_no(url), [])
+        else:
+            payload = []
+        return (payload, {"total_count": "102"}) if with_headers else payload
+
+    def _page_no(url):
+        import urllib.parse
+        return int(urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["page"][0])
+
+    with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req):
+        result = fetch_repos_with_role("tok")
+
+    names = [r["full_name"] for r in result]
+    assert "grape-dev/grape" in names, "同组跨页被漏掉的仓必须拿回来"
+    assert len(names) == len(set(names)) == 102, f"应去重且全量 102 条，实际 {len(names)}"
+    assert not any("sort=" in u for u in urls), "请求不能带 sort（上游同名组跨页会丢条）"
 
 def _host_repo_mocks():
     from src.domains.mgmt.vcs import GitCodeProvider
