@@ -37,8 +37,7 @@
             </div>
             <div class="srow">
               <label>{{ t('permission_domain') }}</label>
-              <select v-model="roleDomain" class="ipt">
-                <option value="org">{{ t('domain_org') }}</option>
+              <select v-model="roleDomain" class="ipt" disabled>
                 <option value="repo">{{ t('domain_repo') }}</option>
               </select>
             </div>
@@ -73,8 +72,8 @@
                   <td>{{ r.is_system ? t('role_system') : t('role_custom') }} · {{ roleDomainLabel(r.role_domain) }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="showRole(r.code)">{{ t('detail') }}</button>
-                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="editRole(r)">{{ t('edit') }}</button>
-                    <button class="bt bt-s bt-o" @click="copyRole(r.code)">{{ t('copy') }}</button>
+                    <button v-if="!r.is_system && r.role_domain === 'repo'" class="bt bt-s bt-o" @click="editRole(r)">{{ t('edit') }}</button>
+                    <button v-if="r.role_domain === 'repo'" class="bt bt-s bt-o" @click="copyRole(r.code)">{{ t('copy') }}</button>
                     <button v-if="!r.is_system" class="bt bt-s bt-o" @click="removeRole(r.code)">{{ t('delete') }}</button>
                   </td>
                 </tr>
@@ -125,6 +124,7 @@
 
           <div class="cd" v-if="canMember && !isPersonal">
             <div class="cd-h"><h2>{{ t('grant_role') }}</h2></div>
+            <p class="tx t2">{{ t('grant_repo_role_hint') }}</p>
             <div class="srow">
               <label>{{ t('member') }}</label>
               <select v-model="grantMember" class="ipt">
@@ -134,11 +134,8 @@
             </div>
             <div class="srow">
               <label>{{ t('scope') }}</label>
-              <select v-model="grantKind" class="ipt" @change="onGrantKindChange">
-                <option value="org">{{ t('this_org') }}</option>
-                <option value="repo">{{ t('specified_repo') }}</option>
-              </select>
-              <select v-if="grantKind === 'repo'" v-model="grantRepo" class="ipt">
+              <select v-model="grantRepo" class="ipt">
+                <option value="">{{ t('select_repo') }}</option>
                 <option value="__all__">{{ t('all_repos') }}</option>
                 <option v-for="repo in repos" :key="repo" :value="repo">{{ repo }}</option>
               </select>

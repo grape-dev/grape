@@ -164,6 +164,36 @@ const { pathToFileURL } = require('url');
     console.log('  ✓ key view/edit use per-binding capabilities across orgs and prefill rows');
   })();
 
+  await (async () => {
+    const { useRoleAdmin } = await import(
+      pathToFileURL(path.join(appDir, 'src/views/permissions/useRoleAdmin.js')).href
+    );
+    const roles = vue.ref([
+      { code: 'org-owner', role_domain: 'org', is_system: 1 },
+      { code: 'org-admin', role_domain: 'org', is_system: 1 },
+      { code: 'repo-admin', role_domain: 'repo', is_system: 1 },
+      { code: 'repo-viewer', role_domain: 'repo', is_system: 1 },
+      { code: '只读角色', role_domain: 'repo', is_system: 0 },
+      { code: 'org-custom', role_domain: 'org', is_system: 0 },
+    ]);
+    const caps = vue.ref([
+      { code: 'org.member.read', domain: 'org' },
+      { code: 'repo.code.read', domain: 'repo' },
+    ]);
+    const admin = useRoleAdmin({
+      API: {}, G: { app: { showToast: () => {} } }, orgId: vue.ref('acme'), caps, roles,
+      bindings: vue.ref([]), members: vue.ref([]), repos: vue.ref(['a']),
+      loadOrg: async () => {}, scopeOf: () => 'org:acme/repo:a', memberAdditionalGrants: () => [],
+      reasonText: () => '', t: (k) => k, call: async () => ({}), error: vue.ref(''),
+    });
+    assert.strictEqual(admin.grantKind.value, 'repo');
+    assert.strictEqual(admin.roleDomain.value, 'repo');
+    assert.deepStrictEqual(admin.grantRoles.value.map((r) => r.code), ['repo-admin', 'repo-viewer', '只读角色']);
+    assert.deepStrictEqual(admin.roleCaps.value.map((c) => c.code), ['repo.code.read']);
+    passed++;
+    console.log('  ✓ grant roles are repository-only and custom role domain defaults to repo');
+  })();
+
   console.log(`\n${passed} passed`);
 })().catch((e) => {
   console.error(e);

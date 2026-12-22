@@ -6,14 +6,14 @@ export function useRoleAdmin({
   loadOrg, scopeOf, memberAdditionalGrants, reasonText, t, call, error,
 }) {
   const roleCode = ref('')
-  const roleDomain = ref('org')
+  const roleDomain = ref('repo')
   const picked = ref([])
   const roleDetail = ref(null)
   const grantRoleCode = ref('')
   const previewResult = ref(null)
   const previewRoleResult = ref(null)
   const grantMember = ref('')
-  const grantKind = ref('org')
+  const grantKind = ref('repo')
   const grantRepo = ref('')
   const orgVerifyMember = ref('')
   const orgVerifyCap = ref('')
@@ -27,15 +27,11 @@ export function useRoleAdmin({
   const verifyResult = ref('')
 
   const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
-  const grantRoles = computed(() => roles.value.filter((r) => {
-    if (!r.is_system) {
-      return grantKind.value === 'org' ? r.role_domain !== 'repo' : r.role_domain !== 'org'
-    }
-    return grantKind.value === 'repo' && r.code.startsWith('repo-')
-  }))
+  // Grants from this page are repository roles only. Organization roles change through
+  // the member list (primary role) and ownership transfer; custom roles are repo-domain.
+  const grantRoles = computed(() => roles.value.filter((r) => r.role_domain === 'repo'))
   function onGrantKindChange() {
-    if (grantKind.value !== 'repo') grantRepo.value = ''
-    else if (!grantRepo.value) grantRepo.value = '__all__'
+    grantKind.value = 'repo'
     if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
   }
   const orgVerifyCaps = computed(() => caps.value.filter((c) => c.domain === orgVerifyKind.value))
@@ -79,16 +75,16 @@ export function useRoleAdmin({
   }
   function editRole(r) {
     roleCode.value = r.code
-    roleDomain.value = r.role_domain === 'repo' ? 'repo' : 'org'
+    roleDomain.value = 'repo'
     previewRoleResult.value = null
     call('GET', '/authz/roles/' + encodeURIComponent(r.code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
       .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
   }
   function copyRole(code) {
     roleCode.value = code + '-copy'
-    roleDomain.value = 'org'
+    roleDomain.value = 'repo'
     call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
-      .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
+      .then((d) => { picked.value = (d.items || []).filter((x) => x.domain === 'repo').map((x) => x.code) })
   }
   async function previewGrant() {
     if (!grantMember.value || !grantRoleCode.value) return
