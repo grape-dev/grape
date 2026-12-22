@@ -7440,6 +7440,15 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     if not ignore_backoff and _cascade_in_backoff(event_seq):
         log.debug(f"_cascade_event_terminal: event {event_seq} in failure backoff window, skip")
         return CASCADE_SKIPPED
+    # Issue #4522：同一 task 的详写终态正在本进程提交中 → 让位，不写补偿。
+    # 「任务终态先、事件详写后」的调用顺序会让级联把仍活跃的事件提前收敛成
+    # report_missing=1 + 补偿结论，随后详写被「已终态 → skip overwrite」丢弃。
+    # 该 task 的事件终态马上由详写路径携带真实 payload 落库；详写失败时调用方
+    # 先撤标记再写任务终态，级联兜底不受影响。
+    if task_id and _cascade.is_detailed_terminal_in_progress(task_id):
+        log.info(f"_cascade_event_terminal: skip cascade for event {event_seq} "
+                 f"(task {task_id} detailed terminal write in progress, Issue #4522)")
+        return CASCADE_SKIPPED
     try:
         cursor.execute("SELECT status FROM events WHERE seq=?", (event_seq,))
         row = cursor.fetchone()
@@ -7950,7 +7959,8 @@ def converge_event_to_task(task_id: str) -> dict:
                 finish_reason=_terms["finish_reason"],
                 stalled=_terms["stalled"],
                 ignore_backoff=True))
-            if _event_needs_convergence(c, _seq):
+            if (_event_needs_convergence(c, _seq)
+                    and not _cascade.is_detailed_terminal_in_progress(task_id)):
                 _retry, _retry_delay, _lock_deadline = _cascade_retry_decision(
                     _seq, _attempt, _lock_deadline, _attempts)
                 if _retry:
@@ -8563,7 +8573,8 @@ def _update_task_status_once(task_id, status, **kw):
                     log.warning(f"update_task_status: terminal cascade failed for task {task_id}: {_ce}")
             # Issue #5166 原子性校验：终态任务必须同时拿到终态事件（或本无事件）。
             # 事件仍活跃 = 本次级联未成功，除最后一次外整事务回滚后重试。
-            if _event_seq and _event_needs_convergence(c, _event_seq):
+            if (_event_seq and _event_needs_convergence(c, _event_seq)
+                    and not _cascade.is_detailed_terminal_in_progress(task_id)):
                 _retry, _retry_delay, _cascade_lock_deadline = _cascade_retry_decision(
                     _event_seq, _attempt, _cascade_lock_deadline, _cascade_attempts)
                 if _retry:
