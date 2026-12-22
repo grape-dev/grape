@@ -23,9 +23,9 @@ window.stripRepoPrefix = stripRepoPrefix;
 function wbTinyLoadingHtml(text) {
   var label = String(text == null ? '' : text)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  return '<div class="tiny-loading-tip" style="height:120px">' +
+  return '<div class="tiny-loading-tip" style="height:88px">' +
     '<div class="tiny-loading tiny-loading__mask" data-tag="tiny-loading">' +
-    '<div class="tiny-loading__spinner tiny-loading__spinner-large">' +
+    '<div class="tiny-loading__spinner tiny-loading__spinner-medium">' +
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
     '<defs><linearGradient id="wb-tl-a" x1="-1285.88" y1="25.63" x2="-1286.89" y2="25.13" gradientTransform="matrix(29.6 0 0 29.6 38096.4 -732.8)" gradientUnits="userSpaceOnUse">' +
     '<stop offset="0" stop-color="#191919" stop-opacity="0"></stop><stop offset="1" stop-color="#191919"></stop></linearGradient></defs>' +

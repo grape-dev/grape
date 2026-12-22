@@ -7646,13 +7646,14 @@ body .ac__modal .ac__err {
   position: relative;
   isolation: isolate;
   width: 100%;
+  min-height: 72px;
 }
 #pageContent .tiny-loading {
   --tv-Loading-icon-color: var(--wb-ink, #1d1d1f);
   --tv-Loading-text-color: var(--wb-muted, #6e6e73);
   --tv-Loading-mask-bg-color: color-mix(in srgb, var(--c, #fff) 78%, transparent);
   --tv-Loading-text-font-size: 13px;
-  --tv-Loading-text-margin-y: 10px;
+  --tv-Loading-text-margin-y: 8px;
 }
 #pageContent .tiny-loading__mask {
   position: absolute;
@@ -7673,6 +7674,8 @@ body .ac__modal .ac__err {
   color: var(--tv-Loading-text-color);
   font-size: var(--tv-Loading-text-font-size);
 }
+#pageContent .tiny-loading__spinner-small svg { width: 16px; height: 16px; }
+#pageContent .tiny-loading__spinner-medium svg { width: 24px; height: 24px; }
 #pageContent .tiny-loading__spinner-large svg { width: 32px; height: 32px; }
 #pageContent .tiny-loading__spinner svg { fill: var(--tv-Loading-icon-color); }
 #pageContent .tiny-loading__parent-relative { position: relative !important; }

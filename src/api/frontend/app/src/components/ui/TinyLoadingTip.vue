@@ -8,8 +8,8 @@ import { TinyLoading } from '@opentiny/vue'
 
 const props = defineProps({
   text: { type: String, default: '加载中' },
-  size: { type: String, default: 'large' },
-  height: { type: String, default: '120px' },
+  size: { type: String, default: 'medium' },
+  height: { type: String, default: '88px' },
 })
 
 const hostEl = ref(null)

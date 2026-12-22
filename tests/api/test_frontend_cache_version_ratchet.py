@@ -24,7 +24,7 @@ FROZEN = {
         'all-views.css': '404',
         'api.js': '46',
         'app.css': '17',
-        'app.js': '386',
+        'app.js': '387',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -43,7 +43,7 @@ FROZEN = {
         'tokens.css': '3',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '15',
-        'workbench-views.css': '145',
+        'workbench-views.css': '146',
         'workbench.css': '49',
         'worker-name.js': '2',
     },
@@ -194,7 +194,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('386', 'f8cbe8ec05059058')
+APP_JS = ('387', 'ee4d33e3ef339922')
 
 def _app_js_fingerprint() -> str:
     import hashlib
