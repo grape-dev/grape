@@ -2084,6 +2084,11 @@ function loadEngineMeta() {
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
         var current = isActive ? '<span class="wb-space-current">' + (I18N.t("organizations.switch_org.current") || "当前") + '</span>' : '';
+        // 查看空间只读该空间的概览：组织详情页按 nav 传入的 id 渲染，不依赖当前空间，
+        // 因此不能复用 _openOrgManagement —— 后者会把 current_org_id 改成目标空间。
+        var manage = '<span role="button" class="wb-space-ov"'
+          + ' onclick="event.stopPropagation();app._viewSpaceOverview(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
+          + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
         html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
           + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
           + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
@@ -2091,6 +2096,7 @@ function loadEngineMeta() {
           + '<b><span class="wb-space-name" title="' + _escOpt(o.name || '') + '">' + _escOpt(o.name || '') + '</span>' + current + '</b>'
           + '<small>' + (o.member_count || 1) + ' ' + (I18N.t("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</small>'
           + '</span>'
+          + manage
           + '</div>';
       });
       html += _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
@@ -2531,14 +2537,8 @@ function loadEngineMeta() {
         _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
-        // 切换组织后所有视图都重新加载（显示空态或刷新数据）
-        if (window._currentView === 'repos') {
-          goToRepos();
-        } else if (window._currentView === 'organizations' || window._currentView === 'org-pipeline') {
-          nav(window._currentView, orgId);
-        } else if (window._currentView) {
-          nav(window._currentView, null, { orgEmpty: true });
-        }
+        // 目标组织无仓库：进入该空间详情页（与个人空间无仓库分支同口径）
+        nav('organizations', orgId);
       }
       // 刷新右上角组织名
       _updateTbOrgName();
@@ -2642,11 +2642,11 @@ function loadEngineMeta() {
               if (!_oid || _oid === _pid) _own.push(r);
             });
             if (_own.length) { _applyOrgRepoSelection(_own); return; }
-            // 个人空间没有自己的仓库：回仓库大堂，地址栏不指向任何组织的仓库
+            // 个人空间没有自己的仓库：进入该空间详情页，而不是仓库大堂
             _clearRepoContextForEmpty();
             _syncAppPathToRoot();
             initSidebarRepos();
-            goToRepos();
+            nav('organizations', orgId);
             return;
           }
           _applyOrgRepoSelection(orgRepos.length ? orgRepos : memberScoped);
@@ -4129,7 +4129,7 @@ function loadEngineMeta() {
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
     } else if (view === 'organizations') {
       title.textContent = param
-        ? (I18N.t('organizations.workbench.title') || '组织工作台')
+        ? (I18N.t('organizations.workbench.title') || '空间详情')
         : (I18N.t('app.nav.organizations') || '组织管理');
       repoTitle.textContent = '';
       // 组织管理页面隐藏左侧菜单，全屏展示。

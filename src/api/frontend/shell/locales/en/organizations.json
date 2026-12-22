@@ -331,7 +331,7 @@
       "dispatches": "{n} dispatch(es)",
       "none": "Not dispatched"
     },
-    "title": "Organization workbench",
+    "title": "Space details",
     "map_summary": {
       "purpose_empty": "No repository positioning yet",
       "confidence": "Analysis confidence {pct}%",

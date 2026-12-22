@@ -331,7 +331,7 @@
       "dispatches": "已下派 {n} 批",
       "none": "尚未下派"
     },
-    "title": "组织工作台",
+    "title": "空间详情",
     "map_summary": {
       "purpose_empty": "暂无仓库定位",
       "confidence": "分析置信度 {pct}%",
