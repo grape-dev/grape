@@ -1,6 +1,6 @@
 <template>
   <div class="project-page">
-    <div v-if="!loaded" class="loading">{{ t('templates.loading') }}</div>
+    <TinyLoadingTip v-if="!loaded" :text="t('templates.loading')" />
     <template v-else-if="error">
       <div class="error">{{ t('templates.load_failed', { msg: error }) }}</div>
     </template>
@@ -335,6 +335,7 @@
 // (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
 import { computed, onMounted, reactive, ref } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 const emit = defineEmits(['create'])

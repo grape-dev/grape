@@ -87,12 +87,7 @@
           </div>
 
           <div class="apple-card wb-knowledge-table">
-            <div v-if="loading" class="kb-loading-overlay">
-              <div class="kb-spinner"></div>
-              <span style="font-size: 12px; color: var(--t3); margin-top: 8px">{{
-                t('loading')
-              }}</span>
-            </div>
+            <TinyLoadingTip v-if="loading" :text="t('loading')" />
             <div v-if="!loading" class="wb-table-scroll">
               <table class="wb-data-table">
                 <thead><tr>
@@ -683,6 +678,7 @@
 // list/detail/edit/create four views + agent/scene ref management + file import.
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 

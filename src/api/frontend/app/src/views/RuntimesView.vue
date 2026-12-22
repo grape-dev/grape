@@ -53,7 +53,7 @@
 
     <!-- ═══ 加载/错误/空态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
-    <div v-else-if="!loaded" class="loading">{{ tc('loading') }}</div>
+    <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
     <div v-else-if="isEmpty" class="rtv-empty">
       <div class="rtv-empty-ic">🔧</div>
       <div class="rtv-empty-t">暂无引擎</div>
@@ -1217,12 +1217,7 @@
                   </div>
                 </div>
               </template>
-              <template v-else-if="credResult.loading">
-                <div class="rtv-sb-loading">
-                  <div class="rtv-spinner"></div>
-                  <div>{{ t('toast.refreshing') }}</div>
-                </div>
-              </template>
+              <TinyLoadingTip v-else-if="credResult.loading" :text="t('toast.refreshing')" />
               <template v-else>
                 <div class="rtv-credbox">
                   <div class="rtv-cred-warn">
@@ -1400,12 +1395,7 @@
                   </div>
                 </div>
               </template>
-              <template v-else-if="sbCredResult.loading">
-                <div class="rtv-sb-loading">
-                  <div class="rtv-spinner"></div>
-                  <div>{{ t('toast.refreshing') }}</div>
-                </div>
-              </template>
+              <TinyLoadingTip v-else-if="sbCredResult.loading" :text="t('toast.refreshing')" />
               <template v-else>
                 <div class="rtv-credbox">
                   <div class="rtv-cred-warn">
@@ -1512,10 +1502,7 @@
                   <button class="rtv-dev-refresh" @click="refreshDevspaceList()">↻</button>
                 </div>
                 <div class="rtv-dev-body">
-                  <div v-if="devspaceLoading" class="rtv-sb-loading">
-                    <div class="rtv-spinner purple"></div>
-                    <div>{{ t('devspace.loading') }}</div>
-                  </div>
+                  <TinyLoadingTip v-if="devspaceLoading" :text="t('devspace.loading')" />
                   <div v-else-if="devspaceError" class="rtv-dev-err">
                     <div class="rtv-dev-err-t">{{ devspaceError.title }}</div>
                     <div class="rtv-dev-err-d">{{ devspaceError.detail }}</div>
@@ -1770,6 +1757,7 @@ import {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）

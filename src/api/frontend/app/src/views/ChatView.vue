@@ -27,7 +27,7 @@
           <h2><span v-html="hdrTitle"></span></h2>
         </div>
         <div id="chatBody" ref="chatBody" class="chat-body">
-          <div v-if="bodyLoading" class="cv__loading">{{ tc('loading') }}</div>
+          <TinyLoadingTip v-if="bodyLoading" :text="tc('loading')" />
           <div v-else-if="bodyError" class="error">{{ t('load_failed') }}</div>
           <div v-else-if="showWelcome" class="cv__welcome">
             <img class="cv__welcome-logo" :src="welcomeLogo" alt="" />
@@ -421,6 +421,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { pluginsEnabled } from '@/lib/features'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 import { ONBOARD_POLL_MS } from '@/lib/onboard.js'
 import { POPOVER_READY_DELAY_MS } from '@/lib/constants.js'

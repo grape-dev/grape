@@ -72,7 +72,7 @@
       <div class="obv-content">
         <!-- 总览 -->
         <template v-if="section === 'overview'">
-          <div v-if="ovLoading" class="loading">{{ t('loading') }}</div>
+          <TinyLoadingTip v-if="ovLoading" :text="t('loading')" />
           <div v-else-if="ovError" class="error">{{ ovError }}</div>
           <template v-else>
             <!-- SLO 卡 -->
@@ -123,7 +123,7 @@
         <!-- 设备与引擎 -->
         <template v-else-if="section === 'devices'">
 <template v-if="tab === 'overview'">
-          <div v-if="!obsLoaded" class="loading">{{ t('loading') }}</div>
+          <TinyLoadingTip v-if="!obsLoaded" :text="t('loading')" />
           <template v-else>
             <div class="obv-sec">
               <h2>{{ t('worker_monitor') }}</h2>
@@ -501,7 +501,7 @@
 
         <!-- 插件观测（Issue #5516：趋势 + 明细分页 + 全引擎覆盖矩阵） -->
         <template v-else-if="section === 'plugins'">
-          <div v-if="pgLoading" class="loading">{{ t('loading') }}</div>
+          <TinyLoadingTip v-if="pgLoading" :text="t('loading')" />
           <div v-else-if="pgError" class="error">{{ pgError }}</div>
           <template v-else>
             <!-- 顶部工具行：覆盖矩阵开关 -->
@@ -619,7 +619,7 @@
                   })
                 }}</span>
               </div>
-              <div v-if="pgDetailLoading" class="loading">{{ t('loading') }}</div>
+              <TinyLoadingTip v-if="pgDetailLoading" :text="t('loading')" />
               <div
                 v-else-if="!pgItems.length"
                 class="ts t2"
@@ -856,7 +856,7 @@
             <!-- Token 卡 -->
             <div v-html="tokCardHtml"></div>
             <!-- Issue 任务列表 -->
-            <div v-if="timelineLoading" class="loading">{{ t('loading_tasks') }}</div>
+            <TinyLoadingTip v-if="timelineLoading" :text="t('loading_tasks')" />
             <div v-else-if="timelineError" class="error">{{ timelineError }}</div>
             <template v-else>
               <div class="obv-sec">
@@ -1032,7 +1032,7 @@
           <!-- efficiency 子 Tab（Issue #1229 能效看板 2.0，flow efficiency） -->
           <template v-else-if="tab === 'efficiency'">
             <div v-if="!effRepoLabel" class="ts t3 eff-norepo">{{ t('eff2.no_repo') }}</div>
-            <div v-else-if="effLoading" class="loading">{{ t('loading') }}</div>
+            <TinyLoadingTip v-else-if="effLoading" :text="t('loading')" />
             <div v-else-if="effError" class="error">{{ effError }}</div>
             <template v-else-if="effState.data">
               <div v-if="effDq.stale" class="eff-warn">
@@ -1273,7 +1273,7 @@
               }}
             </div>
 
-            <div v-if="eventsLoading" class="loading">{{ t('loading') }}</div>
+            <TinyLoadingTip v-if="eventsLoading" :text="t('loading')" />
             <div
               v-else-if="!(eventsData.events || []).length"
               class="ts t2"
@@ -1436,7 +1436,7 @@
               </span>
             </div>
             <div class="ts t3" style="margin-bottom: 10px">{{ t('log_scope_hint') }}</div>
-            <div v-if="logsLoading" class="loading">{{ t('loading') }}</div>
+            <TinyLoadingTip v-if="logsLoading" :text="t('loading')" />
             <div
               v-else-if="!logItems.length"
               class="ts t2"
@@ -1519,7 +1519,7 @@
           v-html="taskLog.timelineHtml"
         ></div>
         <div class="obv-lm-body">
-          <div v-if="taskLog.loading" class="loading">{{ t('loading_logs') }}</div>
+          <TinyLoadingTip v-if="taskLog.loading" :text="t('loading_logs')" />
           <div v-else class="obv-logbox">
             <div v-for="(m, i) in taskLog.msgs" :key="i" class="obv-logline">
               <span class="obv-logtime">{{ fmtLocal(m.created_at || '').substring(11, 19) }}</span>
@@ -1546,7 +1546,7 @@
           <button class="bt bt-o bt-s" @click="traceModal.open = false">{{ t('close') }}</button>
         </div>
         <div class="obv-lm-body">
-          <div v-if="traceModal.loading" class="loading">{{ t('loading') }}</div>
+          <TinyLoadingTip v-if="traceModal.loading" :text="t('loading')" />
           <div v-else-if="traceModal.error" class="error">{{ traceModal.error }}</div>
           <template v-else>
             <div class="ts t3 obv-tracemeta">{{ traceMeta }}</div>
@@ -1612,7 +1612,7 @@
           <button class="bt bt-o bt-s" @click="anomalyModal.open = false">{{ t('close') }}</button>
         </div>
         <div class="obv-lm-body">
-          <div v-if="anomalyModal.loading" class="loading">{{ t('loading_task') }}</div>
+          <TinyLoadingTip v-if="anomalyModal.loading" :text="t('loading_task')" />
           <div
             v-else-if="!anomalyModal.stuck.length && !anomalyModal.failed.length"
             class="ts t2"
@@ -1743,7 +1743,7 @@
           <button class="bt bt-o bt-s" @click="sessionModal.open = false">{{ t('close') }}</button>
         </div>
         <div class="obv-lm-body">
-          <div v-if="sessionModal.loading" class="loading">{{ t('loading_session') }}</div>
+          <TinyLoadingTip v-if="sessionModal.loading" :text="t('loading_session')" />
           <div
             v-else-if="!sessionModal.sessions.length"
             class="ts t2"
@@ -2016,7 +2016,7 @@
         </h3>
         <!-- 周 → 每日拆解 -->
         <div v-if="effModal.kind === 'daily'" class="eff-msec">
-          <div v-if="effDaysLoading" class="loading">{{ t('loading') }}</div>
+          <TinyLoadingTip v-if="effDaysLoading" :text="t('loading')" />
           <div v-else-if="effDaysError" class="error">{{ effDaysError }}</div>
           <div v-else-if="!effDays.length" class="eff-empty">{{ t('eff2.no_data') }}</div>
           <template v-else>
@@ -2055,7 +2055,7 @@
         <!-- 桶 → issue 列表（分页懒加载） -->
         <div v-else class="eff-msec">
           <div class="eff-fin eff-count">{{ t('eff2.issues_count', { n: effIss.total }) }}</div>
-          <div v-if="effIss.loading" class="loading">{{ t('loading') }}</div>
+          <TinyLoadingTip v-if="effIss.loading" :text="t('loading')" />
           <div v-else-if="effIss.error" class="error">{{ effIss.error }}</div>
           <div v-else-if="!effIss.items.length" class="eff-empty">{{ t('eff2.no_data') }}</div>
           <div v-else class="eff-tblwrap">
@@ -2172,6 +2172,7 @@ const ECHARTS_INIT_OPTS = {
 }
 
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 

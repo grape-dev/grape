@@ -7,7 +7,7 @@
     <p class="llmc-desc">{{ t('desc') }}</p>
     <!-- 告警：凭据以 env 方式整段注入沙箱引擎，非会话级隔离（会话级凭据待支持） -->
     <p class="llmc-warn">⚠ {{ t('env_inject_hint') }}</p>
-    <div v-if="loading" class="llmc-loading">…</div>
+    <TinyLoadingTip v-if="loading" />
     <div v-else-if="error" class="llmc-error">{{ error }}</div>
     <div v-else-if="!creds.length" class="llmc-empty">{{ t('empty') }}</div>
     <div v-else class="llmc-list">
@@ -383,10 +383,12 @@ select.llmc-fld {
 // mode='repo'（仓库设置子页签，/settings/llm-credentials/repo?repo_key=…）。
 // 文案走 shell locales sandbox.llm.* 词条。
 import { ref, reactive, computed, onMounted, watch } from 'vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 
 export default {
+  components: { TinyLoadingTip },
   props: {
     mode: { type: String, default: 'user' }, // 'user' | 'repo'
     repoKey: { type: String, default: '' }, // mode=repo 必填

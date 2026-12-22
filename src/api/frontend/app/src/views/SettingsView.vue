@@ -22,7 +22,7 @@
         <div class="ts t2">{{ t('settings.host.select_repo_first') }}</div>
       </template>
       <template v-else-if="!loaded">
-        <div class="loading">{{ t('settings.common.loading') }}</div>
+        <TinyLoadingTip :text="t('settings.common.loading')" />
       </template>
       <template v-else-if="error">
         <div class="error">{{ t('settings.common.load_failed', { msg: error }) }}</div>
@@ -137,6 +137,7 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis

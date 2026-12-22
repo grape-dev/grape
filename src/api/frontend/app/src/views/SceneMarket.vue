@@ -97,7 +97,7 @@
             </button>
           </div>
           <div class="sm__gridwrap">
-            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+            <TinyLoadingTip v-if="listLoading" :text="tc('loading')" />
             <div v-else-if="!scenes.length" class="ts t3 sm__empty">{{ tt('no_scenes') }}</div>
             <div v-else class="rgrid">
               <SceneCard
@@ -146,7 +146,7 @@
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else>
       <AGBreadcrumb :items="detailCrumbs" />
-      <div v-if="detailLoading" class="loading">{{ tc('loading') }}</div>
+      <TinyLoadingTip v-if="detailLoading" :text="tc('loading')" />
       <div v-else-if="detailError" class="error sm__derror">
         <div class="sm__derror-msg">{{ detailErrorText }}</div>
         <div class="sm__derror-actions">
@@ -360,7 +360,7 @@
             <AGButton size="sm" @click="openShare">＋ {{ tt('share_my_practice') }}</AGButton>
           </div>
           <div class="sm__flow-wrap">
-            <div v-if="practiceLoading" class="loading">{{ tc('loading') }}</div>
+            <TinyLoadingTip v-if="practiceLoading" :text="tc('loading')" />
             <div v-else-if="!practices.length" class="sm__prac-empty">
               {{ tt('practice_empty') }}
             </div>
@@ -640,6 +640,7 @@ import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'

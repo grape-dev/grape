@@ -50,7 +50,7 @@
         </a>
       </nav>
       <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im' }">
-        <div v-if="tabLoading" class="loading">{{ t('loading') }}</div>
+        <TinyLoadingTip v-if="tabLoading" :text="t('loading')" />
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
         <!-- ═══ profile ═══ -->
@@ -566,6 +566,7 @@ import PatDialog from '../components/PatDialog.vue'
 import CredRepoRow from '../components/CredRepoRow.vue'
 import LlmCredManager from './LlmCredManager.vue'
 import ImChannel from './ImChannel.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 

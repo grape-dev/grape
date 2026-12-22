@@ -5,7 +5,7 @@
 <div class="pm-detail-page">
       <AGBreadcrumb :items="pluginCrumbs" />
       <div class="pm-detail-inner">
-            <div v-if="detailLoading" class="pm__loading">{{ tp('loading') }}</div>
+            <TinyLoadingTip v-if="detailLoading" :text="tp('loading')" />
             <div v-else-if="!detail" class="pm__loading">—</div>
             <div v-else class="det">
         <div class="det-hero">
@@ -89,7 +89,7 @@
             {{ tp('bundled_title') }}
             <span class="pm__cfg-sub">{{ tp('bundled_hint') }}</span>
           </div>
-          <div v-if="bundledLoading" class="pm__cfg-loading">{{ tp('loading') }}</div>
+          <TinyLoadingTip v-if="bundledLoading" :text="tp('loading')" />
           <div v-else-if="bundledError" class="pm__credempty">{{ tp('bundled_failed') }}</div>
           <div v-else-if="!bundledSkills.length" class="pm__credempty">{{ tp('bundled_empty') }}</div>
           <template v-else>
@@ -121,7 +121,7 @@
             {{ tp('cred_title') }}
             <span class="pm__cfg-sub">{{ tp('cred_hint') }}</span>
           </div>
-          <div v-if="credState.loading" class="pm__cfg-loading">{{ tp('loading') }}</div>
+          <TinyLoadingTip v-if="credState.loading" :text="tp('loading')" />
           <template v-else>
             <div v-for="f in credState.declared" :key="f.key" class="pm__credrow">
               <label class="pm__credkey" :title="f.key"
@@ -223,7 +223,7 @@
             {{ tp('param_title') }}
             <span class="pm__cfg-sub">{{ tp('param_hint') }}</span>
           </div>
-          <div v-if="paramState.loading" class="pm__cfg-loading">{{ tp('loading') }}</div>
+          <TinyLoadingTip v-if="paramState.loading" :text="tp('loading')" />
           <div v-else-if="!paramState.rows.length" class="pm__credempty">{{ tp('param_none') }}</div>
           <table v-else class="pm__ptable">
             <thead>
@@ -467,7 +467,7 @@
           {{ tp('no_repo_selected') }}
         </div>
         <template v-else>
-          <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+          <TinyLoadingTip v-if="listLoading" :text="tp('loading')" />
           <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
           <div v-else-if="searchMode" class="rgrid">
             <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
@@ -882,6 +882,7 @@ import AGModal from '@/components/ui/AGModal.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 

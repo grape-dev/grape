@@ -8,7 +8,7 @@
     </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
-    <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
+    <TinyLoadingTip v-else-if="!loaded" :text="t('loading')" />
 
     <!-- ═══ 创建新场景模式 ═══ -->
     <template v-else-if="mode === 'create'">
@@ -259,7 +259,7 @@
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else-if="mode === 'detail'">
       <div v-if="detailError" class="error">{{ detailError }}</div>
-      <div v-else-if="!detail" class="loading">{{ t('loading') }}</div>
+      <TinyLoadingTip v-else-if="!detail" :text="t('loading')" />
       <template v-else>
         <AGBreadcrumb :items="detailCrumbs" />
         <!-- 名称/描述卡片（内联编辑） -->
@@ -1837,6 +1837,7 @@ import {
 } from '../lib/linked-repo.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 

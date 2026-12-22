@@ -9,7 +9,7 @@
     </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
-    <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
+    <TinyLoadingTip v-else-if="!loaded" :text="t('loading')" />
 
     <!-- ═══ 主视图（列表/看板） ═══ -->
     <template v-else-if="!detailView">
@@ -690,9 +690,7 @@
           <template v-if="pipelineCardHtml">
             <div @click="onPipelineClick($event)" v-html="pipelineCardHtml"></div>
           </template>
-          <div v-else-if="detailPipelineLoading" class="isk-muted isk-state-loading">
-            {{ t('loading') }}
-          </div>
+          <TinyLoadingTip v-else-if="detailPipelineLoading" :text="t('loading')" />
           <div v-else-if="pipelineFallback" class="isk-card isk-state-card">
             <div class="isk-card-tt">{{ t('event_history') }}</div>
             <div class="isk-state-body">
@@ -998,6 +996,7 @@
 import {
   h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
 import {

@@ -163,7 +163,7 @@
           <div v-if="tab === 'repo' && !currentRepo" class="ts t2 sk__norepo">
             {{ tt2('empty.no_repo_selected') }}
           </div>
-          <div v-else-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+          <TinyLoadingTip v-else-if="listLoading" :text="tc('loading')" />
           <div v-else-if="!skills.length" class="ts t3 sk__empty">
             {{ tt2('empty.no_skills') }}
           </div>
@@ -1031,6 +1031,7 @@ import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGDrawer from '@/components/ui/AGDrawer.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import { pluginsEnabled } from '@/lib/features'
 
 const G = globalThis

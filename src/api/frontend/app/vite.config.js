@@ -86,6 +86,8 @@ export default defineConfig({
           'bind-dialog': /^BindDialog-.*\.css$/,
           'pat-dialog': /^PatDialog-.*\.css$/,
           'cred-repo-row': /^CredRepoRow-.*\.css$/,
+          // OpenTiny TinyLoading 主题样式：多个 view 共用 -> 独立共享 CSS chunk，须并入 all-views
+          'tiny-loading-tip': /^TinyLoadingTip-.*\.css$/,
           // LLM 凭据弹窗：AccountView(user) 与 SettingsView(repo) 两个 entry 共用 →
           // Vite 拆成独立 CSS chunk；不进这张表就没有任何 <link> 加载它（entry 自注入已废弃），
           // 组件样式会整段失效（表单控件落回 UA 默认灰底黑边）。

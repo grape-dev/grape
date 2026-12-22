@@ -19,6 +19,24 @@ function platformLabelOf(k) {
 }
 window.stripRepoPrefix = stripRepoPrefix;
 
+// 壳层在 Vue 视图挂载前的静态加载占位，DOM 与样式对齐 OpenTiny TinyLoading
+function wbTinyLoadingHtml(text) {
+  var label = String(text == null ? '' : text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return '<div class="tiny-loading-tip" style="height:120px">' +
+    '<div class="tiny-loading tiny-loading__mask" data-tag="tiny-loading">' +
+    '<div class="tiny-loading__spinner tiny-loading__spinner-large">' +
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+    '<defs><linearGradient id="wb-tl-a" x1="-1285.88" y1="25.63" x2="-1286.89" y2="25.13" gradientTransform="matrix(29.6 0 0 29.6 38096.4 -732.8)" gradientUnits="userSpaceOnUse">' +
+    '<stop offset="0" stop-color="#191919" stop-opacity="0"></stop><stop offset="1" stop-color="#191919"></stop></linearGradient></defs>' +
+    '<mask id="wb-tl-b" fill="none" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0">' +
+    '<path fill="url(#wb-tl-a)" d="M16 1.2c1 0 1.8.8 1.8 1.8S17 4.8 16 4.8C9.8 4.8 4.8 9.8 4.8 16s5 11.2 11.2 11.2 11.2-5 11.2-11.2c0-1 .8-1.8 1.8-1.8s1.8.8 1.8 1.8c0 8.2-6.6 14.8-14.8 14.8S1.2 24.2 1.2 16 7.8 1.2 16 1.2Z">' +
+    '<animateTransform attributeName="transform" attributeType="XML" type="rotate" from="0 16 16" to="360 16 16" dur="1s" repeatCount="indefinite"></animateTransform></path></mask>' +
+    '<g mask="url(#wb-tl-b)"><path d="M-.1 32H32V-.11H-.1V32Z" fill-rule="evenodd"></path></g></svg>' +
+    (label ? '<p class="tiny-loading__text">' + label + '</p>' : '') +
+    '</div></div></div>';
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 场景自定义环境变量（custom_fields）前端共享校验规则（Issue #236）
 // 供 dashboard.js / scene-market.js 复用：大写校验 + 保留冲突校验 + 密钥识别
@@ -1510,7 +1528,7 @@ function loadEngineMeta() {
     // 深链 hash 已经渲染好的视图（如 /login#event/9717），而 _restoreNavAfterLogin
     // 的「已有视图不覆盖」守卫又会因标记非空直接 return —— 页面永久停在「加载中」。
     window._currentView = '';
-    $('pageContent').innerHTML = '<div class="loading">' + I18N.t('common.loading') + '</div>';
+    $('pageContent').innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
     loadAgentTypes();
     loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
@@ -3876,7 +3894,7 @@ function loadEngineMeta() {
 
     // Issue #67: 已在 knowledge 页面且 Vue 应用存在时，不覆盖 DOM（避免 Vue 虚拟 DOM 不一致）
     if (!(view === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp)) {
-      pc.innerHTML = '<div class="loading">' + I18N.t('common.loading') + '</div>';
+      pc.innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
     }
 
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }

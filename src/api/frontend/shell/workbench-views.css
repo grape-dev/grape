@@ -7640,3 +7640,41 @@ body .ac__modal .ac__err {
   line-height: 1.55;
 }
 #pageContent .wb-empty-btn { margin-top: 24px; }
+
+/* OpenTiny TinyLoading 加载态：遮罩只覆盖宿主容器，深浅主题共用平台文本色 */
+#pageContent .tiny-loading-tip {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+}
+#pageContent .tiny-loading {
+  --tv-Loading-icon-color: var(--wb-ink, #1d1d1f);
+  --tv-Loading-text-color: var(--wb-muted, #6e6e73);
+  --tv-Loading-mask-bg-color: color-mix(in srgb, var(--c, #fff) 78%, transparent);
+  --tv-Loading-text-font-size: 13px;
+  --tv-Loading-text-margin-y: 10px;
+}
+#pageContent .tiny-loading__mask {
+  position: absolute;
+  inset: 0;
+  z-index: 2000;
+  background-color: var(--tv-Loading-mask-bg-color);
+  transition: opacity .3s;
+}
+#pageContent .tiny-loading__spinner {
+  position: absolute;
+  top: 50%;
+  width: 100%;
+  transform: translateY(-50%);
+  text-align: center;
+}
+#pageContent .tiny-loading__spinner .tiny-loading__text {
+  margin: var(--tv-Loading-text-margin-y) 0;
+  color: var(--tv-Loading-text-color);
+  font-size: var(--tv-Loading-text-font-size);
+}
+#pageContent .tiny-loading__spinner-large svg { width: 32px; height: 32px; }
+#pageContent .tiny-loading__spinner svg { fill: var(--tv-Loading-icon-color); }
+#pageContent .tiny-loading__parent-relative { position: relative !important; }
+#pageContent .tiny-loading-fade-enter,
+#pageContent .tiny-loading-fade-leave-active { opacity: 0; }

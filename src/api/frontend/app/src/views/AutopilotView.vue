@@ -56,7 +56,7 @@
         </div>
         <!-- 表格 -->
         <div v-if="loadError" class="error">{{ loadError }}</div>
-        <div v-else-if="!loaded" class="loading">{{ tc('loading') }}</div>
+        <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
         <!-- 空态只在卡片视图呈现（模板引导是卡片形态）；表格视图仍需给出列结构 -->
         <div v-else-if="tasks.length === 0 && listLayout !== 'table'" class="apv-empty">
           <div class="apv-empty-ic">⏰</div>
@@ -260,7 +260,7 @@
     <!-- ═══ 详情页 ═══ -->
     <template v-else>
       <div v-if="detailError" class="error">{{ detailError }}</div>
-      <div v-else-if="!detail" class="loading">{{ tc('loading') }}</div>
+      <TinyLoadingTip v-else-if="!detail" :text="tc('loading')" />
       <div v-else>
         <AGBreadcrumb :items="detailCrumbs" />
         <!-- 标题行 -->
@@ -410,7 +410,7 @@
           <div class="cd-h">
             <h2>{{ tt('detail.history_title') }}</h2>
           </div>
-          <div v-if="execLoading" class="loading">{{ tc('loading') }}</div>
+          <TinyLoadingTip v-if="execLoading" :text="tc('loading')" />
           <div v-else-if="execError" class="error">{{ execError }}</div>
           <div v-else-if="!executions.length" class="apv-nomatch">{{ tt('exec.no_records') }}</div>
           <template v-else>
@@ -1113,6 +1113,7 @@ import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 

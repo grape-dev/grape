@@ -76,7 +76,7 @@
     <main class="lobby-main">
       <!-- projects tab -->
       <div v-if="activeTab === 'projects'" class="lobby-content rv-content">
-        <div v-if="!projectsLoaded" class="loading">{{ t('repos.loading') }}</div>
+        <TinyLoadingTip v-if="!projectsLoaded" :text="t('repos.loading')" />
         <template v-else-if="projectsError">
           <div class="error">{{ t('repos.load_failed') }}</div>
         </template>
@@ -295,7 +295,7 @@
       </div>
       <!-- workspace tab -->
       <div v-else class="lobby-content rv-content">
-        <div v-if="!wsLoaded" class="loading">{{ t('common.loading') }}</div>
+        <TinyLoadingTip v-if="!wsLoaded" :text="t('common.loading')" />
         <div v-else class="ws-empty">
           <div class="ws-empty-ic">🧭</div>
           <h2>{{ t('repos.lobby.ws_empty_title') }}</h2>
@@ -505,6 +505,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 
