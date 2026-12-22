@@ -2,7 +2,7 @@
 import importlib
 
 from src.kernel.audit.kinds import classify
-from src.kernel.audit.mask import mask_payload, subject_ref
+from src.kernel.audit.mask import mask_body, mask_payload, mask_text, subject_ref
 from src.kernel.audit.skip import resolve, resolve_operation
 
 
@@ -36,6 +36,13 @@ def test_mask_payload_redacts_secrets_and_pii():
     assert "u-123" not in str(masked["user_id"])
     assert masked["client_ip"].startswith("enc:v2:")
     assert "203.0.113.9" not in str(masked["client_ip"])
+
+
+def test_mask_text_and_body_redact_free_text_ip():
+    text = mask_text("client 203.0.113.9 called /api")
+    assert "203.0.113.9" not in text
+    body = mask_body("client 198.51.100.8 called /api")
+    assert "198.51.100.8" not in str(body)
 
 
 def test_subject_ref_is_deterministic_hmac():
