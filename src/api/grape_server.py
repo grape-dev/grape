@@ -218,6 +218,12 @@ async def lifespan(app: FastAPI):
         import src.domains.mgmt.auth.audit  # noqa: F401
     except Exception as _ae:
         log.warning(f"security audit bridge setup skipped: {_ae}")
+    # A13：authz 专属指标预注册（Tempo/Pyroscope 由进程级配置启用）
+    try:
+        from src.domains.authz.observability import install as _install_authz_obs
+        _install_authz_obs()
+    except Exception as _oe:
+        log.warning(f"authz observability setup skipped: {_oe}")
     # 迁移前配置门禁、角色库检查、init_database()、账号/沙箱与迁移后 DB 门禁按安全顺序执行。
     _bootstrap_mgmt_database_and_gates()
 

@@ -370,6 +370,8 @@ def _validate_selector(selector: dict) -> None:
         raise ValueError("SELECTOR_MUTATING_INVALID")
 
 
+# <undecided: 需要能力目录变更频率与陈旧容忍度测量>；目录写入时会主动失效，
+# TTL 只作跨进程/直接写库后的兜底刷新窗口。
 _CAPABILITY_CATALOG_TTL_SECONDS = float(os.environ.get("GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL", "60"))
 _capability_catalog_cache: dict[str, Any] = {"conn": None, "ts": 0.0, "map": None}
 
@@ -821,6 +823,27 @@ def narrow(caps: set[str], scope_ref: str, credential: dict,
 # ------------------------------------------------------------------ 判定
 
 def decide(req: dict) -> dict:
+    """判定链 0–6；外包 A13 可观测（Metrics + Tempo span + Pyroscope feature）。"""
+    from src.domains.authz.observability import observe_decision
+    from src.kernel.otel import annotate_current_span, feature_span
+    from src.kernel.profiling import feature_profile
+
+    started = time.perf_counter()
+    with feature_span("authz.decide", {
+            "authz.capability": str(req.get("capability") or "")[:80],
+            "authz.scope": str(req.get("scope") or "")[:120],
+    }), feature_profile({"feature": "authz", "operation": "decide"}):
+        res = _decide_impl(req)
+        annotate_current_span(**{
+            "authz.allow": bool(res.get("allow")),
+            "authz.reason": str(res.get("reason") or "")[:80],
+        })
+        observe_decision(bool(res.get("allow")), str(res.get("reason") or ""),
+                         time.perf_counter() - started)
+        return res
+
+
+def _decide_impl(req: dict) -> dict:
     """判定链 0–6。req: subject / actor? / capability / scope / credential? / task_id?"""
     cap_map = _capability_catalog()
     subject = get_subject(req.get("subject", ""))
@@ -886,6 +909,24 @@ def _d(allow: bool, reason: str, matched: str = "") -> dict:
 
 
 def log_decision(req: dict, res: dict) -> None:
+    """写判定流水；外包 A13 可观测（Metrics + Tempo span + Pyroscope feature）。"""
+    from src.domains.authz.observability import observe_decision_log_write
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    with feature_span("authz.log_decision", {
+            "authz.allow": bool(res.get("allow")),
+            "authz.reason": str(res.get("reason") or "")[:80],
+    }), feature_profile({"feature": "authz", "operation": "log_decision"}):
+        try:
+            _log_decision_impl(req, res)
+        except Exception:
+            observe_decision_log_write(False)
+            raise
+        observe_decision_log_write(True)
+
+
+def _log_decision_impl(req: dict, res: dict) -> None:
     subject = get_subject(req.get("subject", ""))
     actor = get_subject(req.get("actor", "")) if req.get("actor") else None
     db.conn().execute(

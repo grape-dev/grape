@@ -34,6 +34,7 @@ GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh 
 | `dashboards/grape-task-pipeline.json` | `grape-task-pipeline` | 任务流水线：入队/派发/终态漏斗、队列深度（按来源）、排队与运行时长分位、卡死任务、Runtime 在线。回答「任务卡在哪一段」 |
 | `dashboards/grape-entry-slo.json` | `grape-entry-slo` | 入口与 SLO：QPS、真实 5xx/4xx 比例、p95、错误预算（99.5%/7d）、未匹配路由占比、Top 路由速率/错误/延迟三张表。回答「用户看到的好不好」 |
 | `dashboards/grape-db-health.json` | `grape-db-health` | 数据库连接健康：连接数/活跃比、中断与新建连接速率、上限利用率、按 (节点,角色) 明细。回答「连接层是不是健康」 |
+| `dashboards/grape-authz.json` | `grape-authz` | 权限判定（PDP）：按 allow/reason 判定速率、拒绝率、decide p95 时延、判定流水落库结果。回答「权限判定是否正常」 |
 
 三张新看板共用变量 `env`（Prometheus 的 `env` 标签）与 `host`/`role`，同一份 JSON 可同时服务多环境，环境选择在顶栏。
 
