@@ -289,6 +289,49 @@ class TestWorkerAutoUpgrade:
         cmd = _calls[-1] if _calls else []
         assert "--dir" not in cmd, f"bare-run upgrade must not pass --dir (would extract into the source tree): {cmd}"
 
+    def test_perform_upgrade_passes_device_on_linux(self):
+        """Linux 自动升级必须透传 --device，与 Windows 分支一致。"""
+        _calls = []
+        async def _run():
+            def _capture(fn, *a, **k):
+                if a and isinstance(a[0], list):
+                    _calls.append(a[0])
+                return MagicMock(returncode=0, stderr="")
+            async def _to_thread(fn, *a, **k):
+                return _capture(fn, *a, **k)
+            _exists = lambda p: p == "/opt/grape-upg-x/VERSION"
+            with patch("asyncio.to_thread", new=_to_thread), \
+                 patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
+                 patch("os.close"), patch("os.unlink"), patch("os.path.exists", new=_exists), \
+                 patch("os.path.isfile", new=_exists), \
+                 patch.dict("os.environ", {"RUNTIME_INSTALL_DIR": "/opt/grape-upg-x"}):
+                return await ra._perform_upgrade("http://server", "rta_test", "worker-custom-device")
+        assert asyncio.run(_run()) is True
+        cmd = _calls[-1] if _calls else []
+        assert "--device" in cmd, f"upgrade argv missing --device: {cmd}"
+        assert cmd[cmd.index("--device") + 1] == "worker-custom-device", cmd
+
+    def test_perform_upgrade_omits_device_when_empty(self):
+        """无自定义设备名时不传空 --device，安装器按主机名派生。"""
+        _calls = []
+        async def _run():
+            def _capture(fn, *a, **k):
+                if a and isinstance(a[0], list):
+                    _calls.append(a[0])
+                return MagicMock(returncode=0, stderr="")
+            async def _to_thread(fn, *a, **k):
+                return _capture(fn, *a, **k)
+            _exists = lambda p: p == "/opt/grape-upg-x/VERSION"
+            with patch("asyncio.to_thread", new=_to_thread), \
+                 patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
+                 patch("os.close"), patch("os.unlink"), patch("os.path.exists", new=_exists), \
+                 patch("os.path.isfile", new=_exists), \
+                 patch.dict("os.environ", {"RUNTIME_INSTALL_DIR": "/opt/grape-upg-x"}):
+                return await ra._perform_upgrade("http://server", "rta_test", "")
+        assert asyncio.run(_run()) is True
+        cmd = _calls[-1] if _calls else []
+        assert "--device" not in cmd, f"empty device must not be passed: {cmd}"
+
     def test_perform_upgrade_install_failure_returns_false(self):
         """_perform_upgrade install-worker.sh rc!=0 时返回 False。"""
         async def _run():
@@ -602,3 +645,64 @@ class TestReadLocalWorkerVersion:
             (tmp_path / ".grape").mkdir()
             (tmp_path / ".grape" / "worker.version").write_text("h-realstamp\n", encoding="utf-8")
             assert ra._read_local_worker_version() == "h-realstamp"
+
+
+# ===== install-worker.sh: service unit name persistence =====
+
+class TestInstallWorkerServiceUnitName:
+    """安装/自动升级必须沿用既有 unit 名（runtime.env 受管键持久化）。"""
+
+    def _harness(self):
+        _tests = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _tests not in sys.path:
+            sys.path.insert(0, _tests)
+        import install_worker_harness as _h
+        return _h
+
+    def _service_name(self, tmp_path, *, service_name_arg="", env=None):
+        h = self._harness()
+        install_dir = os.path.join(str(tmp_path), "grape")
+        os.makedirs(os.path.join(install_dir, "data"), exist_ok=True)
+        body = 'echo "SERVICE=$SERVICE_NAME" >> "$CALLS"\necho done\n'
+        harness_text = h.build_harness(
+            body, install_dir=install_dir,
+            module="src.domains.runtime.engine.agent",
+            service_name_arg=service_name_arg,
+        )
+        r = h.run(harness_text, env=env)
+        assert r.returncode == 0, f"harness failed: {r.stderr}"
+        line = [ln for ln in open(os.path.join(install_dir, "_calls.log")).read().splitlines()
+                if ln.startswith("SERVICE=")][0]
+        return line.split("SERVICE=", 1)[1]
+
+    def test_cached_unit_name_is_reused(self, tmp_path):
+        """自动升级不传 --service-name 时复用 runtime.env 缓存的 unit 名。"""
+        got = self._service_name(
+            tmp_path,
+            env={"GRAPE_WORKER_SERVICE_UNIT_NAME": "runtime-agent-custom",
+                 "SERVICE_NAME": ""},
+        )
+        assert got == "runtime-agent-custom", got
+
+    def test_cli_service_name_wins_over_cached(self, tmp_path):
+        """显式 --service-name 优先于缓存值。"""
+        got = self._service_name(
+            tmp_path, service_name_arg="runtime-agent-arg",
+            env={"GRAPE_WORKER_SERVICE_UNIT_NAME": "runtime-agent-cached",
+                 "SERVICE_NAME": ""},
+        )
+        assert got == "runtime-agent-arg", got
+
+    def test_missing_cached_key_falls_back_to_default_derivation(self, tmp_path):
+        """存量 worker 无缓存键时回落目录派生名（默认形态与既有 unit 同名）。"""
+        got = self._service_name(
+            tmp_path, env={"GRAPE_WORKER_SERVICE_UNIT_NAME": "", "SERVICE_NAME": ""},
+        )
+        assert got.startswith("runtime-agent-"), got
+
+    def test_install_script_persists_unit_name_as_managed_key(self):
+        """安装脚本把最终 unit 名写进 runtime.env，并登记为受管键（重写不重复）。"""
+        text = self._harness().script_text()
+        assert "GRAPE_WORKER_SERVICE_UNIT_NAME)='" in text, "受管键表缺 service unit name"
+        assert "printf 'GRAPE_WORKER_SERVICE_UNIT_NAME=%s\\n' \"$SERVICE_NAME\" >> \"$ENV_FILE\"" in text, \
+            "runtime.env 受管块未写入 unit 名"

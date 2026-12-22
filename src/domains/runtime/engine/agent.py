@@ -7215,7 +7215,8 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             log.info(f"Auto-upgrade: running install-worker.sh (dir={_install_dir})")
             result = await asyncio.to_thread(
                 subprocess.run,
-                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else []),
+                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else [])
+                + (["--device", device_name] if device_name else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
 
