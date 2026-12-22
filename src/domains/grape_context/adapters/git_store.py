@@ -57,7 +57,7 @@ class GitStoreAdapter:
         if self.config is not None:
             target = self.config.load(target_key)
             if target is not None:
-                configured = str(getattr(target, "base_branch", "") or "").strip()
+                configured = str(target.base_branch or "").strip()
         if configured:
             return configured
         branch = client.get_default_branch()

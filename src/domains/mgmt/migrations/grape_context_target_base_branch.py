@@ -1,20 +1,16 @@
-"""grape-context target base_branch column (migration 202612220002, Issue #7716).
+"""grape-context target base_branch column migration.
 
-The grape-context publishing branch used to be hard-bound to the target
-repository's platform default branch. Targets now carry an optional
-``base_branch``; an empty value keeps falling back to the API default branch.
-
-New installs receive the column from ``src/domains/mgmt/schema_ddl.py``;
-existing databases get it here through the registered safe migration path.
-Owner domain is mgmt (``configs/table_ownership.json``) and the connection
-comes from ``db_pair("mgmt")``.
+Adds ``base_branch`` to ``grape_t_grape_context_target``. Initial databases
+and migrated databases share the same nullable TEXT shape: MySQL drops TEXT
+defaults, and readers normalize NULL to an empty string, which falls back to
+the target repository's default branch.
 """
 from __future__ import annotations
 
 TABLE = "grape_t_grape_context_target"
 COLUMN = "base_branch"
-# Plain TEXT matches the MySQL-safe shape: TEXT defaults are silently dropped
-# there, and readers normalize NULL to "".
+# Nullable TEXT matches the MySQL-safe shape: TEXT defaults are silently
+# dropped there, and readers normalize NULL to "".
 COLUMN_DDL = "TEXT"
 
 

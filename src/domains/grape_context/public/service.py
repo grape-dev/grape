@@ -24,7 +24,6 @@ from src.domains.grape_context.orchestration.governance import GovernanceChecker
 from src.domains.grape_context.orchestration.publisher import Publisher
 from src.domains.grape_context.orchestration.trigger_handler import TriggerHandler
 from src.domains.grape_context.scheduler.due_scan import DueScanScheduler
-from src.kernel import grape_context_metrics as metrics
 from src.kernel.config import log
 
 
@@ -252,7 +251,7 @@ class GrapeContextService:
             "target_key": target.target_key,
             "enabled": target.enabled,
             "sources": [s.to_dict() for s in target.sources],
-            "base_branch": getattr(target, "base_branch", ""),
+            "base_branch": target.base_branch,
             "publish_state": target.publish_state,
             "publish_attempts": target.publish_attempts,
             "publish_next_retry_at": target.publish_next_retry_at,
@@ -261,9 +260,13 @@ class GrapeContextService:
 
     def update_target(self, target_key: str, enabled: bool = True,
                       sources: list[dict] | None = None,
-                      base_branch: str = ""):
+                      base_branch: str | None = None):
         normalized = normalize_target_key(target_key)
-        branch = normalize_base_branch(base_branch)
+        if base_branch is None:
+            existing = self.config.load(normalized)
+            branch = normalize_base_branch(existing.base_branch if existing else "")
+        else:
+            branch = normalize_base_branch(base_branch)
         bindings: list[SourceBinding] = []
         seen: set[str] = set()
         for raw in sources or []:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -103,7 +104,7 @@ def test_load_published_and_manifest_read_configured_base():
             files={"issue/issue-acme-demo-1/issue.md": "d"},
         )},
     )
-    client = _Client(manifest=__import__("json").dumps(manifest.to_dict()))
+    client = _Client(manifest=json.dumps(manifest.to_dict()))
     adapter = _adapter(_Config("dev"), client)
     adapter.load_manifest("gitcode:acme/demo")
     state = adapter.load_published("gitcode:acme/demo")
@@ -151,7 +152,7 @@ def test_publish_uses_configured_base_for_fetch_pr_and_confirmation(monkeypatch)
 
     monkeypatch.setattr(repogit, "clone_url_for", lambda target_key: "https://example.test/r.git")
     manifest = empty_manifest()
-    client = _Client(manifest=__import__("json").dumps(manifest.to_dict()))
+    client = _Client(manifest=json.dumps(manifest.to_dict()))
     adapter = _adapter(_Config("dev"), client)
     git_calls = []
 
@@ -195,6 +196,17 @@ def test_service_update_and_get_target_expose_base_branch():
         base_branch="dev")
     assert result["base_branch"] == "dev"
     assert service.get_target("gitcode:acme/demo")["base_branch"] == "dev"
+    omitted = service.update_target(
+        "gitcode:acme/demo", True,
+        [{"short_name": "gh", "provider": "github", "owner": "acme",
+          "repo": "demo", "kind": "issue"}])
+    assert omitted["base_branch"] == "dev"
+    cleared = service.update_target(
+        "gitcode:acme/demo", True,
+        [{"short_name": "gh", "provider": "github", "owner": "acme",
+          "repo": "demo", "kind": "issue"}],
+        base_branch="")
+    assert cleared["base_branch"] == ""
     with pytest.raises(ValidationError):
         service.update_target("gitcode:acme/demo", True, [], base_branch="bad..ref")
     with pytest.raises(ValidationError):
@@ -237,7 +249,7 @@ def test_base_branch_migration_old_and_new_tables_idempotent(monkeypatch):
     monkeypatch.setattr("src.kernel.owner_db.db_pair", _pair)
 
     old_ddl = _GRAPE_CONTEXT_TARGET_DDL.replace(
-        "    base_branch TEXT NOT NULL DEFAULT '',\n", "")
+        "    base_branch TEXT,\n", "")
     conn = sqlite3.connect(":memory:")
     conn.execute(old_ddl)
     migration.ensure_grape_context_target_base_branch()
@@ -265,7 +277,7 @@ def test_base_branch_migration_post_check_rejects_missing_column(monkeypatch):
 
     conn = sqlite3.connect(":memory:")
     old_ddl = _GRAPE_CONTEXT_TARGET_DDL.replace(
-        "    base_branch TEXT NOT NULL DEFAULT '',\n", "")
+        "    base_branch TEXT,\n", "")
     conn.execute(old_ddl)
     monkeypatch.setattr("src.kernel.owner_db.db_pair", lambda _domain: (conn, _lock()))
 
