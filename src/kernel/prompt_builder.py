@@ -520,7 +520,14 @@ def _build_project_info_section(repo_key: str, agent_type: str = "",
         return "\n".join(lines)
     _meta = meta or {}
     if _meta.get("degraded"):
-        lines.append("> ⚠️ 该基线为降级生成（codegraph 不可用），仅供基础参考。")
+        _code = str(_meta.get("degraded_reason") or "").strip()
+        _text = str(_meta.get("degraded_reason_text") or "").strip()
+        _detail = "：".join(x for x in (_code, _text) if x)
+        if not _detail:
+            _detail = "；".join(
+                str(r.get("code")) for r in (_meta.get("degraded_reasons") or [])
+                if isinstance(r, dict) and r.get("code"))
+        lines.append(f"> ⚠️ 该基线为降级生成{('（' + _detail + '）') if _detail else ''}，仅供基础参考。")
     _sha = _meta.get("last_commit_sha") or ""
     _upd = _meta.get("last_updated") or ""
     if _sha or _upd:
