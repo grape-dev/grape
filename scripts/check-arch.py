@@ -14,7 +14,7 @@ Rules:
   R5  no import cycles at module scope between
       kernel/domains (hard; includes deferred in-function imports)
   R6  kernel/domains must not import legacy top-level
-      shim paths (src.config, src.kernel.auth_sdk.jwt_utils, ...)             (hard)
+      shim paths (src.config, src.prompt_builder, ...)                  (hard)
   R7  removed legacy top-level paths must stay unimportable      (hard)
   R8  kernel must not WRITE domain-owned tables (三库独立化 P1)   (hard;
       existing pairs are ratcheted in R8_WHITELIST with a target phase)

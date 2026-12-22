@@ -186,6 +186,10 @@
 
 baseline 登记迁移后存量逐文件计数（只拦新增/增长，不误伤存量）。`qa_gate.py` 与 `pipeline_status.py` 迁入 canonical 后仍保留的 `pipeline_constants` / `a2a_dispatch_idempotency` 引用已登记在该 baseline。
 
+`a2a_dispatch.py` 的 +14 来自双模块合并：`src/api/a2a_dispatch.py` 副本原持有的 `session_store` / `a2a_*_guard` 等调用随实现迁入 canonical 模块，全仓 runtime→api 总数仍由 800 降至 461；这些 `api-mgmt-helper/runtime-pending` 模块列入第 6 节后续批次迁出，本单不再新增反向依赖。
+
+`src/api/git_repo_api.py` 从 `git_repo_support` 再导出的私有符号用于测试 `patch.object` 与路由壳内部调用点兼容，迁移后保持该补丁面；运行时实现单一来源已收口至 canonical `src/domains/runtime/vcs/git_repo_support.py`。
+
 ## 4. `src/api` 剩余文件归属判定
 
 分类口径：`api-route`（对外路由/OpenAPI/服务器装配，保留在 API 层）；`api-runtime-support`（已迁 canonical 的 runtime 实现/路由壳）；`api-mgmt-helper`（管理域/平台辅助，后续批次）；`api-helper`（通用契约/错误/协议辅助，后续批次）。
