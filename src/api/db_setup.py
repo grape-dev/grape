@@ -1257,7 +1257,7 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
     - strict=True（注册式迁移专用）：所有降级分支失败时 raise，fn 抛错=不盖章；
     - raise_on_guard=True：域归属守卫跳过时 raise（默认保持历史静默 False）。
     """
-    return _ddl_safety.ensure_column(
+    result = _ddl_safety.ensure_column(
         c, tbl, col, ddl,
         allow_copy=allow_copy, strict=strict, force=force,
         raise_on_guard=raise_on_guard,
@@ -1270,6 +1270,15 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
         mdl_exc=_MdlWaitTimeout,
         is_mdl_timeout_fn=_is_mdl_timeout,
     )
+    try:
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache)
+        _reason = f"db_setup._ensure_column:{tbl}.{col}"
+        bump_schema_epoch(c, _reason)
+        invalidate_schema_cache(_reason)
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _ensure_column({tbl}.{col}): {_e}")
+    return result
 
 
 def _rename_column_if_exists(c, tbl: str, old: str, new: str):
@@ -4894,6 +4903,15 @@ def _run_migrations_with_conn(conn, registry: Optional[List[Migration]] = None,
                 # 可能更换，逐条重发保证生效）
                 _ensure_migration_session_lock_timeout()
                 mig.fn()
+                try:
+                    from src.domains.runtime.schema_probe import (
+                        bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+                    _reason = f"migration:{mig.version}:{mig.name}"
+                    bump_schema_epoch(conn, _reason)
+                    _inv_schema(_reason)
+                except Exception as _e:
+                    log.warning(f"schema cache invalidation failed after migration "
+                                f"{mig.version} {mig.name}: {_e}")
         except _MdlWaitTimeout as e:
             holders = mdl_holders(e)
             log.error(
@@ -5238,6 +5256,13 @@ def _run_all_migrations():
         _migrate_issue_created_by()
     except Exception as _e:
         log.warning(f"Issue #805 issue created_by migration failed: {_e}")
+    try:
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+        bump_schema_epoch(db, "db_setup._run_all_migrations")
+        _inv_schema("db_setup._run_all_migrations")
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _run_all_migrations: {_e}")
 
 
 def _migrate_issue_vcs_exists():
@@ -13404,6 +13429,22 @@ register_migration(
     post_check=_post_tmp_janitor_metrics_columns,
 )
 
+# Issue #7146：会话临时根空间预检指标列。worker 无 /metrics 端点，回退/高占用/阻断
+# 计数必须随心跳落库才能由控制面按 host 转序列（同 #4445/#5370）。
+from src.domains.runtime.migrations.session_tmpdir_metrics_columns import (
+    add_session_tmpdir_metrics_columns as _fn_session_tmpdir_metrics_columns,
+    verify_session_tmpdir_metrics_columns as _post_session_tmpdir_metrics_columns,
+)
+register_migration(
+    # 取号 202612210004：202612210003 已被 issue7074 review-pass 快照列合入占用（同号异名台账会永久跳过）。
+    version="202612210004",
+    name="issue7146-session-tmpdir-metrics-columns",
+    kind="safe",
+    fn=_fn_session_tmpdir_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_session_tmpdir_metrics_columns,
+)
+
 # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 目录残留指标列。
 # worker 最小依赖不含 prometheus_client（Issue #2923）且无 /metrics 端点——
 # 进程内 Gauge 在真实拓扑永不暴露，GrapeCodeartsTasksResidualHigh 永不触发。
@@ -15672,3 +15713,27 @@ _NEW_TABLES.extend([
     ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
     ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
 ])
+# ===== Issue #7074：review-pass 可回读快照列（202612210003）=====
+# review-pass 的 processing / 末节点归一分支此前只改 status，不落任何可回读字段；
+# 本列存 pass 快照，供 issues detail.review_point 投影轮次/head/evidence/时间/结果。
+# 取号 202612210003：202612160006 已被 issue6887 proc-orphan 指标列占用，同号异名会被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.issue_review_pass_record import (  # noqa: E402
+    add_review_pass_record_column as _fn_review_pass_record,
+    verify_review_pass_record_column as _post_review_pass_record,
+)
+register_migration(
+    version="202612210003",
+    name="issue7074-review-pass-record-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_review_pass_record,
+    post_check=_post_review_pass_record,
+)
+
+# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220001）=====
+# QA/PR 账本查询从 payload LIKE 全串扫迁到 (repo_key, pr_number, seq) 索引；
+# 新装库由 runtime/schema_ddl 带列，存量库由本迁移补列/回填/建索引（含回滚函数）。
+from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E402
+    MIGRATION as _M_EVENTS_PR_NUMBER,
+)
+register_migration(**_M_EVENTS_PR_NUMBER)

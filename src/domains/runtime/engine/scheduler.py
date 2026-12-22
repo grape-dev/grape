@@ -3966,7 +3966,7 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None, 
     # Issue #5165 复审：进展判据排除 heartbeat 事件——四类时间戳里
     # last_effective_progress_at 只认工具调用/消息产出，不会把周期心跳洗成进展。
     # Issue #5222 复审 F2：sweeper 同一轮已读过四类时间戳，复用传入值——
-    # 重复调用会让每任务每轮多 4 次 SELECT，running 任务多时拉长 db_lock 临界区。
+    # 重复调用会让每任务每轮多 4 次 SELECT，运行任务多时拉长整轮扫描。
     _ts = ts if ts is not None else progress_timestamps(cursor, task_id)
     last_heartbeat = None
     if _heartbeat_trustworthy(runtime_id, exec_mode):
@@ -4038,6 +4038,25 @@ def _append_disabled_diagnostic(tid, silent_sec, threshold, errs) -> None:
         log.warning(f"no_progress: disabled diagnostic failed for {tid}: {_de}")
 
 
+#: 单任务耗时护栏（秒）：逐任务判定（含可选 repeated_tool_steps 查询）超预算即本轮
+#: 跳过该任务并打点；批量时间戳读取按同一预算计时，超预算只打点提示。
+_NO_PROGRESS_TASK_QUERY_BUDGET_ENV = "RUNTIME_NO_PROGRESS_TASK_QUERY_BUDGET_SECONDS"
+_NO_PROGRESS_TASK_QUERY_BUDGET_DEFAULT = 2.0
+
+
+def _no_progress_task_query_timeout() -> float:
+    raw = os.environ.get(_NO_PROGRESS_TASK_QUERY_BUDGET_ENV)
+    if raw is None or not str(raw).strip():
+        return _NO_PROGRESS_TASK_QUERY_BUDGET_DEFAULT
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        log.warning(f"{_NO_PROGRESS_TASK_QUERY_BUDGET_ENV}={raw!r} 不是合法秒数，"
+                    f"回落默认 {_NO_PROGRESS_TASK_QUERY_BUDGET_DEFAULT}")
+        return _NO_PROGRESS_TASK_QUERY_BUDGET_DEFAULT
+    return value if value > 0 else _NO_PROGRESS_TASK_QUERY_BUDGET_DEFAULT
+
+
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
     from src.domains.runtime.engine import task_timeout as tt
     from src.domains.runtime.engine import liveness as lv
@@ -4045,6 +4064,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     from src.domains.runtime.engine import timeout_policy as _tpol
     from src.domains.runtime.engine.task_activity import (
         progress_timestamps, repeated_tool_steps, last_heartbeat_epoch,
+        collect_task_timestamps,
     )
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, _append_task_error, parse_task_errors,
@@ -4087,6 +4107,11 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         return 0
     _reset_no_progress_scan_failure_streak()
     requeued = 0
+    # Issue #7137：锁内只保留上面的 running 快照；逐任务读 task_messages 全部搬到
+    # 锁外免锁读通道（bulk_read.reader：SQLite 短连接 WAL 并发读，MySQL 域连接不占
+    # 进程锁）。先在锁外一次批量取回所有候选任务的时间戳，再逐任务做纯计算与短事务
+    # 写入；个别任务读超护栏即本轮跳过并打点。
+    candidates = []
     for row in rows or []:
         # Issue #6049：agent_type 纳入任务视图，供阈值配置链按 agent 放宽长任务。
         # 兼容测试替身/旧桩只返回 9 列的场景（缺列按空 agent_type 处理）。
@@ -4124,11 +4149,51 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         # 活跃度恒为 true，只有「连续 N 步 tool+input 指纹相同」才能识别。
         # 参与窗口与 threshold 解耦：115s/步时 660s 窗口只装得下约 5 步，8 步阈值永不命中。
         repeat_window = _no_progress_repeat_window(threshold, repeat_steps, repeat_window_cfg)
-        repeated = None
-        progress = None
-        try:
-            with db_lock:
-                _cursor = db.cursor()
+        candidates.append({
+            "tid": tid, "evt_seq": evt_seq, "rt_id": _rt_id,
+            "started_at": started_at, "started_ts": _started.timestamp(),
+            "started_missing": _started_missing, "silent_sec": silent_sec,
+            "task": task, "hb_key": (skill or "", repo_key or "", env_extra or "{}"),
+            "errors": errors, "agent_type": agent_type,
+            "recovery_used": recovery_used, "pool_engine_ids": pool_engine_ids,
+            "enabled": enabled, "threshold": threshold, "limit": limit,
+            "repeat_steps": repeat_steps, "repeat_window": repeat_window,
+        })
+    if not candidates:
+        _npp.refresh_redispatch_success_metric(now)
+        return 0
+    from src.kernel.bulk_read import reader
+    _query_budget = _no_progress_task_query_timeout()
+    with reader("runtime") as _rc:
+        _batch_t0 = time.monotonic()
+        _batch = collect_task_timestamps(_rc, [c["tid"] for c in candidates])
+        _batch_elapsed = time.monotonic() - _batch_t0
+        if _batch_elapsed > _query_budget:
+            log.warning(
+                f"no_progress: batch timestamp read exceeded budget "
+                f"({_batch_elapsed:.2f}s > {_query_budget:.2f}s)")
+        if _batch is None:
+            log.warning("no_progress: batch timestamp read failed -> fall back to "
+                        "per-task reads")
+        for _cand in candidates:
+            tid = _cand["tid"]
+            started_at = _cand["started_at"]
+            _rt_id = _cand["rt_id"]
+            _started_missing = _cand["started_missing"]
+            silent_sec = _cand["silent_sec"]
+            task = _cand["task"]
+            errors = _cand["errors"]
+            agent_type = _cand["agent_type"]
+            recovery_used = _cand["recovery_used"]
+            enabled = _cand["enabled"]
+            threshold = _cand["threshold"]
+            limit = _cand["limit"]
+            repeat_steps = _cand["repeat_steps"]
+            repeat_window = _cand["repeat_window"]
+            repeated = None
+            progress = None
+            _t0 = time.monotonic()
+            try:
                 # Issue #4902：心跳判据的来源（仅远端任务采信 runtime.last_seen_at；
                 # direct/降级按 unknown，见 _heartbeat_trustworthy）。
                 _exec_mode = None
@@ -4140,14 +4205,25 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
                 # Issue #5165：结构化心跳（worker 无 stdout 时周期上报）是新增「进程存活」
                 # 信号，与「有效进展」两轨独立；无心跳字段（旧 worker）返回 None → 回退旧口径。
-                _task_hb_epoch = last_heartbeat_epoch(_cursor, tid)
+                _batch_row = _batch.get(str(tid)) if _batch is not None else None
+                if _batch_row and not _batch_row.get("needs_fallback"):
+                    _task_hb_epoch = _batch_row.get("last_heartbeat_at")
+                    _ts = _batch_row
+                elif _batch is not None and _batch_row is None:
+                    # 批量结果里没有该任务 = 本轮窗口内没有任何 task_messages；时间戳
+                    # 全空是确定事实，不必再为它逐任务重查（否则零消息任务又退回 N 次查询）。
+                    _task_hb_epoch = None
+                    _ts = {}
+                else:
+                    _task_hb_epoch = last_heartbeat_epoch(_rc, tid)
+                    _ts = progress_timestamps(_rc, tid)
                 # 新 worker（有心跳字段）用 timeout_policy 的 stale 阈值（默认 3× 心跳
                 # = 90s）；旧 worker 仍用既有 no_progress 阈值，避免升级期口径突变。
                 _eff_threshold = float(threshold)
                 _heartbeat_alive = False
                 try:
                     if _task_hb_epoch is not None:
-                        _hb_key = (skill or "", repo_key or "", env_extra or "{}")
+                        _hb_key = _cand["hb_key"]
                         _hb_pol = _hb_policy_cache.get(_hb_key)
                         if _hb_pol is None:
                             _hb_pol = _tpol.resolve_policy(task=task, cfg=cfg)
@@ -4167,12 +4243,11 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 # Issue #5222：有效进展判据的单一来源——四类时间戳由 task_activity 读，
                 # 三态判定由 liveness.classify_progress 单点给出（任务侧/事件侧同一把尺子）。
                 # 窗口取生效值 _eff_threshold（= no_progress 阈值，被 stale 只收紧不放宽）。
-                _ts = progress_timestamps(_cursor, tid)
                 # Issue #7159：判据入口换成 enforcement_due（内含 classify_progress，
                 # progress_verdict/stall_kind 仍是权威判死结论），心跳存活时的执法门
                 # 由它给出的 due 决定——心跳只证明进程活着，不构成无限期豁免。
                 progress = lv.enforcement_due(
-                    now_epoch=now, since_epoch=_started.timestamp(), threshold=_eff_threshold,
+                    now_epoch=now, since_epoch=_cand["started_ts"], threshold=_eff_threshold,
                     last_activity_at=_ts.get("last_activity_at"),
                     last_tool_call_at=_ts.get("last_tool_call_at"),
                     last_reasoning_at=_ts.get("last_reasoning_at"),
@@ -4186,7 +4261,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 # + classify_progress 的有效进展判据（no_progress），同一份时间戳；
                 # 仅用于诊断的 stall_reason/heartbeat_age 与 legacy 兼容窗口判定。
                 # （权威判死结论取上面的 progress，窗口是该任务生效阈值。）
-                _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
+                _stall = _task_stall_verdict(_rc, tid, _rt_id, now,
                                              exec_mode=_exec_mode, ts=_ts)
                 _progress_age = _stall.get("progress_age")
                 # Issue #6614（REQ-D03）：可信心跳超窗时，`tool_running` 的有界豁免
@@ -4198,226 +4273,288 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 no_activity = progress["progress_verdict"] == lv.PROGRESS_VERDICT_STALLED
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
-                        _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
-        except Exception as _sweep_err:  # noqa: BLE001 - 单任务排障失败不得拖垮整批扫描
-            # 不能静默 continue：判据签名/数据漂移会伪装成「本任务无需回炉」
-            #（Issue #2793 用例曾因 ts 参数漂移整批返回 0，却看不到任何痕迹）。
-            log.warning(f"no-progress sweep skipped task {tid}: "
-                        f"{type(_sweep_err).__name__}: {_sweep_err}")
-            continue
-        _verdict = (progress or {}).get("progress_verdict")
-        if _verdict == lv.PROGRESS_VERDICT_PROGRESS and repeated is None:
-            continue
-        # Issue #6726：reasoning 持续流式（reasoning_active=true）是唯一豁免——不重派 /
-        # 不耗尽 / 不判死。「无 reasoning 流」是判死三条件之一，指纹重复步（#3741）在
-        # reasoning 仍流式时让位于任务总时长预算，否则会把长推理流误杀成 NO_PROGRESS_FAILED。
-        # 豁免上限只决定诊断口径（reasoning_idle：窗内；reasoning_held：已超上限），
-        # 收口交给 task_timeout。
-        # Issue #6792：hold/redispatch/finalize 由公共层 stall_disposition 裁决。hold 即
-        # reasoning 豁免，只落诊断不重派；其余裁决在后续分支执行重派或收口。
-        errs = parse_task_errors(errors)
-        # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
-        limit = min(limit, TASK_ERROR_SLOTS)
-        prior = [e for e in errs if isinstance(e, dict)
-                 and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
-        _disposition = _npp.stall_disposition(progress, requeues=len(prior), limit=limit)
-        if _disposition == _npp.DISPOSITION_HOLD:
-            _reasoning_code = ("NO_PROGRESS_REASONING_HELD"
-                               if _verdict == lv.PROGRESS_VERDICT_STALLED
-                               else "NO_PROGRESS_REASONING_IDLE")
-            if not enabled:
-                _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
-                continue
-            _append_non_lethal_diagnostic(
-                tid, code=_reasoning_code, silent_sec=silent_sec, threshold=threshold,
-                errs=errs,
-                payload={
-                    "note": ("reasoning keeps streaming beyond exemption; held without "
-                             "requeue (kill requires no reasoning stream)"
-                             if _reasoning_code == "NO_PROGRESS_REASONING_HELD" else
-                             "reasoning keeps streaming without effective progress; "
-                             "diagnostic only (within exemption window, no requeue)"),
-                    **lv.diagnostic_fields(progress)},
-                log_msg=(f"no_progress: task {tid} reasoning-active "
-                         f"(no effective progress "
-                         f"{progress.get('last_effective_progress_sec')}s / exemption "
-                         f"{progress.get('reasoning_exemption_max_sec')}s) "
-                         f"-> {_reasoning_code} (no requeue)"))
-            continue
-        # Issue #6466：无有效进展但任务仍有子进程活动（npm install 等长命令）
-        # 时不回炉。任务总超时仍由 timeout sweep 收口，本豁免不延长寿命。
-        if no_activity:
-            try:
-                from src.domains.runtime.engine.child_activity import (
-                    child_activity_active,
-                )
-
-                if child_activity_active(tid, now):
-                    _append_non_lethal_diagnostic(
-                        tid, code="NO_PROGRESS_CHILD_ACTIVE", silent_sec=silent_sec,
-                        threshold=threshold, errs=parse_task_errors(errors),
-                        payload={"note": ("child process active; stall requeue skipped "
-                                           "this round (bounded by task timeout)")},
-                        log_msg=(f"no_progress: task {tid} has child process activity "
-                                 f"(silent {round(silent_sec)}s) -> skip requeue"))
+                        _rc, tid, repeat_window, repeat_steps, now_epoch=now)
+                # 护栏观测的是单个候选的判定耗时（读取已发生，无法中断）；超预算
+                # 即本轮跳过该候选，防止后续写入拖长整轮扫描。
+                _elapsed = time.monotonic() - _t0
+                if _elapsed > _query_budget:
+                    log.warning(
+                        f"no_progress: task {tid} query budget exceeded "
+                        f"({_elapsed:.2f}s > {_query_budget:.2f}s) -> skip this round")
                     continue
-            except Exception as _ca_probe_e:  # noqa: BLE001 - 探测失败保持旧判据
-                log.debug(f"no_progress: child activity probe failed for {tid}: "
-                          f"{_ca_probe_e}")
-        # Issue #6614：工具在飞（引擎正在等一条长命令/长终端输出）是云沙箱与
-        # opencode 这类长命令分支唯一的非致命信号——这些分支没有 executor 的进程
-        # 心跳，工具在飞期间也没有任何新进展。只写诊断、不重派；超过在飞上限后
-        # verdict 转 stalled，回到原判死/重派路径（有界豁免，不是永不判死）。
-        if (_verdict == lv.PROGRESS_VERDICT_TOOL_RUNNING and repeated is None
-                and not _heartbeat_dead):
+            except Exception as _sweep_err:  # noqa: BLE001 - 单任务排障失败不得拖垮整批扫描
+                # 不能静默 continue：判据签名/数据漂移会伪装成「本任务无需回炉」
+                #（Issue #2793 用例曾因 ts 参数漂移整批返回 0，却看不到任何痕迹）。
+                log.warning(f"no-progress sweep skipped task {tid}: "
+                            f"{type(_sweep_err).__name__}: {_sweep_err}")
+                continue
+            _verdict = (progress or {}).get("progress_verdict")
+            if _verdict == lv.PROGRESS_VERDICT_PROGRESS and repeated is None:
+                continue
+            # Issue #6726：reasoning 持续流式（reasoning_active=true）是唯一豁免——不重派 /
+            # 不耗尽 / 不判死。「无 reasoning 流」是判死三条件之一，指纹重复步（#3741）在
+            # reasoning 仍流式时让位于任务总时长预算，否则会把长推理流误杀成 NO_PROGRESS_FAILED。
+            # 豁免上限只决定诊断口径（reasoning_idle：窗内；reasoning_held：已超上限），
+            # 收口交给 task_timeout。
+            # Issue #6792：hold/redispatch/finalize 由公共层 stall_disposition 裁决。hold 即
+            # reasoning 豁免，只落诊断不重派；其余裁决在后续分支执行重派或收口。
             errs = parse_task_errors(errors)
+            # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
+            limit = min(limit, TASK_ERROR_SLOTS)
+            prior = [e for e in errs if isinstance(e, dict)
+                     and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
+            _disposition = _npp.stall_disposition(progress, requeues=len(prior), limit=limit)
+            if _disposition == _npp.DISPOSITION_HOLD:
+                _reasoning_code = ("NO_PROGRESS_REASONING_HELD"
+                                   if _verdict == lv.PROGRESS_VERDICT_STALLED
+                                   else "NO_PROGRESS_REASONING_IDLE")
+                if not enabled:
+                    _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
+                    continue
+                _append_non_lethal_diagnostic(
+                    tid, code=_reasoning_code, silent_sec=silent_sec, threshold=threshold,
+                    errs=errs,
+                    payload={
+                        "note": ("reasoning keeps streaming beyond exemption; held without "
+                                 "requeue (kill requires no reasoning stream)"
+                                 if _reasoning_code == "NO_PROGRESS_REASONING_HELD" else
+                                 "reasoning keeps streaming without effective progress; "
+                                 "diagnostic only (within exemption window, no requeue)"),
+                        **lv.diagnostic_fields(progress)},
+                    log_msg=(f"no_progress: task {tid} reasoning-active "
+                             f"(no effective progress "
+                             f"{progress.get('last_effective_progress_sec')}s / exemption "
+                             f"{progress.get('reasoning_exemption_max_sec')}s) "
+                             f"-> {_reasoning_code} (no requeue)"))
+                continue
+            # Issue #6466：无有效进展但任务仍有子进程活动（npm install 等长命令）
+            # 时不回炉。任务总超时仍由 timeout sweep 收口，本豁免不延长寿命。
+            if no_activity:
+                try:
+                    from src.domains.runtime.engine.child_activity import (
+                        child_activity_active,
+                    )
+
+                    if child_activity_active(tid, now):
+                        _append_non_lethal_diagnostic(
+                            tid, code="NO_PROGRESS_CHILD_ACTIVE", silent_sec=silent_sec,
+                            threshold=threshold, errs=parse_task_errors(errors),
+                            payload={"note": ("child process active; stall requeue skipped "
+                                               "this round (bounded by task timeout)")},
+                            log_msg=(f"no_progress: task {tid} has child process activity "
+                                     f"(silent {round(silent_sec)}s) -> skip requeue"))
+                        continue
+                except Exception as _ca_probe_e:  # noqa: BLE001 - 探测失败保持旧判据
+                    log.debug(f"no_progress: child activity probe failed for {tid}: "
+                              f"{_ca_probe_e}")
+            # Issue #6614：工具在飞（引擎正在等一条长命令/长终端输出）是云沙箱与
+            # opencode 这类长命令分支唯一的非致命信号——这些分支没有 executor 的进程
+            # 心跳，工具在飞期间也没有任何新进展。只写诊断、不重派；超过在飞上限后
+            # verdict 转 stalled，回到原判死/重派路径（有界豁免，不是永不判死）。
+            if (_verdict == lv.PROGRESS_VERDICT_TOOL_RUNNING and repeated is None
+                    and not _heartbeat_dead):
+                errs = parse_task_errors(errors)
+                if not enabled:
+                    _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
+                    continue
+                _append_non_lethal_diagnostic(
+                    tid, code="NO_PROGRESS_TOOL_RUNNING", silent_sec=silent_sec,
+                    threshold=threshold, errs=errs,
+                    payload={"note": ("a tool call is in flight; no effective progress "
+                                       "yet (bounded exemption, no requeue)"),
+                             **lv.diagnostic_fields(progress)},
+                    log_msg=(f"no_progress: task {tid} tool-in-flight "
+                             f"({progress.get('last_tool_open_sec')}s / cap "
+                             f"{progress.get('tool_in_flight_max_sec')}s) "
+                             f"-> diagnostic only, no requeue"))
+                continue
+            # Issue #5165 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
+            # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
+            # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。
+            # 窗口结束（开关打开）后恢复 #4902 语义：runtime 心跳缺失也算 stalled——
+            # 这是有意的口径收敛：旧 `not _stall.get("stalled")` 短路在兼容窗口内会把
+            # 「缺心跳字段」误当 stalled，与 AC4 冲突；现改由开关控制、默认关闭。
+            _legacy_heartbeat_stall = bool(
+                _enforce_heartbeat and _task_hb_epoch is None and _stall.get("stalled"))
+            # Issue #6705 / #7159：心跳只证明执行流活着，不证明有产出。心跳存活且有效进展
+            # 冻结到时间下限（enforcement_due 的 due）→ 先跑确认轮次留诊断，轮次用尽后按
+            # stall_disposition 重派（重派预算 limit 次），预算用尽才收口。下限之前的合法
+            # 静默（长命令/长构建只发心跳）一轮都不执法——下限自最后一次有效进展起算，
+            # 与扫描次数无关。
+            _eff_progress_age = progress.get("last_effective_progress_sec")
+            _exemption_cap = float(progress.get("enforce_max_sec")
+                                   or lv.enforcement_max_seconds(threshold))
+            _heartbeat_enforce_due = bool(repeated is None and no_activity
+                                         and _heartbeat_alive and progress.get("due"))
+            if (repeated is None
+                    and not (no_activity and not _heartbeat_alive)
+                    and not _legacy_heartbeat_stall
+                    and not _heartbeat_enforce_due
+                    and not _heartbeat_dead):
+                continue
             if not enabled:
                 _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
                 continue
-            _append_non_lethal_diagnostic(
-                tid, code="NO_PROGRESS_TOOL_RUNNING", silent_sec=silent_sec,
-                threshold=threshold, errs=errs,
-                payload={"note": ("a tool call is in flight; no effective progress "
-                                   "yet (bounded exemption, no requeue)"),
-                         **lv.diagnostic_fields(progress)},
-                log_msg=(f"no_progress: task {tid} tool-in-flight "
-                         f"({progress.get('last_tool_open_sec')}s / cap "
-                         f"{progress.get('tool_in_flight_max_sec')}s) "
-                         f"-> diagnostic only, no requeue"))
-            continue
-        # Issue #5165 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
-        # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
-        # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。
-        # 窗口结束（开关打开）后恢复 #4902 语义：runtime 心跳缺失也算 stalled——
-        # 这是有意的口径收敛：旧 `not _stall.get("stalled")` 短路在兼容窗口内会把
-        # 「缺心跳字段」误当 stalled，与 AC4 冲突；现改由开关控制、默认关闭。
-        _legacy_heartbeat_stall = bool(
-            _enforce_heartbeat and _task_hb_epoch is None and _stall.get("stalled"))
-        # Issue #6705 / #7159：心跳只证明执行流活着，不证明有产出。心跳存活且有效进展
-        # 冻结到时间下限（enforcement_due 的 due）→ 先跑确认轮次留诊断，轮次用尽后按
-        # stall_disposition 重派（重派预算 limit 次），预算用尽才收口。下限之前的合法
-        # 静默（长命令/长构建只发心跳）一轮都不执法——下限自最后一次有效进展起算，
-        # 与扫描次数无关。
-        _eff_progress_age = progress.get("last_effective_progress_sec")
-        _exemption_cap = float(progress.get("enforce_max_sec")
-                               or lv.enforcement_max_seconds(threshold))
-        _heartbeat_enforce_due = bool(repeated is None and no_activity
-                                     and _heartbeat_alive and progress.get("due"))
-        if (repeated is None
-                and not (no_activity and not _heartbeat_alive)
-                and not _legacy_heartbeat_stall
-                and not _heartbeat_enforce_due
-                and not _heartbeat_dead):
-            continue
-        if not enabled:
-            _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
-            continue
-        if _heartbeat_enforce_due:
-            # Issue #6705 / #7159：确认轮次——逐轮留诊断，轮次用尽后进入下方 stall_disposition
-            # （先重派、预算用尽才收口）。不在这轮直接判死，避免把仍在心跳的执行当死任务。
-            _esc_code = "NO_PROGRESS_HEARTBEAT_ALIVE"
-            _esc_prior = [e for e in errs if isinstance(e, dict)
-                          and e.get("error_code") == _esc_code]
-            _esc_limit = max(1, limit)
-            if len(_esc_prior) < _esc_limit:
-                try:
-                    _append_task_error(tid, {
-                        "error_code": _esc_code,
-                        "root_cause": _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE,
-                        "task_id": tid,
-                        "silent_sec": round(silent_sec),
-                        "threshold": threshold,
-                        "effective_progress_sec": _eff_progress_age,
-                        "exemption_max_sec": round(_exemption_cap),
-                        "enforce_trigger": progress.get("trigger") or "",
-                        "heartbeat_alive": True,
-                        "task_heartbeat_age": (None if _task_hb_epoch is None
-                                               else round(now - float(_task_hb_epoch))),
-                        "attempt": len(_esc_prior) + 1,
-                        "limit": _esc_limit,
-                        "note": ("heartbeat alive but no effective progress beyond the "
-                                 "enforcement bound; diagnostic only this round, requeue "
-                                 "once the confirmation rounds are spent"),
-                        **lv.diagnostic_fields(progress)})
-                except Exception as _he:
-                    log.warning(f"no_progress: heartbeat-alive diagnostic failed for {tid}: {_he}")
-                log.info(f"no_progress: task {tid} heartbeat alive, effective progress "
-                         f"{_eff_progress_age}s >= enforcement bound {_exemption_cap:.0f}s -> "
-                         f"confirmation {len(_esc_prior) + 1}/{_esc_limit} (diagnostic only)")
+            if _heartbeat_enforce_due:
+                # Issue #6705 / #7159：确认轮次——逐轮留诊断，轮次用尽后进入下方 stall_disposition
+                # （先重派、预算用尽才收口）。不在这轮直接判死，避免把仍在心跳的执行当死任务。
+                _esc_code = "NO_PROGRESS_HEARTBEAT_ALIVE"
+                _esc_prior = [e for e in errs if isinstance(e, dict)
+                              and e.get("error_code") == _esc_code]
+                _esc_limit = max(1, limit)
+                if len(_esc_prior) < _esc_limit:
+                    try:
+                        _append_task_error(tid, {
+                            "error_code": _esc_code,
+                            "root_cause": _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE,
+                            "task_id": tid,
+                            "silent_sec": round(silent_sec),
+                            "threshold": threshold,
+                            "effective_progress_sec": _eff_progress_age,
+                            "exemption_max_sec": round(_exemption_cap),
+                            "enforce_trigger": progress.get("trigger") or "",
+                            "heartbeat_alive": True,
+                            "task_heartbeat_age": (None if _task_hb_epoch is None
+                                                   else round(now - float(_task_hb_epoch))),
+                            "attempt": len(_esc_prior) + 1,
+                            "limit": _esc_limit,
+                            "note": ("heartbeat alive but no effective progress beyond the "
+                                     "enforcement bound; diagnostic only this round, requeue "
+                                     "once the confirmation rounds are spent"),
+                            **lv.diagnostic_fields(progress)})
+                    except Exception as _he:
+                        log.warning(f"no_progress: heartbeat-alive diagnostic failed for {tid}: {_he}")
+                    log.info(f"no_progress: task {tid} heartbeat alive, effective progress "
+                             f"{_eff_progress_age}s >= enforcement bound {_exemption_cap:.0f}s -> "
+                             f"confirmation {len(_esc_prior) + 1}/{_esc_limit} (diagnostic only)")
+                    continue
+            from src.domains.runtime.engine.recovery_budget import max_recovery_attempts
+            _recovery_exhausted = bool(recovery_used) and recovery_used >= max_recovery_attempts()
+            # Issue #6792：stall_disposition 的 finalize 裁决在此执行；恢复预算耗尽独立触发
+            # 收口。心跳存活零进展（#7159）不在此收口——它在确认轮次用尽后先走重派，只有
+            # 重派预算用尽时 stall_disposition 才给出 FINALIZE。
+            if (_disposition == _npp.DISPOSITION_FINALIZE
+                    or _recovery_exhausted):
+                _final_root_cause = _tpol.root_cause_for_no_progress(
+                    heartbeat_alive=_heartbeat_alive,
+                    runtime_heartbeat_age=_stall.get("heartbeat_age"),
+                    heartbeat_window=_eff_threshold)
+                _hb_alive_final = (repeated is None
+                                   and _final_root_cause
+                                   == _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE)
+                # 心跳存活零进展的终态 reason 与 #6705 的诊断口径保持一致，根因仍可区分
+                # timeout / engine_death / worker_death / heartbeat_alive。指纹重复步（#3741）
+                # 的收口依据是重复本身：心跳同时存活也不改写成 heartbeat_alive_no_progress，
+                # 否则同一条件在重派诊断里是 repeated_step、终态却是心跳口径。
+                _final_reason = ("heartbeat_alive_no_progress" if _hb_alive_final
+                                 else _no_progress_reason(repeated, no_activity, _stall))
+                if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_EXHAUSTED"
+                           for e in errs):
+                    try:
+                        _append_task_error(tid, {
+                            "error_code": "NO_PROGRESS_EXHAUSTED",
+                            "root_cause": _final_root_cause,
+                            "task_id": tid,
+                            "silent_sec": round(silent_sec),
+                            "threshold": threshold,
+                            "effective_progress_sec": _eff_progress_age,
+                            "requeues": len(prior),
+                            "limit": limit,
+                            "note": ("heartbeat-alive no-progress requeue budget spent; "
+                                     "finalizing as failed(reason=no_progress)"
+                                     if _hb_alive_final else
+                                     "no-progress requeue limit reached; no further requeue, "
+                                     "finalizing as failed(reason=no_progress)"),
+                            **lv.diagnostic_fields(progress)})
+                    except Exception as _ae:
+                        log.warning(f"no_progress: exhausted diagnostic failed for {tid}: {_ae}")
+                # Issue #3741：重派上限耗尽后不再「留给原失败路径」——原路径要等 3600s 超时，
+                # 期间空转任务继续占用独占引擎。此处直接收口 failed(reason=no_progress)。
+                _final_diag = {
+                    "error_code": "NO_PROGRESS_FAILED",
+                    "root_cause": _final_root_cause,
+                    "task_id": tid,
+                    # Issue #6745：终态诊断自带结构化三元组，补偿路径无需再从文案猜阶段。
+                    "phase": tt.NO_PROGRESS_FAILURE_PHASE,
+                    "stalled": True,
+                    "retryable": True,
+                    "reason": _final_reason,
+                    "silent_sec": round(silent_sec),
+                    "threshold": threshold,
+                    "requeues": len(prior),
+                    "limit": limit,
+                    "recovery_attempts": recovery_used,
+                    "started_at_missing": _started_missing,
+                    "stall_reason": _stall.get("stall_reason", ""),
+                    "heartbeat_age": _stall.get("heartbeat_age"),
+                    "progress_age": _stall.get("progress_age"),
+                    "note": ("heartbeat-alive no-progress requeue budget spent; "
+                             "task finalized as failed(reason=no_progress)"
+                             if _hb_alive_final else
+                             "no-progress requeue limit reached; "
+                             "task finalized as failed(reason=no_progress)"),
+                    "enforce_trigger": progress.get("trigger") or "",
+                    "heartbeat_alive": bool(_heartbeat_alive),
+                    "task_heartbeat_age": (None if _task_hb_epoch is None
+                                           else round(now - float(_task_hb_epoch))),
+                    **lv.diagnostic_fields(progress),
+                }
+                if repeated:
+                    _final_diag.update({
+                        "repeats": repeated["repeats"],
+                        "repeat_threshold": repeat_steps,
+                        "repeat_window": round(repeat_window),
+                        "tool": repeated["tool"],
+                        "step_fingerprint": repeated["fingerprint"],
+                        "repeat_skipped": repeated.get("skipped", 0),
+                        "first_seq": repeated["first_seq"],
+                        "last_seq": repeated["last_seq"],
+                    })
+                if _finalize_no_progress(tid, started_at, _final_diag):
+                    _detail = (f"steps={_final_diag.get('first_seq')}-{_final_diag.get('last_seq')} "
+                               f"repeats={_final_diag.get('repeats')}"
+                               if repeated else
+                               f"silent={_final_diag.get('silent_sec')}s")
+                    log.warning(
+                        f"no_progress: task {tid} finalized as failed(reason=no_progress) "
+                        f"after {len(prior)} requeue(s); "
+                        f"reason={_final_reason} {_detail}")
                 continue
-        from src.domains.runtime.engine.recovery_budget import max_recovery_attempts
-        _recovery_exhausted = bool(recovery_used) and recovery_used >= max_recovery_attempts()
-        # Issue #6792：stall_disposition 的 finalize 裁决在此执行；恢复预算耗尽独立触发
-        # 收口。心跳存活零进展（#7159）不在此收口——它在确认轮次用尽后先走重派，只有
-        # 重派预算用尽时 stall_disposition 才给出 FINALIZE。
-        if (_disposition == _npp.DISPOSITION_FINALIZE
-                or _recovery_exhausted):
-            _final_root_cause = _tpol.root_cause_for_no_progress(
-                heartbeat_alive=_heartbeat_alive,
-                runtime_heartbeat_age=_stall.get("heartbeat_age"),
-                heartbeat_window=_eff_threshold)
-            _hb_alive_final = (repeated is None
-                               and _final_root_cause
-                               == _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE)
-            # 心跳存活零进展的终态 reason 与 #6705 的诊断口径保持一致，根因仍可区分
-            # timeout / engine_death / worker_death / heartbeat_alive。指纹重复步（#3741）
-            # 的收口依据是重复本身：心跳同时存活也不改写成 heartbeat_alive_no_progress，
-            # 否则同一条件在重派诊断里是 repeated_step、终态却是心跳口径。
-            _final_reason = ("heartbeat_alive_no_progress" if _hb_alive_final
-                             else _no_progress_reason(repeated, no_activity, _stall))
-            if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_EXHAUSTED"
-                       for e in errs):
-                try:
-                    _append_task_error(tid, {
-                        "error_code": "NO_PROGRESS_EXHAUSTED",
-                        "root_cause": _final_root_cause,
-                        "task_id": tid,
-                        "silent_sec": round(silent_sec),
-                        "threshold": threshold,
-                        "effective_progress_sec": _eff_progress_age,
-                        "requeues": len(prior),
-                        "limit": limit,
-                        "note": ("heartbeat-alive no-progress requeue budget spent; "
-                                 "finalizing as failed(reason=no_progress)"
-                                 if _hb_alive_final else
-                                 "no-progress requeue limit reached; no further requeue, "
-                                 "finalizing as failed(reason=no_progress)"),
-                        **lv.diagnostic_fields(progress)})
-                except Exception as _ae:
-                    log.warning(f"no_progress: exhausted diagnostic failed for {tid}: {_ae}")
-            # Issue #3741：重派上限耗尽后不再「留给原失败路径」——原路径要等 3600s 超时，
-            # 期间空转任务继续占用独占引擎。此处直接收口 failed(reason=no_progress)。
-            _final_diag = {
-                "error_code": "NO_PROGRESS_FAILED",
-                "root_cause": _final_root_cause,
+            # Issue #6792：停摆先重派+换引擎。仅在任务显式圈定引擎集合时选具体替代引擎，
+            # 且候选需在线可认领（离线/熔断目标不钉扎，退回池派发），切换目标写入诊断供观测。
+            _switch_to = _npp.select_switch_engine(task, _rt_id, attempt=len(prior) + 1,
+                                                   claimable=_switch_target_claimable)
+            diagnostic = {
+                "error_code": "NO_PROGRESS_REQUEUE",
+                "root_cause": _tpol.root_cause_for_no_progress(
+                    heartbeat_alive=_heartbeat_alive,
+                    runtime_heartbeat_age=_stall.get("heartbeat_age"),
+                    heartbeat_window=_eff_threshold),
                 "task_id": tid,
-                # Issue #6745：终态诊断自带结构化三元组，补偿路径无需再从文案猜阶段。
-                "phase": tt.NO_PROGRESS_FAILURE_PHASE,
-                "stalled": True,
-                "retryable": True,
-                "reason": _final_reason,
+                "reason": _no_progress_reason(repeated, no_activity, _stall),
                 "silent_sec": round(silent_sec),
                 "threshold": threshold,
-                "requeues": len(prior),
+                "attempt": len(prior) + 1,
                 "limit": limit,
-                "recovery_attempts": recovery_used,
                 "started_at_missing": _started_missing,
                 "stall_reason": _stall.get("stall_reason", ""),
                 "heartbeat_age": _stall.get("heartbeat_age"),
                 "progress_age": _stall.get("progress_age"),
-                "note": ("heartbeat-alive no-progress requeue budget spent; "
-                         "task finalized as failed(reason=no_progress)"
-                         if _hb_alive_final else
-                         "no-progress requeue limit reached; "
-                         "task finalized as failed(reason=no_progress)"),
+                "superseded_started_at": started_at,
+                "stall_tier": _npp.task_tier(task),
+                "redispatch_count": len(prior) + 1,
+                "engine_switch_from": int(_rt_id or 0),
+                "engine_switch_to": int(_switch_to or 0),
                 "enforce_trigger": progress.get("trigger") or "",
                 "heartbeat_alive": bool(_heartbeat_alive),
                 "task_heartbeat_age": (None if _task_hb_epoch is None
                                        else round(now - float(_task_hb_epoch))),
+                "note": "running task showed no progress within threshold; old execution "
+                        "superseded (started_at reset) and requeued once",
                 **lv.diagnostic_fields(progress),
             }
             if repeated:
-                _final_diag.update({
+                diagnostic.update({
                     "repeats": repeated["repeats"],
                     "repeat_threshold": repeat_steps,
                     "repeat_window": round(repeat_window),
@@ -4427,69 +4564,15 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     "first_seq": repeated["first_seq"],
                     "last_seq": repeated["last_seq"],
                 })
-            if _finalize_no_progress(tid, started_at, _final_diag):
-                _detail = (f"steps={_final_diag.get('first_seq')}-{_final_diag.get('last_seq')} "
-                           f"repeats={_final_diag.get('repeats')}"
-                           if repeated else
-                           f"silent={_final_diag.get('silent_sec')}s")
-                log.warning(
-                    f"no_progress: task {tid} finalized as failed(reason=no_progress) "
-                    f"after {len(prior)} requeue(s); "
-                    f"reason={_final_reason} {_detail}")
-            continue
-        # Issue #6792：停摆先重派+换引擎。仅在任务显式圈定引擎集合时选具体替代引擎，
-        # 且候选需在线可认领（离线/熔断目标不钉扎，退回池派发），切换目标写入诊断供观测。
-        _switch_to = _npp.select_switch_engine(task, _rt_id, attempt=len(prior) + 1,
-                                               claimable=_switch_target_claimable)
-        diagnostic = {
-            "error_code": "NO_PROGRESS_REQUEUE",
-            "root_cause": _tpol.root_cause_for_no_progress(
-                heartbeat_alive=_heartbeat_alive,
-                runtime_heartbeat_age=_stall.get("heartbeat_age"),
-                heartbeat_window=_eff_threshold),
-            "task_id": tid,
-            "reason": _no_progress_reason(repeated, no_activity, _stall),
-            "silent_sec": round(silent_sec),
-            "threshold": threshold,
-            "attempt": len(prior) + 1,
-            "limit": limit,
-            "started_at_missing": _started_missing,
-            "stall_reason": _stall.get("stall_reason", ""),
-            "heartbeat_age": _stall.get("heartbeat_age"),
-            "progress_age": _stall.get("progress_age"),
-            "superseded_started_at": started_at,
-            "stall_tier": _npp.task_tier(task),
-            "redispatch_count": len(prior) + 1,
-            "engine_switch_from": int(_rt_id or 0),
-            "engine_switch_to": int(_switch_to or 0),
-            "enforce_trigger": progress.get("trigger") or "",
-            "heartbeat_alive": bool(_heartbeat_alive),
-            "task_heartbeat_age": (None if _task_hb_epoch is None
-                                   else round(now - float(_task_hb_epoch))),
-            "note": "running task showed no progress within threshold; old execution "
-                    "superseded (started_at reset) and requeued once",
-            **lv.diagnostic_fields(progress),
-        }
-        if repeated:
-            diagnostic.update({
-                "repeats": repeated["repeats"],
-                "repeat_threshold": repeat_steps,
-                "repeat_window": round(repeat_window),
-                "tool": repeated["tool"],
-                "step_fingerprint": repeated["fingerprint"],
-                "repeat_skipped": repeated.get("skipped", 0),
-                "first_seq": repeated["first_seq"],
-                "last_seq": repeated["last_seq"],
-            })
-        if _requeue_no_progress(tid, started_at, diagnostic, exec_mode=_exec_mode or "",
-                                switch_to=_switch_to):
-            requeued += 1
-            _npp.record_redispatch(engine_switched=bool(
-                _rt_id and _switch_to and int(_switch_to) != int(_rt_id)))
-            log.info(f"no_progress: task {tid} silent {silent_sec:.0f}s >= {threshold:.0f}s "
-                     f"-> requeued (attempt {len(prior) + 1}/{limit}, "
-                     f"tier={diagnostic.get('stall_tier')}, "
-                     f"engine {int(_rt_id or 0)}->{int(_switch_to or 0)})")
+            if _requeue_no_progress(tid, started_at, diagnostic, exec_mode=_exec_mode or "",
+                                    switch_to=_switch_to):
+                requeued += 1
+                _npp.record_redispatch(engine_switched=bool(
+                    _rt_id and _switch_to and int(_switch_to) != int(_rt_id)))
+                log.info(f"no_progress: task {tid} silent {silent_sec:.0f}s >= {threshold:.0f}s "
+                         f"-> requeued (attempt {len(prior) + 1}/{limit}, "
+                         f"tier={diagnostic.get('stall_tier')}, "
+                         f"engine {int(_rt_id or 0)}->{int(_switch_to or 0)})")
     _npp.refresh_redispatch_success_metric(now)
     return requeued
 

@@ -6,9 +6,11 @@
 IO 关键词的调用，抓不到 ``_refresh_baseline_ref`` / ``_branch_vs_baseline`` /
 ``_validate_issue_baseline`` 这类「普通名字、内部 fetch」的慢 helper。
 
-本脚本按「锁块 → 外层函数 → 调用名 / _run_git 字面参数」收集违规，存量用
-``configs/lock_heavy_ops_baseline.json`` 棘轮登记（键为 ``path::func::label``），
-新出现即失败；清理后用 ``--update-baseline`` 收紧。
+本脚本按「锁块 → 外层函数 → 调用名 / _run_git 字面参数」收集违规，并检测锁内
+``for`` 循环体里逐候选 ``SELECT ... WHERE id=?``（``per_candidate_sql``，Issue #7677）。
+存量用 ``configs/lock_heavy_ops_baseline.json`` 棘轮登记（键为 ``path::func::label``），
+新出现即失败；清理后用 ``--update-baseline`` 收紧。每条存量必须在
+``configs/lock_heavy_ops_waivers.md`` 登记豁免依据，否则视为待清理。
 
 用法：
   python3 scripts/check_lock_heavy_ops.py
@@ -49,8 +51,11 @@ HEAVY_CALLS = {
     "os.killpg",
 }
 HEAVY_SUBSTR = ("kill_stale", "subprocess", "urlopen")
-# _run_git / _run_git_retry 只在字面参数做网络/重写动作时算重活。
-GIT_HEAVY_VERBS = ("fetch", "rebase", "clone", "push", "pull")
+# _run_git / _run_git_retry 只在字面参数做网络/重写动作时算重活。reset/checkout/am/
+# format-patch/cherry-pick/clean 都会重写工作区或提交历史，与 rebase 同类：锁内执行
+# 会让临界区随仓库规模变长，且与 ensure/cleanup 的工作区互斥语义冲突（#7677）。
+GIT_HEAVY_VERBS = ("fetch", "rebase", "clone", "push", "pull",
+                   "reset", "checkout", "am", "format-patch", "cherry-pick", "clean")
 # 这些 helper 内部会做网络 fetch；调用方显式传 fetch=False 时锁内只读已刷新的 refs。
 _FETCH_HELPERS = {"_refresh_baseline_ref", "_branch_vs_baseline"}
 
@@ -165,6 +170,46 @@ def _heavy_labels(body: list[ast.stmt]) -> list[str]:
     return labels
 
 
+def _is_per_candidate_select(node: ast.AST) -> bool:
+    """锁内 ``for`` 循环里按单个 id 重查候选的 SELECT。
+
+    枚举已在锁外完成，锁内再对每个候选 ``WHERE id=?`` 重读字段会把 SQL 条数放大成
+    候选数 × 每条查询的乘积（#7677）。``SELECT event_seq ... WHERE id=?`` 是认领成功
+    后的固定单次回读，不在放大之列。
+    """
+    if (not isinstance(node, ast.Call)
+            or _call_name(node).rsplit(".", 1)[-1] != "execute"):
+        return False
+    if not node.args:
+        return False
+    arg = node.args[0]
+    if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+        return False
+    sql = " ".join(arg.value.lower().split())
+    return ("select" in sql and "from agent_tasks" in sql
+            and "where id=?" in sql
+            and "select event_seq from" not in sql)
+
+
+def _per_candidate_sql_labels(body: list[ast.stmt]) -> list[str]:
+    """锁块内每个 ``for`` 循环体（含嵌套 if）里的逐候选 SELECT。"""
+    labels: list[str] = []
+
+    def _walk(node: ast.AST, in_for: bool):
+        if isinstance(node, ast.For):
+            for child in node.body:
+                _walk(child, True)
+            return
+        if in_for and _is_per_candidate_select(node):
+            labels.append("per_candidate_sql")
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_for)
+
+    for stmt in body:
+        _walk(stmt, False)
+    return labels
+
+
 class _Visitor(ast.NodeVisitor):
     def __init__(self, rel: str):
         self.rel = rel
@@ -182,6 +227,8 @@ class _Visitor(ast.NodeVisitor):
         if any(_is_lock_expr(item.context_expr) for item in node.items):
             func = self.stack[-1] if self.stack else "<module>"
             for label in _heavy_labels(node.body):
+                self.hits[f"{self.rel}::{func}::{label}"] += 1
+            for label in _per_candidate_sql_labels(node.body):
                 self.hits[f"{self.rel}::{func}::{label}"] += 1
         self.generic_visit(node)
 

@@ -2290,6 +2290,20 @@ def _pool_filter_allows_uid(c, task_id: str, runtime_id: int) -> bool:
 #   ⑤ uid 池守卫（pool_engine_uids，空值不误杀）—— _pool_filter_allows_uid（#1011 既有）
 #   ⑥ scope 隔离（凭据 scope）              —— 认领 SQL scope 过滤（既有）
 
+def _selector_blocks_with_tags(raw: str, tags) -> bool:
+    """按已取好的引擎标签快照判定 selector（空/坏 selector → 放行，fail-safe）。"""
+    if not raw:
+        return False
+    try:
+        sel = json.loads(raw)
+        if not isinstance(sel, dict) or not (sel.get("tags") or []):
+            return False
+        from src.domains.runtime.engine.engine_select import _selector_match
+        return not _selector_match(sel, tags)
+    except Exception:
+        return False
+
+
 def _selector_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
     """Issue #1208 claim 第 ③ 级守卫：pool_selector 非空时认领引擎必须满足 selector。
 
@@ -2305,18 +2319,14 @@ def _selector_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
         raw = (row[0] or "") if row else ""
         if not raw:
             return False
-        sel = json.loads(raw)
-        if not isinstance(sel, dict) or not (sel.get("tags") or []):
-            return False
         from src.domains.runtime.engine.agent_tags import load_engine_tags
-        from src.domains.runtime.engine.engine_select import _selector_match
-        tags = load_engine_tags(c, runtime_id)
-        ok = _selector_match(sel, tags)
-        if not ok:
+        tags = load_engine_tags(c, runtime_id) or set()
+        blocked = _selector_blocks_with_tags(raw, tags)
+        if blocked:
             log.info(f"claim guard [selector]: engine {runtime_id} "
                      f"tags={sorted(t for t in tags if ':' in t)} mismatch "
                      f"pool_selector={raw} of task {task_id}, skip (Issue #1208)")
-        return not ok
+        return blocked
     except Exception as e:
         log.warning(f"claim guard [selector] check failed for task {task_id}: {e}")
         return False
@@ -2438,6 +2448,24 @@ def _log_disk_skip_once(task_id, runtime_id: int, reason: str, host: str,
         log.debug(msg)
 
 
+def _note_disk_decision(task_id: str, runtime_id: int, decision) -> bool:
+    """记账一条磁盘判定并返回是否阻断派发（无判定 → 放行）。
+
+    ``_disk_guard_decision`` 只看引擎/凭据维度，与候选无关；批量预筛按 runtime
+    取一次判定，再用本函数为每个被拦候选补指标与取证日志，口径与逐候选守卫一致。
+    """
+    if not decision:
+        return False
+    reason, host, blocking = decision
+    try:
+        from src.kernel.claim_disk_metrics import observe_skip as _observe_skip
+        _observe_skip(host=host, reason=reason)
+    except Exception:
+        pass
+    _log_disk_skip_once(task_id, runtime_id, reason, host, blocking)
+    return bool(blocking)
+
+
 def _disk_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
     """Issue #4374 claim 第 ⑦ 级守卫：目标节点磁盘容量不足/清理失败 → 拒绝认领。
 
@@ -2448,17 +2476,8 @@ def _disk_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
     Lock contract：调用方已持有 db_lock。
     """
     try:
-        decision = _disk_guard_decision(c, task_id, runtime_id)
-        if not decision:
-            return False
-        reason, host, blocking = decision
-        try:
-            from src.kernel.claim_disk_metrics import observe_skip as _observe_skip
-            _observe_skip(host=host, reason=reason)
-        except Exception:
-            pass
-        _log_disk_skip_once(task_id, runtime_id, reason, host, blocking)
-        return bool(blocking)
+        return _note_disk_decision(
+            task_id, runtime_id, _disk_guard_decision(c, task_id, runtime_id))
     except Exception as e:
         log.debug(f"claim guard [disk] check failed for task {task_id}: {e}")
         return False
@@ -4686,11 +4705,7 @@ def _claim_runtime_candidates(runtime_id, deterministic_only: bool = False) -> l
     """
     try:
         with _rt_read_ctx() as c:
-            c.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
-                      "WHERE status IN ('dispatched','running')")
-            _act = c.fetchall() or []
-            active_issue = {str(r[0]) for r in _act if r[0]}
-            active_agent = {str(r[1] or "") for r in _act}
+            active_issue, active_agent = _active_session_snapshot(c)
             _pk_sql, _pk_param = _claim_park_fragment(c)
             _limit = _CLAIM_CANDIDATE_LIMIT
             out = _claim_scan_candidates(
@@ -4727,6 +4742,171 @@ def _claim_runtime_candidates(runtime_id, deterministic_only: bool = False) -> l
         return []
 
 
+# Issue #7677：claim 锁内候选复核的批量字段。锁外一次取回全部判定字段，锁内只按
+# 候选 ID 集合批量复核；任一列缺失都意味着复核判据不完整，取数失败即整队列丢弃
+# （fail-closed），绝不回落到逐候选重查。
+_CLAIM_REVIEW_COLUMNS = (
+    "id", "status", "runtime_id", "pool_agent_type", "pool_engine_ids",
+    "pool_engine_uids", "pool_selector", "issue_session_id", "agent_session_id",
+)
+_CLAIM_REVIEW_SELECT = ", ".join(_CLAIM_REVIEW_COLUMNS)
+
+
+def _claim_review_rows(cursor, ids) -> dict:
+    """按 ID 集合批量读候选判定字段（一次 SQL，条数不随候选数增长）。"""
+    ids = [str(_i) for _i in (ids or [])]
+    if not ids:
+        return {}
+    _ph = ",".join("?" for _ in ids)
+    cursor.execute(
+        f"SELECT {_CLAIM_REVIEW_SELECT} FROM agent_tasks WHERE id IN ({_ph})",
+        tuple(ids))
+    return {str(r[0]): dict(zip(_CLAIM_REVIEW_COLUMNS, r))
+            for r in (cursor.fetchall() or [])}
+
+
+def _active_session_snapshot(cursor) -> tuple[set, set]:
+    """活跃会话串行槽快照：`_session_serial_conds_split` 的两支互斥口径的唯一实现。
+
+    候选 issue_session_id 非空 → 只比活跃行 issue_session_id（进 active_issue）；
+    为空 → 比活跃行 agent_session_id（进 active_agent）。active_agent 收录全部活跃行
+    的 agent_session_id（含空串），不因该行 issue_session_id 非空而丢弃——活跃行在
+    锁外枚举之后、锁内复核之前才流入 dispatched/running 时，只有这一口径能挡住
+    共享同一 agent 会话、issue_session_id 为空的候选，保证串行槽不被并发放宽。
+    """
+    cursor.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
+                   "WHERE status IN ('dispatched','running')")
+    _rows = cursor.fetchall() or []
+    active_issue = {str(r[0]) for r in _rows if r[0]}
+    active_agent = {str(r[1] or "") for r in _rows}
+    return active_issue, active_agent
+
+
+def _claim_guard_snapshot(cursor, runtime_id) -> dict:
+    """runtime 级守卫数据一次取齐：engine_uid / agent_tags / 磁盘判定。"""
+    engine_uid = ""
+    try:
+        row = cursor.execute(
+            "SELECT engine_uid FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
+        engine_uid = (row[0] or "").strip().lower() if row else ""
+    except Exception as _e:
+        log.debug(f"claim: engine_uid snapshot unavailable for {runtime_id}: {_e}")
+    tags: set | None = set()
+    try:
+        from src.domains.runtime.engine.agent_tags import load_engine_tags
+        tags = set(load_engine_tags(cursor, runtime_id) or ())
+    except Exception as _e:
+        # 标签取数失败 → None（不可用），selector 判定按既有 fail-safe 放行；若误用空集
+        # 会让任何非空 selector 都判不命中，持续异常时饿死 selector 绑定任务。
+        tags = None
+        log.debug(f"claim: engine tags snapshot unavailable for {runtime_id}: {_e}")
+    try:
+        disk = _disk_guard_decision(cursor, "", runtime_id)
+    except Exception as _e:
+        log.debug(f"claim: disk snapshot unavailable for {runtime_id}: {_e}")
+        disk = None
+    return {"engine_uid": engine_uid, "tags": tags, "disk": disk}
+
+
+def _claim_uid_pool_allows(raw: str, engine_uid: str) -> bool:
+    """pool_engine_uids 非空且本引擎 uid 在名单内 → 放行（空/坏值不干预）。"""
+    if not raw:
+        return False
+    try:
+        allowed_uids = json.loads(raw)
+    except Exception:
+        return False
+    if not isinstance(allowed_uids, list) or not allowed_uids:
+        return False
+    uid = (engine_uid or "").strip().lower()
+    return bool(uid) and uid in [str(u or "").strip().lower() for u in allowed_uids]
+
+
+def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dict) -> str:
+    """按锁外/锁内快照判定单候选是否可进入原子 UPDATE（空串=可认领）。
+
+    纯判定、无副作用：磁盘判定只在快照命中阻断时返回 ``"disk"``，指标与取证日志
+    由预筛侧 `_note_disk_decision` 按 runtime 记账一次，锁内复核不重复记账。
+    """
+    if not row:
+        return "missing"
+    if str(row.get("status") or "") != "queued":
+        return "state"
+    task_id = row.get("id")
+    _rid = int(row.get("runtime_id") or 0)
+    if _rid != runtime_id:
+        if _rid != 0 or not (row.get("pool_agent_type") or ""):
+            return "route"
+        _pids = str(row.get("pool_engine_ids") or "").strip()
+        if not allow_broadcast and _pids in ("", "[]"):
+            return "broadcast"
+    raw_sel = row.get("pool_selector") or ""
+    _tags = snapshot.get("tags")
+    if raw_sel and _tags is not None and _selector_blocks_with_tags(raw_sel, _tags):
+        log.info(f"claim guard [selector]: engine {runtime_id} mismatch "
+                 f"pool_selector={raw_sel} of task {task_id}, skip (Issue #1208)")
+        return "selector"
+    decision = snapshot.get("disk")
+    if decision and decision[2]:
+        return "disk"
+    raw_pids = row.get("pool_engine_ids") or ""
+    if raw_pids:
+        try:
+            allowed = json.loads(raw_pids)
+            if allowed and runtime_id not in allowed:
+                if _claim_uid_pool_allows(
+                        row.get("pool_engine_uids") or "", snapshot.get("engine_uid") or ""):
+                    allowed = None
+            if allowed and runtime_id not in allowed:
+                _log_pool_skip_once(task_id, runtime_id, allowed)
+                return "pool"
+        except Exception:
+            pass
+    _isid = str(row.get("issue_session_id") or "")
+    _asid = str(row.get("agent_session_id") or "")
+    if _isid:
+        if _isid in (snapshot.get("active_issue") or set()):
+            return "session"
+    elif _asid in (snapshot.get("active_agent") or set()):
+        return "session"
+    return ""
+
+
+def _claim_prepare_candidates(runtime_id, candidate_ids) -> tuple[list, dict, dict]:
+    """锁外一次取回候选判定字段 + runtime 守卫快照，纯 Python 预筛出有序队列。
+
+    取数/快照任一异常 → 空队列（fail-closed），不回落逐候选查询。
+    """
+    candidate_ids = list(candidate_ids or [])
+    if not candidate_ids:
+        return [], {}, {}
+    try:
+        with _rt_read_ctx() as c:
+            rows = _claim_review_rows(c, candidate_ids)
+            allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
+            snapshot = _claim_guard_snapshot(c, runtime_id)
+            active_issue, active_agent = _active_session_snapshot(c)
+    except Exception as _e:
+        log.warning(f"claim: lock-free candidate prefetch failed: {_e}")
+        return [], {}, {}
+    snapshot = dict(snapshot)
+    snapshot["active_issue"] = active_issue
+    snapshot["active_agent"] = active_agent
+    # 磁盘判定与候选无关：按 runtime 记账一次，避免批量化把指标放成候选数倍。
+    if snapshot.get("disk"):
+        _note_disk_decision(candidate_ids[0], runtime_id, snapshot["disk"])
+    try:
+        eligible = [
+            _tid for _tid in candidate_ids
+            if not _claim_row_skip_reason(
+                rows.get(str(_tid)), runtime_id, allow_broadcast, snapshot)
+        ]
+    except Exception as _e:
+        log.warning(f"claim: lock-free candidate prefilter failed: {_e}")
+        return [], {}, {}
+    return eligible, rows, snapshot
+
+
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
     """原子抢单 + 串行槽（见 multi-issue-isolation-design.md §3.3 / concurrency-design.md §2.3）。
 
@@ -4755,8 +4935,12 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     # Issue #7651：stale 回收与候选枚举不占 db_lock 写事务（多库拓扑下读走独立连接；
     # 单库/SQLite 回落锁内读路径）。锁内只做复核 + 原子抢单 UPDATE。
     _recover_stale_dispatched()
-    _claim_candidates = ([] if expected_task_id is not None
-                         else _claim_runtime_candidates(runtime_id, deterministic_only))
+    _claim_candidates: list = []
+    _claim_snapshot: dict = {}
+    if expected_task_id is None:
+        _claim_candidates = _claim_runtime_candidates(runtime_id, deterministic_only)
+        _claim_candidates, _, _claim_snapshot = _claim_prepare_candidates(
+            runtime_id, _claim_candidates)
     with lock_owner("claim"), db_lock:
         c = _rt_db.cursor()
         try:
@@ -4862,6 +5046,14 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
 
             _is_bound = expected_task_id is not None
             _cand = [task_id] if _is_bound else _candidate_ids[:_CLAIM_CANDIDATE_LIMIT]
+            if not _is_bound:
+                # Issue #7677：一条批量复核候选行 + 一条活跃会话快照。runtime 级守卫
+                # 沿用锁外快照；状态/路由/池/会话变化由本快照剔除，不追加逐候选查询。
+                _lock_rows = _claim_review_rows(c, _cand)
+                _active_issue, _active_agent = _active_session_snapshot(c)
+                _lock_snapshot = dict(_claim_snapshot)
+                _lock_snapshot["active_issue"] = _active_issue
+                _lock_snapshot["active_agent"] = _active_agent
             claimed = False
             _evt_seq = None
             for task_id in _cand:
@@ -4876,52 +5068,12 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                         db.commit()
                         return None
                 else:
-                    # 锁内复核候选行：枚举在锁外完成，期间行可能被其它 claim 领走、
-                    # 重指派 runtime 或清空池集合。重读状态与路由身份，任一变化即跳过。
-                    c.execute(
-                        "SELECT status, runtime_id, pool_agent_type, pool_engine_ids "
-                        "FROM agent_tasks WHERE id=?", (task_id,))
-                    _row = c.fetchone()
-                    if not _row or _row[0] != "queued":
-                        continue
-                    _task_rid = int(_row[1] or 0)
-                    if _task_rid != runtime_id:
-                        # 只接仍绑定本引擎的定向任务，或仍属可认领池的池任务。
-                        if _task_rid != 0 or not (_row[2] or ""):
-                            continue
-                        if (not _allow_broadcast
-                                and str(_row[3] or "").strip() in ("", "[]")):
-                            continue
-                    _pe_row = (_row[3],)
-                    _skip = False
-                    # Issue #1208 ③：selector 守卫（同 claim_by_tag，FIFO 跳过不阻塞）
-                    if _selector_guard_blocks(c, task_id, runtime_id):
-                        _skip = True
-                    # Issue #4374 ⑦：磁盘容量守卫（FIFO 跳过该任务、继续尝试下一个）
-                    if not _skip and _disk_guard_blocks(c, task_id, runtime_id):
-                        _skip = True
-                    if not _skip and _pe_row and _pe_row[0]:
-                        import json as _json
-                        try:
-                            _allowed = _json.loads(_pe_row[0])
-                            if _allowed and runtime_id not in _allowed:
-                                # Issue #1011 UC-C1：uid 池轨等价守卫（uid 在 pool_engine_uids
-                                # 名单内 → 放行；ids 镜像缺失/不同步时不误杀 uid 池任务）
-                                if _pool_filter_allows_uid(c, task_id, runtime_id):
-                                    _allowed = None
-                            if _allowed and runtime_id not in _allowed:
-                                _log_pool_skip_once(task_id, runtime_id, _allowed)
-                                _skip = True
-                        except Exception:
-                            pass
-                    if _skip:
-                        continue
-                    # 同 claim_by_tag：锁外活跃会话快照之后，另一 claimer 可能已认领
-                    # 同一 session 的兄弟行。锁内复核串行槽，异常/被占一律跳过（fail-closed）。
-                    _holder = _session_serial_holder(c, task_id)
-                    if _holder is None or _holder:
-                        log.debug(f"claim: task {task_id} blocked by same-session "
-                                  f"holder {_holder}, skip")
+                    # Issue #7677：状态/路由/池/selector/磁盘/会话串行槽全部按锁内
+                    # 批量快照复核；变化即剔除该候选，不追加查询。磁盘判定与锁外
+                    # 预筛同源，指标不在锁内重复记账。
+                    if _claim_row_skip_reason(
+                            _lock_rows.get(str(task_id)), runtime_id,
+                            _allow_broadcast, _lock_snapshot):
                         continue
                 # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
                 _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
@@ -5683,11 +5835,7 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     where += _pk_sql
     _where_params = tuple(params) + tuple(_pk_param)
     # 活跃会话快照只取一次（后续分页共用）；正确性由锁内 _session_serial_holder 复核兜底。
-    cursor.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
-                   "WHERE status IN ('dispatched','running')")
-    _active = cursor.fetchall() or []
-    active_issue = {str(r[0]) for r in _active if r[0]}
-    active_agent = {str(r[1] or "") for r in _active}
+    active_issue, active_agent = _active_session_snapshot(cursor)
     # 分页扫：队首可能整段被串行槽挡住（实测阻塞占比 50%~74%），只扫第一页会让排在
     # 页外的合格任务这一轮根本看不到（SQL 反连接写法是「先过滤、不占名额」）。
     return _paged_active_candidates(
@@ -9958,6 +10106,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     _title = _title or f"A2A: {next_role}"
     _node = transition.get("node") or {}
     _next_node = transition.get("next_node") or {}
+    _next_skill = str(_next_node.get("skill") or "")
     _context = (
         f"流水线自动推进：{_node.get('id') or task.get('agent_type')} 已完成，"
         f"按场景 next/handoff 交由 {_next_node.get('id') or next_role}"
@@ -10011,7 +10160,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
         _payload["_a2a_queue"] = {
             "existing_seq": 0,
             "dispatch": {
-                "skill_name": str(_next_node.get("skill") or ""),
+                "skill_name": _next_skill,
                 "skill_id": int(_next_node.get("skill_id") or 0),
                 "skill_path": str(_next_node.get("skill_path") or ""),
                 "runtime_id": 0,
@@ -10030,6 +10179,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
         summary=f"A2A: → {next_role} (auto)", payload=_payload,
         status="queued" if defer and defer > 0 else "running",
         idempotency_key=_idem,
+        skill=_next_skill,
     )
     if _seq <= 0:
         log.info(f"auto-advance: append_event skipped/failed issue={issue_id} "
@@ -10043,7 +10193,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
         from src.api.a2a_dispatch import run_a2a_dispatch
         _res = run_a2a_dispatch(
             repo_key, _seq, next_role, _evt,
-            skill_name=str(_next_node.get("skill") or ""),
+            skill_name=_next_skill,
             skill_id=int(_next_node.get("skill_id") or 0),
             skill_path=str(_next_node.get("skill_path") or ""),
             issue_number=issue_number, repository=repository,

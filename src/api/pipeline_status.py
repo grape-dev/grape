@@ -141,7 +141,7 @@ def _mark_trace_rows(traces) -> None:
             str(e.get("event_type") or ""), "blocked")
 
 
-def trace_origin_resolver(db, db_lock):
+def trace_origin_resolver(db, db_lock, reader=None):
     """构造 `seq -> 原事件 seq` 的批量解析器（**一次** db_lock 内完成两步查询）。
 
     留痕行的 payload 既不在响应投影里（payload_view 只回 files/guard_impact），
@@ -149,42 +149,48 @@ def trace_origin_resolver(db, db_lock):
     task_id。因此在同一把锁里先取 payload 列，再按 task_id 批量反查
     `agent_tasks.event_seq`，避免请求路径上抢两次进程级全局锁（QA #5402 CS7-02）。
     """
+    def _resolve_with_cursor(c, seqs):
+        c.execute(
+            "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                ",".join("?" * len(seqs))),
+            tuple(seqs))
+        payloads = {int(r[0]): r[1] for r in c.fetchall()}
+        origins, task_ids = {}, {}
+        for seq, rp in payloads.items():
+            pl = _payload_dict(rp)
+            try:
+                origin = int(pl.get("event_seq") or 0)
+            except (TypeError, ValueError):
+                origin = 0
+            if origin:
+                origins[seq] = origin
+                continue
+            tid = str(pl.get("task_id") or "")
+            if tid:
+                task_ids[seq] = tid
+        if task_ids:
+            ids = sorted(set(task_ids.values()))
+            c.execute(
+                "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
+                    ",".join("?" * len(ids))),
+                tuple(ids))
+            by_task = {str(r[0]): int(r[1]) for r in c.fetchall()
+                       if r[1] is not None}
+            for seq, tid in task_ids.items():
+                if by_task.get(tid):
+                    origins[seq] = by_task[tid]
+        return origins
+
     def _resolve(seqs):
         if not seqs:
             return {}
+        if reader is not None:
+            with reader() as c:
+                return _resolve_with_cursor(c, seqs)
         with db_lock:
             c = db.cursor()
             try:
-                c.execute(
-                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
-                        ",".join("?" * len(seqs))),
-                    tuple(seqs))
-                payloads = {int(r[0]): r[1] for r in c.fetchall()}
-                origins, task_ids = {}, {}
-                for seq, rp in payloads.items():
-                    pl = _payload_dict(rp)
-                    try:
-                        origin = int(pl.get("event_seq") or 0)
-                    except (TypeError, ValueError):
-                        origin = 0
-                    if origin:
-                        origins[seq] = origin
-                        continue
-                    tid = str(pl.get("task_id") or "")
-                    if tid:
-                        task_ids[seq] = tid
-                if task_ids:
-                    ids = sorted(set(task_ids.values()))
-                    c.execute(
-                        "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
-                            ",".join("?" * len(ids))),
-                        tuple(ids))
-                    by_task = {str(r[0]): int(r[1]) for r in c.fetchall()
-                               if r[1] is not None}
-                    for seq, tid in task_ids.items():
-                        if by_task.get(tid):
-                            origins[seq] = by_task[tid]
-                return origins
+                return _resolve_with_cursor(c, seqs)
             finally:
                 c.close()
     return _resolve
@@ -266,12 +272,14 @@ def attach_trace_origins(events, origin_loader=None) -> None:
     _aggregate_trace_marks(traces, resolved, by_seq)
 
 
-def attach_trace_origins_for(db, db_lock, events) -> None:
+def attach_trace_origins_for(db, db_lock, events, reader=None) -> None:
     """三条读路径（仓库流水线 / 需求详情 / 事件详情）的唯一装配入口。
 
     路由只需一行：解析器与锁都由这里决定，新增读路径不必再抄一遍 loader 构造。
+    ``reader`` 非空时走免锁读通道（调用方传入 ``runtime_read`` 上下文工厂）。
     """
-    attach_trace_origins(events, origin_loader=trace_origin_resolver(db, db_lock))
+    attach_trace_origins(
+        events, origin_loader=trace_origin_resolver(db, db_lock, reader=reader))
 
 
 def is_dedup_leftover_event(e) -> bool:

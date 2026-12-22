@@ -1011,6 +1011,14 @@ A2A_TARGET_SCENE_MISSING_NODE = "A2A_TARGET_SCENE_MISSING_NODE"
 A2A_MISSING_CROSS_PIPELINE_FIELDS = "A2A_MISSING_CROSS_PIPELINE_FIELDS"
 """跨流水线交办缺少必填 payload 字段（target_scene_id / target_node）→ 400。"""
 
+A2A_ISSUE_SYNC_ALREADY_HANDED_OFF = "A2A_ISSUE_SYNC_ALREADY_HANDED_OFF"
+"""Issue #7007：生命周期锚在本轮 TTL 内已绑定活跃/完成交棒事件 → 不重派。
+
+与 ``duplicate_handoff``（目标场景已有前序交办在跑、前序终态后可重派）区分：
+本码表示「同一 PR→Issue 的生命周期交棒已经发生」，需 ``force=true`` 显式重派，
+不是等待前序完成的临时重复。
+"""
+
 A2A_GATE_DUPLICATE_FINGERPRINT = "A2A_GATE_DUPLICATE_FINGERPRINT"
 """Issue #4909：同 payload fingerprint 窗口内已派发 → 派发门禁跳过。"""
 
@@ -1067,6 +1075,7 @@ A2A_ERROR_CODES = (
     A2A_TARGET_SCENE_NOT_IN_REPO,
     A2A_TARGET_SCENE_MISSING_NODE,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
+    A2A_ISSUE_SYNC_ALREADY_HANDED_OFF,
     A2A_GATE_DUPLICATE_FINGERPRINT,
     A2A_GATE_CROSS_CHANNEL_ACTIVE,
     A2A_TASK_CANCELLED,

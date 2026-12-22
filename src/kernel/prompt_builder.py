@@ -2631,6 +2631,7 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
     在场景删除时主动调用。返回修复后的 config（已写回 DB），或 None（无需修复）。
     """
     from src.api.pipeline_config import get_scenes
+    from src.kernel.config import log
 
     scenes = get_scenes(repo_key=repo_key)
     valid_ids = {s["id"] for s in scenes}
@@ -2648,14 +2649,22 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
 
     fallback = config.get("fallback_scene") or ""
     if fallback not in valid_ids:
+        if config.get("use_fallback_as_default"):
+            # 开关开启时不再静默回退/自动改选：保留原兜底配置与开关状态，
+            # 由建单/派发链路直接报错，直到管理员修复兜底场景。
+            log.warning(f"RecommendConfig: use_fallback_as_default_unavailable "
+                        f"repo={repo_key} scene={fallback or '-'} switch stays on (no auto fallback)")
+            return None
         config["fallback_scene"] = scenes[0]["id"] if scenes else ""
         changed = True
 
     if changed:
-        _tokens.set_scene_recommend_config(repo_key, config["fallback_scene"], config["rules"])
-        from src.kernel.config import log
+        _tokens.set_scene_recommend_config(
+            repo_key, config["fallback_scene"], config["rules"],
+            use_fallback_as_default=bool(config.get("use_fallback_as_default")))
         log.info(f"RecommendConfig: auto-sanitized for {repo_key}, "
-                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}")
+                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}, "
+                 f"use_fallback_as_default={bool(config.get('use_fallback_as_default'))}")
         return config
     return None
 

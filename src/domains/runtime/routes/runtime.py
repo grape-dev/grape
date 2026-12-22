@@ -1020,6 +1020,11 @@ class _HeartbeatBodyBase(BaseModel):
     # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
+    # Issue #7146：会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
+    # 未上报，不覆盖旧值（同 #4445）。
+    session_tmpdir_space_fallback_total: int | None = None
+    session_tmpdir_high_usage_total: int | None = None
+    session_tmpdir_unavailable_total: int | None = None
     # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
@@ -1811,7 +1816,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         for _jan_col, _jan_val in (("tmp_janitor_removed_items_total",
                                     body.tmp_janitor_removed_items_total),
                                    ("tmp_janitor_removed_bytes_total",
-                                    body.tmp_janitor_removed_bytes_total)):
+                                    body.tmp_janitor_removed_bytes_total),
+                                   ("session_tmpdir_space_fallback_total",
+                                    body.session_tmpdir_space_fallback_total),
+                                   ("session_tmpdir_high_usage_total",
+                                    body.session_tmpdir_high_usage_total),
+                                   ("session_tmpdir_unavailable_total",
+                                    body.session_tmpdir_unavailable_total)):
             if _jan_val is not None:
                 _set.append(f"{_jan_col}=?")
                 _vals.append(_jan_val)

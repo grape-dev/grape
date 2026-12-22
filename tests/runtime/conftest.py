@@ -99,3 +99,21 @@ def patch_dispatch(monkeypatch):
         return _enqueue
 
     return _patch
+
+
+@pytest.fixture(autouse=True)
+def _ample_session_tmpdir_space(monkeypatch):
+    """声明目录空间预检默认视为充足。
+
+    `ensure_session_tmpdir` 按剩余空间/占用率判定候选目录，真实 `disk_usage` 在容量小
+    或水位高的 CI 上会把用例推进回退链而误红。验证空间回退的用例自行覆盖
+    `_disk_usage`。
+    """
+    from types import SimpleNamespace
+
+    from src.domains.runtime.engine import session_tmpdir
+
+    monkeypatch.setattr(
+        session_tmpdir, "_disk_usage",
+        lambda path: SimpleNamespace(total=4 * 1024 ** 3, used=1024 ** 3,
+                                     free=3 * 1024 ** 3))

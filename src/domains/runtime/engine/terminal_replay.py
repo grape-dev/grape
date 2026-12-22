@@ -164,12 +164,18 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
             "_terminal_replay": True,
             "replay_of_seqs": seqs,
         }
+        skill = ""
+        try:
+            skill = resolve_skill_from_pipeline(repo_key, target_agent, scene_id) or ""
+        except Exception as _se:
+            log.warning(f"terminal replay: resolve skill failed {repo_key}/{target_agent}: {_se}")
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=f"终态追补消息补投: {target_agent}",
             issue_id=f"#{num}", source="a2a", agent_type=target_agent,
             summary=f"A2A: → {target_agent}（终态 resume 追补 {len(seqs)} 条，按 seq 去重）",
-            payload=payload, status="running", idempotency_key=idem)
+            payload=payload, status="running", idempotency_key=idem,
+            skill=skill)
         if seq == 0:
             out["reason"] = "append_event_failed"
             return out
@@ -195,11 +201,6 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
                 # 明确的新一轮。
                 from src.api.event_store import reset_event_terminal
                 reset_event_terminal(replay_seq)
-        skill = ""
-        try:
-            skill = resolve_skill_from_pipeline(repo_key, target_agent, scene_id) or ""
-        except Exception as _se:
-            log.warning(f"terminal replay: resolve skill failed {repo_key}/{target_agent}: {_se}")
         evt = {"type": "a2a_event", "repository": repository,
                "issue_id": f"#{num}", "issue_number": str(num),
                "payload": payload, "_a2a_context": context}

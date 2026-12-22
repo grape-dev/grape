@@ -7,6 +7,7 @@ from src.kernel.owner_db import db_pair
 from src.kernel.db_registry import db_lock_held
 
 db, db_lock = db_pair("runtime")
+from src.domains.runtime.db_read import runtime_read
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
 from src.kernel.issue_ident import (  # Issue #3055 / Issue #6409
@@ -271,7 +272,7 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
                       entity_type: str, idempotency_key: str,
-                      completed_at: str, org_id: str) -> int:
+                      completed_at: str, org_id: str, skill: str = "") -> int:
     """在调用方已持 db_lock/事务内 INSERT 一条事件，返回 seq（失败返回 0）。
 
     不 commit：由调用方统一提交，便于排队幂等「查重 + 插入」在同一事务内原子完成
@@ -280,6 +281,9 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
     ``org_id`` 必填：调用方必须在持有 runtime 域锁**之前**解析并传入——
     ``get_org_id_by_repo_key`` 要取进程主锁，在 runtime 域锁内取它会把两把锁的获取
     顺序倒置成 runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
+
+    ``skill`` 在入队/派发建立事件时即落 events.skill，使 queued/dispatched 阶段
+    的事件 list/detail 顶层 skill 与派发快照同值；缺省空串。
     """
     if org_id is None:
         raise ValueError("org_id must be resolved before acquiring the runtime lock")
@@ -289,18 +293,24 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
     if not payload_size_guard(len(_payload_json.encode("utf-8")),
                               event_type, repo_key, issue_id):
         return 0
+    # 幂等键只在该键存在时入列；幂等/非幂等 INSERT 共享同一列/值构造，避免列清单分叉。
+    _cols = ["repo_key", "issue_id", "event_type", "source", "agent_type", "title",
+             "actor", "summary", "payload", "status", "result", "scene_id",
+             "entity_type", "org_id"]
+    _vals = [repo_key, issue_id, event_type, source, agent_type, title, actor,
+             summary, _payload_json, status, result, scene_id, entity_type, _org_id]
     if idempotency_key:
-        c.execute(
-            "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, summary, payload, status, result, scene_id, entity_type, org_id, idempotency_key, completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (repo_key, issue_id, event_type, source, agent_type, title, actor, summary,
-             _payload_json, status, result, scene_id, entity_type, _org_id,
-             idempotency_key, completed_at))
-    else:
-        c.execute(
-            "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, summary, payload, status, result, scene_id, entity_type, org_id, completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (repo_key, issue_id, event_type, source, agent_type, title, actor, summary,
-             _payload_json, status, result, scene_id, entity_type, _org_id,
-             completed_at))
+        _cols.append("idempotency_key")
+        _vals.append(idempotency_key)
+    if _events_column_exists(c, "pr_number"):
+        _cols.append("pr_number")
+        _vals.append(_payload_pr_number(payload))
+    _cols.extend(("completed_at", "skill"))
+    _vals.extend((completed_at, skill or ""))
+    c.execute(
+        f"INSERT INTO events ({', '.join(_cols)}) "
+        f"VALUES ({', '.join(['?'] * len(_cols))})",
+        tuple(_vals))
     _seq = c.lastrowid
     # 验证行确实写入（防止 WAL 并发写入冲突时 lastrowid 返回旧值）
     c.execute("SELECT seq FROM events WHERE seq=?", (_seq,))
@@ -346,8 +356,7 @@ def find_event_by_seq(repo_key: str, seq: int) -> dict | None:
     if not repo_key or not seq:
         return None
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute(
                 "SELECT seq, issue_id, event_type, agent_type, title, status, created_at,"
                 " completed_at, payload, idempotency_key, scene_id FROM events"
@@ -376,8 +385,7 @@ def read_event_failure(repo_key: str, seq: int) -> dict:
     if not repo_key or not seq:
         return {}
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             _has_fi = _events_column_exists(c, "failure_info")
             _has_node = _events_column_exists(c, "failed_node")
             _cols = ("status, result"
@@ -592,15 +600,35 @@ def reopen_handed_off_events(snapshots) -> list:
     return restored
 
 
-def find_inflight_issue_node(repo_key: str, issue_id: str,
-                             exclude_seq: int = 0) -> dict:
-    """同单在途 issue 节点（Issue 粒度，跨场景），最近一条。
+def _coerce_event_payload(payload) -> dict:
+    """事件 payload 归一为 dict（JSON 字符串解析）；不可解析返回空 dict。"""
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, str) and payload.strip():
+        try:
+            parsed = json.loads(payload)
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+    return {}
 
-    返回 ``{seq, status, scene_id, created_at, event_type}``；无在途或查询失败
-    返回 ``{}``。``exclude_seq`` 排除同一事件的重派/续跑重入。读写同一 ``db``／
-    ``db_lock`` 原语，确保与同文件其他读写看到同一连接上的未提交写。
+
+def find_inflight_issue_node(repo_key: str, issue_id: str,
+                             exclude_seq: int = 0,
+                             agent_type: str = _ISSUE_NODE_AGENT) -> dict:
+    """同单在途节点（Issue 粒度，跨场景），最近一条。
+
+    ``agent_type`` 默认 ``issue``（#6892 同单 issue 节点互斥）；编码在途互斥传
+    ``coding``，复用同一查询与在途态口径（running/dispatched/queued）。
+
+    返回 ``{seq, status, scene_id, created_at, event_type, pr_number}``；无在途或
+    查询失败返回 ``{}``。``pr_number`` 取自事件 payload，供在途提示推导 PR 维度
+    开发分支（``feat/issue-N-pr-P``）。``exclude_seq`` 排除同一事件的重派/续跑
+    重入。读写同一 ``db``／``db_lock`` 原语，确保与同文件其他读写看到同一连接上
+    的未提交写。
     """
     _issue = issue_id or "#0"
+    _agent = str(agent_type or "").strip() or _ISSUE_NODE_AGENT
     try:
         _exclude = int(exclude_seq or 0)
     except (TypeError, ValueError):
@@ -610,19 +638,21 @@ def find_inflight_issue_node(repo_key: str, issue_id: str,
         with db_lock:
             c = db.cursor()
             c.execute(
-                "SELECT seq, status, scene_id, created_at, event_type FROM events "
+                "SELECT seq, status, scene_id, created_at, event_type, payload "
+                "FROM events "
                 f"WHERE repo_key=? AND issue_id=? AND agent_type=? "
                 f"AND status IN ({_ph}) ORDER BY seq DESC LIMIT 20",
-                (repo_key, _issue, _ISSUE_NODE_AGENT, *INFLIGHT_ISSUE_NODE_STATUSES))
+                (repo_key, _issue, _agent, *INFLIGHT_ISSUE_NODE_STATUSES))
             rows = c.fetchall() or []
-        for seq, status, scene_id, created_at, event_type in rows:
+        for seq, status, scene_id, created_at, event_type, payload in rows:
             _seq = int(seq or 0)
             if _seq <= 0 or (_exclude and _seq == _exclude):
                 continue
             return {"seq": _seq, "status": status or "",
                     "scene_id": scene_id or "",
                     "created_at": created_at or "",
-                    "event_type": event_type or ""}
+                    "event_type": event_type or "",
+                    "pr_number": _payload_pr_number(_coerce_event_payload(payload))}
         return {}
     except Exception as e:
         log.warning(f"find_inflight_issue_node failed repo={repo_key} "
@@ -846,7 +876,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                  payload: dict = None, status: str = "completed",
                  result: str = "", scene_id: str = "",
                  entity_type: str = "", idempotency_key: str = "",
-                 completed_at: str = "", on_insert=None) -> int:
+                 completed_at: str = "", on_insert=None, skill: str = "") -> int:
     """写入事件到 events 表，返回 seq。result 为 Agent 答复结论（纯文本）。
 
     Issue #1497：终态 status（completed/failed/cancelled/timeout）INSERT 时
@@ -863,6 +893,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     （调用方据此走"返回已有事件"分支），异常仍返回 0。
     on_insert: 可选 ``(cursor, seq)`` 回调，在本行 INSERT 之后、``commit`` 之前
     于同一事务内执行；抛异常则整个事务回滚（跨流水线移交的原子收口依赖此语义）。
+    skill: 入队/派发期已解析的技能名，落 events.skill 供事件 list/detail 直接展示；
+    缺省空串。
     """
     # 兜底解析 issue_id
     if not issue_id:
@@ -911,7 +943,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                 _seq = _insert_event_row(
                     c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                     summary, payload, status, result, scene_id, entity_type,
-                    idempotency_key, completed_at, org_id=_org_id_pre)
+                    idempotency_key, completed_at, org_id=_org_id_pre,
+                    skill=skill)
                 if _seq:
                     # Issue #6583：回执幂等键必须用真实 event seq，落盘后同事务补写。
                     if (event_type in ("a2a_event", "cross_scene_handoff")
@@ -969,7 +1002,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
 
 def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                             title: str, summary: str, payload: dict,
-                            context_key: str, idempotency_key: str = "") -> int:
+                            context_key: str, idempotency_key: str = "",
+                            skill: str = "") -> int:
     """原子写入排队 A2A 事件（Issue #1667 审查修复②：queue 幂等原子化）。
 
     在**同一 db_lock/事务**内完成「同上下文已排队 → 复用」与「插入新排队行」：
@@ -1017,7 +1051,7 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                 _seq = _insert_event_row(
                     c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
                     summary, _payload, "queued", "", "", "", idempotency_key, "",
-                    org_id=_org_id_pre)
+                    org_id=_org_id_pre, skill=skill)
                 if _seq:
                     # Issue #6583：排队事件 accepted 回执带真实 seq 落盘。
                     from src.domains.runtime.pipeline.dispatch_closure import (
@@ -1165,11 +1199,11 @@ def requeue_a2a_event_engine_unreachable(
         c = db.cursor()
         try:
             row = c.execute(
-                "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key "
-                "FROM events WHERE seq=?", (seq,)).fetchone()
+                "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key, "
+                "skill FROM events WHERE seq=?", (seq,)).fetchone()
             if not row or str(row[4] or "") not in ("running", "dispatched"):
                 return {}
-            _repo_key, _issue_id, _agent_type, _raw, _status, _ik = row
+            _repo_key, _issue_id, _agent_type, _raw, _status, _ik, _skill = row
             try:
                 payload = json.loads(_raw or "{}")
             except Exception:
@@ -1205,10 +1239,12 @@ def requeue_a2a_event_engine_unreachable(
             dispatch_info = qinfo.get("dispatch")
             if not isinstance(dispatch_info, dict):
                 dispatch_info = {}
+            _effective_skill = str(
+                skill_name or dispatch_info.get("skill_name") or _skill or "")
             dispatch_info.update({
                 "runtime_id": int(runtime_id or dispatch_info.get("runtime_id") or 0),
                 "backend": backend or dispatch_info.get("backend") or "",
-                "skill_name": skill_name or dispatch_info.get("skill_name") or "",
+                "skill_name": _effective_skill,
                 "skill_id": skill_id or dispatch_info.get("skill_id") or 0,
                 "skill_path": skill_path or dispatch_info.get("skill_path") or "",
             })
@@ -1218,10 +1254,11 @@ def requeue_a2a_event_engine_unreachable(
             payload["_a2a_queue"] = qinfo
             result = f"[a2a_queued] {reason}"[:500]
             c.execute(
-                "UPDATE events SET status='queued', payload=?, result=?, "
+                "UPDATE events SET status='queued', payload=?, result=?, skill=?, "
                 "started_at='', completed_at='', exit_code=NULL "
                 "WHERE seq=? AND status IN ('running','dispatched')",
-                (json.dumps(payload, ensure_ascii=False), result, seq))
+                (json.dumps(payload, ensure_ascii=False), result,
+                 _effective_skill, seq))
             ok = c.rowcount == 1
             if ok:
                 db.commit()
@@ -1449,8 +1486,7 @@ def find_accepted_a2a_repo_key(repo_keys) -> str:
     ph = ",".join(["?"] * len(keys))
     rejected = ",".join(["?"] * len(_A2A_REJECTED_EVENT_STATUSES))
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute(
                 "SELECT repo_key FROM events WHERE event_type='a2a_event' "
                 f"AND repo_key IN ({ph}) "
@@ -1475,8 +1511,7 @@ def find_recent_same_event(repo_key: str, issue_id: str, agent_type: str,
     """
     from src.api.time_utils import db_now_str
     cutoff = db_now_str(-window_seconds)
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(db) as c:
         c.execute(
             "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
             "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
@@ -1573,8 +1608,7 @@ def get_event_guard_holder(repo_key: str, issue_id: str, agent_type: str) -> dic
         return {}
     iid = issue_id or "#0"
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute(
                 "SELECT seq, created_at FROM event_active_guard "
                 "WHERE repo_key=? AND issue_id=? AND agent_type=? LIMIT 1",
@@ -2399,12 +2433,53 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
             if all(current.get(k) == v for k, v in extra.items()):
                 return True
             current.update(extra)
-            c.execute("UPDATE events SET payload=? WHERE seq=?",
-                      (json.dumps(current, ensure_ascii=False), int(seq)))
+            if _events_column_exists(c, "pr_number"):
+                c.execute("UPDATE events SET payload=?, pr_number=? WHERE seq=?",
+                          (json.dumps(current, ensure_ascii=False),
+                           _payload_pr_number(current), int(seq)))
+            else:
+                c.execute("UPDATE events SET payload=? WHERE seq=?",
+                          (json.dumps(current, ensure_ascii=False), int(seq)))
             db.commit()
             return True
         except Exception as e:
             log.warning(f"merge_event_payload failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return False
+
+
+def merge_event_failure_info(seq: int, extra: dict) -> bool:
+    """把 ``extra`` 并入事件 failure_info（读-改-写短事务，Issue #7091）。
+
+    工作区回收侧在归档/重置落实后才拿到交付物可恢复位置（归档路径/快照标识或
+    worktree 未被清空），必须回填到该任务已落库的 failure_info；读侧 ``parse_failure_info``
+    才会保留 ``worktree_archive``。非法旧值以新值重建，缺失 ``failure_info`` 列返回 False，
+    不抛（回收结论不因取证失败改变）。
+    """
+    if not seq or not isinstance(extra, dict) or not extra:
+        return False
+    with db_lock:
+        c = db.cursor()
+        try:
+            if not _events_column_exists(c, "failure_info"):
+                return False
+            row = c.execute("SELECT failure_info FROM events WHERE seq=?",
+                            (int(seq),)).fetchone()
+            if not row:
+                return False
+            current = parse_failure_info(row[0])
+            if all(current.get(k) == v for k, v in extra.items()):
+                return True
+            current.update(extra)
+            c.execute("UPDATE events SET failure_info=? WHERE seq=?",
+                      (failure_info_json(current), int(seq)))
+            db.commit()
+            return True
+        except Exception as e:
+            log.warning(f"merge_event_failure_info failed seq={seq}: {e}")
             try:
                 db.rollback()
             except Exception:
@@ -2540,8 +2615,7 @@ def find_recent_duplicate_comment(repo_key: str, issue_id: str, event_type: str,
         return {}
     now = comment_dedup_now()
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute(
                 "SELECT seq, payload FROM events WHERE repo_key=? AND issue_id=? "
                 "AND event_type=? AND status NOT IN ('skipped','deduped') "
@@ -3864,6 +3938,8 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                 with (task_lock(task_id) if task_id else _nullcontext()):
                     try:
                         c = db.cursor()
+                        # 同函数内只探测一次 failure_info（schema_probe 进程级缓存命中）。
+                        _has_failure_info = _events_column_exists(c, "failure_info")
                         # 检查当前状态：已终态的事件不允许被其他终态覆盖
                         if status == "failed":
                             # Issue #3433：失败原因需带 runtime；老库缺列时降级为空串
@@ -4026,7 +4102,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                           f"{_failure_value['message']}")[:500]
                             result = _annotate_missing_tasks_complete(
                                 result, _failure_value)
-                            if _events_column_exists(c, "failure_info"):
+                            if _has_failure_info:
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(_failure_value),)
                         elif (status == "completed" and isinstance(failure_info, dict)
@@ -4036,7 +4112,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             # 使「退出码被完成证据覆盖」可统计、可复核。
                             # Issue #6917：交付核验超时待复核（status 仍 completed）同样
                             # 落 failure_info，让 PR_QUERY_TIMEOUT 分型在事件层可见。
-                            if _events_column_exists(c, "failure_info"):
+                            if _has_failure_info:
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(failure_info),)
                         # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一在终态收口）
@@ -4183,8 +4259,7 @@ def resolve_event_type_for_seq(seq, *, context: str = "") -> tuple[str, bool]:
     if not _seq:
         return "", False
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute("SELECT event_type FROM events WHERE seq=?", (_seq,))
             row = c.fetchone()
     except Exception as e:  # noqa: BLE001 - 兜底查询失败不阻断调用方
@@ -4241,8 +4316,7 @@ def get_events(repo_key: str, agent_type: str = "", issue_id: str = "",
         params.append(int(after_seq))
 
     where = " AND ".join(clauses)
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(db) as c:
         try:
             _payload_col = ", payload" if include_payload else ""
             # Issue #2432：failed_node 为后加列（老库可能尚未迁移），缺失时降级为 NULL。
@@ -4290,9 +4364,8 @@ def get_event_count(repo_key: str, status: str = "") -> int:
     if status:
         clauses.append("status=?")
         params.append(status)
-    with db_lock:
+    with runtime_read(db) as c:
         try:
-            c = db.cursor()
             c.execute(f"SELECT COUNT(*) FROM events WHERE {' AND '.join(clauses)}", params)
             return c.fetchone()[0]
         except Exception:
@@ -4318,25 +4391,10 @@ _QA_VERDICT_CODING_OK_STATUS = ("pending", "queued", "dispatched", "running",
 
 def _payload_pr_number(payload: dict) -> str:
     """事件 payload 的 PR 号：顶层优先，兼容 PR webhook 的嵌套对象（Issue #5034 R2）。"""
-    if not isinstance(payload, dict):
-        return ""
-    direct = str(payload.get("pr_number") or "").strip().lstrip("#")
-    if direct:
-        return direct
-    for _key in ("pull_request", "merge_request"):
-        pr_obj = payload.get(_key)
-        if isinstance(pr_obj, dict):
-            for _f in ("number", "iid"):
-                _v = str(pr_obj.get(_f) or "").strip().lstrip("#")
-                if _v:
-                    return _v
-    obj_attrs = payload.get("object_attributes")
-    if isinstance(obj_attrs, dict):
-        for _f in ("iid", "number"):
-            _v = str(obj_attrs.get(_f) or "").strip().lstrip("#")
-            if _v:
-                return _v
-    return ""
+    from src.domains.runtime.migrations.events_pr_number_column import (
+        event_pr_number_from_payload,
+    )
+    return event_pr_number_from_payload(payload)
 
 
 def _normalize_issue_number(value) -> str:
@@ -4398,8 +4456,7 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
     except (TypeError, ValueError):
         _want_round = 0
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             _has_structured = _events_column_exists(c, "structured_output")
             _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
             # QA 复审：structured_output/failure_info 有列存在性保护，exit_code/
@@ -4410,16 +4467,24 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
             _sel_duration = "duration" if _has_duration else "NULL AS duration"
             _has_failure = _events_column_exists(c, "failure_info")
             _sel_failure = "failure_info" if _has_failure else "NULL AS failure_info"
-            c.execute(
-                "SELECT seq, status, result, summary, payload, created_at, completed_at, "
-f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
-                f"idempotency_key FROM events "
-                "WHERE repo_key=? AND agent_type='qa' "
-                "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
-                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
-        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
-        rows = c.fetchall() or []
+            _has_pr = _events_column_exists(c, "pr_number")
+            _cols = ("seq, status, result, summary, payload, created_at, completed_at, "
+                     f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
+                     "idempotency_key")
+            _from = ("FROM events WHERE repo_key=? AND agent_type='qa' "
+                     "AND event_type='a2a_event' ")
+            _lim = max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))
+            if _has_pr:
+                _sql = (f"SELECT {_cols} {_from} AND pr_number=? "
+                        f"UNION ALL "
+                        f"SELECT {_cols} {_from} AND COALESCE(pr_number,'')='' AND payload LIKE ? "
+                        "ORDER BY seq DESC LIMIT ?")
+                _params = (repo_key, _pr, repo_key, f"%{_pr}%", _lim)
+            else:
+                _sql = f"SELECT {_cols} {_from} AND payload LIKE ? ORDER BY seq DESC LIMIT ?"
+                _params = (repo_key, f"%{_pr}%", _lim)
+            c.execute(_sql, _params)
+            rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
@@ -4485,10 +4550,9 @@ def find_qa_events_after_seq_by_pr(repo_key: str, pr_number, after_seq: int,
     判定交给调用方。返回结构与 ``find_latest_qa_event_by_pr`` 一致；读失败返回
     空列表，调用方保持原判定（不静默放行）。
 
-    PR 号在 payload JSON 内，SQL 先按 ``payload LIKE %pr%`` 收窄再取
-    ``_QA_VERDICT_SCAN_LIMIT`` 行，避免高活跃仓库在全仓 qa 事件上先 LIMIT 后
-    过滤而漏掉目标 PR 的新结论（与 ``find_completed_qa_events_by_pr`` 同口径）；
-    Python 侧仍按 PR 号精确复核，LIKE 只做收窄不做最终判定。
+    Issue #7715：SQL 优先按结构化 ``events.pr_number``（索引 ``idx_events_repo_pr_seq``）
+    收窄；影子列为空的老行回退 ``payload LIKE %pr%``（列缺失时整体回退 LIKE），
+    Python 侧仍按 PR 号精确复核。
     """
     _pr = str(pr_number or "").strip().lstrip("#")
     try:
@@ -4498,8 +4562,7 @@ def find_qa_events_after_seq_by_pr(repo_key: str, pr_number, after_seq: int,
     if not (repo_key and _pr) or _after <= 0:
         return []
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             _has_structured = _events_column_exists(c, "structured_output")
             _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
             _has_exit = _events_column_exists(c, "exit_code")
@@ -4508,16 +4571,25 @@ def find_qa_events_after_seq_by_pr(repo_key: str, pr_number, after_seq: int,
             _sel_duration = "duration" if _has_duration else "NULL AS duration"
             _has_failure = _events_column_exists(c, "failure_info")
             _sel_failure = "failure_info" if _has_failure else "NULL AS failure_info"
-            c.execute(
-                "SELECT seq, status, result, summary, payload, created_at, completed_at, "
-                f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
-                "idempotency_key FROM events "
-                "WHERE repo_key=? AND agent_type='qa' AND event_type='a2a_event' "
-                "AND seq>? AND payload LIKE ? ORDER BY seq DESC LIMIT ?",
-                (repo_key, _after, f"%{_pr}%",
-                 max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        # execute 在锁内完成，fetchall 移出 db_lock（与 #5034 同口径）。
-        rows = c.fetchall() or []
+            _has_pr = _events_column_exists(c, "pr_number")
+            _cols = ("seq, status, result, summary, payload, created_at, completed_at, "
+                     f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
+                     "idempotency_key")
+            _from = ("FROM events WHERE repo_key=? AND agent_type='qa' "
+                     "AND event_type='a2a_event' AND seq>? ")
+            _lim = max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))
+            if _has_pr:
+                _sql = (f"SELECT {_cols} {_from} AND pr_number=? "
+                        f"UNION ALL "
+                        f"SELECT {_cols} {_from} AND COALESCE(pr_number,'')='' AND payload LIKE ? "
+                        "ORDER BY seq DESC LIMIT ?")
+                _params = (repo_key, _after, _pr, repo_key, _after, f"%{_pr}%", _lim)
+            else:
+                _sql = (f"SELECT {_cols} {_from} AND payload LIKE ? "
+                        "ORDER BY seq DESC LIMIT ?")
+                _params = (repo_key, _after, f"%{_pr}%", _lim)
+            c.execute(_sql, _params)
+            rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_qa_events_after_seq_by_pr failed ({repo_key}/#{_pr}): {e}")
         return []
@@ -4553,9 +4625,9 @@ def find_completed_qa_events_by_pr(repo_key: str, pr_number,
     failed/cancelled 允许重试。返回 ``[{seq, payload, result, summary,
     completed_at}]``；读失败返回空列表（调用方 fail-open 放行）。
 
-    PR 号在 payload JSON 内，SQL 先按 ``payload LIKE %pr%`` 收窄再取
-    ``_QA_VERDICT_SCAN_LIMIT`` 行，避免高活跃仓库在全仓 qa 完成事件上先
-    LIMIT 后过滤而漏掉目标 PR；嵌套 PR 对象同样含该数字子串，不会漏取。
+    Issue #7715：SQL 优先按结构化 ``events.pr_number``（索引 ``idx_events_repo_pr_seq``）
+    收窄；影子列为空的老行回退 ``payload LIKE %pr%``（列缺失时整体回退 LIKE），
+    Python 侧仍按 PR 号精确复核，LIMIT 兜底不变。
     """
     _pr = str(pr_number or "").strip().lstrip("#")
     if not (repo_key and _pr):
@@ -4565,17 +4637,23 @@ def find_completed_qa_events_by_pr(repo_key: str, pr_number,
     except (TypeError, ValueError):
         _exclude = 0
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT seq, payload, result, summary, completed_at, "
-                "idempotency_key FROM events "
-                "WHERE repo_key=? AND agent_type='qa' AND event_type='a2a_event' "
-                "AND status='completed' AND payload LIKE ? ORDER BY seq DESC LIMIT ?",
-                (repo_key, f"%{_pr}%",
-                 max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        # Issue #5034 同款：execute 在锁内完成，fetchall 移出 db_lock。
-        rows = c.fetchall() or []
+        with runtime_read(db) as c:
+            _has_pr = _events_column_exists(c, "pr_number")
+            _cols = "seq, payload, result, summary, completed_at, idempotency_key"
+            _from = ("FROM events WHERE repo_key=? AND agent_type='qa' "
+                     "AND event_type='a2a_event' AND status='completed' ")
+            _lim = max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))
+            if _has_pr:
+                _sql = (f"SELECT {_cols} {_from} AND pr_number=? "
+                        f"UNION ALL "
+                        f"SELECT {_cols} {_from} AND COALESCE(pr_number,'')='' AND payload LIKE ? "
+                        "ORDER BY seq DESC LIMIT ?")
+                _params = (repo_key, _pr, repo_key, f"%{_pr}%", _lim)
+            else:
+                _sql = f"SELECT {_cols} {_from} AND payload LIKE ? ORDER BY seq DESC LIMIT ?"
+                _params = (repo_key, f"%{_pr}%", _lim)
+            c.execute(_sql, _params)
+            rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_completed_qa_events_by_pr failed ({repo_key}/#{_pr}): {e}")
         return []
@@ -4611,16 +4689,23 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
         return {}
     _head = str(head_sha or "").strip().lower()
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
-                "AND agent_type='coding' AND event_type='a2a_event' "
-                "ORDER BY seq DESC LIMIT ?",
-                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
-        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
-        rows = c.fetchall() or []
+        with runtime_read(db) as c:
+            _has_pr = _events_column_exists(c, "pr_number")
+            _cols = "seq, status, created_at, payload"
+            _from = ("FROM events WHERE repo_key=? AND agent_type='coding' "
+                     "AND event_type='a2a_event' ")
+            _lim = max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))
+            if _has_pr:
+                _sql = (f"SELECT {_cols} {_from} AND pr_number=? "
+                        f"UNION ALL "
+                        f"SELECT {_cols} {_from} AND COALESCE(pr_number,'')='' AND payload LIKE ? "
+                        "ORDER BY seq DESC LIMIT ?")
+                _params = (repo_key, _pr, repo_key, f"%{_pr}%", _lim)
+            else:
+                _sql = f"SELECT {_cols} {_from} AND payload LIKE ? ORDER BY seq DESC LIMIT ?"
+                _params = (repo_key, f"%{_pr}%", _lim)
+            c.execute(_sql, _params)
+            rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_coding_dispatch_for_qa_verdict failed ({repo_key}/#{_pr}): {e}")
         return {}
@@ -4674,15 +4759,23 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
     except (TypeError, ValueError):
         _exclude = 0
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
-                "AND agent_type='coding' AND event_type='a2a_event' "
-                "ORDER BY seq DESC LIMIT ?",
-                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        # Issue #5034 同款：execute 在锁内完成，fetchall 移出 db_lock。
-        rows = c.fetchall() or []
+        with runtime_read(db) as c:
+            _has_pr = _events_column_exists(c, "pr_number")
+            _cols = "seq, status, created_at, payload"
+            _from = ("FROM events WHERE repo_key=? AND agent_type='coding' "
+                     "AND event_type='a2a_event' ")
+            _lim = max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))
+            if _has_pr:
+                _sql = (f"SELECT {_cols} {_from} AND pr_number=? "
+                        f"UNION ALL "
+                        f"SELECT {_cols} {_from} AND COALESCE(pr_number,'')='' AND payload LIKE ? "
+                        "ORDER BY seq DESC LIMIT ?")
+                _params = (repo_key, _pr, repo_key, f"%{_pr}%", _lim)
+            else:
+                _sql = f"SELECT {_cols} {_from} AND payload LIKE ? ORDER BY seq DESC LIMIT ?"
+                _params = (repo_key, f"%{_pr}%", _lim)
+            c.execute(_sql, _params)
+            rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_active_coding_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
@@ -4743,8 +4836,7 @@ def get_events_grouped_by_issue(repo_key: str, entity_type: str = "") -> dict[st
     _where = "repo_key=? AND issue_id != ''"
     _params: list = [repo_key]
     _where += _entity_type_where(entity_type, _params)
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(db) as c:
         try:
             c.execute(
                 f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, created_at FROM events WHERE {_where} ORDER BY seq ASC",

@@ -57,21 +57,18 @@ def test_a2a_dispatch_only_touches_mgmt_public_boundary():
                 or "from src.domains.mgmt import public" in line), line.strip()
 
 
-def test_a2a_dispatch_params_match_business_signature():
-    """路由层 globals().get 注入清单与业务函数默认参数须一一对应，防止漂移。"""
+def test_a2a_endpoint_uses_typed_deps_container():
+    """a2a 业务端点收敛为显式 ``A2ADispatchDeps`` 容器，不再用注入表/globals().get。"""
     from src.domains.runtime import a2a_dispatch
     from src.domains.runtime.routes import webhook
 
     sig = inspect.signature(a2a_dispatch.a2a_endpoint)
-    injected = {
-        p.name for p in sig.parameters.values()
-        if p.default is not inspect.Parameter.empty
-        and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
-    }
-    declared = set(webhook._A2A_DISPATCH_PARAMS)
-    assert declared == injected, (
-        f"注入清单与业务签名不一致：多出 {sorted(declared - injected)}，"
-        f"缺少 {sorted(injected - declared)}")
+    assert len(sig.parameters) <= 15, f"a2a_endpoint 参数过多：{len(sig.parameters)}"
+    assert [p.name for p in sig.parameters.values()] == ["request", "body", "user", "deps"]
+    assert hasattr(a2a_dispatch, "A2ADispatchDeps")
+    assert not hasattr(webhook, "_A2A_DISPATCH_PARAMS")
+    src = inspect.getsource(webhook)
+    assert "globals().get(_n)" not in src and "_A2A_DISPATCH_PARAMS" not in src
 
 
 def test_a2a_short_circuits_on_missing_agent():
@@ -82,13 +79,16 @@ def test_a2a_short_circuits_on_missing_agent():
     def _bad_request(status, **kwargs):
         raise RuntimeError(kwargs.get("reason_code"))
 
+    deps_values = {name: (lambda *a, **kw: None)
+                   for name in a2a_dispatch.A2ADispatchDeps.__slots__}
+    deps_values.update(
+        _a2a_compensation_intent=lambda payload, seq: (int(seq), ""),
+        _a2a_http_error=_bad_request,
+    )
+    deps = a2a_dispatch.A2ADispatchDeps(**deps_values)
     with pytest.raises(RuntimeError, match="missing_agent"):
         import asyncio
-        asyncio.run(a2a_dispatch.a2a_endpoint(
-            None, body, None,
-            _a2a_compensation_intent=lambda payload, seq: (int(seq), ""),
-            _a2a_http_error=_bad_request,
-        ))
+        asyncio.run(a2a_dispatch.a2a_endpoint(None, body, None, deps))
 
 
 def test_run_once_env_short_circuits_on_startup_failure():
@@ -100,9 +100,10 @@ def test_run_once_env_short_circuits_on_startup_failure():
         def pre_exec(self, cwd="", env=None):
             raise RuntimeError("serve missing")
 
-    events = list(ex._run_once_env(
-        {}, backend=_Backend(), cwd="", env={}, invocation_prompt="x",
-        label="", use_session_id="sid"))
+    ctx = ex.ExecutionContext(
+        backend=_Backend(), cwd="", env={}, invocation_prompt="x",
+        label="", use_session_id="sid")
+    events = list(ex._run_once_env(ctx))
     assert len(events) == 1 and events[0][0] == "done"
     assert events[0][1]["exit_code"] == -1
     assert "engine startup failed" in events[0][1]["errors"][0]
@@ -118,13 +119,15 @@ def test_stage_normalize_normal_path_returns_go_and_snapshot():
                               "description": "d", "action": "open", "id": 1},
         "user": {"username": "grape_bot"},
     }
-    tag, ns = ep._stage_normalize(
+    state = ep.PipelineState(
         raw_body=json.dumps(payload).encode(),
         headers={"X-GitCode-Event": "Issue Hook"},
         account="owner/i7268", repo_key_override="gitcode:owner/i7268")
+    tag, state = ep._stage_normalize(state)
     assert tag is ep._PIPELINE_GO
-    assert isinstance(ns, dict) and ns["event_type"] == "issue_opened"
-    assert ns["repo_key"] == "gitcode:owner/i7268"
+    assert isinstance(state, ep.PipelineState)
+    assert state.event_type == "issue_opened"
+    assert state.repo_key == "gitcode:owner/i7268"
 
 
 def test_stage_guard_normal_and_short_circuit(monkeypatch):
@@ -132,16 +135,20 @@ def test_stage_guard_normal_and_short_circuit(monkeypatch):
     import src.api.session_store as session_store
 
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo, agent: True)
-    tag, ns = ep._stage_guard(repo_key="gitcode:owner/i7268", agent_type="coding",
-                              event_type="issue_opened", result={"ok": True})
-    assert tag is ep._PIPELINE_GO and isinstance(ns, dict)
+    state = ep.PipelineState(raw_body=b"{}", headers={},
+                             repo_key="gitcode:owner/i7268", agent_type="coding",
+                             event_type="issue_opened", result={"ok": True})
+    tag, state = ep._stage_guard(state)
+    assert tag is ep._PIPELINE_GO and isinstance(state, ep.PipelineState)
 
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo, agent: False)
     monkeypatch.setattr("src.api.event_store.append_skipped_event",
                         lambda *a, **kw: None)
-    tag, ns = ep._stage_guard(repo_key="gitcode:owner/i7268", agent_type="coding",
-                              event_type="issue_opened", result={"ok": False})
-    assert tag is ep._PIPELINE_STOP and ns["result"] == {"ok": False}
+    state = ep.PipelineState(raw_body=b"{}", headers={},
+                             repo_key="gitcode:owner/i7268", agent_type="coding",
+                             event_type="issue_opened", result={"ok": False})
+    tag, state = ep._stage_guard(state)
+    assert tag is ep._PIPELINE_STOP and state.result == {"ok": False}
 
 
 def test_run_pipeline_invokes_five_stages_in_execution_order(monkeypatch):
@@ -150,10 +157,10 @@ def test_run_pipeline_invokes_five_stages_in_execution_order(monkeypatch):
     calls = []
 
     def _make(name):
-        def _stage(**ns):
+        def _stage(state):
             calls.append(name)
-            ns["result"] = {"ok": True}
-            return ep._PIPELINE_GO, ns
+            state.result = {"ok": True}
+            return ep._PIPELINE_GO, state
         return _stage
 
     expected = ["_stage_normalize", "_stage_admit", "_stage_route",
@@ -171,19 +178,19 @@ def test_run_pipeline_short_circuits_on_stage_stop(monkeypatch):
 
     calls = []
 
-    def _normalize(**ns):
+    def _normalize(state):
         calls.append("_stage_normalize")
-        ns["result"] = {}
-        return ep._PIPELINE_GO, ns
+        state.result = {}
+        return ep._PIPELINE_GO, state
 
-    def _admit(**ns):
+    def _admit(state):
         calls.append("_stage_admit")
-        ns["result"] = {"skipped": "early"}
-        return ep._PIPELINE_STOP, ns
+        state.result = {"skipped": "early"}
+        return ep._PIPELINE_STOP, state
 
-    def _later(**ns):
+    def _later(state):
         calls.append("later")
-        return ep._PIPELINE_GO, ns
+        return ep._PIPELINE_GO, state
 
     monkeypatch.setattr(ep, "_stage_normalize", _normalize)
     monkeypatch.setattr(ep, "_stage_admit", _admit)
@@ -201,16 +208,15 @@ def test_run_once_impl_invokes_segments_in_order(monkeypatch):
     calls = []
 
     def _make(name):
-        def _seg(ctx, **kw):
+        def _seg(ctx):
             calls.append(name)
-            ctx["seen"] = name
             yield ("event", name)
         return _seg
 
     expected = ["_run_once_env", "_run_once_start", "_run_once_stream",
                 "_run_once_stream_2", "_run_once_terminal"]
-    for name in expected:
-        monkeypatch.setattr(ex, name, _make(name))
+    monkeypatch.setattr(ex, "EXEC_CONTEXT_STAGE_FUNCS",
+                        tuple(_make(name) for name in expected))
 
     events = list(ex._run_once_impl("sid", "prompt"))
     assert calls == expected
@@ -222,23 +228,21 @@ def test_run_once_impl_short_circuits_on_segment_halt(monkeypatch):
 
     calls = []
 
-    def _env(ctx, **kw):
+    def _env(ctx):
         calls.append("_run_once_env")
         yield ("event", "env")
 
-    def _start(ctx, **kw):
+    def _start(ctx):
         calls.append("_run_once_start")
-        ctx["_halt"] = True
+        ctx._halt = True
         yield ("event", "start")
 
-    def _later(ctx, **kw):
+    def _later(ctx):
         calls.append("later")
         yield ("event", "later")
 
-    monkeypatch.setattr(ex, "_run_once_env", _env)
-    monkeypatch.setattr(ex, "_run_once_start", _start)
-    for name in ("_run_once_stream", "_run_once_stream_2", "_run_once_terminal"):
-        monkeypatch.setattr(ex, name, _later)
+    monkeypatch.setattr(
+        ex, "EXEC_CONTEXT_STAGE_FUNCS", (_env, _start, _later, _later, _later))
 
     events = list(ex._run_once_impl("sid", "prompt"))
     assert calls == ["_run_once_env", "_run_once_start"]

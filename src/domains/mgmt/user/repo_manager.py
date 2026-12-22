@@ -609,7 +609,13 @@ def _record_fallback_metric(ok: bool, token=None) -> None:
         log.debug(f"pat_403_fallback metric skipped: {e}")
 
 
-def _req(method: str, url: str, token: str = "", body: dict | None = None) -> dict:
+def _req(method: str, url: str, token: str = "", body: dict | None = None,
+         with_headers: bool = False):
+    """``with_headers=True`` 时返回 ``(data, headers)``。
+
+    分页拉列表要读响应头的 ``total_count`` 才知道上游一共给了多少条（去重后条数
+    少于它即说明有页漏了），所以这个入参由调用方按需打开。
+    """
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -631,16 +637,18 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
             # OAuth 令牌重试一次（403 表示未被受理，写操作重试安全）；仍失败则按原样抛原始错误。
             # 判据/留痕/审计/指标/异常重建都在共享入口里（架构守护 A8）。
             _retried = retry_pat_scope_403(
-                method, url, token, resp, lambda _t: _req(method, url, _t, body))
+                method, url, token, resp,
+                lambda _t: _req(method, url, _t, body, with_headers=with_headers))
             if _retried is not None:
+                # 回落成功时同样带上响应头：调用方按 total_count 校验条数的，
+                # 拿到 None 会把校验当成「上游没报数」静默跳过。
                 return _retried
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
                                    headers=getattr(resp, "headers", None))
-        if resp.text.strip():
-            return resp.json()
-        return {}
+        data = resp.json() if resp.text.strip() else {}
+        return (data, getattr(resp, "headers", None)) if with_headers else data
     except _requests.exceptions.RequestException as e:
         raise RuntimeError(f"Cannot reach GitCode API: {e}")
 
@@ -909,20 +917,20 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         current_user = user_data.get("login", "")
     except RuntimeError:
         pass
-    repos = []
+    repos: list[dict] = []
+    seen: set[str] = set()
+    expected = 0
     page = 1
-    while True:
-        url = f"{API_BASE}/user/repos?type=all&per_page=100&page={page}&sort=full_name"
-        data = _req("GET", url, api_token)
-        log.info(f"fetch_repos page {page}: type={type(data).__name__}, len={len(data) if isinstance(data, (list, dict)) else '?'}")
-        if not data:
-            break
-        items = _project_items(data)
+
+    def _absorb(items: list) -> None:
         for r in items:
             full_name = r.get("full_name", "")
             if not full_name or "/" not in full_name:
                 continue
-            if not repos and items.index(r) == 0:
+            if full_name in seen:
+                continue
+            seen.add(full_name)
+            if not repos:
                 log.info(f"First repo: {r.get('full_name')}, owner={r.get('owner')}")
             owner_obj = r.get("owner", {})
             owner_login = owner_obj.get("login", "") if isinstance(owner_obj, dict) else ""
@@ -937,11 +945,58 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
                           # URL 语义必须用 full_name 拆分——下游拼 gitcode.com/{owner}/{name} 链接
                           "name": full_name.split("/", 1)[1], "is_admin": is_admin,
                           "created_at": r.get("created_at", "") or ""})
+
+    # 不带 sort：上游按 full_name 排序时只按仓名分组，同名仓（多家 owner 下都有
+    # `grape`）横跨 per_page 边界时相邻两页给同一条、漏掉组内另一条，且响应头的
+    # total_count 仍报全集数 → 漏掉的仓永远建不出 user_repos 行。
+    while True:
+        url = f"{API_BASE}/user/repos?type=all&per_page=100&page={page}"
+        data, resp_headers = _req("GET", url, api_token, with_headers=True)
+        log.info(f"fetch_repos page {page}: type={type(data).__name__}, len={len(data) if isinstance(data, (list, dict)) else '?'}")
+        if not data:
+            break
+        items = _project_items(data)
+        if page == 1:
+            expected = _header_int(resp_headers, "total_count")
+        _absorb(items)
         if len(items) < 100:
             break
         page += 1
+
+    if expected and len(repos) < expected:
+        log.warning(f"fetch_repos 条数少于 total_count={expected} unique={len(repos)} "
+                    f"(current_user={current_user})，换 per_page=50 复核补齐")
+        page = 1
+        while len(repos) < expected:
+            url = f"{API_BASE}/user/repos?type=all&per_page=50&page={page}"
+            data = _req("GET", url, api_token)
+            items = _project_items(data)
+            if not items:
+                break
+            _absorb(items)
+            if len(items) < 50:
+                break
+            page += 1
+        if len(repos) < expected:
+            log.error(f"fetch_repos 复核后仍缺条 total_count={expected} unique={len(repos)} "
+                      f"(current_user={current_user})")
+    elif expected and len(repos) > expected:
+        # 只可能是上游 total_count 报小了；这里不去补拉，留在日志里供对账。
+        log.info(f"fetch_repos 去重后条数多于 total_count={expected} unique={len(repos)} "
+                 f"(current_user={current_user})，按上游实际返回为准")
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
+
+
+def _header_int(headers, name: str) -> int:
+    """响应头取整数值（大小写不敏感），缺失或非数字回 0。"""
+    for key, value in (headers or {}).items():
+        if str(key).lower() == name.lower():
+            try:
+                return int(str(value).strip())
+            except ValueError:
+                return 0
+    return 0
 
 def _project_items(payload) -> list:
     """GitCode 列表响应 → 项目行列表（容忍裸数组 / {data|list|items|content} 包装）。

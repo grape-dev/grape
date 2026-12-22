@@ -26,7 +26,7 @@ def test_db(monkeypatch):
         CREATE TABLE events (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             repo_key TEXT NOT NULL, issue_id TEXT, event_type TEXT, source TEXT,
-            agent_type TEXT, title TEXT, actor TEXT, summary TEXT,
+            agent_type TEXT, skill TEXT DEFAULT '', title TEXT, actor TEXT, summary TEXT,
             payload TEXT, status TEXT, result TEXT,
             scene_id TEXT DEFAULT '', org_id INTEGER DEFAULT 0,
             entity_type TEXT DEFAULT '', idempotency_key TEXT DEFAULT NULL,

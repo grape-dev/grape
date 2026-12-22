@@ -404,4 +404,10 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "base_sha_mismatch_reason": str(payload.get("base_sha_mismatch_reason") or ""),
         "base_sha_mismatch_at": str(payload.get("base_sha_mismatch_at") or ""),
         "base_sha_redispatched": bool(payload.get("base_sha_redispatched")),
+        # Issue #7017：基线三元一致性解析标注（冲突 / 未声明 / sha 不可解析）。
+        "baseline_reason": str(payload.get("baseline_reason") or ""),
+        "baseline_source": str(payload.get("baseline_source") or ""),
+        "baseline_conflict": bool(payload.get("baseline_conflict")),
+        "baseline_values": payload.get("baseline_values") or {},
+        "baseline_priority": str(payload.get("baseline_priority") or ""),
     }

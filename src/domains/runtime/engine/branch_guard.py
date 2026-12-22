@@ -1078,6 +1078,20 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "") -> bo
     return None
 
 
+def _object_present(sha: str, repo_dir: str) -> bool:
+    """``sha`` 是否已在本地对象库（祖先关系判定的前提，缺失即不可判定）。"""
+    if not sha or not repo_dir:
+        return False
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        r = _run_git(["-C", repo_dir, "rev-parse", "--verify", "--quiet",
+                      f"{sha}^{{commit}}"], timeout=15)
+    except Exception as e:  # noqa: BLE001 - 查询失败按不可判定处理
+        log.warning(f"branch guard object probe failed {str(sha)[:12]}: {e}")
+        return False
+    return r is not None and r.returncode == 0
+
+
 def _resolve_local_head(repo_dir: str, token: str = "") -> str:
     """取工作树当前检出提交（``guarded_push`` 推的就是 ``HEAD``）。失败返回空串。"""
     if not repo_dir:
@@ -1225,6 +1239,97 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
             "expected_updated_at": state_row.get("updated_at", ""),
             "pending_expected_sha": state_row.get("pending_expected_sha", ""),
             "pending_prev_sha": state_row.get("pending_prev_sha", "")}
+
+
+# ===================== Issue #7120：push 前派发快照基线校验 =====================
+#
+# 背景：同一 Issue 的多个编码会话共享 `feat/issue-<n>`；若某个会话基于别的/更旧的
+# 基线提交后推送，会把分叉结果覆盖到远端。派发卡片已固化目标 base sha 快照
+# （#5514，任务 env `GRAPE_TARGET_BASE_SHA`），push 前据此校验交付分支是否仍包含
+# 该快照即可拦截分叉覆盖。
+# 判定只取快照、不查实时 tip：快照不变时同一提交的祖先关系恒定，不会像实时 tip
+# 那样在基线推进后把已通过的校验翻回 False。
+
+SNAPSHOT_ENV = "GRAPE_TARGET_BASE_SHA"
+SNAPSHOT_REF_ENV = "GRAPE_TARGET_BASE_REF"
+TASK_ISSUE_ENV = "ISSUE_NUMBER"
+REASON_BASE_FORK = "base_fork"
+_DELIVERY_BRANCH_PREFIX = "feat/"
+
+
+def _snapshot_branch_for_issue(branch: str, issue_number) -> bool:
+    """交付分支是否属于当前任务的 Issue（任务 env 的快照只描述本单基线）。
+
+    无 Issue 锚点时不做归属过滤；有锚点时按 ``feat/issue-<n>`` 边界匹配，避免同一
+    工作树 shell 推送其它 Issue 分支时被本单快照误判。
+    """
+    _num = str(issue_number or "").strip().lstrip("#")
+    if not _num:
+        return True
+    _base = f"feat/issue-{_num}"
+    _ref = str(branch or "").strip()
+    return _ref == _base or _ref.startswith(_base + "-")
+
+
+def check_target_base_snapshot(repo_key: str, head_branch: str,
+                               local_sha: str = "", repo_dir: str = "",
+                               snapshot_sha: str = "",
+                               snapshot_ref: str = "",
+                               issue_number: str = "") -> dict:
+    """以派发快照校验交付分支基线，防分叉覆盖（Issue #7120）。
+
+    交付分支必须包含快照提交（``merge-base --is-ancestor snapshot local``）：
+    包含则说明它基于快照或其后的基线，放行；不包含则说明它基于别的/更旧的基线，
+    继续推送会覆盖分叉结果，阻断并提示按快照 rebase。
+
+    返回 ``{allowed, reason, message, snapshot, snapshot_ref, cannot_verify}``：
+    - 非 ``feat/*`` 分支 / 无快照 → 放行（``not_delivery_branch`` /
+      ``skipped_no_snapshot``），不改变非交付推送行为；
+    - 本地对象库缺快照或祖先关系不可判定 → fail-open 放行并标 ``cannot_verify``，
+      守卫自身不可判定不吞掉正常交付；
+    - 快照不是祖先 → 阻断（``base_fork``，HTTP/CLI 错误码沿用 verification-failed）。
+    """
+    branch = str(head_branch or "").strip()
+    snap = str(snapshot_sha or os.environ.get(SNAPSHOT_ENV) or "").strip()
+    ref = str(snapshot_ref or os.environ.get(SNAPSHOT_REF_ENV) or "").strip()
+    out = {"allowed": True, "reason": "ok", "message": "",
+           "snapshot": snap, "snapshot_ref": ref}
+    if not branch.startswith(_DELIVERY_BRANCH_PREFIX):
+        out["reason"] = "not_delivery_branch"
+        return out
+    if not snap:
+        out["reason"] = "skipped_no_snapshot"
+        return out
+    _issue = str(issue_number or os.environ.get(TASK_ISSUE_ENV) or "").strip()
+    if not _snapshot_branch_for_issue(branch, _issue):
+        out["reason"] = "not_current_issue_branch"
+        return out
+    local = str(local_sha or "").strip() or _resolve_local_head(repo_dir)
+    if not local or not repo_dir:
+        out.update(reason="cannot_verify", cannot_verify="missing_local_or_repo")
+        log.warning(f"branch guard base snapshot cannot verify "
+                    f"{repo_key}:{branch}: missing local sha or repo dir")
+        return out
+    if not _object_present(snap, repo_dir):
+        out.update(reason="cannot_verify", cannot_verify="snapshot_object_missing")
+        log.warning(f"branch guard base snapshot not in local object db "
+                    f"{repo_key}:{branch} snapshot={snap[:12]}")
+        return out
+    forward = _ancestor_relation(snap, local, repo_dir)
+    if forward is None:
+        out.update(reason="cannot_verify", cannot_verify="ancestor_undetermined")
+        return out
+    if forward is True:
+        return out
+    out.update(
+        allowed=False,
+        reason=REASON_BASE_FORK,
+        code=ERR_CODE_VERIFICATION_FAILED,
+        message=(f"交付分支 {branch} 不含派发快照基线 {snap[:12]}"
+                 + (f"（{ref}）" if ref else "")
+                 + "：本地提交基于其它/更旧的基线，继续推送会覆盖分叉结果；"
+                   f"请先基于快照 fetch 后 rebase（git rebase {snap[:12]}）再重推。"))
+    return out
 
 
 # ===================== Issue #3386/#6174：workflow scope 推送预检 =====================
@@ -1531,6 +1636,17 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         local_sha=local_sha,
         repo_dir=worktree_dir,
     )
+    if verdict.get("allowed"):
+        _snap = check_target_base_snapshot(
+            repo_key, head_branch, local_sha, worktree_dir)
+        if not _snap.get("allowed"):
+            verdict = dict(_snap)
+            verdict["remote_sha"] = remote_sha
+            verdict["pr"] = pr
+            return verdict
+        if _snap.get("reason") == "cannot_verify":
+            log.warning(f"branch guard base snapshot cannot verify "
+                        f"{repo_key}:{head_branch}: {_snap.get('cannot_verify')}")
     if verdict.get("allowed") and verdict.get("refresh_expected"):
         # 放行即前移租约期望，避免下一次 push 继续走同一兜底分支。
         try:
@@ -2777,6 +2893,22 @@ def _hook_main(argv: list | None = None) -> int:
                     _block(log_msg, verdict.get("message") or "push blocked",
                            code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED)
                 return 1
+            # Issue #7120：交付分支必须以派发快照为基线，否则推送会覆盖分叉结果。
+            _snap = check_target_base_snapshot(
+                repo_key, pushed, local_sha, repo_dir)
+            if not _snap.get("allowed"):
+                _block(
+                    f"branch guard base snapshot mismatch {repo_key}:{pushed}: "
+                    f"reason={_snap.get('reason')} "
+                    f"snapshot={str(_snap.get('snapshot') or '')[:12]}",
+                    _snap.get("message") or "base snapshot mismatch",
+                    code=_snap.get("code") or ERR_CODE_VERIFICATION_FAILED)
+                return 1
+            if _snap.get("reason") == "cannot_verify":
+                # 不可判定按 fail-open：只落结构化日志，不追加 stderr 结论行
+                # （#2890：每次 push 仅一条 [branch-guard] 用户可见结论）。
+                log.warning(f"branch guard base snapshot cannot verify "
+                            f"{repo_key}:{pushed}: {_snap.get('cannot_verify')}")
             if verdict.get("refresh_expected"):
                 record_remote_sha(repo_key, pushed, verdict["refresh_expected"])
         # Issue #6189：真实交付入口在放行前补推缺失基线（空仓播种后只剩 feat/*），
