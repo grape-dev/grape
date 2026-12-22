@@ -109,23 +109,17 @@ if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
   echo "[entrypoint] server-config.json written from PUBLIC_BASE_URL" >&2
 fi
 
-# Issue #7697：worker 启动时检查 Gradle 8.13 / Android SDK 35 可用性。缺失只告警不阻断启动
-# （预检自身快速返回，避免把环境缺失留到构建超时）；非 worker 角色不检查。
-if [ "$ROLE" = "worker" ]; then
-  _ENTRY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  _ANDROID_CHECK="$_ENTRY_DIR/../scripts/check_gradle_android_env.py"
-  if [ -f "$_ANDROID_CHECK" ] && command -v python3 >/dev/null 2>&1; then
-    if command -v timeout >/dev/null 2>&1; then
-      _ANDROID_PREFLIGHT=(timeout 10 python3 "$_ANDROID_CHECK" --json)
-    else
-      _ANDROID_PREFLIGHT=(python3 "$_ANDROID_CHECK" --json)
-    fi
-    if _ANDROID_PREFLIGHT_OUT="$("${_ANDROID_PREFLIGHT[@]}" 2>&1)"; then
-      :
-    else
-      echo "[entrypoint] warning: android toolchain preflight failed: ${_ANDROID_PREFLIGHT_OUT}" >&2
-    fi
-  fi
+# Issue #7697：worker 启动时检查 Gradle 8.13 / Android SDK 35 可用性。预检只告警不阻断启动
+# （脚本自身以 env_missing 快速返回，避免把环境缺失留到构建超时）；非 worker 角色不检查。
+# 入口在镜像里位于 /usr/local/bin，按入口目录相对定位会指到 /scripts（不存在），
+# 因此脚本位置固定为 $GRAPE_APP_ROOT/scripts —— 与两个 Dockerfile 的 COPY 落点一致。
+_ANDROID_PREFLIGHT_SH="${GRAPE_APP_ROOT:-/app}/scripts/android_preflight.sh"
+if [ -f "$_ANDROID_PREFLIGHT_SH" ]; then
+  # shellcheck source=scripts/android_preflight.sh
+  . "$_ANDROID_PREFLIGHT_SH"
+  android_toolchain_preflight "$ROLE"
+elif [ "$ROLE" = "worker" ]; then
+  echo "[entrypoint] warning: android toolchain preflight helper missing at $_ANDROID_PREFLIGHT_SH" >&2
 fi
 
 # shellcheck disable=SC2086
