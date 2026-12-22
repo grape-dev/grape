@@ -108,5 +108,6 @@
   "other": "其他",
   "personal_space_title": "个人空间权限",
   "personal_space_owner_hint": "你是该空间所有者，拥有空间管理 + 全部仓库只读基线；写权限按 VCS 角色分层授予。",
-  "personal_space_no_repos": "暂无托管仓库"
+  "personal_space_no_repos": "暂无托管仓库",
+  "scope_permissions_tip": "查看该范围的权限"
 }

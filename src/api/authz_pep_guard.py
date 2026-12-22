@@ -55,10 +55,26 @@ def _authorize(user: dict | None, capability: str, scope: str, *,
                     "message": str(exc)[:200], "capability": capability, "scope": scope},
         ) from exc
     if not ok:
+        reason = res.get("reason") or "DENY"
+        label = ""
+        try:
+            from src.domains.authz.service import cap_label_zh
+            label = str(cap_label_zh(capability) or "")
+        except Exception:  # noqa: BLE001 - message decoration only
+            label = ""
+        if capability:
+            name = label or capability
+            message = f"权限不足：缺少「{name}」权限"
+            if label and label != capability:
+                message += f"（{capability}）"
+            message += "，请联系管理员授权"
+        else:
+            message = "权限不足：当前账号无权执行该操作"
         raise HTTPException(
             status_code=403,
             detail={"code": 403, "error_code": "PERMISSION_DENIED",
-                    "reason": res.get("reason") or "DENY",
+                    "message": message,
+                    "reason": reason,
                     "capability": capability, "scope": scope},
         )
     return res

@@ -50,13 +50,15 @@ const { pathToFileURL } = require('url');
     assert.strictEqual(rows[0].bundle_code, 'custom-a');
   });
 
-  check('key admin 走批量接口且不再吞异常回退空结果', () => {
+  check('key admin 使用 key-bindings 携带的能力且不需要跨组织批量查询', () => {
     const src = fs.readFileSync(
       path.resolve(__dirname, '../../src/api/frontend/app/src/views/permissions/useKeyAdmin.js'),
       'utf8',
     );
     assert.ok(src.includes("'/authz/key-bindings'"));
-    assert.ok(src.includes('/authz/role-capabilities-batch'));
+    assert.ok(!src.includes('/authz/role-capabilities-batch'));
+    assert.ok(src.includes('bindingCaps'));
+    assert.ok(src.includes('showKeyScope'));
     assert.ok(!src.includes('empty caps fallback'));
     assert.ok(!src.includes('empty capabilities fallback'));
   });
@@ -108,6 +110,59 @@ const { pathToFileURL } = require('url');
     assert.deepStrictEqual(admin.keyScopes.value['7'], ['org:acme']);
     assert.ok(toast >= 1);
   });
+
+  await (async () => {
+    const bindings = [
+      { subject_ref: 'key:1', status: 'active', bundle_id: 'b1', bundle_code: 'key-1', scope_ref: 'org:team-1',
+        capabilities: [{ code: 'org.member.read', name_zh: '查看组织成员' }, { code: 'repo.code.read', name_zh: '读取代码' }] },
+      { subject_ref: 'key:1', status: 'active', bundle_id: 'b2', bundle_code: 'key-1', scope_ref: 'org:personal-1',
+        capabilities: [{ code: 'repo.issue.create', name_zh: '创建 Issue' }] },
+    ];
+    let batches = 0;
+    const api = {
+      get: async (url) => {
+        if (url.includes('/authz/key-bindings')) return { items: bindings };
+        if (url.includes('/authz/repos')) return { items: [] };
+        if (url.includes('/authz/role-capabilities-batch')) { batches += 1; throw new Error('batch should not be called'); }
+        return { items: [] };
+      },
+    };
+    const call = async (method, url) => api.get(url);
+    const orgId = vue.ref('team-1');
+    const tokens = vue.ref([{ id: '1' }]);
+    const caps = vue.ref([
+      { code: 'org.member.read', domain: 'org' },
+      { code: 'repo.code.read', domain: 'repo' },
+      { code: 'repo.issue.create', domain: 'repo' },
+    ]);
+    const admin = useKeyAdmin({
+      API: api, orgId, tokens, caps, call, t: (k) => k,
+      G: { app: { showToast: () => {} } }, orgNameOf: (x) => x, scopeLabel: (x) => x, setTab: () => {},
+    });
+    await admin.toggleKey('1');
+    assert.strictEqual(batches, 0);
+    assert.strictEqual(admin.keyDetail.value.length, 2);
+    assert.deepStrictEqual(admin.keyDetail.value.map((g) => g.caps.map((c) => c.code)), [
+      ['org.member.read', 'repo.code.read'],
+      ['repo.issue.create'],
+    ]);
+    await admin.showKeyScope('1', 'org:personal-1');
+    assert.strictEqual(admin.keyDetailScope.value, 'org:personal-1');
+    assert.strictEqual(admin.keyDetail.value.length, 1);
+    assert.deepStrictEqual(admin.keyDetail.value[0].caps.map((c) => c.code), ['repo.issue.create']);
+    await admin.showKeyScope('1', 'org:personal-1');
+    assert.strictEqual(admin.keyDetailId.value, '');
+    await admin.editKey('1');
+    assert.strictEqual(admin.keyEditorOpen.value, true);
+    assert.strictEqual(admin.keyRows.value.length, 2);
+    assert.deepStrictEqual(admin.keyRows.value.map((r) => r.capabilities), [
+      ['org.member.read', 'repo.code.read'],
+      ['repo.issue.create'],
+    ]);
+    assert.deepStrictEqual(admin.keyRows.value.map((r) => r.org_id), ['team-1', 'personal-1']);
+    passed++;
+    console.log('  ✓ key view/edit use per-binding capabilities across orgs and prefill rows');
+  })();
 
   console.log(`\n${passed} passed`);
 })().catch((e) => {

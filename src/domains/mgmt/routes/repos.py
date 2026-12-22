@@ -3768,14 +3768,17 @@ def get_repo_vcs_role(owner: str, repo: str,
     state = str(res.get("state") or "unknown")
     if state == "denied":
         return {"provider": prov, "vcs_role": "none", "vcs_permission": "none",
-                "vcs_status": "none", "vcs_role_raw": ""}
+                "vcs_status": "none", "vcs_role_raw": "", "reason": "UPSTREAM_DENIED"}
     if state != "ok":
         return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
                 "vcs_status": "unknown", "reason": "PROVIDER_UNVERIFIABLE"}
     role, permission = _vcs_role_label(prov, res)
-    return {"provider": prov, "vcs_role": role, "vcs_permission": permission,
-            "vcs_status": "known" if role != "none" else "none",
-            "vcs_role_raw": str(res.get("role") or ""), "access_level": int(res.get("access_level") or 0)}
+    out = {"provider": prov, "vcs_role": role, "vcs_permission": permission,
+           "vcs_status": "known" if role != "none" else "none",
+           "vcs_role_raw": str(res.get("role") or ""), "access_level": int(res.get("access_level") or 0)}
+    if role == "none":
+        out["reason"] = "ROLE_NONE"
+    return out
 
 
 @router.get("/{owner}/{repo}/host-failure", operation_id="repos_host_failure",

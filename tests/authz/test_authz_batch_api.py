@@ -108,3 +108,21 @@ def test_batch_query_count_does_not_grow_with_role_count(tmp_path, monkeypatch):
         assert proxy.calls <= 3
     finally:
         db.reset()
+
+def test_bindings_for_subjects_can_carry_their_own_capabilities(tmp_path, monkeypatch):
+    db, service = _seed(tmp_path, monkeypatch)
+    try:
+        service.create_bundle("key-1", "org-acme", selector=None,
+                              caps=["repo.code.read"], is_system=False)
+        service.upsert_subject("key:1", "service")
+        service.grant(subject_ref="key:1", bundle_code="key-1",
+                      scope_ref="org:org-acme", org_id="org-acme", granted_by="system")
+        rows = service.list_bindings_for_subjects(["key:1"], with_capabilities=True)
+        assert len(rows) == 1
+        assert rows[0]["bundle_id"]
+        assert [c["code"] for c in rows[0]["capabilities"]] == ["repo.code.read"]
+        plain = service.list_bindings_for_subjects(["key:1"])
+        assert "capabilities" not in plain[0]
+    finally:
+        db.reset()
+

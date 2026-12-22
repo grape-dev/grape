@@ -9,6 +9,10 @@
         <a :class="{ ac: tab === 'org' }" @click="setTab('org')">{{ t('org') }}</a>
         <a :class="{ ac: tab === 'personal' }" @click="setTab('personal')">{{ t('personal') }}</a>
       </div>
+      <div v-if="tab === 'org' && !isPersonal && canRole" class="stabs perm-subtabs" role="tablist">
+        <a role="tab" :aria-selected="orgSub === 'roles'" :tabindex="orgSub === 'roles' ? 0 : -1" :class="{ ac: orgSub === 'roles' }" @click="setOrgSub('roles')">{{ t('roles_permissions') }}</a>
+        <a role="tab" :aria-selected="orgSub === 'members'" :tabindex="orgSub === 'members' ? 0 : -1" :class="{ ac: orgSub === 'members' }" @click="setOrgSub('members')">{{ t('member_management') }}</a>
+      </div>
 
       <div v-if="error" class="perm-err">{{ error }}</div>
 
@@ -21,7 +25,7 @@
           </div>
           <p v-else class="tx t2">{{ t('personal_space_no_repos') }}</p>
         </div>
-        <div class="cd" v-if="canRole && !isPersonal">
+        <div class="cd" v-if="canRole && !isPersonal && orgSub === 'roles'">
           <div class="cd-h"><h2>{{ t('roles_permissions') }}</h2></div>
           <p class="tx t2">{{ t('roles_readonly_hint') }}</p>
 
@@ -83,7 +87,7 @@
           </div>
         </div>
 
-        <div class="cd">
+        <div class="cd" v-if="!canRole || isPersonal || orgSub === 'members'">
           <div class="cd-h"><h2>{{ t('member_management') }}</h2></div>
           <p class="tx t2">{{ orgDesc }}</p>
           <div class="cd">
@@ -200,7 +204,11 @@
                 <tr v-for="k in tokens" :key="k.id">
                   <td>{{ k.name || t('unnamed') }}</td>
                   <td>
-                    <span v-for="s in keyScopes[k.id] || []" :key="s" class="perm-chip">{{ scopeLabel(s) }}</span>
+                    <button v-for="s in keyScopes[k.id] || []" :key="s" type="button"
+                      class="perm-chip perm-chip-btn" :class="{ 'is-active': keyDetailId === k.id && keyDetailScope === s }"
+                      :aria-expanded="keyDetailId === k.id && keyDetailScope === s"
+                      :title="t('scope_permissions_tip')"
+                      @click="showKeyScope(k.id, s)">{{ scopeLabel(s) }}</button>
                     <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">{{ t('ungranted') }}</span>
                   </td>
                   <td class="tx t2">{{ k.created_at || '—' }}</td>
@@ -212,9 +220,10 @@
               </tbody>
             </table>
             <div v-if="keyDetailId" class="perm-detail">
-              <div v-for="g in keyDetail" :key="g.scope_ref + g.bundle_code" class="perm-kv">
+              <div v-for="g in keyDetailShown" :key="g.scope_ref + g.bundle_code" class="perm-kv">
                 <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
                 <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
+                <span v-if="!(g.caps || []).length" class="tx t2">{{ t('none') }}</span>
               </div>
             </div>
           </div>
@@ -323,6 +332,17 @@ function isEn() { return G.I18N.getLang && G.I18N.getLang() === 'en' }
 const { categoryLabel, capName, roleLabel, reasonText, roleDomainLabel } = createPermissionLabels(isEn, t)
 
 const tab = ref(props.initialTab === 'personal' ? 'personal' : 'org')
+const ORG_SUBS = ['roles', 'members']
+function orgSubFromUrl() {
+  try {
+    const pm = String(location.pathname || '').match(/\/permissions\/org\/(roles|members)\/?$/)
+    if (pm) return pm[1]
+    const hm = String(location.hash || '').match(/^#permissions\/org\/(roles|members)(?:\/.*)?$/)
+    if (hm) return hm[1]
+  } catch (e) { /* ignore */ }
+  return ''
+}
+const orgSub = ref(orgSubFromUrl() || 'members')
 const orgs = ref([])
 const orgId = ref(localStorage.getItem('current_org_id') || '')
 const members = ref([])
@@ -363,14 +383,36 @@ const { grouped, scopeOf: _fallbackScopeOf, roleName, memberOrgExtras, memberOrg
 const scopeOf = (kind, repo) => (
   (kind === 'repo' && repo && repoScopeMap.value[repo]) || _fallbackScopeOf(kind, repo)
 )
+function _permUrlFor(name, sub) {
+  if (location.pathname.indexOf('/app/permissions/') >= 0) {
+    const suffix = name === 'org' && sub ? '/' + sub : ''
+    const path = location.pathname.replace(/\/permissions\/(org|personal)(?:\/(?:roles|members))?$/, '/permissions/' + name + suffix)
+    return path + location.search
+  }
+  const suffix = name === 'org' ? '/' + (sub || 'members') : ''
+  return location.pathname + location.search + '#permissions/' + name + suffix
+}
+function _writePermUrl() {
+  const name = tab.value
+  const sub = name === 'org' ? orgSub.value : ''
+  const url = _permUrlFor(name, sub)
+  let state = null
+  if (location.pathname.indexOf('/app/permissions/') < 0) {
+    const prev = history.state
+    state = { view: 'permissions', param: name, seq: sub || null, repo: prev && prev.repo ? prev.repo : null }
+  }
+  history.replaceState(state, '', url)
+}
 function setTab(name) {
   tab.value = name
-  if (location.pathname.indexOf('/app/permissions/') >= 0) {
-    const path = location.pathname.replace(/\/permissions\/(org|personal)$/, '/permissions/' + name)
-    history.replaceState(null, '', path + location.search)
-  } else {
-    history.replaceState(null, '', location.pathname + location.search + '#permissions/' + name)
-  }
+  if (name === 'org') orgSub.value = orgSubFromUrl() || orgSub.value || 'members'
+  _writePermUrl()
+}
+function setOrgSub(sub) {
+  if (!ORG_SUBS.includes(sub)) return
+  orgSub.value = sub
+  if (tab.value !== 'org') tab.value = 'org'
+  _writePermUrl()
 }
 function goBack() {
   // 与账号页同一返回语义：当前仓库 → 仓库首页；没有当前仓库才回大厅。
@@ -447,11 +489,16 @@ async function loadOrg() {
   }
 }
 const {
-  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyScopes,
-  fetchKeyBindings, toggleKey, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
+  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
+  fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
   keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
   loadKeySelection, editKey,
 } = useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab })
+const keyDetailShown = computed(() => {
+  const rows = keyDetail.value || []
+  const scope = keyDetailScope.value
+  return scope ? rows.filter((g) => String(g.scope_ref || '') === scope) : rows
+})
 const {
   roleCode, roleDomain, picked, roleDetail, grantRoleCode, previewResult, previewRoleResult,
   grantMember, grantKind, grantRepo, orgVerifyMember, orgVerifyCap, orgVerifyKind,
@@ -475,6 +522,8 @@ onMounted(async () => {
     preselectMember.value = localStorage.getItem('permission_preselect_member') || ''
     const el = document.getElementById('pageTitle')
     if (el) el.textContent = t('title')
+    if (tab.value === 'org') orgSub.value = orgSubFromUrl() || 'members'
+    _writePermUrl()
     const r = await call('GET', '/orgs')
     orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
     const next = orgs.value.some((o) => o.id === orgId.value)
@@ -501,6 +550,11 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--c-accent) 8%, transparent); color: var(--c-accent); font-size: 12px; }
 .perm-chip a { cursor: pointer; color: var(--r); }
+.perm-chip-btn { cursor: pointer; font: inherit; font-size: 12px; line-height: 1.5; border: 1px solid transparent; transition: background .15s, border-color .15s, box-shadow .15s; }
+.perm-chip-btn:hover { background: color-mix(in srgb, var(--c-accent) 16%, transparent); border-color: color-mix(in srgb, var(--c-accent) 40%, transparent); }
+.perm-chip-btn:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+.perm-chip-btn.is-active { background: color-mix(in srgb, var(--c-accent) 22%, transparent); border-color: var(--c-accent); font-weight: 600; }
+.perm-subtabs { margin: 10px 0 2px; }
 .perm-scope { color: var(--t2); font-weight: 400; }
 .perm-warn { background: var(--c-danger-soft); color: var(--c-danger); }
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }

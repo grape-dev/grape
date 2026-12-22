@@ -1178,7 +1178,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _appPathCtx() {
     try {
       // 权限页是 no-repo 视图，路径 /app/permissions/<tab> 不按仓库深链解析
-      if (/^\/(?:en\/)?app\/permissions\/(?:org|personal)\/?$/.test(window.location.pathname || '')) return null;
+      if (/^\/(?:en\/)?app\/permissions\/(?:org|personal)(?:\/(?:roles|members))?\/?$/.test(window.location.pathname || '')) return null;
       const dl = window.GrapeDeepLink;
       return (dl && dl.parseAppPath) ? dl.parseAppPath(window.location.pathname || '') : null;
     } catch (e) { return null; }
@@ -5771,15 +5771,22 @@ function submitBetaApply() {
   }
 
   function showToast(msg, desc, duration, link) {
+    // Permission denials must stay visible long enough to read, in a prominent style.
+    var permissionNotice = /权限不足|无权|无权限|没有权限|permission denied|no permission|not authorized/i.test(String(msg || ''));
     // Issue #199: 先移除已有 Toast，避免连续提示叠加
-    var existing = document.querySelector('[role="status"].app-toast');
+    var existing = document.querySelector('.app-toast');
     if (existing) existing.remove();
     // desc 可以是数字（旧调用兼容：showToast(msg, 3000)）
     if (typeof desc === 'number') { duration = desc; desc = ''; }
-    var ms = typeof duration === 'number' ? duration : 3000;
+    var ms = typeof duration === 'number'
+      ? (permissionNotice ? Math.max(duration, 8000) : duration)
+      : (permissionNotice ? 8000 : 3000);
     var t = document.createElement('div');
-    t.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(10px);background:#101724;color:#fff;padding:10px 20px;border-radius:10px;font-size:13px;z-index:10000;box-shadow:0 8px 32px rgba(0,0,0,.18);white-space:pre-line;max-width:80vw;opacity:0;transition:opacity .25s ease,transform .25s cubic-bezier(.25,.1,.25,1)';
-    t.setAttribute('role', 'status');
+    t.style.cssText = permissionNotice
+      ? 'position:fixed;top:72px;left:50%;transform:translateX(-50%) translateY(-10px);background:#b42318;color:#fff;padding:14px 24px;border-radius:12px;font-size:14px;font-weight:600;line-height:1.6;z-index:10001;box-shadow:0 12px 44px rgba(0,0,0,.32);border:1px solid rgba(255,255,255,.35);white-space:pre-line;max-width:min(760px,86vw);opacity:0;transition:opacity .2s ease,transform .2s cubic-bezier(.25,.1,.25,1)'
+      : 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(10px);background:#101724;color:#fff;padding:10px 20px;border-radius:10px;font-size:13px;z-index:10000;box-shadow:0 8px 32px rgba(0,0,0,.18);white-space:pre-line;max-width:80vw;opacity:0;transition:opacity .25s ease,transform .25s cubic-bezier(.25,.1,.25,1)';
+    t.setAttribute('role', permissionNotice ? 'alert' : 'status');
+    if (permissionNotice) t.setAttribute('aria-live', 'assertive');
     t.classList.add('app-toast');
     // 有描述时显示主文案(粗体) + 描述(小字)
     if (desc) {
@@ -6031,7 +6038,7 @@ function submitBetaApply() {
     try { _watchSidebarFill(); } catch (_) {}
     // 权限页 path 路由：/app/permissions/<tab>，不写 hash
     try {
-      var _pm = (window.location.pathname || '').match(/^\/(?:en\/)?app\/permissions\/(org|personal)\/?$/);
+      var _pm = (window.location.pathname || '').match(/^\/(?:en\/)?app\/permissions\/(org|personal)(?:\/(roles|members))?\/?$/);
       if (_pm) {
         window.__PERM_TAB = _pm[1];
         sessionStorage.removeItem('currentRepo');

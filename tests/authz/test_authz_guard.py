@@ -33,6 +33,7 @@ def test_guard_deny_is_403(monkeypatch):
     assert exc.value.status_code == 403
     assert exc.value.detail["error_code"] == "PERMISSION_DENIED"
     assert exc.value.detail["reason"] == "EXPLICIT_DENY"
+    assert "权限不足" in exc.value.detail["message"]
 
 
 def test_guard_unavailable_is_503(monkeypatch):

@@ -1176,14 +1176,16 @@ def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None 
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 
-def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None) -> list[dict]:
+def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None,
+                              *, with_capabilities: bool = False) -> list[dict]:
     """按一组 subject_ref 查询绑定（SQL IN，避免全量读取后过滤）。"""
     refs = [str(x) for x in subject_refs if str(x)]
     if not refs:
         return []
     placeholders = ",".join("?" for _ in refs)
     sql = (
-        "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
+        "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, b.bundle_id,"
+        " u.code AS bundle_code, u.org_id AS bundle_org,"
         " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until,"
         " b.granted_by"
         " FROM grape_t_auth_binding b"
@@ -1196,7 +1198,44 @@ def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None
     if limit is not None:
         sql += " LIMIT ?"
         params.append(int(limit))
-    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+    items = [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+    return _attach_binding_capabilities(items) if with_capabilities else items
+
+
+def _attach_binding_capabilities(items: list[dict]) -> list[dict]:
+    """Resolve each binding's own bundle (by id) so callers never guess its org."""
+    if not items:
+        return items
+    bundle_ids = sorted({str(it.get("bundle_id") or "") for it in items if it.get("bundle_id")})
+    if not bundle_ids:
+        for it in items:
+            it["capabilities"] = []
+        return items
+    conn = db.conn()
+    ph = ",".join("?" for _ in bundle_ids)
+    bundle_rows = conn.execute(
+        f"SELECT * FROM grape_t_auth_bundle WHERE id IN ({ph})", tuple(bundle_ids)
+    ).fetchall()
+    bundles = {str(r["id"]): dict(r) for r in bundle_rows}
+    cap_rows = conn.execute(
+        "SELECT bundle_id, capability_code FROM grape_t_auth_bundle_capability"
+        f" WHERE bundle_id IN ({ph})", tuple(bundle_ids)
+    ).fetchall()
+    static_caps: dict[str, set[str]] = {}
+    for r in cap_rows:
+        static_caps.setdefault(str(r["bundle_id"]), set()).add(str(r["capability_code"]))
+    cap_map = _capability_catalog()
+    cache: dict[str, list[dict]] = {}
+    for it in items:
+        bid = str(it.get("bundle_id") or "")
+        bundle = bundles.get(bid)
+        if not bundle:
+            it["capabilities"] = []
+            continue
+        if bid not in cache:
+            cache[bid] = _bundle_capability_items(bundle, cap_map, static_caps.get(bid))
+        it["capabilities"] = cache[bid]
+    return items
 
 
 # <undecided: 需要单页规模实测>；limit 为 None 时不附加 LIMIT（不设默认上限）。

@@ -8,29 +8,60 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   const keyOrgRepos = ref({})
   const keyDetailId = ref('')
   const keyDetail = ref([])
+  const keyDetailScope = ref('')
   const keyScopes = ref({})
   let keyBindings = []
   let keyRowSeq = 0
 
+  function bindingCaps(b) {
+    return Array.isArray(b && b.capabilities) ? b.capabilities : []
+  }
   async function fetchKeyBindings() {
     const r = await call('GET', '/authz/key-bindings')
     keyBindings = r.items || []
     return keyBindings
   }
+  async function loadKeyDetail(id, scope) {
+    const all = scope ? keyBindings : await fetchKeyBindings()
+    const active = all.filter((b) => b.subject_ref === `key:${id}` && b.status === 'active')
+    const targets = scope ? active.filter((b) => String(b.scope_ref || '') === String(scope)) : active
+    keyDetail.value = targets.map((b) => ({ ...b, caps: bindingCaps(b) }))
+  }
   async function toggleKey(id) {
     keyEditorOpen.value = false
-    if (keyDetailId.value === id) { keyDetailId.value = ''; return }
-    keyDetailId.value = id
-    const all = await fetchKeyBindings()
-    const active = all.filter((b) => b.subject_ref === `key:${id}` && b.status === 'active')
-    const uniq = [...new Set(active.map((b) => b.bundle_code))]
-    const capMap = {}
-    if (uniq.length) {
-      const d = await call('GET', '/authz/role-capabilities-batch?codes='
-        + encodeURIComponent(uniq.join(',')) + '&org_id=' + encodeURIComponent(orgId.value))
-      Object.assign(capMap, d.items || {})
+    if (keyDetailId.value === id && !keyDetailScope.value) {
+      keyDetailId.value = ''
+      keyDetail.value = []
+      return
     }
-    keyDetail.value = active.map((b) => ({ ...b, caps: capMap[b.bundle_code] || [] }))
+    keyDetailId.value = id
+    keyDetailScope.value = ''
+    try {
+      await loadKeyDetail(id, '')
+    } catch (e) {
+      /* call() already surfaced the error */
+    }
+  }
+  async function showKeyScope(id, scope) {
+    if (!scope) return
+    if (keyDetailId.value === id && keyDetailScope.value === scope) {
+      keyDetailId.value = ''
+      keyDetailScope.value = ''
+      keyDetail.value = []
+      return
+    }
+    keyDetailId.value = id
+    keyDetailScope.value = scope
+    try {
+      if (!keyBindings.length) await fetchKeyBindings()
+      // Reuse freshly loaded bindings when possible; only refetch on a miss/cold cache.
+      if (!keyBindings.some((b) => b.subject_ref === `key:${id}` && b.status === 'active')) {
+        await fetchKeyBindings()
+      }
+      await loadKeyDetail(id, scope)
+    } catch (e) {
+      /* call() already surfaced the error */
+    }
   }
   async function loadKeyScopes(list) {
     const out = {}
@@ -108,44 +139,33 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     if (!keyId.value) return
     const all = await fetchKeyBindings()
     const active = all.filter((b) => b.subject_ref === `key:${keyId.value}` && b.status === 'active')
-    const pairs = [...new Set(active.map((b) => {
-      const scope = String(b.scope_ref || '')
-      const left = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[0] : scope
-      return (left.startsWith('org:') ? left.slice(4) : orgId.value) + '|' + b.bundle_code
-    }))]
-    const capMap = {}
-    const byOrg = {}
-    for (const pair of pairs) {
-      const [org, code] = pair.split('|')
-      if (!byOrg[org]) byOrg[org] = new Set()
-      byOrg[org].add(code)
-    }
-    for (const [org, codes] of Object.entries(byOrg)) {
-      const d = await call('GET', '/authz/role-capabilities-batch?codes='
-        + encodeURIComponent([...codes].join(',')) + '&org_id=' + encodeURIComponent(org))
-      for (const [code, items] of Object.entries(d.items || {})) capMap[org + '|' + code] = items
-    }
-    const rows = []
-    for (const b of active) {
+    const rows = active.map((b) => {
       const scope = String(b.scope_ref || '')
       const repo = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[1] : ''
       const left = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[0] : scope
       const org = left.startsWith('org:') ? left.slice(4) : orgId.value
-      const capabilities = (capMap[org + '|' + b.bundle_code] || []).map((x) => x.code)
-      rows.push({ ...keyNewRow(org, repo ? 'repo' : 'org'), repo, capabilities, bundle_code: b.bundle_code })
-    }
+      const capabilities = bindingCaps(b).map((x) => x.code)
+      return { ...keyNewRow(org, repo ? 'repo' : 'org'), repo, capabilities, bundle_code: b.bundle_code }
+    })
     keyRows.value = rows.length ? rows : [keyNewRow(orgId.value, 'org')]
     await Promise.all(keyRows.value.map((row) => loadKeyOrgRepos(row.org_id)))
   }
-  function editKey(id) {
+  async function editKey(id) {
     keyEditorOpen.value = true
     keyId.value = String(id)
+    keyDetailId.value = ''
+    keyDetailScope.value = ''
+    keyDetail.value = []
     setTab('personal')
-    loadKeySelection()
+    try {
+      await loadKeySelection()
+    } catch (e) {
+      /* call() already surfaced the error */
+    }
   }
   return {
-    keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyScopes,
-    fetchKeyBindings, toggleKey, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
+    keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
+    fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
     keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
     loadKeySelection, editKey,
   }

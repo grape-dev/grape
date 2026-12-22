@@ -68,8 +68,10 @@ def role_capabilities_batch(codes: list[str], org_id: str = "") -> dict:
     return facade.role_capabilities_batch(codes, org_id)
 
 
-def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None) -> list:
-    return facade.list_bindings_for_subjects(subject_refs, limit=limit)
+def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None,
+                              *, with_capabilities: bool = False) -> list:
+    return facade.list_bindings_for_subjects(subject_refs, limit=limit,
+                                            with_capabilities=with_capabilities)
 
 
 def get_effective(*, subject: str, capability: str, scope: str,

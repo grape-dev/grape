@@ -350,7 +350,8 @@ def key_bindings(user: dict = Depends(get_current_user_or_api_key)):
         refs = sorted({f"key:{r[0]}" for r in rows})
         if not refs:
             return {"items": []}
-        items = authz_local.list_bindings_for_subjects(refs, limit=BINDING_LIST_LIMIT)
+        items = authz_local.list_bindings_for_subjects(refs, limit=BINDING_LIST_LIMIT,
+                                                       with_capabilities=True)
         return {"items": items}
 
     return _run(run)
