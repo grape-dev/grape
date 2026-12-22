@@ -1995,18 +1995,20 @@ function loadEngineMeta() {
   }
 
   // 空态占位统一 builder：组织空态（_renderOrgEmptyWorkspace）与仓库维度空态
-  // （nav 的 _noRepoPlaceholder）骨架/内联样式同源，避免两份漂移。
+  // （nav 的 _noRepoPlaceholder）共用同一张占位卡，样式在工作台视图样式表里。
   // I18N.t 未命中返回 key 本身，故不再拼不可达的 `|| '中文兜底'` 链。
   function _repoEmptyPlaceholderHtml(opts) {
     var o = opts || {};
     var title = o.title || I18N.t('organizations.switch_org.no_repos');
     var hint = o.hint || '';
-    return '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:16px;padding:40px">' +
-      '<div style="font-size:48px">📦</div>' +
-      '<div style="font-size:16px;font-weight:600;color:var(--t1)">' + title + '</div>' +
-      (hint ? '<div style="font-size:13px;color:var(--t3);text-align:center;max-width:420px">' + hint + '</div>' : '') +
-      '<button onclick="app.goToRepos()" style="padding:10px 24px;border:none;border-radius:10px;background:var(--a);color:#fff;cursor:pointer;font-size:13px;font-weight:600">' +
+    return '<div class="wb-empty">' +
+      '<div class="wb-empty-card">' +
+      '<div class="wb-empty-ic" aria-hidden="true">📦</div>' +
+      '<div class="wb-empty-t">' + title + '</div>' +
+      (hint ? '<div class="wb-empty-d">' + hint + '</div>' : '') +
+      '<button type="button" class="btn-p wb-empty-btn" onclick="app.goToRepos()">' +
       I18N.t('app.repo.back_to_select') + '</button>' +
+      '</div>' +
       '</div>';
   }
 
