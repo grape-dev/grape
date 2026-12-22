@@ -12,7 +12,7 @@
 |------|--------|--------|
 | `event_pipeline.py` | 十阶段 `**_pipeline_extra_ns` + `_pipeline_snap(locals())` + 每阶段全 None 默认 | `PipelineState`（slotted，248 字段），十阶段签名 `(state)` |
 | `executor.py` | `_ctx` 字典 + `_ro_snap(locals())` + 段函数 `(ctx, **ctx)` + 全 None 默认 | `ExecutionContext`（slotted，104 字段），五段签名 `(ctx)` |
-| `a2a_dispatch.py` / `routes/webhook.py` | `a2a_endpoint(..., 91 个默认依赖)` + `_A2A_DISPATCH_PARAMS` + `globals().get()` | `A2ADispatchDeps`（slotted，91 字段），`a2a_endpoint(request, body, user, deps)` |
+| `a2a_dispatch.py` / `routes/webhook.py` | `a2a_endpoint(..., 93 个默认依赖)` + `_A2A_DISPATCH_PARAMS` + `globals().get()` | `A2ADispatchDeps`（slotted，93 字段），`a2a_endpoint(request, body, user, deps)` |
 
 ## 前后签名对比
 
@@ -23,7 +23,7 @@
 | `_stage_admit[_2/_3]` / `_stage_route` / `_stage_guard` / `_stage_dispatch[_2/_3/_4]` | 同上（41~80 个默认参数 + `**extra`） | `(state: PipelineState)` |
 | `_run_once_impl` | `_ctx = {}; _ctx.update(_ro_snap(locals()))`；`_seg(_ctx, **_ctx)` | `ctx = ExecutionContext(...)`；`_seg(ctx)` |
 | `_run_once_*` | `(_ctx, 全部字段=None, **_ro_extra_ns)` | `(ctx: ExecutionContext)` |
-| `a2a_endpoint`（业务） | `(request, body, user, 91 个依赖=None, **_extra)` | `(request, body, user, deps: A2ADispatchDeps)`（≤15 参数，deps 必填） |
+| `a2a_endpoint`（业务） | `(request, body, user, 93 个依赖=None, **_extra)` | `(request, body, user, deps: A2ADispatchDeps)`（≤15 参数，deps 必填） |
 | `webhook.a2a_endpoint`（路由） | `_deps = {n: globals().get(n) for n in _A2A_DISPATCH_PARAMS}` | `_a2a_dispatch_deps()` 显式构造容器并逐次传入 |
 
 ## 逐字段迁移规则
@@ -39,6 +39,10 @@
 4. **全 None 默认**：全部删除；容器字段未赋值即 `None`，读取不存在的字段直接
    `AttributeError`（容器 `__slots__` 关闭动态字段）；构造时传入未声明的关键字
    由共享 `init_slotted` 校验并抛 `TypeError`。
+5. **dev 批次新增依赖**：`dev` 侧 weekly-mys 批次新增的 `A2A_ISSUE_SYNC_ALREADY_HANDED_OFF`
+   （Issue #7007 生命周期交棒锚）并入 `A2ADispatchDeps.__slots__`，由路由装配显式传入，
+   业务段按容器字段读取。`_duplicate_a2a_original_refs` 同样并入容器，避免 a2a 业务段
+   反向导入路由模块。
 
 ## 必需字段（构造边界校验）
 

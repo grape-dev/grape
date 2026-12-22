@@ -5760,6 +5760,7 @@ def _a2a_dispatch_deps():
         _compute_skipped_nodes=_compute_skipped_nodes,
         _copy_redispatch_markers=_copy_redispatch_markers,
         _cross_pipeline_handoff=_cross_pipeline_handoff,
+        _duplicate_a2a_original_refs=_duplicate_a2a_original_refs,
         _duplicate_a2a_skip_response=_duplicate_a2a_skip_response,
         _enqueue_a2a_queued=_enqueue_a2a_queued,
         _force_round_idempotency_key=_force_round_idempotency_key,

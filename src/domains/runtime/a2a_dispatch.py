@@ -73,6 +73,7 @@ class A2ADispatchDeps:
         "_compute_skipped_nodes",
         "_copy_redispatch_markers",
         "_cross_pipeline_handoff",
+        "_duplicate_a2a_original_refs",
         "_duplicate_a2a_skip_response",
         "_enqueue_a2a_queued",
         "_force_round_idempotency_key",
@@ -235,6 +236,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
     _compute_skipped_nodes = deps._compute_skipped_nodes
     _copy_redispatch_markers = deps._copy_redispatch_markers
     _cross_pipeline_handoff = deps._cross_pipeline_handoff
+    _duplicate_a2a_original_refs = deps._duplicate_a2a_original_refs
     _duplicate_a2a_skip_response = deps._duplicate_a2a_skip_response
     _enqueue_a2a_queued = deps._enqueue_a2a_queued
     _force_round_idempotency_key = deps._force_round_idempotency_key
@@ -2278,8 +2280,6 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 _anchor_kind, _anchor_info = _claim_anchor(
                     repo_key, issue_number, agent_name, _issue_sync_anchor)
                 if _anchor_kind == "duplicate":
-                    from src.domains.runtime.routes.webhook import (
-                        _duplicate_a2a_original_refs)
                     _aseq = int((_anchor_info or {}).get("seq") or 0)
                     _record_anchor_skip(repo_key, issue_number, agent_name,
                                         _issue_sync_anchor, _anchor_info)
