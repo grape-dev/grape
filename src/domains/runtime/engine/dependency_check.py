@@ -24,6 +24,12 @@ class DependencyError(Exception):
 # qa 等只读校验型会话允许只读降级（#2245），因此不在强制集合内。
 _WORKSPACE_GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
 _WORKSPACE_DELIVERY_AGENTS = ("coding", "sre")
+#: 全部命令经 `grape` CLI 执行的技能角色（域技能 SKILL.md 均声明 tools: grape）。
+# 直接取职责命令卡的同一份角色定义：额外角色（如 chat）自动纳入 CLI fail-closed，
+# 不另起字面量，避免集合漂移。
+from src.domains.runtime.engine.skill_materialize import (  # noqa: E402
+    CLI_REFERENCE_ROLES as _CLI_AGENTS,
+)
 
 _GIT_READONLY_DEGRADE_HINT = (
     "workspace git metadata is read-only and could not be relocated to a session-writable "
@@ -93,6 +99,40 @@ def _prompt_diagnostics(task: dict) -> tuple[str, str]:
     return _source, _miss
 
 
+_CLI_MISSING_HINT = (
+    "runtime CLI dependency missing: the skill's commands are all `grape ...` calls, so a "
+    "worker without the CLI cannot execute the task at all. Degradation: install/reinstall "
+    "the worker CLI (`install-worker.sh`), or put `grape` on PATH (or GRAPE_CLI_BIN) of the "
+    "worker process and re-claim the task (Issue #7052).")
+
+
+def probe_cli_dependency() -> dict:
+    """运行域 CLI 依赖核对（Issue #7052 §4）：存在性 + 版本。
+
+    `grape` CLI 是 vod/issue/coding/qa/sre 全部技能的运行时依赖，技能包各自只声明
+    `tools: [grape]`，不声明路径。缺失时任务里每条命令都会失败且原因分散，所以在
+    任务启动入口集中核对一次：缺二进制 = 环境缺陷（fail-closed），版本低于拦截线 =
+    可用但会踩已知兼容洞（告警，不阻断）。
+    """
+    from src.domains.runtime.engine import cli_version_guard as _cv
+    from src.kernel.cli_version import resolve_cli_binary
+    raw = (os.environ.get("GRAPE_CLI_BIN") or "").strip() or "grape"
+    exe = resolve_cli_binary(raw) or ""
+    if not exe:
+        return {"status": "missing", "binary": raw, "version": "",
+                "floor": _cv.format_version(_cv.intercept_floor())}
+    # probe_cli_version 自身吞掉异常并返回 ""；不可解析版本由 check() 判 unknown，
+    # 不折叠成 ok（Issue #7052）。
+    version = _cv.probe_cli_version(exe) or ""
+    _chk = _cv.check(version=version)
+    _status = _chk.get("status") or "unknown"
+    if _status not in ("ok", "stale", "unknown"):
+        _status = "unknown"
+    return {"status": _status, "binary": exe, "version": version,
+            "floor": _cv.format_version(_cv.intercept_floor()),
+            "detail": _chk.get("detail") or ""}
+
+
 def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     missing: list[str] = []
     tid = task.get("id", "")
@@ -127,7 +167,7 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     # 检查项（检查器自身故障不阻断任务，空值由 claim 现取自然暴露）；
     # user level → warning 不拦截（路径 B 任务本就靠 claim 现取注入）。
     # 误报面收敛到"repo 在册但完全无 bot 配置"单一形态。
-    _GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
+    _GIT_AGENTS = _WORKSPACE_GIT_AGENTS
     if agent_type in _GIT_AGENTS:
         _rk = task.get("repo_key") or ""
         if not _rk:
@@ -189,6 +229,26 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
         except Exception as _wce:
             # 检查器自身故障不阻断任务（与第 4 项 token 探测同口径）
             log.warning(f"workdir issue consistency check failed (skipped, task={tid}): {_wce}")
+
+    if agent_type in _CLI_AGENTS:
+        _cli = probe_cli_dependency()
+        if _cli.get("status") == "missing":
+            missing.append(
+                f"runtime CLI 'grape' not found for {agent_type} (task={tid}, "
+                f"binary='{_cli.get('binary') or 'PATH'}'): every command in the bound "
+                f"skill runs through it")
+            missing.append(_CLI_MISSING_HINT)
+        elif _cli.get("status") == "stale":
+            log.warning(
+                f"runtime CLI 'grape' {_cli.get('version') or 'unknown'} below intercept "
+                f"floor {_cli.get('floor') or '?'} (task={tid}, agent={agent_type}): "
+                f"{_cli.get('detail') or ''}")
+        elif _cli.get("status") == "unknown":
+            # 二进制在、--version 探活失败/不可解析：不阻断，但必须留痕，否则版本核对静默失效。
+            log.warning(
+                f"runtime CLI 'grape' present but version unverifiable "
+                f"(task={tid}, agent={agent_type}, binary='{_cli.get('binary') or '?'}'): "
+                f"{_cli.get('detail') or 'no --version output'}")
 
     if missing:
         log.error(f"Dependency check FAILED for task={tid} agent={agent_type}: {'; '.join(missing)}")

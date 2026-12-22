@@ -24,6 +24,18 @@ from src.domains.runtime.engine.a2a_sha_authority import (
 )
 
 
+def _apply_skill_dispatch_payload(evt: dict, res: dict) -> None:
+    """把技能派发解析结果落进事件 payload（Issue #3789 降级来源可观测）。
+
+    多条派发路径共用同一对键，新增键只改这一处；evt 无 payload 时静默跳过。
+    """
+    if not isinstance(evt.get("payload"), dict):
+        return
+    payload = evt["payload"]
+    payload["skill_source"] = (res or {}).get("skill_source") or ""
+    payload["skill_degrade_reason"] = (res or {}).get("degrade_reason") or ""
+
+
 class _OwnedCursor:
     """自带连接的游标：close 时把连接一并关掉（每次取独立连接的收尾）。"""
 
@@ -7360,9 +7372,7 @@ def _stage_dispatch(state):
                     state.skill_name = state._res["skill_name"]
                 if state._res.get("skill_path"):
                     state.skill_path = state._res["skill_path"]
-                if isinstance(state.evt.get("payload"), dict):
-                    # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
-                    state.evt["payload"]["skill_source"] = state._res.get("skill_source") or ""
+                _apply_skill_dispatch_payload(state.evt, state._res)
             except Exception as _se979:
                 log.warning(f"Pipeline (PR-sub): skill dispatch resolve failed: {_se979}")
             # 历史脏数据/手工 API：节点同时有 skill 与 soul → skill 为主、soul 追加。
@@ -7415,9 +7425,7 @@ def _stage_dispatch(state):
                                           user_id=state._issue_scene_uid,
                                           scene_id=state._issue_scene, node_tag=state.agent_type,
                                           agent_type=state.agent_type, allow_user=False)
-            if isinstance(state.evt.get("payload"), dict):
-                # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
-                state.evt["payload"]["skill_source"] = state._res.get("skill_source") or ""
+            _apply_skill_dispatch_payload(state.evt, state._res)
             # 名字、id 与路径都从同一份解析结果取值；解析不到时结果回落到
             # 节点技能名，任务仍按该名字物化，不再保留会话表的旧技能。
             state.skill_name = state._res.get("skill_name") or state.skill_name
@@ -7467,8 +7475,7 @@ def _stage_dispatch(state):
                     state.skill_name = state._res["skill_name"]
                 state.skill_id = int(state._res.get("skill_id") or 0)
                 state.skill_path = state._res.get("skill_path") or state._pipe_skill
-                if isinstance(state.evt.get("payload"), dict):
-                    state.evt["payload"]["skill_source"] = state._res.get("skill_source") or ""
+                _apply_skill_dispatch_payload(state.evt, state._res)
                 log.info(f"Pipeline (plugin): skill for {state.agent_type}={state._pipe_skill} sid={state.skill_id} (scene={state._issue_scene})")
         if not state.skill_name and not state._is_scene_recommend:
             # 推荐模式不需要 skill（用 build_scene_recommender_prompt 内置 prompt），

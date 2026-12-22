@@ -1334,6 +1334,15 @@ jobs:
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
 
+      - name: "Skill package materialize / dispatch robustness regression (issue #7052)"
+        # 这些断言面（缺引用 references fail-closed 不留残留、__init__.py 不被当元数据
+        # 剔除、__obs_key__ 不落盘、实例级清理不误删并行临时目录、云沙箱物化同口径、
+        # GRAPE_CLI_BIN 名字/路径两形态解析、版本门告警与 chat 角色同门禁）在既有已注册
+        # 套件里没有等价覆盖，故单独注册本套件。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_7052_skill_package_robustness.py \
+                            tests/mgmt/test_skill_materialize.py
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
