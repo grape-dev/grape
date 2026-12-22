@@ -63,6 +63,35 @@ def _check_stage_signatures(path: Path, tree: ast.Module, prefix: str) -> list[s
     return errors
 
 
+def _allow_kwarg(rel: str) -> set[str]:
+    # 容器构造函数用 ``**fields`` 收集声明字段（内部已校验未知键）；
+    # 这两个是 dict 透传包装，不承载跨阶段状态。
+    return {
+        "src/domains/runtime/a2a_dispatch.py": {"__init__"},
+        "src/domains/runtime/agents/executor.py": {"__init__"},
+        "src/domains/runtime/pipeline/event_pipeline.py": {"__init__", "cursor", "_task_insert_row"},
+    }.get(rel, set())
+
+
+def _check_module_state_bag(path: Path, tree: ast.Module, rel: str) -> list[str]:
+    """整模块扫描：禁止任何函数以 ``**kwargs`` 兜底、禁止任何 ``locals()`` 快照。"""
+    errors: list[str] = []
+    allow = _allow_kwarg(rel)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.args.kwarg is not None and node.name not in allow:
+                errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: "
+                              f"{node.name} 仍以 **{node.args.kwarg.arg} 兜底")
+            if node.args.kwarg is not None and node.name == "__init__" \
+                    and node.args.kwarg.arg not in ("fields",):
+                errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: "
+                              f"{node.name} 的容器构造必须校验 **fields，而非 **{node.args.kwarg.arg}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "locals":
+            errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: 禁止 locals() 状态快照")
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     for rel, needles in FORBIDDEN:
@@ -70,6 +99,7 @@ def main() -> int:
         errors += _check_source(path, needles)
         if path.exists():
             tree = ast.parse(path.read_text(encoding="utf-8"))
+            errors += _check_module_state_bag(path, tree, rel)
             if rel.endswith("event_pipeline.py"):
                 errors += _check_stage_signatures(path, tree, "_stage_")
             elif rel.endswith("executor.py"):

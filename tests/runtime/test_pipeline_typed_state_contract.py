@@ -1,11 +1,13 @@
 """Issue #7688：运行域三处状态袋的显式契约门禁。
 
 event_pipeline 十阶段、executor 五段、a2a 业务端点均以 slotted 状态/依赖容器
-传递数据；未声明字段访问必须直接报错，``locals()`` 快照与 ``**extra`` 兜底消失。
+传递数据；未声明字段访问必须直接报错，拼错的构造关键字不得被静默丢弃，
+``locals()`` 快照与 ``**extra`` 兜底消失。
 """
 from __future__ import annotations
 
 import inspect
+import typing
 
 import pytest
 
@@ -17,7 +19,8 @@ def test_pipeline_state_rejects_undeclared_field():
     assert state.evt == {"type": "issue_opened"}
     with pytest.raises(AttributeError):
         state.not_a_declared_field = 1
-    assert len(PipelineState.__slots__) == len(PipelineState.__annotations__) > 0
+    with pytest.raises(TypeError):
+        PipelineState(evt={}, e_vt={})
 
 
 def test_pipeline_stages_accept_single_state_and_no_snapshot():
@@ -39,7 +42,8 @@ def test_execution_context_rejects_undeclared_field():
     assert ctx.backend == "codearts" and ctx.cwd == "/tmp"
     with pytest.raises(AttributeError):
         ctx.not_a_declared_field = 1
-    assert len(ExecutionContext.__slots__) == len(ExecutionContext.__annotations__) > 0
+    with pytest.raises(TypeError):
+        ExecutionContext(bwckend="codearts")
 
 
 def test_executor_segments_accept_single_context():
@@ -53,14 +57,28 @@ def test_executor_segments_accept_single_context():
     assert "_ro_snap" not in src and "_ro_extra_ns" not in src
 
 
-def test_a2a_deps_container_and_signature():
+def test_a2a_deps_rejects_unknown_field_and_is_reflectable():
     from src.domains.runtime import a2a_dispatch as ad
 
     marker = object()
     deps = ad.A2ADispatchDeps(_a2a_http_error=marker)
     assert deps._a2a_http_error is marker
-    assert deps.run_a2a_dispatch is None
     with pytest.raises(AttributeError):
         deps.not_a_declared_field = 1
+    with pytest.raises(TypeError):
+        ad.A2ADispatchDeps(_a2a_http_eror=marker)
     params = list(inspect.signature(ad.a2a_endpoint).parameters)
     assert params == ["request", "body", "user", "deps"]
+
+
+@pytest.mark.parametrize("module,cls", [
+    ("src.domains.runtime.a2a_dispatch", "A2ADispatchDeps"),
+    ("src.domains.runtime.agents.executor", "ExecutionContext"),
+    ("src.domains.runtime.pipeline.event_pipeline", "PipelineState"),
+])
+def test_container_annotations_are_reflectable(module, cls):
+    import importlib
+
+    target = getattr(importlib.import_module(module), cls)
+    hints = typing.get_type_hints(target)
+    assert set(hints) == set(target.__slots__)
