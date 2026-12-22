@@ -496,11 +496,25 @@ def _run_claim(monkeypatch, row, holder="", update_rowcount=0):
 
     cur = _ClaimCursor(row, update_rowcount)
     state = {"depth": 0, "entered": 0}
+    task_row = {
+        "id": "t_1", "status": row[0], "runtime_id": row[1],
+        "pool_agent_type": row[2], "pool_engine_ids": row[3],
+        "pool_engine_uids": "", "pool_selector": "",
+        "issue_session_id": "", "agent_session_id": holder,
+    }
+    snapshot = {"engine_uid": "", "tags": set(), "disk": None,
+                "active_issue": set(), "active_agent": {holder} if holder else set()}
     monkeypatch.setattr(lock_mod, "lock_owner",
                         lambda name: contextlib.nullcontext())
     monkeypatch.setattr(backend_health, "claim_allowed", lambda *a, **k: True)
     monkeypatch.setattr(svc, "_recover_stale_dispatched", lambda: None)
     monkeypatch.setattr(svc, "_claim_runtime_candidates", lambda *a, **k: ["t_1"])
+    monkeypatch.setattr(svc, "_claim_prepare_candidates",
+                        lambda *a, **k: (["t_1"], {"t_1": task_row}, snapshot))
+    monkeypatch.setattr(svc, "_claim_review_rows",
+                        lambda *a, **k: {"t_1": task_row})
+    monkeypatch.setattr(svc, "_claim_busy_sessions",
+                        lambda *a, **k: (set(), snapshot["active_agent"]))
     monkeypatch.setattr(svc, "_env_visibility_allows", lambda *a, **k: True)
     monkeypatch.setattr(svc, "_runtime_broadcast_enabled", lambda *a, **k: True)
     monkeypatch.setattr(svc, "_claim_capacity_gate", lambda *a, **k: False)
@@ -633,3 +647,45 @@ def test_lock_heavy_gate_script_passes():
         [sys.executable, os.path.join(ROOT, "scripts", "check_lock_heavy_ops.py")],
         cwd=ROOT, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_gate_detects_reset_as_rebase_class_verb():
+    """`reset --hard` 与 rebase 同属锁内工作区重写，必须被重活动词拦截（#7677）。"""
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with _repo_lock(x):\n'
+        '        _run_git(["-C", d, "reset", "--hard", ref])\n')
+    body = tree.body[0].body[0].body
+    assert "_run_git:reset" in gate._heavy_labels(body)
+
+
+def test_gate_detects_per_candidate_select_in_lock_loop():
+    """锁内 for 循环里逐候选 `WHERE id=?` 重读应判 per_candidate_sql（#7677）。"""
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with db_lock:\n'
+        '        for tid in cand:\n'
+        '            c.execute("SELECT status, runtime_id FROM agent_tasks WHERE id=?", (tid,))\n')
+    body = tree.body[0].body[0].body
+    assert gate._per_candidate_sql_labels(body) == ["per_candidate_sql"]
+
+
+def test_gate_allows_event_seq_tail_and_update():
+    """认领成功后的固定 `SELECT event_seq` 回读与原子 UPDATE 不算逐候选放大。"""
+    gate = _load_gate_module()
+    tree = ast.parse(
+        'def f():\n'
+        '    with db_lock:\n'
+        '        for tid in cand:\n'
+        '            c.execute("UPDATE agent_tasks SET status=? WHERE id=? AND status=?", (a, tid, b))\n'
+        '            c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (tid,))\n')
+    body = tree.body[0].body[0].body
+    assert gate._per_candidate_sql_labels(body) == []
+
+
+def test_claim_lock_block_has_no_per_candidate_select():
+    """#7677：claim 锁块内不得再出现逐候选 SELECT；复核只按候选集合批量取。"""
+    gate = _load_gate_module()
+    assert gate._per_candidate_sql_labels(_claim_lock_body().body) == []
