@@ -44,22 +44,44 @@ def _check_source(path: Path, needles: list[str]) -> list[str]:
     return errors
 
 
-def _check_stage_signatures(path: Path, tree: ast.Module, prefix: str) -> list[str]:
-    """段函数只接收显式 state/ctx，禁止 **kwargs 吸收与 locals() 快照。"""
+STAGE_SIGNATURES = {
+    "src/domains/runtime/pipeline/event_pipeline.py": ("state", (
+        "_stage_normalize", "_stage_admit", "_stage_admit_2",
+        "_stage_admit_3", "_stage_route", "_stage_guard", "_stage_dispatch",
+        "_stage_dispatch_2", "_stage_dispatch_3", "_stage_dispatch_4",
+    )),
+    "src/domains/runtime/agents/executor.py": ("ctx", (
+        "_run_once_env", "_run_once_start", "_run_once_stream",
+        "_run_once_stream_2", "_run_once_terminal",
+    )),
+}
+
+
+def _check_stage_signatures(path: Path, tree: ast.Module,
+                            expected_arg: str, names: tuple[str, ...]) -> list[str]:
+    """段函数只接收单个显式 state/ctx，且不得带默认值或多余可选参数。"""
     errors: list[str] = []
+    rel = path.relative_to(ROOT)
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if not node.name.startswith(prefix):
+        if node.name not in names:
             continue
-        if node.args.kwarg is not None:
-            errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: "
-                          f"{node.name} 仍有 **{node.args.kwarg.arg}")
+        args = node.args
+        positional = args.posonlyargs + args.args
+        if args.vararg is not None:
+            errors.append(f"{rel}:{node.lineno}: {node.name} 不得接受 *{args.vararg.arg}")
+        if args.kwonlyargs:
+            extra = ", ".join(a.arg for a in args.kwonlyargs)
+            errors.append(f"{rel}:{node.lineno}: {node.name} 不得接受额外可选参数 ({extra})")
+        if [p.arg for p in positional] != [expected_arg]:
+            errors.append(f"{rel}:{node.lineno}: {node.name} 必须以单个 {expected_arg} 入参")
+        elif args.defaults:
+            errors.append(f"{rel}:{node.lineno}: {node.name} 的 {expected_arg} 不应带默认值")
         for sub in ast.walk(node):
             if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
                     and sub.func.id == "locals"):
-                errors.append(f"{path.relative_to(ROOT)}:{sub.lineno}: "
-                              f"{node.name} 仍使用 locals()")
+                errors.append(f"{rel}:{sub.lineno}: {node.name} 仍使用 locals()")
     return errors
 
 
@@ -100,11 +122,10 @@ def main() -> int:
         if path.exists():
             tree = ast.parse(path.read_text(encoding="utf-8"))
             errors += _check_module_state_bag(path, tree, rel)
-            if rel.endswith("event_pipeline.py"):
-                errors += _check_stage_signatures(path, tree, "_stage_")
-            elif rel.endswith("executor.py"):
-                errors += _check_stage_signatures(path, tree, "_run_once_")
-            elif rel.endswith("a2a_dispatch.py"):
+            expected_arg, names = STAGE_SIGNATURES.get(rel, ("", ()))
+            if names:
+                errors += _check_stage_signatures(path, tree, expected_arg, names)
+            if rel.endswith("a2a_dispatch.py"):
                 for node in ast.walk(tree):
                     if isinstance(node, ast.AsyncFunctionDef) and node.name == "a2a_endpoint":
                         n = len(node.args.posonlyargs) + len(node.args.args) + len(node.args.kwonlyargs)

@@ -5606,6 +5606,34 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
 _PIPELINE_STOP = object()
 _PIPELINE_GO = object()
 
+_PIPELINE_STATE_ANNOTATIONS = dict(
+    account=str,
+    actor=str,
+    agent_type=str,
+    branch=str,
+    defer_rate_limited=bool,
+    event_header=str,
+    event_type=str,
+    evt=dict,
+    headers=dict,
+    issue_id=str,
+    payload=dict,
+    raw_body=bytes,
+    replay=bool,
+    repo_key=str,
+    repo_key_override=str,
+    repo_name=str,
+    result=dict,
+    runtime_id=str,
+    self_loop_clear_bypass=dict,
+    seq=int,
+    skill_name=str,
+    skill_path=str,
+    source=str,
+    summary=str,
+    title=str,
+)
+
 
 class PipelineState:
     """event_pipeline 十阶段之间传递的显式状态（替代 locals() 快照与 **extra）。
@@ -5863,10 +5891,12 @@ class PipelineState:
         "summary",
         "title",
     )
-    __annotations__ = build_annotations(__slots__, {"account": str, "actor": str, "agent_type": str, "branch": str, "defer_rate_limited": bool, "event_header": str, "event_type": str, "evt": dict, "headers": dict, "issue_id": str, "payload": dict, "raw_body": bytes, "replay": bool, "repo_key": str, "repo_key_override": str, "repo_name": str, "result": dict, "runtime_id": str, "self_loop_clear_bypass": dict, "seq": int, "skill_name": str, "skill_path": str, "source": str, "summary": str, "title": str})
+    __annotations__ = build_annotations(__slots__, _PIPELINE_STATE_ANNOTATIONS)
+    # run_pipeline 的两个无默认入参：缺一即无法归一化，构造边界即报错。
+    __required__ = frozenset({"raw_body", "headers"})
 
     def __init__(self, **fields):
-        init_slotted(self, fields)
+        init_slotted(self, fields, type(self).__required__)
 
 
 

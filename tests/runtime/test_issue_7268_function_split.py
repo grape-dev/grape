@@ -79,10 +79,13 @@ def test_a2a_short_circuits_on_missing_agent():
     def _bad_request(status, **kwargs):
         raise RuntimeError(kwargs.get("reason_code"))
 
-    deps = a2a_dispatch.A2ADispatchDeps(
+    deps_values = {name: (lambda *a, **kw: None)
+                   for name in a2a_dispatch.A2ADispatchDeps.__slots__}
+    deps_values.update(
         _a2a_compensation_intent=lambda payload, seq: (int(seq), ""),
         _a2a_http_error=_bad_request,
     )
+    deps = a2a_dispatch.A2ADispatchDeps(**deps_values)
     with pytest.raises(RuntimeError, match="missing_agent"):
         import asyncio
         asyncio.run(a2a_dispatch.a2a_endpoint(None, body, None, deps))
@@ -132,7 +135,8 @@ def test_stage_guard_normal_and_short_circuit(monkeypatch):
     import src.api.session_store as session_store
 
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo, agent: True)
-    state = ep.PipelineState(repo_key="gitcode:owner/i7268", agent_type="coding",
+    state = ep.PipelineState(raw_body=b"{}", headers={},
+                             repo_key="gitcode:owner/i7268", agent_type="coding",
                              event_type="issue_opened", result={"ok": True})
     tag, state = ep._stage_guard(state)
     assert tag is ep._PIPELINE_GO and isinstance(state, ep.PipelineState)
@@ -140,7 +144,8 @@ def test_stage_guard_normal_and_short_circuit(monkeypatch):
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo, agent: False)
     monkeypatch.setattr("src.api.event_store.append_skipped_event",
                         lambda *a, **kw: None)
-    state = ep.PipelineState(repo_key="gitcode:owner/i7268", agent_type="coding",
+    state = ep.PipelineState(raw_body=b"{}", headers={},
+                             repo_key="gitcode:owner/i7268", agent_type="coding",
                              event_type="issue_opened", result={"ok": False})
     tag, state = ep._stage_guard(state)
     assert tag is ep._PIPELINE_STOP and state.result == {"ok": False}

@@ -19,11 +19,14 @@ def build_annotations(slots, overrides=None):
     return {name: overrides.get(name, Any) for name in slots}
 
 
-def init_slotted(instance, fields):
-    """Fill declared slots from ``fields``; reject undeclared keys at the boundary.
+def init_slotted(instance, fields, required=()):
+    """Fill declared slots from ``fields``; reject illegal keys at the boundary.
 
-    Unset declared fields stay ``None`` (progressive state), but a misspelled
-    keyword is not silently dropped: it raises ``TypeError``.
+    A misspelled keyword is not silently dropped: an undeclared key raises
+    ``TypeError``. Fields the container cannot operate without are named in
+    ``required``; omitting any of them also raises ``TypeError`` at construction
+    instead of surfacing as ``None`` at a later use point. Declared fields
+    outside ``required`` stay ``None`` when unset (progressive stage state).
     """
     slots = type(instance).__slots__
     unknown = sorted(set(fields) - set(slots))
@@ -31,5 +34,10 @@ def init_slotted(instance, fields):
         raise TypeError(
             f"{type(instance).__name__} got unexpected keyword argument(s): "
             + ", ".join(unknown))
+    missing = sorted(name for name in required if name not in fields)
+    if missing:
+        raise TypeError(
+            f"{type(instance).__name__} missing required field(s): "
+            + ", ".join(missing))
     for name in slots:
         setattr(instance, name, fields.get(name))

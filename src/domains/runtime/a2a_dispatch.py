@@ -103,9 +103,11 @@ class A2ADispatchDeps:
         "run_a2a_dispatch",
     )
     __annotations__ = build_annotations(__slots__)
+    # 依赖容器（非渐进式状态）：路由装配必须显式传入全部依赖，漏传在构造边界报错。
+    __required__ = frozenset(__slots__)
 
     def __init__(self, **fields):
-        init_slotted(self, fields)
+        init_slotted(self, fields, type(self).__required__)
 
 
 def _a2a_session_route(_runtime_db, repo_key, agent_name, runtime_id, _skill_origin,

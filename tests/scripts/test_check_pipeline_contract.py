@@ -21,6 +21,12 @@ def _errors(source, rel=_REL):
     return gate._check_module_state_bag(_ROOT / rel, tree, rel)
 
 
+def _stage_errors(source, rel=_EP_REL):
+    tree = ast.parse(source)
+    expected_arg, names = gate.STAGE_SIGNATURES[rel]
+    return gate._check_stage_signatures(_ROOT / rel, tree, expected_arg, names)
+
+
 def test_any_extra_kwarg_is_rejected():
     assert _errors("def f(**extra):\n    pass\n")
 
@@ -37,4 +43,27 @@ def test_container_init_and_forwarders_are_allowed():
         "def cursor(self, *a, **kw):\n"
         "    pass\n",
         _EP_REL,
+    )
+
+
+def test_stage_single_state_signature_passes():
+    assert not _stage_errors("def _stage_admit(state):\n    pass\n")
+
+
+def test_stage_with_extra_optional_param_is_rejected():
+    assert _stage_errors("def _stage_admit(state, retry=False):\n    pass\n")
+
+
+def test_stage_with_default_state_is_rejected():
+    assert _stage_errors("def _stage_admit(state=None):\n    pass\n")
+
+
+def test_stage_with_wrong_arg_name_is_rejected():
+    assert _stage_errors("def _stage_admit(ctx):\n    pass\n")
+
+
+def test_executor_segment_with_extra_param_is_rejected():
+    assert _stage_errors(
+        "def _run_once_env(ctx, extra=None):\n    pass\n",
+        rel="src/domains/runtime/agents/executor.py",
     )

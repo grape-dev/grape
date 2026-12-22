@@ -4,8 +4,9 @@
 
 把 runtime 三处无类型状态袋替换为显式 typed state / context 容器，默认参数与
 `**extra` 兜底全部删除，错误在边界直接报错，不再被静默吞掉：
-构造传入未声明关键字 → `TypeError`（拼错的键不会被丢弃），读取未声明属性 →
-`AttributeError`；尚未产出的已声明字段保持 `None`（渐进式状态，非构造入参）。
+构造传入未声明关键字 → `TypeError`（拼错的键不会被丢弃），缺少必需构造字段 →
+`TypeError`（必需集见下），读取未声明属性 → `AttributeError`；必需集之外的已声明
+字段尚未产出时保持 `None`（渐进式阶段状态，非构造入参）。
 
 | 模块 | 旧通道 | 新契约 |
 |------|--------|--------|
@@ -39,15 +40,30 @@
    `AttributeError`（容器 `__slots__` 关闭动态字段）；构造时传入未声明的关键字
    由共享 `init_slotted` 校验并抛 `TypeError`。
 
+## 必需字段（构造边界校验）
+
+| 容器 | `__required__` | 依据 |
+|------|----------------|------|
+| `PipelineState` | `raw_body`、`headers` | `run_pipeline` 的无默认入参；缺一无法归一化 |
+| `ExecutionContext` | `invocation_prompt`、`use_session_id` | `_run_once_impl` 的无默认入参；缺一无法启动一次执行 |
+| `A2ADispatchDeps` | 全部 `__slots__` | 依赖容器非渐进式状态，路由装配必须显式传入每个依赖 |
+
+`init_slotted(instance, fields, required)` 在构造时同时拒绝未声明键与缺失的必需
+字段（均抛 `TypeError`）；必需集之外的字段未赋值即 `None`。
+
 ## 门禁与测试
 
 - `scripts/check_pipeline_contract.py`（纳入 `make lint`）：对三模块**整文件**扫描，
   禁止 `_pipeline_snap(` / `_pipeline_extra_ns` / `_ro_snap(` / `_ro_extra_ns` /
   `_ctx.update(` / `_A2A_DISPATCH_PARAMS` / `**extra`，禁止任意函数以 `**kwargs`
   兜底（容器 `__init__` 与 dict 透传包装 `cursor` / `_task_insert_row` 白名单）与
-  任意 `locals()`；要求段函数无 `**kwargs`、无 `locals()`，`a2a_endpoint` 参数 ≤15。
+  任意 `locals()`；要求十阶段/五段的**每个**段函数只接收单个无名默认值的
+  `state`/`ctx`（多余可选参数、默认值、错误参数名均失败），`a2a_endpoint` 参数 ≤15。
 - `tests/runtime/test_pipeline_typed_state_contract.py`：容器构造拼错键抛 `TypeError`、
-  未声明属性显式失败、`typing.get_type_hints` 可反射、段函数单 state/ctx 入参、旧通道消失。
+  缺必需字段抛 `TypeError`、未声明属性显式失败、`typing.get_type_hints` 可反射、
+  全部段函数单 state/ctx 且无默认值、旧通道消失。
+- `tests/scripts/test_check_pipeline_contract.py`：门禁正反用例（多余可选参数/默认值/
+  错误参数名均被拦截）。
 - `tests/runtime/test_issue_7268_function_split.py`：迁移到 typed state 契约（阶段顺序、
   短路、行数守卫、注入表删除）。
 

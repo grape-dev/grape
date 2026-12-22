@@ -2554,6 +2554,31 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
 
 
+_EXEC_CONTEXT_ANNOTATIONS = dict(
+    _cmd=list,
+    _halt=bool,
+    _popen_kwargs=dict,
+    _serve_env=dict,
+    _serve_port=int,
+    _text_sep=str,
+    _tokens=dict,
+    agent_cmd=list,
+    args=list,
+    collected_text=list,
+    cwd=str,
+    diagnostics=list,
+    env=dict,
+    error_events=list,
+    error_frames=list,
+    invocation_prompt=str,
+    label=str,
+    new_session_id=str,
+    prompt=str,
+    step_count=int,
+    use_session_id=str,
+)
+
+
 class ExecutionContext:
     """executor 五段之间传递的显式执行上下文（替代 ``_ctx`` 字典与 locals() 快照）。
 
@@ -2665,10 +2690,12 @@ class ExecutionContext:
         "timeout_error_text",
         "use_session_id",
     )
-    __annotations__ = build_annotations(__slots__, {"_cmd": list, "_halt": bool, "_popen_kwargs": dict, "_serve_env": dict, "_serve_port": int, "_text_sep": str, "_tokens": dict, "agent_cmd": list, "args": list, "collected_text": list, "cwd": str, "diagnostics": list, "env": dict, "error_events": list, "error_frames": list, "invocation_prompt": str, "label": str, "new_session_id": str, "prompt": str, "step_count": int, "use_session_id": str})
+    __annotations__ = build_annotations(__slots__, _EXEC_CONTEXT_ANNOTATIONS)
+    # _run_once_impl 的两个无默认入参：缺一即无法启动一次执行，构造边界即报错。
+    __required__ = frozenset({"invocation_prompt", "use_session_id"})
 
     def __init__(self, **fields):
-        init_slotted(self, fields)
+        init_slotted(self, fields, type(self).__required__)
 
 
 
