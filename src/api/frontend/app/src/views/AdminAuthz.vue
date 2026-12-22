@@ -127,10 +127,6 @@
       <div class="az-panel">
         <div class="az-toolbar az-bind-toolbar">
           <input v-model="bindingQuery" class="az-input az-bind-search" type="search" :placeholder="t('authz.search_bindings')" :aria-label="t('authz.search_bindings')" />
-          <select v-model.number="bindingPageSize" class="az-input az-bind-size" :aria-label="t('authz.page_size')">
-            <option v-for="n in bindingPageSizes" :key="n" :value="n">{{ t('authz.page_size_option', { n: n }) }}</option>
-          </select>
-          <span class="az-count" aria-live="polite">{{ t('authz.total_count', { n: filteredBindings.length }) }}</span>
         </div>
         <table class="az-tbl">
           <thead><tr><th>{{ t('authz.col_subject') }}</th><th>{{ t('authz.col_bundle') }}</th><th>{{ t('authz.col_status') }}</th><th>{{ t('authz.col_until') }}</th></tr></thead>
@@ -154,7 +150,15 @@
             <tr v-if="!pagedBindings.length"><td colspan="4" class="az-empty">{{ bindingQuery ? t('authz.no_match') : t('authz.empty') }}</td></tr>
           </tbody>
         </table>
-        <div v-if="filteredBindings.length" class="az-pager">
+        <div class="az-pager">
+          <span class="az-count az-pager-total" aria-live="polite">{{ t('authz.total_count', { n: filteredBindings.length }) }}</span>
+          <span class="az-pager-spacer"></span>
+          <label class="az-page-size">
+            <span class="az-count">{{ t('authz.page_size') }}</span>
+            <select v-model.number="bindingPageSize" class="az-input az-bind-size" :aria-label="t('authz.page_size')">
+              <option v-for="n in bindingPageSizes" :key="n" :value="n">{{ t('authz.page_size_option', { n: n }) }}</option>
+            </select>
+          </label>
           <button class="az-refresh" :disabled="bindingPage <= 1" @click="bindingPage = bindingPage - 1">{{ t('authz.prev_page') }}</button>
           <span class="az-count">{{ t('authz.page_info', { page: bindingPage, pages: bindingPageCount }) }}</span>
           <button class="az-refresh" :disabled="bindingPage >= bindingPageCount" @click="bindingPage = bindingPage + 1">{{ t('authz.next_page') }}</button>
@@ -257,7 +261,7 @@ const bindingPageSizes = [10, 20, 50]
 function bindingHaystack(b) {
   const caps = (b.capabilities || []).flatMap((c) => [c.code || '', c.name_zh || '', c.category || ''])
   return [
-    subjectText(b), b.subject_ref || '', b.subject_name || '', b.subject_label || '', b.subject_kind || '',
+    subjectText(b), b.subject_ref || '', b.subject_name || '', b.subject_label || '', b.subject_kind || '', b.subject_username || '',
     b.bundle_code || '', b.status || '', b.scope_ref || '', b.scope_org || '', b.scope_repo || '',
     ...caps,
   ].join(' ').toLowerCase()
@@ -364,9 +368,11 @@ onMounted(load)
 .az-cap-count { margin-top: 5px; color: var(--c-text-2); font-size: 10px; }
 .az-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 .az-bind-toolbar { flex-wrap: wrap; }
-.az-bind-search { flex: 1 1 300px; width: auto; max-width: 500px; }
-.az-bind-size { width: auto; min-width: 112px; }
-.az-pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+.az-bind-search { flex: 1 1 320px; max-width: 520px; }
+.az-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--glass-border); }
+.az-pager-spacer { flex: 1 1 auto; }
+.az-pager .az-bind-size { width: auto; min-width: 108px; padding: 4px 8px; }
+.az-page-size { display: inline-flex; align-items: center; gap: 6px; }
 .az-input { width: 100%; min-height: 32px; padding: 6px 9px; border: 1px solid var(--glass-border); border-radius: 7px; background: var(--c-bg-elevated); color: var(--c-text); font-size: 12px; box-sizing: border-box; }
 .az-count { color: var(--c-text-2); font-size: 11px; white-space: nowrap; }
 .az-status { font-size: 11px; color: var(--c-text-2); }

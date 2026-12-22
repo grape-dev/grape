@@ -47,7 +47,22 @@ def _mgmt_rows(sql: str, params: tuple = ()) -> list[dict]:
     from src.api.db_setup import db, db_lock
 
     with db_lock:
-        return [dict(r) for r in db.execute(sql, params).fetchall()]
+        cur = db.execute(sql, params)
+        rows = cur.fetchall()
+        cols = [str(d[0]) for d in (getattr(cur, "description", None) or [])]
+    # SQLite with row_factory yields sqlite3.Row/dicts; MySQL yields plain tuples
+    # whose cursor description carries the column names.
+    out = []
+    for row in rows:
+        if isinstance(row, dict):
+            out.append(dict(row))
+        elif hasattr(row, "keys"):
+            out.append(dict(row))
+        elif cols:
+            out.append(dict(zip(cols, row)))
+        else:
+            raise TypeError("cannot map DB row to dict without cursor description")
+    return out
 
 
 def _binding_labels(items: list[dict]) -> list[dict]:
@@ -99,6 +114,7 @@ def _binding_labels(items: list[dict]) -> list[dict]:
         if sub.startswith("grape:"):
             u = users.get(sub[6:]) or {}
             b["subject_kind"] = "user"
+            b["subject_username"] = str(u.get("username") or "")
             b["subject_name"] = str(u.get("nickname") or u.get("username") or sub[6:])
             b["subject_label"] = b["subject_name"]
         elif sub.startswith("key:"):
