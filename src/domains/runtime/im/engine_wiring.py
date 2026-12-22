@@ -1084,7 +1084,7 @@ class ImEngine:
         # Issue #1008 出站收敛：app_id → (Replier, channel_type)。
         # 渠道工厂建连时登记，_dispatch_agent 按消息构造 HandlerEgress 复用。
         self._repliers: dict[str, tuple] = {}
-        self._dedup = InboundDedup(SqliteDedupStore(db_path))
+        self._dedup = InboundDedup(SqliteDedupStore())
         self._bindings = SqliteBindingStore(db_path)
         self._metrics = EngineMetrics()
         # Issue #3799：渠道健康状态机（ret=-14 风控暂停 → 状态/告警/降级共用同一真源）。

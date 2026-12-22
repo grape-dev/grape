@@ -719,6 +719,8 @@ class OutboxConsumer:
         _register_wake(loop, self._wake)
         try:
             while not self._stopped.is_set():
+                # 先取走本轮之前的旧唤醒；run_once 期间到达的入队唤醒保留到本轮等待立即返回。
+                self._wake.clear()
                 wait = self._poll_interval
                 try:
                     n = await self.run_once()
@@ -744,7 +746,6 @@ class OutboxConsumer:
                     self._fail_streak += 1
                     wait = consumer_backoff_seconds(self._poll_interval,
                                                      self._fail_streak)
-                self._wake.clear()
                 stop_wait = asyncio.create_task(self._stopped.wait())
                 wake_wait = asyncio.create_task(self._wake.wait())
                 try:

@@ -36,14 +36,14 @@ def _cleanup_dedup(inst: str, *mids: str) -> None:
 def test_same_app_restart_does_not_replay():
     inst = _uid("restart")
     msg = _msg("m-restart", Type.SLACK)
-    store1 = SqliteDedupStore("")
+    store1 = SqliteDedupStore()
     dedup1 = InboundDedup(store1)
     assert dedup1.try_claim(inst, msg) == Verdict.CLAIM
     assert dedup1.mark(inst, msg) is None
     assert store1.flush() >= 1
     store1.close()
 
-    store2 = SqliteDedupStore("")
+    store2 = SqliteDedupStore()
     try:
         dedup2 = InboundDedup(store2)
         assert dedup2.try_claim(inst, _msg("m-restart", Type.SLACK)) == Verdict.DROP
@@ -55,7 +55,7 @@ def test_same_app_restart_does_not_replay():
 def test_cross_channel_message_id_isolated():
     inst_a, inst_b = _uid("slack"), _uid("telegram")
     mid = _uid("shared-mid")
-    store = SqliteDedupStore("")
+    store = SqliteDedupStore()
     try:
         dedup = InboundDedup(store)
         assert dedup.try_claim(inst_a, _msg(mid, Type.SLACK)) == Verdict.CLAIM
@@ -70,7 +70,7 @@ def test_cross_channel_message_id_isolated():
 def test_takeover_claim_lease_semantics_unchanged():
     inst = _uid("takeover")
     mid = _uid("m-claim")
-    store = SqliteDedupStore("")
+    store = SqliteDedupStore()
     try:
         assert store.try_claim(inst, mid, "tok-1", channel="dingtalk") is True
         assert store.seen(inst, mid, channel="dingtalk") is True
@@ -97,7 +97,7 @@ def test_persisted_mark_adds_no_extra_flush_write(monkeypatch):
     monkeypatch.setattr(mgmt_public, "inbound_dedup_claim", lambda *_a, **_k: True)
     monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch",
                         lambda ops: calls.__setitem__("batch", calls["batch"] + 1) or len(ops))
-    store = SqliteDedupStore("")
+    store = SqliteDedupStore()
     try:
         assert store.try_claim(inst, mid, "tok", channel="feishu") is True
         assert store.mark(inst, mid, persisted=True, channel="feishu") is True
@@ -185,7 +185,7 @@ def test_outbox_idle_poll_caches_owner_and_throttles_expire(monkeypatch):
 
 def test_takeover_claim_atomic_across_processes():
     inst, mid = _uid("xproc"), _uid("m-xproc")
-    store1, store2 = SqliteDedupStore(""), SqliteDedupStore("")
+    store1, store2 = SqliteDedupStore(), SqliteDedupStore()
     try:
         assert store1.try_claim(inst, mid, "tok-1", channel="dingtalk") is True
         assert store2.try_claim(inst, mid, "tok-2", channel="dingtalk") is False
@@ -196,28 +196,60 @@ def test_takeover_claim_atomic_across_processes():
         _cleanup_dedup(inst, mid)
 
 
-def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
+def test_dedup_normal_path_one_roundtrip_per_message():
+    from src.kernel.session_manager import db as process_db
     from src.domains.mgmt import public as mgmt_public
-    inst, mid = _uid("rt"), _uid("m-rt")
-    calls = {"load": 0, "claim": 0, "batch": 0}
 
-    monkeypatch.setattr(mgmt_public, "inbound_dedup_load",
-                        lambda *_a, **_k: calls.__setitem__("load", calls["load"] + 1) or [])
-    monkeypatch.setattr(mgmt_public, "inbound_dedup_claim",
-                        lambda *_a, **_k: calls.__setitem__("claim", calls["claim"] + 1) or True)
-    monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch",
-                        lambda ops: calls.__setitem__("batch", calls["batch"] + 1) or len(ops))
-    monkeypatch.setattr(mgmt_public, "inbound_dedup_release", lambda *_a, **_k: None)
-    store = SqliteDedupStore("")
+    inst = _uid("rt")
+    mids = [_uid(f"m-rt-{i}") for i in range(3)]
+    statements: list[str] = []
+
+    def _trace(sql: str) -> None:
+        if "grape_t_channel_inbound_dedup" in sql:
+            statements.append(sql.split()[0].upper())
+
+    raw = process_db.raw
+    raw.set_trace_callback(_trace)
+    store = SqliteDedupStore()
     try:
-        assert store.try_claim(inst, mid, "tok", channel="feishu") is True
-        assert store.mark(inst, mid, persisted=True, channel="feishu") is True
+        for mid in mids:
+            assert store.try_claim(inst, mid, "tok", channel="feishu") is True
+            assert store.mark(inst, mid, persisted=True, channel="feishu") is True
         assert store.flush() == 0
-        # 冷启动一次摊销后，正常路径去重 DB 往返仅 claim 1 次、无额外 flush。
-        assert calls["claim"] == 1
-        assert calls["batch"] == 0
+        raw.set_trace_callback(None)
+        rows = mgmt_public.inbound_dedup_load(inst)
+        assert {r[0] for r in rows} == set(mids)
     finally:
+        try:
+            raw.set_trace_callback(None)
+        except Exception:
+            pass
         store.close()
+        _cleanup_dedup(inst, *mids)
+    # 真实 DB 实测：首条冷启动 1 次 SELECT，每条消息 1 次原子 claim INSERT，
+    # persisted mark 不产生额外 flush 语句。
+    assert statements.count("SELECT") == 1
+    assert statements.count("INSERT") == len(mids)
+    assert len(statements) == len(mids) + 1
+
+
+def test_failed_append_restart_does_not_replay():
+    inst, mid = _uid("failrestart"), _uid("m-failrestart")
+    store1 = SqliteDedupStore()
+    try:
+        dedup1 = InboundDedup(store1)
+        msg = _msg(mid, Type.SLACK)
+        assert dedup1.try_claim(inst, msg) == Verdict.CLAIM
+        dedup1.mark(inst, msg, persisted=False)
+        assert store1.flush() >= 1
+    finally:
+        store1.close()
+    store2 = SqliteDedupStore()
+    try:
+        assert InboundDedup(store2).try_claim(inst, _msg(mid, Type.SLACK)) == Verdict.DROP
+    finally:
+        store2.close()
+        _cleanup_dedup(inst, mid)
 
 
 def test_mark_not_persisted_requeues_until_flush(monkeypatch):
@@ -228,7 +260,7 @@ def test_mark_not_persisted_requeues_until_flush(monkeypatch):
     monkeypatch.setattr(mgmt_public, "inbound_dedup_claim", lambda *_a, **_k: True)
     monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch",
                         lambda ops: batches.append(list(ops)) or len(ops))
-    store = SqliteDedupStore("")
+    store = SqliteDedupStore()
     try:
         assert store.try_claim(inst, mid, "tok", channel="slack") is True
         assert store.mark(inst, mid, persisted=False, channel="slack") is True
@@ -408,6 +440,37 @@ def test_outbox_run_wake_resumes_polling():
             assert len(calls) == 1
             OB.notify_outbox_wake()
             await asyncio.sleep(0.05)
+            assert len(calls) >= 2
+        finally:
+            consumer._stopped.set()
+            OB.notify_outbox_wake()
+            await asyncio.wait_for(task, 1.0)
+
+    asyncio.run(_main())
+
+
+def test_outbox_run_keeps_wake_arriving_during_run_once():
+    import asyncio
+    from types import SimpleNamespace
+    import src.domains.runtime.im.outbox as OB
+
+    calls = []
+    consumer = OB.OutboxConsumer(SimpleNamespace(instance_id="inst-wr"),
+                                 "inst-wr", poll_interval=5.0)
+
+    async def _run_once():
+        calls.append(time.time())
+        if len(calls) == 1:
+            OB.notify_outbox_wake()
+            await asyncio.sleep(0)  # 唤醒在本轮 run_once 内生效
+        return 0
+
+    consumer.run_once = _run_once
+
+    async def _main():
+        task = asyncio.create_task(consumer.run())
+        try:
+            await asyncio.sleep(0.1)
             assert len(calls) >= 2
         finally:
             consumer._stopped.set()

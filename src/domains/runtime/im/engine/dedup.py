@@ -81,7 +81,7 @@ class SqliteDedupStore:
     transaction per interval.
     """
 
-    def __init__(self, db_path: str = "") -> None:
+    def __init__(self) -> None:
         self._memory: dict[str, OrderedDict] = {}
         self._loaded: set[str] = set()
         self._pending: dict[str, OrderedDict] = {}

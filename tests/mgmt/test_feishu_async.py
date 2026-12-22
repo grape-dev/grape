@@ -26,6 +26,9 @@ def _app_id():
 
 class TestSeenMsgIds:
     def _clean(self, app_id):
+        ss._STATES.pop(app_id, None)
+        ss._PENDING.pop(app_id, None)
+        ss._remember_channel(app_id, "")
         with db_lock:
             db.cursor().execute("DELETE FROM bot_seen_messages WHERE app_id=?", (app_id,))
             db.commit()
@@ -33,17 +36,23 @@ class TestSeenMsgIds:
     def test_persist_then_load(self):
         app = _app_id()
         try:
-            ss._persist_seen_msg_id(app, "msg-1")
-            ss._persist_seen_msg_id(app, "msg-1")  # 幂等
-            ss._persist_seen_msg_id(app, "msg-2")
-            loaded = ss._load_seen_msg_ids(app)
+            assert ss.check_and_mark_seen(app, "msg-1") is True
+            assert ss.check_and_mark_seen(app, "msg-1") is False  # 幂等
+            assert ss.check_and_mark_seen(app, "msg-2") is True
+            assert ss.flush_seen_msg_ids(app) == 2
+            ss._STATES.pop(app, None)  # 模拟重启：清内存态后再从 DB 装载
+            ss._PENDING.pop(app, None)
+            loaded = ss.load_seen_ids(app)
             assert set(loaded) == {"msg-1", "msg-2"}
         finally:
             self._clean(app)
 
     def test_load_returns_empty_when_none(self):
         app = _app_id()
-        assert ss._load_seen_msg_ids(app) == []
+        try:
+            assert ss.load_seen_ids(app) == []
+        finally:
+            ss._STATES.pop(app, None)
 
     def test_cleanup_removes_expired(self):
         app = _app_id()
@@ -56,7 +65,7 @@ class TestSeenMsgIds:
                           (app, "new", time.time()))
                 db.commit()
             ss.cleanup_seen_msg_ids(app)
-            loaded = ss._load_seen_msg_ids(app)
+            loaded = ss.load_seen_ids(app)
             assert "old" not in loaded and "new" in loaded
         finally:
             self._clean(app)

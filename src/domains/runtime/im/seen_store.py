@@ -59,11 +59,11 @@ def cleanup_seen_msg_ids(app_id: str, channel: str = "") -> None:
             c.execute("DELETE FROM bot_seen_messages WHERE app_id=? AND seen_at<?", (app_id, cutoff))
             db.commit()
         dedup_metrics.roundtrip_inc(
-            channel or _CHANNEL_BY_APP.get(app_id) or "shared", "cleanup")
+            channel or _channel_for_app(app_id, "shared"), "cleanup")
     except Exception:
         pass
     finally:
-        _CHANNEL_BY_APP.pop(app_id, None)
+        _remember_channel(app_id, "")
 
 
 # ---------- 进程内有界去重集 + 后台批量落库（Issue #7100 R3） ----------
@@ -85,10 +85,24 @@ _STATE_LOCK = threading.Lock()
 _STATES: dict[str, _SeenState] = {}
 _PENDING_LOCK = threading.Lock()
 _PENDING: dict[str, list] = {}
+_CHANNEL_LOCK = threading.Lock()
 _CHANNEL_BY_APP: dict[str, str] = {}
 _FLUSH_THREAD: "threading.Thread | None" = None
 _FLUSH_THREAD_LOCK = threading.Lock()
 _FLUSH_STOP = threading.Event()
+
+
+def _remember_channel(app_id: str, channel: str) -> None:
+    with _CHANNEL_LOCK:
+        if channel:
+            _CHANNEL_BY_APP[app_id] = channel
+        else:
+            _CHANNEL_BY_APP.pop(app_id, None)
+
+
+def _channel_for_app(app_id: str, default: str = "shared") -> str:
+    with _CHANNEL_LOCK:
+        return _CHANNEL_BY_APP.get(app_id) or default
 
 
 def _ensure_flush_thread() -> None:
@@ -177,7 +191,7 @@ def check_and_mark_seen(app_id: str, message_id: str, channel: str = "feishu") -
     if not message_id:
         return True
     if channel:
-        _CHANNEL_BY_APP[app_id] = channel
+        _remember_channel(app_id, channel)
     st = _ensure_loaded(app_id, channel=channel)
     with _STATE_LOCK:
         if message_id in st.ids:
@@ -190,7 +204,7 @@ def check_and_mark_seen(app_id: str, message_id: str, channel: str = "feishu") -
 def load_seen_ids(app_id: str, channel: str = "feishu") -> list:
     """冷启动读取该 app 的已见消息（旧→新），供渠道侧 seen_loader 复用。"""
     if channel:
-        _CHANNEL_BY_APP[app_id] = channel
+        _remember_channel(app_id, channel)
     st = _ensure_loaded(app_id, channel=channel)
     with _STATE_LOCK:
         return list(st.ids)
@@ -224,5 +238,5 @@ def flush_seen_msg_ids(app_id: str, channel: str = "") -> int:
         return 0
     seen_metrics.flush_inc("flushed", len(batch))
     dedup_metrics.roundtrip_inc(
-        channel or _CHANNEL_BY_APP.get(app_id) or "feishu", "flush")
+        channel or _channel_for_app(app_id, "feishu"), "flush")
     return len(batch)
