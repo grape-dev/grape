@@ -547,6 +547,54 @@ def test_task_preflight_ignores_non_android_gradle_workspace(tmp_path):
         _missing_toolchain_env(tmp_path))
 
 
+def _alias_workspace(tmp_path: Path, plugin: str = "com.android.application",
+                     key: str = "android-application",
+                     accessor: str = "android.application") -> Path:
+    """Android 插件经版本目录别名声明：构建脚本里没有字面量插件 id 的形态。
+
+    与 Issue #7697 的复现仓库同形：根 gradle/libs.versions.toml 定义插件；共享模块
+    samples/build.gradle.kts 只声明非 Android 别名，Android 插件落在更深一层的
+    samples/androidApp/build.gradle.kts。
+    """
+    ws = tmp_path / "ws"
+    (ws / "gradle").mkdir(parents=True)
+    (ws / "gradle" / "libs.versions.toml").write_text(
+        "[versions]\nagp = \"8.7.0\"\nkotlin = \"2.0.21\"\n\n"
+        "[plugins]\n"
+        "kotlinAndroid = { id = \"org.jetbrains.kotlin.android\", version.ref = \"kotlin\" }\n"
+        f"{key} = {{ id = \"{plugin}\", version.ref = \"agp\" }}\n",
+        encoding="utf-8")
+    (ws / "samples" / "androidApp").mkdir(parents=True)
+    (ws / "samples" / "build.gradle.kts").write_text(
+        "plugins {\n    alias(libs.plugins.kotlinAndroid)\n}\n", encoding="utf-8")
+    (ws / "samples" / "androidApp" / "build.gradle.kts").write_text(
+        f"plugins {{\n    alias(libs.plugins.{accessor})\n}}\n", encoding="utf-8")
+    return ws
+
+
+def test_task_preflight_fails_fast_for_version_catalog_alias_workspace(tmp_path):
+    """别名形态的 Android 工作区同样要在启动前失败，否则缺工具链仍落回构建超时。"""
+    ws = _alias_workspace(tmp_path)
+
+    with pytest.raises(DependencyError) as excinfo:
+        validate_workspace_execution_env(
+            {"id": "t-7697", "agent_type": "coding", "cwd": str(ws)},
+            _missing_toolchain_env(tmp_path))
+
+    message = str(excinfo.value)
+    assert "code=env_missing" in message
+    assert "component=gradle" in message
+
+
+def test_task_preflight_ignores_alias_whose_catalog_id_is_a_jvm_plugin(tmp_path):
+    """判据是目录里登记的插件 id，不是别名长相：别名叫 android 但 id 是 JVM 插件时不得拦任务。"""
+    ws = _alias_workspace(tmp_path, plugin="java-library", key="android", accessor="android")
+
+    validate_workspace_execution_env(
+        {"id": "t-7697", "agent_type": "coding", "cwd": str(ws)},
+        _missing_toolchain_env(tmp_path))
+
+
 def _run_block_with(text: str, needle: str) -> str:
     """返回包含 needle 的 RUN 指令（续行拼接、去注释），用于断言该层内的条件。"""
     for block in text.split("\nRUN "):
@@ -577,6 +625,13 @@ def test_root_dockerfile_worker_layer_matches_deploy_defaults():
     assert env["ANDROID_SDK_ROOT"] == "/opt/android-sdk"
     assert env["GRADLE_VERSION"] == "8.13"
     assert env["ANDROID_COMPILE_SDK"] == "35"
+
+
+def test_both_images_put_toolchain_bin_on_path():
+    """安装脚本把 gradle/sdkmanager 软链到 /opt/bin；镜像 PATH 不含它，这两条软链就不可达。"""
+    for dockerfile in (DEPLOY_DOCKERFILE, ROOT_DOCKERFILE):
+        text = dockerfile.read_text(encoding="utf-8")
+        assert re.search(r"(?:^|\s)PATH=/opt/bin(?::|\s|$)", text, re.MULTILINE), dockerfile.name
 
 
 def test_deploy_compose_worker_injects_preflight_inputs_only():
