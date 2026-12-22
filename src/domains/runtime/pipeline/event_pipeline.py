@@ -7709,10 +7709,23 @@ def _stage_dispatch_2(state):
                         detail=f"bytes={state._payload_bytes}", issue_id=state.issue_id or "#0")
                     state.result["skipped"] = "event_payload_rejected"
                     return _PIPELINE_STOP, state
+                from src.domains.runtime.event_store import _events_column_exists
+                from src.domains.runtime.migrations.events_pr_number_column import (
+                    event_pr_number_from_payload,
+                )
+                _ev_cols = ("repo_key, issue_id, event_type, source, agent_type, title, "
+                            "actor, summary, payload, status, result, scene_id, entity_type")
+                _ev_vals = [state.repo_key, state.issue_id or "#0", state.event_type,
+                            state.source, state.agent_type, state.title, state.actor,
+                            state.summary, state._payload_json, "pending", "",
+                            state._scene_id_for_event, state._entity_type]
+                if _events_column_exists(state._dc, "pr_number"):
+                    _ev_cols += ", pr_number"
+                    _ev_vals.append(event_pr_number_from_payload(state.payload))
                 state._dc.execute(
-                    "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, summary, payload, status, result, scene_id, entity_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (state.repo_key, state.issue_id or "#0", state.event_type, state.source, state.agent_type, state.title, state.actor, state.summary,
-                     state._payload_json, "pending", "", state._scene_id_for_event, state._entity_type)
+                    f"INSERT INTO events ({_ev_cols}) "
+                    f"VALUES ({','.join('?' * len(_ev_vals))})",
+                    tuple(_ev_vals)
                 )
                 state._seq = state._dc.lastrowid or 0
                 # 验证行确实写入（防止 WAL 并发写入冲突时 lastrowid 返回旧值）

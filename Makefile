@@ -80,6 +80,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	$(PYTHON) scripts/check_async_blocking.py
 	$(PYTHON) scripts/check_db_lock_external_io.py
 	$(PYTHON) scripts/check_lock_heavy_ops.py
+	$(PYTHON) scripts/check_read_path_lock.py
 	$(PYTHON) scripts/check_pipeline_contract.py
 	$(PYTHON) scripts/engine_descriptor_drift.py
 	$(PYTHON) scripts/sandbox_manifest_drift.py
@@ -93,6 +94,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 		tests/mgmt/test_vcs_capabilities_probe.py \
 		tests/mgmt/test_issue6776_skill_overview_regeneration.py \
 		tests/scripts/test_check_change_size.py \
+		tests/scripts/test_check_read_path_lock.py \
 		tests/scripts/test_check_metric_collectable.py \
 		tests/scripts/test_check_secrets_sql_literals.py
 

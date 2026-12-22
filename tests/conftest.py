@@ -142,6 +142,25 @@ def _reset_db_path():
 
 
 @pytest.fixture(scope="function", autouse=True)
+def _reset_schema_probe_cache():
+    """清空 schema_probe 进程级列缓存的测试隔离（Issue #7715）。
+
+    同一 pytest 进程内不同用例会各自建临时库/改表结构；缓存跨用例残留会让
+    column_exists 读到上一用例的表结构。生产靠迁移/ALTER 入口失效，测试用
+    例前后统一清空，避免顺序污染。
+    """
+    try:
+        from src.domains.runtime import schema_probe
+        schema_probe.clear_schema_cache()
+    except Exception:
+        yield
+        return
+    schema_probe.clear_schema_cache()
+    yield
+    schema_probe.clear_schema_cache()
+
+
+@pytest.fixture(scope="function", autouse=True)
 def _reset_user_attribution_cache():
     """每个测试前后清空归属解析的进程内正/负缓存（Issue #6125）。
 

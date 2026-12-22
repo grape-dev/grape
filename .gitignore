@@ -150,6 +150,7 @@ scripts/check-*-*.py
 !scripts/check_category_slugs.py
 # Issue #7651：锁内重活门禁（Makefile lint 引用）
 !scripts/check_lock_heavy_ops.py
+!scripts/check_read_path_lock.py
 scripts/verify-*-*.py
 scripts/install-worker.sh.bak.*
 start-cluster.sh
