@@ -986,6 +986,7 @@ def check_repo_access(user: dict, repo_key: str) -> None:
 
 
 # 读守卫影子观察缓存：仅用于 shadow 模式去重，不影响任何判定结果。
+# rationale: 60s 去重窗口，避免同一请求在 shadow 观察时重复访问 PDP（docs/issue-6971）。
 _READ_SHADOW_TTL_S = 60
 _READ_SHADOW_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
 _READ_SHADOW_LOCK = threading.Lock()

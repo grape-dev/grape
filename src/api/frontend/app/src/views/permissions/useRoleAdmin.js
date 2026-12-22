@@ -161,6 +161,7 @@ export function useRoleAdmin({
         const text = String((e && e.message) || '')
         const retryable = status === 502 || status === 503 || /\(502\)|\(503\)/.test(text)
         if (!retryable || attempt === 1) break
+        // rationale: 502/503 瞬断重试前等待 300ms，避免连续打满网关。
         await new Promise((resolve) => setTimeout(resolve, 300))
       }
     }

@@ -581,6 +581,7 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
     if _authz_retention_task:
         _authz_retention_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            # rationale: 退出时等待 authz 决策保留任务收尾 5s，避免进程无限阻塞。
             await asyncio.wait_for(_authz_retention_task, timeout=5)
 
     _knowledge_write_task = h.get("knowledge_write_task")

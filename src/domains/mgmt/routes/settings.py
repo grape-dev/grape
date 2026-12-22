@@ -922,6 +922,7 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
         _resp_body["missing_scopes"] = _missing_scopes
     return _resp_body
 
+# rationale: API Key 默认 90 天有效期（既有用户面口径，存量永久 Key 不受影响）。
 DEFAULT_API_KEY_TTL_DAYS = 90
 
 

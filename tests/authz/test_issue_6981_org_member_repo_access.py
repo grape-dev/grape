@@ -230,9 +230,11 @@ def test_issue_list_rejects_cross_org_repo_in_off_mode(monkeypatch):
     from src.domains.runtime.routes.issues import list_repo_issues
 
     user = {"id": MEMBER_UID, "org_id": ORG, "auth_type": "jwt"}
+    # rationale: 覆盖默认列表页大小，验证跨组织仓库在分页入口也被拦截。
     resp = _denied(
         list_repo_issues, "org6981other", "foreign", status="", sort_order="desc",
         mode="time", assignees="", creators="", q="", statuses="", page=1,
+        # rationale: 覆盖默认列表页大小，验证跨组织仓库在分页入口也被拦截。
         per_page=50, recent_terminal=None, include_deleted=0, user=user,
     )
     assert resp.status_code == 403
