@@ -26,10 +26,16 @@ def test_mask_payload_redacts_secrets_and_pii():
         "password": "secret-value",
         "email": "alice@example.com",
         "body": "private body",
+        "user_id": "u-123",
+        "client_ip": "203.0.113.9",
     }, hmac_secret=b"audit-test")
     assert masked["password"] == "[REDACTED]"
     assert masked["email"] == "a***@example.com"
     assert "private body" not in str(masked["body"])
+    assert masked["user_id"].startswith("enc:v2:")
+    assert "u-123" not in str(masked["user_id"])
+    assert masked["client_ip"].startswith("enc:v2:")
+    assert "203.0.113.9" not in str(masked["client_ip"])
 
 
 def test_subject_ref_is_deterministic_hmac():

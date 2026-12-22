@@ -36,6 +36,7 @@ CONTENT_SUFFIXES = ("content", "body", "markdown", "prompt", "resulttext", "resu
 EMAIL_TOKENS = frozenset({"email", "mail"})
 PHONE_TOKENS = frozenset({"phone", "mobile", "tel"})
 IDENT_TOKENS = frozenset({"identifier", "login", "external_login", "username"})
+IP_TOKENS = frozenset({"ip", "ipaddr", "ipaddress"})
 
 _EMAIL_RE = re.compile(r"^([^@\s])([^@\s]*)@([^@\s]+)$")
 _PHONE_RE = re.compile(r"^(\+?\d{2,3})?(\d{3,4})(\d{4})$")
@@ -69,6 +70,8 @@ def _kind(key: Any, value: Any = None) -> str:
         return "email"
     if any(t in PHONE_TOKENS for t in toks):
         return "phone"
+    if any(t in IP_TOKENS for t in toks):
+        return "ip"
     if any(t in IDENT_TOKENS for t in toks):
         return "identifier"
     if compact in {"userid", "actorid", "subjectid", "operatorid", "targetid"}:
@@ -131,8 +134,12 @@ def mask_value(kind: str, value: Any, *, hmac_secret: bytes | None) -> Any:
         return mask_email(value)
     if kind == "phone":
         return mask_phone(value)
+    if kind == "ip":
+        from .privacy import encrypt_field
+        return encrypt_field(value)
     if kind == "identifier":
-        return mask_identifier(value)
+        from .privacy import encrypt_field
+        return encrypt_field(value)
     return value
 
 
@@ -166,6 +173,7 @@ _SECRET_PAIR = re.compile(
     r"(?i)(password|passwd|pwd|secret|token|credential|api[_-]?key|authorization)"
     r"(\s*[=:]\s*)(\"?)([^\s\",}&]+)(\"?)")
 _EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IPV4_IN_TEXT = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
 def mask_text(value: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> str:
@@ -174,6 +182,7 @@ def mask_text(value: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> str:
     text = _SECRET_PAIR.sub(lambda m: m.group(1) + m.group(2) + m.group(3)
                             + _REDACTED + m.group(5), text)
     text = _EMAIL_IN_TEXT.sub(lambda m: mask_email(m.group(0)), text)
+    text = _IPV4_IN_TEXT.sub(_REDACTED, text)
     if len(text) > max_chars:
         return text[:max_chars] + "...(truncated)"
     return text
