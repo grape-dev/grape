@@ -166,7 +166,6 @@ class MemoryStore(_BaseStore):
         self.rows: list[dict[str, Any]] = []
         self._seq = 0
         self._last_hash = ""
-        self._head_ready = False
         self.failures = 0
 
     def write(self, event: AuditEvent) -> None:
