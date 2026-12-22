@@ -7,6 +7,7 @@ review-pass（判定通过→processing/done）、review-reject（判定未通�
 import os
 import sys
 import asyncio
+import json
 from unittest.mock import patch
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -96,6 +97,14 @@ def _status(issue_number=21):
     with db_lock:
         return db.cursor().execute(
             "SELECT status, stage FROM issue WHERE repo_key='gitcode:org/test' AND issue_number=?",
+            (issue_number,)).fetchone()
+
+
+def _review_row(issue_number):
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT review_points, review_pass_record FROM issue "
+            "WHERE repo_key='gitcode:org/test' AND issue_number=?",
             (issue_number,)).fetchone()
 
 
@@ -309,11 +318,12 @@ class TestPendingReview:
         assert r.status_code == 200
         assert _status()[0] == "processing"
 
-    def test_review_action_idempotent_when_not_pending(self):
+    def test_review_action_when_not_pending_persists_pass(self):
         cid = _seed(status="processing")
         r = client.post(f"/api/issues/{cid}/review-pass",
                         headers=_session_headers(agent_type="qa"), json={"target": "processing"})
-        assert r.json()["result"] == "noop"
+        d = r.json()
+        assert d["changed"] is True and d["result"] == "passed_processing"
         assert _status()[0] == "processing"
 
     def test_feishu_open_id_by_user_id(self):
@@ -475,16 +485,21 @@ class TestReviewActionContract:
         assert d["result"] == "noop" and d["reason"] == "already_target"
         assert _status(issue_number=55)[0] == "processing"
 
-    def test_pass_idempotent_already_target(self):
+    def test_pass_idempotent_already_persisted(self):
         cid = _seed(status="processing", issue_number=56, stage="qa")
+        first = client.post(f"/api/issues/{cid}/review-pass",
+                            headers=_session_headers(agent_type="qa"),
+                            json={"target": "processing", "round": 1, "head_sha": "1" * 40})
+        assert first.json()["changed"] is True
         r = client.post(f"/api/issues/{cid}/review-pass",
                         headers=_session_headers(agent_type="qa"),
-                        json={"target": "processing"})
+                        json={"target": "processing", "round": 1, "head_sha": "1" * 40})
         assert r.status_code == 200
         d = r.json()
         assert d["changed"] is False
         assert d["status"] == "processing"
-        assert d["result"] == "noop" and d["reason"] == "already_target"
+        assert d["result"] == "noop" and d["reason"] == "already_persisted"
+        assert d["noop_code"] == "already_persisted"
 
     def test_pass_already_completed_target_done_idempotent(self):
         cid = _seed(status="completed", issue_number=57)
@@ -542,6 +557,152 @@ class TestReviewActionContract:
         assert d["changed"] is False
         assert d["status"] == "completed"
         assert d["reason"] == "terminal"
+
+
+class TestReviewPassPersistence:
+    """Issue #7074：processing 态 review-pass 落可回读 pass 记录并在 detail 回读。"""
+
+    def test_processing_pass_persists_and_detail_reads_back(self):
+        cid = _seed(status="processing", issue_number=81, stage="qa")
+        head = "a" * 40
+        r = client.post(f"/api/issues/{cid}/review-pass",
+                        headers=_session_headers(agent_type="qa"),
+                        json={"target": "processing", "evidence": "用户确认通过",
+                              "round": 2, "head_sha": head})
+        assert r.status_code == 200
+        d = r.json()
+        assert d["changed"] is True and d["result"] == "passed_processing"
+        assert d["status"] == "processing" and d["noop_code"] == ""
+        points, raw = _review_row(81)
+        assert points == "用户确认通过"
+        rec = json.loads(raw)
+        assert rec["round"] == 2 and rec["head"] == head
+        assert rec["evidence"] == "用户确认通过" and rec["at"]
+        detail = client.get("/api/issues/org/test/81",
+                            headers=_session_headers(agent_type="qa")).json()
+        rp = detail["review_point"]
+        assert rp["status"] == "processing"
+        assert rp["round"] == 2 and rp["head"] == head
+        assert rp["evidence"] == "用户确认通过" and rp["recorded_at"]
+
+    def test_repeat_same_round_and_head_is_already_persisted(self):
+        cid = _seed(status="processing", issue_number=82, stage="qa")
+        body = {"target": "processing", "evidence": "通过", "round": 3,
+                "head_sha": "b" * 40}
+        first = client.post(f"/api/issues/{cid}/review-pass",
+                            headers=_session_headers(agent_type="qa"), json=body)
+        assert first.json()["changed"] is True
+        points, raw = _review_row(82)
+        second = client.post(f"/api/issues/{cid}/review-pass",
+                             headers=_session_headers(agent_type="qa"), json=body)
+        d = second.json()
+        assert d["changed"] is False and d["result"] == "noop"
+        assert d["reason"] == "already_persisted"
+        assert d["noop_code"] == "already_persisted"
+        assert _status(issue_number=82)[0] == "processing"
+        assert _review_row(82) == (points, raw)
+
+    def test_new_round_writes_new_pass_record(self):
+        cid = _seed(status="processing", issue_number=83, stage="qa")
+        client.post(f"/api/issues/{cid}/review-pass",
+                    headers=_session_headers(agent_type="qa"),
+                    json={"target": "processing", "round": 1, "head_sha": "c" * 40})
+        r = client.post(f"/api/issues/{cid}/review-pass",
+                        headers=_session_headers(agent_type="qa"),
+                        json={"target": "processing", "evidence": "第二轮通过",
+                              "round": 4, "head_sha": "d" * 40})
+        assert r.json()["changed"] is True
+        rec = json.loads(_review_row(83)[1])
+        assert rec["round"] == 4 and rec["head"] == "d" * 40
+        assert rec["evidence"] == "第二轮通过"
+
+    def test_explicit_waiver_registers_pass(self):
+        cid = _seed(status="processing", issue_number=84, stage="qa")
+        r = client.post(f"/api/issues/{cid}/review-pass",
+                        headers=_session_headers(agent_type="qa"),
+                        json={"target": "processing", "waiver": "qa/review.json 已登记",
+                              "round": 1, "head_sha": "e" * 40})
+        assert r.json()["changed"] is True
+        points, raw = _review_row(84)
+        assert points == "qa/review.json 已登记"
+        assert json.loads(raw)["waiver"] == "qa/review.json 已登记"
+
+    def test_terminal_state_not_persisted_and_marked_state_not_allowed(self):
+        cid = _seed(status="completed", issue_number=85, stage="qa")
+        r = client.post(f"/api/issues/{cid}/review-pass",
+                        headers=_session_headers(agent_type="qa"),
+                        json={"target": "processing"})
+        d = r.json()
+        assert d["changed"] is False and d["reason"] == "terminal"
+        assert d["noop_code"] == "state_not_allowed"
+        assert _review_row(85)[1] == ""
+
+    def test_last_node_already_pending_review_persists_record(self):
+        cid = _seed(status="pending_review", issue_number=86, stage="sre")
+        r = client.post(f"/api/issues/{cid}/review-pass",
+                        headers=_session_headers(agent_type="sre"),
+                        json={"target": "processing", "evidence": "末节点通过",
+                              "round": 5, "head_sha": "f" * 40})
+        assert r.status_code == 200
+        assert r.json()["result"] == "pending_review"
+        assert _status(issue_number=86)[0] == "pending_review"
+        rec = json.loads(_review_row(86)[1])
+        assert rec["status"] == "pending_review" and rec["round"] == 5
+        detail = client.get("/api/issues/org/test/86",
+                            headers=_session_headers(agent_type="sre")).json()
+        assert detail["review_point"]["status"] == "pending_review"
+        assert detail["review_point"]["round"] == 5
+
+    def test_reject_after_pass_record_reads_authoritative_processing_status(self):
+        # review-reject 不清 review_pass_record，快照 status 仍是 pending_review；
+        # 投影必须取权威行 status=processing，不得让快照冒充在位审核点（#4063）。
+        cid = _seed(status="pending_review", issue_number=87, stage="sre")
+        client.post(f"/api/issues/{cid}/review-pass",
+                    headers=_session_headers(agent_type="sre"),
+                    json={"target": "processing", "evidence": "通过",
+                          "round": 2, "head_sha": "9" * 40})
+        assert json.loads(_review_row(87)[1])["status"] == "pending_review"
+        r = client.post(f"/api/issues/{cid}/review-reject",
+                        headers=_session_headers(agent_type="sre"),
+                        json={"target": "processing", "reason": "需补充"})
+        assert r.status_code == 200 and r.json()["status"] == "processing"
+        detail = client.get("/api/issues/org/test/87",
+                            headers=_session_headers(agent_type="sre")).json()
+        assert detail["task_status"] == "processing"
+        assert detail["review_point"]["status"] == "processing"
+
+    def test_status_get_degrades_when_review_pass_record_column_missing(self):
+        import sqlite3
+        cid = _seed(status="processing", issue_number=88, stage="qa")
+
+        class _CursorProxy:
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, params=()):
+                if "review_pass_record" in sql:
+                    raise sqlite3.OperationalError("no such column: review_pass_record")
+                return self._real.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        class _DbProxy:
+            def __init__(self, real):
+                self._real = real
+
+            def cursor(self):
+                return _CursorProxy(self._real.cursor())
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        with patch.object(issues_mod, "_rt_db", _DbProxy(issues_mod._rt_db)):
+            r = client.get(f"/api/issues/{cid}/status",
+                           headers=_session_headers(agent_type="qa"))
+        assert r.status_code == 200
+        assert r.json()["issue_number"] == 88
+        assert r.json()["status"] == "processing"
 
 
 class TestReviewStateDriftConvergence:

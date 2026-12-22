@@ -752,6 +752,26 @@ def latest_task_for_event(event_seq: int) -> tuple | None:
         return tuple(row) if row else None
 
 
+def latest_task_id_for_event(event_seq) -> str:
+    """事件最近一条任务的 task id（跨域只读口，供互斥提示用）；无则空串。"""
+    try:
+        _seq = int(event_seq or 0)
+    except (TypeError, ValueError):
+        return ""
+    if _seq <= 0:
+        return ""
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT id FROM agent_tasks WHERE event_seq=? "
+                "ORDER BY created_at DESC LIMIT 1", (_seq,))
+            row = c.fetchone()
+        return str(row[0] or "") if row else ""
+    except Exception as e:  # noqa: BLE001 - 提示读取失败不阻断互斥判定
+        log.warning(f"latest_task_id_for_event failed seq={_seq}: {e}")
+        return ""
+
+
 def task_brief(task_id: int) -> tuple | None:
     """任务摘要（event_seq, agent_type, skill, runtime_id, repo_key）；无则 None。"""
     with db_registry.cursor("runtime") as c:
@@ -4607,11 +4627,13 @@ _ANY_QUERIES: dict[str, str] = {
     # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
     # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
     # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
-    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 5 列
-    # 不变（调用方按下标解包），新列追加在末尾。
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 6 列
+    # 不变（调用方按下标解包），新增会话临时根列追加在末尾。
     "runtime_credentials_tmp_rows": (
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
-        " tmp_janitor_removed_bytes_total, last_seen_at"
+        " tmp_janitor_removed_bytes_total, last_seen_at,"
+        " session_tmpdir_space_fallback_total, session_tmpdir_high_usage_total,"
+        " session_tmpdir_unavailable_total"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     # ── 节点 codearts per-task 目录残留（insight/observability/codearts_tasks.py；Issue #5370）──
     # worker 最小依赖不含 prometheus_client且无 /metrics 端点 → 心跳落库是唯一通路；

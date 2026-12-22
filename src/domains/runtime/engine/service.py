@@ -9873,6 +9873,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     _title = _title or f"A2A: {next_role}"
     _node = transition.get("node") or {}
     _next_node = transition.get("next_node") or {}
+    _next_skill = str(_next_node.get("skill") or "")
     _context = (
         f"流水线自动推进：{_node.get('id') or task.get('agent_type')} 已完成，"
         f"按场景 next/handoff 交由 {_next_node.get('id') or next_role}"
@@ -9926,7 +9927,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
         _payload["_a2a_queue"] = {
             "existing_seq": 0,
             "dispatch": {
-                "skill_name": str(_next_node.get("skill") or ""),
+                "skill_name": _next_skill,
                 "skill_id": int(_next_node.get("skill_id") or 0),
                 "skill_path": str(_next_node.get("skill_path") or ""),
                 "runtime_id": 0,
@@ -9945,6 +9946,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
         summary=f"A2A: → {next_role} (auto)", payload=_payload,
         status="queued" if defer and defer > 0 else "running",
         idempotency_key=_idem,
+        skill=_next_skill,
     )
     if _seq <= 0:
         log.info(f"auto-advance: append_event skipped/failed issue={issue_id} "
@@ -9958,7 +9960,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
         from src.api.a2a_dispatch import run_a2a_dispatch
         _res = run_a2a_dispatch(
             repo_key, _seq, next_role, _evt,
-            skill_name=str(_next_node.get("skill") or ""),
+            skill_name=_next_skill,
             skill_id=int(_next_node.get("skill_id") or 0),
             skill_path=str(_next_node.get("skill_path") or ""),
             issue_number=issue_number, repository=repository,

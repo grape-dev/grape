@@ -34,6 +34,12 @@ A2A_DISPATCH_STORM_THRESHOLD = int(os.getenv("A2A_DISPATCH_STORM_THRESHOLD", "2"
 ISSUE_NODE_INFLIGHT_REASON = "issue_node_inflight_mutex"
 _ISSUE_NODE_AGENT = "issue"
 
+# Issue #7120：同 Issue 编码在途互斥。排队中的编码事件不占阶段守卫，新的非排队
+# 编码派发会通过守卫并落成第二条事件，排队事件 drain 后形成两个编码会话并行。
+# 命中即拒绝新派发，并在响应/审计里给出在途会话的 task id 与分支。
+CODING_NODE_INFLIGHT_REASON = "coding_node_inflight_mutex"
+_CODING_AGENT = "coding"
+
 # running/dispatched 视为活跃；queued 走 #1667 排队语义，不计入下游 running 判定。
 _ACTIVE_STATUS = ("running", "dispatched")
 # 仅 completed 计入时间窗去重；failed/cancelled/timeout 属失败/取消，应允许立即重试。
@@ -430,13 +436,79 @@ def detect_dispatch_storm(repo_key: str, issue_number, target_agent: str,
     return {"count": count, "alerted": alerted, "window": window}
 
 
+def _find_inflight_coding_node(repo_key: str, issue_number, exclude_seq: int = 0) -> dict:
+    """同单在途编码事件查询（fail-open：查询失败返回 {}，不误杀派发）。"""
+    try:
+        from src.api.event_store import find_inflight_issue_node
+        return find_inflight_issue_node(
+            repo_key, f"#{issue_number}", exclude_seq=exclude_seq,
+            agent_type=_CODING_AGENT) or {}
+    except Exception as e:  # noqa: BLE001 - 查询失败按无在途放行
+        log.warning(f"A2A guard: coding in-flight query failed: {e}")
+        return {}
+
+
+def _coding_branch_hint(issue_number, pr_number) -> str:
+    """在途编码会话的开发分支名（``feat/issue-<n>[-pr-<p>]``，失败返空）。
+
+    分支命名复用交付侧 ``repogit._issue_branch``，避免两处各持一份命名约定。
+    """
+    try:
+        from src.kernel.issue_ident import native_issue_number
+        from src.domains.runtime.engine.repogit import _issue_branch
+        num = native_issue_number(issue_number)
+        if not num:
+            return ""
+        return _issue_branch(num, pr_number)
+    except Exception:  # noqa: BLE001 - 提示分支推导失败不阻断互斥
+        return ""
+
+
+def _inflight_coding_hint(issue_number, inflight: dict) -> dict:
+    """在途编码会话的 task id / 分支提示（best-effort，缺失留空不伪造）。"""
+    seq = int((inflight or {}).get("seq") or 0)
+    task_id = ""
+    if seq > 0:
+        try:
+            from src.domains.runtime import public as runtime_public
+            task_id = str(runtime_public.latest_task_id_for_event(seq) or "")
+        except Exception as e:  # noqa: BLE001 - 提示读取失败不影响互斥判定
+            log.debug(f"A2A guard: inflight coding task lookup failed seq={seq}: {e}")
+    return {"inflight_seq": seq,
+            "inflight_task_id": task_id,
+            "inflight_branch": _coding_branch_hint(
+                issue_number, (inflight or {}).get("pr_number") or "")}
+
+
+def _inflight_coding_holder(repo_key: str, issue_number: str,
+                            inflight: dict) -> dict | None:
+    """在途编码事件存在 → 返回带 task id/分支提示的 cross_channel_active holder。
+
+    无在途事件返回 None；holder 标记 ``mutex_reason``，由调用方落 ``event_skipped``
+    留痕。目标为 coding 的判定由调用点在进入本函数前完成。
+    """
+    if not inflight:
+        return None
+    from src.api.event_store import make_stage_guard_holder
+    holder = make_stage_guard_holder(
+        repo_key, f"#{issue_number}", _CODING_AGENT,
+        seq=inflight.get("seq") or 0,
+        created_at=inflight.get("created_at", ""),
+        event_type=inflight.get("event_type", ""),
+        status=inflight.get("status", ""))
+    holder.update(_inflight_coding_hint(issue_number, inflight))
+    holder["mutex_reason"] = CODING_NODE_INFLIGHT_REASON
+    return holder
+
+
 def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              scene_id: str, *, title: str, summary: str,
                              payload: dict, actor: str = "", status: str = "running",
                              context_key: str = "", idempotency_key: str = "",
                              fingerprint: str = "",
                              window_seconds: int | None = None,
-                             exclude_seq: int = 0, entity_type: str = ""):
+                             exclude_seq: int = 0, entity_type: str = "",
+                             skill: str = ""):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
     在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``
@@ -454,10 +526,15 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
       issue_updated/a2a 在跑事件持有阶段守卫，复用已有执行、不新建事件。
       Issue #6892：目标为 issue 节点且同单任意场景存在在途 issue 节点时同样命中
       该 kind（holding 由 ``event_skipped`` 的 ``issue_node_inflight_mutex`` 留痕）。
+      Issue #7120：目标为 coding 且同单存在在途编码事件（含 queued）时同样命中
+      （holding 由 ``event_skipped`` 的 ``coding_node_inflight_mutex`` 留痕，并带
+      在途 task id / 分支）。
 
     Issue #4909：``fingerprint`` 非空时在落库前做台账原子占位
     （``UNIQUE(repo_key, fingerprint)``），成功后绑定本次事件 seq；落库失败释放
     占位，避免空占位在窗口内阻塞后续派发。
+
+    ``skill`` 随 running 事件落 events.skill，使其与派发快照一致；缺省空串。
     """
     from src.kernel.session_manager import db_lock
     from src.api.event_store import append_event
@@ -510,6 +587,24 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                             f"event_type={_holder['event_type']} "
                             f"scene={_inflight_issue.get('scene_id', '')}"))
                 return "cross_channel_active", _holder
+        # Issue #7120：同单编码在途互斥。排队中的编码事件不占阶段守卫，仅靠
+        # claim_stage_guard 会漏掉并落成第二条编码事件。命中即拒绝新派发并在审计里
+        # 留下在途会话的 task id 与分支。
+        if str(target_agent or "").strip().lower() == _CODING_AGENT:
+            _holder = _inflight_coding_holder(
+                repo_key, issue_number,
+                _find_inflight_coding_node(repo_key, issue_number, exclude_seq))
+            if _holder:
+                record_skip(
+                    repo_key, issue_number, _CODING_AGENT,
+                    CODING_NODE_INFLIGHT_REASON,
+                    detail=(f"target={target_agent} "
+                            f"held_by_seq={_holder.get('seq', 0)} "
+                            f"task_id={_holder.get('inflight_task_id', '')} "
+                            f"branch={_holder.get('inflight_branch', '')} "
+                            f"status={_holder.get('status', '')} "
+                            f"event_type={_holder.get('event_type', '')}"))
+                return "cross_channel_active", _holder
         # Issue #5119：跨通道阶段在跑互斥。issue_updated 落库侧已抢占同一张
         # event_active_guard；a2a 通道此前无条件豁免，导致双通道可各起一个
         # runtime。这里与 issue_updated 共用 claim_stage_guard：抢不到即复用已有
@@ -549,6 +644,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 scene_id=scene_id,
                 entity_type=entity_type,
                 idempotency_key=idempotency_key,
+                skill=skill,
             )
         except Exception:
             if fingerprint:

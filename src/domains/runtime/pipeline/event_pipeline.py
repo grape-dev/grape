@@ -3717,6 +3717,18 @@ def _validate_dispatch_env_contract(env_extra: dict, evt: dict, repo_key: str,
     return {"missing": missing, "corrected": corrected}
 
 
+def _set_work_branch_env(env_extra: dict, work_branch: str) -> None:
+    """写入已确定的 ``GRAPE_WORK_BRANCH`` 并清掉缺失/故障标记。
+
+    基线一旦有确定值，解析过程中留下的 ``GRAPE_WORK_BRANCH_MISSING`` /
+    ``GRAPE_WORK_BRANCH_RESOLVE_FAILED`` 都不再成立，必须同时清掉，避免快照
+    同时出现「有基线」与「缺基线」两个矛盾信号。
+    """
+    env_extra["GRAPE_WORK_BRANCH"] = work_branch
+    env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
+    env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+
+
 def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
                             where: str = "") -> None:
     """Issue #6299：解析并注入场景基线 ``GRAPE_WORK_BRANCH``（派发/重派/直连同源）。
@@ -3740,14 +3752,96 @@ def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
                     f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}")
         return
     if _wb:
-        env_extra["GRAPE_WORK_BRANCH"] = _wb
-        # 实际值就位后，解析过程中留下的缺失/故障标记已不成立，必须清掉，
-        # 避免快照同时出现「有基线」与「缺基线」两个矛盾信号。
-        env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
-        env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+        _set_work_branch_env(env_extra, _wb)
     else:
         env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
         env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+
+
+def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
+                                    issue_id: str = "", agent_type: str = "",
+                                    where: str = "") -> None:
+    """Issue #7017：派发 env 契约统一解析基线三元并显式标注冲突。
+
+    场景声明的需求目标交付分支、注入的 ``GRAPE_WORK_BRANCH``、派发快照的
+    ``target_base_ref`` 由同一解析入口收敛：冲突/未声明/`target_base_sha` 不可解析
+    都写入可区分的 ``GRAPE_BASELINE_REASON`` 并按优先级把 ``GRAPE_WORK_BRANCH``
+    收敛到唯一确定性基线，禁止下游静默择一。仅 coding 交付任务消费 PR base，故只对
+    coding 生效，避免给 QA/审查任务增加无关告警。
+    """
+    if str(agent_type or "").strip().lower() != "coding":
+        return
+    from src.kernel.baseline_resolution import (
+        ANNOTATION_CONFLICT_FIELD, ANNOTATION_PRIORITY_FIELD, ANNOTATION_REASON_FIELD,
+        ANNOTATION_SOURCE_FIELD, ANNOTATION_VALUES_FIELD, REASON_ALIGNED,
+        resolve_dispatch_baseline,
+    )
+    _scene_wb = ""
+    if repo_key:
+        try:
+            from src.domains.runtime.engine.repogit import _read_scene_work_branch
+            _scene_wb = (_read_scene_work_branch(
+                repo_key, issue_id,
+                scene_id=str(env_extra.get("GRAPE_SCENE_ID") or "")) or "").strip()
+        except Exception as _b_e:  # noqa: BLE001 - 场景读取失败按未声明处理
+            log.debug(f"Pipeline env ({where or '-'}): scene work branch lookup "
+                      f"failed repo={repo_key}: {_b_e}")
+    _payload = evt.get("payload") if isinstance(evt, dict) else {}
+    if not isinstance(_payload, dict):
+        _payload = {}
+    try:
+        from src.kernel.sha_snapshot import target_base_ref_from_payload
+        _target_ref = (str(env_extra.get("GRAPE_TARGET_BASE_REF") or "").strip()
+                       or target_base_ref_from_payload(_payload))
+    except Exception:  # noqa: BLE001 - 引用解析失败按未声明处理
+        _target_ref = str(env_extra.get("GRAPE_TARGET_BASE_REF") or "").strip()
+    try:
+        _resolution = resolve_dispatch_baseline(
+            delivery_ref=_scene_wb,
+            work_branch=str(env_extra.get("GRAPE_WORK_BRANCH") or ""),
+            target_base_ref=_target_ref,
+            resolved_sha=str(env_extra.get("GRAPE_TARGET_BASE_SHA") or ""),
+            sha_source=str(env_extra.get("GRAPE_TARGET_BASE_SHA_SOURCE") or ""),
+            sha_error=str(env_extra.get("GRAPE_TARGET_BASE_SHA_ERROR") or ""))
+    except Exception as _r_e:  # noqa: BLE001 - 解析失败不阻断 env 组装
+        log.warning(f"Pipeline env ({where or '-'}): baseline resolve failed "
+                    f"repo={repo_key or '-'}: {_r_e}")
+        return
+    env_extra["GRAPE_BASELINE_REASON"] = _resolution.get(ANNOTATION_REASON_FIELD, "")
+    env_extra["GRAPE_BASELINE_SOURCE"] = _resolution.get(ANNOTATION_SOURCE_FIELD, "")
+    env_extra["GRAPE_BASELINE_PRIORITY"] = _resolution.get(ANNOTATION_PRIORITY_FIELD, "")
+    env_extra["GRAPE_BASELINE_RESOLVED_REF"] = str(
+        _resolution.get("target_base_ref") or "")
+    env_extra["GRAPE_BASELINE_CONFLICT"] = (
+        "1" if _resolution.get(ANNOTATION_CONFLICT_FIELD) else "")
+    try:
+        env_extra["GRAPE_BASELINE_VALUES"] = json.dumps(
+            _resolution.get(ANNOTATION_VALUES_FIELD) or {}, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 - 序列化失败只丢标注细节，不阻断
+        pass
+    _resolved_ref = env_extra["GRAPE_BASELINE_RESOLVED_REF"]
+    _injected = str(env_extra.get("GRAPE_WORK_BRANCH") or "").strip()
+    if _resolved_ref:
+        # 收敛到唯一确定性基线；基线有值后缺失/故障标记不再成立，必须同步清掉。
+        _set_work_branch_env(env_extra, _resolved_ref)
+    if _resolved_ref and not _target_ref:
+        env_extra["GRAPE_TARGET_BASE_REF"] = _resolved_ref
+    _reason = _resolution.get(ANNOTATION_REASON_FIELD)
+    if _reason in ("baseline_conflict", "baseline_undeclared"):
+        log.warning(
+            "DISPATCH_BASELINE_%s repo=%s seq=%s agent=%s resolved=%s "
+            "delivery=%s work=%s target_base_ref=%s sha=%s error=%s",
+            str(_reason or "-").upper(),
+            repo_key or "-", (evt or {}).get("seq", "-") or "-",
+            agent_type or "-", _resolved_ref or "-",
+            _scene_wb or "-", _injected or "-", _target_ref or "-",
+            str(env_extra.get("GRAPE_TARGET_BASE_SHA") or "-")[:12],
+            _resolution.get("target_base_sha_error") or "-")
+    elif _reason != REASON_ALIGNED:
+        log.debug(
+            "DISPATCH_BASELINE_%s repo=%s resolved=%s error=%s",
+            str(_reason or "-").upper(), repo_key or "-", _resolved_ref or "-",
+            _resolution.get("target_base_sha_error") or "-")
 
 
 # Issue #5317：QA 任务执行的仓库脚本（如 `scripts/check-all.sh`）按 `GRAPE_PYTHON`
@@ -4836,6 +4930,7 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             payload=_qa_payload, status="pending",
             scene_id=scene_id,
             entity_type="pull_request",
+            skill=str(qa_skill or ""),
         )
         log.info(f"Pipeline: PR subscription extra dispatch seq={seq} scene={scene_id}")
         # 分派执行（Phase 3 #699）：broadcast/direct 统一 enqueue 入队，
@@ -5129,6 +5224,7 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
             summary=f"订阅触发: {event_type} → {agent_type}（主路由: {main_agent}）",
             payload=_sub_payload, status="pending",
             entity_type=_sub_entity_type,
+            skill=str(skill_name or ""),
         )
         log.info(f"Pipeline subscription: event created seq={seq} agent={agent_type}")
         # 执行分派（Phase 3 #699）：direct 即时执行已移除，统一入队
@@ -10087,6 +10183,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # Issue #4819：派发快照是子进程 env 的事实源，装配末尾收敛仓库身份并校验编号契约。
     _validate_dispatch_env_contract(env_extra, evt, repo_key, seq=seq,
                                     agent_type=agent_type)
+    # Issue #7017：基线三元统一解析入口（与 a2a 派发同源），冲突时显式标注并收敛。
+    _inject_baseline_resolution_env(env_extra, evt, repo_key, issue_id, agent_type,
+                                    where="enqueue")
     _inject_task_python_env(env_extra, agent_type)
     # Issue #5999：soul-only 任务标记（worker/direct 物化侧据此显式跳过技能物化与
     # #617 agent_type 回退）；task.skill 保持空串。短哈希仅作任务侧留痕（不建表）。
@@ -10668,6 +10767,9 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env")
     _inject_scene_env(env, repo_key, issue_id, agent_type,
                       scene_id_override=scene_id_override)
+    # Issue #7017：重派/重建 env 走同一基线三元解析入口，口径与 enqueue 一致。
+    _inject_baseline_resolution_env(env, {}, repo_key, issue_id, agent_type,
+                                    where="build_task_env")
     try:
         # Issue #6471：与 direct/webhook 同源，resolve→augment→inject 收敛到单一
         # helper（coding 才注入 GRAPE_TARGET_REPO*）；解析一次同时喂给 linked 集合
@@ -12312,6 +12414,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
                  "context": "智能推荐完成，重派执行完整工作流"},
         status="pending",
         entity_type="issue",
+        skill=_entry_skill,
     )
     log.info(f"智能推荐重派: event created, seq={seq}, role={_role}")
 

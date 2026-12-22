@@ -318,7 +318,12 @@ CREATE TABLE IF NOT EXISTS issue (
     skip_terminal_sre INTEGER NOT NULL DEFAULT 0,       -- 组织下派默认跳过末尾 SRE
     no_dispatch      INTEGER NOT NULL DEFAULT 0,        -- Issue #6715：建单 trigger_pipeline=false 持久化，issue_opened 派发读此标记跳过
     created_at       TEXT DEFAULT (datetime('now')),
-    completed_at     TEXT DEFAULT NULL
+    completed_at     TEXT DEFAULT NULL,
+    review_points    TEXT DEFAULT '',
+    review_refs      TEXT DEFAULT '',
+    -- Issue #7074：review-pass 在 processing/末节点归一写入的可回读 pass 快照
+    -- （JSON：result/status/round/head/evidence/waiver/at）。
+    review_pass_record TEXT DEFAULT ''
 )
 """
 

@@ -16,6 +16,8 @@ from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
+from src.kernel.handoff_instruction import (
+    HANDOFF_EVALUATION_TYPES, HANDOFF_TEMPLATE_VALUES)
 from src.kernel.git_ref import validate_branch_name, validate_source_ref
 from src.kernel.tags import MAX_TAGS, encode_tags, prepare_tags, suggest_tags
 
@@ -3534,12 +3536,20 @@ def get_scene_detail(scene_id: str, repo: str = "",
     _res = resolve_scene_targets(resolved_id, repo_key=repo_key, cfg=cfg,
                                  operator_id=user.get("id") or 0)
     nodes = _res.get("nodes") or cfg.get("nodes") or []
+    _ao = cfg.get("advanced_options") or {}
+    # 承接 agent 需要读到场景的交办尾句声明；custom_fields 可能含密钥，不回显。
+    _declared_options = {
+        "work_branch": _ao.get("work_branch", "") or "",
+        "a2a_tail_template": _ao.get("a2a_tail_template", "") or "",
+        "evaluation_type": _ao.get("evaluation_type", "") or "",
+    }
     return {"id": resolved_id, "name": cfg["name"], "nodes": nodes,
             "available_nodes": list(_res.get("available_nodes") or []),
             "valid_targets": list(_res.get("valid_targets") or []),
             "display_name": cfg.get("display_name") or cfg["name"],
             "onboarding": cfg.get("onboarding", ""),
-            "scene_type": cfg.get("scene_type", "standard")}
+            "scene_type": cfg.get("scene_type", "standard"),
+            "advanced_options": _declared_options}
 @router.get("/skills/{agent_type}", operation_id="scenes_skills_for_agent", summary="List skills for agent type", description="Lists selectable skills for an agent type (search + scope filter + paging). Response contract: each skill item exposes (skill_id, scope, skill_name) which together form the unique selection key for frontend consumers — official/repo/user scoped skills may share the same skill_name, so skill_name alone MUST NOT be used as a selection/cache key.")
 def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user_or_api_key),
                           q: str = "", scope: str = "", repo: str = "",
@@ -3690,6 +3700,8 @@ class SceneNodeInput(BaseModel):
     tag: str = ""
     skill: str = ""
     skill_id: int = 0  # Issue #979：权威技能标识（三档同名派发锁定）；0=仅名字（老场景，派发按名降级）
+    # Issue #7085：issue 节点的评测类型声明（A2A 交办尾句模板解析读取本字段）。
+    evaluation_type: str = ""
     # Issue #5999：自定义 Soul（人格 + 任务指令 + 输出偏好），≤20000 字符；skill 或 soul 至少其一。
     soul: str = ""
     soul_name: str = ""
@@ -5761,6 +5773,23 @@ class AdvancedOptionsRequest(BaseModel):
     work_branch: str = "main"
     custom_fields: list = []   # [{name: str, value: str, is_secret: bool?, scope?: list}]
     linked_repos: list = []    # [{repo_key: str, branch: str}] — Issue #242
+    # Issue #7085：交办尾句模板声明。None=保留库内既有声明（旧客户端全量保存不会抹掉），
+    # ""=清除声明并回退默认模板。
+    a2a_tail_template: str | None = None
+    evaluation_type: str | None = None
+
+
+def _normalize_handoff_declaration(name: str, value, allowed: frozenset[str],
+                                   keep: str = "") -> str:
+    """归一交办尾句声明；None 保留既有值，非法取值 400。"""
+    if value is None:
+        return keep
+    normalized = str(value or "").strip().lower().replace("-", "_")
+    if normalized and normalized not in allowed:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"{name} 非法，可选值: {'/'.join(sorted(allowed))}（留空表示未声明）"})
+    return normalized
 
 
 def _validate_linked_repo_access(user: dict, linked_repos: list) -> None:
@@ -5891,6 +5920,8 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
             "work_branch": opts.get("work_branch", "main") or "main",
             "custom_fields": _fields,
             "linked_repos": opts.get("linked_repos", []) or [],
+            "a2a_tail_template": opts.get("a2a_tail_template", "") or "",
+            "evaluation_type": opts.get("evaluation_type", "") or "",
         }
     # linked_repos 也可能存在独立列中（create_scene 直接写入）
     _linked_repos = []
@@ -5901,7 +5932,8 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
             _linked_repos = _scene.get("linked_repos") or []
     except Exception:
         pass
-    return {"work_branch": "main", "custom_fields": [], "linked_repos": _linked_repos}
+    return {"work_branch": "main", "custom_fields": [], "linked_repos": _linked_repos,
+            "a2a_tail_template": "", "evaluation_type": ""}
 
 # ===== Issue #885: 场景自定义变量密钥字段按需取回明文（对齐 #474 reveal 模式）=====
 # GET advanced-options 已收敛为占位（is_secret → value:"" + has_value）；
@@ -6173,11 +6205,21 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         if _f.get("name") not in _preset_decl_map:
             _f["preset"] = False
 
+    _a2a_tail_template = _normalize_handoff_declaration(
+        "a2a_tail_template", body.a2a_tail_template,
+        HANDOFF_TEMPLATE_VALUES, str(_old_ao.get("a2a_tail_template") or ""))
+    _evaluation_type = _normalize_handoff_declaration(
+        "evaluation_type", body.evaluation_type,
+        HANDOFF_EVALUATION_TYPES, str(_old_ao.get("evaluation_type") or ""))
     opts = {
         "work_branch": body.work_branch.strip(),
         "custom_fields": _custom_fields,
         "linked_repos": _linked_repos,
     }
+    if _a2a_tail_template:
+        opts["a2a_tail_template"] = _a2a_tail_template
+    if _evaluation_type:
+        opts["evaluation_type"] = _evaluation_type
     opts_json = _json.dumps(opts, ensure_ascii=False)
     now = datetime.now(timezone.utc).isoformat()
 
@@ -6203,6 +6245,10 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
     except Exception as e:
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 
+    # 交办尾句模板经 advanced_options 下发，读侧 get_pipeline_config 有进程缓存；
+    # 不失效会让模板切换滞后一个 TTL。
+    from src.api.pipeline_config import invalidate_scene_cache
+    invalidate_scene_cache(scene_id, repo_key)
     log.info(f"Advanced options saved: scene={scene_id} repo={repo_key} work_branch={body.work_branch} linked_repos={len(_linked_repos)}")
     # 写路径立即失效场景缓存（含该仓库的 PR 订阅批量键），避免派发在 TTL 窗口内按旧 work_branch 匹配。
     try:

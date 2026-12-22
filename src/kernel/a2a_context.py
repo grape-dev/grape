@@ -7,6 +7,8 @@ import hashlib
 import json
 from typing import Any
 
+from src.kernel.handoff_instruction import strip_instruction_tail
+
 
 def _ctx_text(value: Any) -> str:
     """把调用方给的 context / 幂等键归一成可哈希的文本。
@@ -38,12 +40,16 @@ def a2a_context_key(idempotency_key: str = "", context: Any = "") -> str:
       交办上下文（如 T3 补测 vs PR 交付），避免被同 issue+agent 去重吞掉；
     - 两者皆空：返回 ""（保持 #587 的 issue+agent 旧去重语义）。
 
-    context 允许对象/数组（见 `_ctx_text`）；纯字符串走原路径，键值不变。
+    context 允许对象/数组（见 `_ctx_text`）；字符串 context 先剥离已知交办尾句
+    模板再摘要（Issue #7085），其余字符串键值不变。
     """
     _k = _ctx_text(idempotency_key)
     if _k:
         return f"idem:{_k}"
-    _c = _ctx_text(context)[:500]
+    _c = _ctx_text(context)
+    if isinstance(context, str):
+        _c = strip_instruction_tail(_c)
+    _c = _c[:500]
     if _c:
         return "ctx:" + hashlib.sha256(_c.encode("utf-8")).hexdigest()[:16]
     return ""

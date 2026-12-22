@@ -882,7 +882,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "") -> dict:
+                       root_cause: str = "", worktree_archive=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1039,7 +1039,27 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
+    # Issue #7091：交付物归档取证（归档路径/快照标识或工作区仍保留），供恢复与审计。
+    _wa = _sanitize_worktree_archive(worktree_archive)
+    if _wa:
+        info["worktree_archive"] = _wa
     return info
+
+
+def _sanitize_worktree_archive(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+    out = {}
+    for flag in ("worktree_preserved", "reset_deferred"):
+        if flag in value:
+            _v = _coerce_bool(value.get(flag))
+            if _v is not None:
+                out[flag] = _v
+    for key in ("archive_path", "snapshot_id", "archived_at", "reset_reason"):
+        _v = _clip(value.get(key), MAX_MESSAGE)
+        if _v:
+            out[key] = _v
+    return out
 
 
 def parse_failure_info(raw) -> dict:
@@ -1077,6 +1097,10 @@ def parse_failure_info(raw) -> dict:
     # Issue #6696：worker 上下文与可恢复标记随 failure_info 读取保留。
     if isinstance(data.get("worker_context"), dict) and data.get("worker_context"):
         out["worker_context"] = data.get("worker_context")
+    # Issue #7091：交付物归档取证随失败/取消终态保留，读侧不被丢弃。
+    _wa = _sanitize_worktree_archive(data.get("worktree_archive"))
+    if _wa:
+        out["worktree_archive"] = _wa
     if "recoverable" in data and data.get("recoverable") is not None:
         out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:

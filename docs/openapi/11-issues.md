@@ -124,6 +124,8 @@ Issue 对象字段：
 | `description` | string | 否 | 任务描述（将成为 Issue body） |
 | `repo_key` | string | 否 | 仓库（缺省按 `{owner}/{repo}` 拼） |
 | `assignee` | string | 否 | 责任人 GitCode 用户名，默认当前用户 |
+| `priority` | int | 否 | 企业空间优先级 ID（正整数）。仅原生声明映射的平台（GitCode 企业空间）支持并转发为 `issue_severity`；其它平台显式传值返回 422，不再静默落默认值。省略=平台默认 |
+| `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串，需与空间高级 Issue 设置一致）。仅 GitCode 企业空间支持；其它平台显式传值返回 422。省略=平台默认 |
 | `scene_id` | string | 否 | 关联场景 ID |
 | `is_subtask_mode` | int | 否 | 0/1 多任务模式 |
 
@@ -458,13 +460,13 @@ Issue 对象字段：
 
 > 原 `/api/tasks/awaiting-input` 迁移而来（`issue-explicit-awaiting-input-api-design.md`）：awaiting-input 只修改
 > **issue 状态**、与任务生命周期正交（单信号），故归属 issues，与 `clarifications`（历史）、`clarify`（用户回复）同组。
-> CLI：`grape issues awaiting-input --issue_id {issue_id} --json '{"questions":"..."}' --json-out`（operation_id=`issues_awaiting-input`）。
+> CLI：`grape issues awaiting-input --issue_id {issue_id} --json '{"questions":["问题1","问题2"]}' --json-out`（也接受 `{"questions":"问题1；问题2"}`；operation_id=`issues_awaiting-input`）。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT/`BOT_GITCODE_TOKEN` → 403） |
 | Path | `{issue_id}` int（需求卡片 id） |
-| Body | `{"questions": "...", "reason": "...", "issue_number": 0?}` |
+| Body | `{"questions": <string \| string[]>, "reason": "...", "issue_number": 0?}`（questions 接受字符串或字符串数组，数组按换行拼接、去空项；空/全空白返回 400，非字符串元素返回 422，均附格式示例） |
 | 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
 | 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下） |
 
@@ -753,6 +755,8 @@ Issue 对象字段：
 | `description` | string | 否 | 任务描述（将成为 Issue body） |
 | `repo_key` | string | 否 | 仓库（缺省按 `{owner}/{repo}` 拼） |
 | `assignee` | string | 否 | 责任人 GitCode 用户名，默认当前用户 |
+| `priority` | int | 否 | 企业空间优先级 ID（正整数）。仅原生声明映射的平台（GitCode 企业空间）支持并转发为 `issue_severity`；其它平台显式传值返回 422，不再静默落默认值。省略=平台默认 |
+| `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串，需与空间高级 Issue 设置一致）。仅 GitCode 企业空间支持；其它平台显式传值返回 422。省略=平台默认 |
 | `scene_id` | string | 否 | 关联场景 ID |
 | `is_subtask_mode` | int | 否 | 0/1 多任务模式 |
 
@@ -1120,13 +1124,13 @@ Issue 对象字段：
 
 > 原 `/api/tasks/awaiting-input` 迁移而来（`issue-explicit-awaiting-input-api-design.md`）：awaiting-input 只修改
 > **issue 状态**、与任务生命周期正交（单信号），故归属 issues，与 `clarifications`（历史）、`clarify`（用户回复）同组。
-> CLI：`grape issues awaiting-input --issue_id {issue_id} --json '{"questions":"..."}' --json-out`（operation_id=`issues_awaiting-input`）。
+> CLI：`grape issues awaiting-input --issue_id {issue_id} --json '{"questions":["问题1","问题2"]}' --json-out`（也接受 `{"questions":"问题1；问题2"}`；operation_id=`issues_awaiting-input`）。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT/`BOT_GITCODE_TOKEN` → 403） |
 | Path | `{issue_id}` int（需求卡片 id） |
-| Body | `{"questions": "...", "reason": "...", "issue_number": 0?}` |
+| Body | `{"questions": <string \| string[]>, "reason": "...", "issue_number": 0?}`（questions 接受字符串或字符串数组，数组按换行拼接、去空项；空/全空白返回 400，非字符串元素返回 422，均附格式示例） |
 | 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
 | 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下） |
 

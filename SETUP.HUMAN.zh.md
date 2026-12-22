@@ -315,3 +315,110 @@ pip install -r requirements.txt     # 依赖有变化时重装
 ```
 
 **国内网络**：源码改用 GitCode 镜像 `git clone https://gitcode.com/grape-dev/grape.git`；pip 依赖加国内镜像源。
+
+## 卸载与本地数据清理
+
+卸载分两档：**保留数据卸载**只移除程序，重装后账号、配置与业务数据仍在；**彻底清理**连同本地数据一起删除，**不可恢复**——执行前先备份 `data/`。
+
+### 停止服务
+
+| 安装方式 | 停止 |
+| --- | --- |
+| 脚本 / 源码（`git clone` 后 `python3 quickstart.py` 或 `python -m src.api.run`） | 前台启动按 `Ctrl-C`；后台启动用启动时打印的 pid：`kill <pid>`（Windows：`taskkill /PID <pid> /F`） |
+| Docker | `docker compose -f deploy/docker-compose.yml down` |
+
+pid 遗失时按端口定位（本机）：`ss -tlnp | grep -E ':3000|:8080'`，结束对应的 pid。开发形态 `python -m src.api.run --dev` 只监听 3000；生产形态 `python -m src.api.run` 监听 3000 与 8080；Docker 入口 nginx 监听 80，四进程监听 38080–38083。
+
+### 卸载程序
+
+| 安装方式 | 卸载 |
+| --- | --- |
+| 脚本 / 源码 | **保留数据卸载**：先把 `data/`、`.env`、`configs/` 迁出克隆目录（如 `../grape-keep/`），再删除克隆目录；**彻底清理**：直接 `rm -rf grape`，见下文「彻底清理」。 |
+| Docker | `docker compose -f deploy/docker-compose.yml down` 保留数据卷；加 `-v` 连数据卷一起删除 |
+
+`rm -rf grape` 会连同 `.venv/`、前端构建产物 `src/api/frontend/static-dist/`，以及目录内的 `data/`、`.env`、`configs/` 一并删除，因此它只属于彻底清理；保留数据卸载必须先迁出数据。
+
+### 本地数据与配置位置
+
+| 对象 | 位置 | 说明 |
+| --- | --- | --- |
+| SQLite 库 | `data/sessions.db` | 账号、场景、Issue / PR 等业务数据（`DEVOPS_DB_PATH` 可改路径） |
+| 数据库备份 | `data/backups/` | SQLite 迁移前的旧库备份（默认保留最近 5 份，`DB_BACKUP_KEEP` 可调） |
+| 环境与密钥 | `.env` | `JWT_SECRET` 等密钥与运行配置 |
+| 平台配置 | `configs/` | `login-whitelist.json`、`db-backend.json`、`server-config.json`、`oauth-providers.json` 等；`security.json`（JWT / 凭据密钥）、`email.json`、`platform-bots.json`、`runtime-config.json`、`admin.env`、`cubesandbox-config.json` 等为本机自建（被 `.gitignore` 忽略） |
+| 后台日志 | `logs/start.log` | `quickstart.py` 后台启动的日志 |
+| 前端产物 | `src/api/frontend/static-dist/` | `npm run build` 生成，重装后需重新构建 |
+| Docker 数据卷 | `grape-data` | 挂载到容器 `/app/data`，SQLite 库在该卷内 |
+| Docker 审计卷 | `grape-audit` | 挂载到容器 `/var/log/grape`，沙箱审计 JSONL |
+
+Docker 方式下 `configs/` 以目录挂载进容器，`.env` 由 compose 的 `env_file` 在容器**创建**时注入——`docker compose restart` 不会重读 `.env`，改动后需 `docker compose up -d` 重建容器；`data/` 落在数据卷里。注意 `JWT_SECRET` 不走 `env_file`，而由 compose 的 `${JWT_SECRET:?JWT_SECRET required}` 在 shell 插值中提供：手工 `docker compose up -d` 需先在 shell 里 export（或用 `python quickstart.py --docker`），只改仓库根 `.env` 不满足该插值，详见上文「生产与安全配置」§3。
+
+### 保留数据卸载
+
+停止并卸载程序（Docker 用 `down`，不加 `-v`），保留 `data/`、`.env`、`configs/`。脚本 / 源码形态的数据在克隆目录内，删目录前须按上文先把它们迁出克隆目录，重装后再放回。重装后旧账号、配置与数据仍在；`.env` 里的 `JWT_SECRET` 继续沿用，需要更换密钥时先停服务再改。
+
+### 彻底清理
+
+> ⚠️ **不可恢复**。先备份 `data/` 到克隆目录之外，避免后续 `rm -rf grape` 把备份一起删掉：
+>
+> ```bash
+> cp -a data "../grape-data.bak-$(date +%Y%m%d)"
+> ```
+>
+> Docker 形态的数据在卷里。`deploy/docker-compose.yml` 的 `grape-data` 卷没有声明 `name:`，Compose 会按项目目录（`deploy`）加前缀，实际卷名是 `deploy_grape-data`，裸名 `grape-data` 会挂到一个新建的空卷上导致备份为空。用项目内服务把卷数据流式打包到克隆目录之外（镜像需仍在，务必在 `down -v` 之前执行；`JWT_SECRET` 按上文先 export 或写进仓库根 `.env`）：
+>
+> ```bash
+> docker compose -f deploy/docker-compose.yml --env-file .env run --rm --no-deps -T grape-server \
+>   tar czf - -C /app data > "../grape-data.bak-$(date +%Y%m%d).tgz"
+> ```
+>
+> 参照既有备份指引 [help/self-host/03-upgrade-backup.md](help/self-host/03-upgrade-backup.md)，由 Compose 解析真实卷名，避免挂错卷。
+
+1. 按上文停止服务。
+2. 删除本地数据、日志与密钥：
+
+```bash
+rm -rf data logs
+rm -f .env
+```
+
+3. 删除你拷入 `configs/` 的本地配置（`.gitignore` 中列出的自建文件），随仓文件与 `*.example.json` 保留：
+
+```bash
+rm -rf configs/scenes
+rm -f configs/platform-bots.json configs/global-bot-token.json \
+      configs/login-whitelist.json configs/db-backend.json \
+      configs/db-backend.json.* configs/server-config.json \
+      configs/cubesandbox-config.json configs/runtime-config.json \
+      configs/patrol-config.json configs/vlm-config.json \
+      configs/grape-context.json configs/skill-description.json \
+      configs/project-templates.json configs/admin.env \
+      configs/scene-sync.json configs/email.json configs/crypto.json \
+      configs/security.json configs/*.local.json configs/SETUP-GUIDE.md
+```
+
+`configs/security.json` 含生产 JWT / 凭据密钥，`configs/email.json`、`configs/platform-bots.json`、`configs/runtime-config.json`、`configs/admin.env`、`configs/cubesandbox-config.json` 等均为本机自建，须一并删除。也可用 `git clean -fdX configs/` 一次性删除 `configs/` 下所有被 `.gitignore` 忽略的本地配置（只删忽略文件，随仓文件保留）。
+
+4. 删除程序：
+
+```bash
+rm -rf grape                                            # 脚本 / 源码
+docker compose -f deploy/docker-compose.yml down -v     # Docker：连同 grape-data、grape-audit 卷
+```
+
+### 验证卸载
+
+```bash
+# 端口不再监听（按平台取一条，均无输出；正则带数字边界，避免 :80 命中 :8080/:8000）
+ss -tlnp | grep -E ':(3000|8080|80|3808[0-3])([^0-9]|$)'                      # Linux
+lsof -nP -iTCP -sTCP:LISTEN | grep -E ':(3000|8080|80|3808[0-3])([^0-9]|$)'   # macOS
+netstat -ano | findstr /C:":3000 " /C:":8080 " /C:":80 " /C:":38080 " /C:":38081 " /C:":38082 " /C:":38083 "  # Windows
+
+# 彻底清理后数据与配置已删除（均无输出）
+ls data .env 2>/dev/null
+ls configs/security.json configs/email.json 2>/dev/null
+
+# Docker：无 grape 容器与数据卷（两条命令均无任何条目输出）
+docker ps -a --filter name=grape --format '{{.Names}}'
+docker volume ls --filter name=grape -q
+```

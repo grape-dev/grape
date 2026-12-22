@@ -4496,7 +4496,7 @@
           "git-repo"
         ],
         "summary": "Create issue",
-        "description": "Creates an issue (title/body/assignee).",
+        "description": "Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning).",
         "operationId": "gitrepo_issues_create",
         "parameters": [
           {
@@ -23743,7 +23743,7 @@
           "issues"
         ],
         "summary": "Create issue (unified entry)",
-        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
+        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, priority?, issue_type?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported on GitCode enterprise spaces and rejected with 422 on providers without a native mapping. The created issue is read back; a requested field that did not persist returns 422 with the created issue number. Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
         "operationId": "issues_create",
         "parameters": [
           {
@@ -23788,6 +23788,14 @@
                   "body": {
                     "type": "string",
                     "description": "Equivalent to `description`; either one persists as the issue body (description wins when both are set)."
+                  },
+                  "priority": {
+                    "type": "integer",
+                    "description": "Enterprise priority id (integer >= 1); GitCode enterprise spaces only, rejected with 422 elsewhere."
+                  },
+                  "issue_type": {
+                    "type": "string",
+                    "description": "Enterprise issue type name; GitCode enterprise spaces only, rejected with 422 elsewhere."
                   },
                   "assignee": {
                     "type": "string",
@@ -23960,7 +23968,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events. Issue #7088: top-level `priority`/`issue_type` are the VCS issue values read back through the same channel as `state`/`labels` (degraded to null/empty when the VCS read is unavailable).",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -36404,6 +36412,28 @@
             "type": "array",
             "title": "Linked Repos",
             "default": []
+          },
+          "a2a_tail_template": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A2A Tail Template"
+          },
+          "evaluation_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Type"
           }
         },
         "type": "object",
@@ -39361,6 +39391,39 @@
             ],
             "title": "Tmp Janitor Removed Bytes Total"
           },
+          "session_tmpdir_space_fallback_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Space Fallback Total"
+          },
+          "session_tmpdir_high_usage_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir High Usage Total"
+          },
+          "session_tmpdir_unavailable_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Unavailable Total"
+          },
           "codearts_tasks_residual_dirs": {
             "anyOf": [
               {
@@ -39737,6 +39800,39 @@
             ],
             "title": "Tmp Janitor Removed Bytes Total"
           },
+          "session_tmpdir_space_fallback_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Space Fallback Total"
+          },
+          "session_tmpdir_high_usage_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir High Usage Total"
+          },
+          "session_tmpdir_unavailable_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Unavailable Total"
+          },
           "codearts_tasks_residual_dirs": {
             "anyOf": [
               {
@@ -40088,6 +40184,30 @@
             "type": "string",
             "title": "Assignee",
             "default": ""
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue priority",
+            "description": "Explicit enterprise issue priority id (integer >= 1, matching the target space's advanced issue settings). Supported on GitCode enterprise spaces (forwarded as `issue_severity`); other providers reject it with 422 instead of silently keeping their default. Omit to leave the provider default.",
+            "examples": [
+              3
+            ]
+          },
+          "issue_type": {
+            "type": "string",
+            "title": "Issue type",
+            "description": "Explicit enterprise issue type name (non-empty string matching the target space's configured type, e.g. Task-任务). Supported on GitCode enterprise spaces (forwarded as `issue_type`); other providers reject it with 422. Omit to leave the provider default.",
+            "default": "",
+            "examples": [
+              "Task-任务"
+            ]
           },
           "allow_cross_issue": {
             "type": "boolean",
@@ -42270,6 +42390,11 @@
             "title": "Skill Id",
             "default": 0
           },
+          "evaluation_type": {
+            "type": "string",
+            "title": "Evaluation Type",
+            "default": ""
+          },
           "soul": {
             "type": "string",
             "title": "Soul",
@@ -42700,9 +42825,27 @@
       "TaskAwaitingInputBody": {
         "properties": {
           "questions": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
             "title": "Questions",
-            "default": ""
+            "description": "Clarification questions; accepts a string or a string array (array items are joined into one string, blank items dropped). e.g. {\"questions\": [\"问题1\", \"问题2\"]} or {\"questions\": \"问题1；问题2\"} (Issue #7155).",
+            "default": "",
+            "examples": [
+              [
+                "问题1",
+                "问题2"
+              ],
+              "问题1；问题2"
+            ]
           },
           "reason": {
             "type": "string",
@@ -43724,6 +43867,21 @@
           "evidence": {
             "type": "string",
             "title": "Evidence",
+            "default": ""
+          },
+          "waiver": {
+            "type": "string",
+            "title": "Waiver",
+            "default": ""
+          },
+          "round": {
+            "type": "integer",
+            "title": "Round",
+            "default": 0
+          },
+          "head_sha": {
+            "type": "string",
+            "title": "Head Sha",
             "default": ""
           },
           "pr_number": {
@@ -44835,6 +44993,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0e4ceabee6",
-  "x-generated-at": "2026-12-21T17:37:53.439322+00:00"
+  "x-source-commit": "524372df45",
+  "x-generated-at": "2026-12-22T04:58:27.924237+00:00"
 }

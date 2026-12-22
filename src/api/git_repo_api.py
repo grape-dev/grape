@@ -533,6 +533,27 @@ class IssueCreateBody(BaseModel):
     title: str
     body: str = ""
     assignee: str = ""
+    # Issue #7088：企业空间高级 Issue 字段。GitCode 以 issue_severity（优先级 ID
+    # 文本）与 issue_type 承载；未声明原生映射的平台显式传值会被拒绝。
+    priority: int | None = Field(
+        None,
+        title="Issue priority",
+        description="Explicit enterprise issue priority id (integer >= 1, matching "
+                    "the target space's advanced issue settings). Supported on GitCode "
+                    "enterprise spaces (forwarded as `issue_severity`); other providers "
+                    "reject it with 422 instead of silently keeping their default. "
+                    "Omit to leave the provider default.",
+        examples=[3],
+    )
+    issue_type: str = Field(
+        "",
+        title="Issue type",
+        description="Explicit enterprise issue type name (non-empty string matching "
+                    "the target space's configured type, e.g. Task-任务). Supported on "
+                    "GitCode enterprise spaces (forwarded as `issue_type`); other "
+                    "providers reject it with 422. Omit to leave the provider default.",
+        examples=["Task-任务"],
+    )
     allow_cross_issue: bool = Field(
         False,
         title="Allow cross-issue write",
@@ -4461,9 +4482,23 @@ def list_issues(owner: str, repo: str, state: str = Query("open"),
     return _data
 
 
-@router.post("/{owner}/{repo}/issues", operation_id="gitrepo_issues_create", summary="Create issue", description="Creates an issue (title/body/assignee).", openapi_extra=_write_idempotency_contract())
+@router.post("/{owner}/{repo}/issues", operation_id="gitrepo_issues_create", summary="Create issue", description="Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning).", openapi_extra=_write_idempotency_contract())
 def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
+    # Issue #7088：字段先归一/校验，未声明原生映射的平台在写前拒绝，避免静默默认值。
+    from src.domains.runtime.vcs.issue_create_fields import (
+        IssueFieldError, classify_issue_create_readback, issue_field_not_applied_detail,
+        prepare_issue_create_fields)
+    try:
+        _priority, _issue_type, _native_fields = prepare_issue_create_fields(
+            p, body.priority, body.issue_type)
+    except IssueFieldError as _field_err:
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "error_code": _field_err.code,
+            "field": _field_err.field,
+            "message": str(_field_err),
+        })
     # Issue #372 §30: issue body 追加 grape-auto-comment 标记
     _capability_guard(owner, repo, user, p, CAP_ISSUES_CREATE)
     _body = body.body or ""
@@ -4484,6 +4519,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
         _body = _body + "\n<!-- grape-auto-comment -->"
     neutral = {"title": body.title, "body": _body, "assignee": body.assignee}
     payload = translate_inbound(p, "issues", "create", neutral, {"owner_repo": f"{owner}/{repo}"})
+    payload.update(_native_fields)
     # P1（fixw11）：create 套用 gitee v5 owner-path 契约（与 update 同款机制，
     # 复用 _issue_write_url/ISSUE_UPDATE_OWNER_PATH+ISSUE_BODY_REPO_BARE 能力位，
     # 勿另造）：POST /repos/{owner}/issues（路径无 repo 段，恒 404 'project or
@@ -4499,6 +4535,31 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
                          if (_is_delegated_agent_caller(user) and body.assignee) else [])
     _write_token = _delegated_write_token(user, owner, repo, p, _delegated_fields)
     resp = _vcs_req(p, "POST", _url, _write_token, payload)
+    # Issue #7088：上游可能 200 静默忽略字段 → 写后回读是唯一可信判据。先算出
+    # 不一致，但要等台账入账后再抛 422：已建单必须可按号对账，不能脱离台账。
+    _field_not_applied = None
+    _rb_num = None
+    if _native_fields:
+        if isinstance(resp, dict):
+            _rb_num = resp.get("number") or resp.get("iid") or resp.get("id")
+        if _rb_num in (None, ""):
+            log.warning(f"create_issue field readback skipped (no issue number) "
+                        f"{owner}/{repo} provider={p}")
+        else:
+            _rb_issue = None
+            try:
+                _rb_issue = _vcs_req(
+                    p, "GET", _vcs_url(owner, repo, f"/issues/{_rb_num}", None, p),
+                    _write_token)
+            except Exception as _rb_err:
+                log.warning(f"create_issue field readback unavailable "
+                            f"{owner}/{repo}#{_rb_num}: {_rb_err}")
+            else:
+                _field_not_applied, _rb_unavailable = classify_issue_create_readback(
+                    _rb_issue, _priority, _issue_type)
+                if _rb_unavailable:
+                    log.warning(f"create_issue field readback unavailable "
+                                f"{owner}/{repo}#{_rb_num}")
     # Issue #453 代发台账（S12 写入点1）：建 Issue 入账，webhook 回流按编号对账
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
@@ -4508,6 +4569,10 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
                         content_hash=content_hash_md5(_body))
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_issue) failed: {_e}")
+    if _field_not_applied:
+        raise HTTPException(
+            status_code=422,
+            detail=issue_field_not_applied_detail(_rb_num, _field_not_applied))
     return resp
 
 
@@ -6879,6 +6944,13 @@ def _pr_comment_channel_closed_detail(number: int, *, linked_number: int | None,
     detail["linked_issue_error_code"] = code
     detail["error_code"] = code if fallback_requested else "pr_comment_channel_closed"
     detail["reason"] = detail["error_code"]
+    # Issue #7007: a 405 is a decided terminal state, not a transient 422; reconciliation
+    # degrades to the linked Issue comment or the local ledger instead of retrying the PR
+    # comment, which can never succeed on this channel.
+    detail["error_class"] = "not_commentable"
+    detail["not_commentable"] = True
+    detail["retryable"] = False
+    detail["degrade_to"] = ["linked_issue_comment", "local_ledger"]
     return detail
 
 

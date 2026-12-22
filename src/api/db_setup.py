@@ -13575,6 +13575,22 @@ register_migration(
     post_check=_post_tmp_janitor_metrics_columns,
 )
 
+# Issue #7146：会话临时根空间预检指标列。worker 无 /metrics 端点，回退/高占用/阻断
+# 计数必须随心跳落库才能由控制面按 host 转序列（同 #4445/#5370）。
+from src.domains.runtime.migrations.session_tmpdir_metrics_columns import (
+    add_session_tmpdir_metrics_columns as _fn_session_tmpdir_metrics_columns,
+    verify_session_tmpdir_metrics_columns as _post_session_tmpdir_metrics_columns,
+)
+register_migration(
+    # 取号 202612210004：202612210003 已被 issue7074 review-pass 快照列合入占用（同号异名台账会永久跳过）。
+    version="202612210004",
+    name="issue7146-session-tmpdir-metrics-columns",
+    kind="safe",
+    fn=_fn_session_tmpdir_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_session_tmpdir_metrics_columns,
+)
+
 # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 目录残留指标列。
 # worker 最小依赖不含 prometheus_client（Issue #2923）且无 /metrics 端点——
 # 进程内 Gauge 在真实拓扑永不暴露，GrapeCodeartsTasksResidualHigh 永不触发。
@@ -15784,3 +15800,19 @@ _NEW_TABLES.extend([
     ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
     ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
 ])
+# ===== Issue #7074：review-pass 可回读快照列（202612210003）=====
+# review-pass 的 processing / 末节点归一分支此前只改 status，不落任何可回读字段；
+# 本列存 pass 快照，供 issues detail.review_point 投影轮次/head/evidence/时间/结果。
+# 取号 202612210003：202612160006 已被 issue6887 proc-orphan 指标列占用，同号异名会被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.issue_review_pass_record import (  # noqa: E402
+    add_review_pass_record_column as _fn_review_pass_record,
+    verify_review_pass_record_column as _post_review_pass_record,
+)
+register_migration(
+    version="202612210003",
+    name="issue7074-review-pass-record-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_review_pass_record,
+    post_check=_post_review_pass_record,
+)
