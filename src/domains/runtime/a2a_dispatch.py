@@ -6,7 +6,7 @@ from src.domains.runtime.slotted_state import build_annotations, init_slotted
 class A2ADispatchDeps:
     """a2a 业务派发依赖的显式容器（替代路由侧的依赖名快照注入）。
 
-    路由层在调用前显式构造并传入；缺字段为 ``None``，访问未声明字段直接报错。
+    路由层在调用前显式构造并传入；声明字段全部为必需，缺字段或未声明字段在构造边界报错。
     """
     __slots__ = (
         "A2A_AGENT_NOT_IN_SCENE",

@@ -13,9 +13,15 @@ def build_annotations(slots, overrides=None):
     """Derive ``__annotations__`` from ``__slots__``; ``overrides`` narrows types.
 
     Unlisted fields default to ``Any`` so ``typing.get_type_hints`` can resolve
-    every entry (``Any`` is imported, unlike bare ``"Any"`` strings).
+    every entry (``Any`` is imported, unlike bare ``"Any"`` strings). An override
+    key that names no slot is rejected, so a typo cannot silently fall back to
+    ``Any`` on the field it was meant to type.
     """
     overrides = overrides or {}
+    stray = sorted(set(overrides) - set(slots))
+    if stray:
+        raise ValueError(
+            "annotation override(s) name no slot: " + ", ".join(stray))
     return {name: overrides.get(name, Any) for name in slots}
 
 

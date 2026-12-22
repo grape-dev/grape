@@ -215,8 +215,8 @@ def test_run_once_impl_invokes_segments_in_order(monkeypatch):
 
     expected = ["_run_once_env", "_run_once_start", "_run_once_stream",
                 "_run_once_stream_2", "_run_once_terminal"]
-    for name in expected:
-        monkeypatch.setattr(ex, name, _make(name))
+    monkeypatch.setattr(ex, "EXEC_CONTEXT_STAGE_FUNCS",
+                        tuple(_make(name) for name in expected))
 
     events = list(ex._run_once_impl("sid", "prompt"))
     assert calls == expected
@@ -241,10 +241,8 @@ def test_run_once_impl_short_circuits_on_segment_halt(monkeypatch):
         calls.append("later")
         yield ("event", "later")
 
-    monkeypatch.setattr(ex, "_run_once_env", _env)
-    monkeypatch.setattr(ex, "_run_once_start", _start)
-    for name in ("_run_once_stream", "_run_once_stream_2", "_run_once_terminal"):
-        monkeypatch.setattr(ex, name, _later)
+    monkeypatch.setattr(
+        ex, "EXEC_CONTEXT_STAGE_FUNCS", (_env, _start, _later, _later, _later))
 
     events = list(ex._run_once_impl("sid", "prompt"))
     assert calls == ["_run_once_env", "_run_once_start"]

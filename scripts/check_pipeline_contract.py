@@ -45,16 +45,28 @@ def _check_source(path: Path, needles: list[str]) -> list[str]:
 
 
 STAGE_SIGNATURES = {
-    "src/domains/runtime/pipeline/event_pipeline.py": ("state", (
-        "_stage_normalize", "_stage_admit", "_stage_admit_2",
-        "_stage_admit_3", "_stage_route", "_stage_guard", "_stage_dispatch",
-        "_stage_dispatch_2", "_stage_dispatch_3", "_stage_dispatch_4",
-    )),
-    "src/domains/runtime/agents/executor.py": ("ctx", (
-        "_run_once_env", "_run_once_start", "_run_once_stream",
-        "_run_once_stream_2", "_run_once_terminal",
-    )),
+    "src/domains/runtime/pipeline/event_pipeline.py": ("state", "PIPELINE_STAGE_FUNCS"),
+    "src/domains/runtime/agents/executor.py": ("ctx", "EXEC_CONTEXT_STAGE_FUNCS"),
 }
+
+
+def _constant_stage_names(tree: ast.Module, const_name: str) -> list[str]:
+    """Read the stage-name tuple a module declares as its single source of truth.
+
+    The gate derives the checked set from this constant instead of keeping a
+    parallel literal list, so a stage added to the module's canonical tuple is
+    enforced without editing the gate.
+    """
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if const_name not in targets:
+            continue
+        if not isinstance(node.value, (ast.Tuple, ast.List)):
+            break
+        return [e.id for e in node.value.elts if isinstance(e, ast.Name)]
+    return []
 
 
 def _check_stage_signatures(path: Path, tree: ast.Module,
@@ -122,9 +134,20 @@ def main() -> int:
         if path.exists():
             tree = ast.parse(path.read_text(encoding="utf-8"))
             errors += _check_module_state_bag(path, tree, rel)
-            expected_arg, names = STAGE_SIGNATURES.get(rel, ("", ()))
-            if names:
-                errors += _check_stage_signatures(path, tree, expected_arg, names)
+            expected_arg, const_name = STAGE_SIGNATURES.get(rel, ("", ""))
+            if expected_arg:
+                names = _constant_stage_names(tree, const_name)
+                rel_path = path.relative_to(ROOT)
+                if not names:
+                    errors.append(f"{rel_path}: 未找到阶段清单常量 `{const_name}`")
+                else:
+                    defined = {n.name for n in ast.walk(tree)
+                               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                    for name in names:
+                        if name not in defined:
+                            errors.append(f"{rel_path}: 阶段清单 `{const_name}` "
+                                          f"引用未定义函数 `{name}`")
+                    errors += _check_stage_signatures(path, tree, expected_arg, tuple(names))
             if rel.endswith("a2a_dispatch.py"):
                 for node in ast.walk(tree):
                     if isinstance(node, ast.AsyncFunctionDef) and node.name == "a2a_endpoint":

@@ -23,7 +23,9 @@ def _errors(source, rel=_REL):
 
 def _stage_errors(source, rel=_EP_REL):
     tree = ast.parse(source)
-    expected_arg, names = gate.STAGE_SIGNATURES[rel]
+    expected_arg, const_name = gate.STAGE_SIGNATURES[rel]
+    real_tree = ast.parse((_ROOT / rel).read_text(encoding="utf-8"))
+    names = tuple(gate._constant_stage_names(real_tree, const_name))
     return gate._check_stage_signatures(_ROOT / rel, tree, expected_arg, names)
 
 
@@ -67,3 +69,23 @@ def test_executor_segment_with_extra_param_is_rejected():
         "def _run_once_env(ctx, extra=None):\n    pass\n",
         rel="src/domains/runtime/agents/executor.py",
     )
+
+
+def test_stage_names_derive_from_module_constant():
+    tree = ast.parse(
+        "PIPELINE_STAGE_FUNCS = (_stage_a, _stage_b)\n"
+        "def _stage_a(state):\n    pass\n"
+    )
+    assert gate._constant_stage_names(tree, "PIPELINE_STAGE_FUNCS") == [
+        "_stage_a", "_stage_b"]
+
+
+def test_stage_listed_in_constant_is_enforced():
+    tree = ast.parse(
+        "PIPELINE_STAGE_FUNCS = (_stage_new,)\n"
+        "def _stage_new(state, retry=False):\n    pass\n"
+    )
+    expected_arg, const_name = gate.STAGE_SIGNATURES[_EP_REL]
+    names = gate._constant_stage_names(tree, const_name)
+    assert gate._check_stage_signatures(
+        _ROOT / _EP_REL, tree, expected_arg, names)

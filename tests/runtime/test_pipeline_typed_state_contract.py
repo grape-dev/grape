@@ -36,11 +36,7 @@ def test_pipeline_stages_accept_single_state_and_no_snapshot():
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     _assert_single_arg_stages(
-        ep, names=(
-            "_stage_normalize", "_stage_admit", "_stage_admit_2",
-            "_stage_admit_3", "_stage_route", "_stage_guard", "_stage_dispatch",
-            "_stage_dispatch_2", "_stage_dispatch_3", "_stage_dispatch_4",
-        ), arg="state")
+        ep, names=[f.__name__ for f in ep.PIPELINE_STAGE_FUNCS], arg="state")
     src = inspect.getsource(ep)
     assert "_pipeline_snap" not in src
     assert "_pipeline_extra_ns" not in src
@@ -72,8 +68,7 @@ def test_executor_segments_accept_single_context():
     from src.domains.runtime.agents import executor as ex
 
     _assert_single_arg_stages(
-        ex, names=("_run_once_env", "_run_once_start", "_run_once_stream",
-                   "_run_once_stream_2", "_run_once_terminal"), arg="ctx")
+        ex, names=[f.__name__ for f in ex.EXEC_CONTEXT_STAGE_FUNCS], arg="ctx")
     src = inspect.getsource(ex)
     assert "_ro_snap" not in src and "_ro_extra_ns" not in src
 
@@ -127,3 +122,10 @@ def test_container_annotations_are_reflectable(module, cls):
     target = getattr(importlib.import_module(module), cls)
     hints = typing.get_type_hints(target)
     assert set(hints) == set(target.__slots__)
+
+
+def test_annotation_override_naming_no_slot_is_rejected():
+    from src.domains.runtime.slotted_state import build_annotations
+
+    with pytest.raises(ValueError, match="no slot"):
+        build_annotations(("account",), {"accountt": str})

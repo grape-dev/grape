@@ -2582,7 +2582,7 @@ _EXEC_CONTEXT_ANNOTATIONS = dict(
 class ExecutionContext:
     """executor 五段之间传递的显式执行上下文（替代 ``_ctx`` 字典与 locals() 快照）。
 
-    每段只读写自己声明的字段；缺失字段为 ``None``，访问未声明字段直接报错。
+    每段只读写自己声明的字段；未声明的字段访问直接报错，缺少无法启动一次执行的必需字段时构造边界即报错，其余尚未产生的字段为 ``None``。
     """
     __slots__ = (
         "_can_extend",
@@ -3424,11 +3424,15 @@ def _run_once_terminal(ctx):
     ctx.build_termination_attribution = build_termination_attribution
     ctx.process_exit_attribution = process_exit_attribution
 
+# 五段执行函数：单参 ctx 传递，_run_once_impl 按序执行；契约门禁据此清单校验签名。
+EXEC_CONTEXT_STAGE_FUNCS = (_run_once_env, _run_once_start, _run_once_stream,
+                            _run_once_stream_2, _run_once_terminal)
+
+
 def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None):
     ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id)
     
-    for _seg in (_run_once_env, _run_once_start, _run_once_stream,
-                 _run_once_stream_2, _run_once_terminal):
+    for _seg in EXEC_CONTEXT_STAGE_FUNCS:
         yield from _seg(ctx)
         if ctx._halt:
             ctx._halt = False
