@@ -27,7 +27,7 @@ _BOT_TOKEN = "bot_await_test_token"
 
 def _session_headers(repo_key="gitcode:org/test", agent_type="vod"):
     import uuid
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"await-{uuid.uuid4().hex}",
         repo_key=repo_key, agent_type=agent_type,
@@ -210,7 +210,7 @@ class TestIssuesAwaitingInput:
         conv_id = _row[1]
         assert conv_id
         # 手动执行后台通知协程（_run_awaiting_notify 写会话 + 跳过飞书），验证澄清问题落库
-        from src.api.issues_center import _run_awaiting_notify
+        from src.domains.runtime.issues_center import _run_awaiting_notify
         asyncio.run(_run_awaiting_notify(None, None, _uid["id"], conv_id, "",
                                          "请提供部署环境清单", "gitcode:org/test", 8, {}))
         msgs = get_messages(conv_id, limit=30)
@@ -262,30 +262,30 @@ class TestResumeFromAwaiting:
 
     def test_resume_when_awaiting(self):
         _seed_issue(status="awaiting_input")
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         assert _resume_issue_waiting("gitcode:org/test", 9) is True
         assert _status("gitcode:org/test", 9)[0] == "processing"
 
     def test_resume_when_pending_review(self):
         _seed_issue(status="pending_review")
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         assert _resume_issue_waiting("gitcode:org/test", 9) is True
         assert _status("gitcode:org/test", 9)[0] == "processing"
 
     def test_resume_not_when_processing(self):
         _seed_issue(status="processing")
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         assert _resume_issue_waiting("gitcode:org/test", 9) is False
         assert _status("gitcode:org/test", 9)[0] == "processing"
 
     def test_resume_idempotent_second_call(self):
         _seed_issue(status="awaiting_input")
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         assert _resume_issue_waiting("gitcode:org/test", 9) is True
         assert _resume_issue_waiting("gitcode:org/test", 9) is False  # 已 processing → no-op
 
     def test_resume_absent_issue_false(self):
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         assert _resume_issue_waiting("gitcode:org/test", 42) is False
 
 

@@ -8,8 +8,8 @@ import json
 from unittest.mock import patch
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline as ep
-from src.api import event_store as es
+from src.domains.runtime.pipeline import event_pipeline as ep
+from src.domains.runtime import event_store as es
 
 
 RK = "gitcode:test/repo"
@@ -163,7 +163,7 @@ class TestCreateTaskGitcodeNativePayload:
 
     def test_payload_builder_native_shape(self):
         """直接断言 create_task 补发 payload 分支：GitCode 原生 vs GitHub 格式。"""
-        from src.api.issues_center import create_task_via_issue
+        from src.domains.runtime.issues_center import create_task_via_issue
         import inspect
         # 方案 D：源码中 GitCode 分支必须构造 object_attributes/project（原生），
         # 不得再以 action/issue/repository/sender 的 GitHub 四键喂给 gitcode。

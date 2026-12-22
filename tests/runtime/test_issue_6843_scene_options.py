@@ -92,7 +92,7 @@ def test_scene_options_endpoint_returns_full_set(monkeypatch):
 
 
 def test_repo_list_carries_scene_options_and_filters_by_scene(monkeypatch):
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.domains.mgmt.user.org_db as orgdb
     import src.domains.runtime.routes.issues as ri
 

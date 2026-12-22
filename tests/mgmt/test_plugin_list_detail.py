@@ -43,7 +43,7 @@ def setup_module():
             _uid = acc
         else:
             _other_uid = acc
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     _headers = {"Authorization": f"Bearer {create_access_token(_uid['id'], _uid['username'], get_token_version(_uid['id']))}"}
     _other_headers = {"Authorization": f"Bearer {create_access_token(_other_uid['id'], _other_uid['username'], get_token_version(_other_uid['id']))}"}

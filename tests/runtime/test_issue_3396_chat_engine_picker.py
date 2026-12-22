@@ -31,7 +31,7 @@ REPO = "org/test3396c"
 
 
 def _jwt(user_id, username="test3396c"):
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     return create_access_token(user_id, username, get_token_version(user_id))
 

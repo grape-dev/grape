@@ -1,5 +1,5 @@
 {
-  "src/api/a2a_dispatch.py": 9,
+  "src/domains/runtime/a2a_dispatch.py": 9,
   "src/api/a2a_dispatch_guard.py": 1,
   "src/api/a2a_dispatch_idempotency.py": 2,
   "src/api/a2a_terminal_guard.py": 0,
@@ -22,7 +22,7 @@
   "src/api/patrol.py": 3,
   "src/api/patrol_compensate.py": 2,
   "src/api/pipeline_executor.py": 0,
-  "src/api/pipeline_status.py": 3,
+  "src/domains/runtime/pipeline_status.py": 3,
   "src/api/run.py": 1,
   "src/api/run_webhook.py": 1,
   "src/api/server_common.py": 5,

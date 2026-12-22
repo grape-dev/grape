@@ -294,7 +294,7 @@ def test_reconcile_task_scene_env_skips_subscription_via_prompt_snapshot():
 
 def test_reconcile_task_scene_env_skips_when_authoritative_lookup_fails(monkeypatch):
     """Issue 归属查询异常：未判定，不得清空正确的 GRAPE_SCENE_ID。"""
-    from src.api import event_pipeline
+    from src.domains.runtime.pipeline import event_pipeline
     _seed_issue(N, TARGET)
     _seed_task("t_1745_lookup_boom", f"#{N}", event_type="issue_comment")
 
@@ -322,7 +322,7 @@ def test_scene_env_mismatch_diagnostic_is_actionable():
 
 def test_reconcile_task_scene_env_logs_actionable_diagnostic(monkeypatch):
     """AC3：校正时运行期输出含双方取值与恢复指引的诊断（非仅死代码文案）。"""
-    from src.api import event_pipeline
+    from src.domains.runtime.pipeline import event_pipeline
     msgs = []
     monkeypatch.setattr(event_pipeline.log, "info",
                         lambda msg, *a, **k: msgs.append(str(msg)))

@@ -156,7 +156,7 @@ class TestA2ATraceAndLookup:
         import hashlib
         from fastapi.testclient import TestClient
         from src.api.main import app
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         self._clean()
         with db_lock:
             c = db.cursor()

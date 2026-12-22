@@ -182,9 +182,9 @@ class TestPipelineRecommendEntry:
             patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"),
             patch("src.domains.runtime.engine.engine_select.get_scene_pool_engine_ids", return_value=""),
             patch("src.domains.runtime.engine.engine_select._repo_user_id", return_value=1),
-            patch("src.api.event_pipeline.is_plugin_mode", return_value=True),
+            patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", return_value=True),
             patch("src.domains.runtime.engine.service.get_execution_mode", return_value="remote"),
-            patch("src.api.event_pipeline._enqueue_pipeline_task", side_effect=_fake_enqueue),
+            patch("src.domains.runtime.pipeline.event_pipeline._enqueue_pipeline_task", side_effect=_fake_enqueue),
             patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""),
             patch("src.domains.runtime.project_info.builder.maybe_refresh_project_info", lambda *a, **k: None),
         ]
@@ -202,7 +202,7 @@ class TestPipelineRecommendEntry:
         }).encode()
 
     def _run(self, num):
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
         return ep.run_pipeline(self._issue_opened_payload(num), {"X-GitCode-Event": "Issue Hook"},
                                account="o/r681", repo_key_override="o/r681")
 

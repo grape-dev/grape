@@ -1625,7 +1625,7 @@ def _record_workspace_archive_notice(repo_key: str, issue_num, agent_type: str,
     if max(int(dirty_count or 0), int(untracked_count or 0)) <= 0:
         return
     try:
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         append_event(
             repo_key=repo_key, event_type="workspace_archive",
             title=f"workspace archive: issue #{issue_num} {agent_type or ''}".strip(),

@@ -17,7 +17,7 @@ from src.kernel.lock import (
     release_lock,
     repo_dispatch_lease_key,
 )
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident  # Issue #3055
 # Issue #6864 审查 CS7-02：bounded_lock_wait 在模块顶部导入。原写法在 db_lock 内首次
@@ -764,7 +764,7 @@ def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str =
     if not seq:
         return
     try:
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(
             seq, "failed", exit_code=exit_code,
             completed_at=completed_at or datetime.now(timezone.utc).isoformat(),
@@ -3271,7 +3271,7 @@ def collect_knowledge_files(repo_key: str, agent_type: str = "", issue_id: str =
     返回 {"project_info": {rel: {content, obs_key}}, "meta": dict, "knowledge": {rel: {content, obs_key}}}
     """
     from src.api.session_store import get_issue_scene
-    from src.api.knowledge import member_files_pi, agent_knowledge_files
+    from src.domains.mgmt.knowledge import member_files_pi, agent_knowledge_files
 
     _scene_id = scene_id
     if not _scene_id and issue_id:
@@ -3304,7 +3304,7 @@ def collect_knowledge_files(repo_key: str, agent_type: str = "", issue_id: str =
     # newest-first, so keeping the first limit entries preserves the newest ones;
     # the drop is counted via record_knowledge_truncation, never silent.
     try:
-        from src.api.knowledge import knowledge_entry_limit, record_knowledge_truncation
+        from src.domains.mgmt.knowledge import knowledge_entry_limit, record_knowledge_truncation
         _limit = knowledge_entry_limit(repo_key)
         if _limit and len(_know) > _limit:
             record_knowledge_truncation(len(_know) - _limit, repo_key)
@@ -5150,7 +5150,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 except Exception:
                     pass
             try:
-                from src.api.event_store import record_dispatch_receipt
+                from src.domains.runtime.event_store import record_dispatch_receipt
                 from src.domains.runtime.pipeline.dispatch_closure import (
                     RECEIPT_PICKED, RECEIPT_STARTED)
                 record_dispatch_receipt(_ev[0], [RECEIPT_PICKED, RECEIPT_STARTED])
@@ -5429,7 +5429,7 @@ def _normalize_task_priority_map(raw) -> dict[int, int]:
         except Exception:
             return {}
     try:
-        from src.api.pipeline_config import normalize_engine_priorities
+        from src.domains.mgmt.pipeline_config import normalize_engine_priorities
         _canon = normalize_engine_priorities(data)
     except Exception:
         return {}
@@ -6431,7 +6431,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             except Exception:
                 pass
         try:
-            from src.api.event_store import record_dispatch_receipt
+            from src.domains.runtime.event_store import record_dispatch_receipt
             from src.domains.runtime.pipeline.dispatch_closure import (
                 RECEIPT_PICKED, RECEIPT_STARTED)
             record_dispatch_receipt(_ev[0], [RECEIPT_PICKED, RECEIPT_STARTED])
@@ -7111,7 +7111,7 @@ def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bo
     返回 ``True`` 表示无需再写（已落库或事件已终态）；DB 异常向上抛出，交由调用方
     分类（锁等待 1205/1213 归为 ``lock_conflict``）。
     """
-    from src.api.event_store import _events_column_exists
+    from src.domains.runtime.event_store import _events_column_exists
     if not _events_column_exists(cursor, "failure_info"):
         return True
     from src.domains.runtime.agents.failure_info import (
@@ -7140,7 +7140,7 @@ def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bo
 def _event_failure_phase(cursor, event_seq) -> str:
     """读取事件已有的 failure_info.phase（无列/无值/读失败返回空串）。"""
     try:
-        from src.api.event_store import _events_column_exists
+        from src.domains.runtime.event_store import _events_column_exists
         if not _events_column_exists(cursor, "failure_info"):
             return ""
         from src.domains.runtime.agents.failure_info import parse_failure_info
@@ -7432,7 +7432,7 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         # 同样必须落库，否则事件/段读侧只看到 completed、stalled=false，与 task_ref 矛盾。
         _failure_info = None
         try:
-            from src.api.event_store import _events_column_exists
+            from src.domains.runtime.event_store import _events_column_exists
             if _events_column_exists(cursor, "failure_info"):
                 from src.domains.runtime.engine.finish_reason import (
                     FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED, FINISH_FAILED,
@@ -7710,7 +7710,7 @@ def _recover_orphan_event_terminal(cursor, event_seq: int, *, reason: str, phase
     _failure_sql = ""
     _failure_param = ()
     try:
-        from src.api.event_store import _events_column_exists
+        from src.domains.runtime.event_store import _events_column_exists
         if _events_column_exists(cursor, "failure_info"):
             _agent = _runtime = ""
             _has_runtime = _events_column_exists(cursor, "runtime")
@@ -7898,7 +7898,7 @@ def converge_event_to_task(task_id: str) -> dict:
     # Issue #1667：直接 SQL 收敛终态后补挂排队 drain（旁路兜底）
     if converged:
         try:
-            from src.api.event_store import _drain_a2a_queue_after_terminal
+            from src.domains.runtime.event_store import _drain_a2a_queue_after_terminal
             _drain_a2a_queue_after_terminal(_seq)
         except Exception as _qe:
             log.warning(f"converge_event_to_task: a2a queue drain failed: {_qe}")
@@ -8513,7 +8513,7 @@ def _update_task_status_once(task_id, status, **kw):
     # 排队 A2A 事件不会收到终态钩子 → 在此补挂 drain，避免 queued 永久滞留。
     if _cascaded_seq:
         try:
-            from src.api.event_store import _drain_a2a_queue_after_terminal
+            from src.domains.runtime.event_store import _drain_a2a_queue_after_terminal
             _drain_a2a_queue_after_terminal(_cascaded_seq)
         except Exception as _qe:
             log.warning(f"update_task_status: a2a queue drain after cascade failed: {_qe}")
@@ -9331,7 +9331,7 @@ def _backfill_release_subissue_on_complete(task: dict | None, exit_code: int,
     if not is_native_issue_ident(_issue_num):
         return
     try:
-        from src.api.issues_center import _backfill_release_subissue_result
+        from src.domains.runtime.issues_center import _backfill_release_subissue_result
         _backfill_release_subissue_result(
             repo_key=task.get("repo_key") or "",
             issue_number=native_issue_number(_issue_num),
@@ -9533,7 +9533,7 @@ def _finalize_org_aggregate_on_complete(task: dict,
         log.info(f"auto-advance: org aggregate dispatch={dispatch_id} status={status} "
                  f"not terminal, skip finalize")
         return {"action": "skipped", "reason": "dispatch_not_terminal"}
-    from src.api.issues_center import finalize_org_issue_aggregation
+    from src.domains.runtime.issues_center import finalize_org_issue_aggregation
 
     return finalize_org_issue_aggregation(snap, snap.get("targets") or [], status) or {}
 
@@ -9831,7 +9831,7 @@ def run_auto_advance_hook(task_id: str, repo_key: str, issue_id: str,
     direct_executor）在技能未显式 ``grape a2a handoff`` 时会停在中间节点。
     这里只做参数装配，判定/派发仍由 ``_auto_advance_after_complete`` 负责。
     """
-    from src.api.event_store import parse_agent_output_json
+    from src.domains.runtime.event_store import parse_agent_output_json
 
     task = {"id": task_id or "", "repo_key": repo_key, "issue_id": issue_id,
             "agent_type": agent_type, "event_seq": event_seq or 0}
@@ -9864,7 +9864,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     调用方披露的「取代了哪些旧事件」必须以锁内实际取代成功列表为准，不能在锁外
     预读——预读与落库之间存在并发窗口，且幂等键命中时事件 seq 与预读计划可能不同。
     """
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.api.session_store import set_issue_stage
     from src.kernel.repo_key import from_repo_key
 
@@ -9877,7 +9877,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     account = task.get("account") or repository
     _title = ""
     try:
-        from src.api.issues_center import _get_issue_title
+        from src.domains.runtime.issues_center import _get_issue_title
         _title = _get_issue_title(repo_key, int(issue_number)) or ""
     except Exception:
         _title = ""
@@ -9963,7 +9963,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
 
     if dedup_round:
         from src.kernel.session_manager import db_lock
-        from src.api.event_store import prepare_a2a_round_dedup, supersede_a2a_round
+        from src.domains.runtime.event_store import prepare_a2a_round_dedup, supersede_a2a_round
         from src.kernel.a2a_round_metrics import dedup_hit_inc
         with db_lock:
             _dd = prepare_a2a_round_dedup(repo_key, issue_id, next_role, _payload)
@@ -10001,7 +10001,7 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
                  f"next={next_role} seq={_seq} delay={defer}s")
         return _seq
     try:
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         _res = run_a2a_dispatch(
             repo_key, _seq, next_role, _evt,
             skill_name=_next_skill,
@@ -10168,7 +10168,7 @@ def _consume_fold_terminal_report(task: dict | None, status: str,
     if (task.get("agent_type") or "") != "coding":
         return {"status": "skipped:not_coding"}
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         structured = parse_agent_output_json(result_text or "") or {}
     except Exception:
         structured = {}
@@ -10333,7 +10333,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                  f"override blocked terminal; result={result_text[:60]})")
         return
     if task and task.get("status") in ("failed", "cancelled", TASK_TIMEOUT_FAILED):
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         _output = parse_agent_output_json(result_text or "")
         if _output and _output.get("actions") and _output.get("conclusion"):
             log.info(f"Task {task_id} was {task.get('status')} but has structured output, "
@@ -10352,7 +10352,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 命中核实清单但无需求编号同样走核实并记未交付，与瞬时通道 fail-closed 同口径。
     _dv_result = None
     try:
-        from src.api.event_store import parse_agent_output_json as _parse_out
+        from src.domains.runtime.event_store import parse_agent_output_json as _parse_out
         _pre_output = _parse_out(result_text or "")
     except Exception:
         _pre_output = None
@@ -10581,7 +10581,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _fold_consumed = False
     if task and task.get("event_seq"):
         try:
-            from src.api.event_store import parse_agent_output_json, update_event_complete
+            from src.domains.runtime.event_store import parse_agent_output_json, update_event_complete
             from src.api.event_archive import finalize_event_archive
             output = parse_agent_output_json(result_text or "")
             _output_structured = output
@@ -10919,7 +10919,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if _asb_reason:
                 _concl = ""
                 try:
-                    from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                    from src.domains.runtime.event_store import parse_agent_output_json as _parse_asb_out
                     _concl = ((_parse_asb_out(_result_text) or {}).get("conclusion") or "")
                 except Exception:
                     _concl = ""
@@ -11307,7 +11307,7 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
     if isinstance(exit_code, int) and exit_code != 0:
         _structured_ok = False
         try:
-            from src.api.event_store import parse_agent_output_json as _poj
+            from src.domains.runtime.event_store import parse_agent_output_json as _poj
 
             for _cand in (((task.get("result_text") or "")
                            if task.get("self_reported") == 1 else ""),
@@ -11420,7 +11420,7 @@ def revive_timeout_task(task_id, result_text: str = "", exit_code: int = 0,
     if task.get("revived_at"):
         log.info(f"revive skipped: task {task_id} already revived at {task['revived_at']}")
         return False
-    from src.api.event_store import parse_agent_output_json
+    from src.domains.runtime.event_store import parse_agent_output_json
     _out = parse_agent_output_json(result_text or "")
     if not (_out and _out.get("actions") and _out.get("conclusion")):
         log.info(f"revive skipped: task {task_id} late result has no complete structured output")
@@ -11549,7 +11549,7 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
     # Issue #6409：事件终态写入归属守卫。调用方声明期望 (repo_key, issue_id) 时，
     # 与 event 行实际归属不符即拒绝并告警，避免 late-report 结果串入其他任务。
     from src.kernel.lock_instrument import event_lock
-    from src.api.event_store import _event_owner_mismatch
+    from src.domains.runtime.event_store import _event_owner_mismatch
     with db_lock, event_lock(_event_seq):
         c = _rt_db.cursor()
         if _event_seq and _task_repo and _task_issue:
@@ -11661,7 +11661,7 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
 
     _rec_scene = ""
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         _scene_out = parse_agent_output_json(result_text) or {}
         _rec_scene = _scene_out.get("scene_id", "") or ""
     except Exception:
@@ -11699,7 +11699,7 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
     set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
     log.info(f"VOD recommend: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
 
-    from src.api.pipeline_config import get_first_node, get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_first_node, get_pipeline_config
     _vod_node = get_first_node(_rec_scene, repo_key=repo_key)
     if not _vod_node:
         _pcfg = get_pipeline_config(_rec_scene, repo_key=repo_key)
@@ -12925,7 +12925,7 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
             f"request-id={_archived_hint.get('request_id') or '-'}")
     if task and task.get("event_seq"):
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             from src.api.event_archive import finalize_event_archive
             # issue #403：耗尽后判死 → 分类失败摘要写 result（区分上游抖动 vs 配置错误）
             try:

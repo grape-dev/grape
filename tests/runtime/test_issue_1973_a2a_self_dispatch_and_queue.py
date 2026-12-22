@@ -101,7 +101,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         assert status.json()["queued_count"] == 1, status.json()
         assert status.json()["queued"][0]["seq"] == queue_seq
 
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(qa_seq, "completed", result="qa done")
 
         rows = self._events_for("coding")
@@ -136,7 +136,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         assert data["skipped"] == "queued", data
         assert data["blocking_seqs"] == sorted([older, newer]), data
 
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(newer, "completed", result="newer done")
         rows = self._events_for("coding")
         assert len(rows) == 1 and rows[0][1] == "queued", \
@@ -157,7 +157,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         assert data["skipped"] == "queued", data
         assert data["blocking_seqs"] == sorted([qa_seq, coding_seq]), data
 
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(qa_seq, "completed", result="qa done")
         rows = self._events_for("coding")
         assert len(rows) == 2, rows

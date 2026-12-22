@@ -22,9 +22,9 @@ from src.domains.mgmt.user import db as udb
 
 from src.kernel.session_manager import db, db_lock
 
-from src.api import event_pipeline
+from src.domains.runtime.pipeline import event_pipeline
 
-from src.api.pipeline_config import create_custom_scene, get_node_by_tag
+from src.domains.mgmt.pipeline_config import create_custom_scene, get_node_by_tag
 
 from src.api.db_setup import _fn_scene_nodes_skill_id_backfill
 
@@ -333,7 +333,7 @@ def _make_issue_note_raw(issue_num, note_id=1):
 
 def _run_hook(raw, headers, account="owner979/repo"):
     """走 run_pipeline 主路由，捕获 enqueue_task 全量 kwargs（skill_id 断言用）。"""
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
     from contextlib import ExitStack
     captured = []
 
@@ -345,7 +345,7 @@ def _run_hook(raw, headers, account="owner979/repo"):
         patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=0),
         patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"),
         patch("src.domains.runtime.engine.engine_select.get_scene_pool_engine_ids", return_value=""),
-        patch("src.api.event_pipeline.is_plugin_mode", return_value=True),
+        patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", return_value=True),
         patch("src.domains.runtime.engine.service.get_execution_mode", return_value="remote"),
         patch("src.domains.runtime.engine.service.enqueue_task", side_effect=_fake_enqueue),
         patch("src.domains.runtime.engine.service.verify_skill_materializable",

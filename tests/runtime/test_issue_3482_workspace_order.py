@@ -62,9 +62,9 @@ def test_pipeline_exec_agent_delegates_to_direct_executor():
     """Issue #3482 复审（Optional）：direct 执行入口的唯一实现在 direct_executor，
     canonical event_pipeline 不再保留同名/同序副本（旧副本 = 物化早于建树的
     过期顺序在 a2a_dispatch / redispatch 入口复活的根源）。旧 import 路径经
-    src.api.event_pipeline 兼容层注入同对象；剩余调用方已改为 direct_executor 直连。"""
+    src.domains.runtime.pipeline.event_pipeline 兼容层注入同对象；剩余调用方已改为 direct_executor 直连。"""
     import ast
-    import src.api.event_pipeline  # noqa: F401 — 兼容层导入：触发迁移实现注入 canonical
+    import src.domains.runtime.pipeline.event_pipeline  # noqa: F401 — 兼容层导入：触发迁移实现注入 canonical
     import src.domains.runtime.engine.direct_executor as de
     import src.domains.runtime.pipeline.event_pipeline as ep
     # 兼容层 re-export 同对象：旧路径取到的就是 direct_executor 的唯一实现
@@ -82,7 +82,7 @@ def test_pipeline_exec_agent_delegates_to_direct_executor():
          "from src.domains.runtime.engine.direct_executor import _execute_agent, start_direct_agent"),
         ("src/domains/runtime/routes/webhook.py",
          "from src.domains.runtime.engine.direct_executor import _execute_agent"),
-        ("src/api/a2a_dispatch.py",
+        ("src/domains/runtime/a2a_dispatch.py",
          "from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent"),
     ):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -266,7 +266,7 @@ class TestDirectLastNodePendingReviewHook:
         import src.domains.runtime.pipeline.event_pipeline as ep
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.engine.executor as executor_mod
-        import src.api.event_store as event_store
+        import src.domains.runtime.event_store as event_store
         import src.api.session_store as session_store
         import src.domains.insight.public as insight_public
         import src.domains.runtime.issues_center as issues_center

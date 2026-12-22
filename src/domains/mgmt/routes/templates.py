@@ -435,7 +435,7 @@ async def create_from_template(body: CreateTemplateRequest,
     _onb_result: dict = {}
     try:
         from src.kernel.repo_key import to_repo_key
-        from src.api.onboarding import trigger_onboarding, cleanup_stale_repo_data
+        from src.domains.runtime.onboarding import trigger_onboarding, cleanup_stale_repo_data
         repo_key = to_repo_key(full_name, provider=provider)
         # FR-26.1: 优先用 VCS 平台 login（owner_login），注册名做降级
         # owner_login 来自 get_user_gitcode_login/get_user_github_login（VCS /user 接口）
@@ -522,7 +522,7 @@ def _apply_template_scene(repo_key: str, tpl_scene_id: str, user_id: str = "") -
     仓内不存在的场景，派发侧回退全局模板行（无引擎）→ SRE 派发失败。
     应用失败（模板名查不到/应用被拒）返回空串并保留托管时已应用的默认场景。
     """
-    from src.api.pipeline_config import apply_market_scene_by_name
+    from src.domains.mgmt.pipeline_config import apply_market_scene_by_name
     real_scene_id = apply_market_scene_by_name(repo_key, tpl_scene_id, user_id) or ""
     if not real_scene_id:
         log.warning(f"template scene override: apply '{tpl_scene_id}' to {repo_key} failed, "

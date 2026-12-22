@@ -77,7 +77,7 @@ def _norm_ts(ts: Any) -> str:
     s = str(ts or "").strip()
     if s:
         try:
-            from src.api.time_utils import normalize_event_time
+            from src.kernel.time_utils import normalize_event_time
             _n = normalize_event_time(s)
             if isinstance(_n, str) and _n:
                 return _n

@@ -59,10 +59,10 @@ def test_scene_table_has_no_scope_userid():
 
 def test_dedupe_repo_scene_across_repos():
     """同 scene_id 可存在于不同仓库；同仓库内不重复（UNIQUE）。"""
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene("default", "通用开发", "", "gitcode:a/r", [{"id": "issue", "skill": "issue-v2"}])
     create_custom_scene("default", "通用开发", "", "gitcode:b/r", [{"id": "issue", "skill": "issue-v2"}])
-    from src.api.pipeline_config import get_scenes
+    from src.domains.mgmt.pipeline_config import get_scenes
     assert len(get_scenes(repo_key="gitcode:a/r")) == 1
     assert len(get_scenes(repo_key="gitcode:b/r")) == 1
 
@@ -80,7 +80,7 @@ def test_apply_default_scene_from_market():
                 "INSERT INTO scene_market (name, display_name, version, description, market_description, category_id, is_featured, like_count, source, source_user_id, recommended_template, nodes_json, onboarding, is_active) "
                 "VALUES ('default','通用开发','1.0.0','','',1,1,0,'official',0,'hello-flask','[]','repo-onboarding',1)")
             db.commit()
-    from src.api.pipeline_config import get_scenes, apply_default_scene_to_repo
+    from src.domains.mgmt.pipeline_config import get_scenes, apply_default_scene_to_repo
     from src.domains.mgmt.user.db import add_managed_repo
     add_managed_repo("gitcode:new/repo", "new", "repo")
     ok = apply_default_scene_to_repo("gitcode:new/repo")
@@ -99,13 +99,13 @@ def test_apply_default_scene_disabled():
     """T7：default_scene_market_name 为空时托管不自动配场景。"""
     from src.api import db_setup
     db_setup.init_database()
-    from src.api import pipeline_config
+    from src.domains.mgmt import pipeline_config
     orig = os.environ.get("DEFAULT_SCENE_MARKET_NAME")
     os.environ["DEFAULT_SCENE_MARKET_NAME"] = ""
     try:
         ok = pipeline_config.apply_default_scene_to_repo("gitcode:empty/repo")
         assert ok is False
-        from src.api.pipeline_config import get_scenes
+        from src.domains.mgmt.pipeline_config import get_scenes
         assert get_scenes(repo_key="gitcode:empty/repo") == []
     finally:
         if orig is not None:
@@ -127,13 +127,13 @@ def test_apply_custom_default_scene():
                 "INSERT INTO scene_market (name, display_name, version, description, market_description, category_id, is_featured, like_count, source, source_user_id, recommended_template, nodes_json, onboarding, is_active) "
                 "VALUES ('iac','IaC开发','1.0.0','','',1,1,0,'official',0,'tf-infra','[]','repo-onboarding',1)")
             db.commit()
-    from src.api import pipeline_config
+    from src.domains.mgmt import pipeline_config
     orig = os.environ.get("DEFAULT_SCENE_MARKET_NAME")
     os.environ["DEFAULT_SCENE_MARKET_NAME"] = "iac"
     try:
         ok = pipeline_config.apply_default_scene_to_repo("gitcode:iac/repo")
         assert ok is True
-        from src.api.pipeline_config import get_scenes
+        from src.domains.mgmt.pipeline_config import get_scenes
         scenes = get_scenes(repo_key="gitcode:iac/repo")
         assert any(s["id"] == "iac" for s in scenes), f"iac scene not applied: {scenes}"
     finally:

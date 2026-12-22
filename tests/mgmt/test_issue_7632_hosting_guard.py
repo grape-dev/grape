@@ -258,7 +258,7 @@ def test_host_repo_github_failure_exit_reconciles(monkeypatch):
                                           "bot_status": "ok"})
     monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
                         lambda *a, **kw: None)
-    monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+    monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data",
                         lambda *a, **kw: None)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "https://grape.example.com")

@@ -47,7 +47,7 @@ class TestStageGuardUnit:
     def test_allow_same_seq_reentry(self):
         from src.domains.runtime.event_store import (
             claim_stage_guard, update_event_guard_seq)
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
 
         seq = append_event(repo_key=REPO_KEY, event_type="issue_updated",
                            title="t", issue_id="#5", agent_type="issue",
@@ -60,7 +60,7 @@ class TestStageGuardUnit:
     def test_stale_terminal_holder_is_reclaimed(self):
         from src.domains.runtime.event_store import (
             claim_stage_guard, update_event_guard_seq)
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
 
         seq = append_event(repo_key=REPO_KEY, event_type="issue_updated",
                            title="t", issue_id="#5", agent_type="issue",
@@ -90,7 +90,7 @@ class TestCrossChannelDispatch(A2AGuardTestBase):
             "issue_number": "5", "context": context}}
 
     def _seed_running_issue_updated(self, seq_status="running"):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)
         seq = append_event(
@@ -156,7 +156,7 @@ class TestConcurrentRunningOverlapAudit(A2AGuardTestBase):
         _clean_all()
 
     def test_overlap_written_to_event_skipped(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import detect_concurrent_running_overlaps
 
         for _ in range(2):
@@ -183,7 +183,7 @@ class TestConcurrentRunningOverlapAudit(A2AGuardTestBase):
     def test_multiple_overlap_groups_all_audited(self):
         # QA 复现缺陷：复用同一 cursor 跑组内计数会覆盖外层 GROUP BY 结果集，
         # 多重叠组只审计首个。这里造 2 个重叠组，要求两组都落 event_skipped。
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import detect_concurrent_running_overlaps
 
         for iid in ("#5", "#6"):
@@ -214,7 +214,7 @@ class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
         super().teardown_method()
 
     def _seed_running_issue_updated(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)
         seq = append_event(
@@ -292,7 +292,7 @@ class TestQueueDrainStageGuard(A2AGuardTestBase):
     def test_drain_keeps_queued_until_holder_terminal_and_dispatches_once(
             self, monkeypatch):
         # P3：issue_updated 在跑时 drain 不得补派；前序终态后只补派一次。
-        from src.api.event_store import append_event, append_queued_a2a_event
+        from src.domains.runtime.event_store import append_event, append_queued_a2a_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)
         from src.domains.runtime.pipeline import event_pipeline
@@ -317,7 +317,7 @@ class TestQueueDrainStageGuard(A2AGuardTestBase):
             calls.append(1)
             return {"status": "ok", "seq": qseq}
 
-        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+        monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
         qinfo = {"existing_seq": 0, "blocking_seqs": []}
         payload = {"issue_number": "5", "_a2a_queue": qinfo}
 

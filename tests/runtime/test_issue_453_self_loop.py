@@ -50,8 +50,8 @@ db_lock = _DbLockProxy()
 # 模块级捕获 session_manager.db/db_lock 的已知模块（run_pipeline 写侧链路）：
 # 函数级 import 的模块自动经 session_manager 取到 mock，无需列举。
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
 )
 
@@ -93,7 +93,7 @@ def _mock_db(monkeypatch):
         pass
     _conn.close()
 
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 RK = "gitcode:test/i453"
 

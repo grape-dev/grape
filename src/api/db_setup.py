@@ -6296,7 +6296,7 @@ def _migrate_knowledge_dedup_and_ref():
         # baseline 去重按 (repo_key, name) GROUP BY，name 为空时同 repo 的 3 条
         # 会被合并为 1 条丢失数据。description 硬编码统一值无法区分。
         # 用 derive_knowledge_name 统一推导，所有 scope 共用同一逻辑。
-        from src.api.knowledge import derive_knowledge_name, derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_name, derive_knowledge_description
         from src.kernel.repo_key import (BASELINE_NAME_MAP, BASELINE_DESC_MAP,
                                   BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK)
         _UNIFIED_DESC = "codegraph 自动生成的项目基线知识"  # 老的统一值，勿改
@@ -6554,7 +6554,7 @@ def _migrate_knowledge():
                     new_obs_key = f"{new_prefix}/project-info/{_fname}"
                 else:
                     try:
-                        from src.api.knowledge import knowledge_storage_key
+                        from src.domains.mgmt.knowledge import knowledge_storage_key
                         new_obs_key = knowledge_storage_key(repo_key, scope, agent_type or "", issue_num or 0)
                     except Exception:
                         continue

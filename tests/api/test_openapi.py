@@ -25,7 +25,9 @@ from fastapi.testclient import TestClient
 
 from src.api.main import app
 
-from src.api import auth_token, openapi
+from src.kernel.auth_sdk import auth_token
+
+from src.api import openapi
 
 from src.kernel.auth_sdk.jwt_utils import create_access_token
 

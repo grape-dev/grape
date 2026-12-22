@@ -33,7 +33,7 @@ def test_clarify_uses_requester_token_over_bot(provider, repo_key):
     user = {"id": 7, "username": "u7"}
     vc = MagicMock()
     vc.return_value.post_issue_comment.return_value = {"id": 1}
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=(repo_key, 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity",
                side_effect=_ident("USER_TOK")), \
@@ -41,7 +41,7 @@ def test_clarify_uses_requester_token_over_bot(provider, repo_key):
          patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value="BOT_TOK"), \
          patch("src.domains.mgmt.public.get_repo_token_for", return_value="BOT_TOK"), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient", vc), \
-         patch("src.api.issues_center._resume_issue_waiting", return_value=False):
+         patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=False):
         r = asyncio.run(clarify_issue(9, type("B", (), {"message": "hello"})(), user=user))
     assert r["ok"] is True
     assert r.get("credential_identity") == "caller", r
@@ -53,14 +53,14 @@ def test_clarify_falls_back_to_bot_when_user_has_no_token():
     user = {"id": 7, "username": "u7"}
     vc = MagicMock()
     vc.return_value.post_issue_comment.return_value = {"id": 1}
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("gitee:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("")), \
          patch("src.domains.mgmt.public.get_repo_token_for", return_value="BOT_TOK"), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
                return_value=type("R", (), {"ok": True, "token": "BOT_TOK", "source": "rc"})()), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient", vc), \
-         patch("src.api.issues_center._resume_issue_waiting", return_value=False):
+         patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=False):
         r = asyncio.run(clarify_issue(9, type("B", (), {"message": "hi"})(), user=user))
     assert r["ok"] is True
     # 评审 C-1：bot 候选归属按真实来源（rc → repo_bot），不硬编码
@@ -72,7 +72,7 @@ def test_clarify_no_credential_400_token_not_bound():
     from fastapi import HTTPException
     from src.domains.runtime.routes.issues import clarify_issue
     user = {"id": 7, "username": "u7"}
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("gitee:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("")), \
          patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value=""), \
@@ -159,7 +159,7 @@ def test_clarify_no_bot_retry_on_non_auth_failure():
     user = {"id": 7, "username": "u7"}
     vc = MagicMock()
     vc.return_value.post_issue_comment.side_effect = RuntimeError("read timeout")
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("gitee:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("USER_TOK")), \
          patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value="BOT_TOK"), \
@@ -214,13 +214,13 @@ def test_clarify_falls_back_to_bot_on_403():
             m.post_issue_comment.return_value = {"id": 1}
         return m
 
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("gitee:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("USER_TOK")), \
          patch("src.domains.mgmt.public.get_repo_token_for", return_value="BOT_TOK"), \
          patch("src.domains.runtime.vcs.human_token.refresh_user_token") as _refresh, \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient", side_effect=_factory), \
-         patch("src.api.issues_center._resume_issue_waiting", return_value=False):
+         patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=False):
         r = asyncio.run(clarify_issue(9, type("B", (), {"message": "hi"})(), user=user))
     assert r["ok"] is True
     assert used == ["USER_TOK", "BOT_TOK"], used
@@ -256,7 +256,7 @@ def test_clarify_401_reauth_carries_provider():
     user = {"id": 7, "username": "u7"}
     vc = MagicMock()
     vc.return_value.post_issue_comment.return_value = {"error": "HTTP 401"}
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("github:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("USER_TOK")), \
          patch("src.domains.mgmt.public.get_repo_token_for", return_value=""), \
@@ -280,7 +280,7 @@ def test_clarify_403_is_403_not_502():
     user = {"id": 7, "username": "u7"}
     vc = MagicMock()
     vc.return_value.post_issue_comment.return_value = {"error": "HTTP 403"}
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("gitee:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("USER_TOK")), \
          patch("src.domains.mgmt.public.get_repo_token_for", return_value=""), \
@@ -298,7 +298,7 @@ def test_clarify_bot_timeout_502_mentions_maybe_posted():
     user = {"id": 7, "username": "u7"}
     vc = MagicMock()
     vc.return_value.post_issue_comment.side_effect = TimeoutError("timeout")
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=("gitee:o/hw", 5, "")), \
          patch("src.api.deps._get_oauth_token_from_identity", side_effect=_ident("")), \
          patch("src.domains.mgmt.public.get_repo_token_for", return_value="BOT_TOK"), \

@@ -27,7 +27,7 @@ if os.environ["DEVOPS_DB_PATH"] not in sys.path[:0]:
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.mgmt.user.db import add_managed_repo, get_repo_scene, set_repo_scene  # noqa: E402
-from src.api.pipeline_config import (  # noqa: E402
+from src.domains.mgmt.pipeline_config import (  # noqa: E402
     apply_market_scene_by_name, create_custom_scene, invalidate_scene_cache)
 from src.api.session_store import set_issue_scene  # noqa: E402
 

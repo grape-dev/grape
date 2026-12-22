@@ -21,7 +21,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import stall_observe as so
-from src.api import pipeline_status as ps
+from src.domains.runtime import pipeline_status as ps
 
 RK = "gitcode:issue4412/stall"
 SEQ_BASE = 94412

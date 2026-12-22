@@ -89,7 +89,7 @@ def _mk_task(task_id, event_seq, status="running", issue_id=f"#{_NUM}"):
 
 
 def _mk_event(status="running", issue_id=f"#{_NUM}") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue4238-test",
         issue_id=issue_id, source="a2a", agent_type="coding", actor="tester",
@@ -158,7 +158,7 @@ class TestFailedStatus:
         assert _issue_status() == "processing"
 
     def test_update_event_complete_backfills_issue_failed(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _mk_issue("processing")
         seq = _mk_event("running")
         _mk_task("t4238-self", seq, "running")

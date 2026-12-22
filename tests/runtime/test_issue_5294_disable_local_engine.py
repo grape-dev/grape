@@ -497,7 +497,7 @@ class TestScenePrecheckSameCriterion:
 class TestFirstOnlineRuntimeBypass:
     """F3（Required）：A2A ``engine_id=0`` 自动选机（first_online_runtime）不选本机行。
 
-    ``src/api/a2a_dispatch.py`` 的 auto/direct 兜底经 ``first_online_runtime()`` 选机后
+    ``src/domains/runtime/a2a_dispatch.py`` 的 auto/direct 兜底经 ``first_online_runtime()`` 选机后
     直接在本机执行；开关开启后本机行已停止认领/执行，选中它即绕过「不识别本机引擎」。
     """
 
@@ -522,7 +522,7 @@ class TestFirstOnlineRuntimeBypass:
     def test_a2a_empty_pick_reason_names_switch(self):
         """源级守卫：A2A auto-select 空集文案随开关点明原因，不误报「机器掉线」。"""
         import inspect
-        from src.api import a2a_dispatch as ad
+        from src.domains.runtime import a2a_dispatch as ad
 
         src = inspect.getsource(ad)
         assert "_local_engine_hidden_5294" in src

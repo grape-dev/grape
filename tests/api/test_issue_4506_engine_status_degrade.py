@@ -239,7 +239,7 @@ class TestRoute:
         """
         rid = engines["i4506-rt-ok"]
         cfg = {"scene_id": "i4506-dual", "nodes": _nodes([rid])}
-        with patch("src.api.pipeline_config.get_pipeline_config", return_value=cfg), \
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=cfg), \
              patch("src.domains.runtime.public.get_health_score", side_effect=_health_ok):
             r = client_dual_scope.get(
                 "/api/scenes/i4506-dual/engine-status?repo=i4506/repo1")
@@ -248,7 +248,7 @@ class TestRoute:
     def test_route_200_with_degradation_marker(self, client, engines):
         rid = engines["i4506-rt-boom"]
         cfg = {"scene_id": "i4506-route", "nodes": _nodes([rid])}
-        with patch("src.api.pipeline_config.get_pipeline_config", return_value=cfg), \
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=cfg), \
              patch("src.domains.runtime.public.get_health_score",
                    side_effect=_health_read_fails):
             r = client.get("/api/scenes/i4506-route/engine-status?repo=i4506/repo1")
@@ -264,7 +264,7 @@ class TestRoute:
 
     def test_route_global_fallback_marks_scene_wide_unavailable(self, client, monkeypatch):
         """复审 Optional：整体查询失败 → health_unavailable=True（场景级不可用）。"""
-        from src.api import pipeline_config as _pc
+        from src.domains.mgmt import pipeline_config as _pc
 
         def _boom(*a, **k):
             raise RuntimeError("config read failed")

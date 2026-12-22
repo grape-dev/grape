@@ -77,7 +77,7 @@ class TestIssueSyncAnchorEndpoint(A2AGuardTestBase):
         return int(row[0] or 0) if row else -1
 
     def _seed_handoff_event(self, status="running"):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         return append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: issue",
             issue_id=ISSUE_ID, source="a2a", agent_type="issue",
@@ -183,7 +183,7 @@ class TestIssueSyncAnchorCrossPipeline(A2AGuardTestBase):
         anchor = _anchor()
         kind, _info = claim_issue_sync_anchor(REPO_KEY, "5", "issue", anchor)
         assert kind == "claimed"
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         running_seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: issue",
             issue_id=ISSUE_ID, source="a2a", agent_type="issue",
@@ -215,7 +215,7 @@ class TestIssueSyncAnchorCrossPipeline(A2AGuardTestBase):
         anchor = _anchor()
         kind, _info = claim_issue_sync_anchor(REPO_KEY, "5", "issue", anchor)
         assert kind == "claimed"
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         running_seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: issue",
             issue_id=ISSUE_ID, source="a2a", agent_type="issue",

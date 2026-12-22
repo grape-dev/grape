@@ -266,7 +266,7 @@ _CLOSURE_MODULES = [
     "src/api/patrol.py",
     "src/api/patrol_compensate.py",
     "src/api/issue_vcs_index.py",
-    "src/api/qa_gate.py",
+    "src/domains/runtime/qa_gate.py",
     "src/domains/runtime/event_store.py",
     "src/domains/runtime/pipeline/event_pipeline.py",
     "src/domains/runtime/routes/webhook.py",
@@ -289,7 +289,7 @@ _CLOSURE_MODULES = [
 _ALLOWED_LINES = {
     ("src/domains/runtime/pipeline/event_pipeline.py", 1016),   # PR 号 _numeric_value
     ("src/domains/runtime/pipeline/event_pipeline.py", 5358),   # PR 号 exclude
-    ("src/api/qa_gate.py", 656),                                # PR 号
+    ("src/domains/runtime/qa_gate.py", 656),                                # PR 号
 }
 
 

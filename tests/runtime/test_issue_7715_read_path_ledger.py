@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.domains.runtime import event_store, schema_probe
 from src.domains.runtime.migrations import events_pr_number_column as pr_mig
 from src.kernel.session_manager import db, db_lock

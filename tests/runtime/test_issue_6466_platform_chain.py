@@ -14,7 +14,7 @@ from src.domains.runtime.pipeline.comment_semantic_routing import classify_comme
 def _ensure_qa_gate_importable(monkeypatch):
     """qa_gate 顶部依赖 kernel 配置；测试环境缺省时注入最小桩。"""
     try:
-        import src.api.qa_gate  # noqa: F401
+        import src.domains.runtime.qa_gate  # noqa: F401
         return
     except Exception:
         pass
@@ -244,7 +244,7 @@ class TestTerminalGuardExemption:
 class TestFormatGateInQaConclusion:
     def test_format_only_downgraded_to_pass(self, monkeypatch):
         _ensure_qa_gate_importable(monkeypatch)
-        from src.api.qa_gate import _classify_qa_text
+        from src.domains.runtime.qa_gate import _classify_qa_text
 
         text = ("结论：needs_changes。Required 1 项：prettier 格式，"
                 "printWidth=140；功能与断言全过。")
@@ -252,14 +252,14 @@ class TestFormatGateInQaConclusion:
 
     def test_functional_failure_still_fail(self, monkeypatch):
         _ensure_qa_gate_importable(monkeypatch)
-        from src.api.qa_gate import _classify_qa_text
+        from src.domains.runtime.qa_gate import _classify_qa_text
 
         text = "结论：needs_changes。Required 2 项：prettier 格式；保存接口功能失败。"
         assert _classify_qa_text(text) == "fail"
 
     def test_negated_pass_not_downgraded(self, monkeypatch):
         _ensure_qa_gate_importable(monkeypatch)
-        from src.api.qa_gate import _classify_qa_text
+        from src.domains.runtime.qa_gate import _classify_qa_text
 
         text = "结论：needs_changes。Required 1 项：prettier 格式；断言未通过。"
         assert _classify_qa_text(text) == "fail"

@@ -154,7 +154,7 @@ def test_scheduled_retry_attempts_read_back_by_summary():
 # ── UC3-2：_do_requeue 字段复位 + 事件回 pending ──
 
 def test_do_requeue_resets_signals_and_event():
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="issue403")
     _seed_task(stream_ended=1, self_reported=1, result_text="partial", event_seq=seq)
     with db_lock:
@@ -267,7 +267,7 @@ def test_complete_task_success_untouched():
 
 from unittest.mock import patch
 
-from src.api import event_pipeline
+from src.domains.runtime.pipeline import event_pipeline
 
 
 def _fake_stream(events):
@@ -309,7 +309,7 @@ def _run_direct(repo_key: str, tid: str, seq: int, events, agent_type: str = "is
 
 def _seed_direct(repo_key: str):
     """建事件 + running 任务（prompt 预填 → 走复用路径，跳过 prompt 重建）。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(repo_key, "issue_opened", title="issue403 direct")
     with db_lock:
         c = db.cursor()
@@ -402,7 +402,7 @@ def _seed_event_with_agent_logs(seq, logs_json):
 
 def test_no_retry_when_agent_logs_has_write_evidence():
     """worker 上报路径：tool_uses 为空但有 event_seq，回查 agent_logs 发现已 POST 评论 → 不重试。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="agent_logs_write")
     _seed_task(event_seq=seq)
     # 模拟 worker 执行期间 tool_use（POST comments）已落入 agent_logs
@@ -420,7 +420,7 @@ def test_no_retry_when_agent_logs_has_write_evidence():
 
 def test_retry_when_agent_logs_no_write_evidence():
     """worker 上报路径：agent_logs 有 tool_use 但无写操作 → 正常重试。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="agent_logs_readonly")
     _seed_task(event_seq=seq)
     _logs = json.dumps([
@@ -439,7 +439,7 @@ def test_retry_when_agent_logs_no_write_evidence():
 
 def test_no_retry_when_agent_logs_has_a2a_handoff():
     """worker 上报路径：agent_logs 含 grape a2a handoff（CLI 形态 A2A）→ 不重试。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="agent_logs_a2a")
     _seed_task(event_seq=seq)
     _logs = json.dumps([
@@ -502,7 +502,7 @@ def test_do_requeue_keeps_existing_pool_tag():
 def test_do_requeue_records_skipped_when_terminal_during_backoff():
     """UC5-1：任务在退避窗口内被写终态（如人工取消）→ requeue no-op，
     errors 追加 TRANSIENT_RETRY_SKIPPED 且 reason 带终态值；事件不被触碰。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="skipped403")
     _seed_task(event_seq=seq)
     with db_lock:
@@ -558,7 +558,7 @@ def test_worker_manifest_covers_transient_retry_deps():
         "src/domains/runtime/engine/transient_retry.py",   # 本体（经目录条目或显式）
         "src/kernel/config.py",                             # Issue #2010: 原 src/config.py
         "src/kernel/session_manager.py",                    # Issue #2010: 原 src/session_manager.py
-        "src/api/event_store.py",
+        "src/domains/runtime/event_store.py",
         "src/kernel/token_service.py",                      # Issue #2010: 原 src/token_service.py
     ]
 
@@ -644,7 +644,7 @@ def test_retry_notify_emits_task_retry_event():
         db.commit()
     _seed_task(event_seq=None)
     # 给任务一个 event_seq 以便 agent_logs 落库检查
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="notify403")
     with db_lock:
         c = db.cursor()
@@ -671,7 +671,7 @@ def test_fail_task_exhausted_writes_classified_summary(monkeypatch):
     """R53：耗尽后判死 → 事件 result 为分类摘要（区分上游抖动）。"""
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX", 0)  # 直接耗尽
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="exhaust403")
     _seed_task(event_seq=seq, attempts=0)
     with db_lock:
@@ -863,7 +863,7 @@ def test_check_running_task_counts_queued():
 def test_do_requeue_archives_prior_errors_to_agent_logs():
     """UC7-11：旧 errors 清空前归档到事件侧 agent_logs（report_messages 真实链路），
     note 声明与实现一致。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="archive403")
     _seed_task(event_seq=seq, errors=[
         {"error_code": "NO_TOKEN_AVAILABLE", "message": "no token"},

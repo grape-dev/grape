@@ -206,7 +206,7 @@ async def _handle_vod_selection(ctx: "BotContext", egress: "FeishuAsync", chat_i
 
 
 def _build_vod_prompt(evt: dict, skill_name: str, skill_path: str = "") -> str:
-    from src.api.event_store import get_issue_summary
+    from src.domains.runtime.event_store import get_issue_summary
     from src.kernel.prompt_builder import _UNTRUSTED_MEDIUM_TEXT_MAX_CHARS
     from src.kernel.prompt_untrusted import (
         sanitize_untrusted_inline,
@@ -429,7 +429,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
 
     # 仅当创建了 Issue 时才写入 events 审计记录
     if final_text and re.search(r'/issues/\d+', final_text):
-        from src.api.event_store import append_event, update_event_complete
+        from src.domains.runtime.event_store import append_event, update_event_complete
         user_msg = evt.get("payload", {}).get("user_message", "")
         actor = evt.get("actor", "unknown")
         m = re.search(r'/issues/(\d+)', final_text)

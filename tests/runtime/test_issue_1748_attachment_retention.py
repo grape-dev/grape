@@ -11,7 +11,7 @@ import sys
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import src.api.issues_center as ic
+import src.domains.runtime.issues_center as ic
 import src.kernel.prompt_builder as pb
 
 REPO_KEY = "gitcode:acme-org/demo"

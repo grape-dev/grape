@@ -118,7 +118,7 @@ def test_s99_legacy_wrappers_delegate(um_db):
     um_db.execute("INSERT INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id) "
                   "VALUES (12, 'gc12', 'ou_12')")
     um_db.commit()
-    from src.api.issues_center import _get_feishu_open_id, _get_feishu_open_id_by_user_id
+    from src.domains.runtime.issues_center import _get_feishu_open_id, _get_feishu_open_id_by_user_id
     with patch("src.domains.mgmt.auth.grape_account_db.resolve_user_id_by_platform_login", return_value=None):
         assert _get_feishu_open_id("gc12", "gitcode:o/r") == "ou_12"
     assert _get_feishu_open_id_by_user_id(12) == "ou_12"

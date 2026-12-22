@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.api import scene_precheck
+from src.domains.runtime import scene_precheck
 
 
 def _node(skill: str):
@@ -20,7 +20,7 @@ def _node(skill: str):
 
 
 def _patch_scene(monkeypatch, nodes):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     cfg = {"scene_id": "scene_5486", "name": "org", "nodes": nodes}
     monkeypatch.setattr(pc, "get_pipeline_config",
                         lambda scene_id, repo_key="", use_cache=True: cfg)

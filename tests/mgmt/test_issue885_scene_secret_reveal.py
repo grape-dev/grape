@@ -37,7 +37,7 @@ _headers = {}
 def setup_module():
     global _uid, _headers
     from src.domains.mgmt.auth.password import hash_password
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id, token_version FROM grape_accounts WHERE username='test_885_reveal'")
@@ -133,7 +133,7 @@ class TestSceneSecretReveal:
 
     def test_reveal_need_set_password(self):
         """未设置 Grape 密码的账号 → 400 + need_set_password（Plan 列明用例）。"""
-        from src.api.jwt_utils import create_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token
         uid = None
         with db_lock:
             c = db.cursor()

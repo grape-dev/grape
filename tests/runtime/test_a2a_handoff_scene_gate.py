@@ -125,7 +125,7 @@ def _post(body, config_patch=_UNSET):
         patch("src.domains.runtime.routes.webhook._a2a_register_repo"),
     ]
     if config_patch is not _UNSET:
-        ctx.append(patch("src.api.pipeline_config.get_pipeline_config",
+        ctx.append(patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
                          return_value=config_patch))
     for _p in ctx:
         _p.start()
@@ -267,7 +267,7 @@ def test_repo_scene_options_shape():
 # ───────── 3. optional dispatch-side strict mode (default off) ─────────
 
 def test_strict_dispatch_flag_default_off(monkeypatch):
-    from src.api import a2a_dispatch
+    from src.domains.runtime import a2a_dispatch
     monkeypatch.delenv("GRAPE_DISPATCH_SCENE_STRICT", raising=False)
     assert a2a_dispatch._scene_strict_dispatch() is False
     monkeypatch.setenv("GRAPE_DISPATCH_SCENE_STRICT", "1")
@@ -276,8 +276,8 @@ def test_strict_dispatch_flag_default_off(monkeypatch):
 
 def test_strict_dispatch_fails_explicit_missing_scene(monkeypatch):
     """Explicit dirty binding + strict mode -> failed event, no dispatch."""
-    from src.api import a2a_dispatch
-    from src.api.event_store import append_event
+    from src.domains.runtime import a2a_dispatch
+    from src.domains.runtime.event_store import append_event
 
     monkeypatch.setenv("GRAPE_DISPATCH_SCENE_STRICT", "1")
     _add_scene(LOCAL_SCENE, "Safety Review", [{"id": "coding", "tag": "coding"}])
@@ -291,8 +291,8 @@ def test_strict_dispatch_fails_explicit_missing_scene(monkeypatch):
 
     with patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode",
                return_value=False), \
-            patch("src.api.event_store.find_terminal_event_replay", return_value=None), \
-            patch("src.api.a2a_dispatch._maybe_pre_dispatch_hold", return_value=None), \
+            patch("src.domains.runtime.event_store.find_terminal_event_replay", return_value=None), \
+            patch("src.domains.runtime.a2a_dispatch._maybe_pre_dispatch_hold", return_value=None), \
             patch("src.domains.runtime.engine.engine_select.pick_engine", side_effect=_boom):
         res = a2a_dispatch.run_a2a_dispatch(
             REPO, seq, "coding", {"payload": {}}, issue_number=f"#{ISSUE}",
@@ -328,8 +328,8 @@ def test_deterministic_rejection_is_not_retried(monkeypatch):
 
 def test_strict_dispatch_ignores_issues_without_explicit_scene(monkeypatch):
     """Tasks with no explicit scene binding keep the legacy dispatch path."""
-    from src.api import a2a_dispatch
-    from src.api.event_store import append_event
+    from src.domains.runtime import a2a_dispatch
+    from src.domains.runtime.event_store import append_event
 
     monkeypatch.setenv("GRAPE_DISPATCH_SCENE_STRICT", "1")
     _add_issue("")  # no explicit binding
@@ -343,8 +343,8 @@ def test_strict_dispatch_ignores_issues_without_explicit_scene(monkeypatch):
 
     with patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode",
                return_value=False), \
-            patch("src.api.event_store.find_terminal_event_replay", return_value=None), \
-            patch("src.api.a2a_dispatch._maybe_pre_dispatch_hold", return_value=None), \
+            patch("src.domains.runtime.event_store.find_terminal_event_replay", return_value=None), \
+            patch("src.domains.runtime.a2a_dispatch._maybe_pre_dispatch_hold", return_value=None), \
             patch("src.domains.runtime.engine.engine_select.pick_engine", side_effect=_pick):
         res = a2a_dispatch.run_a2a_dispatch(
             REPO, seq, "coding", {"payload": {}}, issue_number=f"#{ISSUE}",

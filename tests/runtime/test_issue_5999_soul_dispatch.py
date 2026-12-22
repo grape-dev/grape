@@ -100,7 +100,7 @@ def test_enqueue_normalizes_soul_pseudo_key_source_guard():
 
 def test_a2a_legacy_path_resolves_soul_and_avoids_agent_type_skill_source_guard():
     import inspect
-    import src.api.a2a_dispatch as ad
+    import src.domains.runtime.a2a_dispatch as ad
     src = inspect.getsource(ad.run_a2a_dispatch)
     assert "resolve_soul_from_pipeline" in src
     assert "_a2a_effective_skill" in src

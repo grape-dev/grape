@@ -686,7 +686,7 @@ def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
                         lambda *a, **k: "legacy-user-token")
     captured = {}
 
-    from src.api import issues_center as _ic
+    from src.domains.runtime import issues_center as _ic
 
     def _fake_find(api_token, owner, repo, title, provider="", **kwargs):
         captured["token"] = api_token

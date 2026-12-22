@@ -112,7 +112,7 @@ _rt_db = _DomainDbProxy()
 from src.domains.runtime.vcs.adapter import normalize_event, get_event_header
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription as _pr_update_triggers_subscription
 from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES, ISSUE_CLOSED
-from src.api.event_store import get_issue_summary
+from src.domains.runtime.event_store import get_issue_summary
 from src.kernel.session_manager import db, db_lock
 from src.kernel.token_service import is_auth_401_error
 # S86/D62：模块级统一导入——S75/S76 机械收口在 event_pipeline 留下多处
@@ -146,7 +146,7 @@ def __getattr__(name: str):
     """PEP 562 惰性转发（Issue #699 Phase 3 + #3482 复审 Optional）：
     direct 执行入口唯一实现在 direct_executor，旧 import 路径
     ``from src.domains.runtime.pipeline.event_pipeline import _execute_agent ...``
-    此前依赖先 import src.api.event_pipeline 兼容层才被 setattr 注入，新进程
+    此前依赖先 import src.domains.runtime.pipeline.event_pipeline 兼容层才被 setattr 注入，新进程
     直接 import 抛 ImportError（单跑红、连跑绿）。此处按名转发到唯一实现并
     缓存回模块命名空间——旧路径可用、patch(ep, ...) 仍作用于同一模块对象，
     且不恢复旧副本的调用/分派（TC-3.2 源级守卫保持绿）。"""
@@ -827,7 +827,7 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
         # 兜底：反查场景绑定的引擎名列表，拼人话（旧口径）
         _engine_names = []
         try:
-            from src.api.pipeline_config import get_scene_engine_ids
+            from src.domains.mgmt.pipeline_config import get_scene_engine_ids
             _eids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo_key) or []
             if _eids:
                 from src.domains.runtime.engine.engine_select import engine_name as _en
@@ -1032,7 +1032,7 @@ def _record_target_scene_unresolved(repo_key: str, evt: dict, sub_scene_id: str,
                                     detail: str) -> None:
     """fail-closed 留痕：写 event_skipped(target_scene_unresolved)，不注入猜测值。"""
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         event_type = str((evt or {}).get("type") or (evt or {}).get("event_type") or "a2a_event")
         issue_id = str((evt or {}).get("issue_id") or "")
         append_skipped_event(
@@ -1412,7 +1412,7 @@ def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
     if not dedupe_key or window_seconds <= 0:
         return []
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-    from src.api.event_store import _pr_review_dedupe_hash
+    from src.domains.runtime.event_store import _pr_review_dedupe_hash
     cutoff = (_dt.now(_tz.utc) - _td(seconds=window_seconds)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with db_lock:
@@ -1460,7 +1460,7 @@ def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key
     detail = (f"key={dedupe_key} reason={reason} existing_task_seq={_seq} "
               f"report_id={report_id} status={_status}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(repo_key, event_type, reason, detail,
                              issue_id=f"#pr_{pr_number}" if pr_number else "")
     except Exception as _e:
@@ -1496,7 +1496,7 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
         window = _pr_review_dedupe_window_seconds()
         if window <= 0:
             return matches
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         # 同一事件两通道（1.5 预匹配 + 主路由）共用 claim_token；已留痕键用 list
         # 记录（list 可 JSON 序列化，evt 会被 dict() 浅拷贝进事件 JSON，禁止 set）。
         claim_token = str(evt.get("_pr_review_dedupe_claim_token") or "")
@@ -1596,7 +1596,7 @@ def revalidate_pr_review_anchor(repo_key: str, evt: dict,
         live = str(live_sha or "").strip()
         if not live:
             try:
-                from src.api.git_repo_api import resolve_live_pr_head_tip
+                from src.domains.runtime.vcs.git_repo_support import resolve_live_pr_head_tip
                 live = str((resolve_live_pr_head_tip(repo_key, pr_number) or {}).get("sha")
                            or "").strip()
             except Exception as _le:  # noqa: BLE001 - 取号失败 fail-open
@@ -1635,7 +1635,7 @@ def revalidate_pr_review_anchor(repo_key: str, evt: dict,
         evt[PR_REVIEW_CLAIM_TOKEN_FIELD] = claim_token
         if isinstance(payload, dict):
             payload[PR_REVIEW_CLAIM_TOKEN_FIELD] = claim_token
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         expected_token = (rows[0].get("claim_token") or "") if rows else ""
         try:
             claim = claim_pr_review_dedupe_guard(
@@ -1662,7 +1662,7 @@ def revalidate_pr_review_anchor(repo_key: str, evt: dict,
                 keys[skill] = key
         if seq and window > 0:
             try:
-                from src.api.event_store import register_pr_review_dedupe_keys
+                from src.domains.runtime.event_store import register_pr_review_dedupe_keys
                 _ok = register_pr_review_dedupe_keys(
                     repo_key,
                     {PR_REVIEW_DEDUPE_KEY_FIELD: {skill: key},
@@ -1728,7 +1728,7 @@ def resolve_skill_from_pipeline(repo_key: str, agent_type: str, scene_id: str = 
     Returns skill name or empty string.
     """
     try:
-        from src.api.pipeline_config import get_node_by_tag
+        from src.domains.mgmt.pipeline_config import get_node_by_tag
         if not scene_id:
             return ""
         node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
@@ -1743,7 +1743,7 @@ def resolve_soul_name_from_pipeline(repo_key: str, agent_type: str, scene_id: st
                                     user_id: int = 0) -> str:
     """Issue #5999：读取场景节点 Soul 展示名（缺省回落节点 tag/agent_type）。"""
     try:
-        from src.api.pipeline_config import get_node_by_tag
+        from src.domains.mgmt.pipeline_config import get_node_by_tag
         if not scene_id:
             return ""
         node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
@@ -1764,7 +1764,7 @@ def resolve_soul_from_pipeline_pair(repo_key: str, agent_type: str, scene_id: st
     与 ``resolve_soul_name_from_pipeline`` 同口径：soul 为 trim 后正文，name 缺省回落 tag/id。
     """
     try:
-        from src.api.pipeline_config import get_node_by_tag
+        from src.domains.mgmt.pipeline_config import get_node_by_tag
         if not scene_id:
             return "", ""
         node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
@@ -1809,7 +1809,7 @@ def resolve_scene_node_skill_id(repo_key: str, agent_type: str,
     节点仅存 skill_name（老场景）或节点缺失 → 返回 0（调用方按名字降级）。
     """
     try:
-        from src.api.pipeline_config import get_node_by_tag
+        from src.domains.mgmt.pipeline_config import get_node_by_tag
         if not scene_id:
             return 0
         node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
@@ -1904,7 +1904,7 @@ def _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type) -> dict | N
         return None
     if seq:
         try:
-            from src.api.event_store import update_event_status, _release_guard_by_seq
+            from src.domains.runtime.event_store import update_event_status, _release_guard_by_seq
             update_event_status(
                 int(seq), "skipped_takeover",
                 result=(f"接管期间忽略自动派发（takeover={sess.get('id') or ''}，"
@@ -1917,7 +1917,7 @@ def _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type) -> dict | N
         # 否则残留守卫会让该评论在窗口内经重投/重派被判重复派发而丢失。
         # 独立 try：即使上面的状态写入失败也要尽力释放，避免残留守卫吞掉重投。
         try:
-            from src.api.event_store import release_comment_dispatch_guard_by_seq
+            from src.domains.runtime.event_store import release_comment_dispatch_guard_by_seq
             release_comment_dispatch_guard_by_seq(int(seq))
         except Exception as e:
             log.warning(f"Pipeline: release comment dispatch guard seq={seq} failed: {e}")
@@ -2014,7 +2014,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     # 先设 started_at/runtime/skill，让 sweeper 的 no_start 检查跳过
     # autopilot 不写 events 表，跳过这步
     if not skip_event_config:
-        from src.api.event_store import update_event_config
+        from src.domains.runtime.event_store import update_event_config
         update_event_config(seq, inst_name, skill_name, now)
 
     # 查 agent_session_id
@@ -2163,7 +2163,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                  f"skill={skill_name} event_type={_direct_event_type or '-'}")
         if seq and not skip_event_config:
             try:
-                from src.api.event_store import record_dispatch_receipt
+                from src.domains.runtime.event_store import record_dispatch_receipt
                 from src.domains.runtime.pipeline.dispatch_closure import (
                     RECEIPT_DISPATCHED)
                 record_dispatch_receipt(seq, RECEIPT_DISPATCHED)
@@ -2192,7 +2192,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     # 方案 E：direct 任务创建即开跑 → 事件置 running（@skip_event_config 的 autopilot 不写 events 表，跳过）
     if seq and not skip_event_config:
         try:
-            from src.api.event_store import update_event_status
+            from src.domains.runtime.event_store import update_event_status
             update_event_status(seq, "running")
         except Exception as _ee:
             log.warning(f"create_direct_task: set event {seq} running failed: {_ee}")
@@ -3495,7 +3495,7 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             repo_key, _effective_issue_num)
         if not _card_id:
             try:
-                from src.api.issues_center import ensure_issue_task
+                from src.domains.runtime.issues_center import ensure_issue_task
                 _oa = (evt.get("payload", {}) or {}).get("object_attributes", {})
                 _t = str(evt.get("title", "") or (isinstance(_oa, dict) and _oa.get("title", "") or "") or "")
                 ensure_issue_task(repo_key, _native_issue_number(_effective_issue_num), title=_t, event_type=evt.get("event_type", ""))
@@ -4586,7 +4586,7 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
     if _m and _m.group(1) != "0":
         _structured.append(f"#{_m.group(1)}")
     if _title:
-        from src.api.event_store import (
+        from src.domains.runtime.event_store import (
             _extract_issue_id_from_link as _mrg_issue_link,
             _extract_entity_type_from_text as _mrg_entity_text)
         _title_issue = _mrg_issue_link(_title)
@@ -4924,7 +4924,7 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
         # 构造伪 issue_id（带 scene_id 区分）
         _pseudo_id = f"#pr_{_pr_num}_{scene_id}" if _pr_num else ""
         # 创建事件
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         _title = f"PR 订阅 QA: {scene_id}"
         _a2a_actor = _a2a_actor_for(evt, _pseudo_id, repo_key)
         # Issue #5034 R2：PR 订阅事件用原始 webhook payload（无顶层 pr_number/head
@@ -5127,7 +5127,7 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
                                pool_explicit=_gp.get("pool_explicit", 0))
 
         # 重派成功：把事件状态改回 running（重派前可能是 failed）
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         update_event_status(seq, "running")
         log.info(f"Pipeline: PR subscription redispatch ok, seq={seq} scene={scene_id} engine={_engine_id}")
         return True
@@ -5194,7 +5194,7 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
                 skill_name = _mapping.get(agent_type, "")
             if not skill_name:
                 log.warning(f"Pipeline subscription: no skill for agent={agent_type}, skip extra dispatch")
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 _sub_skip_iid = resolve_issue_id(evt.get("payload", {})) or evt.get("issue_id", "")
                 append_skipped_event(repo_key, evt.get("type", ""), "subscription_no_skill", agent_type,
                                      issue_id=_sub_skip_iid)
@@ -5203,20 +5203,20 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         from src.api.session_store import is_agent_enabled
         if not is_agent_enabled(repo_key, agent_type):
             log.info(f"Pipeline subscription: agent={agent_type} disabled, skip extra dispatch")
-            from src.api.event_store import append_skipped_event
+            from src.domains.runtime.event_store import append_skipped_event
             _sub_skip_iid2 = resolve_issue_id(evt.get("payload", {})) or evt.get("issue_id", "")
             append_skipped_event(repo_key, evt.get("type", ""), "subscription_agent_disabled", agent_type,
                                  issue_id=_sub_skip_iid2)
             return
         # 创建事件
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         issue_id = resolve_issue_id(evt.get("payload", {})) or evt.get("issue_id", "") or "#0"
         # 从 tasks 表获取 Issue 真实标题（避免 Pipeline 列表显示 "A2A (订阅): xxx"）
         _sub_title = ""
         _sub_iss_num = str(issue_id).lstrip("#")
         if is_native_issue_ident(_sub_iss_num):
             try:
-                from src.api.issues_center import _get_issue_title
+                from src.domains.runtime.issues_center import _get_issue_title
                 _sub_title = _get_issue_title(repo_key, native_issue_number(_sub_iss_num)) or ""
             except Exception:
                 pass
@@ -5268,7 +5268,7 @@ def _scene_entry_role_node(repo_key: str, evt: dict, scene_id: str = "") -> "tup
     「角色由首节点决定、技能仍取 vod 兜底」的缝合任务。
     """
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         from src.api.scene_targets import dispatchable_roles
         from src.api.session_store import get_issue_scene
 
@@ -5382,7 +5382,7 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
                 # 开关关闭：一律走智能推荐（不再用仓库 dev_scene 作隐式默认）；
                 # 仓库没有任何场景时直接阻断，不派发空转的推荐。
                 try:
-                    from src.api.pipeline_config import get_scenes
+                    from src.domains.mgmt.pipeline_config import get_scenes
                     _scenes = get_scenes(repo_key=repo_key)
                 except Exception as _se:
                     log.warning(f"Pipeline: issue_opened scenes check failed: {_se}")
@@ -5433,7 +5433,7 @@ def _record_self_loop_skip(repo_key: str, event_type: str, actor: str, issue_id:
     """
     log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, "
              f"level-independent, repo={repo_key}, event_type={event_type})")
-    from src.api.event_store import append_skipped_event
+    from src.domains.runtime.event_store import append_skipped_event
     append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=issue_id)
 
 
@@ -5622,7 +5622,7 @@ def _resume_issue_from_waiting_reply(repo_key: str, issue_number: int,
         return False, ""
     selection = _waiting_selection_from_reply(reply_text)
     try:
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         resumed = _resume_issue_waiting(
             repo_key, native_issue_number(issue_number), preserve_review=True)
     except Exception as _e:
@@ -6109,7 +6109,7 @@ def _stage_admit(state):
     # 折叠收口在上面按 PR 号已完成，不依赖该关联；正文里提到的编号不构成归因依据。
     if state.event_type == "pull_request_merged" and not state._pre_issue_id \
             and not state.replay and not state.evt.get("issue_id"):
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             state.repo_key, state.event_type, "merged_no_explicit_issue_link",
             detail="phase=precheck reason=no_closing_or_linked_issue body_text_not_used",
@@ -6135,7 +6135,7 @@ def _stage_admit(state):
         try:
             from src.domains.runtime.issues_center import is_issue_dispatch_suppressed
             if is_issue_dispatch_suppressed(state.repo_key, state._pre_issue_id):
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(
                     state.repo_key, state.event_type, "trigger_pipeline_false",
                     detail=(f"phase=dispatch reason=trigger_pipeline_false "
@@ -6178,7 +6178,7 @@ def _stage_admit(state):
 
     if not state.evt["repository"] or state.event_type == "unknown":
         log.info(f"Pipeline skipped: repository='{state.evt['repository']}' or event_type='{state.event_type}' not recognized")
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(state.repo_key, state.event_type, "unrecognized_event", issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
     # 提前解析 actor + bot 判定（Issue #318：1.5 预匹配需区分 bot/非 bot）
@@ -6236,7 +6236,7 @@ def _stage_admit(state):
                         state._ts_cid = extract_event_content_id(parse_repo_key(state.repo_key)[0], state._ts_payload)
                     except Exception as _ts_ce:
                         log.warning(f"Pipeline: terminal guard comment id resolve failed: {_ts_ce}")
-                    from src.api.event_store import append_terminal_suppressed_event
+                    from src.domains.runtime.event_store import append_terminal_suppressed_event
                     state._ts_seq = append_terminal_suppressed_event(
                         state.repo_key, event_type=state.event_type,
                         title=state.evt.get("title", "") or state.event_type,
@@ -6259,7 +6259,7 @@ def _stage_admit(state):
         state._note_self_reason = _note_self_dispatch_reason(
             state.repo_key, state.event_type, state.evt.get("payload", {}) or {}, state._bot_usernames_early)
         if state._note_self_reason:
-            from src.api.event_store import append_skipped_event
+            from src.domains.runtime.event_store import append_skipped_event
             append_skipped_event(
                 state.repo_key, state.event_type, state._note_self_reason,
                 detail="phase=precheck self_generated=true reason=self_dispatch_note",
@@ -6312,7 +6312,7 @@ def _stage_admit(state):
             state._pr_sub_before_filter_early = state._pr_sub_matches_early
             state._pr_sub_matches_early = _filter_pr_sub_matches(state._pr_sub_matches_early, state._issue_scene_id_early, bool(state._issue_scene_id_early), state._issue_qa_skill_early)
             if not state._pr_sub_matches_early and state._pr_sub_before_filter_early:
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "pr_sub_filtered_bound_issue",
                                      issue_id=state._pre_issue_id)
             # Issue #4385：1.5 预派发通道去重闸门（派发前按
@@ -6361,20 +6361,20 @@ def _stage_admit(state):
                 # Issue #3055：数字→int、平台 ident→str（对外 int 契约保留）
                 state._issue_num_int = native_issue_number(state._issue_num)
                 if state._dev_action == "confirm_done":
-                    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
                     # extra_statuses：显式确认要连「等用户」/待审核这些在途态一起收敛，
                     # 否则 UPDATE 不命中只写 stage=done，留下 status 未变 + stage=done 的错位。
                     confirm_issue_done(state.repo_key, state._issue_num_int, confirmed_by="issue_comment",
                                        extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                     log.info(f"Issue #{state._issue_num} confirmed done via issue comment")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "user_confirm_done")
                     return _PIPELINE_STOP, state
                 elif state._dev_action == "cancel_task":
-                    from src.api.issues_center import cancel_issue_task
+                    from src.domains.runtime.issues_center import cancel_issue_task
                     cancel_issue_task(state.repo_key, state._issue_num_int)
                     log.info(f"Issue #{state._issue_num} cancelled via issue comment")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "user_cancel")
                     return _PIPELINE_STOP, state
                 elif state._dev_action == "resume_task":
@@ -6386,7 +6386,7 @@ def _stage_admit(state):
                              f"affected={state._res.get('affected')} "
                              f"stage={state._res.get('resume_stage') or '-'} "
                              f"dispatch={state._res.get('dispatch')} replayed={state._res.get('replayed')}")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     if state._res.get("affected"):
                         # 状态与补投已落地，但续派失败不能记成「已恢复」。
                         state._reason = ("user_resume_dispatch_failed"
@@ -6436,7 +6436,7 @@ def _stage_admit_2(state):
                     state._tc_cid = extract_event_content_id(parse_repo_key(state.repo_key)[0], state._tc_payload)
                 except Exception as _tc_ce:
                     log.warning(f"Pipeline: terminal pending comment id resolve failed: {_tc_ce}")
-                from src.api.event_store import append_terminal_suppressed_event
+                from src.domains.runtime.event_store import append_terminal_suppressed_event
                 state._tc_seq = append_terminal_suppressed_event(
                     state.repo_key, event_type=state.event_type,
                     title=state.evt.get("title", "") or state.event_type,
@@ -6544,7 +6544,7 @@ def _stage_admit_2(state):
                                          f"(actor={state.actor}, level={state._config_result.level}, repo={state.repo_key})")
                             else:
                                 log.info(f"Pipeline skip: self-loop detected (actor={state.actor}, level={state._config_result.level}, repo={state.repo_key})")
-                                from src.api.event_store import append_skipped_event
+                                from src.domains.runtime.event_store import append_skipped_event
                                 append_skipped_event(state.repo_key, state.event_type, state._loop_type, state.actor, issue_id=state._pre_issue_id)
                                 return _PIPELINE_STOP, state
         except Exception as _e:
@@ -6572,7 +6572,7 @@ def _stage_admit_2(state):
                              f"(fallback, actor={state.actor}, repo={state.repo_key})")
                 else:
                     log.info(f"Pipeline skip: bot={state.actor} self-action (fallback)")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "self_loop", state.actor, issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
             # fallback: 路径 B 原有检测
@@ -6582,7 +6582,7 @@ def _stage_admit_2(state):
                              f"(fallback, actor={state.actor}, repo={state.repo_key})")
                 else:
                     log.info(f"Pipeline skip: path B self-loop detected (fallback, actor={state.actor}, repo={state.repo_key})")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "self_loop_path_b", state.actor, issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
     # 2.0a 系统回帖标记检测：含 <!-- grape-auto-comment --> 的评论是系统自动回帖的回声，跳过
@@ -6611,7 +6611,7 @@ def _stage_admit_2(state):
                                      f"redispatch (issue_opened, issue={state._issue_key}, repo={state.repo_key})")
                         else:
                             log.info(f"Pipeline skip: outbound ledger hit (issue_opened, issue={state._issue_key}, repo={state.repo_key})")
-                            from src.api.event_store import append_skipped_event
+                            from src.domains.runtime.event_store import append_skipped_event
                             append_skipped_event(state.repo_key, state.event_type, "outbound_ledger_hit", issue_id=state._pre_issue_id or state._issue_key)
                             return _PIPELINE_STOP, state
         except Exception as e:
@@ -6638,7 +6638,7 @@ def _stage_admit_2(state):
                          f"retry_after={state._wait:.1f}s)")
                 raise BotOpenRateLimited(state.repo_key, state._wait, issue_id=state._pre_issue_id)
             log.info(f"Pipeline skip: bot open recommend rate limited (repo={state.repo_key}, actor={state.actor}, issue={state._pre_issue_id})")
-            from src.api.event_store import append_skipped_event
+            from src.domains.runtime.event_store import append_skipped_event
             append_skipped_event(state.repo_key, state.event_type, "bot_open_recommend_rate_limited", state.actor, issue_id=state._pre_issue_id)
             return _PIPELINE_STOP, state
     # Issue #453 台账（读侧新增）：issue_closed / PR 族——关闭与 PR 事件的
@@ -6695,7 +6695,7 @@ def _stage_admit_2(state):
                                      f"redispatch ({state._ct}, num={state._num_cl}, repo={state.repo_key})")
                         else:
                             log.info(f"Pipeline skip: outbound ledger hit ({state._ct}, num={state._num_cl}, repo={state.repo_key})")
-                            from src.api.event_store import append_skipped_event
+                            from src.domains.runtime.event_store import append_skipped_event
                             append_skipped_event(state.repo_key, state.event_type, "outbound_ledger_hit", issue_id=state._pre_issue_id or state._num_cl)
                             return _PIPELINE_STOP, state
         except Exception as e:
@@ -6723,7 +6723,7 @@ def _stage_admit_2(state):
                              f"(user clarification reply consumed for issue={state._pre_issue_id}), allow through")
                 else:
                     log.info(f"Pipeline skip: outbound ledger hit (id={state._cid}, repo={state.repo_key}, event={state.event_type})")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "outbound_ledger_hit", issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
         except Exception as e:
@@ -6738,7 +6738,7 @@ def _stage_admit_2(state):
                              f"redispatch, event={state.event_type}")
                 else:
                     log.info(f"Pipeline skip: system auto-comment marker detected, event={state.event_type}")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "system_auto_comment", issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
         except Exception as e:
@@ -6768,7 +6768,7 @@ def _stage_admit_3(state):
                                  f"redispatch (issue_edit, issue={state._edit_key}, repo={state.repo_key})")
                     else:
                         log.info(f"Pipeline skip: outbound ledger hit (issue_edit, issue={state._edit_key}, repo={state.repo_key})")
-                        from src.api.event_store import append_skipped_event
+                        from src.domains.runtime.event_store import append_skipped_event
                         append_skipped_event(state.repo_key, state.event_type, "outbound_ledger_hit", issue_id=state._pre_issue_id)
                         return _PIPELINE_STOP, state
         except Exception as e:
@@ -6782,7 +6782,7 @@ def _stage_admit_3(state):
                              f"redispatch (issue_updated), event={state.event_type}")
                 else:
                     log.info(f"Pipeline skip: auto-comment marker in issue_updated description, event={state.event_type}")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "system_auto_comment", issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
         except Exception as e:
@@ -6797,7 +6797,7 @@ def _stage_admit_3(state):
             state._label_changed = "labels" in state._changes
             if state._label_changed and not state._content_keys:
                 log.info(f"Pipeline skip: issue_updated with only label change (likely bot label echo)")
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "label_only_change", issue_id=state._pre_issue_id)
                 return _PIPELINE_STOP, state
         except Exception as e:
@@ -6819,7 +6819,7 @@ def _stage_admit_3(state):
                 state._loop_payload.setdefault("_loop", {}).update(state._loop_meta)
                 state.evt["payload"] = state._loop_payload
                 if is_comment_loop_exceeded(state._loop_meta.get("loop_depth", 0)):
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(
                         state.repo_key, state.event_type, "comment_loop_exceeded",
                         detail=(f"parent_comment_id="
@@ -6846,7 +6846,7 @@ def _stage_admit_3(state):
             log.info(f"Pipeline: issue_closed autoclose "
                      f"{state.repo_key}/#{state._pre_issue_id} reason={state._ac.get('reason')} "
                      f"(skip remaining pipeline)")
-            from src.api.event_store import append_skipped_event
+            from src.domains.runtime.event_store import append_skipped_event
             append_skipped_event(state.repo_key, state.event_type,
                                  f"issue_closed_autoclose:{state._ac.get('reason')}",
                                  issue_id=state._pre_issue_id)
@@ -6869,7 +6869,7 @@ def _stage_admit_3(state):
                 bot_usernames=set(state._bot_usernames_early) if state.actor else None)
             if state._d["decision"] == "skip":
                 log.info(f"Pipeline skip: {state._d['reason']} (event_action_filter, actor={state._d['actor_type']})")
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 from src.domains.runtime.pipeline.dispatch_closure import (
                     PHASE_PRECHECK, decision_skip)
                 state._skip_decision = decision_skip(state._d["reason"], PHASE_PRECHECK)
@@ -6887,7 +6887,7 @@ def _stage_admit_3(state):
                 # 执行副作用后短路：close → close_issue_tasks
                 if state._d.get("side_effect") == "close_issue_tasks":
                     try:
-                        from src.api.issues_center import close_issue_tasks
+                        from src.domains.runtime.issues_center import close_issue_tasks
                         state._ce_id = (state.evt.get("payload", {}) or {}).get("object_attributes", {}) or {}
                         state._ce_num = str(state._ce_id.get("iid") or state._ce_id.get("number") or "").lstrip("#")
                         if is_actionable_issue_number(state._ce_num):
@@ -6897,7 +6897,7 @@ def _stage_admit_3(state):
                         log.warning(f"Pipeline L1 side_effect close_issue_tasks failed: {_ce}")
                 else:
                     log.info(f"Pipeline side_effect: {state._d['side_effect'] or 'n/a'} (event_action_filter)")
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, f"side_effect:{state._d.get('side_effect', '')}",
                                      issue_id=state._pre_issue_id)
                 return _PIPELINE_STOP, state
@@ -6920,7 +6920,7 @@ def _stage_route(state):
                 if is_release_subissue(state.repo_key, state._rel_rid):
                     log.info(f"Pipeline: release sub-issue {state._rel_rid} skip vod "
                              f"(direct sre dispatch, Issue #627 Plan C)")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "release_subissue",
                                          issue_id=state._rel_rid)
                     return _PIPELINE_STOP, state
@@ -6967,7 +6967,7 @@ def _stage_route(state):
             and state.evt.get("_sre_exempt_reason") in ("sre_already_ran", "release_done")):
         log.info(f"Pipeline: merge replay for {state._pre_issue_id or ''} -> skip sre dispatch "
                  f"(reason={state.evt.get('_sre_exempt_reason')})")
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         state._replay_reason = str(state.evt.get("_sre_exempt_reason") or "sre_already_ran")
         append_skipped_event(state.repo_key, state.event_type, state._replay_reason, issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
@@ -7014,7 +7014,7 @@ def _stage_route(state):
                 (_scene_qa_skill(state.repo_key, state._issue_scene_id, state._pr_sub_matches)
                  if state._issue_scene_id else ""))
             if not state._pr_sub_matches and state._pr_sub_matches_before_filter:
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "pr_sub_filtered_bound_issue",
                                      issue_id=state._pre_issue_id)
             # Issue #318 兜底去重：排除 1.5 预匹配已派发的场景（防御 bot actor 未被自循环拦截的边缘情况）
@@ -7078,7 +7078,7 @@ def _stage_route(state):
             except Exception as _nas_e:
                 log.warning(f"Pipeline: no-active-stage reason check failed: {_nas_e}")
         log.info(f"Pipeline: no route for type={state.event_type} ({state._reason}), skip")
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(state.repo_key, state.event_type, state._reason, issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
     # Issue #6072：上游 Agent 唤起前的业务增量校验——评论内容 + Issue 阶段/状态
@@ -7095,7 +7095,7 @@ def _stage_route(state):
             if state._inc_fp and isinstance(state.evt.get("payload"), dict):
                 state.evt["payload"]["_comment_increment"] = state._inc_fp
             if state._inc.get("skip"):
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, state._inc["reason"],
                                      detail=state._inc.get("detail", ""),
                                      issue_id=state._pre_issue_id)
@@ -7185,7 +7185,7 @@ def _stage_route(state):
                         if _gist(state.repo_key, state._rid_sre) == "pending_review":
                             state._num_sre = str(state._rid_sre).lstrip("#")
                             if is_native_issue_ident(state._num_sre):
-                                from src.api.issues_center import _resume_issue_waiting
+                                from src.domains.runtime.issues_center import _resume_issue_waiting
                                 if _resume_issue_waiting(state.repo_key, native_issue_number(state._num_sre)):
                                     log.info(f"Pipeline: PR merged treated as review pass, "
                                              f"pending_review→processing for {state._rid_sre}")
@@ -7200,7 +7200,7 @@ def _stage_route(state):
     # Issue 事件幂等建档；closed 动作自动完成对应任务（P5 webhook 兜底）。
     # 旁路：失败仅告警，不阻塞事件处理。
     try:
-        from src.api.issues_center import ensure_issue_task, close_issue_tasks
+        from src.domains.runtime.issues_center import ensure_issue_task, close_issue_tasks
         state._iid3 = resolve_issue_id(state.evt.get("payload", {}) or {}) or state.evt.get("issue_id", "") or ""
         if state._iid3:
             state._num3 = str(state._iid3).lstrip("#")
@@ -7263,7 +7263,7 @@ def _stage_guard(state):
     from src.api.session_store import is_agent_enabled
     if not is_agent_enabled(state.repo_key, state.agent_type):
         log.info(f"Pipeline: agent '{state.agent_type}' disabled for repo={state.repo_key}, skip")
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(state.repo_key, state.event_type, "agent_disabled", state.agent_type, issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
     # 3.4 场景节点校验：webhook 事件路由的 agent 不在当前 Issue 场景的 pipeline nodes 里 → 拦截
@@ -7279,7 +7279,7 @@ def _stage_guard(state):
             state._scene_ck = _scene_node_check(state.repo_key, state._pre_issue_id.lstrip("#"), state.agent_type)
             if not state._scene_ck.get("in_scene"):
                 log.info(f"Pipeline: agent '{state.agent_type}' not in scene '{state._scene_ck.get('scene_id')}' for issue=#{state._pre_issue_id}, skip (event_type={state.event_type}, nodes={[n.get('id') for n in state._scene_ck.get('nodes') or []]})")
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "not_in_scene", state.agent_type, issue_id=state._pre_issue_id)
                 return _PIPELINE_STOP, state
         except Exception as _scene_e:
@@ -7495,17 +7495,17 @@ def _stage_dispatch(state):
                         log.info(f"Pipeline: using default skill for {state.agent_type}={state._default_skill} (scene={state._issue_scene})")
                     else:
                         log.info(f"Pipeline: no agent session and no default skill for {state.agent_type}, skip")
-                        from src.api.event_store import append_skipped_event
+                        from src.domains.runtime.event_store import append_skipped_event
                         append_skipped_event(state.repo_key, state.event_type, "no_skill_config", state.agent_type, issue_id=state._pre_issue_id)
                         return _PIPELINE_STOP, state
                 else:
                     log.info(f"Pipeline: no agent session for repo={state.repo_name}, agent={state.agent_type}, skip")
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "no_agent_session", state.agent_type, issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
             except Exception as e:
                 log.warning(f"Pipeline: failed to load default skill config: {e}")
-                from src.api.event_store import append_skipped_event
+                from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "skill_config_error", str(e)[:200], issue_id=state._pre_issue_id)
                 return _PIPELINE_STOP, state
     # 4. 查找 Agent 配置（backend + skill），找不到则不处理
@@ -7636,7 +7636,7 @@ def _stage_dispatch_2(state):
         # 解决 GitCode/GitHub 双 webhook 或 create_task 同步补发 + 真实 webhook 并发双投。
         # Issue #5119：a2a_event 参与原子守卫，但其自有 #1667/#4909 去重窗口更精确，
         # 不叠加通用 60s 同 event_type 窗（否则会过度拦截合法重派）。
-        from src.api.event_store import (
+        from src.domains.runtime.event_store import (
             append_skipped_event, _utc_now_str, payload_size_guard,
             _register_pr_review_dedupe_keys,
         )
@@ -7766,7 +7766,7 @@ def _stage_dispatch_2(state):
         # 评论族或无 issue_id/agent_type：直接写入（评论族先做内容判重）。
         # Issue #5119：a2a_event 带 issue/agent 时已在上方守卫分支参与原子抢占，
         # 此分支不再承载 a2a（仅缺 issue/agent 的 a2a 才走直写）。
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         state._comment_cid = ""
         state._idem_key = ""
         state._event_payload = state.payload
@@ -7782,7 +7782,7 @@ def _stage_dispatch_2(state):
             except Exception as _ike:
                 log.warning(f"Pipeline: comment idempotency key build failed: {_ike}")
             try:
-                from src.api.event_store import comment_content_fingerprint
+                from src.domains.runtime.event_store import comment_content_fingerprint
                 state._comment_hash = comment_content_fingerprint(_comment_note_text(state.payload))
             except Exception as _hke:
                 log.warning(f"Pipeline: comment content fingerprint failed: {_hke}")
@@ -7798,7 +7798,7 @@ def _stage_dispatch_2(state):
             # RLock —— 与外层是不同锁对象（跨进程非原子为 Spec 已接受的残余风险），
             # 仅用于保护域库访问，不参与本临界区互斥。
             try:
-                from src.api.event_store import (
+                from src.domains.runtime.event_store import (
                     DUPLICATE_COMMENT_CONTENT_REASON,
                     append_comment_dedup_event,
                     comment_dedup_now,
@@ -7876,7 +7876,7 @@ def _stage_dispatch_2(state):
                 idempotency_key=state._idem_key,
             )
         if state._seq < 0:
-            from src.api.event_store import append_skipped_event
+            from src.domains.runtime.event_store import append_skipped_event
             # Issue #4088：同 comment_id 重投（幂等键命中）出参回显命中事件 seq，
             # 调用方/Agent 侧可核对而不重复回执。
             state._hit_seq = -int(state._seq)
@@ -7893,8 +7893,8 @@ def _stage_dispatch_2(state):
     # 形成「事件行不存在但任务照常入队」的孤儿任务，用户侧无感 —— 等于把静默丢失搬到
     # 任务层。此处 fail-closed：不派发，落 event_skipped 审计并显式回 skipped。
     if not state.seq:
-        from src.api.event_store import append_skipped_event as _append_skipped
-        from src.api.event_store import payload_size_exceeded as _payload_size_exceeded
+        from src.domains.runtime.event_store import append_skipped_event as _append_skipped
+        from src.domains.runtime.event_store import payload_size_exceeded as _payload_size_exceeded
         state._payload_bytes = len(json.dumps(state.payload or {}).encode("utf-8"))
         state._reason = ("event_payload_rejected" if _payload_size_exceeded(state._payload_bytes)
                    else "event_insert_failed")
@@ -7963,7 +7963,7 @@ def _stage_dispatch_2(state):
             state._ckind_5480, state._cinfo_5480 = claim_comment_dispatch_fingerprint(
                 state.repo_key, state.issue_id, state.agent_type, state._cfp_5480)
             if state._ckind_5480 == "duplicate":
-                from src.api.event_store import mark_comment_dispatch_skipped
+                from src.domains.runtime.event_store import mark_comment_dispatch_skipped
                 state._hit_seq_5480 = int((state._cinfo_5480 or {}).get("seq") or 0)
                 state._hit_txt_5480 = str(state._hit_seq_5480) if state._hit_seq_5480 > 0 else "unknown"
                 state._reason_5480 = (f"{COMMENT_DISPATCH_DUPLICATE_REASON}（comment="
@@ -8003,7 +8003,7 @@ def _stage_dispatch_2(state):
 def _stage_dispatch_3(state):
     if state.event_type in _COMMENT_EVENT_TYPES and state._comment_cid and state.seq > 0 and state.agent_type:
         try:
-            from src.api.event_store import (
+            from src.domains.runtime.event_store import (
                 COMMENT_DISPATCH_IDEMPOTENT_REASON,
                 append_skipped_event as _append_skip_4088,
                 claim_comment_dispatch_guard,
@@ -8064,7 +8064,7 @@ def _stage_dispatch_3(state):
                 state.repo_key, state._nd_pr, state._nd_head, state._nd_note, state.agent_type, state.seq,
                 window_seconds=_pr_review_dedupe_window_seconds())
             if state._nd_kind == "duplicate":
-                from src.api.event_store import (
+                from src.domains.runtime.event_store import (
                     append_skipped_event as _nd_append_skip,
                     mark_comment_dispatch_skipped)
                 state._nd_hit = int((state._nd_info or {}).get("seq") or 0)
@@ -8124,7 +8124,7 @@ def _stage_dispatch_3(state):
                     # 无 head 事件（``a2aseq:`` 键）在创建期拿不到 state.seq，键只能在派发层
                     # 算出：写回事件 state.payload，供报告发布侧按同一键归到单槽。
                     if not str(_ad_payload.get(DISPATCH_KEY_PAYLOAD_FIELD) or "").strip():
-                        from src.api.event_store import merge_event_payload
+                        from src.domains.runtime.event_store import merge_event_payload
                         merge_event_payload(state.seq, {DISPATCH_KEY_PAYLOAD_FIELD: _ad_key})
                     _ad_kind, _ad_info = claim_a2a_event_dispatch(
                         state.repo_key, _ad_key,
@@ -8132,7 +8132,7 @@ def _stage_dispatch_3(state):
                         head_sha=_ad_ident["head_sha"],
                         agent=state.agent_type, event_seq=state.seq)
                     if _ad_kind == "duplicate":
-                        from src.api.event_store import (
+                        from src.domains.runtime.event_store import (
                             append_skipped_event as _ad_append_skip,
                             mark_comment_dispatch_skipped as _ad_mark_skipped,
                         )
@@ -8289,7 +8289,7 @@ def _stage_dispatch_3(state):
         if state.event_type == "pull_request_merged" and state.agent_type == "sre":
             state._retry_scheduled = False
             try:
-                from src.api.pr_merged_sre_retry import schedule_pr_merged_sre_retry
+                from src.domains.runtime.pr_merged_sre_retry import schedule_pr_merged_sre_retry
                 state._retry_scheduled = schedule_pr_merged_sre_retry(
                         state.repo_key, state.seq, state.agent_type, state.backend or "", state.skill_name or "",
                         state.skill_id or 0, state.skill_path or "", state.evt, issue_id=state.issue_id or "",
@@ -8302,7 +8302,7 @@ def _stage_dispatch_3(state):
             if not state._retry_scheduled:
                 # Issue #544 L4：未安排上自动重试（参数不全/异常）→ 断链即时提示 Issue
                 try:
-                    from src.api.pr_merged_sre_retry import _notify_issue_broken_chain
+                    from src.domains.runtime.pr_merged_sre_retry import _notify_issue_broken_chain
                     _notify_issue_broken_chain(state.repo_key, state.issue_id or "", state._reason_offline)
                 except Exception as _ne544:
                     log.warning(f"Pipeline: #544 broken-chain notify failed: {_ne544}")
@@ -8960,7 +8960,7 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         return
     try:
         from datetime import datetime, timezone
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         from src.domains.runtime.agents.failure_info import build_failure_info
         # Issue #6586：带结构化 diag 的失败路径补齐目标节点/建议动作，空原因兜底可读文案；
         # diag-less 旧调用方保持错误类推断与原 result 载荷不变，避免非 A2A 渠道载荷漂移。
@@ -9526,7 +9526,7 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                  f"({_detail})")
         return False
     try:
-        from src.api.a2a_dispatch import run_a2a_dispatch, A2ADispatchTimeout
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch, A2ADispatchTimeout
         # Issue #6407：限流排队行补派必须重新过准入窗口，否则一轮 drain 会把所有
         # 到期行整批放行、绕过窗口上限，重演下游集中取消；未被准入者由
         # run_a2a_dispatch 原地回 queued 延后（见下）。引擎不可达等其它排队已由
@@ -10506,7 +10506,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     #    每 Issue 独立 session（见 vod-agent-hang-rootcause-fix.md 方案 A）：有关联 Issue 只用 Issue 会话；
     #    repo 级会话仅用于无关联 Issue（push/#0）。
     from src.api.session_store import get_or_create_agent_session, get_or_create_issue_session, guard_issue_session_pointer
-    from src.api.event_store import update_event_config
+    from src.domains.runtime.event_store import update_event_config
     update_event_config(seq, inst_name, skill_name, datetime.now(timezone.utc).isoformat())
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
     # 更新 session 的 runtime_id 为实际执行引擎
@@ -10781,7 +10781,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     log.info(f"Pipeline: enqueued task={tid} seq={seq} repo={repo_key} agent={agent_type} engine={runtime_id} issue_session={issue_session_id or '-'} mode={get_execution_mode()} dispatch={_mode_tag} pool_tag={_pool_tag or '-'}")
     if seq:
         try:
-            from src.api.event_store import record_dispatch_receipt
+            from src.domains.runtime.event_store import record_dispatch_receipt
             from src.domains.runtime.pipeline.dispatch_closure import RECEIPT_DISPATCHED
             record_dispatch_receipt(seq, RECEIPT_DISPATCHED)
         except Exception as _re:  # noqa: BLE001 - 回执失败不阻断派发
@@ -10827,7 +10827,7 @@ def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id
     org_id = ""
     if scene_id:
         try:
-            from src.api.pipeline_config import scene_is_org_scoped
+            from src.domains.mgmt.pipeline_config import scene_is_org_scoped
             org_scoped = bool(scene_is_org_scoped(scene_id))
             if org_scoped:
                 from src.domains.mgmt.public import get_org_id_by_repo_key
@@ -10884,7 +10884,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
     try:
         if scene_id_override:
             try:
-                from src.api.pipeline_config import resolve_registered_scene_id
+                from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
                 scene_id = resolve_registered_scene_id(scene_id_override, repo_key) \
                     or _resolve_scene_id(repo_key, issue_id)
             except Exception:
@@ -12402,7 +12402,7 @@ def _report_slot_key_for_event(repo_key: str, seq) -> str:
     if not (repo_key and _seq):
         return ""
     try:
-        from src.api.event_store import find_event_by_seq
+        from src.domains.runtime.event_store import find_event_by_seq
         ev = find_event_by_seq(repo_key, _seq) or {}
         raw = ev.get("payload")
         if isinstance(raw, str):
@@ -12498,7 +12498,7 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     _conclusion = ""
     _parsed_out = None
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         _parsed_out = parse_agent_output_json(result_text)
         _parsed = _parsed_out
         if _parsed and _parsed.get("conclusion"):
@@ -12615,7 +12615,7 @@ def _post_subtask_completion_to_parent(repository: str, sub_issue_num: str, pare
                                         result_text: str, bot_token: str, repo_key: str = ""):
     """子任务完成后，在父 Issue 评论登记完成情况。"""
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         _out = parse_agent_output_json(result_text)
         _summary = (_out.get("conclusion", "") if _out else "") or result_text[:200]
         _comment = f"### \u5b50\u4efb\u52a1 #{sub_issue_num} \u5df2\u5b8c\u6210\n\n{_summary}\n\n---\n\u5b50\u4efb\u52a1\u6d41\u6c34\u7ebf\u5df2\u5168\u90e8\u5b8c\u6210\u3002"
@@ -12725,7 +12725,7 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     _conclusion = ""
     _parsed_out = None
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         _parsed_out = parse_agent_output_json(result_text)
         _parsed = _parsed_out
         if _parsed and _parsed.get("conclusion"):
@@ -12964,7 +12964,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     if evt.get("_bot_opened"):
         log.info(f"智能推荐完成: bot-opened issue {issue_id}, full pipeline enabled "
                  f"(GRAPE_BOT_OPENED_FULL_PIPELINE=1), redispatch entry role")
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.engine.engine_select import pick_engine, engine_name
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
 
@@ -12986,7 +12986,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     _title = ""
     _issue_num = str(issue_id).lstrip("#")
     try:
-        from src.api.issues_center import _get_issue_title
+        from src.domains.runtime.issues_center import _get_issue_title
         _title = _get_issue_title(repo_key, native_issue_number(_issue_num)) or ""
     except Exception:
         pass
@@ -13488,7 +13488,7 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
             # 无论原事件是否已创建，都补一条 skill_resolve_failed 事件：
             # 一是让"派发被拦"在事件中心可见可筛（原事件只是 failed，看不出原因类型），
             # 二是 IM/命令层与非流水线派发（seq=0）共用同一观测口径。
-            from src.api.event_store import append_event
+            from src.domains.runtime.event_store import append_event
             from src.domains.runtime.vcs.event_types import SKILL_RESOLVE_FAILED
             _seq = append_event(
                 repo_key=repo_key, event_type=SKILL_RESOLVE_FAILED,
@@ -13506,7 +13506,7 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                 # Issue #3433：failed 观测事件同样补结构化归因（原主事件经 _fail_event 覆盖）。
                 # 直接补列而非走 update_event_status，避免重复触发失败终态通知。
                 try:
-                    from src.api.event_store import (
+                    from src.domains.runtime.event_store import (
                         _events_column_exists, failure_info_json)
                     from src.domains.runtime.agents.failure_info import build_failure_info
                     with db_lock:
@@ -13564,7 +13564,7 @@ def _issue_authoritative_scene(repo_key: str, issue_id: str = ""):
         try:
             # Issue #6007 QA：必须与 session_store 共用同一解析入口，替代 id 经注册表
             # 复核后才返回（旧实现直接返回同名替代，org 模板注入后 scenes detail 仍 404）。
-            from src.api.pipeline_config import resolve_registered_scene_id
+            from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
             _replacement = resolve_registered_scene_id(_sid, repo_key)
         except Exception:
             _replacement = ""
@@ -13593,7 +13593,7 @@ def _scene_binding_valid(repo_key: str, scene_id: str) -> bool:
     if not scene_id:
         return False
     try:
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             scene_registration_status, scene_registration_is_active)
         _status = scene_registration_status(scene_id, repo_key)
     except Exception as e:
@@ -13805,7 +13805,7 @@ def reconcile_task_scene_env(task_id: str, env: dict) -> str:
 # 供 cancel_direct_task 消费）。此处原有的旧副本（第二池 + 影子锁 + 同名提交入口）
 # 会与 direct_executor 的池/锁分叉：旧入口把 Future 登记进共享表时用的是另一把
 # 锁，与 cancel 路径存在竞态，且绕过 #3482 的顺序修复——已删除。旧 import 路径
-# （src.api.event_pipeline 兼容层 / direct_executor 直连）不受影响。
+# （src.domains.runtime.pipeline.event_pipeline 兼容层 / direct_executor 直连）不受影响。
 
 _PI_REFRESH_GATE = threading.Lock()
 

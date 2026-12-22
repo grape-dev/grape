@@ -15,7 +15,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from fastapi.testclient import TestClient
 from src.api.main import app
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.domains.runtime.routes import issues as issues_mod
 from src.kernel.session_manager import db, db_lock
 

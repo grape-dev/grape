@@ -88,7 +88,7 @@ def _column_exists(cursor, name: str) -> bool:
 
 
 def _clear_annotation_cache():
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
 
 
@@ -99,7 +99,7 @@ def test_review_pass_terminal_not_blocked():
     _seed_events(_ALL_COMPLETED, qa_result=_REVIEW_PASS_TEXT,
                  qa_structured={"conclusion": _REVIEW_PASS_TEXT,
                                 "next_step": "done"})
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is False, info
     assert info["conclusion"] == "pass", info
@@ -111,7 +111,7 @@ def test_review_pass_with_truncated_next_step_not_blocked():
     _seed_events(_ALL_COMPLETED, qa_result=_REVIEW_PASS_TEXT,
                  qa_structured={"conclusion": _REVIEW_PASS_TEXT,
                                 "next_step": "a2a_cod"})
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is False and info["conclusion"] == "pass", info
 
@@ -123,7 +123,7 @@ def test_explicit_verdict_wins_over_conflicting_next_step():
                  qa_structured={"verdict": "pass",
                                 "conclusion": _REVIEW_PASS_TEXT,
                                 "next_step": "a2a_coding"})
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is False and info["conclusion"] == "pass", info
 
@@ -131,7 +131,7 @@ def test_explicit_verdict_wins_over_conflicting_next_step():
 def test_qa_fail_terminal_blocked():
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过（2 项需修复）")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is True and info["conclusion"] == "fail", info
 
@@ -142,7 +142,7 @@ def _render_annotation(qa_info: dict) -> str:
     """驱动真实 annotate_qa_failure 并捕获 Issue 门评论正文。"""
     _clear_annotation_cache()
     _seed()
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _cli.return_value.list_issue_comments.return_value = []
         _cli.return_value.post_issue_comment.return_value = {"id": 1}

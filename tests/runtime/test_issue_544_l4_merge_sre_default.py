@@ -67,7 +67,7 @@ def _merged_payload(iid=92):
 def _run(monkeypatch):
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.engine_select as es
-    import src.api.pr_merged_sre_retry as retry_mod
+    import src.domains.runtime.pr_merged_sre_retry as retry_mod
     monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: 0)
     monkeypatch.setattr(es, "get_scene_pool_engine_ids", lambda *a, **kw: None)
     monkeypatch.setattr(retry_mod, "schedule_pr_merged_sre_retry", lambda *a, **kw: True)
@@ -90,7 +90,7 @@ class TestMergeSREDefault:
     @pytest.fixture(autouse=True)
     def _setup(self):
         _clean()
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         mod._reset_registry()
         yield
         _clean()
@@ -121,10 +121,10 @@ class TestMergeSREDefault:
 
     def test_T3_exhausted_retry_posts_issue_comment(self, monkeypatch):
         """重试耗尽（断链收口）→ 向关联 Issue 发提示评论。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         _seed_repo()
         seq = append_event(_REPO, "pull_request_merged", title="fix: #544 t",
                            issue_id="#544", agent_type="sre",
@@ -153,10 +153,10 @@ class TestMergeSREDefault:
 
     def test_T4_pseudo_issue_no_comment(self, monkeypatch):
         """伪 issue（#pr_...）→ 不发 Issue 评论。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         _seed_repo()
         seq = append_event(_REPO, "pull_request_merged", title="PR 订阅",
                            issue_id="#pr_92_scene-544", agent_type="sre",

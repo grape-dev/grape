@@ -5,7 +5,7 @@ repo 路径对 DB 返 "0"（D105-15 迁移保值后的字符串哨兵）未归�
 哨兵族行为升格为场景锁：任何维度（0/"0"/''）的未归属都必须出 ''。
 """
 from src.kernel.session_manager import db, db_lock
-from src.api import issues_center as ic
+from src.domains.runtime import issues_center as ic
 
 REPO = "s104sen:repo"
 

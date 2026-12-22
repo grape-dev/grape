@@ -8,7 +8,7 @@
 - verdict=fail 时显式锚点不越过同轮去重与最新 Required 清单注入；
 - 无显式锚点时拒绝响应仍携带两枚比对 sha 与 head_sha 重锚自愈路径。
 """
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import REPO_KEY, A2AGuardTestBase
 

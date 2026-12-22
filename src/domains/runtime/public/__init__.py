@@ -974,7 +974,7 @@ def latest_event_brief(repo_key: str, issue_id: str) -> dict[str, Any] | None:
     系统留痕行（重派/停滞/阻塞）不是执行载体，按 MAX(seq) 选中会顶替原节点真实
     状态（QA #5402 F-2）；这里与 `pipeline_status.is_system_trace_event` 同口径排除。
     """
-    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
+    from src.domains.runtime.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
     _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
     _trace_ph = ",".join("?" for _ in _trace)
     with _any_cursor() as c:
@@ -3068,7 +3068,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "runtime_credential_sample_rows_any",
            "obs_overview_task_rows_any", "obs_overview_credential_status_rows_any",
            "skill_agent_type_by_priority_any", "skill_rebind_candidate_rows_any",
-           # QA 结论门禁读口（src/api/qa_gate.py；events 本域）
+           # QA 结论门禁读口（src/domains/runtime/qa_gate.py；events 本域）
            "qa_gate_latest_event_any", "qa_gate_latest_pr_payload_any",
            "event_routing_payload",
            "takeover_session_status_any",
@@ -9819,7 +9819,7 @@ def first_online_runtime():
     """当前在线且健康的引擎 (id, name)，opencode/codearts 优先；无则 None。
 
     Issue #5294：开关开启（不识别本机引擎）时排除本机直连行（``credential_id=0``）。
-    这是 A2A 派发 ``engine_id=0`` 自动选机的单一入口（``src/api/a2a_dispatch.py``）——
+    这是 A2A 派发 ``engine_id=0`` 自动选机的单一入口（``src/domains/runtime/a2a_dispatch.py``）——
     本机行在开关开启后已停止认领/执行，选中它等于把任务投进无人认领的黑洞，
     因此这里与派发池、场景预检同源收敛：选不到即返回 None，由调用方显式报
     engine_unavailable，绝不回退本机行。

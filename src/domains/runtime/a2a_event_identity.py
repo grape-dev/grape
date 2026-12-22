@@ -25,7 +25,7 @@ def resolve_source_agent(repo_key: str, source_seq: int = 0) -> str:
     if not seq or not repo_key:
         return ""
     try:
-        from src.api.event_store import find_event_by_seq
+        from src.domains.runtime.event_store import find_event_by_seq
         row = find_event_by_seq(repo_key, seq) or {}
     except Exception:
         return ""

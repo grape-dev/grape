@@ -140,7 +140,7 @@
   },
   "sites": [
     {
-      "file": "src/api/a2a_dispatch.py",
+      "file": "src/domains/runtime/a2a_dispatch.py",
       "line": 1021,
       "func": "_read_event_status",
       "host": "api",
@@ -153,7 +153,7 @@
       "sql": "SELECT status FROM events WHERE seq=?"
     },
     {
-      "file": "src/api/a2a_dispatch.py",
+      "file": "src/domains/runtime/a2a_dispatch.py",
       "line": 2145,
       "func": "_clarify_task_id_for_event",
       "host": "api",

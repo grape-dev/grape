@@ -16,7 +16,7 @@ from fastapi import HTTPException
 gra = importlib.import_module("src.api.git_repo_api")
 fields = importlib.import_module("src.domains.runtime.vcs.issue_create_fields")
 issues_mod = importlib.import_module("src.domains.runtime.routes.issues")
-issues_center = importlib.import_module("src.api.issues_center")
+issues_center = importlib.import_module("src.domains.runtime.issues_center")
 org_context = importlib.import_module("src.api.org_context")
 
 _USER = {"auth_type": "session_token", "id": "7", "username": "alice"}

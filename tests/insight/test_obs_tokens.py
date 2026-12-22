@@ -66,7 +66,7 @@ def test_total_math_and_engine_split():
 
 def test_cst_style_row_excluded_by_exact_window():
     """CST 口径写入的行（naive 时间 = UTC+8h，落在"未来"）不得被算进窗口。"""
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     _mk("t_tok_ok", engine_id=1, minutes_ago=30)
     # naive "现在" → 解释成 CST → UTC 视角是 now+8h（未来）
     naive = (datetime.now() ).strftime("%Y-%m-%d %H:%M:%S")

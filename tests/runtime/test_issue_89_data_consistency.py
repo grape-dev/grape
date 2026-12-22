@@ -15,7 +15,7 @@ sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
 from unittest.mock import patch
-from src.api import issues_center as ic
+from src.domains.runtime import issues_center as ic
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -49,7 +49,7 @@ def teardown_function():
 class TestAppendSkippedEventWithIssueId:
     def test_skipped_event_has_issue_id(self):
         """append_skipped_event 写入 event_skipped 表含 issue_id 列"""
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(REPO, "issue_opened", "agent_disabled", "vod", issue_id="#42")
         with db_lock:
             c = db.cursor()
@@ -62,7 +62,7 @@ class TestAppendSkippedEventWithIssueId:
 
     def test_skipped_event_empty_issue_id_default(self):
         """append_skipped_event 不传 issue_id 时默认空字符串"""
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(REPO, "push", "no_route")
         with db_lock:
             c = db.cursor()
@@ -106,7 +106,7 @@ class TestPipelineTasksWithoutEvents:
         from fastapi.testclient import TestClient
         from src.api.main import app
         from src.api.deps import get_current_user, get_current_user_or_api_key
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.routes import tasks as tasks_mod
 
         with patch.object(ic, "_get_user_id_by_gitcode", return_value=1), \
@@ -146,10 +146,10 @@ class TestCreateTaskTriggersEvent:
         try:
             with patch("src.domains.runtime.routes.tasks.get_user_token", return_value="fake_token"), \
                  patch("src.api.deps.get_user_token_with_refresh", return_value="fake_token"), \
-                 patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-                 patch("src.api.issues_center._post_gitcode_issue", return_value={"number": 200}), \
-                 patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-                 patch("src.api.issues_center._get_issue_title", return_value=""):
+                 patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+                 patch("src.domains.runtime.issues_center._post_gitcode_issue", return_value={"number": 200}), \
+                 patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+                 patch("src.domains.runtime.issues_center._get_issue_title", return_value=""):
                 client = TestClient(app)
                 r = client.post("/api/issues/owner/issue89-test", json={
                     "repo_key": REPO,

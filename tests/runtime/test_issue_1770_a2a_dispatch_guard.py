@@ -65,7 +65,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         blocked = client.post("/api/a2a", json=self._body(agent="coding")).json()
         assert blocked["skipped"] == "downstream_running"
 
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(qa_seq, "completed", result="qa done")
 
         resp = client.post("/api/a2a", json=self._body(agent="coding"))
@@ -79,7 +79,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         first = client.post("/api/a2a", json=self._body(agent="coding"))
         first_seq = first.json()["seq"]
         assert first_seq > 0
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "completed", result="空跑完成")
 
         dup = client.post("/api/a2a", json=self._body(agent="coding"))
@@ -98,7 +98,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(agent="coding"))
         first_seq = first.json()["seq"]
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "completed", result="空跑完成")
 
         forced = client.post("/api/a2a", json=self._body(agent="coding", force=True))
@@ -111,7 +111,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(agent="coding")).json()
         first_seq = first["seq"]
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "completed", result="空跑完成")
         with db_lock:
             c = db.cursor()
@@ -151,7 +151,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         first = client.post("/api/a2a", json=self._body(agent="coding")).json()
         first_seq = first["seq"]
         assert first_seq > 0
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "failed", result="首次执行失败")
 
         retry = client.post("/api/a2a", json=self._body(agent="coding"))
@@ -199,7 +199,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         self._clean()
         self._seed()
         from concurrent.futures import ThreadPoolExecutor
-        from src.api.a2a_context import a2a_context_key
+        from src.kernel.a2a_context import a2a_context_key
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
 
         ctx_key = a2a_context_key("", "并发同键派发")
@@ -263,7 +263,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert data["downstream_event"]["seq"] == qa_seq
 
     def _complete(self, seq):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq, "completed", result="空跑完成")
 
     def test_top_level_force_resends_duplicate_key(self):

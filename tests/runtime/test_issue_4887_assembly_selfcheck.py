@@ -5,7 +5,7 @@
 - 异常归因：PortNotBound → 端口名，ModuleNotFoundError → 模块名，首帧可读；
 - failure_info 复用扩展字段（module/port/first_frame）且对外结构兼容；
 - 通用 ``Unexpected server error`` 归为 UpstreamServerError；
-- worker MANIFEST 覆盖 ``src.api.pipeline_status``（打包期 fail-fast）；
+- worker MANIFEST 覆盖 ``src.domains.runtime.pipeline_status``（打包期 fail-fast）；
 - A2A 入口派发前预检：无装配能力时结构化 503，不再请求期抛 PortNotBound。
 """
 
@@ -65,9 +65,9 @@ class TestAssemblySelfcheck:
         assert info["error_type"] == "PortNotBound"
         assert "kernel port 'vcs_cards' is not bound" in info["message"]
 
-        mod_exc = ModuleNotFoundError("No module named 'src.api.pipeline_status'")
+        mod_exc = ModuleNotFoundError("No module named 'src.domains.runtime.pipeline_status'")
         info2 = sc.attribution_for_exception(mod_exc)
-        assert info2["module"] == "src.api.pipeline_status"
+        assert info2["module"] == "src.domains.runtime.pipeline_status"
         assert info2["error_type"] == "ModuleNotFoundError"
         # ModuleNotFoundError 自带 .name（模块名），不得被兜底成 port。
         assert "port" not in info2
@@ -81,8 +81,8 @@ class TestAssemblySelfcheck:
         got = sc.extract_from_message(
             "A2A 请求处理异常：kernel port \"vcs_cards\" is not bound for provider 'gitcode'")
         assert got["port"] == "vcs_cards"
-        got2 = sc.extract_from_message("No module named 'src.api.pipeline_status'")
-        assert got2["module"] == "src.api.pipeline_status"
+        got2 = sc.extract_from_message("No module named 'src.domains.runtime.pipeline_status'")
+        assert got2["module"] == "src.domains.runtime.pipeline_status"
 
 
 class TestFailureInfoAttribution:
@@ -97,8 +97,8 @@ class TestFailureInfoAttribution:
 
         fi2 = build_failure_info(
             error_type="ModuleNotFoundError", phase="dispatch",
-            message="No module named 'src.api.pipeline_status'")
-        assert fi2["module"] == "src.api.pipeline_status"
+            message="No module named 'src.domains.runtime.pipeline_status'")
+        assert fi2["module"] == "src.domains.runtime.pipeline_status"
 
     def test_from_exception_records_first_frame(self):
         from src.kernel.ports._base import PortNotBound
@@ -124,7 +124,7 @@ class TestWorkerPackageManifest:
     def test_manifest_covers_pipeline_status(self):
         from src.kernel import worker_package as wp
 
-        assert "src/api/pipeline_status.py" in wp.MANIFEST
+        assert "src/domains/runtime/pipeline_status.py" in wp.MANIFEST
         # 覆盖校验本身不应抛错（缺项时打包 fail-fast）。
         wp.assert_worker_import_coverage()
 
@@ -220,11 +220,11 @@ class TestA2AAssemblyPreflight:
             "role": "event",
             "missing_ports": ["vcs_cards"],
             "missing_modules": [{
-                "module": "src.api.pipeline_status",
+                "module": "src.domains.runtime.pipeline_status",
                 "error_type": "ModuleNotFoundError",
-                "message": "No module named 'src.api.pipeline_status'",
+                "message": "No module named 'src.domains.runtime.pipeline_status'",
             }],
-            "hint": "端口未绑定：vcs_cards；关键模块无法导入：src.api.pipeline_status",
+            "hint": "端口未绑定：vcs_cards；关键模块无法导入：src.domains.runtime.pipeline_status",
         })
         resp = client.post("/api/a2a", json=self._body())
         assert resp.status_code == 503
@@ -232,5 +232,5 @@ class TestA2AAssemblyPreflight:
         assert data["error_code"] == "A2A_ASSEMBLY_UNAVAILABLE"
         assert data["missing_ports"] == ["vcs_cards"]
         assert data["failure_info"]["port"] == "vcs_cards"
-        assert data["failure_info"]["module"] == "src.api.pipeline_status"
+        assert data["failure_info"]["module"] == "src.domains.runtime.pipeline_status"
         assert "PortNotBound" not in resp.text

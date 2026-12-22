@@ -14,9 +14,9 @@ import threading
 import pytest
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
     "src.api.a2a_dispatch_guard", "src.domains.mgmt.user.db", "src.api.session_store",
-    "src.domains.runtime.issues_center", "src.api.issues_center",
+    "src.domains.runtime.issues_center", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
 )
 
@@ -261,7 +261,7 @@ class TestDispatchClaim:
 class TestCreationRegistration:
     def test_append_guarded_registers_business_key(self, monkeypatch):
         """创建期同一业务键只落一行；第二路返回已有 seq（不新建可执行事件）。"""
-        import src.api.event_store as _es
+        import src.domains.runtime.event_store as _es
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
         _clean()
         monkeypatch.setattr(_es, "append_event", lambda **kw: 501, raising=False)
@@ -350,7 +350,7 @@ class TestReportSlot:
 class TestReportSlotKeyFromPayload:
     def test_no_head_a2aseq_key_roundtrip(self):
         """S5：无 head 事件把 a2aseq 键写回 payload 后，报告槽位可按键查询。"""
-        from src.api.event_store import merge_event_payload
+        from src.domains.runtime.event_store import merge_event_payload
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
             DISPATCH_KEY_PAYLOAD_FIELD,
             compute_a2a_event_dispatch_key,

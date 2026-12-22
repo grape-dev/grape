@@ -52,6 +52,7 @@ def _wire(monkeypatch):
     calls = []
     monkeypatch.setattr(git_repo_api, "_vcs_req",
                         lambda *a, **k: calls.append((a, k)) or {"id": 999, "body": "ok"})
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: calls.append((a, k)) or {"id": 999, "body": "ok"})
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: TASK_ISSUE)
     return calls

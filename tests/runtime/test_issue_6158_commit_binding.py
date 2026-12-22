@@ -30,7 +30,7 @@ os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.domains.mgmt.auth import grape_account_db
 from src.domains.runtime.engine.commit_binding import (
     CommitBindingConflict,

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from src.kernel.config import log
-from src.api.event_store import REPLAYABLE_EVENT_STATUSES  # Issue #2741
+from src.domains.runtime.event_store import REPLAYABLE_EVENT_STATUSES  # Issue #2741
 from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, native_issue_number,
 )  # Issue #3055
@@ -33,7 +33,7 @@ from src.kernel.repo_key import (  # noqa: E402
 from src.api.deps import get_user_or_none
 from src.api.auth_caps import is_jwt_or_api_key
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
-from src.api.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
+from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
 from src.kernel import webhook_metrics as _webhook_metrics  # Issue #3906：投递/拒绝指标
 from src.api.pipeline_constants import (
     DISPATCHABLE_AGENTS,
@@ -189,7 +189,7 @@ def _skip_no_dispatch_issue_opened(repo_key: str, provider: str, event_header: s
         from src.domains.runtime.issues_center import is_issue_dispatch_suppressed
         if not is_issue_dispatch_suppressed(repo_key, f"#{_num}"):
             return False
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(repo_key, "issue_opened", "trigger_pipeline_false",
                              detail=f"phase=ingress reason=trigger_pipeline_false issue=#{_num}",
                              issue_id=f"#{_num}")
@@ -511,8 +511,8 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
     return result
 
 
-from src.api.a2a_context import a2a_context_key as _a2a_context_key
-from src.api.a2a_context import a2a_event_context_key as _a2a_event_context_key
+from src.kernel.a2a_context import a2a_context_key as _a2a_context_key
+from src.kernel.a2a_context import a2a_event_context_key as _a2a_event_context_key
 from src.api.a2a_skip_nodes import (
     DEPLOY_TARGET_AGENTS as _DEPLOY_TARGET_AGENTS,
     REJECT_FORWARD_SKIP as _REJECT_FORWARD_SKIP,
@@ -662,7 +662,7 @@ def _cancel_superseded_queued_a2a(repo_key: str, issue_id: str, agent_type: str,
         if _row_key != context_key:
             continue
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             update_event_complete(_item["seq"], "cancelled",
                                   result=f"superseded by {reason}", exit_code=None)
             cancelled.append(_item["seq"])
@@ -683,7 +683,7 @@ def _duplicate_a2a_original_refs(repo_key: str, existing_seq: int) -> dict:
     - 无关联任务 / 查询失败 → unavailable 显式标注，不阻断拦截响应本身。
     全部为新增可选字段，向后兼容。
     """
-    from src.api.pipeline_status import (
+    from src.domains.runtime.pipeline_status import (
         _UNAVAILABLE_RESULT_REF,
         _UNAVAILABLE_TASK_REF,
         load_segment_task_refs,
@@ -2559,7 +2559,7 @@ def _force_round_idempotency_key(repo_key: str, base_key: str, existing_seq: int
     `-fr-<existing_seq>` 后缀派生，被占用时递增序号。基键按长度截断，
     满足 1-128 位键格式约束。派生逻辑统一收敛到 event_store。
     """
-    from src.api.event_store import next_replay_idempotency_key
+    from src.domains.runtime.event_store import next_replay_idempotency_key
     return next_replay_idempotency_key(repo_key, base_key, existing_seq)
 
 
@@ -2569,7 +2569,7 @@ def _a2a_resolve_replay_successor(repo_key: str, existing: dict) -> dict:
     旧终态事件被标记 superseded 后，同键幂等查询仍会先命中它。此处回溯重派链，
     让重复请求返回最新尝试（running/completed 不再重复派发；再次 failed 才继续重派）。
     """
-    from src.api.event_store import find_event_by_seq
+    from src.domains.runtime.event_store import find_event_by_seq
     _cur = existing or {}
     _seen = set()
     for _ in range(10):
@@ -2598,7 +2598,7 @@ def _a2a_supersede_old_event(repo_key: str, old_seq: int, new_seq: int, reason: 
     if not old_seq or not new_seq:
         return
     try:
-        from src.api.event_store import mark_event_superseded
+        from src.domains.runtime.event_store import mark_event_superseded
         if mark_event_superseded(int(old_seq), superseded_by_seq=int(new_seq), reason=reason):
             log.info(f"A2A #2741: old event seq={old_seq} superseded by seq={new_seq}")
     except Exception as _se:
@@ -2773,7 +2773,7 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
             if _dispatch_seq > 0:
                 _dispatch_row = {}
                 if repo_key:
-                    from src.api.event_store import read_event_failure
+                    from src.domains.runtime.event_store import read_event_failure
                     _dispatch_row = read_event_failure(repo_key, _dispatch_seq)
                 _dispatch_fi = (_dispatch_row.get("failure_info")
                                 if isinstance(_dispatch_row, dict) else {})
@@ -2976,11 +2976,11 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
     事件）；drain/reconcile 必须等全部终态后才补派（#1973 复审 a/b）。缺省时回退为
     ``[existing_seq]``，保持 #1948/#1667 兼容。
     """
-    from src.api.event_store import append_queued_a2a_event
+    from src.domains.runtime.event_store import append_queued_a2a_event
     from datetime import datetime, timezone
     _title = ""
     try:
-        from src.api.issues_center import _get_issue_title
+        from src.domains.runtime.issues_center import _get_issue_title
         _title = _get_issue_title(repo_key, native_issue_number(issue_number)) or ""
     except Exception:
         pass
@@ -3790,7 +3790,7 @@ def _scene_node_order(repo_key: str, issue_number, default_scene_id: str = "defa
     角色优先取 tag（A2A agent 白名单只接受 issue/coding/qa 等 tag），
     终态统一为 "done"。
     """
-    from src.api.pipeline_config import get_pipeline_config, node_role
+    from src.domains.mgmt.pipeline_config import get_pipeline_config, node_role
     from src.api.session_store import get_issue_scene
     _scene_id = default_scene_id
     try:
@@ -4097,7 +4097,7 @@ def _cross_pipeline_handoff(
     Returns {"ok": True, "response": <response dict>} on success,
     {"ok": False, "error": "<skip reason>"} on interception.
     """
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     from src.domains.mgmt.pipeline_config import scene_exists_in_repo
     from src.kernel.config import log
 
@@ -4235,7 +4235,7 @@ def _cross_pipeline_handoff(
     # 场景，避免把默认场景误当源场景而漏收/错收）。
     _source_scene_6892 = ""
     try:
-        from src.api.event_store import find_event_by_seq as _find_ev_6892
+        from src.domains.runtime.event_store import find_event_by_seq as _find_ev_6892
         if int(source_seq or 0) > 0:
             _src_ev_6892 = _find_ev_6892(repo_key, int(source_seq))
             if _src_ev_6892:
@@ -4330,7 +4330,7 @@ def _cross_pipeline_handoff(
     #    only record the assignee_changed event with old_assignee captured in step 3)
     if target_assignee:
         try:
-            from src.api.event_store import append_event
+            from src.domains.runtime.event_store import append_event
             # Record assignee_changed event for audit trail
             # (the actual assignee UPDATE was done by set_issue_stage in step 3;
             #  we only append the audit event here to avoid a duplicate write + race window)
@@ -4360,7 +4360,7 @@ def _cross_pipeline_handoff(
 
     # 6. Create cross_scene_handoff audit event
     try:
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         append_event(
             repo_key=repo_key,
             event_type="cross_scene_handoff",
@@ -4461,22 +4461,22 @@ def _cross_pipeline_handoff(
 
     # Issue #6892：收口快照在落库事务回调内累积；派发段抛异常时据此回退收口，
     # 避免「源已收口、目标未接续」。快照与回退函数在 try 之外声明，异常路径可用。
-    from src.api.event_store import reopen_handed_off_events as _reopen_6892
+    from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
     _closed_snapshots_6892 = []
     seq = 0
     try:
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         # Issue #6563：a2a_event 的 title 只承载 Issue 标题；链路语义由
         # payload.source_agent/target_agent 表达。
         _a2a_title = f"A2A: {target_node}"
         try:
-            from src.api.issues_center import _get_issue_title
+            from src.domains.runtime.issues_center import _get_issue_title
             _a2a_title = _get_issue_title(repo_key, native_issue_number(issue_number)) or _a2a_title
         except Exception:
             pass
         # Issue #6892：源场景收口与目标事件落库同一事务——目标事件提交时源节点
         # 已收口，派发前不再存在双节点窗口；收口失败随事务整体回滚，不半途提交。
-        from src.api.event_store import (
+        from src.domains.runtime.event_store import (
             close_inflight_events_for_handoff_on_cursor as _close_on_cursor_6892,
         )
 
@@ -4837,7 +4837,7 @@ def a2a_status_endpoint(request: Request,
     _cols = ("seq, issue_id, agent_type, status, title, summary, "
              "created_at, payload, idempotency_key")
     _issue_key = f"#{_issue_query}"
-    from src.api.event_store import A2A_ACTIVE_EVENT_STATUSES
+    from src.domains.runtime.event_store import A2A_ACTIVE_EVENT_STATUSES
     events: list = []
     try:
         with db_lock:
@@ -4954,7 +4954,7 @@ def a2a_status_endpoint(request: Request,
     # 若最新行已 superseded，沿 superseded_by_seq 回溯到真正的最新尝试。
     _latest = events[0] if events else None
     if _latest:
-        from src.api.event_store import find_event_by_seq
+        from src.domains.runtime.event_store import find_event_by_seq
         _row = find_event_by_seq(repo_key, int(_latest.get("seq") or 0)) or {}
         _resolved = _a2a_resolve_replay_successor(repo_key, _row) if _row else {}
         if _resolved:
@@ -4967,7 +4967,7 @@ def a2a_status_endpoint(request: Request,
     _replay_reason = ""
     if _latest:
         if _replayable:
-            from src.api.event_store import next_replay_idempotency_key
+            from src.domains.runtime.event_store import next_replay_idempotency_key
             _base_key = str(idempotency_key or _latest.get("idempotency_key") or "")
             if _base_key:
                 _suggested_key = next_replay_idempotency_key(
@@ -5024,7 +5024,7 @@ def _a2a_mutate_event(request: Request, user: dict | None, body: "A2ASupersedeBo
     - supersede 写 superseded_by_seq；cancel 置 cancelled 并清同 issue+agent 排队；
     - dry_run 只回执行计划，不落库。
     """
-    from src.api.event_store import (
+    from src.domains.runtime.event_store import (
         find_event_by_seq, mark_event_superseded, update_event_status)
     _repository = str(body.repository or "").strip()
     _seq = int(body.seq or 0)
@@ -5401,7 +5401,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
         # 来源 PR 键缺失时写空串覆盖旧值：分支 tip / 既有快照不得沿用上一派的 PR 号。
         _fields[SNAPSHOT_PR_FIELD] = str(resolved.get(SNAPSHOT_PR_FIELD) or "")
         try:
-            from src.api.event_store import merge_event_payload
+            from src.domains.runtime.event_store import merge_event_payload
             _backfilled = bool(merge_event_payload(
                 int(_target.get("seq") or 0), _fields))
             _backfill_seq = int(_target.get("seq") or 0) if _backfilled else 0
@@ -6256,7 +6256,7 @@ async def _on_handoff_dispatch(event):
             except Exception as _fe:
                 log.warning(f"agent/handoff listener _fail_event failed: {_fe}")
                 try:
-                    from src.api.event_store import update_event_status
+                    from src.domains.runtime.event_store import update_event_status
                     update_event_status(event.seq, "failed")
                 except Exception:
                     pass
@@ -6279,7 +6279,7 @@ async def _on_handoff_dispatch(event):
         except Exception as _fe2:
             log.warning(f"agent/handoff listener _fail_event failed (exception path): {_fe2}")
             try:
-                from src.api.event_store import update_event_status
+                from src.domains.runtime.event_store import update_event_status
                 update_event_status(event.seq, "failed")
             except Exception:
                 pass

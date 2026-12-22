@@ -75,7 +75,7 @@ def _mk_usage(tid, repo_key, created, tokens=100, local_fmt=True):
     为与 normalize_event_time 的 backend 语义对称：sqlite 下"本地串"即 UTC 串。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.api.time_utils import _db_backend
+    from src.kernel.time_utils import _db_backend
     if _db_backend() != "mysql":
         ts = _iso(created)
     else:

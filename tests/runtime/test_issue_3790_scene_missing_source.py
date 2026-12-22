@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.mgmt.user.db import add_managed_repo, get_repo_scene, set_repo_scene  # noqa: E402
-from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache  # noqa: E402
 
 LOGGER_NAME = "devops-bot"
 
@@ -429,7 +429,7 @@ class TestA2ABroadcastSourcePropagation:
     """10. A2A 直派链路透传门禁来源（审查 R1：a2a_dispatch 广播分支）。"""
 
     def test_broadcast_enqueue_carries_scene_missing(self, monkeypatch):
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
         import src.api.event_bus as event_bus
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.engine.service as svc
@@ -628,7 +628,7 @@ class TestA2ANonBroadcastSourcePropagation:
                                               None))
 
     def test_direct_branch_carries_scene_missing_and_payload_scene(self, monkeypatch):
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
         import src.domains.runtime.engine.direct_executor as de
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.engine.service as svc
@@ -661,7 +661,7 @@ class TestA2ANonBroadcastSourcePropagation:
             f"direct 分支事件 payload 场景回填缺失：{landed!r}"
 
     def test_remote_branch_carries_scene_missing_and_scene(self, monkeypatch):
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.pipeline.event_pipeline as ep
@@ -690,7 +690,7 @@ class TestA2ANonBroadcastSourcePropagation:
             f"A2A remote 分支未显式传场景：{captured!r}"
 
     def test_none_branch_uses_scene_missing_reason_and_payload(self, monkeypatch):
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
 

@@ -528,7 +528,7 @@ def _host_repo_mocks():
         patch("src.domains.mgmt.user.repo_manager.find_existing_webhook", return_value=None),
         patch("src.domains.mgmt.user.db.set_host_status"),
         patch("src.api.session_store.ensure_default_agent_sessions"),
-        patch("src.api.onboarding.cleanup_stale_repo_data"),
+        patch("src.domains.runtime.onboarding.cleanup_stale_repo_data"),
     ]
 
 def repos_mod_import():

@@ -76,7 +76,7 @@ class TestA2aShaAuthorityMetrics:
         assert stub.calls[-1] == {"operation": "reconcile", "outcome": "preserved"}
 
     def test_apply_skipped_bumps(self, monkeypatch):
-        from src.api import a2a_dispatch as d
+        from src.domains.runtime import a2a_dispatch as d
         from src.domains.runtime.engine import a2a_sha_authority as m
         stub = _StubCounter()
         monkeypatch.setattr(m, "_a2a_sha_authority_total", stub)

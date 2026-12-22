@@ -79,7 +79,7 @@ class TestAgentDefaultsApi:
     def test_agent_defaults_lists_plugins_per_type(self, client, monkeypatch):
         from src.domains.mgmt.auth.grape_account_db import (
             create_grape_account, get_grape_account_by_username, get_token_version)
-        from src.api.jwt_utils import create_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token
         import uuid as _uuid
         from src.kernel.session_manager import db, db_lock
         _uname = f"test_1089_ad_{_uuid.uuid4().hex[:8]}"

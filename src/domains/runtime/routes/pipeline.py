@@ -2,7 +2,7 @@
 import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident
 from src.domains.runtime.pipeline.owner_display import resolve_human_owner
@@ -85,7 +85,7 @@ AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
 # Issue #3444：状态映射收敛单一来源——直接复用 pipeline_status.EVENT_STATUS_MAP，
 # 消除本表缺 skipped/deduped（去重留痕）导致 issues_center status_num 回落 0(pending)
 # 的口径不一致；takeover→running 语义同值保留。
-from src.api.pipeline_status import EVENT_STATUS_MAP as STAGE_STATUS_MAP  # noqa: E402
+from src.domains.runtime.pipeline_status import EVENT_STATUS_MAP as STAGE_STATUS_MAP  # noqa: E402
 
 # Issue #2925 / 架构闸 A8 整改：标题兜底的实现（占位判定单一事实源、缓存三件套、
 # 窗口收敛编排、写回护栏）已下沉到 `src/domains/runtime/pipeline/title_backfill.py`；
@@ -181,7 +181,7 @@ def _scene_label_for_event(scene_id: str, get_pipe_cfg, repo_key: str, pipe_cfg_
     try:
         _cfg = get_pipe_cfg(scene_id) if get_pipe_cfg else None
         if not _cfg:
-            from src.api.pipeline_config import get_pipeline_config
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
             _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
             if pipe_cfg_cache is not None:
                 pipe_cfg_cache[scene_id] = _cfg
@@ -296,7 +296,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     # `_backfill_window_titles`（有界并发 + 负缓存），此处不再逐条串行外呼
     # （Issue #2925：原实现 97 条 → 22~37s，且写回口径失配导致永不收敛）。
     # 统一计算节点状态（与任务详情页共享同一套逻辑）
-    from src.api.pipeline_status import (
+    from src.domains.runtime.pipeline_status import (
         compute_node_statuses, STATUS_COMPLETED, STATUS_FAILED, STATUS_RUNNING)
 
     # 优先从批量 stage_map 取（消除 get_issue_stage/get_issue_scene N+1）
@@ -305,7 +305,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     _scene_id = _st.get("scene_id", "")
     _pipe_cfg = get_pipe_cfg(_scene_id) if _scene_id and get_pipe_cfg else None
     if not _pipe_cfg and _scene_id:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         _pipe_cfg = get_pipeline_config(_scene_id, repo_key=repo_key)
         if pipe_cfg_cache is not None:
             pipe_cfg_cache[_scene_id] = _pipe_cfg
@@ -436,7 +436,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     if scene_id:
         _cfg = get_pipe_cfg(scene_id) if get_pipe_cfg else None
         if not _cfg:
-            from src.api.pipeline_config import get_pipeline_config
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
             _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
         if _cfg:
             issue_pipeline_config = _cfg
@@ -454,7 +454,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     else:
         display_issue_id = issue_id
 
-    from src.api.pipeline_status import attach_stall_state, extract_failed_node
+    from src.domains.runtime.pipeline_status import attach_stall_state, extract_failed_node
     _failed_node, _failed_node_name = extract_failed_node(_nodes, stage_statuses)
     _out = {
         "issue_id": display_issue_id,
@@ -484,7 +484,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
                        confirm_minutes=confirm_minutes, issue_state=_issue_native_state)
     # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
     try:
-        from src.api.pipeline_status import attach_observability
+        from src.domains.runtime.pipeline_status import attach_observability
         # Issue #5361：终态前置门与顶层停滞判定同口径（补齐 task_status/issue_state）。
         attach_observability(_out, [repo_key], issue_events,
                              issue_state=_issue_native_state, stage=stage,
@@ -524,7 +524,7 @@ def _pipeline_event_pred(alias: str):
     都不能作为「最新一条」参与判定。返回 (sql, params)。
     """
     from src.api.pipeline_constants import NON_PIPELINE_EVENT_TYPES
-    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES, SYSTEM_TRACE_EVENT_TYPES
+    from src.domains.runtime.pipeline_status import DEDUP_LEFTOVER_STATUSES, SYSTEM_TRACE_EVENT_TYPES
 
     skip_types = tuple(NON_PIPELINE_EVENT_TYPES) + tuple(SYSTEM_TRACE_EVENT_TYPES)
     # Issue #3201：skipped_takeover 是被 active 接管守门忽略的事件，不参与节点状态
@@ -644,7 +644,7 @@ def _scene_node_tags(scene_id: str, repo_key: str, cfg_cache: dict = None) -> se
     cfg = cfg_cache.get(scene_id) if cfg_cache is not None else None
     if cfg is None and scene_id:
         try:
-            from src.api.pipeline_config import get_pipeline_config
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
             cfg = get_pipeline_config(scene_id, repo_key=repo_key)
         except Exception as _e:
             log.warning(f"[pipeline] scene config load failed (scene={scene_id!r}): {_e}")
@@ -728,7 +728,7 @@ def _attach_trace_origins(db, db_lock, events) -> None:
     """
     if not events:
         return
-    from src.api.pipeline_status import attach_trace_origins_for
+    from src.domains.runtime.pipeline_status import attach_trace_origins_for
 
     attach_trace_origins_for(db, db_lock, events)
 
@@ -879,7 +879,7 @@ def get_pipeline(owner: str, repo: str,
                     except Exception as _se:
                         log.debug(f"[pipeline] span attribute failed (issue rows): {_se}")
 
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     def _get_pipe_cfg(scene_id):
         if scene_id not in _pipe_cfg_cache:
             _pipe_cfg_cache[scene_id] = get_pipeline_config(scene_id, repo_key=repo_key) if scene_id else None
@@ -991,7 +991,7 @@ def get_pipeline(owner: str, repo: str,
     history = pipelines[_h_start:_h_end] if len(pipelines) > 1 else []
     _has_more = (_offset + history_limit) < history_total
 
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     # 注：此前的占位局部变量与入参 scene_id 同名会互相覆盖，改为独立变量名（语义仍是「按场景取配置」）
     _scene_cfg_id = ""
     pipeline_config = get_pipeline_config(_scene_cfg_id) if _scene_cfg_id else None

@@ -18,7 +18,7 @@ from fastapi import HTTPException
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api import a2a_dispatch as a2ad
+from src.domains.runtime import a2a_dispatch as a2ad
 from src.domains.runtime.routes import events as ev
 
 
@@ -117,7 +117,7 @@ def test_explicit_base_success_takes_over_with_new_seq(monkeypatch):
     monkeypatch.setattr(ev, "_mark_event_redispatched",
                         lambda seq, new_seq, channel: marked.update(
                             {"seq": seq, "new_seq": new_seq, "channel": channel}))
-    monkeypatch.setattr("src.api.event_store.mark_event_redispatch_of",
+    monkeypatch.setattr("src.domains.runtime.event_store.mark_event_redispatch_of",
                         lambda new_seq, seq: None)
 
     res = ev._redispatch_a2a_event(107802, _evt())

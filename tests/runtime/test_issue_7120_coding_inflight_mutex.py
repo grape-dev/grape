@@ -40,7 +40,7 @@ def _clean():
 
 def _seed_coding_event(status: str = "running", scene: str = SCENE_A,
                        pr_number: str = "") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     payload = {"repository": "owner/repo", "issue_number": ISSUE,
                "context": "seed-coding"}
     if pr_number:

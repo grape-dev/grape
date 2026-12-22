@@ -26,7 +26,7 @@ def cancel_issue_core(issue_id: int, *, user_id: int | None = None) -> dict:
         status, repo_key, issue_number = row[1], row[2], row[3]
         issue_key = f"#{issue_number}" if issue_number else ""
         from src.domains.runtime.routes.issues import _cancel_issue_agents
-        from src.api.issues_center import cancel_issue_rows
+        from src.domains.runtime.issues_center import cancel_issue_rows
 
         if status == "cancelled":
             # Issue #1741：主卡已是 cancelled 时仍对同一需求的历史多行做幂等收口，

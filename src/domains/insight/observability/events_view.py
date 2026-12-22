@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 
 from typing import Any, Dict, List, Optional, Set
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 from src.kernel.config import log
 

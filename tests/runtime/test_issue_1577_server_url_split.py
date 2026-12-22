@@ -126,9 +126,9 @@ class TestBuildTaskEnv:
                    return_value=("https://api.grape.example.com", "server_base_url")), \
              patch("src.kernel.prompt_builder._resolve_server_url",
                    return_value="https://worker.grape.example.com"), \
-             patch("src.api.event_pipeline._inject_scene_env"), \
-             patch("src.api.event_pipeline._inject_bot_agent_env"), \
-             patch("src.api.event_pipeline._read_scene_linked_repos", return_value=[]), \
+             patch("src.domains.runtime.pipeline.event_pipeline._inject_scene_env"), \
+             patch("src.domains.runtime.pipeline.event_pipeline._inject_bot_agent_env"), \
+             patch("src.domains.runtime.pipeline.event_pipeline._read_scene_linked_repos", return_value=[]), \
              patch("src.domains.runtime.engine.repogit._read_scene_work_branch", return_value=""):
             return build_task_env("gitcode:grape-dev/grape", "coding", "123",
                                   runtime_id=runtime_id)

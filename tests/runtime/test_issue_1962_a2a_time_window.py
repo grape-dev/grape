@@ -26,8 +26,8 @@ def _clean():
 
 
 def _seed_a2a(agent="coding", status="completed", offset_seconds=0):
-    from src.api.event_store import append_event
-    from src.api.time_utils import db_now_str
+    from src.domains.runtime.event_store import append_event
+    from src.kernel.time_utils import db_now_str
     seq = append_event(
         repo_key=REPO, event_type="a2a_event",
         title=f"A2A: {agent}", issue_id=f"#{ISSUE}", source="a2a",
@@ -44,7 +44,7 @@ def _seed_a2a(agent="coding", status="completed", offset_seconds=0):
 
 def _seed_skip(detail="target=coding", offset_seconds=0):
     from src.api.a2a_dispatch_guard import record_skip
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     record_skip(REPO, ISSUE, "coding", "duplicate_key:1", detail=detail)
     with db_lock:
         c = db.cursor()
@@ -58,13 +58,13 @@ def _seed_skip(detail="target=coding", offset_seconds=0):
 class TestParseTsBackend:
     def test_mysql_cst_wallclock_to_utc(self, monkeypatch):
         from src.api import a2a_dispatch_guard as guard
-        monkeypatch.setattr("src.api.time_utils._db_backend", lambda: "mysql")
+        monkeypatch.setattr("src.kernel.time_utils._db_backend", lambda: "mysql")
         assert guard._parse_ts("2026-11-11 10:09:37") == datetime(
             2026, 11, 11, 2, 9, 37, tzinfo=timezone.utc)
 
     def test_sqlite_wallclock_kept_utc(self, monkeypatch):
         from src.api import a2a_dispatch_guard as guard
-        monkeypatch.setattr("src.api.time_utils._db_backend", lambda: "sqlite")
+        monkeypatch.setattr("src.kernel.time_utils._db_backend", lambda: "sqlite")
         assert guard._parse_ts("2026-11-11 10:09:37") == datetime(
             2026, 11, 11, 10, 9, 37, tzinfo=timezone.utc)
 
@@ -144,7 +144,7 @@ class TestRedoSelfExclude:
         monkeypatch.setattr("src.domains.runtime.routes.webhook.a2a_endpoint", _fake)
 
     def test_redo_passes_source_seq_by_default(self, monkeypatch):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(
             repo_key=REPO, event_type="a2a_event", title="A2A: coding",
             issue_id=f"#{ISSUE}", source="a2a", agent_type="coding",
@@ -156,7 +156,7 @@ class TestRedoSelfExclude:
         assert captured["payload"]["exclude_event_seq"] == seq
 
     def test_explicit_exclude_seq_takes_priority(self, monkeypatch):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(
             repo_key=REPO, event_type="a2a_event", title="A2A: coding",
             issue_id=f"#{ISSUE}", source="a2a", agent_type="coding",

@@ -81,24 +81,24 @@ def _seed_events(statuses=None, qa_result="", qa_head=""):
 
 
 def _clear_annotation_cache():
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
 
 
 # ===================== 三态判定 =====================
 
 def test_classify_pass_stays_pass():
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "报告 QA 通过，无 Critical/Required") == "pass"
 
 
 def test_classify_quality_fail_is_fail():
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "审查完成：不通过（1 项阻塞）") == "fail"
 
 
 def test_classify_skipped_degraded_from_structured():
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _structured = {"conclusion": "未合入", "degraded_basis": "checks total_count=0",
                    "skip_reason": "G4 不可判定"}
     assert classify_qa_conclusion(
@@ -106,7 +106,7 @@ def test_classify_skipped_degraded_from_structured():
 
 
 def test_classify_skipped_degraded_from_text():
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _text = ("G4 保守跳过：checks total_count=0 / statuses_unavailable，"
              "降级依据 mergeable_state.ci_state_passed")
     assert classify_qa_conclusion("completed", _text) == "skipped_degraded"
@@ -114,13 +114,13 @@ def test_classify_skipped_degraded_from_text():
 
 def test_classify_quality_fail_wins_over_skip():
     """显式质量失败词优先于降级语汇，真实质量不合规仍须拦截。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _text = "G4 跳过但审查结论不通过（1 项阻塞）"
     assert classify_qa_conclusion("completed", _text) == "fail"
 
 
 def test_classify_skipped_status():
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("skipped", "") == "skipped_degraded"
 
 
@@ -131,7 +131,7 @@ def test_gate_does_not_block_skipped_degraded():
     _clear_annotation_cache()
     _seed(status="processing")
     _seed_events(qa_result="G4 保守跳过：checks total_count=0，降级依据 ci_state_passed")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(REPO, NUM)
     assert info["blocked"] is False, info
     assert info["conclusion"] == "skipped_degraded", info
@@ -142,7 +142,7 @@ def test_gate_still_blocks_real_quality_fail():
     _clear_annotation_cache()
     _seed(status="processing")
     _seed_events(qa_result="审查完成：不通过（1 项阻塞）")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(REPO, NUM)
     assert info["blocked"] is True, info
     assert info["conclusion"] == "fail"
@@ -153,7 +153,7 @@ def test_gate_skips_terminal_issue_old_fail():
     _clear_annotation_cache()
     _seed(status="completed")
     _seed_events(qa_result="审查完成：不通过（1 项阻塞）")
-    from src.api.qa_gate import collect_qa_failures, qa_gate_check
+    from src.domains.runtime.qa_gate import collect_qa_failures, qa_gate_check
     info = qa_gate_check(REPO, NUM)
     assert info["blocked"] is False, info
     assert info["terminal"] is True
@@ -189,7 +189,7 @@ def _run_merge():
             return _merge_detail()
         return {"merged": True, "sha": "abc"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch.object(git_repo_api, "_provider", "gitcode"), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \

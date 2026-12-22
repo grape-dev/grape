@@ -20,7 +20,7 @@ gitee/gitlab）恰好出现两个不同名 → 视为二元枚举候选。三平
   分叉，本 ratchet 不覆盖（后续单独收口）；
 - src/domains/runtime/im/handler_async.py:879：("gitcode:","github:","gitlab:") 三元
   前缀遍历，非二元；
-- src/api/event_pipeline.py:4201：`repo_gitcode_token` 变量赋值，无
+- src/domains/runtime/pipeline/event_pipeline.py:4201：`repo_gitcode_token` 变量赋值，无
   字面量枚举。
 
 RED 验证（XPRESS）：临时向 src/ 注入一行二元枚举 → 本测试红 → 撤销 →

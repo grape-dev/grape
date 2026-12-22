@@ -243,7 +243,7 @@ def _fake_dispatch(repo_key, seq, *args, **kwargs):
 
 
 def _patch_dispatch(monkeypatch):
-    import src.api.a2a_dispatch as a2a_dispatch_mod
+    import src.domains.runtime.a2a_dispatch as a2a_dispatch_mod
     import src.domains.runtime.routes.webhook as webhook_mod
     monkeypatch.setattr(a2a_dispatch_mod, "run_a2a_dispatch", _fake_dispatch)
     monkeypatch.setattr(webhook_mod, "run_a2a_dispatch", _fake_dispatch)
@@ -265,7 +265,7 @@ def _handoff(client, source_seq, context, agent="qa"):
 
 
 def _seed_task(task_id, event_seq, agent_type="coding"):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -489,7 +489,7 @@ def test_supersede_timeout_terminal_409(client):
 
 def test_next_hop_dispatch_failed_reports_superseded_old(client, monkeypatch):
     """派发失败路径同样回传锁内已实际取代的旧事件 seq。"""
-    import src.api.a2a_dispatch as dispatch_mod
+    import src.domains.runtime.a2a_dispatch as dispatch_mod
     old = _running("qa", source_seq=111)
     new_source = _source_event()
     token = _seed_task("t7178_dispatch_fail", new_source)

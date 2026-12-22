@@ -43,7 +43,7 @@ def test_inject_never_uses_internal_id_column_as_issue_id():
     env = {}
     with patch.object(ep, "resolve_issue_card_id", return_value=""), \
             patch.object(ep, "read_issue_number_by_card_id", return_value="11"), \
-            patch("src.api.issues_center.ensure_issue_task",
+            patch("src.domains.runtime.issues_center.ensure_issue_task",
                   side_effect=RuntimeError("no row")):
         ep._inject_issue_pr_env(env, {"type": "a2a_event", "issue_id": "11"}, REPO)
     assert "GRAPE_ISSUE_ID" not in env
@@ -66,7 +66,7 @@ def test_inject_resolve_failure_never_writes_issue_number():
     env = {}
     with patch.object(ep, "resolve_issue_card_id", return_value=""), \
             patch.object(ep, "read_issue_number_by_card_id", return_value=""), \
-            patch("src.api.issues_center.ensure_issue_task",
+            patch("src.domains.runtime.issues_center.ensure_issue_task",
                   side_effect=RuntimeError("no row")):
         ep._inject_issue_pr_env(env, _issue_evt("11"), REPO)
     assert "GRAPE_ISSUE_ID" not in env

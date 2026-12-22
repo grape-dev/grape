@@ -79,7 +79,7 @@ def test_create_direct_task_inserts_row_with_pool_engine_source():
     修复前：_task_insert_row 缺 pool_engine_source → ValueError → 返回空字符串。
     修复后：追加 pool_engine_source="" → INSERT 成功 → 返回非空 task_id。
     """
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
 
     seq = 9101
     tid = ep._create_direct_task(
@@ -116,7 +116,7 @@ def test_create_failed_task_inserts_failed_snapshot_with_pool_engine_source():
     修复前：同 _create_direct_task，缺 pool_engine_source → ValueError → 落库失败。
     修复后：追加 pool_engine_source="" → INSERT 成功 → failed 快照落库。
     """
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
 
     seq = 9102
     ep._create_failed_task(

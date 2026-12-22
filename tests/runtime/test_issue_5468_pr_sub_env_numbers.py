@@ -109,7 +109,7 @@ class TestExtraDispatchPersistsLinkedIssue:
             captured.update(kwargs)
             return 1
 
-        with patch("src.api.event_store.append_event", side_effect=_fake_append_event), \
+        with patch("src.domains.runtime.event_store.append_event", side_effect=_fake_append_event), \
              patch("src.domains.runtime.pipeline.event_pipeline._a2a_actor_for",
                    return_value="human_user"), \
              patch("src.domains.runtime.engine.engine_select.pick_engine",
@@ -320,7 +320,7 @@ class TestExtraDispatchResolvesLinkedIssue:
             captured.update(kwargs)
             return 1
 
-        with patch("src.api.event_store.append_event", side_effect=_fake_append_event), \
+        with patch("src.domains.runtime.event_store.append_event", side_effect=_fake_append_event), \
              patch("src.domains.runtime.pipeline.event_pipeline._a2a_actor_for",
                    return_value="human_user"), \
              patch("src.domains.runtime.engine.engine_select.pick_engine",
@@ -458,7 +458,7 @@ class TestRedispatchLoadEventShape:
                     return_value="tok"), \
              _patch("src.domains.runtime.pipeline.event_pipeline._enqueue_pipeline_task",
                     side_effect=_fake_enqueue), \
-             _patch("src.api.event_store.update_event_status", return_value=None):
+             _patch("src.domains.runtime.event_store.update_event_status", return_value=None):
             ok = _dispatch_pr_subscription_redispatch(evt, 77, self._SCENE)
         return ok, captured
 

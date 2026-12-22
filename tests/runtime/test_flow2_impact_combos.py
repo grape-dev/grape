@@ -25,8 +25,8 @@ if ROOT not in sys.path:
 # 组合 1：自循环链交互（fixture 同 tests/runtime/test_issue_5365_comment_loop_pipeline.py）
 # ==========================================================================
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
 )
 
@@ -78,7 +78,7 @@ def _skips_c1():
 
 
 def _run_c1(note, *, username="agentuser", cid=90001, extra_oa=None):
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     payload = {
         "object_kind": "note",
         "project": {"path_with_namespace": "test/flow2c1"},
@@ -223,7 +223,7 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
         return body
 
     def _seed_coding_running(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         return append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: coding",
             issue_id="#5", source="a2a", agent_type="coding",
@@ -280,7 +280,7 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
 
     def test_layer3_duplicate_dispatch_409_with_suggestions(self):
         """#5339：同 issue+agent 重复派发 → 409 + suggested_actions。"""
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)
         client = self._setup()
@@ -433,7 +433,7 @@ MD = "https://gitcode.com/user-attachments/files/11461441/spec.md"
 class TestCombo5AttachmentChain:
 
     def test_comment_attachment_transfer_and_pending_redirect(self, monkeypatch, tmp_path):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.api.server_common as sc
 
         BASE = "https://grape.test"
@@ -444,7 +444,7 @@ class TestCombo5AttachmentChain:
                             lambda: BASE)
 
         # ① 评论带 user-attachments 链接 → 转存（#5316 工厂）
-        # 构造注：src.api.issues_center 与 src.domains.runtime.issues_center 是同一
+        # 构造注：src.domains.runtime.issues_center 与 src.domains.runtime.issues_center 是同一
         # 模块对象，fake _attach_save/_attach_list 必须收窄作用域到 ① 段，
         # 否则泄漏到 ②③ 段（本地归档/回读/302 全被 mock 吞掉 → 列表恒空）。
         import src.domains.runtime.issues_center as dic

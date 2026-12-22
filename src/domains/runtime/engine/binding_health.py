@@ -166,7 +166,7 @@ def scene_binding_state(scene_id: str, agent_type: str, repo_key: str = "",
         out["status"] = NO_BINDING
         return out
     try:
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key,
                                            user_id=user_id) or {}
     except Exception as e:  # noqa: BLE001 - 读取失败交回调用方走原路径

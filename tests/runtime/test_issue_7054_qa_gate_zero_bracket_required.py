@@ -14,7 +14,7 @@ import pytest
 
 
 def _classify(text: str) -> str:
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     return classify_qa_conclusion("completed", text)
 
 
@@ -58,7 +58,7 @@ def test_axis_prefixed_zero_bracket_does_not_swallow_failure(text):
 
 
 def test_zero_bracket_summary_verdict_is_pass():
-    from src.api.qa_gate import _classify_qa_text
+    from src.domains.runtime.qa_gate import _classify_qa_text
     assert _classify_qa_text("发现问题 0 项（Critical/Required）") == "pass"
 
 

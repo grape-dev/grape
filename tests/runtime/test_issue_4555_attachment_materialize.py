@@ -218,11 +218,11 @@ def test_attach_list_local_metadata_permanent_url(monkeypatch, tmp_path):
 
 def _inject(monkeypatch, agent_type, attachments):
     import src.kernel.prompt_builder as pb
-    monkeypatch.setattr("src.api.issues_center._attach_list",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list",
                         lambda *a, **k: list(attachments), raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_media_attachments",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_media_attachments",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
     monkeypatch.setattr(pb, "_collect_comment_files_for_injection",
                         lambda *a, **k: "", raising=False)

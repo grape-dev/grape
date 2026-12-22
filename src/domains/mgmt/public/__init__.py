@@ -1458,7 +1458,7 @@ def health() -> dict[str, Any]:
         return {"ok": False, "error": str(exc)[:160], "dsn_configured": bool(db_registry.dsn_of("mgmt"))}
 
 
-__all__ = ['installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
+__all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
            "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
@@ -7960,6 +7960,12 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
     )
 
     return _impl(repo_key, provider, credential_source, user_id=user_id)
+
+
+def get_node_by_tag(scene_id: str, tag: str, repo_key: str = "",
+                    user_id: int = 0):
+    from src.domains.mgmt.pipeline_config import get_node_by_tag as _impl
+    return _impl(scene_id, tag, repo_key=repo_key, user_id=user_id)
 
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",

@@ -16,7 +16,7 @@ os.environ.setdefault(
 
 import contextlib
 
-from src.api.pipeline_status import STATUS_COMPLETED, compute_node_statuses
+from src.domains.runtime.pipeline_status import STATUS_COMPLETED, compute_node_statuses
 
 
 class _FakeCursor:
@@ -62,7 +62,7 @@ class _CountingLock:
 
 
 def test_trace_event_types_are_the_system_records():
-    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
+    from src.domains.runtime.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
 
     assert SYSTEM_TRACE_EVENT_TYPES == (
         "runtime_retry",
@@ -73,7 +73,7 @@ def test_trace_event_types_are_the_system_records():
 
 
 def test_is_system_trace_event_truth_table():
-    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES, is_system_trace_event
+    from src.domains.runtime.pipeline_status import SYSTEM_TRACE_EVENT_TYPES, is_system_trace_event
 
     for t in SYSTEM_TRACE_EVENT_TYPES:
         assert is_system_trace_event({"event_type": t, "actor": "grape-runtime"})
@@ -107,7 +107,7 @@ def test_trace_origins_and_retry_count_are_backfilled():
         {"seq": 102, "event_type": "runtime_stalled", "actor": "grape-runtime"},
         {"seq": 103, "event_type": "runtime_blocked", "source": "system"},
     ]
-    from src.api.pipeline_status import attach_trace_origins
+    from src.domains.runtime.pipeline_status import attach_trace_origins
 
     seen = {}
 
@@ -138,7 +138,7 @@ def test_pipeline_route_uses_the_shared_resolver():
 
 
 def test_trace_origins_loader_failure_is_silent():
-    from src.api.pipeline_status import attach_trace_origins
+    from src.domains.runtime.pipeline_status import attach_trace_origins
 
     events = [{"seq": 301, "event_type": "runtime_retry", "actor": "grape-runtime"}]
 
@@ -151,7 +151,7 @@ def test_trace_origins_loader_failure_is_silent():
 
 def test_trace_origins_inline_payload_zero_query():
     """payload 已在行内时不应该再触发补查。"""
-    from src.api.pipeline_status import attach_trace_origins
+    from src.domains.runtime.pipeline_status import attach_trace_origins
 
     events = [
         {"seq": 10, "event_type": "agent_execution", "agent_type": "coding",
@@ -197,7 +197,7 @@ def test_trace_origins_noop_on_empty_input():
 
 def test_trace_kind_is_emitted_for_every_trace_row():
     """口径单一来源：后端给每一行留痕下发 is_trace / trace_kind。"""
-    from src.api.pipeline_status import attach_trace_origins
+    from src.domains.runtime.pipeline_status import attach_trace_origins
 
     events = [
         {"seq": 1, "event_type": "runtime_retry", "actor": "grape-runtime",
@@ -219,7 +219,7 @@ def test_trace_kind_is_emitted_for_every_trace_row():
 
 def test_resolver_links_stalled_blocked_through_agent_tasks():
     """stalled/blocked 的 payload 只有 task_id，必须能在同一把锁里反查 event_seq。"""
-    from src.api.pipeline_status import trace_origin_resolver
+    from src.domains.runtime.pipeline_status import trace_origin_resolver
 
     cur = _FakeCursor([
         ("FROM events", [
@@ -239,7 +239,7 @@ def test_resolver_links_stalled_blocked_through_agent_tasks():
 
 
 def test_resolver_skips_task_query_when_payload_has_event_seq():
-    from src.api.pipeline_status import trace_origin_resolver
+    from src.domains.runtime.pipeline_status import trace_origin_resolver
 
     cur = _FakeCursor([("FROM events", [(601, '{"event_seq": 600}')])])
     got = trace_origin_resolver(_FakeDb(cur), contextlib.nullcontext())([601])
@@ -249,7 +249,7 @@ def test_resolver_skips_task_query_when_payload_has_event_seq():
 
 def test_payload_projection_is_never_overwritten():
     """对外投影不变（F-1）：解析结果只用于回填展示字段，绝不动 events[].payload。"""
-    from src.api.pipeline_status import attach_trace_origins
+    from src.domains.runtime.pipeline_status import attach_trace_origins
 
     events = [
         {"seq": 700, "event_type": "agent_execution", "actor": "grape-bot",
@@ -305,7 +305,7 @@ def test_trace_constants_are_named_not_literal():
     """CS2-01：判定用的 actor/source 用具名常量，别处复用不靠裸字符串。"""
     from pathlib import Path
 
-    from src.api import pipeline_status as ps
+    from src.domains.runtime import pipeline_status as ps
 
     assert ps.TRACE_ACTOR == "grape-runtime"
     assert ps.TRACE_SOURCE == "system"
@@ -316,7 +316,7 @@ def test_trace_constants_are_named_not_literal():
     assert '"grape-runtime"' not in body, "判定仍在用裸字符串"
     # 业务层只从 kernel 引用，不再自己声明一份
     api = Path(__file__).resolve().parents[2].joinpath(
-        "src/api/pipeline_status.py").read_text(encoding="utf-8")
+        "src/domains/runtime/pipeline_status.py").read_text(encoding="utf-8")
     assert "from src.kernel.system_trace_events import" in api
     assert "def is_system_trace_event(" not in api
 
@@ -325,7 +325,7 @@ def test_degraded_lookup_is_logged():
     """CS3-02：loader 失败要留可观测信号，不能静默吞掉。"""
     from pathlib import Path
 
-    from src.api import pipeline_status as ps
+    from src.domains.runtime import pipeline_status as ps
 
     events = [{"seq": 801, "event_type": "runtime_retry", "actor": "grape-runtime"}]
 
@@ -335,7 +335,7 @@ def test_degraded_lookup_is_logged():
     ps.attach_trace_origins(events, origin_loader=boom)
     assert "origin_event_seq" not in events[0]
     src = Path(__file__).resolve().parents[2].joinpath(
-        "src/api/pipeline_status.py").read_text(encoding="utf-8")
+        "src/domains/runtime/pipeline_status.py").read_text(encoding="utf-8")
     assert "trace origins: lookup failed" in src, "降级无日志"
 
 

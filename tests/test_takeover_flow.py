@@ -645,7 +645,7 @@ def test_abort_redispatches_node_by_default(client, monkeypatch):
 
     def _fake_redispatch(seq, user=None, **kw):
         calls.update({"seq": seq, "user": (user or {}).get("username")})
-        from src.api.event_store import reset_event_terminal
+        from src.domains.runtime.event_store import reset_event_terminal
         reset_event_terminal(seq)
         return {"status": "redispatched", "task_id": "t_new_8", "event_seq": seq}
 

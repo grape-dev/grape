@@ -31,7 +31,7 @@ from src.kernel.config import env_int, log
 _GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装；I20: 安装与 inc 持锁原子）
 _GLOBAL_CRED_LOCK = __import__("threading").Lock()
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 from src.kernel.repo_key import from_repo_key
 # 运行域表（引擎/凭据/能力/群绑定）的读写一律走 owner 域 public 的具名查询与原语

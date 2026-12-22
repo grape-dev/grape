@@ -43,7 +43,7 @@ def _get_event(seq):
 # UT-01：reset_event_terminal 重置 failed 事件并清结构化产出
 
 def test_reset_terminal_clears_failed_event():
-    from src.api.event_store import reset_event_terminal
+    from src.domains.runtime.event_store import reset_event_terminal
     _seed_event(9101, status="failed", structured={"actions": [], "conclusion": "旧结论", "artifacts": []}, result="旧")
     reset_event_terminal(9101)
     st, so, result = _get_event(9101)
@@ -55,7 +55,7 @@ def test_reset_terminal_clears_failed_event():
 # UT-02：reset 后 complete 能写 structured_output 并转 completed
 
 def test_after_reset_complete_writes_structured():
-    from src.api.event_store import reset_event_terminal, update_event_complete
+    from src.domains.runtime.event_store import reset_event_terminal, update_event_complete
     _seed_event(9102, status="failed", result="旧")
     reset_event_terminal(9102)
     structured = {
@@ -72,7 +72,7 @@ def test_after_reset_complete_writes_structured():
 # UT-03：普通（非 reset）终态保护仍生效——failed 不被 completed 覆盖
 
 def test_terminal_protection_preserved():
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     _seed_event(9103, status="failed", result="已失败")
     update_event_complete(9103, "completed", exit_code=0, result="不应生效",
                           structured_output={"actions": [], "conclusion": "x", "artifacts": []})

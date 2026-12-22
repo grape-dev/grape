@@ -280,7 +280,7 @@ class TestUtcAndAttachmentManifest4913:
     def test_event_payload_attachments_kept_raw_in_storage_and_normalized_on_read(self):
         import json
         from unittest.mock import patch
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.kernel.session_manager import db, db_lock
         from src.domains.runtime.routes.events import get_event_detail
         raw_attachments = ["https://x/b.png",

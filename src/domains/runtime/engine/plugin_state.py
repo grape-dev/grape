@@ -365,7 +365,7 @@ def get_declared_plugins(scene_id: str = "", repo_key: str = "",
     if not scene_id:
         return []
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         nodes = [n for n in (cfg.get("nodes") or []) if isinstance(n, dict)]
     except Exception:

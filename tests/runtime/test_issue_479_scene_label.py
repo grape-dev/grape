@@ -148,7 +148,7 @@ class TestBackendSceneNameContract:
 
     def test_t3_01_renamed_default_scene_returns_real_name(self):
         """UC7: default 场景改名后，get_pipeline 响应 scene_name 必须是改名后的名称。"""
-        from src.api.pipeline_config import invalidate_scene_cache
+        from src.domains.mgmt.pipeline_config import invalidate_scene_cache
         from src.domains.runtime.routes.pipeline import get_pipeline
 
         invalidate_scene_cache()  # 清 60s 进程级场景缓存，避免与库内其他用例互扰
@@ -177,7 +177,7 @@ class TestBackendSceneNameContract:
         前端 _renderCrossSceneBadge 读 ev.scene_id 恒为 undefined，
         徽章永远只显示「跨场景移交」不带目标场景名。
         """
-        from src.api.pipeline_config import invalidate_scene_cache
+        from src.domains.mgmt.pipeline_config import invalidate_scene_cache
         from src.domains.runtime.routes.pipeline import get_pipeline
 
         invalidate_scene_cache()
@@ -232,7 +232,7 @@ class TestBackendSceneNameContract:
 
     def test_t3_05_get_scenes_returns_display_name(self):
         """UC9 数据来源：get_scenes 响应必须携带 display_name（行为契约）。"""
-        from src.api.pipeline_config import get_scenes, invalidate_scene_cache
+        from src.domains.mgmt.pipeline_config import get_scenes, invalidate_scene_cache
         from src.kernel.session_manager import db, db_lock
 
         invalidate_scene_cache()

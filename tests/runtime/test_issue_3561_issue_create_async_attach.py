@@ -19,7 +19,7 @@ os.environ.setdefault("DEVOPS_DB_PATH",
 
 import pytest
 
-from src.api import issues_center as ics
+from src.domains.runtime import issues_center as ics
 from src.api.db_setup import init_database
 from src.kernel.session_manager import db, db_lock
 

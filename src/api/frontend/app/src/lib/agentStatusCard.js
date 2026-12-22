@@ -7,7 +7,7 @@
 // 过滤 `agent_statuses` 兜底——绝不回退固定 5 节点，否则 SRE 又被画回来。
 
 /**
- * node_status（0..5，与 src/api/pipeline_status.py 同码表）→ 语义状态键。
+ * node_status（0..5，与 src/domains/runtime/pipeline_status.py 同码表）→ 语义状态键。
  * 兼容字符串形态（'pending'/'running'/'current'…）；未知值按 pending 容错。
  */
 export function agentStatusKey(v) {

@@ -1703,7 +1703,7 @@ def find_recent_same_event(repo_key: str, issue_id: str, agent_type: str,
     UTC 字符串，与 MySQL 下的 created_at 差 8 小时，会把窗口放大成 8 小时（Issue #1487
     衍生：PR 评论 note_hook_pr 被静默判重吞掉）。
     """
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     cutoff = db_now_str(-window_seconds)
     with runtime_read(db) as c:
         c.execute(
@@ -1976,7 +1976,7 @@ def detect_concurrent_running_overlaps(
     扫描范围（QA S2）：``status IN ('running','dispatched')`` 走 ``idx_events_status``，
     并加 ``created_at >= lookback`` 上界，避免每 60s 全表 GROUP BY 长持域锁。
     """
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     found = []
     window = max(int(audit_window_seconds or 0), 1)
     cutoff = db_now_str(-window)
@@ -4426,7 +4426,7 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
         derive_reviewed_head_sha, event_round,
     )
     from src.kernel.sha_snapshot import same_commit
-    from src.api.qa_gate import (
+    from src.domains.runtime.qa_gate import (
         count_unresolved_required, summarize_unresolved_required,
     )
     for row in rows:

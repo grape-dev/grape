@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import pytest  # noqa: E402
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
 
 
 def _uid():
@@ -296,7 +296,7 @@ class TestBackfillMigration:
 
 class TestApplyUsesSkillId:
     def test_apply_prefers_node_skill_id_over_same_name_user(self, monkeypatch):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         import src.domains.mgmt.routes.scenes as scenes_mod
         import src.api.session_store as session_store
 
@@ -425,7 +425,7 @@ class TestMarketWriteEntriesPersist:
         已整体红），此处 stub 落库函数，只验证 skill_id 固化接线本身。
         """
         import src.api.deps as deps_mod
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         monkeypatch.setattr(deps_mod, "check_repo_access", lambda *a, **k: None)
         repo_key = _repo_key()
         owner, repo = repo_key.split(":", 1)[1].split("/")

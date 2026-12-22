@@ -404,7 +404,7 @@ def test_skill_source_requires_content():
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from src.api import auth_token  # noqa: E402
+from src.kernel.auth_sdk import auth_token  # noqa: E402
 from src.api.db_setup import init_database  # noqa: E402
 from src.api.main import app  # noqa: E402
 from src.kernel.session_manager import db, db_lock  # noqa: E402

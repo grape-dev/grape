@@ -42,7 +42,7 @@ class TestActiveDedupRecovery5339(A2AGuardTestBase):
         return body
 
     def _seed_running_issue_updated(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)
         seq = append_event(

@@ -20,7 +20,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.api.deps import get_current_user_or_api_key
 from src.api.main import app
 from src.api.db_setup import init_database

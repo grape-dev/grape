@@ -22,7 +22,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
-from src.api.a2a_context import a2a_context_key
+from src.kernel.a2a_context import a2a_context_key
 
 A2A_IDEMPOTENCY_WINDOW_SECONDS = int(os.getenv("A2A_IDEMPOTENCY_WINDOW_SECONDS", "120"))
 A2A_DISPATCH_STORM_WINDOW_SECONDS = int(os.getenv("A2A_DISPATCH_STORM_WINDOW_SECONDS", "600"))
@@ -62,7 +62,7 @@ def _parse_ts(value):
         raw = str(value or "").strip()
     if not raw:
         return None
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     try:
         dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
     except Exception:
@@ -97,7 +97,7 @@ def resolve_scene(repo_key: str, issue_number) -> tuple:
         log.warning(f"A2A guard: resolve issue scene failed: {_e}")
     nodes = []
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         _cfg = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         nodes = _cfg.get("nodes") or []
     except Exception as _e:
@@ -307,7 +307,7 @@ def claim_issue_dispatch_lease(repo_key: str, issue_number,
         return {}
     _issue_ref = f"#{issue_number}" if issue_number else "#0"
     try:
-        from src.api.event_store import claim_stage_guard, update_event_guard_seq
+        from src.domains.runtime.event_store import claim_stage_guard, update_event_guard_seq
         ok, holder = claim_stage_guard(
             repo_key, _issue_ref, target_agent, allow_seq=cur)
         if not ok:
@@ -442,7 +442,7 @@ def detect_dispatch_storm(repo_key: str, issue_number, target_agent: str,
 def _find_inflight_coding_node(repo_key: str, issue_number, exclude_seq: int = 0) -> dict:
     """同单在途编码事件查询（fail-open：查询失败返回 {}，不误杀派发）。"""
     try:
-        from src.api.event_store import find_inflight_issue_node
+        from src.domains.runtime.event_store import find_inflight_issue_node
         return find_inflight_issue_node(
             repo_key, f"#{issue_number}", exclude_seq=exclude_seq,
             agent_type=_CODING_AGENT) or {}
@@ -492,7 +492,7 @@ def _inflight_coding_holder(repo_key: str, issue_number: str,
     """
     if not inflight:
         return None
-    from src.api.event_store import make_stage_guard_holder
+    from src.domains.runtime.event_store import make_stage_guard_holder
     holder = make_stage_guard_holder(
         repo_key, f"#{issue_number}", _CODING_AGENT,
         seq=inflight.get("seq") or 0,
@@ -544,13 +544,13 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     ``skill`` 随 running 事件落 events.skill，使其与派发快照一致；缺省空串。
     """
     from src.kernel.session_manager import db_lock
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     with db_lock:
         # Issue #7178：同轮收敛。同源段的在途事件直接复用（不再追加）；不同源段
         # 的新一轮落新事件后取代旧在途事件，保证同 issue + 同 agent 不会并列 running。
         # 显式 queue 不取代（排队语义）。无源段 seq 时 prepare 返回空计划，交回
         # 下面的既有门禁（#1667 duplicate_a2a / queued）。
-        from src.api.event_store import prepare_a2a_round_dedup
+        from src.domains.runtime.event_store import prepare_a2a_round_dedup
         _round = prepare_a2a_round_dedup(
             repo_key, issue_number, target_agent, payload,
             exclude_seq=exclude_seq, allow_supersede=allow_round_supersede)
@@ -569,9 +569,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             # 复查时排除它们，但**不跳过** #6892 同单 issue 节点互斥与活跃去重——
             # 二者仍要挡住计划外的其它在途执行（Spec「不改派发策略」）。
             _planned = set(_supersede_seqs)
-            from src.api.event_store import find_inflight_issue_node
+            from src.domains.runtime.event_store import find_inflight_issue_node
             if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
-                from src.api.event_store import make_stage_guard_holder
+                from src.domains.runtime.event_store import make_stage_guard_holder
                 _inflight_issue = find_inflight_issue_node(
                     repo_key, f"#{issue_number}", exclude_seq=exclude_seq,
                     exclude_seqs=_planned) or {}
@@ -624,7 +624,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             # 本查询是审计/补漏：真正的原子互斥由随后的 claim_stage_guard（同单同阶段
             # 唯一约束）承担；此查询失败时 find_inflight_issue_node 返回 {} 放行，不误杀。
             if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
-                from src.api.event_store import (
+                from src.domains.runtime.event_store import (
                     find_inflight_issue_node, make_stage_guard_holder)
                 _inflight_issue = find_inflight_issue_node(
                     repo_key, f"#{issue_number}", exclude_seq=exclude_seq) or {}
@@ -677,7 +677,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
         # 落库成功、旧事件迁 superseded（其终态钩子释放旧守卫）后再抢新守卫。
         # 这样任何 append 前的失败路径都不会留下「running 但无守卫」的旧事件。
         if target_agent and not _supersede_seqs:
-            from src.api.event_store import claim_stage_guard
+            from src.domains.runtime.event_store import claim_stage_guard
             _guard_ok, _guard_holder = claim_stage_guard(
                 repo_key, _issue_ref, target_agent)
             if not _guard_ok:
@@ -693,7 +693,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 repo_key, issue_number, target_agent, fingerprint)
             if _fp_kind == "duplicate":
                 if _guard_claimed:
-                    from src.api.event_store import release_event_guard
+                    from src.domains.runtime.event_store import release_event_guard
                     release_event_guard(repo_key, _issue_ref, target_agent, 0)
                 return "duplicate_fingerprint", _fp_info
         # Issue #7179：业务幂等键（repo, pr, head_sha；无 head 时事件 seq）先原子
@@ -716,7 +716,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                     from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
                     release_dispatch_fingerprint(repo_key, fingerprint)
                 if _guard_claimed:
-                    from src.api.event_store import release_event_guard
+                    from src.domains.runtime.event_store import release_event_guard
                     release_event_guard(repo_key, _issue_ref, target_agent, 0)
                 return "duplicate_dispatch_key", _dk_info
         try:
@@ -745,7 +745,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                     release_a2a_event_dispatch)
                 release_a2a_event_dispatch(repo_key, dispatch_key)
             if _guard_claimed:
-                from src.api.event_store import release_event_guard
+                from src.domains.runtime.event_store import release_event_guard
                 release_event_guard(repo_key, _issue_ref, target_agent, 0)
             raise
         if fingerprint and not _supersede_seqs and int(seq or 0) > 0:
@@ -769,7 +769,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             else:
                 release_a2a_event_dispatch(repo_key, dispatch_key)
         if _guard_claimed:
-            from src.api.event_store import update_event_guard_seq, release_event_guard
+            from src.domains.runtime.event_store import update_event_guard_seq, release_event_guard
             if int(seq or 0) > 0:
                 update_event_guard_seq(repo_key, _issue_ref, target_agent, int(seq))
             else:
@@ -777,7 +777,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
         if _supersede_seqs:
             # Issue #7178：新事件已落库，旧在途事件迁 superseded（其终态钩子释放
             # 旧守卫）并回填取代关系；只有迁移成功的旧事件才写 superseded_by_seq。
-            from src.api.event_store import supersede_a2a_round
+            from src.domains.runtime.event_store import supersede_a2a_round
             _new_seq = int(seq or 0)
             if _new_seq < 0:
                 _new_seq = -_new_seq
@@ -786,7 +786,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             if isinstance(payload, dict) and _done:
                 payload["superseded_old"] = list(_done)
             if target_agent and _new_seq > 0:
-                from src.api.event_store import (
+                from src.domains.runtime.event_store import (
                     claim_stage_guard, update_event_guard_seq)
                 # 旧事件已在上面迁 superseded 并释放守卫；抢到即绑定新 seq。
                 # 抢不到说明另有在途持有者（已由上面的复查放行判定），不误删其守卫。
@@ -808,7 +808,7 @@ def claim_stage_guard_or_record_override(repo_key: str, issue_number,
     - 抢不到（已有 issue_updated/a2a 在跑）→ 显式写 ``event_skipped``
       （reason=``force_stage_guard_override``）记录豁免后再强制派发，保留可审计性。
     """
-    from src.api.event_store import claim_stage_guard
+    from src.domains.runtime.event_store import claim_stage_guard
     _iid = f"#{issue_number}" if issue_number else "#0"
     ok, holder = claim_stage_guard(repo_key, _iid, target_agent)
     if not ok:
@@ -845,7 +845,7 @@ def record_skip(repo_key: str, issue_number, target_agent: str, reason: str,
                 detail: str = ""):
     """跳过审计留痕（event_skipped，reason 可读，供流水线页/排查查询）。"""
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", reason, detail,
             issue_id=f"#{issue_number}" if issue_number else "")

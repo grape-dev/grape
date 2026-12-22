@@ -207,7 +207,7 @@ def test_repeat_pin_tolerates_zero_rowcount(client, monkeypatch):
 
     路由已先做存在性校验，rowcount==0 不得再判 404（验收 5 重复置顶 200）。
     """
-    from src.api import pipeline_config
+    from src.domains.mgmt import pipeline_config
 
     monkeypatch.setattr(pipeline_config, "set_scene_pinned", lambda *a, **k: 0)
     r = _pin(client, "1735-c")
@@ -232,7 +232,7 @@ def test_unpin_twice_clears_state(client):
 
 def test_missing_pin_columns_degrades(monkeypatch):
     import threading
-    from src.api import pipeline_config
+    from src.domains.mgmt import pipeline_config
 
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     c = conn.cursor()

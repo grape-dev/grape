@@ -94,15 +94,15 @@ class TestGetIssueSceneFallback:
 class TestCreateTaskSceneFallback:
     def _create(self, scene_id):
         import asyncio
-        from src.api.issues_center import create_task_via_issue, TaskCreateBody
+        from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody
         _calls = []
         real_set = None
         from src.api import session_store as _ss
-        with patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 911}), \
+        with patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 911}), \
              patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-             patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-             patch("src.api.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}):
+             patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+             patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}):
             def _fake_set_issue_scene(rk, iid, sid, scene_user_id=0):
                 _calls.append((rk, iid, sid, scene_user_id))
             with patch.object(_ss, "set_issue_scene", side_effect=_fake_set_issue_scene):
@@ -143,7 +143,7 @@ class TestQueryTasksRepoDefaultDisplay:
         """无场景 Issue 列表/详情 → scene_id 显示仓库默认场景 + repo_default 标记。"""
         _set_repo_scene(REPO, "cloud-native")
         _add_issue(REPO, 920, title="NoScene", scene_id="")
-        from src.api.issues_center import _query_tasks
+        from src.domains.runtime.issues_center import _query_tasks
         tasks = _query_tasks("repo_key=?", [REPO], "id DESC")
         it = next((t for t in tasks if t["issue_number"] == 920), None)
         assert it is not None, "query 应含 #920"
@@ -154,7 +154,7 @@ class TestQueryTasksRepoDefaultDisplay:
         """Issue 级场景存在 → 显示 Issue 级场景（vod 标记）。"""
         _set_repo_scene(REPO, "cloud-native")
         _add_issue(REPO, 921, title="HasScene", scene_id="issue-scene")
-        from src.api.issues_center import _query_tasks
+        from src.domains.runtime.issues_center import _query_tasks
         tasks = _query_tasks("repo_key=?", [REPO], "id DESC")
         it = next((t for t in tasks if t["issue_number"] == 921), None)
         assert it is not None

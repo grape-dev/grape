@@ -76,7 +76,7 @@ def _row_to_dict(row) -> dict:
 
 def read_knowledge_content(row: dict) -> str:
     """读取知识正文（OBS 优先，本地文件兜底）。"""
-    from src.api.knowledge import read_entry_content
+    from src.domains.mgmt.knowledge import read_entry_content
 
     return read_entry_content(
         row.get("repo_key", ""), row.get("obs_key", ""), row.get("file_path", ""),

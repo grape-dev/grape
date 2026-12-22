@@ -871,7 +871,7 @@ def list_executions(
             ).fetchall()
             repo_key_map = {t[0]: t[1] or "" for t in tk_rows}
     # Issue #258: 查 agent_task_ids（复用 _find_agent_task_ids）
-    from src.api.issues_center import _find_agent_task_ids
+    from src.domains.runtime.issues_center import _find_agent_task_ids
     executions = []
     for r in rows:
         exec_id = r[0]
@@ -1102,7 +1102,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
         pass
 
     # 调 create_task_via_issue（调用方传的 title/desc/scene_id 优先，否则用 finding 原值）
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     log.info(f"[dispatch-debug] exec={exec_id} fid={finding_id} scene_id={scene_id!r} title={title!r}")
     issue_body = TaskCreateBody(
         repo_key=repo_key,

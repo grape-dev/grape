@@ -76,7 +76,7 @@ def _queued_payload(**qextra):
 
 def test_queue_true_no_engine_requeues_in_place(monkeypatch):
     _clean()
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
@@ -102,7 +102,7 @@ def test_queue_true_no_engine_requeues_in_place(monkeypatch):
 
 def test_queue_false_no_engine_still_fails(monkeypatch):
     _clean()
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
@@ -123,7 +123,7 @@ def test_queue_false_no_engine_still_fails(monkeypatch):
 
 def test_reconcile_redelivers_after_engine_recovery(monkeypatch):
     _clean()
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
     seq = _append_event(status="queued", payload=_queued_payload())
     calls = []
@@ -145,7 +145,7 @@ def test_reconcile_redelivers_after_engine_recovery(monkeypatch):
 
 def test_reconcile_retries_when_still_unreachable(monkeypatch):
     _clean()
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
     seq = _append_event(status="queued", payload=_queued_payload())
     calls = []
@@ -182,7 +182,7 @@ def test_reconcile_expires_over_ttl(monkeypatch):
 
 def test_queue_dedup_key_is_context_based(monkeypatch):
     _clean()
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(

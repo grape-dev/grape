@@ -42,8 +42,8 @@ db = _DbProxy()
 db_lock = _DbLockProxy()
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
 )
 
@@ -70,8 +70,8 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.api import event_pipeline as ep
-from src.api import issues_center as ic
+from src.domains.runtime.pipeline import event_pipeline as ep
+from src.domains.runtime import issues_center as ic
 from src.api.session_store import set_issue_stage
 
 RK = "gitcode:test/i6570"

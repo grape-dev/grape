@@ -15,7 +15,7 @@ def _clean():
 
 
 def _patch_create(monkeypatch, response):
-    import src.api.qa_gate as qg
+    import src.domains.runtime.qa_gate as qg
     from src.api import git_repo_api as api
 
     captured = {}

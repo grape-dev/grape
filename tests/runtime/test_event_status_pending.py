@@ -12,7 +12,7 @@ from unittest.mock import patch, MagicMock
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import health_scorer, service
-from src.api import event_store
+from src.domains.runtime import event_store
 
 
 @pytest.fixture(autouse=True)

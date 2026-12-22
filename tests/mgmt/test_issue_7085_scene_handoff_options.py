@@ -27,7 +27,7 @@ REPO_PARAM = "org/scene7085"
 
 
 def _headers(uid, username, ver):
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     return {"Authorization": "Bearer " + create_access_token(uid, username, ver)}
 
 
@@ -114,7 +114,7 @@ def test_invalid_template_rejected():
 
 
 def test_pipeline_config_cache_invalidated_on_save():
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     assert _put({"work_branch": "main", "custom_fields": []}).status_code == 200
     assert get_pipeline_config(SCENE, repo_key=RK)["advanced_options"].get(
         "a2a_tail_template") in (None, "")
@@ -144,7 +144,7 @@ def test_node_evaluation_type_persists_via_update():
                         "evaluation_type": "case_eval"},
                        {"id": "coding", "skill": "coding-cli"}]})
     assert r.status_code == 200, r.text
-    from src.api.pipeline_config import _query_scene_by_id
+    from src.domains.mgmt.pipeline_config import _query_scene_by_id
     scene = _query_scene_by_id(SCENE, repo_key=RK)
     issue_node = next(n for n in scene["nodes"] if n.get("id") == "issue")
     assert issue_node["evaluation_type"] == "case_eval"

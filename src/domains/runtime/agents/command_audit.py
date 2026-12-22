@@ -49,7 +49,7 @@ def audit_tool_use(tool_use: dict, repo_key: str = "", agent_type: str = "") -> 
     if not audit_enabled():
         return {"targets": [], "protected": [], "skipped": False, "enabled": False}
     try:
-        from src.api.event_store import _extract_tool_command
+        from src.domains.runtime.event_store import _extract_tool_command
         cmd = _extract_tool_command(tool_use) or ""
     except Exception:
         cmd = ""

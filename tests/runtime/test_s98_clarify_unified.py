@@ -46,12 +46,12 @@ def test_s98_clarify_posts_via_card_client():
     import asyncio
 
     async def _run(repo_key):
-        with patch("src.api.issues_center._get_task_issue_info",
+        with patch("src.domains.runtime.issues_center._get_task_issue_info",
                    return_value=(repo_key, 5, "conv1")), \
              patch("src.domains.mgmt.public.get_repo_token_for", return_value="BOT_TOK"), \
              patch("src.domains.runtime.vcs.api_client.VcsApiClient") as VC, \
              patch("src.kernel.session_manager.add_message"), \
-             patch("src.api.issues_center._resume_issue_waiting", return_value=False):
+             patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=False):
             VC.return_value.post_issue_comment.return_value = {"id": 1}
             r = await clarify_issue(9, type("B", (), {"message": "hello"})(),
                                     user={"id": 1, "username": "u"})
@@ -76,7 +76,7 @@ def test_s98_clarify_no_token_bound_error():
     import asyncio
 
     async def _run(repo_key):
-        with patch("src.api.issues_center._get_task_issue_info",
+        with patch("src.domains.runtime.issues_center._get_task_issue_info",
                    return_value=(repo_key, 5, "")), \
              patch("src.domains.mgmt.public.get_repo_token_for", return_value=""):
             return await clarify_issue(9, type("B", (), {"message": "hi"})(),

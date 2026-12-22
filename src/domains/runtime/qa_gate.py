@@ -1467,7 +1467,7 @@ def pipeline_has_qa_node(repo_key: str, issue_number) -> bool:
     场景解析异常（含非法编号）→ False（放行，不按 default 流水线判定）。
     """
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
 
         _scene_key = _issue_scene_key(repo_key, issue_number)
         if _scene_key is None:
