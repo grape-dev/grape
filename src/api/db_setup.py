@@ -4105,6 +4105,7 @@ register_migration(
     version="202612210006",
     name="backfill_events_terminal_completed_at_2233",
     kind="safe",
+    domains=("runtime",),
     fn=_fn_backfill_events_terminal_completed_at_2233,
 )
 
