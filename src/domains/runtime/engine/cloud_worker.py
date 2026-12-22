@@ -3350,6 +3350,12 @@ def main():
     # worker 在 Null policy / 无审计状态下继续接任务。
     _init_sandbox_components_or_raise()
 
+    # Issue #7695: isolated runtime PID namespace / procfs consistency
+    # self-check; shared gate (strict fail-fast / explicit degrade marker
+    # handling lives in isolated_pidns.run_startup_gate).
+    from src.domains.runtime.engine.isolated_pidns import run_startup_gate
+    run_startup_gate(log)
+
     async def _probe_templates_engines(adapter, pcfg, tpl_list, device) -> tuple[list, int]:
         import asyncio as _aio
         import time as _time_mod

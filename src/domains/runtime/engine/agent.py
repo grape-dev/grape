@@ -7519,6 +7519,12 @@ def main():
     except Exception as _ge:
         log.warning(f"contract guard startup check failed: {_ge}")
 
+    # Issue #7695: isolated runtime PID namespace / procfs consistency
+    # self-check; shared gate (strict fail-fast / explicit degrade marker
+    # handling lives in isolated_pidns.run_startup_gate).
+    from src.domains.runtime.engine.isolated_pidns import run_startup_gate
+    run_startup_gate(log)
+
     import shutil as _sh
     from src.domains.runtime.engine.os_adapter import is_windows, codearts_tasks_dir as _os_codearts_dir
     _codearts_tasks_dir = os.environ.get("CODEARTS_TASKS_DIR", _os_codearts_dir())
