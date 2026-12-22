@@ -105,6 +105,19 @@ def _channel_for_app(app_id: str, default: str = "shared") -> str:
         return _CHANNEL_BY_APP.get(app_id) or default
 
 
+def _reset_for_tests(app_id: str = "") -> None:
+    """清空测试用进程内 seen 状态；与后台 flush 线程共用锁。"""
+    with _STATE_LOCK, _PENDING_LOCK, _CHANNEL_LOCK:
+        if app_id:
+            _STATES.pop(app_id, None)
+            _PENDING.pop(app_id, None)
+            _CHANNEL_BY_APP.pop(app_id, None)
+            return
+        _STATES.clear()
+        _PENDING.clear()
+        _CHANNEL_BY_APP.clear()
+
+
 def _ensure_flush_thread() -> None:
     """非飞书五渠道只入队不连接 flush；统一后台线程按节拍把全部待写落库。"""
     global _FLUSH_THREAD

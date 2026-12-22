@@ -110,25 +110,20 @@ def test_persisted_mark_adds_no_extra_flush_write(monkeypatch):
 def test_seen_store_app_restart_no_replay_and_cross_app_isolation(monkeypatch):
     app_a, app_b = _uid("seen-a"), _uid("seen-b")
     mid = _uid("seen-mid")
-    seen_store._STATES.pop(app_a, None)
-    seen_store._STATES.pop(app_b, None)
-    seen_store._PENDING.pop(app_a, None)
-    seen_store._PENDING.pop(app_b, None)
+    seen_store._reset_for_tests(app_a)
+    seen_store._reset_for_tests(app_b)
     try:
         assert seen_store.check_and_mark_seen(app_a, mid, channel="slack") is True
         assert seen_store.check_and_mark_seen(app_a, mid, channel="slack") is False
         assert seen_store.check_and_mark_seen(app_b, mid, channel="telegram") is True
         assert seen_store.flush_seen_msg_ids(app_a, channel="slack") == 1
         # Simulate process restart: in-memory state gone, DB retains seen ids.
-        seen_store._STATES.pop(app_a, None)
-        seen_store._PENDING.pop(app_a, None)
+        seen_store._reset_for_tests(app_a)
         assert mid in seen_store.load_seen_ids(app_a, channel="slack")
         assert seen_store.check_and_mark_seen(app_a, mid, channel="slack") is False
     finally:
-        seen_store._STATES.pop(app_a, None)
-        seen_store._STATES.pop(app_b, None)
-        seen_store._PENDING.pop(app_a, None)
-        seen_store._PENDING.pop(app_b, None)
+        seen_store._reset_for_tests(app_a)
+        seen_store._reset_for_tests(app_b)
         with seen_store.db_lock:
             c = seen_store.db.cursor()
             c.execute("DELETE FROM bot_seen_messages WHERE app_id IN (?,?)", (app_a, app_b))
@@ -196,59 +191,82 @@ def test_takeover_claim_atomic_across_processes():
         _cleanup_dedup(inst, mid)
 
 
-def test_dedup_normal_path_one_roundtrip_per_message():
-    from src.kernel.session_manager import db as process_db
+def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
     from src.domains.mgmt import public as mgmt_public
 
     inst = _uid("rt")
     mids = [_uid(f"m-rt-{i}") for i in range(3)]
-    statements: list[str] = []
+    calls = {"load": 0, "claim": 0, "batch": 0}
+    real_load = mgmt_public.inbound_dedup_load
+    real_claim = mgmt_public.inbound_dedup_claim
+    real_batch = mgmt_public.inbound_dedup_apply_batch
 
-    def _trace(sql: str) -> None:
-        if "grape_t_channel_inbound_dedup" in sql:
-            statements.append(sql.split()[0].upper())
+    def _load(installation_id, *args, **kwargs):
+        if installation_id == inst:
+            calls["load"] += 1
+        return real_load(installation_id, *args, **kwargs)
 
-    raw = process_db.raw
-    raw.set_trace_callback(_trace)
+    def _claim(installation_id, *args, **kwargs):
+        if installation_id == inst:
+            calls["claim"] += 1
+        return real_claim(installation_id, *args, **kwargs)
+
+    def _batch(ops):
+        if any(op[0] == inst for op in ops):
+            calls["batch"] += 1
+        return real_batch(ops)
+
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_load", _load)
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_claim", _claim)
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch", _batch)
     store = SqliteDedupStore()
     try:
         for mid in mids:
             assert store.try_claim(inst, mid, "tok", channel="feishu") is True
             assert store.mark(inst, mid, persisted=True, channel="feishu") is True
         assert store.flush() == 0
-        raw.set_trace_callback(None)
-        rows = mgmt_public.inbound_dedup_load(inst)
+        rows = real_load(inst)
         assert {r[0] for r in rows} == set(mids)
     finally:
-        try:
-            raw.set_trace_callback(None)
-        except Exception:
-            pass
         store.close()
         _cleanup_dedup(inst, *mids)
-    # 真实 DB 实测：首条冷启动 1 次 SELECT，每条消息 1 次原子 claim INSERT，
-    # persisted mark 不产生额外 flush 语句。
-    assert statements.count("SELECT") == 1
-    assert statements.count("INSERT") == len(mids)
-    assert len(statements) == len(mids) + 1
+    # 真实 DB 往返实测（按目标 installation 统计 mgmt 公共原语调用，不依赖拓扑）：
+    # 首条冷启动 1 次 load，每条消息 1 次原子 claim，persisted mark 0 次 batch flush。
+    assert calls == {"load": 1, "claim": len(mids), "batch": 0}
 
 
-def test_failed_append_restart_does_not_replay():
+def test_failed_append_restart_does_not_replay(monkeypatch):
+    from src.domains.mgmt import public as mgmt_public
     inst, mid = _uid("failrestart"), _uid("m-failrestart")
+    real_batch = mgmt_public.inbound_dedup_apply_batch
+    failures = {"left": 1}
+
+    def _flaky_batch(ops):
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            raise RuntimeError("db still down")
+        return real_batch(ops)
+
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_apply_batch", _flaky_batch)
     store1 = SqliteDedupStore()
     try:
         dedup1 = InboundDedup(store1)
         msg = _msg(mid, Type.SLACK)
         assert dedup1.try_claim(inst, msg) == Verdict.CLAIM
         dedup1.mark(inst, msg, persisted=False)
+        assert store1.flush() == 0
+        assert store1.seen(inst, mid, channel="slack") is True
+        # 进程在 flush 失败后重启：claim 行仍在 → 不重放；待写标记在 store1 保留。
+        store2 = SqliteDedupStore()
+        try:
+            assert InboundDedup(store2).try_claim(inst, _msg(mid, Type.SLACK)) == Verdict.DROP
+        finally:
+            store2.close()
         assert store1.flush() >= 1
+        rows = {r[0]: r[1] for r in mgmt_public.inbound_dedup_load(inst)}
+        assert rows.get(mid) == "marked"
     finally:
         store1.close()
-    store2 = SqliteDedupStore()
-    try:
-        assert InboundDedup(store2).try_claim(inst, _msg(mid, Type.SLACK)) == Verdict.DROP
-    finally:
-        store2.close()
         _cleanup_dedup(inst, mid)
 
 
@@ -372,21 +390,17 @@ def test_load_seen_entries_expire_with_shared_ttl():
 
 def test_seen_store_background_flush_and_cleanup_mapping(monkeypatch):
     app, mid = _uid("seen-bg"), _uid("m-seen-bg")
-    seen_store._STATES.pop(app, None)
-    seen_store._PENDING.pop(app, None)
+    seen_store._reset_for_tests(app)
     try:
         assert seen_store.check_and_mark_seen(app, mid, channel="slack") is True
         assert seen_store._FLUSH_THREAD is not None
         assert seen_store._FLUSH_THREAD.is_alive()
         seen_store.flush_all_pending()
         assert mid in seen_store.load_seen_ids(app, channel="slack")
-        seen_store._CHANNEL_BY_APP[app] = "slack"
         seen_store.cleanup_seen_msg_ids(app, channel="slack")
-        assert app not in seen_store._CHANNEL_BY_APP
+        assert seen_store._channel_for_app(app, "") == ""
     finally:
-        seen_store._STATES.pop(app, None)
-        seen_store._PENDING.pop(app, None)
-        seen_store._CHANNEL_BY_APP.pop(app, None)
+        seen_store._reset_for_tests(app)
         with seen_store.db_lock:
             c = seen_store.db.cursor()
             c.execute("DELETE FROM bot_seen_messages WHERE app_id=?", (app,))

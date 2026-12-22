@@ -26,9 +26,7 @@ def _app_id():
 
 class TestSeenMsgIds:
     def _clean(self, app_id):
-        ss._STATES.pop(app_id, None)
-        ss._PENDING.pop(app_id, None)
-        ss._remember_channel(app_id, "")
+        ss._reset_for_tests(app_id)
         with db_lock:
             db.cursor().execute("DELETE FROM bot_seen_messages WHERE app_id=?", (app_id,))
             db.commit()
@@ -40,8 +38,7 @@ class TestSeenMsgIds:
             assert ss.check_and_mark_seen(app, "msg-1") is False  # 幂等
             assert ss.check_and_mark_seen(app, "msg-2") is True
             assert ss.flush_seen_msg_ids(app) == 2
-            ss._STATES.pop(app, None)  # 模拟重启：清内存态后再从 DB 装载
-            ss._PENDING.pop(app, None)
+            ss._reset_for_tests(app)  # 模拟重启：清内存态后再从 DB 装载
             loaded = ss.load_seen_ids(app)
             assert set(loaded) == {"msg-1", "msg-2"}
         finally:
@@ -52,7 +49,7 @@ class TestSeenMsgIds:
         try:
             assert ss.load_seen_ids(app) == []
         finally:
-            ss._STATES.pop(app, None)
+            ss._reset_for_tests(app)
 
     def test_cleanup_removes_expired(self):
         app = _app_id()
