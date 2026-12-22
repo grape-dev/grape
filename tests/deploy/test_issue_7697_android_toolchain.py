@@ -22,6 +22,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from src.domains.runtime.engine.dependency_check import (
+    DependencyError,
+    validate_workspace_execution_env,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / "scripts" / "check_gradle_android_env.py"
 INSTALL = ROOT / "scripts" / "install-android-toolchain.sh"
@@ -457,7 +462,7 @@ def test_docker_entrypoint_delegates_to_shared_helper():
     """root Dockerfile 的入口不能按入口目录相对定位（入口在 /app，相对 ../scripts 指到 /scripts）。
 
     该入口在测试里无法整段执行（会 mkdir /app 并校验卷属主），因此断言委托关系，
-    语义由上面的 helper 契约用例覆盖。
+    语义由 helper 契约用例覆盖。
     """
     text = DOCKER_ENTRYPOINT.read_text(encoding="utf-8")
     assert '"${GRAPE_APP_ROOT:-/app}/scripts/android_preflight.sh"' in text
@@ -490,6 +495,77 @@ def test_deploy_dockerfile_exports_build_args_to_runtime(tmp_path):
         )
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _android_workspace(tmp_path: Path, plugin: str = "com.android.application") -> Path:
+    ws = tmp_path / "ws"
+    (ws / "androidApp").mkdir(parents=True)
+    (ws / "androidApp" / "build.gradle").write_text(
+        f"plugins {{\n    id '{plugin}' version '8.7.0'\n}}\n", encoding="utf-8")
+    return ws
+
+
+def _missing_toolchain_env(tmp_path: Path) -> dict:
+    java_home, gradle_home, android_home = _toolchain_tree(tmp_path)
+    (gradle_home / "wrapper").rename(tmp_path / "removed-gradle")
+    return _check_env(java_home, gradle_home, android_home)
+
+
+def test_task_preflight_fails_fast_when_android_toolchain_missing(tmp_path):
+    """Android 构建任务缺工具链必须在启动前失败，而不是跑满构建超时。
+
+    这是运行期唯一的消费点：入口上的预检只写告警，任务路径消费预检退出码，
+    缺失时报 env_missing 并把 component/expected/hint 带进失败原因。
+    """
+    ws = _android_workspace(tmp_path)
+
+    with pytest.raises(DependencyError) as excinfo:
+        validate_workspace_execution_env(
+            {"id": "t-7697", "agent_type": "coding", "cwd": str(ws)},
+            _missing_toolchain_env(tmp_path))
+
+    message = str(excinfo.value)
+    assert "code=env_missing" in message
+    assert "component=gradle" in message
+    assert "expected=8.13" in message
+
+
+def test_task_preflight_accepts_android_workspace_with_toolchain(tmp_path):
+    ws = _android_workspace(tmp_path)
+
+    validate_workspace_execution_env(
+        {"id": "t-7697", "agent_type": "coding", "cwd": str(ws)},
+        _check_env(*_toolchain_tree(tmp_path)))
+
+
+def test_task_preflight_ignores_non_android_gradle_workspace(tmp_path):
+    """普通 JVM Gradle 工程不需要 Android SDK：缺 SDK 不得拦掉它的任务。"""
+    ws = _android_workspace(tmp_path, plugin="java-library")
+
+    validate_workspace_execution_env(
+        {"id": "t-7697", "agent_type": "coding", "cwd": str(ws)},
+        _missing_toolchain_env(tmp_path))
+
+
+def _run_block_with(text: str, needle: str) -> str:
+    """返回包含 needle 的 RUN 指令（续行拼接、去注释），用于断言该层内的条件。"""
+    for block in text.split("\nRUN "):
+        lines = [ln for ln in block.splitlines() if not ln.lstrip().startswith("#")]
+        joined = " ".join(ln.rstrip(" \\") for ln in lines)
+        if needle in joined:
+            return joined
+    raise AssertionError(f"RUN layer containing {needle!r} not found")
+
+
+def test_deploy_dockerfile_gates_toolchain_on_role():
+    """非 worker 镜像不该装 JDK/SDK：默认仍按 worker（compose 共用该镜像），可 build-arg 关掉。"""
+    args, _ = _dockerfile_scope(DEPLOY_DOCKERFILE)
+    assert args["GRAPE_PROCESS"] == "worker"
+
+    text = DEPLOY_DOCKERFILE.read_text(encoding="utf-8")
+    gate = '"${GRAPE_PROCESS}" = "worker"'
+    assert gate in _run_block_with(text, "openjdk-17-jdk-headless")
+    assert gate in _run_block_with(text, "install-android-toolchain.sh --prefix /opt")
 
 
 def test_root_dockerfile_worker_layer_matches_deploy_defaults():
