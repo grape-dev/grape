@@ -1,5 +1,6 @@
 """Issue #7691：Windows 任务临时目录按平台归一为原生可写路径并在装配期自检。"""
 import json
+import os
 import sys
 import types
 
@@ -70,7 +71,8 @@ class TestWindowsSessionTmpdirInjection:
         for key in st.ENV_STANDARD_TMP_KEYS:
             assert env[key] == expected
         assert env[st.ENV_TASK_TMPDIR_MSYS] == "/c/Users/agent/AppData/Local/Temp/opencode/t_win_1"
-        assert env[st.ENV_ORIGINAL] == "/tmp/opencode/t_win_1"
+        # 原始值由 os.path.join(root, "opencode", task_id) 生成，分隔符随宿主平台。
+        assert env[st.ENV_ORIGINAL] == os.path.join("/tmp", "opencode", "t_win_1")
 
     def test_inject_normalizes_external_declared_posix_path(self, monkeypatch):
         root = _windows(monkeypatch)
