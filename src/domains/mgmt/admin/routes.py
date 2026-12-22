@@ -5,6 +5,7 @@
 - 配置中心：GitCode/GitHub bot token + OAuth client_id/secret + bot_usernames
   保存到 DB meta 表（Issue #345: DB 是唯一权威源）
 """
+from src.kernel.audit.decorators import audited
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -84,6 +85,7 @@ class VerifyTokenBody(BaseModel):
 
 @router.post("/login", operation_id="admin_login", summary="Admin login",
              description="Admin username/password login. Returns access token (localStorage) + refresh token (HttpOnly cookie).")
+@audited
 def admin_login(body: AdminLoginBody, response: Response, request: Request):
     from src.domains.mgmt.auth import login_throttle
     from src.domains.mgmt.auth.audit import log_audit
@@ -143,6 +145,7 @@ def admin_login(body: AdminLoginBody, response: Response, request: Request):
 
 
 @router.post("/refresh", operation_id="admin_refresh", summary="Admin refresh token")
+@audited
 def admin_refresh(request: Request, response: Response):
     xrw = request.headers.get("X-Requested-With", "")
     if xrw != "XMLHttpRequest":
@@ -187,6 +190,7 @@ def admin_refresh(request: Request, response: Response):
 
 
 @router.post("/logout", operation_id="admin_logout", summary="Admin logout")
+@audited
 def admin_logout(response: Response, admin: dict = Depends(require_admin)):
     admin_db.increment_admin_token_version(admin["id"])
     response.delete_cookie(key=_COOKIE_NAME, path=_COOKIE_PATH)
@@ -194,6 +198,7 @@ def admin_logout(response: Response, admin: dict = Depends(require_admin)):
 
 
 @router.post("/change-password", operation_id="admin_change_password", summary="Admin change password")
+@audited
 def admin_change_password(body: AdminChangePasswordBody, response: Response,
                           admin: dict = Depends(require_admin)):
     _admin = admin_db.get_admin_by_username(admin["username"])
@@ -250,6 +255,7 @@ def get_config(admin: dict = Depends(require_admin)):
 
 @router.put("/config", operation_id="admin_config_put", summary="Save platform config",
             description="Saves bot config to DB meta table, OAuth to oauth-providers.json + meta. Admin only.")
+@audited
 def put_config(body: ConfigBody, admin: dict = Depends(require_admin)):
     payload = body.model_dump(exclude_none=True)
     # 只保存非空字段（脱敏读、增量写）
@@ -267,6 +273,7 @@ def put_config(body: ConfigBody, admin: dict = Depends(require_admin)):
 
 @router.post("/config/verify-token", operation_id="admin_config_verify_token",
              summary="Verify platform token", description="Calls platform /user API to validate token and returns username.")
+@audited
 def verify_platform_token(body: VerifyTokenBody, admin: dict = Depends(require_admin)):
     # D88/S115：卡派生判定（消基线二元白名单——D71 登记收口项）。下游
     # config_store.verify_token D30/S50 已卡驱动（任何已配平台可用），白名单
@@ -322,6 +329,7 @@ def admin_user_detail(user_id: str, admin: dict = Depends(require_admin)):
 
 @router.post("/users/{user_id}/disable", operation_id="admin_user_disable",
               summary="Disable grape user")
+@audited
 def admin_disable_user(user_id: str, body: DisableUserBody,
                        admin: dict = Depends(require_admin)):
     """禁用用户（status=0）。"""
@@ -349,6 +357,7 @@ def admin_disable_user(user_id: str, body: DisableUserBody,
 
 @router.post("/users/{user_id}/restore", operation_id="admin_user_restore",
               summary="Restore grape user (from disabled or cooldown)")
+@audited
 def admin_restore_user(user_id: str, admin: dict = Depends(require_admin)):
     """恢复用户（status=0 禁用 或 status=3 冷静期 → status=1）。"""
     ok = admin_db.restore_grape_user(user_id)
@@ -384,6 +393,7 @@ def admin_list_whitelist(admin: dict = Depends(require_admin)):
 
 @router.post("/signup-whitelist", operation_id="admin_signup_whitelist_add",
               summary="Add signup whitelist entry")
+@audited
 def admin_add_whitelist(body: WhitelistBody, admin: dict = Depends(require_admin)):
     """添加注册白名单。"""
     if body.type not in ("email", "domain"):
@@ -399,6 +409,7 @@ def admin_add_whitelist(body: WhitelistBody, admin: dict = Depends(require_admin
 
 @router.delete("/signup-whitelist/{item_id}", operation_id="admin_signup_whitelist_delete",
                 summary="Delete signup whitelist entry")
+@audited
 def admin_delete_whitelist(item_id: int, admin: dict = Depends(require_admin)):
     """删除注册白名单。"""
     ok = admin_db.delete_signup_whitelist(item_id)
@@ -412,6 +423,7 @@ def admin_delete_whitelist(item_id: int, admin: dict = Depends(require_admin)):
 
 @router.put("/allow-signup", operation_id="admin_allow_signup_put",
              summary="Toggle open signup")
+@audited
 def admin_allow_signup(body: AllowSignupBody, admin: dict = Depends(require_admin)):
     """开启/关闭开放注册。"""
     from src.domains.mgmt.user import db as user_db
@@ -481,6 +493,7 @@ def admin_list_login_whitelist(admin: dict = Depends(require_admin)):
 
 @router.post("/whitelist", operation_id="admin_login_whitelist_add",
               summary="Add OAuth login whitelist entry")
+@audited
 def admin_add_login_whitelist(body: LoginWhitelistBody, admin: dict = Depends(require_admin)):
     """Issue #332: Add OAuth login whitelist entry.
 
@@ -505,6 +518,7 @@ def admin_add_login_whitelist(body: LoginWhitelistBody, admin: dict = Depends(re
 
 @router.delete("/whitelist/{item_id}", operation_id="admin_login_whitelist_delete",
                 summary="Delete OAuth login whitelist entry")
+@audited
 def admin_delete_login_whitelist(item_id: int, provider: str = "", admin: dict = Depends(require_admin)):
     """Issue #332: Delete OAuth login whitelist entry.
 
@@ -522,6 +536,7 @@ def admin_delete_login_whitelist(item_id: int, provider: str = "", admin: dict =
 
 @router.put("/whitelist/toggle", operation_id="admin_login_whitelist_toggle",
              summary="Toggle OAuth login whitelist on/off")
+@audited
 def admin_toggle_login_whitelist(body: ToggleLoginWhitelistBody, admin: dict = Depends(require_admin)):
     """Issue #332: Set login_whitelist_enabled to the specified value."""
     ok = admin_db.set_login_whitelist_enabled(body.enabled)
@@ -554,6 +569,7 @@ class ResetPasswordBody(BaseModel):
 
 @router.post("/users", operation_id="admin_user_create",
               summary="Manually create user")
+@audited
 def admin_create_user(body: CreateUserBody, admin: dict = Depends(require_admin)):
     """Issue #332: Manually create a user (no OAuth/registration flow)."""
     if len(body.username) < 3 or len(body.password) < 8:
@@ -589,6 +605,7 @@ def admin_create_user(body: CreateUserBody, admin: dict = Depends(require_admin)
 
 @router.put("/users/{user_id}", operation_id="admin_user_edit",
              summary="Edit user info")
+@audited
 def admin_edit_user(user_id: str, body: EditUserBody, admin: dict = Depends(require_admin)):
     """Issue #332: Edit user email/nickname."""
     result = admin_db.update_grape_user(user_id, body.email, body.nickname)
@@ -604,6 +621,7 @@ def admin_edit_user(user_id: str, body: EditUserBody, admin: dict = Depends(requ
 
 @router.post("/users/{user_id}/reset-password", operation_id="admin_user_reset_password",
               summary="Reset user password")
+@audited
 def admin_reset_password(user_id: str, body: ResetPasswordBody, request: Request,
                          admin: dict = Depends(require_admin)):
     """Issue #332: Reset user password (invalidates old tokens)."""
@@ -703,6 +721,7 @@ def admin_obs_alert_rules(admin: dict = Depends(require_admin)):
 
 @router.put("/obs/alerts/rules/{rule_id}/policy", operation_id="admin_obs_alert_policy_put",
             summary="Update alert rule policy (level/repeat/aggregate/notify window/escalation)")
+@audited
 def admin_obs_alert_policy_put(rule_id: int, body: AlertPolicyBody,
                               admin: dict = Depends(require_admin)):
     """写策略字段。**校验不通过不写库**（400），规则不存在 404。
@@ -871,6 +890,7 @@ class SloUpdateBody(BaseModel):
 
 @router.post("/obs/slo/{slo_id}", operation_id="admin_obs_slo_update",
              summary="Set SLO target / window / enabled (admin)")
+@audited
 def admin_obs_slo_update(slo_id: int, body: SloUpdateBody,
                          admin: dict = Depends(require_admin)):
     """目标值由管理台统一设定（§6.7）。"""
@@ -897,6 +917,7 @@ class SloCreateBody(BaseModel):
 
 
 @router.post("/obs/slo", operation_id="admin_obs_slo_create", summary="Create an SLO (admin)")
+@audited
 def admin_obs_slo_create(body: SloCreateBody, admin: dict = Depends(require_admin)):
     from src.domains.insight import public as _obs_public
     try:
@@ -937,6 +958,7 @@ def vcs_platforms_list(admin: dict = Depends(require_admin)):
 
 @router.put("/vcs-platforms", operation_id="admin_vcs_platforms_put",
             summary="Save vcs platform cards (validated by PlatformCard builder)")
+@audited
 def vcs_platforms_put(body: VcsPlatformCardBody, admin: dict = Depends(require_admin)):
     """整卡保存（HTTP 适配）。
 
@@ -1024,6 +1046,7 @@ def auth_channels_list(admin: dict = Depends(require_admin)):
 
 @router.put("/auth-channels", operation_id="admin_auth_channels_put",
             summary="Save login channel cards (merge; client creds to meta keys)")
+@audited
 def auth_channels_put(body: AuthChannelsBody, admin: dict = Depends(require_admin)):
     from src.kernel.auth_sdk.channel_strategy import get_channel_strategy, ChannelAuthError
     from src.domains.mgmt.auth.providers import builtin_channels, invalidate_provider_cache
@@ -1105,6 +1128,40 @@ def auth_channels_put(body: AuthChannelsBody, admin: dict = Depends(require_admi
               detail={"providers": sorted(protocol_cards.keys())})
     return {"message": "Login channel cards saved (merge, cache invalidated)",
             "providers": sorted(merged.keys())}
+
+
+@router.get("/audit", operation_id="admin_audit_query", summary="Audit log query (L2)")
+def query_audit_logs(
+    domain: str = "", actor: str = "", event_type: str = "", operation_id: str = "",
+    result: str = "", target_type: str = "", target_id: str = "", trace_id: str = "",
+    q: str = "", since: str = "", until: str = "", after_id: str = "", limit: int = 50,
+    admin: dict = Depends(require_admin),
+):
+    """审计流水查询（仅管理台）。时间窗 + 域/主体/事件/对象/trace 过滤 + id 键集分页。"""
+    try:
+        from src.domains.mgmt.audit.query import query as _query
+    except Exception:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "AUDIT_UNAVAILABLE",
+            "message": "audit query unavailable (audit layer not installed)"})
+    from src.domains.mgmt.auth import audit as _audit
+
+    try:
+        with _audit.db_lock:
+            return _query(
+                _audit.db, limit=limit, after_id=after_id, since=since, until=until,
+                domain=domain, actor=actor, event_type=event_type,
+                operation_id=operation_id, result=result, target_type=target_type,
+                target_id=target_id, trace_id=trace_id, q=q,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "INVALID_AUDIT_QUERY", "message": str(exc)})
+    except Exception as exc:  # noqa: BLE001 - 查询失败不把 SQL 细节带给前端
+        log.warning(f"admin audit query failed: {exc}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "AUDIT_QUERY_FAILED",
+            "message": "audit query failed"})
 
 
 # D109 平台对象式管理 API（与旧扁平 PUT /config 并存）

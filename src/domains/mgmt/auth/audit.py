@@ -269,6 +269,12 @@ def log_audit(
     - ip: 请求 IP
     - detail: 附加信息（JSON，不可包含密码/验证码等敏感信息）
     """
+    from src.api.audit_boot import audit_enabled
+    if audit_enabled():
+        from src.domains.mgmt.audit.bridge import legacy_log_audit
+
+        return legacy_log_audit(event_type, user_id, operator_id, ip, detail)
+
     if event_type not in EVENT_TYPES:
         log.warning(f"Unknown audit event type: {event_type}")
         return
@@ -565,6 +571,9 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                 if matched_total <= offset or len(page) >= limit:
                     continue
                 rec = dict(zip(cols, row))
+                from src.kernel.audit.privacy import unprotect_row
+
+                rec = unprotect_row(rec)
                 rec["detail"] = mask_detail(detail)
                 page.append(rec)
 

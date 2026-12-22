@@ -11,6 +11,7 @@
   （用户仅限 user_only，`tk_` → 403；避免 Agent 任意改状态干扰 pipeline）。
 Design: docs/weekly-02/issues-api-design.md
 """
+from src.kernel.audit.decorators import audited
 
 import os
 
@@ -1414,6 +1415,7 @@ def get_pr_failure_diagnosis(owner: str, repo: str, pr_number: int,
 
 
 @router.post("/{owner}/{repo}/pr/{pr_number}/disposition", operation_id="issues_pr_disposition", summary="Register PR failure disposition (idempotent)", description="Issue #6789: disposition of ONE failed event of a PR. `reason` is required; `evidence` optional. Idempotency key = (repo, PR, event_seq, actor) — repeated confirmation does not write twice. Does NOT rewrite events.status: the original task stays failed; the PR card leaves the failed board only when no undisposed failure remains. User-only; requires the caller to be a member of the repo.")
+@audited
 def register_pr_disposition(owner: str, repo: str, pr_number: int,
                             body: _PrDispositionBody,
                             user: dict = Depends(require_no_session_token)):
@@ -2640,6 +2642,7 @@ def _attach_detail_readout(out: dict, pipeline: dict, latest_event: dict | None)
     return out
 
 @router.post("/{issue_id}/start", operation_id="issues_start", summary="Open issue session", description="Opens the Issue conversation entry: validates ownership and returns the current status without flipping it. User-only (front-end navigation preflight).")
+@audited
 def start_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """打开 Issue 会话（"去对话"）——仅校验归属并返回当前状态，不翻转状态。
 
@@ -2895,6 +2898,7 @@ def _resolve_workspace_target(issue_id: int, body, user: dict) -> dict:
 
 
 @router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker. Requires repository access (real repo membership); API keys are re-checked against managed repos.", responses={409: {"description": "Archive guard refused removal (workdir kept)"}, 500: {"description": "Workspace cleanup failed"}})
+@audited
 def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
                     user: dict = Depends(require_no_session_token)):
     """Issue #4429：幂等清理 Issue 工作区并留审计（平台侧解除基址闸门死锁）。
@@ -3047,6 +3051,7 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
 
 
 @router.post("/{issue_id}/workspace/rebuild", operation_id="issues_workspace_rebuild", summary="Rebuild issue workspace (idempotent)", description="Issue #6472: rebuilds an issue's workdir after accidental deletion. Recreates the worktree (including the session gitdir credential) from the shared baseline, restores platform-materialized assets from the latest snapshot, and re-arms the execution lease when a task_id is supplied. Returns success when the workdir already exists (idempotent). Requires repository access; API keys are re-checked against managed repos.", responses={403: {"description": "No permission to access this repository"}, 409: {"description": "Workspace rebuild blocked (baseline unavailable)"}})
+@audited
 def rebuild_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
                       user: dict = Depends(require_no_session_token)):
     """Issue #6472：误删后任务内可重入的 workspace 重建入口（目录 + 凭据）。
@@ -3121,6 +3126,7 @@ def rebuild_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
 
 
 @router.post("/{issue_id}/workspace/repush", operation_id="issues_workspace_repush", summary="Repush archived worktree bundle (idempotent)", description="Issue #6778: reads the latest worktree.bundle archive, fetches its unpushed commit chain, and creates/pushes the target branch (optionally opens an MR). Idempotent: when the remote branch already contains the head, returns already=true without pushing or opening a duplicate MR. Non-fast-forward updates are refused. Requires repository access; writes an admin_action audit event.", responses={403: {"description": "No permission to access this repository"}, 404: {"description": "No archived bundle for the issue"}, 409: {"description": "Repush refused (non-fast-forward / VCS unreachable)"}})
+@audited
 def repush_workspace(issue_id: int, body: _WorkspaceRepushBody | None = None,
                      user: dict = Depends(require_no_session_token)):
     """Issue #6778：把归档 bundle 的未推送提交幂等重推到远端（可选开 MR）。
@@ -3252,6 +3258,7 @@ def _write_issue_status(c, issue_id: int, ns: str, revert_to_review: bool) -> No
     )
 
 @router.put("/{issue_id}/status", operation_id="issues_status", summary="Update issue status", description="Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled/failed flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.")
+@audited
 def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depends(require_no_session_token)):
     """Issue 状态迁移（active/processing/awaiting_input/pending_review/completed/cancelled/failed 流转规则）。
 
@@ -3491,6 +3498,7 @@ def _find_github_mirror_repo_key(repo_key: str) -> str:
         return ""
 
 @router.post("/{issue_id}/confirm-done", operation_id="issues_confirm_done", summary="Confirm issue done", description="Developer confirms the requirement is done: status -> completed, stage -> done (idempotent in terminal state).")
+@audited
 def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depends(require_no_session_token)):
     """开发者确认需求完成：status→completed、stage→done（任意阶段可确认，终态幂等）。"""
     from src.api.session_store import set_issue_stage
@@ -3596,6 +3604,7 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
                          "(owner/admin via VCS permission API, cf. #377), then status -> completed, stage -> done, "
                          "syncs related pipeline tasks to terminal state, writes an audit log, and closes the VCS "
                          "issue (degraded, non-blocking). Idempotent in terminal state; non-admin -> 403.")
+@audited
 def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_session_token)):
     """Issue #393: 仓库 admin 成员确认需求完成（人工终审）。
 
@@ -3677,6 +3686,7 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
             "issue_closed": _issue_closed}
 
 @router.post("/{issue_id}/cancel", operation_id="issues_cancel", summary="Cancel issue (stop pipeline)", description="Developer cancels the requirement from any stage: terminates agents and stops the pipeline. Existence and ownership are checked separately: 404 only when the issue id does not exist; 403 when it exists but the caller is not its owner (system card user_id=0 stays cancellable by any user), `detail.message` states the missing permission (only the owner may cancel).")
+@audited
 async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """开发者取消需求：任何阶段可取消，Agent 终止 + 流水线停止。"""
     from src.domains.runtime.issue_cancel import cancel_issue_core
@@ -3684,6 +3694,7 @@ async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_to
     return cancel_issue_core(issue_id, user_id=user["id"])
 
 @router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
+@audited
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。
 
@@ -3804,6 +3815,7 @@ def _issue_transition_conflict(reason: str, current_status: str, card_id: int,
                  409: {"description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed.",},
                  500: {"description": "internal transition error; no state written, ok is never true"},
              })
+@audited
 async def reactivate_issue_endpoint(issue_id: int,
                                     user: dict = Depends(get_current_user_or_api_key)):
     """把中转/失败态回迁可处理态（Agent 显式回迁入口，Issue #6905）。
@@ -3860,6 +3872,7 @@ async def reactivate_issue_endpoint(issue_id: int,
             "reason": reason}
 
 @router.post("/{issue_id}/reopen", operation_id="issues_reopen", summary="Reopen completed issue", description="Reverts a mistakenly completed requirement back to processing: clears completed_at/completed_reason and blanks stage so it stops reading as done. Does NOT auto redispatch (re-dispatch from the event page when you want the pipeline to continue). Owner-only, multi-row idempotent; the platform Issue itself is not reopened.")
+@audited
 def reopen_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """把误标完成的需求退回「处理中」（2026-11-20 主人口径 B）。
 
@@ -3942,6 +3955,7 @@ def _fetch_pending_issue_row(issue_id: int, user_id):
 @router.post("/{issue_id}/pipeline/trigger", operation_id="issues_trigger_pending_pipeline",
              summary="Trigger pending issue pipeline",
               description="Issue #3621: triggers the pipeline for an issue created with `trigger_pipeline=false` (stage=created), reusing the issue_opened sync trigger path. Idempotent: 409 when stage is not created or the issue already has pipeline events. User-only. Issue #3913 (QA C3): a successful trigger writes an audit log entry (`issue_pipeline_triggered_from_created`, detail carries repo_key/issue_id/issue_number/from_stage=created/to_stage=vod/actor/seq; audit failure only warns and never blocks the trigger).")
+@audited
 async def trigger_pending_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """对 trigger_pipeline=false 建出的挂单执行首次触发入链（幂等，不重复入链）。"""
     from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
@@ -4150,6 +4164,7 @@ async def _dispatch_a2a(agent: str, payload: dict, user: dict | None,
 @router.post("/{issue_id}/handoff", operation_id="issues_handoff",
              summary="Hand off issue to another pipeline",
              description="Hands the issue off to a target pipeline (Issue #337 list-view entry). Backend proxy: validates repo access + target membership (vod required; Issue #450: current pipeline allowed as target), 30s idempotency guard, then reuses the standard A2A cross-pipeline handoff path (a2a_endpoint -> _cross_pipeline_handoff). Result (including 'skipped' interceptions like duplicate_handoff) is passed through to the frontend.")
+@audited
 async def handoff_issue(issue_id: int, body: IssueHandoffBody,
                         user: dict = Depends(require_no_session_token)):
     """Issue #337: 移交提交——服务内直调 a2a_endpoint（与 a2a-redo 同模式），复用 #329 链路。"""
@@ -4251,6 +4266,7 @@ def _audit_terminal_disposition(user: dict, repo_key: str, issue_number, action:
 @router.post("/{issue_id}/terminal-disposition", operation_id="issues_terminal_disposition",
              summary="Dispose a folded issue whose carrier PR is terminal",
              description="Issue #2816: manual disposition for a folded issue whose carrier PR is marked needs-human-terminal (CONFLICT_SCOPE=intersect). Actions: new_carrier (carrier_pr required; resumes processing/coding and force-dispatches), reassign (target_agent required; force-dispatches to that agent), close (converges the issue via confirm-done). Bypasses the terminal dispatch guard only for this manual action.")
+@audited
 async def issue_terminal_disposition(issue_id: int, body: IssueTerminalDispositionBody,
                                      user: dict = Depends(require_no_session_token)):
     """人工处置入口：指定新载体 / 改派 / 关闭（Issue #2816）。
@@ -4432,6 +4448,7 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
                                    "suggestion": {"type": "string"}}}}}}}},
                  500: {"description": "internal transition error; no state written, ok is never true"},
              })
+@audited
 async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                                user: dict = Depends(get_current_user_or_api_key)):
     """vod/issue agent 显式声明「待澄清」（澄清三件套之 Agent 发起）。
@@ -4763,6 +4780,7 @@ def _require_numeric_issue_id(request: Request) -> None:
 # 不进契约（include_in_schema=False）：它不是新增对外能力，只是同一端点的非法入参响应。
 @router.post("//pending-review", include_in_schema=False,
              summary="issues pending-review with empty issue_id → 400 invalid issue_id")
+@audited
 async def issue_pending_review_empty_id():
     """Issue #2695：空 issue_id（`/api/issues//pending-review`）→ 400 invalid issue_id。"""
     raise _invalid_issue_id()
@@ -4867,6 +4885,7 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
              summary="Agent declares issue pending_review (阶段审核点)",
 
              description="devops 流水线 Agent（agent_type ∈ DISPATCHABLE_AGENTS）在仓库作用域 + review 动作 scope + owner 门禁通过后显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；越权 403 附带 error_code（常见码：review_scope_denied/repo_session_required/repo_scope_missing/repo_scope_mismatch/takeover_review_only/takeover_issue_mismatch/review_owner_mismatch/agent_not_devops/pr_review_requires_pr_subscription/pr_ticket_scope_mismatch，非穷举）与可执行 next_step；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。")
+@audited
 async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -5047,6 +5066,7 @@ def _audit_review_decision(it: dict, user: dict, decision: str, target: str,
 @router.post("/{issue_id}/review-pass", operation_id="issues_review-pass",
              summary="Agent decides review passed",
              description="Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。")
+@audited
 async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
                             user: dict = Depends(get_current_user_or_api_key)):
     it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
@@ -5077,6 +5097,7 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
 @router.post("/{issue_id}/review-reject", operation_id="issues_review-reject",
              summary="Agent decides review rejected",
              description="Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。Session-only (tk_)，repo 匹配，devops agent。")
+@audited
 async def issue_review_reject(issue_id: int, body: _ReviewRejectBody,
                               user: dict = Depends(get_current_user_or_api_key)):
     it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
@@ -5092,6 +5113,7 @@ async def issue_review_reject(issue_id: int, body: _ReviewRejectBody,
 @router.post("/{issue_id}/qa-conclusion", operation_id="issues_qa-conclusion",
              summary="QA/maintainer re-register or clear QA verdict",
              description="Issue #6530：QA/SRE 对某个 Issue 重登记（pass/fail）或解除（clear）QA 结论，写入一条人工 QA 结论事件（含 actor/理由留痕），解除后 `pulls merge` 不再因旧 QA 结论返回 409。Session-only (tk_)，repo 匹配，agent_type ∈ {qa, sre}。")
+@audited
 async def issue_qa_conclusion_override(issue_id: int,
                                         body: _QaConclusionOverrideBody,
                                         user: dict = Depends(get_current_user_or_api_key)):
@@ -5138,6 +5160,7 @@ class _IssueClarifyBody(BaseModel):
     message: str = ""
 
 @router.post("/{issue_id}/clarify", operation_id="issues_clarify", summary="Reply issue clarification", description="Developer replies to an agent clarification: posts a GitCode issue comment and writes to the task conversation.")
+@audited
 async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Depends(require_no_session_token)):
     """开发者在需求中心回复 agent 澄清：同步发 GitCode Issue 评论 + 写入任务会话。"""
     from src.domains.runtime.issues_center import _get_task_issue_info
@@ -5325,6 +5348,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
                                     else await asyncio.to_thread(bot_identity_label, repo_key))}
 
 @router.post("/{issue_id}/attachments", operation_id="issues_upload_attachment", summary="Upload issue attachment", description="Uploads an attachment into the issue attachment directory.")
+@audited
 async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),
                                   user: dict = Depends(require_no_session_token)):
     """上传附件到需求关联的附件目录。"""
@@ -5437,6 +5461,7 @@ def proxy_comment_attachment(owner: str, repo: str, url: str = "",
     )
 
 @router.delete("/{issue_id}/attachments/{filename}", operation_id="issues_delete_attachment", summary="Delete issue attachment", description="Deletes an attachment file by UUID filename.")
+@audited
 def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(require_no_session_token)):
     """删除指定附件文件。filename 为 UUID 文件名。"""
     from src.domains.runtime.issues_center import _attach_delete
@@ -5460,6 +5485,7 @@ def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(r
     raise HTTPException(status_code=404, detail={"code": 404, "message": "附件不存在"})
 
 @router.post("/attachments/pre-upload", include_in_schema=False)
+@audited
 async def pre_upload_attachment(file: UploadFile = File(...),
                                 repo_key: str = "",
                                 user: dict = Depends(require_no_session_token)):
@@ -5484,6 +5510,7 @@ async def pre_upload_attachment(file: UploadFile = File(...),
     return {"url": url, "filename": original_name, "safe_name": safe_name, "size": len(content)}
 
 @router.delete("/attachments/pre-upload/{filename}", include_in_schema=False)
+@audited
 def pre_delete_attachment(filename: str, repo_key: str = "",
                           user: dict = Depends(require_no_session_token)):
     """删除 pending 里的临时附件。"""
@@ -6408,6 +6435,7 @@ def _issue_description_from_body(body: dict) -> str:
 
 
 @router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, priority?, issue_type?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported on GitCode enterprise spaces and rejected with 422 on providers without a native mapping. The created issue is read back; a requested field that did not persist returns 422 with the created issue number. Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.", openapi_extra=_issues_create_openapi_extra())
+@audited
 async def create_issue(owner: str, repo: str, body: dict = None,
                        user: dict = Depends(require_org_member)):
     """创建 Issue（对外唯一创建入口）：建 GitCode Issue + 建档 + 触发 pipeline。
@@ -6997,6 +7025,7 @@ class _ProductionReleaseBody(BaseModel):
                          "(deployed_success / deploy_failed / not_executed) — stage completed never "
                          "implies release success. Does NOT modify _TASK_STATUS_FLOWS terminal "
                          "semantics (bypass model). User-only: session token (tk_) -> 403.")
+@audited
 def create_production_release_endpoint(issue_id: int, body: _ProductionReleaseBody,
                                        user: dict = Depends(require_no_session_token)):
     """Issue #627: 已完成需求的生产续接（发布）子单入口（用户身份授权，方案 C）。

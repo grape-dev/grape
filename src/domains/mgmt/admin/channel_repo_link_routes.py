@@ -1,5 +1,6 @@
 """ChannelRepoLink（渠道↔平台授权）：GET / PUT(manual) / DELETE(仅 manual)。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, HTTPException
 
@@ -47,6 +48,7 @@ def get_link(oauth_provider: str, repo_provider: str, admin: dict = Depends(requ
 
 
 @router.put("/{oauth_provider}/{repo_provider}", summary="管理面写关系（source=manual，导入不覆盖）")
+@audited
 def put_link(oauth_provider: str, repo_provider: str,
              admin: dict = Depends(require_admin)):
     from src.kernel.persistence.repositories_platform_object import (
@@ -75,6 +77,7 @@ def put_link(oauth_provider: str, repo_provider: str,
 
 
 @router.delete("/{oauth_provider}/{repo_provider}", summary="删除 manual 关系（config/derived 行归导入）")
+@audited
 def delete_link(oauth_provider: str, repo_provider: str, admin: dict = Depends(require_admin)):
     from src.kernel.persistence.repositories_platform_object import ChannelRepoLinkRepo
 

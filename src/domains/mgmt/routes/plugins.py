@@ -12,6 +12,7 @@
 - 上传链路接入 A1（#1079）L0 校验器适配层（src/api/plugin_l0.py），
   A1 未合入时内置最小校验 + 降级提示，非法 manifest 不入库（4xx + 明确错误码）。
 """
+from src.kernel.audit.decorators import audited
 import hashlib
 import io
 import json
@@ -758,6 +759,7 @@ def _audit_write(event: str, user: dict, **detail):
             summary="Mark / revoke official certification (admin only)",
             description="B2 #1085 管理端认证位入口（D5 双轨）：标记/撤销官方认证并留痕"
                         "（grape_t_plugin_certification_audit）；撤销后列表/详情卡片标记同步消失。")
+@audited
 def set_plugin_certification(plugin_id: str, body: CertificationBody,
                              admin: dict = Depends(require_admin)):
     """认证位标记/撤销：certification = official（标记）/ none（撤销），操作留痕。"""
@@ -777,6 +779,7 @@ def set_plugin_certification(plugin_id: str, body: CertificationBody,
                            "与 runtime 卸载 DELETE /api/plugins/{name}（注销已安装插件）语义不同、互不影响。"
                            "权限：user scope 仅本人；repo scope 需托管成员；official 货架为部署内置，"
                            "不支持市场侧软删（403）；重复删 409 显式冲突提示。")
+@audited
 def revoke_plugin_shelf_entry(plugin_id: str,
                               user: dict = Depends(require_no_session_token)):
     """市场货架条目软删（复用 plugin.status 列，零迁移）。
@@ -865,6 +868,7 @@ class RollbackBody(BaseModel):
                          "其余 active 行降 superseded（历史版本保留可再回滚）。"
                          "revoked 目标不可回滚（409 显式冲突，提示重传恢复）。"
                          "权限对齐软删端点：user 本人；repo 托管成员；official 部署内置 403。")
+@audited
 def rollback_plugin_version(plugin_id: str, body: RollbackBody,
                             user: dict = Depends(require_no_session_token)):
     """生效版本切换（回滚）：以锚点条目定位版本族 (name, scope, owner)。
@@ -1011,6 +1015,7 @@ def search_plugins(q: str = "", user: dict = Depends(require_org_member)):
 
 @router.post("/{plugin_id}/like", operation_id="plugins_like_toggle", summary="Toggle plugin like",
              description="Toggles a plugin like: liked -> unlike, not liked -> like.")
+@audited
 def toggle_plugin_like(plugin_id: str, user: dict = Depends(require_org_member)):
     """点赞 toggle：已赞→取消，未赞→点赞（grape_t_plugin_likes 唯一键 + like_count 原子增减）。"""
     from src.kernel.session_manager import db, db_lock
@@ -1170,6 +1175,7 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
                          "the B1 manifest.json, Issue #5430). "
                          "scope=user stores a personal plugin; scope=repo requires repo. "
                          "L0 validation runs synchronously (A1 adapter; builtin minimal fallback when A1 not merged).")
+@audited
 async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_current_user_or_api_key),
                         scope: str = Form("user"), repo: str = Form(""),
                         category_id: str = Form("0"),
@@ -1350,6 +1356,7 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
                          "返回同一份 consistency 评估（diff 清单/告警），不写对象存储、"
                          "不落库。mismatch 在 dry-run 中不映射 409——自检输出以 200 + "
                          "consistency.status 呈现，由调用方（如 plugin-publish）决定处置。")
+@audited
 async def validate_plugin_consistency(file: UploadFile = File(...),
                                        user: dict = Depends(get_current_user_or_api_key),
                                        scope: str = Form("user"),
@@ -1536,6 +1543,7 @@ def list_runtime_plugins_api(repo: str = "", user: dict = Depends(require_org_me
                          "Issue #5509: scope=repo requires repo (must be a member) and is visible to all repo members; scope=user is visible to the caller only. org writes are not accepted. "
                          "Issue #5430: credentials accepts registry {key,label,required}, A1 list [{name,...}] and A1 object-table forms; bundled_skills accepts registry and A1 {name,path} forms. "
                          "For A1 plugin.json-only market packages (derived B1 manifest), credentials/bundled_skills are not part of the B1 projection — the caller passes them from the package's A1 plugin.json (also exposed as `plugin_json` in GET /api/plugins/by-id/{id}).")
+@audited
 def install_runtime_plugin_api(body: PluginInstallBody, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import install_plugin
     payload = body.model_dump()
@@ -1611,6 +1619,7 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
                           "plugins. Enqueues into the unified confirmation queue "
                           "(source=console, idempotent per plugin/repo/source); never blocks "
                           "the console path when the queue is unavailable."))
+@audited
 def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
                                       user: dict = Depends(require_org_member)):
     from src.api.deps import check_repo_access
@@ -1646,6 +1655,7 @@ def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
                          "grape_t_plugin_registry; disabling keeps the row and does not "
                          "uninstall. Disabled plugins are filtered out of the capability "
                          "injection chain until re-enabled."))
+@audited
 def set_runtime_plugin_status_api(name: str, body: PluginStatusBody,
                                   user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import set_plugin_status
@@ -1696,6 +1706,7 @@ def runtime_plugin_bundled_skills_api(name: str, repo: str = "",
 
 @router.delete("/{name}", operation_id="plugins_runtime_uninstall", summary="Uninstall plugin",
                description="Uninstalls a plugin; bundled skills created by the plugin are removed, pre-existing skills keep but lose the source annotation (#1089 hook ⑤).")
+@audited
 def uninstall_runtime_plugin_api(name: str, scope: str = "", repo: str = "",
                                  user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import uninstall_plugin
@@ -1737,6 +1748,7 @@ def _normalize_declared_creds(raw) -> list[dict]:
 
 @router.post("/{name}/credentials", operation_id="plugins_runtime_save_credentials", summary="Save plugin credentials",
              description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only. Optional repo/query context resolves repo-scoped installs (#5509 three-tier; the registry row must be visible before saving).")
+@audited
 def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
                                         user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_credential
@@ -1791,6 +1803,7 @@ def get_plugin_config(name: str, user: dict = Depends(get_current_user_or_api_ke
 
 @router.put("/{name}/config", operation_id="plugins_config_put", summary="Save my plugin param defaults",
             description="A4 配置继承链·个人档：保存当前用户对该插件的参数默认值（仅写差异项，config 合并进既有 overlay）。任务运行时 Runner 从继承链现场解析。")
+@audited
 def put_plugin_config(name: str, body: dict, user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.session_manager import db as _db, db_lock as _dblock
     config = (body or {}).get("config")

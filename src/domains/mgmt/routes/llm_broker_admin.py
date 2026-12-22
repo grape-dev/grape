@@ -13,6 +13,7 @@
   「沙箱能不能打进来」，环回自测通过不代表链路通。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -74,6 +75,7 @@ def get_llm_broker_settings(user: dict = Depends(require_admin)):
 
 
 @router.put("")
+@audited
 def put_llm_broker_settings(body: SettingsIn, request: Request,
                              user: dict = Depends(require_admin)):
     from src.domains.runtime import llm_broker_settings as s
@@ -115,6 +117,7 @@ def put_llm_broker_settings(body: SettingsIn, request: Request,
 
 
 @router.post("/probe")
+@audited
 def probe_llm_broker(body: "ProbeIn | None" = None,
                      user: dict = Depends(require_admin)):
     """打对外入口的 /healthz —— 验的是沙箱视角，不是本机环回。

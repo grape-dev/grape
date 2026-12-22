@@ -7,6 +7,7 @@
 - PUT  /api/knowledge/{id}    更新知识内容
 - DEL  /api/knowledge/{id}    删除知识条目（按 id）
 """
+from src.kernel.audit.decorators import audited
 import os, time, uuid, hashlib, json
 from src.kernel.repo_key import knowledge_obs_prefix
 from fastapi import APIRouter, HTTPException, Depends, Query
@@ -507,6 +508,7 @@ def _delete_knowledge_full(knowledge_id: int, row: dict):
     "knowledge:write scope (source=agent, limited to the session's bound repo; out-of-scope "
     "repo/scene returns 403 with capability=repo_scope/scene_scope, missing scope returns 403 "
     "capability=knowledge:write)."))
+@audited
 def create_knowledge_entry(body: KnowledgeEntryBody,
                            user: dict = Depends(require_knowledge_entry_writer)):
     """创建知识条目（用户 source=manual；任务会话 source=agent）。
@@ -730,6 +732,7 @@ def get_knowledge_detail(knowledge_id: int, user: dict = Depends(get_current_use
 
 
 @router.put("/{knowledge_id}", operation_id="knowledge_update", summary="Update knowledge", description="Edits knowledge content (only source=manual).")
+@audited
 def update_knowledge(knowledge_id: int, body: KnowledgeUpdateBody,
                      user: dict = Depends(require_no_session_token)):
     """编辑知识内容，仅 source=manual 可编辑。"""
@@ -780,6 +783,7 @@ def update_knowledge(knowledge_id: int, body: KnowledgeUpdateBody,
 
 
 @router.delete("/{knowledge_id}", operation_id="knowledge_delete", summary="Delete knowledge entry", description="Deletes a source=manual knowledge entry (creator only) or a source=agent entry (repository admin).")
+@audited
 def delete_knowledge_by_id(knowledge_id: int, user: dict = Depends(require_no_session_token)):
     """删除知识条目：source=manual 仅创建者；source=agent 由仓库托管者撤销。"""
     row = _get_knowledge_by_id(knowledge_id)
@@ -826,6 +830,7 @@ def get_knowledge_refs(knowledge_id: int, user: dict = Depends(require_no_sessio
 
 
 @router.post("/{knowledge_id}/refs", operation_id="knowledge_ref_create", summary="Add knowledge ref", description="Adds a scene/agent ref to a knowledge item.")
+@audited
 def add_knowledge_ref(knowledge_id: int, body: KnowledgeRefBody,
                       user: dict = Depends(require_no_session_token)):
     """为知识新增场景/Agent 关联。"""
@@ -888,6 +893,7 @@ def add_knowledge_ref(knowledge_id: int, body: KnowledgeRefBody,
 @router.post("/{knowledge_id}/refs/batch", operation_id="knowledge_add_refs_batch",
              summary="Add knowledge refs (batch)",
              description="Batch-adds scene/agent refs to a knowledge item (idempotent, skips existing).")
+@audited
 def add_knowledge_refs_batch(knowledge_id: int, body: KnowledgeRefBatchBody,
                               user: dict = Depends(require_no_session_token)):
     """批量新增场景/Agent 关联（幂等，跳过已存在的）。"""
@@ -972,6 +978,7 @@ def add_knowledge_refs_batch(knowledge_id: int, body: KnowledgeRefBatchBody,
 
 
 @router.put("/ref/{ref_id}", operation_id="knowledge_ref_update", summary="Update knowledge ref", description="Toggles a ref's enabled switch.")
+@audited
 def update_knowledge_ref(ref_id: int, body: KnowledgeRefUpdateBody,
                          user: dict = Depends(require_no_session_token)):
     """修改关联的 enabled 开关。"""
@@ -996,6 +1003,7 @@ def update_knowledge_ref(ref_id: int, body: KnowledgeRefUpdateBody,
 
 
 @router.delete("/ref/{ref_id}", operation_id="knowledge_ref_delete", summary="Delete knowledge ref", description="Deletes a ref of a knowledge item.")
+@audited
 def delete_knowledge_ref(ref_id: int, user: dict = Depends(require_no_session_token)):
     """删除知识的某条关联。"""
     from src.kernel.session_manager import db, db_lock

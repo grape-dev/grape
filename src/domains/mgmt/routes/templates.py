@@ -1,4 +1,5 @@
 """Project Templates 路由：模板列表获取与一键创建"""
+from src.kernel.audit.decorators import audited
 
 import json, os, re, asyncio, base64
 
@@ -224,6 +225,7 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
     return "", ""
 
 @router.post("/create", operation_id="project_template_create", summary="Create project from template", description="One-shot create: create repo -> write template code -> auto-host -> apply dev scene.")
+@audited
 async def create_from_template(body: CreateTemplateRequest,
                                user: dict = Depends(require_org_member)):
     """一键创建：建仓库 → 写模板代码 → 自动托管 → 应用开发场景"""
