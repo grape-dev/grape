@@ -513,7 +513,7 @@ def _run_claim(monkeypatch, row, holder="", update_rowcount=0):
                         lambda *a, **k: (["t_1"], {"t_1": task_row}, snapshot))
     monkeypatch.setattr(svc, "_claim_review_rows",
                         lambda *a, **k: {"t_1": task_row})
-    monkeypatch.setattr(svc, "_claim_busy_sessions",
+    monkeypatch.setattr(svc, "_active_session_snapshot",
                         lambda *a, **k: (set(), snapshot["active_agent"]))
     monkeypatch.setattr(svc, "_env_visibility_allows", lambda *a, **k: True)
     monkeypatch.setattr(svc, "_runtime_broadcast_enabled", lambda *a, **k: True)

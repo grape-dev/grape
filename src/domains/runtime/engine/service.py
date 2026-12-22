@@ -4720,11 +4720,7 @@ def _claim_runtime_candidates(runtime_id, deterministic_only: bool = False) -> l
     """
     try:
         with _rt_read_ctx() as c:
-            c.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
-                      "WHERE status IN ('dispatched','running')")
-            _act = c.fetchall() or []
-            active_issue = {str(r[0]) for r in _act if r[0]}
-            active_agent = {str(r[1] or "") for r in _act}
+            active_issue, active_agent = _active_session_snapshot(c)
             _pk_sql, _pk_param = _claim_park_fragment(c)
             _limit = _CLAIM_CANDIDATE_LIMIT
             out = _claim_scan_candidates(
@@ -4784,19 +4780,20 @@ def _claim_review_rows(cursor, ids) -> dict:
             for r in (cursor.fetchall() or [])}
 
 
-def _claim_busy_sessions(cursor) -> tuple[set, set]:
-    """活跃会话串行槽快照：按 `_session_serial_conds_split` 的两支互斥口径拆分。"""
+def _active_session_snapshot(cursor) -> tuple[set, set]:
+    """活跃会话串行槽快照：`_session_serial_conds_split` 的两支互斥口径的唯一实现。
+
+    候选 issue_session_id 非空 → 只比活跃行 issue_session_id（进 active_issue）；
+    为空 → 比活跃行 agent_session_id（进 active_agent）。active_agent 收录全部活跃行
+    的 agent_session_id（含空串），不因该行 issue_session_id 非空而丢弃——活跃行在
+    锁外枚举之后、锁内复核之前才流入 dispatched/running 时，只有这一口径能挡住
+    共享同一 agent 会话、issue_session_id 为空的候选，保证串行槽不被并发放宽。
+    """
     cursor.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
                    "WHERE status IN ('dispatched','running')")
-    active_issue: set = set()
-    active_agent: set = set()
-    for _isid, _asid in (cursor.fetchall() or []):
-        _isid = str(_isid or "")
-        _asid = str(_asid or "")
-        if _isid:
-            active_issue.add(_isid)
-        elif _asid:
-            active_agent.add(_asid)
+    _rows = cursor.fetchall() or []
+    active_issue = {str(r[0]) for r in _rows if r[0]}
+    active_agent = {str(r[1] or "") for r in _rows}
     return active_issue, active_agent
 
 
@@ -4809,11 +4806,14 @@ def _claim_guard_snapshot(cursor, runtime_id) -> dict:
         engine_uid = (row[0] or "").strip().lower() if row else ""
     except Exception as _e:
         log.debug(f"claim: engine_uid snapshot unavailable for {runtime_id}: {_e}")
-    tags: set = set()
+    tags: set | None = set()
     try:
         from src.domains.runtime.engine.agent_tags import load_engine_tags
         tags = set(load_engine_tags(cursor, runtime_id) or ())
     except Exception as _e:
+        # 标签取数失败 → None（不可用），selector 判定按既有 fail-safe 放行；若误用空集
+        # 会让任何非空 selector 都判不命中，持续异常时饿死 selector 绑定任务。
+        tags = None
         log.debug(f"claim: engine tags snapshot unavailable for {runtime_id}: {_e}")
     try:
         disk = _disk_guard_decision(cursor, "", runtime_id)
@@ -4837,12 +4837,11 @@ def _claim_uid_pool_allows(raw: str, engine_uid: str) -> bool:
     return bool(uid) and uid in [str(u or "").strip().lower() for u in allowed_uids]
 
 
-def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dict,
-                           *, note_disk: bool = True) -> str:
+def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dict) -> str:
     """按锁外/锁内快照判定单候选是否可进入原子 UPDATE（空串=可认领）。
 
-    `note_disk=False` 用于锁内复核：磁盘判定来自锁外同一份快照，指标已记账，
-    不重复计数。
+    纯判定、无副作用：磁盘判定只在快照命中阻断时返回 ``"disk"``，指标与取证日志
+    由预筛侧 `_note_disk_decision` 按 runtime 记账一次，锁内复核不重复记账。
     """
     if not row:
         return "missing"
@@ -4857,15 +4856,13 @@ def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dic
         if not allow_broadcast and _pids in ("", "[]"):
             return "broadcast"
     raw_sel = row.get("pool_selector") or ""
-    if raw_sel and _selector_blocks_with_tags(raw_sel, snapshot.get("tags") or set()):
+    _tags = snapshot.get("tags")
+    if raw_sel and _tags is not None and _selector_blocks_with_tags(raw_sel, _tags):
         log.info(f"claim guard [selector]: engine {runtime_id} mismatch "
                  f"pool_selector={raw_sel} of task {task_id}, skip (Issue #1208)")
         return "selector"
     decision = snapshot.get("disk")
-    if note_disk:
-        if _note_disk_decision(task_id, runtime_id, decision):
-            return "disk"
-    elif decision and decision[2]:
+    if decision and decision[2]:
         return "disk"
     raw_pids = row.get("pool_engine_ids") or ""
     if raw_pids:
@@ -4885,7 +4882,7 @@ def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dic
     if _isid:
         if _isid in (snapshot.get("active_issue") or set()):
             return "session"
-    elif _asid and _asid in (snapshot.get("active_agent") or set()):
+    elif _asid in (snapshot.get("active_agent") or set()):
         return "session"
     return ""
 
@@ -4903,7 +4900,7 @@ def _claim_prepare_candidates(runtime_id, candidate_ids) -> tuple[list, dict, di
             rows = _claim_review_rows(c, candidate_ids)
             allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
             snapshot = _claim_guard_snapshot(c, runtime_id)
-            active_issue, active_agent = _claim_busy_sessions(c)
+            active_issue, active_agent = _active_session_snapshot(c)
     except Exception as _e:
         log.warning(f"claim: lock-free candidate prefetch failed: {_e}")
         return [], {}, {}
@@ -4917,8 +4914,7 @@ def _claim_prepare_candidates(runtime_id, candidate_ids) -> tuple[list, dict, di
         eligible = [
             _tid for _tid in candidate_ids
             if not _claim_row_skip_reason(
-                rows.get(str(_tid)), runtime_id, allow_broadcast, snapshot,
-                note_disk=False)
+                rows.get(str(_tid)), runtime_id, allow_broadcast, snapshot)
         ]
     except Exception as _e:
         log.warning(f"claim: lock-free candidate prefilter failed: {_e}")
@@ -4958,7 +4954,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     _claim_snapshot: dict = {}
     if expected_task_id is None:
         _claim_candidates = _claim_runtime_candidates(runtime_id, deterministic_only)
-        _claim_candidates, _claim_prefetch, _claim_snapshot = _claim_prepare_candidates(
+        _claim_candidates, _, _claim_snapshot = _claim_prepare_candidates(
             runtime_id, _claim_candidates)
     with lock_owner("claim"), db_lock:
         c = _rt_db.cursor()
@@ -5069,7 +5065,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 # Issue #7677：一条批量复核候选行 + 一条活跃会话快照。runtime 级守卫
                 # 沿用锁外快照；状态/路由/池/会话变化由本快照剔除，不追加逐候选查询。
                 _lock_rows = _claim_review_rows(c, _cand)
-                _active_issue, _active_agent = _claim_busy_sessions(c)
+                _active_issue, _active_agent = _active_session_snapshot(c)
                 _lock_snapshot = dict(_claim_snapshot)
                 _lock_snapshot["active_issue"] = _active_issue
                 _lock_snapshot["active_agent"] = _active_agent
@@ -5092,7 +5088,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     # 预筛同源，指标不在锁内重复记账。
                     if _claim_row_skip_reason(
                             _lock_rows.get(str(task_id)), runtime_id,
-                            _allow_broadcast, _lock_snapshot, note_disk=False):
+                            _allow_broadcast, _lock_snapshot):
                         continue
                 # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
                 _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
@@ -5835,11 +5831,7 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     where += _pk_sql
     _where_params = tuple(params) + tuple(_pk_param)
     # 活跃会话快照只取一次（后续分页共用）；正确性由锁内 _session_serial_holder 复核兜底。
-    cursor.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
-                   "WHERE status IN ('dispatched','running')")
-    _active = cursor.fetchall() or []
-    active_issue = {str(r[0]) for r in _active if r[0]}
-    active_agent = {str(r[1] or "") for r in _active}
+    active_issue, active_agent = _active_session_snapshot(cursor)
     # 分页扫：队首可能整段被串行槽挡住（实测阻塞占比 50%~74%），只扫第一页会让排在
     # 页外的合格任务这一轮根本看不到（SQL 反连接写法是「先过滤、不占名额」）。
     return _paged_active_candidates(

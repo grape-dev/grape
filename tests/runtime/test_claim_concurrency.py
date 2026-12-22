@@ -109,3 +109,36 @@ def test_bound_claim_fails_closed_without_claiming_other(monkeypatch):
         row = db.cursor().execute(
             "SELECT status FROM agent_tasks WHERE id=?", (tid,)).fetchone()
         assert row[0] == "queued", f"{tid} 不得被认领"
+
+
+def test_lock_in_recheck_blocks_empty_issue_candidate_on_agent_holder(monkeypatch):
+    """锁内复核按 agent_session_id 兜住锁外枚举后才出现的占槽者（竞态）。
+
+    活跃行 issue_session_id 非空、agent_session_id=X，候选 issue_session_id 为空、
+    agent_session_id=X。锁外枚举时占槽者尚未 active，锁内复核必须按 agent 会话拦住
+    候选，否则同一 agent 会话被两个任务并发执行。
+    """
+    cand = _enqueue(1)
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET issue_session_id='', agent_session_id='shared-agent' "
+            "WHERE id=?", (cand,))
+        db.commit()
+    holder = _enqueue(2, issue_session="holder-issue", session="shared-agent")
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET status='running' WHERE id=?", (holder,))
+        db.commit()
+
+    # 模拟竞态：锁外枚举/预筛发生在占槽者进入 running 之前，快照里没有它。
+    monkeypatch.setattr(svc, "_recover_stale_dispatched", lambda: None)
+    monkeypatch.setattr(svc, "_claim_runtime_candidates", lambda *a, **k: [cand])
+    monkeypatch.setattr(
+        svc, "_claim_prepare_candidates",
+        lambda *a, **k: ([cand], {}, {"engine_uid": "", "tags": set(), "disk": None,
+                                     "active_issue": set(), "active_agent": set()}))
+
+    assert svc.claim(_RUNTIME) is None, "同 agent 会话的候选不得越锁认领"
+    row = db.cursor().execute(
+        "SELECT status FROM agent_tasks WHERE id=?", (cand,)).fetchone()
+    assert row[0] == "queued"
