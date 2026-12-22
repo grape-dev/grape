@@ -193,7 +193,9 @@ def test_takeover_claim_atomic_across_processes():
 
 def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
     from src.domains.mgmt import public as mgmt_public
+    import src.domains.runtime.im.engine.dedup as dedup_mod
 
+    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 3600.0)
     inst = _uid("rt")
     mids = [_uid(f"m-rt-{i}") for i in range(3)]
     calls = {"load": 0, "claim": 0, "batch": 0}
@@ -237,6 +239,87 @@ def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
     # 冷启动 1 次 load（装载分区）；之后正常路径每条消息仅 1 次原子 claim，
     # 0 次热路径 load（分区刷新走后台线程），persisted mark 0 次 batch flush。
     assert calls == {"load": 0, "claim": len(mids), "batch": 0}
+
+
+def test_refresh_db_read_does_not_hold_lock_across_partitions(monkeypatch):
+    import threading
+    from src.domains.mgmt import public as mgmt_public
+    import src.domains.runtime.im.engine.dedup as dedup_mod
+
+    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 3600.0)
+    inst_a, inst_b = _uid("refresh-a"), _uid("refresh-b")
+    warm_a, warm_b = _uid("warm-a"), _uid("warm-b")
+    mid_a, mid_b = _uid("m-a"), _uid("m-b")
+    real_load = mgmt_public.inbound_dedup_load
+    entered = threading.Event()
+    release = threading.Event()
+    blocking = {"on": False}
+
+    def _load(installation_id, *args, **kwargs):
+        if blocking["on"] and installation_id == inst_a:
+            entered.set()
+            release.wait(2.0)
+        return real_load(installation_id, *args, **kwargs)
+
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_load", _load)
+    store = SqliteDedupStore()
+    try:
+        assert store.seen(inst_a, warm_a, channel="slack") is False
+        assert store.seen(inst_b, warm_b, channel="slack") is False
+        blocking["on"] = True
+        worker = threading.Thread(target=store.refresh_loaded)
+        worker.start()
+        assert entered.wait(1.0)
+        done = {}
+        claim_thread = threading.Thread(
+            target=lambda: done.__setitem__(
+                "b", store.try_claim(inst_b, mid_b, "tok-b", channel="slack")))
+        claim_thread.start()
+        claim_thread.join(timeout=1.0)
+        assert not claim_thread.is_alive(), "refresh DB read blocked partition claim"
+        assert done.get("b") is True
+        assert store.try_claim(inst_a, mid_a, "tok-a", channel="slack") is True
+        assert store.mark(inst_a, mid_a, persisted=True, channel="slack") is True
+        store.release(inst_a, mid_a, channel="slack")
+        release.set()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+    finally:
+        release.set()
+        store.close()
+        _cleanup_dedup(inst_a, warm_a, mid_a)
+        _cleanup_dedup(inst_b, warm_b, mid_b)
+
+
+def test_idle_partition_stops_refresh_and_is_evicted(monkeypatch):
+    from src.domains.mgmt import public as mgmt_public
+    import src.domains.runtime.im.engine.dedup as dedup_mod
+
+    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 3600.0)
+    monkeypatch.setattr(dedup_mod, "_PARTITION_IDLE_SECS", 0.1)
+    inst, mid = _uid("idle"), _uid("m-idle")
+    calls = {"load": 0}
+    real_load = mgmt_public.inbound_dedup_load
+
+    def _load(installation_id, *args, **kwargs):
+        if installation_id == inst:
+            calls["load"] += 1
+        return real_load(installation_id, *args, **kwargs)
+
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_load", _load)
+    store = SqliteDedupStore()
+    try:
+        assert store.seen(inst, mid, channel="slack") is False
+        assert calls["load"] == 1
+        assert store.refresh_loaded() == 1
+        assert calls["load"] == 2
+        time.sleep(0.15)
+        assert store.refresh_loaded() == 0
+        assert calls["load"] == 2
+        assert store.seen(inst, mid, channel="slack") is False
+        assert calls["load"] == 3
+    finally:
+        store.close()
 
 
 def test_failed_append_restart_does_not_replay(monkeypatch):

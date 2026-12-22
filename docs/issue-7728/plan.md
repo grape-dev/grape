@@ -1,7 +1,7 @@
 # Issue #7728 方案设计
 
 1. **共享 seen helper**：`src/domains/runtime/im/adapters/common/seen.py` 提供 `SEEN_TTL_SECS`、`SEEN_MAX`、`trim_seen`、`prune_seen`、`mark_seen`、`load_seen`；统一按 `(installation/app identity, message_id)` 分区。六渠道只保留存储容器与调用。
-2. **引擎去重**：`SqliteDedupStore` 放回 `engine/dedup.py`，每 installation 有界内存集 + 待写有界队列；冷启动经 `mgmt.public.inbound_dedup_load` 一次查库；已装载分区由后台线程按 `SEEN_FLUSH_INTERVAL_SECS` 周期重建，`seen()` 热路径纯内存，跨进程 release/claim 变更最迟在该周期（默认 3s，最终一致）后可见；claim 走跨进程原子 `inbound_dedup_claim`，mark/release 后台按统一节拍批量提交。`mark(persisted=True)` 仅在 `append_message` 确认同事务推进 marked 后撤销待写，正常路径不额外写库；落库失败保留待写。
+2. **引擎去重**：`SqliteDedupStore` 放回 `engine/dedup.py`，每 installation 有界内存集 + 待写有界队列；冷启动经 `mgmt.public.inbound_dedup_load` 一次查库；已装载分区由后台线程按 `SEEN_FLUSH_INTERVAL_SECS` 周期刷新近期活跃分区（`_PARTITION_IDLE_SECS` 内被触达），DB 读取在锁外执行、仅当前分区的合并/换入持分区锁，空闲超过该阈值的分区停止刷新并从内存/已装载集淘汰（下次触达冷启动重装），`seen()` 热路径纯内存；跨进程 release/claim 变更对活跃分区最迟在该周期（默认 3s，最终一致）后可见；claim 走跨进程原子 `inbound_dedup_claim`，mark/release 按分区持锁、后台按统一节拍批量提交（flush 在途变更叠加于刷新快照，已释放行不复活）。`mark(persisted=True)` 仅在 `append_message` 确认同事务推进 marked 后撤销待写，正常路径不额外写库；落库失败保留待写。后台刷新查询率与内存分区数的上界见 `docs/issue-7728/pending-values.md`。
 3. **接线收敛**：`engine_wiring` 为非飞书五渠道注入统一 `seen_store` 回调，`seen_store` 提供全渠道统一后台 flush 调度；飞书沿用原 `seen_store` 默认路径。绑定读写不改。
 4. **outbox**：按轮缓存租约归属（默认 5s）、过期扫描每 10 轮一次、空轮询指数退避上限默认 5s、同进程入队唤醒；数值均保留 `<undecided>` 标记与 `docs/issue-7728/pending-values.md` 登记；指标量化空转。
 5. **观测/门禁**：`src/kernel/im_dedup_metrics.py` 提供每渠道消息/DB 往返/outbox 轮询计数；去重与 outbox 接入 `feature_span`/`feature_profile`；`scripts/check_im_seen_dedup.py` 棘轮登记存量私有 seen 容器并禁止新增 `_trim_seen`/`_mark_seen`/手写成员判断，移除自助更新基线开关，接入 `make lint`。

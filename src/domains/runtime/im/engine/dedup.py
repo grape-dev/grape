@@ -12,14 +12,22 @@ from ..adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS, SEEN_MAX
 from ..channel.message import InboundMessage
 from src.kernel import im_dedup_metrics as dedup_metrics
 from src.kernel import im_seen_metrics as seen_metrics
+from src.kernel.env_values import env_positive_float
 
 log = logging.getLogger(__name__)
 
 _PARTITION_MAX = SEEN_MAX
 _PENDING_MAX = SEEN_MAX
-# 已装载分区刷新周期：后台线程按该周期重建分区，跨进程 release/claim 变更最迟
+# 已装载分区刷新周期：后台线程按该周期重建活跃分区，跨进程 release/claim 变更最迟
 # 在该周期后可见（最终一致，默认与落库节拍 3s 相同）；热路径 seen() 只读内存。
 _LOAD_REFRESH_SECS = SEEN_FLUSH_INTERVAL_SECS
+# 分区空闲阈值：超过该时长未触达的分区停止刷新并从内存/已装载集淘汰，下次触达
+# 重新冷启动装载，使后台刷新只覆盖近期活跃分区。值待决策（登记见
+# docs/issue-7728/pending-values.md）。
+_PARTITION_IDLE_SECS = env_positive_float(
+    "GRAPE_IM_DEDUP_PARTITION_IDLE_SECS", 60.0)
+# 分区锁按固定条带分桶，避免每个历史 installation 永久占用一把锁。
+_PARTITION_LOCK_STRIPES = 64
 
 
 class Verdict(str, enum.Enum):
@@ -90,43 +98,71 @@ class SqliteDedupStore:
     def __init__(self) -> None:
         self._memory: dict[str, OrderedDict] = {}
         self._loaded: set[str] = set()
+        self._activity: dict[str, float] = {}
+        self._generation: dict[str, int] = {}
         self._pending: dict[str, OrderedDict] = {}
+        self._inflight: dict[str, OrderedDict] = {}
         self._channels: dict[str, str] = {}
         self._state_lock = threading.RLock()
         self._pending_lock = threading.Lock()
-        self._apply_lock = threading.RLock()
+        self._partition_locks = [
+            threading.RLock() for _ in range(_PARTITION_LOCK_STRIPES)]
         self._thread: Optional[threading.Thread] = None
         self._thread_lock = threading.Lock()
         self._stop = threading.Event()
 
+    def _lock_for(self, installation_id: str) -> threading.RLock:
+        return self._partition_locks[
+            (hash(installation_id) & 0x7FFFFFFFFFFFFFFF)
+            % _PARTITION_LOCK_STRIPES]
+
+    def _touch_locked(self, installation_id: str) -> None:
+        self._activity[installation_id] = time.monotonic()
+
     # ---- memory / cold start ----
 
     def _ensure_loaded(self, installation_id: str, channel: str = "") -> OrderedDict:
-        with self._apply_lock:
+        with self._state_lock:
+            if channel:
+                self._channels[installation_id] = channel
+            self._touch_locked(installation_id)
+            st = self._memory.get(installation_id)
+            if st is not None and installation_id in self._loaded:
+                return st
+            gen = self._generation.get(installation_id, 0)
+        rows = self._load_rows(installation_id)
+        if rows is None:
             with self._state_lock:
-                if channel:
-                    self._channels[installation_id] = channel
-                st = self._memory.get(installation_id)
-                if st is not None and installation_id in self._loaded:
-                    return st
-            rows = self._load_rows(installation_id)
-            if rows is None:
-                with self._state_lock:
-                    return self._memory.setdefault(installation_id, OrderedDict())
-            st = self._merge_snapshot(installation_id, rows)
-            self._ensure_worker()
-            return st
+                self._touch_locked(installation_id)
+                return self._memory.setdefault(installation_id, OrderedDict())
+        merged = self._merge_snapshot(installation_id, rows,
+                                      expected_generation=gen)
+        if merged is None:
+            with self._state_lock:
+                merged = self._memory.get(installation_id)
+                if merged is None:
+                    merged = self._memory.setdefault(
+                        installation_id, OrderedDict())
+        self._ensure_worker()
+        return merged
 
-    def _merge_snapshot(self, installation_id: str, rows) -> OrderedDict:
-        with self._apply_lock:
+    def _merge_snapshot(self, installation_id: str, rows,
+                        *, expected_generation: Optional[int] = None):
+        with self._lock_for(installation_id):
             with self._state_lock:
+                if expected_generation is not None and \
+                        self._generation.get(installation_id, 0) != expected_generation:
+                    return None
                 with self._pending_lock:
-                    pending = list((self._pending.get(installation_id) or {}).items())
-                # DB 是跨进程权威，本地未落库变更叠加其上；已释放的行不因旧快照复活。
+                    pending = list(
+                        (self._pending.get(installation_id) or {}).items())
+                    inflight = list(
+                        (self._inflight.get(installation_id) or {}).items())
+                # DB 是跨进程权威，本地未落库/在途变更叠加其上；已释放的行不因旧快照复活。
                 merged: OrderedDict = OrderedDict()
                 for mid, state, token in reversed(rows):
                     merged[mid] = (state or "marked", token or "")
-                for mid, (state, token, _ch) in pending:
+                for mid, (state, token, _ch) in inflight + pending:
                     if state == "deleted":
                         merged.pop(mid, None)
                         continue
@@ -136,21 +172,59 @@ class SqliteDedupStore:
                     merged.popitem(last=False)
                 self._memory[installation_id] = merged
                 self._loaded.add(installation_id)
+                self._generation[installation_id] = \
+                    self._generation.get(installation_id, 0) + 1
                 return merged
 
     def refresh_loaded(self) -> int:
-        """Reload every loaded partition from DB; called by the background worker."""
-        with self._apply_lock:
+        """Reload active loaded partitions from DB; DB reads stay outside locks."""
+        now = time.monotonic()
+        self._evict_idle(now)
+        with self._state_lock:
+            installed = [inst for inst in self._loaded
+                         if now - self._activity.get(inst, 0.0)
+                         <= _PARTITION_IDLE_SECS]
+        refreshed = 0
+        for installation_id in installed:
             with self._state_lock:
-                installed = list(self._loaded)
-            refreshed = 0
-            for installation_id in installed:
-                rows = self._load_rows(installation_id)
-                if rows is None:
+                if installation_id not in self._loaded:
                     continue
-                self._merge_snapshot(installation_id, rows)
+                gen = self._generation.get(installation_id, 0)
+            rows = self._load_rows(installation_id)
+            if rows is None:
+                continue
+            if self._merge_snapshot(installation_id, rows,
+                                    expected_generation=gen) is not None:
                 refreshed += 1
-            return refreshed
+        return refreshed
+
+    def _evict_idle(self, now: Optional[float] = None) -> int:
+        now = time.monotonic() if now is None else now
+        with self._state_lock:
+            idle = [inst for inst in self._loaded
+                    if now - self._activity.get(inst, 0.0)
+                    > _PARTITION_IDLE_SECS]
+        evicted = 0
+        for installation_id in idle:
+            with self._lock_for(installation_id):
+                with self._state_lock:
+                    if installation_id not in self._loaded:
+                        continue
+                    if now - self._activity.get(installation_id, 0.0) \
+                            <= _PARTITION_IDLE_SECS:
+                        continue
+                    with self._pending_lock:
+                        if (self._pending.get(installation_id)
+                                or self._inflight.get(installation_id)):
+                            continue
+                    self._memory.pop(installation_id, None)
+                    self._loaded.discard(installation_id)
+                    self._activity.pop(installation_id, None)
+                    self._channels.pop(installation_id, None)
+                    self._generation[installation_id] = \
+                        self._generation.get(installation_id, 0) + 1
+                    evicted += 1
+        return evicted
 
     def _load_rows(self, installation_id: str):
         with self._state_lock:
@@ -247,39 +321,55 @@ class SqliteDedupStore:
                     log.warning("im dedup flush loop failed: %r", exc)
 
     def flush(self) -> int:
-        """Persist all queued mutations in one transaction; requeue on failure."""
-        with self._apply_lock:
-            with self._state_lock:
-                with self._pending_lock:
-                    snapshot = {inst: list(q.items())
-                                for inst, q in self._pending.items() if q}
-                    self._pending.clear()
-            if not snapshot:
-                return 0
+        """Persist all queued mutations per partition; requeue on failure."""
+        with self._state_lock:
+            with self._pending_lock:
+                batches = {inst: list(q.items())
+                           for inst, q in self._pending.items() if q}
+                if not batches:
+                    return 0
+                self._pending.clear()
+                for installation_id, items in batches.items():
+                    self._inflight[installation_id] = OrderedDict(
+                        (mid, val) for mid, val in items)
+        applied_total = 0
+        for installation_id, items in batches.items():
             ops: list[tuple] = []
             channel_counts: dict[str, int] = {}
-            for installation_id, items in snapshot.items():
-                for message_id, (state, token, channel) in items:
-                    ops.append((installation_id, message_id, state, token))
-                    with self._state_lock:
-                        fallback_ch = self._channels.get(installation_id)
-                    ch = str(channel or fallback_ch or "shared")
-                    channel_counts[ch] = channel_counts.get(ch, 0) + 1
+            for message_id, (state, token, channel) in items:
+                ops.append((installation_id, message_id, state, token))
+                with self._state_lock:
+                    fallback_ch = self._channels.get(installation_id)
+                ch = str(channel or fallback_ch or "shared")
+                channel_counts[ch] = channel_counts.get(ch, 0) + 1
             from src.kernel.otel import feature_span
             from src.kernel.profiling import feature_profile
-            with feature_span("im.dedup.flush", {"ops": len(ops)}), \
-                    feature_profile({"feature": "im.dedup", "operation": "flush"}):
+            with self._lock_for(installation_id):
                 try:
-                    from src.domains.mgmt import public as _mgmt_public
-                    applied = _mgmt_public.inbound_dedup_apply_batch(ops)
+                    with feature_span("im.dedup.flush", {"ops": len(ops)}), \
+                            feature_profile({"feature": "im.dedup",
+                                             "operation": "flush"}):
+                        from src.domains.mgmt import public as _mgmt_public
+                        applied = _mgmt_public.inbound_dedup_apply_batch(ops)
                 except Exception as exc:  # noqa: BLE001 - 落库失败保留待写下轮重试
                     log.warning("im dedup batch flush failed ops=%d: %r",
                                 len(ops), exc)
-                    self._requeue(snapshot)
-                    return 0
+                    self._requeue({installation_id: items})
+                    self._clear_inflight([installation_id])
+                    continue
+                self._clear_inflight([installation_id])
             for ch in channel_counts:
                 dedup_metrics.roundtrip_inc(ch, "flush")
-            return int(applied)
+            applied_total += int(applied)
+        return applied_total
+
+    def _clear_inflight(self, installations) -> None:
+        with self._state_lock:
+            with self._pending_lock:
+                for installation_id in installations:
+                    self._inflight.pop(installation_id, None)
+                    self._generation[installation_id] = \
+                        self._generation.get(installation_id, 0) + 1
 
     def _requeue(self, snapshot: dict) -> None:
         dropped = 0
@@ -325,20 +415,27 @@ class SqliteDedupStore:
         with self._state_lock:
             if channel:
                 self._channels[installation_id] = channel
+            self._touch_locked(installation_id)
             if installation_id in self._loaded:
                 st = self._memory.get(installation_id)
                 if st is not None:
                     return message_id in st
         st = self._ensure_loaded(installation_id, channel)
         with self._state_lock:
+            self._touch_locked(installation_id)
             st = self._memory.get(installation_id, st)
             return message_id in st
 
     def try_claim(self, installation_id: str, message_id: str, token: str,
                   *, channel: str = "") -> bool:
-        with self._apply_lock:
-            st = self._ensure_loaded(installation_id, channel)
+        self._ensure_loaded(installation_id, channel)
+        with self._lock_for(installation_id):
             with self._state_lock:
+                self._touch_locked(installation_id)
+                st = self._memory.get(installation_id)
+                if st is None:
+                    st = self._memory.setdefault(
+                        installation_id, OrderedDict())
                 if message_id in st:
                     return False
                 ch = channel or self._channels.get(installation_id) or "shared"
@@ -353,6 +450,7 @@ class SqliteDedupStore:
                 return False
             dedup_metrics.roundtrip_inc(ch, "claim")
             with self._state_lock:
+                self._touch_locked(installation_id)
                 if not claimed:
                     if message_id not in st:
                         self._remember(st, message_id, "marked", "")
@@ -362,10 +460,12 @@ class SqliteDedupStore:
 
     def mark(self, installation_id: str, message_id: str, *,
              persisted: bool = False, channel: str = "") -> bool:
-        with self._apply_lock:
-            st = self._ensure_loaded(installation_id, channel)
+        self._ensure_loaded(installation_id, channel)
+        with self._lock_for(installation_id):
             with self._state_lock:
-                if message_id not in st:
+                self._touch_locked(installation_id)
+                st = self._memory.get(installation_id)
+                if st is None or message_id not in st:
                     return False
                 _state, token = st[message_id]
                 self._remember(st, message_id, "marked", token)
@@ -379,10 +479,13 @@ class SqliteDedupStore:
 
     def release(self, installation_id: str, message_id: str,
                 *, channel: str = "") -> None:
-        with self._apply_lock:
-            st = self._ensure_loaded(installation_id, channel)
+        self._ensure_loaded(installation_id, channel)
+        with self._lock_for(installation_id):
             with self._state_lock:
-                st.pop(message_id, None)
+                self._touch_locked(installation_id)
+                st = self._memory.get(installation_id)
+                if st is not None:
+                    st.pop(message_id, None)
                 ch = channel or self._channels.get(installation_id) or "shared"
             self._discard_pending(installation_id, message_id)
             try:
@@ -393,6 +496,9 @@ class SqliteDedupStore:
                 log.warning("im dedup release failed inst=%s: %r",
                             installation_id, exc)
                 self._enqueue(installation_id, message_id, "deleted", "", channel)
+            with self._state_lock:
+                self._generation[installation_id] = \
+                    self._generation.get(installation_id, 0) + 1
 
 class InboundDedup:
 
