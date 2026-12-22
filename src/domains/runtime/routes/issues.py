@@ -309,13 +309,22 @@ def _normalize_issue_number(number) -> str:
         num = norm
     return str(int(num)) if num.isdigit() else num
 
-def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
+# Issue #3944：tk_ 会话作用域 403 的默认 detail。文案不回显行归属/会话绑定仓库，
+# 防 tk_ 借 403 探测 id 归属仓库。各端点可经 detail 参数仅覆盖资源措辞。
+_SESSION_SCOPE_DENIED_DETAIL = {"code": 403, "message": "会话 token 无权访问该仓库事件"}
+
+
+def _enforce_session_repo_scope(user: dict, repo_keys: list[str], *, detail: dict | None = None):
     """tk_ 会话 token 限定其绑定仓库：请求 repo_keys 含该 repo 才放行（防 agent 跨仓库读事件）。
 
     读侧口径必须与 git-repo 写侧一致：任务场景配置了关联仓库时，agent 在关联仓建的
     单要能回来读，所以这里复用 session_repo_scope 的允许集（会话仓 ∪ 场景关联仓），
     同受 GRAPE_SESSION_REPO_SCOPE 开关控制：off/shadow 下允许集为空、行为完全不变，
     仅 enforce 放宽。关联仓解析失败 → 空集 → 仍只认会话仓（fail-closed）。
+
+    Issue #3944：status get 复用本函数作为唯一作用域判定（repo_keys 传行 repo_key 的
+    `repo_key_candidates` 归一候选集）；文案经 detail 参数化，缺省用
+    `_SESSION_SCOPE_DENIED_DETAIL`（不回显任何仓库标识）。
     """
     if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
@@ -331,9 +340,8 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
                 _allowed = []
             if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
                 return
-            raise HTTPException(
-                status_code=403,
-                detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
+            raise HTTPException(status_code=403,
+                                detail=detail or _SESSION_SCOPE_DENIED_DETAIL)
 
 def _pr_card_review_map(rows: list) -> dict:
     """Issue #5246：PR 订阅伪卡片 → 审核点态（载体行 `issue_number=pr_*`）。
@@ -1528,7 +1536,23 @@ def get_issue_status(issue_id: str,
             )
         row = c.fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+        # Issue #3944：404 细分（reason/issue_id/suggestion 可编程判定），状态码与
+        # 原 `code`/`message` 文案保持向后兼容（message 仍为「需求不存在」）。
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "reason": "issue_id_not_found",
+            "issue_id": issue_id,
+            "message": "需求不存在",
+            "suggestion": "该 id 可能来自其它数据域/部署（跨域 id 互不可见）；"
+                          "请用 issues detail --owner/--repo/--number 重新解析当前域的 id，"
+                          "不要用跨域 id 轮询"})
+    # Issue #3944：tk_ 会话 token 仓库作用域校验——与 detail 同口径，行 repo_key 经
+    # `to_repo_key` + `repo_key_candidates` 归一为跨平台候选集（裸键/带前缀差异下
+    # detail 放行、status get 不再误 403）；文案不回显仓库标识。
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    _scope_keys = repo_key_candidates(to_repo_key(row[2] or ""))
+    _enforce_session_repo_scope(user, _scope_keys, detail={
+        "code": 403, "reason": "session_scope_denied",
+        "message": "会话 token 无权访问该需求（issue 不属于会话绑定的仓库）"})
     # Issue #4024：审核点态读回与置位/详情聚合同源（单一事实源 = 本行 status + stage）
     from src.api.pipeline_status import derive_review_status
     _status = (row[1] or "")
@@ -1542,10 +1566,13 @@ def get_issue_status(issue_id: str,
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
     _in_place = ((row[1] or "") or "").strip() == "pending_review"
+    from src.kernel.data_scope import data_scope
     _out = {
         "id": row[0], "status": issue_status_text(row[1]), "repo_key": row[2],
         "issue_number": _native_issue_number(row[3]),
         "title": row[4], "completed_reason": row[5] or "", "completed_at": row[6],
+        # Issue #3944：作用域标注（跨域 id 不可互验时调用方可显式判定）
+        "data_scope": data_scope(),
         "review_point": {
             "status": "pending_review" if _in_place else "",
             "references": ((row[7] or "") if _in_place else ""),
@@ -4446,6 +4473,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # D105 字符串 ident（gitee IK*）：路径参数改 str——纯数字归一去前导零语义不变，
     # 非数字（IK*/#IK*）原样透传给 ledger 查找（number: int 会 422 拒掉 gitee ident）。
     num = _normalize_issue_number(number)
+    from src.kernel.data_scope import data_scope
     # 20261127 性能修复：详情只服务**一个** issue，四个聚合 map 必须按编号收窄。
     # 原实现 `_issue_stage_map(repo_keys)` / `_group_events_by_issue(repo_keys)` /
     # `_issue_title_map(repo_keys)`（后者内部又全量扫一遍 events）把整仓数据读进内存：
@@ -4528,6 +4556,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
             # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
+            # Issue #3944：VCS 纯透传分支（source=vcs，无内部卡片）同样标注作用域
+            "data_scope": data_scope(),
         }
         _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
         # QA round-16 Optional-1：VCS 兜底出口在聚合读失败持续时带 events_read_error
@@ -4634,7 +4664,21 @@ def get_issue_detail(owner: str, repo: str, number: str,
     except Exception as _obs_e:
         log.warning(f"issue detail observability attach failed: {_obs_e}")
     _out = {**base, "state": _state, "labels": _labels,
-            "events": events, "pipeline": pipeline}
+            "events": events, "pipeline": pipeline,
+            # Issue #3944：detail 出参标注数据域/部署作用域（跨域 id 靠本字段判定）
+            "data_scope": data_scope()}
+    # Issue #3944 复审：duplicate_card_count/ids 的生产暴露出口——重复行存在时附带
+    # 诊断字段（唯一行生产常态不输出，零噪声）；经 resolve_issue_card_ids 单源读点。
+    # 语义：duplicate_card_count = 除权威（最小 id）行之外的重复行数；
+    #       duplicate_card_ids = 重复行 id（不含权威行），len == count。
+    if base.get("issue_id") is not None:
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        for _rk in repo_keys:
+            _dup = resolve_issue_card_ids(_rk, num)
+            if _dup["issue_id"] == base["issue_id"] and _dup["duplicate_card_count"] > 0:
+                _out["duplicate_card_count"] = _dup["duplicate_card_count"]
+                _out["duplicate_card_ids"] = _dup["duplicate_card_ids"]
+                break
     # Issue #5378：顶层读数域/时点（live 域 + pipeline 参与域/mismatch 同步透出）。
     _attach_detail_readout(_out, pipeline, events[-1] if events else None)
     if _group_read_failed(group_map):

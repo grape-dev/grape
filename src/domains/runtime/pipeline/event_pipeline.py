@@ -1994,19 +1994,21 @@ def _is_pr_payload(payload: dict) -> bool:
 
 
 def resolve_issue_card_id(repo_key: str, issue_number) -> str:
-    """需求卡片 id（issue 表主键）：awaiting-input 等 --issue_id 用（≠ Issue number）。查无返回空串。"""
+    """需求卡片 id（issue 表主键）：awaiting-input 等 --issue_id 用（≠ Issue number）。查无返回空串。
+
+    Issue #3944：统一复用 `resolve_issue_card_ids`（ORDER BY id 最小 id 权威口径），
+    不再保留无 ORDER BY 的 `LIMIT 1` 读点（重复行时口径与 detail/tasks 漂移）。
+    """
     try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
         _n = str(issue_number or "").lstrip("#")
         # D102-G: 纯数字门槛删除（S75 先例——字符串 ident 平台被整族拒掉，
         # GRAPE_ISSUE_ID 恒空）；issue 表原生形态由 _native_issue_number 归一
         if not _n:
             return ""
-        with _dl:
-            _r = _rt_db.cursor().execute(
-                "SELECT id FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-                (repo_key, _native_issue_number(_n))).fetchone()
-        return str(_r[0]) if _r else ""
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        _info = resolve_issue_card_ids(repo_key, _native_issue_number(_n))
+        _cid = _info.get("issue_id")
+        return str(_cid) if _cid is not None else ""
     except Exception:
         return ""
 
