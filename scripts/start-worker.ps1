@@ -90,7 +90,9 @@ try {
     try {
         if (-not (Test-Path $BootLogDir)) { New-Item -ItemType Directory -Force -Path $BootLogDir | Out-Null }
         Add-Content -Path (Join-Path $BootLogDir "worker-boot-events.log") -Value $lockMsg -Encoding UTF8
-    } catch {}
+    } catch {
+        Write-Host "Warning: failed to append guard event to worker-boot-events.log: $($_.Exception.Message)"
+    }
     exit 0
 }
 try {
