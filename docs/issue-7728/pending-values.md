@@ -9,6 +9,7 @@
 | `OWNED_CACHE_TTL_SECONDS` | 5.0s | `GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS` | 租约变更频率 + 错认领影响 |
 | `EXPIRE_EVERY_ROUNDS` | 10 轮 | `GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS` | 过期行等待时间分布 |
 | `_PARTITION_IDLE_SECS` | 60.0s | `GRAPE_IM_DEDUP_PARTITION_IDLE_SECS` | 分区活跃间隔分布 + 淘汰后冷启动重装成本 |
+| `_PARTITION_LOCK_STRIPES` | 64 | `GRAPE_IM_DEDUP_PARTITION_LOCK_STRIPES` | 活跃 installation 并发分布 + 哈希条带碰撞等待 |
 
 ## outbox 空闲上界说明（`MAX_IDLE_POLL_INTERVAL`）
 
@@ -27,6 +28,10 @@
 ≤ `_PARTITION_IDLE_SECS`，默认 60s）的已装载分区：每个活跃分区每次刷新 1 次
 `inbound_dedup_load`，即 ≤ 1/`SEEN_FLUSH_INTERVAL_SECS`（默认 ≤ ~0.33 次/s/活跃分区）；
 超过该时长未触达的分区停止刷新，并在无待写/在途变更时从内存与 `_loaded` 淘汰，下次触达
-冷启动重装 1 次。DB 刷新读取在锁外执行，仅当前分区的合并/换入持分区锁，不阻塞其他
-分区的 claim/mark/release；刷新查询率由窗口内活跃分区数决定，不随进程历史装载总数增长，
-常驻内存分区数同样以该窗口为界。默认 60s 待按分区活跃间隔分布与重装成本实测后固化。
+冷启动重装 1 次（空闲淘汰后该分区首条消息需先冷启动 load 再 claim，计 2 次往返，
+属正常路径每消息 ≤1 次口径的冷启动例外）。DB 刷新读取在锁外执行，仅当前分区的
+合并/换入持分区锁，除不同 installation 哈希到同一条带时的碰撞等待外不阻塞其他
+分区的 claim/mark/release；分区锁按 `_PARTITION_LOCK_STRIPES`（默认 64，待决策）
+条带分桶，碰撞概率由活跃 installation 并发分布决定。刷新查询率由窗口内活跃分区数
+决定，不随进程历史装载总数增长，常驻内存分区数同样以该窗口为界。默认 60s 待按
+分区活跃间隔分布与重装成本实测后固化。

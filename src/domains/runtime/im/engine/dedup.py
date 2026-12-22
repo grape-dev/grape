@@ -12,7 +12,7 @@ from ..adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS, SEEN_MAX
 from ..channel.message import InboundMessage
 from src.kernel import im_dedup_metrics as dedup_metrics
 from src.kernel import im_seen_metrics as seen_metrics
-from src.kernel.env_values import env_positive_float
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 log = logging.getLogger(__name__)
 
@@ -26,8 +26,11 @@ _LOAD_REFRESH_SECS = SEEN_FLUSH_INTERVAL_SECS
 # docs/issue-7728/pending-values.md）。
 _PARTITION_IDLE_SECS = env_positive_float(
     "GRAPE_IM_DEDUP_PARTITION_IDLE_SECS", 60.0)
-# 分区锁按固定条带分桶，避免每个历史 installation 永久占用一把锁。
-_PARTITION_LOCK_STRIPES = 64
+# 分区锁按固定条带分桶，避免每个历史 installation 永久占用一把锁。值待决策：
+# 活跃 installation 并发分布与哈希条带碰撞等待尚未实测，登记见
+# docs/issue-7728/pending-values.md。
+_PARTITION_LOCK_STRIPES = env_positive_int(
+    "GRAPE_IM_DEDUP_PARTITION_LOCK_STRIPES", 64)
 
 
 class Verdict(str, enum.Enum):
@@ -119,32 +122,46 @@ class SqliteDedupStore:
     def _touch_locked(self, installation_id: str) -> None:
         self._activity[installation_id] = time.monotonic()
 
+    def _bump_generation_locked(self, installation_id: str) -> None:
+        self._generation[installation_id] = \
+            self._generation.get(installation_id, 0) + 1
+
     # ---- memory / cold start ----
 
     def _ensure_loaded(self, installation_id: str, channel: str = "") -> OrderedDict:
-        with self._state_lock:
-            if channel:
-                self._channels[installation_id] = channel
-            self._touch_locked(installation_id)
-            st = self._memory.get(installation_id)
-            if st is not None and installation_id in self._loaded:
-                return st
-            gen = self._generation.get(installation_id, 0)
-        rows = self._load_rows(installation_id)
-        if rows is None:
+        # 代次变化说明装载窗口内发生了并发写入/淘汰：有内存直接用（本地变更更新），
+        # 无内存则重读一次 DB，避免把空 setdefault 当成已装载快照。
+        for _attempt in range(2):
             with self._state_lock:
+                if channel:
+                    self._channels[installation_id] = channel
                 self._touch_locked(installation_id)
-                return self._memory.setdefault(installation_id, OrderedDict())
-        merged = self._merge_snapshot(installation_id, rows,
-                                      expected_generation=gen)
-        if merged is None:
-            with self._state_lock:
-                merged = self._memory.get(installation_id)
-                if merged is None:
-                    merged = self._memory.setdefault(
+                st = self._memory.get(installation_id)
+                if st is not None and installation_id in self._loaded:
+                    return st
+                gen = self._generation.get(installation_id, 0)
+            rows = self._load_rows(installation_id)
+            if rows is None:
+                with self._state_lock:
+                    self._touch_locked(installation_id)
+                    return self._memory.setdefault(
                         installation_id, OrderedDict())
-        self._ensure_worker()
-        return merged
+            merged = self._merge_snapshot(installation_id, rows,
+                                          expected_generation=gen)
+            if merged is not None:
+                self._ensure_worker()
+                return merged
+            with self._state_lock:
+                existing = self._memory.get(installation_id)
+                if existing is not None:
+                    self._ensure_worker()
+                    return existing
+        with self._state_lock:
+            self._touch_locked(installation_id)
+            existing = self._memory.get(installation_id)
+            if existing is not None:
+                return existing
+            return self._memory.setdefault(installation_id, OrderedDict())
 
     def _merge_snapshot(self, installation_id: str, rows,
                         *, expected_generation: Optional[int] = None):
@@ -172,8 +189,7 @@ class SqliteDedupStore:
                     merged.popitem(last=False)
                 self._memory[installation_id] = merged
                 self._loaded.add(installation_id)
-                self._generation[installation_id] = \
-                    self._generation.get(installation_id, 0) + 1
+                self._bump_generation_locked(installation_id)
                 return merged
 
     def refresh_loaded(self) -> int:
@@ -221,8 +237,7 @@ class SqliteDedupStore:
                     self._loaded.discard(installation_id)
                     self._activity.pop(installation_id, None)
                     self._channels.pop(installation_id, None)
-                    self._generation[installation_id] = \
-                        self._generation.get(installation_id, 0) + 1
+                    self._generation.pop(installation_id, None)
                     evicted += 1
         return evicted
 
@@ -368,8 +383,7 @@ class SqliteDedupStore:
             with self._pending_lock:
                 for installation_id in installations:
                     self._inflight.pop(installation_id, None)
-                    self._generation[installation_id] = \
-                        self._generation.get(installation_id, 0) + 1
+                    self._bump_generation_locked(installation_id)
 
     def _requeue(self, snapshot: dict) -> None:
         dropped = 0
@@ -454,8 +468,10 @@ class SqliteDedupStore:
                 if not claimed:
                     if message_id not in st:
                         self._remember(st, message_id, "marked", "")
+                        self._bump_generation_locked(installation_id)
                     return False
                 self._remember(st, message_id, "claimed", token)
+                self._bump_generation_locked(installation_id)
             return True
 
     def mark(self, installation_id: str, message_id: str, *,
@@ -497,8 +513,7 @@ class SqliteDedupStore:
                             installation_id, exc)
                 self._enqueue(installation_id, message_id, "deleted", "", channel)
             with self._state_lock:
-                self._generation[installation_id] = \
-                    self._generation.get(installation_id, 0) + 1
+                self._bump_generation_locked(installation_id)
 
 class InboundDedup:
 

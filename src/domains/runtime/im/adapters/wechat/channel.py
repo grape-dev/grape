@@ -230,8 +230,8 @@ class WechatChannel(Channel):
             self._loop = None
             try:
                 self._seen_cleanup()
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning("[wechat] seen cleanup failed: %s", e)
             await self._notify_stop()
 
     async def _fetch(self) -> dict:

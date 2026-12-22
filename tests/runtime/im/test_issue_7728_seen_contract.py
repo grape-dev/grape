@@ -291,6 +291,48 @@ def test_refresh_db_read_does_not_hold_lock_across_partitions(monkeypatch):
         _cleanup_dedup(inst_b, warm_b, mid_b)
 
 
+def test_refresh_stale_snapshot_does_not_override_concurrent_claim(monkeypatch):
+    import threading
+    from src.domains.mgmt import public as mgmt_public
+    import src.domains.runtime.im.engine.dedup as dedup_mod
+
+    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 3600.0)
+    inst, warm, mid = _uid("stale"), _uid("warm-stale"), _uid("m-stale")
+    real_load = mgmt_public.inbound_dedup_load
+    entered = threading.Event()
+    release = threading.Event()
+    blocking = {"on": False}
+
+    def _load(installation_id, *args, **kwargs):
+        rows = real_load(installation_id, *args, **kwargs)
+        if blocking["on"] and installation_id == inst:
+            entered.set()
+            release.wait(2.0)
+        return rows
+
+    monkeypatch.setattr(mgmt_public, "inbound_dedup_load", _load)
+    store = SqliteDedupStore()
+    try:
+        assert store.seen(inst, warm, channel="slack") is False
+        blocking["on"] = True
+        worker = threading.Thread(target=store.refresh_loaded)
+        worker.start()
+        assert entered.wait(1.0)
+        # 刷新已读到 claim 前的旧快照；同分区并发 claim 在返回快照前落库并写内存。
+        assert store.try_claim(inst, mid, "tok-stale", channel="slack") is True
+        assert store.seen(inst, mid, channel="slack") is True
+        release.set()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert store.seen(inst, mid, channel="slack") is True
+        assert store.mark(inst, mid, persisted=True, channel="slack") is True
+        assert store.try_claim(inst, mid, "tok-stale-2", channel="slack") is False
+    finally:
+        release.set()
+        store.close()
+        _cleanup_dedup(inst, warm, mid)
+
+
 def test_idle_partition_stops_refresh_and_is_evicted(monkeypatch):
     from src.domains.mgmt import public as mgmt_public
     import src.domains.runtime.im.engine.dedup as dedup_mod
@@ -672,15 +714,20 @@ def test_bad_im_env_values_fall_back_to_defaults():
         "GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL": "nan",
         "GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS": "inf",
         "GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS": "0",
+        "GRAPE_IM_DEDUP_PARTITION_IDLE_SECS": "abc",
+        "GRAPE_IM_DEDUP_PARTITION_LOCK_STRIPES": "0",
     })
     probe = (
         "from src.domains.runtime.im.adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS as s\n"
         "from src.domains.runtime.im import outbox as o\n"
+        "from src.domains.runtime.im.engine import dedup as d\n"
         "assert s == 3.0, s\n"
         "assert o.POLL_INTERVAL == 1.0, o.POLL_INTERVAL\n"
         "assert o.MAX_IDLE_POLL_INTERVAL == 5.0, o.MAX_IDLE_POLL_INTERVAL\n"
         "assert o.OWNED_CACHE_TTL_SECONDS == 5.0, o.OWNED_CACHE_TTL_SECONDS\n"
         "assert o.EXPIRE_EVERY_ROUNDS == 10, o.EXPIRE_EVERY_ROUNDS\n"
+        "assert d._PARTITION_IDLE_SECS == 60.0, d._PARTITION_IDLE_SECS\n"
+        "assert d._PARTITION_LOCK_STRIPES == 64, d._PARTITION_LOCK_STRIPES\n"
         "print('OK')\n"
     )
     r = subprocess.run([sys.executable, "-c", probe], capture_output=True,
