@@ -161,7 +161,10 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 否则存量 worktree 的旧钩子永远不会带上这套语义。
 # 2028-13（Issue #7112 QA F1/F2）：降级改为「失败侧证据优先」——捕获本地钩子输出、
 # 仅 126/127 或命中缺失项才降级，先落库再打印；模板新增输出暂存与证据参数，再次递增。
-HOOK_TEMPLATE_VERSION = "2028-13"
+# 2028-14（Issue #7740）：stdin/输出暂存改为逐档探测可写临时目录（平台注入 →
+# TMPDIR/TEMP/TMP → 工作树），路径兼容 Windows 盘符/反斜杠与 MSYS；全部候选不可写
+# 时输出结构化错误并阻断，不再静默 fail-open。模板语义变化，必须递增版本号。
+HOOK_TEMPLATE_VERSION = "2028-14"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 # Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
@@ -2159,23 +2162,94 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             # 内联解释器代码只写一份：主路径与门禁子模式共用同一来源，避免钩子里出现
             # 三份漂移的副本。
             f"GUARD_CODE={shlex.quote(code)}",
-            'STDIN_TMP="$(mktemp "${TMPDIR:-/tmp}/grape-pre-push.XXXXXX" 2>/dev/null)" || STDIN_TMP=""',
-            'if [ -z "$STDIN_TMP" ]; then STDIN_TMP="${TMPDIR:-/tmp}/grape-pre-push.$$"; fi',
-            # Issue #7112：本地钩子输出留一份到临时文件，作为降级判定的一手证据
-            # （退出码 126/127 或输出命中缺失项才允许降级）。建不了临时文件就退回直连执行。
-            'OUT_TMP="$(mktemp "${TMPDIR:-/tmp}/grape-pre-push-out.XXXXXX" 2>/dev/null)" || OUT_TMP=""',
-            "trap 'rm -f \"$STDIN_TMP\" \"$OUT_TMP\"' EXIT INT TERM HUP",
-            # Issue #2933：stdin 暂存失败（TMPDIR 只读/不可写）属环境问题，不得 exit 1
-            # 拒推；告警单行且含 --no-verify 指引，之后 fail-open 退出。
+            # Issue #7740：临时目录解析先于 stdin 暂存。逐档 mkdir -p 初始化并用唯一
+            # 文件实际写入探测可写性；Windows 反斜杠路径归一化为 MSYS 可用分隔符，
+            # 避免 Git Bash 下 C:\... 与 /tmp 不可写导致守卫静默 fail-open。
+            'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
+            'STDIN_TMP=""',
+            'OUT_TMP=""',
+            'W_TMP_DIR=""',
+            'TMP_FILE=""',
+            'TMP_ATTEMPTED=""',
+            '_grape_make_tmp() {',
+            '    _d="$1"',
+            '    _tag="$2"',
+            '    TMP_FILE=""',
+            '    [ -n "$_d" ] || return 1',
+            '    case "$_d" in */) _pfx="$_d" ;; *) _pfx="$_d/" ;; esac',
+            '    if command -v mktemp >/dev/null 2>&1; then',
+            '        TMP_FILE="$(mktemp "${_pfx}grape-pre-push-${_tag}.XXXXXX" 2>/dev/null)" || TMP_FILE=""',
+            '    fi',
+            '    if [ -n "$TMP_FILE" ]; then',
+            '        if printf "" >> "$TMP_FILE" 2>/dev/null; then return 0; fi',
+            '        rm -f "$TMP_FILE" 2>/dev/null || true',
+            '        TMP_FILE=""',
+            '    fi',
+            '    _i=0',
+            '    while [ "$_i" -lt 8 ]; do',
+            '        _p="${_pfx}grape-pre-push-${_tag}.$$.$_i"',
+            '        if ( set -C; : > "$_p" ) 2>/dev/null; then',
+            '            if printf "" >> "$_p" 2>/dev/null; then TMP_FILE="$_p"; return 0; fi',
+            '            rm -f "$_p" 2>/dev/null || true',
+            '        fi',
+            '        _i=$((_i + 1))',
+            '    done',
+            '    return 1',
+            '}',
+            '_grape_try_tmpdir() {',
+            '    _raw="$1"',
+            '    [ -n "$_raw" ] || return 1',
+            "    _cand=\"$(printf '%s' \"$_raw\" | tr '\\\\' '/')\"",
+            '    while [ "${_cand%/}" != "$_cand" ] && [ "$_cand" != "/" ]; do _cand="${_cand%/}"; done',
+            '    [ -n "$_cand" ] || return 1',
+            '    case ";$TMP_ATTEMPTED;" in *";$_cand;"*) return 1 ;; esac',
+            '    TMP_ATTEMPTED="${TMP_ATTEMPTED}${TMP_ATTEMPTED:+;}${_cand}"',
+            '    mkdir -p "$_cand" 2>/dev/null || return 1',
+            '    _grape_make_tmp "$_cand" "in" || return 1',
+            '    W_TMP_DIR="$_cand"',
+            '    return 0',
+            '}',
+            '_grape_select_tmpdir() {',
+            '    _grape_try_tmpdir "$TASK_TMPDIR" && return 0',
+            '    _grape_try_tmpdir "$SESSION_DIR" && return 0',
+            '    _grape_try_tmpdir "$TMPDIR" && return 0',
+            '    _grape_try_tmpdir "$TEMP" && return 0',
+            '    _grape_try_tmpdir "$TMP" && return 0',
+            '    if [ -n "$ROOT" ]; then',
+            '        _grape_try_tmpdir "$ROOT/.tmp" && return 0',
+            '        _grape_try_tmpdir "$ROOT/.git" && return 0',
+            '    fi',
+            '    return 1',
+            '}',
+            '_grape_cleanup() {',
+            '    [ -z "$STDIN_TMP" ] || rm -f "$STDIN_TMP" 2>/dev/null || true',
+            '    [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP" 2>/dev/null || true',
+            '}',
+            # Issue #7740：全部候选目录不可写/无法初始化时必须明确阻断并输出结构化
+            # 诊断（尝试过的目录、原因、--no-verify 逃生指引），不再静默 fail-open。
+            'if ! _grape_select_tmpdir; then',
+            ('    echo "[branch-guard] ERROR guard=blocked '
+             'reason=pre_push_tmpdir_unwritable reason_detail=all_candidates_unwritable '
+             'attempted_dirs=\"${TMP_ATTEMPTED:-none}\" '
+             'hint=\"无法创建可写临时目录暂存 pre-push stdin，租约/漂移校验无法执行；'
+             '请检查 TMPDIR/TEMP/TMP 与工作树写权限，或使用 --no-verify 显式跳过本钩子\"" >&2'),
+            '    exit 1',
+            'fi',
+            'STDIN_TMP="$TMP_FILE"',
+            'if _grape_make_tmp "$W_TMP_DIR" "out"; then OUT_TMP="$TMP_FILE"; fi',
+            'trap _grape_cleanup EXIT INT TERM HUP',
+            # Issue #7740：目录已通过实写探测，cat 失败仍按阻断处理（无法重放已消费的
+            # stdin，不能假装校验通过）。
             'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
-            ('    echo "[branch-guard] WARNING 无法暂存 pre-push stdin（临时目录不可写）；'
-             '守卫已放行本次 push（fail-open）。如需跳过本钩子可加 --no-verify" >&2'),
-            '    rm -f "$STDIN_TMP" 2>/dev/null || true',
-            "    exit 0",
-            "fi",
+            ('    echo "[branch-guard] ERROR guard=blocked '
+             'reason=pre_push_stdin_stage_failed '
+             'tmp_dir=\"$W_TMP_DIR\" '
+             'hint=\"无法暂存 pre-push stdin，租约/漂移校验无法执行；'
+             '请检查临时目录空间与权限，或使用 --no-verify 显式跳过本钩子\"" >&2'),
+            '    exit 1',
+            'fi',
             # Issue #3579：模块来源运行时按「部署态稳定根 → 当前 worktree 顶层」
             # 解析，不引用安装时 in-flight issue worktree 的绝对路径。
-            'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
             # Issue #3579 QA 复审 Optional：解释器与 worker 实际解释器同源
             # （scripts/start-worker.sh 的 GRAPE_PYTHON / .venv 前置）——
             # GRAPE_PYTHON → 激活 venv → push worktree .venv → PATH python3；
