@@ -17,7 +17,7 @@ Windows Server；默认脚本执行器为系统自带 Windows PowerShell 5.1）�
   为 `GrapeWorker-<安装目录哈希前 8 字节>`，不同安装目录互不覆盖。
 - 启动脚本按安装目录做运行时单实例守卫：在 `<安装目录>\data\logs\worker-instance.lock`
   上持有独占句柄，跨 Windows 会话也能拦住自启与人工登录/手工启动并存的第二个实例；
-  重复启动直接退出，并把原因追加到 `<安装目录>\data\logs\worker-boot.log`。
+  重复启动直接退出，并把原因追加到 `<安装目录>\data\logs\worker-boot-events.log`。
 - 旧仅登录触发器 `GrapeWorker` 任务按动作脚本路径识别：同一 `start-worker.ps1` 的任务
   会被原位更新（默认目录）或在新任务注册后清理（自定义目录），不遗留双任务。
 
@@ -45,12 +45,13 @@ S4U 任务没有交互式桌面会话，也没有保存的账户密码，因此�
 | 位置 | 内容 |
 |------|------|
 | `<安装目录>\data\logs\devops-bot.log` | Worker 运行日志（注册成功显示 `RuntimeAgent registered`） |
-| `<安装目录>\data\logs\worker-boot.log` | 启动器日志、崩溃重启记录、停滞看门狗、重复实例退出原因 |
+| `<安装目录>\data\logs\worker-boot.log` | 启动器日志、崩溃重启记录、停滞看门狗 |
+| `<安装目录>\data\logs\worker-boot-events.log` | 重复实例退出原因（单实例守卫事件；daemon 存活期间不撞 boot log 独占句柄） |
 | 计划任务上次结果 | `Get-ScheduledTaskInfo -TaskName <任务名> -TaskPath "\"` |
 
 启动器退出码/行为：
 
-- `0`：正常退出（含重复实例被单实例守卫拒绝启动）；重复启动原因写入 `worker-boot.log`。
+- `0`：正常退出（含重复实例被单实例守卫拒绝启动）；重复启动原因写入 `worker-boot-events.log`。
 - `1`：Worker 在重启窗口内连续崩溃达到上限（默认 10 次/3600 秒），daemon 停止。
 - `42`：凭据被服务端吊销，重启无意义，需要用新凭据重新安装。
 
@@ -58,8 +59,9 @@ S4U 任务没有交互式桌面会话，也没有保存的账户密码，因此�
 
 - 计划任务注册失败：看安装输出 `Cannot register ...` 原因（多为非管理员），按第 5 节补注册。
 - 重启后仍离线：`Get-ScheduledTaskInfo` 看上次结果；查 `worker-boot.log` 是否有
-  `Duplicate start ignored`、路径/权限错误或启动器退出码；确认任务动作脚本指向当前安装目录。
-- 登录后出现两个 Worker：确认入口都使用同一安装目录；`worker-boot.log` 应记录重复启动被拒绝；
+  路径/权限错误或启动器退出码，查 `worker-boot-events.log` 是否有 `Duplicate start ignored`；
+  确认任务动作脚本指向当前安装目录。
+- 登录后出现两个 Worker：确认入口都使用同一安装目录；`worker-boot-events.log` 应记录重复启动被拒绝；
   同时停用其他登录启动项/旧任务，只保留一个自启来源。
 
 ## 5. 已安装节点修复步骤（默认/自定义目录）
@@ -84,7 +86,7 @@ Get-ScheduledTask -TaskPath "\" | Where-Object TaskName -like 'GrapeWorker*' |
 Get-ScheduledTaskInfo -TaskName '<任务名>' -TaskPath "\"
 
 # 3) 重启机器且不登录，在主控 Workers 页确认节点恢复在线；
-#    登录后再触发/观察一次启动，确认 worker-boot.log 记录重复实例被拒绝且只有一个 Worker 进程。
+#    登录后再触发/观察一次启动，确认 worker-boot-events.log 记录重复实例被拒绝且只有一个 Worker 进程。
 ```
 
 卸载：

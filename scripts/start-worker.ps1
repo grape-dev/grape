@@ -70,7 +70,9 @@ if (Test-Path $envFile) {
 
 # ===== 单实例守卫：按安装目录隔离 =====
 # 开机计划任务（S4U 会话）与人工登录可能在不同 Windows 会话，必须共用安装目录内的锁文件；
-# 独占句柄随进程退出由内核自动释放，重复启动直接退出并在 worker-boot.log 记录原因。
+# 独占句柄随进程退出由内核自动释放，重复启动直接退出并在 worker-boot-events.log 记录原因。
+# 守卫事件不能写入 worker-boot.log：daemon 模式下子进程经 cmd /c >> 独占持有该文件句柄，
+# 守卫恰发生在 daemon 存活期间，追加会撞共享冲突并被静默吞掉，故用同目录独立事件文件。
 $BootLogDir = Join-Path $WorkerDir "data\logs"
 if (-not (Test-Path $BootLogDir)) { New-Item -ItemType Directory -Force -Path $BootLogDir | Out-Null }
 $InstanceLockPath = Join-Path $BootLogDir "worker-instance.lock"
@@ -85,7 +87,10 @@ try {
     $lockTs = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $lockMsg = "[$lockTs] Duplicate start ignored: another worker instance holds $InstanceLockPath (worker dir: $WorkerDir); pid=$PID exiting."
     Write-Host $lockMsg
-    try { Add-Content -Path (Join-Path $BootLogDir "worker-boot.log") -Value $lockMsg -Encoding UTF8 } catch {}
+    try {
+        if (-not (Test-Path $BootLogDir)) { New-Item -ItemType Directory -Force -Path $BootLogDir | Out-Null }
+        Add-Content -Path (Join-Path $BootLogDir "worker-boot-events.log") -Value $lockMsg -Encoding UTF8
+    } catch {}
     exit 0
 }
 try {

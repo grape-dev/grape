@@ -269,8 +269,8 @@ def test_start_worker_single_instance_guard(tmp_path):
         assert marker.exists(), "first worker did not start"
         second = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=20)
         assert second.returncode == 0, second.stderr
-        boot_log = root / "data" / "logs" / "worker-boot.log"
-        assert "Duplicate start ignored" in boot_log.read_text(encoding="utf-8", errors="replace")
+        events_log = root / "data" / "logs" / "worker-boot-events.log"
+        assert "Duplicate start ignored" in events_log.read_text(encoding="utf-8", errors="replace")
     finally:
         subprocess.run(["taskkill", "/PID", str(first.pid), "/T", "/F"],
                        capture_output=True, text=True)
