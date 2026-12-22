@@ -68,6 +68,33 @@ if (Test-Path $envFile) {
     }
 }
 
+# ===== 单实例守卫：按安装目录隔离 =====
+# 开机计划任务（S4U 会话）与人工登录可能在不同 Windows 会话，必须共用安装目录内的锁文件；
+# 独占句柄随进程退出由内核自动释放，重复启动直接退出并在 worker-boot.log 记录原因。
+$BootLogDir = Join-Path $WorkerDir "data\logs"
+if (-not (Test-Path $BootLogDir)) { New-Item -ItemType Directory -Force -Path $BootLogDir | Out-Null }
+$InstanceLockPath = Join-Path $BootLogDir "worker-instance.lock"
+$script:WorkerInstanceLock = $null
+try {
+    $script:WorkerInstanceLock = [System.IO.File]::Open(
+        $InstanceLockPath,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None)
+} catch {
+    $lockTs = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $lockMsg = "[$lockTs] Duplicate start ignored: another worker instance holds $InstanceLockPath (worker dir: $WorkerDir); pid=$PID exiting."
+    Write-Host $lockMsg
+    try { Add-Content -Path (Join-Path $BootLogDir "worker-boot.log") -Value $lockMsg -Encoding UTF8 } catch {}
+    exit 0
+}
+try {
+    $script:WorkerInstanceLock.SetLength(0)
+    $lockBytes = [System.Text.Encoding]::UTF8.GetBytes("pid=$PID started=$([DateTime]::UtcNow.ToString('o'))`r`n")
+    $script:WorkerInstanceLock.Write($lockBytes, 0, $lockBytes.Length)
+    $script:WorkerInstanceLock.Flush()
+} catch {}
+
 # ===== daemon 模式（默认）=====
 if (-not $NoDaemon) {
     # 子进程 stdout/stderr 落盘：Python logging 只覆盖 main() 之后的阶段；__main__ 早退
