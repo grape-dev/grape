@@ -55,7 +55,6 @@ LEGACY_SHIM_PREFIXES = (
     "src.token_resolver", "src.prompt_builder", "src.worker_package", "src.localfs",
     "src.outbound_ledger", "src.scene_custom_env", "src.featured_order",
     "src.help_docs_sync", "src.help_page_gen", "src.service_diagnostics",
-    "src.domains.runtime.pipeline.event_pipeline", "src.kernel.auth_sdk.jwt_utils", "src.kernel.auth_sdk.auth_token",
 )
 
 # R7：已删除的 legacy 顶层路径（#699/#2010 清理后目录不存在）。
@@ -163,6 +162,12 @@ WHITELIST: dict[str, dict[str, str]] = {
     },
     "src/kernel/prompt_builder.py": {
         "R2": "deferred reads from api session/event/issue stores; Phase 5 contracts",
+        "R1": {"targets": {
+            "src.domains.mgmt.pipeline_config",
+            "src.domains.runtime.issues_center",
+            "src.domains.runtime.event_store",
+            "src.domains.mgmt.knowledge",
+        }},
     },
     "src/kernel/worker_package.py": {
         "R2": "MANIFEST references src/api paths (packaging); Phase 5",
