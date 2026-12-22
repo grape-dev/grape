@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 495,
-  "min_endpoint_count": 445,
+  "endpoint_count": 498,
+  "min_endpoint_count": 448,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "合并 origin/dev 后重定基：含新增端点与权限灰度整改",
-  "source_commit": "f9965885f6"
+  "change_reason": "sync origin/dev into dev-ch: add issue context endpoints and unify contract baselines",
+  "source_commit": "2d0fffa61a"
 }

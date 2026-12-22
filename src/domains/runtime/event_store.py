@@ -269,7 +269,7 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
                       entity_type: str, idempotency_key: str,
-                      completed_at: str, org_id: str) -> int:
+                      completed_at: str, org_id: str, skill: str = "") -> int:
     """在调用方已持 db_lock/事务内 INSERT 一条事件，返回 seq（失败返回 0）。
 
     不 commit：由调用方统一提交，便于排队幂等「查重 + 插入」在同一事务内原子完成
@@ -278,6 +278,9 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
     ``org_id`` 必填：调用方必须在持有 runtime 域锁**之前**解析并传入——
     ``get_org_id_by_repo_key`` 要取进程主锁，在 runtime 域锁内取它会把两把锁的获取
     顺序倒置成 runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
+
+    ``skill`` 在入队/派发建立事件时即落 events.skill，使 queued/dispatched 阶段
+    的事件 list/detail 顶层 skill 与派发快照同值；缺省空串。
     """
     if org_id is None:
         raise ValueError("org_id must be resolved before acquiring the runtime lock")
@@ -287,18 +290,21 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
     if not payload_size_guard(len(_payload_json.encode("utf-8")),
                               event_type, repo_key, issue_id):
         return 0
+    # 幂等键只在该键存在时入列；幂等/非幂等 INSERT 共享同一列/值构造，避免列清单分叉。
+    _cols = ["repo_key", "issue_id", "event_type", "source", "agent_type", "title",
+             "actor", "summary", "payload", "status", "result", "scene_id",
+             "entity_type", "org_id"]
+    _vals = [repo_key, issue_id, event_type, source, agent_type, title, actor,
+             summary, _payload_json, status, result, scene_id, entity_type, _org_id]
     if idempotency_key:
-        c.execute(
-            "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, summary, payload, status, result, scene_id, entity_type, org_id, idempotency_key, completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (repo_key, issue_id, event_type, source, agent_type, title, actor, summary,
-             _payload_json, status, result, scene_id, entity_type, _org_id,
-             idempotency_key, completed_at))
-    else:
-        c.execute(
-            "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, summary, payload, status, result, scene_id, entity_type, org_id, completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (repo_key, issue_id, event_type, source, agent_type, title, actor, summary,
-             _payload_json, status, result, scene_id, entity_type, _org_id,
-             completed_at))
+        _cols.append("idempotency_key")
+        _vals.append(idempotency_key)
+    _cols.extend(("completed_at", "skill"))
+    _vals.extend((completed_at, skill or ""))
+    c.execute(
+        f"INSERT INTO events ({', '.join(_cols)}) "
+        f"VALUES ({', '.join(['?'] * len(_cols))})",
+        tuple(_vals))
     _seq = c.lastrowid
     # 验证行确实写入（防止 WAL 并发写入冲突时 lastrowid 返回旧值）
     c.execute("SELECT seq FROM events WHERE seq=?", (_seq,))
@@ -591,15 +597,35 @@ def reopen_handed_off_events(snapshots) -> list:
     return restored
 
 
-def find_inflight_issue_node(repo_key: str, issue_id: str,
-                             exclude_seq: int = 0) -> dict:
-    """同单在途 issue 节点（Issue 粒度，跨场景），最近一条。
+def _coerce_event_payload(payload) -> dict:
+    """事件 payload 归一为 dict（JSON 字符串解析）；不可解析返回空 dict。"""
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, str) and payload.strip():
+        try:
+            parsed = json.loads(payload)
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+    return {}
 
-    返回 ``{seq, status, scene_id, created_at, event_type}``；无在途或查询失败
-    返回 ``{}``。``exclude_seq`` 排除同一事件的重派/续跑重入。读写同一 ``db``／
-    ``db_lock`` 原语，确保与同文件其他读写看到同一连接上的未提交写。
+
+def find_inflight_issue_node(repo_key: str, issue_id: str,
+                             exclude_seq: int = 0,
+                             agent_type: str = _ISSUE_NODE_AGENT) -> dict:
+    """同单在途节点（Issue 粒度，跨场景），最近一条。
+
+    ``agent_type`` 默认 ``issue``（#6892 同单 issue 节点互斥）；编码在途互斥传
+    ``coding``，复用同一查询与在途态口径（running/dispatched/queued）。
+
+    返回 ``{seq, status, scene_id, created_at, event_type, pr_number}``；无在途或
+    查询失败返回 ``{}``。``pr_number`` 取自事件 payload，供在途提示推导 PR 维度
+    开发分支（``feat/issue-N-pr-P``）。``exclude_seq`` 排除同一事件的重派/续跑
+    重入。读写同一 ``db``／``db_lock`` 原语，确保与同文件其他读写看到同一连接上
+    的未提交写。
     """
     _issue = issue_id or "#0"
+    _agent = str(agent_type or "").strip() or _ISSUE_NODE_AGENT
     try:
         _exclude = int(exclude_seq or 0)
     except (TypeError, ValueError):
@@ -609,19 +635,21 @@ def find_inflight_issue_node(repo_key: str, issue_id: str,
         with db_lock:
             c = db.cursor()
             c.execute(
-                "SELECT seq, status, scene_id, created_at, event_type FROM events "
+                "SELECT seq, status, scene_id, created_at, event_type, payload "
+                "FROM events "
                 f"WHERE repo_key=? AND issue_id=? AND agent_type=? "
                 f"AND status IN ({_ph}) ORDER BY seq DESC LIMIT 20",
-                (repo_key, _issue, _ISSUE_NODE_AGENT, *INFLIGHT_ISSUE_NODE_STATUSES))
+                (repo_key, _issue, _agent, *INFLIGHT_ISSUE_NODE_STATUSES))
             rows = c.fetchall() or []
-        for seq, status, scene_id, created_at, event_type in rows:
+        for seq, status, scene_id, created_at, event_type, payload in rows:
             _seq = int(seq or 0)
             if _seq <= 0 or (_exclude and _seq == _exclude):
                 continue
             return {"seq": _seq, "status": status or "",
                     "scene_id": scene_id or "",
                     "created_at": created_at or "",
-                    "event_type": event_type or ""}
+                    "event_type": event_type or "",
+                    "pr_number": _payload_pr_number(_coerce_event_payload(payload))}
         return {}
     except Exception as e:
         log.warning(f"find_inflight_issue_node failed repo={repo_key} "
@@ -845,7 +873,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                  payload: dict = None, status: str = "completed",
                  result: str = "", scene_id: str = "",
                  entity_type: str = "", idempotency_key: str = "",
-                 completed_at: str = "", on_insert=None) -> int:
+                 completed_at: str = "", on_insert=None, skill: str = "") -> int:
     """写入事件到 events 表，返回 seq。result 为 Agent 答复结论（纯文本）。
 
     Issue #1497：终态 status（completed/failed/cancelled/timeout）INSERT 时
@@ -862,6 +890,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     （调用方据此走"返回已有事件"分支），异常仍返回 0。
     on_insert: 可选 ``(cursor, seq)`` 回调，在本行 INSERT 之后、``commit`` 之前
     于同一事务内执行；抛异常则整个事务回滚（跨流水线移交的原子收口依赖此语义）。
+    skill: 入队/派发期已解析的技能名，落 events.skill 供事件 list/detail 直接展示；
+    缺省空串。
     """
     # 兜底解析 issue_id
     if not issue_id:
@@ -910,7 +940,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                 _seq = _insert_event_row(
                     c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                     summary, payload, status, result, scene_id, entity_type,
-                    idempotency_key, completed_at, org_id=_org_id_pre)
+                    idempotency_key, completed_at, org_id=_org_id_pre,
+                    skill=skill)
                 if _seq:
                     # Issue #6583：回执幂等键必须用真实 event seq，落盘后同事务补写。
                     if (event_type in ("a2a_event", "cross_scene_handoff")
@@ -968,7 +999,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
 
 def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                             title: str, summary: str, payload: dict,
-                            context_key: str, idempotency_key: str = "") -> int:
+                            context_key: str, idempotency_key: str = "",
+                            skill: str = "") -> int:
     """原子写入排队 A2A 事件（Issue #1667 审查修复②：queue 幂等原子化）。
 
     在**同一 db_lock/事务**内完成「同上下文已排队 → 复用」与「插入新排队行」：
@@ -1016,7 +1048,7 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                 _seq = _insert_event_row(
                     c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
                     summary, _payload, "queued", "", "", "", idempotency_key, "",
-                    org_id=_org_id_pre)
+                    org_id=_org_id_pre, skill=skill)
                 if _seq:
                     # Issue #6583：排队事件 accepted 回执带真实 seq 落盘。
                     from src.domains.runtime.pipeline.dispatch_closure import (
@@ -1164,11 +1196,11 @@ def requeue_a2a_event_engine_unreachable(
         c = db.cursor()
         try:
             row = c.execute(
-                "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key "
-                "FROM events WHERE seq=?", (seq,)).fetchone()
+                "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key, "
+                "skill FROM events WHERE seq=?", (seq,)).fetchone()
             if not row or str(row[4] or "") not in ("running", "dispatched"):
                 return {}
-            _repo_key, _issue_id, _agent_type, _raw, _status, _ik = row
+            _repo_key, _issue_id, _agent_type, _raw, _status, _ik, _skill = row
             try:
                 payload = json.loads(_raw or "{}")
             except Exception:
@@ -1204,10 +1236,12 @@ def requeue_a2a_event_engine_unreachable(
             dispatch_info = qinfo.get("dispatch")
             if not isinstance(dispatch_info, dict):
                 dispatch_info = {}
+            _effective_skill = str(
+                skill_name or dispatch_info.get("skill_name") or _skill or "")
             dispatch_info.update({
                 "runtime_id": int(runtime_id or dispatch_info.get("runtime_id") or 0),
                 "backend": backend or dispatch_info.get("backend") or "",
-                "skill_name": skill_name or dispatch_info.get("skill_name") or "",
+                "skill_name": _effective_skill,
                 "skill_id": skill_id or dispatch_info.get("skill_id") or 0,
                 "skill_path": skill_path or dispatch_info.get("skill_path") or "",
             })
@@ -1217,10 +1251,11 @@ def requeue_a2a_event_engine_unreachable(
             payload["_a2a_queue"] = qinfo
             result = f"[a2a_queued] {reason}"[:500]
             c.execute(
-                "UPDATE events SET status='queued', payload=?, result=?, "
+                "UPDATE events SET status='queued', payload=?, result=?, skill=?, "
                 "started_at='', completed_at='', exit_code=NULL "
                 "WHERE seq=? AND status IN ('running','dispatched')",
-                (json.dumps(payload, ensure_ascii=False), result, seq))
+                (json.dumps(payload, ensure_ascii=False), result,
+                 _effective_skill, seq))
             ok = c.rowcount == 1
             if ok:
                 db.commit()
@@ -2143,6 +2178,42 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
             return True
         except Exception as e:
             log.warning(f"merge_event_payload failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return False
+
+
+def merge_event_failure_info(seq: int, extra: dict) -> bool:
+    """把 ``extra`` 并入事件 failure_info（读-改-写短事务，Issue #7091）。
+
+    工作区回收侧在归档/重置落实后才拿到交付物可恢复位置（归档路径/快照标识或
+    worktree 未被清空），必须回填到该任务已落库的 failure_info；读侧 ``parse_failure_info``
+    才会保留 ``worktree_archive``。非法旧值以新值重建，缺失 ``failure_info`` 列返回 False，
+    不抛（回收结论不因取证失败改变）。
+    """
+    if not seq or not isinstance(extra, dict) or not extra:
+        return False
+    with db_lock:
+        c = db.cursor()
+        try:
+            if not _events_column_exists(c, "failure_info"):
+                return False
+            row = c.execute("SELECT failure_info FROM events WHERE seq=?",
+                            (int(seq),)).fetchone()
+            if not row:
+                return False
+            current = parse_failure_info(row[0])
+            if all(current.get(k) == v for k, v in extra.items()):
+                return True
+            current.update(extra)
+            c.execute("UPDATE events SET failure_info=? WHERE seq=?",
+                      (failure_info_json(current), int(seq)))
+            db.commit()
+            return True
+        except Exception as e:
+            log.warning(f"merge_event_failure_info failed seq={seq}: {e}")
             try:
                 db.rollback()
             except Exception:

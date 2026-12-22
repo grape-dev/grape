@@ -148,6 +148,8 @@ scripts/check-*-*.py
 !scripts/check_grape_cli_drift.py
 # Issue #3796：场景分类 slug 门禁（linux-backend CI 引用，须入库）
 !scripts/check_category_slugs.py
+# Issue #7651：锁内重活门禁（Makefile lint 引用）
+!scripts/check_lock_heavy_ops.py
 scripts/verify-*-*.py
 scripts/install-worker.sh.bak.*
 start-cluster.sh

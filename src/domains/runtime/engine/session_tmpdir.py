@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -36,14 +37,50 @@ _NONPERSIST_FLAG_NAME = ".grape-session-nonpersist"
 # 切换原因字面量：Python（日志/回退）与 shell 复校验尾段共用同一份，避免两处判定分叉。
 _REASON_CLEARED = "cleared-between-calls"
 _REASON_TMPFS = "sandbox-tmpfs"
+# Issue #7146：声明目录可写但接近满盘时，写探针能通过、链路中途才 ENOSPC。注入前按
+# 剩余空间/占用率阈值探测，不足即走既有回退链；阈值可经环境变量按机型覆盖。
+ENV_MIN_FREE_MB = "GRAPE_SESSION_TMPDIR_MIN_FREE_MB"
+ENV_MAX_USED_PCT = "GRAPE_SESSION_TMPDIR_MAX_USED_PCT"
+# 数值五源（架构守护 MR !4413 B2，pending-values 登记：
+#   docs/issue-7146/pending-values.md）——单会话最低剩余空间：
+#   1. 取值来源：Issue #7146 空间预检新增，非既有配置迁移
+#   2. 上游约束：节点级 claim 磁盘守卫（service.py Issue #4374）口径为
+#      `_DEFAULT_MIN_DISK_AVAIL_BYTES = 2 GiB`；会话 tmpdir 是单任务级暂存，
+#      取节点级阈值的 1/4 量级（2 GiB / 4 = 512 MiB）
+#   3. 影响面：剩余 < 512 MiB 即走既有回退链（fallback），任务不中断只换目录；
+#      阈值过高会使大容量机型也频繁回退，过低则接近满盘仍照常注入
+#   4. 回退路径：env `GRAPE_SESSION_TMPDIR_MIN_FREE_MB` 可按机型覆盖
+#   5. 定案证据：<undecided: 需要会话暂存目录实际写入量分布（p95）与
+#      各机型宿主盘可用量实测来收敛>
+DEFAULT_MIN_FREE_MB = 512  # <undecided: pending-values>
+# 数值五源（同上登记：docs/issue-7146/pending-values.md）——占用率上限：
+#   1. 取值来源：Issue #7146 空间预检新增
+#   2. 上游约束：仓库既有水位口径——deploy/alerts.yml Issue #4374 节点根分区
+#      90% warning / 95% critical 两级（alerts.py 同名规则同口径），95% 即
+#      「ENOSPC 失败风险高」的 critical 侧；Linux 常规约定同向——ext4 默认
+#      保留 5% 块（mkfs -m 5），非 root 写入在已用 ~95% 时即 ENOSPC
+#   3. 影响面：已用率 ≥ 95% 即回退；与节点 critical 告警同值，盘到该水位时
+#      告警与预检同时动作，口径不漂移
+#   4. 回退路径：env `GRAPE_SESSION_TMPDIR_MAX_USED_PCT` 可覆盖（>100 按 100 封顶）
+#   5. 定案证据：<undecided: 需要宿主盘容量分布与会话写入峰值实测来收敛>
+DEFAULT_MAX_USED_PCT = 95.0  # <undecided: pending-values>
+_REASON_LOW_SPACE = "low-space"
+_REASON_HIGH_USED = "high-used"
+_REASON_LOW_FREE = "low-free"
+_REASON_SPACE_STAT_FAILED = "space-stat-failed"
+_SPACE_FALLBACK_TOTAL = 0
+_HIGH_USAGE_TOTAL = 0
+_UNAVAILABLE_TOTAL = 0
 # Issue #7492：锚点（持久探针令牌）缺失不等于只读。先在工作区持久目录写探针证明可写，
 # 成功即按可写继续；探针写入失败才回落只读并记该原因，供 obs 按 task_id 回查。
 _REASON_ANCHOR_MISSING = "anchor-missing"
 _REASON_ANCHOR_PROBE_FAILED = "anchor-missing-probe-failed"
-# 失效原因三分类（Issue #7320）：结构事件与 obs 检索共用这一份字面量。
+# 失效原因分类（Issue #7320）：结构事件与 obs 检索共用这一份字面量。
 FAILURE_DECLARED_RECLAIMED = "declared_reclaimed"
 FAILURE_TMPFS_NONPERSISTENT = "tmpfs_nonpersistent"
 FAILURE_FALLBACK_FAILED = "fallback_failed"
+# Issue #7146：空间预检失败单独归类，便于巡检区分「声明目录被回收」与「剩余空间不足」。
+FAILURE_SPACE_PREFLIGHT = "space_preflight"
 _SHELL_GUARD_DIR_NAME = ".grape-shell-guard"
 _SHELL_NAMES = ("sh", "dash", "zsh", "ksh")
 # 切换后回写到持久目录的状态文件名（与探针同目录，供外部巡检与下一次调用判读）。
@@ -122,10 +159,12 @@ class SessionTmpdirFallbackError(RuntimeError):
     临时根上继续跑。异常携带决策字段，调用方可落任务错误并保留可检索事件。
     """
 
-    def __init__(self, task_id: str, original: str, reason: str = "") -> None:
+    def __init__(self, task_id: str, original: str, reason: str = "",
+                 probes: list | None = None) -> None:
         self.task_id = str(task_id or "")
         self.original = str(original or "")
         self.reason = str(reason or FAILURE_FALLBACK_FAILED)
+        self.probes = list(probes or [])
         detail = {
             "event": "session tmpdir unavailable",
             "task_id": self.task_id,
@@ -135,17 +174,147 @@ class SessionTmpdirFallbackError(RuntimeError):
             "class": FAILURE_FALLBACK_FAILED,
             "component": "worker",
         }
+        if self.probes:
+            detail["probes"] = self.probes
+        self.detail = detail
         super().__init__(json.dumps(detail, ensure_ascii=False, sort_keys=True))
 
 
 def failure_class(reason: str) -> str:
-    """把内部原因归一到三分类：声明目录回收 / tmpfs 不可持久 / 回退失败。"""
+    """把内部原因归一到分类：声明目录回收 / tmpfs 不可持久 / 空间预检失败 / 回退失败。"""
     text = str(reason or "").strip()
     if text in (FAILURE_FALLBACK_FAILED, _REASON_ANCHOR_PROBE_FAILED):
         return FAILURE_FALLBACK_FAILED
     if text in (_REASON_TMPFS, "nonpersistent-previous", FAILURE_TMPFS_NONPERSISTENT):
         return FAILURE_TMPFS_NONPERSISTENT
+    if text in (_REASON_LOW_SPACE, _REASON_LOW_FREE, _REASON_HIGH_USED,
+                _REASON_SPACE_STAT_FAILED):
+        return FAILURE_SPACE_PREFLIGHT
     return FAILURE_DECLARED_RECLAIMED
+
+
+def _env_positive(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log.warning("session tmpdir: invalid %s=%r, using default %s (issue #7146)",
+                    name, raw, default)
+        return default
+    if not math.isfinite(value) or value <= 0:
+        log.warning("session tmpdir: %s=%r not a finite positive number, using default %s "
+                    "(issue #7146)", name, raw, default)
+        return default
+    return value
+
+
+def _space_thresholds() -> tuple[int, float]:
+    min_free_mb = _env_positive(ENV_MIN_FREE_MB, DEFAULT_MIN_FREE_MB)
+    max_used_pct = min(_env_positive(ENV_MAX_USED_PCT, DEFAULT_MAX_USED_PCT), 100.0)
+    return int(min_free_mb * 1024 * 1024), float(max_used_pct)
+
+
+def _disk_usage(path: str):
+    return shutil.disk_usage(path)
+
+
+def _filesystem_type(path: str) -> str:
+    """返回 path 所在挂载的文件系统类型；仅 Linux /proc/mounts 可得，其余返回空串。"""
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        return ""
+    best, best_len = "", -1
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount = (parts[1].replace("\\040", " ").replace("\\011", "\t")
+                         .replace("\\012", "\n").replace("\\134", "\\"))
+                if real == mount or real.startswith(mount.rstrip("/") + os.sep):
+                    if len(mount) > best_len:
+                        best, best_len = parts[2], len(mount)
+    except Exception:
+        return ""
+    return best
+
+
+def _emit_space_event(task_id: str, probe: dict) -> None:
+    payload = {"event": "session tmpdir space preflight", "task_id": str(task_id or "")}
+    payload.update(probe)
+    log.warning(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def _space_probe(path: str, *, task_id: str, tier: str) -> dict:
+    """注入前探测候选目录剩余空间与占用率。
+
+    可写探针只能证明「能写少量字节」；tmpfs 接近满盘时仍会通过，链路中途才 ENOSPC。
+    这里用 ``disk_usage`` 判定剩余空间与占用率，不足即返回 ok=False 让调用方继续回退。
+    """
+    global _SPACE_FALLBACK_TOTAL, _HIGH_USAGE_TOTAL
+    min_free, max_used_pct = _space_thresholds()
+    probe = {
+        "tier": str(tier or ""),
+        "path": str(path or ""),
+        "ok": False,
+        "reason": "",
+        "total_bytes": None,
+        "free_bytes": None,
+        "used_pct": None,
+        "min_free_bytes": int(min_free),
+        "max_used_pct": max_used_pct,
+        "fstype": "",
+    }
+    if not path:
+        probe["reason"] = "no-path"
+        return probe
+    try:
+        usage = _disk_usage(path)
+        total = int(getattr(usage, "total", 0) or 0)
+        free = int(getattr(usage, "free", 0) or 0)
+    except Exception as e:
+        probe["reason"] = _REASON_SPACE_STAT_FAILED
+        probe["detail"] = str(e)[:200]
+        _SPACE_FALLBACK_TOTAL += 1
+        _emit_space_event(task_id, probe)
+        return probe
+    used = max(total - free, 0)
+    used_pct = (used / total * 100.0) if total > 0 else 0.0
+    probe.update(total_bytes=total, free_bytes=free, used_pct=round(used_pct, 2))
+    probe["fstype"] = _filesystem_type(path)
+    if used_pct >= max_used_pct:
+        probe["reason"] = _REASON_HIGH_USED
+    elif free < min_free:
+        probe["reason"] = _REASON_LOW_FREE
+    else:
+        probe["ok"] = True
+        return probe
+    _SPACE_FALLBACK_TOTAL += 1
+    if probe["reason"] == _REASON_HIGH_USED:
+        _HIGH_USAGE_TOTAL += 1
+    _emit_space_event(task_id, probe)
+    return probe
+
+
+def _unavailable(task_id: str, original: str, reason: str,
+                 probes: list | None = None) -> SessionTmpdirFallbackError:
+    global _UNAVAILABLE_TOTAL
+    _UNAVAILABLE_TOTAL += 1
+    exc = SessionTmpdirFallbackError(task_id, original, reason, probes)
+    log.error("session tmpdir unavailable: %s (issue #7146)", exc)
+    return exc
+
+
+def session_tmpdir_metrics_snapshot() -> dict:
+    return {
+        "session_tmpdir_space_fallback_total": int(_SPACE_FALLBACK_TOTAL),
+        "session_tmpdir_high_usage_total": int(_HIGH_USAGE_TOTAL),
+        "session_tmpdir_unavailable_total": int(_UNAVAILABLE_TOTAL),
+    }
 
 
 def _worker_version() -> str:
@@ -431,30 +600,45 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
         env[ENV_WORKSPACE] = workspace
     prior_nonpersist = _workspace_marked_nonpersist(ws_tmp)
     fallback_reason = ""
+    probes: list[dict] = []
 
     if declared and not prior_nonpersist:
         if _sandbox_tmpfs_nonpersistent(declared):
             fallback_reason = _REASON_TMPFS
         elif _try_prepare(declared):
+            # Issue #7146：可写只说明能写少量字节；接近满盘仍会中途 ENOSPC。先过剩余
+            # 空间阈值，不足即回退，后续档位同样复检。
+            probe = _space_probe(declared, task_id=task_id, tier="declared")
+            probes.append(probe)
+            if not probe["ok"]:
+                fallback_reason = _REASON_LOW_SPACE
             # Issue #6285：写入可写探针后再做「执行前校验」——比对工作区持久化的期望
             # 令牌与声明目录探针；不清空则保持既有优先级，清空（跨块/跨进程）则回退。
-            if _declared_persistent(declared, _ensure_expect_dir(ws_tmp, key)):
+            elif _declared_persistent(declared, _ensure_expect_dir(ws_tmp, key)):
                 return _apply_fallback(env, key, declared, "declared", task_id=task_id)
-            fallback_reason = "cleared-between-prepares"
+            else:
+                fallback_reason = "cleared-between-prepares"
         else:
             fallback_reason = "unusable"
+            probes.append({"tier": "declared", "path": declared, "ok": False,
+                           "reason": "unusable"})
     elif prior_nonpersist:
         fallback_reason = "nonpersistent-previous"
 
+    workspace_probe = None
     if fallback_reason == "cleared-between-prepares":
         # Issue #7492：锚点缺失先在工作区持久目录写探针——写成功即按可写会话继续；
         # 只有写探针失败才进入回退链的不可用分支，并已留下 anchor-missing-probe-failed。
         recovered = _probe_workspace_anchor(
             env, key, declared, ws_tmp, task_id=task_id, trigger="ensure")
         if recovered:
-            env[ENV_ORIGINAL] = declared
-            return _apply_fallback(env, key, recovered, "workspace",
-                                   task_id=task_id, reason=_REASON_ANCHOR_MISSING)
+            # Issue #7146：恢复出的工作区同样要过空间预检，近满目录不得注入。
+            workspace_probe = _space_probe(recovered, task_id=task_id, tier="workspace")
+            probes.append(workspace_probe)
+            if workspace_probe["ok"]:
+                env[ENV_ORIGINAL] = declared
+                return _apply_fallback(env, key, recovered, "workspace",
+                                       task_id=task_id, reason=_REASON_ANCHOR_MISSING)
 
     if not declared:
         _emit_tmpdir_event(
@@ -482,21 +666,30 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
             extra={"detail": "declared dir unusable; trying workspace .tmp then worker-local"})
 
     # Issue #6017 / #6285 / #7320：声明目录不可用时的回退链。
+    if workspace_probe is not None:
+        # Issue #7146：工作区恢复目标已探测且空间不足，跳过该档继续剩余候选。
+        return _resolve_fallback(
+            env, task_id, key, declared, workspace="", root=root,
+            fallback_reason=workspace_probe.get("reason") or _REASON_LOW_SPACE,
+            probes=probes, mark_nonpersist=True)
     return _resolve_fallback(
         env, task_id, key, declared, workspace=workspace or "", root=root,
-        fallback_reason=fallback_reason,
-        mark_nonpersist=fallback_reason in ("cleared-between-prepares", _REASON_TMPFS))
+        fallback_reason=fallback_reason, probes=probes,
+        mark_nonpersist=fallback_reason in (
+            "cleared-between-prepares", _REASON_TMPFS, _REASON_LOW_SPACE))
 
 
 def _resolve_fallback(env: dict, task_id: str, key: str, declared: str, *,
                       workspace: str = "", root: str | None = None,
-                      fallback_reason: str = "", mark_nonpersist: bool = False) -> dict:
+                      fallback_reason: str = "", mark_nonpersist: bool = False,
+                      probes: list | None = None) -> dict:
     """声明目录不可用时逐档回退：工作区 `.tmp` → worker 本地 → mktemp。
 
     每档先 `dir_writable` 探针（存在 ≠ 可写），失败结构化记 fallback failed。工作区档
     随 worktree 持久，是同任务多次调用共享同一路径的首选；全部档不可用时抛
     SessionTmpdirFallbackError，绝不把死路径交给下游。
     """
+    probes = list(probes or [])
     # 第二档（Issue #6017）：平台变量已注入但不可写（典型：只读卷）→ 回退到任务
     # 工作区 `.tmp`。它随 worktree 持久，保证同任务多次 bash 调用共享同一路径。
     # Issue #6285：可写但跨块被清空 / 沙箱 tmpfs 同样回退到此，并留持久标记。
@@ -504,58 +697,88 @@ def _resolve_fallback(env: dict, task_id: str, key: str, declared: str, *,
         ws_tmp = workspace_session_tmpdir(workspace, key)
         if _try_prepare(ws_tmp, private=True):
             _WORKSPACE_CREATED.add(os.path.realpath(ws_tmp))
-            if mark_nonpersist:
-                _mark_workspace_nonpersist(ws_tmp, declared)
-            env[ENV_ORIGINAL] = declared
+            probe = _space_probe(ws_tmp, task_id=task_id, tier="workspace")
+            probes.append(probe)
+            if probe["ok"]:
+                if mark_nonpersist:
+                    _mark_workspace_nonpersist(ws_tmp, declared)
+                env[ENV_ORIGINAL] = declared
+                _emit_tmpdir_event(
+                    "fallback to workspace dir", task_id=task_id, task_key=key,
+                    original=declared, new=ws_tmp, env=env,
+                    reason=fallback_reason or "workspace")
+                return _apply_fallback(env, key, ws_tmp, "workspace", task_id=task_id,
+                                       reason=fallback_reason or "workspace")
+            # Issue #7146：工作区 `.tmp` 可写但空间不足时继续尝试下一档，并留探测明细。
             _emit_tmpdir_event(
-                "fallback to workspace dir", task_id=task_id, task_key=key,
-                original=declared, new=ws_tmp, env=env,
-                reason=fallback_reason or "workspace")
-            return _apply_fallback(env, key, ws_tmp, "workspace", task_id=task_id,
-                                   reason=fallback_reason or "workspace")
+                "fallback failed", task_id=task_id, task_key=key, original=declared,
+                new=ws_tmp, env=env, reason=FAILURE_FALLBACK_FAILED,
+                extra={"detail": "workspace .tmp below space threshold", "probe": probe})
         # Issue #7320：工作区 `.tmp/<task-key>` 不可建/不可写时不得静默跳到下一档，
         # 结构化记 fallback_failed（含原路径与失败原因），便于按 task_id 回查。
-        _emit_tmpdir_event(
-            "fallback failed", task_id=task_id, task_key=key, original=declared,
-            new=ws_tmp, env=env, reason=FAILURE_FALLBACK_FAILED,
-            extra={"detail": "workspace .tmp not creatable/writable"})
+        else:
+            # Issue #7146：写探针失败的档位也要留明细，否则 fail-fast 的 probes 只剩
+            # mktemp 一条，无法判断是哪一档被拒。
+            probes.append({"tier": "workspace", "path": ws_tmp, "ok": False,
+                           "reason": "unusable"})
+            _emit_tmpdir_event(
+                "fallback failed", task_id=task_id, task_key=key, original=declared,
+                new=ws_tmp, env=env, reason=FAILURE_FALLBACK_FAILED,
+                extra={"detail": "workspace .tmp not creatable/writable"})
 
     # 第三档：worker 本地确定性会话目录 `{临时目录}/opencode/{task_id}`——会话唯一
     # （不与固定名平铺文件共享），可被 sweeper 覆盖、也可按 task key 清理。
     local = platform_tmpdir(key, root=_worker_temp_root(root))
     if _try_prepare(local):
-        if declared:
-            env[ENV_ORIGINAL] = declared
-        _emit_tmpdir_event(
-            "fallback to worker-local dir", task_id=task_id, task_key=key,
-            original=declared, new=local, env=env,
-            reason=fallback_reason or "unusable")
-        return _apply_fallback(env, key, local, "worker-local", task_id=task_id,
-                               reason=fallback_reason or "unusable")
+        probe = _space_probe(local, task_id=task_id, tier="worker-local")
+        probes.append(probe)
+        if probe["ok"]:
+            if declared:
+                env[ENV_ORIGINAL] = declared
+            _emit_tmpdir_event(
+                "fallback to worker-local dir", task_id=task_id, task_key=key,
+                original=declared, new=local, env=env,
+                reason=fallback_reason or "unusable")
+            return _apply_fallback(env, key, local, "worker-local", task_id=task_id,
+                                   reason=fallback_reason or "unusable")
+    else:
+        probes.append({"tier": "worker-local", "path": local, "ok": False,
+                       "reason": "unusable"})
 
     # 第四档：worker 临时目录不可写时用 mkdtemp（唯一路径仍然满足并发隔离）。
     try:
         fallback = tempfile.mkdtemp(prefix=f"opencode-{key}-")
     except Exception as e:
+        probes.append({"tier": "mktemp", "path": "", "ok": False,
+                       "reason": "mktemp-failed", "detail": str(e)[:200]})
         _emit_tmpdir_event(
             "unavailable", task_id=task_id, task_key=key, original=declared,
             env=env, reason=FAILURE_FALLBACK_FAILED, level="error",
             extra={"detail": "mktemp failed: %s" % e})
-        raise SessionTmpdirFallbackError(task_id, declared, FAILURE_FALLBACK_FAILED) from e
+        raise _unavailable(task_id, declared, FAILURE_FALLBACK_FAILED, probes) from e
     if _try_prepare(fallback):
-        if declared:
-            env[ENV_ORIGINAL] = declared
-        _emit_tmpdir_event(
-            "fallback to mktemp", task_id=task_id, task_key=key,
-            original=declared, new=fallback, env=env,
-            reason=fallback_reason or "unusable")
-        return _apply_fallback(env, key, fallback, "mktemp", task_id=task_id,
-                               reason=fallback_reason or "unusable")
+        probe = _space_probe(fallback, task_id=task_id, tier="mktemp")
+        probes.append(probe)
+        if probe["ok"]:
+            if declared:
+                env[ENV_ORIGINAL] = declared
+            _emit_tmpdir_event(
+                "fallback to mktemp", task_id=task_id, task_key=key,
+                original=declared, new=fallback, env=env,
+                reason=fallback_reason or "unusable")
+            return _apply_fallback(env, key, fallback, "mktemp", task_id=task_id,
+                                   reason=fallback_reason or "unusable")
+    else:
+        probes.append({"tier": "mktemp", "path": fallback, "ok": False,
+                       "reason": "unusable"})
     _emit_tmpdir_event(
         "unavailable", task_id=task_id, task_key=key, original=declared,
         new=fallback, env=env, reason=FAILURE_FALLBACK_FAILED, level="error",
-        extra={"detail": "mktemp dir not writable"})
-    raise SessionTmpdirFallbackError(task_id, declared, FAILURE_FALLBACK_FAILED)
+        extra={"detail": "mktemp dir not writable or below space threshold"})
+    # Issue #7146：候选目录全不可用不得 return env 带病启动——抛出结构化失败（原路径、
+    # 探测明细、原因码），由调用方在任务启动前阻断。
+    _remove_session_dir(fallback, root=root)
+    raise _unavailable(task_id, declared, FAILURE_FALLBACK_FAILED, probes)
 
 
 def verify_session_tmpdir(env: dict, *, root: str | None = None,
@@ -577,6 +800,13 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
             env, key, path, expect_dir, task_id=key, trigger="pre-exec-verify")
         if recovered and _read_persist_probe(path) != _read_expect(expect_dir):
             # 声明目录的锚点没能恢复（已回收/不可写）→ 本次改用持久目录。
+            probe = _space_probe(recovered, task_id=key, tier="workspace")
+            if not probe["ok"]:
+                # 恢复目标空间不足时继续尝试剩余档位，不能在这里直接失败。
+                return _resolve_fallback(
+                    env, key, key, path, workspace="", root=root,
+                    fallback_reason=probe.get("reason") or _REASON_LOW_SPACE,
+                    probes=[probe])
             env[ENV_ORIGINAL] = path
             return _apply_fallback(env, key, recovered, "workspace",
                                    task_id=key, reason=_REASON_ANCHOR_MISSING)
@@ -584,6 +814,14 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
     if _read_persist_probe(path) == expected:
         return env
     if _ensure_expect_dir(expect_dir, key):
+        # Issue #7146：切换目标同样过硬空间阈值——工作区近满时切过去仍会中途 ENOSPC，
+        # 不足即转剩余档位（worker-local / mktemp），全部不可用才在启动前失败。
+        probe = _space_probe(expect_dir, task_id=key, tier="workspace")
+        if not probe["ok"]:
+            return _resolve_fallback(
+                env, key, key, path, workspace="", root=root,
+                fallback_reason=probe.get("reason") or _REASON_LOW_SPACE,
+                probes=[probe], mark_nonpersist=True)
         _mark_workspace_nonpersist(expect_dir, path)
         env[ENV_ORIGINAL] = path
         _emit_tmpdir_event(

@@ -304,3 +304,93 @@ def test_incomplete_archive_is_discarded_and_old_snapshots_pruned(tmp_path, monk
     assert not (parent / "20261124T000000Z-ddddddd4").exists()
     assert res["pruned"] >= 1
     assert len([d for d in parent.iterdir() if d.is_dir()]) == 2
+
+
+# ===================== Issue #7091：归档快照标识与取证 =====================
+
+def test_archive_records_snapshot_id_and_evidence(tmp_path):
+    """重置前归档必须给出可恢复的快照标识，取证按 (repo,issue,agent) 还原出同一位置。"""
+    wt = _init_repo(tmp_path / "wt")
+    (wt / "notes.txt").write_text("draft\n", encoding="utf-8")
+    (wt / "app.py").write_text("print(2)\n", encoding="utf-8")
+
+    res = wg.archive_worktree_before_reset(
+        str(wt), "gitcode:issue7091-snap/r", 7091, "coding",
+        reason="compensate_cancel")
+
+    assert res["archived"] is True and res["ok"] is True, res
+    sid = res["snapshot_id"]
+    assert sid and sid == os.path.basename(res["archive_dir"])
+    rec = json.load(open(res["record_path"], encoding="utf-8"))
+    assert rec["snapshot_id"] == sid
+    assert rec["archive_dir"] == res["archive_dir"]
+    manifest = json.load(open(
+        os.path.join(res["archive_dir"], wg.MANIFEST_NAME), encoding="utf-8"))
+    assert manifest["snapshot_id"] == sid
+
+    ev = wg.latest_worktree_archive_evidence(
+        "gitcode:issue7091-snap/r", 7091, "coding", worktree=str(wt))
+    assert ev["snapshot_id"] == sid
+    assert ev["archive_path"] == res["archive_dir"]
+    assert ev["worktree_preserved"] is True
+
+    ev_gone = wg.latest_worktree_archive_evidence(
+        "gitcode:issue7091-snap/r", 7091, "coding", worktree=str(tmp_path / "gone"))
+    assert ev_gone["worktree_preserved"] is False
+    assert ev_gone["snapshot_id"] == sid
+
+
+def test_deferred_reset_evidence_marks_worktree_preserved(tmp_path):
+    """推迟重置的工位仍保留原树，取证须显式标注 worktree 未被清空。"""
+    wt = _init_repo(tmp_path / "wt")
+    rec = wg.record_deferred_reset(
+        str(wt), "gitcode:issue7091-defer/r", 7091, "coding",
+        reason="task_terminal", active_sessions=["t_live"],
+        trigger=wg.TRIGGER_SUCCESSOR_SESSION_TERMINAL)
+    assert rec["ok"] is True, rec
+
+    ev = wg.latest_worktree_archive_evidence(
+        "gitcode:issue7091-defer/r", 7091, "coding", worktree=str(wt))
+    assert ev["reset_deferred"] is True
+    assert ev["worktree_preserved"] is True
+    assert ev["reset_reason"] == "task_terminal"
+    assert not ev.get("archive_path")
+
+
+def test_evidence_drops_pruned_archive_path(tmp_path):
+    """归档目录被保留策略删除后不得再返回该路径（否则等于虚构可恢复位置）。"""
+    wt = _init_repo(tmp_path / "wt")
+    (wt / "notes.txt").write_text("draft\n", encoding="utf-8")
+    res = wg.archive_worktree_before_reset(
+        str(wt), "gitcode:issue7091-prune/r", 7091, "coding",
+        reason="compensate_cancel")
+    assert res["archived"] is True, res
+
+    import shutil
+    shutil.rmtree(res["archive_dir"])
+
+    ev = wg.latest_worktree_archive_evidence(
+        "gitcode:issue7091-prune/r", 7091, "coding", worktree=str(tmp_path / "gone"))
+    assert not ev.get("archive_path"), ev
+    assert not ev.get("snapshot_id"), ev
+
+
+def test_deferred_reset_evidence_is_pr_scoped(tmp_path):
+    """推迟记录按 PR 维度隔离：PR 工位取证必须带同一 PR 才能读到自己的推迟事实。"""
+    wt = _init_repo(tmp_path / "wt")
+    rec = wg.record_deferred_reset(
+        str(wt), "gitcode:issue7091-prdefer/r", 7091, "coding",
+        reason="task_terminal", active_sessions=["t_live"], pr_number="42",
+        trigger=wg.TRIGGER_SUCCESSOR_SESSION_TERMINAL)
+    assert rec["ok"] is True, rec
+
+    ev_pr = wg.latest_worktree_archive_evidence(
+        "gitcode:issue7091-prdefer/r", 7091, "coding", pr_number="42",
+        worktree=str(tmp_path / "gone"))
+    assert ev_pr["reset_deferred"] is True, ev_pr
+    assert ev_pr["worktree_preserved"] is False
+
+    ev_no_pr = wg.latest_worktree_archive_evidence(
+        "gitcode:issue7091-prdefer/r", 7091, "coding",
+        worktree=str(tmp_path / "gone"))
+    assert not ev_no_pr, ev_no_pr

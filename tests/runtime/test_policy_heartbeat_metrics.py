@@ -143,7 +143,7 @@ def test_node_metrics_table_migration():
     from src.api import db_setup as ds
     from src.domains.runtime.migrations.node_metrics_table import MIGRATION
 
-    assert MIGRATION["version"] == "202612210001"
+    assert MIGRATION["version"] == "202612210005"
     assert MIGRATION["name"] == "node-metrics-table"
     assert MIGRATION["kind"] == "safe"
     assert tuple(MIGRATION["domains"]) == ("runtime",)

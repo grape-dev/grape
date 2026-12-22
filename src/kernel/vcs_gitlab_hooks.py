@@ -17,6 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from src.kernel.hook_lookup import pick_hook_id
+
 
 class GitLabHookError(RuntimeError):
     """GitLab hooks 调用失败（携带 status_code；str() 含 "(<code>)" 以兼容既有解析）。"""
@@ -54,11 +56,22 @@ def _request(method: str, url: str, token: str = "", body: dict | None = None,
         headers["PRIVATE-TOKEN"] = token
     data = json.dumps(body).encode() if body else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # A13（架构守护 F1）：urllib 出站不产生 client span（otel 只 hook requests/httpx），
+    # GitLab 仓的 hooks 调用此前在 Tempo 上完全不可见 —— 失败对账因此查不到链路。
+    # 这里是 GitLab HTTP 的唯一入口，插一次覆盖全部调用点；token 在 header，不进 span；
+    # span 只带 host+path（不含 query 凭据）。
+    _parsed = urllib.parse.urlparse(url)
+    _span_target = "%s%s" % (_parsed.netloc or "", _parsed.path or "")
+    from src.kernel.otel import external_call_span
+
     try:
-        _pol = __import__("src.kernel.upstream_http", fromlist=["open_with_policy"])
-        with _pol.open_with_policy(req, timeout=timeout) as resp:
-            raw = resp.read().decode()
-            return json.loads(raw) if raw.strip() else {}
+        with external_call_span("vcs", _span_target,
+                                {"vcs.method": method, "vcs.path": _span_target,
+                                 "vcs.provider": "gitlab"}):
+            _pol = __import__("src.kernel.upstream_http", fromlist=["open_with_policy"])
+            with _pol.open_with_policy(req, timeout=timeout) as resp:
+                raw = resp.read().decode()
+                return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
         # 不回显请求头/凭据：只带状态码与截断后的响应体
         detail = e.read().decode(errors="replace")[:500]
@@ -72,20 +85,22 @@ def _hooks_url(api_base: str, owner: str, repo: str) -> str:
 
 
 def find_hook(api_base: str, token: str, owner: str, repo: str, webhook_url: str) -> "int | None":
-    """查已有同 URL 的 hook id（分页取全）；查不到/查询失败返回 None。
+    """查已有同 URL 的 hook id（分页取全）；确认无匹配返回 None，无法判定则抛错。
 
-    查询失败**必须**由调用方记日志（返回 None 会让调用方新建钩子）。
+    契约：返回 id = 命中；None = 已读完分页且确认无匹配（空列表同样是尚无 hook 的
+    常态）；请求失败或非列表响应一律抛出（权限不足由 GitLab 以 401/403 返回，不会
+    折成空列表），调用方不得当作「确认不存在」。
     """
     if not webhook_url:
-        return None
+        raise RuntimeError("find_hook: webhook_url required")
     page = 1
     while True:
         hooks = _request("GET", f"{_hooks_url(api_base, owner, repo)}?per_page=100&page={page}", token)
-        if not isinstance(hooks, list):
-            return None
-        for h in hooks:
-            if isinstance(h, dict) and h.get("url") == webhook_url:
-                return h.get("id")
+        # Issue #7632 CS1-14：三态解析共用 kernel 单点（非列表/缺 id 抛错，无匹配 None）。
+        found = pick_hook_id(hooks, lambda h: h.get("url") == webhook_url,
+                             label="find_hook", owner=owner, repo=repo)
+        if found is not None:
+            return found
         if len(hooks) < 100:
             return None
         page += 1

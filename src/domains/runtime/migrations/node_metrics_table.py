@@ -1,4 +1,4 @@
-"""Dedicated node-metric table for worker prompt-policy counters (migration 202612210001).
+"""Dedicated node-metric table for worker prompt-policy counters (migration 202612210005).
 
 Worker 进程最小依赖不含 prometheus_client，也没有 /metrics 端点；policy_metrics 的
 累计量通过 ``/api/runtime/heartbeat`` 上报。指标属于观测数据，不写进
@@ -42,7 +42,7 @@ def ensure_node_metrics_table() -> None:
         c = db.cursor()
         c.execute(_DDL)
         db.commit()
-    log.info(f"202612210001: ensured {_TABLE} (CREATE TABLE IF NOT EXISTS)")
+    log.info(f"202612210005: ensured {_TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def verify_node_metrics_table() -> None:
@@ -54,12 +54,12 @@ def verify_node_metrics_table() -> None:
     c = db.cursor()
     if not ds._table_present(c, _TABLE):
         raise RuntimeError(
-            f"202612210001 post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
-    log.info(f"202612210001 post_check 通过：{_TABLE} 在位")
+            f"202612210005 post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
+    log.info(f"202612210005 post_check 通过：{_TABLE} 在位")
 
 
 MIGRATION = {
-    "version": "202612210001",
+    "version": "202612210005",
     "name": "node-metrics-table",
     "kind": "safe",
     "fn": ensure_node_metrics_table,

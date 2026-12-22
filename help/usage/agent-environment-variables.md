@@ -30,7 +30,9 @@ GitCode 事件（Issue/PR/评论）
 | `GRAPE_CLI_MODE` | CLI 命令过滤模式：`WORKER` = 只显示会话 token（`tk_`）可用的命令（dual + session_only），隐藏 user_only（agent 持 `tk_` 打了也 403） | 全部（注入 session token 的任务） | 随 `GRAPE_SESSION_TOKEN` 注入（`service.py` / `event_pipeline.py`） |
 | `TASK_TMPDIR` / `SESSION_DIR` / `TMPDIR` / `TMP` / `TEMP` | **会话级唯一暂存目录**（五键同值，形如 `<worker 临时根>/opencode/{task_id}`，worker 临时根取 `TMPDIR`，缺省 `/tmp`；`TMPDIR`/`TMP`/`TEMP` 与 `TASK_TMPDIR`/`SESSION_DIR` 写同一路径，使默认读标准变量的 `mktemp`/`tempfile`/`git` 等子进程也落到本任务目录，同主机并行任务不再共用 `/tmp` 互相覆写，Issue #6896）。技能写临时 body/req/spec 文件必须用该目录，禁止固定名 `/tmp/opencode/body.md`；`/tmp` **不保证跨 bash 块持久**（沙箱为 tmpfs、每次调用新命名空间、容器重启即丢）。worker 侧按「存在 ≠ 可写 ≠ 持久」探测：缺失/不可写，或跨两次准备被清空、沙箱 tmpfs 时，回退工作区 `<workspace>/.tmp/<task-key>`（0o700，跨命令持久，交付 diff 统一排除 `.tmp/`），再回退 `mktemp -d` 并告警（Issue #2225 / #6017 / #6285 / #6872）；标准 `TMPDIR`/`TMP`/`TEMP` 随各回退档同步指向实际落盘目录，任务结束（含异常、超时）清理时一并移除。**atomcode 例外**：其 headless fs world 只认工位（cwd）为可写根，适配层在 env_extra 合并后把这五键统一改写为 `<workspace>/.tmp`（原值留 `GRAPE_ATOMCODE_TMPDIR_ORIGINAL`），该目录被 `.gitignore` 排除、不进入提交（Issue #6034） | 全部 | `service.py` `enqueue_task` 下发；`agent.py` / `direct_executor.py` / `scheduler.py` 创建校验；`engine/atomcode.py::prepare_env` 收敛 atomcode 临时目录 |
 | `GRAPE_TASK_TMPDIR_ORIGINAL` | 平台原下发 `TASK_TMPDIR` 值；仅在实际发生回退时写入，便于诊断「被回退到工作区」的原路径（Issue #6285） | 全部 | worker / direct 执行前 `ensure_session_tmpdir` |
-| `GRAPE_SESSION_TMPDIR_FALLBACK` | `0` = 使用平台下发路径；`1` = 已回退（平台变量缺失/不可写、可写但不持久、沙箱 tmpfs），日志有告警 | 全部 | worker / direct 执行前 `ensure_session_tmpdir` |
+| `GRAPE_SESSION_TMPDIR_FALLBACK` | `0` = 使用平台下发路径；`1` = 已回退（平台变量缺失/不可写、可写但不持久、沙箱 tmpfs、剩余空间不足），日志有告警 | 全部 | worker / direct 执行前 `ensure_session_tmpdir` |
+| `GRAPE_SESSION_TMPDIR_MIN_FREE_MB` | 会话暂存目录注入前的**最小剩余空间**（MB，默认 `512`）。候选目录剩余空间低于该值时判定为不可用并回退；非法/非正值回落默认值并告警（Issue #7146） | 全部 | worker / direct 执行前 `_space_probe`（运维可按机型覆盖） |
+| `GRAPE_SESSION_TMPDIR_MAX_USED_PCT` | 会话暂存目录注入前的**占用率上限**（百分比，默认 `95`，取值钳制在 `100` 以内）。候选目录占用率达到该值即判定为不可用并回退；非法/非正值回落默认值并告警（Issue #7146） | 全部 | worker / direct 执行前 `_space_probe`（运维可按机型覆盖） |
 | `REPO_FULL_NAME` | `owner/repo` 仓库全名（服务端注入，原始语义）。**格式契约（#721）**：形如 `GTDTeam/CodeArts`——**无 host 前缀、无 provider 前缀（`gitcode:`/`github:`）、无 `.git` 后缀**；注入侧统一 `from_repo_key` 归一（幂等），runbook 拼接 clone URL 前仍应做一次归一兜底（见下「runbook clone URL 模板」） | 全部（devops 事件） | `_execute_agent` |
 | `REPO_OWNER` | **仓库属主（owner，组织或个人的泛化概念）**；从 repository 拆分，始终不含 `/repo` | 全部（devops 事件） | `_execute_agent`（`split_owner_repo`） |
 | `REPO_NAME` | 仓库名（repo，如 `grape`，即 `${REPO_FULL_NAME#*/}`） | 全部（devops 事件） | `_execute_agent`（`split_owner_repo`） |
@@ -151,6 +153,15 @@ printf '%s' "$BODY" > "$TMP/body.md"
   交付判定统一按 `.tmp/` 排除，不会把临时产物当成交付证据。原下发值写入
   `GRAPE_TASK_TMPDIR_ORIGINAL`。再失败才回退 `mktemp -d`
   （`GRAPE_SESSION_TMPDIR_FALLBACK=1`），不静默退回固定名。
+- **注入前剩余空间预检（Issue #7146）**：可写只证明能写少量字节，`/tmp`（tmpfs）近满时写探针仍
+  通过、链路中途才 ENOSPC。`ensure_session_tmpdir` 对每个候选目录按 `GRAPE_SESSION_TMPDIR_MIN_FREE_MB`
+  与 `GRAPE_SESSION_TMPDIR_MAX_USED_PCT` 判定剩余空间/占用率，不足即继续回退；`verify_session_tmpdir`
+  切换工作区前同样复检。原因码：`low-free`（剩余低于下限）、`high-used`（占用率达上限）、
+  `space-stat-failed`（`disk_usage` 异常）、`low-space`（声明目录空间预检失败）。候选目录全部不可用
+  时抛 `SessionTmpdirFallbackError`，worker / direct / autopilot 执行路径均在任务启动前阻断
+  （不再以不可用路径带病运行）；回退/高占用/阻断累计量分别经 `grape_session_tmpdir_space_fallback_total` /
+  `grape_session_tmpdir_high_usage_total` / `grape_session_tmpdir_unavailable_total` 暴露到 `/metrics`，
+  远端 worker 同值随心跳落库并由控制面按 host 转成 `grape_node_session_tmpdir_*` 序列。
 - `/tmp` 可持久的既有环境（如未开沙箱的本机 worker）不触发回退、不打 WARN，行为不变。
 - 会话结束由执行器清理自身子目录（工作区回退只删本会话子目录，不删共享 `.tmp` 根）；
   sweeper 另按 TTL 仅兜底清理 `/tmp/opencode` 存量平铺文件与超时会话子目录

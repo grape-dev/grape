@@ -410,6 +410,7 @@ EXPECTED_PUBLIC = {
     "runtime_event_bus": ("get", "/api/runtime/admin/event-bus"),
     "runtime_machine_health": ("get", "/api/runtime/admin/machine-health"),
     "runtime_machine_health_detail": ("get", "/api/runtime/admin/machine-health/{runtime_id}"),
+    "runtime_machine_health_recalc": ("post", "/api/runtime/admin/machine-health/{runtime_id}/recalc"),
     "runtime_max_concurrent_set": ("put", "/api/runtime/runtimes/{runtime_id}/max-concurrent"),
     "runtime_refresh_skills": ("post", "/api/runtime/runtimes/{runtime_id}/refresh-skills"),
     "runtime_role_tags": ("get", "/api/runtime/runtimes/{runtime_id}/role-tags"),

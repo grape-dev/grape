@@ -63,6 +63,12 @@ jobs:
           python -m pytest -q tests/runtime/test_worker_auto_upgrade.py \
             tests/runtime/test_os_adapter.py \
             tests/scripts/test_issue_3602_root_engine_env.py
+      - name: Runtime heartbeat grading and concurrent occupancy regression (issue #7470)
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中：心跳三态分级、
+        # 并发占用不进入连败链/不触发后端熔断、端口冲突仍判失败、0 分恢复入口任一回归
+        # 都会静默。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_7470_health_regrade_reconnect.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -1716,6 +1722,14 @@ jobs:
         # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
         run: |
           python -m pytest -q tests/runtime/test_issue_7492_session_tmpdir_anchor_probe.py
+
+      - name: "Session tmpdir space preflight regression (issue #7146)"
+        # Issue #7146：注入 TASK_TMPDIR 前按剩余空间/占用率阈值预检、逐档复检、候选全
+        # 不可用启动前 fail-fast、高占用结构化事件与 /metrics 累计量。lint.yml 是逐文件
+        # 白名单（无目录级兜底），未登记即零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7146_session_tmpdir_space_preflight.py \
+            tests/api/test_issue_7146_session_tmpdir_heartbeat_write.py
 
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端

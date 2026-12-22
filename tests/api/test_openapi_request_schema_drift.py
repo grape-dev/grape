@@ -29,6 +29,9 @@ REQUEST_MODELS = (
     ("src.domains.mgmt.routes.grape_auth", "ChangeEmailBody"),
     ("src.domains.mgmt.routes.grape_auth", "ChangeEmailSendCodeBody"),
     ("src.api.git_repo_api", "PRCreateBody"),
+    # Issue #7088：create 显式 priority/issue_type 必须能从契约里发现，防止请求体
+    # 字段再次只在实现侧存在而消费方无从填写。
+    ("src.api.git_repo_api", "IssueCreateBody"),
     # 基线原有三模型（org_repos），按模块显式解析后保留，防契约漂移断言被收窄
     ("src.domains.mgmt.routes.org_repos", "BindRepoBody"),
     ("src.domains.mgmt.routes.org_repos", "BindReposBatchBody"),

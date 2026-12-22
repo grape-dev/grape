@@ -201,6 +201,7 @@ class TestProbeSessionReuse:
 
         result = ag._probe_hermes_acp(cli)
         assert result["status"] == "ok", result
+        assert "stale probe session reset" in result.get("output", "")
 
         reqs = _read_requests(log)
         assert [r["method"] for r in reqs] == [
@@ -212,6 +213,20 @@ class TestProbeSessionReuse:
         state = _read_state(_isolated_home)["sessions"]
         assert state[cli]["sessionId"] == "s-fresh"
         assert state["/fake/hermes-other"]["sessionId"] == "s-other"
+
+    def test_fingerprint_tracks_referenced_credentials_not_unrelated_env(self, tmp_path, _isolated_home, monkeypatch):
+        from src.domains.runtime.engine import agent as ag
+
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+        home = _isolated_home / ".hermes"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("model:\n  key: ${PROBE_TEST_API_KEY}\n", encoding="utf-8")
+        monkeypatch.setenv("PROBE_TEST_API_KEY", "key-one")
+        fp1 = ag._probe_session_fingerprint("/fake/hermes")
+        monkeypatch.setenv("UNRELATED_FLAG", "anything")
+        assert ag._probe_session_fingerprint("/fake/hermes") == fp1
+        monkeypatch.setenv("PROBE_TEST_API_KEY", "key-two")
+        assert ag._probe_session_fingerprint("/fake/hermes") != fp1
 
     def test_fingerprint_change_skips_resume_and_rebuilds_bucket(self, tmp_path, _isolated_home):
         from src.domains.runtime.engine import agent as ag

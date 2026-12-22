@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 _STALE_SECONDS = int(os.environ.get("RUNTIME_STALE_SECONDS", "100"))
@@ -9,6 +10,61 @@ _STALE_SECONDS = int(os.environ.get("RUNTIME_STALE_SECONDS", "100"))
 # 同为探活硬失败。``degraded`` 是「可认领但降权」的软失败，不在此列。
 PROBE_FAILURE_STATUSES = frozenset(
     {"fail", "failed", "spawn_failed", "model_unreachable"})
+
+# Issue #7470：启动期并发占用（引擎正被其它会话/流水线占用）不是不可用。
+# 该状态的消费面（健康分级 / 心跳落库 / 后端能力闸 / 认领闸）必须同读一个判据，
+# 否则写侧计连败、读侧判降级会互相矛盾。状态值与文本标记在此单一登记。
+PROBE_CONCURRENT_STATUS = "concurrent_occupied"
+PROBE_CONCURRENT_MARKERS = (
+    "concurrent_occupied", "concurrent", "occupied", "busy",
+    "at capacity", "in use", "already running",
+)
+# 端口/地址冲突虽含 "in use"，但属结构性故障，不可归为并发占用放行。
+_PROBE_STRUCTURAL_MARKERS = (
+    "address already in use", "eaddrinuse",
+    "port is in use", "port already in use",
+)
+# 端口号会插在 "port" 与 "in use" 之间（"port 8081 is in use"、"listen :8081 ... in use"），
+# 裸子串只命中不带号码的写法，带号码的端口冲突会被裸 "in use" 误放为并发占用，
+# 使实际绑不上端口的引擎产出可用事实。用正则覆盖中间穿插的号码与绑定地址。
+_PROBE_STRUCTURAL_IN_USE_RE = re.compile(
+    r"\b(?:port|address|addr)\b[^\n]{0,40}\bin use\b"
+    r"|:\d{1,5}\b[^\n]{0,40}\bin use\b"
+)
+
+
+def _is_structural_probe_failure(text: str) -> bool:
+    return (any(m in text for m in _PROBE_STRUCTURAL_MARKERS)
+            or bool(_PROBE_STRUCTURAL_IN_USE_RE.search(text)))
+# probe_status 允许认领的非失败态（并发占用是软占用，不是跑不了活）。
+PROBE_CLAIMABLE_STATUSES = frozenset({"ok", "pending", ""})
+
+
+def is_concurrent_occupied(probe_status: str = "", probe_reason: str = "",
+                           error: str = "") -> bool:
+    """探活结果是否只是启动期并发占用（Issue #7470 单一判据）。
+
+    结构化状态 ``concurrent_occupied`` 直接命中；否则仅按 reason/error 文本判定，
+    端口/地址冲突等结构性故障排除在外（``address already in use`` 不得被放行）。
+    """
+    ps = (probe_status or "").strip().lower()
+    if ps == PROBE_CONCURRENT_STATUS:
+        return True
+    text = f"{probe_reason or ''} {error or ''}".lower()
+    if _is_structural_probe_failure(text):
+        return False
+    return any(m in text for m in PROBE_CONCURRENT_MARKERS)
+
+
+def probe_status_allows_claim(probe_status: str = "", probe_reason: str = "") -> bool:
+    """该 probe_status 是否不阻断认领（Issue #7470）。
+
+    ``ok``/``pending``/空与并发占用放行；``degraded`` 等其他态交由各自闸门判定。
+    """
+    ps = (probe_status or "").strip().lower()
+    if ps in PROBE_CLAIMABLE_STATUSES:
+        return True
+    return is_concurrent_occupied(ps, probe_reason)
 
 
 def apply_runtime_state(c, runtime_id: int, status: str, last_seen_at: str) -> None:

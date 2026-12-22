@@ -310,6 +310,9 @@ function _reloadRepoData() {
 // _ERR_KEYS[error_code] → 全局 error.<code> 表 → 最后才回退后端原文。
 const _ERR_KEYS = {
   REPO_ADMIN_REQUIRED: 'settings.host.err_repo_admin_required',
+  REPO_HOSTED_BY_OTHER: 'settings.host.err_hosted_by_other',
+  REPO_OWNERSHIP_CHECK_UNAVAILABLE: 'settings.host.err_ownership_unavailable',
+  REPO_CLAIM_FORBIDDEN: 'settings.host.err_claim_forbidden',
   WEBHOOK_SECRET_NOT_APPLICABLE: 'settings.host.err_secret_not_applicable',
   WEBHOOK_URL_NOT_CONFIGURED: 'settings.host.err_url_not_configured',
   REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',
@@ -360,6 +363,15 @@ function repairHosting() {
     .then((d) => {
       if (d && Array.isArray(d.missing) && !d.missing.length) return d
       return G.API.post(_actionUrl('rehost'), {}).catch((e) => { errs.push(_errText(e)); return null })
+    })
+    .then((d) => {
+      if (d) return d
+      // Issue #7661：webhook/rebuild 与 rehost 都写长期凭据（bot token / 验签密钥），
+      // 归属口径只认原托管人或平台管理员，所以「同仓 VCS 管理员」在这一步会 403。
+      // 降级走 /repair-host：它用同一套三档归属闸门（组织 owner/admin，或该仓 VCS
+      // 管理员/组织所有者 admin/owner），且失败出口自带一次上游对账。
+      return G.API.post(_actionUrl('repair-host'), {})
+        .catch((e) => { errs.push(_errText(e)); return null })
     })
     .then((d) => {
       actionRunning.value = false

@@ -11,6 +11,17 @@ from src.kernel.credential_errors import (
     WORKFLOW_CAPABILITY_KEY,
     WORKFLOW_REQUIREMENT_CRED_TYPE,
 )
+# Issue #7632 CS1-14/CS2-05：四家 finder 的三态解析与异常类收敛到 kernel 单点。
+from src.kernel.hook_lookup import (  # noqa: F401  (同名再导出，供既有 import 使用)
+    CONFIG_URL_FIELD,
+    HookLookupUncertain,
+    hook_url,
+    pick_hook_id,
+)
+
+#: 兼容旧名：`WebhookLookupUncertain` 原先定义在本模块，调用方与用例大量按旧名
+#: 引用（`from ...repo_manager import WebhookLookupUncertain`），保留同一对象的别名。
+WebhookLookupUncertain = HookLookupUncertain
 
 # GitCode API 端点迁移：api.gitcode.com 上 /user/repos 和 /repos/... 已全部 404，
 # 仓库相关 API 改走 gitcode.com（证书正常，不需要 verify=False）。
@@ -1599,37 +1610,47 @@ def _git_has_changes(workdir: str) -> bool:
     except RuntimeError:
         return True
 
+# Issue #7632 CS2-05：三态契约与异常类统一由 `src.kernel.hook_lookup` 定义，
+# 这里保留同名导出（既有 `from ...repo_manager import WebhookLookupUncertain` 不变）。
+# 原类文档把「空列表」列为无法判定，与实际三态（空列表=确认无）相反，已在共享定义纠正。
+
+
 def find_existing_webhook(api_token: str, owner: str, repo: str, webhook_url: str,
                           _retries: int = 3, api_base: str = API_BASE) -> int | None:
     """检查仓库是否已有指向 webhook_url 的 webhook，有则返回 webhook_id（429/5xx 退避重试）。
 
-    FR-5.1: 空列表返回 None（不确定），调用方走新建分支；非空但无匹配也返回 None。
+    三态契约：返回 id = 命中；返回 None = 读到完整 hooks 列表且无匹配（确认不存在，
+    空列表同样代表该仓尚无 hook，是首次托管的常态）；非列表响应、权限/网络错误与
+    重试耗尽抛 ``WebhookLookupUncertain``（无法判定）。权限不足由上游以 401/403
+    状态码拒绝并在此抛出，不会被折成空列表——因此空列表才是「确认无匹配」。
     D105-19：api_base 从平台卡派生（gitee_v5 方言家族通用），默认 gitcode.com。
     """
     if not webhook_url:
-        return None
+        raise WebhookLookupUncertain("find_existing_webhook: webhook_url missing")
     import time
     from src.kernel.config import log as _log
     url = f"{api_base}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/hooks"
+    _last_err: Exception | None = None
     for i in range(_retries):
         try:
             hooks = _req("GET", url, api_token)
-            if isinstance(hooks, list):
-                if not hooks:
-                    _log.info(f"find_existing_webhook: empty hooks list for {owner}/{repo} (token may lack hooks scope)")
-                    return None  # 空列表=不确定
-                for h in hooks:
-                    if h.get("url") == webhook_url:
-                        return h.get("id")
-                return None  # 有 hooks 但无匹配
-            return None
         except RuntimeError as e:
+            _last_err = e
             code = _extract_http_code(e) or 0
             if code in _RETRYABLE_CODES or "too large" in str(e) or "429" in str(e):
                 time.sleep(2 ** i)
                 continue
-            return None
-    return None
+            raise
+        _found = pick_hook_id(hooks, lambda h: h.get("url") == webhook_url,
+                              label="find_existing_webhook", owner=owner, repo=repo)
+        if _found is None and not hooks:
+            # 空列表 = 该仓尚无 hook（权限不足会以状态码抛在上方，不折成空列表），
+            # 是首次托管/删净后重托管的常态，按确认无匹配处理。
+            _log.info(f"find_existing_webhook: no hooks for {owner}/{repo}")
+        return _found
+    raise WebhookLookupUncertain(
+        f"find_existing_webhook: retries exhausted for {owner}/{repo}") from _last_err
+
 
 def get_webhook_password(api_token: str, owner: str, repo: str, hook_id: int,
                          api_base: str = API_BASE) -> "str | None":
@@ -2627,25 +2648,24 @@ def find_existing_github_webhook(api_token: str, owner: str, repo: str, webhook_
                                  api_base: str = _GITHUB_API_BASE) -> int | None:
     """检查 GitHub 仓库是否已有指向 webhook_url 的 webhook。
 
-    FR-5.1: 空列表返回 None（不确定），加 log 可观测。
+    三态契约：返回 id = 命中；返回 None = 读到完整 hooks 列表且无匹配（确认不存在，
+    空列表同样是尚无 hook 的常态）；非列表响应与上游异常抛出（无法判定——GitHub
+    权限不足返回 403/404 而不是空列表，因此空列表不可能是「缺 scope」）。
     D105-19：api_base 从平台卡派生（github_web 方言家族通用），默认 github.com。
     """
     if not webhook_url:
-        return None
+        raise WebhookLookupUncertain("find_existing_github_webhook: webhook_url missing")
     from src.kernel.config import log as _log
     url = f"{api_base}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/hooks"
-    try:
-        hooks = _github_req("GET", url, api_token)
-        if isinstance(hooks, list):
-            if not hooks:
-                _log.info(f"find_existing_github_webhook: empty hooks list for {owner}/{repo} (token may lack hooks scope)")
-                return None
-            for h in hooks:
-                if h.get("config", {}).get("url") == webhook_url:
-                    return h.get("id")
-    except RuntimeError:
-        pass
-    return None
+    hooks = _github_req("GET", url, api_token)
+    _found = pick_hook_id(hooks,
+                          lambda h: hook_url(h, CONFIG_URL_FIELD) == webhook_url,
+                          label="find_existing_github_webhook", owner=owner, repo=repo)
+    if _found is None and not hooks:
+        # 空列表 = 尚无 hook（权限不足由 GitHub 以 403/404 返回并抛出），首次托管常态。
+        _log.info(f"find_existing_github_webhook: no hooks for {owner}/{repo}")
+    return _found
+
 
 def setup_github_webhook(api_token: str, owner: str, repo: str, webhook_url: str, webhook_secret: str = "",
                          api_base: str = _GITHUB_API_BASE) -> int:
@@ -2704,15 +2724,18 @@ def _gitlab_pid(owner: str, repo: str) -> str:
 
 def find_existing_gitlab_webhook(api_token: str, owner: str, repo: str, webhook_url: str,
                                  api_base: str = "") -> "int | None":
-    """查已有同 URL 的 GitLab hook（Issue #3580；唯一实现源=kernel.vcs_gitlab_hooks）。"""
+    """查已有同 URL 的 GitLab hook（Issue #3580；唯一实现源=kernel.vcs_gitlab_hooks）。
+
+    查询失败必须传播（吞成 None 会让调用方当作「确认不存在」再建重复钩子）；
+    只有分页读完且无匹配时才返回 None。
+    """
     from src.kernel.vcs_gitlab_hooks import find_hook
 
     try:
         return find_hook(api_base, api_token, owner, repo, webhook_url)
     except Exception as e:
-        # 查询失败不静默：调用方据此决定"复用 or 新建"，静默吞掉会重复建钩
         log.warning(f"find_existing_gitlab_webhook failed {owner}/{repo}: {e}")
-        return None
+        raise
 
 
 def setup_gitlab_webhook(api_token: str, owner: str, repo: str, webhook_url: str,
@@ -3939,11 +3962,17 @@ def purge_repo_credential_types(repo_key: str, cred_types=_REPO_CRED_TYPES_ALL,
 def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
                                     reason: str = "", token: str = "",
                                     *, cred_types=None, clear_webhook_columns: bool = True,
+                                    clear_webhook_secret: bool = False,
                                     revoke_token: bool = True) -> dict:
     """删除失效的仓库级 bot/webhook 凭据并清 legacy 列（Issue #5472）。
 
-    默认口径（托管/级联清理）：删 bot/webhook/workflows_write 行，清 bot 与 webhook
-    列，并按 ``revoke_token`` 尽力撤销令牌。存量修复脚本调用
+    默认口径（托管/级联清理）：删 bot/webhook/workflows_write 行，清 bot 列与平台
+    webhook **令牌**列，并按 ``revoke_token`` 尽力撤销令牌。
+
+    Issue #7632：**默认不清 ``webhook_secret``**。凭据失效只说明「令牌不能再用」，
+    不代表上游 hook 已删；密钥是入站验签唯一的恢复依据，清掉后即使 hook 还在，
+    投递也全部验签失败（本案现场即此形态）。要清密钥必须显式传
+    ``clear_webhook_secret=True``（如确认上游 hook 已删除的级联清理）。存量修复脚本调用
     ``invalidate_stale_bot_credential``（只删 bot 行、保留 webhook 凭据/密钥与平台
     webhook 列、不 revoke），避免破坏 path B 的验签链路与不可逆撤销 PAT。
     返回 ``{repo_key, deleted, revoked}``。
@@ -3974,9 +4003,12 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
         if _bot_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _bot_col):
             _sets.append(f"{_bot_col}=''")
         if clear_webhook_columns:
-            _sets.append("webhook_secret=''")
+            # Issue #7632：令牌列与验签密钥分开——这里只清令牌列，
+            # webhook_secret 仅由 clear_webhook_secret 显式清理。
             if _wh_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wh_col):
                 _sets.append(f"{_wh_col}=''")
+        if clear_webhook_secret:
+            _sets.append("webhook_secret=''")
         with _db_lock:
             c = _db.cursor()
             c.execute(f"UPDATE managed_repos SET {', '.join(_sets)} WHERE repo_key=?", (rk,))
@@ -3996,6 +4028,7 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
             "deleted": deleted, "token_revoked": _revoked,
             "cred_types": list(_ctypes),
             "webhook_columns_cleared": bool(clear_webhook_columns),
+            "webhook_secret_cleared": bool(clear_webhook_secret),
         })
     except Exception as e:  # noqa: BLE001
         log.warning(f"invalidate_repo_bot_credentials: audit failed repo={rk}: {e}")

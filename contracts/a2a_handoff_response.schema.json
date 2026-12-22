@@ -89,6 +89,7 @@
         "issue_closed",
         "issue_closed_prematurely",
         "issue_status_drift",
+        "issue_sync_already_handed_off",
         "needs_human_terminal",
         "needs_human_terminal_intersect",
         "node_disabled",

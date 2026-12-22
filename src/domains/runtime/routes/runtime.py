@@ -1020,6 +1020,11 @@ class _HeartbeatBodyBase(BaseModel):
     # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
+    # Issue #7146：会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
+    # 未上报，不覆盖旧值（同 #4445）。
+    session_tmpdir_space_fallback_total: int | None = None
+    session_tmpdir_high_usage_total: int | None = None
+    session_tmpdir_unavailable_total: int | None = None
     # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
@@ -1793,7 +1798,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         for _jan_col, _jan_val in (("tmp_janitor_removed_items_total",
                                     body.tmp_janitor_removed_items_total),
                                    ("tmp_janitor_removed_bytes_total",
-                                    body.tmp_janitor_removed_bytes_total)):
+                                    body.tmp_janitor_removed_bytes_total),
+                                   ("session_tmpdir_space_fallback_total",
+                                    body.session_tmpdir_space_fallback_total),
+                                   ("session_tmpdir_high_usage_total",
+                                    body.session_tmpdir_high_usage_total),
+                                   ("session_tmpdir_unavailable_total",
+                                    body.session_tmpdir_unavailable_total)):
             if _jan_val is not None:
                 _set.append(f"{_jan_col}=?")
                 _vals.append(_jan_val)
@@ -1891,6 +1902,14 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # 运维据此区分鉴权过期/网络/模型响应慢，不必读被截断的错误串。
                     _preason = ((str(_pdata.get("reason") or "")
                                 if isinstance(_pdata, dict) else ""))[:32]
+                    # Issue #7470：启动期并发占用不是引擎失败。按唯一判据归一为
+                    # concurrent_occupied 落库，使健康分级、后端能力闸与认领闸读到同一状态。
+                    from src.domains.runtime.engine.health import (
+                        PROBE_CONCURRENT_STATUS as _CONCURRENT_STATUS,
+                        is_concurrent_occupied as _is_concurrent)
+                    _concurrent = _is_concurrent(_pstatus, _preason, _perror)
+                    if _concurrent:
+                        _pstatus = _CONCURRENT_STATUS
                     # Issue #7041：注册写已把 name 收敛为 canonical，探针上报可能仍是
                     # 别名（如 AISHELL）；匹配前按同一 descriptor 归一，canonical 与原值
                     # 同时命中，避免别名上报时探活状态静默漏落库。
@@ -1919,7 +1938,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         continue
                     # Issue #3928：新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
                     # ok 清熔断；degraded 只挡认领不碰 #1982 healthy 阈值）。
-                    if _prid:
+                    # Issue #7470：并发占用观测不驱动能力闸——它既不能摘认领资格，
+                    # 也不能改写已有熔断（缺的是可用性证据，不是失败证据）。
+                    if _prid and not _concurrent:
                         try:
                             _cap_status = str(_pdata.get("backend_status") or "").strip().lower()
                             _cap_reason = str(_pdata.get("backend_reason") or _perror or "")
@@ -1936,6 +1957,16 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # 新观测（last_probe 不同 / 旧 Worker 无 last_probe 回退 now 每次不同）：
                     # probe_status 联动 healthy：ok→升级（纠正 --version 误判），fail→降级（实际不能干活）
                     # skip/pending/refused 不动 healthy，保留 --version 的结果
+                    # Issue #7470：启动期并发占用（concurrent_occupied）不是引擎失败——
+                    # 只刷新探活观测，不加 probe_fail_count、不改 healthy，避免开流水线瞬间清零。
+                    if _concurrent:
+                        c.execute(
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, "
+                            "probe_last=?, probe_error=?, probe_reason=? WHERE id=?",
+                            (_pstatus, _platency, _plast, _perror, _preason, _prid))
+                        log.info(f"runtime probe concurrent_occupied (not counted as failure): "
+                                 f"engine={_pname} credential={credential_id}")
+                        continue
                     if _pstatus == "ok":
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
@@ -2192,6 +2223,53 @@ def machine_health_overview(user: dict = Depends(require_jwt_only)):
         s["engine_name"] = runtime_instance_name(s.get("runtime_id", 0))
     _attach_dispatch_block(scores)
     return {"engines": scores}
+
+
+@router.post("/admin/machine-health/{runtime_id}/recalc",
+             operation_id="runtime_machine_health_recalc",
+             summary="Recalculate runtime health score",
+             description="Issue #7470 explicit recovery entry: force-recomputes the runtime health score from current heartbeat/probe state so a stuck zero-score engine recovers once its heartbeat is back; degraded (transient probe failure / concurrent occupancy) keeps the previous score. Read-only against task history, does not write the health-reset pardon point.")
+def machine_health_recalc(runtime_id: int, request: Request,
+                          user: dict = Depends(require_runtime_owner_or_admin)):
+    """Issue #7470：0 分引擎的自愈重算入口（显式恢复）。
+
+    与 `reset_health` 的区别：本端点只按现状强制重算，不写赦免点——用于心跳恢复后
+    把粘死的 0 分立即拉回；历史失败赦免仍走 settings 的 health-reset。
+    写权限与角色标签/广播开关同矩阵：tk_ 会话 403，仅凭据所有者/组织管理员/平台管理员
+    （本机直连引擎任意登录用户）可触发。
+    """
+    from src.domains.runtime.engine.health_scorer import (
+        get_health_score, metrics_machine_health_recalc)
+    previous = get_health_score(runtime_id, allow_compute=False) or {}
+    data = get_health_score(runtime_id, force_refresh=True)
+    if not data:
+        metrics_machine_health_recalc("not_found")
+        raise HTTPException(status_code=404,
+                            detail={"code": 404, "message": "引擎不存在"})
+    metrics_machine_health_recalc("ok")
+    reason = data.get("health_degrade_reason") or data.get("health_reason") or ""
+    log.info(f"runtime health recalc: runtime={runtime_id} "
+             f"score={data.get('health_score')} alive={data.get('heartbeat_alive')} "
+             f"degraded={data.get('health_degraded')} reason={reason}")
+    try:
+        from src.domains.mgmt.public import log_audit as _log_audit
+        _log_audit("engine_health_recalc", operator_id=user.get("id") or 0,
+                   ip=_client_ip(request),
+                   detail={"runtime_id": runtime_id,
+                           "operator": user.get("username") or "",
+                           "old_score": previous.get("health_score"),
+                           "new_score": data.get("health_score"),
+                           "reason": reason,
+                           "source": "runtime_machine_health_recalc"})
+    except Exception as _ae:
+        log.warning(f"Runtime health recalc audit failed: rid={runtime_id}: {_ae}")
+    return {"runtime_id": runtime_id,
+            "health_score": data.get("health_score"),
+            "heartbeat_alive": data.get("heartbeat_alive"),
+            "health_abnormal": data.get("health_abnormal"),
+            "health_reason": data.get("health_reason"),
+            "health_degraded": data.get("health_degraded", False),
+            "health_degrade_reason": data.get("health_degrade_reason", "")}
 
 
 def _cache_env_float(name: str, default: float) -> float:

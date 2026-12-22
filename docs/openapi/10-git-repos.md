@@ -406,8 +406,10 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | `title` | string | ✅ | Issue 标题 |
 | `body` | string | ✅ | Issue 正文 |
 | `assignee` | string | 否 | 负责人用户名 |
+| `priority` | int | 否 | 企业空间优先级 ID（正整数）；仅 GitCode 企业空间支持（转发为 `issue_severity`），其它平台显式传值 422 |
+| `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串）；仅 GitCode 企业空间支持，其它平台显式传值 422 |
 
-**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。
+**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。
 
 ### GET /api/git-repo/{owner}/{repo}/issues/{number}
 
