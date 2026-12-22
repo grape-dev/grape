@@ -301,3 +301,74 @@ class TestEventWriteFailureFallback:
         # 事件由级联兜底收敛（真实丢报口径，允许补偿标记）
         row = _get_event_row(seq)
         assert row[0] == "completed", "详写失败后事件须由级联兜底收敛，不得卡活跃态"
+
+
+class TestTopLevelFailureHandlersEventTerminalFirst:
+    """_execute_agent 顶层崩溃/基线拒绝分支同样事件终态先行且零误置补偿。"""
+
+    def _stub_cleanup(self, monkeypatch):
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        import src.domains.runtime.engine.session_tmpdir as session_tmpdir
+        monkeypatch.setattr(ep, "_cleanup_direct_workdir", lambda *a, **k: None)
+        monkeypatch.setattr(ep, "_pr_num_for_evt", lambda *a, **k: "")
+        monkeypatch.setattr(session_tmpdir, "cleanup_session_tmpdir_by_key",
+                            lambda *a, **k: None)
+
+    def test_unhandled_crash_writes_event_terminal_first(self, monkeypatch):
+        self._stub_cleanup(monkeypatch)
+
+        def _crash(*a, **k):
+            raise RuntimeError("boom-4522")
+
+        monkeypatch.setattr(direct_executor, "_execute_agent_inner", _crash)
+        seq = 592501
+        task_id = "t-4522-crash"
+        _insert_event(seq)
+        _insert_task(task_id, seq)
+
+        direct_executor._execute_agent(
+            REPO, seq, "issue", "opencode", "issue",
+            {"repo_key": REPO, "payload": {}}, 0, task_id)
+
+        row = _get_event_row(seq)
+        assert row[0] == "failed"
+        assert not row[5], "崩溃分支不得误置 report_missing"
+        assert (row[4] or "") == "", "崩溃分支不得写 cascade_reason"
+        assert "boom-4522" in (row[1] or "")
+        with db_lock:
+            trow = db.cursor().execute(
+                "SELECT status FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        assert trow[0] == "failed"
+        assert not cascade_mod._detailed_terminal_tasks
+
+    def test_workspace_baseline_block_writes_event_terminal_first(self, monkeypatch):
+        from src.domains.runtime.engine.repogit import WorkspaceBaselineError
+        import src.domains.runtime.engine.review_anchor as review_anchor
+
+        self._stub_cleanup(monkeypatch)
+        monkeypatch.setattr(review_anchor, "post_fallback_for_exception",
+                            lambda *a, **k: None)
+        err = WorkspaceBaselineError(4522, "/ws", "dev-liufei", "abc", 0, 1)
+
+        def _block(*a, **k):
+            raise err
+
+        monkeypatch.setattr(direct_executor, "_execute_agent_inner", _block)
+        seq = 592502
+        task_id = "t-4522-baseline"
+        _insert_event(seq)
+        _insert_task(task_id, seq)
+
+        direct_executor._execute_agent(
+            REPO, seq, "issue", "opencode", "issue",
+            {"repo_key": REPO, "payload": {}}, 0, task_id)
+
+        row = _get_event_row(seq)
+        assert row[0] == "failed"
+        assert not row[5], "基线拒绝分支不得误置 report_missing"
+        assert (row[4] or "") == ""
+        with db_lock:
+            trow = db.cursor().execute(
+                "SELECT status FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        assert trow[0] == "failed"
+        assert not cascade_mod._detailed_terminal_tasks
