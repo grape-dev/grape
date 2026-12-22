@@ -462,6 +462,7 @@ def _is_task_stopped(task_id: str) -> bool:
     return bool(st and st.get("status") == "cancelled")
 
 @router.post("/tasks/{task_id}/cancel", operation_id="chat_task_cancel", summary="Cancel a running chat task", description="Stops the current reply generation without deleting messages (reuses #136 termination). Owner-only, idempotent for terminal tasks.")
+@audited
 def cancel_chat_task(task_id: str, request: Request,
                       user: dict = Depends(require_no_session_token)):
     """停止本人会话当前一轮生成（Issue #7346，与 #442 撤回解耦）。

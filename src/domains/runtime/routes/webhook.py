@@ -5152,6 +5152,7 @@ def _a2a_mutate_event(request: Request, user: dict | None, body: "A2ASupersedeBo
                          "superseded_by_seq). Only a2a_event rows of the given issue+agent are "
                          "accepted; a terminal event returns 409, repeating the same call is "
                          "idempotent. dry_run returns the plan without writing.")
+@audited
 def a2a_supersede_endpoint(body: A2ASupersedeBody, request: Request,
                            user: dict | None = Depends(get_user_or_none)):
     return _a2a_mutate_event(request, user, body, "supersede")
@@ -5163,6 +5164,7 @@ def a2a_supersede_endpoint(body: A2ASupersedeBody, request: Request,
                          "a2a_events for the same issue+agent. Terminal events return 409; "
                          "repeating the same call on an already-cancelled event is idempotent. "
                          "dry_run returns the plan without writing.")
+@audited
 def a2a_cancel_endpoint(body: A2ASupersedeBody, request: Request,
                         user: dict | None = Depends(get_user_or_none)):
     return _a2a_mutate_event(request, user, body, "cancel")
