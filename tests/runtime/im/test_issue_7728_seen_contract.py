@@ -237,6 +237,8 @@ def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
 
 def test_failed_append_restart_does_not_replay(monkeypatch):
     from src.domains.mgmt import public as mgmt_public
+    import src.domains.runtime.im.engine.dedup as dedup_mod
+    monkeypatch.setattr(dedup_mod, "SEEN_FLUSH_INTERVAL_SECS", 3600.0)
     inst, mid = _uid("failrestart"), _uid("m-failrestart")
     real_batch = mgmt_public.inbound_dedup_apply_batch
     failures = {"left": 1}
@@ -492,3 +494,119 @@ def test_outbox_run_keeps_wake_arriving_during_run_once():
             await asyncio.wait_for(task, 1.0)
 
     asyncio.run(_main())
+
+
+def test_cross_process_release_becomes_visible(monkeypatch):
+    import src.domains.runtime.im.engine.dedup as dedup_mod
+    monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 0.0)
+    inst, mid = _uid("xrelease"), _uid("m-xrelease")
+    store1, store2 = SqliteDedupStore(), SqliteDedupStore()
+    try:
+        assert store1.try_claim(inst, mid, "tok-1", channel="dingtalk") is True
+        assert store2.try_claim(inst, mid, "tok-2", channel="dingtalk") is False
+        assert store2.seen(inst, mid, channel="dingtalk") is True
+        store1.release(inst, mid, channel="dingtalk")
+        assert store2.seen(inst, mid, channel="dingtalk") is False
+        assert store2.try_claim(inst, mid, "tok-3", channel="dingtalk") is True
+    finally:
+        store1.close()
+        store2.close()
+        _cleanup_dedup(inst, mid)
+
+
+def test_released_row_not_resurrected_by_flush_or_apply_batch(monkeypatch):
+    from src.domains.mgmt import public as mgmt_public
+    import src.domains.runtime.im.engine.dedup as dedup_mod
+    monkeypatch.setattr(dedup_mod, "SEEN_FLUSH_INTERVAL_SECS", 3600.0)
+    inst, mid = _uid("noresurrect"), _uid("m-noresurrect")
+    try:
+        mgmt_public.inbound_dedup_claim(inst, mid, "tok")
+        store = SqliteDedupStore()
+        try:
+            assert store.mark(inst, mid, persisted=False, channel="slack") is True
+            store.release(inst, mid, channel="slack")
+            assert store.flush() == 0
+        finally:
+            store.close()
+        assert mgmt_public.inbound_dedup_seen(inst, mid) is False
+
+        # 旧快照在跨进程 release 后到达：marked 不得把已删除的去重位复活。
+        mgmt_public.inbound_dedup_claim(inst, mid, "tok-2")
+        mgmt_public.inbound_dedup_release(inst, mid)
+        mgmt_public.inbound_dedup_apply_batch([(inst, mid, "marked", "")])
+        assert mgmt_public.inbound_dedup_seen(inst, mid) is False
+    finally:
+        _cleanup_dedup(inst, mid)
+
+
+def test_bad_im_env_values_fall_back_to_defaults():
+    import os
+    import subprocess
+    import sys
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    env = dict(os.environ)
+    env.update({
+        "GRAPE_IM_SEEN_FLUSH_INTERVAL": "abc",
+        "GRAPE_IM_OUTBOX_POLL_INTERVAL": "0",
+        "GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL": "nan",
+        "GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS": "inf",
+        "GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS": "0",
+    })
+    probe = (
+        "from src.domains.runtime.im.adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS as s\n"
+        "from src.domains.runtime.im import outbox as o\n"
+        "assert s == 3.0, s\n"
+        "assert o.POLL_INTERVAL == 1.0, o.POLL_INTERVAL\n"
+        "assert o.MAX_IDLE_POLL_INTERVAL == 5.0, o.MAX_IDLE_POLL_INTERVAL\n"
+        "assert o.OWNED_CACHE_TTL_SECONDS == 5.0, o.OWNED_CACHE_TTL_SECONDS\n"
+        "assert o.EXPIRE_EVERY_ROUNDS == 10, o.EXPIRE_EVERY_ROUNDS\n"
+        "print('OK')\n"
+    )
+    r = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                       text=True, cwd=root, env=env, timeout=300)
+    assert r.returncode == 0, f"bad IM env values broke import: {r.stderr[-800:]}"
+
+
+def test_seen_callbacks_wired_for_all_five_channels(monkeypatch, tmp_path):
+    from src.domains.runtime.im import engine_wiring
+    from src.domains.runtime.im.channel.channel import ChannelConfig
+    from src.domains.runtime.im.channel.registry import ChannelRegistry
+    from src.domains.runtime.im.channel.types import Scope, Type
+
+    calls = []
+    monkeypatch.setattr(seen_store, "load_seen_ids",
+                        lambda app, channel="": calls.append(("load", app, channel)) or [])
+    monkeypatch.setattr(seen_store, "check_and_mark_seen",
+                        lambda app, mid, channel="": calls.append(("persist", app, mid, channel)) or True)
+    monkeypatch.setattr(seen_store, "cleanup_seen_msg_ids",
+                        lambda app, channel="": calls.append(("cleanup", app, channel)))
+
+    def _lookup(_db_path, app_id):
+        return {"installation_id": f"inst-{app_id}"}
+
+    monkeypatch.setattr(engine_wiring, "_lookup_installation_by_app_sync", _lookup)
+    engine = engine_wiring.ImEngine(
+        str(tmp_path / "im.db"), registry=ChannelRegistry(),
+        lease_store=object(), scan_interval=3600)
+    engine._channel_factory = lambda cfg, ch_type, sender_cls, build_channel, sender_factory=None: (
+        build_channel(cfg, "sender-stub"))
+
+    cases = [
+        ("dingtalk", engine._dingtalk_factory, Type.DINGTALK, "app-dt"),
+        ("wecom", engine._wecom_factory, Type.WECOM, "app-wc"),
+        ("slack", engine._slack_factory, Type.SLACK, "app-sl"),
+        ("telegram", engine._telegram_factory, Type.TELEGRAM, "app-tg"),
+        ("wechat", engine._wechat_factory, Type.WECHAT, "app-wx"),
+    ]
+    for channel_type, factory, typ, app_id in cases:
+        cfg = ChannelConfig(type=typ, raw={"app_id": app_id, "app_secret": "sec"},
+                            installation_id=f"i-{app_id}", scope=Scope.USER)
+        ch = factory(cfg)
+        assert ch is not None, channel_type
+        ch._seen_loader()
+        ch._seen_persist("m-wire")
+        ch._seen_cleanup()
+        identity = f"inst-{app_id}"
+        assert ("load", identity, channel_type) in calls, calls
+        assert ("persist", identity, "m-wire", channel_type) in calls, calls
+        assert ("cleanup", identity, channel_type) in calls, calls

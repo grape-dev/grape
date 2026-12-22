@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import threading
 import time
 from src.kernel.issue_ident import native_issue_number
@@ -16,35 +15,36 @@ log = logging.getLogger(__name__)
 from src.domains.mgmt import public as _mgmt_public
 from src.kernel.user_ids import norm_uid
 from src.kernel import im_dedup_metrics as dedup_metrics
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 _TABLE = "grape_t_channel_outbound_card"
 
 # 保留期（20261113 性能整改）：sent/failed/expired 超过 N 天物理删除，防止表无限增长。
-POLL_INTERVAL = float(os.environ.get("GRAPE_IM_OUTBOX_POLL_INTERVAL", "1.0") or 1.0)
+POLL_INTERVAL = env_positive_float("GRAPE_IM_OUTBOX_POLL_INTERVAL", 1.0)
 # 空闲退避上限（Issue #7728）：连续空轮询后 polling 间隔逐步拉长到此上界，
 # 有新行入队（同进程推送唤醒）或认领到行时立即恢复 POLL_INTERVAL。
 # 值待决策：<undecided: 需要空轮询占比与跨进程投递延迟分布测量>；
 # 登记见 docs/issue-7728/pending-values.md。
-MAX_IDLE_POLL_INTERVAL = float(
-    os.environ.get("GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL", "5.0") or 5.0)
+MAX_IDLE_POLL_INTERVAL = env_positive_float(
+    "GRAPE_IM_OUTBOX_MAX_IDLE_POLL_INTERVAL", 5.0)
 # 租约归属读缓存 TTL：空转轮询每秒重查 lease_owned_installations_by_owner 没有收益，
 # 租约变更最迟在 TTL 后生效（远小于租约扫描 30s 周期）。
 # 值待决策：<undecided: 需要租约变更频率与错认领影响测量>；
 # 登记见 docs/issue-7728/pending-values.md。
-OWNED_CACHE_TTL_SECONDS = float(
-    os.environ.get("GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS", "5.0") or 5.0)
+OWNED_CACHE_TTL_SECONDS = env_positive_float(
+    "GRAPE_IM_OUTBOX_OWNED_CACHE_TTL_SECONDS", 5.0)
 # 过期行翻转在 run_once 中按轮降频；TTL_SECONDS=600s，无需每秒扫全表。
 # 值待决策：<undecided: 需要过期行等待时间分布测量>；
 # 登记见 docs/issue-7728/pending-values.md。
-EXPIRE_EVERY_ROUNDS = int(
-    os.environ.get("GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS", "10") or 10)
+EXPIRE_EVERY_ROUNDS = env_positive_int(
+    "GRAPE_IM_OUTBOX_EXPIRE_EVERY_ROUNDS", 10)
 BATCH_LIMIT = 50
 MAX_ATTEMPTS = 5
 RETRY_BACKOFF = (1, 2, 4, 8)
 CONSUMER_BACKOFF_STEPS = (1, 2, 4)
 TTL_SECONDS = 600
 
-RETENTION_DAYS = int(os.environ.get("GRAPE_IM_OUTBOX_RETENTION_DAYS", "7") or 7)
+RETENTION_DAYS = env_positive_int("GRAPE_IM_OUTBOX_RETENTION_DAYS", 7)
 PURGE_LIMIT = 500
 # 渠道暂停（Issue #3799）行回 pending 的最小退避：暂停期不投递，但行必须离开
 # 「每秒可认领」状态，否则 1s 轮询每轮认领+释放同一行（PR #1983 R2 复审 Required）。

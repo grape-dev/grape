@@ -6827,7 +6827,8 @@ def inbound_dedup_apply_batch(ops: list[tuple]) -> int:
     """批量落库去重位变更，单事务提交。
 
     ops 每项为 (installation_id, message_id, state, claim_token)；
-    state='deleted' 删除该位，'marked' 存在则更新、不存在则插入，'claimed' 幂等插入。
+    state='deleted' 删除该位，'marked' 仅更新已有 claim（已删除的行不得复活），
+    'claimed' 幂等插入。
     """
     if not ops:
         return 0
@@ -6840,16 +6841,10 @@ def inbound_dedup_apply_batch(ops: list[tuple]) -> int:
                     "WHERE installation_id=? AND message_id=?",
                     (installation_id, message_id))
             elif state == "marked":
-                cur = c.execute(
+                c.execute(
                     "UPDATE grape_t_channel_inbound_dedup SET state='marked', claim_token='' "
                     "WHERE installation_id=? AND message_id=?",
                     (installation_id, message_id))
-                if int(getattr(cur, "rowcount", 0) or 0) <= 0:
-                    c.execute(
-                        "INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "
-                        "(installation_id, message_id, state, claim_token) "
-                        "VALUES (?,?, 'marked', '')",
-                        (installation_id, message_id))
             else:
                 c.execute(
                     "INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "

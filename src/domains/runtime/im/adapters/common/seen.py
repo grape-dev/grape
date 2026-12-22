@@ -8,11 +8,11 @@ stays deduplicated across restarts and never leaks across channels.
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Any, Callable, Iterable, Optional
 
 from src.kernel import im_seen_metrics as seen_metrics
+from src.kernel.env_values import env_positive_float
 
 log = logging.getLogger(__name__)
 
@@ -22,8 +22,8 @@ SEEN_MAX = 2000
 # 值待决策：<undecided: 需要 IM 去重落库可容忍延迟与进程崩溃丢失窗口的测量>；
 # 该值决定重复消息可容忍窗口与进程崩溃后的丢失窗口，调整前先补齐测量
 # （登记见 docs/issue-7728/pending-values.md）。
-SEEN_FLUSH_INTERVAL_SECS = float(
-    os.environ.get("GRAPE_IM_SEEN_FLUSH_INTERVAL", "3.0") or 3.0)
+SEEN_FLUSH_INTERVAL_SECS = env_positive_float(
+    "GRAPE_IM_SEEN_FLUSH_INTERVAL", 3.0)
 
 
 def trim_seen(seen: dict, max_size: int = SEEN_MAX) -> None:
