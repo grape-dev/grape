@@ -86,8 +86,13 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
     if q:
         # 只做前缀匹配，避免 180 天审计表上 `%q%` 全表扫描；索引见 store.ensure_schema。
         like = f"{str(q).strip()}%"
-        where.append("(event_type LIKE ? OR operation_id LIKE ? OR route LIKE ? "
-                     "OR target_id LIKE ?)")
+        # UNION 各列子查询独立命中各自索引，避免跨列 OR 退化；UNION 同时去重。
+        where.append(
+            "id IN (SELECT id FROM audit_logs WHERE event_type LIKE ? "
+            "UNION SELECT id FROM audit_logs WHERE operation_id LIKE ? "
+            "UNION SELECT id FROM audit_logs WHERE route LIKE ? "
+            "UNION SELECT id FROM audit_logs WHERE target_id LIKE ?)"
+        )
         params.extend([like] * 4)
     cursor = _as_int(after_id, 0) if after_id not in (None, "") else 0
     if cursor > 0:
