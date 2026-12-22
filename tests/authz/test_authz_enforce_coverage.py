@@ -152,8 +152,7 @@ def test_coverage_script_separates_guard_layer(monkeypatch):
     # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
     res = subprocess.run(
         [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
-        # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
-        capture_output=True, text=True, timeout=180, env=env,  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
+        capture_output=True, text=True, timeout=180, env=env,
     )
     role = next(line for line in res.stdout.splitlines() if line.startswith("org.role "))
     assert role.split()[1] == "0/0/0"
@@ -167,8 +166,7 @@ def test_coverage_script_passes():
     # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
     res = subprocess.run(
         [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
-        # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
-        capture_output=True, text=True, timeout=180, env=env,  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。  # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
+        capture_output=True, text=True, timeout=180, env=env,
     )
     assert res.returncode == 0, res.stderr[-2000:]
     assert "RESULT: PASS" in res.stdout

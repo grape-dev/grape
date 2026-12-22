@@ -159,8 +159,8 @@ def remove_member(org_id: str, user_id: str) -> None:
         log.warning(f"authz remove_member failed org={org_id} user={user_id}: {exc}")
 
 
-def purge_org(org_id: str) -> None:
-    """删除组织后撤销该 org 及其仓库 scope 的所有 active 绑定。"""
+def purge_org(org_id: str, operator_id: str = "system") -> None:
+    """删除组织后撤销该 org 及其仓库 scope 的所有 active 绑定，并写审计留痕。"""
     if not org_id:
         return
     try:
@@ -171,6 +171,7 @@ def purge_org(org_id: str) -> None:
             " active_flag=NULL WHERE status='active' AND (scope_ref=? OR scope_ref LIKE ?)",
             (t, t, f"org:{org_id}", f"org:{org_id}/repo:%"),
         )
+        revoked = int(cur.rowcount or 0)
         # 版本水位 +1：撤销后下一次判定立即失效
         row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
         try:
@@ -179,6 +180,13 @@ def purge_org(org_id: str) -> None:
             version = 1
         c.execute("REPLACE INTO grape_t_auth_meta(k,v) VALUES('binding_version',?)", (str(version),))
         c.commit()
-        log.info(f"authz purge_org org={org_id} revoked={cur.rowcount}")
+        log.info(f"authz purge_org org={org_id} revoked={revoked}")
+        # C3：组织删除触发的批量撤销必须进 append-only 审计链（事件类型已登记）。
+        service._audit_change("authz_org_purged", {
+            "org_id": org_id,
+            "scope": f"org:{org_id}",
+            "revoked_bindings": revoked,
+            "operator_id": str(operator_id or "system"),
+        })
     except Exception as exc:  # noqa: BLE001
         log.warning(f"authz purge_org failed org={org_id}: {exc}")

@@ -986,8 +986,10 @@ def check_repo_access(user: dict, repo_key: str) -> None:
 
 
 # 读守卫影子观察缓存：仅用于 shadow 模式去重，不影响任何判定结果。
-# rationale: 60s 去重窗口，避免同一请求在 shadow 观察时重复访问 PDP（docs/issue-6971）。
+# <undecided: 需要影子模式请求重复率与 PDP 延迟测量>；60s 仅为去重观察窗口的暂定值。
 _READ_SHADOW_TTL_S = 60
+# <undecided: 需要影子缓存命中率与内存上限测量>。
+_READ_SHADOW_CACHE_MAX = 1024
 _READ_SHADOW_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
 _READ_SHADOW_LOCK = threading.Lock()
 
@@ -1019,7 +1021,7 @@ def _observe_read_shadow(user: dict, capability: str, repo_key: str, source: str
         log.warning(f"[AUTHZ_READ] shadow observe failed cap={capability} repo={repo_key}: {exc}")
         return
     with _READ_SHADOW_LOCK:
-        if len(_READ_SHADOW_CACHE) > 1024:
+        if len(_READ_SHADOW_CACHE) > _READ_SHADOW_CACHE_MAX:
             _READ_SHADOW_CACHE.clear()
         _READ_SHADOW_CACHE[cache_key] = (now + _READ_SHADOW_TTL_S, res)
     if not res.get("allow"):

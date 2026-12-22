@@ -38,3 +38,30 @@ def test_membership_sync_owner_and_roles(tmp_path, monkeypatch):
                     if b.get("status") == "active"]
     finally:
         db.reset()
+
+
+def test_purge_org_writes_registered_audit_event(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
+    from src.domains.authz import db, membership_sync, service
+    import src.domains.mgmt.auth.audit as audit_mod
+
+    recorded = []
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda event_type, **kw: recorded.append((event_type, kw)))
+    db.reset()
+    db.init()
+    service.seed_min()
+    try:
+        service.upsert_subject("grape:u-1", "human")
+        service.grant("grape:u-1", "org-owner", "org:org-9", granted_by="system")
+        service.grant("grape:u-1", "repo-admin", "org:org-9/repo:R", granted_by="system")
+        recorded.clear()
+        membership_sync.purge_org("org-9", operator_id="u-admin")
+    finally:
+        db.reset()
+    assert "authz_org_purged" in audit_mod.EVENT_TYPES
+    assert recorded == [("authz_org_purged", {
+        "operator_id": "u-admin",
+        "detail": {"org_id": "org-9", "scope": "org:org-9",
+                   "revoked_bindings": 2, "operator_id": "u-admin"},
+    })]

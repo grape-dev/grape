@@ -298,7 +298,7 @@ def update_org(org_id: str, name: str | None = None,
         return c.fetchone() is not None
 
 
-def delete_org(org_id: str) -> bool:
+def delete_org(org_id: str, operator_id: str = "system") -> bool:
     """删除组织（个人组织不可删）。"""
     with db_lock:
         c = db.cursor()
@@ -314,7 +314,7 @@ def delete_org(org_id: str) -> bool:
         db.commit()
         _sync = _authz_sync()
         if _sync:
-            _sync.purge_org(org_id)
+            _sync.purge_org(org_id, operator_id=operator_id)
         return True
 
 

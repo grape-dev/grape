@@ -584,7 +584,10 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
     from src.domains.mgmt.org_provision import delete_org_with_cleanup
 
     try:
-        cleanup = delete_org_with_cleanup(org_id, delete_remote_repo=True)
+        cleanup = delete_org_with_cleanup(
+            org_id, delete_remote_repo=True,
+            operator_id=str(user.get("id") or "system"),
+        )
     except HTTPException:
         raise
     except Exception as e:
