@@ -96,7 +96,8 @@ def grape_context_target_upsert(target_key: str, enabled: bool,
             if existing:
                 c.execute(
                     "UPDATE grape_t_grape_context_target SET enabled=?, sources_json=?, "
-                    "base_branch=?, updated_at=? WHERE target_key=?",
+                    "base_branch=?, publish_state='', publish_attempts=0, "
+                    "publish_next_retry_at=0, last_error='', updated_at=? WHERE target_key=?",
                     (1 if enabled else 0, sources_json, base_branch, now, target_key))
                 db.commit()
                 return grape_context_target_get(target_key) or _empty_target(target_key, now)
@@ -151,6 +152,32 @@ def grape_context_target_record_publish_failure(target_key: str, delay_seconds: 
             "publish_next_retry_at=?, last_error=?, updated_at=? WHERE target_key=?",
             (attempts, float(now) + float(delay_seconds), _truncate(error), _utc_now(), target_key))
         db.commit()
+
+
+def grape_context_target_record_publish_permanent_failure(target_key: str,
+                                                          error: str) -> None:
+    from src.kernel.owner_db import db_pair
+
+    db, lock = db_pair("mgmt")
+    with lock:
+        c = db.cursor()
+        c.execute("SELECT publish_attempts FROM grape_t_grape_context_target WHERE target_key=?",
+                  (target_key,))
+        row = _row(c)
+        if not row:
+            return
+        attempts = int(row.get("publish_attempts") or 0) + 1
+        c.execute(
+            "UPDATE grape_t_grape_context_target SET publish_state='failed_permanent', "
+            "publish_attempts=?, publish_next_retry_at=0, last_error=?, updated_at=? "
+            "WHERE target_key=?",
+            (attempts, _truncate(error), _utc_now(), target_key))
+        db.commit()
+
+
+def grape_context_target_publish_blocked(target_key: str) -> bool:
+    row = grape_context_target_get(target_key)
+    return bool(row and row.get("publish_state") == "failed_permanent")
 
 
 def grape_context_target_clear_publish_failure(target_key: str) -> None:
