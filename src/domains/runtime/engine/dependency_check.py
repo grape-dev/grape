@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger("devops-bot")
@@ -42,6 +43,25 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
     "workspace git dir is missing (the worktree was never created). This is not a "
     "read-only session: provision a preset worktree with a valid .git, or rebuild the "
     "workspace before running git/build commands (Issue #3482).")
+
+# ===================== Issue #7697：Android 构建任务的工具链快失败 =====================
+# 容器入口的预检只写一行告警：缺工具链不是启动阻断条件。真正被浪费的是构建阶段——
+# 缺分发包/SDK 时 gradlew 要么从公网拉包、要么跑满构建超时，任务白占着执行池若干分钟
+# 才记 BLOCKED。判定只走 scripts/check_gradle_android_env.py 的退出码，本模块不复制
+# 它的判据（工具链口径只在那个脚本里变化）。
+ANDROID_TOOLCHAIN_CHECKER = "scripts/check_gradle_android_env.py"
+ANDROID_GRADLE_BUILD_FILES = (
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+# Android 插件声明即「需要 SDK」的判据：普通 JVM Gradle 工程同样要 JDK 与分发包，
+# 但不需要 android-<sdk>/build-tools，按「是 Gradle 工程」一律要求会把它们全部拦掉。
+ANDROID_GRADLE_PLUGINS = (
+    "com.android.application", "com.android.library", "com.android.test",
+    "com.android.dynamic-feature")
+# 模块常见于根目录下一层（settings.gradle 的 include），再深一层覆盖嵌套模块。
+ANDROID_PROJECT_SCAN_DEPTH = 2
+ANDROID_PROJECT_SKIP_DIRS = ("build", "node_modules")
+ANDROID_BUILD_FILE_READ_LIMIT = 256 * 1024
+ANDROID_TOOLCHAIN_CHECK_TIMEOUT = 30.0
 
 
 class LLMCredentialInjectionError(Exception):
@@ -190,7 +210,104 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     log.info(f"Dependency check OK for task={tid} agent={agent_type} engine={engine_name}")
 
 
-def validate_workspace_execution_env(task: dict, env: dict | None = None) -> None:
+def _android_checker_path() -> str:
+    """定位镜像/源码树里的预检脚本；找不到返回空串（调用方跳过，不据此判缺失）。"""
+    candidates: list[Path] = []
+    app_root = str(os.environ.get("GRAPE_APP_ROOT") or "").strip()
+    if app_root:
+        candidates.append(Path(app_root) / ANDROID_TOOLCHAIN_CHECKER)
+    # src/domains/runtime/engine/dependency_check.py → 仓库根 / 镜像内的 /app
+    candidates.append(Path(__file__).resolve().parents[4] / ANDROID_TOOLCHAIN_CHECKER)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH) -> bool:
+    """工作区是否是 Android 构建：Gradle 构建脚本里声明了 Android 插件。
+
+    只看插件声明，不看目录名与仓库名——判定对象是「这次构建需不需要 Android SDK」，
+    项目叫什么与它无关。
+    """
+    try:
+        base = Path(cwd)
+    except TypeError:
+        return False
+    if not base.is_dir():
+        return False
+    level = [base]
+    for _ in range(max(depth, 1)):
+        next_level: list[Path] = []
+        for cur in level:
+            for name in ANDROID_GRADLE_BUILD_FILES:
+                build_file = cur / name
+                if not build_file.is_file():
+                    continue
+                try:
+                    with open(build_file, "r", encoding="utf-8", errors="replace") as fh:
+                        text = fh.read(ANDROID_BUILD_FILE_READ_LIMIT)
+                except OSError:
+                    continue
+                if any(plugin in text for plugin in ANDROID_GRADLE_PLUGINS):
+                    return True
+            try:
+                for entry in cur.iterdir():
+                    if (entry.is_dir() and not entry.name.startswith(".")
+                            and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
+                        next_level.append(entry)
+            except OSError:
+                continue
+        level = next_level
+        if not level:
+            break
+    return False
+
+
+def android_toolchain_missing(task: dict, env: dict | None = None, cwd: str = "",
+                              run=None) -> str:
+    """Android 构建任务缺工具链时返回一条诊断，否则返回空串。
+
+    诊断带上预检脚本给出的 component/expected/hint 与 ``code=env_missing``，让任务失败原因
+    与容器入口那条告警同源；其余工程（含普通 JVM Gradle）零副作用，不做任何判定。
+    """
+    env = env if isinstance(env, dict) else {}
+    cwd = cwd or str(task.get("cwd") or "")
+    if not cwd or not is_android_gradle_project(cwd):
+        return ""
+    checker = _android_checker_path()
+    if not checker:
+        log.warning(f"android toolchain preflight skipped: {ANDROID_TOOLCHAIN_CHECKER} "
+                    f"not found (task={task.get('id', '')})")
+        return ""
+    if run is None:
+        def run(argv, timeout):
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                                  check=False, env={**os.environ, **env})
+    try:
+        proc = run([sys.executable, checker, "--json"], ANDROID_TOOLCHAIN_CHECK_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 - 预检自身故障不阻断任务，交给构建阶段暴露
+        log.warning(f"android toolchain preflight failed to run (skipped, "
+                    f"task={task.get('id', '')}): {exc}")
+        return ""
+    if int(getattr(proc, "returncode", 1) or 0) == 0:
+        return ""
+    detail = {}
+    try:
+        detail = json.loads(getattr(proc, "stdout", "") or "{}")
+    except Exception:  # noqa: BLE001 - 非 JSON 出参只留原始首行
+        detail = {}
+    component = str(detail.get("component") or "toolchain")
+    expected = str(detail.get("expected") or "")
+    hint = str(detail.get("hint") or (getattr(proc, "stdout", "") or "").strip()[:200])
+    return (
+        f"Android build toolchain unavailable (code=env_missing, component={component}, "
+        f"expected={expected}, exit={getattr(proc, 'returncode', '?')}, task={task.get('id', '')}, "
+        f"agent={task.get('agent_type', '')}): {hint}")
+
+
+def validate_workspace_execution_env(task: dict, env: dict | None = None,
+                                     cwd: str = "") -> None:
     env = env if isinstance(env, dict) else {}
     tid = task.get("id", "")
     agent_type = task.get("agent_type") or ""
@@ -225,6 +342,12 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None) -> Non
             f"(task={tid}, repo={env.get('GRAPE_MAVEN_REPO_LOCAL') or '?'}, "
             f"reason={env.get('GRAPE_MAVEN_REPO_READONLY_REASON') or 'read-only'})")
         missing.append(_MAVEN_READONLY_DEGRADE_HINT)
+
+    # Issue #7697：Android 构建缺工具链时在此收口（env_missing），不让一次注定超时的
+    # 构建占住执行池；非 Android 工程不产生任何判定。
+    _android_missing = android_toolchain_missing(task, env, cwd=cwd)
+    if _android_missing:
+        missing.append(_android_missing)
 
     if missing:
         log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "

@@ -1118,7 +1118,8 @@ if (_delivery_ctx or _pr_num) else "",
             DependencyError as _WsDepError, validate_workspace_execution_env,
         )
         validate_workspace_execution_env(
-            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id}, env_extra)
+            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id}, env_extra,
+            cwd=str(ws or ""))
     except _WsDepError as _wsde:
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")

@@ -20,7 +20,7 @@ set -eu
 # OAuth 回调起不来。`single` 只是托管引导的写盘口径，不改 main:app 的域/DDL/契约归属：
 # 它在 kernel 的域判定里判不出域（与未设角色一致），openapi_merge 仍按 legacy 合并四进程契约。
 #
-# 角色解析先于下面的托管惰性短路：worker 的工具链预检与是否接管托管无关，
+# 角色解析先于托管惰性短路：worker 的工具链预检与是否接管托管无关，
 # 未配置平台变量（自建/四服务 compose）时同样要执行。
 DEFAULT_ROLE="single"
 ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"

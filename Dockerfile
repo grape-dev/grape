@@ -196,13 +196,14 @@ ENV GRADLE_USER_HOME=/opt/gradle-user-home \
 RUN if [ "${GRAPE_PROCESS}" = "worker" ] && [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
       apt-get update \
       && apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip \
-      && rm -rf /var/lib/apt/lists/*; \
-      GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
-      ANDROID_CMDLINE_TOOLS_URL="${ANDROID_CMDLINE_TOOLS_URL}" \
-      HTTP_TIMEOUT="${HTTP_TIMEOUT}" HTTP_RETRY="${HTTP_RETRY}" \
-        bash /app/scripts/install-android-toolchain.sh --prefix /opt \
-        || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; \
-      chown -R grape:grape /opt/gradle-user-home /opt/android-sdk 2>/dev/null || true; \
+      && rm -rf /var/lib/apt/lists/* \
+      && { GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
+           ANDROID_CMDLINE_TOOLS_URL="${ANDROID_CMDLINE_TOOLS_URL}" \
+           HTTP_TIMEOUT="${HTTP_TIMEOUT}" HTTP_RETRY="${HTTP_RETRY}" \
+             bash /app/scripts/install-android-toolchain.sh --prefix /opt \
+           || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; } \
+      && if [ -d /opt/gradle-user-home ]; then chown -R grape:grape /opt/gradle-user-home; fi \
+      && if [ -d /opt/android-sdk ]; then chown -R grape:grape /opt/android-sdk; fi \
     fi
 
 USER grape

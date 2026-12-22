@@ -28,10 +28,19 @@
 3. `scripts/android_preflight.sh`（新增，source 使用）
    - `android_toolchain_preflight <role>`：非 worker 直接返回；脚本位置固定
      `$GRAPE_APP_ROOT/scripts/check_gradle_android_env.py`（镜像内 `/app/scripts`）。
-   - 预检非零只输出一行 `warning:`，恒返回 0——缺工具链不是启动阻断条件。
+   - 预检非零只输出一行 `warning:`，恒返回 0——启动阶段缺工具链不是阻断条件。
+
+3b. `src/domains/runtime/engine/dependency_check.py`（运行期的硬判定）
+   - 工作区是 Android 构建（Gradle 脚本声明 `com.android.*` 插件）时，任务启动前消费
+     `check_gradle_android_env.py` 的退出码；缺失按 `DependencyError` 收口并带
+     `code=env_missing`/`component`/`expected`/`hint`。普通 JVM Gradle 工程不判定。
+   - 两个装配点（`agent.py` / `direct_executor.py`）共用 `validate_workspace_execution_env`，
+     结束的是「缺工具链 → 跑满构建超时」这条路径。
 
 4. `deploy/Dockerfile`
-   - apt 层补 `openjdk-17-jdk-headless unzip`（与既有 gcc/g++/git/curl 合并层）。
+   - apt 层补 `openjdk-17-jdk-headless unzip`，与工具链预置层同受 `GRAPE_PROCESS` 开关约束
+     （默认 `worker`：compose 四个服务共用该镜像；不跑 worker 的镜像传 `--build-arg
+     GRAPE_PROCESS=server` 省掉 JDK 与 SDK）。包安装失败即构建失败，best-effort 只覆盖安装脚本。
    - 新增 build-arg：`GRADLE_VERSION/GRADLE_DIST_URL/ANDROID_COMPILE_SDK/ANDROID_BUILD_TOOLS/
      ANDROID_CMDLINE_TOOLS_URL/HTTP_TIMEOUT/HTTP_RETRY/INSTALL_ANDROID_TOOLCHAIN`；
      版本类 build-arg 同时写运行期 `ENV`（预检只读 ENV）。
@@ -68,6 +77,10 @@
       桩 sdkmanager 完成 SDK 落盘后预检判 ok（安装与预检同口径）；失败路径 warning + 标记。
     - 入口接线：按镜像布局物化 `$APP_ROOT/scripts` 与入口脚本后真实执行，
       worker 触发预检（stub 标记文件）、非 worker 不触发、helper 缺失只告警。
+    - 任务接线：Android 工作区 + 缺工具链 → `validate_workspace_execution_env` 抛
+      `DependencyError`（含 `code=env_missing`）；工具链齐备放行；普通 JVM Gradle 工程放行。
+    - 角色开关：`deploy/Dockerfile` 的 `GRAPE_PROCESS` 默认值，以及包安装层与工具链层各自的
+      角色条件。
 
 ## 测试 seam
 

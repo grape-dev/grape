@@ -10,6 +10,10 @@ ARG TEMPLATES_REF=main
 
 # Issue #7697：worker 预置 Gradle 8.13 分发包与 Android SDK 35。版本/端点/超时重试可用
 # --build-arg 覆盖；INSTALL_ANDROID_TOOLCHAIN=false 可跳过整个预置层。
+# 工具链与 JDK/unzip 只随 worker 镜像装，角色口径与根 Dockerfile 的 GRAPE_PROCESS 一致。
+# 本镜像默认按 worker 构建：deploy/docker-compose.yml 的服务共用这一个镜像，worker 必须有
+# JDK/Gradle/SDK；确定不跑 worker 的镜像传 --build-arg GRAPE_PROCESS=server 省掉这些层。
+ARG GRAPE_PROCESS=worker
 ARG GRADLE_VERSION=8.13
 ARG GRADLE_DIST_URL=
 ARG ANDROID_COMPILE_SDK=35
@@ -29,11 +33,15 @@ ENV GRADLE_VERSION=${GRADLE_VERSION} \
 # 系统依赖——gcc/g++ 编译 C 扩展（bcrypt/cffi 等）
 # git/curl/ca-certificates：模板同步（scripts/sync_templates.sh 走 git clone）、
 # 配置种子兜底下载、TLS 证书链
-# openjdk-17-jdk-headless + unzip：Gradle 8.13 与 sdkmanager 需要 JVM（基线 slim 无 JDK），
-# cmdline-tools 解包需要 unzip
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ git curl ca-certificates openjdk-17-jdk-headless unzip && \
-    rm -rf /var/lib/apt/lists/*
+# openjdk-17-jdk-headless + unzip 只随 worker 镜像装（见下方 GRAPE_PROCESS 开关）：
+# Gradle 与 sdkmanager 需要 JVM（基线 slim 无 JDK），cmdline-tools 解包需要 unzip。
+# 这些包缺失即构建失败——工具链的 best-effort 只覆盖其后的安装脚本，不覆盖这里。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc g++ git curl ca-certificates \
+ && if [ "${GRAPE_PROCESS}" = "worker" ]; then \
+      apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip; \
+    fi \
+ && rm -rf /var/lib/apt/lists/*
 
 # Issue #7697：Android/Gradle 预置层独立于后续代码 COPY，脚本单独 COPY 以复用构建缓存。
 # 失败时脚本打印 warning 并写 /opt/android-sdk/.install-failed 标记；不阻断镜像构建，
@@ -44,7 +52,7 @@ ENV ANDROID_SDK_ROOT=/opt/android-sdk
 ENV PATH=/opt/bin:${PATH}
 COPY scripts/install-android-toolchain.sh /usr/local/bin/install-android-toolchain.sh
 RUN chmod +x /usr/local/bin/install-android-toolchain.sh \
-    && if [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
+    && if [ "${GRAPE_PROCESS}" = "worker" ] && [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
          GRADLE_VERSION="${GRADLE_VERSION}" \
          GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
          ANDROID_COMPILE_SDK="${ANDROID_COMPILE_SDK}" \
@@ -55,7 +63,7 @@ RUN chmod +x /usr/local/bin/install-android-toolchain.sh \
          bash /usr/local/bin/install-android-toolchain.sh --prefix /opt \
          || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; \
        else \
-         echo "warning: android toolchain install skipped by INSTALL_ANDROID_TOOLCHAIN=${INSTALL_ANDROID_TOOLCHAIN}"; \
+         echo "warning: android toolchain not installed (GRAPE_PROCESS=${GRAPE_PROCESS} INSTALL_ANDROID_TOOLCHAIN=${INSTALL_ANDROID_TOOLCHAIN})"; \
        fi
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
