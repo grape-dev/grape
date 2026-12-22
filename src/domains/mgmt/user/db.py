@@ -1629,9 +1629,10 @@ def get_skill_md(user_id: int, skill_name: str) -> str | None:
                 return f.read()
     return None
 
-def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id: int = 0,
+def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
+                     webhook_id: "int | None" = None,
                      bot_gitcode_token: str = "", gitcode_webhook_token: str = "",
-                     bot_username: str = "", dev_scene: str = "",
+                     bot_username: "str | None" = None, dev_scene: "str | None" = None,
                      github_webhook_token: str = "", bot_github_token: str = "",
                      org_id: str = "", host_user_id: str = "", webhook_secret: str = "",
                      webhook_url: str = "", **extra_cols) -> bool:
@@ -1642,6 +1643,10 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
     webhook_secret: Issue #372 路径 B webhook 验证密钥（随机生成，与 token 解耦）。
     webhook_url: Issue #4241 本次实际注册到 VCS 的 hook（全路径），作为地址漂移
         判定基线；传空串保留存量值（未迁移库无该列时静默跳过，不阻断主写）。
+    Issue #7632 保留哨兵：``webhook_id`` / ``dev_scene`` / ``bot_username`` 不传或传
+        ``None`` 表示「本次写入不改动存量值」（UPDATE 保留、INSERT 落默认空值）。
+        托管失败兜底注册与未涉及身份字段的写库不得清零既有值；显式 ``0`` / ``""``
+        仍是清零语义，彻底解除托管清空 hook 与密钥走 ``clear_managed_webhook_state``。
     """
     from src.kernel.repo_key import to_repo_key, from_repo_key
     repo_key = to_repo_key(repo_key)
@@ -1726,11 +1731,20 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             # 调用方传空串时保留已有值（防止 B→A 升级后二次调用覆盖 bot token / webhook 密钥）。
             c.execute(
                 "SELECT host_user_id, webhook_secret, bot_gitcode_token, bot_github_token, "
-                "COALESCE(org_id, '') "
+                "COALESCE(org_id, ''), COALESCE(webhook_id, 0), "
+                "COALESCE(dev_scene, ''), COALESCE(bot_username, '') "
                 "FROM managed_repos WHERE repo_key=?", (repo_key,))
             existing = c.fetchone()
             if existing:
                 _secret_before = str(existing[1] or "")
+                # Issue #7632：None 保留哨兵——失败兜底注册不得清零存量（清零不可逆，
+                # 正是托管失败仓永久不可用的根因）；显式 0/"" 仍是清零语义。
+                _hook_id_final = (int(existing[5] or 0) if webhook_id is None
+                                  else int(webhook_id or 0))
+                _dev_scene_final = (str(existing[6] or "") if dev_scene is None
+                                    else (dev_scene or ""))
+                _bot_username_final = (str(existing[7] or "") if bot_username is None
+                                       else (bot_username or ""))
                 # 已有记录——UPDATE（不覆盖 host_user_id/webhook_secret/bot_token，除非调用方显式传非空值）
                 _existing_host = existing[0] or ""
                 # R14.15: 路径 A 成功时（调用方传 bot_token 非空 + host_user_id 空）显式清空，
@@ -1772,8 +1786,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=?, host_user_id=?, webhook_secret=?"
                         f"{', ' + ', '.join(_extra_cols_sql) if _extra_cols_sql else ''} WHERE repo_key=?",
-                        (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, _final_org, _final_host, _final_secret,
+                        (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                         _bot_username_final, _final_org, _final_host, _final_secret,
                          *_extra_vals, repo_key))
                 except Exception:
                     # 列不存在时降级（兼容未迁移的库）——此时 webhook_secret 未写入，
@@ -1782,22 +1796,26 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     c.execute(
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=? WHERE repo_key=?",
-                        (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, _final_org, repo_key))
+                        (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                         _bot_username_final, _final_org, repo_key))
             else:
                 # 无记录——INSERT（S82：凭据列冻结，写 ''，凭据唯一权威=grape_t_repo_credentials）
+                # Issue #7632：INSERT 没有「保留已有值」语义，None 哨兵按默认空值落库。
+                _hook_id_insert = 0 if webhook_id is None else int(webhook_id or 0)
+                _dev_scene_insert = "" if dev_scene is None else (dev_scene or "")
+                _bot_username_insert = "" if bot_username is None else (bot_username or "")
                 try:
                     c.execute(
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id, host_user_id, webhook_secret"
                         f"{', ' + ', '.join(_extra.keys()) if _extra else ''}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                         f"{', ' + ', '.join(['?'] * len(_extra)) if _extra else ''})",
-                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
+                        (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
                 except Exception:
                     # 列不存在时降级——同上，webhook_secret 未写入
                     _final_secret = _secret_before
                     c.execute(
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id))
+                        (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id))
             # Issue #4241：记录本次实际注册的 hook 地址（漂移判定基线）。独立
             # UPDATE + 列缺失静默跳过——不改变主写语义，也不影响未迁移库。
             if webhook_url:
@@ -2017,26 +2035,24 @@ def set_host_status(repo_key: str, status: str = "", step: str = "", error: str 
         log.warning(f"Set host status failed: {e}")
 
 
+def get_managed_repo_owner_row_strict(repo_key: str) -> "dict | None":
+    """读单行托管归属；**读取失败向上抛**，不把 DB 故障伪装成「没有这一行」。
 
-def get_managed_repo_owner_row(repo_key: str) -> "dict | None":
-    """读单行托管归属（repo_key/org_id/host_user_id/host_status/webhook_id）。
-
-    托管前置校验用（Issue #3580 G2）：判断该仓库是否已被他人/他组织托管。
-    不存在返回 None；读取异常按"无归属信息"返回 None（不阻断托管主流程）。
+    Issue #7632 复审 P2：``get_managed_repo_owner_row`` 在 except 里 return None，
+    调用方无法区分「未注册 / 无行」与「读失败」——归属闸门在 DB 抖动时会拿到空行，
+    把「不可判定」当成「无托管人」放行。需要 fail-closed 的守卫（接管/认领/修复
+    托管/写长期凭据）用本函数：行不存在仍返回 ``None``（这是确定结论），读取异常
+    向上抛，由调用方翻成 403/503。
     """
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute(
-                "SELECT repo_key, repo_owner, repo_name, webhook_id, org_id, "
-                "host_user_id, host_status FROM managed_repos WHERE repo_key=? LIMIT 1",
-                (repo_key,))
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get managed repo owner row failed: {e}")
-        return None
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "SELECT repo_key, repo_owner, repo_name, webhook_id, org_id, "
+            "host_user_id, host_status FROM managed_repos WHERE repo_key=? LIMIT 1",
+            (repo_key,))
+        row = c.fetchone()
     if not row:
         return None
     return {"repo_key": row[0], "repo_owner": row[1], "repo_name": row[2],
@@ -2248,7 +2264,9 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             "COALESCE(m.vcs_status,''), COALESCE(m.vcs_missing_since,''), "
             "COALESCE(m.vcs_last_error_code,''), COALESCE(m.vcs_next_probe_at,''), "
             # Issue #4241：实际注册 hook 地址（webhook 三态判定基线）
-            "COALESCE(m.webhook_url,'') "
+            "COALESCE(m.webhook_url,''), "
+            # 复审 CS1-17：探活要判「是否托管过」，必须投影托管人，否则该条件恒假
+            "COALESCE(m.host_user_id,'') "
             "FROM managed_repos m "
             "LEFT JOIN user_repos u ON u.repo_key=m.repo_key AND u.user_id=? "
             "LEFT JOIN organization o ON o.id=m.org_id "
@@ -2269,32 +2287,37 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
                 "COALESCE(host_status,''), COALESCE(org_id,''), '', COALESCE(is_org_repo,0), "
                 "COALESCE(vcs_status,''), COALESCE(vcs_missing_since,''), "
                 "COALESCE(vcs_last_error_code,''), COALESCE(vcs_next_probe_at,''), "
-                "COALESCE(webhook_url,'') "
+                "COALESCE(webhook_url,''), COALESCE(host_user_id,'') "
                 "FROM managed_repos ORDER BY full_name")
         rows = c.fetchall()
         # autocommit=False 下 SELECT 会打开事务，同线程连接后续 SELECT 看到旧快照。
         # commit 释放事务，确保下次查询看到最新数据（修复 /repo 返回老列表）。
         _mg_db.commit()
-        return [{
-            "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
-            "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
-            "bot_gitcode_token": r[5] or "", "gitcode_webhook_token": r[6] or "",
-            "bot_username": r[7] or "", "created_at": r[8],
-            "is_join": bool(r[9]), "is_admin": bool(r[10]),
-            "host_status": (r[11] or "") if len(r) > 11 else "",
-            "org_id": (r[12] or "") if len(r) > 12 else "",
-            "org_name": (r[13] or "") if len(r) > 13 else "",
-            "is_org_repo": bool(r[14]) if len(r) > 14 else False,
-            # Issue #3759：VCS 存在性熔断（前端据此把孤儿仓库卡标红 + 展示处置提示）
-            "vcs_status": (r[15] or "") if len(r) > 15 else "",
-            "vcs_missing": ((r[15] or "") == "vcs_missing") if len(r) > 15 else False,
-            "vcs_missing_since": (r[16] or "") if len(r) > 16 else "",
-            "vcs_last_error_code": (r[17] or "") if len(r) > 17 else "",
-            "vcs_next_probe_at": (r[18] or "") if len(r) > 18 else "",
-            # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
-            "webhook_url": (r[19] or "") if len(r) > 19 else "",
-        } for r in rows]
-
+    # Issue #4295：解密属于锁外工作（凭据解密可能触碰密钥环/日志外部 IO），
+    # 不得在 db_lock 临界区内执行（check_db_lock_external_io 门禁）。
+    return [{
+        "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
+        "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
+        # 读侧统一解密（2026-12-19 加密回填）：这两列可能已是 N3 信封密文。
+        "bot_gitcode_token": _decode_webhook_secret(r[5] or "", repo_key=r[0]),
+        "gitcode_webhook_token": _decode_webhook_secret(r[6] or "", repo_key=r[0]),
+        "bot_username": r[7] or "", "created_at": r[8],
+        "is_join": bool(r[9]), "is_admin": bool(r[10]),
+        "host_status": (r[11] or "") if len(r) > 11 else "",
+        "org_id": (r[12] or "") if len(r) > 12 else "",
+        "org_name": (r[13] or "") if len(r) > 13 else "",
+        "is_org_repo": bool(r[14]) if len(r) > 14 else False,
+        # Issue #3759：VCS 存在性熔断（前端据此把孤儿仓库卡标红 + 展示处置提示）
+        "vcs_status": (r[15] or "") if len(r) > 15 else "",
+        "vcs_missing": ((r[15] or "") == "vcs_missing") if len(r) > 15 else False,
+        "vcs_missing_since": (r[16] or "") if len(r) > 16 else "",
+        "vcs_last_error_code": (r[17] or "") if len(r) > 17 else "",
+        "vcs_next_probe_at": (r[18] or "") if len(r) > 18 else "",
+        # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
+        "webhook_url": (r[19] or "") if len(r) > 19 else "",
+        # 复审 CS1-17：探活据此判「托管过」（缺列时降级为空，不误判为已托管）
+        "host_user_id": (r[20] or "") if len(r) > 20 else "",
+    } for r in rows]
 
 def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
     """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
@@ -3649,6 +3672,55 @@ def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id=""
         _audit_webhook_secret_write("webhook.rebuild", repo_key, "secret_write_failed",
                                     False, actor_user_id=actor_user_id)
         return False
+
+
+def set_managed_repo_webhook_id(repo_key: str, webhook_id: int) -> bool:
+    """探活自愈回填：把「上游已存在且指向本平台」的 hook id 写回托管行（Issue #7632 验收 2）。
+
+    只写 ``webhook_id``，**不碰 webhook_secret**——上游那个 hook 的验签密钥是它当初创建
+    时生成的那一个，回填 id 不等于重新生成密钥；把密钥清了会让随后所有投递 403。
+
+    回读确认（不依赖 rowcount：SQLite 报匹配行数、MySQL 报实际改变行数，跨方言结论相反）。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        wid = int(webhook_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if not repo_key or wid <= 0:
+        return False
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            # CAS：只在仍为 0/空时写入（复审 CS7-10）——探活的快照可能比并发的 repair
+            # 更旧，无条件覆盖会把人工修复刚写好的 hook id 冲掉。
+            c.execute("UPDATE managed_repos SET webhook_id=? "
+                      "WHERE repo_key=? AND COALESCE(webhook_id,0)=0", (wid, repo_key))
+            c.execute("SELECT webhook_id FROM managed_repos WHERE repo_key=?", (repo_key,))
+            row = c.fetchone()
+            _mg_db.commit()
+        return bool(row and int(row[0] or 0) == wid)
+    except Exception as e:
+        log.warning(f"set_managed_repo_webhook_id: write failed ({repo_key}): {e}")
+        return False
+
+
+def _get_raw_managed_webhook_secret(repo_key: str) -> str:
+    """读取 managed_repos.webhook_secret 原始值（不解密，供锁内比对快照是否过期）。"""
+    try:
+        from src.kernel.repo_key import to_repo_key
+        repo_key = to_repo_key(repo_key)
+        if not repo_key:
+            return ""
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
+            row = c.fetchone()
+            return str(row[0] or "") if row else ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"_get_raw_managed_webhook_secret failed ({repo_key}): {e}")
+        return ""
 
 
 def get_webhook_secret(repo_key: str) -> str:
@@ -7888,7 +7960,7 @@ def _encode_webhook_secret(plain: str) -> str:
     return _encrypt_repo_secret(plain or "")
 
 
-def _decode_webhook_secret(raw: str) -> str:
+def _decode_webhook_secret(raw: str, repo_key: str = "") -> str:
     """Issue #5374 C1：`managed_repos.webhook_secret` **读侧**解密。
 
     - 空串直通；无冒号即历史明文（`token_urlsafe(32)` 字符集不含冒号，信封必含两个），
@@ -7898,12 +7970,8 @@ def _decode_webhook_secret(raw: str) -> str:
     """
     if not raw:
         return ""
-    try:
-        return _decrypt_repo_secret(raw)
-    except Exception as e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
-        log.warning(f"webhook_secret: decrypt failed, treated as unset "
-                    f"(kid missing or envelope broken): {type(e).__name__}")
-        return ""
+    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+    return decrypt_field_or_empty(raw, field="webhook_secret", repo_key=repo_key)
 
 
 def _clear_repo_path_b_identity(rk: str):
@@ -8032,4 +8100,3 @@ def get_host_detail(repo_key: str) -> dict:
     except Exception as e:
         log.warning(f"Get host detail failed: {e}")
         return empty
-

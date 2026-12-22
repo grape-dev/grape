@@ -29,6 +29,9 @@ UPSTREAM = ROOT / "src/domains/mgmt/user/upstream_error.py"
 SETTINGS_VUE = ROOT / "src/api/frontend/app/src/views/SettingsView.vue"
 SHELL = ROOT / "src/api/frontend/shell/locales"
 DOC = ROOT / "help/api/02-repos.md"
+#: Issue #7632 复审 A8：归属/接管/认领与失败状态映射已拆到独立模块，
+#: 调用图抽取必须跟过去，否则「文档列了这个码」会被误判成「实现没有」。
+OWNERSHIP = ROOT / "src/domains/mgmt/user/repo_ownership.py"
 
 # 四个「仓库接入」写动作的入口（控制器函数名）。
 ACTION_ENDPOINTS = (
@@ -115,7 +118,8 @@ def _locales(name: str) -> tuple[dict, dict]:
 
 
 def _derived_per_entry() -> dict[str, set[str]]:
-    src = REPOS.read_text()
+    # 两个源拼起来再抽：路由只做编排，归属/认领/失败码的实现在 repo_ownership。
+    src = REPOS.read_text() + "\n\n" + OWNERSHIP.read_text()
     return {entry: _closure(src, entry)[1] for entry in ACTION_ENDPOINTS}
 
 

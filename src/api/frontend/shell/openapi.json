@@ -1230,6 +1230,21 @@
               }
             }
           },
+          "403": {
+            "description": "Permission or credential rejected by the upstream platform (token cannot manage hooks, or the repository is hosted by another account)."
+          },
+          "409": {
+            "description": "Webhook state conflict (webhook_mismatch): the upstream hook differs from the recorded one."
+          },
+          "429": {
+            "description": "Upstream platform rate limit hit; retry later."
+          },
+          "502": {
+            "description": "Other upstream failure while creating the webhook."
+          },
+          "503": {
+            "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -1377,6 +1392,21 @@
                 "schema": {}
               }
             }
+          },
+          "403": {
+            "description": "Permission or credential rejected by the upstream platform (token cannot manage hooks, or the repository is hosted by another account)."
+          },
+          "409": {
+            "description": "Webhook state conflict (webhook_mismatch): the upstream hook differs from the recorded one."
+          },
+          "429": {
+            "description": "Upstream platform rate limit hit; retry later."
+          },
+          "502": {
+            "description": "Other upstream failure while repairing the webhook."
+          },
+          "503": {
+            "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
           },
           "422": {
             "description": "Validation Error",
@@ -44720,6 +44750,46 @@
         "migration": "无需迁移——默认仍自动回退 200（顶层 degraded/degraded_reason 为增量字段）；需要 fail-closed 的调用方显式传 allow_merged_fallback=false",
         "since": "2.3.1rc1",
         "pr": "#7056"
+      },
+      {
+        "operationId": "a2a_handoff",
+        "field": "duplicated / existing_seq (new keys)",
+        "was": "idempotent duplicate hits returned the same ok=false skipped envelope; no way to distinguish created from duplicate",
+        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate / qa_verdict_head_aligned keep the skip envelope (ok=false + skipped, #6406/#5270/#6909 consumers) and gain the additive duplicated / existing_seq keys for machine distinction",
+        "reason": "#6282 idempotent duplicate is a distinguishable success - CLI exits 0; contract text (a2a_handoff_response.schema.json) updated with the new keys",
+        "migration": "clients polling the original event keep using data.seq (unchanged); success detection may additionally check data.duplicated is true; ok=false remains the only failure signal",
+        "since": "2.3.1rc1",
+        "pr": "#3629"
+      },
+      {
+        "operationId": "repos_repair_host",
+        "field": "失败响应（webhook 查询/复用冲突/创建/仍无 hook 四个分支）",
+        "was": "上游失败以 HTTP 200 返回，body 带 status=error + host_status/missing/step/message（调用方按 2xx 判成功、只从 body 读失败原因）",
+        "now": "同一批失败分支抛 409（webhook_mismatch）/429（限流）/403（权限）/502（其余上游失败） + error_code/retryable/retry_after，detail 字段集不变；成功仍 200",
+        "reason": "#7632 失败被当成功会让对账/修复链路继续在错误状态上决策，是事故放大器",
+        "migration": "调用方改为按 status>=400 判失败、按 error_code 分流；需要保留旧判定的调用方读 detail 里的 host_status/step（字段未删）。Web 控制台已按状态码分流",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
+      },
+      {
+        "operationId": "repos_remove",
+        "field": "failure status when upstream permission data is unavailable",
+        "was": "an empty/failed permission lookup was reported as 403, the same code as an explicit deny",
+        "now": "explicit deny stays 403, rate limiting is 429, and an unavailable permission lookup returns 502",
+        "reason": "_ensure_vcs_maintainer was split into three states so that 'we could not read the permission' is no longer reported as 'you have no permission'",
+        "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
+      },
+      {
+        "operationId": "repos_migrate",
+        "field": "failure status when upstream permission data is unavailable",
+        "was": "an empty/failed permission lookup was reported as 403, the same code as an explicit deny",
+        "now": "explicit deny stays 403, rate limiting is 429, and an unavailable permission lookup returns 502",
+        "reason": "_ensure_vcs_maintainer was split into three states so that 'we could not read the permission' is no longer reported as 'you have no permission'",
+        "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
+        "since": "2.3.1rc1",
+        "pr": "#4365"
       }
     ],
     "breaking_version": "2.3.1rc1"
@@ -44765,6 +44835,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "75f201b039",
-  "x-generated-at": "2026-12-21T12:05:04.864837+00:00"
+  "x-source-commit": "0e4ceabee6",
+  "x-generated-at": "2026-12-21T17:37:53.439322+00:00"
 }

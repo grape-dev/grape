@@ -148,7 +148,7 @@ def _patch_successful_vcs(monkeypatch):
 
     def _fake_host_repo(body, user, request=None, provider=""):
         calls["host"] += 1
-        from src.domains.mgmt.user.db import add_managed_repo
+        from src.domains.mgmt.user.db import add_managed_repo, set_host_status
 
         add_managed_repo(
             REPO_KEY,
@@ -157,6 +157,10 @@ def _patch_successful_vcs(monkeypatch):
             webhook_id=4242,
             org_id=user["org_id"],
         )
+        # Issue #7632：真实 host 成功出口会清掉托管诊断（_apply_credential_gate →
+        # _mark("")）；fake 必须同口径，否则第二次 provision 会把残留的
+        # webhook_pending 误判成「未就绪」再托管一次（幂等用例的基线上语义）。
+        set_host_status(REPO_KEY, "")
         return {"message": "hosted", "webhook_id": 4242}
 
     monkeypatch.setattr(provision, "create_new_repo", _fake_create_new_repo)

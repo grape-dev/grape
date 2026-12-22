@@ -177,9 +177,10 @@ def test_host_endpoint_returns_429_for_rate_limited(monkeypatch):
                         lambda: "http://test.local/webhook/gitcode")
     monkeypatch.setattr("src.domains.mgmt.routes.repos.get_user_token_for",
                         lambda *a, **k: "user-token")
-    monkeypatch.setattr(
-        R, "with_oauth_token",
-        lambda *a, **k: (_ for _ in ()).throw(_err(429, {"Retry-After": "77"})))
+    _raise429 = lambda *a, **k: (_ for _ in ()).throw(_err(429, {"Retry-After": "77"}))
+    monkeypatch.setattr(R, "with_oauth_token", _raise429)
+    # 本用例验的是「预检 429 直达」，认领闸门的上游探测另有用例覆盖，这里放行
+    monkeypatch.setattr(R, "_claim_allowed", lambda *a, **k: True)
     try:
         r = TestClient(app).post("/api/repos/host?provider=gitcode",
                                  json={"full_name": "i6142/sample"})

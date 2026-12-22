@@ -150,8 +150,8 @@ def org_hub_capabilities(org: dict | None, *, fresh: bool = True,
         binding
         and str(binding.get("org_id") or "") == org_id
         and _safe_int(binding.get("is_org_repo")) == 1
-        # 组织仓库必须已托管（webhook 已注册），否则分析任务没有可回调载体。
-        and _safe_int(binding.get("webhook_id")) > 0
+        # 组织仓库必须已托管（webhook 已注册且已与上游核对），否则分析任务没有可回调载体。
+        and _binding_hook_ready(binding)
     )
     scene_ready = False
     if repo_key and scene_id:
@@ -467,6 +467,20 @@ def _bind_org_repo(org: dict, repo_key: str) -> None:
     raise RuntimeError(code)
 
 
+def _binding_hook_ready(binding: dict | None) -> bool:
+    """托管行是否可按「已就绪」直接绑定（Issue #7632）。
+
+    hook id 存在且不在待核对态才算就绪；``webhook_pending``（归属回收 / 失败对账
+    落的标记）必须走重托管——host_repo 的 find_webhook 对账决定复用或重建，不得
+    把未核对的 hook 记录直接判成已就绪。
+    """
+    if not binding:
+        return False
+    if _safe_int(binding.get("webhook_id")) <= 0:
+        return False
+    return str(binding.get("host_status") or "") != "webhook_pending"
+
+
 def _org_repo_binding(org: dict, repo_key: str) -> dict | None:
     """读取组织仓库的托管行，并把归属残留与真实占用分开处理。
 
@@ -501,7 +515,8 @@ def _org_repo_binding(org: dict, repo_key: str) -> dict | None:
             "repo_key": repo_key,
             "previous_org": bound_org_id,
             "previous_org_exists": bool(owner),
-            # 归属回收会清零本地 hook 记录；记下旧值，重托管失败时可按审计恢复。
+            # 归属回收不再清零本地 hook 记录（Issue #7632：失败/回收改为保留 +
+            # webhook_pending，凭据去留交给上游对账）；旧值仍记下，供审计与人工恢复。
             "previous_webhook_id": previous_webhook_id,
         },
     )
@@ -659,6 +674,13 @@ def _org_host_fast_write(ctx: dict, org: dict, repo_key: str,
         host_user_id=(str(ctx["host_user"].get("id") or "") if use_path_b else 0),
         webhook_secret=webhook_secret, webhook_url=ctx["webhook_url"])
     _bind_org_repo(org, repo_key)
+    # Issue #7632：管理员重托管成功后必须清掉回收时落的 webhook_pending，
+    # 否则 _binding_hook_ready 一直判未就绪、组织能力继续显示待升级。
+    try:
+        from src.domains.mgmt.user.db import set_host_status as _shs
+        _shs(repo_key, "")
+    except Exception as exc:  # noqa: BLE001 - 状态清理失败不推翻已完成的托管写入
+        log.warning(f"org host parallel finalize status clear failed {repo_key}: {exc}")
     try:
         from src.api.session_store import ensure_default_agent_sessions
 
@@ -683,7 +705,7 @@ def _host_org_repo_parallel(org: dict, repo_key: str) -> None:
     binding = _org_repo_binding(org, repo_key)
     bound_org_id = str((binding or {}).get("org_id") or "")
     if binding:
-        if _safe_int(binding.get("webhook_id")) > 0:
+        if _binding_hook_ready(binding):
             _bind_org_repo(org, repo_key)
             _renew_org_lease(org["id"])
             return
@@ -717,7 +739,7 @@ def _host_org_repo(org: dict, repo_key: str) -> None:
     binding = _org_repo_binding(org, repo_key)
     bound_org_id = str((binding or {}).get("org_id") or "")
     if binding:
-        if _safe_int(binding.get("webhook_id")) > 0:
+        if _binding_hook_ready(binding):
             _bind_org_repo(org, repo_key)
             _renew_org_lease(org["id"])
             return

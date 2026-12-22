@@ -136,7 +136,10 @@ def record_reject(provider, reason) -> None:
 #: 终态（需管理员授权 / 仓库迁移 / 仓库删除 / 凭据被拒）单独成 label：本单的核心
 #: 就是「落终态、不再重试」，折进 other 后面板上分不出停在哪一步。
 ALIGNMENT_OUTCOMES = ("aligned", "pending", "rebuilt", "cleared", "failed", "cooled",
-                      "admin_required", "repo_moved", "repo_deleted", "credential_denied")
+                      "admin_required", "repo_moved", "repo_deleted", "credential_denied",
+                      # Issue #7632 架构守护 A13：失败对账的三态必须各自成 label，
+                      # 否则 `outcome="other"` 只能看到「对账发生过」，分不出复用/确认无/查询失败。
+                      "reconcile_reused", "reconcile_missing", "reconcile_unknown")
 
 
 def record_alignment(provider, outcome) -> None:

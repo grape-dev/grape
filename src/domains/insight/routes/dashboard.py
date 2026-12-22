@@ -1554,6 +1554,8 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
     - Issue #2126: partial 超过 30 分钟仍在复查时按诊断步骤重新判定——bot 相关步骤收敛为 bot_missing，
       仅 webhook 相关步骤且 webhook 已存在才收敛为完整；空/未知时间不做回收（视为未知）。
     - 不调用任何远程 API，避免 429；真实"webhook 被手动删除"的漏报由 repair-host 手动确认兜底。
+    - Issue #7632：`webhook_pending`（失败对账复用/归属回收待核实）是**持久标记**，本函数
+      原样保留并返回，不按「webhook_id>0 即正常」清空（否则未回读密钥的仓会假就绪）。
     - `webhook_state` 由调用方传入时复用（同一请求只读一次三态，QA Notice）；None 时自行读取。
     """
     from src.kernel.config import log as _log
@@ -1572,6 +1574,14 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
                 set_host_status(repo_key, "webhook_missing", "create_webhook",
                                 detail.get("error") or "webhook 未创建")
             return "webhook_missing"
+        # Issue #7632：``webhook_pending`` 是「hook id 保留但与上游尚未核对/尚未重新托管」
+        # 的持续标记（失败对账复用、组织归属回收都会落它）。它必须**留在库里**：
+        #   - 组织能力/重托管判定（org_provision._binding_hook_ready）靠它拦住「假就绪」；
+        #   - 这里若按「webhook_id>0 即正常」清成空串，未回读到验签密钥的仓会在第一次
+        #     打开看板后就显示已托管，投递继续静默验签失败（正是本 Issue 要消灭的形态）。
+        # 只有真正成功托管/修复/对账复核（各自显式 set_host_status(repo_key, "")）才清。
+        if cur == "webhook_pending":
+            return cur
         # webhook 存在：
         # Issue #4241：地址漂移三态——落盘注册地址与当前权威 webhook_url 前缀不一致
         # → webhook_stale（前端显示「需修复托管」，复用 repair-host 回写后自愈）。

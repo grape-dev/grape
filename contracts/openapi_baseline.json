@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #7470 add POST /api/runtime/admin/machine-health/{runtime_id}/recalc; sync dev batch 1218-1 endpoints; regenerate from readable baseline (repair x-changelog frozen as unreadable stub); rebaseline footer after rebase onto dev",
-  "source_commit": "75f201b039"
+  "change_reason": "register repos_remove/repos_migrate 403-to-502 permission-lookup change as well (#7632)",
+  "source_commit": "0e4ceabee6"
 }
