@@ -41,6 +41,11 @@
               :class="['msg', m.role === 'user' ? 'r' : 'l', m.recalled ? 'chat-msg-recalled' : '']"
               :data-msg-id="m.id || ''"
             >
+              <div v-if="m.role !== 'user' && !m.recalled" class="cv__msg-hd">
+                <img class="cv__msg-av" :src="welcomeLogo" alt="" />
+                <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
+                <span v-if="msgTime(m)" class="cv__msg-time">{{ msgTime(m) }}</span>
+              </div>
               <!-- Issue #442：已撤回 → 原地提示 + 重新编辑；撤回入口只在有 id 的用户消息上悬停出现 -->
               <template v-if="m.recalled">
                 <span>{{ t('recall.hint') }}</span>
@@ -74,6 +79,10 @@
           </template>
           <!-- 进行中任务的流式气泡 -->
           <div v-if="streaming" :id="streaming.elId" class="msg l">
+            <div class="cv__msg-hd">
+              <img class="cv__msg-av" :src="welcomeLogo" alt="" />
+              <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
+            </div>
             <div v-if="streaming.stepText" class="chat-ticker">{{ streaming.stepText }}</div>
             <span class="chat-dots"><span></span><span></span><span></span></span>
           </div>
@@ -1231,6 +1240,11 @@ function renderMsg(m) {
   return linkifyIssueNumbers(rendered, repoKey)
 }
 const convMeta2 = ref(null)
+
+function msgTime(m) {
+  const date = m && m.created_at ? fmtLocalTime(m.created_at) : ''
+  return date.length >= 16 ? date.slice(11, 16) : ''
+}
 
 // 头部标题唯一来源：会话元信息（列表项与详情同形状）。首条消息创建会话时只有列表有
 // 这条元信息，抽成独立入口才能让头部在发送后立刻有标题，而不是切走再切回才出现。

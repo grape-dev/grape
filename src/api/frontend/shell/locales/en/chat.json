@@ -15,6 +15,7 @@
   "workbench": {
     "greeting": "Hi {{name}}! I'm your Grape assistant",
     "greeting_generic": "Hi! I'm your Grape assistant",
+    "assistant": "Grape assistant",
     "subtitle": "Build your team with Grape.",
     "placeholder": "Describe a requirement or @mention a role for read-only advice...",
     "prompt_create": "Help me create a VOD requirement",

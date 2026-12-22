@@ -250,10 +250,6 @@
 .tsk-tag-f b{width:5px;height:5px;border-radius:50%;background:#dc2626;display:inline-block}
 .tsk-tag-pr{background:rgba(37,99,235,.08);color:#2563eb}
 .tsk-tag-pr b{width:5px;height:5px;border-radius:50%;background:var(--a);display:inline-block}
-.tsk-empty{text-align:center;padding:48px 20px;color:var(--t2)}
-.tsk-empty div{font-size:36px;margin-bottom:10px;opacity:.55}
-.tsk-empty h3{font-size:14px;font-weight:600;color:var(--t);margin-bottom:6px}
-.tsk-empty p{font-size:12px}
 .tsk-detail{background:var(--c);border:1px solid var(--b);border-radius:16px;padding:22px;position:sticky;top:20px;box-shadow:0 8px 24px rgba(16,23,36,.05)}
 .tsk-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:11px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;transition:all .2s;border:none}
 .tsk-btn-primary{background:var(--a);color:#fff;border:1px solid transparent}
@@ -1653,11 +1649,6 @@
   border: 1px solid var(--glass-border) !important;
   box-shadow: 0 4px 16px rgba(0,0,0,0.04) !important;
   padding: 24px !important;
-}
-
-/* Task Center — empty state */
-:root .tsk-empty h3 {
-  font-weight: 600 !important;
 }
 
 /* Task Center — create task modal (inline-styled, needs override) */

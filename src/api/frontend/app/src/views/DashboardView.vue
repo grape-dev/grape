@@ -789,6 +789,9 @@
 
     <!-- ═══ 场景中心主页 ═══ -->
     <template v-else>
+      <Teleport to="#wbLoopHeader">
+        <button type="button" class="ap-btn wb-loop-create" @click="enterCreateMode()">+ {{ t('add_scene') }}</button>
+      </Teleport>
       <!-- host banner -->
       <div v-if="hostBanner" :class="['dbv-hostbanner', { error: hostBanner.error }]">
         ⚠️ {{ hostBanner.text }}
@@ -871,6 +874,16 @@
                   ✕
                 </button>
               </div>
+              <button class="ap-btn" @click="openSceneRecommendModal()">
+                {{ t('scene_recommend_rules') }}
+              </button>
+              <button
+                class="ap-btn"
+                :disabled="!(dashOwner && dashName)"
+                @click="auditAndRepairSceneSkillScope()"
+              >
+                {{ t('dv2.skill_scope_audit') }}
+              </button>
               <div class="dbv-sceneseg wb-loop-viewseg">
                 <button :class="{ on: sceneView === 'card' }" @click="sceneView = 'card'">
                   <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -889,17 +902,6 @@
                   {{ t('scene_view_table') }}
                 </button>
               </div>
-              <button class="ap-btn" @click="openSceneRecommendModal()">
-                {{ t('scene_recommend_rules') }}
-              </button>
-              <button
-                class="ap-btn"
-                :disabled="!(dashOwner && dashName)"
-                @click="auditAndRepairSceneSkillScope()"
-              >
-                {{ t('dv2.skill_scope_audit') }}
-              </button>
-              <button class="ap-btn wb-loop-create" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
             </div>
           </div>
           <div v-if="scenes.length && sceneView === 'card'" class="scn-list wb-loop-grid">
@@ -1170,10 +1172,10 @@
           :title="sceneQuery.trim() ? t('scene_search_no_match') : t('no_scene_title')"
           :desc="sceneQuery.trim() ? t('scene_search_desc') : t('no_scene_desc')"
         >
-          <button v-if="sceneQuery.trim()" class="ap-btn" @click="clearSceneSearch()">
+          <button v-if="sceneQuery.trim()" type="button" class="tsk-btn tsk-btn-ghost" @click="clearSceneSearch()">
             {{ t('scene_search_clear') }}
           </button>
-          <button v-else class="ap-btn" @click="enterCreateMode()">＋ {{ t('no_scene_create') }}</button>
+          <button v-else class="ap-btn wb-loop-create" @click="enterCreateMode()">+ {{ t('no_scene_create') }}</button>
         </EmptyState>
       </template>
     </template>

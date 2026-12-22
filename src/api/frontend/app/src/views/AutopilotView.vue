@@ -57,11 +57,19 @@
         <!-- 表格 -->
         <div v-if="loadError" class="error">{{ loadError }}</div>
         <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
-        <!-- 空态只在卡片视图呈现（模板引导是卡片形态）；表格视图仍需给出列结构 -->
-        <div v-else-if="tasks.length === 0 && listLayout !== 'table'" class="apv-empty">
-          <EmptyState :title="tt('list.empty_title')" :desc="tt('list.empty_desc')">
-            <button class="bt bt-p" @click="showCreate()">{{ tt('list.empty_create') }}</button>
-          </EmptyState>
+        <!-- 无任务时卡片 / 表格共用同一份空态与模板引导 -->
+        <div v-else-if="tasks.length === 0" class="apv-empty">
+          <div class="apv-empty-ic" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <path d="M11.7 24.6 10.2 26.6M20.3 24.6l1.5 2" fill="none" stroke="#5A4788" stroke-width="1.3" stroke-linecap="round"/>
+              <rect x="14.45" y="4.6" width="3.1" height="4.2" rx="1.55" fill="#B7A5DF"/>
+              <circle cx="16" cy="17.4" r="9.4" fill="#F6F2FD" stroke="#5A4788" stroke-width="1.25"/>
+              <path d="M16 12.6v4.8l3.2 2" fill="none" stroke="#5A4788" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="16" cy="17.4" r="1.05" fill="#5A4788"/>
+            </svg>
+          </div>
+          <h2 class="apv-empty-t">{{ tt('list.empty_title') }}</h2>
+          <p class="apv-empty-d">{{ tt('list.empty_desc') }}</p>
           <div class="apv-tplgrid">
             <button
               v-for="tpl in TEMPLATES"
@@ -69,13 +77,53 @@
               class="apv-tplcard"
               @click="showCreate(tpl.id)"
             >
-              <span class="apv-tpl-ic">{{ tpl.icon }}</span>
+              <span class="apv-tpl-ic" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <template v-if="tpl.id === 'issue_patrol'">
+                    <rect x="5.2" y="4.6" width="13.6" height="16" rx="3.2" fill="#F7F4FD" stroke="#B7A5DF" stroke-width="1.4"/>
+                    <rect x="9.2" y="2.8" width="5.6" height="3.8" rx="1.9" fill="#B7A5DF"/>
+                    <path d="M9 11.1l1.8 1.8 3.7-3.9" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M9.4 17.2h4.6" fill="none" stroke="#C9B8E8" stroke-width="1.3" stroke-linecap="round"/>
+                  </template>
+                  <template v-else-if="tpl.id === 'pr_review'">
+                    <circle cx="6.2" cy="6" r="2" fill="#FBFAFE" stroke="#5A4788" stroke-width="1.6"/>
+                    <circle cx="6.2" cy="18" r="2" fill="#FBFAFE" stroke="#5A4788" stroke-width="1.6"/>
+                    <circle cx="17.9" cy="18" r="2" fill="#FBFAFE" stroke="#5A4788" stroke-width="1.6"/>
+                    <path d="M6.2 8.3v7.4" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round"/>
+                    <path d="M8.4 6h4.3a4.7 4.7 0 0 1 4.7 4.7v3.5" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round"/>
+                    <path d="M15.9 12.6 17.9 14.6 19.9 12.6" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  </template>
+                  <template v-else-if="tpl.id === 'bug_triage'">
+                    <ellipse cx="12" cy="13.4" rx="4.2" ry="5.1" fill="#EFE9FA" stroke="#5A4788" stroke-width="1.6"/>
+                    <path d="M12 8.9v9" fill="none" stroke="#C9B8E8" stroke-width="1.2"/>
+                    <path d="M9.9 8.7 8.7 7.2M14.1 8.7l1.2-1.5" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round"/>
+                    <path d="M8.2 11H5.8M7.9 13.4H5.2M8.2 15.8H5.9M15.8 11h2.4M16.1 13.4h2.7M15.8 15.8h2.3" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round"/>
+                  </template>
+                  <template v-else-if="tpl.id === 'weekly_report'">
+                    <rect x="4.4" y="18.6" width="15.2" height="1.6" rx=".8" fill="#D9CEF0"/>
+                    <rect x="6.1" y="12.4" width="3.4" height="6.2" rx="1.3" fill="#D9CEF0"/>
+                    <rect x="10.3" y="8.8" width="3.4" height="9.8" rx="1.3" fill="#B7A5DF"/>
+                    <rect x="14.5" y="4.9" width="3.4" height="13.7" rx="1.3" fill="#8C74CB"/>
+                  </template>
+                  <template v-else-if="tpl.id === 'dep_audit'">
+                    <path d="M12 3.2 18.4 5.6v5.4c0 4.3-2.9 7.1-6.4 9.1-3.5-2-6.4-4.8-6.4-9.1V5.6z" fill="#F7F4FD" stroke="#B7A5DF" stroke-width="1.4" stroke-linejoin="round"/>
+                    <path d="M9.2 11.5l2.1 2.1 3.9-4.1" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  </template>
+                  <template v-else-if="tpl.id === 'doc_check'">
+                    <rect x="4.4" y="3.2" width="10.9" height="14.9" rx="2.6" fill="#F7F4FD" stroke="#B7A5DF" stroke-width="1.4"/>
+                    <path d="M7.9 8.1h4.4M7.9 11.6h3" fill="none" stroke="#C9B8E8" stroke-width="1.3" stroke-linecap="round"/>
+                    <circle cx="15.5" cy="14.7" r="3.3" fill="#E9DFF8" stroke="#5A4788" stroke-width="1.6"/>
+                    <path d="M17.9 17.1 20.3 19.5" fill="none" stroke="#5A4788" stroke-width="1.6" stroke-linecap="round"/>
+                  </template>
+                </svg>
+              </span>
               <div class="apv-tpl-body">
                 <div class="apv-tpl-t">{{ tt(tpl.title_key) }}</div>
                 <div class="apv-tpl-d">{{ tt(tpl.desc_key) }}</div>
               </div>
             </button>
           </div>
+          <button class="apv-tpl-more bt bt-p" @click="showCreate()">{{ tt('list.empty_create') }}</button>
         </div>
         <div v-else-if="filtered.length === 0 && tasks.length > 0" class="apv-empty">
           <EmptyState
@@ -171,14 +219,6 @@
               <button class="apv-kebab" @click.stop="toggleRowMenu(t.id, $event)">⋯</button>
             </div>
           </div>
-          <EmptyState
-            v-if="tasks.length === 0"
-            class="apv-gridempty"
-            :title="tt('list.empty_title')"
-            :desc="tt('list.empty_desc')"
-          >
-            <button class="bt bt-p" @click="showCreate()">{{ tt('list.empty_create') }}</button>
-          </EmptyState>
         </div>
         <!-- 卡片 / 表格共用同一客户端分页口径 -->
         <div
@@ -3385,9 +3425,6 @@ onBeforeUnmount(function () {
   font-size: 11px;
   color: var(--t2);
   margin-top: 2px;
-}
-.apv-gridempty {
-  grid-column: 1 / -1;
 }
 .apv-nomatch {
   padding: 24px;

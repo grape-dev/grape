@@ -21,9 +21,9 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '405',
+        'all-views.css': '417',
         'api.js': '46',
-        'app.css': '17',
+        'app.css': '18',
         'app.js': '387',
         'auth.css': '1',
         'auto-recovery.js': '2',
@@ -43,7 +43,7 @@ FROZEN = {
         'tokens.css': '3',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '15',
-        'workbench-views.css': '147',
+        'workbench-views.css': '165',
         'workbench.css': '49',
         'worker-name.js': '2',
     },
@@ -54,14 +54,14 @@ FROZEN = {
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '17',
+        'app.css': '18',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '17',
+        'app.css': '18',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -162,7 +162,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('405', 'c57490a2467023e4')
+ALL_VIEWS = ('417', '8b002d52305ca19b')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

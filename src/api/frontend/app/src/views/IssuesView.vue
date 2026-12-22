@@ -163,15 +163,6 @@
             </button>
           </span>
           <div style="flex: 1"></div>
-          <div class="isk-viewtabs isk-layout-tabs">
-            <button v-for="mode in ['board', 'list']" :key="mode" type="button" :class="{ on: taskView === mode }" :aria-pressed="taskView === mode" @click="switchTaskView(mode)">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path v-if="mode === 'board'" d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"/>
-                <path v-else d="M3 4h18v16H3zm0 5h18M3 14h18M9 4v16"/>
-              </svg>
-              {{ mode === 'board' ? t('view_board') : t('workbench_columns.table') }}
-            </button>
-          </div>
           <div class="isk-searchwrap">
             <div class="isk-searchbox">
               <svg class="isk-search-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4 4"/></svg>
@@ -182,6 +173,15 @@
                 @change="applySearch"
               />
             </div>
+          </div>
+          <div class="isk-viewtabs isk-layout-tabs">
+            <button v-for="mode in ['board', 'list']" :key="mode" type="button" :class="{ on: taskView === mode }" :aria-pressed="taskView === mode" @click="switchTaskView(mode)">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path v-if="mode === 'board'" d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"/>
+                <path v-else d="M3 4h18v16H3zm0 5h18M3 14h18M9 4v16"/>
+              </svg>
+              {{ mode === 'board' ? t('view_board') : t('workbench_columns.table') }}
+            </button>
           </div>
         </div>
       </div>
@@ -221,7 +221,7 @@
           </div>
           <EmptyState
             v-else
-            class="tsk-empty"
+            class="isk-list-emp"
             :kind="searchEmpty ? 'search' : 'empty'"
             :title="searchEmpty ? t('empty.search_title') : t('empty.no_tasks_title')"
             :desc="searchEmpty ? t('empty.search_desc') : t('empty.no_tasks_desc')"
@@ -325,21 +325,6 @@
             ↻ {{ t('board.retry') }}
           </button>
         </div>
-        <EmptyState
-          v-if="boardEmpty"
-          class="isk-board-emp"
-          :kind="searchEmpty ? 'search' : 'empty'"
-          :title="searchEmpty ? t('empty.search_title') : t('empty.no_tasks_title')"
-          :desc="searchEmpty ? t('empty.search_desc') : t('empty.no_tasks_desc')"
-        >
-          <button v-if="searchEmpty" type="button" class="tsk-btn tsk-btn-ghost" @click="clearEmptyState">
-            {{ t('filter_clear') }}
-          </button>
-          <button v-else type="button" class="tsk-btn tsk-btn-primary" @click="openCreateModal">
-            {{ t('create.btn_new') }}
-          </button>
-        </EmptyState>
-        <template v-else>
         <div
           v-for="col in boardCols"
           :key="col.k"
@@ -417,7 +402,6 @@
             </div>
           </div>
         </div>
-        </template>
       </div>
     </template>
 
@@ -1174,7 +1158,7 @@ const TASK_DEFAULTS = {
   admin_only_hint: '仅仓库管理员可用',
   cancel_task: '取消任务',
   resume_task: '恢复任务',
-  'create.btn_new': '新建需求',
+  'create.btn_new': '+ 新建需求',
   'empty.no_tasks_title': '暂无需求',
   'empty.no_tasks_desc': '无需求',
   'empty.select_task_title': '选择一个需求',
@@ -1831,9 +1815,6 @@ const filterActive = computed(
     !!filterScene.value
 )
 const searchEmpty = computed(() => filterActive.value || !!query.value.trim())
-const boardEmpty = computed(
-  () => loaded.value && !tasksLoading.value && filtered.value.length === 0
-)
 function clearEmptyState() {
   if (query.value || queryDraft.value) {
     query.value = ''
@@ -5275,7 +5256,7 @@ onBeforeUnmount(function () {
   width: 100%;
   overflow: auto;
 }
-.isk-list > .tsk-empty {
+.isk-list > .isk-list-emp {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;

@@ -55,7 +55,7 @@
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
     <EmptyState v-else-if="isEmpty" :title="t('empty.no_engines_title')" :desc="t('empty.no_engines_sub')">
-      <button class="rtv-addbtn" @click="openAddDevicePanel()">{{ t('action.add_device') }}</button>
+      <button class="rtv-addbtn" @click="openAddDevicePanel()">+ {{ t('action.add_device') }}</button>
     </EmptyState>
 
     <!-- ═══ 主内容 ═══ -->
@@ -203,7 +203,7 @@
               {{ t('empty.clear_filters') }}
             </button>
             <button v-else class="rtv-addbtn" @click="openAddDevicePanel()">
-              {{ t('action.add_device') }}
+              + {{ t('action.add_device') }}
             </button>
           </EmptyState>
         </div>
@@ -463,7 +463,7 @@
             {{ t('empty.clear_filters') }}
           </button>
           <button v-else class="rtv-addbtn" @click="openAddDevicePanel()">
-            {{ t('action.add_device') }}
+            + {{ t('action.add_device') }}
           </button>
         </EmptyState>
         <div v-else class="rtv-grid">

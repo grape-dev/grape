@@ -123,6 +123,8 @@
   .wb-project-settings h1,
   .wb-feature-heading h1,
   #pageContent :is(.tsk-top h1, .apv-head h2, .obv-title) { font-size: 20px; }
+  #wbLoopHeader:not([hidden]) { gap: 10px; }
+  #wbLoopHeader .wb-loop-create.ap-btn { width: 100%; margin-left: 0; justify-content: center; }
 }
 
 /* Conversation history and composer. */
@@ -222,12 +224,117 @@
 #pageContent .cv .conv-del { background: var(--wb-hover); border: 0; color: var(--wb-muted); }
 #pageContent .cv .conv-item:focus-within .conv-del { opacity: 1; visibility: visible; }
 #pageContent .cv .chat-hdr {
+  flex: none;
+  min-width: 0;
   background: var(--c);
+  box-shadow: none;
   border-bottom: 1px solid var(--wb-line);
-  padding: 12px clamp(12px, 3vw, 28px);
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 15px 24px 13px;
 }
-#pageContent .cv .chat-hdr h2 { font-size: 14px; color: var(--wb-ink); }
-#pageContent .cv .chat-body { background: var(--c); }
+#pageContent .cv .chat-hdr h2 {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--wb-ink);
+  font-size: 18px !important;
+  font-weight: 600 !important;
+  letter-spacing: .01em !important;
+  line-height: 1.35 !important;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 消息流：版心与输入区同宽 768；用户浅灰气泡右对齐，助手无气泡左对齐 */
+#pageContent .cv .chat-body {
+  background: var(--c);
+  padding: 30px max(14px, calc((100% - 768px) / 2)) 40px;
+}
+#pageContent .cv .chat-body .msg {
+  max-width: none;
+  margin: 0 auto 26px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--wb-ink);
+  font-size: 13.5px !important;
+  line-height: 1.72;
+  word-break: break-word;
+}
+#pageContent .cv .chat-body .msg.l {
+  width: auto;
+  max-width: 100%;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+#pageContent .cv .chat-body .msg.l > span { display: block; }
+#pageContent .cv .chat-body .msg.r {
+  width: fit-content;
+  max-width: 80%;
+  margin-right: 0;
+  margin-left: auto;
+  padding: 10px 14px;
+  border-radius: 12px 12px 3px 12px;
+  background: var(--wb-hover);
+  color: var(--wb-ink);
+  text-align: right;
+}
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled {
+  width: auto;
+  max-width: 100%;
+  margin: 0 0 26px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--wb-subtle);
+  font-size: 11px !important;
+  font-style: italic;
+  text-align: right;
+}
+#pageContent .cv .chat-body .msg p { margin: 0 0 10px; }
+#pageContent .cv .chat-body .msg p:last-child { margin-bottom: 0; }
+#pageContent .cv .chat-body .msg.r p { margin: 0; }
+#pageContent .cv .chat-body .msg.r a,
+#pageContent .cv .chat-body .msg.r a:link,
+#pageContent .cv .chat-body .msg.r a:visited { color: inherit; text-decoration: underline; }
+#pageContent .cv .chat-body .msg.r a:hover { text-decoration: underline; background: transparent; border-radius: 0; }
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled a,
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled a:link,
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled a:visited { color: var(--a); }
+#pageContent .cv .cv__msg-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  margin: 0 0 8px;
+}
+#pageContent .cv .cv__msg-av {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 3px;
+  border: 1px solid var(--wb-line);
+  border-radius: 50%;
+  background: #fff;
+  object-fit: contain;
+  overflow: hidden;
+}
+#pageContent .cv .cv__msg-who { color: var(--wb-ink); font-size: 12.5px; font-weight: 600; line-height: 1.4; }
+#pageContent .cv .cv__msg-time { color: var(--wb-muted); font-size: 11px; line-height: 1.4; }
+@media (max-width: 767px) {
+  #pageContent .cv .chat-hdr { padding: 11px 14px 10px; gap: 8px; }
+  #pageContent .cv .chat-hdr h2 { font-size: 16px !important; }
+  #pageContent .cv .chat-body { padding: 20px 14px 28px; }
+  #pageContent .cv .chat-body .msg { margin-bottom: 20px; }
+  #pageContent .cv .chat-body .msg.r { max-width: 88%; }
+  #pageContent .cv .cv__msg-who { font-size: 12px; }
+  #pageContent .cv .cv__msg-time { font-size: 10px; }
+}
 #pageContent .cv .chat-in {
   align-self: center;
   align-items: center;
@@ -1161,7 +1268,35 @@
   overflow-x: auto;
   overflow-y: hidden;
 }
-#pageContent .isk .isk-boardwrap > .wb-emp { flex: 1 0 100%; }
+/* 需求页表格空态占满内容视口、按整页画布居中，标题工具栏叠在其上；有数据时空态选择器不命中，布局保持原样。 */
+#mainView:has(> #tb:not([style*="display: none"])) #pageContent:has(.isk-list > .isk-list-emp) {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 22px !important;
+}
+#pageContent .isk:has(> .isk-layout > .isk-list > .isk-list-emp) {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+}
+#pageContent .isk:has(> .isk-layout > .isk-list > .isk-list-emp) > .tsk-top {
+  grid-area: 1 / 1;
+  align-self: start;
+  position: relative;
+  z-index: 1;
+}
+#pageContent .isk:has(> .isk-layout > .isk-list > .isk-list-emp) > .isk-layout {
+  grid-area: 1 / 1;
+  min-height: 0;
+  height: auto;
+}
+#pageContent .isk > .isk-layout:has(> .isk-list > .isk-list-emp) > .isk-list {
+  height: 100%;
+  padding: 0;
+}
 #pageContent .isk .isk-board-col {
   display: flex;
   flex-direction: column;
@@ -1326,6 +1461,9 @@
 #pageContent .wb-table-empty { padding: 28px 14px; text-align: center; color: var(--wb-muted); }
 
 /* Loop: exploration card, controls, then the actual scenario cards. */
+#wbLoopHeader:not([hidden]) { display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+#wbLoopHeader .wb-loop-headtext { min-width: 0; }
+#wbLoopHeader .wb-loop-create.ap-btn { flex: none; margin-left: auto; white-space: nowrap; }
 #wbLoopHeader:has(.wb-loop-description) h1 { margin-bottom: 4px; }
 #wbLoopHeader .wb-loop-description { margin-top: 0; }
 /* Loop 页不展示 Vue 页内 Hero：仓库与角色已由侧栏仓库选择器和 Loop 页头副标题承载，
@@ -1408,15 +1546,26 @@
   background: #fff;
   font-size: 13px;
 }
-#pageContent .dbv .wb-loop-scenes .wb-loop-create.ap-btn {
+#pageContent .dbv .wb-loop-scenes .wb-loop-create.ap-btn,
+#pageContent .dbv .dbv-emp .wb-loop-create.ap-btn,
+#wbLoopHeader .wb-loop-create.ap-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
   padding: 0 16px;
+  border: 1px solid #1d1d1f;
+  border-radius: 10px;
   background: #1d1d1f;
-  border-color: #1d1d1f;
   color: #fff;
   font-size: 12px;
   font-weight: 400;
 }
-#pageContent .dbv .wb-loop-scenes .wb-loop-create.ap-btn:hover { background: #000; border-color: #000; }
+/* 空态按钮与页头主按钮同字号；按钮皮肤的总规则用双 id 写死 13px !important，
+   这里用更高权重压低字号。 */
+#mainView #pageContent .dbv .dbv-emp .wb-loop-create.ap-btn { font-size: 12px !important; }
+#pageContent .dbv .wb-loop-scenes .wb-loop-create.ap-btn:hover,
+#pageContent .dbv .dbv-emp .wb-loop-create.ap-btn:hover,
+#wbLoopHeader .wb-loop-create.ap-btn:hover { background: #000; border-color: #000; }
 /* 范围分段：浅灰槽 + 白色选中项，尺寸遵循全局分段控件规范 */
 #pageContent .dbv .wb-loop-scenes .dbv-sceneseg {
   gap: 0;
@@ -2355,6 +2504,9 @@
    app.css 给 :root .tsk-btn 锁了 36px 胶囊，页头按钮取 32px 方角，同档 !important 才压得住；
    字段卡只靠描边分界，卡片阴影由通用卡样式带回，这里收掉。
    Agent 节点卡与流水线卡的 .isk-card 在各自容器内，不受下面的卡片规则影响。 */
+/* 需求详情不展示 Agent 节点状态卡及其加载/错误占位。 */
+#pageContent .isk .isk-vhtml-agent,
+#pageContent .isk .isk-vhtml-agent + .isk-state-card { display: none; }
 #pageContent .isk .isk-detailpage { max-width: none; width: 100%; margin: 0; }
 #pageContent .isk .isk-dp-head {
   display: grid;
@@ -2466,8 +2618,9 @@
   #pageContent .isk .isk-dp-actions { width: 100%; }
 }
 
-/* 工作台动作按钮皮肤对齐原型详情操作条：32px 高、16px 横向内距、10px 圆角、12px/400 字阶。
-   前缀取双 ID 权重，压过 app.css 与视图 scoped 的尺寸、字重规则；只改外观，保留各按钮原有类名与行为。 */
+/* 工作台动作按钮皮肤对齐原型详情操作条：32px 高、16px 横向内距、10px 圆角、13px/400 字阶。
+   前缀取双 ID 权重，压过 app.css 与视图 scoped 的尺寸、字重规则；只改外观，保留各按钮原有类名与行为。
+   控件字体不随继承，UA 默认给 Arial，需显式继承页面字族；transition 压过 app.css 用 !important 锁定的胶囊动效。 */
 body {
   --wb-btn-line: var(--wb-line);
   --wb-btn-fill: var(--wb-ink);
@@ -2521,12 +2674,13 @@ body {
   color: var(--wb-ink) !important;
   box-shadow: none !important;
   filter: none !important;
-  font-size: 12px !important;
+  font-family: inherit;
+  font-size: 13px !important;
   font-weight: 400 !important;
   line-height: 1.2 !important;
   white-space: nowrap;
   text-decoration: none;
-  transition: background-color .14s ease, border-color .14s ease, color .14s ease, transform .05s ease;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease, transform .05s ease !important;
 }
 
 /* 主按钮与危险按钮只在配色上分型，盒模型与字阶沿用动作按钮皮肤。
@@ -6065,7 +6219,12 @@ body .ac__modal .ac__err {
 
 /* 自动化空态：模板引导收进一张描边卡片，与列表卡同一套圆角、细边和图标底色 */
 #pageContent .wb-automation .apv-empty {
-  padding: 36px 28px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 424px;
+  padding: 26px 40px;
   border: 1px solid var(--wb-card-line);
   border-radius: var(--wb-card-radius);
   background: var(--c);
@@ -6075,80 +6234,93 @@ body .ac__modal .ac__err {
 #pageContent .wb-automation .apv-empty-ic {
   display: grid;
   place-items: center;
-  width: 52px;
-  height: 52px;
-  margin: 0 auto 14px;
-  border-radius: 14px;
-  background: var(--wb-side);
+  width: 66px;
+  height: 66px;
+  margin: 0 auto;
+  border: 1px solid #f1eef8;
+  border-radius: 20px;
+  background: var(--c);
+  box-shadow: 0 2px 10px rgba(40, 30, 70, .06);
   font-size: 24px;
   line-height: 1;
 }
+#pageContent .wb-automation .apv-empty-ic svg {
+  display: block;
+  width: 50px;
+  height: 50px;
+}
 #pageContent .wb-automation .apv-empty-t {
-  margin: 0 0 4px;
+  margin: 10px 0 0;
   color: var(--wb-ink);
-  font-size: 16px;
+  font-size: 19px;
   font-weight: 600;
+  letter-spacing: -.1px;
   line-height: 1.4;
 }
 #pageContent .wb-automation .apv-empty-d {
-  margin: 0 0 24px;
+  margin: 5px 0 0;
   color: var(--wb-muted);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.6;
 }
 #pageContent .wb-automation .apv-tplgrid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  max-width: 800px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: 824px;
+  gap: 11px;
+  margin: 17px auto 14px;
 }
 #pageContent .wb-automation .apv-tplcard {
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
-  padding: 14px 16px;
+  min-height: 88px;
+  padding: 13px 15px;
   border: 1px solid var(--wb-card-line);
   border-radius: 12px;
   background: var(--c);
   box-shadow: none;
+  text-align: left;
+  transition: border-color .15s, box-shadow .15s, transform .06s;
 }
 #pageContent .wb-automation .apv-tplcard:hover {
-  border-color: var(--wb-field-line);
-  background: var(--wb-row-hover);
+  border-color: #e0dcec;
+  background: var(--c);
+  box-shadow: 0 10px 24px -18px rgba(60, 45, 100, .5);
+}
+#pageContent .wb-automation .apv-tplcard:active {
+  transform: translateY(1px);
 }
 #pageContent .wb-automation .apv-tpl-ic {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  background: #f3eefb;
-  font-size: 17px;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: #f5f1fc;
+  color: #5a4788;
   line-height: 1;
 }
-#pageContent .wb-automation .apv-tpl-body { min-width: 0; }
+#pageContent .wb-automation .apv-tpl-ic svg {
+  display: block;
+  width: 28px;
+  height: 28px;
+}
+#pageContent .wb-automation .apv-tpl-body { min-width: 0; padding-top: 2px; }
 #pageContent .wb-automation .apv-tpl-t {
   color: var(--wb-ink);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.5;
 }
 #pageContent .wb-automation .apv-tpl-d {
   margin-top: 2px;
   color: var(--wb-muted);
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.55;
 }
-/* 动作按钮皮肤用双 id 限定并写死 12px !important；这里用同级权重把字号抬回正文 13px */
-#mainView #pageContent .wb-automation .apv-tpl-more.bt {
-  margin-top: 20px;
-  min-height: 32px !important;
-  padding: 0 16px !important;
-  border-radius: 10px !important;
-  font-size: 13px !important;
-  font-weight: 400 !important;
-}
-#pageContent .wb-automation .apv-nomatch,
-#pageContent .wb-automation .apv-gridempty {
+#mainView #pageContent .wb-automation .apv-tpl-more.bt { margin-top: 2px; }
+#pageContent .wb-automation .apv-nomatch {
   padding: 40px 16px;
   border: 1px dashed var(--wb-field-line);
   border-radius: var(--wb-card-radius);
@@ -7049,7 +7221,13 @@ body .ac__modal .ac__err {
   box-shadow: none !important;
 }
 #pageContent .imc .imc__pcard.active {
+  padding: 11px 13px !important;
+  border-width: 2px !important;
+  background: var(--c) !important;
   box-shadow: none !important;
+}
+#pageContent .imc .imc__pcard.active:hover {
+  background: var(--c) !important;
 }
 #pageContent .imc .imc__pcard-top { display: none !important; }
 #pageContent .imc .imc__pcard-soon {
@@ -7068,6 +7246,19 @@ body .ac__modal .ac__err {
   align-items: center;
   gap: 10px;
   margin: 0;
+}
+#pageContent .imc .imc__pcard-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+#pageContent .imc .imc__pcard-icon img {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
 }
 #pageContent .imc .imc__pcard-name-wrap { flex: 1; min-width: 0; }
 #pageContent .imc .imc__pcard-name {
