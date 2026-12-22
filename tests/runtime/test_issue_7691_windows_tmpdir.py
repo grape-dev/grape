@@ -1,5 +1,7 @@
 """Issue #7691：Windows 任务临时目录按平台归一为原生可写路径并在装配期自检。"""
 import json
+import sys
+import types
 
 import pytest
 
@@ -7,8 +9,13 @@ from src.domains.runtime.engine import session_tmpdir as st
 from src.domains.runtime.engine import os_adapter
 
 
-def _windows(monkeypatch, temp_root=r"C:\Users\agent\AppData\Local\Temp"):
+def _windows(monkeypatch, temp_root=r"C:\Users\agent\AppData\Local\Temp",
+             win32_temp_path: str | None = ""):
+    """构造 Windows 形态；``win32_temp_path=None`` 时保留真实 GetTempPathW 查询路径。"""
     monkeypatch.setattr(os_adapter, "_IS_WINDOWS", True)
+    if win32_temp_path is not None:
+        # 真机 Windows 上 GetTempPathW 返回 runner 自己的临时根，会盖掉下面注入的 TEMP。
+        monkeypatch.setattr(os_adapter, "_win32_temp_path", lambda: win32_temp_path)
     monkeypatch.setenv("TEMP", temp_root)
     return temp_root
 
@@ -19,6 +26,24 @@ class TestWindowsPathNormalization:
         assert os_adapter.normalize_temp_path("/tmp/opencode/t_x") == (
             root + r"\opencode\t_x")
         assert os_adapter.temp_dir() == root
+
+    def test_env_temp_root_chain_completes_suffix_and_msys(self, monkeypatch):
+        # 声明值缺失时逐级回落：LOCALAPPDATA 补 Temp、MSYS 形态转原生盘符。
+        _windows(monkeypatch)
+        monkeypatch.delenv("TEMP", raising=False)
+        monkeypatch.delenv("TMP", raising=False)
+        monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\agent\AppData\Local")
+        assert os_adapter.temp_dir() == r"C:\Users\agent\AppData\Local\Temp"
+        monkeypatch.setenv("TEMP", "/c/Users/agent/Tmp")
+        assert os_adapter.temp_dir() == r"C:\Users\agent\Tmp"
+
+    def test_get_temp_path_w_failure_is_logged_and_falls_back(self, monkeypatch, caplog):
+        # Win32 查询失败必须留痕并回落环境变量；此前 except Exception: pass 静默吞掉。
+        root = _windows(monkeypatch, win32_temp_path=None)
+        monkeypatch.setattr(os_adapter, "sys", types.SimpleNamespace(platform="win32"))
+        monkeypatch.setitem(sys.modules, "ctypes", types.SimpleNamespace())
+        assert os_adapter.temp_dir() == root
+        assert any("GetTempPathW" in r.message for r in caplog.records)
 
     def test_drive_and_cygdrive_paths_map_to_native_drive(self, monkeypatch):
         _windows(monkeypatch)

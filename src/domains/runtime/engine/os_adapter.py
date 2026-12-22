@@ -488,40 +488,51 @@ def _convert_msys_drive_path(text: str) -> str:
     return ""
 
 
+def _win32_temp_path() -> str:
+    """GetTempPathW 的原生临时根；不可用时返回空串，由调用方回落到环境变量。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+    except ImportError as exc:
+        _log.warning("os_adapter: ctypes unavailable, GetTempPathW skipped: %s", exc)
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetTempPathW(len(buf), buf)
+    except (AttributeError, OSError) as exc:
+        _log.warning("os_adapter: GetTempPathW failed (%s); falling back to env temp roots", exc)
+        return ""
+    cand = (buf.value or "").strip()
+    if not n or not cand:
+        _log.debug("os_adapter: GetTempPathW returned no path (rc=%s, value=%r)", n, cand)
+        return ""
+    if _looks_like_windows_path(cand):
+        return _ntpath.normpath(cand.replace("/", "\\"))
+    return _convert_msys_drive_path(cand)
+
+
+def _env_temp_root(key: str, suffix: tuple[str, ...] = ()) -> str:
+    """把环境变量声明的目录归一为原生临时根；``suffix`` 为在该目录下的相对补全。"""
+    val = (os.environ.get(key) or "").strip()
+    if not val:
+        return ""
+    native = val.replace("/", "\\") if _looks_like_windows_path(val) else _convert_msys_drive_path(val)
+    if not native:
+        return ""
+    return _ntpath.normpath(_ntpath.join(native, *suffix))
+
+
 def _windows_temp_root() -> str:
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            buf = ctypes.create_unicode_buffer(32768)
-            n = ctypes.windll.kernel32.GetTempPathW(len(buf), buf)
-            cand = (buf.value or "").strip()
-            if n and cand:
-                if _looks_like_windows_path(cand):
-                    return _ntpath.normpath(cand.replace("/", "\\"))
-                conv = _convert_msys_drive_path(cand)
-                if conv:
-                    return conv
-        except Exception:
-            pass
-    for key in ("TEMP", "TMP"):
-        val = (os.environ.get(key) or "").strip()
-        if not val:
-            continue
-        if _looks_like_windows_path(val):
-            return _ntpath.normpath(val.replace("/", "\\"))
-        conv = _convert_msys_drive_path(val)
-        if conv:
-            return conv
-    for key, suffix in (("LOCALAPPDATA", ("Temp",)),
+    native = _win32_temp_path()
+    if native:
+        return native
+    for key, suffix in (("TEMP", ()), ("TMP", ()),
+                        ("LOCALAPPDATA", ("Temp",)),
                         ("USERPROFILE", ("AppData", "Local", "Temp"))):
-        val = (os.environ.get(key) or "").strip()
-        if not val:
-            continue
-        if _looks_like_windows_path(val):
-            return _ntpath.normpath(_ntpath.join(val.replace("/", "\\"), *suffix))
-        conv = _convert_msys_drive_path(val)
-        if conv:
-            return _ntpath.normpath(_ntpath.join(conv, *suffix))
+        root = _env_temp_root(key, suffix)
+        if root:
+            return root
     return "C:\\Temp"
 
 
