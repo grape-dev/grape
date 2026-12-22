@@ -40,11 +40,32 @@ NOTE_MIN_INTERVAL_SECONDS = 30.0
 STATE_CACHE_TTL_SECONDS = 30.0
 
 #: 进程内缓存硬上限（防御异常高基数调用方导致常驻 worker 内存单调增长）。
-#: 来源=五源①既有实现同值：与 pr_resync.py:42 `_DEFAULT_CACHE_MAX_ENTRIES=4096` 同值同口径
-#: （docs/issue-5204/pending-values.md 登记）；可用环境变量覆盖。
-STATE_CACHE_MAX_ENTRIES = max(1, int(os.environ.get("GRAPE_PR_READ_LEDGER_CACHE_MAX_ENTRIES", "4096")))
-#: 来源=五源①既有实现同值：沿用同一 4096 档位（PR 读路径节流表与状态缓存键基数同源）；可用环境变量覆盖。
-NOTE_THROTTLE_MAX_ENTRIES = max(1, int(os.environ.get("GRAPE_PR_READ_LEDGER_NOTE_CACHE_MAX_ENTRIES", "4096")))
+#: 值待定案：<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>
+#: （登记于 docs/issue-5204/pending-values.md）；可用环境变量覆盖，非法值回落 4096。
+STATE_CACHE_MAX_ENTRIES = 4096
+#: 写台账节流表的容量上限，同 STATE_CACHE_MAX_ENTRIES 档位；
+#: 值待定案：<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>
+#: （登记于 docs/issue-5204/pending-values.md）；可用环境变量覆盖，非法值回落 4096。
+NOTE_THROTTLE_MAX_ENTRIES = 4096
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    try:
+        value = int(str(raw).strip()) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _cache_max_entries() -> int:
+    return _env_positive_int(
+        "GRAPE_PR_READ_LEDGER_CACHE_MAX_ENTRIES", STATE_CACHE_MAX_ENTRIES)
+
+
+def _note_throttle_max_entries() -> int:
+    return _env_positive_int(
+        "GRAPE_PR_READ_LEDGER_NOTE_CACHE_MAX_ENTRIES", NOTE_THROTTLE_MAX_ENTRIES)
 
 STATE_MISSING = PR_STATUS_MISSING
 STATE_OK = PR_STATUS_OK
@@ -61,7 +82,7 @@ def _prune_state_cache_locked(now_mono: float) -> None:
              if now_mono - ts >= STATE_CACHE_TTL_SECONDS]
     for k in stale:
         _STATE_CACHE.pop(k, None)
-    excess = len(_STATE_CACHE) - STATE_CACHE_MAX_ENTRIES
+    excess = len(_STATE_CACHE) - _cache_max_entries()
     if excess > 0:
         oldest = sorted(_STATE_CACHE.items(), key=lambda item: item[1][0])[:excess]
         for k, _entry in oldest:
@@ -74,7 +95,7 @@ def _prune_note_throttle_locked(now_ts: float) -> None:
              if now_ts - ts >= NOTE_MIN_INTERVAL_SECONDS]
     for k in stale:
         _LAST_NOTE_AT.pop(k, None)
-    excess = len(_LAST_NOTE_AT) - NOTE_THROTTLE_MAX_ENTRIES
+    excess = len(_LAST_NOTE_AT) - _note_throttle_max_entries()
     if excess > 0:
         oldest = sorted(_LAST_NOTE_AT.items(), key=lambda item: item[1])[:excess]
         for k, _ts in oldest:

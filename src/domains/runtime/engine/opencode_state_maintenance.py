@@ -90,7 +90,8 @@ class _ScanCache:
 
 _growth_state = _GrowthState()
 _SCAN_CACHE = _ScanCache()
-#: 来源=五源①既有实现同值：同域 state_db_maintenance.py:602 的 _SCAN_TTL 同为 60.0s。
+#: 值待定案：<undecided: 需要单进程状态库扫描耗时与调用频率测量>
+#: （登记于 docs/issue-5204/pending-values.md）。
 _SCAN_TTL = 60.0
 
 
