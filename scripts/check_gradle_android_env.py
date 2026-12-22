@@ -20,7 +20,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 
 DEFAULT_GRADLE_VERSION = "8.13"
@@ -68,24 +67,23 @@ def _read_marker(android_home: Path) -> dict[str, str] | None:
 
 
 def _gradle_dist_present(gradle_home: Path, version: str) -> bool:
+    """Gradle wrapper 缓存里有**解包完整**的 8.13 分发包。
+
+    判据是 wrapper 自己的标记：Gradle 解包成功后写 `<zip>.ok`，并只认
+    `wrapper/dists/<dist>/<hash>/` 这一层布局。命中 `gradle-<ver>-*` 目录但没有
+    `.ok` 说明解包中断或树不完整，gradlew 仍会重新下载——不能算可用。
+    """
     dists = gradle_home / "wrapper" / "dists"
-    candidates = []
-    if dists.is_dir():
-        candidates.extend(dists.glob(f"gradle-{version}-*/**/gradle-{version}/bin/gradle"))
-    candidates.append(gradle_home / f"gradle-{version}" / "bin" / "gradle")
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return True
-    return False
-
-
-def _dist_url_reachable(url: str, timeout: float) -> bool:
-    try:
-        req = urllib.request.Request(url, method="HEAD")
-        with urllib.request.urlopen(req, timeout=timeout):
-            return True
-    except Exception:
+    if not dists.is_dir():
         return False
+    for dist in dists.glob(f"gradle-{version}-*"):
+        if not dist.is_dir():
+            continue
+        for hash_dir in dist.iterdir():
+            binary = hash_dir / f"gradle-{version}" / "bin" / "gradle"
+            if binary.is_file() and os.access(binary, os.X_OK) and any(hash_dir.glob("*.ok")):
+                return True
+    return False
 
 
 def _build_tools_present(android_home: Path, build_tools: str) -> bool:
@@ -142,21 +140,13 @@ def diagnose() -> dict:
         )
 
     if not _gradle_dist_present(gradle_home, gradle_version):
-        dist_url = os.environ.get("GRADLE_DIST_URL", "").strip()
-        reachable = False
-        if dist_url:
-            try:
-                probe_timeout = min(float(os.environ.get("GRADLE_PROBE_TIMEOUT", "5")), 9.0)
-            except ValueError:
-                probe_timeout = 5.0
-            reachable = _dist_url_reachable(dist_url, probe_timeout)
-        if not reachable:
-            return missing(
-                "gradle",
-                gradle_version,
-                f"Gradle {gradle_version} not found under {gradle_home}/wrapper/dists; "
-                "run scripts/install-android-toolchain.sh or set GRADLE_DIST_URL to a reachable mirror",
-            )
+        return missing(
+            "gradle",
+            gradle_version,
+            f"Gradle {gradle_version} distribution not found under {gradle_home}/wrapper/dists "
+            "(extracted tree with .ok marker); run scripts/install-android-toolchain.sh "
+            "with the archive in its --src directory",
+        )
 
     if not (android_home / "platforms" / f"android-{compile_sdk}").is_dir():
         return missing(
