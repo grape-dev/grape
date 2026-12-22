@@ -1244,7 +1244,7 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
     - strict=True（注册式迁移专用）：所有降级分支失败时 raise，fn 抛错=不盖章；
     - raise_on_guard=True：域归属守卫跳过时 raise（默认保持历史静默 False）。
     """
-    return _ddl_safety.ensure_column(
+    result = _ddl_safety.ensure_column(
         c, tbl, col, ddl,
         allow_copy=allow_copy, strict=strict, force=force,
         raise_on_guard=raise_on_guard,
@@ -1257,6 +1257,15 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
         mdl_exc=_MdlWaitTimeout,
         is_mdl_timeout_fn=_is_mdl_timeout,
     )
+    try:
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache)
+        _reason = f"db_setup._ensure_column:{tbl}.{col}"
+        bump_schema_epoch(c, _reason)
+        invalidate_schema_cache(_reason)
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _ensure_column({tbl}.{col}): {_e}")
+    return result
 
 
 def _rename_column_if_exists(c, tbl: str, old: str, new: str):
@@ -5100,6 +5109,15 @@ def _run_migrations_with_conn(conn, registry: Optional[List[Migration]] = None,
                 # 可能更换，逐条重发保证生效）
                 _ensure_migration_session_lock_timeout()
                 mig.fn()
+                try:
+                    from src.domains.runtime.schema_probe import (
+                        bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+                    _reason = f"migration:{mig.version}:{mig.name}"
+                    bump_schema_epoch(conn, _reason)
+                    _inv_schema(_reason)
+                except Exception as _e:
+                    log.warning(f"schema cache invalidation failed after migration "
+                                f"{mig.version} {mig.name}: {_e}")
         except _MdlWaitTimeout as e:
             holders = mdl_holders(e)
             log.error(
@@ -5444,6 +5462,13 @@ def _run_all_migrations():
         _migrate_issue_created_by()
     except Exception as _e:
         log.warning(f"Issue #805 issue created_by migration failed: {_e}")
+    try:
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+        bump_schema_epoch(db, "db_setup._run_all_migrations")
+        _inv_schema("db_setup._run_all_migrations")
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _run_all_migrations: {_e}")
 
 
 def _migrate_issue_vcs_exists():
@@ -15833,3 +15858,11 @@ register_migration(
     fn=_fn_review_pass_record,
     post_check=_post_review_pass_record,
 )
+
+# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220001）=====
+# QA/PR 账本查询从 payload LIKE 全串扫迁到 (repo_key, pr_number, seq) 索引；
+# 新装库由 runtime/schema_ddl 带列，存量库由本迁移补列/回填/建索引（含回滚函数）。
+from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E402
+    MIGRATION as _M_EVENTS_PR_NUMBER,
+)
+register_migration(**_M_EVENTS_PR_NUMBER)

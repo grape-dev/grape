@@ -1,6 +1,115 @@
 """A2A 业务派发模块 — 从 routes/webhook.py 迁出，路由层只保留解析+鉴权+委托。"""
 from __future__ import annotations
 
+from src.domains.runtime.slotted_state import build_annotations, init_slotted
+
+class A2ADispatchDeps:
+    """a2a 业务派发依赖的显式容器（替代路由侧的依赖名快照注入）。
+
+    路由层在调用前显式构造并传入；声明字段全部为必需，缺字段或未声明字段在构造边界报错。
+    """
+    __slots__ = (
+        "A2A_AGENT_NOT_IN_SCENE",
+        "A2A_ALREADY_TAKEN_OVER",
+        "A2A_ISSUE_CLOSED",
+        "A2A_ISSUE_STATUS_DRIFT",
+        "A2A_ISSUE_SYNC_ALREADY_HANDED_OFF",
+        "A2A_TARGET_LOOKUP_FAILED",
+        "A2A_TARGET_NOT_MANAGED",
+        "A2A_TASK_CANCELLED",
+        "A2A_TASK_FAILED",
+        "DISPATCHABLE_AGENTS",
+        "HANDOFF_RESULT_FAILED",
+        "HANDOFF_RESULT_PENDING_REVIEW",
+        "HANDOFF_RESULT_REJECTED",
+        "HTTPException",
+        "JSONResponse",
+        "REASON_NOT_IN_SCENE",
+        "_A2A_REPLAYABLE_STATUSES",
+        "_A2A_REPO_VERDICT_CODES",
+        "_A2A_SKIP_REASON_CODES",
+        "_A2A_TERMINAL_STATUSES",
+        "_CROSS_PIPELINE_HANDOFF_EXAMPLE",
+        "_CROSS_PIPELINE_SKIP_CONTRACT",
+        "_DEPLOY_TARGET_AGENTS",
+        "_PIPELINE_HANDOFF_PATH",
+        "_REJECT_FORWARD_SKIP",
+        "_a2a_attach_compensation_notice",
+        "_a2a_close_skip_enum",
+        "_a2a_closed_issue_pending_review",
+        "_a2a_compensation_intent",
+        "_a2a_context_key",
+        "_a2a_event_store_failed_response",
+        "_a2a_guard_skip_response",
+        "_a2a_http_error",
+        "_a2a_idempotent_hit_response",
+        "_a2a_issue_cancelled",
+        "_a2a_issue_has_merged_pr",
+        "_a2a_issue_vcs_check",
+        "_a2a_lifecycle_hint",
+        "_a2a_manual_compensation",
+        "_a2a_pr_number",
+        "_a2a_qa_review_skip_response",
+        "_a2a_qa_verdict_skip_response",
+        "_a2a_register_repo",
+        "_a2a_repo_fallback_check",
+        "_a2a_resolve_replay_successor",
+        "_a2a_skip_binding_mismatch",
+        "_a2a_skip_reason",
+        "_a2a_skip_response",
+        "_a2a_source_event_seq",
+        "_a2a_stamp_degraded",
+        "_a2a_supersede_old_event",
+        "_a2a_target_failure",
+        "_a2a_target_repo_skip_response",
+        "_active_a2a_event_seqs",
+        "_advance_a2a_issue_stage",
+        "_attach_skipped_nodes",
+        "_augment_a2a_dispatch_response",
+        "_authorize_a2a",
+        "_build_handoff_endpoint_hint",
+        "_cancel_superseded_queued_a2a",
+        "_collect_node_terminal_states",
+        "_compute_skipped_nodes",
+        "_copy_redispatch_markers",
+        "_cross_pipeline_handoff",
+        "_duplicate_a2a_original_refs",
+        "_duplicate_a2a_skip_response",
+        "_enqueue_a2a_queued",
+        "_force_round_idempotency_key",
+        "_handoff_result_of",
+        "_has_active_a2a_event",
+        "_is_deploy_class",
+        "_is_legal_forward_skip",
+        "_is_valid_issue_number",
+        "_issue_exists_in_db",
+        "_issue_repo_mismatch",
+        "_node_id",
+        "_notify_skipped_nodes",
+        "_qa_verdict_dispatch_markers",
+        "_queued_a2a_response",
+        "_repo_key_to_repository",
+        "_resolve_a2a_current_stage",
+        "_resolve_a2a_repo_scope",
+        "_resolve_cross_repo_issue_number",
+        "_runtime_db",
+        "_scene_node_check",
+        "is_jwt_or_api_key",
+        "json",
+        "log",
+        "native_issue_number",
+        "os",
+        "qa_review_gate_markers",
+        "resolve_actor_account",
+        "run_a2a_dispatch",
+    )
+    __annotations__ = build_annotations(__slots__)
+    # 依赖容器（非渐进式状态）：路由装配必须显式传入全部依赖，漏传在构造边界报错。
+    __required__ = frozenset(__slots__)
+
+    def __init__(self, **fields):
+        init_slotted(self, fields, type(self).__required__)
+
 
 def _a2a_session_route(_runtime_db, repo_key, agent_name, runtime_id, _skill_origin,
                        skill_name, skill_id, skill_path):
@@ -57,8 +166,105 @@ def _a2a_sre_subscribed(_runtime_db, repo_key):
     return (row[0] or "") if row else None
 
 
-async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALREADY_TAKEN_OVER=None, A2A_ISSUE_CLOSED=None, A2A_ISSUE_STATUS_DRIFT=None, A2A_ISSUE_SYNC_ALREADY_HANDED_OFF=None, A2A_TARGET_LOOKUP_FAILED=None, A2A_TARGET_NOT_MANAGED=None, A2A_TASK_CANCELLED=None, A2A_TASK_FAILED=None, DISPATCHABLE_AGENTS=None, HANDOFF_RESULT_FAILED=None, HANDOFF_RESULT_PENDING_REVIEW=None, HANDOFF_RESULT_REJECTED=None, HTTPException=None, JSONResponse=None, REASON_NOT_IN_SCENE=None, _A2A_REPLAYABLE_STATUSES=None, _A2A_REPO_VERDICT_CODES=None, _A2A_SKIP_REASON_CODES=None, _A2A_TERMINAL_STATUSES=None, _CROSS_PIPELINE_HANDOFF_EXAMPLE=None, _CROSS_PIPELINE_SKIP_CONTRACT=None, _DEPLOY_TARGET_AGENTS=None, _PIPELINE_HANDOFF_PATH=None, _REJECT_FORWARD_SKIP=None, _a2a_attach_compensation_notice=None, _a2a_close_skip_enum=None, _a2a_closed_issue_pending_review=None, _a2a_compensation_intent=None, _a2a_context_key=None, _a2a_event_store_failed_response=None, _a2a_guard_skip_response=None, _a2a_http_error=None, _a2a_idempotent_hit_response=None, _a2a_issue_cancelled=None, _a2a_issue_has_merged_pr=None, _a2a_issue_vcs_check=None, _a2a_lifecycle_hint=None, _a2a_manual_compensation=None, _a2a_pr_number=None, _a2a_qa_review_skip_response=None, _a2a_qa_verdict_skip_response=None, _a2a_register_repo=None, _a2a_repo_fallback_check=None, _a2a_resolve_replay_successor=None, _a2a_skip_binding_mismatch=None, _a2a_skip_reason=None, _a2a_skip_response=None, _a2a_source_event_seq=None, _a2a_stamp_degraded=None, _a2a_supersede_old_event=None, _a2a_target_failure=None, _a2a_target_repo_skip_response=None, _active_a2a_event_seqs=None, _advance_a2a_issue_stage=None, _attach_skipped_nodes=None, _augment_a2a_dispatch_response=None, _authorize_a2a=None, _build_handoff_endpoint_hint=None, _cancel_superseded_queued_a2a=None, _collect_node_terminal_states=None, _compute_skipped_nodes=None, _copy_redispatch_markers=None, _cross_pipeline_handoff=None, _duplicate_a2a_skip_response=None, _enqueue_a2a_queued=None, _force_round_idempotency_key=None, _handoff_result_of=None, _has_active_a2a_event=None, _is_deploy_class=None, _is_legal_forward_skip=None, _is_valid_issue_number=None, _issue_exists_in_db=None, _issue_repo_mismatch=None, _node_id=None, _notify_skipped_nodes=None, _qa_verdict_dispatch_markers=None, _queued_a2a_response=None, _repo_key_to_repository=None, _resolve_a2a_current_stage=None, _resolve_a2a_repo_scope=None, _resolve_cross_repo_issue_number=None, _runtime_db=None, _scene_node_check=None, is_jwt_or_api_key=None, json=None, log=None, native_issue_number=None, os=None, qa_review_gate_markers=None, resolve_actor_account=None, run_a2a_dispatch=None, **_extra):
-    """Agent-to-Agent 业务派发体：搬自路由层，路由层仅保留解析/鉴权/委托。"""
+async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
+    """Agent-to-Agent 业务派发体：搬自路由层，路由层仅保留解析/鉴权/委托。
+
+    ``deps`` 必须由调用方显式构造传入；模块不再持有全局默认工厂，避免依赖
+    来源随导入顺序变化。
+    """
+    A2A_AGENT_NOT_IN_SCENE = deps.A2A_AGENT_NOT_IN_SCENE
+    A2A_ALREADY_TAKEN_OVER = deps.A2A_ALREADY_TAKEN_OVER
+    A2A_ISSUE_CLOSED = deps.A2A_ISSUE_CLOSED
+    A2A_ISSUE_STATUS_DRIFT = deps.A2A_ISSUE_STATUS_DRIFT
+    A2A_ISSUE_SYNC_ALREADY_HANDED_OFF = deps.A2A_ISSUE_SYNC_ALREADY_HANDED_OFF
+    A2A_TARGET_LOOKUP_FAILED = deps.A2A_TARGET_LOOKUP_FAILED
+    A2A_TARGET_NOT_MANAGED = deps.A2A_TARGET_NOT_MANAGED
+    A2A_TASK_CANCELLED = deps.A2A_TASK_CANCELLED
+    A2A_TASK_FAILED = deps.A2A_TASK_FAILED
+    DISPATCHABLE_AGENTS = deps.DISPATCHABLE_AGENTS
+    HANDOFF_RESULT_FAILED = deps.HANDOFF_RESULT_FAILED
+    HANDOFF_RESULT_PENDING_REVIEW = deps.HANDOFF_RESULT_PENDING_REVIEW
+    HANDOFF_RESULT_REJECTED = deps.HANDOFF_RESULT_REJECTED
+    HTTPException = deps.HTTPException
+    JSONResponse = deps.JSONResponse
+    REASON_NOT_IN_SCENE = deps.REASON_NOT_IN_SCENE
+    _A2A_REPLAYABLE_STATUSES = deps._A2A_REPLAYABLE_STATUSES
+    _A2A_REPO_VERDICT_CODES = deps._A2A_REPO_VERDICT_CODES
+    _A2A_SKIP_REASON_CODES = deps._A2A_SKIP_REASON_CODES
+    _A2A_TERMINAL_STATUSES = deps._A2A_TERMINAL_STATUSES
+    _CROSS_PIPELINE_HANDOFF_EXAMPLE = deps._CROSS_PIPELINE_HANDOFF_EXAMPLE
+    _CROSS_PIPELINE_SKIP_CONTRACT = deps._CROSS_PIPELINE_SKIP_CONTRACT
+    _DEPLOY_TARGET_AGENTS = deps._DEPLOY_TARGET_AGENTS
+    _PIPELINE_HANDOFF_PATH = deps._PIPELINE_HANDOFF_PATH
+    _REJECT_FORWARD_SKIP = deps._REJECT_FORWARD_SKIP
+    _a2a_attach_compensation_notice = deps._a2a_attach_compensation_notice
+    _a2a_close_skip_enum = deps._a2a_close_skip_enum
+    _a2a_closed_issue_pending_review = deps._a2a_closed_issue_pending_review
+    _a2a_compensation_intent = deps._a2a_compensation_intent
+    _a2a_context_key = deps._a2a_context_key
+    _a2a_event_store_failed_response = deps._a2a_event_store_failed_response
+    _a2a_guard_skip_response = deps._a2a_guard_skip_response
+    _a2a_http_error = deps._a2a_http_error
+    _a2a_idempotent_hit_response = deps._a2a_idempotent_hit_response
+    _a2a_issue_cancelled = deps._a2a_issue_cancelled
+    _a2a_issue_has_merged_pr = deps._a2a_issue_has_merged_pr
+    _a2a_issue_vcs_check = deps._a2a_issue_vcs_check
+    _a2a_lifecycle_hint = deps._a2a_lifecycle_hint
+    _a2a_manual_compensation = deps._a2a_manual_compensation
+    _a2a_pr_number = deps._a2a_pr_number
+    _a2a_qa_review_skip_response = deps._a2a_qa_review_skip_response
+    _a2a_qa_verdict_skip_response = deps._a2a_qa_verdict_skip_response
+    _a2a_register_repo = deps._a2a_register_repo
+    _a2a_repo_fallback_check = deps._a2a_repo_fallback_check
+    _a2a_resolve_replay_successor = deps._a2a_resolve_replay_successor
+    _a2a_skip_binding_mismatch = deps._a2a_skip_binding_mismatch
+    _a2a_skip_reason = deps._a2a_skip_reason
+    _a2a_skip_response = deps._a2a_skip_response
+    _a2a_source_event_seq = deps._a2a_source_event_seq
+    _a2a_stamp_degraded = deps._a2a_stamp_degraded
+    _a2a_supersede_old_event = deps._a2a_supersede_old_event
+    _a2a_target_failure = deps._a2a_target_failure
+    _a2a_target_repo_skip_response = deps._a2a_target_repo_skip_response
+    _active_a2a_event_seqs = deps._active_a2a_event_seqs
+    _advance_a2a_issue_stage = deps._advance_a2a_issue_stage
+    _attach_skipped_nodes = deps._attach_skipped_nodes
+    _augment_a2a_dispatch_response = deps._augment_a2a_dispatch_response
+    _authorize_a2a = deps._authorize_a2a
+    _build_handoff_endpoint_hint = deps._build_handoff_endpoint_hint
+    _cancel_superseded_queued_a2a = deps._cancel_superseded_queued_a2a
+    _collect_node_terminal_states = deps._collect_node_terminal_states
+    _compute_skipped_nodes = deps._compute_skipped_nodes
+    _copy_redispatch_markers = deps._copy_redispatch_markers
+    _cross_pipeline_handoff = deps._cross_pipeline_handoff
+    _duplicate_a2a_original_refs = deps._duplicate_a2a_original_refs
+    _duplicate_a2a_skip_response = deps._duplicate_a2a_skip_response
+    _enqueue_a2a_queued = deps._enqueue_a2a_queued
+    _force_round_idempotency_key = deps._force_round_idempotency_key
+    _handoff_result_of = deps._handoff_result_of
+    _has_active_a2a_event = deps._has_active_a2a_event
+    _is_deploy_class = deps._is_deploy_class
+    _is_legal_forward_skip = deps._is_legal_forward_skip
+    _is_valid_issue_number = deps._is_valid_issue_number
+    _issue_exists_in_db = deps._issue_exists_in_db
+    _issue_repo_mismatch = deps._issue_repo_mismatch
+    _node_id = deps._node_id
+    _notify_skipped_nodes = deps._notify_skipped_nodes
+    _qa_verdict_dispatch_markers = deps._qa_verdict_dispatch_markers
+    _queued_a2a_response = deps._queued_a2a_response
+    _repo_key_to_repository = deps._repo_key_to_repository
+    _resolve_a2a_current_stage = deps._resolve_a2a_current_stage
+    _resolve_a2a_repo_scope = deps._resolve_a2a_repo_scope
+    _resolve_cross_repo_issue_number = deps._resolve_cross_repo_issue_number
+    _runtime_db = deps._runtime_db
+    _scene_node_check = deps._scene_node_check
+    is_jwt_or_api_key = deps.is_jwt_or_api_key
+    json = deps.json
+    log = deps.log
+    native_issue_number = deps.native_issue_number
+    os = deps.os
+    qa_review_gate_markers = deps.qa_review_gate_markers
+    resolve_actor_account = deps.resolve_actor_account
+    run_a2a_dispatch = deps.run_a2a_dispatch
     from src.domains.mgmt.public import skill_dispatch_binding_error as _skill_binding_error_type
     _SkillBindingError = _skill_binding_error_type()
     agent_name = body.agent or ""
@@ -2074,8 +2280,6 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 _anchor_kind, _anchor_info = _claim_anchor(
                     repo_key, issue_number, agent_name, _issue_sync_anchor)
                 if _anchor_kind == "duplicate":
-                    from src.domains.runtime.routes.webhook import (
-                        _duplicate_a2a_original_refs)
                     _aseq = int((_anchor_info or {}).get("seq") or 0)
                     _record_anchor_skip(repo_key, issue_number, agent_name,
                                         _issue_sync_anchor, _anchor_info)

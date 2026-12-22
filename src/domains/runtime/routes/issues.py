@@ -230,10 +230,8 @@ def _pr_subscription_event_exists(repo_key: str, pr_number: int) -> bool:
 
     异常时放行（不因读失败阻断合法置位）；明确无事件才判 False。
     """
-    from src.kernel.session_manager import db_lock
     try:
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             c.execute(
                 "SELECT 1 FROM events WHERE repo_key=? AND (issue_id=? OR issue_id LIKE ?) LIMIT 1",
                 (repo_key, f"#pr_{pr_number}", f"#pr_{pr_number}_%"))
@@ -245,10 +243,8 @@ def _pr_subscription_event_exists(repo_key: str, pr_number: int) -> bool:
 
 def _pr_subscription_title(repo_key: str, pr_number: int) -> str:
     """取 PR 订阅事件中最近一条非空标题（载体卡片标题兜底）。"""
-    from src.kernel.session_manager import db_lock
     try:
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             c.execute(
                 "SELECT title FROM events WHERE repo_key=? AND (issue_id=? OR issue_id LIKE ?) "
                 "AND title IS NOT NULL AND title!='' ORDER BY seq DESC LIMIT 1",

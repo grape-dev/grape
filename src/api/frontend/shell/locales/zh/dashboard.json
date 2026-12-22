@@ -184,6 +184,8 @@
   "scene_recommend_rules": "智能推荐规则",
   "recommend_fallback": "兜底场景",
   "recommend_fallback_hint": "当任务无法精确匹配任何规则时，走此场景",
+  "recommend_use_fallback_default": "新 issue 默认使用兜底场景",
+  "recommend_use_fallback_default_hint": "开启后，未显式选择场景的新 issue 直接进入兜底场景，跳过智能推荐；显式选择的场景不受影响。",
   "recommend_rules": "场景功能",
   "recommend_add_rule": "添加规则",
   "recommend_scene_key": "场景",

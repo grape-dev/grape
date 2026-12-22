@@ -88,6 +88,7 @@ class _DomainDbProxy:
 
 
 _rt_db = _DomainDbProxy()
+from src.domains.runtime.db_read import runtime_read
 from src.api.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
 from src.api.auth_caps import is_worker_session
@@ -201,10 +202,7 @@ def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
         _target_issue = ""
         _related = False
         try:
-            from src.kernel.session_manager import db_lock
-            db = _rt_db
-            with db_lock:
-                c = db.cursor()
+            with runtime_read(_rt_db) as c:
                 c.execute("SELECT repo_key, issue_id FROM events WHERE repo_key=? AND seq=?",
                           (repo_key, target_seq))
                 _row = c.fetchone()
@@ -438,9 +436,7 @@ def _self_loop_block_info(evt: dict) -> dict:
     # 避免同 Issue 其他操作者留下的痕迹改变本条事件的判定。
     skip_reasons = _CONTENT_SKIP_REASONS + (_SELF_LOOP_REASONS if verdict is None else ())
     try:
-        from src.kernel.session_manager import db_lock
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             _ph = "(" + ",".join("?" for _ in skip_reasons) + ")"
             c.execute("SELECT reason FROM event_skipped WHERE repo_key=? AND issue_id=? "
                       f"AND event_type=? AND reason IN {_ph} LIMIT 1",
@@ -769,8 +765,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     """
     from src.kernel.session_manager import db_lock
     db = _rt_db
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(_rt_db) as c:
         # Issue #4366：agent_logs 已拆进 append-only 子表，主查询用 NULL 占位（列序不变），
         # 详情组装时按上限从 get_agent_logs 读取（子表 + 旧列合并），避免整列读 833KB 大字段。
         _base_cols = ("seq, repo_key, issue_id, event_type, source, agent_type, title, actor, "
@@ -796,8 +791,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         _task_id_fallback = {"requested_seq": seq, "task_id": task_id,
                              "status": "task_not_found"}
         try:
-            with db_lock:
-                c = db.cursor()
+            with runtime_read(_rt_db) as c:
                 _tr = c.execute("SELECT repo_key, event_seq FROM agent_tasks WHERE id=?",
                                 (task_id,)).fetchone()
                 if _tr:
@@ -910,8 +904,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         from src.domains.runtime.engine.queue_timeline import build_timeline
         _task_row = None
         _first_msg = ""
-        with db_lock:
-            _cq = db.cursor()
+        with runtime_read(_rt_db) as _cq:
             try:
                 _cq.execute(
                     "SELECT id, status, created_at, "
@@ -983,15 +976,15 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     # 只补展示字段，不改 payload 投影。
     try:
         from src.api.pipeline_status import attach_trace_origins_for
-        attach_trace_origins_for(db, db_lock, [result])
+        attach_trace_origins_for(db, db_lock, [result],
+                                 reader=lambda: runtime_read(_rt_db))
     except Exception as _trace_e:  # noqa: BLE001 - 展示增强，不得影响详情读取
         log.debug(f"event detail trace origins skipped seq={seq}: {_trace_e!r}")
     # Issue #574：Skill 展示改 display_name（与场景选择处同款查询条件；display_name 为空时前端回退 Skill ID）
     _skill_display_name = ""
     try:
         if row[13]:
-            with db_lock:
-                _c = db.cursor()
+            with runtime_read(_rt_db) as _c:
                 _c.execute(
                     "SELECT display_name FROM skill WHERE skill_name=? AND is_active=1 AND scope='official'",
                     (row[13],))
@@ -1034,8 +1027,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         prev_seq = next_seq = None
         prev_agent = next_agent = ""
         nav_scope = "agent"
-        with db_lock:
-            c2 = db.cursor()
+        with runtime_read(_rt_db) as c2:
             if issue_scope:
                 nav_scope = "issue"
                 _bare = issue_scope.lstrip("#")
@@ -1100,9 +1092,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     # 已抽到 EventEngineAttribution，list 与本详情共用同一实现。
     _attribution: dict = {}
     try:
-        with db_lock:
+        with runtime_read(_rt_db) as _ac:
             _attr = EventEngineAttribution(
-                db.cursor(),
+                _ac,
                 [{"seq": row[0], "repo_key": row[1] or "", "agent_type": row[5] or "",
                   "runtime": row[12] or "",
                   "scene_id": row[21] if len(row) > 21 else ""}])
@@ -1144,8 +1136,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                  "runtime_session_id": "", "task_created_at": "", "task_started_at": "",
                  "task_completed_at": "", "task_errors": []}
     try:
-        with db_lock:
-            c4 = db.cursor()
+        with runtime_read(_rt_db) as c4:
             # Issue #6573：与 runtime 反查同一归属口径，避免把借号的历史任务展示成
             # 本事件的 task_id/status（跨引擎任务混入）。
             _task_where = ["event_seq=?"]
@@ -1219,8 +1210,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     except (TypeError, ValueError):
         _rid = 0
     try:
-        with db_lock:
-            c5 = db.cursor()
+        with runtime_read(_rt_db) as c5:
             c5.execute("SELECT name FROM agent_runtimes WHERE id=?", (_rid,))
             r5 = c5.fetchone()
             _engine_name = (r5[0] if r5 else "") or ""
@@ -3863,10 +3853,7 @@ class FlowResetBody(BaseModel):
 
 
 def _load_event(seq: int) -> dict:
-    from src.kernel.session_manager import db_lock
-    db = _rt_db
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             c.execute(
                 "SELECT seq, repo_key, issue_id, agent_type, event_type, title, result, status, payload, source, actor, scene_id, summary FROM events WHERE seq=?",
@@ -3877,8 +3864,9 @@ def _load_event(seq: int) -> dict:
     if not row:
         # 返回当前最大 seq 供前端回退
         try:
-            c.execute("SELECT MAX(seq) FROM events")
-            max_seq = c.fetchone()[0] or 0
+            with runtime_read(_rt_db) as c:
+                c.execute("SELECT MAX(seq) FROM events")
+                max_seq = c.fetchone()[0] or 0
         except Exception:
             max_seq = 0
         raise HTTPException(status_code=404, detail={"code": 404, "message": "事件未找到", "max_seq": max_seq})
@@ -3925,10 +3913,7 @@ def _add_thread_message(anchor_seq: int, repo_key: str, issue_id: str, agent_typ
 
 
 def _list_thread(anchor_seq: int, limit: int = 50) -> list:
-    from src.kernel.session_manager import db_lock
-    db = _rt_db
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             c.execute("SELECT id, role, content, created_by, created_at, task_id, generate_status "
                       "FROM event_thread WHERE anchor_seq=? ORDER BY id ASC LIMIT ?",
@@ -5011,8 +4996,7 @@ def list_events(owner: str, repo: str,
 
     where_sql = " AND ".join(where_clauses)
 
-    with db_lock:
-        c = db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             c.execute(f"SELECT COUNT(*) FROM events e WHERE {where_sql}", params)
             total = c.fetchone()[0]
