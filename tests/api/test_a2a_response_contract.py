@@ -21,6 +21,8 @@ A2A_SRC = os.path.join(ROOT, "src", "domains", "runtime", "a2a_dispatch.py")
 NORMALIZED_HELPERS = ("_a2a_guard_skip_response(", "_augment_a2a_dispatch_response(",
                       "_a2a_idempotent_hit_response(", "_queued_a2a_response(",
                       "_duplicate_a2a_skip_response(", "_a2a_skip_response(",
+                      # Issue #6820 错档拒绝经 _a2a_skip_response 归一化补字段。
+                      "_a2a_skip_binding_mismatch(",
                       "_a2a_event_store_failed_response(",
                       # Issue #5034 新增的归一化出口：内部经 _a2a_skip_response 统一补
                       # handoff_result / source_seq（与上同型，登记后扫描覆盖它）。
