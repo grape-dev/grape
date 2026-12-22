@@ -1763,14 +1763,6 @@ function loadEngineMeta() {
     nav('organizations', id);
   }
 
-  // 「查看空间」只渲染目标空间的概览页，不切工作空间：组织详情由 nav 的 param 决定，
-  // 与 current_org_id 无关，所以这里不能复用 _openOrgManagement。
-  function _viewSpaceOverview(orgId) {
-    var id = String(orgId || '');
-    if (!id) return;
-    nav('organizations', id);
-  }
-
   // ===== 工作台右上角组织下拉菜单 =====
   // 顶栏下拉菜单跟随触发器定位：菜单原来是 right:0（贴视口右边），
   // 但组织按钮不是最右侧（用户按钮在其右），菜单会偏到按钮右边不相干的位置。
@@ -2084,11 +2076,14 @@ function loadEngineMeta() {
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
         var current = isActive ? '<span class="wb-space-current">' + (I18N.t("organizations.switch_org.current") || "当前") + '</span>' : '';
-        // 查看空间只读该空间的概览：组织详情页按 nav 传入的 id 渲染，不依赖当前空间，
-        // 因此不能复用 _openOrgManagement —— 后者会把 current_org_id 改成目标空间。
-        var manage = '<span role="button" class="wb-space-ov"'
-          + ' onclick="event.stopPropagation();app._viewSpaceOverview(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
-          + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
+        // 团队空间行尾提供「查看空间」入口，点击进入该空间详情（对齐现网「管理」行为，仅换文案）；
+        // 个人空间不显示，避免无意义的详情跳转。
+        var manage = '';
+        if (!o.is_personal) {
+          manage = '<span role="button" class="wb-space-ov"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
+            + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
+        }
         html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
           + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
           + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
@@ -2521,8 +2516,8 @@ function loadEngineMeta() {
         if (window._currentView === 'repos') {
           selectRepo(first.full_name, first.owner, first.name, first.repo_key || '');
         } else if (window._currentView === 'organizations' || window._currentView === 'org-pipeline') {
-          // 组织管理/组织流水线跟随组织切换，不要继续显示旧组织详情
-          nav(window._currentView, orgId);
+          // 从空间详情/组织页切换空间：进入目标空间工作台，而不是停留在详情页
+          nav('dash');
         } else if (window._currentView) {
           nav(window._currentView, _currentParam);
         }
@@ -2537,8 +2532,8 @@ function loadEngineMeta() {
         _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
-        // 目标组织无仓库：进入该空间详情页（与个人空间无仓库分支同口径）
-        nav('organizations', orgId);
+        // 目标组织无仓库：停在目标空间的工作台空态；空间详情只由「查看空间」入口进入
+        nav('dash', null, { orgEmpty: true });
       }
       // 刷新右上角组织名
       _updateTbOrgName();
@@ -2603,18 +2598,19 @@ function loadEngineMeta() {
             return;
           }
         }
-        // 组织仓库不存在（provisioning 未完成/失败）：先落到组织详情，便于查看状态。
+        // 组织仓库不存在（provisioning 未完成/失败）：停在目标空间的工作台空态，
+        // 不跳空间详情——详情只由「查看空间」入口进入。
         initSidebarRepos();
         _updateRepoOrgBadge();
         if (typeof _loadOrgSection === 'function') _loadOrgSection();
         _switchToast();
         _syncAppPathToRoot();
-        nav('organizations', orgId);
+        nav('dash', null, { orgEmpty: true });
       }).catch(function() {
         initSidebarRepos();
         _switchToast();
         _syncAppPathToRoot();
-        nav('organizations', orgId);
+        nav('dash', null, { orgEmpty: true });
       });
     }
 
@@ -2642,11 +2638,11 @@ function loadEngineMeta() {
               if (!_oid || _oid === _pid) _own.push(r);
             });
             if (_own.length) { _applyOrgRepoSelection(_own); return; }
-            // 个人空间没有自己的仓库：进入该空间详情页，而不是仓库大堂
+            // 个人空间没有自己的仓库：停在目标空间的工作台空态，不跳空间详情
             _clearRepoContextForEmpty();
             _syncAppPathToRoot();
             initSidebarRepos();
-            nav('organizations', orgId);
+            nav('dash', null, { orgEmpty: true });
             return;
           }
           _applyOrgRepoSelection(orgRepos.length ? orgRepos : memberScoped);
@@ -6321,7 +6317,7 @@ function submitBetaApply() {
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
   _baConsumeVerifyParams();
-  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, _viewSpaceOverview, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */
