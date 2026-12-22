@@ -223,15 +223,17 @@ _GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
 from src.kernel.task_states import TERMINAL_TASK_STATUSES  # noqa: E402
 
 
-def _non_terminal_status_sql(column: str = "t.status") -> str:
-    """``column`` 处于非终态（含 NULL/空白串）的 SQL 谓词。
+def _non_terminal_status_sql(column: str = "t.status") -> tuple[str, tuple]:
+    """``column`` 处于非终态（含 NULL/空白串）的 SQL 谓词与占位符参数。
 
-    占位符按 ``TERMINAL_TASK_STATUSES`` 顺序出现在谓词内，调用方须把
-    ``tuple(TERMINAL_TASK_STATUSES)`` 放在参数序列最前。
+    返回 ``(sql, params)``：``params`` 按谓词内 ``?`` 的出现顺序给出
+    ``TERMINAL_TASK_STATUSES`` 元组，调用方直接拼进自己的参数序列即可，
+    不再依赖「把终态参数放在最前」的位置约定。
     """
     marks = ",".join("?" * len(TERMINAL_TASK_STATUSES))
-    return (f"(COALESCE(TRIM({column}), '')='' "
-            f"OR TRIM({column}) NOT IN ({marks}))")
+    sql = (f"(COALESCE(TRIM({column}), '')='' "
+           f"OR TRIM({column}) NOT IN ({marks}))")
+    return sql, tuple(TERMINAL_TASK_STATUSES)
 
 
 # SWEEPER_LOCK_MODE:
@@ -431,13 +433,14 @@ def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
     建树热路径不拉全库回内存。
     """
     with _sweep_cursor() as c:
+        status_sql, status_params = _non_terminal_status_sql("t.status")
         c.execute(
             "SELECT DISTINCT t.id, s.repo_key, s.agent_type, s.issue_id "
             "FROM agent_tasks t JOIN issue_agent_session s "
             "ON s.id=t.issue_session_id "
-            f"WHERE {_non_terminal_status_sql('t.status')} "
+            f"WHERE {status_sql} "
             "AND t.issue_session_id!=''" + (where or ""),
-            tuple(TERMINAL_TASK_STATUSES) + tuple(params or ()))
+            status_params + tuple(params or ()))
         return c.fetchall()
 
 
@@ -472,9 +475,9 @@ def _active_task_workdirs(exclude_task_id: str = "") -> set[str]:
     DB 不可用时它会先一步 fail-closed 保留全部现场。
     """
     tid = str(exclude_task_id or "").strip()
-    sql = ("SELECT cwd FROM agent_tasks WHERE "
-           + _non_terminal_status_sql("status"))
-    params = list(TERMINAL_TASK_STATUSES)
+    status_sql, status_params = _non_terminal_status_sql("status")
+    sql = "SELECT cwd FROM agent_tasks WHERE " + status_sql
+    params = list(status_params)
     if tid:
         sql += " AND id!=? AND status IN ('dispatched','running')"
         params.append(tid)

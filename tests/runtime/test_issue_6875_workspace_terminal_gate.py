@@ -304,3 +304,76 @@ def test_terminal_statuses_derive_from_kernel(monkeypatch):
             "blocked 属 kernel 终态，其 cwd 不得留在保护集合里"
     finally:
         _drop_rows(["t-687508"], ["687508"])
+
+
+def test_non_terminal_status_sql_returns_params_with_predicate(monkeypatch):
+    """Issue #6875：非终态谓词连占位符参数一起返回，两个调用点按新契约实跑。"""
+    sql, params = cleanup._non_terminal_status_sql("t.status")
+    assert isinstance(sql, str) and isinstance(params, tuple)
+    assert params == tuple(cleanup.TERMINAL_TASK_STATUSES)
+    assert sql.count("?") == len(params), "谓词占位符数量必须与返回参数一致"
+    assert "t.status" in sql
+    monkeypatch.setattr(cleanup, "_active_issue_sessions", _REAL_ACTIVE_SESSIONS)
+    monkeypatch.setattr(cleanup, "_active_task_workdirs", _REAL_ACTIVE_TASK_WORKDIRS)
+    assert isinstance(cleanup._active_issue_sessions(), set)
+    assert cleanup._query_active_issue_sessions(
+        where=" AND t.id=?", params=("__nonexistent_task__",)) == []
+    assert isinstance(cleanup._active_task_workdirs(), set)
+    assert isinstance(
+        cleanup._active_task_workdirs(exclude_task_id="__nonexistent_task__"), set)
+
+
+def test_patrol_skips_snapshot_when_guard_rejects_dirty(monkeypatch):
+    """Issue #6875：dirty 目录被纯判定拒绝 → 不做任何平台物化目录快照。"""
+    wt = _wt("687513", task_id="t-687513")
+    os.makedirs(os.path.join(wt, ".skills", "coding-cli-1"), exist_ok=True)
+    with open(os.path.join(wt, ".skills", "coding-cli-1", "SKILL.md"), "w",
+              encoding="utf-8") as f:
+        f.write("# skill body\n")
+    with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
+        f.write("dirty change")
+    _touch_old(wt)
+    calls = []
+    orig = repogit.archive_workspace_platform_assets
+
+    def _guard_archive(*args, **kwargs):
+        calls.append((args, kwargs))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(repogit, "archive_workspace_platform_assets", _guard_archive)
+    stats = repogit.patrol_workspaces(active_dirs=[], ttl_hours=1)
+    assert os.path.isdir(wt), "dirty 目录必须保留现场"
+    assert stats["removed"] == 0 and stats["kept"] >= 1
+    assert not calls, "guard 拒绝的目录不得触发平台资产快照"
+    snap = os.path.join(workspace_repo_dir(REPO), "artifacts",
+                        "workspace-t-687513-patrol.snapshot")
+    assert not os.path.isdir(snap)
+
+
+def test_archive_platform_assets_keeps_prior_snapshot_on_copy_failure(monkeypatch):
+    """Issue #6875：新快照复制失败时保留上一轮已落好的快照，不被中途清空。"""
+    src = _wt("687514", task_id="t-687514")
+    skill = os.path.join(src, ".skills", "coding-cli-1", "SKILL.md")
+    os.makedirs(os.path.dirname(skill), exist_ok=True)
+    with open(skill, "w", encoding="utf-8") as f:
+        f.write("old-content\n")
+    snap = repogit.archive_workspace_platform_assets(
+        src, REPO, task_id="t-687514")
+    assert snap and os.path.isdir(snap)
+    with open(skill, "w", encoding="utf-8") as f:
+        f.write("new-content\n")
+
+    def _boom(*args, **kwargs):
+        raise OSError("copytree failed mid-way")
+
+    monkeypatch.setattr(repogit.shutil, "copytree", _boom)
+    assert repogit.archive_workspace_platform_assets(
+        src, REPO, task_id="t-687514") is None
+    assert os.path.isdir(snap), "复制失败不得删除上一轮快照目录"
+    with open(os.path.join(snap, ".skills", "coding-cli-1", "SKILL.md"),
+              encoding="utf-8") as f:
+        assert f.read() == "old-content\n", "复制失败必须完整保留旧快照内容"
+    assert os.path.isfile(os.path.join(snap, "manifest.json"))
+    art_dir = os.path.dirname(snap)
+    leftovers = [n for n in os.listdir(art_dir) if ".tmp-" in n or ".bak-" in n]
+    assert not leftovers, f"临时/备份目录必须清理: {leftovers}"

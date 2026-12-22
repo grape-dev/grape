@@ -1789,39 +1789,61 @@ def archive_workspace_platform_assets(issue_dir: str, repo_key: str,
     `.skills/` 等被 .gitignore 忽略，`git status`/diff 证据链天然看不到它们——正是
     #5044 中「目录被删 + .skills 同时消失」的丢失对象。这里做文件系统级复制：
     - 无可物化目录 → 返回 ""（无需快照，不阻断删除）；
-    - 任一目录复制失败 → 删除残档并返回 None（调用方必须拒绝删除，归档不完整不可删）；
-    - 成功 → 返回快照目录（含 manifest.json，供 restore_workspace_platform_assets 恢复）。
+    - 任一目录复制失败 → 清理本次临时目录并返回 None，上一轮已落好的快照保持不变
+      （调用方必须拒绝删除，归档不完整不可删）；
+    - 成功 → 先把新快照写到同父目录下的 ``<snap>.tmp-<pid>-<ns>`` 临时目录，全部
+      内容写完后再原子替换旧快照目录（旧目录已存在时先改名备份、替换成功再删备份）；
+      返回快照目录（含 manifest.json，供 restore_workspace_platform_assets 恢复）。
     """
     from src.kernel.repo_key import workspace_repo_dir
     dirs = _platform_assets_present(issue_dir)
     if not dirs:
         return ""
     snap_dir = ""
+    tmp_dir = ""
+    backup_dir = ""
     try:
         art_dir = os.path.join(workspace_repo_dir(repo_key), "artifacts")
         os.makedirs(art_dir, exist_ok=True)
         label = _archive_workspace_label("", "", task_id)
         snap_dir = os.path.join(art_dir, f"workspace-{label}{suffix}.snapshot")
-        if os.path.isdir(snap_dir):
-            shutil.rmtree(snap_dir, ignore_errors=True)
-        os.makedirs(snap_dir, exist_ok=True)
+        tmp_dir = f"{snap_dir}.tmp-{os.getpid()}-{time.time_ns()}"
+        if os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        os.makedirs(tmp_dir, exist_ok=True)
         manifest = {"source": issue_dir, "task_id": str(task_id or ""),
                     "dirs": [], "files": 0}
         for d in dirs:
             src = os.path.join(issue_dir, d)
-            dst = os.path.join(snap_dir, d)
+            dst = os.path.join(tmp_dir, d)
             shutil.copytree(src, dst, symlinks=True)
             count = sum(len(files) for _root, _dirs, files in os.walk(dst))
             manifest["dirs"].append({"name": d, "files": count})
             manifest["files"] += count
-        with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(tmp_dir, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=1)
+        # 全部成功后再替换旧快照：旧目录改名备份 → 临时目录 rename 成目标 →
+        # 删除备份；rename 失败时把备份恢复回目标目录，绝不中途清空上一轮档案。
+        if os.path.isdir(snap_dir):
+            backup_dir = f"{snap_dir}.bak-{os.getpid()}-{time.time_ns()}"
+            os.replace(snap_dir, backup_dir)
+        try:
+            os.replace(tmp_dir, snap_dir)
+        except Exception:
+            if backup_dir and os.path.isdir(backup_dir) and not os.path.isdir(snap_dir):
+                os.replace(backup_dir, snap_dir)
+                backup_dir = ""
+            raise
+        tmp_dir = ""
+        if backup_dir:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            backup_dir = ""
         log.warning(f"workspace platform snapshot written: {snap_dir} "
                     f"(dirs={', '.join(dirs)}, files={manifest['files']})")
         return snap_dir
     except Exception as e:
-        if snap_dir:
-            shutil.rmtree(snap_dir, ignore_errors=True)
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         log.warning(f"workspace platform snapshot failed {issue_dir}: {e}")
         return None
 
@@ -13068,7 +13090,16 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 has_git = os.path.exists(os.path.join(agent_dir, ".git"))
                 if marker:
                     from src.domains.runtime.engine.worktree_guard import (
-                        reclaim_issue_workdir)
+                        reclaim_issue_workdir, workspace_reclaim_guard)
+                    # Issue #6875：先在无归档副作用的纯判定里确定是否允许回收——
+                    # dirty/租约有效/状态不可读的目录直接保留，不再每轮白做一次
+                    # 全量 copytree 快照（快照在 allow=True 之后才落）。
+                    _token = _repo_token(repo_key)
+                    _decision = workspace_reclaim_guard(
+                        agent_dir, token=_token, now=now)
+                    if not _decision["allow"]:
+                        stats["kept"] += 1
+                        continue
                     # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
                     # 看不到；删除前做文件系统级快照（artifacts 侧车按 task_id 可恢复），
                     # 归档不完整即拒绝删除。存档标签优先 marker.task_id，缺省用
@@ -13079,13 +13110,14 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                     if _snap is None:
                         stats["kept"] += 1
                         continue
-                    # 超期 + 无在飞任务 → 过统一保全闸：dirty/租约有效保留现场；未提交
-                    # 与未推送改动先归档（bundle + dirty.patch + manifest 记
+                    # 超期 + 无在飞任务 → 过统一保全闸：未提交与未推送改动先归档
+                    # （bundle + dirty.patch + manifest 记
                     # reset_reason/bundle_path/archived_at），归档不完整即拒绝删除
-                    # （fail-closed，Issue #6875）。
+                    # （fail-closed，Issue #6875）。reclaim 内部会再跑一次同样的纯判定
+                    # （两次判定之间若状态变化，按更保守的一次保留现场）。
                     _reclaim = reclaim_issue_workdir(
                         agent_dir, reason="patrol_ttl",
-                        token=_repo_token(repo_key), skip_if_dirty=True, now=now)
+                        token=_token, skip_if_dirty=True, now=now)
                     if not _reclaim["allow"]:
                         stats["kept"] += 1
                         continue
