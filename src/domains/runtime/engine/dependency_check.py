@@ -2,6 +2,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -62,6 +63,14 @@ ANDROID_PROJECT_SCAN_DEPTH = 2
 ANDROID_PROJECT_SKIP_DIRS = ("build", "node_modules")
 ANDROID_BUILD_FILE_READ_LIMIT = 256 * 1024
 ANDROID_TOOLCHAIN_CHECK_TIMEOUT = 30.0
+# 插件也可经版本目录别名声明（alias(libs.plugins.android.application)）：构建脚本里
+# 没有插件 id，只有别名，判据必须落到目录里那条插件定义上。
+ANDROID_VERSION_CATALOG = "gradle/libs.versions.toml"
+ANDROID_VERSION_CATALOG_ALIAS_REF = re.compile(
+    r"alias\s*\(\s*libs\s*\.\s*plugins\s*\.([A-Za-z0-9_.]+)\s*\)")
+_TOML_SECTION = re.compile(r"^\[([^\]]+)\]$")
+_TOML_PLUGIN_ID = re.compile(r"\bid\s*=\s*[\"']([^\"']+)[\"']")
+_TOML_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
 
 
 class LLMCredentialInjectionError(Exception):
@@ -212,21 +221,81 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
 
 def _android_checker_path() -> str:
     """定位镜像/源码树里的预检脚本；找不到返回空串（调用方跳过，不据此判缺失）。"""
+    marker = Path(ANDROID_TOOLCHAIN_CHECKER)
     candidates: list[Path] = []
     app_root = str(os.environ.get("GRAPE_APP_ROOT") or "").strip()
     if app_root:
-        candidates.append(Path(app_root) / ANDROID_TOOLCHAIN_CHECKER)
-    # src/domains/runtime/engine/dependency_check.py → 仓库根 / 镜像内的 /app
-    candidates.append(Path(__file__).resolve().parents[4] / ANDROID_TOOLCHAIN_CHECKER)
+        candidates.append(Path(app_root) / marker)
+    # 源码树里 scripts/ 与本文件所在目录同级：逐级上溯查找，不依赖文件层级深度。
+    candidates.extend(parent / marker for parent in Path(__file__).resolve().parents)
     for cand in candidates:
         if cand.is_file():
             return str(cand)
     return ""
 
 
+def _version_catalog_path(base: Path) -> Path | None:
+    """版本目录文件的落点：工作区根，或工作区所在仓库根的 ``gradle/libs.versions.toml``。
+
+    工作区可能是仓库里的模块目录（别名指向的目录在仓库根），因此按仓库根再找一次。
+    """
+    direct = base / ANDROID_VERSION_CATALOG
+    if direct.is_file():
+        return direct
+    for parent in base.parents:
+        if (parent / ".git").exists():
+            candidate = parent / ANDROID_VERSION_CATALOG
+            return candidate if candidate.is_file() else None
+    return None
+
+
+def _accessor_path(key: str) -> str:
+    """目录键 → Gradle 访问器路径：``-``/``_``/``.`` 在 ``libs.plugins.<path>`` 里都成点。"""
+    return re.sub(r"[-_.]+", ".", key.strip().strip("'\""))
+
+
+def _catalog_android_aliases(catalog: Path) -> set[str]:
+    """版本目录 ``[plugins]`` 里插件 id 属于 Android 的条目，按访问器路径返回。
+
+    条目有 ``key = "id"`` 与 ``key = { id = "…" }`` 两种写法，内联表允许跨行。
+    """
+    try:
+        with open(catalog, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read(ANDROID_BUILD_FILE_READ_LIMIT).splitlines()
+    except OSError:
+        return set()
+    aliases: set[str] = set()
+    section = ""
+    entry = ""
+    for raw in lines:
+        line = raw.strip()
+        if entry:
+            entry = f"{entry} {line}"
+        else:
+            if not line or line.startswith("#"):
+                continue
+            header = _TOML_SECTION.match(line)
+            if header:
+                section = header.group(1).strip()
+                continue
+            entry = line
+        if entry.count("{") > entry.count("}"):
+            continue
+        key, sep, value = entry.partition("=")
+        entry = ""
+        if section != "plugins" or not sep:
+            continue
+        ids = _TOML_PLUGIN_ID.findall(value) or _TOML_QUOTED.findall(value)[:1]
+        if any(plugin in plugin_id for plugin_id in ids for plugin in ANDROID_GRADLE_PLUGINS):
+            aliases.add(_accessor_path(key))
+    return aliases
+
+
 def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH) -> bool:
     """工作区是否是 Android 构建：Gradle 构建脚本里声明了 Android 插件。
 
+    插件既可能写成字面量 ``id "com.android.application"``，也可能经版本目录别名
+    ``alias(libs.plugins.android.application)`` 声明——后者的判据是目录里登记的 id。
     只看插件声明，不看目录名与仓库名——判定对象是「这次构建需不需要 Android SDK」，
     项目叫什么与它无关。
     """
@@ -236,8 +305,11 @@ def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH)
         return False
     if not base.is_dir():
         return False
+    catalog = _version_catalog_path(base)
+    aliases = _catalog_android_aliases(catalog) if catalog else set()
     level = [base]
-    for _ in range(max(depth, 1)):
+    remaining = max(depth, 1)
+    while level:
         next_level: list[Path] = []
         for cur in level:
             for name in ANDROID_GRADLE_BUILD_FILES:
@@ -251,16 +323,20 @@ def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH)
                     continue
                 if any(plugin in text for plugin in ANDROID_GRADLE_PLUGINS):
                     return True
-            try:
-                for entry in cur.iterdir():
-                    if (entry.is_dir() and not entry.name.startswith(".")
-                            and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
-                        next_level.append(entry)
-            except OSError:
-                continue
+                if aliases:
+                    for alias in ANDROID_VERSION_CATALOG_ALIAS_REF.findall(text):
+                        if _accessor_path(alias) in aliases:
+                            return True
+            if remaining:
+                try:
+                    for entry in cur.iterdir():
+                        if (entry.is_dir() and not entry.name.startswith(".")
+                                and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
+                            next_level.append(entry)
+                except OSError:
+                    continue
         level = next_level
-        if not level:
-            break
+        remaining -= 1
     return False
 
 
