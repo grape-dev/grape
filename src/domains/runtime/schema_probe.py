@@ -4,12 +4,15 @@
 pipeline reads). Without caching each request re-runs ``information_schema`` /
 ``PRAGMA table_info`` SQL even though schema changes only on migrations/DDL.
 
-Cache keys carry the process-level connection identity plus a monotonically
-increasing DDL generation. Invalidation triggers (all call ``invalidate_schema_cache``):
+Cache keys carry the connection scope, process DDL generation and the DB-side schema
+epoch, so a migration or rollback committed by another process drops the cache without
+restarting readers. SQLite reads ``PRAGMA schema_version``; MySQL reads the shared
+``meta.schema_epoch`` token bumped by ``bump_schema_epoch`` at DDL entrypoints.
+
+Local invalidation triggers (all call ``invalidate_schema_cache``):
 
 * ``src/api/db_setup.py::_ensure_column`` — any idempotent ADD COLUMN;
-* ``src/api/db_setup.py::_run_migrations_with_conn`` — before/after every registered
-  migration function (covers direct ALTER/CREATE INDEX migrations);
+* ``src/api/db_setup.py::_run_migrations_with_conn`` — after every registered migration;
 * ``src/api/db_setup.py::_run_all_migrations`` — end of the frozen legacy track;
 * runtime migration functions that execute DDL directly (e.g.
   ``src/domains/runtime/migrations/events_pr_number_column.py``);
@@ -21,9 +24,11 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 _LOCK = threading.Lock()
-#: (connection_scope, generation, table, column) -> bool
+_SCHEMA_EPOCH_META_KEY = "schema_epoch"
+#: (connection_scope, generation, db_epoch, table, column) -> bool
 _COLUMN_CACHE: dict[tuple, bool] = {}
 #: Process-level DDL generation; bumped on every invalidation.
 _DDL_GENERATION = 0
@@ -97,6 +102,47 @@ def _connection_scope(cursor) -> tuple:
     return ("sqlite", path, generation)
 
 
+def _db_schema_epoch(cursor) -> str | None:
+    """DB-side schema generation; changes when another process commits DDL."""
+    try:
+        if _is_mysql():
+            cursor.execute(
+                "SELECT value FROM meta WHERE key=? LIMIT 1",
+                (_SCHEMA_EPOCH_META_KEY,))
+            row = cursor.fetchone()
+            return str(row[0] or "") if row else ""
+        row = cursor.execute("PRAGMA schema_version").fetchone()
+        return str(row[0]) if row else ""
+    except Exception:
+        return None
+
+
+def bump_schema_epoch(target, reason: str = "") -> None:
+    """Bump the DB-side schema epoch so other processes drop cached column probes.
+
+    SQLite tracks cross-connection DDL through ``PRAGMA schema_version``; MySQL has no
+    equivalent schema cookie, so the shared ``meta.schema_epoch`` row carries the
+    epoch. ``target`` may be a connection (committed here) or a cursor whose caller
+    commits the surrounding DDL transaction.
+    """
+    if not _is_mysql():
+        return
+    try:
+        cursor = target.cursor() if hasattr(target, "cursor") else target
+        token = f"{time.time_ns()}-{os.getpid()}"
+        cursor.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?,?)",
+            (_SCHEMA_EPOCH_META_KEY, token))
+        if hasattr(target, "commit"):
+            target.commit()
+    except Exception as _e:  # noqa: BLE001 - readers fall back to local epoch
+        try:
+            from src.kernel.config import log
+            log.warning(f"schema_probe: bump schema epoch failed ({reason}): {_e}")
+        except Exception:
+            pass
+
+
 def schema_cache_generation() -> int:
     """Current DDL generation (bumped by every invalidation)."""
     with _LOCK:
@@ -129,9 +175,10 @@ def column_exists(cursor, table: str, column: str) -> bool:
         scope = _connection_scope(cursor)
     except Exception:
         scope = None
+    db_epoch = _db_schema_epoch(cursor)
     generation = schema_cache_generation()
-    key = (scope, generation, str(table), str(column))
-    if scope is not None:
+    key = (scope, generation, db_epoch, str(table), str(column))
+    if scope is not None and db_epoch is not None:
         with _LOCK:
             if key in _COLUMN_CACHE:
                 return _COLUMN_CACHE[key]
@@ -148,7 +195,7 @@ def column_exists(cursor, table: str, column: str) -> bool:
     except Exception:
         # Probe failure is not cached: the next call must retry.
         return False
-    if scope is not None:
+    if scope is not None and db_epoch is not None:
         with _LOCK:
             _COLUMN_CACHE[key] = bool(value)
     return bool(value)

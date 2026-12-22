@@ -126,7 +126,8 @@ def _collect_pure_read_locks() -> dict[str, int]:
         rel = _rel(path)
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as e:
+            print(f"WARN: 跳过无法解析的文件 {rel}: {e}", file=sys.stderr)
             continue
         aliases = _lock_aliases(tree)
         for fn in ast.walk(tree):
@@ -160,7 +161,8 @@ def _collect_duplicate_probes() -> list[dict]:
         rel = _rel(path)
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as e:
+            print(f"WARN: 跳过无法解析的文件 {rel}: {e}", file=sys.stderr)
             continue
         for fn in ast.walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -189,7 +191,8 @@ def _load_baseline() -> dict[str, int]:
         return {}
     try:
         data = json.loads(BASELINE.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as e:
+        print(f"WARN: 读取基线失败 {_rel(BASELINE)}: {e}", file=sys.stderr)
         return {}
     items = data.get("items") or {}
     if isinstance(items, dict):

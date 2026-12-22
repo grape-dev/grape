@@ -17,10 +17,14 @@
 ## 2. schema 探测缓存
 
 同一 5 列探测（`structured_output/exit_code/duration/failure_info/pr_number`）：
-- 每次失效后重新探测：p50 0.76ms / p95 0.81ms（每列一条 PRAGMA）；
-- 进程级缓存命中：p50 0.35ms / p95 0.39ms，热路径 0 次 schema SQL。
-- 新增测试覆盖：缓存命中、`ALTER` 后未失效仍命中、显式失效后新列立即可见、
-  探测失败不缓存、迁移后新列立即可见。
+- 未命中逐列探测（含 DB schema 代次读取）：p50 0.633ms / p95 0.939ms；
+- 进程级缓存命中（每次仍读一次轻量 DB schema 代次）：p50 0.465ms / p95 0.617ms，
+  不再执行 `PRAGMA table_info` / `information_schema.columns`。
+- 跨进程失效：SQLite 由 `PRAGMA schema_version`、MySQL 由 `meta.schema_epoch`
+  （DDL 入口 `bump_schema_epoch` 更新）进入缓存键；另一连接提交 ADD/DROP 列后，
+  读连接下一次探测自动收敛，无需本地失效或重启。
+- 新增测试覆盖：缓存命中、跨连接/跨进程 ADD+DROP DDL 自动收敛、显式失效后新列立即可见、
+  探测失败不缓存、迁移后新列立即可见、`pr_number` 数字/限长归一与超长回填留空。
 
 ## 3. EXPLAIN 索引命中
 
@@ -30,9 +34,12 @@ SQLite `EXPLAIN QUERY PLAN`（结构化第一分支）：
 
 ## 4. 回归
 
-- `tests/runtime/test_issue_7715_read_path_ledger.py`：10 passed（含缓存/迁移回滚/
-  explain/回退/无锁读/并发读写/门禁）。
-- `tests/scripts/test_check_read_path_lock.py`：门禁正反例 + 仓库基线通过。
+- `tests/runtime/test_issue_7715_read_path_ledger.py`（8 passed：含缓存/跨连接 DDL/
+  pr_number 归一/迁移回滚/explain/回退/无锁读/并发读写/零重复探测）+
+  `tests/scripts/test_check_read_path_lock.py`（3 passed：门禁正反例 + 仓库基线）：
+  11 passed。
+- `check_read_path_lock.py`、`check-arch.py`、`check_lock_heavy_ops.py`、
+  `check_pipeline_contract.py` 通过。
 - `test_issue_6909/6675/6749/6939/5202/5132` 等既有 QA/PR 账本测试：58 passed，
   2 个失败在基线 `def74b203` 同样复现（环境缺少 `pr` skill 生成 runtime_blocked
   事件覆盖最新 qa 事件，与本次改动无关）。

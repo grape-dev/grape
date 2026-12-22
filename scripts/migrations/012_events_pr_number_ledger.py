@@ -107,8 +107,8 @@ def main(argv=None) -> int:
                     _cur = dconn.cursor()
                     _cur.execute("SELECT RELEASE_LOCK(%s)", (LOCK_NAME,))
                     _cur.fetchone()
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[012] 释放迁移锁 {LOCK_NAME} 失败: {e}", file=sys.stderr)
             dconn.close()
 
 

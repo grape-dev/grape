@@ -59,24 +59,35 @@ class _ScopeCursor:
         self._c.close()
 
 
-def test_column_exists_cache_hit_and_invalidation(tmp_path):
-    conn = sqlite3.connect(tmp_path / "probe.sqlite")
+def _table_info_sql(cur):
+    return [s for s in cur.sql if "table_info" in s]
+
+
+def test_column_exists_cache_hit_and_cross_process_ddl(tmp_path):
+    db_path = tmp_path / "probe.sqlite"
+    conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE cache_probe_7715 (id INTEGER)")
+    conn.commit()
+    other = sqlite3.connect(db_path)
     cur = _ScopeCursor(conn.cursor(), "case-7715-cache")
     schema_probe.invalidate_schema_cache("test-start")
 
     assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is False
-    assert len(cur.sql) == 1, "首次探测执行一次 schema SQL"
+    assert len(_table_info_sql(cur)) == 1, "首次探测执行一次 PRAGMA table_info"
     assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is False
-    assert len(cur.sql) == 1, "命中缓存不得重复执行 schema SQL"
+    assert len(_table_info_sql(cur)) == 1, "命中缓存不得重复执行列探测 SQL"
 
-    conn.execute("ALTER TABLE cache_probe_7715 ADD COLUMN new_col TEXT DEFAULT ''")
-    conn.commit()
-    # 未失效前仍命中旧缓存（正是 DDL 入口必须挂失效的原因）
-    assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is False
-    schema_probe.invalidate_schema_cache("test-alter")
+    # 另一进程/连接提交 DDL：读进程不调用本地失效，也必须通过 DB schema 代次收敛。
+    other.execute("ALTER TABLE cache_probe_7715 ADD COLUMN new_col TEXT DEFAULT ''")
+    other.commit()
     assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is True
-    assert len(cur.sql) == 2, "失效后仅重新探测一次"
+    assert len(_table_info_sql(cur)) == 2, "跨进程 DDL 后重新探测一次"
+
+    other.execute("ALTER TABLE cache_probe_7715 DROP COLUMN new_col")
+    other.commit()
+    assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is False
+    assert len(_table_info_sql(cur)) == 3, "回滚删列后缓存同步回退为 False"
+    other.close()
     conn.close()
 
 
@@ -86,18 +97,21 @@ def test_column_exists_failed_probe_not_cached():
 
         def __init__(self):
             self.calls = 0
+            self.last_sql = ""
 
         def execute(self, sql, params=None):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("db down")
+            self.last_sql = sql
+            if "table_info" in sql:
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("db down")
             return self
 
         def fetchall(self):
             return [(0, "id"), (1, "target_col")]
 
         def fetchone(self):
-            return None
+            return (1,) if "schema_version" in self.last_sql else None
 
     schema_probe.invalidate_schema_cache("test-flaky")
     cur = _Flaky()
@@ -125,6 +139,33 @@ def _make_legacy_events_conn(tmp_path):
         "status, result) VALUES (?,?,?,?,?,?,?)", rows)
     conn.commit()
     return conn
+
+
+def test_pr_number_extraction_normalizes_digits_and_length(tmp_path):
+    assert pr_mig.event_pr_number_from_payload({"pr_number": " #77 "}) == "77"
+    assert pr_mig.event_pr_number_from_payload({"pr_number": 77}) == "77"
+    assert pr_mig.event_pr_number_from_payload(
+        {"pull_request": {"number": 42}}) == "42"
+    assert pr_mig.event_pr_number_from_payload({"pr_number": "abc"}) == ""
+    assert pr_mig.event_pr_number_from_payload({"pr_number": "7" * 40}) == ""
+    assert pr_mig.event_pr_number_from_payload({"pr_number": True}) == ""
+    assert pr_mig.event_pr_number_from_payload({"pr_number": "12345678901234567890123456789012"}) == (
+        "12345678901234567890123456789012")
+
+    conn = _make_legacy_events_conn(tmp_path)
+    conn.execute(
+        "INSERT INTO events (repo_key, issue_id, event_type, agent_type, payload, "
+        "status, result) VALUES (?,?,?,?,?,?,?)",
+        (REPO_KEY, "#7", "a2a_event", "qa",
+         json.dumps({"pr_number": "x" * 40}), "running", "overlong"))
+    conn.commit()
+    report = pr_mig.ensure_events_pr_number_column(conn)
+    assert report["updated"] == 2
+    rows = conn.execute(
+        "SELECT result, COALESCE(pr_number,'') FROM events WHERE seq>3 "
+        "ORDER BY seq").fetchall()
+    assert rows == [("overlong", "")], rows
+    conn.close()
 
 
 def test_migration_adds_shadow_column_immediately_and_rolls_back(tmp_path):

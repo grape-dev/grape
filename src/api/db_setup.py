@@ -1257,10 +1257,13 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
         is_mdl_timeout_fn=_is_mdl_timeout,
     )
     try:
-        from src.domains.runtime.schema_probe import invalidate_schema_cache
-        invalidate_schema_cache(f"db_setup._ensure_column:{tbl}.{col}")
-    except Exception:
-        pass
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache)
+        _reason = f"db_setup._ensure_column:{tbl}.{col}"
+        bump_schema_epoch(c, _reason)
+        invalidate_schema_cache(_reason)
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _ensure_column({tbl}.{col}): {_e}")
     return result
 
 
@@ -5091,10 +5094,13 @@ def _run_migrations_with_conn(conn, registry: Optional[List[Migration]] = None,
                 mig.fn()
                 try:
                     from src.domains.runtime.schema_probe import (
-                        invalidate_schema_cache as _inv_schema)
-                    _inv_schema(f"migration:{mig.version}:{mig.name}")
-                except Exception:
-                    pass
+                        bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+                    _reason = f"migration:{mig.version}:{mig.name}"
+                    bump_schema_epoch(conn, _reason)
+                    _inv_schema(_reason)
+                except Exception as _e:
+                    log.warning(f"schema cache invalidation failed after migration "
+                                f"{mig.version} {mig.name}: {_e}")
         except _MdlWaitTimeout as e:
             holders = mdl_holders(e)
             log.error(
@@ -5440,10 +5446,12 @@ def _run_all_migrations():
     except Exception as _e:
         log.warning(f"Issue #805 issue created_by migration failed: {_e}")
     try:
-        from src.domains.runtime.schema_probe import invalidate_schema_cache as _inv_schema
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+        bump_schema_epoch(db, "db_setup._run_all_migrations")
         _inv_schema("db_setup._run_all_migrations")
-    except Exception:
-        pass
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _run_all_migrations: {_e}")
 
 
 def _migrate_issue_vcs_exists():
