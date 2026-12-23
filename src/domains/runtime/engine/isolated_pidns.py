@@ -43,11 +43,6 @@ REASON_PROCESS_LOCK_FAILED = "process_lock_failed"
 REASON_RESTART_FAILED = "restart_liveness_failed"
 REASON_PROBE_FAILED = "probe_failed"
 
-_DEFAULT_TIMEOUT_S = 15.0
-# 来源登记：保守上界而非测量值（<undecided: 待 p95/p99 探针时长分布测量收敛>）。
-# 探针最坏路径含子进程 sleep（~5s 档）加 bwrap 启动；可用
-# GRAPE_ISOLATED_PIDNS_PROBE_TIMEOUT 覆盖。
-
 # Startup preflight exit code shared by the agent and cloud_worker entry
 # points when the strict self-check blocks startup (named, not a literal).
 # 79 与 78（sysexits.h EX_CONFIG，root 拒绝）及通用 1 区分；79 无标准定名，
@@ -105,6 +100,24 @@ _PROBE_SUBPROC_TIMEOUT_S = 5
 # 依据：locker/reader 均为秒级完成的一次性 `python -c` 脚本；5s 兜底防挂死。
 _PROBE_REAP_TIMEOUT_S = 3
 # 依据：SIGKILL 后 wait 收尸通常即时；3s 兜底防僵持阻塞探针收尾。
+
+# bwrap 启动余量：镜像拉起/命名空间创建的开销上界（保守取值，非测量值）。
+_BWRAP_STARTUP_MARGIN_S = 4.0
+
+# 默认超时由上方具名时序常量推导的最坏路径上界，不再写死 15.0：
+# 探针子进程超时两段(_PROBE_SUBPROC_TIMEOUT_S*2) + 僵尸回收(_PROBE_REAP_TIMEOUT_S)
+# + /proc 消失等待(_PROBE_WAIT_GONE_TIMEOUT_S) + 稳定延迟两段
+# (_PROBE_SETTLE_DELAY_S*2) + bwrap 启动余量(_BWRAP_STARTUP_MARGIN_S)，
+# 合计 5*2+3+3.0+0.05*2+4.0 = 20.1s（覆盖 16.1s 的常量最坏路径合计并含 bwrap 启动）。
+# 来源登记：保守上界而非测量值（<undecided: 待 p95/p99 探针时长分布测量收敛>）；
+# 可用 GRAPE_ISOLATED_PIDNS_PROBE_TIMEOUT 覆盖。
+_DEFAULT_TIMEOUT_S = (
+    _PROBE_SUBPROC_TIMEOUT_S * 2
+    + _PROBE_REAP_TIMEOUT_S
+    + _PROBE_WAIT_GONE_TIMEOUT_S
+    + _PROBE_SETTLE_DELAY_S * 2
+    + _BWRAP_STARTUP_MARGIN_S
+)
 
 _PROBE_DETAIL_TAIL_CHARS = 400
 # 依据：失败详情仅取 stderr 尾部作归因线索，限长保证日志/告警载荷有界。
