@@ -145,6 +145,57 @@ def test_api_key_repo_policy_follows_configured_mode(monkeypatch, caplog):
 
 
 
+def test_repo_scope_resolves_from_query_repo_param(monkeypatch):
+    """仓库标识只在 query repo 时也要解析出作用域，不能 fail-closed 503。"""
+    from fastapi.testclient import TestClient
+
+    from src.api import authz_global, authz_pep, authz_pep_guard, deps
+
+    router = APIRouter()
+
+    @router.get("/scenes/with-pipeline")
+    def _scenes_with_pipeline(repo: str = ""):
+        from src.api.authz_context import current_capability
+        return {"repo": repo, "capability": current_capability.get()}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "enforce")
+    monkeypatch.setattr(
+        authz_pep_guard, "resolve_scope",
+        lambda owner, repo: f"org:test-org/repo:{repo}"
+        if (owner, repo) == ("changhui922", "hello-blog") else "",
+    )
+    user = {"id": "u1", "auth_type": "jwt"}
+    monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin",
+                        lambda request: user)
+    calls: list[dict] = []
+
+    def _check(**kw):
+        calls.append(kw)
+        return {"allow": True, "reason": "OK"}
+
+    monkeypatch.setattr(authz_pep, "check", _check)
+    authz_global.install(app)
+    with TestClient(app) as client:
+        r = client.get(
+            "/api/scenes/with-pipeline?repo=changhui922%2Fhello-blog&page=1&page_size=20"
+        )
+        assert r.status_code == 200
+        assert r.json()["capability"] == "repo.scene.read"
+        assert calls[-1]["scope"] == "org:test-org/repo:hello-blog"
+        assert calls[-1]["capability"] == "repo.scene.read"
+
+        # API Key 通道同样从 query repo 取得作用域，不误报“缺少仓库作用域”
+        user.update({"auth_type": "api_key", "username": "ci"})
+        r2 = client.get(
+            "/api/scenes/with-pipeline?repo=gitcode:changhui922/hello-blog"
+        )
+        assert r2.status_code == 200
+        assert calls[-1]["subject"] == "key:u1"
+        assert calls[-1]["scope"] == "org:test-org/repo:hello-blog"
+
+
 def test_api_key_non_repo_scopes_go_through_pdp_and_strict_write(monkeypatch, caplog):
     """API Key 的 org/platform 读也走 PDP：shadow 放行落流水，enforce 403/写禁；strict-write 对 Key 生效。"""
     from fastapi.testclient import TestClient

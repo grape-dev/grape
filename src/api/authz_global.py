@@ -310,13 +310,32 @@ def _match(entries: list[Entry], path: str, method: str):
     return None, {}
 
 
-def _scope(entry: Entry, params: dict, user: dict) -> str:
+def _repo_query_parts(request: Request | None) -> tuple[str, str]:
+    """从 query 的 repo_key / repo 解析 (owner, repo)；缺失或格式不对返回空串。"""
+    if request is None:
+        return "", ""
+    raw = (request.query_params.get("repo_key")
+           or request.query_params.get("repo") or "").strip()
+    if not raw:
+        return "", ""
+    from src.kernel.repo_key import parse_repo_key
+
+    _provider, owner, repo = parse_repo_key(raw)
+    return owner, repo
+
+
+def _scope(entry: Entry, params: dict, user: dict,
+           request: Request | None = None) -> str:
     if entry.scope_kind == "org":
         org = params.get("org_id") or params.get("org") or ""
         return f"org:{org}" if org else ""
     if entry.scope_kind == "repo":
         owner = params.get("owner") or params.get("repo_owner") or ""
         repo = params.get("repo") or params.get("repo_name") or ""
+        if not owner or not repo:
+            q_owner, q_repo = _repo_query_parts(request)
+            owner = owner or q_owner
+            repo = repo or q_repo
         if not owner or not repo:
             return ""
         from src.api.authz_pep_guard import resolve_scope
@@ -416,7 +435,7 @@ def _api_key_policy_response(entry, params, user: dict, entry_mode: str,
     """API Key 专属策略：返回 (已处理, 响应)；已处理且响应为空表示继续下一中间件。"""
     method = request.method.upper()
     is_write = method in {"POST", "PUT", "PATCH", "DELETE"}
-    aks_scope = _scope(entry, params, user)
+    aks_scope = _scope(entry, params, user, request)
     if entry.scope_kind == "repo" and not aks_scope:
         if entry_mode == "enforce":
             return True, JSONResponse(status_code=403, content={
@@ -451,7 +470,7 @@ def _api_key_policy_response(entry, params, user: dict, entry_mode: str,
 
 
 def _pdp_gate_response(entry, params, user: dict, entry_mode: str,
-                       path: str) -> JSONResponse | None:
+                       path: str, request: Request) -> JSONResponse | None:
     """统一 PDP 判定；返回非空即需直接响应，返回 None 表示继续下一中间件。"""
     try:
         from src.api.authz_pep_guard import subject_for
@@ -461,7 +480,7 @@ def _pdp_gate_response(entry, params, user: dict, entry_mode: str,
         # agent:<session_key> 主体不在 authz 主体表中，不能交给全局 PEP 判。
         if str(user.get("auth_type") or "") == "session_token":
             return None
-        scope = _scope(entry, params, user)
+        scope = _scope(entry, params, user, request)
         if not scope:
             # enforce 档位下作用域解析失败必须 fail-closed，不能放行绕过判定。
             if entry_mode == "enforce":
@@ -554,7 +573,7 @@ async def _handle_authz_global(entries: list, logged: set[str], request: Request
             log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
         return await _next_with_capability(request, call_next, entry.capability)
 
-    response = _pdp_gate_response(entry, params, user, entry_mode, path)
+    response = _pdp_gate_response(entry, params, user, entry_mode, path, request)
     if response is not None:
         return response
     return await _next_with_capability(request, call_next, entry.capability)
