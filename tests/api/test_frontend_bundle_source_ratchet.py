@@ -32,7 +32,7 @@ from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries  # noqa: E
 # 冻结：chunk -> (页面 ?v=, 注入 CSS 的 ?v=（未注入为 None）, 源内容指纹前 16 位, 源清单)
 # 任一键或源头（源指纹/源清单）变化，都必须同步改冻结表与对应页面的 ?v=。
 FROZEN = {
-    "account-view.js": ("78e705c6", None, "67db61a606235b99", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
+    "account-view.js": ("8efc16d6", None, "b25202f4e1d3743f", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
     "admin-view.js": ("09ee2e55", None, "790845c12b10190b", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminAuthz.vue", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("3482ef62", None, "dd1e2b64fb7fb422", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("a8cd0e40", '4d1e2cd2', "4f5b5c5021a08565", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
@@ -65,7 +65,7 @@ FROZEN = {
 # 已发布（浏览器可能已缓存）的那一版：chunk -> (页面 ?v=, 注入 CSS 的 ?v=, 源指纹, CSS 指纹)
 # 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
-    "account-view.js": ("78e705c6", None, "67db61a606235b99", None),
+    "account-view.js": ("8efc16d6", None, "b25202f4e1d3743f", None),
     "admin-view.js": ("09ee2e55", None, "790845c12b10190b", None),
     "agent-view.js": ("3482ef62", None, "dd1e2b64fb7fb422", None),
     "autopilot-view.js": ("a8cd0e40", '4d1e2cd2', "4f5b5c5021a08565", '1e187642939e8e42'),
