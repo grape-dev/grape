@@ -10,7 +10,7 @@ P2-5：白名单管理
 - GET/POST /admin/sandbox/paths，PUT/DELETE /admin/sandbox/paths/{path_id}
 - GET /admin/sandbox/config，PUT /admin/sandbox/config/{config_id}
 
-鉴权：require_no_session_token（禁止 session token，允许 API Key / JWT）。
+鉴权：require_no_session_token_or_admin（禁止 session token；允许 API Key / JWT，管理台 token_type=admin 或平台管理员放行）。
 """
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
