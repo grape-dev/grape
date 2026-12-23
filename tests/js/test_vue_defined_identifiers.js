@@ -42,6 +42,7 @@ const BROWSER_GLOBALS = new Set([
   'URLSearchParams', 'URL', 'FormData', 'Blob', 'File', 'FileReader',
   'fetch', 'AbortController', 'TextDecoder', 'TextEncoder', 'atob', 'btoa',
   'performance', 'alert', 'confirm', 'prompt', 'crypto', 'structuredClone',
+  'escape', 'unescape',
   'queueMicrotask', 'CustomEvent', 'Event', 'IntersectionObserver',
   'ResizeObserver', 'MutationObserver', 'matchMedia', 'requestIdleCallback',
   'getComputedStyle', 'indexedDB', 'Worker', 'WebSocket', 'addEventListener',
@@ -206,6 +207,17 @@ function findDefinitions(js) {
   while ((m = singleArrowRe.exec(js)) !== null) defs.add(m[1]);
   const declRe = /(?:^|\n)[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
   while ((m = declRe.exec(js)) !== null) defs.add(m[1]);
+  const destructuredRe = /(?:^|\n)[ \t]*(?:export\s+)?(?:const|let|var)\s*\{([\s\S]*?)\}\s*=/g;
+  while ((m = destructuredRe.exec(js)) !== null) {
+    for (const raw of m[1].split(',')) {
+      let name = raw.trim().replace(/^\.\.\./, '');
+      if (!name) continue;
+      const colon = name.indexOf(':');
+      if (colon >= 0) name = name.slice(colon + 1).trim();
+      name = name.replace(/=.*$/, '').trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) defs.add(name);
+    }
+  }
   // import 子句全形态（模块说明符剥除后为 "__mod__" 哨兵）
   const imRe = /import\s+([^'"]+?)\s+from\s+"__mod__"/g;
   while ((m = imRe.exec(js)) !== null) {
