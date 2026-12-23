@@ -1,0 +1,72 @@
+{
+  "dataset": {
+    "repo": "gitcode:perf/loop-scenes",
+    "scenes": 2000,
+    "owned_by_user": 250,
+    "nodes_per_scene": 1,
+    "page_size": 20
+  },
+  "checks": {
+    "all_status": 200,
+    "mine_status": 200,
+    "all_total": 2000,
+    "mine_total_in_all_scope": 250,
+    "all_total_in_mine_scope": 2000,
+    "mine_total": 250,
+    "page_size": 20
+  },
+  "results": [
+    {
+      "mode": "serial",
+      "name": "all scope",
+      "n": 200,
+      "errors": 0,
+      "tps": 62.8,
+      "mean_ms": 15.93,
+      "p50_ms": 15.41,
+      "p95_ms": 21.28,
+      "p99_ms": 24.41,
+      "max_ms": 25.63
+    },
+    {
+      "mode": "serial",
+      "name": "created_by=mine",
+      "n": 200,
+      "errors": 0,
+      "tps": 72.7,
+      "mean_ms": 13.75,
+      "p50_ms": 13.29,
+      "p95_ms": 16.32,
+      "p99_ms": 16.91,
+      "max_ms": 17.11
+    },
+    {
+      "mode": "load",
+      "name": "all scope",
+      "offered_tps": 50.0,
+      "seconds": 20.0,
+      "n": 1000,
+      "errors": 0,
+      "tps": 50.0,
+      "mean_ms": 14.99,
+      "p50_ms": 9.16,
+      "p95_ms": 48.84,
+      "p99_ms": 181.07,
+      "max_ms": 301.67
+    },
+    {
+      "mode": "load",
+      "name": "created_by=mine",
+      "offered_tps": 50.0,
+      "seconds": 20.0,
+      "n": 1000,
+      "errors": 0,
+      "tps": 50.0,
+      "mean_ms": 17.69,
+      "p50_ms": 13.84,
+      "p95_ms": 51.75,
+      "p99_ms": 61.03,
+      "max_ms": 73.38
+    }
+  ]
+}
