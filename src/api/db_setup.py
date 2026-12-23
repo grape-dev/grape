@@ -15689,6 +15689,7 @@ _NEW_TABLES.extend([
     ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
     ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
 ])
+
 # ===== Issue #7074：review-pass 可回读快照列（202612210003）=====
 # review-pass 的 processing / 末节点归一分支此前只改 status，不落任何可回读字段；
 # 本列存 pass 快照，供 issues detail.review_point 投影轮次/head/evidence/时间/结果。
@@ -15750,3 +15751,16 @@ from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E4
     MIGRATION as _M_EVENTS_PR_NUMBER,
 )
 register_migration(**_M_EVENTS_PR_NUMBER)
+
+from src.domains.mgmt.migrations.grape_context_target_base_branch import (  # noqa: E402
+    ensure_grape_context_target_base_branch as _fn_gc_target_base_branch,
+    verify_grape_context_target_base_branch as _post_gc_target_base_branch,
+)
+register_migration(
+    version="202612230003",
+    name="issue7716-grape-context-target-base-branch",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_gc_target_base_branch,
+    post_check=_post_gc_target_base_branch,
+)

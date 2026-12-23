@@ -1,6 +1,6 @@
 # grape-context
 
-`grape-context` is Grape's context knowledge capability. A generic engine maintains analyzed context as Markdown files in a knowledge store, keeping the published state and its manifest as the content authority. The current implementation stores the context in the target Git repository under `grape-context/`, committed to the default branch, so a coding agent working in the repository reads it as ordinary files without calling a service or integrating with an API.
+`grape-context` is Grape's context knowledge capability. A generic engine maintains analyzed context as Markdown files in a knowledge store, keeping the published state and its manifest as the content authority. The current implementation stores the context in the target Git repository under `grape-context/`, committed to the target's configured context branch (its `base_branch`, defaulting to the repository default branch), so a coding agent working in the repository reads it as ordinary files without calling a service or integrating with an API.
 
 The engine is independent of the kind of knowledge it maintains. Knowledge kinds are pluggable through the `ContextKind` contract; `issue` is the current implementation, and the same engine can host repository, document, or other kinds in separate namespaces.
 
