@@ -12,7 +12,12 @@ from __future__ import annotations
 import asyncio
 import json
 
-from src.domains.runtime.agents.materializer.skill import SkillMaterializer
+import pytest
+
+from src.domains.runtime.agents.materializer.skill import (
+    SkillMaterializeError,
+    SkillMaterializer,
+)
 from src.domains.runtime.engine.skill_materialize import FALLBACK_FILENAME
 
 
@@ -114,22 +119,20 @@ def test_complete_inline_files_materialize_without_degradation():
     assert "[Skill Materialization Notice]" not in out
 
 
-def test_files_without_skill_md_degrade_instead_of_reporting_success():
-    """只有 references 没有 SKILL.md：不得计为成功（有目录无内容即本单缺陷）。"""
+def test_files_without_skill_md_fails_closed_instead_of_reporting_success():
+    """只有 references 没有 SKILL.md：写入前拒绝（Issue #7052 fail-closed），不留半成品。"""
     sink = _RecordingSink(asset_dir="/home/user/.grape-assets")
     progress = _Progress()
     mat = SkillMaterializer(sink, env={}, progress=progress)
     task = {"skill": "repo-scope-skill",
             "skill_files": json.dumps({"repo-scope-skill": {"references/a.md": "# a"}})}
 
-    out = _run(mat, task)
+    with pytest.raises(SkillMaterializeError) as exc:
+        _run(mat, task)
 
-    assert task["_skill_materialize"]["status"] == "degraded"
-    assert "SKILL.md missing for: repo-scope-skill" in task["_skill_materialize"]["detail"]
+    assert "SKILL.md" in str(exc.value)
+    assert sink.writes == []
     assert progress.stages[-1][0] == "skill_materialize_fail"
-    assert [rel for _, rel, _ in sink.writes
-            if rel.endswith(FALLBACK_FILENAME)] == [f"repo-scope-skill/{FALLBACK_FILENAME}"]
-    assert "[Skill Materialization Notice]" in out
 
 
 def test_single_file_write_failure_is_not_reported_as_materialized():
@@ -150,7 +153,7 @@ def test_single_file_write_failure_is_not_reported_as_materialized():
 
 
 def test_reference_declared_by_skill_md_must_land():
-    """SKILL.md 声明的 references 缺席：与引擎侧同判据，不得报成功（REQ-D14 gate）。"""
+    """SKILL.md 声明的 references 缺席：写入前拒绝，与引擎侧同判据（REQ-D14 gate）。"""
     sink = _RecordingSink(asset_dir="/home/user/.grape-assets")
     progress = _Progress()
     mat = SkillMaterializer(sink, env={}, progress=progress)
@@ -158,24 +161,14 @@ def test_reference_declared_by_skill_md_must_land():
                                   "references/b.md": "# b"}}
     task = {"skill": "repo-scope-skill", "skill_files": json.dumps(files)}
 
-    out = _run(mat, task)
+    with pytest.raises(SkillMaterializeError) as exc:
+        _run(mat, task)
 
-    assert task["_skill_materialize"]["status"] == "degraded"
-    detail = task["_skill_materialize"]["detail"]
-    assert "references declared in SKILL.md not landed for repo-scope-skill" in detail
-    assert "references/a.md" in detail
+    _reason = str(exc.value)
+    assert "references/a.md" in _reason
+    assert "references/b.md" not in _reason
+    assert sink.writes == []
     assert progress.stages[-1][0] == "skill_materialize_fail"
-    assert "[Skill Materialization Notice]" in out
-    # 声明引用缺席不是写失败：SKILL.md 已落地 → 不写 FALLBACK（引擎侧存在守卫同向），
-    # 文案必须按这个实况说「正文在、引用缺、勿照引用执行」，不得声称 FALLBACK.md 存在。
-    rels = [rel for _, rel, _ in sink.writes]
-    assert "repo-scope-skill/SKILL.md" in rels
-    assert f"repo-scope-skill/{FALLBACK_FILENAME}" not in rels
-    assert "No usable skill content landed" not in out
-    assert f"{FALLBACK_FILENAME} under those skill directories carries the reason" not in out
-    assert "SKILL.md landed for: repo-scope-skill" in out
-    assert "do not follow the references in it" in out
-    assert "grape skills search --q" in out
 
 
 def test_write_failure_withholds_skill_md_from_half_written_dir():

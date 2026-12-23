@@ -9,6 +9,7 @@
 
 出参结构 = gitcode 平台实际结构（与技能 `gitcode-api-reference.md` 一致，见 docs/openapi/10-git-repos.md）。
 """
+import fnmatch
 import os
 import re
 import threading
@@ -759,6 +760,70 @@ def _pr_comment_endpoint(provider: str) -> str:
     from src.domains.runtime.vcs.platform_card import get_platform_card
     card = get_platform_card(provider)
     return (getattr(card, "pr_comment_endpoint", "") or "pulls")
+
+
+def _report_slot_precheck(repo_key: str, scope: str, number, body: str) -> dict:
+    """Issue #7179：带报告 marker 的评论发布前抢占单槽。
+
+    返回 ``{"kind", "key", "info"}``；``kind`` ∈ none/claimed/published/in_progress/
+    degraded/no_key。无 marker 的普通评论原样放行（kind=none）。
+    """
+    from src.domains.runtime.report_slot_merge import (
+        claim_report_slot, extract_report_marker,
+    )
+    _key = extract_report_marker(body)
+    if not _key:
+        return {"kind": "none", "key": "", "info": {}}
+    _kind, _info = claim_report_slot(
+        repo_key, _key, comment_scope=scope, target_number=number)
+    return {"kind": _kind, "key": _key, "info": _info or {}}
+
+
+def _report_slot_existing_response(slot: dict, body: str, number) -> dict:
+    """Issue #7179：同槽已发布 → 复用已有评论（不再新建，单槽只有一条）。"""
+    return {
+        "id": str((slot.get("info") or {}).get("comment_id") or ""),
+        "body": body,
+        "number": str(number),
+        "idempotent": True,
+        "report_slot": slot.get("key", ""),
+        "already_published": True,
+        "message": "same report idempotency slot already published; existing comment "
+                   "reused and no duplicate comment created",
+    }
+
+
+def _report_slot_conflict(slot: dict) -> "HTTPException":
+    """Issue #7179：同槽正在发布且等待超时 → 409，不写上游。"""
+    return HTTPException(status_code=409, detail={
+        "code": 409,
+        "error_code": "report_slot_in_progress",
+        "report_slot": slot.get("key", ""),
+        "message": ("another replica is publishing the same report slot; this request "
+                    "did not write a duplicate comment — retry after it completes"),
+        "retryable": True,
+    })
+
+
+def _report_slot_bind(repo_key: str, slot: dict, comment_id, scope: str, number) -> None:
+    if str(slot.get("kind") or "") != "claimed":
+        return
+    try:
+        from src.domains.runtime.report_slot_merge import bind_report_slot
+        bind_report_slot(repo_key, slot.get("key", ""), comment_id,
+                         comment_scope=scope, target_number=number)
+    except Exception as _e:  # noqa: BLE001 - 绑定失败不回滚已落库评论
+        log.warning(f"report slot bind failed ({repo_key} key={slot.get('key')}): {_e}")
+
+
+def _report_slot_release(repo_key: str, slot: dict) -> None:
+    if str(slot.get("kind") or "") != "claimed":
+        return
+    try:
+        from src.domains.runtime.report_slot_merge import release_report_slot
+        release_report_slot(repo_key, slot.get("key", ""))
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"report slot release failed ({repo_key} key={slot.get('key')}): {_e}")
 
 
 _PR_COMMENTS_MAX_PER_PAGE = 100
@@ -1776,6 +1841,178 @@ def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
     except Exception as _e:  # noqa: BLE001 - 台账是旁证，查不到不阻断
         log.warning(f"merge self-merge check skipped (ledger lookup failed): {_e}")
         return ""
+
+
+_BACKFILL_MERGE_WHITELIST_ENV = "GRAPE_BACKFILL_MERGE_WHITELIST"
+_BACKFILL_MERGE_ALLOWED = "pr_merge_backfill_allowed"
+_BACKFILL_MERGE_DENIED = "pr_merge_backfill_denied"
+
+
+def _backfill_merge_rules() -> list[tuple[list[str], list[str]]]:
+    """解析回填合并白名单：`分支glob:文件glob,文件glob;另一条规则`。
+
+    空串/无法解析的规则一律忽略；返回空列表即「白名单未配置 → 全部拦截」。
+    分支/文件两侧各自逗号分隔，规则之间分号或换行分隔。
+    """
+    _raw = os.getenv(_BACKFILL_MERGE_WHITELIST_ENV, "")
+    _rules: list[tuple[list[str], list[str]]] = []
+    for _part in re.split(r"[;\n]", _raw):
+        _part = _part.strip()
+        if not _part or ":" not in _part:
+            continue
+        _branches, _files = _part.split(":", 1)
+        _bl = [b.strip() for b in _branches.split(",") if b.strip()]
+        _fl = [f.strip() for f in _files.split(",") if f.strip()]
+        if _bl and _fl:
+            _rules.append((_bl, _fl))
+    return _rules
+
+
+def _backfill_base_ref(pr_detail) -> str:
+    _base = pr_detail.get("base") if isinstance(pr_detail, dict) else None
+    if not isinstance(_base, dict):
+        return ""
+    return str(_base.get("ref") or "").strip()
+
+
+def _backfill_file_pattern(filename: str, patterns: list[str]) -> str:
+    """返回命中的文件白名单项；无 `/` 的模式按 basename 匹配，其余按完整路径匹配。"""
+    for _pat in patterns:
+        _target = filename if "/" in _pat else os.path.basename(filename)
+        if fnmatch.fnmatchcase(_target, _pat):
+            return _pat
+    return ""
+
+
+def _backfill_item_paths(item: dict) -> list[str]:
+    """条目涉及的路径：新路径 + 旧路径（仅当与新路径不同，即改名/迁移条目）。
+
+    旧路径也必须过白名单——否则改名条目 ``{"filename":"delivery.json",
+    "previous_filename":"src/app.py"}`` 会让 ``src/app.py`` 从基线消失却因新名命中而放行。
+    旧路径字段与 ``_pull_file_is_renamed`` 同口径（``previous_filename``/``old_path``/
+    ``old_filename``）。
+    """
+    _new = str((item or {}).get("filename") or "").strip()
+    _old = str((item or {}).get("previous_filename")
+               or (item or {}).get("old_path")
+               or (item or {}).get("old_filename") or "").strip()
+    _paths: list[str] = []
+    for _p in (_new, _old):
+        if _p and _p not in _paths:
+            _paths.append(_p)
+    return _paths
+
+
+def _record_backfill_merge_audit(p: str, owner: str, repo: str, number: int,
+                                 session_key: str, kind: str, user: dict | None, *,
+                                 base_ref: str = "", whitelist_hit: list[str] | None = None,
+                                 reason: str = "") -> str:
+    """放行/拦截统一落审计：台账记任务+PR，合入日志补 base/命中项/request_id。
+
+    ``merge_gate_log`` 的 repo_key 用与 ``merge_pull`` 内一致的口径 ``owner/repo``，
+    使 backfill 与 pre_merge/post_merge/readiness 落在同一条链上；台账 ``record_outbound``
+    仍用带 provider 前缀的完整 repo_key（与其它台账入口一致）。
+    """
+    _repo_key = f"{owner}/{repo}"
+    _ledger_repo_key = _repo_key_for(p, owner, repo)
+    _hits = list(whitelist_hit or [])
+    _rid = ""
+    try:
+        from src.kernel.config import request_id_var
+        _rid = str(request_id_var.get() or "")
+    except Exception:  # noqa: BLE001 - request_id 仅用于审计关联，缺失不阻断
+        _rid = ""
+    if _rid == "-":
+        _rid = ""
+    try:
+        from src.kernel.outbound_ledger import record_outbound
+        record_outbound(p, _ledger_repo_key, kind, str(number),
+                        issue_number=str(number),
+                        actor_identity=str((user or {}).get("id") or ""),
+                        origin_channel="api",
+                        origin_task=str(session_key or ""))
+    except Exception as _e:  # noqa: BLE001 - 审计失败不改变合并判定
+        log.warning(f"outbound_ledger record ({kind}) failed: {_e}")
+    try:
+        from src.api.merge_gate import record_gate_log
+        record_gate_log(_repo_key, number, "backfill_merge",
+                        "allowed" if kind == _BACKFILL_MERGE_ALLOWED else "denied",
+                        {"task": str(session_key or ""), "base_ref": base_ref,
+                         "whitelist_hit": _hits, "reason": reason, "request_id": _rid})
+    except Exception as _e:  # noqa: BLE001 - 审计失败不改变合并判定
+        log.warning(f"backfill merge gate log failed {_repo_key}#{number}: {_e}")
+    log.info(f"backfill merge {'allowed' if kind == _BACKFILL_MERGE_ALLOWED else 'denied'} "
+             f"provider={p} repo={_repo_key} pr={number} base={base_ref or '-'} "
+             f"task={session_key} hit={','.join(_hits) or '-'} "
+             f"reason={reason or '-'} request_id={_rid or '-'}")
+    _ref = f"{kind}:{p}:{_repo_key}:{number}"
+    return f"{_ref}:{_rid}" if _rid else _ref
+
+
+def _evaluate_backfill_merge(owner: str, repo: str, number: int, pr_detail,
+                             token: str, p: str, session_key: str,
+                             user: dict | None) -> dict:
+    """同任务回填 PR 受控合并判定（三键与）：同任务 + 变更文件 ⊆ 文件白名单 + base ∈ 分支白名单。
+
+    白名单未配置 → 直接返回 deny 且不读变更文件、不写审计（未配置时行为与现状逐字节一致）。
+    ``allowed=False`` 在此落拦截审计后由调用方维持现行 403；``allowed=True`` 的放行审计
+    延后到合入成功后再落（由调用方补 ``audit_ref``），避免后续门禁 409 时台账仍记 allowed。
+    改名/迁移条目的旧路径也须命中白名单，防止旧路径从基线消失而新名放行绕过。
+    """
+    _rules = _backfill_merge_rules()
+    if not _rules:
+        return {"allowed": False, "whitelist_hit": [], "audit_ref": "",
+                "reason": "whitelist_unconfigured"}
+    _base_ref = _backfill_base_ref(pr_detail)
+    _hit: list[str] = []
+    _file_patterns: list[str] = []
+    for _branches, _files in _rules:
+        for _bpat in _branches:
+            if not fnmatch.fnmatchcase(_base_ref, _bpat):
+                continue
+            if _bpat not in _hit:
+                _hit.append(_bpat)
+            for _fpat in _files:
+                if _fpat not in _file_patterns:
+                    _file_patterns.append(_fpat)
+    _reason = ""
+    if not _file_patterns:
+        _reason = "base_not_whitelisted"
+    else:
+        _files: list = []
+        _complete = False
+        try:
+            _files, _hint, _complete = _pull_files_fetch_all(owner, repo, number, p, token)
+        except Exception as _e:  # noqa: BLE001 - 变更集读不到时 fail-closed 拦截
+            log.warning(f"backfill merge changed files fetch failed "
+                        f"{owner}/{repo}#{number}: {_e}")
+        if not _complete:
+            _reason = "changed_files_unknown"
+        elif not _files:
+            _reason = "no_changed_files"
+        else:
+            for _item in _files:
+                _paths = _backfill_item_paths(_item)
+                if not _paths:
+                    _reason = "changed_file_unidentified"
+                    break
+                for _path in _paths:
+                    _fpat = _backfill_file_pattern(_path, _file_patterns)
+                    if not _fpat:
+                        _reason = f"file_not_whitelisted:{_path}"
+                        break
+                    if _fpat not in _hit:
+                        _hit.append(_fpat)
+                if _reason:
+                    break
+    _allowed = not _reason
+    _audit_ref = ""
+    if not _allowed:
+        _audit_ref = _record_backfill_merge_audit(
+            p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
+            base_ref=_base_ref, whitelist_hit=_hit, reason=_reason)
+    return {"allowed": _allowed, "whitelist_hit": _hit, "base_ref": _base_ref,
+            "audit_ref": _audit_ref, "reason": _reason}
 
 
 def _bot_fallback_enabled() -> bool:
@@ -5286,10 +5523,19 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     _comment_body = separate_bare_url_description(
         _with_cross_repo_source(body.body or "", _guard_ctx))
     _token = _repo_token(owner, repo, user, p)
+    # Issue #7179：报告发布侧兜底。正文带 `<!-- grape-report:<slot> -->` 时，
+    # 同一幂等键只落地一条评论；已发布/正在发布复用它而不新建。
+    _slot_repo_key = _repo_key_for(p, owner, repo)
+    _report_slot = _report_slot_precheck(_slot_repo_key, "issues", number, _comment_body)
+    if _report_slot["kind"] == "published":
+        return _report_slot_existing_response(_report_slot, _comment_body, number)
+    if _report_slot["kind"] == "in_progress":
+        raise _report_slot_conflict(_report_slot)
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
                         _token, {"body": _comment_body})
     except HTTPException as _exc:
+        _report_slot_release(_slot_repo_key, _report_slot)
         # Issue #6086：平台台账有、VCS 侧缺号 → 可机读 404；显式开启降级时把评论
         # 落到平台事件流（内容不丢，返回 degraded=true），不伪造 VCS 写入成功。
         if _exc.status_code == 404:
@@ -5326,6 +5572,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     # 回读不到即 502，禁止把上游 2xx 当成已落库。
     _comment_id = _comment_readback_id(resp)
     if not _comment_id:
+        _report_slot_release(_slot_repo_key, _report_slot)
         raise HTTPException(status_code=502,
                             detail=_pull_comment_unverified_detail(resp, "issue", number))
     _readback = _readback_comment_by_id(p, owner, repo, number, "issues",
@@ -5333,10 +5580,12 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     if _readback is None:
         log.warning(f"Issue #6584 issue comment create readback failed on "
                     f"{owner}/{repo}#{number} id={_comment_id}")
+        _report_slot_release(_slot_repo_key, _report_slot)
         raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
             "issue", number, _comment_id, fallback={"used": False,
                                                     "target_object": "issue"},
             upstream=resp))
+    _report_slot_bind(_slot_repo_key, _report_slot, _comment_id, "issues", number)
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
     # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
     # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论
@@ -6734,7 +6983,7 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
 
 @router.put("/{owner}/{repo}/pulls/{number}/merge", operation_id="gitrepo_pulls_merge",
             summary="Merge pull request",
-            description="Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.")
+            description="Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint. For a same-task backfill PR that passes the controlled channel (Issue #7276), the response additionally carries a backfill field {allowed, whitelist_hit[], audit_ref}; the controlled channel is gated by env GRAPE_BACKFILL_MERGE_WHITELIST (branch-glob:file-glob,... rules separated by ';' or newline; empty/unset means every same-task self-merge is still denied).")
 def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = None,
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #558：merge_method/title 透传（空值过滤，缺省保持 body=None 存量行为）
@@ -6754,14 +7003,20 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     _pr_detail = _fetch_pull_detail(owner, repo, number, p, _token)
     # 端到端全 AI：agent 合并先过「本链绑定 + 禁止自审自合」两道，再走既有门禁
     # （QA 结论 / merge readiness / 冲突标记扫描对人机一致生效，不因放开权限而放宽）。
+    _backfill_info = None
     if _is_agent_caller(user):
         _release_guard_reject(user, operation=f"pulls merge #{number}",
                               operation_kind="pulls_merge", target_ident=str(number),
                               related_issue_nums=_pr_linked_issue_nums(_pr_detail),
                               owner=owner, repo=repo, provider=p)
+        _session_key = str((user or {}).get("session_key") or "")
         _origin = _pr_origin_task(p, owner, repo, number)
-        if _origin and _origin == str((user or {}).get("session_key") or ""):
-            raise _agent_self_merge_denied(number)
+        if _origin and _origin == _session_key:
+            # Issue #7276：同任务回填 PR 走受控合并通道；三键任一不成立维持现行 403。
+            _backfill_info = _evaluate_backfill_merge(
+                owner, repo, number, _pr_detail, _token, p, _session_key, user)
+            if not _backfill_info.get("allowed"):
+                raise _agent_self_merge_denied(number)
         if not _origin:
             log.warning("agent merge without ledger origin_task (legacy/external PR): "
                         f"repo={owner}/{repo} pr={number} "
@@ -6850,6 +7105,12 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
         if (_payload or {}).get("merge_method") == "rebase":
             raise _rebase_merge_failure(_merge_exc, owner, repo, number)
         raise
+    if _backfill_info is not None and _backfill_info.get("allowed"):
+        # Issue #7276：放行审计只在合入成功后落终态，后续门禁 409 时台账不记 allowed。
+        _backfill_info["audit_ref"] = _record_backfill_merge_audit(
+            p, owner, repo, number, _session_key, _BACKFILL_MERGE_ALLOWED, user,
+            base_ref=str(_backfill_info.get("base_ref") or ""),
+            whitelist_hit=list(_backfill_info.get("whitelist_hit") or []))
     # Issue #752（M1，PR #874 审查修正）：合入后扫描 base 分支合入结果（pre-merge base sha
     # → 合入后 tip 的 compare diff）——覆盖自动复测等旁路写入 base 分支的残留（PR files
     # 复扫永远与 pre_merge 同结果，检不出旁路）；命中告警+日志（合入已完成无法回滚，
@@ -6942,6 +7203,13 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # 时 landed_sha="" + status=unknown，显式 unresolved，不伪装成功）。
     if isinstance(resp, dict):
         resp = {**resp, **_landed_fields}
+    if _backfill_info is not None and isinstance(resp, dict):
+        # Issue #7276：回填通道结构化回执——下游据此把 publish.json needs_manual 置 false。
+        resp = {**resp, "backfill": {
+            "allowed": bool(_backfill_info.get("allowed")),
+            "whitelist_hit": list(_backfill_info.get("whitelist_hit") or []),
+            "audit_ref": str(_backfill_info.get("audit_ref") or ""),
+        }}
     return resp
 
 
@@ -7103,6 +7371,14 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                           owner=owner, repo=repo, provider=p)
     if "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
+    # Issue #7179：报告发布侧兜底（同 Issue 评论通道）：同幂等键的报告按 marker
+    # 归到单槽，并发发布只落地一条评论。
+    _slot_repo_key = _repo_key_for(p, owner, repo)
+    _report_slot = _report_slot_precheck(_slot_repo_key, "pulls", number, _body)
+    if _report_slot["kind"] == "published":
+        return _report_slot_existing_response(_report_slot, _body, number)
+    if _report_slot["kind"] == "in_progress":
+        raise _report_slot_conflict(_report_slot)
     # Issue #585 Bug 1: GitHub POST /pulls/{n}/comments 是 inline review comment 端点
     # （必填 commit_id/path/line），仅传 body 必然 422；PR 本身是 issue，改用
     # /issues/{n}/comments 发普通 PR 评论（仅需 body），与 GitCode 行为对齐。
@@ -7148,12 +7424,14 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
             if _lookup_err is not None:
                 log.warning(f"PR comment 405 fallback aborted: pulls get failed "
                             f"pr={number} lookup_status={_lookup_status}")
+                _report_slot_release(_slot_repo_key, _report_slot)
                 raise HTTPException(status_code=422, detail=_pr_comment_channel_closed_detail(
                     number, linked_number=None, lookup_status=_lookup_status,
                     lookup_err=_lookup_err, fallback_requested=True)) from _lookup_err
             if _linked_number is None:
                 log.warning(f"PR comment 405 fallback aborted: no unambiguous "
                             f"linked issue pr={number}")
+                _report_slot_release(_slot_repo_key, _report_slot)
                 raise HTTPException(status_code=422, detail=_pr_comment_channel_closed_detail(
                     number, linked_number=None, lookup_status=None,
                     lookup_err=None, fallback_requested=True))
@@ -7173,6 +7451,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
             resp = _vcs_req(p, "POST", _vcs_url(owner, repo, _fallback_path, None, p),
                             _token, {"body": _body})
         else:
+            _report_slot_release(_slot_repo_key, _report_slot)
             raise
     # Issue #3608：上游 2xx 不等于评论落库——必须取得合法数字 note_id 才算成功。
     # 「仅有十六进制 id」是已知假成功形态（用户实测拿该 hex id 调 update 返回 422），
@@ -7182,6 +7461,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     if _comment_id is None:
         log.warning(f"Issue #3608 PR comment create unverified on {owner}/{repo}#{number}: "
                     f"no numeric note_id in upstream response")
+        _report_slot_release(_slot_repo_key, _report_slot)
         raise HTTPException(status_code=502,
                             detail=_pull_comment_unverified_detail(
                                 resp, _target_object, _readback_number))
@@ -7194,6 +7474,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     if _readback is None:
         log.warning(f"Issue #6584 PR comment create readback failed on "
                     f"{owner}/{repo}#{_readback_number} id={_comment_id} scope={_target_scope}")
+        _report_slot_release(_slot_repo_key, _report_slot)
         raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
             _target_object, _readback_number, _comment_id,
             fallback=_fallback_info, upstream=resp))
@@ -7203,6 +7484,8 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
         # 返回 422、不写任何对象。
         resp = {**resp, "comment_target": _fallback_info, "degraded": True,
                 "degraded_reason": "pr_merged_405"}
+    _report_slot_bind(_slot_repo_key, _report_slot, _comment_id, _target_scope,
+                      _readback_number)
     # Issue #453 台账（S29-G1，网关 PR 端点族补全）：PR 评论入账——系统内部发 PR 评论
     # 走 event_pipeline 裸 urllib 路径（已入账），此网关端点原先漏账，仅剩外部 API 调用者
     # 的理论路径无台账防线。回流按 note_hook_pr 评论 ID 对账；系统内部 QA 回帖 PR 的

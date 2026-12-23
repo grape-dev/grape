@@ -832,10 +832,20 @@ def _write_baseline_annotation(payload: dict, evt: dict, resolution: dict) -> di
 
 def _needs_base_sha_resolution(payload: dict, persisted: dict, evt: dict,
                                target_branch: str, agent_name: str = "") -> bool:
-    """pr_number=0 时是否需要解析 base：建 PR 卡或已带快照的卡片才进入。"""
+    """pr_number=0 时是否需要解析 base：仅适用的建 PR 卡进入（Issue #7177）。
+
+    ``is_applicable_card`` 先行判否——文档/非代码类卡片即使继承了历史
+    unresolved 标记也不再被拖回解析链（这正是误报的来源）。
+    """
     from src.kernel.sha_snapshot import (
-        SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD, is_applicable_card,
     )
+    view = {}
+    for source in (persisted, payload):
+        if isinstance(source, dict):
+            view.update(source)
+    if not is_applicable_card(agent_name, view):
+        return False
     for source in (payload, persisted):
         if not isinstance(source, dict):
             continue
@@ -862,11 +872,17 @@ def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
     """
     from src.kernel.sha_snapshot import (
         REDISPATCH_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
-        SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        SNAPSHOT_NOT_APPLICABLE_FIELD, SNAPSHOT_SOURCE_FIELD,
+        SNAPSHOT_UNRESOLVED_FIELD,
         clear_base_sha_mismatch, detect_mismatch, mark_base_sha_mismatch,
     )
     from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
 
+    if fields.get(SNAPSHOT_NOT_APPLICABLE_FIELD):
+        # 不适用卡片不参与快照/失配判定；显式清空可能继承的 unresolved/error。
+        fields[SNAPSHOT_UNRESOLVED_FIELD] = False
+        fields[SNAPSHOT_ERROR_FIELD] = ""
+        return
     prev_base = str(payload.get(SNAPSHOT_FIELD)
                     or persisted.get(SNAPSHOT_FIELD) or "").strip()
     prev_unresolved = bool(payload.get(SNAPSHOT_UNRESOLVED_FIELD)
@@ -963,6 +979,30 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         if _baseline_resolution and _baseline_resolution.get("target_base_ref"):
             _target_branch = _baseline_resolution["target_base_ref"]
     if not str(pr_number or "").strip():
+        # Issue #7177：非代码/文档类卡片显式写 not_applicable 并短路解析；继承来的
+        # 历史 unresolved 在此被清空，不再把卡片拖回解析链。
+        from src.kernel.sha_snapshot import (
+            is_applicable_card, not_applicable_snapshot_fields,
+        )
+        _view = {}
+        for _src in (_persisted, payload):
+            if isinstance(_src, dict):
+                _view.update(_src)
+        if not is_applicable_card(agent_name, _view):
+            _na_fields = not_applicable_snapshot_fields(_target_branch)
+            payload.update(_na_fields)
+            if isinstance(evt, dict) and isinstance(evt.get("payload"), dict):
+                evt["payload"].update(_na_fields)
+            if int(seq or 0) > 0:
+                try:
+                    from src.api.event_store import merge_event_payload
+                    merge_event_payload(int(seq), dict(_na_fields))
+                except Exception as exc:  # noqa: BLE001 - 回写失败不阻断派发
+                    log.warning(f"A2A base sha not_applicable: merge failed "
+                                f"seq={seq}: {exc}")
+            from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+            _metrics_sha_inc("apply", "not_applicable")
+            return _na_fields
         # Issue #6609：pr_number=0 的建 PR 类卡片不再短路；仅在带锚点/快照/权威
         # 分支时进入 branch-tip / 已有快照解析，纯空载荷保持 skipped。
         if not _needs_base_sha_resolution(

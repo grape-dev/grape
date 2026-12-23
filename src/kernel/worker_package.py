@@ -132,6 +132,8 @@ MANIFEST = [
     # 仓库里（MANIFEST 不含 docs/），设备 ls 不到 → 文案指向一份不存在的文档。
     # 单文件随包携带（绝不整目录引入，防配置/凭据扩散）。
     "docs/deployment/model-gateway-alignment.md",
+    # Issue #7690：Windows 无人值守自启的权限/限制/修复文档随包下发，安装提示的设备侧路径可读。
+    "docs/deployment/windows-worker-autostart.md",
 
     # grape CLI 已拆为独立项目 grape-cli（gitcode.com/grape-dev/grape-cli），
     # 由 install-worker.sh 以 pip git 方式安装（2026-09-08 起不再随包内置）

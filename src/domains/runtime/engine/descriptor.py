@@ -121,6 +121,10 @@ class EngineDescriptorRegistry:
         if probe.get("light_args") is not None:
             if not (isinstance(probe["light_args"], list) and probe["light_args"]):
                 _err("probe.light_args 须为非空列表")
+        if probe.get("expect_stdout_contains") is not None:
+            expect = probe["expect_stdout_contains"]
+            if not isinstance(expect, str) or not expect.strip():
+                _err("probe.expect_stdout_contains 须为非空字符串")
         # probe.timeout 只被 cli_run 分支消费（probe_dispatch.probe_timeout_budget）；
         # acp_handshake 引擎的超时由 ACP deadline 链路承担，在此声明不生效。
         if probe.get("timeout") is not None:

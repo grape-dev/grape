@@ -87,6 +87,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
 	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
 	"$$LINT_PYTHON" scripts/check_read_path_lock.py; \
+	$(PYTHON) scripts/check_im_seen_dedup.py
 	"$$LINT_PYTHON" scripts/check_pipeline_contract.py; \
 	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
 	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \

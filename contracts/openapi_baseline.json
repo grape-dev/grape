@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 476,
-  "min_endpoint_count": 428,
+  "endpoint_count": 477,
+  "min_endpoint_count": 429,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "dev tip 898e53a5 absorbed into weekly-mys 1218-2; regenerate to union state after merge",
-  "source_commit": "524372df45"
+  "change_reason": "Issue #7346 add POST /api/chat/tasks/{task_id}/cancel (chat_task_cancel) stop generation endpoint",
+  "source_commit": "25281a6dcf"
 }

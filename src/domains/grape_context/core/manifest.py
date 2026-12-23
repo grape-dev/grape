@@ -9,6 +9,7 @@ from src.domains.grape_context.domain.models import (
     SCHEMA_VERSION,
     FileSet,
     Manifest,
+    ManifestEntry,
     PublishedState,
     SourceBinding,
 )

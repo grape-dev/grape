@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '2c3ea2911fb50f09'
+LOCALE_FINGERPRINT = '3154544cfbb0a52c'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
@@ -41,10 +41,13 @@ LOCALE_FINGERPRINT = '2c3ea2911fb50f09'
 CACHE_VER = {
     # 2026-12-21 轮1218-1 R1（MR !4348 D1 整改）：events 补 log_env_missing zh/en 两键，
     # 四页同步抬档并重算指纹（key 此前只写在视图中文 DEFAULTS，语言包缺键）。
-    'index.html': ('237', '53'),
-    'admin.html': ('20261221-6', '20261114-23'),
-    'register.html': ('190', '45'),
-    'forgot.html': ('190', '45'),
+    # 2026-12-22 轮1219-1 squash 合并：#7346（chat stop/stopped/stop_failed）与
+    # #7659（dashboard recommend_use_fallback_default(_hint)）两批 zh/en 词条
+    # 并集成一棵树，四页同步抬档并重算指纹（双侧独立抬到同号，并集再抬一档）。
+    'index.html': ('236', '53'),
+    'admin.html': ('20261222-2', '20261114-23'),
+    'register.html': ('189', '45'),
+    'forgot.html': ('189', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

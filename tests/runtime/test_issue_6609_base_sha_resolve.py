@@ -102,14 +102,14 @@ def test_resolve_failure_returns_explicit_error_never_default_branch():
 
     no_branch = resolve_target_base_sha(RK)
     assert no_branch["target_base_sha"] == ""
-    assert no_branch["target_base_sha_error"] == "target_branch_unresolved"
+    assert no_branch["target_base_sha_error"] == "no_associated_pr"
 
     not_found = resolve_target_base_sha(
         RK, target_branch=BRANCH,
         branch_resolver=lambda repo_key, branch: {
             "sha": "", "error": "target_branch_not_found"})
     assert not_found["target_base_sha"] == ""
-    assert not_found["target_base_sha_error"] == "target_branch_not_found"
+    assert not_found["target_base_sha_error"] == "no_associated_pr"
 
 
 # ---------------------------------------------------------------- dispatch
@@ -166,10 +166,11 @@ def test_apply_pr_zero_empty_payload_stays_skipped():
     assert apply_a2a_sha_authority(RK, 0, "coding", {}, {"context": "x"}) == {}
 
 
-def test_apply_pr_zero_non_build_card_stays_skipped(monkeypatch):
+def test_apply_pr_zero_non_build_card_marks_not_applicable(monkeypatch):
     from src.api.a2a_dispatch import apply_a2a_sha_authority
 
-    # 非建 PR 卡（如 QA 审查）即便带 issue 锚点与场景基线，也不写 base 快照/unresolved。
+    # 非建 PR 卡（如 QA 审查）即便带 issue 锚点与场景基线，也不解析 base——
+    # Issue #7177 起显式写 not_applicable，而不是留空或 unresolved。
     monkeypatch.setattr(
         "src.api.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
@@ -177,8 +178,12 @@ def test_apply_pr_zero_non_build_card_stays_skipped(monkeypatch):
     evt = {"payload": payload, "issue_id": "#6609"}
     fields = apply_a2a_sha_authority(RK, 0, "qa", evt, payload)
 
-    assert fields == {}
-    assert "target_base_sha_unresolved" not in payload
+    assert fields["target_base_sha_not_applicable"] is True
+    assert fields["target_base_sha_source"] == "not_applicable"
+    assert fields["target_base_sha_unresolved"] is False
+    assert fields["target_base_sha_error"] == ""
+    assert "target_base_sha_unresolved" not in payload or \
+        payload["target_base_sha_unresolved"] is False
 
 
 def test_event_echo_surfaces_base_snapshot_and_error():

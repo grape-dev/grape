@@ -490,6 +490,8 @@ approval_reviewers_required_passed`；仅当
 
 **返回（200）**：`{"merged": true, "sha": "..."}`。**错误**：409（不可合并）。
 
+**回填受控通道（Issue #7276）**：同任务回填 PR（台账 `origin_task` == 当前会话）在受控白名单内可被本任务合并，合入响应追加 `backfill:{allowed, whitelist_hit[], audit_ref}`。白名单来自环境变量 `GRAPE_BACKFILL_MERGE_WHITELIST`（`分支glob:文件glob,...;...`，缺省空 = 全部拦截，行为与现状一致）；变更文件全集含改名/迁移条目的旧路径都须命中文件白名单，base 须命中分支白名单。QA 结论门禁 / merge readiness / 冲突标记扫描 / 本链绑定均不放宽。
+
 **Issue #2324 合入前置检查**：合入前按统一判定（与 `pulls get` 的 `merge_readiness` 同一实现）校验
 `mergeable && can_merge_check && approval_reviewers_required_passed`，不满足时 409：
 

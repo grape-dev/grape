@@ -414,10 +414,13 @@ def read_event_failure(repo_key: str, seq: int) -> dict:
         return {}
 
 
-def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "") -> bool:
-    """Issue #2741：把终态旧事件标记为 superseded，并记录重派去向留痕。
+def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "",
+                          allow_active: bool = False) -> bool:
+    """Issue #2741：把旧事件标记为 superseded，并记录取代去向留痕。
 
-    - 仅在当前 status 为 failed / cancelled / superseded 时迁移，避免覆盖成功事件；
+    - 默认仅在当前 status 为 failed / cancelled / superseded 时迁移，避免覆盖成功事件；
+    - ``allow_active=True``（Issue #7178）额外允许 running/dispatched/queued：同轮
+      新派发需要取代仍在途的旧事件时，禁止两条 active 事件并存；
     - payload 写入 `superseded_by_seq` / `superseded_at` / `superseded_reason`；
     - status 迁移复用 `update_event_status`，从而释放守卫并在需要时补派排队事件。
     """
@@ -432,7 +435,8 @@ def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = ""
             row = c.fetchone()
             if not row:
                 return False
-            if not is_replayable_status(row[0]):
+            if not is_replayable_status(row[0]) and not (
+                    allow_active and str(row[0] or "") in A2A_ACTIVE_EVENT_STATUSES):
                 log.info(f"Event {seq}: status={row[0]} not replayable, skip superseded")
                 return False
             try:
@@ -459,6 +463,192 @@ def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = ""
         return False
     update_event_status(seq, "superseded")
     return True
+
+
+# Issue #7178：同轮重复派发的收敛点。
+# 一轮由「源段事件 seq」标识：handoff 传 payload.source_seq/source_event_seq，
+# tasks complete next_hop 传 ref_seq（正在完成的任务事件 seq）。同一源段 = 同一轮，
+# 但同轮内不同诉求是两次派发：复用只发生在源段与诉求都一致时，否则落新事件并
+# 取代旧在途事件，二者不得并列 running。
+A2A_ACTIVE_EVENT_STATUSES = ("queued", "running", "dispatched")
+# 显式诉求判据：调用方主动带上的业务标识。两侧都带且不一致才算诉求冲突；任一侧
+# 缺失则该字段不参与判定——auto-advance next_hop 的 context 由流水线合成，与它
+# 配对的 handoff 文案本就不同，不能把 context 当作跨通道诉求判据。
+_A2A_INTENT_KEYS = ("intent", "target_node")
+
+
+def a2a_event_round(payload) -> int:
+    """从 A2A payload 提取本轮源段 seq（0 表示未携带，无法判同轮）。"""
+    if not isinstance(payload, dict):
+        return 0
+    for key in ("source_event_seq", "source_seq", "ref_seq"):
+        try:
+            value = int(payload.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
+def a2a_intent_conflict(existing_payload, new_payload) -> bool:
+    """同一源段下两次派发的诉求是否不同（Issue #7178）。
+
+    比较两侧都显式携带的判据：``fingerprint`` / ``dispatch_fingerprint``（完整
+    payload 摘要）、``intent`` / ``target_node``，以及 ``context``。自动推进
+    （``auto_advance``）的 next_hop 要复用它所推进的显式 handoff，即使两者
+    context 文案不同也只忽略这一对配对；显式 handoff 覆盖在同轮既有 auto 事件
+    之上时仍比较 context，诉求不同即取代而非误复用。
+    """
+    if not isinstance(existing_payload, dict) or not isinstance(new_payload, dict):
+        return False
+    for key in ("fingerprint", "dispatch_fingerprint"):
+        _old = str(existing_payload.get(key) or "").strip()
+        _new = str(new_payload.get(key) or "").strip()
+        if _old and _new and _old != _new:
+            return True
+    for key in _A2A_INTENT_KEYS:
+        _old = str(existing_payload.get(key) or "").strip().lower()
+        _new = str(new_payload.get(key) or "").strip().lower()
+        if _old and _new and _old != _new:
+            return True
+    _new_pairs_existing_handoff = (
+        bool(new_payload.get("auto_advance"))
+        and not bool(existing_payload.get("auto_advance")))
+    if not _new_pairs_existing_handoff:
+        _old_ctx = str(existing_payload.get("context") or "").strip()
+        _new_ctx = str(new_payload.get("context") or "").strip()
+        if _old_ctx and _new_ctx and _old_ctx != _new_ctx:
+            return True
+    return False
+
+
+def find_active_round_a2a(repo_key: str, issue_id: str, agent: str,
+                          exclude_seq: int = 0) -> list:
+    """列出同 issue + 目标 agent 的在途 a2a_event（queued/running/dispatched）。"""
+    if not repo_key or not issue_id or not agent:
+        return []
+    _issue_ref = issue_id if str(issue_id).startswith("#") else f"#{issue_id}"
+    _marks = ",".join(["?"] * len(A2A_ACTIVE_EVENT_STATUSES))
+    out = []
+    try:
+        # 2026-12-22 轮1219-1：纯读路径走 runtime_read（对齐 dev #7715 的
+        # read-path-lock 门禁：纯 SELECT 不再挂进程级 db_lock）。
+        with runtime_read(db) as c:
+            c.execute(
+                "SELECT seq, status, payload FROM events WHERE repo_key=? AND issue_id=? "
+                "AND agent_type=? AND event_type='a2a_event' "
+                f"AND status IN ({_marks}) ORDER BY seq DESC",
+                (repo_key, _issue_ref, agent, *A2A_ACTIVE_EVENT_STATUSES))
+            for _seq, _status, _raw in (c.fetchall() or []):
+                if exclude_seq and int(_seq) == int(exclude_seq):
+                    continue
+                try:
+                    _payload = json.loads(_raw or "{}")
+                except Exception:
+                    _payload = {}
+                if not isinstance(_payload, dict):
+                    _payload = {}
+                out.append({"seq": int(_seq), "status": _status or "",
+                            "round": a2a_event_round(_payload),
+                            "payload": _payload})
+    except Exception as e:
+        log.warning(f"find_active_round_a2a failed repo={repo_key} "
+                    f"issue={issue_id} agent={agent}: {e}")
+    return out
+
+
+def prepare_a2a_round_dedup(repo_key: str, issue_id: str, agent: str, payload: dict,
+                            exclude_seq: int = 0,
+                            allow_supersede: bool = True) -> dict:
+    """追加前的同轮判定（handoff / next_hop 共用）。
+
+    返回 ``{round, reuse_seq, reuse_status, supersede_seqs}``：
+    - 同轮且诉求一致的在途事件存在 → ``reuse_seq`` 指向它，调用方不应再追加；
+    - 诉求更新（同轮但 ``a2a_intent_conflict``）或不同轮、存在在途事件且
+      ``allow_supersede`` → ``supersede_seqs`` 列出待取代的旧事件（调用方落新事件
+      后写 ``superseded_by_seq``）；
+    - ``allow_supersede=False``（显式排队/强制派发）→ 不取代，交由既有门禁处理。
+    """
+    _round = a2a_event_round(payload)
+    if not _round:
+        # 无源段 seq = 无法判同轮。此时不得把全部在途事件当成「新一轮」取代：
+        # 那会把 #1667 的同上下文重复（duplicate_a2a）与显式 queue（skipped=queued）
+        # 语义吞掉。交回既有门禁判定。
+        return {"round": 0, "reuse_seq": 0, "reuse_status": "",
+                "supersede_seqs": []}
+    _active = find_active_round_a2a(repo_key, issue_id, agent, exclude_seq=exclude_seq)
+    if not _active:
+        return {"round": _round, "reuse_seq": 0, "reuse_status": "",
+                "supersede_seqs": []}
+    for item in _active:
+        if item.get("round") != _round:
+            continue
+        if a2a_intent_conflict(item.get("payload") or {}, payload):
+            continue
+        return {"round": _round, "reuse_seq": int(item["seq"]),
+                "reuse_status": item.get("status") or "",
+                "supersede_seqs": []}
+    _supersede = [int(i["seq"]) for i in _active] if allow_supersede else []
+    return {"round": _round, "reuse_seq": 0, "reuse_status": "",
+            "supersede_seqs": _supersede}
+
+
+def supersede_a2a_round(old_seqs, new_seq: int, reason: str = "",
+                        exclude_new: bool = True) -> list:
+    """把待取代的旧在途事件迁 superseded，并由 ``mark_event_superseded`` 写取代关系。
+
+    ``mark_event_superseded`` 返回 False（旧事件已终态或不存在）时不写取代关系：
+    ``superseded_by_seq`` 只描述「确实被这次派发取代」的事件，失败写入会把一条
+    已完成的事件在默认视图里隐藏（Issue #7178 复审）。取代关系由
+    ``mark_event_superseded`` 在同一次迁移中写入，此处不再二次重写。
+
+    返回实际取代成功的旧 seq 列表。
+    """
+    if not new_seq:
+        return []
+    from src.kernel.a2a_round_metrics import superseded_inc
+    done = []
+    for _old_seq in old_seqs or []:
+        _old = int(_old_seq or 0)
+        if _old <= 0 or (exclude_new and _old == int(new_seq)):
+            continue
+        if not mark_event_superseded(
+                _old, int(new_seq), reason=reason or "same_issue_agent_new_round",
+                allow_active=True):
+            continue
+        superseded_inc(reason or "same_issue_agent_new_round")
+        done.append(_old)
+    return done
+
+
+def link_superseded_by(old_seq: int, new_seq: int, reason: str = "") -> bool:
+    """把旧事件的 ``superseded_by_seq`` 回填为新事件 seq（新事件已落库后调用）。"""
+    if not old_seq or not new_seq:
+        return False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT payload FROM events WHERE seq=?", (old_seq,))
+            row = c.fetchone()
+            if not row:
+                return False
+            try:
+                _payload = json.loads(row[0] or "{}")
+            except Exception:
+                _payload = {}
+            if not isinstance(_payload, dict):
+                _payload = {}
+            _payload["superseded_by_seq"] = int(new_seq)
+            if reason:
+                _payload["superseded_reason"] = reason[:200]
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(_payload, ensure_ascii=False), old_seq))
+            db.commit()
+        return True
+    except Exception as e:
+        log.warning(f"link_superseded_by failed old={old_seq} new={new_seq}: {e}")
+        return False
 
 
 # Issue #6892：issue 节点以 ``agent_type='issue'`` 标识；在途态占执行位。
@@ -615,6 +805,7 @@ def _coerce_event_payload(payload) -> dict:
 
 def find_inflight_issue_node(repo_key: str, issue_id: str,
                              exclude_seq: int = 0,
+                             exclude_seqs: set | None = None,
                              agent_type: str = _ISSUE_NODE_AGENT) -> dict:
     """同单在途节点（Issue 粒度，跨场景），最近一条。
 
@@ -624,7 +815,8 @@ def find_inflight_issue_node(repo_key: str, issue_id: str,
     返回 ``{seq, status, scene_id, created_at, event_type, pr_number}``；无在途或
     查询失败返回 ``{}``。``pr_number`` 取自事件 payload，供在途提示推导 PR 维度
     开发分支（``feat/issue-N-pr-P``）。``exclude_seq`` 排除同一事件的重派/续跑
-    重入。读写同一 ``db``／``db_lock`` 原语，确保与同文件其他读写看到同一连接上
+    重入；``exclude_seqs`` 批量排除同轮去重中已判定要取代的旧事件。
+    读写同一 ``db``／``db_lock`` 原语，确保与同文件其他读写看到同一连接上
     的未提交写。
     """
     _issue = issue_id or "#0"
@@ -648,6 +840,8 @@ def find_inflight_issue_node(repo_key: str, issue_id: str,
             _seq = int(seq or 0)
             if _seq <= 0 or (_exclude and _seq == _exclude):
                 continue
+            if exclude_seqs and _seq in exclude_seqs:
+                continue
             return {"seq": _seq, "status": status or "",
                     "scene_id": scene_id or "",
                     "created_at": created_at or "",
@@ -658,6 +852,7 @@ def find_inflight_issue_node(repo_key: str, issue_id: str,
         log.warning(f"find_inflight_issue_node failed repo={repo_key} "
                     f"issue={_issue}: {e}")
         return {}
+
 
 
 def is_live_event_seq(repo_key: str, seq) -> bool:

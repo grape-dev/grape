@@ -9,6 +9,41 @@ import threading
 import time
 
 
+# 独立脚本零 src 依赖，无法 import transient_retry 的同一份清单；口径必须与其
+# GATEWAY_PRIVATE_DATA_KEYS / data_without_private_keys 保持一致。
+_GATEWAY_PRIVATE_DATA_KEYS = ("gateway_name", "gateway_disconnected", "gateway_session_id")
+
+# 与 failure_info._mask_session_id 同口径：可见段固定为短前缀 + 短尾、不随 id 长度
+# 增长；预算未定（<undecided>）期间整串隐藏。定案时两处同步，parity 用例强制。
+_SESSION_ID_MASK_UNDECIDED = "<undecided>"
+_SESSION_ID_MASK_HEAD = _SESSION_ID_MASK_UNDECIDED
+_SESSION_ID_MASK_TAIL = _SESSION_ID_MASK_UNDECIDED
+_SESSION_ID_MASK_PLACEHOLDER = "\u2026"
+
+
+def _without_private_keys(data):
+    if isinstance(data, dict):
+        return {k: _without_private_keys(v) for k, v in data.items()
+                if k not in _GATEWAY_PRIVATE_DATA_KEYS}
+    if isinstance(data, (list, tuple)):
+        return [_without_private_keys(v) for v in data]
+    return data
+
+
+def _mask_session_id(session_id) -> str:
+    s = str(session_id or "").strip()
+    if not s or _SESSION_ID_MASK_PLACEHOLDER in s:
+        return s
+    head, tail = _SESSION_ID_MASK_HEAD, _SESSION_ID_MASK_TAIL
+    if not isinstance(head, int) or not isinstance(tail, int):
+        return _SESSION_ID_MASK_PLACEHOLDER
+    visible = head + tail
+    if head < 0 or tail < 0 or visible <= 0 or len(s) < 2 * visible:
+        return _SESSION_ID_MASK_PLACEHOLDER
+    return (f"{s[:head]}{_SESSION_ID_MASK_PLACEHOLDER}"
+            f"{s[-tail:] if tail else ''}")
+
+
 def emit(event: dict):
     line = json.dumps(event, ensure_ascii=False)
     sys.stdout.write(line + "\n")
@@ -203,7 +238,7 @@ class ACPWrapper:
             err = raw["error"]
             err_msg = err.get("message", str(err))
             if err.get("data"):
-                err_msg += f" (data={err['data']})"
+                err_msg += f" (data={_without_private_keys(err['data'])})"
             with self._lock:
                 self._errors[rid] = err_msg
             if is_prompt_response:
@@ -445,7 +480,7 @@ class ACPWrapper:
                 emit_done(1, errors=[f"session/new failed: {err}"])
                 return 1
             self.session_id = _extract_session_id(result) or ""
-            log(f"session: {self.session_id[:12]}...")
+            log(f"session: {_mask_session_id(self.session_id)}")
 
             with self._lock:
                 for pid in list(self._pending.keys()):

@@ -17,6 +17,7 @@
 """
 import os
 import re
+import shutil
 
 # 部署门（#1934）：打包（worker_package）、安装（install-worker.sh/ps1）、启动核对共用。
 GRAPE_CLI_MIN_VERSION = (0, 3, 3)
@@ -62,6 +63,21 @@ def version_below(version, floor) -> bool:
 def format_version(version) -> str:
     """`(0,3,4)` → `0.3.4`（提示文案/日志用）。"""
     return ".".join(map(str, tuple(version or ())))
+
+
+def resolve_cli_binary(raw: str) -> str | None:
+    """把 ``GRAPE_CLI_BIN`` 配置解析为可执行文件路径；解析不到返回 None。
+
+    两种形态：含目录分隔符按**路径**判定（``isfile`` 命中才算），否则按**名字**
+    走 PATH（``shutil.which``）。同一份解析供运行期依赖核对与 CLI 漂移守卫共用，
+    避免「名字形态被当成路径判缺失」两处结论相反（Issue #7052）。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    if os.sep in raw or (os.altsep and os.altsep in raw):
+        return raw if os.path.isfile(raw) else None
+    return shutil.which(raw)
 
 
 def intercept_floor():

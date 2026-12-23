@@ -13471,10 +13471,10 @@ from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
 )
-# 取号 202612220001：#6780 历史 scene-comments 迁移已盖章 202612140003（见
-# tests/api/test_issue6780_scene_comments.py），不得复用；本迁移顺延到未使用的空闲新号。
+# 取号 202612230001：#7715 占用 202612220001、#7179 占用 202612220002；#6780 历史 scene-comments 迁移已盖章 202612140003（见
+# tests/api/test_issue6780_scene_comments.py），本迁移顺延到未使用的空闲新号。
 register_migration(
-    version="202612220001",
+    version="202612230001",
     name="issue6708-opencode-probe-metrics-columns",
     kind="safe",
     fn=_fn_opencode_metrics_columns,
@@ -15620,7 +15620,7 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
-# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210005）=====
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612230002）=====
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
 # 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
@@ -15633,14 +15633,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210005",
+            "migration": "202612230002",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210005",
+    version="202612230002",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -15731,7 +15731,44 @@ register_migration(
     post_check=_post_review_pass_record,
 )
 
-# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220002）=====
+# ===== Issue #7179：A2A 事件派发幂等台账（202612210005）=====
+# 同一 (repo, pr, head_sha) 的 a2a 复审被并发派发到多个副本时，派发层以该
+# 台账折叠为一次执行；无 head 锚点的事件回落事件 seq 键。新表只登记式迁移
+# 对存量库生效。取号：本树既有最大号 202612210004 已被占用（202612170005/6
+# 为 llm-broker 迁移占用），本表与单槽台账顺延取 202612210005，单槽台账后改号 202612220002（原 202612210006 与 !4447 撞号），
+# 避免同号异名被版本表判已执行而永久跳过。
+from src.domains.runtime.migrations.a2a_event_dispatch_dedupe import (  # noqa: E402
+    ensure_a2a_event_dispatch_dedupe_table as _fn_a2a_event_dispatch_dedupe,
+    verify_a2a_event_dispatch_dedupe_table as _post_a2a_event_dispatch_dedupe,
+)
+register_migration(
+    version="202612210005",
+    name="issue7179-a2a-event-dispatch-dedupe-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_a2a_event_dispatch_dedupe,
+    post_check=_post_a2a_event_dispatch_dedupe,
+)
+
+# ===== Issue #7179：报告发布单槽台账（202612220002）=====
+# 同一幂等键的报告按 marker 归到单槽，并发发布只落地一条评论。
+# 迁移号改自 202612210006：与 MR !4447（dev 侧另一迁移）撞号，改取本日
+# 未占用顺延号 202612220002（本 MR 已用 202612210005 / 202612220001，
+# dev 侧既有最大号 202612210004，均不撞）。
+from src.domains.runtime.migrations.report_slot import (  # noqa: E402
+    ensure_report_slot_table as _fn_report_slot,
+    verify_report_slot_table as _post_report_slot,
+)
+register_migration(
+    version="202612220002",
+    name="issue7179-report-slot-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_report_slot,
+    post_check=_post_report_slot,
+)
+
+# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220001）=====
 # QA/PR 账本查询从 payload LIKE 全串扫迁到 (repo_key, pr_number, seq) 索引；
 # 新装库由 runtime/schema_ddl 带列，存量库由本迁移补列/回填/建索引（含回滚函数）。
 from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E402

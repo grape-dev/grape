@@ -197,3 +197,7 @@ MIT.
 
 
 Engine model-name ↔ gateway key alignment convention (hermes `/v1/models`): [docs/deployment/model-gateway-alignment.md](docs/deployment/model-gateway-alignment.md).
+
+---
+
+**Note for AI agents:** when writing code, follow the rules defined in [AGENTS.md](AGENTS.md).

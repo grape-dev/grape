@@ -75,6 +75,98 @@ def _note_bwrap_fail_once(message: str) -> None:
     log.warning(message)
 
 
+#: 引擎空输出/零文本异常的日志等级与去重窗口。
+#: 该类异常落 ERROR 以便巡检检索；同键窗口内只发一条，否则同一
+#: worker/引擎/分支/退出码的重复事件会淹没巡检。
+ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+# B2 数值五源（架构守护 MR !4448 复审，Issue #7179）：
+# 五源注释（pending-values 登记：docs/issue-7179/pending-values.md）：
+#   1. 取值来源：本批 executor.py 新增，非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：同键异常告警的聚合窗口=值本身（过大同键反复刷屏，过小巡检
+#      采集不到首例之外的事件）
+#   4. 回退路径：env GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS 可覆盖
+#   5. 定案证据：<undecided: 需要同 worker/引擎/分支/退出码异常复发频率实测
+#      来收敛（过大淹没巡检，过小丢失重复信号）>
+ENGINE_ANOMALY_DEDUP_SECONDS = float(
+    os.environ.get("GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS", "300") or 300)  # <undecided: pending-values>
+_engine_anomaly_dedup_lock = threading.Lock()
+_engine_anomaly_dedup_seen: "dict[str, float]" = {}
+
+
+def _worker_identity() -> str:
+    return (os.environ.get("GRAPE_WORKER_ID")
+            or os.environ.get("HOSTNAME")
+            or os.environ.get("COMPUTERNAME")
+            or str(os.getpid()))
+
+
+def _engine_anomaly_dedup_key(*, backend_name: str, exit_code) -> str:
+    branch = os.environ.get("GRAPE_WORK_BRANCH", "")
+    return f"{_worker_identity()}|{backend_name}|{branch}|{exit_code}"
+
+
+def log_engine_anomaly(message: str, *, backend_name: str, exit_code,
+                       kind: str) -> None:
+    """引擎异常收口日志升 ERROR，同键窗口内只发一条。
+
+    键为 worker/引擎/分支/退出码：同一异常在同一窗口重复出现只落 DEBUG，窗口外的
+    再次出现仍落 ERROR，保证「可检索」与「不刷屏」同时成立。``kind`` 只用于日志
+    区分，不参与去重——同一 -15 空输出会同时产生 empty_stderr 与 termination 两类
+    文案，按 Spec 只应保留一条 ERROR。
+    """
+    key = _engine_anomaly_dedup_key(
+        backend_name=backend_name, exit_code=exit_code)
+    now = time.time()
+    with _engine_anomaly_dedup_lock:
+        last = _engine_anomaly_dedup_seen.get(key)
+        if last is not None and now - last < ENGINE_ANOMALY_DEDUP_SECONDS:
+            log.debug(f"{message} [deduped {ENGINE_ANOMALY_DEDUP_SECONDS:.0f}s "
+                      f"key={key} kind={kind}]")
+            return
+        _engine_anomaly_dedup_seen[key] = now
+        if len(_engine_anomaly_dedup_seen) > 512:
+            cutoff = now - ENGINE_ANOMALY_DEDUP_SECONDS
+            for _k in [k for k, ts in _engine_anomaly_dedup_seen.items() if ts < cutoff]:
+                _engine_anomaly_dedup_seen.pop(_k, None)
+    log.error(message)
+
+
+def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
+                          parsed_count=0, text_count=0, tool_count=0,
+                          stdout_tail: str = "", termination_attr=None,
+                          retry_attempt=None, retry_outcome: str = "",
+                          side_effects: str = "") -> dict:
+    """构造引擎空输出/零文本收口的结构化记录。
+
+    记录带 ``message`` 供读侧取失败原因，其余字段是机器可读诊断：退出码、解析
+    行数、文本/工具计数、stdout 尾摘要、终止归因，以及重试决策与结果。
+    """
+    record = {
+        "error_code": ENGINE_ANOMALY_ERROR_CODE,
+        "message": message,
+        "synthetic": True,
+        "engine": backend_name,
+        "exit_code": exit_code,
+        "parsed_count": int(parsed_count or 0),
+        "text_count": int(text_count or 0),
+        "tool_count": int(tool_count or 0),
+    }
+    if stdout_tail:
+        record["stdout_tail"] = str(stdout_tail)[-500:]
+    if isinstance(termination_attr, dict) and termination_attr:
+        record["termination_signal"] = termination_attr.get("termination_signal") or ""
+        record["termination_source"] = termination_attr.get("termination_source") or "unknown"
+        record["recoverable"] = bool(termination_attr.get("recoverable"))
+    if retry_attempt is not None:
+        record["retry_attempt"] = int(retry_attempt)
+    if retry_outcome:
+        record["retry_outcome"] = retry_outcome
+    if side_effects:
+        record["side_effects"] = side_effects
+    return record
+
+
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
                                task_started_at: "float | None" = None,
                                task_env_file: "str | None" = None) -> None:
@@ -2414,7 +2506,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         and ("session not found" in _stderr or "session not found" in _errors.lower() or _stale_fail)
     )
     if session_missing:
-        log.warning(f"{label}{backend.name} session {session_id[:20]}... invalid/not-found (exit={done.get('exit_code')} empty-out), retrying without session")
+        _first_session_run = done
+        log_engine_anomaly(
+            f"{label}{backend.name} session {session_id[:20]}... invalid/not-found "
+            f"(exit={done.get('exit_code')} empty-out), retrying without session",
+            backend_name=backend.name, exit_code=done.get("exit_code"),
+            kind="session_retry")
         run_gen2 = _run_once("")
         done2 = None
         for evt_type, data in run_gen2:
@@ -2424,6 +2521,27 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 yield (evt_type, data)
         if done2 is not None:
             done = done2
+            _session_outcome = (
+                "recovered"
+                if (done.get("exit_code", 0) == 0 or (done.get("text") or "").strip())
+                else "still_failed")
+            _session_rec = engine_anomaly_record(
+                message=(f"{backend.name} session invalid, retry without session "
+                         f"{_session_outcome}"),
+                backend_name=backend.name,
+                exit_code=_first_session_run.get("exit_code"),
+                parsed_count=_first_session_run.get("parsed_count"),
+                text_count=_first_session_run.get("text_count"),
+                tool_count=_first_session_run.get("tool_count"),
+                stdout_tail=_first_session_run.get("stdout_tail", ""),
+                retry_attempt=1, retry_outcome=_session_outcome)
+            done.setdefault("diagnostics", [])
+            done["diagnostics"] = list(done["diagnostics"]) + [_session_rec]
+            log_engine_anomaly(
+                f"{label}{backend.name} session retry {_session_outcome} "
+                f"(final exit={done.get('exit_code')})",
+                backend_name=backend.name, exit_code=done.get("exit_code"),
+                kind="session_retry_result")
 
     # ── 引擎异常退出自愈（issue #317）：exit!=0 且 stderr 为空的"无遗言"死亡 ──
     # 触发条件收紧为"引擎产出过事件后死亡"（parsed_count>=1，即 result 截断形态，
@@ -2440,9 +2558,13 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         and not session_missing
     )
     if _abrupt_exit:
-        log.warning(f"{label}{backend.name} abrupt exit={done.get('exit_code')} with empty stderr "
-                    f"(truncated output, parsed={done.get('parsed_count')}), "
-                    f"retrying once without session")
+        _first_run = done
+        log_engine_anomaly(
+            f"{label}{backend.name} abrupt exit={done.get('exit_code')} with empty stderr "
+            f"(truncated output, parsed={done.get('parsed_count')}), "
+            f"retrying once without session",
+            backend_name=backend.name, exit_code=done.get("exit_code"),
+            kind="abrupt_retry")
         run_gen_ar = _run_once("")
         done_ar = None
         for evt_type, data in run_gen_ar:
@@ -2455,10 +2577,33 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             _abrupt_notes = [e for e in (done.get("errors") or [])
                              if e.startswith(("suspected OOM", "killed by SIGKILL"))]
             done = done_ar
-            if done.get("exit_code", 0) == 0 and _abrupt_notes:
-                done.setdefault("errors", [])
+            _retry_outcome = ("recovered" if done.get("exit_code", 0) == 0
+                              else "still_failed")
+            _retry_rec = engine_anomaly_record(
+                message=(f"{backend.name} abrupt exit={_first_run.get('exit_code')} with empty "
+                         f"stderr, auto-retry {_retry_outcome}"),
+                backend_name=backend.name, exit_code=_first_run.get("exit_code"),
+                parsed_count=_first_run.get("parsed_count"),
+                text_count=_first_run.get("text_count"),
+                tool_count=_first_run.get("tool_count"),
+                stdout_tail=_first_run.get("stdout_tail", ""),
+                termination_attr=_first_run.get("termination_attribution"),
+                retry_attempt=1, retry_outcome=_retry_outcome)
+            done.setdefault("diagnostics", [])
+            done["diagnostics"] = list(done["diagnostics"]) + [_retry_rec]
+            done.setdefault("errors", [])
+            done["errors"] = list(done["errors"]) + [
+                f"auto-retry after abrupt exit {_retry_outcome} "
+                f"(first run exit={_first_run.get('exit_code')})"]
+            if _retry_outcome == "recovered" and _abrupt_notes:
                 done["errors"] = list(done["errors"]) + [
                     f"recovered after auto-retry (first run: {n})" for n in _abrupt_notes]
+            log_engine_anomaly(
+                f"{label}{backend.name} abrupt exit retry {_retry_outcome} "
+                f"(first exit={_first_run.get('exit_code')}, "
+                f"final exit={done.get('exit_code')})",
+                backend_name=backend.name, exit_code=done.get("exit_code"),
+                kind="abrupt_retry_result")
 
     # ── Issue #6009：公共池模型瞬时失败（上游超时 / 流式网络中断）有限退避重试 ──
     # 仅 chat 调用显式开启（model_retry_max>0）；同一 session 重跑以保留会话上下文，
@@ -2523,16 +2668,37 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     # 场景：模型流挂死后引擎静默收场（codearts #9635）或空 end_turn（opencode #9662）。
     # 分级处理：
     #  a) 0 text + 0 tool → 零副作用 → 自动重跑一次（复用 session 失效重跑通道形状）；
-    #  b) 0 text + tool>0 → 副作用状态未知（可能已发评论/PR/A2A），盲目重跑会重复执行
-    #     → 不重跑，注入错误信息放行，由 event_pipeline 终态门槛（关卡B）裁为 failed。
-    _invalid_done = (
-        done.get("exit_code", 0) == 0
-        and (done.get("text") or "").strip() == ""
-        and (
-            (done.get("text_count") or 0) == 0
-            or (done.get("errors") or [])
+    #  b) 0 text + tool>0 → 副作用状态未知（可能已发评论/PR/A2A）→ 仍重跑一次（Issue #7169
+    #     要求零文本完成必须给重试机会），并显式标 side_effects=unknown；二次仍零文本落
+    #     terminal failed。
+    def _is_invalid_completion(d: dict) -> bool:
+        """引擎 exit 0 但最终 text 去空白为空（假完成）。二次判定复用同一口径。
+
+        空白 text 事件同样累加 text_count，因此只以最终 text 是否为空判定，
+        不以 text_count 豁免。
+        """
+        return (
+            d.get("exit_code", 0) == 0
+            and (d.get("text") or "").strip() == ""
         )
-    )
+
+    _invalid_done = _is_invalid_completion(done)
+
+    def _record_invalid_retry(target, first, *, retry_outcome, side_effects):
+        record = engine_anomaly_record(
+            message=(f"{backend.name} invalid completion (exit=0, empty text) - "
+                     f"auto-retry {retry_outcome}"
+                     + (f", side_effects={side_effects}" if side_effects else "")),
+            backend_name=backend.name, exit_code=first.get("exit_code"),
+            parsed_count=first.get("parsed_count"),
+            text_count=first.get("text_count"),
+            tool_count=first.get("tool_count"),
+            stdout_tail=first.get("stdout_tail") or first.get("text") or "",
+            retry_attempt=1, retry_outcome=retry_outcome,
+            side_effects=side_effects)
+        target.setdefault("diagnostics", [])
+        target["diagnostics"] = list(target["diagnostics"]) + [record]
+
     if _invalid_done and not session_missing:
         if backend.name == "atomcode":
             # Preserve the session and fail explicitly; never silently start a
@@ -2543,9 +2709,13 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             return
         _tc = done.get("text_count") or 0
         _kc = done.get("tool_count") or 0
-        if _tc == 0 and _kc == 0:
-            log.warning(f"{label}{backend.name} invalid completion: exit=0 with 0 text/0 tool "
-                        f"(model stream anomaly), retrying once without session")
+        _first_invalid = done
+        if _tc == 0:
+            _side_effects = "unknown" if _kc > 0 else "none"
+            log_engine_anomaly(
+                f"{label}{backend.name} invalid completion: exit=0 with 0 text/{_kc} tool, "
+                f"retrying once without session (side_effects={_side_effects})",
+                backend_name=backend.name, exit_code=0, kind="invalid_completion_retry")
             run_gen3 = _run_once("")
             done3 = None
             for evt_type, data in run_gen3:
@@ -2554,20 +2724,43 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 else:
                     yield (evt_type, data)
             if done3 is not None:
-                # 重跑仍无效完成 → 注入错误放行（关卡B 裁 failed）
-                if (done3.get("exit_code", 0) == 0
-                        and (done3.get("text") or "").strip() == ""
-                        and (done3.get("text_count") or 0) == 0):
+                _still_invalid = _is_invalid_completion(done3)
+                _outcome = "still_invalid" if _still_invalid else "recovered"
+                _record_invalid_retry(done3, _first_invalid,
+                                      retry_outcome=_outcome,
+                                      side_effects=_side_effects)
+                if _still_invalid:
                     done3.setdefault("errors", []).append(
-                        "invalid completion: engine exited 0 with empty output (model stream anomaly)")
-                    log.warning(f"{label}{backend.name} retry still invalid completion, marking error")
+                        "invalid completion: engine exited 0 with empty output after "
+                        "one auto-retry (model stream anomaly)")
+                    # 二次仍零文本 = 明确未完成，落 terminal failed（不再等关卡B 兜底）。
+                    done3["exit_code"] = 1
+                    log_engine_anomaly(
+                        f"{label}{backend.name} invalid completion retry still empty, "
+                        f"marking terminal failure (side_effects={_side_effects})",
+                        backend_name=backend.name, exit_code=1,
+                        kind="invalid_completion_retry_result")
                 done = done3
         else:
+            # text_count>0 但全文为空：空 text 事件而非零文本完成，保留原不重试口径，
+            # 但仍升 ERROR 并落结构化记录，事件结论不再留空。
             done.setdefault("errors", []).append(
-                f"engine exited 0 after {_kc} tool calls with no conclusion "
+                f"engine exited 0 with empty text after {_tc} text/{_kc} tool events "
                 f"(suspected model stream anomaly, manual re-dispatch advised)")
-            log.warning(f"{label}{backend.name} invalid completion: exit=0 with 0 text/{_kc} tools, "
-                        f"no auto-retry (side effects unknown)")
+            record = engine_anomaly_record(
+                message=(f"{backend.name} invalid completion: exit=0 with empty text "
+                         f"after {_tc} text/{_kc} tool events, no auto-retry"),
+                backend_name=backend.name, exit_code=0,
+                parsed_count=done.get("parsed_count"), text_count=_tc, tool_count=_kc,
+                stdout_tail=done.get("stdout_tail") or "",
+                retry_outcome="no-retry")
+            done.setdefault("diagnostics", [])
+            done["diagnostics"] = list(done["diagnostics"]) + [record]
+            log_engine_anomaly(
+                f"{label}{backend.name} invalid completion: exit=0 with empty text "
+                f"after {_tc} text/{_kc} tool events, no auto-retry",
+                backend_name=backend.name, exit_code=0,
+                kind="invalid_completion_no_retry")
     yield ("done", done)
 
 
@@ -3348,6 +3541,17 @@ def _run_once_terminal(ctx):
     ctx._completion_self_report = bool(
         ctx._exit_code > 0 and not ctx.error_frames
         and _has_completion_self_report(ctx.full_text, _runtime_agent_type(ctx.label)))
+    # 143 = 128+SIGTERM：shell 包装把信号折成正向退出码，语义仍是信号终止。
+    # 归因只需信号身份，这里折回 -15 交给既有分类，避免 143 落入「普通非零退出」。
+    _attr_code = -15 if ctx._exit_code == 143 else ctx._exit_code
+    ctx._termination_attr = None
+    if isinstance(_attr_code, int) and _attr_code < 0:
+        from src.domains.runtime.agents.termination_attribution import (
+            build_termination_attribution)
+        ctx._termination_attr = build_termination_attribution(
+            _attr_code,
+            had_output=bool(ctx.full_text.strip()),
+            elapsed_seconds=time.time() - ctx._run_started_at)
 
     def _diag(text: str) -> None:
         """合成诊断：进展示 errors 与结构化 diagnostics。"""
@@ -3378,12 +3582,24 @@ def _run_once_terminal(ctx):
                 else:
                     _diag(
                         "killed by SIGKILL (no oom-killer evidence in system logs)")
-            if not ctx.stderr_output.strip() and ctx._log_tail:
-                _diag(
-                    "agent_logs tail (last 50 lines/4KB):\n"
-                    + _redact("\n".join(ctx._log_tail), ctx._tokens))
-                log.warning(f"{ctx.label}{ctx.backend.name} abnormal exit={ctx._exit_code} with empty stderr, "
-                            f"supplemented errors from stdout tail ({len(ctx._log_tail)} lines)")
+            if not ctx.stderr_output.strip():
+                _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
+                if ctx._log_tail:
+                    _diag(
+                        "agent_logs tail (last 50 lines/4KB):\n" + _tail_text)
+                ctx.diagnostics.append(engine_anomaly_record(
+                    message=(f"{ctx.backend.name} exited rc={ctx._exit_code} with empty stderr "
+                             f"(no engine last words)"),
+                    backend_name=ctx.backend.name, exit_code=ctx._exit_code,
+                    parsed_count=ctx._parsed_count, text_count=ctx._text_count,
+                    tool_count=ctx._tool_count, stdout_tail=_tail_text,
+                    termination_attr=ctx._termination_attr,
+                    retry_outcome="no-retry"))
+                log_engine_anomaly(
+                    f"{ctx.label}{ctx.backend.name} abnormal exit={ctx._exit_code} with empty stderr, "
+                    f"parsed={ctx._parsed_count} text={ctx._text_count} tool={ctx._tool_count}, "
+                    f"supplemented errors from stdout tail ({len(ctx._log_tail)} lines)",
+                    backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind="empty_stderr")
             # prompt 被 CLI 当成选项时 stderr 只剩 usage，argv 是唯一现场。
             _diag(f"{ctx.backend.name} argv: {_argv_evidence(ctx._cmd or (), ctx.prompt or '', ctx._tokens)}")
     if ctx._completion_self_report:
@@ -3409,17 +3625,27 @@ def _run_once_terminal(ctx):
             log.warning(
                 f"{ctx.label}{ctx.backend.name} progress snapshot skipped on failure "
                 f"exit={ctx._exit_code} (cwd={ctx.cwd}, tool_count={ctx._tool_count}): {e}")
-    ctx._termination_attr = None
-    if isinstance(ctx._exit_code, int) and ctx._exit_code < 0:
+    if ctx._termination_attr:
         from src.domains.runtime.agents.termination_attribution import (
-            build_termination_attribution)
-        ctx._termination_attr = build_termination_attribution(
-            ctx._exit_code,
-            had_output=bool(ctx.full_text.strip()),
-            elapsed_seconds=time.time() - ctx._run_started_at)
-        log.info(f"{ctx.label}{ctx.backend.name} termination attribution: "
-                 f"signal={ctx._termination_attr.get('termination_signal')} "
-                 f"source={ctx._termination_attr.get('termination_source')}")
+            attribution_entry, attribution_summary)
+        # 下游 extract_attribution / termination_redispatch 只读 error_frames 与
+        # errors，归因不进这两处等于丢弃；error_frames 供专链消费，errors 给读侧
+        # 一行可读摘要（不写 dict，调用方会 join errors 文本）。
+        _attr_entry = attribution_entry(ctx._termination_attr)
+        if _attr_entry:
+            ctx.error_frames.append(_attr_entry)
+            ctx._final_errors.append(attribution_summary(ctx._termination_attr))
+        if not ctx.full_text.strip():
+            log_engine_anomaly(
+                f"{ctx.label}{ctx.backend.name} terminated by "
+                f"{ctx._termination_attr.get('termination_signal')} "
+                f"(exit={ctx._exit_code}, source={ctx._termination_attr.get('termination_source')}) "
+                f"with empty output",
+                backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind="termination")
+        else:
+            log.info(f"{ctx.label}{ctx.backend.name} termination attribution: "
+                     f"signal={ctx._termination_attr.get('termination_signal')} "
+                     f"source={ctx._termination_attr.get('termination_source')}")
 
     yield ("done", {
         "exit_code": ctx._exit_code, "text": _redact(ctx.full_text, ctx._tokens),
@@ -3431,6 +3657,8 @@ def _run_once_terminal(ctx):
         "error_frames": list(ctx.error_frames),
         # 本仓合成的诊断条目与一手错误帧分列，收口不把诊断当一手失败证据。
         "diagnostics": list(ctx.diagnostics),
+        # 引擎遗言尾部：空 stderr 异常时收口拼进结构化记录，便于定位崩溃上下文。
+        "stdout_tail": _redact("\n".join(ctx._log_tail), ctx._tokens),
         # Issue #6696：信号终止归因随 done 上报，收口据此判定是否可恢复重派。
         "termination_attribution": ctx._termination_attr,
         "backend": ctx.backend.name, "reader_total": _reader_total, "parsed_count": ctx._parsed_count,

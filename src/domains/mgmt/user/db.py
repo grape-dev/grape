@@ -1312,6 +1312,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         out["skill_id"] = int(sid)
         out["degraded"] = True
         out["skill_source"] = "name_degraded"
+        out["degrade_reason"] = (
+            f"节点未绑定有效 skill_id，按名解析到 skill_id={int(sid)}（repo→official）")
         row = get_skill_by_id(sid)
         out["skill"] = row
         if row:
@@ -1326,8 +1328,18 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                             f"skill={out['skill_name']} skill_role={_role} node_role={agent_type} "
                             f"(scene={scene_id or '-'} node={node_tag or '-'}, warn only)")
     else:
+        # 静默回落 skill_id=0 = 派发侧看不到「节点绑定的技能在市场/技能表里不存在」，
+        # 只会在下游退成内置包/无技能执行。这里把原因写进返回值，调用方据此可见阻断
+        # 或带因降级（Issue #7052）。
         out["degraded"] = True
         out["skill_source"] = "unresolved"
+        out["degrade_reason"] = (
+            f"技能 '{skill_name}' 在技能表（repo→official）中不存在，节点绑定无法解析")
+        log.warning(
+            f"resolve_skill_dispatch: unresolved skill (scene={scene_id or '-'} "
+            f"node={node_tag or '-'} role={agent_type or '-'} "
+            f"skill_name='{skill_name}' skill_id={out.get('skill_id') or 0}), "
+            f"dispatch degrades with reason instead of falling back silently")
     return out
 
 def get_skill_scope_info(skill_name: str, repo_key: str = "",

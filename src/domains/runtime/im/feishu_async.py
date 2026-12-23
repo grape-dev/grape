@@ -39,11 +39,11 @@ WS_ENDPOINT_URL = "https://open.feishu.cn/callback/ws/endpoint"
 
 # Issue #7100 R3：去重助手由 seen_store 单一持有。
 # 本模块只消费：热路径 check_and_mark_seen（内存），后台 flush_seen_msg_ids（批量落库），
-# 过期清理 _cleanup_seen_msg_ids；冷启动由 seen_store 在首条消息时查 DB。
+# 过期清理 cleanup_seen_msg_ids；冷启动由 seen_store 在首条消息时查 DB。
 from src.domains.runtime.im.seen_store import (
-    _cleanup_seen_msg_ids,
     SEEN_FLUSH_INTERVAL_SECS,
     check_and_mark_seen,
+    cleanup_seen_msg_ids,
     flush_seen_msg_ids,
 )
 
@@ -1161,13 +1161,13 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                   on_message: Callable[[BotContext, dict], Awaitable[None]]):
     ctx._running = True
     delay = ctx.reconnect_delay
-    _cleanup_seen_msg_ids(ctx.app_id)
+    cleanup_seen_msg_ids(ctx.app_id)
 
     async def _periodic_cleanup():
         while ctx._running:
             await asyncio.sleep(3600)
             if ctx._running:
-                _cleanup_seen_msg_ids(ctx.app_id)
+                cleanup_seen_msg_ids(ctx.app_id)
 
     cleanup_task = asyncio.create_task(_periodic_cleanup(), name=f"cleanup-{ctx.name}")
 
@@ -1375,7 +1375,7 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
             ctx.metrics.last_error = f"ws closed: code={e.code} reason={e.reason}"
             log.warning(f"[{ctx.name}] ws closed: {e.code}, reconnect in {delay:.0f}s")
             ctx.state = BotState.RECONNECTING
-            _cleanup_seen_msg_ids(ctx.app_id)
+            cleanup_seen_msg_ids(ctx.app_id)
             await asyncio.sleep(delay)
             delay = min(delay * 2, ctx.max_reconnect_delay)
         except Exception as e:
@@ -1383,7 +1383,7 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
             ctx.metrics.last_error = f"connection error: {e}"
             log.warning(f"[{ctx.name}] error: {e}, reconnect in {delay:.0f}s")
             ctx.state = BotState.RECONNECTING
-            _cleanup_seen_msg_ids(ctx.app_id)
+            cleanup_seen_msg_ids(ctx.app_id)
             await asyncio.sleep(delay)
             delay = min(delay * 2, ctx.max_reconnect_delay)
 
