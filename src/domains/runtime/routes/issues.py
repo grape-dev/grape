@@ -64,6 +64,28 @@ except Exception as _e_issues_metrics:  # noqa: BLE001
     _issues_write_total = None
     log.warning(f"issues write counter unavailable: {type(_e_issues_metrics).__name__}: {_e_issues_metrics}")
 
+# Issue #7799 C-tier guard: materialized read scan rows observed per request so a
+# regression back to full-repo event scanning is visible on dashboards/alerts.
+try:  # pragma: no cover - metrics optional in minimal worker packages
+    from prometheus_client import Histogram as _PH_issues
+    from src.domains.insight import public as _obs_public_issues
+    _issues_pr_summary_rows = _PH_issues(
+        "grape_runtime_issues_pr_summary_rows",
+        "PR subscription summary rows read per list/query request (Issue #7799)",
+        buckets=(0, 1, 5, 20, 50, 100, 250, 500, 1000, 2500, 5000),
+        registry=_obs_public_issues.prometheus_registry())
+except Exception as _e_pr_rows_metrics:  # noqa: BLE001
+    _issues_pr_summary_rows = None
+    log.warning(f"issues pr summary rows metric unavailable: {type(_e_pr_rows_metrics).__name__}: {_e_pr_rows_metrics}")
+
+
+def _observe_pr_summary_rows(count: int) -> None:
+    if _issues_pr_summary_rows is not None:
+        try:
+            _issues_pr_summary_rows.observe(max(0, int(count)))
+        except Exception:
+            pass
+
 
 def _metrics_write_inc(path: str, result: str) -> None:
     """A13: bump issues write-path counter; silently skip if counter unavailable."""
@@ -868,12 +890,466 @@ _PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 5.0)
 _PR_SUB_CACHE_MAX_KEYS = 64
 _PR_SUB_CACHE: dict = {}
 _PR_SUB_CACHE_LOCK = _th_cache.Lock()
+_PR_SUB_EPOCH = 0
 
 
 def _pr_sub_cache_clear() -> None:
     """清空 PR 订阅伪卡片的结果缓存（测试隔离 / 需要立即看到新轮次时手工失效）。"""
+    global _PR_SUB_EPOCH
+    _PR_SUB_EPOCH += 1
     with _PR_SUB_CACHE_LOCK:
         _PR_SUB_CACHE.clear()
+
+
+def _pr_list_cache_token(args, kwargs) -> tuple:
+    """Freshness token for ``_cached_repo_list`` covering PR summary changes."""
+    if len(args) < 2 or not isinstance(args[0], str) or not isinstance(args[1], str):
+        return (_PR_SUB_EPOCH, None, None)
+    try:
+        repo_keys = _repo_keys_of(args[0], args[1])
+        from src.domains.runtime import pr_subscription_summary as _sum
+        from src.kernel.session_manager import db_lock as _db_lock
+        with _db_lock:
+            c = _rt_db.cursor()
+            dirty = _sum.has_dirty(c, repo_keys)
+            gen = _sum.repo_generation(c, repo_keys)
+        return (_PR_SUB_EPOCH, dirty, gen)
+    except Exception:
+        return (_PR_SUB_EPOCH, None, None)
+
+
+_PR_SUB_FLIGHTS: dict = {}
+
+
+def _pr_failure_diagnosis_from_summary(meta: dict, task_map: dict, dispositions: list[dict],
+                                       tickets: dict, intervention_info: dict, scene_name_fn,
+                                       scene_filter: str = "", event_seq: int = 0) -> dict:
+    """Same contract as ``_pr_failure_diagnosis`` over a materialized PR summary."""
+    _failed = list(meta.get("failures") or [])
+    _failed.sort(key=lambda e: e.get("seq") or 0)
+    _selected = None
+    if event_seq:
+        _selected = next((e for e in _failed if int(e.get("seq") or 0) == int(event_seq)), None)
+    if _selected is None and scene_filter:
+        _scene_failed = [e for e in _failed if _pr_event_scene(e) == scene_filter]
+        if _scene_failed:
+            _selected = _scene_failed[-1]
+    if _selected is None:
+        _selected = _failed[-1] if _failed else None
+    _latest = _selected
+    _seq = int(_latest.get("seq") or 0) if _latest else 0
+    _disposed_seqs = {int(d.get("event_seq") or 0) for d in dispositions}
+    _undisposed = [e for e in _failed if int(e.get("seq") or 0) not in _disposed_seqs]
+    _task = (task_map.get(_seq) or {}) if _seq else {}
+    _started = None
+    if _task:
+        _started = bool(str(_task.get("started_at") or "").strip())
+    _state = str(meta.get("pr_state") or "")
+    _related = str(meta.get("related_issue") or "")
+    _ticket = tickets.get(_seq) or {}
+    _ticket_issue = str(_ticket.get("issue_number") or "")
+    _iv = intervention_info.get(_ticket_issue) or {}
+    _disposed_here = [d for d in dispositions if int(d.get("event_seq") or 0) == _seq]
+    _scene = _pr_event_scene(_latest) if _latest else ""
+    _completed_map = meta.get("completed") or {}
+    if _ticket_issue:
+        _has_verification = True
+    elif _scene:
+        _has_verification = int(_completed_map.get(_scene) or 0) > _seq
+    else:
+        _has_verification = int(_completed_map.get("") or 0) > _seq
+    _failed_version = _pr_event_version(_latest) if _latest else ""
+    _current_version = str(meta.get("current_version") or "")
+    _version_changed = bool(
+        _failed_version and _current_version
+        and not _same_commit(_failed_version, _current_version))
+    _unknown = []
+    if not _state:
+        _unknown.append("pr_status")
+    if not _related:
+        _unknown.append("related_issue_number")
+    if _started is None:
+        _unknown.append("task_started")
+    if not _latest:
+        _unknown.append("failure")
+    if not _failed_version:
+        _unknown.append("failed_version")
+    if not _current_version:
+        _unknown.append("current_version")
+    _facts = {
+        "pr_status": _state or "unknown",
+        "failed_version": _failed_version,
+        "current_version": _current_version,
+        "version_changed": _version_changed,
+        "related_issue_number": _related,
+        "failure_rounds": len(_failed),
+        "scene_id": _scene,
+        "scene_name": scene_name_fn(_scene) if _scene else "",
+        "event_seq": _seq,
+        "task_started": _started,
+        "failure_reason": _pr_failure_reason(_latest) if _latest else "",
+        "has_successful_verification": _has_verification,
+        "existing_disposition": (_disposed_here[0] if _disposed_here else None),
+        "existing_intervention_issue": _ticket_issue,
+        "existing_intervention_status": _iv.get("status") or "",
+        "existing_intervention_conclusion": _iv.get("conclusion") or "",
+        "existing_intervention_evidence": _iv.get("evidence") or "",
+        "undisposed_event_seqs": [int(e.get("seq") or 0) for e in _undisposed],
+        "failed_event_seqs": [int(e.get("seq") or 0) for e in _failed],
+    }
+    _suggestions = _pr_diagnosis_suggestions(_facts)
+    _summary = _pr_diagnosis_summary(_facts)
+    return {"facts": _facts, "unknown": _unknown, "summary": _summary,
+            "suggestions": _suggestions,
+            "disposed": bool(_failed) and not _undisposed,
+            "failure_events": [{
+                "seq": int(e.get("seq") or 0), "status": e.get("status"),
+                "title": e.get("title") or "", "created_at": e.get("created_at") or "",
+                "reason": _pr_failure_reason(e),
+                "disposed": int(e.get("seq") or 0) in _disposed_seqs,
+            } for e in _failed]}
+
+
+def _pseudo_pr_num(value) -> int:
+    raw = str(value or "")
+    parts = raw.replace("pr_", "", 1).split("_", 1)
+    if parts and parts[0].isdigit():
+        try:
+            return int(parts[0])
+        except Exception:
+            return 0
+    return 0
+
+
+def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
+                                 scene_filter: str = "", event_seq: int = 0):
+    """Build card dicts from materialized summary rows + page-narrowed live extras."""
+    if not rows:
+        return [], False
+    placeholders = ",".join("?" * len(repo_keys))
+    metas: list[tuple] = []
+    pr_numbers: list[int] = []
+    all_seqs: list[int] = []
+    for r in rows:
+        try:
+            meta = _pr_json_dict(r[8])
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict) or not meta.get("latest"):
+            continue
+        pr_num = int(r[1])
+        pr_numbers.append(pr_num)
+        metas.append((r, meta))
+        for _f in (meta.get("failures") or []):
+            if _f.get("seq") is not None:
+                all_seqs.append(int(_f.get("seq") or 0))
+        if meta.get("latest", {}).get("seq") is not None:
+            all_seqs.append(int(meta["latest"].get("seq") or 0))
+    if not metas:
+        return [], False
+    _review_rows: list = []
+    _disp_rows: list = []
+    _ticket_rows: list = []
+    _intervention_rows: list = []
+    _task_rows: list = []
+    degraded = False
+    with runtime_read(_rt_db) as c:
+        try:
+            if len(pr_numbers) <= 100:
+                ors = []
+                args: list = []
+                for _n in pr_numbers:
+                    ors.append("(issue_number=? OR issue_number LIKE ? ESCAPE '|')")
+                    args.extend([f"pr_{_n}", f"pr|_{_n}|_%"])
+                c.execute(
+                    f"SELECT id, issue_number, status, review_refs, stage FROM issue "
+                    f"WHERE repo_key IN ({placeholders}) AND (" + " OR ".join(ors) + ") "
+                    f"ORDER BY id ASC", (*repo_keys, *args))
+            else:
+                c.execute(
+                    f"SELECT id, issue_number, status, review_refs, stage FROM issue "
+                    f"WHERE repo_key IN ({placeholders}) AND issue_number LIKE 'pr_%' "
+                    f"ORDER BY id ASC", repo_keys)
+            _review_rows = c.fetchall()
+        except Exception:
+            degraded = True
+        try:
+            if len(pr_numbers) <= 200:
+                _ph = ",".join("?" * len(pr_numbers))
+                c.execute(
+                    f"SELECT pr_number, event_seq, action, reason, evidence, actor, created_at "
+                    f"FROM grape_t_pr_failure_disposition WHERE repo_key IN ({placeholders}) "
+                    f"AND pr_number IN ({_ph})", (*repo_keys, *pr_numbers))
+                _disp_rows = c.fetchall()
+                c.execute(
+                    f"SELECT pr_number, event_seq, issue_number, action, created_at "
+                    f"FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({placeholders}) "
+                    f"AND pr_number IN ({_ph})", (*repo_keys, *pr_numbers))
+                _ticket_rows = c.fetchall()
+            else:
+                c.execute(
+                    f"SELECT pr_number, event_seq, action, reason, evidence, actor, created_at "
+                    f"FROM grape_t_pr_failure_disposition WHERE repo_key IN ({placeholders})", repo_keys)
+                _disp_rows = c.fetchall()
+                c.execute(
+                    f"SELECT pr_number, event_seq, issue_number, action, created_at "
+                    f"FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({placeholders})", repo_keys)
+                _ticket_rows = c.fetchall()
+            _iv_nums = sorted({str(_t[2]) for _t in _ticket_rows if _t[2]})
+            if _iv_nums:
+                _iv_ph = ",".join("?" * len(_iv_nums))
+                c.execute(
+                    f"SELECT issue_id, status, result FROM events WHERE repo_key IN ({placeholders}) "
+                    f"AND issue_id IN ({_iv_ph}) ORDER BY seq DESC",
+                    (*repo_keys, *[f"#{_n}" for _n in _iv_nums]))
+                _intervention_rows = c.fetchall()
+        except Exception:
+            log.warning("issues: PR failure disposition/ticket query failed", exc_info=True)
+            degraded = True
+            _disp_rows, _ticket_rows, _intervention_rows = [], [], []
+        if all_seqs:
+            try:
+                from src.domains.runtime.event_status import latest_task_status_map
+                _task_rows = list(latest_task_status_map(c, sorted(set(all_seqs))).items())
+            except Exception:
+                degraded = True
+                _task_rows = []
+    _task_map = {}
+    for _seq, _info in _task_rows:
+        if isinstance(_info, dict):
+            _task_map[int(_seq)] = _info
+    _disp_by_pr: dict = {}
+    for _d in _disp_rows:
+        _disp_by_pr.setdefault(int(_d[0]), []).append({
+            "event_seq": int(_d[1]), "action": _d[2] or "", "reason": _d[3] or "",
+            "evidence": _d[4] or "", "actor": _d[5] or "", "created_at": _d[6] or ""})
+    _ticket_by_pr: dict = {}
+    for _t in _ticket_rows:
+        _ticket_by_pr.setdefault(int(_t[0]), {})[int(_t[1])] = {
+            "issue_number": _t[2] or "", "action": _t[3] or "", "created_at": _t[4] or ""}
+    _intervention_info: dict = {}
+    for _iv in _intervention_rows:
+        _iv_num = str(_iv[0] or "").lstrip("#")
+        if not _iv_num or _iv_num in _intervention_info:
+            continue
+        _iv_obj = _pr_json_dict(_iv[2])
+        _intervention_info[_iv_num] = {
+            "status": _iv[1] or "",
+            "conclusion": str(_iv_obj.get("conclusion") or _iv_obj.get("summary") or ""),
+            "evidence": str(_iv_obj.get("evidence") or _iv_obj.get("references") or ""),
+        }
+    from src.api.pipeline_config import get_pipeline_config
+    _scene_name_cache = {}
+    def _get_scene_name(sid):
+        if not sid:
+            return ""
+        if sid not in _scene_name_cache:
+            cfg = get_pipeline_config(sid, repo_key=repo_keys[0] if repo_keys else "")
+            _scene_name_cache[sid] = (cfg or {}).get("display_name") or (cfg or {}).get("name", sid)
+        return _scene_name_cache[sid]
+    from src.api.pipeline_status import derive_review_status as _derive_review_status
+    _review_map = _pr_card_review_map(_review_rows)
+    from src.domains.runtime.issues_center import _nicknames_by_usernames
+    _actors = [str((m.get("latest") or {}).get("actor") or "") for _, m in metas]
+    _actor_nick_map = _nicknames_by_usernames(_actors)
+    items: list[dict] = []
+    for r, meta in metas:
+        pr_num = int(r[1])
+        ev = meta.get("latest") or {}
+        _status = ev.get("status")
+        if _status == "running":
+            _task_status = "processing"
+        elif _status == "completed":
+            _task_status = "completed"
+        elif _status == "failed":
+            _task_status = "failed"
+        else:
+            _task_status = "pending"
+        _rev = _review_map.get(pr_num) or {}
+        _carrier_status = (_rev.get("status") or "").strip()
+        _in_place = _carrier_status == "pending_review"
+        _review_status = (_derive_review_status(_rev.get("stage") or "", _carrier_status)
+                          if _rev else _derive_review_status("", _task_status))
+        _qa_hist = list(meta.get("recent") or [])[:50]
+        _diag = _pr_failure_diagnosis_from_summary(
+            meta, _task_map, _disp_by_pr.get(pr_num, []),
+            _ticket_by_pr.get(pr_num, {}), _intervention_info, _get_scene_name,
+            scene_filter=scene_filter, event_seq=event_seq)
+        if _task_status == "failed" and _diag.get("disposed"):
+            _task_status = "disposed"
+        items.append({
+            "id": -pr_num,
+            "issue_number": pr_num,
+            "number": pr_num,
+            "state": "closed" if _task_status in ("completed", "cancelled", "disposed") else "open",
+            "incomplete": False,
+            "title": ev.get("title") or "",
+            "task_description": "",
+            "conversation_id": "",
+            "status": _task_status,
+            "completed_reason": "",
+            "created_at": ev.get("created_at") or "",
+            "completed_at": "",
+            "is_subtask_mode": 0,
+            "parent_issue_number": 0,
+            "parent_issue_id": "",
+            "scene_id": "",
+            "scene_name": "",
+            "scene_source": "",
+            "stage": "",
+            "is_running": _status == "running",
+            "agent_statuses": [],
+            "repo_key": repo_keys[0] if repo_keys else "",
+            "is_pr_event": True,
+            "pr_seq": ev.get("seq"),
+            "qa_history": [{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
+            "events_count": int(r[7] or 0),
+            "latest_event": {"seq": ev.get("seq"), "status": ev.get("status"),
+                             "title": ev.get("title"), "created_at": ev.get("created_at")},
+            "assignee": ev.get("actor") or "",
+            "assignee_nickname": _actor_nick_map.get(str(ev.get("actor") or "").strip().lower(), ""),
+            "review_point": {
+                "status": "pending_review" if _in_place else "",
+                "references": (_rev.get("references") or "") if _in_place else "",
+            },
+            "review_status": _review_status,
+            "diagnosis": _diag,
+            "disposed": bool(_diag.get("disposed")),
+            "failure_events": _diag.get("failure_events", []),
+        })
+    return items, degraded
+
+
+def _pr_summary_order_sql(mode: str, sort_order: str) -> str:
+    _dir = "DESC" if sort_order == "desc" else "ASC"
+    if mode == "default":
+        return f"CASE card_status WHEN 'processing' THEN 1 ELSE 4 END ASC, latest_created_at {_dir}"
+    return f"latest_created_at {_dir}"
+
+
+def _pr_summary_flush_and_query(repo_keys: list[str], fn):
+    from src.domains.runtime import pr_subscription_summary as _sum
+    from src.kernel.session_manager import db_lock as _db_lock
+    with _db_lock:
+        c = _rt_db.cursor()
+        changed = _sum.flush_pr_subscription_summary(c, repo_keys, 0)
+        if changed:
+            try:
+                _rt_db.commit()
+            except Exception:
+                pass
+        return fn(c, _sum)
+
+
+def _load_pr_summary_light_window(repo_keys: list[str], q: str, statuses_set: set,
+                                  limit: int | None, offset: int, mode: str,
+                                  sort_order: str) -> tuple[int, list[tuple]]:
+    def _go(c, _sum):
+        total = _sum.count_light_rows(c, repo_keys, 0, statuses_set or None, q)
+        rows = _sum.fetch_light_rows(
+            c, repo_keys, 0, statuses_set or None, q,
+            limit, offset, _pr_summary_order_sql(mode, sort_order))
+        _observe_pr_summary_rows(len(rows))
+        return total, rows
+    try:
+        return _pr_summary_flush_and_query(repo_keys, _go)
+    except Exception:
+        log.warning("issues: PR summary light window failed, falling back", exc_info=True)
+        return 0, []
+
+
+def _hydrate_pr_cards_by_numbers(repo_keys: list[str], pr_numbers: list[int],
+                                 scene_filter: str = "", event_seq: int = 0) -> dict[int, dict]:
+    if not pr_numbers:
+        return {}
+    def _go(c, _sum):
+        rows = _sum.fetch_rows_by_pr_numbers(c, repo_keys, pr_numbers)
+        _observe_pr_summary_rows(len(rows))
+        return rows
+    try:
+        rows = _pr_summary_flush_and_query(repo_keys, _go)
+    except Exception:
+        log.warning("issues: PR summary hydrate failed", exc_info=True)
+        return {}
+    cards, _degraded = _build_pr_cards_from_summary(rows, repo_keys, scene_filter, event_seq)
+    out: dict[int, dict] = {}
+    for card in cards:
+        try:
+            out[int(card.get("number") or 0)] = card
+        except Exception:
+            continue
+    return out
+
+
+def _query_pr_subscription_events_via_summary(repo_keys: list[str], scene_filter: str = "",
+                                              event_seq: int = 0, pr_number: int = 0,
+                                              cache: bool = False):
+    """Materialized fast path; returns ``(items, handled)``.
+
+    ``handled=False`` lets the legacy in-memory aggregation take over (fallback for
+    a DB where the summary schema could not be prepared).
+    """
+    try:
+        from src.domains.runtime import pr_subscription_summary as _sum
+    except Exception:
+        return None, False
+    if not repo_keys:
+        return [], True
+    _cache_ttl = _PR_SUB_CACHE_TTL if cache else 0
+    _cache_key = None
+    _flight = None
+    _leader = False
+    if _cache_ttl > 0:
+        _cache_key = (tuple(dict.fromkeys(str(k) for k in repo_keys if k)), scene_filter,
+                      int(event_seq), int(pr_number))
+        if not _cache_key[0]:
+            return [], True
+        _now = _time_cache.time()
+        with _PR_SUB_CACHE_LOCK:
+            _hit = _PR_SUB_CACHE.get(_cache_key)
+            if _hit is not None and (_now - _hit[0]) < _cache_ttl:
+                return [dict(it) for it in _hit[1]], True
+            _flight = _PR_SUB_FLIGHTS.get(_cache_key)
+            if _flight is None:
+                _flight = {"event": _th_cache.Event(), "result": None}
+                _PR_SUB_FLIGHTS[_cache_key] = _flight
+                _leader = True
+        if not _leader:
+            _flight["event"].wait(timeout=30.0)
+            if _flight.get("result") is None:
+                return None, False
+            return [dict(it) for it in _flight["result"]], True
+    try:
+        from src.kernel.session_manager import db_lock as _db_lock
+        with _db_lock:
+            c = _rt_db.cursor()
+            changed = _sum.flush_pr_subscription_summary(c, repo_keys, int(pr_number or 0))
+            if changed:
+                try:
+                    _rt_db.commit()
+                except Exception:
+                    pass
+            rows = _sum.fetch_full_rows(c, repo_keys, int(pr_number or 0))
+            _observe_pr_summary_rows(len(rows))
+        items, _degraded = _build_pr_cards_from_summary(rows, repo_keys, scene_filter, event_seq)
+        if _cache_key is not None and items and not _degraded:
+            with _PR_SUB_CACHE_LOCK:
+                _PR_SUB_CACHE[_cache_key] = (_time_cache.time(), items)
+                if len(_PR_SUB_CACHE) > _PR_SUB_CACHE_MAX_KEYS:
+                    for _k in list(_PR_SUB_CACHE)[:-_PR_SUB_CACHE_MAX_KEYS]:
+                        _PR_SUB_CACHE.pop(_k, None)
+        if _flight is not None and _leader:
+            _flight["result"] = [dict(it) for it in items]
+        return items, True
+    except Exception:
+        log.warning("issues: PR subscription summary read failed, falling back to legacy scan",
+                    exc_info=True)
+        return None, False
+    finally:
+        if _flight is not None and _leader:
+            with _PR_SUB_CACHE_LOCK:
+                _PR_SUB_FLIGHTS.pop(_cache_key, None)
+            _flight["event"].set()
 
 
 def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
@@ -896,7 +1372,15 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
     空结果不缓存——读失败会落成空列表，缓存它会把一次瞬时故障放大成整个 TTL 的空白卡片。
     命中时返回逐卡浅拷贝：调用方给卡片补 attachments/creator 之类的顶层键不会回写缓存，
     卡片里的事件列表按只读使用。
+
+    Issue #7799：快路径读物化汇总（每 PR 一行，由 dirty 队列维护）；汇总不可用时回退
+    下方原有整仓扫描聚合逻辑，输出字段契约保持一致。
     """
+    _sum_items, _sum_handled = _query_pr_subscription_events_via_summary(
+        repo_keys, scene_filter=scene_filter, event_seq=event_seq,
+        pr_number=pr_number, cache=cache)
+    if _sum_handled:
+        return _sum_items
     _cache_ttl = _PR_SUB_CACHE_TTL if cache else 0
     _cache_key = None
     if _cache_ttl > 0:
@@ -1301,6 +1785,11 @@ def _link_intervention_ticket(c, repo_key: str, repo_keys: list[str], pr_number:
             "VALUES (?,?,?,?,?,?,?,?)",
             (uuid7_str(), _tk, int(pr_number), int(event_seq), scene_id or "", action or "",
              _num, actor or ""))
+    try:
+        from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty
+        mark_pr_subscription_dirty(c, _tk, f"#pr_{int(pr_number)}")
+    except Exception:
+        pass
     c.execute(
         "SELECT issue_number FROM grape_t_pr_intervention_ticket "
         "WHERE pr_number=? AND event_seq=? AND repo_key=? LIMIT 1", _params)
@@ -1480,6 +1969,11 @@ def register_pr_disposition(owner: str, repo: str, pr_number: int,
             if _link_issue:
                 _metrics_write_inc("intervention_ticket",
                                    "success" if _linked else "failure")
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty
+                mark_pr_subscription_dirty(c, repo_keys[0], f"#pr_{int(pr_number)}")
+            except Exception:
+                pass
             _rt_db.commit()
         _metrics_write_inc("pr_disposition", "success")
     except Exception as _e:
@@ -5909,9 +6403,10 @@ def _cached_repo_list(ttl: float = 5.0):
         _cache: dict = {}
         _lock = _th_cache.Lock()
 
-        def _fresh_hit(_key, _now):
+        def _fresh_hit(_key, _now, _token):
             _hit = _cache.get(_key)
-            if _hit and (_now - _hit[0]) < ttl and _cached_list_is_current(_hit[1]):
+            if _hit and (_now - _hit[0]) < ttl and _hit[2] == _token \
+                    and _cached_list_is_current(_hit[1]):
                 return _copy_cache.deepcopy(_hit[1])
             return None
 
@@ -5940,16 +6435,19 @@ def _cached_repo_list(ttl: float = 5.0):
                 tuple(str(a) for a in args),
                 tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "user")),
             )
-            _hit = _fresh_hit(_key, _time_cache.time())
+            _token = _pr_list_cache_token(args, kwargs)
+            _hit = _fresh_hit(_key, _time_cache.time(), _token)
             if _hit is not None:
                 return _hit
             with _lock:
                 _now = _time_cache.time()
-                _hit = _fresh_hit(_key, _now)
+                _token = _pr_list_cache_token(args, kwargs)
+                _hit = _fresh_hit(_key, _now, _token)
                 if _hit is not None:
                     return _hit
                 _res = fn(*args, **kwargs)
-                _cache[_key] = (_now, _copy_cache.deepcopy(_res))
+                _store_token = _pr_list_cache_token(args, kwargs)
+                _cache[_key] = (_now, _copy_cache.deepcopy(_res), _store_token)
                 if len(_cache) > 64:
                     for _k in list(_cache)[:-64]:
                         _cache.pop(_k, None)
@@ -6105,8 +6603,15 @@ def list_repo_issues(owner: str, repo: str,
     # failed 的 PR 卡，total 随之虚高；单值/多值同口径后返回集合才与 statuses 一致。
     # statuses 优先于 status（与 issue 行 where 子句的互斥判定保持同一优先级）。
     _pr_status_filter = statuses_set or ({status} if status else set())
-    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True),
-                                q, _pr_status_filter, scene_id)
+    _pr_query_fn = globals().get("_query_pr_subscription_events")
+    _use_summary_window = bool(
+        per_page > 0 and not scene_id
+        and _pr_query_fn is not None
+        and getattr(_pr_query_fn, "__module__", "") == __name__)
+    pr_items = []
+    if not _use_summary_window:
+        pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True),
+                                    q, _pr_status_filter, scene_id)
     for _pit in pr_items:
         _pit.setdefault("attachments", [])
         # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
@@ -6117,13 +6622,21 @@ def list_repo_issues(owner: str, repo: str,
         # 通配符下任何普通索引都用不上——5 万行 COUNT 74ms、20 万行约 300ms，占一次搜索
         # 请求的大头。q 模式不返精确 total（total=null），has_more 按"本页是否满页"推断
         # （最多多探一次空页，前端已按 has_more 终止）；无 q 时 COUNT 走索引，保持精确值。
+        _cnt = None
+        _pr_count_total = len(pr_items)
+        if _use_summary_window:
+            try:
+                _pr_count_total, _ = _load_pr_summary_light_window(
+                    repo_keys, q, _pr_status_filter, 0, 0, mode, sort_order)
+            except Exception:
+                _pr_count_total = 0
         if q:
             _total = None
         else:
             # Issue #3771：COUNT 收口到 _count_issues（runtime 域代理，issue 表归 runtime）；
             # 失败仍按本接口既有语义落 0（+ PR 卡计入 total），对外行为不变。
             _cnt = _count_issues(where, params)
-            _total = (0 if _cnt is None else _cnt) + len(pr_items)  # PR 卡计入 total（滚动累计口径一致）
+            _total = (0 if _cnt is None else _cnt) + _pr_count_total  # PR 卡计入 total（滚动累计口径一致）
         _offset = (page - 1) * per_page
         # 性能守卫（2026-11-04 压测）：default 模式第一排序键是状态优先级 CASE
         # （_status_order_sql），无法免排序；偏移越深单页越贵（issue 表 20 万行时
@@ -6138,15 +6651,77 @@ def list_repo_issues(owner: str, repo: str,
         # [_offset, _offset+per_page) 内的 issue 行其 seq 必落在 [max(0,_offset-pr), _offset+per_page)；
         # 本地合并列表（窗口 issue 行 + 全部 PR 卡）排序后，前缀恰有 min(_offset, pr) 条
         # 全局位次 < _offset 的多余项，从该位置切片即得全局页窗口。
-        _pr_count = len(pr_items)
-        issues = _query_tasks(where, params, _order_by, include_user_id=True,
-                              limit=per_page + _pr_count, offset=max(0, _offset - _pr_count))
-        _merged = list(issues) + list(pr_items)
-        _merge_sort_items(_merged, mode, sort_order)
-        _page = _merged[min(_offset, _pr_count):][:per_page]
-        issues = [it for it in _page if not it.get("is_pr_event")]
-        _page_pr = [it for it in _page if it.get("is_pr_event")]
-        _page_row_count = len(_page)
+        _pr_count = _pr_count_total
+        if not _use_summary_window:
+            issues = _query_tasks(where, params, _order_by, include_user_id=True,
+                                  limit=per_page + _pr_count, offset=max(0, _offset - _pr_count))
+            _merged = list(issues) + list(pr_items)
+            _merge_sort_items(_merged, mode, sort_order)
+            _page = _merged[min(_offset, _pr_count):][:per_page]
+            issues = [it for it in _page if not it.get("is_pr_event")]
+            _page_pr = [it for it in _page if it.get("is_pr_event")]
+            _page_row_count = len(_page)
+        else:
+            # Issue #7799: fetch only the PR summary slice that can land in this
+            # merged page, then hydrate full cards just for the page's PR rows.
+            _issue_start = max(0, _offset - _pr_count)
+            issues = _query_tasks(
+                where, params, _order_by, include_user_id=True,
+                limit=per_page + _pr_count, offset=_issue_start)
+            _issue_count = _cnt if _cnt is not None else None
+            if _issue_count is not None:
+                _pr_start = max(0, _offset - _issue_count)
+                _pr_limit = (_offset + per_page) - _pr_start
+            else:
+                _pr_start = 0
+                _pr_limit = _pr_count
+            _, _plight = _load_pr_summary_light_window(
+                repo_keys, q, _pr_status_filter, _pr_limit, _pr_start, mode, sort_order)
+            _pr_stubs: list[dict] = []
+            for _i, _r in enumerate(_plight):
+                _prn = int(_r[1])
+                _pr_stubs.append({
+                    "id": -_prn, "issue_number": _prn, "number": _prn,
+                    "title": _r[3] or "", "status": _r[5] or "",
+                    "created_at": _r[6] or "", "repo_key": repo_keys[0] if repo_keys else "",
+                    "is_pr_event": True, "latest_seq": _r[2] or 0,
+                    "_local_rank": _pr_start + _i, "_kind": "pr",
+                })
+            for _i, _it in enumerate(issues):
+                _it["_local_rank"] = _issue_start + _i
+                _it["_kind"] = "issue"
+            _merged = list(issues) + _pr_stubs
+            _merge_sort_items(_merged, mode, sort_order)
+            _seen_issue = _seen_pr = 0
+            _page_ordered: list[tuple] = []
+            for _it in _merged:
+                if _it.get("_kind") == "issue":
+                    _rank = int(_it.get("_local_rank") or 0) + _seen_pr
+                    _seen_issue += 1
+                else:
+                    _rank = int(_it.get("_local_rank") or 0) + _seen_issue
+                    _seen_pr += 1
+                if _offset <= _rank < _offset + per_page:
+                    _page_ordered.append((_it.get("_kind"), _it))
+            issues = []
+            _page_pr_stubs: list[dict] = []
+            for _kind, _it in _page_ordered:
+                _it.pop("_kind", None)
+                _it.pop("_local_rank", None)
+                if _kind == "issue":
+                    issues.append(_it)
+                else:
+                    _page_pr_stubs.append(_it)
+            _card_map = _hydrate_pr_cards_by_numbers(
+                repo_keys, [int(_it.get("issue_number") or 0) for _it in _page_pr_stubs])
+            _page_pr = []
+            for _stub in _page_pr_stubs:
+                _card = _card_map.get(int(_stub.get("issue_number") or 0))
+                if _card is not None:
+                    _card.setdefault("attachments", [])
+                    _card.setdefault("creator", "")
+                    _page_pr.append(_card)
+            _page_row_count = len(issues) + len(_page_pr)
     elif status or statuses_set or recent_terminal <= 0:
         # ---- legacy 全量（显式 status 过滤 = 调用方明确要该状态全量）----
         issues = _query_tasks(where, params, _order_by, include_user_id=True)
@@ -6383,6 +6958,11 @@ def _save_intervention_ticket(repo_key: str, pr_number: int, event_seq: int,
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (uuid7_str(), repo_key, int(pr_number), int(event_seq), scene_id or "", action or "",
                  _num, actor or ""))
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty
+                mark_pr_subscription_dirty(c, repo_key, f"#pr_{int(pr_number)}")
+            except Exception:
+                pass
             _rt_db.commit()
         _stored = _find_intervention_ticket([repo_key], pr_number, event_seq)
     except Exception as _e:

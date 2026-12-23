@@ -302,6 +302,12 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
                     f"(WAL conflict?), repo={repo_key}, type={event_type}")
         return 0
     _register_pr_review_dedupe_keys(c, repo_key, payload, _seq)
+    if str(issue_id or "").startswith("#pr_"):
+        try:
+            from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty
+            mark_pr_subscription_dirty(c, repo_key, issue_id)
+        except Exception:
+            pass
     return _seq
 
 
@@ -440,6 +446,11 @@ def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = ""
             _result = f"{_note} | {_cur_result}" if _cur_result else _note
             c.execute("UPDATE events SET payload=?, result=? WHERE seq=?",
                       (json.dumps(_payload), _result[:200], seq))
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                mark_pr_subscription_dirty_by_seq(c, seq)
+            except Exception:
+                pass
             db.commit()
     except Exception as e:
         log.warning(f"mark_event_superseded prepare failed seq={seq}: {e}")
@@ -2247,6 +2258,11 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
             else:
                 c.execute("UPDATE events SET payload=? WHERE seq=?",
                           (json.dumps(current, ensure_ascii=False), int(seq)))
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                mark_pr_subscription_dirty_by_seq(c, seq)
+            except Exception:
+                pass
             db.commit()
             return True
         except Exception as e:
@@ -2284,6 +2300,11 @@ def merge_event_failure_info(seq: int, extra: dict) -> bool:
             current.update(extra)
             c.execute("UPDATE events SET failure_info=? WHERE seq=?",
                       (failure_info_json(current), int(seq)))
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                mark_pr_subscription_dirty_by_seq(c, seq)
+            except Exception:
+                pass
             db.commit()
             return True
         except Exception as e:
@@ -3369,6 +3390,11 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     c.execute("UPDATE events SET status=? WHERE seq=?", (status, seq))
                 _sync_dispatch_receipt_cursor(
                     c, seq, status, result=result, failure_info=failure_info)
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                mark_pr_subscription_dirty_by_seq(c, seq)
+            except Exception:
+                pass
             db.commit()
         except Exception as e:
             log.warning(f"Failed to update event {seq}: {e}")
@@ -3465,6 +3491,11 @@ def reset_event_terminal(seq: int):
                     "UPDATE events SET status='running', exit_code=NULL, completed_at='', "
                     "structured_output=NULL, result='' WHERE seq=?",
                     (seq,))
+                try:
+                    from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                    mark_pr_subscription_dirty_by_seq(c, seq)
+                except Exception:
+                    pass
                 db.commit()
             except Exception as e:
                 log.warning(f"reset_event_terminal failed seq={seq}: {e}")
@@ -3487,6 +3518,11 @@ def update_event_issue_id(seq: int, issue_id: str):
         try:
             c = db.cursor()
             c.execute("UPDATE events SET issue_id=? WHERE seq=?", (issue_id, seq))
+            try:
+                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                mark_pr_subscription_dirty_by_seq(c, seq)
+            except Exception:
+                pass
             db.commit()
         except Exception as e:
             log.warning(f"Failed to update event issue_id {seq}: {e}")
@@ -3814,6 +3850,11 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         if _owner_ok:
                             _sync_dispatch_receipt_cursor(
                                 c, seq, status, result=result, failure_info=failure_info)
+                            try:
+                                from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                                mark_pr_subscription_dirty_by_seq(c, seq)
+                            except Exception:
+                                pass
                         db.commit()
                         if not _owner_ok:
                             log.warning(f"Event {seq}: ownership changed concurrently, "
@@ -3844,6 +3885,11 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                         c.execute(
                                             "UPDATE events SET payload=? WHERE seq=?",
                                             (json.dumps(_pv, ensure_ascii=False), seq))
+                                        try:
+                                            from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty_by_seq
+                                            mark_pr_subscription_dirty_by_seq(c, seq)
+                                        except Exception:
+                                            pass
                                         db.commit()
                                         log.info(
                                             f"Event {seq}: reviewed_head_sha={_reviewed[:12]} "
