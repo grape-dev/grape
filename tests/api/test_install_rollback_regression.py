@@ -51,11 +51,12 @@ def _extract_restore_upgrade_backup():
 def _extract_function(name):
     """提取脚本里的顶层函数（回滚依赖的停旧/判活实现）。"""
     script = _script()
-    marker = f"{name}() {{"
+    marker = f"\n{name}() {{"
     start = script.find(marker)
     assert start != -1, f"install-worker.sh 应包含 {name}()"
+    start += 1
     depth = 0
-    for i in range(start + len(marker) - 1, len(script)):
+    for i in range(start + len(name) + 3, len(script)):
         ch = script[i]
         if ch == "{":
             depth += 1
@@ -185,3 +186,107 @@ restore_upgrade_backup systemd
         assert r.returncode == 0, f"harness 失败: {r.stderr}"
         calls = open(call_log).read()
         assert "restart runtime-agent" in calls, f"systemd 路径应 restart: {calls}"
+
+
+def _extract_wait_constants():
+    lines = [ln for ln in _script().splitlines() if ln.startswith("REG_WAIT_")]
+    assert len(lines) == 6, "install-worker.sh 应集中定义 6 个 REG_WAIT_* 常量"
+    return "\n".join(lines)
+
+
+def _run(cmd, harness):
+    return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=60)
+
+
+def test_reg_wait_window_adaptive_and_bounded():
+    """注册等待窗口随引擎数自适应：7 引擎覆盖实测 107-126s，且设上下限与保守默认。"""
+    harness = f"""
+set -u
+{_extract_wait_constants()}
+{_extract_function("compute_reg_wait_seconds")}
+local_engine_count() {{ echo 7; }}
+{_extract_function("reg_wait_seconds")}
+printf '%s,%s,%s,%s,%s,%s\\n' "$(compute_reg_wait_seconds 0)" "$(compute_reg_wait_seconds 1)" "$(compute_reg_wait_seconds 2)" "$(compute_reg_wait_seconds 7)" "$(compute_reg_wait_seconds 20)" "$(compute_reg_wait_seconds '')"
+CRED_TYPE=sandbox; printf '%s\\n' "$(reg_wait_seconds)"
+CRED_TYPE=normal; printf '%s\\n' "$(reg_wait_seconds)"
+"""
+    r = _run("", harness)
+    assert r.returncode == 0, r.stderr
+    rows = r.stdout.strip().splitlines()
+    assert rows[0] == "90,90,90,165,300,165", rows
+    assert rows[1] == "240", rows
+    assert rows[2] == "165", rows
+
+
+def test_both_branches_use_adaptive_wait_window():
+    """systemd 内联循环与 nohup wait_runtime_registered 分支必须同用自适应窗口。"""
+    script = _script()
+    assert script.count('_reg_wait_seconds="$(reg_wait_seconds)"') == 2
+    assert "_reg_timeout_loops=30" not in script
+    assert 'restore_upgrade_backup systemd registration_timeout' in script
+    assert 'restore_upgrade_backup nohup registration_timeout' in script
+
+
+def test_wait_runtime_registered_early_exit_and_early_failure():
+    """注册成功提前退出、进程消失/明确启动失败提前失败、历史行不参与判定。"""
+    func = _extract_function("wait_runtime_registered")
+    with tempfile.TemporaryDirectory(prefix="grape-wait-") as tmp:
+        log_ok = os.path.join(tmp, "ok.log")
+        log_fail = os.path.join(tmp, "fail.log")
+        log_tb = os.path.join(tmp, "tb.log")
+        log_hist = os.path.join(tmp, "hist.log")
+        open(log_ok, "w").write("RuntimeAgent registered\n")
+        open(log_fail, "w").write("starting\n")
+        open(log_tb, "w").write("Traceback (most recent call last)\n")
+        open(log_hist, "w").write("RuntimeAgent registered\nbooting\n")
+        harness = f"""
+{func}
+log() {{ :; }}
+sleep() {{ echo X >> {tmp!r}/sleeps; }}
+wait_runtime_registered {log_ok!r} 1 "RuntimeAgent registered" 100 $$; echo "ok=$?"
+wait_runtime_registered {log_fail!r} 1 "RuntimeAgent registered" 100 999999; echo "gone=$?"
+wait_runtime_registered {log_tb!r} 1 "RuntimeAgent registered" 100 $$; echo "tb=$?"
+: > {tmp!r}/sleeps
+wait_runtime_registered {log_hist!r} 2 "RuntimeAgent registered" 2 $$; echo "hist=$?"
+wc -l < {tmp!r}/sleeps
+"""
+        r = _run("", harness)
+        assert r.returncode == 0, r.stderr
+        rows = r.stdout.strip().splitlines()
+        assert "ok=0" in rows, rows
+        assert "gone=2" in rows, rows
+        assert "tb=3" in rows, rows
+        assert "hist=1" in rows, rows
+        assert rows[-1].strip() == "2", rows
+
+
+def test_restore_upgrade_backup_logs_distinguish_reason():
+    """回滚抬头日志区分注册等待超时与进程启动失败，不再统一误报 failed to start。"""
+    func = _extract_restore_upgrade_backup()
+    with tempfile.TemporaryDirectory(prefix="grape-reason-") as tmp:
+        install_dir = os.path.join(tmp, "grape")
+        os.makedirs(os.path.join(install_dir, ".upgrade-backup", "src"), exist_ok=True)
+        os.makedirs(os.path.join(install_dir, "src"), exist_ok=True)
+        call_log = os.path.join(tmp, "calls.log")
+        harness = f"""
+set -u
+INSTALL_DIR={install_dir!r}
+VENV={install_dir!r}/.venv
+_upgrade_backup_dir={install_dir!r}/.upgrade-backup
+{func}
+LOG_FILE={call_log!r}
+log() {{ echo "$*" >> "$LOG_FILE"; }}
+systemctl() {{ echo "SYSTEMCTL $*" >> "$LOG_FILE"; return 0; }}
+pgrep()  {{ echo 4242; return 0; }}
+sleep()  {{ :; }}
+{_rollback_dependencies()}
+restore_upgrade_backup systemd registration_timeout
+restore_upgrade_backup systemd process_failed
+restore_upgrade_backup systemd start_failed
+"""
+        r = _run("", harness)
+        assert r.returncode == 0, r.stderr
+        text = open(call_log).read()
+        assert "registration timed out" in text, text
+        assert "process exited before registration" in text, text
+        assert "failed to start" in text, text
