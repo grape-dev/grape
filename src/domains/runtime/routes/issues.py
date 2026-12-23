@@ -23,7 +23,7 @@ import socket
 
 import copy as _copy_cache
 import functools as _ft_cache
-import inspect as _inspect_cache
+
 import threading as _th_cache
 import time as _time_cache
 
@@ -5975,6 +5975,19 @@ def _cached_list_is_current(payload) -> bool:
         return False
 
 
+def _list_cache_predicate(predicate):
+    """Attach an explicit cache-applicability predicate to a list endpoint.
+
+    Keeps ``_cached_repo_list`` generic: the route itself decides when its
+    result may be served from the short list cache (e.g. basic projection
+    needs authoritative issue status and must bypass stale cached rows).
+    """
+    def deco(fn):
+        fn._list_cache_predicate = predicate
+        return fn
+    return deco
+
+
 def _cached_repo_list(ttl: float = 5.0):
     """需求中心列表的短 TTL 结果缓存。
 
@@ -5994,10 +6007,7 @@ def _cached_repo_list(ttl: float = 5.0):
     def deco(fn):
         _cache: dict = {}
         _lock = _th_cache.Lock()
-        try:
-            _fields_pos = list(_inspect_cache.signature(fn).parameters).index("fields")
-        except (TypeError, ValueError):
-            _fields_pos = -1
+        _predicate = getattr(fn, "_list_cache_predicate", None)
 
         def _fresh_hit(_key, _now):
             _hit = _cache.get(_key)
@@ -6007,10 +6017,7 @@ def _cached_repo_list(ttl: float = 5.0):
 
         @_ft_cache.wraps(fn)
         def wrapper(*args, **kwargs):
-            _fields_val = kwargs.get("fields")
-            if _fields_val is None and _fields_pos >= 0 and len(args) > _fields_pos:
-                _fields_val = args[_fields_pos]
-            if _fields_val == "basic":
+            if _predicate is not None and not _predicate(*args, **kwargs):
                 return fn(*args, **kwargs)
             _u = kwargs.get("user") or {}
             _uid = (_u.get("id") if isinstance(_u, dict) else None) or ""
@@ -6056,6 +6063,7 @@ def _cached_repo_list(ttl: float = 5.0):
 
 @router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set. Issue #6550: synthetic subscription cards (`is_synthetic=true`, empty/zero issue_number) are excluded by default; pass `include_synthetic=1` to return them with `is_synthetic`/`synthetic_kind` marked; PR subscription pseudo-cards (`is_pr_event`) are unaffected.")
 @_cached_repo_list(5.0)
+@_list_cache_predicate(lambda *a, **k: k.get("fields", "full") != "basic")
 def list_repo_issues(owner: str, repo: str,
                      status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)$"),
                      sort_order: str = Query("desc", pattern="^(desc|asc)$", description="按创建时间排序方向"),
