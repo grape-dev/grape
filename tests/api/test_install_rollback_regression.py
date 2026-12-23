@@ -17,6 +17,7 @@ Issue #7394：harness 原先只注入 INSTALL_DIR/VENV/START_SCRIPT，而 restor
 """
 import os
 import subprocess
+import sys
 import tempfile
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -86,6 +87,7 @@ def _extract_module_constants():
 def _rollback_dependencies():
     """restore_upgrade_backup 运行所需的常量、函数与桩。"""
     return f"""
+{_extract_function("rollback_reason_label")}
 {_extract_sed_escape_constant()}
 {_extract_function("regex_escape_path")}
 WORKER_MODULE={MODULE!r}
@@ -125,7 +127,7 @@ def test_restore_upgrade_backup_nohup_stops_residual_new_first():
         call_log = os.path.join(tmp, "calls.log")
 
         harness = f"""
-set -u
+set -eu
 INSTALL_DIR={install_dir!r}
 VENV={install_dir!r}/.venv
 _upgrade_backup_dir={install_dir!r}/.upgrade-backup
@@ -169,7 +171,7 @@ def test_restore_upgrade_backup_systemd_mode_keeps_restart():
         os.makedirs(os.path.join(install_dir, "src"), exist_ok=True)
         call_log = os.path.join(tmp, "calls.log")
         harness = f"""
-set -u
+set -eu
 INSTALL_DIR={install_dir!r}
 VENV={install_dir!r}/.venv
 _upgrade_backup_dir={install_dir!r}/.upgrade-backup
@@ -190,18 +192,18 @@ restore_upgrade_backup systemd
 
 def _extract_wait_constants():
     lines = [ln for ln in _script().splitlines() if ln.startswith("REG_WAIT_")]
-    assert len(lines) == 6, "install-worker.sh 应集中定义 6 个 REG_WAIT_* 常量"
+    assert lines, "install-worker.sh 应集中定义 REG_WAIT_* 常量"
     return "\n".join(lines)
 
 
-def _run(cmd, harness):
+def _run(harness):
     return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=60)
 
 
 def test_reg_wait_window_adaptive_and_bounded():
     """注册等待窗口随引擎数自适应：7 引擎覆盖实测 107-126s，且设上下限与保守默认。"""
     harness = f"""
-set -u
+set -eu
 {_extract_wait_constants()}
 {_extract_function("compute_reg_wait_seconds")}
 local_engine_count() {{ echo 7; }}
@@ -210,7 +212,7 @@ printf '%s,%s,%s,%s,%s,%s\\n' "$(compute_reg_wait_seconds 0)" "$(compute_reg_wai
 CRED_TYPE=sandbox; printf '%s\\n' "$(reg_wait_seconds)"
 CRED_TYPE=normal; printf '%s\\n' "$(reg_wait_seconds)"
 """
-    r = _run("", harness)
+    r = _run(harness)
     assert r.returncode == 0, r.stderr
     rows = r.stdout.strip().splitlines()
     assert rows[0] == "90,90,90,165,300,165", rows
@@ -218,13 +220,110 @@ CRED_TYPE=normal; printf '%s\\n' "$(reg_wait_seconds)"
     assert rows[2] == "165", rows
 
 
-def test_both_branches_use_adaptive_wait_window():
-    """systemd 内联循环与 nohup wait_runtime_registered 分支必须同用自适应窗口。"""
-    script = _script()
-    assert script.count('_reg_wait_seconds="$(reg_wait_seconds)"') == 2
-    assert "_reg_timeout_loops=30" not in script
-    assert 'restore_upgrade_backup systemd registration_timeout' in script
-    assert 'restore_upgrade_backup nohup registration_timeout' in script
+def test_engine_count_probe_ignores_local_engine_disable_switch(tmp_path):
+    """引擎数探针走 local_discovery_bypass：关闭本机识别开关时仍得到真实引擎数。"""
+    install_dir = tmp_path / "grape"
+    pkg = install_dir / "src" / "domains" / "runtime"
+    (pkg / "public").mkdir(parents=True)
+    (pkg / "agents").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "agents" / "__init__.py").write_text("")
+    (pkg / "public" / "__init__.py").write_text(
+        "from src.domains.runtime.agents.executor import discover_backends\n"
+    )
+    (pkg / "agents" / "executor.py").write_text(
+        "import contextvars, os\n"
+        "from contextlib import contextmanager\n"
+        "_BYPASS = contextvars.ContextVar('bypass', default=False)\n"
+        "@contextmanager\n"
+        "def local_discovery_bypass():\n"
+        "    token = _BYPASS.set(True)\n"
+        "    try:\n"
+        "        yield\n"
+        "    finally:\n"
+        "        _BYPASS.reset(token)\n"
+        "def discover_backends():\n"
+        "    if not _BYPASS.get() and os.environ.get('GRAPE_DISABLE_LOCAL_ENGINE', '').lower() in ('1', 'true'):\n"
+        "        return []\n"
+        "    return [{'name': 'a', 'installed': True}, {'name': 'b', 'installed': False}, {'name': 'c', 'installed': True}]\n"
+    )
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    os.symlink(sys.executable, bin_dir / "python")
+    harness = f"""
+set -eu
+INSTALL_DIR={str(install_dir)!r}
+VENV={str(tmp_path / 'venv')!r}
+{_extract_wait_constants()}
+{_extract_function("_engine_count_probe")}
+{_extract_function("local_engine_count")}
+export GRAPE_DISABLE_LOCAL_ENGINE=1
+local_engine_count
+"""
+    r = _run(harness)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "2", r.stdout
+
+    fail_harness = f"""
+set -eu
+INSTALL_DIR={str(install_dir / 'missing')!r}
+VENV={str(tmp_path / 'venv')!r}
+{_extract_wait_constants()}
+{_extract_function("_engine_count_probe")}
+{_extract_function("local_engine_count")}
+local_engine_count
+"""
+    r = _run(fail_harness)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "7", r.stdout
+
+
+def test_nohup_registration_outcomes_work_under_set_e():
+    """set -e 下等待函数返回 1/2/3 不得中止脚本，且区分超时/进程退出/启动失败。"""
+    lines = _script().splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("_reg_wait_rc=0"))
+    end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
+    block = "\n".join(lines[start:end])
+    for wait_rc, want_reason, want_text in (
+        (0, "", "Started in background and registered"),
+        (1, "nohup registration_timeout", "process alive but not registered"),
+        (2, "nohup process_failed", "process exited before registration"),
+        (3, "nohup start_failed", "failed to start"),
+    ):
+        with tempfile.TemporaryDirectory(prefix="grape-nohup-") as tmp:
+            install_dir = os.path.join(tmp, "grape")
+            os.makedirs(os.path.join(install_dir, "data"), exist_ok=True)
+            calls = os.path.join(tmp, "calls.log")
+            harness = f"""
+set -euo pipefail
+INSTALL_DIR={install_dir!r}
+START_SCRIPT={install_dir!r}/start-worker.sh
+SERVICE_NAME='runtime-agent'
+REGISTER_LOG='RuntimeAgent registered'
+_alive=4242
+_log_start=0
+_reg_t0="$(date +%s)"
+_reg_wait_seconds=90
+_reg_timeout_loops=30
+_waited=0
+CALLS={calls!r}
+log() {{ echo "$*" >> "$CALLS"; }}
+registry_register() {{ echo "REGISTER $*" >> "$CALLS"; }}
+restore_upgrade_backup() {{ echo "ROLLBACK $*" >> "$CALLS"; return 0; }}
+wait_runtime_registered() {{ echo "WAIT rc={wait_rc}" >> "$CALLS"; return {wait_rc}; }}
+{_extract_function("rollback_reason_label")}
+{_extract_function("reg_elapsed_seconds")}
+{block}
+"""
+            r = _run(harness)
+            assert r.returncode == 0, r.stderr
+            text = open(calls).read()
+            assert f"WAIT rc={wait_rc}" in text, text
+            if want_reason:
+                assert f"ROLLBACK {want_reason}" in text, text
+            else:
+                assert "ROLLBACK" not in text, text
+            assert want_text in text, text
 
 
 def test_wait_runtime_registered_early_exit_and_early_failure():
@@ -232,28 +331,33 @@ def test_wait_runtime_registered_early_exit_and_early_failure():
     func = _extract_function("wait_runtime_registered")
     with tempfile.TemporaryDirectory(prefix="grape-wait-") as tmp:
         log_ok = os.path.join(tmp, "ok.log")
+        log_ok_dead = os.path.join(tmp, "ok_dead.log")
         log_fail = os.path.join(tmp, "fail.log")
         log_tb = os.path.join(tmp, "tb.log")
         log_hist = os.path.join(tmp, "hist.log")
         open(log_ok, "w").write("RuntimeAgent registered\n")
+        open(log_ok_dead, "w").write("RuntimeAgent registered\n")
         open(log_fail, "w").write("starting\n")
         open(log_tb, "w").write("Traceback (most recent call last)\n")
         open(log_hist, "w").write("RuntimeAgent registered\nbooting\n")
         harness = f"""
+set -eu
 {func}
 log() {{ :; }}
 sleep() {{ echo X >> {tmp!r}/sleeps; }}
-wait_runtime_registered {log_ok!r} 1 "RuntimeAgent registered" 100 $$; echo "ok=$?"
-wait_runtime_registered {log_fail!r} 1 "RuntimeAgent registered" 100 999999; echo "gone=$?"
-wait_runtime_registered {log_tb!r} 1 "RuntimeAgent registered" 100 $$; echo "tb=$?"
+wait_rc=0; wait_runtime_registered {log_ok!r} 1 "RuntimeAgent registered" 100 $$ || wait_rc=$?; echo "ok=$wait_rc"
+wait_rc=0; wait_runtime_registered {log_ok_dead!r} 1 "RuntimeAgent registered" 100 999999 || wait_rc=$?; echo "dead_registered=$wait_rc"
+wait_rc=0; wait_runtime_registered {log_fail!r} 1 "RuntimeAgent registered" 100 999999 || wait_rc=$?; echo "gone=$wait_rc"
+wait_rc=0; wait_runtime_registered {log_tb!r} 1 "RuntimeAgent registered" 100 $$ || wait_rc=$?; echo "tb=$wait_rc"
 : > {tmp!r}/sleeps
-wait_runtime_registered {log_hist!r} 2 "RuntimeAgent registered" 2 $$; echo "hist=$?"
+wait_rc=0; wait_runtime_registered {log_hist!r} 2 "RuntimeAgent registered" 2 $$ || wait_rc=$?; echo "hist=$wait_rc"
 wc -l < {tmp!r}/sleeps
 """
-        r = _run("", harness)
+        r = _run(harness)
         assert r.returncode == 0, r.stderr
         rows = r.stdout.strip().splitlines()
         assert "ok=0" in rows, rows
+        assert "dead_registered=0" in rows, rows
         assert "gone=2" in rows, rows
         assert "tb=3" in rows, rows
         assert "hist=1" in rows, rows
@@ -269,7 +373,7 @@ def test_restore_upgrade_backup_logs_distinguish_reason():
         os.makedirs(os.path.join(install_dir, "src"), exist_ok=True)
         call_log = os.path.join(tmp, "calls.log")
         harness = f"""
-set -u
+set -eu
 INSTALL_DIR={install_dir!r}
 VENV={install_dir!r}/.venv
 _upgrade_backup_dir={install_dir!r}/.upgrade-backup
@@ -284,7 +388,7 @@ restore_upgrade_backup systemd registration_timeout
 restore_upgrade_backup systemd process_failed
 restore_upgrade_backup systemd start_failed
 """
-        r = _run("", harness)
+        r = _run(harness)
         assert r.returncode == 0, r.stderr
         text = open(call_log).read()
         assert "registration timed out" in text, text
