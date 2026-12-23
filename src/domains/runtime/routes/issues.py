@@ -32,7 +32,8 @@ from pydantic import BaseModel, Field
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
                                 bound_repo_key, has_capability, has_scope,
-                                is_worker_session, session_can_write_repo)
+                                is_repo_session, is_worker_session,
+                                session_can_write_repo)
 
 from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
                           guard_repo_read, check_repo_write_access,
@@ -457,30 +458,39 @@ def _normalize_issue_number(number) -> str:
     return str(int(num)) if num.isdigit() else num
 
 def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
-    """tk_ 会话 token 限定其绑定仓库：请求 repo_keys 含该 repo 才放行（防 agent 跨仓库读事件）。
+    """repo 作用域会话（tk_/tko_）限定其绑定仓库：请求 repo_keys 含该仓才放行。
 
     读侧口径必须与 git-repo 写侧一致：任务场景配置了关联仓库时，agent 在关联仓建的
-    单要能回来读，所以这里复用 session_repo_scope 的允许集（会话仓 ∪ 场景关联仓），
+    单要能回来读，所以 worker 会话复用 session_repo_scope 的允许集（会话仓 ∪ 场景关联仓），
     同受 GRAPE_SESSION_REPO_SCOPE 开关控制：off/shadow 下允许集为空、行为完全不变，
-    仅 enforce 放宽。关联仓解析失败 → 空集 → 仍只认会话仓（fail-closed）。
+    仅 enforce 放宽。接管 tko_ 不依赖 allowed_repo_keys（该机制排除 TAKEOVER），
+    只认其绑定仓；空绑定 fail-closed。关联仓解析失败 → 空集 → 仍只认会话仓（fail-closed）。
     """
+    if not is_repo_session(user):
+        return
+    _tok_repo = bound_repo_key(user)
+    if not _tok_repo:
+        # 历史 tk_ 空绑定兼容（由 session_repo_scope 负责）；tko_ 空绑定 fail-closed。
+        if is_worker_session(user):
+            return
+        raise HTTPException(
+            status_code=403,
+            detail={"code": 403, "message": "会话 token 未绑定仓库，无权访问该仓库事件"})
+    # Issue #3397：大小写不敏感比对（token 签发仓库写法与请求路径可能不同）
+    from src.kernel.repo_key import same_repo_key
+    if any(same_repo_key(_tok_repo, k) for k in repo_keys if k):
+        return
     if is_worker_session(user):
-        _tok_repo = user.get("repo_key") or ""
-        if _tok_repo:
-            # Issue #3397：大小写不敏感比对（token 签发仓库写法与请求路径可能不同）
-            from src.kernel.repo_key import same_repo_key
-            if any(same_repo_key(_tok_repo, k) for k in repo_keys):
-                return
-            try:
-                from src.api.session_repo_scope import allowed_repo_keys
-                _allowed = allowed_repo_keys(user)
-            except Exception:
-                _allowed = []
-            if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
-                return
-            raise HTTPException(
-                status_code=403,
-                detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
+        try:
+            from src.api.session_repo_scope import allowed_repo_keys
+            _allowed = allowed_repo_keys(user)
+        except Exception:
+            _allowed = []
+        if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
+            return
+    raise HTTPException(
+        status_code=403,
+        detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
 
 def _pr_card_review_map(rows: list) -> dict:
     """Issue #5246：PR 订阅伪卡片 → 审核点态（载体行 `issue_number=pr_*`）。
@@ -5991,20 +6001,13 @@ def list_repo_issues(owner: str, repo: str,
       审计旁路返回并标记 is_synthetic/synthetic_kind。PR 订阅伪卡片（is_pr_event）不受影响。
     """
     from src.domains.runtime.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
-    # 会话 token（tk_）只能读其绑定仓库；统一读守卫对 session_token 放行，故业务层保留显式作用域校验。
-    if str(user.get("auth_type") or "") == "session_token":
-        _session_repo = str(user.get("repo_key") or "")
-        _session_bare = _session_repo.split(":", 1)[1] if ":" in _session_repo else _session_repo
-        if not _session_bare or _session_bare.lower() != f"{owner}/{repo}".lower():
-            raise HTTPException(status_code=403, detail={
-                "code": 403, "error_code": "SESSION_REPO_SCOPE",
-                "message": "session token 只能访问其绑定仓库",
-                "session_repo": _session_repo, "target_repo": f"{owner}/{repo}",
-            })
+    # 会话 token（tk_/tko_）只能读其绑定仓库；统一读守卫对 repo 作用域会话放行，
+    # 故业务层保留显式作用域校验（tko_ 只认绑定仓，不依赖 allowed_repo_keys）。
+    repo_keys = _repo_keys_of(owner, repo)
+    _enforce_session_repo_scope(user, repo_keys)
     # 统一读守卫：关系 ∪ 组织成员 ∪ authz 绑定（含 shadow 观察），
     # 不再用检查接口旧判定与 guard_repo 双轨。
     guard_repo_read(user, "repo.issue.read", f"{owner}/{repo}")
-    repo_keys = _repo_keys_of(owner, repo)
     # Issue #926 性能补丁（2026-11-04 压测）：repo 可能同时映射 gitcode/github 两个 key
     # （镜像仓），而 `repo_key IN (a,b)` 会让排序退化成"两个分支各自有序再归并"——
     # 表达式索引只能逐个分支用上，最终仍建临时 B-TREE（20 万行深页 131ms，单 key 为 1ms）。
@@ -6943,6 +6946,7 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                        seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
+    _enforce_session_repo_scope(user, repo_keys)
     guard_repo_read(user, "repo.pipeline.read", repo_keys[0])
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)
