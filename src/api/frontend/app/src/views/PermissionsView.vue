@@ -443,6 +443,30 @@ async function call(method, url, body) {
     throw e
   }
 }
+async function initPersonalKeys(prefetched) {
+  const [c, tk] = prefetched || await Promise.all([
+    call('GET', '/authz/capabilities'),
+    call('GET', '/authz/api-tokens'),
+  ])
+  caps.value = c.items || []
+  tokens.value = tk.items || []
+  await loadKeyScopes(tokens.value)
+  let pickedKey = ''
+  if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
+    pickedKey = String(preselectKey.value)
+    keyId.value = pickedKey
+    setTab('personal')
+  }
+  if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
+  if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
+  if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
+  if (pickedKey && canRead.value) await loadKeySelection()
+  preselectKey.value = ''
+  try {
+    localStorage.removeItem('permission_preselect_key')
+    localStorage.removeItem('permission_preselect_member')
+  } catch (e) { /* ignore */ }
+}
 async function loadOrg() {
   error.value = ''
   if (!orgId.value) return
@@ -454,34 +478,19 @@ async function loadOrg() {
     call('GET', '/authz/api-tokens'),
   ])
   members.value = m.items || []
-  caps.value = c.items || []
-  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   const rpItems = rp.items || []
   repos.value = rpItems.map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   repoScopeMap.value = Object.fromEntries(
     rpItems.filter((x) => (x.name || x.repo_name) && x.scope)
       .map((x) => [x.name || x.repo_name, x.scope]),
   )
-  tokens.value = tk.items || []
-  await loadKeyScopes(tokens.value)
-  if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
-    keyId.value = String(preselectKey.value)
-    setTab('personal')
-  }
+  await initPersonalKeys([c, tk])
+  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   if (preselectMember.value && members.value.some((m) => String(m.user_id) === String(preselectMember.value))) {
     grantMember.value = String(preselectMember.value)
     setTab('org')
   }
-  if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
-  if (keyId.value && preselectKey.value) await loadKeySelection()
-  preselectKey.value = ''
   preselectMember.value = ''
-  try {
-    localStorage.removeItem('permission_preselect_key')
-    localStorage.removeItem('permission_preselect_member')
-  } catch (e) { /* ignore */ }
-  if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
-  if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
   if (canRole.value) roles.value = (await call('GET', '/authz/roles' + q)).items || []
   if (canRole.value || canMember.value) {
     bindings.value = (await call('GET', '/authz/bindings?scope_prefix=' + encodeURIComponent('org:' + orgId.value))).items || []
@@ -517,21 +526,7 @@ async function refreshAccess() {
     members.value = []
     roles.value = []
     bindings.value = []
-    const [c, tk] = await Promise.all([
-      call('GET', '/authz/capabilities'),
-      call('GET', '/authz/api-tokens'),
-    ])
-    caps.value = c.items || []
-    tokens.value = tk.items || []
-    await loadKeyScopes(tokens.value)
-    if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
-      keyId.value = String(preselectKey.value)
-      setTab('personal')
-    }
-    preselectKey.value = ''
-    if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
-    if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
-    if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
+    await initPersonalKeys()
     return
   }
   await loadOrg()
