@@ -235,6 +235,11 @@ let nextTick;
     assert.ok(fullOrgText.includes(ZH.roles_permissions), '角色区块应渲染');
     assert.ok(fullOrgText.includes(ZH.member_management), '成员区块应渲染');
     assert.ok(!fullOrgText.includes(ZH.org_no_access_hint), '不应显示无权限提示');
+    const orgCapSelect = elements(fullOrg.container).find((el) =>
+      el.tag === 'select' && el.options.some((o) => String(o.props.value) === 'org.member.read'));
+    assert.ok(orgCapSelect, '组织页应渲染权限点校验下拉框');
+    assert.strictEqual(orgCapSelect.selectedIndex, 0,
+      'orgVerifyCap 应在 caps 加载后默认选中第一个权限点');
   });
   fullOrg.app.unmount();
 

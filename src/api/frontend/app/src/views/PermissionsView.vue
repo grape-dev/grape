@@ -478,7 +478,6 @@ async function loadOrg() {
     call('GET', '/authz/api-tokens'),
   ])
   members.value = m.items || []
-  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   const rpItems = rp.items || []
   repos.value = rpItems.map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   repoScopeMap.value = Object.fromEntries(
@@ -486,6 +485,7 @@ async function loadOrg() {
       .map((x) => [x.name || x.repo_name, x.scope]),
   )
   await initPersonalKeys([c, tk])
+  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   if (preselectMember.value && members.value.some((m) => String(m.user_id) === String(preselectMember.value))) {
     grantMember.value = String(preselectMember.value)
     setTab('org')
