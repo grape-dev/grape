@@ -1,10 +1,13 @@
-"""Issue #2933：只读日志目录 / 只读 TMPDIR 下 pre-push 守卫不得阻断 push。
+"""Issue #2933：只读日志目录下 pre-push 守卫导入期降级与安装失败可观测。
 
 背景：容器/沙箱把 worktree gitdir 与 data/logs 挂成只读时，``src/kernel/config.py``
 导入期构造 ``TimedRotatingFileHandler`` 抛 OSError → 钩子非零退出 → git 在鉴权前
-报 ``failed to push some refs``；钩子 shell 层 ``TMPDIR`` 不可写时同样直接 exit 1。
-本用例集覆盖：导入期日志降级、shell 层 fail-open、只读 hooks 目录可观测、
+报 ``failed to push some refs``。本用例集覆盖：导入期日志降级、只读 hooks 目录可观测、
 旧模板升级，以及三类真实违规的 fail-closed 语义不变。
+
+Issue #7740 起，钩子 shell 层的临时目录改为多档回退（平台注入 → TMPDIR/TEMP/TMP →
+工作树），全部候选不可写时明确阻断，因此原「TMPDIR 不可写仍 fail-open」用例改为
+验证全候选不可用时不再静默放行。
 """
 import os
 import subprocess
@@ -78,7 +81,7 @@ def test_log_file_not_degraded_in_normal_env():
     assert hasattr(config, "LOG_FILE_DEGRADED_REASON")
 
 
-# ===================== 钩子 shell 层 stdin 暂存 fail-open =====================
+# ===================== 钩子 shell 层 stdin 暂存与目录回退 =====================
 
 def _git(*args, cwd=None):
     env = os.environ.copy()
@@ -94,8 +97,8 @@ def _init_repo(path):
     return path
 
 
-def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
-    """TMPDIR 不可写（用普通文件冒充目录）：钩子 shell 层不得 exit 1。"""
+def test_hook_shell_blocks_when_all_tmpdirs_unavailable(tmp_path):
+    """Issue #7740：所有临时目录候选不可用（普通文件冒充目录）时明确阻断。"""
     repo = _init_repo(tmp_path / "repo")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     hook = os.path.join(bg._hooks_dir(str(repo)), "pre-push")
@@ -103,17 +106,20 @@ def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
     not_a_dir = tmp_path / "not-a-dir"
     not_a_dir.write_text("file", encoding="utf-8")
     env = os.environ.copy()
-    env["TMPDIR"] = str(not_a_dir)
+    for key in ("TASK_TMPDIR", "SESSION_DIR", "TMPDIR", "TEMP", "TMP"):
+        env[key] = str(not_a_dir)
 
     payload = "refs/heads/feat/x abc123 refs/heads/feat/x 000\n"
+    outside = tmp_path / "not-a-git-tree"
+    outside.mkdir()
     r = subprocess.run(["sh", hook, "origin", "url"], input=payload, text=True,
-                       capture_output=True, env=env)
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+                       capture_output=True, env=env, cwd=str(outside))
+    assert r.returncode == 1, r.stderr
+    assert "guard=blocked" in r.stderr
+    assert "reason=pre_push_tmpdir_unwritable" in r.stderr
+    assert "attempted_dirs=" in r.stderr
     assert "--no-verify" in r.stderr
-    warning_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] WARNING" in ln]
-    assert len(warning_lines) == 1, r.stderr
-    assert "无法暂存" in warning_lines[0] and "--no-verify" in warning_lines[0]
+    assert "fail-open" not in r.stderr
 
 
 def test_hook_template_fail_open_warning_mentions_no_verify():
@@ -137,9 +143,9 @@ def test_hook_template_version_bumped():
     # Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，
     # 版本递增到 2028-11。
     # Issue #7112：本地钩子执行前探测 pnpm/PostgreSQL/数据库凭据、失败后按探测事实
-    # 归因（skipped_env_missing 降级 / 严格模式硬失败），模板新增 shell 层门禁分支，
-    # 版本递增到 2028-12；QA F1/F2 改为失败侧证据优先并先落库后打印，递增到 2028-13。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-13"
+    # 归因（skipped_env_missing 降级 / 严格模式硬失败），模板递增到 2028-12/2028-13。
+    # Issue #7740：临时目录多档回退 + 全不可写阻断，模板递增到 2028-14/2028-15。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-15"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 
@@ -243,14 +249,14 @@ def test_install_upgrades_stale_2028_03_template(tmp_path):
     hooks.mkdir(parents=True, exist_ok=True)
     stale = hooks / "pre-push"
     stale.write_text("#!/bin/sh\n" + bg.HOOK_MARKER
-                     + "\n# hook-template-version: 2028-03\nexit 1\n",
+                     + "\n# hook-template-version: 2028-03\necho stale-2028-03\n",
                      encoding="utf-8")
 
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     content = stale.read_text(encoding="utf-8")
     assert bg.HOOK_VERSION_LINE in content
     assert "2028-03" not in content
-    assert "exit 1" not in content
+    assert "echo stale-2028-03" not in content
 
 
 # ===================== fail-closed 语义保持不变 =====================
