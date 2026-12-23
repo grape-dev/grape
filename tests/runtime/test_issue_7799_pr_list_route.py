@@ -382,6 +382,27 @@ def test_light_window_single_flight_dedupes_concurrent_requests(route_env, monke
     assert all(r[0] == first[0] and r[1] == first[1] for r in results)
 
 
+def test_mixed_case_repo_key_summary_matches_legacy(route_env):
+    mp = route_env["monkeypatch"]
+    mixed = "gitcode:Org/Mixed"
+    keys = ["org/mixed", "gitcode:org/mixed", mixed]
+    mp.setattr(ri, "_repo_keys_of", lambda owner, repo: keys)
+    route_env["insert_event"](501, repo_key=mixed)
+    out = route_env["call_route"](page=1, per_page=10)
+    nums = [it["issue_number"] for it in out["issues"]]
+    assert 501 in nums
+    legacy = route_env["call_route"](legacy=True, page=1, per_page=10)
+    assert [it["issue_number"] for it in legacy["issues"]] == nums
+    assert legacy["total"] == out["total"]
+
+
+def test_pr_list_cache_token_reads_owner_and_repo_from_kwargs(route_env):
+    pos = ri._pr_list_cache_token(("org", "i7799"), {})
+    kw = ri._pr_list_cache_token((), {"owner": "org", "repo": "i7799"})
+    assert kw == pos
+    assert kw[1] is not None
+
+
 def test_c_tier_alerts_cover_route_p95_and_summary_rows():
     from pathlib import Path
     import yaml

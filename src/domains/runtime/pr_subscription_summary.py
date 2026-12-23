@@ -204,19 +204,29 @@ def scope_alias_keys(scope: str) -> list[str]:
     return keys
 
 
-def _scopes_of(repo_keys) -> list[str]:
-    out: list[str] = []
+def _aliases_by_scope(repo_keys) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
     for rk in repo_keys or []:
-        scope = repo_scope(rk)
-        if scope and scope not in out:
-            out.append(scope)
+        raw = str(rk or "").strip()
+        scope = repo_scope(raw)
+        if not scope:
+            continue
+        bucket = out.setdefault(scope, [])
+        for cand in (*scope_alias_keys(scope), raw):
+            if cand and cand not in bucket:
+                bucket.append(cand)
     return out
 
 
-def _scope_predicate(scope: str, column: str = "repo_key") -> tuple[str, list]:
-    aliases = scope_alias_keys(scope)
-    ph = ",".join("?" * len(aliases))
-    return f"{column} IN ({ph})", aliases
+def _scopes_of(repo_keys) -> list[str]:
+    return list(_aliases_by_scope(repo_keys))
+
+
+def _scope_predicate(scope: str, column: str = "repo_key",
+                     aliases: list[str] | None = None) -> tuple[str, list]:
+    keys = aliases or scope_alias_keys(scope)
+    ph = ",".join("?" * len(keys))
+    return f"{column} IN ({ph})", list(keys)
 
 
 _MISSING_TABLE_MARKERS = (
@@ -401,7 +411,8 @@ def _pr_state_from_types(types: set) -> str:
     return ""
 
 
-def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
+def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int,
+                       aliases: list[str] | None = None) -> None:
     """Recompute one PR summary across all alias keys of its logical repo scope."""
     pr_number = int(pr_number)
     if pr_number <= 0:
@@ -409,8 +420,9 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
     scope = repo_scope(repo_key_or_scope)
     if not scope:
         return
+    alias_keys = aliases or _aliases_by_scope([repo_key_or_scope]).get(scope)
     from src.domains.runtime.event_store import _events_column_exists
-    scope_sql, scope_params = _scope_predicate(scope)
+    scope_sql, scope_params = _scope_predicate(scope, aliases=alias_keys)
     fi_select = ("failure_info" if _events_column_exists(c, "failure_info")
                  else "'' AS failure_info")
     c.execute(
@@ -512,12 +524,14 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
                 raise _ins_exc
 
 
-def backfill_repo_summaries(c, repo_key_or_scope: str) -> int:
+def backfill_repo_summaries(c, repo_key_or_scope: str,
+                            aliases: list[str] | None = None) -> int:
     """Build all PR summaries for one repo scope once; returns number of PRs built."""
     scope = repo_scope(repo_key_or_scope)
     if not scope:
         return 0
-    scope_sql, scope_params = _scope_predicate(scope)
+    alias_keys = aliases or _aliases_by_scope([repo_key_or_scope]).get(scope)
+    scope_sql, scope_params = _scope_predicate(scope, aliases=alias_keys)
     c.execute(
         f"SELECT DISTINCT issue_id FROM events WHERE {scope_sql} "
         f"AND issue_id LIKE ? ESCAPE '|'",
@@ -528,7 +542,7 @@ def backfill_repo_summaries(c, repo_key_or_scope: str) -> int:
         if n > 0:
             pr_nums.add(n)
     for n in sorted(pr_nums):
-        rebuild_pr_summary(c, scope, n)
+        rebuild_pr_summary(c, scope, n, aliases=alias_keys)
     c.execute(f"SELECT 1 FROM {STATE_TABLE} WHERE repo_key=?", (scope,))
     if c.fetchone() is not None:
         c.execute(
@@ -547,10 +561,12 @@ def flush_pr_subscription_summary(c, repo_keys: list[str], pr_number: int = 0) -
     scopes = _scopes_of(repo_keys)
     if not scopes:
         return []
+    aliases_by_scope = _aliases_by_scope(repo_keys)
     ensure_schema(c)
     changed: list[str] = []
     for scope in scopes:
-        scope_sql, scope_params = _scope_predicate(scope)
+        alias_keys = aliases_by_scope.get(scope)
+        scope_sql, scope_params = _scope_predicate(scope, aliases=alias_keys)
         c.execute(
             f"SELECT repo_key, issue_id FROM {DIRTY_TABLE} WHERE {scope_sql}",
             scope_params)
@@ -565,13 +581,13 @@ def flush_pr_subscription_summary(c, repo_keys: list[str], pr_number: int = 0) -
         initialized = bool(st and int(st[0] or 0))
         did_change = False
         if not initialized:
-            backfill_repo_summaries(c, scope)
+            backfill_repo_summaries(c, scope, aliases=alias_keys)
             did_change = True
             # Backfill reflects current events; stale dirty rows add nothing.
             c.execute(f"DELETE FROM {DIRTY_TABLE} WHERE {scope_sql}", scope_params)
             target_prs = set()
         for n in sorted(target_prs):
-            rebuild_pr_summary(c, scope, n)
+            rebuild_pr_summary(c, scope, n, aliases=alias_keys)
             did_change = True
         if did_change:
             if target_prs:
@@ -686,14 +702,18 @@ def migration_ensure(conn=None) -> None:
             "SELECT DISTINCT repo_key, issue_id FROM events "
             "WHERE issue_id LIKE ? ESCAPE '|'",
             ("#pr|_%",))
-        scopes = set()
+        scopes: dict[str, list[str]] = {}
         for raw_rk, iid in c.fetchall() or []:
             if parse_pr_number_from_issue_id(iid) > 0:
                 scope = repo_scope(raw_rk)
                 if scope:
-                    scopes.add(scope)
+                    bucket = scopes.setdefault(scope, [])
+                    raw = str(raw_rk or "").strip()
+                    for cand in (*_aliases_by_scope([scope]).get(scope, []), raw):
+                        if cand and cand not in bucket:
+                            bucket.append(cand)
         for scope in sorted(scopes):
-            backfill_repo_summaries(c, scope)
+            backfill_repo_summaries(c, scope, aliases=scopes[scope])
         conn.commit()
         log.info(
             f"202612230003: ensured PR subscription summary tables/triggers "
@@ -799,11 +819,13 @@ def cache_state(c, repo_keys: list[str]) -> dict:
     scopes = _scopes_of(repo_keys)
     if not scopes:
         return {"dirty": False, "generation": 0, "initialized": True}
+    aliases_by_scope = _aliases_by_scope(repo_keys)
     ph_state = ",".join("?" * len(scopes))
     clauses: list[str] = []
     dirty_params: list = []
     for scope in scopes:
-        clause, scope_params = _scope_predicate(scope)
+        clause, scope_params = _scope_predicate(
+            scope, aliases=aliases_by_scope.get(scope))
         clauses.append(clause)
         dirty_params.extend(scope_params)
     sql = (

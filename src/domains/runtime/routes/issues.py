@@ -835,14 +835,18 @@ _PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 5.0)
 _PR_SUMMARY_REVIEW_QUERY_MAX_PRS = 100
 # Disposition/ticket IN lookup binds 1 param per PR + repo keys; 200 PRs = 200 params.
 _PR_SUMMARY_DETAIL_QUERY_MAX_PRS = 200
+# Same freshness bound as _PR_SUB_CACHE_TTL/_cached_repo_list(5.0); keeps
+# single-flight wait inside the list cache window and below the 8s frontend watchdog.
 _PR_SUMMARY_SINGLE_FLIGHT_WAIT_SECONDS = _env_float(
-    "GRAPE_PR_SUMMARY_FLIGHT_TIMEOUT", 30.0)
+    "GRAPE_PR_SUMMARY_FLIGHT_TIMEOUT", _PR_SUB_CACHE_TTL)
 # 容量依据：与 `_cached_repo_list` 的 64 条切尾口径对齐（同量级的仓级读缓存上界），
 #   满额按插入序切尾而不是整表 clear——整表清空会把所有热键同时打回 890ms 慢路径。
 _PR_SUB_CACHE_MAX_KEYS = 64
 _PR_SUB_CACHE: dict = {}
 _PR_SUB_CACHE_LOCK = _th_cache.Lock()
 _PR_SUB_EPOCH = 0
+_PR_LIST_TOKEN_CACHE: dict = {}
+_PR_LIST_TOKEN_CACHE_MAX = 64
 
 
 def _pr_sub_cache_clear() -> None:
@@ -851,6 +855,7 @@ def _pr_sub_cache_clear() -> None:
     _PR_SUB_EPOCH += 1
     with _PR_SUB_CACHE_LOCK:
         _PR_SUB_CACHE.clear()
+        _PR_LIST_TOKEN_CACHE.clear()
 
 
 _pr_summary.register_cache_invalidator(_pr_sub_cache_clear)
@@ -858,17 +863,32 @@ _pr_summary.register_cache_invalidator(_pr_sub_cache_clear)
 
 def _pr_list_cache_token(args, kwargs) -> tuple:
     """Freshness token for ``_cached_repo_list`` covering PR summary changes."""
-    if len(args) < 2 or not isinstance(args[0], str) or not isinstance(args[1], str):
+    _owner = args[0] if len(args) > 0 else kwargs.get("owner")
+    _repo = args[1] if len(args) > 1 else kwargs.get("repo")
+    if not isinstance(_owner, str) or not isinstance(_repo, str):
         return (_PR_SUB_EPOCH, None, None)
     try:
-        repo_keys = _repo_keys_of(args[0], args[1])
+        repo_keys = _repo_keys_of(_owner, _repo)
+    except Exception as exc:
+        log.warning(f"issues: PR summary cache token repo lookup failed: {exc}")
+        return (_PR_SUB_EPOCH, None, None)
+    cache_key = (_PR_SUB_EPOCH, tuple(repo_keys))
+    now = _time_cache.time()
+    cached = _PR_LIST_TOKEN_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _PR_SUB_CACHE_TTL:
+        return cached[1]
+    try:
         with runtime_read(_rt_db) as c:
             state = _pr_summary.cache_state(c, repo_keys)
         dirty = bool(state.get("dirty") or not state.get("initialized"))
-        return (_PR_SUB_EPOCH, dirty, int(state.get("generation") or 0))
+        token = (_PR_SUB_EPOCH, dirty, int(state.get("generation") or 0))
     except Exception as exc:
         log.warning(f"issues: PR summary cache token failed: {exc}")
         return (_PR_SUB_EPOCH, None, None)
+    if len(_PR_LIST_TOKEN_CACHE) >= _PR_LIST_TOKEN_CACHE_MAX:
+        _PR_LIST_TOKEN_CACHE.clear()
+    _PR_LIST_TOKEN_CACHE[cache_key] = (now, token)
+    return token
 
 
 _PR_SUB_FLIGHTS: dict = {}
@@ -888,15 +908,7 @@ def _pr_failure_diagnosis_from_summary(meta: dict, task_map: dict, dispositions:
         current_version=str(meta.get("current_version") or ""))
 
 
-def _pseudo_pr_num(value) -> int:
-    raw = str(value or "")
-    parts = raw.replace("pr_", "", 1).split("_", 1)
-    if parts and parts[0].isdigit():
-        try:
-            return int(parts[0])
-        except Exception:
-            return 0
-    return 0
+
 
 
 def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
@@ -989,7 +1001,8 @@ def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
             try:
                 from src.domains.runtime.event_status import latest_task_status_map
                 _task_rows = list(latest_task_status_map(c, sorted(set(all_seqs))).items())
-            except Exception:
+            except Exception as _exc:
+                log.warning(f"issues: PR task status query failed: {_exc}", exc_info=True)
                 degraded = True
                 _task_rows = []
     _task_map = {}
@@ -1146,17 +1159,23 @@ def _flush_pr_summary_if_needed(repo_keys: list[str], pr_number: int = 0) -> boo
         return False
     if state.get("initialized") and not state.get("dirty"):
         return False
-    from src.kernel.session_manager import db_lock
-    with db_lock:
-        c = _rt_db.cursor()
+    from src.kernel.owner_db import db_pair
+    rt_db, rt_lock = db_pair("runtime")
+    with rt_lock:
+        c = rt_db.cursor()
         try:
             changed = _pr_summary.flush_pr_subscription_summary(
                 c, repo_keys, int(pr_number or 0))
-            _rt_db.commit()
+            rt_db.commit()
             return bool(changed)
         except Exception:
-            _rt_db.rollback()
+            rt_db.rollback()
             raise
+        finally:
+            try:
+                c.close()
+            except Exception as exc:
+                log.debug(f"issues: PR summary flush cursor close failed: {exc}")
 
 
 def _pr_summary_flush_and_query(repo_keys: list[str], fn):
@@ -6332,12 +6351,13 @@ def _cached_repo_list(ttl: float = 5.0):
                 str(_u.get("org_id") or ""),
                 str(_u.get("org_role") or ""),
             ) if isinstance(_u, dict) else ("", "")
-            _owner = str(args[0]) if len(args) > 0 else ""
-            _repo = str(args[1]) if len(args) > 1 else ""
+            _owner = str(args[0]) if len(args) > 0 else str(kwargs.get("owner") or "")
+            _repo = str(args[1]) if len(args) > 1 else str(kwargs.get("repo") or "")
             try:
                 from src.kernel.repo_key import current_request_provider
                 _provider = current_request_provider(f"{_owner}/{_repo}")
-            except Exception:
+            except Exception as _exc:
+                log.debug(f"issues: current_request_provider failed: {_exc}")
                 _provider = ""
             _key = (
                 _uid,
@@ -6352,7 +6372,6 @@ def _cached_repo_list(ttl: float = 5.0):
                 return _hit
             with _lock:
                 _now = _time_cache.time()
-                _token = _pr_list_cache_token(args, kwargs)
                 _hit = _fresh_hit(_key, _now, _token)
                 if _hit is not None:
                     return _hit
