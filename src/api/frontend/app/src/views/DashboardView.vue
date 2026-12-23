@@ -940,7 +940,7 @@
                   </svg>
                 </button>
               </div>
-              <p class="wb-loop-desc" :title="s.description">{{ s.description || '—' }}</p>
+              <p v-if="s.description" class="wb-loop-desc" :title="s.description">{{ s.description }}</p>
               <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
               <div class="wb-loop-ring" v-html="loopRingHtml(s)"></div>
               <div class="wb-loop-foot">

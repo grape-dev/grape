@@ -1350,7 +1350,7 @@ function openRepoWorkspace(repo) {
       orgId: orgId,
     })
     if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
-    if (typeof G.app.nav === 'function') G.app.nav('dash')
+    if (typeof G.app.nav === 'function') G.app.nav('chat')
   } else if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
   } else if (G.app && typeof G.app.switchRepo === 'function') {

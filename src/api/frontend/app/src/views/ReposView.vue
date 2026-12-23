@@ -990,7 +990,7 @@ function selectRepoGlobal(fullName, owner, name, repoKey) {
   if (tb) tb.style.display = 'flex'
   if (title) title.textContent = t('app.nav.dashboard')
   G.app.initSidebarRepos()
-  G.app.nav('dash')
+  G.app.nav('chat')
 }
 
 function showBotCollaboratorPrompt(resp, fullName, owner, name, repoKey) {

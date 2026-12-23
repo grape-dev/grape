@@ -206,9 +206,9 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 // （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
 const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
 
-  // Issue #6765：无 hash 进入工作台默认落需求中心。需要显式落项目场景的入口
+  // 无 hash 进入工作台默认落对话页；需要显式落项目场景的入口
   // （组织仓库 provisioning、仓库切换）各自 nav('dash')，不取默认视图。
-  function _defaultView() { return 'tasks'; }
+  function _defaultView() { return 'chat'; }
 
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
