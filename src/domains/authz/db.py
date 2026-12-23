@@ -18,6 +18,9 @@ from src.domains.authz.dsn import mysql_connect_kwargs
 from src.domains.authz.schema import (
     DDL_STATEMENTS,
     INDEX_STATEMENTS,
+    MYSQL_DROP_DENIED_ERRNO,
+    MYSQL_DROP_UNKNOWN_TABLE_ERRNO,
+    MYSQL_DUPLICATE_COLUMN_ERRNO,
     MYSQL_INDEX_DUPLICATE_ERRNO,
 )
 
@@ -157,6 +160,12 @@ class _Conn:
         return [r["name"] for r in rows]
 
 
+def _mysql_errno(exc: Exception) -> Any:
+    """Extract the MySQL error code from a driver exception."""
+    args = getattr(exc, "args", ())
+    return args[0] if args else None
+
+
 def _mysql_ddl(stmt: str) -> str:
     return f"{stmt.strip()}\nENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 
@@ -174,7 +183,7 @@ def _init_schema(conn: _Conn) -> None:
         try:
             conn.execute(sql, ())
         except Exception as exc:  # noqa: BLE001
-            code = (getattr(exc, "args", ()) or [None])[0]
+            code = _mysql_errno(exc)
             if conn.dialect == "mysql" and code == MYSQL_INDEX_DUPLICATE_ERRNO:
                 continue
             if conn.dialect == "sqlite" and "already exists" in str(exc).lower():
@@ -195,8 +204,11 @@ def _drop_deny_rule(conn: _Conn) -> None:
         conn.execute("DROP TABLE IF EXISTS grape_t_auth_deny_rule")
         conn.commit()
     except Exception as exc:  # noqa: BLE001
-        code = (getattr(exc, "args", ()) or [None])[0]
-        if conn.dialect == "mysql" and code in (1051, 1142):
+        code = _mysql_errno(exc)
+        if conn.dialect == "mysql" and code in (
+            MYSQL_DROP_UNKNOWN_TABLE_ERRNO,
+            MYSQL_DROP_DENIED_ERRNO,
+        ):
             from src.kernel.config import log
             log.warning("authz: skip dropping legacy grape_t_auth_deny_rule: %s", exc)
             return
@@ -209,7 +221,7 @@ def _add_binding_layer(conn: _Conn) -> None:
         try:
             conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer VARCHAR(16) NULL")
         except Exception as exc:  # noqa: BLE001
-            if (getattr(exc, "args", ()) or [None])[0] != 1060:
+            if _mysql_errno(exc) != MYSQL_DUPLICATE_COLUMN_ERRNO:
                 raise
     else:
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(grape_t_auth_binding)").fetchall()]
