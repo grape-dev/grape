@@ -34,7 +34,7 @@ def _queue_files(spool_dir: str) -> list[str]:
 def _dead_letter(spool_dir: str, line: str, exc: Exception) -> bool:
     try:
         append_line(os.path.join(spool_dir, f"{_DEAD_PREFIX}{os.getpid()}.jsonl"), line)
-    except Exception as write_exc:  # noqa: BLE001
+    except Exception as write_exc:
         log.warning(f"audit dead-letter write failed: {type(write_exc).__name__}: {write_exc}")
         _inc("errors", {"phase": "queue_deadletter_failed"})
         return False
@@ -52,7 +52,7 @@ def _flush_batch(store: Any, spool_dir: str, raw_lines: list[str],
         result["applied"] += applied
         result["duplicate"] += duplicate
         return True
-    except Exception as exc:  # noqa: BLE001 - 可重试：DB/IO 抖动
+    except Exception as exc:
         result["failed"] += len(events)
         log.warning(f"audit queue batch write failed, keep retry: {type(exc).__name__}: {exc}")
         _inc("errors", {"phase": "queue_write"})
@@ -61,7 +61,7 @@ def _flush_batch(store: Any, spool_dir: str, raw_lines: list[str],
         for raw in raw_lines:
             try:
                 append_line(retry_path, raw)
-            except Exception as write_exc:  # noqa: BLE001
+            except Exception as write_exc:
                 all_ok = False
                 _inc("errors", {"phase": "queue_retry_failed"})
                 log.warning(f"audit retry queue write failed: {type(write_exc).__name__}: {write_exc}")
@@ -82,7 +82,7 @@ def _drain_file(processing: str, store: Any, spool_dir: str,
                 try:
                     row = json.loads(text)
                     event = AuditEvent.from_row(row)
-                except Exception as exc:  # noqa: BLE001 - 坏行隔离
+                except Exception as exc:
                     if not _dead_letter(spool_dir, text, exc):
                         completed = False
                         break
@@ -99,7 +99,7 @@ def _drain_file(processing: str, store: Any, spool_dir: str,
         if completed and event_batch:
             if not _flush_batch(store, spool_dir, raw_batch, event_batch, result):
                 completed = False
-    except Exception as exc:  # noqa: BLE001 - 保留 processing 文件供下一轮重试
+    except Exception as exc:
         completed = False
         _inc("errors", {"phase": "queue_drain"})
         log.warning(f"audit queue drain aborted, keep processing: {type(exc).__name__}: {exc}")

@@ -40,13 +40,13 @@ def now_utc() -> str:
 @dataclass(frozen=True)
 class Actor:
     id: str = ""
-    type: str = ""          # user / admin / api_key / session / takeover / agent / worker / system
-    username: str = ""       # 仅内存/脱敏后落库
+    type: str = ""
+    username: str = ""
 
 
 @dataclass(frozen=True)
 class Target:
-    type: str = ""           # repo / issue / event / task / scene / skill / credential / org / runtime / user ...
+    type: str = ""
     id: str = ""
 
 
@@ -71,8 +71,8 @@ class AuditEvent:
     request_id: str = ""
     user_agent: str = ""
     source: str = ""
-    domain: str = ""          # mgmt / runtime / insight（动作发生在哪个域的接口）
-    op_type: str = ""         # create/update/delete/action/upload/login/write（接口类型）
+    domain: str = ""
+    op_type: str = ""
     ts_utc: str = field(default_factory=now_utc)
     event_uid: str = field(default_factory=lambda: uuid.uuid4().hex)
 

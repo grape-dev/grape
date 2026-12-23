@@ -143,7 +143,7 @@ def enqueue_row(spool_dir: str, caller: str, row: dict[str, Any],
             finally:
                 os.close(fd)
         return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _inc("errors", {"phase": "queue_enqueue"})
         if on_error:
             try:

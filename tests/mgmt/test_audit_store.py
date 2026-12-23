@@ -32,7 +32,7 @@ def test_audit_store_concurrent_chain(tmp_path):
                     event_type="http_write", route="/api/concurrent-test",
                     method="POST", domain="mgmt", event_uid=uuid.uuid4().hex,
                 ))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(4)]
@@ -97,7 +97,7 @@ def test_queue_concurrent_append_during_drain_keeps_rows(tmp_path):
                     method="POST", domain="runtime", event_uid=uuid.uuid4().hex,
                 ).to_row())
                 time.sleep(0.001)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(exc)
 
     thread = threading.Thread(target=producer)

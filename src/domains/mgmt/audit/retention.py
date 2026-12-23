@@ -18,7 +18,8 @@ from src.kernel.audit.config import (
 )
 
 RETENTION_ENV = "GRAPE_AUDIT_RETENTION_DAYS"
-DEFAULT_RETENTION_DAYS = 180  # rationale: 等保 2.0 最低 6 个月保留要求（明确合规要求）
+RETENTION_RATIONALE = "requirement: 等保 2.0 最低 6 个月保留要求"
+DEFAULT_RETENTION_DAYS = 180
 
 
 def retention_days(default: int = DEFAULT_RETENTION_DAYS) -> int:
@@ -102,7 +103,6 @@ def cleanup(conn: Any, lock: Any = None, *, days: int | None = None,
                         cur.close()
                 if not rows:
                     break
-                # 归档写盘/fsync 在 db_lock 外执行，锁内只做 DB 短操作。
                 _archive_rows(archive_dir, columns, rows)
                 ids = [dict(zip(columns, row)).get("id") for row in rows]
                 placeholders = ",".join("?" for _ in ids)
@@ -117,7 +117,7 @@ def cleanup(conn: Any, lock: Any = None, *, days: int | None = None,
                     finally:
                         cur.close()
                     conn.commit()
-            except Exception as exc:  # noqa: BLE001 - 保留期失败不影响业务
+            except Exception as exc:
                 try:
                     conn.rollback()
                 except Exception:
@@ -131,4 +131,5 @@ def cleanup(conn: Any, lock: Any = None, *, days: int | None = None,
             if len(rows) < batch:
                 break
     return {"deleted": total, "archived": archived, "days": days,
-            "cutoff": cutoff, "batches": batches, "archive_dir": archive_dir}
+            "cutoff": cutoff, "batches": batches, "archive_dir": archive_dir,
+            "rationale": RETENTION_RATIONALE}

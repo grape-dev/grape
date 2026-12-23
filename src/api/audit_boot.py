@@ -48,5 +48,5 @@ def maybe_install_audit(app) -> None:
 
         store = install(app)
         log.info("audit layer installed" + (f": {store.stats()}" if store else " (already)"))
-    except Exception as exc:  # noqa: BLE001 - 审计层失败不得挡住业务启动
+    except Exception as exc:
         log.warning(f"audit layer disabled (install failed): {exc}")

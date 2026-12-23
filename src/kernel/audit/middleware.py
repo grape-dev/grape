@@ -104,8 +104,6 @@ class AuditMiddleware:
 
         path = str(scope.get("path") or "")
         method = str(scope.get("method") or "").upper()
-        # 同一请求可能被多层中间件包裹（装配路径重复挂载）：以 scope 为单一来源，
-        # 后挂的层复用先挂层生成的 id，显式审计去重才不会因各层各生成 id 而失效。
         request_id = (scope.get("audit_request_id")
                       or header(scope, "x-request-id").strip()
                       or uuid.uuid4().hex)
@@ -114,7 +112,6 @@ class AuditMiddleware:
         if not trace_id:
             trace_id, span_id = _otel_trace_ids()
         if not trace_id:
-            # 无上游 traceparent 时生成本次请求的 W3C trace 坐标，保证 trace_id 可关联且为合法 32 位 hex。
             trace_id = uuid.uuid4().hex
             span_id = uuid.uuid4().hex[:16]
         token = [
@@ -162,7 +159,7 @@ class AuditMiddleware:
         try:
             await self.app(scope, receive_wrapper if method in WRITE_METHODS else receive,
                            send_wrapper)
-        except BaseException as exc:  # noqa: BLE001 - 记录后按原样抛出
+        except BaseException as exc:
             error.append(exc)
             raise
         finally:
@@ -174,7 +171,7 @@ class AuditMiddleware:
                                      bool(error), (time.perf_counter() - started) * 1000)
                 finally:
                     contexts.clear_explicit(request_id)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.errors += 1
                 _metric_inc("errors", {"phase": "middleware_failed"})
                 if self.on_error:
@@ -210,7 +207,7 @@ class AuditMiddleware:
                 self.emitted += 1
                 _metric_inc("emitted", {"domain": event.domain or "unknown",
                                         "source": event.source or "deferred"})
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.errors += 1
                 _metric_inc("errors", {"phase": "deferred_flush_failed"})
                 if self.on_error:

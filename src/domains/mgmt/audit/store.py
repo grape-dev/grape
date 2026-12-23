@@ -102,7 +102,7 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
             try:
                 cur.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name} {ddl}")
                 added.append(name)
-            except Exception as exc:  # noqa: BLE001 - 多进程并发建列：别人先加了
+            except Exception as exc:
                 if not _is_duplicate(exc):
                     raise
         if dialect == "mysql":
@@ -112,7 +112,6 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
         else:
             cur.execute(f"SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{TABLE}'")
             indexes = {r[0] for r in cur.fetchall()}
-        # MySQL 的 created_at 在存量库里是 TEXT：索引必须给前缀长度
         created_at_col = "created_at(24)" if dialect == "mysql" else "created_at"
         wanted = {"seq": ("seq",), "trace_id": ("trace_id",), "request_id": ("request_id",),
                   "created_at": (created_at_col,), "event_uid": ("event_uid",),
@@ -127,7 +126,7 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                 continue
             try:
                 cur.execute(f"CREATE INDEX {name} ON {TABLE} ({', '.join(cols)})")
-            except Exception as exc:  # noqa: BLE001 - 并发建索引：别人先建了
+            except Exception as exc:
                 if not _is_duplicate(exc):
                     raise
         conn.commit()
@@ -204,7 +203,6 @@ class AuditStore(_BaseStore):
         self._spooled = 0
         self._refresh_head()
 
-    # ── 链头 ────────────────────────────────────────────────────────────
     def _refresh_head(self) -> bool:
         try:
             with self._lock:
@@ -215,7 +213,7 @@ class AuditStore(_BaseStore):
             self._seq, self._last_hash = (int(row[0]), row[1] or "") if row else (0, "")
             self._head_ready = True
             return True
-        except Exception as exc:  # noqa: BLE001 - 链头不可读时 fail-closed 停写，不得重置为 0
+        except Exception as exc:
             self._head_ready = False
             _inc("errors", {"phase": "head_refresh"})
             log.warning(f"audit chain head refresh failed, writes fail-closed: {exc}")
@@ -226,7 +224,6 @@ class AuditStore(_BaseStore):
                     pass
             return False
 
-    # ── 写入 ────────────────────────────────────────────────────────────
     def write(self, event: AuditEvent) -> None:
         prepared = self._prepare_event(event)
         self._write_prepared(prepared, event.event_type, event.domain or "")
@@ -258,7 +255,7 @@ class AuditStore(_BaseStore):
                         _inc("write", {"result": "ok"})
                         _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
                         return True
-                    except Exception as exc:  # noqa: BLE001 - 审计不得反噬业务
+                    except Exception as exc:
                         self._rollback()
                         _inc("write", {"result": "retry"})
                         if attempt < WRITE_RETRIES - 1:
@@ -343,7 +340,7 @@ class AuditStore(_BaseStore):
                     _inc("write", {"result": "ok"})
                     _observe("duration", time.perf_counter() - started, {"phase": "store_write_batch"})
                     return len(pending), duplicates
-                except Exception:  # noqa: BLE001 - 回滚后逐条重试，保证单条可 spool
+                except Exception:
                     self._rollback()
                     self._refresh_head()
                     applied = 0
@@ -395,7 +392,7 @@ class AuditStore(_BaseStore):
                 fh.flush()
                 os.fsync(fh.fileno())
             self._spooled += 1
-        except Exception as exc:  # noqa: BLE001 - 落盘失败必须可观测
+        except Exception as exc:
             _inc("write", {"result": "spool_failed"})
             if self._on_error:
                 try:

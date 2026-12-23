@@ -26,8 +26,8 @@ def _key_material() -> Any:
     global _KEY_WARNED
     try:
         from src.kernel import crypto
-        return (crypto._get_aesgcm(), crypto._get_key())  # noqa: SLF001
-    except Exception as exc:  # noqa: BLE001 - 缺密钥必须 fail-closed
+        return (crypto._get_aesgcm(), crypto._get_key())
+    except Exception as exc:
         if not _KEY_WARNED:
             log.warning(f"audit privacy: encryption key unavailable, PII fields fail-closed: {exc}")
             _KEY_WARNED = True
@@ -59,7 +59,7 @@ def decrypt_field(value: Any) -> str:
         raw = base64.urlsafe_b64decode(text[len(_PREFIX):].encode("ascii"))
         nonce, cipher = raw[:12], raw[12:]
         return aesgcm.decrypt(nonce, cipher, _CONTEXT).decode("utf-8")
-    except Exception as exc:  # noqa: BLE001 - 密钥轮换/损坏时不静默返回明文
+    except Exception as exc:
         log.warning(f"audit privacy: field decrypt failed ({type(exc).__name__})")
         return ""
 

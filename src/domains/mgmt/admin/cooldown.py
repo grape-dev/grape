@@ -220,7 +220,7 @@ def _cleanup_audit_logs():
                          f"batches={result['batches']} days={result['days']} "
                          f"cutoff={result['cutoff']}")
             return
-        except Exception as e:  # noqa: BLE001 - 保留期故障不阻断下方的旧路径
+        except Exception as e:
             log.warning(f"Cooldown: audit retention unavailable, fallback 180d: {e}")
 
     import time

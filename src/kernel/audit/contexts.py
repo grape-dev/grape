@@ -13,19 +13,12 @@ request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("ga_request
 ip_var: contextvars.ContextVar[str] = contextvars.ContextVar("ga_ip", default="")
 route_var: contextvars.ContextVar[str] = contextvars.ContextVar("ga_route", default="")
 operation_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("ga_operation_id", default="")
-# ASGI scope：显式审计（@audited / log_audit 转发）在 handler 内取路由与请求坐标。
-# 同步 handler 跑在线程池，scope 是同一个 dict（只读使用，不跨请求共享）。
 scope_var: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "ga_scope", default=None)
 actor_var: contextvars.ContextVar[tuple[str, str]] = contextvars.ContextVar(
     "ga_actor", default=("", ""))
-# 显式审计去重标记：按 request_id 记在进程内共享集合里，而不是 ContextVar。
-# 原因：FastAPI 的同步处理函数跑在线程池里（anyio 复制上下文），函数内改
-# ContextVar 回不到中间件的上下文，会导致「显式写了 → 兜底又写一条」。
 _explicit_lock = threading.Lock()
 _explicit_rids: set[str] = set()
-# 显式事件延迟到响应阶段落库：请求处理函数内调用 log_audit 时响应体尚未生成，
-# 由中间件在响应完成后补齐并写入；无中间件的调用路径不进入此表。
 _pending_lock = threading.Lock()
 _pending_events: dict[str, list] = {}
 

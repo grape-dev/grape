@@ -10,7 +10,7 @@
 
 用法：
     @router.post("/x", operation_id="x")
-    @audited                      # 兜底行：event_type=http_write + 结构化六要素
+    @audited
     def handler(...): ...
 
     @audited(event_type="scene_pin", target_type="scene", target_id="from_path")
@@ -138,7 +138,6 @@ def _should_skip_method(scope: dict, event_type: str, sensitive: bool) -> bool:
     method = str(scope.get("method") or "").upper()
     if method in WRITE_METHODS:
         return False
-    # GET：仅当显式标注事件类型或 sensitive=True 才落（避免读洪水）
     return not (event_type or sensitive)
 
 
@@ -158,7 +157,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                   event_type=event_type, target_type=target_type,
                   target_id=target_id, detail=detail, rv=rv, exc=exc,
                   subject_id=subject_id, force=force)
-        except Exception as exc:  # noqa: BLE001 - 审计失败不阻断业务接口
+        except Exception as exc:
             _metric_inc("errors", {"phase": "decorator_finalize"})
             _log.warning(f"audit decorator finalize failed: {type(exc).__name__}: {exc}")
             if _ON_ERROR is not None:
@@ -180,7 +179,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                 try:
                     rv = await fn(*args, **kwargs)
                     return rv
-                except BaseException as err:  # noqa: BLE001 - 记录后原样抛出
+                except BaseException as err:
                     exc = err
                     raise
                 finally:
@@ -198,7 +197,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
             try:
                 rv = fn(*args, **kwargs)
                 return rv
-            except BaseException as err:  # noqa: BLE001
+            except BaseException as err:
                 exc = err
                 raise
             finally:

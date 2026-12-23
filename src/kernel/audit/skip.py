@@ -25,9 +25,7 @@ _WORKER_CARRIER = "agent_tasks + events（任务生命周期流水）"
 _OBS_CARRIER = "obs_log / obs_llm_usage / api_latency_log（观测数据面）"
 _TRACK_CARRIER = "grape_t_obs_track_audit（埋点自有审计表）"
 
-# key: operation_id（优先）或 "module:handler"（无 operation_id 的路由）
 SKIP_OPERATIONS: dict[str, SkipRule] = {
-    # ── worker / runtime 数据面（高频、幂等、已有任务流水）──────────────
     "src.domains.runtime.routes.runtime:runtime_heartbeat":
         SkipRule("worker 心跳，秒级高频", _WORKER_CARRIER),
     "src.domains.runtime.routes.runtime:runtime_heartbeat_v2":
@@ -76,7 +74,6 @@ SKIP_OPERATIONS: dict[str, SkipRule] = {
         SkipRule("引擎技能清单上报", "agent_runtimes.skills / skills_report 行"),
     "src.domains.runtime.routes.runtime:runtime_traces_relay":
         SkipRule("trace 中继转发", "obs trace 存储（Tempo）"),
-    # ── insight 数据面 ingest ────────────────────────────────────────────
     "insight_logs_ingest": SkipRule("日志 ingest", _OBS_CARRIER),
     "insight_llm_usage_ingest": SkipRule("LLM 用量 ingest", _OBS_CARRIER),
     "insight_latency_ingest": SkipRule("延迟 ingest", _OBS_CARRIER),
@@ -87,7 +84,6 @@ SKIP_OPERATIONS: dict[str, SkipRule] = {
     "obs_trace_stamp": SkipRule("trace 打点", _OBS_CARRIER),
     "track_collect": SkipRule("埋点批量上报", _TRACK_CARRIER),
     "track_collect_anon": SkipRule("匿名埋点上报", _TRACK_CARRIER),
-    # ── 查询型 POST（POST 承载检索/校验/预览，无状态变更）──────────────
     "grape_context_governance_inspect":
         SkipRule("治理巡检只读预览", "无状态变更（结果由调用方处理）"),
     "plugin_market_validate":
@@ -110,7 +106,6 @@ SKIP_OPERATIONS: dict[str, SkipRule] = {
         SkipRule("在途任务计数（只读）", "任务流水"),
     "runtime_stats_tasks":
         SkipRule("任务统计（只读）", "任务流水"),
-    # ── worker 进程内部接口 ──────────────────────────────────────────────
     "src.api.grape_worker_server:internal_drain": SkipRule(
         "worker 排空控制面", "service 日志 + drain_state"),
 }
@@ -118,8 +113,6 @@ SKIP_OPERATIONS: dict[str, SkipRule] = {
 
 _REASON_PATTERN = SkipRule("数据面高频/观测 ingest 路由族", _WORKER_CARRIER)
 
-# 按**路由模板**匹配的数据面族：跨版本稳（不依赖 handler 改名/operation_id 补登记）。
-# `*` 匹配任意字符（含 `/`）；模板里的 `{param}` 先归一成 `*` 再比。
 SKIP_ROUTE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("POST", "/api/runtime/heartbeat"),
     ("POST", "/api/runtime/heartbeat-v2"),
@@ -148,7 +141,6 @@ SKIP_ROUTE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("POST", "/api/latency/report"),
     ("POST", "/api/track/collect"),
     ("POST", "/api/track/collect-anon"),
-    # LLM 数据面转发与 broker 控制面：逐请求高体积正文，凭据/用量已有专表载体
     ("*", "/api/llm-proxy/*"),
     ("*", "/api/runtime/llm-broker/*"),
 )
@@ -198,7 +190,6 @@ def resolve(operation_id: str, module: str, handler: str, route: str = "",
     return ""
 
 
-# 非 API 前缀（静态/探针/前端资源）直接不审；GET 本来也不落 L0
 SKIP_PATH_PREFIXES: tuple[str, ...] = (
     "/health", "/healthz", "/readyz", "/metrics", "/api/ping",
     "/static", "/assets", "/faro/", "/api/faro/",

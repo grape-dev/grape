@@ -327,7 +327,6 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Patrol loop start failed: {e}")
     h["patrol_task"] = _patrol_task
 
-    # 审计队列：各域只落盘，mgmt 定时拉取入链（不反向调用 mgmt 服务）。
     _audit_queue_task = None
     try:
         from src.api.audit_boot import audit_enabled
@@ -343,7 +342,7 @@ async def start_mgmt_tasks(app) -> dict:
                         result = await asyncio.to_thread(drain_pending_queue)
                         if result.get("applied") or result.get("failed"):
                             log.info(f"audit queue drain: {result}")
-                    except Exception as e:  # noqa: BLE001 - 队列消费失败不影响业务
+                    except Exception as e:
                         log.warning(f"audit queue drain failed: {e}")
                     await asyncio.sleep(_audit_queue_interval)
 

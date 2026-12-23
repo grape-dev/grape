@@ -39,8 +39,6 @@ os.environ["OBS_WEBHOOK_REJECTS"] = "sync"
 # Issue #3751 同族：runtime 凭据拒绝台账（grape_t_obs_runtime_credential_rejects）共用同一种写线程，
 # 同一失效形态 → 测试同样走 sync 模式（同一 `write_rows` SQL 出口同步落库，行为等价）。
 os.environ["OBS_RUNTIME_CRED_REJECTS"] = "sync"
-# 单元测试沿用旧 log_audit 白名单路径，避免全量写接口测试额外落审计行；
-# 生产默认开启由 audit_boot 负责，测试显式关闭。
 os.environ["GRAPE_AUDIT_ENABLED"] = "0"
 if not os.environ.get("GRAPE_DB_ENCRYPTION_KEY"):
     os.environ["GRAPE_DB_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(os.urandom(32)).decode()

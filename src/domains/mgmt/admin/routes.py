@@ -1157,7 +1157,7 @@ def query_audit_logs(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "INVALID_AUDIT_QUERY", "message": str(exc)})
-    except Exception as exc:  # noqa: BLE001 - 查询失败不把 SQL 细节带给前端
+    except Exception as exc:
         log.warning(f"admin audit query failed: {exc}")
         raise HTTPException(status_code=503, detail={
             "code": 503, "error_code": "AUDIT_QUERY_FAILED",

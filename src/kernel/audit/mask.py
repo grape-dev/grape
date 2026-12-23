@@ -42,11 +42,7 @@ IP_TOKENS = frozenset({"ip", "ipaddr", "ipaddress"})
 _EMAIL_RE = re.compile(r"^([^@\s])([^@\s]*)@([^@\s]+)$")
 _PHONE_RE = re.compile(r"^(\+?\d{2,3})?(\d{3,4})(\d{4})$")
 _REDACTED = "[REDACTED]"
-# 复用既有 log_audit 脱敏深度上限（src/domains/mgmt/auth/audit.py:398
-# _MASK_DETAIL_MAX_DEPTH = 3），避免新增无出处深度值。
 MAX_DEPTH = 3
-# PBKDF2-HMAC-SHA256 迭代次数；出处 docs/track-ingest-budget.md §三：
-# 本机实测 21.9ms/次、单批 87.6ms，满足 A4 <200ms；密钥缺失时 subject_ref 返回空串（fail-closed）。
 PBKDF2_ITERATIONS = 120_000
 _SUBJECT_CONTEXT = b"grape-audit:subject:v1:"
 
@@ -57,7 +53,7 @@ def _tokens(key: Any) -> list[str]:
 
 def _kind(key: Any, value: Any = None) -> str:
     if isinstance(value, bool):
-        return ""  # 布尔开关不是秘密（如 has_password / has_oauth_token）
+        return ""
     toks = _tokens(key)
     compact = "".join(toks)
     if any(t in SENSITIVE_TOKENS for t in toks) or compact.endswith(SENSITIVE_SUFFIXES):
@@ -125,7 +121,6 @@ def mask_value(kind: str, value: Any, *, hmac_secret: bytes | None) -> Any:
     if kind == "sensitive":
         return _REDACTED
     if kind == "content":
-        # 读侧二次脱敏：写入时已落成摘要，不能对摘要再摘要
         if isinstance(value, dict) and "sha256_12" in value:
             return value
         return content_digest(value)
@@ -205,7 +200,6 @@ def mask_body(raw: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> Any:
             import json
             return mask_payload(json.loads(stripped))
         except Exception:
-            # 截断或非法的 JSON 无法按键脱敏，只留摘要，避免原文凭据/正文进审计。
             digest = content_digest(text)
             digest["unparsed"] = True
             return digest

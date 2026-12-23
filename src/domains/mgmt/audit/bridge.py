@@ -287,7 +287,7 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
             defer_event(ctx["request_id"], event)
         else:
             _default_store().write(event)
-    except Exception as exc:  # noqa: BLE001 - 审计写入失败不得反噬调用方
+    except Exception as exc:
         mgmt_audit.log.warning(f"audit forward failed: {exc}")
         return
     mark_explicit(event.request_id or None)
