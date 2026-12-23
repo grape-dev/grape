@@ -1797,8 +1797,6 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
     _agent_type = _runtime_agent_type(label)
-    # Issue #7005：双缺失支的域分级与补齐/覆盖两支共用同一份 agent_type 解析，
-    # 不在两处分别实现（同一判据多处实现即语义分叉）。
     if _issue_ctx:
         if _declared_wb and not _injected_wb:
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "

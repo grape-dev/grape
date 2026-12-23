@@ -558,7 +558,7 @@ def _gsb_selftest_snapshot() -> dict:
     try:
         from src.kernel.gsb.selftest import selftest_snapshot
         return selftest_snapshot()
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         return {"error": str(_e)}
 
 
@@ -573,7 +573,7 @@ def _gsb_selftest_failing() -> "list[str]":
     try:
         from src.kernel.gsb.selftest import failing_services
         return failing_services()
-    except Exception:  # noqa: BLE001 - 读不到自检结果时按「不摘流」处理
+    except Exception:
         return []
 
 
@@ -689,7 +689,6 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
-        # 严格就绪开关默认关闭：自检失败只暴露不摘流，否则一次总线抖动会让四实例同时下线。
         if _gsb_selftest_strict_ready():
             _failing = _gsb_selftest_failing()
             if _failing:

@@ -1472,7 +1472,7 @@ def _warn_scene_work_branch_missing(scene_id: str, repo_key: str, nodes: list) -
                 f"work_branch in advanced_options (repo={repo_key}); Issue-domain "
                 f"tasks will record work_branch_source=repo_default — configure a "
                 f"baseline to keep #6419 invariant")
-    except Exception as exc:  # noqa: BLE001 - 注册期校验失败只降级，不阻断保存
+    except Exception as exc:
         log.debug(f"scene registration work_branch check skipped: {exc}")
 
 

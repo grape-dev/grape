@@ -601,7 +601,6 @@ CREATE TABLE IF NOT EXISTS branch_guard_state (
 )
 """
 
-# 跨域复用入口（runtime 锁原语的 worker 本地降级库同样按这两份 DDL 幂等建表）。
 DISTRIBUTED_LOCKS_DDL = _DISTRIBUTED_LOCKS_DDL
 BRANCH_GUARD_STATE_DDL = _BRANCH_GUARD_STATE_DDL
 
@@ -965,8 +964,6 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
 )
 """
 
-# Issue #7549：PR 详情/评论读路径资源级台账（按 caller+PR+operation 退避/停轮询）。
-# 状态只记 404/410 资源级事实；401/403/422 凭据域口径不落本表。
 _PR_READ_LEDGER_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
     id                 VARCHAR(64)  NOT NULL PRIMARY KEY,

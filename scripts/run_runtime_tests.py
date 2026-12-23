@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """tests/runtime 既有失败的机读基线（quarantine 清单）。
 
 `tests/runtime` 有一批与运行态/环境相关的既有失败，`make lint` 不跑这批用例。清单把
@@ -49,10 +48,9 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
-# 同目录模块（ratchet_common）在「直接执行」与「按路径加载」两种入口下都要可解析
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import ratchet_common  # noqa: E402
+import ratchet_common
 
 NAME = "runtime-quarantine"
 REPO = Path(__file__).resolve().parent.parent
@@ -178,8 +176,6 @@ def main() -> int:
         if not args.update:
             print(f"✗ {NAME}: {exc}；需刷新清单（--update-quarantine）", file=sys.stderr)
             return 1
-        # 清单不可信任只能废弃重建：--update-quarantine 以空清单落盘，失败条目即新增，
-        # 仍须 --allow-increase——校验路径对损坏清单 fail-closed，恢复入口必须可达。
         print(f"⚠️ {NAME}: 清单不可解析（{exc}）→ --update-quarantine 以空清单重建"
               f"（新增条目仍须 --allow-increase）", file=sys.stderr)
         previous = {"schema_version": 1, "generated_at": "", "note": "", "tests": []}
@@ -194,12 +190,10 @@ def main() -> int:
 
     failed, observed, errors, passed = _parse_junit(xml_path)
     new = sorted(failed - known)
-    # 只判本次收集到的键：子集运行没跑到的条目无从判定是否已修复，既不算滞留也不删。
     stale = sorted((known & observed) - failed)
     unobserved = len(known - observed)
 
     if args.update:
-        # 缺依赖的采集不完整：落盘会把整支未收集到的用例当成「不存在」，快照失去基线意义。
         if errors:
             print(f"✗ {NAME}: {len(errors)} 处收集期错误（模块无法导入 = 环境缺依赖）→ "
                   f"拒绝以不完整采集重建清单", file=sys.stderr)
@@ -235,9 +229,6 @@ def main() -> int:
     if unobserved:
         print(f"清单中 {unobserved} 条不在本次收集范围内（子集运行）→ 不判滞留、不删条目")
 
-    # 空清单 = 还没人跑过 --update-quarantine 落盘基线快照。此时「新增失败」与「基线既有失败」
-    # 无法区分，硬判红等于把整支 tests/runtime 的现状当成本任务引入；只报采集结果并要求初始化。
-    # 收集期错误与清单内容无关（模块导入失败说明环境缺依赖），空清单下同样判红。
     initialized = bool(known)
     if not initialized:
         print(f"⚠️ {NAME}: quarantine 清单未初始化（0 条）→ 本次跳过新增/滞留判定："

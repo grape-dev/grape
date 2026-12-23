@@ -21,8 +21,6 @@ from src.kernel.gsb.provider import get_service, is_remote_mode
 
 SELFTEST_INTERVAL = int(os.environ.get("GRAPE_GSB_SELFTEST_INTERVAL", "300"))
 
-#: 连续失败达到该轮数才算总线到该服务不通——一次采样抖动不告警、不摘流。
-#: 告警规则读进程已判定的 ``gsb_selftest_failing``，阈值只在这里定义。
 SELFTEST_FAILING_ROUNDS = 2
 
 # 服务名 → (方法名, 说明)。只挑无参只读方法，避免影响业务数据。
@@ -32,7 +30,6 @@ _PROBES = (
 )
 
 _STATE_LOCK = threading.Lock()
-#: service → {result, last_run_at, last_success_at, consecutive_failures, last_error}
 _STATE: dict[str, dict] = {}
 
 

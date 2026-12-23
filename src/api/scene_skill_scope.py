@@ -53,7 +53,7 @@ def is_transient_db_error(exc: BaseException) -> bool:
         from src.kernel.db_lock_metrics import LockAcquireTimeout
         if isinstance(exc, LockAcquireTimeout):
             return True
-    except Exception:  # pragma: no cover - kernel 不可导入时按消息兜底
+    except Exception:
         pass
     msg = str(exc)
     return any(marker in msg for marker in TRANSIENT_DB_LOCK_MARKERS)
@@ -611,9 +611,6 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
             reason=(f"技能 '{skill}' 不在 skill 表（官方内置包形态），"
                     f"按存量兼容放行"))
     except Exception as e:
-        # Issue #6795：锁超时类瞬时异常可用 on_transient 单独降级（空/非法回落
-        # on_error）；db_error 无论 deny/allow 都计数（grape_scene_skill_scope_
-        # db_error_total{policy}），替代仅 WARNING 刷屏的可观测缺口。
         policy = on_error
         if on_transient in ERROR_POLICIES and is_transient_db_error(e):
             policy = on_transient

@@ -138,7 +138,6 @@ from src.domains.runtime.schema_ddl import (
     # Issue #6789：PR 订阅失败处置登记 + 介入建单票据（新装库首跑建表；存量库 IF NOT EXISTS 兼得）
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
-    # Issue #7549：PR 详情/评论读路径资源级台账
     _PR_READ_LEDGER_DDL,
     # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
     _PR_REVIEW_ANCHOR_DDL,
@@ -645,7 +644,6 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     # Issue #6789：PR 失败处置登记 + 介入建单票据
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
-    # Issue #7549：PR 详情/评论读路径资源级台账
     ("grape_t_pr_read_ledger", _PR_READ_LEDGER_DDL),
     # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
     ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
@@ -776,8 +774,6 @@ _NEW_TABLES.extend([
 # 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
-# 事故观测两张表（Issue #6809）：窗口桶聚合 + 事故台账，归 insight 域；
-# 存量库由注册式迁移 202612170009 补建（同批 DDL 常量）。
 _NEW_TABLES.extend([
     ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
     ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
@@ -2615,7 +2611,6 @@ _ORG_MYSQL_TEXT_COLS = (
     ("org_member", "invited_by", "VARCHAR(36)"),
     ("org_invitation", "org_id", "VARCHAR(36)"),
     ("org_invitation", "inviter_id", "VARCHAR(36)"),
-    # 组织下派/上下文表与 _ORG_TEXT_COLS 同清单（老库旧 DDL 为 INTEGER org_id）
     ("grape_t_org_dispatch", "org_id", "TEXT"),
     ("grape_t_org_context", "org_id", "TEXT"),
 ) + tuple((_t, "org_id", "TEXT") for _t in _ORG_ID_TABLES)
@@ -4099,9 +4094,6 @@ def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
 
 
 register_migration(
-    # 202612210001~202612210004 已被 node-metrics / 组织模板节点 / session-tmpdir 指标列等
-    # 迁移占用（同号不同名时执行器按 version 判定会把本迁移当「已执行」永久跳过），
-    # 顺延到空闲号 202612210006。
     version="202612210006",
     name="backfill_events_terminal_completed_at_2233",
     kind="safe",
@@ -13464,15 +13456,10 @@ register_migration(
     post_check=_post_codearts_tasks_metrics_columns,
 )
 
-# Issue #6708：opencode 共享状态库治理 + 探活失败归因指标列（注册式迁移，
-# safe + post_check）。心跳 UPDATE 的 SET 列表包含这 8 列，列不存在即 1054 断心跳
-# ——口径同 #3773/#4445：新增列只登记注册式迁移，不写冻结老轨。
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
 )
-# 取号 202612230001：#7715 占用 202612220001、#7179 占用 202612220002；#6780 历史 scene-comments 迁移已盖章 202612140003（见
-# tests/api/test_issue6780_scene_comments.py），本迁移顺延到未使用的空闲新号。
 register_migration(
     version="202612230001",
     name="issue6708-opencode-probe-metrics-columns",
@@ -15490,13 +15477,7 @@ register_migration(
     post_check=_post_pr_note_dispatch_dedupe,
 )
 
-# ===== [Issue #6809] 事故观测两张表（窗口桶聚合 + 事故台账）=====
-# db_lock 长持有采样与网关 5xx 计数只落 10min 窗口桶聚合值；台账以
-# 「窗口桶 + 首个命中上游」去重，同一事故二次命中只累计不新建。
-# 表归 insight（写路径 metric_rollup.py / alerts.py 同域读写），新装库由
-# _NEW_TABLES 登记同一批 DDL 常量；存量库靠本条 safe 迁移补建。
-# 取号 202612170009：202612170003 与 ensure-pr-review-dedupe-keys-table 撞号，顺延取空闲号。
-from src.domains.insight.migrations.incident_windows import (  # noqa: E402
+from src.domains.insight.migrations.incident_windows import (
     ensure_incident_tables as _fn_ensure_incident_tables,
     verify_incident_tables as _postcheck_incident_tables,
 )
@@ -15509,17 +15490,11 @@ register_migration(
     post_check=_postcheck_incident_tables,
 )
 
-# ===== [Issue #7595] 分支守卫锁库两表补齐（202612190004）=====
-# distributed_locks 此前仅在新装库建表清单；branch_guard_state 由 202611110001
-# （缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。存量库与 worker
-# 下发库由本迁移在 runtime 域 owner 连接上幂等补建两表，post_check 验表与主键。
-from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # noqa: E402
+from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (
     MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
 )
 register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)
-# ===== Issue #7549：PR 详情/评论读路径资源级台账表（202612190005）=====
-# 存量库启动补建；新装库由 _NEW_TABLES 同 DDL 建表，两处幂等。
-from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
+from src.domains.runtime.migrations.pr_read_ledger import (
     ensure_pr_read_ledger_table as _fn_pr_read_ledger,
     verify_pr_read_ledger_table as _post_pr_read_ledger,
 )

@@ -173,7 +173,6 @@ def claim_for_redispatch(seq: int) -> bool:
         return False
 
 
-# 旧私有名（本模块与既有用例引用）。
 _claim_for_redispatch = claim_for_redispatch
 
 def _redispatch(p: dict, engine_id: int, pool: str) -> bool:

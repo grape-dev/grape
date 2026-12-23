@@ -62,7 +62,6 @@ def test_http_500_error_log_carries_cause_and_generic_body(caplog):
     assert "exc_repr=" in msg
     assert "request_id=" in msg
     assert "reason=http_exception_500" in msg
-    # 根因沿链保留：原始异常类型与 repr 必须出现在同一条 ERROR 中
     assert "cause_type=ValueError" in msg
     assert "boom-internal" in msg
     assert "ValueError" in msg.split("cause traceback:")[-1]
@@ -105,7 +104,7 @@ def test_flat_envelope_500_shape_unchanged_but_logged(caplog):
         exc = HTTPException(status_code=500, detail={
             "code": 500, "reason_code": "internal", "retryable": False,
             "message": _GENERIC})
-        exc._grape_flat_envelope = True  # noqa: SLF001 — 复刻 A2A 路由打标行为
+        exc._grape_flat_envelope = True
         try:
             raise ValueError("flat-envelope-cause")
         except ValueError as e:

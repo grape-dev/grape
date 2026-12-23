@@ -482,12 +482,6 @@ groups:
       # 控制台引擎列表「凭据失效（401）」状态；处置 = 重签凭据 + 更新 worker
       # RUNTIME_TOKEN，或停止/清理该 worker。已升级 worker 会落
       # RUNTIME_CREDENTIAL_INVALID 终态并停止重注册（正常路径下本告警应快速自清零）。
-      # Issue #7586：引擎 CLI 永久缺失（终态）与瞬时探活失败分列。
-      # 指标出口 = 服务端 observe_capability → _emit_probe_warning（含被折叠样本，
-      # 速率真实）；reason=cli_missing 为终态（补装前不自愈），告警按 1h 窗口去噪，
-      # host 标签定位机器。终态不计入抖动率：瞬时规则显式排除 cli_missing。
-      # 排查：服务端日志 ENGINE_BACKEND_UNAVAILABLE（含 host_name/instance_name/credential
-      # 脱敏指纹）与 grape_t_engine_lifecycle_audit kind=backend_unavailable_terminal。
       - alert: GrapeEngineCliMissingTerminal
         expr: sum by (host) (increase(grape_engine_probe_failure_total{reason="cli_missing"}[1h])) >= 1
         for: 10m
@@ -497,7 +491,6 @@ groups:
           summary: "Engine CLI permanently missing on {{ $labels.host }} (terminal)"
           description: "One or more engines on host {{ $labels.host }} reported cli_missing probe failures in the last hour. The CLI is absent (terminal state): install the engine CLI (check ~/.local/bin, /usr/local/bin, npm global, ~/.bun/bin fallbacks) — recovery is announced by ENGINE_BACKEND_RECOVERED / backend_recovered audit. See Issue #7586."
 
-      # 瞬时探活失败（容量/IO/其它）：保持原 15m 抖动率口径，显式排除终态 cli_missing。
       - alert: GrapeEngineProbeTransient
         expr: sum by (host, reason) (increase(grape_engine_probe_failure_total{reason!="cli_missing",reason!="unknown"}[15m])) >= 1
         for: 5m
@@ -917,10 +910,6 @@ groups:
           summary: "POST /webhook/gitcode is returning 5xx"
           description: "The webhook ingress is returning 5xx. Check `API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` ERROR logs and the grape_t_webhook_inbox row's last_error/attempts for the failed delivery; upstream retries keep the event (final consumed guarantee unchanged). See Issue #4458."
 
-      # Issue #6795：技能 scope 查询 fail-closed（policy=deny）持续非零 —— DB 抖动期
-      # 派发 valid_targets 塌缩/A2A 批量 409 的计数器化信号（此前仅 WARNING 刷屏）。
-      # 派发入口对 db_lock 锁超时已降级放行（policy=allow 计数可观测降级流量），
-      # deny 条目 = 非瞬时故障（连接损坏/缺表等）仍在阻断派发，需人工介入。
       - alert: GrapeSceneSkillScopeDbErrorHigh
         expr: sum(rate(grape_scene_skill_scope_db_error_total{policy="deny"}[5m])) > 0
         for: 5m
@@ -961,7 +950,6 @@ groups:
           summary: "obs_metric_rollup read side lags {{ $value }} minutes"
           description: "The newest obs_metric_rollup bucket is more than 10 minutes behind now for 5 minutes — overview trends will read as all-zero while KPIs look normal. Check obs_rollup loop health (grape_obs_loop_*{loop=\"obs_rollup\"}) and that the reader process has GRAPE_DSN_INSIGHT (otherwise it silently reads the process DB). See Issue #4336."
 
-      # 追踪回填：锁段 p95 超告警线（看门狗上限 5s，2.5s 预警；op=timeline|stamp_batch|manual_stamp）。
       - alert: GrapeObsTraceLockHoldHigh
         expr: histogram_quantile(0.95, sum(rate(grape_obs_trace_lock_hold_seconds_bucket[5m])) by (le, op)) > 2.5
         for: 5m
@@ -971,7 +959,6 @@ groups:
           summary: "obs trace lock hold p95 above 2.5s (op={{ $labels.op }})"
           description: "A trace-related DB lock section ({{ $labels.op }}) held the global db_lock above 2.5s p95 for 5 minutes. Check grape_obs_trace_lock_hold_seconds and the trace backfill batch size; trace requests themselves only read."
 
-      # 追踪后台回填循环连续失败（15 分钟内失败计数增长并持续 5 分钟）。
       - alert: GrapeObsTraceStampLoopFailing
         expr: sum(increase(grape_obs_loop_failures_total{loop="obs_trace_stamp"}[15m])) > 0
         for: 5m
@@ -1126,10 +1113,6 @@ groups:
           summary: "Push credential health degraded ({{ $labels.provider }} / {{ $labels.health }})"
           description: "{{ $value }} degraded push-credential observations in the last 10 minutes. Check managed_repos.host_status and user_credentials.health, then ask hosts to rebind the PAT."
 
-      # Issue #6709：网关 OTLP trace 导出失败（reason 固定三值枚举）。
-      # 指标由 deploy/alloy-config.alloy 从 nginx error.log 派生；异常时先确认 Alloy
-      # 在跑、4318 在听，再确认 nginx-grape-otel.conf 的 exporter endpoint 指向本机。
-      # 恢复判定：连续 1h 本组 expr 为 0，且 dropped spans 增量回落到 0。
       - alert: GrapeNginxGatewayOtlpExportErrors
         expr: sum by (reason) (increase(nginx_gateway_otlp_export_errors_total[5m])) > 0
         for: 5m
@@ -1239,7 +1222,6 @@ groups:
         annotations:
           summary: "Security key rotation pending state stuck for 1h+ (domain={{ $labels.domain }})"
           description: "Domain {{ $labels.domain }} has shared-mode pending rotation older than 1h (age={{ $value }}s). Check security rotation logs, leader lock and `rotate_security_keys.py --status`; pending must be finalized or discarded."
-  # GSB 自检连续失败：轮次由自检模块判定后发布 gsb_selftest_failing，规则只读判定结果。
   - name: grape-gsb
     rules:
       - alert: GrapeGsbSelftestFailing

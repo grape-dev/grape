@@ -44,7 +44,6 @@ class TestValidateOwnerRepo:
         assert rk.validate_owner_repo("owner", "..") == rk.REPO_IDENTITY_ERR_INVALID
 
     def test_reserved_owner_segments_are_rejected(self):
-        # Issue #7596：/repos/pulls/get 的 owner 命中原生 API 资源词 → 新错误码。
         for reserved in ("repos", "issues", "pulls", "api", "v5", "user",
                          "orgs", "search", "commits", "branches",
                          "milestones", "projects"):
@@ -54,12 +53,10 @@ class TestValidateOwnerRepo:
                 == rk.REPO_IDENTITY_ERR_OWNER_RESERVED)
 
     def test_reserved_word_only_applies_to_owner(self):
-        # repo 段维持现有规则：合法 owner 下的仓名 pulls/get 仍放行。
         assert rk.validate_owner_repo("real-owner", "get") == ""
         assert rk.validate_owner_repo("real-owner", "pulls") == ""
 
     def test_gitlab_namespace_owner_not_regressed(self):
-        # 合法 GitLab 多级命名空间 owner 含 '/' 不因保留词判据回归。
         import json
         from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache
         from src.kernel.session_manager import db, db_lock

@@ -1029,8 +1029,6 @@ class _HeartbeatBodyBase(BaseModel):
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
-    # Issue #6708：opencode 共享状态库治理指标（口径同 acp_state_db_*，恒随完整心跳写回；
-    # 列由注册式迁移 202612230001 补齐，缺失时 UPDATE 1054 会断整条心跳）。
     opencode_state_db_bytes: float = 0.0
     opencode_state_db_wal_bytes: float = 0.0
     opencode_state_db_total_bytes: float = 0.0
@@ -1038,7 +1036,6 @@ class _HeartbeatBodyBase(BaseModel):
     opencode_state_db_cleanup_counts: str = ""
     opencode_state_db_bytes_freed_total: float = 0.0
     opencode_state_db_cleanup_failed_total: int = 0
-    # Issue #6708：引擎探活失败归因计数（本地 claimer 在 worker 进程内探活、随心跳上报）。
     probe_failure_reason_counts: str = ""
     # Issue #6887：进程 orphan 巡检最近一轮计数。None=本次心跳没上报，不覆盖旧值
     # （同 #4445/#5370：最小在线态心跳不带指标，默认 0 会把巡检计数刷成 0）。
@@ -1389,10 +1386,6 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c.execute("UPDATE agent_runtimes SET installed=0, healthy=0, "
                               "backend_status=?, backend_reason=?, backend_checked_at=? "
                               "WHERE id=?", (_cap0_status, _cap0_reason, _cap0_checked, _rid0))
-                    # Issue #7586：写入侧单点派生——status/health 只经 apply_runtime_state
-                    # 落（installed=false → offline），不在此复制健康派生逻辑。
-                    # last_seen_at 沿用行内既有心跳时间：置空会被 _detach_dead_engine_bindings
-                    # 当「从未心跳」的僵尸立即解绑并软归档，抹掉仍在周期注册的 worker 的真实心跳。
                     from src.domains.runtime.engine.health import apply_runtime_state as _ars_reg
                     _ars_reg(c, _rid0, "offline", _row0[1] or "")
                 else:
@@ -1835,8 +1828,6 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
-        # Issue #6708：opencode 状态库 + 探活失败归因指标（口径同 acp：模型字段恒有
-        # 默认值，随心跳一并写回；列由注册式迁移 202612230001 补齐）。
         for _oc_col, _oc_val in (("opencode_state_db_bytes", body.opencode_state_db_bytes),
                                  ("opencode_state_db_wal_bytes", body.opencode_state_db_wal_bytes),
                                  ("opencode_state_db_total_bytes", body.opencode_state_db_total_bytes),
@@ -1999,9 +1990,6 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  f"engine={_pname} credential={credential_id}")
                         continue
                     if _pstatus == "ok":
-                        # Issue #7586：installed=false 的引擎探活 ok 不得复活 healthy——
-                        # 复活前置已安装；installed=false 行经 apply_runtime_state 单点
-                        # 派生 status/health=offline，不在此直写健康状态。
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
                             "probe_error=?, probe_reason=?, "

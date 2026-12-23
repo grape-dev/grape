@@ -79,7 +79,6 @@ class _RecordingHTTP:
         return _FakeResponse()
 
 
-# ---------- 候选治理 ----------
 
 
 def test_local_fallback_excluded_when_other_candidate_is_configured(monkeypatch):
@@ -124,7 +123,7 @@ def test_connect_error_candidate_dropped_for_later_calls(monkeypatch):
         "http://alive-host:38084/internal/dashboard/overview",
     ]
 
-    second = GsbClient("insight", caller_name="mgmt")   # 新实例仍记得这个地址是死的
+    second = GsbClient("insight", caller_name="mgmt")
     second._http = http
     assert second.get("/internal/dashboard/overview") == {"ok": True}
     assert http.calls[2:] == ["http://alive-host:38084/internal/dashboard/overview"]
@@ -138,12 +137,11 @@ def test_dropped_candidate_returns_after_ttl_probe(monkeypatch):
     client_mod._mark_candidate_down("http://dead-host:38084")
     assert client_mod._candidate_usable("http://dead-host:38084") is False
 
-    time.sleep(0.02)                                           # 摘除到期
+    time.sleep(0.02)
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: True)
     assert client_mod._candidate_usable("http://dead-host:38084") is True
 
 
-# ---------- 超时预算 ----------
 
 
 def test_total_budget_bounds_call_across_all_read_timeouts(monkeypatch):
@@ -174,8 +172,8 @@ def test_total_budget_bounds_call_across_all_read_timeouts(monkeypatch):
         client.get("/internal/dashboard/overview")
     elapsed = time.monotonic() - started
 
-    assert elapsed <= 0.4 + 0.1          # 总预算 + 调度容差
-    assert len(http.calls) < 4           # 预算耗尽后不再切候选
+    assert elapsed <= 0.4 + 0.1
+    assert len(http.calls) < 4
     assert all(t <= 0.15 + 1e-6 for t in http.timeouts)
 
 
@@ -188,12 +186,10 @@ def test_per_method_timeout_still_caps_the_budget(monkeypatch):
 
     with client.with_timeout(0.2):
         assert client.get("/internal/dashboard/overview") == {"ok": True}
-    # 单候选上限被 per-method 预算进一步收窄：尝试的 timeout 不超过 0.2s
     assert len(http.timeouts) == 1
     assert http.timeouts[0] <= 0.2
 
 
-# ---------- 熔断 ----------
 
 
 def _connect_error_client(monkeypatch, http):
@@ -223,7 +219,7 @@ def test_breaker_opens_and_fast_fails_with_same_exception_type(monkeypatch):
             client.get("/internal/runtimes")
     attempted = len(http.calls)
 
-    with pytest.raises(httpx.ConnectError):        # 打开期间：同类型异常、无网络请求
+    with pytest.raises(httpx.ConnectError):
         client.get("/internal/runtimes")
     assert len(http.calls) == attempted
 
@@ -231,7 +227,7 @@ def test_breaker_opens_and_fast_fails_with_same_exception_type(monkeypatch):
 def test_breaker_half_open_allows_one_probe_and_closes(monkeypatch):
     monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
     monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
-    monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)    # 隔离候选摘除：只看熔断三态
+    monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)
     state = {"fail": True}
 
     class _FlakyHTTP:
@@ -248,14 +244,13 @@ def test_breaker_half_open_allows_one_probe_and_closes(monkeypatch):
 
     with pytest.raises(httpx.ConnectError):
         client.get("/internal/runtimes")
-    time.sleep(0.02)                                # 冷却结束 → 半开
+    time.sleep(0.02)
 
     state["fail"] = False
     assert client.get("/internal/runtimes") == {"ok": True}
-    assert client_mod._breaker_check("runtime") == (True, None, False)    # 已闭合
+    assert client_mod._breaker_check("runtime") == (True, None, False)
 
 
-# ---------- 事件级日志 ----------
 
 
 def test_candidates_exhausted_emits_single_event_log(monkeypatch, caplog):
@@ -281,7 +276,6 @@ def test_candidates_exhausted_emits_single_event_log(monkeypatch, caplog):
 
 def test_all_candidates_suppressed_raises_last_transport_error(monkeypatch, caplog):
     """全部候选都在摘除期内：一次尝试都没有，仍要落事件级日志且不换成泛化异常。"""
-    # 环境候选与回退地址同为一台：摘除后它不能再以回退身份被追加回来。
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://127.0.0.1:38084")
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
     http = _RecordingHTTP({"127.0.0.1:38084": httpx.ConnectError("refused")})
@@ -291,13 +285,13 @@ def test_all_candidates_suppressed_raises_last_transport_error(monkeypatch, capl
     with pytest.raises(httpx.ConnectError):
         first.get("/internal/dashboard/overview")
 
-    second = GsbClient("insight", caller_name="mgmt")   # 新实例，摘除表仍生效
+    second = GsbClient("insight", caller_name="mgmt")
     second._http = http
     with caplog.at_level(logging.ERROR, logger="devops-bot"):
         with pytest.raises(httpx.ConnectError):
             second.get("/internal/dashboard/overview")
 
-    assert len(http.calls) == 1           # 第二次一次都没打
+    assert len(http.calls) == 1
     events = [r.getMessage() for r in caplog.records if "GSB candidates suppressed" in r.getMessage()]
     assert len(events) == 1
     assert "http://127.0.0.1:38084:ConnectError" in events[0]
@@ -373,24 +367,24 @@ def test_half_open_probe_released_when_no_candidate_is_attempted(monkeypatch, ca
     client = GsbClient("runtime", caller_name="mgmt")
     client._http = http
     with pytest.raises(httpx.ConnectError):
-        client.get("/internal/runtimes")              # 打开熔断并摘除唯一候选
-    time.sleep(0.02)                                  # 冷却结束 → 下一次调用取得半开试探
+        client.get("/internal/runtimes")
+    time.sleep(0.02)
 
     with caplog.at_level(logging.ERROR, logger="devops-bot"):
-        with pytest.raises(httpx.ConnectError):        # 零次尝试，仍抛末次传输失败的类型
+        with pytest.raises(httpx.ConnectError):
             client.get("/internal/runtimes")
     assert len(http.calls) == 1
     assert client_mod._BREAKER["runtime"]["probe"] is False
 
     time.sleep(0.02)
-    assert client_mod._breaker_check("runtime")[0] is True     # 冷却后仍可再试探，不再永久拒绝
+    assert client_mod._breaker_check("runtime")[0] is True
 
 
 def test_half_open_probe_released_on_non_transport_error(monkeypatch):
     """半开调用中途抛非传输异常：试探权同样交还，不留在 True。"""
     monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
     monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
-    monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)    # 候选不被摘除，半开后仍会被尝试
+    monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)
     monkeypatch.setenv("GRAPE_RUNTIME_URL", "http://dead:38083")
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
 
@@ -408,7 +402,7 @@ def test_half_open_probe_released_on_non_transport_error(monkeypatch):
     client._http = http
     with pytest.raises(httpx.ConnectError):
         client.get("/internal/runtimes")
-    time.sleep(0.02)                                  # 冷却结束 → 半开
+    time.sleep(0.02)
 
     http.fail = False
     with pytest.raises(ValueError):

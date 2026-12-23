@@ -52,7 +52,7 @@ def clean_registry(monkeypatch):
         monkeypatch.delenv(_k, raising=False)
     from src.kernel.gsb import client as _client_mod
 
-    _client_mod.reset_candidate_state()      # 候选摘除/熔断是进程级状态，逐用例隔离
+    _client_mod.reset_candidate_state()
     _reset_registry()
     yield
     _client_mod.reset_candidate_state()

@@ -28,7 +28,6 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
         if repo_key and issue_number:
             # Issue #1741：同一 repo_key+issue_number 多行全量幂等恢复（只改状态，不插新卡）。
             # Issue #4238：failed 与 cancelled 同走恢复入口，恢复后回到 processing 并重派。
-            # Issue #6900：派发失败时按行快照回滚原终态（status/completed_reason/completed_at）。
             c.execute(
                 "SELECT id, status, completed_reason, completed_at FROM issue "
                 "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",

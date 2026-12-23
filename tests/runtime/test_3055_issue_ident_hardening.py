@@ -269,7 +269,6 @@ def test_other_repo_lookup_uses_runtime_read_port(monkeypatch):
     monkeypatch.setattr(rt, "read_one_any", _fail)
     with pytest.raises(IssueRepoLookupError):
         IssueRepoScope(REPO_KEY).other_repo_with_issue("77")
-    # 具名查询与 get_issue_bound_scene 同为 runtime 域读口；参数保持 substr 前缀语义
     assert seen == [("issue_other_repo_by_number",
                      (77, REPO_KEY, len("gitee") + 1, "gitee:"))]
 

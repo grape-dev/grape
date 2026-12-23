@@ -133,7 +133,7 @@ def test_hook_main_fallback_store_failure_keeps_degraded_marker(
     @contextlib.contextmanager
     def _fallback_boom():
         raise FileExistsError("fallback lock directory unavailable")
-        yield  # pragma: no cover
+        yield
 
     monkeypatch.setattr(lock_store, "fallback_tx", _fallback_boom)
     monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",
@@ -233,15 +233,12 @@ def test_normal_writable_store_lease_and_drift_pass_no_degrade(monkeypatch):
     assert first.get("holder", "").startswith("task-a:")
     assert first["expected_remote_sha"] == "remote-1"
 
-    # 同任务重入 = 续期成功
     again = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
     assert again["ok"] is True and not again.get("degraded")
 
-    # 另一任务被互斥阻断（真实校验失败，非降级）
     other = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-b")
     assert other["ok"] is False and other["reason"] == "branch_locked"
 
-    # 漂移判定：正常可写且 expected == remote → PASS
     verdict = bg.check_push_allowed(REPO_KEY, BRANCH, remote_sha="remote-1",
                                     expected_remote_sha="remote-1")
     assert verdict["allowed"] is True and verdict["reason"] == "ok"

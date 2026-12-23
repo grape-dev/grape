@@ -45,8 +45,6 @@ _EXC_REPR_MAX = 800
 _STACK_FRAMES = 20
 _STACK_LINE_MAX = 240
 
-# Issue #7003：5xx 响应通用文案的唯一来源——路由自构造 HTTPException(500)、
-# 全局兜底处理器与 run_webhook 入口共用同一文案，客户端口径不分叉。
 INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
 
 
@@ -87,9 +85,6 @@ def exception_log_fields(exc: BaseException) -> dict:
     }
 
 
-# Issue #6976：h11 在响应 send/EndOfMessage 阶段因客户端提前断开抛出的精确形态。
-# 仅白名单等值命中——``Too much data for declared Content-Length`` 等属服务端
-# 写超量的真实缺陷，必须仍走 500 + ERROR，不得借同类型被吞掉。
 _H11_CLIENT_ABORT_MESSAGES = frozenset({
     "Too little data for declared Content-Length",
 })
@@ -106,7 +101,7 @@ def is_client_abort_error(exc: BaseException) -> bool:
         return True
     try:
         import h11
-    except Exception:  # pragma: no cover - 无 h11 的环境无该形态可判
+    except Exception:
         return False
     if isinstance(exc, h11.LocalProtocolError) and str(exc) in _H11_CLIENT_ABORT_MESSAGES:
         return True
@@ -258,8 +253,6 @@ def install_exception_handlers(app: FastAPI) -> None:
         """
         detail = exc.detail
         headers = getattr(exc, "headers", None)
-        # status_code >= 500 统一经 log_api_error 落一条可诊断 ERROR（沿
-        # __cause__/__context__ 带出原始异常）；4xx 不落 ERROR。
         if exc.status_code >= 500:
             cause = exc.__cause__ or exc.__context__
             rid = log_api_error(request, exc, reason="http_exception_500", cause=cause)

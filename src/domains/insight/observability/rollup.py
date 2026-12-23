@@ -67,13 +67,9 @@ def snapshot_runtimes() -> Dict[str, int]:
     except Exception as e:
         log.warning(f"obs snapshot_runtimes failed: {e}")
         return {"inserted": inserted}
-    # 在线判定与行转换放在锁外：本函数与定时告警同节拍跑，持 db_lock 期间做长操作会拖住
-    # 同进程的 HTTP 处理（/internal/* 的读请求等在这把锁上）。
     from src.api.time_utils import normalize_event_time
     prepared: List[tuple] = []
     for rid, device, cpu, mem, disk, bw, health, status, last_seen in rows:
-        # 在线信号（SLO 可用率）：采样时刻心跳是否新鲜。时间口径按 UTC 解析，
-        # 解析不出/过期 → 0（"没证据在线"就不算在线，不自造 1），采样行照常落库。
         online = 0
         try:
             _ls = normalize_event_time(last_seen)
@@ -91,7 +87,7 @@ def snapshot_runtimes() -> Dict[str, int]:
                  float(bw or 0), int(health or 0), status or "", int(online))
             )
         except Exception:
-            continue        # 字段转换失败的脏行跳过，不影响本轮其它采样
+            continue
     try:
         with db_lock:
             c = db.cursor()

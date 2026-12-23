@@ -169,7 +169,6 @@ _RUNTIME_COLS = (
     "credential_uid",
     # Issue #5326：引擎级「是否参与广播」开关（1=参与，默认开）。补在队尾，既有下标不位移。
     "broadcast_enabled",
-    # Issue #7586：列表派生 install_state 的缺失原因（engine_health_ok 拒绝同源）。
     "backend_reason",
 )
 
@@ -3974,9 +3973,6 @@ _ANY_QUERIES: dict[str, str] = {
     # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
     'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
-    # 同 provider 他仓同号 Issue 的归属反查（A2A 跨仓访问守卫）。前缀相等用 substr，
-    # 不用 LIKE：provider 允许下划线，而 `_` 是 LIKE 的单字符通配 → `LIKE 'a_b:%'`
-    # 会误命中 `aXb:...`。issue 表归本域，跨域调用方只能经此读口，不得直连本域库。
     'issue_other_repo_by_number': (
         'SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? '
         'AND substr(repo_key, 1, ?) = ? LIMIT 1'),
@@ -9817,8 +9813,6 @@ def failed_event_gap_samples_any(repo_keys, legacy_prefix: str = "[legacy]",
     return rows
 
 
-# ── Issue #6727：错误族 PR 滞留巡检的生命周期行（insight/observability/pr_family）──
-# events 归 runtime 域；巡检在 insight 侧，取数统一走本原语，不在 insight 留 SQL。
 _PR_LIFECYCLE_KEY_CHUNK = 400
 
 

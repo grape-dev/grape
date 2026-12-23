@@ -526,11 +526,7 @@ pick_python() {
     fi
   done
   if command -v py >/dev/null 2>&1; then
-    # Windows py launcher 带 `-3` 参数，不能当可执行文件名传给 `"$PY" -m venv`；
-    # 解析成真实解释器路径再返回（路径可能含空格，调用方一律加引号）。
     _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
-    # 命令替换只去尾部换行、不去 CR：MSYS 下 py -3 输出带 CRLF，尾随 \r 让下面的
-    # 版本门禁以 127 失败并静默回落到 return 1（与 scripts/_guard_env.sh 同口径）。
     _py_exe="${_py_exe%$'\r'}"
     if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
       echo "$_py_exe"; return 0
@@ -800,8 +796,6 @@ log_line_watermark() {
   fi
 }
 
-# 注册判定证据：安装输出、安装目录落盘、journal 三处同一份文本——回滚之后仍能回答
-# 「哪一查失效」。systemd-cat 不可用（容器/nohup 主机）时只留前两处。
 log_registration_evidence() {
   printf '[install-worker] %s\n' "$*"
   printf '[install-worker] %s\n' "$*" >> "$INSTALL_DIR/data/registration-check.log" 2>/dev/null || true
@@ -1735,8 +1729,6 @@ EOF
   # worker-install-e2e B 档实测），普通档扩到 90s。
   _reg_timeout_loops=30
   [ "$CRED_TYPE" = "sandbox" ] && _reg_timeout_loops=80
-  # #7394 register-verify begin（tests/test_worker_install_verify_7394.py 抽取本段执行，勿改标记）
-  # 判活与停旧共用同一串限域模式，证据里打印的就是它。
   _own_cmd_pat="$(regex_escape_path "$VENV/bin/python").*-m ${WORKER_MODULE_PAT}"
   # [验证修复 2026-10-30 v3] v2 锚定 ExecMainStartTimestamp 仍误判一次(实例 22)——
   # restart 后属性填充有延迟, 轮询首刻取到空值 → 走回退旧相对窗口(已知会 miss)。
@@ -1805,7 +1797,6 @@ EOF
       log "New agent registration timed out and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
     fi
   fi
-  # #7394 register-verify end
 else
   # ---- 普通用户 或 容器环境（无 systemd）：nohup/setsid 后台启动 ----
   if [ "$ROOT_MODE" = "1" ] && ! _has_systemd; then

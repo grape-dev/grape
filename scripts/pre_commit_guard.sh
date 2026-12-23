@@ -10,9 +10,6 @@ set -u
 # 可用 GRAPE_GUARD_SKILL_DIR 环境变量覆盖为本地技能目录。
 SKILL="${GRAPE_GUARD_SKILL_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.grape/skills/org/production-architecture-guardian}"
 
-# Python 解释器 / 原生临时目录 / jq-free JSON 配方：与 pre_push_review.sh 共用（Issue #7595）。
-# 共享库按脚本自身目录定位，必须在 cd 之前解析：从子目录以相对路径调用时，
-# cd 之后 dirname "$0" 已指向错误位置。
 _GUARD_SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 . "$_GUARD_SCRIPT_DIR/_guard_env.sh"

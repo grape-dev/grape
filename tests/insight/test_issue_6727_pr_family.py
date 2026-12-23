@@ -11,16 +11,15 @@ import time
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/prfam6727"
 UID = 672701
 USER = {"id": UID, "username": "prfam6727-obs", "org_id": 0, "org_role": "owner"}
 
 NOW = time.time()
-#: 家族 PR 年龄（小时），对齐 VOD 只读复核的实测值。
 AGE_3451 = 4.5 * 24
 AGE_3157 = 6.1 * 24
 AGE_3450 = 4.5 * 24
@@ -85,7 +84,6 @@ def _family():
         "mergeable": False, "approval_reviewers": [],
         "mergeable_state": {"approval_reviewers_required_passed": False},
     }, _iso(AGE_3450), "#3450")
-    # 3612 用嵌套 webhook 形态，覆盖 pull_request 对象提取路径。
     _insert(3612, "pull_request_opened", {
         "pull_request": {
             "number": 3612,
@@ -99,13 +97,11 @@ def _family():
         "mergeable": True, "approval_reviewers": [],
         "mergeable_state": {"approval_reviewers_required_passed": False},
     }, _iso(AGE_3621), "#3621")
-    # 已合入 → 不进表。
     _insert(3500, "pull_request_merged", {
         "pr_number": 3500, "base": {"ref": "dev"}, "head": {"ref": "feat/issue-old"},
         "mergeable": True, "approval_reviewers": ["reviewer1"],
         "mergeable_state": {"approval_reviewers_required_passed": True},
     }, _iso(AGE_3612), "#3500")
-    # 新鲜且无阻塞码（评审人已指定/评审已过/无冲突/未超阈值）→ 在表、无告警。
     _insert(3700, "pull_request_opened", {
         "pr_number": 3700,
         "base": {"ref": "dev"}, "head": {"ref": "feat/issue-new"},
@@ -144,11 +140,9 @@ def test_children_annotated_blocked_on_parent():
     for r in children:
         assert r["parent_pr"] == 3451
         assert r["base"] == "dev-ljt"
-    # 3612 嵌套形态提取：mergeable=true → 无 conflict_passed 码
     r3612 = next(r for r in children if r["pr"] == 3612)
     assert "conflict_passed" not in r3612["blocking_codes"]
     assert "reviewers_not_assigned" in r3612["blocking_codes"]
-    # 无冲突子 PR 的动作方是评审侧
     assert r3612["needs_action_by"] == "maintainer"
 
 
@@ -218,7 +212,6 @@ def test_routes_end_to_end():
             rb = rr.json()
             assert rb["create_new"] is False
             assert rb["in_flight_prs"] == [3621]
-            # 越权 repo → 404（不区分不存在与无权限）
             r404 = cli.get("/api/obs/pr-family", params={"repo": "org/other"})
             assert r404.status_code == 404
     finally:
@@ -325,4 +318,4 @@ def test_promotion_requires_dev_base():
     out = _patrol()
     assert [p["pr"] for p in out["promotions"]] == [3992]
     row3991 = next(r for r in out["rows"] if r["pr"] == 3991)
-    assert row3991["parent_pr"] == 3990          # 堆叠关系仍标注
+    assert row3991["parent_pr"] == 3990

@@ -56,7 +56,6 @@ _RESULT_FAILED = "failed"
 _RESULT_FORCED = "forced"
 _RESULT_NOT_FOUND = "not_found"
 
-#: 会话子表：删除 ``session`` 前按 ``session_id`` 清空，避免孤儿行撑大库体。
 _SESSION_CHILD_TABLES = (
     "part", "session_message", "message", "session_input",
     "session_context_epoch", "todo", "session_share",
@@ -66,7 +65,6 @@ _metrics_lock = threading.Lock()
 _cleanup_counts: dict[str, int] = {}
 _bytes_freed_total = 0
 _failure_total = 0
-#: 最近一轮扫描快照（worker 端唯一真源，单测/巡检可直接读）。
 _snapshot: dict[str, Any] = {
     "opencode_state_db_bytes": 0, "opencode_state_db_wal_bytes": 0,
     "opencode_state_db_total_bytes": 0, "opencode_state_db_growth_bytes": 0,
@@ -90,8 +88,6 @@ class _ScanCache:
 
 _growth_state = _GrowthState()
 _SCAN_CACHE = _ScanCache()
-#: 值待定案：<undecided: 需要单进程状态库扫描耗时与调用频率测量>
-#: （登记于 docs/issue-5204/pending-values.md）。
 _SCAN_TTL = 60.0
 
 
@@ -406,7 +402,7 @@ def _backup_before_prune(db_path: str, backup_dir: str,
     try:
         result.backup_path = _backup_db(db_path, backup_dir)
         return True
-    except Exception as exc:  # noqa: BLE001 - 备份失败是显式失败结果，不吞异常
+    except Exception as exc:
         result.result = _RESULT_FAILED
         result.reason = "backup_failed"
         result.error = str(exc)[:300]
@@ -428,7 +424,7 @@ def _apply_and_finalize(conn: sqlite3.Connection, db_path: str,
             raise RuntimeError(f"integrity_after_failed: {result.integrity_after}")
         result.result = _RESULT_OK
         _record_cleanup(_RESULT_OK, result.freed_bytes)
-    except Exception as exc:  # noqa: BLE001 - 巡检失败需落结构化原因，不静默
+    except Exception as exc:
         result.result = _RESULT_FAILED
         result.error = str(exc)[:300]
         _record_cleanup(_RESULT_FAILED)
@@ -465,7 +461,7 @@ def prune_and_vacuum(db_path: str, options: Optional[PruneOptions] = None,
             return result
         try:
             conn = _connect(db_path)
-        except Exception as exc:  # noqa: BLE001 - 连接失败落结构化结果
+        except Exception as exc:
             result.result = _RESULT_FAILED
             result.error = f"open_failed: {exc}"
             _record_cleanup(_RESULT_FAILED)
@@ -484,7 +480,7 @@ def prune_and_vacuum(db_path: str, options: Optional[PruneOptions] = None,
         finally:
             try:
                 conn.close()
-            except Exception:  # noqa: BLE001 - 关闭失败不覆盖主结果
+            except Exception:
                 pass
 
 def scan_state_db_size(db_path: Optional[str] = None, now: Optional[float] = None) -> dict[str, Any]:
@@ -517,7 +513,6 @@ def metrics_snapshot(db_path: Optional[str] = None) -> dict[str, Any]:
         freed = int(_bytes_freed_total)
         failures = int(_failure_total)
     _snapshot.update({
-        # 命名口径：*_bytes = 主库文件；*_total_bytes = 主库 + WAL 合计。
         "opencode_state_db_bytes": float(scanned.get("db_bytes", 0)),
         "opencode_state_db_wal_bytes": float(scanned.get("wal_bytes", 0)),
         "opencode_state_db_total_bytes": float(scanned.get("bytes", 0)),
@@ -577,7 +572,6 @@ def check_state_db_size(db_path: Optional[str] = None,
         ),
     )
     if cleanup.result in (_RESULT_FAILED, _RESULT_SKIPPED):
-        # 失败/锁跳过时清 stamp，避免失败后 1 小时全部 throttle 扩大膨胀窗口。
         _clear_stamp(target)
     else:
         _write_stamp(target, current)
@@ -600,8 +594,6 @@ def check_state_db_size(db_path: Optional[str] = None,
             cleanup.forced_pruned_sessions, cleanup.backup_path, cleanup.after_bytes,
             snap.get("opencode_state_db_bytes_freed_total", 0))
         if cleanup.after_bytes > max_size:
-            # 强制回收后仍超阈值：保留/活跃会话撑住体积，只减不清——显式上报水位，
-            # 不把「仍在阈值上」伪装成「已恢复」。
             out.reason = "still_over_threshold"
             log.warning(
                 "OPENCODE_STATE_DB_STILL_OVER_THRESHOLD: db=%s after=%s max=%s "

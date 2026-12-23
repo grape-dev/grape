@@ -223,13 +223,6 @@ REASON_CODE_REMOTE_DRIFT = "guard_remote_drift"
 FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
 
-# ===================== Issue #7422 / #7196：阻断出口的结构化审计 =====================
-# 与 #7196 同一套事件名与原因码口径（PR #4080 合入后去重只留一套）：
-# - 事件 `branch_guard_fail_open`（已登记审计白名单，detail.fail_open=false 表阻断）；
-# - reason_code 区分根因：schema-missing（缺表，归 #7196）、
-#   lock_store_readonly（锁库只读，本单）、dependency-unavailable、runtime-error。
-# 守卫无法完成校验时推送结果为非成功态（Issue #7595），并显式标 DEGRADED + 写双通道
-# （stderr + 任务日志/审计）。
 REASON_CODE_SCHEMA_MISSING = "schema-missing"
 REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
 REASON_CODE_RUNTIME_ERROR = "runtime-error"
@@ -322,7 +315,7 @@ def _lock_store_module():
         return lock_store
     except ImportError:
         return None
-    except Exception as e:  # noqa: BLE001 - 旧路径仍需可用，但故障可观测
+    except Exception as e:
         _safe_debug(f"branch guard lock_store import failed: {e.__class__.__name__}: {e}")
         return None
 
@@ -937,8 +930,6 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             return _unverified_lease(repo_key, head_branch, key, port_name)
     if not acquired:
         if _lock_store_degraded():
-            # 降级库真实争用：runtime 锁原语在 fallback 库返回 False 而非抛异常，
-            # 必须按降级原因码落审计，不能报成普通 branch_locked（Issue #7595）。
             return _readonly_degraded_lease(
                 repo_key, head_branch, key, holder, expected_remote_sha,
                 message="分支守卫锁库只读（降级库中该分支租约仍被占用），推送被阻断"
@@ -1015,8 +1006,6 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
             _safe_debug(f"branch guard release skipped (port unbound) {repo_key}:{head_branch}: "
                         f"{e.__class__.__name__}: {e}")
             return
-        # Issue #7422：锁库只读时 release 走降级库（runtime 锁原语内部已切）；
-        # 万一仍只读也不得翻转已判定的推送结果，TTL 自然过期兜底。
         if _is_lock_store_readonly(e):
             _mark_lock_store_degraded(str(e), e.__class__.__name__)
             _safe_debug(f"branch guard release skipped (lock store readonly) "
@@ -2351,7 +2340,7 @@ def _is_missing_schema(exc: Exception) -> bool:
     try:
         from src.kernel.db_errors import missing_schema
         return bool(missing_schema(exc))
-    except Exception as e:  # noqa: BLE001 - 分类器不可用不影响放行判定
+    except Exception as e:
         _safe_debug(f"branch guard missing_schema classifier unavailable: "
                     f"{e.__class__.__name__}: {e}")
         return False
@@ -2362,7 +2351,7 @@ def _redact_fail_open(message: str) -> str:
     try:
         from src.domains.runtime.engine.payload_guard import redact
         return redact(str(message or ""))
-    except Exception:  # noqa: BLE001 - 脱敏不可用 → 不写原文
+    except Exception:
         return ""
 
 
@@ -2809,7 +2798,6 @@ def _hook_main(argv: list | None = None) -> int:
                 repo_key, pushed,
                 expected_remote_sha=_initial_expected(repo_key, pushed, remote_sha))
             if lease.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
-                # 锁库只读/降级一律阻断：stderr + 日志 + 审计，推送结果非成功态。
                 _emit_lock_store_degraded_alert(
                     repo_key, pushed, lease.get("reason", ""),
                     lease.get("exception_type", ""))

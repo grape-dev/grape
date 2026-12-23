@@ -68,7 +68,6 @@ def rt_db(tmp_path, monkeypatch):
     lock = threading.RLock()
     monkeypatch.setattr(rt, "db", conn, raising=True)
     monkeypatch.setattr(rt, "db_lock", lock, raising=True)
-    # dev 合入后心跳走 _runtime_cursor() -> session_manager.db + db_lock
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", conn, raising=True)
     monkeypatch.setattr(sm, "db_lock", lock, raising=True)

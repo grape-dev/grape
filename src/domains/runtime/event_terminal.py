@@ -9,11 +9,8 @@ Spec（Issue #2233）：事件进入终态时「状态与 completed_at 原子写
 from src.kernel.time_utils import utc_now_iso
 
 
-#: 终态 status 集合（completed_at 非空不变量适用，且回填迁移覆盖的范围）。
 TERMINAL_EVENT_STATUSES = ("completed", "failed", "cancelled", "timeout")
 
-#: `completed_at` 补空表达式（单个 `?` = 写入时刻）：两条终态写入路径共用，
-#: 表达式分叉会让「已有非空值不覆盖」在其中一处失效。
 COMPLETED_AT_FILL = ("completed_at=CASE WHEN completed_at IS NULL "
                      "OR completed_at='' THEN ? ELSE completed_at END")
 

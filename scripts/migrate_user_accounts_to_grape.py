@@ -1009,8 +1009,6 @@ def run_migration(dry_run: bool = False, force: bool = False,
     log.info(f"D32 migration: user_accounts → grape_accounts (dry_run={dry_run}, force={force})")
 
     if not _legacy_table_exists():
-        # 全新库判定分支：源表不存在时目标表必须可读（读失败=表缺失/DB 异常，上抛
-        # 使 /readyz 非 200）；可读则按无历史账号收尾，不置任何失败标记。
         with db_lock:
             db.cursor().execute("SELECT 1 FROM grape_accounts LIMIT 1").fetchone()
         log.info("D32 migration: 源表 user_accounts 不存在（全新库），无历史账号，跳过")

@@ -43,7 +43,6 @@ def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
     for name in ("pre_push_review.sh", "pre_commit_guard.sh"):
         text = (SCRIPTS / name).read_text(encoding="utf-8")
         assert '_guard_env.sh' in text, f"{name} 未复用共享环境库"
-        # 解释器链路只保留一份实现：脚本本体不再重复定义
         assert "_pick_py()" not in text and "_native_tmp()" not in text
         assert "$HOME/tmp" not in text and "testenv1" not in text
     assert "$HOME/tmp" not in lib
@@ -112,7 +111,6 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
 
     bindir = tmp_path / "only_py"
     bindir.mkdir()
-    # 路径含空格：py 启动器必须解析成真实解释器路径，且调用方加引号后可执行。
     spaced_dir = tmp_path / "dir with space"
     spaced_dir.mkdir()
     real_py = spaced_dir / "python3"
@@ -136,7 +134,6 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "spaced-ok"
 
-    # Windows 上 py launcher 输出走 CRLF：CR 必须被剥掉，否则含空格路径的 -x 判定失败、回落 return 1。
     fake_launcher.write_text(
         f'#!/bin/sh\nif [ "$1" = "-3" ] && [ "$2" = "-c" ]; then printf \'%s\r\n\' \'{real_py}\'; fi\n',
         encoding="utf-8")

@@ -109,7 +109,6 @@ def test_relay_post_passes_explicit_verify(monkeypatch, tmp_path):
 
     otel._default_relay_post("https://master.test/api/runtime/traces", b"x", {}, 5)
 
-    # 显式路径（非 True/None）时 requests 不再合并环境变量，本机路径无法劫持校验。
     assert captured["verify"] == _certifi_path()
     assert captured["verify"] != missing
     assert captured["verify"] is not True
@@ -204,7 +203,6 @@ def test_assembly_selfcheck_missing_ca_does_not_fail_fast(monkeypatch, tmp_path)
                         lambda: ["vcs_cards", "vcs_provider", "pipeline"])
     missing = str(tmp_path / "absent.pem")
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", missing)
-    # 让惰性 import certifi 失败 → 退回显式系统 CA，不回落 verify=True。
     monkeypatch.setitem(sys.modules, "certifi", None)
     fake_dir = tmp_path / "system-certs"
     fake_dir.mkdir()

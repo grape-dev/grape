@@ -3075,8 +3075,6 @@ function isBroadcastEnabled(rt) {
   if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
   return Number(rt.broadcast_enabled) !== 0
 }
-// Issue #7586：安装态按后端派生的 install_state 显示（旧后端无该字段时退回 installed 布尔），
-// 未安装时把后端稳定原因码映射到 i18n 文案，绝不直接把后端自由诊断文本拼进界面。
 function installReasonText(rt) {
   if (!rt) return ''
   const code = String(rt.reason_code || '')

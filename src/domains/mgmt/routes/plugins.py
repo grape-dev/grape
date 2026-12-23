@@ -545,8 +545,6 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
     # 用户数会低估（多场景共用一个插件只算一次/用户），agent 调用数依赖执行链路
     # 打点尚无稳定数据源；场景引用是当前可实时取准、语义最接近"被多少流水线在用"
     # 的口径，后续有执行打点后可叠加真实调用量。
-    # 锁内只取回原始行、锁外解析：解析耗时随场景数线性增长，留在 db_lock 内会耗尽
-    # 同进程其它前台请求的等锁预算，把它们推成 503（Issue #7514）。
     usage_map = {}
     try:
         with db_lock:

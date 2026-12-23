@@ -231,7 +231,6 @@ def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(mon
 
     caplog.set_level("DEBUG")
     out = service.audit_sourceless_cascade_compensations(window_hours=24)
-    # 互斥分桶：未被锁类打断的无源补偿只落在 build_unknown 桶，不再重复计 unattributed。
     assert out["buckets"]["unattributed"] == 0
     assert out["buckets"]["lock_aborted"] == 1
     assert out["buckets"]["deploy_lag"] == 0

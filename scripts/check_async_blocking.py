@@ -37,10 +37,9 @@ import json
 import sys
 from pathlib import Path
 
-# 同目录模块（ratchet_common）在「直接执行」与「按路径加载」两种入口下都要可解析
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import ratchet_common  # noqa: E402
+import ratchet_common
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"

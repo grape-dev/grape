@@ -37,8 +37,6 @@
 """
 from src.kernel.config import log
 
-# MySQL「已是字符串族」幂等达标口径（TEXT 也算——全新库 DDL 翻译后主键/核心表
-# org_id 为 TEXT，强转 VARCHAR 会破坏「全新库零改动」）
 _MYSQL_STRING_TYPES = ("char", "varchar", "tinytext", "text", "mediumtext", "longtext")
 _MYSQL_TEXT_TYPES = ("tinytext", "text", "mediumtext", "longtext")
 
@@ -219,7 +217,7 @@ class UuidPkMigration:
         # 其 user_id 族列由 uid_widen_cols 的 information_schema 扫描覆盖（INTEGER→VARCHAR(36)）
         if self.sqlite_uid_pk_cols:
             if _mysql_column_meta(c, self.pk_table, "id") is None:
-                return                  # 纯引用表：MySQL 侧无需动作
+                return
         if id_override is None:
             c.execute(
                 "SELECT COUNT(*) FROM information_schema.columns "
@@ -259,10 +257,8 @@ class UuidPkMigration:
             if targets:
                 conn.commit()
                 log.info(f"uuid-pk migration: widened {len(targets)} user-id cols -> VARCHAR(36) (MySQL)")
-        # ③ 显式按列目标型放宽（mysql_col_types 清单）
         if explicit:
             self._mysql_widen_explicit(c, conn)
-        # ④ 哨兵改写（MySQL 侧）
         if self.sentinel_rewrite_cols:
             self._mysql_rewrite_sentinels(c, conn)
 
@@ -275,27 +271,22 @@ class UuidPkMigration:
         for table, col, target in self.mysql_col_types:
             ttype = _mysql_table_type(c, table)
             if ttype is None:
-                continue                  # 表不在本库（三库分域的另一半），跳过
+                continue
             if ttype != "BASE TABLE":
                 log.info(f"uuid-pk migration (MySQL): {table} 非基表（跨域视图），"
                          f"跳过 {col} 转换（由 owner 域进程执行）")
                 continue
             row = _mysql_column_meta(c, table, col)
             if row is None:
-                continue                  # 列不在本库（_ensure_column 兜底前），跳过
+                continue
             nullable, dtype, max_len, default = row
             dtype = (dtype or "").lower()
             if _mysql_string_adequate(dtype, max_len, target):
-                continue                  # 已达标（幂等；全新库 TEXT 目标列原样保留）
+                continue
             suffix = " NOT NULL" if nullable == "NO" else ""
-            # 存量列的数值默认值（invited_by DEFAULT 0 一类）跟着列一起保留，否则
-            # 未显式赋值的 INSERT 从 0 变 NULL，哨兵口径不一致。TEXT 系列在 MySQL
-            # 上只接受表达式默认值（字面量 DEFAULT '0' 报 1101）——只对 VARCHAR 目标保留
             if default not in (None, "") and target.lower().startswith("varchar"):
                 suffix += f" DEFAULT '{default}'"
             self._dangerous_ddl(c, f"ALTER TABLE {table} MODIFY {col} {target}{suffix}")
-            # _destructive_ddl 对「已达目标态」错误码返回 True：该判定只看错误码、
-            # 不看列型，故 MODIFY 后必须复检列型（含长度），列型未变即 raise 不盖章。
             c.execute(
                 "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns "
                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
@@ -321,9 +312,9 @@ class UuidPkMigration:
         rewritten = 0
         for table, col in self.sentinel_rewrite_cols:
             if _mysql_table_type(c, table) != "BASE TABLE":
-                continue                  # 表不在本库 / 跨域视图（UPDATE 会穿透改写别域基表）
+                continue
             if _mysql_column_meta(c, table, col) is None:
-                continue                  # 列不在本库（_ensure_column 兜底前），跳过
+                continue
             c.execute(f"SELECT 1 FROM {table} WHERE {col}='0' OR {col} IS NULL LIMIT 1")
             if c.fetchone():
                 c.execute(f"UPDATE {table} SET {col}='' WHERE {col}='0' OR {col} IS NULL")
@@ -503,7 +494,6 @@ class UuidPkMigration:
         new_create = create_sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT",
                                         "TEXT PRIMARY KEY", 1)
         if new_create == create_sql:
-            # 裸 INTEGER PRIMARY KEY（rowid 别名，无 AUTOINCREMENT）存量写法
             new_create = _re.sub(r"(\bid\s+)INTEGER(\s+PRIMARY\s+KEY)", r"\1TEXT\2",
                                  create_sql, count=1)
         for col in uid_pk_cols:

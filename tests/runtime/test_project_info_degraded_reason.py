@@ -71,7 +71,6 @@ class TestNoSourceEmptyRepo:
             "src.domains.runtime.project_info.builder._fetch_latest_commit",
             lambda repo_key, owner, rname, token="": "",
         )
-        # worktree 准备被 mock 为失败：空仓判定必须发生在它之前，否则会得到错误原因码
         _patch_common(monkeypatch, codegraph=True, worktree=None)
         from src.domains.runtime.project_info.builder import build_project_info
         r = build_project_info("gitcode:org/test")
@@ -303,7 +302,6 @@ class TestAnalysisErrorAndUnknown:
         assert r == {"ok": False, "degraded": True, "reason": "lock lost during build"}
         meta = _read_meta()
         assert "lock lost" in meta.get("note", "")
-        # QA 复审：文档承诺 degraded=true 时 degraded_reason 非空 → lock lost 走 unknown 兜底
         assert meta["degraded_reason"] == "unknown"
 
     def test_scan_failure_marks_analysis_error(self, _tmp_workspace, monkeypatch):

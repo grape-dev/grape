@@ -34,7 +34,7 @@ def _clean():
         for t in ("agent_tasks", "events", "issue", "event_active_guard"):
             try:
                 c.execute(f"DELETE FROM {t} WHERE repo_key=?", (_REPO,))
-            except Exception:  # noqa: BLE001, S110
+            except Exception:
                 pass
         db.commit()
 

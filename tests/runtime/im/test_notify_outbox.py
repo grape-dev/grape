@@ -1112,7 +1112,6 @@ def test_single_process_entry_has_same_im_api_surface():
 
 
 
-# ------------------------------------------------ Issue #6642：运行期 DDL 幂等
 
 class _Rows:
     def __init__(self, rows):
@@ -1171,7 +1170,6 @@ def test_005_mysql_text_column_uses_prefix_index(monkeypatch, caplog):
     created_sql = conn.created[0]
     assert "`updated_at`(20)" in created_sql
     assert "`status`" in created_sql
-    # 第二次运行：索引已在位 → 不重建、不告警
     with caplog.at_level(logging.WARNING):
         assert m005.ensure_purge_index(conn) is False
     assert len(conn.created) == 1

@@ -161,7 +161,7 @@ def _ca_bundle_diagnostic() -> dict:
             "exists": bool(info.get("exists")),
             "fallback": bool(info.get("fallback")),
         }
-    except Exception:  # noqa: BLE001 - 诊断字段不得让自检崩溃
+    except Exception:
         return {"path": "", "source_var": "", "exists": False, "fallback": False}
 
 
@@ -193,7 +193,6 @@ def check_assembly(*, role: str = "", required_ports=None,
         "missing_ports": missing,
         "required_modules": _mods,
         "missing_modules": module_failures,
-        # 只记录诊断：不改 ok、不改 enforce()，缺失证书不得 fail-fast（Issue #7523）。
         "ca_bundle": _ca_bundle_diagnostic(),
         "hint": "；".join(hint_parts),
     }

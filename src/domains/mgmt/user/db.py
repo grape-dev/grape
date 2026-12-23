@@ -2436,9 +2436,6 @@ def _rebuild_webhook_with_bot_token(repo_key: str, bot_token: str, provider: str
         except Exception as _re:
             log.warning(f"_rebuild_webhook_with_bot_token: remove old webhook failed for {repo_key}: {_re}")
             # 删旧失败 → 不继续建新（旧 webhook 仍在，新建会创建第二个）
-            # 返回空串：调用方会清 webhook_secret 并写 bot token，
-            # 旧 webhook 的实际密码（旧 secret/token）与 DB 新值不匹配 → webhook 403
-            # 这是 loud fail（有日志），用户可 repair_host 恢复
             return ""
     # 用 bot token 建新 webhook（凭据形态由各 provider 端口内聚）
     try:
@@ -4201,7 +4198,6 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
                          _wh_id, repo_key),
                     )
             else:
-                # F4/D106：rc 单写平台的基线列更新（token 值不进列）
                 c.execute(
                     "UPDATE managed_repos SET host_user_id='', webhook_secret='', "
                     "bot_token_status='', webhook_id=? WHERE repo_key=?",

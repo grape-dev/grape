@@ -27,13 +27,12 @@ import time
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import install_worker_harness as harness  # noqa: E402
+import install_worker_harness as harness
 
 AGENT_MODULE = "src.domains.runtime.engine.agent"
 REGION_START = "# #7394 register-verify begin"
 REGION_END = "# #7394 register-verify end"
 
-# 真实 cmdline 形态：systemd ExecStart=$VENV/bin/python -m ${WORKER_MODULE}，无尾随参数。
 REAL_CMDLINE = "/opt/grape/.venv/bin/python -m " + AGENT_MODULE
 SAME_PREFIX_CMDLINES = (
     "/opt/grape/.venv/bin/python -m " + AGENT_MODULE + "_pool",
@@ -83,7 +82,6 @@ SYSTEMCTL_STUB = r"""systemctl() {
 }
 """
 
-# pgrep -f 用真实 ERE 语义匹配夹具 cmdline：被验证的是脚本里那串模式本身。
 PGREP_STUB = r"""pgrep() {
   local pat="" hit=0 line
   [ "$1" = "-f" ] || return 1
@@ -197,7 +195,6 @@ def _calls(path):
         return f.read()
 
 
-# ── 1. 模块正则 ─────────────────────────────────────────────────────────
 def test_pattern_matches_real_exec_start_and_excludes_same_prefix(tmp_path):
     """`$VENV/bin/python -m <module>`（无尾随参数）命中；同前缀模块不命中。"""
     script = _constants() + r"""
@@ -217,7 +214,6 @@ done
     assert "( |$)" in _constants(), "右边界必须以锚点形式进模式"
 
 
-# ── 2. check1：锚点回拨 ─────────────────────────────────────────────────
 def test_anchored_check_hits_when_start_ts_lags_registration_by_two_seconds(tmp_path):
     """注册行 22:30:00，ExecMainStartTimestamp 报 22:30:02（回填晚 2s）→ 回拨后命中。"""
     body, calls, _ = _verify_harness(
@@ -252,7 +248,6 @@ fi
     assert _run(script).stdout.strip() == "MISS", "正锚点必须切掉晚 2s 才出现的注册行"
 
 
-# ── 3. check2：宽窗 + 本实例存活 ────────────────────────────────────────
 def test_fallback_check_hits_when_anchored_window_misses(tmp_path):
     """锚定窗切掉注册行（start_ts 晚 90s），宽窗 + 本实例 venv 进程存活仍命中。"""
     body, calls, _ = _verify_harness(
@@ -309,7 +304,6 @@ def test_fallback_check_hits_a_live_instance_with_real_pgrep(tmp_path):
         proc.wait(timeout=10)
 
 
-# ── 4. check3：worker.log 与水位 ────────────────────────────────────────
 def test_worker_log_check_is_used_only_when_the_file_exists(tmp_path):
     """systemd 部署无 worker.log → 不参与判定；文件存在 → 按水位独立命中。"""
     body_missing, calls_missing, install_missing = _verify_harness(
@@ -338,7 +332,6 @@ def test_worker_log_check_is_used_only_when_the_file_exists(tmp_path):
     assert "ROLLBACK" not in log_present, log_present
 
 
-# ── 5. 回滚前的三查证据 ─────────────────────────────────────────────────
 def test_timeout_dumps_three_check_evidence_before_rollback(tmp_path):
     body, calls, install_dir = _verify_harness(
         tmp_path,
@@ -389,7 +382,6 @@ def test_timeout_with_failed_rollback_keeps_the_evidence(tmp_path):
     assert "<empty>" in log or "<unparsed" in log, f"start_ts 缺失必须如实标注: {log}"
 
 
-# ── 6. 常量复用点 ──────────────────────────────────────────────────────
 def _reuse_harness(tmp_path, *, modules=(), extra=""):
     """stop_own_worker / own_agent_pids / restore_upgrade_backup 的独立 harness。"""
     install_dir = str(tmp_path / "grape")

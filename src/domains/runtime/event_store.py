@@ -2162,7 +2162,7 @@ def _stale_candidate_page(stale_cut, lookback, page_size, after=None) -> list | 
                 if not row:
                     break
                 rows.append(row)
-    except Exception as e:  # noqa: BLE001 - 巡检失败不影响调度
+    except Exception as e:
         log.warning(f"detect_stale_running_events query failed: {e}")
         return None
     return rows
@@ -2180,7 +2180,7 @@ def _stale_probe_active(seqs) -> set | None:
     try:
         with _cleanup._sweep_cursor() as c:
             return _cleanup.event_seqs_with_active_tasks(c, seqs)
-    except Exception as e:  # noqa: BLE001 - 探活失败按「本轮不判定」处理
+    except Exception as e:
         log.warning(f"detect_stale_running_events liveness query failed: {e}")
         return None
 
@@ -2254,7 +2254,7 @@ def detect_stale_running_events(
         return []
     try:
         _cleanup.recover_stale_running_events([int(r[0]) for r in dead])
-    except Exception as e:  # noqa: BLE001 - 回收失败保留 running，下一轮重试
+    except Exception as e:
         log.warning(f"detect_stale_running_events recover failed: {e}")
     found = []
     for seq, repo_key, issue_id, agent_type, started_at in dead:
@@ -2275,7 +2275,7 @@ def detect_stale_running_events(
             _sc.execute(f"SELECT seq, status FROM events WHERE seq IN ({_ph})",
                         [f["seq"] for f in found])
             _status = {r[0]: str(r[1] or "") for r in _sc.fetchall()}
-    except Exception as e:  # noqa: BLE001 - 回读失败只影响 reclaimed 标记
+    except Exception as e:
         log.debug(f"detect_stale_running_events status reread failed: {e}")
     for item in found:
         item["reclaimed"] = _status.get(item["seq"], "") not in ("", "pending", "running")
@@ -2290,7 +2290,7 @@ def detect_stale_running_events(
                 f"{_stale_marker(item['seq'], item['agent_type'])} "
                 f"elapsed={item['elapsed_seconds']}s",
                 issue_id=item["issue_id"])
-        except Exception as _ae:  # noqa: BLE001
+        except Exception as _ae:
             log.warning(f"detect_stale_running_events audit failed: {_ae}")
     return found
 

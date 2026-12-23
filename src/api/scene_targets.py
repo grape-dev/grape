@@ -92,8 +92,6 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
     expected_scope,reason,suggestion,rebind_candidates}}。
     """
     from src.api.scene_skill_scope import evaluate
-    # Issue #6795：db_lock 锁超时类瞬时异常按降级放行（source=db_error），
-    # DB 抖动期 valid_targets 不塌缩；其余查询异常与非瞬时故障仍 fail-closed。
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
                       operator_id=operator_id, on_transient="allow",
                       cache=cache)

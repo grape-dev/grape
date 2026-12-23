@@ -20,7 +20,6 @@ from src.domains.runtime.engine import backend_capability as bc
 from src.domains.runtime.engine import os_adapter as oa
 
 
-# ── 切片 1：解析器收敛 ────────────────────────────────────────────────
 
 class TestEngineSearchPaths:
     @pytest.mark.parametrize("tail", [
@@ -34,12 +33,10 @@ class TestEngineSearchPaths:
         assert os.path.join(home, tail, "codex") in paths
 
     def test_npm_global_prefix_bin_present(self, monkeypatch):
-        # `npm prefix -g` 指出的 prefix 可能不在 ~/.npm-global（/usr/local、/opt/homebrew 等）
         monkeypatch.setenv("npm_config_prefix", "/opt/npm-prefix")
         assert os.path.join("/opt/npm-prefix", "bin", "codex") in oa.engine_search_paths("codex")
 
     def test_npm_global_prefix_from_probed_npm(self, monkeypatch):
-        # 无 env 覆盖时取 npm 自报 prefix；进程内缓存一次结果
         monkeypatch.delenv("npm_config_prefix", raising=False)
         monkeypatch.delenv("NPM_CONFIG_PREFIX", raising=False)
         monkeypatch.setitem(oa._NPM_PREFIX_CACHE, "prefix", "/opt/probed-prefix")
@@ -49,8 +46,6 @@ class TestEngineSearchPaths:
         assert os.path.join("/usr/local/bin", "codex") in oa.engine_search_paths("codex")
 
     def test_root_bun_bin_present(self):
-        # 仅验证 root 身份按 HOME 解析出的 bun 候选位（运行时搜索路径，非内网资产/路径泄漏）；
-        # 非 root 身份无权读取，候选位按 euid 条件加入。
         if not oa.is_windows() and hasattr(os, "geteuid") and os.geteuid() == 0:
             assert "/root/.bun/bin/codex" in oa.engine_search_paths("codex")
         else:
@@ -69,7 +64,6 @@ class TestProbeResolver:
         assert out["executable"] == "/fallback/codex"
 
     def test_find_cli_hits_usr_local_bin_on_narrow_path(self, monkeypatch):
-        # systemd 窄 PATH：shutil.which 解析不到，CLI 实际位于 /usr/local/bin
         monkeypatch.setattr(os, "environ", {**os.environ, "PATH": "/usr/bin:/bin"})
         monkeypatch.setattr(oa.shutil, "which", lambda cli: None)
         real_isfile = os.path.isfile
@@ -85,20 +79,17 @@ class TestProbeResolver:
         assert out["executable"] == "/usr/local/bin/codex"
 
     def test_gui_desktop_host_excluded(self, monkeypatch):
-        # 桌面 GUI 宿主（codearts.exe 落桌面安装根）不得被 fallback 目录扫描放行
         monkeypatch.setattr(oa, "is_gui_desktop_host",
                             lambda cli, path: path == "/usr/local/bin/codearts")
         monkeypatch.setattr(oa.shutil, "which", lambda cli: None)
 
         def fake_isfile(path):
-            # 只放行桌面宿主位，隔离本机 codearts 专属安装位的真实文件
             return path == "/usr/local/bin/codearts"
 
         monkeypatch.setattr(oa.os.path, "isfile", fake_isfile)
         assert oa.find_cli("codearts") == ""
 
 
-# ── 切片 2：终态分类 / 终态窗口 / 审计 / 脱敏 / 指标 ─────────────────
 
 import hashlib
 import logging
@@ -172,7 +163,6 @@ def _insert_worker_instance(cred_uid, device_name):
 
 
 def _row_full(rid):
-    # 当前 DDL 无 health 列（apply_runtime_state 内部走降级 UPDATE），只断言落库主语义
     with db_lock:
         row = db.cursor().execute(
             "SELECT installed, healthy, status, circuit_open_until, last_seen_at "
@@ -241,7 +231,6 @@ class TestTerminalUnavailable:
             now_ts = datetime.now(timezone.utc).timestamp()
             assert 3500 < until_ts - now_ts <= 3600, "终态窗口应为 3600s 而非 300s"
 
-            # 终态存续期内重复观测：熔断不续期、审计不加行、告警被折叠
             later = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
             self._observe(rid, f"{name} CLI not found in PATH", checked_at=later)
             _b, _r, _h, until2 = self._row(rid)
@@ -289,12 +278,10 @@ class TestTerminalUnavailable:
         name = f"vim-7586-{uuid.uuid4().hex[:6]}"
         rid = _insert_runtime_row(cid, name)
         try:
-            # 先开瞬时窗口，再在窗口未到期时进入终态：必须立刻切终态窗口并写一次审计
             self._observe(rid, "spawn pipe broken (transient)")
             self._observe(rid, f"{name} CLI not found in PATH")
             assert len([k for k, _ in _audit_kinds(rid)
                         if k == "backend_unavailable_terminal"]) == 1
-            # 终态窗口到期后重开只刷新 circuit，不再重复写审计
             past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
             with db_lock:
                 c = db.cursor()
@@ -339,7 +326,6 @@ class TestTerminalUnavailable:
             _cleanup_7586(cid)
 
 
-# ── 切片 3：installed=false 收敛到 engine_health_ok 单点 ─────────────
 
 from src.domains.runtime.engine import health as rh
 
@@ -349,7 +335,6 @@ class TestEngineHealthOkInstalled:
         fresh = datetime.now(timezone.utc).isoformat()
         assert rh.engine_health_ok(5, "online", 1, 0, fresh) is False
         assert rh.engine_health_ok(5, "online", 1, 1, fresh) is True
-        # 旧库/缺列 fail-open：None 视同已安装，与本地分支同尺
         assert rh.engine_health_ok(5, "online", 1, None, fresh) is True
 
     def test_local_branch_unchanged(self):
@@ -359,7 +344,6 @@ class TestEngineHealthOkInstalled:
     def test_shadow_counter_counts_denials(self):
         from src.domains.insight.observability import (
             ENGINE_INSTALL_DENIED, ENGINE_INSTALL_DENIED_METRIC)
-        # 生产可观测：Counter 注册在 insight registry 上（/metrics 出口），不是进程内私有计数
         assert ENGINE_INSTALL_DENIED_METRIC == "grape_engine_install_denied_total"
         before = ENGINE_INSTALL_DENIED._value.get()
         fresh = datetime.now(timezone.utc).isoformat()
@@ -372,8 +356,6 @@ class TestEngineHealthOkInstalled:
 
 class TestHasVerifiedExecutorInstalledConvergence:
     def test_remote_installed_false_denied_from_fresh_row(self):
-        # R1：生产认领链传 status/last_seen_at → 只消费 engine_health_ok，远端
-        # installed=0 即时拒绝，不被健康分 30s TTL 缓存放过；NULL 仍 fail-open。
         from src.domains.runtime.engine.service import _has_verified_executor
         fresh = datetime.now(timezone.utc).isoformat()
         assert _has_verified_executor(
@@ -386,7 +368,7 @@ class TestHasVerifiedExecutorInstalledConvergence:
 
 class TestRegisterHeartbeatInstalledConvergence:
     def test_register_installed_false_derives_offline(self):
-        import asyncio  # noqa: F401
+        import asyncio
         from probe_state_support import FakeRequest
         from src.domains.runtime.routes.runtime import RuntimeRegBody, runtime_register
         cid, _uid = _insert_credential_with_uid()
@@ -426,7 +408,6 @@ class TestRegisterHeartbeatInstalledConvergence:
                 c.execute("UPDATE agent_runtimes SET installed=0, healthy=0, "
                           "status='offline' WHERE id=?", (rid,))
                 db.commit()
-            # 心跳批量 online 更新不得点亮 installed=false 的行
             ok = {name: {"status": "ok", "latency": 1.0,
                          "last_probe": "2026-12-19T10:00:01+00:00",
                          "error": "", "backend_status": "available"}}
@@ -440,7 +421,6 @@ class TestRegisterHeartbeatInstalledConvergence:
             _cleanup_7586(cid)
 
 
-# ── 切片 4：僵尸软归档幂等 + 列表 install_state ──────────────────────
 
 class TestSoftArchiveZombie:
     def test_soft_archive_idempotent_and_no_delete(self):
@@ -452,7 +432,7 @@ class TestSoftArchiveZombie:
             with db_lock:
                 c = db.cursor()
                 es.soft_archive_zombie_runtime(c, rid, name)
-                es.soft_archive_zombie_runtime(c, rid, name)   # 重入：不得产生新审计行
+                es.soft_archive_zombie_runtime(c, rid, name)
                 db.commit()
             row = _row_full(rid)
             assert row["status"] == "offline"
@@ -492,7 +472,6 @@ class TestRuntimeListInstallState:
             assert rows[rid_m]["install_state"] == "missing"
             assert rows[rid_m]["reason"] == "codex CLI not found in PATH"
             assert rows[rid_o]["install_state"] == "installed"
-            # NULL installed（旧库/缺列）与 engine_health_ok 同一 fail-open 口径
             assert rows[rid_n]["install_state"] == "installed"
         finally:
             _cleanup_7586(cid)
@@ -521,7 +500,6 @@ class TestAgentRuntimesApiInstallState:
             assert rows[rid_m]["install_state"] == "missing"
             assert rows[rid_m]["reason"] == "codex CLI not found in PATH"
             assert rows[rid_m]["installed"] is False
-            # NULL installed 与 engine_health_ok 同一 fail-open 口径（列表不得报未安装）
             assert rows[rid_n]["install_state"] == "installed"
             assert rows[rid_n]["installed"] is True
         finally:

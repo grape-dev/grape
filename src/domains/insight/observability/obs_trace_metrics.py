@@ -13,8 +13,8 @@ from __future__ import annotations
 
 try:
     from prometheus_client import Counter, Histogram
-except Exception:  # pragma: no cover - worker 包路径
-    from src.domains.insight.observability import Counter, Histogram  # noqa: F401
+except Exception:
+    from src.domains.insight.observability import Counter, Histogram
 
 LOCK_HOLD_METRIC = "grape_obs_trace_lock_hold_seconds"
 STAMP_ROWS_METRIC = "grape_obs_trace_stamp_rows_total"
@@ -23,7 +23,6 @@ LOCK_OPS = ("timeline", "stamp_batch", "manual_stamp")
 STAMP_TRIGGERS = ("startup", "background", "manual")
 STAMP_OUTCOMES = ("ok", "failed")
 
-# 桶覆盖 2.5s 告警线、5s 看门狗上限与 10s 超限档
 _LOCK_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)
 
 _lock_hist = None

@@ -5120,8 +5120,6 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
             except Exception as _ape:
                 log.warning(f"Pipeline: PR subscription redispatch skill path resolve "
                             f"failed for sid={_qa_sid}: {_ape}")
-        # Issue #6706：本函数就是 PR 订阅卡片的重派入口（人工/运维发起），
-        # 跳过有界重试判定，保证熔断后仍可人为重开。
         _enqueue_pipeline_task(repo_key, seq, "qa", _be, qa_skill, _extra_evt,
                                _qa_sid, _qa_skill_path, _engine_id, _pseudo_id,
                                pool_engine_ids=_pool_ids or "", user_id=_sub_uid,
@@ -10193,7 +10191,6 @@ def _is_pr_sub_card_node(issue_id, evt) -> bool:
     return bool(str((evt or {}).get("_pr_sub_scene_id") or "").strip())
 
 
-# 连败现算取哪些终态行：节点执行的全部终态（failed/timeout 计入连败，其余表示复位）。
 _CARD_NODE_TERMINAL_STATUSES = ("failed", "timeout", "completed", "cancelled", "superseded")
 
 
@@ -10224,7 +10221,7 @@ def _card_node_failure_rows(repo_key, card_id, agent_type, before_seq, window=No
             return [{"seq": r[0], "status": r[1] or "", "failure_info": r[2] or "",
                      "completed_at": r[3] or "", "event_type": r[4] or ""}
                     for r in c.fetchall()]
-    except Exception as e:  # noqa: BLE001 - 读账失败按无历史处理（不拦派发）
+    except Exception as e:
         log.warning(f"Pipeline: card node retry account read failed seq={before_seq} "
                     f"card={card_id} node={agent_type}: {e}")
         return []
@@ -10253,7 +10250,7 @@ def _declare_circuit_awaiting_input(repo_key, card_id, text) -> None:
         if not _res.get("changed") and _res.get("reason") not in ("", "already_awaiting_input"):
             log.warning(f"Pipeline: card node circuit awaiting_input skipped card={card_id} "
                         f"reason={_res.get('reason')}")
-    except Exception as e:  # noqa: BLE001 - 状态迁移失败不影响熔断结论
+    except Exception as e:
         log.warning(f"Pipeline: card node circuit awaiting_input failed card={card_id}: {e}")
 
 
@@ -10274,9 +10271,6 @@ def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision
     _info = {
         "error_code": _code,
         "phase": "dispatch_gate",
-        # failure_info 的字段集由 agents.failure_info 收口重建，自定义键会被丢弃；
-        # 因此机器可读的计数/退避明细随 whitelisted 的 recovery（恢复指引）落库，
-        # 与 result 里的人类可读文案一起供事件中心与值班定位。
         "recovery": (f"consecutive_failures={int(decision.get('consecutive') or 0)} "
                      f"limit={int(decision.get('limit') or 0)} "
                      f"retry_after_seconds={int(decision.get('retry_after_seconds') or 0)} "
@@ -10289,12 +10283,12 @@ def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision
         from src.domains.runtime.event_store import update_event_status
         update_event_status(seq, "failed", result=_text, failure_info=_info,
                             repo_key=repo_key, issue_id=card_id)
-    except Exception as e:  # noqa: BLE001 - 收口失败仍要拦住派发
+    except Exception as e:
         log.warning(f"Pipeline: card node retry gate close event failed seq={seq}: {e}")
     try:
         from src.domains.runtime.pipeline_failure_notify import record_terminal_receipt
         record_terminal_receipt(repo_key, card_id, agent_type, seq, kind="failed", reason=_text)
-    except Exception as e:  # noqa: BLE001 - 回执失败不影响拦截结论
+    except Exception as e:
         log.warning(f"Pipeline: card node retry gate receipt failed seq={seq}: {e}")
     log.error(
         f"Pipeline: card node retry gate blocked seq={seq} card={card_id} "
@@ -10329,12 +10323,11 @@ def _card_node_retry_decision(repo_key, seq, agent_type, issue_id, evt):
                          f"limit={_limit}")
             return None
         return decision
-    except Exception as e:  # noqa: BLE001 - 门禁异常放行，不阻断派发
+    except Exception as e:
         log.warning(f"Pipeline: card node retry gate skipped (degraded) seq={seq}: {e}")
         return None
 
 
-#: 到点重派待办：同一 (repo, 卡片, 节点) 只挂一条，避免同一节点叠出多条 timer。
 _card_node_retry_pending: set = set()
 _card_node_retry_pending_lock = threading.Lock()
 
@@ -10360,7 +10353,7 @@ def _card_node_event_superseded(repo_key, card_id, agent_type, seq) -> bool:
                 f"AND seq>? AND {_node_filter} LIMIT 1",
                 (repo_key, card_id, agent_type, int(seq or 0)) + _node_params)
             return bool(c.fetchone())
-    except Exception as e:  # noqa: BLE001 - 读不到按已取代处理（fail-closed）
+    except Exception as e:
         log.warning(f"Pipeline: card node retry supersede check failed seq={seq}: {e}")
         return True
 
@@ -10408,7 +10401,7 @@ def _run_card_node_backoff_retry(params: dict) -> bool:
     try:
         from src.domains.runtime.pr_merged_sre_retry import claim_for_redispatch
         _claimed = claim_for_redispatch(seq)
-    except Exception as e:  # noqa: BLE001 - 抢占失败保持 failed，等下一次派发判定
+    except Exception as e:
         log.warning(f"Pipeline: card node backoff retry claim failed seq={seq}: {e}")
         return False
     if not _claimed:
@@ -10416,7 +10409,7 @@ def _run_card_node_backoff_retry(params: dict) -> bool:
         return False
     try:
         _enqueue_pipeline_task(**params)
-    except Exception as e:  # noqa: BLE001 - 重放失败已由派发链路自身收口
+    except Exception as e:
         log.warning(f"Pipeline: card node backoff retry dispatch failed seq={seq}: {e}")
         return False
     return True

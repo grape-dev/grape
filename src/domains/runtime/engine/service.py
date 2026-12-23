@@ -6852,7 +6852,7 @@ def _expected_code_version() -> str:
     try:
         from src.api.db_setup import get_min_code_version
         return str(get_min_code_version() or "").strip()
-    except Exception:  # noqa: BLE001 - 期望版本读取失败按缺失处理，不阻断巡检
+    except Exception:
         return ""
 
 
@@ -6866,7 +6866,7 @@ def build_deploy_state() -> dict:
     try:
         from src.api.code_version import current_code_version
         _ver = str(current_code_version() or "")
-    except Exception:  # noqa: BLE001 - 版本探测失败按缺失处理，不阻断巡检
+    except Exception:
         _ver = ""
     _expected = _expected_code_version()
     _ver_key = _version_key(_ver)
@@ -6952,9 +6952,6 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
         _SOURCELESS_ALERTED_SEQS.update(_seqs)
     _deploy = build_deploy_state()
     _state = _deploy.get("state") or "build_unknown"
-    # 各桶互斥：未被锁类打断的无源补偿按部署结论只归入一桶。只有 deploy_lag
-    # 能说明「修复未部署」（构建落后于期望），build_unknown 是判不了，deployed
-    # 下仍无源才是收敛路径的真回归。
     _unattributed = len(_seqs)
     _buckets = {
         "unattributed": _unattributed if _state == "deployed" else 0,
@@ -7187,7 +7184,7 @@ def _cascade_last_failure_is_lock(event_seq) -> bool:
         with _CASCADE_FAIL_LOCK:
             _st = _CASCADE_FAIL_STATE.get(int(event_seq))
             return bool(_st and _st.get("lock"))
-    except Exception:  # noqa: BLE001 - 状态异常不得阻断收敛
+    except Exception:
         return False
 
 
@@ -7293,7 +7290,7 @@ def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bo
     """
     try:
         _ok = _write_cascade_failure_phase(cursor, event_seq, reason=reason)
-    except Exception as _e:  # noqa: BLE001 - 归因写入失败不得拆掉终态提交
+    except Exception as _e:
         log.warning(f"_persist_cascade_failure_phase: failed for seq={event_seq}: {_e}")
         return False
     if not _ok:
@@ -7357,7 +7354,6 @@ def _persist_cascade_failure_phase_deferred(event_seq, *, reason: str = "") -> b
     在锁外，不延长任何一次持锁。写失败只影响归因字段，不影响任务终态。最终失败
     升为结构化告警——归因丢失本身就是故障。
     """
-    # 首次尝试委托 _persist_cascade_failure_phase（锁内只尝试一次的同一实现）。
     try:
         with db_lock:
             _c0 = _rt_db.cursor()
@@ -7365,7 +7361,7 @@ def _persist_cascade_failure_phase_deferred(event_seq, *, reason: str = "") -> b
                 _rt_db.commit()
                 return True
             _rt_db.rollback()
-    except Exception:  # noqa: BLE001 - 交给下方按锁类分流重试
+    except Exception:
         try:
             _rt_db.rollback()
         except Exception:
@@ -7382,11 +7378,11 @@ def _persist_cascade_failure_phase_deferred(event_seq, *, reason: str = "") -> b
             try:
                 _ok = _write_cascade_failure_phase(_c, event_seq, reason=reason)
                 _rt_db.commit()
-            except Exception as _e:  # noqa: BLE001 - 交由下方按锁类分流
+            except Exception as _e:
                 _exc = _e
                 try:
                     _rt_db.rollback()
-                except Exception:  # noqa: BLE001 - 回滚失败不掩盖首个异常
+                except Exception:
                     pass
         if _exc is None:
             if _ok:
@@ -7755,8 +7751,6 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         status=_task_status, exit_code=_event_exit, result=_result,
                         failure_info=_fi, stalled=stalled)
                     _fi.update(_terms)
-                    # Issue #6869：显式未收敛归因必须自证——保留机器码并标明这不是
-                    # 「原始回报丢失」，发布校验据此分桶，而不是与真·无源混计。
                     if _cascade_attr:
                         _fi["error_code"] = _cascade.ERROR_CODE_CASCADE_CONVERGE
                         _fi["phase"] = _cascade.FAILURE_PHASE_CASCADE_CONVERGE

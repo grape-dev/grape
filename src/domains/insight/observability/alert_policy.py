@@ -40,10 +40,6 @@ SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
 AGG_MODES: Tuple[str, ...] = ("none", "rule", "period")
 
-# ---------------------------------------------------------------- 联合事故判定（Issue #6809）
-# 「全局 db_lock 长持有 + 网关多上游同时 5xx」必须同时满足才构成事故：单看 5xx
-# 会把上游自身故障（如 beta 502 专项 #6750）误归因到锁；单看锁长持有不足以证明
-# 已外显成事故。阈值固定为本单验收口径，后续迭代再配置化。
 
 JOINT_HTTP_5XX_THRESHOLD = 1000.0
 JOINT_LOCK_OVER_S = 120.0

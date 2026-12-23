@@ -50,9 +50,7 @@ from src.kernel.task_states import ACTIVE_TASK_STATUSES  # noqa: E402
 # 的未完成事务（架构守护 3.0 B1：撕裂事务 / sqlite 下写丢）。
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
 
-# 同因计数归一与指数退避的实现只有 failure_accounting 一处：autopilot 执行记账与
-# 卡片节点重派共用它，本模块只委托，不另存一份算数。
-from src.domains.runtime.engine import failure_accounting as _failure_accounting  # noqa: E402
+from src.domains.runtime.engine import failure_accounting as _failure_accounting
 
 # Issue #3897：失败 exec 的 cause 里 agent 输出尾行截断长度（单行日志可读、可 grep）
 _SCHEDULER_INTERVAL = 60
@@ -1582,8 +1580,6 @@ def _cron_period_seconds(cron_expr: str) -> int:
 
 
 def _compute_backoff_next_run(cron_expr: str, consecutive_failures, now=None) -> str:
-    # 退避计算委托 failure_accounting（唯一实现）；基数仍是 cron 周期，封顶同常量。
-    # 计数缺省按 1 计（与既有口径一致：无计数时也要推开一个基数周期）。
     _now = now if now is not None else _scheduler_now()
     delay = _failure_accounting.compute_backoff_seconds(
         max(int(consecutive_failures or 1), 1),
@@ -3576,8 +3572,6 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "",
              _repo_key, _issue_id, _skill, _skill_id, _skill_files, _cwd,
              _env_extra) = row
             errs = parse_task_errors(_errors)
-            # Issue #7159：回炉即新一轮执行，确认轮次随之归零——残留的
-            # NO_PROGRESS_HEARTBEAT_ALIVE 会让新执行的第一次巡查直接判成「轮次用尽」。
             errs = [e for e in errs
                     if not (isinstance(e, dict)
                             and e.get("error_code") == "NO_PROGRESS_HEARTBEAT_ALIVE")]
@@ -5093,8 +5087,6 @@ async def scheduler_loop():
                     len(_overlaps))
         except Exception as _ov:
             log.warning(f"Autopilot concurrent-running sweep error: {_ov}")
-        # Issue #7435：单条在途超时巡检——非轨迹 running 超阈（默认 2h）且无在途任务时
-        # 独立告警 + 审计 + 按清扫器路径回收；单轮有界（LIMIT），失败只告警不阻断调度。
         try:
             from src.domains.runtime.event_store import detect_stale_running_events
             _stale = await asyncio.to_thread(detect_stale_running_events)

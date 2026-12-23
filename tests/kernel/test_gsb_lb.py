@@ -144,7 +144,6 @@ def test_random_returns_permutation(monkeypatch):
     registry.register_service("mgmt@hd002", "http://10.0.0.1:38081")
     registry.register_service("mgmt@vod", "http://10.0.0.2:38081")
 
-    # 本机端口不可达：回退地址不进轮转（有注册表候选时只要求可探测）
     monkeypatch.setattr("src.kernel.gsb.client._probe_reachable", lambda *a, **k: False)
     client = _client(strategy="random", monkeypatch=monkeypatch)
     candidates = client._candidates()

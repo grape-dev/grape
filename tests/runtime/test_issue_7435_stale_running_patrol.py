@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Issue #7435：并发 running 巡检剔除系统留痕事件 + 单条在途超时巡检。
 
 回归背景（现网实测）：``runtime_retry`` / ``runtime_stalled`` 等留痕行由
@@ -171,7 +170,6 @@ class TestStaleRunningPatrol:
         assert status == "failed", (status, result)
         assert "中断" in result
         assert len(_skips("stale_running")) == 1
-        # 窗内重复扫描不重复刷审计
         detect_stale_running_events(threshold_seconds=7200)
         assert len(_skips("stale_running")) == 1
 

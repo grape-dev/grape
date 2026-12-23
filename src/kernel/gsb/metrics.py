@@ -16,7 +16,6 @@ _CLIENT_REQUESTS: Any = None
 _CLIENT_DURATION: Any = None
 # Issue #6742：非幂等写在读相位超时后既不能重试也不能判定，单独计数。
 _WRITE_AMBIGUOUS: Any = None
-# 自检失败与连续失败轮数：自检失败此前只有 WARNING，告警与健康视图都看不到。
 _SELFTEST_FAILURES: Any = None
 _SELFTEST_CONSECUTIVE: Any = None
 _SELFTEST_FAILING: Any = None
@@ -68,23 +67,18 @@ def install(registry: Any) -> None:
             ["service", "path", "gsb_instance", "err", "method"],
             registry=registry,
         )
-        # 自检失败要能被告警通道与健康视图读到，只留在日志里等于看不见。
         _SELFTEST_FAILURES = Counter(
             "gsb_selftest_failures_total",
             "GSB selftest probe failures.",
             ["service", "method"],
             registry=registry,
         )
-        # 连续失败轮数用 Gauge 而不是 rate()：自检周期可配，rate 窗口会随周期漂移，
-        # 轮次语义只有进程自己数得准。成功一轮即归零。
         _SELFTEST_CONSECUTIVE = Gauge(
             "gsb_selftest_consecutive_failures",
             "Consecutive GSB selftest rounds that failed for a service.",
             ["service"],
             registry=registry,
         )
-        # 「连续 N 轮失败」这一判定由进程按自检模块的阈值给出，告警规则只读结果：
-        # 规则里再写一遍阈值，两处就会各自漂移。
         _SELFTEST_FAILING = Gauge(
             "gsb_selftest_failing",
             "GSB selftest currently failing for a service (1 = failing).",

@@ -34,8 +34,6 @@ FAILURE_PHASE_CASCADE_CONVERGE = "cascade_converge"
 #: 同事务收敛失败归因的错误码（落 events.failure_info.error_code）。
 ERROR_CODE_CASCADE_CONVERGE = "CASCADE_CONVERGE_FAILED"
 
-#: 补偿 result 里「未收敛原因」的字段前缀（Issue #6869：显式未收敛归因的自证标记，
-#: 发布校验据此把锁类打断与真·无源分桶）。
 UNCONVERGED_REASON_MARKER = "未收敛原因="
 
 #: 单次终态回报内部的短退避重试次数与基值（秒）；可用同名环境变量覆盖。
@@ -51,13 +49,7 @@ CASCADE_ATOMIC_RETRY_MAX_SECONDS = 1.0
 #: 退避抖动比例（±）：副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
 CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.5
 
-# ===== 行锁类错误（1205/1213）的独立退避预算（Issue #6869）=====
-#: 可重试的锁类错误码：1205 行锁等待超时、1213 死锁回滚。
 LOCK_WAIT_ERROR_CODES = (1205, 1213)
-#: 锁类重试的总墙钟预算、单次退避基值与上限、尝试次数上限。
-#: 计次重试的最坏总退避 ≈1.55s，而生产行锁等待以数十秒计——按次重试会在锁释放
-#: 前就耗尽，任务终态与事件终态因此分裂。预算只决定「还值不值得再试一次」，退避
-#: 仍发生在调用方的 db_lock/event_lock 之外，不增加任何一次持锁时长。
 CASCADE_LOCK_RETRY_SECONDS = 30.0
 CASCADE_LOCK_RETRY_BASE_SECONDS = 0.5
 CASCADE_LOCK_RETRY_MAX_SECONDS = 5.0

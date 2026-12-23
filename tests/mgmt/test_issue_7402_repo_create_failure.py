@@ -22,12 +22,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
+import pytest
+from fastapi import HTTPException
 
-from src.domains.mgmt.routes import _vcs_error_map  # noqa: E402
-from src.domains.mgmt.routes import repos as repos_mod  # noqa: E402
-from src.domains.mgmt.user.repo_manager import (  # noqa: E402
+from src.domains.mgmt.routes import _vcs_error_map
+from src.domains.mgmt.routes import repos as repos_mod
+from src.domains.mgmt.user.repo_manager import (
     UpstreamAPIError,
     UpstreamTimeoutError,
 )
@@ -47,7 +47,7 @@ class _LogRecorder:
     def _record(self, level, message, args):
         try:
             self.lines.append((level, message % args if args else message))
-        except Exception:  # noqa: BLE001 - 格式串异常也要留证据
+        except Exception:
             self.lines.append((level, str(message)))
 
     def error(self, message, *args, **kwargs):
@@ -127,7 +127,6 @@ def _call(provider="gitcode"):
     return create_new_repo(body, user)
 
 
-# === 1. 归因日志：字段齐全 + 原文脱敏 ===
 
 
 def test_upstream_5xx_logs_structured_error_and_maps_502(monkeypatch):
@@ -192,7 +191,6 @@ def test_shared_map_warning_does_not_leak_token(monkeypatch):
         assert "access_token=" not in line, f"映射日志泄露 query 凭据: {line}"
 
 
-# === 2. 分类语义 ===
 
 
 def test_upstream_400_passes_through_with_readable_message(monkeypatch):
@@ -246,8 +244,8 @@ def test_gitlab_err_dict_conflict_maps_409(monkeypatch):
 
 
 @pytest.mark.parametrize("body, expected", [
-    ('{"message":"path is invalid"}', 422),                      # 参数校验：同码透传
-    ('{"message":"path has already been taken"}', 409),          # 重名：命中文本才归冲突
+    ('{"message":"path is invalid"}', 422),
+    ('{"message":"path has already been taken"}', 409),
 ])
 def test_upstream_422_conflict_requires_already_exists_text(monkeypatch, body, expected):
     """422 也承载参数/路径校验失败，不能无条件当成同名仓库。"""
@@ -287,7 +285,6 @@ def test_timeout_maps_504_uncertain_without_retry(monkeypatch):
     assert slept == []
 
 
-# === 3. 有界重试 ===
 
 
 def test_rate_limited_retries_twice_then_returns_429(monkeypatch):
@@ -361,7 +358,6 @@ def test_non_dict_create_response_is_explicit_failure(monkeypatch):
     assert len(calls) == 1, "认不出响应时不能盲重试"
 
 
-# === 4. 建仓前同名预检 ===
 
 
 def _created():
@@ -386,8 +382,8 @@ def test_precheck_hit_returns_409_without_create_call(monkeypatch):
 
 
 @pytest.mark.parametrize("precheck", [
-    {"lookup_error": RuntimeError("lookup boom")},   # 预检调用失败
-    {"precheck_info": {}},                            # 查不出仓库身份（空载荷）
+    {"lookup_error": RuntimeError("lookup boom")},
+    {"precheck_info": {}},
 ])
 def test_precheck_failure_degrades_and_creates(monkeypatch, precheck):
     calls, _, _ = _wire(monkeypatch, _created, **precheck)

@@ -143,7 +143,6 @@ def rotate_copytruncate(path: str, *, max_bytes: int | None = None,
             return False
         if os.path.getsize(path) < max(0, int(limit)):
             return False
-        # 备份位移：.N → .N+1（丢弃最旧），再把当前内容复制为 .1，最后原地清零。
         for idx in range(keep - 1, 0, -1):
             src = f"{path}.{idx}"
             dst = f"{path}.{idx + 1}"
@@ -153,7 +152,6 @@ def rotate_copytruncate(path: str, *, max_bytes: int | None = None,
                 except OSError:
                     pass
         shutil.copyfile(path, f"{path}.1")
-        # copytruncate：原地截断，O_APPEND 写者继续从当前 EOF（0）追加，不丢后续行。
         with open(path, "r+", encoding="utf-8", errors="ignore") as fh:
             fh.truncate(0)
         return True

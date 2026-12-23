@@ -145,7 +145,6 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #5484：完成时点缺交接（仓库维度计数）
                           "completed_no_handoff",
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
-                          # 迁移合并后全集（含 #6274/#6742/#6809/#4471）
                                                     "task_stuck",
                           "task_failure_rate",
                           "task_timeout",

@@ -380,10 +380,8 @@ def strip_provider_prefix(owner: str) -> str:
 # Issue #4087：仓库身份畸形输入的结构化错误码（出站前硬校验统一口径）。
 REPO_IDENTITY_ERR_INVALID = "INVALID_REPO_FULL_NAME"
 REPO_IDENTITY_ERR_OWNER_IS_BOT = "REPO_OWNER_IS_BOT"
-# Issue #7596：owner 命中顶层 API 资源词（ghost /repos/pulls/get 根因）。
 REPO_IDENTITY_ERR_OWNER_RESERVED = "REPO_IDENTITY_RESERVED_WORD"
 
-# 顶层 API 资源词：不得作为仓库属主段（仅校验 owner；repo 名如 get/pulls 合法）。
 _RESERVED_OWNER_SEGMENTS = frozenset({
     "repos", "issues", "pulls", "api", "v5", "user", "orgs",
     "search", "commits", "branches", "milestones", "projects",

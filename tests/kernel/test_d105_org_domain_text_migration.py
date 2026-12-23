@@ -154,10 +154,8 @@ class TestOrgDomainTextNormalize:
         org_idx = {r[0] for r in c.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='organization'").fetchall()}
         assert "sqlite_autoindex_organization_1" in org_idx  # UNIQUE(slug) 跨重建不丢
-        # 表达式默认值跨重建不丢（PRAGMA 反推会丢括号，DDL 原文改造才保得住）
         ddl = c.execute("SELECT sql FROM sqlite_master WHERE name='organization'").fetchone()[0]
         assert "datetime('now')" in ddl
-        # UNIQUE(org_id, user_id) 复合约束仍在 DDL 里
         member_ddl = c.execute("SELECT sql FROM sqlite_master WHERE name='org_member'").fetchone()[0]
         assert "UNIQUE" in member_ddl.upper()
 
@@ -251,8 +249,6 @@ class TestOrgDomainTextNormalize:
         assert set(mig.sentinel_rewrite_cols) == required
         assert set(_ORG_TEXT_COLS) == required
         assert len(_ORG_ID_TABLES) == 13
-        # MySQL 目标型口径：主键/唯一键成员 VARCHAR(36)（TEXT 不能进索引/主键 1170），
-        # 核心表 org_id 用 TEXT（与全新库 ADD COLUMN org_id TEXT 一致）
         mysql_types = {(t, c): tgt for t, c, tgt in mig.mysql_col_types}
         for pair in (("organization", "id"), ("organization", "owner_id"),
                      ("org_member", "org_id"), ("org_member", "invited_by"),
@@ -262,7 +258,6 @@ class TestOrgDomainTextNormalize:
             assert mysql_types[(t, "org_id")] == "TEXT", t
         for t in ("grape_t_org_dispatch", "grape_t_org_context"):
             assert mysql_types[(t, "org_id")] == "TEXT", t
-        # 危险 DDL 钩子必须接入 db_setup._destructive_ddl（cleanup 门槛）
         from src.api import db_setup as _ds
         assert mig.destructive_ddl_hook == _ds._destructive_ddl
         # 运行时兜底补列 DDL 必须声明 TEXT 哨兵 ''（隔离环境建不齐可选表，用源码守卫）
@@ -287,16 +282,13 @@ class TestNewCapabilitiesDefaultOff:
         db, c = _legacy_db(tmp_path)
         UuidPkMigration(pk_table="organization").run(db)
         db.commit()
-        # 主键重建照旧（id TEXT PK）
         assert _decl(c, "organization", "id").upper() == "TEXT"
-        # 引用列不做亲和归一、哨兵不改写
         assert _decl(c, "org_member", "org_id").upper() == "INTEGER"
         assert _decl(c, "managed_repos", "org_id").upper() == "INTEGER"
         assert c.execute("SELECT COUNT(*) FROM managed_repos WHERE org_id=0"
                          ).fetchone()[0] == 1
         assert c.execute("SELECT COUNT(*) FROM org_member WHERE invited_by=0"
                          ).fetchone()[0] == 1
-        # owner_id 也不随主键重建改亲和（仅显式声明 sqlite_text_affinity_cols 才改）
         assert _decl(c, "organization", "owner_id").upper() == "INTEGER"
 
 
@@ -344,7 +336,6 @@ class TestDestructiveDdlHook:
         with pytest.raises(RuntimeError, match="门槛拦下|cleanup"):
             build(lambda c_, ddl, kind_hint="cleanup": False).run(db)
         db.rollback()
-        # 旧表原样：主键未重建（RENAME 未执行），数据未动
         assert _decl(c, "organization", "id").upper() == "INTEGER"
         assert c.execute("SELECT COUNT(*) FROM organization").fetchone()[0] == 2
         assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE "
@@ -414,7 +405,6 @@ def test_new_ddl_declares_text(tmp_path, monkeypatch):
         decl_id = _decl(c, "organization", "id")
         assert decl_id.strip().upper() == "TEXT", decl_id
     assert not bad, f"新 DDL 未字符串亲和化: {bad}"
-    # 全新库迁移三态自检行已达标 → 零数据写入
     before = db.total_changes
     _uuid_pk_org_domain_migration().run(db)
     with db_lock:
@@ -504,7 +494,6 @@ def test_sqlite_legacy_migration_uses_declarative_and_skips_mysql(tmp_path, monk
                  if r[1] == "org_id"), "")
     assert decl.strip().upper() == "TEXT", decl
     conn.close()
-    # MySQL 后端：历史迁移已盖章，直接返回、零改动
     monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
     conn2 = _mk_sqlite(tmp_path, name="orgfn_ms.db")
     monkeypatch.setattr(db_setup, "db", conn2)
@@ -546,7 +535,7 @@ class _ScriptedCursor:
             row = self.column_rows.get(key, ("YES", "int", None, "0"))
             self._rows = [row]                      # 存量 int 列（可覆写）
         elif "information_schema.columns" in sql and "CHARACTER_MAXIMUM_LENGTH" in sql:
-            self._rows = [self.recheck_row]         # 类型复检
+            self._rows = [self.recheck_row]
         elif "information_schema.columns" in sql:
             self._rows = [("int",)]                 # 列存在性探测
         return self

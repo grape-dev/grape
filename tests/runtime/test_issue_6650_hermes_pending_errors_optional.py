@@ -17,8 +17,8 @@ if SRC_DIR not in sys.path:
 
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-import src.domains.runtime.agents.hermes_acp as ha  # noqa: E402
-from src.domains.runtime.agents.sandbox.backends.api import (  # noqa: E402
+import src.domains.runtime.agents.hermes_acp as ha
+from src.domains.runtime.agents.sandbox.backends.api import (
     TransportClosed,
 )
 

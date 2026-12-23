@@ -44,13 +44,8 @@ CAPACITY_COOLDOWN_MAX_SECONDS = max(
 #: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
 #: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
-# Issue #7586：CLI 永久缺失是终态而非瞬时故障——终态窗口独立于瞬时熔断常量
-# （RUNTIME_BACKEND_CIRCUIT_SECONDS 300s 指数退避），need_open 只在首次进入
-# 终态或本窗口到期时重开，终态存续期内心跳只刷新原因，不再按 300s 续期熔断。
 TERMINAL_UNAVAILABLE_REOPEN_SECONDS = max(
     1, int(os.environ.get("RUNTIME_BACKEND_TERMINAL_SECONDS", "3600")))
-#: 终态归因 reason_class：与 enospc/disk_io_error 等瞬时/环境类互斥，
-#: 指标 grape_engine_probe_failure_total{reason="cli_missing"} 据此与瞬时分列。
 TERMINAL_REASON_CLASS = "cli_missing"
 #: 认领后未建立会话的引擎短期黑名单前缀。与后端不可用区分只用于审计/冷却口径：
 #: 两者都经同一熔断字段（circuit_open_until）排除认领，跨主控共享且到期自动恢复。
@@ -63,9 +58,6 @@ NO_SESSION_COOLDOWN_MAX_SECONDS = max(
     NO_SESSION_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_MAX_SECONDS", "600")))
 
-# Issue #6708：探活失败按 host+engine+reason 归因限流。冷却到期不等于需要再喊一次
-# ——同一原因在一个更宽的观察窗口内只完整告警一次，其余只累计计数；窗口内仍照常
-# 刷新状态/递增 strikes，摘流行为不变。
 PROBE_WARN_DEDUPE_SECONDS = max(
     1.0, float(os.environ.get("PROBE_WARN_DEDUPE_SECONDS", "1800")))
 _PROBE_WARN_DEDUPER = WindowDeduper(PROBE_WARN_DEDUPE_SECONDS)
@@ -73,8 +65,6 @@ _PROBE_REASON_LOCK = threading.Lock()
 _PROBE_REASON_COUNTS: dict[str, int] = {}
 _PROBE_REASON_SUPPRESSED = 0
 
-# ``eio`` 只按独立 token 匹配：裸子串会命中文案里恰好含 e/i/o 连写的无关片段
-# （引擎名、路径段等），误归 disk_io_error。
 _EIO_TOKEN_RE = re.compile(r"(^|[^a-z0-9])eio([^a-z0-9]|$)")
 
 
@@ -123,8 +113,6 @@ def _runtime_locator(c, runtime_id: int) -> dict:
     except Exception:
         pass
     out["credential"] = _mask_credential(cred_uid)
-    # 实例名取 worker 上报的可读 device_name；instance_key 是宿主机+工作目录哈希，
-    # 只在老 worker 未报 device_name 时兜底（否则告警里只有一串不可读哈希）。
     try:
         row = c.execute(
             "SELECT device_name, instance_key FROM grape_t_worker_instances "
@@ -147,8 +135,6 @@ def classify_probe_failure_reason(reason: str) -> str:
     text = str(reason or "").strip().lower()
     if not text:
         return "other"
-    # Issue #7586：CLI 自身缺失是终态（补装前不会自愈），必须先于容量类判定，
-    # 否则文案里夹带的路径/IO 词会被误归瞬时桶、终态窗口与告警分列失效。
     if is_cli_missing_reason(text):
         return TERMINAL_REASON_CLASS
     if ("no space left" in text or "enospc" in text
@@ -177,7 +163,7 @@ def _record_probe_observation(reason_class: str, host: str = "") -> None:
     try:
         from src.domains.insight.observability import record_engine_probe_failure
         record_engine_probe_failure(reason=reason_class, host=host)
-    except Exception:  # noqa: BLE001 - 指标出口不可用不影响主链路
+    except Exception:
         pass
     with _PROBE_REASON_LOCK:
         _PROBE_REASON_COUNTS[reason_class] = _PROBE_REASON_COUNTS.get(reason_class, 0) + 1

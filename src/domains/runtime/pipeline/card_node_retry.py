@@ -25,19 +25,12 @@ from src.domains.runtime.engine.failure_accounting import (
     next_consecutive,
 )
 
-#: 默认上限：同一卡片同一节点连续同因失败达该次数即熔断。
 DEFAULT_RETRY_LIMIT = 3
 
-#: 事件终态里算作「失败」的状态（timeout 也是没跑成的失败终态）。
 FAILURE_STATUSES = ("failed", "timeout")
 
-#: 同维度里不是「节点执行」的事件（失败回执、审计、告警摘录等）。它们带着
-#: ``completed`` 终态写进同一 (卡片, 节点) 维度，若参与连败链会把链误判成「已复位」，
-#: 让熔断永不触发。
 NON_NODE_EVENT_TYPES = ("runtime_blocked", "admin_action", "receipt", "system_note")
 
-#: 本策略自己拦下派发时写入的 error_code。计数时必须显式跳过这些行，否则
-#: 「被拦下的派发」会被当成又一次失败，逼着计数自增把卡片永久锁死（自回吐陷阱）。
 GATE_ERROR_CODE_BACKOFF = "CARD_RETRY_BACKOFF"
 GATE_ERROR_CODE_CIRCUIT = "CARD_RETRY_CIRCUIT"
 GATE_ERROR_CODES = (GATE_ERROR_CODE_BACKOFF, GATE_ERROR_CODE_CIRCUIT)
@@ -133,10 +126,10 @@ def account_from_rows(rows) -> dict:
     for row in ordered:
         status = str(row.get("status") or "").strip()
         if status not in FAILURE_STATUSES:
-            break                      # 最近一条终态不是失败 → 连败链已复位
+            break
         code = error_code_of(row.get("failure_info"))
         if consecutive and code != last_code:
-            break                      # 换了原因的失败不算同一条连败链
+            break
         consecutive = next_consecutive(last_code, consecutive, code)
         if consecutive == 1:
             last_code = code
@@ -201,7 +194,6 @@ def evaluate(account: dict, now: datetime | None = None, *,
     _since = _parse_ts((account or {}).get("last_failed_at"))
     out["backoff_seconds"] = delay
     if _since is None:
-        # 时间不可解析 → 不拿不可信的窗口拦派发（计数与熔断仍然生效）。
         return out
     until = _since + timedelta(seconds=delay)
     out["backoff_until"] = until.isoformat()

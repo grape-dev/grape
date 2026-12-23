@@ -13,7 +13,6 @@ import pytest
 
 import scripts.migrate_user_accounts_to_grape as mig
 
-# user_accounts 全量列集（_migrate_user_accounts 的 SELECT 契约）
 _UA_COLUMNS = [
     "id INTEGER PRIMARY KEY", "username TEXT", "password_hash TEXT",
     "nickname TEXT", "token_version INTEGER", "gitcode_id TEXT",
@@ -30,7 +29,6 @@ _GRAPE_COLUMNS = [
     "updated_at TEXT",
 ]
 
-# 阶段 2 关联表清单（缺表会让 _update_related_tables 直接抛错）
 _RELATED = {
     "user_repos": "user_id", "chat_conversations": "user_id",
     "organization": "owner_id", "org_member": "user_id",
@@ -81,7 +79,6 @@ def test_fresh_install_no_legacy_table_skips(d32):
     assert id_map == {}
     assert d32.execute("SELECT COUNT(*) FROM grape_accounts").fetchone()[0] == 1
 
-    # 幂等：重复执行同样正常结束
     assert mig.run_migration(False) == {}
 
 
@@ -105,7 +102,6 @@ def test_legacy_table_migrates_and_idempotent(d32):
     migrated = d32.execute("SELECT migrated FROM user_accounts WHERE id=1").fetchone()[0]
     assert migrated == 1
 
-    # 幂等：重复执行不产生重复账号
     mig.run_migration(False)
     count = d32.execute("SELECT COUNT(*) FROM grape_accounts WHERE username='alice'").fetchone()[0]
     assert count == 1
@@ -124,7 +120,6 @@ def test_ensure_migrated_column_ignores_only_duplicate(d32, monkeypatch):
     d32.execute(f"CREATE TABLE user_accounts ({', '.join(_UA_COLUMNS)})")
     d32.commit()
 
-    # 首次添加成功，重复添加（duplicate column）被忽略
     mig._ensure_migrated_column()
     mig._ensure_migrated_column()
     has_col = d32.execute(
@@ -132,7 +127,6 @@ def test_ensure_migrated_column_ignores_only_duplicate(d32, monkeypatch):
     ).fetchone()
     assert has_col is not None
 
-    # 其他异常必须上抛（不得无差别吞掉）
     class Boom(Exception):
         pass
 

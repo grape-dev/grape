@@ -24,28 +24,17 @@ from src.kernel.config import log
 PR_STATUS_OK = "ok"
 PR_STATUS_MISSING = "pr_missing"
 
-#: 退避档位（秒），按失败次数递进，末档封顶。
 PR_READ_BACKOFF_SECONDS = (300, 900, 3600)
 
-#: 资源不存在的状态码；401/403/422 是凭据/参数域，不入本台账。
 RESOURCE_ABSENCE_STATUSES = frozenset({404, 410})
 
-#: 连续失败达到该次数标记 pr_missing；``GRAPE_PR_MISSING_THRESHOLD`` 覆写。
 DEFAULT_PR_MISSING_THRESHOLD = 3
 
-#: 同一键最小写台账间隔（秒）。
 NOTE_MIN_INTERVAL_SECONDS = 30.0
 
-#: 进程内缓存 TTL（秒）。
 STATE_CACHE_TTL_SECONDS = 30.0
 
-#: 进程内缓存硬上限（防御异常高基数调用方导致常驻 worker 内存单调增长）。
-#: 值待定案：<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>
-#: （登记于 docs/issue-5204/pending-values.md）；可用环境变量覆盖，非法值回落 4096。
 STATE_CACHE_MAX_ENTRIES = 4096
-#: 写台账节流表的容量上限，同 STATE_CACHE_MAX_ENTRIES 档位；
-#: 值待定案：<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>
-#: （登记于 docs/issue-5204/pending-values.md）；可用环境变量覆盖，非法值回落 4096。
 NOTE_THROTTLE_MAX_ENTRIES = 4096
 
 
@@ -194,7 +183,7 @@ def _read_row(row_id: str) -> Optional[dict]:
                 "FROM grape_t_pr_read_ledger WHERE id=?",
                 (row_id,))
             row = c.fetchone()
-    except Exception as exc:  # noqa: BLE001 - 台账不可用只降级，不影响读路径
+    except Exception as exc:
         log.debug(f"pr_read_ledger: read failed {row_id}: {exc}")
         return None
     if not row:
@@ -247,7 +236,7 @@ def _write_row(row_id: str, fields: dict) -> bool:
                     (row_id, *vals))
             db.commit()
         return True
-    except Exception as exc:  # noqa: BLE001 - 写失败保持进程内状态
+    except Exception as exc:
         log.debug(f"pr_read_ledger: write failed {row_id}: {exc}")
         return False
 
@@ -277,7 +266,7 @@ def _list_rows(repo_key: str, *, pr_number: Any = None,
                 "FROM grape_t_pr_read_ledger WHERE " + " AND ".join(where),
                 tuple(params))
             rows = c.fetchall() or []
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug(f"pr_read_ledger: list failed {rk}: {exc}")
         return []
     out = []
@@ -433,7 +422,7 @@ def note_pr_failure(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
     try:
         from src.kernel import pr_read_metrics as _metrics
         _metrics.observe_failure(rk, pr, op, status_code)
-    except Exception as _metric_exc:  # noqa: BLE001 - 指标失败不得改变读路径语义
+    except Exception as _metric_exc:
         log.debug(f"pr_read_ledger: metric observe skipped: {_metric_exc}")
     now_ts = _now_ts(now)
     if _throttled(row_id, now_ts):
@@ -492,7 +481,7 @@ def note_pr_recovery(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
     if row is not None:
         try:
             removed = _delete_rows(rk, row_id=row_id)
-        except Exception as exc:  # noqa: BLE001 - 恢复路径写失败只降级，不改变成功响应
+        except Exception as exc:
             log.debug(f"pr_read_ledger: recovery delete failed {rk}#{pr}: {exc}")
     with _CACHE_LOCK:
         mono = time.monotonic()

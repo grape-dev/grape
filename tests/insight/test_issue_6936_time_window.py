@@ -18,9 +18,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import logs as lg  # noqa: E402
-from src.domains.insight.observability import plugin_audit as pa  # noqa: E402
-from src.domains.insight.observability.time_window import (  # noqa: E402
+from src.domains.insight.observability import logs as lg
+from src.domains.insight.observability import plugin_audit as pa
+from src.domains.insight.observability.time_window import (
     InvalidTimeRange,
     normalize_bound,
     resolve_window,
@@ -30,7 +30,6 @@ UID = 9963
 REPO = "gitcode:org/tw-mine"
 MARK = "tw6936"
 
-# 固定刻（测试库为 sqlite 后端：无偏移输入按 UTC 解释）
 T0 = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
 ROWS_TS = [T0, T0 + timedelta(minutes=30), T0 + timedelta(minutes=60)]
 
@@ -86,17 +85,14 @@ def _seed_calls():
     ])
 
 
-# ---------------------------------------------------------------- helper 契约
 
 def test_normalize_bound_offset_forms_equivalent():
-    # 同一刻三种写法 → 同一 UTC ISO；无偏移在 sqlite 测试后端下按 UTC 解释
     z = "2026-12-15T12:01:06+00:00"
     assert normalize_bound("2026-12-15T20:01:06+08:00", "since") == z
     assert normalize_bound("2026-12-15T07:01:06-05:00", "since") == z
     assert normalize_bound("2026-12-15T12:01:06Z", "since") == z
     assert normalize_bound("2026-12-15 12:01:06", "since") == z
     assert normalize_bound("2026-12-15T12:01:06", "since") == z
-    # 空输入 → None
     assert normalize_bound("", "since") is None
     assert normalize_bound(None, "until") is None
 
@@ -121,12 +117,10 @@ def test_resolve_window_returns_utc_pair():
     assert until == "2026-12-15T13:00:00+00:00"
 
 
-# ---------------------------------------------------------------- obs logs 读侧
 
 def test_logs_same_instant_local_and_utc_identical():
     _grant(REPO)
     _seed_logs()
-    # 窗口取中间一行（12:30Z）：+08:00 写法与 Z 写法必须同 total/items
     local = lg.query(_user(), since="2026-12-15T20:15:00+08:00",
                      until="2026-12-15T20:45:00+08:00")
     utc = lg.query(_user(), since="2026-12-15T12:15:00Z",
@@ -135,7 +129,6 @@ def test_logs_same_instant_local_and_utc_identical():
     assert [i["id"] for i in local["items"]] == [i["id"] for i in utc["items"]]
     assert local["since"] == "2026-12-15T12:15:00+00:00"
     assert local["until"] == "2026-12-15T12:45:00+00:00"
-    # -05:00 / 无偏移同样等价
     neg = lg.query(_user(), since="2026-12-15T07:15:00-05:00",
                    until="2026-12-15T07:45:00-05:00")
     naive = lg.query(_user(), since="2026-12-15 12:15:00", until="2026-12-15 12:45:00")
@@ -155,7 +148,6 @@ def test_logs_relative_window_resolves_recent_rows():
     res = lg.query(_user(), since="1h")
     assert res["total"] == 1 and res["items"][0]["msg"].endswith("recent")
     assert res["since"] is not None and res["since"].endswith("+00:00")
-    # until 相对时间同样按 now−时长收口（#5039：不再当字面串返回全量）
     res2 = lg.query(_user(), until="1h")
     assert res2["total"] == 1 and res2["items"][0]["msg"].endswith("old")
 
@@ -180,7 +172,6 @@ def test_logs_invalid_window_raises():
         lg.query(_user(), until="forever")
 
 
-# ---------------------------------------------------------------- plugin-calls 读侧
 
 def test_plugin_calls_same_instant_local_and_utc_identical():
     _grant(REPO)
@@ -217,7 +208,6 @@ def test_plugin_calls_invalid_window_raises():
         pa.query(_user(), since="not-a-time")
 
 
-# ---------------------------------------------------------------- 路由 400 契约
 
 def test_routes_invalid_window_returns_400():
     from fastapi.testclient import TestClient
@@ -236,7 +226,6 @@ def test_routes_invalid_window_returns_400():
                 r = cli.get(path, params=params)
                 assert r.status_code == 400, (path, params, r.text)
                 assert "since" in r.text or "until" in r.text
-            # 合法带偏移窗口仍 200（路由直通归一）
             r = cli.get("/api/obs/logs",
                         params={"since": "2026-12-15T20:00:00+08:00",
                                 "until": "2026-12-15T21:00:00+08:00"})

@@ -134,7 +134,6 @@ def _wire_hook(monkeypatch, db_obj=None):
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
 
-# ========== 入口① push hook：缺表/只读/依赖 均非成功态 + 原因码 + 审计 ==========
 
 def test_hook_missing_table_is_schema_missing_blocked(monkeypatch, capsys):
     _wire_hook(monkeypatch, _MissingTableDB())
@@ -182,7 +181,6 @@ def test_hook_missing_dependency_is_non_success(monkeypatch, capsys):
     assert detail["fail_open"] is False
 
 
-# ========== 入口② 租约获取：只读/依赖/争用 均 fail-closed ==========
 
 def test_acquire_readonly_returns_non_success_with_reason(monkeypatch):
     _wire_db(monkeypatch)
@@ -270,7 +268,6 @@ def test_acquire_lock_table_missing_returns_schema_missing(monkeypatch):
     assert detail["head_branch"] == BRANCH
 
 
-# ========== 入口③ 漂移校验：状态查询异常不得当空状态放行 ==========
 
 def test_check_push_allowed_state_error_is_blocked_with_reason_code(monkeypatch):
     def _boom(*a, **k):
@@ -366,7 +363,6 @@ def test_repush_guarded_push_keeps_guard_reason_code(monkeypatch):
     assert body["reason_code"] == "schema-missing"
 
 
-# ========== 入口④ 降级库回落：进入本地库仍写原因码+审计+非成功 ==========
 
 def test_degraded_store_fallback_is_blocked_and_audited(monkeypatch, capsys):
     _wire_hook(monkeypatch)

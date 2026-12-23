@@ -1012,13 +1012,7 @@ WATCHDOG_PERIOD_ENV = "DB_LOCK_WATCHDOG_S"
 WATCHDOG_DEDUP_ENV = "DB_LOCK_WATCHDOG_DEDUP_S"
 _WATCHDOG_STACK_FRAMES = 15
 
-# ===== 采样 sink（Issue #6809）=====
-# 看门狗命中本身已是「持锁超过 DB_LOCK_WATCHDOG_HOLD_S 的结构性事实」，但过去只进
-# 日志（Loki 事后检索）。采样 sink 把每次命中以结构化 dict 交给注册方（insight 侧
-# 聚成 10min 窗口桶），单测注入内存 sink。emit 全程 try/except：sink 写库失败丢弃
-# 该条采样，绝不把看门狗线程拖死或把异常带回持锁路径。
 
-#: 采样回调列表；元素为 callable(dict)。
 _SAMPLE_SINKS: list = []
 
 
@@ -1053,7 +1047,7 @@ def _emit_hold_sample(owner: str, rid: str, held: float, depth: int) -> None:
     for fn in list(_SAMPLE_SINKS):
         try:
             fn(sample)
-        except Exception as _se:  # pragma: no cover - sink 失败绝不影响看门狗
+        except Exception as _se:
             _dbg.debug("db_lock hold sample sink failed: %s", _se)
 
 

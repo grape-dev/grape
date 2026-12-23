@@ -381,12 +381,6 @@ class _RelayBackoffPolicy:
             self._warned = False
 
 
-# Issue #7523：relay 的 TLS CA 必须显式解析，不能依赖 requests 隐式合并环境变量。
-# 根因是宿主机把 REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE 指向开发者本机 venv 的 certifi
-# 路径（生产不存在），requests 合并后 cert_verify 抛 OSError，整批 span 被丢弃。
-# 显式 verify=<存在的路径> 时 requests 不再合并这两个环境变量；只有环境路径确实
-# 有效才采用它，否则退回运行机 certifi，再退回显式系统 CA 路径
-# （verify=True 会重新合并环境变量，不能作为兜底）。
 _CA_ENV_VARS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE")
 _ca_warned: set = set()
 _ca_warn_lock = threading.Lock()
@@ -405,7 +399,7 @@ def _warn_ca_fallback(rejected_var: str, rejected_path: str,
         logging.getLogger(_RELAY_LOG_NAME).warning(
             "OTel relay TLS CA ignored: %s=%s does not exist; falling back to %s",
             rejected_var, rejected_path, target)
-    except Exception:  # noqa: BLE001 — 告警失败不得影响导出
+    except Exception:
         return
 
 
@@ -436,7 +430,7 @@ def resolve_ca_bundle() -> dict:
     try:
         import certifi
         cert_path = certifi.where() or ""
-    except Exception:  # noqa: BLE001 — certifi 缺失时退回系统 CA
+    except Exception:
         cert_path = ""
     if cert_path and os.path.isfile(cert_path):
         info = {"verify": cert_path, "path": cert_path, "source_var": "certifi",

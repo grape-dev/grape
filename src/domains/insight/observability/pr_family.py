@@ -22,22 +22,16 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-#: 在途 PR 年龄告警阈值（小时）。
 DEFAULT_AGE_HOURS = 24.0
-#: 晋升 PR 单列告警阈值（小时）。
 DEFAULT_PROMOTION_AGE_HOURS = 24.0
-#: 晋升 PR 的合入目标（dev-* 同步分支 → dev）。
 PROMOTION_BASE = "dev"
-#: 晋升 PR 的 head 前缀（dev-* 同步分支）。
 PROMOTION_HEAD_PREFIX = "dev-"
 
-# 阻塞码（告警明细与表列共用；缺字段 → 不出现该码）。
 BLOCK_REVIEWERS = "reviewers_not_assigned"
 BLOCK_APPROVAL = "approval_reviewers_required_passed"
 BLOCK_CONFLICT = "conflict_passed"
 BLOCK_AGE = "age_over_threshold"
 
-#: 表列固定顺序（API 契约；repo_key 追加在末尾用于跨仓定位）。
 COLUMNS = ("issue", "pr", "base", "head", "age", "blocking_codes",
            "parent_pr", "needs_action_by")
 
@@ -193,7 +187,6 @@ def _scan_open_prs(repo_keys: List[str], now: datetime,
         state = str(event_type or "").rsplit("_", 1)[-1].strip().lower()
         parsed.append((str(repo_key or "").strip(), pr, state,
                        str(created_at or ""), payload, str(issue_id or "").strip()))
-    # 折叠确定性：同 (repo, pr) 的事件按 (created_at, state) 定序后取末条为末态。
     parsed.sort(key=lambda r: (r[0], r[1], r[3], r[2]))
 
     per: Dict[tuple, Dict[str, Any]] = {}
@@ -206,7 +199,7 @@ def _scan_open_prs(repo_keys: List[str], now: datetime,
         events = e["events"]
         state, latest_ts, payload, issue_id, _created = events[-1]
         if state not in _OPEN_TAIL_STATES:
-            continue                     # merged/closed → 终态
+            continue
         obj = _pr_object(payload)
         ts_list = [t for (_, t, _, _, _) in events if t is not None]
         first_ts = min(ts_list) if ts_list else latest_ts

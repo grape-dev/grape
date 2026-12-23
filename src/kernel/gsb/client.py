@@ -93,16 +93,12 @@ _NAMESPACE_ENV = "GRAPE_GSB_NAMESPACE"
 _COOLDOWN_SECONDS = float(os.environ.get("GRAPE_GSB_LB_COOLDOWN", "30"))
 _INSTANCE_CACHE_TTL = float(os.environ.get("GRAPE_GSB_LB_CACHE_TTL", "5"))
 
-# 请求级超时预算：整次调用的总预算，与单候选单次尝试的上限。
-# 缺一个就会有调用随候选数线性放大（每个候选各吃满一次超时）。
 _TOTAL_BUDGET = float(os.environ.get("GRAPE_GSB_TOTAL_BUDGET", "10"))
 _CANDIDATE_TIMEOUT = float(os.environ.get("GRAPE_GSB_CANDIDATE_TIMEOUT", "2.5"))
 
-# 摘除候选的重探 TTL：连接期失败的地址在这段时间内不进轮转，到期先探测再放回。
 _CANDIDATE_TTL = float(os.environ.get("GRAPE_GSB_CANDIDATE_TTL", "30"))
 _PROBE_TIMEOUT = float(os.environ.get("GRAPE_GSB_PROBE_TIMEOUT", "0.5"))
 
-# 服务级熔断：连续传输失败达阈值后打开，冷却期内快速失败，冷却后半开单次试探。
 _BREAKER_ENV = "GRAPE_GSB_BREAKER"
 _BREAKER_THRESHOLD = int(os.environ.get("GRAPE_GSB_BREAKER_THRESHOLD", "5"))
 _BREAKER_COOLDOWN = float(os.environ.get("GRAPE_GSB_BREAKER_COOLDOWN", "30"))
@@ -113,13 +109,10 @@ _STATE_LOCK = threading.Lock()
 _INSTANCE_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _RR_CURSOR: dict[str, int] = {}
 
-# 候选健康状态按 URL 记在模块级：摘除要跨调用生效（每个调用都是新客户端实例）。
 _CANDIDATE_LOCK = threading.Lock()
-# url → (摘除到期时刻, 末次连接期错误类型)：原因留着，全候选被摘除时要能落进事件级日志。
 _CANDIDATE_DOWN: dict[str, tuple[float, str]] = {}
 _FALLBACK_PROBE: dict[str, tuple[bool, float]] = {}
 
-# 熔断状态按 service 记在模块级，理由同上：客户端实例不承载跨调用的失败历史。
 _BREAKER_LOCK = threading.Lock()
 _BREAKER: dict[str, dict] = {}
 
@@ -210,7 +203,6 @@ def _fallback_usable(url: str) -> bool:
     return ok
 
 
-# ---------------- 服务级熔断 ----------------
 
 
 def _breaker_enabled() -> bool:
@@ -272,7 +264,6 @@ def _breaker_on_failure(service: str, exc: Exception) -> None:
         state["err"] = exc
         state["probe"] = False
         if _breaker_enabled() and state["failures"] >= _BREAKER_THRESHOLD:
-            # 打开或（半开失败后）重新计时：冷却从这次失败算起。
             state["opened_at"] = time.monotonic()
 
 
@@ -293,7 +284,7 @@ def _breaker_error(service: str, err: Exception | None) -> Exception:
         return RuntimeError(f"GSB circuit open: service={service}")
     try:
         return type(err)(f"GSB circuit open: service={service} (last error {type(err).__name__})")
-    except Exception:  # noqa: BLE001 - 构造失败按原异常兜底
+    except Exception:
         return err
 
 # 只有传输层错误才换候选地址重试；HTTPStatusError 属于业务响应，直接抛出

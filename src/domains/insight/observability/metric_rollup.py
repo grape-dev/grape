@@ -58,26 +58,16 @@ ALL_METRICS = SUM_METRICS + RATE_METRICS + AVG_METRICS + P95_METRICS + GAUGE_MET
 
 DIM_GLOBAL = "global"
 
-# ---------------------------------------------------------------- 事故窗口桶（Issue #6809）
-# db_lock 长持有采样与网关 5xx 计数只落 10 分钟窗口桶聚合值：原始采样在持锁风暴期
-# 会把写压二次放大到正在拥塞的库上；p95/p99 在闭桶时从进程内样本序列算出后连同
-# over(≥120s) 计数一并落库，读侧不再需要原始样本。
 WINDOW_TEN_MIN_SEC = 600
-#: 联合告警阈值：5xx > 1000 条/10min 且 held ≥ 120s 采样 ≥ 3 次/10min（spec 固定口径）
 HTTP_5XX_WINDOW_THRESHOLD = 1000
 LOCK_HOLD_OVER_THRESHOLD_S = 120.0
 LOCK_OVER_MIN_HITS = 3
-#: 6h 兜底回扫窗口
 FALLBACK_LOOKBACK_SEC = 6 * 3600
 
-#: 单桶单 (owner, service) 保有的样本上限：超过即截断（防御性，正常看门狗去重后远低于此）
 _LOCK_SAMPLES_PER_BUCKET = 5000
 
 _INCIDENT_WINDOWS_TABLE = "grape_t_obs_incident_windows"
-#: (bucket_iso, owner, service) -> [held_s, ...]
 _LOCK_BUCKETS: Dict[Tuple[str, str, str], List[float]] = {}
-#: (bucket_iso, upstream) -> [min_total, max_total]（HTTP 5xx 计数器差分：闭桶取 max-min）
-#: 按上游分键，使同一窗口内多进程的 5xx 各自落行，去重键的「首个上游」可区分。
 _HTTP5XX_BUCKETS: Dict[Tuple[str, str], List[float]] = {}
 
 
@@ -188,7 +178,6 @@ def flush_closed_windows(now: Optional[datetime] = None) -> int:
                 written += 1
             db.commit()
     except Exception as e:
-        # 写失败即丢桶：窗口聚合可由后续采样重建，绝不把异常带回调用方
         log.warning(f"incident windows flush failed (dropped {len(rows)} rows): {e}")
         return 0
     return written
