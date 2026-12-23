@@ -23,6 +23,18 @@ _XATTR_UNSUPPORTED = frozenset(
     if hasattr(errno, name)
 )
 
+#: errno values meaning the attribute could not be placed on the replacement:
+#: the target still owns metadata the new inode cannot carry, so the caller
+#: keeps the original inode. Every other failure (ENOSPC, EIO, EDQUOT, ...)
+#: leaves the target untouched and must propagate instead of becoming an
+#: in-place rewrite that could half-write the file.
+_XATTR_FALLBACK = frozenset(
+    getattr(errno, name) for name in (
+        "EPERM", "EACCES", "EOPNOTSUPP", "ENOTSUP", "ERANGE",
+    )
+    if hasattr(errno, name)
+)
+
 
 class FileByteMismatch(RuntimeError):
     pass
@@ -110,7 +122,10 @@ def _copy_xattrs(target: str, tmp: str) -> None:
                 # The attribute disappeared between listing and reading.
                 continue
             raise
-        os.setxattr(tmp, name, value)
+        try:
+            os.setxattr(tmp, name, value)
+        except OSError as err:
+            raise OSError(err.errno, f"{name}: {err.strerror}", tmp) from err
 
 
 def _atomic_write_bytes(path: str, data: bytes) -> None:
@@ -182,6 +197,8 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
             try:
                 _copy_xattrs(target, tmp)
             except OSError as err:
+                if err.errno not in _XATTR_FALLBACK:
+                    raise
                 # Replacing the inode would drop an attribute or ACL entry the
                 # target still carries; keep that inode instead.
                 _log.warning(

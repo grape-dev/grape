@@ -260,6 +260,35 @@ def test_rejected_attribute_copy_falls_back_to_in_place(tmp_path, monkeypatch):
     assert os.getxattr(str(target), "system.posix_acl_access") == acl
 
 
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="platform has no xattr API")
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EIO])
+def test_attribute_copy_io_failure_propagates_without_touching_target(
+        tmp_path, monkeypatch, code):
+    """底层 I/O 失败不是「属性无法落地」：必须上抛，不能转成就地重写。"""
+    directory = _dir_with_user_xattrs(tmp_path)
+    try:
+        target = os.path.join(directory, "intact.txt")
+        with open(target, "wb") as f:
+            f.write(b"old\n")
+        os.setxattr(target, "user.origin", b"engine")
+        inode = os.stat(target).st_ino
+
+        def fail(*_args):
+            raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(file_bytes.os, "setxattr", fail)
+        with pytest.raises(OSError) as excinfo:
+            file_bytes.write_text_exact(target, "new\n")
+        assert excinfo.value.errno == code
+        with open(target, "rb") as f:
+            assert f.read() == b"old\n"
+        assert os.stat(target).st_ino == inode
+        assert not [name for name in os.listdir(directory)
+                    if name.startswith(".fs-write-")]
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def test_plain_file_write_still_replaces_the_inode(tmp_path):
     """无属性的常规文件保持原子替换，不退化成就地重写。"""
     target = tmp_path / "plain.txt"
