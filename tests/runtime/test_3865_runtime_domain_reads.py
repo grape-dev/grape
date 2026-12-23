@@ -81,8 +81,8 @@ def _blank_sources(monkeypatch):
     from src.domains.mgmt import public as mgmt_public
 
     monkeypatch.setattr(svc, "load_project_info_with_obs", lambda *a, **k: ({}, {}))
-    monkeypatch.setattr("src.api.knowledge.member_files_pi", lambda *a, **k: {})
-    monkeypatch.setattr("src.api.knowledge.agent_knowledge_files", lambda *a, **k: {})
+    monkeypatch.setattr("src.domains.mgmt.knowledge.member_files_pi", lambda *a, **k: {})
+    monkeypatch.setattr("src.domains.mgmt.knowledge.agent_knowledge_files", lambda *a, **k: {})
     monkeypatch.setattr(mgmt_public, "load_org_snapshot_files",
                         lambda sid: ({"org-context/rules.md": "# 组织硬规则"}, {}))
 
@@ -156,8 +156,8 @@ def test_collect_knowledge_files_surfaces_missing_snapshot_files(monkeypatch):
     monkeypatch.setenv("GRAPE_DOMAIN_LIB", "0")
     monkeypatch.delenv("GRAPE_DSN_RUNTIME", raising=False)
     monkeypatch.setattr(svc, "load_project_info_with_obs", lambda *a, **k: ({}, {}))
-    monkeypatch.setattr("src.api.knowledge.member_files_pi", lambda *a, **k: {})
-    monkeypatch.setattr("src.api.knowledge.agent_knowledge_files", lambda *a, **k: {})
+    monkeypatch.setattr("src.domains.mgmt.knowledge.member_files_pi", lambda *a, **k: {})
+    monkeypatch.setattr("src.domains.mgmt.knowledge.agent_knowledge_files", lambda *a, **k: {})
     monkeypatch.setattr(mgmt_public, "load_org_snapshot_files",
                         lambda sid: ({}, {"org-context/rules.md": {"reason": "storage_missing"}}))
     with db_lock:

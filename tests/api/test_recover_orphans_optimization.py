@@ -114,7 +114,7 @@ class TestRecoverOrphans:
         # SQLite datetime('now') 的 'YYYY-MM-DD HH:MM:SS' 与 ISO 'T'+offset 字符串
         # 比较会失真，导致活跃度检查误判为孤儿）
         from datetime import datetime, timezone
-        from src.api.time_utils import normalize_event_time
+        from src.kernel.time_utils import normalize_event_time
         active_ts = normalize_event_time(datetime.now(timezone.utc).isoformat())
         with db_lock:
             c = db.cursor()

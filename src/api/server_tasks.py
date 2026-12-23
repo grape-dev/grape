@@ -293,7 +293,7 @@ async def start_mgmt_tasks(app) -> dict:
             from src.domains.runtime.storage import get_storage
             if not get_storage():
                 return  # OBS 未启用，不需要同步
-            from src.api.knowledge import knowledge_sync_loop
+            from src.domains.mgmt.knowledge import knowledge_sync_loop
             await knowledge_sync_loop()
         h["knowledge_sync_task"] = asyncio.create_task(_knowledge_sync_wrapper())
         log.info("Knowledge sync loop started")
@@ -302,7 +302,7 @@ async def start_mgmt_tasks(app) -> dict:
 
     # Issue #103：知识写入队列消费者——后台兜底处理 pending 任务
     try:
-        from src.api.knowledge import knowledge_write_worker
+        from src.domains.mgmt.knowledge import knowledge_write_worker
         h["knowledge_write_task"] = asyncio.create_task(knowledge_write_worker())
         log.info("Knowledge write worker started")
     except Exception as e:
@@ -326,6 +326,31 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"Patrol loop start failed: {e}")
     h["patrol_task"] = _patrol_task
+
+    _audit_queue_task = None
+    try:
+        from src.api.audit_boot import audit_enabled
+
+        if audit_enabled():
+            from src.kernel.audit.config import QUEUE_DRAIN_INTERVAL_SECONDS as _audit_queue_interval
+
+            async def _audit_queue_loop():
+                from src.domains.mgmt.audit.bridge import drain_pending_queue
+
+                while True:
+                    try:
+                        result = await asyncio.to_thread(drain_pending_queue)
+                        if result.get("applied") or result.get("failed"):
+                            log.info(f"audit queue drain: {result}")
+                    except Exception as e:
+                        log.warning(f"audit queue drain failed: {e}")
+                    await asyncio.sleep(_audit_queue_interval)
+
+            _audit_queue_task = asyncio.create_task(_audit_queue_loop())
+            log.info("Audit queue drain loop started (Mgmt)")
+    except Exception as e:
+        log.warning(f"Audit queue drain loop start failed: {e}")
+    h["audit_queue_task"] = _audit_queue_task
 
     # Issue #2112：组织需求跨仓下派汇总 sweeper（60s；仅 Mgmt 进程持有，避免多进程重复推进）
     _org_dispatch_sweep_task = None
@@ -442,7 +467,7 @@ async def start_mgmt_tasks(app) -> dict:
                         _purge_i = 0
                         from src.kernel.auth_sdk.auth_token import purge_expired_session_tokens
                         await asyncio.to_thread(purge_expired_session_tokens)
-                        from src.api.event_store import (
+                        from src.domains.runtime.event_store import (
                             purge_stale_comment_dispatch_guards,
                             purge_stale_event_guards,
                             purge_stale_pr_review_dedupe_guards,
@@ -527,6 +552,14 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         _patrol_task.cancel()
         try:
             await asyncio.wait_for(_patrol_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
+    _audit_queue_task = h.get("audit_queue_task")
+    if _audit_queue_task:
+        _audit_queue_task.cancel()
+        try:
+            await asyncio.wait_for(_audit_queue_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 

@@ -48,23 +48,23 @@ def _clean():
 
 class TestExtractEntityType:
     def test_issue_url(self):
-        from src.api.event_store import _extract_entity_type_from_text
+        from src.domains.runtime.event_store import _extract_entity_type_from_text
         assert _extract_entity_type_from_text("see https://gitcode.com/owner/repo/issues/224") == "issue"
 
     def test_pull_url(self):
-        from src.api.event_store import _extract_entity_type_from_text
+        from src.domains.runtime.event_store import _extract_entity_type_from_text
         assert _extract_entity_type_from_text("see https://gitcode.com/owner/repo/pulls/224") == "pull_request"
 
     def test_merge_request_url(self):
-        from src.api.event_store import _extract_entity_type_from_text
+        from src.domains.runtime.event_store import _extract_entity_type_from_text
         assert _extract_entity_type_from_text("see /merge_requests/224") == "pull_request"
 
     def test_hash_only_no_type(self):
-        from src.api.event_store import _extract_entity_type_from_text
+        from src.domains.runtime.event_store import _extract_entity_type_from_text
         assert _extract_entity_type_from_text("fixes #224") == ""
 
     def test_empty(self):
-        from src.api.event_store import _extract_entity_type_from_text
+        from src.domains.runtime.event_store import _extract_entity_type_from_text
         assert _extract_entity_type_from_text("") == ""
 
 
@@ -180,7 +180,7 @@ class TestNumFromIssueId:
 class TestGroupEventsByEntityType:
     def test_pr_events_excluded_from_issue_group(self):
         """entity_type='pull_request' 的事件不混入 issue 分组"""
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.routes.issues import _group_events_by_issue, _issue_group_events
 
         # 写入 issue 事件
@@ -197,7 +197,7 @@ class TestGroupEventsByEntityType:
 
     def test_old_events_without_entity_type_included(self):
         """无 entity_type 的旧事件仍正常分组（向后兼容）"""
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.routes.issues import _group_events_by_issue, _issue_group_events
 
         # 模拟旧事件（不传 entity_type，默认空串）
@@ -211,7 +211,7 @@ class TestGroupEventsByEntityType:
 
     def test_pr_subscription_events_excluded(self):
         """#pr_ 前缀的 PR 订阅事件不混入 issue 分组"""
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.routes.issues import _group_events_by_issue, _issue_group_events
 
         # issue 事件
@@ -231,7 +231,7 @@ class TestGroupEventsByEntityType:
 
 class TestAppendEventEntityType:
     def test_entity_type_stored(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key=REPO, event_type="pull_request_opened",
                            title="PR #224", issue_id="#224", agent_type="coding",
                            entity_type="pull_request")
@@ -244,7 +244,7 @@ class TestAppendEventEntityType:
         assert row[0] == "pull_request"
 
     def test_entity_type_default_empty(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key=REPO, event_type="issue_opened",
                            title="Issue #224", issue_id="#224", agent_type="vod")
         assert seq > 0
@@ -261,7 +261,7 @@ class TestAppendEventEntityType:
 class TestSameNumberE2E:
     def test_issue_and_pr_same_number_separated(self):
         """issue #224 和 PR #224 同时存在时，事件分组不混淆"""
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.routes.issues import _group_events_by_issue, _issue_group_events, _query_pr_subscription_events
 
         # issue 事件

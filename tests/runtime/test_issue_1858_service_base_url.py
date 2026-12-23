@@ -98,9 +98,9 @@ class TestResolveTaskServerEnv:
         with _patch_bases(), \
              patch("src.domains.mgmt.user.db.get_task_service_api_url_explicit", return_value=""), \
              patch("src.domains.mgmt.user.db.get_task_gateway_base_url", return_value=""), \
-             patch("src.api.event_pipeline._inject_scene_env"), \
-             patch("src.api.event_pipeline._inject_bot_agent_env"), \
-             patch("src.api.event_pipeline._read_scene_linked_repos", return_value=[]), \
+             patch("src.domains.runtime.pipeline.event_pipeline._inject_scene_env"), \
+             patch("src.domains.runtime.pipeline.event_pipeline._inject_bot_agent_env"), \
+             patch("src.domains.runtime.pipeline.event_pipeline._read_scene_linked_repos", return_value=[]), \
              patch("src.domains.runtime.engine.repogit._read_scene_work_branch", return_value=""):
             env = build_task_env("gitcode:grape-dev/grape", "coding", "1858", runtime_id=7)
         assert env["GRAPE_VCS_BASE_URL"] == BIZ
@@ -129,7 +129,7 @@ class TestResolveTaskServerEnv:
              patch("src.domains.runtime.routes.runtime.ensure_task_access"), \
              patch("src.domains.runtime.engine.service._collect_server_env", return_value={}), \
              patch("src.domains.runtime.engine.service.sync_task_session_token", return_value=""), \
-             patch("src.api.event_pipeline.reconcile_task_scene_env"), \
+             patch("src.domains.runtime.pipeline.event_pipeline.reconcile_task_scene_env"), \
              patch.multiple("src.kernel.prompt_builder",
                             _resolve_business_base=lambda *a, **k: (BIZ, "server_base_url"),
                             _resolve_server_url=lambda runtime_id=0: RT), \

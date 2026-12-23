@@ -118,7 +118,7 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
@@ -135,7 +135,7 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             from src.domains.runtime.agents.failure_info import failure_info_from_exception
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
@@ -386,7 +386,7 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
     reason.setdefault("at", datetime.utcnow().isoformat())
     conclusion = ""
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         conclusion = ((parse_agent_output_json(str(result_text or "")) or {})
                       .get("conclusion") or "")
     except Exception:
@@ -499,7 +499,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     )
     from src.domains.runtime.engine.executor import stream_devops_agent
     from src.kernel.prompt_builder import build_devops_agent_prompt
-    from src.api.event_store import (
+    from src.domains.runtime.event_store import (
         update_event_config, update_event_status, update_event_complete, evaluate_agent_output, _extract_tool_command,
         append_skipped_event,
     )
@@ -1016,6 +1016,12 @@ if (_delivery_ctx or _pr_num) else "",
     # 先被物化占住 → worktree add 报 already exists。
     # agent_logs 随调用传入：#564/#887 标注在物化之后写入（读侧随写侧，复审 Required）。
     try:
+        from src.domains.runtime.engine.prerender_skip import apply_skip_prerender_logged
+        prompt = apply_skip_prerender_logged(None, env_extra, prompt, log,
+                                             f"Exec agent: seq={seq}")
+    except Exception as _pre_e:
+        log.warning(f"Exec agent: seq={seq} prerender degrade marker skipped: {_pre_e}")
+    try:
         prompt, _mat_ok = _materialize_workdir_and_skill_gate(
             ws=ws, repo_key=repo_key, agent_type=agent_type, skill_name=skill_name,
             evt=evt, issue_id=issue_id, prompt=prompt,
@@ -1112,13 +1118,22 @@ if (_delivery_ctx or _pr_num) else "",
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
+    # Issue #7358：direct 路径同样按架构分目录并清理异架构存量浏览器缓存。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            maybe_inject_native_cache_env_logged,
+        )
+        maybe_inject_native_cache_env_logged(env_extra, ws, log, f"Exec agent: seq={seq}")
+    except Exception as _nc_e:
+        log.warning(f"Exec agent: seq={seq} native cache env inject failed: {_nc_e}")
     # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引（fail-closed）。
     try:
         from src.domains.runtime.engine.dependency_check import (
             DependencyError as _WsDepError, validate_workspace_execution_env,
         )
         validate_workspace_execution_env(
-            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id}, env_extra)
+            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
+             "worktree_dir": ws}, env_extra)
     except _WsDepError as _wsde:
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")
@@ -1351,17 +1366,9 @@ if (_delivery_ctx or _pr_num) else "",
                 # 合成诊断（退出码标注 / OOM / 尾部采集等）以 synthetic 标记保留，
                 # 仅作失败原因兜底，不作为一手错误证据。
                 _exec_done_diagnostics = d.get("diagnostics") or []
-                # Issue #6696：信号终止归因作为结构化帧随收口落库，failure_info/重派共用。
+                # Issue #6696：信号终止归因的唯一生产点是 executor，error_frames
+                # 由调用方消费。
                 _exec_term_attr = d.get("termination_attribution")
-                if isinstance(_exec_term_attr, dict) and _exec_term_attr:
-                    # Issue #6696：归因只经结构化帧与 failure_info 承载，不追加到
-                    # final_text——尾部散文会破坏 parse_agent_output_json，使已产出
-                    # 结构化结论的信号终任务被判失败并重跑（违反 #4448）。
-                    from src.domains.runtime.agents.termination_attribution import (
-                        attribution_entry)
-                    _attr_entry = attribution_entry(_exec_term_attr)
-                    if _attr_entry:
-                        _exec_done_error_frames = [_attr_entry] + list(_exec_done_error_frames)
                 if _exec_done_diagnostics:
                     _exec_done_error_frames = (list(_exec_done_error_frames)
                                                + list(_exec_done_diagnostics))
@@ -1386,7 +1393,7 @@ if (_delivery_ctx or _pr_num) else "",
                             _rec_scene = ""
                             # 优先解析 JSON
                             try:
-                                from src.api.event_store import parse_agent_output_json
+                                from src.domains.runtime.event_store import parse_agent_output_json
                                 _scene_out = parse_agent_output_json(final_text) or {}
                                 _rec_scene = _scene_out.get("scene_id", "") or ""
                             except Exception:
@@ -1406,7 +1413,7 @@ if (_delivery_ctx or _pr_num) else "",
                                 set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
                                 log.info(f"智能推荐完成: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
                                 # 重派 VOD（用匹配场景的 vod 技能）
-                                from src.api.pipeline_config import get_first_node, get_pipeline_config
+                                from src.domains.mgmt.pipeline_config import get_first_node, get_pipeline_config
                                 _vod_node = get_first_node(_rec_scene, repo_key=repo_key)
                                 if not _vod_node:
                                     _pcfg = get_pipeline_config(_rec_scene, repo_key=repo_key)
@@ -1498,6 +1505,12 @@ if (_delivery_ctx or _pr_num) else "",
                     result_text = _stored
         except Exception as _e:
             log.warning(f"Exec agent: self-reported result merge failed for {task_id}: {_e}")
+    # Issue #7358：降级跳过预渲染时强制在结果摘要前标注原因与受影响步骤。
+    try:
+        from src.domains.runtime.engine.prerender_skip import annotate_result_text
+        result_text = annotate_result_text(env_extra, result_text or "")
+    except Exception as _ann_e:
+        log.warning(f"Exec agent: seq={seq} prerender degrade annotation failed: {_ann_e}")
     completed_at = datetime.utcnow().isoformat()
     duration = None
     try:
@@ -1559,7 +1572,7 @@ if (_delivery_ctx or _pr_num) else "",
         # 正向非零退出先按完成证据判定，命中则与退出码平权收敛 completed。
         # 负数退出是信号终止，归 termination_redispatch 专链，不在此覆盖。
         if exit_code > 0:
-            from src.api.event_store import parse_agent_output_json as _parse_ce
+            from src.domains.runtime.event_store import parse_agent_output_json as _parse_ce
             from src.domains.runtime.engine.completion_evidence import (
                 evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
             from src.domains.runtime.engine.service import (
@@ -1737,7 +1750,8 @@ if (_delivery_ctx or _pr_num) else "",
             _err_txt = " ".join(str(e) for e in (_exec_done_errors or [])) + " " + str(_exec_done_stderr or "")
             if retry_transient_task(task_id, exit_code, _err_txt, has_output=has_output,
                                     tool_uses=tool_uses, result_text=result_text or "",
-                                    delivery_out=_dv_transient):
+                                    delivery_out=_dv_transient,
+                                    error_frames=_exec_done_error_frames):
                 log.info(f"Exec agent: seq={seq} transient retry scheduled, skip terminal write")
                 return
         except Exception as _e:
@@ -1959,7 +1973,7 @@ if (_delivery_ctx or _pr_num) else "",
         if _asb_reason:
             _concl = ""
             try:
-                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                from src.domains.runtime.event_store import parse_agent_output_json as _parse_asb_out
                 _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
                           or "")
             except Exception:
@@ -2043,7 +2057,7 @@ if (_delivery_ctx or _pr_num) else "",
     #   同口径，恢复 a2a_dispatch / events(redispatch) / webhook 三入口的人工闸。）
     if new_status == "completed" and issue_id and agent_type:
         try:
-            from src.api.issues_center import finalize_issue_to_pending_review
+            from src.domains.runtime.issues_center import finalize_issue_to_pending_review
             _fin = finalize_issue_to_pending_review(repo_key, issue_id, agent_type, source="exec")
             if _fin not in ("noop:not_last_node", "noop:not_issue", "noop:terminal"):
                 log.info(f"Exec agent: last-node finalize result={_fin} issue={issue_id}")

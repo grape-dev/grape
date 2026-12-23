@@ -4496,7 +4496,7 @@
           "git-repo"
         ],
         "summary": "Create issue",
-        "description": "Creates an issue (title/body/assignee).",
+        "description": "Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning).",
         "operationId": "gitrepo_issues_create",
         "parameters": [
           {
@@ -6088,7 +6088,7 @@
           "git-repo"
         ],
         "summary": "Merge pull request",
-        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
+        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint. For a same-task backfill PR that passes the controlled channel (Issue #7276), the response additionally carries a backfill field {allowed, whitelist_hit[], audit_ref}; the controlled channel is gated by env GRAPE_BACKFILL_MERGE_WHITELIST (branch-glob:file-glob,... rules separated by ';' or newline; empty/unset means every same-task self-merge is still denied).",
         "operationId": "gitrepo_pulls_merge",
         "parameters": [
           {
@@ -9174,6 +9174,59 @@
               "minimum": 0,
               "default": 0,
               "title": "Before"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/chat/tasks/{task_id}/cancel": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Cancel a running chat task",
+        "description": "Stops the current reply generation without deleting messages (reuses #136 termination). Owner-only, idempotent for terminal tasks.",
+        "operationId": "chat_task_cancel",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
             }
           }
         ],
@@ -17325,8 +17378,134 @@
               "default": "",
               "title": "Issue"
             }
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Superseded"
+            }
+          },
+          {
+            "name": "latest_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Latest Only"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/a2a/supersede": {
+      "post": {
+        "tags": [
+          "webhook",
+          "a2a"
+        ],
+        "summary": "Supersede an in-flight A2A event (Issue #7178)",
+        "description": "Mark an A2A event superseded by a replacement (writes superseded_by_seq). Only a2a_event rows of the given issue+agent are accepted; a terminal event returns 409, repeating the same call is idempotent. dry_run returns the plan without writing.",
+        "operationId": "a2a_supersede",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2ASupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/a2a/cancel": {
+      "post": {
+        "tags": [
+          "webhook",
+          "a2a"
+        ],
+        "summary": "Cancel an A2A event and clear its queue (Issue #7178)",
+        "description": "Move a non-terminal A2A event to cancelled and cancel the queued a2a_events for the same issue+agent. Terminal events return 409; repeating the same call on an already-cancelled event is idempotent. dry_run returns the plan without writing.",
+        "operationId": "a2a_cancel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2ASupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -23754,7 +23933,7 @@
           "issues"
         ],
         "summary": "Create issue (unified entry)",
-        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
+        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, priority?, issue_type?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported on GitCode enterprise spaces and rejected with 422 on providers without a native mapping. The created issue is read back; a requested field that did not persist returns 422 with the created issue number. Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.",
         "operationId": "issues_create",
         "parameters": [
           {
@@ -23799,6 +23978,14 @@
                   "body": {
                     "type": "string",
                     "description": "Equivalent to `description`; either one persists as the issue body (description wins when both are set)."
+                  },
+                  "priority": {
+                    "type": "integer",
+                    "description": "Enterprise priority id (integer >= 1); GitCode enterprise spaces only, rejected with 422 elsewhere."
+                  },
+                  "issue_type": {
+                    "type": "string",
+                    "description": "Enterprise issue type name; GitCode enterprise spaces only, rejected with 422 elsewhere."
                   },
                   "assignee": {
                     "type": "string",
@@ -23971,7 +24158,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events. Issue #7088: top-level `priority`/`issue_type` are the VCS issue values read back through the same channel as `state`/`labels` (degraded to null/empty when the VCS read is unavailable).",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -37153,6 +37340,47 @@
         "type": "object",
         "title": "A2ARedoBody"
       },
+      "A2ASupersedeBody": {
+        "properties": {
+          "repository": {
+            "type": "string",
+            "title": "Repository",
+            "default": ""
+          },
+          "issue_number": {
+            "type": "string",
+            "title": "Issue Number",
+            "default": ""
+          },
+          "agent": {
+            "type": "string",
+            "title": "Agent",
+            "default": ""
+          },
+          "seq": {
+            "type": "integer",
+            "title": "Seq",
+            "default": 0
+          },
+          "superseded_by_seq": {
+            "type": "integer",
+            "title": "Superseded By Seq",
+            "default": 0
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "A2ASupersedeBody"
+      },
       "AIResultBody": {
         "properties": {
           "result": {
@@ -37265,6 +37493,28 @@
             "type": "array",
             "title": "Linked Repos",
             "default": []
+          },
+          "a2a_tail_template": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A2A Tail Template"
+          },
+          "evaluation_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Type"
           }
         },
         "type": "object",
@@ -40232,6 +40482,39 @@
             ],
             "title": "Tmp Janitor Removed Bytes Total"
           },
+          "session_tmpdir_space_fallback_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Space Fallback Total"
+          },
+          "session_tmpdir_high_usage_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir High Usage Total"
+          },
+          "session_tmpdir_unavailable_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Unavailable Total"
+          },
           "codearts_tasks_residual_dirs": {
             "anyOf": [
               {
@@ -40608,6 +40891,39 @@
             ],
             "title": "Tmp Janitor Removed Bytes Total"
           },
+          "session_tmpdir_space_fallback_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Space Fallback Total"
+          },
+          "session_tmpdir_high_usage_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir High Usage Total"
+          },
+          "session_tmpdir_unavailable_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Tmpdir Unavailable Total"
+          },
           "codearts_tasks_residual_dirs": {
             "anyOf": [
               {
@@ -40959,6 +41275,30 @@
             "type": "string",
             "title": "Assignee",
             "default": ""
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue priority",
+            "description": "Explicit enterprise issue priority id (integer >= 1, matching the target space's advanced issue settings). Supported on GitCode enterprise spaces (forwarded as `issue_severity`); other providers reject it with 422 instead of silently keeping their default. Omit to leave the provider default.",
+            "examples": [
+              3
+            ]
+          },
+          "issue_type": {
+            "type": "string",
+            "title": "Issue type",
+            "description": "Explicit enterprise issue type name (non-empty string matching the target space's configured type, e.g. Task-任务). Supported on GitCode enterprise spaces (forwarded as `issue_type`); other providers reject it with 422. Omit to leave the provider default.",
+            "default": "",
+            "examples": [
+              "Task-任务"
+            ]
           },
           "allow_cross_issue": {
             "type": "boolean",
@@ -43141,6 +43481,11 @@
             "title": "Skill Id",
             "default": 0
           },
+          "evaluation_type": {
+            "type": "string",
+            "title": "Evaluation Type",
+            "default": ""
+          },
           "soul": {
             "type": "string",
             "title": "Soul",
@@ -43338,6 +43683,11 @@
             "type": "array",
             "title": "Rules",
             "default": []
+          },
+          "use_fallback_as_default": {
+            "type": "boolean",
+            "title": "Use Fallback As Default",
+            "default": false
           }
         },
         "type": "object",
@@ -43571,9 +43921,27 @@
       "TaskAwaitingInputBody": {
         "properties": {
           "questions": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
             "title": "Questions",
-            "default": ""
+            "description": "Clarification questions; accepts a string or a string array (array items are joined into one string, blank items dropped). e.g. {\"questions\": [\"问题1\", \"问题2\"]} or {\"questions\": \"问题1；问题2\"} (Issue #7155).",
+            "default": "",
+            "examples": [
+              [
+                "问题1",
+                "问题2"
+              ],
+              "问题1；问题2"
+            ]
           },
           "reason": {
             "type": "string",
@@ -44597,6 +44965,21 @@
             "title": "Evidence",
             "default": ""
           },
+          "waiver": {
+            "type": "string",
+            "title": "Waiver",
+            "default": ""
+          },
+          "round": {
+            "type": "integer",
+            "title": "Round",
+            "default": 0
+          },
+          "head_sha": {
+            "type": "string",
+            "title": "Head Sha",
+            "default": ""
+          },
           "pr_number": {
             "type": "integer",
             "title": "Pr Number",
@@ -45365,85 +45748,6 @@
         },
         "type": "object",
         "title": "DevBoxAutoCredBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -45467,6 +45771,8 @@
     "version": "2.3.1rc1",
     "added": [
       "/api/a2a/base-sha/resolve",
+      "/api/a2a/cancel",
+      "/api/a2a/supersede",
       "/api/auth/beta-apply/verified-identities",
       "/api/autopilot/executions",
       "/api/autopilot/executions/{exec_id}/dispatch",
@@ -45479,6 +45785,7 @@
       "/api/autopilot/tasks/{task_id}/subscription",
       "/api/autopilot/tasks/{task_id}/trigger",
       "/api/chat/file/{conv_id}/{filename}",
+      "/api/chat/tasks/{task_id}/cancel",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
       "/api/devbox/credentials/status",
@@ -45754,7 +46061,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 479,
+  "x-endpoint-count": 482,
   "x-groups": [
     "a2a",
     "agents",
@@ -45795,11 +46102,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "4cea0dcaa",
-  "x-generated-at": "2026-12-22T01:58:10.420300+00:00",
-  "tags": [],
-  "x-contract-missing-groups": [],
-  "x-contract-missing-operations": 0,
-  "x-contract-complete": false,
-  "x-contract-degraded-reason": "OpenAPI contract degraded: endpoint_count=479 (baseline exact=476, baseline groups=38). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
+  "x-source-commit": "c6b5cc192",
+  "x-generated-at": "2026-12-23T03:44:11.186231+00:00"
 }

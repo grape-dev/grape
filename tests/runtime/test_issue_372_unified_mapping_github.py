@@ -43,12 +43,12 @@ def _module_source(module_name):
 
 def test_issues_center_get_user_id_uses_provider_split():
     """T20-01: issues_center _get_user_id_by_gitcode 按 provider 分列查询。"""
-    assert _grep_source("src/api/issues_center.py", "um_column_for_repo")
+    assert _grep_source("src/domains/runtime/issues_center.py", "um_column_for_repo")
 
 
 def test_issues_center_get_feishu_open_id_uses_provider_split():
     """T20-02: issues_center _get_feishu_open_id 按 provider 分列查询。"""
-    assert _grep_source("src/api/issues_center.py", "um_column_for_repo")
+    assert _grep_source("src/domains/runtime/issues_center.py", "um_column_for_repo")
 
 
 def test_session_store_set_issue_stage_uses_provider_split():

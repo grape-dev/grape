@@ -20,7 +20,7 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from src.api.pipeline_status import (  # noqa: E402
+from src.domains.runtime.pipeline_status import (  # noqa: E402
     STATUS_COMPLETED,
     STATUS_FAILED,
     compute_node_statuses,

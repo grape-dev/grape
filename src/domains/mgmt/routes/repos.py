@@ -1,4 +1,5 @@
 """仓库路由：列表、托管、移除、同步 + git 平台凭据/工作区（方案③ CLI 支撑）"""
+from src.kernel.audit.decorators import audited
 import concurrent.futures
 import os
 import re
@@ -1478,6 +1479,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
 
 
 @router.post("/sync", operation_id="repos_sync", summary="Sync repo list from VCS", description="Manually syncs the repository list from VCS, refreshes the user_repos cache and probes/cleans stale managed records.")
+@audited
 def sync_repos(user: dict = Depends(require_org_member), request: Request = None):
     """手动从 VCS 同步仓库列表，刷新 user_repos 缓存，并探活清理失效托管记录。
 
@@ -1729,6 +1731,7 @@ def _webhook_password_for_entry(webhook_secret: str) -> str:
 
 
 @router.post("/create", operation_id="repos_create", summary="Create repository (optionally auto-host)", description="Creates a repository via the VCS API; optionally auto-hosts it afterwards.")
+@audited
 def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_session_token)):
     """通过 VCS API 新建仓库，可选创建后自动托管"""
     from src.kernel.repo_key import to_repo_key
@@ -2806,6 +2809,7 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
                  503: {"description": "Hosting ownership could not be read "
                                      "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
+@audited
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
     """托管仓库（建 webhook + 加 bot 为维护者 + 注册到 managed_repos）。
@@ -3298,7 +3302,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 **_hcfg["setup_webhook_kwargs"](_gh_webhook_secret, _gh_hook_token, True))
             _audit_hook_created(repo_key, provider, hook_id, user.get("id") or 0,
                                 entry="host_repo_github", after_rebuild=_hook_rebuilt)
-            from src.api.onboarding import cleanup_stale_repo_data
+            from src.domains.runtime.onboarding import cleanup_stale_repo_data
             cleanup_stale_repo_data(repo_key)
             # 验签统一走 webhook_secret：token 列写空串，不落任何用户令牌
             _gh_db_wh_token = ""
@@ -3564,7 +3568,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # 仓库不存在 404 / 限流 429）必须保留可操作文案与正确状态码；只有真正
             # 「说不清原因」的查询失败才回通用 502「请稍后重试」。
             _fe_status = _upstream_status_code(_fe)
-            if _hcfg.get("webhook_dialect", "") == "gitee_v5" and _fe_status in (401, 404):
+            # Issue #5993 能力位（原 #7632 的方言分支收敛）：gitee_v5 家族的
+            # 401/404 上报可操作 502 详情，读 hcfg 能力位（卡派生），不写方言二元分支。
+            if _hcfg.get("webhook_query_40x_detail") and _fe_status in (401, 404):
                 raise HTTPException(status_code=502,
                                     detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
             if _fe_code in _HOST_PERMISSION_CODES or _fe_code == "rate_limited":
@@ -3634,7 +3640,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 raise HTTPException(status_code=502, detail=_gitcode_webhook_502_detail(_code, owner, repo_name))
             raise
         # 清理同名旧仓库残留的 DB 数据（同上）
-        from src.api.onboarding import cleanup_stale_repo_data
+        from src.domains.runtime.onboarding import cleanup_stale_repo_data
         cleanup_stale_repo_data(repo_key)
         # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
         _db_webhook_token = ""  # 2026-12-19: 凭据列不再写任何访问凭据
@@ -3761,6 +3767,7 @@ def get_repo_host_failure(owner: str, repo: str,
                  503: {"description": "Hosting ownership could not be read "
                                      "(REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."},
              })
+@audited
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                 user: dict = Depends(require_no_session_token)):
     """方案 F-4：自愈未完成的托管流程（bot 未加入 / webhook 未创建），幂等。
@@ -4285,6 +4292,7 @@ def _favorite_repo_key_or_400(repo_key: str, user_id, existing: dict | None = No
 @router.put("/favorite", operation_id="repos_favorite_add",
             summary="Favorite a project",
             description="Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see (404 REPO_NOT_VISIBLE otherwise).")
+@audited
 def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
                       user: dict = Depends(require_no_session_token)):
     rk = _favorite_repo_key_or_400(repo_key, user["id"])
@@ -4303,6 +4311,7 @@ def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>
 @router.delete("/favorite", operation_id="repos_favorite_remove",
                summary="Unfavorite a project",
                description="Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see, or one the caller already favorited (a favorite whose upstream repository disappeared stays removable; 404 REPO_NOT_VISIBLE otherwise).")
+@audited
 def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
                          user: dict = Depends(require_no_session_token)):
     before = user_db.get_user_repo_favorites(user["id"])
@@ -4319,6 +4328,7 @@ def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<own
 
 @router.post("/{owner}/{repo}/vcs-health/reset", operation_id="repos_vcs_health_reset",
              summary="Reset repo VCS breaker", description="Issue #3759: clears the repo-level VCS missing breaker (`vcs_status`/`vcs_fail_count`/probe ledger). Use after rebinding the provider or confirming the upstream repository exists again; the next issue read re-probes upstream. Idempotent.")
+@audited
 def reset_repo_vcs_health(owner: str, repo: str,
                           user: dict = Depends(require_no_session_token)):
     """运维入口：一键清除仓库级 VCS 熔断（禁用/重绑 provider 后调用）。
@@ -4420,6 +4430,7 @@ def get_repo_connection(provider: str, user: dict = Depends(get_current_user_or_
 @router.put("/{provider}/connection", operation_id="repos_connection_put",
             summary="Set platform PAT connection",
             description="Issue #3580: validates the token against that platform instance and stores it as user_credentials(kind=pat). PAT is a repo-execution credential: no login identity / external_identities row is created.")
+@audited
 def set_repo_connection(provider: str, body: RepoConnectionBody,
                         user: dict = Depends(require_no_session_token)):
     _provider_card_or_404(provider)
@@ -4454,6 +4465,7 @@ def set_repo_connection(provider: str, body: RepoConnectionBody,
 @router.delete("/{provider}/connection", operation_id="repos_connection_delete",
                summary="Clear platform PAT connection",
                description="Issue #3580: clears user_credentials(kind=pat) for the platform instance; login identities are untouched.")
+@audited
 def delete_repo_connection(provider: str, user: dict = Depends(require_no_session_token)):
     _provider_card_or_404(provider)
     user_db.set_credential(user["id"], provider, {}, kind="pat")
@@ -4531,6 +4543,7 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
 
 
 @router.put("/bot-token", operation_id="repos_bot_token_set", summary="Set repository bot token", description="Sets the repository DevOps bot token and automatically adds the repo bot as a maintainer.")
+@audited
 def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_session_token)):
     """设置仓库绑定的 DevOps Bot Token。
 
@@ -4829,6 +4842,7 @@ class BotTokenBindBody(BaseModel):
             description="Explicitly binds a repository-level bot token: validates it "
                         "against the upstream platform (GET /user) first, then stores it "
                         "encrypted in grape_t_repo_credentials (cred_type=bot).")
+@audited
 def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                         repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
@@ -4955,6 +4969,7 @@ class HostUserBindBody(BaseModel):
             description="Binds a user (default: current account) as the repository host after "
                         "verifying the account has a usable user credential for the platform. "
                         "Repairs a credential_missing (half-hosted) repo without re-hosting.")
+@audited
 def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | None = None,
                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                         repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
@@ -5093,6 +5108,7 @@ class HostRequestBody(BaseModel):
                          "notification channel and writes an audit row; no new table. The "
                          "caller must be able to open the repository (user_repos row exists), "
                          "and cannot request themselves.")
+@audited
 def request_repo_host(owner: str, repo_name: str,
                       body: HostRequestBody | None = None,
                       provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
@@ -5280,6 +5296,7 @@ def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
                          "fresh signing secret). Reuses the hosting ownership permission "
                          "check; never falls back to a bot token when the platform only "
                          "accepts a repository admin.")
+@audited
 def rebuild_repo_webhook_action(owner: str, repo_name: str,
                                 provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                 repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
@@ -5296,6 +5313,7 @@ def rebuild_repo_webhook_action(owner: str, repo_name: str,
              description="Generates a fresh signing secret for the managed webhook and "
                          "applies it upstream by rebuilding the hook. Same ownership "
                          "permission check as the other hosting actions.")
+@audited
 def generate_repo_webhook_secret_action(owner: str, repo_name: str,
                                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                         repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
@@ -5312,6 +5330,7 @@ def generate_repo_webhook_secret_action(owner: str, repo_name: str,
                          "verification as the host-user bind action), then repairs hosting "
                          "immediately so the missing webhook / signing secret are rebuilt "
                          "within the same request.")
+@audited
 def rehost_repo_with_current_user(owner: str, repo_name: str,
                                   provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                   repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
@@ -5416,6 +5435,7 @@ def _validate_deploy_url(url: str) -> str:
 
 
 @router.put("/deploy-url", operation_id="repos_deploy_url_set", summary="Set deployment URL", description="Registers the deployed access URL of the business system.")
+@audited
 def set_deploy_url(body: DeployUrlBody, user: dict = Depends(require_no_session_token)):
     """登记业务系统部署后的访问 URL"""
     from src.kernel.repo_key import to_repo_key
@@ -5555,6 +5575,7 @@ def list_migrate_orgs(user: dict = Depends(require_no_session_token)):
 
 
 @router.post("/migrate", operation_id="repos_migrate", summary="Migrate repo to another Grape org", description="Rebinds a repo from one Grape organization to another. The repo's VCS location (owner/repo) does not change — only the Grape-internal org_id association is updated.")
+@audited
 def migrate_repo(body: MigrateRepoBody, user: dict = Depends(require_no_session_token)):
     """仓库迁移（Issue #540）：在 Grape 平台内将仓库从源组织改绑到目标组织。
 
@@ -5703,6 +5724,7 @@ def _check_migrate_vcs_permission(user: dict, owner: str, repo_name: str, repo_p
 
 
 @router.post("/remove", operation_id="repos_remove", summary="Remove hosting", description="Removes hosting for a repository (unregisters webhook/bot bindings).")
+@audited
 def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_session_token)):
     from src.kernel.repo_key import to_repo_key
     parts = body.full_name.split("/", 1)
@@ -5970,6 +5992,8 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
 class SceneRecommendConfigBody(BaseModel):
     fallback_scene: str = ""
     rules: list = []  # [{"scene_id": "", "condition": ""}]
+    # 默认场景开关：开启后未显式指定场景的新 issue 直接落 fallback_scene，跳过智能推荐。
+    use_fallback_as_default: bool = False
 
 
 def _resolve_scene_recommend_repo_key(owner: str, repo: str, provider: str = "") -> str:
@@ -6003,10 +6027,12 @@ def get_scene_recommend_config(owner: str, repo: str,
     """读取仓库智能推荐配置（兜底场景 + 路由规则）。"""
     from src.domains.mgmt.user.db import get_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
     return get_scene_recommend_config(repo_key)
 
 
 @router.put("/{owner}/{repo}/scene-recommend-config", operation_id="repos_scene_recommend_config_set", summary="Save scene recommend config", description="Saves the repository scene-recommend config. Self-checks on write: filters out rules whose scene_id is not in the current scene list; fallback_scene is required.")
+@audited
 def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfigBody,
                                 provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                 user: dict = Depends(require_no_session_token)):
@@ -6019,6 +6045,7 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     """
     from src.domains.mgmt.user.db import set_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
 
     # 校验 fallback_scene 非空
     if not body.fallback_scene or not body.fallback_scene.strip():
@@ -6033,12 +6060,21 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
         seen.add(sid)
 
     try:
-        saved = set_scene_recommend_config(repo_key, body.fallback_scene.strip(), body.rules or [])
+        saved = set_scene_recommend_config(
+            repo_key, body.fallback_scene.strip(), body.rules or [],
+            use_fallback_as_default=body.use_fallback_as_default)
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     if not saved:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "智能推荐配置保存失败（仓库行不存在或写入不满足），请稍后重试"})
+    log_audit(
+        "repos_scene_recommend_config_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "fallback_scene": body.fallback_scene.strip(),
+                "use_fallback_as_default": bool(body.use_fallback_as_default)},
+    )
     return {"message": "智能推荐规则已保存"}
 
 
@@ -6080,6 +6116,7 @@ def get_issue_closed_autoclose(owner: str, repo: str,
             operation_id="repos_issue_closed_autoclose_set",
             summary="Set issue-closed autoclose switch",
             description="Sets the repo-level (scene_id empty) or scene-level (scene_id given) optional switch; default off preserves existing behavior.")
+@audited
 def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutocloseBody,
                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                user: dict = Depends(require_no_session_token)):
@@ -6126,6 +6163,7 @@ def get_sre_merge_exempt(owner: str, repo: str,
             operation_id="repos_sre_merge_exempt_set",
             summary="Set sre merge-exempt switch",
             description="Sets the repo-level (scene_id empty) or scene-level (scene_id given) switch; default on keeps the exemption active, off restores the closed-issue gate for that repo or scene.")
+@audited
 def set_sre_merge_exempt(owner: str, repo: str, body: SreMergeExemptBody,
                          provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                          user: dict = Depends(require_no_session_token)):
@@ -6157,6 +6195,7 @@ class SetDefaultSceneBody(BaseModel):
             description=("Binds the repository default pipeline scene (managed_repos.dev_scene): new issues "
                          "without an explicit scene_id use it. scene_id must be a scene under this repo "
                          "(market apply creates one) or '' to clear. Read back after write; returns dev_scene."))
+@audited
 def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
                       user: dict = Depends(require_no_session_token)):
     """把仓库默认场景（managed_repos.dev_scene）设为指定场景副本（grape-kit 测试报告 P3/P5）。
@@ -6171,7 +6210,7 @@ def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
     3. 只影响「新建 issue 的默认场景」，不改已存在 issue 的 scene_id 快照。
     """
     from src.domains.mgmt.user.db import set_repo_scene, get_repo_scene
-    from src.api.pipeline_config import scene_exists_in_repo, get_scenes
+    from src.domains.mgmt.pipeline_config import scene_exists_in_repo, get_scenes
     # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权（水平越权防护）——
     # 任意已登录用户不得改他人托管仓的默认场景。复用 deps.check_repo_access。
     from src.api.deps import check_repo_access

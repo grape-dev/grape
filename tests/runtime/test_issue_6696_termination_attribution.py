@@ -156,6 +156,8 @@ def test_failure_info_surfaces_attribution():
     assert info["termination_source"] == "silent_timeout_sigterm"
     assert info["termination_signal"] == "SIGTERM"
     assert info["recoverable"] is True
+    # 环境可恢复标记不得升级成自动重派结论：retryable 与 suggested_action 同源。
+    assert not (info.get("retryable") and info.get("suggested_action") == "manual_intervention")
     assert info["worker_context"]["worker_version"] == "git-abc123"
     assert "termination_source=silent_timeout_sigterm" in info["message"]
     parsed = parse_failure_info(json.dumps(info))
@@ -344,7 +346,7 @@ def test_complete_task_structured_output_kept_on_signal(_iso):
                            task_errors=_frames(_attr("unknown")))
         status, _, _, result_text = _row(tid)
         assert status == "completed"
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         parsed = parse_agent_output_json(result_text or "")
         assert parsed and parsed.get("conclusion") == "done"
         assert "termination_signal" not in (result_text or "")

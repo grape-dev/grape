@@ -20,6 +20,7 @@ Tables: grape_t_install_hosts / grape_t_install_records (mgmt domain, migration
 a failed install NEVER touches the user credential (spec section 9: keep it,
 the manual install command still works).
 """
+from src.kernel.audit.decorators import audited
 import hashlib
 import os
 import secrets
@@ -698,6 +699,7 @@ class InstallHostBody(BaseModel):
                          "rta_ chain). The response contains the one-time "
                          "bootstrap command: run it ONCE on the target machine "
                          "(root). The token is shown only in this response.")
+@audited
 def create_install_host(body: InstallHostBody, user: dict = Depends(require_admin)):
     name = (body.name or "").strip() or f"install-host-{time.strftime('%Y%m%d%H%M%S')}"
     max_instances = int(body.max_instances)
@@ -816,6 +818,7 @@ class InstallHostUpdate(BaseModel):
 
 @router.put("/api/admin/install-hosts/{hid}", operation_id="admin_install_host_update",
             summary="Update an install host (name / capacity / enable)")
+@audited
 def update_install_host(hid: str, body: InstallHostUpdate,
                         user: dict = Depends(require_admin)):
     row = _host_row(hid)
@@ -868,6 +871,7 @@ def update_install_host(hid: str, body: InstallHostUpdate,
 
 @router.delete("/api/admin/install-hosts/{hid}", operation_id="admin_install_host_delete",
                summary="Remove an install host (revokes its machine credential)")
+@audited
 def delete_install_host(hid: str, user: dict = Depends(require_admin)):
     row = _host_row(hid)
     if not row:
@@ -1098,6 +1102,7 @@ class InstallReportBody(BaseModel):
 
 @router.post("/api/install/report", operation_id="install_report",
              summary="Pull-worker report: install result writeback")
+@audited
 def install_report(body: InstallReportBody,
                    ctx: dict = Depends(_require_pull_credential)):
     status = (body.status or "").strip().lower()

@@ -110,6 +110,11 @@ if [ -n "${GRAPE_PR_FILES:-}" ]; then
   # shellcheck disable=SC2086
   python3 scripts/check-doc-redaction.py --files $GRAPE_PR_FILES || exit 1
 fi
+# Issue #7146：会话临时根注入前的剩余空间预检、逐档回退复检、候选全不可用启动前
+# fail-fast 的回归入口。本门禁与 CI 为逐文件清单，未登记即零命中；与 lint.yml 同名
+# 步骤保持同一命令。
+"$PY" -m pytest -q tests/runtime/test_issue_7146_session_tmpdir_space_preflight.py \
+  tests/api/test_issue_7146_session_tmpdir_heartbeat_write.py || exit 1
 # Issue #5030（PR #2751 增量复审 🔴 告警 F1 / REQ-D15）：任务 event_type 写侧权威值/
 # 读侧兜底/claim 与 claim_by_tag 下发回填、运行时契约告警分级——本单新增/改写的三个
 # 套件此前只在本机跑过，CI 与本门禁均无 pytest 入口，回归断言脱离看护。与

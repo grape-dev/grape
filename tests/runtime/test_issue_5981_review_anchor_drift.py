@@ -108,7 +108,7 @@ def test_execution_refreshes_anchor_to_live_head(src_repo, monkeypatch):
     _state["sha"] = live_sha
     recorded = {}
     monkeypatch.setattr(
-        "src.api.event_store.merge_event_payload",
+        "src.domains.runtime.event_store.merge_event_payload",
         lambda seq, payload: recorded.update(payload))
 
     info: dict = {}
@@ -140,7 +140,7 @@ def test_aligned_anchor_does_not_record_drift(src_repo, monkeypatch):
                             "sha": init_sha, "ref": "main", "reason": ""})
     recorded = {}
     monkeypatch.setattr(
-        "src.api.event_store.merge_event_payload",
+        "src.domains.runtime.event_store.merge_event_payload",
         lambda seq, payload: recorded.update(payload))
     info: dict = {}
     repogit.ensure_issue_worktree(
@@ -170,7 +170,7 @@ def test_drift_retry_second_live_head_realigns_successfully(src_repo, monkeypatc
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api", _resolve)
     recorded = {}
     monkeypatch.setattr(
-        "src.api.event_store.merge_event_payload",
+        "src.domains.runtime.event_store.merge_event_payload",
         lambda seq, payload: recorded.update(payload))
 
     info: dict = {}
@@ -204,7 +204,7 @@ def test_drift_unrecoverable_retries_once_then_raises_fallback(
                             "attempts": [], "fetched": ""}))
     recorded = {}
     monkeypatch.setattr(
-        "src.api.event_store.merge_event_payload",
+        "src.domains.runtime.event_store.merge_event_payload",
         lambda seq, payload: recorded.update(payload))
 
     with pytest.raises(repogit.WorkspaceBaselineError) as ei:

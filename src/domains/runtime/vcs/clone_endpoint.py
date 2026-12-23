@@ -111,6 +111,23 @@ def clone_url(repo_key: str) -> str:
     return f"https://{clone_host(provider)}/{owner}/{repo}.git"
 
 
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    """自举物化仓库的 `grape git clone` 指令，clone 实参是平台卡派生的完整 URL。
+
+    裸 `owner/repo.git` 会被 git 当本地相对路径。`url` 让调用方传入已按代理改写过的
+    地址；派生失败返回空串，由调用方决定回退。
+    """
+    target = str(url or "").strip()
+    if not target:
+        try:
+            target = clone_url(repo_key)
+        except CloneEndpointError:
+            return ""
+    depth_flag = f"--depth {int(depth)} " if depth else ""
+    return f"grape git clone {depth_flag}{target} {dest}".strip()
+
+
 def proxy_clone_url(repo_key: str, base_url: str) -> str:
     from src.kernel.repo_key import parse_repo_key
 
@@ -122,6 +139,18 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     if not _base:
         raise CloneEndpointError(provider or "?", "代理 base_url 为空", code="proxy_base_missing")
     return f"{_base}/api/git-proxy/{owner}/{repo}.git"
+
+
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    """实际用于 clone 的地址：配置代理时走代理，代理不可用时回落平台卡直连地址。"""
+    _base = str(proxy_base or "").strip()
+    if _base:
+        try:
+            return proxy_clone_url(repo_key, _base)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"clone_endpoint: proxy clone url resolve failed "
+                        f"({repo_key}): {exc}")
+    return clone_url(repo_key)
 
 
 def clone_params(repo_key: str, token: str = "") -> dict:

@@ -61,7 +61,7 @@ def test_linked_repos_column_exists():
 
 def test_create_scene_with_linked_repos():
     """create_custom_scene 写入 linked_repos，get_scenes 读取返回。"""
-    from src.api.pipeline_config import create_custom_scene, get_scenes
+    from src.domains.mgmt.pipeline_config import create_custom_scene, get_scenes
     linked = [
         {"repo_key": "gitcode:org/repo-a", "branch": "main"},
         {"repo_key": "gitcode:org/repo-b", "branch": "dev"},
@@ -77,7 +77,7 @@ def test_create_scene_with_linked_repos():
 
 def test_create_scene_without_linked_repos_defaults_empty():
     """不传 linked_repos 时默认空列表。"""
-    from src.api.pipeline_config import create_custom_scene, get_scenes
+    from src.domains.mgmt.pipeline_config import create_custom_scene, get_scenes
     create_custom_scene("test-lr-empty", "Empty", "", RK, [{"id": "issue"}])
     scenes = get_scenes(repo_key=RK)
     assert len(scenes) == 1
@@ -88,7 +88,7 @@ def test_create_scene_without_linked_repos_defaults_empty():
 
 def test_update_scene_linked_repos():
     """update_custom_scene 更新 linked_repos。"""
-    from src.api.pipeline_config import create_custom_scene, update_custom_scene, get_scenes
+    from src.domains.mgmt.pipeline_config import create_custom_scene, update_custom_scene, get_scenes
     create_custom_scene("test-lr-update", "Update", "", RK, [{"id": "issue"}])
     new_linked = [{"repo_key": "gitcode:org/repo-c", "branch": "feature"}]
     update_custom_scene("test-lr-update", RK, [{"id": "issue"}], linked_repos=new_linked)
@@ -99,7 +99,7 @@ def test_update_scene_linked_repos():
 
 def test_update_scene_clear_linked_repos():
     """传 linked_repos=[] 清空关联仓库。"""
-    from src.api.pipeline_config import create_custom_scene, update_custom_scene, get_scenes
+    from src.domains.mgmt.pipeline_config import create_custom_scene, update_custom_scene, get_scenes
     create_custom_scene("test-lr-clear", "Clear", "", RK, [{"id": "issue"}],
                         linked_repos=[{"repo_key": "gitcode:org/repo-a", "branch": "main"}])
     update_custom_scene("test-lr-clear", RK, [{"id": "issue"}], linked_repos=[])
@@ -110,7 +110,7 @@ def test_update_scene_clear_linked_repos():
 
 def test_update_scene_without_linked_repos_preserves():
     """不传 linked_repos（None）时不修改已有值。"""
-    from src.api.pipeline_config import create_custom_scene, update_custom_scene, get_scenes
+    from src.domains.mgmt.pipeline_config import create_custom_scene, update_custom_scene, get_scenes
     original = [{"repo_key": "gitcode:org/repo-a", "branch": "main"}]
     create_custom_scene("test-lr-preserve", "Preserve", "", RK, [{"id": "issue"}],
                         linked_repos=original)
@@ -124,7 +124,7 @@ def test_update_scene_without_linked_repos_preserves():
 
 def test_query_scene_by_id_returns_linked_repos():
     """_query_scene_by_id 返回 linked_repos 字段。"""
-    from src.api.pipeline_config import create_custom_scene, _query_scene_by_id
+    from src.domains.mgmt.pipeline_config import create_custom_scene, _query_scene_by_id
     linked = [{"repo_key": "gitcode:org/repo-x", "branch": "main"}]
     create_custom_scene("test-lr-byid", "ByID", "", RK, [{"id": "issue"}],
                         linked_repos=linked)
@@ -137,7 +137,7 @@ def test_query_scene_by_id_returns_linked_repos():
 
 def test_create_scene_reactivate_updates_linked_repos():
     """create_custom_scene 对已存在（is_active=0）的场景做 reactivate 时更新 linked_repos。"""
-    from src.api.pipeline_config import create_custom_scene, get_scenes
+    from src.domains.mgmt.pipeline_config import create_custom_scene, get_scenes
     create_custom_scene("test-lr-react", "React", "", RK, [{"id": "issue"}],
                         linked_repos=[{"repo_key": "gitcode:org/old", "branch": "main"}])
     # 第二次 create（reactivate 路径）更新 linked_repos

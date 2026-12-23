@@ -164,7 +164,7 @@ def test_download_via_client():
 
 def _patch_collect_env(monkeypatch, token="tk-fake", download_results=None, saved=None, raise_save=False):
     """给 _collect_issue_user_images 打桩：token、下载结果、_attach_save。"""
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda repo_key="": token, raising=False)
 
@@ -191,7 +191,7 @@ def test_collect_success(monkeypatch):
     saved = _patch_collect_env(monkeypatch, download_results={
         U1: {"content": b"img1", "content_type": "image/png", "size": 4},
     })
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, [f"正文 ![a]({U1})"])
     assert r["ok"] == [{"filename": "user-image-1.png", "url": saved and saved[0] and f"http://srv/static/issue_attachments/grape-dev/grape/315/user-image-1.png", "size": 4}]
     assert r["failed"] == []
@@ -203,7 +203,7 @@ def test_collect_mixed_ok_failed(monkeypatch):
         U1: {"content": b"img1", "content_type": "image/png", "size": 4},
         U2: {"error": "HTTP 403"},
     })
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, [f"{U1} {U2}"])
     assert len(r["ok"]) == 1
     assert r["failed"] == [{"url": U2, "reason": "HTTP 403"}]
@@ -213,7 +213,7 @@ def test_collect_count_limit(monkeypatch):
     urls = [f"https://raw.gitcode.com/user-images/assets/1/{i}/image.png" for i in range(12)]
     _patch_collect_env(monkeypatch, download_results={
         u: {"content": b"x", "content_type": "image/png", "size": 1} for u in urls})
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, [" ".join(urls)])
     assert len(r["ok"]) == USER_IMAGE_MAX_COUNT
     assert len(r["failed"]) == 12 - USER_IMAGE_MAX_COUNT
@@ -222,7 +222,7 @@ def test_collect_count_limit(monkeypatch):
 
 def test_collect_no_token(monkeypatch):
     _patch_collect_env(monkeypatch, token="")
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, [U1])
     assert r["ok"] == []
     assert r["failed"] == [{"url": U1, "reason": "no repo token"}]
@@ -231,7 +231,7 @@ def test_collect_no_token(monkeypatch):
 def test_collect_save_failure_degrades(monkeypatch):
     _patch_collect_env(monkeypatch, raise_save=True,
                        download_results={U1: {"content": b"img1", "content_type": "image/png", "size": 4}})
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, [U1])
     assert r["ok"] == []
     assert len(r["failed"]) == 1
@@ -239,19 +239,19 @@ def test_collect_save_failure_degrades(monkeypatch):
 
 
 def test_collect_no_urls(monkeypatch):
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, ["没有图片的正文", ""])
     assert r == {"ok": [], "failed": []}
 
 
 def test_collect_top_level_exception_not_raised(monkeypatch):
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     def boom(*a, **kw):
         raise RuntimeError("unexpected")
 
     monkeypatch.setattr("src.domains.runtime.vcs.api_client.extract_gitcode_user_image_urls", boom)
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     r = _collect_issue_user_images("grape-dev", "grape", 315, [U1])  # 不应抛出
     assert "error" in r
 
@@ -276,9 +276,9 @@ def _base_evt(body="", note="", a2a=""):
 
 def _inject(monkeypatch, agent_type, body="", note="", a2a="", collected=None):
     import src.kernel.prompt_builder as pb
-    monkeypatch.setattr("src.api.issues_center._attach_list",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list",
                         lambda owner, repo, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda owner, repo, n, texts, repo_key="": collected if collected is not None else
                         {"ok": [], "failed": []}, raising=False)
     pb._USER_IMAGE_CACHE.clear()
@@ -335,8 +335,8 @@ def test_inject_collect_called_with_event_texts(monkeypatch):
         captured["texts"] = list(texts)
         return {"ok": [], "failed": []}
 
-    monkeypatch.setattr("src.api.issues_center._attach_list", lambda o, r, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images", fake_collect, raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list", lambda o, r, n: [], raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images", fake_collect, raising=False)
     import src.kernel.prompt_builder as pb
     pb._USER_IMAGE_CACHE.clear()
     parts = []
@@ -354,8 +354,8 @@ def test_inject_cache_second_call_no_recollect(monkeypatch):
         calls["n"] += 1
         return {"ok": [], "failed": []}
 
-    monkeypatch.setattr("src.api.issues_center._attach_list", lambda o, r, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images", fake_collect, raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list", lambda o, r, n: [], raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images", fake_collect, raising=False)
     import src.kernel.prompt_builder as pb
     pb._USER_IMAGE_CACHE.clear()
     for _ in range(2):
@@ -376,8 +376,8 @@ def test_token_never_in_prompt(monkeypatch):
 
 def test_build_prompt_end_to_end(monkeypatch):
     # build_devops_agent_prompt 全链路：evt 携带 user-images 图 → 注入段出现
-    monkeypatch.setattr("src.api.issues_center._attach_list", lambda o, r, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list", lambda o, r, n: [], raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda o, r, n, texts, repo_key="": {"ok": [{"filename": "user-image-1.png",
                                                         "url": "http://srv/x.png", "size": 4}],
                                                 "failed": []}, raising=False)

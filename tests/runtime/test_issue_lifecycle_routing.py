@@ -4,7 +4,7 @@ import pytest
 from unittest.mock import patch as _p
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 from src.api import session_store as ss
 from src.domains.runtime.pipeline.event_pipeline import _resolve_issue_stage_agent
 

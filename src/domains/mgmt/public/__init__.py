@@ -1458,7 +1458,7 @@ def health() -> dict[str, Any]:
         return {"ok": False, "error": str(exc)[:160], "dsn_configured": bool(db_registry.dsn_of("mgmt"))}
 
 
-__all__ = ['installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
+__all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
            "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
@@ -3399,9 +3399,16 @@ def audit_recent_rows(limit: int, like: str = "") -> list[Any]:
     侧截断，语义与 `LIMIT ?` 一致）。
     """
     n = int(limit)
-    if like:
-        return [tuple(r) for r in read_all_any("audit_recent_rows_q", (like, like, n))]
-    return [tuple(r) for r in read_all_any("audit_recent_rows", (n,))]
+    rows = read_all_any("audit_recent_rows_q", (like, like, n)) if like \
+        else read_all_any("audit_recent_rows", (n,))
+    from src.kernel.audit.privacy import unprotect_row
+
+    cols = ("id", "event_type", "user_id", "operator_id", "ip", "created_at", "detail")
+    out: list[Any] = []
+    for row in rows:
+        rec = unprotect_row(dict(zip(cols, row)))
+        out.append(tuple(rec.get(c) for c in cols))
+    return out
 
 
 def login_whitelist_count() -> int:
@@ -6810,6 +6817,51 @@ def inbound_dedup_release(installation_id: str, message_id: str) -> None:
                   "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
 
 
+def inbound_dedup_load(installation_id: str, limit: int = 2000) -> list[tuple]:
+    """冷启动装载该 installation 已落库的去重位（message_id, state, claim_token）。
+
+    按 created_at 从新到旧返回；调用方反转后得到旧→新顺序，供有界内存集淘汰最旧。
+    """
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT message_id, state, claim_token FROM grape_t_channel_inbound_dedup "
+            "WHERE installation_id=? ORDER BY created_at DESC, message_id DESC LIMIT ?",
+            (installation_id, int(limit)))
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def inbound_dedup_apply_batch(ops: list[tuple]) -> int:
+    """批量落库去重位变更，单事务提交。
+
+    ops 每项为 (installation_id, message_id, state, claim_token)；
+    state='deleted' 删除该位，'marked' 仅更新已有 claim（已删除的行不得复活），
+    'claimed' 幂等插入。
+    """
+    if not ops:
+        return 0
+    applied = 0
+    with _any_tx() as c:
+        for installation_id, message_id, state, token in ops:
+            if state == "deleted":
+                c.execute(
+                    "DELETE FROM grape_t_channel_inbound_dedup "
+                    "WHERE installation_id=? AND message_id=?",
+                    (installation_id, message_id))
+            elif state == "marked":
+                c.execute(
+                    "UPDATE grape_t_channel_inbound_dedup SET state='marked', claim_token='' "
+                    "WHERE installation_id=? AND message_id=?",
+                    (installation_id, message_id))
+            else:
+                c.execute(
+                    "INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "
+                    "(installation_id, message_id, state, claim_token) "
+                    "VALUES (?,?,?,?)",
+                    (installation_id, message_id, state or "claimed", token or ""))
+            applied += 1
+    return applied
+
+
 def inbound_message_save_and_mark(installation_id: str, message_id: str, chat_id: str,
                                   sender_id: str, text: str) -> None:
     """落库入站消息 + 去重位推进到 marked（同一事务：崩溃重投不丢不重）。"""
@@ -6818,13 +6870,9 @@ def inbound_message_save_and_mark(installation_id: str, message_id: str, chat_id
             "INSERT OR IGNORE INTO grape_t_channel_inbound_message "
             "(installation_id, message_id, chat_id, sender_id, text) VALUES (?,?,?,?,?)",
             (installation_id, message_id, chat_id, sender_id, (text or "")[:8000]))
-        # marked 用「存在则更新、不存在则插入」的两段式，避开 MySQL 的 ON CONFLICT 语法
-        cur = c.execute("UPDATE grape_t_channel_inbound_dedup SET state='marked' "
-                        "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
-        if int(getattr(cur, "rowcount", 0) or 0) <= 0:
-            c.execute("INSERT OR IGNORE INTO grape_t_channel_inbound_dedup "
-                      "(installation_id, message_id, state, claim_token) "
-                      "VALUES (?,?, 'marked', '')", (installation_id, message_id))
+        # 仅推进已存在的 claim 行：不存在说明已被跨进程 release 删除，不得复活。
+        c.execute("UPDATE grape_t_channel_inbound_dedup SET state='marked' "
+                  "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
 
 
 def chat_binding_get(installation_id: str, channel_chat_id: str) -> tuple | None:
@@ -7579,6 +7627,20 @@ def repo_scene(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def default_fallback_scene(repo_key: str) -> str:
+    """取「默认场景」开关可直接落地的兜底场景（不可用返回空串）。"""
+    from src.domains.mgmt.user.db import get_default_fallback_scene as _impl
+
+    return _impl(repo_key)
+
+
+def scene_recommend_config(repo_key: str) -> dict:
+    """读取仓库智能推荐配置（含 use_fallback_as_default 开关状态）。"""
+    from src.domains.mgmt.user.db import get_scene_recommend_config as _impl
+
+    return _impl(repo_key)
+
+
 def resolve_skill_id(skill_name: str, owner_id: str = "", repo_key: str = "",
                      user_id: str | int = "", allow_user: bool = True) -> int:
     """按名称/归属解析 skill 的数值 id（allow_user=False 只认 repo→official）。"""
@@ -7614,6 +7676,8 @@ get_repo_token_with_refresh = repo_token_with_refresh
 get_github_token = github_token
 get_skill_by_id = skill_by_id
 get_repo_scene = repo_scene
+get_default_fallback_scene = default_fallback_scene
+get_scene_recommend_config = scene_recommend_config
 get_all_bot_usernames = all_bot_usernames
 get_skill_path = skill_path
 get_server_base_url = server_base_url
@@ -7903,6 +7967,12 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
     )
 
     return _impl(repo_key, provider, credential_source, user_id=user_id)
+
+
+def get_node_by_tag(scene_id: str, tag: str, repo_key: str = "",
+                    user_id: int = 0):
+    from src.domains.mgmt.pipeline_config import get_node_by_tag as _impl
+    return _impl(scene_id, tag, repo_key=repo_key, user_id=user_id)
 
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",

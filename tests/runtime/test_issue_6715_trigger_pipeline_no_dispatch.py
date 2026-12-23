@@ -63,15 +63,15 @@ def _fresh(test_func):
 
 
 def _create(body_overrides: dict) -> dict:
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     body = TaskCreateBody(repo_key=REPO, title="Issue6715 Test Task",
                           description="Test description", **body_overrides)
     with patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                return_value={"number": 200}), \
-         patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-         patch("src.api.issues_center._get_issue_title", return_value=""), \
+         patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+         patch("src.domains.runtime.issues_center._get_issue_title", return_value=""), \
          patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline",
                side_effect=_pipeline_stub):
         return asyncio.run(create_task_via_issue(body, USER))
@@ -211,7 +211,7 @@ class TestWebhookIngressGuard:
 class TestExplicitTriggerClearsMarker:
     @_fresh
     def test_trigger_created_issue_enters_pipeline_and_clears_marker(self):
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
         assert _marker() == 1
@@ -242,7 +242,7 @@ class TestExplicitTriggerClearsMarker:
 
     @_fresh
     def test_trigger_failure_restores_marker(self):
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
         with patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline",

@@ -293,7 +293,7 @@ def test_pending_recheck_record_persisted_on_completed(monkeypatch):
     import json
 
     import src.api.event_archive as event_archive
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.mgmt.vcs as mgmt_vcs
     import src.domains.runtime.engine.backend_health as backend_health
     import src.domains.runtime.engine.service as svc

@@ -12,7 +12,7 @@ verdict 归一化为可重试的 ``infra_error``，不得落 ``verdict=fail``、
 """
 import json
 
-from src.api.qa_gate import (
+from src.domains.runtime.qa_gate import (
     QA_VERDICT_INFRA_ERROR,
     classify_qa_conclusion,
     detect_qa_infra_termination,
@@ -100,7 +100,7 @@ class TestCodingDispatchGateInfra(A2AGuardTestBase):
         monkeypatch.setattr(repogit, "resolve_pr_head_from_api", _fake)
 
     def _seed_qa(self, result, head=HEAD, status="failed"):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         payload = {"issue_number": "5", "pr_number": PR,
                    "context": result, "_review_head_sha": head}
         return append_event(
@@ -177,7 +177,7 @@ class TestWatchdogInfraRetry:
 
 class TestGateAnnotateInfra:
     def test_node_failure_infra_not_annotated(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
 
         monkeypatch.setattr(
             qg, "qa_gate_check",
@@ -229,7 +229,7 @@ class TestDaemonShutdownText:
 
 class TestQaGateExtendedColumns:
     def _patch_gate(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
         monkeypatch.setattr(qg, "_issue_tags", lambda num: ("#5", "5"))
         monkeypatch.setattr(qg, "_issue_scene_key", lambda *a, **k: "default")
         monkeypatch.setattr(qg, "pipeline_has_qa_node", lambda *a, **k: True)
@@ -241,7 +241,7 @@ class TestQaGateExtendedColumns:
             lambda *a, **k: row)
 
     def test_latest_event_reads_extended_columns(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
         self._patch_gate(monkeypatch)
         row = (11, "failed", SHUTDOWN_TEXT, "", None, -1, 12.5,
                json.dumps({"cause": "sandbox_evict"}))
@@ -253,7 +253,7 @@ class TestQaGateExtendedColumns:
         assert evt["failure_info"] == {"cause": "sandbox_evict"}
 
     def test_qa_gate_check_uses_structured_evidence(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
         self._patch_gate(monkeypatch)
         row = (11, "failed", SHUTDOWN_TEXT, "", None, -1, 12.5,
                json.dumps({"cause": "sandbox_evict"}))
@@ -374,7 +374,7 @@ class TestQaGateLatestEventMidFallback:
 
 class TestQaGateSevenColConsumer:
     def test_latest_event_seven_col_row_keeps_exit_code(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
 
         monkeypatch.setattr(qg, "_issue_tags", lambda num: ("#5", "5"))
         monkeypatch.setattr(qg, "_issue_scene_key", lambda *a, **k: "default")

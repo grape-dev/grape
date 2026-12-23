@@ -37,11 +37,11 @@ def test_db(monkeypatch):
     _conn.commit()
 
     monkeypatch.setattr("src.kernel.session_manager.db", _conn)
-    monkeypatch.setattr("src.api.event_store.db", _conn)
+    monkeypatch.setattr("src.domains.runtime.event_store.db", _conn)
     # db_lock 保持原样（threading.Lock，可重入性由 with 保证）
-    # 但需要确保 src.api.event_store 导入的 db_lock 指向同一对象
+    # 但需要确保 src.domains.runtime.event_store 导入的 db_lock 指向同一对象
     from src.kernel.session_manager import db_lock
-    monkeypatch.setattr("src.api.event_store.db_lock", db_lock)
+    monkeypatch.setattr("src.domains.runtime.event_store.db_lock", db_lock)
 
     yield _conn
 
@@ -68,35 +68,35 @@ class TestUpdateEventStatusTerminalProtection:
 
     def test_completed_not_overwritten_by_failed(self, test_db):
         """Issue #130 核心场景：已 completed 的事件不能被 failed 覆盖。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 100, status="completed")
         update_event_status(100, "failed")
         assert _get_status(test_db, 100) == "completed"
 
     def test_failed_not_overwritten_by_completed(self, test_db):
         """已 failed 的事件不能被 completed 覆盖。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 101, status="failed")
         update_event_status(101, "completed")
         assert _get_status(test_db, 101) == "failed"
 
     def test_cancelled_not_overwritten_by_failed(self, test_db):
         """已 cancelled 的事件不能被 failed 覆盖。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 102, status="cancelled")
         update_event_status(102, "failed")
         assert _get_status(test_db, 102) == "cancelled"
 
     def test_cancelled_not_overwritten_by_completed(self, test_db):
         """已 cancelled 的事件不能被 completed 覆盖。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 103, status="cancelled")
         update_event_status(103, "completed")
         assert _get_status(test_db, 103) == "cancelled"
 
     def test_completed_not_overwritten_by_cancelled(self, test_db):
         """已 completed 的事件不能被 cancelled 覆盖。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 104, status="completed")
         update_event_status(104, "cancelled")
         assert _get_status(test_db, 104) == "completed"
@@ -106,25 +106,25 @@ class TestUpdateEventStatusNonTerminalToTerminal:
     """非终态→终态正常更新。"""
 
     def test_running_to_completed(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 200, status="running")
         update_event_status(200, "completed")
         assert _get_status(test_db, 200) == "completed"
 
     def test_running_to_failed(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 201, status="running")
         update_event_status(201, "failed")
         assert _get_status(test_db, 201) == "failed"
 
     def test_dispatched_to_completed(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 202, status="dispatched")
         update_event_status(202, "completed")
         assert _get_status(test_db, 202) == "completed"
 
     def test_dispatched_to_failed(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 203, status="dispatched")
         update_event_status(203, "failed")
         assert _get_status(test_db, 203) == "failed"
@@ -134,14 +134,14 @@ class TestUpdateEventStatusNonTerminalUpdates:
     """非终态→非终态正常更新（如 running→running, dispatched→running）。"""
 
     def test_running_to_running(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 300, status="running")
         update_event_status(300, "running")
         assert _get_status(test_db, 300) == "running"
 
     def test_dispatched_to_running(self, test_db):
         """redispatch 场景：dispatched → running 不受终态保护影响。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 301, status="dispatched")
         update_event_status(301, "running")
         assert _get_status(test_db, 301) == "running"
@@ -151,7 +151,7 @@ class TestUpdateEventStatusNonTerminalUpdates:
 
         running 不是终态，所以终态保护不阻止 completed→running。
         """
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 302, status="completed")
         update_event_status(302, "running")
         assert _get_status(test_db, 302) == "running"
@@ -161,13 +161,13 @@ class TestUpdateEventStatusIdempotent:
     """终态→同状态允许（幂等，不报错）。"""
 
     def test_completed_to_completed(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 400, status="completed")
         update_event_status(400, "completed")
         assert _get_status(test_db, 400) == "completed"
 
     def test_failed_to_failed(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 401, status="failed")
         update_event_status(401, "failed")
         assert _get_status(test_db, 401) == "failed"
@@ -184,7 +184,7 @@ class TestIssue130Scenario:
     """
 
     def test_success_then_delayed_fail_stays_completed(self, test_db):
-        from src.api.event_store import update_event_status, update_event_complete
+        from src.domains.runtime.event_store import update_event_status, update_event_complete
         _insert_event(test_db, 5304, status="running")
 
         # 步骤 2：任务成功完成
@@ -201,7 +201,7 @@ class TestIssue130Scenario:
 
     def test_success_then_delayed_fail_via_complete_then_status(self, test_db):
         """验证 update_event_complete 的终态保护 + update_event_status 的终态保护协同。"""
-        from src.api.event_store import update_event_status, update_event_complete
+        from src.domains.runtime.event_store import update_event_status, update_event_complete
         _insert_event(test_db, 5305, status="running")
 
         # 任务成功
@@ -215,7 +215,7 @@ class TestIssue130Scenario:
 
     def test_fail_then_delayed_complete_stays_failed(self, test_db):
         """反向验证：已 failed 的事件不被延迟的 completed 覆盖。"""
-        from src.api.event_store import update_event_status, update_event_complete
+        from src.domains.runtime.event_store import update_event_status, update_event_complete
         _insert_event(test_db, 5306, status="running")
 
         # 任务失败

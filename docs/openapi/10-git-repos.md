@@ -406,8 +406,10 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | `title` | string | ✅ | Issue 标题 |
 | `body` | string | ✅ | Issue 正文 |
 | `assignee` | string | 否 | 负责人用户名 |
+| `priority` | int | 否 | 企业空间优先级 ID（正整数）；仅 GitCode 企业空间支持（转发为 `issue_severity`），其它平台显式传值 422 |
+| `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串）；仅 GitCode 企业空间支持，其它平台显式传值 422 |
 
-**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。
+**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。
 
 ### GET /api/git-repo/{owner}/{repo}/issues/{number}
 
@@ -577,6 +579,18 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 > 显式给出 `merge_commit_sha`/`squash_commit_sha`（含对象形态）时回填 `landed_sha`。GitCode
 > 的已合并 PR 详情这些字段为空（实测 `merge_commit_sha=null`、`sha=null`），此时详情不追加
 > `landed_sha`、事件按 `unknown`/`unverified` 处理，**不伪造落树 sha**。
+
+**回填受控通道（Issue #7276）**：若调用方为 agent 会话，且目标 PR 的台账 `origin_task` 与本会话一致（同一任务回填 PR），合入会先过受控白名单「三键与」判定——同任务 **且** 变更文件全集（含改名/迁移条目的旧路径）⊆ 文件白名单 **且** `base.ref` ∈ 分支白名单。通过的合入响应在上述结构上追加 `backfill`：
+
+```json
+{"merged": true, "sha": "...",
+ "backfill": {"allowed": true, "whitelist_hit": ["weekly-*", "delivery.json"], "audit_ref": "..."}}
+```
+
+- 白名单来源：环境变量 `GRAPE_BACKFILL_MERGE_WHITELIST`，格式 `分支glob:文件glob,文件glob;另一条规则`（规则间 `;` 或换行分隔，分支/文件各自逗号分隔）。
+- **默认空 = 全部拦截**：未配置或解析不出规则时，同任务回填 PR 仍按原「禁止自审自合」返回 403，且不读取变更文件、不写审计（与既有行为逐字节一致）。
+- 文件模式不含 `/` 时按 basename 匹配（如 `delivery.json` 命中任意目录下的同名文件）；含 `/` 时按完整路径匹配。
+- 放行审计在合入成功后落终态（`pr_merge_backfill_allowed`）；拦截审计在判定 403 前落（`pr_merge_backfill_denied`）。任一键不成立即维持现行 403，QA 结论门禁 / merge readiness / 冲突标记扫描 / 本链绑定均不放宽。
 
 **错误（Issue #558 透传语义）**：上游平台拒绝合并（如 PR 不可自动合并返回 405）时，本接口**透传上游真实状态码与完整错误 message**（如 405/409，`detail.message` 为上游原文，不截断）；仅代理自身异常（超时/连接失败）返回 502。
 

@@ -30,7 +30,7 @@ const zhTasks = JSON.parse(read('src/api/frontend/shell/locales/zh/tasks.json'))
 const enTasks = JSON.parse(read('src/api/frontend/shell/locales/en/tasks.json'));
 const zhEvents = JSON.parse(read('src/api/frontend/shell/locales/zh/events.json'));
 const enEvents = JSON.parse(read('src/api/frontend/shell/locales/en/events.json'));
-const PIPELINE_STATUS = read('src/api/pipeline_status.py');
+const PIPELINE_STATUS = read('src/domains/runtime/pipeline_status.py');
 const PIPE_ROUTE = read('src/domains/runtime/routes/pipeline.py');
 const ISSUES_ROUTE = read('src/domains/runtime/routes/issues.py');
 

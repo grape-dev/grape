@@ -74,12 +74,16 @@ sync-skills: ## Sync official skills from grape-skills repo
 
 lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
 	$(PYTHON) -c "import src.api.main; print('import OK')"
+	$(PYTHON) scripts/check_import_boundaries.py
 	$(PYTHON) scripts/check_undefined_names.py
 	$(PYTHON) scripts/check_duplicate_defs.py
 	$(PYTHON) scripts/check_f811.py
 	$(PYTHON) scripts/check_async_blocking.py
 	$(PYTHON) scripts/check_db_lock_external_io.py
 	$(PYTHON) scripts/check_lock_heavy_ops.py
+	$(PYTHON) scripts/check_read_path_lock.py
+	$(PYTHON) scripts/check_pipeline_contract.py
+	$(PYTHON) scripts/check_im_seen_dedup.py
 	$(PYTHON) scripts/engine_descriptor_drift.py
 	$(PYTHON) scripts/sandbox_manifest_drift.py
 	$(PYTHON) scripts/check_frontend_syntax_target.py
@@ -92,8 +96,10 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 		tests/mgmt/test_vcs_capabilities_probe.py \
 		tests/mgmt/test_issue6776_skill_overview_regeneration.py \
 		tests/scripts/test_check_change_size.py \
+		tests/scripts/test_check_read_path_lock.py \
 		tests/scripts/test_check_metric_collectable.py \
-		tests/scripts/test_check_secrets_sql_literals.py
+		tests/scripts/test_check_secrets_sql_literals.py \
+		tests/scripts/test_check_import_boundaries.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

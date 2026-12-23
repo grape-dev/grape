@@ -310,7 +310,7 @@ def test_resolve_returns_user_token_when_conv_none():
 
 def test_repo_lock_is_async_singleton_per_repo():
     """D01/D02：acquire_repo_lock 返回 asyncio.Lock；同仓库同一实例，不同仓库不同实例"""
-    from src.api.event_store import acquire_repo_lock
+    from src.domains.runtime.event_store import acquire_repo_lock
     l1 = acquire_repo_lock("dl-r1")
     l2 = acquire_repo_lock("dl-r1")
     l3 = acquire_repo_lock("dl-r2")
@@ -321,7 +321,7 @@ def test_repo_lock_is_async_singleton_per_repo():
 
 def test_same_repo_serialized_concurrent():
     """D03：同仓库两任务持锁串行，执行区间不重叠"""
-    from src.api.event_store import acquire_repo_lock
+    from src.domains.runtime.event_store import acquire_repo_lock
     lock = acquire_repo_lock("dl-serial")
     seq = []
 
@@ -341,7 +341,7 @@ def test_same_repo_serialized_concurrent():
 
 def test_event_loop_stays_responsive_while_contended():
     """D04：同仓库持锁期间事件循环不被阻塞（心跳持续），等锁协程最终进入——事故最小复现"""
-    from src.api.event_store import acquire_repo_lock
+    from src.domains.runtime.event_store import acquire_repo_lock
     lock = acquire_repo_lock("dl-resp")
     ticks = []
 
@@ -369,7 +369,7 @@ def test_event_loop_stays_responsive_while_contended():
 def test_different_repos_parallel():
     """D05：不同仓库并行不互斥"""
     import time as _t
-    from src.api.event_store import acquire_repo_lock
+    from src.domains.runtime.event_store import acquire_repo_lock
     l1 = acquire_repo_lock("dl-para-a")
     l2 = acquire_repo_lock("dl-para-b")
 
@@ -388,7 +388,7 @@ def test_different_repos_parallel():
 
 def test_lock_released_on_cancel():
     """D06：协程取消后锁可被后续任务获取（无泄漏）"""
-    from src.api.event_store import acquire_repo_lock
+    from src.domains.runtime.event_store import acquire_repo_lock
     lock = acquire_repo_lock("dl-cancel")
     got = []
 

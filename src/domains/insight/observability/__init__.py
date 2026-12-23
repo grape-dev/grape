@@ -174,11 +174,13 @@ from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metri
 # Issue #7100 R3：IM seen-message 批量落库结果（grape_im_seen_flush_total{outcome}）。
 # 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
+from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
+from src.kernel.audit.metrics import install as _install_audit_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -190,6 +192,7 @@ from src.kernel.service_lifecycle import install_metrics as _install_service_lif
 _install_service_lifecycle_metrics(registry)
 
 _install_obs_metrics(registry)
+_install_audit_metrics(registry)
 _install_claim_metrics(registry)
 _install_chat_queue_metrics(registry)
 _install_beta_apply_metrics(registry)
@@ -197,6 +200,7 @@ _install_beta_apply_metrics(registry)
 _install_runs_dedupe_metrics(registry)
 # Issue #7100 R3：IM 去重批量落库结果。
 _install_im_seen_metrics(registry)
+_install_im_dedup_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
@@ -224,6 +228,12 @@ _install_handoff_metrics(registry)
 from src.kernel.policy_metrics import install as _install_policy_metrics
 
 _install_policy_metrics(registry)
+# Issue #7178：A2A 同轮复用 / 取代计数（grape_a2a_dedup_hit_total{path} /
+# grape_a2a_superseded_total{reason}）。此前这两条路径只有 log.info，无法观测
+# 去重是否真的在收敛并列 running。收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
+
+_install_a2a_round_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。

@@ -18,7 +18,7 @@ def _repo(tag="issue7290"):
 
 def _seed_event(repo_key, *, issue_id="#7290", agent="coding", payload=None,
                 status="running"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=repo_key, event_type="a2a_event", title="Issue #7290 dispatch",
         issue_id=issue_id, source="a2a", agent_type=agent, actor="tester",
@@ -41,7 +41,7 @@ def _skips(repo_key, reason):
 
 
 def _dispatch(repo, seq, payload, **kwargs):
-    from src.api.a2a_dispatch import run_a2a_dispatch
+    from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
     return run_a2a_dispatch(repo, seq, "coding", {"payload": payload},
                             issue_number="7290", **kwargs)
 
@@ -97,7 +97,7 @@ class TestBaseShaGate:
         """qa 等非建 PR 卡不因 base 解析失败被拦（避免误伤正常移交）。"""
         enqueued = []
         patch_dispatch(enqueued=enqueued)
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
 
         repo = _repo("noncoding")
         payload = {"issue_number": "7290", "context": "qa card",

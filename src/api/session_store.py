@@ -6,7 +6,7 @@ from src.domains.runtime import public as rt
 from src.domains.mgmt import public as mgmt
 from src.kernel.baseline_naming import is_local_baseline_sentinel
 from src.kernel.config import log
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 
 def get_agent_type_enable(agent_type: str) -> int:
@@ -684,7 +684,7 @@ def ensure_default_agent_sessions(repo_key: str):
     try:
         _scene_count = mgmt.count_active_scenes_any(repo_key)
         if _scene_count == 0:
-            from src.api.pipeline_config import apply_market_scene_by_name
+            from src.domains.mgmt.pipeline_config import apply_market_scene_by_name
             apply_market_scene_by_name(repo_key, "default")
             log.info(f"ensure_default_agent_sessions: created default scene for {repo_key}")
     except Exception as _e:
@@ -941,7 +941,7 @@ def _scene_binding_active(repo_key: str, scene_id: str) -> bool:
     if not scene_id:
         return False
     try:
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             scene_registration_status, scene_registration_is_active)
         _status = scene_registration_status(scene_id, repo_key)
     except Exception as _e:
@@ -968,7 +968,7 @@ def resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
     # Issue #6007：场景重建后按注册表同名映射接续新 id（替代 id 已在统一入口复核）；
     # 无法映射再回退仓库默认场景。session_store 与 event_pipeline 共用同一解析入口。
     try:
-        from src.api.pipeline_config import resolve_registered_scene_id
+        from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
         replacement = resolve_registered_scene_id(scene_id, repo_key)
     except Exception:
         replacement = ""

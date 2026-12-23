@@ -18,7 +18,7 @@ from src.domains.runtime.engine import finish_reason as fr
 from src.domains.runtime.engine import liveness
 from src.domains.runtime.engine import health_scorer
 from src.domains.runtime.agents import failure_info as fi
-from src.api import pipeline_status as ps
+from src.domains.runtime import pipeline_status as ps
 from src.domains.runtime.routes.issues import _pipeline_from_events
 
 

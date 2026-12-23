@@ -43,6 +43,7 @@ A2A_SKIP_REASONS = frozenset({
     "duplicate_fingerprint",
     "duplicate_a2a",
     "duplicate_handoff",
+    "issue_sync_already_handed_off",
     "cross_channel_active",
     "duplicate_same_source",
     # 历史兼容：Issue #5220 的在途根因复核移除后，本取值已无生产者；保留它只为

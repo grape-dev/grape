@@ -344,7 +344,7 @@ def test_fail_task_exhausted_writes_retryable_failure_info(monkeypatch):
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX", 1)
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_BUDGET", 900)
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="issue5068")
     _seed_task(attempts=1, event_seq=seq)
     with db_lock:
@@ -366,7 +366,7 @@ def test_fail_task_exhausted_writes_retryable_failure_info(monkeypatch):
 def test_fail_task_exhausted_config_error_marks_manual(monkeypatch):
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX", 0)
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "issue_opened", title="issue5068-config")
     _seed_task(attempts=0, event_seq=seq)
     with db_lock:

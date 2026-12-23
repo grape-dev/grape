@@ -55,7 +55,7 @@ def test_b2_gitee_str_ident_confirm_done_closes_vcs(user):
     RED（修复前）：issue_closed 缺 gitee 主平台键（int('IKUFPS') 早退）；
     GREEN：主平台键在，close_issue 收到原生 ident，stage 落 done。
     """
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     _cleanup(REPO_KEY)
     body = TaskCreateBody(repo_key=REPO_KEY, title="B2 gitee ident close",
                           description="b2", assignee="", scene_id="",
@@ -66,7 +66,7 @@ def test_b2_gitee_str_ident_confirm_done_closes_vcs(user):
 
     with patch("src.api.deps._get_oauth_token_from_identity",
                side_effect=_identity_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create):
         result = asyncio.run(create_task_via_issue(body, user))
     assert result.get("ok") is True, result
@@ -112,7 +112,7 @@ def test_b2_gitee_str_ident_confirm_done_closes_vcs(user):
 
 def test_b2_github_create_user_token_fallback(user):
     """github 建单：bot token 缺席 → 回落用户 github PAT（get_user_token_for_repo 派生）。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     _cleanup(GH_REPO_KEY)
     body = TaskCreateBody(repo_key=GH_REPO_KEY, title="B2 github user token",
                           description="b2", assignee="", scene_id="",
@@ -130,9 +130,9 @@ def test_b2_github_create_user_token_fallback(user):
     with patch("src.domains.mgmt.user.db.get_github_token", return_value=""), \
          patch("src.api.deps._get_oauth_token_from_identity",
                side_effect=_identity_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=42):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=42):
         result = asyncio.run(create_task_via_issue(body, user))
     assert result.get("ok") is True, f"create failed: {result}"
     assert seen.get("find_token") == "tok-gh-user", (
@@ -141,7 +141,7 @@ def test_b2_github_create_user_token_fallback(user):
 
 def test_b2_github_create_bot_token_still_preferred(user):
     """特征锁：bot token 在场时优先（存量行为不变），不回落用户 token。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     _cleanup(GH_REPO_KEY)
     body = TaskCreateBody(repo_key=GH_REPO_KEY, title="B2 github bot preferred",
                           description="b2", assignee="", scene_id="",
@@ -153,10 +153,10 @@ def test_b2_github_create_bot_token_still_preferred(user):
         return None
 
     with patch("src.domains.mgmt.user.db.get_github_token", return_value="tok-gh-bot"), \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                lambda self, t, body="", assignee="": {"number": 43}), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=43):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=43):
         result = asyncio.run(create_task_via_issue(body, user))
     assert result.get("ok") is True, result
     assert seen.get("find_token") == "tok-gh-bot", seen
@@ -164,7 +164,7 @@ def test_b2_github_create_bot_token_still_preferred(user):
 
 def test_b2_github_create_no_token_error(user):
     """两侧 token 均缺席 → 400 明确提示（不静默回落）。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     from fastapi import HTTPException
     _cleanup(GH_REPO_KEY)
     body = TaskCreateBody(repo_key=GH_REPO_KEY, title="B2 github none",

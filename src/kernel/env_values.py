@@ -12,7 +12,11 @@
 """
 from __future__ import annotations
 
+import logging
+import math
 import os
+
+log = logging.getLogger(__name__)
 
 
 def env_int(name: str, default: int, minimum: int | None = None) -> int:
@@ -23,6 +27,7 @@ def env_int(name: str, default: int, minimum: int | None = None) -> int:
     try:
         v = int(str(raw).strip())
     except (TypeError, ValueError):
+        log.warning("env %s=%r invalid int, fallback %r", name, raw, default)
         return default
     return max(minimum, v) if minimum is not None else v
 
@@ -35,6 +40,10 @@ def env_float(name: str, default: float, minimum: float | None = None) -> float:
     try:
         v = float(str(raw).strip())
     except (TypeError, ValueError):
+        log.warning("env %s=%r invalid float, fallback %r", name, raw, default)
+        return default
+    if not math.isfinite(v):
+        log.warning("env %s=%r non-finite float, fallback %r", name, raw, default)
         return default
     return max(minimum, v) if minimum is not None else v
 
@@ -42,13 +51,23 @@ def env_float(name: str, default: float, minimum: float | None = None) -> float:
 def env_positive_float(name: str, default: float) -> float:
     """读 env 正浮点值：空/非法/非正回落 default（CS1-14 收口，两份拷贝合一）。"""
     v = env_float(name, default)
-    return v if v > 0 else default
+    if v > 0:
+        return v
+    raw = os.environ.get(name)
+    if raw is not None and str(raw).strip() != "":
+        log.warning("env %s=%r non-positive, fallback %r", name, raw, default)
+    return default
 
 
 def env_positive_int(name: str, default: int) -> int:
     """读 env 正整数值：空/非法/非正回落 default。"""
     v = env_int(name, default)
-    return v if v > 0 else default
+    if v > 0:
+        return v
+    raw = os.environ.get(name)
+    if raw is not None and str(raw).strip() != "":
+        log.warning("env %s=%r non-positive, fallback %r", name, raw, default)
+    return default
 
 
 def env_flag_on(value) -> bool:

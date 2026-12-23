@@ -233,7 +233,7 @@ class TestIssue679SkipEmptyPosting:
         """PR 订阅回帖：result_text 为空时不发评论。"""
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         captured = {}
-        with patch("src.api.event_pipeline._is_github_repo", return_value=False), \
+        with patch("src.domains.runtime.pipeline.event_pipeline._is_github_repo", return_value=False), \
              patch("urllib.request.urlopen", side_effect=_make_mock_urlopen(captured)):
             _post_result_to_pr("test/repo", "33", "", "fake_token", "qa", agent_result=False)
         assert "body" not in captured, \
@@ -243,7 +243,7 @@ class TestIssue679SkipEmptyPosting:
         """PR 订阅回帖：纯 JSON 无 conclusion 时不发评论。"""
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         captured = {}
-        with patch("src.api.event_pipeline._is_github_repo", return_value=False), \
+        with patch("src.domains.runtime.pipeline.event_pipeline._is_github_repo", return_value=False), \
              patch("urllib.request.urlopen", side_effect=_make_mock_urlopen(captured)):
             _post_result_to_pr("test/repo", "33", '{"foo": "bar"}', "fake_token", "qa", agent_result=False)
         assert "body" not in captured, \
@@ -253,7 +253,7 @@ class TestIssue679SkipEmptyPosting:
         """PR 订阅回帖：纯文本正文正常发布（行为不变）。"""
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         captured = {}
-        with patch("src.api.event_pipeline._is_github_repo", return_value=False), \
+        with patch("src.domains.runtime.pipeline.event_pipeline._is_github_repo", return_value=False), \
              patch("urllib.request.urlopen", side_effect=_make_mock_urlopen(captured)):
             _post_result_to_pr("test/repo", "33", "conclusion: 审查通过", "fake_token", "qa", agent_result=False)
         assert "body" in captured, "PR 回帖：纯文本正文应正常发布"

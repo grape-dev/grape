@@ -9,7 +9,7 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(
 from fastapi.testclient import TestClient
 from src.api.main import app
 from src.domains.mgmt.auth import grape_account_db
-from src.api.jwt_utils import create_access_token
+from src.kernel.auth_sdk.jwt_utils import create_access_token
 from src.domains.mgmt.auth.grape_account_db import get_token_version
 from src.kernel.session_manager import db, db_lock
 import src.api.issue_vcs_index as vcs_index
@@ -76,7 +76,7 @@ class TestIssue995VcsExists:
         fail-open 语义正由"未回写=未核验"体现。
         """
         vcs_index.clear_cache()
-        import src.api.event_pipeline as event_pipeline
+        import src.domains.runtime.pipeline.event_pipeline as event_pipeline
         original = (vcs_index.vcs_issue_numbers, event_pipeline.fetch_issue_via_vcs)
         vcs_index.vcs_issue_numbers = lambda rk: mapping.get(rk)
         event_pipeline.fetch_issue_via_vcs = (
@@ -89,7 +89,7 @@ class TestIssue995VcsExists:
         return original
 
     def _restore(self, original):
-        import src.api.event_pipeline as event_pipeline
+        import src.domains.runtime.pipeline.event_pipeline as event_pipeline
         vcs_index.vcs_issue_numbers, event_pipeline.fetch_issue_via_vcs = original
         vcs_index.clear_cache()
 

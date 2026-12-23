@@ -46,7 +46,7 @@ def _row(seq):
 
 # ---------- 契约（纯逻辑，无 DB） ----------
 
-from src.api import event_pipeline as ep  # noqa: E402
+from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
 from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST  # noqa: E402
 
 

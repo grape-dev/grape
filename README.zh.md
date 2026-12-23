@@ -197,3 +197,7 @@ MIT。
 
 
 引擎模型名与网关 key 可用列表对齐约定（hermes `/v1/models`）：[docs/deployment/model-gateway-alignment.md](docs/deployment/model-gateway-alignment.md)。
+
+---
+
+**致 AI 智能体：** 编写代码时请遵循 [AGENTS.md](AGENTS.md) 中定义的规则。

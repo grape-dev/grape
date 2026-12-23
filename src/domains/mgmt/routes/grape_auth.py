@@ -5,6 +5,7 @@
 - grape_auth.py 新增 Grape 独立账号体系路由
 - 前端按需调用新旧路由，迁移完成后逐步废弃旧路由
 """
+from src.kernel.audit.decorators import audited
 
 import re
 
@@ -305,6 +306,7 @@ def _validate_username(username: str) -> str | None:
     return None
 
 @router.post("/register/send-code")
+@audited
 def register_send_code(body: RegisterSendCodeBody, request: Request):
     """发送注册验证码。"""
     email = body.email.lower().strip()
@@ -367,6 +369,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
     return {"message": "验证码已发送"}
 
 @router.post("/register/verify")
+@audited
 def register_verify(body: RegisterVerifyBody, request: Request, response: Response):
     """验证注册验证码并创建账号。"""
     email = body.email.lower().strip()
@@ -425,6 +428,7 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     return {"token": access, "user": {"id": account["id"], "username": account["username"], "email": email}}
 
 @router.post("/login")
+@audited
 def login(body: LoginBody, request: Request, response: Response):
     """统一密码登录（identifier + password）。
 
@@ -494,6 +498,7 @@ def login(body: LoginBody, request: Request, response: Response):
     }
 
 @router.post("/forgot-password/send-code")
+@audited
 def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request):
     """发送密码重置验证码。
 
@@ -526,6 +531,7 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
     return {"message": "验证码已发送"}
 
 @router.post("/forgot-password/reset")
+@audited
 def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
     """验证码重置密码。"""
     email = body.email.lower().strip()
@@ -562,6 +568,7 @@ def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
     return {"message": "密码重置成功"}
 
 @router.post("/change-password")
+@audited
 def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_only),
                     request: Request = None, response: Response = None):
     """修改密码（需登录态）。"""
@@ -601,6 +608,7 @@ def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_o
     return {"token": access}
 
 @router.post("/set-password/send-code")
+@audited
 def set_password_send_code(user: dict = Depends(require_jwt_only), request: Request = None):
     """发送设置密码验证码（无密码用户）。"""
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
@@ -629,6 +637,7 @@ def set_password_send_code(user: dict = Depends(require_jwt_only), request: Requ
     return {"message": "验证码已发送"}
 
 @router.post("/set-password")
+@audited
 def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
                  request: Request = None, response: Response = None):
     """设置密码（无密码用户）。"""
@@ -678,6 +687,7 @@ def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
     return {"message": "密码设置成功", "token": access}
 
 @router.post("/change-email/send-code")
+@audited
 def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(require_jwt_only),
                            request: Request = None):
     """发送邮箱变更验证码。"""
@@ -704,6 +714,7 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
     return {"message": result.message, "require_factor": result.require_factor.value}
 
 @router.post("/change-email")
+@audited
 def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
                  request: Request = None):
     """邮箱变更（或首次设置邮箱）。"""
@@ -730,6 +741,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
     return {"message": "邮箱变更成功"}
 
 @router.post("/delete-account/send-code")
+@audited
 def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Request = None):
     """发送账号注销验证码。"""
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
@@ -797,6 +809,7 @@ def delete_account_via_oauth(provider: str, popup: bool = False, prompt: str = "
     return {"redirect_url": result["redirect_url"]}
 
 @router.post("/delete-account")
+@audited
 def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_only),
                    request: Request = None):
     """账号注销（软删除，进入 30 天冷静期）。"""
@@ -924,6 +937,7 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
     return {"message": "账号已注销，进入 30 天冷静期。冷静期内可联系管理员恢复账号，30 天后数据将永久删除"}
 
 @router.post("/unlock/send-code")
+@audited
 def unlock_send_code(body: UnlockSendCodeBody, request: Request):
     """发送账号解锁验证码。"""
     ip = _get_client_ip(request)
@@ -954,6 +968,7 @@ def unlock_send_code(body: UnlockSendCodeBody, request: Request):
     return {"message": "验证码已发送"}
 
 @router.post("/unlock")
+@audited
 def unlock(body: UnlockBody, request: Request):
     """验证码解锁账号。"""
     ip = _get_client_ip(request)
@@ -1008,6 +1023,7 @@ def bind_provider(provider: str, popup: bool = False, prompt: str = "",
     return {"redirect_url": result["redirect_url"]}
 
 @router.delete("/bind/{provider}")
+@audited
 def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(require_jwt_only), request: Request = None):
     """解绑第三方平台。"""
     ip = _get_client_ip(request) if request else ""
@@ -1246,6 +1262,7 @@ class UpdateProfileBody(BaseModel):
     avatar_url: "str | None" = None
 
 @router.put("/profile", operation_id="grape_auth_update_profile")
+@audited
 def update_profile(body: UpdateProfileBody, user: dict = Depends(require_no_session_token)):
     """更新昵称/头像。"""
     # Issue #4342：按「字段是否显式出现在请求体」决定下发——只改昵称时
@@ -2442,6 +2459,7 @@ class ExchangeCodeBody(BaseModel):
     code: str
 
 @router.post("/exchange")
+@audited
 def exchange_token(body: ExchangeCodeBody, request: Request, response: Response):
     """P0-3: 用一次性 exchange_code 换取 JWT access_token。
 
@@ -2490,6 +2508,7 @@ class OAuthAssociateSendCodeBody(BaseModel):
     email: str
 
 @router.post("/login/{provider}/associate/send-code")
+@audited
 def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, request: Request):
     """关联页发送邮箱验证码——用于 OAuth 关联时验证所有权。
 
@@ -2524,6 +2543,7 @@ class OAuthAssociateBody(BaseModel):
     code: str = ""             # 邮箱验证码验证方式
 
 @router.post("/login/{provider}/associate")
+@audited
 def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, response: Response):
     """OAuth 未绑定用户关联已有 Grape 账号。
 
@@ -2672,6 +2692,7 @@ class OAuthRegisterBody(BaseModel):
     lang: str = ""
 
 @router.post("/login/{provider}/register")
+@audited
 def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, response: Response):
     """OAuth 未绑定用户注册新 Grape 账号并绑定。
 
@@ -2873,6 +2894,7 @@ class TransferBindBody(BaseModel):
     expires_in: int = 0
 
 @router.post("/transfer-bind")
+@audited
 def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only), request: Request = None):
     """转移第三方绑定到当前登录账号。
 
@@ -3100,6 +3122,7 @@ def _validate_channel_callback(request: Request, state: str, provider: str,
     return consumed, popup, is_login_flow, None
 
 @router.post("/callback/{provider}")
+@audited
 def saml_callback(request: Request, provider: str,
                   SAMLResponse: str = Form(""), RelayState: str = Form("")):
     """D28/S48：SAML ACS 回调（POST binding）——仅 type=saml 渠道走此入口。

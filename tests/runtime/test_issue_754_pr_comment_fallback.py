@@ -94,7 +94,13 @@ def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
 
     r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace", "allow_merged_fallback": True})
     assert r.status_code == 422
-    assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
+    detail = r.json()["detail"]
+    assert detail["error_code"] == "pr_comment_no_linked_issue"
+    # Issue #7007：不可评论是判定明确的终态，对账侧应降级而不是重试 PR 评论。
+    assert detail["error_class"] == "not_commentable"
+    assert detail["not_commentable"] is True
+    assert detail["retryable"] is False
+    assert detail["degrade_to"] == ["linked_issue_comment", "local_ledger"]
     assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
 
 
@@ -251,7 +257,7 @@ def test_post_result_to_pr_405_fallback(monkeypatch):
 
     calls = []
     _fake_pr_client(monkeypatch, {"number": 33, "issues": [{"number": 88}]}, calls)
-    monkeypatch.setattr("src.api.event_pipeline._ledger_record_comment",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment",
                         lambda *a, **k: True)
 
     _post_result_to_pr("o/hello", "33", '{"conclusion": "trace after merge"}',
@@ -270,7 +276,7 @@ def test_post_result_to_pr_405_body_refs_fail_closed(monkeypatch):
     _fake_pr_client(monkeypatch,
                     {"number": 33, "issues": None, "head": {"ref": "feat/x"},
                      "body": "原 PR #91 被关闭"}, calls)
-    monkeypatch.setattr("src.api.event_pipeline._ledger_record_comment",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment",
                         lambda *a, **k: True)
 
     _post_result_to_pr("o/hello", "33", '{"conclusion": "trace"}',

@@ -31,7 +31,7 @@ class TestPiRefreshSingleFlight:
     def setup_method(self):
         with _PI_REFRESH_GATE:
             # 清空在飞集合（测试隔离：不杀已起线程，只重置登记表）
-            _spawn = sys.modules["src.api.event_pipeline"]
+            _spawn = sys.modules["src.domains.runtime.pipeline.event_pipeline"]
             _spawn._PI_REFRESH_INFLIGHT.clear()
 
     def test_s67_same_repo_single_flight(self):
@@ -48,11 +48,11 @@ class TestPiRefreshSingleFlight:
             assert started.wait(timeout=5)
             # 在飞期间再次派发 → 直接跳过（不新增工作线程）
             with _PI_REFRESH_GATE:
-                inflight = set(sys.modules["src.api.event_pipeline"]._PI_REFRESH_INFLIGHT)
+                inflight = set(sys.modules["src.domains.runtime.pipeline.event_pipeline"]._PI_REFRESH_INFLIGHT)
             assert inflight == {"gitcode:acme/one"}
             _spawn_project_info_refresh("gitcode:acme/one", "t")
             with _PI_REFRESH_GATE:
-                assert sys.modules["src.api.event_pipeline"]._PI_REFRESH_INFLIGHT == inflight
+                assert sys.modules["src.domains.runtime.pipeline.event_pipeline"]._PI_REFRESH_INFLIGHT == inflight
             release.set()
 
     def test_s67_concurrency_cap(self):
@@ -92,11 +92,11 @@ class TestPiRefreshSingleFlight:
             # 槽位回收有 finally 保证；轮询短暂等待回收
             for _ in range(50):
                 with _PI_REFRESH_GATE:
-                    if not sys.modules["src.api.event_pipeline"]._PI_REFRESH_INFLIGHT:
+                    if not sys.modules["src.domains.runtime.pipeline.event_pipeline"]._PI_REFRESH_INFLIGHT:
                         break
                 time.sleep(0.1)
             with _PI_REFRESH_GATE:
-                assert sys.modules["src.api.event_pipeline"]._PI_REFRESH_INFLIGHT == set()
+                assert sys.modules["src.domains.runtime.pipeline.event_pipeline"]._PI_REFRESH_INFLIGHT == set()
             # 再次派发照常放行
             _spawn_project_info_refresh("gitcode:acme/rel", "t")
             assert done.wait(timeout=5)
@@ -110,8 +110,8 @@ class TestPiRefreshSingleFlight:
             _spawn_project_info_refresh("gitcode:acme/err", "t")
             for _ in range(50):
                 with _PI_REFRESH_GATE:
-                    if not sys.modules["src.api.event_pipeline"]._PI_REFRESH_INFLIGHT:
+                    if not sys.modules["src.domains.runtime.pipeline.event_pipeline"]._PI_REFRESH_INFLIGHT:
                         break
                 time.sleep(0.1)
             with _PI_REFRESH_GATE:
-                assert sys.modules["src.api.event_pipeline"]._PI_REFRESH_INFLIGHT == set()
+                assert sys.modules["src.domains.runtime.pipeline.event_pipeline"]._PI_REFRESH_INFLIGHT == set()

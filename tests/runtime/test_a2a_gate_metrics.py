@@ -76,7 +76,7 @@ class TestA2aShaAuthorityMetrics:
         assert stub.calls[-1] == {"operation": "reconcile", "outcome": "preserved"}
 
     def test_apply_skipped_bumps(self, monkeypatch):
-        from src.api import a2a_dispatch as d
+        from src.domains.runtime import a2a_dispatch as d
         from src.domains.runtime.engine import a2a_sha_authority as m
         stub = _StubCounter()
         monkeypatch.setattr(m, "_a2a_sha_authority_total", stub)
@@ -115,3 +115,17 @@ class TestA2aFingerprintMetrics:
         monkeypatch.setattr(m, "_rt_pair", _boom)
         m.release_dispatch_fingerprint("gitcode:o/r", "a2afp:x")  # 不得抛
         assert stub.calls[-1] == {"operation": "release", "outcome": "failed"}
+
+
+class TestA2aRoundMetrics:
+    """Issue #7178：同轮复用 / 取代计数可注册、可累加、未安装时 no-op。"""
+
+    def test_install_and_bump(self):
+        from prometheus_client import CollectorRegistry
+        from src.kernel import a2a_round_metrics as m
+        m.install(CollectorRegistry())
+        m.dedup_hit_inc("handoff")
+        m.superseded_inc("same_issue_agent_new_round")
+        assert m._DEDUP is not None and m._SUPERSEDED is not None
+        assert m._DEDUP.labels(path="handoff")._value.get() == 1
+        assert m._SUPERSEDED.labels(reason="same_issue_agent_new_round")._value.get() == 1

@@ -29,7 +29,7 @@ class TestDirectExecutorBaselineBlock:
         def _direct(seq, status, **kw):
             calls["direct"] = {"seq": seq, "status": status, **kw}
 
-        monkeypatch.setattr("src.api.event_store.update_event_complete", _event)
+        monkeypatch.setattr("src.domains.runtime.event_store.update_event_complete", _event)
         monkeypatch.setattr("src.domains.runtime.engine.service.update_task_status", _task)
         monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._update_direct_task",
                             _direct)

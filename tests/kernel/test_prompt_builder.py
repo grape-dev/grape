@@ -205,6 +205,41 @@ class TestBuildPrompt:
         prompt = pb.build_devops_agent_prompt(base_evt, [], "", ["implementation"], agent_type="coding")
         assert "MAY write code" in prompt
 
+    def test_qa_bootstrap_clone_uses_full_url(self, pb, base_evt):
+        """qa api_only 自举段下发完整 clone URL，不留裸 owner/repo.git。"""
+        prompt = pb.build_devops_agent_prompt(base_evt, [], "", ["qa"], agent_type="qa")
+        assert "grape git clone --depth 1 https://gitcode.com/owner/repo.git ." in prompt
+        assert "<repo>.git" not in prompt
+
+    def test_qa_bootstrap_clone_uses_proxy_url_when_configured(self, pb, base_evt, monkeypatch):
+        """配置代理时自举指令走代理地址，与接管引导口径一致。"""
+        monkeypatch.setenv("GRAPE_GIT_PROXY_BASE", "https://proxy.test/")
+        prompt = pb.build_devops_agent_prompt(base_evt, [], "", ["qa"], agent_type="qa")
+        assert ("grape git clone --depth 1 "
+                "https://proxy.test/api/git-proxy/owner/repo.git .") in prompt
+
+    def test_qa_bootstrap_clone_falls_back_to_direct_when_proxy_fails(
+            self, pb, base_evt, monkeypatch):
+        """代理地址解析异常时回落平台卡直连地址，不把有效 clone_url 降级为空。"""
+        from src.domains.runtime.vcs import clone_endpoint as ce
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("proxy down")
+
+        monkeypatch.setenv("GRAPE_GIT_PROXY_BASE", "https://proxy.test")
+        monkeypatch.setattr(ce, "proxy_clone_url", _boom)
+        prompt = pb.build_devops_agent_prompt(base_evt, [], "", ["qa"], agent_type="qa")
+        assert "grape git clone --depth 1 https://gitcode.com/owner/repo.git ." in prompt
+        assert "proxy.test" not in prompt
+        assert "no full repo URL could be derived this time" not in prompt
+
+    def test_qa_bootstrap_clone_empty_resolution_omits_clone_command(self, pb, base_evt, monkeypatch):
+        """派生失败时不下发 clone 指令，转只读分支，构建不得失败。"""
+        monkeypatch.setattr(pb._repos, "bootstrap_clone_command", lambda *a, **k: "")
+        prompt = pb.build_devops_agent_prompt(base_evt, [], "", ["qa"], agent_type="qa")
+        assert "grape git clone" not in prompt
+        assert "no full repo URL could be derived this time" in prompt
+
     def test_role_definition_heading_and_blank_line(self, pb, base_evt):
         """issue-219 方向 B：角色段加 `## Role Definition` 标题。"""
         prompt = pb.build_devops_agent_prompt(base_evt, [], "", ["issue"])
@@ -473,7 +508,7 @@ class TestIssueSummaryExcludesCurrent:
             db.commit()
 
     def test_excludes_current_issue(self):
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         from src.kernel.prompt_builder import build_devops_agent_prompt
         self._seed()
         try:
@@ -493,7 +528,7 @@ class TestIssueSummaryExcludesCurrent:
             self._clean()
 
     def test_no_exclude_includes_all(self):
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         self._seed()
         try:
             s = get_issue_summary(self.REPO)

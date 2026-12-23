@@ -16,9 +16,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest  # noqa: E402
 
-import src.api.event_store as event_store  # noqa: E402
-import src.api.issues_center as issues_center  # noqa: E402
-import src.api.pipeline_config as pipeline_config  # noqa: E402
+import src.domains.runtime.event_store as event_store  # noqa: E402
+import src.domains.runtime.issues_center as issues_center  # noqa: E402
+import src.domains.mgmt.pipeline_config as pipeline_config  # noqa: E402
 import src.api.session_store as session_store  # noqa: E402
 import src.domains.mgmt.public as mgmt_public  # noqa: E402
 import src.domains.runtime.engine.engine_select as engine_select  # noqa: E402

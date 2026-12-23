@@ -207,7 +207,7 @@ def test_append_event_creation_writes_accepted_before_dispatched(monkeypatch):
         "summary TEXT, payload TEXT, status TEXT, result TEXT, "
         "scene_id TEXT DEFAULT '', org_id INTEGER DEFAULT 0, "
         "entity_type TEXT DEFAULT '', idempotency_key TEXT DEFAULT NULL, "
-        "duration REAL, agent_logs TEXT, started_at TEXT, "
+        "duration REAL, agent_logs TEXT, started_at TEXT, skill TEXT DEFAULT '', "
         "completed_at TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')))")
     conn.commit()
     monkeypatch.setattr(es, "db", conn)

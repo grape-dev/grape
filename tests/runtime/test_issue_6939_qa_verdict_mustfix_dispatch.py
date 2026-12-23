@@ -10,7 +10,7 @@
 """
 import json
 
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import REPO_KEY, A2AGuardTestBase
 
@@ -129,7 +129,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
         assert [r[0] for r in self._coding_events()] == [existing_seq]
 
     def test_verdict_split_and_stats_compat(self):
-        from src.api.qa_gate import _qa_verdict_source, evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import _qa_verdict_source, evaluate_qa_conclusion
         from src.domains.runtime.pipeline.verdict_comment import verdict_from_qa
 
         mustfix = evaluate_qa_conclusion("completed", MUSTFIX_TEXT)
@@ -153,7 +153,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
         assert _term["qa_passed"] is True, _term
 
     def test_commit_closed_mustfix_not_counted(self):
-        from src.api.qa_gate import count_unresolved_required
+        from src.domains.runtime.qa_gate import count_unresolved_required
 
         # 已由 commit 交接闭环的 Required 不得计为未闭环（干净 pass 误判防护）；
         # 部分闭环的差额仍需计入。
@@ -163,7 +163,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
             "Required 2 项已由 commit abc123 修复 1 项") == 1
 
     def test_commit_closed_with_unresolved_signal_same_sentence(self):
-        from src.api.qa_gate import count_unresolved_required, evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
 
         # 同句既声明 commit 闭环又保留未修复信号时，闭环不得吞掉残留必修项。
         mixed = ("QA verdict=pass。A 模块断言已由 commit abc123 修复，"
@@ -172,7 +172,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
         assert evaluate_qa_conclusion("completed", mixed)["verdict"] == "pass_with_mustfix"
 
     def test_commit_closed_with_synonym_failure_signal_same_sentence(self):
-        from src.api.qa_gate import count_unresolved_required, evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
 
         # commit 闭环承接语把 需/待/违/缺/失/不 声明为失败信号停接符，同句出现这
         # 些同义信号时闭环同样不得吞掉残留项（Issue 原症状的同义表述回归）。
@@ -188,7 +188,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
                 "completed", text)["verdict"] == "pass_with_mustfix", text
 
     def test_commit_closed_with_negated_signal_stays_clean(self):
-        from src.api.qa_gate import count_unresolved_required
+        from src.domains.runtime.qa_gate import count_unresolved_required
 
         # 被否定的失败信号（无待处理 / 未发现失败 / 无缺失）不构成残留。
         for text in (
@@ -198,7 +198,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
             assert count_unresolved_required(text) == 0, text
 
     def test_descriptive_failure_word_not_counted(self):
-        from src.api.qa_gate import count_unresolved_required, evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
 
         # 描述性命中的裸失败词（“违规样本”）不是残留必修：同句无残留指示时
         # 不得计未闭环，干净 pass 不能被判 fail（#2429 回归）。

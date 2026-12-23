@@ -220,15 +220,18 @@ def test_run_merge_gate_unit(monkeypatch):
     """run_merge_gate 单元：blocked/warned 决策与命中明细。"""
     monkeypatch.setattr("src.api.git_repo_api._vcs_req",
                         lambda p, m, u, t: [{"filename": "f.py", "patch": "+>>>>>>> x\n"}])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [{"filename": "f.py", "patch": "+>>>>>>> x\n"}])
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "blocked" and g["hard_hits"] == {"f.py": 1}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req",
                         lambda p, m, u, t: [{"filename": "f.py", "patch": "+=======\n"}])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [{"filename": "f.py", "patch": "+=======\n"}])
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "warned" and g["soft_hits"] == {"f.py": 1}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", lambda p, m, u, t: [])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [])
     assert run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)["decision"] == "passed"
 
 
@@ -250,6 +253,7 @@ def test_run_merge_gate_paginates_over_100_files(monkeypatch):
         return []
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", _fake)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "blocked" and g["hard_hits"] == {"runbook.md": 1}
     assert len(calls) == 2  # 首页满 100 → 继续翻页；次页 1 条 <100 → 停止
@@ -266,6 +270,7 @@ def test_run_post_merge_gate_scans_base_compare(monkeypatch):
         return {}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", _fake)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_post_merge_gate(OWNER, REPO, 7, "gitcode", BOT, "main", "base0", "sha752")
     assert g["decision"] == "warned" and g["soft_hits"] == {"b.md": 1}
 
@@ -279,6 +284,7 @@ def test_run_post_merge_gate_fallback_merge_commit(monkeypatch):
         return {}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", _fake)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_post_merge_gate(OWNER, REPO, 7, "gitcode", BOT, "", "", "sha752")
     assert g["decision"] == "blocked" and g["hard_hits"] == {"m.py": 1}
 

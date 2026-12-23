@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 import os
 import sys
+import base64
 
 # Ensure src/ is in path（唯一权威路径引导；pytest.ini pythonpath=src 兜底）
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
@@ -38,6 +39,9 @@ os.environ["OBS_WEBHOOK_REJECTS"] = "sync"
 # Issue #3751 同族：runtime 凭据拒绝台账（grape_t_obs_runtime_credential_rejects）共用同一种写线程，
 # 同一失效形态 → 测试同样走 sync 模式（同一 `write_rows` SQL 出口同步落库，行为等价）。
 os.environ["OBS_RUNTIME_CRED_REJECTS"] = "sync"
+os.environ["GRAPE_AUDIT_ENABLED"] = "0"
+if not os.environ.get("GRAPE_DB_ENCRYPTION_KEY"):
+    os.environ["GRAPE_DB_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(os.urandom(32)).decode()
 
 # S106（孤儿 inode 根因修复）：删除残留测试库必须发生在"任何模块建立 db 连接之前"。
 # 旧实现把删除放在 session fixture（_ensure_test_db）里——pytest 先收集/导入测试
@@ -139,6 +143,25 @@ def _reset_db_path():
     _test_db = os.path.join(ROOT, "data", "test_sessions.db")
     os.environ["DEVOPS_DB_PATH"] = _test_db
     yield
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_schema_probe_cache():
+    """清空 schema_probe 进程级列缓存的测试隔离（Issue #7715）。
+
+    同一 pytest 进程内不同用例会各自建临时库/改表结构；缓存跨用例残留会让
+    column_exists 读到上一用例的表结构。生产靠迁移/ALTER 入口失效，测试用
+    例前后统一清空，避免顺序污染。
+    """
+    try:
+        from src.domains.runtime import schema_probe
+        schema_probe.clear_schema_cache()
+    except Exception:
+        yield
+        return
+    schema_probe.clear_schema_cache()
+    yield
+    schema_probe.clear_schema_cache()
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -355,7 +378,7 @@ def redispatch_mem_db(monkeypatch):
     _lock = threading.RLock()
     # redispatch_event 内部均为函数级 import：patch 模块属性即可全部生效
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db, raising=False)
     monkeypatch.setattr(_sm, "db_lock", _lock, raising=False)
     monkeypatch.setattr(_es, "db", test_db, raising=False)

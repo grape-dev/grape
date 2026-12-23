@@ -150,7 +150,7 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
     # 判定，纳入组织场景归属，交由下方「仓库/场景必须同属组织」规则拒绝。
     if not is_org_scene:
         try:
-            from src.api.pipeline_config import scene_is_org_scoped
+            from src.domains.mgmt.pipeline_config import scene_is_org_scoped
             if scene_is_org_scoped(scene_id):
                 is_org_scene = True
                 scene_source = "template"

@@ -20,7 +20,7 @@ def test_warm_knowledge_cache_delegates(monkeypatch):
 def test_service_collect_applies_defensive_cap(monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_MAX_FILES", "2")
     monkeypatch.setattr(svc, "load_project_info_with_obs", lambda rk: ({}, {}))
-    import src.api.knowledge as _kb_alias
+    import src.domains.mgmt.knowledge as _kb_alias
     monkeypatch.setattr(_kb_alias, "member_files_pi", lambda *a, **k: {})
     monkeypatch.setattr(_kb_alias, "agent_knowledge_files",
                         lambda *a, **k: {f"k{i}": {"content": "x"} for i in range(9)})

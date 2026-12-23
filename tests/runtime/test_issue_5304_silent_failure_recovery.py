@@ -52,7 +52,7 @@ def _issue_status():
 
 
 def _task(status="completed"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(RK, "a2a_event", title="coding", issue_id=ISSUE_ID,
                        agent_type="coding", status=status, payload={})
     return {"id": f"t5304-{seq}", "repo_key": RK, "issue_id": ISSUE_ID,
@@ -219,7 +219,7 @@ class TestQaDispatchRecovery:
         """已 failed 但仍有在跑节点时不得挂链/告警（避免误把在途单提前收口）。"""
         _seed_issue(status="failed")
         import src.domains.runtime.engine.qa_dispatch_recovery as m
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(RK, "a2a_event", title="inflight", issue_id=ISSUE_ID,
                            agent_type="coding", status="running", payload={})
         with db_lock:
@@ -245,7 +245,7 @@ class TestQaDispatchRecovery:
 class TestExceptionBranchNextRole:
     def _patch_transition(self, monkeypatch, next_role):
         import src.domains.runtime.engine.service as svc
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         import src.api.session_store as ss
         monkeypatch.setattr(ss, "get_issue_stage",
                             lambda *a, **k: {"stage": "coding"})
@@ -336,7 +336,7 @@ class TestPrMergedWriteback:
         assert self.f(RK, ISSUE_ID, 1) == "noop:pending_review"
 
         _seed_issue(status="processing")
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(RK, "a2a_event", title="run", issue_id=ISSUE_ID,
                            agent_type="qa", status="running", payload={})
         with db_lock:
@@ -387,7 +387,7 @@ class TestPrMergedWriteback:
 # ===== 场景 3：终态 resume 追补消息按 seq 去重补投 =====
 
 def _pending_comment(seq_note, cid):
-    from src.api.event_store import append_terminal_suppressed_event
+    from src.domains.runtime.event_store import append_terminal_suppressed_event
     seq = append_terminal_suppressed_event(
         RK, event_type="issue_comment", title="note", issue_id=ISSUE_ID,
         source="gitcode", actor="realuser", summary="note",
@@ -409,7 +409,7 @@ class TestTerminalReplay:
         import src.domains.runtime.engine.terminal_replay as m
         calls = []
         monkeypatch.setattr(
-            "src.api.a2a_dispatch.run_a2a_dispatch",
+            "src.domains.runtime.a2a_dispatch.run_a2a_dispatch",
             lambda repo_key, seq, agent, evt, **kw:
             calls.append({"seq": seq, "agent": agent, "context": evt["payload"]["context"]})
             or {"status": "ok", "seq": seq})
@@ -438,7 +438,7 @@ class TestTerminalReplay:
         import src.domains.runtime.engine.terminal_replay as m
         calls = []
         monkeypatch.setattr(
-            "src.api.a2a_dispatch.run_a2a_dispatch",
+            "src.domains.runtime.a2a_dispatch.run_a2a_dispatch",
             lambda repo_key, seq, agent, evt, **kw:
             calls.append(evt["payload"]["context"]) or {"status": "ok", "seq": seq})
         monkeypatch.setattr(
@@ -467,7 +467,7 @@ class TestTerminalReplay:
                 return {"status": "ok", "seq": seq}
             return {"status": "failed", "seq": 0, "error": "no engine"}
 
-        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _dispatch)
+        monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _dispatch)
         monkeypatch.setattr(
             "src.domains.runtime.pipeline.event_pipeline.resolve_skill_from_pipeline",
             lambda *a, **k: "coding-cli-1")
@@ -484,7 +484,7 @@ class TestTerminalReplay:
         _pending_comment("失败重试", 5304003)
         import src.domains.runtime.engine.terminal_replay as m
         monkeypatch.setattr(
-            "src.api.a2a_dispatch.run_a2a_dispatch",
+            "src.domains.runtime.a2a_dispatch.run_a2a_dispatch",
             lambda *a, **k: {"status": "failed", "seq": 0, "error": "no engine"})
         monkeypatch.setattr(
             "src.domains.runtime.pipeline.event_pipeline.resolve_skill_from_pipeline",
@@ -505,7 +505,7 @@ class TestTerminalReplay:
                 return {"status": "failed", "seq": 0, "error": "no engine"}
             return {"status": "ok", "seq": seq}
 
-        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _dispatch)
+        monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _dispatch)
         monkeypatch.setattr(
             "src.domains.runtime.pipeline.event_pipeline.resolve_skill_from_pipeline",
             lambda *a, **k: "coding-cli-1")
@@ -520,7 +520,7 @@ class TestTerminalReplay:
         assert attempts[0] == attempts[1]
         assert m.list_pending_terminal_comments(RK, ISSUE_ID) == []
 
-        from src.api.event_store import get_events
+        from src.domains.runtime.event_store import get_events
         evs = [e for e in get_events(RK, issue_id=ISSUE_ID, limit=20)
                if e.get("event_type") == "a2a_event"]
         assert any(e.get("status") == "running" for e in evs)
@@ -549,7 +549,7 @@ class _FakeVcsClient:
 
 
 def _seed_merged_event(issue_id=ISSUE_ID):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     append_event(
         RK, "pull_request_merged", title="merge carrier PR", issue_id=issue_id,
         agent_type="sre", source="gitcode", status="completed",

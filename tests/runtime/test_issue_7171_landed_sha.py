@@ -217,7 +217,11 @@ def _merge(monkeypatch, *, detail, tip_sha, landed_sha, landed_tree="",
     monkeypatch.setattr(git_repo_api, "_provider_branch_tip",
                         tip_fn or (lambda *a, **k: {
                             "exists": True, "sha": tip_sha, "source": "branch"}))
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._provider_branch_tip",
+                        tip_fn or (lambda *a, **k: {
+                            "exists": True, "sha": tip_sha, "source": "branch"}))
     monkeypatch.setattr(git_repo_api, "_vcs_req", _fake_vcs_req)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req)
     monkeypatch.setattr(git_repo_api, "_post_merge_verdict_comment",
                         lambda *a, **k: {"ok": True})
     monkeypatch.setattr(git_repo_api, "_merge_terminal_verdict",
@@ -246,6 +250,10 @@ def test_commit_relation_derives_from_gitcode_merge_base(monkeypatch):
                 "merge_base_commit": {"sha": mb},
                 "base_commit": {"sha": LANDED_OLD},
                 "commits": [], "files": [], "truncated": 0})
+        monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, mb=merge_base, **k: {
+                "merge_base_commit": {"sha": mb},
+                "base_commit": {"sha": LANDED_OLD},
+                "commits": [], "files": [], "truncated": 0})
         assert git_repo_api._commit_relation(
             "gitcode", "o", "r", LANDED_OLD, HEAD_NEW, "tok") == expected
 
@@ -253,6 +261,7 @@ def test_commit_relation_derives_from_gitcode_merge_base(monkeypatch):
 def test_commit_relation_unresolved_without_merge_base(monkeypatch):
     monkeypatch.setattr(git_repo_api, "_vcs_req",
                         lambda *a, **k: {"commits": [], "files": []})
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: {"commits": [], "files": []})
     assert git_repo_api._commit_relation(
         "gitcode", "o", "r", LANDED_OLD, HEAD_NEW, "tok") == ""
 
@@ -261,6 +270,8 @@ def test_commit_tree_sha_reads_tree_from_provider_commits(monkeypatch):
     monkeypatch.setattr(
         git_repo_api, "_vcs_req",
         lambda *a, **k: [{"sha": LANDED_OLD,
+                         "commit": {"tree": {"sha": TREE_OLD}}}])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: [{"sha": LANDED_OLD,
                          "commit": {"tree": {"sha": TREE_OLD}}}])
     assert git_repo_api._commit_tree_sha(
         "gitcode", "o", "r", LANDED_OLD, "tok") == TREE_OLD
@@ -372,6 +383,7 @@ def test_pulls_get_gitcode_merged_detail_has_no_landed_sha(monkeypatch):
               "merge_commit_sha": None, "sha": None}
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail))
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail))
     monkeypatch.setattr(git_repo_api, "_backfill_pull_stats", lambda d, *a, **k: d)
     monkeypatch.setattr(git_repo_api, "_pull_head_context", lambda *a, **k: None)
 
@@ -386,6 +398,7 @@ def test_pulls_get_exposes_provider_landed_sha_object_form(monkeypatch):
               "merge_commit": {"sha": LANDED_OLD}}
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail))
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail))
     monkeypatch.setattr(git_repo_api, "_backfill_pull_stats", lambda d, *a, **k: d)
     monkeypatch.setattr(git_repo_api, "_pull_head_context", lambda *a, **k: None)
 
@@ -406,6 +419,7 @@ def test_pulls_get_landed_uses_recorded_head_before_resync(monkeypatch):
            "stale": {}}
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail))
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail))
     monkeypatch.setattr(git_repo_api, "_backfill_pull_stats", lambda d, *a, **k: d)
     monkeypatch.setattr(git_repo_api, "_pull_head_context", lambda *a, **k: dict(ctx))
     monkeypatch.setattr(git_repo_api, "_refresh_mergeable_after_head_sync",

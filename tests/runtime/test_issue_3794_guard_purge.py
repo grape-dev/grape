@@ -10,7 +10,7 @@ event_active_guard 30min TTL 自愈失效，残留守卫行永久阻塞重跑/�
 """
 from datetime import datetime, timezone
 
-from src.api import event_store as es
+from src.domains.runtime import event_store as es
 
 RK = "gitcode:test/guard3794"
 

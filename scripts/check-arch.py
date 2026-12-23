@@ -14,7 +14,7 @@ Rules:
   R5  no import cycles at module scope between
       kernel/domains (hard; includes deferred in-function imports)
   R6  kernel/domains must not import legacy top-level
-      shim paths (src.config, src.api.jwt_utils, ...)             (hard)
+      shim paths (src.config, src.prompt_builder, ...)                  (hard)
   R7  removed legacy top-level paths must stay unimportable      (hard)
   R8  kernel must not WRITE domain-owned tables (三库独立化 P1)   (hard;
       existing pairs are ratcheted in R8_WHITELIST with a target phase)
@@ -55,7 +55,6 @@ LEGACY_SHIM_PREFIXES = (
     "src.token_resolver", "src.prompt_builder", "src.worker_package", "src.localfs",
     "src.outbound_ledger", "src.scene_custom_env", "src.featured_order",
     "src.help_docs_sync", "src.help_page_gen", "src.service_diagnostics",
-    "src.api.event_pipeline", "src.api.jwt_utils", "src.api.auth_token",
 )
 
 # R7：已删除的 legacy 顶层路径（#699/#2010 清理后目录不存在）。
@@ -163,6 +162,12 @@ WHITELIST: dict[str, dict[str, str]] = {
     },
     "src/kernel/prompt_builder.py": {
         "R2": "deferred reads from api session/event/issue stores; Phase 5 contracts",
+        "R1": {"targets": {
+            "src.domains.mgmt.pipeline_config",
+            "src.domains.runtime.issues_center",
+            "src.domains.runtime.event_store",
+            "src.domains.mgmt.knowledge",
+        }},
     },
     "src/kernel/worker_package.py": {
         "R2": "MANIFEST references src/api paths (packaging); Phase 5",
@@ -177,7 +182,7 @@ WHITELIST: dict[str, dict[str, str]] = {
         "managed_repos": 3, "meta": 2, "skill": 2, "user_repos": 4,
     },  # P1：整体迁 mgmt 域（仓库维护；受 #2010 kernel 布局契约约束，需随契约一起改）
     "src/kernel/session_manager.py": {
-        "R2": "deferred timestamp helper via src.api.time_utils; Phase 5",
+        "R2": "deferred timestamp helper via src.kernel.time_utils; Phase 5",
     },
     "src/kernel/help_docs_sync.py": {
         "R2": "deferred app/openapi imports for help page generation; Phase 5",

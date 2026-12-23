@@ -861,7 +861,7 @@ class TestFastPathClearsPendingAfterSuccess:
             with patch.object(op, "_bind_org_repo", lambda *a, **k: None), \
                  patch("src.domains.mgmt.user.db.set_host_status",
                        lambda rk, st="", step="", err="": calls.append((rk, st))), \
-                 patch("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **k: None), \
+                 patch("src.domains.runtime.onboarding.cleanup_stale_repo_data", lambda *a, **k: None), \
                  patch("src.api.session_store.ensure_default_agent_sessions", lambda *a, **k: None), \
                  patch("src.domains.mgmt.user.db.mark_user_repo_join", lambda *a, **k: None), \
                  patch("src.domains.mgmt.user.db.invalidate_user_repos", lambda *a, **k: None):

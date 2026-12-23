@@ -45,7 +45,7 @@ def teardown_module():
 
 
 def _session_headers():
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i7048-{uuid.uuid4().hex}", repo_key=REPO_KEY,
         agent_type="coding", user_id=0)

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from src.api.main import app
 from src.kernel.auth_sdk.jwt_utils import create_access_token
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.auth import grape_account_db
 from src.domains.mgmt.auth.grape_account_db import get_token_version

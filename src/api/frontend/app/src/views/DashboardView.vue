@@ -1749,7 +1749,7 @@
           <h2>{{ t('scene_recommend_rules') }}</h2>
           <button type="button" class="dbv-rec-close" @click="recDlg.open = false">×</button>
         </div>
-        <div class="dbv-rec-body">
+<div class="dbv-rec-body">
           <div class="dbv-rec-field">
             <label class="dbv-rec-label">{{ t('recommend_fallback') }}</label>
             <select v-model="recDlg.fallback" class="dbv-rec-sel">
@@ -1760,6 +1760,11 @@
             </select>
           </div>
           <div class="dbv-rec-hint dbv-rec-muted">{{ t('recommend_fallback_hint') }}</div>
+          <label class="dbv-rec-toggle">
+            <input v-model="recDlg.useFallbackAsDefault" type="checkbox" />
+            <span>{{ t('recommend_use_fallback_default') }}</span>
+          </label>
+          <div class="dbv-rec-hint dbv-rec-muted">{{ t('recommend_use_fallback_default_hint') }}</div>
           <div class="dbv-rec-sec">
             <div class="dbv-rec-t">{{ t('recommend_rules') }}</div>
             <div class="dbv-rec-rules">
@@ -2680,7 +2685,7 @@ const copyDlg = reactive({ open: false, name: '' })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
 // Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
 const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
-const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], loaded: false })
+const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], useFallbackAsDefault: false, loaded: false })
 // Issue #885: 密钥字段明文按需取回（密码二次确认）
 const revealDlg = reactive({
   open: false,
@@ -2806,7 +2811,9 @@ function t(key, vars) {
     recommend_add_rule: '添加规则',
     recommend_rules_hint: 'key 从当前仓库已应用的 Loop 中选择，value 描述什么情况下推荐使用该 Loop',
     recommend_condition_value: '推荐条件',
-    recommend_fallback_required: '兜底 Loop 不能为空',
+recommend_fallback_required: '兜底 Loop 不能为空',
+    recommend_use_fallback_default: '新 issue 默认使用兜底 Loop',
+    recommend_use_fallback_default_hint: '开启后，未显式选择 Loop 的新 issue 直接进入兜底 Loop，跳过智能推荐；显式选择的 Loop 不受影响。',
     recommend_rule_dup: '同一 Loop 不能有多条规则',
     no_engine_broadcast: '暂无可用引擎，将使用广播模式',
     engines_available: '已注册引擎: {count}',
@@ -5872,6 +5879,7 @@ function openSceneRecommendModal() {
   recDlg.loaded = false
   recDlg.fallback = ''
   recDlg.rules = []
+  recDlg.useFallbackAsDefault = false
   recDlg.scenes = []
   API()
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(dashOwner.value + '/' + dashName.value))
@@ -5889,6 +5897,7 @@ function openSceneRecommendModal() {
       recDlg.rules = (cfg.rules || []).map(function (r) {
         return { scene_id: r.scene_id, condition: r.condition }
       })
+      recDlg.useFallbackAsDefault = !!cfg.use_fallback_as_default
       recDlg.loaded = true // Issue #487：场景列表就绪前禁用添加/保存，避免空选项静默丢规则
     })
     .catch(function (e) {
@@ -5916,6 +5925,7 @@ function saveSceneRecommend() {
     .put('/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config' + dashProviderQuery(), {
       fallback_scene: recDlg.fallback,
       rules: rules,
+      use_fallback_as_default: !!recDlg.useFallbackAsDefault,
     })
     .then(function () {
       app().showToast(t('dv2.recommend_saved'))
@@ -8987,6 +8997,20 @@ onBeforeUnmount(function () {
 }
 .dbv-rec-sec {
   margin: 0;
+}
+.dbv-rec-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--t);
+  cursor: pointer;
+}
+.dbv-rec-toggle input {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
 }
 .dbv-rec-rules {
   display: flex;

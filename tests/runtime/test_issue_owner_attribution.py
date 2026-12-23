@@ -81,12 +81,12 @@ def _card_user(issue_num=1):
 
 def test_QA01_create_passes_creator_user_id():
     """create_task_via_issue 以登录 user.id 建档 → 卡 user_id = 登录 id（不依赖字符串映射）。"""
-    from src.api.issues_center import create_task_via_issue, TaskCreateBody, ensure_issue_task
-    with patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-         patch("src.api.issues_center._create_issue_unified", return_value={"number": 1}), \
+    from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody, ensure_issue_task
+    with patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 1}), \
          patch("src.api.deps.get_user_token_for_repo", return_value="tok"), \
-         patch("src.api.issues_center.ensure_issue_task", wraps=ensure_issue_task), \
-         patch("src.api.issues_center._get_user_id_by_gitcode", return_value=None):  # 字符串映射失效
+         patch("src.domains.runtime.issues_center.ensure_issue_task", wraps=ensure_issue_task), \
+         patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=None):  # 字符串映射失效
         import asyncio
         asyncio.run(create_task_via_issue(
             TaskCreateBody(repo_key="owner_attrib/demo", title="QA01", description="d"),
@@ -99,8 +99,8 @@ def test_QA02_reuse_calibrates_default_account():
     """已有卡 user_id=默认账号，解析=创建人 → 复用分支校准为创建人。"""
     _clean()
     _mk_card(2, user_id=1, assignee="")
-    from src.api.issues_center import ensure_issue_task
-    with patch("src.api.issues_center._get_user_id_by_gitcode", return_value=_uid_creator):
+    from src.domains.runtime.issues_center import ensure_issue_task
+    with patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=_uid_creator):
         ensure_issue_task(REPO, 2, title="t", assignee="creator")
     assert _card_user(2) == (_uid_creator, "creator")
 
@@ -109,8 +109,8 @@ def test_QA03_reuse_calibrates_zero():
     """已有卡 user_id=0，再次 ensure（解析出创建人）→ 校准为创建人（原逻辑保留）。"""
     _clean()
     _mk_card(3, user_id=0, assignee="")
-    from src.api.issues_center import ensure_issue_task
-    with patch("src.api.issues_center._get_user_id_by_gitcode", return_value=_uid_creator):
+    from src.domains.runtime.issues_center import ensure_issue_task
+    with patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=_uid_creator):
         ensure_issue_task(REPO, 3, title="t", assignee="creator")
     assert _card_user(3)[0] == _uid_creator
 
@@ -118,8 +118,8 @@ def test_QA03_reuse_calibrates_zero():
 def test_QA04_webhook_sender_maps_to_creator():
     """webhook issue_opened：sender 可映射 → 卡 user_id=映射 id。"""
     _clean()
-    from src.api.issues_center import ensure_issue_task
-    with patch("src.api.issues_center._get_user_id_by_gitcode", return_value=_uid_creator):
+    from src.domains.runtime.issues_center import ensure_issue_task
+    with patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=_uid_creator):
         ensure_issue_task(REPO, 4, title="t", sender="attr_creator")
     assert _card_user(4)[0] == _uid_creator
 
@@ -127,8 +127,8 @@ def test_QA04_webhook_sender_maps_to_creator():
 def test_QA05_webhook_sender_unmapped_zero():
     """webhook sender 映射不到 → 卡 user_id=0（不落默认账号）。"""
     _clean()
-    from src.api.issues_center import ensure_issue_task
-    with patch("src.api.issues_center._get_user_id_by_gitcode", return_value=None):
+    from src.domains.runtime.issues_center import ensure_issue_task
+    with patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=None):
         ensure_issue_task(REPO, 5, title="t", sender="ghost_user")
     assert _card_user(5)[0] == 0
 

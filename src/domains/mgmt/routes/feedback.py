@@ -9,6 +9,7 @@ weekly-08 对外改造：
 - list/stats/status 为管理端点 = require_admin（堵住原本无鉴权漏洞）；
 - tk_ 提交由服务端从 token 权威解析仓库/任务/agent/技能（不信任请求体）。
 """
+from src.kernel.audit.decorators import audited
 from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException
 from pydantic import BaseModel
 from datetime import datetime, timezone
@@ -447,6 +448,7 @@ def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session
 @router.post('/feedback', operation_id="feedback_submit",
              summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves repo/task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key.",
              tags=["feedback"])
+@audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or_api_key)):
     """提交问题反馈（写入 grape_db user_feedback 表）。
 
@@ -680,6 +682,7 @@ def list_feedback(
 @router.put('/feedback/{fid}/status', operation_id="feedback_status",
             summary="Update feedback status (admin)", description="Updates feedback status/priority/handler (admin-only).",
             tags=["feedback"])
+@audited
 def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_admin)):
     """更新反馈状态（仅 admin 管理台调用）。
 
@@ -754,6 +757,7 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
 @router.delete('/feedback/{fid}', operation_id="feedback_delete",
                summary="Delete feedback (own)", description="Soft-deletes own feedback (user-only, ownership 403).",
                tags=["feedback"])
+@audited
 def delete_feedback(fid: int, user: dict = Depends(require_no_session_token)):
     """删除反馈（软删除，仅本人可操作）。
 
@@ -921,6 +925,7 @@ def _get_stats():
 @router.post('/feedback/upload', operation_id="feedback_upload",
              summary="Upload feedback attachment", description="Uploads a feedback attachment (image or zip, <=5MB), user-only.",
              tags=["feedback"])
+@audited
 async def upload_feedback_attachment(file: UploadFile = File(...),
                                      user: dict = Depends(require_no_session_token)):
     """上传反馈附件（图片或 zip 文件）。

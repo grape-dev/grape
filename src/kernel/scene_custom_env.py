@@ -2,7 +2,7 @@
 
 单元供两处复用：
 - src/domains/mgmt/routes/scenes.py 保存/读取时校验与掩码；
-- src/api/event_pipeline.py 注入 agent env 时兜底校验。
+- src/domains/runtime/pipeline/event_pipeline.py 注入 agent env 时兜底校验。
 
 规则：
 1. 变量名统一大写（[A-Z][A-Z0-9_]*）；

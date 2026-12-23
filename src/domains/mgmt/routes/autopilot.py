@@ -11,6 +11,7 @@ v3.0 重构：
 """
 
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -639,6 +640,7 @@ def get_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     return task
 
 @router.post("/tasks")
+@audited
 def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """创建自动化任务。"""
     # 规范化 repo_key：平台必须跟用户选的走，绝不拿同名仓顶替平台。
@@ -706,6 +708,7 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_a
     return {"id": task_id, "message": "task created", "next_run_at": next_run}
 
 @router.put("/tasks/{task_id}")
+@audited
 def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """更新自动化任务（部分更新）。"""
     task = _check_task_access(user, task_id)
@@ -795,6 +798,7 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
     return {"message": "task updated"}
 
 @router.delete("/tasks/{task_id}")
+@audited
 def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """删除自动化任务（同时删除关联执行记录）。"""
     _check_task_access(user, task_id)
@@ -821,6 +825,7 @@ def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key))
     return {"message": "task deleted"}
 
 @router.post("/tasks/{task_id}/trigger")
+@audited
 async def trigger_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """手动触发自动化任务执行。"""
     _check_task_access(user, task_id)
@@ -872,7 +877,7 @@ def list_executions(
             ).fetchall()
             repo_key_map = {t[0]: t[1] or "" for t in tk_rows}
     # Issue #258: 查 agent_task_ids（复用 _find_agent_task_ids）
-    from src.api.issues_center import _find_agent_task_ids
+    from src.domains.runtime.issues_center import _find_agent_task_ids
     executions = []
     for r in rows:
         exec_id = r[0]
@@ -1103,7 +1108,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
         pass
 
     # 调 create_task_via_issue（调用方传的 title/desc/scene_id 优先，否则用 finding 原值）
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     log.info(f"[dispatch-debug] exec={exec_id} fid={finding_id} scene_id={scene_id!r} title={title!r}")
     issue_body = TaskCreateBody(
         repo_key=repo_key,
@@ -1125,6 +1130,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
     return {"ok": False, "message": f"创建 Issue 失败: {result}"}
 
 @router.post("/executions/{exec_id}/dispatch")
+@audited
 async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user_or_api_key)):
     """将某个 finding 派发为真实 Issue，走完整流水线。"""
     exec_info = _check_exec_access(user, exec_id)
@@ -1155,6 +1161,7 @@ def _check_subscription_table() -> bool:
         return False
 
 @router.post("/tasks/{task_id}/subscribe")
+@audited
 def subscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """订阅任务飞书通知（幂等：UNIQUE 冲突=已订阅）。需对该任务仓库有权限。"""
     if not _check_subscription_table():
@@ -1173,6 +1180,7 @@ def subscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_ke
     return {"ok": True, "subscribed": True}
 
 @router.delete("/tasks/{task_id}/subscribe")
+@audited
 def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """退订任务飞书通知（幂等：不存在也返回成功）。"""
     if not _check_subscription_table():
@@ -1202,6 +1210,7 @@ class PolishBody(BaseModel):
     instruction: str = ""
 
 @router.post("/polish")
+@audited
 async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user_or_api_key)):
     """用 LLM 润色巡检指令，返回优化后的指令内容。"""
     if not body.instruction or not body.instruction.strip():

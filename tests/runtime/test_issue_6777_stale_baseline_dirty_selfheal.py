@@ -144,7 +144,7 @@ def test_workspace_reset_clears_issue_archives(tmp_path, monkeypatch):
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "6777")))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
     monkeypatch.setattr(repogit, "cleanup_issue_worktree", lambda *a, **kw: True)
 
     issue_root = os.path.join(wg.reset_archive_root(REPO), "6777")
@@ -179,7 +179,7 @@ def test_workspace_reset_preserves_non_snapshot_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "6777")))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
     monkeypatch.setattr(repogit, "cleanup_issue_worktree", lambda *a, **kw: True)
 
     issue_root = os.path.join(wg.reset_archive_root(REPO), "6777")
@@ -213,7 +213,7 @@ def test_workspace_reset_keeps_record_of_preserved_archive(tmp_path, monkeypatch
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "6777")))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
 
     issue_root = os.path.join(wg.reset_archive_root(REPO), "6777")
     stale = os.path.join(issue_root, "20261214T000000Z-aaaa")
@@ -251,7 +251,7 @@ def test_workspace_reset_keep_archive_true_preserves(tmp_path, monkeypatch):
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "6777")))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
     monkeypatch.setattr(repogit, "cleanup_issue_worktree", lambda *a, **kw: True)
 
     archive = os.path.join(wg.reset_archive_root(REPO), "6777", "20261214T000000Z-cccc")

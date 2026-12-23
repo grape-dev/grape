@@ -513,6 +513,43 @@ def _clip(value, limit: int) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
+# session_id 掩码的披露预算：用途是跨日志对账——值班在网关日志里认前缀、按尾部
+# 校验位确认是同一条会话。可见段固定为「短前缀 + 短尾」，与 id 长度脱钩：可见位数
+# 随 id 长度增长就等于不隐藏中间段。
+# 位数本身未定：可辨前缀取多长需要 hermes/openGW 真实 sessionId 长度分布与值班对账
+# 所需最短前缀的实测，缺这两项测量前不下发运行值，故取占位而非数字（见
+# docs/issue-6741/pending-values.md）。定案时把这两处换成实测对（沙箱 wrapper 的
+# 内联副本由 tests/runtime/test_issue_6741_constant_parity.py 强制同步）。
+_SESSION_ID_MASK_UNDECIDED = "<undecided>"
+_SESSION_ID_MASK_HEAD = _SESSION_ID_MASK_UNDECIDED
+_SESSION_ID_MASK_TAIL = _SESSION_ID_MASK_UNDECIDED
+_SESSION_ID_MASK_PLACEHOLDER = "…"
+
+
+def _mask_session_id(session_id) -> str:
+    """session_id 落 failure_info 前脱敏：保留固定长度的首尾，隐藏中间段。
+
+    披露预算未定（``<undecided>``）时整串隐藏——对账不便好过回显会话标识。
+    掩码结果是写侧唯一形态：``build_failure_info`` 对所有来源统一调用，已掩码
+    的入参（中间带 ``…``）原样返回，重复经过不会把已脱敏的 id 再切一刀。
+    """
+    s = str(session_id or "").strip()
+    if not s:
+        return ""
+    if _SESSION_ID_MASK_PLACEHOLDER in s:
+        return s
+    head, tail = _SESSION_ID_MASK_HEAD, _SESSION_ID_MASK_TAIL
+    if not isinstance(head, int) or not isinstance(tail, int):
+        return _SESSION_ID_MASK_PLACEHOLDER
+    visible = head + tail
+    # 隐藏段不得短于可见段，可见位数因此被「不超过全长一半」封顶。留不出等长中间段的
+    # 短 id 无法隐藏中间段（首尾拼回整串），整体掩码。
+    if head < 0 or tail < 0 or visible <= 0 or len(s) < 2 * visible:
+        return _SESSION_ID_MASK_PLACEHOLDER
+    return (f"{s[:head]}{_SESSION_ID_MASK_PLACEHOLDER}"
+            f"{s[-tail:] if tail else ''}")
+
+
 _ENGINE_DETAIL_KEYS = ("engine_id", "engine_name", "bucket",
                        "engine_device", "engine_instance")
 
@@ -882,7 +919,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "") -> dict:
+                       gateway_name: str = "", disconnect_reason: str = "",
+                       session_id: str = "", resume_outcome: str = "",
+                       root_cause: str = "", worktree_archive=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1035,11 +1074,48 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
             info["worker_context"] = ctx
     if recoverable is not None:
         info["recoverable"] = bool(recoverable)
+    # Issue #6741：网关断连归因（gateway 名 / 断连原因 / 脱敏 session_id）随 failure_info
+    # 落库，事件详情可定位具体 worker 网关；session_id 的掩码在写侧单点收口，
+    # 所有来源（含补偿路径）都在此脱敏，不依赖调用方先掩码。
+    _gw_name = _clip(gateway_name, MAX_ACTOR)
+    if _gw_name:
+        info["gateway_name"] = _gw_name
+    _dc_reason = _clip(disconnect_reason, MAX_MESSAGE)
+    if _dc_reason:
+        info["disconnect_reason"] = _dc_reason
+    _sess = _clip(_mask_session_id(session_id), MAX_ACTOR)
+    if _sess:
+        info["session_id"] = _sess
+    # resume 查询结果（resume_failed / undetermined）：落库后能区分「查询失败」与
+    # 「查到了但网关不报告完成态」，不再只剩一个无法解释的断连。
+    _resume = _clip(resume_outcome, MAX_ACTOR)
+    if _resume:
+        info["resume_outcome"] = _resume
     # Issue #6705：根因枚举仅接受已知值，未知值不落库（读侧不被脏串误导）。
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
+    # Issue #7091：交付物归档取证（归档路径/快照标识或工作区仍保留），供恢复与审计。
+    _wa = _sanitize_worktree_archive(worktree_archive)
+    if _wa:
+        info["worktree_archive"] = _wa
     return info
+
+
+def _sanitize_worktree_archive(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+    out = {}
+    for flag in ("worktree_preserved", "reset_deferred"):
+        if flag in value:
+            _v = _coerce_bool(value.get(flag))
+            if _v is not None:
+                out[flag] = _v
+    for key in ("archive_path", "snapshot_id", "archived_at", "reset_reason"):
+        _v = _clip(value.get(key), MAX_MESSAGE)
+        if _v:
+            out[key] = _v
+    return out
 
 
 def parse_failure_info(raw) -> dict:
@@ -1065,6 +1141,8 @@ def parse_failure_info(raw) -> dict:
                 "recovery", "reason",
                 # Issue #6696：信号终止归因随失败原因一并保留。
                 "termination_signal", "termination_source",
+                # Issue #6741：网关断连归因与 resume 查询结果随失败原因一并保留。
+                "gateway_name", "session_id", "resume_outcome",
                 # Issue #6705：调度侧收口根因（timeout/engine_death/worker_death/
                 # no_progress_heartbeat_alive）随 failure_info 一并保留。
                 "root_cause"):
@@ -1074,9 +1152,15 @@ def parse_failure_info(raw) -> dict:
                 val, MAX_MESSAGE if key in ("message", "cause", "recovery") else MAX_ACTOR)
     if data.get("progress") is not None and str(data.get("progress")).strip():
         out["progress"] = _clip(data.get("progress"), MAX_PROGRESS)
+    if data.get("disconnect_reason") is not None and str(data.get("disconnect_reason")).strip():
+        out["disconnect_reason"] = _clip(data.get("disconnect_reason"), MAX_MESSAGE)
     # Issue #6696：worker 上下文与可恢复标记随 failure_info 读取保留。
     if isinstance(data.get("worker_context"), dict) and data.get("worker_context"):
         out["worker_context"] = data.get("worker_context")
+    # Issue #7091：交付物归档取证随失败/取消终态保留，读侧不被丢弃。
+    _wa = _sanitize_worktree_archive(data.get("worktree_archive"))
+    if _wa:
+        out["worktree_archive"] = _wa
     if "recoverable" in data and data.get("recoverable") is not None:
         out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:
@@ -1255,6 +1339,10 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         upstream_message=info.get("upstream_message", ""),
         sandbox_id=info.get("sandbox_id"),
         engines=info.get("engines"),
+        gateway_name=info.get("gateway_name", ""),
+        disconnect_reason=info.get("disconnect_reason", ""),
+        session_id=info.get("session_id", ""),
+        resume_outcome=info.get("resume_outcome", ""),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1368,21 +1456,54 @@ def infer_term_cause(exit_code, text: str = "") -> str:
 
 
 def _structured_frame_fields(error_frames):
-    """从一手错误帧里提结构化分类码与可重试标记（引擎 parse_output 产出）。
+    """从一手错误帧里提结构化分类码、失败分类与可重试标记。
 
-    返回 ``(error_kind, retriable)``；无结构化帧时均为空/None，收口按既有口径
-    从文案与退出码推断。
+    返回 ``(error_kind, failure_class, retriable)``。``error_kind`` 是引擎
+    parse_output 的消费契约键；``failure_class`` 只取帧里显式声明的 ``error_class``
+    ——帧自己给出分类才覆盖文案推断，避免把 ``error_kind`` 这种行为码（如
+    provider_empty_response）反向当成失败分类。``retriable`` 只在帧显式声明
+    可重试时取值，重派与否仍由分类单点判（``failure_action``）。``recoverable``
+    是信号终止的环境可恢复标记，不构成重派结论，故不参与此判定（它按归因在
+    收口处独立写 ``recoverable`` 字段）。无结构化帧时均为空/None，收口按既有
+    口径从文案与退出码推断。
     """
     kind = ""
+    failure_class = ""
     retriable = None
     for frame in (error_frames or []):
         if not isinstance(frame, dict):
             continue
         if not kind:
+            # kind 只认引擎行为码：``finish_reason`` / ``backend_failover`` 按它选重试
+            # 与后端切换，分类名混进来会让这两处把失败分类当成引擎码判定。
             kind = str(frame.get("error_kind") or "").strip()
+        if not failure_class:
+            failure_class = str(frame.get("error_class") or "").strip()
         if retriable is None and frame.get("retriable"):
             retriable = True
-    return kind, retriable
+    return kind, failure_class, retriable
+
+
+def _gateway_fields(error_frames=None, errors=None) -> dict:
+    """Issue #6741：从结构化错误帧提取网关断连归因。
+
+    只认分类为 ``gateway_disconnected`` 的帧：``session_id`` 是通用键名，其它失败
+    条目若带同名键会被写成与本次失败无关的网关归因。
+    """
+    from src.domains.runtime.engine.transient_retry import GATEWAY_DISCONNECTED
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        _cls = str(entry.get("error_class") or entry.get("error_kind") or "").strip()
+        if _cls != GATEWAY_DISCONNECTED:
+            continue
+        return {
+            "gateway_name": str(entry.get("gateway_name") or ""),
+            "disconnect_reason": str(entry.get("disconnect_reason") or ""),
+            "session_id": str(entry.get("session_id") or ""),
+            "resume_outcome": str(entry.get("resume_outcome") or ""),
+        }
+    return {}
 
 
 def _attribution_entry(errors):
@@ -1411,7 +1532,7 @@ def _stage_evidence(errors, result: str = ""):
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
                           error_class: str = "", error_frames=None,
-                          sandbox_id=None) -> dict:
+                          sandbox_id=None, gateway_fields=None) -> dict:
     """执行流结束失败时构造归因：区分假完成 / 超时 / 被 kill / 普通非零退出。
 
     Issue #4448：``cause`` 显式传入或 result 文本携带 ``cause=`` 标签时，用标签
@@ -1428,7 +1549,15 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
     message = resolved["message"]
-    _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
+    # 补偿路径的结构化条目可能已被转成文本（_err_texts），网关归因必须由调用方
+    # 用 _gateway_fields 从原始条目取同源数据传入；缺省时按 error_frames/errors 取。
+    _gateway = gateway_fields if gateway_fields is not None \
+        else _gateway_fields(error_frames, errors)
+    _error_kind, _frame_class, _frame_retriable = _structured_frame_fields(error_frames)
+    # 显式 error_class（耗尽分类记录）优先；缺失时用结构化帧里的可重试分类，
+    # 网关改写文案但保留结构化标记时仍按该类判定可重试建议。
+    if not str(error_class or "").strip() and _frame_class:
+        error_class = _frame_class
     # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
     # 保留其 error_code / reason / request-id / 失败层 / 时间点。
     _structured: dict = _attribution_entry(errors)
@@ -1510,7 +1639,11 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         termination_signal=str((_term_attr or {}).get("termination_signal") or ""),
         termination_source=str((_term_attr or {}).get("termination_source") or ""),
         worker_context=(_term_attr or {}).get("worker_context"),
-        recoverable=(_term_attr or {}).get("recoverable"))
+        recoverable=(_term_attr or {}).get("recoverable"),
+        gateway_name=_gateway.get("gateway_name", ""),
+        disconnect_reason=_gateway.get("disconnect_reason", ""),
+        session_id=_gateway.get("session_id", ""),
+        resume_outcome=_gateway.get("resume_outcome", ""))
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
@@ -1794,6 +1927,9 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
     # 异常类型/堆栈摘要压成 Python repr；同时保留其结构化字段。
     # 过程诊断（重派/心跳升级/关闭）只记录历史，不作为终态证据参与归因。
     _errs_attrib = terminal_task_errors(_errs)
+    # 网关归因与收尾路径同源：只认 gateway_disconnected 条目（session_id 是通用
+    # 键名，其它失败条目带同名键不得写成与本次失败无关的网关归因）。
+    _gateway = _gateway_fields(_errs_attrib)
     _err_texts: list = []
     _extra: dict = {}
     for entry in _errs_attrib:
@@ -1838,7 +1974,7 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
         # 有 errors 时不让它抢占 message，避免又回到「结论覆盖原始错误」。
         info = failure_info_for_exit(
             _err_texts, "" if _err_texts else _task_result, exit_code,
-            error_class=error_class)
+            error_class=error_class, gateway_fields=_gateway)
         for _k, _v in _extra.items():
             if _v and _k not in info:
                 info[_k] = _v

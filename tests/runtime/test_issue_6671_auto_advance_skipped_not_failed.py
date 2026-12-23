@@ -43,9 +43,9 @@ def _transition(next_role="qa"):
 
 def _patch_advance(monkeypatch, *, dispatch_result):
     """把场景解析/事件落库/派发外呼替换为可控假实现，只留记账分支待验证。"""
-    import src.api.a2a_dispatch as ad
-    import src.api.event_store as es
-    import src.api.issues_center as ic
+    import src.domains.runtime.a2a_dispatch as ad
+    import src.domains.runtime.event_store as es
+    import src.domains.runtime.issues_center as ic
     import src.api.session_store as session_store
     import src.domains.mgmt.pipeline_config as pipeline_config
     import src.domains.runtime.engine.qa_dispatch_recovery as qa_recovery
@@ -113,7 +113,7 @@ def test_same_source_dispatched_twice_leaves_single_skipped(monkeypatch, patch_d
     """同源派发两次：首条获派发权，第二条 skipped，全程零 failed 事件。"""
     patch_dispatch()
     import src.api.session_store as session_store
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     from src.domains.runtime.engine.service import _create_auto_advance_a2a
 
     repo = _repo("dup")

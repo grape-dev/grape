@@ -95,7 +95,7 @@ def test_fork_pr_head_tip_resolved_on_head_repo():
     # base 的 dev 停在分叉点、head 仓的 dev 就是被审提交 → 一致，不得改写
     vcs = _fake_vcs(_fork_detail(), {"example-org/demo": _BASE_TIP,
                                      "fork-owner/demo": _HEAD_TIP}, calls)
-    with patch.object(git_repo_api, "_vcs_req", vcs), \
+    with patch.object(git_repo_api, "_vcs_req", vcs), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", vcs), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("example-org", "demo", 42, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _HEAD_TIP
@@ -109,7 +109,7 @@ def test_fork_pr_branch_rewritten_resyncs_to_fork_tip():
     # head 仓的 dev 真被重建/force-push → 仍按远端 tip 重解析
     vcs = _fake_vcs(_fork_detail(), {"example-org/demo": _BASE_TIP,
                                      "fork-owner/demo": _NEW_HEAD_TIP})
-    with patch.object(git_repo_api, "_vcs_req", vcs), \
+    with patch.object(git_repo_api, "_vcs_req", vcs), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", vcs), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("example-org", "demo", 42, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _NEW_HEAD_TIP

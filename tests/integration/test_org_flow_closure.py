@@ -82,7 +82,7 @@ def _set_issue_status(repo_key: str, issue_number: int, status: str) -> None:
 
 
 def _set_pending_review(repo_key: str, issue_number: int) -> None:
-    from src.api.issues_center import _set_issue_pending_review
+    from src.domains.runtime.issues_center import _set_issue_pending_review
 
     assert _set_issue_pending_review(repo_key, issue_number), (
         f"child {repo_key}#{issue_number} not moved to pending_review")
@@ -103,7 +103,7 @@ def _seed_task(repo_key: str, issue_number: int, status: str) -> None:
 
 
 def _append_merge_event(repo_key: str, issue_number: int, pr_number: int = 77) -> None:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     append_event(
         repo_key=repo_key, event_type="pull_request_merged", issue_id=f"#{issue_number}",
@@ -408,7 +408,7 @@ def test_duplicate_sweep_triggers_single_aggregate_per_terminal_status(org_e2e, 
 
 def test_terminal_sre_skip_short_circuits_dispatch(org_e2e):
     """组织下派子单标记 skip_terminal_sre 时，SRE 派发入口直接完成 child，不建 SRE 任务。"""
-    from src.api.a2a_dispatch import run_a2a_dispatch
+    from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
     from src.domains.runtime.public import set_issue_skip_terminal_sre
 
     e2e = org_e2e

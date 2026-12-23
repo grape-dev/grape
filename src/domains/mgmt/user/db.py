@@ -1321,6 +1321,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         out["skill_id"] = int(sid)
         out["degraded"] = True
         out["skill_source"] = "name_degraded"
+        out["degrade_reason"] = (
+            f"节点未绑定有效 skill_id，按名解析到 skill_id={int(sid)}（repo→official）")
         row = get_skill_by_id(sid)
         out["skill"] = row
         if row:
@@ -1335,8 +1337,18 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                             f"skill={out['skill_name']} skill_role={_role} node_role={agent_type} "
                             f"(scene={scene_id or '-'} node={node_tag or '-'}, warn only)")
     else:
+        # 静默回落 skill_id=0 = 派发侧看不到「节点绑定的技能在市场/技能表里不存在」，
+        # 只会在下游退成内置包/无技能执行。这里把原因写进返回值，调用方据此可见阻断
+        # 或带因降级（Issue #7052）。
         out["degraded"] = True
         out["skill_source"] = "unresolved"
+        out["degrade_reason"] = (
+            f"技能 '{skill_name}' 在技能表（repo→official）中不存在，节点绑定无法解析")
+        log.warning(
+            f"resolve_skill_dispatch: unresolved skill (scene={scene_id or '-'} "
+            f"node={node_tag or '-'} role={agent_type or '-'} "
+            f"skill_name='{skill_name}' skill_id={out.get('skill_id') or 0}), "
+            f"dispatch degrades with reason instead of falling back silently")
     return out
 
 def get_skill_scope_info(skill_name: str, repo_key: str = "",
@@ -1946,17 +1958,19 @@ def get_repo_scene(repo_key: str) -> str:
 def get_scene_recommend_config(repo_key: str) -> dict:
     """读取仓库智能推荐配置（managed_repos.scene_recommend_config）。
 
-    返回 {"fallback_scene": "", "rules": [{"scene_id": "", "condition": ""}]}。
+    返回 {"fallback_scene": "", "rules": [{"scene_id": "", "condition": ""}],
+    "use_fallback_as_default": False}。旧配置缺字段按 False 处理（默认关闭）。
     无记录或未设置返回默认值。
     """
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
+    _default = {"fallback_scene": "", "rules": [], "use_fallback_as_default": False}
     try:
         with db_lock:
             c = _mg_db.cursor()
             _cols = [r[1] for r in c.execute("PRAGMA table_info(managed_repos)").fetchall()]
             if "scene_recommend_config" not in _cols:
-                return {"fallback_scene": "", "rules": []}
+                return dict(_default)
             c.execute("SELECT scene_recommend_config FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
             if row and row[0]:
@@ -1965,12 +1979,14 @@ def get_scene_recommend_config(repo_key: str) -> dict:
                 return {
                     "fallback_scene": cfg.get("fallback_scene", "") or "",
                     "rules": cfg.get("rules", []) or [],
+                    "use_fallback_as_default": bool(cfg.get("use_fallback_as_default", False)),
                 }
     except Exception as e:
         log.warning(f"Get scene recommend config failed: {e}")
-    return {"fallback_scene": "", "rules": []}
+    return dict(_default)
 
-def set_scene_recommend_config(repo_key: str, fallback_scene: str, rules: list) -> bool:
+def set_scene_recommend_config(repo_key: str, fallback_scene: str, rules: list,
+                               use_fallback_as_default: bool = False) -> bool:
     """写入仓库智能推荐配置（managed_repos.scene_recommend_config），幂等。
 
     写入时自检：过滤 scene_id 不在当前场景列表中的规则。
@@ -1978,23 +1994,31 @@ def set_scene_recommend_config(repo_key: str, fallback_scene: str, rules: list) 
     - 场景列表为空 → raise ValueError（调用方映射 4xx，不再静默丢保存）；
     - UPDATE 0 行 → INSERT OR IGNORE 兜底补行后再 UPDATE；
     - 返回 True=已落库，False=兜底后仍未写入（调用方显式报错）。
+
+    ``use_fallback_as_default`` 开启时兜底场景必须有效（非空且在场景列表内），
+    否则 raise ValueError；关闭时沿用旧的「失效兜底重置为场景列表首项」行为。
     """
     from src.kernel.repo_key import to_repo_key, parse_repo_key
     repo_key = to_repo_key(repo_key)
     import json
 
     # 自检：过滤无效 scene_id
-    from src.api.pipeline_config import get_scenes
+    from src.domains.mgmt.pipeline_config import get_scenes
     scenes = get_scenes(repo_key=repo_key)
     if not scenes:
         raise ValueError(f"仓库 {repo_key} 场景列表为空，无法保存智能推荐配置")
     valid_ids = {s["id"] for s in scenes}
     rules = [r for r in (rules or []) if isinstance(r, dict) and r.get("scene_id") in valid_ids]
-    if fallback_scene and fallback_scene not in valid_ids:
+    fallback_scene = (fallback_scene or "").strip()
+    if use_fallback_as_default:
+        if fallback_scene not in valid_ids:
+            raise ValueError("开启默认场景开关时兜底场景必须有效，请选择仓库内已配置的场景")
+    elif fallback_scene and fallback_scene not in valid_ids:
         fallback_scene = scenes[0]["id"]
         log.info(f"Set scene recommend config: fallback invalid, reset to {fallback_scene}")
 
-    cfg = json.dumps({"fallback_scene": fallback_scene or "", "rules": rules or []}, ensure_ascii=False)
+    cfg = json.dumps({"fallback_scene": fallback_scene or "", "rules": rules or [],
+                      "use_fallback_as_default": bool(use_fallback_as_default)}, ensure_ascii=False)
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -2020,6 +2044,35 @@ def set_scene_recommend_config(repo_key: str, fallback_scene: str, rules: list) 
             pass
         log.warning(f"Set scene recommend config failed: {e}")
         return False
+
+def get_default_fallback_scene(repo_key: str) -> str:
+    """返回「默认场景」开关下可直接落地的兜底场景，不可用时返回空串。
+
+    仅当 ``use_fallback_as_default`` 开启且兜底场景非空、仍在当前场景列表内时
+    返回该场景；否则返回空串并落 ``use_fallback_as_default_unavailable`` 日志。
+    调用方在开关开启但本函数返回空串时必须直接阻断/报错，不得再回退到
+    dev_scene 或智能推荐（不再提供 fallback 兜底路径）。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        cfg = get_scene_recommend_config(repo_key)
+        if not cfg.get("use_fallback_as_default"):
+            return ""
+        fallback = (cfg.get("fallback_scene") or "").strip()
+        if not fallback:
+            log.warning(f"use_fallback_as_default_unavailable repo={repo_key} reason=empty")
+            return ""
+        from src.domains.mgmt.pipeline_config import get_scenes
+        valid_ids = {s["id"] for s in get_scenes(repo_key=repo_key)}
+        if fallback not in valid_ids:
+            log.warning(f"use_fallback_as_default_unavailable repo={repo_key} "
+                        f"scene={fallback} reason=not_in_scenes")
+            return ""
+        return fallback
+    except Exception as e:
+        log.warning(f"use_fallback_as_default_unavailable repo={repo_key} reason=error:{e}")
+        return ""
 
 def set_host_status(repo_key: str, status: str = "", step: str = "", error: str = ""):
     """写入仓库托管状态与诊断信息（managed_repos.host_status），幂等（方案 F / Issue #2126）。
@@ -5732,7 +5785,7 @@ def migrate_agent_runtimes_utc_caliber(tolerance_seconds: int = 60, throttle_sec
 
     挂载点：save_agent_runtimes 开头（本机直连周期重探与手动刷新均经此入口）。
     """
-    from src.api.time_utils import _db_backend, normalize_event_time
+    from src.kernel.time_utils import _db_backend, normalize_event_time
     from datetime import datetime as _dt, timezone as _tz
 
     if _db_backend() != "mysql":

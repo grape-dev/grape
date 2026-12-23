@@ -89,7 +89,7 @@ def _ws_failure(app_id: str, exc: BaseException) -> ChannelError:
 from .wire import (_build_ack_frame, _get_header, _parse_card_action, _parse_event,
                     apply_card_chat_type)  # noqa: E402
 from ...seen_store import (  # noqa: E402
-    SEEN_FLUSH_INTERVAL_SECS, _cleanup_seen_msg_ids, check_and_mark_seen,
+    SEEN_FLUSH_INTERVAL_SECS, check_and_mark_seen, cleanup_seen_msg_ids,
     flush_seen_msg_ids,
 )
 
@@ -146,7 +146,7 @@ class FeishuChannel(Channel):
         lease_checker: Optional[LeaseChecker] = None,
         seen_check: Callable[[str, str], bool] = check_and_mark_seen,
         seen_flush: Callable[[str], int] = flush_seen_msg_ids,
-        seen_cleanup: Callable[[str], None] = _cleanup_seen_msg_ids,
+        seen_cleanup: Callable[[str], None] = cleanup_seen_msg_ids,
         seen_flush_interval: float = SEEN_FLUSH_INTERVAL_SECS,
         bot_info_fetcher: BotInfoFetcher | None = None,
         chat_kind_fetcher: Callable[[str], Any] | None = None,

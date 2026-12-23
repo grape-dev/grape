@@ -4,6 +4,7 @@ M2：任务状态轮询 / 取消（用户 token）。
 M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_ 凭据可过（D2 凭据隔离）。
 见 agent-runtime-event-full-design.md §6 / tech-impl.md §3。
 """
+from src.kernel.audit.decorators import audited
 
 import asyncio, collections, contextlib, hashlib, json, os, threading
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ _POLICY_NODE_METRICS_DEGRADED_WARNED = False
 # + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
 from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.session_manager import db, db_lock
 from src.kernel.sandbox_states import (
     ABNORMAL_TERMINAL_SANDBOX_STATES, KILL_RETRY_SANDBOX_STATES, LIVE_SANDBOX_STATES,
@@ -1020,6 +1021,11 @@ class _HeartbeatBodyBase(BaseModel):
     # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
+    # Issue #7146：会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
+    # 未上报，不覆盖旧值（同 #4445）。
+    session_tmpdir_space_fallback_total: int | None = None
+    session_tmpdir_high_usage_total: int | None = None
+    session_tmpdir_unavailable_total: int | None = None
     # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
@@ -1221,6 +1227,7 @@ def _parse_ri_platform(ri_raw) -> str:
     return runtime_info_platform(ri_raw)
 
 @router.post("/register", operation_id="runtime_register", summary="Register worker engines", description="Worker credential auth + idempotent agent_runtimes upsert by instance key; returns authoritative runtime ids.")
+@audited
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
     """凭据校验 + 按实例键 upsert agent_runtimes（幂等），返回 server 权威 runtime IDs。
 
@@ -1793,7 +1800,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         for _jan_col, _jan_val in (("tmp_janitor_removed_items_total",
                                     body.tmp_janitor_removed_items_total),
                                    ("tmp_janitor_removed_bytes_total",
-                                    body.tmp_janitor_removed_bytes_total)):
+                                    body.tmp_janitor_removed_bytes_total),
+                                   ("session_tmpdir_space_fallback_total",
+                                    body.session_tmpdir_space_fallback_total),
+                                   ("session_tmpdir_high_usage_total",
+                                    body.session_tmpdir_high_usage_total),
+                                   ("session_tmpdir_unavailable_total",
+                                    body.session_tmpdir_unavailable_total)):
             if _jan_val is not None:
                 _set.append(f"{_jan_col}=?")
                 _vals.append(_jan_val)
@@ -2218,6 +2231,7 @@ def machine_health_overview(user: dict = Depends(require_no_session_token)):
              operation_id="runtime_machine_health_recalc",
              summary="Recalculate runtime health score",
              description="Issue #7470 explicit recovery entry: force-recomputes the runtime health score from current heartbeat/probe state so a stuck zero-score engine recovers once its heartbeat is back; degraded (transient probe failure / concurrent occupancy) keeps the previous score. Read-only against task history, does not write the health-reset pardon point.")
+@audited
 def machine_health_recalc(runtime_id: int, request: Request,
                           user: dict = Depends(require_runtime_owner_or_admin)):
     """Issue #7470：0 分引擎的自愈重算入口（显式恢复）。
@@ -2406,6 +2420,7 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_runtime_
 
 
 @router.post("/admin/batch-recover", operation_id="runtime_batch_recover", summary="Batch recover stale tasks")
+@audited
 def batch_recover_stale_tasks_api(user: dict = Depends(require_no_session_token)):
     """Manually trigger batch stale task recovery (Phase 5)."""
     from src.domains.runtime.engine.service import batch_recover_stale_tasks
@@ -4088,6 +4103,7 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
 
 
 @router.post("/runtimes/{runtime_id}/recover-orphans")
+@audited
 def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = None,
                             credential_id: int = Depends(_require_credential)):
     """启动/重注册时清理该 runtime 遗留的 dispatched/running 任务（置回 queued）。
@@ -4309,7 +4325,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
         if not _seq:
             continue
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             from src.domains.runtime.agents.failure_info import build_failure_info
             _reason = _fail_reason_by_tid.get(tid) or (
                 "recover-orphans attempts cap reached (possible self-restart loop)")
@@ -4526,6 +4542,7 @@ def runtime_task_state(task_id: str, credential_id: int = Depends(_require_crede
 
 
 @router.post("/tasks/{task_id}/cancel", operation_id="runtime_task_cancel", summary="Cancel task", description="Cancels a task (status=cancelled); the worker exits on the next heartbeat.")
+@audited
 def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
     """取消任务（M2-5）：置 cancelled；执行侧由 worker 感知退出。"""
     task = service.get_task(task_id)
@@ -4546,6 +4563,7 @@ def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
              description="Issue #587 compensation entry: task already terminal (completed/failed/cancelled) "
                          "but associated event stuck running/pending (report lost). Converges event to the "
                          "task's terminal status. Idempotent; safe to call repeatedly.")
+@audited
 def converge_event(task_id: str, user: dict = Depends(require_no_session_token)):
     """Issue #587：回报丢失补偿重试入口——按任务终态强制收敛关联事件（幂等）。"""
     task = service.get_task(task_id)
@@ -5315,6 +5333,7 @@ def _scan_engine_skills_detail(engine_name: str) -> list[dict]:
 
 
 @router.post("/runtimes/{runtime_id}/refresh-skills", operation_id="runtime_refresh_skills", summary="Rescan runtime skills", description="Rescans an engine's local skills and returns the detail list. Local engines scan directly; remote workers set pending_skill_scan and report on the next claim.")
+@audited
 def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = Depends(require_no_session_token)):
     """重新扫描指定 engine 的本地 skill 并返回详情列表。
 
@@ -5427,6 +5446,7 @@ def get_runtime_tags(runtime_id: int, user: dict = Depends(require_no_session_to
 
 
 @router.put("/runtimes/{runtime_id}/tags", operation_id="runtime_tags_set", summary="Set role tags", description="Sets an engine's role tags (mutual-exclusion applied). engine_capabilities is the single source; agent_tags is the derived cache. Write permission is layered (Issue #3396, 2026-11-24): locally-attached engines (credential_id=0) accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Tag values are domain-validated (400 INVALID_ROLE_TAGS) and empty tag sets are rejected (400 EMPTY_ROLE_TAGS, at least one role must remain).")
+@audited
 def set_runtime_tags(runtime_id: int, body: dict, request: Request,
                      user: dict = Depends(require_runtime_owner_or_admin)):
     """设置 engine 的角色标签。应用互斥规则后写入。
@@ -5508,6 +5528,7 @@ class BroadcastBody(BaseModel):
 
 
 @router.put("/runtimes/{runtime_id}/broadcast", operation_id="runtime_broadcast_set", summary="Set broadcast participation", description="Sets whether an engine participates in the broadcast pool (Issue #5326). Enabled engines claim broadcast/tag pool tasks (agent_tasks.runtime_id=0); disabled engines stop claiming pool tasks but still receive task-level bound/directed work (runtime_id=<id>). Write permission is the same layered check as role-tag editing (require_runtime_owner_or_admin): locally-attached engines accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Missing runtime -> 404, invalid runtime_id -> 400.")
+@audited
 def set_runtime_broadcast(runtime_id: int, body: BroadcastBody, request: Request,
                           user: dict = Depends(require_runtime_owner_or_admin)):
     """设置引擎级「是否参与广播」开关（默认开）。
@@ -5545,6 +5566,7 @@ class MaxConcurrentBody(BaseModel):
 
 
 @router.put("/runtimes/{runtime_id}/max-concurrent", operation_id="runtime_max_concurrent_set", summary="Set max concurrent", description="Sets the engine-level max concurrency.")
+@audited
 def set_runtime_max_concurrent(runtime_id: int, body: MaxConcurrentBody,
                                 user: dict = Depends(require_no_session_token)):
     """设置引擎级最大并发数（方案一：并发纯引擎级，标签只做路由）。"""
@@ -5630,6 +5652,7 @@ class SceneTagsBody(BaseModel):
 
 
 @router.put("/runtimes/{runtime_id}/scene-tags", operation_id="runtime_scene_tags_set", summary="Set runtime scene tags", description="Sets an engine's scene tags (metadata constraining selectable role tags).")
+@audited
 def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
                             user: dict = Depends(require_no_session_token)):
     """设置引擎的场景标签。
@@ -5680,6 +5703,7 @@ class AliasBody(BaseModel):
 
 
 @router.put("/runtimes/{runtime_id}/alias", operation_id="runtime_alias_set", summary="Set runtime alias", description="Sets an engine alias; an empty string clears it.")
+@audited
 def set_runtime_alias(runtime_id: int, body: AliasBody,
                        user: dict = Depends(require_no_session_token)):
     """设置引擎别名。空字符串表示清除别名。"""
@@ -6622,6 +6646,7 @@ def runtime_sandbox_lifecycle_events(
                             "return 409 not_killable (no live sandbox to kill)."),
                responses={200: {"description": "killed / already_killed / kill_pending"},
                            409: {"description": "not_killable: sandbox row is orphaned, nothing to kill"}})
+@audited
 def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_session_token)):
     """[沙箱迁移] 强杀云沙箱。BOLA 校验后调 provider.kill_sandbox。"""
     from src.api.deps import check_repo_access
@@ -6740,6 +6765,7 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
 
 
 @router.post("/tasks/{task_id}/proxy-token")
+@audited
 def runtime_issue_proxy_token(task_id: str, cred: CredentialContext = Depends(_require_credential_ctx)):
     """[沙箱迁移] cloud_worker 签发 proxy token（本地 HMAC 签发，零 DB——
     阶段 3 C4 票行停写后本端点不再落表）。"""
@@ -6761,6 +6787,7 @@ def runtime_issue_proxy_token(task_id: str, cred: CredentialContext = Depends(_r
 
 
 @router.delete("/tasks/{task_id}/proxy-token")
+@audited
 def runtime_revoke_proxy_token(task_id: str, cred: CredentialContext = Depends(_require_credential_ctx)):
     """[沙箱迁移] cloud_worker 撤销 proxy token（写失效名单——阶段 3 C3）。"""
     _check_task_access(task_id, cred)
@@ -7038,6 +7065,7 @@ class SandboxProviderReportBody(BaseModel):
 
 @router.post("/sandbox-provider-report", operation_id="runtime_sandbox_provider_report",
              summary="Sandbox worker reports platform info (endpoint/SSL/templates)")
+@audited
 def sandbox_provider_report(body: SandboxProviderReportBody,
                             request: Request, credential_id: int = Depends(_require_credential)):
     """[沙箱迁移] 沙箱 worker 上报（幂等 UPSERT）。
@@ -7268,6 +7296,7 @@ def runtime_platform_cards(credential_id: int = Depends(_require_credential)):
 
 
 @router.post("/contract-guard/signal", operation_id="runtime_contract_guard_signal")
+@audited
 def runtime_contract_guard_signal(body: ContractGuardSignalBody,
                                   credential_id: int = Depends(_require_credential)):
     """Issue #2085（#1297 移植）：承接 worker contract_guard 失败信号 → observability 指标出口。
@@ -7294,6 +7323,7 @@ def runtime_contract_guard_signal(body: ContractGuardSignalBody,
 
 
 @router.post("/runtime-tags-probe/signal", operation_id="runtime_tags_probe_signal")
+@audited
 def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                               credential_id: int = Depends(_require_credential)):
     """Issue #4082：承接 worker 标签探活失败信号 → `grape_runtime_tags_probe_failure_total`。

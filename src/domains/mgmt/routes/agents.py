@@ -1,4 +1,5 @@
 """Agent 路由：详情、配置、类型元数据"""
+from src.kernel.audit.decorators import audited
 
 import json
 import asyncio
@@ -16,7 +17,7 @@ from src.kernel.config import log
 # 会话/事件/引擎/技能表归运行域：读走 owner 域具名查询或组合原语
 from src.domains.runtime import public as _rt_agents  # noqa: E402
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -40,7 +41,7 @@ def _update_scene_engine_ids(repo_key: str, agent_type: str, engine_ids: list[in
     模式（显式模式切换），调用方须在响应带 cleared_selector 警告。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.api.pipeline_config import _query_scene_by_id, update_custom_scene
+    from src.domains.mgmt.pipeline_config import _query_scene_by_id, update_custom_scene
     # 查当前场景
     scene_id = ""
     try:
@@ -453,7 +454,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
     _eids = []  # Issue #524: 场景声明引擎集合（声明配置），供 declared/effective 区分
     try:
         from src.domains.runtime.public import instance_name
-        from src.api.pipeline_config import get_scene_engine_ids
+        from src.domains.mgmt.pipeline_config import get_scene_engine_ids
         from src.kernel.session_manager import db, db_lock
         # Issue #1310：凭据名（runtime_credentials.name）查询；本机直连（cid=0）回退 host_name
         def _lookup_worker_name(_p):
@@ -611,6 +612,7 @@ class AgentConfig(BaseModel):
     im_unbind: bool = False  # Issue #294：显式解绑标记（防普通保存误清既有 IM 绑定）
 
 @router.post("/{name}/{owner}/{repo}/clean", operation_id="agents_clean", summary="Clean agent session", description="Cleans an agent session by clearing runtime_session_id; a new session is created on the next event.")
+@audited
 def clean_agent_session(name: str, owner: str, repo: str,
                               user: dict = Depends(require_no_session_token)):
     """清理 Agent 会话：将 devops_agent_session.runtime_session_id 置空。
@@ -655,6 +657,7 @@ def clean_agent_session(name: str, owner: str, repo: str,
     return {"message": "Agent 会话已清理（runtime_session_id 已置空）", "cleaned": updated > 0, "agent_type": name}
 
 @router.put("/{name}/{owner}/{repo}", operation_id="agents_update", summary="Update agent config", description="Updates the agent session config (engine/skill/IM bindings).")
+@audited
 async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfig,
                               user: dict = Depends(require_no_session_token)):
     if name not in AGENT_TYPES:
@@ -781,7 +784,7 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
         # 清空合法但响应必须带 cleared_selector 警告。
         if not rids:
             try:
-                from src.api.pipeline_config import get_pipeline_config
+                from src.domains.mgmt.pipeline_config import get_pipeline_config
                 # G-01（A6）：async 路由内同步读经 to_thread——dev_scene 单行
                 # fetchone 读持 db_lock 会卡事件循环（守卫实测该形态复发四次）
                 def _fetch_dev_scene_row(_rk):

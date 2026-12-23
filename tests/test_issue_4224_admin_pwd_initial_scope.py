@@ -135,7 +135,7 @@ def _login(client, password: str):
 def _admin_token(password: str = DEFAULT_PWD, scope: str | None = None,
                  token_version: int | None = None) -> str:
     """直接签发 admin token（scope=None 表示旧 token 语义：不带 claim）。"""
-    from src.api.jwt_utils import create_access_token, ADMIN_SCOPE_PWD_CHANGE
+    from src.kernel.auth_sdk.jwt_utils import create_access_token, ADMIN_SCOPE_PWD_CHANGE
     aid = _admin_id()
     if token_version is None:
         from src.domains.mgmt.admin.db import get_admin_token_version
@@ -151,14 +151,14 @@ def _admin_token(password: str = DEFAULT_PWD, scope: str | None = None,
 class TestTokenScopeClaim:
     def test_access_token_without_scope_has_no_claim(self):
         """缺省 scope → 无 claim（=全权；旧 token 向后兼容）。"""
-        from src.api.jwt_utils import create_access_token, verify_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token, verify_access_token
         token = create_access_token(42, "u")
         payload = verify_access_token(token)
         assert payload is not None
         assert "scope" not in payload
 
     def test_access_token_scope_roundtrip(self):
-        from src.api.jwt_utils import (create_access_token, verify_access_token,
+        from src.kernel.auth_sdk.jwt_utils import (create_access_token, verify_access_token,
                                        ADMIN_SCOPE_PWD_CHANGE)
         token = create_access_token(42, "u", role="admin", scope=ADMIN_SCOPE_PWD_CHANGE)
         payload = verify_access_token(token)
@@ -166,7 +166,7 @@ class TestTokenScopeClaim:
         assert payload["role"] == "admin"
 
     def test_refresh_token_scope_roundtrip(self):
-        from src.api.jwt_utils import (create_refresh_token, verify_refresh_token,
+        from src.kernel.auth_sdk.jwt_utils import (create_refresh_token, verify_refresh_token,
                                        ADMIN_SCOPE_PWD_CHANGE)
         token = create_refresh_token(42, "u", role="admin", scope=ADMIN_SCOPE_PWD_CHANGE)
         payload = verify_refresh_token(token)
@@ -174,7 +174,7 @@ class TestTokenScopeClaim:
 
     def test_restricted_scope_semantics(self):
         """空/None = 全权；pwd_change 与任何未知非空值 = 受限（fail-closed）。"""
-        from src.api.jwt_utils import is_restricted_admin_scope, ADMIN_SCOPE_PWD_CHANGE
+        from src.kernel.auth_sdk.jwt_utils import is_restricted_admin_scope, ADMIN_SCOPE_PWD_CHANGE
         assert is_restricted_admin_scope(None) is False
         assert is_restricted_admin_scope("") is False
         assert is_restricted_admin_scope(ADMIN_SCOPE_PWD_CHANGE) is True

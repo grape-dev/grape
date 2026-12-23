@@ -18,6 +18,49 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# 沙箱内 grape CLI 探测（Issue #7052）：技能命令全部经 `grape` 执行，沙箱没装 CLI
+# 时任务必然失败且原因分散，故在物化前集中核对一次。候选额外覆盖镜像常见安装目录
+# （/tmp/pylibs 等非登录 shell 的 PATH 之外），避免把「已装但不在 PATH」误判为缺失。
+_SANDBOX_CLI_PROBE = (
+    'for c in grape /tmp/pylibs/bin/grape /usr/local/bin/grape /opt/grape/.venv/bin/grape; do '
+    'if command -v "$c" >/dev/null 2>&1 || [ -x "$c" ]; then echo "FOUND:$c"; '
+    '"$c" --version 2>/dev/null | tail -1; exit 0; fi; done; exit 3')
+
+#: 沙箱 CLI 探测超时（秒）：单次只读 `--version`，与端侧同能力探测
+#: `cli_version_guard.probe_cli_version(timeout=5.0)` 同口径，不另起猜测值
+#: （Issue #7052 复审 B2/A8）。
+_SANDBOX_CLI_PROBE_TIMEOUT_S = 5.0
+
+
+def probe_sandbox_cli(sandbox) -> dict:
+    """探测沙箱内 grape CLI 的存在性与版本；返回 ``{status,binary,version,detail}``。
+
+    status: ok / missing / unknown（探测能力缺失或异常，不据此阻断）。
+    """
+    run = getattr(sandbox, "run_cmd", None)
+    if run is None:
+        return {"status": "unknown", "binary": "", "version": "",
+                "detail": "sandbox has no run_cmd"}
+    from src.domains.runtime.engine import cli_version_guard as _cv
+    try:
+        ec, out = run(_SANDBOX_CLI_PROBE, timeout=_SANDBOX_CLI_PROBE_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 - 探测异常按 unknown 处理，不阻断
+        return {"status": "unknown", "binary": "", "version": "", "detail": str(e)}
+    text = (out or "").strip()
+    if ec == 3 or not text.startswith("FOUND:"):
+        return {"status": "missing", "binary": "", "version": "", "detail": text[:200]}
+    lines = text.splitlines()
+    binary = lines[0][len("FOUND:"):].strip()
+    version = lines[1].strip() if len(lines) > 1 else ""
+    # 版本门与端侧同一判据（Issue #7052 复审 A8）：ok/stale/unknown 三态 + 拦截线。
+    chk = _cv.check(version=version)
+    chk_status = chk.get("status") or "unknown"
+    status = chk_status if chk_status in ("ok", "stale", "unknown") else "unknown"
+    return {"status": status, "binary": binary, "version": version,
+            "floor": chk.get("floor") or "",
+            "detail": chk.get("detail") or ""}
+
+
 # P1-4 修复：fire-and-forget task 引用集，防 GC 回收
 _pending_state_reports: set = set()
 
@@ -1727,6 +1770,30 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         prompt = task.get("prompt") or ""
         cwd = task.get("cwd") or ""
         session_id = task.get("runtime_session_id") or ""
+
+        # Issue #7052 F1：云沙箱物化/执行与端侧同口径——开跑前核对沙箱内 grape CLI。
+        # 缺 CLI 时技能命令必然失败，直接在启动入口失败并给出可读原因（不静默空跑）。
+        _cli = await asyncio.to_thread(probe_sandbox_cli, _sandbox)
+        if _cli.get("status") == "missing":
+            _cli_msg = (
+                "runtime CLI 'grape' not found in cloud sandbox "
+                f"(agent={task.get('agent_type') or '-'}); every command in the bound "
+                "skill runs through it, so the task cannot start. Install the worker CLI "
+                "in the sandbox image or put `grape` on PATH, then re-claim the task "
+                "(Issue #7052).")
+            await _log("cli_dependency_missing", _cli_msg)
+            return {"_error": _cli_msg}
+        if _cli.get("status") == "stale":
+            log.warning(
+                f"{_engine_tag}runtime CLI in sandbox {_cli.get('version') or 'unknown'} "
+                f"below intercept floor {_cli.get('floor') or '?'} (task={tid}): "
+                f"{_cli.get('detail') or ''}")
+        elif _cli.get("status") == "unknown":
+            log.warning(f"{_engine_tag}runtime CLI probe unavailable or version unverifiable "
+                        f"in sandbox (task={tid}): {_cli.get('detail') or 'no run_cmd'}")
+        elif _cli.get("version"):
+            log.info(f"{_engine_tag}runtime CLI in sandbox: {_cli.get('binary')} "
+                     f"{_cli.get('version')} (task={tid})")
 
         from src.domains.runtime.agents.materializer import DefaultMaterializer, CloudSandboxSink, SkillMaterializeError
         _sink = CloudSandboxSink(_sandbox)

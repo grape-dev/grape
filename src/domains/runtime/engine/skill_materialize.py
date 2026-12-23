@@ -72,6 +72,45 @@ def _rmtree_safe(path: str):
     except Exception:
         pass
 
+def _dir_has_files(path: str) -> bool:
+    for root, _dirs, fnames in os.walk(path):
+        for fn in fnames:
+            if os.path.isfile(os.path.join(root, fn)):
+                return True
+    return False
+
+def prune_skill_residue(skills_root: str, skill_name: str = "",
+                        tmp_prefix: str = "") -> list:
+    """清理物化残留：本技能的临时目录与被中断留下的空壳目录。
+
+    - ``tmp_prefix`` 命中本技能本次物化的临时目录前缀，只按前缀删自己的，
+      不扫全盘 ``.tmp-*``：同机并行任务会把技能物化到同一个 skills_root，
+      按通配删除会拆掉别人进行中的拷贝。
+    - ``skill_name`` 命中目标目录且其下没有任何文件 → 空壳，删除；含
+      FALLBACK.md 的降级通知目录不是空壳，保留（它是失败后的可读凭据）。
+
+    返回被删除的路径。
+    """
+    removed: list = []
+    root_ok = os.path.isdir(skills_root)
+    if not root_ok:
+        return removed
+    try:
+        entries = sorted(os.listdir(skills_root))
+    except Exception:
+        return removed
+    for name in entries:
+        full = os.path.join(skills_root, name)
+        if tmp_prefix and name.startswith(tmp_prefix) and os.path.isdir(full):
+            _rmtree_safe(full)
+            removed.append(full)
+            continue
+        if skill_name and name == skill_name and os.path.isdir(full) \
+                and not _dir_has_files(full):
+            _rmtree_safe(full)
+            removed.append(full)
+    return removed
+
 def parse_skill_md_references(skill_md_path: str, skill_name: str = "") -> list:
     skill_name = (skill_name
                   or os.path.basename(os.path.dirname(os.path.abspath(skill_md_path)))
@@ -108,6 +147,36 @@ def parse_skill_md_references_text(skill_md_text: str, skill_name: str = "") -> 
             _log.info(f"[skill] skipped {skipped} cross-skill refs for skill {skill_name}")
     return refs
 
+def validate_skill_files(files, skill_name: str = "") -> tuple:
+    """校验内存态 skill_files 的完整性（写盘前用）。
+
+    与 ``validate_skill_dir`` 同口径：SKILL.md 必须在且正文可读，其引用的
+    references 必须都在包内。返回 ``(ok, missing)``。调用方 sink 只能逐文件写入、
+    落盘后无法回滚，因此在写入前用内容本身判完整，缺项拒绝而不是半成品伪成功。
+    """
+    files = split_obs_reference(files)[0] if isinstance(files, dict) else {}
+    skill_md = files.get("SKILL.md")
+    if not isinstance(skill_md, str) or not skill_md.strip():
+        return False, ["SKILL.md"]
+    missing = [ref for ref in parse_skill_md_references_text(skill_md, skill_name)
+               if ref not in files]
+    return (not missing), missing
+
+def skill_md_readable(skill_md_path: str) -> bool:
+    """SKILL.md 能否读出内容。
+
+    引用清单只能从 SKILL.md 正文解析；读不出正文时引用集合为空，
+    「引用齐全」就成了空真（压缩包把 SKILL.md 解出 0000 权限即命中此路径），
+    校验必须把它当作缺失项而不是通过。空白正文同样不可用——与内存态
+    ``validate_skill_files`` 的 ``.strip()`` 判据同口径，否则同一份包在两条
+    物化路径上得出相反结论。
+    """
+    try:
+        with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
+            return bool(f.read().strip())
+    except Exception:
+        return False
+
 def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
                        scope: str = "") -> tuple:
     missing = []
@@ -127,9 +196,13 @@ def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
         if rel and rel != "SKILL.md" and not os.path.isfile(os.path.join(skill_dir, rel)):
             missing.append(rel)
     if os.path.isfile(skill_md):
-        for ref in parse_skill_md_references(skill_md):
-            if not os.path.isfile(os.path.join(skill_dir, ref)):
-                missing.append(ref)
+        if not skill_md_readable(skill_md):
+            # 机读键：会经 service 拼进对外 reason，不混入中文说明。
+            missing.append("SKILL.md:unreadable")
+        else:
+            for ref in parse_skill_md_references(skill_md):
+                if not os.path.isfile(os.path.join(skill_dir, ref)):
+                    missing.append(ref)
     extra = []
     version_drift = None
     if baseline_dir is not None or scope:
@@ -156,18 +229,28 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
                                    meta: dict | None = None) -> tuple:
     if not skill_name:
         return False, "empty skill_name"
+    files = split_obs_reference(files)[0] if isinstance(files, dict) else files
     if not files:
+        # 空包提前返回：清掉本技能上一次失败/中断留下的空壳目录，避免残留窗口。
+        prune_skill_residue(skills_root, skill_name)
         return False, "empty skill_files"
     os.makedirs(skills_root, exist_ok=True)
     tmp_dir = os.path.join(skills_root, f"{TMP_PREFIX}-{skill_name}-{uuid.uuid4().hex[:8]}")
+    # 只清空壳；不删同技能的其它临时目录——那可能是同机并行任务正在写入的拷贝。
+    prune_skill_residue(skills_root, skill_name)
+
+    def _fail(reason: str):
+        _rmtree_safe(tmp_dir)
+        prune_skill_residue(skills_root, skill_name)
+        return False, reason
+
     try:
         expected = []
-        for rel, content in (files or {}).items():
+        for rel, content in files.items():
             try:
                 rel = _normalize_rel_path(rel)
             except ValueError:
-                _rmtree_safe(tmp_dir)
-                return False, f"illegal relative path: {rel}"
+                return _fail(f"illegal relative path: {rel}")
             dest = os.path.join(tmp_dir, rel)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with open(dest, "w", encoding="utf-8") as f:
@@ -175,19 +258,16 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
             expected.append(rel)
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
         if not ok:
-            _rmtree_safe(tmp_dir)
-            return False, f"skill_files incomplete, missing: {', '.join(missing[:10])}"
+            return _fail(f"skill_files incomplete, missing: {', '.join(missing[:10])}")
         _ok_drift, _drift_reason = _apply_baseline_check(
             tmp_dir, skill_name, baseline_dir, scope, meta)
         if not _ok_drift:
-            _rmtree_safe(tmp_dir)
-            return False, _drift_reason
+            return _fail(_drift_reason)
         dst = os.path.join(skills_root, skill_name)
         _atomic_install(tmp_dir, dst)
         return True, ""
     except Exception as e:
-        _rmtree_safe(tmp_dir)
-        return False, f"skill_files materialize failed: {e}"
+        return _fail(f"skill_files materialize failed: {e}")
 
 def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                                  baseline_dir=None, scope: str = "",
@@ -242,6 +322,7 @@ def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
             return True, installed, "; ".join(reasons)
         return True, installed, ""
     except Exception as e:
+        # 只删本次的临时目录：全局 .tmp-zip- 前缀会拆掉同 skills_root 下其它进行中的物化。
         _rmtree_safe(tmp_root)
         return False, [], f"zip materialize failed: {e}"
 
@@ -252,6 +333,13 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
         return False, f"local skill dir invalid: {src_dir}"
     os.makedirs(skills_root, exist_ok=True)
     tmp_dir = os.path.join(skills_root, f"{TMP_PREFIX}-{skill_name}-{uuid.uuid4().hex[:8]}")
+    prune_skill_residue(skills_root, skill_name)
+
+    def _fail(reason: str):
+        _rmtree_safe(tmp_dir)
+        prune_skill_residue(skills_root, skill_name)
+        return False, reason
+
     try:
         shutil.copytree(src_dir, tmp_dir)
         expected = []
@@ -260,18 +348,15 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
                 expected.append(os.path.relpath(os.path.join(root, fn), tmp_dir))
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
         if not ok:
-            _rmtree_safe(tmp_dir)
-            return False, f"local skill incomplete, missing: {', '.join(missing[:10])}"
+            return _fail(f"local skill incomplete, missing: {', '.join(missing[:10])}")
         _ok_drift, _drift_reason = _apply_baseline_check(
             tmp_dir, skill_name, baseline_dir, scope, meta)
         if not _ok_drift:
-            _rmtree_safe(tmp_dir)
-            return False, _drift_reason
+            return _fail(_drift_reason)
         _atomic_install(tmp_dir, os.path.join(skills_root, skill_name))
         return True, ""
     except Exception as e:
-        _rmtree_safe(tmp_dir)
-        return False, f"local skill materialize failed: {e}"
+        return _fail(f"local skill materialize failed: {e}")
 
 def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "",
                                skill_dir: str = "") -> str:

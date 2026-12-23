@@ -51,7 +51,7 @@ def _stub_heavy_startup(monkeypatch):
     # 各后台循环：import 在函数内，patch 模块属性即可生效
     import src.domains.runtime.engine.cleanup as _cleanup
     import src.api.patrol as _patrol
-    import src.api.knowledge as _knowledge
+    import src.domains.mgmt.knowledge as _knowledge
     monkeypatch.setattr(_cleanup, "sweep_loop", _loop_stub, raising=False)
     monkeypatch.setattr(_patrol, "patrol_loop", _loop_stub, raising=False)
     monkeypatch.setattr(_knowledge, "knowledge_sync_loop", _loop_stub, raising=False)

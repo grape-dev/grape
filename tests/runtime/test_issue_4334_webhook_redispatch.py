@@ -25,7 +25,7 @@ class TestWebhookRedispatchGuard(A2AGuardTestBase):
         return {"agent": "coding", "payload": data}
 
     def _seed_qa(self, result, status="completed"):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         return append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
             issue_id="#5", source="a2a", agent_type="qa",
@@ -63,7 +63,7 @@ class TestWebhookRedispatchGuard(A2AGuardTestBase):
 
     def test_redispatch_mode_only_limit_blocks_nth_and_audits(self):
         """webhook 落库保留 redispatch_mode 标记：连续重派第 N+1 次被上限拦截留痕。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         client = self._setup()
         limit = guard.DEFAULT_REDISPATCH_LIMIT
         assert limit >= 1

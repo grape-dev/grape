@@ -14,9 +14,9 @@
     "mode": "cli_run",
     "command": [
       "cursor",
-      "run",
-      "hello"
-    ]
+      "--status"
+    ],
+    "expect_stdout_contains": "Version:"
   },
   
   "usage_retry": false,

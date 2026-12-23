@@ -310,6 +310,11 @@ class _ReplicaLock:
             self._conn, self._held = None, False
 
 
+def replica_lock(key: str) -> _ReplicaLock:
+    """跨副本命名锁的公开入口：sweeper 之外的调用方不必依赖私有类。"""
+    return _ReplicaLock(key)
+
+
 _CHAT_STATUS_IDX_READY = False
 
 
@@ -2115,10 +2120,17 @@ def _sweep_tmp_residuals() -> int:
     return cleaned
 
 def tmp_janitor_metrics_snapshot() -> dict:
-    return {
+    snap = {
         "tmp_janitor_removed_items_total": int(_tmp_janitor_items_total),
         "tmp_janitor_removed_bytes_total": float(_tmp_janitor_bytes_total),
     }
+    # Issue #7146：会话临时根的空间前置探测与既有 /tmp janitor 指标同口径暴露——
+    # 回退/高占用/fail-fast 都是 /tmp 水位问题的前兆，巡检在一个 snapshot 里看全。
+    from src.domains.runtime.engine.session_tmpdir import (
+        session_tmpdir_metrics_snapshot,
+    )
+    snap.update(session_tmpdir_metrics_snapshot())
+    return snap
 
 
 def _tmp_janitor_match(name: str) -> bool:

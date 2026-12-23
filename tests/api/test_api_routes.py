@@ -2034,7 +2034,7 @@ class TestTokenLayers:
 # ===================== 14. Event Pipeline (unit) =====================
 class TestEventPipeline:
     def test_append_and_query(self):
-        from src.api.event_store import append_event, get_events, get_event_count
+        from src.domains.runtime.event_store import append_event, get_events, get_event_count
         from src.kernel.session_manager import db, db_lock
         repo = "gitcode:test/pipeline"
         with db_lock:
@@ -2051,7 +2051,7 @@ class TestEventPipeline:
             db.commit()
 
     def test_issue_summary(self):
-        from src.api.event_store import append_event, get_issue_summary
+        from src.domains.runtime.event_store import append_event, get_issue_summary
         from src.kernel.session_manager import db, db_lock
         repo = "gitcode:test/summary"
         with db_lock:

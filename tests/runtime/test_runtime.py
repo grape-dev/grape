@@ -195,7 +195,7 @@ class TestBusinessFailureDetection:
 
     def test_sre_deploy_failure_detected(self):
         """SRE 结论含'部署中止/失败'→ exit_code 覆盖为 1, status=failed"""
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         text = ('由于华为云账号未完成实名认证，无法购买ECS实例（Ecs.0707）。部署无法继续。\n'
                 '```json\n{"conclusion":"部署中止，账号未实名认证","next_step":"请完成实名认证后重新部署"}\n```')
         output = parse_agent_output_json(text)
@@ -203,14 +203,14 @@ class TestBusinessFailureDetection:
 
     def test_sre_deploy_success_not_flagged(self):
         """SRE 结论含'部署成功'→ 不触发失败检测"""
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         text = '```json\n{"conclusion":"ECS创建成功，应用已部署","next_step":"访问 http://1.2.3.4 验证"}\n```'
         output = parse_agent_output_json(text)
         assert service._detect_business_failure("sre", output, text) is False
 
     def test_non_sre_not_checked(self):
         """非 SRE agent（issue/coding/qa）→ 不检测，返回 False"""
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         text = '```json\n{"conclusion":"部署失败，无法继续"}\n```'
         output = parse_agent_output_json(text)
         assert service._detect_business_failure("issue", output, text) is False
@@ -219,7 +219,7 @@ class TestBusinessFailureDetection:
     def test_negation_context_not_flagged_10914(self):
         """内部误判案例回归：结论"部署验证通过…唯一失败用例为基线既有失败（非本 PR 引入）"
         → 否定语境不得被长距正则误判为业务失败"""
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         text = ('部署验证通过：20 passed，2 failed\n'
                 '```json\n{"conclusion":"部署验证通过：唯一失败用例为基线既有失败（非本 PR 引入）",'
                 '"next_step":"无需处理，等待人工合并"}\n```')
@@ -229,7 +229,7 @@ class TestBusinessFailureDetection:
 
     def test_conclusion_only_scope_next_step_ignored(self):
         """方案C作用域：只扫 conclusion；next_step/issue_summary 含失败词不参与判定"""
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         text = ('```json\n{"conclusion":"部署成功，服务可访问",'
                 '"next_step":"关注后续构建，历史上有一次部署失败记录",'
                 '"issue_summary":"曾出现部署失败但已修复"}\n```')
@@ -244,7 +244,7 @@ class TestBusinessFailureDetection:
 
     def test_conclusion_failure_still_detected_short_window(self):
         """收紧后正斜例：conclusion 内真失败表述仍须命中"""
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         cases = [
             '{"conclusion":"部署失败，无法继续"}',
             '{"conclusion":"ECS创建失败(Ecs.0707)，部署中止"}',

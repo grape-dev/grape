@@ -27,19 +27,9 @@ from .protocol import (
     context_token_of,
 )
 from .resolvers import WechatRouteRegistry, WechatUserResolver
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 
 log = logging.getLogger(__name__)
-
-SEEN_MAX = 2000
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
-
 
 class WechatChannel(Channel):
 
@@ -55,6 +45,9 @@ class WechatChannel(Channel):
         lease_checker: Callable[[], bool] | None = None,
         cursor_loader: Callable[[], str] | None = None,
         cursor_persist: Callable[[str], None] | None = None,
+        seen_loader: Callable[[], set] | None = None,
+        seen_persist: Callable[[str], None] | None = None,
+        seen_cleanup: Callable[[], None] | None = None,
         metrics: Any = None,
         pause_seconds: float = SESSION_PAUSE_SECONDS,
         poll_timeout: float = LONGPOLL_TIMEOUT,
@@ -72,6 +65,9 @@ class WechatChannel(Channel):
         self._lease_checker = lease_checker
         self._cursor_loader = cursor_loader or (lambda: "")
         self._cursor_persist = cursor_persist or (lambda value: None)
+        self._seen_loader = seen_loader or (lambda: set())
+        self._seen_persist = seen_persist or (lambda key: None)
+        self._seen_cleanup = seen_cleanup or (lambda: None)
         self._metrics = metrics
         self._pause_seconds = float(pause_seconds or SESSION_PAUSE_SECONDS)
         self._poll_timeout = float(poll_timeout or LONGPOLL_TIMEOUT)
@@ -82,7 +78,7 @@ class WechatChannel(Channel):
         self.bot_token = as_str(raw.get("bot_token") or raw.get("app_secret"))
         self.bot_id = as_str(raw.get("ilink_bot_id") or raw.get("app_id"))
         self._cursor = ""
-        self._seen: dict = {}
+        self._seen: dict = load_seen(self._seen_loader() or set())
         self.connected = False
         self.messages_handled: list = []
         self.parse_fail = 0
@@ -232,6 +228,10 @@ class WechatChannel(Channel):
             self.connected = False
             self._loop_running = False
             self._loop = None
+            try:
+                self._seen_cleanup()
+            except Exception as e:
+                log.warning("[wechat] seen cleanup failed: %s", e)
             await self._notify_stop()
 
     async def _fetch(self) -> dict:
@@ -300,7 +300,9 @@ class WechatChannel(Channel):
         self._remember_route(msg)
         self._remember_sender(msg)
 
-        if not self._mark_seen(msg.event_id):
+        if not mark_seen(self._seen, msg.event_id, max_size=SEEN_MAX,
+                         persist=self._seen_persist):
+            log.info("[wechat] duplicate message dropped: %s", str(msg.event_id)[:32])
             return
 
         try:
@@ -338,17 +340,6 @@ class WechatChannel(Channel):
             self._cursor_persist(next_cursor)
         except Exception as e:
             log.warning("[wechat] cursor persist failed: %r", e)
-
-    def _mark_seen(self, key: str) -> bool:
-        if not key:
-            return True
-        if key in self._seen:
-            log.info("[wechat] duplicate message dropped: %s", key[:32])
-            return False
-        self._seen[key] = None
-        if len(self._seen) > SEEN_MAX:
-            _trim_seen(self._seen, SEEN_MAX)
-        return True
 
     async def _safe_handle(self, ctx: CancelContext, msg) -> None:
         handler = self._cfg.inbound_handler

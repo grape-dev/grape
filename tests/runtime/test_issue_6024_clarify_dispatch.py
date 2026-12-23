@@ -17,8 +17,8 @@ from unittest.mock import patch
 import pytest
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
     "src.domains.runtime.issues_center",
 )
@@ -36,6 +36,14 @@ def _mock_db(monkeypatch):
             continue
         monkeypatch.setattr(_mod, "db", _conn, raising=False)
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
+    from contextlib import contextmanager
+    from src.domains.runtime import db_read as _db_read
+
+    @contextmanager
+    def _mock_runtime_read(_proxy):
+        yield _conn.cursor()
+
+    monkeypatch.setattr(_db_read, "runtime_read", _mock_runtime_read)
     _dbs.init_database()
     # 本用例只关心事件/任务落库，org 归属读取走仓库表；测试库未建 managed_repos
     # 时注入 0，避免 append_event 的 org_id 补充查询把主链路挡掉。
@@ -90,7 +98,7 @@ def _latest_event(conn, num=6024):
 
 
 def test_continuation_dispatches_via_run_a2a_dispatch(_mock_db):
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db)
     with patch.object(ad, "_resolve_continuation_target",
@@ -115,7 +123,7 @@ def test_continuation_dispatches_via_run_a2a_dispatch(_mock_db):
 
 
 def test_continuation_failure_is_explicit(_mock_db):
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db)
     with patch.object(ad, "_resolve_continuation_target",
@@ -134,7 +142,7 @@ def test_continuation_failure_is_explicit(_mock_db):
 
 def test_continuation_ok_status_without_seq_is_failed(_mock_db):
     """run_a2a_dispatch 的 ok/seq=0 = 已 _fail_event 且无任务，不得当 dispatched。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db)
     with patch.object(ad, "_resolve_continuation_target",
@@ -155,7 +163,7 @@ def test_continuation_ok_status_without_seq_is_failed(_mock_db):
 
 def test_clarify_task_lookup_reads_runtime_domain(_mock_db):
     """task_id 反查走 runtime 域 owner 读口（三库下 mgmt 主库无 agent_tasks）。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = 424242
     with _mock_db:
@@ -168,7 +176,7 @@ def test_clarify_task_lookup_reads_runtime_domain(_mock_db):
 
 
 def test_continuation_skips_non_resumable_status(_mock_db):
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db, status="completed")
     with patch.object(ad, "run_a2a_dispatch") as _run:
@@ -188,15 +196,15 @@ def _clarify(repo_key=RK, num=6024, message="选择方案 A，请继续"):
 def test_clarify_endpoint_returns_dispatch_result(_mock_db):
     _seed_issue(_mock_db)
     from src.domains.runtime.vcs.api_client import VcsApiClient
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=(RK, 6024, "conv1")), \
          patch("src.domains.runtime.vcs.human_token.write_tokens",
                return_value=[("bot_tok", "bot")]), \
          patch.object(VcsApiClient, "post_issue_comment",
                       return_value={"id": 1}), \
          patch("src.kernel.session_manager.add_message"), \
-         patch("src.api.issues_center._resume_issue_waiting", return_value=True), \
-         patch("src.api.a2a_dispatch.dispatch_issue_continuation",
+         patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=True), \
+         patch("src.domains.runtime.a2a_dispatch.dispatch_issue_continuation",
                return_value={"status": "dispatched", "dispatched": True,
                              "queued": False, "failed": False,
                              "event_seq": 171562, "task_id": "t_new",
@@ -214,15 +222,15 @@ def test_clarify_endpoint_dispatch_failure_non_success(_mock_db):
     from fastapi import HTTPException
     _seed_issue(_mock_db)
     from src.domains.runtime.vcs.api_client import VcsApiClient
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=(RK, 6024, "conv1")), \
          patch("src.domains.runtime.vcs.human_token.write_tokens",
                return_value=[("bot_tok", "bot")]), \
          patch.object(VcsApiClient, "post_issue_comment",
                       return_value={"id": 1}), \
          patch("src.kernel.session_manager.add_message"), \
-         patch("src.api.issues_center._resume_issue_waiting", return_value=True), \
-         patch("src.api.a2a_dispatch.dispatch_issue_continuation",
+         patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=True), \
+         patch("src.domains.runtime.a2a_dispatch.dispatch_issue_continuation",
                return_value={"status": "failed", "dispatched": False,
                              "queued": False, "failed": True,
                              "event_seq": 0, "task_id": "",
@@ -235,7 +243,7 @@ def test_clarify_endpoint_dispatch_failure_non_success(_mock_db):
 
 def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
     """#846：round2 completed → awaiting_input → clarify → 秒级新事件与新任务。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db)
     before = _event_count(_mock_db)
@@ -260,8 +268,8 @@ def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
 
 def test_continuation_quick_reply_after_completed_is_not_window_deduped(_mock_db):
     """#846 快答：上一轮 completed 仍在 120s 窗口内也必须建新事件（window_seconds=0）。"""
-    from src.api import a2a_dispatch as ad
-    from src.api.event_store import append_event
+    from src.domains.runtime import a2a_dispatch as ad
+    from src.domains.runtime.event_store import append_event
 
     _seed_issue(_mock_db)
     old_seq = append_event(
@@ -286,8 +294,8 @@ def test_continuation_quick_reply_after_completed_is_not_window_deduped(_mock_db
 
 def test_continuation_busy_when_stage_guard_held(_mock_db):
     """同阶段 active 持有阶段守卫 → 未入队显式 busy（不伪报 queued/resumed）。"""
-    from src.api import a2a_dispatch as ad
-    from src.api.event_store import append_event
+    from src.domains.runtime import a2a_dispatch as ad
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.event_store import (
         claim_event_guard, update_event_guard_seq, release_event_guard)
 
@@ -319,7 +327,7 @@ def test_continuation_busy_when_stage_guard_held(_mock_db):
 
 def test_continuation_dispatch_exception_finalizes_event_and_releases_guard(_mock_db):
     """派发抛异常：已落 running 事件必须 failed 且释放阶段守卫（QA Standards）。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
     from src.domains.runtime.event_store import (
         claim_stage_guard, release_event_guard, get_event_guard_holder)
 
@@ -348,15 +356,15 @@ def test_clarify_endpoint_busy_non_success(_mock_db):
     from fastapi import HTTPException
     _seed_issue(_mock_db)
     from src.domains.runtime.vcs.api_client import VcsApiClient
-    with patch("src.api.issues_center._get_task_issue_info",
+    with patch("src.domains.runtime.issues_center._get_task_issue_info",
                return_value=(RK, 6024, "conv1")), \
          patch("src.domains.runtime.vcs.human_token.write_tokens",
                return_value=[("bot_tok", "bot")]), \
          patch.object(VcsApiClient, "post_issue_comment",
                       return_value={"id": 1}), \
          patch("src.kernel.session_manager.add_message"), \
-         patch("src.api.issues_center._resume_issue_waiting", return_value=True), \
-         patch("src.api.a2a_dispatch.dispatch_issue_continuation",
+         patch("src.domains.runtime.issues_center._resume_issue_waiting", return_value=True), \
+         patch("src.domains.runtime.a2a_dispatch.dispatch_issue_continuation",
                return_value={"status": "busy", "dispatched": False,
                              "queued": False, "busy": True, "failed": False,
                              "event_seq": 171500, "task_id": "t_holder",

@@ -26,7 +26,8 @@ def _pr_number(payload: dict) -> str:
 
 def fetch_files_via_api(source: str, payload: dict, repo_key: str, token: str,
                         provider: str = "", pr_number="") -> list:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p
@@ -41,7 +42,7 @@ def fetch_files_via_api(source: str, payload: dict, repo_key: str, token: str,
     if pr_num:
         # Issue #6031：委派 #6022 唯一实现——三形态（GitHub 顶层数组 / GitCode
         # ``{files}`` / GitLab ``{changes}``）识别与翻页同源，本模块不另起一套。
-        from src.api.git_repo_api import _pull_files_fetch_all
+        from src.domains.runtime.vcs.git_repo_support import _pull_files_fetch_all
         files, _hint, complete = _pull_files_fetch_all(owner, repo, pr_num, p, token)
         if not complete:
             # Issue #6031 复审（坏味道 CS3-01）：不完整（页数封顶 / 上游截断 / 形态未知）

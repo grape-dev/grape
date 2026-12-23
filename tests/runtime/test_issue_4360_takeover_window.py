@@ -311,9 +311,9 @@ def test_pre_dispatch_plan_no_local_binding(memdb):
 
 
 def test_run_a2a_dispatch_hold_creates_placeholder(memdb, monkeypatch):
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
     import src.api.session_store as _ss
-    import src.api.pipeline_config as _pc
+    import src.domains.mgmt.pipeline_config as _pc
     import src.domains.runtime.engine.local_claimer as _lc
     import src.domains.runtime.pipeline.event_pipeline as _ep
 
@@ -463,9 +463,9 @@ def test_request_allow_queue_tristate(monkeypatch):
 
 def test_force_and_reissue_skip_hold(memdb, monkeypatch):
     """P2：人工处置 force/reissue 直接跳过 hold（终态/运行中都不拦）。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
     import src.api.session_store as _ss
-    import src.api.pipeline_config as _pc
+    import src.domains.mgmt.pipeline_config as _pc
     import src.domains.runtime.engine.local_claimer as _lc
 
     _event(memdb, 204, "completed")
@@ -554,9 +554,9 @@ def test_stage_cache_bounded(monkeypatch):
 
 
 def test_run_a2a_dispatch_window_passed(memdb, monkeypatch):
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
     import src.api.session_store as _ss
-    import src.api.pipeline_config as _pc
+    import src.domains.mgmt.pipeline_config as _pc
     import src.domains.runtime.engine.local_claimer as _lc
 
     _event(memdb, 203, "completed")

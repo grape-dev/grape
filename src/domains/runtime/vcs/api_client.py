@@ -629,7 +629,8 @@ class VcsApiClient:
 
 
     def create_issue(self, title: str, body: str = "", assignee: str = "",
-                     timeout: int = CREATE_ISSUE_HTTP_TIMEOUT) -> dict:
+                     timeout: int = CREATE_ISSUE_HTTP_TIMEOUT,
+                     priority: int | None = None, issue_type: str = "") -> dict:
         card = self._platform_card()
         if card is None:
             return self._unsupported()
@@ -642,6 +643,10 @@ class VcsApiClient:
             data = {"title": title, "body": body}
             if assignee:
                 data["assignee"] = assignee
+        if priority is not None or issue_type:
+            from src.domains.runtime.vcs.issue_create_fields import (
+                issue_create_native_fields)
+            data.update(issue_create_native_fields(self.provider, priority, issue_type))
         # D41/S61：issue 写端点形态按卡能力位派生（gitee 实弹观测：
         _form = card.api_auth == "query_token"
         if card.issue_write_form == "owner_param":

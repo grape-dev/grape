@@ -225,6 +225,7 @@ def _append_optional_flags_by_help(cmd: list[str], optional_flags: list[str]) ->
     import subprocess as _sp
     try:
         proc = _sp.run([cmd[0], "--help"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
                        timeout=_HELP_PROBE_TIMEOUT, stdin=_sp.DEVNULL)
         help_text = ((proc.stdout or "") + (proc.stderr or "")) if proc.returncode == 0 else ""
     except Exception:  # noqa: BLE001 - 探测失败只是没有能力信息
@@ -353,11 +354,19 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=_timeout, stdin=subprocess.DEVNULL, env=env,
         )
         latency = round(time.time() - start, 1)
         if result.returncode == 0:
-            output = (result.stdout or "").strip()[:_PROBE_TEXT_CHARS]
+            stdout = (result.stdout or "").strip()
+            # 与 descriptor 校验口径一致：忽略声明值首尾空白再匹配
+            expect = (probe.get("expect_stdout_contains") or "").strip()
+            if expect and expect not in stdout:
+                return {"status": "fail", "latency": latency, "budget": _timeout,
+                        "configured_budget": _budget, "reason": _PROBE_FAIL_STARTUP,
+                        "error": f"unexpected output: {stdout[:_PROBE_TEXT_CHARS]}"}
+            output = stdout[:_PROBE_TEXT_CHARS]
             return {"status": "ok", "latency": latency, "budget": _timeout,
                     "configured_budget": _budget, "error": "", "output": output}
         # codex 这类 CLI 先往 stderr 打一行进度（"Reading additional input from

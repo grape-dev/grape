@@ -176,7 +176,7 @@ def test_s62_host_repo_gitcode_parity():
             patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=77) as m_setup, \
             patch.object(repos_mod, "user_db") as m_udb, \
             patch("src.api.session_store.ensure_default_agent_sessions"), \
-            patch("src.api.onboarding.cleanup_stale_repo_data"), \
+            patch("src.domains.runtime.onboarding.cleanup_stale_repo_data"), \
             patch("src.domains.mgmt.user.db.set_host_status"):
         r = repos_mod.host_repo(_Body("owner/repo"), fake_user, provider="gitcode")
     assert "托管成功" in r["message"]
@@ -211,7 +211,7 @@ def test_s62_host_repo_gitee_provider_ports(gitee_card):
             patch("src.domains.mgmt.user.repo_manager.resolve_bot_username", return_value="ggb"), \
             patch.object(repos_mod, "user_db") as m_udb, \
             patch("src.api.session_store.ensure_default_agent_sessions"), \
-            patch("src.api.onboarding.cleanup_stale_repo_data"), \
+            patch("src.domains.runtime.onboarding.cleanup_stale_repo_data"), \
             patch("src.domains.mgmt.user.db.set_host_status"):
         r = repos_mod.host_repo(_Body("gitee:owner/repo"), fake_user, provider="gitee")
     assert "托管成功" in r["message"]

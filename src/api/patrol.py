@@ -276,7 +276,7 @@ def _parse_dt(s: str):
             return None
     if dt.tzinfo is None:
         try:
-            from src.api.time_utils import _db_backend
+            from src.kernel.time_utils import _db_backend
             if _db_backend() == "mysql":
                 dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
             else:
@@ -1515,7 +1515,7 @@ def _scene_missing(repo_key: str, issue_id: str) -> bool:
         scene_id = (st.get("scene_id") or "").strip()
         if not scene_id:
             return False
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id, repo_key=repo_key)
         if cfg is None:
             return True

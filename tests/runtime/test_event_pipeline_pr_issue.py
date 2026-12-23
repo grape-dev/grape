@@ -186,7 +186,7 @@ class TestUnifiedEventResolution:
         from src.domains.runtime.pipeline.event_pipeline import _resolve_event_issue_id
         evt = self._evt(_pr_merged_payload())
         calls = {"n": 0}
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         orig = ep.resolve_pr_issue_id
 
         def _counting(payload, api_token="", repo_key=""):

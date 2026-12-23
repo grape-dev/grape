@@ -158,7 +158,7 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             # 统一成 ISO(UTC)：worker 上报的是本地时间字符串、主控是 ISO，混存会让
             # ORDER BY ts / since-until 范围过滤失真（实测踩到）。解析不了就用当前时间。
             try:
-                from src.api.time_utils import normalize_event_time
+                from src.kernel.time_utils import normalize_event_time
                 _n = normalize_event_time(ts)
                 ts = _n if isinstance(_n, str) and _n else ts
             except Exception:

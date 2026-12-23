@@ -74,7 +74,7 @@ def _patch_success_path(monkeypatch, dispatch_result):
     monkeypatch.setattr(webhook, "run_a2a_dispatch",
                         lambda *a, **kw: dict(dispatch_result))
     import src.api.session_store as session_store
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo_key, agent: True)
     monkeypatch.setattr(event_store, "append_event", lambda **kw: 42)
 

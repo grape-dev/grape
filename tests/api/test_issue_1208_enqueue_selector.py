@@ -46,7 +46,7 @@ def sel_db(monkeypatch):
     monkeypatch.setattr(sm, "db", c)
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
     # pipeline_config 进程级 60s 场景缓存按 (scene_id, repo_key) 命中——跨测试清空防串扰
-    from src.api import pipeline_config as pc
+    from src.domains.mgmt import pipeline_config as pc
     monkeypatch.setattr(pc, "_SCENE_CACHE", {})
     yield c
     c.close()
@@ -91,7 +91,7 @@ class TestSceneSelectorRead:
 
     def test_uids_priority_fallback_ids(self, sel_db):
         from src.domains.runtime.engine.engine_select import get_scene_engine_uids
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         _mk_scene(sel_db, nodes=[{"id": "coding", "tag": "coding", "enabled": True,
                                   "engine_runtime_ids": [1, 2],
                                   "engine_runtime_uids": ["aaaaaaaa-1111-4111-8111-111111111111"]}])

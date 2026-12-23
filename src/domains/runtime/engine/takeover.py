@@ -202,7 +202,7 @@ def _backfill_finished_event_terminal(sess: dict, outcome: str, *, summary: str 
                                       artifacts: list | None = None,
                                       issue_summary: str = "",
                                       next_agent: str = "") -> str:
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     seq = int(sess.get("event_seq") or 0)
     if not seq or str(sess.get("status") or "") != ST_FINISHED:
@@ -605,7 +605,7 @@ def mark_backfilled_conclusion(event_seq: int, *, prev: dict,
 def _next_agent_from_scene(repo_key: str, issue_number: str,
                            current_agent: str) -> tuple[str, bool]:
     try:
-        from src.api.pipeline_config import get_next_node
+        from src.domains.mgmt.pipeline_config import get_next_node
         from src.api.session_store import get_issue_scene
         from src.api.pipeline_constants import DISPATCHABLE_AGENTS
         from src.domains.runtime.engine.engine_select import node_matches_agent_role
@@ -615,7 +615,7 @@ def _next_agent_from_scene(repo_key: str, issue_number: str,
             scene_id = (sc[0] if sc and sc[0] else "") or ""
         except Exception:
             scene_id = ""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
         for n in cfg.get("nodes") or []:
             if not node_matches_agent_role(n, current_agent):
@@ -668,7 +668,7 @@ def _issue_row(repo_key: str, issue_number: str) -> dict:
 
 def _segments(repo_key: str, issue_id: str) -> list[dict]:
     try:
-        from src.api.event_store import get_events
+        from src.domains.runtime.event_store import get_events
         evts = get_events(repo_key, issue_id=issue_id, limit=50) or []
         return [{"agent": e.get("agent_type") or "", "seq": e.get("seq") or 0,
                  "status": e.get("status") or ""} for e in evts]
@@ -1375,6 +1375,7 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
                            carried_context: str = "", history_meta: dict | None = None,
                            project_files: list[str] | None = None,
                            knowledge_files: list[str] | None = None,
+                           clone_command: str = "",
                            host_os: str = "") -> str:
     from src.kernel.prompt_untrusted import (
         DEFAULT_HISTORY_ITEM_MAX_CHARS,
@@ -1421,8 +1422,12 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         f"1) 先 `{_env_load}` 载入任务环境变量（仓库/分支/Issue/token）；"
         "token 同时在 `.grape-takeover-token`（0600），CLI 会通过 `GRAPE_AUTH_FILE` 读取。"
         f"当前宿主环境：{_shell_hint}。",
-        f"2) 若目录里**还没有代码**（接管时新建，远端产物未迁移）："
-        f"`grape git clone {repo}.git .`；再看 `$GRAPE_WORK_BRANCH` 是否需要切分支"
+        (f"2) 若目录里**还没有代码**（接管时新建，远端产物未迁移）：`{clone_command}`；"
+         if str(clone_command or "").strip() else
+         "2) 若目录里**还没有代码**（接管时新建，远端产物未迁移）：平台未解析出仓库 clone 地址，"
+         "请先向用户确认或从仓库设置取完整 URL 后再克隆，不要用省略平台 host 的裸仓库路径"
+         "（git 会当本地相对路径）；")
+        + "再看 `$GRAPE_WORK_BRANCH` 是否需要切分支"
         "（非空且不存在时从默认分支新建同名分支）。已有代码则跳过。",
         (f"3) 技能已物化到 `.grape-takeover-skills/{skill}/`（含 references/），直接读 SKILL.md 并遵守其中规则"
          f"（`.skills/` 是 worker 的目录，可能已过期或被清理，不要用；下文原始 prompt 里的 `.skills/` 路径请按此条替换）。"
@@ -1591,7 +1596,7 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
 
     pipeline_cfg: dict = {}
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         pipeline_cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
     except Exception as e:
         log.warning(f"takeover: pipeline config failed: {e}")
@@ -1696,6 +1701,21 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     skill_assets = _skill_assets(task, user, warnings)
     knowledge = _knowledge_assets(task, scene_id, warnings)
 
+    # clone 地址与指令同走 runtime public 单一派生入口（平台卡 host）；代理不可用时
+    # 回落直连地址，直连也失败则留空，由 prompt 渲染转只读提示。
+    _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+    try:
+        from src.domains.runtime.public import bootstrap_clone_command as _bootstrap_clone_command
+        from src.domains.runtime.public import resolve_clone_url as _resolve_url
+
+        # P0-1：配置了代理地址时，客户端 clone/push 只走代理，不直连上游、不拿 bot PAT。
+        _bundle_clone_url = _resolve_url(repo_key, _proxy_base)
+        _bundle_clone_command = _bootstrap_clone_command(repo_key, url=_bundle_clone_url)
+    except Exception as _clone_err:
+        log.warning(f"takeover: clone endpoint resolve failed ({repo_key}): {_clone_err}")
+        _bundle_clone_url = ""
+        _bundle_clone_command = ""
+
     repo_short = repo_key.split(":", 1)[-1]
     prompt = render_takeover_prompt(
         repo=repo_short, issue_number=issue_number, agent_type=agent_type,
@@ -1711,22 +1731,11 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
         original_prompt=_clip_text(task.get("prompt") or ""),
         a2a_context=a2a_context, carried_context=carried_context,
         history_meta=history_meta,
+        clone_command=_bundle_clone_command,
         host_os=host_os,
     )
     scripts = build_script_assets(host_os=host_os, env=env, takeover_id=session_id)
 
-    # clone 地址单点派生（平台卡 host）；过去写死 gitcode.com，非 gitcode 仓的接管
-    # 会给 agent 一个错平台的 clone_url。派生失败留空优于给错地址。
-    _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
-    try:
-        from src.domains.runtime.vcs.clone_endpoint import clone_url as _clone_url
-        from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _proxy_url
-
-        # P0-1：配置了代理地址时，客户端 clone/push 只走代理，不直连上游、不拿 bot PAT。
-        _bundle_clone_url = _proxy_url(repo_key, _proxy_base) if _proxy_base else _clone_url(repo_key)
-    except Exception as _clone_err:
-        log.warning(f"takeover: clone endpoint resolve failed ({repo_key}): {_clone_err}")
-        _bundle_clone_url = ""
     # clone 用户名：basic_password 平台（gitee）只能由本次令牌派生（Issue #6100）；
     # 失败显式留空并记录 error code，不再回退卡 bot_username / owner。
     _bundle_clone_user = ""
@@ -2172,7 +2181,7 @@ def _advance_stage(repo_key: str, issue_number: str, current_agent: str) -> tupl
         log.debug(f"takeover.py best-effort skipped: {_e}")
     nodes: list[dict] = []
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
         nodes = cfg.get("nodes") or []
     except Exception as e:
@@ -2392,7 +2401,7 @@ def _a2a_internal_base(runtime_id: int = 0, exclude: set[str] | None = None) -> 
 
 def _a2a_dispatch_base(runtime_id: int = 0, exclude: set[str] | None = None) -> str:
     try:
-        from src.api.a2a_dispatch import resolve_a2a_dispatch_target
+        from src.domains.runtime.a2a_dispatch import resolve_a2a_dispatch_target
         return resolve_a2a_dispatch_target(int(runtime_id or 0),
                                            exclude=exclude)["base"]
     except Exception as _e:  # noqa: BLE001 — 共享解析器异常仍须回退本机候选
@@ -2514,7 +2523,7 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                     auth_headers: dict | None = None, base_url: str = "") -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     sess = get_session(session_id)
     if not sess:
@@ -3141,7 +3150,7 @@ def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_
 def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch: bool = True) -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     sess = get_session(session_id)
     if not sess:

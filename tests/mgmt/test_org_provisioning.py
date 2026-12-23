@@ -914,7 +914,7 @@ def test_org_host_parallel_writes_same_binding_fields(monkeypatch):
                         lambda *a, **k: {"access_level": 40})
     monkeypatch.setattr(repo_manager, "_RateLimitedError", RuntimeError)
 
-    import src.api.onboarding as onboarding
+    import src.domains.runtime.onboarding as onboarding
     import src.api.session_store as session_store
 
     monkeypatch.setattr(onboarding, "cleanup_stale_repo_data", lambda key: None)
@@ -937,7 +937,7 @@ def _run_parallel_host(monkeypatch, *, dialect="gitee_v5", bot="bot-token", find
                        invite=(True, ""), perm=40, find_raises=False):
     """跑一次组织托管快路径，返回 (captured, fallback_calls)。"""
     import src.domains.mgmt.org_provision as provision
-    import src.api.onboarding as onboarding
+    import src.domains.runtime.onboarding as onboarding
     import src.api.session_store as session_store
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.user import db as user_db, repo_manager

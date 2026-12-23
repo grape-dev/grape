@@ -7,6 +7,7 @@
   现有 Skill → 插件包预览（Issue #5518，纯预览：不入库、不落盘）
 拒绝时返回结构化错误清单（check/code/path/reason/hint/severity）。
 """
+from src.kernel.audit.decorators import audited
 import base64
 import io
 import json
@@ -53,6 +54,7 @@ class ManifestValidateBody(BaseModel):
 
 # 桶B B4：显式 OID（auto 生成含 api_ 被 #1259 校验拒）
 @router.post("/validate", operation_id="plugin_market_validate")
+@audited
 def validate_plugin(body: ManifestValidateBody, _user: dict = Depends(get_current_user_or_api_key)):
     """上架前 manifest 门禁：schema 结构校验；probe=true 时附带免凭据命令探测。
 
@@ -93,6 +95,7 @@ def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
 
 # 桶B B4：显式 OID
 @router.post("/validate-package", operation_id="plugin_market_validate_package")
+@audited
 def validate_plugin_package(
     file: UploadFile = File(...),
     probe: bool = Form(False),
@@ -278,6 +281,7 @@ def _preview_payload(body: ConvertBody, package: PluginPackage) -> dict:
 
 @router.post("/convert", operation_id="plugin_market_convert",
              summary="Preview generated plugin package (OpenAPI URL / MCP address / skill)")
+@audited
 def convert_plugin_source(body: ConvertBody, user: dict = Depends(get_current_user_or_api_key)):
     """无代码生成向导薄端点（Issue #5518）：源 → 插件包预览。
 

@@ -35,7 +35,7 @@ def _now() -> datetime:
 
 
 def _dt(raw: Any) -> Optional[datetime]:
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     s = normalize_event_time(raw)
     if not s or not isinstance(s, str):
         return None
@@ -76,7 +76,7 @@ def snapshot_runtimes() -> Dict[str, int]:
                     # 解析不出/过期 → 0（"没证据在线"就不算在线，不自造 1）。
                     online = 0
                     try:
-                        from src.api.time_utils import normalize_event_time
+                        from src.kernel.time_utils import normalize_event_time
                         _ls = normalize_event_time(last_seen)
                         _d = datetime.fromisoformat(str(_ls).replace("Z", "+00:00")) if _ls else None
                         if _d is not None:

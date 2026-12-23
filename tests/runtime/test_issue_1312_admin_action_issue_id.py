@@ -41,7 +41,7 @@ def _event_row(seq):
 
 class TestAuditInheritsOwnership:
     def test_audit_inherits_target_issue(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.routes.events import _audit_admin_action
 
         target_seq = append_event(REPO, "issue_comment", title="real issue event",
@@ -83,27 +83,27 @@ class TestAuditInheritsOwnership:
 
 class TestAppendEventStructuredOnly:
     def test_bare_hash_title_not_trusted(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
 
         seq = append_event(REPO, "custom", title="Admin redispatch: event #123")
         assert seq > 0
         assert _event_row(seq)[0] == ""
 
     def test_bare_hash_result_not_trusted(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
 
         seq = append_event(REPO, "custom", title="no number", result="fixed #123")
         assert _event_row(seq)[0] == ""
 
     def test_structured_issue_number_still_trusted(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
 
         seq = append_event(REPO, "custom", title="no number",
                            payload={"issue_number": 77})
         assert _event_row(seq)[0] == "#77"
 
     def test_url_link_still_trusted(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
 
         seq = append_event(REPO, "custom", title="see https://gitcode.com/o/r/issues/42")
         assert _event_row(seq)[0] == "#42"
@@ -113,7 +113,7 @@ _SCHEMA = [
     """CREATE TABLE events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, issue_id TEXT, event_type TEXT,
         agent_type TEXT, title TEXT, summary TEXT, status TEXT, created_at TEXT,
-        actor TEXT, duration INTEGER, repo_key TEXT, scene_id TEXT)""",
+        actor TEXT, duration INTEGER, repo_key TEXT, scene_id TEXT, skill TEXT)""",
     """CREATE TABLE issue (
         repo_key TEXT, issue_number INTEGER, title TEXT, status TEXT, stage TEXT,
         owner_agent TEXT, assignee TEXT, scene_id TEXT, parent_issue_id TEXT,
@@ -148,7 +148,7 @@ def _patch_pipeline(monkeypatch, conn):
     monkeypatch.setattr(sm, "db", conn)
     monkeypatch.setattr(sm, "db_lock", contextlib.nullcontext())
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.pipeline_config.get_pipeline_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_pipeline_config", lambda *a, **k: None)
 
 
 def test_pipeline_window_excludes_audit_and_unrelated(monkeypatch):

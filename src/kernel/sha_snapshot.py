@@ -29,9 +29,11 @@ MIN_SHA_LEN = 7
 SNAPSHOT_FIELD = "target_base_sha"
 SNAPSHOT_REF_FIELD = "target_base_ref"
 SNAPSHOT_SOURCE_FIELD = "target_base_sha_source"
+SNAPSHOT_PR_FIELD = "target_base_sha_pr"
 SNAPSHOT_AT_FIELD = "target_base_sha_at"
 SNAPSHOT_ERROR_FIELD = "target_base_sha_error"
 SNAPSHOT_UNRESOLVED_FIELD = "target_base_sha_unresolved"
+SNAPSHOT_NOT_APPLICABLE_FIELD = "target_base_sha_not_applicable"
 
 MISMATCH_FIELD = "base_sha_mismatch"
 MISMATCH_SNAPSHOT_FIELD = "base_sha_snapshot"
@@ -46,6 +48,7 @@ SOURCE_OPEN_PR = "open_pr:base.sha"
 SOURCE_BRANCH_TIP = "api:branch_tip"
 SOURCE_EXISTING_SNAPSHOT = "existing_snapshot"
 SOURCE_UNRESOLVED = "unresolved"
+SOURCE_NOT_APPLICABLE = "not_applicable"
 MISMATCH_REASON_BASELINE_ADVANCED = "baseline_advanced"
 
 # Issue #6609：解析失败必须给出可判定的显式错误码，禁止静默回落仓库默认分支。
@@ -54,6 +57,35 @@ ERROR_TARGET_BRANCH_UNRESOLVED = "target_branch_unresolved"
 ERROR_TARGET_BRANCH_NOT_FOUND = "target_branch_not_found"
 ERROR_VCS_UNREACHABLE = "vcs_unreachable"
 ERROR_REPO_NOT_FOUND = "repo_not_found"
+
+# Issue #7191：派发卡片把失败分成三类原因码，下游据此区分「没有关联 PR」、
+# 「关联 PR 取不到 base」与「VCS 查询失败」，不必各自重解析。
+ERROR_NO_ASSOCIATED_PR = "no_associated_pr"
+ERROR_PR_BASE_MISSING = "pr_base_missing"
+ERROR_VCS = "vcs_error"
+
+# 低层解析器把 VCS 失败表达为不可达 / 仓库不存在 / 查询异常 / 预检不可用；这些
+# 都要归到 vcs_error，而不是「没有关联 PR」。分类只认错误码（``code`` 或
+# ``code: detail`` 的前段），不扫自由文本，避免措辞里的 timeout/unreachable 误分。
+_VCS_ERROR_CODES = frozenset({
+    "vcs_unreachable", "repo_not_found", "vcs_error",
+    "pr_query_failed", "open_pr_precheck_failed",
+    "no_repo_token", "issue_ref_filter_unavailable",
+})
+
+
+def classify_base_sha_error(low_error: str, *, has_associated_pr: bool) -> str:
+    """把低层解析错误归并为卡片上的三个原因码（Issue #7191）。
+
+    VCS 不可达/查询异常优先归 ``vcs_error``；关联 PR 存在但取不到 base 归
+    ``pr_base_missing``；其余（没有可用的关联 PR）归 ``no_associated_pr``。
+    """
+    code = str(low_error or "").strip().split(":", 1)[0].strip().lower()
+    if code in _VCS_ERROR_CODES:
+        return ERROR_VCS
+    if has_associated_pr:
+        return ERROR_PR_BASE_MISSING
+    return ERROR_NO_ASSOCIATED_PR
 
 def same_commit(left: str, right: str) -> bool:
     """短/全 sha 判同一提交：相等或较短一方是较长一方的前缀。
@@ -114,6 +146,59 @@ def resolved_snapshot_fields(base_sha: str, base_ref: str = "",
         out[SNAPSHOT_ERROR_FIELD] = ""
         out[SNAPSHOT_UNRESOLVED_FIELD] = False
     return out
+
+
+def not_applicable_snapshot_fields(base_ref: str = "",
+                                   resolved_at: str = "") -> dict:
+    """构造「不适用」快照字段：非代码/文档类卡片无需目标 base sha（Issue #7177）。
+
+    与 ``resolved_snapshot_fields`` 同源，显式清空 ``target_base_sha`` 并置
+    ``unresolved=False`` / ``error=""``，用独立布尔字段承载「不适用」语义——空值
+    无法区分「不适用」与「解析失败」。下游据此跳过基线解析。
+    """
+    at = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
+    return {
+        SNAPSHOT_FIELD: "",
+        SNAPSHOT_REF_FIELD: str(base_ref or "").strip(),
+        SNAPSHOT_SOURCE_FIELD: SOURCE_NOT_APPLICABLE,
+        SNAPSHOT_AT_FIELD: at,
+        SNAPSHOT_ERROR_FIELD: "",
+        SNAPSHOT_UNRESOLVED_FIELD: False,
+        SNAPSHOT_NOT_APPLICABLE_FIELD: True,
+    }
+
+
+def _card_has_pr_anchor(payload) -> bool:
+    """卡片是否锚定一个真实 PR（pr_number 为正，或内嵌 pull_request/merge_request）。
+
+    ``pr_number=0`` 是无现存 PR 的建 PR 卡，不是真实 PR；非数字引用原样视为锚点。
+    """
+    if not isinstance(payload, dict):
+        return False
+    raw = str(payload.get("pr_number") if payload.get("pr_number") is not None else "")
+    raw = raw.strip().lstrip("#")
+    if raw and raw != "0":
+        return True
+    for key in ("pull_request", "merge_request"):
+        obj = payload.get(key)
+        if isinstance(obj, dict) and str(obj.get("number") or "").strip():
+            return True
+    return False
+
+
+def is_applicable_card(agent_name: str, payload) -> bool:
+    """本卡片是否需要目标 base sha（三态判定单源，Issue #7177）。
+
+    需要代码交付的卡片才适用：真实 PR 锚点（审查/合入既有 PR）或目标 agent 为
+    coding（无 PR 的建 PR 卡）。其余文档/分类/回复类卡片为 not_applicable，派发链
+    不再解析基线，也无需下游自行解析 tip。
+
+    判据以目标 agent 为主、PR 锚点为辅；不以标签/文案关键词改写 coding 判定，
+    避免词条漂移把代码单误判为不适用而跳过 non_ff/conflict 基线。
+    """
+    if _card_has_pr_anchor(payload):
+        return True
+    return str(agent_name or "").strip().lower() == "coding"
 
 
 def target_base_sha_from_payload(payload) -> str:

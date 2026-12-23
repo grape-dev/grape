@@ -14,6 +14,7 @@ base_url 从中取得）→ 域名白名单校验 → 注入真实 key → 增�
 `/api/llm-proxy/` location（proxy_buffering off，见 deploy/nginx-grape-four-process.conf）。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import asyncio
 import os
@@ -593,6 +594,7 @@ def _wrong_door_response(token: str, request: Request) -> JSONResponse:
 
 
 @router.api_route("/t1/{task_id}/{path:path}", methods=["POST", "GET"])
+@audited
 async def llm_proxy_forward(task_id: str, path: str, request: Request):
     """t1 制式：路径只带 task_id，上游域名/base_path 由凭据解析给出（真实 url 不进沙箱）。"""
     token = _bearer_token(request)

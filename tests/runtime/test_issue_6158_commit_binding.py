@@ -30,11 +30,12 @@ os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.domains.mgmt.auth import grape_account_db
 from src.domains.runtime.engine.commit_binding import (
     CommitBindingConflict,
     CommitBindingReadError,
+    commit_binding_view,
     commit_on_ref,
     read_commit_binding,
     record_commit_binding_from_workspace,
@@ -652,6 +653,14 @@ def test_direct_claim_entry_writes_binding(monkeypatch):
     assert b["task_sha"] == sha
     assert b["head_ref"] == ref
     assert b["base_ref"] == "weekly-mys"
+
+    # Issue #7091 T4：派发/认领建树即绑定，任务在起跑前（本用例在 git 身份自检处
+    # 阻断、未真正运行）就应已 verified，而非运行中途才补写。若绑定被挪到执行后
+    # 或派发链路的写入接线被移除，此处会退回 commit_binding_missing → 变红。
+    view = commit_binding_view(task_id, repo_key=_REPO, issue_id="#5",
+                               agent_type="coding")
+    assert view["runtime_binding"] == "verified", view
+    assert view["runtime_binding_reason"] == ""
 
 
 def test_commit_binding_post_emits_audit(monkeypatch):

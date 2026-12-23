@@ -752,6 +752,26 @@ def latest_task_for_event(event_seq: int) -> tuple | None:
         return tuple(row) if row else None
 
 
+def latest_task_id_for_event(event_seq) -> str:
+    """事件最近一条任务的 task id（跨域只读口，供互斥提示用）；无则空串。"""
+    try:
+        _seq = int(event_seq or 0)
+    except (TypeError, ValueError):
+        return ""
+    if _seq <= 0:
+        return ""
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT id FROM agent_tasks WHERE event_seq=? "
+                "ORDER BY created_at DESC LIMIT 1", (_seq,))
+            row = c.fetchone()
+        return str(row[0] or "") if row else ""
+    except Exception as e:  # noqa: BLE001 - 提示读取失败不阻断互斥判定
+        log.warning(f"latest_task_id_for_event failed seq={_seq}: {e}")
+        return ""
+
+
 def task_brief(task_id: int) -> tuple | None:
     """任务摘要（event_seq, agent_type, skill, runtime_id, repo_key）；无则 None。"""
     with db_registry.cursor("runtime") as c:
@@ -954,7 +974,7 @@ def latest_event_brief(repo_key: str, issue_id: str) -> dict[str, Any] | None:
     系统留痕行（重派/停滞/阻塞）不是执行载体，按 MAX(seq) 选中会顶替原节点真实
     状态（QA #5402 F-2）；这里与 `pipeline_status.is_system_trace_event` 同口径排除。
     """
-    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
+    from src.domains.runtime.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
     _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
     _trace_ph = ",".join("?" for _ in _trace)
     with _any_cursor() as c:
@@ -3048,7 +3068,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "runtime_credential_sample_rows_any",
            "obs_overview_task_rows_any", "obs_overview_credential_status_rows_any",
            "skill_agent_type_by_priority_any", "skill_rebind_candidate_rows_any",
-           # QA 结论门禁读口（src/api/qa_gate.py；events 本域）
+           # QA 结论门禁读口（src/domains/runtime/qa_gate.py；events 本域）
            "qa_gate_latest_event_any", "qa_gate_latest_pr_payload_any",
            "event_routing_payload",
            "takeover_session_status_any",
@@ -3867,6 +3887,18 @@ _ANY_QUERIES: dict[str, str] = {
     'message_user_deleted': (
         "SELECT deleted FROM chat_messages WHERE task_id=? AND role='user' "
         "ORDER BY id DESC LIMIT 1"),
+    # Issue #7346：停止生成与撤回解耦——撤回靠 deleted，停止靠 generate_status=4
+    # （4=中断/已停止）。归属主控轮询与 agent 收尾都读这一份共享标记，跨主控可见。
+    # 两个标记同一行，合并读取避免流式循环每事件两次查库。
+    'message_user_state': (
+        "SELECT deleted, generate_status FROM chat_messages WHERE task_id=? AND role='user' "
+        "ORDER BY id DESC LIMIT 1"),
+    'message_user_stop_by_task': (
+        "UPDATE chat_messages SET generate_status=4 "
+        "WHERE task_id=? AND role='user' AND deleted=0 AND generate_status=1 "
+        "AND NOT EXISTS (SELECT 1 FROM (SELECT task_id, role, generate_status FROM chat_messages) m "
+        "WHERE m.task_id=? AND m.role IN ('agent','assistant') "
+        "AND m.generate_status IN (2,3))"),
     'messages_page_before': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? AND id<? "
         "AND deleted=0 ORDER BY id DESC LIMIT ?"),
@@ -4607,11 +4639,13 @@ _ANY_QUERIES: dict[str, str] = {
     # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
     # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
     # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
-    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 5 列
-    # 不变（调用方按下标解包），新列追加在末尾。
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 6 列
+    # 不变（调用方按下标解包），新增会话临时根列追加在末尾。
     "runtime_credentials_tmp_rows": (
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
-        " tmp_janitor_removed_bytes_total, last_seen_at"
+        " tmp_janitor_removed_bytes_total, last_seen_at,"
+        " session_tmpdir_space_fallback_total, session_tmpdir_high_usage_total,"
+        " session_tmpdir_unavailable_total"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     # ── 节点 codearts per-task 目录残留（insight/observability/codearts_tasks.py；Issue #5370）──
     # worker 最小依赖不含 prometheus_client且无 /metrics 端点 → 心跳落库是唯一通路；
@@ -5928,6 +5962,35 @@ def merge_meta_json_any(key: str, patch: dict, base: dict | None = None,
     return merged
 
 
+def mutate_meta_json_any(key: str, mutator) -> dict:
+    """读-改-写 meta 里的 JSON 对象（任意拓扑，**同一事务**）。
+
+    `mutator` 收到当前 JSON 对象（缺失/脏值降级为 `{}`），返回要落库的新对象。
+    与 `merge_meta_json_any` 的区别是调用方可以按业务条件修改嵌套结构，而不是
+    只做一层浅覆盖；读写在同一事务里，供跨进程状态机（如告警抑制基线）使用。
+    """
+    with _any_tx() as c:
+        c.execute(_any_sql("meta_value"), (key,))
+        row = c.fetchone()
+        raw = (row[0] or "") if row else ""
+        loaded = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception as exc:  # noqa: BLE001 - 存量脏值按「无存量」处理
+                log.debug(f"meta json parse failed: {key}: {exc}")
+                parsed = None
+            if isinstance(parsed, dict):
+                loaded = parsed
+        result = mutator(loaded)
+        if not isinstance(result, dict):
+            result = {}
+        payload = json.dumps(result, ensure_ascii=False)
+        c.execute(_any_sql("meta_insert_absent"), (key, payload))
+        c.execute(_any_sql("meta_upsert_update"), (payload, key))
+    return result
+
+
 _FEATURED_SKILL_COLS = ("id", "skill_name", "display_name", "description", "agent_type",
                         "is_featured", "like_count", "category_id",
                         "cat_l1_id", "cat_l2_id", "tags", "summary")
@@ -6935,6 +6998,17 @@ def clone_url(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    """自举 clone 指令（完整 URL，平台卡派生；供 prompt/takeover 共用）。
+
+    裸 `owner/repo.git` 会被 git 当本地相对路径。
+    """
+    from src.domains.runtime.vcs.clone_endpoint import bootstrap_clone_command as _impl
+
+    return _impl(repo_key, depth=depth, dest=dest, url=url)
+
+
 def username_for_token(provider: str, token: str, repo_key: str = "") -> tuple:
     """令牌所属账号名（basic_password 平台用；返回 (username, source)）。"""
     from src.domains.runtime.vcs.clone_identity import username_for_token as _impl
@@ -6954,6 +7028,13 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _impl
 
     return _impl(repo_key, base_url)
+
+
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    """clone 实际地址：配置代理时走代理，代理不可用时回落平台卡直连地址。"""
+    from src.domains.runtime.vcs.clone_endpoint import resolve_clone_url as _impl
+
+    return _impl(repo_key, proxy_base)
 
 
 def clone_auth_header(repo_key: str, token: str) -> str:
@@ -9738,7 +9819,7 @@ def first_online_runtime():
     """当前在线且健康的引擎 (id, name)，opencode/codearts 优先；无则 None。
 
     Issue #5294：开关开启（不识别本机引擎）时排除本机直连行（``credential_id=0``）。
-    这是 A2A 派发 ``engine_id=0`` 自动选机的单一入口（``src/api/a2a_dispatch.py``）——
+    这是 A2A 派发 ``engine_id=0`` 自动选机的单一入口（``src/domains/runtime/a2a_dispatch.py``）——
     本机行在开关开启后已停止认领/执行，选中它等于把任务投进无人认领的黑洞，
     因此这里与派发池、场景预检同源收敛：选不到即返回 None，由调用方显式报
     engine_unavailable，绝不回退本机行。

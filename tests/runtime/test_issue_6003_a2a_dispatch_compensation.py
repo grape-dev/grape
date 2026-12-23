@@ -49,7 +49,7 @@ def _seed_repo():
 
 
 def _mk_event(status="running", payload=None) -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue6003-test",
         issue_id="#7", source="a2a", agent_type="coding", actor="tester",
@@ -152,8 +152,8 @@ class TestDispatchCompensation:
 
     def test_failure_then_compensation_success_keeps_event_alive(self):
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.event_store import update_event_complete
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-success"})
         ev = _handoff_event(seq, idem="issue6003-idem-success")
         calls = {"n": 0}
@@ -181,7 +181,7 @@ class TestDispatchCompensation:
 
     def test_exception_then_compensation_success_keeps_event_alive(self):
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-exc"})
         ev = _handoff_event(seq, idem="issue6003-idem-exc")
         calls = {"n": 0}
@@ -203,7 +203,7 @@ class TestDispatchCompensation:
 
     def test_compensation_exhausted_writes_manual_redispatch_diagnostics(self):
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-fail"})
         ev = _handoff_event(seq, idem="issue6003-idem-fail")
         calls = {"n": 0}
@@ -240,7 +240,7 @@ class TestDispatchCompensation:
     def test_blocked_path_does_not_claim_compensation_exhausted(self):
         """blocked/unknown 未尝试补偿：保留人工重派，但不得声称「自动补偿已用尽」。"""
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-blocked"})
         ev = _handoff_event(seq, idem="issue6003-idem-blocked")
         calls = {"n": 0}
@@ -276,3 +276,140 @@ class TestDispatchCompensation:
         assert second is None, second
         marker = _payload_of(_row(seq)).get("_a2a_dispatch_compensation") or {}
         assert marker.get("attempts") == 1, marker
+
+
+def test_compensation_failure_info_preserves_worktree_archive():
+    """Issue #7091：补偿取消/终态的 failure_info 保留交付物归档取证，读侧不丢弃。"""
+    from src.domains.runtime.agents import failure_info as fi
+
+    ev = {"worktree_preserved": False, "archive_path": "/a/archive/20261216T000000Z-abcd1234",
+          "snapshot_id": "20261216T000000Z-abcd1234", "archived_at": "2026-12-16T00:00:00+00:00",
+          "reset_reason": "compensate_cancel", "reset_deferred": False}
+    info = fi.build_failure_info(error_type="NoProgressHang", worktree_archive=ev)
+    parsed = fi.parse_failure_info(fi.failure_info_json(info))
+    wa = parsed.get("worktree_archive") or {}
+    assert wa.get("snapshot_id") == ev["snapshot_id"]
+    assert wa.get("archive_path") == ev["archive_path"]
+    assert wa.get("worktree_preserved") is False
+
+    # 明确 worktree 未清空同样要保留（fail-closed 保留现场的取证口径）。
+    ev2 = {"worktree_preserved": True, "reset_deferred": True, "reset_reason": "task_terminal"}
+    parsed2 = fi.parse_failure_info(fi.failure_info_json(
+        fi.build_failure_info(error_type="NoProgressHang", worktree_archive=ev2)))
+    assert parsed2["worktree_archive"]["worktree_preserved"] is True
+    assert parsed2["worktree_archive"]["reset_deferred"] is True
+
+
+def _run_git(args, cwd):
+    import subprocess
+    return subprocess.run(["git", "-C", str(cwd)] + args,
+                          capture_output=True, text=True)
+
+
+def test_compensation_cancelled_terminal_reset_archives_deliverable(tmp_path,
+                                                                   monkeypatch):
+    """Issue #7091 端到端：补偿 cancelled → task_terminal 重置工作区时交付物被归档，
+    且 failure_info 在归档落实后写入可恢复位置（快照标识/归档路径）。"""
+    from src.domains.runtime.engine import repogit
+    from src.kernel import config
+
+    _clean()
+    _seed_repo()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", str(tmp_path / "ws"))
+
+    # 源仓（模拟远端基线）
+    source = tmp_path / "source"
+    source.mkdir()
+    _run_git(["init", "-b", "main"], source)
+    _run_git(["config", "user.email", "t@example.com"], source)
+    _run_git(["config", "user.name", "t"], source)
+    (source / "app.py").write_text("print(1)\n", encoding="utf-8")
+    _run_git(["add", "-A"], source)
+    _run_git(["commit", "-m", "init"], source)
+    monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(source))
+
+    # 工位：交付物为未跟踪文件（补偿取消后随 task_terminal 重置会被清掉的那类内容）
+    issue_dir = repogit.issue_dir_for(_REPO, "coding", 7091)
+    os.makedirs(issue_dir, exist_ok=True)
+    _run_git(["clone", str(source), issue_dir], tmp_path)
+    with open(os.path.join(issue_dir, "deliverable.txt"), "w",
+              encoding="utf-8") as f:
+        f.write("only copy\n")
+
+    # 已补偿为 cancelled 的任务 + 对应事件
+    seq = _mk_event()
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE events SET status='cancelled' WHERE seq=?", (seq,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, "
+            "issue_id, repo_key, agent_type, skill, prompt, status) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("t_issue7091_e2e", "sess-e2e", 1, seq, "#7091", _REPO,
+             "coding", "skill", "p", "cancelled"))
+        db.commit()
+
+    removed = repogit.remove_issue_worktree_if_pushed(
+        _REPO, "coding", 7091, token="", task_id="t_issue7091_e2e")
+    assert removed is True, "归档成功后应删除工位"
+    assert not os.path.isdir(issue_dir)
+
+    row = _row(seq)
+    wa = (_failure_of(row).get("worktree_archive") or {})
+    assert wa.get("snapshot_id"), wa
+    assert wa.get("archive_path") and os.path.isdir(wa["archive_path"]), wa
+    assert wa.get("worktree_preserved") is False, wa
+    archived = os.path.join(wa["archive_path"], "untracked", "deliverable.txt")
+    assert os.path.isfile(archived), "未跟踪交付物必须落进归档快照"
+    with open(archived, encoding="utf-8") as f:
+        assert f.read() == "only copy\n"
+    _clean()
+
+
+def test_fail_closed_preserve_writes_worktree_preserved(tmp_path, monkeypatch):
+    """Issue #7091：远端不可核对而保留现场（fail-closed 早退）时，failure_info 仍
+    标注 worktree 未被清空——保留出口与删除出口统一回填取证。"""
+    from src.domains.runtime.engine import repogit
+    from src.kernel import config
+
+    _clean()
+    _seed_repo()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", str(tmp_path / "ws"))
+
+    source = tmp_path / "source"
+    source.mkdir()
+    _run_git(["init", "-b", "main"], source)
+    _run_git(["config", "user.email", "t@example.com"], source)
+    _run_git(["config", "user.name", "t"], source)
+    (source / "app.py").write_text("print(1)\n", encoding="utf-8")
+    _run_git(["add", "-A"], source)
+    _run_git(["commit", "-m", "init"], source)
+    monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(source))
+
+    issue_dir = repogit.issue_dir_for(_REPO, "coding", 7091)
+    os.makedirs(issue_dir, exist_ok=True)
+    _run_git(["clone", str(source), issue_dir], tmp_path)
+
+    seq = _mk_event()
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE events SET status='cancelled' WHERE seq=?", (seq,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, "
+            "issue_id, repo_key, agent_type, skill, prompt, status) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("t_issue7091_preserve", "sess-preserve", 1, seq, "#7091", _REPO,
+             "coding", "skill", "p", "cancelled"))
+        db.commit()
+
+    # ls-remote 失败 → 远端不可核对：保留现场不删
+    monkeypatch.setattr(repogit, "_run_git_retry", lambda *a, **k: None)
+
+    removed = repogit.remove_issue_worktree_if_pushed(
+        _REPO, "coding", 7091, token="", task_id="t_issue7091_preserve")
+    assert removed is False
+    assert os.path.isdir(issue_dir), "远端不可核对必须保留现场"
+
+    wa = (_failure_of(_row(seq)).get("worktree_archive") or {})
+    assert wa.get("worktree_preserved") is True, wa
+    _clean()

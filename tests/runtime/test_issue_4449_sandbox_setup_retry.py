@@ -272,7 +272,7 @@ def test_handle_task_failure_returns_states():
 # ── 回队 ─────────────────────────────────────────────────────
 
 def test_requeue_for_retry_resets_and_event_pending():
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(REPO, "a2a_event", title="issue4449")
     _seed_task(event_seq=seq)
     with db_lock:

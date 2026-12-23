@@ -40,22 +40,22 @@ class TestKnowledgeObsPrefix:
         assert g1 != g2
 
     def test_storage_key_project(self):
-        from src.api.knowledge import knowledge_storage_key
+        from src.domains.mgmt.knowledge import knowledge_storage_key
         k = knowledge_storage_key("gitcode:test/repo", "project")
         assert k == "knowledge/gitcode/test/repo/project/knowledge.md"
 
     def test_storage_key_issue(self):
-        from src.api.knowledge import knowledge_storage_key
+        from src.domains.mgmt.knowledge import knowledge_storage_key
         k = knowledge_storage_key("gitcode:test/repo", "issue", issue_num=42)
         assert k == "knowledge/gitcode/test/repo/issues/42/knowledge.md"
 
     def test_storage_key_issue_agent(self):
-        from src.api.knowledge import knowledge_storage_key
+        from src.domains.mgmt.knowledge import knowledge_storage_key
         k = knowledge_storage_key("gitcode:test/repo", "issue_agent", agent_type="coding", issue_num=42)
         assert k == "knowledge/gitcode/test/repo/issues/42/coding/knowledge.md"
 
     def test_storage_key_cross_provider(self):
-        from src.api.knowledge import knowledge_storage_key
+        from src.domains.mgmt.knowledge import knowledge_storage_key
         k1 = knowledge_storage_key("gitcode:test/repo", "project")
         k2 = knowledge_storage_key("github:test/repo", "project")
         assert k1 != k2
@@ -501,65 +501,65 @@ class TestDeriveKnowledgeName:
     """derive_knowledge_name 各 scope 推导规则"""
 
     def test_baseline_project_graph(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("baseline", file_path="gitcode/test/repo/project-info/project-graph.md") == "项目结构图谱"
 
     def test_baseline_project_capabilities(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("baseline", file_path="gitcode/test/repo/project-info/project-capabilities.md") == "项目能力清单"
 
     def test_baseline_metadata(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("baseline", file_path="gitcode/test/repo/project-info/.metadata.json") == "项目元数据"
 
     def test_baseline_unknown_file(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("baseline", file_path="gitcode/test/repo/project-info/unknown.md") == "项目基线分析"
 
     def test_baseline_empty_file_path(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("baseline", file_path="") == "项目基线分析"
 
     def test_baseline_from_obs_key(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("baseline", file_path="", ) == "项目基线分析"
 
     def test_member_normal_filename(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("member", file_path="gitcode/test/repo/project-info/member/user/blog-config.md") == "blog-config"
 
     def test_member_system_filename(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         result = derive_knowledge_name("member", file_path="gitcode/test/repo/project-info/member/user/entry_17891041_abc.md")
         assert result == "entry_17891041_abc"
 
     def test_member_empty_file_path(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("member", file_path="") == "未命名知识"
 
     def test_project_with_agent(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("project", agent_type="vod") == "项目知识 - VOD"
         assert derive_knowledge_name("project", agent_type="coding") == "项目知识 - Coding"
 
     def test_project_no_agent(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("project") == "项目知识"
 
     def test_issue(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("issue", issue_num=42) == "Issue #42 知识"
 
     def test_issue_agent(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("issue_agent", agent_type="coding", issue_num=42) == "Issue #42 - Coding 知识"
 
     def test_issue_agent_unknown_agent(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("issue_agent", agent_type="custom", issue_num=5) == "Issue #5 - custom 知识"
 
     def test_unknown_scope(self):
-        from src.api.knowledge import derive_knowledge_name
+        from src.domains.mgmt.knowledge import derive_knowledge_name
         assert derive_knowledge_name("unknown") == "未命名知识"
 
 
@@ -686,41 +686,41 @@ class TestDeriveKnowledgeDescription:
     """derive_knowledge_description 各 scope 推导规则"""
 
     def test_baseline_project_graph(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("baseline", file_path="gitcode/test/repo/project-info/project-graph.md") == "VOD 基线分析：项目代码结构图谱（模块/依赖/技术栈）"
 
     def test_baseline_project_capabilities(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("baseline", file_path="gitcode/test/repo/project-info/project-capabilities.md") == "VOD 基线分析：项目能力清单（功能特性/支持能力）"
 
     def test_baseline_metadata(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("baseline", file_path="gitcode/test/repo/project-info/.metadata.json") == "VOD 基线分析：项目元数据（分析时间/分支/提交哈希）"
 
     def test_baseline_unknown_file(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("baseline", file_path="unknown.md") == "VOD 基线分析自动生成"
 
     def test_project_with_agent(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("project", agent_type="vod") == "VOD Agent：需求分析、拆解 Issue、规划开发路径 沉淀的项目级经验"
 
     def test_project_no_agent(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("project") == "Agent 沉淀的项目级经验"
 
     def test_issue(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("issue", issue_num=42) == "Issue #42 对话沉淀的经验"
 
     def test_issue_agent(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("issue_agent", agent_type="coding", issue_num=5) == "Issue #5 Coding Agent：代码实现、修复缺陷、创建 PR 沉淀的经验"
 
     def test_member(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("member") == ""
 
     def test_unknown_scope(self):
-        from src.api.knowledge import derive_knowledge_description
+        from src.domains.mgmt.knowledge import derive_knowledge_description
         assert derive_knowledge_description("unknown") == ""

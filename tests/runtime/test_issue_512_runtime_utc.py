@@ -10,8 +10,8 @@ UTC ISO（+00:00）同表混存，导致 last_seen_at 超前 UTC 约 8h、健康
 - 读取侧（GET /api/settings/agent-runtimes）出口 normalize_event_time 归一兜底
 - 验收：online_runtime_last_seen_not_in_future（MySQL 下 last_seen_at 不超前当前 UTC）
 
-测试环境为 SQLite（conftest 强制）；MySQL 语义通过 patch src.api.time_utils._db_backend
-模拟（与 src/api/time_utils.py 的 backend 判定约定一致）。
+测试环境为 SQLite（conftest 强制）；MySQL 语义通过 patch src.kernel.time_utils._db_backend
+模拟（与 src/kernel/time_utils.py 的 backend 判定约定一致）。
 
 ⚠️ db/db_lock 一律在测试函数内导入（与 test_issue357_health.py / test_issue463 同约定）：
 conftest 会话级 fixture 重建 session_manager.db，模块级绑定会拿到失效/分裂连接；
@@ -172,7 +172,7 @@ class TestMigrateAgentRuntimesUtcCaliber:
         from src.kernel.session_manager import db, db_lock
         self._seed()
         try:
-            with patch("src.api.time_utils._db_backend", return_value="mysql"):
+            with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
                 udb.migrate_agent_runtimes_utc_caliber(throttle_seconds=0)
                 with db_lock:
                     rows = db.cursor().execute(
@@ -192,7 +192,7 @@ class TestMigrateAgentRuntimesUtcCaliber:
         from src.kernel.session_manager import db, db_lock
         self._seed()
         try:
-            with patch("src.api.time_utils._db_backend", return_value="mysql"):
+            with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
                 n1 = udb.migrate_agent_runtimes_utc_caliber(throttle_seconds=0)
                 assert n1 == 1, f"仅超前行应被迁移，实际 {n1}"
                 with db_lock:
@@ -225,7 +225,7 @@ class TestMigrateAgentRuntimesUtcCaliber:
         """维护方评审意见②：进程内节流——同一进程两次迁移间隔低于阈值时第二次直接跳过全表扫描。"""
         from src.kernel.session_manager import db, db_lock
         self._seed()
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             udb._agent_runtimes_migrate_last_mono = 0.0
             try:
                 n1 = udb.migrate_agent_runtimes_utc_caliber()
@@ -264,7 +264,7 @@ class TestAgentRuntimesReadOutletNormalized:
         from src.domains.mgmt.routes.settings import get_agent_runtimes
         now = datetime.now(timezone.utc)
         try:
-            with patch("src.api.time_utils._db_backend", return_value="mysql"):
+            with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
                 d = get_agent_runtimes(user={"id": 1, "username": "u512", "auth_type": "jwt", "org_id": 0})
             rt = next((r for r in d["runtimes"] if r["name"] == "t512_read"), None)
             assert rt, f"本机引擎应可见: {[r['name'] for r in d['runtimes']]}"

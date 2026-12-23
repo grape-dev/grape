@@ -24,10 +24,10 @@ def _scene(scene_type: str):
 
 def _call(monkeypatch, scene_type: str, readiness: dict):
     import src.domains.mgmt.routes.scenes as routes
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.api.skill_display as sd
     import src.api.scene_targets as st
-    import src.api.scene_precheck as sp
+    import src.domains.runtime.scene_precheck as sp
 
     monkeypatch.setattr(routes, "_resolve_scene_repo_key", lambda repo, user: "gitcode:foo/bar")
     monkeypatch.setattr(pc, "get_scenes", lambda **kw: [_scene(scene_type)])
@@ -63,8 +63,8 @@ def test_standard_scene_never_gated(monkeypatch):
 
 def test_plain_scenes_list_adds_ready_for_org(monkeypatch):
     import src.domains.mgmt.routes.scenes as routes
-    import src.api.pipeline_config as pc
-    import src.api.scene_precheck as sp
+    import src.domains.mgmt.pipeline_config as pc
+    import src.domains.runtime.scene_precheck as sp
 
     monkeypatch.setattr(routes, "_resolve_scene_repo_key", lambda repo, user: "gitcode:foo/bar")
     monkeypatch.setattr(pc, "get_scenes", lambda **kw: [_scene("org")])

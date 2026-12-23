@@ -119,7 +119,7 @@ _B_EVT = {"seq": 95207, "repo_key": "gitcode:org/repo", "issue_id": "#6820",
 
 
 def _install_redispatch_harness(monkeypatch, *, binding=("vod-cli", 2753, "sc-vod", 0)):
-    import src.api.event_store as est
+    import src.domains.runtime.event_store as est
     import src.domains.mgmt.user.db as udb
     import src.domains.runtime.engine.engine_select as esel
     import src.domains.runtime.engine.service as svc
@@ -233,8 +233,8 @@ def test_resolve_scene_skill_binding_degrades_on_resolve_failure(monkeypatch):
 
 def test_vod_redispatched_event_converges_on_binding_mismatch(monkeypatch):
     """推荐重派在 skill 解析前已落事件：错档必须把该事件收敛为可读失败，不得悬挂 pending。"""
-    import src.api.event_store as est
-    import src.api.issues_center as ic
+    import src.domains.runtime.event_store as est
+    import src.domains.runtime.issues_center as ic
     import src.api.session_store as ss
     import src.domains.mgmt.public as mp
     import src.domains.runtime.pipeline.event_pipeline as epl

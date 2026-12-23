@@ -95,7 +95,7 @@ def test_failure_keeps_candidate_ref_and_explicit_error():
     assert out["target_base_sha"] == ""
     assert out["target_base_ref"] == "main"
     assert out["target_base_sha_unresolved"] is True
-    assert out["target_base_sha_error"] == "target_branch_unresolved"
+    assert out["target_base_sha_error"] == "pr_base_missing"
 
 
 # ---------------------------------------------------------------- dispatch
@@ -152,7 +152,7 @@ def test_build_pr_missing_base_sha_uses_existing_snapshot():
 
 def test_apply_build_card_prechecks_open_pr(monkeypatch):
     from src.domains.runtime.engine import repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_issue_open_pr_base", _open_pr())
     monkeypatch.setattr(repogit, "resolve_repo_default_branch", lambda *a, **k: "main")

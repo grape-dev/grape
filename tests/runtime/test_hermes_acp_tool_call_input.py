@@ -282,7 +282,7 @@ class TestEndToEnd:
         # 4) API 取回完整入参
         from fastapi.testclient import TestClient
         api = TestClient(__import__("src.api.main", fromlist=["app"]).app)
-        from src.api.jwt_utils import create_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token
         from src.domains.mgmt.auth.grape_account_db import get_token_version
         import uuid
         from src.domains.mgmt.auth import grape_account_db

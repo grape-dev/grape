@@ -74,7 +74,7 @@ def _credential_input():
 
 
 def _create_reader_token():
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth import grape_account_db
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     u = grape_account_db.create_grape_account(f"issue7104_{uuid.uuid4().hex[:8]}",

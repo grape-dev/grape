@@ -127,7 +127,7 @@ class TestTerminalCascade:
 
     def test_cascade_releases_event_active_guard(self):
         """Issue #587 审查修复：级联收敛须同步释放 event_active_guard（不再靠 TTL 兜底）。"""
-        from src.api.event_store import claim_event_guard, update_event_guard_seq
+        from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
         _insert_event(5807, status="running")
         _insert_task("task-guard-1", 5807, status="dispatched")
         # 模拟派发时占用的活跃守卫（seq=0 占位后回填真实 seq）

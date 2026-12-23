@@ -63,7 +63,7 @@ def _event_row():
 
 @pytest.fixture()
 def _hooks(monkeypatch):
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.mgmt.vcs as mgmt_vcs
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.pipeline.event_pipeline as ep

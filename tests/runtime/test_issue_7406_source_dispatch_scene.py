@@ -14,7 +14,7 @@ def _repo(tag="issue7406"):
 
 def _seed_event(repo_key, *, issue_id="#7406", agent="qa", payload=None,
                 status="running"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=repo_key, event_type="a2a_event", title="Issue #7406 同源扇出",
         issue_id=issue_id, source="a2a", agent_type=agent, actor="tester",
@@ -39,12 +39,12 @@ def _skips(repo_key, reason="duplicate_same_source"):
 
 def _patch_dispatch(monkeypatch):
     """把 run_a2a_dispatch 的引擎/入队重活替换为可控假派发。"""
-    import src.api.a2a_dispatch as ad
+    import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.find_terminal_event_replay",
+    monkeypatch.setattr("src.domains.runtime.event_store.find_terminal_event_replay",
                         lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.is_event_reissue",
+    monkeypatch.setattr("src.domains.runtime.event_store.is_event_reissue",
                         lambda *a, **k: False)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode",
                         lambda: False)
@@ -72,7 +72,7 @@ def _patch_dispatch(monkeypatch):
 class TestRunA2ADispatchSceneFanout:
     def test_same_source_two_scenes_both_dispatched(self, monkeypatch):
         _patch_dispatch(monkeypatch)
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         repo = _repo("fanout")
         p1 = {"issue_number": "7406", "source_seq": 278931,
               "target_scene_id": "scene-a", "target_node": "vod"}
@@ -95,7 +95,7 @@ class TestRunA2ADispatchSceneFanout:
 
     def test_same_source_same_scene_second_skipped_with_dedup_fields(self, monkeypatch):
         _patch_dispatch(monkeypatch)
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         repo = _repo("same-scene")
         payload = {"issue_number": "7406", "source_seq": 278941,
                    "target_scene_id": "scene-a", "target_node": "vod"}
@@ -120,7 +120,7 @@ class TestRunA2ADispatchSceneFanout:
         _patch_dispatch(monkeypatch)
         monkeypatch.setattr("src.api.session_store.get_issue_scene",
                             lambda *a, **k: ("scene-a", 0))
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         repo = _repo("scene-fallback")
         p1 = {"issue_number": "7406", "source_seq": 278951, "target_node": "vod"}
         p2 = {"issue_number": "7406", "source_seq": 278951,

@@ -233,7 +233,7 @@ class TestKnowledge:
 
     def test_knowledge_scope_file_locations(self):
         seq = _seed_event(issue_id="#5")
-        from src.api.knowledge import knowledge_path
+        from src.domains.mgmt.knowledge import knowledge_path
         for scope, agent in (("project", ""), ("issue", ""), ("issue_agent", "vod")):
             r = client.post(f"/api/events/{seq}/knowledge", json={"scope": scope, "content": f"知识-{scope}"}, headers=_bot_headers())
             assert r.status_code == 200, r.text
@@ -610,7 +610,7 @@ class TestRedispatchOnboarding:
 
         # 断言：重派 onboarding 事件 → 调用 onboarding.retry_onboarding_task(repo, owner, explore)
         calls = []
-        with patch("src.api.onboarding.retry_onboarding_task", side_effect=lambda *a, **k: calls.append((a, k)) or {"ok": True, "seq": 9009}):
+        with patch("src.domains.runtime.onboarding.retry_onboarding_task", side_effect=lambda *a, **k: calls.append((a, k)) or {"ok": True, "seq": 9009}):
             r = client.post(f"/api/events/{seq}/redispatch", headers=_headers)
         assert r.status_code == 200, r.text
         assert calls, "重派 onboarding 事件应调用 retry_onboarding_task"

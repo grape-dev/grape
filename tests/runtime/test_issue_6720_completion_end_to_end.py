@@ -44,7 +44,7 @@ def _hooks(monkeypatch):
     """屏蔽 complete_task 的外呼/推进副作用，记录后端健康与自动推进调用。"""
     import src.domains.runtime.engine.service as svc
     import src.api.event_archive as event_archive
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.mgmt.vcs as mgmt_vcs
     import src.domains.runtime.engine.backend_health as backend_health

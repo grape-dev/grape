@@ -32,7 +32,7 @@ def _repo_access_allowed(monkeypatch):
 def test_apply_scene_rejects_silent_default_fallback(monkeypatch):
     """未命中的 scene_id 必须 404，且把仓内可用 scene_id 一并返回。"""
     monkeypatch.setattr(
-        "src.api.pipeline_config.get_pipeline_config",
+        "src.domains.mgmt.pipeline_config.get_pipeline_config",
         lambda sid, repo_key="", **kw: {
             "name": "通用开发",
             "nodes": [{"id": "vod", "skill": "vod-cli"}],
@@ -40,7 +40,7 @@ def test_apply_scene_rejects_silent_default_fallback(monkeypatch):
             "fallback_source": {"scene_id": "default"},
         })
     monkeypatch.setattr(
-        "src.api.pipeline_config.get_scenes",
+        "src.domains.mgmt.pipeline_config.get_scenes",
         lambda repo_key="": [{"id": "custom-abc123"}, {"id": "default"}])
 
     with pytest.raises(HTTPException) as ei:
@@ -57,7 +57,7 @@ def test_apply_scene_allows_exact_match(monkeypatch):
     applied = {}
 
     monkeypatch.setattr(
-        "src.api.pipeline_config.get_pipeline_config",
+        "src.domains.mgmt.pipeline_config.get_pipeline_config",
         lambda sid, repo_key="", **kw: {
             "name": "Skill 开发",
             "nodes": [{"id": "coding", "skill": "coding-cli", "enabled": True}],
@@ -103,7 +103,7 @@ def test_apply_scene_allows_exact_match(monkeypatch):
 # ── default-scene：写 dev_scene 的显式入口 ──────────────────────────────────
 
 def _stub_default_scene(monkeypatch, *, exists, readback):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.domains.mgmt.user.db as udb
 
     writes = []
@@ -204,8 +204,8 @@ def test_copy_scene_route_reports_advanced_options_not_copied():
 def test_advanced_options_404_explains_scope(monkeypatch):
     from src.domains.mgmt.routes import scenes as sr
 
-    monkeypatch.setattr("src.api.pipeline_config._query_scene_by_id", lambda sid, repo_key="": None)
-    monkeypatch.setattr("src.api.pipeline_config.get_scenes", lambda repo_key="": [{"id": "custom-abc123"}])
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config._query_scene_by_id", lambda sid, repo_key="": None)
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_scenes", lambda repo_key="": [{"id": "custom-abc123"}])
     monkeypatch.setattr(sr, "_resolve_repo_key", lambda r: "gitcode:o/r")
 
     with pytest.raises(HTTPException) as ei:

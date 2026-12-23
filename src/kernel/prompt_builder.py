@@ -828,7 +828,7 @@ def _scene_nodes_for_issue(repo_key: str, issue_id: str):
         scene_id = resolve_scene_id(repo_key, str(issue_id or ""))
         if not scene_id:
             return None
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         # C1(架构守护 round-10): fallback/scene_id 不符 = 请求的场景未解析到,
         # mgmt 兜底的 default 节点不得当作真实绑定语义(mgmt 侧 :1897 口径)——
@@ -1340,7 +1340,7 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
                 texts.append(str(_a2a))
         except Exception:
             pass
-        from src.api.issues_center import _collect_issue_user_images
+        from src.domains.runtime.issues_center import _collect_issue_user_images
         collected = _collect_issue_user_images(owner, repo, issue_num, texts, repo_key=repo_key)
         # 缓存淘汰：超上限先清最旧一半（进程内 dict 保序，简单 LRU 近似）
         if len(_USER_IMAGE_CACHE) >= _USER_IMAGE_CACHE_MAX:
@@ -1420,7 +1420,7 @@ def _collect_comment_files_for_injection(repo_key: str, owner: str, repo: str, i
     if cached and now - cached[0] < _COMMENT_FILE_CACHE_TTL:
         collected = cached[1]
     else:
-        from src.api.issues_center import _collect_issue_comment_files_all
+        from src.domains.runtime.issues_center import _collect_issue_comment_files_all
         collected = _collect_issue_comment_files_all(
             owner, repo, issue_num, repo_key=repo_key)
         if len(_COMMENT_FILE_CACHE) >= _COMMENT_FILE_CACHE_MAX:
@@ -1514,7 +1514,7 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
 
     # 通过 tasks._attach_list 获取附件列表（自动适配 OBS/本地；Issue #4555 补 expires_at）
     try:
-        from src.api.issues_center import _attach_list
+        from src.domains.runtime.issues_center import _attach_list
     except ImportError:
         return
     _attachments = _attach_list(_owner, _rname, _issue_num)
@@ -1861,20 +1861,50 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api` (VCS contents API ref=<sha>)"
                      " for read-only evidence; do not assert a local checkout;\n")
         parts.append("  - Any shape must note the read-only degradation in its conclusion.\n")
+        # Issue #7179: report publication merges into one slot by marker, so
+        # concurrent replicas on the same head do not post duplicate reports.
+        _report_dk = str(_payload_r.get("_a2a_dispatch_key") or "").strip()
+        if _report_dk:
+            parts.append("\n## Report publication idempotency marker\n")
+            parts.append(f"- When publishing a review report to the PR, append "
+                         f"`<!-- grape-report:{_report_dk} -->` verbatim at the end of "
+                         f"the body. The platform merges concurrent reports for the "
+                         f"same (repo, pr, head_sha) into one slot; without this marker "
+                         f"concurrent copies cannot be merged.\n")
     if agent_type == "qa":
-        # Issue #5398: 云沙箱无仓库 worktree 时先自举物化仓库，失败再转只读降级。
-        # 自举走 CLI 进程内换券，用户 git token 不入沙箱。
-        parts.append("- If env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
-                     " (`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`, cloud sandbox without a"
-                     " materialized repo worktree): **try to bootstrap a materialized repo"
-                     " first** — `grape git clone --depth 1 <repo>.git .`"
-                     " (repo from env `REPO_FULL_NAME`; CLI in-process credential swap,"
-                     " no git token needed; if the shallow clone lacks objects, first"
-                     " `git fetch --depth 1 origin <head sha>` or fetch the PR source branch"
-                     " then check out); after bootstrapping and checking out env"
-                     " `GRAPE_REVIEW_HEAD_SHA`, collect evidence normally and note"
-                     " `self-healed checkout after degradation` with the reviewed head sha"
-                     " in the conclusion;\n")
+        # 云沙箱无仓库 worktree 时先自举物化仓库，失败再转只读降级；自举走 CLI
+        # 进程内换券，用户 git token 不入沙箱。
+        # clone 实参必须是平台卡派生的完整 URL，裸 `<owner/repo>.git` 会被 git 当本地
+        # 相对路径；派生失败不下发裸形式，转只读分支，解析异常不中断 prompt 构建。
+        _bootstrap_rk = _rk or (f"{_source}:{repo}" if _source and repo else "")
+        try:
+            _bootstrap_url = _repos.resolve_clone_url(
+                _bootstrap_rk, os.environ.get("GRAPE_GIT_PROXY_BASE") or "")
+            _bootstrap_cmd = _repos.bootstrap_clone_command(
+                _bootstrap_rk, depth=1, url=_bootstrap_url)
+        except Exception as _clone_err:  # noqa: BLE001
+            from src.kernel.config import log as _log
+            _log.warning(f"qa prompt: bootstrap clone resolve failed "
+                         f"({_bootstrap_rk}): {_clone_err}")
+            _bootstrap_cmd = ""
+        _bootstrap_lead = ("- If env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
+                           " (`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`, cloud sandbox without a"
+                           " materialized repo worktree): **try to bootstrap a materialized repo"
+                           " first**")
+        if _bootstrap_cmd:
+            parts.append(_bootstrap_lead + f" — `{_bootstrap_cmd}`"
+                         " (repo from env `REPO_FULL_NAME`; CLI in-process credential swap,"
+                         " no git token needed; if the shallow clone lacks objects, first"
+                         " `git fetch --depth 1 origin <head sha>` or fetch the PR source branch"
+                         " then check out); after bootstrapping and checking out env"
+                         " `GRAPE_REVIEW_HEAD_SHA`, collect evidence normally and note"
+                         " `self-healed checkout after degradation` with the reviewed head sha"
+                         " in the conclusion;\n")
+        else:
+            parts.append(_bootstrap_lead + ": no full repo URL could be derived this time,"
+                         " so do NOT pass a bare repository path as the clone argument (git"
+                         " treats it as a local path); go to the read-only API branches below"
+                         " and record the missing clone URL in the conclusion;\n")
         parts.append("  - The following degraded branches apply only when bootstrap fails:"
                      " no repo worktree in this task — fall back to read-only API evidence;"
                      " the conclusion must record the reviewed head sha and why the checkout"
@@ -1901,9 +1931,17 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     _target_base_sha = _target_base_sha_from_payload(_payload_base)
     _target_base_ref = _target_base_ref_from_payload(_payload_base)
     _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
-    if _target_base_sha or _payload_base.get("base_sha_mismatch") or _base_unresolved:
+    _base_not_applicable = bool(
+        _payload_base.get("target_base_sha_not_applicable"))
+    if (_target_base_sha or _payload_base.get("base_sha_mismatch")
+            or _base_unresolved or _base_not_applicable):
         parts.append("\n## Target base sha (snapshot at dispatch, Issue #5514)\n")
-        if _base_unresolved and not _target_base_sha:
+        if _base_not_applicable:
+            parts.append("- Target base sha is **not applicable**"
+                         " (`target_base_sha_not_applicable`): this card does not deliver"
+                         " code or open a PR, so **downstream skips base resolution** and"
+                         " never resolves the target branch tip on its own.\n")
+        elif _base_unresolved and not _target_base_sha:
             parts.append("- ⚠️ No target base sha was resolved this time (the card is explicitly"
                          " marked `target_base_sha_unresolved`); **do NOT fall back to the live"
                          " tip for verdicts** — raise the unresolved alert and re-resolve/"
@@ -2090,7 +2128,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                 pass
 
     try:
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         # Issue #6204：source/repository 缺省不裸读（缺键抛 KeyError）
         repo_key = f"{_source}:{repo}"
         # Issue #3375（B2）：PR 类事件的排除键必须用「关联 Issue 号」，不能用 PR 号——
@@ -2389,7 +2427,7 @@ def build_general_chat_prompt(message: str, repo_key: str = "", history: list = 
     # 添加事件上下文
     if repo_key:
         try:
-            from src.api.event_store import get_issue_summary
+            from src.domains.runtime.event_store import get_issue_summary
             summary = get_issue_summary(repo_key)
             if summary:
                 parts.append(build_untrusted_data_block(
@@ -2477,7 +2515,7 @@ def build_issue_chat_prompt(user_text: str, repo_key: str, history: list, conv: 
 
     # Issue 上下文：事件/评论摘要（取代旧 task_description 段，R2）
     try:
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         issue_summary = get_issue_summary(repo_key, exclude_issue=str(issue_number))
         if issue_summary:
             parts.append(build_untrusted_data_block("Issue Context", str(issue_summary), _UNTRUSTED_ISSUE_TEXT_MAX_CHARS))
@@ -2524,7 +2562,7 @@ def _build_agent_knowledge_section(repo_key: str, agent_type: str = "", issue_nu
         rows = _tokens.list_agent_knowledge_refs(repo_key, agent_type=agent_type,
                                                  issue_num=issue_num, scene_id=scene_id)
 
-        from src.api.knowledge import read_entry_content
+        from src.domains.mgmt.knowledge import read_entry_content
         for kid, scope, source, obs_key, file_path, content_hash in rows:
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
@@ -2538,7 +2576,7 @@ def _build_agent_knowledge_section(repo_key: str, agent_type: str = "", issue_nu
     except Exception:
         # 向后兼容：scene_knowledge_ref 表不存在时回退到 scope 三级注入（只查 agent 知识）
         try:
-            from src.api.knowledge import read_knowledge
+            from src.domains.mgmt.knowledge import read_knowledge
             k = read_knowledge(repo_key, agent_type=agent_type, issue_num=issue_num)
             for scope in ("project", "issue", "issue_agent"):
                 content = k.get(scope)
@@ -2616,7 +2654,7 @@ def _load_scene_recommend_config(repo_key: str) -> dict:
         fallback = config.get("fallback_scene", "") or ""
         rules = config.get("rules", []) or []
         # 读取时兜底过滤
-        from src.api.pipeline_config import get_scenes
+        from src.domains.mgmt.pipeline_config import get_scenes
         valid_ids = {s["id"] for s in get_scenes(repo_key=repo_key)}
         rules = [r for r in rules if isinstance(r, dict) and r.get("scene_id") in valid_ids]
         if fallback and fallback not in valid_ids:
@@ -2630,7 +2668,8 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
 
     在场景删除时主动调用。返回修复后的 config（已写回 DB），或 None（无需修复）。
     """
-    from src.api.pipeline_config import get_scenes
+    from src.domains.mgmt.pipeline_config import get_scenes
+    from src.kernel.config import log
 
     scenes = get_scenes(repo_key=repo_key)
     valid_ids = {s["id"] for s in scenes}
@@ -2648,14 +2687,22 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
 
     fallback = config.get("fallback_scene") or ""
     if fallback not in valid_ids:
+        if config.get("use_fallback_as_default"):
+            # 开关开启时不再静默回退/自动改选：保留原兜底配置与开关状态，
+            # 由建单/派发链路直接报错，直到管理员修复兜底场景。
+            log.warning(f"RecommendConfig: use_fallback_as_default_unavailable "
+                        f"repo={repo_key} scene={fallback or '-'} switch stays on (no auto fallback)")
+            return None
         config["fallback_scene"] = scenes[0]["id"] if scenes else ""
         changed = True
 
     if changed:
-        _tokens.set_scene_recommend_config(repo_key, config["fallback_scene"], config["rules"])
-        from src.kernel.config import log
+        _tokens.set_scene_recommend_config(
+            repo_key, config["fallback_scene"], config["rules"],
+            use_fallback_as_default=bool(config.get("use_fallback_as_default")))
         log.info(f"RecommendConfig: auto-sanitized for {repo_key}, "
-                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}")
+                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}, "
+                 f"use_fallback_as_default={bool(config.get('use_fallback_as_default'))}")
         return config
     return None
 
@@ -2683,7 +2730,7 @@ def build_scene_recommender_prompt(evt, repo_key: str) -> str:
     parts.append(build_untrusted_data_block("Issue Title", title, _UNTRUSTED_SHORT_FIELD_MAX_CHARS))
     parts.append(build_untrusted_data_block("Issue Description", body, _UNTRUSTED_ISSUE_TEXT_MAX_CHARS))
 
-    from src.api.pipeline_config import get_scenes, get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config
     scenes = get_scenes(repo_key=repo_key)
     if not scenes:
         parts.append("\n## 可用开发场景\n> 该仓库未配置任何开发场景。")
@@ -3686,7 +3733,7 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
     if cached and now - cached[0] < _COMMENT_MEDIA_CACHE_TTL:
         collected = cached[1]
     else:
-        from src.api.issues_center import _collect_issue_media_attachments
+        from src.domains.runtime.issues_center import _collect_issue_media_attachments
         collected = _collect_issue_media_attachments(owner, repo, issue_num, texts, repo_key=repo_key)
         # 异常结果不缓存：下次组装可重试，避免瞬时失败被 TTL 固化为静默丢失
         if not collected.get("error"):

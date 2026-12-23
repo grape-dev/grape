@@ -109,7 +109,12 @@ def _upstream_hook_password(provider_name: str, token: str, owner: str, repo: st
     GitCode/Gitee v5 会明文回显 password（这也是本单的成因），可用于判定"上游到底
     是不是库内那个值"。GitHub 不回显 secret → 返回 None 表示不可判定。
     """
-    if provider_name not in ("gitcode", "gitee"):
+    # Issue #5993 能力位：v5 家族（gitcode/gitee）hooks 明文回显 password（本单
+    # 成因），可判定上游值；GitHub 不回显 secret → None 表示不可判定。读平台卡
+    # 能力位，不写 provider 白名单。
+    from src.domains.runtime.public import get_platform_card
+    _pc = get_platform_card(provider_name)
+    if not (getattr(_pc, "webhook_password_echo", False) if _pc is not None else False):
         return None
     from src.domains.mgmt.user import repo_manager as rm
 
@@ -633,7 +638,12 @@ def prepare_rotation(repo_key: str, *, dry_run: bool = True, force: bool = False
 
     out = {"repo_key": repo_key, "action": "", "hook_id": 0, "verified": False, "error": ""}
     provider_name = str(repo_key).split(":", 1)[0]
-    if provider_name not in ("gitcode", "gitee"):
+    # Issue #5993 能力位（原 provider 白名单收敛）：轮换重建只面向 v5 hooks
+    # 回显 password 的平台（gitee_v5 家族=gitcode/gitee），读平台卡能力位，
+    # 不写 provider 二元分支；未知/未配卡平台同样按不支持处理。
+    from src.domains.runtime.public import get_platform_card
+    _pc = get_platform_card(provider_name)
+    if not (getattr(_pc, "webhook_secret_rotation", False) if _pc is not None else False):
         out["action"] = "unsupported_platform"
         return out
     row = _row(repo_key)

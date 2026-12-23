@@ -661,7 +661,7 @@ def _org_host_fast_write(ctx: dict, org: dict, repo_key: str,
     hook_id = hcfg["setup_webhook"](
         webhook_token, ctx["owner"], ctx["name"], ctx["webhook_url"],
         **hcfg["setup_webhook_kwargs"](webhook_secret, webhook_token, use_path_b))
-    from src.api.onboarding import cleanup_stale_repo_data
+    from src.domains.runtime.onboarding import cleanup_stale_repo_data
 
     cleanup_stale_repo_data(repo_key)
     bot_tok_db, bot_name_db = (

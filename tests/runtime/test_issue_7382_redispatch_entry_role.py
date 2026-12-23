@@ -4,21 +4,26 @@
 重派入口不再硬编码 vod：角色取第一个 enabled 且可派发的节点（口径同
 `_scene_entry_role`），入队技能取该节点自身 skill，入口不可解析时回落 vod。
 """
-import src.api.event_store as event_store
-import src.api.issues_center as issues_center
-import src.api.pipeline_config as pipeline_config
+import src.domains.runtime.event_store as event_store
+import src.domains.runtime.issues_center as issues_center
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 import src.domains.mgmt.public as mgmt_public
 import src.domains.runtime.engine.engine_select as engine_select
+import src.domains.runtime.event_store as runtime_event_store
 import src.domains.runtime.pipeline.event_pipeline as ep
 
 REPO = "gitcode:issue7382/repo"
 SCENE = "scene-7382"
 
 
-def _run(monkeypatch, nodes, vod_skill="fallback-vod-skill"):
+def _run(monkeypatch, nodes, vod_skill="fallback-vod-skill", res=None):
     """执行重派入口并回传事件/入队/技能解析的捕获。"""
-    cap = {"event": None, "enqueued": None, "dispatch": None}
+    cap = {"event": None, "enqueued": None, "dispatch": None, "merge": None}
+
+    monkeypatch.setattr(
+        runtime_event_store, "merge_event_payload",
+        lambda seq, extra: (cap.__setitem__("merge", dict(extra, seq=seq)) or True))
 
     monkeypatch.setattr(
         event_store, "append_event",
@@ -39,7 +44,8 @@ def _run(monkeypatch, nodes, vod_skill="fallback-vod-skill"):
 
     def _resolve(skill_name, skill_id=0, **kw):
         cap["dispatch"] = dict(kw, skill_name=skill_name, skill_id=skill_id)
-        return {"skill_id": 0, "skill_path": skill_name, "skill_name": skill_name}
+        return dict({"skill_id": 0, "skill_path": skill_name, "skill_name": skill_name},
+                    **(res or {}))
 
     monkeypatch.setattr(mgmt_public, "resolve_skill_dispatch", _resolve)
 
@@ -125,3 +131,15 @@ def test_duplicate_role_uses_entry_node_skill_id(monkeypatch):
     assert cap["enqueued"] == {"agent_type": "coding", "skill_name": "coding-live"}
     assert cap["dispatch"]["skill_name"] == "coding-live"
     assert cap["dispatch"]["skill_id"] == 222
+
+
+def test_redispatch_lands_skill_dispatch_payload(monkeypatch):
+    """重派事件在解析后才建 payload，降级来源必须回填，与其余派发路径同键。"""
+    role, cap = _run(monkeypatch, [
+        {"id": "coding", "tag": "coding", "skill": "coding-skill"},
+    ], res={"skill_source": "unresolved", "degrade_reason": "name_degraded"})
+
+    assert role == "coding"
+    assert cap["merge"]["seq"] == 4242
+    assert cap["merge"]["skill_source"] == "unresolved"
+    assert cap["merge"]["skill_degrade_reason"] == "name_degraded"

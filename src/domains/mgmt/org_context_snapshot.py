@@ -108,7 +108,7 @@ def _select_files(files: dict[str, str], targets: list[str],
 
 def _filter_credentials(files: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
     try:
-        from src.api.knowledge import _is_credential_file
+        from src.domains.mgmt.knowledge import _is_credential_file
 
         return [item for item in files if not _is_credential_file(item[1])]
     except Exception:
