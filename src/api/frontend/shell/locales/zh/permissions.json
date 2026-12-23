@@ -88,7 +88,7 @@
   "allow": "允许",
   "deny": "拒绝",
   "matched": "命中：{matched}",
-  "no_access": "你没有访问该组织权限的权限",
+  "org_no_access_hint": "仅可查看个人权限",
   "request_failed": "请求失败",
   "repo_all_label": "仓库级 · 全部仓库 · {org}",
   "select_repo_first": "请选择仓库",

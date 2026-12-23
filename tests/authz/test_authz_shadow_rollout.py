@@ -34,6 +34,7 @@ def test_business_write_gate_shadow_allows_and_logs_decision(tmp_path, monkeypat
     """shadow：只读成员写接口不拦，判定流水留痕（allow=0）；enforce 仍 403。"""
     authz_db = _init_authz(tmp_path, monkeypatch)
     monkeypatch.setenv("GRAPE_AUTHZ_MODE", "shadow")
+    monkeypatch.setattr("src.domains.mgmt.repo_hosting.is_repo_hosted", lambda *a, **k: True)
     from src.api.deps import check_repo_write_access
 
     user = {"id": "u2", "auth_type": "jwt"}
@@ -50,6 +51,22 @@ def test_business_write_gate_shadow_allows_and_logs_decision(tmp_path, monkeypat
             check_repo_write_access(user, "gitcode:acme/demo", "repo.settings.write")
         assert ei.value.status_code == 403
         assert ei.value.detail["error_code"] == "PERMISSION_DENIED"
+    finally:
+        authz_db.reset()
+
+
+def test_business_write_gate_rejects_unhosted_in_shadow(tmp_path, monkeypatch):
+    authz_db = _init_authz(tmp_path, monkeypatch)
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "shadow")
+    monkeypatch.setattr("src.domains.mgmt.repo_hosting.is_repo_hosted", lambda *a, **k: False)
+    from src.api.deps import check_repo_write_access
+
+    user = {"id": "u2", "auth_type": "jwt"}
+    try:
+        with pytest.raises(HTTPException) as ei:
+            check_repo_write_access(user, "gitcode:acme/demo", "repo.settings.write")
+        assert ei.value.status_code == 403
+        assert ei.value.detail["code"] == "unhosted"
     finally:
         authz_db.reset()
 

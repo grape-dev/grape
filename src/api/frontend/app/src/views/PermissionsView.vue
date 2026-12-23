@@ -9,12 +9,13 @@
         <a :class="{ ac: tab === 'org' }" @click="setTab('org')">{{ t('org') }}</a>
         <a :class="{ ac: tab === 'personal' }" @click="setTab('personal')">{{ t('personal') }}</a>
       </div>
-      <div v-if="tab === 'org' && !isPersonal && canRole" class="stabs perm-subtabs" role="tablist">
+      <div v-if="tab === 'org' && !isPersonal && canRead && canRole" class="stabs perm-subtabs" role="tablist">
         <a role="tab" :aria-selected="orgSub === 'roles'" :tabindex="orgSub === 'roles' ? 0 : -1" :class="{ ac: orgSub === 'roles' }" @click="setOrgSub('roles')">{{ t('roles_permissions') }}</a>
         <a role="tab" :aria-selected="orgSub === 'members'" :tabindex="orgSub === 'members' ? 0 : -1" :class="{ ac: orgSub === 'members' }" @click="setOrgSub('members')">{{ t('member_management') }}</a>
       </div>
 
       <div v-if="error" class="perm-err">{{ error }}</div>
+      <p v-else-if="tab === 'org' && !isPersonal && accessChecked && !canRead" class="tx t2 perm-org-hint">{{ t('org_no_access_hint') }}</p>
 
       <template v-if="tab === 'org'">
         <div class="cd" v-if="isPersonal">
@@ -25,7 +26,7 @@
           </div>
           <p v-else class="tx t2">{{ t('personal_space_no_repos') }}</p>
         </div>
-        <div class="cd" v-if="canRole && !isPersonal && orgSub === 'roles'">
+        <div class="cd" v-if="canRead && canRole && !isPersonal && orgSub === 'roles'">
           <div class="cd-h"><h2>{{ t('roles_permissions') }}</h2></div>
           <p class="tx t2">{{ t('roles_readonly_hint') }}</p>
 
@@ -86,7 +87,7 @@
           </div>
         </div>
 
-        <div class="cd" v-if="!canRole || isPersonal || orgSub === 'members'">
+        <div class="cd" v-if="isPersonal || (canRead && (!canRole || orgSub === 'members'))">
           <div class="cd-h"><h2>{{ t('member_management') }}</h2></div>
           <p class="tx t2">{{ orgDesc }}</p>
           <div class="cd">
@@ -211,7 +212,7 @@
                   <td class="tx t2">{{ k.created_at || '—' }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="toggleKey(k.id)">{{ t('view') }}</button>
-                    <button v-if="canMember" class="bt bt-s bt-o" @click="editKey(k.id)">{{ t('edit') }}</button>
+                    <button class="bt bt-s bt-o" @click="editKey(k.id)">{{ t('edit') }}</button>
                   </td>
                 </tr>
               </tbody>
@@ -225,7 +226,7 @@
             </div>
           </div>
 
-          <div class="cd" v-if="keyEditorOpen && canMember">
+          <div class="cd" v-if="keyEditorOpen">
             <div class="cd-h"><h2>{{ t('grant_apikey') }}</h2></div>
             <div class="srow">
               <label>{{ t('key') }}</label>
@@ -350,6 +351,7 @@ const tokens = ref([])
 const repos = ref([])
 const repoScopeMap = ref({})
 const error = ref('')
+const accessChecked = ref(false)
 // 首帧一律不可见：effective 返回 allow=true 前，页面不渲染可操作态（fail-closed）。
 const { accessStates, canRole, canMember, canRead, loadAccess } = useAccessGate(API, orgId)
 const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) || {})
@@ -441,6 +443,30 @@ async function call(method, url, body) {
     throw e
   }
 }
+async function initPersonalKeys(prefetched) {
+  const [c, tk] = prefetched || await Promise.all([
+    call('GET', '/authz/capabilities'),
+    call('GET', '/authz/api-tokens'),
+  ])
+  caps.value = c.items || []
+  tokens.value = tk.items || []
+  await loadKeyScopes(tokens.value)
+  let pickedKey = ''
+  if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
+    pickedKey = String(preselectKey.value)
+    keyId.value = pickedKey
+    setTab('personal')
+  }
+  if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
+  if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
+  if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
+  if (pickedKey && canRead.value) await loadKeySelection()
+  preselectKey.value = ''
+  try {
+    localStorage.removeItem('permission_preselect_key')
+    localStorage.removeItem('permission_preselect_member')
+  } catch (e) { /* ignore */ }
+}
 async function loadOrg() {
   error.value = ''
   if (!orgId.value) return
@@ -452,34 +478,19 @@ async function loadOrg() {
     call('GET', '/authz/api-tokens'),
   ])
   members.value = m.items || []
-  caps.value = c.items || []
-  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   const rpItems = rp.items || []
   repos.value = rpItems.map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   repoScopeMap.value = Object.fromEntries(
     rpItems.filter((x) => (x.name || x.repo_name) && x.scope)
       .map((x) => [x.name || x.repo_name, x.scope]),
   )
-  tokens.value = tk.items || []
-  await loadKeyScopes(tokens.value)
-  if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
-    keyId.value = String(preselectKey.value)
-    setTab('personal')
-  }
+  await initPersonalKeys([c, tk])
+  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   if (preselectMember.value && members.value.some((m) => String(m.user_id) === String(preselectMember.value))) {
     grantMember.value = String(preselectMember.value)
     setTab('org')
   }
-  if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
-  if (keyId.value && preselectKey.value) await loadKeySelection()
-  preselectKey.value = ''
   preselectMember.value = ''
-  try {
-    localStorage.removeItem('permission_preselect_key')
-    localStorage.removeItem('permission_preselect_member')
-  } catch (e) { /* ignore */ }
-  if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
-  if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
   if (canRole.value) roles.value = (await call('GET', '/authz/roles' + q)).items || []
   if (canRole.value || canMember.value) {
     bindings.value = (await call('GET', '/authz/bindings?scope_prefix=' + encodeURIComponent('org:' + orgId.value))).items || []
@@ -510,7 +521,14 @@ const {
 async function refreshAccess() {
   error.value = ''
   await loadAccess()
-  if (!canRead.value) { error.value = t('no_access'); return }
+  accessChecked.value = true
+  if (!canRead.value) {
+    members.value = []
+    roles.value = []
+    bindings.value = []
+    await initPersonalKeys()
+    return
+  }
   await loadOrg()
 }
 onMounted(async () => {
@@ -551,7 +569,9 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-chip-btn:hover { background: color-mix(in srgb, var(--c-accent) 16%, transparent); border-color: color-mix(in srgb, var(--c-accent) 40%, transparent); }
 .perm-chip-btn:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
 .perm-chip-btn.is-active { background: color-mix(in srgb, var(--c-accent) 22%, transparent); border-color: var(--c-accent); font-weight: 600; }
-.perm-subtabs { margin: 10px 0 2px; }
+.perm-subtabs { margin: 8px 0 4px 14px; padding-left: 10px; border-left: 3px solid var(--a); border-bottom: none; background: color-mix(in srgb, var(--a) 5%, transparent); border-radius: 0 10px 10px 0; }
+.perm-subtabs a { font-size: 11px; padding: 7px 14px; }
+.perm-org-hint { margin: 0 0 12px; }
 .perm-scope { color: var(--t2); font-weight: 400; }
 .perm-warn { background: var(--c-danger-soft); color: var(--c-danger); }
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }

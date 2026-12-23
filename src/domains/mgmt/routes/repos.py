@@ -4625,6 +4625,10 @@ def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_
     """
     from src.api.deps import check_repo_access as _check_repo_read
     repo_key = resolve_managed_repo_key(owner, repo_name)
+    from src.domains.mgmt.repo_hosting import is_repo_hosted
+    if not is_repo_hosted(repo_key):
+        from src.domains.mgmt import repo_bot_status as _rbs
+        return {"has_bot_token": False, "bot_token_status": _rbs.public_status(repo_key, False)}
     if str(user.get("auth_type") or "") == "api_key":
         from src.api.authz_pep_guard import guard_repo
         from src.kernel.repo_key import split_owner_repo
@@ -6235,7 +6239,6 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     """
     from src.domains.mgmt.user.db import set_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
-    _require_repo_access(user, repo_key, "repo.settings.write")
 
     # 校验 fallback_scene 非空
     if not body.fallback_scene or not body.fallback_scene.strip():
@@ -6248,6 +6251,8 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
         if sid in seen:
             raise HTTPException(status_code=400, detail={"code": 400, "message": f"场景 '{sid}' 重复"})
         seen.add(sid)
+
+    _require_repo_access(user, repo_key, "repo.settings.write")
 
     try:
         saved = set_scene_recommend_config(

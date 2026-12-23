@@ -54,7 +54,6 @@ FROZEN: dict[str, str] = {
     "runtime_scene_tags_list": "/api/runtime/scene-tags",
     "runtime_task_status": "/api/runtime/tasks/{task_id}/status",
     # ---- 平台内容管理（模板/分类/知识/评测/巡检） ----
-    "external_api_audit_query": "/admin/sandbox/external-api-audit/{task_id}",
     "categories_tree": "/api/categories/tree",
     "devstage_config_get": "/api/devstage/config",
     "devstage_environments": "/api/devstage/environments",
@@ -114,11 +113,6 @@ FROZEN: dict[str, str] = {
     "issues_production_release_list": "/api/issues/{issue_id}/production-release",
     "pipeline_get": "/api/pipeline/{owner}/{repo}",
     # ---- 平台安全闸门与审计（白名单/路径/沙箱审计） ----
-    "sandbox_audit_query": "/admin/sandbox/audit/{task_id}",
-    "sandbox_alerts_query": "/admin/sandbox/audit/{task_id}/alerts",
-    "sandbox_config_list": "/admin/sandbox/config",
-    "sandbox_paths_list": "/admin/sandbox/paths",
-    "sandbox_whitelist_list": "/admin/sandbox/whitelist",
     # ---- 场景写前置/运营 URL ----
     "scenes_branches": "/api/scenes/branches/{owner}/{repo}",
     "scenes_check_name": "/api/scenes/check-name",

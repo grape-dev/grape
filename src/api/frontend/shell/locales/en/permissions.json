@@ -88,7 +88,7 @@
   "allow": "Allow",
   "deny": "Deny",
   "matched": "Matched: {matched}",
-  "no_access": "You do not have permission to access this organization",
+  "org_no_access_hint": "Only your personal permissions are visible",
   "request_failed": "Request failed",
   "repo_all_label": "Repository · all repositories · {org}",
   "select_repo_first": "Please select a repository",
